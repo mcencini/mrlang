@@ -35,7 +35,7 @@ using Triple = std::array<int64_t, 3>;
 /// each closed by an END.  They have to be alike but for their weights.
 struct Factor {
   enum Kind : int64_t { WEIGHTS, MATRIX, TRANSFORM, RESIZE, REAL, VIEW, ORDER, SCALE, TERMS, END, ROLL, GATHER };
-  enum Flag : int64_t { CENTRED = 1, CORNER = 2, PACKED = 4 };
+  enum Flag : int64_t { CENTRED = 1, CORNER = 2, PACKED = 4, BLENDED = 8 };
 
   int64_t kind, adjoint, flags;
   int64_t type; ///< `Number` of the weights; how far a roll goes
@@ -51,6 +51,12 @@ struct Factor {
                        ///< table of int32, whose strides are then those behind the matrix,
                        ///< and the length of a line for a table of runs, else 0 (`Mix`)
   double value[2];     ///< of a scale
+  // BLENDED: the matrix of a place is a sum over some that are given, times weights of the
+  // place, and is made where it is used.  `axes`: the address of the weights, 0, how many
+  // matrices, entries from one to the next, entries from the weights of one to those of
+  // the next (0: a real field, whose cubic between the four nearest matrices the weights
+  // are), and the weights' `Number`; `strides` behind the matrix: those of the weights;
+  // `value`: the field at the first matrix, and matrices in one of its units.
   // GATHER reads the first `type` axes from `axis` on at the places a table names, one for
   // each entry of the same axes of the output, -1 for none.  Its adjoint adds up what
   // came from a place, so the table is given the other way about too.  `data`: the
@@ -74,6 +80,19 @@ struct Weight {
   unsigned number = COMPLEX;
 };
 
+/// The weights with which some matrices make that of a place (`Factor::BLENDED`).
+struct Blend {
+  const char *data = nullptr; ///< null: the matrices are there themselves
+  int64_t count = 0, matrix = 0; ///< how many matrices, and bytes from one to the next
+  int64_t next = 0;              ///< bytes from the weights of one to those of the next; 0: a field
+  unsigned number = REALS;
+  float first = 0, by = 1;
+  bool same(const Blend &o) const { // but for where they lie
+    return (nullptr == data) == (nullptr == o.data) && count == o.count && matrix == o.matrix &&
+           next == o.next && number == o.number && first == o.first && by == o.by;
+  }
+};
+
 struct Matrix {
   const char *data = nullptr;
   int64_t row = 0, column = 0; ///< bytes
@@ -82,6 +101,7 @@ struct Matrix {
   bool packed = false;
   const int32_t *kept = nullptr; ///< the entry of a place, below zero for none; `s` is of this
   int64_t line = 0, begin = 0;   ///< of a table of runs: a line's length, where the pass begins
+  Blend blend;                   ///< `s` is of its weights
 };
 
 /// The table of a `Factor::GATHER`, over axes `begin` to `end`.
@@ -174,6 +194,7 @@ struct Token {
   bool packed = false;
   const int32_t *kept = nullptr;
   int64_t line = 0;
+  Blend blend;
   std::vector<int64_t> moved; ///< which image of the input an image of the output is
   int axis = 0;
   int64_t length = 0;
@@ -189,7 +210,7 @@ struct Token {
            wider == o.wider && narrower == o.narrower && number == o.number && s == o.s &&
            outer == o.outer && inner == o.inner && to == o.to && from == o.from &&
            row == o.row && column == o.column && packed == o.packed && line == o.line &&
-           (nullptr == kept) == (nullptr == o.kept) && axis == o.axis &&
+           (nullptr == kept) == (nullptr == o.kept) && blend.same(o.blend) && axis == o.axis &&
            length == o.length && forward == o.forward && centred == o.centred &&
            table.begin == o.table.begin && table.end == o.table.end;
   }
@@ -587,8 +608,21 @@ struct Maker {
         t.kind = Token::MIX;
         t.data = g.data;
         t.packed = g.flags & Factor::PACKED;
-        t.kept = reinterpret_cast<const int32_t *>(g.axes[0]);
-        t.line = g.axes[1];
+        if (g.flags & Factor::BLENDED) {
+          Blend &b = t.blend;
+          b.data = reinterpret_cast<const char *>(g.axes[0]);
+          b.count = g.axes[2];
+          b.matrix = g.axes[3] * bytes_of(unsigned(g.type));
+          b.number = unsigned(g.axes[5]);
+          b.next = g.axes[4] * bytes_of(b.number);
+          b.first = float(g.value[0]);
+          b.by = float(g.value[1]);
+          if (b.next == 0 && b.count < 4)
+            return no("a cubic between fewer than four matrices");
+        } else {
+          t.kept = reinterpret_cast<const int32_t *>(g.axes[0]);
+          t.line = g.axes[1];
+        }
         if (t.line != 0 && t.line != go[2])
           return no("the spatial axes are taken apart");
         t.outer = product(g.in, g.axis);
@@ -889,6 +923,7 @@ struct Maker {
         // A matrix, then what lies along its rows, then one back.
         const size_t other = next_core(end);
         if (!t.packed && t.from <= limits.most && other < n && tokens[other].kind == Token::MIX && !tokens[other].packed &&
+            (nullptr == t.blend.data) == (nullptr == tokens[other].blend.data) &&
             alone(end, other) && weights(end, other) <= limits.weights &&
             tokens[other].from == t.to && tokens[other].to == t.from &&
             tokens[other].outer == t.outer && tokens[other].inner == t.inner)
@@ -913,7 +948,9 @@ struct Maker {
         const auto &b = tokens[cores[j].begin];
         const Window &w = window[cores[i].begin], &v = window[cores[j].end];
         const int64_t images = matrix ? tokens[cores[i + 1].begin].from : 1;
-        const bool same = a.axis == 2 && b.axis == 2 && a.forward && !b.forward &&
+        // The matrix of a place is made in a pass of its own, once for all coils.
+        const bool made = matrix && tokens[cores[i + 1].begin].blend.data;
+        const bool same = !made && a.axis == 2 && b.axis == 2 && a.forward && !b.forward &&
                           a.centred == b.centred && a.length == b.length && w.n == v.n &&
                           w.lo[2] == 0 && v.lo[2] == 0;
         const bool kept = !matrix || tokens[cores[i + 1].end - 1].to == images;
@@ -1082,7 +1119,13 @@ struct Maker {
     int64_t at = offset_of(t, inner);
     for (int d = 0; d < 3; ++d)
       at += window[k].lo[d] * t.s[d];
-    m.data = t.data + (t.kept ? 0 : at * bytes_of(t.number));
+    m.blend = t.blend;
+    if (t.blend.data) {
+      m.data = t.data;
+      m.blend.data += at * bytes_of(t.blend.number);
+    } else {
+      m.data = t.data + (t.kept ? 0 : at * bytes_of(t.number));
+    }
     m.kept = t.kept ? t.kept + at : nullptr;
     m.line = t.line;
     m.begin = t.line ? window[k].lo[2] : 0;
@@ -1498,7 +1541,8 @@ inline bool goes_on(const Pass &a, const Pass &b, const Pass &c, int64_t i) {
   for (size_t k = 0; ok && k < a.matrices.size(); ++k) {
     const Matrix &u = a.matrices[k], &v = b.matrices[k], &w = c.matrices[k];
     ok = u.s == w.s && u.row == w.row && u.column == w.column && u.number == w.number &&
-         u.packed == w.packed && u.line == w.line && u.begin == w.begin &&
+         u.packed == w.packed && u.line == w.line && u.begin == w.begin && u.blend.same(w.blend) &&
+         w.blend.data - u.blend.data == i * (v.blend.data - u.blend.data) &&
          w.data - u.data == i * (v.data - u.data) && w.kept - u.kept == i * (v.kept - u.kept);
   }
   return ok;

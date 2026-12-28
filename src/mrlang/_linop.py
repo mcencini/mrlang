@@ -1325,6 +1325,83 @@ class Matrices(_Weighted):
         )
 
 
+class Blend(LinearOperator):
+    """A matrix along ``axis`` for every place, made where it is applied: a sum of a few
+    ``matrices`` ``(count, out, in)`` that all places share, with weights of the place.
+
+    ``weights`` ``(count, *trailing)`` are given, or follow from ``field``, one real
+    number a place ``(*trailing)``: the matrices are then those at ``first``, ``first +
+    step``, ..., and a cubic between the four nearest is taken.  So the phase of a field
+    beside a basis takes one real image instead of a matrix of images.  Beyond the ends
+    the matrix stays that of the end.
+
+    It has no kernel of its own: the passes of ``_composed.py`` take it.
+    """
+
+    _native = _into = True
+    _label = "a matrix a place, made as it is applied"
+
+    def __init__(
+        self,
+        matrices: torch.Tensor,
+        ishape: Sequence[int],
+        axis: int = 0,
+        field: torch.Tensor | None = None,
+        weights: torch.Tensor | None = None,
+        first: float = 0.0,
+        step: float = 1.0,
+    ) -> None:
+        self.ishape = tuple(ishape)
+        self.axis = axis % len(self.ishape)
+        behind = self.ishape[self.axis + 1 :]
+        if (field is None) == (weights is None):
+            raise ValueError("a field or weights say which matrix a place has")
+        count = len(matrices)
+        if matrices.dim() != 3 or matrices.shape[2] != self.ishape[self.axis]:
+            raise ValueError(
+                f"matrices of {tuple(matrices.shape)} do not apply along axis "
+                f"{self.axis} of {self.ishape}"
+            )
+        given = weights if field is None else field
+        given = given.resolve_conj().resolve_neg()
+        if field is None and len(given) != count:
+            raise ValueError(f"{len(given)} weights for {count} matrices")
+        if field is not None and (count < 4 or given.is_complex()):
+            raise ValueError("a real field, and at least four matrices along it")
+        kind = torch.complex64 if given.is_complex() else torch.float32
+        given = given.to(kind)
+        lead = 1 if field is None else 0
+        trail = given.dim() - lead
+        if trail > len(behind) or given.shape[lead:] != behind[len(behind) - trail :]:
+            raise ValueError(
+                f"weights of {tuple(given.shape)} do not match the input {self.ishape}"
+            )
+        self.field = given if field is not None else None
+        self.weights = given if field is None else None
+        # A column after the other: the processor makes a matrix as it lies there.
+        matrices = matrices.to(torch.complex64).resolve_conj().resolve_neg()
+        self.matrices = matrices.mT.contiguous().to(given.device)
+        self.first, self.step, self.adjoint = float(first), float(step), False
+        self.oshape = (*self.ishape[: self.axis], matrices.shape[1], *behind)
+
+    def _reversed(self) -> LinearOperator:
+        return self._turned()
+
+    def _apply_native(self, x: torch.Tensor, out=None) -> torch.Tensor:
+        from . import _composed
+
+        key = "blended", x.device
+        if key not in self._kept:
+            self._kept[key] = _composed.composed(self, x.device)
+        passes = self._kept[key]
+        if isinstance(passes, str):
+            raise _composed.missing(self, passes)
+        return passes._apply_native(x, out)
+
+    def _name(self) -> str:
+        return f"Blend{'.H' if self.adjoint else ''}"
+
+
 class RealPart(LinearOperator):
     """Drops the imaginary part of the first ``count`` entries of the leading
     axis and passes the others through.
