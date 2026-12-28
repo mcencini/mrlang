@@ -22,6 +22,7 @@ section IV; BART's users, who transform the readout and loop over it.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import ctypes
 import math
@@ -239,20 +240,22 @@ class _Alone:
 
     #: What all of them work in, one at a time: nothing stays there between two parts.
     _room = torch.empty(0, dtype=torch.uint8)
-    _lock = threading.Lock()
+    lock = threading.Lock()
 
     def __init__(self, flat, size: int, real, weight) -> None:
+        self.count = flat.count
         maps, image = flat.room(size, "meta"), (size, *flat.image[1:])
         arrays = [(maps.shape, maps.dtype), *[(image, torch.complex64)] * 2]
+        sizes = [math.prod(shape) * dtype.itemsize for shape, dtype in arrays]
         ends = [0]
-        for shape, dtype in arrays:
-            ends.append(-(-(ends[-1] + math.prod(shape) * dtype.itemsize) // 64) * 64)
+        for some in sizes:
+            ends.append(-(-(ends[-1] + some) // 64) * 64)
         if len(_Alone._room) < ends[-1]:
             _Alone._room = torch.empty(ends[-1], dtype=torch.uint8)
         self._own = _Alone._room
         room, *vectors = (
-            self._own[at : at + math.prod(shape) * dtype.itemsize].view(dtype).view(shape)
-            for at, (shape, dtype) in zip(ends, arrays, strict=False)
+            self._own[at : at + some].view(dtype).view(shape)
+            for at, some, (shape, dtype) in zip(ends, sizes, arrays, strict=False)
         )
         normal = flat.around(room, flat.between)
         normal._whole = True
@@ -283,21 +286,9 @@ def alone(op: LinearOperator, x: torch.Tensor, out=None, add=False):
     """``op(x)`` of a normal operator and an image as it lies on a processor, a few places
     at a time in the order that suits the kernels; None to run it as it is written.  A
     solve has all its arrays in that order (``_layout.plan``); a step of a network, or of
-    a loop in PyTorch, has a product to itself.  ``out``, ``add``: see ``_apply._run``."""
-    if x.device.type != "cpu" or op.ishape != op.oshape or op.__dict__.get("_whole"):
-        return None
-    asked, factors = _asked(), op._factors()
-    if not asked or len(factors) < 5:
-        return None
-    key = "alone", torch.get_num_threads(), asked
-    seen = _layout._written(factors)
-    if seen is None or not _Alone._lock.acquire(blocking=False):
-        return None
-    try:
-        was, made = op._kept.get(key, (None, None))
-        if was != seen or (made is not None and not made.there()):
-            made = _alone(op, asked)
-            op._kept[key] = seen, made
+    a loop in PyTorch, has a product to itself.  ``out``, ``add``: see ``_apply._run``.
+    """
+    with _alone(op, x.device) as made:
         if made is None:
             return None
         x = x.contiguous()
@@ -305,18 +296,45 @@ def alone(op: LinearOperator, x: torch.Tensor, out=None, add=False):
             out, add = torch.empty_like(x), False
         made.run(x, out, add)
         return out
+
+
+def alone_in_solves(op: LinearOperator, device) -> bool:
+    """Whether a solver that has its arrays as they lie takes this product so too.  Not
+    that of one image, whose kernel does part of the solver's sums meanwhile."""
+    with _alone(op, device) as made:
+        return made is not None and made.count > 1
+
+
+@contextlib.contextmanager
+def _alone(op: LinearOperator, device):
+    """The ``_Alone`` of ``op``, for as long as nobody else works in its arrays; or None."""
+    asked, factors = _asked(), op._factors()
+    laid = op.__dict__.get("_whole") or op.__dict__.get("_in_lines")
+    normal = device.type == "cpu" and op.ishape == op.oshape and len(factors) >= 5
+    seen = _layout._written(factors) if asked and normal and not laid else None
+    if seen is None or not _Alone.lock.acquire(blocking=False):
+        yield None
+        return
+    try:
+        budget = _stream.given_budget() or 0
+        key = "alone", torch.get_num_threads(), asked, budget
+        was, made = op._kept.get(key, (None, None))
+        if was != seen or (made is not None and not made.there()):
+            made = _made_alone(op, asked, budget)
+            op._kept[key] = seen, made
+        yield made
     finally:
-        _Alone._lock.release()
+        _Alone.lock.release()
 
 
-def _alone(op: LinearOperator, asked: int) -> _Alone | None:
+def _made_alone(op: LinearOperator, asked: int, budget: int) -> _Alone | None:
     inner, real, weight = _layout.about_image(op)
     flat = _layout._flat(inner)
     if flat is None:
         return None
     size = extension().alone_at_once(
         *(flat.image[0], flat.image[-2:], flat.coils, flat.count),
-        *(torch.get_num_threads(), asked if asked > 1 else 0),
+        *(torch.get_num_threads(), budget, asked if asked > 1 else 0),
     )
     return _Alone(flat, size, real, weight) if size else None
 

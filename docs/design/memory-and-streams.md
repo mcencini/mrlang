@@ -94,6 +94,29 @@ the last bit:
 | `fista`, wavelets joint over the series, 5 iterations | 2.7 s, 942 MiB | 1.9 s, 348 MiB |
 | `admm`, total variation along the series, 3 x 4 iterations | 9.3 s, 1079 MiB | 6.6 s, 533 MiB |
 
+### A product on its own, a few places at a time
+
+Where the pattern is alike along the readout, a solve has all its arrays with that axis in
+front, and its products are planes that stay in a core's cache (`_layout.py`). A product that
+a step of a network or a loop in PyTorch asks for has no such solve around it. On a processor
+it goes a few places after others all the same (`_places.alone`; the loop is `each` in
+`runtime/solvers.h`): the maps and the image of these places are brought into arrays that all
+operators share, 16 MiB of maps at most but a place for each thread (`cost::alone_at_once`),
+and the answer is written, or added, where it belongs. A solver whose arrays stay as they
+lie, as with a prior of one's own, takes its products so where there are coefficients.
+
+Four cores, 8 coils, first the volume as it lies:
+
+| | as it lies | a few places at a time |
+| --- | --- | --- |
+| 160^3 | 89 ms | 47 ms |
+| rank 4, 48 x 96^2 | 46 ms, 14 MiB | 16 ms, under 1 MiB |
+| rank 4, 64 x 192^2, bfloat16 maps | 301 ms, 322 MiB | 112 ms, under 1 MiB |
+| the same, maps as k-space kernels | 315 ms, 564 MiB | 125 ms, under 1 MiB |
+| rank 4, 48 x 96^2, `fista`, a prior of one's own, 8 iterations | 463 ms | 173 ms |
+
+`MRLANG_PLACES=0` leaves every product as it lies.
+
 ### Which of a solver's arrays wait on the host
 
 Conjugate gradients hold x, r, p and q on the card, and x, then r, wait in page-locked host

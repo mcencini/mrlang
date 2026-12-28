@@ -550,7 +550,7 @@ PyMethodDef functions[] = {
     answers<mrlang::cost::model_apart>("model_apart", "model_apart(points, budget)"),
     answers<mrlang::cost::series_apart>("series_apart", "series_apart(card, points)"),
     answers<mrlang::cost::alone_at_once>("alone_at_once", "alone_at_once(places, plane, coils, "
-                                                          "count, threads, asked)"),
+                                                          "count, threads, budget, asked)"),
     answers<mrlang::cost::sets_apart>("sets_apart", "sets_apart(points, budget)"),
     answers<mrlang::cost::segments_stacked>("segments_stacked", "segments_stacked(segments, "
                                                                 "samples, voxels, axes, budget, card)"),

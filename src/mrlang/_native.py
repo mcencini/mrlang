@@ -396,6 +396,11 @@ class Program:
             if found is not None and found.block is not None:
                 self._add(found.block, x, y)  # a series, an image after the other
                 return
+            from . import _places  # made on top of this
+
+            if _places.alone_in_solves(op, self.device):
+                self._through(op, x, y, "runs a few places at a time")
+                return
         apart = _apply._parts(op, self.device, self.pool.dtype) is not None
         split = None if apart else _stream.find_split(op)
         if split is not None and not _stream.choose(split, self.device).whole:

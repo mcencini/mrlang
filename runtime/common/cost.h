@@ -392,11 +392,12 @@ inline int64_t places_at_once(bool card, int64_t places, const Shape &plane, int
 /// product as it lies and with 4, 8 and 16 places: 48 x 96^2, rank 4 52, 23, 24, 20;
 /// 32 x 128^2, rank 6 101, 47, 51, 51; 16 x 256^2, rank 4 140, 68, 72, 83; 160^3 95, 65,
 /// 49, 44; 32 x 256^2 38, 26, 26, 30.  Below ALONE entries of all coils' images the
-/// loop around the parts is most of what there is to gain.
+/// loop around the parts is most of what there is to gain.  `budget`: bytes that the
+/// program was given, or 0; of those, a quarter at most.
 constexpr int64_t ROOM = 16 << 20, ALONE = 1 << 18;
 
 inline int64_t alone_at_once(int64_t places, const Shape &plane, int64_t coils, int64_t count,
-                             int64_t threads, int64_t asked) {
+                             int64_t threads, int64_t budget, int64_t asked) {
   if (asked > 0)
     return std::min(asked, places);
   const int64_t flat = entries(plane);
@@ -404,7 +405,11 @@ inline int64_t alone_at_once(int64_t places, const Shape &plane, int64_t coils, 
     return 0;
   if (threads > 1 && 3 * places < 2 * threads * ((places + threads - 1) / threads))
     return 0;
-  const int64_t fit = ROOM / (COMPLEX * coils * flat) / threads;
+  const int64_t one = COMPLEX * coils * flat;
+  const int64_t room = budget > 0 ? std::min(ROOM, budget / 4) : ROOM;
+  if (budget > 0 && std::min(threads, places) * one > room)
+    return 0;
+  const int64_t fit = room / one / threads;
   return std::min(places, threads * std::clamp<int64_t>(fit, 1, AT_ONCE));
 }
 
