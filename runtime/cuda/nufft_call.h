@@ -5,16 +5,19 @@
 #include <cstdint>
 #include <string>
 
+#include "../common/nufft_maps.h"
+
 struct MrlangTransform {
   int adjoint, add;    // add: to what the output holds
   int transforms;      // coils, or images of a batch
-  void *image;         // one image if there are maps, otherwise one a transform
+  void *image;         // image sets if there are maps, otherwise one a transform
   void *samples;       // transforms x count, complex
-  const void *maps;    // transforms x voxels, or null
+  const void *maps;    // strided voxelwise matrix, or null
   const void *weights; // count, complex, or null; conjugated in the adjoint
   float scale;
   void *room;          // `mrlang_sense_room` bytes on the card, for this call
   void *stream;
+  MrlangMapLayout layout; // used only with maps
 };
 
 // How a transform is made, for measurements (`mrlang_cuda_nufft_tune`).
