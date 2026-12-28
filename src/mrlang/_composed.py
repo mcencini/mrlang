@@ -420,8 +420,9 @@ def _apart(op: LinearOperator, device: torch.device) -> bool:
                         return True
         # Coil images that a kernel writes and one of another sort reads: all of them,
         # where the passes have one.
-        if run and held[-1] > least and not all(map(_pointwise, order[at:])):
-            return True
+        if run and held[-1] > least:
+            if not any(all(map(_pointwise, p)) for p in (order[:at], order[at:])):
+                return True
     return False
 
 
