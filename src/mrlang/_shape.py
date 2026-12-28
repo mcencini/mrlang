@@ -47,6 +47,10 @@ class _Rearranges(_Moves):
         """``w`` of the output's shape as the input has it, without a copy."""
         raise NotImplementedError
 
+    def _under(self, count: int) -> _Rearranges:
+        """The same behind an axis of ``count``."""
+        raise NotImplementedError
+
     def _before(self, weights: LinearOperator) -> torch.Tensor | None:
         adjoint = isinstance(weights, _Adjoint)
         w = as_given(bare(weights.op if adjoint else weights)).expand(self.oshape)
@@ -94,6 +98,9 @@ class Permute(_Rearranges):
             return None
         return True, lambda n, take: Permute((n, *self.ishape[1:]), self.order)
 
+    def _under(self, count: int) -> LinearOperator:
+        return Permute((count, *self.ishape), (0, *(o + 1 for o in self.order)))
+
     def _looked_at(self, w: torch.Tensor) -> torch.Tensor:
         return w.permute(sorted(range(len(self.order)), key=self.order.__getitem__))
 
@@ -126,6 +133,9 @@ class Reshape(_Rearranges):
             return None
         shapes = self.oshape[1:], self.ishape[1:]
         return True, lambda n, take: Reshape(*((n, *shape) for shape in shapes))
+
+    def _under(self, count: int) -> LinearOperator:
+        return Reshape((count, *self.oshape), (count, *self.ishape))
 
     def _looked_at(self, w: torch.Tensor) -> torch.Tensor:
         return w.view(self.ishape)

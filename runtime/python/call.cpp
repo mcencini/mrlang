@@ -548,11 +548,12 @@ PyMethodDef functions[] = {
     answers<mrlang::cost::divided>("divided", "divided(spatial, rank, real, item, count, maps, "
                                               "budget, lean): axes"),
     answers<mrlang::cost::model_apart>("model_apart", "model_apart(points, budget)"),
+    answers<mrlang::cost::series_apart>("series_apart", "series_apart(card, points)"),
     answers<mrlang::cost::sets_apart>("sets_apart", "sets_apart(points, budget)"),
     answers<mrlang::cost::segments_stacked>("segments_stacked", "segments_stacked(segments, "
-                                                                "samples, voxels, axes, budget)"),
+                                                                "samples, voxels, axes, budget, card)"),
     answers<mrlang::cost::segments_in_cache>("segments_in_cache", "segments_in_cache(segments, "
-                                                                  "points)"),
+                                                                  "points, budget, card)"),
     python<arrange_places>("places", "places(products, priors, terms, solve, asked, order): which of "
                                      "the products, and so many places at a time; 0 for all"),
     python<arrange_apart>("apart_on_card", "apart_on_card(product, solve, whole, few, size, maps, "
@@ -560,12 +561,15 @@ PyMethodDef functions[] = {
                                            "places at a time, by the seconds of a product"),
     python<arrange_ordered>("ordered", "ordered(product, priors, solve, trips, order, gathered): 0 "
                                        "as they lie, 1 with a copy of the maps, 2 gathering them"),
-    answers<mrlang::cost::items_at_once>(
-        "items_at_once", "items_at_once(card, items, each, whole, vectors, threads, "
-                         "asked): of a solve; 0 for all"),
-    answers<mrlang::cost::lent_on_card>("lent_on_card", "lent_on_card(applications)"),
-    answers<mrlang::cost::copied_on_card>("copied_on_card",
-                                          "copied_on_card(applications, copy, points, spare)"),
+    answers<mrlang::arrange::open>("may_part", "may_part(applications, asked): whether a solve "
+                                               "may go a few places at a time at all"),
+    python<arrange_items>("items", "items(count, each, whole, solve, asked): so many frames, "
+                                   "phases or contrasts at a time; 0 for all"),
+    python<arrange_fits>("fits", "fits(product, solve, asked, order): so many places of a fit "
+                                 "of a signal model at a time; 0 for all"),
+    python<arrange_turned>("turned_on_card", "turned_on_card(applications, copy, points, spare, "
+                                             "copies, lend, asked): the maps as they lie, 1 with "
+                                             "a copy of them, 3 turned where they lie"),
     answers<mrlang::cost::line>("line", "line(n, library): nanoseconds a point"),
     answers<mrlang::cost::zero_filled>("zero_filled", "zero_filled(n, library): a length"),
     answers<mrlang::cost::by_sets>("by_sets", "by_sets(spatial, whole, library): nanoseconds"),
@@ -625,6 +629,8 @@ PyMethodDef functions[] = {
                                                      "machine): whether it is faster on a card"),
     answers<mrlang::indexed::canonicalize>("indexed_lines_table", "indexed_lines_table: canonicalize "
                                                                  "sampled phase indices and weights"),
+    answers<readout_convolution>("readout_convolution", "readout_convolution(matrix, n, length, out): "
+                                                        "whether a readout's step is a convolution"),
     {nullptr, nullptr, 0, nullptr}};
 
 PyModuleDef definition = {PyModuleDef_HEAD_INIT,

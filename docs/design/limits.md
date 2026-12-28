@@ -157,6 +157,13 @@ Four cases can only be estimated:
 - **Convolutions of large networks**: NVIDIA's, within 1.2 times of the least.
 - **Tuning kernels of volumes by blocks and registers**: a quarter at most is left.
 
+- A transform in three trips for volumes with a basis, counted twice. It needs coefficients
+  innermost and one column in shared memory, 99 KiB at most. At rank 4 192^3 just fits; at
+  256^3 the two widths may be 12 each, and their product has to reach 256.
+- The signal model joined with the image's passes. Its derivative is in the encoding's kernels
+  already (`model-kernels.md`), and `J^H E^H E J` takes about 12 % more than `E^H E` for 8
+  echoes. A threshold in FISTA's last store would save about 3 % at 256^3.
+
 ## Before asking for time on the A40
 
 Two checks find most slow kernels on any processor.

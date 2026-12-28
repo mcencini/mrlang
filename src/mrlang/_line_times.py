@@ -1044,10 +1044,11 @@ class Apart:
         if self.train is not None:
             self.at_once = min(own.nx, PLACES * _shared(self.train.count))
 
-    def said(self, phased: bool = False) -> tuple:
+    def said(self, phased: bool = False, folds: bool = False) -> tuple:
         """`Product` of runtime/common/arrange.h: always a few places at a time, as the
         whole volume makes the matrices anew every time."""
-        return self.order, self.image, self.coils, 1, 0, self.at_once, False, phased
+        shape = self.order, self.image, self.coils, 1, 0
+        return *shape, self.at_once, False, phased, folds
 
     def room(self, places: int, device) -> tuple:
         own = self.own
