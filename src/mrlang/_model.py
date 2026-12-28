@@ -18,7 +18,7 @@ from collections.abc import Callable
 
 import torch
 
-from . import _fits, _native, _stream
+from . import _fits, _formula, _native, _stream
 from ._algebra import Identity
 from ._autograd import Once, recorded, tracked
 from ._joint import FrameByFrame
@@ -57,6 +57,10 @@ class SignalModel(NonlinearOperator):
     def __init__(self, model: Callable[[torch.Tensor], torch.Tensor]) -> None:
         self.model = model
         self._contrasts: int | None = None
+        #: Whether the model may be an equation that the runtime can work out.
+        self._readable = not any(
+            hasattr(model, name) for name in ("jacobian", "A_jvp", "A_vjp")
+        )
 
     def _check(self, x: torch.Tensor) -> None:
         pass
@@ -64,11 +68,24 @@ class SignalModel(NonlinearOperator):
     def _frames_first(self, y: torch.Tensor) -> torch.Tensor:
         return torch.movedim(y, -1, 0).to(torch.complex64).contiguous()
 
+    def _formula(self, x: torch.Tensor) -> _formula.Formula | None:
+        """The model as the arithmetic of one voxel.  It is read anew every time, in a
+        millisecond or two, as what it closes over may have changed."""
+        if not self._readable or not _formula.serves(x):
+            return None
+        found = _formula.read(self.model, x)
+        self._readable = found is not None
+        return found
+
     def _evaluate(self, x: torch.Tensor) -> torch.Tensor:
-        return self._frames_first(self.model(x))
+        f = self._formula(x)
+        return self._frames_first(self.model(x)) if f is None else f.signal(x)
 
     def _dense(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """The images, and the matrices ``(contrasts, channels, *spatial)``."""
+        f = self._formula(x)
+        if f is not None:
+            return f.signal(x), f.matrix(x)
         y = self._evaluate(x)
         if hasattr(self.model, "jacobian"):
             J = self.model.jacobian(x)  # (*spatial, channels, contrasts)
@@ -89,23 +106,31 @@ class SignalModel(NonlinearOperator):
     def _evaluate_and_linearize(self, x: torch.Tensor):
         x = x.detach()
         with torch.no_grad():
-            spatial, channels = tuple(x.shape[:-1]), x.shape[-1]
+            f = self._formula(x)
+            if f is not None:
+                held = _formula.Derivative(f, x, lambda x: self._held(f.matrix(x)))
+                return f.signal(x), held
             if self._contrasts is None:
                 self._contrasts = self._evaluate(x).shape[0]
             if 8 * self._contrasts * x.numel() > jacobian_room(x.device):
                 y = self._evaluate(x)
                 return y, self._per_application(x, tuple(y.shape))
             y, J = self._dense(x)
-        first = (channels, *spatial)
+        return y, self._held(J)
+
+    @staticmethod
+    def _held(J: torch.Tensor) -> LinearOperator:
+        """The derivative of matrices ``(contrasts, channels, *spatial)``."""
+        channels, *spatial = first = tuple(J.shape[1:])
         # The compiled kernels want the channels first.
         turn = TorchOp(
             lambda d: torch.movedim(d, -1, 0).to(torch.complex64).contiguous(),
-            tuple(x.shape),
+            (*spatial, channels),
             first,
             adjoint=lambda v: torch.movedim(v, 0, -1).real.contiguous(),
             name="Channels first",
         )
-        return y, Mix(J.contiguous(), first, axis=0) @ RealPart(first, channels) @ turn
+        return Mix(J.contiguous(), first, axis=0) @ RealPart(first, channels) @ turn
 
     def linearize(self, x: torch.Tensor) -> LinearOperator:
         """The derivative at ``x``, from real parameter updates ``(*spatial,
@@ -127,7 +152,8 @@ class SignalModel(NonlinearOperator):
         )
 
     def _describe(self, device: str) -> list[str]:
-        return [f"{self!r}  [the model's own code, not compiled by mrlang]"]
+        how = "read as an equation where it is one, else the model's own code"
+        return [f"{self!r}  [{how}]"]
 
     def __repr__(self) -> str:
         name = getattr(self.model, "__name__", type(self.model).__name__)
@@ -500,6 +526,9 @@ class _Problem:
         return s, self.E.N(s) if self.E is not None else s, J
 
     def normal(self, J: LinearOperator) -> LinearOperator:
+        N = None if self.E is None else self.E.N
+        if _formula.Normal.serves(J, N):
+            return _formula.Normal(J, N)
         return J.N if self.E is None else J.H @ self.E.N @ J
 
 

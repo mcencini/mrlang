@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "cost.h"
+#include "machines.h"
 
 namespace mrlang::arrange {
 
@@ -74,8 +75,10 @@ inline std::pair<int, int64_t> places(const std::vector<Product> &products,
     const int64_t all = p.image[0];
     if (p.at_once > 0 && asked <= 0)
       return {int(k), std::min(p.at_once, all)};
-    // Neither its size nor the memory of the solver's vectors speaks for a sum as it lies.
-    const double vectors = p.several ? std::numeric_limits<double>::infinity() : s.vectors;
+    // On a processor neither its size nor the memory of the solver's vectors speaks for a
+    // sum as it lies.  A card takes as many places as fill it, of a sum too.
+    const double vectors =
+        p.several && !s.card ? std::numeric_limits<double>::infinity() : s.vectors;
     const Shape plane(p.image.end() - 2, p.image.end());
     int64_t size = cost::places_at_once(s.card, all, plane, p.coils, p.count, vectors,
                                         s.applications, s.threads, s.budget, asked);
@@ -88,6 +91,35 @@ inline std::pair<int, int64_t> places(const std::vector<Product> &products,
     return {int(k), size};
   }
   return {0, 0};
+}
+
+/// A solve on a card, one way or the other: seconds of its products, all places of the
+/// image together.
+struct Products {
+  double whole = 0, few = 0;
+};
+
+/// Bytes that move for a byte of the coil maps when places are brought into an array of
+/// their own, and those more with a weight of the image: that is PyTorch's.  A40, 8 coils,
+/// 192^3 and 256^3: 11 and 27 ms a solve more for a phase, with maps of 432 and 1024 MiB.
+constexpr double BROUGHT = 4, WEIGHED = 14;
+
+/// Whether a card solves for so many places at a time, rather than for all as they lie:
+/// what is faster, and of about equals (`machines::taken`) what holds less.  `memory`:
+/// bytes a second.  `maps`: bytes of all of them.  `terms`: of a sum, which each have a
+/// weight of the image if there is one: the whole has a pass over the image for it on
+/// either side of every product, the places have it in their maps.
+inline bool apart_on_card(const Product &p, const Solve &s, const Products &one, int64_t size,
+                          int64_t maps, int64_t terms, double memory) {
+  const double image = cost::COMPLEX * double(cost::entries(p.image));
+  const double weights = p.phased ? 6 * image * double(terms) / memory : 0;
+  const double bring = (BROUGHT + (p.phased ? WEIGHED : 0)) * double(maps * terms) / memory;
+  const double times = double(s.applications);
+  const double places = double(size) * image / double(p.image[0]);
+  const double own = places * (s.vectors + 2 + double(p.coils) / double(p.count));
+  const double whole = image * (s.vectors + (p.phased ? 2 : 0));
+  return machines::taken({times * one.few + bring, times * (one.whole + weights)},
+                         {int64_t(own), int64_t(whole)}) == 0;
 }
 
 enum class Maps : int { AsTheyLie, Copied, Gathered };

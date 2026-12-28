@@ -220,6 +220,93 @@ def mix(w: np.ndarray, axis: int, packed: bool) -> Operator:
     return Operator(lambda x: run(w, x), lambda y: run(turned, y))
 
 
+def mix_over(w: np.ndarray, axis: int, over: int) -> Operator:
+    """A matrix for each entry of the ``over`` axes before its own."""
+    w = np.moveaxis(w, (over, over + 1), (0, 1))  # (out, in, over.., behind..)
+
+    def run(m, x):
+        x = np.moveaxis(x, axis, 0)
+        behind = m.reshape(
+            *m.shape[: 2 + over],
+            *(1,) * (x.ndim + 1 - axis - m.ndim + over),
+            *m.shape[2 + over :],
+        )
+        behind = np.expand_dims(behind, tuple(range(2, 2 + axis - over)))
+        return np.moveaxis((behind * x).sum(1), 0, axis)
+
+    turned = w.conj().swapaxes(0, 1)
+    return Operator(lambda x: run(w, x), lambda y: run(turned, y))
+
+
+def spread(w: np.ndarray, places: np.ndarray, runs: bool, last: int) -> np.ndarray:
+    """A matrix kept at some places, written out at all of them."""
+    if not runs:
+        return np.where(places < 0, 0, w[:, np.maximum(places, 0)])
+    out = np.zeros((len(w), *places.shape[:-1], last), complex)
+    for line in np.ndindex(*places.shape[:-1]):
+        begin, said = (int(v) for v in places[line])
+        for i in range(said >> 16):
+            at = ((said & 0xFFFF) + i) % last
+            out[(slice(None), *line, at)] = w[:, begin + i]
+    return out
+
+
+def joint(jac: np.ndarray, images: np.ndarray, maps: np.ndarray) -> Operator:
+    """The derivative of ``maps[c] images[t]`` by the parameters and the maps."""
+    n = jac.shape[1]
+
+    def there(x):
+        series = np.einsum("tp...,p...->t...", jac, x[:n])
+        return maps[:, None] * series + images * x[n:, None]
+
+    def back(y):
+        series = (maps.conj()[:, None] * y).sum(0)
+        moved = np.einsum("tp...,t...->p...", jac.conj(), series)
+        return np.concatenate([moved, (images.conj() * y).sum(1)])
+
+    return Operator(there, back)
+
+
+def wavelet_step(filters: np.ndarray, axis: int, extents: list[int]) -> Operator:
+    """The low half of a block and then the high, on a block that is periodic."""
+    n = extents[axis]
+    matrix = np.zeros((n, n))
+    for c, k, j in np.ndindex(2, n // 2, filters.shape[1]):
+        matrix[c * (n // 2) + k, (2 * k + j) % n] += filters[c, j]
+    block = tuple(slice(e) for e in extents)
+
+    def run(m, x):
+        out = np.array(x)
+        out[block] = _along(m, x[block], axis)
+        return out
+
+    return Operator(lambda x: run(matrix, x), lambda y: run(matrix.T, y))
+
+
+def echo_train(field, runs, weights, steps, folds: int) -> Operator:
+    """The lines ``(.., r, k, l, x)`` of runs that go on evenly from their middle."""
+    (nz, ny, nx), (shots, lines) = field.shape, weights.shape
+    on = 2 * np.arange(lines) - (lines - 1)  # half steps from the middle
+    times = runs[:, :1] + on * steps[0]
+    ky, kz = ((runs[:, [i]] + on * steps[i]) / 2 for i in (1, 2))
+    z, y = (np.arange(n) - n // 2 for n in (nz, ny))
+    turns = field[..., None, None] * times
+    turns -= (y[:, None, None] * ky / ny)[None, :, None]
+    turns -= (z[:, None, None] * kz / nz)[:, None, None]
+    phase = weights * np.exp(2j * np.pi * turns)  # (z, y, x, shot, line)
+    phase = phase.reshape(folds, nz // folds, ny, nx, shots, lines)
+
+    def there(x):
+        x = x.reshape(*x.shape[:-3], folds, nz // folds, ny, nx)
+        return np.einsum("qryxkl,...qryx->...rklx", phase, x)
+
+    def back(y):
+        x = np.einsum("qryxkl,...rklx->...qryx", phase.conj(), y)
+        return x.reshape(*x.shape[:-4], nz, ny, nx)
+
+    return Operator(there, back)
+
+
 def real_part(count: int, scale: np.ndarray | None) -> Operator:
     s = 1.0 if scale is None else scale
 
@@ -228,6 +315,43 @@ def real_part(count: int, scale: np.ndarray | None) -> Operator:
 
     def back(y):
         return np.concatenate([(np.conj(s) * y[:count]).real, y[count:]])
+
+    return Operator(there, back)
+
+
+def differences(axes: list[int]) -> Operator:
+    def back(y):
+        return sum(np.roll(p, 1, a) - p for p, a in zip(y, axes, strict=True))
+
+    return Operator(lambda x: np.stack([np.roll(x, -1, a) - x for a in axes]), back)
+
+
+def ramp(numbers: np.ndarray, axis: int) -> Operator:
+    """The lines along ``axis`` moved, between a transform and its adjoint."""
+
+    def turned(x, sign):
+        rank, n = x.ndim, x.shape[axis]
+        hi, lo = (a for a in range(rank - 3, rank) if a != axis)
+        at = np.indices(x.shape)
+        by = numbers.reshape(-1, 3)
+        by = by[at[rank - 4]] if numbers.ndim == 2 else by[np.zeros(x.shape, int)]
+        places = (at[a] - x.shape[a] // 2 for a in (lo, hi))
+        moved = by[..., 2] + sum(by[..., i] * c for i, c in enumerate(places))
+        return x * _turns(sign * np.fft.fftfreq(n)[at[axis]] * moved)
+
+    return Operator(lambda x: turned(x, 1), lambda y: turned(y, -1))
+
+
+def neighbours(scale: np.ndarray | None) -> Operator:
+    """A real image from its neighbours as one complex number."""
+    s = 1.0 if scale is None else scale
+
+    def there(x):
+        return s * np.stack([x.real, x.imag], -1).reshape(*x.shape[:-1], -1)
+
+    def back(y):
+        r = (np.conj(s) * y).real
+        return r[..., ::2] + 1j * r[..., 1::2]
 
     return Operator(there, back)
 
@@ -642,7 +766,13 @@ class Meaning:
                 name = step.results[0].partition(":")[0]
                 self.at |= {f"{name}#{i}": v for i, v in enumerate(out)}
 
-    def _func_return(self, step, y):
+    def _func_return(self, step, *y):
+        self.result = y[0] if y else self.result
+
+    def _bufferization_to_tensor(self, step, array):
+        return array
+
+    def _bufferization_materialize_in_destination(self, step, y, memory):
         self.result = y
 
     def _mri_apply(self, step, op, x):
@@ -732,11 +862,39 @@ class Meaning:
         a = step.attrs
         return pad(sizes, a.get("corner", False), a.get("wraps", False))
 
-    def _mri_mix(self, step, w):
+    def _mri_mix(self, step, w, places=None):
+        a = step.attrs
+        if a.get("over"):
+            return mix_over(w, a["axis"], a["over"])
+        if places is not None:
+
+            def at(x):
+                w_ = spread(w, places, a.get("runs", False), x.shape[-1])
+                return mix(w_, a["axis"], a["packed"])
+
+            return Operator(lambda x: at(x).there(x), lambda y: at(y).back(y))
         if callable(w):
             axis, packed = step.attrs["axis"], step.attrs["packed"]
             return self._by_unit(lambda: mix(w(), axis, packed))
         return mix(w, step.attrs["axis"], step.attrs.get("packed", False))
+
+    def _mri_grad(self, step):
+        return differences(step.attrs["axes"])
+
+    def _mri_ramp(self, step, numbers):
+        return ramp(numbers, step.attrs["axis"])
+
+    def _mri_joint(self, step, jac, images, maps):
+        return joint(jac, images, maps)
+
+    def _mri_dwt(self, step, filters, *extents):
+        return wavelet_step(filters, step.attrs["axis"], extents)
+
+    def _mri_echoes(self, step, *given):
+        return echo_train(*given)
+
+    def _mri_pairs(self, step, scale=None):
+        return neighbours(scale)
 
     def _mri_real_part(self, step, count, scale=None):
         return real_part(count, scale)

@@ -11,6 +11,7 @@
 #include "../common/card.h"
 #include "../common/cost.h"
 #include "../common/host.h"
+#include "../common/indexed_lines.h"
 #include "../common/machines.h"
 #include "../common/patches.h"
 #include "../common/pieces.h"
@@ -82,6 +83,12 @@ PyObject *arrange_places(std::vector<arrange::Product> products, std::vector<arr
   if (PyErr_Occurred())
     return nullptr;
   return object(arrange::places(products, priors, {terms.begin(), terms.end()}, solve, asked, order));
+}
+PyObject *arrange_apart(arrange::Product product, arrange::Solve solve, double whole, double few,
+                        int64_t size, int64_t maps, int64_t terms, double memory) {
+  if (PyErr_Occurred())
+    return nullptr;
+  return object(arrange::apart_on_card(product, solve, {whole, few}, size, maps, terms, memory));
 }
 PyObject *arrange_ordered(arrange::Product product, std::vector<arrange::Prior> priors,
                           arrange::Solve solve, bool trips, int order, int gathered) {
@@ -351,6 +358,11 @@ PyObject *counted_volumes(const counts::Operator &op) {
 PyObject *card_seconds(std::vector<counts::Pass> passes, card::Machine m, bool generated) {
   return PyErr_Occurred() ? nullptr
                           : object(card::seconds(passes, m) + (generated ? card::GENERATED : 0));
+}
+PyObject *indexed_lines_pays(int64_t nz, int64_t ny, int64_t nx, int64_t coils, int64_t count,
+                             int64_t tail, int64_t reached, bool back, card::Machine m) {
+  return PyErr_Occurred() ? nullptr
+                          : object(mrlang::indexed::pays(nz, ny, nx, coils, count, tail, reached, back, m));
 }
 PyObject *host_seconds(std::vector<host::Trip> trips, host::Processor m, host::Reached reached) {
   return PyErr_Occurred() ? nullptr : object(host::seconds(trips, m, reached));
