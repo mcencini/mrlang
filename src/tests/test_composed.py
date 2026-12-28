@@ -10,7 +10,7 @@ import mrlang as mr
 import numpy as np
 import pytest
 import torch
-from mrlang import _composed
+from mrlang import _apply, _composed
 from mrlang._algebra import Identity, _Block, _part, _Scale
 from mrlang._algebra import _plain as _as_plain
 from mrlang._linop import FFT, Multiply, Pad, RealPart, _Adjoint, _Compose
@@ -180,7 +180,7 @@ def _with_terms(factors: list, r, g) -> list:
 
 
 def _picked(lead, grid, lengths, weights, r, g):
-    """Samples at random places, or the adjoint; also the images and the grid it leaves."""
+    """Samples at random places, or the adjoint, and the images and grid left."""
     back, basis = r.random() < 0.4, None
     if r.random() < 0.4 and (len(grid) > 1 if back else lead):
         rank = r.randint(1, 3) if back else lead[-1]
@@ -403,3 +403,19 @@ def test_random_products_are_their_factors_written_out(some, library, monkeypatc
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
+
+
+def test_a_pass_more_over_all_coils_is_a_cut_too(monkeypatch):
+    """The transforms of all coils hold no more than the data here, and still they are
+    written and read once more between two kernels.  Weights alone are no such pass."""
+    n, g = (6, 5, 4), torch.Generator().manual_seed(1)
+    cplx = lambda *s: torch.randn(s, dtype=torch.complex64, generator=g)  # noqa: E731
+    frames, coils = mr.Mix(cplx(2, 2), (4, 2, *n), axis=1), (4, 2, *n)
+    A = frames @ FFT(coils, (2, 3, 4)) @ mr.Coils(cplx(4, 1, *n), (2, *n))
+    weighted = mr.Diagonal(cplx(*n), coils) @ FFT(coils, (2, 3, 4))
+    kernels = [(0, 2), (2, 3)]
+    monkeypatch.setattr(_apply, "_runs", lambda *_: tuple(kernels))
+    monkeypatch.setattr(_apply, "_there", lambda *_: False)
+    assert _composed._apart(A, torch.device("cpu"))
+    small = weighted @ mr.Coils(cplx(4, 1, *n), (2, *n))
+    assert not _composed._apart(small, torch.device("cpu"))  # weights alone

@@ -10,6 +10,7 @@ import ctypes
 import math
 import os
 import weakref
+from itertools import pairwise
 
 import torch
 
@@ -17,6 +18,7 @@ from . import _runtime
 from ._call import extension
 from ._linop import (
     FFT,
+    Diagonal,
     LinearOperator,
     Mix,
     Multiply,
@@ -321,13 +323,20 @@ class Composed(LinearOperator):
         return out
 
 
+def _pointwise(f: LinearOperator) -> bool:
+    """Whether ``f`` multiplies the entries where they are, or renames axes."""
+    f = f.op if isinstance(f, _Adjoint) else f
+    return isinstance(f, Diagonal) or getattr(f, "_view", False)
+
+
 def _apart(op: LinearOperator, device: torch.device) -> bool:
     """Whether the kernels there are would leave more than an image or the data between
-    two of them: the images of all coils, as a rule."""
+    two of them: the images of all coils, as a rule.  As much as the data counts too
+    where more than weights lies on both sides: a whole pass more over all coils."""
     from . import _apply
 
     order = list(reversed(op._factors()))
-    ends = max(math.prod(op.ishape), math.prod(op.oshape))
+    least, ends = sorted((math.prod(op.ishape), math.prod(op.oshape)))
     at, runs = 0, [[]]
     for f in order:
         if _apply._native(f):
@@ -338,12 +347,17 @@ def _apart(op: LinearOperator, device: torch.device) -> bool:
     for run in runs:
         held = [math.prod(f.oshape) for f in run]
         at += len(run)
-        if len(run) > 1 and max(held[:-1]) > ends:
+        if len(run) > 1 and max(held[:-1]) >= (ends if ends > least else ends + 1):
             if not _apply._there(_apply._product(run), device, dtype):
                 kernels = _apply._runs(run, device, dtype)
                 cuts = extension().cuts(tuple(held[:-1]), kernels)
                 if not cuts or max(held[c - 1] for c in cuts) > ends:
                     return True
+                parts = [run[a:b] for a, b in pairwise([0, *cuts, len(run)])]
+                more = [not all(map(_pointwise, p)) for p in parts]
+                for c, both in zip(cuts, pairwise(more), strict=True):
+                    if held[c - 1] == ends > least and all(both):
+                        return True
         if run and at < len(order) and held[-1] > ends:
             return True
     return False

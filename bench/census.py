@@ -102,7 +102,8 @@ def cuts(op, device) -> list[dict]:
     apart = _between_maps([s.op for s in steps])
     behind, done = {}, 0  # how many factors lie behind a step
     for s in plan.steps:
-        behind[id(s)] = done = done + len(s.op._factors())
+        inner = s.op.op if name(s.op) == "Composed" else s.op
+        behind[id(s)] = done = done + len(inner._factors())
     whole = done == len(op._factors())
     for a, b, coils in zip(steps, steps[1:], apart, strict=False):
         held = math.prod(a.op.oshape)
