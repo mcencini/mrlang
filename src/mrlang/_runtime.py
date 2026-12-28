@@ -840,7 +840,7 @@ def has_kernel(op, device) -> tuple[bool, bool]:
     from ._linop import form
 
     _, op = _unscaled(op)  # a step of its own
-    text = form(op, device=device)[0]
+    text = form(op, device=device, defer_phases=True)[0]
     kernel(text, op._even(), device.type)  # opens the libraries
     name = symbol(text, op._even())
     plain = any(hasattr(lib, name) for lib in _CATALOGS[device.type, False])
@@ -858,7 +858,7 @@ def line_kernel(op, device) -> bool:
     if lib is None:
         return False
     _, op = _unscaled(op)  # a step of its own
-    return hasattr(lib, symbol(form(op, device=device)[0], True))
+    return hasattr(lib, symbol(form(op, device=device, defer_phases=True)[0], True))
 
 
 def spokes(text: str):
@@ -1080,6 +1080,25 @@ def _callback_kernel(text: str, otherwise, inside):
     run.inside, run.in_place = True, None
     run.form = symbol(text, True), "callbacks"
     return run
+
+
+def odd_kernel(op, device):
+    """The kernel inside cuFFT for a normal operator with centred transforms of odd
+    lengths, and its arguments, or None.  Between a transform and its adjoint centring
+    is the function read half a period on, at any length (callbacks.cuh, `rolled`).
+    The plain kernel has phases before and after either transform, read for every
+    coil.  A40, 8 coils, ms and MiB: 135^3 7.7 and 40 to 5.1 and 20, 225^3 36.8 and 176
+    to 24.6 and 88, 135^3 with 4 coefficients 33.9 and 304 to 23.4 and 152."""
+    from . import _choices
+    from ._linop import form
+
+    # MRLANG_LINES_MOST (runtime/cuda/lines/fits.h) coefficients at once.
+    if op._even() or _choices.mixed(op) > 16:
+        return None
+    text, weights = form(op, True, device=device)
+    # Nothing stands in for it: the plain kernel's arguments are others.
+    run = _callback_kernel(text, None, lambda: _choices.inside(op))
+    return None if run is None else (run, weights)
 
 
 def _passes_libraries() -> list:
@@ -1504,7 +1523,7 @@ def gridded_kernel(op):
     from ._linop import form
 
     lib = lines()
-    text = form(op, device="cuda")[0]
+    text = form(op, device="cuda", defer_phases=True)[0]
     if lib is None or not hasattr(lib, symbol(text, True)):
         return None
     run = _line_kernel(text, None, [lib])
