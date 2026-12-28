@@ -991,6 +991,45 @@ def test_a_branch_that_was_cut_shows_in_linearity(device):
     assert max(covariance(lambda a: a + a, y).linearity) < 1e-5
 
 
+@pytest.mark.parametrize("n", [1, 2, 3, 6, 7, 20, 21, 300])
+def test_sets_that_tell_every_two_voxels_apart(n):
+    sets = list(uncertainty._apart((n,), uncertainty._sets(n), "cpu"))
+    has = torch.stack(sets).float()
+    first_not_second = has.T @ (1 - has)
+    assert bool((first_not_second + torch.eye(n) > 0).all())
+
+
+@pytest.mark.parametrize("n", [2, 4096])
+def test_one_coupling_among_voxels_is_seen(device, n):
+    """Whatever the seed: a gradient for all voxels at once would give their variances
+    as 1 and 4 where they are 2 and 1."""
+
+    def program(a):
+        first, rest = a.split([1, n - 1])
+        return torch.cat([first + rest[:1], rest])
+
+    y = Noisy(torch.ones(n), 1.0)
+    J = uncertainty._Sensitivity(program, [y])
+    outputs = uncertainty._Outputs(J.made, None, False)
+    for seed in range(200):
+        assert not uncertainty._local(J, [y], outputs, seed, 99)
+    apart = uncertainty._Sensitivity(lambda a: a.exp(), [y])
+    for seed in range(20):
+        assert uncertainty._local(apart, [y], outputs, seed, 99)
+    with pytest.raises(ValueError, match="their"):
+        covariance(program, y, method="gradients")
+
+
+def test_a_run_that_fails_is_said(device):
+    """In its voxels alone, and none is left out."""
+    y = Noisy(torch.tensor([[1.0, 0.0], [1.0, 1.0]]), 0.1)
+    with pytest.warns(UserWarning, match="1 of 4 voxels"):
+        found = replicas(lambda a: a.sqrt(), y, count=20)
+    assert found.std(0).isfinite().tolist() == [[True, False], [True, True]]
+    with pytest.warns(UserWarning, match="1 of 4 voxels"):
+        covariance(lambda a: a.sqrt(), y, check=False)
+
+
 @pytest.mark.parametrize("way", ["gradients", "probes"])
 def test_the_best_atom_of_a_dictionary(way):
     """It has no derivative, alone or beside what has one.  The fit that starts at it
@@ -1024,6 +1063,16 @@ def test_gradients_only_where_voxels_are_apart(device):
     y = Noisy(torch.randn(6, 5), 0.1)
     assert covariance(lambda a: a * a, y).method == "gradients"
     assert covariance(lambda a: a + a.roll(1, 0), y).method == "probes"
+    # Few steps of a solve are enough to tell: they keep apart what the system does.
+    weight = torch.linspace(1, 30, 30).reshape(6, 5)
+    near = {"lam": 1e-3, "iters": 40, "tol": 1e-7}
+    alone = covariance(lambda a: mr.cg(lambda x: weight * x, a, **near), y)
+    assert alone.method == "gradients"
+    torch.testing.assert_close(alone.std(0), 0.1 / (weight + 1e-3), rtol=1e-3, atol=0)
+    tied = covariance(lambda a: mr.cg(lambda x: weight * x + x.mean(), a, **near), y)
+    assert tied.method == "probes"
+    channels = Noisy(torch.randn(3, 6, 5), 0.1)  # whose gradient is one array for all
+    assert covariance(lambda a: a.sum(0), channels).method == "gradients"
     with pytest.raises(ValueError, match="their"):
         covariance(lambda a: a + a.roll(1, 0), y, method="gradients")
 

@@ -195,3 +195,10 @@ def _rho(normal, b, priors, device) -> float:
 
     device = torch.device(b.device if device is None else device)
     return _fitting_rho(normal, b, priors, device)
+
+
+def norm(x: torch.Tensor) -> float:
+    """Of real or complex numbers.  PyTorch's own takes the root of each complex one:
+    on a processor a hundred times slower."""
+    x = torch.view_as_real(x.resolve_conj()) if x.is_complex() else x
+    return float(torch.linalg.vector_norm(x))
