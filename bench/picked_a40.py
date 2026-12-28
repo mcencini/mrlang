@@ -59,6 +59,7 @@ def one(name, args, out):
     kept = []
     for word, B in (("A", A), ("A.H", A.H)):
         x = torch.randn(B.ishape, dtype=torch.complex64, generator=g).to(device)
+        y = None  # the output of the product before
         B(x)
         if card:
             torch.cuda.synchronize()
