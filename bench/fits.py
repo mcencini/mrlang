@@ -10,6 +10,8 @@ import time
 
 import mrlang as mr
 import torch
+from by_kernel import recorded
+from by_kernel import report as report_kernels
 from solves import Peak
 
 
@@ -27,6 +29,7 @@ def main():
     parser.add_argument("--budget")
     parser.add_argument("--places", nargs="+", default=["0", ""])
     parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--kernels", action="store_true", help="what a card ran")
     args = parser.parse_args()
     g, shape = torch.Generator().manual_seed(0), tuple(args.shape)
 
@@ -91,6 +94,8 @@ def main():
                 f"misfit {misfit:.2e}, off {float((made - x).norm() / x.norm()):.2e}",
                 flush=True,
             )
+            if args.kernels:
+                report_kernels("the fit", recorded(solve), first=25)
 
         for places in args.places:
             os.environ["MRLANG_PLACES"] = places
