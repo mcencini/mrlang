@@ -245,7 +245,9 @@ def test_products_share_their_passes(tmp_path):
     build = card_on_host.build_lines()
     op, _ = made_of("slices")
     *_, x = op._factors()
-    phase = mr.Diagonal(complexes(*x.ishape[-2:], generator=torch.Generator()), x.ishape)
+    phase = mr.Diagonal(
+        complexes(*x.ishape[-2:], generator=torch.Generator()), x.ishape
+    )
     units, launches = [], []
     for k, product in enumerate((op, phase.H @ op @ phase)):
         folder = tmp_path / str(k)
