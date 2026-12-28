@@ -154,7 +154,8 @@ blocks stay positive semidefinite, and that sums in parts are the sums of the wh
 They are about real numbers and about these formulas. Not proved, and only tested: the C++ and
 CUDA code, rounding, that Philox is as good as independent normal numbers, that a solver
 has converged, that a program is nearly linear, that the noise is what `Noisy` says, that a
-voxel depends on its own data only (found out with random signs, not derived), and that what
+voxel depends on its own data only (found out for every pair with random weights at the data
+given, not derived from the program), and that what
 `transposing` records is the gradient the theorem is about. The processor's draws, factor and
 sums were compared with the statements on 400 random cases in double precision, to 2e-7.
 
@@ -212,6 +213,45 @@ took by itself with 8 GB.
 | A40, 8 GB | the program once | replicas | probes |
 | --- | --- | --- | --- |
 | CG for each echo, then the fit | 5.5 s, 4563 MiB | 115 s, 4901 MiB | 155 s, 5155 MiB |
+
+Straight to the samples at 3072 x 3072, 4 draws: 672 s and 6120 MiB with 8 GB, where a draw of
+all coils at once took 671 s and 10728 MiB (the program once: 191 s, 5616 MiB).
+
+A draw takes as long as a replica here. What probes have on top is the same for any number of
+draws: a gradient that finds out whether voxels are apart, and three runs' worth for
+`linearity` (`check=False` leaves these out). That gradient is one, of random weights on half
+of the voxels, with linear solves that end at 0.1: 0.5 s where two exact ones took 1.5 s
+(256 x 256, one core, echoes; 3.6 and 6.7 s straight to the samples).
+
+It can only turn a program down. One coupling, `y = (x0 + x1, x1)`, passes three of four such
+masks, and one gradient would then give the variances 1 and 4 for 2 and 1 (found by GPT on
+#335; the two random signs before it passed one of two). So a program that passes, a fit, has
+to pass with sets of voxels of which one has the first and not the second voxel of every pair:
+19 gradients for 256 x 256 voxels, 27 for a volume of 256 (`_apart`, Sperner's theorem). Each
+has to be zero outside its set, exactly. Where that and the gradients for the result are more
+than the draws asked for, the draws are taken. With 256 x 256 voxels and 8 echoes on one core,
+a Gauss-Newton fit takes 4.2 s with the check, and 50 draws of it 10 s.
+
+Every solver, 50 draws against 50 repeats, so equally exact, 8 coils, one core
+(`bench/uncertainty.py`). The memory is that of the process, to a few MiB. 256 x 256, and
+64 x 64 for the two that go straight to the samples of 8 echoes:
+
+| | once | repeats | draws | median ratio of the standard deviations |
+| --- | --- | --- | --- | --- |
+| `cg` for each echo, then a fit | 1.0 s | 57 s, 75 MiB | 50 s, 82 MiB | 0.99, 1.00 |
+| `fista`, L1 | 0.3 s | 17 s, 10 MiB | 20 s, 10 MiB | 1.00 |
+| `admm`, total variation | 0.8 s | 43 s, 40 MiB | 50 s, 14 MiB | 0.93 |
+| 10 steps of ADMM, `Unrolled` | 0.2 s | 12 s, 45 MiB | 22 s, 26 MiB | 0.93 |
+| `pridu`, total variation | 0.9 s | 45 s, 96 MiB | 63 s, 30 MiB | 0.93 |
+| `FixedPoint`, L1 | 0.1 s | 5 s, 10 MiB | 8 s, 14 MiB | 1.00 |
+| `varpro` | 0.1 s | 9 s, 17 MiB | 2.6 s, 18 MiB | 1.00 |
+| `gauss_newton` on the samples | 1.4 s | 75 s, 7 MiB | 13 s, 8 MiB | 0.98, 1.00 |
+| `irgnm` on the samples | 1.7 s | 88 s, 6 MiB | 11 s, 7 MiB | 0.99, 1.00 |
+
+So draws win where the program is not linear, by 3 to 8 times, and not for one image, where
+repeats are as good or up to twice as fast. Total variation with five times the weight, 1e-3
+with noise of 2e-3 in the data, makes much of the image flat: the draws are 29 % too low there
+(median), and `linearity`, 0.6 for 0.16 above, says so.
 
 `covariance` does not go over to replicas by itself. Probes were at worst level with them in
 time and in memory, and what the two find is not the same number where a program is not

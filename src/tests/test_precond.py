@@ -583,21 +583,29 @@ def test_admm_makes_none_where_it_does_not_help_or_fit(name, monkeypatch):
     assert _precond.chosen(A.N, like, "cpu", 30) is None
 
 
-@pytest.mark.parametrize("name", ["radial", "basis"])
-def test_the_one_admm_makes_leaves_the_solution(name, device):
-    """And its gradient."""
+@pytest.mark.parametrize("name, weight", [("radial", 5e-3), ("basis", 8e-3)])
+def test_the_one_admm_makes_leaves_the_solution(name, weight, device):
+    """And its gradient, which jumps where a wavelet coefficient reaches or leaves the
+    threshold.  With a weight of 3e-3 the radial problem lies at such a jump: data that
+    differ by 1e-5 of their size, or another number of threads, moved the gradient by
+    4.3 %.  So the problem is held to have none nearby."""
     A, b, top = problem(name, device, 64)
     A, b, W = (1 / top) * A.N, b / top, random(*A.ishape, seed=5).to(device)
-    found = {}
-    for precond in ("auto", None):
+
+    def solved(b, precond):
         given = b.clone().requires_grad_()
         # Total variation's gradient takes thousands of iterations.
-        prior = mr.priors.Wavelet((-2, -1), 3e-3, randshift=False)
+        prior = mr.priors.Wavelet((-2, -1), weight, randshift=False)
         x = mr.admm(A, given, prior, iters=200, precond=precond)
         (x.conj() * W).sum().real.backward()
-        found[precond] = x.detach(), given.grad
-    for got, want in zip(found["auto"], found[None], strict=True):
-        assert rel(got, want) < 5e-3
+        return x.detach(), given.grad
+
+    want = solved(b, None)
+    noise = random(*A.ishape, seed=9).to(device)
+    near = solved(b + 1e-5 * b.norm() / noise.norm() * noise, None)
+    assert rel(near[1], want[1]) < 5e-3, "the problem lies at a jump of the gradient"
+    for one, other in zip(solved(b, "auto"), want, strict=True):
+        assert rel(one, other) < 5e-3
     made = _precond.chosen(A, b, device, 30)
     assert made is not None and made.once
 
