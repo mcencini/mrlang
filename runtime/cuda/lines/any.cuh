@@ -818,7 +818,8 @@ struct AnyWide {
 	size_t shared() const { return sizeof(cplx) * MRLANG_WIDE_PLACES * (held() + sums() + MRLANG_WIDE_IMAGES); }
 };
 
-static __global__ void wide_kernel(AnyWide w, unsigned held, unsigned sums)
+template <class Wide> // a template: each part of the unit has it
+__global__ void wide_kernel(Wide w, unsigned held, unsigned sums)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
 

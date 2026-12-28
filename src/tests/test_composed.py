@@ -510,6 +510,16 @@ def test_a_matrix_without_a_kernel_is_a_pass(library, monkeypatch):
     ]
 
 
+def test_the_maps_of_all_coils_are_not_made_where_few_were_asked_for(library):
+    g = torch.Generator().manual_seed(2)
+    k = torch.randn(6, 3, 3, dtype=torch.complex64, generator=g)
+    K = mr.CoilKernels(k, (8, 12))
+    with mr.memory(slab=2):
+        assert _composed._records(K, torch.device("cpu"), []) is None
+    assert K._bank.made is None
+    assert _composed._records(K, torch.device("cpu"), []) is not None
+
+
 def test_a_header_of_line_kernels_can_be_in_several_units():
     """A unit is compiled in parts, each of which has the headers: a kernel that is no
     template would be there several times when they are linked."""
@@ -521,8 +531,7 @@ def test_a_header_of_line_kernels_can_be_in_several_units():
         if "__global__" in line.split("//")[0].split("(")[0] and "#" not in line
         if not before.startswith("template") and "template" not in line
     ]
-    assert kernels
-    assert not [k for k in kernels if not k[1].startswith(("static", "inline"))]
+    assert not kernels
 
 
 if __name__ == "__main__":

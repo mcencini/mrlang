@@ -106,7 +106,9 @@ def _records(f: LinearOperator, device, held: list) -> list[list[int]] | None:
         held.append(w)
         weights = _laid(w.unsqueeze(2), (coils, *inner), f.pairs)
         return [_record(WEIGHTS, adjoint, inner, (coils, *inner), weights=weights)]
-    if f.oshape[0] * getattr(f, "_inflated_bytes", 0) > WHOLE_MAPS:
+    if (one := getattr(f, "_inflated_bytes", 0)) and not _whole(
+        f.oshape[0], one, device
+    ):
         return None
     made = hasattr(f, "_inflate")  # anew for every slab
     if isinstance(f, Multiply) and not (f._each or f._rounded or made):
@@ -179,6 +181,17 @@ def _records(f: LinearOperator, device, held: list) -> list[list[int]] | None:
     return None
 
 
+def _whole(coils: int, one: int, device) -> bool:
+    """Whether maps kept as kernels, of ``one`` bytes a coil, may be made for all
+    coils at once: few bytes, and nobody asked for fewer coils at a time."""
+    from . import _stream
+
+    slab = _stream._SETTINGS.get().slab
+    if slab is not None and slab < coils:
+        return False
+    return coils * one <= min(WHOLE_MAPS, _stream.available(device) // 8)
+
+
 def _gathered(f, device, held: list, adjoint: bool) -> list[list[int]] | None:
     """Samples from places of the grid: the frames of the table and what is in them lie
     on two of its axes, or all on one.  A basis is a weight for every coefficient, and
@@ -219,7 +232,9 @@ def _gathered(f, device, held: list, adjoint: bool) -> list[list[int]] | None:
             each = each[:, :, None].expand(-1, -1, count // frames)
             each = each.reshape(*some, *[1] * len(batch), count, *ones)
         else:
-            each = each.reshape(*some, *[1] * (front + axes - 3), frames, 1, *ones)
+            at = 0 if laid == f._entries else axes - 2  # the axis of the frames
+            lead = [1] * (len(batch) + at)
+            each = each.reshape(*some, *lead, frames, *[1] * (axes - 1 - at), *ones)
         each = each.contiguous()
         held.append(each)
         turned = (*some, *shape)
