@@ -97,8 +97,10 @@ class _Transposed(torch.autograd.Function):
     and what stands in for the zeros takes no memory."""
 
     @staticmethod
-    def forward(ctx, node, name, tangent, *along):
-        ctx.node, ctx.name, ctx.tangent = node, name, tangent
+    def forward(ctx, node, name, rule, *along):
+        ctx.node, ctx.name, ctx.rule = node, name, rule
+        ctx.asked = [w is not None for w in along]
+        ctx.set_materialize_grads(not rule.absent)
         return tuple(
             (
                 None
@@ -111,12 +113,16 @@ class _Transposed(torch.autograd.Function):
     @staticmethod
     def backward(ctx, *moved):
         try:
-            out = ctx.tangent(ctx.node, *moved)
+            out = ctx.rule.jvp(ctx.node, *moved)
         except NotImplementedError as e:
             raise NotImplementedError(
                 f"mrlang: {ctx.name} has a gradient, but no derivative in forward mode"
+                + (f" ({e})" if str(e) else "")
             ) from e
-        return None, None, None, *(out if isinstance(out, tuple) else (out,))
+        out = out if isinstance(out, tuple) else (out,)
+        # Not of outputs that nothing reads.
+        some = (v if on else None for v, on in zip(out, ctx.asked, strict=True))
+        return None, None, None, *some
 
 
 class Once(torch.autograd.Function):
@@ -126,6 +132,9 @@ class Once(torch.autograd.Function):
     raises has no edge to the inputs, so that it is not on the way to them, is left
     out, and the second derivative comes out wrong without a word.  Here the
     gradient has an edge to every input."""
+
+    #: Whether ``jvp`` takes None for what does not change, instead of zeros.
+    absent = False
 
     def __init_subclass__(cls, **keywords) -> None:
         super().__init_subclass__(**keywords)
@@ -154,7 +163,7 @@ class Once(torch.autograd.Function):
                 return backward(ctx, *grads)
             name = f"{cls.__module__.rpartition('.')[2]}.{cls.__name__}"
             if _TRANSPOSING.get():
-                return _Transposed.apply(ctx, name, cls.jvp, *grads)
+                return _Transposed.apply(ctx, name, cls, *grads)
             with torch.no_grad():
                 out = backward(ctx, *grads)
             edges = [*(g for g in grads if g is not None), *ctx.edges]

@@ -9,7 +9,7 @@ import card_on_host
 import mrlang as mr
 import pytest
 import torch
-from mrlang import uncertainty
+from mrlang import _parts, uncertainty
 from mrlang._runtime import moments_library
 from mrlang.uncertainty import MERGE, Noisy, covariance, replicas
 
@@ -576,10 +576,124 @@ def test_linearity_of_each_solver(solve, most):
         assert max(a, b) < most
 
 
+def small_network():
+    torch.manual_seed(0)
+    first, last = (torch.nn.Conv2d(2, 2, 3, padding=1) for _ in range(2))
+    net = torch.nn.Sequential(first, torch.nn.SiLU(), last)
+    return mr.Denoiser(net, patch=16, spatial=2, dtype=None, device="cpu")
+
+
+P = mr.priors
+AXES = (-2, -1)
+STEPS = {
+    "ist": lambda: mr.ISTBlock(L1),
+    "fista": lambda: mr.FISTABlock(L1),
+    "clamped": lambda: mr.ISTBlock(P.NonNegative()),
+    "wavelet": lambda: mr.ISTBlock(P.Wavelet(AXES, 2e-3)),
+    "wavelet, two filters": lambda: mr.ISTBlock(P.Wavelet(AXES, 2e-3, family="cdf44")),
+    "low rank": lambda: mr.ISTBlock(P.LocallyLowRank(AXES, 2e-2, block=4)),
+    "admm": lambda: mr.ADMMBlock(TV),
+    "admm, two priors": lambda: mr.ADMMBlock([TV, L1]),
+    "admm, wavelet": lambda: mr.ADMMBlock(P.Wavelet(AXES, 2e-3)),
+    "admm, variation": lambda: mr.ADMMBlock(P.TotalGeneralizedVariation(AXES, 2e-3)),
+    "primal dual": lambda: mr.PRIDUBlock(TV),
+    "network": lambda: mr.ISTBlock(P.ImplicitPrior(small_network())),
+    "primal dual, variation": lambda: mr.PRIDUBlock(
+        P.TotalGeneralizedVariation(AXES, 2e-3)
+    ),
+}
+
+
+def off_transpose(program, y) -> float:
+    """How far ``<w, J v>`` is from ``<J^T w, v>``, relative to the two."""
+    torch.manual_seed(1)
+    s = uncertainty._Sensitivity(program, [Noisy(y)])
+    v, w = torch.randn_like(y), torch.randn_like(s.made[0])
+    for _ in range(2):  # the second reads what the first has left
+        (there,) = s.forth([v])
+    (back,) = s.back([w])
+    a, b = (
+        torch.vdot(p.flatten(), q.flatten()).real for p, q in ((w, there), (back, v))
+    )
+    return float((a - b).abs() / (w.norm() * there.norm()))
+
+
+@pytest.mark.parametrize("block", STEPS)
+def test_the_derivative_of_steps_is_that_of_their_gradient(block):
+    A, y = smooth_scan()
+
+    def program(y):
+        return mr.Unrolled([STEPS[block]() for _ in range(4)])(A.N, A.H(y))
+
+    # The solves of ADMM stop early: their gradient is that of the solution.
+    assert off_transpose(program, y) < (1e-3 if "admm" in block else 1e-6)
+
+
+@pytest.mark.parametrize("anderson", [0, 4])
+@pytest.mark.parametrize("block", ["ist", "admm", "primal dual"])
+def test_the_derivative_of_a_fixed_point_is_that_of_its_gradient(block, anderson):
+    A, y = smooth_scan()
+
+    def program(y):
+        how = {"iters": 600, "tol": 1e-6, "anderson": anderson}
+        return mr.FixedPoint(STEPS[block](), **how)(A.N, A.H(y))
+
+    assert off_transpose(program, y) < 1e-4
+
+
+@pytest.mark.parametrize("steps", ["unrolled", "fixed point"])
+def test_the_derivative_of_steps_in_parts(steps, monkeypatch):
+    """Where a few places of the readout are solved after others."""
+    monkeypatch.setenv("MRLANG_PLACES", "0")
+    torch.manual_seed(0)
+    shape, made = (18, 24, 20), []
+    maps = torch.randn(3, *shape, dtype=torch.complex64)
+    maps /= torch.linalg.vector_norm(maps, dim=0)
+    mask = (torch.rand(shape[1:]) < 0.6).float().expand(shape)
+    A = mr.Sense(maps, mask=mask)
+    b = A.H(A(torch.randn(shape, dtype=torch.complex64)))
+
+    def program(b):
+        block = mr.ISTBlock(P.L1(2e-2))
+        if steps == "unrolled":
+            return mr.Unrolled([block] * 4)(A.N, b)
+        return mr.FixedPoint(block, iters=600, tol=1e-6)(A.N, b)
+
+    monkeypatch.setattr(
+        _parts.Parts,
+        "push",
+        lambda *how, run=_parts.Parts.push: made.append(1) or run(*how),
+    )
+    whole = uncertainty._Sensitivity(program, [Noisy(b)]).forth([b])[0]
+    assert not made
+    monkeypatch.setenv("MRLANG_PLACES", "7")
+    parts = uncertainty._Sensitivity(program, [Noisy(b)]).forth([b])[0]
+    assert made
+    torch.testing.assert_close(parts, whole, rtol=1e-3, atol=1e-3)
+    assert off_transpose(program, b) < 1e-4
+
+
+def test_a_learned_step_size_needs_no_derivative_of_its_own():
+    """A network in training has numbers that a gradient is asked for, and that the
+    noise does not change."""
+    A, y = smooth_scan()
+    weight = torch.tensor(2e-3, requires_grad=True)
+
+    def program(y):
+        blocks = [mr.ISTBlock(P.L1(weight)) for _ in range(4)]
+        return mr.Unrolled(blocks)(A.N, A.H(y))
+
+    assert off_transpose(program, y) < 1e-6
+    with pytest.raises(NotImplementedError, match="learned"):
+        covariance(
+            lambda w: mr.Unrolled([mr.ISTBlock(P.L1(w[0, 0]))])(A.N, A.H(y)),
+            Noisy(torch.full((1, 1), 2e-3), 1e-4),
+            method="probes",
+        )
+
+
 @pytest.mark.parametrize("block", ["unrolled", "fixed point", "primal dual"])
-def test_steps_have_no_maps_but_numbers(block):
-    """Their gradient is written, their derivative forward is not: numbers and repeats
-    work, maps say so."""
+def test_maps_of_steps_agree_with_repeats(block):
     A, y = smooth_scan()
 
     def program(y):
@@ -589,16 +703,58 @@ def test_steps_have_no_maps_but_numbers(block):
             return mr.FixedPoint(mr.ISTBlock(L1))(A.N, A.H(y))
         return mr.pridu(A.N, A.H(y), TV, iters=100)
 
-    with pytest.raises(NotImplementedError, match="replicas"):
-        covariance(program, Noisy(y, 1e-3))
+    found = covariance(program, Noisy(y, 1e-3), probes=300)
+    runs = replicas(program, Noisy(y, 1e-3), count=300)
+    assert found.method == "probes" and max(found.linearity) < 0.1
+    for part in ("re", "im"):
+        ratio = found.std((0, part)) / runs.std((0, part))
+        assert abs(float(ratio.mean()) - 1) < 0.03
+        # Each of the two is off by 1 / sqrt(2 * 300) of itself.
+        assert float((ratio - 1).abs().max()) < 6 * math.sqrt(2 / 600)
 
-    def region(y):
-        return program(y)[4:9, 5:8].real.mean()
 
-    found = covariance(region, Noisy(y, 1e-3))
-    runs = replicas(region, Noisy(y, 1e-3), count=300)
-    assert found.method == "gradients" and found.linearity[0] < 0.05
-    assert abs(float(found.std(0) / runs.std(0)) - 1) < 4 / math.sqrt(600)
+JOINT = {
+    "plain": lambda F, y, x0: mr.gauss_newton(F, y, x0, iters=10, cg_iters=30),
+    "regularised": lambda F, y, x0: mr.irgnm(F, y, x0, x0, cg_iters=30, **WEIGHTS),
+    "sparse": lambda F, y, x0: mr.irgnm(
+        F, y, x0, prior=P.L1(1.0), cg_iters=100, **WEIGHTS
+    ),
+}
+WEIGHTS = {"iters": 10, "alpha_min": 1e-3, "redu": 3.0}
+
+
+@pytest.mark.parametrize("solve", JOINT)
+def test_a_joint_reconstruction_and_fit(solve):
+    """Maps of a rate and of the magnetisation straight from the samples of all
+    echoes, by one nonlinear solve."""
+    n = 12
+    y, x = torch.meshgrid(*(torch.linspace(-1, 1, n),) * 2, indexing="ij")
+    corners = [(a, b) for a in (-1, 1) for b in (-1, 1)]
+    maps = [torch.exp(-((y - a) ** 2) - (x - b) ** 2 + 1j * a * x) for a, b in corners]
+    g = torch.Generator().manual_seed(0)
+    mask = (torch.rand(8, n, n, generator=g) < 0.7).float()
+    E = mr.Sense(torch.stack(maps).to(torch.complex64), (8, n, n), mask=mask)
+    TE = torch.linspace(5e-3, 60e-3, 8)
+    how = {"field": False, "fat": None, "scale": {"R2": 20.0}}
+    M = mr.MultiEcho(TE, (n, n), **how)
+    data = (E @ M)(M.initial(R2=25.0 + 8 * x, water=1 + 0.3 * y))
+    start = M.initial(R2=20.0, water=0.9)
+
+    def program(y):
+        rate, water = JOINT[solve](E @ M, y, start)
+        return rate.real, water.real
+
+    noise = Noisy(data, 3e-3)
+    found = covariance(program, noise, joint=True, probes=100)
+    runs = replicas(program, noise, joint=True, count=100)
+    assert max(found.linearity) < 0.1
+    for name in (0, 1):
+        ratio = (found.std(name) / runs.std(name)).log()
+        assert abs(float(ratio.mean())) < 0.05
+        assert float(ratio.std()) < 0.15
+    # The two are tied by the fit: more signal is a faster decay.
+    tied = found.correlation(0, 1).mean(), runs.correlation(0, 1).mean()
+    assert min(tied) > 0.3 and abs(float(tied[0] - tied[1])) < 0.05
 
 
 # --- the derivative that is used again ------------------------------------------------
