@@ -65,9 +65,9 @@ The factors themselves come on top: 2 or 4 bytes each.  On an A40, 256^3:
 | | complex image | real image |
 | --- | --- | --- |
 | one weight | 27.8 / 768 | 23.1 / 736 |
-| yes or no a voxel | 28.0 / 768 | |
-| a factor a voxel | 28.0 / 768 | |
+| yes or no a voxel | 28.0 / 768 | 23.2 / 736 |
+| a factor a voxel | 28.0 / 768 | 23.3 / 736 |
 | one weight, directions apart | 29.1 / 960 | 24.3 / 928 |
-| yes or no a direction | 29.7 / 960 | |
+| yes or no a direction | 29.7 / 960 | 24.8 / 928 |
 
-Real images go two voxels at a time there; with weights by place they are not timed yet.
+Real images go two voxels at a time there.
