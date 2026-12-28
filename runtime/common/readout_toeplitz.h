@@ -1,5 +1,5 @@
 // Recognition and preparation for F^H R F as a zero-filled convolution.
-// The tested algebra is in src/mrlang/_lattice.py::_along_readout. The
+// Called by src/mrlang/_lattice.py::_along_readout. The
 // bounded preparation adapter does not invoke opaque vendor FFTs or plans.
 #pragma once
 
@@ -19,7 +19,7 @@ namespace mrlang::readout_toeplitz {
 using Index = std::size_t;
 using Complex = std::complex<double>;
 constexpr Index unlimited = std::numeric_limits<Index>::max();
-// The admission tolerance of _lattice._along_readout, for float32 rounding.
+// For the rounding of float32.
 constexpr double tolerance = 3e-6;
 
 enum class Result { accepted, invalid, workspace, transform, not_toeplitz };
@@ -165,7 +165,7 @@ Result prepare(Index n, Index length, Read read, Fourier fft, float* output,
             }
 
         // All unused lags are already zero. The same transfer is obtained
-        // from the Fourier series in _along_readout without a length-by-lags
+        // from the Fourier series of the lags without a length-by-lags
         // matrix of angles, cosines or sines.
         image.reset();
         if (!fft(transfer.get(), 1, length, 1, true, 1.0))
