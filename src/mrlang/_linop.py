@@ -134,6 +134,7 @@ _DERIVED = (
     "_pair",
     "_make_normal",
     "_apart",
+    "_images_apart",
     "_with_kernels",
     "_wide",
     "_alone",

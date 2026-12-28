@@ -22,7 +22,10 @@ section IV; BART's users, who transform the readout and loop over it.
 
 from __future__ import annotations
 
+import contextlib
 import copy
+import ctypes
+import math
 import os
 import threading
 import types
@@ -229,6 +232,117 @@ def _faster(normal, flat, solve, size: int, phased: bool, device) -> bool:
         *(whole, parts * few, size, one.maps.numel() * one.maps.element_size()),
         *(len(flat.terms) if several else 1, _choices.machine(device).memory),
     )
+
+
+class _Alone:
+    """A product on its own on a processor, a few places after others (``each`` in
+    runtime/solvers.h)."""
+
+    #: What all of them work in, one at a time: nothing stays there between two parts.
+    _room = torch.empty(0, dtype=torch.uint8)
+    lock = threading.Lock()
+
+    def __init__(self, flat, size: int, real, weight) -> None:
+        self.count = flat.count
+        maps, image = flat.room(size, "meta"), (size, *flat.image[1:])
+        arrays = [(maps.shape, maps.dtype), *[(image, torch.complex64)] * 2]
+        sizes = [math.prod(shape) * dtype.itemsize for shape, dtype in arrays]
+        ends = [0]
+        for some in sizes:
+            ends.append(-(-(ends[-1] + some) // 64) * 64)
+        if len(_Alone._room) < ends[-1]:
+            _Alone._room = torch.empty(ends[-1], dtype=torch.uint8)
+        self._own = _Alone._room
+        room, *vectors = (
+            self._own[at : at + some].view(dtype).view(shape)
+            for at, some, (shape, dtype) in zip(ends, sizes, arrays, strict=False)
+        )
+        normal = flat.around(room, flat.between)
+        normal._whole = True
+        if real is not None:
+            normal = _layout.real_around(normal, room.device)
+            normal._whole = True
+        self._pool = _native.Pool(vectors)
+        self._program = _native.Program(normal, self._pool)
+        self._struct = self._program.struct()
+        few = types.SimpleNamespace(flat=flat, maps=room, phase=weight)
+        few.size, few.count = size, flat.image[0]
+        self._each = _native.Each(
+            _native.parts_of(few, self._pool), ctypes.addressof(self._struct)
+        )
+        self._each.kind = _native.EACH_PRODUCT
+
+    def there(self) -> bool:
+        """Whether the arrays are still those that the kernels were given."""
+        return self._own is _Alone._room
+
+    def run(self, x: torch.Tensor, out: torch.Tensor, add: bool) -> None:
+        self._each.b, self._each.x = x.data_ptr(), out.data_ptr()
+        self._each.started = int(add)
+        _native._run("each", self._pool, self._each)
+
+
+def alone(op: LinearOperator, x: torch.Tensor, out=None, add=False):
+    """``op(x)`` of a normal operator and an image as it lies on a processor, a few
+    places at a time in the order that suits the kernels; None to run it as it is
+    written.  A solve has all its arrays in that order (``_layout.plan``); a step of a
+    network, or of a loop in PyTorch, has a product to itself.  ``out``, ``add``: see
+    ``_apply._run``."""
+    with _alone(op, x.device) as made:
+        if made is None:
+            return None
+        x = x.contiguous()
+        if out is None or not out.is_contiguous() or out.dtype != x.dtype:
+            out, add = torch.empty_like(x), False
+        made.run(x, out, add)
+        return out
+
+
+def alone_in_solves(op: LinearOperator, device, series: bool = False) -> bool:
+    """Whether a solver that has its arrays as they lie takes this product so too.  Not
+    that of its only image, whose kernel does part of the solver's sums meanwhile;
+    that of one of a ``series`` does not."""
+    with _alone(op, device) as made:
+        return made is not None and (series or made.count > 1)
+
+
+@contextlib.contextmanager
+def _alone(op: LinearOperator, device):
+    """The ``_Alone`` of ``op``, or None: one at a time works in the arrays."""
+    from ._algebra import _Block
+
+    asked, factors = _asked(), op._factors()
+    if type(op) is _Block and (op.iaxis, op.oaxis) == (None, None):  # a sum
+        factors = [f for _, term in op.terms for f in term._factors()]
+    laid = op.__dict__.get("_whole") or op.__dict__.get("_in_lines")
+    normal = device.type == "cpu" and op.ishape == op.oshape and len(factors) >= 5
+    seen = _layout._written(factors) if asked and normal and not laid else None
+    if seen is None or not _Alone.lock.acquire(blocking=False):
+        yield None
+        return
+    try:
+        budget = _stream.given_budget() or 0
+        key = "alone", torch.get_num_threads(), asked, budget
+        was, made = op._kept.get(key, (None, None))
+        if was != seen or (made is not None and not made.there()):
+            made = _made_alone(op, asked, budget)
+            op._kept[key] = seen, made
+        yield made
+    finally:
+        _Alone.lock.release()
+
+
+def _made_alone(op: LinearOperator, asked: int, budget: int) -> _Alone | None:
+    inner, real, weight = _layout.about_image(op)
+    flat = _layout._flat(inner) or _layout.several(inner)
+    if flat is None:
+        return None
+    flat = flat.way() if isinstance(flat, _layout.Several) else flat
+    size = extension().alone_at_once(
+        *(flat.image[0], flat.image[-2:], flat.coils, flat.count),
+        *(torch.get_num_threads(), budget, asked if asked > 1 else 0),
+    )
+    return _Alone(flat, size, real, weight) if size else None
 
 
 def _turned(g: Gradient, order, shape) -> Gradient:

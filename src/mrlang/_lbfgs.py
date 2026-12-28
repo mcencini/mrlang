@@ -114,7 +114,7 @@ def _fitted(loss: Misfit, x: torch.Tensor, limits, monitor) -> torch.Tensor:
         # x, the product, the direction and b, which becomes a gradient
         held, parts = 4 + pairs, None
         if plain:
-            parts = _places.plan(N, inside, b, b.device, iters, held, items=False)
+            parts = _places.plan(N, inside, b, b.device, iters, held)
         if parts is not None:
             share = loss.energy * parts.size / parts.count
             with _stream.reserve(parts.like, held + _stream.to_come(parts.like, N)):
