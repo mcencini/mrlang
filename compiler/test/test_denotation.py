@@ -15,7 +15,7 @@ import subprocess
 
 import numpy as np
 import pytest
-from denotation import Lattice, Meaning, Slices, parse
+from denotation import Kernels, Lattice, Meaning, Samples, Slices, parse
 
 OPT = pathlib.Path(__file__).parents[2] / "build" / "compiler" / "mrlang-opt"
 PRODUCT, NORMAL = (f"--mri-simplify-products{n}" for n in ("", "=normal=true"))
@@ -542,9 +542,107 @@ def slices(w: Writer):
     return A if w.chance(0.5) else w.adjoint(A)
 
 
+def trajectories(w: Writer):
+    """The normal operator of samples off the grid, by any of its schedules."""
+    w.ranks = True
+    d = w.pick(1, 2, 2, 3)
+    image = tuple(int(n) for n in w.rng.integers(1, 5 if d < 3 else 4, size=d))
+    way = [w.pick("filled", "parity", "parity", "periodic") for _ in image]
+    grid = [
+        n if k != "filled" else 2 * n - 1 + int(w.rng.integers(3))
+        for n, k in zip(image, way, strict=True)
+    ]
+    parity, periodic = (
+        tuple(a for a, k in enumerate(way) if k == name)
+        for name in ("parity", "periodic")
+    )
+    count = w.pick(2, 3) if w.chance(0.5) else None
+    frames, samples = w.pick(1, 3, 4) if count else 1, int(w.rng.integers(2, 6))
+    at = w.rng.uniform(-0.5, 0.5, (frames, samples, d)) * image
+    for a in periodic:  # every sample is on the grid
+        at[..., a] = np.round(at[..., a])
+    basis = None if count is None else w.noise((frames, count), w.chance(0.5))
+    weights = w.rng.uniform(0, 2, (frames, samples))
+    centered = w.chance(0.5)
+    given = Samples(at, weights, image, grid, parity, periodic, centered, basis)
+
+    lead = () if w.chance(0.3) else (w.pick(1, 2, 3),)
+    into = (*lead, *([count] if count else []), *image)
+    onto = (*lead, *([frames] if count else []), samples)
+    first = len(into) - d
+    of = f"tensor<{'?x' * (d + 1)}f32>"
+    # Without a grid nothing was planned, and it stays as it is.
+    planned = w.chance(0.95)
+    sizes = (*into, *into[:first], *grid) if planned else ()
+    said = []
+    for name, some in ("axes", range(d)), ("parity", parity), ("periodic", periodic):
+        listed = ", ".join(str(first + a) for a in some)
+        said.append(f"{name} = array<i64{': ' * bool(some)}{listed}>")
+    said += ["basis"] * (count is not None) + ["centered"] * centered
+    names = [w.argument(int(n), "index") for n in sizes]
+    text = f"mri.nufft {w.argument(given, of)} sizes ({', '.join(names)}) "
+    text += f"{{{', '.join(said)}}} : {of} as {w.linop(into, onto)}"
+    right = [(w.emit(text), into, onto)]
+    if lead and w.chance(0.7):
+        right.append(w.weights(into[1:], into, (*lead, *(1,) * (first - 1), *image)))
+    elif w.chance(0.4):
+        right.append(w.weights(into))
+    if w.chance(0.1):
+        return w.product(*right)
+    return w.around(right)
+
+
+def grappa(w: Writer):
+    """Kernels in k-space between the samples and the coil maps."""
+    w.ranks = True
+    coils, d, p = w.pick(1, 2, 3), w.pick(1, 2), w.pick(1, 2, 3)
+    slices = w.pick(2, 3) if w.chance(0.4) else None
+    image = (p * int(w.rng.integers(1, 4)), *w.rng.integers(1, 4, size=d - 1).tolist())
+    items, wrap = slices or 1, w.chance(0.85)
+    on = np.zeros(image)
+    first = int(w.rng.integers(p))
+    on[first::p] = 1
+    of = {}
+    for _ in range(3):  # from one line of the pattern to another where slices part
+        far = int(w.rng.integers(-2, 3)) * (p if slices else 1)
+        offset = (far, *w.rng.integers(-1, 2, size=d - 1).tolist())
+        of[offset] = w.noise((items, coils, coils))
+    if slices and not wrap:  # nothing past the edge
+        of = {k: v for k, v in of.items() if abs(k[0]) < image[0]}
+    of = of or {(0,) * d: w.noise((items, coils, coils))}
+    rows = np.exp(2j * np.pi * w.rng.random((slices, image[0]))) if slices else None
+    name = len(w.unknown)
+    w.unknown[name] = Kernels(of, wrap, rows)
+
+    # What is shared by all coils has axes of size one in front.
+    kind = f"tensor<{'?x' * d}f32>"
+    lattice = w.argument(on, kind)
+    said = ["wrap"] * wrap + ["slices"] * bool(slices)
+    said = f" {{{', '.join(said)}}}" if said else ""
+    space = (coils, items, *image)
+    into = (coils, *image) if slices else space
+    text = f"mri.kernels {name}, {lattice} axes {d}{said} : {kind} as "
+    G = w.emit(text + w.linop(into, space)), into, space
+    maps = w.weights((items, *image), space, space)
+    F = _transform(w, space, set(range(2, 2 + d)) if w.chance(0.9) else {1})
+    # Without the lines between the samples it is what it was, for slices.
+    mask = []
+    if slices and w.chance(0.6):
+        text = f"mri.multiply {lattice} : {kind} as {w.linop(space)}"
+        mask = [(w.emit(text), space, space)]
+        mask = [w.adjoint(mask[0])] if w.chance(0.5) else mask
+    elif not slices and w.chance(0.2):
+        mask = [w.weights(space)]
+    more = [w.weights(into)] if w.chance(0.4) else []
+    if w.chance(0.5):
+        return w.product(w.adjoint(maps), w.adjoint(F), *mask, G, *more)
+    mask = [w.adjoint(m) for m in mask]
+    return w.product(*map(w.adjoint, more), w.adjoint(G), *mask, F, maps)
+
+
 FAMILIES = (
     *(anything, cartesian, frames, behind, sums, units, beside),
-    *(lattices, slices),
+    *(lattices, slices, trajectories, grappa),
 )
 
 
@@ -616,8 +714,8 @@ def differences(seeds) -> tuple[dict, collections.Counter]:
     return wrong, seen
 
 
-FIRST, LAST = map(int, os.environ.get("MRLANG_SEEDS", "0:2700").split(":"))
-SEEDS = [range(k, min(k + 450, LAST)) for k in range(FIRST, LAST, 450)]
+FIRST, LAST = map(int, os.environ.get("MRLANG_SEEDS", "0:3300").split(":"))
+SEEDS = [range(k, min(k + 550, LAST)) for k in range(FIRST, LAST, 550)]
 differences_of = functools.cache(differences)
 
 
@@ -630,7 +728,8 @@ def test_a_rewritten_product_means_what_it_did(some):
 def test_every_rule_was_there():
     """What is asked of the products above would hold for none as well."""
     seen = sum((differences_of(some)[1] for some in SEEDS), collections.Counter())
-    made = "energy times carried gram normal flat items each zero fold held".split()
+    made = "energy times carried gram normal flat items each zero fold held"
+    made = made.split() + ["transfer", "units", "phase", "merged"]
     made += ["fewer axes", "inside units", "shared ends"]
     assert not [name for name in made if seen[name] < 10], seen
 
@@ -662,8 +761,17 @@ def test_what_the_check_found_stays_repaired():
     below = np.full((2, 4), -1.5)  # each line starts a third of a place on
     shifted = w.regular(Lattice((6, 8), 3, 0, 1, 2, 0, below, 0, 1, 0), (6, 8))
     case("below_zero", w.around([w.fft((6, 8), (0, 1))], [shifted]))
+    G = w.emit(  # kernels in front of an inverse transform are no product
+        f"mri.kernels 0, {w.argument(np.ones(4), 'tensor<?xf32>')} axes 1 {{wrap}} : "
+        f"tensor<?xf32> as {w.linop((2, 1, 4))}"
+    )
+    transform = "mri.fft {axes = array<i64: 2>, centered, inverse} : "
+    F = w.adjoint((w.emit(transform + w.linop((2, 1, 4))), (2, 1, 4), (2, 1, 4)))
+    C = w.adjoint(w.weights((1, 4), (2, 1, 4), (2, 1, 4)))
+    kernels = {0: Kernels({(1,): w.noise((1, 2, 2))}, True)}
+    case("inverse_kernels", w.product(C, F, (G, (2, 1, 4), (2, 1, 4))))
     text = "".join(t for t, _ in of.values())
     given, after = rewritten(text), rewritten(text, PRODUCT)
     for name, (_, values) in of.items():
-        x, y = (Meaning(f[name], values, {}, 0).result for f in (given, after))
+        x, y = (Meaning(f[name], values, kernels, 0).result for f in (given, after))
         np.testing.assert_allclose(y, x, rtol=1e-9, atol=1e-9, err_msg=name)

@@ -218,7 +218,9 @@ The identities behind the rules are proved for all sizes in
 | `CarryWeights`, `OwnNormal`, `ZeroProduct`, `ProductIntoItems` | by definition of what they write | yes |
 | `ShortTransforms` | `fold_places`, `fold_both`, `phase_between_goes`, `rooted` | yes |
 | `SlicesTogether` | `fold_places` with a shift for each slice | yes |
-| `KernelsIntoMaps`, `SumIntoSamples`, `NufftNormal` | none yet | not yet |
+| `NufftNormal` | `zero_filled`, `on_the_grid`, `by_parity`, `half_a_frequency` | yes |
+| `KernelsIntoMaps` | `kernels_into_maps`, `lattice_changes_nothing` | yes |
+| `SumIntoSamples` | none yet | not yet |
 
 Operators are linear over the real numbers only in these proofs, as the
 derivative of a model with real parameters is no more than that.
@@ -234,7 +236,15 @@ transform are `e(k r / n)`, where of `e` only is used that sums become products
 and whole turns are none (`turn_exp`: `exp(-2πi x)` is so). Places are integers,
 so every centring is covered.
 
-The check found five wrong cases, all repaired with it. The first four were not
+For `NufftNormal` samples lie at random places with random weights, with and
+without a basis, and each axis is zero-filled, taken by parity or on the grid
+already. What the grid's frequencies are multiplied by (`mri.transfer`) is the exact
+sum over the samples; the frontend computes it by gridding, to its tolerance. For
+`KernelsIntoMaps` the kernels are random ones on a pattern, with and without slices.
+`SumIntoSamples` is not covered: the `mri.nufft` it writes does not say which
+weights became its basis, so the product alone has no meaning to compare.
+
+The check found six wrong cases, all repaired with it. The first five were not
 reached by the defaults of the frontend:
 
 - `AlikeAlongAxes` counted the axis that holds the two parts of a number stored
@@ -245,6 +255,7 @@ reached by the defaults of the frontend:
 - `WeightsAround` multiplied weights stored as `pairs` with `mri.times`, which
   has no form for them.
 - `CoilEnergy` lost the number of coils for maps known to be alike along them.
+- `KernelsIntoMaps` took an inverse transform for a forward one.
 - `ShortTransforms` put the root of the weights into the phases of a fold where
   the lines are shifted by parts of a place. For weights below zero that is not a
   number (`no_root_below_zero`), as `F^H W F` with such a `W` showed. They now stay
@@ -274,7 +285,9 @@ lake exe cache get Mathlib.Data.Complex.Module \
   Mathlib.Algebra.BigOperators.Group.Finset.Sigma \
   Mathlib.Algebra.Star.BigOperators Mathlib.Data.Fintype.Basic \
   Mathlib.Data.Complex.BigOperators Mathlib.Tactic.LinearCombination \
-  Mathlib.Analysis.SpecialFunctions.Trigonometric.Basic
+  Mathlib.Analysis.SpecialFunctions.Trigonometric.Basic \
+  Mathlib.Algebra.BigOperators.Fin Mathlib.Algebra.GeomSum \
+  Mathlib.Analysis.SpecialFunctions.Complex.Log
 lake build
 lake env lean MriVerification.lean
 ```

@@ -943,7 +943,8 @@ struct KernelsIntoMaps : OpRewritePattern<ComposeOp> {
     auto transform = as<FFTOp>(f[1], !turned);
     auto kernels = as<KernelsOp>(f.back(), turned);
     if (!maps || !transform || !kernels || !kernels.getWrap() ||
-        !transform.getCentered() || rankOut(maps) != rankIn(maps) + 1)
+        !transform.getCentered() || transform.getInverse() ||
+        rankOut(maps) != rankIn(maps) + 1)
       return false;
     ArrayRef<int64_t> axes = transform.getAxes();
     const int64_t count = kernels.getAxes(), rank = rankOut(maps);

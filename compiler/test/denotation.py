@@ -14,7 +14,11 @@ A pattern on a lattice is given as a ``Lattice`` or as ``Slices``: which samples
 there are and their weights.  The tables of the folds that lead to short transforms
 (``mri.places``) are made here from those, by the sums, and not by the frontend.
 
-Not covered: trajectories (``mri.nufft``) and kernels in k-space (``mri.kernels``).
+Samples off the grid are given as ``Samples``: what the convolution that ``A^H A`` is
+multiplies the frequencies by (``mri.transfer``) is made from their places and weights.
+
+Not covered: the matrix a sum over segments leaves in ``mri.nufft`` (its operand does
+not say which) and what a kernel does with any of it.
 """
 
 from __future__ import annotations
@@ -430,6 +434,158 @@ class Slices:
         return Table(onto, phases, (1, m)).tables()
 
 
+@dataclasses.dataclass
+class Samples:
+    """Places ``at`` in k-space, ``(frames, samples, axes)`` in cycles over the image,
+    with weights that are not below zero, ``(frames, samples)``; with a ``basis``
+    ``(frames, coefficients)``.  ``grid``: the sizes the convolution is taken on."""
+
+    at: np.ndarray
+    weights: np.ndarray
+    image: tuple[int, ...]
+    grid: tuple[int, ...]
+    parity: tuple[int, ...]  # by axis of the image
+    periodic: tuple[int, ...]
+    centered: bool
+    basis: np.ndarray | None = None
+
+    def operator(self) -> Operator:
+        """``(*lead, [coefficients], *image)`` to ``(*lead, [frames], samples)``."""
+        d = len(self.image)
+        r = np.stack(np.meshgrid(*map(_centred, self.image), indexing="ij"), -1)
+        # (frames, samples, *image)
+        E = _turns(np.tensordot(self.at, r / np.array(self.image), (-1, -1)))
+        E = E * np.sqrt(self.weights).reshape(*self.weights.shape, *(1,) * d)
+        E = E / np.sqrt(np.prod(self.image))
+        if self.basis is None:
+            (E,) = E
+        else:  # (frames, samples, coefficients, *image)
+            B = self.basis.reshape(len(E), 1, -1, *(1,) * d)
+            E = B * E[:, :, None]
+        own = E.ndim - d - (self.basis is not None)  # axes of the samples
+        ours = E.ndim - own
+
+        def there(x):
+            return np.tensordot(
+                x, E, (range(x.ndim - ours, x.ndim), range(own, E.ndim))
+            )
+
+        def back(y):
+            return np.tensordot(y, E.conj(), (range(y.ndim - own, y.ndim), range(own)))
+
+        return Operator(there, back)
+
+    def transfer(self, unit: int | None) -> np.ndarray:
+        """What stands for ``sum_s w_s exp(2 pi i k_s (r - r') / n)`` between two
+        transforms: the sum over the distances there are, at the frequencies of the
+        grid, or of the ones of that parity on the grid of twice the size."""
+        weights = self.weights[:, :, None]
+        if self.basis is not None:
+            n = self.basis.shape[1]
+            pairs = [(i, j) for j in range(n) for i in range(j + 1)]
+            of = [self.basis[:, i].conj() * self.basis[:, j] for i, j in pairs]
+            weights = weights * np.stack(of, -1)[:, None]
+        # An axis after the other: (frames, samples, frequencies) of each.
+        out = weights.reshape(-1, weights.shape[-1]).T
+        for axis, (n, big) in enumerate(zip(self.image, self.grid, strict=True)):
+            q = np.arange(big) - (big // 2 if self.centered else 0)
+            k = self.at[..., axis].reshape(-1, 1)
+            apart, scale = np.arange(1 - n, n), 1 / n
+            if axis in self.periodic:
+                assert big == n
+                apart, per = np.arange(n), q / n
+            elif axis in self.parity:
+                assert big == n
+                bit = (unit >> self.parity.index(axis)) & 1
+                apart, per, scale = (
+                    np.arange(1 - n, n),
+                    (2 * q + bit) / (2 * n),
+                    0.5 / n,
+                )
+            else:
+                assert big >= 2 * n - 1
+                per = q / big
+            seen = _turns(-k * apart / n) @ _turns(np.outer(apart, per)) * scale
+            out = out[..., None] * seen.reshape(1, len(k), *(1,) * axis, big)
+        out = out.sum(1)
+        return out[0] if self.basis is None else out
+
+
+@dataclasses.dataclass
+class Kernels:
+    """Kernels in k-space from the samples on a pattern: the sum over ``offset`` of
+    ``of[offset][item, coil, from]`` times the sample that far on.  With ``rows``,
+    ``(slices, lines)``, there is an item for each slice, whose phase goes first."""
+
+    of: dict[tuple[int, ...], np.ndarray]
+    wrap: bool
+    rows: np.ndarray | None = None
+
+    def operator(self, on: np.ndarray) -> Operator:
+        """From ``(coils, [items], *grid)``, or ``(coils, *grid)`` with slices, to
+        ``(coils, items, *grid)``."""
+        d = on.ndim
+        axes = tuple(range(-d, 0))
+
+        def moved(k, offset):
+            out = np.roll(k, [-o for o in offset], axes)
+            if self.wrap:
+                return out
+            for axis, o in zip(axes, offset, strict=True):
+                n, at = on.shape[axis], [slice(None)] * k.ndim
+                at[axis] = slice(max(n - o, 0), None) if o > 0 else slice(0, -o)
+                out[tuple(at)] = 0
+            return out
+
+        def there(k):
+            k = self._apart(k * on, d)
+            return sum(
+                np.einsum("icd,di...->ci...", W, moved(k, offset))
+                for offset, W in self.of.items()
+            )
+
+        return Operator(there, None)
+
+    def _apart(self, k: np.ndarray, d: int) -> np.ndarray:
+        if self.rows is None:
+            return k
+        rows = self.rows.conj().reshape(*self.rows.shape, *(1,) * (d - 1))
+        return k[:, None] * rows
+
+    def in_the_image(self, on: np.ndarray, image: tuple[int, ...]) -> Operator:
+        """``F^H`` of what the kernels make: a sum over the coils, in every place,
+        of ``F^H`` of the samples."""
+        d = on.ndim
+        F = transform(list(range(-d, 0)), True, False)
+        r = np.meshgrid(*map(_centred, image), indexing="ij")
+
+        def there(k):
+            x = F.back(self._apart(k * on, d))
+            W = 0.0
+            for offset, w in self.of.items():
+                cycles = sum(
+                    o * a / n for o, a, n in zip(offset, r, image, strict=True)
+                )
+                W = W + w.reshape(*w.shape, *(1,) * d) * _turns(cycles)
+            return np.einsum("icd...,di...->ci...", W, x)
+
+        return Operator(there, None)
+
+
+def with_adjoint(op: Operator, into, onto) -> Operator:
+    """An operator given one way, with its adjoint read off its matrix."""
+
+    def back(y):
+        out = np.zeros(into, complex)
+        for at in np.ndindex(*into):
+            one = np.zeros(into, complex)
+            one[at] = 1
+            out[at] = np.vdot(op.there(one), y)
+        return out
+
+    return Operator(op.there, back)
+
+
 def fold(to: np.ndarray, onto: np.ndarray, phases: np.ndarray, axis: int) -> Operator:
     k = onto.shape[-1]
     assert to.shape[-1] == k and phases.shape == onto.shape[:-1]
@@ -498,7 +654,72 @@ class Meaning:
     def _mri_adjoint(self, step, op):
         return op.adjoint
 
+    def _by_unit(self, make) -> Operator:
+        """An operator that is another one in every unit."""
+        return Operator(lambda x: make().there(x), lambda y: make().back(y))
+
+    def _mri_nufft(self, step, samples, *sizes):
+        a, lead = step.attrs, len(ends(step.types[0])[0]) - len(samples.image)
+        assert a["axes"] == [lead + i for i in range(len(samples.image))]
+        assert a.get("parity", []) == [lead + i for i in samples.parity]
+        assert a.get("periodic", []) == [lead + i for i in samples.periodic]
+        assert a.get("centered", False) == samples.centered
+        if a.get("basis", False) != (samples.basis is not None):
+            raise NotImplementedError("the weights of a sum as a basis")
+        return samples.operator()
+
+    def _mri_transfer(self, step, samples):
+        assert step.attrs.get("basis", False) == (samples.basis is not None)
+        return lambda: samples.transfer(self.unit)
+
+    def _mri_phase(self, step):
+        axis = step.attrs["axis"]
+
+        def make():
+            # Which axis of the units it is, the units say; from the first place on,
+            # as a number in front is gone behind the adjoint.
+            bits = {a: self.unit >> i & 1 for i, a in enumerate(self.parity)}
+
+            def turned(x, sign):
+                n = x.shape[axis]
+                ramp = _turns(sign * bits.get(axis, 0) * np.arange(n) / (2 * n))
+                return x * ramp.reshape(n, *(1,) * (x.ndim - 1 - axis))
+
+            return Operator(lambda x: turned(x, 1), lambda y: turned(y, -1))
+
+        return self._by_unit(make)
+
+    def _mri_kernels(self, step, on):
+        a, kernels = step.attrs, self.unknown[step.attrs["id"]]
+        d = a["axes"]
+        assert on.shape[: on.ndim - d] == (1,) * (on.ndim - d)
+        assert a.get("wrap", False) == kernels.wrap
+        assert a.get("slices", False) == (kernels.rows is not None)
+        on = on.reshape(on.shape[on.ndim - d :])
+        coils = next(iter(kernels.of.values())).shape[1]
+        items = [] if kernels.rows is None else [len(kernels.rows)]
+        into = coils, *(() if items else (1,)), *on.shape
+        return with_adjoint(kernels.operator(on), into, None)
+
+    def _mri_merged(self, step, maps, transform, kernels):
+        """The maps take the kernels in: no convolution is left, ``in_the_image``."""
+        k = self.made[step.operands[2]]
+        turned = k.name == "mri.adjoint"
+        k = self.made[k.operands[0]] if turned else k
+        on = self.at[k.operands[0]]
+        on = on.reshape(on.shape[on.ndim - k.attrs["axes"] :])
+        of = self.unknown[k.attrs["id"]]
+        into = (
+            next(iter(of.of.values())).shape[1],
+            *(1,) * (of.rows is None),
+            *on.shape,
+        )
+        made = with_adjoint(of.in_the_image(on, on.shape), into, None)
+        return compose([made.adjoint, maps] if turned else [maps, made])
+
     def _mri_multiply(self, step, w):
+        if callable(w):
+            return self._by_unit(lambda: multiply(w(), *ends(step.types[0])))
         a = step.attrs
         w = weights_of(w, a.get("pairs"))
         return multiply(w, *ends(step.types[0]), a.get("each", False))
@@ -512,6 +733,9 @@ class Meaning:
         return pad(sizes, a.get("corner", False), a.get("wraps", False))
 
     def _mri_mix(self, step, w):
+        if callable(w):
+            axis, packed = step.attrs["axis"], step.attrs["packed"]
+            return self._by_unit(lambda: mix(w(), axis, packed))
         return mix(w, step.attrs["axis"], step.attrs.get("packed", False))
 
     def _mri_real_part(self, step, count, scale=None):
@@ -594,11 +818,12 @@ class Meaning:
         return np.stack(out)
 
     def _mri_units(self, step, body):
-        units = range(2 ** max(len(step.attrs["parity"]), 1))
+        parity = step.attrs["parity"]
+        units = range(2 ** max(len(parity), 1))
 
         def added(way):
             def run(x):
-                out = 0.0
+                out, self.parity = 0.0, parity
                 for self.unit in units:
                     out = out + way(x)
                 self.unit = None
