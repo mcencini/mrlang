@@ -160,8 +160,9 @@ def moving(shifts, n):
     return torch.polar(torch.ones_like(turns), -2 * torch.pi * turns)
 
 
-def draw(seed):
-    """What a case is (``at``) and its arrays."""
+def draw(seed, frames=()):
+    """What a case is (``at``) and its arrays.  ``frames``: one of these numbers of
+    entries along the first extra axis, whose basis has up to 24 coefficients."""
     r, g = random.Random(seed), torch.Generator().manual_seed(seed)
     cplx = lambda *s: torch.randn(*s, dtype=torch.complex128, generator=g)  # noqa: E731
     unit = lambda *s: torch.polar(  # noqa: E731
@@ -183,10 +184,12 @@ def draw(seed):
 
     axes = r.choice([0, 0, 1, 1, 1, 2]) if kind != "wave" else r.choice([0, 1])
     items = [min(few(), 6) for _ in range(axes)]
+    if frames and axes:
+        items[0] = random.Random(seed).choice(frames)
     basis = []
     for t in items:
         if r.random() < 0.65 or kind == "wave":
-            rank = r.randint(1, t)
+            rank = r.randint(1, min(t, 24))
             B = cplx(t, t) if r.random() < 0.5 else cplx(t, t).real
             basis.append(torch.linalg.qr(B)[0].T[:rank].contiguous().resolve_conj())
         else:
@@ -544,6 +547,11 @@ def gradients(seed, draw=draw):
     return off, close, says
 
 
+def drawn_long(seed):
+    """Scans with many frames, as fingerprinting and shuffling have them."""
+    return draw(seed, frames=(20, 40, 70))
+
+
 def said(seed, draw=draw):
     at, a = draw(seed)
     shapes = {
@@ -557,7 +565,8 @@ def said(seed, draw=draw):
     return f"case {seed}: {at} {shapes}"
 
 
-@pytest.mark.parametrize("seed", [210491])  # frames of a line, kernels, slabs of coils
+# Frames of a line, kernels, slabs of coils; segments merged in front of slabs of coils.
+@pytest.mark.parametrize("seed", [210491, 1400050])
 def test_encodings_that_were_wrong_once(seed):
     off, close = differences(seed)
     assert max(off.values()) < close, (off, said(seed))
@@ -613,6 +622,16 @@ def test_random_encodings_are_the_written_out_sum(some):
         except NotImplementedError:
             continue  # says that it does not exist
         assert max(off.values()) < close, (off, said(seed))
+
+
+@pytest.mark.parametrize("some", range(4))
+def test_encodings_of_many_frames_are_the_written_out_sum(some):
+    for seed in range(5 * some, 5 * (some + 1)):
+        try:
+            off, close = differences(seed, drawn_long)
+        except NotImplementedError:
+            continue
+        assert max(off.values()) < close, (off, said(seed, drawn_long))
 
 
 @pytest.mark.parametrize("some", range(8))

@@ -2858,6 +2858,46 @@ bool pass_turned(const Geom& m, Length l, In in, Out out, cudaStream_t stream, s
 template <class Op>
 bool pass_whole(size_t, Length, unsigned, Op, cudaStream_t) { return false; }
 
+/* The signs of a centred transform over a row. */
+inline void row_signed(cplx* row, unsigned P, unsigned centred)
+{
+	for (unsigned j = 1; (0 != centred) && (j < P); j += 2)
+		row[j] = signed_at(row[j], 1, 1);
+}
+
+/* A row of `pass_row`, at once where the operation can. */
+template <class Op>
+auto row_loaded(const Op& op, size_t row, size_t, unsigned P, unsigned centred, cplx* v, int) -> decltype(op.load_many(row, P, v))
+{
+	op.load_many(row * P, P, v);
+	row_signed(v, P, centred);
+}
+
+template <class Op>
+void row_loaded(const Op& op, size_t row, size_t plane, unsigned P, unsigned centred, cplx* v, long)
+{
+	const RowAt at(row, plane);
+
+	for (unsigned j = 0; j < P; j++)
+		v[j] = signed_at(load_at(op, at.row * P + j, at.z, at.y, j, 0), j, centred);
+}
+
+template <class Op>
+auto row_stored(const Op& op, size_t row, size_t, unsigned P, unsigned centred, cplx* v, int) -> decltype(op.store_many(row, P, v))
+{
+	row_signed(v, P, centred);
+	op.store_many(row * P, P, v);
+}
+
+template <class Op>
+void row_stored(const Op& op, size_t row, size_t plane, unsigned P, unsigned centred, cplx* v, long)
+{
+	const RowAt at(row, plane);
+
+	for (unsigned j = 0; j < P; j++)
+		(void)store_at(op, at.row * P + j, signed_at(v[j], j, centred), at.z, at.y, j, 0);
+}
+
 /* A standalone transform along the innermost axis. The library produces
  * natural frequency order in both directions. As in row_block, the functor
  * handles padding/crop and weights, with the centering signs at each end.
@@ -2883,23 +2923,13 @@ bool pass_row(size_t rows, size_t plane, Length l, Op op, cudaStream_t, bool fwd
 			const size_t r0 = u * T;
 			const size_t high = (rows - r0 < T) ? rows - r0 : T;
 
-			for (size_t c = 0; c < high; c++) {
-
-				const RowAt at(r0 + c, plane);
-
-				for (unsigned j = 0; j < P; j++)
-					buf[c * P + j] = signed_at(load_at(op, at.row * P + j, at.z, at.y, j, 0), j, centred);
-			}
+			for (size_t c = 0; c < high; c++)
+				row_loaded(op, r0 + c, plane, P, centred, buf.data() + c * P, 0);
 
 			transformed(buf.data(), high, P, fwd);
 
-			for (size_t c = 0; c < high; c++) {
-
-				const RowAt at(r0 + c, plane);
-
-				for (unsigned j = 0; j < P; j++)
-					(void)store_at(op, at.row * P + j, signed_at(buf[c * P + j], j, centred), at.z, at.y, j, 0);
-			}
+			for (size_t c = 0; c < high; c++)
+				row_stored(op, r0 + c, plane, P, centred, buf.data() + c * P, 0);
 		}
 	});
 

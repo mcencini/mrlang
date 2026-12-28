@@ -1065,8 +1065,12 @@ def _walks(split: Split, device, host, input_on_host: bool) -> bool:
         return False
     if "panels" not in split.cache:
         # Not every form has one: the catalog is the host's own.
+        # What only moves elements (`Reshape`, `Permute`) has no place in a kernel.
+        from ._shape import _Moves
+
         op = _product(split.core)
-        split.cache["panels"] = _runtime.line_kernel(op, device)
+        views = any(isinstance(f, _Moves) for f in op._factors())
+        split.cache["panels"] = not views and _runtime.line_kernel(op, device)
     return split.cache["panels"]
 
 
