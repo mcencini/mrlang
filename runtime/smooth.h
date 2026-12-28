@@ -14,6 +14,9 @@
 #ifndef MRLANG_SMOOTH_H
 #define MRLANG_SMOOTH_H
 
+#include <algorithm>
+#include <limits>
+
 #include "solvers.h"
 
 namespace mrlang_solvers {

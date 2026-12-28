@@ -412,6 +412,23 @@ it may not pass a real part (`complex_number_does_not_move`). The theorems do no
 that `parts` finds the images that hang together, and that no index goes wrong on the way,
 is what the random products of `src/tests/test_composed.py` are for.
 
+## Arrays that solvers share
+
+A solver's step is a list of operations (`runtime/common/list.h`), which gives an array the
+memory of one that is not needed any more, that of a linear solve's vectors, or that of the
+step before. `src/tests/test_random_steps.py` draws lists of up to eleven operations, which
+no solver may have, and runs them by the loops that solvers run: a step alone, a step in the
+memory of the one before, and many steps in one loop. The answer, and the gradient by the
+data and two learned settings, have to be those of each operation done by itself in PyTorch,
+every array in memory of its own. What the caller gave has to stay as it was.
+`MRLANG_STEPS=1000:2000` takes other lists than the fixed ones.
+
+`in_place` and `placed_apart` are the statements behind it. That the C++ finds when an
+array is needed for the last time is not proved, only checked so. Broken on purpose, by
+taking the memory of an array one operation too early or by writing where an operation still
+reads, the lists fail. Not covered: solves that wait in host memory, arrays in half
+precision, and a card.
+
 ## Reproducing proof checks
 
 Use Lean 4.19.0 as pinned in `verification/lean-toolchain` and Mathlib

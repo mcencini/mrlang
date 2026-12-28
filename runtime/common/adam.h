@@ -14,6 +14,8 @@
 #ifndef MRLANG_COMMON_ADAM_H
 #define MRLANG_COMMON_ADAM_H
 
+#include <limits>
+
 #include "halves.h"
 #include "ops.h"
 
