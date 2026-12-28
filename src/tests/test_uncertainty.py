@@ -991,6 +991,35 @@ def test_a_branch_that_was_cut_shows_in_linearity(device):
     assert max(covariance(lambda a: a + a, y).linearity) < 1e-5
 
 
+@pytest.mark.parametrize("n", [1, 2, 3, 6, 7, 20, 21, 300])
+def test_sets_that_tell_every_two_voxels_apart(n):
+    sets = list(uncertainty._apart((n,), uncertainty._sets(n), "cpu"))
+    has = torch.stack(sets).float()
+    first_not_second = has.T @ (1 - has)
+    assert bool((first_not_second + torch.eye(n) > 0).all())
+
+
+@pytest.mark.parametrize("n", [2, 4096])
+def test_one_coupling_among_voxels_is_seen(device, n):
+    """Whatever the seed: a gradient for all voxels at once would give their variances
+    as 1 and 4 where they are 2 and 1."""
+
+    def program(a):
+        first, rest = a.split([1, n - 1])
+        return torch.cat([first + rest[:1], rest])
+
+    y = Noisy(torch.ones(n), 1.0)
+    J = uncertainty._Sensitivity(program, [y])
+    outputs = uncertainty._Outputs(J.made, None, False)
+    for seed in range(200):
+        assert not uncertainty._local(J, [y], outputs, seed, 99)
+    apart = uncertainty._Sensitivity(lambda a: a.exp(), [y])
+    for seed in range(20):
+        assert uncertainty._local(apart, [y], outputs, seed, 99)
+    with pytest.raises(ValueError, match="their"):
+        covariance(program, y, method="gradients")
+
+
 def test_a_run_that_fails_is_said(device):
     """In its voxels alone, and none is left out."""
     y = Noisy(torch.tensor([[1.0, 0.0], [1.0, 1.0]]), 0.1)

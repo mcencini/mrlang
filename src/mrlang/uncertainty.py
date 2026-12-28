@@ -581,29 +581,54 @@ def _by_gradients(
     return out.reshape(-1, *outputs.space), along
 
 
-def _local(J: _Sensitivity, sources, outputs: _Outputs, seed: int) -> bool:
-    """Whether a voxel of the outputs depends on the data of that voxel alone.  Then a
-    gradient of random weights on half of the voxels, picked by chance, is zero in the
-    other half.  A linear solve may end early for this: where voxels are apart, so are
-    they after each of its steps."""
+def _local(J: _Sensitivity, sources, outputs: _Outputs, seed: int, most: int) -> bool:
+    """Whether a voxel of the outputs depends on the data of that voxel alone, found out
+    with at most ``most`` gradients; without an answer it is not.
+
+    A gradient of random weights on some voxels is zero in all others then, exactly.
+    One such set, half of the voxels, sends images away.  Its linear solves may end
+    early: where voxels are apart, so are they after every step.  It overlooks a single
+    coupling in three of four cases, so a fit has to pass with sets of which one has the
+    first and not the second voxel of every pair (``_apart``)."""
     if not all(s._locally(outputs.space) for s in sources):
         return False
+    count = _sets(outputs.voxels)
+    if count >= most:
+        return False
     device, host = J.made[0].device, torch.Generator().manual_seed(seed)
-    some = torch.randint(0, 2, outputs.space, generator=host).to(device).bool()
-    w = [torch.zeros(s, dtype=d, device=device) for s, d in outputs.like]
-    for i in range(len(outputs.names)):
-        by = torch.randn((), generator=host).item()
-        outputs.view(w, i).copy_((by * some).expand(outputs.space).flatten())
+    n = len(outputs.names)
+
+    def stays(some) -> bool:
+        w = [torch.zeros(s, dtype=d, device=device) for s, d in outputs.like]
+        for i in range(n):
+            by = torch.randn(outputs.space, generator=host).to(device)
+            outputs.view(w, i).copy_((by * some).flatten())
+        return not any(bool((g * ~some).any()) for g in J.back(w))
+
     with within(0.1):
-        found = J.back(w)
-    del w
-    for g in found:
-        # In place, because it is as large as the data; not where axes were expanded.
-        g = g if g.is_contiguous() else g.contiguous()
-        size = norm(g)
-        if norm(g.masked_fill_(some, 0)) > 1e-3 * size:
+        half = torch.randint(0, 2, outputs.space, generator=host).to(device).bool()
+        if not stays(half):
             return False
-    return True
+    return all(map(stays, _apart(outputs.space, count, device)))
+
+
+def _sets(n: int) -> int:
+    """How many sets ``_apart`` takes for ``n`` voxels: 19 for 256^2, 27 for 256^3."""
+    return next(k for k in itertools.count(1) if math.comb(k, k // 2) >= n)
+
+
+def _apart(space: tuple[int, ...], count: int, device):
+    """Sets of voxels, one after another: every voxel is in half of them, and no two in
+    the same ones.  So for any two there is a set with the first and without the second
+    (Sperner 1928)."""
+    rank = torch.arange(math.prod(space), device=device)
+    left = torch.full_like(rank, count // 2)
+    for k in reversed(range(count)):
+        ways = [math.comb(k, m) for m in range(count // 2 + 1)]
+        ways = torch.tensor(ways, device=device)[left]
+        some = rank >= ways
+        rank, left = rank - ways * some, left - some.long()
+        yield some.reshape(space)
 
 
 def _places(sources: Sequence[Noisy]) -> list[torch.Tensor | None]:
@@ -703,7 +728,8 @@ def covariance(
         for numbers and for fits voxel by voxel.  ``"probes"``: the program's derivative
         along random draws of the noise, one after another; the working memory is that
         of one, whatever their number.  ``"auto"`` takes gradients where they are exact
-        and fewer.
+        and fewer.  That a voxel depends on its own data alone is found out with
+        gradients too, about 20 for an image and 27 for a volume, at these data.
     error : float
         What the standard deviations may be off by, relative and as one standard
         deviation of a voxel: it takes ``1 / (2 error^2)`` probes.
@@ -727,7 +753,8 @@ def covariance(
     J = _Sensitivity(program, sources)
     outputs = _Outputs(J.made, space, joint)
     if method != "probes" and (method == "gradients" or len(outputs.names) <= probes):
-        exact = outputs.voxels == 1 or _local(J, sources, outputs, seed)
+        most = math.inf if method == "gradients" else probes - len(outputs.names)
+        exact = outputs.voxels == 1 or _local(J, sources, outputs, seed, most)
         if not exact and method == "gradients":
             raise ValueError(
                 "gradients are for numbers, and for maps whose voxels depend on their "
