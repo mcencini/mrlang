@@ -2811,8 +2811,53 @@ bool pass_turned(const Geom& m, Length l, In in, Out out, cudaStream_t stream, s
 template <class Op>
 bool pass_whole(size_t, Length, unsigned, Op, cudaStream_t) { return false; }
 
+/* A standalone transform along the innermost axis. The library produces
+ * natural frequency order in both directions. As in row_block, the functor
+ * handles padding/crop and weights, with the centering signs at each end.
+ * Hold only a cache-sized panel per worker, never a full bank of rows. */
 template <class Op>
-bool pass_row(size_t, size_t, Length, Op, cudaStream_t, bool, unsigned) { return false; }
+bool pass_row(size_t rows, size_t plane, Length l, Op op, cudaStream_t, bool fwd, unsigned centred)
+{
+	const unsigned P = l.P;
+	if (!P || !plane || rows > (size_t)unsigned(-1) || plane > (size_t)unsigned(-1) || rows > size_t(-1) / P)
+		return false;
+	if (!rows)
+		return true;
+
+	const size_t T = shared_panel(P, rows, 1);
+	const size_t panels = (rows - 1) / T + 1;
+
+	over_threads(panels, [&](size_t begin, size_t end) {
+
+		std::vector<cplx> buf(T * P);
+
+		for (size_t u = begin; u < end; u++) {
+
+			const size_t r0 = u * T;
+			const size_t high = (rows - r0 < T) ? rows - r0 : T;
+
+			for (size_t c = 0; c < high; c++) {
+
+				const RowAt at(r0 + c, plane);
+
+				for (unsigned j = 0; j < P; j++)
+					buf[c * P + j] = signed_at(load_at(op, at.row * P + j, at.z, at.y, j, 0), j, centred);
+			}
+
+			transformed(buf.data(), high, P, fwd);
+
+			for (size_t c = 0; c < high; c++) {
+
+				const RowAt at(r0 + c, plane);
+
+				for (unsigned j = 0; j < P; j++)
+					(void)store_at(op, at.row * P + j, signed_at(buf[c * P + j], j, centred), at.z, at.y, j, 0);
+			}
+		}
+	});
+
+	return true;
+}
 
 
 #else /* the card's blocks, one after the other, as one thread: for tests */

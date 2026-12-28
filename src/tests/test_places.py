@@ -3,11 +3,13 @@
 
 import copy
 import gc
+import math
 
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _coils, _layout, _linop, _places
+from mrlang import _choices, _coils, _counts, _lattice, _layout, _linop, _places
+from mrlang._call import extension
 from test_algebra import cplx, rel
 
 
@@ -543,9 +545,12 @@ def test_maps_in_host_memory_cross_ahead(size):
         assert torch.equal(room, maps[:, at : at + size])
 
 
+@pytest.mark.parametrize("stays", [False, True])
 @pytest.mark.parametrize("rank", [0, 3])
-def test_the_plan_of_a_solve_serves_the_next(monkeypatch, rank):
-    """The operator of a few places waits for the next solve, without its maps."""
+def test_the_plan_of_a_solve_serves_the_next(monkeypatch, rank, stays):
+    """The operator of a few places waits for the next solve, without its maps unless
+    they are small: then it is made once."""
+    monkeypatch.setattr(_layout, "SMALL", 1 << 20 if stays else 0)
     monkeypatch.setenv("MRLANG_PLACES", "4")
     E, b, *_ = _problem(rank)
     made, around = [], _layout.Flat.around
@@ -558,10 +563,11 @@ def test_the_plan_of_a_solve_serves_the_next(monkeypatch, rank):
     want = mr.cg(E.N, b, iters=4)
     for size in (1000, 0):  # what is allocated in between moves the maps, or not
         gc.collect()
-        assert made[-1][0].untyped_storage().nbytes() == 0
+        assert bool(made[-1][0].untyped_storage().nbytes()) == stays
         other = torch.empty(size)
         assert torch.equal(mr.cg(E.N, b, iters=4), want)
         del other
+    assert not stays or len(made) == 1
     # Two at once have maps of their own.
     flat = _layout._flat(E.N)
     first, second = (_places.Places(flat, [], b, "cpu", 4) for _ in range(2))
@@ -664,8 +670,76 @@ def test_shots_with_a_phase_each_are_solved_a_few_places_at_a_time(
     monkeypatch.setattr(_places, "plan", seen)
     if size:
         monkeypatch.setenv("MRLANG_PLACES", str(size))
-    else:
+    else:  # by the rule, which on a processor asks for the threads
+        monkeypatch.setattr(torch, "get_num_threads", lambda: 4)
         monkeypatch.delenv("MRLANG_PLACES")
     got = solve()
     assert any(type(few.flat) is _layout.Several for few in made if few)
     assert rel(got, want) < 2e-4
+
+
+#: ms an iteration of ten of conjugate gradients on an A40 with 8 coils, all places as
+#: they lie and a few at a time (bench/around_image.py, 4b28e343).
+TIMED = [
+    ("plain", (32, 192, 192), 1.79, 3.86),
+    ("plain", (96, 128, 128), 2.41, 1.76),
+    ("plain", (192, 192, 192), 7.98, 5.62),
+    ("plain", (256, 256, 256), 18.20, 12.71),
+    ("phase", (32, 192, 192), 1.90, 4.32),
+    ("phase", (192, 192, 192), 8.64, 6.73),
+    ("phase", (256, 256, 256), 20.13, 15.44),
+]
+
+
+@pytest.mark.parametrize("kind, shape, whole, few", TIMED)
+def test_a_card_takes_places_apart_where_that_is_faster(kind, shape, whole, few):
+    """The rule told by a product's seconds as the planner predicts them, without a
+    card: by its own speeds of an A40."""
+    a40 = _choices._reached(_choices._known()["MACHINES"]["NVIDIA A40"], "cuda")
+
+    def seconds(op):
+        way = _counts.way(op, "lines")
+        return _counts.counted(op).on_card(way, _choices._numbers(a40))
+
+    maps = torch.zeros((), dtype=torch.complex64).expand(8, *shape)
+    mask = (torch.arange(shape[0] * shape[1]) % 5 < 2).float()
+    N = mr.Sense(maps, mask=mask.view(*shape[:2], 1)).N
+    flat = _layout._flat(N)
+    solve = True, 1, 10, 4.0, 30 << 30
+    phased = kind == "phase"
+    (at, size) = extension().places((flat.said(phased),), (), (), solve, 0, -1)
+    assert at == 0 and size > 0
+    parts = -(-flat.image[0] // size)
+    apart = parts * seconds(flat.around(flat.room(size, "meta"), flat.between))
+    lines = _lattice.stand_in(N, torch.device("cuda"))
+    bytes_ = 8 * math.prod(maps.shape)
+    found = extension().apart_on_card(
+        flat.said(phased), solve, seconds(lines), apart, size, bytes_, 1, a40.memory
+    )
+    assert found == (few < whole)
+
+
+def test_a_card_fills_itself_with_places_of_a_sum():
+    """Not one place after the other, as there was no end to what they save."""
+    said = (2, 0, 1), (192, 192, 192), 32, 1, 0, 0, True, True
+    solve = True, 1, 10, 4.0, 30 << 30
+    assert extension().places((said,), (), (), solve, 0, -1) == (0, 48)
+
+
+def test_the_choice_of_a_card_is_made_once_for_an_operator(monkeypatch):
+    """With a phase the operator without it is another object in every solve."""
+    made = []
+    monkeypatch.setattr(
+        _places._choices, "predicted", lambda op, *_: made.append(op) or 1e-3
+    )
+    maps = torch.randn(2, 8, 12, 10, dtype=torch.complex64)
+    phase = torch.polar(torch.ones(8, 12, 10), torch.rand(8, 12, 10))
+    E = mr.Sense(maps, mask=(torch.rand(1, 12, 10) < 0.5).float())
+    N = (E @ mr.Diagonal(phase)).N
+    for _ in range(3):
+        inner, _, weight = _layout.about_image(N)
+        assert weight is not None
+        solve = True, 1, 10, 4.0, 1 << 30
+        how = _layout._flat(inner), solve, 4, True, torch.device("cpu")
+        _places._faster(N, *how)
+    assert len(made) == 2

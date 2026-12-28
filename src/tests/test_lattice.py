@@ -141,6 +141,15 @@ def test_weights_on_a_lattice_are_kept():
     assert far(A.N(x), (maps.conj() * F.H(mask * ramp * y)).sum(0)) < 1e-6
 
 
+def test_weights_below_zero_on_shifted_lines():
+    """They have no root that could go into the phases of a fold."""
+    shape, pattern = CASES["shifted by part of a place"]
+    F = mr.FFT(shape, (0, 1, 2), centred=True)
+    x = problem(shape)[1]
+    A = F.H @ mr.Diagonal(-1.5 * pattern, shape) @ F
+    assert far(A(x), -1.5 * F.H(pattern * F(x))) < 1e-5
+
+
 @pytest.mark.parametrize("kind", ["random", "centre", "full"])
 def test_a_pattern_that_is_not_regular_is_left_alone(kind):
     shape = (8, 24, 10)

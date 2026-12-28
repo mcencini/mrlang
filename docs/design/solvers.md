@@ -49,7 +49,10 @@ of the program takes `randshift=False` or an unrolled network.
 **`D` in C++.** For wavelets, both kinds of blocks and averages of them (`priors.Slope`)
 the solver takes `D` or its transpose at the solution itself, by the functions that the
 layers use for their gradients (`prox_back`), with the solver's random shifts: nothing
-is recorded and no step goes through Python. A gradient of 40 steps then takes about as
+is recorded and no step goes through Python. For a wavelet on a card, the two coefficient
+arrays of the derivative suffice: while the point is transformed, the other one holds
+the intermediate low bands, so the point stays exactly the same for every application
+of `D`. A gradient of 40 steps then takes about as
 long as its solve. 384 x 384, eight coils, one CPU core, gradient by PyTorch's record of
 the step / by C++ / the solve, in ms: wavelets in FISTA 592 / 349 / 305, in ADMM
 1490 / 1164 / 1114; blocks 374 / 300 / 257 and 1271 / 1051 / 1116. A step of the user's
@@ -575,6 +578,27 @@ ms each. Joining any two of its passes, or the prior's with the first of them, s
 
 FISTA from a zero start makes one product less than it has iterations: the first is of
 zeros. This holds for the solves behind its gradients too, which start there.
+
+### Residual tolerances across independent places
+
+When a solve is split along an independent axis, the sum of the squared
+residuals of the committed parts must meet the full relative tolerance.
+For a part committing k of n places, with full right-hand-side norm B
+and local norm b, ask for a relative tolerance of
+`tol * sqrt(k/n) * B / b`. The shares k/n sum to one even when the last
+part is widened backwards to reuse a fixed-size operator. The local
+residual norm bounds the residual of the committed subset.
+
+The native loop (`runtime/parts.h::Cut`) zero-fills the already solved
+prefix of that final tile and only writes back its fresh suffix.
+The Python fallback and recorded-part path (`_items.limit`) instead
+solve the full overlap and overwrite it with the last result; the
+preceding part then commits only its prefix. Both allocate by the
+number of *committed*, not allocated, places. The full local right-hand
+side norm remains the normalization; neither the requested tolerance
+nor the fixed-width kernel is changed. Previously both loops allocated
+a full-width tolerance share even to a partial contribution. In a
+5-place solve at width 4 that allowed a sum of squared shares of 8/5.
 
 ### A stack of images
 
@@ -1221,6 +1245,28 @@ The same on an A40, 256 x 256 (the images themselves are 250 MiB):
 
 The cost is summed in double precision over parts. Near the solution the single-precision
 sums of the Python loop could refuse good steps.
+
+### A few places at a time
+
+Where the encoding leaves the places along an axis apart (a pattern alike along the
+readout), so does the model, and every place is a fit of its own. `_fits.py` then runs the
+whole loop for a few places after others, on a processor as many as the rule for linear
+solves says (`arrange.h`), on a card as `fits_at_once` in `cost.h` does, and the images, what the encoding makes of them and the derivative are held
+for those places alone. The places' linear solves have step lengths of their own, so after
+equally many iterations the misfit is not the same: up to 9 % lower or 5 % higher here. R2*, field and water from 8
+echoes with a pattern each, 8 coils, `irgnm`, 6 steps of 10 cg iterations, four cores:
+
+| | whole volume | a few places at a time |
+|---|---|---|
+| 48 x 96 x 96 | 6.1 s, 289 MiB, misfit 0.334 | 3.9 s, 80 MiB, 0.303 |
+| 96 x 128 x 128 | 38.6 s, 1998 MiB, 0.340 | 15.8 s, 575 MiB, 0.328 |
+| the same, wavelets in the plane, 40 | 197 s, 1858 MiB, 0.102 | 74 s, 623 MiB, 0.107 |
+
+A model says that it works voxel by voxel with `_voxels`: `MultiEcho`, `LookLocker` and the
+sequences do, but not with a smooth map or a transmit field a pulse. `mr.SignalModel` does
+not, as nobody knows what a user's function holds. A prior of `irgnm` may look within the
+planes: its random shifts are the same for all parts. One that looks along the readout, a
+preconditioner, a callback and images that are held to be real keep the volume whole.
 
 ### What a system couples within a voxel
 

@@ -637,6 +637,50 @@ def test_a_kernel_that_keeps_one_volume_is_given_every_coil(monkeypatch):
     assert not trials or _wisdom.on()
 
 
+def _product_of_lines(shape, coils=8):
+    """A normal operator on the grid: what a card's planner counts, and no arrays."""
+    items, spatial = (1, shape) if len(set(shape)) == 1 else (shape[0], shape[1:])
+    of = coils, items, 1, spatial, False, torch.device("cpu"), _choices._spread
+    return _choices._items(*of)
+
+
+@pytest.mark.parametrize(
+    "shape, plain, called",
+    [((40, 255, 255), 8.2, 11.1), ((225,) * 3, 36.8, 24.6), ((135,) * 3, 7.72, 5.1)],
+)
+def test_a_callback_at_an_awkward_length_has_its_price(shape, plain, called):
+    """A40, 8 coils, ms.  The plain kernels read phases at odd lengths, which the
+    formula leaves out, so they are told up to a third too fast."""
+    m = _choices._numbers(_choices._reached(_choices.MACHINES["NVIDIA A40"], "cuda"))
+    op = _product_of_lines(shape)
+    ways = ("plain", "callbacks")
+    told = [1e3 * _counts.counted(op).on_card(_counts.way(op, w), m) for w in ways]
+    assert (told[0] < told[1]) == (plain < called)
+    assert 0.65 * plain < told[0] < 1.05 * plain
+    assert told[1] == pytest.approx(called, rel=0.2)
+
+
+@pytest.mark.parametrize("n, way", [(255, "plain"), (225, "callbacks")])
+def test_a_budget_leaves_the_plain_kernel_a_coil_at_a_time(monkeypatch, n, way):
+    """Eight coils at once are more than the room, but the planner runs that kernel in
+    slabs.  A40, 255^3 in 512 MiB, CG: 359 ms with it, 479 inside the library."""
+    m = _choices._reached(_choices.MACHINES["NVIDIA A40"], "cuda")
+    monkeypatch.setattr(_choices, "machine", lambda _: m)
+    monkeypatch.setattr(_choices, "name", lambda _: "a card")
+    op, volume, device = _product_of_lines((n,) * 3), 8 * n**3, torch.device("cuda")
+    assert [k for k, _ in _choices.calls(op, 7 * volume)] == [4]
+
+    def chosen(op, room):
+        monkeypatch.setattr(_stream, "available", lambda _: room)
+        ways = "plain", "callbacks"
+        return _choices.kernel_of(op, "form", None, device, ways)
+
+    room = 3 * volume  # two arrays, and as much for the library
+    assert chosen(op, room) == way
+    assert chosen(_choices.calls(op, room)[0][1], room) == way  # and for each slab
+    assert chosen(op, room - 1) == "callbacks"  # not one coil: no candidate
+
+
 @pytest.mark.parametrize("places, one_pass", [(3, True), (7, False)])
 def test_a_regular_pattern_on_a_card_takes_its_kernel(monkeypatch, places, one_pass):
     """Where the library has one, without a trial and whatever the formula says."""
