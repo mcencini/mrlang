@@ -175,7 +175,7 @@ def test_a_large_real_function_is_kept_in_half_precision(card):
     assert A._narrow(many) is None and A._unrounded
 
 
-def test_the_default_follows_the_budget(card):
+def test_the_default_follows_the_budget(card, card_kernels):
     n = (128, 128, 128)
     A = card(mr.NUFFT(_samples(n, 6), (4, 4, *n), basis=torch.randn(4, 6)))
     whole = A._scheduled()

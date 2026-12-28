@@ -707,7 +707,7 @@ def test_a_card_takes_places_apart_where_that_is_faster(kind, shape, whole, few)
     flat = _layout._flat(N)
     solve = True, 1, 10, 4.0, 30 << 30
     phased = kind == "phase"
-    (at, size) = extension().places((flat.said(phased),), (), (), solve, 0, -1)
+    at, size = extension().places((flat.said(phased),), (), (), solve, 0, -1)
     assert at == 0 and size > 0
     parts = -(-flat.image[0] // size)
     apart = parts * seconds(flat.around(flat.room(size, "meta"), flat.between))
