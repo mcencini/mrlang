@@ -298,108 +298,115 @@ void AcrossOf<Table>::run(cplx* v, size_t S, cplx* to, size_t D, unsigned a, uns
 	}
 }
 
-/* The matrices of `n` neighbours, made one after the other and given to `use`: `size` entries
- * that lie one after the other in what they are made of. */
+/* The matrix of place `k` as a sum of some, each times a number, given to `use`: that of a
+ * field is made, in `room`, and those with weights go one after the other as they are.
+ * `size`: entries that lie one after the other. */
 template <class Use>
-static void made_of(const Blended& m, size_t k, unsigned n, size_t size, std::vector<float>* room, Use use)
+static void parts_of(const Blended& m, size_t k, size_t size, float* room, Use use)
 {
 	const compose::Blend& b = m.from;
+	const Blended::Weights w = m.weights(k);
+	const char* const from = m.p + (ptrdiff_t)w.first * b.matrix;
+	const auto given = [&](size_t i) { return reinterpret_cast<const float*>(from + (ptrdiff_t)i * b.matrix); };
+	const cplx one = { 1.f, 0.f };
 
-	room->resize(2 * size);
+	if (0 != b.next) {
 
-	float* const D = room->data();
+		for (unsigned l = 0; l < w.n; l++)
+			use(given(l), weighed(one, b.data + (ptrdiff_t)l * b.next, k, b.number));
 
-	for (unsigned c = 0; c < n; c++, k += m.s2) {
-
-		const Blended::Weights w = m.weights(k);
-		const char* const from = m.p + (ptrdiff_t)w.first * b.matrix;
-		const auto node = [&](size_t i) { return reinterpret_cast<const float*>(from + (ptrdiff_t)i * b.matrix); };
-
-		if (0 == b.next) {
-
-			const float *const n0 = node(0), *const n1 = node(1), *const n2 = node(2), *const n3 = node(3);
-			const float h0 = w.h[0], h1 = w.h[1], h2 = w.h[2], h3 = w.h[3];
-
-#pragma omp simd
-			for (size_t i = 0; i < 2 * size; i++)
-				D[i] = h0 * n0[i] + h1 * n1[i] + h2 * n2[i] + h3 * n3[i];
-
-		} else {
-
-			memset(D, 0, 2 * size * sizeof(float));
-
-			for (unsigned l = 0; l < w.n; l++) {
-
-				const cplx h = weighed(cplx{ 1.f, 0.f }, b.data + (ptrdiff_t)l * b.next, k, b.number);
-				const float* const a = node(l);
-
-#pragma omp simd
-				for (size_t i = 0; i < size; i++) {
-
-					D[2 * i] += h.x * a[2 * i] - h.y * a[2 * i + 1];
-					D[2 * i + 1] += h.x * a[2 * i + 1] + h.y * a[2 * i];
-				}
-			}
-		}
-
-		use(c, reinterpret_cast<const cplx*>(D));
+		return;
 	}
+
+	const float *const a0 = given(0), *const a1 = given(1), *const a2 = given(2), *const a3 = given(3);
+	const float h0 = w.h[0], h1 = w.h[1], h2 = w.h[2], h3 = w.h[3];
+
+#pragma omp simd
+	for (size_t i = 0; i < 2 * size; i++)
+		room[i] = h0 * a0[i] + h1 * a1[i] + h2 * a2[i] + h3 * a3[i];
+
+	use(room, one);
 }
 
-/* `n` neighbours of `in` images, `S` apart, times their matrices: `out` images, `T` apart. */
+/* `n` neighbours of `in` images, `S` apart, times their matrices: `out` images, `T` apart.
+ * The entries of a column of what is given lie side by side (_composed.py), those of a
+ * row of its adjoint so too.  Sums of products of real numbers: none changes places with its
+ * neighbour before the end. */
 static void blended_times(const Blended& m, unsigned out, unsigned in, size_t k, const cplx* v, size_t S, cplx* to, size_t T, size_t n)
 {
 	const size_t row = (size_t)m.row / sizeof(cplx), column = (size_t)m.column / sizeof(cplx);
 	const size_t size = (out - 1) * row + (in - 1) * column + 1;
 	const float turn = (0 != (m.kind & 1u)) ? -1.f : 1.f;	/* the conjugate */
-	std::vector<float> room;
-	std::vector<cplx> sum(out);
+	std::vector<float> room(2 * size), sums(4 * (size_t)std::max(in, out));
+	std::vector<cplx> made(out);
 
-	made_of(m, k, (unsigned)n, size, &room, [&](unsigned c, const cplx* D) {
+	for (size_t c = 0; c < n; c++, k += m.s2) {
 
-		if (1 == row) {
+		float *const p = sums.data(), *const q = p + 2 * (size_t)std::max(in, out);
 
-			std::fill(sum.begin(), sum.end(), czero());
+		if (1 == row) {	/* a column after the other, times both parts of its value */
 
-			float* const s = reinterpret_cast<float*>(sum.data());
+			memset(p, 0, sums.size() * sizeof(float));
 
-			for (unsigned j = 0; j < in; j++) {
+			parts_of(m, k, size, room.data(), [&](const float* D, cplx h) {
 
-				const float* const d = reinterpret_cast<const float*>(D + j * column);
-				const cplx x = v[j * S + c];
+				h.y *= turn;
+
+				for (unsigned j = 0; j < in; j++) {
+
+					const float* const d = D + 2 * j * column;
+					const cplx x = cmul(v[j * S + c], h);
 
 #pragma omp simd
-				for (unsigned i = 0; i < out; i++) {
+					for (unsigned i = 0; i < 2 * out; i++) {
 
-					s[2 * i] += d[2 * i] * x.x - turn * d[2 * i + 1] * x.y;
-					s[2 * i + 1] += d[2 * i] * x.y + turn * d[2 * i + 1] * x.x;
+						p[i] += d[i] * x.x;
+						q[i] += d[i] * x.y;
+					}
 				}
-			}
+			});
 
 			for (unsigned i = 0; i < out; i++)
-				to[i * T + c] = sum[i];
+				to[i * T + c] = cplx{ p[2 * i] - turn * q[2 * i + 1], turn * p[2 * i + 1] + q[2 * i] };
 
-			return;
+			continue;
 		}
 
-		for (unsigned i = 0; i < out; i++) {
+		for (unsigned j = 0; j < in; j++) {
 
-			const float* const d = reinterpret_cast<const float*>(D + i * row);
-			float re = 0.f, im = 0.f;
+			const cplx x = v[j * S + c];
+
+			p[2 * j] = x.x;
+			p[2 * j + 1] = -turn * x.y;
+			q[2 * j] = x.y;
+			q[2 * j + 1] = turn * x.x;
+		}
+
+		std::fill(made.begin(), made.end(), czero());
+
+		parts_of(m, k, size, room.data(), [&](const float* D, cplx h) {
+
+			h.y *= turn;
+
+			for (unsigned i = 0; i < out; i++) {
+
+				const float* const d = D + 2 * i * row;
+				float re = 0.f, im = 0.f;
 
 #pragma omp simd reduction(+ : re, im)
-			for (unsigned j = 0; j < in; j++) {
+				for (unsigned j = 0; j < 2 * in; j++) {
 
-				const float* const e = d + 2 * j * column;
-				const cplx y = v[j * S + c];
+					re += d[j] * p[j];
+					im += d[j] * q[j];
+				}
 
-				re += e[0] * y.x - turn * e[1] * y.y;
-				im += e[0] * y.y + turn * e[1] * y.x;
+				made[i] = cadd(made[i], cmul(cplx{ re, im }, h));
 			}
+		});
 
-			to[i * T + c] = cplx{ re, im };
-		}
-	});
+		for (unsigned i = 0; i < out; i++)
+			to[i * T + c] = made[i];
+	}
 }
 
 template <>
