@@ -239,6 +239,26 @@ def test_a_unit_compiled_in_parts(kind, planes, tmp_path, monkeypatch):
     assert (y - want).norm() / want.norm() < 1e-5
 
 
+def test_products_share_their_passes(tmp_path):
+    """A weight more at the image changes the first and the last pass alone; what the
+    two products have in common is compiled once."""
+    build = card_on_host.build_lines()
+    op, _ = made_of("slices")
+    *_, x = op._factors()
+    phase = mr.Diagonal(complexes(*x.ishape[-2:], generator=torch.Generator()), x.ishape)
+    units, launches = [], []
+    for k, product in enumerate((op, phase.H @ op @ phase)):
+        folder = tmp_path / str(k)
+        folder.mkdir()
+        unit, _ = card_on_host.emitted(product, folder)
+        units.append(unit.rename(tmp_path / f"k{k}.cu"))
+        launches.append(set(build.LAUNCH.findall(units[-1].read_text())))
+    apart = build.passes_apart(units, tmp_path)
+    assert launches[0] & launches[1]
+    assert len(apart) == 2 + len(launches[0] | launches[1])
+    assert [k for _, k in build.parts(apart[0], None)] == [0]
+
+
 @pytest.mark.parametrize("sets", [1, 2], ids=["coefficients", "slices too"])
 def test_a_matrix_along_the_lines_compiled_in_parts(sets, tmp_path):
     """The same for the kernels of whole readouts with a basis: one a rank, a number of

@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import hashlib
 import os
 import pathlib
 import re
@@ -46,8 +47,75 @@ from objects import compiled
 def parts(unit: pathlib.Path, whole) -> list[tuple]:
     """A unit with each of the parts it says it has (MRLANG_FIRST, lines.cuh): the driver
     translates a file at a time.  ``whole``: with NVIDIA's transform it has none."""
-    said = None if whole else re.search(r"/\* parts: (\d+) \*/", unit.read_text())
-    return [(unit, k) for k in (range(int(said[1])) if said else (None,))]
+    said = None if whole else re.search(r"/\* parts:([\d ]+) \*/", unit.read_text())
+    if not said:
+        return [(unit, None)]
+    numbers = [int(k) for k in said[1].split()]
+    return [(unit, k) for k in (range(numbers[0]) if len(numbers) == 1 else numbers)]
+
+
+#: The launches of a pass that units name (lines.cuh, plane.cuh, cube.cuh, chain.cuh),
+#: with the header that has them and the parts that hold their kernels.
+LAUNCHES = {
+    "KINDS": ("lines", range(1, 4)),
+    "PLANES_OF": ("lines", range(4, 10)),
+    "CUBES": ("cube", range(4, 9)),
+    "CHAINS": ("chain", range(4, 9)),
+}
+LAUNCH = re.compile(rf"^MRLANG_({'|'.join(LAUNCHES)})\((.*)\)$", re.M)
+PASS = re.compile(r"^#ifndef MRLANG_HAS_(\w+)\n.*?^#endif /\* \1 \*/\n", re.M | re.S)
+
+
+def passes_apart(units: list[pathlib.Path], work: pathlib.Path) -> list[pathlib.Path]:
+    """The units with every pass that several have (``Shared``, EmitLines.cpp) as a unit
+    of its own, written into ``work``; each keeps its host's side and what only it has.
+    """
+    out, seen = [], {}
+    for unit in units:
+        text = unit.read_text()
+        said = re.search(r"/\* parts: (\d+) \*/", text)
+        blocks = {m[1]: m[0] for m in PASS.finditer(text)}
+        if not said or not blocks:
+            out.append(unit)
+            continue
+        own = set(range(4, int(said[1])))  # what other launches may be in
+        kept = {0}
+        for launch in LAUNCH.finditer(text):
+            header, those = LAUNCHES[launch[1]]
+            those = [k for k in those if k < 7 or "ROWS" not in launch[2]]
+            own -= set(those) if launch[1] != "KINDS" else set()
+            given = [a.strip() for a in launch[2].split(",")]
+            names = [
+                a.partition("::")[2] for a in given if a.startswith("mrlang_passes")
+            ]
+            if not names and "mrlang_lines::Plain" not in given:
+                kept |= set(those)
+                continue
+            if launch[0] in seen:
+                continue
+            needed = list(names)  # with what these are made of, as the unit has it
+            for name in needed:
+                more = re.findall(r"\b\w+_[0-9a-f]{16}\b", blocks[name])
+                needed += [
+                    n for n in dict.fromkeys(more) if n in blocks and n not in needed
+                ]
+            made = "\n".join(b for n, b in blocks.items() if n in needed)
+            name = hashlib.sha256(launch[0].encode()).hexdigest()[:20]
+            seen[launch[0]] = work / f"pass_{name}.cu"
+            seen[launch[0]].write_text(
+                "/* A pass that several kernels have (tools/build_lines.py). */\n"
+                f'#include <math.h>\n#include "{header}.cuh"\n\n'
+                f"using namespace mrlang_lines;\n\n{made}\n{launch[0]}\n\n"
+                f"/* parts: {' '.join(map(str, those))} */\n"
+            )
+        kept |= own
+        lean = work / f"{unit.stem}.host.cu"
+        mine = " ".join(map(str, sorted(kept)))
+        # One number alone would be how many there are.
+        mine = "1" if kept == {0} else mine
+        lean.write_text(text.replace(said[0], f"/* parts: {mine} */"))
+        out.append(lean)
+    return out + list(seen.values())
 
 
 #: Passes of our own transform that all units share (runtime/cuda/lines).
@@ -383,6 +451,9 @@ def main() -> None:
             return
         if not units:
             sys.exit("no kernels to compile")
+        kernels = len(units)
+        if not args.dx:
+            units = passes_apart(units, work)
         units.append(lines / "support.cu")
         if not args.dx:  # its passes are of our own transform
             units += [lines / f"{n}.cu" for n in OWN]
@@ -441,8 +512,7 @@ def main() -> None:
         os.replace(tmp, dst)
         _packed.belongs(dst)  # not the older one packed beside it
         size = dst.stat().st_size / 2**20
-        shared = 1 + (0 if args.dx else len(OWN))  # and support.cu
-        print(f"{dst.name}: {len(units) - shared} kernels, {size:.1f} MiB")
+        print(f"{dst.name}: {kernels} kernels, {size:.1f} MiB")
 
 
 if __name__ == "__main__":

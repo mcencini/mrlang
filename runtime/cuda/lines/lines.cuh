@@ -422,6 +422,45 @@ inline unsigned row_tile_for(unsigned P, unsigned asked)
 	return (row_tile_of(P) < 4) ? row_tile_of(P) : 4;
 }
 
+/* What the passes of a kernel are handed, laid out alike for every product, so that two
+ * products share the passes that they have in common (EmitLines.cpp, `Shared`).  A pass
+ * reads what it is for; the rest is not set. */
+struct Frame {
+
+	const cplx* src;
+	cplx* dst;
+	cplx* buf[2];
+	const void* w[8];		/* the weights; the pass knows what they are */
+	size_t n[3];
+	size_t m[3], off[3];		/* an image within the block, and where it begins */
+	unsigned P[3];			/* the zero-filled lengths */
+	Length len[3];
+	unsigned count;			/* coefficients */
+	unsigned zs;			/* the slab of the first axis the inner passes are at */
+	size_t z0;
+	size_t apart, block, entry;	/* from one to the next: buffers, images, entries of a matrix */
+	const int* at;			/* where a function kept in part lies */
+	size_t kept;
+	bool adds;			/* the answer is added to what the output holds */
+	float scale;
+	Last last;			/* a solver's work in the last store */
+};
+
+/* The arguments of a launch may take 4096 bytes, and one over flat images has eight. */
+static_assert(sizeof(Frame) <= 416, "a frame too large for the launches over planes");
+
+/* The same with a signal model in the first load and the last store. */
+struct ModelFrame : Frame {
+
+	const void* jac;		/* of this image, a map after the other */
+	size_t step, V;
+	unsigned maps, reals;		/* the first `reals` maps are real numbers */
+	const cplx* amp;
+	const cplx *coil, *frame;	/* this coil's map, this image */
+	size_t own;			/* where the unknown map of this coil lies */
+	cplx *sum, *back;		/* on the host: this image from the maps, and back */
+};
+
 /* The kinds of pass whose blocks are chosen: along an outer axis, along the
  * innermost, and along the innermost with a matrix across coefficients, a
  * block to a row (its lines are the coefficients: only threads to choose). */
@@ -1113,6 +1152,12 @@ template <class T>
 MRLANG_DEVICE void stepped(const T*& to, const T* a, const T* b, size_t k)
 {
 	to += (ptrdiff_t)k * (b - a);
+}
+
+/* The same for weights of whatever kind. */
+MRLANG_DEVICE void stepped(const void*& to, const void* a, const void* b, size_t k)
+{
+	to = (const char*)to + (ptrdiff_t)k * ((const char*)b - (const char*)a);
 }
 
 /* Flat images of many slices, frames, coils and coefficients go through a pass
