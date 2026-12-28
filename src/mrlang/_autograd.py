@@ -94,6 +94,12 @@ def transposing():
         _TRANSPOSING.reset(token)
 
 
+def transposed() -> bool:
+    """Whether what is being recorded is a gradient for its transpose alone, along
+    zeros: all of its arrays are zero."""
+    return _TRANSPOSING.get() and torch.is_grad_enabled()
+
+
 class _Transposed(torch.autograd.Function):
     """The gradient of ``node``, a :class:`Once`, along zeros: zeros, whose own
     gradient is the derivative ``node`` has in forward mode.  Nothing is solved here,

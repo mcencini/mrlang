@@ -29,22 +29,26 @@ using namespace mrlang;
 constexpr int OUTPUTS = 32; // of a voxel, in one call
 
 /// Mirrored by _Draw in src/mrlang/uncertainty.py.  The array is (outer, C, inner), real
-/// numbers or pairs of them.
+/// numbers or pairs of them.  `out` may be a part of it: the `channels` from `first` on, or
+/// the places from `from` on.
 struct Draw {
   float *out;
   const float *scale;  // s, stepped as below; null: `by` alone
   const float *factor; // L, (C, C) pairs, the row first, zeros above the diagonal; or null
   int64_t outer, inner;
   int64_t step[3]; // of `scale` along outer, C and inner; 0 where it is the same
+  int64_t from;
   uint64_t seed, source, number;
   float by;
-  int32_t C, parts;
+  int32_t C, parts, first, channels;
 
+  /// Of `out`; `outer` counts those too.
   MRLANG_HD int64_t places() const { return outer * inner; }
   MRLANG_HD float *at(int64_t place, int c) const {
-    return out + ((place / inner * C + c) * inner + place % inner) * parts;
+    return out + ((place / inner * channels + c - first) * inner + place % inner) * parts;
   }
   MRLANG_HD float sigma(int64_t place, int c) const {
+    place += from;
     return scale ? by * scale[place / inner * step[0] + c * step[1] + place % inner * step[2]] : by;
   }
 };
@@ -96,36 +100,32 @@ MRLANG_HD uint64_t key_of(const Draw &d) {
   return uint64_t(k.x[0]) << 32 | k.x[1];
 }
 
-/// All channels of a place.  In place: a row of L reads what the rows above it have, so the
-/// last row goes first.
+/// The channels of a place that are asked for, each a sum over those before it.
 MRLANG_HD void draw_place(const Draw &d, uint64_t key, int64_t place) {
+  const int last = d.first + d.channels;
+  for (int c = d.first; c < last; ++c)
+    for (int part = 0; part < d.parts; ++part)
+      d.at(place, c)[part] = 0.f;
   Four bits{};
-  for (int c = 0; c < d.C; ++c) {
+  for (int k = d.factor ? 0 : d.first; k < last; ++k) {
     // Two channels share the bits of one call.
-    if (c % 2 == 0)
-      bits = philox(key, uint64_t(place), d.number << 20 | uint64_t(c / 2));
-    const Complex<float> z = normal(bits.x[c % 2 * 2], bits.x[c % 2 * 2 + 1]);
-    float *const to = d.at(place, c);
-    to[0] = z.x;
-    if (d.parts == 2)
-      to[1] = z.y;
-  }
-  for (int c = d.C - 1; c >= 0; --c) {
-    float *const to = d.at(place, c);
-    float a = to[0], b = d.parts == 2 ? to[1] : 0.f;
-    if (d.factor) {
-      a = b = 0.f;
-      for (int k = 0; k <= c; ++k) {
-        const float *const l = d.factor + 2 * (c * d.C + k), *const z = d.at(place, k);
-        const float y = d.parts == 2 ? z[1] : 0.f;
-        a += l[0] * z[0] - l[1] * y;
-        b += l[0] * y + l[1] * z[0];
-      }
+    if (k % 2 == 0 || (k == d.first && !d.factor))
+      bits = philox(key, uint64_t(place + d.from), d.number << 20 | uint64_t(k / 2));
+    const Complex<float> z = normal(bits.x[k % 2 * 2], bits.x[k % 2 * 2 + 1]);
+    const float y = d.parts == 2 ? z.y : 0.f;
+    for (int c = d.factor && k < d.first ? d.first : k; c < (d.factor ? last : k + 1); ++c) {
+      const float one[2] = {1.f, 0.f};
+      const float *const l = d.factor ? d.factor + 2 * (c * d.C + k) : one;
+      float *const to = d.at(place, c);
+      to[0] += l[0] * z.x - l[1] * y;
+      if (d.parts == 2)
+        to[1] += l[0] * y + l[1] * z.x;
     }
+  }
+  for (int c = d.first; c < last; ++c) {
     const float s = d.sigma(place, c);
-    to[0] = s * a;
-    if (d.parts == 2)
-      to[1] = s * b;
+    for (int part = 0; part < d.parts; ++part)
+      d.at(place, c)[part] *= s;
   }
 }
 

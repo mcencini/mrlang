@@ -16,8 +16,9 @@ import os
 import torch
 
 from . import _call, _choices, _composed, _items, _lattice, _stream
-from ._autograd import apply_live, live, outside_transforms
+from ._autograd import apply_live, live, outside_transforms, transposed
 from ._call import extension
+from ._drawn import Drawn, by_entries
 from ._linop import (
     Diagonal,
     LinearOperator,
@@ -798,12 +799,26 @@ class _Apply(torch.autograd.Function):
     def backward(ctx, grad):
         # For y = A x and a real loss, the gradient with respect to x in
         # PyTorch's convention is A^H applied to the gradient with respect to y.
+        if transposed():
+            return _Nothing.apply(grad, ctx.op.H), None
         return _Apply.apply(grad, ctx.op.H), None
 
     @staticmethod
     def jvp(ctx, tangent, _):
         # A linear operator is its own derivative.
         return None if tangent is None else _Apply.apply(tangent, ctx.op)
+
+
+class _Nothing(_Apply):
+    """``op`` of zeros, recorded for its transpose alone: neither run nor kept, where
+    the samples of all coils would take as much as the data."""
+
+    @staticmethod
+    def forward(ctx, x, op):
+        ctx.op = op
+        double = x.dtype in (torch.complex128, torch.float64)
+        kind = torch.complex128 if double else torch.complex64
+        return x.new_zeros((), dtype=kind).expand(op.oshape)
 
 
 class _Followed(torch.autograd.Function):
@@ -838,6 +853,8 @@ def _attempt(op: LinearOperator, x: torch.Tensor) -> torch.Tensor | None:
     """``op(x)`` by the short way, for an operator that has run before and has
     no weights to differentiate: whether it still runs whole is asked here,
     and all there is to ask about ``x`` in the extension.  None: the long way."""
+    if type(x) is Drawn:
+        return by_entries(op, x)
     ready = op._kept.get("ready")
     if ready is None:
         return None

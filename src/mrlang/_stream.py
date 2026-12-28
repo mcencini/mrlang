@@ -35,6 +35,7 @@ import os
 import subprocess
 import sys
 import time
+import warnings
 import weakref
 
 import torch
@@ -1427,7 +1428,51 @@ def run(op: LinearOperator, x: torch.Tensor, run_whole, into=None, onto=None):
     return result.to(home)
 
 
-def _cached(split: Split, key: str, make):
+def entries(split: Split, first: int, count: int) -> LinearOperator:
+    """The core of ``split`` for some entries of its axis, with weights that are where
+    it runs; kept."""
+
+    def make():
+        taken: dict = {}
+
+        def take(w):  # one slice for one weight, however many factors hold it
+            return taken.setdefault(id(w), w[first : first + count])
+
+        take.whole = lambda w: w
+        take.rows = lambda w: w[first : first + count]
+        return _product([build(count, take) for build in split.builders])
+
+    return _cached(split, ("entries", first, count), make)
+
+
+def inflate(op: LinearOperator, token) -> None:
+    """Maps that ``op``, some entries of another, keeps as kernels: made now."""
+    for f in _plain(op._factors()):
+        if hasattr(f, "_inflate"):
+            f._inflate(token)
+
+
+@contextlib.contextmanager
+def within_budget(device: torch.device, what: str, instead: str):
+    """Around work on a card whose memory is not planned as a whole: says so where it
+    took more than the budget set by hand.  ``instead``: what takes less."""
+    most = given_budget()
+    if most is None or device.type != "cuda":
+        yield
+        return
+    held, before = _own(device), torch.cuda.max_memory_allocated(device)
+    yield
+    peak = torch.cuda.max_memory_allocated(device)
+    # A higher peak from before hides this one: PyTorch's count is the program's own.
+    if peak > before and peak - held > most:
+        warnings.warn(
+            f"{what} took {_mib(peak - held)} beside what was held, over the "
+            f"{_mib(most)} of mr.memory(budget=): {instead}",
+            stacklevel=4,
+        )
+
+
+def _cached(split: Split, key, make):
     if key not in split.cache:
         split.cache[key] = make()
     return split.cache[key]
