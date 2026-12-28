@@ -46,6 +46,11 @@ jobs:
           trap 'echo "long=$((SECONDS > 900))" >> "$GITHUB_OUTPUT"' EXIT
           case ${{ matrix.what }} in
             kernels)
+              # What the wheels' nvcc and the newest one refuse of a card's code.
+              for v in 12.6.3 12.9.1; do
+                python tools/check_cuda.py --fetch $v build/cuda-$v
+              done
+              python tools/check_cuda.py --every 25 build/cuda-12.6.3 build/cuda-12.9.1
               python tools/build_kernels.py --host $out
               # The compiler itself, which the tests call.
               cp build/compiler/lib/Rewriter/rewrite_cpu.so $out/
