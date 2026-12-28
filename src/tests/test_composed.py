@@ -544,6 +544,21 @@ def test_matrices_across_many_images(what, rank, frames, library, monkeypatch):
     assert _checked(rank, library[0], monkeypatch, factors=factors) == refused
 
 
+@pytest.mark.parametrize(
+    "shape, order",
+    [((1, 5, 1, 6, 8), (1, 2, 0, 3, 4)), ((4, 1, 1, 6, 8), (1, 2, 0, 3, 4))]
+    + [((3, 5, 1, 6, 8), (1, 2, 0, 3, 4)), ((3, 1, 5, 6, 8), (2, 1, 0, 3, 4))],
+)
+def test_axes_of_one_entry_may_cross_the_grid(shape, order, library, monkeypatch):
+    """They are all alike, wherever an order puts them."""
+    move = Permute(shape, order)
+    lead = (math.prod(shape[:3]), 1, 6, 8)
+    factors = [move, Reshape(lead, move.oshape), FFT(lead, (2, 3))]
+    assert _checked(1, library[0], monkeypatch, factors=factors) is None
+    factors = [FFT(lead, (2, 3)), Reshape(shape, lead), move]
+    assert _checked(2, library[0], monkeypatch, factors=factors) is None
+
+
 def test_a_matrix_long_on_both_sides_is_not_in_place(library, monkeypatch):
     """Its rows go a part at a time, each from all images."""
     g, lead = torch.Generator().manual_seed(1), (70, 6, 8)

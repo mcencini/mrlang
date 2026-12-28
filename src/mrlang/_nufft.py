@@ -1287,10 +1287,10 @@ class NUFFT(LinearOperator):
                 # bartorch empties its cache there (end of toeplitz_for).
                 torch.cuda.empty_cache()
         for f in out._factors():  # as the schedule counted, whatever is free then
-            if self._taken.slots and isinstance(getattr(f, "state", None), dict):
+            if self._schedule.slots and isinstance(getattr(f, "state", None), dict):
                 own = f.state if isinstance(f, _SetWalk) else None
                 own = f.state.setdefault("slots_", {}) if own is None else own
-                own["wanted"], own["lent"] = self._taken.slots, self._taken.lent
+                own["wanted"], own["lent"] = self._schedule.slots, self._schedule.lent
         self._count_costs(out)
         if key is not None:
             try:
@@ -1365,7 +1365,7 @@ class NUFFT(LinearOperator):
         if self.traj.device.type != "cuda" or self.toeplitz is not True:
             return
         try:
-            out._costs = {"found": self._schedules(), "chosen": self._taken}
+            out._costs = {"found": self._schedules(), "chosen": self._schedule}
         except AttributeError:
             pass
 
@@ -1446,7 +1446,7 @@ class NUFFT(LinearOperator):
         # An axis along which every sample lies on the grid is periodic at
         # the image's own size: it is not doubled, and has one set.
         whole = self._whole_axes()
-        taken = self._taken = self._scheduled()
+        taken = self._schedule = self._scheduled()
         by_sets = any(whole) or taken.name != "grid"
         if not by_sets:
             whole = (False,) * ndim
@@ -2010,7 +2010,7 @@ class NUFFT(LinearOperator):
         if self._part is not None:
             splits = len(self._part)
         else:
-            splits = max(min(int(self._splits), ndim), self._taken.splits)
+            splits = max(min(int(self._splits), ndim), self._schedule.splits)
         if splits and any(whole):
             raise ValueError("units of the zero-filled grid take no axis on the grid")
         long = tuple(

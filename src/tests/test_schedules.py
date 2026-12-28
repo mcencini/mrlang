@@ -207,7 +207,7 @@ def test_the_default_follows_the_budget(card, card_kernels):
     )
     assert {s.name for s in C._schedules()} == {"sets", "grid"}
     out = type("Out", (), {})()
-    A._taken = A._scheduled()  # as when the function is made
+    A._schedule = A._scheduled()  # as when the function is made
     A._count_costs(out)
     text = "\n".join(_schedules.table(out._costs["found"], out._costs["chosen"]))
     assert "* lines " in text and "MiB" in text
@@ -232,3 +232,16 @@ def test_plans_that_follow_one_another_leave_the_same_headroom(monkeypatch):
     monkeypatch.setattr(_stream, "free_memory", lambda device: free)
     monkeypatch.setattr(_stream, "_own", lambda device: held)
     assert _stream.available(torch.device("cpu")) == 2400
+
+
+def test_weights_go_between_after_the_normal_operator_was_made():
+    """``A^H W A`` is again a convolution, also of an ``A`` whose own has run."""
+    g = torch.Generator().manual_seed(0)
+    A = mr.NUFFT((torch.rand(6, 40, 2, generator=g) - 0.5) * 16, (16, 16))
+    W = mr.Diagonal(torch.rand(6, 40, generator=g), A.oshape)
+    x = torch.randn(16, 16, dtype=torch.complex64, generator=g)
+    fresh = (A.H @ W @ A)(x)
+    A.N(x)
+    N = A.H @ W @ A
+    assert not any(f is A for f in N._factors())
+    assert (N(x) - fresh).norm() < 1e-6 * fresh.norm()
