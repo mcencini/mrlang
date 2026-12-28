@@ -178,6 +178,16 @@ struct Places {
 
   static unsigned bytes(Type real) { return real.getIntOrFloatBitWidth() / 8; }
 
+  // A raw LLVM vector access advances by one element per lane, unlike a
+  // memref access. Only the flattened grid axis must be contiguous: strides
+  // of leading axes and the base offset can still be dynamic.
+  static bool unitGridStride(Value array) {
+    SmallVector<int64_t> strides;
+    int64_t offset;
+    return succeeded(getStridesAndOffset(cast<MemRefType>(array.getType()), strides, offset)) &&
+           !strides.empty() && strides.back() == 1;
+  }
+
   /// An entry of an array, `each`: of this place, not one for all of them.
   Number load(OpBuilder &b, Value array, ValueRange at, bool each) {
     Type elem = cast<MemRefType>(array.getType()).getElementType();
@@ -189,6 +199,8 @@ struct Places {
       return {spread(b, b.create<complex::ReOp>(loc, v)),
               spread(b, b.create<complex::ImOp>(loc, v))};
     }
+    if (!unitGridStride(array))
+      return fail("a vector grid read without a statically unit stride");
     Type real = pair ? pair.getElementType() : elem;
     Value v = b.create<LLVM::LoadOp>(loc, VectorType::get({pair ? 2 * lanes : lanes}, real),
                                      address(b, array, at), bytes(real));
@@ -201,13 +213,15 @@ struct Places {
             b.create<vector::ShuffleOp>(loc, v, v, odd)};
   }
 
-  void store(OpBuilder &b, Number v, Value array, ValueRange at) {
+  LogicalResult store(OpBuilder &b, Number v, Value array, ValueRange at) {
     Type elem = cast<MemRefType>(array.getType()).getElementType();
     if (lanes == 1) {
       Value all = v.im ? b.create<complex::CreateOp>(loc, elem, v.re, v.im).getResult() : v.re;
       b.create<memref::StoreOp>(loc, all, array, at);
-      return;
+      return success();
     }
+    if (!unitGridStride(array))
+      return fail("a vector grid write without a statically unit stride"), failure();
     Value all = v.re;
     if (v.im) {
       SmallVector<int64_t> which;
@@ -217,6 +231,7 @@ struct Places {
       elem = cast<ComplexType>(elem).getElementType();
     }
     b.create<LLVM::StoreOp>(loc, all, address(b, array, at), bytes(elem));
+    return success();
   }
 
   Value spread(OpBuilder &b, Value v) {
@@ -655,7 +670,8 @@ struct Places {
     if (!wrong.empty() || !wanted.empty())
       return failure();
     for (auto [o, v] : llvm::zip(outputs, made))
-      store(b, v, flattened(o.into), *indices(b, o.at));
+      if (failed(store(b, v, flattened(o.into), *indices(b, o.at))))
+        return failure();
     return success();
   }
 };
@@ -680,6 +696,10 @@ struct SharePlacesPass : PassWrapper<SharePlacesPass, OperationPass<func::FuncOp
     auto grid = getOperation()->getAttrOfType<IntegerAttr>("mri.places");
     if (!grid)
       return;
+    if (lanes <= 0) {
+      getOperation().emitError("the number of places per register must be positive");
+      return signalPassFailure();
+    }
     Places places(getOperation(), unsigned(grid.getInt()));
     places.lanes = lanes;
     if (failed(places.run())) {
