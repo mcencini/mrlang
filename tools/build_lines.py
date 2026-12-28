@@ -204,23 +204,20 @@ def for_processors(unit: pathlib.Path) -> bool:
     return any(other in text for other in others)
 
 
-#: What the CPU line kernels call in the runtime library.
-RUNTIME_CALLS = (
-    "mrlang_cpu_fft_strided_f32",
-    "mrlang_parallel_for",
-    "mrlang_parallel_items",
-    "mrlang_take",
-    "mrlang_give",
-)
+def runtime_calls() -> list[str]:
+    """What the CPU line kernels call in the runtime library: all that lines.cuh
+    declares as shared."""
+    text = (ROOT / "runtime" / "cuda" / "lines" / "lines.cuh").read_text()
+    return re.findall(r'^extern "C" MRLANG_SHARED [^(]*?(\w+)\(', text, re.M)
 
 
 def runtime_implib(work: pathlib.Path, level: str) -> pathlib.Path:
-    """An import library of runtime_cpu_<level>.dll naming RUNTIME_CALLS
+    """An import library of runtime_cpu_<level>.dll naming ``runtime_calls``
     alone: the one the runtime is built with also exports its C runtime,
     which clashes with the one linked into a C++ library."""
     name = f"runtime_cpu_{level}.dll"
     listed = work / f"runtime.{level}.def"
-    calls = "".join(f"  {call}\n" for call in RUNTIME_CALLS)
+    calls = "".join(f"  {call}\n" for call in runtime_calls())
     listed.write_text(f"LIBRARY {name}\nEXPORTS\n{calls}")
     lib = work / f"runtime.{level}.lib"
     dlltool = os.environ.get("DLLTOOL", "llvm-dlltool")

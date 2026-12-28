@@ -4,6 +4,7 @@ import lzma
 import os
 import pathlib
 import shutil
+import subprocess
 import warnings
 
 import pytest
@@ -147,3 +148,20 @@ def test_no_kernel_asks_for_a_newer_card_than_it_is_written_for(monkeypatch):
     for path in [*folder.glob("*_cuda.so"), *folder.glob("*_cuda.so.xz")]:
         text = lzma.open(path).read() if path.suffix == ".xz" else path.read_bytes()
         assert not build_lines.too_new(text), path.name
+
+
+def test_windows_is_told_all_that_line_kernels_call(monkeypatch):
+    """A DLL has no undefined symbols: what the kernels call in the runtime is named
+    where they are linked, and one name less is a library that is not built."""
+    tools = pathlib.Path(__file__).resolve().parents[2] / "tools"
+    monkeypatch.syspath_prepend(str(tools))
+    build_lines = pytest.importorskip("build_lines")
+    nm = shutil.which("nm")
+    built = [*_runtime._KERNEL_DIR.glob("lines_cpu_*.so")]
+    if not nm or not built:
+        pytest.skip("needs nm and the line kernels of a processor")
+    run = subprocess.run(
+        [nm, "-D", "--undefined-only", str(built[0])], capture_output=True, text=True
+    )
+    called = {word for word in run.stdout.split() if word.startswith("mrlang_")}
+    assert called and called <= set(build_lines.runtime_calls())
