@@ -13,11 +13,6 @@ T2_BOUND = 11e-3  # ms
 SAMPLES = 400
 
 
-@pytest.fixture(autouse=True)
-def compiled_until_it_is_shipped(monkeypatch):
-    monkeypatch.setenv("MRLANG_JIT", "1")
-
-
 def hann(ms):
     n = torch.arange(SAMPLES, dtype=torch.float64)
     shape = torch.sin(math.pi * (n + 0.5) / SAMPLES) ** 2

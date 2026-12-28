@@ -240,7 +240,7 @@ def test_parts_at_uneven_distances_are_moved_behind_the_blocks():
     A = mr.Permute((6, 2, 6, 6), (1, 0, 2, 3)) @ mr.Reshape((6, 2, 6, 6), B.oshape) @ B
     x = torch.randn(A.ishape, dtype=torch.complex64)
     want = B(x).reshape(6, 2, 6, 6).permute(1, 0, 2, 3)
-    assert torch.equal(A(x), want)
+    torch.testing.assert_close(A(x), want)  # each by the way that was timed faster
 
 
 @pytest.mark.parametrize("phase", [None, "shared", "each"])
@@ -259,8 +259,9 @@ def test_blocks_take_the_real_part_of_their_own_images(phase, order):
     seen = x.real if scale is None else x.real * scale
     want = blocks(seen.to(x.dtype).permute(back).contiguous())
     assert torch.allclose(A(x), want, atol=1e-5)
-    left, right = torch.vdot(A(x).ravel(), y.ravel()), torch.vdot(
-        x.ravel(), A.H(y).ravel()
+    left, right = (
+        torch.vdot(A(x).ravel(), y.ravel()),
+        torch.vdot(x.ravel(), A.H(y).ravel()),
     )
     assert abs(left.real - right.real) < 1e-3
     names = [s.op._name() for s in _apply._plan(A, x.device).steps]

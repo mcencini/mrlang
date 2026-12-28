@@ -14,6 +14,8 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
+    # What is in no wheel and no test reads.
+    paths-ignore: [verification/**, docs/**, .github/workflows/formal-verification.yml]
   pull_request:
     # Not for those into another pull request's branch: that one builds the wheels.
     branches: [main]
