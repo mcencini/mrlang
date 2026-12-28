@@ -83,6 +83,12 @@ PyObject *arrange_places(std::vector<arrange::Product> products, std::vector<arr
     return nullptr;
   return object(arrange::places(products, priors, {terms.begin(), terms.end()}, solve, asked, order));
 }
+PyObject *arrange_apart(arrange::Product product, arrange::Solve solve, double whole, double few,
+                        int64_t size, int64_t maps, int64_t terms, double memory) {
+  if (PyErr_Occurred())
+    return nullptr;
+  return object(arrange::apart_on_card(product, solve, {whole, few}, size, maps, terms, memory));
+}
 PyObject *arrange_ordered(arrange::Product product, std::vector<arrange::Prior> priors,
                           arrange::Solve solve, bool trips, int order, int gathered) {
   if (PyErr_Occurred())

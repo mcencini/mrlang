@@ -6,7 +6,8 @@ beside a radial encoding, and the start of a short solve.
 
 A line a case and way: ms an iteration, the peak beside the data in MiB, and how far the
 image is from that of the first way.  ``places``: a few places at a time, with the phase
-in their maps (MRLANG_PLACES=1); ``whole``: a pass over the image on either side.
+in their maps (MRLANG_PLACES=1); ``whole``: a pass over the image on either side;
+``default``: the one of them that the planner takes.
 """
 
 import argparse
@@ -79,16 +80,17 @@ def compare(name, ways, device, iters, runs=5):
 
 def placed(run, value):
     def one():
-        os.environ["MRLANG_PLACES"] = value
+        if value:
+            os.environ["MRLANG_PLACES"] = value
         try:
             return run()
         finally:
-            del os.environ["MRLANG_PLACES"]
+            os.environ.pop("MRLANG_PLACES", None)
 
     return one
 
 
-WAYS = {"whole": "0", "places": "1"}
+WAYS = {"whole": "0", "places": "1", "default": None}
 
 
 def around(kind, shape, coils, device, iters=10):

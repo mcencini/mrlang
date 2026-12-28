@@ -122,6 +122,33 @@ Four cores, 32 x 432 x 496, the same answers to the last bit, before / now:
 On a card the rotations answer (`turn_volume`), and sums already added into one array; the kernels with
 coils read their input once a coil, so it cannot be their output. Not run on a card yet.
 
+### Places at a time on a card, or the whole image
+
+A few places after others save the solver's vectors, and their products are planes that lie
+one behind the other. The whole image needs no array for the maps, and thin volumes have
+passes of their own. Which is faster is asked of the planner for the kernels themselves
+(`apart_on_card` in `runtime/common/arrange.h`): the seconds of a product either way, those
+of bringing the maps once a solve, and for a phase in front of the encoding a pass over the
+image on either side of every product, which places have in their maps. Within a twentieth
+the leaner way is taken. Before, a card always took places, but never with a phase, a real
+image or a sum of shots around the encoding.
+
+Ten iterations on an A40, 8 coils, random lines, ms an iteration and MiB beside the data
+(4b28e343, `bench/around_image.py`), the whole image / places:
+
+| | 32 x 192 x 192 | 192^3 | 256^3 |
+|---|---|---|---|
+| CG | 1.79, 36 / 3.86, 117 | 7.98, 216 / 5.62, 216 | 18.2, 512 / 12.7, 320 |
+| CG with a phase | 1.90, 54 / 4.32, 135 | 8.64, 324 / 6.73, 245 | 20.1, 768 / 15.4, 352 |
+| FISTA, wavelets in the plane, a phase | 2.03, 46 / 4.33, 137 | 13.1, 276 / 6.72, 246 | 35.8, 652 / 15.5, 354 |
+| the same, real images | 2.01, 46 / 4.89, 155 | 13.1, 276 / 7.73, 274 | 35.7, 652 / 17.0, 386 |
+
+For the thin volume the formula alone had taken cuFFT with callbacks for the places, told
+1.34 ms where some 3.5 were needed; with trials allowed (`MRLANG_WISDOM`) it should
+find the planes. Four shots with a phase each were 1.1 to 5.5 times slower by places
+there, because one place was taken after the other; now as many as fill a kernel are.
+That has not been timed yet.
+
 ### What a training step holds
 
 The second question for passes 4 and 5 was what an unrolled network still holds once its
