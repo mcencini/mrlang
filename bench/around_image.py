@@ -5,9 +5,11 @@ beside a radial encoding, and the start of a short solve.
     python bench/around_image.py [--device cuda] [--small] [--only shots ...]
 
 A line a case and way: ms an iteration, the peak beside the data in MiB, and how far the
-image is from that of the first way.  ``places``: a few places at a time, with the phase
-in their maps (MRLANG_PLACES=1); ``whole``: a pass over the image on either side;
-``default``: the one of them that the planner takes.
+image is from that of the first way after ten times as many iterations: in conjugate
+gradients places have step sizes of their own, another path to the same image.
+``places``: a few places at a time, with the phase in their maps (MRLANG_PLACES=1);
+``whole``: a pass over the image on either side; ``default``: the one of them that the
+planner takes.
 """
 
 import argparse
@@ -51,14 +53,15 @@ def lines(shape, seed, share=0.4):
 
 
 def compare(name, ways, device, iters, runs=5):
-    """``ways``: a name and a function of nothing that gives an image."""
+    """``ways``: a name and a function of the iterations that gives an image."""
     first, times = None, {k: [] for k in ways}
     peaks, off = {}, {}
     for k, run in ways.items():
-        run()
+        run(iters)
         with Peak(device) as peak:
-            x = run()
+            x = run(iters)
         peaks[k] = peak.bytes >> 20
+        x = run(10 * iters)
         first = x if first is None else first
         off[k] = float((x - first).norm() / first.norm())
     for _ in range(runs):  # in turn, so that a slower minute meets all of them
@@ -66,7 +69,7 @@ def compare(name, ways, device, iters, runs=5):
             if device != "cpu":
                 torch.cuda.synchronize()
             start = time.perf_counter()
-            run()
+            run(iters)
             if device != "cpu":
                 torch.cuda.synchronize()
             times[k].append(1e3 * (time.perf_counter() - start) / iters)
@@ -79,11 +82,11 @@ def compare(name, ways, device, iters, runs=5):
 
 
 def placed(run, value):
-    def one():
+    def one(iters):
         if value:
             os.environ["MRLANG_PLACES"] = value
         try:
-            return run()
+            return run(iters)
         finally:
             os.environ.pop("MRLANG_PLACES", None)
 
@@ -113,14 +116,14 @@ def around(kind, shape, coils, device, iters=10):
         )
     b = A.N(image.to(device))
     solvers = {
-        "CG": lambda: mr.cg(A.N, b, lam=1e-3, iters=iters),
-        "wavelets y x": lambda: mr.fista(
+        "CG": lambda iters: mr.cg(A.N, b, lam=1e-3, iters=iters),
+        "wavelets y x": lambda iters: mr.fista(
             A.N, b, mr.priors.Wavelet((-3, -2), 1e-3), step=0.5, iters=iters
         ),
     }
     if kind == "shots":  # a prior that looks along every axis: no places apart
         tv = mr.priors.TotalVariation((-3, -2, -1), 1e-3)
-        solvers["TV of all axes"] = lambda: mr.admm(
+        solvers["TV of all axes"] = lambda iters: mr.admm(
             A.N, b, tv, rho=0.1, iters=iters, cg_iters=3
         )
     for solver, run in solvers.items():
@@ -152,7 +155,7 @@ def segments(shape, coils, spokes, count, device, iters=10):
             A = mr.Segmented(E, b.to(device), c.to(device), form=form)
             y = A.N(image.to(device))
             top = 1 / float(y.norm() / image.norm())
-            found[form] = lambda A=A, y=y, top=top: mr.cg(
+            found[form] = lambda iters, A=A, y=y, top=top: mr.cg(
                 A.N, y, lam=1e-2 / top, iters=iters
             )
         except torch.OutOfMemoryError as e:
@@ -173,7 +176,7 @@ def weighted(shape, coils, device, iters=10):
         W = mr.Diagonal(0.5 + torch.rand(shape, generator=g).to(device), A.oshape)
         W._rewritten = way == "apart"
         N = A.H @ W @ A
-        ways[way] = lambda N=N: mr.cg(N, b, lam=1e-2, iters=iters)
+        ways[way] = lambda iters, N=N: mr.cg(N, b, lam=1e-2, iters=iters)
         g.manual_seed(0)
     size = "x".join(map(str, shape))
     compare(f"weights CG {size} c{coils}", ways, device, iters)
@@ -188,7 +191,7 @@ def thin(device):
         x = x.to(device)
         N = A.N
         size = "x".join(map(str, shape))
-        compare(f"thin {size}", {"product": lambda N=N, x=x: N(x)}, device, 1, 30)
+        compare(f"thin {size}", {"product": lambda _, N=N, x=x: N(x)}, device, 1, 30)
 
 
 def starts(device):
@@ -200,11 +203,11 @@ def starts(device):
         size = "x".join(map(str, shape))
         tv = mr.priors.TotalVariation((-3, -2, -1), 1e-3)
         for name, run in {
-            "CG": lambda A=A, b=b: mr.cg(A.N, b, lam=1e-3, iters=5),
-            "FISTA": lambda A=A, b=b: mr.fista(
+            "CG": lambda _, A=A, b=b: mr.cg(A.N, b, lam=1e-3, iters=5),
+            "FISTA": lambda _, A=A, b=b: mr.fista(
                 A.N, b, mr.priors.Wavelet((-3, -2, -1), 1e-3), step=0.5, iters=5
             ),
-            "ADMM": lambda A=A, b=b, tv=tv: mr.admm(
+            "ADMM": lambda _, A=A, b=b, tv=tv: mr.admm(
                 A.N, b, tv, rho=0.1, iters=2, cg_iters=3
             ),
         }.items():

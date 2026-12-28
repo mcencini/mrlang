@@ -666,7 +666,8 @@ def test_shots_with_a_phase_each_are_solved_a_few_places_at_a_time(
     monkeypatch.setattr(_places, "plan", seen)
     if size:
         monkeypatch.setenv("MRLANG_PLACES", str(size))
-    else:
+    else:  # by the rule, which on a processor asks for the threads
+        monkeypatch.setattr(torch, "get_num_threads", lambda: 4)
         monkeypatch.delenv("MRLANG_PLACES")
     got = solve()
     assert any(type(few.flat) is _layout.Several for few in made if few)
