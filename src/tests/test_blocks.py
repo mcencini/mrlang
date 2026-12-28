@@ -257,10 +257,12 @@ def test_no_image_of_the_last_iteration_stays_beside_a_network(training, monkeyp
     monkeypatch.setattr(_native, "LENT", 0)
     normal, b, alive = mr.Diagonal(torch.rand(9, 8, 7)), cplx(9, 8, 7), []
     run = _smooth._descend
+    # Those another library kept from ``torch.func``'s transforms have no memory.
+    traced = torch._C._functorch.is_functorch_wrapped_tensor
 
     def counted(*given):
         size = b.numel() * 8
-        there = [t for t in gc.get_objects() if isinstance(t, torch.Tensor) and not t.is_meta and t.untyped_storage().nbytes() == size]  # fmt: skip # noqa: E501
+        there = [t for t in gc.get_objects() if isinstance(t, torch.Tensor) and not t.is_meta and not traced(t) and t.untyped_storage().nbytes() == size]  # fmt: skip # noqa: E501
         alive.append(len({t.data_ptr() for t in there}))
         copies = {t.data_ptr() for t in there if t.shape == b.shape and torch.equal(t, given[1])}  # fmt: skip # noqa: E501
         assert len(copies) == 1  # the step reads the only one
