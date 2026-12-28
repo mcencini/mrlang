@@ -26,6 +26,7 @@ from ._autograd import Once, constant, live
 from ._blocks import ADMMBlock, FISTABlock, ISTBlock, _inside
 from ._linop import LinearOperator
 from ._pridu import PRIDUBlock
+from ._solvers import kept
 
 #: The blocks whose steps look at the image through their priors alone.
 KNOWN = ISTBlock, FISTABlock, ADMMBlock, PRIDUBlock
@@ -70,8 +71,14 @@ def solved(module, blocks, normal, b, x0, iterations: int, tol=0.0):
                 divisor = blocks[0].largest(normal, b)
             else:  # the largest of all parts, which nothing joins
                 (one,) = others(blocks[:1], parts.priors, None)
-                with _stream.reserve(parts.like, vectors):
-                    divisor = parts.largest(one.largest)
+
+                def make():
+                    with _stream.reserve(parts.like, vectors):
+                        return parts.largest(one.largest)
+
+                beside = blocks[0]._measures(b)
+                key = type(parts).__name__, parts.size, beside, tuple(b.shape), b.device
+                divisor = make() if beside is None else kept(normal, key, make)
         if laid is not None:
 
             def turned(normal, priors, b, x0):
