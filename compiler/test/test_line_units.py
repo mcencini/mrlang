@@ -106,8 +106,8 @@ def answers(lib, name, given, onto, way="card"):
     return out
 
 
-def off(f, y, given):
-    want = Meaning(f, [*map(exact, given), None], {}, 0).result
+def off(f, y, given, rows=None):
+    want = Meaning(f, [*map(exact, given), None], {}, 0, rows=rows).result
     return np.abs(y - want).max() / max(np.abs(want).max(), 1e-2)
 
 
@@ -160,12 +160,14 @@ def compare(units, out, tries=TRIES, way="card"):
     lib = WAYS[way]([u for u, _, _ in known], out)
     for u, f, some in known:
         took = 0
-        for given, onto in some:
+        for given, onto, rows in some:
             before = [np.copy(a) for a in given]
             got = answers(lib, u.stem, given, onto, way)
             same = all(np.array_equal(a, b) for a, b in zip(given, before, strict=True))
             took += bool(got)
-            errors = {how: off(f, y, given) for how, y in got.items()} if got else {}
+            errors = (
+                {how: off(f, y, given, rows) for how, y in got.items()} if got else {}
+            )
             if not same:
                 errors["the input was changed"] = np.inf
             bad = {how: e for how, e in errors.items() if not e < allowed(f)}

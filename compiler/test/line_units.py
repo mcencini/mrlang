@@ -29,6 +29,7 @@ class Sizes:
         self.few, self.parts = [], []  # not more than; a divisor of
         self.tables = {}  # of places: the weights, the table, the image, the axis, runs
         self.synthesis = set()  # matrices of a transform (mri.expand)
+        self.lines = {}  # places: what they are called, the axes they are on
         self.steps = []  # of wavelets: how it is told its block, the axis, the image
         self.folds = []  # the tables, the axis, the image and the short grid
         self.made = {}  # numbers that come with the sizes
@@ -151,6 +152,20 @@ class Sizes:
                 self._join(given[0][0], onto[axis])
                 self._join(given[0][1], into[axis])
                 self._fits(given[0][2:], into)
+        elif name == "mri.lines":
+            self._alike(into[:-3] + into[-1:], onto[:-2] + onto[-1:])
+            for w in given:
+                self._join(w[0], onto[-2])
+            self.lines[given[0][0][0]] = step.operands[0], into[-3:-1]
+        elif name in ("mri.ramp", "mri.dual_ramp"):
+            if a.get("gathers"):
+                raise NoSizes("numbers that are added to")
+            self._alike(into, onto)
+            self.long.add(into[a["axis"]])
+            for w in given:
+                self._is(w[-1], 3)
+            if name == "mri.dual_ramp":
+                self._is(into[-4], 2)
         elif name == "mri.dwt":
             self._alike(into, onto)
             self.filters = given[0][1]
@@ -310,8 +325,9 @@ def _synthesis(n: int, m: int, grid: float) -> np.ndarray:
     return np.exp(2j * np.pi * turns) / math.sqrt(n)
 
 
-def numbers(f, rng) -> tuple[list, tuple]:
-    """The arguments of a form, but the last, and the sizes of what it gives."""
+def numbers(f, rng) -> tuple[list, tuple, dict]:
+    """The arguments of a form, but the last, the sizes of what it gives, and those that
+    its places are on (``Meaning``)."""
     s = Sizes(f, rng)
     n = s.chosen()
     shape = {k: tuple(n[s._first(a)] for a in v) for k, v in s.shapes.items()}
@@ -339,6 +355,9 @@ def numbers(f, rng) -> tuple[list, tuple]:
         shape[weights] = shape[weights][0], kept[weights]
     grid = float(rng.choice([1, 1, 1.25, 2]))
     real = int(rng.choice([0, 1, 2, 100]))  # images that are, the same there and back
+    rows = {of: tuple(n[s._first(a)] for a in at) for of, at in s.lines.values()}
+    for name, (of, _) in s.lines.items():  # in any order, twice, or none
+        s.made[name] = rng.integers(-1, math.prod(rows[of]), shape[name])
     given = []
     for name, kind in f.arguments[:-1]:
         if name in s.made:
@@ -363,4 +382,4 @@ def numbers(f, rng) -> tuple[list, tuple]:
                 at = i + i * (i + 1) // 2
                 v[at] = v[at].real
         given.append(stored_as(v, _tensor(kind)))
-    return given, shape[f.arguments[-1][0]]
+    return given, shape[f.arguments[-1][0]], rows

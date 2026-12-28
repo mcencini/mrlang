@@ -342,6 +342,44 @@ def ramp(numbers: np.ndarray, axis: int) -> Operator:
     return Operator(lambda x: turned(x, 1), lambda y: turned(y, -1))
 
 
+def dual_ramp(numbers: np.ndarray, by: np.ndarray, axis: int) -> Operator:
+    """Of pairs, a ramp on both and the first one's change, for numbers that change."""
+
+    def there(x):
+        a, b = np.moveaxis(x, -4, 0)
+        out = [ramp(numbers, axis - 1).there(v) for v in (a, b)]
+        n, at = a.shape[axis - 1], np.indices(a.shape)[-3:]
+        hi, lo = (i for i in range(3) if i != axis - 1)
+        moved = by[2]
+        for i, k in enumerate((lo, hi)):
+            moved = moved + by[i] * (at[k] - a.shape[k - 3] // 2)
+        out[1] = out[1] - 2j * np.pi * np.fft.fftfreq(n)[at[axis - 1]] * moved * out[0]
+        return np.stack(out, -4)
+
+    def back(y):
+        raise NotImplementedError("the adjoint of a ramp on pairs")
+
+    return Operator(there, back)
+
+
+def lines(at: np.ndarray, weights: np.ndarray, into: tuple[int, ...]) -> Operator:
+    """Rows of the last axis, read at places of the two before it."""
+
+    def there(x):
+        rows = x.reshape(*x.shape[:-3], -1, x.shape[-1])
+        return rows[..., at, :] * (weights * (at >= 0))[:, None]
+
+    def back(y):
+        nz, ny = into
+        out = np.zeros((*y.shape[:-2], nz * ny, y.shape[-1]), complex)
+        for i, place in enumerate(at):
+            if place >= 0:
+                out[..., place, :] += np.conj(weights[i]) * y[..., i, :]
+        return out.reshape(*y.shape[:-2], nz, ny, y.shape[-1])
+
+    return Operator(there, back)
+
+
 def neighbours(scale: np.ndarray | None) -> Operator:
     """A real image from its neighbours as one complex number."""
     s = 1.0 if scale is None else scale
@@ -745,10 +783,21 @@ class Meaning:
     ``unknown``: for the ``id`` of an ``mri.opaque`` the axis it works along, the
     size of that axis and the one it makes of it.  Those in ``by_unit``, which are
     inside of ``mri.units`` alone, are another matrix in every unit.  ``seed``
-    settles all of them, so that a product and what became of it have the same."""
+    settles all of them, so that a product and what became of it have the same.
+    ``rows``: for the places of ``mri.lines`` the two sizes they count, which its
+    operands do not say."""
 
-    def __init__(self, f: Function, values: list, unknown: dict, seed: int, by_unit=()):
+    def __init__(
+        self,
+        f: Function,
+        values: list,
+        unknown: dict,
+        seed: int,
+        by_unit=(),
+        rows: dict | None = None,
+    ):
         self.f, self.unknown, self.seed = f, unknown, seed
+        self.rows = rows or {}
         self.by_unit, self.unit = set(by_unit), None
         self.at = dict(zip((name for name, _ in f.arguments), values, strict=True))
         self.made = {}
@@ -883,6 +932,13 @@ class Meaning:
 
     def _mri_ramp(self, step, numbers):
         return ramp(numbers, step.attrs["axis"])
+
+    def _mri_dual_ramp(self, step, numbers, by):
+        assert not step.attrs.get("gathers")
+        return dual_ramp(numbers, by, step.attrs["axis"])
+
+    def _mri_lines(self, step, at, weights):
+        return lines(at, weights, self.rows[step.operands[0]])
 
     def _mri_expand(self, step, core, *by):
         for i, matrix in enumerate(by):
