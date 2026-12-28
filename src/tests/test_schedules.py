@@ -98,6 +98,24 @@ def test_most_of_the_budget_goes_only_to_what_can_shrink(a40):
     assert best(two, dataclasses.replace(one, held=66), least) == least
 
 
+@pytest.mark.parametrize("rank, samples", [(1, 256**2 * 64), (4, 200 * 48 * 384)])
+@pytest.mark.parametrize("n, long", [(192, 384), (256, 512)])
+def test_a_budget_never_takes_a_way_both_slower_and_larger(a40, n, long, rank, samples):
+    """Than another that leaves a solve its vectors; the Toeplitz function counts."""
+    image, coils = (n,) * 3, 4
+    found = _schedules.found(
+        a40, coils, rank, image, (long,) * 3, storage=2, fast=lambda k: False
+    )
+    found.append(_schedules.gridded(a40, coils, rank, image, samples, 1e-3, 1.25))
+    beside = 2 * 8 * (rank + 1) * n**3
+    for budget in range(GiB // 4, 8 * GiB, GiB // 16):
+        took = _schedules.best(found, budget, rank, image)
+        for other in found:
+            if other.held <= min(took.held, budget - beside):
+                # Within a fiftieth of the time the leaner one is taken.
+                assert took.seconds <= 1.02 * other.seconds, (budget, took, other)
+
+
 def test_a_function_on_the_host_crosses_behind_the_work(a40):
     m = dataclasses.replace(a40, crossing=1e9)
     unit = 10**8  # a tenth of a second
