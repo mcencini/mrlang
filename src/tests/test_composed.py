@@ -15,7 +15,17 @@ import torch
 from mrlang import _apply, _composed
 from mrlang._algebra import Identity, _Block, _part, _Scale
 from mrlang._algebra import _plain as _as_plain
-from mrlang._linop import FFT, Multiply, Pad, RealPart, _Adjoint, _Compose
+from mrlang._linop import (
+    FFT,
+    Multiply,
+    Pad,
+    RealPart,
+    _Adjoint,
+    _Compose,
+    keep_places,
+    keep_runs,
+    run_places,
+)
 from mrlang._sampled import Sampled
 from mrlang._shape import Permute, Reshape, Roll
 
@@ -50,7 +60,7 @@ def applied(f, x):
         y = w.conj() * x
         return y.sum(lead) if lead else y
     if isinstance(f, mr.Mix):
-        w = f.weights.to(torch.complex128)
+        w = _spread_out(f) if f.packed else f.weights.to(torch.complex128)
         if f.packed:
             n = f.ishape[f.axis]
             full = [[None] * n for _ in range(n)]
@@ -145,6 +155,37 @@ def _others(f, g):
     else:
         new = f
     return new.H if adjoint else new
+
+
+def _kept(w, shape, axis, r, g):
+    """A packed matrix, or only the places of it that a table names: any of them, or a
+    run of every line, which may go on from the line's beginning."""
+    behind, n = w.shape[1:], shape[-1]
+    how = r.choice(["whole", "places", "runs"])
+    if how == "places" and behind:
+        w, places = keep_places(w, torch.rand(*behind, generator=g) < 0.6)
+        return mr.Mix(w, shape, axis, packed=True, places=places)
+    if how == "runs" and len(behind) > 1:
+        first = torch.randint(0, n, behind[:-1], generator=g)
+        places = run_places(first, torch.randint(0, n + 1, behind[:-1], generator=g))
+        w = keep_runs(w, places)
+        return mr.Mix(w, shape, axis, packed=True, places=places, runs=True)
+    return mr.Mix(w, shape, axis, packed=True)
+
+
+def _spread_out(f):
+    """The entries of a packed matrix at every place."""
+    w = f.weights.to(torch.complex128)
+    if f.places is None:
+        return w
+    if not f.runs:
+        there = f.places.long()
+    else:
+        n, both = f.ishape[-1], f.places[..., 1:].long()
+        e = (torch.arange(n) - (both & 0xFFFF)) % n
+        there = torch.where(e < both >> 16, f.places[..., :1] + e, -1)
+    w = torch.cat([w, torch.zeros(w.shape[0], 1)], 1)
+    return w[:, torch.where(there < 0, w.shape[1] - 1, there)]
 
 
 def _with_terms(factors: list, r, g) -> list:
@@ -268,7 +309,7 @@ def drawn(seed: int, longest: int):
                 )
                 for j in range(n):
                     w[j + j * (j + 1) // 2] = w[j + j * (j + 1) // 2].real.clone()
-                f = mr.Mix(w, shape, axis, packed=True)
+                f = _kept(w, shape, axis, r, g)
             else:
                 m = (
                     r.choice([1, 2, 3, 5, 20, 70])
