@@ -1007,6 +1007,17 @@ Value makeFold(OpBuilder &b, Location loc, Type type, Value weights,
                           places.getPhases(), axis);
 }
 
+/// Whether the type says how many axes there are and nothing of their sizes, as
+/// the types of a product the frontend asks about do.  The short transforms
+/// around a pattern have other sizes, which nothing here knows.
+bool sizesOpen(Value f) {
+  auto type = cast<LinopType>(f.getType());
+  auto open = [](RankedTensorType t) {
+    return llvm::all_of(t.getShape(), ShapedType::isDynamic);
+  };
+  return open(type.getDomain()) && open(type.getCodomain());
+}
+
 /// Turns a product into its adjoint.
 void turn(OpBuilder &b, Location loc, SmallVectorImpl<Value> &all) {
   std::reverse(all.begin(), all.end());
@@ -1066,6 +1077,9 @@ struct ShortTransforms : OpRewritePattern<ComposeOp> {
     }
     void normal() {
       const bool along = regular.getOtherVaries();
+      // Weights with a root go into the phases of a fold; else they stay beside
+      // the transform along the lines, which are all they vary along.
+      const bool rooted = !along && !regular.getNegative();
       SmallVector<int64_t> varies;
       if (along)
         varies.push_back(regular.getOther());
@@ -1081,10 +1095,10 @@ struct ShortTransforms : OpRewritePattern<ComposeOp> {
           all.insert(all.begin(), held(true));
         return;
       }
-      all = {fold("other", !along), transform(regular.getLines()), fold("lines")};
+      all = {fold("other", rooted), transform(regular.getLines()), fold("lines")};
       if (along)
         all.insert(all.begin(), transform(regular.getOther()));
-      square(along ? held(false) : Value());
+      square(rooted ? Value() : held(false));
     }
     void forward(ArrayRef<int64_t> axes) {
       const int64_t lines = regular.getLines(), other = regular.getOther();
@@ -1139,7 +1153,7 @@ struct ShortTransforms : OpRewritePattern<ComposeOp> {
     for (bool normal : {true, false})
       for (size_t i = 0; i < all.size(); ++i) {
         auto regular = all[i].getDefiningOp<RegularOp>();
-        if (!regular)
+        if (!regular || !sizesOpen(regular))
           continue;
         FFTOp right, left;
         if (i + 1 < all.size())
@@ -1211,6 +1225,8 @@ struct SlicesTogether : OpRewritePattern<ComposeOp> {
             !(fft = around(left, bands)))
           continue;
       }
+      if (!sizesOpen(bands))
+        continue;
       const bool square = turned && i + 3 < all.size() &&
                           sameOperator(all[i + 2], bands) &&
                           sameOperator(all[i + 3], fft);

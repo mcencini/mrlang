@@ -47,6 +47,9 @@ jobs:
             Mathlib.Algebra.BigOperators.Ring.Finset \
             Mathlib.Algebra.BigOperators.Group.Finset.Sigma \
             Mathlib.Algebra.Star.BigOperators \
-            Mathlib.Data.Fintype.Basic
+            Mathlib.Data.Fintype.Basic \
+            Mathlib.Data.Complex.BigOperators \
+            Mathlib.Analysis.SpecialFunctions.Trigonometric.Basic \
+            Mathlib.Tactic.LinearCombination
           lake build
           lake env lean MriVerification.lean

@@ -10,8 +10,11 @@ An operator the dialect does not know (``mri.opaque``) is a random matrix that
 has what its attributes promise and no more, so a rule that uses more shows.
 Operators need to be linear over the real numbers only, as ``mri.real_part`` is.
 
-Not covered: tables made for one lattice or trajectory (``mri.regular``,
-``mri.bands``, ``mri.nufft``), whose rules rest on facts about these.
+A pattern on a lattice is given as a ``Lattice`` or as ``Slices``: which samples
+there are and their weights.  The tables of the folds that lead to short transforms
+(``mri.places``) are made here from those, by the sums, and not by the frontend.
+
+Not covered: trajectories (``mri.nufft``) and kernels in k-space (``mri.kernels``).
 """
 
 from __future__ import annotations
@@ -253,6 +256,206 @@ def total(terms: list[Operator], by: list[complex]) -> Operator:
     )
 
 
+# ------------------------------------------------------------- the lattices
+
+
+def _turns(cycles) -> np.ndarray:
+    return np.exp(-2j * np.pi * np.asarray(cycles, float))
+
+
+def _centred(n: int) -> np.ndarray:
+    return np.arange(n) - n // 2
+
+
+@dataclasses.dataclass
+class Table:
+    """A fold: place ``r`` of the long grid falls on ``onto[r]`` of the short one,
+    or on none where that is negative, times ``phases[r]``."""
+
+    onto: np.ndarray  # (*long, k)
+    phases: np.ndarray  # (*long,)
+    short: tuple[int, ...]
+
+    def to(self) -> np.ndarray:
+        """The same by place of the short grid: ``(many, *short, k)``."""
+        falls = {q: [] for q in np.ndindex(*self.short)}
+        for r in np.ndindex(*self.phases.shape):
+            if self.onto[r][0] >= 0:
+                falls[tuple(self.onto[r])].append(r)
+        many = max(map(len, falls.values()))
+        out = np.full((many, *self.short, len(self.short)), -1)
+        for q, places in falls.items():
+            for a, r in enumerate(places):
+                out[(a, *q)] = r
+        return out
+
+    def tables(self) -> tuple:
+        return self.to(), self.onto, self.phases
+
+    def swapped(self) -> Table:
+        onto = self.onto.swapaxes(0, 1)[..., ::-1]
+        return Table(onto, self.phases.T, self.short[::-1])
+
+
+@dataclasses.dataclass
+class Lattice:
+    """Real weights that are zero but on a lattice.  On line ``first + p j`` of the
+    axis ``lines`` the samples ``start + step j + spacing i`` of the axis ``other``
+    (modulo the grid) have ``weights[i, j]``.  Without ``other`` its grid is one."""
+
+    grid: tuple[int, int]  # (other, lines)
+    spacing: int
+    start: int
+    step: int
+    p: int
+    first: int
+    weights: np.ndarray
+    other: int
+    lines: int
+    behind: int  # how many axes follow those of the lattice
+
+    @property
+    def flags(self) -> dict[str, bool]:
+        w = self.weights
+        return {
+            "shifted": self.step != 0,
+            "together": self.step * w.shape[1] % self.spacing == 0,
+            "other_varies": bool((w != w[:1]).any()),
+            "lines_vary": bool((w != w[:, :1]).any()),
+            "negative": bool((w < 0).any()),
+        }
+
+    def samples(self):
+        """``(i, j)`` and where on the grid that is."""
+        for i, j in np.ndindex(*self.weights.shape):
+            at = (self.start + self.step * j + self.spacing * i) % self.grid[0]
+            yield (i, j), (at, self.first + self.p * j)
+
+    def _over(self, w: np.ndarray) -> np.ndarray:
+        """An array over (other, lines) as weights over the axes of the operator."""
+        if self.other < 0:
+            w = w[0]
+        elif self.other > self.lines:
+            w = w.T
+        return w.reshape(*w.shape, *(1,) * self.behind)
+
+    def pattern(self) -> np.ndarray:
+        out = np.zeros(self.grid)
+        for ij, at in self.samples():
+            out[at] = self.weights[ij]
+        return self._over(out)
+
+    def held(self) -> np.ndarray:
+        return self._over(self.weights)
+
+    def places(self, of: str, weighted: bool) -> tuple:
+        (n1, n2), (m1, m2) = self.grid, self.weights.shape
+        r1, r2 = _centred(n1)[:, None], _centred(n2)[None]
+        k1, k2 = self.start - n1 // 2, self.first - n2 // 2
+        if of == "lines":
+            phases = _turns(k2 * r2[0] / n2) / np.sqrt(self.p)
+            return Table((r2[0] % m2)[:, None], phases, (m2,)).tables()
+        if of == "other":  # line j starts at a sample of its own
+            j = np.arange(m2)[None]
+            onto = np.stack(np.broadcast_arrays(r1 % m1, j), -1)
+            phases = _turns((k1 + self.step * j) * r1 / n1) / np.sqrt(self.spacing)
+            if weighted:
+                assert (self.weights == self.weights[:1]).all()
+                phases = phases * np.sqrt(self.weights[:1])
+        elif of == "both":
+            # exp(-2 pi i step j r1 / n1) is a shift along the lines, by whole places
+            # for r1 = q1 + m1 a, but for the part of q1.
+            q1 = r1 % m1
+            by = self.step * (r1 // m1) * m2
+            assert (by % self.spacing == 0).all()
+            onto = np.stack(np.broadcast_arrays(q1, (r2 + by // self.spacing) % m2), -1)
+            phases = _turns(k1 * r1 / n1 + k2 * r2 / n2)
+            phases = phases / np.sqrt(self.spacing * self.p)
+        else:
+            assert of == "samples"
+            onto, phases = np.full((n1, n2, 2), -1), np.zeros((n1, n2))
+            for ij, at in self.samples():
+                onto[at], phases[at] = ij, self.weights[ij]
+        table = Table(onto, phases, (m1, m2))
+        if self.other < 0:
+            return Table(table.onto[0, :, 1:], table.phases[0], (m2,)).tables()
+        return (table.swapped() if self.other > self.lines else table).tables()
+
+
+@dataclasses.dataclass
+class Slices:
+    """Slices excited together: on line ``first + p j`` the sum over the slices ``s``
+    times ``rows[s, j]``, on the lines between nothing.  ``moves``: by how many
+    places the phases move each slice, where they do; ``rows[s, j]`` is then
+    ``starts[s] size[j] exp(2 pi i moves[s] j / m)``."""
+
+    n: int
+    p: int
+    first: int
+    rows: np.ndarray
+    behind: int
+    moves: np.ndarray | None = None
+    starts: np.ndarray | None = None
+    size: np.ndarray | None = None
+
+    def matrix(self) -> np.ndarray:
+        out = np.zeros((1, len(self.rows), self.n), complex)
+        out[0, :, self.first :: self.p] = self.rows
+        return out.reshape(*out.shape, *(1,) * self.behind)
+
+    def held(self) -> np.ndarray:
+        return (self.size**2).reshape(1, -1, *(1,) * self.behind)
+
+    def places(self, of: str, weighted: bool) -> tuple:
+        count, m = self.rows.shape
+        r = _centred(self.n)
+        turned = _turns((self.first - self.n // 2) * r / self.n) / np.sqrt(self.p)
+        if of == "lines":
+            return Table((r % m)[:, None], turned, (m,)).tables()
+        if of == "bands":
+            onto, phases = np.zeros((count, m, 2), int), self.rows
+            onto[..., 1] = np.arange(m)
+        elif of == "both":
+            onto = np.zeros((count, self.n, 2), int)
+            onto[..., 1] = (r - self.moves[:, None]) % m
+            phases = turned * self.starts[:, None]
+            if weighted:
+                assert (self.size == self.size[0]).all()
+                phases = phases * self.size[0]
+        else:
+            assert of == "samples"
+            onto, phases = np.full((1, self.n, 2), -1), np.ones((1, self.n))
+            onto[0, self.first :: self.p, 0] = 0
+            onto[0, self.first :: self.p, 1] = np.arange(m)
+        return Table(onto, phases, (1, m)).tables()
+
+
+def fold(to: np.ndarray, onto: np.ndarray, phases: np.ndarray, axis: int) -> Operator:
+    k = onto.shape[-1]
+    assert to.shape[-1] == k and phases.shape == onto.shape[:-1]
+
+    def there(x):
+        x = np.moveaxis(x, range(axis, axis + k), range(k))
+        assert x.shape[:k] == phases.shape
+        out = np.zeros((*to.shape[1:-1], *x.shape[k:]), complex)
+        for a, *q in np.ndindex(*to.shape[:-1]):
+            r = tuple(to[(a, *q)])
+            if r[0] >= 0:
+                out[tuple(q)] += phases[r] * x[r]
+        return np.moveaxis(out, range(k), range(axis, axis + k))
+
+    def back(y):
+        y = np.moveaxis(y, range(axis, axis + k), range(k))
+        assert y.shape[:k] == to.shape[1:-1]
+        out = np.zeros((*phases.shape, *y.shape[k:]), complex)
+        for r in np.ndindex(*phases.shape):
+            if onto[r][0] >= 0:
+                out[r] = np.conj(phases[r]) * y[tuple(onto[r])]
+        return np.moveaxis(out, range(k), range(axis, axis + k))
+
+    return Operator(there, back)
+
+
 # ------------------------------------------------------------- the functions
 
 
@@ -279,6 +482,9 @@ class Meaning:
             out = method(step, *given)
             if step.results:
                 self.at[step.results[0]] = out
+            if isinstance(out, tuple):  # printed as %5:3, and used as %5#0
+                name = step.results[0].partition(":")[0]
+                self.at |= {f"{name}#{i}": v for i, v in enumerate(out)}
 
     def _func_return(self, step, y):
         self.result = y
@@ -401,6 +607,28 @@ class Meaning:
             return run
 
         return Operator(added(body.there), added(body.back))
+
+    def _mri_regular(self, step, lattice):
+        a = step.attrs
+        assert (a["other"], a["lines"]) == (lattice.other, lattice.lines)
+        assert all(a.get(k, False) == v for k, v in lattice.flags.items())
+        return multiply(lattice.pattern(), *ends(step.types[0]))
+
+    def _mri_bands(self, step, slices):
+        return mix(slices.matrix(), step.attrs["axis"], False)
+
+    def _mri_places(self, step, lattice):
+        return lattice.places(step.attrs["of"], step.attrs.get("weighted", False))
+
+    def _mri_held(self, step, lattice):
+        held = lattice.held()
+        if not step.attrs.get("one"):
+            return held
+        assert (held == held.flat[0]).all()
+        return held.flat[0]
+
+    def _mri_fold(self, step, to, onto, phases):
+        return fold(to, onto, phases, step.attrs["axis"])
 
     def _side_by_side(self, step, terms):
         """Along an axis in front; ``repeat`` and ``sum`` leave it out."""

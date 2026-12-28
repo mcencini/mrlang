@@ -15,7 +15,7 @@ import subprocess
 
 import numpy as np
 import pytest
-from denotation import Meaning, parse
+from denotation import Lattice, Meaning, Slices, parse
 
 OPT = pathlib.Path(__file__).parents[2] / "build" / "compiler" / "mrlang-opt"
 PRODUCT, NORMAL = (f"--mri-simplify-products{n}" for n in ("", "=normal=true"))
@@ -39,6 +39,7 @@ class Writer:
         self.unknown, self.by_unit, self.count = {}, set(), 0
         self.types = {}  # of the operators, by name
         self.known = self.rng.random() < 0.4  # sizes in the types
+        self.ranks = False  # or only how many there are
 
     def chance(self, p: float) -> bool:
         return self.rng.random() < p
@@ -49,7 +50,10 @@ class Writer:
     def tensor(self, shape, element="complex<f32>", known=False) -> str:
         """A size of one is known to be one; the others may be."""
         known = known or self.known
-        dims = [str(n) if known or n == 1 else "?" for n in shape]
+        if self.ranks:
+            dims = ["?"] * len(shape)
+        else:
+            dims = [str(n) if known or n == 1 else "?" for n in shape]
         return f"tensor<{''.join(d + 'x' for d in dims)}{element}>"
 
     def linop(self, into, onto=None, known=False) -> str:
@@ -114,6 +118,28 @@ class Writer:
         said = f"axes = array<i64: {', '.join(map(str, axes))}>"
         said += ", centered" * self.chance(0.5) + ", inverse" * self.chance(0.1)
         return self.emit(f"mri.fft {{{said}}} : {self.linop(shape)}"), shape, shape
+
+    def regular(self, lattice, shape):
+        said = [name for name, holds in lattice.flags.items() if holds]
+        first = (
+            lattice.lines if lattice.other < 0 else min(lattice.lines, lattice.other)
+        )
+        kind = self.tensor((2,) * (len(shape) - first), "f32")
+        given = f" {{{', '.join(said)}}}" if said else ""
+        text = f"mri.regular {self.argument(lattice, kind)} along {lattice.other}, "
+        text += f"{lattice.lines}{given} : {kind} as "
+        return self.emit(text + self.linop(shape)), shape, shape
+
+    def bands(self, slices, shape, axis):
+        moved, even = slices.moves is not None, False
+        if moved:
+            even = bool((slices.size == slices.size[0]).all())
+        said = ", ".join(["moved"] * moved + ["even"] * even)
+        kind = self.tensor((2,) * (len(shape) - axis))
+        text = f"mri.bands {self.argument(slices, kind)} along {axis}"
+        text += f"{f' {{{said}}}' if said else ''} : {kind} as "
+        onto = (*shape[:axis], 1, *shape[axis + 1 :])
+        return self.emit(text + self.linop(shape, onto)), shape, onto
 
     def matrix(self, shape, axis=None, out=None, rank=None):
         axis = self.rng.integers(len(shape)) if axis is None else axis
@@ -423,7 +449,103 @@ def beside(w: Writer):
     return (name, space, space), None if repeat else (many, *space)
 
 
-FAMILIES = anything, cartesian, frames, behind, sums, units, beside
+def _grid(w: Writer, first: int, sizes, last: int):
+    """Sizes with ``sizes`` from the axis ``first`` on, and ``last`` behind them."""
+    shape = [int(n) for n in w.rng.integers(1, 4, size=first + last)]
+    return (*shape[:first], *sizes, *shape[first:])
+
+
+def _transform(w: Writer, shape, needs):
+    """Centred, over ``needs`` and perhaps other axes; now and then another one."""
+    also = [a for a in range(len(shape)) if a in needs or w.chance(0.4)]
+    if w.chance(0.1):
+        return w.fft(shape, also)
+    said = f"axes = array<i64: {', '.join(map(str, also))}>, centered"
+    return w.emit(f"mri.fft {{{said}}} : {w.linop(shape)}"), shape, shape
+
+
+def _one_way_or_both(w: Writer, weights, transform):
+    """``F^H W F``, ``W F`` or ``F^H W``, and something around it."""
+    into = transform[1]
+    outer = [w.weights(into)] if w.chance(0.4) else []
+    if w.chance(0.6):
+        return w.around([transform, *outer], [weights])
+    if w.chance(0.5):
+        return w.product(weights, transform, *outer)
+    return w.product(*map(w.adjoint, outer), w.adjoint(transform), weights)
+
+
+def lattices(w: Writer):
+    """Samples on a lattice beside a transform: one axis or two, in either order,
+    the lines shifted against each other by whole places, by parts of one or not."""
+    w.ranks = w.chance(0.95)  # as from the frontend
+    m1, m2, p = (int(n) for n in w.rng.integers(1, 5, size=3))
+    spacing = w.pick(1, 2, 3, 4)
+    single = w.chance(0.2)
+    if single:
+        m1 = spacing = 1
+    values = w.rng.integers(1, 4, size=(m1, m2)) / 2
+    if w.chance(0.3):
+        values = values * w.rng.choice([-1, 1], (m1, m2))
+    if w.chance(0.2):  # a sample of the lattice may be missing
+        values = values * w.rng.choice([0, 1], (m1, m2))
+    values = values[:1] if w.chance(0.5) else values
+    values = values[:, :1] if w.chance(0.4) else values
+    lead, behind = int(w.rng.integers(3)), int(w.rng.integers(2))
+    turned = not single and w.chance(0.5)
+    other, lines = (lead + 1, lead) if turned else (lead, lead + 1)
+    if single:
+        other, lines = -1, lead
+    grid = m1 * spacing, m2 * p
+    lattice = Lattice(
+        grid,
+        spacing,
+        int(w.rng.integers(spacing)),
+        int(w.rng.integers(spacing)) if w.chance(0.7) else 0,
+        p,
+        int(w.rng.integers(p)),
+        np.broadcast_to(values, (m1, m2)),
+        other,
+        lines,
+        behind,
+    )
+    sizes = grid[1:] if single else grid[::-1] if turned else grid
+    shape = _grid(w, lead, sizes, behind)
+    needs = {lines} if single else {lines, other}
+    if w.chance(0.1):
+        needs = {lines}
+    return _one_way_or_both(w, w.regular(lattice, shape), _transform(w, shape, needs))
+
+
+def slices(w: Writer):
+    """Slices excited together, whose phases move them by whole places or do not."""
+    w.ranks = w.chance(0.95)
+    count, m, p = (int(n) for n in w.rng.integers((2, 1, 1), 5))
+    first, behind = int(w.rng.integers(p)), int(w.rng.integers(2))
+    if w.chance(0.4):
+        given = [w.noise((count, m))]
+    else:
+        moves, size = w.rng.integers(-3, 4, size=count), w.rng.uniform(0.5, 2, m)
+        size = size[:1].repeat(m) if w.chance(0.5) else size
+        starts = np.exp(2j * np.pi * w.rng.random(count))
+        turned = np.exp(2j * np.pi * np.outer(moves, np.arange(m)) / m)
+        given = [starts[:, None] * size * turned, moves, starts, size]
+    axis = int(w.rng.integers(2))
+    shape = _grid(w, axis, (count, m * p), behind)
+    M = w.bands(Slices(m * p, p, first, given[0], behind, *given[1:]), shape, axis)
+    also = [a for a in range(axis + 2, len(shape)) if w.chance(0.5)]
+    F = _transform(w, shape, {axis + 1, *also})
+    outer = [w.weights(shape)] if w.chance(0.4) else []
+    if w.chance(0.6):
+        return w.around([M, F, *outer])
+    A = w.product(M, F, *outer)
+    return A if w.chance(0.5) else w.adjoint(A)
+
+
+FAMILIES = (
+    *(anything, cartesian, frames, behind, sums, units, beside),
+    *(lattices, slices),
+)
 
 
 def written(seed: int):
@@ -494,8 +616,8 @@ def differences(seeds) -> tuple[dict, collections.Counter]:
     return wrong, seen
 
 
-FIRST, LAST = map(int, os.environ.get("MRLANG_SEEDS", "0:2100").split(":"))
-SEEDS = [range(k, min(k + 350, LAST)) for k in range(FIRST, LAST, 350)]
+FIRST, LAST = map(int, os.environ.get("MRLANG_SEEDS", "0:2700").split(":"))
+SEEDS = [range(k, min(k + 450, LAST)) for k in range(FIRST, LAST, 450)]
 differences_of = functools.cache(differences)
 
 
@@ -508,14 +630,15 @@ def test_a_rewritten_product_means_what_it_did(some):
 def test_every_rule_was_there():
     """What is asked of the products above would hold for none as well."""
     seen = sum((differences_of(some)[1] for some in SEEDS), collections.Counter())
-    made = "energy times carried gram normal flat items each zero".split()
+    made = "energy times carried gram normal flat items each zero fold held".split()
     made += ["fewer axes", "inside units", "shared ends"]
     assert not [name for name in made if seen[name] < 10], seen
 
 
 def test_what_the_check_found_stays_repaired():
     """Weights stored as pairs have one axis more; an inverse transform with fewer
-    axes is still one; coils that share their weights are as many as they are."""
+    axes is still one; coils that share their weights are as many as they are; weights
+    below zero have no real root."""
     w = Writer(0)
     space, image = (3, 4, 2), (4, 2)
     of = {}
@@ -535,6 +658,10 @@ def test_what_the_check_found_stays_repaired():
     middle = w.weights(space, w=space, kind="real", attrs=fixed)
     case("weights_around", w.product(w.adjoint(outer), middle, outer))
     case("shared_by_coils", w.around([w.weights(image, (3, *image), (1, *image))]))
+    w.ranks = True
+    below = np.full((2, 4), -1.5)  # each line starts a third of a place on
+    shifted = w.regular(Lattice((6, 8), 3, 0, 1, 2, 0, below, 0, 1, 0), (6, 8))
+    case("below_zero", w.around([w.fft((6, 8), (0, 1))], [shifted]))
     text = "".join(t for t, _ in of.values())
     given, after = rewritten(text), rewritten(text, PRODUCT)
     for name, (_, values) in of.items():

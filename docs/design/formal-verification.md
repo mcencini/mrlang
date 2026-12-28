@@ -216,15 +216,26 @@ The identities behind the rules are proved for all sizes in
 | `SubspaceGram` | `gram_paired_rewrite`, `gram_once_rewrite` | yes |
 | `SideBySide` | `mask_leaves_the_sum` | yes, the forward direction |
 | `CarryWeights`, `OwnNormal`, `ZeroProduct`, `ProductIntoItems` | by definition of what they write | yes |
-| `KernelsIntoMaps`, `SumIntoSamples`, `NufftNormal`, `ShortTransforms`, `SlicesTogether` | none yet | not yet |
+| `ShortTransforms` | `fold_places`, `fold_both`, `phase_between_goes`, `rooted` | yes |
+| `SlicesTogether` | `fold_places` with a shift for each slice | yes |
+| `KernelsIntoMaps`, `SumIntoSamples`, `NufftNormal` | none yet | not yet |
 
 Operators are linear over the real numbers only in these proofs, as the
 derivative of a model with real parameters is no more than that.
 `complex_number_does_not_move` shows that a rule may not move a complex number
 through one.
 
-The first run found four wrong cases, none of them reached by the defaults of
-the frontend, all repaired with this check:
+The rules for regular undersampling write folds whose tables the dialect only
+names (`mri.places`). `denotation.py` makes these tables from the lattice, by the
+sums; `compiler/test/test_lattice_tables.py` compares those of
+`src/mrlang/_lattice.py`, which are what runs, with them, and what the frontend says
+of a lattice with what is true of it. In `ShortTransforms.lean` the entries of a
+transform are `e(k r / n)`, where of `e` only is used that sums become products
+and whole turns are none (`turn_exp`: `exp(-2πi x)` is so). Places are integers,
+so every centring is covered.
+
+The check found five wrong cases, all repaired with it. The first four were not
+reached by the defaults of the frontend:
 
 - `AlikeAlongAxes` counted the axis that holds the two parts of a number stored
   as `pairs` as one of the image, and so left out a transform along an axis the
@@ -234,6 +245,10 @@ the frontend, all repaired with this check:
 - `WeightsAround` multiplied weights stored as `pairs` with `mri.times`, which
   has no form for them.
 - `CoilEnergy` lost the number of coils for maps known to be alike along them.
+- `ShortTransforms` put the root of the weights into the phases of a fold where
+  the lines are shifted by parts of a place. For weights below zero that is not a
+  number (`no_root_below_zero`), as `F^H W F` with such a `W` showed. They now stay
+  beside the transform along the lines.
 
 A new rule belongs into this check: give the operator it writes a meaning in
 `denotation.py`, and let a family of `test_denotation.py` make products it
@@ -257,7 +272,9 @@ cd verification
 lake exe cache get Mathlib.Data.Complex.Module \
   Mathlib.Algebra.BigOperators.Ring.Finset \
   Mathlib.Algebra.BigOperators.Group.Finset.Sigma \
-  Mathlib.Algebra.Star.BigOperators Mathlib.Data.Fintype.Basic
+  Mathlib.Algebra.Star.BigOperators Mathlib.Data.Fintype.Basic \
+  Mathlib.Data.Complex.BigOperators Mathlib.Tactic.LinearCombination \
+  Mathlib.Analysis.SpecialFunctions.Trigonometric.Basic
 lake build
 lake env lean MriVerification.lean
 ```

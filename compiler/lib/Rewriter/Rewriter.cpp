@@ -153,6 +153,7 @@ enum Flag : int64_t {
   Together = 2,
   OtherVaries = 4,
   LinesVary = 8,
+  Negative = 16,
   Moved = 1, // Bands: as in the dialect
   Even = 2,
 };
@@ -534,7 +535,8 @@ mrlang_cpu_rewrite(const int64_t *in, int64_t *out) {
       f = b.create<RegularOp>(loc, type, weight(), in[8], in[7],
                               bool(flags & Shifted), bool(flags & Together),
                               bool(flags & OtherVaries),
-                              bool(flags & LinesVary));
+                              bool(flags & LinesVary),
+                              bool(flags & Negative));
       break;
     case Bands:
       f = b.create<BandsOp>(loc, type, weight(), in[7], bool(flags & Moved),

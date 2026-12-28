@@ -48,6 +48,7 @@ EACH, ALONG, NOTHING, TERMS = 9, 10, 11, 12
 ZERO, OPEN, CLOSE, APART, TOTAL = 11, 12, 13, 4096, 16
 KERNELS, WRAP, SLICES, MERGED = 14, 8192, 16384, 13
 REGULAR, SHIFTED, TOGETHER, OTHER_VARIES, LINES_VARY = 15, 1, 2, 4, 8
+NEGATIVE = 16
 BANDS, MOVED, EVEN = 16, 1, 2
 PLANES, ITEMS, ALONG_AXES, SUMMABLE = 32, 64, 131072, 262144
 IMAGES = 524288  # of a sum over units: it takes those along the first axis apart
@@ -638,6 +639,7 @@ def folded(factors: Sequence) -> list | None:
         (along, across), flags = f.found.varies, SHIFTED * (f.found.step != 0)
         flags |= TOGETHER * f.found.together
         flags |= OTHER_VARIES * along | LINES_VARY * across
+        flags |= NEGATIVE * bool((f.found.weights < 0).any())
         rank, at = len(f.shape), -1 if other is None else other
         words += [REGULAR, 0, len(factors) + i, flags, rank, rank, 2, lines, at, 0]
     room = _answer((len(factors), 0, *words))
