@@ -66,6 +66,7 @@ def touchesAt (v : V) : List (List V) → ℕ → Prop
   | xs :: _, 0 => v ∈ xs
   | _ :: rest, k + 1 => touchesAt v rest k
 
+omit [DecidableEq V] in
 theorem touch_lt_length (v : V) (events : List (List V)) (k : ℕ)
     (h : touchesAt v events k) : k < events.length := by
   induction events generalizing k with
@@ -101,8 +102,7 @@ theorem no_touch_after_last (v : V) (events : List (List V)) (i k : ℕ)
     (h : touchesAt v events k) :
     i + k ≤ scan v events i 0 := by
   rw [scan_is_max v events i 0 (Nat.zero_le i)]
-  simp only [zero_max]
-  exact touch_le_max v events i k h
+  exact le_trans (touch_le_max v events i k h) (le_max_right _ _)
 
 /-- Non-lent inputs and outputs are retained through the end sentinel. -/
 def retire (eventLast endTime : ℕ) (retained : Bool) : ℕ :=
@@ -114,7 +114,7 @@ theorem no_touch_after_retire (v : V) (events : List (List V))
   cases retained
   · simpa [retire] using no_touch_after_last v events i k h
   · have hh := touch_lt_length v events k h
-    simp [retire] <;> omega
+    simp [retire]; omega
 
 /-- The encoded sentinel is reached exactly for retained arrays. The starting
 timestamp is positive: this is the native scan begun at step 0, shifted by one. -/
@@ -188,10 +188,10 @@ end MriVerification.SolverLastUse
 #guard_msgs in
 #print axioms MriVerification.SolverLastUse.end_iff_retained
 
-/-- info: 'MriVerification.SolverLastUse.overlap_is_handoff' depends on axioms: [propext, Quot.sound] -/
+/-- info: 'MriVerification.SolverLastUse.overlap_is_handoff' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms MriVerification.SolverLastUse.overlap_is_handoff
 
-/-- info: 'MriVerification.SolverLastUse.spent_overlap_is_sum' depends on axioms: [propext, Quot.sound] -/
+/-- info: 'MriVerification.SolverLastUse.spent_overlap_is_sum' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms MriVerification.SolverLastUse.spent_overlap_is_sum

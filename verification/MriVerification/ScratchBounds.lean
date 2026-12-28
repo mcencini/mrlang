@@ -37,18 +37,18 @@ theorem aligned_payload (base header alignment : ℕ)
     (alignedBase : base % alignment = 0)
     (alignedHeader : header % alignment = 0) :
     (base + header) % alignment = 0 := by
-  rw [Nat.add_mod, alignedBase, alignedHeader] <;> simp
+  rw [Nat.add_mod, alignedBase, alignedHeader]; simp
 
 end MriVerification.ScratchBounds
 
-/-- info: 'MriVerification.ScratchBounds.header_guard_exact' depends on axioms: [propext, Quot.sound] -/
+/-- info: 'MriVerification.ScratchBounds.header_guard_exact' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms MriVerification.ScratchBounds.header_guard_exact
 
-/-- info: 'MriVerification.ScratchBounds.payload_index_in_allocation' depends on axioms: [propext, Quot.sound] -/
+/-- info: 'MriVerification.ScratchBounds.payload_index_in_allocation' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms MriVerification.ScratchBounds.payload_index_in_allocation
 
-/-- info: 'MriVerification.ScratchBounds.aligned_payload' depends on axioms: [propext, Quot.sound] -/
+/-- info: 'MriVerification.ScratchBounds.aligned_payload' depends on axioms: [propext] -/
 #guard_msgs in
 #print axioms MriVerification.ScratchBounds.aligned_payload
