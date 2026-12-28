@@ -725,11 +725,13 @@ def MRI_RegularOp : MRI_Op<"regular", [Pure]> {
     samples.  `shifted`: the samples of the next line start elsewhere, and with
     `together` a line further on is a whole number of places aside.
     `other_varies` and `lines_vary` say along which of the two the weights on
-    the lattice are not alike.
+    the lattice are not alike, and `negative` that some are below zero, so that
+    they are no square of anything real.
   }];
   let arguments = (ins AnyRankedTensor:$weights, I64Attr:$other, I64Attr:$lines,
                        UnitAttr:$shifted, UnitAttr:$together,
-                       UnitAttr:$other_varies, UnitAttr:$lines_vary);
+                       UnitAttr:$other_varies, UnitAttr:$lines_vary,
+                       UnitAttr:$negative);
   let results = (outs MRI_LinopType:$result);
   let assemblyFormat = [{
     $weights `along` $other `,` $lines attr-dict `:` type($weights) `as`

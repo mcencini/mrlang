@@ -1,5 +1,7 @@
 """random_on_card.py on small grids of a processor: it runs, and it can fail."""
 
+import subprocess
+
 import pytest
 import random_on_card
 import test_random_encodings
@@ -24,6 +26,22 @@ def test_admm_as_a_network_with_a_basis_and_slices_in_front():
     """Its preconditioner met coil maps laid out by place, which it took for kernels."""
     wrong, *_ = random_on_card.off_by(69)
     assert not wrong, wrong
+
+
+def test_a_case_that_needs_a_switch_gets_it(monkeypatch):
+    monkeypatch.delenv("MRLANG_PLANES", raising=False)
+    seed, ran = 700652, []
+
+    def run(command, env):
+        ran.append((command, env["MRLANG_PLANES"]))
+        return subprocess.CompletedProcess(command, 1)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert not random_on_card.switched(seed)
+    ((command, planes),) = ran
+    assert str(seed) in command and planes == "0"
+    monkeypatch.setenv("MRLANG_PLANES", "0")  # as the process it starts
+    assert not random_on_card.lacking(seed)
 
 
 def test_an_image_of_zeros_is_seen(monkeypatch):

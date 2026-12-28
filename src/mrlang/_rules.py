@@ -11,7 +11,17 @@ from __future__ import annotations
 import ctypes
 from dataclasses import dataclass
 
-from ._linop import FFT, Joint, LinearOperator, Mix, Multiply, Pad, RealPart, _Adjoint
+from ._linop import (
+    FFT,
+    Joint,
+    LinearOperator,
+    Mix,
+    Multiply,
+    Pad,
+    Ramp,
+    RealPart,
+    _Adjoint,
+)
 from ._runtime import rules_library
 
 #: ``Part`` of rules.h.
@@ -44,26 +54,38 @@ def _plain(f: LinearOperator) -> tuple[LinearOperator, bool]:
 
 
 def describe(factors) -> list[int]:
-    """The factors, in the order of application, as rules.cpp reads them."""
+    """The canonical source factors in application order, as rules.cpp reads
+    them. Match EmitLines.cpp's described() on the MLIR factor kinds, not its
+    subsequent checks of ranks, operand layouts or supported kernel variants.
+    Centered FFTs are described without lowering to separate odd-size phases."""
+    from ._coils import Made
+    from ._gridded import Grid
+
     out = [len(factors)]
     for f in factors:
         f, adjoint = _plain(f)
         kind, flags, axes = 0, 0, ()
         if isinstance(f, Pad):
-            kind, flags = 3, 1 if f.corner else 0
+            # Pad._emit gives corner precedence when both were requested.
+            kind, flags = 3, 1 if f.corner else 16 if f.wraps else 0
         elif isinstance(f, FFT):
             kind, axes = 2, tuple(f.axes)
-            flags = (2 if f.centered else 0) | (
-                4 if getattr(f, "inverse", False) else 0
-            )
+            flags = 2 if f.centered else 0
+            # FFT(inverse=True) emits an adjoint of the ordinary FFT.
+            if f._forward is not None:
+                adjoint = not adjoint
         elif isinstance(f, Mix):
             kind, flags = 4, 8 if f.packed else 0
-        elif isinstance(f, Multiply) and not f.pairs:
+        elif isinstance(f, Multiply | Made):
             kind = 1
         elif isinstance(f, RealPart):
             kind = 5
         elif isinstance(f, Joint):
             kind = 6
+        elif isinstance(f, Ramp):
+            kind, axes = 7, (f.axis,)
+        elif isinstance(f, Grid):
+            kind = 8
         if len(axes) > 4:
             kind, axes = 0, ()
         out += [kind, int(adjoint), flags, len(axes), *axes, *([0] * (4 - len(axes)))]
@@ -71,10 +93,14 @@ def describe(factors) -> list[int]:
 
 
 def passes(op: LinearOperator) -> Passes | None:
-    """The passes of line transforms ``op`` becomes, or None where the
-    rules do not take it (or the library is not built)."""
+    """Structural line rules for ``op``, not a kernel availability test.
+
+    None where the rules refuse, the descriptor cannot represent the emitted
+    factors one to one, or the library is not built. In particular an odd
+    centered FFT lowers to three factors, rather than one source factor.
+    """
     lib = rules_library()
-    if lib is None:
+    if lib is None or not op._even():
         return None
     factors = list(reversed(op._factors()))  # the order of application
     if not factors:
