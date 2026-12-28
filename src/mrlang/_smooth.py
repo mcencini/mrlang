@@ -16,8 +16,9 @@ from collections.abc import Callable
 import torch
 from torch.autograd import forward_ad as fwAD
 
-from . import _loops, _native, _stream, _tape
+from . import _loops, _native, _stream
 from ._autograd import Once, apart, images_only, learning, plain, recorded
+from ._carried import WITHIN
 from ._real import Pairs, Smooth, is_real
 from ._runtime import solver_library
 
@@ -257,7 +258,7 @@ def _inverses(bend, c: float, w, iters: int, spatial: int, tol: float = 1e-5):
     image ``k`` being ``bend(k)``: one after another, in the memory for one.  What is
     left of all together is within ``tol``, so a faint image takes fewer steps.  The
     result is on the host where a card has no room for it."""
-    tol, w = max(tol, _tape._WITHIN.get()), w.resolve_conj()
+    tol, w = max(tol, WITHIN.get()), w.resolve_conj()
     flat = w.reshape(-1, *w.shape[-spatial:])
     if len(flat) == 1:
         return _inverse(bend(0), c, w, iters, tol)
@@ -281,7 +282,7 @@ def _inverse(bend, normal, w, iters: int, tol: float = 1e-5):
     gradient that is a sum of ever smaller terms, no more digits are taken than are
     asked for.  The result, which a step only adds to, waits on the host where a card
     has no room for it."""
-    tol, system = max(tol, _tape._WITHIN.get()), _Bowl(bend, normal)
+    tol, system = max(tol, WITHIN.get()), _Bowl(bend, normal)
     with torch.no_grad(), images_only():
         if is_real(w) and solver_library(w.device.type, w.dtype == torch.float64):
             pairs = Pairs(w)
