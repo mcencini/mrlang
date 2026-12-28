@@ -48,6 +48,7 @@ jobs:
           path: build/host-nufft/
           retention-days: 7
           if-no-files-found: error
+          overwrite: true  # the same exact tree on a full workflow rerun
 
   # One after the other the files take three hours.  A pull request into another one's
   # branch runs those that its change touches: that branch's own runs them all.
