@@ -95,4 +95,13 @@ gradient) in shared memory, and keeps angles and sums in registers. Up to 32 inp
 made once a voxel; more are made again for each block of features. No kernel has a stack
 frame. BlochSim's split of a small launch among more blocks is left out.
 
-No card has run it yet.
+A40, the same volumes and memory as above:
+
+| | maps | gradient | dictionary | PyTorch |
+|---|---|---|---|---|
+| K 5 real, 1000 features | 0.086 s, 256 MiB | 0.20 s, 640 MiB | 0.26 s, 321 MiB | 1.06 s |
+| K 5 complex, 1000 | 0.100 s, 256 MiB | 0.22 s, 640 MiB | 1.57 s, 322 MiB | 1.05 s |
+| K 10 complex, 1000 | 0.133 s, 256 MiB | 0.26 s, 1280 MiB | 2.89 s, 324 MiB | 1.07 s |
+| K 5 real, 300 | 0.028 s, 256 MiB | 0.07 s, 640 MiB | 0.26 s, 321 MiB | 0.37 s |
+
+The errors of T1 and T2 are those of the processor.
