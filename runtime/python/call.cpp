@@ -19,6 +19,7 @@
 #include "list.h"
 #include "planner.h"
 #include "../common/indexed_lines.h"
+#include "../common/turn.h"
 
 #ifdef _WIN32
 #define MRLANG_EXPORT extern "C" __declspec(dllexport)
@@ -534,6 +535,9 @@ PyMethodDef functions[] = {
                                                 "slots): bytes"),
     answers<mrlang::pieces::cuts>("cuts", "cuts(between, kernels): where a product is cut into "
                                           "pieces that have a kernel"),
+    answers<mrlang::turn::turned>("turned", "turned(words, order, ishape, oshape): the records of a product "
+                                            "(turn.h) on images with their last axes in this "
+                                            "order, or none"),
     answers<mrlang::cost::accepted>("accepted", "accepted(held, reference, budget)"),
     answers<mrlang::cost::columned>("columned", "columned(coils, image, card): whether a few places of the "
                                                 "readout go through all coils"),

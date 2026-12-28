@@ -363,6 +363,11 @@ def _entries(lib):
     return lib
 
 
+def _ordered(shape, order) -> tuple[int, ...]:
+    lead = len(shape) - len(order)
+    return (*shape[:lead], *(shape[lead + o] for o in order))
+
+
 class _Passes:
     """The passes in the library, let go with the last handle on their operator."""
 
@@ -379,8 +384,16 @@ class Composed(LinearOperator):
     _adds = True  # or adds to what is there
     _label = "passes put together for it"
 
-    def __init__(self, op: LinearOperator, passes, lib, held: list) -> None:
+    def __init__(
+        self, op: LinearOperator, passes, lib, held: list, device, order=()
+    ) -> None:
         self.op, self.ishape, self.oshape = bare(op), op.ishape, op.oshape
+        self.device = device
+        self.order = order  # of the last axes of what it reads and writes
+        if order:
+            self.ishape, self.oshape = (
+                _ordered(s, order) for s in (op.ishape, op.oshape)
+            )
         self._passes, self._lib, self._held = _Passes(lib, passes[0]), lib, held
         self.parts, self.passes, self.work, self.launches, self.moved = passes[1:]
 
@@ -388,7 +401,12 @@ class Composed(LinearOperator):
         return [self]
 
     def _reversed(self) -> LinearOperator:
-        return self.op._reversed()
+        if not self.order:
+            return self.op._reversed()
+        found = composed(self.op._reversed(), self.device, self.order)
+        if isinstance(found, str):
+            raise missing(self.op.H, found)
+        return found
 
     def _name(self) -> str:
         return self.op._name()
@@ -551,8 +569,11 @@ def missing(f: LinearOperator, why: str) -> Exception:
     return MissingKernel(f"no passes for {f!r}: {why}")
 
 
-def composed(op: LinearOperator, device: torch.device) -> Composed | str:
-    """``op`` as passes on ``device``, or why there are none."""
+def composed(
+    op: LinearOperator, device: torch.device, order: tuple[int, ...] = ()
+) -> Composed | str:
+    """``op`` as passes on ``device``, or why there are none.  With an ``order``: of its
+    last axes, in which the images it is then given lie (turn.h)."""
     lib = _library(device)
     if lib is None:
         return "no library of passes"
@@ -564,6 +585,11 @@ def composed(op: LinearOperator, device: torch.device) -> Composed | str:
             return f"{f._name()} is no factor of passes"
         for record in found:
             words += record
+    if order:
+        ends = tuple(op.ishape), tuple(op.oshape)
+        words = extension().turned(tuple(words), tuple(order), *ends)
+        if not words:
+            return "axes that keep their order"
     given = (ctypes.c_int64 * len(words))(*words)
     found, why = (ctypes.c_int64 * 5)(), ctypes.c_char_p()
     count = ctypes.c_int64(len(words) // WORDS)
@@ -573,4 +599,4 @@ def composed(op: LinearOperator, device: torch.device) -> Composed | str:
     if math.prod(op.ishape) == 0 or math.prod(op.oshape) == 0:
         lib.mrlang_lines_any_drop(made)
         return "an empty array"
-    return Composed(op, (made, *found), lib, held)
+    return Composed(op, (made, *found), lib, held, device, order)

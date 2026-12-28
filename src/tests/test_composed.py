@@ -497,6 +497,73 @@ def test_random_products_are_their_factors_written_out(some, library, monkeypatc
     assert len(refused) < 0.3 * most / 4 + 3, refused
 
 
+def _turned(seed, lib, monkeypatch, longest):
+    """None, or why the passes on images with their axes in another order are not made,
+    where there are some for the order they were written in."""
+    factors, r = drawn(seed, longest), random.Random(seed)
+    monkeypatch.setattr(_composed, "_library", lambda device: _composed._entries(lib))
+    op = _Compose(list(reversed(factors)), simple=True)
+    shapes = [s for f in factors for s in (f.ishape, f.oshape)]
+    axes = r.randint(2, 3) if min(map(len, shapes)) > 2 else min(map(len, shapes))
+    order = tuple(r.sample(range(axes), axes))
+    if axes < 2 or isinstance(_composed.composed(op, torch.device("cpu")), str):
+        return "nothing to turn"
+    made = _composed.composed(op, torch.device("cpu"), order)
+    if isinstance(made, str):
+        return made
+
+    def there(x):
+        lead = x.dim() - axes
+        return x.permute(*range(lead), *(lead + o for o in order)).contiguous()
+
+    g = torch.Generator().manual_seed(seed)
+    x = torch.randn(op.ishape, dtype=torch.complex64, generator=g)
+    y = torch.randn(op.oshape, dtype=torch.complex64, generator=g)
+    for ways, v in ((factors, x), ([f.H for f in reversed(factors)], y)):
+        want, single = v.to(torch.complex128), v
+        for f in ways:
+            want = applied(f, want)
+            single = applied(f, single).to(torch.complex64)
+        try:
+            turned = made if v is x else made._reversed()
+        except _apply.MissingKernel:  # the passes of an adjoint are others
+            break
+        got = turned._apply_native(there(v))
+        least = max(
+            1e6 * float((single - want).abs().max()), 0.1 * float(v.abs().max())
+        )
+        most = max(float(want.abs().max()), least)
+        assert got.shape == there(want).shape
+        assert (got - there(want)).abs().max() / most < 2e-5, (seed, order, op)
+    return None
+
+
+#: What the order of the axes is part of, and what only the passes refuse.
+KEPT_ORDER = {"axes that keep their order", "nothing to turn", *REFUSED}
+
+
+@pytest.mark.parametrize("some", range(4))
+def test_random_products_on_turned_images(some, library, monkeypatch):
+    """The same weights, read where they lie, by images whose axes are in any order."""
+    lib, most, longest = library
+    seeds = range(10_000 + some, 10_000 + most, 4)
+    found = [_turned(seed, lib, monkeypatch, longest) for seed in seeds]
+    assert set(found) <= {None, *KEPT_ORDER}, found
+    assert found.count(None) > 0.3 * len(found), found
+
+
+@pytest.mark.parametrize(
+    "seed",
+    [
+        10_213,  # all entries become real, along an axis that is another then
+        100_507,  # samples whose record has an axis more than their operator
+        300_617,
+    ],
+)
+def test_products_that_were_turned_wrong(seed, library, monkeypatch):
+    assert _turned(seed, library[0], monkeypatch, 24) in {None, *KEPT_ORDER}
+
+
 def test_a_pass_more_over_all_coils_is_a_cut_too(monkeypatch):
     """The transforms of all coils hold no more than the data here, and still they are
     written and read once more between two kernels.  Weights alone are no such pass."""
