@@ -1281,7 +1281,7 @@ def parts_of(places, pool: Pool, turn: Callable | None = None) -> Parts:
     return c
 
 
-EACH_LIST, EACH_PARTS, EACH_LARGEST = range(1, 4)
+EACH_LIST, EACH_PARTS, EACH_LARGEST, EACH_PRODUCT = range(1, 5)
 
 
 class Each(ctypes.Structure):

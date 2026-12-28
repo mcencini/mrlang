@@ -629,6 +629,11 @@ def _run(
     op = _lattice.stand_in(op, x.device, dtype)
     if dtype == torch.complex64 and (few := _items.apart(op, x.device)) is not None:
         return _one_by_one(few, x, out, add, op.oshape)
+    if dtype == torch.complex64 and kind == "cpu":
+        from . import _places  # made on top of this
+
+        if (y := _places.alone(op, x, out, add)) is not None:
+            return y
     if _parts(op, x.device, dtype) is None:  # else each in slabs of its own
         onto, into = (out, None) if add else (None, out)
         streamed = _stream.run(op, x, _run, into, onto)
