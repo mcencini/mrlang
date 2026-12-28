@@ -242,3 +242,26 @@ def test_a_fit_a_few_places_at_a_time(device, monkeypatch):
     made.clear()
     mr.lbfgs(mr.Misfit(A, y, prior=Wells(0.05, size=1.0)), x0, iters=3)
     assert not any(made)
+
+
+def test_a_fit_of_a_series_a_few_images_at_a_time(monkeypatch):
+    """Every image has a pattern of its own, and with it steps and a history."""
+    made, plan = [], _places.plan
+
+    def seen(*args, **how):
+        made.append(plan(*args, **how))
+        return made[-1]
+
+    monkeypatch.setattr(_places, "plan", seen)
+    g = torch.Generator().manual_seed(2)
+    mask = (torch.rand(7, 20, 16, generator=g) < 0.6).float()
+    A = mr.Sense(random(4, 20, 16, seed=1) / 2, mask=mask, image_shape=(7, 20, 16))
+    loss = mr.Misfit(A, A(random(7, 20, 16, seed=3)), lam=0.1)
+    x0 = random(7, 20, 16, seed=4)
+    before = x0.clone()
+    monkeypatch.setenv("MRLANG_PLACES", "0")
+    want = mr.lbfgs(loss, x0, iters=60, gtol=1e-6, ftol=0.0)
+    monkeypatch.setenv("MRLANG_PLACES", "3")
+    got = mr.lbfgs(loss, x0, iters=60, gtol=1e-6, ftol=0.0)
+    assert made[0] is None and made[1].size == 3
+    assert rel(got, want) < 1e-4 and torch.equal(x0, before)

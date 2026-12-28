@@ -3,7 +3,7 @@
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _apply, _places, priors
+from mrlang import _apply, _items, _places, priors
 from mrlang._call import extension
 
 SHAPE = (10, 12, 14)
@@ -127,6 +127,36 @@ def test_a_solve_with_a_prior_of_ones_own(kind, monkeypatch):
     want = whole(lambda _: solve(), b, monkeypatch)
     monkeypatch.setenv("MRLANG_PLACES", "4")
     assert (solve() - want).norm() < 1e-5 * want.norm()
+
+
+def test_the_images_of_a_series_inside_a_solve(monkeypatch):
+    real = extension()
+
+    class Ours:
+        def __getattr__(self, name):
+            return (lambda *_: True) if name == "series_apart" else getattr(real, name)
+
+    maps, mask = cplx(3, *SHAPE), (rand(5, 1, *SHAPE[1:]) > 0.4).float()
+    A = mr.Sense(maps, mask=mask, image_shape=(5, *SHAPE))
+    b = A.H(A(cplx(5, *SHAPE)))
+    own = priors.ImplicitPrior(lambda v, *_: v * 0.9)
+
+    def solve():
+        return mr.fista(A.N, b, own, iters=5, step=0.1)
+
+    want = whole(lambda _: solve(), b, monkeypatch)
+    monkeypatch.setenv("MRLANG_PLACES", "4")
+    monkeypatch.setattr(_items, "extension", Ours)
+    asked, kept = [], _places.alone_in_solves
+
+    def seen(*args):
+        asked.append(kept(*args))
+        return asked[-1]
+
+    monkeypatch.setattr(_places, "alone_in_solves", seen)
+    A = mr.Sense(maps, mask=mask, image_shape=(5, *SHAPE))
+    assert (solve() - want).norm() < 1e-5 * want.norm()
+    assert sum(asked) == 5
 
 
 def test_how_many_places():
