@@ -16,9 +16,16 @@ MRLANG_KINDS(mixed, mrlang_lines::Across)
 MRLANG_KINDS(any_strided, mrlang_lines::AnyLine<0>)
 MRLANG_KINDS(any_strided, mrlang_lines::AnyLine<1>)
 MRLANG_KINDS(any_row, mrlang_lines::AnyLine<2>)
-MRLANG_KINDS(any_inner, mrlang_lines::Across)
+MRLANG_KINDS(any_inner, mrlang_lines::Crossing)
 MRLANG_KINDS(any_inner, mrlang_lines::Weighing)
-MRLANG_KINDS(any_mixed, mrlang_lines::Across)
+MRLANG_KINDS(any_mixed, mrlang_lines::Mixed<0>)
+MRLANG_KINDS(any_mixed, mrlang_lines::Mixed<2>)
+MRLANG_KINDS(any_mixed, mrlang_lines::Mixed<3>)
+MRLANG_KINDS(any_mixed, mrlang_lines::Mixed<4>)
+MRLANG_KINDS(any_mixed, mrlang_lines::Mixed<5>)
+MRLANG_KINDS(any_mixed, mrlang_lines::Mixed<6>)
+MRLANG_KINDS(any_mixed, mrlang_lines::Mixed<7>)
+MRLANG_KINDS(any_mixed, mrlang_lines::Mixed<8>)
 #endif
 
 /* parts: 4 */
@@ -190,7 +197,7 @@ static void row_times(const Table& m, unsigned i, unsigned count, size_t k, cons
 {
 	memset((void*)to, 0, sizeof(cplx) * n);
 
-	for (unsigned j = 0; j < count; j++) {
+	for (unsigned j = 0; (Table::NOWHERE != k) && (j < count); j++) {
 
 		unsigned kind = m.kind;
 		ptrdiff_t at = (ptrdiff_t)i * m.row + (ptrdiff_t)j * m.column;
@@ -203,8 +210,20 @@ static void row_times(const Table& m, unsigned i, unsigned count, size_t k, cons
 			kind = (i > j) ? compose::conjugate(kind) : kind;
 		}
 
-		times<true>(v + j * S, m.p + at + (ptrdiff_t)k * (ptrdiff_t)compose::bytes_of(kind), m.s2, kind, to, n);
+		times<true>(v + j * S, m.p + at + (ptrdiff_t)k * (ptrdiff_t)compose::bytes_of(kind), m.along(), kind, to, n);
 	}
+}
+
+/* How many of `n` neighbours, whose first has the matrix `k`, have theirs one after the other,
+ * or none. */
+static size_t together(const Table& m, size_t k, unsigned a, unsigned b, unsigned c, size_t n)
+{
+	size_t some = (nullptr == m.kept) ? n : 1;
+
+	while ((some < n) && (m.at(a, b, (unsigned)(c + some)) == ((Table::NOWHERE == k) ? k : k + some)))
+		some++;
+
+	return some;
 }
 
 /* Up to MRLANG_LINES_RUN neighbours: the images `S` apart in `v`, which is written over, and
@@ -231,15 +250,22 @@ void Across::run(cplx* v, size_t S, cplx* to, size_t D, unsigned a, unsigned b, 
 	std::vector<cplx> more((many > MRLANG_ANY_MOST) ? (size_t)many * MRLANG_LINES_RUN : 0);
 	cplx* const made = more.empty() ? some : more.data();
 	cplx s[MRLANG_LINES_RUN];
-	const size_t k = there.at(a, b, c);
 
 	if (1 == matrices) {
 
-		for (unsigned i = 0; i < rows; i++)
-			row_times(there, i, count, k, v, S, made + i * MRLANG_LINES_RUN, n);
+		for (size_t from = 0, some; from < n; from += some) {
+
+			const size_t k = there.at(a, b, (unsigned)(c + from));
+
+			some = together(there, k, a, b, (unsigned)(c + from), n - from);
+
+			for (unsigned i = 0; i < rows; i++)
+				row_times(there, i, count, k, v + from, S, made + i * MRLANG_LINES_RUN + from, some);
+		}
 
 	} else {
 
+		const size_t k = there.at(a, b, c);
 		const size_t l = back.at(a, b, c);
 		const size_t size = (size_t)compose::bytes_of(back.kind);
 
@@ -435,9 +461,40 @@ static bool list(const std::vector<compose::Weight>& w, List* l)
 	return true;
 }
 
+#ifndef MRLANG_LINES_LIBRARY
+/* All weights of a pass without a matrix, the first list full before the next begins. */
+static Weighing weighing(const Across& op)
+{
+	Weighing to = { {}, {}, {}, op.d1, op.scale, 0 };
+	List* const lists[] = { &to.before, &to.middle, &to.behind };
+	unsigned many = 0;
+
+	for (const List* from : { &op.before, &op.middle, &op.behind }) {
+
+		const Listed* const all[] = { &from->f0, &from->f1, &from->f2, &from->f3 };
+
+		for (unsigned k = 0; k < from->n; k++) {
+
+			if (compose::AS_IT_IS == all[k]->kind)
+				continue;
+
+			List& l = *lists[many / MRLANG_LISTED];
+			Listed* const places[] = { &l.f0, &l.f1, &l.f2, &l.f3 };
+
+			*places[many % MRLANG_LISTED] = *all[k];
+			l.n = many % MRLANG_LISTED + 1;
+			many++;
+		}
+	}
+
+	return to;
+}
+#endif
+
 static Table table(const compose::Matrix& m)
 {
-	return Table{ m.data, (ptrdiff_t)m.row, (ptrdiff_t)m.column, (unsigned)m.s[0], (unsigned)m.s[1], (unsigned)m.s[2], m.number, m.packed ? 1u : 0u };
+	return Table{ m.data, (ptrdiff_t)m.row, (ptrdiff_t)m.column, (unsigned)m.s[0], (unsigned)m.s[1], (unsigned)m.s[2], m.number, m.packed ? 1u : 0u,
+		m.kept, (unsigned)m.line, (unsigned)m.begin };
 }
 
 struct Any {
@@ -659,14 +716,32 @@ struct Any {
 
 				return by_length(l, [&](auto l) { return launch_any_inner(side[0].p, step, rows, (size_t)p.in[2], l, outer, ops, s); });
 			};
-			const auto light = [](const Across& a) { return Weighing{ a.before, a.middle, a.behind, a.d1, a.d2, a.scale, 0 }; };
+
+			if ((1 == p.count) && (0 == op.matrices))
+				return inner(many(weighing(op), weighing(then), beside));
 
 			if (1 == p.count)
-				return (0 == op.matrices) ? inner(many(light(op), light(then), beside)) : inner(many(op, then, beside));
+				return inner(many(Crossing{ op }, Crossing{ then }, beside));
 
-			const auto ops = many(op, then, beside);
+			const auto mixed = [&](auto known) {
 
-			return by_length(l, [&](auto l) { return launch_any_mixed(side[0].p, step, rows, (size_t)p.in[2], op.count, side[0].image, l, outer, ops, s); });
+				using Op = Mixed<decltype(known)::value>;
+
+				const auto ops = many(Op{ op }, Op{ then }, beside);
+
+				return by_length(l, [&](auto l) { return launch_any_mixed(side[0].p, step, rows, (size_t)p.in[2], op.count, side[0].image, l, outer, ops, s); });
+			};
+
+			switch (Mixed<0>::storable(op) ? op.count : 0) {
+			case 2: return mixed(std::integral_constant<unsigned, 2>{});
+			case 3: return mixed(std::integral_constant<unsigned, 3>{});
+			case 4: return mixed(std::integral_constant<unsigned, 4>{});
+			case 5: return mixed(std::integral_constant<unsigned, 5>{});
+			case 6: return mixed(std::integral_constant<unsigned, 6>{});
+			case 7: return mixed(std::integral_constant<unsigned, 7>{});
+			case 8: return mixed(std::integral_constant<unsigned, 8>{});
+			default: return mixed(std::integral_constant<unsigned, 0>{});
+			}
 #endif
 		}
 
