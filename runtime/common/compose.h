@@ -486,6 +486,34 @@ struct Maker {
     return one->adjoint ? grid_of(one->out, one->out_rank) : grid_of(one->in, one->in_rank);
   }
 
+  /// An order with the axes of one entry left where they are, if there is one at both ends:
+  /// they are all alike, and one that seems to cross the grid does nothing.
+  static void ones(Factor *g) {
+    bool used[8] = {};
+    for (int pass = 0; pass < 2; ++pass)
+      for (int64_t d = 0; d < g->out_rank; ++d) {
+        if (g->out[d] != 1 || (g->in[d] == 1) != (pass == 0))
+          continue;
+        int64_t a = pass == 0 ? d : 0;
+        while (used[a] || g->in[a] != 1)
+          ++a;
+        used[a] = true;
+        g->axes[d] = a;
+      }
+  }
+
+  /// Whether an order moves none but axes of one entry, so that all stays where it is.
+  static bool still(const Factor &g) {
+    int64_t before = -1;
+    for (int64_t d = 0; d < g.out_rank; ++d)
+      if (g.out[d] != 1) {
+        if (g.axes[d] < before)
+          return false;
+        before = g.axes[d];
+      }
+    return true;
+  }
+
   /// One product, up to where it ends; `f` goes on behind it.
   bool chain(const Factor *&f, const Factor *last, const Triple &from, Chain *all) {
     std::vector<Token> &tokens = all->tokens;
@@ -497,6 +525,8 @@ struct Maker {
     for (; f != last && f->kind != Factor::END; ++f) {
       Factor g = *f;
       const bool adjoint = g.adjoint != 0;
+      if (g.kind == Factor::ORDER && still(g))
+        g.kind = Factor::VIEW;
       if (g.kind == Factor::VIEW) { // nothing moves, and the axes stay those of the grid
         const int64_t size = product(grid.back().data(), 3), all = product(g.in, g.in_rank);
         if (size == 0 || all % size != 0)
@@ -637,6 +667,7 @@ struct Maker {
         t.kind = Token::MOVE;
         if (adjoint)
           return no("an order that is turned over");
+        ones(&g);
         for (int d = 0; d < dims; ++d)
           if (g.axes[g.in_rank - dims + d] != g.in_rank - dims + d)
             return no("the spatial axes are taken apart");

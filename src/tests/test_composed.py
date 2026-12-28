@@ -497,6 +497,21 @@ def test_matrices_across_many_images(what, rank, frames, library, monkeypatch):
     assert _checked(rank, library[0], monkeypatch, factors=factors) == refused
 
 
+@pytest.mark.parametrize(
+    "shape, order",
+    [((1, 5, 1, 6, 8), (1, 2, 0, 3, 4)), ((4, 1, 1, 6, 8), (1, 2, 0, 3, 4))]
+    + [((3, 5, 1, 6, 8), (1, 2, 0, 3, 4)), ((3, 1, 5, 6, 8), (2, 1, 0, 3, 4))],
+)
+def test_axes_of_one_entry_may_cross_the_grid(shape, order, library, monkeypatch):
+    """They are all alike, wherever an order puts them."""
+    move = Permute(shape, order)
+    lead = (math.prod(shape[:3]), 1, 6, 8)
+    factors = [move, Reshape(lead, move.oshape), FFT(lead, (2, 3))]
+    assert _checked(1, library[0], monkeypatch, factors=factors) is None
+    factors = [FFT(lead, (2, 3)), Reshape(shape, lead), move]
+    assert _checked(2, library[0], monkeypatch, factors=factors) is None
+
+
 @pytest.mark.parametrize("way", ["A", "A.H", "A.H A", "A.H A, 3 images"])
 def test_coils_go_through_a_launch_together(way, library, monkeypatch):
     """A card is given each pass of all coils at once, also where they add up."""
