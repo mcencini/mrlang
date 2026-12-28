@@ -163,7 +163,13 @@ def lines(
         *(part for u in units for part in _parts(folder / u.name, parts)),
     ]
     how = "-std=c++20 -O2 -fPIC -pthread -w".split()
-    how += [f"-I{HERE}", f"-I{folder}", "-include", str(HERE / "cuda_lines.h")]
+    how += [
+        f"-I{HERE}",
+        f"-I{folder}",
+        f"-I{RUNTIME / 'cuda' / 'lines'}",
+        "-include",
+        str(HERE / "cuda_lines.h"),
+    ]
     how += [f"-D{name}" for name in define]
     compiler, objects = COMPILER, []
     if not counted:
