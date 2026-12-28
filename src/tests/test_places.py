@@ -726,13 +726,15 @@ def test_a_card_fills_itself_with_places_of_a_sum():
     assert extension().places((said,), (), (), solve, -1, -1) == (0, 48)
 
 
-@pytest.mark.parametrize("asked, size", [(-1, 0), (0, 0), (1, 48), (6, 6)])
-def test_a_card_keeps_a_regular_pattern_whole_unless_asked(asked, size):
+@pytest.mark.parametrize(
+    "asked, size, of_a_fit", [(-1, 0, 0), (0, 0, 0), (1, 48, 28), (6, 6, 6)]
+)
+def test_a_card_keeps_a_regular_pattern_whole_unless_asked(asked, size, of_a_fit):
     """Its short transforms are of whole volumes; and few products are not worth it."""
     said = (2, 0, 1), (192, 192, 192), 32, 1, 0, 0, False, False, True
     solve = True, 1, 10, 4.0, 30 << 30
     assert extension().places((said,), (), (), solve, asked, -1)[1] == size
-    assert extension().fits(said, solve, asked, -1) == size
+    assert extension().fits(said, solve, asked, -1) == of_a_fit
     few = True, 1, 3, 4.0, 30 << 30
     assert extension().places((said,), (), (), few, asked, -1)[1] == 0
 
