@@ -111,16 +111,6 @@ def made_inside(coils: int, image) -> bool:
     return extension().made_inside(coils, tuple(image))
 
 
-def lent_on_card(applications: int) -> bool:
-    """Whether a solve on a card turns the coil maps where they lie, and back."""
-    return extension().lent_on_card(applications)
-
-
-def copied_on_card(applications: int, copy: int, points: int, spare: int) -> bool:
-    """Whether a solve on a card copies the coil maps once, into its own order."""
-    return extension().copied_on_card(applications, copy, points, spare)
-
-
 def line(n: int, library: str = "torch") -> float:
     """What a point of a transform of length ``n`` costs on the CPU, in ns."""
     return extension().line(n, library)

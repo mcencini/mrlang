@@ -836,8 +836,9 @@ def _differentiated(prior, shape):
     return prior, not (_library_prior(prior) and prior._self_adjoint(shape))
 
 
-#: Steps between two restarts of the momentum in a solve whose steps are drawn.
-RESTART = 5
+#: Where the steps of a solve are drawn, its momentum starts again when the image moves
+#: by less in so many of them than in as many before.
+RESTART = 10
 #: A linear solve has not converged where of its right-hand side more is left than this,
 #: with 1 at the start.  Where the steps are drawn the last one's shift stays in what is
 #: left: up to 4.4 in 487 solves with right gradients.
@@ -994,8 +995,8 @@ def _pogm(normal, b, prox, x, steps, stop, check, monitor):
 
 
 def _fista(normal, b, prox, x, steps, stop, check, pqr, monitor, restart=0):
-    """``restart``: the momentum starts again where the image moves by less than in the
-    step before, after so many steps at the least; 0: never."""
+    """``restart``: the momentum starts again where the image moves by less in so many
+    steps than in as many before them; 0: never."""
     if pqr == "optimized":
         return _pogm(normal, b, prox, x, steps, stop, check, monitor)
     p, q, r = pqr
@@ -1007,7 +1008,7 @@ def _fista(normal, b, prox, x, steps, stop, check, pqr, monitor, restart=0):
     # This is the same sequence, cut before the gradient: the first prox has
     # acted on the start, and the first momentum has the weight zero.
     z = x.clone()
-    t, speed, since = longer(1.0), 0.0, 0
+    t, moved = longer(1.0), []
     for i, (step, _) in enumerate(steps):
         residual = normal(z)
         residual.sub_(b)
@@ -1023,10 +1024,10 @@ def _fista(normal, b, prox, x, steps, stop, check, pqr, monitor, restart=0):
         if close:
             return new
         if restart:
-            moved, since = float(torch.linalg.vector_norm(new - x)), since + 1
-            if since > restart and moved < speed:
-                t, since = 1.0, 0
-            speed = moved
+            moved.append(float(torch.linalg.vector_norm(new - x)))
+            before, now = moved[-2 * restart : -restart], moved[-restart:]
+            if len(before) == restart and sum(now) < sum(before):
+                t, moved = 1.0, []
         t_next = longer(t)
         momentum = (t - 1.0) / t_next
         # z <- new + momentum (new - x);  x <- new, with two vectors in play.

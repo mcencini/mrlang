@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <numeric>
 #include <vector>
 
 namespace mrlang::list {
@@ -78,11 +79,21 @@ public:
 /// Scalars: the step, the threshold, that for the start, 1 + m and -m.
 class Fista : public Steps {
   double p, q, r; // t <- (p + sqrt(q + r t^2)) / 2
-  // The momentum starts again where the image moves by less than in the step before,
-  // after so many steps at the least; 0: never.  W. Su, S. Boyd, E. J. Candes, J. Mach.
-  // Learn. Res. 17 (2016), section 5 ("speed restart").
-  int64_t restart, since = 0;
-  double t = 1, speed = 0;
+  // The momentum starts again where the image moves by less in so many steps than in as
+  // many before them, all since the last time; 0: never.  W. Su, S. Boyd, E. J. Candes,
+  // J. Mach. Learn. Res. 17 (2016), section 5 ("speed restart"), who compare two single
+  // steps: where the steps are drawn, chance alone makes every second one shorter.
+  int64_t restart;
+  double t = 1;
+  std::vector<double> moved; // by every step since the last time
+
+  bool slower() const {
+    if (int64_t(moved.size()) < 2 * restart)
+      return false;
+    const auto middle = moved.end() - restart;
+    return std::accumulate(middle, moved.end(), 0.0) <
+           std::accumulate(middle - restart, middle, 0.0);
+  }
 
   double longer(double t) const { return (p + std::sqrt(q + r * t * t)) / 2; }
 
@@ -92,8 +103,7 @@ public:
 
   int64_t begin(int64_t count, double step, double shrink) override {
     t = 1;
-    speed = 0;
-    since = 0;
+    moved.clear();
     return Steps::begin(count, step, shrink);
   }
   const std::vector<double> &row(int64_t i) override {
@@ -110,11 +120,11 @@ public:
   }
   bool over(int64_t turn, const std::vector<double> &found, double tol) override {
     if (restart > 0) {
-      if (++since > restart && found[2] < speed) {
+      moved.push_back(found[2]);
+      if (slower()) {
         t = 1;
-        since = 0;
+        moved.clear();
       }
-      speed = found[2];
     }
     return Steps::over(turn, found, tol);
   }
