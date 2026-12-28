@@ -318,9 +318,25 @@ ask of them. A fixed sample of 24 kernels runs with the tests,
   such a scan was another one. It now makes the maps of a few coils in full and goes the
   way of given maps.
 
-Not checked: line kernels with samples off the grid (`mri.grid`), signal models,
-what NVIDIA's compiler makes of a card's kernels, and that threads do not write to the
-same place where the result happens to be right.
+Kernels with samples off the grid (`mri.grid`) call the spreading and the reading off,
+which are written by hand.  Where the samples lie is not in the product, so the check
+gives them a random matrix for it, of a random part of the grid.  The transforms, the
+maps, the weights and the rows of a basis around it are held to 3e-5 that way, which the
+approximation of a non-uniform transform would hide.
+
+Signal models (`mri.epg`) have the same kind of check: `test_random_trains_are_the_textbook_ones`
+in `src/tests/test_models.py` plays random trains (pulses, waits, gradients that may take
+no time, samples, spoilers and inversions in any order) to random tissue and compares the
+signal and its derivatives by T1, T2, B1, off-resonance, inversion efficiency and diffusion
+with a textbook simulation in double precision; `compiler/test/test_epg.py` does so for
+the card's version of the kernel.  `MRLANG_TRAINS=first:last` takes others.  4,000 trains found
+one fault: the field was read off the samples, which holds only where order and time
+grow together, although some gradients took no time.
+
+Not checked: the spreading itself (`test_nufft_on_host.py` compares it with direct sums),
+models with exchanging pools, flow and shaped pulses on random trains (fixed ones are
+compared with BlochSim), what NVIDIA's compiler makes of a card's kernels, and that threads do not
+write to the same place where the result happens to be right.
 
 ## Reproducing proof checks
 

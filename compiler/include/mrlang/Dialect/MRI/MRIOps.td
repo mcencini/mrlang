@@ -146,9 +146,10 @@ def MRI_PadOp : MRI_Op<"pad", [Pure]> {
     and the zeros follow it: the zero-fill of a convolution taken on a longer
     grid, where no origin has to stay centred.
 
-    With `wraps` its index n/2 goes to index 0, and those before it to the end of
-    the axis: a transform of the grid is then centred about the image's middle
-    without being a centred one (the fine grid of `mri.grid`).
+    With `wraps`, along the last three axes, the image's, its index n/2 goes to index 0
+    and those before it to the end of the axis: a transform of the grid is then centred
+    about the image's middle without being a centred one (the fine grid of `mri.grid`).
+    The axes in front, coils and coefficients, keep their size and their order.
   }];
   let arguments = (ins Variadic<Index>:$sizes, UnitAttr:$corner, UnitAttr:$wraps);
   let results = (outs MRI_LinopType:$result);
