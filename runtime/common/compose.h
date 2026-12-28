@@ -140,7 +140,7 @@ struct Plan {
 
 /// What a pass may hold, asked of the kernels.
 struct Limits {
-  int64_t most = 16;   ///< images of a group
+  int64_t most = 16;   ///< images that a matrix holds at once: those it reads or those it makes
   int64_t weights = 4; ///< beside a transform or a matrix, on each side
   bool (*length)(int64_t length, int axis) = nullptr;
   bool (*mixes)(int64_t length, int64_t count) = nullptr; ///< a group in an innermost pass
@@ -839,7 +839,9 @@ struct Maker {
             tokens[other].from == t.to && tokens[other].to == t.from &&
             tokens[other].outer == t.outer && tokens[other].inner == t.inner)
           end = other + 1;
-        if (t.from > limits.most || (end == k + 1 && t.to > limits.most))
+        // One alone takes the images one after the other on its long side: the frames of a
+        // basis are as many as they like.  A pair holds what it reads and writes.
+        if ((end == k + 1 ? std::min(t.from, t.to) : t.from) > limits.most)
           return no("a matrix across too many images");
         cores.push_back({Pass::MATRIX, k, end});
       }

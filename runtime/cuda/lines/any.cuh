@@ -45,6 +45,10 @@ struct Listed {
 
 #define MRLANG_LISTED 4
 
+/* The most images a matrix holds in a pass of its own.  One in the innermost pass holds whole
+ * lines of them (`MRLANG_LINES_MOST`). */
+#define MRLANG_ANY_MOST 64
+
 struct List {
 
 	Listed f0, f1, f2, f3;
@@ -328,6 +332,164 @@ struct AnyEach {
 		}
 	}
 };
+
+#ifndef MRLANG_LINES_LIBRARY
+
+/* `AnyEach` for more images than a thread holds in its registers.  A block has the images of
+ * some neighbouring places in its shared memory, and its threads share the rows of the matrix.
+ * The long side of one matrix, the frames of a basis, is never held: it goes by a few images
+ * at a time. */
+#define MRLANG_WIDE_PLACES 32
+#define MRLANG_WIDE_IMAGES 32
+
+struct AnyWide {
+
+	AnyEach f;
+	size_t total;		/* places */
+
+	/* Images the pass writes, or adds up into one. */
+	unsigned made() const { return (1 == f.op.matrices) ? f.op.rows : f.op.count; }
+	bool takes() const
+	{
+		return (f.op.matrices > 0) &&
+			(((2 == f.op.matrices) ? f.op.count : (f.op.count < f.op.rows) ? f.op.count : f.op.rows) <= MRLANG_ANY_MOST);
+	}
+	/* Images that are held, sums of images, and those that go by. */
+	unsigned held() const { return ((2 == f.op.matrices) || (f.op.count <= MRLANG_ANY_MOST)) ? f.op.count : 0; }
+	unsigned sums() const
+	{
+		if ((2 == f.op.matrices) || (0 == held()))
+			return made();
+
+		return ((0 == f.out.image) && (made() > 1)) ? 1 : 0;
+	}
+	size_t shared() const { return sizeof(cplx) * MRLANG_WIDE_PLACES * (held() + sums() + MRLANG_WIDE_IMAGES); }
+};
+
+__global__ void wide_kernel(AnyWide w, unsigned held, unsigned sums)
+{
+	extern __shared__ __align__(16) unsigned char smem[];
+
+	const unsigned T = MRLANG_WIDE_PLACES, W = MRLANG_WIDE_IMAGES;
+	const Across& op = w.f.op;
+	const size_t g0 = (size_t)blockIdx.x * T;
+	const unsigned some = (w.total - g0 < T) ? (unsigned)(w.total - g0) : T;
+	const unsigned made = (1 == op.matrices) ? op.rows : op.count;
+	cplx* const all = reinterpret_cast<cplx*>(smem);
+	cplx* const sum = all + (size_t)held * T;
+	cplx* const few = sum + (size_t)sums * T;
+
+	/* `n` images of the block's places, each value by one thread. */
+	const auto each = [&](unsigned n, auto what) {
+
+		for (unsigned k = threadIdx.x; k < n * T; k += blockDim.x) {
+
+			const size_t g = g0 + k % T;
+
+			if (k % T < some)
+				what(k / T, k % T, (unsigned)(g / w.f.n2 / w.f.n1), (unsigned)(g / w.f.n2 % w.f.n1), (unsigned)(g % w.f.n2));
+		}
+	};
+	const auto load = [&](unsigned j, unsigned a, unsigned b, unsigned c) {
+
+		return op.before(w.f.in.p[w.f.in.at(a, b, c) + j * w.f.in.image], j, a, b, c);
+	};
+	const auto store = [&](unsigned i, cplx v, unsigned a, unsigned b, unsigned c) {
+
+		cplx* const to = w.f.out.p + w.f.out.at(a, b, c) + i * w.f.out.image;
+
+		*to = w.f.out.adds ? cadd(*to, v) : v;
+	};
+	const auto last = [&](cplx v, unsigned i, unsigned a, unsigned b, unsigned c) {
+
+		return cmul(op.behind(v, i, a, b, c), op.scale);
+	};
+	/* Row `i` times the images that are held. */
+	const auto row = [&](unsigned i, unsigned t, unsigned a, unsigned b, unsigned c) {
+
+		const size_t k = op.there.at(a, b, c);
+		cplx v = czero();
+
+		for (unsigned j = 0; j < held; j++)
+			v = cadd(v, op.there(all[j * T + t], i, j, k));
+
+		return v;
+	};
+
+	each(held, [&](unsigned j, unsigned t, unsigned a, unsigned b, unsigned c) { all[j * T + t] = load(j, a, b, c); });
+	each(sums, [&](unsigned j, unsigned t, unsigned, unsigned, unsigned) { sum[j * T + t] = czero(); });
+	__syncthreads();
+
+	if (0 == sums) {
+
+		each(made, [&](unsigned i, unsigned t, unsigned a, unsigned b, unsigned c) { store(i, last(row(i, t, a, b, c), i, a, b, c), a, b, c); });
+		return;
+	}
+
+	const unsigned length = (0 == held) ? op.count : op.rows;
+
+	for (unsigned begin = 0; begin < length; begin += W) {
+
+		const unsigned n = (length - begin < W) ? length - begin : W;
+
+		each(n, [&](unsigned i, unsigned t, unsigned a, unsigned b, unsigned c) {
+
+			const unsigned at = begin + i;
+
+			few[i * T + t] = (0 == held) ? load(at, a, b, c)
+					: (2 == op.matrices) ? op.middle(row(at, t, a, b, c), at, a, b, c) : last(row(at, t, a, b, c), at, a, b, c);
+		});
+		__syncthreads();
+
+		each(sums, [&](unsigned j, unsigned t, unsigned a, unsigned b, unsigned c) {
+
+			const Table& m = (0 == held) ? op.there : op.back;
+			const size_t k = m.at(a, b, c);
+			cplx v = sum[j * T + t];
+
+			for (unsigned i = 0; i < n; i++)
+				v = cadd(v, ((0 != held) && (1 == op.matrices)) ? few[i * T + t] : m(few[i * T + t], j, begin + i, k));
+
+			sum[j * T + t] = v;
+		});
+		__syncthreads();
+	}
+
+	if ((0 != held) && (1 == op.matrices)) {	/* added up already */
+
+		each(1, [&](unsigned, unsigned t, unsigned a, unsigned b, unsigned c) { store(0, sum[t], a, b, c); });
+		return;
+	}
+
+	if ((0 == w.f.out.image) && (made > 1)) {
+
+		each(1, [&](unsigned, unsigned t, unsigned a, unsigned b, unsigned c) {
+
+			cplx v = czero();
+
+			for (unsigned i = 0; i < made; i++)
+				v = cadd(v, last(sum[i * T + t], i, a, b, c));
+
+			store(0, v, a, b, c);
+		});
+		return;
+	}
+
+	each(made, [&](unsigned i, unsigned t, unsigned a, unsigned b, unsigned c) { store(i, last(sum[i * T + t], i, a, b, c), a, b, c); });
+}
+
+inline bool pass_wide(const AnyEach& op, size_t count, cudaStream_t stream)
+{
+	const AnyWide w = { op, count };
+
+	if (!w.takes())
+		return false;
+
+	wide_kernel<<<(unsigned)((count + MRLANG_WIDE_PLACES - 1) / MRLANG_WIDE_PLACES), threads_for(256), w.shared(), stream>>>(w, w.held(), w.sums());
+	return true;
+}
+
+#endif
 
 /* The places of three axes from their number, over the axes that a table is about or over
  * the others (extents of one there). */

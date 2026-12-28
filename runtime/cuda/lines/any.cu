@@ -217,10 +217,12 @@ void Across::run(cplx* v, size_t S, cplx* to, size_t D, unsigned a, unsigned b, 
 		return;
 	}
 
-	cplx made[MRLANG_LINES_MOST * MRLANG_LINES_RUN];
+	const unsigned many = (1 == matrices) ? rows : count;
+	cplx some[MRLANG_ANY_MOST * MRLANG_LINES_RUN];
+	std::vector<cplx> more((many > MRLANG_ANY_MOST) ? (size_t)many * MRLANG_LINES_RUN : 0);
+	cplx* const made = more.empty() ? some : more.data();
 	cplx s[MRLANG_LINES_RUN];
 	const size_t k = there.at(a, b, c);
-	const unsigned many = (1 == matrices) ? rows : count;
 
 	if (1 == matrices) {
 
@@ -370,7 +372,13 @@ static bool pick(const AnyPick& op, size_t count)
 
 static void zero(const AnyZero& op, const size_t* n) { pass_each(n[0] * n[1] * n[2], op, stream()); }
 static bool pick(const AnyPick& op, size_t count) { return pass_each(count * op.each, op, stream()); }
-static bool each(const AnyEach& op, const size_t* n) { return pass_each(n[0] * n[1] * n[2], op, stream()); }
+static bool each(const AnyEach& op, const size_t* n)
+{
+	const size_t places = n[0] * n[1] * n[2];
+	const bool wide = (op.op.count > MRLANG_LINES_MOST) || ((1 == op.op.matrices) && (op.op.rows > MRLANG_LINES_MOST));
+
+	return wide ? pass_wide(op, places, stream()) : pass_each(places, op, stream());
+}
 
 #endif
 
@@ -627,7 +635,7 @@ extern "C" void* mrlang_lines_any(const compose::Factor* factors, int64_t count,
 	if (!any)
 		return nullptr;
 
-	any->plan = compose::plan(factors, count, { MRLANG_LINES_MOST, MRLANG_LISTED, takes_length, takes_group });
+	any->plan = compose::plan(factors, count, { MRLANG_ANY_MOST, MRLANG_LISTED, takes_length, takes_group });
 	*why = any->plan.why;
 
 	if (!any->plan.good)
