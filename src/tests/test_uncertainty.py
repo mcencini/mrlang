@@ -2,6 +2,7 @@
 finite differences, and repeats of the program."""
 
 import ctypes
+import json
 import math
 import threading
 import weakref
@@ -877,6 +878,40 @@ def test_one_image_in_memory_at_a_time(device, monkeypatch, run):
     how = {"probes": 6} if run is covariance else {"count": 6}
     run(A.H, Noisy(y, 0.1), **how)
     assert len(seen) == 6
+
+
+def most_held(run, path) -> int:
+    """Bytes that PyTorch hands out at once during ``run()``, by its own count."""
+    from torch.profiler import ProfilerActivity, profile
+
+    with profile(activities=[ProfilerActivity.CPU], profile_memory=True) as seen:
+        run()
+    seen.export_chrome_trace(str(path))
+    events = json.loads(path.read_text())["traceEvents"]
+    events = [e for e in events if e.get("name") == "[memory]"]
+    events.sort(key=lambda e: e["ts"])
+    now, first = [e["args"]["Total Allocated"] for e in events], events[0]["args"]
+    return max(now) - (first["Total Allocated"] - first["Bytes"])
+
+
+def test_draws_hold_the_data_once(tmp_path):
+    """As much as repeats do, the check at the end included."""
+    g = torch.Generator().manual_seed(0)
+    maps = torch.randn(8, 1, 128, 128, dtype=torch.complex64, generator=g)
+    A = mr.Sense(maps[:, 0], (6, 128, 128), mask=torch.ones(128, 128))
+    y = Noisy(A(torch.ones(6, 128, 128, dtype=torch.complex64)), 0.01)
+
+    def program(y):
+        return mr.cg(A.N, A.H(y), lam=0.1, iters=5).abs().sum(0)
+
+    program(y.data)  # what an operator keeps
+    path = tmp_path / "trace.json"
+    repeats = most_held(lambda: replicas(program, y, count=3), path)
+    draws = most_held(lambda: covariance(program, y, probes=3, method="probes"), path)
+    mean = most_held(lambda: covariance(lambda y: program(y).mean(), y), path)
+    size = y.data.nbytes
+    assert repeats < 2 * size and draws < 2 * size
+    assert mean < 3 * size  # a gradient, and its product with the noise's factor
 
 
 # --- what it refuses ------------------------------------------------------------------
