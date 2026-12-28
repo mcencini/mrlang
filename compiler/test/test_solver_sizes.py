@@ -53,7 +53,8 @@ int main() {
     } catch (const std::overflow_error &) {
       got = 2;
     }
-    const bool registered = kind ? step.shapes.empty() : step.shapes == std::vector<Shape>{shape};
+    const bool registered = kind ? step.shapes.empty()
+                                 : step.shapes == std::vector<Shape>{shape};
     if (got != kind || !registered || step.array({1}) != (kind ? 0 : 1)) {
       std::cerr << "wrong list registration at case " << count << '\n';
       return 1;
