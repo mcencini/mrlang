@@ -543,9 +543,12 @@ def test_maps_in_host_memory_cross_ahead(size):
         assert torch.equal(room, maps[:, at : at + size])
 
 
+@pytest.mark.parametrize("stays", [False, True])
 @pytest.mark.parametrize("rank", [0, 3])
-def test_the_plan_of_a_solve_serves_the_next(monkeypatch, rank):
-    """The operator of a few places waits for the next solve, without its maps."""
+def test_the_plan_of_a_solve_serves_the_next(monkeypatch, rank, stays):
+    """The operator of a few places waits for the next solve, without its maps unless
+    they are small: then it is made once."""
+    monkeypatch.setattr(_layout, "SMALL", 1 << 20 if stays else 0)
     monkeypatch.setenv("MRLANG_PLACES", "4")
     E, b, *_ = _problem(rank)
     made, around = [], _layout.Flat.around
@@ -558,10 +561,11 @@ def test_the_plan_of_a_solve_serves_the_next(monkeypatch, rank):
     want = mr.cg(E.N, b, iters=4)
     for size in (1000, 0):  # what is allocated in between moves the maps, or not
         gc.collect()
-        assert made[-1][0].untyped_storage().nbytes() == 0
+        assert bool(made[-1][0].untyped_storage().nbytes()) == stays
         other = torch.empty(size)
         assert torch.equal(mr.cg(E.N, b, iters=4), want)
         del other
+    assert not stays or len(made) == 1
     # Two at once have maps of their own.
     flat = _layout._flat(E.N)
     first, second = (_places.Places(flat, [], b, "cpu", 4) for _ in range(2))

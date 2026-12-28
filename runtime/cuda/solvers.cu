@@ -557,7 +557,7 @@ struct Cuda : Passes<Cuda> {
   }
   /// See mrlang_cuda_wavelet_levels.  2: not done.
   int levels(const Prox &g, void *a, void *c, const int64_t *shift, double t, bool there,
-             bool again) {
+             bool again, void *room = nullptr) {
     if (!g.levels)
       return 2;
     using Fn = int (*)(void *, void *, int, const int64_t *, const int64_t *, const int64_t *,
@@ -565,7 +565,7 @@ struct Cuda : Passes<Cuda> {
                        void *, void *);
     return reinterpret_cast<Fn>(g.levels)(a, c, g.rank, g.shape, g.whole, shift, g.steps, g.count,
                                           g.filters, g.taps, g.modes, float(t), there, again,
-                                          nullptr, stream);
+                                          room, stream);
   }
   /// out = in, arrays of one shape and strides of their own.
   void carry(const cx *in, const int64_t *from, void *out, const int64_t *into,
