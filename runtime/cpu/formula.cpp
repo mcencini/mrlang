@@ -277,6 +277,7 @@ struct Run {
       case KDIV: EACH(k / a[i]);
       case FMA: EACH(a[i] * b[i] + c[i]);
       case FMAK: EACH(a[i] * k + c[i]);
+      case FNMA: EACH(c[i] - a[i] * b[i]);
       case EXP: EACH(exponential(a[i]));
       case LOG: EACH(logarithm(a[i]));
       case ABS: EACH(a[i] < 0.f ? -a[i] : a[i]);

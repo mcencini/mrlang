@@ -51,6 +51,7 @@ enum Op : int32_t {
   FMA,    // a b + c
   FMAK,   // a k + c
   SINCOS, // to = sin a, c = cos a
+  FNMA,   // c - a b
 };
 
 struct Node {
@@ -98,6 +99,10 @@ enum Kind : int32_t {
   BACK = 2,   // x, and what y is weighted with -> what x is
   ALSO = 4,   // and y behind these: the angles are the same
 };
+
+/// Results of a step with a table up to this many are written after all has been read, so
+/// they may be put where what it takes was.
+constexpr int LATE = 32;
 
 /// With a table, `few` of what comes first are needed, and of the values behind them those
 /// from the lower half of k's bits to the upper one.

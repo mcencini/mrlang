@@ -121,7 +121,12 @@ class Formula:
         self.table, self.outputs, self.maps = nodes.table(), outputs, nodes.maps
         self.unknowns, self.contrasts, self.parts = unknowns, len(outputs), parts
         self.tables, self.lists = nodes.tables, torch.tensor(nodes.lists).int()
-        self.table_sizes = torch.tensor([t.sizes()[1:] for t in self.tables]).int()
+        self.table_sizes = torch.tensor(
+            [
+                (*t.sizes()[1:], _equation.SHAPES.index(t.shape), t.sizes()[0])
+                for t in self.tables
+            ]
+        ).int()
         held = self.table, outputs, self.lists, self.table_sizes
         self._key = (*(t.numpy().tobytes() for t in held), unknowns, parts)
 
