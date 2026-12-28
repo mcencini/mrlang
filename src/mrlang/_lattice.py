@@ -37,6 +37,7 @@ from dataclasses import dataclass
 import torch
 
 from . import _cost, _runtime
+from ._call import extension
 from ._linop import (
     FFT,
     Diagonal,
@@ -851,24 +852,12 @@ def _along_readout(step: LinearOperator, device: torch.device) -> list | None:
     n = step.ishape[-1]
     if n < 2 or step.oshape != step.ishape or not hasattr(step, "matrix"):
         return None
-    R = step.matrix.to("cpu", torch.complex128)
-    across = (torch.arange(n, dtype=torch.float64) - n // 2) / n**0.5
-    angle = -2 * math.pi * torch.outer(across, across)
-    F = torch.polar(torch.full_like(angle, n**-0.5), angle)
-    T = F.mH @ (R @ F)
-    # By distance, from -(n - 1) on; the mean, as each has the rounding of float32.
-    away = (torch.arange(n)[:, None] - torch.arange(n) + n - 1).flatten()
-    many = torch.zeros(2 * n - 1, dtype=torch.float64)
-    many.index_add_(0, away, torch.ones(n * n, dtype=torch.float64))
-    t = torch.zeros(2 * n - 1, dtype=T.dtype).index_add_(0, away, T.flatten()) / many
-    if float((t[away].view(n, n) - T).abs().max()) > 3e-6 * float(T.abs().max()):
-        return None
     size = _runtime.line_length(2 * n - 1) if device.type == "cuda" else 0
     size = size or _cost.zero_filled(n, _runtime.fft_library())
-    d = torch.arange(1 - n, n, dtype=torch.float64)
-    e = torch.arange(size, dtype=torch.float64)
-    turn = -2 * math.pi * torch.outer(e, d) / size
-    seen = (torch.cos(turn) @ t.real - torch.sin(turn) @ t.imag).to(torch.float32)
+    R = step.matrix.to("cpu", torch.complex64).contiguous()
+    seen = torch.empty(size, dtype=torch.float32)
+    if not extension().readout_convolution(R.data_ptr(), n, size, seen.data_ptr()):
+        return None
     there = step._matrix.device
     whole = (*step.ishape[:-1], size)
     fill = Pad(step.ishape, whole, corner=True)
