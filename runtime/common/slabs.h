@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <memory>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -153,10 +154,12 @@ struct Cut {
   }
 
   /// Whether the core is a zero-filled convolution, which the compiler writes as
-  /// one kernel of line passes.
+  /// one kernel of line passes.  Zero-filling alone, whose slices are the entries where
+  /// the transform behind it mixes them, is none.
   bool zero_filled() const {
-    return std::any_of(core.begin(), core.end(),
-                       [](const Factor &f) { return f.kind == Kind::Corner; });
+    const auto has = [&](auto is) { return std::any_of(core.begin(), core.end(), is); };
+    return has([](const Factor &f) { return f.kind == Kind::Corner; }) &&
+           has([](const Factor &f) { return f.transforms(); });
   }
 
   /// Bytes the generated line kernel of such a core keeps between its passes,
@@ -164,6 +167,8 @@ struct Cut {
   /// and, in 3-D, a quarter of the one after the second (`cost::between`).  On the
   /// CPU the inner axes go a plane at a time, one a thread (`pass_planes`).
   int64_t volumes(bool card, int64_t threads) const {
+    if (!zero_filled())
+      throw std::invalid_argument("not a zero-filled convolution");
     const Factor &fill = *std::find_if(core.begin(), core.end(), [](const Factor &f) {
       return f.kind == Kind::Corner;
     });
