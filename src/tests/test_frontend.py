@@ -1952,6 +1952,21 @@ def test_phase_encode_tables_skip_the_readout_in_the_normal(device, monkeypatch)
     assert "1 fused kernel" in plan and "varies along 2 of" in plan
 
 
+@pytest.mark.parametrize("axes", [(0, 1), (0, 1, 2)])
+def test_weights_stored_as_pairs_keep_the_transforms_they_vary_along(axes, monkeypatch):
+    """Two numbers of 16 bits for a complex one are not an axis of the image."""
+    from mrlang import _linop
+
+    monkeypatch.setattr(_linop, "SKIP_CONSTANT_AXES", True)
+    g, shape = torch.Generator().manual_seed(12), (6, 5, 4)
+    w = torch.randn(6, 5, 1, dtype=torch.complex64, generator=g)
+    x = torch.randn(shape, dtype=torch.complex64, generator=g)
+    F = mr.FFT(shape, axes=axes)
+    want = F.H(w * F(x))
+    y = (F.H @ mr.Diagonal(w, shape, storage=torch.bfloat16) @ F)(x)
+    assert (y - want).norm() <= 1e-2 * want.norm()  # what 16 bits leave
+
+
 @pytest.mark.parametrize("how", ["sets", "grid", "lines"])
 @pytest.mark.parametrize("every", ["frame", "sample"])
 @pytest.mark.parametrize("weighted", [False, True])
