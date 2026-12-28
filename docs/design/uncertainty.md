@@ -184,6 +184,34 @@ much noisier than it. The 6 % are the derivative of the Gauss-Newton step: for t
 alone it is 18 % off a difference of two runs, with any size of the difference. `linearity`
 shows it (0.19 and 0.27).
 
+## One scan against many
+
+`bench/uncertainty_scans.py`: maps of R2 and of the signal's size from a simulated multi-echo
+scan, 32 x 32, 6 echoes, 6 coils, every second line and 16 middle ones, the coils by `nlinv`
+from the first echo inside the program. 100 scans, each with its own noise; the standard
+deviation from one of them (100 probes, mean of 3 scans) over that of all, inside the object:
+
+| | noise of R2 | ratio R2, signal | correlation of the two, one scan and all | 95 % intervals that hold the mean of all, R2 and signal |
+|---|---|---|---|---|
+| reconstruction, then fit | 0.7 % | 1.01, 1.00 | 0.85, 0.85 | 95 %, 95 % |
+| | 3.5 % | 0.99, 1.00 | 0.84, 0.85 | 94 %, 95 % |
+| | 10.6 % | 1.00, 1.00 | 0.85, 0.85 | 95 %, 95 % |
+| straight to the samples | 0.7 % | 0.99, 1.00 | 0.82, 0.82 | 95 %, 95 % |
+| | 3.3 % | 0.99, 0.99 | 0.82, 0.83 | 94 %, 94 % |
+| | 9.8 % | 1.01, 1.00 | 0.83, 0.82 | 95 %, 94 % |
+
+The mean over 8 x 8 voxels, by its gradient: ratio 0.99 to 1.00 for R2 and 0.93 for the
+signal, where 100 scans know the standard deviation to 7 %.
+
+An interval is for noise alone. The coils that `nlinv` finds are a little off with any noise,
+and so is the size of the signal: with the least noise by 2.3 to 2.5 standard deviations of a
+voxel, and the intervals held the true signal in 64 to 66 % of the voxels, and never for the
+mean of the region. With the true coils both are as they should be (95 %, and 92 to 96 %). R2,
+in which the coils cancel, was hardly touched.
+
+`linearity` is over the whole image: with the most noise it was 3 and 8 for R2, from the voxels
+beside the object, while the ratio inside was right.
+
 ## Next
 
 - Choosing between probes and replicas by cost, several draws at once, a budget (M5).
