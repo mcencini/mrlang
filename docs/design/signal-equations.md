@@ -67,6 +67,22 @@ kept for longer than 16 steps (`read_again`). The regression with 10 complex con
 
 `tools.PERK` is written this way ([perk.md](perk.md)).
 
+## The best row, and a row by its number
+
+    index = (x @ rows.mH).abs().argmax(-1)
+    y = numbers[index]
+
+are two more steps with a table, NEAREST and TAKEN in `runtime/formula.h`. For the first,
+real or complex, no scores are kept, and where the rows are of norm one most are left out by a
+bound that does not change the answer ([dictionary-matching.md](dictionary-matching.md)). The second
+serves lists that are looked up by any whole number, such as a curve between two of whose entries
+an equation interpolates. Neither has a derivative by the number: it jumps.
+
+`mr.Dictionary` is written this way.
+
+Tables are kept by their numbers as long as an equation uses them, so a fit that reads its
+function again at every step does not copy them, or put rows into groups, again.
+
 ## The normal operator of a fit
 
 `J^H E^H E J` is worked through some contrasts at a time where the encoding leaves them apart:
@@ -83,14 +99,15 @@ An encoding that mixes the contrasts (a subspace, for one) gets all their images
 ## What is read
 
 Known maps (a B1 map, say), complex numbers, `torch.where`, products of matrices, `einsum`, sums,
-stacking, indexing, writing into arrays the function made itself, and the usual functions: `exp`,
+stacking, indexing, also by whole numbers of the voxel's own, `argmax`, writing into arrays the function made itself, and the usual functions: `exp`,
 `log`, `sqrt`, `sin`, `cos`, `tanh`, `erf`, `atan2`, powers and what is made of them.
 
 PyTorch runs a function as before if it
 
 - decides by the values with `if`, or mixes voxels;
 - needs a gradient by an array it closes over;
-- is a network, or longer than 2^18 operations; on a card, if it needs more than 384 registers;
+- is a network, or longer than 2^18 operations; on a card, if it needs more than 384 registers, or
+  1408 with a table;
 - brings its own derivative (`jacobian`, `A_jvp`, `A_vjp`);
 - has unknowns that are not `float32`, or more than four axes of voxels.
 

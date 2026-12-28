@@ -3,9 +3,19 @@
 `mr.Dictionary(atoms, values).match(x)` gives every voxel the atom that fits it best, its
 complex scale and what the atom stands for; `mr.priors.InDictionary` is the same match as
 a prior, which leaves of each voxel only its atom times its scale. Code:
-`runtime/dictionary.h`, `runtime/cpu/dictionary.cpp`, `runtime/cuda/dictionary.cu`,
 `src/mrlang/_dictionary.py`. Tests: `src/tests/test_dictionary.py`, which also runs the
 card's kernels on the host.
+
+There is no kernel for it. A match is an equation of one voxel in PyTorch, and the
+runtime works it out ([signal-equations.md](signal-equations.md)):
+
+    index = (s @ atoms.mH).abs().argmax(-1)
+    d = atoms[index]
+    scale = (d.conj() * s).sum(-1)
+
+The best row of a table and the row that an index names are steps that any equation may
+have. The search below is that of the first one (`runtime/cones.h`, `cones_maker.h`,
+`cpu/nearest.h`, `cuda/nearest.h`). Until 2026-12-28 matching had two kernels of its own.
 
 ## What is computed
 
@@ -50,10 +60,18 @@ the rest, leaves as many out on a fingerprinting dictionary of 79,506 atoms, but
 - The prior works in the memory of the image and allocates nothing. `match` allocates what
   it returns.
 - The image is read as `(outer, K, inner)`, so no axis has to be moved.
-- A dictionary keeps its atoms once as given, on the host, and once for each device and
-  precision that it was used in, with 1/64 of that for the middles.
+- A dictionary keeps its atoms once as given, on the host, and once for each device that
+  it was used on, with 1/64 of that for the middles, and once more in the order given,
+  where the best one is read.
 - For a gradient only the number of every voxel's atom is kept: with the atom as it is, the
   projection is linear and its own adjoint.
+
+## Precision
+
+Programs are in single precision, and so are the scores, also of images in double precision.
+What is made of the atom found, the scale and the projection, is then worked out in
+double precision by PyTorch (`_along_atoms`). A dictionary of more than 2^24 atoms is refused,
+as the index is a float on the way.
 
 ## Processor
 
@@ -77,16 +95,33 @@ compared.
 The 320 MiB are the results: the index, the scale, T1 and T2. The peaks marked with * are
 those of a slab.
 
+The equation against the kernel that matching had, 48 x 160 x 160 voxels like these, best of
+four runs, ms, and MiB at the peak beyond the image (the match returns 24):
+
+| `K`, atoms | match, kernel | match, equation | the prior's step, kernel | equation |
+| --- | --- | --- | --- | --- |
+| 5, 5,075 | 265, 23 | 246, 24 | 248, 0 | 227, 0 |
+| 5, 36,881 | 461, 24 | 443, 24 | 468, 0 | 474, 3 |
+| 10, 36,881 | 926, 24 | 880, 30 | 914, 0 | 872, 6 |
+| 5, 36,881 complex | 631, 24 | 630, 28 | 638, 0 | 604, 7 |
+| 5, 298,106 | 1200, 26 | 1176, 41 | 1138, 0 | 1195, 24 |
+
+The atoms are the same in all voxels and the scales within 7e-8. What the equation takes more is
+for reading it, the first time for each kind of image, and grows with the dictionary, not with the
+image.
+
 ## Card
 
-`k_search` has a thread for a voxel. One turn of its loop scores the 64 signals of one
+`search` has a thread for a voxel. One turn of its loop scores the 64 signals of one
 node of the tree, middles or atoms, so that threads at different places of the tree still
 do the same thing. The numbers of an atom are together there, and are read through the
-card's caches. `k_every` is BlochSim's kernel (`_match.cu`), which scores all atoms from
-shared memory, four voxels a thread.
+card's caches. `every` is BlochSim's kernel (`_match.cu`), which scores all atoms from
+shared memory, four voxels a thread. Both are compiled for each number of coefficients up
+to 12, which then lie in the threads' registers; for more of them they are read from the
+program's, and slower.
 
-An A40, the same volume; seconds, and MiB at the peak beyond the volume (2d2dd7c2). Both find
-the same atom in all voxels.
+An A40, the same volume; seconds, and MiB at the peak beyond the volume, with the kernels
+that matching had of its own (2d2dd7c2). Both find the same atom in all voxels.
 
 | `K`, atoms | search | every atom | BlochSim | BlochSim, 100 groups |
 | --- | --- | --- | --- | --- |
