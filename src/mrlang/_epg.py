@@ -500,8 +500,9 @@ def _windings_are_uniform(stretches: list[tuple[int, float]], span: float) -> bo
     """Whether the order advances at one rate through the train, so that it
     also says how long a state has dephased.  From BlochSim,
     ``sequence/_accelerators.py``; ``stretches`` are the (orders, seconds)
-    between pulses whose transverse states reach the next one."""
-    if not stretches:
+    between pulses whose transverse states reach the next one.  Gradients that take
+    no time are no such advance, unless no stretch takes any."""
+    if not any(length > 0.0 for _, length in stretches):
         return True
     orders, duration = stretches[0]
     if orders < 1 or not duration > 0.0:
@@ -552,9 +553,9 @@ def _lapses(
             lapses.append((now - turned_at, orders))
         elif e[0] == "pulse":  # an inversion turns nothing transverse
             span = now - turned_at
-            if turning and not spoiled and span > 0.0:
+            if turning and not spoiled and (span > 0.0 or orders):
                 stretches.append((orders, span))
-                if per_order is None and orders:
+                if per_order is None and orders and span > 0.0:
                     per_order, first = span / orders, waits
                     per_leaf = 1 / orders
             waits = []

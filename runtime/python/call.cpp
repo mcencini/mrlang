@@ -548,11 +548,12 @@ PyMethodDef functions[] = {
     answers<mrlang::cost::divided>("divided", "divided(spatial, rank, real, item, count, maps, "
                                               "budget, lean): axes"),
     answers<mrlang::cost::model_apart>("model_apart", "model_apart(points, budget)"),
+    answers<mrlang::cost::series_apart>("series_apart", "series_apart(card, points)"),
     answers<mrlang::cost::sets_apart>("sets_apart", "sets_apart(points, budget)"),
     answers<mrlang::cost::segments_stacked>("segments_stacked", "segments_stacked(segments, "
-                                                                "samples, voxels, axes, budget)"),
+                                                                "samples, voxels, axes, budget, card)"),
     answers<mrlang::cost::segments_in_cache>("segments_in_cache", "segments_in_cache(segments, "
-                                                                  "points)"),
+                                                                  "points, budget, card)"),
     python<arrange_places>("places", "places(products, priors, terms, solve, asked, order): which of "
                                      "the products, and so many places at a time; 0 for all"),
     python<arrange_apart>("apart_on_card", "apart_on_card(product, solve, whole, few, size, maps, "

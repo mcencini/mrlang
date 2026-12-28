@@ -618,7 +618,7 @@ def test_slices_excited_together_a_coil_at_a_time_and_in_a_solve():
     [((32, 432, 496), 4, 2, 0.75, 4), ((90, 128, 128), 2, 3, 1.0, 0)],
 )
 def test_a_cards_fold_kernel_is_given_all_coils(
-    shape, ry, rz, part, coils, monkeypatch
+    shape, ry, rz, part, coils, monkeypatch, card_kernels
 ):
     """It walks them itself, a few to a read of the image.  Given one by one the
     image was read for each, and the plain kernel, slower by half, was taken."""
