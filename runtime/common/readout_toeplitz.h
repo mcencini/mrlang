@@ -1,17 +1,18 @@
 // Recognition and preparation for F^H R F as a zero-filled convolution.
-// The tested algebra is in src/mrlang/_lattice.py::_along_readout; a
-// production caller can use runtime/cpu/fft.cpp::mrlang_cpu_fft_strided_f64
-// for the in-place transforms instead of constructing a dense DFT matrix.
+// The tested algebra is in src/mrlang/_lattice.py::_along_readout. The
+// bounded preparation adapter does not invoke opaque vendor FFTs or plans.
 #pragma once
+
+#include "bounded_fft.h"
 
 #include <algorithm>
 #include <cmath>
 #include <complex>
 #include <cstddef>
 #include <limits>
+#include <memory>
 #include <new>
 #include <stdexcept>
-#include <vector>
 
 namespace mrlang::readout_toeplitz {
 
@@ -62,6 +63,22 @@ inline bool bytes(Index n, Index length, Index fft_workspace, Bytes& cost)
     return true;
 }
 
+// Exact array payload accounting for our bounded preparation backend. Only
+// one scratch arena is used for the row, column and padded transfer passes.
+// The output is caller-owned but included in the conservative total; fixed
+// stack and allocator metadata are not predicted as process RSS.
+inline bool bounded_bytes(Index n, Index length, Bytes& cost, Index& fft_workspace)
+{
+    bounded_fft::Work a{}, b{};
+    if (!bounded_fft::workspace(n, a) || !bounded_fft::workspace(length, b))
+        return false;
+    const Index scratch = std::max(a.entries, b.entries) * sizeof(Complex);
+    if (!bytes(n, length, scratch, cost))
+        return false;
+    fft_workspace = scratch;
+    return true;
+}
+
 inline Index shifted(Index i, Index centre, Index n)
 {
     return i >= centre ? i - centre : n - (centre - i);
@@ -95,8 +112,10 @@ Result prepare(Index n, Index length, Read read, Fourier fft, float* output,
         return Result::workspace;
 
     try {
-        std::vector<Complex> image(cost.matrix / sizeof(Complex));
-        std::vector<Complex> transfer(length);
+        // Request exactly the array payload counted above (no vector
+        // capacity growth). Their default-constructed complex values are 0.
+        auto image = std::make_unique<Complex[]>(cost.matrix / sizeof(Complex));
+        auto transfer = std::make_unique<Complex[]>(length);
         const Index centre = n / 2;
         // IFFT-shift both k-space axes on the way into the only matrix-sized
         // working array. F^H R F: inverse transform along rows, forward along
@@ -108,8 +127,8 @@ Result prepare(Index n, Index length, Read read, Fourier fft, float* output,
                     return Result::invalid;
                 image[shifted(i, centre, n) * n + shifted(j, centre, n)] = v;
             }
-        if (!fft(image.data(), n, n, 0, false, 1.0 / double(n)) ||
-            !fft(image.data(), n, n, 1, true, 1.0))
+        if (!fft(image.get(), n, n, 0, false, 1.0 / double(n)) ||
+            !fft(image.get(), n, n, 1, true, 1.0))
             return Result::transform;
 
         auto at = [&](Index i, Index j) {
@@ -148,22 +167,47 @@ Result prepare(Index n, Index length, Read read, Fourier fft, float* output,
         // All unused lags are already zero. The same transfer is obtained
         // from the Fourier series in _along_readout without a length-by-lags
         // matrix of angles, cosines or sines.
-        std::vector<Complex>().swap(image);
-        if (!fft(transfer.data(), 1, length, 1, true, 1.0))
+        image.reset();
+        if (!fft(transfer.get(), 1, length, 1, true, 1.0))
             return Result::transform;
         double largest_transfer = 0;
-        for (Complex v : transfer) {
+        for (Index k = 0; k < length; ++k) {
+            const Complex v = transfer[k];
             if (!finite(v) || !std::isfinite(std::abs(v)) ||
                 std::abs(v.real()) > double(std::numeric_limits<float>::max()))
                 return Result::invalid;
             largest_transfer = std::max(largest_transfer, std::abs(v));
         }
-        for (Complex v : transfer)
-            if (std::abs(v.imag()) > tolerance * largest_transfer)
+        for (Index k = 0; k < length; ++k)
+            if (std::abs(transfer[k].imag()) > tolerance * largest_transfer)
                 return Result::not_toeplitz;
         for (Index k = 0; k < length; ++k)
             output[k] = static_cast<float>(transfer[k].real());
         return Result::accepted;
+    } catch (const std::bad_alloc&) {
+        return Result::workspace;
+    } catch (const std::length_error&) {
+        return Result::workspace;
+    }
+}
+
+// The production preparation path: preflight all array payloads before any
+// allocation or input access, and pass the exact reusable workspace to the
+// bounded Fourier adapter. Refusal leaves the caller's output unchanged.
+template <class Read>
+Result prepare_bounded(Index n, Index length, Read read, float* output, Index budget)
+{
+    Bytes cost{};
+    Index scratch_bytes = 0;
+    if (!output || !bounded_bytes(n, length, cost, scratch_bytes))
+        return Result::invalid;
+    if (cost.total > budget)
+        return Result::workspace;
+    try {
+        const Index count = scratch_bytes / sizeof(Complex);
+        auto scratch = count ? std::make_unique<Complex[]>(count) : nullptr;
+        bounded_fft::Fourier fft{scratch.get(), count};
+        return prepare(n, length, read, fft, output, budget, scratch_bytes);
     } catch (const std::bad_alloc&) {
         return Result::workspace;
     } catch (const std::length_error&) {
