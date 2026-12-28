@@ -61,7 +61,7 @@ def solved(module, blocks, normal, b, x0, iterations: int, tol=0.0):
     if learns and parts is not None and module._rather_whole(parts):
         return None
     if parts is None:
-        laid = None if learns else _layout.plan(normal, priors, b, None, times, True)
+        laid = None if learns else _layout.plan(normal, priors, b, None, times)
         if laid is None:
             return None
     with torch.no_grad():

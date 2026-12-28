@@ -6,6 +6,7 @@ import pytest
 import torch
 from mrlang import _call, _layout, _runtime, _stream
 from mrlang._coils import Made
+from mrlang._native import Pool, Program
 
 
 @pytest.fixture(autouse=True)
@@ -104,12 +105,6 @@ def test_a_pattern_that_varies_along_every_axis_stays():
     assert _layout._flat(E.N) is None
 
 
-@pytest.fixture(params=[False, True])
-def scattered(request, monkeypatch):
-    """The maps copied into the new order, or read as they lie."""
-    monkeypatch.setattr(_layout, "SCATTERED", request.param)
-
-
 PRIORS = {
     "l1": lambda j: P.L1(0.05, joint_axes=j),
     "wavelet": lambda j: P.Wavelet((-3, -2, -1), 0.05, joint_axes=j),
@@ -122,7 +117,6 @@ PRIORS = {
 @pytest.mark.parametrize("rank", [0, 3])
 @pytest.mark.parametrize("name", PRIORS)
 @pytest.mark.parametrize("watched", [True, False])
-@pytest.mark.usefixtures("scattered")
 def test_fista_in_another_order_of_the_axes(name, rank, watched, monkeypatch):
     """Not watched, nothing asks for a whole image between the iterations: the
     product runs in the same trip as the passes, place after place."""
@@ -146,7 +140,6 @@ def test_fista_in_another_order_of_the_axes(name, rank, watched, monkeypatch):
 
 
 @pytest.mark.parametrize("rank", [0, 3])
-@pytest.mark.usefixtures("scattered")
 def test_admm_in_another_order_of_the_axes(rank, monkeypatch):
     E, b = _problem(rank)
     joint = (0,) if rank else ()
@@ -164,7 +157,6 @@ def test_admm_in_another_order_of_the_axes(rank, monkeypatch):
 
 @pytest.mark.parametrize("name", ["l1", "box", "l2", "wavelet", "both"])
 @pytest.mark.parametrize("rank", [0, 3])
-@pytest.mark.usefixtures("scattered")
 def test_admm_whose_splits_share_a_trip_with_the_solve(name, rank, monkeypatch):
     """Without a transform the last step of a linear solve, those of the splits
     and the first product of the next solve go through the image together."""
@@ -196,7 +188,6 @@ def test_admm_whose_splits_share_a_trip_with_the_solve(name, rank, monkeypatch):
 
 
 @pytest.mark.parametrize("rank", [0, 3])
-@pytest.mark.usefixtures("scattered")
 def test_cg_in_another_order_of_the_axes(rank, monkeypatch):
     E, b = _problem(rank)
 
@@ -217,7 +208,7 @@ def test_cg_in_another_order_of_the_axes(rank, monkeypatch):
 def test_shots_with_a_phase_each_in_another_order_of_the_axes(
     solver, alike, monkeypatch
 ):
-    """One copy of the maps that the shots share, or one for each shot."""
+    """The shots have maps in common, or each its own; no copy of either."""
     g, shape = torch.Generator().manual_seed(4), (12, 16, 20)
     maps = torch.randn(3, *shape, dtype=torch.complex64, generator=g) / 4
     turns = 6 * torch.rand(3, *shape, generator=g)
@@ -230,14 +221,13 @@ def test_shots_with_a_phase_each_in_another_order_of_the_axes(
         ]
     )
     b = A.N(torch.randn(shape, dtype=torch.complex64, generator=g))
-    tv, normal, ways = P.TotalVariation((-3, -2, -1), 0.02), _layout.Several.normal, []
+    tv, lies, ways = P.TotalVariation((-3, -2, -1), 0.02), _layout.Several.lies, []
 
     def seen(self, *args):
-        made = normal(self, *args)
-        ways.append(self._once is not None)
-        return made
+        ways.append(self)
+        return lies(self, *args)
 
-    monkeypatch.setattr(_layout.Several, "normal", seen)
+    monkeypatch.setattr(_layout.Several, "lies", seen)
 
     def run():
         if solver == "fista":
@@ -246,7 +236,7 @@ def test_shots_with_a_phase_each_in_another_order_of_the_axes(
 
     with torch.no_grad():
         _close(*_both(monkeypatch, run))
-        assert ways and set(ways) == {alike}
+        assert ways
         _close(run(), run())  # the operator and its plans serve again
 
 
@@ -284,7 +274,7 @@ def test_a_prior_that_cannot_say_leaves_the_axes_alone(monkeypatch):
 def test_what_a_kernel_says_of_its_places(rank):
     """What one place more along the first axis changes in the arguments: the
     addresses and the number of places, of the image, the maps, the answer."""
-    from mrlang._native import PLACES, Pool, Program
+    from mrlang._native import PLACES
 
     if _runtime.cpu_lines() is None:
         pytest.skip("no CPU line kernels")
@@ -304,46 +294,84 @@ def test_what_a_kernel_says_of_its_places(rank):
     assert moves(E.N) is None  # transformed along every axis
 
 
-def test_when_the_maps_are_copied():
-    G, order, copied, gathered = 1 << 30, (2, 0, 1), 1, 2
+@pytest.mark.parametrize("axis", [0, 1, 2])
+@pytest.mark.parametrize("rank", [0, 3])
+@pytest.mark.parametrize("storage", [None, torch.bfloat16])
+@pytest.mark.parametrize("kind", ["phase", "real", "shots", "real shots"])
+def test_a_phase_goes_into_the_maps_as_they_are_read(
+    axis, rank, storage, kind, monkeypatch
+):
+    if rank and "real" in kind:
+        pytest.skip("a real image has no coefficients of a complex basis")
+    E, b = _problem(rank, axis, storage)
+    shape = b.shape[-3:]
+    turn = lambda: torch.exp(1j * torch.rand(shape))  # noqa: E731
+    if kind == "phase":
+        N = (E @ mr.Diagonal(turn(), b.shape)).N
+    elif kind == "real":
+        N = (E @ mr.RealImage(turn())).N
+    else:
+        each = [(E @ mr.Diagonal(turn(), b.shape)).N for _ in range(3)]
+        N = each[0] + each[1] + each[2]
+        if "real" in kind:
+            R = mr.RealImage(turn())
+            N = R.H @ N @ R
+    b = N(b).detach()
+    maps = E._factors()[-1].weights.clone()
 
-    def said(maps, count=1, trips=False, phased=False, across=()):
-        """For so many bytes of maps, 8 GiB, and a prior that looks along ``across``."""
-        image = (256, 256, 256) if count == 1 else (256, count, 256, 256)
-        coils = maps // (8 * 256**3)
-        product = (order, image, coils, count, 0, 0, False, phased, False)
-        priors = ((sum(1 << a for a in across), False, True),)
-        solve = (False, 4, 50, 0.0, 8 * G)
-        return _call.extension().ordered(product, priors, solve, trips, -1, -1)
+    def run():
+        prior = P.Wavelet((-3, -2, -1), 0.05)
+        with torch.no_grad():
+            return mr.fista(N, b, prior, iters=6, step=0.1)
 
-    assert said(G // 2) == copied  # room, and it costs time
-    assert said(5 * G) == gathered  # no room
-    assert said(G // 2, count=4) == gathered  # lost beside the rest
-    assert said(G // 2, trips=True, across=(0, 1)) == gathered  # once for all products
-    assert said(G // 2, trips=True, across=(2,)) == copied  # the prior is in between
-    assert said(G // 2, count=4, phased=True) == copied  # what the weight goes into
-    assert said(5 * G, phased=True) == 0
+    # Those in half precision are rounded once more, by as much as when stored.
+    limit = 2e-5 if storage is None else 2e-2
+    _close(*_both(monkeypatch, run), limit)
+    assert torch.equal(maps, E._factors()[-1].weights)
+
+
+@pytest.mark.parametrize("storage", [None, torch.bfloat16])
+@pytest.mark.parametrize("rank", [0, 3])
+def test_maps_and_phase_in_the_loop_are_those_of_a_copy(storage, rank):
+    """The loop's own product of the two against PyTorch's, on the same kernel."""
+    E, b = _problem(rank, 1, storage)
+    flat = _layout._flat(E.N)
+    phase = torch.exp(1j * torch.rand(b.shape[-3:]))
+    made = flat.lies(phase)
+    if not _runtime.line_kernel(made, CPU):
+        pytest.skip("no CPU line kernels")
+    room = flat.room(flat.image[0], CPU)
+    flat.fill(room, 0, phase)
+    copied = flat.around(room, flat.between)
+    turned = _layout.Order(flat.order, made).there(b)
+    program = Program(made, Pool([turned, turned.clone()]))
+    assert program.steps[0].gather and program.steps[0].gather.contents.times
+    with torch.no_grad():
+        here = mr.cg(made, turned, lam=0.1, iters=8)
+        there = mr.cg(copied, turned, lam=0.1, iters=8)
+        _close(copied(turned), made(turned), 1e-6)
+    _close(there, here, 1e-6)
 
 
 def test_the_axes_along_which_a_prior_looks():
     P, every = mr.priors, _layout.EVERY
     looks = _layout.looks
-    assert looks(P.L1(0.1), 3) == (0, False, True)
-    assert looks(P.L1(0.1, joint_axes=0), 4) == (1, False, True)
-    assert looks(P.L1(torch.ones(4, 5, 6)), 3) == (0, True, True)
-    assert looks(P.TotalVariation((-2, -1), 0.1), 3) == (0b110, False, False)
-    assert looks(P.Wavelet((-1,), 0.1), 3) == (0b100, False, True)
-    assert looks(lambda v, step: v, 3) == (every, False, False)
+    assert looks(P.L1(0.1), 3) == (0, False)
+    assert looks(P.L1(0.1, joint_axes=0), 4) == (1, False)
+    assert looks(P.L1(torch.ones(4, 5, 6)), 3) == (0, True)
+    assert looks(P.TotalVariation((-2, -1), 0.1), 3) == (0b110, False)
+    assert looks(P.Wavelet((-1,), 0.1), 3) == (0b100, False)
+    assert looks(lambda v, step: v, 3) == (every, False)
     both = P.Average(P.Wavelet((-1,), 0.1), P.L1(0.1, joint_axes=0))
-    assert looks(both, 4) == (0b1001, False, False)
+    assert looks(both, 4) == (0b1001, False)
     low = P.LocallyLowRank((-2, -1), 0.1, joint_axes=0)
-    assert looks(low, 4) == (0b1101, False, False)
+    assert looks(low, 4) == (0b1101, False)
     assert looks(P.LocallyLowRank((-2, -1), 0.1), 4)[0] == every
 
 
 def test_a_card_copies_the_maps_where_much_more_is_free():
     maps, points = 1 << 30, 256**3  # 8 coils: 1 GiB, and two images of 128 MiB
-    as_they_lie, copied, lent = 0, 1, 3
+    as_they_lie, copied, lent = 0, 1, 2
 
     def way(applications, spare, copies=True, lend=False, asked=-1):
         given = applications, maps, points, spare << 30, copies, lend, asked
@@ -388,7 +416,6 @@ def test_a_known_phase_goes_into_the_maps_of_that_order(
 @pytest.mark.parametrize("slab", [1, 2, 3])
 def test_a_few_coils_at_a_time_in_another_order_of_the_axes(rank, slab, monkeypatch):
     """Every slab has its own coils' maps, not the first ones or all of them."""
-    monkeypatch.setattr(_layout, "SCATTERED", True)
     monkeypatch.setattr(_layout, "ORDERED", True)
     E, b = _problem(rank)
     order, _ = _layout.plan(E.N, [], b, CPU, 10)

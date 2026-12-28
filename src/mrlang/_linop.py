@@ -58,16 +58,33 @@ class Later:
 class Scattered(Later):
     """A weight whose entries lie in memory in another order than the kernel
     reads them in: ``view``, a tensor with strides of its own.  A solver's loop
-    gathers a few places of it at a time; any other call makes a copy, once."""
+    gathers a few places of it at a time; any other call makes a copy, once.
+    ``times``: of the shape of one coil of coil maps, multiplies each of them."""
 
-    def __init__(self, view: torch.Tensor) -> None:
-        self.view = view
+    def __init__(self, view: torch.Tensor, times: torch.Tensor | None = None) -> None:
+        self.view, self.times = view, times
         self._copy = None
 
     def make(self) -> torch.Tensor:
-        if self._copy is None:
+        if self._copy is None and self.times is not None:
+            self._copy = weighed(self.view, self.times, not self.view.is_complex())
+        elif self._copy is None:
             self._copy = self.view.contiguous()
         return self._copy
+
+
+def weighed(maps: torch.Tensor, phase: torch.Tensor, pairs: bool, out=None):
+    """Coil maps, as they are stored, times one volume, in a copy or in ``out``.
+    Maps in half precision are rounded once more, by as much as when they were
+    stored."""
+    if out is None:
+        out = torch.empty_like(maps, memory_format=torch.contiguous_format)
+    for one, into in zip(maps, out, strict=True):  # a coil at a time
+        if pairs:
+            one = torch.view_as_complex(one.float().contiguous())
+        one = one * phase.reshape(one.shape)
+        into.copy_(torch.view_as_real(one) if pairs else one)
+    return out
 
 
 def resolved(w):

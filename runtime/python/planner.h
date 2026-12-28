@@ -59,13 +59,13 @@ template <> struct From<arrange::Product> {
             f.at<bool>(6),             f.at<bool>(7),                f.at<bool>(8)};
   }
 };
-/// (axes, arrays of the whole image, follows a product)
+/// (axes, arrays of the whole image)
 template <> struct From<arrange::Prior> {
   static arrange::Prior get(PyObject *o) {
     const Tuple f = From<Tuple>::get(o);
     if (PyErr_Occurred())
       return {};
-    return {uint32_t(f.at<int64_t>(0)), f.at<bool>(1), f.at<bool>(2)};
+    return {uint32_t(f.at<int64_t>(0)), f.at<bool>(1)};
   }
 };
 /// (card, threads, applications, vectors, budget)
@@ -107,11 +107,10 @@ PyObject *arrange_apart(arrange::Product product, arrange::Solve solve, double w
     return nullptr;
   return object(arrange::apart_on_card(product, solve, {whole, few}, size, maps, terms, memory));
 }
-PyObject *arrange_ordered(arrange::Product product, std::vector<arrange::Prior> priors,
-                          arrange::Solve solve, bool trips, int order, int gathered) {
+PyObject *arrange_ordered(arrange::Product product, arrange::Solve solve, int order) {
   if (PyErr_Occurred())
     return nullptr;
-  return object(int(arrange::ordered(product, priors, solve, trips, order, gathered)));
+  return object(arrange::ordered(product, solve, order));
 }
 
 // --- slabs --------------------------------------------------------------------------
