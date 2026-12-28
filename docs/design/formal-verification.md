@@ -1,0 +1,147 @@
+# Formal verification of compiler rules
+
+Part of #151; tracker #173. This is independent of the current line-pass
+composition and NUFFT implementation work. The initial proof sources live in
+`verification/`; nothing imports Lean or Mathlib from the compiler, wheel,
+or runtime. This is not a verified compiler or generated CUDA kernel yet.
+
+## A semantic boundary
+
+The dialect in `compiler/include/mrlang/Dialect/MRI/MRIOps.td` describes
+operators, not materialized data: compositions apply the last factor first
+and adjoints are conjugate transposes. `mri.mix` is a matrix along one axis,
+possibly per voxel, with two leading weight axes (output then input) and
+the remaining axes broadcast over data. `mri.fft` is unitary with scale
+and centering defined by its attributes.
+
+Model an image as a finite complex tensor of n spatial places and i input
+coefficients. The leading output-channel count is o, and the transformed
+spatial count k. Spatial multi-indices are represented by a logical
+bijection to `Fin n` or `Fin k`. Map weights are a function W(v,a,b) of
+voxel, output channel and input coefficient, in logical order; they need
+not be stored in this order. A spatial transform is a complex matrix
+T(q,v), the *same* for every output channel. Its entries include every
+normalization and centering convention. For a centred unitary DFT, for
+example, the entries on an axis of length n are
+`exp(-2πi(q-floor(n/2))(v-floor(n/2))/n)/sqrt(n)`; uncentred uses unshifted
+coordinates. A product along several axes can be represented by one T.
+The proof does not recognize or verify a particular FFT, NUFFT, gridding,
+permutation, centering or scaling implementation. The compiler must show
+that the transform really has the specified logical T, and has the same
+T for every channel.
+
+The separate forward operator first computes
+`u(v,a) = sum_b W(v,a,b) x(v,b)`, then
+`z(q,a) = sum_v T(q,v) u(v,a)`. The fused denotation defines
+`z(q,a) = sum_v sum_b T(q,v) W(v,a,b) x(v,b)`, without naming
+a full intermediate channel image. The reverse goes from
+`r(v,a) = sum_q conj(T(q,v)) y(q,a)` to
+`x'(v,b) = sum_a conj(W(v,a,b)) r(v,a)`; the fused denotation
+is the corresponding double sum.
+
+These are semantic equalities, not a proposed dense Fourier implementation:
+the real implementation should keep its fast transforms and apply the map
+contraction on load and the conjugate reduction on store. The exact-algebra
+proof places no performance or memory claim on that implementation.
+
+In `MapBoundary.lean`, the proofs use distributivity and associativity of
+complex multiplication to establish forward and backward equality for
+**all** dimensions and weights. Independent inner-product identities
+prove that the two fused forms are adjoints, using the inner product
+conjugate-linear in its first argument. Interchanging finite sums
+is justified by their commutativity, not by a floating-point
+reassociation assumption.
+
+## Shapes and strides
+
+The types `Fin n`, `Fin k`, `Fin o` and `Fin i` make logical dimension
+compatibility explicit; there are no out-of-range logical indices.
+`StridedMaps.lean` models a read-only affine map bank at a nonnegative
+element offset, with nonnegative voxel, output-channel and input-coefficient
+strides. Zero strides permit broadcasts.
+
+The caller supplies actual storage size and the bound
+
+    offset + (n-1)*voxel_stride + (o-1)*out_stride + (i-1)*in_stride < size
+
+(natural subtraction). From this bound the Lean function `MapLayout.address`
+returns a `Fin size` for every logical entry; its range proof is checked
+even though the proof itself has no runtime representation.
+`strided_fusion` applies the equivalences to the resulting view.
+For empty domains there are no corresponding logical reads; the stated
+bound is conservative. This does not establish a bound for the input
+image, transform buffers, stores, or arbitrary negative strides.
+
+The candidate correspondence to the ongoing #174 implementation is
+`runtime/common/nufft_maps.h::MrlangMapLayout` and
+`mrlang_nufft_maps::at` (on #174, not yet main):
+voxel stride one, output axis coil, input axis set, strides in complex
+entries, and a selected coefficient encoded by the base pointer.
+The read of bfloat16 pairs needs a separate exact-storage decoding
+argument and machine offset multiplication by two must be checked.
+The map/transform proof does not supply these.
+Similarly, `compiler/lib/Dialect/MRI/EmitLines.cpp` describes a matrix
+loaded through on the forward side and its conjugate transpose at the
+reverse store. `runtime/common/rules.h::Lines` admits surrounding Mix
+operations according to schedule guards. Both are correspondence
+candidates, not verified lowering in this PR. No edits to these sources.
+
+## Trusted components and remaining obligations
+
+The exact semantics uses ordinary Mathlib complex numbers and finite sums;
+Lean's logical kernel checks the proof terms using Mathlib's standard
+axioms. There are no new axioms or admitted proofs. CI checks each main
+theorem's axiom dependencies against its expected standard list (and prints
+them), and treats proof-file warnings as errors.
+This mathematical layer has no reconstruction-time theorem-proving cost.
+
+Before applying verification to a real compiler rewrite, independently
+establish and test:
+
+- The IR shape, matrix axis, spatial coordinate bijection and same-transform
+  preconditions. Include identical scale, centering, direction, padding
+  and cropping where relevant. Do not silently flatten a noncontiguous
+  view or a channel-dependent trajectory. Packed/compressed matrices,
+  gather/scatter and real-part operators are not modeled here.
+- The finite-layout bound in *checked* C++ machine arithmetic, actual
+  allocated capacity, element byte strides, signedness and overflow of
+  every computed address. Read-only storage may overlap; store aliasing,
+  ownership, lifetimes, scratch allowances and concurrency need their
+  own proof obligations.
+- The emitted load/transform/store code has the denotation asserted in the
+  theorem, under the stated guards. Tie a stable theorem identifier
+  to the specific compiler rewrite, make guards independently testable,
+  and fail the verification gate if a change breaks their correspondence.
+  This stage follows stabilization of the current composable passes.
+- IEEE float32/bfloat16 rounding/order, scaling, reduction precision,
+  exact decoding, FFT library semantics, NUFFT approximation and error
+  bounds are separate numerical obligations. Keep current written-double
+  reference, fresh random seeds, host card simulation and A40 validation
+  at exact-head provenance. Never loosen numerical tolerances or infer
+  peak memory or latency from a proof.
+
+The first slice adds a checkable semantic model and theorems; #173's
+success criterion also requires the actual compiler-lowering correspondence
+and remains open. MLIR/SMT buffer obligations and any LLVM-level Alive2
+checks should complement, not replace, these domain identities.
+
+## Reproducing proof checks
+
+Use Lean 4.19.0 as pinned in `verification/lean-toolchain` and Mathlib
+commit `c44e0c8ee63ca166450922a373c7409c5d26b00b` in the Lake files.
+The proof-only CI workflow installs the pinned Lean release, fetches the
+corresponding Mathlib dependency cache for the used imports, builds
+the proofs and prints the trusted axioms. No toolchain or compiled proof
+objects are committed.
+
+From the repository root, with the specified Lean/Lake already on PATH:
+
+```sh
+cd verification
+lake exe cache get Mathlib.Data.Complex.Basic \
+  Mathlib.Algebra.BigOperators.Ring.Finset \
+  Mathlib.Algebra.BigOperators.Group.Finset.Sigma \
+  Mathlib.Algebra.Star.BigOperators Mathlib.Data.Fintype.Basic
+lake build
+lake env lean MriVerification.lean
+```
