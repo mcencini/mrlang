@@ -283,11 +283,11 @@ class _Alone:
 
 
 def alone(op: LinearOperator, x: torch.Tensor, out=None, add=False):
-    """``op(x)`` of a normal operator and an image as it lies on a processor, a few places
-    at a time in the order that suits the kernels; None to run it as it is written.  A
-    solve has all its arrays in that order (``_layout.plan``); a step of a network, or of
-    a loop in PyTorch, has a product to itself.  ``out``, ``add``: see ``_apply._run``.
-    """
+    """``op(x)`` of a normal operator and an image as it lies on a processor, a few
+    places at a time in the order that suits the kernels; None to run it as it is
+    written.  A solve has all its arrays in that order (``_layout.plan``); a step of a
+    network, or of a loop in PyTorch, has a product to itself.  ``out``, ``add``: see
+    ``_apply._run``."""
     with _alone(op, x.device) as made:
         if made is None:
             return None
@@ -307,7 +307,7 @@ def alone_in_solves(op: LinearOperator, device) -> bool:
 
 @contextlib.contextmanager
 def _alone(op: LinearOperator, device):
-    """The ``_Alone`` of ``op``, for as long as nobody else works in its arrays; or None."""
+    """The ``_Alone`` of ``op``, or None: one at a time works in the arrays."""
     asked, factors = _asked(), op._factors()
     laid = op.__dict__.get("_whole") or op.__dict__.get("_in_lines")
     normal = device.type == "cpu" and op.ishape == op.oshape and len(factors) >= 5
