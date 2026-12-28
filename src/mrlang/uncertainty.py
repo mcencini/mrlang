@@ -371,6 +371,21 @@ def _tuple(made) -> tuple[torch.Tensor, ...]:
     return (made,) if isinstance(made, torch.Tensor) else tuple(made)
 
 
+class _Along(torch.autograd.Function):
+    """Nothing, made from gradients ``g``, with ``along``, a list that is filled later,
+    as the gradient by them: the recorded ``J^T w`` is asked for along ``v`` without
+    being kept, which would take as much as the data."""
+
+    @staticmethod
+    def forward(ctx, along, *g):
+        ctx.along = along
+        return torch.zeros((), device=g[0].device)
+
+    @staticmethod
+    def backward(ctx, _):
+        return None, *ctx.along
+
+
 class _Sensitivity:
     """The derivative of a program at its data, after one run of it.
 
@@ -388,7 +403,7 @@ class _Sensitivity:
         if not any(t.requires_grad for t in self.made):
             raise ValueError("no output of the program depends on its data")
         self._moves = [k for k, t in enumerate(self.made) if t.requires_grad]
-        self._along = self._pulled = None
+        self._along, self._moved = None, []
 
     def _gradient(self, weights: Sequence[torch.Tensor], **how) -> list[torch.Tensor]:
         made = [self.made[k] for k in self._moves]
@@ -404,29 +419,37 @@ class _Sensitivity:
     def back(self, weights: Sequence[torch.Tensor]) -> list[torch.Tensor]:
         return self._gradient([weights[k] for k in self._moves], retain_graph=True)
 
-    def forth(self, moved: Sequence[torch.Tensor]) -> list[torch.Tensor]:
-        if self._along is None:
-            self._along = [
-                torch.zeros_like(self.made[k], requires_grad=True) for k in self._moves
-            ]
-            with transposing(), torch.enable_grad():
-                self._pulled = self._gradient(self._along, create_graph=True)
-        kept = [
-            (g, v) for g, v in zip(self._pulled, moved, strict=True) if g.requires_grad
+    def record(self) -> None:
+        """What ``forth`` transposes.  Its zeros take as much as the data for a moment:
+        best before there is a draw."""
+        if self._along is not None:
+            return
+        self._along = [
+            torch.zeros_like(self.made[k], requires_grad=True) for k in self._moves
         ]
+        with transposing(), torch.enable_grad():
+            pulled = self._gradient(self._along, create_graph=True)
+            self._read = [k for k, g in enumerate(pulled) if g.requires_grad]
+            g = [pulled[k] for k in self._read]
+            self._pulled = _Along.apply(self._moved, *g) if g else None
+            del pulled, g
+
+    def forth(self, moved: Sequence[torch.Tensor]) -> list[torch.Tensor]:
+        self.record()
+        found = [None] * len(self._along)
+        self._moved[:] = [moved[k] for k in self._read]
         try:
-            found = torch.autograd.grad(
-                [g for g, _ in kept],
-                self._along,
-                [v for _, v in kept],
-                retain_graph=True,
-                allow_unused=True,
-            )
+            if self._read:
+                found = torch.autograd.grad(
+                    self._pulled, self._along, retain_graph=True, allow_unused=True
+                )
         except NotImplementedError as e:
             raise NotImplementedError(
                 f"{e}. uncertainty.replicas needs none, and neither do numbers "
                 "(space=0) in place of maps"
             ) from e
+        finally:
+            self._moved.clear()
         out = [None] * len(self.made)
         for k, t in zip(self._moves, found, strict=True):
             out[k] = t
@@ -443,25 +466,25 @@ def _sources(given) -> tuple[Noisy, ...]:
 
 
 def _total(a: torch.Tensor, b: torch.Tensor) -> float:
-    """The real inner product, summed in double precision."""
-    if a.is_complex():
-        a, b = torch.view_as_real(a), torch.view_as_real(b)
-    parts = zip(a.flatten().split(1 << 22), b.flatten().split(1 << 22), strict=True)
-    return sum(float((x * y).sum(dtype=torch.float64)) for x, y in parts)
+    """``<a, b>`` of real numbers, added up in double precision a part at a time: the
+    products of all would take three times what one of them does."""
+    a, b = (torch.view_as_real(t) if t.is_complex() else t for t in (a, b))
+    parts = zip(a.reshape(-1).split(1 << 18), b.reshape(-1).split(1 << 18), strict=True)
+    return float(sum((x * y).sum(dtype=torch.float64) for x, y in parts))
 
 
 def _by_gradients(
-    J: _Sensitivity, sources: Sequence[Noisy], outputs: _Outputs, moved
+    J: _Sensitivity, sources: Sequence[Noisy], outputs: _Outputs, test=None
 ) -> tuple[torch.Tensor, list[torch.Tensor]]:
     """``sum (L^T J^T w_i) (L^T J^T w_j)``, with ``w_i`` output i of all voxels: exact
     for one voxel, and for more where a voxel depends on its own data only
-    (``_local``)."""
+    (``_local``).  And the derivative along the draw ``test``, its seed and number."""
     device, n = J.made[0].device, len(outputs.names)
     out = torch.zeros(len(outputs.pairs), outputs.voxels, dtype=torch.float32)
     out = out.to(device)
     waits: dict[int, list[torch.Tensor]] = {}  # until its last pair is done
     along = [
-        torch.zeros(outputs.voxels, device=device) for _ in range(n if moved else 0)
+        torch.zeros(outputs.voxels, device=device) for _ in range(n if test else 0)
     ]
 
     def summed(into, a, b) -> None:
@@ -481,9 +504,11 @@ def _by_gradients(
     last = {i: max(j for a, j in outputs.pairs if a == i) for i in range(n)}
     for j in range(n):
         g = J.back(outputs.ones(j, 1.0, device))
-        if moved:
-            summed(along[j], g, moved)
-        waits[j] = [s._back(v) for s, v in zip(sources, g, strict=True)]
+        for i, (s, v) in enumerate(zip(sources, g, strict=True)):
+            if test:  # drawn for each output: beside two gradients it would be a third
+                summed(along[j], [v], [s.draw(test[0], i, test[1])])
+            del v
+        waits[j] = [s._back(g.pop(0)) for s in sources]
         for p, (i, k) in enumerate(outputs.pairs):
             if k == j:
                 summed(out[p], waits[i], waits[j])
@@ -516,21 +541,19 @@ def _local(J: _Sensitivity, sources, outputs: _Outputs, seed: int) -> bool:
     )
 
 
-def _linearity(program, sources, outputs, moved, along, maps) -> list[float]:
-    """Half the difference of the program with ``moved``, a draw of the noise, added and
-    taken away, against its derivative ``along`` it, relative to the noise in ``maps``.
-    """
-    with torch.no_grad():
-        up, down = (
-            outputs.alike(
-                _tuple(
-                    program(
-                        *(s.data + by * v for s, v in zip(sources, moved, strict=True))
-                    )
-                )
-            )
-            for by in (1, -1)
-        )
+def _linearity(program, sources, outputs, draw, into, along, maps) -> list[float]:
+    """Half the difference of the program with a draw of the noise added and taken
+    away, against its derivative ``along`` it, relative to the noise in ``maps``.  Both
+    data are made ``into`` the same arrays."""
+    ends = []
+    for by in (1, -1):
+        for i, (s, v) in enumerate(zip(sources, into, strict=True)):
+            s.draw(draw[0], i, draw[1], v)
+            torch.add(s.data, v, alpha=by, out=v)
+        with torch.no_grad():
+            made = _tuple(program(*(v.view_as(v) for v in into)))
+        ends.append(outputs.alike(made))
+    up, down = ends
     out = []
     for i, at in enumerate(along):
         half = (outputs.view(up, i) - outputs.view(down, i)) / 2
@@ -601,30 +624,38 @@ def covariance(
         method = "gradients" if exact else "probes"
     else:
         method = "probes"
-    # The program is checked along a draw that no probe is.
-    test = [s.draw(seed, i, probes) for i, s in enumerate(sources)] if check else []
+    if method == "probes":
+        J.record()
+    # The program is checked along a draw that no probe is, in the memory of theirs.
+    draw, along, moved = (seed, probes), [], None
     if method == "gradients":
-        (maps, along), probes = _by_gradients(J, sources, outputs, test), 0
+        maps, along = _by_gradients(J, sources, outputs, draw if check else None)
+        probes = 0
     else:
         sums = _Moments(outputs, J.made[0].device, centred=False)
         moved = [torch.empty_like(s.data) for s in sources]
-        for k in range(probes):
+        for k in range(probes + check):
             for i, (s, into) in enumerate(zip(sources, moved, strict=True)):
                 s.draw(seed, i, k, into)
-            sums.add(J.forth(moved))
-        maps, along = sums.maps(), []
-        del moved
-        if check:
-            made = J.forth(test)
-            along = [outputs.view(made, i) for i in range(len(outputs.names))]
-    linear = _linearity(program, sources, outputs, test, along, maps) if check else None
+            made = J.forth(moved)
+            if k < probes:
+                sums.add(made)
+            else:
+                along = [outputs.view(made, i) for i in range(len(outputs.names))]
+            del made
+        maps = sums.maps()
+    value = tuple(t.detach() for t in J.made)
+    del J  # what was recorded, before the program runs again
+    linear = None
+    if check:
+        moved = moved or [torch.empty_like(s.data) for s in sources]
+        linear = _linearity(program, sources, outputs, draw, moved, along, maps)
     for name, off in zip(outputs.names, linear or (), strict=False):
         if math.isinf(off):
             raise ValueError(
                 f"output {name} changes with the noise, but its derivative is zero, as "
                 "that of a dictionary's best atom: use replicas"
             )
-    value = tuple(t.detach() for t in J.made)
     off = 1 / math.sqrt(2 * probes) if probes else 0.0
     return Covariance(
         value, outputs.names, outputs.pairs, maps, method, probes, off, linear
