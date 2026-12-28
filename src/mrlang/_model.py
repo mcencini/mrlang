@@ -18,7 +18,7 @@ from collections.abc import Callable
 
 import torch
 
-from . import _fits, _formula, _native, _stream
+from . import _drawn, _fits, _formula, _native, _stream
 from ._algebra import Identity
 from ._autograd import Once, recorded, tracked
 from ._joint import FrameByFrame
@@ -576,7 +576,7 @@ def _native_solver(problem: _Problem, y: torch.Tensor, x0: torch.Tensor) -> bool
 
 def _gauss_newton(F, y, x0, lam, iters, cg_iters, damping, callback, precond, search):
     problem = _Problem(F, y)
-    b, energy = problem.b, float(_dot(y.detach(), y.detach()))
+    b, energy = problem.b, _drawn.energy(y.detach())
     if _native_solver(problem, y, x0):
         inner = {"iters": cg_iters, "tol": 0.0}
 

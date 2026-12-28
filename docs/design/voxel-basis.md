@@ -68,20 +68,22 @@ written out; a kernel that made them inside the loop over the coils would save t
 
 The matrices were first made by a kernel of their own. With the compiler's passes in its
 place, between the kernels of the encoding, the times and the memory above stay, within what
-the machine varies from run to run. For the volume with 48 echoes the choice of
-`_composed.py` falls on passes for the whole normal operator: 7.6 s and 100 MiB an
-application, where the kernels of its parts take 3.8 s and 800 MiB.
+the machine varies from run to run.
 
 ## Card
 
-An A40, still with the kernel of its own:
+An A40:
 
 | | without the field | a matrix a voxel | before |
 |---|---|---|---|
-| spokes, 256², 48 echoes | 0.7 ms, 18 MiB | 21.4 ms, 152 MiB | 34.0 ms, 85 MiB |
-| lines, 256², 48 echoes | 0.2 ms, 2 MiB | 4.7 ms, 86 MiB | 79 ms, 450 MiB |
-| samples on the grid, 48 echoes | 22 ms, 163 MiB | 290 ms, 1499 MiB | 944 ms, 3051 MiB |
-| the same, 8 echoes | 18 ms, 117 MiB | 49 ms, 608 MiB | 407 ms, 1396 MiB |
+| spokes, 256², 48 echoes | 0.7 ms, 18 MiB | 18.0 ms, 145 MiB | 34.0 ms, 85 MiB |
+| lines, 256², 48 echoes | 0.2 ms, 2 MiB | 4.4 ms, 86 MiB | 79 ms, 450 MiB |
+| samples on the grid, 48 echoes | 22 ms, 163 MiB | 196 ms, 1499 MiB | 944 ms, 3051 MiB |
+| the same, 8 echoes | 18 ms, 117 MiB | 48 ms, 607 MiB | 407 ms, 1396 MiB |
 
-Spokes gain least, 1.6 times for 1.8 times the memory. The first call in 2-D takes 1.8 to
-2.5 s, before 0.4 to 1.1 s.
+Spokes gain least. For them the compiler takes passes for the whole normal operator, for the
+others the kernels of its parts. Forced to passes, the grid's samples need half the memory,
+799 MiB in 230 ms and 282 MiB in 50 ms, and the lines 2.4 MiB in 6.3 ms.
+
+The matrices alone, 4 to 16 images of 128 x 160 x 160: 9.7 ms, and 20.0 with the kernel of
+their own that was there first; back 10.3 and 11.2 ms.

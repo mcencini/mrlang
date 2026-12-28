@@ -102,6 +102,9 @@ class _Scale(LinearOperator):
             return self
         return super().H
 
+    def _own_adjoint(self) -> bool:
+        return not self.value.imag
+
     def _reversed(self) -> LinearOperator:
         return _Scale(self.value.conjugate(), self.ishape)
 
@@ -177,6 +180,15 @@ class _Block(LinearOperator):
         if self.iaxis is None and self.oaxis is None:
             return f"sum of {len(self.terms)} terms"
         return f"{len(self.terms)} blocks"
+
+    _made_of_others = True
+
+    def _own_adjoint(self) -> bool:
+        """A sum, or blocks along the diagonal, of terms that are theirs."""
+        where = (self.iaxis, self.inew) == (self.oaxis, self.onew)
+        return super()._own_adjoint() or (
+            where and all(not a.imag and t._own_adjoint() for a, t in self.terms)
+        )
 
     def _reversed(self) -> LinearOperator:
         terms = [(_plain(complex(a).conjugate()), t.H) for a, t in self.terms]

@@ -166,3 +166,16 @@ def test_how_many_places():
     assert size(4, (24, 24), 4, 1, 4, 0, 0) == 0  # too small to be worth it
     assert size(2, (256, 256), 8, 4, 4, 0, 0) == 0  # not a place for each thread
     assert size(48, (96, 96), 8, 4, 4, 4 << 20, 0) == 0  # more than was given
+
+
+def test_echo_planar_lines_with_a_field_map_run_as_they_are(monkeypatch):
+    """They have a way of their own to go over places, with matrices beside the maps."""
+    mask = (rand(1, SHAPE[1], 1) > 0.3).float()
+    phase = torch.polar(torch.ones(SHAPE), 6 * rand(*SHAPE))
+    A = mr.Sense(cplx(3, *SHAPE), mask=mask, phase=phase)
+    times = 0.5 * (torch.arange(SHAPE[1]) - SHAPE[1] // 2)[:, None]
+    A = mr.FieldCorrected(A, 0.02 * rand(*SHAPE), times)
+    monkeypatch.setenv("MRLANG_PLACES", "3")
+    x = cplx(*SHAPE)
+    want = A.H(A(x))
+    assert (A.N(x) - want).norm() < 1e-5 * want.norm()

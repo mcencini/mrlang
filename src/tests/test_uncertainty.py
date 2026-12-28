@@ -847,6 +847,30 @@ def test_the_noise_of_a_calibration_scan():
     assert size(held) < 0.75 * size(found)
 
 
+def test_two_scans_share_the_noise_of_their_coils():
+    """It goes along in both images, and leaves their ratio."""
+    program, scan, first = calibrated()
+    sources = Noisy(scan, 0.002), Noisy(0.6 * scan, 0.002), Noisy(first, 0.02)
+
+    def both(one, two, k):
+        a, b = program(one, k), program(two, k)
+        return a, b, (a / b).log()
+
+    found = covariance(both, *sources, probes=100, joint=True, seed=1)
+    runs = replicas(both, *sources, count=40, joint=True, seed=2)
+    held = covariance(lambda *y: both(*y, first)[2], *sources[:2], probes=100, seed=1)
+
+    def tied(c):
+        return float((c.between(0, 1) / (c.std(0) * c.std(1))).median())
+
+    assert tied(runs) > 0.2
+    assert tied(found) == pytest.approx(tied(runs), abs=0.07)
+    ratio = found.std(2) / runs.std(2)
+    assert float(ratio.median()) == pytest.approx(1, abs=0.08)
+    ratio = found.std(2) / held.std(0)
+    assert float(ratio.median()) == pytest.approx(1, abs=0.03)
+
+
 # --- the derivative that is used again ------------------------------------------------
 
 
@@ -1098,3 +1122,108 @@ def test_two_scans_share_the_noise_of_their_field_map():
     assert float(ratio.median()) == pytest.approx(1, abs=0.06)
     apart = sum((found.std(i) / found.value[i]).square() for i in (0, 1)).sqrt()
     assert float((found.std(2) / apart).median()) < 0.7
+
+
+# --- draws made a coil at a time ------------------------------------------------------
+
+
+def _made_whole(monkeypatch) -> list:
+    """Filled with the size of every draw that is made at once after all."""
+    from mrlang import _drawn
+
+    whole, values = [], _drawn.Drawn.values_made
+
+    def seen(self):
+        if self._made is None:
+            whole.append(tuple(self.shape))
+        return values(self)
+
+    monkeypatch.setattr(_drawn.Drawn, "values_made", seen)
+    return whole
+
+
+COILS = {
+    "one level": {},
+    "by place": {"std": torch.rand(7, 6) + 0.1},
+    "by coil": {"std": torch.rand(5, 1, 6) + 0.1},
+    "mixed coils": {"std": torch.rand(7, 6) + 0.1, "coils": positive(5)},
+}
+
+
+@pytest.mark.parametrize("axis", [0, 1])
+@pytest.mark.parametrize("name", COILS)
+def test_a_draw_in_parts_is_the_draw(name, axis, device):
+    how = dict(COILS[name])
+    data = torch.zeros(5, 7, 6, dtype=torch.complex64, device=device)
+    if axis:  # the parts are not of the coils
+        data = data.movedim(0, 1)
+        if "std" in how:
+            std = torch.broadcast_to(how["std"], (5, 7, 6)).movedim(0, 1)
+            how["std"] = std.contiguous()
+    noise = Noisy(data, **how, axis=axis)
+    want = noise.draw(3, 1, 2)
+    drawn = noise._drawn(3, 1, 2)
+    assert torch.equal(torch.cat(list(drawn.parts(2))), want)
+    assert drawn._made is None
+    onto = Noisy(data + 1, **how, axis=axis)._drawn(3, 1, 2, True, -1.0)
+    assert off(torch.cat(list(onto.parts(3))), 1 - want) < 1e-6
+
+
+@pytest.mark.parametrize("way", ["probes", "replicas", "numbers"])
+@pytest.mark.parametrize("program", ["cg", "fit", "kernels", "trajectory", "opaque"])
+def test_a_budget_makes_draws_a_coil_at_a_time(program, way, monkeypatch):
+    """The same numbers, and no whole draw where the encoding reads it."""
+    A, y = smooth_scan()
+    if program == "kernels":
+        A = mr.Sense(A._factors()[-1].weights, mask=torch.ones(16, 16), kernels=5)
+        y = A(torch.ones(16, 16, dtype=torch.complex64))
+    elif program == "trajectory":
+        g = torch.Generator().manual_seed(0)
+        traj = (torch.rand(30, 16, 2, generator=g) - 0.5) * 16
+        A = mr.Sense(A._factors()[-1].weights, traj=traj)
+        y = A(torch.ones(16, 16, dtype=torch.complex64))
+    TE = torch.arange(1, 5) * 0.01
+    if program == "fit":
+        M = mr.MultiEcho(TE, (16, 16), field=False, fat=None, scale={"R2": 20.0})
+        A = mr.Sense(A._factors()[-1].weights, (4, 16, 16))
+        y = (A @ M)(M.initial(R2=20.0, water=1.0))
+        start = M.initial(R2=15.0, water=0.8)
+
+    def run(y):
+        if program == "fit":
+            found = mr.gauss_newton(A @ M, y, start, iters=6, cg_iters=40, lam=1e-3)
+            image = found[0].real
+        elif program == "opaque":  # reads the data itself
+            image = mr.cg(A.N, A.H(y * (1 + y.abs())), lam=0.1, iters=20).abs()
+        else:
+            image = mr.cg(A.N, A.H(y), lam=0.1, iters=20).abs()
+        return image.mean() if way == "numbers" else image
+
+    def found():
+        if way == "replicas":
+            return uncertainty.replicas(run, Noisy(y, 1e-3), count=4)
+        return covariance(run, Noisy(y, 1e-3), probes=4)
+
+    want = found()
+    whole = _made_whole(monkeypatch)
+    with mr.memory(budget=y.numel() * 8):
+        got = found()
+    assert off(got.maps, want.maps) < 1e-3
+    if program == "opaque" and way != "numbers":
+        assert whole
+    elif program != "opaque":
+        assert not whole
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="PyTorch counts on a card")
+def test_going_over_a_budget_is_said():
+    device = torch.device("cuda")
+    data = torch.zeros(1 << 20, dtype=torch.complex64, device=device)
+
+    def program(y):
+        big = torch.zeros(1 << 26, device=device)
+        return (y * (1 + big[0])).abs()
+
+    torch.cuda.reset_peak_memory_stats()
+    with mr.memory(budget="64MB"), pytest.warns(UserWarning, match="over the"):
+        covariance(program, Noisy(data + 1), probes=2, method="probes")
