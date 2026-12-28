@@ -117,7 +117,8 @@ Checked in `test_uncertainty.py`, on a processor in single precision.
 | `mr.Unrolled`, `mr.FixedPoint`, `mr.pridu` | yes | yes | of all that has a gradient in C++, networks included; also where a few places are solved after others. Not along what is learned. A few steps of ADMM with total variation keep many differences close to the threshold, where first order is short: an ellipse of 128 x 128 with noise of a fifth of the threshold had a median standard deviation 26 % too low, and `linearity` 0.6 |
 | `LocallyLowRank`, `LocallySparse` whose blocks give the middle of what they read, in the steps above | yes | refused | only the transpose is written |
 | `mr.lbfgs` | refused | refused | no derivative by the data |
-| GRAPPA calibration | not checked | not checked | refuses a gradient by its calibration data itself |
+| `tools.nlinv`, its coils in `mr.Sense` as kernels or maps | yes | yes | run to its end (`iters=32, alpha_min=1e-2, cg_tol=1e-2` for 16 lines): BART's 8 steps end while the image still changes, and the derivative of the last one is then far off. Also at the end that derivative leaves out the curvature of the model times what is left of the data, see below. Take magnitudes: the phase is shared freely between image and coils |
+| GRAPPA calibration | refused | refused | it has no gradient by its calibration data: take `replicas` with the calibration inside the program |
 | dictionary matching | not checked | not checked | the derivative holds the atom fixed: take `replicas` |
 
 What is refused says so and names `replicas`, which runs anything.
@@ -165,7 +166,26 @@ with a sparse `mr.irgnm`; 8 and 63 s with `mr.admm` inside. Median standard devi
 `bench/uncertainty.py` runs both on a processor or a card. Not measured yet: a card, tight
 budgets.
 
+## Coils found in the same data
+
+A program that finds its coils and uses them has the scan's noise twice. Nothing has to be
+declared for it: `y` is one source, whatever reads it. Simulated, 6 smooth coils:
+
+| | standard deviation of the image, in that of a real number of `y` |
+|---|---|
+| 48 x 48, every second line and 16 middle ones, noise 2e-3: scan alone | 1.80 |
+| the same, coils from the same data, 60 repeats | 1.80 (the coils alone: 0.03) |
+| 32 x 32, every second line, coils from a scan with ten times its noise: scan alone | 2.25 |
+| the same, both, 200 repeats | 3.66 |
+| the same, both, `probes` | 3.45 |
+
+So maps as smooth as those of `nlinv` add little to the noise of an image unless their data are
+much noisier than it. The 6 % are the derivative of the Gauss-Newton step: for the coils' part
+alone it is 18 % off a difference of two runs, with any size of the difference. `linearity`
+shows it (0.19 and 0.27).
+
 ## Next
 
 - Choosing between probes and replicas by cost, several draws at once, a budget (M5).
-- Calibration inside the program: coil maps from the same data (M4).
+- The derivative of a converged Gauss-Newton fit with the curvature it leaves out, and other
+  calibrations inside the program (M4): field maps, shared by several scans.

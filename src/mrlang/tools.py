@@ -47,6 +47,7 @@ from collections.abc import Sequence
 import torch
 
 from ._algebra import Identity
+from ._autograd import recorded
 from ._coarse import coarse_to_fine
 from ._coils import CoilKernels, _resize_centre, kernels_to_maps
 from ._encodings import DynamicNUFFT
@@ -130,6 +131,11 @@ class CoilFit:
         """The maps' root sum of squares, made a coil at a time."""
         if self.slices:
             return torch.stack([one.rss() for one in self._each()])
+        if recorded(self.kernels):  # nothing is written twice
+            maps = kernels_to_maps(
+                self.kernels, self.spatial, oversampling=self.oversampling
+            )
+            return torch.view_as_real(maps).square().sum((0, -1)).sqrt()
         out = torch.zeros(self.spatial, device=self.kernels.device)
         into = torch.empty(self.spatial, dtype=self.kernels.dtype, device=out.device)
         for k in self.kernels:
@@ -148,7 +154,7 @@ class CoilFit:
                 "coils() is of one slice, fit.of_slice(s): several are "
                 "mr.Sense(fit.maps(), sets=True, ...)"
             )
-        scale = self.rss().clamp_(min=1e-12).reciprocal_() if normalized else None
+        scale = self.rss().clamp(min=1e-12).reciprocal_() if normalized else None
         shape = self.spatial if image_shape is None else tuple(image_shape)
         return CoilKernels(self.kernels, shape, self.oversampling, scale)
 
@@ -157,7 +163,7 @@ class CoilFit:
         together ``(slices, coils, y, x)``, as ``Sense(sets=True)`` takes them."""
         if self.slices:
             return torch.stack([one.maps(normalized) for one in self._each()])
-        scale = self.rss().clamp_(min=1e-12).reciprocal_() if normalized else None
+        scale = self.rss().clamp(min=1e-12).reciprocal_() if normalized else None
         return kernels_to_maps(
             self.kernels, self.spatial, oversampling=self.oversampling, scale=scale
         )
@@ -287,7 +293,7 @@ def nlinv(
             E: LinearOperator = Mix(row, onto, axis=1) @ F
         else:
             E = Sampling(mask, G.oshape) @ F
-        size_of_data = float(torch.view_as_real(y).square().sum().sqrt())
+        size_of_data = float(torch.view_as_real(y.detach()).square().sum().sqrt())
     else:
         # The last steps look for what is left of the data once the image is
         # taken off, with little to hold them: a transform good to 1e-3 left the
@@ -297,7 +303,7 @@ def nlinv(
             fine["slice_phase"] = phase.reshape(slices, -1)
         E = DynamicNUFFT(traj[None], G.oshape, **fine)
         # Off the grid BART's data are the gridded images.
-        size_of_data = float(torch.view_as_real(E.H(y)).square().sum().sqrt())
+        size_of_data = float(torch.view_as_real(E.H(y.detach())).square().sum().sqrt())
     size_of_data /= math.sqrt(slices)  # as much for each, as BART has it
     if size_of_data == 0:
         raise ValueError("no data at the centre of k-space")

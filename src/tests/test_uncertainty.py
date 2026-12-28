@@ -9,7 +9,7 @@ import card_on_host
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _parts, _tape, uncertainty
+from mrlang import _parts, _tape, tools, uncertainty
 from mrlang._runtime import moments_library
 from mrlang._unrolled import _tensors
 from mrlang.uncertainty import MERGE, Noisy, covariance, replicas
@@ -782,6 +782,66 @@ def test_a_joint_reconstruction_and_fit(solve):
     # The two are tied by the fit: more signal is a faster decay.
     tied = found.correlation(0, 1).mean(), runs.correlation(0, 1).mean()
     assert min(tied) > 0.3 and abs(float(tied[0] - tied[1])) < 0.05
+
+
+# --- calibration ----------------------------------------------------------------------
+
+# To the end of the fit, whose derivative is that of its last step.
+WHOLE_FIT = {"iters": 32, "alpha_min": 1e-2, "cg_tol": 1e-2}
+
+
+def calibrated():
+    """An image from every second line, with coils found in the middle ones."""
+    n, sizes = 32, torch.linspace(-1, 1, 32)
+    y, x = torch.meshgrid(sizes, sizes, indexing="ij")
+    angles = torch.arange(6)[:, None, None] * math.pi / 3
+    maps = torch.exp(-((y - angles.sin()) ** 2) - (x - angles.cos()) ** 2 + 1j * angles)
+    maps = (maps / torch.linalg.vector_norm(maps, dim=0)).to(torch.complex64)
+    middle, lines = torch.zeros(n, n), torch.zeros(n, n)
+    middle[n // 2 - 8 : n // 2 + 8] = lines[::2] = 1
+    image = 1 + 0.3 * x + 0j
+    scan, first = (mr.Sense(maps, mask=m)(image) for m in (lines, middle))
+    torch.manual_seed(0)
+
+    def program(y, calibration):
+        fit = tools.nlinv(calibration, (n, n), mask=middle, size=16, **WHOLE_FIT)
+        A = mr.Sense(fit.coils(), mask=lines)
+        return mr.cg(A.N, A.H(y), lam=1e-3, iters=40, tol=1e-6).abs()
+
+    return program, scan, first + Noisy(first, 0.02).draw(3, 0, 0)
+
+
+def test_coils_kept_as_kernels_pass_a_gradient_on():
+    """As the same maps written out do."""
+    program, _, first = calibrated()
+    image = torch.randn(32, 32, dtype=torch.complex64)
+
+    def gradient(kept):
+        k = first.clone().requires_grad_()
+        fit = tools.nlinv(k, (32, 32), size=16, iters=3)
+        maps = fit.coils() if kept == "kernels" else fit.maps()
+        return torch.autograd.grad(mr.Sense(maps)(image).abs().square().sum(), k)[0]
+
+    kernels, maps = gradient("kernels"), gradient("maps")
+    assert maps.abs().max() > 0
+    assert float((kernels - maps).norm() / maps.norm()) < 1e-3
+
+
+def test_the_noise_of_a_calibration_scan():
+    """One with ten times the noise of the scan, which then counts.  The derivative of
+    a Gauss-Newton step leaves the curvature of the model out: 6 % low here."""
+    program, scan, first = calibrated()
+    y, k = Noisy(scan, 0.002), Noisy(first, 0.02)
+    found = covariance(program, y, k, probes=100)
+    runs = replicas(program, y, k, count=100)
+    held = covariance(lambda y: program(y, first), y, probes=100)
+    assert max(found.linearity) < 0.25
+
+    def size(c):
+        return float(c.variance(0).mean().sqrt())
+
+    assert abs(size(found) / size(runs) - 1) < 0.12
+    assert size(held) < 0.75 * size(found)
 
 
 # --- the derivative that is used again ------------------------------------------------
