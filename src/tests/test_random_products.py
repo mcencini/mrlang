@@ -17,6 +17,7 @@ import mmap
 import os
 import random
 import sys
+import weakref
 
 import card_on_host
 import mrlang as mr
@@ -24,7 +25,8 @@ import pytest
 import torch
 from mrlang._lattice import Fold
 from mrlang._linop import FFT, Blend, Multiply, Pad, RealPart
-from test_composed import _checked
+from mrlang._shape import Roll
+from test_composed import REFUSED, _checked, _kept, drawn
 
 FIRST, LAST = map(int, os.environ.get("MRLANG_PRODUCTS", "0:16").split(":"))
 LONG = (65, 66, 70, 72, 96, 100, 127, 128, 129, 150, 192, 200)
@@ -53,12 +55,13 @@ def _elsewhere(w, r):
 
 def _at_an_edge(w, front: bool):
     """A copy that ends, or begins, at a page that nobody may touch: a read past it
-    stops the program.  Never given back, some KiB each."""
+    stops the program."""
     if os.name != "posix":
         return w.clone()
     libc = ctypes.CDLL(None)
     libc.mprotect.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
     libc.mmap.restype = ctypes.c_void_p
+    libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
     kinds = [ctypes.c_int] * 3
     libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, *kinds, ctypes.c_long]
     bytes_ = w.numel() * w.element_size()
@@ -70,6 +73,7 @@ def _at_an_edge(w, front: bool):
         assert libc.mprotect(page, PAGE, 0) == 0
     at = begin + PAGE + (0 if front else held - bytes_)
     memory = (ctypes.c_char * bytes_).from_address(at)
+    weakref.finalize(memory, libc.munmap, begin, held + 2 * PAGE)
     return torch.frombuffer(memory, dtype=w.dtype).reshape(w.shape).copy_(w)
 
 
@@ -79,6 +83,7 @@ class Draw:
     def __init__(self, seed: int) -> None:
         self.r = random.Random(seed)
         self.g = torch.Generator().manual_seed(seed)
+        self.made, self.square = [], None
 
     def cplx(self, *shape):
         return torch.randn(shape, dtype=torch.complex64, generator=self.g)
@@ -88,6 +93,32 @@ class Draw:
         return tuple(self.r.choice(n) for n in numbers)
 
     def weight(self, shape):
+        """A new one, or one that the product has already, as a mask of samples that an
+        operator and its adjoint both bring."""
+        again = [f for f in self.made if f.ishape == tuple(shape)]
+        if again and self.r.random() < 0.3:
+            return self.r.choice(again)
+        if self.r.random() < (0.05 if self.square is None else 0.4):
+            return self.near(shape)
+        self.made.append(self.new_weight(shape))
+        return self.made[-1]
+
+    def near(self, shape):
+        """Real weights that begin at one number and go on in other steps."""
+        r, m = self.r, max(shape)
+        if self.square is None or len(self.square) < m:
+            kind = r.choice([torch.float32, torch.bfloat16])
+            self.square = torch.randn(m, m, generator=self.g).to(kind)
+        i, j = r.randrange(len(shape)), r.randrange(len(shape))
+        size = [n if k in (i, j) else 1 for k, n in enumerate(shape)]
+        if i < j:
+            w = self.square[: shape[i], : shape[j]]
+        else:
+            size = [n if k == i else 1 for k, n in enumerate(shape)]
+            w = (self.square[0] if i == j else self.square[:, 0])[: shape[i]]
+        return mr.Diagonal(w.reshape(size), shape)
+
+    def new_weight(self, shape):
         """Alike along some axes, in every way to store it."""
         r = self.r
         size = [n if r.random() < 0.65 else 1 for n in shape]
@@ -395,15 +426,79 @@ def folded(d: Draw) -> list:
     return [*A, *middle, *_turned(A if what < 0.75 else there())]
 
 
-KINDS = {f.__name__: f for f in (long, crowd, volume, few, folded)}
+def around(d: Draw) -> list:
+    """Any small product between a transform and its adjoint. Whether they cancel along
+    an axis depends on what differs there, moves, folds, is cut or becomes real."""
+    r = d.r
+    make = r.choice([_small, _small, _gram, crowd, folded, few])
+    inner = make(d)
+    for _ in range(r.choice([1, 1, 2])):
+        if not inner:
+            return []
+        a, b = inner[0].ishape, inner[-1].oshape
+        k = min(len(a), len(b), 3)
+        axes = [i for i in range(1, k + 1) if a[-i] == b[-i] and a[-i] > 3]
+        axes = [i for i in axes if a[-i] % 2 == 0 and r.random() < 0.7]
+        centered = r.random() < 0.5
+        F = d.transform(a, [len(a) - i for i in axes], centered)
+        other = centered if r.random() < 0.9 else not centered
+        G = _turned(d.transform(b, [len(b) - i for i in axes], other))
+        if r.random() < 0.3:
+            F, G = _turned(d.transform(a, [len(a) - i for i in axes], centered)), G
+            G = d.transform(b, [len(b) - i for i in axes], other)
+        inner = [*F, *inner, *G]
+        if r.random() < 0.3:
+            inner = [d.weight(inner[0].ishape), *inner, d.weight(inner[-1].oshape)]
+    return inner
+
+
+def _small(d: Draw) -> list:
+    return drawn(d.r.randrange(1 << 40), 16)
+
+
+def _gram(d: Draw) -> list:
+    """Packed matrices, kept only where they are not zero, as those of a basis."""
+    r = d.r
+    lead = (*r.choice([(), (2,), (3,)]), r.randint(1, 5))
+    space = d.some((1, 2, 4, 6, 9), (1, 2, 4, 6, 9), (4, 8, 10, 16, 24, 48))
+    shape, axis = (*lead, *space), len(lead) - 1
+    n, behind = shape[axis], shape[axis + 1 :]
+    w = d.cplx(n * (n + 1) // 2, *behind)
+    for j in range(n):
+        w[j + j * (j + 1) // 2].imag.zero_()
+    G = _kept(w, shape, axis, r, d.g)
+    return [*d.weights(shape, 5, 1), G, *d.weights(shape, 5, 1)]
+
+
+def planes(d: Draw) -> list:
+    """Many small planes of a few coils, some of which add up into one image."""
+    r = d.r
+    plane = d.some((4, 6, 8, 12, 16, 20), (4, 6, 8, 10, 16, 24, 30))
+    many, coils = r.choice([7, 12, 24, 40, 64]), r.choice([1, 2, 3, 4, 6])
+    groups = r.choice([1, 1, 2, 3])
+    image = (*((groups,) if groups > 1 else ()), many, *plane)
+    shape = (coils, *image)
+    A = [*d.weights(image, 3, 2), mr.Coils(d.cplx(*shape), image)]
+    A += d.weights(shape, 4, 1)
+    F = d.transform(shape, [len(shape) - 2, len(shape) - 1], r.random() < 0.5)
+    F = F if r.random() < 0.8 else d.transform(shape, [len(shape) - 1], True)
+    A += F
+    middle = d.weights(shape, 1, 3, 2, 1)
+    if r.random() < 0.3:
+        axis = r.randrange(len(shape) - 2)
+        middle.append(d.matrix(shape[axis], shape, axis))
+    if r.random() < 0.15:
+        axis = r.randrange(len(shape))
+        middle.append(Roll(shape, r.randrange(shape[axis]), axis))
+    if groups > 1 and r.random() < 0.4:  # groups into one image too
+        w = d.cplx(groups, many, *plane)
+        back = _turned(F) + [mr.Coils(d.cplx(*shape), image).H]
+        return [*A, *middle, *back, mr.Coils(w, image[1:]).H]
+    return [*A, *middle, *_turned(A)]
+
+
+KINDS = {f.__name__: f for f in (long, crowd, volume, few, folded, around, planes)}
 FAMILIES = os.environ.get("MRLANG_FAMILIES", ",".join(KINDS)).split(",")
-#: The rest is a fault of the kinds above, or of the planner.
-REFUSED = (
-    "a length that the transform does not take",
-    "a matrix across too many images",
-    "images that do not lie at equal distances",
-    "the spatial axes are taken apart",
-)
 
 
 @pytest.fixture(scope="module", params=["processor", "card"])
