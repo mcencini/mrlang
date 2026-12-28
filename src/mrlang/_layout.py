@@ -31,7 +31,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import torch
 
-from . import _apply, _choices, _coils, _cost, _lattice, _runtime, _stream
+from . import _apply, _choices, _coils, _cost, _counts, _lattice, _runtime, _stream
 from ._autograd import live
 from ._call import extension
 from ._field import Strained
@@ -281,7 +281,7 @@ ORDERED: bool | None = None
 SCATTERED: bool | None = None
 
 #: `Maps::Gathered` of arrange.h.
-GATHERED = 2
+COPIED, GATHERED, LENT = 1, 2, 3
 
 #: Every axis, for what may look anywhere.
 EVERY = (1 << 32) - 1
@@ -421,13 +421,11 @@ def _on_card(normal, priors, b: torch.Tensor, applications: int, lend=None):
     solve turns them once: where they lie, if nobody looks (``Lending``); or into a
     copy, which is up to four times the memory and has to be asked for
     (``mr.memory(copies=True)``)."""
-    asked = os.environ.get(
-        "MRLANG_TURNED"
-    )  # 0: never, 1: always a copy, 2: always lent
-    copies = asked == "1" or (asked is None and _stream.copies())
-    lent = lend is not None and asked in (None, "2")
-    lent = lent and (asked == "2" or _cost.lent_on_card(applications))
-    if not (copies or lent) or not isinstance(normal, LinearOperator):
+    # 0: never, 1: with a copy, 2: lent
+    asked, copies = int(os.environ.get("MRLANG_TURNED", -1)), _stream.copies()
+    if not isinstance(normal, LinearOperator):
+        return None
+    if asked == 0 or (asked < 0 and not copies and lend is None):
         return None
     if normal.ishape != tuple(b.shape) or folded(normal, b.device):
         return None
@@ -451,9 +449,12 @@ def _on_card(normal, priors, b: torch.Tensor, applications: int, lend=None):
         return None  # one pass over the image in its own order, as in `one_axis`
     copy = found.maps.numel() * found.maps.element_size()
     spare = _stream.spare(b.device)
-    if copies and _cost.copied_on_card(applications, copy, b.numel(), spare):
+    maps = extension().turned_on_card(
+        *(applications, copy, b.numel(), spare, copies, lend is not None, asked)
+    )
+    if maps == COPIED:
         made, lend = found.normal(), None
-    elif lent:
+    elif maps == LENT:
         kernels = found.around(torch.empty_like(found.maps[:, :1]), found.between)
         if not _runtime.line_kernel(kernels, b.device):
             return None  # before anything is turned
@@ -775,8 +776,15 @@ def outermost(normal: LinearOperator, device) -> LinearOperator | None:
     return made
 
 
-#: How much less a longer grid has to take by the formula to be made.
+#: How much less a longer grid has to take by the formula to be made, and how much more
+#: it may where its slices stay in the card's cache (counts.h, ``plane``): it works in
+#: a third to two fifths less then, and keeps 4 to 16 MiB more for the function.  A40,
+#: 8 coils, told and measured part of the time inside cuFFT: in the cache
+#: 40 x 262 x 256 1.04 and 0.82 (26 MiB for 44), 40 x 164 x 164 1.02 and 0.58,
+#: 40 x 298 x 256 0.95 and 0.72; not in it 40 x 410 x 400 1.00 and 1.24,
+#: 160 x 164 x 160 1.06 and 1.04, 64 x 262 x 256 1.11 and 1.01.
 LONGER = 0.9
+IN_CACHE = 1.05
 
 
 def longer(normal: LinearOperator, device) -> LinearOperator | None:
@@ -833,7 +841,10 @@ def longer(normal: LinearOperator, device) -> LinearOperator | None:
     inside = normal._even() or all(pow(30030, 64, n) == 0 for n in small)
     ways = ("plain", "callbacks") if inside else ("plain",)
     now = min(_choices.predicted(normal, way, device) for way in ways)
-    if _choices.predicted(planned, "lines", device) > LONGER * now:
+    processors = int(_choices.machine(device).processors)
+    cached = len(_counts.lines(planned, processors)) == 1
+    most = IN_CACHE if cached else LONGER
+    if _choices.predicted(planned, "lines", device) > most * now:
         return None
     made = filled(_on_longer(w.float(), small, long, F.centered))
     made._in_lines = True
@@ -894,12 +905,14 @@ def maps_inside(op: LinearOperator, device) -> LinearOperator | None:
             w = as_given(f) if hasattr(f, "weights") else None
             if torch.is_tensor(w) and w.device != device:
                 return None  # streamed in slabs
-        if min(C.kernels.shape[1:]) < 2 or not _taken_on_card(core):
+        if not _taken_on_card(core):
             return None
         C = C.on(device)
     elif len(C.ishape) != 3 or not _cost.made_inside(C.oshape[0], C.ishape):
         return None  # small enough for all maps to be made once and kept
     M = _coils.Made(C)
+    if card and M.thin:
+        return None
     made = [M.H, *factors[1:-1], M]
     if C.scale is not None:
         S = Diagonal(C.scale, C.ishape)
@@ -1347,14 +1360,14 @@ class Flat(_Again):
         #: Whether `around` leaves out the transform along the last axis (`places`).
         self.straight = False
 
-    def said(self, phased: bool = False) -> tuple:
+    def said(self, phased: bool = False, folds: bool = False) -> tuple:
         """What runtime/common/arrange.h asks about it (`Product`)."""
         shape = self.coils, self.count
         maps = 0  # of a place, where a whole solve reads them as they lie
         if self.straight and self.kernels is None and self.maps.device.type == "cuda":
             maps = self.coils * self.maps.element_size() * (1 + self.pairs)
             maps *= math.prod(self.image[-2:])
-        return self.order, self.image, *shape, maps, 0, False, phased
+        return self.order, self.image, *shape, maps, 0, False, phased, folds
 
     def _done(self) -> None:
         self._crossing = None  # it has page-locked memory
@@ -1488,8 +1501,8 @@ class Several(_Again):
         self.corner, self._few = first.corner, {}
         self._once: _Shared | None = None
 
-    def said(self, _phased: bool = False) -> tuple:
-        return self.order, self.image, self.coils, self.count, 0, 0, True, True
+    def said(self, _phased: bool = False, folds: bool = False) -> tuple:
+        return self.order, self.image, self.coils, self.count, 0, 0, True, True, folds
 
     def normal(self, _gathered, phase, to) -> LinearOperator:
         """See ``Flat.normal``: always with a copy of the maps.  Those that the terms

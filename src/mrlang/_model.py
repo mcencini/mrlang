@@ -77,6 +77,12 @@ class SignalModel(NonlinearOperator):
         self._readable = found is not None
         return found
 
+    _ahead = 0  # the unknowns are the last axis
+
+    def _read_for(self, x: torch.Tensor) -> SignalModel:
+        f = self._formula(x)
+        return self if f is None else _Equation(self, f)
+
     def _evaluate(self, x: torch.Tensor) -> torch.Tensor:
         f = self._formula(x)
         return self._frames_first(self.model(x)) if f is None else f.signal(x)
@@ -158,6 +164,21 @@ class SignalModel(NonlinearOperator):
     def __repr__(self) -> str:
         name = getattr(self.model, "__name__", type(self.model).__name__)
         return f"SignalModel({name})"
+
+
+class _Equation(SignalModel):
+    """A signal model read once, for one fit: then it is known to work voxel by voxel,
+    and what it closes over is known for each."""
+
+    def __init__(self, model: SignalModel, formula: _formula.Formula) -> None:
+        super().__init__(model.model)
+        self._read = formula
+
+    def _formula(self, _x: torch.Tensor) -> _formula.Formula:
+        return self._read
+
+    def _voxels(self, axis: int, at: int, _count: int) -> _Equation:
+        return _Equation(self, self._read.narrowed(axis, at))
 
 
 def _series(F: NonlinearOperator, y: torch.Tensor, x0: torch.Tensor):
@@ -825,7 +846,8 @@ class IRGNMBlock(torch.nn.Module):
 
         with torch.no_grad():
             parts = None
-            alike = self.ridge is None or max(self.ridge.shape[-3:], default=1) == 1
+            space = slice(-3, None) if problem.inner._ahead else slice(-4, -1)
+            alike = self.ridge is None or max(self.ridge.shape[space], default=1) == 1
             if self.precond is None and alike:  # in all voxels
                 parts = _fits.plan(problem, x, steps + sum(turns), self.prior)
             if parts is not None:

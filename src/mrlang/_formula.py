@@ -7,6 +7,7 @@ function: ``_equation.py`` says what can be read.
 
 from __future__ import annotations
 
+import copy
 import ctypes
 import functools
 import math
@@ -105,6 +106,12 @@ class Formula:
         self.table, self.outputs, self.maps = nodes.table(), outputs, nodes.maps
         self.unknowns, self.contrasts = unknowns, len(outputs)
         self._key = self.table.numpy().tobytes(), outputs.numpy().tobytes(), unknowns
+
+    def narrowed(self, axis: int, at: int) -> Formula:
+        """This for the voxels from ``at`` on along ``axis``."""
+        few = copy.copy(self)
+        few.maps = [(t, to + at * by[axis], by) for t, to, by in self.maps]
+        return few
 
     def program(self, what: int, first: int, count: int) -> _Program:
         key = hash(self._key), what, first, count

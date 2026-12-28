@@ -512,10 +512,10 @@ def plan(
     if any(a in found.axes for g in terms for a in g.axes):
         return None
     device = _stream._device(device)
-    size = extension().items_at_once(
-        *(device.type == "cuda", found.count, math.prod(found.inner)),
-        *(found.whole, float(vectors), torch.get_num_threads()),
-        _places._many(_places._asked()),
+    solve = device.type == "cuda", torch.get_num_threads(), applications
+    size = extension().items(
+        *(found.count, math.prod(found.inner), found.whole),
+        *((*solve, float(vectors), 0), _places._asked()),
     )
     if not size:
         return None

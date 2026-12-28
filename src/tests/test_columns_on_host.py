@@ -1,6 +1,7 @@
 """A normal operator whose pattern is alike along the readout, a few places of it
 at a time through all coils (runtime/cuda/lines/columns.cuh)."""
 
+import ctypes
 import pathlib
 
 import mrlang as mr
@@ -425,7 +426,7 @@ def test_a_wave_with_a_matrix_a_readout(shape, count, own, tmp_path):
     fn, weights = made
     given = []
     for v in map(resolved, weights):
-        given += [v] if isinstance(v, int) else _memref(v)
+        given += [ctypes.c_int64(v)] if isinstance(v, int) else _memref(v)
     x, full = cplx(count, *shape, seed=1), (2, count, *over)
     A = (
         FFT(full, axes=range(2, d + 1), centred=False)

@@ -294,9 +294,49 @@ maps, which stayed without them. Of 2,892 forms of the shipped libraries four we
 wrong, `J^H F^H K F J` for centred transforms of even sizes, on a processor and a
 card alike. `mr.JointCoils` puts its steps together otherwise and was right.
 
-Not checked: line kernels (`EmitLines.cpp`), signal models, what NVIDIA's compiler
-makes of a card's kernels, and that threads do not write to the same place where the
-result happens to be right.
+`compiler/test/test_line_units.py` takes the kernels of lines (`EmitLines.cpp`), which
+are written from a product as a whole. `line_units.py` reads from the text of each form
+that `tools/build_lines.py` has a kernel for which sizes have to be the same, and
+chooses sizes and numbers. The processor runs the kernel (`src/tests/card_on_host`), and
+its answer has to be the product's to 3e-5 (2e-3 where maps are rounded), unless it says that a size is not for it.
+The units of a processor's library run as `tools/build_lines.py` builds them, and also
+add to their output or write where the input lies if they say that they can, as solvers
+ask of them. A fixed sample of 24 kernels runs with the tests,
+`MRLANG_LINE_UNITS=0:1400` takes all. What this found:
+
+- A kernel of a zero-filled product took its sizes from the first pad and did not look
+  at the last, so with other sizes after than before it wrote outside of its output. It
+  now leaves such a product to the plain kernel.
+- A card's kernel that makes coil maps from their k-space kernels (`half_made.cuh`) goes
+  from one sample to the next by a power of one root, so the matrices of `mri.expand`
+  have to be those of a transform; the operator's definition did not say so. Where a
+  volume has fewer slices than the kernels have samples the first columns were zero,
+  no root could be read, and the image came out as zero. `Made` (`_coils.py`) now leaves
+  those samples out.
+- A processor's kernel for regular undersampling that makes the maps (`made.cuh`) left out
+  the convolution along the readout that samples on ramps add, so the normal operator of
+  such a scan was another one. It now makes the maps of a few coils in full and goes the
+  way of given maps.
+
+Kernels with samples off the grid (`mri.grid`) call the spreading and the reading off,
+which are written by hand.  Where the samples lie is not in the product, so the check
+gives them a random matrix for it, of a random part of the grid.  The transforms, the
+maps, the weights and the rows of a basis around it are held to 3e-5 that way, which the
+approximation of a non-uniform transform would hide.
+
+Signal models (`mri.epg`) have the same kind of check: `test_random_trains_are_the_textbook_ones`
+in `src/tests/test_models.py` plays random trains (pulses, waits, gradients that may take
+no time, samples, spoilers and inversions in any order) to random tissue and compares the
+signal and its derivatives by T1, T2, B1, off-resonance, inversion efficiency and diffusion
+with a textbook simulation in double precision; `compiler/test/test_epg.py` does so for
+the card's version of the kernel.  `MRLANG_TRAINS=first:last` takes others.  4,000 trains found
+one fault: the field was read off the samples, which holds only where order and time
+grow together, although some gradients took no time.
+
+Not checked: the spreading itself (`test_nufft_on_host.py` compares it with direct sums),
+models with exchanging pools, flow and shaped pulses on random trains (fixed ones are
+compared with BlochSim), what NVIDIA's compiler makes of a card's kernels, and that threads do not
+write to the same place where the result happens to be right.
 
 ## Reproducing proof checks
 

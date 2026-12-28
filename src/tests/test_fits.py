@@ -9,6 +9,7 @@ import torch
 from mrlang import _fits
 from mrlang._call import extension
 from mrlang._model import _Problem
+from mrlang._runtime import formula_library
 
 TIMES = torch.linspace(0.004, 0.05, 6)
 SPATIAL = (9, 16, 18)
@@ -183,14 +184,15 @@ def test_how_many_places_a_card_fits_at_once():
     """Of the volumes timed on an A40 the faster way, and what fits into a budget."""
 
     def size(places, plane, budget=8 << 30):
-        return extension().fits_at_once(places, plane, 8, 8, 6.0, budget)
+        said = (0, 1, 2), (places, plane, plane), 8, 8, 0, 0, False, False, False
+        return extension().fits(said, (True, 1, 60, 6.0, budget), -1, -1)
 
-    assert size(192, 192 * 192) == 48
-    assert size(96, 128 * 128) == 48
-    assert size(32, 192 * 192) == 16
+    assert size(192, 192) == 28
+    assert size(96, 128) == 48
+    assert size(32, 192) == 16
     one = 8 * 192 * 192 * (8 + 8 * 8)
-    assert size(192, 192 * 192, 10 * one) <= 10
-    assert size(192, 192 * 192, 0) == 1
+    assert size(192, 192, 10 * one) <= 10
+    assert size(192, 192, 0) == 1
 
 
 PRIORS = {
@@ -227,3 +229,48 @@ def test_a_prior_across_the_places_keeps_the_volume_whole(monkeypatch):
         prior = mr.priors.Wavelet(axes, 0.02)
         assert (_fits.plan(problem_, start, 100, prior) is not None) == taken
     assert _fits.plan(problem_, start, 100, lambda v, step: v) is None
+
+
+@pytest.mark.parametrize("axis", [0, 1, 2])
+@pytest.mark.parametrize("prior", [False, True])
+def test_an_equation_of_the_users(axis, prior, monkeypatch):
+    """What runs as arithmetic of one voxel works voxel by voxel, with the maps that it
+    closes over; the unknowns are real and the last axis."""
+    if formula_library("cpu") is None:
+        pytest.skip("no kernels for signal equations")
+    gain, times = smooth(0.8, 1.2, 1)[..., None], torch.linspace(0.005, 0.05, 6)
+
+    def decay(p):
+        return p[..., :1] * gain * torch.exp(-20 * p[..., 1:] * times)
+
+    M = mr.SignalModel(decay)
+    x = torch.stack([smooth(0.8, 1.2, 2), smooth(0.5, 1.5, 3)], -1)
+    shape = [6, *SPATIAL]
+    shape[1 + axis] = 1
+    mask = (uniform(*shape, seed=12) < 0.7).float()
+    maps = noise(5, *SPATIAL, seed=11) / 2
+    F = mr.Sense(maps, mask=mask, image_shape=(6, *SPATIAL)) @ M
+    y, start = F(x), torch.ones_like(x)
+    how = {"iters": 10, "alpha": 0.5, "redu": 3.0, "alpha_min": 1e-3, "cg_iters": 60}
+    if prior:
+        axes = tuple(a - 4 for a in range(3) if a != axis)
+        how["prior"] = mr.priors.Wavelet(axes, 0.02, joint_axes=(-1,))
+        how |= {"cg_iters": 200, "alpha_min": 0.05}
+        how["ridge"] = torch.tensor([1.0, 0.5])
+    whole, few, made = both(monkeypatch, lambda: mr.irgnm(F, y, start, **how))
+    assert made[0].axis == axis
+    assert rel(few, whole) < 5e-3
+    if not prior:
+        assert rel(few, x) < 2e-2
+
+
+def test_a_function_that_nobody_can_read_keeps_the_volume_whole(monkeypatch):
+    monkeypatch.setenv("MRLANG_PLACES", "4")
+
+    def mixes(p):
+        return torch.cat([p, p.roll(1, 0)], -1)
+
+    maps, mask = noise(5, *SPATIAL), torch.ones(4, 1, *SPATIAL[1:])
+    F = mr.Sense(maps, mask=mask, image_shape=(4, *SPATIAL)) @ mr.SignalModel(mixes)
+    start = torch.ones(*SPATIAL, 2)
+    assert _fits.plan(_Problem(F, F(start)), start, 100) is None
