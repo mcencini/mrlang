@@ -547,18 +547,13 @@ private:
   /// Names whose registers follow each other, -1 for one that nobody reads.
   std::vector<std::vector<int>> blocks;
   std::vector<int> block_of; // a name's, or -1
-  std::vector<int> now;      // the name that a node's value has, mostly its own number
-  std::vector<int> loaded;   // nodes that were read from an array
   std::unordered_map<int, std::vector<int>> parts_of; // a ROWS' that are needed
 
   void step(int op, int to, int a = -1, int b = -1, int c = -1, double k = 0) {
     steps->push_back({uint16_t(op), 0, 0, 0, 0, 0, float(k)});
     const int all[4] = {to, a, b, c};
-    for (int i = 0; i < 4; ++i) {
-      const bool node = op != ROWS && all[i] >= 0 && all[i] < int(now.size()) &&
-                        !(op == LOAD && i == 1) && !(op == STORE && i == 2);
-      names[i].push_back(node ? now[all[i]] : all[i]);
-    }
+    for (int i = 0; i < 4; ++i)
+      names[i].push_back(all[i]);
   }
 
   /// A product that is used once, in a sum: they are one step.
@@ -627,7 +622,6 @@ private:
     done[i] = 1;
     if (n.op == LOAD) {
       ports.push_back({n.a, n.b, n.c});
-      loaded.push_back(i);
       step(LOAD, i, int(ports.size()) - 1);
       return;
     }
@@ -636,8 +630,8 @@ private:
       const std::vector<int> &of = g.lists[n.b];
       for (int a : of) {
         // Worked out where it is read, unless it is so for others, or more than once.
-        if (!g.is(a) && block_of[now[a]] < 0 && std::count(of.begin(), of.end(), a) == 1) {
-          in.push_back(now[a]), block_of[now[a]] = int(blocks.size());
+        if (!g.is(a) && block_of[a] < 0 && std::count(of.begin(), of.end(), a) == 1) {
+          in.push_back(a), block_of[a] = int(blocks.size());
           continue;
         }
         in.push_back(next++);
@@ -652,16 +646,6 @@ private:
           done[p] = 1, block_of[p] = int(blocks.size()) + 1;
       blocks.push_back(std::move(in)), blocks.push_back(std::move(out));
       step(ROWS, int(blocks.size()) - 1, int(blocks.size()) - 2, n.a, n.c);
-      if (sizes[3 * n.a + 2] == TAKEN)
-        return;
-      // What was read from an array is read again after the many rows, so that a card's
-      // threads have room for more voxels during them; not what the rows take themselves.
-      const int own = int(blocks.size()) - 2;
-      const auto kept = std::partition(loaded.begin(), loaded.end(),
-                                       [&](int a) { return block_of[now[a]] != own; });
-      for (auto a = loaded.begin(); a != kept; ++a)
-        done[*a] = 0, now[*a] = next++, block_of.push_back(-1);
-      loaded.erase(loaded.begin(), kept);
       return;
     }
     done[i] = 0;
@@ -786,8 +770,6 @@ private:
 
     out = {};
     steps = &out.steps, next = count;
-    now.resize(count);
-    std::iota(now.begin(), now.end(), 0);
     for (const Store &s : stores) {
       if (!needed[s.node] || (s.port.array < 0 && joins(s.node)))
         continue;
@@ -817,6 +799,8 @@ private:
       out.ports.push_back(s.port);
       step(STORE, -1, from, int(out.ports.size()) - 1);
     }
+    if (!blocks.empty())
+      read_again(out);
     return out.ports.size() < 65536 && registers(out);
   }
 
@@ -840,17 +824,69 @@ private:
     return ends;
   }
 
+  /// Whether names[k][s] is read by step s: a name, not the number of a port.
+  bool read(const Program &out, size_t s, int k) const {
+    const int op = out.steps[s].op;
+    return op != ROWS && names[k][s] >= 0 && !(op == LOAD && k == 1) && !(op == STORE && k == 2) &&
+           !(op == SINCOS && k == 3);
+  }
+
+  /// Beside the many rows of a table reading an array costs nothing, while registers decide
+  /// how many voxels a card's block of threads has.  So what was read is read again
+  /// where it is needed long after; not once a signal is stored, which may be done in the
+  /// memory of the unknowns.
+  void read_again(Program &out) {
+    constexpr int LONG = 16; // steps
+    const std::vector<Step> all = std::move(out.steps);
+    std::vector<int> old[4];
+    for (int k = 0; k < 4; ++k)
+      old[k] = std::move(names[k]), names[k].clear();
+    out.steps.clear();
+    struct Read {
+      int port, name, at;
+    };
+    std::unordered_map<int, Read> held; // by the first name
+    int now = 0;
+    bool stored = false;
+    for (size_t s = 0; s < all.size(); ++s) {
+      out.steps.push_back(all[s]); // so that `read` knows it
+      for (int k = 0; k < 4; ++k)
+        names[k].push_back(old[k][s]);
+      const size_t here = out.steps.size() - 1;
+      int of[4] = {names[0][here], names[1][here], names[2][here], names[3][here]};
+      std::vector<std::pair<int, int>> again; // port and name
+      for (int k = 1; k < 4; ++k) {
+        const auto found = read(out, here, k) ? held.find(of[k]) : held.end();
+        if (found == held.end())
+          continue;
+        Read &r = found->second;
+        if (now - r.at > LONG && !stored) {
+          r.name = next++, block_of.push_back(-1);
+          again.push_back({r.port, r.name});
+        }
+        of[k] = r.name, r.at = now;
+      }
+      out.steps.pop_back();
+      for (int k = 0; k < 4; ++k)
+        names[k].pop_back();
+      for (const auto &r : again)
+        step(LOAD, r.second, r.first);
+      out.steps.push_back(all[s]);
+      for (int k = 0; k < 4; ++k)
+        names[k].push_back(of[k]);
+      if (all[s].op == LOAD && block_of[of[0]] < 0)
+        held[of[0]] = {of[1], of[0], now};
+      stored |= all[s].op == STORE && out.ports[old[2][s]].array == SIGNAL;
+      now += all[s].op == ROWS && sizes[3 * old[2][s] + 2] != TAKEN ? LONG + 1 : 1;
+    }
+  }
+
   /// A register for every name from its first step to its last.
   bool registers(Program &out) {
-    const auto read = [&](size_t s, int k) { // a name, not the number of a port
-      const int op = out.steps[s].op;
-      return op != ROWS && names[k][s] >= 0 && !(op == LOAD && k == 1) && !(op == STORE && k == 2) &&
-             !(op == SINCOS && k == 3);
-    };
     std::vector<int> last(next, -1), at(next, -1), free;
     for (size_t s = 0; s < out.steps.size(); ++s)
       for (int k = 1; k < 4; ++k)
-        if (read(s, k))
+        if (read(out, s, k))
           last[names[k][s]] = int(s);
     for (size_t s = 0; s < out.steps.size(); ++s)
       if (out.steps[s].op == ROWS)
@@ -908,9 +944,9 @@ private:
       uint16_t *const to[4] = {&q.to, &q.a, &q.b, &q.c};
       for (int k = 1; k < 4; ++k)
         if (names[k][s] >= 0)
-          *to[k] = read(s, k) ? uint16_t(at[names[k][s]]) : uint16_t(names[k][s]);
+          *to[k] = read(out, s, k) ? uint16_t(at[names[k][s]]) : uint16_t(names[k][s]);
       for (int k = 1; k < 4; ++k)
-        if (read(s, k) && last[names[k][s]] == int(s))
+        if (read(out, s, k) && last[names[k][s]] == int(s))
           free.push_back(at[names[k][s]]), last[names[k][s]] = -1;
       if (q.op != STORE)
         q.to = taken(names[0][s]);

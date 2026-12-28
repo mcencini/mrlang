@@ -48,11 +48,12 @@ float __device__ __forceinline__ as_float(unsigned bits) {
 #ifdef MRLANG_CARD_ON_HOST
 static float room[TILE / 4];
 #else
-extern __shared__ float room[];
+extern __shared__ __align__(16) float room[];
 #endif
 
-constexpr int TOGETHER = 16; // rows of a table; it has as many as are a multiple of it
-constexpr int STAGE = 1024;  // numbers of a table in shared memory
+constexpr int SOME = 16;    // rows of a table at a time
+constexpr int MORE = 32;    // where only values are asked for; a table has a multiple of it
+constexpr int STAGE = 1024; // numbers of a table in shared memory
 
 /// The function of a table (`Shape`) and its derivative.
 template <int SHAPE> __device__ __forceinline__ void shaped(float x, float &value, float &slope) {
@@ -68,43 +69,50 @@ template <int SHAPE> __device__ __forceinline__ void shaped(float x, float &valu
 }
 
 /// sum += by * the row's numbers, for the voxels of a thread.  All threads read the same.
-template <int V>
-__device__ __forceinline__ void add(float (&sum)[V][TOGETHER], const float (&by)[V],
-                                    const float *row) {
-  float4 w[TOGETHER / 4]; // all are asked for before the first is waited for
+template <int V, int N>
+__device__ __forceinline__ void add(float (&sum)[V][N], const float (&by)[V], const float *row) {
 #pragma unroll
-  for (int j = 0; j < TOGETHER / 4; ++j)
-    w[j] = reinterpret_cast<const float4 *>(row)[j];
+  for (int i = 0; i < N; i += SOME) {
+    float4 w[SOME / 4]; // all are asked for before the first is waited for
 #pragma unroll
-  for (int j = 0; j < TOGETHER / 4; ++j)
+    for (int j = 0; j < SOME / 4; ++j)
+      w[j] = reinterpret_cast<const float4 *>(row + i)[j];
 #pragma unroll
-    for (int v = 0; v < V; ++v) {
-      sum[v][4 * j] += by[v] * w[j].x;
-      sum[v][4 * j + 1] += by[v] * w[j].y;
-      sum[v][4 * j + 2] += by[v] * w[j].z;
-      sum[v][4 * j + 3] += by[v] * w[j].w;
-    }
+    for (int j = 0; j < SOME / 4; ++j)
+#pragma unroll
+      for (int v = 0; v < V; ++v) {
+        sum[v][i + 4 * j] += by[v] * w[j].x;
+        sum[v][i + 4 * j + 1] += by[v] * w[j].y;
+        sum[v][i + 4 * j + 2] += by[v] * w[j].z;
+        sum[v][i + 4 * j + 3] += by[v] * w[j].w;
+      }
+  }
 }
 
-/// And the other way: sum over the rows of `by` times their numbers, to `to(v)`.
-template <int V, class To>
-__device__ __forceinline__ void gather(const float (&by)[V][TOGETHER], const float *row, To to) {
-  float4 w[TOGETHER / 4];
+/// And the other way: sum over the rows of `by` times their numbers, to `to(v)`.  In four
+/// sums: in one, every product would wait for the one before it.
+template <int V, int N, class To>
+__device__ __forceinline__ void gather(const float (&by)[V][N], const float *row, To to) {
+  float sum[V][4] = {};
 #pragma unroll
-  for (int j = 0; j < TOGETHER / 4; ++j)
-    w[j] = reinterpret_cast<const float4 *>(row)[j];
+  for (int i = 0; i < N; i += SOME) {
+    float4 w[SOME / 4];
 #pragma unroll
-  for (int v = 0; v < V; ++v) {
-    float sum = 0.f;
+    for (int j = 0; j < SOME / 4; ++j)
+      w[j] = reinterpret_cast<const float4 *>(row + i)[j];
 #pragma unroll
-    for (int j = 0; j < TOGETHER / 4; ++j) {
-      sum += by[v][4 * j] * w[j].x;
-      sum += by[v][4 * j + 1] * w[j].y;
-      sum += by[v][4 * j + 2] * w[j].z;
-      sum += by[v][4 * j + 3] * w[j].w;
-    }
-    to(v) += sum;
+    for (int j = 0; j < SOME / 4; ++j)
+#pragma unroll
+      for (int v = 0; v < V; ++v) {
+        sum[v][0] += by[v][i + 4 * j] * w[j].x;
+        sum[v][1] += by[v][i + 4 * j + 1] * w[j].y;
+        sum[v][2] += by[v][i + 4 * j + 2] * w[j].z;
+        sum[v][3] += by[v][i + 4 * j + 3] * w[j].w;
+      }
   }
+#pragma unroll
+  for (int v = 0; v < V; ++v)
+    to(v) += (sum[v][0] + sum[v][1]) + (sum[v][2] + sum[v][3]);
 }
 
 /// Rows of a table, wherever they lie: the numbers of each input and output one after
@@ -114,13 +122,13 @@ struct Rows {
   int64_t turns_input, weight_output;
 };
 
-/// `count` rows of a table, TOGETHER at a time, of a step (`Kind`).  `at(r, v)`: register r
-/// of voxel v of this thread.
-template <int SHAPE, int V, class At>
+/// `count` rows of a table, N at a time, of a step (`Kind`).  `at(r, v)`: register r of
+/// voxel v of this thread.
+template <int SHAPE, int N, int V, class At>
 __device__ __forceinline__ void add_rows(const Rows &q, int count, int D, int P, int kind, bool also,
                                          int few, Range wanted, int from, int to, int values, At at) {
-  for (int f = 0; f < count; f += TOGETHER) {
-    float angle[V][TOGETHER] = {}, by[V][TOGETHER] = {}, x[V];
+  for (int f = 0; f < count; f += N) {
+    float angle[V][N] = {}, by[V][N] = {}, x[V];
     const auto of = [&](int r) {
 #pragma unroll
       for (int v = 0; v < V; ++v)
@@ -129,36 +137,36 @@ __device__ __forceinline__ void add_rows(const Rows &q, int count, int D, int P,
 #pragma unroll
     for (int v = 0; v < V; ++v)
       x[v] = 1.f;
-    add<V>(angle, x, q.shift + f);
+    add(angle, x, q.shift + f);
     for (int d = 0; d < D; ++d) {
       const float *const row = q.turns + d * q.turns_input + f;
       of(d);
-      add<V>(angle, x, row);
+      add(angle, x, row);
       if (kind == FORTH)
-        of(D + d), add<V>(by, x, row);
+        of(D + d), add(by, x, row);
     }
     if (kind == BACK)
       for (int p = 0; p < P; ++p)
-        of(D + p), add<V>(by, x, q.weight + p * q.weight_output + f);
+        of(D + p), add(by, x, q.weight + p * q.weight_output + f);
 #pragma unroll
     for (int v = 0; v < V; ++v)
 #pragma unroll
-      for (int j = 0; j < TOGETHER; ++j) {
+      for (int j = 0; j < N; ++j) {
         float slope;
         shaped<SHAPE>(angle[v][j], angle[v][j], slope);
         by[v][j] *= slope;
       }
     if (kind == VALUES || also)
       for (int p = wanted.from; p < wanted.to; ++p)
-        gather<V>(angle, q.weight + p * q.weight_output + f,
+        gather(angle, q.weight + p * q.weight_output + f,
                   [&](int v) -> float & { return at(values + p, v); });
     if (kind == FORTH)
       for (int p = 0; p < few; ++p)
-        gather<V>(by, q.weight + p * q.weight_output + f,
+        gather(by, q.weight + p * q.weight_output + f,
                   [&](int v) -> float & { return at(to + p, v); });
     if (kind == BACK)
       for (int d = 0; d < few; ++d)
-        gather<V>(by, q.turns + d * q.turns_input + f,
+        gather(by, q.turns + d * q.turns_input + f,
                   [&](int v) -> float & { return at(to + d, v); });
   }
 }
@@ -180,29 +188,44 @@ __device__ __forceinline__ void rows(const Table &q, int kind, int few, Range wa
   for (int v = 0; v < V; ++v)
     for (int p = 0; p < out; ++p)
       at(to + p, v) = 0.f;
-  // As many as fit, where that is some for every thread to copy.
   int held = STAGE / columns;
-  held = held >= T ? held / T * T : held / TOGETHER * TOGETHER;
-  if (!held) {
-    const Rows all{q.turns, q.shift, q.weight, q.turns_input, q.weight_output};
-    add_rows<SHAPE, V>(all, q.rows, D, P, kind, also, few, wanted, from, to, values, at);
-    return;
-  }
+  held = held / (held < MORE ? SOME : MORE) * (held < MORE ? SOME : MORE);
+  const auto add_some = [&](const Rows &some, int count) {
+    if (kind == VALUES && held % MORE == 0)
+      add_rows<SHAPE, MORE, V>(some, count, D, P, VALUES, false, few, wanted, from, to, values, at);
+    else
+      add_rows<SHAPE, SOME, V>(some, count, D, P, kind, also, few, wanted, from, to, values, at);
+  };
+  if (!held)
+    return add_some({q.turns, q.shift, q.weight, q.turns_input, q.weight_output}, q.rows);
   const Rows some{stage + held, stage, stage + (1 + D) * held, held, held};
   for (int f = 0; f < q.rows; f += held) {
-    const int left = (q.rows - f + TOGETHER - 1) / TOGETHER * TOGETHER;
-    const int count = left < held ? left : held;
+    const int left = (q.rows - f + MORE - 1) / MORE * MORE;
+    const int count = left < held ? left : held, each = count / 4;
     __syncthreads(); // nobody reads the last ones any more
-    for (int c = 0; c < columns; ++c) {
-      const float *const row = (c == 0   ? q.shift
-                                : c <= D ? q.turns + (c - 1) * q.turns_input
-                                         : q.weight + (c - 1 - D) * q.weight_output) +
-                               f;
-      for (int j = threadIdx.x; j < count; j += T)
-        stage[c * held + j] = row[j];
+    // Four times four numbers a thread are on their way before the first is waited for.
+    constexpr int WAYS = 4;
+    for (int i = threadIdx.x; i < columns * each; i += WAYS * T) {
+      float4 four[WAYS];
+      int place[WAYS];
+#pragma unroll
+      for (int k = 0; k < WAYS; ++k) {
+        const int c = (i + k * T) / each, j = 4 * (i + k * T - c * each);
+        place[k] = c < columns ? c * held + j : -1;
+        if (c < columns)
+          four[k] = *reinterpret_cast<const float4 *>(
+              (c == 0   ? q.shift
+               : c <= D ? q.turns + (c - 1) * q.turns_input
+                        : q.weight + (c - 1 - D) * q.weight_output) +
+              f + j);
+      }
+#pragma unroll
+      for (int k = 0; k < WAYS; ++k)
+        if (place[k] >= 0)
+          *reinterpret_cast<float4 *>(stage + place[k]) = four[k];
     }
     __syncthreads();
-    add_rows<SHAPE, V>(some, count, D, P, kind, also, few, wanted, from, to, values, at);
+    add_some(some, count);
   }
 }
 

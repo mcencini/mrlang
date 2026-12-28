@@ -141,12 +141,12 @@ class Table:
 
     def on(self, device: torch.device, by_input: bool) -> tuple[torch.Tensor, ...]:
         """Turns, shift and weight for the kernels: a row together, or ``by_input`` the
-        rows' numbers for one input or output, sixteen rows at a time."""
+        rows' numbers for one input or output, a multiple of 32 rows."""
         key = device, by_input
         if key not in self._held:
             of = self.of()
             if by_input:
-                more = -len(self.shift) % 16
+                more = -len(self.shift) % 32
                 of = (torch.cat([t, t.new_zeros(more, *t.shape[1:])]) for t in of)
                 of = (t.mT if t.dim() == 2 else t for t in of)
             self._held[key] = tuple(
