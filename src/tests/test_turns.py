@@ -1,6 +1,7 @@
 """Many steps of a block as one loop in C++ (``_turns.py``): the same numbers as the
 steps one after another, and nothing of the caller's is written into."""
 
+import math
 from functools import partial
 
 import mrlang as mr
@@ -117,6 +118,47 @@ def test_the_gradient_of_a_fixed_point_is_one_loop(name, learned, monkeypatch):
     (count, *got), (want, *all_) = results
     assert count == want > 1 and len(got) == len(all_)
     for g, w in zip(got, all_, strict=True):  # of a setting: a small difference
+        assert float((g - w).norm()) <= (1e-2 if w.dim() < 1 else 1e-5) * float(
+            w.norm()
+        )
+
+
+@pytest.mark.parametrize("learned", [False, True])
+@pytest.mark.parametrize("name", ["ist", "pridu", "admm"])
+def test_the_gradient_without_a_tolerance_holds_no_last_term(
+    name, learned, monkeypatch
+):
+    """The gradient of a point is then one state that goes round, but for a step with a
+    linear solve: that may stop early only where it is given a small term."""
+    A, b = problem("cpu", (8, 10, 6))
+    own, on, make, taken, held = _tape.settled, True, _tape._iterating, [], []
+
+    def spy(*args):
+        found = own(*args) if on else None
+        taken.append(found is not None)
+        return found
+
+    def made(*args):
+        found = make(*args)
+        held.append(sum(math.prod(c) for c in found[1].cells))
+        return found
+
+    monkeypatch.setattr(_fixed_point._tape, "settled", spy)
+    monkeypatch.setattr(_tape, "_iterating", made)
+    results = []
+    for on in (True, False):  # noqa: B007
+        block, image = BLOCKS[name](A, (-3, -2, -1)), b.clone().requires_grad_()
+        settings = list(block.parameters()) if learned else []
+        for p in settings:
+            p.requires_grad_()
+        out = mr.FixedPoint(block, 12, 0.0)(A.N, image)
+        out.abs().square().sum().backward()
+        found = [p.grad for p in settings if p.grad is not None]
+        results.append([image.grad, *found])
+    assert taken == [name != "admm", False]
+    # Of one array, the gradient from outside is as large as the last term.
+    assert name == "admm" or held[0] < held[1] + (name == "ist")
+    for g, w in zip(*results, strict=True):
         assert float((g - w).norm()) <= (1e-2 if w.dim() < 1 else 1e-5) * float(
             w.norm()
         )
