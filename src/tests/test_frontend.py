@@ -187,6 +187,7 @@ def test_a_composition_outside_the_catalog_runs_unfused_and_says_so():
 
 def test_a_form_without_any_kernel_is_an_error_that_says_what_to_do(monkeypatch):
     monkeypatch.delenv("MRLANG_JIT", raising=False)
+    monkeypatch.setenv("MRLANG_COMPOSED", "0")  # passes take any such weights
     w = torch.zeros((2,) * 6, dtype=torch.complex64)
     with pytest.raises(mr.MissingKernel, match="tools/build_kernels.py"):
         mr.Diagonal(w, storage=torch.bfloat16)(w)

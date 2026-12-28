@@ -1,7 +1,9 @@
 """Products put together from passes (compose.h, runtime/cuda/lines/any.cu)
 against every factor written out in double precision."""
 
+import itertools
 import math
+import pathlib
 import random
 import sys
 
@@ -268,7 +270,11 @@ def drawn(seed: int, longest: int):
                     w[j + j * (j + 1) // 2] = w[j + j * (j + 1) // 2].real.clone()
                 f = mr.Mix(w, shape, axis, packed=True)
             else:
-                m = r.choice([1, 2, 3, 5, 20]) if images // n < 4 else r.choice([1, 2])
+                m = (
+                    r.choice([1, 2, 3, 5, 20, 70])
+                    if images // n < 4
+                    else r.choice([1, 2])
+                )
                 turned = r.random() < 0.5
                 size, given = (
                     ((n, m), (*shape[:axis], m, *shape[axis + 1 :]))
@@ -348,8 +354,8 @@ def library(request, tmp_path_factory):
     return card_on_host.for_processor(out, "any"), 400, 24
 
 
-def _checked(seed, lib, monkeypatch, longest=24):
-    factors = drawn(seed, longest)
+def _checked(seed, lib, monkeypatch, longest=24, factors=None):
+    factors = factors or drawn(seed, longest)
     monkeypatch.setattr(_composed, "_library", lambda device: _composed._entries(lib))
     op = _Compose(list(reversed(factors)), simple=True)
     made = _composed.composed(op, torch.device("cpu"))
@@ -401,10 +407,6 @@ def test_random_products_are_their_factors_written_out(some, library, monkeypatc
     assert len(refused) < 0.3 * most / 4 + 3, refused
 
 
-if __name__ == "__main__":
-    sys.exit(pytest.main([__file__]))
-
-
 def test_a_pass_more_over_all_coils_is_a_cut_too(monkeypatch):
     """The transforms of all coils hold no more than the data here, and still they are
     written and read once more between two kernels.  Weights alone are no such pass."""
@@ -419,3 +421,118 @@ def test_a_pass_more_over_all_coils_is_a_cut_too(monkeypatch):
     assert _composed._apart(A, torch.device("cpu"))
     small = weighted @ mr.Coils(cplx(4, 1, *n), (2, *n))
     assert not _composed._apart(small, torch.device("cpu"))  # weights alone
+
+
+@pytest.mark.parametrize("rank, frames", [(5, 70), (20, 33), (64, 100), (70, 90)])
+@pytest.mark.parametrize(
+    "what", ["there", "back", "normal", "packed", "summed", "both"]
+)
+def test_matrices_across_many_images(what, rank, frames, library, monkeypatch):
+    """More coefficients than a thread of a card holds in its registers, and as many
+    frames as a basis has."""
+    n, g = (3, 2, 6), torch.Generator().manual_seed(rank)
+    cplx = lambda *s: torch.randn(s, dtype=torch.complex64, generator=g)  # noqa: E731
+    coils, onto = (2, rank, *n), (2, frames, *n)
+    F = [mr.Coils(cplx(2, 1, *n), (rank, *n)), FFT(coils, (3, 4))]
+    if what == "packed":
+        w = cplx(rank * (rank + 1) // 2, *n)
+        for i in range(rank):
+            w[i + i * (i + 1) // 2].imag = 0
+        factors = [*F, mr.Mix(w, coils, 1, packed=True), *(f.H for f in reversed(F))]
+    else:
+        if what in (
+            "summed",
+            "both",
+        ):  # one image that all coefficients have, each its own way
+            F = [mr.Multiply(cplx(2, rank, *n), n)]
+        factors = [*F, mr.Mix(cplx(frames, rank), coils, 1)]
+        factors.append(mr.Diagonal(cplx(frames, *n[:2], 1), onto))
+        if what in ("back", "summed"):
+            factors = [f.H for f in reversed(factors)]
+        elif what in ("normal", "both"):
+            factors += [f.H for f in reversed(factors)]
+    many = rank > 64 and what == "packed"  # it holds them
+    refused = "a matrix across too many images" if many else None
+    assert _checked(rank, library[0], monkeypatch, factors=factors) == refused
+
+
+@pytest.mark.parametrize("way", ["A", "A.H", "A.H A", "A.H A, 3 images"])
+def test_coils_go_through_a_launch_together(way, library, monkeypatch):
+    """A card is given each pass of all coils at once, also where they add up."""
+    n, g = (8, 10, 8), torch.Generator().manual_seed(3)
+    cplx = lambda *s: torch.randn(s, dtype=torch.complex64, generator=g)  # noqa: E731
+    images, coils = (3, *n) if "3" in way else (1, *n), 5
+    lead = (coils, *images)
+    A = [
+        mr.Diagonal(cplx(*n), images),
+        mr.Coils(cplx(coils, 1, *n), images),
+        FFT(lead, (2, 3, 4)),
+        mr.Diagonal(cplx(*n), lead),
+    ]
+    back = [f.H for f in reversed(A)]
+    factors = {"A": A, "A.H": back}.get(way, A + back)
+    assert _checked(3, library[0], monkeypatch, factors=factors) is None
+    op = _Compose(list(reversed(factors)), simple=True)
+    made = _composed.composed(op, torch.device("cpu"))
+    card = library[1] == 40
+    assert made.parts == coils * images[0]
+    assert made.passes >= made.parts * (3 if way in ("A", "A.H") else 5)
+    # Images lie behind each other coil by coil: the coils of an image do not follow
+    # one another in the plan, and a launch has the images of a coil.
+    groups = (1 if images[0] == 1 else coils) if card else made.parts
+    assert made.launches == made.passes // made.parts * groups
+    assert made.moved > 8 * 2 * made.passes * 640 // 2
+
+
+@pytest.mark.parametrize("way", ["A", "A.H"])
+@pytest.mark.parametrize("spatial", [(5,), (3, 4), (2, 3, 5)])
+def test_a_matrix_by_itself_is_a_pass(way, spatial, library, monkeypatch):
+    """Whatever lies before and behind its axis: the axes behind are the image."""
+    g = torch.Generator().manual_seed(len(spatial))
+    w = torch.randn(7, 6, dtype=torch.complex64, generator=g)
+    M = mr.Mix(w, (3, 6, *spatial), axis=1)
+    factors = [M if way == "A" else M.H]
+    assert _checked(1, library[0], monkeypatch, factors=factors) is None
+
+
+def test_a_matrix_without_a_kernel_is_a_pass(library, monkeypatch):
+    """What a card would refuse for want of a kernel."""
+    monkeypatch.setattr(_composed, "_library", lambda _: _composed._entries(library[0]))
+    monkeypatch.setattr(_apply, "_runs", lambda *_: ())
+    monkeypatch.setattr(_apply, "_step", lambda *_: None)
+    w = torch.randn(5, 6, dtype=torch.complex64)
+    M = mr.Mix(w, (3, 6, 4, 9), axis=1)
+    x = torch.randn(3, 6, 4, 9, dtype=torch.complex64)
+    want = torch.einsum("jk,nkyx->njyx", w, x)
+    assert (M(x) - want).abs().max() < 1e-5
+    assert [type(s.op).__name__ for s in _apply._plan(M, x.device).steps] == [
+        "Composed"
+    ]
+
+
+def test_the_maps_of_all_coils_are_not_made_where_few_were_asked_for(library):
+    g = torch.Generator().manual_seed(2)
+    k = torch.randn(6, 3, 3, dtype=torch.complex64, generator=g)
+    K = mr.CoilKernels(k, (8, 12))
+    with mr.memory(slab=2):
+        assert _composed._records(K, torch.device("cpu"), []) is None
+    assert K._bank.made is None
+    assert _composed._records(K, torch.device("cpu"), []) is not None
+
+
+def test_a_header_of_line_kernels_can_be_in_several_units():
+    """A unit is compiled in parts, each of which has the headers: a kernel that is no
+    template would be there several times when they are linked."""
+    files = pathlib.Path(__file__).parents[2].glob("runtime/cuda/lines/*.*h")
+    kernels = [
+        (path.name, line)
+        for path in files
+        for before, line in itertools.pairwise(path.read_text().splitlines())
+        if "__global__" in line.split("//")[0].split("(")[0] and "#" not in line
+        if not before.startswith("template") and "template" not in line
+    ]
+    assert not kernels
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__]))

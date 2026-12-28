@@ -29,20 +29,31 @@ ones the count says nothing.  Exit code 1 if anything is missing or refused.
 """
 
 import argparse
+import atexit
 import collections
 import contextlib
+import functools
 import json
 import math
 import pathlib
 import sys
+import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "src" / "tests"), str(ROOT / "bench")]
 
+import card_on_host  # noqa: E402
 import test_random_encodings as encodings  # noqa: E402
 import torch  # noqa: E402
 import traffic  # noqa: E402
-from mrlang import _apply, _encodings, _lattice, _sampled, _stream  # noqa: E402
+from mrlang import (  # noqa: E402
+    _apply,
+    _composed,
+    _encodings,
+    _lattice,
+    _sampled,
+    _stream,
+)
 
 CHOSEN = "the signal model", "the sets of maps"
 
@@ -173,13 +184,28 @@ class _Said(torch.overrides.TorchFunctionMode):
 
 @contextlib.contextmanager
 def an_a40():
-    """``traffic.an_a40``, with whatever is made there."""
+    """``traffic.an_a40``, with whatever is made there.  Passes are planned by the unit
+    that a card has, compiled for this machine."""
     launch, _sampled._launch = _sampled._launch, lambda *_, **__: None
+    library, _composed._library = _composed._library, lambda _device: _passes()
     try:
         with traffic.an_a40() as device, _Said():
             yield device
     finally:
-        _sampled._launch = launch
+        _sampled._launch, _composed._library = launch, library
+
+
+@functools.cache
+def _passes():
+    unit = card_on_host.RUNTIME / "cuda" / "lines" / "any.cu"
+    return _composed._entries(card_on_host.lines(_built(), unit))
+
+
+@functools.cache
+def _built() -> pathlib.Path:
+    folder = tempfile.TemporaryDirectory()
+    atexit.register(folder.cleanup)
+    return pathlib.Path(folder.name)
 
 
 @contextlib.contextmanager
@@ -204,8 +230,8 @@ def segments():
         _encodings._segments_together = together
 
 
-def of_one(seed: int, card: bool) -> dict:
-    at, arrays = encodings.draw(seed)
+def of_one(seed: int, card: bool, long: bool = False) -> dict:
+    at, arrays = (encodings.drawn_long if long else encodings.draw)(seed)
     # What a user leaves to mrlang: the tests force these to reach every way.
     at |= {k: v for k, v in {"form": "auto", "toeplitz": True}.items() if k in at}
     with segments() as kept:
@@ -233,6 +259,7 @@ def main() -> None:
     p.add_argument("start", type=int)
     p.add_argument("stop", type=int)
     p.add_argument("--card", action="store_true")
+    p.add_argument("--long", action="store_true", help="many frames and coefficients")
     p.add_argument("--list", action="store_true", help="every kind with its seeds")
     p.add_argument("--json", type=pathlib.Path)
     args = p.parse_args()
@@ -240,7 +267,7 @@ def main() -> None:
     rows, planned, errors = {}, 0, []
     for seed in range(args.start, args.stop):
         try:
-            rows[seed] = of_one(seed, args.card)
+            rows[seed] = of_one(seed, args.card, args.long)
             planned += 1
         except NotImplementedError:
             pass  # a mix that no scan makes
