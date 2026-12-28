@@ -302,8 +302,10 @@ Two things kept the planner from the faster way at 255^3 (8 coils, A40) in a bud
 512 MiB: CG took 359 ms with the plain kernels and 479 with callbacks, and the process
 held the same, 961 and 964 MiB. The plain kernel for eight coils at once does not fit, and
 the planner never asked about one coil at a time, which is how it runs it
-(`_choices.calls`). And 255 has a prime above 13: a callback at an end of such a transform
-costs cuFFT about two more trips through memory (`callbacks` in `runtime/common/counts.h`).
+(`_choices.calls`). And 255 is odd with a prime above 13: a callback at an end of such a
+transform costs cuFFT about two more trips through memory (`callbacks` in
+`runtime/common/counts.h`). Even lengths with such a prime gain by callbacks (40 x 262 x 262
+7.9 to 5.7 ms), and so do odd ones without. Why cuFFT does so is not known.
 
 ## A transform on its own
 
