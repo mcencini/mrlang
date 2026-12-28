@@ -219,13 +219,17 @@ class FewSamples:
         most = (cls.KNOWN if known else cls.MOST)[kind]
         return math.prod(first.samples) <= most * spatial[0]
 
-    def call(self) -> tuple:
-        """The module's entry, and what follows its arguments."""
+    def entry(self):
+        """The module's."""
+        kind = self.weights.device.type
+        return getattr(series_library(kind), f"mrlang_{kind}_samples")
+
+    def stream(self) -> tuple:
+        """What follows the arguments of an entry."""
         device = self.weights.device
-        run = getattr(series_library(device.type), f"mrlang_{device.type}_samples")
         if device.type != "cuda":
-            return run, ()
-        return run, (torch.cuda.current_stream(device).cuda_stream,)
+            return ()
+        return (torch.cuda.current_stream(device).cuda_stream,)
 
 
 class FewSamplesNormal(LinearOperator):
@@ -233,10 +237,12 @@ class FewSamplesNormal(LinearOperator):
     ``maps``, ``(count, *spatial)``, or, for a number of coils, the images of each,
     ``(coils, count, *spatial)``.
 
-    With ``between``, on the host, ``J.H @ E.H @ E @ J`` for the derivative ``J`` whose
-    kernels these are, added to what it is given: they run on some rows and images at a
-    time, inside the encodings, so that the images stay in the cache.  From the memory
-    and back to it these took a quarter more time (4 CPU cores, 192 x 192, 8 coils)."""
+    With ``between``, ``J.H @ E.H @ E @ J`` for the derivative ``J`` that these kernels
+    are, added to what it is given.  On the host they run on some rows and images at a
+    time, inside the encodings, so that the images stay in the cache; from the memory
+    and back to it these took a quarter more time (4 CPU cores, 192 x 192, 8 coils).
+    On a card the compiler writes the model into the encoding's own kernel
+    (`Between.spokes`), and one launch takes all images."""
 
     _native = True
     _label = "rows transformed, samples summed from row to row, no grid held"
@@ -258,18 +264,27 @@ class FewSamplesNormal(LinearOperator):
         if isinstance(maps, torch.Tensor):
             self.maps = maps.resolve_conj().to(torch.complex64).contiguous()
             self.coils, lead = len(maps), (self.count,)
-        if between is not None:
-            lead = (between.maps + maps,)
-            self.made, self.gathered = (
-                _kernels(between.in_parts(gather, self.TOGETHER))
-                for gather in (False, True)
-            )
-        self.ishape = self.oshape = (*lead, few.rows, few.columns)
-        #: The samples of these images.
-        self.samples = (self.count, self.coils, few.samples)
         # There and back at once on the host, where a few images at a time stay in
         # the cache.
         self.at_once = few.weights.device.type == "cpu"
+        self.entry = few.entry() if between is None or self.at_once else None
+        if between is not None:
+            lead = (between.maps + maps,)
+            if self.at_once:
+                self.made, self.gathered = (
+                    _kernels(between.in_parts(gather, self.TOGETHER))
+                    for gather in (False, True)
+                )
+            else:
+                self._inside(between.spokes())
+        self.ishape = self.oshape = (*lead, few.rows, few.columns)
+        #: The samples of these images.
+        self.samples = (self.count, self.coils, few.samples)
+
+    def _inside(self, kernel: tuple) -> None:
+        """Takes a kernel with the model inside."""
+        self.at_once, self.entry = False, kernel[0]
+        self.made = self.gathered = _kernels([kernel])
 
     @property
     def H(self) -> LinearOperator:
@@ -283,6 +298,8 @@ class FewSamplesNormal(LinearOperator):
         if self.maps is not None:
             words["S"] = self.maps.data_ptr()
         if self.between is not None:
+            if not self.at_once:  # nobody makes the coils' images apart
+                words["S"] = self.between.S.data_ptr()
             words["made"] = ctypes.addressof(self.made[0])
             words["gathered"] = ctypes.addressof(self.gathered[0])
             words |= {"kernels": len(self.made[0]), "together": self.TOGETHER}
@@ -295,10 +312,9 @@ class FewSamplesNormal(LinearOperator):
         """From images to samples, or from either to images, which may be the same.
         ``ways``: there, back, and whether the way back is of the samples times their
         energy."""
-        run, stream = self.few.call()
         problem = self._problem(*ways)
         at = (x.data_ptr(), None, y.data_ptr(), None, ctypes.byref(problem))
-        if run(*at, *stream):
+        if self.entry(*at, *self.few.stream()):
             raise RuntimeError("the samples of a series could not be computed")
         return y
 
@@ -318,7 +334,7 @@ class FewSamplesNormal(LinearOperator):
         return self.run(d, y, False, True, True)
 
     def _as_steps(self, program, x: int, y: int) -> None:
-        run, stream = self.few.call()
+        run, stream = self.entry, self.few.stream()
 
         def step(at: int, to: int, there: bool, back: bool) -> None:
             problem = self._problem(there, back, True)

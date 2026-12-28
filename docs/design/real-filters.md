@@ -1,0 +1,89 @@
+# Filters of real images in k-space
+
+A susceptibility map makes a field: `W @ F.H @ Diagonal(dipole) @ F @ mr.RealImage(None, shape)`,
+with the magnitude or a mask as weights `W`. The map is real, the field is real, and so is every
+image in between. The normal operator of such an encoding is a chain
+
+    y = v_m  F^-1 h_m F  v_(m-1) ... F^-1 h_1 F  v_0 x
+
+of filters and weights, and `cg` and `admm` run it on the real image alone
+(`runtime/real_filter.h`, `src/mrlang/_real_filter.py`). Nothing is asked of the user: `_real.halved`,
+which looks for an image known to be real, finds the chain among the factors. Laplacians and
+convolutions with real kernels are the same thing.
+
+## Half a spectrum in the image's own memory
+
+A row of `n` real numbers is `n / 2` complex ones, `x[2j] + i x[2j+1]`. Their transform, put apart
+(Numerical Recipes, section 12.3), gives the frequencies 1 to `n / 2 - 1`. Those at 0 and `n / 2`
+are real numbers and share the first place as `c_0 + i c_(n/2)`, so that the spectrum takes exactly
+the memory of the row. The usual layout, `n / 2 + 1` places, is an array of its own.
+
+Transforms along the other axes are complex ones and take the first column as any other. Only the
+function has to tell its two parts again: they are spectra of two real images, so the frequencies `k`
+and `-k` of the other axes together give both (`first_column`).
+
+The result's memory is the only array. It may be the image's own.
+
+## Passes
+
+| | one filter, three axes | each further filter |
+| --- | --- | --- |
+| processor | planes: rows, y. Columns along z: there, times the function, back. Planes: y, rows | 2 more |
+| card | rows; y; z there and back; y back; rows back | 4 more |
+
+The end of one filter, the weights and the start of the next are one pass. The processor does it
+within a plane in a core's cache, the card within rows in a block's shared memory, by the transform
+of the line kernels (`lines/transform.h`). That one leaves frequencies in an order of its own; the pass along z
+asks `order` which they are. Rows are put in their natural order, where `k` and `n / 2 - k` are found
+together.
+
+## What is taken
+
+- Transforms over the last one, two or three axes, the last one of an even length; on a card of lengths that
+  its lines take: even along the other axes and a multiple of four along the last, no prime factor over 31.
+- Real weights and functions in float32, complex functions in complex64; broadcast as `Diagonal` does.
+  The same array twice, as `D.H @ D` has it, is squared as it is read and stays one array.
+- `h(-k) = conj h(k)`, checked once to rounding. A filter alone may have any function: between two real
+  images only `(h(k) + conj h(-k)) / 2` is left of it. In a chain of several, an image that is no longer
+  real would go on into the next filter, so there the complex kernels stay.
+
+A dipole for a main field that is not along an axis of the image, sampled on an even grid, is not
+symmetric at the highest frequencies, whose negatives are not on the grid. Its weighted normal operator
+goes on complex images, until the function is made symmetric there.
+
+Weights that require a gradient, functions in half precision, and a known phase about the image take
+the complex kernels too. FISTA keeps complex images.
+
+## Times
+
+Processor, Xeon 2.1 GHz, 4 threads, AVX-512, oneMKL; ms / MiB beyond image, function and weights, the
+result included (`src/tests/bench_real_filter.py`). `complex`: mrlang's kernels for complex
+images; `rfftn`: PyTorch.
+
+| | pairs | complex | rfftn |
+| --- | --- | --- | --- |
+| 256 x 256 x 256, one filter | 48 / 64 | 74 / 129 | 96 / 193 |
+| two filters and weights | 82 / 64 | 233 / 256 | 180 / 257 |
+| 192 x 256 x 160, one filter | 17 / 30 | 30 / 60 | 31 / 91 |
+| two filters and weights | 33 / 30 | 93 / 120 | 52 / 121 |
+| 384 x 384 x 128, one filter | 62 / 72 | 85 / 144 | 117 / 218 |
+| two filters and weights | 122 / 72 | 258 / 288 | 187 / 290 |
+| 320 x 320 x 240, one filter | 62 / 94 | 129 / 188 | 130 / 283 |
+| two filters and weights | 121 / 94 | 370 / 375 | 272 / 376 |
+
+The results agree to 5e-7.
+
+An A40 (b73309ed), ms / MiB; `pairs before`: the kernels for pairs that this one replaces.
+
+| | pairs | pairs before | complex | rfftn |
+| --- | --- | --- | --- | --- |
+| 256 x 256 x 256, one filter | 1.71 / 64 | 2.81 / 256 | 2.12 / 128 | 3.89 / 193 |
+| two filters and weights | 3.26 / 64 | 8.16 / 256 | 7.49 / 256 | 7.14 / 257 |
+| 192 x 256 x 160, one filter | 1.08 / 30 | 1.38 / 120 | 1.07 / 60 | 1.50 / 91 |
+| two filters and weights | 2.03 / 30 | 3.93 / 120 | 3.61 / 120 | 2.84 / 121 |
+| 384 x 384 x 128, one filter | 2.53 / 72 | 4.30 / 288 | 3.61 / 144 | 5.04 / 220 |
+| two filters and weights | 4.86 / 72 | 10.91 / 288 | 10.06 / 288 | 8.82 / 292 |
+| 320 x 320 x 240, one filter | 2.85 / 94 | 5.19 / 376 | 4.17 / 188 | 6.39 / 283 |
+| two filters and weights | 5.31 / 94 | 13.10 / 376 | 12.10 / 376 | 11.32 / 377 |
+
+The results agree to 7e-7.

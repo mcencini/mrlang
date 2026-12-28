@@ -89,15 +89,11 @@ def scan(n: int, coils: int, spokes: int, noise: float, even: float, device: str
 def in_pytorch(A, G, y, theta, step):
     """A step of the descent by PyTorch alone, but for the function it multiplies
     with."""
-    maps = A._factors()[-1].weights
-    n, N = G.shape[0], mr.NUFFT(
-        next(f for f in A._factors() if isinstance(f, mr.NUFFT)).traj * 2,
-        [2 * k for k in G.shape],
-        upsampling=2.0,
-    )
-    M = torch.fft.fftn(
-        torch.fft.ifftshift(N.H(torch.ones(N.oshape, device=y.device) + 0j))
-    ).real
+    F, C = A._factors()
+    n, N = G.shape[0], mr.NUFFT(F.traj * 2, [2 * k for k in G.shape], upsampling=2.0)
+    # The normal operator sees the weights of the samples squared.
+    maps, seen = C.weights, F.weights.abs().square() + 0j
+    M = torch.fft.fftn(torch.fft.ifftshift(N.H(seen.expand(N.oshape)))).real
     b, theta = A.H(y), theta.clone().requires_grad_()
     image, adam = Reference(G, y.device), torch.optim.Adam([theta], lr=step)
 
@@ -111,10 +107,10 @@ def in_pytorch(A, G, y, theta, step):
     v = torch.randn_like(b)  # sets the scale of the transforms
     want, got = A.N(v), normal(v)
     M *= float(torch.vdot(got.flatten(), want.flatten()).real / got.norm() ** 2)
-    print(
-        "the two normal operators differ by",
-        float((normal(v) - want).norm() / want.norm()),
-    )
+    off = float((normal(v) - want).norm() / want.norm())
+    print("the two normal operators differ by", off)
+    if not off < 5e-3:
+        raise RuntimeError("PyTorch's descent would solve another problem")
 
     def go():
         adam.zero_grad()

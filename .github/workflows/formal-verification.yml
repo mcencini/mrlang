@@ -43,10 +43,17 @@ jobs:
       - name: Check proofs with pinned Mathlib
         run: |
           lean --version
-          lake exe cache get Mathlib.Data.Complex.Basic \
+          lake exe cache get Mathlib.Data.Complex.Module \
             Mathlib.Algebra.BigOperators.Ring.Finset \
             Mathlib.Algebra.BigOperators.Group.Finset.Sigma \
             Mathlib.Algebra.Star.BigOperators \
-            Mathlib.Data.Fintype.Basic
+            Mathlib.Data.Fintype.Basic \
+            Mathlib.Data.Complex.BigOperators \
+            Mathlib.Analysis.SpecialFunctions.Trigonometric.Basic \
+            Mathlib.Tactic.LinearCombination \
+            Mathlib.Algebra.BigOperators.Fin \
+            Mathlib.Algebra.GeomSum \
+            Mathlib.Analysis.SpecialFunctions.Complex.Log
           lake build
           lake env lean MriVerification.lean
+          lake env lean MriVerification/PlaceLanes.lean
