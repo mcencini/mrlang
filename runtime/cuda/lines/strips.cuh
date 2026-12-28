@@ -216,37 +216,44 @@ MRLANG_DEVICE void strip_block(const Columned& f, const Piece& p, const Map& map
 
 		double sum = 0.;
 
-		each([&](unsigned i, unsigned c, unsigned j) {
+		if (nullptr != f.scale)
+			each([&](unsigned i, unsigned c, unsigned j) {
 
-			if (x0 + c >= p.places)
-				return;
+				const float scale = (x0 + c < p.places) ? f.scale[j * rows + from + c] : 1.f;
 
-			const float scale = (nullptr != f.scale) ? f.scale[j * rows + from + c] : 1.f;
+				MRLANG_UNROLL
+				for (unsigned r = 0; r < R; r++)
+					held[i][r] = cscale(held[i][r], scale);
+			});
 
-			MRLANG_UNROLL
-			for (unsigned r = 0; r < R; r++) {
+		/* A thread's entries: `g` of the image, `to` of the answer. */
+		const auto entries = [&](const auto& run) {
 
-				held[i][r] = cscale(held[i][r], scale);
+			each([&](unsigned i, unsigned c, unsigned j) {
 
-				if (nullptr != f.down.b) {
+				if (x0 + c >= p.places)
+					return;
 
-					const size_t g = r * f.between[0] + j * rows + from + c;
+				MRLANG_UNROLL
+				for (unsigned r = 0; r < R; r++)
+					run(i, r, r * f.between[0] + j * rows + from + c, r * f.between[1] + j * rows + from + c);
+			});
+		};
 
-					f.down(g, f.down.z[g], held[i][r]);
-					continue;
-				}
+		if (nullptr != f.down.b) {
 
-				cplx* const to = f.dst + r * f.between[1] + j * rows + from + c;
+			stepped(f.down, held, entries);
 
-				if (p.adds)
-					held[i][r] = cadd(*to, held[i][r]);
+		} else {
 
-				if (nullptr != f.last.p)
-					sum += f.last(r * f.between[0] + j * rows + from + c, held[i][r]);
+			if (p.adds)
+				entries([&](unsigned i, unsigned r, size_t, size_t to) { held[i][r] = cadd(f.dst[to], held[i][r]); });
 
-				*to = held[i][r];
-			}
-		});
+			if (nullptr != f.last.p)
+				entries([&](unsigned i, unsigned r, size_t g, size_t) { sum += f.last(g, held[i][r]); });
+
+			entries([&](unsigned i, unsigned r, size_t, size_t to) { f.dst[to] = held[i][r]; });
+		}
 
 		f.last.total(sum, reinterpret_cast<double*>(smem), y * ((p.places + T - 1) / T) + bx, tid, nthreads);
 	}

@@ -138,6 +138,35 @@ MRLANG_DEVICE unsigned fallen(const Folded& f, unsigned b, unsigned m, unsigned 
 	return (unsigned)(outer * f.N[1] + inner);
 }
 
+/* A thread's values into the answer; its part of a solver's sum.  All that is read comes
+ * before the first store: a compiler keeps the order of a store and a load through another
+ * pointer, and a thread would wait for the memory once for every value. */
+template <unsigned N>
+MRLANG_DEVICE double stored(const Folded& f, const size_t (&g)[N], cplx (&v)[N])
+{
+	double total = 0.;
+
+	if (f.adds) {
+
+		MRLANG_UNROLL
+		for (unsigned m = 0; m < N; m++)
+			v[m] = cadd(v[m], f.dst[g[m]]);
+	}
+
+	if (nullptr != f.last.p) {
+
+		MRLANG_UNROLL
+		for (unsigned m = 0; m < N; m++)
+			total += f.last(g[m], v[m]);
+	}
+
+	MRLANG_UNROLL
+	for (unsigned m = 0; m < N; m++)
+		f.dst[g[m]] = v[m];
+
+	return total;
+}
+
 /* All of it, or one half: from the image to the lines that were acquired, of some
  * coils, which lie along the readout, or from there back to the image. */
 enum Half { BOTH, THERE, BACK };
@@ -335,6 +364,9 @@ MRLANG_DEVICE void folded_block(const Folded& f, Kind l, const cplx* table, cons
 			if (x0 + c >= f.nx)
 				continue;
 
+			size_t g[B * M];
+			cplx v[B * M];
+
 			MRLANG_UNROLL
 			for (unsigned b = 0; b < B; b++) {
 
@@ -342,18 +374,12 @@ MRLANG_DEVICE void folded_block(const Folded& f, Kind l, const cplx* table, cons
 				for (unsigned m = 0; m < M; m++) {
 
 					cplx phase;
-					const size_t g = fallen(f, b, m, row, j, &phase) * f.nx + x0 + c;
-					cplx v = cscale(cmulc(h.out[b][m], phase), f.scale);
-
-					if (f.adds)
-						v = cadd(v, f.dst[g]);
-
-					if (nullptr != f.last.p)
-						total += f.last(g, v);
-
-					f.dst[g] = v;
+					g[b * M + m] = fallen(f, b, m, row, j, &phase) * f.nx + x0 + c;
+					v[b * M + m] = cscale(cmulc(h.out[b][m], phase), f.scale);
 				}
 			}
+
+			total += stored(f, g, v);
 		}
 
 		f.last.total(total, reinterpret_cast<double*>(smem), bx + (size_t)row * ((f.nx + T - 1) / T), tid, nthreads);
@@ -400,23 +426,13 @@ struct Places {
 
 	MRLANG_DEVICE double store(const Folded& f, const cplx* out) const
 	{
-		double total = 0.;
+		cplx v[M];
 
 		MRLANG_UNROLL
-		for (unsigned m = 0; m < M; m++) {
+		for (unsigned m = 0; m < M; m++)
+			v[m] = cscale(cmulc(out[m], phase[m]), f.scale);
 
-			cplx v = cscale(cmulc(out[m], phase[m]), f.scale);
-
-			if (f.adds)
-				v = cadd(v, f.dst[g[m]]);
-
-			if (nullptr != f.last.p)
-				total += f.last(g[m], v);
-
-			f.dst[g[m]] = v;
-		}
-
-		return total;
+		return stored(f, g, v);
 	}
 };
 

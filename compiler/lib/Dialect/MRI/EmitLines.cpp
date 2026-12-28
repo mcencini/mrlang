@@ -3152,8 +3152,8 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
          << "\t\t\t\tx[c] = cadd(x[c], " << (J.complex ? "cmulc" : "cscale") << "(part[c], " << weightAt << "));\n"
          << "\t\t}\n\t\t}\n\t}\n#endif\n";
     }
-    // The same in two steps, for a sum that stays in shared memory until the
-    // last coil (plane.cuh).
+    // The same in steps, for a sum that stays in shared memory until the last coil
+    // (plane.cuh), where a thread reads for some values before it writes them.
     if (cached) {
       os << "#ifdef MRLANG_LINES_MANY\n"
          << "\tMRLANG_DEVICE cplx part(size_t g, cplx v, unsigned line, "
@@ -3171,11 +3171,11 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
         os << "\t\treturn cscale(v, r.scale);\n\t}\n";
         kept = nullptr;
       }
-      os << "\tMRLANG_DEVICE double whole(size_t g, cplx v) const\n\t{\n"
-         << "\t\tcplx now = r.adds ? cadd(r.dst[g], v) : v;\n"
-         << "\t\tconst double part = (nullptr != r.last.p) ? r.last(g, now) : "
-            "0.;\n\n"
-         << "\t\tr.dst[g] = now;\n\t\treturn part;\n\t}\n#endif\n";
+      os << "\tMRLANG_DEVICE cplx whole(size_t g, cplx v, double& sum) const\n\t{\n"
+         << "\t\tcplx now = r.adds ? cadd(r.dst[g], v) : v;\n\n"
+         << "\t\tif (nullptr != r.last.p)\n\t\t\tsum += r.last(g, now);\n\n"
+         << "\t\treturn now;\n\t}\n"
+         << "\tMRLANG_DEVICE void put(size_t g, cplx v) const { r.dst[g] = v; }\n#endif\n";
     }
     os << "};\n\n";
 

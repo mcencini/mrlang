@@ -434,11 +434,8 @@ struct Ahead {
 		MRLANG_DEVICE cplx part(size_t g, cplx v, unsigned, unsigned, unsigned) const { return cmulc(v, r.map(0, r.at + g)); }
 		MRLANG_DEVICE cplx part_kept(size_t, cplx v, unsigned, unsigned, unsigned, const cplx* slot) const { return cmulc(v, *slot); }
 
-		MRLANG_DEVICE double whole(size_t g, cplx v) const
-		{
-			r.dst[g] = v;
-			return 0.;
-		}
+		MRLANG_DEVICE cplx whole(size_t, cplx v, double&) const { return v; }
+		MRLANG_DEVICE void put(size_t g, cplx v) const { r.dst[g] = v; }
 	};
 
 	Run a;

@@ -108,6 +108,30 @@ bool by_rank(size_t rank, const Run& run)
 	}
 }
 
+/* The step at all of a thread's entries, which `entries` runs through, with the answer in
+ * `held`: read first, then written.  Between a write and a read through another pointer a
+ * compiler keeps the order, so a thread that takes one entry after another waits for the
+ * memory once for each.  `old`: the image, where the thread still has it. */
+template <unsigned N, unsigned R, class Entries>
+MRLANG_DEVICE void stepped(const Descent& down, cplx (&held)[N][R], const Entries& entries, const cplx (&old)[N][R])
+{
+	entries([&](unsigned i, unsigned r, size_t g, size_t) {
+
+		held[i][r] = cadd(cscale(old[i][r], down.of_z), cadd(cscale(held[i][r], down.of_answer), cscale(down.b[g], down.of_b)));
+	});
+
+	entries([&](unsigned i, unsigned r, size_t g, size_t) { down.z[g] = held[i][r]; });
+}
+
+template <unsigned N, unsigned R, class Entries>
+MRLANG_DEVICE void stepped(const Descent& down, cplx (&held)[N][R], const Entries& entries)
+{
+	cplx old[N][R];
+
+	entries([&](unsigned i, unsigned r, size_t g, size_t) { old[i][r] = down.z[g]; });
+	stepped(down, held, entries, old);
+}
+
 #endif
 
 } // namespace mrlang_lines

@@ -467,6 +467,16 @@ back (`there_and_back`, `lines/between.h`), 16 or 8 a thread at once, and that a
 trips through shared memory. Loads of image, maps and grid go through `ahead`, 4 at once; 8
 gained nothing more.
 
+The last stores of a kernel wait in the same way where they also read: the maps, the answer
+so far, a solver's vectors. A compiler keeps the order of a store and of a load through another
+pointer, so "read, add, write" for one value after another is one wait for each, even in a loop
+that is unrolled. A solver's step in the last store of T2 shuffling (16 values a thread) read
+as little as was counted and still was slower than a pass of its own (192³, rank 4: 25.1 for
+24.2 ms). The kernels that hold all coils of their places (`strips.cuh`, `series.cuh`,
+`fold.cuh`) and those with a plane in the cache (`plane.cuh`) now read for all of a thread's
+values, or for 4, before the first of them is written. `nvcc -ptx` shows the order of loads and
+stores without a card.
+
 One pass, 192³ and 256³, a coil, ms:
 
 | | before | now | without the card's memory |
