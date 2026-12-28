@@ -279,6 +279,8 @@ def _once(code: str, target: Target) -> str:
     """Functions that many kernels have (LowerWavelet.cpp) marked so that a library
     keeps one of each, and does not show it."""
     if target.suffix == ".dylib":  # the linker does so by itself
+        # Taken off first: a form's code comes here twice (`_parts_once`).
+        code = code.replace("define linkonce_odr hidden ", "define linkonce_odr ")
         return _SHARED.sub(r"define linkonce_odr hidden \1 {", code)
     seen = "" if target.suffix == ".dll" else "hidden "
     names = "".join(f"${m[2]} = comdat any\n" for m in _SHARED.finditer(code))
@@ -335,6 +337,9 @@ def _ir(
     if kind == "cpu":  # and its temporaries' memory (runtime/cpu/scratch.cpp)
         code = code.replace("@malloc(", "@mrlang_take(")
         code = code.replace("@free(", "@mrlang_give(")
+        # A processor without the instruction calls the C library, and Windows' has no
+        # `roundeven`.  `rint` is the same number: nobody changes the rounding mode.
+        code = code.replace("@llvm.roundeven.", "@llvm.rint.")
         code = _once(code, target)
     if kind == "cuda" and "@memcpy" in code:
         raise CompileError(f"{name}: host memcpy in code that handles device memory")
