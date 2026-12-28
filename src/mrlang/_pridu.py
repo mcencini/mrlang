@@ -24,7 +24,8 @@ from ._algebra import Identity
 from ._blocks import ProximalBlock, _plans
 from ._field import Strained
 from ._linop import Gradient, LinearOperator
-from ._solvers import _nothing_to_solve, kept, max_eig
+from ._norms import above
+from ._solvers import _nothing_to_solve, kept, max_eig, top
 
 __all__ = ["PRIDUBlock", "pridu"]
 
@@ -210,12 +211,13 @@ def _largest(normal, G, b) -> float:
     G, shared = [g for g in G if not _strained(g)], [g for g in G if _strained(g)]
     total = _plus(normal, G)
     if not shared:
-        return max_eig(total, b)
+        # The differences mostly tell, and else a dozen products with all of it.
+        bound = above(normal)
+        alone, most = _between(0.0, G)[0], _between(bound, G)[1]
+        return most if bound and most <= _NEAR * alone else max_eig(total, b)
     if isinstance(normal, LinearOperator):  # a product with the fields takes far longer
         key = "image", tuple(b.shape), b.dtype, b.device
-        least, most = _between(
-            kept(normal, key, lambda: max_eig(normal, b)), G + shared
-        )
+        least, most = _between(kept(normal, key, lambda: top(normal, b)), G + shared)
         if most <= _NEAR * least:
             return most
     parts = [len(g.axes) for g in shared]

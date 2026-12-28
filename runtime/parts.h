@@ -150,7 +150,8 @@ struct Each {
   void *x;
   int64_t images, n;
   double tol;           // EACH_LARGEST: what was found
-  int64_t iters;        // of EACH_LARGEST
+  int64_t iters;        // of EACH_LARGEST, as is
+  double most;          // what none is above, or zero
 };
 
 } // namespace mrlang_solvers

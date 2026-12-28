@@ -1313,6 +1313,7 @@ class Each(ctypes.Structure):
         *[(n, ctypes.c_int64) for n in ("images", "n")],
         ("tol", ctypes.c_double),
         ("iters", ctypes.c_int64),
+        ("most", ctypes.c_double),
     ]
 
 
@@ -1467,8 +1468,8 @@ def noise(like: torch.Tensor, seed: int = 0) -> torch.Tensor:
     return r.to(like.device).to(like.dtype)
 
 
-def lanczos(normal, r: torch.Tensor, iters: int, launch=None) -> float:
-    """See ``_solvers.max_eig``.  Overwrites ``r``, but for a ``launch`` that runs
+def lanczos(normal, r: torch.Tensor, iters: int, most=0.0, launch=None) -> float:
+    """See ``_solvers.top``.  Overwrites ``r``, but for a ``launch`` that runs
     other parts from it, whose result it is."""
     first = r if launch is None else torch.empty_like(r)
     x = r.new_empty(0) if launch is None else torch.zeros_like(r)
@@ -1478,7 +1479,7 @@ def lanczos(normal, r: torch.Tensor, iters: int, launch=None) -> float:
     if launch is not None:
         system = System(ctypes.pointer(s), None, 0, 0.0, 0.0, -1, -1)
         return launch(pool, system, r, iters)
-    return _launch("lanczos", pool, ctypes.byref(s), r.numel(), iters)
+    return _launch("lanczos", pool, ctypes.byref(s), r.numel(), iters, most)
 
 
 def coefficients(prior, shape) -> tuple[int, ...] | None:
