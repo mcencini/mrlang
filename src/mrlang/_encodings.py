@@ -1029,10 +1029,12 @@ def _segments_together(encoding, b, c, form: str) -> LinearOperator | None:
     samples = next((f for f in chain if isinstance(f, NUFFT)), None)
     if form == "auto":
         if samples is not None:
-            sizes = math.prod(samples.samples), math.prod(encoding.ishape)
+            # A coefficient of a basis takes part as a segment does.
+            voxels = math.prod(samples.spatial)
+            images = count * math.prod(encoding.ishape) // voxels
+            sizes = math.prod(samples.samples), voxels, samples.traj.shape[-1]
             room = _stream.budget(samples.traj.device)
-            axes = samples.traj.shape[-1]
-            if not extension().segments_stacked(count, *sizes, axes, room):
+            if not extension().segments_stacked(images, *sizes, room):
                 return None
         else:
             largest = max(math.prod(f.oshape) for f in chain)
