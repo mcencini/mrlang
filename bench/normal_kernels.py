@@ -2,6 +2,7 @@
 """Which kernels the 3-D rank 4 normal runs at the Deli-CS size, their time and
 memory, for 6 and 2 coils.  From src: python ../bench/normal_kernels.py [card]
 ("card": on a card filled until 8 GB are free)."""
+
 import pathlib
 import sys
 import time

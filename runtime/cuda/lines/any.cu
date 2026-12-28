@@ -237,7 +237,8 @@ static size_t together(const Table& m, size_t k, unsigned a, unsigned b, unsigne
 
 /* Up to MRLANG_LINES_RUN neighbours: the images `S` apart in `v`, which is written over, and
  * `D` apart in `to`. */
-void Across::run(cplx* v, size_t S, cplx* to, size_t D, unsigned a, unsigned b, unsigned c, size_t n) const
+template <>
+void AcrossOf<Table>::run(cplx* v, size_t S, cplx* to, size_t D, unsigned a, unsigned b, unsigned c, size_t n) const
 {
 	for (unsigned j = 0; j < count; j++)
 		weigh(before, j, a, b, c, v + j * S, n);
@@ -297,7 +298,137 @@ void Across::run(cplx* v, size_t S, cplx* to, size_t D, unsigned a, unsigned b, 
 	}
 }
 
-void Across::mix_run(size_t g, cplx* row, size_t S, size_t n) const
+/* The matrices of `n` neighbours, made one after the other and given to `use`: `size` entries
+ * that lie one after the other in what they are made of. */
+template <class Use>
+static void made_of(const Blended& m, size_t k, unsigned n, size_t size, std::vector<float>* room, Use use)
+{
+	const compose::Blend& b = m.from;
+
+	room->resize(2 * size);
+
+	float* const D = room->data();
+
+	for (unsigned c = 0; c < n; c++, k += m.s2) {
+
+		const Blended::Weights w = m.weights(k);
+		const char* const from = m.p + (ptrdiff_t)w.first * b.matrix;
+		const auto node = [&](size_t i) { return reinterpret_cast<const float*>(from + (ptrdiff_t)i * b.matrix); };
+
+		if (0 == b.next) {
+
+			const float *const n0 = node(0), *const n1 = node(1), *const n2 = node(2), *const n3 = node(3);
+			const float h0 = w.h[0], h1 = w.h[1], h2 = w.h[2], h3 = w.h[3];
+
+#pragma omp simd
+			for (size_t i = 0; i < 2 * size; i++)
+				D[i] = h0 * n0[i] + h1 * n1[i] + h2 * n2[i] + h3 * n3[i];
+
+		} else {
+
+			memset(D, 0, 2 * size * sizeof(float));
+
+			for (unsigned l = 0; l < w.n; l++) {
+
+				const cplx h = weighed(cplx{ 1.f, 0.f }, b.data + (ptrdiff_t)l * b.next, k, b.number);
+				const float* const a = node(l);
+
+#pragma omp simd
+				for (size_t i = 0; i < size; i++) {
+
+					D[2 * i] += h.x * a[2 * i] - h.y * a[2 * i + 1];
+					D[2 * i + 1] += h.x * a[2 * i + 1] + h.y * a[2 * i];
+				}
+			}
+		}
+
+		use(c, reinterpret_cast<const cplx*>(D));
+	}
+}
+
+/* `n` neighbours of `in` images, `S` apart, times their matrices: `out` images, `T` apart. */
+static void blended_times(const Blended& m, unsigned out, unsigned in, size_t k, const cplx* v, size_t S, cplx* to, size_t T, size_t n)
+{
+	const size_t row = (size_t)m.row / sizeof(cplx), column = (size_t)m.column / sizeof(cplx);
+	const size_t size = (out - 1) * row + (in - 1) * column + 1;
+	const float turn = (0 != (m.kind & 1u)) ? -1.f : 1.f;	/* the conjugate */
+	std::vector<float> room;
+	std::vector<cplx> sum(out);
+
+	made_of(m, k, (unsigned)n, size, &room, [&](unsigned c, const cplx* D) {
+
+		if (1 == row) {
+
+			std::fill(sum.begin(), sum.end(), czero());
+
+			float* const s = reinterpret_cast<float*>(sum.data());
+
+			for (unsigned j = 0; j < in; j++) {
+
+				const float* const d = reinterpret_cast<const float*>(D + j * column);
+				const cplx x = v[j * S + c];
+
+#pragma omp simd
+				for (unsigned i = 0; i < out; i++) {
+
+					s[2 * i] += d[2 * i] * x.x - turn * d[2 * i + 1] * x.y;
+					s[2 * i + 1] += d[2 * i] * x.y + turn * d[2 * i + 1] * x.x;
+				}
+			}
+
+			for (unsigned i = 0; i < out; i++)
+				to[i * T + c] = sum[i];
+
+			return;
+		}
+
+		for (unsigned i = 0; i < out; i++) {
+
+			const float* const d = reinterpret_cast<const float*>(D + i * row);
+			float re = 0.f, im = 0.f;
+
+#pragma omp simd reduction(+ : re, im)
+			for (unsigned j = 0; j < in; j++) {
+
+				const float* const e = d + 2 * j * column;
+				const cplx y = v[j * S + c];
+
+				re += e[0] * y.x - turn * e[1] * y.y;
+				im += e[0] * y.y + turn * e[1] * y.x;
+			}
+
+			to[i * T + c] = cplx{ re, im };
+		}
+	});
+}
+
+template <>
+void AcrossOf<Blended>::run(cplx* v, size_t S, cplx* to, size_t D, unsigned a, unsigned b, unsigned c, size_t n) const
+{
+	const size_t R = MRLANG_LINES_RUN;
+	const bool pair = 2 == matrices;
+	const unsigned many = pair ? count : rows;
+	std::vector<cplx> some(pair ? rows * R : 0);
+
+	for (unsigned j = 0; j < count; j++)
+		weigh(before, j, a, b, c, v + j * S, n);
+
+	blended_times(there, rows, count, there.at(a, b, c), v, S, pair ? some.data() : to, pair ? R : D, n);
+
+	if (pair) {
+
+		for (unsigned i = 0; i < rows; i++)
+			weigh(middle, i, a, b, c, some.data() + i * R, n);
+
+		blended_times(back, count, rows, back.at(a, b, c), some.data(), R, to, D, n);
+	}
+
+	for (unsigned j = 0; j < many; j++)
+		weigh(behind, j, a, b, c, to + j * D, n);
+}
+
+template <class M>
+void AcrossOf<M>::mix_run(size_t g, cplx* row, size_t S, size_t n) const
 {
 	unsigned b, c;
 	const unsigned a = place(g, b, c);
@@ -309,9 +440,11 @@ void Across::mix_run(size_t g, cplx* row, size_t S, size_t n) const
 			row[j * S + i] = cmul(row[j * S + i], scale);
 }
 
-void Across::mix(size_t g, cplx* v) const { mix_run(g, v, 1, 1); }
+template <class M>
+void AcrossOf<M>::mix(size_t g, cplx* v) const { mix_run(g, v, 1, 1); }
 
-static bool each(const AnyEach& op, const size_t* n)
+template <class M>
+static bool each(const AnyEachOf<M>& op, const size_t* n)
 {
 	over_threads(n[0] * n[1], [&](size_t begin, size_t end) {
 
@@ -500,10 +633,15 @@ static Weighing weighing(const Across& op)
 }
 #endif
 
-static Table table(const compose::Matrix& m)
+static void table(const compose::Matrix& m, Table* t)
 {
-	return Table{ m.data, (ptrdiff_t)m.row, (ptrdiff_t)m.column, (unsigned)m.s[0], (unsigned)m.s[1], (unsigned)m.s[2], m.number, m.packed ? 1u : 0u,
+	*t = Table{ m.data, (ptrdiff_t)m.row, (ptrdiff_t)m.column, (unsigned)m.s[0], (unsigned)m.s[1], (unsigned)m.s[2], m.number, m.packed ? 1u : 0u,
 		m.kept, (unsigned)m.line, (unsigned)m.begin };
+}
+static void table(const compose::Matrix& m, Blended* t)
+{
+	table(m, static_cast<Table*>(t));
+	t->from = m.blend;
 }
 
 struct Any {
@@ -555,7 +693,8 @@ struct Any {
 	}
 
 	/* What lies in the middle of an innermost pass, or is all of one of its own. */
-	bool across(const compose::Pass& p, const Side* side, Across* op) const
+	template <class M>
+	bool across(const compose::Pass& p, const Side* side, AcrossOf<M>* op) const
 	{
 		op->before = side[0].w;
 		op->behind = side[1].w;
@@ -571,10 +710,10 @@ struct Any {
 		op->d2 = Divisor((unsigned)p.length);
 
 		if (op->matrices > 0)
-			op->there = table(p.matrices[0]);
+			table(p.matrices[0], &op->there);
 
 		if (op->matrices > 1)
-			op->back = table(p.matrices[1]);
+			table(p.matrices[1], &op->back);
 
 		return true;
 	}
@@ -585,6 +724,7 @@ struct Any {
 	{
 		const compose::Part& part = plan.parts[(size_t)group.first];
 		const compose::Pass& p = part.passes[which];
+		const bool blended = !p.matrices.empty() && (nullptr != p.matrices[0].blend.data);
 		cudaStream_t s = stream();
 		Side side[2];
 
@@ -595,7 +735,7 @@ struct Any {
 		const compose::Part& after = plan.parts[(size_t)(group.first + (group.items > 1 ? 1 : 0))];
 		const compose::Pass& next = after.passes[which];
 
-		if ((group.items > 1) && ((compose::Pass::PICK == p.kind) || ((compose::Pass::MATRIX == p.kind) && is_wide((size_t)p.count, p.matrices.size(), (size_t)p.rows)))) {
+		if ((group.items > 1) && ((compose::Pass::PICK == p.kind) || ((compose::Pass::MATRIX == p.kind) && (blended || is_wide((size_t)p.count, p.matrices.size(), (size_t)p.rows))))) {
 
 			bool ok = true;
 
@@ -728,6 +868,22 @@ struct Any {
 			return pick(op, (size_t)(p.forward ? samples[0] * samples[1] * samples[2] : t.many));
 		}
 
+		const size_t n[3] = { (size_t)p.in[0], (size_t)p.in[1], (size_t)p.in[2] };
+		const Divisor n1((unsigned)n[1]), n2((unsigned)n[2]);
+
+		if (blended) {
+
+			AnyEachOf<Blended> op{ side[0], side[1], {}, n1, n2 };
+
+			if (!across(p, side, &op.op))
+				return false;
+#ifdef MRLANG_LINES_LIBRARY
+			return each(op, n);
+#else
+			return pass_wide(op, n[0] * n[1] * n[2], s);
+#endif
+		}
+
 		Across op{};
 
 		if (!across(p, side, &op))
@@ -791,9 +947,6 @@ struct Any {
 			}
 #endif
 		}
-
-		const size_t n[3] = { (size_t)p.in[0], (size_t)p.in[1], (size_t)p.in[2] };
-		const Divisor n1((unsigned)n[1]), n2((unsigned)n[2]);
 
 #ifdef MRLANG_LINES_LIBRARY
 		return each(AnyEach{ side[0], side[1], op, n1, n2 }, n);

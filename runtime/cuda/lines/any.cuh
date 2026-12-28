@@ -415,12 +415,121 @@ struct Table {
 	}
 };
 
+/* The matrix of a place as a sum of a few that all places share, times weights of the place
+ * (compose::Blend): an entry is made where it is used.  The cubic between neighbours is that
+ * of a field, one real number a place. */
+struct Blended : Table {
+
+	compose::Blend from;
+
+	struct Weights {
+
+		unsigned first, n;	/* matrices */
+		float h[4];
+	};
+
+	Blended() = default;
+	Blended(const Table& t, const compose::Blend& b) : Table(t), from(b) {}
+
+	MRLANG_DEVICE Weights weights(size_t k) const
+	{
+		Weights w = { 0, (unsigned)from.count, {} };
+
+		if (0 != from.next)
+			return w;
+
+		/* Beyond the ends the matrix stays that of the end. */
+		const float last = (float)(from.count - 1);
+		float at = (reinterpret_cast<const float*>(from.data)[k] - from.first) * from.by;
+
+		at = (at >= 0.f) ? at : 0.f;
+		at = (at < last) ? at : last;
+
+		const unsigned cell = (at >= 1.f) ? (unsigned)at - 1 : 0, most = (unsigned)from.count - 4;
+
+		w.first = (cell < most) ? cell : most;
+		w.n = 4;
+
+		const float t = at - (float)(w.first + 1);
+
+		w.h[0] = -t * (t - 1.f) * (t - 2.f) * (1.f / 6.f);
+		w.h[1] = (t + 1.f) * (t - 1.f) * (t - 2.f) * 0.5f;
+		w.h[2] = -(t + 1.f) * t * (t - 2.f) * 0.5f;
+		w.h[3] = (t + 1.f) * t * (t - 1.f) * (1.f / 6.f);
+		return w;
+	}
+
+	/* The sum of what lies at `at` in every matrix. */
+	MRLANG_DEVICE cplx entry(const char* at, const Weights& w, size_t k) const
+	{
+		cplx d = czero();
+
+		if (0 == from.next) {
+
+			at += (ptrdiff_t)w.first * from.matrix;
+
+			MRLANG_UNROLL
+			for (unsigned n = 0; n < 4; n++, at += from.matrix) {
+
+				const cplx e = *reinterpret_cast<const cplx*>(at);
+
+				d.x += w.h[n] * e.x;
+				d.y += w.h[n] * e.y;
+			}
+
+			return d;
+		}
+
+		const char* h = from.data;
+
+		for (unsigned n = 0; n < w.n; n++, at += from.matrix, h += from.next)
+			d = cadd(d, weighed(*reinterpret_cast<const cplx*>(at), h, k, from.number));
+
+		return d;
+	}
+
+	/* `v` times that entry or, of an adjoint, its conjugate. */
+	MRLANG_DEVICE cplx entry_times(cplx v, const char* at, const Weights& w, size_t k) const
+	{
+		cplx d = entry(at, w, k);
+
+		d.y = (0 != (kind & 1u)) ? -d.y : d.y;
+		return cmul(v, d);
+	}
+	MRLANG_DEVICE cplx operator()(cplx v, unsigned i, unsigned j, size_t k) const
+	{
+		return entry_times(v, p + (ptrdiff_t)i * row + (ptrdiff_t)j * column, weights(k), k);
+	}
+	template <unsigned R>
+	MRLANG_DEVICE cplx row_times(const cplx* v, unsigned S, unsigned i, unsigned many, size_t k) const
+	{
+		const Weights w = weights(k);
+		const char* at = p + (ptrdiff_t)i * row;
+		cplx s = czero();
+
+		for (unsigned j = 0; j < many; j++, at += column)
+			s = cadd(s, entry_times(v[j * S], at, w, k));
+
+		return s;
+	}
+	template <unsigned R>
+	MRLANG_DEVICE void column_adds(cplx v, unsigned j, unsigned many, size_t k, cplx* to) const
+	{
+		const Weights w = weights(k);
+		const char* at = p + (ptrdiff_t)j * column;
+
+		for (unsigned i = 0; i < many; i++, at += row)
+			to[i] = cadd(to[i], entry_times(v, at, w, k));
+	}
+};
+
 /* What happens to the values of a group of images at one place: weights, a matrix or none,
  * weights along its rows and a matrix back, weights. */
-struct Across {
+template <class M>
+struct AcrossOf {
 
 	List before, middle, behind;
-	Table there, back;
+	M there, back;
 	unsigned count, rows;	/* images, rows of the matrix */
 	unsigned matrices;
 	Divisor d1, d2;		/* of the image, to find a place from its number */
@@ -511,8 +620,8 @@ struct Across {
 
 	MRLANG_DEVICE unsigned place(size_t g, unsigned& b, unsigned& c) const { return (unsigned)d1(d2(g, c), b); }
 
-	void beside(const Across&) {}
-	MRLANG_DEVICE void go(const Across& b, size_t i)
+	void beside(const AcrossOf&) {}
+	MRLANG_DEVICE void go(const AcrossOf& b, size_t i)
 	{
 		before.go(b.before, i);
 		middle.go(b.middle, i);
@@ -528,6 +637,7 @@ struct Across {
 	void mix_run(size_t g, cplx* row, size_t S, size_t n) const;
 #endif
 };
+using Across = AcrossOf<Table>;
 
 #ifndef MRLANG_LINES_LIBRARY
 
@@ -747,10 +857,11 @@ struct Crossing {
 #endif
 
 /* The same as a pass of its own, from arrays to arrays. */
-struct AnyEach {
+template <class M>
+struct AnyEachOf {
 
 	Side in, out;
-	Across op;
+	AcrossOf<M> op;
 	Divisor n1, n2;
 
 	MRLANG_DEVICE unsigned place(size_t g, unsigned& b, unsigned& c) const { return (unsigned)n1(n2(g, c), b); }
@@ -774,13 +885,13 @@ struct AnyEach {
 
 			cplx s = czero();
 
-			op.apply<R, false>(v, a, b, c, [&](unsigned, cplx x) { s = cadd(s, x); });
+			op.template apply<R, false>(v, a, b, c, [&](unsigned, cplx x) { s = cadd(s, x); });
 
 			*to = out.adds ? cadd(*to, s) : s;
 			return;
 		}
 
-		op.apply<R, false>(v, a, b, c, [&](unsigned i, cplx x) {
+		op.template apply<R, false>(v, a, b, c, [&](unsigned i, cplx x) {
 
 			cplx* const t = to + i * out.image;
 
@@ -789,9 +900,10 @@ struct AnyEach {
 	}
 	MRLANG_DEVICE void store(size_t g, char) const { at<0>(g); }
 
-	void beside(const AnyEach&) {}
-	MRLANG_DEVICE void go(const AnyEach& b, size_t i) { in.go(b.in, i); out.go(b.out, i); op.go(b.op, i); }
+	void beside(const AnyEachOf&) {}
+	MRLANG_DEVICE void go(const AnyEachOf& b, size_t i) { in.go(b.in, i); out.go(b.out, i); op.go(b.op, i); }
 };
+using AnyEach = AnyEachOf<Table>;
 
 /* A kernel for each number of images: with it known the images are in registers, 72 at most
  * for eight; with it read inside, all ways through together took 126 and a stack. */
@@ -1239,9 +1351,10 @@ bool launch_any_turn(const Cube& m, const Many<Weighing>& ops, cplx* grid, ptrdi
 #define MRLANG_WIDE_PLACES 32
 #define MRLANG_WIDE_IMAGES 32
 
+template <class M>
 struct AnyWide {
 
-	AnyEach f;
+	AnyEachOf<M> f;
 	size_t total;		/* places */
 
 	/* Images the pass writes, or adds up into one. */
@@ -1269,7 +1382,7 @@ __global__ void wide_kernel(Wide w, unsigned held, unsigned sums)
 	extern __shared__ __align__(16) unsigned char smem[];
 
 	const unsigned T = MRLANG_WIDE_PLACES, W = MRLANG_WIDE_IMAGES;
-	const Across& op = w.f.op;
+	const auto& op = w.f.op;
 	const size_t g0 = (size_t)blockIdx.x * T;
 	const unsigned some = (w.total - g0 < T) ? (unsigned)(w.total - g0) : T;
 	const unsigned made = (1 == op.matrices) ? op.rows : op.count;
@@ -1342,7 +1455,7 @@ __global__ void wide_kernel(Wide w, unsigned held, unsigned sums)
 
 		each(sums, [&](unsigned j, unsigned t, unsigned a, unsigned b, unsigned c) {
 
-			const Table& m = (0 == held) ? op.there : op.back;
+			const auto& m = (0 == held) ? op.there : op.back;
 			const size_t k = m.at(a, b, c);
 			cplx v = sum[j * T + t];
 
@@ -1358,7 +1471,7 @@ __global__ void wide_kernel(Wide w, unsigned held, unsigned sums)
 
 			} else {
 
-				Table part = m;
+				auto part = m;
 
 				part.p += (ptrdiff_t)begin * m.column;
 				v = cadd(v, part.template row_times<0>(few + t, T, j, n, k));
@@ -1392,9 +1505,10 @@ __global__ void wide_kernel(Wide w, unsigned held, unsigned sums)
 	each(made, [&](unsigned i, unsigned t, unsigned a, unsigned b, unsigned c) { store(i, last(sum[i * T + t], i, a, b, c), a, b, c); });
 }
 
-inline bool pass_wide(const AnyEach& op, size_t count, cudaStream_t stream)
+template <class M>
+bool pass_wide(const AnyEachOf<M>& op, size_t count, cudaStream_t stream)
 {
-	const AnyWide w = { op, count };
+	const AnyWide<M> w = { op, count };
 
 	/* Long on both sides: the rows a part at a time, each from all images. */
 	if (!w.takes()) {
@@ -1406,7 +1520,7 @@ inline bool pass_wide(const AnyEach& op, size_t count, cudaStream_t stream)
 
 		for (unsigned i = 0; ok && (i < op.op.rows); i += MRLANG_ANY_MOST) {
 
-			AnyEach part = op;
+			auto part = op;
 
 			part.op.rows = (op.op.rows - i < MRLANG_ANY_MOST) ? op.op.rows - i : MRLANG_ANY_MOST;
 			part.op.there.p += (ptrdiff_t)i * op.op.there.row;

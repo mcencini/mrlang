@@ -18,6 +18,7 @@ from . import _runtime
 from ._call import extension
 from ._linop import (
     FFT,
+    Blend,
     Diagonal,
     LinearOperator,
     Mix,
@@ -33,7 +34,7 @@ from ._linop import (
 #: ``Factor::Kind`` of compose.h.
 WEIGHTS, MATRIX, TRANSFORM, RESIZE, REAL, VIEW = range(6)
 ORDER, SCALE, TERMS, END, ROLL, GATHER = range(6, 12)
-CENTRED, CORNER, PACKED = 1, 2, 4
+CENTRED, CORNER, PACKED, BLENDED = 1, 2, 4, 8
 #: ``Number`` of compose.h.
 NUMBERS = {torch.complex64: 0, torch.float32: 2, torch.bfloat16: 3}
 PAIRS = 4
@@ -141,6 +142,8 @@ def _records(f: LinearOperator, device, held: list) -> list[list[int]] | None:
         weights = address, number, strides
         given = {"flags": flags, "weights": weights, "axis": f.axis}
         return [_record(MATRIX, adjoint, *shapes, **given)]
+    if type(f) is Blend:
+        return _blended(f, adjoint, device, held)
     if type(f) is FFT:
         axes = [int(a in f.axes) for a in range(len(f.ishape))]
         if f._even():
@@ -210,6 +213,32 @@ def _kept(f, w, device, held: list) -> list[list[int]] | None:
             axes=table,
         )
     ]
+
+
+def _blended(f, adjoint: bool, device, held: list) -> list[list[int]] | None:
+    """The matrices that all places share, and the weights of a place behind them."""
+    given = f.weights if f.field is None else f.field
+    if not (_there(given, device) and _there(f.matrices, device)):
+        return None
+    adjoint ^= f.adjoint
+    shapes = (f.oshape, f.ishape) if f.adjoint else (f.ishape, f.oshape)
+    behind = f.ishape[f.axis + 1 :]
+    count, columns, rows = f.matrices.shape
+    lead = () if f.field is not None else (count,)
+    trail = given.shape[len(lead) :]
+    full = given.reshape(*lead, *[1] * (len(behind) - len(trail)), *trail)
+    if lead and full.stride(0) == 0:  # which would say that it is a field
+        full = full.contiguous()
+    held += [full, f.matrices]
+    address, number, strides = _laid(full, (*lead, *behind))
+    # A field has no step from the weights of a matrix to those of the next.
+    step = full.stride(0) if lead else 0
+    table = address, 0, count, rows * columns, step, number
+    weights = f.matrices.data_ptr(), 0, [1, rows, *strides[len(lead) :]]
+    value = complex(f.first, 1 / f.step)
+    given = {"flags": BLENDED, "weights": weights, "axis": f.axis}
+    given |= {"axes": table, "value": value}
+    return [_record(MATRIX, adjoint, *shapes, **given)]
 
 
 def _whole(coils: int, one: int, device) -> bool:
@@ -497,6 +526,12 @@ def alone(f: LinearOperator, device: torch.device, dtype) -> Composed | None:
         return None
     found = composed(f, device)
     return found if isinstance(found, Composed) else None
+
+
+def missing(f: LinearOperator, why: str) -> Exception:
+    from ._apply import MissingKernel
+
+    return MissingKernel(f"no passes for {f!r}: {why}")
 
 
 def composed(op: LinearOperator, device: torch.device) -> Composed | str:

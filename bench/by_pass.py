@@ -1,8 +1,8 @@
 # ruff: noqa: E501
 """Every kernel of a Toeplitz normal on a card, with its time, threads and shape of block.
 
-    python by_pass.py 192 lines            # or sets, lines/2, lines/4 (in units, their function in host memory)
-    python by_pass.py 192 lines --sweep    # block shapes, pass by pass
+python by_pass.py 192 lines            # or sets, lines/2, lines/4 (in units, their function in host memory)
+python by_pass.py 192 lines --sweep    # block shapes, pass by pass
 """
 
 import argparse
