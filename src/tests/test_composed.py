@@ -196,14 +196,12 @@ def drawn(seed: int, longest: int):
 
 @pytest.fixture(scope="module", params=["processor", "card"])
 def library(request, tmp_path_factory):
+    """The passes and how many products to try: a card's threads run one by one here."""
     out = tmp_path_factory.mktemp("composed")
     if request.param == "card":
-        lib = card_on_host.lines(
-            out, card_on_host.RUNTIME / "cuda" / "lines" / "any.cu"
-        )
-    else:
-        lib = card_on_host.for_processor(out, "any")
-    return lib
+        unit = card_on_host.RUNTIME / "cuda" / "lines" / "any.cu"
+        return card_on_host.lines(out, unit), 40
+    return card_on_host.for_processor(out, "any"), 400
 
 
 def _checked(seed, lib, monkeypatch, longest=24):
@@ -241,10 +239,11 @@ REFUSED = (
 
 @pytest.mark.parametrize("some", range(4))
 def test_random_products_are_their_factors_written_out(some, library, monkeypatch):
-    refused = [_checked(seed, library, monkeypatch) for seed in range(some, 400, 4)]
+    lib, most = library
+    refused = [_checked(seed, lib, monkeypatch) for seed in range(some, most, 4)]
     refused = [why for why in refused if why is not None]
     assert set(refused) <= set(REFUSED), refused
-    assert len(refused) < 30, refused
+    assert len(refused) < 0.3 * most / 4, refused
 
 
 if __name__ == "__main__":

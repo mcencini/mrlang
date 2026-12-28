@@ -67,7 +67,9 @@ def _laid(w: torch.Tensor, shape, pairs: bool = False) -> tuple[int, int, list[i
 def _there(w, device) -> bool:
     """Whether the weights lie in memory on ``device``: what a transform of
     ``torch.func`` follows has no address."""
-    if not isinstance(w, torch.Tensor) or w.device != device:
+    if not isinstance(w, torch.Tensor) or w.device.type != device.type:
+        return False
+    if device.index not in (None, w.device.index):
         return False
     return not torch._C._functorch.is_functorch_wrapped_tensor(w)
 
@@ -146,7 +148,7 @@ def _records(f: LinearOperator, device, held: list) -> list[list[int]] | None:
     if type(f) is RealPart:
         steps = [_record(REAL, adjoint, *shapes, axis=f.count)]
         if f.scale is not None:
-            if f.count != f.ishape[0] or f.scale.device != device:
+            if f.count != f.ishape[0] or not _there(f.scale, device):
                 return None
             held.append(f.scale)
             weights = _laid(f.scale, f.oshape)
