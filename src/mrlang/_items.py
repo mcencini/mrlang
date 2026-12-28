@@ -152,7 +152,7 @@ def _one_by_one(op: LinearOperator) -> Apart | None:
         turned = [f.H for f in reversed(factors)]
         image, normal = op.oshape, _product([*factors, *turned])
     points = max(math.prod(f.oshape) for f in factors) // max(image[0], 1)
-    if not extension().series_apart(False, points):
+    if not extension().series_apart(False, points, image[0]):
         return None
     found = _separate(normal)
     if found is None or not found.whole or found.axes != (0,) or found.copies:

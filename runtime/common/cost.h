@@ -217,10 +217,16 @@ inline bool model_apart(int64_t points, int64_t budget) {
 /// Whether images with a pattern each and the same maps, `points` of all coils of one, go
 /// through the kernel of one image after the other, and not through one for all of them,
 /// which a card does with its library's transform and arrays for all coils' images.  A40,
-/// a fit of 8 echoes, 8 coils, 192^3: 9.9 s together, 3.3 s apart.  Four threads, 16 places
-/// of 32^2, 64^2, 96^2 and 128^2, 8 coils, s for a fit, together and apart: 0.28, 0.37;
-/// 1.09, 1.04; 3.8, 4.1; 20.3, 11.8.
-inline bool series_apart(bool card, int64_t points) { return card || points >= 1 << 21; }
+/// a fit of 8 echoes, 8 coils, 192^3: 9.9 s together, 3.3 s apart.
+///
+/// On a processor where the coils' images of the series are too many for the caches, and
+/// one image is not so small that starting on it is most of the work.  Four threads, 8
+/// coils, ms for a normal operator together and apart: 60 of 256^2 396, 187; 31 of 32 x
+/// 64^2 94, 85; 8 of 32 x 96^2 39, 31; 9 of 96 x 128^2 600, 381; but 31 of 24 x 48^2 36,
+/// 49; 200 of 16 x 32^2 64, 197.
+inline bool series_apart(bool card, int64_t points, int64_t images) {
+  return card || (points >= 1 << 19 && COMPLEX * points * images >= int64_t(128) << 20);
+}
 
 /// Whether several sets of maps run apart from what lies between them on a card, for coil
 /// images of so many points, all coefficients of a basis together.

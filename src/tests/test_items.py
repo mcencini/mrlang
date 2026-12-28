@@ -288,14 +288,26 @@ def _native_added(op, x, onto):
 
 
 def test_large_images_of_a_series_go_one_by_one():
-    maps, mask = cplx(3, 48, 120, 128), (rand(3, 1, 120, 128) < 0.5).float()
-    A = mr.Sense(maps, mask=mask, image_shape=(3, 48, 120, 128))
+    maps, mask = cplx(3, 48, 120, 128), (rand(8, 1, 120, 128) < 0.5).float()
+    A = mr.Sense(maps, mask=mask, image_shape=(8, 48, 120, 128))
     cpu = torch.device("cpu")
-    assert len(_items.apart(A.N, cpu).ones) == 3
-    alike = mr.Sense(maps, mask=mask[:1], image_shape=(3, 48, 120, 128))
-    x = cplx(3, 48, 120, 128)
+    assert len(_items.apart(A.N, cpu).ones) == 8
+    alike = mr.Sense(maps, mask=mask[:1], image_shape=(8, 48, 120, 128))
+    x = cplx(8, 48, 120, 128)
     for op in (A, alike):
         got = op.N(x)
-        for t in range(3):
+        for t in range(8):
             m = mask[t if op is A else 0]
             close(got[t], mr.Sense(maps, mask=m, image_shape=maps.shape[1:]).N(x[t]))
+
+
+def test_which_series_go_one_by_one():
+    """Those that were faster so, or as fast, on four threads."""
+    apart = extension().series_apart
+    faster = (96, 128, 128, 9), (32, 96, 96, 8), (1, 256, 256, 60), (32, 64, 64, 31)
+    slower = (24, 48, 48, 31), (24, 48, 48, 8), (16, 32, 32, 200), (16, 32, 32, 31)
+    for *shape, images in faster:
+        assert apart(False, 8 * math.prod(shape), images)
+    for *shape, images in slower:
+        assert not apart(False, 8 * math.prod(shape), images)
+    assert apart(True, 8, 2)
