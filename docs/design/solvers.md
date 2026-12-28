@@ -73,6 +73,11 @@ momentum, then a `RuntimeError` says what to change. In 487 random solves with r
 gradients at most 4.4 times the right-hand side was left with shifts; the limit is 10
 there and 2 elsewhere (`LEFT`).
 
+Whether it converged is seen by one more step at the end. A proximal step on its own
+(`_loops.applied`) is a list of one operation, so it runs the solve's kernels in the array
+it is given. Through PyTorch that check held 11 images where the run before it holds 4:
+40 FISTA steps with a drawn 3-D wavelet at 128^3 took 14.2 images for the gradient, now 5.4.
+
 ## Steps as layers
 
 A block writes its iteration once, as operations on a *tape* (`_tape.py`). This is
@@ -585,6 +590,15 @@ ms each. Joining any two of its passes, or the prior's with the first of them, s
 
 FISTA from a zero start makes one product less than it has iterations: the first is of
 zeros. This holds for the solves behind its gradients too, which start there.
+
+`mr.Unrolled` leaves out that product too, and the first proximal step of a prior that
+keeps an image of zeros as it is (`priors.THROUGH_ZERO`), in training twice: a tape knows
+the arrays of a start from zero (`Native.zeros`) and makes no operation of them. Scalars
+that only they were multiplied by still get their gradient, which is zero. Six steps
+with a 3-D wavelet, 4 threads, a step of training: 489 to 418 ms at 128^3, 1055 to 864 ms
+for a series of 8 volumes of 48 x 96^2, with 2 images less at the peak. Where all steps
+would be one list, which may begin in half precision, a run without gradients stays as it
+was: a list more takes 0.5 to 1.5 images.
 
 ### Residual tolerances across independent places
 

@@ -126,6 +126,7 @@ class PRIDUBlock(ProximalBlock):
         )
 
     _lasting = "b", "x"
+    _nothing = "x", "ahead", "data"
 
     def _dual(self, t, s: State, j: int, sigma) -> list:
         """The dual of prior ``j`` as the terms of a sum."""

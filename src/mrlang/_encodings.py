@@ -12,7 +12,7 @@ from collections.abc import Sequence
 
 import torch
 
-from . import _coils, _line_times, _stream
+from . import _coils, _line_times, _stream, _voxel_basis
 from ._autograd import constant, live, no_gradient, off_resonance, recorded, remember
 from ._call import extension
 from ._linop import (
@@ -230,6 +230,16 @@ def Sense(  # noqa: N802
             f"with {basis.shape[0]} coefficients the image is {(basis.shape[0], *spatial)}, "  # noqa: E501
             f"not {image_shape}"
         )
+    #: What the same encoding is made from with another basis (``_voxel_basis``).
+    again = maps, {
+        "mask": mask,
+        "traj": traj,
+        "weights": weights,
+        "storage": storage,
+        "positions": None if places is not None else positions,
+        "places": places,
+        **nufft,
+    }
     several = len(image_shape) > len(spatial) + 1 and basis is None
     if several and traj is None and positions is None and weights is None and not nufft:
         return _flattened(maps, image_shape, mask, storage)
@@ -263,7 +273,7 @@ def Sense(  # noqa: N802
         E = NUFFT(traj, C.oshape, weights=weights, basis=basis, **nufft) @ C
         if kept and basis is not None:
             E._make_normal = _stacked(traj, weights, basis, C, nufft)
-        return E
+        return _rebased(E, basis, again)
     if positions is not None:
         if mask is not None or nufft:
             raise ValueError("positions take weights, not a mask or NUFFT options")
@@ -277,7 +287,7 @@ def Sense(  # noqa: N802
             basis=basis,
             flat=flat,
         )
-        return S @ F @ C
+        return _rebased(S @ F @ C, basis, again)
     if weights is not None or nufft:
         extra = ["weights"] * (weights is not None) + sorted(nufft)
         raise ValueError(f"{', '.join(extra)}: only for a trajectory or positions")
@@ -285,7 +295,14 @@ def Sense(  # noqa: N802
     A = FFT(C.oshape, axes=range(rank - len(spatial), rank)) @ C
     if basis is not None:
         A = Mix(basis.T, (coils, *image_shape), axis=1) @ A
-    return A if mask is None else Sampling(mask, A.oshape) @ A
+    A = A if mask is None else Sampling(mask, A.oshape) @ A
+    return _rebased(A, basis, again)
+
+
+def _rebased(E: LinearOperator, basis, again) -> LinearOperator:
+    if basis is not None and basis.dim() == 2:
+        E._basis = basis, *again
+    return E
 
 
 def _flattened(maps, image_shape, mask, storage) -> LinearOperator:
@@ -1179,6 +1196,10 @@ def Segmented(  # noqa: N802
     (``cost::segments_in_cache``).  Frames or contrasts that each have maps or a
     trajectory of their own have their segments each by themselves.
 
+    Over an encoding with a basis over the frames, with ``b`` that depends on the frame
+    alone, it is the encoding with a few more coefficients behind a small matrix for
+    every voxel (``_voxel_basis.py``).
+
     ``form`` is "auto" (the one operator where it fits and the samples are
     many enough for it to be the faster normal, see ``cost::segments_stacked``),
     "basis" (the one operator wherever it fits) or "chains".
@@ -1194,6 +1215,10 @@ def Segmented(  # noqa: N802
     encoding, real = _without_real_part(encoding)
     if real is not None:  # the segments are phases: before the imaginary part goes
         return Segmented(encoding, b, c, form) @ real
+    if form != "chains":
+        own = _voxel_basis.of_segments(encoding, b, c)
+        if own is not None:
+            return own
     count = int(b.shape[0])
     together = None
     if form != "chains":
@@ -1234,6 +1259,11 @@ def FieldCorrected(  # noqa: N802
     Cartesian, the operator is exact: a small matrix for every place along the
     readout (``_line_times.py``).
 
+    Where the encoding has a basis over the frames and the time is that of the frame
+    alone (echoes, ``(frames, 1, ...)``), it is the encoding with a few more
+    coefficients behind a small matrix for every voxel (``_voxel_basis.py``), within
+    ``tolerance``.
+
     Else it is approximated by time segments, ``sum_l diag(b_l) E diag(c_l)``
     (see ``Segmented``): as few as keep the phase of every voxel and sample
     within ``tolerance``.  With ``segments`` given, or ``method`` "mti" or "mfi",
@@ -1262,6 +1292,9 @@ def FieldCorrected(  # noqa: N802
             field_map = torch.where(on, field_map, 0.0)
         return off_resonance(still, field_map, torch.as_tensor(readout_time))
     if segments == -1 and method == "svd":
+        own = _voxel_basis.of_field(encoding, field_map, readout_time, mask, tolerance)
+        if own is not None:
+            return own
         field = torch.broadcast_to(torch.as_tensor(field_map), encoding.ishape)
         support = None
         if mask is not None:

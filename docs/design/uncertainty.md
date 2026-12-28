@@ -98,6 +98,24 @@ running mean (Welford), and `MERGE` joins the sums of two parts (Chan, Golub, Le
 without draws is left out of a merge. At most 32 outputs of a voxel are taken jointly,
 variances for any number.
 
+A draw is as large as the data, with many coils more than all else that a program holds. From
+256 MiB on, or from a quarter of the memory there is, it is therefore not made at once
+(`src/mrlang/_drawn.py`): the program, or its derivative, gets a tensor without values, and an
+operator that is a sum over the coils, such as the adjoint of an encoding, has the numbers of a
+coil made as it comes to it. They are the same numbers, since each depends on its place alone.
+What else reads the tensor gets the whole draw. Counted on a processor, 8 coils, 8 echoes, in
+MiB beside the data, which are 32 (256 x 256, CG for each echo and then the fit) and 8 (128 x
+128, straight to the samples):
+
+| | the program once | probes, before and in parts | replicas | mean of a region |
+| --- | --- | --- | --- | --- |
+| CG for each echo, then the fit | 31 | 66, 34 | 64, 33 | 73, 48 |
+| straight to the samples | 10.6 | 19.5, 9.9 | 17.5, 9.5 | |
+
+A gradient by the data, for a number, is still as large as they are. On a card, what takes more
+than `mr.memory(budget=)` in the end is said in a warning, with both sizes: the budget is kept
+by every operator and solve, not by what a program of the user's own holds between them.
+
 In memory: the graph of one run, one draw and one set of outputs, the chosen sums. Never `J`, a
 covariance between voxels, or all draws. Joint covariances of `T` numbers hold `T` gradients of the
 size of the data.
@@ -185,7 +203,15 @@ On an A40, 256 x 256, 8 coils, 8 echoes, 20 draws (`bench/uncertainty.py`):
 | CG for each echo, then the fit | 0.04 s | 0.73 s | 0.43 s |
 | straight to the samples | 0.69 s | 13.84 s | 3.18 s |
 
-The median ratio of the standard deviations was 0.98 to 1.00. Not measured yet: tight budgets.
+The median ratio of the standard deviations was 0.98 to 1.00.
+
+With `mr.memory(budget=)`, echoes at 3328 x 3328, where a draw of all coils at once took
+10563 MiB: a coil at a time with 8 GB, and a warning with 4 GB, which is less than the program
+took by itself with 8 GB.
+
+| A40, 8 GB | the program once | replicas | probes |
+| --- | --- | --- | --- |
+| CG for each echo, then the fit | 5.5 s, 4563 MiB | 115 s, 4901 MiB | 155 s, 5155 MiB |
 
 `covariance` does not go over to replicas by itself. Probes were at worst level with them in
 time and in memory, and what the two find is not the same number where a program is not
@@ -210,6 +236,13 @@ So maps as smooth as those of `nlinv` add little to the noise of an image unless
 much noisier than it. The 6 % are the derivative of the Gauss-Newton step: for the coils' part
 alone it is 18 % off a difference of two runs, with any size of the difference. `linearity`
 shows it (0.19 and 0.27).
+
+Coils of one noisy calibration scan in two scans, the second with 0.6 of the first one's signal
+(the last case above, 200 draws and 200 repeats): the images have a correlation of 0.29
+(repeats 0.30), and none with the coils held fixed. The coils' noise cancels in the logarithm
+of their ratio, whose standard deviation is that with fixed coils (median voxel 1.00 of the
+repeats); taken as independent it would be half as large again. 4.6 s for the draws and 97 s
+for the repeats, on one core.
 
 ## A field map found in the same data
 
@@ -280,5 +313,5 @@ beside the object, while the ratio inside was right.
 
 ## Next
 
-- Tight memory budgets on a card, several draws at once where memory allows (M5).
+- Several draws at once where memory allows (M5).
 - The derivative of a converged Gauss-Newton fit with the curvature it leaves out (M4).

@@ -310,6 +310,9 @@ class Unrolled(nn.Module):
             state = self.blocks[0].start(normal, b, x0)
             names = _fields(state)
             done = 0
+            # One step alone would have no product, and no gradient for what is in it.
+            zeros = x0 is None and self.iterations > 1 and not self.detach
+            zeros = self.blocks[0].zeros(state) if zeros else []
             if not _turns.learns(self, normal, b, x0):
                 # The last step may be less than the others.
                 less = type(self.blocks[-1]).finish is not ProximalBlock.finish
@@ -318,11 +321,14 @@ class Unrolled(nn.Module):
                     theirs=(b, x0),
                     less=less,
                     zero=x0 is None,
+                    zeros=zeros,
                 )
             elif not self.checkpoint and not self.detach:
                 blocks = all(isinstance(b, ProximalBlock) for b in self.blocks)
                 count = self.iterations if blocks else 0
-                x = _turns.joined(self.block, state, normal, count) if count else None
+                x = None
+                if count:
+                    x = _turns.joined(self.block, state, normal, count, zeros)
                 if x is not None:
                     return x
             for k in range(done, self.iterations):
@@ -332,7 +338,9 @@ class Unrolled(nn.Module):
                 last = k == self.iterations - 1
                 plain = isinstance(block, ProximalBlock) and _silent(block)
                 if plain and not self.checkpoint and not self.detach:
-                    state = block._advance(state, normal, last, theirs=(b, x0))
+                    state = block._advance(
+                        state, normal, last, theirs=(b, x0), zeros=zeros
+                    )
                 else:
                     state = self._step(block, state, normal, names, last)
             return self.block(self.iterations - 1).output(state)

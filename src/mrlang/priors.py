@@ -27,7 +27,7 @@ import torch
 import torch.autograd.forward_ad as fwAD
 
 from . import _native, _stream
-from ._autograd import LINEAR, Linearized, plain, recorded
+from ._autograd import LINEAR, Linearized, plain, recorded, tracked
 from ._denoiser import Denoiser
 from ._dictionary import Dictionary, Projected
 from ._field import Strained
@@ -164,6 +164,17 @@ def _magnitude(x: torch.Tensor, joint_axes: tuple[int, ...]) -> torch.Tensor:
     if joint_axes:
         return torch.linalg.vector_norm(x, dim=joint_axes)
     return x.abs()
+
+
+def _applied(prior, v: torch.Tensor, step) -> torch.Tensor | None:
+    """The proximal step of ``prior`` in the memory of ``v``, by the kernels that a
+    solve runs; None where a derivative is recorded or there are none."""
+    from . import _loops
+
+    weight = getattr(prior, "prior", prior).weight
+    if tracked(v) or recorded(step, weight) or v.dtype != torch.complex64:
+        return None
+    return _loops.applied(prior, v.resolve_conj().contiguous(), step)
 
 
 class Prior:
@@ -407,6 +418,9 @@ class Wavelet(Prior):
         return torch.randint(0, 2**W.levels, n, generator=self._generator).tolist()
 
     def prox(self, v, step):
+        made = _applied(self, v, step)
+        if made is not None:
+            return made
         W = self.wavelet(v.shape)
         shifts = None
         if self.randshift:
@@ -1280,6 +1294,10 @@ class Slope(Prior):
         return Slope(inside, self.point.permute(order).contiguous(), self.ahead)
 
     def prox(self, v, step):
+        made = _applied(self, v, step)
+        if made is not None:
+            return made
+
         def at(p):
             return self.prior.prox(p, step)
 
@@ -1312,6 +1330,10 @@ class NonNegative(Prior):
 
     def _cost(self, x):
         return 0.0
+
+
+#: Priors whose step leaves an image of zeros as it is.
+THROUGH_ZERO = *STEPS, L1, L2, NonNegative
 
 
 class RealAbove(Prior):
