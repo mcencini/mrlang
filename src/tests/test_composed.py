@@ -598,19 +598,24 @@ def test_coils_go_through_a_launch_together(way, library, monkeypatch):
 
 
 @pytest.mark.parametrize("n", [16, 48, 128])
-@pytest.mark.parametrize("stored", "complex conj real bf16 pairs two".split())
+@pytest.mark.parametrize(
+    "stored",
+    "complex conj real bf16 pairs two real,real bf16,bf16 real,real,real".split(),
+)
 def test_weights_between_a_transform_and_its_adjoint(stored, n, library, monkeypatch):
     """However they are stored."""
     lead, g = (2, 4, 10, n), torch.Generator().manual_seed(n)
     w = lambda *t: torch.randn(4, 10, n, *t, generator=g)  # noqa: E731
     F = FFT(lead, (1, 2, 3), centered=n % 3 == 0)
-    if stored in ("real", "bf16"):
-        W = mr.Diagonal(w(), lead, torch.bfloat16 if stored == "bf16" else None)
+    if stored[:4] in ("real", "bf16"):
+        W = mr.Diagonal(w(), lead, torch.bfloat16 if stored[0] == "b" else None)
     elif stored == "pairs":
         W = Multiply(torch.view_as_complex(w(2)), lead, storage=torch.bfloat16)
     else:
         W = mr.Diagonal(torch.view_as_complex(w(2)), lead)
-    middle = {"conj": [W.H], "two": [W, mr.Diagonal(w(), lead)]}.get(stored, [W])
+    middle = {"conj": [W.H], "two": [W, mr.Diagonal(w(), lead)]}.get(
+        stored, [W] * len(stored.split(","))
+    )
     factors = [F, *middle, F.H]
     assert _checked(n, library[0], monkeypatch, factors=factors) is None
 
