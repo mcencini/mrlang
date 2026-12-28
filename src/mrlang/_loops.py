@@ -237,6 +237,27 @@ def fista(
     return pool.at(X), done
 
 
+def applied(prior, v: torch.Tensor, step: float) -> torch.Tensor | None:
+    """The proximal step of ``prior``, in the memory of ``v``: a list of this one
+    operation.  Beside it there is what the prior works in, where one of PyTorch's
+    operations holds an array for each of its results.  None where it is not C++."""
+    shape = tuple(v.shape)
+    whole = _native.coefficients(prior, shape)
+    pool = Pool([v])
+    room = pool.add(v.new_empty(whole)) if whole else -1
+    prox = ProxStep(prior, shape, pool, coefficients=room)
+    if not prox.native:
+        return None
+    one = _call.extension().Step()
+    x = one.array(shape)
+    one.proximal(0, whole or (), ())
+    one.finish((one.add(STEP, ((1.0, -1, x),), 0, (1.0, 0), 0, shape, False),), (), -1)
+    run = one.forward(None, (True,))
+    run.set((float(step),), 1.0)
+    launched("prox", pool, Loop(pool, run, _native._Program(), prox))
+    return pool.at(0)
+
+
 def shares(prior, pool: Pool, like: torch.Tensor) -> int:
     """Gives ``pool`` the array of the gradient, whose memory a prior has in turn: the
     number of what that works in, or -1."""

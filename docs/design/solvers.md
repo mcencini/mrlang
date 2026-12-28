@@ -73,6 +73,11 @@ momentum, then a `RuntimeError` says what to change. In 487 random solves with r
 gradients at most 4.4 times the right-hand side was left with shifts; the limit is 10
 there and 2 elsewhere (`LEFT`).
 
+Whether it converged is seen by one more step at the end. A proximal step on its own
+(`_loops.applied`) is a list of one operation, so it runs the solve's kernels in the array
+it is given. Through PyTorch that check held 11 images where the run before it holds 4:
+40 FISTA steps with a drawn 3-D wavelet at 128^3 took 14.2 images for the gradient, now 5.4.
+
 ## Steps as layers
 
 A block writes its iteration once, as operations on a *tape* (`_tape.py`). This is
