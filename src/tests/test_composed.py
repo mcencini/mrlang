@@ -725,6 +725,20 @@ def test_weights_between_a_transform_and_its_adjoint(stored, n, library, monkeyp
     assert _checked(n, library[0], monkeypatch, factors=factors) is None
 
 
+@pytest.mark.parametrize("matrix", [False, True])
+def test_the_coils_of_a_plane_add_up_on_one_thread(matrix, library, monkeypatch):
+    """Many planes of a few coils, all of which write to the image of their plane."""
+    g = torch.Generator().manual_seed(matrix)
+    lead, plane = (3, 40), (12, 16)
+    cplx = lambda *s: torch.randn(s, dtype=torch.complex64, generator=g)  # noqa: E731
+    A = [mr.Coils(cplx(3, 40, *plane), (40, *plane)), FFT((*lead, *plane), (2, 3))]
+    A += [mr.Diagonal(torch.rand(*plane, generator=g), (*lead, *plane))]
+    if matrix:  # the coils mixed: a part has all of them
+        A.append(mr.Mix(cplx(3, 3), (*lead, *plane), axis=0))
+    factors = A + [f.H for f in reversed(A)]
+    assert _checked(1, library[0], monkeypatch, factors=factors) is None
+
+
 def _alike_along(seed: int, longest: int) -> list:
     """A product with weights and matrices that are alike along some axes, between
     transforms along some and their adjoints."""

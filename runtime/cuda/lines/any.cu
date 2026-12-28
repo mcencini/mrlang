@@ -1,6 +1,7 @@
 /* Any product as passes (any.cuh): the entries, and what a processor does with a run. */
 #include "any.cuh"
 
+#include <map>
 #include <memory>
 #include <new>
 
@@ -907,6 +908,7 @@ struct Any {
 	compose::Plan plan;
 	std::vector<compose::Group> groups;	/* parts that go together */
 	compose::Strip strip;	/* the first of the strips that a thread takes through all passes */
+	std::vector<std::vector<int64_t>> own;	/* a processor's parts by the images they write to */
 
 	/* Entries of working memory. */
 	int64_t held(void) const
@@ -1417,6 +1419,50 @@ struct Any {
 		groups = compose::groups(plan, folds ? fits / one : 1);
 	}
 
+	/* The parts by the images of the output they share. */
+	std::vector<std::vector<int64_t>> together(void) const
+	{
+		std::vector<int64_t> up(plan.parts.size());
+		std::map<int64_t, int64_t> by;
+
+		for (size_t k = 0; k < up.size(); k++)
+			up[k] = (int64_t)k;
+
+		const auto top = [&](int64_t k) {
+
+			while (up[(size_t)k] != k)
+				k = up[(size_t)k];
+
+			return k;
+		};
+
+		for (size_t k = 0; k < up.size(); k++)
+			for (const compose::Pass& p : plan.parts[k].passes)
+				for (int64_t c = 0; (compose::Place::OUTPUT == p.store.array) && (c < ((1 == p.matrices.size()) ? p.rows : p.count)); c++) {
+
+					const int64_t to = by.emplace(p.store.image + c * p.store.step, (int64_t)k).first->second;
+
+					const int64_t a = top(to), b = top((int64_t)k);
+
+					up[(size_t)std::max(a, b)] = std::min(a, b);
+				}
+
+		std::vector<std::vector<int64_t>> out;
+		std::map<int64_t, size_t> at;
+
+		for (size_t k = 0; k < up.size(); k++) {
+
+			const auto found = at.emplace(top((int64_t)k), out.size());
+
+			if (found.second)
+				out.emplace_back();
+
+			out[found.first->second].push_back((int64_t)k);
+		}
+
+		return out;
+	}
+
 	/* Whether two parts write to one image. */
 	bool meets(void) const
 	{
@@ -1456,6 +1502,26 @@ struct Any {
 
 		/* Small images: a thread takes a part from the first pass to the last. */
 		if ((parts > 1) && (groups.size() == parts) && side_by_side(parts, (size_t)plan.work, 1, true)) {
+
+			/* Parts that write to one image, the coils of a plane, are one thread's: so none
+			 * needs an image of its own to add up in. */
+			if ((own.size() < parts) && (own.size() >= 2 * (size_t)threads_of())) {
+
+				if (!keep)
+					memset((void*)dst, 0, sizeof(cplx) * written());
+
+				ok = planes_apart(own.size(), (size_t)plan.work, dst, written(), false, [&](size_t k, cplx* to, cplx* work) {
+
+					bool done = true;
+
+					for (int64_t part : own[k])
+						done = done && run(compose::Group{ part, 1 }, src, to, true, work);
+
+					return done;
+				});
+
+				return ran(ok);
+			}
 
 			const bool sums = meets();
 
@@ -1552,6 +1618,7 @@ extern "C" void* mrlang_lines_any(const compose::Factor* factors, int64_t count,
 	any->groups = compose::groups(any->plan, std::min(together, (int64_t)(1 << 15)));
 #ifdef MRLANG_LINES_LIBRARY
 	any->in_strips();
+	any->own = any->together();
 #endif
 	found[2] = any->held() * (any->strip.any() ? threads_of() : 1);
 	found[3] = 0;
