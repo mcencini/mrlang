@@ -305,7 +305,8 @@ def test_a_phase_goes_into_the_maps_as_they_are_read(
         pytest.skip("a real image has no coefficients of a complex basis")
     E, b = _problem(rank, axis, storage)
     shape = b.shape[-3:]
-    turn = lambda: torch.exp(1j * torch.rand(shape))  # noqa: E731
+    g = torch.Generator().manual_seed(6)
+    turn = lambda: torch.exp(1j * torch.rand(shape, generator=g))  # noqa: E731
     if kind == "phase":
         N = (E @ mr.Diagonal(turn(), b.shape)).N
     elif kind == "real":
@@ -336,7 +337,8 @@ def test_maps_and_phase_in_the_loop_are_those_of_a_copy(storage, rank):
     """The loop's own product of the two against PyTorch's, on the same kernel."""
     E, b = _problem(rank, 1, storage)
     flat = _layout._flat(E.N)
-    phase = torch.exp(1j * torch.rand(b.shape[-3:]))
+    g = torch.Generator().manual_seed(5)
+    phase = torch.exp(1j * torch.rand(b.shape[-3:], generator=g))
     made = flat.lies(phase)
     if not _runtime.line_kernel(made, CPU):
         pytest.skip("no CPU line kernels")
@@ -350,7 +352,8 @@ def test_maps_and_phase_in_the_loop_are_those_of_a_copy(storage, rank):
         here = mr.cg(made, turned, lam=0.1, iters=8)
         there = mr.cg(copied, turned, lam=0.1, iters=8)
         _close(copied(turned), made(turned), 1e-6)
-    _close(there, here, 1e-6)
+    # A product halfway between two bfloat16 may go to either: one in 10^4 does.
+    _close(there, here, 1e-6 if storage is None else 5e-4)
 
 
 def test_the_axes_along_which_a_prior_looks():
