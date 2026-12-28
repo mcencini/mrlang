@@ -21,6 +21,7 @@ from ._call import extension
 from ._linop import (
     Diagonal,
     LinearOperator,
+    Mix,
     Sampling,
     Spread,
     _Adjoint,
@@ -406,15 +407,18 @@ def _plan(
 
 def _fewer_axes(op: LinearOperator) -> LinearOperator | None:
     """A diagonal over more axes than there are kernels for (coils, phases,
-    contrasts and a volume), with those in front of the volume as one; maps that
-    serve several images each without a kernel; None for anything else.  Nothing is
-    moved.
+    contrasts and a volume), with those in front of the volume as one; a matrix of its
+    own along the last axes (``_flat``); maps that serve several images each without a
+    kernel; None for anything else.  Nothing is moved.
     """
     adjoint = isinstance(op, _Adjoint)
     f = op.op if adjoint else op
     rank = len(f.ishape)
     if getattr(f, "_each", False) and hasattr(f, "alone"):
         return f.alone().H if adjoint else f.alone()
+    if type(f) is Mix and not f.packed:
+        flat = _flat(f)
+        return None if flat is None else flat.H if adjoint else flat
     if type(f) not in (Diagonal, Sampling) or f.pairs or rank < 6:
         return None
     w = as_given(f)
@@ -430,6 +434,27 @@ def _fewer_axes(op: LinearOperator) -> LinearOperator | None:
     D = type(f)(w, lay.oshape)
     # As it stands: the rules would take the weights through the rearrangement.
     return _simplest([lay.H, D.H if adjoint else D, lay], simple=True)
+
+
+def _flat(f: Mix) -> LinearOperator | None:
+    """A matrix for every place along the last axes, with these as one axis, those
+    between them and the matrix as another and those in front of it as a third: the
+    places are the same in memory."""
+    from ._shape import Reshape
+
+    w = as_given(f)
+    own = w.dim() - 2
+    if own < 1 or live(f):
+        return None
+    shape, axis = f.ishape, f.axis
+    ahead, behind = shape[:axis], shape[axis + 1 :]
+    cut = len(behind) - own
+    places = math.prod(behind[:cut]), math.prod(behind[cut:])
+    lay = Reshape((math.prod(ahead), shape[axis], *places), shape)
+    M = Mix(w.flatten(2), lay.oshape, axis=1)
+    if M.ishape == f.ishape and w.dim() == 3:
+        return None  # as it was
+    return _simplest([Reshape(f.oshape, M.oshape), M, lay], simple=True)
 
 
 def _terms(op: LinearOperator) -> list:

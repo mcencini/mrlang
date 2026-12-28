@@ -570,8 +570,12 @@ struct SubspaceGram : RunRule {
     auto along = cast<RankedTensorType>(basis.getWeights().getType());
     auto pattern = cast<RankedTensorType>(mask.getWeights().getType());
     int64_t rest = rankOut(B) - static_cast<int64_t>(basis.getAxis());
-    // The mask may not vary along the axes before the frames.
-    if (along.getRank() != 2 || pattern.getRank() > rest)
+    // The mask may not vary along the axes before the frames.  The basis may
+    // along the samples (segments along a readout, sets with a phase each) while it
+    // has fewer coefficients than make the packed matrix the more to compute.
+    if (along.getRank() < 2 || along.getRank() > rest + 1 ||
+        (along.getRank() > 2 && !basis->hasAttr("few")) ||
+        pattern.getRank() > rest)
       return failure();
     RankedTensorType space = basis.getType().getDomain();
     SmallVector<int64_t> shape(rest, ShapedType::kDynamic);
@@ -1368,7 +1372,9 @@ struct SideBySide : OpRewritePattern<BatchOp> {
 };
 
 /// Weights of each term along the samples, added up after the transform all
-/// terms have: a basis of the transform, a coefficient for each term.
+/// terms have: a basis of the transform, a coefficient for each term.  A basis
+/// that is there already, of the transform or a matrix after it, becomes one
+/// over terms and coefficients together (`sum` on the matrix).
 struct SumIntoSamples : RunRule {
   SumIntoSamples(MLIRContext *context) : RunRule(context, 2) {}
   LogicalResult replace(OpBuilder &b, ValueRange run,
@@ -1378,8 +1384,15 @@ struct SumIntoSamples : RunRule {
     if (!sum || !each || !sum.getSum() || each.getSum() || each.getRepeat() ||
         each.getOf().size() != 1)
       return failure();
+    if (auto basis = each.getOf().front().getDefiningOp<MixOp>()) {
+      if (basis.getPacked() || basis.getOver())
+        return failure();
+      out.push_back(b.create<EachOp>(each.getLoc(), each.getType(), each.getOf(),
+                                     /*repeat=*/false, /*sum=*/true));
+      return success();
+    }
     auto nufft = each.getOf().front().getDefiningOp<NufftOp>();
-    if (!nufft || nufft.getBasis())
+    if (!nufft)
       return failure();
     out.push_back(b.create<NufftOp>(
         nufft.getLoc(), nufft.getType(), nufft.getSamples(), nufft.getSizes(),

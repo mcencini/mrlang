@@ -10,6 +10,7 @@
 #define MRLANG_COMMON_COST_H
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
@@ -240,20 +241,40 @@ inline bool sets_apart(int64_t points, int64_t budget) {
 /// 8 to 12, 12 segments 87 to 95 and 56 to 101; 256^2, 12 coils, 8 segments, 0.06 a voxel
 /// 44 and 100; 96^3, 6 coils, 6 segments, 1.3 a voxel 1791, 107 MiB and 637, 1619 MiB.
 /// The functions, whose making the third product has paid for, may take an eighth of the
-/// memory there is.  Not measured on a card.
+/// memory there is.
+///
+/// A card grids faster than it reads the matrices.  In ns a segment (a coefficient of a
+/// basis counts as one) and coil, the pair of NUFFTs takes 0.50 for a point of the
+/// upsampled grid and 0.12 for a sample; the other way 0.38 for a point of the doubled
+/// grid and 0.02 more for every segment.  From four normals on an A40, 8 coils, 6
+/// segments, chains and one operator, ms: 192^2, 4 samples a voxel, a basis of 5, 11.2
+/// and 35.4; 256^2, 3 a voxel, 18.0 and 63.0; and 128^3, 4 coils, 1 a voxel, 41.5 and 201.
+/// By these one operator needs 9 samples a voxel for 4 segments in a plane, 23 in a
+/// volume.
 inline bool segments_stacked(int64_t segments, int64_t samples, int64_t voxels, int64_t axes,
-                             int64_t budget) {
+                             int64_t budget, bool card) {
   const int64_t function = 4 * segments * segments * (voxels << axes);
-  return double(samples) >= 0.1 * segments * voxels && function <= budget / 8;
+  if (function > budget / 8)
+    return false;
+  if (!card)
+    return double(samples) >= 0.1 * segments * voxels;
+  const double upsampled = std::pow(1.25, axes) * voxels, doubled = double(voxels << axes);
+  return doubled * (0.38 + 0.02 * segments) < 0.50 * upsampled + 0.12 * samples;
 }
 
 /// The same for Cartesian segments, whose largest images have so many points for each:
 /// while their stack stays in the cache.  4 CPU cores, the normal: 4 coils, 32^2, 8
 /// segments (0.25 MiB) 0.2 ms against 0.8 ms for the chains; 8 coils, 192^2, 2 segments
 /// (4.5 MiB) 4.7 against 1.7 ms, and 8 segments 12.6 against 5.3; 48x64x64, 8 segments,
-/// 105 against 29 ms.  Not measured on a card.
-inline bool segments_in_cache(int64_t segments, int64_t points) {
-  return COMPLEX * segments * points <= 1 << 20;
+/// 105 against 29 ms.
+///
+/// A card runs the stack in fewer trips to its memory.  A40, ms and MiB, one operator and
+/// chains: 192^3, 8 coils, 6 segments 86.5, 1608 and 189, 1624, 2 segments 29.3, 1176 and
+/// 61.3, 1392; 128^3, 6 segments 23.5, 706 and 52.5, 786; 256^3, 4 coils, 4 segments 59.1,
+/// 2586 and 140, 2574.  Under a budget that the images of all coils do not fit it was not
+/// measured.
+inline bool segments_in_cache(int64_t segments, int64_t points, int64_t budget, bool card) {
+  return COMPLEX * segments * points <= (card ? budget : int64_t(1) << 20);
 }
 
 // --- the order of an image ----------------------------------------------------------
