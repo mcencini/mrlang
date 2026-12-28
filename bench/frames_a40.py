@@ -13,9 +13,33 @@ import time
 
 import mrlang as mr
 import torch
-from mrlang import _apply
+from mrlang import _algebra, _apply
 
-CASES = ((40, (192, 192)), (6, (192, 192, 192)), (200, (64, 64)))
+SMALL, VOLUMES = (40, (192, 192)), (6, (192, 192, 192))
+#: together: one mask of all frames.  blocks: one encoding a frame, made one after the
+#: other and stored coils first.  real: the same of images with a known phase.
+CASES = (
+    ("together", *SMALL),
+    ("blocks", *SMALL),
+    ("real", *SMALL),
+    ("together", *VOLUMES),
+    ("blocks", *VOLUMES),
+    ("blocks", 200, (64, 64)),
+)
+
+
+def encoding(kind, maps, mask, g):
+    grid = tuple(maps.shape[1:])
+    if kind == "together":
+        return mr.Sense(maps, mask=mask, basis=(None,))
+    each = [(1.0, mr.Sense(maps, mask=m.expand(*grid))) for m in mask]
+    B = _algebra._Block(each, 0, 0, True, True)
+    A = mr.Permute(B.oshape, (1, 0, *range(2, len(grid) + 2))) @ B
+    if kind == "blocks":
+        return A
+    phase = 6 * torch.rand(*grid, generator=g)
+    turn = torch.polar(torch.ones(*grid), phase).to(maps.device)
+    return A @ mr.RealPart(A.ishape, len(mask), turn)
 
 
 def main():
@@ -23,13 +47,13 @@ def main():
     if device.type == "cuda":
         device = torch.device("cuda", torch.cuda.current_device())
     card, coils = device.type == "cuda", 8
-    for frames, grid in CASES:
+    for kind, frames, grid in CASES:
         if not card and len(grid) == 3:
             grid = (48, 48, 48)
         g = torch.Generator().manual_seed(0)
         maps = torch.randn(coils, *grid, dtype=torch.complex64, generator=g)
         mask = (torch.rand(frames, *grid[:-1], 1, generator=g) < 0.4).float()
-        A = mr.Sense(maps.to(device), mask=mask.to(device), basis=(None,))
+        A = encoding(kind, maps.to(device), mask.to(device), g)
         for word, B in (("A", A), ("A.H", A.H)):
             x = torch.randn(B.ishape, dtype=torch.complex64, generator=g).to(device)
             y = None  # the output of the case before
@@ -52,7 +76,7 @@ def main():
             total = complex((y * weight).sum(dtype=torch.complex128))
             steps = len(_apply._plan(B, device).steps)
             print(
-                f"{frames:4} x {str(grid):16} {word:4} {1e3 * least:8.2f} ms "
+                f"{kind:8} {frames:4} x {str(grid):16} {word:4} {1e3 * least:8.2f} ms "
                 f"{more:7.0f} MiB (output {out:.0f})  {steps} steps  {total:.6e}",
                 flush=True,
             )
