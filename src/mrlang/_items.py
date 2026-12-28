@@ -23,7 +23,7 @@ from collections.abc import Callable, Sequence
 
 import torch
 
-from . import _coils, _layout, _native, _rewrite, _stream
+from . import _apply, _coils, _layout, _native, _rewrite, _stream
 from ._algebra import _Block, scaled
 from ._autograd import live
 from ._call import extension
@@ -291,10 +291,10 @@ def _cut(
     return out
 
 
-def without_ones(op: LinearOperator) -> LinearOperator | None:
+def without_ones(op: LinearOperator, device, dtype) -> LinearOperator | None:
     """``op`` on images without their axes of length 1 between two views, or None where
-    it has none.  Kernels are found by the axes of a product: frames of 1 x 256 x 256
-    had none in one piece, and those of 256 x 256 have."""
+    it has none, or no kernel in one piece without them.  Kernels are found by the axes
+    of a product: frames of 1 x 256 x 256 had none, and those of 256 x 256 have."""
     factors = op._factors()
     if len(factors) < 2 or op.__dict__.get("_whole") or live(op):
         return None
@@ -315,6 +315,8 @@ def without_ones(op: LinearOperator) -> LinearOperator | None:
         if fewer is None:
             return None
     core = _product(fewer)
+    if not _apply._there(core, device, dtype):
+        return None
     there, back = Reshape(core.ishape, op.ishape), Reshape(op.oshape, core.oshape)
     made = _product([back, *fewer, there])
     made._kept["parts"] = _Always([there, core, back])  # slabs are of the product alone
@@ -392,15 +394,20 @@ def _less(f: LinearOperator, back: int, first: int, size: int):
             new._spread.brief = True  # there is one for each item
         return new, own
     if type(f) is Mix and not f.runs:
+        if at == f.axis:
+            return None, False
         w, places = f.weights, f.places
         if places is not None:
             places, own = taken(places, places.dim() - back)
         else:
-            w, own = taken(w, w.dim() - back)
+            along = w.dim() - back  # behind the matrix, or it is alike there
+            w, own = taken(w, along if along >= 2 - f.packed else -1)
         shape = fewer(f.ishape)
         if places is not None and not own:
             places = places.expand(shape[len(shape) - places.dim() :])
-        how = {"axis": f.axis, "packed": True, "places": places}
+        axis = f.axis - (size == 0 and at < f.axis)
+        how = {"axis": axis, "packed": f.packed, "places": places}
+        how["mirrored"] = f.mirrored
         return Mix(w, shape, **how), own
     return None, False
 
