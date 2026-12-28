@@ -29,6 +29,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import functools
+import math
 import sys
 
 import torch
@@ -422,12 +423,79 @@ def remember_adjoint(adjoint, op):
     """What ``op`` was written as, for its adjoint."""
     if "_written" in op.__dict__:
         kind, parts = op._written
+        if kind == "field":
+            still, *given, turned = parts
+            return _with_field(still.H, [*given, not turned])
         if kind == "sum":
             parts = [(complex(a).conjugate(), t.H) for a, t in parts]
         else:
             parts = [t.H for t in reversed(parts)]
         adjoint = remember(adjoint, kind, parts)
     return adjoint
+
+
+def _with_field(still, given: list):
+    """``still``, an encoding off resonance or its adjoint, as a function of the field
+    map: its kernels, with ``_ByField`` after them."""
+    new = object.__new__(type(still))
+    new.__dict__.update({k: v for k, v in still.__dict__.items() if k != "_pair"})
+    new._written = "field", [still, *given]
+    return new
+
+
+def by_field(op) -> bool:
+    """Whether ``op`` is an encoding whose field map is learned, a step of its own."""
+    return op.__dict__.get("_written", (None,))[0] == "field"
+
+
+def off_resonance(still, field: torch.Tensor, times: torch.Tensor):
+    """The encoding ``still`` of an image with the phase ``exp(2 pi i field times)``,
+    made for the values of ``field``, with a gradient to it."""
+    return _with_field(still, [field, constant(times), False])
+
+
+class _ByField(Once):
+    """``out = A x``, or ``A^H x`` where ``turned``, as a function of the field map
+    ``f`` in Hz that ``A`` was made for.  With ``T`` what multiplies a sample at time
+    ``t`` by ``2 pi i t``, ``dA x = T A (df x)`` whatever kernel applies ``A``: a
+    gradient takes one more run of it.  ``out`` has its own derivatives by the rest."""
+
+    absent = True
+
+    @staticmethod
+    def forward(ctx, out, field, x, A, times, turned: bool):
+        ctx.A, ctx.turned = A, turned
+        ctx.save_for_backward(x, times)
+        ctx.save_for_forward(x, times)
+        ctx.set_materialize_grads(False)
+        return out.view_as(out)
+
+    @staticmethod
+    def _run(A, v: torch.Tensor) -> torch.Tensor:
+        with torch.no_grad():
+            return A(_contiguous(v))
+
+    @classmethod
+    def backward(cls, ctx, g):
+        if g is None or not ctx.needs_input_grad[1]:
+            return g, None, None, None, None, None
+        x, times = ctx.saved_tensors
+        # Re <g, T A (df x)>, or Re <g, df A^H T^H x>.
+        back = ctx.A if ctx.turned else ctx.A.H
+        image, samples = (g, x) if ctx.turned else (x, g)
+        seen = cls._run(back, samples * (-2j * math.pi * times))
+        return g, (image.conj() * seen).real, None, None, None, None
+
+    @classmethod
+    def jvp(cls, ctx, out, df, *_):
+        if df is None:
+            return out
+        x, times = ctx.saved_tensors
+        if ctx.turned:
+            more = df * cls._run(ctx.A, x * (-2j * math.pi * times))
+        else:
+            more = cls._run(ctx.A, df * x) * (2j * math.pi * times)
+        return more if out is None else out + more
 
 
 def apply_live(op, x: torch.Tensor) -> torch.Tensor:
@@ -439,6 +507,10 @@ def apply_live(op, x: torch.Tensor) -> torch.Tensor:
         if kind == "sum":
             out = [a * t(x) for a, t in parts]
             return sum(out[1:], start=out[0])
+        if kind == "field":
+            still, field, times, turned = parts
+            field = field.expand(still.oshape if turned else still.ishape)
+            return _ByField.apply(still(x), field, constant(x), still, times, turned)
         from ._live_maps import normals
 
         return _in_turn(normals(op, parts), x)
@@ -459,7 +531,10 @@ def _in_turn(factors, x: torch.Tensor) -> torch.Tensor:
 
     waiting = list(factors)
     while waiting:
-        both = live_sense(*waiting[:-3:-1], x) if len(waiting) > 1 else None
+        two = waiting[:-3:-1]
+        both = None
+        if len(two) == 2 and not any(map(by_field, two)):
+            both = live_sense(*two, x)
         x = waiting[-1](x) if both is None else both
         del waiting[-1 if both is None else -2 :]
     return x
