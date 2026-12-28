@@ -26,7 +26,7 @@ from collections.abc import Sequence
 import torch
 
 from ._call import call, memref
-from ._runtime import kernel
+from ._runtime import kernel, spokes
 
 #: The derivative in half precision and the signals; the signals as the derivative's
 #: last column times an amplitude; both complex; both made of a decay; and of echoes
@@ -189,6 +189,101 @@ def between_form(
 
 
 @functools.cache
+def spoke_form(
+    kind: str,
+    maps: int,
+    linear: int = 0,
+    signals: int = 0,
+    slot: tuple[int, ...] = (),
+) -> str:
+    """The MLIR function for what stands around the encoding of images of few samples
+    on a card.  Of image ``t`` and a voxel: ``seen = w[t] z``, which a coil's map is
+    multiplied by; ``signal = s[t]``, which the change of that map is multiplied by;
+    and ``back = conj(w[t]) u``.  The arguments with ``mri.value`` are numbers, not
+    arrays: they stay in registers of the kernel around it (``mri-emit-spokes``,
+    runtime/cuda/lines/spokes.cuh)."""
+    pair = "complex<f32>"
+    given = _given(kind, maps, linear, signals, slot)
+    w, s = given.get("w", f"<?x{maps}x?x{pair}>"), f"<?x?x{pair}>"
+    z, zm = f"<{maps}x?x{pair}>", f"memref<{maps}x?x{pair}, strided<[?, 1], offset: ?>>"
+    back = f"<?x{maps}x?x{pair}>"
+    args = [f"%x_m: memref{s}", *(f"%{n}_m: memref{t}" for n, t in given.items())]
+    ends = {"u": s, "seen": s, "signal": s, "back": back}
+    args += [f"%{n}_m: memref{t} {{mri.value}}" for n, t in ends.items()]
+    lines = [
+        f"%{n} = bufferization.to_tensor %{n}_m restrict : memref{t}"
+        for n, t in (given | {"u": s}).items()
+    ]
+    lines += [
+        "%one = arith.constant 1 : index",
+        "%nil = arith.constant 0 : index",
+        f"%v = memref.dim %x_m, %one : memref{s}",
+        f"%images = memref.dim %u_m, %nil : memref{s}",
+        f"%z_m = memref.subview %x_m[0, 0] [{maps}, %v] [1, 1] : memref{s} to {zm}",
+        f"%z = bufferization.to_tensor %z_m restrict : {zm}",
+    ]
+    lines += _made(kind, maps, signals, slot, given)
+    lines.append(f"%seen = mri.series %w, %z : tensor{w}, tensor{z} -> tensor{s}")
+    real = "bf16" in w
+    elem = "bf16" if real else pair
+    lines += [
+        f"%none = tensor.empty(%images, %v) : tensor{back}",
+        "%told = linalg.generic {indexing_maps = [affine_map<(t, m, v) -> (t, m, v)>, "
+        "affine_map<(t, m, v) -> (t, v)>, affine_map<(t, m, v) -> (t, m, v)>], "
+        'iterator_types = ["parallel", "parallel", "parallel"]} '
+        f"ins(%w, %u : tensor{w}, tensor{s}) outs(%none : tensor{back}) {{",
+        f"^bb0(%p: {elem}, %q: {pair}, %r: {pair}):",
+        f"%req = complex.re %q : {pair}",
+        f"%imq = complex.im %q : {pair}",
+    ]
+    if real:
+        lines += [
+            "%half = arith.constant 16 : i32",
+            *_widened("p"),
+            "%x = arith.mulf %pf, %req : f32",
+            "%y = arith.mulf %pf, %imq : f32",
+        ]
+    else:
+        lines += [
+            f"%rep = complex.re %p : {pair}",
+            f"%imp = complex.im %p : {pair}",
+            "%x0 = arith.mulf %rep, %req : f32",
+            "%x1 = arith.mulf %imp, %imq : f32",
+            "%x = arith.addf %x0, %x1 : f32",
+            "%y0 = arith.mulf %rep, %imq : f32",
+            "%y1 = arith.mulf %imp, %req : f32",
+            "%y = arith.subf %y0, %y1 : f32",
+        ]
+    lines += [
+        f"%xy = complex.create %x, %y : {pair}",
+        f"linalg.yield %xy : {pair}",
+        f"}} -> tensor{back}",
+    ]
+    for n, to, t in (("seen", "seen", s), ("s", "signal", s), ("told", "back", back)):
+        lines.append(
+            f"bufferization.materialize_in_destination %{n} in restrict writable "
+            f"%{to}_m : (tensor{t}, memref{t}) -> ()"
+        )
+    lines.append("return")
+    return (
+        f"func.func @mrlang_kernel({', '.join(args)}) "
+        "attributes {mri.places = 1 : i64, mri.spokes} {\n  "
+        + "\n  ".join(lines)
+        + "\n}\n"
+    )
+
+
+def _widened(c: str) -> list[str]:
+    """A bfloat16 ``%c`` as ``%cf``, by its bits, as cards before sm_80 can."""
+    return [
+        f"%{c}16 = arith.bitcast %{c} : bf16 to i16",
+        f"%{c}32 = arith.extui %{c}16 : i16 to i32",
+        f"%{c}h = arith.shli %{c}32, %half : i32",
+        f"%{c}f = arith.bitcast %{c}h : i32 to f32",
+    ]
+
+
+@functools.cache
 def coupled_form(
     kind: str,
     maps: int,
@@ -236,13 +331,8 @@ def coupled_form(
         ]
         if elem == "bf16":
             lines.append("%half = arith.constant 16 : i32")
-            for c in "pq":  # widened by its bits, as cards before sm_80 can
-                lines += [
-                    f"%{c}16 = arith.bitcast %{c} : bf16 to i16",
-                    f"%{c}32 = arith.extui %{c}16 : i16 to i32",
-                    f"%{c}h = arith.shli %{c}32, %half : i32",
-                    f"%{c}f = arith.bitcast %{c}h : i32 to f32",
-                ]
+            for c in "pq":
+                lines += _widened(c)
             lines.append("%xy = arith.mulf %pf, %qf : f32")
         else:
             lines += [
@@ -275,6 +365,16 @@ def coupled_form(
     )
 
 
+def _echoes() -> list[tuple]:
+    """What the forms of echoes are compiled for: maps, `linear`, `signals`, `slot`."""
+    ways = []
+    for signals in (1, 2):  # R2*, and the field
+        for slot in ((0, 0, 0), (0, 1, 0, 0, 1, 1)):  # water, and fat
+            slot = (0,) * signals + slot
+            ways.append((len(slot), signals + max(slot) + 1, signals, slot))
+    return ways
+
+
 def catalog(device: str) -> list[tuple[str, bool]]:
     """What the library of models holds for a kind of device."""
     ways = [(gather, coils) for gather in (False, True) for coils in COILS[device]]
@@ -287,17 +387,21 @@ def catalog(device: str) -> list[tuple[str, bool]]:
     forms += [coupled_form(kind, maps) for kind in KINDS[:3] for maps in range(1, 7)]
     forms += [between_form("decay", gather, 3, coils, 1) for gather, coils in ways]
     forms.append(coupled_form("decay", 3, 1))
-    for signals in (1, 2):  # R2*, and the field
-        for slot in ((0, 0, 0), (0, 1, 0, 0, 1, 1)):  # water, and fat
-            slot = (0,) * signals + slot
-            linear = signals + max(slot) + 1
-            forms += [
-                between_form("echoes", gather, len(slot), coils, linear, signals, slot)
-                for gather, coils in ways
-            ]
-            if len(slot) <= 6:  # what `mr.Voxelwise` can divide by
-                forms.append(coupled_form("echoes", len(slot), linear, signals, slot))
+    for maps, *how in _echoes():
+        forms += [
+            between_form("echoes", gather, maps, coils, *how) for gather, coils in ways
+        ]
+        if maps <= 6:  # what `mr.Voxelwise` can divide by
+            forms.append(coupled_form("echoes", maps, *how))
     return [(text, False) for text in forms]
+
+
+def spoke_catalog() -> list[str]:
+    """The same models inside the encoding of images of few samples, on a card alone
+    (tools/build_lines.py)."""
+    forms = [spoke_form(kind, maps) for kind in KINDS[:3] for maps in range(1, 7)]
+    forms.append(spoke_form("decay", 3, 1))
+    return forms + [spoke_form("echoes", *how) for how in _echoes()]
 
 
 #: What may differ between the calls of a kernel (``Told`` in runtime/series.h).
@@ -435,6 +539,18 @@ class Between:
                 pairs = enumerate(zip(words, more, strict=True))
                 changes += [(i, which, b - a) for i, (a, b) in pairs if a != b]
         return kernels
+
+    def spokes(self) -> tuple:
+        """A card's encoding of images of few samples with this model inside, and what
+        it is told of the arrays: the maps, whose address the call gives, and those of
+        the model."""
+        which = self.kind, self.maps, self.linear, *self.formula
+        fn = _KERNELS.get(("spokes", *which)) or spokes(spoke_form(*which))
+        if fn is None:
+            raise self.missing()
+        _KERNELS[("spokes", *which)] = fn
+        unknowns = [0, 0, 0, self.maps + len(self.S), self.voxels, self.voxels, 1]
+        return fn, unknowns + self.given(0, 0), []
 
     def __call__(self, t: int, gather: bool, x, u, factor=1.0, apart=False) -> None:
         """Between ``x``, the maps and the coils' changes behind them, and the images

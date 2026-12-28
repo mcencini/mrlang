@@ -1,0 +1,644 @@
+// The host's part of formula.h: from the nodes of an equation to a program.
+
+#ifndef MRLANG_FORMULA_WRITER_H
+#define MRLANG_FORMULA_WRITER_H
+
+#include "formula.h"
+
+#include <algorithm>
+#include <limits>
+#include <memory>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace mrlang_formula {
+
+struct Program {
+  std::vector<Step> steps;
+  std::vector<Port> ports;
+  int registers = 0;
+};
+
+/// Nodes in the order they were made, each once, without operations that do nothing.
+class Graph {
+public:
+  std::vector<Node> nodes;
+
+  int constant(double value) { return keep({CONST, -1, -1, -1, value}); }
+  int load(int array, int item, int part) { return keep({LOAD, array, item, part, 0}); }
+
+  int make(int op, int a, int b = -1, int c = -1) {
+    const bool ka = is(a), kb = b >= 0 && is(b);
+    if (op == SELECT) {
+      if (is(c))
+        return of(c) != 0 ? a : b;
+      if (a == b)
+        return a;
+    } else if (ka && (b < 0 || kb)) {
+      return constant(computed(op, of(a), kb ? of(b) : 0));
+    }
+    switch (op) {
+    case ADD:
+      if (ka)
+        return make(ADD, b, a);
+      if (kb && of(b) == 0)
+        return a;
+      if (kb && nodes[a].op == ADD && is(nodes[a].b))
+        return make(ADD, nodes[a].a, constant(of(nodes[a].b) + of(b)));
+      if (!kb && nodes[b].op == MUL && is(nodes[b].b) && of(nodes[b].b) == -1)
+        return make(SUB, a, nodes[b].a);
+      if (!kb && nodes[a].op == MUL && is(nodes[a].b) && of(nodes[a].b) == -1)
+        return make(SUB, b, nodes[a].a);
+      break;
+    case SUB:
+      if (kb)
+        return make(ADD, a, constant(-of(b)));
+      if (ka && of(a) == 0)
+        return make(MUL, b, constant(-1));
+      if (a == b)
+        return constant(0);
+      break;
+    case MUL:
+      if (ka)
+        return make(MUL, b, a);
+      if (kb && (of(b) == 0 || of(b) == 1))
+        return of(b) == 0 ? b : a;
+      if (kb && nodes[a].op == MUL && is(nodes[a].b))
+        return make(MUL, nodes[a].a, constant(of(nodes[a].b) * of(b)));
+      break;
+    case DIV:
+      if (kb)
+        return make(MUL, a, constant(1 / of(b)));
+      if (ka && of(a) == 0)
+        return a;
+      break;
+    case POW:
+      if (kb && power(a, of(b)) >= 0)
+        return power(a, of(b));
+      break;
+    default:
+      break;
+    }
+    if ((op == ADD || op == MUL || op == MAX || op == MIN || op == EQUAL) && !kb && a > b)
+      std::swap(a, b);
+    return keep({op, a, b, c, 0});
+  }
+
+  int add(int a, int b) { return a < 0 ? b : b < 0 ? a : make(ADD, a, b); }
+  int times(int a, double k) { return make(MUL, a, constant(k)); }
+
+  /// What the node changes by with its first and second argument; -1 for nothing.
+  std::pair<int, int> slopes(int i) {
+    const Node n = nodes[i];
+    switch (n.op) {
+    case ADD:
+      return {constant(1), constant(1)};
+    case SUB:
+      return {constant(1), constant(-1)};
+    case MUL:
+      return {n.b, n.a};
+    case DIV: {
+      const int over = make(DIV, constant(1), n.b);
+      return {over, times(make(MUL, i, over), -1)};
+    }
+    case MAX: {
+      const int first = make(LESS, n.b, n.a);
+      return {first, make(SUB, constant(1), first)};
+    }
+    case MIN: {
+      const int first = make(LESS, n.a, n.b);
+      return {first, make(SUB, constant(1), first)};
+    }
+    case ATAN2: {
+      const int size = make(ADD, make(MUL, n.a, n.a), make(MUL, n.b, n.b));
+      return {make(DIV, n.b, size), times(make(DIV, n.a, size), -1)};
+    }
+    case POW: {
+      const int less = make(POW, n.a, make(ADD, n.b, constant(-1)));
+      return {make(MUL, less, n.b), is(n.b) ? -1 : make(MUL, i, make(LOG, n.a))};
+    }
+    case SELECT:
+      return {make(SELECT, constant(1), constant(0), n.c),
+              make(SELECT, constant(0), constant(1), n.c)};
+    case EXP:
+      return {i, -1};
+    case LOG:
+      return {make(DIV, constant(1), n.a), -1};
+    case SQRT:
+      return {make(DIV, constant(.5), i), -1};
+    case SIN:
+      return {make(COS, n.a), -1};
+    case COS:
+      return {times(make(SIN, n.a), -1), -1};
+    case TANH:
+      return {make(SUB, constant(1), make(MUL, i, i)), -1};
+    case ERF:
+      return {times(make(EXP, times(make(MUL, n.a, n.a), -1)), 1.1283791670955126), -1};
+    case ABS:
+      return {make(SELECT, constant(-1), constant(1), make(LESS, n.a, constant(0))), -1};
+    default: // constants, maps, and what jumps
+      return {-1, -1};
+    }
+  }
+
+  bool is(int i) const { return nodes[i].op == CONST; }
+  double of(int i) const { return nodes[i].value; }
+
+private:
+  struct Hash {
+    size_t operator()(const Node &n) const {
+      uint64_t bits, h = 1469598103934665603u;
+      std::memcpy(&bits, &n.value, sizeof bits);
+      for (uint64_t v : {uint64_t(n.op), uint64_t(n.a), uint64_t(n.b), uint64_t(n.c), bits})
+        h = (h ^ v) * 1099511628211u, h ^= h >> 29;
+      return h;
+    }
+  };
+  struct Same {
+    bool operator()(const Node &a, const Node &b) const {
+      return a.op == b.op && a.a == b.a && a.b == b.b && a.c == b.c &&
+             !std::memcmp(&a.value, &b.value, sizeof a.value);
+    }
+  };
+  std::unordered_map<Node, int, Hash, Same> seen;
+
+  int keep(Node n) {
+    if (n.op == CONST && n.value == 0)
+      n.value = 0; // not -0
+    const auto found = seen.emplace(n, int(nodes.size()));
+    if (found.second)
+      nodes.push_back(n);
+    return found.first->second;
+  }
+
+  int power(int a, double b) {
+    if (b == 0)
+      return constant(1);
+    if (b == 1)
+      return a;
+    if (b == .5)
+      return make(SQRT, a);
+    if (b < 0 && b >= -4 && (b == std::floor(b) || b == -.5))
+      return make(DIV, constant(1), power(a, -b));
+    if (b == 2 || b == 3 || b == 4) {
+      const int two = make(MUL, a, a);
+      return b == 2 ? two : make(MUL, two, b == 3 ? a : two);
+    }
+    return -1;
+  }
+
+  static double computed(int op, double a, double b) {
+    switch (op) {
+    case ADD: return a + b;
+    case SUB: return a - b;
+    case MUL: return a * b;
+    case DIV: return a / b;
+    case MAX: return std::max(a, b);
+    case MIN: return std::min(a, b);
+    case ATAN2: return std::atan2(a, b);
+    case POW: return std::pow(a, b);
+    case LESS: return a < b;
+    case EQUAL: return a == b;
+    case EXP: return std::exp(a);
+    case LOG: return std::log(a);
+    case SQRT: return std::sqrt(a);
+    case SIN: return std::sin(a);
+    case COS: return std::cos(a);
+    case TANH: return std::tanh(a);
+    case ERF: return std::erf(a);
+    case ABS: return std::fabs(a);
+    default: return std::floor(a);
+    }
+  }
+};
+
+/// Writes an equation's nodes and their derivatives into a graph, a contrast at a time.
+class Writer {
+public:
+  /// `outputs`: the real and the imaginary part of every contrast, -1 for none.
+  Writer(const Node *nodes, int count, const int32_t *outputs, int contrasts, int unknowns)
+      : from(nodes, nodes + count), outputs(outputs, outputs + 2 * contrasts),
+        unknowns(unknowns), copies(count, -1) {}
+
+  /// The contrasts [first, first + images) as items from 0; false where a program would
+  /// be too long.
+  bool write(int what, int first, int images, Program &out) {
+    for (int t = 0; t < images; ++t)
+      for (int part = 0; part < 2; ++part) {
+        const int y = outputs[2 * (first + t) + part];
+        if (y < 0)
+          continue;
+        const int made = copy(y);
+        if (what & GIVES_SIGNAL)
+          store(made, SIGNAL, t, part);
+        if (what & GIVES_PRODUCT)
+          store(or_zero(tangent(made)), SIGNAL, t, part);
+      }
+    if (what & (GIVES_ADJOINT | GIVES_MATRIX | GIVES_NORMAL))
+      backwards(what, first, images);
+    return g.nodes.size() < (size_t(1) << 24) && scheduled(out);
+  }
+
+private:
+  struct Store {
+    int node;
+    Port port; // or none, for what is only to be known by then
+  };
+
+  Graph g;
+  const std::vector<Node> from;
+  const std::vector<int32_t> outputs;
+  const int unknowns;
+  std::vector<int> copies;
+  std::unordered_map<int, int> tangents;
+  std::vector<Store> stores;
+
+  int or_zero(int i) { return i < 0 ? g.constant(0) : i; }
+  void store(int node, int array, int item, int part) {
+    stores.push_back({node, {array, item, part}});
+  }
+
+  /// Nodes in `g`, what they are made of first.
+  int copy(int root) {
+    std::vector<int> open{root};
+    while (!open.empty()) {
+      const int i = open.back();
+      const Node &n = from[i];
+      if (copies[i] >= 0) {
+        open.pop_back();
+        continue;
+      }
+      if (n.op == CONST || n.op == LOAD) {
+        copies[i] = n.op == CONST ? g.constant(n.value) : g.load(n.a, n.b, n.c);
+        open.pop_back();
+        continue;
+      }
+      bool ready = true;
+      for (int a : {n.c, n.b, n.a})
+        if (a >= 0 && copies[a] < 0)
+          open.push_back(a), ready = false;
+      if (!ready)
+        continue;
+      copies[i] = g.make(n.op, copies[n.a], n.b < 0 ? -1 : copies[n.b], n.c < 0 ? -1 : copies[n.c]);
+      open.pop_back();
+    }
+    return copies[root];
+  }
+
+  static void arguments(const Node &n, int (&to)[2]) {
+    const bool none = n.op == CONST || n.op == LOAD;
+    to[0] = none ? -1 : n.a, to[1] = none ? -1 : n.b;
+  }
+
+  /// The change of a node with that of the unknowns, -1 for none.
+  int tangent(int root) {
+    std::vector<int> open{root};
+    while (!open.empty()) {
+      const int i = open.back();
+      if (tangents.count(i)) {
+        open.pop_back();
+        continue;
+      }
+      const Node n = g.nodes[i];
+      if (n.op == LOAD && n.a == UNKNOWNS) {
+        tangents[i] = g.load(CHANGES, n.b, n.c);
+        open.pop_back();
+        continue;
+      }
+      int of[2];
+      arguments(n, of);
+      bool ready = true;
+      for (int k : {1, 0})
+        if (of[k] >= 0 && !tangents.count(of[k]))
+          open.push_back(of[k]), ready = false;
+      if (!ready)
+        continue;
+      open.pop_back();
+      int sum = -1;
+      if ((of[0] >= 0 && tangents[of[0]] >= 0) || (of[1] >= 0 && tangents[of[1]] >= 0)) {
+        const auto by = g.slopes(i);
+        for (int k = 0; k < 2; ++k) {
+          const int slope = k ? by.second : by.first;
+          if (of[k] >= 0 && slope >= 0 && tangents[of[k]] >= 0)
+            sum = g.add(sum, g.make(MUL, slope, tangents[of[k]]));
+        }
+      }
+      tangents[i] = sum;
+    }
+    return tangents[root];
+  }
+
+  /// The nodes that `roots` are made of and that change with the unknowns, in order.
+  std::vector<int> cone(std::vector<int> open) {
+    std::vector<int> found;
+    std::unordered_map<int, char> seen;
+    for (; !open.empty();) {
+      const int i = open.back();
+      open.pop_back();
+      if (i < 0 || !changes(i) || !seen.emplace(i, 1).second)
+        continue;
+      found.push_back(i);
+      int of[2];
+      arguments(g.nodes[i], of);
+      open.push_back(of[0]), open.push_back(of[1]);
+    }
+    std::sort(found.begin(), found.end());
+    return found;
+  }
+
+  std::vector<signed char> moving;
+  bool changes(int i) {
+    for (int k = int(moving.size()); k <= i; ++k) {
+      const Node &n = g.nodes[k];
+      int of[2];
+      arguments(n, of);
+      moving.push_back((n.op == LOAD && n.a == UNKNOWNS) || (of[0] >= 0 && moving[of[0]]) ||
+                       (of[1] >= 0 && moving[of[1]]));
+    }
+    return moving[i];
+  }
+
+  using Sums = std::unordered_map<int, int>;
+
+  /// Hands what is known of `i` to its arguments: to `shared` what others use too.
+  void pull(int i, int of_it, Sums &own, Sums &shared, const std::unordered_map<int, int> &users) {
+    int of[2];
+    arguments(g.nodes[i], of);
+    if (of[0] < 0)
+      return;
+    const auto by = g.slopes(i);
+    for (int k = 0; k < 2; ++k) {
+      const int slope = k ? by.second : by.first;
+      if (of[k] < 0 || slope < 0 || !changes(of[k]))
+        continue;
+      add(users.at(of[k]) > 1 ? shared : own, of[k], g.make(MUL, slope, of_it));
+    }
+  }
+
+  /// J^H v, J^H J d, or J itself.  Of a contrast, first what it alone needs; what several need is
+  /// followed to the unknowns once, at the end.
+  void backwards(int what, int first, int images) {
+    const bool matrix = what & GIVES_MATRIX; // whose rows go to the unknowns one by one
+    std::vector<std::vector<int>> cones;
+    std::vector<std::pair<int, int>> rows; // a contrast's parts, or one of them
+    std::vector<Port> of;
+    for (int t = 0; t < images; ++t) {
+      const int32_t *y = &outputs[2 * (first + t)];
+      const int parts[2] = {y[0] < 0 ? -1 : copy(y[0]), y[1] < 0 ? -1 : copy(y[1])};
+      if (!matrix)
+        rows.push_back({parts[0], parts[1]}), of.push_back({0, t, 0});
+      for (int p = 0; matrix && p < 2; ++p)
+        if (parts[p] >= 0)
+          rows.push_back({p ? -1 : parts[0], p ? parts[1] : -1}), of.push_back({0, t, p});
+    }
+    std::unordered_map<int, int> users;
+    for (const auto &r : rows) {
+      cones.push_back(cone({r.first, r.second}));
+      for (int i : cones.back())
+        users[i] = matrix ? 1 : users[i] + 1;
+    }
+    Sums shared;
+    for (size_t r = 0; r < rows.size(); ++r) {
+      Sums own;
+      for (int p = 0; p < 2; ++p) {
+        const int y = p ? rows[r].second : rows[r].first;
+        if (y >= 0 && changes(y))
+          add(users.at(y) > 1 ? shared : own, y,
+              matrix                  ? g.constant(1)
+              : (what & GIVES_NORMAL) ? or_zero(tangent(y))
+                                      : g.load(IMAGES, of[r].item, p));
+      }
+      for (size_t k = cones[r].size(); k-- > 0;) {
+        const auto found = own.find(cones[r][k]);
+        if (found != own.end())
+          pull(cones[r][k], found->second, own, shared, users);
+      }
+      for (int c = 0; c < unknowns; ++c) {
+        const int x = g.load(UNKNOWNS, c, 0);
+        const auto found = own.find(x);
+        if (matrix)
+          store(found == own.end() ? g.constant(0) : found->second, DERIVATIVE,
+                of[r].item * unknowns + c, of[r].part);
+        else if (found != own.end())
+          add(shared, x, found->second);
+      }
+      // So much is done before the next contrast is looked at.
+      for (int i : cones[r])
+        if (const auto found = shared.find(i); found != shared.end())
+          stores.push_back({found->second, {-1, 0, 0}});
+    }
+    if (matrix)
+      return;
+    std::vector<int> order;
+    for (const auto &u : users)
+      if (u.second > 1)
+        order.push_back(u.first);
+    std::sort(order.begin(), order.end());
+    for (size_t k = order.size(); k-- > 0;) {
+      const auto found = shared.find(order[k]);
+      if (found != shared.end())
+        pull(order[k], int(found->second), shared, shared, users);
+    }
+    for (int c = 0; c < unknowns; ++c) {
+      const auto found = shared.find(g.load(UNKNOWNS, c, 0));
+      store(found == shared.end() ? g.constant(0) : found->second, GRADIENT, c, 0);
+    }
+  }
+
+  void add(Sums &to, int i, int more) {
+    const auto old = to.find(i);
+    if (old == to.end())
+      to.emplace(i, more);
+    else
+      old->second = g.make(ADD, old->second, more);
+  }
+
+  // --- from the graph to steps --------------------------------------------------------
+
+  std::vector<int> uses;    // of a node by what is needed
+  std::vector<char> done;   // its value is known
+  std::vector<int> partner; // the cosine beside a sine, and the other way round
+  std::vector<Step> *steps = nullptr;
+  std::vector<int> names[4]; // to, a, b, c of every step, before they have registers
+  int next = 0;
+
+  void step(int op, int to, int a = -1, int b = -1, int c = -1, double k = 0) {
+    steps->push_back({uint16_t(op), 0, 0, 0, 0, 0, float(k)});
+    const int all[4] = {to, a, b, c};
+    for (int i = 0; i < 4; ++i)
+      names[i].push_back(all[i]);
+  }
+
+  /// A product that is used once, in a sum: they are one step.
+  bool joins(int i) const { return g.nodes[i].op == MUL && uses[i] == 1 && !done[i]; }
+  /// The product in the sum `n`, 0 or 1, or -1.
+  int product(const Node &n) const {
+    if (n.op != ADD || g.is(n.b))
+      return -1;
+    return joins(n.b) ? 1 : joins(n.a) ? 0 : -1;
+  }
+
+  /// What has to be known before a node is.
+  int needs(int i, int (&to)[3]) const {
+    const Node &n = g.nodes[i];
+    int count = 0;
+    const auto want = [&](int a) {
+      if (a >= 0 && !g.is(a))
+        to[count++] = a;
+    };
+    if (n.op == LOAD || n.op == CONST)
+      return 0;
+    const int at = product(n);
+    if (at >= 0) {
+      const Node &m = g.nodes[at ? n.b : n.a];
+      want(m.a), want(m.b), want(at ? n.a : n.b);
+    } else {
+      want(n.a), want(n.b), want(n.c);
+    }
+    return count;
+  }
+
+  /// The name that holds a node, a constant's made where it is used.
+  int held(int i) {
+    if (!g.is(i))
+      return i;
+    step(CONST, next, -1, -1, -1, g.of(i));
+    return next++;
+  }
+
+  void write_step(int i, std::vector<Port> &ports) {
+    const Node n = g.nodes[i];
+    const auto k = [&](int a) { return g.of(a); };
+    done[i] = 1;
+    if (n.op == LOAD) {
+      ports.push_back({n.a, n.b, n.c});
+      step(LOAD, i, int(ports.size()) - 1);
+      return;
+    }
+    done[i] = 0;
+    const int at = product(n);
+    done[i] = 1;
+    if (at >= 0) {
+      const Node m = g.nodes[at ? n.b : n.a];
+      const int other = at ? n.a : n.b;
+      if (g.is(m.b))
+        step(FMAK, i, m.a, -1, other, k(m.b));
+      else
+        step(FMA, i, m.a, m.b, other);
+    } else if (n.op == ADD && g.is(n.b)) {
+      step(ADDK, i, n.a, -1, -1, k(n.b));
+    } else if (n.op == MUL && g.is(n.b)) {
+      step(MULK, i, n.a, -1, -1, k(n.b));
+    } else if ((n.op == SUB || n.op == DIV) && g.is(n.a)) {
+      step(n.op == SUB ? KSUB : KDIV, i, n.b, -1, -1, k(n.a));
+    } else if ((n.op == SIN || n.op == COS) && partner[i] >= 0) {
+      const int other = partner[i];
+      done[other] = 1;
+      step(SINCOS, n.op == SIN ? i : other, n.a, -1, n.op == SIN ? other : i);
+    } else {
+      const int a = held(n.a), b = n.b < 0 ? -1 : held(n.b), c = n.c < 0 ? -1 : held(n.c);
+      step(n.op, i, a, b, c);
+    }
+  }
+
+  /// The steps in the order in which the stores ask for them.
+  bool scheduled(Program &out) {
+    const int count = int(g.nodes.size());
+    std::vector<char> needed(count, 0);
+    uses.assign(count, 0), done.assign(count, 0), partner.assign(count, -1);
+    std::vector<int> open;
+    const auto use = [&](int i) {
+      if (i < 0)
+        return;
+      ++uses[i];
+      if (!needed[i])
+        needed[i] = 1, open.push_back(i);
+    };
+    for (const Store &s : stores)
+      if (s.port.array >= 0)
+        use(s.node);
+    while (!open.empty()) {
+      const Node n = g.nodes[open.back()];
+      open.pop_back();
+      if (n.op != LOAD && n.op != CONST)
+        use(n.a), use(n.b), use(n.c);
+    }
+    std::unordered_map<int, int> sines;
+    for (int i = 0; i < count; ++i)
+      if (needed[i] && g.nodes[i].op == SIN)
+        sines.emplace(g.nodes[i].a, i);
+    for (int i = 0; i < count; ++i)
+      if (needed[i] && g.nodes[i].op == COS)
+        if (const auto s = sines.find(g.nodes[i].a); s != sines.end())
+          partner[i] = s->second, partner[s->second] = i;
+
+    out = {};
+    steps = &out.steps, next = count;
+    for (const Store &s : stores) {
+      if (!needed[s.node] || (s.port.array < 0 && joins(s.node)))
+        continue;
+      if (!g.is(s.node))
+        open.push_back(s.node);
+      while (!open.empty()) {
+        const int i = open.back();
+        if (done[i]) {
+          open.pop_back();
+          continue;
+        }
+        int of[3];
+        bool ready = true;
+        for (int k = needs(i, of); k-- > 0;)
+          if (!done[of[k]])
+            open.push_back(of[k]), ready = false;
+        if (ready)
+          open.pop_back(), write_step(i, out.ports);
+      }
+      if (s.port.array < 0)
+        continue;
+      const int from = held(s.node);
+      out.ports.push_back(s.port);
+      step(STORE, -1, from, int(out.ports.size()) - 1);
+    }
+    return out.ports.size() < 65536 && registers(out);
+  }
+
+  /// A register for every name from its first step to its last.
+  bool registers(Program &out) {
+    const auto read = [&](size_t s, int k) { // a name, not the number of a port
+      const int op = out.steps[s].op;
+      return names[k][s] >= 0 && !(op == LOAD && k == 1) && !(op == STORE && k == 2) &&
+             !(op == SINCOS && k == 3);
+    };
+    std::vector<int> last(next, -1), at(next, -1), free;
+    for (size_t s = 0; s < out.steps.size(); ++s)
+      for (int k = 1; k < 4; ++k)
+        if (read(s, k))
+          last[names[k][s]] = int(s);
+    const auto taken = [&](int name) {
+      if (free.empty())
+        free.push_back(out.registers++);
+      at[name] = free.back(), free.pop_back();
+      return uint16_t(at[name]);
+    };
+    for (size_t s = 0; s < out.steps.size(); ++s) {
+      Step &q = out.steps[s];
+      uint16_t *const to[4] = {&q.to, &q.a, &q.b, &q.c};
+      for (int k = 1; k < 4; ++k)
+        if (names[k][s] >= 0)
+          *to[k] = read(s, k) ? uint16_t(at[names[k][s]]) : uint16_t(names[k][s]);
+      for (int k = 1; k < 4; ++k)
+        if (read(s, k) && last[names[k][s]] == int(s))
+          free.push_back(at[names[k][s]]), last[names[k][s]] = -1;
+      if (q.op != STORE)
+        q.to = taken(names[0][s]);
+      if (q.op == SINCOS)
+        q.c = taken(names[3][s]);
+    }
+    return out.registers < 65536;
+  }
+};
+
+} // namespace mrlang_formula
+
+#endif

@@ -18,6 +18,7 @@
 
 #include "list.h"
 #include "planner.h"
+#include "../common/indexed_lines.h"
 
 #ifdef _WIN32
 #define MRLANG_EXPORT extern "C" __declspec(dllexport)
@@ -554,6 +555,9 @@ PyMethodDef functions[] = {
                                                                   "points)"),
     python<arrange_places>("places", "places(products, priors, terms, solve, asked, order): which of "
                                      "the products, and so many places at a time; 0 for all"),
+    python<arrange_apart>("apart_on_card", "apart_on_card(product, solve, whole, few, size, maps, "
+                                           "terms, memory): whether a card solves for so many "
+                                           "places at a time, by the seconds of a product"),
     python<arrange_ordered>("ordered", "ordered(product, priors, solve, trips, order, gathered): 0 "
                                        "as they lie, 1 with a copy of the maps, 2 gathering them"),
     answers<mrlang::cost::items_at_once>(
@@ -615,6 +619,12 @@ PyMethodDef functions[] = {
     answers<host::coils_at_once>("coils_at_once", "coils_at_once(each, coils, threads, whole, "
                                                   "target)"),
     answers<host::groups>("groups", "groups(coils, some): how many calls take how many"),
+    answers<mrlang::indexed::admit>("indexed_lines_admit", "indexed_lines_admit: whether the "
+                                                                     "acquired-line schedule saves memory"),
+    python<indexed_lines_pays>("indexed_lines_pays", "indexed_lines_pays(phase encodes, sampling, "
+                                                     "machine): whether it is faster on a card"),
+    answers<mrlang::indexed::canonicalize>("indexed_lines_table", "indexed_lines_table: canonicalize "
+                                                                 "sampled phase indices and weights"),
     {nullptr, nullptr, 0, nullptr}};
 
 PyModuleDef definition = {PyModuleDef_HEAD_INIT,

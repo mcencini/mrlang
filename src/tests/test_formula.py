@@ -1,0 +1,387 @@
+"""Signal equations written in PyTorch and run by the runtime (runtime/formula.h),
+against PyTorch in double precision, on the processor and with the card's kernel on the
+host."""
+
+import ctypes
+import math
+
+import card_on_host
+import mrlang as mr
+import pytest
+import torch
+from mrlang import _formula, _model
+
+WHERE = ["cpu", "card on host"] + ["cuda"] * torch.cuda.is_available()
+
+
+@pytest.fixture(scope="module")
+def card(tmp_path_factory):
+    if card_on_host.COMPILER is None or not card_on_host.RUNTIME.is_dir():
+        pytest.skip("no g++, or no C++ sources")
+    lib = card_on_host.library("formula", tmp_path_factory.mktemp("formula"))
+    lib.mrlang_cuda_formula.argtypes = [ctypes.c_void_p] * 6
+
+    def call(program, task, device):
+        steps, ports = program.tables
+        room = torch.empty(16 * len(steps) + 48 * len(ports), dtype=torch.uint8)
+        given = steps.data_ptr(), ports.data_ptr(), program.sizes, ctypes.byref(task)
+        assert not lib.mrlang_cuda_formula(*given, room.data_ptr(), None)
+
+    return call
+
+
+@pytest.fixture(params=WHERE)
+def device(request, monkeypatch):
+    if request.param == "card on host":
+        run = request.getfixturevalue("card")
+        monkeypatch.setattr(_formula, "_start", lambda kind: run)
+        return torch.device("cpu")
+    return torch.device(request.param)
+
+
+def numbers(*shape, low=0.2, high=1.4, seed=0):
+    g = torch.Generator().manual_seed(seed)
+    return low + (high - low) * torch.rand(shape, generator=g)
+
+
+def rel(a, b):
+    return float((a.cpu() - b.cpu()).norm() / b.norm().clamp(min=1e-30))
+
+
+# --- equations as people write them ---------------------------------------------------
+
+VOXELS = (3, 5, 17)
+B = torch.tensor([0, 10, 20, 40, 80, 150, 300, 600, 1000.0]) * 1e-3
+TE = torch.tensor([1.2, 3.4, 5.6, 7.8]) * 1e-3
+
+
+def directions(n):
+    v = torch.nn.functional.normalize(numbers(n, 3, low=-1, high=1, seed=9), dim=1)
+    x, y, z = v.unbind(1)
+    return torch.stack([x * x, y * y, z * z, 2 * x * y, 2 * x * z, 2 * y * z], 1)
+
+
+def like(p, t):
+    return t.to(p.device, p.dtype)
+
+
+def ivim(p):
+    s, f, d, fast = (p[..., i : i + 1] for i in range(4))
+    b = like(p, B)
+    return s * (f * torch.exp(-b * 20 * fast) + (1 - f) * torch.exp(-b * d))
+
+
+def tensor(p):
+    return p[..., :1] * torch.exp(-(p[..., 1:] @ like(p, directions(12)).T))
+
+
+def kurtosis(p):
+    q = like(p, B)
+    s, d, k = p.unbind(-1)
+    q, s, d, k = q, s[..., None], d[..., None], k[..., None]
+    return s * torch.exp(-q * d + (q * d) ** 2 * k / 6)
+
+
+def two_sodium_pools(p):
+    """Short and long T2*, off resonance, with a complex amplitude."""
+    amplitude = torch.complex(p[..., 0], p[..., 1])[..., None]
+    short, long = p[..., 2:3], p[..., 3:4]
+    t = like(p, TE)
+    decay = 0.6 * torch.exp(-t / (short * 3e-3)) + 0.4 * torch.exp(-t / (long * 20e-3))
+    return amplitude * decay * torch.exp(2j * math.pi * 30 * t * p[..., 4:5])
+
+
+def spectrum(p):
+    """Lines of a known pattern at the samples of a free induction decay."""
+    t = torch.arange(16, device=p.device, dtype=p.dtype) * 5e-4
+    ppm = like(p, torch.tensor([2.0, 3.0, 3.2]))
+    turns = torch.polar(torch.ones_like(t), t * 2 * math.pi * 20)
+    lines = torch.exp(2j * math.pi * 128 * ppm[:, None] * t)
+    metabolites = (p[..., :3, None] * lines).sum(-2)
+    decay = torch.exp(-(p[..., 3:4] * 8 * t) - (p[..., 4:5] * 4 * t) ** 2)
+    return metabolites * decay * turns
+
+
+def tofts(p):
+    """A tracer that goes in and washes out: a convolution over the times."""
+    n = 10
+    t = torch.arange(n, device=p.device, dtype=p.dtype) * 0.2
+    plasma = t * torch.exp(-t)
+    lag = t[:, None] - t
+    kernel = torch.where(lag >= 0, torch.exp(-p[..., 1, None, None] * lag), 0.0)
+    tissue = p[..., :1] * (kernel @ plasma) * 0.2
+    return tissue + p[..., 2:3] * plasma
+
+
+def labelling(p):
+    """Blood that arrives at a time of its own, in three branches."""
+    delays, tau, rate = like(p, torch.linspace(0.3, 3, 7)), 1.0, 1 / 1.65
+    flow, arrival = p[..., :1], p[..., 1:2]
+    during = 1 - torch.exp(-rate * (delays - arrival))
+    after = torch.exp(-rate * (delays - tau - arrival)) * (1 - math.exp(-rate * tau))
+    signal = torch.where(delays < arrival + tau, during, after)
+    return (
+        flow * torch.exp(-arrival * rate) * torch.where(delays < arrival, 0.0, signal)
+    )
+
+
+def functions(p):
+    """The functions that none of the others has."""
+    a, b, c = p.unbind(-1)
+    z = torch.view_as_complex(torch.stack([a, b], -1))
+    each = [
+        torch.erf(a) + torch.erfc(b),
+        torch.tanh(a) * torch.sigmoid(b) + torch.sinh(c),
+        torch.log1p(a) - torch.log2(b) + torch.log10(c) * torch.cosh(a),
+        torch.atan2(a, b) + torch.tan(0.3 * c),
+        a**b + c**2 + a**-1 + b**0.5 + 2**c,
+        torch.maximum(a, b) + torch.minimum(b, c) * a.clamp(0.3, 0.9),
+        z.abs() + z.angle() + (z * z.conj()).real + (1 / z).imag,
+        torch.sqrt(a) + torch.rsqrt(b) + torch.square(c) + b.reciprocal(),
+        torch.sinc(c - 0.7) + torch.expm1(-0.1 * a) + torch.expm1(b),
+        torch.where((a > b) & ~(c < 0.5), a * c, b) + (a <= b).to(p.dtype) * c,
+    ]
+    out = torch.stack(each, -1)
+    out = torch.cat([out[..., :3].cumsum(-1), out[..., 3:]], -1)
+    return out - out.mean(-1, keepdim=True) + torch.linalg.vecdot(p, p)[..., None]
+
+
+EQUATIONS = {
+    ivim: 4,
+    tensor: 7,
+    kurtosis: 3,
+    two_sodium_pools: 5,
+    spectrum: 5,
+    tofts: 3,
+    labelling: 2,
+    functions: 3,
+}
+
+
+def exact(model, x, d, v):
+    """The signal, the product of its derivative with ``d`` and that of the adjoint
+    with ``v``, by PyTorch in double precision."""
+    x = x.cpu().double().requires_grad_()
+    y = model(x)
+    w = torch.movedim(v.cpu(), 0, -1).to(y.dtype if y.is_complex() else torch.float64)
+    (g,) = torch.autograd.grad(y, x, w, create_graph=False)
+    seen = torch.zeros_like(y, requires_grad=True)
+    (r,) = torch.autograd.grad(model(x), x, seen, create_graph=True)
+    (Jd,) = torch.autograd.grad(r, seen, d.cpu().double())
+    return (torch.movedim(t.detach(), -1, 0).to(torch.complex128) for t in (y, Jd)), g
+
+
+@pytest.mark.filterwarnings("ignore:Casting complex")
+@pytest.mark.parametrize("model", EQUATIONS, ids=lambda f: f.__name__)
+def test_signal_and_derivative_are_those_of_pytorch(model, device):
+    unknowns = EQUATIONS[model]
+    x = numbers(*VOXELS, unknowns).to(device)
+    d = numbers(*VOXELS, unknowns, low=-1, high=1, seed=1).to(device)
+    f = _formula.read(model, x)
+    assert f is not None
+    v = torch.view_as_complex(numbers(f.contrasts, *VOXELS, 2, low=-1, high=1, seed=2))
+    (y, Jd), g = exact(model, x, d, v)
+    assert rel(f.signal(x), y) < 2e-6
+    assert rel(f.product(x, d), Jd) < 2e-6
+    assert rel(f.adjoint(x, v.to(device)), g) < 2e-6
+    J = f.matrix(x)
+    assert rel((J * torch.movedim(d, -1, 0)).sum(1), Jd) < 2e-6
+    normal = _formula.Normal(_formula.Derivative(f, x, None), None)
+    _, NN = exact(model, x, d, Jd.to(torch.complex64))
+    assert rel(normal(d), NN) < 3e-6
+    # Some contrasts are those of all.
+    assert rel(f.signal(x, 1, 2), y[1:3]) < 2e-6
+    half = f.adjoint(x, v[:1].to(device))
+    assert rel(f.adjoint(x, v[1:].to(device), 1, add_to=half), g) < 2e-6
+
+
+def test_known_maps_and_axes_in_another_order(device):
+    """What is known of every voxel is read where it lies, and never copied."""
+    n = (4, 3, 6)
+    t1 = numbers(*n, seed=3).to(device)
+    b1 = numbers(6, 3, 4, 1, seed=4).to(device).permute(2, 1, 0, 3)
+    turn = torch.polar(torch.ones(n), numbers(*n, seed=5)).to(device)
+    angles = torch.tensor([0.1, 0.3, 0.5]), 0.2
+
+    def model(p):  # voxels as one axis, as many write it
+        flat = p.reshape(-1, 2)
+        e = torch.exp(-angles[1] / t1.reshape(-1, 1).to(p.dtype))
+        a = angles[0].to(p.device, p.dtype) * b1.reshape(-1, 1).to(p.dtype)
+        s = flat[:, :1] * torch.sin(a) * (1 - e) / (1 - e * torch.cos(a))
+        s = s.reshape(*p.shape[:-1], -1) * torch.exp(-p[..., 1:])
+        return s * turn[..., None].to(s.dtype.to_complex())
+
+    x = numbers(*n, 2).to(device)
+    f = _formula.read(model, x)
+    assert f is not None
+    d, v = torch.ones_like(x), torch.ones(3, *n, dtype=torch.complex64)
+    (y, Jd), g = exact(lambda p: model(p.to(device)).cpu(), x, d, v)
+    assert rel(f.signal(x), y) < 2e-6
+    assert rel(f.product(x, d), Jd) < 1e-6
+    assert rel(f.adjoint(x, v.to(device)), g) < 1e-6
+    # Unknowns that lie in another order, too.
+    turned = x.permute(3, 1, 2, 0).contiguous().permute(3, 1, 2, 0)
+    assert torch.equal(turned, x) and rel(f.signal(turned), y) < 5e-7
+
+
+def test_products_of_matrices():
+    """Every way to write one: voxels and contrasts never share an axis."""
+    p = numbers(3, 4, 5, 6)
+    A, w, c = (numbers(*n, seed=i) for i, n in enumerate([(6, 6), (6,), (7, 6)], 1))
+    for model in (
+        lambda p: p @ A,
+        lambda p: (p[..., None] * A) @ w,
+        lambda p: w @ (p[..., None] * A),
+        lambda p: (A @ p[..., None]).squeeze(-1),
+        lambda p: (p[..., None, :] @ (p[..., None] * A)).squeeze(-2),
+        lambda p: torch.einsum("...c,tc->...t", p, c),
+        lambda p: torch.einsum("zyxc, tc, c -> zyxt", p, c, w),
+        lambda p: torch.einsum("...a,ab,...b->...a", p, A, p),
+        lambda p: torch.nn.functional.linear(p, c, w[:1].expand(7)),
+        lambda p: torch.tensordot(p, c, dims=([-1], [1])),
+        lambda p: torch.stack([torch.linalg.vecdot(p, w), p.amax(-1)], -1),
+    ):
+        f = _formula._read(model, p)
+        assert rel(f.signal(p).real, torch.movedim(model(p), -1, 0)) < 1e-6
+
+
+def test_what_is_no_equation_of_one_voxel_is_left_to_pytorch():
+    x, b = numbers(4, 6, 2), torch.tensor([1.0, 2.0])
+    learned = b.clone().requires_grad_()
+    layer = torch.nn.Sequential(torch.nn.Linear(2, 3), torch.nn.LayerNorm(3))
+    for model in (
+        lambda p: p * p.mean(),
+        lambda p: p.flip(0),
+        lambda p: p.roll(1, 0) * p,
+        lambda p: p[torch.arange(4).flip(0)],
+        lambda p: p * 2 if p.sum() > 0 else p,
+        lambda p: p - p[:1],
+        lambda p: p.transpose(0, 1).reshape(4, 6, 2),
+        lambda p: p * learned,
+        lambda p: p.detach().numpy() * 2,
+        lambda p: p[..., 0],
+        layer,
+    ):
+        assert _formula.read(model, x) is None
+    assert _formula.read(lambda p: p * b, x) is not None
+    M = mr.SignalModel(lambda p: p - p[:1])  # wrong as a model, but as before
+    assert torch.equal(M(x).real, torch.movedim(x - x[:1], -1, 0))
+    M = mr.SignalModel(layer)
+    assert rel(M(x).real, torch.movedim(layer(x).detach(), -1, 0)) < 1e-6
+
+
+def test_arrays_written_over(device):
+    x = numbers(4, 6, 2).to(device)
+
+    def model(p):
+        a = p * 2
+        a += 1
+        a.mul_(p).exp_()
+        b = a.clone()
+        b /= 3
+        return a - b
+
+    f = _formula.read(model, x)
+    assert rel(f.signal(x).real, torch.movedim(model(x), -1, 0)) < 1e-6
+    for shared in (
+        lambda p: p.add_(1) * 2,  # the unknowns themselves
+        lambda p: (p * 2, None)[0][..., :1].add_(1) + p,
+        lambda p: _seen(p * 2),
+    ):
+        assert _formula.read(shared, x) is None
+
+
+def _seen(a):
+    view = a[..., :1]
+    a += 1
+    return view * a
+
+
+def test_what_an_equation_closes_over_may_change():
+    b, x = torch.tensor([1.0, 2.0, 3.0]), numbers(5, 2)
+    M = mr.SignalModel(lambda p: p[..., :1] * torch.exp(-p[..., 1:] * b))
+    M(x)
+    b *= 2
+    want = x[:, :1] * torch.exp(-x[:, 1:] * b)
+    assert rel(M(x).real, want.mT) < 1e-6
+
+
+def test_values_at_the_edges(device):
+    """Zeros, infinities and what is not a number, as PyTorch has them."""
+    inf = math.inf
+    x = torch.tensor([0.0, -0.0, 1e-30, 88.0, 89.0, -86.0, -120.0, inf, -inf, math.nan])
+    x = x[:, None].to(device)
+    M = mr.SignalModel(lambda p: torch.cat([torch.exp(p), torch.log(p), 1 / p], -1))
+    y = M(x).real.cpu()
+    want = torch.cat([torch.exp(x), torch.log(x), 1 / x], -1).mT.cpu()
+    assert torch.allclose(y, want, rtol=1e-6, atol=1e-37, equal_nan=True)
+
+
+def encoding(spatial, contrasts, coils, seed=0):
+    g = torch.Generator().manual_seed(seed)
+    maps = torch.randn(coils, *spatial, dtype=torch.complex64, generator=g)
+    maps /= maps.abs().square().sum(0).sqrt()
+    S = mr.Coils(maps, (contrasts, *spatial))
+    F = mr.FFT(S.oshape, axes=tuple(range(2, 2 + len(spatial))))
+    mask = torch.rand(contrasts, *spatial, generator=g) < 0.6
+    return mr.Sampling(mask.float(), S.oshape) @ F @ S
+
+
+@pytest.mark.parametrize("together", [0, 1 << 30], ids=["one by one", "all at once"])
+def test_a_fit_takes_the_contrasts_apart(monkeypatch, together):
+    monkeypatch.setattr(_formula.Normal, "TOGETHER", {"cpu": together})
+    spatial = 12, 14
+    x = numbers(*spatial, 4)
+    M = mr.SignalModel(ivim)
+    E = encoding(spatial, len(B), 4)
+    _, J = M._evaluate_and_linearize(x)
+    assert _formula.Normal.serves(J, E.N)
+    N, d = _formula.Normal(J, E.N), numbers(*spatial, 4, low=-1, high=1, seed=1)
+    held = J.matrices()
+    assert rel(N(d), (held.H @ E.N @ held)(d)) < 2e-6
+    assert "contrasts at a time" in N.plan("cpu")
+
+
+def test_a_diffusion_tensor_from_undersampled_data():
+    """A reconstruction: the tensor and the image without diffusion, straight from the
+    k-space of all directions, with and without a preconditioner."""
+    spatial = 16, 18
+    truth = torch.cat(
+        [
+            numbers(*spatial, 1, low=0.5),
+            numbers(*spatial, 3, low=0.6),
+            numbers(*spatial, 3, low=-0.2, high=0.2, seed=1),
+        ],
+        -1,
+    )
+    M, E = mr.SignalModel(tensor), encoding(spatial, 12, 6)
+    y = E(M(truth))
+    x0 = torch.tensor([1.0, 1, 1, 1, 0, 0, 0]).expand(*spatial, 7).contiguous()
+    fit = mr.gauss_newton(E @ M, y, x0, iters=12, cg_iters=40)
+    slow = mr.SignalModel(tensor)
+    slow._readable = False
+    assert rel(fit, mr.gauss_newton(E @ slow, y, x0, iters=12, cg_iters=40)) < 1e-2
+    assert rel(E(M(fit)), y) < 1e-3
+    quick = mr.gauss_newton(E @ M, y, x0, iters=12, cg_iters=8, precond=mr.Circulant(E))
+    assert rel(E(M(quick)), y) < 1e-2
+
+
+def test_gradients_go_through_an_equation():
+    x = numbers(6, 7, 7).requires_grad_()
+    M = mr.SignalModel(tensor)
+    w = torch.view_as_complex(numbers(12, 6, 7, 2, seed=3))
+    (g,) = torch.autograd.grad((M(x) * w.conj()).real.sum(), x)
+    _, want = exact(tensor, x.detach(), torch.zeros(6, 7, 7), w)
+    assert rel(g, want) < 1e-6
+
+
+def test_images_need_no_memory_on_the_way(monkeypatch):
+    """The normal operator of a fit to images takes no array beside its answer."""
+    x = numbers(24, 24, 24, 4)
+    M = mr.SignalModel(ivim)
+    J = M.linearize(x)
+    monkeypatch.setattr(_formula.Formula, "product", None)
+    monkeypatch.setattr(_formula.Formula, "matrix", None)
+    problem = _model._Problem.__new__(_model._Problem)
+    problem.E = None
+    assert problem.normal(J)(x).shape == x.shape

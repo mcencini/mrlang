@@ -29,6 +29,7 @@ import torch.autograd.forward_ad as fwAD
 from . import _stream
 from ._autograd import LINEAR, Linearized, plain, recorded
 from ._denoiser import Denoiser
+from ._dictionary import Dictionary, Projected
 from ._field import Strained
 from ._infimal import Pair
 from ._linop import Gradient, LinearOperator
@@ -62,6 +63,7 @@ __all__ = [
     "LocallySparse",
     "NonNegative",
     "RealAbove",
+    "InDictionary",
     "Successive",
     "Average",
     "Parts",
@@ -1081,6 +1083,38 @@ class RealAbove(Prior):
     def __call__(self, x):
         part, rest = (x.real, x.imag) if x.is_complex() else (x, x.new_zeros(()))
         inside = (part >= self.minimum).all() & (rest == 0).all()
+        return torch.where(inside, 0.0, torch.inf)
+
+    def _cost(self, x):
+        return 0.0
+
+
+class InDictionary(Prior):
+    """Every voxel is an atom of ``dictionary`` times a number, along ``axis`` of the
+    image: the signals that the Bloch equations allow, as in CoverBLIP and BLIP (Davies
+    et al., SIAM J. Imaging Sci. 2014).
+
+    Its proximal step is the projection onto the best atom (``Dictionary.match``),
+    whatever the step's length.  The set is not convex: a solver finds a point that its
+    start leads to, which need not be the closest one.  The derivative is that of the
+    projection with every voxel's atom as it is.
+    """
+
+    _named = ("axes",)
+
+    def __init__(self, dictionary: Dictionary, axis: int = 0) -> None:
+        self.dictionary, self.axes = dictionary, (int(axis),)
+
+    def prox(self, v, step):
+        if recorded(v):
+            return Projected.apply(v, self.dictionary, self.axes[0], None)
+        return self.dictionary.project(v, self.axes[0])
+
+    def __call__(self, x):
+        with torch.no_grad():
+            off = self.dictionary.project(x.clone(), self.axes[0]).sub_(x)
+            near = 1e2 * torch.finfo(x.dtype).eps * torch.linalg.vector_norm(x)
+            inside = torch.linalg.vector_norm(off) <= near
         return torch.where(inside, 0.0, torch.inf)
 
     def _cost(self, x):
