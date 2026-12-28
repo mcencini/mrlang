@@ -9,6 +9,11 @@
  *
  * - Maps: the first pass is one from the image, and the coils of one place follow each
  *   other, so that the image comes from the card's memory once and then from its cache.
+ * - Maps, and phase encodes that all lie `step` apart: the pieces of a line fall on each
+ *   other before a transform that is as many times shorter (`Folding` of lined.cuh, for
+ *   the processor).  A block has its part of the image in shared memory for all coils, and
+ *   on the way back their sum.  This is `k_halve` and `k_unfold` of runtime/cuda/shots.cu
+ *   with a fast transform in the place of the small matrix.
  * - Maps kept as k-space kernels: a block transforms the image once.  A coil's value at
  *   a phase encode is a sum over its kernel's few frequencies of that spectrum, which
  *   stays in shared memory while the coils pass; no map is made.  This is `k_meet` and
@@ -23,6 +28,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <numeric>
 #include <vector>
 
 namespace mrlang_lines MRLANG_LOCAL {
@@ -30,6 +36,11 @@ namespace mrlang_lines MRLANG_LOCAL {
 /* Bytes of `held`: as many coils as fit, but one at least. */
 #ifndef MRLANG_LINED_HELD
 #define MRLANG_LINED_HELD ((size_t)64 << 20)
+#endif
+
+/* The shortest transform of a line in pieces: the threads of a block share its places. */
+#ifndef MRLANG_PIECES_LEAST
+#define MRLANG_PIECES_LEAST 16
 #endif
 
 /* The lines by phase encode and partition: entries first[u * nz + p] to the next one. */
@@ -122,6 +133,163 @@ template <class Map>
 using ThereOf = SeenAll<Map, Seen>;
 template <class Map>
 using BackOf = SeenAll<Map, SeenBack>;
+
+/* ---------------------------------------------- the same with evenly spaced ones */
+
+template <class Map>
+struct Pieces {
+
+	const cplx* from;
+	cplx* image;
+	cplx* held;
+	Map map;
+	const cplx* phase;	/* (ny): of the first phase encode */
+	const unsigned* spot;	/* (many): where the short transform has a phase encode */
+	size_t nx;
+	unsigned nz, ny, many, coil, coils;
+	unsigned step;		/* pieces of a line */
+	unsigned beside;	/* where shared memory is free behind the short tile */
+	bool adds;
+};
+
+template <class Map, class L>
+MRLANG_DEVICE void pieces_there(const Pieces<Map>& f, L l, const cplx* table, unsigned T, cplx* smem, size_t bx, unsigned z, unsigned tid, unsigned nthreads)
+{
+	const Row Q = row_across(T);
+	const unsigned P = l.P;
+	const size_t x0 = bx * T, plane = (size_t)z * f.ny * f.nx + x0;
+	const unsigned live = (f.nx - x0 < T) ? (unsigned)(f.nx - x0) : T;
+	cplx* const tile = staged(smem, table, l, tid, nthreads);
+	cplx* const image = smem + f.beside;
+
+	ahead(f.ny, T, tid, nthreads,
+		[&](unsigned y, unsigned c) { return (c < live) ? cmul(f.from[plane + y * f.nx + c], f.phase[y]) : czero(); },
+		[&](unsigned y, unsigned c, cplx v) { image[(size_t)y * T + c] = v; });
+
+	for (unsigned c = 0; c < f.coils; c++) {
+
+		cplx* const held = f.held + ((size_t)c * f.many * f.nz + z) * f.nx + x0;
+
+		MRLANG_SYNC();
+
+		for (Walk w(T, tid, nthreads); w.row < P; w.next()) {
+
+			cplx v = czero();
+
+			for (unsigned s = 0; (w.col < live) && (s < f.step); s += MRLANG_AHEAD) {
+
+				cplx m[MRLANG_AHEAD];
+
+				MRLANG_UNROLL
+				for (unsigned i = 0; i < MRLANG_AHEAD; i++)
+					m[i] = (s + i < f.step) ? f.map(f.coil + c, plane + ((s + i) * P + w.row) * f.nx + w.col) : czero();
+
+				MRLANG_UNROLL
+				for (unsigned i = 0; i < MRLANG_AHEAD; i++)
+					if (s + i < f.step)
+						v = cadd(v, cmul(m[i], image[(size_t)((s + i) * P + w.row) * T + w.col]));
+			}
+
+			tile[(size_t)w.row * Q + w.col] = v;
+		}
+
+		MRLANG_SYNC();
+		forward(tile, Q, T, l, Roots{ smem }, P, tid, nthreads);
+
+		for (Walk w(T, tid, nthreads); w.row < f.many; w.next())
+			if (w.col < live)
+				held[(size_t)w.row * f.nz * f.nx + w.col] = tile[(size_t)f.spot[w.row] * Q + w.col];
+	}
+}
+
+template <class Map, class L>
+MRLANG_DEVICE void pieces_back(const Pieces<Map>& f, L l, const cplx* table, unsigned T, cplx* smem, size_t bx, unsigned z, unsigned tid, unsigned nthreads)
+{
+	const Row Q = row_across(T);
+	const unsigned P = l.P;
+	const size_t x0 = bx * T, plane = (size_t)z * f.ny * f.nx + x0;
+	const unsigned live = (f.nx - x0 < T) ? (unsigned)(f.nx - x0) : T;
+	cplx* const tile = staged(smem, table, l, tid, nthreads);
+	cplx* const sum = smem + f.beside;
+
+	for (Walk w(T, tid, nthreads); w.row < f.ny; w.next())
+		sum[(size_t)w.row * T + w.col] = czero();
+
+	for (unsigned c = 0; c < f.coils; c++) {
+
+		const cplx* const held = f.held + ((size_t)c * f.many * f.nz + z) * f.nx + x0;
+
+		MRLANG_SYNC();
+
+		for (Walk w(T, tid, nthreads); w.row < P; w.next())
+			tile[(size_t)w.row * Q + w.col] = czero();
+
+		MRLANG_SYNC();
+
+		for (Walk w(T, tid, nthreads); w.row < f.many; w.next())
+			if (w.col < live)
+				tile[(size_t)f.spot[w.row] * Q + w.col] = held[(size_t)w.row * f.nz * f.nx + w.col];
+
+		MRLANG_SYNC();
+		inverse(tile, Q, T, l, Roots{ smem }, P, tid, nthreads);
+
+		ahead(f.ny, T, tid, nthreads,
+			[&](unsigned y, unsigned x) { return (x < live) ? f.map(f.coil + c, plane + y * f.nx + x) : czero(); },
+			[&](unsigned y, unsigned x, cplx m) {
+
+			cplx* const to = sum + (size_t)y * T + x;
+			*to = cadd(*to, cmulc(tile[(size_t)(y % P) * Q + x], m));
+		});
+	}
+
+	MRLANG_SYNC();
+
+	for (Walk w(T, tid, nthreads); w.row < f.ny; w.next()) {
+
+		cplx* const to = f.image + plane + w.row * f.nx + w.col;
+
+		if (w.col >= live)
+			continue;
+
+		const cplx v = cmulc(sum[(size_t)w.row * T + w.col], f.phase[w.row]);
+
+		*to = f.adds ? cadd(*to, v) : v;
+	}
+}
+
+template <class Map, class L>
+__global__ MRLANG_REGISTERS(L) void pieces_there_kernel(Pieces<Map> f, L l, const cplx* table, unsigned T)
+{
+	extern __shared__ __align__(16) unsigned char smem[];
+	pieces_there(f, l, table, T, reinterpret_cast<cplx*>(smem), blockIdx.x, blockIdx.y, threadIdx.x, blockDim.x);
+}
+
+template <class Map, class L>
+__global__ MRLANG_REGISTERS(L) void pieces_back_kernel(Pieces<Map> f, L l, const cplx* table, unsigned T)
+{
+	extern __shared__ __align__(16) unsigned char smem[];
+	pieces_back(f, l, table, T, reinterpret_cast<cplx*>(smem), blockIdx.x, blockIdx.y, threadIdx.x, blockDim.x);
+}
+
+template <class Map, class L>
+bool launch_pieces(const Pieces<Map>& f, L l, unsigned T, size_t shared, bool back)
+{
+	static const Room there = room_of(pieces_there_kernel<Map, L>), and_back = room_of(pieces_back_kernel<Map, L>);
+	const Room room = back ? and_back : there;
+	const unsigned most = room.most / 32 * 32, threads = std::min(most, filling(room.registers, shared));
+	const cplx* const table = twiddles(l.P);
+	const dim3 grid((unsigned)((f.nx + T - 1) / T), f.nz);
+
+	l.bare = tune().bare;
+
+	if (back) {
+		pieces_back_kernel<Map, L><<<grid, threads, shared, stream()>>>(f, l, table, T);
+	} else {
+		pieces_there_kernel<Map, L><<<grid, threads, shared, stream()>>>(f, l, table, T);
+	}
+
+	return cudaSuccess == cudaGetLastError();
+}
 
 /* ---------------------------------------------- along the partitions */
 
@@ -490,7 +658,9 @@ bool launch_meeting(const Meeting& f, L l, unsigned T, size_t shared, bool back)
 } // namespace mrlang_lines
 
 #define MRLANG_KIND_meeting(OP, L) template bool mrlang_lines::launch_meeting<mrlang_lines::L>(const mrlang_lines::OP&, mrlang_lines::L, unsigned, size_t, bool);
+#define MRLANG_KIND_pieces(M, L) template bool mrlang_lines::launch_pieces<M, mrlang_lines::L>(const mrlang_lines::Pieces<M>&, mrlang_lines::L, unsigned, size_t, bool);
 #define MRLANG_LINED_MAPS(M) \
+	MRLANG_KINDS(pieces, mrlang_lines::M) \
 	MRLANG_KINDS(strided_many, mrlang_lines::ThereOf<mrlang_lines::M>) \
 	MRLANG_KINDS(strided_added, mrlang_lines::BackOf<mrlang_lines::M>)
 
@@ -873,11 +1043,100 @@ static int lined_by(const Lined& of, LinedWay way, More more, Ready ready, Along
 	return ran(true);
 }
 
+/* How far apart the phase encodes lie, all of them, or as much of it as leaves a transform
+ * that is long enough.  1: less than 3, where the pieces cost more than the shorter
+ * transform saves, by the count of `Folding`. */
+static unsigned step_of(const std::vector<unsigned>& rows, unsigned ny, Length* l)
+{
+	unsigned apart = ny;
+
+	for (unsigned y : rows)
+		apart = std::gcd(apart, y - rows[0]);
+
+	for (unsigned step = apart; 2 < step; step--)
+		if ((0 == apart % step) && (MRLANG_PIECES_LEAST <= ny / step) && length_of(ny / step, l) && (nullptr != twiddles(l->P)))
+			return step;
+
+	return 1;
+}
+
 template <class Map>
 static int lined_maps(const Lined& of, const Map& map, LinedWay way)
 {
-	return lined_by(of, way, [](Sent&, const Entries&, Length) { return 0; }, [](unsigned char*) { return true; },
+	const size_t ny = of.n[1];
+	Pieces<Map> pieces = {};
+	Length l = {};
+	unsigned T = 0;
+	size_t shared = 0, t_phase = 0, t_spot = 0;
+
+	const auto more = [&](Sent& sent, const Entries& all, Length) {
+
+		const unsigned step = all.rows.empty() ? 1 : step_of(all.rows, (unsigned)ny, &l);
+
+		if (1 == step)
+			return 0;
+
+		const auto bytes = [&](unsigned T) { return sizeof(cplx) * (mrlang::planes::shared_values(l.P, T) + ny * T); };
+
+		for (T = 16; (T >= 4) && (bytes(T) > MRLANG_LINES_SHARED); T /= 2)
+			;
+
+		if (T < 4) {
+
+			T = 0;
+			return 0;
+		}
+
+		T = spread(T, of.n[2] * of.n[0], 0);
+		shared = bytes(T);
+		pieces.step = step;
+		pieces.beside = (unsigned)mrlang::planes::shared_values(l.P, T);
+
+		std::vector<cplx> phase(ny);
+		std::vector<unsigned> spots;
+
+		for (size_t y = 0; y < ny; y++) {
+
+			const double turn = -2. * M_PI * (double)(y * (all.rows[0] % step) % ny) / (double)ny;
+			phase[y] = cplx{ (float)std::cos(turn), (float)std::sin(turn) };
+		}
+
+		for (unsigned y : all.rows)
+			spots.push_back(spot(l, y / step));
+
+		t_phase = sent.put(phase);
+		t_spot = sent.put(spots);
+		return 0;
+	};
+
+	const auto ready = [&](unsigned char* at) {
+
+		pieces.phase = (const cplx*)(at + t_phase);
+		pieces.spot = (const unsigned*)(at + t_spot);
+		return true;
+	};
+
+	return lined_by(of, way, more, ready,
 		[&](const Lined& f, Length y, cplx* held, const int* row, size_t many, size_t coil, size_t some, bool back, bool adds) {
+
+		if (0 < T) {
+
+			Pieces<Map> p = pieces;
+
+			p.from = f.from;
+			p.image = f.image;
+			p.held = held;
+			p.map = map;
+			p.nx = f.n[2];
+			p.nz = (unsigned)f.n[0];
+			p.ny = (unsigned)f.n[1];
+			p.many = (unsigned)many;
+			p.coil = (unsigned)coil;
+			p.coils = (unsigned)some;
+			p.adds = adds;
+
+			return by_length(l, [&](auto l) { return launch_pieces(p, l, T, shared, back); });
+		}
 
 		const size_t nx = f.n[2];
 		const Geom m = { nx, nx, 0, nx, 0, y.P, y.P, back, !back, 0 };
