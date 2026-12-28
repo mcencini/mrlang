@@ -639,6 +639,25 @@ def trains_library() -> ctypes.CDLL | None:
     return _module("trains", "cpu", [ctypes.c_void_p, ctypes.c_int32])
 
 
+def formula_library(kind: str) -> ctypes.CDLL | None:
+    """Signal equations that a user wrote (runtime/formula.h).  Programs are written by
+    the host's library, for a card too."""
+    if kind == "cuda" and formula_library("cpu") is None:
+        return None
+    lib = _module("formula", kind, [ctypes.c_void_p] * (2 if kind == "cpu" else 5))
+    if lib is not None and kind == "cuda":
+        lib.mrlang_cuda_formula_most.restype = ctypes.c_int64
+    if lib is not None and kind == "cpu":
+        write, read = lib.mrlang_cpu_formula_write, lib.mrlang_cpu_formula_read
+        sizes = [ctypes.c_int64] * 5
+        write.argtypes = [ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p, *sizes]
+        write.restype = ctypes.c_void_p
+        read.argtypes, read.restype = [ctypes.c_void_p] * 4, None
+        lib.mrlang_cpu_formula_drop.argtypes = [ctypes.c_void_p]
+        lib.mrlang_cpu_formula_drop.restype = None
+    return lib
+
+
 def real_filter_library(kind: str) -> ctypes.CDLL | None:
     """Filters of real images in k-space (runtime/real_filter.h).  Last comes the
     runtime's transform, or a card's tables."""
@@ -840,6 +859,15 @@ def line_kernel(op, device) -> bool:
         return False
     _, op = _unscaled(op)  # a step of its own
     return hasattr(lib, symbol(form(op, device=device)[0], True))
+
+
+def spokes(text: str):
+    """The card's encoding of images of few samples with a model inside
+    (``_between.spoke_form``), or None where it was not built."""
+    entry = getattr(lines(), symbol(text, False), None)
+    if entry is not None:
+        entry.argtypes, entry.restype = [ctypes.c_void_p] * 6, ctypes.c_int64
+    return entry
 
 
 def folds(sets: int, places: int, length: int, transformed: bool) -> bool:
