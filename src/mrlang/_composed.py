@@ -206,6 +206,10 @@ def _beside(f, device, held: list) -> list[list[int]] | None:
     return out
 
 
+#: What the passes answer where there is no memory to work in.
+NO_ROOM = 2
+
+
 def _library(device: torch.device):
     lib = _runtime.lines() if device.type == "cuda" else _runtime.cpu_lines()
     return None if lib is None else _entries(lib)
@@ -250,11 +254,14 @@ class Composed(LinearOperator):
         x = x.contiguous()
         if out is None:
             out = torch.empty(self.oshape, dtype=x.dtype, device=x.device)
+        given = self._passes, x.data_ptr(), out.data_ptr(), int(add)
         if x.is_cuda:
-            _runtime.on_stream(self._lib)
-        code = self._lib.mrlang_lines_any_run(
-            self._passes, x.data_ptr(), out.data_ptr(), int(add)
-        )
+            stream = torch.cuda.current_stream(x.device).cuda_stream
+            self._lib.mrlang_lines_stream(stream)
+        code = self._lib.mrlang_lines_any_run(*given)
+        if code == NO_ROOM and x.is_cuda:  # what PyTorch and other kernels hold idle
+            _runtime._give_back()
+            code = self._lib.mrlang_lines_any_run(*given)
         if code:
             raise RuntimeError(f"the passes of {self.op!r} did not run ({code})")
         return out
