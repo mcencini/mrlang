@@ -47,7 +47,10 @@ def check_spans(mutant=None):
             shared = set(range(a, b + 1)) & set(range(c, d + 1))
             if shared:
                 assert inside and a < b and shared == {b} == {c}, (
-                    (a, b), (c, d), inside, shared
+                    (a, b),
+                    (c, d),
+                    inside,
+                    shared,
                 )
         count += 1
     return count
@@ -60,9 +63,7 @@ def check_spent(mutant=False):
     ):
         for new_to in range(new_from, 5):
             if spent_fits(old_to, new_from, is_sum, mutant):
-                shared = set(range(-1, old_to + 1)) & set(
-                    range(new_from, new_to + 1)
-                )
+                shared = set(range(-1, old_to + 1)) & set(range(new_from, new_to + 1))
                 if shared:
                     assert is_sum and shared == {old_to} == {new_from}
             count += 1
@@ -102,9 +103,7 @@ def check_alignment(mutant=False):
 
 class TestFormalContracts(unittest.TestCase):
     def test_scan_exact_and_end(self):
-        subsets = [
-            tuple(i for i in range(3) if mask & (1 << i)) for mask in range(8)
-        ]
+        subsets = [tuple(i for i in range(3) if mask & (1 << i)) for mask in range(8)]
         # Duplicate mentions are semantically irrelevant.
         alphabet = subsets + [(0, 0), (1, 1, 2)]
         count = 0
@@ -147,11 +146,7 @@ class TestFormalContracts(unittest.TestCase):
                 result = scan(suffix, array, initial=initial, step_start=start)
                 expected = max(
                     [initial]
-                    + [
-                        start + k
-                        for k, event in enumerate(suffix)
-                        if array in event
-                    ]
+                    + [start + k for k, event in enumerate(suffix) if array in event]
                 )
                 self.assertEqual(result, expected)
                 self.assertLess(result, start + n)
