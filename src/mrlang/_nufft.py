@@ -24,6 +24,7 @@ from ._algebra import total
 from ._autograd import (
     Samples,
     constant,
+    live,
     outside_transforms,
     plain_tensor,
     recorded,
@@ -40,6 +41,7 @@ from ._linop import (
     Multiply,
     Pad,
     _Adjoint,
+    _once,
     _product,
     as_given,
     bare,
@@ -1192,6 +1194,48 @@ class NUFFT(LinearOperator):
 
     def _reversed(self) -> LinearOperator:
         return self._turned()
+
+    def _between(self, weights: LinearOperator) -> torch.Tensor | None:
+        """Weights of the output as numbers from zero up for every sample, alike for all
+        that is transformed; None where they are not."""
+        w = as_given(weights)
+        if w.is_complex():
+            return None
+        w = w.reshape((1,) * (len(self.oshape) - w.dim()) + w.shape)
+        w = _once(w.expand(self.oshape))
+        lead = len(self.batch)
+        if any(n != 1 for n in w.shape[:lead]) or bool((w < 0).any()):
+            return None
+        return w.reshape(w.shape[lead:]).expand(self.samples)
+
+    def _takes(self, weights: LinearOperator) -> bool:
+        if self.adjoint or live(self) or "_partitions" in self.__dict__:
+            return False
+        return self._between(weights) is not None
+
+    def _taken(self, weights: LinearOperator) -> LinearOperator:
+        root = self._between(weights).to(self.traj.device, torch.float32).sqrt()
+        if self.weights is not None:
+            root = root * self.weights * math.sqrt(math.prod(self.spatial))
+        return self._weighted(root).N
+
+    def _weighted(self, weights: torch.Tensor, shape=None, basis=None) -> NUFFT:
+        """The same transform with other weights, and another basis for ``shape``."""
+        return NUFFT(
+            self.traj,
+            self.ishape if shape is None else shape,
+            weights=weights,
+            toeplitz=self.asked,
+            tolerance=self.tolerance,
+            upsampling=self.upsampling,
+            psf_tolerance=self.psf_tolerance,
+            psf_upsampling=self.psf_upsampling,
+            max_batch=self.max_batch,
+            low_memory=self.low_memory,
+            compress=self.compress,
+            basis=self.basis if basis is None else basis,
+            storage=torch.float32 if self._unrounded else self.storage,
+        )
 
     def _normal(self) -> LinearOperator:
         if self.adjoint or not self.toeplitz:

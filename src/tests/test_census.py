@@ -35,7 +35,9 @@ def test_the_images_of_the_segments_are_told_from_those_of_the_coils():
 
 
 @pytest.mark.parametrize("card", (False, True))
-def test_every_encoding_is_counted_three_ways(card):
+def test_every_encoding_is_counted_three_ways(card, request):
+    if card:
+        request.getfixturevalue("card_kernels")
     rows = [census.of_one(seed, card) for seed in (3, 5, 8)]
     assert all(set(row) == {"N", "A", "A.H"} for row in rows)
 

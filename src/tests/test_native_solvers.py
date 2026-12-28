@@ -371,6 +371,20 @@ def test_fista_does_what_the_python_loop_does(device, name, warm, monkeypatch):
 
 
 @pytest.mark.parametrize("device", DEVICES)
+def test_fista_starts_its_momentum_again_as_the_python_loop_does(device, monkeypatch):
+    A, b = problem(device, (16, 32))
+
+    def solve(restart):
+        how = {"pqr": (1.0, 1.0, 4.0), "restart": restart}
+        given = A.N, b, mr.priors.L1(0.05), None, [(0.1, 0.005)] * 60
+        return _solvers._run_fista(*given, **how)
+
+    got = solve(4)
+    assert rel(got, in_python(lambda: solve(4), monkeypatch)) < 1e-5
+    assert rel(got, solve(0)) > 1e-4  # it did start again
+
+
+@pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("name", [*PRIORS, *TV])
 @pytest.mark.parametrize("warm", [False, True])
 def test_admm_does_what_the_python_loop_does(device, name, warm, monkeypatch):

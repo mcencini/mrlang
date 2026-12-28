@@ -570,8 +570,12 @@ struct SubspaceGram : RunRule {
     auto along = cast<RankedTensorType>(basis.getWeights().getType());
     auto pattern = cast<RankedTensorType>(mask.getWeights().getType());
     int64_t rest = rankOut(B) - static_cast<int64_t>(basis.getAxis());
-    // The mask may not vary along the axes before the frames.
-    if (along.getRank() != 2 || pattern.getRank() > rest)
+    // The mask may not vary along the axes before the frames.  The basis may
+    // along the samples (segments along a readout, sets with a phase each) while it
+    // has fewer coefficients than make the packed matrix the more to compute.
+    if (along.getRank() < 2 || along.getRank() > rest + 1 ||
+        (along.getRank() > 2 && !basis->hasAttr("few")) ||
+        pattern.getRank() > rest)
       return failure();
     RankedTensorType space = basis.getType().getDomain();
     SmallVector<int64_t> shape(rest, ShapedType::kDynamic);
@@ -598,7 +602,8 @@ struct NufftNormal : RunRule {
   LogicalResult replace(OpBuilder &b, ValueRange run,
                         SmallVectorImpl<Value> &out) const override {
     auto nufft = run[1].getDefiningOp<NufftOp>();
-    if (!nufft || nufft.getSizes().empty() || !isAdjointOf(run[0], run[1]))
+    if (!nufft || nufft.getSizes().empty() || !nufft.getAlong().empty() ||
+        !isAdjointOf(run[0], run[1]))
       return failure();
     Location loc = nufft.getLoc();
     RankedTensorType image = nufft.getType().getDomain();
@@ -1280,6 +1285,14 @@ struct SlicesTogether : OpRewritePattern<ComposeOp> {
   }
 };
 
+/// Weights over the output of the operator, or their adjoint.
+MultiplyOp diagonal(Value v) {
+  if (auto adjoint = v.getDefiningOp<AdjointOp>())
+    v = adjoint.getInput();
+  auto weights = v.getDefiningOp<MultiplyOp>();
+  return weights && rankIn(v) == rankOut(v) ? weights : MultiplyOp();
+}
+
 /// Terms that are the same product but for some weights: one product with an
 /// axis for the terms, so that coils are looped and grids are held once for
 /// all.  Frames and contrasts are this (bartorch keeps a kernel for each under
@@ -1289,13 +1302,6 @@ struct SlicesTogether : OpRewritePattern<ComposeOp> {
 struct SideBySide : OpRewritePattern<BatchOp> {
   using OpRewritePattern::OpRewritePattern;
 
-  /// Weights over the output of the operator, or their adjoint.
-  static MultiplyOp diagonal(Value v) {
-    if (auto adjoint = v.getDefiningOp<AdjointOp>())
-      v = adjoint.getInput();
-    auto weights = v.getDefiningOp<MultiplyOp>();
-    return weights && rankIn(v) == rankOut(v) ? weights : MultiplyOp();
-  }
   /// Two diagonals whose weights can lie side by side.
   static bool alike(Value a, Value b) {
     MultiplyOp x = diagonal(a), y = diagonal(b);
@@ -1360,7 +1366,7 @@ struct SideBySide : OpRewritePattern<BatchOp> {
                  repeats = op.getRepeat() && p + 1 == each.size();
       all.push_back(rewriter.create<EachOp>(each[p].front().getLoc(),
                                             each[p].front().getType(), each[p],
-                                            repeats, sums));
+                                            /*along=*/ValueRange(), repeats, sums));
     }
     rewriter.replaceOpWithNewOp<ComposeOp>(op, op.getType(), all);
     return success();
@@ -1368,23 +1374,34 @@ struct SideBySide : OpRewritePattern<BatchOp> {
 };
 
 /// Weights of each term along the samples, added up after the transform all
-/// terms have: a basis of the transform, a coefficient for each term.
+/// terms have: a basis of the transform, a coefficient for each term.  A basis
+/// that is there already, of the transform or a matrix after it, becomes one
+/// over terms and coefficients together (`sum` on the matrix).  Either keeps the
+/// weights as `along`.
 struct SumIntoSamples : RunRule {
   SumIntoSamples(MLIRContext *context) : RunRule(context, 2) {}
   LogicalResult replace(OpBuilder &b, ValueRange run,
                         SmallVectorImpl<Value> &out) const override {
     auto sum = run[0].getDefiningOp<EachOp>();
     auto each = run[1].getDefiningOp<EachOp>();
-    if (!sum || !each || !sum.getSum() || each.getSum() || each.getRepeat() ||
+    if (!sum || !each || !sum.getSum() || !sum.getAlong().empty() ||
+        !diagonal(sum.getOf().front()) || each.getSum() || each.getRepeat() ||
         each.getOf().size() != 1)
       return failure();
+    if (auto basis = each.getOf().front().getDefiningOp<MixOp>()) {
+      if (basis.getPacked() || basis.getOver())
+        return failure();
+      out.push_back(b.create<EachOp>(each.getLoc(), each.getType(), each.getOf(),
+                                     sum.getOf(), /*repeat=*/false, /*sum=*/true));
+      return success();
+    }
     auto nufft = each.getOf().front().getDefiningOp<NufftOp>();
-    if (!nufft || nufft.getBasis())
+    if (!nufft || !nufft.getAlong().empty())
       return failure();
     out.push_back(b.create<NufftOp>(
         nufft.getLoc(), nufft.getType(), nufft.getSamples(), nufft.getSizes(),
-        nufft.getAxes(), nufft.getParity(), nufft.getPeriodic(),
-        /*basis=*/true, nufft.getCentered()));
+        sum.getOf(), nufft.getAxes(), nufft.getParity(), nufft.getPeriodic(),
+        nufft.getBasis(), nufft.getCentered()));
     return success();
   }
 };

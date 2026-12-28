@@ -38,6 +38,8 @@ from mrlang import (  # noqa: E402
     _gridded,
     _lattice,
     _layout,
+    _real,
+    _runtime,
     _wave,
 )
 from mrlang._adjoint import catalog as back_catalog  # noqa: E402
@@ -178,6 +180,10 @@ def catalog() -> list[mr.LinearOperator]:
                 if axis < rank - 1:
                     for make in (c, r):
                         add(mr.Mix(make(2, 2, *shape[axis + 1 :]), shape, axis=axis))
+                        # A matrix along the last axis alone, a basis and segments
+                        # along the readout: ``_apply._flat`` brings all to this.
+                        if rank == 4 and axis == 1:
+                            add(mr.Mix(make(2, 2, shape[-1]), shape, axis=axis))
                         # Hermitian, by its upper triangle.
                         n = shape[axis]
                         add(
@@ -1292,6 +1298,12 @@ def build(stem: str, kind: str, forms, out: pathlib.Path, target) -> None:
     print(f"{kind}: {len(symbols)} kernels, {sizes}, {time.perf_counter() - t:.0f} s")
 
 
+def every_form_is_there() -> None:
+    """What is built must not follow from the libraries that lie in the package."""
+    _apply.kernels = lambda op, device: 1
+    _runtime.has_kernel = _real.has_kernel = lambda op, device: (True, False)
+
+
 def main() -> None:
     """``--models`` builds only the signal models' libraries (``models_*``).
 
@@ -1302,21 +1314,23 @@ def main() -> None:
     parser.add_argument("--double", action="store_true")
     parser.add_argument("--models", action="store_true")
     parser.add_argument("--kernels", action="store_true", help="all but the models")
+    parser.add_argument("--host", action="store_true", help="nothing for a card")
     parser.add_argument("--target", choices=sorted(TARGETS), default=host_target().name)
     args = parser.parse_args()
     target = TARGETS[args.target]
     out = args.out or pathlib.Path(mr.__file__).parent / "_kernels"
     out.mkdir(parents=True, exist_ok=True)
     # CUDA is built for x86-64 Linux only so far.
-    kinds = ("cpu", "cuda") if target.name == "linux-x86_64" else ("cpu",)
+    card = target.name == "linux-x86_64" and not args.host
+    kinds = ("cpu", "cuda") if card else ("cpu",)
     if args.double:
         forms = both_parities(catalog(), torch.complex128)
         for kind in kinds:
             build("kernels64", kind, forms, out, target)
         return
     # Some operators are put together by the kernels there are.  Those installed may be
-    # none, or of an earlier version: here every form counts as one kernel.
-    _apply.kernels = lambda op, device: 1
+    # none, or of an earlier version: here every form is one kernel and there.
+    every_form_is_there()
     # The runtime first: on Windows the kernels link against its import library.
     for kind in kinds:
         build_runtime(kind, out / f"runtime_{kind}{target.suffix}", target)

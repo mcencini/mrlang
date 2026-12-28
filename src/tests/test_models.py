@@ -3,15 +3,18 @@
 The reference is a textbook extended phase graph written out below in complex
 double precision, differentiated by PyTorch, and BlochSim where installed."""
 
+import cmath
 import ctypes
 import dataclasses
 import math
+import os
+import random
 import re
 
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _epg, _transition
+from mrlang import _epg, _pools, _transition
 
 DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
 BOUNDS = {"T1": (100.0, 4000.0), "T2": (5.0, 500.0), "B1": (0.3, 2.0)}
@@ -66,6 +69,85 @@ def textbook(train, T1, T2, B1, states, receiver=1.0, B0=None, eff=None, D=None)
             )
         else:
             out.append(receiver * fp[:, 0] * complex(math.cos(e[1]), -math.sin(e[1])))
+    return torch.stack(out)
+
+
+def textbook_of_pools(events, m, states, receiver=1.0, winding=0.0, damping=0.0):
+    """The EPG of spins that exchange between pools, diffuse and move, event by event.
+    ``m`` are the maps by name, ``winding`` the first order's in rad/m, ``damping`` its
+    rate for a diffusion of one.  The same spins stay in the voxel."""
+    c, real = torch.complex128, torch.float64
+    one = torch.ones(len(m["T1"]), dtype=real)
+
+    def get(name, other=0.0):
+        return m.get(name, other * one)
+
+    names = [f"pool{x}" for x in "BCDE" if f"pool{x}_fraction" in m]
+    bound = ["bound"] if "bound_fraction" in m else []
+    n = 1 + len(names)  # pools with transverse magnetization
+    shares = [get(f"{x}_fraction") for x in names + bound]
+    rest = torch.stack([one - sum(shares), *shares], -1)
+    r1 = [1e3 / get(k) for k in ["T1", *(f"{x}_T1" for x in names + bound)]]
+    r2 = [1e3 / get(k) for k in ["T2", *(f"{x}_T2" for x in names)]]
+    r1, r2 = torch.stack(r1, -1), torch.stack(r2, -1)
+    field = [get("B0") + get(f"{x}_shift") for x in names]
+    turn = torch.complex(r2, 2 * math.pi * torch.stack([get("B0"), *field], -1))
+
+    def exchange(count):
+        """Free water gives k f of itself to a pool and takes k (its own share) back."""
+        rows = [[0 * one] * count for _ in range(count)]
+        for i, x in enumerate((names + bound)[: count - 1], 1):
+            out, back = (
+                get(f"{x}_exchange") * rest[:, i],
+                get(f"{x}_exchange") * rest[:, 0],
+            )
+            rows[0][0], rows[0][i] = rows[0][0] - out, back
+            rows[i][0], rows[i][i] = out, -back
+        return torch.stack([torch.stack(row, -1) for row in rows], -2)
+
+    along = exchange(n + len(bound)) - torch.diag_embed(r1)
+    across = exchange(n).to(c) - torch.diag_embed(turn)
+    b, order = get("D") * damping, torch.arange(states, dtype=real)
+    fp = torch.zeros((len(one), n, states), dtype=c)
+    fm, none, start = fp, fp[..., :1], torch.zeros(states, dtype=c)
+    start[0] = 1.0
+    z, out = rest[..., None] * start, []
+    for e in events:
+        if e[0] == "wait":
+            t, kept = e[1], torch.linalg.matrix_exp(along * e[1])
+            f = torch.linalg.matrix_exp(across * t)
+            moved = torch.exp(1j * order * winding * get("velocity")[:, None] * t)[
+                :, None
+            ]
+            rate = (b * t)[:, None, None]
+            damped = torch.exp(-rate * (order**2 + order + 1 / 3)) * moved
+            fp, fm = (f @ fp) * damped, (f.conj() @ fm) * damped
+            grown = (rest - (kept @ rest[..., None])[..., 0])[..., None] * start
+            z = (kept.to(c) @ z) * torch.exp(-rate * order**2) * moved + grown
+        elif e[0] == "dephase":
+            for _ in range(e[1]):
+                fm = torch.cat([fm[..., 1:], none], -1)
+                fp = torch.cat([fm[..., :1].conj(), fp[..., :-1]], -1)
+        elif e[0] == "spoil":
+            fp, fm = 0 * fp, 0 * fm
+        elif e[0] == "invert":  # an ideal one does nothing to bound spins
+            kept = -e[1] * get("inv_efficiency", 1.0)[:, None, None]
+            z = torch.cat([kept * z[:, :n], z[:, n:]], 1)
+        elif e[0] == "pulse":
+            a, w = (e[1] * get("B1", 1.0))[:, None, None], cmath.exp(1j * e[2])
+            u, v, s, free = (a / 2).cos() ** 2, (a / 2).sin() ** 2, a.sin(), z[:, :n]
+            v2, w2 = w**2 * v, w.conjugate() ** 2 * v
+            fp, fm, free = (
+                u * fp + v2 * fm - 1j * w * s * free,
+                w2 * fp + u * fm + 1j * w.conjugate() * s * free,
+                0.5j * s * (w * fm - w.conjugate() * fp) + a.cos() * free,
+            )
+            line = _pools.absorption(get("B0"), _pools.BOUND_T2)[0].double()
+            power = 2 * math.pi**2 if e[3] is None else e[3].deposit
+            lost = torch.exp(-power * a**2 * line[:, None, None])
+            z = torch.cat([free, lost * z[:, n:]], 1)
+        else:
+            out.append(receiver * fp[:, :, 0].sum(1) * cmath.exp(-1j * e[1]))
     return torch.stack(out)
 
 
@@ -241,6 +323,162 @@ def test_field_and_diffusion_are_the_textbook_ones(device, name, diffusing):
         # A derivative that vanishes is measured against the signal's time scale.
         size = max(float(want.norm()), 1e-3 * float(J[:, -1].norm()))
         assert float((J[:, k] - want).norm()) < 3e-5 * size
+
+
+def random_train(r):
+    """Pulses about one axis or any, and between them waits, gradients that may take no
+    time, samples, spoilers and inversions in any order."""
+    t, axis, phased = mr.Train(), r.uniform(0, 6.3), r.random() < 0.5
+
+    def between():
+        for _ in range(r.randint(0, 3)):
+            k = r.random()
+            if k < 0.35:
+                t.wait(r.choice([1e-3, 2e-3, r.uniform(1e-4, 3e-2)]))
+            elif k < 0.65:
+                t.dephase(r.choice([1, 1, 1, 2, 3, 5]))
+            elif k < 0.9:
+                t.sample(r.choice([0.0, r.uniform(-3, 3)]))
+            elif k < 0.95:
+                t.spoil()
+            else:
+                t.invert(r.uniform(0.5, 1))
+
+    between()
+    for _ in range(r.randint(1, 14)):
+        flip = r.choice([0.0, math.pi / 2, math.pi, r.uniform(0, 3.1)])
+        t.pulse(flip, axis + (r.uniform(-3, 3) if phased else r.choice([0, math.pi])))
+        between()
+    return t.sample()
+
+
+#: The sets of unknowns, so that a run does not need a kernel for every subset.
+UNKNOWN = ("T1", "T2"), ("T1", "T2", "B1", "B0"), ("B0", "inv_efficiency", "D", "T1")
+
+
+def random_simulation(seed):
+    """What a random train does to random tissue: a sequence, the maps, the unknowns,
+    and the textbook's signal of the maps in their order."""
+    r, g = random.Random(seed), gen(seed)
+    t, n = random_train(r), r.choice([1, 7, 21])
+    reached = sum(e[1] for e in t.events if e[0] == "dephase")
+    s = mr.EPGSequence(t, states=min(reached + 1, r.choice([2, 4, 9, 16])), **GEOMETRY)
+    ranges = {"T1": (200, 3500), "T2": (10, 400), "B1": (0.6, 1.4), "B0": (-90, 130)}
+    ranges |= {"inv_efficiency": (0.6, 1), "D": (0.3, 3)}
+    unknown = r.choice(UNKNOWN)
+    names = [k for k in ranges if k in ("T1", "T2", *unknown) or r.random() < 0.6]
+    maps = {}
+    for k in names:
+        a, b = ranges[k]
+        maps[k] = a + (b - a) * torch.rand(n, generator=g)
+
+    def signal(*p):
+        m = dict(zip(names, p, strict=True))
+        rate = m["D"] * s.damping_scale if "D" in m else None
+        more = m.get("B0"), m.get("inv_efficiency"), rate
+        B1 = m.get("B1", torch.ones(n))
+        return textbook(s.played(), m["T1"], m["T2"], B1, s.states, s.receiver, *more)
+
+    return s, maps, unknown, signal
+
+
+#: Pools, and whether they diffuse and move, together with what is unknown.
+MIXED = (
+    ((), ("D", "velocity"), ("velocity", "T2")),
+    (("poolB",), ("velocity",), ("poolB_fraction", "poolB_exchange", "velocity")),
+    (("bound",), (), ("bound_fraction", "T1", "B1")),
+    (("poolB", "bound"), ("D",), ("bound_exchange", "poolB_T2", "B0")),
+    (("poolB", "poolC"), ("D", "velocity"), ("poolC_shift", "inv_efficiency", "D")),
+    (("poolB", "poolC", "poolD", "poolE", "bound"), (), ("poolE_fraction", "T2")),
+)
+
+
+def random_mixture(seed):
+    """`random_simulation` with pools, motion and pulses that have a shape."""
+    r, g = random.Random(seed), gen(seed)
+    t, n, (pools, moves, unknown) = (
+        random_train(r),
+        r.choice([1, 7, 21]),
+        r.choice(MIXED),
+    )
+    if r.random() < 0.5:
+        for i, e in enumerate(t.events):
+            if e[0] == "pulse" and r.random() < 0.7:
+                t.events[i] = (*e[:3], HANN, *e[4:])
+    reached = sum(e[1] for e in t.events if e[0] == "dephase")
+    states = min(reached + 1, r.choice([2, 4, 9, 16]))
+    s = mr.EPGSequence(t, states=states, inflow=False, **GEOMETRY)
+    ranges = {"T1": (200, 3500), "T2": (20, 400), "B1": (0.6, 1.4), "B0": (-90, 130)}
+    ranges |= {"inv_efficiency": (0.6, 1), "D": (0.3, 3), "velocity": (-0.05, 0.05)}
+    ranges = {
+        k: v for k, v in ranges.items() if k not in ("D", "velocity") or k in moves
+    }
+    for x in pools:
+        ranges |= {f"{x}_fraction": (0.02, 0.18), f"{x}_exchange": (2, 20)}
+        ranges |= {f"{x}_T1": (200, 900)}
+        if x != "bound":
+            ranges |= {f"{x}_T2": (8, 60), f"{x}_shift": (-20, 30)}
+    maps = {k: a + (b - a) * torch.rand(n, generator=g) for k, (a, b) in ranges.items()}
+
+    def signal(*p):
+        m, events = dict(zip(maps, p, strict=True)), s.played().events
+        scales = s.dephasing_per_m, s.damping_scale
+        return textbook_of_pools(events, m, s.states, s.receiver, *scales)
+
+    return s, maps, unknown, signal
+
+
+def off_the_textbook(seed, device="cpu", simulation=random_simulation):
+    """The errors of the signal and of its derivatives.  A full signal is one: smaller
+    ones than a hundredth, which are left where others cancel, are held to that."""
+    s, maps, unknown, signal = simulation(seed)
+    on = {k: v.to(device) for k, v in maps.items()}
+    n = len(maps["T1"])
+    known = {k: v for k, v in on.items() if k not in unknown}
+    M = s.operator((n,), *unknown, known=known)
+    J = M._simulate(M.initial(1.0, **{k: on[k] for k in unknown}), True).cpu()
+    p = tuple(v.double() for v in maps.values())
+    want = signal(*p)
+    size = max(float(want.norm()), 1e-2 * want.numel() ** 0.5)
+    errors = {"signal": float((J[:, -1] - want).norm()) / size}
+    for k, name in enumerate(unknown):
+        along = tuple(
+            torch.full_like(v, name == at) for at, v in zip(maps, p, strict=True)
+        )
+        slope = torch.func.jvp(signal, p, along)[1]
+        typical = float(maps[name].abs().mean())
+        smallest = {"B0": 30.0, "velocity": 0.03, "poolC_shift": 30.0}.get(name, 0.0)
+        least = 0.1 * size / max(typical, smallest)
+        by = max(float(slope.norm()), least)
+        errors[name] = float((J[:, k] - slope).norm()) / by
+    return errors
+
+
+FIRST, LAST = map(int, os.environ.get("MRLANG_TRAINS", "0:80").split(":"))
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("simulation", [random_simulation, random_mixture])
+def test_random_trains_are_the_textbook_ones(device, simulation):
+    """``MRLANG_TRAINS=first:last`` takes others."""
+    wrong = []
+    for seed in range(FIRST, LAST):
+        errors = off_the_textbook(seed, device, simulation)
+        if not all(e < (3e-5 if k == "signal" else 5e-4) for k, e in errors.items()):
+            wrong.append((seed, errors))
+    assert not wrong, wrong[:5]
+
+
+def test_a_gradient_without_time_is_no_even_winding():
+    """The field may not be read off the samples where only some gradients take time."""
+    t = mr.Train().pulse(1.5, 0.3).wait(1e-3).dephase(2).pulse(1.1, 0.3)
+    t.dephase(2).pulse(1.3, 0.3).dephase().wait(1e-3).sample()
+    s = mr.EPGSequence(t, states=8, **GEOMETRY)
+    assert not s.tables.analytic
+    T1, T2, B1 = tissue(9)
+    B0 = torch.linspace(-90, 130, 9)
+    want = textbook(s.played(), T1, T2, B1, s.states, s.receiver, B0)
+    assert rel(s(T1, T2, B1, B0=B0), want) < 3e-6
 
 
 @pytest.mark.parametrize("device", DEVICES)

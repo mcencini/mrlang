@@ -82,9 +82,8 @@ if not all(map(shutil.which, ("clang-18", "gcc"))):
 
 sys.path.insert(0, str(ROOT / "src"))
 from denotation import Lattice, Meaning  # noqa: E402
-from test_denotation import Writer, rewritten  # noqa: E402
-
 from mrlang import _compile  # noqa: E402
+from test_denotation import Writer, rewritten  # noqa: E402
 
 
 class Form(Writer):
@@ -416,10 +415,9 @@ class Form(Writer):
     def kernel(self, f) -> str:
         name, into, self.onto = f
         x, y = (self.tensor(s) for s in (into, self.onto))
-        self.x = self.stored_as(self.noise(into), x)
+        self.x = stored_as(self.noise(into), x)
         self.values = [
-            self.stored_as(v, k)
-            for v, (_, k) in zip(self.values, self.given, strict=True)
+            stored_as(v, k) for v, (_, k) in zip(self.values, self.given, strict=True)
         ]
         memory = [("%x", x), *((n, k) for n, k in self.given if k != "index")]
         given = [("%x", x), *self.given]
@@ -440,26 +438,30 @@ class Form(Writer):
         body = "\n".join(lines)
         return f"func.func @s{self.seed}({', '.join(heads)}) {{\n{body}\n  return\n}}\n"
 
-    def stored_as(self, v, kind: str):
-        """The numbers a kernel is given."""
-        if kind == "index":
-            return v
-        if "bf16" in kind:
-            return (np.asarray(v, np.float32).view(np.uint32) >> 16).astype(np.uint16)
-        of = {"i32": np.int32, "f32": np.float32, "f64": np.float64}
-        of |= {"complex<f32>": np.complex64, "complex<f64>": np.complex128}
-        of = of[re.search(r"(complex<f\d+>|[fi]\d+)>$", kind)[1]]
-        return np.array(v, of, order="C")  # one without axes stays that
-
     def meant(self, f) -> np.ndarray:
-        def exact(v):
-            if not isinstance(v, np.ndarray) or v.dtype == np.int32:
-                return v
-            if v.dtype == np.uint16:
-                return (v.astype(np.uint32) << 16).view(np.float32).astype(float)
-            return v.astype(complex if v.dtype.kind == "c" else float)
+        given = [exact(self.x), *map(exact, self.values), None]
+        return Meaning(f, given, {}, 0).result
 
-        return Meaning(f, [exact(self.x), *map(exact, self.values), None], {}, 0).result
+
+def stored_as(v, kind: str):
+    """The numbers a kernel is given."""
+    if kind == "index":
+        return v
+    if "bf16" in kind:
+        return (np.asarray(v, np.float32).view(np.uint32) >> 16).astype(np.uint16)
+    of = {"i32": np.int32, "f32": np.float32, "f64": np.float64}
+    of |= {"complex<f32>": np.complex64, "complex<f64>": np.complex128}
+    of = of[re.search(r"(complex<f\d+>|[fi]\d+)>$", kind)[1]]
+    return np.array(v, of, order="C")  # one without axes stays that
+
+
+def exact(v):
+    """What was stored, in double precision."""
+    if not isinstance(v, np.ndarray) or v.dtype == np.int32:
+        return v
+    if v.dtype == np.uint16:
+        return (v.astype(np.uint32) << 16).view(np.float32).astype(float)
+    return v.astype(complex if v.dtype.kind == "c" else float)
 
 
 def _in_memory(tensor: str) -> str:

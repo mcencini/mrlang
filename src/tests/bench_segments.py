@@ -4,6 +4,8 @@ the card's peak beside the time.  One form a process.
 
     python tests/bench_segments.py --form basis --only 192 --coils 4 --segments 6
     python tests/bench_segments.py --form chains --cartesian
+    python tests/bench_segments.py --form basis --only 256 --coils 8 --segments 6 \
+        --basis 5 --frames 48 --shots 8     # flat radial fingerprinting
 """
 
 import argparse
@@ -22,6 +24,9 @@ parser.add_argument("--only", type=int, default=192)
 parser.add_argument("--coils", type=int, default=4)
 parser.add_argument("--segments", type=int, default=6)
 parser.add_argument("--samples", type=float, default=1.0, help="per voxel")
+parser.add_argument("--basis", type=int, default=0, help="coefficients, a flat image")
+parser.add_argument("--frames", type=int, default=48, help="with a basis")
+parser.add_argument("--shots", type=int, default=8, help="spokes a frame, with a basis")
 parser.add_argument("--cartesian", action="store_true")
 parser.add_argument("--repeats", type=int, default=15)
 parser.add_argument("--budget", default=None)
@@ -42,10 +47,20 @@ def card() -> float:
 
 g = torch.Generator().manual_seed(1)
 n, L = args.only, args.segments
-spatial = (n, n, n)
+spatial = (n, n) if args.basis else (n, n, n)
 maps = torch.randn(args.coils, *spatial, dtype=torch.complex64, generator=g).to(dev)
 out = {"n": n, "coils": args.coils, "segments": L, "form": args.form}
-if args.cartesian:
+if args.basis:
+    T, R = args.frames, args.basis
+    turn = 2 * math.pi * torch.rand(T, args.shots, 1, generator=g)
+    r = torch.linspace(-n / 2, n / 2 - 1, 2 * n)
+    traj = torch.stack([torch.cos(turn) * r, torch.sin(turn) * r], -1).to(dev)
+    basis = torch.linalg.qr(torch.randn(T, R, generator=g))[0].T.contiguous().to(dev)
+    E = mr.Sense(maps, traj=traj, basis=basis)
+    t = torch.linspace(0, 1, 2 * n)
+    b = torch.exp(2j * math.pi * torch.arange(L)[:, None] * t[None, :] / L)
+    out.update(basis=R, frames=T, shots=args.shots, samples=traj[..., 0].numel())
+elif args.cartesian:
     mask = (torch.rand(spatial, generator=g) < 0.3).float().to(dev)
     E = mr.Sense(maps, mask=mask)
     # The readout is the last axis: time runs along it.

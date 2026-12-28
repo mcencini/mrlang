@@ -1,0 +1,681 @@
+"""Covariances of whole programs, against matrices written out in double precision,
+finite differences, and repeats of the program."""
+
+import ctypes
+import math
+import weakref
+
+import card_on_host
+import mrlang as mr
+import pytest
+import torch
+from mrlang import uncertainty
+from mrlang._runtime import moments_library
+from mrlang.uncertainty import MERGE, Noisy, covariance, replicas
+
+pytestmark = pytest.mark.skipif(
+    moments_library("cpu") is None, reason="the module is not built"
+)
+WHERE = ["cpu", "card on host"] + ["cuda"] * torch.cuda.is_available()
+
+
+@pytest.fixture(scope="module")
+def card(tmp_path_factory):
+    if card_on_host.COMPILER is None or not card_on_host.RUNTIME.is_dir():
+        pytest.skip("no g++, or no C++ sources")
+    lib = card_on_host.library("moments", tmp_path_factory.mktemp("moments"))
+
+    def launch(entry, _device, problem, how):
+        run = getattr(lib, f"mrlang_cuda_{entry}")
+        run.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.c_void_p]
+        run.restype = ctypes.c_int64
+        assert run(ctypes.byref(problem), how, None) == 0
+
+    return launch
+
+
+@pytest.fixture(params=WHERE)
+def device(request, monkeypatch):
+    if request.param == "card on host":
+        monkeypatch.setattr(uncertainty, "_launch", request.getfixturevalue("card"))
+        return torch.device("cpu")
+    return torch.device(request.param)
+
+
+def positive(C, seed=0, real=False):
+    """A covariance of coils that are far from alike."""
+    g = torch.Generator().manual_seed(seed)
+    dtype = torch.float64 if real else torch.complex128
+    M = torch.randn(C, C, dtype=dtype, generator=g)
+    M = M @ M.mH / C + 0.1 * torch.eye(C, dtype=dtype)
+    return M * torch.linspace(0.5, 2, C)[:, None] * torch.linspace(0.5, 2, C)
+
+
+def scan(C=3, n=(7, 6), seed=1):
+    """Encoding, data and noise of an undersampled image, small enough to write out."""
+    g = torch.Generator().manual_seed(seed)
+    maps = torch.randn(C, *n, dtype=torch.complex64, generator=g)
+    mask = (torch.rand(n, generator=g) < 0.7).float()
+    image = torch.randn(n, dtype=torch.complex64, generator=g)
+    A = mr.Sense(maps, mask=mask)
+    return A, A(image)
+
+
+def matrix(f, like, *others):
+    """The derivative in real coordinates, one column a real number, of an ``f`` that
+    is linear: its value at ones, less that at zero."""
+    flat = torch.view_as_real(like).flatten() if like.is_complex() else like.flatten()
+    columns, zero = [], real(f(torch.zeros_like(like)))
+    for i in range(flat.numel()):
+        e = torch.zeros_like(flat)
+        e[i] = 1
+        e = torch.view_as_complex(e.reshape(-1, 2)) if like.is_complex() else e
+        columns.append(real(f(e.reshape(like.shape))) - zero)
+    return torch.stack(columns, 1)
+
+
+def real(made):
+    """Real numbers of what a program returns, in double precision."""
+    made = (made,) if isinstance(made, torch.Tensor) else made
+    parts = [torch.view_as_real(t) if t.is_complex() else t for t in made]
+    return torch.cat([p.flatten() for p in parts]).double()
+
+
+def written(shape, psi=None, std=None):
+    """The covariance of the noise in real coordinates, from its definition."""
+    C, rest = shape[0], math.prod(shape[1:])
+    psi = (
+        torch.eye(C, dtype=torch.complex128)
+        if psi is None
+        else psi.to(torch.complex128)
+    )
+    std = torch.ones(()) if std is None else torch.as_tensor(std)
+    s = std.double().expand(shape).flatten()
+    whole = torch.kron(psi.contiguous(), torch.eye(rest, dtype=torch.complex128))
+    whole = s[:, None] * whole * s
+    # E[n n^H] = 2 psi, and no part of n n^T: [[Re, -Im], [Im, Re]], pairs side by side.
+    blocks = torch.stack(
+        [
+            torch.stack([whole.real, -whole.imag], -1),
+            torch.stack([whole.imag, whole.real], -1),
+        ],
+        1,
+    )
+    return blocks.reshape(2 * len(whole), 2 * len(whole))
+
+
+def off(a, b):
+    a, b = a.double().flatten().cpu(), b.double().flatten().cpu()
+    return float((a - b).norm() / b.norm())
+
+
+# --- noise ----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("kind", [torch.complex64, torch.float32])
+@pytest.mark.parametrize("axis", [0, 1, 2])
+def test_draws_have_the_covariance_asked_for(device, kind, axis):
+    """Over many places: of every pair of coils, and of the two parts of a number."""
+    psi = positive(4, real=not kind.is_complex)
+    shape = [120, 125]
+    shape.insert(axis, 4)
+    noise = Noisy(torch.zeros(shape, dtype=kind, device=device), 0.3, psi, axis)
+    e = noise.draw(3, 0, 0).cpu().movedim(axis, 0).reshape(4, -1)
+    parts = torch.cat([e.real, e.imag]) if kind.is_complex else e
+    parts = parts.double()
+    found = parts @ parts.mT / parts.shape[1]
+    want = 0.09 * psi
+    if kind.is_complex:
+        top = torch.cat([want.real, -want.imag], 1)
+        want = torch.cat([top, torch.cat([want.imag, want.real], 1)])
+    # An entry's variance is (c_ii c_jj + c_ij^2) / n.
+    d = want.diagonal()
+    allowed = 5 * ((d[:, None] * d + want**2) / parts.shape[1]).sqrt()
+    assert bool(((found - want).abs() < allowed).all())
+    assert float(parts.mean(1).abs().max()) < 5 * float(
+        (d / parts.shape[1]).max().sqrt()
+    )
+
+
+def test_draws_are_normal(device, request):
+    """The fourth moment and the tails, and no two draws alike."""
+    many = 1 << (16 if "card on host" in request.node.name else 21)
+    noise = Noisy(torch.zeros(many, device=device))
+    a, b, c = (noise.draw(s, k, n) for s, k, n in ((0, 0, 0), (0, 0, 1), (0, 1, 0)))
+    n = a.numel()
+    assert abs(float((a.double() ** 4).mean()) - 3) < 5 * math.sqrt(96 / n)
+    for x, share in ((1, 0.317311), (3, 0.0026998), (4.5, 6.795e-6)):
+        count = float((a.abs() > x).sum())
+        assert abs(count - share * n) < 5 * math.sqrt(share * n)
+    for u, v in ((a, b), (a, c), (b, c), (a[1:], a[:-1])):
+        assert abs(float((u.double() * v.double()).mean())) < 5 / math.sqrt(n)
+
+
+def test_a_draw_depends_on_nothing_else(device):
+    noise = Noisy(
+        torch.zeros(5, 3, 7, dtype=torch.complex64, device=device), 1, positive(3), 1
+    )
+    threads = torch.get_num_threads()
+    first = noise.draw(1, 2, 3)
+    torch.set_num_threads(1)
+    try:
+        assert torch.equal(first, noise.draw(1, 2, 3))
+    finally:
+        torch.set_num_threads(threads)
+    for other in ((2, 2, 3), (1, 1, 3), (1, 2, 4)):
+        assert not torch.equal(first, noise.draw(*other))
+
+
+@pytest.mark.parametrize("axis", [0, 1, 2])
+@pytest.mark.parametrize("scaled", [None, "all", "coils", "places"])
+def test_the_factor_and_its_transpose(device, axis, scaled):
+    """L written out is a factor of the covariance, and ``_back`` its transpose."""
+    shape = (3, 4, 5)
+    C = shape[axis]
+    g = torch.Generator().manual_seed(2)
+    by = {
+        None: (),
+        "all": shape,
+        "coils": tuple(C if i == axis else 1 for i in range(3)),
+        "places": tuple(1 if i == axis else n for i, n in enumerate(shape)),
+    }[scaled]
+    std = 0.2 + torch.rand(by, generator=g)
+    noise = Noisy(
+        torch.zeros(shape, dtype=torch.complex64, device=device), std, positive(C), axis
+    )
+    back = matrix(
+        lambda v: noise._back(v.to(device)).cpu(),
+        torch.zeros(shape, dtype=torch.complex64),
+    )
+    order = [axis, *(i for i in range(3) if i != axis)]
+    want = written(
+        [shape[i] for i in order], positive(C), std.expand(shape).permute(order)
+    )
+    where = torch.arange(120).reshape(*shape, 2).permute(*order, 3).flatten()
+    assert off((back.mT @ back)[where][:, where], want) < 1e-6
+    # The same L as the draws have: e = L z, so <g, e> = <L^T g, z> for z with L one.
+    plain = Noisy(
+        torch.zeros(shape, dtype=torch.complex64, device=device),
+        1.0,
+        torch.eye(C),
+        axis,
+    )
+    e, z = noise.draw(0, 0, 0), plain.draw(0, 0, 0)
+    v = torch.randn(shape, dtype=torch.complex64, generator=g).to(device)
+    a, b = real(v) @ real(e), real(noise._back(v)) @ real(z)
+    assert abs(a - b) < 1e-5 * real(v).norm() * real(e).norm()
+
+
+# --- sums -----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("joint", [True, False])
+def test_sums_of_draws_however_they_are_split(device, joint):
+    g = torch.Generator().manual_seed(5)
+    draws = [
+        (
+            100 + torch.randn(2, 11, 13, dtype=torch.complex64, generator=g).to(device),
+            torch.randn(11, 13, generator=g).to(device) * 1e-3,
+        )
+        for _ in range(9)
+    ]
+    outputs = uncertainty._Outputs(draws[0], 2, joint)
+
+    def summed(some, centred):
+        sums = uncertainty._Moments(outputs, device, centred)
+        for d in some:
+            sums.add(d)
+        return sums
+
+    v = torch.stack(
+        [torch.stack([outputs.view(d, i) for i in range(5)]) for d in draws]
+    )
+    v = v.double()
+    for centred in (True, False):
+        u = v - v.mean(0) if centred else v
+        want = torch.stack([(u[:, i] * u[:, j]).sum(0) for i, j in outputs.pairs])
+        freedom = 9 - centred
+        for cuts in ((9,), (4, 5), (1, 0, 8), (0, 3, 3, 3)):
+            at, whole = 0, summed((), centred)
+            for n in cuts:
+                whole.merge(summed(draws[at : at + n], centred))
+                at += n
+            assert whole.count == 9
+            # Numbers of 100 with a spread of 1, in single precision.
+            assert off(whole.maps(), want / freedom) < 1e-4
+            if centred:
+                assert off(whole.mean, v.mean(0)) < 1e-6
+
+
+def test_more_outputs_than_one_call_takes(device):
+    g = torch.Generator().manual_seed(6)
+    draws = [(torch.randn(40, 9, generator=g).to(device),) for _ in range(4)]
+    sums = uncertainty._Moments(uncertainty._Outputs(draws[0], 1, False), device, True)
+    for d in draws:
+        sums.add(d)
+    want = torch.stack([d[0] for d in draws]).double().var(0)
+    assert off(sums.maps(), want) < 1e-5
+
+
+# --- linear programs, exactly ---------------------------------------------------------
+
+
+def test_images_from_correlated_coils(device):
+    """Variances and covariances of A^H y, all pairs of its parts, with unlike coils and
+    a noise level that changes over k-space."""
+    A, y = scan()
+    std = 0.1 + torch.rand(7, 6)
+    psi = positive(3)
+    noise = Noisy(y, std, psi)
+
+    def program(y):
+        x = A.H(y)
+        return x, 0.5 * x.real - 2 * x.imag
+
+    J = matrix(program, y)
+    whole = J @ written(y.shape, psi, std) @ J.mT
+    x = whole[:84, :84].reshape(42, 2, 42, 2)
+    v = torch.arange(42)
+    error = 0.05
+    found = covariance(program, noise, joint=True, error=error, seed=4)
+    assert found.method == "probes" and found.draws == 200
+    names = (0, "re"), (0, "im")
+    for i, a in enumerate(names):
+        for j, b in enumerate(names):
+            want = x[v, i, v, j]
+            allowed = ((x[v, i, v, i] * x[v, j, v, j] + want**2) / 200).sqrt()
+            z = (found.between(a, b).flatten().double() - want) / allowed
+            assert float(z.abs().max()) < 5 and 0.6 < float(z.square().mean()) < 1.5
+    third = whole[84:, 84:].diagonal()
+    assert off(found.std(1), third.sqrt()) < 0.08
+    assert max(found.linearity) < 1e-4
+    # Each voxel's block is a covariance: no eigenvalue below zero.
+    M = torch.zeros(42, 3, 3)
+    for m, (i, j) in zip(found.maps, found.pairs, strict=True):
+        M[:, i, j] = M[:, j, i] = m.flatten()
+    assert float(torch.linalg.eigvalsh(M).min()) > -1e-5 * float(M.max())
+
+
+def test_probes_come_closer_as_one_over_the_root(device):
+    A, y = scan()
+    noise = Noisy(y, 0.3)
+    J = matrix(A.H, y)
+    want = (0.09 * (J @ J.mT)).diagonal().reshape(-1, 2)[:, 0].sqrt()
+    for count in (20, 160):
+        errors = [
+            off(
+                covariance(A.H, noise, probes=count, seed=s, check=False).std(
+                    (0, "re")
+                ),
+                want,
+            )
+            for s in range(4)
+        ]
+        expected = 1 / math.sqrt(2 * count)
+        assert 0.6 * expected < sum(errors) / 4 < 1.6 * expected
+
+
+def test_the_mean_of_a_region_needs_its_neighbours(device):
+    """One gradient for each number, with what voxels have in common, and against the
+    sum of their variances, which leaves that out."""
+    # The centre of k-space alone and smooth maps: neighbours have most of it in common.
+    maps = (
+        torch.linspace(0.5, 1.5, 42).reshape(7, 6)
+        * torch.tensor([1, 1j, -0.5])[:, None, None]
+    )
+    mask = torch.zeros(7, 6)
+    mask[2:5, 1:5] = 1
+    A = mr.Sense(maps, mask=mask)
+    y = A(torch.ones(7, 6, dtype=torch.complex64))
+    psi = positive(3)
+    noise = Noisy(y, 0.2, psi)
+    region = torch.zeros(7, 6)
+    region[1:4, 2:5] = 1 / 9
+
+    def program(y):
+        x = mr.cg(A.N, A.H(y), lam=0.5, iters=60, tol=1e-7)
+        return (region * x.real).sum(), (region * x.imag).sum(), (region * x).sum()
+
+    J = matrix(program, y)
+    want = J @ written(y.shape, psi, 0.2) @ J.mT
+    found = covariance(program, noise, joint=True)
+    assert found.method == "gradients" and found.draws == 0 and found.error == 0
+    whole = torch.zeros(4, 4, dtype=torch.float64)
+    for m, (i, j) in zip(found.maps, found.pairs, strict=True):
+        whole[i, j] = whole[j, i] = float(m)
+    assert off(whole, want) < 1e-4
+    K = matrix(lambda y: mr.cg(A.N, A.H(y), lam=0.5, iters=60, tol=1e-7), y)
+    each = (K @ written(y.shape, psi, 0.2) @ K.mT).diagonal().reshape(-1, 2)[:, 0]
+    alone = float((region.flatten() ** 2 * each).sum())
+    assert abs(alone / float(want[0, 0]) - 1) > 0.5
+
+
+def test_cg_against_its_closed_form(device):
+    """K^-1 A^H C A K^-1 with K = A^H A + lam."""
+    A, y = scan()
+    B = matrix(A.H, y)
+    N = matrix(A.N, torch.zeros(7, 6, dtype=torch.complex64))
+    K = N + 0.5 * torch.eye(84, dtype=torch.float64)
+    J = torch.linalg.solve(K, B)
+    want = 0.04 * (J @ J.mT)
+    found = covariance(
+        lambda y: mr.cg(A.N, A.H(y), lam=0.5, iters=60, tol=1e-7).flatten(),
+        Noisy(y, 0.2),
+        space=1,
+        probes=400,
+    )
+    z = found.maps.flatten().double() / want.diagonal().reshape(-1, 2).mT.flatten() - 1
+    assert float(z.abs().max()) < 5 * math.sqrt(2 / 400)
+
+
+# --- one source or two ----------------------------------------------------------------
+
+
+def test_what_shares_its_noise_is_counted_together(device):
+    """a = 2 s and b = 3 s: 3 a less 2 b has no noise.  With two sources
+    of the same size it has, and the variances of a and b alone cannot tell them apart.
+    """
+    s = Noisy(torch.ones(4, 5), 0.1)
+
+    def shared(s):
+        a, b = 2 * s, 3 * s
+        return a, b, 3 * a - 2 * b
+
+    for method in ("probes", "gradients"):
+        one = covariance(shared, s, joint=True, method=method, probes=50)
+        assert off(one.between(0, 1), 1.5 * one.variance(0)) < 1e-5
+        assert float(one.std(2).max()) < 1e-6
+        assert torch.allclose(one.correlation(0, 1), torch.ones(4, 5), atol=1e-5)
+
+    def apart(s, t):
+        a, b = 2 * s, 3 * t
+        return a, b, 3 * a - 2 * b
+
+    two = covariance(apart, s, Noisy(torch.ones(4, 5), 0.1), joint=True)
+    assert two.method == "gradients"
+    assert torch.allclose(two.variance(0), one.variance(0).mean(), rtol=0.5)
+    assert torch.allclose(two.between(0, 1), torch.zeros(4, 5), atol=1e-9)
+    assert torch.allclose(two.variance(2), torch.full((4, 5), 0.72), rtol=1e-5)
+
+
+def test_maps_from_the_same_data(device):
+    """The image divided by a map made of the same samples, joint and conditional."""
+    g = torch.Generator().manual_seed(8)
+    y = torch.randn(4, 6, 5, dtype=torch.complex64, generator=g) + 6
+    noise = Noisy(y, 0.05)
+
+    def together(y):
+        whole = y.abs().square().sum(0).sqrt()
+        return ((y / whole).conj() * y).sum(0).real
+
+    kept = (y / y.abs().square().sum(0).sqrt()).conj()
+
+    def fixed(y):
+        return (kept * y).sum(0).real
+
+    # The root of the sum of squares has the noise of one coil, fixed weights as well.
+    for program in (together, fixed):
+        found = covariance(program, noise)
+        assert found.method == "gradients"
+        assert torch.allclose(found.std(0), torch.full((6, 5), 0.05), rtol=1e-4)
+    # With an own source for the maps the two noises no longer cancel in part.
+    two = covariance(
+        lambda c, y: ((c / c.abs().square().sum(0).sqrt()).conj() * y).sum(0).real,
+        noise,
+        noise,
+    )
+    assert torch.allclose(two.std(0), torch.full((6, 5), 0.05), rtol=1e-4)
+
+
+# --- solvers and fits -----------------------------------------------------------------
+
+TIMES = torch.arange(1, 7) * 0.02
+
+
+def decays(seed=3, n=(6, 5)):
+    g = torch.Generator().manual_seed(seed)
+    rate = 1 + 2 * torch.rand(n, generator=g)
+    size = (1 + torch.rand(n, generator=g)) * torch.exp(2j * torch.rand(n, generator=g))
+    return size * torch.exp(-TIMES[:, None, None] * 10 * rate), rate, size
+
+
+MODEL = mr.SignalModel(lambda p: torch.exp(-TIMES.to(p.device) * 10 * p[..., :1]))
+
+
+def fitted(images, start):
+    x, a = mr.varpro(MODEL, images, start[..., None], iters=40)
+    return x[..., 0], a
+
+
+def test_a_fit_voxel_by_voxel(device):
+    """The information matrix of the fit of a noiseless signal, inverted: there the
+    least squares fit has the covariance of the Cramer-Rao bound."""
+    images, rate, size = decays()
+    found = covariance(lambda y: fitted(y, rate), Noisy(images, 0.01), joint=True)
+    assert found.method == "gradients"
+    t = TIMES.double()[:, None, None] * 10
+    s = torch.exp(-t * rate)
+    columns = torch.stack([-t * s * size, s + 0j, 1j * s], -1)  # rate, Re a, Im a
+    info = torch.einsum("t...i,t...j->...ij", columns.conj(), columns).real
+    want = 1e-4 * torch.linalg.inv(info)
+    for m, (i, j) in zip(found.maps, found.pairs, strict=True):
+        size_of = (want[..., i, i] * want[..., j, j]).sqrt()
+        assert float(((m - want[..., i, j]) / size_of).abs().max()) < 2e-3
+    assert max(found.linearity) < 0.1
+    again = covariance(
+        lambda y: fitted(y, rate),
+        Noisy(images, 0.01),
+        joint=True,
+        method="probes",
+        probes=300,
+    )
+    assert off(again.std(0), found.std(0)) < 0.08
+
+
+def series_program(A, rate, solve):
+    def program(y):
+        images = torch.stack([solve(A, v) for v in y])
+        rates, size = fitted(images, rate)
+        return rates, size.abs()
+
+    return program
+
+
+def fista(A, y):
+    # Made anew, so that its random shifts are the same in every run.
+    W = mr.priors.Wavelet((-2, -1), 2e-3)
+    return mr.fista(A.N, A.H(y), W, iters=200)
+
+
+def admm(A, y):
+    TV = mr.priors.TotalVariation((-2, -1), 2e-3)
+    return mr.admm(A.N, A.H(y), TV, iters=200)
+
+
+def cg(A, y):
+    return mr.cg(A.N, A.H(y), lam=1e-2, iters=80, tol=1e-7)
+
+
+@pytest.mark.parametrize("solve", [cg, admm, fista])
+def test_reconstruction_and_fit(device, solve):
+    """The derivative against finite differences, and its covariance against repeats."""
+    images, rate, _ = decays(n=(8, 8))
+    g = torch.Generator().manual_seed(1)
+    maps = torch.randn(4, 8, 8, dtype=torch.complex64, generator=g)
+    A = mr.Sense(maps, mask=(torch.rand(8, 8, generator=g) < 0.8).float())
+    y = torch.stack([A(v) for v in images])
+    psi = positive(4)
+    noise = Noisy(y, 0.003, psi, axis=1)
+    program = series_program(A, rate, solve)
+    found = covariance(program, noise, joint=True, probes=200)
+    assert found.method == "probes" and max(found.linearity) < 0.1
+    runs = replicas(program, noise, joint=True, count=200)
+    # Two estimates of the same, each with its own draws.
+    for name in (0, 1):
+        ratio = (found.std(name) / runs.std(name)).log()
+        assert abs(float(ratio.mean())) < 0.05
+        assert float(ratio.std()) < 0.1
+    apart = found.correlation(0, 1) - runs.correlation(0, 1)
+    assert float(apart.abs().mean()) < 0.1
+
+
+def test_gauss_newton_on_the_samples(device):
+    """Maps straight from k-space, with data that the model explains."""
+    images, rate, size = decays()
+    g = torch.Generator().manual_seed(1)
+    maps = torch.randn(4, 6, 5, dtype=torch.complex64, generator=g)
+    whole = mr.Sense(maps, mask=torch.ones(6, 5))
+    y = torch.stack([whole(v) for v in images])
+    t = TIMES
+    F = mr.SignalModel(lambda p: p[..., :1] * torch.exp(-t * 10 * p[..., 1:].real))
+    start = torch.stack([size, rate + 0j], -1).to(torch.complex64)
+
+    def program(y):
+        x = torch.stack([mr.cg(whole.N, whole.H(v), iters=60, tol=1e-7) for v in y])
+        p = mr.gauss_newton(F, x, start, iters=20, cg_iters=30)
+        return p[..., 1].real
+
+    found = covariance(program, Noisy(y, 0.003), probes=150)
+    runs = replicas(program, Noisy(y, 0.003), count=150)
+    assert max(found.linearity) < 0.1
+    assert abs(float((found.std(0) / runs.std(0)).log().mean())) < 0.06
+
+
+def smooth_scan(n=(16, 16)):
+    y, x = torch.meshgrid(*(torch.linspace(-1, 1, m) for m in n), indexing="ij")
+    corners = [(a, b) for a in (-1, 1) for b in (-1, 1)]
+    maps = [torch.exp(-((y - a) ** 2) - (x - b) ** 2 + 1j * a * x) for a, b in corners]
+    mask = (torch.rand(n, generator=torch.Generator().manual_seed(0)) < 0.7).float()
+    A = mr.Sense(torch.stack(maps).to(torch.complex64), mask=mask)
+    # Nowhere zero: where a prior has made an image flat there is no derivative.
+    return A, A((1 + 0.5 * x) * torch.exp(1j * y) + 0j)
+
+
+L1 = mr.priors.L1(2e-3)
+TV = mr.priors.TotalVariation((-2, -1), 2e-3)
+
+
+@pytest.mark.parametrize(
+    "solve, most",
+    [
+        (lambda A, y: mr.cg(A.N, A.H(y), lam=0.01, iters=60), 0.01),
+        # Not converged: the derivative is that of the solution, not of five steps.
+        (lambda A, y: mr.cg(A.N, A.H(y), lam=0.001, iters=2), 1.0),
+        (lambda A, y: mr.fista(A.N, A.H(y), L1, iters=200), 0.01),
+        (lambda A, y: mr.admm(A.N, A.H(y), TV, iters=300), 0.1),
+        (lambda A, y: mr.admm(A.N, A.H(y), [TV, L1], iters=300), 0.1),
+    ],
+    ids=["cg", "cg cut short", "fista", "admm", "admm, two priors"],
+)
+def test_linearity_of_each_solver(solve, most):
+    A, y = smooth_scan()
+    a, b = covariance(lambda y: solve(A, y), Noisy(y, 1e-4), probes=10).linearity
+    if most == 1:
+        assert min(a, b) > 0.05
+    else:
+        assert max(a, b) < most
+
+
+@pytest.mark.parametrize("block", ["unrolled", "fixed point", "primal dual"])
+def test_steps_have_no_maps_but_numbers(block):
+    """Their gradient is written, their derivative forward is not: numbers and repeats
+    work, maps say so."""
+    A, y = smooth_scan()
+
+    def program(y):
+        if block == "unrolled":
+            return mr.Unrolled([mr.ISTBlock(L1) for _ in range(5)])(A.N, A.H(y))
+        if block == "fixed point":
+            return mr.FixedPoint(mr.ISTBlock(L1))(A.N, A.H(y))
+        return mr.pridu(A.N, A.H(y), TV, iters=100)
+
+    with pytest.raises(NotImplementedError, match="replicas"):
+        covariance(program, Noisy(y, 1e-3))
+
+    def region(y):
+        return program(y)[4:9, 5:8].real.mean()
+
+    found = covariance(region, Noisy(y, 1e-3))
+    runs = replicas(region, Noisy(y, 1e-3), count=300)
+    assert found.method == "gradients" and found.linearity[0] < 0.05
+    assert abs(float(found.std(0) / runs.std(0)) - 1) < 4 / math.sqrt(600)
+
+
+# --- the derivative that is used again ------------------------------------------------
+
+
+def test_one_run_serves_every_probe(device):
+    A, y = scan()
+    runs = []
+
+    def program(y):
+        runs.append(1)
+        return mr.cg(A.N, A.H(y), lam=0.1)
+
+    covariance(program, Noisy(y, 0.1), probes=20, check=False)
+    assert len(runs) == 1
+    covariance(program, Noisy(y, 0.1), probes=20)
+    assert len(runs) == 4
+
+
+@pytest.mark.parametrize("run", [covariance, replicas])
+def test_one_image_in_memory_at_a_time(device, monkeypatch, run):
+    A, y = scan()
+    seen, add = [], uncertainty._Moments.add
+
+    def watched(self, made):
+        assert not any(r() is not None for r in seen)
+        seen.extend(weakref.ref(t) for t in made)
+        add(self, made)
+
+    monkeypatch.setattr(uncertainty._Moments, "add", watched)
+    how = {"probes": 6} if run is covariance else {"count": 6}
+    run(A.H, Noisy(y, 0.1), **how)
+    assert len(seen) == 6
+
+
+# --- what it refuses ------------------------------------------------------------------
+
+
+def test_a_source_without_a_derivative_is_named(device):
+    y = Noisy(torch.ones(3, 4))
+    with pytest.raises(ValueError, match="source 1"):
+        covariance(lambda a, b: a + b.detach(), y, y)
+    with pytest.raises(ValueError, match="no output"):
+        covariance(lambda a: a.detach(), y)
+
+
+def test_a_branch_that_was_cut_shows_in_linearity(device):
+    y = Noisy(torch.ones(3, 4), 0.1)
+    assert max(covariance(lambda a: a + a.detach(), y).linearity) > 0.5
+    assert max(covariance(lambda a: a + a, y).linearity) < 1e-5
+
+
+def test_gradients_only_where_voxels_are_apart(device):
+    y = Noisy(torch.randn(6, 5), 0.1)
+    assert covariance(lambda a: a * a, y).method == "gradients"
+    assert covariance(lambda a: a + a.roll(1, 0), y).method == "probes"
+    with pytest.raises(ValueError, match="their"):
+        covariance(lambda a: a + a.roll(1, 0), y, method="gradients")
+
+
+def test_no_covariance_is_guessed(device):
+    y = Noisy(torch.ones(3, 4))
+    found = covariance(lambda a: (a, 2 * a), y)
+    with pytest.raises(KeyError, match="joint"):
+        found.between(0, 1)
+    with pytest.raises(KeyError, match="no output"):
+        found.std(2)
+    data = torch.ones(2, 3, dtype=torch.complex64)
+    for coils in (
+        torch.tensor([[1, 2.0], [0, 1]]),
+        torch.tensor([[1, 2.0], [2, 1]]),
+        torch.eye(3),
+    ):
+        with pytest.raises(ValueError, match="coils"):
+            Noisy(data, coils=coils)
+    with pytest.raises(ValueError, match="broadcast"):
+        Noisy(data, std=torch.ones(4))
+    with pytest.raises(TypeError, match="float64"):
+        Noisy(torch.ones(3, dtype=torch.float64))
+    assert MERGE == 2

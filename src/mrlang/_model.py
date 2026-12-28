@@ -18,7 +18,7 @@ from collections.abc import Callable
 
 import torch
 
-from . import _formula, _native, _stream
+from . import _fits, _formula, _native, _stream
 from ._algebra import Identity
 from ._autograd import Once, recorded, tracked
 from ._joint import FrameByFrame
@@ -76,6 +76,12 @@ class SignalModel(NonlinearOperator):
         found = _formula.read(self.model, x)
         self._readable = found is not None
         return found
+
+    _ahead = 0  # the unknowns are the last axis
+
+    def _read_for(self, x: torch.Tensor) -> SignalModel:
+        f = self._formula(x)
+        return self if f is None else _Equation(self, f)
 
     def _evaluate(self, x: torch.Tensor) -> torch.Tensor:
         f = self._formula(x)
@@ -158,6 +164,21 @@ class SignalModel(NonlinearOperator):
     def __repr__(self) -> str:
         name = getattr(self.model, "__name__", type(self.model).__name__)
         return f"SignalModel({name})"
+
+
+class _Equation(SignalModel):
+    """A signal model read once, for one fit: then it is known to work voxel by voxel,
+    and what it closes over is known for each."""
+
+    def __init__(self, model: SignalModel, formula: _formula.Formula) -> None:
+        super().__init__(model.model)
+        self._read = formula
+
+    def _formula(self, _x: torch.Tensor) -> _formula.Formula:
+        return self._read
+
+    def _voxels(self, axis: int, at: int, _count: int) -> _Equation:
+        return _Equation(self, self._read.narrowed(axis, at))
 
 
 def _series(F: NonlinearOperator, y: torch.Tensor, x0: torch.Tensor):
@@ -493,6 +514,13 @@ class _Problem:
         if self.framed is None:
             _ = self.b  # now, where a derivative by the data is recorded
 
+    def part(self, inner: NonlinearOperator, E, b: torch.Tensor) -> _Problem:
+        """The problem of some places: their model, their encoding and their images
+        ``E^H y`` (``_fits.py``)."""
+        few = copy.copy(self)
+        few.inner, few.E, few._b = inner, E, b
+        return few
+
     @property
     def b(self) -> torch.Tensor:
         """The data, or the images ``E^H y`` of them."""
@@ -539,12 +567,21 @@ def _gauss_newton(F, y, x0, lam, iters, cg_iters, damping, callback, precond, se
     b, energy = problem.b, float(_dot(y.detach(), y.detach()))
     if _native_solver(problem, y, x0):
         inner = {"iters": cg_iters, "tol": 0.0}
-        with _room(b, x0, 8 + (precond is not None)):
+
+        def run(problem, x0, centre, share=1.0, _prior=None):
             return _native.gauss_newton(
-                *(problem, x0, x0 if lam else None, energy, [lam] * iters),
+                *(problem, x0, centre, energy * share, [lam] * iters),
                 *(damping, inner, precond, callback),
                 search=search,
             )
+
+        centre = x0 if lam else None
+        if precond is None and callback is None:
+            parts = _fits.plan(problem, x0, iters * (1 + cg_iters))
+            if parts is not None:
+                return parts.solve(run, x0, centre)
+        with _room(b, x0, 8 + (precond is not None)):
+            return run(problem, x0, centre)
 
     def at(x):
         """Cost, right-hand side and derivative.  The misfit needs no other
@@ -787,21 +824,37 @@ class IRGNMBlock(torch.nn.Module):
         x, xref, problem, k = state.x.detach(), state.xref, state.problem, state.k
         settings = {"iters": self.cg_iters, "tol": self.cg_tol}
         settings["check"] = 1  # as BART: where it stops is part of the answer
-        shrinks, vectors = None, 7 + (self.precond is not None)
+        vectors, turns = 7 + (self.precond is not None), [self.cg_iters] * steps
         if self.prior is not None:
             turns = [self._turns(i) for i in range(k, k + steps)]
-            ridge = self._ridge(x)
-            shrinks = _native.Shrinks(self.prior, turns, ridge, self.step, PRODUCTS)
         images = x if problem.framed is not None else problem.b
-        with torch.no_grad(), _room(images, x, vectors):
-            y = problem.given.detach()
-            energy = float(_dot(y, y)) if self.search else 0.0
-            x = _native.gauss_newton(
-                *(problem, x, None if shrinks else xref, energy),
+        y, energy = problem.given.detach(), 0.0
+        if self.search:
+            energy = float(_dot(y, y))
+
+        def run(problem, x, centre, share=1.0, prior=None):
+            shrinks = None
+            if prior is not None:  # it pulls to zero
+                ridge, centre = self._ridge(x), None
+                shrinks = _native.Shrinks(prior, turns, ridge, self.step, PRODUCTS)
+            return _native.gauss_newton(
+                *(problem, x, centre, energy * share),
                 [float(self.weight(i)) for i in range(k, k + steps)],
                 *(0.0, settings, self.precond, None),
                 *((max(self.relax[0] - k, 0), self.relax[1]), shrinks, self.search),
             )
+
+        with torch.no_grad():
+            parts = None
+            space = slice(-3, None) if problem.inner._ahead else slice(-4, -1)
+            alike = self.ridge is None or max(self.ridge.shape[space], default=1) == 1
+            if self.precond is None and alike:  # in all voxels
+                parts = _fits.plan(problem, x, steps + sum(turns), self.prior)
+            if parts is not None:
+                x = parts.solve(run, x, xref)
+            else:
+                with _room(images, x, vectors):
+                    x = run(problem, x, xref, prior=self.prior)
         return dataclasses.replace(state, x=x, k=k + steps)
 
     def _turns(self, k: int) -> int:

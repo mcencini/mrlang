@@ -22,7 +22,7 @@ from typing import NamedTuple
 
 import torch
 
-from . import _apply, _call, _lattice, _priors, _runtime, _stream
+from . import _apply, _call, _items, _lattice, _priors, _runtime, _stream
 from ._algebra import Identity, Zero, _Block, _Scale
 from ._autograd import plain
 from ._field import Strained
@@ -391,6 +391,11 @@ class Program:
             op._as_steps(self, x, y)  # it knows its own
             return
         op = _lattice.stand_in(op, self.device, self.pool.dtype)
+        if self.pool.dtype == torch.complex64:
+            found = _items.apart(op, self.device)
+            if found is not None and found.block is not None:
+                self._add(found.block, x, y)  # a series, an image after the other
+                return
         apart = _apply._parts(op, self.device, self.pool.dtype) is not None
         split = None if apart else _stream.find_split(op)
         if split is not None and not _stream.choose(split, self.device).whole:

@@ -431,10 +431,16 @@ class Made(LinearOperator):
 
     def __init__(self, C: CoilKernels) -> None:
         self.ishape, self.oshape = C.ishape, C.oshape
+        # Frequencies that the grid of a thin volume does not have are nothing in a map
+        # (`_synthesis`), and a card's kernel takes its root from the first of a row.
+        kernels = C.kernels
+        for axis, n in enumerate(C.spatial, 1):
+            m, wide = kernels.shape[axis], max(n, round(C.oversampling * n))
+            if m > wide:
+                kernels = kernels.narrow(axis, m // 2 - wide // 2, wide)
+        kernels = kernels.contiguous()
         # With coefficients in front of the volume, which see the same maps.
-        self.kernels = C.kernels.view(
-            C.kernels.shape[0], *C._tail[:-3], *C.kernels.shape[1:]
-        )
+        self.kernels = kernels.view(kernels.shape[0], *C._tail[:-3], *kernels.shape[1:])
         # Views, so that axes of one length do not share an argument, which would be
         # a kernel of its own.
         given = self.kernels.dtype, self.kernels.device, C.oversampling
@@ -442,6 +448,8 @@ class Made(LinearOperator):
             _synthesis(m, n, *given).view(n, m)
             for m, n in zip(self.kernels.shape[-3:], C.spatial, strict=True)
         ]
+        # What a card has no way for (half_made.cu): one sample along an axis.
+        self.thin = min(self.kernels.shape[-3:]) < 2
 
     def _emit(self, e) -> str:
         core = maps = _tensor_type(4, torch.complex64)

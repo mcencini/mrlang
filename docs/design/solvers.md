@@ -40,8 +40,15 @@ first, gave gradients about right after 10 steps, their own size off after 40, a
 to 400 times off after 150, with either edges, for blocks as for wavelets, in FISTA as
 in ADMM. So the linear solve draws a new shift for every step too, from a generator of
 its own, and is a stochastic iteration as the solve itself is. FISTA's momentum then
-starts again whenever the image moves by less than in the step before, at the earliest
-after five steps (the speed restart of Su, Boyd and Candès, JMLR 17, 2016, section 5).
+starts again whenever the image moves by less in ten steps than in the ten before them
+(the speed restart of Su, Boyd and Candès, JMLR 17, 2016, section 5). They compare two
+single steps. With drawn shifts chance alone makes every second step shorter than the one
+before, so at first our momentum was given up every five steps or so, and gradients after
+80 to 150 steps had come only about half the way: 0.66 of their size off where 0.15 is
+possible. Without any restart the momentum adds up the noise of the shifts, 0.88 at the
+worst. Over 312 random solves of 40 to 150 steps, the distance to the written-out
+gradient, median / 90 % / largest: single steps 0.20 / 0.42 / 0.66, no restart
+0.15 / 0.35 / 0.88, windows of five 0.17 / 0.33 / 0.48, of ten 0.16 / 0.32 / 0.48.
 The error is that between two unrolled runs with other shifts, 0.1 to 0.5 of the
 gradient after 40 to 150 steps of an undersampled image. Who needs an exact derivative
 of the program takes `randshift=False` or an unrolled network.
@@ -1245,6 +1252,45 @@ The same on an A40, 256 x 256 (the images themselves are 250 MiB):
 
 The cost is summed in double precision over parts. Near the solution the single-precision
 sums of the Python loop could refuse good steps.
+
+### A few places at a time
+
+Where the encoding leaves the places along an axis apart (a pattern alike along the
+readout), so does the model, and every place is a fit of its own. `_fits.py` then runs the
+whole loop for a few places after others, on a processor as many as the rule for linear
+solves says (`arrange.h`), on a card as many as `fits` there says, and the images, what the
+encoding makes of them and the derivative are held for those places alone. Each image goes
+through the kernel of one image after the other: none takes a pattern for every image
+beside maps that they share (`cost::series_apart`). The places' linear solves have step
+lengths of their own, so after equally many iterations the misfit is not the same: up to 9 % lower or 5 % higher here. R2*, field and water from 8
+echoes with a pattern each, 8 coils, `irgnm`, 6 steps of 10 cg iterations, four cores:
+
+| | whole volume | a few places at a time |
+|---|---|---|
+| 48 x 96 x 96 | 6.1 s, 289 MiB, misfit 0.334 | 3.9 s, 80 MiB, 0.303 |
+| 96 x 128 x 128 | 38.6 s, 1998 MiB, 0.340 | 15.8 s, 575 MiB, 0.328 |
+| the same, wavelets in the plane, 40 | 197 s, 1858 MiB, 0.102 | 74 s, 623 MiB, 0.107 |
+
+That was with the images of a part in one kernel. One after the other the second took 12.4
+to 13.0 s, where the one kernel took 18.6 to 24.1 s that day.
+
+An A40, other patterns, 192 x 192 x 192, images one after the other. The rule takes 28
+places:
+
+| places at a time | time | peak | misfit |
+|---|---|---|---|
+| all | 13.2 s | 5940 MiB | 0.233 |
+| 48 | 3.32 s | 2447 MiB | 0.238 |
+| 24 | 3.58 s | 1519 MiB | 0.240 |
+| 16 | 3.88 s | 1211 MiB | 0.242 |
+| 8 | 4.99 s | 1080 MiB | 0.244 |
+
+A model says that it works voxel by voxel with `_voxels`: `MultiEcho`, `LookLocker` and the
+sequences do, but not with a smooth map or a transmit field a pulse. `mr.SignalModel` does
+where the function can be read as an equation ([signal equations](signal-equations.md)): what it
+closes over is then known for every voxel. A function that cannot be read keeps the volume whole. A prior of `irgnm` may look within the
+planes: its random shifts are the same for all parts. One that looks along the readout, a
+preconditioner, a callback and images that are held to be real keep the volume whole.
 
 ### What a system couples within a voxel
 

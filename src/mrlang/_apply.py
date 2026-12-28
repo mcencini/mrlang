@@ -11,15 +11,17 @@ import contextlib
 import ctypes
 import dataclasses
 import math
+import os
 
 import torch
 
-from . import _call, _choices, _lattice, _stream
+from . import _call, _choices, _items, _lattice, _stream
 from ._autograd import apply_live, live, outside_transforms
 from ._call import extension
 from ._linop import (
     Diagonal,
     LinearOperator,
+    Mix,
     Sampling,
     Spread,
     _Adjoint,
@@ -31,7 +33,7 @@ from ._linop import (
     same,
 )
 from ._linop import _Compose as _compose
-from ._runtime import cpu_level, jit_enabled, kernel
+from ._runtime import cpu_level, jit_enabled, kernel, odd_kernel
 
 
 class MissingKernel(RuntimeError):
@@ -86,7 +88,10 @@ class Plan:
 
 
 def _step(op: LinearOperator, device: torch.device, dtype: torch.dtype) -> Step | None:
-    text, weights = form(op, device=device, dtype=dtype)
+    text, weights = form(
+        op, device=device, dtype=dtype, defer_phases=device.type == "cuda"
+    )
+    others = {}  # the arguments of a way that does not take ``weights``
 
     def better(ways: dict) -> str:
         if getattr(op, "_in_lines", False) and "lines" in ways:
@@ -101,7 +106,10 @@ def _step(op: LinearOperator, device: torch.device, dtype: torch.dtype) -> Step 
                 launch = _launch(plan, device, dtype, held)
                 return lambda held=held: launch.run(x, None, False, False)
 
-            found = {name: applied(fn) for name, fn in ways.items()}
+            found = {
+                name: applied(fn, weights=others.get(name, weights))
+                for name, fn in ways.items()
+            }
             calls = _choices.calls(op) if device.type == "cpu" else []
             if "plain" in ways and sum(n for n, _ in calls) > 1:
                 # As it would run: in slabs of the coils, one after the other.
@@ -132,6 +140,15 @@ def _step(op: LinearOperator, device: torch.device, dtype: torch.dtype) -> Step 
         better=better,
         inside=lambda: _choices.inside(op),
     )
+    if fn is not None and device.type == "cuda" and not double:
+        odd = odd_kernel(op, device)
+        if odd is not None:
+            others["callbacks"] = odd[1]
+            ways = {"plain": fn, "callbacks": odd[0]}
+            way = os.environ.get("MRLANG_LINES", "")
+            way = {"0": "plain"}.get(way, way)
+            way = way if way in ways else better(ways)
+            return Step(op, ways[way], others.get(way, weights))
     return Step(op, fn, weights) if fn is not None else None
 
 
@@ -201,7 +218,7 @@ def _between(order: list, cuts) -> list[list]:
 
 
 def _there(op: LinearOperator, device: torch.device, dtype: torch.dtype) -> bool:
-    text, _ = form(op, device=device, dtype=dtype)
+    text, _ = form(op, device=device, dtype=dtype, defer_phases=True)
     double = dtype == torch.complex128
     return kernel(text, op._even(), device.type, double=double) is not None
 
@@ -390,15 +407,18 @@ def _plan(
 
 def _fewer_axes(op: LinearOperator) -> LinearOperator | None:
     """A diagonal over more axes than there are kernels for (coils, phases,
-    contrasts and a volume), with those in front of the volume as one; maps that
-    serve several images each without a kernel; None for anything else.  Nothing is
-    moved.
+    contrasts and a volume), with those in front of the volume as one; a matrix of its
+    own along the last axes (``_flat``); maps that serve several images each without a
+    kernel; None for anything else.  Nothing is moved.
     """
     adjoint = isinstance(op, _Adjoint)
     f = op.op if adjoint else op
     rank = len(f.ishape)
     if getattr(f, "_each", False) and hasattr(f, "alone"):
         return f.alone().H if adjoint else f.alone()
+    if type(f) is Mix and not f.packed:
+        flat = _flat(f)
+        return None if flat is None else flat.H if adjoint else flat
     if type(f) not in (Diagonal, Sampling) or f.pairs or rank < 6:
         return None
     w = as_given(f)
@@ -414,6 +434,27 @@ def _fewer_axes(op: LinearOperator) -> LinearOperator | None:
     D = type(f)(w, lay.oshape)
     # As it stands: the rules would take the weights through the rearrangement.
     return _simplest([lay.H, D.H if adjoint else D, lay], simple=True)
+
+
+def _flat(f: Mix) -> LinearOperator | None:
+    """A matrix for every place along the last axes, with these as one axis, those
+    between them and the matrix as another and those in front of it as a third: the
+    places are the same in memory."""
+    from ._shape import Reshape
+
+    w = as_given(f)
+    own = w.dim() - 2
+    if own < 1 or live(f):
+        return None
+    shape, axis = f.ishape, f.axis
+    ahead, behind = shape[:axis], shape[axis + 1 :]
+    cut = len(behind) - own
+    places = math.prod(behind[:cut]), math.prod(behind[cut:])
+    lay = Reshape((math.prod(ahead), shape[axis], *places), shape)
+    M = Mix(w.flatten(2), lay.oshape, axis=1)
+    if M.ishape == f.ishape and w.dim() == 3:
+        return None  # as it was
+    return _simplest([Reshape(f.oshape, M.oshape), M, lay], simple=True)
 
 
 def _terms(op: LinearOperator) -> list:
@@ -507,7 +548,7 @@ def describe(op: LinearOperator, device: torch.device) -> str:
         else:
             label = (
                 ""
-                if s.op._even()
+                if s.op._even() or getattr(s.fn, "inside", False)
                 else "odd FFT size: centered with phase weights, still fused"
             )
         if _terms(s.op) and same(s.op, op):
@@ -584,6 +625,8 @@ def _run(
             "arrays of 2^32 elements or more are not supported on a card"
         )
     op = _lattice.stand_in(op, x.device, dtype)
+    if dtype == torch.complex64 and (few := _items.apart(op, x.device)) is not None:
+        return _one_by_one(few, x, out, add, op.oshape)
     if _parts(op, x.device, dtype) is None:  # else each in slabs of its own
         onto, into = (out, None) if add else (None, out)
         streamed = _stream.run(op, x, _run, into, onto)
@@ -632,6 +675,21 @@ def _run(
     # Kernels run on PyTorch's own stream, on the current card.
     with torch.cuda.device(x.device) if kind == "cuda" else contextlib.nullcontext():
         return launch.run(x, out, spend, add and out is not None)
+
+
+def _one_by_one(found, x: torch.Tensor, out: torch.Tensor | None, add: bool, shape):
+    """``_run`` for a series whose images go one after the other (``_items.apart``)."""
+    x = x.to(torch.complex64).contiguous()
+    if out is None or (out.dtype, out.device) != (x.dtype, x.device):
+        out, add = torch.empty(shape, dtype=x.dtype, device=x.device), False
+    images = out.view(shape)
+    for one, source, target in zip(
+        found.ones, x.unbind(found.axis), images, strict=True
+    ):
+        y = _run(one, source.contiguous(), target, add=add)
+        if y.data_ptr() != target.data_ptr():
+            target.add_(y) if add else target.copy_(y)
+    return out
 
 
 def _repeated(launch, split, device, x, out, spend, add) -> torch.Tensor | None:
