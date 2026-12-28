@@ -481,12 +481,18 @@ def kept(normal, key: tuple, make: Callable[[], float]) -> float:
     if any(f.get("_refilled", False) for f in held):
         return make()  # its weights are those of another part by then
     # PyTorch counts what was written into a tensor: these are weights as they were.
-    weights = [v for f in held for v in f.values() if isinstance(v, torch.Tensor)]
-    key = *key, tuple(0 if v.is_inference() else v._version for v in weights)
+    # A product may add some that it made of them: only those from before count.
+    now = {
+        (i, name): 0 if v.is_inference() else v._version
+        for i, f in enumerate(held)
+        for name, v in f.items()
+        if isinstance(v, torch.Tensor)
+    }
     found = normal._kept.setdefault("eigenvalues", {})
-    if key not in found:
-        found[key] = make()
-    return found[key]
+    value, then = found.get(key, (None, {}))
+    if value is None or not then.items() <= now.items():
+        value, _ = found[key] = make(), now
+    return value
 
 
 def max_eig(
