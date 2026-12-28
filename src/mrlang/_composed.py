@@ -433,6 +433,14 @@ def chosen(op: LinearOperator, device: torch.device, dtype) -> Composed | None:
     return op._kept[key]
 
 
+def alone(f: LinearOperator, device: torch.device, dtype) -> Composed | None:
+    """A factor that has no kernel of its own, as a pass: a matrix across any images."""
+    if dtype != torch.complex64 or os.environ.get("MRLANG_COMPOSED") == "0":
+        return None
+    found = composed(f, device)
+    return found if isinstance(found, Composed) else None
+
+
 def composed(op: LinearOperator, device: torch.device) -> Composed | str:
     """``op`` as passes on ``device``, or why there are none."""
     lib = _library(device)

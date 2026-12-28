@@ -369,8 +369,10 @@ def _plan(
             fewer: dict[int, LinearOperator] = {}
             runs = _runs(order, device, dtype)
             for i, f in enumerate(order):
-                if (i, i + 1) not in runs and (other := _fewer_axes(f)) is not None:
-                    fewer[i] = other
+                if (i, i + 1) not in runs:
+                    other = _fewer_axes(f) or _composed.alone(f, device, dtype)
+                    if other is not None:
+                        fewer[i] = other
             cuts = extension().cuts(
                 tuple(math.prod(f.oshape) for f in order[:-1]),
                 (*runs, *((i, i + 1) for i in fewer)),
