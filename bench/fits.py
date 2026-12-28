@@ -25,6 +25,7 @@ def main():
     parser.add_argument("--cg", type=int, default=10)
     parser.add_argument("--axis", type=int, default=0, help="the readout")
     parser.add_argument("--prior", type=float, help="weight of wavelets in the plane")
+    parser.add_argument("--points", action="store_true", help="no lines: no places")
     parser.add_argument("--equation", action="store_true", help="written in PyTorch")
     parser.add_argument("--budget")
     parser.add_argument("--places", nargs="+", default=["0", ""])
@@ -38,7 +39,8 @@ def main():
 
     maps = torch.randn(args.coils, *shape, dtype=torch.complex64, generator=g)
     size = [args.echoes, *shape]
-    size[1 + args.axis] = 1
+    if not args.points:
+        size[1 + args.axis] = 1
     times = torch.linspace(0.004, 0.05, args.echoes)
     model = mr.MultiEcho(times, shape, scale={"R2": 50.0, "field": 50.0})
     x = model.initial(R2=10 + 30 * rand(*shape), field=16 * rand(*shape) - 8, water=1.0)
