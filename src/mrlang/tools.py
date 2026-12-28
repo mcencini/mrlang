@@ -31,6 +31,9 @@ of k-space (bartorch's src/bartorch/_partial_fourier.py, BART's src/homodyne.c).
 ``smooth_where`` finds the edges of an anatomical image, across which another one is not
 to be smoothed.  ``reweighted`` runs any solve again with less weight for the samples
 that did not fit.
+
+``PERK`` learns T1, T2 and other parameters from simulated signals, and finds them in
+images by one fixed sum a voxel.
 """
 
 from __future__ import annotations
@@ -53,11 +56,14 @@ from ._linop import FFT, Diagonal, LinearOperator, Mix, RealPart, Sampling
 from ._model import irgnm
 from ._nlop import NonlinearOperator
 from ._partial_fourier import RealImage
+from ._perk import PERK, Estimate
 from ._robust import Reweighted, reweighted, smooth_where
 from ._shape import Reshape
 
 __all__ = [
+    "PERK",
     "CoilFit",
+    "Estimate",
     "Gridded",
     "Reweighted",
     "calibration",
