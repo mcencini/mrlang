@@ -129,7 +129,7 @@ template <class T, int K, int PARTS, bool PAIRED> struct Search {
   }
 
   __device__ __forceinline__ void operator()() {
-    if (p.whole) {
+    if (p.whole > 0) {
       for (int64_t g = 0; g < p.groups; ++g)
         look(true, p.atoms, nullptr, nullptr, g, GROUP);
       return;
