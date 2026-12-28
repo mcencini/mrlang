@@ -82,9 +82,8 @@ if not all(map(shutil.which, ("clang-18", "gcc"))):
 
 sys.path.insert(0, str(ROOT / "src"))
 from denotation import Lattice, Meaning  # noqa: E402
-from test_denotation import Writer, rewritten  # noqa: E402
-
 from mrlang import _compile  # noqa: E402
+from test_denotation import Writer, rewritten  # noqa: E402
 
 
 class Form(Writer):
