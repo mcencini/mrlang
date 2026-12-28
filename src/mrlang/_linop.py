@@ -102,9 +102,17 @@ class Emitter:
         return f"%s{len(self.sizes) - 1}"
 
     def weight(self, w: torch.Tensor, type_: str) -> str:
-        """The argument for a weight; one tensor used twice is passed once."""
+        """The argument for a weight; one tensor used twice is passed once, and
+        so are two ``Spread`` of one tensor: a slab makes one for the mask and
+        one for its adjoint."""
+
+        def one(known) -> bool:
+            if isinstance(known, Spread) and isinstance(w, Spread):
+                return known.compact is w.compact and known.shape == w.shape
+            return known is w
+
         for i, (known, t) in enumerate(zip(self.weights, self.wtypes, strict=False)):
-            if known is w and t == type_:
+            if t == type_ and one(known):
                 return f"%w{i}"
         self.weights.append(w)
         self.wtypes.append(type_)
@@ -518,8 +526,13 @@ class Spread(Later):
         self.compact = self.compact.expand(self.shape).contiguous()
         return self.compact
 
+    def of(self, compact: torch.Tensor) -> Spread:
+        """These, given by ``compact``: a copy of what they were given by."""
+        same = compact is self.compact
+        return self if same else Spread(compact, self.shape, self.brief)
+
     def _moved(self, move) -> Spread:
-        return Spread(move(self.compact), self.shape, self.brief)
+        return self.of(move(self.compact))
 
 
 def as_given(op) -> torch.Tensor:
