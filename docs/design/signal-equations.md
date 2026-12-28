@@ -1,0 +1,89 @@
+# Signal equations that a user writes
+
+A user has a formula for the signal of a voxel and writes it in PyTorch:
+
+```python
+def ivim(x):                                   # (..., 4) -> (..., b-values)
+    s, f, d, fast = (x[..., i : i + 1] for i in range(4))
+    return s * (f * torch.exp(-b * fast) + (1 - f) * torch.exp(-b * d))
+
+x = mr.gauss_newton(E @ mr.SignalModel(ivim), y, x0)
+```
+
+Before, PyTorch differentiated it by each unknown in turn and all derivatives were held: images
+times unknowns times contrasts, 7 GiB for a diffusion tensor with 31 contrasts at 128³.  Now the
+function is read once, and the runtime works out signal and derivative together, voxel by voxel, in
+every product.  Nothing of the size of the derivative exists.
+
+## From the function to a program
+
+1. **Reading** (`src/mrlang/_equation.py`).  The function runs once on a stand-in whose entries are
+   names of numbers, not numbers.  All voxels have the same names, so this takes 1 to 1.5 ms whatever
+   the size of the image.  What comes out is the arithmetic of one voxel as a list of operations.
+2. **Simplifying and differentiating** (`runtime/formula_writer.h`).  Equal operations become one,
+   constants are folded.  The product with `J` carries a change along with the values; the product with
+   `J^H` goes back through the operations, a contrast at a time, and through what the contrasts
+   share once at the end.
+3. **Placing**.  Operations come when a contrast needs them, so that few numbers are alive at a time;
+   products and sums become one step, a sine and cosine of the same angle too.  Each number gets a
+   register.
+4. **Running** (`runtime/cpu/formula.cpp`, `runtime/cuda/formula.cu`).  One kernel runs any program.
+   A processor does each step for 32 to 256 voxels at once, whose registers stay in the first cache.
+   On a card a thread does one voxel, with its registers in shared memory.
+
+Nothing is compiled on the user's machine.
+
+## The normal operator of a fit
+
+`J^H E^H E J` is worked through some contrasts at a time where the encoding leaves them apart:
+images of these, the encoding's normal operator, back to the unknowns.  Only these images are held.
+Together they take 16 MiB on a processor and 256 MiB on a card, or one contrast if that is more.  The
+encoding of a contrast is kept for the next product; a mask stays as small as it was given.
+
+An encoding that mixes the contrasts (a subspace, for one) gets all their images at once.
+
+## What is read
+
+Known maps (a B1 map, say), complex numbers, `torch.where`, products of matrices, `einsum`, sums,
+stacking, indexing, writing into arrays the function made itself, and the usual functions: `exp`,
+`log`, `sqrt`, `sin`, `cos`, `tanh`, `erf`, `atan2`, powers and what is made of them.
+
+PyTorch runs a function as before if it
+
+- decides by the values with `if`, or mixes voxels;
+- needs a gradient by an array it closes over;
+- is a network, or longer than 2^18 operations; on a card, if it needs more than 384 registers;
+- brings its own derivative (`jacobian`, `A_jvp`, `A_vjp`);
+- has unknowns that are not `float32`, or more than four axes of voxels.
+
+Gradients of a solve by its data go through as for any other operator.
+
+## Times
+
+Processor, Xeon 2.1 GHz, 4 threads, AVX-512; ms / MiB at the peak beyond unknowns and data, result
+included (`src/tests/bench_formula.py`), 128³.  *Held*: PyTorch's derivatives, as before.
+
+|  | IVIM: 4 unknowns, 9 b-values | tensor: 7 unknowns, 31 contrasts | sodium, two pools: 5 unknowns, 16 contrasts |
+| --- | --- | --- | --- |
+| signal, equation | 33 / 144 | 104 / 496 | 73 / 256 |
+| signal, PyTorch | 163 / 360 | 433 / 1241 | 855 / 920 |
+| `J d`, equation | 43 / 208 | 127 / 608 | 109 / 336 |
+| `J d`, held | 73 / 209 | 363 / 610 | 140 / 332 |
+| `J^H v`, equation | 27 / 32 | 54 / 57 | 77 / 41 |
+| `J^H v`, held | 34 / 96 | 241 / 168 | 95 / 120 |
+| working out the derivatives, held only | 1906 / 1326 | 7084 / 7502 | 10521 / 3726 |
+| normal operator with 8 coils, equation | 714 / 222 | 2529 / 341 | 1214 / 269 |
+| normal operator with 8 coils, held | 631 / 1658 | 2767 / 5432 | 1206 / 2848 |
+
+Whole fits, three Newton steps with at most 20 iterations of CG each, eight coils, undersampled:
+
+| | held | equation | error held / equation |
+| --- | --- | --- | --- |
+| IVIM, 96 x 128 x 128, 9 b-values | 40.7 s / 3654 MiB | 36.6 s / 1657 MiB | 0.1625 / 0.1625 |
+| tensor, 64 x 96 x 96, 31 contrasts | 49.6 s / 5948 MiB | 28.6 s / 2113 MiB | 0.0560 / 0.0556 |
+
+Three steps are not a finished fit; they are the same work for both.  What is left of the memory are
+mostly the images of all contrasts on the right-hand side and in the misfit.
+
+Results agree with double precision to about 1e-7.  The card's kernel gives the same numbers on
+the host.  It has not run on a card yet.

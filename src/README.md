@@ -184,6 +184,22 @@ are given. `mr.SignalModel(model)` does the same for a voxelwise model with
 the channels last, given as a PyTorch function or an external BlochSim
 `ModelOperator`.
 
+A PyTorch function that is a formula of a voxel's unknowns is read once and
+runs in the runtime, with its derivative worked out in every product and never
+stored:
+
+    b = torch.tensor([0, 20, 80, 300, 1000.0]) * 1e-3
+
+    def ivim(x):                               # (..., 4) -> (..., b-values)
+        s, f, d, fast = (x[..., i:i + 1] for i in range(4))
+        return s * (f * torch.exp(-b * fast) + (1 - f) * torch.exp(-b * d))
+
+    x = mr.gauss_newton(E @ mr.SignalModel(ivim), y, x0)
+
+It may use known maps, complex numbers, `torch.where`, products of matrices and
+the usual functions. What looks at the values, mixes voxels or is a network runs
+in PyTorch as it is written.
+
 ## Compiled signal models
 
     seq = mr.MRF(flip, TR=12.0, TI=20.0)          # or mr.FSE(flip, ESP=8.0)
