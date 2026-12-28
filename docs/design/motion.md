@@ -181,13 +181,31 @@ added is the same in every row, and the answers agree to 1e-6:
 A whole joint fit went from 10.6 to 9.7 s, with 2435 MiB added and the same misfit
 (`src/tests/bench_pose_kernels.py`).
 
-On a processor what reads the lines is a kernel that the compiler writes too
-(`runtime/cuda/lines/lined.cuh`; [rules-in-mlir.md](rules-in-mlir.md), "The lines themselves").
-On a card it is `runtime/cuda/shots.cu`. The maps are read into registers, eight values along
-y at a time, and never multiplied into an image. Beside the posed volume they hold half a
-volume, or what a single coil needs. `test_rigid_on_host.py` runs them on the CPU.
+What reads the lines is a kernel that the compiler writes too (`mri.lines`:
+`runtime/cuda/lines/lined.cuh` on a processor, `acquired.cu` beside it on a card;
+[rules-in-mlir.md](rules-in-mlir.md), "The lines themselves"). Until 2026-12-28 a card had
+kernels by hand for them (`runtime/cuda/shots.cu`, after bartorch's `rows.cu`). They went when
+the compiler's had their times and less memory. NVIDIA A40, the case below turned about all
+axes, ms and the arrays added in MiB, by hand to the compiler's:
 
-NVIDIA A40, the same case, bartorch 0.0.55; time, and memory added at the peak:
+| coils | lines | normal | encoding | adjoint |
+|---|---|---|---|---|
+| 12 | regular | 25.3, 131 to 19.8, 105 | 14.2, 687 to 13.0, 687 | 18.4, 210 to 12.6, 163 |
+| 32 | regular | 45.7, 131 to 33.0, 105 | 27.6, 1831 to 24.7, 1831 | 37.2, 340 to 23.3, 262 |
+| 12 | random | 63.4, 243 to 51.5, 157 | 32.7 to 21.7 | 35.1 to 27.4 |
+| 32 | random | 148, 243 to 117, 157 | 77.6 to 48.3 | 82.9 to 63.3 |
+| 12, kernels of 24 | regular | 22.0, 131 to 17.8, 105 | 12.4 to 10.6 | 17.1 to 11.4 |
+| 32, kernels of 24 | regular | 32.6, 131 to 28.3, 105 | 22.1 to 18.1 | 32.8 to 19.6 |
+| 12, kernels of 24 | random | 103, 262 to 53.8, 105 | 32.9 to 23.0 | 36.3 to 36.4 |
+| 32, kernels of 24 | random | 251, 262 to 123, 105 | 73.8 to 51.9 | 83.0, 524 to 87.8, 262 |
+
+The last adjoint is 6 % slower, with half the memory. The arrays do not hold the work space
+of the compiler's kernels, which the driver counts: 30 MiB in all for the normal of regular
+lines with full maps, 198 and 204 for that of random lines with kernels. The answers agree
+to 1.1e-6.
+
+Against bartorch 0.0.55, on the A40, with the kernels by hand of that time; time, and memory
+added at the peak:
 
 | coils | | normal | encoding | adjoint |
 |---|---|---|---|---|
@@ -210,7 +228,7 @@ NVIDIA A40, the same case, bartorch 0.0.55; time, and memory added at the peak:
   (32 coils: 35.1 ms and 53.9 with 340 MiB). Random lines, 32 coils, full maps: 195 ms to 154
   and 188 to 146 for 24 MiB more; with kernels and four volumes 800 to 179 and 286 to 193.
   Regular lines with full maps gain at most 6 % and keep half a volume
-  (`src/tests/bench_motion_room.py`).
+  (measured with the kernels by hand).
 - With 8 GB free on the card times and memory are the same.
 - These times are for lines on a lattice, 27 rows a shot. Up to 32 rows come from one pass
   over the maps. Lines without order can need every row, and then the transform goes in two

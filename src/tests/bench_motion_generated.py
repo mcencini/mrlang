@@ -1,4 +1,4 @@
-"""The lines of shots by the kernels the compiler writes against runtime/shots.h.
+"""The lines of shots by the kernels the compiler writes.
 
     python bench_motion_generated.py --device cuda
 
@@ -25,8 +25,8 @@ from mrlang._linop import FFT, Ramp
 CASES = {
     "one shot, normal": ("whole", "columns"),
     "one shot of random lines, normal": ("whole", "columns"),
-    "three shots, normal": ("hand", "shots", "whole", "columns"),
-    "three shots of random lines, normal": ("hand", "shots", "whole", "columns"),
+    "three shots, normal": ("shots", "whole", "columns"),
+    "three shots of random lines, normal": ("shots", "whole", "columns"),
 }
 
 
@@ -59,7 +59,7 @@ def one(case, way, device, coils, repeats):
     if "random" in case:
         masks = random_lines(masks)
     masks = masks.to(device)
-    if way in ("hand", "shots"):  # "shots": what `ShotSense` chooses itself
+    if way == "shots":  # what `ShotSense` chooses itself
         A = mr.ShotSense(maps, masks, VOXEL).posed(turns, shifts).N
     else:
         parts = [mr.Sense(maps, mask=m[:, :, None].float()).N for m in masks]
@@ -77,7 +77,7 @@ def one(case, way, device, coils, repeats):
     kept = f"bench_generated_{case}_{device}_{coils}.pt".replace(" ", "_")
     kept = os.path.join(tempfile.gettempdir(), kept)
     off = None
-    if way in ("hand", "whole") and not ("three" in case and way == "whole"):
+    if way == ("shots" if "three" in case else "whole"):
         torch.save(y.cpu(), kept)
     elif os.path.exists(kept):
         want = torch.load(kept)
@@ -106,8 +106,6 @@ def main():
                     "TMPDIR": kept,
                     **({"MRLANG_COLUMNS": columns} if columns else {}),
                 }
-                if way in ("hand", "shots"):
-                    env["MRLANG_SHOTS_BY_HAND"] = "1" if way == "hand" else ""
                 again = [sys.executable, __file__, "--case", case, "--way", way]
                 again += ["--device", args.device, "--coils", str(args.coils)]
                 again += ["--repeats", str(args.repeats)]
