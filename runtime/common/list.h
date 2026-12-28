@@ -214,18 +214,49 @@ class Simplified {
     return some;
   }
 
+  static bool alone(const Node &n) {
+    return n.kind == LIFT &&
+           int(n.source.size()) == bool(n.part & IMAGE) + bool(n.part & FIELD);
+  }
+
+  /// The one lift among the terms that `lifts` can take, or their end.
+  Terms::const_iterator lift(const Terms &terms) const {
+    auto made = [&](const Term &t) { return maker[t.v] != NONE; };
+    const auto at = std::find_if(terms.begin(), terms.end(), made);
+    const bool takes = terms.size() <= 3 && std::count_if(terms.begin(), terms.end(), made) == 1;
+    return takes && inner(at->v) ? at : terms.end();
+  }
+
+  /// What a derivative is applied to is a sum of its own where a lift is part of it: as
+  /// one pass with that, see below.  Only where that takes it, or `sums` joins it again.
+  bool splits(std::vector<Shape> &shapes) {
+    makers(alone);
+    for (int i = 0; i < int(nodes.size()); ++i) {
+      const Terms &source = nodes[i].source;
+      if ((nodes[i].kind != TANGENT && nodes[i].kind != MASK) || nodes[i].when != ALWAYS ||
+          source.size() < 2 || lift(source) == source.end())
+        continue;
+      const int whole = int(shapes.size());
+      shapes.push_back(Shape(shapes[nodes[i].out]));
+      keep.push_back(0);
+      uses.push_back(0);
+      maker.push_back(NONE);
+      Node own = sum(whole, std::exchange(nodes[i].source, {{{}, whole}}));
+      nodes.insert(nodes.begin() + i, std::move(own));
+      return true;
+    }
+    return false;
+  }
+
   /// A combination with (grad x + v, E v) is one pass with it.
   bool lifts() {
-    makers([](const Node &n) {
-      return n.kind == LIFT && int(n.source.size()) == bool(n.part & IMAGE) + bool(n.part & FIELD);
-    });
+    makers(alone);
     for (int i = 0; i < int(nodes.size()); ++i) {
       Node &n = nodes[i];
-      if (n.kind != SUM || n.source.size() > 3)
+      if (n.kind != SUM)
         continue;
-      auto lift = [&](const Term &t) { return maker[t.v] != NONE; };
-      const auto at = std::find_if(n.source.begin(), n.source.end(), lift);
-      if (std::count_if(n.source.begin(), n.source.end(), lift) != 1 || !inner(at->v))
+      const auto at = lift(n.source);
+      if (at == n.source.end())
         continue;
       const int from = maker[at->v];
       Terms source = at->c * nodes[from].source;
@@ -263,21 +294,21 @@ class Simplified {
   }
 
 public:
-  Simplified(Nodes given, const std::vector<int> &kept, std::size_t arrays)
-      : nodes(std::move(given)), keep(arrays), uses(arrays), maker(arrays) {
+  Simplified(Nodes given, const std::vector<int> &kept, std::vector<Shape> &shapes)
+      : nodes(std::move(given)), keep(shapes.size()), uses(shapes.size()), maker(shapes.size()) {
     for (int v : kept)
       keep[v] = 1;
     do {
       std::fill(uses.begin(), uses.end(), 0);
       for (const Node &n : nodes)
         n.reads([&](int v) { ++uses[v]; });
-    } while (idle() || lifts() || sums());
+    } while (idle() || splits(shapes) || lifts() || sums());
   }
   Nodes &&result() { return std::move(nodes); }
 };
 
-inline Nodes simplified(Nodes nodes, const std::vector<int> &keep, std::size_t arrays) {
-  return Simplified(std::move(nodes), keep, arrays).result();
+inline Nodes simplified(Nodes nodes, const std::vector<int> &keep, std::vector<Shape> &shapes) {
+  return Simplified(std::move(nodes), keep, shapes).result();
 }
 
 /// The same list with shrinkages that are formed where they are read, of the w that
@@ -505,7 +536,7 @@ inline Nodes thinned(Nodes nodes, const std::vector<int> &kept, std::vector<Shap
     std::vector<char> keep(shapes.size() + from.size());
     for (int v : kept)
       keep[v] = 1;
-    return Thin(simplified(std::move(from), kept, shapes.size()), shapes, keep, whats);
+    return Thin(simplified(std::move(from), kept, shapes), shapes, keep, whats);
   };
   Nodes other = nodes;
   if (Thin::passes(other, whats)) {
@@ -1682,10 +1713,15 @@ class Transpose : public Derivative {
       for (const Term &t : terms)
         if (lifted(t.v) && lifts[t.v].what == what)
           all.own.push_back({t.c, lifts[t.v]});
-      double size = all.own[0].first.factor;
-      size = size ? size : 1;
-      for (auto &[c, lift] : all.own)
-        c.factor /= size;
+      // The lift is linear: what all have in common is a factor of its result
+      Coefficient size;
+      if (all.own.size() == 1)
+        size = std::exchange(all.own[0].first, {});
+      else if (const double first = all.own[0].first.factor; first != 0) {
+        size.factor = first;
+        for (auto &[c, lift] : all.own)
+          c.factor /= first;
+      }
       auto same = [&](const Joined &j) {
         return j.what == what && std::equal(j.own.begin(), j.own.end(), all.own.begin(),
                                             all.own.end(), [](const auto &a, const auto &b) {
@@ -1716,7 +1752,7 @@ class Transpose : public Derivative {
       n.across = known->own[0].second.across;
       for (int field : {0, 1})
         if (known->made[field] != NONE) {
-          n.source.push_back({{size, {}}, known->made[field]});
+          n.source.push_back({size, known->made[field]});
           n.part |= field ? FIELD : IMAGE;
         }
       n.out = fresh(w.result);
@@ -1726,6 +1762,19 @@ class Transpose : public Derivative {
     return rest;
   }
   int formed(const Terms &terms, const Shape &shape) { return total(joint(terms), shape); }
+
+  /// The transpose of `n`, a lift of the sum: its result is one of `lifts`.
+  void unformed(const Node &n, bool field, const Terms &terms) {
+    const int v = n.source[0].v, out = fresh(step.shapes[v]); // never formed as it is
+    Terms all = joint(terms);
+    Coefficient factor;
+    if (all.size() == 1)
+      factor = std::exchange(all[0].c, {});
+    const int from = total(all, step.shapes[n.out]);
+    lifts.resize(shapes.size());
+    lifts[out] = {n.what, field, from, n.across};
+    add(v, {{factor, out}});
+  }
 
   void operation(const Node &n, Terms terms, const Terms &duals);
   void shrinkage(const Node &n, Terms pull, const Terms &duals);
@@ -1797,6 +1846,10 @@ inline void Transpose::operation(const Node &n, Terms terms, const Terms &duals)
     const int v = n.source[0].v;
     if (!moving[v])
       break;
+    if (const What &w = step.whats[n.what]; w.back && w.grid && !n.adjoint) {
+      unformed(n, false, terms);
+      break;
+    }
     Coefficient factor;
     if (terms.size() == 1) // A^H (c v) = c A^H v
       factor = std::exchange(terms[0].c, {});
@@ -1828,11 +1881,7 @@ inline void Transpose::operation(const Node &n, Terms terms, const Terms &duals)
     const int v = n.source[0].v;
     if (!moving[v])
       break;
-    const int out = fresh(step.shapes[v]); // never formed as it is
-    const int from = formed(terms, shape);
-    lifts.resize(shapes.size());
-    lifts[out] = {n.what, bool(n.part), from, n.across};
-    add(v, {{{}, out}});
+    unformed(n, n.part, terms);
     break;
   }
   case LIFT:
