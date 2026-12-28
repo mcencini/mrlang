@@ -28,6 +28,10 @@ caller asks for it.
 ``partial_fourier_phase`` and ``homodyne`` are for scans that left out one end
 of k-space (bartorch's src/bartorch/_partial_fourier.py, BART's src/homodyne.c).
 
+``smooth_where`` finds the edges of an anatomical image, across which another one is not
+to be smoothed.  ``reweighted`` runs any solve again with less weight for the samples
+that did not fit.
+
 ``PERK`` learns T1, T2 and other parameters from simulated signals, and finds them in
 images by one fixed sum a voxel.
 """
@@ -53,6 +57,7 @@ from ._model import irgnm
 from ._nlop import NonlinearOperator
 from ._partial_fourier import RealImage
 from ._perk import PERK, Estimate
+from ._robust import Reweighted, reweighted, smooth_where
 from ._shape import Reshape
 
 __all__ = [
@@ -60,6 +65,7 @@ __all__ = [
     "CoilFit",
     "Estimate",
     "Gridded",
+    "Reweighted",
     "calibration",
     "coarse_to_fine",
     "homodyne",
@@ -67,6 +73,8 @@ __all__ = [
     "nlinv",
     "partial_fourier_phase",
     "partial_fourier_range",
+    "reweighted",
+    "smooth_where",
 ]
 
 
