@@ -7,7 +7,7 @@ import card_on_host
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _native
+from mrlang import _native, _places
 from mrlang._runtime import solver_library
 from test_misfit import SHAPE, problem, random
 from test_smooth import Wells, rel
@@ -209,3 +209,36 @@ def test_the_kernels_of_a_card(tmp_path, monkeypatch):
     assert len(calls) == 6
     for a, b in zip(got, want, strict=True):
         assert rel(a, b) < 2e-3
+
+
+def test_a_fit_a_few_places_at_a_time(device, monkeypatch):
+    """What the encoding leaves apart along the readout: each part with a history of
+    its own.  ``x0`` is not changed, and a prior that may look anywhere keeps the
+    volume whole."""
+    made, plan = [], _places.plan
+
+    def seen(*args, **how):
+        made.append(plan(*args, **how))
+        return made[-1]
+
+    monkeypatch.setattr(_places, "plan", seen)
+    maps = random(4, 18, 20, 16, seed=1).to(device) / 2
+    mask = (torch.rand(1, 20, 16, generator=torch.Generator().manual_seed(2)) < 0.6).to(
+        device, torch.float32
+    )
+    A = mr.Sense(maps, mask=mask)
+    y = A(random(18, 20, 16, seed=3).to(device))
+    y[:, :4] = 0  # nothing to find there
+    loss, x0 = mr.Misfit(A, y, lam=0.1), random(18, 20, 16, seed=4).to(device)
+    before = x0.clone()
+    monkeypatch.setenv("MRLANG_PLACES", "0")
+    want = mr.lbfgs(loss, x0, iters=60, gtol=1e-6, ftol=0.0)
+    monkeypatch.setenv("MRLANG_PLACES", "4")
+    got = mr.lbfgs(loss, x0, iters=60, gtol=1e-6, ftol=0.0)
+    assert made[0] is None and made[1].size == 4
+    assert rel(got, want) < 1e-4 and torch.equal(x0, before)
+    zero = mr.lbfgs(loss, 0 * x0, iters=60, gtol=1e-6, ftol=0.0)
+    assert rel(zero, want) < 1e-4
+    made.clear()
+    mr.lbfgs(mr.Misfit(A, y, prior=Wells(0.05, size=1.0)), x0, iters=3)
+    assert not any(made)

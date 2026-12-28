@@ -40,6 +40,10 @@ images of these, the encoding's normal operator, back to the unknowns.  Only the
 Together they take 16 MiB on a processor and 256 MiB on a card, or one contrast if that is more.  The
 encoding of a contrast is kept for the next product; a mask stays as small as it was given.
 
+The gradient and the misfit of a step are made the same way (`_formula.Normal.compare`): beside
+`E^H y` a fit then holds no images of all contrasts, neither the signal nor what the encoding makes
+of it.
+
 An encoding that mixes the contrasts (a subspace, for one) gets all their images at once.
 
 ## What is read
@@ -82,8 +86,11 @@ Whole fits, three Newton steps with at most 20 iterations of CG each, eight coil
 | IVIM, 96 x 128 x 128, 9 b-values | 40.7 s / 3654 MiB | 36.6 s / 1657 MiB | 0.1625 / 0.1625 |
 | tensor, 64 x 96 x 96, 31 contrasts | 49.6 s / 5948 MiB | 28.6 s / 2113 MiB | 0.0560 / 0.0556 |
 
-Three steps are not a finished fit; they are the same work for both.  What is left of the memory are
-mostly the images of all contrasts on the right-hand side and in the misfit.
+Three steps are not a finished fit; they are the same work for both.  What was left of the memory
+were mostly the images of all contrasts, of the data, the signal and the misfit, and those of the
+coils for all of them.  Since 2026-12-28 only `E^H y` is held for all contrasts.  Two unknowns, 31
+contrasts of 64 x 96 x 96, 8 coils, points at random (139 MiB for one series of images): `irgnm`
+175 MiB for 1142 before, `gauss_newton` 206 for 1115, in the same time.
 
 Results agree with double precision to about 1e-7.
 

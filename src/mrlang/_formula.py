@@ -263,6 +263,11 @@ class Normal(LinearOperator):
             return Derivative._label
         return f"{self._count()} of {self.items.count} contrasts at a time"
 
+    @property
+    def partly(self) -> bool:
+        """Whether the images of all contrasts are never held together."""
+        return self.items is not None and self._count() < self.items.count
+
     def _count(self) -> int:
         one = 8 * math.prod(self.J.x.shape[:-1])
         device = self.J.x.device
@@ -278,6 +283,32 @@ class Normal(LinearOperator):
         if (first, size) not in kept:
             kept[first, size] = self.items.one(first, size)
         return kept[first, size]
+
+    def compare(
+        self, b: torch.Tensor, gradient: bool, valued: bool
+    ) -> tuple[torch.Tensor | None, float]:
+        """``J^H (b - N s)`` for the signal ``s`` where ``J`` is taken and the images
+        ``b = E^H y``, and ``<s, N s - 2 b>``, the misfit less ``|y|^2``: each if it is
+        asked for.  Some contrasts at a time, as the product."""
+        from ._smooth import _dot  # made on top of the solvers
+
+        J, value, count = self.J, 0.0, self._count()
+        g = torch.zeros_like(J.x) if gradient else None
+        for t in range(0, self.items.count, count):
+            n = min(count, self.items.count - t)
+            s, some = J.formula.signal(J.x, t, n), b[t : t + n]
+            made = self._through(t, s)
+            if valued:
+                value += _dot(s, made) - 2 * _dot(s, some)
+            if gradient:
+                J.formula.adjoint(J.x, some - made, t, add_to=g)
+        return g, value
+
+    def _through(self, first: int, images: torch.Tensor) -> torch.Tensor:
+        """The encoding's normal operator on the ``images`` of some contrasts."""
+        if self.items.whole:
+            return self._of(first, len(images))(images)
+        return torch.stack([self._of(first + i, 0)(v) for i, v in enumerate(images)])
 
     def _apply_native(self, d: torch.Tensor) -> torch.Tensor:
         J, given = self.J, d
