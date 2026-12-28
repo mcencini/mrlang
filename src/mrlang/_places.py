@@ -308,7 +308,11 @@ def alone_in_solves(op: LinearOperator, device) -> bool:
 @contextlib.contextmanager
 def _alone(op: LinearOperator, device):
     """The ``_Alone`` of ``op``, or None: one at a time works in the arrays."""
+    from ._algebra import _Block
+
     asked, factors = _asked(), op._factors()
+    if type(op) is _Block and (op.iaxis, op.oaxis) == (None, None):  # a sum
+        factors = [f for _, term in op.terms for f in term._factors()]
     laid = op.__dict__.get("_whole") or op.__dict__.get("_in_lines")
     normal = device.type == "cpu" and op.ishape == op.oshape and len(factors) >= 5
     seen = _layout._written(factors) if asked and normal and not laid else None
@@ -329,9 +333,10 @@ def _alone(op: LinearOperator, device):
 
 def _made_alone(op: LinearOperator, asked: int, budget: int) -> _Alone | None:
     inner, real, weight = _layout.about_image(op)
-    flat = _layout._flat(inner)
+    flat = _layout._flat(inner) or _layout.several(inner)
     if flat is None:
         return None
+    flat = flat.way() if isinstance(flat, _layout.Several) else flat
     size = extension().alone_at_once(
         *(flat.image[0], flat.image[-2:], flat.coils, flat.count),
         *(torch.get_num_threads(), budget, asked if asked > 1 else 0),

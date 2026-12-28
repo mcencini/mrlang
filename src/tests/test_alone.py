@@ -65,6 +65,25 @@ def test_the_product_is_that_of_the_whole(kind, size, monkeypatch):
     assert (onto - 1 - want).norm() < 1e-5 * want.norm()
 
 
+@pytest.mark.parametrize("shared", [False, True])
+@pytest.mark.parametrize("size", [3, 4])
+def test_a_sum_of_shots_with_a_phase_each(shared, size, monkeypatch):
+    maps, shots = cplx(3, *SHAPE), []
+    for i in range(3):
+        mask = (rand(1, *SHAPE[1:], seed=i) > 0.4).float()
+        turn = torch.polar(torch.ones(SHAPE), 6 * rand(*SHAPE, seed=9 + i))
+        own = maps if shared else cplx(3, *SHAPE, seed=20 + i)
+        shots.append(mr.Sense(own, mask=mask) @ mr.Diagonal(turn, SHAPE))
+    x, N = cplx(*SHAPE), shots[0].N + shots[1].N + 0.5 * shots[2].N
+    want = shots[0].H(shots[0](x)) + shots[1].H(shots[1](x))
+    want += 0.5 * shots[2].H(shots[2](x))
+    monkeypatch.setenv("MRLANG_PLACES", str(size))
+    with _places._alone(N, x.device) as made:
+        assert made is not None
+    for _ in range(2):
+        assert (N(x) - want).norm() < 1e-5 * want.norm()
+
+
 def test_operators_take_turns_in_the_same_arrays(monkeypatch):
     monkeypatch.setenv("MRLANG_PLACES", "4")
     some = [encoding(kind) for kind in KINDS]

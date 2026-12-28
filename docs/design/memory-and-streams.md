@@ -113,6 +113,7 @@ Four cores, 8 coils, first the volume as it lies:
 | rank 4, 48 x 96^2 | 46 ms, 14 MiB | 16 ms, under 1 MiB |
 | rank 4, 64 x 192^2, bfloat16 maps | 301 ms, 322 MiB | 112 ms, under 1 MiB |
 | the same, maps as k-space kernels | 315 ms, 564 MiB | 125 ms, under 1 MiB |
+| two shots with a phase each, 96 x 128^2 | 66 ms, 95 MiB | 38 ms, 16 MiB |
 | rank 4, 48 x 96^2, `fista`, a prior of one's own, 8 iterations | 463 ms | 173 ms |
 
 `MRLANG_PLACES=0` leaves every product as it lies.
