@@ -31,6 +31,16 @@ case $1 in
   MRLANG_MEMORY_BUDGET=32MiB both "$b/long_gradient.py" 64 cuda 40
   both "$b/long_gradient.py" 192 cuda 40
   ;;
+203) # primal-dual a few places at a time
+  with "$old" "$b/primal_dual.py" cuda 192 256 --save "$here/main.pt"
+  with "$new" "$b/primal_dual.py" cuda 192 256 --against "$here/main.pt"
+  export MRLANG_MEMORY_BUDGET=512MiB
+  with "$old" "$b/primal_dual.py" cuda 192 --against "$here/main.pt"
+  with "$new" "$b/primal_dual.py" cuda 192 --against "$here/main.pt"
+  unset MRLANG_MEMORY_BUDGET
+  with "$new" -m pytest -q -rfs --tb=short -p no:cacheprovider "$new/src/tests/test_blocks.py" \
+    -k "runs_as_the_solvers or learns_a_few or fixed_point_is_found or priors_with_memory"
+  ;;
 fixed) with "$new" "$new/src/tests/random_on_card.py" ;; # the 76 fixed cases
 fresh) with "$new" "$new/src/tests/random_on_card.py" "$4" 990000 --minutes 15 ;;
 rounds) # the benchmark of every merge
