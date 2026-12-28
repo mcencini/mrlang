@@ -1695,6 +1695,7 @@ struct AnyFold {
 	unsigned kind;		/* of the only weight of a sample, or MIXED (`known_kind`) */
 	Way way;
 	cplx scale;
+	bool rowed;		/* the table has the last axis */
 
 	MRLANG_BOTH_MEMBER bool summed(unsigned item) const { return (0 != ((0 == item) ? out.adds : adds)); }
 };
@@ -1752,6 +1753,11 @@ struct Fallen {
 		unsigned beside;
 		const size_t which = f.each(g, beside);
 
+		found(f, which, beside);
+	}
+	MRLANG_DEVICE Fallen(const AnyFold& f, size_t which, size_t beside) { found(f, which, beside); }
+	MRLANG_DEVICE void found(const AnyFold& f, size_t which, size_t beside)
+	{
 		f.rest.at(beside, a, b, c);
 		f.grid.at((size_t)f.reached[which], i, j, k);
 		i += a, j += b, k += c;
@@ -1932,9 +1938,8 @@ MRLANG_DEVICE void fold_long(const AnyFold& f, const Fallen& p, By by)
 /* `M`: the most samples of a place, 0: more than are held.  Sums and weights of eight items
  * take the registers of a place with eight samples. */
 template <unsigned M, Way WAY>
-MRLANG_DEVICE void fold_at(const AnyFold& f, size_t g)
+MRLANG_DEVICE void fold_at(const AnyFold& f, const Fallen& p)
 {
-	const Fallen p(f, g);
 	const auto run = [&](auto by) {
 
 		if constexpr (0 == M)
@@ -1955,24 +1960,35 @@ MRLANG_DEVICE void fold_at(const AnyFold& f, size_t g)
 
 #ifndef MRLANG_LINES_LIBRARY
 
+/* Threads beside each other take places beside each other in a row: those of the table where it
+ * has the last axis (`many` of them), else those of the axes beside it.  The other way about
+ * each thread of a block reads eight bytes of a row of its own: 2 x 2 at 256^3 took 12.0 ms,
+ * one axis alone, with as many bytes, 2.3 (A40). */
 template <unsigned M, Way WAY>
-__global__ void any_fold_kernel(size_t places, AnyFold f)
+__global__ void any_fold_kernel(size_t places, Divisor many, AnyFold f)
 {
 	const size_t g = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
 
-	if (g < places)
-		fold_at<M, WAY>(f, g);
+	if (g >= places)
+		return;
+
+	unsigned fast;
+	const size_t slow = (many.n > 0) ? many(g, fast) : f.each(g, fast);
+
+	fold_at<M, WAY>(f, (many.n > 0) ? Fallen(f, fast, slow) : Fallen(f, slow, fast));
 }
 
 template <unsigned M>
-bool pass_fold(const AnyFold& f, size_t places, cudaStream_t stream)
+bool pass_fold(const AnyFold& f, size_t count, cudaStream_t stream)
 {
+	const size_t places = count * f.each.n;
 	const unsigned threads = threads_for(256), blocks = (unsigned)((places + threads - 1) / threads);
+	const Divisor many(f.rowed ? (unsigned)count : 0);
 
 	switch (f.way) {
-	case FALL: any_fold_kernel<M, FALL><<<blocks, threads, 0, stream>>>(places, f); break;
-	case RISE: any_fold_kernel<M, RISE><<<blocks, threads, 0, stream>>>(places, f); break;
-	default: any_fold_kernel<M, FALL_AND_RISE><<<blocks, threads, 0, stream>>>(places, f);
+	case FALL: any_fold_kernel<M, FALL><<<blocks, threads, 0, stream>>>(places, many, f); break;
+	case RISE: any_fold_kernel<M, RISE><<<blocks, threads, 0, stream>>>(places, many, f); break;
+	default: any_fold_kernel<M, FALL_AND_RISE><<<blocks, threads, 0, stream>>>(places, many, f);
 	}
 
 	return true;

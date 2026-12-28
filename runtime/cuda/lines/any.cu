@@ -566,9 +566,9 @@ static bool fold(const AnyFold& f, size_t count, size_t most)
 					const size_t g = front ? k % count * f.each.n + k / count * row + at : k * f.each.n + at;
 
 					switch (f.way) {
-					case FALL: fold_at<0, FALL>(f, g); break;
-					case RISE: fold_at<0, RISE>(f, g); break;
-					default: fold_at<0, FALL_AND_RISE>(f, g);
+					case FALL: fold_at<0, FALL>(f, Fallen(f, g)); break;
+					case RISE: fold_at<0, RISE>(f, Fallen(f, g)); break;
+					default: fold_at<0, FALL_AND_RISE>(f, Fallen(f, g));
 					}
 				}
 
@@ -668,20 +668,18 @@ static bool fold(const AnyFold& f, size_t count, size_t most)
 static void zero(const AnyZero& op, const size_t* n) { pass_each(n[0] * n[1] * n[2], op, stream()); }
 static bool fold(const AnyFold& f, size_t count, size_t most)
 {
-	const size_t places = count * f.each.n;
-
 	if (MIXED == f.kind)
-		return (0 == most) || pass_fold<0>(f, places, stream());
+		return (0 == most) || pass_fold<0>(f, count, stream());
 
 	switch (most) {
 	case 0: return true;
-	case 1: return pass_fold<1>(f, places, stream());
-	case 2: return pass_fold<2>(f, places, stream());
-	case 3: return pass_fold<3>(f, places, stream());
-	case 4: return pass_fold<4>(f, places, stream());
-	case 5: case 6: return pass_fold<6>(f, places, stream());
-	case 7: case 8: return pass_fold<8>(f, places, stream());
-	default: return pass_fold<0>(f, places, stream());
+	case 1: return pass_fold<1>(f, count, stream());
+	case 2: return pass_fold<2>(f, count, stream());
+	case 3: return pass_fold<3>(f, count, stream());
+	case 4: return pass_fold<4>(f, count, stream());
+	case 5: case 6: return pass_fold<6>(f, count, stream());
+	case 7: case 8: return pass_fold<8>(f, count, stream());
+	default: return pass_fold<0>(f, count, stream());
 	}
 }
 static bool is_wide(size_t count, size_t matrices, size_t rows)
@@ -1002,7 +1000,7 @@ struct Any {
 		const auto places = [](const compose::Triple& n) { return Places{ Divisor((unsigned)n[1]), Divisor((unsigned)n[2]) }; };
 		AnyFold f = { side[0], side[1], {}, {}, {}, t.reached, t.start, t.entries, places(grid), places(samples), places(rest),
 			Divisor((unsigned)(rest[0] * rest[1] * rest[2])), items, other[1].adds, MIXED,
-			(compose::Pass::FOLD == p.kind) ? FALL_AND_RISE : p.forward ? RISE : FALL, cplx{ p.scale[0], p.scale[1] } };
+			(compose::Pass::FOLD == p.kind) ? FALL_AND_RISE : p.forward ? RISE : FALL, cplx{ p.scale[0], p.scale[1] }, 3 == t.end };
 
 		f.in.beside(other[0]);
 		f.out.beside(other[1]);
