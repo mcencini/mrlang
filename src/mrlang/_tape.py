@@ -470,6 +470,9 @@ class Native:
         self.gone: set[int] = set()
         #: Whether what it returns goes to a next step alone, gradients alike.
         self.inner = False
+        #: Arrays that are zero, by identity, as those of a start from zero.  Nothing
+        #: is done to them: what a step makes of one is the array itself.
+        self.zeros: set[int] = set()
         #: The squares of ``moved``, the change's and the whole's, added; None:
         #: nobody asks.
         self.far: list[float] | None = None
@@ -534,9 +537,25 @@ class Native:
         self.pending.append(weakref.ref(v))
         return v
 
+    def _none(self, v, *scalars) -> bool:
+        """Whether ``v`` is zero, so that nothing is made of it.  The ``scalars`` that
+        it would be multiplied by have their gradient still, which is zero."""
+        if id(v) not in self.zeros:
+            return False
+        for c in scalars:
+            number = c[1] if isinstance(c, tuple) else c
+            if isinstance(number, torch.Tensor) and number.requires_grad:
+                self._scalar(c)
+        return True
+
     # --- operations, as in ``Plain`` ----------------------------------------------
 
     def sum(self, *terms):
+        if self.zeros:
+            left = [(c, v) for c, v in terms if not self._none(v, c)]
+            if not left:
+                return terms[0][1]
+            terms = left
         # A fixed zero, as of the last iterate without over-relaxation: not read, so
         # its array is free earlier.
         zero = [fixed(c) and c == 0.0 for c, _ in terms]
@@ -568,6 +587,8 @@ class Native:
         return torch.is_grad_enabled() and (not known or live(op))
 
     def _apply(self, op, v):
+        if op is self._normal and isinstance(op, LinearOperator) and self._none(v):
+            return v
         if self._apart(op, v.shape):
             return op(self.materialize(v))
         if type(op) is Gradient and op._native:  # in one pass, where it can
@@ -619,6 +640,11 @@ class Native:
         from . import priors as P
 
         shape = v.shape
+        weight = getattr(prior, "weight", 0.0)
+        if type(prior) in P.THROUGH_ZERO and self._none(v, weight * step):
+            if prior._draws():  # the next step has the shift that it would have had
+                _native.ProxStep(prior, shape, _native.Pool([self.like]), 1, False, 0)
+            return v, v if dual else None
         if type(prior) is P.Average:  # its steps, each with the gradient by its weight
             z = prior.mean(lambda p, t: self._prox(p, v, t, False)[0], step, self.sum)
             return z, self.sum((1.0, v), (-1.0, z)) if dual else None
