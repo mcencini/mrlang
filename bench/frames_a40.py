@@ -24,6 +24,7 @@ CASES = (
     ("real", *SMALL),
     ("together", *VOLUMES),
     ("blocks", *VOLUMES),
+    ("real", *VOLUMES),
     ("blocks", 200, (64, 64)),
 )
 
