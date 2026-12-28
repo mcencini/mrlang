@@ -894,6 +894,35 @@ def test_a_branch_that_was_cut_shows_in_linearity(device):
     assert max(covariance(lambda a: a + a, y).linearity) < 1e-5
 
 
+@pytest.mark.parametrize("way", ["gradients", "probes"])
+def test_the_best_atom_of_a_dictionary(way):
+    """It has no derivative, alone or beside what has one.  The fit that starts at it
+    does, and gives the noise that repeats find."""
+    t = torch.linspace(0.01, 0.1, 8)
+    rates = torch.arange(5, 60, 5.0)
+    atoms = mr.Dictionary(torch.exp(-t * rates[:, None]), rates[:, None])
+    rate = torch.linspace(15, 30, 400).reshape(20, 20)
+    y = torch.exp(-t[:, None, None] * rate) + 0j
+    y = Noisy(y + Noisy(y, 0.01).draw(1, 0, 0), 0.01)
+    M = mr.MultiEcho(t, (20, 20), field=False, scale={"R2": 20.0})
+
+    def matched(y):
+        return y.abs().sum(0), atoms.match(y).values[0]
+
+    def refined(y):
+        found = atoms.match(y)
+        start = M.initial(R2=found.values[0], water=found.scale)
+        return 20 * mr.gauss_newton(M, y, start, iters=10, lam=0.0)[0].real
+
+    with pytest.raises(ValueError, match="best atom"):
+        covariance(matched, y, method=way)
+    with pytest.raises(ValueError, match="no output"):
+        covariance(lambda y: atoms.match(y).values, y)
+    found, runs = covariance(refined, y, method=way, probes=200), replicas(refined, y)
+    assert max(found.linearity) < 0.2
+    assert abs(float((found.std(0) / runs.std(0)).log().mean())) < 0.05
+
+
 def test_gradients_only_where_voxels_are_apart(device):
     y = Noisy(torch.randn(6, 5), 0.1)
     assert covariance(lambda a: a * a, y).method == "gradients"

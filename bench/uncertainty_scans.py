@@ -5,8 +5,9 @@
 
 Maps of R2 and of the signal from a multi-echo scan of every second line.  The coils
 come from the middle lines of its first echo, by ``tools.nlinv``, inside the program:
-``apart`` reconstructs each echo by CG and fits then, ``joint`` fits straight to the
-samples.  Every scan has its own noise.  Printed, inside the object:
+``apart`` reconstructs each echo by CG and fits then, ``prior`` does so by ADMM with
+total variation, ``joint`` fits straight to the samples.  Every scan has its own noise.
+Printed, inside the object:
 
 - bias: the mean of all scans less the truth, in standard deviations of one scan, with
   what is expected of so many scans without one;
@@ -26,7 +27,7 @@ from mrlang.uncertainty import Noisy, covariance
 from uncertainty import scan
 
 
-def program_of(way: str, n: int, coils: int, echoes: int, known: bool):
+def program_of(way: str, n: int, coils: int, echoes: int, known: bool, weight=0.0):
     maps, mask, TE, size, rate = scan(n, coils, echoes, "cpu")
     turn = torch.exp(2j * torch.pi * torch.arange(coils) / coils)[:, None, None]
     maps = maps.abs() * turn  # smooth enough for the middle lines
@@ -50,7 +51,11 @@ def program_of(way: str, n: int, coils: int, echoes: int, known: bool):
         if way == "joint":
             found = mr.gauss_newton(E @ M, y, start, cg_iters=100, **how)
         else:
-            images = mr.cg(E.N, E.H(y), lam=1e-4, iters=60, tol=1e-6)
+            if way == "prior":
+                tv = mr.priors.TotalVariation((-2, -1), weight)
+                images = mr.admm(E.N, E.H(y), tv, rho=0.1, iters=100)
+            else:
+                images = mr.cg(E.N, E.H(y), lam=1e-4, iters=60, tol=1e-6)
             found = mr.gauss_newton(M, images, start, cg_iters=10, **how)
         # The phase of the signal is shared between it and the coils.
         return 20 * found[0].real, found[1].abs()
@@ -60,8 +65,9 @@ def program_of(way: str, n: int, coils: int, echoes: int, known: bool):
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    p.add_argument("way", choices=["apart", "joint"])
+    p.add_argument("way", choices=["apart", "prior", "joint"])
     p.add_argument("--known", action="store_true", help="the true coils")
+    p.add_argument("--weight", type=float, default=1e-3, help="of total variation")
     p.add_argument("--std", type=float, default=2e-3)
     p.add_argument("--scans", type=int, default=50)
     p.add_argument("--looked", type=int, default=3)
@@ -72,7 +78,9 @@ def main() -> None:
     p.add_argument("--first", type=int, default=0, help="number of the first scan")
     a = p.parse_args()
 
-    clean, program, truth = program_of(a.way, a.size, a.coils, a.echoes, a.known)
+    clean, program, truth = program_of(
+        a.way, a.size, a.coils, a.echoes, a.known, a.weight
+    )
     inside = truth[1] > 0.5
     part = slice(a.size // 2 - 4, a.size // 2 + 4)
 

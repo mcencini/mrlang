@@ -119,7 +119,8 @@ Checked in `test_uncertainty.py`, on a processor in single precision.
 | `mr.lbfgs` | refused | refused | no derivative by the data |
 | `tools.nlinv`, its coils in `mr.Sense` as kernels or maps | yes | yes | run to its end (`iters=32, alpha_min=1e-2, cg_tol=1e-2` for 16 lines): BART's 8 steps end while the image still changes, and the derivative of the last one is then far off. Also at the end that derivative leaves out the curvature of the model times what is left of the data, see below. Take magnitudes: the phase is shared freely between image and coils |
 | GRAPPA calibration | refused | refused | it has no gradient by its calibration data: take `replicas` with the calibration inside the program |
-| dictionary matching | not checked | not checked | the derivative holds the atom fixed: take `replicas` |
+| `mr.Dictionary.match` | refused | refused | the best atom jumps: its values have no derivative, and what a program returns of them is refused where `check` is on. Either take `replicas`, whose spread has the steps of the dictionary in it, or let `mr.gauss_newton` start at the atom: the fit has a derivative, that of the likeliest values between the atoms |
+| `mr.Dictionary.project`, `priors.InDictionary` | not checked | not checked | the derivative holds the atom fixed, so noise along the atoms' own change is left out: take `replicas` |
 
 What is refused says so and names `replicas`, which runs anything.
 
@@ -199,6 +200,10 @@ deviation from one of them (100 probes, mean of 3 scans) over that of all, insid
 | straight to the samples | 0.7 % | 0.99, 1.00 | 0.82, 0.82 | 95 %, 95 % |
 | | 3.3 % | 0.99, 0.99 | 0.82, 0.83 | 94 %, 94 % |
 | | 9.8 % | 1.01, 1.00 | 0.83, 0.82 | 95 %, 94 % |
+
+With total variation in the reconstruction (`prior`, 60 scans), at weights that take the noise
+of R2 down by 10 to 60 %, the ratios are 1.00 to 1.05, and the intervals hold the mean of all
+scans in 94 to 97 % of the voxels. The bias of the prior is not in them either.
 
 The mean over 8 x 8 voxels, by its gradient: ratio 0.99 to 1.00 for R2 and 0.93 for the
 signal, where 100 scans know the standard deviation to 7 %.
