@@ -261,3 +261,47 @@ def test_the_value_goes_down():
     P = prior("2d", 0.1)
     before, after = P(x), P(P.prox(x.clone(), 1.0))
     assert 0 < float(after) < float(before)
+
+
+def test_contrasts_of_a_brain_from_few_lines():
+    """Six inversion times with a sixth of the lines each, and four coils: HD-PROST's
+    kind of problem.  The structures repeat, as gyri do."""
+    n, contrasts, coils = 64, 6, 4
+    y, x = torch.meshgrid(*[torch.linspace(-1, 1, n)] * 2, indexing="ij")
+    r, angle = torch.hypot(x / 0.8, y / 0.9), torch.atan2(y, x)
+    folds = (r < 0.95) & (r > 0.5) & (torch.sin(10 * angle + 4 * r) > 0)
+    T1 = torch.where(folds, 800.0, 1300.0)
+    times = torch.tensor([50.0, 250, 600, 1100, 2000, 4000])
+    truth = torch.stack([(r < 1) * (1 - 1.9 * torch.exp(-t / T1)) for t in times])
+    truth = truth * torch.exp(1j * (0.8 * x + 0.5 * y * y))
+    at = torch.arange(coils) * 2 * math.pi / coils
+    maps = torch.stack(
+        [
+            torch.exp(-((x - a.cos()) ** 2 + (y - a.sin()) ** 2) / 1.2 + 1j * a)
+            for a in at
+        ]
+    )
+    maps = (maps / maps.abs().square().sum(0).sqrt()).to(torch.complex64)
+    lines = torch.zeros(contrasts, n)
+    density = torch.exp(-(((torch.arange(n) - n / 2) / (n / 5)) ** 2)) + 0.15
+    for one in lines:
+        one[torch.multinomial(density, n // 6, generator=GEN)] = 1
+        one[n // 2 - 2 : n // 2 + 2] = 1
+    mask = lines[:, :, None].expand(contrasts, n, n)
+    A = mr.Sense(maps, (contrasts, n, n), mask=mask)
+    y = A(truth.to(torch.complex64))
+    b = A.H(y + 0.05 * noise(*y.shape) * mask)
+
+    def off_with(P):
+        x = mr.admm(A.N, b, P, iters=15)
+        return float(
+            torch.linalg.vector_norm(x - truth) / torch.linalg.vector_norm(truth)
+        )
+
+    blocks = min(
+        off_with(mr.priors.LocallyLowRank((1, 2), w, block=5, overlapping=True))
+        for w in (0.004, 0.008, 0.016)
+    )
+    similar = off_with(mr.priors.SimilarPatches((1, 2), 0.006, search=8))
+    assert similar < 0.125
+    assert similar < 0.85 * blocks

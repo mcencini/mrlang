@@ -1080,11 +1080,9 @@ class SimilarPatches(Prior):
             return None
         if (search.shape, device) not in self._found:
             found = search.places(device)
-            blank = torch.zeros(
-                [search.shape[a] for a in search.axes],
-                dtype=torch.complex64,
-                device=device,
-            )
+            space = [search.shape[a] for a in search.axes]
+            # Without a threshold the image itself is not read.
+            blank = torch.zeros((), dtype=torch.complex64, device=device).expand(space)
             axes = range(blank.dim())
             how = search.side[-len(axes) :], search.reach[-len(axes) :]
             alone = Search(blank.shape, axes, (), *how, search.step, search.similar)
@@ -1119,7 +1117,7 @@ class SimilarPatches(Prior):
         places = self._places(search, x.device)
         if places is None:
             places = [search.places(x.device) for _ in range(search.images())]
-            search.run(x.clone(), (0.0, 0.0), places=places)
+            search.run(x, (0.0, 0.0), places=places)
         a, b = self._widths(search)
         values, space = 0.0, math.prod(search.n)
         image = x.permute(*search.rest, *search.joint, *search.axes)

@@ -38,7 +38,7 @@ struct Similar {
   cx *along;             // the derivative's argument, which becomes its result; else null
   const float *like;     // (channels, *n): what patches are compared by; null: the image
   uint16_t *places;      // (references, K): numbers of displacements; or null
-  float *counts;         // (*n): in how many patches a voxel is; or null
+  float *counts;         // (*n): in how many patches a voxel is, with a threshold; or null
   const int64_t *joints; // where each joint entry begins
   const int32_t *order;  // displacements, the nearest first
   int64_t n[3], stride[3];
@@ -62,6 +62,8 @@ struct Similar {
     by[1] = number / wide % high - reach[1];
     by[0] = number / wide / high - reach[0];
   }
+  /// Nothing is lowered: the image stays as it is, and only `places` are found.
+  MRLANG_HD bool looks_only() const { return !along && !(t_similar > 0.f) && !(t_joint > 0.f); }
   /// Planes that the references of one plane reach.
   MRLANG_HD int64_t planes() const {
     const int64_t all = 2 * int64_t(reach[0]) + side[0];

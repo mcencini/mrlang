@@ -292,7 +292,8 @@ struct Cpu {
   Cpu(const Similar &p, int threads)
       : p(p), threads(threads), s(p), nz(p.n[0]), ny(p.n[1]), nx(p.n[2]), ry(p.references(1)),
         rx(p.references(2)) {
-    x.make(p.planes(), ny, 2 * p.joint, nx);
+    if (!(p.looks_only() && p.like))
+      x.make(p.planes(), ny, 2 * p.joint, nx);
     if (p.along)
       g.make(p.planes(), ny, 2 * p.joint, nx);
     if (!p.counts)
@@ -336,7 +337,7 @@ struct Cpu {
           for (int64_t i = 0; i < nx && p.back; ++i)
             re[i] /= many[i], im[i] /= many[i];
         }
-        for (int64_t i = 0; i < nx; ++i)
+        for (int64_t i = 0; i < nx && !p.looks_only(); ++i)
           to[i * p.stride[2]] = {0.f, 0.f};
       }
     }
@@ -344,7 +345,7 @@ struct Cpu {
 
   /// No reference to come reaches plane z.
   void leave(int64_t z) {
-    if (p.back)
+    if (p.back || p.looks_only())
       return;
 #pragma omp parallel for num_threads(threads) schedule(static)
     for (int64_t y = 0; y < ny; ++y) {
@@ -522,6 +523,8 @@ struct Cpu {
       for (int64_t r = 0; r < ry; r += ROWS)
         look(z, r, std::min(r + ROWS, ry), found + r * rx * p.K, room);
     }
+    if (p.looks_only())
+      return;
     const int64_t chunk = int64_t(threads) * LANES;
 #pragma omp parallel num_threads(threads)
     for (int64_t from = 0; from < all; from += chunk) {
@@ -562,7 +565,7 @@ struct Cpu {
       for (; left < z - p.reach[0]; ++left)
         leave(left);
       const int64_t upto = std::min(nz, z + p.reach[0] + p.side[0]);
-      for (; entered < upto; ++entered)
+      for (; entered < upto && !(p.looks_only() && p.like); ++entered)
         enter(entered);
       plane(i, with);
     }

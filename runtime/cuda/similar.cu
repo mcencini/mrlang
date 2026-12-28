@@ -488,9 +488,9 @@ int kind(const Similar &p) { return !p.along ? STEP : p.back ? BACK : ALONG; }
 /// Bytes of the parts of a pass's working memory: planes of x, those of g, counts, places.
 void parts(const Similar &p, int64_t *bytes) {
   const int64_t plane = p.n[1] * p.n[2], held = p.planes() * plane;
-  bytes[0] = held * p.joint * sizeof(cx);
+  bytes[0] = p.looks_only() ? 0 : held * p.joint * sizeof(cx);
   bytes[1] = p.along ? bytes[0] : 0;
-  bytes[2] = p.counts ? 0 : held * sizeof(float);
+  bytes[2] = p.counts || p.looks_only() ? 0 : held * sizeof(float);
   bytes[3] = p.places ? 0 : p.references(0) * p.references(1) * p.references(2) * p.K * 2;
 }
 
@@ -511,6 +511,8 @@ void pass(const Similar &p, char *memory, double *slopes, cudaStream_t stream) {
     k_look<<<blocks(p.references(0) * t.many[0] * t.many[1]), threads, t.bytes, stream>>>(
         p, t, room.places);
   }
+  if (p.looks_only())
+    return;
   const int64_t plane = p.n[1] * p.n[2];
   const auto over = [&](int64_t planes) { return blocks((planes * plane + THREADS - 1) / THREADS); };
   const auto leave = [&](int64_t from, int64_t to) {
