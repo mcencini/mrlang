@@ -743,6 +743,7 @@ def test_maps_read_as_they_lie_are_each_slabs_own(
 ):
     """Coil maps not copied into a new order of the axes, for a few coils at a time
     and for kernels that read them in order."""
+    monkeypatch.setattr(_layout, "ORDERED", True)  # with many threads it does not pay
     monkeypatch.setattr(_layout, "SCATTERED", scattered)
     if lines:
         monkeypatch.setenv("MRLANG_LINES", lines)
