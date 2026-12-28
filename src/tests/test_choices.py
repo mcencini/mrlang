@@ -17,6 +17,7 @@ from mrlang import (
     _host,
     _lattice,
     _layout,
+    _linop,
     _runtime,
     _stream,
     _wisdom,
@@ -262,6 +263,27 @@ def test_volumes_against_the_slabs_they_would_run_in(monkeypatch):
     # Few coils: all of them at once.
     few = mr.Sense(maps[:3], mask=torch.ones(64, 64, 64)).N
     assert _choices.calls(few) == [(1, few)]
+
+
+@pytest.mark.parametrize("covers", [False, True])
+def test_a_slab_is_the_same_kernel_as_the_whole(monkeypatch, covers):
+    """One mask for a slab and its adjoint, also where it is written out for a while:
+    a trial gives the arrays of a slab to the kernel of the whole."""
+    monkeypatch.setattr(torch, "get_num_threads", lambda: 4)
+    monkeypatch.setattr(_linop.Spread, "LEAST", 1)
+    maps = torch.ones(20, 64, 64, 64, dtype=torch.complex64)
+    mask = torch.ones(20 if covers else 1, 1, 64, 64)
+    C = mr.Coils(maps, (64, 64, 64))
+    F = mr.FFT(C.oshape, axes=(-3, -2, -1))
+    N = (mr.Sampling(mask if covers else mask[0], C.oshape) @ F @ C).N
+    how = {"device": torch.device("cpu"), "dtype": torch.complex64}
+    text, weights = _linop.form(N, **how)
+    parts = _choices.calls(N)
+    assert len(parts) > 1
+    for _, part in parts:
+        its, given = _linop.form(part, **how)
+        assert its == text
+        assert len(given) == len(weights) == 2
 
 
 def test_what_a_processor_goes_over(monkeypatch):
