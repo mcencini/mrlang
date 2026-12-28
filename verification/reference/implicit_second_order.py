@@ -5,6 +5,7 @@ Real parameters, complex matrices, Hermitian positive-definite ridge system.
 Run: python verification/reference/implicit_second_order.py
 """
 import unittest
+
 import numpy as np
 
 
@@ -74,8 +75,8 @@ def mixed_difference(fn, h):
 
 
 def first_difference(fn, h, axis):
-    return ((fn(h, 0) - fn(-h, 0)) if axis == 1
-            else (fn(0, h) - fn(0, -h))) / (2 * h)
+    diff = fn(h, 0) - fn(-h, 0) if axis == 1 else fn(0, h) - fn(0, -h)
+    return diff / (2 * h)
 
 
 def mixed_loss(x, target):
@@ -85,17 +86,20 @@ def mixed_loss(x, target):
 
 def covariance_jet(J, C):
     j, j1, j2, j12 = J
-    return (j @ C @ adj(j),
-            j1 @ C @ adj(j) + j @ C @ adj(j1),
-            j2 @ C @ adj(j) + j @ C @ adj(j2),
-            j12 @ C @ adj(j) + j1 @ C @ adj(j2)
-            + j2 @ C @ adj(j1) + j @ C @ adj(j12))
+    return (
+        j @ C @ adj(j),
+        j1 @ C @ adj(j) + j @ C @ adj(j1),
+        j2 @ C @ adj(j) + j @ C @ adj(j2),
+        j12 @ C @ adj(j) + j1 @ C @ adj(j2) + j2 @ C @ adj(j1) + j @ C @ adj(j12),
+    )
 
 
 def fixture(seed):
     rng = np.random.default_rng(seed)
+
     def rand(shape, scale):
         return scale * (rng.normal(size=shape) + 1j * rng.normal(size=shape))
+
     A = tuple(rand((5, 3), s) for s in (0.4, 0.2, 0.2, 0.15))
     y = tuple(rand((5,), s) for s in (0.8, 0.3, 0.3, 0.25))
     lam = (1.2, 0.15, -0.19, 0.12)
@@ -109,71 +113,90 @@ class TestReference(unittest.TestCase):
     def assert_close(self, analytic, numerical, tolerance):
         # Absolute-scaled norm, including near-zero derivatives.
         scale = max(1.0, np.linalg.norm(np.asarray(analytic).ravel()))
-        self.assertLessEqual(np.linalg.norm(np.asarray(analytic - numerical).ravel()) / scale,
-                             tolerance)
+        self.assertLessEqual(
+            np.linalg.norm(np.asarray(analytic - numerical).ravel()) / scale, tolerance
+        )
 
     def test_derivatives_and_covariance(self):
         for seed in range(128):
             with self.subTest(seed=seed):
-                A, y, lam, target, C = fixture(seed)
-                K, b = jet(A, y, lam)
-                x = solve_jet(K, b)
-                J = solve_jet(K, tuple(adj(a) for a in A))
-                V = covariance_jet(J, C)
+                self.derivative_fixture(seed)
 
-                def problem(s, t):
-                    return system(evaluate(A, s, t), evaluate(y, s, t), evaluate(lam, s, t))
+    def derivative_fixture(self, seed):
+        A, y, lam, target, C = fixture(seed)
+        K, b = jet(A, y, lam)
+        x = solve_jet(K, b)
+        J = solve_jet(K, tuple(adj(a) for a in A))
+        V = covariance_jet(J, C)
 
-                def direct(s, t):
-                    return np.linalg.solve(*problem(s, t))
+        def problem(s, t):
+            return system(evaluate(A, s, t), evaluate(y, s, t), evaluate(lam, s, t))
 
-                def covariance(s, t):
-                    k, _ = problem(s, t)
-                    j = np.linalg.solve(k, adj(evaluate(A, s, t)))
-                    return j @ C @ adj(j)
+        def direct(s, t):
+            return np.linalg.solve(*problem(s, t))
 
-                def loss(s, t):
-                    d = direct(s, t) - target
-                    return 0.5 * np.real(np.vdot(d, d))
+        def covariance(s, t):
+            k, _ = problem(s, t)
+            j = np.linalg.solve(k, adj(evaluate(A, s, t)))
+            return j @ C @ adj(j)
 
-                for axis in (1, 2):
-                    self.assert_close(x[axis], first_difference(direct, 0.0005, axis), 2e-6)
-                    self.assert_close(V[axis], first_difference(covariance, 0.0005, axis), 2e-6)
-                for analytic, fn in ((x[3], direct), (V[3], covariance), (mixed_loss(x, target), loss)):
-                    self.assert_close(analytic, mixed_difference(fn, 0.001), 4e-6)
-                    self.assert_close(analytic, mixed_difference(fn, 0.0005), 1e-6)
-                # Reversing parameter order must commute for this smooth problem.
-                swap = lambda j: (j[0], j[2], j[1], j[3])
-                self.assert_close(x[3], solve_jet(swap(K), swap(b))[3], 1e-13)
-                self.assert_close(V[3], adj(V[3]), 1e-13)
-                self.assertGreater(np.linalg.eigvalsh(V[0])[0], 0.)
+        def loss(s, t):
+            d = direct(s, t) - target
+            return 0.5 * np.real(np.vdot(d, d))
+
+        for axis in (1, 2):
+            self.assert_close(x[axis], first_difference(direct, 0.0005, axis), 2e-6)
+            self.assert_close(V[axis], first_difference(covariance, 0.0005, axis), 2e-6)
+        for analytic, fn in (
+            (x[3], direct),
+            (V[3], covariance),
+            (mixed_loss(x, target), loss),
+        ):
+            self.assert_close(analytic, mixed_difference(fn, 0.002), 1.6e-5)
+            self.assert_close(analytic, mixed_difference(fn, 0.001), 4e-6)
+            self.assert_close(analytic, mixed_difference(fn, 0.0005), 1e-6)
+
+        # Reversing parameter order must commute for this smooth problem.
+        def swap(j):
+            return j[0], j[2], j[1], j[3]
+
+        self.assert_close(x[3], solve_jet(swap(K), swap(b))[3], 1e-13)
+        self.assert_close(V[3], adj(V[3]), 1e-13)
+        self.assertGreater(np.linalg.eigvalsh(V[0])[0], 0.0)
 
     def test_fixed_algorithm_is_not_converged_algorithm(self):
         for seed in range(128):
             with self.subTest(seed=seed):
-                A, y, lam, target, _ = fixture(seed)
-                K, b = jet(A, y, lam)
-                implicit = solve_jet(K, b)
-                step = 0.05
-                n = 4
-                self.assertLess(step * np.linalg.eigvalsh(K[0])[-1], 2.)
-                finite = fixed_count_jet(K, b, n, step)
+                self.fixed_fixture(seed)
 
-                def direct(s, t):
-                    k, f = system(evaluate(A, s, t), evaluate(y, s, t), evaluate(lam, s, t))
-                    return fixed_count(k, f, n, step)
+    def fixed_fixture(self, seed):
+        A, y, lam, target, _ = fixture(seed)
+        K, b = jet(A, y, lam)
+        implicit = solve_jet(K, b)
+        step = 0.05
+        n = 4
+        self.assertLess(step * np.linalg.eigvalsh(K[0])[-1], 2.0)
+        finite = fixed_count_jet(K, b, n, step)
 
-                def loss(s, t):
-                    d = direct(s, t) - target
-                    return 0.5 * np.real(np.vdot(d, d))
+        def direct(s, t):
+            k, f = system(evaluate(A, s, t), evaluate(y, s, t), evaluate(lam, s, t))
+            return fixed_count(k, f, n, step)
 
-                self.assert_close(finite[0], direct(0., 0.), 1e-13)
-                self.assert_close(finite[3], mixed_difference(direct, 0.0005), 1e-6)
-                self.assert_close(mixed_loss(finite, target), mixed_difference(loss, 0.0005), 1e-6)
-                # Four prescribed updates are deliberately not the same program as a solve.
-                self.assertGreater(np.linalg.norm(finite[3] - implicit[3]), 1e-4)
-                settled = fixed_count_jet(K, b, 800, step)
-                self.assert_close(settled[3], implicit[3], 1e-10)
+        def loss(s, t):
+            d = direct(s, t) - target
+            return 0.5 * np.real(np.vdot(d, d))
+
+        self.assert_close(finite[0], direct(0.0, 0.0), 1e-13)
+        self.assert_close(finite[3], mixed_difference(direct, 0.002), 1.6e-5)
+        self.assert_close(finite[3], mixed_difference(direct, 0.001), 4e-6)
+        self.assert_close(finite[3], mixed_difference(direct, 0.0005), 1e-6)
+        self.assert_close(
+            mixed_loss(finite, target), mixed_difference(loss, 0.0005), 1e-6
+        )
+        # Four prescribed updates are not the same program as a solve.
+        self.assertGreater(np.linalg.norm(finite[3] - implicit[3]), 1e-4)
+        settled = fixed_count_jet(K, b, 800, step)
+        self.assert_close(settled[3], implicit[3], 1e-10)
 
 
 if __name__ == "__main__":
