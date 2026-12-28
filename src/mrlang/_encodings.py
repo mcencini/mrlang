@@ -990,6 +990,15 @@ def _segments_of_blocks(blocks, b, c, form: str) -> LinearOperator:
     return _Block(terms, blocks.iaxis, blocks.oaxis, blocks.inew, blocks.onew)
 
 
+def _of_maps(chain) -> torch.device | None:
+    """Where the coil maps of a product are."""
+    maps = (f for f in chain if isinstance(f, Coils | _coils.CoilKernels))
+    maps = next(maps, None)
+    if maps is None:
+        return None
+    return (maps.kernels if hasattr(maps, "kernels") else as_given(maps)).device
+
+
 def _segments_together(encoding, b, c, form: str) -> LinearOperator | None:
     """``Segmented`` as one operator: the images times ``c`` are a stack
     through one coil loop and one transform (or two, with a wave), and ``b``
@@ -1033,23 +1042,26 @@ def _segments_together(encoding, b, c, form: str) -> LinearOperator | None:
             voxels = math.prod(samples.spatial)
             images = count * math.prod(encoding.ishape) // voxels
             sizes = math.prod(samples.samples), voxels, samples.traj.shape[-1]
-            room = _stream.budget(samples.traj.device)
-            if not extension().segments_stacked(images, *sizes, room):
+            device = samples.traj.device
+            room, card = _stream.budget(device), device.type == "cuda"
+            if not extension().segments_stacked(images, *sizes, room, card):
                 return None
         else:
             largest = max(math.prod(f.oshape) for f in chain)
-            if not extension().segments_in_cache(count, largest):
+            device = _of_maps(chain) or b.device
+            room = _stream.budget(device)
+            # Samples picked one by one: not measured on a card.
+            card = device.type == "cuda" and not isinstance(chain[0], Sampled)
+            if not extension().segments_in_cache(count, largest, room, card):
                 return None
     if isinstance(chain[0], Sampled):
         return _segments_at_positions(chain, b, c)
     if samples is not None:
         device = samples.traj.device
     else:  # an image laid out anew, or its phase, may come before the maps
-        maps = (f for f in chain if isinstance(f, Coils | _coils.CoilKernels))
-        maps = next(maps, None)
-        if maps is None:
+        device = _of_maps(chain)
+        if device is None:
             return None
-        device = (maps.kernels if hasattr(maps, "kernels") else as_given(maps)).device
     b, c = b.to(device), c.to(device)
     while samples and b.dim() - 1 > len(samples.samples) and b.shape[1] == 1:
         b = b.squeeze(1)  # alike for every coil
