@@ -1502,7 +1502,8 @@ def _line_kernel(text: str, plain, libraries=None, prepare=None):
     run.keeps = plain  # what `lines` points at
     # The others do not know the question, and would run.
     knows = all(lib.mrlang_lines_tune(9, 0) >= 0 for lib, _ in found)
-    run.in_place = in_place if "mri.ramp" in text and knows else None
+    answers = "mri.ramp" in text or "mri.fold" in text  # turns.cuh, fold.cu
+    run.in_place = in_place if answers and knows else None
     return run
 
 
