@@ -290,8 +290,10 @@ def test_whole_lines_of_all_items_make_one_kernel(axes, each, monkeypatch):
     how["mask"] = (torch.rand(*sizes, 12, 1) < 0.6).float()
     how["slice_phase"] = unit(SETS, *(sizes if each else ()), 12, 1)
     A = mr.Sense(cplx(SETS, COILS, 12, 16), **how)
-    x = cplx(*A.ishape)
-    assert rel(A.N(x), A.H(A(x))) < 1e-6
+    x, normal, whole = cplx(*A.ishape), A.N, len(made)
+    assert rel(normal(x), A.H(A(x))) < 1e-6
+    # On a processor a series goes image by image, each with a normal of its own.
+    del made[whole:]
     # Another: without a kernel for shared maps those of the first are written out now.
     A = mr.Sense(cplx(SETS, COILS, 12, 16), **how)
     monkeypatch.setattr(_layout, "_one_pass", lambda D, *a: seen.append(D))
