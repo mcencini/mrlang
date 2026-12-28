@@ -178,7 +178,7 @@ struct Side {
 	unsigned adds;
 	List w;
 
-	MRLANG_DEVICE size_t at(unsigned a, unsigned b, unsigned c) const { return ((size_t)a * e1 + b) * e2 + c; }
+	MRLANG_BOTH_MEMBER size_t at(unsigned a, unsigned b, unsigned c) const { return ((size_t)a * e1 + b) * e2 + c; }
 	void beside(const Side& b)
 	{
 		image = (size_t)(b.p - p);
@@ -1696,7 +1696,7 @@ struct AnyFold {
 	Way way;
 	cplx scale;
 
-	MRLANG_DEVICE bool summed(unsigned item) const { return (0 != ((0 == item) ? out.adds : adds)); }
+	MRLANG_BOTH_MEMBER bool summed(unsigned item) const { return (0 != ((0 == item) ? out.adds : adds)); }
 };
 
 /* The weights of a list asked for one by one. */

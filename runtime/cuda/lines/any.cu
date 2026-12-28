@@ -764,7 +764,9 @@ static void shared(const List& all, bool one, bool loads, List* image, List* own
 		real = real || part;
 	}
 
-	for (const auto& [list, to] : { std::pair<std::vector<Listed>*, List*>{ &goes, image }, { &stays, own } }) {
+	const std::pair<std::vector<Listed>*, List*> both[] = { { &goes, image }, { &stays, own } };
+
+	for (const auto& [list, to] : both) {
 
 		if (!loads)
 			std::reverse(list->begin(), list->end());
