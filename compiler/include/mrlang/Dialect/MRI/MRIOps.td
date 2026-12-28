@@ -756,6 +756,38 @@ def MRI_RegularOp : MRI_Op<"regular", [Pure]> {
   }];
 }
 
+def MRI_ReadoutOp : MRI_Op<"readout", [Pure]> {
+  let summary = "A step along one axis of k-space that is a convolution of the image.";
+  let description = [{
+    A matrix `R` along `axis` for which `F^H R F`, `F` the centred transform along that
+    axis, has one number for each distance: `E E^H` from samples off the grid along
+    the axis back to it, as on the ramps of a readout, or the weights of a grid.  `id`
+    says which.
+  }];
+  let arguments = (ins I64Attr:$id, I64Attr:$axis);
+  let results = (outs MRI_LinopType:$result);
+  let assemblyFormat = "$id `along` $axis attr-dict `as` type($result)";
+}
+
+def MRI_ConvolveOp : MRI_Op<"convolve", [Pure]> {
+  let summary = "A convolution of the image by transforms zero-filled along the readout.";
+  let description = [{
+    `F^H (prod weights) R F`, `F` the centred transform over `axes`, for an
+    `mri.readout` `R` along one of them and weights that are alike along that one.
+    It is done with transforms that are not centred, filled with zeros at the end
+    along the axis of `R`, and one function between them:
+    `F^H R F = Z^H G^H diag(d) G Z` (Fessler et al., IEEE Trans Signal Process, 2005,
+    53, 3393).
+  }];
+  let arguments = (ins MRI_LinopType:$readout, Variadic<MRI_LinopType>:$weights,
+                       DenseI64ArrayAttr:$axes);
+  let results = (outs MRI_LinopType:$result);
+  let assemblyFormat = [{
+    $readout (`weights` $weights^)? `over` $axes attr-dict `:` type(operands) `as`
+    type($result)
+  }];
+}
+
 def MRI_BandsOp : MRI_Op<"bands", [Pure]> {
   let summary = "Slices excited together, on equidistant lines.";
   let description = [{

@@ -3,6 +3,7 @@ finite differences, and repeats of the program."""
 
 import ctypes
 import math
+import threading
 import weakref
 
 import card_on_host
@@ -879,6 +880,42 @@ def test_one_image_in_memory_at_a_time(device, monkeypatch, run):
 
 
 # --- what it refuses ------------------------------------------------------------------
+
+
+class Deep(torch.autograd.Function):
+    """``x``, with ``count`` backward passes within each other on the way back.  From 60
+    on PyTorch runs them in another thread, as it does all that lies on a card."""
+
+    @staticmethod
+    def forward(ctx, x, count):
+        ctx.count = count
+        return x.clone()
+
+    @staticmethod
+    def backward(ctx, g):
+        if not ctx.count:
+            Deep.seen.append((threading.get_ident(), Deep.setting()))
+        else:
+            with torch.enable_grad():
+                x = torch.ones(1, requires_grad=True)
+                Deep.apply(x, ctx.count - 1).sum().backward()
+        return g, None
+
+
+def test_settings_reach_backward_passes_in_other_threads():
+    """What a program's derivative is recorded with, and the memory it may take."""
+    from mrlang._autograd import _TRANSPOSING, transposing
+    from mrlang._stream import _SETTINGS
+
+    Deep.seen, Deep.setting = [], lambda: (_TRANSPOSING.get(), _SETTINGS.get().budget)
+    before = Deep.setting()
+    x = torch.ones(1, requires_grad=True)
+    with transposing(), mr.memory(budget="100MiB"):
+        Deep.apply(x, 100).sum().backward()
+    Deep.apply(x, 100).sum().backward()
+    (one, inside), (_, after) = Deep.seen
+    assert one != threading.get_ident()
+    assert inside == (True, 100 * 2**20) and after == before == Deep.setting()
 
 
 def test_a_source_without_a_derivative_is_named(device):
