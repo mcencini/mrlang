@@ -6,11 +6,13 @@ places at hand alone, as ``_places.py`` does for linear solves."""
 
 from __future__ import annotations
 
+import math
 from types import SimpleNamespace
 
 import torch
 
 from . import _items, _layout, _places, _stream
+from ._algebra import _Block
 from ._call import extension
 from ._linop import FFT, Diagonal, LinearOperator, Pad
 from ._nlop import NonlinearOperator
@@ -23,7 +25,7 @@ class _Series(_layout.Flat):
 
     def __init__(self, flats: list[_layout.Flat], shape) -> None:
         first = flats[0]
-        between = torch.stack([f.between for f in flats])[:, None]
+        between = torch.stack([f.between for f in flats])
         how = first.centred, first.corner
         super().__init__(
             *(first.coils, first.order, first.maps, first.pairs, between, how),
@@ -32,6 +34,14 @@ class _Series(_layout.Flat):
         self.count, self._shape = len(flats), tuple(shape)
 
     def around(self, maps: torch.Tensor, between: torch.Tensor) -> LinearOperator:
+        """An image after the other, each by the kernel of a volume that a solve goes
+        through a few places at a time (runtime/cuda/lines/plane.cuh): no line kernel
+        has a pattern for every image beside maps that they share.  Small ones together
+        on a processor."""
+        points = self.coils * maps.shape[1] * math.prod(self.image[1:])
+        if extension().series_apart(maps.device.type == "cuda", points):
+            ones = [(1.0, super(_Series, self).around(maps, w)) for w in between]
+            return _Block(ones, 0, 0, inew=True, onew=True)
         image = (self.count, maps.shape[1], *self.image[1:])
         full = (self.coils, *image)
         wide = (*full[:-2], *between.shape[-2:])
@@ -40,7 +50,7 @@ class _Series(_layout.Flat):
         A = flat @ D
         if self.corner is not None:
             A = flat @ Pad(full, wide, corner=self.corner) @ D
-        return A.H @ Diagonal(between, wide) @ A
+        return A.H @ Diagonal(between[:, None], wide) @ A
 
 
 def _series(normal: LinearOperator) -> _Series | None:
