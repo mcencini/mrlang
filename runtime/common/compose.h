@@ -66,10 +66,13 @@ struct Factor {
 };
 static_assert(sizeof(Factor) == 44 * 8, "the caller counts 44 words to a factor");
 
-/// How weights are stored and read; a conjugate is one more.
-enum Number : unsigned { COMPLEX = 0, REALS = 2, BF16 = 3, PAIRS = 4, REAL_PART = 6, AS_IT_IS = 7 };
+/// How weights are stored and read; a conjugate is one more.  Squares are of real numbers
+/// as they are stored.
+enum Number : unsigned {
+  COMPLEX = 0, REALS = 2, BF16 = 3, PAIRS = 4, REAL_PART = 6, AS_IT_IS = 7, SQUARES = 8, BF16_SQUARES = 9
+};
 inline int64_t bytes_of(unsigned number) {
-  return number / 2 * 2 == COMPLEX ? 8 : number == BF16 ? 2 : 4;
+  return number / 2 * 2 == COMPLEX ? 8 : number == BF16 || number == BF16_SQUARES ? 2 : 4;
 }
 inline unsigned conjugate(unsigned n) { return n < 2 || n == 4 || n == 5 ? n ^ 1u : n; }
 
@@ -1338,6 +1341,21 @@ struct Maker {
     return true;
   }
 
+  /// The same real weight twice, as an operator and its adjoint bring it, is read once.
+  static void squared(std::vector<Weight> *all) {
+    for (size_t k = 0; k < all->size(); ++k)
+      for (size_t j = k + 1; j < all->size(); ++j) {
+        Weight &a = (*all)[k];
+        const Weight &b = (*all)[j];
+        if ((a.number != REALS && a.number != BF16) || a.number != b.number || a.data != b.data ||
+            a.s != b.s || a.step != b.step)
+          continue;
+        a.number = a.number == REALS ? SQUARES : BF16_SQUARES;
+        all->erase(all->begin() + std::ptrdiff_t(j));
+        break;
+      }
+  }
+
   static int64_t top(std::vector<int64_t> &up, int64_t k) {
     while (up[k] != k)
       k = up[k] = up[up[k]];
@@ -1350,6 +1368,10 @@ struct Maker {
     for (size_t s = 0; s < steps; ++s)
       if (!passes(drafts[s], &all[s]))
         return no("images that do not lie at equal distances");
+    for (std::vector<Pass> &step : all)
+      for (Pass &p : step)
+        for (std::vector<Weight> *w : {&p.load.weights, &p.middle, &p.store.weights})
+          squared(w);
     // The images between the passes, numbered: those of array s begin at first[s].
     std::vector<int64_t> first(steps, 0);
     int64_t nodes = 0;

@@ -78,6 +78,8 @@ void times(const cplx* x, const char* w, size_t s, unsigned kind, cplx* y, size_
 	case 4: times<4, ADDS>(x, w, s, y, n); return;
 	case 5: times<5, ADDS>(x, w, s, y, n); return;
 	case 6: times<6, ADDS>(x, w, s, y, n); return;
+	case compose::SQUARES: times<compose::SQUARES, ADDS>(x, w, s, y, n); return;
+	case compose::BF16_SQUARES: times<compose::BF16_SQUARES, ADDS>(x, w, s, y, n); return;
 	default: times<7, ADDS>(x, w, s, y, n);
 	}
 }

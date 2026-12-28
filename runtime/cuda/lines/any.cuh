@@ -40,13 +40,15 @@ MRLANG_DEVICE cplx weighed(cplx v, const char* from, size_t k, unsigned kind)
 	case compose::PAIRS: return cmul(v, pair_of((const __nv_bfloat16*)from, k));
 	case compose::PAIRS + 1: return cmulc(v, pair_of((const __nv_bfloat16*)from, k));
 	case compose::REAL_PART: v.y = 0.f; return v;
+	case compose::SQUARES: { const float w = ((const float*)from)[k]; return cscale(v, w * w); }
+	case compose::BF16_SQUARES: { const float w = widen(((const __nv_bfloat16*)from)[k]); return cscale(v, w * w); }
 	default: return v;
 	}
 }
 
 /* Bytes of a number of a kind (compose::bytes_of, for a card). */
 template <unsigned KIND>
-constexpr size_t SIZE = (compose::COMPLEX == KIND / 2 * 2) ? 8 : (compose::BF16 == KIND) ? 2 : 4;
+constexpr size_t SIZE = (compose::COMPLEX == KIND / 2 * 2) ? 8 : (compose::BF16 == KIND || compose::BF16_SQUARES == KIND) ? 2 : 4;
 
 /* `what` with the kind of a matrix as a constant: asked once for a row and not at every
  * entry. */
@@ -323,6 +325,8 @@ MRLANG_DEVICE bool by_weight(const List& w, const Make& make, const Run& run)
 	case compose::PAIRS: run(make(std::integral_constant<unsigned, compose::PAIRS>{})); return true;
 	case compose::PAIRS + 1: run(make(std::integral_constant<unsigned, compose::PAIRS + 1>{})); return true;
 	case compose::AS_IT_IS: run(make(std::integral_constant<unsigned, compose::AS_IT_IS>{})); return true;
+	case compose::SQUARES: run(make(std::integral_constant<unsigned, compose::SQUARES>{})); return true;
+	case compose::BF16_SQUARES: run(make(std::integral_constant<unsigned, compose::BF16_SQUARES>{})); return true;
 	default: return false;
 	}
 }
@@ -1214,7 +1218,8 @@ __global__ MRLANG_REGISTERS(Heavy) void any_side_kernel(Cube m, const cplx* tabl
 {
 	extern __shared__ __align__(16) unsigned char smem[];
 
-	for (unsigned c = 0; c < ops.coils; c++) {
+	/* On the way in every item has a volume of its own. */
+	for (unsigned c = 0; c < (FORWARD ? 1 : ops.coils); c++) {
 
 		if (c > 0)
 			__syncthreads();
