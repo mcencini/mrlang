@@ -40,6 +40,7 @@ struct float2 {
 struct float4 {
   float x, y, z, w;
 };
+inline int __ffsll(long long x) { return __builtin_ffsll(x); }
 inline float2 make_float2(float x, float y) { return {x, y}; }
 inline float4 make_float4(float x, float y, float z, float w) { return {x, y, z, w}; }
 using cudaStream_t = void *;

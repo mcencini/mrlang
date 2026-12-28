@@ -851,6 +851,7 @@ def catalog() -> list[mr.LinearOperator]:
         for s in (False, True):
             ops.append(_columned((2, 2, 2), matrix=matrix, kernels=True, scaled=s))
     ops += _folded_kernels()
+    ops += boundary_catalog(ops)  # plain kernels also cover declined line schedules
     return completed(ops)
 
 
@@ -1050,6 +1051,47 @@ def made_catalog() -> list[mr.LinearOperator]:
         S = mr.Diagonal(r(*small), image)  # one over the root sum of squares (nlinv)
         ops += [N, S @ N @ S]
     return ops
+
+
+def boundary_catalog(ops) -> list[mr.LinearOperator]:
+    """Dense leading-axis contractions at either end of spatial line chains.
+
+    Derive the ABI from existing chains, without adding acquisition-specific
+    forms. The compiler decides which shapes its boundary lowering accepts.
+    """
+    from mrlang._linop import _Adjoint, _Compose, same
+
+    result = []
+    for op in ops:
+        factors = list(op._factors())
+        if len(factors) < 3:
+            continue
+        last, first = factors[0], factors[-1]
+        load = first if type(first) is mr.Coils else None
+        store = last.op if isinstance(last, _Adjoint) else None
+        if type(store) is not mr.Coils:
+            store = None
+        if load is None and store is None:
+            continue
+        C = load if load is not None else store
+        d = len(C.ishape)
+        if d not in (2, 3) or tuple(C.oshape[1:]) != C.ishape:
+            continue
+        if load is not None and store is not None and not same(load, store):
+            continue
+        transforms = [f.op if isinstance(f, _Adjoint) else f for f in factors]
+        axes = {tuple(f.axes) for f in transforms if type(f) is mr.FFT}
+        if len(axes) < 2 or any(0 in a for a in axes):
+            continue
+        if any(isinstance(f, mr.Mix) for f in transforms):
+            continue  # independent coefficients and middle matrices come later
+        M = mr.Mix(c(C.oshape[0], 2, *C.ishape), (2, *C.ishape), axis=0)
+        if load is not None:
+            factors[-1] = M
+        if store is not None:
+            factors[0] = M.H
+        result.append(_Compose(factors, simple=True))
+    return result
 
 
 def line_catalog() -> list[mr.LinearOperator]:
