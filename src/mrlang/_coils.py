@@ -498,7 +498,9 @@ def read_maps(maps, kernels, spatial) -> torch.Tensor | KernelMaps:
     """What ``kernels=`` of an encoding asks for: ``maps`` themselves, the
     kernels they are, or kernels of the size it gives made from them."""
     if isinstance(maps, CoilKernels):
-        return maps_of(maps)
+        # With what they were computed from, which its programs do not know.
+        live = maps.__dict__.get("_live") or (maps.kernels, maps.scale)
+        return KernelMaps(live[0], maps.spatial, maps.oversampling, live[1])
     if kernels is False or kernels is None:
         return maps
     if kernels is True:

@@ -117,8 +117,10 @@ Checked in `test_uncertainty.py`, on a processor in single precision.
 | `mr.Unrolled`, `mr.FixedPoint`, `mr.pridu` | yes | yes | of all that has a gradient in C++, networks included; also where a few places are solved after others. Not along what is learned. A few steps of ADMM with total variation keep many differences close to the threshold, where first order is short: an ellipse of 128 x 128 with noise of a fifth of the threshold had a median standard deviation 26 % too low, and `linearity` 0.6 |
 | `LocallyLowRank`, `LocallySparse` whose blocks give the middle of what they read, in the steps above | yes | refused | only the transpose is written |
 | `mr.lbfgs` | refused | refused | no derivative by the data |
-| GRAPPA calibration | not checked | not checked | refuses a gradient by its calibration data itself |
-| dictionary matching | not checked | not checked | the derivative holds the atom fixed: take `replicas` |
+| `tools.nlinv`, its coils in `mr.Sense` as kernels or maps | yes | yes | run to its end (`iters=32, alpha_min=1e-2, cg_tol=1e-2` for 16 lines): BART's 8 steps end while the image still changes, and the derivative of the last one is then far off. Also at the end that derivative leaves out the curvature of the model times what is left of the data, see below. Take magnitudes: the phase is shared freely between image and coils |
+| GRAPPA calibration | refused | refused | it has no gradient by its calibration data: take `replicas` with the calibration inside the program |
+| `mr.Dictionary.match` | refused | refused | the best atom jumps: its values have no derivative, and what a program returns of them is refused where `check` is on. Either take `replicas`, whose spread has the steps of the dictionary in it, or let `mr.gauss_newton` start at the atom: the fit has a derivative, that of the likeliest values between the atoms |
+| `mr.Dictionary.project`, `priors.InDictionary` | not checked | not checked | the derivative holds the atom fixed, so noise along the atoms' own change is left out: take `replicas` |
 
 What is refused says so and names `replicas`, which runs anything.
 
@@ -165,7 +167,58 @@ with a sparse `mr.irgnm`; 8 and 63 s with `mr.admm` inside. Median standard devi
 `bench/uncertainty.py` runs both on a processor or a card. Not measured yet: a card, tight
 budgets.
 
+## Coils found in the same data
+
+A program that finds its coils and uses them has the scan's noise twice. Nothing has to be
+declared for it: `y` is one source, whatever reads it. Simulated, 6 smooth coils:
+
+| | standard deviation of the image, in that of a real number of `y` |
+|---|---|
+| 48 x 48, every second line and 16 middle ones, noise 2e-3: scan alone | 1.80 |
+| the same, coils from the same data, 60 repeats | 1.80 (the coils alone: 0.03) |
+| 32 x 32, every second line, coils from a scan with ten times its noise: scan alone | 2.25 |
+| the same, both, 200 repeats | 3.66 |
+| the same, both, `probes` | 3.45 |
+
+So maps as smooth as those of `nlinv` add little to the noise of an image unless their data are
+much noisier than it. The 6 % are the derivative of the Gauss-Newton step: for the coils' part
+alone it is 18 % off a difference of two runs, with any size of the difference. `linearity`
+shows it (0.19 and 0.27).
+
+## One scan against many
+
+`bench/uncertainty_scans.py`: maps of R2 and of the signal's size from a simulated multi-echo
+scan, 32 x 32, 6 echoes, 6 coils, every second line and 16 middle ones, the coils by `nlinv`
+from the first echo inside the program. 100 scans, each with its own noise; the standard
+deviation from one of them (100 probes, mean of 3 scans) over that of all, inside the object:
+
+| | noise of R2 | ratio R2, signal | correlation of the two, one scan and all | 95 % intervals that hold the mean of all, R2 and signal |
+|---|---|---|---|---|
+| reconstruction, then fit | 0.7 % | 1.01, 1.00 | 0.85, 0.85 | 95 %, 95 % |
+| | 3.5 % | 0.99, 1.00 | 0.84, 0.85 | 94 %, 95 % |
+| | 10.6 % | 1.00, 1.00 | 0.85, 0.85 | 95 %, 95 % |
+| straight to the samples | 0.7 % | 0.99, 1.00 | 0.82, 0.82 | 95 %, 95 % |
+| | 3.3 % | 0.99, 0.99 | 0.82, 0.83 | 94 %, 94 % |
+| | 9.8 % | 1.01, 1.00 | 0.83, 0.82 | 95 %, 94 % |
+
+With total variation in the reconstruction (`prior`, 60 scans), at weights that take the noise
+of R2 down by 10 to 60 %, the ratios are 1.00 to 1.05, and the intervals hold the mean of all
+scans in 94 to 97 % of the voxels. The bias of the prior is not in them either.
+
+The mean over 8 x 8 voxels, by its gradient: ratio 0.99 to 1.00 for R2 and 0.93 for the
+signal, where 100 scans know the standard deviation to 7 %.
+
+An interval is for noise alone. The coils that `nlinv` finds are a little off with any noise,
+and so is the size of the signal: with the least noise by 2.3 to 2.5 standard deviations of a
+voxel, and the intervals held the true signal in 64 to 66 % of the voxels, and never for the
+mean of the region. With the true coils both are as they should be (95 %, and 92 to 96 %). R2,
+in which the coils cancel, was hardly touched.
+
+`linearity` is over the whole image: with the most noise it was 3 and 8 for R2, from the voxels
+beside the object, while the ratio inside was right.
+
 ## Next
 
 - Choosing between probes and replicas by cost, several draws at once, a budget (M5).
-- Calibration inside the program: coil maps from the same data (M4).
+- The derivative of a converged Gauss-Newton fit with the curvature it leaves out, and other
+  calibrations inside the program (M4): field maps, shared by several scans.
