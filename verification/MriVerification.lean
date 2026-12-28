@@ -7,6 +7,7 @@ import MriVerification.ShortTransforms
 import MriVerification.Convolutions
 import MriVerification.Uncertainty
 import MriVerification.Sensitivities
+import MriVerification.FixedPointError
 import MriVerification.Passes
 
 -- Review trusted axioms explicitly in CI. The guarded commands also reject
