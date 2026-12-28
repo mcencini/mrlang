@@ -251,6 +251,23 @@ def test_signal_and_derivative_are_those_of_pytorch(model, device):
     assert rel(f.adjoint(x, v[1:].to(device), 1, add_to=half), g) < 2e-6
 
 
+def test_a_matrix_too_long_for_a_card_comes_by_columns(device, monkeypatch):
+    for model in (two_sodium_pools, regression):
+        x = numbers(*VOXELS, EQUATIONS[model]).to(device)
+        f = _formula.read(model, x)
+        J = f.matrix(x)
+        with monkeypatch.context() as few:
+            few.setattr(_formula, "_most", lambda kind, tables: 0)
+            assert rel(f.matrix(x), J) < 1e-6
+
+
+def test_one_unknown_may_be_taken_as_the_first_or_the_last():
+    f = _formula.read(
+        lambda p: p[..., :1] * torch.exp(-p[..., -1:] * TE), numbers(5, 1)
+    )
+    assert f is not None
+
+
 def test_a_large_matrix_is_one_step():
     """Not one for each of its numbers, and with the gradient there is one, too."""
     x = numbers(4, 6, 4)

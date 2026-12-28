@@ -216,7 +216,14 @@ class Formula:
         J = torch.empty(shape, dtype=torch.complex64, device=x.device)
         if bool((self.outputs[:, 1] < 0).any()):
             J.zero_()
-        self._run(MATRIX, 0, self.contrasts, x.shape[:-1], x=x, J=J)
+        at = 0, self.contrasts, x.shape[:-1]
+        registers = self.program(MATRIX, *at[:2]).sizes[2]
+        if registers <= _most(x.device.type, len(self.tables)):
+            self._run(MATRIX, *at, x=x, J=J)
+            return J
+        # A column at a time, whose program is one that `_read` has looked at.
+        for k, one in enumerate(torch.eye(self.unknowns, device=x.device)):
+            self._run(PRODUCT, *at, x=x, d=one.expand(x.shape), y=J[:, k])
         return J
 
 

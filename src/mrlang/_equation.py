@@ -1000,8 +1000,8 @@ def _(func, a, dim, index):
 def _(func, a, dim=0, start=None, end=None, step=1):
     dim %= a.dim()
     whole = range(a.shape[dim])[slice(start, end, step)]
-    if len(whole) == a.shape[dim] and step == 1:
-        return a
+    if len(whole) == a.shape[dim] and step == 1:  # PyTorch wants another tensor
+        return _moved(a, lambda p: p, a.shape, a.voxels)
     dim = _own(a, dim)
     at = torch.tensor(list(whole), dtype=torch.int64)
     shape = [len(whole) if i == dim else n for i, n in enumerate(a.shape)]
