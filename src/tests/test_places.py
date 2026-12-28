@@ -707,7 +707,7 @@ def test_a_card_takes_places_apart_where_that_is_faster(kind, shape, whole, few)
     flat = _layout._flat(N)
     solve = True, 1, 10, 4.0, 30 << 30
     phased = kind == "phase"
-    at, size = extension().places((flat.said(phased),), (), (), solve, 0, -1)
+    at, size = extension().places((flat.said(phased),), (), (), solve, -1, -1)
     assert at == 0 and size > 0
     parts = -(-flat.image[0] // size)
     apart = parts * seconds(flat.around(flat.room(size, "meta"), flat.between))
@@ -721,9 +721,20 @@ def test_a_card_takes_places_apart_where_that_is_faster(kind, shape, whole, few)
 
 def test_a_card_fills_itself_with_places_of_a_sum():
     """Not one place after the other, as there was no end to what they save."""
-    said = (2, 0, 1), (192, 192, 192), 32, 1, 0, 0, True, True
+    said = (2, 0, 1), (192, 192, 192), 32, 1, 0, 0, True, True, False
     solve = True, 1, 10, 4.0, 30 << 30
-    assert extension().places((said,), (), (), solve, 0, -1) == (0, 48)
+    assert extension().places((said,), (), (), solve, -1, -1) == (0, 48)
+
+
+@pytest.mark.parametrize("asked, size", [(-1, 0), (0, 0), (1, 48), (6, 6)])
+def test_a_card_keeps_a_regular_pattern_whole_unless_asked(asked, size):
+    """Its short transforms are of whole volumes; and few products are not worth it."""
+    said = (2, 0, 1), (192, 192, 192), 32, 1, 0, 0, False, False, True
+    solve = True, 1, 10, 4.0, 30 << 30
+    assert extension().places((said,), (), (), solve, asked, -1)[1] == size
+    assert extension().fits(said, solve, asked, -1) == size
+    few = True, 1, 3, 4.0, 30 << 30
+    assert extension().places((said,), (), (), few, asked, -1)[1] == 0
 
 
 def test_the_choice_of_a_card_is_made_once_for_an_operator(monkeypatch):
