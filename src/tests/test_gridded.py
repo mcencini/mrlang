@@ -247,6 +247,60 @@ def test_a_basis_and_its_rows(points, built, spatial):
     assert calls == (["gather"] * 3 + ["spread"] * 3) * 2
 
 
+@pytest.mark.parametrize("storage", [None, torch.bfloat16])
+@pytest.mark.parametrize("segmented", [False, True])
+def test_coefficient_map_banks(points, built, forms, storage, segmented):
+    """The gridded load/store must read the coefficient's map, not materialize coils.
+
+    Each of the four AOT boundary forms is exercised with 32 fresh seeds;
+    A, A.H and A.H A are compared with the explicitly written double sum.
+    """
+    first_seed = 941300 + 32 * (2 * int(segmented) + int(storage is not None))
+    for seed in range(first_seed, first_seed + 32):
+        rng = np.random.default_rng(seed)
+        spatial = tuple(int(k) for k in rng.choice([8, 10, 12], 3))
+        coils, rank = (int(k) for k in rng.integers(2, 5, size=2))
+        frames, per = (int(k) for k in rng.integers(2, 5, size=2))
+        scan = Scan(
+            points, spatial, count=frames * per, seed=seed, touch=bool(seed % 2)
+        )
+        maps = scan.noise(coils, rank, *spatial)
+        # The reference sees exactly the stored pairs, not an unrounded bank.
+        if storage is not None:
+            maps = torch.view_as_complex(torch.view_as_real(maps).to(storage).float())
+        weights, basis = scan.noise(scan.count), scan.noise(rank, frames)
+        C = mr.Coils(maps, (rank, *spatial), storage)
+        if segmented:
+            phase = scan.noise(rank, *spatial)
+            first = C @ mr.Multiply(phase, spatial)
+            x = scan.noise(*spatial)
+        else:
+            first, x = C, scan.noise(rank, *spatial)
+        A = scan.operator(first, coils, weights, basis)
+        N = normal(A)
+        rows = (basis.repeat_interleave(per, 1) * weights).to(torch.complex128)
+        bank = maps.to(torch.complex128)
+        if segmented:
+            bank = bank * phase.to(torch.complex128)
+        want = (scan.exact(bank * x.to(torch.complex128)) * rows).sum(1)
+
+        data = scan.noise(coils, scan.count)
+        axes = (0, 1) if segmented else 0
+        adjoint = (bank.conj() * scan.exact_back(data[:, None] * rows.conj())).sum(axes)
+        both = (bank.conj() * scan.exact_back(want[:, None] * rows.conj())).sum(axes)
+        for op, given, reference, expected_calls in (
+            (A, x, want, ["gather"] * (coils * rank)),
+            (A.H, data, adjoint, ["spread"] * (coils * rank)),
+            (N, x, both, (["gather"] * rank + ["spread"] * rank) * coils),
+        ):
+            # This is the actual library's catalogue identity, not merely a
+            # kernel that would work if a user compiled it on demand.
+            assert form(op, even=True, device=torch.device("cuda"))[0] in forms
+            got, calls = scan.run(built, op, given, threads=32)
+            assert calls == expected_calls, seed
+            assert off(got, reference) < 1e-3, seed
+
+
 @pytest.mark.parametrize("spatial", VOLUMES[1:2])
 def test_segments_of_a_field_map(points, built, spatial):
     """One image, a phase for every segment at the voxels and at the samples."""
@@ -298,6 +352,9 @@ def _encodings(scan):
     basis = scan.noise(3, 12)
     F = mr.NUFFT(frames, (2, 3, *n), w.reshape(12, -1), basis=basis, **how)
     yield "a basis", F @ mr.Coils(maps[:, None], (3, *n))
+    bank_each = scan.noise(2, 3, *n)
+    yield "maps a coefficient", F @ mr.Coils(bank_each, (3, *n))
+    yield "pairs a coefficient", F @ mr.Coils(bank_each, (3, *n), torch.bfloat16)
     F = mr.NUFFT(frames, (1, 3, *n), basis=basis.real, **how)
     yield "a basis, one coil", F @ mr.Coils(maps[:1, None], (3, *n))
     F = mr.NUFFT(k, (2, 3, *n), w, basis=b, **how)
@@ -314,6 +371,8 @@ def _encodings(scan):
 NAMES = [
     *("images", "one image", "coils", "no weights", "one coil", "16 bits"),
     *("a basis", "a basis, one coil", "segments"),
+    "maps a coefficient",
+    "pairs a coefficient",
     *("made maps", "made maps, scaled", "made maps, segments"),
 ]
 

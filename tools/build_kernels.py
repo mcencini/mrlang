@@ -1010,9 +1010,13 @@ def grid_catalog() -> list[mr.LinearOperator]:
 
     for storage in (None, torch.bfloat16):
         add(mr.Coils(c(2, *small), small, storage))
-        C = mr.Coils(c(2, 1, *small), (rank, *small), storage)
-        add(C, c(rank, 4))
-        add(C @ mr.Multiply(c(rank, *small), small), c(rank, 4))
+        # A map can be shared by all coefficients or have its own value for
+        # each. The same gridded first/last pass reads the coefficient stride;
+        # the two static weight layouts need their own AOT form, not a cut.
+        for maps in (c(2, 1, *small), c(2, rank, *small)):
+            C = mr.Coils(maps, (rank, *small), storage)
+            add(C, c(rank, 4))
+            add(C @ mr.Multiply(c(rank, *small), small), c(rank, 4))
     add(None)
     add(None, c(rank, 4))
     phases = mr.Multiply(c(rank, *small), small)
