@@ -107,7 +107,14 @@ def host_units(work: pathlib.Path) -> list[pathlib.Path]:
         corner = "{corner}" in form
         text = unit.read_text()
         fold = any(f'"{n}.cuh"' in text for n in LINED)
-        if corner or fold or "flat = same" in text or "MRLANG_LINES_CALLBACKS" in text:
+        boundary = '"../../common/line_boundary.h"' in text
+        if (
+            corner
+            or fold
+            or boundary
+            or "flat = same" in text
+            or "MRLANG_LINES_CALLBACKS" in text
+        ):
             units.append(unit)
         else:
             unit.unlink()
