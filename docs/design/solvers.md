@@ -49,7 +49,10 @@ of the program takes `randshift=False` or an unrolled network.
 **`D` in C++.** For wavelets, both kinds of blocks and averages of them (`priors.Slope`)
 the solver takes `D` or its transpose at the solution itself, by the functions that the
 layers use for their gradients (`prox_back`), with the solver's random shifts: nothing
-is recorded and no step goes through Python. A gradient of 40 steps then takes about as
+is recorded and no step goes through Python. For a wavelet on a card, the two coefficient
+arrays of the derivative suffice: while the point is transformed, the other one holds
+the intermediate low bands, so the point stays exactly the same for every application
+of `D`. A gradient of 40 steps then takes about as
 long as its solve. 384 x 384, eight coils, one CPU core, gradient by PyTorch's record of
 the step / by C++ / the solve, in ms: wavelets in FISTA 592 / 349 / 305, in ADMM
 1490 / 1164 / 1114; blocks 374 / 300 / 257 and 1271 / 1051 / 1116. A step of the user's
@@ -575,6 +578,27 @@ ms each. Joining any two of its passes, or the prior's with the first of them, s
 
 FISTA from a zero start makes one product less than it has iterations: the first is of
 zeros. This holds for the solves behind its gradients too, which start there.
+
+### Residual tolerances across independent places
+
+When a solve is split along an independent axis, the sum of the squared
+residuals of the committed parts must meet the full relative tolerance.
+For a part committing k of n places, with full right-hand-side norm B
+and local norm b, ask for a relative tolerance of
+`tol * sqrt(k/n) * B / b`. The shares k/n sum to one even when the last
+part is widened backwards to reuse a fixed-size operator. The local
+residual norm bounds the residual of the committed subset.
+
+The native loop (`runtime/parts.h::Cut`) zero-fills the already solved
+prefix of that final tile and only writes back its fresh suffix.
+The Python fallback and recorded-part path (`_items.limit`) instead
+solve the full overlap and overwrite it with the last result; the
+preceding part then commits only its prefix. Both allocate by the
+number of *committed*, not allocated, places. The full local right-hand
+side norm remains the normalization; neither the requested tolerance
+nor the fixed-width kernel is changed. Previously both loops allocated
+a full-width tolerance share even to a partial contribution. In a
+5-place solve at width 4 that allowed a sum of squared shares of 8/5.
 
 ### A stack of images
 

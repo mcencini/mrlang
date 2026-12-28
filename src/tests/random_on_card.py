@@ -26,6 +26,7 @@ import os
 import pathlib
 import random
 import re
+import subprocess
 import sys
 import tempfile
 import time
@@ -50,6 +51,9 @@ DEVICE = "cuda"
 #: Also test thin volumes, coils as kernels with unsupported lengths or ranks,
 #: and packed readout weights when plane callbacks are disabled (700652).
 FIXED = [*range(72), 615166, 615164, 700043, 700652]
+#: Cases that were wrong with a switch only, right without it.  A library reads its
+#: switches once, so each runs in a process of its own.
+SWITCHED = {700652: {"MRLANG_PLANES": "0"}}
 KINDS = ["slices", "cine", "volume", "stack", "lines", "basis", "cine", "radial"]
 KINDS += ["slices", "wave", "lines", "coefficients", "shots", "stack", "volume", "flat"]
 
@@ -293,6 +297,21 @@ class Turn:
             self.file = None
 
 
+def lacking(seed):
+    """The switches of a case that this process was not started with."""
+    asked = SWITCHED.get(seed, {})
+    return {k: v for k, v in asked.items() if os.environ.get(k) != v}
+
+
+def switched(seed):
+    """A case in a process that has its switches: whether it passed."""
+    here = [sys.executable, os.path.abspath(__file__)]
+    env = {**os.environ, **lacking(seed)}
+    print(f"{seed} with {lacking(seed)}:", flush=True)
+    run = [*here, str(seed), "--device", DEVICE]
+    return subprocess.run(run, env=env).returncode == 0
+
+
 def off_by(seed):
     """Every number of a case that is further off than allowed."""
     parts = [("encoding", encodings.differences), ("solve", solves.gap)]
@@ -345,6 +364,11 @@ def main():
         if args.minutes and time.time() - began > 60 * args.minutes:
             break
         turn.take()
+        if lacking(seed):
+            done += 1
+            if not switched(seed):
+                failed[seed] = "in a process of its own, above"
+            continue
         fused, plain = handed_over()
         t, says, seconds = time.perf_counter(), [], {}
         try:
