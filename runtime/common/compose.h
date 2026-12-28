@@ -1227,6 +1227,9 @@ struct Maker {
         const int64_t part = owner[which++];
         bool same = s > 0 && s + 1 < steps && p.load.step == p.store.step && p.count == many_out(p) &&
                     p.first == p.then && p.kind != Pass::PICK;
+        // Long on both sides: a part of the rows is written, then all is read once more.
+        if (p.matrices.size() == 1 && std::min(p.count, p.rows) > limits.most)
+          same = false;
         if (s > 0) {
           for (int64_t c = 0; c < p.count; ++c)
             ++readers[first[s - 1] + p.load.image + c * p.load.step];
