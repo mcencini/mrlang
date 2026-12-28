@@ -5,7 +5,7 @@ import math
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _apply, _items, _layout, priors
+from mrlang import _apply, _coils, _items, _layout, priors
 from mrlang._call import extension
 
 FRAMES = 5
@@ -338,3 +338,53 @@ def test_parts_of_a_series_overlap_little():
     items = extension().items
     assert items(8, each, True, (False, 4, 20, 4.0, 0), -1) == 2
     assert items(9, each, True, (False, 4, 20, 4.0, 0), -1) == 3
+
+
+@pytest.mark.parametrize("back", [1, 2, 3])
+@pytest.mark.parametrize("scaled", [False, True])
+def test_maps_kept_as_kernels_at_one_place(back, scaled):
+    spatial = (6, 9, 10)
+    scale = 1 + rand(*spatial) if scaled else None
+    C = _coils.CoilKernels(
+        cplx(4, 3, 2, 5), (2, *spatial), 2.0 if scaled else 1.0, scale
+    )
+    x = cplx(2, *spatial)
+    one = _coils.kernels_at(C, back, 4)
+    whole, part = C(x).select(-back, 4), one(x.select(-back, 4))
+    assert (part - whole).norm() < 1e-6 * whole.norm()
+
+
+@pytest.mark.parametrize("lead", [(), (3,)])
+def test_kernels_of_maps_beside_an_axis_of_length_one(lead):
+    shape = (*lead, 24, 1, 20)
+    maps = mr.kernels_to_maps(cplx(4, 5, 1, 8), shape[-3:])
+    kept = _coils.KernelMaps(cplx(4, 5, 1, 8), shape[-3:])
+    mask = (rand(24, 1, 20) > 0.4).float()
+    x = cplx(*shape)
+    with torch.no_grad():
+        for C in (_coils.coils_of(kept, shape), _coils.coils_of(maps, shape)):
+            A = mr.Sampling(mask, (4, *shape)) @ mr.FFT((4, *shape), (-3, -1)) @ C
+            short = _items.without_ones(A.N, x.device, torch.complex64)
+            want = A.H(A(x))
+            assert (A.N(x) - want).norm() < 1e-5 * want.norm()
+            assert short is None or (short(x) - want).norm() < 1e-5 * want.norm()
+
+
+@pytest.mark.parametrize("frames", [6, 7])
+@pytest.mark.parametrize("given", [False, True])
+def test_generalized_variation_of_a_series_a_few_at_a_time(frames, given, monkeypatch):
+    shape = (frames, 18, 20)
+    A = mr.Sense(cplx(4, 18, 20), mask=(rand(*shape) > 0.4).float(), image_shape=shape)
+    b, prior = A.H(A(cplx(*shape))), priors.TotalGeneralizedVariation((-2, -1), 0.01)
+    x0 = cplx(*shape, seed=5) if given else None
+    held = None if x0 is None else x0.clone()
+
+    def solve():
+        return mr.admm(A.N, b, prior, iters=8, cg_iters=5, x0=x0)
+
+    monkeypatch.setenv("MRLANG_PLACES", "0")
+    whole = solve()
+    monkeypatch.setenv("MRLANG_PLACES", "3")
+    few = solve()
+    assert (few - whole).norm() < 1e-4 * whole.norm()
+    assert x0 is None or torch.equal(x0, held)
