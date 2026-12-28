@@ -61,7 +61,7 @@ def jacobian(d, b):
 
 def apply(j, v, transpose=False):
     if transpose:
-        j = tuple(zip(*j))
+        j = tuple(zip(*j, strict=True))
     return complex(*(row[0] * v.real + row[1] * v.imag for row in j))
 
 
@@ -106,9 +106,9 @@ def validate_oracle(seed, cases):
             for direction in (1, 1j, vi):
                 expected = apply(ji, direction)
                 for f in (solution, plain_iteration):
-                    fd = (
-                        f(di, bi + eps * direction) - f(di, bi - eps * direction)
-                    ) / (2 * eps)
+                    fd = (f(di, bi + eps * direction) - f(di, bi - eps * direction)) / (
+                        2 * eps
+                    )
                     close(fd, expected, rtol=2e-5, atol=2e-7)
             close(
                 (wi.conjugate() * apply(ji, vi)).real,
@@ -123,7 +123,8 @@ def validate_oracle(seed, cases):
         for di, bi, ci, si in zip(d, b, c, std, strict=True):
             for direction in (1, 1j):
                 columns.append(
-                    si * ci
+                    si
+                    * ci
                     * (
                         solution(di, bi + eps * direction)
                         - solution(di, bi - eps * direction)
@@ -145,10 +146,9 @@ def test_closed_form_oracle():
 
 
 def test_native_fixed_point_against_reference():
+    import mrlang as mr
     import pytest
     import torch
-
-    import mrlang as mr
     from mrlang._runtime import moments_library
     from mrlang.uncertainty import Noisy, _Sensitivity, covariance
 
@@ -171,9 +171,7 @@ def test_native_fixed_point_against_reference():
         tb, tv, tw, tc, ts = image(b), image(v), image(w), real(c), real(std)
         b, c, std = (t.flatten().tolist() for t in (tb, tc, ts))
         j = [jacobian(di, bi) for di, bi in zip(d, b, strict=True)]
-        expected_image = image(
-            [solution(di, bi) for di, bi in zip(d, b, strict=True)]
-        )
+        expected_image = image([solution(di, bi) for di, bi in zip(d, b, strict=True)])
 
         def derivative(direction, transpose=False, blocks=j):
             return image(
