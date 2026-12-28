@@ -273,6 +273,8 @@ struct Maker {
       if (f[k].kind == Factor::END)
         continue;
       least = std::min({least, f[k].in_rank, f[k].out_rank});
+      if (f[k].kind == Factor::MATRIX) // without a transform the axes behind it are the grid
+        least = std::min(least, std::max<int64_t>(f[k].in_rank - f[k].axis - 1, 1));
       if (f[k].kind == Factor::TRANSFORM)
         for (int64_t a = 0; a < f[k].in_rank; ++a)
           if (f[k].axes[a])
