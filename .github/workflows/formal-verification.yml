@@ -43,7 +43,7 @@ jobs:
       - name: Check proofs with pinned Mathlib
         run: |
           lean --version
-          lake exe cache get Mathlib.Data.Complex.Basic \
+          lake exe cache get Mathlib.Data.Complex.Module \
             Mathlib.Algebra.BigOperators.Ring.Finset \
             Mathlib.Algebra.BigOperators.Group.Finset.Sigma \
             Mathlib.Algebra.Star.BigOperators \

@@ -318,7 +318,7 @@ def _factor(
     elif isinstance(g, Multiply):
         kind, flags = MULTIPLY, PAIRS * g.pairs | SERVES * g._each
         # Maps may still have to be made (CoilKernels): not asked for.
-        rank = as_given(g).dim() if into == onto else onto
+        rank = as_given(g).dim() - g.pairs if into == onto else onto
     elif isinstance(g, Mix):
         kind, flags, axis = MIX, PACKED * g.packed, g.axis
         w = as_given(g)

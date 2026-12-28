@@ -1,5 +1,7 @@
 import MriVerification.StridedMaps
 import MriVerification.SubspaceGram
+import MriVerification.PlaceLanes
+import MriVerification.ProductRules
 
 -- Review trusted axioms explicitly in CI. The guarded commands also reject
 -- a changed assumption set (e.g. sorryAx); do not just grep for "sorry".

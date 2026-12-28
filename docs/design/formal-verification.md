@@ -187,6 +187,60 @@ The checked identity does not settle whether the packed Gram is smaller
 or faster than a factorized execution, which remains a planner/cost
 decision.
 
+## Every rule for products, against what the operators mean
+
+`compiler/test/denotation.py` writes out in plain sums what the operators of
+the dialect mean, after their descriptions in `MRIOps.td`, in double precision.
+`compiler/test/test_denotation.py` makes random products, lets the real
+`mrlang-opt` rewrite them, and compares the two functions of the image. It is a
+check of each result (translation validation), so it covers the C++ matcher, its
+guards and the order in which rules meet, which a proof of the identity does not.
+An operator the dialect does not know is a random matrix that has what its
+attributes promise and nothing more. Weights come with axes of size one, known or
+not, as complex numbers, real ones and pairs.
+
+The identities behind the rules are proved for all sizes in
+`verification/MriVerification/`:
+
+| Rule | Theorem | Random products |
+| --- | --- | --- |
+| `CancelInverses` | `cancel_inverses` | yes |
+| `GatherNumbers` | `real_number_moves`, `complex_number_does_not_move` | yes |
+| `OpenSums`, `GatherTerms` | `open_sums`, `gather_terms` | yes |
+| `ShareEnds` | `share_ends` | yes |
+| `IntoUnits` | `into_units` | yes |
+| `AlikeAlongAxes` | `alike_along_axes` | yes |
+| `VolumeIntoPlanes` | `alike_along_axes` for the transforms | yes |
+| `CoilEnergy` | `coil_energy`, `shared_coil_energy` | yes |
+| `WeightsAround` | `weights_around`, `weights_around_real` | yes |
+| `SubspaceGram` | `gram_paired_rewrite`, `gram_once_rewrite` | yes |
+| `SideBySide` | `mask_leaves_the_sum` | yes, the forward direction |
+| `CarryWeights`, `OwnNormal`, `ZeroProduct`, `ProductIntoItems` | by definition of what they write | yes |
+| `KernelsIntoMaps`, `SumIntoSamples`, `NufftNormal`, `ShortTransforms`, `SlicesTogether` | none yet | not yet |
+
+Operators are linear over the real numbers only in these proofs, as the
+derivative of a model with real parameters is no more than that.
+`complex_number_does_not_move` shows that a rule may not move a complex number
+through one.
+
+The first run found four wrong cases, none of them reached by the defaults of
+the frontend, all repaired with this check:
+
+- `AlikeAlongAxes` counted the axis that holds the two parts of a number stored
+  as `pairs` as one of the image, and so left out a transform along an axis the
+  weights vary along. `VolumeIntoPlanes` and `ProductIntoItems` counted in the
+  same way.
+- `AlikeAlongAxes` wrote a forward transform for one marked `inverse`.
+- `WeightsAround` multiplied weights stored as `pairs` with `mri.times`, which
+  has no form for them.
+- `CoilEnergy` lost the number of coils for maps known to be alike along them.
+
+A new rule belongs into this check: give the operator it writes a meaning in
+`denotation.py`, and let a family of `test_denotation.py` make products it
+applies to. `MRLANG_SEEDS=100000:142000` takes other products than the fixed
+ones; take fresh ones after each change of a rule. What is checked is the
+rewritten product, not the kernel it is compiled to, nor rounding.
+
 ## Reproducing proof checks
 
 Use Lean 4.19.0 as pinned in `verification/lean-toolchain` and Mathlib
@@ -200,7 +254,7 @@ From the repository root, with the specified Lean/Lake already on PATH:
 
 ```sh
 cd verification
-lake exe cache get Mathlib.Data.Complex.Basic \
+lake exe cache get Mathlib.Data.Complex.Module \
   Mathlib.Algebra.BigOperators.Ring.Finset \
   Mathlib.Algebra.BigOperators.Group.Finset.Sigma \
   Mathlib.Algebra.Star.BigOperators Mathlib.Data.Fintype.Basic

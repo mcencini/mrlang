@@ -30,6 +30,13 @@ int64_t rankOut(Value v) {
   return cast<LinopType>(v.getType()).getCodomain().getRank();
 }
 
+/// The sizes of pointwise weights as they lie on the data, without the last one of
+/// complex numbers stored as pairs.
+ArrayRef<int64_t> sizesOf(MultiplyOp op) {
+  auto type = cast<RankedTensorType>(op.getWeights().getType());
+  return type.getShape().drop_back(op.getPairs() ? 1 : 0);
+}
+
 /// The same operator, whether it is one op or was written twice.
 bool sameOperator(Value a, Value b) {
   if (a == b)
@@ -105,7 +112,9 @@ struct CancelInverses : RunRule {
   }
 };
 
-/// `C^H C` of coil maps: a multiplication by their energy.
+/// `C^H C` of coil maps: a multiplication by their energy.  Weights that are known to
+/// be alike along an axis the maps make are added up as often as it is long, which the
+/// energy of them does not say.
 struct CoilEnergy : RunRule {
   CoilEnergy(MLIRContext *context) : RunRule(context, 2) {}
   LogicalResult replace(OpBuilder &b, ValueRange run,
@@ -114,6 +123,12 @@ struct CoilEnergy : RunRule {
     if (!coils || coils.getEach() || !isAdjointOf(run[0], run[1]) ||
         rankIn(run[1]) >= rankOut(run[1]))
       return failure();
+    ArrayRef<int64_t> maps = sizesOf(coils), made = coils.getType().getCodomain().getShape();
+    if (maps.size() != made.size())
+      return failure();
+    for (int64_t axis = 0; axis < rankOut(run[1]) - rankIn(run[1]); ++axis)
+      if (maps[axis] == 1 && made[axis] != 1)
+        return failure();
     RankedTensorType image = coils.getType().getDomain();
     auto type = RankedTensorType::get(image.getShape(), b.getF32Type());
     Value energy = b.create<EnergyOp>(coils.getLoc(), type, coils.getWeights(),
@@ -138,7 +153,8 @@ struct WeightsAround : OpRewritePattern<ComposeOp> {
     if (auto adjoint = f.getDefiningOp<AdjointOp>())
       f = adjoint.getInput();
     auto op = f.getDefiningOp<MultiplyOp>();
-    return op && op->hasAttr("varies") ? op : MultiplyOp();
+    // `mri.times` has no form for pairs.
+    return op && op->hasAttr("varies") && !op.getPairs() ? op : MultiplyOp();
   }
   static bool isComplex(Value f) {
     auto weights = cast<RankedTensorType>(fixed(f).getWeights().getType());
@@ -746,10 +762,10 @@ struct AlikeAlongAxes : OpRewritePattern<ComposeOp> {
         auto weights = f.getDefiningOp<MultiplyOp>();
         if (!weights || rankIn(f) != rankOut(f))
           break;
-        auto type = cast<RankedTensorType>(weights.getWeights().getType());
-        const int64_t lead = rankOut(f) - type.getRank();
+        ArrayRef<int64_t> sizes = sizesOf(weights);
+        const int64_t lead = rankOut(f) - static_cast<int64_t>(sizes.size());
         for (int64_t axis : transform.getAxes())
-          if (axis >= lead && type.getDimSize(axis - lead) != 1)
+          if (axis >= lead && sizes[axis - lead] != 1)
             varies.insert(axis);
         --i;
       }
@@ -760,7 +776,8 @@ struct AlikeAlongAxes : OpRewritePattern<ComposeOp> {
           keep.back() - keep.front() + 1 != static_cast<int64_t>(keep.size()))
         continue;
       Value some = rewriter.create<FFTOp>(all[j].getLoc(), all[j].getType(),
-                                          keep, transform.getCentered(), false);
+                                          keep, transform.getCentered(),
+                                          transform.getInverse());
       all[i - 1] = rewriter.create<AdjointOp>(all[i - 1].getLoc(), some);
       all[j] = some;
       rewriter.replaceOpWithNewOp<ComposeOp>(op, op.getType(), all);
@@ -834,13 +851,14 @@ struct VolumeIntoPlanes : OpRewritePattern<ComposeOp> {
         return failure();
       if (matrix && rank == 3)
         apart.erase(0);
-      Value of = matrix ? matrix.getWeights() : weights.getWeights();
-      auto type = cast<RankedTensorType>(of.getType());
-      const int64_t lead = 3 - (type.getRank() - bool(matrix));
+      ArrayRef<int64_t> sizes =
+          matrix ? cast<RankedTensorType>(matrix.getWeights().getType()).getShape().drop_front()
+                 : sizesOf(weights);
+      const int64_t lead = 3 - static_cast<int64_t>(sizes.size());
       if (lead < 0)
         return failure();
       for (int64_t axis = lead; axis < 3; ++axis)
-        if (type.getDimSize(axis - lead + bool(matrix)) != 1)
+        if (sizes[axis - lead] != 1)
           apart.erase(axis);
     }
     if (apart.empty())
@@ -882,9 +900,9 @@ struct ProductIntoItems : OpRewritePattern<ComposeOp> {
       return false;
     if (rankIn(f) == rankOut(f))
       return true;
-    auto type = cast<RankedTensorType>(weights.getWeights().getType());
-    const int64_t at = type.getRank() - back;
-    return at < 0 || type.getDimSize(at) == 1;
+    ArrayRef<int64_t> sizes = sizesOf(weights);
+    const int64_t at = static_cast<int64_t>(sizes.size()) - back;
+    return at < 0 || sizes[at] == 1;
   }
 
   LogicalResult matchAndRewrite(ComposeOp op,
