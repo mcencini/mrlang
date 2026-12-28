@@ -254,9 +254,7 @@ class TestAxisRuleContract(unittest.TestCase):
         # every input basis vector, not just for one random image.
         expected = dense(reduced)
         out = back.oshape
-        got = np.stack(
-            [back.apply(v.reshape(out)).ravel() for v in matrix.T], axis=1
-        )
+        got = np.stack([back.apply(v.reshape(out)).ravel() for v in matrix.T], axis=1)
         scale = max(1.0, np.linalg.norm(expected))
         self.assertLessEqual(np.linalg.norm(got - expected), 2e-12 * scale)
         return self.matrix_blocks(reduced, expected, axis)
