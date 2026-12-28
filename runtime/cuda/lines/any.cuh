@@ -14,6 +14,7 @@
 #include <type_traits>
 
 #include "lines.cuh"
+#include "cube.cuh"
 #include "../../common/compose.h"
 
 namespace mrlang_lines MRLANG_LOCAL {
@@ -965,6 +966,124 @@ __global__ MRLANG_ANY_REGISTERS(Op, L) void any_mixed_kernel(cplx* B, ptrdiff_t 
 			reinterpret_cast<cplx*>(smem), blockIdx.x, threadIdx.x, blockDim.x);
 }
 
+#ifdef MRLANG_LINES_CUBE
+
+/* The first and the last of the three trips through a volume (compose::Pass::SIDE), by the
+ * block of cube.cuh: whole rows, and with them a part of the transform along the second axis. */
+struct AnySide {
+
+	AnyLine<2> line;
+
+	MRLANG_DEVICE cplx load(size_t, unsigned plane, unsigned row, unsigned x) const { return cmul(line.take(plane, row, x), line.scale); }
+	MRLANG_DEVICE void store(size_t, cplx v, unsigned plane, unsigned row, unsigned x) const { line.put(v, plane, row, x); }
+
+	/* The volume between the trips. */
+	template <bool FORWARD>
+	MRLANG_DEVICE cplx* between(void) const { return FORWARD ? line.out.p + line.item * line.out.image : line.in.p + line.item * line.in.image; }
+
+	void beside(const AnySide& b) { line.beside(b.line); }
+	MRLANG_DEVICE void go(const AnySide& b, size_t i) { line.go(b.line, i); }
+};
+
+template <unsigned W, bool FORWARD>
+__global__ MRLANG_REGISTERS(Heavy) void any_side_kernel(Cube m, const cplx* table, const cplx* along, Many<AnySide> ops)
+{
+	extern __shared__ __align__(16) unsigned char smem[];
+
+	for (unsigned c = 0; c < ops.coils; c++) {
+
+		if (c > 0)
+			__syncthreads();
+
+		const AnySide op = ops.item(blockIdx.z + (size_t)c * ops.items);
+
+		cube_side<W, FORWARD>(m, table, along, op, op.template between<FORWARD>(), reinterpret_cast<cplx*>(smem),
+				blockIdx.x, blockIdx.y, threadIdx.x, blockDim.x);
+	}
+}
+
+/* The trip between them (compose::Pass::TURN): `cube_turn` of cube.cuh for T places of a row and S rows, with
+ * the weights in a loop of their own as in `any_inner_block`. */
+template <unsigned S, unsigned T>
+MRLANG_DEVICE void any_turn(const Cube& m, const cplx* table, const Weighing& op, cplx* grid, cplx* smem,
+		unsigned bx, unsigned part, unsigned tid, unsigned nthreads)
+{
+	constexpr unsigned all = S * T;
+	const Light l = m.first;
+	const unsigned P = l.P, nx = m.P[2], x0 = bx * T, live = (nx - x0 < T) ? nx - x0 : T;
+	const Row Q = row_across(all);
+	const size_t plane = (size_t)m.P[1] * nx;
+	cplx* const tile = staged(smem, table, l, tid, nthreads);
+	const Roots turns{ smem };
+
+	const auto at = [&](unsigned r, unsigned c, unsigned e) -> cplx& {
+
+		return grid[e * plane + (size_t)(part + m.W * r) * nx + x0 + c];
+	};
+
+	for (Walk w(T, tid, nthreads); w.row < P; w.next()) {
+
+		cplx v[S];
+
+		MRLANG_UNROLL
+		for (unsigned r = 0; r < S; r++)
+			v[r] = (w.col < live) ? at(r, w.col, w.row) : czero();
+
+		brief<(int)S, -1>::run(v);
+
+		MRLANG_UNROLL
+		for (unsigned r = 0; r < S; r++)
+			tile[(size_t)w.row * Q + r * T + w.col] = v[r];
+	}
+
+	MRLANG_SYNC();
+	forward(tile, Q, all, l, turns, P, tid, nthreads);
+
+	for (Walk w(all, tid, nthreads); w.row < P; w.next()) {
+
+		const unsigned c = w.col % T;
+
+		if (c >= live)
+			continue;
+
+		cplx* const v = tile + (size_t)spot_of(l, w.row, m.centred) * Q + w.col;
+
+		*v = op.mid(Frequency{ w.row, period(m.P[1], part + m.W * (w.col / T), m.centred), period(nx, x0 + c, m.centred) }, *v);
+	}
+
+	MRLANG_SYNC();
+	inverse(tile, Q, all, l, turns, P, tid, nthreads);
+
+	for (Walk w(T, tid, nthreads); w.row < P; w.next()) {
+
+		if (w.col >= live)
+			continue;
+
+		cplx v[S];
+
+		MRLANG_UNROLL
+		for (unsigned r = 0; r < S; r++)
+			v[r] = tile[(size_t)w.row * Q + r * T + w.col];
+
+		brief<(int)S, 1>::run(v);
+
+		MRLANG_UNROLL
+		for (unsigned r = 0; r < S; r++)
+			at(r, w.col, w.row) = v[r];
+	}
+}
+
+template <unsigned S, unsigned T>
+__global__ MRLANG_REGISTERS(Heavy) void any_turn_kernel(Cube m, const cplx* table, Many<Weighing> ops, cplx* grid, ptrdiff_t next)
+{
+	extern __shared__ __align__(16) unsigned char smem[];
+
+	any_turn<S, T>(m, table, ops.item(blockIdx.z), grid + (ptrdiff_t)blockIdx.z * next, reinterpret_cast<cplx*>(smem),
+			blockIdx.x, blockIdx.y, threadIdx.x, blockDim.x);
+}
+
+#endif
+
 template <class Op>
 __global__ void any_each_kernel(size_t places, Many<Op> ops)
 {
@@ -1061,6 +1180,48 @@ bool pass_any_each(size_t places, const Many<Op>& ops, cudaStream_t stream)
 	any_each_kernel<Op><<<grid, threads, 0, stream>>>(places, ops);
 	return true;
 }
+
+#ifdef MRLANG_LINES_CUBE
+
+template <unsigned W, bool FORWARD>
+bool launch_any_side(const Cube& m, const Many<AnySide>& ops, cudaStream_t stream)
+{
+	static const Room room = room_of(any_side_kernel<W, FORWARD>);
+	const size_t shared = shared_of(m.P[2], W);
+	const cplx *table = twiddles(m.P[2]), *along = twiddles(m.P[1]);
+
+	if ((nullptr == table) || (nullptr == along)
+			|| (cudaSuccess != cudaFuncSetAttribute(any_side_kernel<W, FORWARD>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)shared)))
+		return false;
+
+	any_side_kernel<W, FORWARD><<<dim3(m.P[0], m.S, ops.items), cube_threads(m.P[2] * W, room), shared, stream>>>(m, table, along, ops);
+	return true;
+}
+
+template <unsigned S, unsigned T>
+bool launch_any_turn(const Cube& m, const Many<Weighing>& ops, cplx* grid, ptrdiff_t next, cudaStream_t stream)
+{
+	static const Room room = room_of(any_turn_kernel<S, T>);
+	const size_t shared = shared_of(m.P[0], S * T);
+	const cplx* table = twiddles(m.P[0]);
+
+	if ((nullptr == table)
+			|| (cudaSuccess != cudaFuncSetAttribute(any_turn_kernel<S, T>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)shared)))
+		return false;
+
+	any_turn_kernel<S, T><<<dim3((m.P[2] + T - 1) / T, m.W, ops.items), cube_threads(m.P[0] * S * T, room), shared, stream>>>(m, table, ops, grid, next);
+	return true;
+}
+
+/* The parts of the unit that hold them: the sides with the second, the turns with the third. */
+#define MRLANG_ANY_SIDES(W, HOW) \
+	HOW template bool mrlang_lines::launch_any_side<W, true>(const mrlang_lines::Cube&, const mrlang_lines::Many<mrlang_lines::AnySide>&, cudaStream_t); \
+	HOW template bool mrlang_lines::launch_any_side<W, false>(const mrlang_lines::Cube&, const mrlang_lines::Many<mrlang_lines::AnySide>&, cudaStream_t);
+#define MRLANG_ANY_TURN(S, HOW) \
+	HOW template bool mrlang_lines::launch_any_turn<S, mrlang_lines::FEW>(const mrlang_lines::Cube&, const mrlang_lines::Many<mrlang_lines::Weighing>&, mrlang_lines::cplx*, ptrdiff_t, cudaStream_t); \
+	HOW template bool mrlang_lines::launch_any_turn<S, mrlang_lines::MORE>(const mrlang_lines::Cube&, const mrlang_lines::Many<mrlang_lines::Weighing>&, mrlang_lines::cplx*, ptrdiff_t, cudaStream_t);
+
+#endif
 
 #define MRLANG_KIND_any_strided(OP, L) template bool mrlang_lines::launch_any_strided<OP, mrlang_lines::L>(const mrlang_lines::Geom&, mrlang_lines::L, const mrlang_lines::Many<OP>&, cudaStream_t, size_t, bool);
 #define MRLANG_KIND_any_row(OP, L) template bool mrlang_lines::launch_any_row<OP, mrlang_lines::L>(size_t, size_t, mrlang_lines::L, const mrlang_lines::Many<OP>&, cudaStream_t, bool, unsigned);

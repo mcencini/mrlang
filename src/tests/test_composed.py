@@ -391,7 +391,9 @@ def library(request, tmp_path_factory):
     out = tmp_path_factory.mktemp("composed")
     if request.param == "card":
         unit = card_on_host.RUNTIME / "cuda" / "lines" / "any.cu"
-        return card_on_host.lines(out, unit), 40, 10
+        # Three trips through volumes that a thread for a thread takes in seconds.
+        least = ("MRLANG_CUBE_LEAST=1",)
+        return card_on_host.lines(out, unit, define=least), 40, 10
     return card_on_host.for_processor(out, "any"), 400, 24
 
 
@@ -541,6 +543,40 @@ def test_weights_between_a_transform_and_its_adjoint(stored, n, library, monkeyp
     middle = {"conj": [W.H], "two": [W, mr.Diagonal(w(), lead)]}.get(stored, [W])
     factors = [F, *middle, F.H]
     assert _checked(n, library[0], monkeypatch, factors=factors) is None
+
+
+@pytest.mark.parametrize(
+    "grid, centred, coils",
+    [
+        ((16, 128, 20), False, 1),
+        ((20, 192, 16), True, 2),
+        ((16, 160, 36), True, 1),
+        ((16, 240, 16), False, 2),
+        ((18, 256, 18), True, 1),
+        ((16, 120, 16), True, 1),
+    ],
+)
+def test_a_volume_there_and_back_in_three_trips(
+    grid, centred, coils, library, monkeypatch
+):
+    """On a card the second axis goes with the two others where its length has the
+    factors, and in no more memory."""
+    g = torch.Generator().manual_seed(grid[1])
+    cplx = lambda *s: torch.randn(s, dtype=torch.complex64, generator=g)  # noqa: E731
+    lead = (coils, 1, *grid)
+    A = [
+        mr.Diagonal(cplx(*grid), (1, *grid)),
+        mr.Coils(cplx(coils, 1, *grid), (1, *grid)),
+        FFT(lead, (2, 3, 4), centered=centred),
+        mr.Diagonal(torch.rand(*grid, generator=g), lead),
+    ]
+    factors = A + [f.H for f in reversed(A)]
+    assert _checked(3, library[0], monkeypatch, factors=factors) is None
+    op = _Compose(list(reversed(factors)), simple=True)
+    made = _composed.composed(op, torch.device("cpu"))
+    card = library[1] == 40
+    assert made.passes == coils * (3 if card and grid[1] != 120 else 5)
+    assert made.work <= coils * math.prod(grid)
 
 
 @pytest.mark.parametrize("real", [None, torch.float32, torch.bfloat16])

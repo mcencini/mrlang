@@ -101,7 +101,10 @@ struct Place {
 };
 
 struct Pass {
-  enum Kind { LINE, INNER, MATRIX, COPY, PICK };
+  /// SIDE and TURN take a volume there and back in three trips through the memory: SIDE has
+  /// the transform along the last axis and a part of that along the second, TURN the one
+  /// along the first, the other part of the second, what lies in the middle, and both back.
+  enum Kind { LINE, INNER, MATRIX, COPY, PICK, SIDE, TURN };
   Kind kind = COPY;
   int axis = 0;
   bool forward = true, centred = false;
@@ -114,6 +117,7 @@ struct Pass {
   bool more = false;              ///< the image it writes to is that of the pass before
   int64_t count = 1;              ///< images of a group
   int64_t rows = 0;               ///< of the matrices, where there are two
+  std::array<int64_t, 2> cut{};   ///< of a side and a turn: the two factors of the second axis
   Place load, store;
   std::vector<Weight> middle;
   std::vector<Matrix> matrices;
@@ -149,6 +153,8 @@ struct Limits {
   int64_t weights = 4; ///< beside a transform or a matrix, on each side
   bool (*length)(int64_t length, int axis) = nullptr;
   bool (*mixes)(int64_t length, int64_t count) = nullptr; ///< a group in an innermost pass
+  std::array<int64_t, 2> (*cut)(const Triple &) = nullptr; ///< how the second axis of a volume
+                                                           ///< is shared out, zeros: not at all
 };
 
 namespace detail {
@@ -281,6 +287,7 @@ struct Maker {
   std::vector<Window> window;  // likewise
   std::vector<Draft> drafts;
   int dims = 0;
+  bool trips = true; ///< three through a volume where they can be
   bool join = true; ///< the innermost transform and its adjoint in one pass
 
   explicit Maker(const Limits &l) : limits(l) {}
@@ -814,9 +821,11 @@ struct Maker {
         return false;
     return true;
   }
+  /// Whether a pass has transforms on both sides of what it does, in place.
+  static bool inside(Pass::Kind k) { return k == Pass::INNER || k == Pass::TURN; }
   /// Whether a pass takes weights where it loads and stores.
   static bool holds(Pass::Kind k) {
-    return k == Pass::LINE || k == Pass::MATRIX || k == Pass::PICK;
+    return k == Pass::LINE || k == Pass::MATRIX || k == Pass::PICK || k == Pass::SIDE;
   }
   bool plain(size_t k) const {
     return tokens[k].kind != Token::MIX && tokens[k].kind != Token::LINE &&
@@ -897,6 +906,32 @@ struct Maker {
         }
       }
       joined.push_back(cores[i]);
+    }
+    // The second axis needs no trips of its own where its length has two factors that go
+    // beside the others: an innermost transform between two whole ones on either side.
+    for (size_t i = 2; trips && limits.cut && i + 2 < joined.size(); ++i) {
+      const Core *const c = &joined[i - 2];
+      const Token &a = tokens[c[0].begin];
+      bool good = c[2].kind == Pass::INNER;
+      for (size_t k = c[2].begin; good && k < c[2].end; ++k)
+        good = tokens[k].kind != Token::MIX;
+      for (const int k : {0, 1, 3, 4}) {
+        const Token &t = tokens[c[k].begin];
+        good = good && c[k].kind == Pass::LINE && t.forward == (k < 2) && t.centred == a.centred &&
+               t.axis == (k == 0 || k == 4 ? 0 : 1);
+      }
+      for (int k = 0; good && k < 4; ++k)
+        good = c[k].end == c[k + 1].begin;
+      good = good && tokens[c[2].begin].centred == a.centred;
+      const Triple n = grid[c[0].begin];
+      for (size_t k = c[0].begin; good && k <= c[4].end; ++k)
+        good = window[k].n == n && window[k].lo == Triple{} && grid[k] == n;
+      if (!good || limits.cut(n)[0] == 0)
+        continue;
+      const Core made[] = {{Pass::SIDE, c[0].begin, c[1].end}, {Pass::TURN, c[2].begin, c[2].end},
+                           {Pass::SIDE, c[3].begin, c[4].end}};
+      const auto at = joined.begin() + (i - 2);
+      joined.insert(joined.erase(at, at + 5), made, made + 3);
     }
     // What lies between two of them.  The one before can store sums over images, the one
     // after load an image several times, both with a few weights; copies do the rest.
@@ -1036,7 +1071,14 @@ struct Maker {
     p.in = window[d.core].n;
     p.out = window[d.end].n;
     size_t mix = d.core;
-    if (d.kind == Pass::LINE || d.kind == Pass::INNER) {
+    if (d.kind == Pass::SIDE || d.kind == Pass::TURN) {
+      const Triple &n = grid[d.core];
+      p.axis = d.kind == Pass::SIDE ? 2 : 0; // whose lines are whole
+      p.cut = limits.cut(n);
+      p.forward = tokens[d.core].forward;
+      p.centred = tokens[d.core].centred;
+      p.length = d.kind == Pass::SIDE ? n[1] * n[2] : n[0];
+    } else if (d.kind == Pass::LINE || d.kind == Pass::INNER) {
       const Token &t = tokens[d.core];
       p.axis = t.axis;
       p.forward = t.forward;
@@ -1046,7 +1088,7 @@ struct Maker {
       p.to = window[d.end].lo[t.axis];
       ++mix;
     }
-    while (d.kind != Pass::LINE && mix < d.end && tokens[mix].kind != Token::MIX)
+    while (d.kind != Pass::LINE && d.kind != Pass::SIDE && mix < d.end && tokens[mix].kind != Token::MIX)
       ++mix;
     if (d.kind == Pass::COPY && d.end > d.core) { // places that go round: a copy of each box
       for (int64_t j = 0; j < images_at(d.core); ++j) {
@@ -1078,12 +1120,12 @@ struct Maker {
       }
       return true;
     }
-    if (d.kind == Pass::LINE || d.kind == Pass::COPY || mix >= d.end) {
+    if (d.kind == Pass::LINE || d.kind == Pass::SIDE || d.kind == Pass::COPY || mix >= d.end) {
       const int64_t n = images_at(d.core);
       for (int64_t j = 0; j < n; ++j) {
         Pass q = p;
         q.load.image = loads(d.load, d.core, j, &q.load.weights);
-        if (d.kind == Pass::INNER)
+        if (inside(d.kind))
           stores(d.core + 1, d.end - 1, j, &q.middle);
         if (d.kind == Pass::PICK) {
           int64_t image = j;
@@ -1226,7 +1268,7 @@ struct Maker {
       for (Pass &p : all[s]) {
         const int64_t part = owner[which++];
         bool same = s > 0 && s + 1 < steps && p.load.step == p.store.step && p.count == many_out(p) &&
-                    p.first == p.then && p.kind != Pass::PICK;
+                    p.first == p.then && p.kind != Pass::PICK && p.kind != Pass::SIDE;
         if (s > 0) {
           for (int64_t c = 0; c < p.count; ++c)
             ++readers[first[s - 1] + p.load.image + c * p.load.step];
@@ -1258,7 +1300,7 @@ struct Maker {
         if (s > 0 && stays[part][s] && images[part][s] == images[part][s - 1]) {
           index[s] = index[s - 1];
         } else {
-          if (drafts[s].kind == Pass::INNER)
+          if (inside(drafts[s].kind))
             return no("an innermost pass that is not in place");
           index[s] = int(arrays.size());
           arrays.push_back({{1, 1, 1}, images[part][s], 0});
@@ -1270,7 +1312,7 @@ struct Maker {
         lives[index[s]][1] = int64_t(s) + 1;
       }
       for (size_t s = 0; s + 1 < steps; ++s)
-        if (drafts[s].kind == Pass::INNER) {
+        if (inside(drafts[s].kind)) {
           const Triple &n = window[drafts[s].store].n, &box = arrays[index[s]].box;
           if (n[1] != box[1] || n[2] != box[2])
             return no("an innermost pass over rows that are apart");
@@ -1341,7 +1383,15 @@ inline Plan plan(const Factor *factors, int64_t count, const Limits &limits) {
   if (!m.read(factors, count) || !m.windows())
     return m.plan;
   const detail::Maker read = m;
-  if (!m.draft() || !m.parts()) {
+  bool made = m.draft() && m.parts();
+  const auto trips = [](const detail::Draft &d) { return d.kind == Pass::SIDE; };
+  if (std::any_of(m.drafts.begin(), m.drafts.end(), trips)) { // never for more memory
+    detail::Maker five = read;
+    five.trips = false;
+    if (five.draft() && five.parts() && (!made || five.plan.work < m.plan.work))
+      m = five, made = true;
+  }
+  if (!made) {
     m = read;
     m.join = false;
     if (!m.draft() || !m.parts())
@@ -1365,7 +1415,9 @@ inline Plan plan(const Factor *factors, int64_t count, const Limits &limits) {
         pass.scale[0] = 1.f / std::sqrt(float(pass.length));
         if (pass.centred && (pass.length / 2) & 1)
           pass.scale[0] = -pass.scale[0];
-      } else if (pass.kind == Pass::INNER) {
+      } else if (pass.kind == Pass::SIDE) { // the signs of the centred ones cancel
+        pass.scale[0] = 1.f / std::sqrt(float(pass.length));
+      } else if (detail::Maker::inside(pass.kind)) {
         pass.scale[0] = 1.f / float(pass.length);
       }
       if (pass.store.array == Place::OUTPUT) {
@@ -1404,7 +1456,7 @@ inline bool goes_on(const Place &a, const Place &b, const Place &c, int64_t i) {
 inline bool goes_on(const Pass &a, const Pass &b, const Pass &c, int64_t i) {
   bool ok = a.kind == c.kind && a.axis == c.axis && a.forward == c.forward &&
             a.centred == c.centred && a.length == c.length && a.from == c.from && a.to == c.to &&
-            a.in == c.in && a.out == c.out && a.first == c.first && a.then == c.then &&
+            a.cut == c.cut && a.in == c.in && a.out == c.out && a.first == c.first && a.then == c.then &&
             a.count == c.count && a.rows == c.rows && a.scale[0] == c.scale[0] &&
             a.scale[1] == c.scale[1] && goes_on(a.middle, b.middle, c.middle, i) &&
             goes_on(a.load, b.load, c.load, i) && goes_on(a.store, b.store, c.store, i) &&
@@ -1443,7 +1495,7 @@ inline bool side_by_side(const Plan &plan, int64_t first, int64_t n) {
   bool ok = true;
   for (size_t k = 0; ok && k < like.size(); ++k) {
     const bool one = n > 1 && plan.parts[first + 1].passes[k].store.image == like[k].store.image;
-    ok = !one || like[k].store.array != Place::OUTPUT || like[k].kind != Pass::INNER;
+    ok = !one || like[k].store.array != Place::OUTPUT || !Maker::inside(like[k].kind);
     for (int64_t i = 0; ok && i < n; ++i) {
       const Pass &p = plan.parts[first + i].passes[k];
       const int64_t now = (int64_t)k * n + i;
