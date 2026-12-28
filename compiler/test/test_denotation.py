@@ -141,7 +141,7 @@ class Writer:
         onto = (*shape[:axis], 1, *shape[axis + 1 :])
         return self.emit(text + self.linop(shape, onto)), shape, onto
 
-    def matrix(self, shape, axis=None, out=None, rank=None):
+    def matrix(self, shape, axis=None, out=None, rank=None, few=False):
         axis = self.rng.integers(len(shape)) if axis is None else axis
         out = shape[axis] if out is None else out
         rest = shape[len(shape) - (rank or 0) :] if rank else ()
@@ -150,7 +150,8 @@ class Writer:
         kind = self.tensor(w, "f32" if real else "complex<f32>")
         onto = (*shape[:axis], out, *shape[axis + 1 :])
         name = self.argument(self.noise(w, real), kind)
-        text = f"mri.mix {name} {{axis = {axis} : i64}} : {kind} as "
+        said = f"axis = {axis} : i64{', few' * few}"
+        text = f"mri.mix {name} {{{said}}} : {kind} as "
         return self.emit(text + self.linop(shape, onto)), shape, onto
 
     def packed(self, shape, axis, rest):
@@ -335,7 +336,8 @@ def frames(w: Writer):
     rest, lead = shape(w, w.pick(1, 2)), shape(w, 1) * w.chance(0.4)
     count, coefficients = w.pick(3, 4), w.pick(2, 3)
     into = (*lead, coefficients, *rest)
-    basis = w.matrix(into, len(lead), count, w.pick(None, None, None, 1))
+    along = w.pick(None, None, *range(1, len(rest) + 1))
+    basis = w.matrix(into, len(lead), count, along, few=w.chance(0.7))
     onto = basis[2]
     pattern = [n if w.chance(0.7) else 1 for n in onto[w.pick(0, len(lead)) :]]
     if w.chance(0.4):
@@ -542,9 +544,8 @@ def slices(w: Writer):
     return A if w.chance(0.5) else w.adjoint(A)
 
 
-def trajectories(w: Writer):
-    """The normal operator of samples off the grid, by any of its schedules."""
-    w.ranks = True
+def _samples(w: Writer):
+    """A transform to samples off the grid, by any of its schedules, and its image."""
     d = w.pick(1, 2, 2, 3)
     image = tuple(int(n) for n in w.rng.integers(1, 5 if d < 3 else 4, size=d))
     way = [w.pick("filled", "parity", "parity", "periodic") for _ in image]
@@ -582,14 +583,66 @@ def trajectories(w: Writer):
     names = [w.argument(int(n), "index") for n in sizes]
     text = f"mri.nufft {w.argument(given, of)} sizes ({', '.join(names)}) "
     text += f"{{{', '.join(said)}}} : {of} as {w.linop(into, onto)}"
-    right = [(w.emit(text), into, onto)]
-    if lead and w.chance(0.7):
-        right.append(w.weights(into[1:], into, (*lead, *(1,) * (first - 1), *image)))
+    return (w.emit(text), into, onto), image
+
+
+def trajectories(w: Writer):
+    """The normal operator of samples off the grid."""
+    w.ranks = True
+    nufft, image = _samples(w)
+    into, right = nufft[1], [nufft]
+    first = len(into) - len(image)
+    if first and w.chance(0.7):
+        maps = into[0], *(1,) * (first - 1), *image
+        right.append(w.weights(into[1:], into, maps))
     elif w.chance(0.4):
         right.append(w.weights(into))
     if w.chance(0.1):
         return w.product(*right)
     return w.around(right)
+
+
+def segments(w: Writer):
+    """Terms with weights of their own on the samples, added up: after a transform to
+    samples off the grid, or after the matrix of a basis that follows a transform."""
+    w.ranks = True
+    many, repeat = w.pick(2, 3), w.chance(0.5)
+    if w.chance(0.5):
+        shared = [_samples(w)[0]]
+    else:
+        rest, lead = shape(w, w.pick(1, 2)), shape(w, 1) * w.chance(0.5)
+        into = *lead, w.pick(2, 3), *rest
+        if w.chance(0.15):
+            shared = [w.packed(into, len(lead), ())]
+        else:
+            along = w.pick(None, *range(1, len(rest) + 1))
+            shared = [w.matrix(into, len(lead), w.pick(1, 3, 4), along)]
+        shared += [w.fft(into)] * w.chance(0.7)
+    into, onto = shared[-1][1], shared[0][2]
+    if w.chance(0.4):
+        shared.append(w.weights(into))
+
+    def own(space):
+        like, form = [n if w.chance(0.6) else 1 for n in space], w.pick(
+            "real", "complex"
+        )
+        of = [w.weights(space, w=like, kind=form) for _ in range(many)]
+        return [w.adjoint(f) for f in of] if w.chance(0.3) else of
+
+    masks = [[w.weights(onto)] * w.chance(0.3) for _ in range(2)]
+    first, last = own(onto), own(into) if repeat else None
+    terms = [
+        w.product(
+            *masks[0], first[t], *masks[1], *shared, *([last[t]] if repeat else [])
+        )
+        for t in range(many)
+    ]
+    said = ", ".join(["repeat"] * repeat + ["sum"])
+    name = w.emit(
+        f"mri.batch {', '.join(t[0] for t in terms)} {{{said}}} : "
+        f"{', '.join(w.types[t[0]] for t in terms)} as {w.linop(into, onto)}"
+    )
+    return (name, into, onto), None if repeat else (many, *into)
 
 
 def grappa(w: Writer):
@@ -642,7 +695,7 @@ def grappa(w: Writer):
 
 FAMILIES = (
     *(anything, cartesian, frames, behind, sums, units, beside),
-    *(lattices, slices, trajectories, grappa),
+    *(lattices, slices, trajectories, segments, grappa),
 )
 
 
@@ -664,8 +717,8 @@ def rewritten(text: str, *passes: str) -> dict:
     return parse(done.stdout)
 
 
-def value(w: Writer, f) -> np.ndarray:
-    return Meaning(f, w.values, w.unknown, w.seed, w.by_unit).result
+def meaning(w: Writer, f, added=None) -> Meaning:
+    return Meaning(f, w.values, w.unknown, w.seed, w.by_unit, added=added)
 
 
 def news(before, after) -> set[str]:
@@ -686,7 +739,14 @@ def news(before, after) -> set[str]:
     if between[1] > between[0]:
         out.add("shared ends")
     made = {s.results[0]: s for s in after.steps if s.results}
+    eaches = {v for s in after.steps if s.name == "mri.each" for v in s.operands}
     for s in after.steps:
+        if s.name == "mri.each" and s.attrs.get("sum"):
+            if made[s.operands[0]].name == "mri.mix":
+                out.add("terms in a matrix")
+        if s.name == "mri.nufft" and before.count("mri.batch"):
+            if not after.count("mri.batch") and s.results[0] not in eaches:
+                out.add("terms in the samples")
         if s.name == "mri.units" and made[s.operands[0]].name == "mri.compose":
             out.add("inside units")
     return out
@@ -699,14 +759,17 @@ def differences(seeds) -> tuple[dict, collections.Counter]:
     text = "".join(t for _, t in cases)
     given = rewritten(text)
     wrong, seen = {}, collections.Counter()
-    before = {w.seed: value(w, given[f"s{w.seed}"]) for w, _ in cases}
+    before = {w.seed: meaning(w, given[f"s{w.seed}"]) for w, _ in cases}
     for way in WAYS:
         after = rewritten(text, *way)
         for w, _ in cases:
-            f, y = after[f"s{w.seed}"], before[w.seed]
+            f, was = after[f"s{w.seed}"], before[w.seed]
+            y = was.result
             seen.update(news(given[f.name], f))
             try:
-                off = np.abs(value(w, f) - y).max() / max(np.abs(y).max(), 1e-3)
+                off = np.abs(meaning(w, f, was.begins).result - y).max() / max(
+                    np.abs(y).max(), 1e-3
+                )
             except ValueError:  # weights of the wrong shape
                 off = np.inf
             if not off < 1e-9:
@@ -731,6 +794,7 @@ def test_every_rule_was_there():
     made = "energy times carried gram normal flat items each zero fold held"
     made = made.split() + ["transfer", "units", "phase", "merged"]
     made += ["fewer axes", "inside units", "shared ends"]
+    made += ["terms in the samples", "terms in a matrix"]
     assert not [name for name in made if seen[name] < 10], seen
 
 

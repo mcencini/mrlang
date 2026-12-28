@@ -213,14 +213,14 @@ The identities behind the rules are proved for all sizes in
 | `VolumeIntoPlanes` | `alike_along_axes` for the transforms | yes |
 | `CoilEnergy` | `coil_energy`, `shared_coil_energy` | yes |
 | `WeightsAround` | `weights_around`, `weights_around_real` | yes |
-| `SubspaceGram` | `gram_paired_rewrite`, `gram_once_rewrite` | yes |
+| `SubspaceGram` | `gram_paired_rewrite`, `gram_once_rewrite`, `gram_of_a_sample` | yes, also a basis that varies along the samples |
 | `SideBySide` | `mask_leaves_the_sum` | yes, the forward direction |
 | `CarryWeights`, `OwnNormal`, `ZeroProduct`, `ProductIntoItems` | by definition of what they write | yes |
 | `ShortTransforms` | `fold_places`, `fold_both`, `phase_between_goes`, `rooted` | yes |
 | `SlicesTogether` | `fold_places` with a shift for each slice | yes |
 | `NufftNormal` | `zero_filled`, `on_the_grid`, `by_parity`, `half_a_frequency` | yes |
 | `KernelsIntoMaps` | `kernels_into_maps`, `lattice_changes_nothing` | yes |
-| `SumIntoSamples` | none yet | not yet |
+| `SumIntoSamples` | `terms_into_the_basis` | yes, the forward direction |
 
 Operators are linear over the real numbers only in these proofs, as the
 derivative of a model with real parameters is no more than that.
@@ -241,8 +241,9 @@ without a basis, and each axis is zero-filled, taken by parity or on the grid
 already. What the grid's frequencies are multiplied by (`mri.transfer`) is the exact
 sum over the samples; the frontend computes it by gridding, to its tolerance. For
 `KernelsIntoMaps` the kernels are random ones on a pattern, with and without slices.
-`SumIntoSamples` is not covered: the `mri.nufft` it writes does not say which
-weights became its basis, so the product alone has no meaning to compare.
+What `SumIntoSamples` writes says that weights became a part of the basis, and not which:
+the check takes them from the terms of the product it was, but for a mask that all have,
+as `src/mrlang/_beside.py` does when it makes the arrays.
 
 The check found six wrong cases, all repaired with it. The first five were not
 reached by the defaults of the frontend:
@@ -338,8 +339,9 @@ pulses found none.
 
 Not checked: the spreading itself (`test_nufft_on_host.py` compares it with direct sums),
 models with fresh spins that flow in, slices of several positions and transmit arrays on
-random trains (fixed ones are compared with BlochSim), what NVIDIA's compiler makes of a card's kernels, and that threads do not
-write to the same place where the result happens to be right.
+random trains (fixed ones are compared with BlochSim), what NVIDIA's compiler makes of a
+card's kernels, and that threads do not write to the same place where the result happens
+to be right.
 
 ## Reproducing proof checks
 
