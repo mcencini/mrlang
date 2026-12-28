@@ -382,8 +382,8 @@ def _by_input(device: torch.device) -> bool:
 def _told(table: _equation.Table, device: torch.device) -> _Table:
     by_input = _by_input(device)
     of = table.on(device, by_input)
-    turns, _, weight = of
-    apart = [t.stride() if not by_input else t.stride()[::-1] for t in (turns, weight)]
+    _, inputs, outputs = table.sizes()
+    apart = [(1, len(of[1])) if by_input else (n, 1) for n in (inputs, outputs)]
     return _Table(
         *(t.data_ptr() for t in of),
         *apart[0],
