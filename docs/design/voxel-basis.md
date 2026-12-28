@@ -69,4 +69,16 @@ written out; a kernel that made them inside the loop over the coils would save t
 ## Card
 
 A thread for a voxel, its numbers in shared memory, the entries of its matrix made as they
-are used. No stack frame. No card has run it yet.
+are used. No stack frame.
+
+The same cases on an A40:
+
+| | without the field | a matrix a voxel | before |
+|---|---|---|---|
+| spokes, 256², 48 echoes | 0.7 ms, 18 MiB | 21.4 ms, 152 MiB | 34.0 ms, 85 MiB |
+| lines, 256², 48 echoes | 0.2 ms, 2 MiB | 4.7 ms, 86 MiB | 79 ms, 450 MiB |
+| samples on the grid, 48 echoes | 22 ms, 163 MiB | 290 ms, 1499 MiB | 944 ms, 3051 MiB |
+| the same, 8 echoes | 18 ms, 117 MiB | 49 ms, 608 MiB | 407 ms, 1396 MiB |
+
+Spokes gain least, 1.6 times for 1.8 times the memory. The first call in 2-D takes 1.8 to
+2.5 s, before 0.4 to 1.1 s.
