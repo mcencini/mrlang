@@ -9,7 +9,7 @@ import card_on_host
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _parts, uncertainty
+from mrlang import _parts, _tape, uncertainty
 from mrlang._runtime import moments_library
 from mrlang._unrolled import _tensors
 from mrlang.uncertainty import MERGE, Noisy, covariance, replicas
@@ -639,6 +639,21 @@ def test_a_step_whose_first_array_nobody_reads():
         return next(t for t in _tensors(state, ["w"]))
 
     assert off_transpose(program, y) < 1e-3
+
+
+def test_a_step_that_gives_only_what_the_threshold_took():
+    """The shrunk array itself reaches no output."""
+    A, _ = smooth_scan()
+    torch.manual_seed(0)
+    v = torch.randn(16, 16, dtype=torch.complex64)
+
+    def program(v):
+        t = _tape.tape(A.N, v, {}, (v,))
+        assert isinstance(t, _tape.Native)
+        _, dual = t.split(P.L1(0.7), t.sum((2.0, v)), 1.0)
+        return t.finish(dual)
+
+    assert off_transpose(program, v) < 1e-6
 
 
 @pytest.mark.parametrize("anderson", [0, 4])
