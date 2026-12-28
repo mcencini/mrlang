@@ -19,9 +19,11 @@ family of layouts of one boundary, not a separate kernel algorithm for a
 particular acquisition.
 
 The targeted host simulations compare all three operations against direct
-complex128 sums, using randomized non-square volumes, coefficients, maps,
-samples, and partial-grid masks. The real planner is also exercised against
-the AOT catalog. Device performance and actual peak memory remain to be
+complex128 sums on 16 fresh randomized non-square volumes, coefficients,
+maps, samples, and partial-grid masks. A separate set of 256 fresh seeds
+checks native CPU transforms against the same independent sums and exercises
+the actual card planner against the AOT catalog. The smaller threaded set
+keeps the CPU emulation of GPU launches from dominating the host suite. Device performance and actual peak memory remain to be
 measured under unrestricted and tight budgets on the A40. Dense mixing of
 several input sets across each coil is a separate contraction boundary, which
 requires integration of the reusable line-boundary lowering from #179. The
