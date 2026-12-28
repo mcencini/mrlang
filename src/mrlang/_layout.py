@@ -1291,9 +1291,9 @@ class _Again:
         """An array for the maps of so many places, what is alike at all of them and
         the operator between them (``around``), for as long as ``to`` lives.  The
         operator waits for the next solve, with its kernels and plans; the memory of
-        maps above ``SMALL`` does not.  Those plans have addresses in them, so they serve
-        again where the maps come to lie where they were, as an allocator that is asked
-        for the same arrays in the same order nearly always has it."""
+        maps above ``SMALL`` does not.  Those plans have addresses in them, so they
+        serve again where the maps come to lie where they were, as an allocator that is
+        asked for the same arrays in the same order nearly always has it."""
         key = places, str(device)
         at, found = self._few.pop(key, (0, None))  # nobody else's meanwhile
         if found is not None:
