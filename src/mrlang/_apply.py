@@ -533,10 +533,9 @@ def describe(op: LinearOperator, device: torch.device) -> str:
     written, op = op, _lattice.stand_in(op, device)
     plan = _plan(op, device)
     where = f"{kind} [{cpu_level()}]" if kind == "cpu" else kind
+    count = 1 if plan.fused else _kernel_count(plan, device)
     head = f"{written!r} on {where}: " + (
-        "1 fused kernel"
-        if plan.fused
-        else f"{_kernel_count(plan, device)} kernels in sequence"
+        "1 fused kernel" if count == 1 else f"{count} kernels in sequence"
     )
     lines = [head]
     if getattr(op, "_short_why", None):

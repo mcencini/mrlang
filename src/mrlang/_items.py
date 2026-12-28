@@ -25,6 +25,7 @@ import torch
 
 from . import _coils, _layout, _native, _rewrite, _stream
 from ._algebra import _Block, scaled
+from ._autograd import live
 from ._call import extension
 from ._linop import (
     FFT,
@@ -242,13 +243,19 @@ def _of_product(core: list, view: torch.Tensor, rank: int) -> Separate | None:
         return None
     order = (axis, *(a for a in range(view.dim()) if a != axis))
     shared: dict = {}
+    made: dict[tuple, LinearOperator] = {}
+    copies = any(map(_copied, some, core))
 
     def one(first: int, size: int) -> LinearOperator:
-        return _product(_cut(core, back, first, size, shared))
+        if (first, size) in made:
+            return made[first, size]
+        new = _product(_cut(core, back, first, size, shared))
+        if not copies:  # with its plans, for the next solve
+            made[first, size] = new
+        return new
 
     found = Separate(view.permute(order), one, axis, rank)
-    found.whole = True
-    found.copies = any(map(_copied, some, core))
+    found.whole, found.copies = True, copies
     return found
 
 
@@ -284,6 +291,55 @@ def _cut(
     return out
 
 
+def without_ones(op: LinearOperator) -> LinearOperator | None:
+    """``op`` on images without their axes of length 1 between two views, or None where
+    it has none.  Kernels are found by the axes of a product: frames of 1 x 256 x 256
+    had none in one piece, and those of 256 x 256 have."""
+    factors = op._factors()
+    if len(factors) < 2 or op.__dict__.get("_whole") or live(op):
+        return None
+    turned = [axes for f in factors if (axes := _transformed(f))]
+    if not turned:
+        return None
+    shapes = [s for f in factors for s in (f.ishape, f.oshape)]
+    ones = [
+        back
+        for back in range(1, min(map(len, shapes)) + 1)
+        if all(s[-back] == 1 for s in shapes)
+    ]
+    if not ones or any(set(axes) <= set(ones) for axes in turned):
+        return None
+    fewer = factors
+    for back in reversed(ones):
+        fewer = _cut(fewer, back, 0, 0)
+        if fewer is None:
+            return None
+    core = _product(fewer)
+    there, back = Reshape(core.ishape, op.ishape), Reshape(op.oshape, core.oshape)
+    made = _product([back, *fewer, there])
+    made._kept["parts"] = _Always([there, core, back])  # slabs are of the product alone
+    return made
+
+
+class _Always(dict):
+    """The same parts for every device and precision."""
+
+    def __init__(self, parts: list[LinearOperator]) -> None:
+        self.parts = parts
+
+    def __contains__(self, key) -> bool:
+        return True
+
+    def __missing__(self, key) -> list[LinearOperator]:
+        return self.parts
+
+
+def _transformed(f: LinearOperator) -> list[int]:
+    """The axes that ``f`` transforms, from the end."""
+    g = _plain(f)[0]
+    return [len(g.ishape) - a for a in g.axes] if type(g) is FFT else []
+
+
 def _less(f: LinearOperator, back: int, first: int, size: int):
     """``f`` for these items, and whether it is another for others; None for a
     kind of factor that has no form for them.  That it leaves them apart is known
@@ -305,7 +361,7 @@ def _less(f: LinearOperator, back: int, first: int, size: int):
     # Weights may have been written out along such an axis since.
     alike = len(f.oshape) - back in f.__dict__.get("_constant", ())
     if type(f) is FFT:
-        axes = [a - (size == 0 and a > at) for a in f.axes]
+        axes = [a - (size == 0 and a > at) for a in f.axes if size or a != at]
         return FFT(fewer(f.ishape), axes=axes, centred=f.centered), False
     if type(f) is Pad:
         return Pad(fewer(f.ishape), fewer(f.oshape), corner=f.corner), False
