@@ -188,7 +188,15 @@ def looked_up(p):
     return y * p[..., 1:2] + like(p, curve[:, :2])[-1 - k].flatten(-2)[..., :1]
 
 
+def two_networks(p):
+    """The first one's result waits while the second is worked out."""
+    a, b = (like(p, table(400, 3, seed)) for seed in (1, 2))
+    each = [torch.tanh(p @ m.mT) @ like(p, table(400, 2, 3)) for m in (a, b)]
+    return torch.cat(each, -1) * p[..., :1]
+
+
 EQUATIONS = {
+    two_networks: 3,
     ivim: 4,
     tensor: 7,
     kurtosis: 3,
