@@ -256,3 +256,22 @@ def test_a_reconstruction_with_the_field_and_without(device):
         found = mr.cg(op.N, op.H(data), iters=60)
         errors.append(float((found - right).norm() / right.norm()))
     assert errors[0] < 0.03 and errors[1] > 0.2, errors
+
+
+@pytest.mark.parametrize("kind", ["lines", "spokes"])
+def test_the_field_gets_a_gradient(device, kind):
+    basis, maps = of_decays(3, False).to(device), noise(4, *SIZE, seed=1).to(device)
+    E, x = encoding(kind, maps, basis), noise(3, *SIZE, seed=2).to(device)
+    times = TIMES.reshape(FRAMES, *(1,) * (len(E.oshape) - 2)).to(device)
+    data = noise(*E.oshape, seed=5).to(device)
+    way = noise(*SIZE, seed=6, dtype=torch.float32).to(device)
+
+    def loss(field):
+        y = mr.FieldCorrected(E, field, times)(x)
+        return (y.to(torch.complex128) * data.conj()).real.sum()
+
+    field = field_map().to(device).requires_grad_()
+    (grad,) = torch.autograd.grad(loss(field), field)
+    f, h = field.detach(), 0.02
+    slope = (loss(f + h * way) - loss(f - h * way)) / (2 * h)
+    assert abs((grad * way).sum() - slope) < 5e-3 * abs(slope)
