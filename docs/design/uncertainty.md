@@ -118,6 +118,7 @@ Checked in `test_uncertainty.py`, on a processor in single precision.
 | `LocallyLowRank`, `LocallySparse` whose blocks give the middle of what they read, in the steps above | yes | refused | only the transpose is written |
 | `mr.lbfgs` | refused | refused | no derivative by the data |
 | `tools.nlinv`, its coils in `mr.Sense` as kernels or maps | yes | yes | run to its end (`iters=32, alpha_min=1e-2, cg_tol=1e-2` for 16 lines): BART's 8 steps end while the image still changes, and the derivative of the last one is then far off. Also at the end that derivative leaves out the curvature of the model times what is left of the data, see below. Take magnitudes: the phase is shared freely between image and coils |
+| `mr.FieldCorrected` with a field map from the data | yes | yes | see below. The readout times are taken as known: a gradient to them is refused |
 | GRAPPA calibration | refused | refused | it has no gradient by its calibration data: take `replicas` with the calibration inside the program |
 | `mr.Dictionary.match` | refused | refused | the best atom jumps: its values have no derivative, and what a program returns of them is refused where `check` is on. Either take `replicas`, whose spread has the steps of the dictionary in it, or let `mr.gauss_newton` start at the atom: the fit has a derivative, that of the likeliest values between the atoms |
 | `mr.Dictionary.project`, `priors.InDictionary` | not checked | not checked | the derivative holds the atom fixed, so noise along the atoms' own change is left out: take `replicas` |
@@ -210,6 +211,36 @@ much noisier than it. The 6 % are the derivative of the Gauss-Newton step: for t
 alone it is 18 % off a difference of two runs, with any size of the difference. `linearity`
 shows it (0.19 and 0.27).
 
+## A field map found in the same data
+
+The segments of `mr.FieldCorrected` are fitted outside PyTorch, and an echo train has kernels
+of its own, so neither has a derivative by the field map as it is written. None is needed: a
+sample at time `t` has the phase `exp(2 pi i f t)`, so whatever applies the encoding `A`,
+
+    dA x = T A (df x),    T = 2 pi i t for every sample,
+
+and the gradient by `f` is `Re(conj(x) A^H T^H g)`: one more run of the kernels there are, with
+no array for a segment (`_autograd._ByField`). It is once differentiable. 256 x 256, 8 coils,
+an echo train of every second line, counted on a processor: 20 steps of CG 11.5 MiB, with the
+gradient by the field map 21.3 MiB, twice the time.
+
+Two echoes 2 ms apart, CG for each, the phase between them as the field map, and a third
+scan corrected with it, 32 x 32, 4 coils, noise 2 % of the data; median standard deviation of
+the corrected magnitude, where repeats are 400 and 200:
+
+| | scan alone | with the field map's noise | repeats | `linearity` |
+|---|---|---|---|---|
+| every second line of an echo train of 20 ms | 0.0148 | 0.0412 | 0.0419 | 0.08 |
+| spiral, 8 interleaves of 20 ms | 0.086 | 0.092 | 0.087 | 0.22 |
+
+In the echo train the field map brings most of the noise. The spiral leaves out the corners of
+k-space, and is the less linear of the two: single voxels are up to 20 % too high there.
+
+What an encoding is made of was gone through for gradients dropped without a word (33 inputs,
+forward, adjoint, normal operator and CG, against differences): maps, kernels, weights,
+positions, bases, phases, segments and point spread functions have theirs. GRAPPA's calibration
+and the positions of ramp resampling are refused by name.
+
 ## One scan against many
 
 `bench/uncertainty_scans.py`: maps of R2 and of the signal's size from a simulated multi-echo
@@ -246,4 +277,4 @@ beside the object, while the ratio inside was right.
 
 - Tight memory budgets on a card, several draws at once where memory allows (M5).
 - The derivative of a converged Gauss-Newton fit with the curvature it leaves out, and other
-  calibrations inside the program (M4): field maps, shared by several scans.
+  calibrations inside the program (M4): shared by several scans.

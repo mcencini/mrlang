@@ -11,6 +11,7 @@ from collections.abc import Hashable, Sequence
 import torch
 
 from ._autograd import (
+    by_field,
     constant,
     live,
     outside_transforms,
@@ -250,7 +251,8 @@ class LinearOperator:
         up = kept["up"]() if "up" in kept else None
         if up is not None:
             return up
-        new = kept["H"] = self._reversed()
+        new = remember_adjoint(None, self) if by_field(self) else self._reversed()
+        kept["H"] = new
         new._kept["up"] = weakref.ref(self)
         new.__dict__["_pair"] = self.__dict__.setdefault("_pair", object())
         return new
@@ -269,7 +271,8 @@ class LinearOperator:
                     made = self._normal()
                 # One that has its derivatives itself (coils that move) keeps them.
                 own = "_live" in made.__dict__ and hasattr(made, "_apply_live")
-                if not live(made) or (make is not None and not own):
+                own = own and not by_field(self)
+                if not live(made) or not own and (make is not None or by_field(self)):
                     made = remember(made, "product", [bare(self.H), bare(self)])
                 kept["N"] = made
             # Its own adjoint, so that a gradient through it and (A^H A)^H (A^H A)

@@ -1024,3 +1024,54 @@ def test_no_covariance_is_guessed(device):
     with pytest.raises(TypeError, match="float64"):
         Noisy(torch.ones(3, dtype=torch.float64))
     assert MERGE == 2
+
+
+# --- a field map from the same data ---------------------------------------------------
+
+
+def _off_resonance(sampling):
+    """A program that makes a field map from two echoes and corrects a third scan with
+    it, and the data of all."""
+    n, apart = (16, 16), 2e-3
+    y, x = torch.meshgrid(*(torch.linspace(-1, 1, m) for m in n), indexing="ij")
+    E, _ = smooth_scan(n)
+    maps = E._factors()[-1].weights
+    image = (1 + 0.5 * x) * torch.exp(1j * y) + 0j
+    field = 40 * x * y + 30 * y
+    E = mr.Sense(maps)
+    echoes = [E(image * torch.exp(2j * math.pi * field * t)) for t in (0.0, apart)]
+    if sampling == "lines":
+        lines = (torch.arange(16) % 2 == 0).float()[:, None].expand(n).contiguous()
+        S, times = mr.Sense(maps, mask=lines), torch.linspace(0, 2e-2, 16)[:, None]
+    else:
+        at = torch.linspace(0, 1, 40)
+        turn = 2 * math.pi * (3 * at + torch.arange(6)[:, None] / 6)
+        traj = 7.5 * at[..., None] * torch.stack([turn.cos(), turn.sin()], -1)
+        S, times = mr.Sense(maps, traj=traj), (2e-2 * at).expand(6, 40)
+
+    def program(y, echoes):
+        first, second = (mr.cg(E.N, E.H(e), lam=1e-4, iters=30) for e in echoes)
+        field = (second * first.conj()).angle() / (2 * math.pi * apart)
+        A = mr.FieldCorrected(S, field, times)
+        return mr.cg(A.N, A.H(y), lam=1e-2, iters=60, tol=1e-7).abs()
+
+    y = mr.FieldCorrected(S, field, times)(image)
+    return program, y, torch.stack(echoes)
+
+
+@pytest.mark.parametrize(
+    "sampling, count, more", [("lines", 150, 1.5), ("spiral", 50, 1.1)]
+)
+def test_the_noise_of_a_field_map_counts(sampling, count, more):
+    """Against repeats, and more than the scan's own."""
+    program, y, echoes = _off_resonance(sampling)
+    assert off_transpose(lambda e: program(y, e), echoes) < 1e-3
+    sources = [
+        Noisy(v, 0.01 * float(v.abs().square().mean().sqrt())) for v in (y, echoes)
+    ]
+    found = covariance(program, *sources, probes=count, seed=1)
+    want = uncertainty.replicas(program, *sources, count=count, seed=2)
+    ratio = found.std(0) / want.std(0)
+    assert float(ratio.median()) == pytest.approx(1, abs=0.07)
+    alone = covariance(lambda y: program(y, echoes), sources[0], probes=count, seed=1)
+    assert float((found.std(0) / alone.std(0)).median()) > more
