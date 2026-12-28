@@ -1089,9 +1089,9 @@ class _ShotLines(LinearOperator):
         processor, and on a card with maps as k-space kernels, which are then not made
         for every place.  4 cores, 32 x 432 x 496, 12 coils, random lines, one in 32, 8,
         4, ms: maps 211, 245, 339 for 303, 318, 336; k-space kernels 246, 377, 442 for
-        464, 440, 309, on a busier machine.  A40, three shots of random lines, one in 32,
-        kernels of 24, 12 and 32 coils: whole transforms 81 and 368, the encoding and its
-        adjoint by the lines 60 and 139 together."""
+        464, 440, 309, on a busier machine.  A40, three shots of random lines, one in
+        32, kernels of 24, 12 and 32 coils: whole transforms 81 and 368, the encoding
+        and its adjoint by the lines 60 and 139 together."""
         nz, ny, _ = self.grid
         return 8 * t["row"].numel() <= nz * ny
 
