@@ -50,6 +50,18 @@ for samples that did not fit, or for whole shots.
 Anything with `prox(v, step)` and `transform(shape)` is a prior, and `fista`
 still takes a plain function `prox(v, step)`.
 
+## Real images
+
+`mr.RealImage(phase, shape)` in front of an encoding makes its unknown a real image, `phase`
+None for one that is real as it stands. Where the encoding is made of filters in k-space and
+real weights, `cg` and `admm` then keep half of each spectrum and no complex image:
+
+    F = mr.FFT(shape, (0, 1, 2))
+    A = mr.Diagonal(mask) @ F.H @ mr.Diagonal(dipole) @ F @ mr.RealImage(None, shape)
+    chi = mr.admm(A.N, A.H(field), mr.priors.TotalVariation((0, 1, 2), 1e-3))
+
+([docs/design/real-filters.md](../docs/design/real-filters.md)).
+
 ## Kernels
 
 Kernels are compiled **ahead of time**, by `tools/build_kernels.py`, per
