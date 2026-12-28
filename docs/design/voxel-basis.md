@@ -3,9 +3,9 @@
 With a temporal basis `B` the image of frame `t` is `sum_k B_tk c_k(r)`. A field turns it
 by `exp(2 pi i f(r) t)`, a breath or a drift multiplies it by a course of its own: then
 every voxel has a basis `B_tk(r)`. Without a form of its own this ran as one encoding for
-every segment of the field, or for every frame. Code: `src/mrlang/_voxel_basis.py`,
-`runtime/voxel_basis.h`, `runtime/cpu/voxel_basis.cpp`, `runtime/cuda/voxel_basis.cu`.
-Tests: `src/tests/test_voxel_basis.py`, which also runs the card's kernel on the host.
+every segment of the field, or for every frame. Code: `src/mrlang/_voxel_basis.py`; the
+matrix of a voxel is a `Blend` (`_linop.py`), which the compiler's passes take
+([passes.md](passes.md)). Tests: `src/tests/test_voxel_basis.py`.
 
 ## One basis for all voxels, and a matrix for each
 
@@ -29,7 +29,7 @@ are.
 ## Memory
 
 `D` is `J K` complex images. It is not stored. For a field it is a function of one real
-number, and the kernel has it at a few hundred fields and takes a cubic through the four
+number, and the passes have it at a few hundred fields and takes a cubic through the four
 nearest: a real image and some 100 KiB. The distance between them follows from the error of
 a cubic, `0.0234 (turn)^4`, for a tenth of the tolerance. For courses that are a sum
 `sum_l b_l(t) c_l(r)` it is the sum of `L` matrices times the images `c_l`, which are the
@@ -66,12 +66,15 @@ Spokes take more memory than their segments one by one: the normal operator hold
 function for each of 136 pairs. The `J` images in front of and behind the middle are
 written out; a kernel that made them inside the loop over the coils would save them.
 
+The matrices were first made by a kernel of their own. With the compiler's passes in its
+place, between the kernels of the encoding, the times and the memory above stay, within what
+the machine varies from run to run. For the volume with 48 echoes the choice of
+`_composed.py` falls on passes for the whole normal operator: 7.6 s and 100 MiB an
+application, where the kernels of its parts take 3.8 s and 800 MiB.
+
 ## Card
 
-A thread for a voxel, its numbers in shared memory, the entries of its matrix made as they
-are used. No stack frame.
-
-The same cases on an A40:
+An A40, still with the kernel of its own:
 
 | | without the field | a matrix a voxel | before |
 |---|---|---|---|
