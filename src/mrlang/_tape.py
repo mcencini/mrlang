@@ -1148,8 +1148,9 @@ class _Step(Once):
         return tuple(ctx.plan.tangent(*how, drawn=ctx.drawn))
 
 
-def _back(node) -> list[torch.Tensor]:
-    """What a step kept, where it runs."""
+def _back(node, again: bool = False) -> list[torch.Tensor]:
+    """What a step kept, where it runs.  ``again``: the step is transposed once more
+    after this, whatever PyTorch's own backward pass says."""
     early, node.early = node.early or {}, None
     saved = [
         (
@@ -1163,7 +1164,7 @@ def _back(node) -> list[torch.Tensor]:
         )
         for i, (t, away) in enumerate(zip(node.saved_tensors, node.aside, strict=True))
     ]
-    if any(shape is not None for shape in node.shapes):
+    if not again and any(shape is not None for shape in node.shapes):
         node.maybe_clear_saved_tensors()  # unless the graph is used once more
     for i, shape in enumerate(node.shapes):
         if shape is not None:
@@ -1253,7 +1254,7 @@ def iterated(made, begin, source, term, total, iters: int, tol: float, mixing=No
             return None
         plan._repeated[how] = Compiled(plan, run), wants
     run, wants = plan._repeated[how]
-    saved = _back(node)
+    saved = _back(node, again=True)  # for what the step made of the data
     inputs = [saved[k] for k in wants]
     sorts = sorted(moving, key=lambda i: made[i].output_nr)
     if mixing is not None:

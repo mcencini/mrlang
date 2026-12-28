@@ -173,13 +173,16 @@ def lines(
     parts=False,
     fibers=False,
     shared=True,
+    guarded=False,
 ) -> ctypes.CDLL:
     """What generated line kernels share (``runtime/cuda/lines/support.cu``) and
     the ``units`` of ``mri-emit-lines``, a block's threads as threads.  ``counted``:
     with clang, every load and store of the card's memory added up (count.cpp).
     ``parts``: the units compiled in parts, as tools/build_lines.py does.  ``shared``:
     with what most of them call.  ``fibers``: a block's threads take turns on one of the
-    processor's, some forty times faster; races between them are not found."""
+    processor's, some forty times faster; races between them are not found.
+    ``guarded``: a block's memory begins as nan, and a write past what the launch asked
+    for stops the program."""
     folder = out / "lines"
     folder.mkdir(exist_ok=True)
     shutil.copy(RUNTIME / "cuda" / "fitted.h", out)
@@ -191,6 +194,9 @@ def lines(
             flags=re.S,
         )
         # One block runs at a time; 99 KiB is the most one may hold (cube.cuh).
+        if guarded:
+            block = r"extern (__shared__ .*?char smem)\[\];"
+            text = re.sub(block, r"\1[CARD_ROOM]; card_begins(smem);", text)
         text = re.sub(r"extern (__shared__ .*?)\[\]", r"\1[101376]", text)
         (folder / file.name).write_text(text)
     levels = (RUNTIME / "cuda" / "levels.cuh").read_text()
@@ -210,6 +216,7 @@ def lines(
         str(HERE / "cuda_lines.h"),
     ]
     how += [f"-D{name}" for name in define]
+    how += ["-DMRLANG_GUARDED"] if guarded else []
     if fibers:  # jumps between stacks are what the fortified longjmp stops
         how += ["-DMRLANG_FIBERS", "-U_FORTIFY_SOURCE"]
     compiler, objects = COMPILER, []
