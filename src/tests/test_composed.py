@@ -452,5 +452,33 @@ def test_matrices_across_many_images(what, rank, frames, library, monkeypatch):
     assert _checked(rank, library[0], monkeypatch, factors=factors) is None
 
 
+@pytest.mark.parametrize("way", ["A", "A.H", "A.H A", "A.H A, 3 images"])
+def test_coils_go_through_a_launch_together(way, library, monkeypatch):
+    """A card is given each pass of all coils at once, also where they add up."""
+    n, g = (8, 10, 8), torch.Generator().manual_seed(3)
+    cplx = lambda *s: torch.randn(s, dtype=torch.complex64, generator=g)  # noqa: E731
+    images, coils = (3, *n) if "3" in way else (1, *n), 5
+    lead = (coils, *images)
+    A = [
+        mr.Diagonal(cplx(*n), images),
+        mr.Coils(cplx(coils, 1, *n), images),
+        FFT(lead, (2, 3, 4)),
+        mr.Diagonal(cplx(*n), lead),
+    ]
+    back = [f.H for f in reversed(A)]
+    factors = {"A": A, "A.H": back}.get(way, A + back)
+    assert _checked(3, library[0], monkeypatch, factors=factors) is None
+    op = _Compose(list(reversed(factors)), simple=True)
+    made = _composed.composed(op, torch.device("cpu"))
+    card = library[1] == 40
+    assert made.parts == coils * images[0]
+    assert made.passes >= made.parts * (3 if way in ("A", "A.H") else 5)
+    # Images lie behind each other coil by coil: the coils of an image do not follow
+    # one another in the plan, and a launch has the images of a coil.
+    groups = (1 if images[0] == 1 else coils) if card else made.parts
+    assert made.launches == made.passes // made.parts * groups
+    assert made.moved > 8 * 2 * made.passes * 640 // 2
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

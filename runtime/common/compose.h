@@ -1359,6 +1359,129 @@ inline Plan plan(const Factor *factors, int64_t count, const Limits &limits) {
   return p;
 }
 
+/// Parts `first` to `first + items` that a card can do side by side: every pass of all of
+/// them in one launch, then the next pass.  From one to the next each image and each pointer
+/// goes on by as much as from the first to the second.
+struct Group {
+  int64_t first = 0, items = 1;
+};
+
+namespace detail {
+
+/// Whether `c` is `a` but for where it reads and writes, and lies `i` times as far on as `b`.
+inline bool goes_on(const std::vector<Weight> &a, const std::vector<Weight> &b,
+                    const std::vector<Weight> &c, int64_t i) {
+  bool ok = a.size() == b.size() && a.size() == c.size();
+  for (size_t k = 0; ok && k < a.size(); ++k)
+    ok = a[k].s == c[k].s && a[k].step == c[k].step && a[k].number == c[k].number &&
+         c[k].data - a[k].data == i * (b[k].data - a[k].data);
+  return ok;
+}
+
+inline bool goes_on(const Place &a, const Place &b, const Place &c, int64_t i) {
+  return a.array == c.array && a.step == c.step && c.image - a.image == i * (b.image - a.image) &&
+         goes_on(a.weights, b.weights, c.weights, i);
+}
+
+inline bool goes_on(const Pass &a, const Pass &b, const Pass &c, int64_t i) {
+  bool ok = a.kind == c.kind && a.axis == c.axis && a.forward == c.forward &&
+            a.centred == c.centred && a.length == c.length && a.from == c.from && a.to == c.to &&
+            a.in == c.in && a.out == c.out && a.first == c.first && a.then == c.then &&
+            a.count == c.count && a.rows == c.rows && a.scale[0] == c.scale[0] &&
+            a.scale[1] == c.scale[1] && goes_on(a.middle, b.middle, c.middle, i) &&
+            goes_on(a.load, b.load, c.load, i) && goes_on(a.store, b.store, c.store, i) &&
+            a.matrices.size() == b.matrices.size() && a.matrices.size() == c.matrices.size();
+  for (size_t k = 0; ok && k < a.matrices.size(); ++k) {
+    const Matrix &u = a.matrices[k], &v = b.matrices[k], &w = c.matrices[k];
+    ok = u.s == w.s && u.row == w.row && u.column == w.column && u.number == w.number &&
+         u.packed == w.packed && w.data - u.data == i * (v.data - u.data);
+  }
+  return ok;
+}
+
+/// Whether a part's arrays are those of another one.
+inline bool alike(const Part &a, const Part &b) {
+  bool ok = a.passes.size() == b.passes.size() && a.arrays.size() == b.arrays.size();
+  for (size_t k = 0; ok && k < a.arrays.size(); ++k)
+    ok = a.arrays[k].box == b.arrays[k].box && a.arrays[k].images == b.arrays[k].images &&
+         a.arrays[k].offset == b.arrays[k].offset;
+  return ok;
+}
+
+/// The images of the output that a pass writes.
+template <class What> void written_by(const Pass &p, const What &what) {
+  if (p.store.array == Place::OUTPUT)
+    for (int64_t c = 0; c < (p.matrices.size() == 1 ? p.rows : p.count); ++c)
+      what(p.store.image + c * p.store.step);
+}
+
+/// Whether `n` parts can go pass by pass.  In a launch they write to images of their own or
+/// all to the same one, and nothing that was added to is written anew.
+inline bool side_by_side(const Plan &plan, int64_t first, int64_t n) {
+  std::vector<int64_t> by((size_t)plan.outputs, -1); // the launch and part that wrote last
+  std::vector<char> added((size_t)plan.outputs, 0);
+  const std::vector<Pass> &like = plan.parts[first].passes;
+  bool ok = true;
+  for (size_t k = 0; ok && k < like.size(); ++k) {
+    const bool one = n > 1 && plan.parts[first + 1].passes[k].store.image == like[k].store.image;
+    ok = !one || like[k].store.array != Place::OUTPUT || like[k].kind != Pass::INNER;
+    for (int64_t i = 0; ok && i < n; ++i) {
+      const Pass &p = plan.parts[first + i].passes[k];
+      const int64_t now = (int64_t)k * n + i;
+      ok = i == 0 || p.store.adds || !one || p.store.array != Place::OUTPUT;
+      written_by(p, [&](int64_t image) {
+        const int64_t was = by[image];
+        if (was >= (int64_t)k * n && was != now && !one)
+          ok = false;
+        if (!p.store.adds && added[image])
+          ok = false;
+        added[image] |= p.store.adds;
+        by[image] = now;
+      });
+      // `Many` has one answer for all but the first.
+      ok = ok && (i < 2 || p.store.adds == plan.parts[first + 1].passes[k].store.adds);
+    }
+  }
+  return ok;
+}
+
+} // namespace detail
+
+/// All parts in groups of up to `most`.
+inline std::vector<Group> groups(const Plan &plan, int64_t most) {
+  std::vector<Group> out;
+  const int64_t all = (int64_t)plan.parts.size();
+  for (int64_t first = 0; first < all;) {
+    int64_t n = 1;
+    const auto next = [&](int64_t i) {
+      const Part &a = plan.parts[first], &b = plan.parts[first + 1], &c = plan.parts[first + i];
+      bool ok = detail::alike(a, c);
+      for (size_t k = 0; ok && k < a.passes.size(); ++k)
+        ok = detail::goes_on(a.passes[k], b.passes[k], c.passes[k], i);
+      return ok;
+    };
+    while (n < most && first + n < all && next(n))
+      ++n;
+    while (n > 1 && !detail::side_by_side(plan, first, n))
+      n /= 2;
+    out.push_back({first, n});
+    first += n;
+  }
+  return out;
+}
+
+/// Bytes of images that the passes read and write; what is added to is read as well.
+inline int64_t moved(const Plan &plan) {
+  const auto size = [](const Triple &n) { return n[0] * n[1] * n[2]; };
+  int64_t values = 0;
+  for (const Part &part : plan.parts)
+    for (const Pass &p : part.passes) {
+      const int64_t made = p.matrices.size() == 1 ? p.rows : p.count;
+      values += p.count * size(p.in) + (p.store.adds ? 2 : 1) * (p.store.step ? made : 1) * size(p.out);
+    }
+  return 8 * values;
+}
+
 } // namespace compose
 } // namespace mrlang
 

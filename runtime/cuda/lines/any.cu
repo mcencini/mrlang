@@ -6,14 +6,20 @@
 
 using namespace mrlang_lines;
 
+#ifdef MRLANG_LINES_LIBRARY
 MRLANG_KINDS(strided, mrlang_lines::AnyLine<0>)
 MRLANG_KINDS(strided, mrlang_lines::AnyLine<1>)
 MRLANG_KINDS(row, mrlang_lines::AnyLine<2>)
 MRLANG_KINDS(inner, mrlang_lines::Across)
-#ifndef MRLANG_LINES_LIBRARY
-MRLANG_KINDS(inner, mrlang_lines::Weighing)
-#endif
 MRLANG_KINDS(mixed, mrlang_lines::Across)
+#else
+MRLANG_KINDS(any_strided, mrlang_lines::AnyLine<0>)
+MRLANG_KINDS(any_strided, mrlang_lines::AnyLine<1>)
+MRLANG_KINDS(any_row, mrlang_lines::AnyLine<2>)
+MRLANG_KINDS(any_inner, mrlang_lines::Across)
+MRLANG_KINDS(any_inner, mrlang_lines::Weighing)
+MRLANG_KINDS(any_mixed, mrlang_lines::Across)
+#endif
 
 /* parts: 4 */
 #if MRLANG_FIRST
@@ -378,23 +384,36 @@ static bool pick(const AnyPick& op, size_t count)
 
 static void zero(const AnyZero& op, const size_t* n) { pass_each(n[0] * n[1] * n[2], op, stream()); }
 static bool pick(const AnyPick& op, size_t count) { return pass_each(count * op.each.n, op, stream()); }
-static bool each(const AnyEach& op, const size_t* n)
+static bool is_wide(size_t count, size_t matrices, size_t rows)
+{
+	return (count > MRLANG_LINES_MOST) || ((1 == matrices) && (rows > MRLANG_LINES_MOST));
+}
+
+/* Items as `Many` has them. */
+struct Beside {
+
+	unsigned items, coils;
+};
+
+template <class Op>
+static Many<Op> many(const Op& a, const Op& b, Beside n) { return Many<Op>(a, b, n.items, n.coils); }
+
+static bool each(const AnyEach& op, const AnyEach& next, Beside beside, const size_t* n)
 {
 	const size_t places = n[0] * n[1] * n[2];
-	const bool wide = (op.op.count > MRLANG_LINES_MOST) || ((1 == op.op.matrices) && (op.op.rows > MRLANG_LINES_MOST));
 
-	if (wide)
+	if (is_wide(op.op.count, op.op.matrices, op.op.rows))
 		return pass_wide(op, places, stream());
 
 	switch (op.op.count) {
-	case 1: return pass_each(places, EachOf<1>{ op }, stream());
-	case 2: return pass_each(places, EachOf<2>{ op }, stream());
-	case 3: return pass_each(places, EachOf<3>{ op }, stream());
-	case 4: return pass_each(places, EachOf<4>{ op }, stream());
-	case 5: return pass_each(places, EachOf<5>{ op }, stream());
-	case 6: return pass_each(places, EachOf<6>{ op }, stream());
-	case 8: return pass_each(places, EachOf<8>{ op }, stream());
-	default: return pass_each(places, op, stream());
+	case 1: return pass_any_each(places, many(EachOf<1>{ op }, EachOf<1>{ next }, beside), stream());
+	case 2: return pass_any_each(places, many(EachOf<2>{ op }, EachOf<2>{ next }, beside), stream());
+	case 3: return pass_any_each(places, many(EachOf<3>{ op }, EachOf<3>{ next }, beside), stream());
+	case 4: return pass_any_each(places, many(EachOf<4>{ op }, EachOf<4>{ next }, beside), stream());
+	case 5: return pass_any_each(places, many(EachOf<5>{ op }, EachOf<5>{ next }, beside), stream());
+	case 6: return pass_any_each(places, many(EachOf<6>{ op }, EachOf<6>{ next }, beside), stream());
+	case 8: return pass_any_each(places, many(EachOf<8>{ op }, EachOf<8>{ next }, beside), stream());
+	default: return pass_any_each(places, many(op, next, beside), stream());
 	}
 }
 
@@ -425,12 +444,23 @@ struct Any {
 
 	std::vector<compose::Factor> factors;
 	compose::Plan plan;
+	std::vector<compose::Group> groups;	/* parts that go together */
 
-	/* One pass; `dst` with `adds` in place of the output where a thread has its own. */
-	bool run(const compose::Pass& p, const compose::Part& part, const cplx* src, cplx* dst, bool adds, cplx* work) const
+	/* Entries of working memory. */
+	int64_t held(void) const
 	{
-		cudaStream_t s = stream();
-		Side side[2];
+		int64_t items = 1;
+
+		for (const compose::Group& group : groups)
+			items = std::max(items, group.items);
+
+		return items * plan.work;
+	}
+
+	/* Where a pass of a part reads and writes; `dst` with `adds` in place of the output
+	 * where a thread has its own. */
+	bool sides(const compose::Pass& p, const compose::Part& part, const cplx* src, cplx* dst, bool adds, cplx* work, Side* side) const
+	{
 		const compose::Place* const places[2] = { &p.load, &p.store };
 
 		for (unsigned k = 0; k < 2; k++) {
@@ -455,6 +485,69 @@ struct Any {
 				return false;
 		}
 
+		return true;
+	}
+
+	/* What lies in the middle of an innermost pass, or is all of one of its own. */
+	bool across(const compose::Pass& p, const Side* side, Across* op) const
+	{
+		op->before = side[0].w;
+		op->behind = side[1].w;
+
+		if (!list(p.middle, &op->middle))
+			return false;
+
+		op->count = (unsigned)p.count;
+		op->rows = (unsigned)p.rows;
+		op->matrices = (unsigned)p.matrices.size();
+		op->scale = cplx{ p.scale[0], p.scale[1] };
+		op->d1 = Divisor((unsigned)p.in[1]);
+		op->d2 = Divisor((unsigned)p.length);
+
+		if (op->matrices > 0)
+			op->there = table(p.matrices[0]);
+
+		if (op->matrices > 1)
+			op->back = table(p.matrices[1]);
+
+		return true;
+	}
+
+	/* Pass `which` of a group of parts, each with `plan.work` places of its own.  On a
+	 * processor there is one part to a group. */
+	bool run(size_t which, const compose::Group& group, const cplx* src, cplx* dst, bool adds, cplx* work) const
+	{
+		const compose::Part& part = plan.parts[(size_t)group.first];
+		const compose::Pass& p = part.passes[which];
+		cudaStream_t s = stream();
+		Side side[2];
+
+		if (!sides(p, part, src, dst, adds, work, side))
+			return false;
+
+#ifndef MRLANG_LINES_LIBRARY
+		const compose::Part& after = plan.parts[(size_t)(group.first + (group.items > 1 ? 1 : 0))];
+		const compose::Pass& next = after.passes[which];
+
+		if ((group.items > 1) && ((compose::Pass::PICK == p.kind) || ((compose::Pass::MATRIX == p.kind) && is_wide((size_t)p.count, p.matrices.size(), (size_t)p.rows)))) {
+
+			bool ok = true;
+
+			for (int64_t i = 0; i < group.items; i++)
+				ok = ok && run(which, { group.first + i, 1 }, src, dst, adds, work + i * plan.work);
+
+			return ok;
+		}
+
+		Side other[2];
+
+		if (!sides(next, after, src, dst, adds, work + (group.items > 1 ? plan.work : 0), other))
+			return false;
+
+		const bool one = (compose::Place::OUTPUT == p.store.array) && (p.store.image == next.store.image);
+		const Beside beside = { one ? 1u : (unsigned)group.items, one ? (unsigned)group.items : 1u };
+#endif
+
 		const cplx scale = { p.scale[0], p.scale[1] };
 
 		if (compose::Pass::LINE == p.kind) {
@@ -470,8 +563,17 @@ struct Any {
 
 			const unsigned d1 = (unsigned)d[1], d2 = (unsigned)d[2];
 
-			if (2 == p.axis)
-				return pass_row(d[0] * d[1], d[1], l, AnyLine<2>{ side[0], side[1], d1, d2, scale }, s, p.forward, p.centred);
+			if (2 == p.axis) {
+
+				const AnyLine<2> op{ side[0], side[1], d1, d2, scale, 0 };
+#ifdef MRLANG_LINES_LIBRARY
+				return pass_row(d[0] * d[1], d[1], l, op, s, p.forward, p.centred);
+#else
+				const auto ops = many(op, AnyLine<2>{ other[0], other[1], d1, d2, scale, 0 }, beside);
+
+				return by_length(l, [&](auto l) { return launch_any_row(d[0] * d[1], d[1], l, ops, s, p.forward, p.centred ? 1u : 0u); });
+#endif
+			}
 
 			/* What a transform leaves is in its order, and a part of that is
 			 * not the first places of it. */
@@ -481,8 +583,18 @@ struct Any {
 			const size_t O = (0 == p.axis) ? d[2] : (size_t)P * d[2];
 			const Geom m = { d[2], S, O, S, O, in, out, p.forward ? 0u : 1u, p.forward ? 1u : 0u, p.centred ? 1u : 0u };
 
-			return (0 == p.axis) ? pass(m, l, AnyLine<0>{ side[0], side[1], d1, d2, scale }, s, d[1], p.forward)
-					     : pass(m, l, AnyLine<1>{ side[0], side[1], d1, d2, scale }, s, d[0], p.forward);
+			const auto strided = [&](auto op, size_t rows) {
+#ifdef MRLANG_LINES_LIBRARY
+				return pass(m, l, op, s, rows, p.forward);
+#else
+				const auto ops = many(op, decltype(op){ other[0], other[1], d1, d2, scale, 0 }, beside);
+
+				return by_length(l, [&](auto l) { return launch_any_strided(m, l, ops, s, rows, p.forward); });
+#endif
+			};
+
+			return (0 == p.axis) ? strided(AnyLine<0>{ side[0], side[1], d1, d2, scale, 0 }, d[1])
+					     : strided(AnyLine<1>{ side[0], side[1], d1, d2, scale, 0 }, d[0]);
 		}
 
 		if (compose::Pass::PICK == p.kind) {
@@ -514,23 +626,14 @@ struct Any {
 
 		Across op{};
 
-		op.before = side[0].w;
-		op.behind = side[1].w;
-
-		if (!list(p.middle, &op.middle))
+		if (!across(p, side, &op))
 			return false;
+#ifndef MRLANG_LINES_LIBRARY
+		Across then{};
 
-		op.count = (unsigned)p.count;
-		op.rows = (unsigned)p.rows;
-		op.matrices = (unsigned)p.matrices.size();
-		op.scale = scale;
-
-		if (op.matrices > 0)
-			op.there = table(p.matrices[0]);
-
-		if (op.matrices > 1)
-			op.back = table(p.matrices[1]);
-
+		if (!across(next, other, &then))
+			return false;
+#endif
 		if (compose::Pass::INNER == p.kind) {
 
 			Length l;
@@ -544,29 +647,45 @@ struct Any {
 			outer.count = 1;
 			outer.l[0] = Length{ 0, 0, 1, 1, 1, 0, 0 };
 			outer.centred = p.centred ? 1 : 0;
-			op.d1 = Divisor((unsigned)p.in[1]);
-			op.d2 = Divisor((unsigned)p.length);
 
 			const size_t rows = (size_t)(p.in[0] * p.in[1]);
 
-#ifndef MRLANG_LINES_LIBRARY
-			if ((1 == p.count) && (0 == op.matrices))
-				return pass_inner(side[0].p, rows, (size_t)p.in[2], l, outer,
-						Weighing{ op.before, op.middle, op.behind, op.d1, op.d2, op.scale }, s);
-#endif
+#ifdef MRLANG_LINES_LIBRARY
 			return (1 == p.count) ? pass_inner(side[0].p, rows, (size_t)p.in[2], l, outer, op, s)
 					      : pass_mixed(side[0].p, rows, (size_t)p.in[2], op.count, side[0].image, l, outer, op, s);
+#else
+			const ptrdiff_t step = other[0].p - side[0].p;
+			const auto inner = [&](const auto& ops) {
+
+				return by_length(l, [&](auto l) { return launch_any_inner(side[0].p, step, rows, (size_t)p.in[2], l, outer, ops, s); });
+			};
+			const auto light = [](const Across& a) { return Weighing{ a.before, a.middle, a.behind, a.d1, a.d2, a.scale, 0 }; };
+
+			if (1 == p.count)
+				return (0 == op.matrices) ? inner(many(light(op), light(then), beside)) : inner(many(op, then, beside));
+
+			const auto ops = many(op, then, beside);
+
+			return by_length(l, [&](auto l) { return launch_any_mixed(side[0].p, step, rows, (size_t)p.in[2], op.count, side[0].image, l, outer, ops, s); });
+#endif
 		}
 
 		const size_t n[3] = { (size_t)p.in[0], (size_t)p.in[1], (size_t)p.in[2] };
+		const Divisor n1((unsigned)n[1]), n2((unsigned)n[2]);
 
-		return each(AnyEach{ side[0], side[1], op, Divisor((unsigned)n[1]), Divisor((unsigned)n[2]) }, n);
+#ifdef MRLANG_LINES_LIBRARY
+		return each(AnyEach{ side[0], side[1], op, n1, n2 }, n);
+#else
+		return each(AnyEach{ side[0], side[1], op, n1, n2 }, AnyEach{ other[0], other[1], then, n1, n2 }, beside, n);
+#endif
 	}
 
-	bool run(const compose::Part& part, const cplx* src, cplx* dst, bool adds, cplx* work) const
+	bool run(const compose::Group& group, const cplx* src, cplx* dst, bool adds, cplx* work) const
 	{
-		for (const compose::Pass& p : part.passes)
-			if (!run(p, part, src, dst, adds, work))
+		const size_t passes = plan.parts[(size_t)group.first].passes.size();
+
+		for (size_t which = 0; which < passes; which++)
+			if (!run(which, group, src, dst, adds, work))
 				return false;
 
 		return true;
@@ -614,13 +733,13 @@ struct Any {
 
 			ok = planes_apart(parts, (size_t)plan.work, dst, written(), sums, [&](size_t k, cplx* to, cplx* work) {
 
-				return run(plan.parts[k], src, to, keep || sums, work);
+				return run(compose::Group{ (int64_t)k, 1 }, src, to, keep || sums, work);
 			});
 
 			return ran(ok);
 		}
 #endif
-		cplx* const work = (cplx*)scratch(0, sizeof(cplx) * (size_t)std::max(plan.work, (int64_t)1));
+		cplx* const work = (cplx*)scratch(0, sizeof(cplx) * (size_t)std::max(held(), (int64_t)1));
 
 		if (nullptr == work)
 			return 2;
@@ -628,8 +747,8 @@ struct Any {
 		if (!keep && plan.clears && (cudaSuccess != cudaMemsetAsync(dst, 0, sizeof(cplx) * written(), stream())))
 			return 3;
 
-		for (const compose::Part& part : plan.parts)
-			ok = ok && run(part, src, dst, keep, work);
+		for (const compose::Group& group : groups)
+			ok = ok && run(group, src, dst, keep, work);
 
 		return ran(ok);
 	}
@@ -650,10 +769,11 @@ static bool takes_group(int64_t P, int64_t count)
 } // namespace
 
 /* The passes of a product of `count` factors (compose.h), or null: `found` says how many
- * parts, passes and entries of working memory; `why` why there are none. */
+ * parts, passes, entries of working memory, launches on a card and bytes read and written;
+ * `why` why there are none. */
 extern "C" void* mrlang_lines_any(const compose::Factor* factors, int64_t count, int64_t* found, const char** why)
 {
-	std::unique_ptr<Any> any(new (std::nothrow) Any{ { factors, factors + count }, {} });
+	std::unique_ptr<Any> any(new (std::nothrow) Any{ { factors, factors + count }, {}, {} });
 
 	if (!any)
 		return nullptr;
@@ -666,7 +786,20 @@ extern "C" void* mrlang_lines_any(const compose::Factor* factors, int64_t count,
 
 	found[0] = (int64_t)any->plan.parts.size();
 	found[1] = 0;
-	found[2] = any->plan.work;
+
+#ifdef MRLANG_LINES_LIBRARY
+	const int64_t together = 1;
+#else
+	/* As many as fill a launch, as for a stack of flat images. */
+	const int64_t together = std::max((int64_t)1, (int64_t)(MRLANG_LINES_TOGETHER / (size_t)std::max(any->plan.work, (int64_t)1)));
+#endif
+	any->groups = compose::groups(any->plan, std::min(together, (int64_t)(1 << 15)));
+	found[2] = any->held();
+	found[3] = 0;
+	found[4] = compose::moved(any->plan);
+
+	for (const compose::Group& group : any->groups)
+		found[3] += (int64_t)any->plan.parts[(size_t)group.first].passes.size();
 
 	for (const compose::Part& part : any->plan.parts)
 		found[1] += (int64_t)part.passes.size();

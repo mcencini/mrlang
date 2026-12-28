@@ -299,7 +299,7 @@ class Composed(LinearOperator):
     def __init__(self, op: LinearOperator, passes, lib, held: list) -> None:
         self.op, self.ishape, self.oshape = bare(op), op.ishape, op.oshape
         self._passes, self._lib, self._held = passes[0], lib, held
-        self.parts, self.passes, self.work = passes[1:]
+        self.parts, self.passes, self.work, self.launches, self.moved = passes[1:]
         weakref.finalize(self, lib.mrlang_lines_any_drop, self._passes)
 
     def _factors(self) -> list[LinearOperator]:
@@ -437,7 +437,7 @@ def composed(op: LinearOperator, device: torch.device) -> Composed | str:
         for record in found:
             words += record
     given = (ctypes.c_int64 * len(words))(*words)
-    found, why = (ctypes.c_int64 * 3)(), ctypes.c_char_p()
+    found, why = (ctypes.c_int64 * 5)(), ctypes.c_char_p()
     count = ctypes.c_int64(len(words) // WORDS)
     made = lib.mrlang_lines_any(given, count, found, ctypes.byref(why))
     if not made:
