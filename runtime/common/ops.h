@@ -6,6 +6,9 @@
 #define MRLANG_COMMON_OPS_H
 
 #include <cstdint>
+#include <cstring>
+
+#include "complex.h"
 
 namespace mrlang_solvers {
 
@@ -37,6 +40,24 @@ struct Grid {
 struct Layout {
   int64_t kept[2], kept_stride[2], joint[2], joint_stride[2];
   int64_t pairs; // whether an entry is two real numbers, each shrunk with its own magnitude
+  // The threshold may differ from place to place: it is `where` times as large, factors from
+  // 0 to 1 for the last axes of the array, `wheres` entries, and the same for those before.
+  const void *where; // or null
+  int64_t wheres;
+  int64_t narrow; // whether they are bfloat16
+
+  /// The factor for entry `at`; with pairs the one of its number `part`.
+  MRLANG_HD float factor(int64_t at, int part = 0) const {
+    if (!where)
+      return 1;
+    const int64_t own = at < wheres ? at : at % wheres, i = pairs ? 2 * own + part : own;
+    if (!narrow)
+      return static_cast<const float *>(where)[i];
+    const uint32_t bits = uint32_t(static_cast<const uint16_t *>(where)[i]) << 16;
+    float wide;
+    memcpy(&wide, &bits, 4);
+    return wide;
+  }
 };
 
 constexpr int TERMS = 4;

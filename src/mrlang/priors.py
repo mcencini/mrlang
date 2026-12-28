@@ -26,7 +26,7 @@ from collections.abc import Callable, Sequence
 import torch
 import torch.autograd.forward_ad as fwAD
 
-from . import _stream
+from . import _native, _stream
 from ._autograd import LINEAR, Linearized, plain, recorded
 from ._denoiser import Denoiser
 from ._field import Strained
@@ -95,6 +95,65 @@ def _rescaled(prior, s: float):
 def _weight(w: float | torch.Tensor) -> float | torch.Tensor:
     """A weight: a number, or a real scalar tensor to be differentiated in."""
     return w if isinstance(w, torch.Tensor) else float(w)
+
+
+def _where(w: torch.Tensor | None) -> torch.Tensor | None:
+    """Factors of a weight as the kernels read them: those that are true or false in
+    16 bits, others as they are given."""
+    if w is None:
+        return None
+    if w.requires_grad:
+        raise ValueError("where: there is no gradient by these factors, only by weight")
+    if w.is_complex():
+        raise TypeError("where: factors are real numbers from 0 to 1")
+    if w.dtype not in (torch.float32, torch.bfloat16):
+        w = w.to(torch.bfloat16 if w.dtype == torch.bool else torch.float32)
+    low, high = (float(v) for v in w.aminmax())
+    if not 0.0 <= low <= high <= 1.0:
+        raise ValueError(f"where: factors from 0 to 1, not from {low:g} to {high:g}")
+    return w
+
+
+class _Placed:
+    """A soft threshold that may be a part of its weight, ``where``, in each place."""
+
+    where: torch.Tensor | None = None
+
+    def _factors(self, shape, joint) -> torch.Tensor:
+        """See ``_native.factors``; kept for the next step."""
+        made = self.__dict__.setdefault("_written", {})
+        if shape not in made:
+            made.clear()
+            made[shape] = _native.factors(self.where, shape, joint)
+        return made[shape]
+
+    def near(self, device: torch.device):
+        """This prior with its factors on ``device``."""
+        if self.where is None or self.where.device == device:
+            return self
+        kept = self.__dict__.get("_there")
+        if kept is None or kept.where.device != device:
+            kept = copy.copy(self)
+            kept.__dict__.pop("_written", None)
+            kept.where = self.where.to(device)
+            self._there = kept
+        return kept
+
+    def _mean(self) -> float:
+        """How large the factors are on average, for ADMM's choice of ``rho``."""
+        if self.where is None:
+            return 1.0
+        if "_average" not in self.__dict__:
+            self._average = float(self.where.mean(dtype=torch.float32))
+        return self._average
+
+    def _placed(self, size: torch.Tensor, joint) -> torch.Tensor:
+        """The magnitudes ``size``, without their joint axes, times the factors."""
+        if self.where is None:
+            return size
+        rank = size.dim() + len(joint)
+        w = self.where.reshape((1,) * (rank - self.where.dim()) + self.where.shape)
+        return size * w.squeeze(joint).to(size.device, size.dtype)
 
 
 def _magnitude(x: torch.Tensor, joint_axes: tuple[int, ...]) -> torch.Tensor:
@@ -231,26 +290,36 @@ class Prior:
         return f"{type(self).__name__}({inside})"
 
 
-class L1(Prior):
+class L1(_Placed, Prior):
     """``weight * ||x||_1``.  Entries along ``joint_axes`` are kept or
-    shrunk together, as one 2-norm."""
+    shrunk together, as one 2-norm.  ``where``: factors of the weight from 0 to 1, or
+    true and false, that broadcast with the image."""
 
     _named = ("joint_axes",)
 
     def __init__(
-        self, weight: float | torch.Tensor, joint_axes: int | Sequence[int] = ()
+        self,
+        weight: float | torch.Tensor,
+        joint_axes: int | Sequence[int] = (),
+        *,
+        where: torch.Tensor | None = None,
     ) -> None:
         self.weight = _weight(weight)
         self.joint_axes = _axes(joint_axes)
+        self.where = _where(where)
+
+    def moved(self, order):
+        return super().moved(order) if self.where is None else None
 
     def prox(self, v, step):
-        return soft_threshold(v, self.weight * step, self.joint_axes)
+        return soft_threshold(v, self.weight * step, self.joint_axes, self.where)
 
     def _strength(self, shape):
-        return self._thresholds(shape, self.joint_axes)
+        return self._mean() * self._thresholds(shape, self.joint_axes)
 
     def __call__(self, x):
-        return self.weight * _magnitude(x, self.joint_axes).sum()
+        joint = tuple(a % x.dim() for a in self.joint_axes)
+        return self.weight * self._placed(_magnitude(x, joint), joint).sum()
 
 
 class L2(Prior):
@@ -358,7 +427,7 @@ class Wavelet(Prior):
         return self.weight * _magnitude(c, self.joint_axes).sum()
 
 
-class TotalVariation(Prior):
+class TotalVariation(_Placed, Prior):
     """``weight * sum_r ||(grad x)_r||_2``: isotropic total variation over
     ``axes``.  Its transform is ``Gradient``, so it needs ``admm``.
 
@@ -367,6 +436,11 @@ class TotalVariation(Prior):
 
     ``scales`` multiplies the differences along each of ``axes``, as BART's
     ``--tvscales``: a large one for time makes changes in time dear.
+
+    ``where`` keeps edges that are known: factors of the weight from 0 to 1, or true
+    and false, one for each voxel, or with ``isotropic=False`` one for each direction
+    too, ``(len(axes), *image)``.  ``mr.tools.smooth_where`` takes them from an
+    anatomical image.
     """
 
     _named = ("axes", "joint_axes")
@@ -379,8 +453,10 @@ class TotalVariation(Prior):
         *,
         isotropic: bool = True,
         scales: Sequence[float] | None = None,
+        where: torch.Tensor | None = None,
     ) -> None:
         self.axes = _axes(axes)
+        self.where = _where(where)
         self.scales = _scales(scales, self.axes)
         self.weight = _weight(weight)
         self.joint_axes = _axes(joint_axes)
@@ -401,14 +477,19 @@ class TotalVariation(Prior):
     _rescaled = _rescaled
 
     def prox(self, v, step):
-        return soft_threshold(v, self.weight * step, self._joint(v.dim()))
+        joint = self._joint(v.dim())
+        return soft_threshold(v, self.weight * step, joint, self.where)
+
+    def moved(self, order):
+        return super().moved(order) if self.where is None else None
 
     def _strength(self, shape):
-        return self._thresholds(shape, self.joint_axes)
+        return self._mean() * self._thresholds(shape, self.joint_axes)
 
     def __call__(self, x):
         d = self.transform(x.shape)(x)
-        return self.weight * _magnitude(d, self._joint(d.dim())).sum()
+        joint = self._joint(d.dim())
+        return self.weight * self._placed(_magnitude(d, joint), joint).sum()
 
 
 class TotalGeneralizedVariation(Prior):
@@ -972,19 +1053,25 @@ class LocallySparse(_OnBlocks):
 STEPS = Wavelet, LocallyLowRank, LocallySparse
 
 
-class Tangent(Prior):
+class Tangent(_Placed, Prior):
     """The derivative of soft thresholding at ``point``, in the place of the
     proximal step it is the derivative of: what a solver runs with when it
     solves for a gradient.  Not a prior by itself."""
 
     def __init__(
-        self, point: torch.Tensor, weight: float | torch.Tensor, joint_axes=()
+        self,
+        point: torch.Tensor,
+        weight: float | torch.Tensor,
+        joint_axes=(),
+        where: torch.Tensor | None = None,
     ) -> None:
         self.point, self.weight, self.joint_axes = point, float(weight), joint_axes
+        self.where = where
 
     def moved(self, order):
         joint = tuple(order.index(a % len(order)) for a in self.joint_axes)
-        if self.point.dim() != len(order):  # of a split behind a transform
+        # Of a split behind a transform, or with factors of its own order.
+        if self.point.dim() != len(order) or self.where is not None:
             return None
         return Tangent(self.point.permute(order).contiguous(), self.weight, joint)
 
@@ -992,6 +1079,8 @@ class Tangent(Prior):
         """(1 - c) v + c p <p, v> / |p|^2 where |p| exceeds the threshold t,
         with c = t / |p|, and zero elsewhere."""
         p, t = self.point, self.weight * step
+        if self.where is not None:
+            t = t * self.where.to(p.device, p.real.dtype)
         inner = (p.real * v.real + p.imag * v.imag) if p.is_complex() else p * v
         square = p.abs().square()
         if self.joint_axes:

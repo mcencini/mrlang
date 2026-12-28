@@ -676,29 +676,76 @@ class Layout(ctypes.Structure):
         ("joint", ctypes.c_int64 * 2),
         ("joint_stride", ctypes.c_int64 * 2),
         ("pairs", ctypes.c_int64),
+        ("where", ctypes.c_void_p),
+        ("wheres", ctypes.c_int64),
+        ("narrow", ctypes.c_int64),
     ]
 
 
 def layout(
-    shape: Sequence[int], joint: Sequence[int], pairs: bool = False
+    shape: Sequence[int],
+    joint: Sequence[int],
+    pairs: bool = False,
+    where: torch.Tensor | None = None,
 ) -> Layout | None:
     """How to walk a contiguous array of ``shape`` in groups of the entries
     along the axes ``joint``; None when that takes more than two loops each.  With
-    ``pairs`` an entry is two real numbers, each with a magnitude of its own.  Not to
-    be written into: it is made once."""
-    return _layout_of(tuple(shape), tuple(joint), pairs)
+    ``pairs`` an entry is two real numbers, each with a magnitude of its own.
+    ``where``: factors of the threshold, see ``factors``.  Not to be written into: it
+    is made once."""
+    if where is None:
+        return _layout_of(tuple(shape), tuple(joint), pairs)
+    count = where.numel() // (2 if pairs else 1)
+    found = _layout_of(tuple(shape), tuple(joint), pairs, count)
+    if found is not None:
+        found = Layout.from_buffer_copy(found)
+        found.where, found.wheres = where.data_ptr(), count
+        found.narrow, found.held = where.dtype == torch.bfloat16, where
+    return found
+
+
+def factors(
+    where: torch.Tensor, shape: Sequence[int], joint: Sequence[int]
+) -> torch.Tensor:
+    """``where``, which broadcasts with an array of ``shape``, written out for the last
+    axes of it from the first on along which it varies."""
+    rank = len(shape)
+    w = where.reshape((1,) * (rank - where.dim()) + tuple(where.shape))
+    own = [n if d == 1 else d for n, d in zip(shape, w.shape, strict=True)]
+    if w.dim() != rank or own != list(shape):
+        raise ValueError(
+            f"where: factors of shape {tuple(where.shape)} do not fit {tuple(shape)}"
+        )
+    if any(w.shape[a % rank] != 1 for a in joint):
+        raise ValueError(
+            "where: entries that are shrunk together, those of the joint axes and of all "  # noqa: E501
+            "directions, have one factor"
+        )
+    lead = next((a for a in range(rank) if w.shape[a] != 1), rank - 1)
+    tail = tuple(shape[lead:])
+    return w.reshape(w.shape[lead:]).expand(tail).contiguous()
+
+
+def layout_of(prior, shape: Sequence[int], pairs: bool = False) -> Layout | None:
+    """``layout`` for a prior that is a soft threshold, ``Tangent`` included."""
+    joint = _joint(prior, len(shape))
+    if prior.where is None:
+        return layout(shape, joint, pairs)
+    whole = (*shape[:-1], 2 * shape[-1]) if pairs else tuple(shape)
+    return layout(shape, joint, pairs, prior._factors(whole, joint))
 
 
 @functools.lru_cache(256)
 def _layout_of(
-    shape: tuple[int, ...], joint: tuple[int, ...], pairs: bool
+    shape: tuple[int, ...], joint: tuple[int, ...], pairs: bool, count: int = 0
 ) -> Layout | None:
+    """``count``: a loop ends after so many entries, those there are factors for."""
     joint = {a % len(shape) for a in joint}
     runs: list[list[int]] = []  # [joint or not, size, stride], innermost first
     stride = 1
     for a in reversed(range(len(shape))):
         if shape[a] != 1:
-            if runs and runs[-1][0] == (a in joint):
+            if runs and runs[-1][0] == (a in joint) and stride != count:
                 runs[-1][1] *= shape[a]
             else:
                 runs.append([a in joint, shape[a], stride])
@@ -715,7 +762,7 @@ def _layout_of(
     return out
 
 
-def shrink(x: torch.Tensor, t: float, joint: Sequence[int]) -> bool:
+def shrink(x: torch.Tensor, t: float, joint: Sequence[int], where=None) -> bool:
     """Shrink ``x`` in place as the solvers do, on a processor: PyTorch takes
     the norm along an outer axis one entry at a time.  False: not done."""
     wide = x.dtype is torch.complex128
@@ -724,7 +771,10 @@ def shrink(x: torch.Tensor, t: float, joint: Sequence[int]) -> bool:
     wrapped = torch._C._functorch.is_functorch_wrapped_tensor(x)
     if wrapped or x.is_conj() or not x.is_contiguous():
         return False
-    lib, how = _runtime.solver_library("cpu", wide), layout(x.shape, joint)
+    if where is not None:
+        where = factors(where, x.shape, joint)
+    lib = _runtime.solver_library("cpu", wide)
+    how = layout(x.shape, joint, where=where)
     if lib is None or how is None:
         return False
     if x.numel():
@@ -836,10 +886,9 @@ class ProxStep:
             c.shape[: c.rank] = self.shape
         kind = type(prior)
         if kind in (P.L1, P.TotalVariation):
-            joint = prior.joint_axes if kind is P.L1 else prior._joint(c.rank)
-            self._soft(PROX_SOFT, joint)
+            self._soft(PROX_SOFT, layout_of(prior.near(pool.device), self.shape))
         elif kind is P.Tangent:
-            self._soft(PROX_TANGENT, prior.joint_axes)
+            self._soft(PROX_TANGENT, layout_of(prior, self.shape))
             c.point = prior.point.data_ptr()
         elif kind is P.Slope:
             self._slope(pool, turns, skip, coefficients)
@@ -855,7 +904,7 @@ class ProxStep:
             c.kind, c.weight, c.high = PROX_BOX, float(prior.low), float(prior.high)
             return
         elif kind is P.Ball and _number(prior.radius) and float(prior.radius) > 0:
-            self._soft(PROX_BALL, prior.joint_axes)
+            self._soft(PROX_BALL, layout(self.shape, prior.joint_axes))
             c.weight = float(prior.radius)
             return
         elif found := pieces(prior, self.shape):
@@ -934,12 +983,11 @@ class ProxStep:
             self.c.ahead = prior.ahead
             self.c.coefficients = room
 
-    def _soft(self, kind: int, joint, shape=None) -> None:
-        found = layout(shape or self.shape, joint)
+    def _soft(self, kind: int, found: Layout | None) -> None:
         if found is None:
             self.why = "its joint axes alternate with the others too often"
         else:
-            self.c.kind, self.c.layout = kind, found
+            self.c.kind, self.c.layout, self._held = kind, found, found
 
     def _draws(self, turns: int, skip: bool, draw: Callable[[], list[int]]) -> None:
         """The random shifts of every application, drawn ahead."""
@@ -1018,7 +1066,7 @@ class ProxStep:
         if c.rank > MAX_RANK or lib is None:
             self.why = "it has too many axes" if lib else "its module is not built"
             return
-        self._soft(PROX_WAVELET, prior.joint_axes, W.oshape)
+        self._soft(PROX_WAVELET, layout(W.oshape, prior.joint_axes))
         if c.kind == PROX_HOST:
             return
         fn = getattr(lib, f"mrlang_{self.kind}_wavelet")
@@ -1464,18 +1512,17 @@ def one_array(prior, g, balance, like: torch.Tensor) -> bool:
         return False
     if g is None:
         if type(prior) in (P.L1, P.Tangent):
-            return layout(like.shape, prior.joint_axes) is not None
+            return layout_of(prior, like.shape) is not None
         return type(prior) in (P.L2, P.NonNegative)
     if type(g) is Strained:
         found = pieces(prior, g.oshape) or [(0, g.oshape, prior)]
         return grid(like.shape, g) is not None and all(
-            type(p) in (P.L1, P.Tangent) and layout(part, p.joint_axes) is not None
+            type(p) in (P.L1, P.Tangent) and layout_of(p, part) is not None
             for _, part, p in found
         )
     if type(prior) not in (P.TotalVariation, P.Tangent) or type(g) is not Gradient:
         return False
-    joint = _joint(prior, len(g.oshape))
-    return grid(like.shape, g) is not None and layout(g.oshape, joint) is not None
+    return grid(like.shape, g) is not None and layout_of(prior, g.oshape) is not None
 
 
 def in_pairs(prior, g, balance, like: torch.Tensor) -> bool:

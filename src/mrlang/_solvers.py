@@ -510,12 +510,16 @@ def _largest(parts) -> float:
 
 
 def soft_threshold(
-    x: torch.Tensor, t: float, joint_axes: tuple[int, ...] = ()
+    x: torch.Tensor,
+    t: float,
+    joint_axes: tuple[int, ...] = (),
+    where: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Shrink the magnitude of every (complex) entry by ``t``: the proximal
     operator of ``t * ||x||_1``.  Entries along ``joint_axes`` share one
-    magnitude, their 2-norm, and are shrunk together.  Works in place, unless
-    it is recorded for a gradient."""
+    magnitude, their 2-norm, and are shrunk together.  ``where``: factors from 0 to 1
+    that broadcast with ``x``, for a threshold that differs from place to place.
+    Works in place, unless it is recorded for a gradient."""
     if t <= 0:
         return x
     if recorded(x, t):
@@ -523,13 +527,20 @@ def soft_threshold(
         size = x.abs()
         if joint_axes:
             size = torch.linalg.vector_norm(x, dim=joint_axes, keepdim=True)
-        return x * (1.0 - t / torch.maximum(size, t))
-    if _native.shrink(x, t, joint_axes):
+        if where is not None:
+            t = t * where.to(x.device, x.real.dtype)
+        least = torch.finfo(size.dtype).tiny
+        return x * (1.0 - t / torch.maximum(size, t).clamp(min=least))
+    if _native.shrink(x, t, joint_axes, where):
         return x
     if joint_axes:
         size = torch.linalg.vector_norm(x, dim=joint_axes, keepdim=True)
     else:
         size = x.abs()
+    if where is not None:
+        t = t * where.to(x.device, size.dtype)
+        least = torch.finfo(size.dtype).tiny
+        return x.mul_(1.0 - t / torch.maximum(size, t).clamp_(min=least))
     # max(|x| - t, 0) / |x|  =  1 - t / max(|x|, t), on one real temporary.
     scale = size.clamp_(min=t).reciprocal_().mul_(-t).add_(1.0)
     return x.mul_(scale)
@@ -770,7 +781,9 @@ def _linear_prox(prior, prox, point, joint_axes=None):
         joint = prior.joint_axes
         if type(prior) is P.TotalVariation:
             joint = prior._joint(point.dim())
-        native = P.Tangent(point.detach().contiguous(), plain(prior.weight), joint)
+        where = prior.near(point.device).where
+        point = point.detach().contiguous()
+        native = P.Tangent(point, plain(prior.weight), joint, where)
         return native, native
     if type(prior) is P.TotalGeneralizedVariation:
         point = point.detach().contiguous()

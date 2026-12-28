@@ -153,6 +153,18 @@ __global__ void k_scale(cx *z, const double *norms, Layout l, bool over) {
 }
 
 /// c = t / max(|w|, t): shrinking w by t leaves (1 - c) w.
+/// The entries are those at `at`, where the threshold may be a part of t.
+MRLANG_HD real factor(real m, real t, const Layout &l, int64_t at, int part = 0) {
+  if (l.where) {
+    t *= l.factor(at, part);
+    return t > 0 ? t / fmax(sqrt(m), t) : real(0);
+  }
+  return t / fmax(sqrt(m), t);
+}
+MRLANG_HD cx factor(cx m, real t, const Layout &l, int64_t at) {
+  return {factor(m.x, t, l, at, 0), factor(m.y, t, l, at, 1)};
+}
+
 /// `ball`: c w, what that takes away.
 __global__ void k_shrink(cx *z, real t, Layout l, bool ball) {
   const int64_t n = l.kept[0] * l.kept[1];
@@ -160,7 +172,7 @@ __global__ void k_shrink(cx *z, real t, Layout l, bool ball) {
     const int64_t at = place(l, i);
     real m = 0;
     JOINT(o, l) m += square<real>(z[at + o]);
-    const real c = t / fmax(sqrt(m), t);
+    const real c = factor(m, t, l, at);
     JOINT(o, l) z[at + o] = (ball ? c : 1 - c) * z[at + o];
   }
 }
@@ -173,8 +185,6 @@ template <bool Pairs> MRLANG_HD auto squared(cx a) {
   else
     return square<real>(a);
 }
-MRLANG_HD real factor(real m, real t) { return t / fmax(sqrt(m), t); }
-MRLANG_HD cx factor(cx m, real t) { return {factor(m.x, t), factor(m.y, t)}; }
 
 /// See Cpu::shrink.
 template <bool Pairs, class W>
@@ -189,7 +199,7 @@ __global__ void k_shrink_split(W w, cx *z, cx *u, real t, Layout l) {
       to[at + o] = a;
       m = m + squared<Pairs>(a);
     }
-    const auto c = factor(m, t);
+    const auto c = factor(m, t, l, at);
     JOINT(o, l) {
       const cx a = to[at + o];
       z[at + o] = each_by(less(1, 1, c), a);
@@ -206,7 +216,7 @@ template <bool Pairs, class F, class W> __global__ void k_shrunk(F f, W w, real 
     const int64_t at = place(l, i);
     auto m = squared<Pairs>(cx{0, 0});
     JOINT(o, l) m = m + squared<Pairs>(w[at + o]);
-    const auto c = factor(m, t);
+    const auto c = factor(m, t, l, at);
     JOINT(o, l) f(at + o, c);
   }
 }
@@ -222,9 +232,9 @@ template <class F, class W> __global__ void k_leaning(F f, W w, const cx *p, rea
       m += square<real>(a);
       d += dot<real>(a, w[at + o]);
     }
-    const real size = sqrt(m);
-    const bool on = size > t;
-    const cx c = {on ? 1 - t / size : real(0), on ? t / size * d / m : real(0)};
+    const real size = sqrt(m), own = t * l.factor(at);
+    const bool on = size > own;
+    const cx c = {on ? 1 - own / size : real(0), on ? own / size * d / m : real(0)};
     JOINT(o, l) f(at + o, c);
   }
 }
@@ -256,11 +266,11 @@ __global__ void k_tangent(cx *z, const cx *p, real t, real lift, Layout l, doubl
       m += a.x * a.x + a.y * a.y;
       d += a.x * b.x + a.y * b.y;
     }
-    const real length = sqrt(m), size = length + lift;
-    const bool on = length > 0 && size > t;
-    sum -= on ? d / length : real(0);
-    d = on ? t / size * d / m : real(0);
-    m = on ? 1 - t / size : real(0);
+    const real by = l.factor(at), length = sqrt(m), size = length + by * lift, own = by * t;
+    const bool on = length > 0 && size > own;
+    sum -= on ? by * d / length : real(0);
+    d = on ? own / size * d / m : real(0);
+    m = on ? 1 - own / size : real(0);
     JOINT(o, l) {
       cx a = p[at + o], b = z[at + o];
       z[at + o] = {m * b.x + d * a.x, m * b.y + d * a.y};

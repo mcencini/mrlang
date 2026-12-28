@@ -82,9 +82,7 @@ class Slanted:
     as a shrinkage: ``priors.Tangent``."""
 
     def __init__(self, parts: Sequence, shapes: Sequence) -> None:
-        layouts = [
-            _native.layout(s, p.joint_axes) for p, s in zip(parts, shapes, strict=True)
-        ]
+        layouts = [_native.layout_of(p, s) for p, s in zip(parts, shapes, strict=True)]
         self.first, self.second = (*layouts, None)[:2]
         self.points = [p.point for p in parts]
         self.known = None not in layouts and all(
@@ -113,8 +111,7 @@ def compiled(prior, shape, pairs: bool = False) -> tuple[int, object] | None:
     if kind is P.NonNegative:
         return CLAMP, None
     if kind in (P.L1, P.TotalVariation):
-        joint = prior.joint_axes if kind is P.L1 else prior._joint(len(shape))
-        layout = _native.layout(shape, joint, pairs)
+        layout = _native.layout_of(prior, shape, pairs)
         return None if layout is None else (SHRINK, layout)
     if kind is P.TotalGeneralizedVariation:
         each = _native.pieces(prior, shape)
@@ -614,6 +611,8 @@ class Native:
         if type(prior) is P.Average:  # its steps, each with the gradient by its weight
             z = prior.mean(lambda p, t: self._prox(p, v, t, False)[0], step, self.sum)
             return z, self.sum((1.0, v), (-1.0, z)) if dual else None
+        if type(prior) in (P.L1, P.TotalVariation):
+            prior = prior.near(self.like.device)
         known = compiled(prior, shape, self.pairs)
         if known is None and (what := self._stepped(prior, shape)) is not None:
             t = self._scalar(self.whats[what].strength() * step)
@@ -883,6 +882,8 @@ def _lasting(what, normal) -> bool:
         )
     if isinstance(what, Stepped):
         return not _at_a_point(what.prior)
+    if isinstance(what, _native.Layout) and what.where:
+        return False  # factors for every voxel
     small = Halves | _native.Layout | Called
     if what is normal or what is None or isinstance(what, small):
         return True
