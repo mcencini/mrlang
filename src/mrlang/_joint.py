@@ -31,6 +31,7 @@ from ._linop import FFT, Coils, Joint, LinearOperator, Mix, RealPart
 from ._nlop import NonlinearOperator
 from ._nufft import NUFFT
 from ._precond import Voxelwise, WithinVoxels, _Within
+from ._runtime import lines
 from ._samples import Factors, FewSamples, FewSamplesNormal
 from ._torchop import TorchOp
 
@@ -605,7 +606,8 @@ class FrameByFrame:
         self._between_asked = False
         #: The encodings as tables, where every image has few samples.
         self.few: FewSamples | None = None
-        if FewSamples.serves(E.terms, G.ishape[1:], y.device):
+        inside = y.device.type != "cuda" or lines() is not None  # the kernels are there
+        if inside and FewSamples.serves(E.terms, G.ishape[1:], y.device):
             self.few = FewSamples(E.terms)
 
     def series(self) -> LinearOperator | None:
@@ -650,11 +652,6 @@ class FrameByFrame:
             count = max(1, min(count, len(self.terms)))
             self._groups = []
             for t in range(0, len(self.terms), count):
-                if self.few is not None:
-                    n = min(count, len(self.terms) - t)
-                    N = FewSamplesNormal(self.few, coils, t, n)
-                    self._groups.append((t, n, 1.0, N))
-                    continue
                 terms = self.terms[t : t + count]
                 a, N = terms[0][0], None
                 if len(terms) > 1 and all(b == a for b, _ in terms):
@@ -818,11 +815,6 @@ class FrameByFrame:
                 shape = (count, len(S)) if apart else (len(S), count)
                 images = p.new_empty((*shape, *S.shape[1:]))
                 normal.pass_(t, count, 1.0, False, z, images, apart)
-            if self.few is not None:
-                y = self.y[:, t : t + count].transpose(0, 1)
-                N.misfit(images, y, images)
-                normal.pass_(t, count, 1.0, True, images, out)
-                continue
             r = normal.encoded(N, images).mul_(-scale)
             each = r if apart else r.unbind(1)
             for i, (a, A) in enumerate(self.terms[t : t + count]):
@@ -980,7 +972,7 @@ class _FramedNormal(LinearOperator):
         known = s is None or step.few
         self.fused = None if known else step.fused(self.w, self.s, self.S)
         self.few = None
-        if step.few and self.S.device.type == "cpu":
+        if step.few:
             coils = len(self.S)
             self.few = FewSamplesNormal(step.few, coils, between=self.between)
         self.groups = [] if self.fused or self.few else step.groups()
@@ -1078,12 +1070,10 @@ class _FramedNormal(LinearOperator):
                 continue
             u = pool.temporary((coils, count, *spatial))
             seen(z, u, t, count, 1.0, False)
-            # The encodings of few samples need no second array.
-            few = isinstance(N, FewSamplesNormal)
-            r = u if few else pool.temporary((coils, count, *spatial))
+            r = pool.temporary((coils, count, *spatial))
             program._add(N, u, r)
             seen(r, g, t, count, scale, True)
-            pool.free += [u] if few else [u, r]
+            pool.free += [u, r]
         program.host(self.after, g, y, "the smooth coil maps", back)
         pool.free += [z, g]
 

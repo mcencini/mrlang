@@ -861,6 +861,15 @@ def line_kernel(op, device) -> bool:
     return hasattr(lib, symbol(form(op, device=device)[0], True))
 
 
+def spokes(text: str):
+    """The card's encoding of images of few samples with a model inside
+    (``_between.spoke_form``), or None where it was not built."""
+    entry = getattr(lines(), symbol(text, False), None)
+    if entry is not None:
+        entry.argtypes, entry.restype = [ctypes.c_void_p] * 6, ctypes.c_int64
+    return entry
+
+
 def folds(sets: int, places: int, length: int, transformed: bool) -> bool:
     """Whether the card's one-pass kernels for regular patterns
     (runtime/cuda/lines/fold.cu) take one with this many places falling on each
