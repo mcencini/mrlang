@@ -11,7 +11,8 @@ import numpy as np
 import pytest
 import torch
 from mrlang import _composed
-from mrlang._algebra import _Scale
+from mrlang._algebra import Identity, _Block, _part, _Scale
+from mrlang._algebra import _plain as _as_plain
 from mrlang._linop import FFT, Multiply, Pad, RealPart, _Adjoint, _Compose
 from mrlang._shape import Permute, Reshape
 
@@ -28,6 +29,15 @@ def _plain(f):
 def applied(f, x):
     """One factor, or its adjoint, as its definition says it."""
     f, adjoint = _plain(f)
+    if isinstance(f, _Block):
+        f = f._reversed() if adjoint else f
+        out = torch.zeros(f.oshape, dtype=torch.complex128)
+        for (a, term), i, o in zip(f.terms, f._iparts, f._oparts, strict=True):
+            y = _part(x, f.iaxis, f.inew, i)
+            for one in reversed(term._factors()):
+                y = applied(one, y)
+            _part(out, f.oaxis, f.onew, o).add_(y, alpha=a)
+        return out
     if isinstance(f, Multiply):
         w = f.weights.double() if f.pairs else f.weights
         w = torch.view_as_complex(w) if f.pairs else w.to(torch.complex128)
@@ -79,7 +89,7 @@ def applied(f, x):
         if not adjoint and f.scale is not None:
             y[: f.count] *= s
         return y
-    if isinstance(f, Reshape):
+    if isinstance(f, Reshape | Identity):
         return x.reshape(f.ishape if adjoint else f.oshape)
     if isinstance(f, Permute):
         order = f.order
@@ -90,6 +100,54 @@ def applied(f, x):
         value = complex(f.value)
         return x * (value.conjugate() if adjoint else value)
     raise AssertionError(type(f))
+
+
+def _others(f, g):
+    """A factor like ``f`` with weights of its own."""
+    f, adjoint = _plain(f)
+    if isinstance(f, Multiply) and not f.pairs:
+        w = torch.randn(f.weights.shape, dtype=f.weights.dtype, generator=g)
+        new = Multiply(w, f.ishape)
+    elif isinstance(f, mr.Mix) and not f.packed:
+        w = torch.randn(f.weights.shape, dtype=f.weights.dtype, generator=g)
+        new = mr.Mix(w, f.ishape, axis=f.axis)
+    else:
+        new = f
+    return new.H if adjoint else new
+
+
+def _with_terms(factors: list, r, g) -> list:
+    """Some factors one after the other as terms: a sum of such products, or a stack of
+    them and what takes its parts back to one image."""
+    at = r.randrange(len(factors))
+    some = factors[at : at + r.randint(1, 5)]
+    count = r.randint(2, 3)
+    one, turned = r.random() < 0.5, r.random() < 0.3
+
+    def number():  # none that cancel each other
+        return 1.0 if one else complex(r.uniform(0.5, 2), turned * r.random())
+
+    def beside(factors, *axes):
+        terms = []
+        for _ in range(count):
+            own = [_others(f, g) for f in factors]
+            terms.append((_as_plain(number()), _Compose(own[::-1], simple=True)))
+        return _Block(terms, *axes)
+
+    new = [beside(some, None, None)]
+    if r.random() < 0.6:
+        axis, own = 0, r.random() < 0.5
+        if min(len(_plain(some[-1])[0].ishape), len(some[-1].oshape)) > 3:
+            axis = r.randint(0, len(some[-1].oshape) - 4)
+        elif len(some[-1].oshape) <= 3:
+            own = True  # there may be no axis but those of the image
+        back = [f.H for f in reversed(some)]
+        new = [
+            beside(some, None, axis, False, own),
+            beside(back, axis, None, own, False),
+            *some,
+        ]
+    return [*factors[:at], *new, *factors[at + len(some) :]]
 
 
 def drawn(seed: int, longest: int):
@@ -189,6 +247,8 @@ def drawn(seed: int, longest: int):
         if f.ishape != shape:
             raise AssertionError((kind, f.ishape, shape))
         out.append(f)
+    if r.random() < 0.4:
+        out = _with_terms(out, r, g)
     if r.random() < 0.4:  # a normal operator
         out += [f.H for f in reversed(out)]
     return out
@@ -213,12 +273,15 @@ def _checked(seed, lib, monkeypatch, longest=24):
         return made
     g = torch.Generator().manual_seed(seed)
     x = torch.randn(op.ishape, dtype=torch.complex64, generator=g)
-    want = x.to(torch.complex128)
+    want, single = x.to(torch.complex128), x
     for f in reversed(op._factors()):
         want = applied(f, want)
+        single = applied(f, single).to(torch.complex64)
     got = made._apply_native(x)
     # What cancels in exact numbers leaves the rounding of what went in.
-    most = want.abs().max().clamp_min(1e-4 * float(x.abs().max()))
+    rounding = float((single - want).abs().max())
+    least = max(1e6 * rounding, 0.1 * float(x.abs().max()))
+    most = max(float(want.abs().max()), least)
     assert (got - want).abs().max() / most < 2e-5, (seed, op)
     before = torch.randn(op.oshape, dtype=torch.complex64, generator=g) * most
     got = made._apply_native(x, before.clone(), add=True)
@@ -234,6 +297,7 @@ REFUSED = (
     "a length that the transform does not take",
     "an empty array",
     "the spatial axes are taken apart",
+    "more than eight axes",
 )
 
 

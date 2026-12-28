@@ -28,7 +28,7 @@ from ._linop import (
 )
 
 #: ``Factor::Kind`` of compose.h.
-WEIGHTS, MATRIX, TRANSFORM, RESIZE, REAL, VIEW, ORDER, SCALE = range(8)
+WEIGHTS, MATRIX, TRANSFORM, RESIZE, REAL, VIEW, ORDER, SCALE, TERMS, END = range(10)
 CENTRED, CORNER, PACKED = 1, 2, 4
 #: ``Number`` of compose.h.
 NUMBERS = {torch.complex64: 0, torch.float32: 2, torch.bfloat16: 3}
@@ -77,7 +77,7 @@ def _there(w, device) -> bool:
 def _records(f: LinearOperator, device, held: list) -> list[list[int]] | None:
     """What compose.h is told of ``f``, in the order of application; None for a factor
     it does not know.  ``held``: the arrays that must live as long."""
-    from ._algebra import _Scale
+    from ._algebra import Identity, _Block, _Scale
     from ._coils import Served
     from ._shape import Permute, Reshape
 
@@ -86,6 +86,8 @@ def _records(f: LinearOperator, device, held: list) -> list[list[int]] | None:
         f, adjoint = f.op, not adjoint
     if isinstance(f, FFT) and f._forward is not None:
         f, adjoint = f._forward, not adjoint
+    if type(f) is _Block:
+        return _beside(f._reversed() if adjoint else f, device, held)
     shapes = f.ishape, f.oshape
     if max(map(len, shapes)) > 8:
         return None
@@ -154,20 +156,47 @@ def _records(f: LinearOperator, device, held: list) -> list[list[int]] | None:
             weights = _laid(f.scale, f.oshape)
             steps.append(_record(WEIGHTS, adjoint, *shapes, weights=weights))
         return steps[::-1] if adjoint else steps
-    if type(f) is Reshape:
+    if type(f) in (Reshape, Identity):
         return [_record(VIEW, adjoint, *shapes)]
     if type(f) is Permute:
         if adjoint:
             return _records(f._reversed(), device, held)
         return [_record(ORDER, False, *shapes, axes=f.order)]
     if type(f) is _Scale:
-        if isinstance(f.value, float):
-            return [_record(SCALE, False, *shapes, value=complex(f.value))]
-        # It does not pass the real part of an image: a weight like any other.
-        w = torch.full((1,) * len(f.oshape), f.value, dtype=torch.complex64)
-        held.append(w := w.to(device))
-        return [_record(WEIGHTS, adjoint, *shapes, weights=_laid(w, f.oshape))]
+        value = f.value.conjugate() if adjoint else f.value
+        return [_scaled(value, f.oshape, device, held)]
     return None
+
+
+def _scaled(value, shape, device, held: list, alone: bool = True) -> list[int]:
+    """A number.  A complex one does not pass the real part of an image, nor one of a
+    single term (not ``alone``) the sum: a weight like any other."""
+    if isinstance(value, float) and alone:
+        return _record(SCALE, False, shape, shape, value=complex(value))
+    w = torch.full((1,) * len(shape), value, dtype=torch.complex64, device=device)
+    held.append(w)
+    return _record(WEIGHTS, False, shape, shape, weights=_laid(w, shape))
+
+
+def _beside(f, device, held: list) -> list[list[int]] | None:
+    """Operators beside each other: what is told of each, one after the other."""
+    if max(len(f.ishape), len(f.oshape)) > 8:
+        return None
+    ends = [-1 if a is None else a for a in (f.iaxis, f.oaxis)]
+    first = _record(TERMS, False, f.ishape, f.oshape, axis=ends[0], axes=ends[1:])
+    first[3] = len(f.terms)
+    out = [first]
+    alone = len({a for a, _ in f.terms}) == 1
+    for a, term in f.terms:
+        for g in reversed(term._factors()):
+            found = None if g is f else _records(g, device, held)
+            if found is None:
+                return None
+            out += found
+        if a != 1:
+            out.append(_scaled(a, term.oshape, device, held, alone))
+        out.append(_record(END, False, (), ()))
+    return out
 
 
 def _library(device: torch.device):

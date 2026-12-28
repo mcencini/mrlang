@@ -30,8 +30,11 @@ namespace compose {
 using Triple = std::array<int64_t, 3>;
 
 /// A factor as the caller hands it over: whole numbers, one record after the other.
+///
+/// Operators beside each other are one factor, TERMS, with `type` many products after it,
+/// each closed by an END.  They have to be alike but for their weights.
 struct Factor {
-  enum Kind : int64_t { WEIGHTS, MATRIX, TRANSFORM, RESIZE, REAL, VIEW, ORDER, SCALE };
+  enum Kind : int64_t { WEIGHTS, MATRIX, TRANSFORM, RESIZE, REAL, VIEW, ORDER, SCALE, TERMS, END };
   enum Flag : int64_t { CENTRED = 1, CORNER = 2, PACKED = 4 };
 
   int64_t kind, adjoint, flags;
@@ -40,8 +43,10 @@ struct Factor {
   int64_t in_rank, in[8], out_rank, out[8]; ///< of the factor itself, not of its adjoint
   int64_t strides[10]; ///< of the weights, in entries: along the output's axes; of a
                        ///< matrix along its rows, its columns, then the axes behind it
-  int64_t axis;        ///< of a matrix; how many entries of the first axis become real
-  int64_t axes[8];     ///< of a transform: 1 for those it has; of an order: the order
+  int64_t axis;        ///< of a matrix; how many entries of the first axis become real; of
+                       ///< terms: that of the input they share out, -1: all read all of it
+  int64_t axes[8];     ///< of a transform: 1 for those it has; of an order: the order; of
+                       ///< terms: the first one as `axis` for the output, -1: they add up
   double value[2];     ///< of a scale
 };
 static_assert(sizeof(Factor) == 44 * 8, "the caller counts 44 words to a factor");
@@ -145,6 +150,33 @@ struct Token {
   int64_t length = 0;
   int64_t reals = 0; ///< the images that become real, the first ones
   bool forward = true, centred = false;
+  /// Of terms beside each other: each its own, for as many images, one after the other.
+  std::vector<Token> terms;
+
+  bool alike(const Token &o) const {
+    return kind == o.kind && before == o.before && after == o.after && shift == o.shift &&
+           wider == o.wider && narrower == o.narrower && number == o.number && s == o.s &&
+           outer == o.outer && inner == o.inner && to == o.to && from == o.from &&
+           row == o.row && column == o.column && packed == o.packed && axis == o.axis &&
+           length == o.length && forward == o.forward && centred == o.centred;
+  }
+  /// The term that has the `k`-th of `count` things, and which of its own that is.
+  const Token &term(int64_t &k, int64_t count) const {
+    const Token *t = this;
+    while (!t->terms.empty()) {
+      count /= int64_t(t->terms.size());
+      t = &t->terms[size_t(k / count)];
+      k %= count;
+    }
+    return *t;
+  }
+};
+
+/// A product: its tokens, the grid before each and after the last, and its factor.
+struct Chain {
+  std::vector<Token> tokens;
+  std::vector<Triple> grid;
+  std::array<float, 2> factor{1, 0};
 };
 
 struct Window {
@@ -168,10 +200,18 @@ inline int64_t offset_of(const Token &t, int64_t j) {
 
 /// The image of the input that image `j` of the output comes from, where there is one.
 inline int64_t back(const Token &t, int64_t j) {
+  if (!t.terms.empty()) {
+    const int64_t count = int64_t(t.terms.size()), some = t.after / count, q = j / some;
+    return q * (t.before / count) + back(t.terms[size_t(q)], j % some);
+  }
   return t.kind == Token::MOVE && !t.moved.empty() ? t.moved[j] : j % t.before;
 }
 /// The other way about.
 inline int64_t on(const Token &t, int64_t i) {
+  if (!t.terms.empty()) {
+    const int64_t count = int64_t(t.terms.size()), some = t.before / count, q = i / some;
+    return q * (t.after / count) + on(t.terms[size_t(q)], i % some);
+  }
   if (t.kind == Token::MOVE && !t.moved.empty())
     return std::find(t.moved.begin(), t.moved.end(), i) - t.moved.begin();
   return i % t.after;
@@ -205,6 +245,8 @@ struct Maker {
     int64_t least = 8;
     auto up = [&](int64_t d) { dims = int(std::max<int64_t>(dims, d)); };
     for (int64_t k = 0; k < count; ++k) {
+      if (f[k].kind == Factor::END)
+        continue;
       least = std::min({least, f[k].in_rank, f[k].out_rank});
       if (f[k].kind == Factor::TRANSFORM)
         for (int64_t a = 0; a < f[k].in_rank; ++a)
@@ -219,20 +261,33 @@ struct Maker {
       dims = int(std::min<int64_t>(3, least));
     if (dims > 3 || dims > least)
       return no("transforms along more than three axes");
-    auto grid_of = [&](const int64_t *n, int64_t rank) {
-      Triple g{1, 1, 1};
-      for (int d = 0; d < dims; ++d)
-        g[3 - dims + d] = n[rank - dims + d];
-      return g;
-    };
-    auto spatial = [&](const int64_t *s, int64_t rank) { return grid_of(s, rank); };
-    if (count < 1)
+    Chain all;
+    if (!chain(f, f + count, &all))
+      return false;
+    tokens = std::move(all.tokens);
+    grid = std::move(all.grid);
+    factor = all.factor;
+    return true;
+  }
+
+  /// The axes a transform may have, of a shape or of strides.
+  Triple grid_of(const int64_t *n, int64_t rank) const {
+    Triple g{1, 1, 1};
+    for (int d = 0; d < dims; ++d)
+      g[3 - dims + d] = n[rank - dims + d];
+    return g;
+  }
+
+  /// One product, up to where it ends; `f` goes on behind it.
+  bool chain(const Factor *&f, const Factor *last, Chain *all) {
+    std::vector<Token> &tokens = all->tokens;
+    std::vector<Triple> &grid = all->grid;
+    std::array<float, 2> &factor = all->factor;
+    if (f == last || f->kind == Factor::END)
       return no("nothing to do");
-    const Factor &first = f[0];
-    grid.push_back(first.adjoint ? grid_of(first.out, first.out_rank)
-                                 : grid_of(first.in, first.in_rank));
-    for (int64_t k = 0; k < count; ++k) {
-      const Factor &g = f[k];
+    grid.push_back(f->adjoint ? grid_of(f->out, f->out_rank) : grid_of(f->in, f->in_rank));
+    for (; f != last && f->kind != Factor::END; ++f) {
+      const Factor &g = *f;
       const bool adjoint = g.adjoint != 0;
       const int64_t li = g.in_rank - dims, lo = g.out_rank - dims;
       Token t;
@@ -252,7 +307,7 @@ struct Maker {
         t.number = adjoint ? conjugate(unsigned(g.type)) : unsigned(g.type);
         t.lead.assign(g.out, g.out + lo);
         t.steps.assign(g.strides, g.strides + lo);
-        t.s = spatial(g.strides, g.out_rank);
+        t.s = grid_of(g.strides, g.out_rank);
         for (int d = 0; d < 3; ++d)
           if (go[d] == 1)
             t.s[d] = 0;
@@ -274,7 +329,7 @@ struct Maker {
         const int64_t behind = g.in_rank - g.axis - 1;
         t.lead.assign(g.in + g.axis + 1, g.in + li);
         t.steps.assign(g.strides + 2, g.strides + 2 + behind - dims);
-        t.s = spatial(g.strides + 2, behind);
+        t.s = grid_of(g.strides + 2, behind);
         for (int d = 0; d < 3; ++d)
           if (go[d] == 1)
             t.s[d] = 0;
@@ -347,6 +402,10 @@ struct Maker {
         factor[0] = re;
         break;
       }
+      case Factor::TERMS:
+        if (!terms(f, last, all))
+          return false;
+        continue;
       default:
         return no("a factor of a kind of its own");
       }
@@ -358,6 +417,74 @@ struct Maker {
     return true;
   }
   std::array<float, 2> factor{1, 0};
+
+  /// Products beside each other as one, over the images of all of them.
+  bool terms(const Factor *&f, const Factor *last, Chain *all) {
+    const Factor &g = *f;
+    const int64_t count = g.type;
+    std::vector<Chain> each(static_cast<size_t>(count));
+    for (Chain &c : each)
+      if (++f == last || !chain(f, last, &c))
+        return no(*plan.why ? plan.why : "nothing to do");
+    const Chain &one = each[0];
+    for (const Chain &c : each) {
+      bool same = c.tokens.size() == one.tokens.size() && c.grid == one.grid && c.factor == one.factor;
+      for (size_t k = 0; same && k < c.tokens.size(); ++k)
+        same = c.tokens[k].alike(one.tokens[k]);
+      if (!same)
+        return no("terms that are not alike");
+    }
+    // Where the images of the terms lie among those of the whole, and back.
+    const auto shared = [&](const int64_t *n, int64_t rank, int64_t axis, bool in) {
+      const int64_t lead = rank - dims, images = product(n, lead);
+      Token t;
+      t.kind = Token::MOVE;
+      if (axis < 0) {
+        (in ? t.wider : t.narrower) = count > 1;
+        t.before = in ? images : images * count;
+        t.after = in ? images * count : images;
+      } else if (axis >= lead || n[axis] % count != 0) {
+        return no("the spatial axes are taken apart");
+      } else {
+        const int64_t front = product(n, axis), of = n[axis] / count;
+        const int64_t behind = product(n + axis + 1, lead - axis - 1);
+        t.before = t.after = images;
+        t.moved.resize(size_t(images));
+        for (int64_t k = 0; k < images; ++k) { // place k of the whole
+          const int64_t b = k % behind, a = k / behind % n[axis], h = k / behind / n[axis];
+          const int64_t own = ((a / of * front + h) * of + a % of) * behind + b;
+          t.moved[size_t(in ? own : k)] = in ? k : own;
+        }
+      }
+      all->tokens.push_back(std::move(t));
+      return true;
+    };
+    if (all->grid.back() != one.grid[0] || !shared(g.in, g.in_rank, g.axis, true) ||
+        all->tokens.back().after != count * one.tokens[0].before)
+      return no("terms that are not alike");
+    for (size_t k = 0; k < one.tokens.size(); ++k) {
+      Token t = one.tokens[k];
+      t.before *= count;
+      t.after *= count;
+      t.outer *= count;
+      t.reals *= count;
+      if (t.kind == Token::POINT || t.kind == Token::MIX || t.kind == Token::MOVE || t.kind == Token::REAL) {
+        t.terms.clear();
+        for (const Chain &c : each)
+          t.terms.push_back(c.tokens[k]);
+      }
+      all->grid.push_back(one.grid[k]);
+      all->tokens.push_back(std::move(t));
+    }
+    all->grid.push_back(one.grid.back());
+    const std::array<float, 2> v = one.factor, w = all->factor;
+    all->factor = {w[0] * v[0] - w[1] * v[1], w[0] * v[1] + w[1] * v[0]};
+    const int64_t made = all->tokens.back().after;
+    if (!shared(g.out, g.out_rank, g.axes[0], false) || all->tokens.back().before != made)
+      return no("terms that are not alike");
+    all->grid.push_back(one.grid.back());
+    return true;
+  }
 
   /// Every array where it is not zero and needed.
   bool windows() {
@@ -529,7 +656,7 @@ struct Maker {
   }
 
   Weight weight(size_t k, int64_t image) const {
-    const Token &t = tokens[k];
+    const Token &t = tokens[k].term(image, std::max(tokens[k].before, tokens[k].after));
     Weight w;
     w.number = t.kind != Token::REAL ? t.number : image < t.reals ? REAL_PART : AS_IT_IS;
     if (t.kind == Token::REAL)
@@ -589,8 +716,8 @@ struct Maker {
     return true;
   }
 
-  Matrix matrix(size_t k, int64_t inner) const {
-    const Token &t = tokens[k];
+  Matrix matrix(size_t k, int64_t outer, int64_t inner) const {
+    const Token &t = tokens[k].term(outer, tokens[k].outer);
     Matrix m;
     int64_t at = offset_of(t, inner);
     for (int d = 0; d < 3; ++d)
@@ -678,9 +805,9 @@ struct Maker {
         }
         if (!grouped(images, &q.store) || !grouped(behind, &q.store.weights))
           return false;
-        q.matrices.push_back(matrix(mix, i));
+        q.matrices.push_back(matrix(mix, o, i));
         if (pair)
-          q.matrices.push_back(matrix(other, i));
+          q.matrices.push_back(matrix(other, o, i));
         all->push_back(std::move(q));
       }
     return true;
