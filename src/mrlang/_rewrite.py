@@ -40,6 +40,7 @@ from ._runtime import rewrite_library
 ANSWER, ROOM = 3, 16
 OPAQUE, MULTIPLY, TRANSFORM, MIX, SCALE, NUFFT, UNITS, REAL = 0, 1, 2, 4, 5, 6, 7, 8
 PAIRS, PACKED, ISOMETRY, COISOMETRY, HERMITIAN = 1, 2, 4, 8, 16
+FEW = 4  # of a matrix of several rows: columns, for as many
 SERVES, FIXED, ROOMY, TAKEN, COMPLEX = 2, 4, 8, 16, 32  # of a multiplication
 BASIS, CENTERED, MAPS, MATRIX, FILLED, SCALED = 32, 64, 128, 256, 512, 1024
 UNPLANNED, TERM, NORMAL, BESIDE = 2048, 9, 1, 2
@@ -322,6 +323,9 @@ def _factor(
     elif isinstance(g, Mix):
         kind, flags, axis = MIX, PACKED * g.packed, g.axis
         w = as_given(g)
+        if not g.packed:
+            rows = g.oshape[g.axis]
+            flags |= FEW * (rows > 1 and g.ishape[g.axis] < 4 * rows)
         rank = w.dim() if isinstance(w, torch.Tensor) else 64
     elif isinstance(g, RealPart):
         kind, flags = REAL, SCALED * (g.scale is not None)
@@ -414,7 +418,7 @@ def rewritten(
             some = [(_plain(factors[k])[0], turned) for _, k, turned in these]
             out, merged = [*out, _times(some)], True
         elif what == CARRIED:
-            out, merged = [*out, factors[a + 1]._taken(factors[a])], True
+            out, merged = out + factors[a + 1]._taken(factors[a])._factors(), True
         elif what == NOTHING:
             out.append(Zero(factors[0].oshape, factors[-1].ishape))
         else:

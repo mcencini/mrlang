@@ -178,6 +178,10 @@ def catalog() -> list[mr.LinearOperator]:
                 if axis < rank - 1:
                     for make in (c, r):
                         add(mr.Mix(make(2, 2, *shape[axis + 1 :]), shape, axis=axis))
+                        # A matrix along the last axis alone, a basis and segments
+                        # along the readout: ``_apply._flat`` brings all to this.
+                        if rank == 4 and axis == 1:
+                            add(mr.Mix(make(2, 2, shape[-1]), shape, axis=axis))
                         # Hermitian, by its upper triangle.
                         n = shape[axis]
                         add(
