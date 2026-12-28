@@ -1510,6 +1510,7 @@ private:
   std::vector<int> wanted(const Flags &needs, const std::vector<Kept> &held);
   std::map<Flags, std::vector<Kept>> kept;
   std::map<Flags, std::set<Sum>> mixed; // see `Transpose::pair`
+  std::map<Flags, std::map<std::pair<int, int>, int>> firsts; // see `Transpose::dot`
 };
 
 class Transpose {
@@ -1522,6 +1523,7 @@ class Transpose {
   // Those with the same a need only the sum of their c v.
   struct Dot {
     int a, k;
+    int first; // of the operations that share it
     std::vector<std::pair<double, int>> terms;
   };
   std::vector<Dot> dots;
@@ -1566,12 +1568,21 @@ class Transpose {
     if (moving[v])
       append(to[v], terms);
   }
-  void dot(int a, const Coefficient &c, int v, double factor = 1) {
+  /// The inner product of `a` with v, for the operation of the step that makes `of`.
+  /// Operations share one where they share `a` with gradients of all outputs, which
+  /// is seen first.  Without some of them more may share it, but the step has not
+  /// kept the sum of their arrays.
+  void dot(int of, int a, const Coefficient &c, int v, double factor = 1) {
     const int k = step.learned[c.scalars[0]];
-    auto same = [&](const Dot &d) { return d.a == a && d.k == k; };
+    auto &firsts = step.firsts[needs];
+    const auto first = firsts.find({of, k});
+    auto same = [&](const Dot &d) {
+      return d.a == a && d.k == k && (first == firsts.end() || d.first == first->second);
+    };
     auto d = std::find_if(dots.begin(), dots.end(), same);
     if (d == dots.end())
-      d = dots.insert(d, {a, k, {}});
+      d = dots.insert(d, {a, k, first == firsts.end() ? of : first->second, {}});
+    firsts.insert({{of, k}, d->first});
     d->terms.push_back({factor * c.factor, v});
   }
 
@@ -1721,7 +1732,7 @@ inline void Transpose::operation(const Node &n, Terms terms, const Terms &duals)
       terms = {{{}, a}};
       for (const Term &t : n.source)
         if (moves(t.c))
-          dot(a, t.c, t.v);
+          dot(n.out, a, t.c, t.v);
     }
     for (const Term &t : n.source)
       add(t.v, t.c * terms);
@@ -1840,7 +1851,7 @@ inline void Transpose::solve(const Node &n, const Terms &terms) {
   // K moves with rho: -Re <w, sum_j G_j^H G_j x>
   const What &w = step.whats[n.what];
   if (w.identities)
-    dot(out, n.t, n.out, -double(w.identities));
+    dot(n.out, out, n.t, n.out, -double(w.identities));
   for (int term : w.terms) {
     const int x = old({n.out});
     Node &image = apply(n, RUN, n.out, {{{}, x}});

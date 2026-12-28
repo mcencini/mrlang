@@ -420,7 +420,8 @@ step before. `src/tests/test_random_steps.py` draws lists of up to eleven operat
 no solver may have, and runs them by the loops that solvers run: a step alone, a step in the
 memory of the one before, and many steps in one loop. The answer, and the gradient by the
 data and two learned settings, have to be those of each operation done by itself in PyTorch,
-every array in memory of its own. What the caller gave has to stay as it was.
+every array in memory of its own. Some outputs have no gradient, and some solves go on from
+the one of the step before. What the caller gave has to stay as it was.
 `MRLANG_STEPS=1000:2000` takes other lists than the fixed ones.
 
 `in_place` and `placed_apart` are the statements behind it. That the C++ finds when an
