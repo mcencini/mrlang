@@ -1055,7 +1055,9 @@ def test_few_samples_with_a_model_inside(kind, rows, tmp_path, monkeypatch):
     if not between.served():
         pytest.skip("there are no kernels for this derivative")
     few.BLOCK = rows, 32
-    monkeypatch.setattr(_between, "_KERNELS", dict(_between._KERNELS))
+    # Without those of a real card, which other tests may have found.
+    found = {k: v for k, v in _between._KERNELS.items() if k[0] != "spokes"}
+    monkeypatch.setattr(_between, "_KERNELS", found)
     monkeypatch.setattr(
         _between, "spokes", lambda text: card_on_host.spokes(text, tmp_path)
     )
