@@ -198,7 +198,8 @@ def test_native_fixed_point_against_reference():
                 sensitivity.made[0].detach(), expected_image, rtol=1e-4, atol=3e-6
             )
             for direction in (tv, -tw):  # also test reusing the recorded tangent
-                got = sensitivity.forth([direction])[0].detach()
+                # The internal tangent may consume its input buffer.
+                got = sensitivity.forth([direction.clone()])[0].detach()
                 torch.testing.assert_close(
                     got, derivative(direction), rtol=3e-4, atol=4e-6
                 )
