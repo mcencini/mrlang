@@ -36,6 +36,7 @@ from torch.autograd import forward_ad as fwAD
 
 from . import _call, _native, _places, _stream
 from ._autograd import Once, live, recorded, unseen
+from ._carried import Carried
 from ._field import Strained
 from ._infimal import Pair, _Symbol
 from ._linop import (
@@ -325,7 +326,7 @@ class LinearSolve:
         return f"LinearSolve(iters={self.iters}, tol={self.tol:g})"
 
 
-_WITHIN = contextvars.ContextVar("mrlang_solves_within", default=0.0)
+_WITHIN = Carried("solves_within", default=0.0)
 
 
 @contextlib.contextmanager
