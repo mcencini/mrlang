@@ -281,15 +281,22 @@ shows; inputs have to stay as they were, and every buffer has to be given back.
 Products have up to nine factors, or are echo trains with a field map
 (`LowerTrains.cpp`).
 
-It found one wrong case. The factor and the signs of a transform go into a sum in
+`compiler/test/test_card_lowering.py` does the same with the kernels for a card, run by
+the processor: thread and block numbers are variables, the threads of a block take
+turns from barrier to barrier, and shared memory starts with numbers that are none in
+every block. A barrier that not all threads come to ends the run. The runtime's cuFFT
+is a plain sum there.
+
+The check found one wrong case. The factor and the signs of a transform go into a sum in
 front of it, onto its terms (`termOf`, `LowerToLinalg.cpp`), but a sum may start at
 something other than zero: that of `mri.joint` starts at the images of moving coil
 maps, which stayed without them. Of 2,892 forms of the shipped libraries four were
 wrong, `J^H F^H K F J` for centred transforms of even sizes, on a processor and a
 card alike. `mr.JointCoils` puts its steps together otherwise and was right.
 
-Not checked: loops for a card, line kernels (`EmitLines.cpp`), signal models, and
-that threads do not write to the same place where the result happens to be right.
+Not checked: line kernels (`EmitLines.cpp`), signal models, what NVIDIA's compiler
+makes of a card's kernels, and that threads do not write to the same place where the
+result happens to be right.
 
 ## Reproducing proof checks
 

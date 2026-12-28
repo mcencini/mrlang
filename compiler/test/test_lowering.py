@@ -90,9 +90,9 @@ from mrlang import _compile  # noqa: E402
 class Form(Writer):
     """A kernel: arrays in memory, and an operator of what the frontend writes."""
 
-    def __init__(self, seed: int):
+    def __init__(self, seed: int, card=False):
         super().__init__(seed)
-        self.known = False
+        self.known, self.card = False, card
         self.double = self.chance(0.25)
         self.centred = []  # the sizes centred transforms go over
         self.text = self.written()
@@ -309,6 +309,10 @@ class Form(Writer):
         nx = int(self.rng.integers(1, 36))
         coils = self.pick(1, 2, 3, 7, 8, 9, 17)
         shots, lines = self.pick(1, 2, 3), self.pick(1, 2, 3, 6, 7, 10, 28, 45)
+        run = "?"  # the lines of one, which a card's kernel is written for
+        if self.card:
+            shots, run = shots * self.pick(1, 5), self.pick(2, 4, 8)
+            lines = run
         field = self.noise((nz, ny, nx), True) * self.pick(5, 50, 300)
         runs = np.stack(
             [self.rng.uniform(0, 0.05, shots)]
@@ -321,7 +325,7 @@ class Form(Writer):
             self.pick(0, 1, 0.5),
         ]
         given = field, runs, self.noise((shots, lines), True), np.array(steps)
-        kinds = [f"tensor<{n}xf32>" for n in ("?x?x?", "?x3", "?x?", "3")]
+        kinds = [f"tensor<{n}xf32>" for n in ("?x?x?", "?x3", f"?x{run}", "3")]
         names = [self.argument(g, k) for g, k in zip(given, kinds, strict=True)]
         names.append(self.argument(folds, "index"))
         image, stack = (nz, ny, nx), (coils, nz, ny, nx)
@@ -472,6 +476,23 @@ def _levels():
     )
 
 
+def instrumented(code: str) -> str:
+    """Every function of it."""
+    code, checked = re.subn(
+        r"^(define .*\)(?: local_unnamed_addr)?(?: #\d+)?)((?: comdat)?) \{$",
+        r"\1 sanitize_address\2 {",
+        code,
+        flags=re.MULTILINE,
+    )
+    missed = [
+        line
+        for line in re.findall("^define .*", code, re.MULTILINE)
+        if "sanitize_address" not in line
+    ]
+    assert checked and not missed, missed
+    return code
+
+
 def compiled(forms: list[tuple[str, str, bool]], level: str, work: pathlib.Path) -> str:
     """One library of the functions, instrumented."""
     clang = _compile.tool("CLANG", "clang-18", "clang")
@@ -481,15 +502,7 @@ def compiled(forms: list[tuple[str, str, bool]], level: str, work: pathlib.Path)
         if not text:
             continue
         ll = _compile._ir(text, even, "cpu", work, target, level)
-        code = ll.read_text()
-        code, checked = re.subn(
-            r"^(define .*\)(?: #\d+)?)((?: comdat)?) \{$",
-            r"\1 sanitize_address\2 {",
-            code,
-            flags=re.MULTILINE,
-        )
-        assert checked == len(re.findall("^define ", code, re.MULTILINE))
-        ll.write_text(code)
+        ll.write_text(instrumented(ll.read_text()))
         obj = ll.with_suffix(".o")
         flags = ["-O2", "-fPIC", "-fsanitize=address", *_compile._level_flags(level)]
         _compile.run([clang, *flags, "-c", "-w", str(ll), "-o", str(obj)])
@@ -523,9 +536,10 @@ def runtime(level: str) -> str:
     return str(_compile.leveled(out, level))
 
 
-def differences(cases: list[Form], level: str, meant: str | None = None) -> dict:
+def differences(cases, level: str, meant: str | None = None, build=None) -> dict:
     """What is wrong with the loops of the products, by seed or as the run ended.
-    ``meant``: products to compare them with, if not themselves."""
+    ``meant``: products to compare them with, if not themselves; ``build``: what makes
+    a library of them, if not ``compiled``."""
     text = "".join(w.text for w in cases)
     said = rewritten(meant or text)
     names = [f"s{w.seed}" for w in cases]
@@ -541,7 +555,7 @@ def differences(cases: list[Form], level: str, meant: str | None = None) -> dict
     with tempfile.TemporaryDirectory() as where:
         work = pathlib.Path(where)
         (work / "given").write_bytes(pickle.dumps(given))
-        built = compiled(
+        built = (build or compiled)(
             [(n, w.text, w.even) for n, w in zip(names, cases, strict=True)],
             level,
             work,
@@ -635,20 +649,20 @@ def joint_transformed(w: Form, how="", inverse=""):
     return w.product((F, onto, onto), (J, shape, onto))
 
 
-def test_what_the_check_found_stays_repaired():
+def check_repaired(build=None):
     """A scale and signs that go into a sum go to what it starts at as well: the images
     of moving coil maps, after which those of the parameters are summed."""
     cases = [Fixed(0, joint_transformed)]
     cases.append(Fixed(1, lambda w: joint_transformed(w, ", centered")))
-    assert not differences(cases, _levels()[-1])
+    assert not differences(cases, _levels()[-1], None, build)
 
 
-def test_a_fault_would_be_noticed():
+def check_noticed(build=None):
     """A sign in the transform, and a size that is not the array's."""
     turned = Fixed(0, lambda w: joint_transformed(w, inverse=", inverse"))
-    assert differences([Fixed(0, joint_transformed)], _levels()[-1], turned.text)
+    assert differences([Fixed(0, joint_transformed)], _levels()[-1], turned.text, build)
 
-    said = differences([Fixed(0, _wider)], _levels()[-1])
+    said = differences([Fixed(0, _wider)], _levels()[-1], None, build)
     assert "heap-buffer-overflow" in str(said.values())
 
 
@@ -657,3 +671,11 @@ def _wider(w: Form):
     names = ", ".join(w.argument(n, "index") for n in (4, 4000))
     text = f"mri.pad {names} : {w.linop((4,), (40,))}"
     return w.adjoint((w.emit(text), (4,), (40,)))
+
+
+def test_what_the_check_found_stays_repaired():
+    check_repaired()
+
+
+def test_a_fault_would_be_noticed():
+    check_noticed()
