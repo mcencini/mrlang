@@ -633,6 +633,10 @@ def stand_in(op: LinearOperator, device: torch.device, dtype=torch.complex64):
                 made = _indexed.stand_in(op, device)
         if not getattr(made, "_in_lines", False):
             made = _layout.longer(made or op, device) or made
+        if made is None:
+            from . import _items
+
+            made = _items.without_ones(op, device, dtype)
         op._kept[key] = made
     return op._kept[key] or op
 

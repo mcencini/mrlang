@@ -547,10 +547,9 @@ def describe(op: LinearOperator, device: torch.device) -> str:
     written, op = op, _lattice.stand_in(op, device)
     plan = _plan(op, device)
     where = f"{kind} [{cpu_level()}]" if kind == "cpu" else kind
+    count = 1 if plan.fused else _kernel_count(plan, device)
     head = f"{written!r} on {where}: " + (
-        "1 fused kernel"
-        if plan.fused
-        else f"{_kernel_count(plan, device)} kernels in sequence"
+        "1 fused kernel" if count == 1 else f"{count} kernels in sequence"
     )
     lines = [head]
     if getattr(op, "_short_why", None):
@@ -641,6 +640,11 @@ def _run(
     op = _lattice.stand_in(op, x.device, dtype)
     if dtype == torch.complex64 and (few := _items.apart(op, x.device)) is not None:
         return _one_by_one(few, x, out, add, op.oshape)
+    if dtype == torch.complex64 and kind == "cpu":
+        from . import _places  # made on top of this
+
+        if (y := _places.alone(op, x, out, add)) is not None:
+            return y
     if (passes := _composed.chosen(op, x.device, dtype)) is not None:
         to = out if out is not None and out.dtype == dtype else None
         to = to if to is not None and to.device == x.device else None
@@ -769,11 +773,18 @@ def add_last(op: LinearOperator, x: torch.Tensor, acc: torch.Tensor) -> None:
     plan.steps[-1].op._apply_native(x, acc, add=True)
 
 
-def _launch(plan: Plan, device: torch.device, dtype: torch.dtype, held: list):
+def _launch(
+    plan: Plan, device: torch.device, dtype: torch.dtype, held: list, shapes=None
+):
     """The kernels of a plan with their arguments: the weights of a step do not
-    change.  ``held``: what must live as long as this (``Step.words``)."""
-    steps = [(s.fn, *s.words(device, held), s.op.oshape) for s in plan.steps]
-    return _call.launch(steps, plan.steps[0].op.ishape, dtype, device)
+    change.  ``held``: what must live as long as this (``Step.words``).  ``shapes``:
+    what goes in and comes out, where that is seen by other axes than the kernels'."""
+    into, out = shapes or (plan.steps[0].op.ishape, plan.steps[-1].op.oshape)
+    onto = [s.op.oshape for s in plan.steps[:-1]] + [out]
+    steps = [
+        (s.fn, *s.words(device, held), o) for s, o in zip(plan.steps, onto, strict=True)
+    ]
+    return _call.launch(steps, into, dtype, device)
 
 
 class _Apply(torch.autograd.Function):
@@ -843,13 +854,16 @@ def _keep_ready(op: LinearOperator, device: torch.device) -> None:
     plan = ran._kept.get("plans", {}).get(torch.complex64, {}).get(device)
     if plan is None:
         return
-    parts = [_lattice.stand_in(s.op, device) for s in plan.steps if _is_part(s)]
-    if parts and len(parts) == len(plan.steps):
+    # Views at the ends are shapes to the launch, not steps.
+    inside = [s for s in plan.steps if not _view(s.op)]
+    parts = [_lattice.stand_in(s.op, device) for s in inside if _is_part(s)]
+    if parts and len(parts) == len(inside):
         plans = [_plan(part, device) for part in parts]
         steps = [s for p in plans for s in p.steps]
         if all(s.fn is not None for s in steps):
             held: list = []
-            launch = _launch(Plan(steps, False), device, torch.complex64, held)
+            shapes = ran.ishape, ran.oshape
+            launch = _launch(Plan(steps, False), device, torch.complex64, held, shapes)
             plan.launch = None if held else launch  # weights for one call alone
     if plan.launch is not None:
         found = [
@@ -858,6 +872,8 @@ def _keep_ready(op: LinearOperator, device: torch.device) -> None:
         ]
         splits = tuple(split for split in found if split is not None)
         op._kept["ready"] = plan.launch, splits
+        if len(parts) == 1:  # inside solvers too
+            op._kept.setdefault("again", (plan.launch, found[0], device))
 
 
 def _leading(op: LinearOperator, x: torch.Tensor) -> tuple[int, ...] | None:

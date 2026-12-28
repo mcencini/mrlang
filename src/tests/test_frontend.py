@@ -4599,7 +4599,7 @@ def test_cartesian_items_through_one_coil_loop(spatial, monkeypatch):
     E = mr.Sense(maps, mask=mask, basis=(None, None))
     monkeypatch.setattr(_encodings, "_ITEMS_TOGETHER", False)
     each = mr.Sense(maps, mask=mask, basis=(None, None))
-    assert "1 kernel" in E.N.plan("cpu").splitlines()[0]
+    assert "1 fused kernel" in E.N.plan("cpu").splitlines()[0]
     assert E.oshape == each.oshape
     y = each(x)
     assert (E(x) - y).norm() <= 1e-6 * y.norm()
