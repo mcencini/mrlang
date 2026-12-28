@@ -159,6 +159,24 @@ def test_a_step_keeps_halves_for_its_gradient(name, learns, device, monkeypatch)
     assert less < (0.85 if name == "tv by pridu" else 0.75) * more
 
 
+@pytest.mark.parametrize("device", DEVICES)
+def test_the_gradient_of_a_fixed_point_from_halves(device, monkeypatch):
+    """Its last step is transposed for the state in C++, and then once more for the
+    data."""
+
+    def gradient(halves):
+        monkeypatch.setenv("MRLANG_HALVES", str(int(halves)))
+        maps = [problem((12, 9, 10))[1].to(device).roll(k, 0) for k in range(4)]
+        A = mr.Sense(torch.stack(maps[1:]) / maps[0].abs().max())
+        b = A.N(maps[0]).requires_grad_()
+        x = mr.pridu(A.N, b, P.TotalVariation(AXES, 0.1), iters=30)
+        x.abs().square().sum().backward()
+        return b.grad
+
+    monkeypatch.setattr(_stream, "_LARGE", 0)
+    assert 0 < rel(gradient(True), gradient(False)) < 3e-3
+
+
 def test_a_card_makes_the_same_halves(cards, monkeypatch):  # noqa: F811
     if cards is None:
         pytest.skip("no g++ or no C++ sources")
