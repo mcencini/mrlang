@@ -421,7 +421,7 @@ template <int T, int V, int SHAPE, int ROOM> void launch_with(const Card &q, int
 /// As many threads as have room beside the `stage` numbers of a table; false where not even
 /// 32 have, or 8 with a table, whose rows take the most time and are read by all threads at
 /// once.
-template <int SHAPE> bool launched(const Card &q, int room, int stage, cudaStream_t stream) {
+template <int SHAPE> bool launched(const Card &q, [[maybe_unused]] int room, int stage, cudaStream_t stream) {
   if (SHAPE != NONE && (TILE / 4 - stage) / q.registers < 128)
     stage = BLOCK, room = ANY;
   const int fit = (TILE / 4 - stage) / q.registers;
