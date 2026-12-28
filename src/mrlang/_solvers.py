@@ -175,10 +175,21 @@ def cg(
     return Solution.apply(source, x, solve)
 
 
+def square(normal) -> None:
+    """Refuses an encoding where its normal operator belongs: the solvers' arrays are
+    of one size, and its samples do not fit there."""
+    if isinstance(normal, LinearOperator) and normal.ishape != normal.oshape:
+        raise ValueError(
+            f"solvers take the normal operator, A.N with A.H(y): this one makes "
+            f"{tuple(normal.oshape)} from {tuple(normal.ishape)}"
+        )
+
+
 def _fitted(normal, b: torch.Tensor):
     """``normal`` as it applies to images like ``b``.  With more axes in front
     than its own (frames, repetitions) it runs over their entries, as when it is
     called; the solvers' loops know an operator by one entry's size."""
+    square(normal)
     if not isinstance(normal, LinearOperator) or tuple(b.shape) == normal.ishape:
         return normal
     if _leading(normal, b) is None:
