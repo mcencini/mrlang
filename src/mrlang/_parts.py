@@ -22,7 +22,10 @@ from . import _items, _layout, _places, _stream, _turns
 from ._autograd import Once, constant, live
 from ._blocks import ADMMBlock, FISTABlock, ISTBlock, _inside
 from ._linop import LinearOperator
-from ._solvers import max_eig
+from ._pridu import PRIDUBlock
+
+#: The blocks whose steps look at the image through their priors alone.
+KNOWN = ISTBlock, FISTABlock, ADMMBlock, PRIDUBlock
 
 
 def others(blocks, priors, divisor) -> list:
@@ -40,7 +43,7 @@ def solved(module, blocks, normal, b, x0, iterations: int, tol=0.0):
     """The image of ``module``, whose steps are ``blocks``.  None where an iteration,
     or a prior, has to see the image as it is, and for a gradient that no axis
     leaves apart: the order alone gains nothing there."""
-    if not all(type(p) in (ISTBlock, FISTABlock, ADMMBlock) for p in blocks):
+    if not all(type(p) in KNOWN for p in blocks):
         return None
     if not all(p.native and p._separate() and p._spends() for p in blocks):
         return None
@@ -58,9 +61,9 @@ def solved(module, blocks, normal, b, x0, iterations: int, tol=0.0):
         if laid is None:
             return None
     with torch.no_grad():
-        divisor = None
-        if any(getattr(p, "eigen", False) for p in blocks):
-            divisor = max_eig(normal, b)
+        divisor = None  # what the first step begins with: of the whole image
+        if getattr(blocks[0], "eigen", False):
+            divisor = blocks[0].largest(normal, b)
         if laid is not None:
 
             def turned(normal, priors, b, x0):

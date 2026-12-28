@@ -219,6 +219,14 @@ image. 128 x 160 x 160, 4 coefficients, 6 coils, four cores, an iteration:
 | FISTA | 352 ms, 402 MiB | 364 ms, 158 MiB |
 | ADMM, 5 CG steps | 1650 ms, 702 MiB | 1620 ms, 151 MiB |
 
+The primal-dual algorithm (`mr.pridu`, `mr.PRIDUBlock`) goes the same way, with the
+largest singular value of the whole image for every part. 96^3, 8 coils, readout sampled in
+full, four cores, `bench/primal_dual.py`, an iteration as the axes lie and in the order that
+suits the products: wavelets in planes 15.0 and 6.9 ms, total variation in planes 16.5 and
+8.5 ms, across the volume 18.2 and 9.3 ms, total generalized variation 24.0 and 13.1 ms.
+Where a prior looks across the readout the maps are turned into a copy, 54 MiB here, as for
+the other solvers.
+
 `mr.FixedPoint` does the same, each part to a fixed point of its own, with a tolerance that
 makes all of them together as far off as one. Only one step is recorded, so the parts are
 always kept, and the states that Anderson acceleration mixes are those of one part. ADMM with

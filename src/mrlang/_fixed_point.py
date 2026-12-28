@@ -132,8 +132,8 @@ class FixedPoint(nn.Module):
         learns = _learns(block) or tracked(b)
         learns = learns or not isinstance(normal, LinearOperator) or live(normal)
         learns = learns and torch.is_grad_enabled()
-        # All the steps, and only the image is wanted: from zero, as they are told.
-        image = not learns and self.tol == 0 and x0 is None and self.anderson < 2
+        # All the steps, and only the image is wanted.
+        image = not learns and self.tol == 0 and self.anderson < 2
         with torch.no_grad():
             state = first = block.start(normal, b, x0)
             names = [n for n in _fields(state) if n != "b"]
@@ -146,6 +146,7 @@ class FixedPoint(nn.Module):
                     still=self.tol,
                     mixing=self._mixing(),
                     less=False if image else None,
+                    zero=x0 is None,
                 )
             if done:
                 # The settings are those of every step.

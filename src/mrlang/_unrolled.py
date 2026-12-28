@@ -309,6 +309,7 @@ class Unrolled(nn.Module):
                     *(self.block, state, normal, self.iterations),
                     theirs=(b, x0),
                     less=less,
+                    zero=x0 is None,
                 )
             elif not self.checkpoint and not self.detach:
                 blocks = all(isinstance(b, ProximalBlock) for b in self.blocks)
