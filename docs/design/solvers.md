@@ -576,6 +576,27 @@ ms each. Joining any two of its passes, or the prior's with the first of them, s
 FISTA from a zero start makes one product less than it has iterations: the first is of
 zeros. This holds for the solves behind its gradients too, which start there.
 
+### Residual tolerances across independent places
+
+When a solve is split along an independent axis, the sum of the squared
+residuals of the committed parts must meet the full relative tolerance.
+For a part committing k of n places, with full right-hand-side norm B
+and local norm b, ask for a relative tolerance of
+`tol * sqrt(k/n) * B / b`. The shares k/n sum to one even when the last
+part is widened backwards to reuse a fixed-size operator. The local
+residual norm bounds the residual of the committed subset.
+
+The native loop (`runtime/parts.h::Cut`) zero-fills the already solved
+prefix of that final tile and only writes back its fresh suffix.
+The Python fallback and recorded-part path (`_items.limit`) instead
+solve the full overlap and overwrite it with the last result; the
+preceding part then commits only its prefix. Both allocate by the
+number of *committed*, not allocated, places. The full local right-hand
+side norm remains the normalization; neither the requested tolerance
+nor the fixed-width kernel is changed. Previously both loops allocated
+a full-width tolerance share even to a partial contribution. In a
+5-place solve at width 4 that allowed a sum of squared shares of 8/5.
+
 ### A stack of images
 
 The normal operator of one image also solves for a stack of them (frames, repetitions). Where no prior

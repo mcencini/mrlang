@@ -84,7 +84,10 @@ template <class V> struct Cut {
     double mine = 0;
     v.norm(const_cast<cx *>(b), SIZE, few());
     v.read(SIZE, 1, &mine);
-    return mine > 0 ? tol * std::sqrt(all * double(f.size) / double(f.count) / mine) : tol;
+    // The widened final tile has already-solved entries zero-filled at its
+    // front. Only the fresh suffix is written back, so grant exactly its
+    // share of the squared tolerance. The shares of all tiles sum to one.
+    return mine > 0 ? tol * std::sqrt(all * double(fresh[0]) / double(f.count) / mine) : tol;
   }
 };
 
