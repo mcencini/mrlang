@@ -1314,6 +1314,10 @@ class NonNegative(Prior):
         return 0.0
 
 
+#: Priors whose step leaves an image of zeros as it is.
+THROUGH_ZERO = *STEPS, L1, L2, NonNegative
+
+
 class RealAbove(Prior):
     """Real numbers, none below ``minimum``: a rate, in a complex unknown."""
 

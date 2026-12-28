@@ -586,6 +586,15 @@ ms each. Joining any two of its passes, or the prior's with the first of them, s
 FISTA from a zero start makes one product less than it has iterations: the first is of
 zeros. This holds for the solves behind its gradients too, which start there.
 
+`mr.Unrolled` leaves out that product too, and the first proximal step of a prior that
+keeps an image of zeros as it is (`priors.THROUGH_ZERO`), in training twice: a tape knows
+the arrays of a start from zero (`Native.zeros`) and makes no operation of them. Scalars
+that only they were multiplied by still get their gradient, which is zero. Six steps
+with a 3-D wavelet, 4 threads, a step of training: 489 to 418 ms at 128^3, 1055 to 864 ms
+for a series of 8 volumes of 48 x 96^2, with 2 images less at the peak. Where all steps
+would be one list, which may begin in half precision, a run without gradients stays as it
+was: a list more takes 0.5 to 1.5 images.
+
 ### Residual tolerances across independent places
 
 When a solve is split along an independent axis, the sum of the squared
