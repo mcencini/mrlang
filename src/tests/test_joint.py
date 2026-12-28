@@ -987,25 +987,20 @@ def test_few_samples_against_the_sum(where, known, shape, tmp_path):
         assert rel(ran(u, u, True, True, True), both) < 1e-3
 
 
-@pytest.mark.parametrize("shape", [(33, 48), (64, 37)])
-@pytest.mark.parametrize("kind", ["real", "complex", "decays", "echoes"])
-def test_few_samples_with_the_kernels_of_a_model(kind, shape):
-    """The kernels between maps and images in the encodings, on some rows and images
-    at a time, against the passes one after the other."""
+def model_and_few_samples(kind, shape, frames):
+    """A derivative with its signals between maps and images, and encodings of those."""
     from mrlang._between import Between
-    from mrlang._runtime import series_library
-    from mrlang._samples import Factors, FewSamples, FewSamplesNormal
+    from mrlang._samples import Factors, FewSamples
 
-    if series_library("cpu") is None:
-        pytest.skip("the module is not built here")
-    maps, frames = 4 if kind == "echoes" else 3, 18  # more than are taken together
+    maps = 4 if kind == "echoes" else 3
     generator = torch.Generator().manual_seed(8)
     k = torch.rand(frames, 70, 2, generator=generator) - 0.5
     k *= torch.tensor(shape[::-1])
     few = FewSamples(mr.DynamicNUFFT(k, (COILS, frames, *shape)).terms)
     S, s = cplx(COILS, *shape, seed=1), cplx(frames, *shape, seed=2)
     w = cplx(frames, maps, *shape, seed=3)
-    w = w.real.to(torch.bfloat16).contiguous() if kind == "real" else w
+    w = w.real.to(torch.bfloat16).contiguous() if kind in ("real", "amplitude") else w
+    s = s[0] if kind == "amplitude" else s
     if kind in ("decays", "echoes"):
         x, a, b = cplx(maps, *shape, seed=10), *cplx(2, frames, maps, seed=9)
         times, s, how = torch.linspace(0.1, 1, frames), None, {}
@@ -1014,10 +1009,24 @@ def test_few_samples_with_the_kernels_of_a_model(kind, shape):
             how = {"late": times / 3, "echo": cplx(*shape, seed=11), "signals": 1}
             how |= {"slot": (0,) * maps, "linear": 2}
         w = Factors(x, a, b, times, rates, **how)
-    between = Between(s, w, S)
+    return Between(s, w, S), few
+
+
+@pytest.mark.parametrize("shape", [(33, 48), (64, 37)])
+@pytest.mark.parametrize("kind", ["real", "complex", "decays", "echoes"])
+def test_few_samples_with_the_kernels_of_a_model(kind, shape):
+    """The kernels between maps and images in the encodings, on some rows and images
+    at a time, against the passes one after the other."""
+    from mrlang._runtime import series_library
+    from mrlang._samples import FewSamplesNormal
+
+    if series_library("cpu") is None:
+        pytest.skip("the module is not built here")
+    frames = 18  # more than are taken together
+    between, few = model_and_few_samples(kind, shape, frames)
     if not between.served():
         pytest.skip("there are no kernels for this derivative")
-    z = cplx(maps + COILS, *shape, seed=4)
+    z = cplx(between.maps + COILS, *shape, seed=4)
     images = torch.empty((COILS, frames, *shape), dtype=torch.complex64)
     between(0, False, z, images)
     given = cplx(*z.shape, seed=6)
@@ -1025,6 +1034,39 @@ def test_few_samples_with_the_kernels_of_a_model(kind, shape):
     between(0, True, expected, FewSamplesNormal(few, COILS)(images))
     N = FewSamplesNormal(few, COILS, between=between)
     assert rel(N.run(z, given, True, True, True), expected) < 1e-5
+
+
+@pytest.mark.parametrize("rows", [16, 1])
+@pytest.mark.parametrize("kind", ["real", "amplitude", "complex", "decays", "echoes"])
+def test_few_samples_with_a_model_inside(kind, rows, tmp_path, monkeypatch):
+    """The card's kernel that the compiler writes a model into (EmitSpokes.cpp),
+    compiled for the host in as many files as for a card, against the host's."""
+    import card_on_host
+    from mrlang import _between
+    from mrlang._runtime import series_library
+    from mrlang._samples import FewSamplesNormal
+
+    if series_library("cpu") is None or card_on_host.COMPILER is None:
+        pytest.skip("neither the module nor a compiler")
+    shape, frames = (33, 48), 3
+    between, few = model_and_few_samples(kind, shape, frames)
+    if not between.served():
+        pytest.skip("there are no kernels for this derivative")
+    few.BLOCK = rows, 32
+    monkeypatch.setattr(_between, "_KERNELS", dict(_between._KERNELS))
+    monkeypatch.setattr(
+        _between, "spokes", lambda text: card_on_host.spokes(text, tmp_path)
+    )
+    host = FewSamplesNormal(few, COILS, between=between)
+    card = FewSamplesNormal(few, COILS, between=between)
+    card._inside(between.spokes())
+    few.stream = lambda: (None,)
+    z, given = cplx(between.maps + COILS, *shape, seed=4), cplx(*host.ishape, seed=6)
+    d = card.run(z, torch.empty(card.samples, dtype=z.dtype), True, False, True)
+    y = card.run(d, given.clone(), False, True, True)
+    few.stream = tuple
+    assert rel(y, host.run(z, given.clone(), True, True, True)) < 1e-5
+    assert rel(y, given) > 0.1  # something was added
 
 
 @pytest.mark.parametrize("device", DEVICES)
