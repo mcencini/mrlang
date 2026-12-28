@@ -61,6 +61,7 @@ def emitted(work: pathlib.Path, only: str = "", names=()) -> list[pathlib.Path]:
     opt = tool("MRLANG_OPT", str(ROOT / "build" / "compiler" / "mrlang-opt"))
     units = []
     seen = set()
+    build_kernels.every_form_is_there()
     ops = build_kernels.catalog() + build_kernels.model_catalog()
     ops += build_kernels.grid_catalog() + build_kernels.made_catalog()
     ops += build_kernels.line_catalog() + build_kernels.ramp_catalog()
