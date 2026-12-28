@@ -3,98 +3,22 @@
 Where a voxel's signal is a basis times something that depends on the frame and on the
 voxel, such as the phase of a field over echo times, each voxel has a basis of its own.
 All of them lie close to one larger basis, so the encoding is the one with that basis
-behind a small matrix a voxel (runtime/voxel_basis.h): the normal operator is still that
-of a few coefficient images, and never forms the frames.
+behind a small matrix a voxel, a ``Blend``: the normal operator is still that of a few
+coefficient images, and never forms the frames.
 """
 
 from __future__ import annotations
 
-import ctypes
 import math
 
 import torch
 
-from ._linop import LinearOperator, constant, recorded
-from ._runtime import voxel_basis_library
+from . import _composed
+from ._linop import Blend, LinearOperator, constant, recorded
 
-MOST = 64  # of runtime/voxel_basis.h
+MOST = 64  # images of the smaller side of a matrix in a pass (common/compose.h)
 #: From how many of the frames on they are encoded as they are, not a basis of them.
 NEARLY_ALL = 0.75
-
-
-class _Problem(ctypes.Structure):
-    """Mirrors ``Problem`` in runtime/voxel_basis.h."""
-
-    _fields_ = [
-        *((n, ctypes.c_void_p) for n in "x y field weights nodes".split()),
-        *((n, ctypes.c_int64) for n in ("voxels", "places")),
-        *((n, ctypes.c_float) for n in ("first", "by")),
-        *((n, ctypes.c_int32) for n in "count K J adjoint".split()),
-    ]
-
-
-def _launch(device: torch.device):
-    run = getattr(voxel_basis_library(device.type), f"mrlang_{device.type}_voxel_basis")
-    if device.type == "cpu":
-        return lambda problem: run(problem, torch.get_num_threads())
-
-    def queued(problem):
-        with torch.cuda.device(device):
-            return run(problem, torch.cuda.current_stream().cuda_stream)
-
-    return queued
-
-
-class VoxelBasis(LinearOperator):
-    """Coefficients ``(K, *image)`` to those of a shared basis, ``(J, *image)``, by a
-    matrix for every voxel: a sum of ``nodes`` ``(count, J, K)``, times the voxel's
-    ``weights`` ``(count, *places)``, or from its ``field`` ``(*places)``, for which the
-    nodes are the matrices at ``first``, ``first + step``, ..."""
-
-    _native = _into = True
-    _label = "a matrix a voxel, made as it is applied"
-    toeplitz = False
-
-    def __init__(self, nodes, image, field=None, weights=None, first=0.0, step=1.0):
-        count, J, K = nodes.shape
-        device = (field if weights is None else weights).device
-        self.field, self.weights = field, weights
-        # (count, K, 2, J), as the kernels go over it.
-        nodes = torch.view_as_real(nodes.to(torch.complex64).resolve_conj())
-        self.nodes = nodes.permute(0, 2, 3, 1).contiguous().to(device)
-        self.first, self.step, self.adjoint = float(first), float(step), False
-        self.ishape, self.oshape = (K, *image), (J, *image)
-
-    def _reversed(self) -> LinearOperator:
-        return self._turned()
-
-    def _apply_native(self, x: torch.Tensor, out=None) -> torch.Tensor:
-        x = x.to(torch.complex64).resolve_conj().resolve_neg().contiguous()
-        if out is None:
-            out = torch.empty(self.oshape, dtype=torch.complex64, device=x.device)
-        count, K, _, J = self.nodes.shape
-        places = self.field if self.weights is None else self.weights[0]
-        problem = _Problem(
-            x=x.data_ptr(),
-            y=out.data_ptr(),
-            field=None if self.field is None else self.field.data_ptr(),
-            weights=None if self.weights is None else self.weights.data_ptr(),
-            nodes=self.nodes.data_ptr(),
-            voxels=math.prod(self.ishape[1:]),
-            places=places.numel(),
-            first=self.first,
-            by=1 / self.step,
-            count=count,
-            K=K,
-            J=J,
-            adjoint=self.adjoint,
-        )
-        if x.numel() and _launch(x.device)(ctypes.byref(problem)):
-            raise RuntimeError("the matrix of every voxel failed")
-        return out
-
-    def _name(self) -> str:
-        return f"A matrix a voxel{'.H' if self.adjoint else ''}"
 
 
 def _read(encoding):
@@ -104,8 +28,8 @@ def _read(encoding):
     if held is None or recorded(held[0]) or len(held[0]) > MOST:
         return None
     if getattr(held[1], "dtype", None) == torch.complex128:
-        return None  # the kernel is in single precision
-    if voxel_basis_library(encoding_device(held[1]).type) is None:
+        return None  # the passes are in single precision
+    if _composed._library(encoding_device(held[1])) is None:
         return None
     basis = held[0].detach().cpu()
     return basis.to(torch.complex128 if basis.is_complex() else torch.float64)
@@ -244,8 +168,7 @@ def of_field(encoding, field, times, mask, tolerance: float) -> LinearOperator |
     device = encoding_device(encoding._basis[1])
     field = field.to(device, torch.float32).contiguous()
     first = middle + float(at[0])
-    V = VoxelBasis(nodes.mT, image, field=field, first=first, step=step)
-    return E @ V
+    return E @ Blend(nodes.mT, (K, *image), field=field, first=first, step=step)
 
 
 def of_segments(encoding, b, c) -> LinearOperator | None:
@@ -272,4 +195,4 @@ def of_segments(encoding, b, c) -> LinearOperator | None:
         nodes, E = signals @ U.mH, _with(encoding, U, frames)
     device = encoding_device(encoding._basis[1])
     c = c.to(device, torch.complex64).resolve_conj().contiguous()
-    return E @ VoxelBasis(nodes.mT, image, weights=c)
+    return E @ Blend(nodes.mT, (K, *image), weights=c)

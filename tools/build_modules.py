@@ -10,7 +10,6 @@ runtime/cuda/attention.cuh, potential.cuh), simulations backwards
 networks of the place (runtime/inr.h),
 series seen by unknown coils (runtime/series.h), trains that repeat
 (runtime/repeats.h), matching with a dictionary (runtime/dictionary.h),
-a matrix a voxel (runtime/voxel_basis.h),
 low rank among similar patches (runtime/similar.h),
 regression with kernels (runtime/perk.h),
 draws of noise and covariances (runtime/moments.h),
@@ -67,7 +66,6 @@ MODULES = (
     "series",
     "repeats",
     "dictionary",
-    "voxel_basis",
     "similar",
     "perk",
     "moments",

@@ -629,12 +629,6 @@ def dictionary_library(kind: str) -> ctypes.CDLL | None:
     return lib
 
 
-def voxel_basis_library(kind: str) -> ctypes.CDLL | None:
-    """A small matrix a voxel (runtime/voxel_basis.h)."""
-    here = [ctypes.c_int32] if kind == "cpu" else []
-    return _module("voxel_basis", kind, [ctypes.c_void_p, *here])
-
-
 def similar_library(kind: str) -> ctypes.CDLL | None:
     """Low rank among similar patches (runtime/similar.h)."""
     here = [] if kind == "cuda" else [ctypes.c_int32]

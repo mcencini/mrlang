@@ -1,37 +1,21 @@
 """A phase, or known time courses, of every voxel beside a temporal basis."""
 
 import copy
-import ctypes
 import math
 
-import card_on_host
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _voxel_basis
-from mrlang._runtime import voxel_basis_library
+from mrlang import _composed
+from mrlang._linop import Blend
 
 pytestmark = pytest.mark.skipif(
-    voxel_basis_library("cpu") is None, reason="the module is not built"
+    _composed._library(torch.device("cpu")) is None, reason="no passes are built"
 )
-WHERE = ["cpu", "card on host"] + ["cuda"] * torch.cuda.is_available()
 
 
-@pytest.fixture(scope="module")
-def card(tmp_path_factory):
-    if card_on_host.COMPILER is None or not card_on_host.RUNTIME.is_dir():
-        pytest.skip("no g++, or no C++ sources")
-    run = card_on_host.build("voxel_basis", tmp_path_factory.mktemp("voxel_basis"))
-    run.argtypes, run.restype = [ctypes.c_void_p] * 2, ctypes.c_int64
-    return lambda problem: run(problem, None)
-
-
-@pytest.fixture(params=WHERE)
-def device(request, monkeypatch):
-    if request.param == "card on host":
-        run = request.getfixturevalue("card")
-        monkeypatch.setattr(_voxel_basis, "_launch", lambda device: run)
-        return torch.device("cpu")
+@pytest.fixture(params=["cpu"] + ["cuda"] * torch.cuda.is_available())
+def device(request):
     return torch.device(request.param)
 
 
@@ -57,7 +41,7 @@ def test_the_matrix_of_a_voxel_is_that_of_its_place(device, K, J, count, stored)
     x, y = noise(K, *image, seed=1).to(device), noise(J, *image, seed=2).to(device)
     if stored:
         h = noise(count, *places, seed=3)
-        op = _voxel_basis.VoxelBasis(nodes, image, weights=h.to(device))
+        op = Blend(nodes, (K, *image), weights=h.to(device))
         D = torch.einsum("nzy,njk->zyjk", h.to(torch.complex128), nodes)
     else:  # a cubic is met exactly
         a = noise(4, J, K, dtype=torch.complex128)
@@ -65,9 +49,7 @@ def test_the_matrix_of_a_voxel_is_that_of_its_place(device, K, J, count, stored)
         nodes = sum(a[i] * at[:, None, None] ** i for i in range(4))
         g = torch.Generator().manual_seed(5)
         field = -1 + 0.5 * (count - 1) * torch.rand(places, generator=g)
-        op = _voxel_basis.VoxelBasis(
-            nodes, image, field=field.to(device), first=-1.0, step=0.5
-        )
+        op = Blend(nodes, (K, *image), field=field.to(device), first=-1.0, step=0.5)
         D = sum(a[i] * field.double()[..., None, None] ** i for i in range(4))
     right = torch.einsum("zyjk,kizy->jizy", D, x.cpu().to(torch.complex128))
     assert (op(x).cpu() - right).norm() < 2e-6 * right.norm()
@@ -120,7 +102,7 @@ def test_a_field_over_echoes_beside_a_basis(device, kind, turning):
     times = TIMES.reshape(FRAMES, *(1,) * (len(E.oshape) - 2)).to(device)
     A = mr.FieldCorrected(E, f.to(device), times)
     V = A._factors()[-1]
-    assert isinstance(V, _voxel_basis.VoxelBasis)
+    assert isinstance(V, Blend)
     # Fewer images than frames, and than segments times coefficients would be.
     assert V.oshape[0] <= 12 < FRAMES
     phase = torch.exp(2j * math.pi * TIMES[:, None, None].double() * f)
@@ -177,7 +159,7 @@ def test_known_time_courses_of_every_voxel(device):
         E = encoding(kind, maps.to(device), basis.to(device))
         w = b.reshape(3, FRAMES, *(1,) * (len(E.oshape) - 2)).to(device)
         A = mr.Segmented(E, w, c.to(device))
-        assert isinstance(A._factors()[-1], _voxel_basis.VoxelBasis)
+        assert isinstance(A._factors()[-1], Blend)
         slow = mr.Segmented(E, w, c.to(device), form="chains")
         y, right = A(x.to(device)), slow(x.to(device))
         assert (y - right).norm() < 1e-4 * right.norm()
@@ -192,11 +174,11 @@ def test_other_times_and_items_go_their_own_way(device):
     f = field_map().to(device)
     times = TIMES[:, None, None] + torch.linspace(0, 5e-3, 40)
     A = mr.FieldCorrected(E, f, times.to(device))
-    assert not any(isinstance(g, _voxel_basis.VoxelBasis) for g in A._factors())
+    assert not any(isinstance(g, Blend) for g in A._factors())
     mask = torch.ones(FRAMES, 1, SIZE[0], 1, device=device)
     E = mr.Sense(maps, (3, 2, *SIZE), mask=mask, basis=basis)
     A = mr.FieldCorrected(E, f, TIMES.reshape(-1, 1, 1, 1).to(device))
-    assert isinstance(A._factors()[-1], _voxel_basis.VoxelBasis)
+    assert isinstance(A._factors()[-1], Blend)
     x = noise(3, 2, *SIZE, seed=7).to(device)
     alone = mr.Sense(maps, mask=mask[:, 0], basis=basis)
     alone = mr.FieldCorrected(alone, f, TIMES.reshape(-1, 1, 1).to(device))
