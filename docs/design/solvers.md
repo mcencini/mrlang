@@ -1251,9 +1251,11 @@ sums of the Python loop could refuse good steps.
 Where the encoding leaves the places along an axis apart (a pattern alike along the
 readout), so does the model, and every place is a fit of its own. `_fits.py` then runs the
 whole loop for a few places after others, on a processor as many as the rule for linear
-solves says (`arrange.h`), on a card as many as `fits` there says, and the images, what the encoding makes of them and the derivative are held
-for those places alone. The places' linear solves have step lengths of their own, so after
-equally many iterations the misfit is not the same: up to 9 % lower or 5 % higher here. R2*, field and water from 8
+solves says (`arrange.h`), on a card as many as `fits` there says, and the images, what the
+encoding makes of them and the derivative are held for those places alone. Each image goes
+through the kernel of one image after the other: none takes a pattern for every image
+beside maps that they share (`cost::series_apart`). The places' linear solves have step
+lengths of their own, so after equally many iterations the misfit is not the same: up to 9 % lower or 5 % higher here. R2*, field and water from 8
 echoes with a pattern each, 8 coils, `irgnm`, 6 steps of 10 cg iterations, four cores:
 
 | | whole volume | a few places at a time |
@@ -1261,6 +1263,20 @@ echoes with a pattern each, 8 coils, `irgnm`, 6 steps of 10 cg iterations, four 
 | 48 x 96 x 96 | 6.1 s, 289 MiB, misfit 0.334 | 3.9 s, 80 MiB, 0.303 |
 | 96 x 128 x 128 | 38.6 s, 1998 MiB, 0.340 | 15.8 s, 575 MiB, 0.328 |
 | the same, wavelets in the plane, 40 | 197 s, 1858 MiB, 0.102 | 74 s, 623 MiB, 0.107 |
+
+That was with the images of a part in one kernel. One after the other the second took 12.4
+to 13.0 s, where the one kernel took 18.6 to 24.1 s that day.
+
+An A40, other patterns, 192 x 192 x 192, images one after the other. The rule takes 28
+places:
+
+| places at a time | time | peak | misfit |
+|---|---|---|---|
+| all | 13.2 s | 5940 MiB | 0.233 |
+| 48 | 3.32 s | 2447 MiB | 0.238 |
+| 24 | 3.58 s | 1519 MiB | 0.240 |
+| 16 | 3.88 s | 1211 MiB | 0.242 |
+| 8 | 4.99 s | 1080 MiB | 0.244 |
 
 A model says that it works voxel by voxel with `_voxels`: `MultiEcho`, `LookLocker` and the
 sequences do, but not with a smooth map or a transmit field a pulse. `mr.SignalModel` does

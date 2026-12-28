@@ -187,8 +187,8 @@ def test_how_many_places_a_card_fits_at_once():
         said = (0, 1, 2), (places, plane, plane), 8, 8, 0, 0, False, False, False
         return extension().fits(said, (True, 1, 60, 6.0, budget), -1, -1)
 
-    assert size(192, 192) == 48
-    assert size(96, 128) == 48
+    assert size(192, 192) == 28
+    assert size(96, 128) == 32
     assert size(32, 192) == 16
     one = 8 * 192 * 192 * (8 + 8 * 8)
     assert size(192, 192, 10 * one) <= 10
