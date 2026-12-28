@@ -108,6 +108,7 @@ void mrlang::mri::registerPasses() {
   registerEPGPasses();
   registerMatrixPasses();
   registerPlacesPasses();
+  registerSpokesPasses();
   registerEchoesPasses();
   registerTrainsPasses();
   registerShareReadsPasses();

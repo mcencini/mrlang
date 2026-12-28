@@ -41,17 +41,20 @@ class Pairs:
         return lambda z: self.join(f(self.split(z)))
 
 
-def halved(normal, device: torch.device) -> LinearOperator | None:
+def halved(
+    normal, device: torch.device, filters: bool = False
+) -> LinearOperator | None:
     """``normal`` of an image that is real, but for a phase it takes off again, on the
     pairs of that image: half the size for each of a solver's arrays, and no volume more
     where the kernel takes the pairs itself, else two for one of its products.  None
-    where the image is not known to be real, or a kernel is missing."""
-    from . import _lattice, _layout  # they are made on top of this
+    where the image is not known to be real, or a kernel is missing.  ``filters``: only
+    where it is made of filters in k-space (``_real_filter``)."""
+    from . import _lattice, _layout, _real_filter  # they are made on top of this
 
     if not isinstance(normal, LinearOperator) or normal.ishape[-1] % 2:
         return None
     kept = normal._kept.setdefault("halved", {})
-    if device not in kept:
+    if (device, filters) not in kept:
         inner, real = _layout._constrained(normal)
         made = None
         if real is not None:
@@ -61,14 +64,17 @@ def halved(normal, device: torch.device) -> LinearOperator | None:
                 scale = scale.view(shape)
             R = RealPairs(shape, scale)
             own = getattr(inner, "on_pairs", None)
-            if own is not None:
+            made = _real_filter.of(inner, R, device)
+            if made is not None or filters:
+                pass
+            elif own is not None:
                 made = own(R)
             elif jit_enabled() or all(has_kernel(f, device)[0] for f in (R, R.H)):
                 made = _layout._in_steps(
                     R.H, _lattice.stand_in(inner, device), R, device=device
                 )
-        kept[device] = made
-    return kept[device]
+        kept[device, filters] = made
+    return kept[device, filters]
 
 
 class Smooth:

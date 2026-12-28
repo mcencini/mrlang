@@ -11,6 +11,7 @@ import contextlib
 import ctypes
 import dataclasses
 import math
+import os
 
 import torch
 
@@ -31,7 +32,7 @@ from ._linop import (
     same,
 )
 from ._linop import _Compose as _compose
-from ._runtime import cpu_level, jit_enabled, kernel
+from ._runtime import cpu_level, jit_enabled, kernel, odd_kernel
 
 
 class MissingKernel(RuntimeError):
@@ -86,7 +87,10 @@ class Plan:
 
 
 def _step(op: LinearOperator, device: torch.device, dtype: torch.dtype) -> Step | None:
-    text, weights = form(op, device=device, dtype=dtype)
+    text, weights = form(
+        op, device=device, dtype=dtype, defer_phases=device.type == "cuda"
+    )
+    others = {}  # the arguments of a way that does not take ``weights``
 
     def better(ways: dict) -> str:
         if getattr(op, "_in_lines", False) and "lines" in ways:
@@ -101,7 +105,10 @@ def _step(op: LinearOperator, device: torch.device, dtype: torch.dtype) -> Step 
                 launch = _launch(plan, device, dtype, held)
                 return lambda held=held: launch.run(x, None, False, False)
 
-            found = {name: applied(fn) for name, fn in ways.items()}
+            found = {
+                name: applied(fn, weights=others.get(name, weights))
+                for name, fn in ways.items()
+            }
             calls = _choices.calls(op) if device.type == "cpu" else []
             if "plain" in ways and sum(n for n, _ in calls) > 1:
                 # As it would run: in slabs of the coils, one after the other.
@@ -132,6 +139,15 @@ def _step(op: LinearOperator, device: torch.device, dtype: torch.dtype) -> Step 
         better=better,
         inside=lambda: _choices.inside(op),
     )
+    if fn is not None and device.type == "cuda" and not double:
+        odd = odd_kernel(op, device)
+        if odd is not None:
+            others["callbacks"] = odd[1]
+            ways = {"plain": fn, "callbacks": odd[0]}
+            way = os.environ.get("MRLANG_LINES", "")
+            way = {"0": "plain"}.get(way, way)
+            way = way if way in ways else better(ways)
+            return Step(op, ways[way], others.get(way, weights))
     return Step(op, fn, weights) if fn is not None else None
 
 
@@ -201,7 +217,7 @@ def _between(order: list, cuts) -> list[list]:
 
 
 def _there(op: LinearOperator, device: torch.device, dtype: torch.dtype) -> bool:
-    text, _ = form(op, device=device, dtype=dtype)
+    text, _ = form(op, device=device, dtype=dtype, defer_phases=True)
     double = dtype == torch.complex128
     return kernel(text, op._even(), device.type, double=double) is not None
 
@@ -507,7 +523,7 @@ def describe(op: LinearOperator, device: torch.device) -> str:
         else:
             label = (
                 ""
-                if s.op._even()
+                if s.op._even() or getattr(s.fn, "inside", False)
                 else "odd FFT size: centered with phase weights, still fused"
             )
         if _terms(s.op) and same(s.op, op):

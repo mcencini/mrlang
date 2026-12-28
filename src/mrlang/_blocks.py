@@ -165,6 +165,10 @@ class ProximalBlock(nn.Module):
         """Whether its priors may be others, one for each, on a part of the image."""
         return True
 
+    def held(self, b: torch.Tensor) -> float:
+        """How many arrays like the image ``b`` its steps hold."""
+        return 4 + len(self.priors)
+
     def recorded(self, state, tol: float):
         """``state`` for the step whose gradient ``mr.FixedPoint`` iterates to
         ``tol``."""
@@ -416,8 +420,12 @@ class ISTBlock(ProximalBlock):
         _check_untransformed(self.priors[0], tuple(b.shape))
         x = torch.zeros_like(b) if x0 is None else x0
         if self.eigen and self.divisor is None:
-            return self.State(x, b, max_eig(normal, b.detach()))
+            return self.State(x, b, self.largest(normal, b.detach()))
         return self.State(x, b, self.divisor if self.eigen else 1.0)
+
+    def largest(self, normal, b: torch.Tensor) -> float:
+        """The eigenvalue that divides the step."""
+        return max_eig(normal, b)
 
     def _tau(self, state: State, k: int):
         return self.value(self.step) / state.divisor

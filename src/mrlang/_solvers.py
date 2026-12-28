@@ -263,8 +263,8 @@ def _cg(
     if stack is None:
         normal = _fitted(normal, b)
     one, count, x0 = _places.first(stack, b, x0)
-    card = b.device.type == "cuda" and _where(b) == device == b.device
-    if precond is None and stack is None and card:
+    here = _where(b) == device == b.device
+    if precond is None and stack is None and here:
         x = _cg_of_pairs(normal, b, lam, x0, iters, tol, check, noise)
         if x is not None:
             return x
@@ -325,22 +325,28 @@ def _cg(
     return _native.home(x, b.device)
 
 
-#: Where ADMM solves for real images in pairs: processors go a few places at a time.
+#: Where solves for real images go in pairs whatever the encoding.  Processors go a few
+#: places at a time instead, but for filters in k-space.
 PAIRED = ("cuda",)
+
+
+def _halved(normal, device):
+    """``normal`` on the pairs of an image that is known to be real, or None."""
+    return halved(normal, device, filters=device.type not in PAIRED)
 
 
 def _in_pairs(normal, b, x0, priors, balance, auto: bool, device):
     """ADMM's operator, right-hand side and start on the pairs of an image that is known
-    to be real, on a card, and the way back to that image; None for others."""
-    if device.type not in PAIRED or b.device != device or b.dtype != torch.complex64:
+    to be real, and the way back to that image; None for others."""
+    if b.device != device or b.dtype != torch.complex64:
         return None
     if _native.library(b, device) is None or (auto and _precond.held(normal, b)):
         return None
+    N = _halved(normal, device)
+    if N is None:
+        return None
     given = x0[0] if isinstance(x0, list) else x0  # in a list: ours to use up
     if any(bool(v.imag.any()) for v in (b, given) if v is not None):
-        return None
-    N = halved(normal, device)
-    if N is None:
         return None
     like = b.new_empty(1).expand(N.ishape)
     if not all(
@@ -368,14 +374,12 @@ def _complex_of(pairs: Pairs, x: torch.Tensor, like: torch.Tensor) -> torch.Tens
 
 
 def _cg_of_pairs(normal, b, lam, x0, *more) -> torch.Tensor | None:
-    """``_cg`` for an image that is known to be real, with arrays of half the size, on
-    a card; None for others.  Processors go a few places at a time (``_places``)."""
+    """``_cg`` for an image that is known to be real, with arrays of half the size;
+    None for others."""
     if b.dtype != torch.complex64:
         return None
-    if any(bool(v.imag.any()) for v in (b, x0) if v is not None):
-        return None
-    N = halved(normal, b.device)
-    if N is None:
+    N = _halved(normal, b.device)
+    if N is None or any(bool(v.imag.any()) for v in (b, x0) if v is not None):
         return None
     pairs = Pairs(b.real)
     start = None if x0 is None else pairs.join(x0.real).view(N.ishape)
