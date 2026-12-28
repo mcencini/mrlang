@@ -28,7 +28,8 @@
 //
 // Pointwise weights have a bit in place of `axis` for each axis of the output
 // they are alike along, where that is of interest, and a matrix across an axis,
-// in the value after it, one for each axis of its weights.  Weights on a lattice have the axis of the lines in place of `axis` and the
+// in the value after it, one for each axis of its weights.  A step along the readout
+// has its axis there.  Weights on a lattice have the axis of the lines in place of `axis` and the
 // other one, or a negative number, as an integer after it.
 //
 // Terms side by side come one after the other, a factor of kind Term before
@@ -70,6 +71,8 @@
 // 22: the weights at this place between the operator after them and its adjoint, as that
 // operator writes them.
 // 23: as 3, with real weights in place of the mask and its adjoint.
+// 24: the convolution that the step at this place is, and how many weights are in its
+// function; then 5, the transform it takes, and the place of each of the weights.
 // Asked for planes (32): 17, the axis of the volume that goes to the front and
 // whether there is a zero-filling; then the places of the coil maps, the
 // transform, the zero-filling and each factor between.
@@ -111,6 +114,7 @@ enum Kind : int64_t {
   Kernels = 14, // GRAPPA
   Regular = 15, // weights on a lattice
   Bands = 16,   // slices excited together
+  Readout = 17, // a step along one axis that is a convolution of the image
 };
 enum Asked : int64_t {
   Normal = 1,
@@ -184,6 +188,7 @@ enum Made : int64_t {
   Times = 21,
   Carried = 22,
   Weighed = 23,
+  Convolved = 24,
 };
 
 struct Rewriter {
@@ -275,6 +280,17 @@ void answered(Value f, SmallVectorImpl<int64_t> &out, int64_t &count) {
   if (auto carried = dyn_cast<CarriedOp>(plain)) {
     // The operator stands beside its weights, on their right.
     return say(Carried, placeOf(carried.getLoc()), 0);
+  }
+  if (auto convolve = dyn_cast<ConvolveOp>(plain)) {
+    int64_t axes = 0;
+    for (int64_t axis : convolve.getAxes())
+      axes |= int64_t(1) << axis;
+    say(Convolved, placeOf(convolve.getReadout().getDefiningOp()->getLoc()),
+        convolve.getWeights().size());
+    say(Fourier, 0, axes << 1);
+    for (Value w : convolve.getWeights())
+      say(Given, placeOf(w.getDefiningOp()->getLoc()), 0);
+    return;
   }
   if (isa<ZeroOp>(plain))
     return say(Nothing, 0, 0);
@@ -545,6 +561,9 @@ mrlang_cpu_rewrite(const int64_t *in, int64_t *out) {
     case Bands:
       f = b.create<BandsOp>(loc, type, weight(), in[7], bool(flags & Moved),
                             bool(flags & Even));
+      break;
+    case Readout:
+      f = b.create<ReadoutOp>(loc, type, name, in[7]);
       break;
     case Units: {
       Value body = b.create<OpaqueOp>(loc, type, name, false, false, false,

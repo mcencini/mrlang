@@ -70,6 +70,7 @@ What it still takes, not measured here:
 | `A^H A` of an operator that has a normal of its own: samples on the grid, a non-uniform transform, motion by shots, several cards, blocks side by side | `NormalRules.cpp` (`OwnNormal`, on `mri.normal`), before a loop in `_Compose`; what the normal is stays with the operator, a sum over its samples made once (`Sampled._normal`) | done |
 | axes a pattern is alike along: no transform (off) | `NormalRules.cpp` (`AlikeAlongAxes`), from a size of one in the weights' type | done |
 | the same, moved to the data | `runtime/common/rules.h` (`readout`), C++ that the compiler shares; `_rules.decouple` makes the factors | done |
+| ramps along the readout as a convolution, of the folded lines or with the pattern in its function | `NormalRules.cpp` (`ReadoutConvolution`, `ConvolveFolded`, `OneConvolution`, on `mri.readout`); `_lattice._convolution` makes the function | done |
 | regular undersampling as a fold, short transforms | `NormalRules.cpp` (`ShortTransforms`, on `mri.regular`); `_lattice.regular` reads the lattice off the mask, a fact given to it, and `_Regular` makes the tables | done |
 | slices excited together: the readout transformed once for all, slices and lines folded | `NormalRules.cpp` (`SlicesTogether`, on `mri.bands`); `_lattice._Bands` reads the row off the matrix, a fact given to the rule, and makes the tables | done |
 | ramp resampling on the acquired lines alone | `_lattice._on_lines` | nothing: the product stays as it is, a mask read off the weights goes to the operator |

@@ -1,13 +1,13 @@
 # Readout Toeplitz preparation
 
 Part 1.3 of #151: the recognition and the numbers of a readout's convolution are native
-code. `_lattice.py::_along_readout` picks the padded length by the cost model and asks
+code. `_lattice.py::_convolution` picks the padded length by the cost model and asks
 `mrlang_call.readout_convolution` (`runtime/python/planner.h`), which refuses what is no
 convolution; the operator then stays as it was.
 
 ## Algebra and admission
 
-The algorithm was `src/mrlang/_lattice.py::_along_readout`, which this replaces.
+The algorithm was `src/mrlang/_lattice.py::_along_readout`, which this replaced.
 For a centred readout normal matrix R and the unitary centred DFT F,
 compute T = F^H R F. Instead of constructing F and multiplying dense
 matrices, transform one shifted copy of R along both axes using batched
@@ -92,5 +92,12 @@ convolution, it accepts the same steps as the Python code before it, with the sa
 transfer to the last bit of float32. One processor thread: 256 samples 8.6 to 4.4 ms, 512
 samples 27 to 20 ms.
 
-Remaining work: where the step stands in a product (`_lattice.py::_convolved`) is still
-matched in Python; it goes to the compiler with the other rules of the lattice.
+Where the step stands in a product is decided by three rules of NormalRules.cpp:
+`ReadoutConvolution` turns `F^H W R F` into the transforms along the other axes with `W`
+between them and a convolution, wherever `R` stands among weights alike along the
+readout; `ConvolveFolded` moves the convolution behind a fold, onto the fewer lines; and
+`OneConvolution` takes weights on no lattice into its function. `_lattice.py::_convolved`
+describes the product and asks whether the kernel is there. It chooses as the Python code
+before it for 391 random patterns, but that a regular pattern with a real image now is one
+kernel as well: 48 x 192 x 192, 8 coils, every fourth line, 4 threads, 20 ms as before, 40
+for 54 MiB.

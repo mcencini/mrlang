@@ -911,6 +911,19 @@ class Meaning:
         a = step.attrs
         return transform(a["axes"], a.get("centered", False), a.get("inverse", False))
 
+    def _mri_readout(self, step):
+        """A matrix along one axis; what it is, no rule asks."""
+        matrix, axis = self.unknown[step.attrs["id"]], step.attrs["axis"]
+        return Operator(
+            lambda x: _along(matrix, x, axis),
+            lambda y: _along(matrix.conj().T, y, axis),
+        )
+
+    def _mri_convolve(self, step, readout, *weights):
+        """The convolution as its product; the weights may be adjoints."""
+        F = transform(step.attrs["axes"], True, False)
+        return compose([F.adjoint, *weights, readout, F])
+
     def _mri_pad(self, step, *sizes):
         a = step.attrs
         return pad(sizes, a.get("corner", False), a.get("wraps", False))
