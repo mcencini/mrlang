@@ -15,8 +15,9 @@ from mrlang._sampled import Lines
 from test_frontend import _host_line_kernel, _line_unit
 
 COILS, SHAPES = 3, [(8, 18, 37), (4, 48, 20), (5, 30, 9)]
-#: On a card two coils go together, and the third by itself.
-HELD = ["MRLANG_LINED_HELD=100000"]
+#: On a card two coils go together, and the third by itself; and lines on every 6th
+#: phase encode take the short transform at these sizes too.
+HELD = ["MRLANG_LINED_HELD=100000", "MRLANG_PIECES_LEAST=2"]
 
 
 def cplx(*shape, seed=0):

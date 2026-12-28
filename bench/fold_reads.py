@@ -8,7 +8,8 @@ Interleaved shots of an undersampled scan fold many places of the image onto one
 lines and takes them back to the image.  Its two outer passes read all coil maps
 once each and do little else, so they should take what the memory takes.  The whole
 normal took 7.2 ms on an A40 with 12 coils, 19.2 with 32, where the kernels by hand
-(runtime/cuda/shots.cu) take about 4.5 and 11.  This times the two passes alone in
+(runtime/cuda/shots.cu, since gone) took
+about 4.5 and 11.  This times the two passes alone in
 several forms, to see whether the reading is to blame:
 
 - ``coils``: how many coils a thread has in registers at a time, and ``places``: of
@@ -16,7 +17,7 @@ several forms, to see whether the reading is to blame:
 - ``table``: where a place lies and its phase are read from memory, or computed;
 - ``tiles``: a warp starts at a line's beginning, or lies across two lines;
 - ``staged``: on the way back a thread keeps some places and goes over the coils, with
-  the sums of its warp in shared memory (``k_spread`` of shots.cu), and does not go
+  the sums of its warp in shared memory (``k_spread`` of that file), and does not go
   over the places with the sums of all coils in registers.
 
 It is not.  A40, 12 and 32 coils: the form that `in_three_any` has takes 1.25 and

@@ -82,7 +82,9 @@ def MRI_ExpandOp : MRI_Op<"expand", [Pure]> {
 
     Not an operator but its weights: `mri.multiply` by the result.  Coil maps
     kept as k-space kernels are that, with the transform of a few samples
-    about the centre as the matrices.  A kernel that takes the product a
+    about the centre as the matrices.  They have to be such a transform, of
+    this length or of a longer grid: a card's kernel goes from one sample to
+    the next by a power of one root (half_made.cuh).  A kernel that takes the product a
     piece at a time makes the weights a piece at a time
     (runtime/cuda/lines/made.cuh); a plain one makes all of them.
   }];
@@ -144,9 +146,10 @@ def MRI_PadOp : MRI_Op<"pad", [Pure]> {
     and the zeros follow it: the zero-fill of a convolution taken on a longer
     grid, where no origin has to stay centred.
 
-    With `wraps` its index n/2 goes to index 0, and those before it to the end of
-    the axis: a transform of the grid is then centred about the image's middle
-    without being a centred one (the fine grid of `mri.grid`).
+    With `wraps`, along the last three axes, the image's, its index n/2 goes to index 0
+    and those before it to the end of the axis: a transform of the grid is then centred
+    about the image's middle without being a centred one (the fine grid of `mri.grid`).
+    The axes in front, coils and coefficients, keep their size and their order.
   }];
   let arguments = (ins Variadic<Index>:$sizes, UnitAttr:$corner, UnitAttr:$wraps);
   let results = (outs MRI_LinopType:$result);
@@ -589,7 +592,7 @@ def MRI_GramOp : MRI_Op<"gram", [Pure]> {
   let assemblyFormat = "$mask `,` $basis attr-dict `:` type($mask) `,` type($basis) `->` type($result)";
 }
 
-def MRI_NufftOp : MRI_Op<"nufft", [Pure]> {
+def MRI_NufftOp : MRI_Op<"nufft", [Pure, AttrSizedOperandSegments]> {
   let summary = "From an image to samples off the grid.";
   let description = [{
     The transform over `axes`, the last of the domain, to the places that
@@ -603,13 +606,21 @@ def MRI_NufftOp : MRI_Op<"nufft", [Pure]> {
     `periodic` have every sample on the image's own grid.  `centered` says
     where the origins are.  Without sizes nothing was planned, and no rule
     touches it.
+
+    `along`: weights of the samples for each term of an `mri.batch`, or their
+    adjoints.  It then reads the axis of the terms and adds them up,
+    `sum_l along_l A x_l`: a basis with a coefficient for each term.
   }];
   let arguments = (ins AnyRankedTensor:$samples, Variadic<Index>:$sizes,
+                       Variadic<MRI_LinopType>:$along,
                        DenseI64ArrayAttr:$axes, DenseI64ArrayAttr:$parity,
                        DenseI64ArrayAttr:$periodic, UnitAttr:$basis,
                        UnitAttr:$centered);
   let results = (outs MRI_LinopType:$result);
-  let assemblyFormat = "$samples `sizes` `(` $sizes `)` attr-dict `:` type($samples) `as` type($result)";
+  let assemblyFormat = [{
+    $samples `sizes` `(` $sizes `)` (`along` `(` $along^ `:` type($along) `)`)?
+    attr-dict `:` type($samples) `as` type($result)
+  }];
 }
 
 def MRI_TransferOp : MRI_Op<"transfer", [Pure]> {
@@ -668,17 +679,23 @@ def MRI_BatchOp : MRI_Op<"batch", [Pure]> {
   let assemblyFormat = "$terms attr-dict `:` type($terms) `as` type($result)";
 }
 
-def MRI_EachOp : MRI_Op<"each", [Pure]> {
+def MRI_EachOp : MRI_Op<"each", [Pure, AttrSizedOperandSegments]> {
   let summary = "One factor of an `mri.batch`, over the axis of the terms.";
   let description = [{
     With one operand every term has this same operator; else there is one for
     each term.  `repeat`: it reads the image once and has the axis in its
-    output only.  `sum`: it has it in its input only, and adds the terms up.
+    output only.  `sum`: it has it in its input only, and adds the terms up,
+    with `along` each times its own weights of the output, or their adjoint:
+    a matrix that does both in one.
   }];
-  let arguments = (ins Variadic<MRI_LinopType>:$of, UnitAttr:$repeat,
+  let arguments = (ins Variadic<MRI_LinopType>:$of,
+                       Variadic<MRI_LinopType>:$along, UnitAttr:$repeat,
                        UnitAttr:$sum);
   let results = (outs MRI_LinopType:$result);
-  let assemblyFormat = "$of attr-dict `:` type($of) `as` type($result)";
+  let assemblyFormat = [{
+    $of (`along` `(` $along^ `:` type($along) `)`)? attr-dict `:` type($of) `as`
+    type($result)
+  }];
 }
 
 //===----------------------------------------------------------------------===//

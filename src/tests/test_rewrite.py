@@ -272,6 +272,76 @@ def test_segments_share_one_coil_loop_in_a_product_nobody_named():
     assert torch.allclose(one.N(x), chains.N(x), atol=1e-4)
 
 
+def _with_segments(case):
+    """An encoding, and over which axes of its samples the segments vary."""
+    torch.manual_seed(4)
+    n, frames, rank = (6, 8), 5, 2
+    maps, basis = cplx(4, *n), cplx(rank, frames)
+    mask = (torch.rand(frames, *n) < 0.6).float()
+    traj = (torch.rand(frames, 7, 9, 2) - 0.5) * torch.tensor(n[::-1])
+    places = torch.stack([torch.randint(k, (frames, 7, 9)) for k in n], -1)
+    exact = {"tolerance": 1e-6, "upsampling": 2.0}
+    exact |= {"psf_tolerance": 1e-6, "psf_upsampling": 2.0}
+    if case == "mask, basis":
+        return mr.Sense(maps, mask=mask, basis=basis), n[-1:]
+    if case == "traj, basis":
+        return mr.Sense(maps, traj=traj, basis=basis, **exact), (7, 9)
+    if case == "traj, weights":
+        w = torch.rand(7, 9)
+        return mr.Sense(maps, n, traj=traj[0], weights=w, **exact), (7, 9)
+    if case == "traj, contrasts":
+        each = [mr.Sense(maps, traj=t, basis=basis, **exact) for t in (traj, -2 * traj)]
+        return mr.block_diag(each), (7, 9)
+    if case == "positions, basis":
+        return mr.Sense(maps, positions=places[:, 0], basis=basis), (9,)
+    return mr.Sense(maps, positions=places[0, 0]), (9,)
+
+
+@pytest.mark.parametrize("form", ["auto", "basis"])
+@pytest.mark.parametrize("over_basis", [False, True])
+@pytest.mark.parametrize(
+    "case",
+    ["mask, basis", "traj, basis", "traj, weights", "traj, contrasts"]
+    + ["positions", "positions, basis"],
+)
+def test_segments_beside_a_basis_or_contrasts(case, form, over_basis):
+    """The coefficients share the weights of the segments, or have their own.  With one
+    loop over the coils, or one for each contrast, whatever stands beside."""
+    E, along = _with_segments(case)
+    L = 3
+    b = rnd(L, *along, seed=6)
+    c = rnd(L, *(E.ishape if over_basis else E.ishape[-2:]), seed=7)
+    S = mr.Segmented(E, b, c, form=form)
+    assert S.ishape == E.ishape and S.oshape == E.oshape
+    x, y = rnd(*E.ishape, seed=8), rnd(*E.oshape, seed=9)
+    want = sum(b[k] * E(c[k] * x) for k in range(L))
+    back = sum(c[k].conj() * E.H(b[k].conj() * y) for k in range(L))
+    assert rel(S(x), want) < 1e-4 and rel(S.H(y), back) < 1e-4
+    twice = sum(c[k].conj() * E.H(b[k].conj() * want) for k in range(L))
+    assert rel(S.N(x), twice) < 1e-4
+    if form == "basis":
+        chains = mr.Segmented(E, b, c, form="chains")
+        loops = lambda op: op._name().count("Coils")  # noqa: E731
+        assert L * loops(S) == loops(chains)
+
+
+@pytest.mark.parametrize("own", [False, True])
+def test_weights_from_zero_up_go_into_the_transform_off_the_grid(own):
+    """``A.H @ W @ A`` is the Toeplitz operator of the weighted samples; with weights
+    of either sign, or a phase, it is not."""
+    traj = (torch.rand(7, 9, 2) - 0.5) * 8
+    fine = {"tolerance": 1e-6, "upsampling": 2.0}
+    fine |= {"psf_tolerance": 1e-6, "psf_upsampling": 2.0}
+    maps, w = cplx(3, 6, 8), torch.rand(7, 9)
+    A = mr.Sense(maps, traj=traj, weights=torch.rand(7, 9) if own else None, **fine)
+    x = cplx(6, 8)
+    for middle, inside in ((w, True), (w - 0.5, False), (cplx(7, 9), False)):
+        D = Diagonal(middle, A.oshape)
+        op = A.H @ D @ A
+        assert ("NUFFT" not in op._name()) == inside
+        assert rel(op(x), A.H(middle * A(x))) < 1e-4
+
+
 @pytest.mark.parametrize("ends", ["mask", "phase"])
 @pytest.mark.parametrize("middle", ["real", "alike", "complex", "normal"])
 def test_weights_around_weights_are_one(ends, middle):

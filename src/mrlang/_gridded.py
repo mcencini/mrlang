@@ -347,6 +347,8 @@ def whole(op: LinearOperator, device: torch.device) -> LinearOperator | None:
         if here is None:
             on = C.on(device)
             here = [Made(on)]
+            if here[0].thin:
+                return None
             if on.scale is not None:
                 here.append(Diagonal(on.scale, C.ishape))
             made_of.append((C, here))
