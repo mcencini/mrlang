@@ -192,13 +192,16 @@ class _Block(LinearOperator):
         terms = [(abs(a) ** 2, t.N) for a, t in self.terms]
         return _Block(terms, self.iaxis, self.iaxis, self.inew, self.inew)
 
-    def _apply_native(self, x: torch.Tensor, run=None) -> torch.Tensor:
+    def _apply_native(self, x: torch.Tensor, run=None, into=None) -> torch.Tensor:
+        """``into``: where the parts of the output go."""
         if self.oaxis is None:
             return self._summed(x, run)
         if run is None:
             from ._apply import _run as run
 
-        out = torch.empty(self.oshape, dtype=x.dtype, device=x.device)
+        out = into
+        if out is None:
+            out = torch.empty(self.oshape, dtype=x.dtype, device=x.device)
         for (a, op), ipart, opart in zip(
             self.terms, self._iparts, self._oparts, strict=True
         ):
@@ -349,6 +352,98 @@ def _normals(terms: list[tuple[float | complex, LinearOperator]]) -> LinearOpera
         done = len(terms) - len(rest)
         for part in itertools.chain(*new[: done if done > 1 else 0]):
             part._kept.pop("N", None)
+    return out
+
+
+class _MovedBlock(LinearOperator):
+    """Blocks whose parts are read from, or written to, where a ``Permute`` before or
+    behind them has the entries: frames made one after the other and stored coils
+    first.  The output is there once, not once more in another order."""
+
+    _native = True
+    _any_precision = True
+
+    def __init__(self, block: _Block, before: list, behind: list) -> None:
+        self.block, self.terms = block, block.terms
+        self.before, self.behind = before, behind  # in order of application
+        self.ishape = (before or [block])[0].ishape
+        self.oshape = (behind or [block])[-1].oshape
+
+    @property
+    def _label(self) -> str:
+        return f"{self.block._label}, each where its entries lie"
+
+    def _name(self) -> str:
+        parts = [*reversed(self.behind), self.block, *reversed(self.before)]
+        return " @ ".join(f._name() for f in parts)
+
+    def _reversed(self) -> LinearOperator:
+        moves = [f.H for f in reversed(self.behind)], [
+            f.H for f in reversed(self.before)
+        ]
+        return _MovedBlock(self.block._reversed(), *moves)
+
+    def _seen(self, x: torch.Tensor) -> torch.Tensor:
+        """The input as the blocks take it, without a copy."""
+        for f in self.before:
+            x = f.H._looked_at(x)
+        return x
+
+    def _placed(self, out: torch.Tensor) -> torch.Tensor:
+        """The output as the blocks leave it."""
+        for f in reversed(self.behind):
+            out = f._looked_at(out)
+        return out
+
+    def _apply_native(self, x: torch.Tensor, run=None) -> torch.Tensor:
+        x = self._seen(x)
+        if not self.behind:
+            return self.block._apply_native(x, run)
+        out = torch.empty(self.oshape, dtype=x.dtype, device=x.device)
+        self.block._apply_native(x, run, self._placed(out))
+        return out
+
+
+def moved(order: list[LinearOperator]) -> list[LinearOperator]:
+    """``order``, factors in order of application, with the moves of axes beside blocks
+    made by the blocks themselves, where every part lies at even distances then."""
+    from ._shape import Permute, Reshape
+
+    def moves(run: list) -> bool:
+        return any(not f._view for f in run)
+
+    def there(shape, look) -> bool:
+        try:
+            look(torch.empty(shape, device="meta"))
+        except RuntimeError:
+            return False
+        return True
+
+    out: list[LinearOperator] = []
+    at = 0
+    while at < len(order):
+        f = order[at]
+        at += 1
+        if type(f) is not _Block:
+            out.append(f)
+            continue
+        before, behind = [], []
+        if f.iaxis is not None:
+            while out and type(out[-1]) in (Permute, Reshape):
+                before.insert(0, out.pop())
+        if f.oaxis is not None:
+            while at < len(order) and type(order[at]) in (Permute, Reshape):
+                behind.append(order[at])
+                at += 1
+        first = before if moves(before) else []
+        if first and not there(first[0].ishape, _MovedBlock(f, first, [])._seen):
+            first = []
+        last = behind if moves(behind) else []
+        if last and not there(last[-1].oshape, _MovedBlock(f, [], last)._placed):
+            last = []
+        out += [] if first else before
+        out.append(_MovedBlock(f, first, last) if first or last else f)
+        out += [] if last else behind
     return out
 
 

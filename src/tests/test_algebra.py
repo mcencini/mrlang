@@ -3,6 +3,8 @@
 import mrlang as mr
 import pytest
 import torch
+from mrlang import _apply
+from mrlang._algebra import _Block, _MovedBlock
 
 DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
 
@@ -204,3 +206,38 @@ def test_mistakes_are_named():
         D * F
     with pytest.raises(TypeError):
         D + 1
+
+
+@pytest.mark.parametrize("adjoint", [False, True])
+@pytest.mark.parametrize("new", [True, False])
+def test_frames_go_where_they_are_stored_without_a_second_array(adjoint, new):
+    g = torch.Generator().manual_seed(3)
+    maps = torch.randn(4, 12, 10, dtype=torch.complex64, generator=g)
+    masks = (torch.rand(3, 12, 1, generator=g) > 0.4).float().expand(3, 12, 10)
+    blocks = [(1.0, mr.Sense(maps, mask=m)) for m in masks]
+    B = _Block(blocks, 0, 0, new, new)  # frames, coils; or both along one axis
+    laid = mr.Reshape((1, 3, 4, 12, 10), B.oshape)
+    images = mr.Reshape(B.ishape, (3, 12, 10)) @ mr.Permute((12, 3, 10), (1, 0, 2))
+    A = mr.Permute(laid.oshape, (2, 0, 1, 4, 3)) @ laid @ B @ images
+    A = A.H if adjoint else A
+    x = torch.randn(A.ishape, dtype=torch.complex64, generator=g)
+    want = x
+    for f in reversed(A._factors()):
+        want = f(want)
+    assert torch.equal(A(x), want)
+    if new:  # frames along part of an axis are at no even distance behind a Permute
+        (step,) = _apply._plan(A, x.device).steps
+        assert type(step.op) is _MovedBlock
+    y = torch.randn(A.oshape, dtype=torch.complex64, generator=g)
+    left, right = torch.vdot(y.flatten(), A(x).flatten()), A.H(y).flatten()
+    assert abs(left - torch.vdot(right, x.flatten())) < 1e-4 * abs(left)
+
+
+def test_parts_at_uneven_distances_are_moved_behind_the_blocks():
+    maps = torch.randn(4, 6, 6, dtype=torch.complex64)
+    B = _Block([(1.0, mr.Sense(maps))] * 3, 0, 0, True, True)
+    # Two axes that hold half of the coils each with the frames: no part lies evenly.
+    A = mr.Permute((6, 2, 6, 6), (1, 0, 2, 3)) @ mr.Reshape((6, 2, 6, 6), B.oshape) @ B
+    x = torch.randn(A.ishape, dtype=torch.complex64)
+    want = B(x).reshape(6, 2, 6, 6).permute(1, 0, 2, 3)
+    assert torch.equal(A(x), want)

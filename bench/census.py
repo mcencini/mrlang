@@ -92,7 +92,7 @@ def cuts(op, device) -> list[dict]:
             why = "chosen"
         elif not coils:
             why = "images"
-        elif {"_Block", "_Block.H"} & {name(a.op), name(b.op)}:
+        elif {"_Block", "_Block.H", "_MovedBlock"} & {name(a.op), name(b.op)}:
             why = "blocks"
         elif most == held and (_pointwise(a.op) or _pointwise(b.op)):
             why = "data"
