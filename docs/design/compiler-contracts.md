@@ -4,8 +4,9 @@ Integration note for #297; dependencies #289, #294 and #295. Read with
 [compiler-roadmap.md](compiler-roadmap.md), [passes.md](passes.md) and
 [whole-step.md](whole-step.md), which describe the current compiler work. This
 is a source audit and proposed integration contract, not an implementation
-or a new IR. Sources inspected at main `a7297f4f0b0e3da3eaedae52a38dc9d96b103719`
-(28 December 2026). Paths and symbols below refer to that snapshot; in
+or a new IR. Sources inspected at main `70a8a4d90fc43c2443684fd56e887f9c7f8f821d`
+(28 December 2026; initial audit at `a7297f4f0b0e3da3eaedae52a38dc9d96b103719`,
+updated for the merged Blend pass). Paths and symbols below refer to that snapshot; in
 particular, measure and re-audit the common pass boundary after #151 lands.
 
 ## Who owns what today
@@ -15,6 +16,7 @@ particular, measure and re-audit the common pass boundary after #151 lands.
 | Source expression and numerical intent | `src/mrlang/_linop.py::LinearOperator`: shapes, application, composition, adjoint, normal. `_nlop.py::NonlinearOperator`: evaluation and a derivative as a linear operator at a point. `priors.py`: transform and proximal map. `_solvers.py`, `_blocks.py::ProximalBlock.iterate`, `_unrolled.py::Unrolled` and `_fixed_point.py::FixedPoint`: chosen algorithm, stopping, state and differentiation target. These are not decisions the kernel planner should make. |
 | Operator denotation and algebra | `compiler/include/mrlang/Dialect/MRI/MRIOps.td` states the operators' meanings, including real-part, transforms, composition and opaque symbolic operators. `compiler/lib/Dialect/MRI/NormalRules.cpp` and `SimplifyProducts.cpp` implement algebraic rules. `_linop.py::Emitter` writes operator IR. `_rewrite.py::_described` and `compiler/lib/Rewriter/Rewriter.cpp::Rewriter` bridge source products to those native rules; the descriptor transports flags and identity, not a second rewrite language. |
 | Factor structure and pass legality | `runtime/common/rules.h::Factor`, `Along`, `Lines`, `Legs`, `Gridded`, `separable` and `readout`. `_rules.py::describe` and `compiler/lib/Dialect/MRI/EmitLines.cpp::described` describe source and IR factors to the shared rules. This is structural admission, not a statement that a target, layout, dtype or AOT binary can execute the product. See [pass-descriptors.md](pass-descriptors.md) and `src/tests/test_rule_descriptors.py`. |
+| General composed passes | `_composed.py::_records` describes the actual weights, sizes, strides and addresses for `runtime/common/compose.h::{Factor,Plan}`; `runtime/cuda/lines/any.cu` executes the plan. `compose.h` uses a graph of images, live windows and reusable buffer parts; the factor layout is 44 words, with a matching C++ size assertion. `src/tests/test_composed.py` checks numerical results. This is a target/storage-facing projection of the expression and therefore a candidate consumer of the same upstream facts as the structural rules, not a second source of mathematical truth. |
 | Scalar and state physics | `_equation.py` reads representable voxelwise PyTorch expressions; `runtime/formula_writer.h` generates formula programs that `_formula.py` runs. `_epg.py::Train.tables` writes an EPG event/state description; `mri.epg` in the dialect and `LowerEPG.cpp` lower its computation. These are existing compiler inputs, not precedents for adding one kernel per new model. |
 | Derivative contracts | `_autograd.py::Once`, `Solution`, `ProximalSolution`, `Linearized` and `_nlop.py::NonlinearOperator.linearize`. For native steps, `runtime/common/list.h::Derivative`, `Transpose`, `Tangent` derive lists from their operations. `_model.py::_GaussNewton` specifies the fit sensitivity; `uncertainty.py` reuses first-order sensitivity. These mechanisms currently cover different derivative domains; they need a common description of what they differentiate, not an unrelated AD engine. |
 | Whole-step graph and state | `_tape.py::{Plain,Native,Listing,Plan,Compiled}`, `_native.py::{Program,Pool}`, `runtime/common/list.h::{Node,Step,Compiled}` and `runtime/layers.h`. Numbered arrays and operator calls preserve data and operation dependencies; native list rewrites, differentiation and lifetimes operate across calls. Operator algebra belongs in the operator compiler. A list operation may call a separately planned operator or a callback; an effectful operation must retain its ordering here even if its tensor result is not used. |
@@ -84,8 +86,15 @@ an ABI proposal. Keep information on existing representations where possible.
 Use a single representation of each fact at the layer that owns its truth.
 Crossings should transfer the relevant facts and provenance and explicitly
 drop facts that the receiving representation cannot justify. In particular
-the descriptor's finite fields should not accidentally be treated as an
-encoding of every fact in the richer source description.
+the eight-word structural descriptor, the ten-word rewrite bridge and the
+44-word storage-facing composer record serve different purposes. Do not copy
+all public facts into these ABIs or assume that a data pointer conveys a value
+identity, a proof or a dependency version. The recent `Blend` pass is a concrete
+case: distinguish the declared matrix interpolation from how its entries are
+materialized or made on the fly, and preserve the interpolation's error,
+parameter derivatives and invalidation dependencies. Add correspondence tests
+for the actual facts crossing these projections, rather than enforce artificial
+field-for-field equality where their contracts differ.
 
 ## Four concrete integration risks
 
@@ -160,7 +169,7 @@ proceed, and the formal work #173 can continue in parallel.
 
 1. **#151 establishes the actual factor → generated pass and whole-list
    interface.** Review after merging the current pass/lowering work, including
-   the stacked #280/#293 work and gradient/uncertainty PRs. Stabilize the
+   the #280/#293 work and gradient/uncertainty PRs. Stabilize the
    common descriptor/plan correspondence tests; avoid duplicating a soon-to-
    change emitter or native planner.
 2. **First shared contract slice of #289+#295.** Pick one already supported
