@@ -25,6 +25,7 @@ from ._linop import (
     RealPart,
     Sampling,
     _Adjoint,
+    _once,
     _product,
     as_given,
     bare,
@@ -944,40 +945,126 @@ def _stack(traj, weights, spatial):
     return plane[0].contiguous(), w
 
 
+def _each_whole(w: torch.Tensor, shape: Sequence[int]) -> torch.Tensor:
+    """Weights ``(terms, ...)`` over the last axes of ``shape``, over all of them."""
+    lead = (1,) * (len(shape) + 1 - w.dim())
+    return w.reshape(len(w), *lead, *w.shape[1:]).expand(len(w), *shape)
+
+
+def _within_views(encoding, b, c):
+    """``encoding`` without the views and permutations at its ends, those of either end,
+    and the weights ``(terms, ...)`` before and behind it as they are inside of them."""
+    from ._shape import Permute, Reshape
+
+    chain, count = written_out(encoding._factors()), int(b.shape[0])
+    kept = [k for k, f in enumerate(chain) if not isinstance(f, Permute | Reshape)]
+    if not kept or len(kept) == len(chain):
+        return encoding, b, c, [], []
+
+    left, right = chain[: kept[0]], chain[kept[-1] + 1 :]
+    try:
+        for f in left:
+            b = _once(f._under(count)._looked_at(_each_whole(b, f.oshape)), 1)
+        for f in reversed(right):
+            c = f.H._under(count)._looked_at(_each_whole(c, f.ishape))
+    except RuntimeError:  # they vary along a part of an axis there, or do not fit
+        return encoding, b, c, [], []
+    return _product(chain[kept[0] : kept[-1] + 1]), b, c, left, right
+
+
+def _segments_of_blocks(blocks, b, c, form: str) -> LinearOperator:
+    """The segments of every frame or contrast by themselves, as these meet nowhere."""
+    from ._algebra import _Block, _part
+
+    b, c = _each_whole(b, blocks.oshape), _each_whole(c, blocks.ishape)
+
+    def of(w, axis, new, k):
+        return _once(_part(w, axis + 1, new, k), 1)
+
+    terms = []
+    for (a, t), i, o in zip(blocks.terms, blocks._iparts, blocks._oparts, strict=True):
+        bk, ck = of(b, blocks.oaxis, blocks.onew, o), of(
+            c, blocks.iaxis, blocks.inew, i
+        )
+        terms.append((a, Segmented(t, bk, ck, form)))
+    return _Block(terms, blocks.iaxis, blocks.oaxis, blocks.inew, blocks.onew)
+
+
+def _of_maps(chain) -> torch.device | None:
+    """Where the coil maps of a product are."""
+    maps = (f for f in chain if isinstance(f, Coils | _coils.CoilKernels))
+    maps = next(maps, None)
+    if maps is None:
+        return None
+    return (maps.kernels if hasattr(maps, "kernels") else as_given(maps)).device
+
+
 def _segments_together(encoding, b, c, form: str) -> LinearOperator | None:
     """``Segmented`` as one operator: the images times ``c`` are a stack
     through one coil loop and one transform (or two, with a wave), and ``b``
-    adds them at every sample.  Which factors the segments share, and where
-    ``b`` goes, is the compiler's to say (``_beside``)."""
+    adds them at every sample, with the basis over the frames where there is one.
+    Which factors the segments share, and where ``b`` goes, is the compiler's to say
+    (``_beside``)."""
     from . import _apply
+    from ._algebra import _Block
     from ._beside import factors_beside
     from ._shape import Reshape
 
-    count, ndim = int(b.shape[0]), len(encoding.ishape)
-    chain = written_out(encoding._factors())
+    count = int(b.shape[0])
+    whole = b, c
+    inner, b, c, left, right = _within_views(encoding, b, c)
+    if left or right:
+        one = _segments_together(inner, b, c, form)
+        if one is not None:
+            out = _product([*left, one, *right])
+            # The entries of the samples are all there, whatever their order.
+            behind = _product(right) if right else None
+            if "_make_normal" in one.__dict__ or isinstance(one, _Block):
+                out._make_normal = lambda: (
+                    one.N if behind is None else behind.H @ one.N @ behind
+                )
+            return out
+        b, c = whole
+    if isinstance(encoding, _Block) and None not in (encoding.iaxis, encoding.oaxis):
+        return _segments_of_blocks(encoding, b, c, form)
     if count == 1:  # nothing to put together: every factor counts as shared
         return None
+    ndim = len(encoding.ishape)
+    chain = written_out(encoding._factors())
+    try:
+        c = _each_whole(c, encoding.ishape)
+    except RuntimeError:
+        return None  # the chains say what does not fit
     samples = next((f for f in chain if isinstance(f, NUFFT)), None)
     if form == "auto":
         if samples is not None:
-            sizes = math.prod(samples.samples), math.prod(encoding.ishape)
-            room = _stream.budget(samples.traj.device)
-            axes = samples.traj.shape[-1]
-            if not extension().segments_stacked(count, *sizes, axes, room):
+            # A coefficient of a basis takes part as a segment does.
+            voxels = math.prod(samples.spatial)
+            images = count * math.prod(encoding.ishape) // voxels
+            sizes = math.prod(samples.samples), voxels, samples.traj.shape[-1]
+            device = samples.traj.device
+            room, card = _stream.budget(device), device.type == "cuda"
+            if not extension().segments_stacked(images, *sizes, room, card):
                 return None
         else:
             largest = max(math.prod(f.oshape) for f in chain)
-            if not extension().segments_in_cache(count, largest):
+            device = _of_maps(chain) or b.device
+            room = _stream.budget(device)
+            # Samples picked one by one: not measured on a card.
+            card = device.type == "cuda" and not isinstance(chain[0], Sampled)
+            if not extension().segments_in_cache(count, largest, room, card):
                 return None
+    if isinstance(chain[0], Sampled):
+        return _segments_at_positions(chain, b, c)
     if samples is not None:
         device = samples.traj.device
     else:  # an image laid out anew, or its phase, may come before the maps
-        maps = (f for f in chain if isinstance(f, Coils | _coils.CoilKernels))
-        maps = next(maps, None)
-        if maps is None:
+        device = _of_maps(chain)
+        if device is None:
             return None
-        device = (maps.kernels if hasattr(maps, "kernels") else as_given(maps)).device
     b, c = b.to(device), c.to(device)
+    while samples and b.dim() - 1 > len(samples.samples) and b.shape[1] == 1:
+        b = b.squeeze(1)  # alike for every coil
     if samples is not None and b.dim() - 1 <= len(samples.samples):
         # Against the last axes, as ``Diagonal`` has it: a basis is read from the
         # first, and where there are as many shots as samples in one both fit.
@@ -1015,6 +1102,41 @@ def _segments_together(encoding, b, c, form: str) -> LinearOperator | None:
     return out
 
 
+def _segments_at_positions(chain, b, c) -> LinearOperator | None:
+    """Segments of samples at places of the grid, ``c`` over the image: as sets of maps
+    with phases of their own that share their maps; None where the samples are of images
+    without a basis over them."""
+    from ._beside import _repeated, more_images
+
+    S, *middle, C = chain
+    ndim, count = len(S.spatial), len(b)
+    if not isinstance(C, Coils | _coils.CoilKernels) or S.adjoint or live(S):
+        return None
+    if len(S.batch) != 1 and S.batch[1:] != (1,):
+        return None
+    # (terms, frames, shots, *readout), with one entry where they are alike.
+    behind = tuple(S.oshape[len(S.batch) :])
+    phase = b
+    while phase.dim() - 1 > len(behind) and phase.shape[1] == 1:
+        phase = phase.squeeze(1)
+    if phase.dim() - 1 > len(behind):
+        return None  # one of its own for every coil
+    phase = _once(_each_whole(phase, behind), 1).to(S._made, torch.complex64)
+    made = more_images([*middle, C], count, ndim)
+    if made is None:
+        return None
+    *middle, C = made
+    lay, by = _repeated(tuple(c.shape[1:]), ndim, count, c.to(S._made))
+    E = _added_at_positions(
+        _product(middle), C, lay, S.positions, S.weights, phase, S.basis
+    )
+    out = E @ by
+    if out.oshape != chain[0].oshape:
+        return None
+    out._make_normal = lambda: by.H @ E.N @ by
+    return out
+
+
 def _without_real_part(encoding: LinearOperator):
     """``encoding`` as what follows an image of known phase (``RealImage``), and that
     image; or ``encoding`` and None."""
@@ -1039,19 +1161,21 @@ def Segmented(  # noqa: N802
     ``b`` is ``(L, *samples)`` and ``c`` is ``(L, *image)``, each
     broadcasting over the encoding's codomain and domain.
 
-    Over ``Sense(maps, traj=...)`` without a basis, with ``b`` along one
-    coil's samples and ``c`` along the voxels, the sum is one operator
-    (bartorch ``_SegmentedSense`` and ``contracted``,
-    src/bartorch/linop/_mri.py): ``c`` expands the image to one image per
-    segment, ``b`` is a basis along the samples, and the normal operator is
-    the Toeplitz one with a function per pair of segments, upper triangle
-    only, instead of two transforms per segment and coil.  Otherwise the
-    result is the sum of the ``L`` chains.
+    Over ``Sense(maps, traj=...)``, with ``b`` along one coil's samples and
+    ``c`` along the voxels, the sum is one operator (bartorch
+    ``_SegmentedSense`` and ``contracted``, src/bartorch/linop/_mri.py): ``c``
+    expands the image to one image per segment, ``b`` is a basis along the
+    samples, and the normal operator is the Toeplitz one with a function per
+    pair of segments, upper triangle only, instead of two transforms per
+    segment and coil.  A temporal basis of the encoding becomes part of that
+    basis: coefficients and segments together.  Otherwise the result is the
+    sum of the ``L`` chains.
 
-    Over ``Sense(maps, mask=...)`` without a basis the segments likewise go
+    Over ``Sense(maps, mask=...)`` and ``positions`` the segments likewise go
     through one coil loop and one transform, ``b`` adding them at every
     sample; by default only while that stack of images is small
-    (``cost::segments_in_cache``).
+    (``cost::segments_in_cache``).  Frames or contrasts that each have maps or a
+    trajectory of their own have their segments each by themselves.
 
     ``form`` is "auto" (the one operator where it fits and the samples are
     many enough for it to be the faster normal, see ``cost::segments_stacked``),
@@ -1605,9 +1729,8 @@ def _pairs(phase, basis, frame: int) -> torch.Tensor:
 def _phases_at_positions(
     by_coil, positions, weights, phase, basis, storage, transform=None, lines=None
 ):
-    """Sets of maps with phases of their own, sampled at places of the grid: the samples
-    of every set, times its phases, added up.  The normal has a matrix over sets and
-    coefficients at every place, summed from the samples once (``Sampled._normal``)."""
+    """Sets of maps with phases of their own, sampled at places of the grid
+    (``_added_at_positions``)."""
     from ._shape import Reshape
 
     coils, count, *spatial = by_coil.shape
@@ -1616,7 +1739,20 @@ def _phases_at_positions(
     lay = Reshape((count * rank, *spatial), (count, *lead, *spatial))
     C = _served(by_coil, rank, storage)
     F = _grid(C.oshape, len(spatial), transform)
-    spatial = F.oshape[2:]
+    return _added_at_positions(F, C, lay, positions, weights, phase, basis, lines)
+
+
+def _added_at_positions(F, C, lay, positions, weights, phase, basis, lines=None):
+    """Images ``(count, [coefficients,] *spatial)``, as ``lay`` has them for the coils
+    ``C`` and the transform ``F``, sampled at places of the grid: the samples of every
+    one of ``count``, times its ``phase``, added up.  The normal has a matrix over them
+    and the coefficients at every place, summed from the samples once
+    (``Sampled._normal``)."""
+    from ._shape import Reshape
+
+    coils, count, spatial = C.oshape[0], len(phase), F.oshape[2:]
+    lead = () if basis is None else (basis.shape[0],)
+    rank = math.prod(lead)
     apart = (coils, count, *lead, *spatial)
     how = dict(ndim=len(spatial), weights=weights, basis=basis)
     S = Sampled(positions, apart, **how)
@@ -1637,7 +1773,7 @@ def _phases_at_positions(
         across = across.reshape(
             *across.shape, *(1,) * (1 + len(spatial) - d - len(short))
         )
-        B = B.to(by_coil.device, torch.complex64)
+        B = B.to(phase.device, torch.complex64)
         grid = (*spatial[:d], *across.shape[3:])
         n = count * rank
         out = torch.zeros(n * (n + 1) // 2, *grid, dtype=B.dtype, device=B.device)
