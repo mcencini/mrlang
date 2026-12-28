@@ -1,4 +1,4 @@
-"""The tables the frontend makes for short transforms against their definition.
+"""The tables the frontend makes for the rules against their definition.
 
 What the rules make of a lattice is checked with the tables of denotation.py
 (test_denotation.py).  Here those of ``mrlang._lattice``, which are what runs, are
@@ -11,10 +11,12 @@ import sys
 import numpy as np
 import pytest
 import torch
-from denotation import Lattice, Slices
+from denotation import Lattice, Slices, mix
 
 sys.path.insert(0, str(pathlib.Path(__file__).parents[2] / "src"))
 from mrlang import _lattice  # noqa: E402
+from mrlang._beside import _joint  # noqa: E402
+from mrlang._linop import Mix, as_given  # noqa: E402
 
 
 def _same(fold, tables, axis):
@@ -133,3 +135,30 @@ def test_the_folds_of_slices_excited_together(seed):
     _same(made.part("lines", False), meant.places("lines", False), 2)
     _same(made.part("bands", False), meant.places("bands", False), 1)
     _same(made.part("samples", False), meant.places("samples", False), 1)
+
+
+def test_a_basis_over_terms_and_coefficients_is_the_sum_of_the_terms():
+    """What `SumIntoSamples` says becomes one matrix, `_beside._joint` makes: weights of
+    each term on any of the last axes, a basis that may vary along the samples."""
+    rng = np.random.default_rng(0)
+
+    def noise(*shape):
+        return rng.normal(size=shape) + 1j * rng.normal(size=shape)
+
+    def apply(op, x):
+        return mix(as_given(op).numpy(), op.axis, False).there(x)
+
+    for _ in range(300):
+        lead, rest = (tuple(rng.integers(1, 5, rng.integers(a, 3))) for a in (0, 1))
+        frames, count, many = (int(n) for n in rng.integers(1, 5, size=3))
+        along = rest[int(rng.integers(len(rest) + 1)) :]
+        basis = torch.from_numpy(noise(frames, count, *along)).to(torch.complex64)
+        B = Mix(basis, tuple(map(int, (*lead, count, *rest))), axis=len(lead))
+        behind = (frames, *rest)[int(rng.integers(len(rest) + 1)) :]
+        by = noise(many, *(int(n) if rng.random() < 0.6 else 1 for n in behind))
+        by = by.astype(np.complex64)
+        x = noise(many, *lead, count, *rest)
+        want = sum(w * apply(B, one) for w, one in zip(by, x, strict=True))
+        made = _joint(B, torch.from_numpy(by))
+        got = apply(made, np.concatenate(list(x), len(lead)))
+        np.testing.assert_allclose(got, want, atol=1e-5 * np.abs(want).max())

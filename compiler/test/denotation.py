@@ -1049,12 +1049,13 @@ class Meaning:
 
     def _mri_gram(self, step, mask, basis):
         m = mask if step.attrs.get("once") else np.abs(mask) ** 2
-        frames, n = basis.shape
+        frames, n, *own = basis.shape  # and a matrix for each of the last axes
         rank = len(sizes(step.types[0]))  # the matrix, then what follows the frames
+        basis = basis.reshape(frames, n, *(1,) * (rank - 1 - len(own)), *own)
         m = m.reshape((1,) * (rank - m.ndim) + m.shape)
         m = np.broadcast_to(m, (frames, *m.shape[1:]))
         out = [
-            np.tensordot(basis[:, i].conj() * basis[:, j], m, (0, 0))
+            (basis[:, i].conj() * basis[:, j] * m).sum(0)
             for j in range(n)
             for i in range(j + 1)
         ]

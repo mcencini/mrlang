@@ -141,7 +141,7 @@ class Writer:
         onto = (*shape[:axis], 1, *shape[axis + 1 :])
         return self.emit(text + self.linop(shape, onto)), shape, onto
 
-    def matrix(self, shape, axis=None, out=None, rank=None):
+    def matrix(self, shape, axis=None, out=None, rank=None, few=False):
         axis = self.rng.integers(len(shape)) if axis is None else axis
         out = shape[axis] if out is None else out
         rest = shape[len(shape) - (rank or 0) :] if rank else ()
@@ -150,7 +150,8 @@ class Writer:
         kind = self.tensor(w, "f32" if real else "complex<f32>")
         onto = (*shape[:axis], out, *shape[axis + 1 :])
         name = self.argument(self.noise(w, real), kind)
-        text = f"mri.mix {name} {{axis = {axis} : i64}} : {kind} as "
+        said = f"axis = {axis} : i64{', few' * few}"
+        text = f"mri.mix {name} {{{said}}} : {kind} as "
         return self.emit(text + self.linop(shape, onto)), shape, onto
 
     def packed(self, shape, axis, rest):
@@ -335,7 +336,8 @@ def frames(w: Writer):
     rest, lead = shape(w, w.pick(1, 2)), shape(w, 1) * w.chance(0.4)
     count, coefficients = w.pick(3, 4), w.pick(2, 3)
     into = (*lead, coefficients, *rest)
-    basis = w.matrix(into, len(lead), count, w.pick(None, None, None, 1))
+    along = w.pick(None, None, *range(1, len(rest) + 1))
+    basis = w.matrix(into, len(lead), count, along, few=w.chance(0.7))
     onto = basis[2]
     pattern = [n if w.chance(0.7) else 1 for n in onto[w.pick(0, len(lead)) :]]
     if w.chance(0.4):
