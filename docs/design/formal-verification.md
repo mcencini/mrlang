@@ -298,7 +298,7 @@ card alike. `mr.JointCoils` puts its steps together otherwise and was right.
 are written from a product as a whole. `line_units.py` reads from the text of each form
 that `tools/build_lines.py` has a kernel for which sizes have to be the same, and
 chooses sizes and numbers. The processor runs the kernel (`src/tests/card_on_host`), and
-its answer has to be the product's to 3e-5, unless it says that a size is not for it.
+its answer has to be the product's to 3e-5 (2e-3 where maps are rounded), unless it says that a size is not for it.
 A fixed sample of 24 kernels runs with the tests, `MRLANG_LINE_UNITS=0:1354` takes all.
 What this found:
 
@@ -313,8 +313,9 @@ What this found:
   those samples out.
 
 Not checked: line kernels with short transforms (`mri.fold`), wavelets, samples off the
-grid or a shift of lines, signal models, what NVIDIA's compiler makes of a card's kernels, and that threads do not write to the same place where the
-result happens to be right.
+grid or a shift of lines, signal models, what NVIDIA's compiler makes of a card's
+kernels, and that threads do not write to the same place where the result happens to be
+right.
 
 ## Reproducing proof checks
 

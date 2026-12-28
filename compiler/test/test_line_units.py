@@ -74,6 +74,11 @@ def off(f, y, given):
     return np.abs(y - want).max() / max(np.abs(want).max(), 1e-2)
 
 
+def allowed(f):
+    """Maps that may be rounded are kept in 16 bits a part for the while."""
+    return 2e-3 if any(s.attrs.get("rounded") for s in f.steps) else 3e-5
+
+
 def compare(units, out, tries=TRIES):
     """(wrong, how many ran, names that took none of their sizes)."""
     known = [(u, f, s) for u in units for f in [product(u)] if (s := sized(f, tries))]
@@ -88,7 +93,9 @@ def compare(units, out, tries=TRIES):
             if y is not None:
                 took += 1
                 error = off(f, y, given)
-            if not same or y is not None and not error < 3e-5:  # nan is wrong, too
+            if (
+                not same or y is not None and not error < allowed(f)
+            ):  # nan is wrong, too
                 shapes = [np.shape(a) or a for a in given]
                 wrong.append((u.stem, shapes, onto, error if same else "input changed"))
         ran += took
