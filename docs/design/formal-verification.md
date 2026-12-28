@@ -217,7 +217,7 @@ The identities behind the rules are proved for all sizes in
 | `SideBySide` | `mask_leaves_the_sum` | yes, the forward direction |
 | `CarryWeights`, `OwnNormal`, `ZeroProduct`, `ProductIntoItems` | by definition of what they write | yes |
 | `ShortTransforms` | `fold_places`, `fold_both`, `phase_between_goes`, `rooted` | yes |
-| `ReadoutConvolution`, `ConvolveFolded`, `OneConvolution` | not yet | yes |
+| `ReadoutConvolution`, `ConvolveFolded`, `OneConvolution` | `readout_convolution`, `fold_and_convolution`, `one_convolution`; `weights_that_change_stay` for the guard | yes |
 | `SlicesTogether` | `fold_places` with a shift for each slice | yes |
 | `NufftNormal` | `zero_filled`, `on_the_grid`, `by_parity`, `half_a_frequency` | yes |
 | `KernelsIntoMaps` | `kernels_into_maps`, `lattice_changes_nothing` | yes |

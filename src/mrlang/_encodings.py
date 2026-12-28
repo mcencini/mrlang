@@ -13,7 +13,7 @@ from collections.abc import Sequence
 import torch
 
 from . import _coils, _line_times, _stream
-from ._autograd import constant, live, recorded, remember
+from ._autograd import constant, live, no_gradient, off_resonance, recorded, remember
 from ._call import extension
 from ._linop import (
     FFT,
@@ -1240,21 +1240,27 @@ def FieldCorrected(  # noqa: N802
     the factors are fitted by ``mri-nufft`` (``pip install mri-nufft``) over 1024
     bins of the field map, as in bartorch's ``FieldCorrected``
     (src/bartorch/linop/_mri.py).  Or they are given as ``coefficients=(b, c)``.
+
+    A ``field_map`` that requires a gradient gets one, whichever way was taken: that of
+    the exact phase, for one more run of the encoding.
     """
     if coefficients is not None:
         b, c = coefficients
         return Segmented(encoding, b, c)
     if field_map is None or readout_time is None:
         raise ValueError("give a field map and readout times, or coefficients")
-    if recorded(*map(torch.as_tensor, (field_map, readout_time))):
-        raise NotImplementedError(
-            "the segments are fitted outside PyTorch, so the field map and the readout "
-            "times get no gradient: detach them, or give coefficients=(b, c)"
-        )
+    no_gradient("FieldCorrected", readout_time=torch.as_tensor(readout_time))
     encoding, real = _without_real_part(encoding)
     if real is not None:  # off resonance has a phase: before the imaginary part goes
         given = dict(mask=mask, segments=segments, method=method, tolerance=tolerance)
         return FieldCorrected(encoding, field_map, readout_time, **given) @ real
+    if recorded(field_map):
+        given = dict(mask=mask, segments=segments, method=method, tolerance=tolerance)
+        still = FieldCorrected(encoding, constant(field_map), readout_time, **given)
+        if mask is not None:  # what is outside is not read
+            on = torch.as_tensor(mask).to(field_map.device) != 0
+            field_map = torch.where(on, field_map, 0.0)
+        return off_resonance(still, field_map, torch.as_tensor(readout_time))
     if segments == -1 and method == "svd":
         field = torch.broadcast_to(torch.as_tensor(field_map), encoding.ishape)
         support = None

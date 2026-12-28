@@ -4065,7 +4065,13 @@ def test_generated_line_kernels_as_cpu_panels(shape, coils, kind, tmp_path):
     args = []
     for w in map(resolved, weights):
         args += _memref(w) if isinstance(w, torch.Tensor) else [ctypes_int(w)]
-    assert fn(*_memref(x), *args, *_memref(y)) == 0
+    before = torch.get_num_threads()
+    if coils:  # flat images of fewer coils are left to the plain kernel (worth_turns)
+        torch.set_num_threads(min(before, 2 * coils))
+    try:
+        assert fn(*_memref(x), *args, *_memref(y)) == 0
+    finally:
+        torch.set_num_threads(before)
     want = op(x)
     assert (y - want).norm() / want.norm() < 1e-5
 

@@ -24,9 +24,12 @@ RUNTIME = HERE.parents[2] / "runtime"
 COMPILER = shutil.which("g++")
 #: The one that can call a function at every load and store.
 COUNTING = shutil.which("clang++") or shutil.which("clang++-18")
-#: With g++ a process has one copy of an inline variable, that of the first library
-#: loaded: a launch of one library would wait with the counters of another.
+#: A process has one copy of an inline variable, that of the first library loaded: a
+#: launch of one library would wait with the counters of another.  With g++ by its
+#: symbol, on macOS (whose g++ is Clang) by every C++ name that a library shows.
 OWN = "-fno-gnu-unique"
+if sys.platform == "darwin":
+    OWN = "-Wl,-unexported_symbol,__Z*"
 
 
 def build(name: str, out: pathlib.Path):

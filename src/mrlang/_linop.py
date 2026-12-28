@@ -11,6 +11,7 @@ from collections.abc import Hashable, Sequence
 import torch
 
 from ._autograd import (
+    by_field,
     constant,
     live,
     outside_transforms,
@@ -58,16 +59,33 @@ class Later:
 class Scattered(Later):
     """A weight whose entries lie in memory in another order than the kernel
     reads them in: ``view``, a tensor with strides of its own.  A solver's loop
-    gathers a few places of it at a time; any other call makes a copy, once."""
+    gathers a few places of it at a time; any other call makes a copy, once.
+    ``times``: of the shape of one coil of coil maps, multiplies each of them."""
 
-    def __init__(self, view: torch.Tensor) -> None:
-        self.view = view
+    def __init__(self, view: torch.Tensor, times: torch.Tensor | None = None) -> None:
+        self.view, self.times = view, times
         self._copy = None
 
     def make(self) -> torch.Tensor:
-        if self._copy is None:
+        if self._copy is None and self.times is not None:
+            self._copy = weighed(self.view, self.times, not self.view.is_complex())
+        elif self._copy is None:
             self._copy = self.view.contiguous()
         return self._copy
+
+
+def weighed(maps: torch.Tensor, phase: torch.Tensor, pairs: bool, out=None):
+    """Coil maps, as they are stored, times one volume, in a copy or in ``out``.
+    Maps in half precision are rounded once more, by as much as when they were
+    stored."""
+    if out is None:
+        out = torch.empty_like(maps, memory_format=torch.contiguous_format)
+    for one, into in zip(maps, out, strict=True):  # a coil at a time
+        if pairs:
+            one = torch.view_as_complex(one.float().contiguous())
+        one = one * phase.reshape(one.shape)
+        into.copy_(torch.view_as_real(one) if pairs else one)
+    return out
 
 
 def resolved(w):
@@ -250,7 +268,8 @@ class LinearOperator:
         up = kept["up"]() if "up" in kept else None
         if up is not None:
             return up
-        new = kept["H"] = self._reversed()
+        new = remember_adjoint(None, self) if by_field(self) else self._reversed()
+        kept["H"] = new
         new._kept["up"] = weakref.ref(self)
         new.__dict__["_pair"] = self.__dict__.setdefault("_pair", object())
         return new
@@ -269,7 +288,8 @@ class LinearOperator:
                     made = self._normal()
                 # One that has its derivatives itself (coils that move) keeps them.
                 own = "_live" in made.__dict__ and hasattr(made, "_apply_live")
-                if not live(made) or (make is not None and not own):
+                own = own and not by_field(self)
+                if not live(made) or not own and (make is not None or by_field(self)):
                     made = remember(made, "product", [bare(self.H), bare(self)])
                 kept["N"] = made
             # Its own adjoint, so that a gradient through it and (A^H A)^H (A^H A)
