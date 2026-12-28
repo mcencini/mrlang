@@ -15,6 +15,7 @@
 #include "../common/machines.h"
 #include "../common/patches.h"
 #include "../common/pieces.h"
+#include "../common/readout_toeplitz.h"
 #include "../common/schedules.h"
 #include "../common/slabs.h"
 #include "arguments.h"
@@ -363,6 +364,17 @@ PyObject *indexed_lines_pays(int64_t nz, int64_t ny, int64_t nx, int64_t coils, 
                              int64_t tail, int64_t reached, bool back, card::Machine m) {
   return PyErr_Occurred() ? nullptr
                           : object(mrlang::indexed::pays(nz, ny, nx, coils, count, tail, reached, back, m));
+}
+/// The transfer of `length` floats at `to` that a matrix over the `n` samples of a line, at
+/// `from` as pairs of floats, has between centred transforms; false where that is no
+/// convolution.
+bool readout_convolution(int64_t from, int64_t n, int64_t length, int64_t to) {
+  using namespace mrlang::readout_toeplitz;
+  const auto matrix = reinterpret_cast<const std::complex<float> *>(uintptr_t(from));
+  const auto out = reinterpret_cast<float *>(uintptr_t(to));
+  const auto read = [=](Index i, Index j) { return Complex(matrix[i * Index(n) + j]); };
+  return n > 1 && length > 1 &&
+         prepare_bounded(Index(n), Index(length), read, out, unlimited) == Result::accepted;
 }
 PyObject *host_seconds(std::vector<host::Trip> trips, host::Processor m, host::Reached reached) {
   return PyErr_Occurred() ? nullptr : object(host::seconds(trips, m, reached));
