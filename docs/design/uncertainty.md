@@ -236,6 +236,11 @@ the corrected magnitude, where repeats are 400 and 200:
 In the echo train the field map brings most of the noise. The spiral leaves out the corners of
 k-space, and is the less linear of the two: single voxels are up to 20 % too high there.
 
+One field map for two scans, the second with 0.6 of the first one's signal, 16 x 16, noise 1 %:
+the two images have a correlation of 0.76 (repeats 0.76), and the logarithm of their ratio a
+standard deviation of 0.0152 (repeats 0.0152). Taken as independent it would be 0.031. Nothing
+is declared for this either: the echoes are one source that both read.
+
 What an encoding is made of was gone through for gradients dropped without a word (33 inputs,
 forward, adjoint, normal operator and CG, against differences): maps, kernels, weights,
 positions, bases, phases, segments and point spread functions have theirs. GRAPPA's calibration
@@ -276,5 +281,4 @@ beside the object, while the ratio inside was right.
 ## Next
 
 - Tight memory budgets on a card, several draws at once where memory allows (M5).
-- The derivative of a converged Gauss-Newton fit with the curvature it leaves out, and other
-  calibrations inside the program (M4): shared by several scans.
+- The derivative of a converged Gauss-Newton fit with the curvature it leaves out (M4).

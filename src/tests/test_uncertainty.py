@@ -1075,3 +1075,26 @@ def test_the_noise_of_a_field_map_counts(sampling, count, more):
     assert float(ratio.median()) == pytest.approx(1, abs=0.07)
     alone = covariance(lambda y: program(y, echoes), sources[0], probes=count, seed=1)
     assert float((found.std(0) / alone.std(0)).median()) > more
+
+
+def test_two_scans_share_the_noise_of_their_field_map():
+    """It goes along in both images, and mostly leaves their ratio."""
+    program, y, echoes = _off_resonance("lines")
+    std = 0.01 * float(y.abs().square().mean().sqrt())
+    sources = Noisy(y, std), Noisy(0.6 * y, std), Noisy(echoes, std)
+
+    def both(one, two, echoes):
+        a, b = program(one, echoes), program(two, echoes)
+        return a, b, (a / b).log()
+
+    found = covariance(both, *sources, probes=100, joint=True, seed=1)
+    want = uncertainty.replicas(both, *sources, count=100, joint=True, seed=2)
+
+    def correlation(c):
+        return float((c.between(0, 1) / (c.std(0) * c.std(1))).median())
+
+    assert correlation(found) == pytest.approx(correlation(want), abs=0.05)
+    ratio = found.std(2) / want.std(2)
+    assert float(ratio.median()) == pytest.approx(1, abs=0.06)
+    apart = sum((found.std(i) / found.value[i]).square() for i in (0, 1)).sqrt()
+    assert float((found.std(2) / apart).median()) < 0.7
