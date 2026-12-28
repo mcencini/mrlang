@@ -132,7 +132,10 @@ inline int64_t items(int64_t count, int64_t each, bool whole, const Solve &s, in
 }
 
 /// A solve on a card, one way or the other: seconds of its products, all places of the
-/// image together.
+/// image together.  Of the places, only the first have a card that waits for them: the
+/// launches of the others cost nothing beside its work.  A40, 8 coils, 48 of 192 and 32 of
+/// 256 places: a product alone as told, 5 and 13 % slower than whole, but a whole solve by
+/// conjugate gradients 14 and 13 % faster.
 struct Products {
   double whole = 0, few = 0;
 };
@@ -143,7 +146,7 @@ struct Products {
 constexpr double BROUGHT = 4, WEIGHED = 14;
 
 /// Whether a card solves for so many places at a time, rather than for all as they lie:
-/// what is faster, and of about equals (`machines::taken`) what holds less.  `memory`:
+/// what is faster unless the whole does not fit, and of about equals (`machines::taken`) what holds less.  `memory`:
 /// bytes a second.  `maps`: bytes of all of them.  `terms`: of a sum, which each have a
 /// weight of the image if there is one: the whole has a pass over the image for it on
 /// either side of every product, the places have it in their maps.
@@ -156,6 +159,8 @@ inline bool apart_on_card(const Product &p, const Solve &s, const Products &one,
   const double places = double(size) * image / double(p.image[0]);
   const double own = places * (s.vectors + 2 + double(p.coils) / double(p.count));
   const double whole = image * (s.vectors + (p.phased ? 2 : 0));
+  if (s.budget > 0 && whole > double(s.budget) && own < whole)
+    return true;
   return machines::taken({times * one.few + bring, times * (one.whole + weights)},
                          {int64_t(own), int64_t(whole)}) == 0;
 }

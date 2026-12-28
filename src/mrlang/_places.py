@@ -221,15 +221,15 @@ def _faster(normal, flat, solve, size: int, phased: bool, device) -> bool:
         whole = [_layout.weighted(t)[0] for t in terms]
         whole = [_lattice.stand_in(t, device) for t in whole]
         kept[key] = [
-            sum(_choices.predicted(op, "lines", device) for op in ops)
-            for ops in (whole, few)
+            sum(_choices.predicted(op, "lines", device, queued) for op in ops)
+            for ops, queued in ((whole, False), (few, False), (few, True))
         ]
-    whole, few = kept[key]
-    parts = -(-flat.image[0] // size)
+    whole, few, queued = kept[key]
+    few += (-(-flat.image[0] // size) - 1) * queued
     return extension().apart_on_card(
         flat.said(phased),
         solve,
-        *(whole, parts * few, size, one.maps.numel() * one.maps.element_size()),
+        *(whole, few, size, one.maps.numel() * one.maps.element_size()),
         *(len(flat.terms) if several else 1, _choices.machine(device).memory),
     )
 

@@ -130,7 +130,9 @@ passes of their own. Which is faster is asked of the planner for the kernels the
 (`apart_on_card` in `runtime/common/arrange.h`): the seconds of a product either way, those
 of bringing the maps once a solve, and for a phase in front of the encoding a pass over the
 image on either side of every product, which places have in their maps. Within a twentieth
-the leaner way is taken. Before, a card always took places, but never with a phase, a real
+the leaner way is taken. Only the first places are charged the wait for their launches: the
+card is busy with them when the next are launched. What does not fit whole goes by places
+whatever the seconds say. Before, a card always took places, but never with a phase, a real
 image or a sum of shots around the encoding.
 
 Ten iterations on an A40, 8 coils, random lines, ms an iteration and MiB beside the data

@@ -2,6 +2,7 @@
 (mrlang/_places.py): the answer of the whole volume at once."""
 
 import copy
+import dataclasses
 import gc
 import math
 
@@ -695,16 +696,55 @@ TIMED = [
 ]
 
 
+def seconds(op, card, queued=False):
+    card = dataclasses.replace(card, launch=0.0) if queued else card
+    way = _counts.way(op, "lines")
+    return _counts.counted(op).on_card(way, _choices._numbers(card))
+
+
+def in_parts(flat, size, card):
+    """As ``_places._faster`` adds them up."""
+    one = flat.around(flat.room(size, "meta"), flat.between)
+    parts = -(-flat.image[0] // size)
+    return seconds(one, card) + (parts - 1) * seconds(one, card, True)
+
+
+@pytest.mark.parametrize(
+    "n, size, told, whole, apart",
+    [(192, 48, 5.003, 2.519, 2.161), (256, 32, 11.030, 5.645, 4.891)],
+)
+def test_a_card_does_not_wait_for_the_launches_of_later_places(
+    n, size, told, whole, apart
+):
+    """An A40, 8 coils, random lines, readout first: ``told`` are the ms the planner has
+    for the product of the whole, then ms an iteration of twenty of conjugate gradients
+    (pull request 217).  Told alone, the places take longer."""
+    a40 = _choices._reached(_choices._known()["MACHINES"]["NVIDIA A40"], "cuda")
+    maps = torch.zeros((), dtype=torch.complex64).expand(8, n, n, n)
+    mask = (torch.rand(1, n, n) < 0.5).float()
+    flat = _layout._flat(mr.Sense(maps, mask=mask).N)
+    solve = True, 1, 20, 4.0, 30 << 30
+    assert extension().places((flat.said(False),), (), (), solve, -1, -1) == (0, size)
+    one = flat.around(flat.room(size, "meta"), flat.between)
+    assert n // size * seconds(one, a40) > told * 1e-3 and apart < whole
+    how = flat.said(False), solve, told * 1e-3, in_parts(flat, size, a40), size
+    assert extension().apart_on_card(*how, 64 * n**3, 1, a40.memory)
+
+
+def test_what_does_not_fit_on_a_card_goes_by_places():
+    """Whatever the products take."""
+    said = (0, 1, 2), (256, 256, 256), 8, 1, 0, 0, False, False, False
+    how = 1e-2, 3e-2, 32, 0, 1, 5e11
+    for budget, few in ((2 << 30, False), (512 << 20, True)):
+        solve = True, 1, 8, 10.0, budget
+        assert extension().apart_on_card(said, solve, *how) == few
+
+
 @pytest.mark.parametrize("kind, shape, whole, few", TIMED)
 def test_a_card_takes_places_apart_where_that_is_faster(kind, shape, whole, few):
     """The rule told by a product's seconds as the planner predicts them, without a
     card: by its own speeds of an A40."""
     a40 = _choices._reached(_choices._known()["MACHINES"]["NVIDIA A40"], "cuda")
-
-    def seconds(op):
-        way = _counts.way(op, "lines")
-        return _counts.counted(op).on_card(way, _choices._numbers(a40))
-
     maps = torch.zeros((), dtype=torch.complex64).expand(8, *shape)
     mask = (torch.arange(shape[0] * shape[1]) % 5 < 2).float()
     N = mr.Sense(maps, mask=mask.view(*shape[:2], 1)).N
@@ -713,12 +753,18 @@ def test_a_card_takes_places_apart_where_that_is_faster(kind, shape, whole, few)
     phased = kind == "phase"
     at, size = extension().places((flat.said(phased),), (), (), solve, -1, -1)
     assert at == 0 and size > 0
-    parts = -(-flat.image[0] // size)
-    apart = parts * seconds(flat.around(flat.room(size, "meta"), flat.between))
+    apart = in_parts(flat, size, a40)
     lines = _lattice.stand_in(N, torch.device("cuda"))
     bytes_ = 8 * math.prod(maps.shape)
     found = extension().apart_on_card(
-        flat.said(phased), solve, seconds(lines), apart, size, bytes_, 1, a40.memory
+        flat.said(phased),
+        solve,
+        seconds(lines, a40),
+        apart,
+        size,
+        bytes_,
+        1,
+        a40.memory,
     )
     assert found == (few < whole)
 
@@ -759,4 +805,4 @@ def test_the_choice_of_a_card_is_made_once_for_an_operator(monkeypatch):
         solve = True, 1, 10, 4.0, 1 << 30
         how = _layout._flat(inner), solve, 4, True, torch.device("cpu")
         _places._faster(N, *how)
-    assert len(made) == 2
+    assert len(made) == 3
