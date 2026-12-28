@@ -14,6 +14,7 @@
 #ifndef MRLANG_COMMON_PASSES_H
 #define MRLANG_COMMON_PASSES_H
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
