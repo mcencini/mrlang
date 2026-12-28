@@ -577,7 +577,8 @@ def covariance(
     seed : int
         The same one gives the same draws, on every device.
     check : bool
-        Run the program twice more, to measure ``Covariance.linearity``.
+        Run the program twice more, to measure ``Covariance.linearity``, and refuse
+        an output that the noise changes though it has no derivative.
     """
     sources = _sources(data)
     if method not in ("auto", "gradients", "probes"):
@@ -617,6 +618,12 @@ def covariance(
             made = J.forth(test)
             along = [outputs.view(made, i) for i in range(len(outputs.names))]
     linear = _linearity(program, sources, outputs, test, along, maps) if check else None
+    for name, off in zip(outputs.names, linear or (), strict=False):
+        if math.isinf(off):
+            raise ValueError(
+                f"output {name} changes with the noise, but its derivative is zero, as "
+                "that of a dictionary's best atom: use replicas"
+            )
     value = tuple(t.detach() for t in J.made)
     off = 1 / math.sqrt(2 * probes) if probes else 0.0
     return Covariance(
