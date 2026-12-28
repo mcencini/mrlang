@@ -1,0 +1,538 @@
+"""Products put together from passes (compose.h, runtime/cuda/lines/any.cu)
+against every factor written out in double precision."""
+
+import itertools
+import math
+import pathlib
+import random
+import sys
+
+import card_on_host
+import mrlang as mr
+import numpy as np
+import pytest
+import torch
+from mrlang import _apply, _composed
+from mrlang._algebra import Identity, _Block, _part, _Scale
+from mrlang._algebra import _plain as _as_plain
+from mrlang._linop import FFT, Multiply, Pad, RealPart, _Adjoint, _Compose
+from mrlang._sampled import Sampled
+from mrlang._shape import Permute, Reshape, Roll
+
+
+def _plain(f):
+    adjoint = False
+    while isinstance(f, _Adjoint):
+        f, adjoint = f.op, not adjoint
+    if isinstance(f, FFT) and f._forward is not None:
+        f, adjoint = f._forward, not adjoint
+    return f, adjoint
+
+
+def applied(f, x):
+    """One factor, or its adjoint, as its definition says it."""
+    f, adjoint = _plain(f)
+    if isinstance(f, _Block):
+        f = f._reversed() if adjoint else f
+        out = torch.zeros(f.oshape, dtype=torch.complex128)
+        for (a, term), i, o in zip(f.terms, f._iparts, f._oparts, strict=True):
+            y = _part(x, f.iaxis, f.inew, i)
+            for one in reversed(term._factors()):
+                y = applied(one, y)
+            _part(out, f.oaxis, f.onew, o).add_(y, alpha=a)
+        return out
+    if isinstance(f, Multiply):
+        w = f.weights.double() if f.pairs else f.weights
+        w = torch.view_as_complex(w) if f.pairs else w.to(torch.complex128)
+        if not adjoint:
+            return w * x
+        lead = tuple(range(len(f.oshape) - len(f.ishape)))
+        y = w.conj() * x
+        return y.sum(lead) if lead else y
+    if isinstance(f, mr.Mix):
+        w = f.weights.to(torch.complex128)
+        if f.packed:
+            n = f.ishape[f.axis]
+            full = [[None] * n for _ in range(n)]
+            for j in range(n):
+                for i in range(j + 1):
+                    full[i][j] = w[i + j * (j + 1) // 2]
+                    full[j][i] = full[i][j].conj() if i != j else full[i][j]
+            w = torch.stack([torch.stack(row) for row in full])
+        w = w.transpose(0, 1).conj() if adjoint else w
+        behind = x.dim() - f.axis - 1
+        w = w.reshape(*w.shape[:2], *[1] * (behind + 2 - w.dim()), *w.shape[2:])
+        x = x.movedim(f.axis, 0)
+        w = w.reshape(*w.shape[:2], *[1] * f.axis, *w.shape[2:])
+        return (w * x.unsqueeze(0)).sum(1).movedim(0, f.axis)
+    if isinstance(f, FFT):
+        if f.centered:
+            x = torch.fft.ifftshift(x, f.axes)
+        # NumPy's: PyTorch's of small images in double now and then ends the process.
+        go = np.fft.ifftn if adjoint else np.fft.fftn
+        y = torch.from_numpy(go(x.resolve_conj().numpy(), axes=f.axes, norm="ortho"))
+        return torch.fft.fftshift(y, f.axes) if f.centered else y
+    if isinstance(f, Pad):
+        at = [
+            0 if f.corner else big // 2 - small // 2
+            for small, big in zip(f.ishape, f.oshape, strict=True)
+        ]
+        where = tuple(slice(a, a + n) for a, n in zip(at, f.ishape, strict=True))
+        if adjoint:
+            return x[where]
+        y = torch.zeros(f.oshape, dtype=x.dtype)
+        y[where] = x
+        return y
+    if isinstance(f, RealPart):
+        y = x.clone()
+        s = 1 if f.scale is None else f.scale.to(torch.complex128)
+        if adjoint and f.scale is not None:
+            y[: f.count] *= s.conj()
+        y[: f.count] = y[: f.count].real.to(torch.complex128)
+        if not adjoint and f.scale is not None:
+            y[: f.count] *= s
+        return y
+    if isinstance(f, Reshape | Identity):
+        return x.reshape(f.ishape if adjoint else f.oshape)
+    if isinstance(f, Permute):
+        order = f.order
+        if adjoint:
+            order = sorted(range(len(order)), key=order.__getitem__)
+        return x.permute(order)
+    if isinstance(f, Roll):
+        return x.roll(-f.shift if adjoint else f.shift, f.axis)
+    if isinstance(f, Sampled):
+        return _sampled(f, x, adjoint != f.adjoint)
+    if isinstance(f, _Scale):
+        value = complex(f.value)
+        return x * (value.conjugate() if adjoint else value)
+    raise AssertionError(type(f))
+
+
+def _sampled(f, x, adjoint):
+    """A table of places, an entry after the other."""
+    place = f._table[0].tolist()
+    basis = torch.ones(1, f._entries[0]) if f.basis is None else f.basis
+    basis = basis.to(torch.complex128)
+    w = torch.ones(f._entries) if f.weights is None else f.weights
+    w = w.to(torch.complex128).flatten()
+    images, behind = math.prod(f.batch), math.prod(f.rest)
+    grid = images, len(basis), math.prod(f.spatial[: f.d]), behind
+    samples = images, len(place), behind
+    a, b = (samples, grid) if adjoint else (grid, samples)
+    x, y = x.reshape(a), torch.zeros(b, dtype=torch.complex128)
+    for e, at in enumerate(place):
+        if at < 0:
+            continue
+        rows = w[e] * basis[:, e * f._entries[0] // len(place)]
+        if adjoint:
+            y[:, :, at] += rows.conj()[None, :, None] * x[:, e, None]
+        else:
+            y[:, e] = (rows[None, :, None] * x[:, :, at]).sum(1)
+    shape = (*f.batch, *([] if f.basis is None else [len(basis)]), *f.spatial)
+    return y.reshape(shape if adjoint else (*f.batch, *f._entries, *f.rest))
+
+
+def _others(f, g):
+    """A factor like ``f`` with weights of its own."""
+    f, adjoint = _plain(f)
+    if isinstance(f, Multiply) and not f.pairs:
+        w = torch.randn(f.weights.shape, dtype=f.weights.dtype, generator=g)
+        new = Multiply(w, f.ishape)
+    elif isinstance(f, mr.Mix) and not f.packed:
+        w = torch.randn(f.weights.shape, dtype=f.weights.dtype, generator=g)
+        new = mr.Mix(w, f.ishape, axis=f.axis)
+    else:
+        new = f
+    return new.H if adjoint else new
+
+
+def _with_terms(factors: list, r, g) -> list:
+    """Some factors one after the other as terms: a sum of such products, or a stack of
+    them and what takes its parts back to one image."""
+    at = r.randrange(len(factors))
+    some = factors[at : at + r.randint(1, 5)]
+    count = r.randint(2, 3)
+    one, turned = r.random() < 0.5, r.random() < 0.3
+
+    def number():  # none that cancel each other
+        return 1.0 if one else complex(r.uniform(0.5, 2), turned * r.random())
+
+    def beside(factors, *axes):
+        terms = []
+        for _ in range(count):
+            own = [_others(f, g) for f in factors]
+            terms.append((_as_plain(number()), _Compose(own[::-1], simple=True)))
+        return _Block(terms, *axes)
+
+    new = [beside(some, None, None)]
+    if r.random() < 0.6:
+        axis, own = 0, r.random() < 0.5
+        if min(len(_plain(some[-1])[0].ishape), len(some[-1].oshape)) > 3:
+            axis = r.randint(0, len(some[-1].oshape) - 4)
+        elif len(some[-1].oshape) <= 3:
+            own = True  # there may be no axis but those of the image
+        back = [f.H for f in reversed(some)]
+        new = [
+            beside(some, None, axis, False, own),
+            beside(back, axis, None, own, False),
+            *some,
+        ]
+    return [*factors[:at], *new, *factors[at + len(some) :]]
+
+
+def _picked(lead, grid, lengths, weights, r, g):
+    """Samples at random places, or the adjoint, and the images and grid left."""
+    back, basis = r.random() < 0.4, None
+    if r.random() < 0.4 and (len(grid) > 1 if back else lead):
+        rank = r.randint(1, 3) if back else lead[-1]
+        batch = lead if back else lead[:-1]
+    else:
+        rank, batch = 0, lead
+    count = 2 if rank else 1  # the axes of the table
+    if back:
+        entries, rest = grid[:count], grid[count:]
+        spatial = [r.choice(lengths) for _ in range(r.randint(1, 3 - len(rest)))]
+    else:
+        some = r.randint(1, len(grid))
+        spatial, rest = grid[:some], grid[some:]
+        if count + len(rest) > 3:
+            count = some = 2
+            spatial, rest = grid[:2], grid[2:]
+        entries = [r.choice(lengths) for _ in range(count)]
+    place = torch.stack(
+        [torch.randint(0, n, entries, generator=g) for n in spatial], -1
+    )
+    if r.random() < 0.3:
+        place[torch.rand(entries, generator=g) < 0.3] = -1
+    if rank:
+        basis = weights(rank, entries[0]).expand(rank, entries[0]).contiguous()
+    w = weights(*entries).expand(entries).contiguous() if r.random() < 0.5 else None
+    middle = [rank] if rank else []
+    shape = (*batch, *middle, *spatial, *rest)
+    f = Sampled(place, shape, len(spatial) + len(rest), w, basis)
+    if back:
+        return f.H, [*batch, *middle], [*spatial, *rest]
+    return f, list(batch), [*entries, *rest]
+
+
+def drawn(seed: int, longest: int):
+    """A product of random factors, in the order of application."""
+    r, g = random.Random(seed), torch.Generator().manual_seed(seed)
+    d = r.choice([1, 2, 2, 3, 3])
+    lengths = [v for v in (2, 4, 6, 8, 10, 12, 16, 20, 24) if v <= longest]
+    grid = [r.choice(lengths) for _ in range(d)]
+    lead = [r.choice([1, 2, 3, 4]) for _ in range(r.choice([0, 1, 1, 2]))]
+    out = []
+
+    def weights(*shape):
+        shape = [n if r.random() < 0.7 else 1 for n in shape]
+        if r.random() < 0.3:
+            return torch.randn(*shape, generator=g)
+        return torch.randn(*shape, dtype=torch.complex64, generator=g)
+
+    def storage():
+        return torch.bfloat16 if r.random() < 0.2 else None
+
+    while len(out) < r.randint(2, 12) or not any(
+        type(_plain(f)[0]) is FFT for f in out
+    ):
+        shape = (*lead, *grid)
+        kind = r.choice(
+            "weigh weigh spread sum mix mix fft fft fft pad crop real view order "
+            "scale roll merged gather gather".split()
+        )
+        images = math.prod(lead)
+        if kind == "weigh":
+            f = mr.Diagonal(
+                weights(*shape[r.randrange(len(shape)) :]), shape, storage()
+            )
+        elif kind == "spread" and images <= 6:
+            n = r.choice([2, 3, 4])
+            w = torch.randn(
+                n, *weights(*shape).shape, dtype=torch.complex64, generator=g
+            )
+            f, lead = Multiply(w, shape, storage()), [n, *lead]
+        elif kind == "sum" and lead and lead[0] > 1:
+            w = torch.randn(
+                lead[0], *weights(*shape[1:]).shape, dtype=torch.complex64, generator=g
+            )
+            f, lead = Multiply(w, shape[1:], storage()).H, lead[1:]
+        elif kind == "mix" and lead:
+            axis = r.randrange(len(lead))
+            n, behind = lead[axis], shape[axis + 1 :]
+            behind = behind[r.randint(0, len(behind)) :]
+            if r.random() < 0.2:
+                w = torch.randn(
+                    n * (n + 1) // 2, *behind, dtype=torch.complex64, generator=g
+                )
+                for j in range(n):
+                    w[j + j * (j + 1) // 2] = w[j + j * (j + 1) // 2].real.clone()
+                f = mr.Mix(w, shape, axis, packed=True)
+            else:
+                m = (
+                    r.choice([1, 2, 3, 5, 20, 70])
+                    if images // n < 4
+                    else r.choice([1, 2])
+                )
+                turned = r.random() < 0.5
+                size, given = (
+                    ((n, m), (*shape[:axis], m, *shape[axis + 1 :]))
+                    if turned
+                    else ((m, n), shape)
+                )
+                w = torch.randn(*size, *behind, generator=g)
+                if r.random() < 0.7:
+                    w = torch.complex(w, torch.randn_like(w))
+                f = mr.Mix(w, given, axis)
+                f = f.H if turned else f
+                lead = [*lead[:axis], m, *lead[axis + 1 :]]
+        elif kind == "fft":
+            axes = sorted(r.sample(range(d), r.randint(1, d)))
+            axes = [a + len(lead) for a in axes]
+            f = FFT(shape, axes, inverse=r.random() < 0.5, centred=r.random() < 0.6)
+        elif kind == "pad":
+            to = [n + r.choice([0, 0, 2, 4]) for n in grid]
+            f = Pad(shape, (*lead, *to), corner=r.random() < 0.4)
+            grid = to
+        elif kind == "crop":
+            to = [max(2, n - r.choice([0, 0, 2, 4])) for n in grid]
+            f = Pad((*lead, *to), shape, corner=r.random() < 0.4).H
+            grid = to
+        elif kind == "real":
+            some = r.random() < 0.3 and len(lead) > 0
+            f = RealPart(shape, r.randint(0, shape[0]) if some else shape[0])
+        elif kind == "view" and len(lead) > 1:
+            lead = [math.prod(lead)]
+            f = Reshape((*lead, *grid), shape)
+        elif kind == "order" and len(lead) > 1:
+            order = list(range(len(lead)))
+            r.shuffle(order)
+            f = Permute(shape, [*order, *range(len(lead), len(shape))])
+            lead = [lead[o] for o in order]
+        elif kind == "roll":
+            f = Roll(shape, r.randint(-3, 3), r.randrange(len(shape)))
+        elif kind == "merged" and len(shape) > 2:  # weights over two axes in one
+            at = r.randrange(1, len(shape) - 1)
+            flat = (*shape[:at], shape[at] * shape[at + 1], *shape[at + 2 :])
+            if not lead or r.random() < 0.5:
+                f = mr.Diagonal(weights(*flat[r.randrange(len(flat)) :]), flat)
+            else:
+                to = r.randint(1, 3)
+                kept = flat[r.randrange(1, len(flat)) :]
+                w = torch.randn(to, flat[0], *kept, dtype=torch.complex64, generator=g)
+                f = mr.Mix(w, flat, axis=0)
+            out += [Reshape(flat, shape), f]
+            lead = [f.oshape[0], *lead[1:]] if lead else lead
+            shape = f.oshape
+            f = Reshape((*lead, *grid), shape)
+        elif kind == "gather":
+            f, lead, grid = _picked(lead, grid, lengths, weights, r, g)
+            d = len(grid)
+        elif kind == "scale":
+            f = _Scale(r.choice([2.0, 1.5 - 0.5j]), shape)
+        else:
+            continue
+        if f.ishape != shape:
+            raise AssertionError((kind, f.ishape, shape))
+        out.append(f)
+    if r.random() < 0.4:
+        out = _with_terms(out, r, g)
+    if r.random() < 0.4:  # a normal operator
+        out += [f.H for f in reversed(out)]
+    return out
+
+
+@pytest.fixture(scope="module", params=["processor", "card"])
+def library(request, tmp_path_factory):
+    """The passes, how many products to try and the longest axis: a card's threads run
+    one by one here."""
+    out = tmp_path_factory.mktemp("composed")
+    if request.param == "card":
+        unit = card_on_host.RUNTIME / "cuda" / "lines" / "any.cu"
+        return card_on_host.lines(out, unit), 40, 10
+    return card_on_host.for_processor(out, "any"), 400, 24
+
+
+def _checked(seed, lib, monkeypatch, longest=24, factors=None):
+    factors = factors or drawn(seed, longest)
+    monkeypatch.setattr(_composed, "_library", lambda device: _composed._entries(lib))
+    op = _Compose(list(reversed(factors)), simple=True)
+    made = _composed.composed(op, torch.device("cpu"))
+    if isinstance(made, str):
+        return made
+    g = torch.Generator().manual_seed(seed)
+    x = torch.randn(op.ishape, dtype=torch.complex64, generator=g)
+    want, single = x.to(torch.complex128), x
+    for f in reversed(op._factors()):
+        want = applied(f, want)
+        single = applied(f, single).to(torch.complex64)
+    got = made._apply_native(x)
+    # What cancels in exact numbers leaves the rounding of what went in.
+    rounding = float((single - want).abs().max())
+    least = max(1e6 * rounding, 0.1 * float(x.abs().max()))
+    most = max(float(want.abs().max()), least)
+    assert (got - want).abs().max() / most < 2e-5, (seed, op)
+    before = torch.randn(op.oshape, dtype=torch.complex64, generator=g) * most
+    got = made._apply_native(x, before.clone(), add=True)
+    assert (got - before - want).abs().max() / most < 3e-5, (seed, op)
+    return None
+
+
+#: Why a product may have no passes.
+REFUSED = (
+    "a matrix across too many images",
+    "images that do not lie at equal distances",
+    "sums and copies of images in turns",
+    "a length that the transform does not take",
+    "an empty array",
+    "the spatial axes are taken apart",
+    "a part of an image that goes round",
+    "a part of the samples",
+    "terms that are not alike",
+    "a matrix along a spatial axis",
+    "a part of an image that becomes real",
+    "Sampled is no factor of passes",  # of more than eight axes
+    "Sampled.H is no factor of passes",
+)
+
+
+@pytest.mark.parametrize("some", range(4))
+def test_random_products_are_their_factors_written_out(some, library, monkeypatch):
+    lib, most, longest = library
+    seeds = range(some, most, 4)
+    refused = [_checked(seed, lib, monkeypatch, longest) for seed in seeds]
+    refused = [why for why in refused if why is not None]
+    assert set(refused) <= set(REFUSED), refused
+    assert len(refused) < 0.3 * most / 4 + 3, refused
+
+
+def test_a_pass_more_over_all_coils_is_a_cut_too(monkeypatch):
+    """The transforms of all coils hold no more than the data here, and still they are
+    written and read once more between two kernels.  Weights alone are no such pass."""
+    n, g = (6, 5, 4), torch.Generator().manual_seed(1)
+    cplx = lambda *s: torch.randn(s, dtype=torch.complex64, generator=g)  # noqa: E731
+    frames, coils = mr.Mix(cplx(2, 2), (4, 2, *n), axis=1), (4, 2, *n)
+    A = frames @ FFT(coils, (2, 3, 4)) @ mr.Coils(cplx(4, 1, *n), (2, *n))
+    weighted = mr.Diagonal(cplx(*n), coils) @ FFT(coils, (2, 3, 4))
+    kernels = [(0, 2), (2, 3)]
+    monkeypatch.setattr(_apply, "_runs", lambda *_: tuple(kernels))
+    monkeypatch.setattr(_apply, "_there", lambda *_: False)
+    assert _composed._apart(A, torch.device("cpu"))
+    small = weighted @ mr.Coils(cplx(4, 1, *n), (2, *n))
+    assert not _composed._apart(small, torch.device("cpu"))  # weights alone
+
+
+@pytest.mark.parametrize("rank, frames", [(5, 70), (20, 33), (64, 100), (70, 90)])
+@pytest.mark.parametrize(
+    "what", ["there", "back", "normal", "packed", "summed", "both"]
+)
+def test_matrices_across_many_images(what, rank, frames, library, monkeypatch):
+    """More coefficients than a thread of a card holds in its registers, and as many
+    frames as a basis has."""
+    n, g = (3, 2, 6), torch.Generator().manual_seed(rank)
+    cplx = lambda *s: torch.randn(s, dtype=torch.complex64, generator=g)  # noqa: E731
+    coils, onto = (2, rank, *n), (2, frames, *n)
+    F = [mr.Coils(cplx(2, 1, *n), (rank, *n)), FFT(coils, (3, 4))]
+    if what == "packed":
+        w = cplx(rank * (rank + 1) // 2, *n)
+        for i in range(rank):
+            w[i + i * (i + 1) // 2].imag = 0
+        factors = [*F, mr.Mix(w, coils, 1, packed=True), *(f.H for f in reversed(F))]
+    else:
+        if what in (
+            "summed",
+            "both",
+        ):  # one image that all coefficients have, each its own way
+            F = [mr.Multiply(cplx(2, rank, *n), n)]
+        factors = [*F, mr.Mix(cplx(frames, rank), coils, 1)]
+        factors.append(mr.Diagonal(cplx(frames, *n[:2], 1), onto))
+        if what in ("back", "summed"):
+            factors = [f.H for f in reversed(factors)]
+        elif what in ("normal", "both"):
+            factors += [f.H for f in reversed(factors)]
+    many = rank > 64 and what == "packed"  # it holds them
+    refused = "a matrix across too many images" if many else None
+    assert _checked(rank, library[0], monkeypatch, factors=factors) == refused
+
+
+@pytest.mark.parametrize("way", ["A", "A.H", "A.H A", "A.H A, 3 images"])
+def test_coils_go_through_a_launch_together(way, library, monkeypatch):
+    """A card is given each pass of all coils at once, also where they add up."""
+    n, g = (8, 10, 8), torch.Generator().manual_seed(3)
+    cplx = lambda *s: torch.randn(s, dtype=torch.complex64, generator=g)  # noqa: E731
+    images, coils = (3, *n) if "3" in way else (1, *n), 5
+    lead = (coils, *images)
+    A = [
+        mr.Diagonal(cplx(*n), images),
+        mr.Coils(cplx(coils, 1, *n), images),
+        FFT(lead, (2, 3, 4)),
+        mr.Diagonal(cplx(*n), lead),
+    ]
+    back = [f.H for f in reversed(A)]
+    factors = {"A": A, "A.H": back}.get(way, A + back)
+    assert _checked(3, library[0], monkeypatch, factors=factors) is None
+    op = _Compose(list(reversed(factors)), simple=True)
+    made = _composed.composed(op, torch.device("cpu"))
+    card = library[1] == 40
+    assert made.parts == coils * images[0]
+    assert made.passes >= made.parts * (3 if way in ("A", "A.H") else 5)
+    # Images lie behind each other coil by coil: the coils of an image do not follow
+    # one another in the plan, and a launch has the images of a coil.
+    groups = (1 if images[0] == 1 else coils) if card else made.parts
+    assert made.launches == made.passes // made.parts * groups
+    assert made.moved > 8 * 2 * made.passes * 640 // 2
+
+
+@pytest.mark.parametrize("way", ["A", "A.H"])
+@pytest.mark.parametrize("spatial", [(5,), (3, 4), (2, 3, 5)])
+def test_a_matrix_by_itself_is_a_pass(way, spatial, library, monkeypatch):
+    """Whatever lies before and behind its axis: the axes behind are the image."""
+    g = torch.Generator().manual_seed(len(spatial))
+    w = torch.randn(7, 6, dtype=torch.complex64, generator=g)
+    M = mr.Mix(w, (3, 6, *spatial), axis=1)
+    factors = [M if way == "A" else M.H]
+    assert _checked(1, library[0], monkeypatch, factors=factors) is None
+
+
+def test_a_matrix_without_a_kernel_is_a_pass(library, monkeypatch):
+    """What a card would refuse for want of a kernel."""
+    monkeypatch.setattr(_composed, "_library", lambda _: _composed._entries(library[0]))
+    monkeypatch.setattr(_apply, "_runs", lambda *_: ())
+    monkeypatch.setattr(_apply, "_step", lambda *_: None)
+    w = torch.randn(5, 6, dtype=torch.complex64)
+    M = mr.Mix(w, (3, 6, 4, 9), axis=1)
+    x = torch.randn(3, 6, 4, 9, dtype=torch.complex64)
+    want = torch.einsum("jk,nkyx->njyx", w, x)
+    assert (M(x) - want).abs().max() < 1e-5
+    assert [type(s.op).__name__ for s in _apply._plan(M, x.device).steps] == [
+        "Composed"
+    ]
+
+
+def test_the_maps_of_all_coils_are_not_made_where_few_were_asked_for(library):
+    g = torch.Generator().manual_seed(2)
+    k = torch.randn(6, 3, 3, dtype=torch.complex64, generator=g)
+    K = mr.CoilKernels(k, (8, 12))
+    with mr.memory(slab=2):
+        assert _composed._records(K, torch.device("cpu"), []) is None
+    assert K._bank.made is None
+    assert _composed._records(K, torch.device("cpu"), []) is not None
+
+
+def test_a_header_of_line_kernels_can_be_in_several_units():
+    """A unit is compiled in parts, each of which has the headers: a kernel that is no
+    template would be there several times when they are linked."""
+    files = pathlib.Path(__file__).parents[2].glob("runtime/cuda/lines/*.*h")
+    kernels = [
+        (path.name, line)
+        for path in files
+        for before, line in itertools.pairwise(path.read_text().splitlines())
+        if "__global__" in line.split("//")[0].split("(")[0] and "#" not in line
+        if not before.startswith("template") and "template" not in line
+    ]
+    assert not kernels
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__]))

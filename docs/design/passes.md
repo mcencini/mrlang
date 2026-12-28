@@ -85,6 +85,47 @@ one unit for each name, and leaves each product with its host code, its planes, 
 series. Two kernels with the same pass share its machine code and its text in the library.
 A unit still compiles alone and whole, which the tests on a host and the callbacks use.
 
+## A product put together when it is planned
+
+`runtime/common/compose.h` plans the passes of a product that has no kernel. It is told what
+each factor is (weights, a matrix over images, a transform, a zero-fill, the real part, an
+order of the images) and nothing about encodings.
+
+- **Images are a graph.** An image is a coil of a coefficient of a segment, whatever the axes
+  are called. Each pass reads and writes some of them. Parts of the graph that meet only in
+  the input and the output are done one after the other in the same memory, so coils, slices
+  and frames take their turns without a rule for each. A processor gives a part to each thread
+  where the images are small.
+- **A zero-fill is no pass.** Every array is kept where it is not zero and is needed later.
+- **Weights go to the ends of a pass**, at most four to each end. More of them take a copy of
+  their own.
+- **A transform, a matrix and the adjoint transform** along the innermost axis are one pass.
+- **Scales** are put on where the output is written.
+- **Terms and blocks** of a sum, a stack or a row are products beside each other. Where all
+  have the same factors but for their weights, they are more images of one product, so the
+  segments of a field map or a stack of encodings need no pass of their own.
+- **Reshape moves nothing.** The grid is that of the first transform, and weights or a matrix
+  given for two of its axes in one are read with the strides of the axes apart.
+- **A roll** is a copy of up to eight boxes, one for each side of the seam along each axis.
+- **Samples picked one by one** are a pass of their own, along one to three axes, with the
+  weights before and behind it at its ends. On the way back every place of the grid adds up its
+  own samples, so no two threads write to one. A transform along an axis that is not
+  sampled goes to the side of the samples, where fewer lines are left. The frames of a basis take an axis of the grid
+  where one is left, and the coefficients become images that add up into the samples.
+
+`runtime/cuda/lines/any.cu` runs the passes. It is compiled once for all products, so the kind
+of each weight is chosen at run time. That is slower than a kernel compiled for its product,
+which is why `_composed.py` asks for it only where the images of all coils would be held
+between two kernels otherwise. Small operators are timed once
+both ways and the faster one is remembered; the others go by the memory. `MRLANG_COMPOSED=0`
+turns it off.
+
+It does not know samples off the grid (step d), maps kept as k-space kernels, or folds. It refuses terms with different factors, and a roll of an image, or
+samples of a grid, of which only a part is there.
+
+`src/tests/test_composed.py` draws products of up to 24 factors and compares them with every
+factor written out in double precision, for the processor's code and for the card's.
+
 ## What could go wrong
 
 - **Launches.** One more function call on the host for a pass, some nanoseconds.
