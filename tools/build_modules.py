@@ -1,7 +1,8 @@
 """Build the hand-written modules: the locally-low-rank prior
 (runtime/low_rank.h) and thresholds of transformed blocks
-(runtime/block_transform.h), wavelets of any size (runtime/wavelet.h), the solvers
-(runtime/solvers.h), steps of denoising networks and learned potentials
+(runtime/block_transform.h), wavelets of any size (runtime/wavelet.h), filters of
+real images in k-space (runtime/real_filter.h), the solvers (runtime/solvers.h),
+steps of denoising networks and learned potentials
 (runtime/group_norm.h, runtime/cuda/attention.cuh, potential.cuh), simulations
 backwards (runtime/epg_adjoint.h), exchanging pools (runtime/pools.h), sampled
 pulses (runtime/pulse.h), samples moved to the grid (runtime/igrog.h), images as
@@ -51,6 +52,7 @@ MODULES = (
     "solvers",
     "solvers64",
     "wavelet",
+    "real_filter",
     "epg_adjoint",
     "pools",
     "pulse",

@@ -134,3 +134,78 @@ def test_what_lies_between_the_transforms_of_an_infimal_convolution(
             got = mr.cg(op, b, iters=3, tol=0.0, lam=1.0)
         want = mr.cg(op._apply_native, b, iters=3, tol=0.0, lam=1.0)
         assert rel(got, want) < 2e-6, op
+
+
+@pytest.fixture(scope="module")
+def wavelet(tmp_path_factory):
+    return card_on_host.library("wavelet", tmp_path_factory.mktemp("wavelet"))
+
+
+@pytest.mark.parametrize("ahead", [False, True])
+@pytest.mark.parametrize(
+    "shape, axes, family, edges, joint, levels, randshift",
+    [
+        ((32, 34), (0, 1), "dau2", "mirror", (), None, True),
+        ((2, 32, 32), (1, 2), "haar", "periodic", (0,), None, True),
+        ((32, 36), (0, 1), "db4", "mirror", (), 2, False),
+        ((32, 32), (0, 1), "cdf44", "periodic", (), 2, False),
+        ((20, 32), (0, 1), "cdf44", "mirror", (), 2, True),
+        ((16, 16, 16), (0, 1, 2), "db2", "mirror", (), 2, True),
+        ((18, 72), (0, 1), "dau2", "mirror", (), None, False),
+    ],
+)
+def test_a_wavelet_slope_keeps_its_point(
+    card,
+    wavelet,
+    monkeypatch,
+    ahead,
+    shape,
+    axes,
+    family,
+    edges,
+    joint,
+    levels,
+    randshift,
+):
+    """Repeatedly apply the same linearized step, with its point kept."""
+    g = torch.Generator().manual_seed(740178)
+    b, point = (
+        torch.randn(shape, dtype=torch.complex64, generator=g) for _ in range(2)
+    )
+    kept = point.clone()
+    N = mr.Identity(shape)
+
+    def solve():
+        prior = P.Wavelet(
+            axes,
+            0.6,
+            joint,
+            family=family,
+            edges=edges,
+            levels=levels,
+            seed=3,
+            randshift=randshift,
+        )
+        return mr.fista(N, b, P.Slope(prior, point, ahead), step=0.4, iters=3)
+
+    want = solve()
+    assert torch.equal(point, kept)
+    native = _native.ProxStep._wavelet
+    calls = []
+
+    def step(self, *args):
+        native(self, *args)
+        if self.native:
+            self.c.function = card_on_host.ctypes.cast(
+                wavelet.mrlang_cuda_wavelet, card_on_host.ctypes.c_void_p
+            )
+            self.c.levels = card_on_host.ctypes.cast(
+                wavelet.mrlang_cuda_wavelet_levels, card_on_host.ctypes.c_void_p
+            )
+            calls.append(1)
+
+    monkeypatch.setattr(_native.ProxStep, "_wavelet", step)
+    got = card(solve)
+    assert calls
+    assert torch.equal(point, kept), (rel(point, kept), rel(got, want))
+    assert rel(got, want) < 2e-6

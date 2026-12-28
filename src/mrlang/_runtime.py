@@ -639,6 +639,18 @@ def trains_library() -> ctypes.CDLL | None:
     return _module("trains", "cpu", [ctypes.c_void_p, ctypes.c_int32])
 
 
+def real_filter_library(kind: str) -> ctypes.CDLL | None:
+    """Filters of real images in k-space (runtime/real_filter.h).  Last comes the
+    runtime's transform, or a card's tables."""
+    lib = _module("real_filter", kind, [ctypes.c_void_p] * 4)
+    if lib is not None:
+        why = getattr(lib, f"mrlang_{kind}_real_filter_error")
+        why.argtypes, why.restype = [], ctypes.c_char_p
+        if kind == "cuda":
+            lib.mrlang_cuda_real_filter_takes.argtypes = [ctypes.c_void_p]
+    return lib
+
+
 def rules_library() -> ctypes.CDLL | None:
     """The rules that decide (runtime/common/rules.h), on the host."""
     return _module("rules", "cpu", [ctypes.c_void_p, ctypes.c_void_p])
