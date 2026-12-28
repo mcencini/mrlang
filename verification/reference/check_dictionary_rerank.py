@@ -65,9 +65,7 @@ def valid_interval(interval):
     # Only certified exact finite values are accepted by this oracle.
     # An external caller is responsible for certificate provenance.
     return (
-        isinstance(lo, (int, Fraction))
-        and isinstance(hi, (int, Fraction))
-        and lo <= hi
+        isinstance(lo, int | Fraction) and isinstance(hi, int | Fraction) and lo <= hi
     )
 
 
@@ -245,8 +243,7 @@ class TestIntervals(unittest.TestCase):
         for k in (1, 2, 4, 8, 16, 64):
             atoms = [decoy] * k + [winner]
             approx = [
-                quantized_interval(a, signal, step, complex_atom=False)
-                for a in atoms
+                quantized_interval(a, signal, step, complex_atom=False) for a in atoms
             ]
             fixed = sorted(range(k + 1), key=lambda i: (-approx[i][0], i))[:k]
             exact = [score(a, signal) for a in atoms]
@@ -297,7 +294,7 @@ class TestIntervals(unittest.TestCase):
                     )
                     self.assertIsInstance(value, Fraction)
                     self.assertTrue(
-                        all(isinstance(part, (int, Fraction)) for part in interval)
+                        all(isinstance(part, int | Fraction) for part in interval)
                     )
                     self.assertLessEqual(interval[0], value)
                     self.assertLessEqual(value, interval[1])
@@ -365,9 +362,7 @@ class TestIntervals(unittest.TestCase):
         # assumptions, not the ranking rule alone, carry the guarantee.
         a = ((Fraction(3, 5), 0), (Fraction(4, 5), 0))
         s = ((Fraction(1), 0), (Fraction(1), 0))
-        approx, certified = quantized_interval(
-            a, s, Fraction(1, 2), complex_atom=False
-        )
+        approx, certified = quantized_interval(a, s, Fraction(1, 2), complex_atom=False)
         exact_value = score(a, s)
         self.assertLessEqual(certified[0], exact_value)
         self.assertLessEqual(exact_value, certified[1])
