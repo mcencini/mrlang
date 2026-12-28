@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <stdexcept>
 #include <vector>
 
 namespace mrlang::budget {
@@ -28,10 +29,17 @@ constexpr int64_t STEP = 16;
 /// Toeplitz function, a solver's arrays, the operator, a denoiser) would each leave less
 /// of the card.  Where the arrays there leave little, half of that is still planned with.
 inline int64_t allowed(int64_t free, int64_t own, double headroom, int64_t asked) {
+  if (free < 0 || own < 0)
+    throw std::invalid_argument("negative byte count in the memory budget");
+  if (!(headroom >= 0 && headroom <= 1))
+    throw std::invalid_argument("headroom must be a finite share from 0 to 1");
   const double left = double(free), all = left + double(own);
   const double most =
       std::min(std::max(left - headroom * all, left / 2), left * (1.0 - headroom));
-  return asked < 0 ? int64_t(most) : std::min(int64_t(most), asked);
+  // The estimate cannot exceed free. Near INT64_MAX, double(free) may round
+  // up to 2^63, which cannot be converted back to an int64_t.
+  const int64_t room = most >= left ? free : int64_t(most);
+  return asked < 0 ? room : std::min(room, asked);
 }
 
 /// How many of the arrays that a solver can do without on the card wait on the host: the
