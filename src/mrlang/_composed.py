@@ -295,10 +295,52 @@ def _apart(op: LinearOperator, device: torch.device) -> bool:
     return False
 
 
+def _faster(op: LinearOperator, passes: Composed, device: torch.device) -> bool:
+    """Whether ``passes`` run rather than the kernels of parts of ``op``.  No formula
+    tells the two apart: slices excited together (2 x 128^3, 8 coils, samples picked
+    one by one, 4 threads) took 80 ms for 319, field map segments up to 1.3 times as
+    long as their kernels a coil at a time.  Small operators are timed once, the others
+    go by the memory: the passes never have the images of the coils.  On a card
+    the kernels stay where nothing was timed and the memory is enough for them."""
+    from . import _apply, _choices, _stream
+    from ._linop import _Compose
+
+    ends = [(math.prod(f.ishape), math.prod(f.oshape)) for f in op._factors()]
+    moved = 16 * sum(max(e) for e in ends)
+    if device.type == "cuda":
+        rate = _choices.machine(device).memory
+    else:
+        rate = _choices.processor().moving[-1][1]
+    held = {"passes": 8 * passes.work}
+    held["parts"] = 8 * max(out for _, out in ends)
+    if held["parts"] > _stream.available(device) // 4:
+        return True
+
+    def runs():
+        parts = _Compose(op._factors(), simple=True)
+        parts.__dict__["_no_passes"] = True
+        parts._kept.update({("gridded", device): None, ("short", device): None})
+        x = torch.ones(op.ishape, dtype=torch.complex64, device=device)
+        out = torch.empty(op.oshape, dtype=torch.complex64, device=device)
+        return {
+            "passes": lambda: passes._apply_native(x, out),
+            "parts": lambda: _apply._run(parts, x),
+        }
+
+    case = tuple((f._name(), f.ishape, f.oshape) for f in op._factors())
+    costs = dict.fromkeys(held, moved / rate)
+    if device.type == "cuda":  # there the kernels win as a rule: the passes have to be
+        costs[
+            "passes"
+        ] *= 1.1  # seen to be faster (`taken` lets a leaner way lose 1.05)
+    return _choices.pick("passes", case, costs, runs, device, held=held) == "passes"
+
+
 def chosen(op: LinearOperator, device: torch.device, dtype) -> Composed | None:
     """``op`` as passes where no kernel takes it and those of its parts would have the
     images of all coils between them."""
-    if dtype != torch.complex64 or op.__dict__.get("_in_lines"):
+    kept = op.__dict__
+    if dtype != torch.complex64 or kept.get("_in_lines") or kept.get("_no_passes"):
         return None
     if len(op._factors()) < 2 or os.environ.get("MRLANG_COMPOSED") == "0":
         return None
@@ -306,7 +348,8 @@ def chosen(op: LinearOperator, device: torch.device, dtype) -> Composed | None:
     if key not in op._kept:
         op._kept[key] = None
         if _apart(op, device) and isinstance(found := composed(op, device), Composed):
-            op._kept[key] = found
+            if _faster(op, found, device):
+                op._kept[key] = found
     return op._kept[key]
 
 
