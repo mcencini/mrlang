@@ -552,6 +552,15 @@ frames). For `E = mask @ basis @ F @ C`, `E.N` never forms the frames: mask
 and basis collapse once into a matrix per k-space sample and the normal
 operator is one fused kernel on coefficient images (`tests/bench_subspace.py`).
 
+A field over the echo times, or known courses of every voxel, may stand beside the basis:
+
+    E = mr.Sense(maps, traj=traj, basis=basis)          # (coefficients, echoes)
+    A = mr.FieldCorrected(E, field, TE[:, None, None])  # Hz, seconds
+
+`A` is then the encoding with a slightly larger basis behind a small matrix a voxel,
+which is made from the field as it is applied
+([docs/design/voxel-basis.md](../docs/design/voxel-basis.md)).
+
 Where the coil maps are unknown too, `mr.Joint(jac, images, maps)` is the
 derivative by both, `maps * (jac dx) + images * dmaps`. `mr.irgnm` uses it for
 `mr.DynamicNUFFT(k, ...) @ mr.JointCoils(model, coils)` on the CPU, where the
