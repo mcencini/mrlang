@@ -291,8 +291,85 @@ static bool each(const AnyEach& op, const size_t* n)
 	return true;
 }
 
+static void zero(const AnyZero& op, const size_t* n)
+{
+	over_threads(n[0] * n[1], [&](size_t begin, size_t end) {
+
+		for (size_t r = begin; r < end; r++)
+			memset((void*)(op.out.p + op.out.at((unsigned)(r / n[1]), (unsigned)(r % n[1]), 0)), 0, sizeof(cplx) * n[2]);
+	});
+}
+
+/* `count` samples, or places that have some; what lies behind the table's axes in runs. */
+static bool pick(const AnyPick& op, size_t count)
+{
+	const size_t R = MRLANG_LINES_RUN;
+	const size_t row = op.rest.n2, rows = op.each / row;
+
+	over_threads(count, [&](size_t begin, size_t end) {
+
+		if (1 == op.each) {
+
+			for (size_t g = begin; g < end; g++)
+				op.store(g, 0);
+
+			return;
+		}
+
+		cplx v[R], t[R];
+
+		for (size_t which = begin; which < end; which++)
+			for (size_t at = 0; at < rows; at++)
+				for (size_t from = 0; from < row; from += R) {
+
+					const size_t some = std::min(R, row - from);
+					unsigned a, b, c, i, j, k;
+
+					op.rest.at(at * row + from, a, b, c);
+
+					const auto read = [&](size_t of, const Places& places, cplx* to) {
+
+						places.at(of, i, j, k);
+						memcpy((void*)to, op.in.p + op.in.at(a + i, b + j, c + k), sizeof(cplx) * some);
+						weigh(op.in.w, 0, a + i, b + j, c + k, to, some);
+					};
+
+					if (0 != op.forward) {
+
+						if (op.place[which] >= 0)
+							read((size_t)op.place[which], op.grid, v);
+						else
+							memset((void*)v, 0, sizeof(cplx) * some);
+
+						op.samples.at(which, i, j, k);
+
+					} else {
+
+						read((size_t)op.entries[op.start[which]], op.samples, v);
+
+						for (int e = op.start[which] + 1; e < op.start[which + 1]; e++) {
+
+							read((size_t)op.entries[e], op.samples, t);
+
+							for (size_t l = 0; l < some; l++)
+								v[l] = cadd(v[l], t[l]);
+						}
+
+						op.grid.at((size_t)op.reached[which], i, j, k);
+					}
+
+					weigh(op.out.w, 0, a + i, b + j, c + k, v, some);
+					write(op.out.p + op.out.at(a + i, b + j, c + k), v, op.scale, 0 != op.out.adds, some);
+				}
+	});
+
+	return true;
+}
+
 #else
 
+static void zero(const AnyZero& op, const size_t* n) { pass_each(n[0] * n[1] * n[2], op, stream()); }
+static bool pick(const AnyPick& op, size_t count) { return pass_each(count * op.each, op, stream()); }
 static bool each(const AnyEach& op, const size_t* n) { return pass_each(n[0] * n[1] * n[2], op, stream()); }
 
 #endif
@@ -380,6 +457,33 @@ struct Any {
 
 			return (0 == p.axis) ? pass(m, l, AnyLine<0>{ side[0], side[1], d1, d2, scale }, s, d[1], p.forward)
 					     : pass(m, l, AnyLine<1>{ side[0], side[1], d1, d2, scale }, s, d[0], p.forward);
+		}
+
+		if (compose::Pass::PICK == p.kind) {
+
+			const compose::Table& t = p.table;
+			compose::Triple grid = p.grid, samples = p.samples, rest = p.in;
+
+			for (int d = 0; d < 3; d++) {
+
+				if ((t.begin <= d) && (d < t.end))
+					rest[d] = 1;
+				else
+					grid[d] = samples[d] = 1;
+			}
+
+			const auto places = [](const compose::Triple& n) { return Places{ (unsigned)n[1], (unsigned)n[2] }; };
+			const AnyPick op{ side[0], side[1], t.place, t.reached, t.start, t.entries, places(grid), places(samples), places(rest),
+				(size_t)(rest[0] * rest[1] * rest[2]), p.forward ? 1u : 0u, scale };
+
+			if (!p.forward && (0 == side[1].adds)) {
+
+				const size_t n[3] = { (size_t)p.out[0], (size_t)p.out[1], (size_t)p.out[2] };
+
+				zero(AnyZero{ side[1], (unsigned)n[1], (unsigned)n[2] }, n);
+			}
+
+			return pick(op, (size_t)(p.forward ? samples[0] * samples[1] * samples[2] : t.many));
 		}
 
 		Across op{};
