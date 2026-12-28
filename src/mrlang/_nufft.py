@@ -1739,7 +1739,7 @@ class NUFFT(LinearOperator):
                 terms.append(phased(bits, K))
         out = total([(1.0, term) for term in terms])
         out._sets = True  # see _linop._product
-        out._apart = lead > (self.basis is not None)
+        out._images_apart = lead > (self.basis is not None)
         return out
 
     def _reach(self, whole: tuple[bool, ...]) -> torch.Tensor:

@@ -570,6 +570,11 @@ def budget(device: torch.device) -> int:
     return max(left, 0)
 
 
+def given_budget() -> int | None:
+    """The bytes that the program allows by itself (``mr.memory(budget=)``), or None."""
+    return _SETTINGS.get().budget
+
+
 def spare(device: torch.device) -> int:
     """Bytes that may be taken for speed alone: they leave the whole headroom, of which
     ``budget`` gives up to half where little is left."""

@@ -148,13 +148,12 @@ what the process had before.
 | | Time | Memory |
 | --- | --- | --- |
 | the program once | 0.17 s | 14 MiB |
-| 50 probes | 12.7 s | 153 MiB |
+| 50 probes | 12.7 s | 153 MiB (then; as below since) |
 | 50 replicas | 11.7 s | 48 MiB |
 
 Both give the same standard deviations (median ratio 1.000, 14 % spread, which is what 50
 draws each give). So for a program that is little more than linear solves, probes save no
-time: a tangent solve costs what the solve did. Replicas are as
-good here and need less memory.
+time: a tangent solve costs what the solve did. Replicas are as good here.
 Gradients are what saves: the mean of both maps over a region took 1.8 s, and 50 replicas
 36 s on the same, busy, machine, for a figure that is still 10 % uncertain.
 
@@ -164,8 +163,34 @@ samples: 100 probes in 0.6 s and 100 replicas in 9 s with `mr.gauss_newton`; 1.6
 with a sparse `mr.irgnm`; 8 and 63 s with `mr.admm` inside. Median standard deviations agree to
 0.7 %, and those of single voxels as far as 100 draws go.
 
-`bench/uncertainty.py` runs both on a processor or a card. Not measured yet: a card, tight
-budgets.
+What PyTorch hands out at the peak, beside the data (32 MiB), for both programs at 256 x 256,
+with the check at the end:
+
+| | replicas | probes | mean of a region |
+| --- | --- | --- | --- |
+| CG for each echo, then the fit | 64 MiB | 66 MiB | 85 MiB |
+| straight to the samples (four times that of 128 x 128) | 76 MiB | 78 MiB | |
+
+A draw has the size of the data, so there is one at a time and one array for it: the
+recorded `J^T w`, as large and never read, is not kept (`_Along`), the check draws into the
+same array, and the recorded program is given back before it. With a draw for the check and
+these it was 172 and 150 MiB on an A40, where replicas had the same 64 and 76.
+`test_draws_hold_the_data_once` counts it.
+
+On an A40, 256 x 256, 8 coils, 8 echoes, 20 draws (`bench/uncertainty.py`):
+
+| | the program once | replicas | probes |
+| --- | --- | --- | --- |
+| CG for each echo, then the fit | 0.04 s | 0.73 s | 0.43 s |
+| straight to the samples | 0.69 s | 13.84 s | 3.18 s |
+
+The median ratio of the standard deviations was 0.98 to 1.00. Not measured yet: tight budgets.
+
+`covariance` does not go over to replicas by itself. Probes were at worst level with them in
+time and in memory, and what the two find is not the same number where a program is not
+linear: a choice by the clock would make a result depend on the machine's load. It takes
+gradients where there are fewer outputs than probes, and names replicas where a derivative is
+missing.
 
 ## Coils found in the same data
 
@@ -219,6 +244,6 @@ beside the object, while the ratio inside was right.
 
 ## Next
 
-- Choosing between probes and replicas by cost, several draws at once, a budget (M5).
+- Tight memory budgets on a card, several draws at once where memory allows (M5).
 - The derivative of a converged Gauss-Newton fit with the curvature it leaves out, and other
   calibrations inside the program (M4): field maps, shared by several scans.

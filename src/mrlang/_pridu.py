@@ -22,7 +22,7 @@ from ._algebra import Identity
 from ._blocks import ProximalBlock, _plans
 from ._field import Strained
 from ._linop import Gradient, LinearOperator
-from ._solvers import _nothing_to_solve, max_eig
+from ._solvers import _nothing_to_solve, kept, max_eig
 
 __all__ = ["PRIDUBlock", "pridu"]
 
@@ -71,7 +71,19 @@ class PRIDUBlock(ProximalBlock):
     def largest(self, normal, b: torch.Tensor) -> float:
         """What divides both steps: the largest singular value of ``A`` and the
         transforms of the priors that have a dual."""
-        return math.sqrt(_largest(normal, self._transforms(b), b))
+        G, beside = self._transforms(b), self._measures(b)
+
+        def make():
+            return math.sqrt(_largest(normal, G, b))
+
+        key = "dual", beside, tuple(b.shape), b.dtype, b.device
+        return make() if beside is None else kept(normal, key, make)
+
+    def _measures(self, b) -> tuple | None:
+        G = self._transforms(b)
+        if not all(g is None or _differs(g) for g in G):
+            return None
+        return tuple(g and (type(g).__name__, g.axes, g.scales) for g in G)
 
     def held(self, b: torch.Tensor) -> float:
         """The image, ahead of it, the data's dual, ``b``, and what a step writes; an
