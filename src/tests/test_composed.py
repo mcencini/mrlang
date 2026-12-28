@@ -512,6 +512,14 @@ def test_axes_of_one_entry_may_cross_the_grid(shape, order, library, monkeypatch
     assert _checked(2, library[0], monkeypatch, factors=factors) is None
 
 
+def test_a_matrix_long_on_both_sides_is_not_in_place(library, monkeypatch):
+    """Its rows go a part at a time, each from all images."""
+    g, lead = torch.Generator().manual_seed(1), (70, 6, 8)
+    w = torch.randn(70, 70, dtype=torch.complex64, generator=g)
+    factors = [FFT(lead, (1,)), mr.Mix(w, lead), FFT(lead, (1,)).H]
+    assert _checked(1, library[0], monkeypatch, factors=factors) is None
+
+
 @pytest.mark.parametrize("way", ["A", "A.H", "A.H A", "A.H A, 3 images"])
 def test_coils_go_through_a_launch_together(way, library, monkeypatch):
     """A card is given each pass of all coils at once, also where they add up."""
