@@ -31,7 +31,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import torch
 
-from . import _apply, _choices, _coils, _cost, _lattice, _runtime, _stream
+from . import _apply, _choices, _coils, _cost, _counts, _lattice, _runtime, _stream
 from ._autograd import live
 from ._call import extension
 from ._field import Strained
@@ -776,8 +776,15 @@ def outermost(normal: LinearOperator, device) -> LinearOperator | None:
     return made
 
 
-#: How much less a longer grid has to take by the formula to be made.
+#: How much less a longer grid has to take by the formula to be made, and how much more
+#: it may where its slices stay in the card's cache (counts.h, ``plane``): it works in
+#: a third to two fifths less then, and keeps 4 to 16 MiB more for the function.  A40,
+#: 8 coils, told and measured part of the time inside cuFFT: in the cache
+#: 40 x 262 x 256 1.04 and 0.82 (26 MiB for 44), 40 x 164 x 164 1.02 and 0.58,
+#: 40 x 298 x 256 0.95 and 0.72; not in it 40 x 410 x 400 1.00 and 1.24,
+#: 160 x 164 x 160 1.06 and 1.04, 64 x 262 x 256 1.11 and 1.01.
 LONGER = 0.9
+IN_CACHE = 1.05
 
 
 def longer(normal: LinearOperator, device) -> LinearOperator | None:
@@ -834,7 +841,10 @@ def longer(normal: LinearOperator, device) -> LinearOperator | None:
     inside = normal._even() or all(pow(30030, 64, n) == 0 for n in small)
     ways = ("plain", "callbacks") if inside else ("plain",)
     now = min(_choices.predicted(normal, way, device) for way in ways)
-    if _choices.predicted(planned, "lines", device) > LONGER * now:
+    processors = int(_choices.machine(device).processors)
+    cached = len(_counts.lines(planned, processors)) == 1
+    most = IN_CACHE if cached else LONGER
+    if _choices.predicted(planned, "lines", device) > most * now:
         return None
     made = filled(_on_longer(w.float(), small, long, F.centered))
     made._in_lines = True

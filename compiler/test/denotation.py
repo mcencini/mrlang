@@ -396,8 +396,11 @@ def neighbours(scale: np.ndarray | None) -> Operator:
 def pad(sizes: list[int], corner: bool, wraps: bool) -> Operator:
     small, large = np.split(np.asarray(sizes), 2)
     places = []
-    for n, big in zip(small, large, strict=True):
-        shift = 0 if corner else -(n // 2) if wraps else big // 2 - n // 2
+    for axis, (n, big) in enumerate(zip(small, large, strict=True)):
+        if wraps:  # the image's axes alone
+            shift = -(n // 2) if axis >= len(small) - 3 else 0
+        else:
+            shift = 0 if corner else big // 2 - n // 2
         places.append((np.arange(n) + shift) % big)
     at = np.ix_(*places)
 
@@ -940,6 +943,26 @@ class Meaning:
 
     def _mri_lines(self, step, at, weights):
         return lines(at, weights, self.rows[step.operands[0]])
+
+    def _mri_grid(self, step, w, rows=None):
+        matrix = self.rows[step.operands[0]].matrix
+        size = self.rows[step.operands[0]].size
+
+        def by(m):
+            if rows is None:
+                return w
+            return w * rows.repeat(m // rows.shape[1], 1)
+
+        def there(x):
+            y = x.reshape(*x.shape[:-3], -1) @ matrix.T * by(len(matrix))
+            return y if rows is None else y.sum(1)
+
+        def back(y):
+            y = y if rows is None else y[:, None]
+            x = (y * by(len(matrix)).conj()) @ matrix.conj()
+            return x.reshape(*x.shape[:-1], *size)
+
+        return Operator(there, back)
 
     def _mri_expand(self, step, core, *by):
         for i, matrix in enumerate(by):

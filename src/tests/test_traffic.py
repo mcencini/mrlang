@@ -149,17 +149,18 @@ def test_a_volume_short_of_lines_along_one_axis_only_is_slices():
 
 @pytest.mark.parametrize("regular", [True, False])
 def test_a_solve_on_a_regular_pattern_keeps_its_short_transforms(regular, monkeypatch):
-    """A few places at a time are for whole ones: 68 ms for 51 on an A40."""
+    """A few places at a time are for whole ones: 68 ms for 51 on an A40.  And for
+    volumes that are not thin: 32 x 192 x 192 takes 1.8 ms whole and 3.9 by places."""
     import traffic
     from mrlang import _layout, _places, _runtime
 
     if _runtime.lines() is None:
         pytest.skip("no line kernels for a card are installed")
-    some = torch.zeros(32, 128, 1)
+    some = torch.zeros(64, 128, 1)
     some[::2, ::4] = 1
     if not regular:
         some = (torch.rand(some.shape, generator=torch.Generator()) < 0.3).float()
-    op = mr.Sense(torch.ones(8, 32, 128, 128, dtype=torch.complex64), mask=some).N
+    op = mr.Sense(torch.ones(8, 64, 128, 128, dtype=torch.complex64), mask=some).N
     flat = _layout._flat(op)
     flat.maps = flat.maps.as_subclass(traffic.OnCard)
     own, op = _layout._flat, traffic.on_card(op)

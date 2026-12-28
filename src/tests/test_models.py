@@ -6,6 +6,8 @@ double precision, differentiated by PyTorch, and BlochSim where installed."""
 import ctypes
 import dataclasses
 import math
+import os
+import random
 import re
 
 import mrlang as mr
@@ -241,6 +243,114 @@ def test_field_and_diffusion_are_the_textbook_ones(device, name, diffusing):
         # A derivative that vanishes is measured against the signal's time scale.
         size = max(float(want.norm()), 1e-3 * float(J[:, -1].norm()))
         assert float((J[:, k] - want).norm()) < 3e-5 * size
+
+
+def random_train(r):
+    """Pulses about one axis or any, and between them waits, gradients that may take no
+    time, samples, spoilers and inversions in any order."""
+    t, axis, phased = mr.Train(), r.uniform(0, 6.3), r.random() < 0.5
+
+    def between():
+        for _ in range(r.randint(0, 3)):
+            k = r.random()
+            if k < 0.35:
+                t.wait(r.choice([1e-3, 2e-3, r.uniform(1e-4, 3e-2)]))
+            elif k < 0.65:
+                t.dephase(r.choice([1, 1, 1, 2, 3, 5]))
+            elif k < 0.9:
+                t.sample(r.choice([0.0, r.uniform(-3, 3)]))
+            elif k < 0.95:
+                t.spoil()
+            else:
+                t.invert(r.uniform(0.5, 1))
+
+    between()
+    for _ in range(r.randint(1, 14)):
+        flip = r.choice([0.0, math.pi / 2, math.pi, r.uniform(0, 3.1)])
+        t.pulse(flip, axis + (r.uniform(-3, 3) if phased else r.choice([0, math.pi])))
+        between()
+    return t.sample()
+
+
+#: The sets of unknowns, so that a run does not need a kernel for every subset.
+UNKNOWN = ("T1", "T2"), ("T1", "T2", "B1", "B0"), ("B0", "inv_efficiency", "D", "T1")
+
+
+def random_simulation(seed):
+    """What a random train does to random tissue: a sequence, the maps, the unknowns,
+    and the textbook's signal of the maps in their order."""
+    r, g = random.Random(seed), gen(seed)
+    t, n = random_train(r), r.choice([1, 7, 21])
+    reached = sum(e[1] for e in t.events if e[0] == "dephase")
+    s = mr.EPGSequence(t, states=min(reached + 1, r.choice([2, 4, 9, 16])), **GEOMETRY)
+    ranges = {"T1": (200, 3500), "T2": (10, 400), "B1": (0.6, 1.4), "B0": (-90, 130)}
+    ranges |= {"inv_efficiency": (0.6, 1), "D": (0.3, 3)}
+    unknown = r.choice(UNKNOWN)
+    names = [k for k in ranges if k in ("T1", "T2", *unknown) or r.random() < 0.6]
+    maps = {}
+    for k in names:
+        a, b = ranges[k]
+        maps[k] = a + (b - a) * torch.rand(n, generator=g)
+
+    def signal(*p):
+        m = dict(zip(names, p, strict=True))
+        rate = m["D"] * s.damping_scale if "D" in m else None
+        more = m.get("B0"), m.get("inv_efficiency"), rate
+        B1 = m.get("B1", torch.ones(n))
+        return textbook(s.played(), m["T1"], m["T2"], B1, s.states, s.receiver, *more)
+
+    return s, maps, unknown, signal
+
+
+def off_the_textbook(seed, device="cpu"):
+    """The errors of the signal and of its derivatives.  A full signal is one: smaller
+    ones than a hundredth, which are left where others cancel, are held to that."""
+    s, maps, unknown, signal = random_simulation(seed)
+    on = {k: v.to(device) for k, v in maps.items()}
+    n = len(maps["T1"])
+    known = {k: v for k, v in on.items() if k not in unknown}
+    M = s.operator((n,), *unknown, known=known)
+    J = M._simulate(M.initial(1.0, **{k: on[k] for k in unknown}), True).cpu()
+    p = tuple(v.double() for v in maps.values())
+    want = signal(*p)
+    size = max(float(want.norm()), 1e-2 * want.numel() ** 0.5)
+    errors = {"signal": float((J[:, -1] - want).norm()) / size}
+    for k, name in enumerate(unknown):
+        along = tuple(
+            torch.full_like(v, name == at) for at, v in zip(maps, p, strict=True)
+        )
+        slope = torch.func.jvp(signal, p, along)[1]
+        typical = float(maps[name].abs().mean())
+        least = 0.1 * size / max(typical, 30.0 if name == "B0" else 0.0)
+        by = max(float(slope.norm()), least)
+        errors[name] = float((J[:, k] - slope).norm()) / by
+    return errors
+
+
+FIRST, LAST = map(int, os.environ.get("MRLANG_TRAINS", "0:80").split(":"))
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_random_trains_are_the_textbook_ones(device):
+    """``MRLANG_TRAINS=first:last`` takes others."""
+    wrong = []
+    for seed in range(FIRST, LAST):
+        errors = off_the_textbook(seed, device)
+        if not all(e < (3e-5 if k == "signal" else 5e-4) for k, e in errors.items()):
+            wrong.append((seed, errors))
+    assert not wrong, wrong[:5]
+
+
+def test_a_gradient_without_time_is_no_even_winding():
+    """The field may not be read off the samples where only some gradients take time."""
+    t = mr.Train().pulse(1.5, 0.3).wait(1e-3).dephase(2).pulse(1.1, 0.3)
+    t.dephase(2).pulse(1.3, 0.3).dephase().wait(1e-3).sample()
+    s = mr.EPGSequence(t, states=8, **GEOMETRY)
+    assert not s.tables.analytic
+    T1, T2, B1 = tissue(9)
+    B0 = torch.linspace(-90, 130, 9)
+    want = textbook(s.played(), T1, T2, B1, s.states, s.receiver, B0)
+    assert rel(s(T1, T2, B1, B0=B0), want) < 3e-6
 
 
 @pytest.mark.parametrize("device", DEVICES)
