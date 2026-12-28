@@ -1,6 +1,7 @@
 import MriVerification.ShortTransforms
 import Mathlib.Algebra.BigOperators.Fin
 import Mathlib.Algebra.GeomSum
+import Mathlib.Data.Matrix.Kronecker
 import Mathlib.Analysis.SpecialFunctions.Complex.Log
 
 /-!
@@ -192,6 +193,83 @@ theorem lattice_changes_nothing {G : Type*} [Add G] (M : G → Prop) [DecidableP
     refine (Finset.sum_eq_zero fun o ho => ?_).symm
     rw [hk _ fun hx => hg ((h g o ho).mp hx), mul_zero]
 
+/-! ## Steps along the readout
+
+`ReadoutConvolution`, `ConvolveFolded` and `OneConvolution`. An image has places along the
+readout, `ρ`, and all other axes, `γ`, of which those that nothing here touches are part.
+What acts along one of the two is a matrix there beside the identity on the other. -/
+
+section Readout
+
+open Matrix Kronecker
+
+variable {γ γ' ρ : Type*} [Fintype γ] [Fintype γ'] [Fintype ρ]
+variable [DecidableEq γ] [DecidableEq γ'] [DecidableEq ρ]
+
+/-- What is alike along the readout, and leaves each place of it where it is. -/
+abbrev beside (W : Matrix γ γ' ℂ) : Matrix (γ × ρ) (γ' × ρ) ℂ := W ⊗ₖ (1 : Matrix ρ ρ ℂ)
+
+/-- What acts along the readout alone. -/
+abbrev along (R : Matrix ρ ρ ℂ) : Matrix (γ × ρ) (γ × ρ) ℂ := (1 : Matrix γ γ ℂ) ⊗ₖ R
+
+omit [Fintype γ] [Fintype ρ] [DecidableEq γ] [DecidableEq ρ] in
+theorem adjoint_of_both (A : Matrix γ γ ℂ) (B : Matrix ρ ρ ℂ) :
+    (A ⊗ₖ B)ᴴ = Aᴴ ⊗ₖ Bᴴ := by
+  ext ⟨a, b⟩ ⟨c, d⟩
+  simp [conjTranspose_apply]
+
+/-- `ReadoutConvolution`: with `F = A ⊗ B`, `Fᴴ V R W F = (Aᴴ V W A) (Bᴴ R B)`, on whichever
+side of the step `R` the weights stand. -/
+theorem readout_convolution (A V W : Matrix γ γ ℂ) (B R : Matrix ρ ρ ℂ) :
+    (A ⊗ₖ B)ᴴ * (beside V * along R * beside W) * (A ⊗ₖ B) =
+      (beside A)ᴴ * (beside V * beside W) * beside A * along (Bᴴ * R * B) := by
+  simp only [beside, along, adjoint_of_both, ← mul_kronecker_mul,
+    conjTranspose_one, Matrix.one_mul, Matrix.mul_one]
+
+/-- `ConvolveFolded`: a fold of other axes, onto fewer of them, changes places with it. -/
+theorem fold_and_convolution (L : Matrix γ' γ ℂ) (C : Matrix ρ ρ ℂ) :
+    beside L * along C = along C * beside L := by
+  simp only [beside, along, ← mul_kronecker_mul, Matrix.one_mul, Matrix.mul_one]
+
+/-- `OneConvolution`: transforms along other axes with weights between them, beside a
+convolution, are the transform over all axes with both between. -/
+theorem one_convolution (A W : Matrix γ γ ℂ) (B R : Matrix ρ ρ ℂ) :
+    (beside A)ᴴ * beside W * beside A * along (Bᴴ * R * B) =
+      (A ⊗ₖ B)ᴴ * (beside W * along R) * (A ⊗ₖ B) := by
+  simp only [beside, along, adjoint_of_both, ← mul_kronecker_mul,
+    conjTranspose_one, Matrix.one_mul, Matrix.mul_one]
+
+/-- Weights that change along the readout may not go past the step: this is why the rules
+ask for ones that are alike there. -/
+theorem weights_that_change_stay :
+    ∃ (w : Fin 2 → ℂ) (R : Matrix (Fin 2) (Fin 2) ℂ),
+      diagonal w * R ≠ R * diagonal w := by
+  refine ⟨![1, 0], !![0, 1; 0, 0], fun h => ?_⟩
+  have := congrFun (congrFun h 0) 1
+  simp [Matrix.mul_apply, diagonal] at this
+
+/-- The step there and back to samples `k` off the grid, seen from the image, has one
+number for each distance. `B` is the unitary transform of the readout, and what it does to
+the step leaves the samples of the image itself. -/
+theorem step_is_a_convolution {κ : Type*} [Fintype κ] (he : Turn e)
+    (conj_e : ∀ x, conj (e x) = e (-x)) {n : ℕ} (B : Matrix (Fin n) (Fin n) ℂ)
+    (unitary : Bᴴ * B = 1) (k : κ → ℚ) :
+    let E : Matrix κ (Fin n) ℂ := fun s r => e (k s * (r : ℕ))
+    ∀ r r', (Bᴴ * (B * (Eᴴ * E) * Bᴴ) * B) r r' =
+      ∑ s, e (k s * (((r' : ℕ) : ℤ) - ((r : ℕ) : ℤ) : ℤ)) := by
+  intro E r r'
+  have : Bᴴ * (B * (Eᴴ * E) * Bᴴ) * B = Eᴴ * E := by
+    calc _ = (Bᴴ * B) * (Eᴴ * E) * (Bᴴ * B) := by simp only [Matrix.mul_assoc]
+      _ = _ := by rw [unitary, Matrix.one_mul, Matrix.mul_one]
+  rw [this, Matrix.mul_apply]
+  refine Finset.sum_congr rfl fun s _ => ?_
+  rw [conjTranspose_apply, Complex.star_def, conj_e, ← he.add]
+  congr 1
+  push_cast
+  ring
+
+end Readout
+
 end MriVerification.Convolutions
 
 -- The assumptions are part of what is checked: a `sorry` would show here.
@@ -230,3 +308,23 @@ end MriVerification.Convolutions
 /-- info: 'MriVerification.Convolutions.lattice_changes_nothing' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms MriVerification.Convolutions.lattice_changes_nothing
+
+/-- info: 'MriVerification.Convolutions.readout_convolution' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.Convolutions.readout_convolution
+
+/-- info: 'MriVerification.Convolutions.fold_and_convolution' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.Convolutions.fold_and_convolution
+
+/-- info: 'MriVerification.Convolutions.one_convolution' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.Convolutions.one_convolution
+
+/-- info: 'MriVerification.Convolutions.weights_that_change_stay' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.Convolutions.weights_that_change_stay
+
+/-- info: 'MriVerification.Convolutions.step_is_a_convolution' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.Convolutions.step_is_a_convolution

@@ -551,7 +551,7 @@ The same on an A40 (`bench/epi_whole.py --ramps`), and what the samples cost tha
 At 4 x 240 x 240, 10 CG 11.9 / 53 to 4.3 / 9, with a field map 22.8 / 74 to 18.5 / 14.
 
 **The ramps as a convolution.** With samples on ramps along the readout, `F_x^H S^H S F_x` has the same entries along every
-diagonal, whatever the ramps' shape: a convolution of the readout of the image. `_lattice._convolved` takes the readout's
+diagonal, whatever the ramps' shape: a convolution of the readout of the image. The rule `ReadoutConvolution` takes the readout's
 transforms and the matrix out of `E.N` and puts a padded transform, a spectrum of real numbers and the transform back in
 front of the coil maps. The line kernels hold that form (`convolvedLast` in `EmitLines.cpp`, `fold.cuh`), so the volume is
 no longer read and written for the matrix alone. Where no kernel holds it (a field map) the lists above stay. One `A.N`, 12 coils, 4 cores, ms (`bench/ramps.py`):
@@ -582,7 +582,7 @@ halves of the block that does both folds (`folded_and_along`).
 At 5 x 136 x 156 the lists stay on a card, 0.23 ms and 3.1 for 10 CG.
 
 A pattern without folds (lines at random, a denser middle) takes the same convolution with whole transforms, zero-filled
-along the readout, and one function between them (`_lattice._filled`): the kernel that radial Toeplitz functions have.
+along the readout, and one function between them (`OneConvolution` in NormalRules.cpp): the kernel that radial Toeplitz functions have.
 4 cores, 12 coils, `A.N` on the grids of all coils and so: 32 x 432 x 496 719 / 472 to 647 / 52, 90 x 128 x 128 110 / 113
 to 67 / 0, 4 x 240 x 240 21 / 61 to 17 / 0. An A40, 10 CG: 288 / 325 to 191 / 209, 89 / 73 to 45 / 45,
 12.2 / 56 to 9.8 / 7, 40 x 270 x 310 183 / 161 to 113 / 103; 5 x 136 x 156 7.2 / 28 to 8.3 / 3, taken for the memory.

@@ -110,5 +110,14 @@ At 1,048,576 voxels, with the memory a run adds at its peak, results included:
 The 40 MiB more are the nine numbers per voxel and pulse shape that the pulses' matrices
 are made from (one without dipolar order), and T1D itself.
 
-The card has not run it yet. Its kernels assemble without a call or a stack frame for one
+An A40, the same at 256 x 256 voxels, with the peak memory:
+
+| | signal | with derivatives by T1, T2 |
+| --- | --- | --- |
+| semisolid pool | 22.3 ms, 18 MiB | 39.8 ms, 24 MiB |
+| and dipolar order | 26.5 ms, 21 MiB | 46.0 ms, 27 MiB |
+| semisolid and second pool | 33.9 ms, 19 MiB | 77.0 ms, 28 MiB |
+| and dipolar order | 39.7 ms, 21 MiB | 87.9 ms, 31 MiB |
+
+The kernels assemble without a call or a stack frame for one
 pool and dipolar order (88 registers for the signal, 172 with two derivatives).

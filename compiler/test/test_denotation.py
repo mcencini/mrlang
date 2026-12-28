@@ -533,6 +533,35 @@ def lattices(w: Writer):
     return _one_way_or_both(w, w.regular(lattice, shape), _transform(w, shape, needs))
 
 
+def ramps(w: Writer):
+    """A step along the readout between the lines that were sampled, on a lattice or
+    anyhow, and their adjoint; now and then along another axis than it should be."""
+    lead, n = int(w.rng.integers(3)), int(w.rng.integers(2, 6))
+    if w.chance(0.5):
+        w.ranks = w.chance(0.95)  # else no fold is made
+        p, m = (int(k) for k in w.rng.integers(1, 5, size=2))
+        values = w.rng.integers(1, 4, size=(1, m)) / 2
+        values = values[:, :1].repeat(m, 1) if w.chance(0.4) else values
+        start = int(w.rng.integers(p))
+        lattice = Lattice((1, m * p), 1, 0, 0, p, start, values, -1, lead, 1)
+        shape = _grid(w, lead, (m * p, n), 0)
+        weights = [w.regular(lattice, shape)]
+    else:
+        shape = _grid(w, lead, (*w.rng.integers(1, 5, size=2), n), 0)
+        alike = [d if w.chance(0.8) else 1 for d in shape[lead:-1]]
+        alike = (*alike, n if w.chance(0.1) else 1)
+        weights = [w.weights(shape, w=alike, kind="real") for _ in range(2)]
+        weights[0] = w.adjoint(weights[0]) if w.chance(0.5) else weights[0]
+    axis = len(shape) - 1 if w.chance(0.9) else lead
+    name = 1000 + w.seed
+    w.unknown[name] = w.noise((shape[axis],) * 2)
+    R = w.emit(f"mri.readout {name} along {axis} as {w.linop(shape)}"), shape, shape
+    F = _transform(w, shape, {len(shape) - 1, *range(lead, len(shape) - 1)})
+    middle = [*weights[:1], R, *weights[1:]]
+    outer = [w.weights(shape)] if w.chance(0.4) else []
+    return w.product(*map(w.adjoint, outer), w.adjoint(F), *middle, F, *outer)
+
+
 def slices(w: Writer):
     """Slices excited together, whose phases move them by whole places or do not."""
     w.ranks = w.chance(0.95)
@@ -709,7 +738,7 @@ def grappa(w: Writer):
 
 FAMILIES = (
     *(anything, cartesian, frames, behind, sums, units, beside),
-    *(lattices, slices, trajectories, segments, grappa),
+    *(lattices, slices, trajectories, segments, grappa, ramps),
 )
 
 
@@ -758,6 +787,8 @@ def news(before, after) -> set[str]:
             out.add("inside units")
         if s.name in ("mri.nufft", "mri.each") and s.attrs["operandSegmentSizes"][-1]:
             out.add(f"sum in {s.name.removeprefix('mri.')}")
+        if s.name == "mri.convolve" and len(s.operands) > 1:
+            out.add("weights in convolve")
     return out
 
 
@@ -798,9 +829,9 @@ def test_every_rule_was_there():
     """What is asked of the products above would hold for none as well."""
     seen = sum((differences_of(some)[1] for some in SEEDS), collections.Counter())
     made = "energy times carried gram normal flat items each zero fold held"
-    made = made.split() + ["transfer", "units", "phase", "merged"]
+    made = made.split() + ["transfer", "units", "phase", "merged", "convolve"]
     made += ["fewer axes", "inside units", "shared ends"]
-    made += ["sum in nufft", "sum in each"]
+    made += ["sum in nufft", "sum in each", "weights in convolve"]
     assert not [name for name in made if seen[name] < 10], seen
 
 
