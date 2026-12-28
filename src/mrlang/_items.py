@@ -367,6 +367,8 @@ def _less(f: LinearOperator, back: int, first: int, size: int):
         return FFT(fewer(f.ishape), axes=axes, centred=f.centered), False
     if type(f) is Pad:
         return Pad(fewer(f.ishape), fewer(f.oshape), corner=f.corner), False
+    if type(f) is _coils.CoilKernels and back <= len(f.spatial):
+        return None if size else _coils.kernels_at(f, back, first), False
     if type(f) is _coils.CoilKernels:
         return _coils.coils_of(_coils.maps_of(f), fewer(f.ishape)), False
     if type(f) is _coils.Served and not f.pairs:
@@ -579,9 +581,14 @@ class Items:
     def solve(self, run: Callable, x0=None, tol: float = 0.0, stack=None):
         """The image, from ``run(normal, b, priors, x0, tol)`` of every part."""
         given = self.b[None] if stack is None else stack
-        if x0 is not None and stack is None:
+        apart = self.count % self.size == 0  # no item is solved for twice
+        if ours := isinstance(x0, list):  # nobody else holds it
+            x0 = x0.pop().reshape(given.shape)
+        elif x0 is not None and stack is None:
             x0 = x0[None]
-        out = torch.empty_like(given, memory_format=torch.contiguous_format)
+        out = x0
+        if not (ours and apart):
+            out = torch.empty_like(given, memory_format=torch.contiguous_format)
         for i, whole in enumerate(given):
             all_ = size(whole, tol)
             for first in self.starts():
