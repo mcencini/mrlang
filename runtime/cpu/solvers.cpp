@@ -1,8 +1,9 @@
 // The solvers of ../solvers.h on the CPU, on PyTorch's OpenMP threads
 // (the library is linked without an OpenMP runtime, as the NUFFT module is).
 //
-// Sums are taken in double over the parts of a fixed split, so that a result
-// does not depend on the number of threads.
+// Generic passes sum short runs in array precision, then double over the runs.
+// In the direct path the OpenMP reduction order can change with the thread
+// count, so the scalar result need not have identical bits.
 
 #ifndef MRLANG_REAL
 #define MRLANG_SINGLE // what there is in single precision only is in this library
