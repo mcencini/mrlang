@@ -11,6 +11,10 @@
 // BlochSim leaves it to PyTorch's matrix_exp (its sequence/_pools.py), and here
 // it is the same method, a series of the scaled matrix and squarings.
 //
+// A semisolid pool may also hold dipolar order (Provotorov's; see
+// docs/design/dipolar-order.md), which an interval only lets decay.  BlochSim
+// has none.
+//
 // What differs, and why:
 //  - where two eigenvalues meet, the closed forms are 0 / 0.  BlochSim turns to
 //    a series very close to that point (1e-12 for two pools, 1e-4 for three);
@@ -39,7 +43,8 @@ namespace mrlang_pools {
 using namespace mrlang;
 
 /// Tables of operators.  A row is an interval: the n x n longitudinal operator,
-/// the n magnetizations it lets grow, the m x m transverse one as pairs.  Row 0
+/// the n magnetizations it lets grow, the m x m transverse one as pairs and what
+/// is left of the dipolar order where there is some (`bound` is 2).  Row 0
 /// is the state at rest, and with `rates` the last row holds what the
 /// operators are the exponentials of.
 struct Problem {
@@ -438,20 +443,23 @@ MRLANG_HD Matrix<Complex<N>, n> pulled(const Matrix<Complex<N>, n> &x,
   return out;
 }
 
-/// Which pools there are beside the free water.
-template <int EXCHANGING, bool BOUND> struct Pools {
+/// Which pools there are beside the free water: `HELD` is 0 without a semisolid
+/// one, 1 with one, and 2 with one that also holds dipolar order.
+template <int EXCHANGING, int HELD> struct Pools {
+  static constexpr bool BOUND = HELD > 0, DIPOLAR = HELD > 1;
   static constexpr int m = 1 + EXCHANGING, n = m + BOUND;
-  static constexpr int PROPERTIES = 2 + 5 * EXCHANGING + 3 * BOUND;
-  static constexpr int ENTRIES = n * n + n + 2 * m * m;
+  static constexpr int PROPERTIES = 2 + 5 * EXCHANGING + 3 * BOUND + DIPOLAR;
+  static constexpr int ENTRIES = n * n + n + 2 * m * m + DIPOLAR;
 
   /// Rates in 1/s and the magnetizations at rest.
   template <class N> struct Rates {
     Matrix<N, n> a;
     Matrix<Complex<N>, m> c;
     N rest[n];
+    N dipolar; // none without its pool
 
     /// From T1, T2; each exchanging pool's fraction, exchange, T1, T2 and shift;
-    /// the semisolid one's fraction, exchange and T1.  Times in ms.
+    /// the semisolid one's fraction, exchange, T1 and T1D.  Times in ms.
     MRLANG_HD explicit Rates(const N *t) {
       using F = typename Innermost<N>::type;
       const N none = t[0] * F(0);
@@ -490,6 +498,9 @@ template <int EXCHANGING, bool BOUND> struct Pools {
         a.at[0][n - 1] = back, a.at[n - 1][0] = out;
         a.at[n - 1][n - 1] = F(-1000) / semisolid[2] - back;
       }
+      dipolar = none;
+      if constexpr (DIPOLAR)
+        dipolar = F(-1000) / semisolid[3];
       c.at[0][0] = {loss, none};
     }
   };
@@ -551,7 +562,7 @@ template <class N, class P, class Env> MRLANG_HD void operators(const Problem &p
     });
   };
   const auto line = [&](int64_t row, const Matrix<N, n> &a, const N *grown,
-                        const Matrix<Complex<N>, m> &c) {
+                        const Matrix<Complex<N>, m> &c, const N &dipolar) {
     for (int i = 0; i < n; ++i) {
       for (int j = 0; j < n; ++j)
         put(row, i * n + j, a.at[i][j]);
@@ -561,8 +572,10 @@ template <class N, class P, class Env> MRLANG_HD void operators(const Problem &p
       put(row, n * n + n + 2 * i, c.at[i / m][i % m].re);
       put(row, n * n + n + 2 * i + 1, c.at[i / m][i % m].im);
     }
+    if constexpr (P::DIPOLAR)
+      put(row, P::ENTRIES - 1, dipolar);
   };
-  line(0, lasting(rates.a, F(0)), rates.rest, lasting(rates.c, F(0)));
+  line(0, lasting(rates.a, F(0)), rates.rest, lasting(rates.c, F(0)), rates.dipolar * F(0));
   for (int i = 0; i < p.intervals; ++i) {
     const Matrix<N, n> e = exponential(lasting(rates.a, F(p.lengths[i])));
     N grown[n];
@@ -571,13 +584,16 @@ template <class N, class P, class Env> MRLANG_HD void operators(const Problem &p
       for (int j = 0; j < n; ++j)
         grown[k] = grown[k] - e.at[k][j] * rates.rest[j];
     }
-    line(1 + i, e, grown, exponential(lasting(rates.c, F(p.lengths[i]))));
+    N left = rates.dipolar;
+    if constexpr (P::DIPOLAR)
+      left = exact_exp(rates.dipolar * F(p.lengths[i]));
+    line(1 + i, e, grown, exponential(lasting(rates.c, F(p.lengths[i]))), left);
   }
   if (p.rates) {
     N nothing[n];
     for (int k = 0; k < n; ++k)
       nothing[k] = rates.rest[k] * F(0);
-    line(1 + p.intervals, rates.a, nothing, rates.c);
+    line(1 + p.intervals, rates.a, nothing, rates.c, rates.dipolar);
   }
 }
 
@@ -596,7 +612,7 @@ template <class N, class P, class Env> MRLANG_HD void gradient(const Problem &p,
   };
   Matrix<N, n> by_a = lasting(rates.a, F(0));
   Matrix<Complex<N>, m> by_c = lasting(rates.c, F(0));
-  N by_rest[n];
+  N by_rest[n], by_dipolar = rates.dipolar * F(0);
   for (int k = 0; k < n; ++k)
     by_rest[k] = given(0, n * n + k);
   for (int row = 1; row <= p.intervals; ++row) {
@@ -621,6 +637,9 @@ template <class N, class P, class Env> MRLANG_HD void gradient(const Problem &p,
       by_a.at[i / n][i % n] = by_a.at[i / n][i % n] + g.at[i / n][i % n] * seconds;
     for (int i = 0; i < m * m; ++i)
       by_c.at[i / m][i % m] = by_c.at[i / m][i % m] + h.at[i / m][i % m] * seconds;
+    if constexpr (P::DIPOLAR)
+      by_dipolar = by_dipolar + given(row, P::ENTRIES - 1) *
+                                    exact_exp(rates.dipolar * seconds) * seconds;
   }
   // The rates are simple enough to differentiate a property at a time.
   using D = Multi<1, N>;
@@ -629,7 +648,7 @@ template <class N, class P, class Env> MRLANG_HD void gradient(const Problem &p,
     for (int o = 0; o < P::PROPERTIES; ++o)
       moved[o] = {tissue[o], {tissue[o] * F(0) + F(o == q)}};
     const typename P::template Rates<D> slope(moved);
-    N sum = tissue[q] * F(0);
+    N sum = by_dipolar * slope.dipolar.d[0];
     for (int i = 0; i < n; ++i) {
       sum = sum + by_rest[i] * slope.rest[i].d[0];
       for (int j = 0; j < n; ++j)
@@ -661,14 +680,18 @@ template <class Base, class Run> int64_t pick(const Problem &p, Run run) {
     }
     return -1;
   };
+  if (p.bound > 1)
+    return p.exchanging == 0   ? for_pools(Pools<0, 2>{})
+           : p.exchanging == 1 ? for_pools(Pools<1, 2>{})
+                               : -1;
   if (p.exchanging == 1)
-    return p.bound ? for_pools(Pools<1, true>{}) : for_pools(Pools<1, false>{});
+    return p.bound ? for_pools(Pools<1, 1>{}) : for_pools(Pools<1, 0>{});
   if (!p.bound)
     return -1;
   switch (p.exchanging) { // see `pools_held` in src/mrlang/_pools.py
-  case 0: return for_pools(Pools<0, true>{});
-  case 2: return for_pools(Pools<2, true>{});
-  case 4: return for_pools(Pools<4, true>{});
+  case 0: return for_pools(Pools<0, 1>{});
+  case 2: return for_pools(Pools<2, 1>{});
+  case 4: return for_pools(Pools<4, 1>{});
   }
   return -1;
 }

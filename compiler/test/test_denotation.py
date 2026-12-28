@@ -616,6 +616,49 @@ def trajectories(w: Writer):
     return w.around(right)
 
 
+def segments(w: Writer):
+    """Terms with weights of their own on the samples, added up: after a transform to
+    samples off the grid, or after the matrix of a basis that follows a transform."""
+    w.ranks = True
+    many, repeat = w.pick(2, 3), w.chance(0.5)
+    if w.chance(0.5):
+        shared = [_off_grid(w)[:3]]
+    else:
+        rest, lead = shape(w, w.pick(1, 2)), shape(w, 1) * w.chance(0.5)
+        into = *lead, w.pick(2, 3), *rest
+        if w.chance(0.15):
+            shared = [w.packed(into, len(lead), ())]
+        else:
+            along = w.pick(None, *range(1, len(rest) + 1))
+            shared = [w.matrix(into, len(lead), w.pick(1, 3, 4), along)]
+        shared += [w.fft(into)] * w.chance(0.7)
+    into, onto = shared[-1][1], shared[0][2]
+    if w.chance(0.4):
+        shared.append(w.weights(into))
+
+    def own(space):
+        like, form = [n if w.chance(0.6) else 1 for n in space], w.pick(
+            "real", "complex"
+        )
+        of = [w.weights(space, w=like, kind=form) for _ in range(many)]
+        return [w.adjoint(f) for f in of] if w.chance(0.3) else of
+
+    masks = [[w.weights(onto)] * w.chance(0.3) for _ in range(2)]
+    first, last = own(onto), own(into) if repeat else None
+    terms = [
+        w.product(
+            *masks[0], first[t], *masks[1], *shared, *([last[t]] if repeat else [])
+        )
+        for t in range(many)
+    ]
+    said = ", ".join(["repeat"] * repeat + ["sum"])
+    name = w.emit(
+        f"mri.batch {', '.join(t[0] for t in terms)} {{{said}}} : "
+        f"{', '.join(w.types[t[0]] for t in terms)} as {w.linop(into, onto)}"
+    )
+    return (name, into, onto), None if repeat else (many, *into)
+
+
 def grappa(w: Writer):
     """Kernels in k-space between the samples and the coil maps."""
     w.ranks = True
@@ -666,7 +709,7 @@ def grappa(w: Writer):
 
 FAMILIES = (
     *(anything, cartesian, frames, behind, sums, units, beside),
-    *(lattices, slices, trajectories, grappa),
+    *(lattices, slices, trajectories, segments, grappa),
 )
 
 

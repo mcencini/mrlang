@@ -7,7 +7,10 @@ import mrlang as mr
 import pytest
 import torch
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "bench"))
+BENCH = pathlib.Path(__file__).resolve().parents[2] / "bench"
+if not (BENCH / "census.py").exists():
+    pytest.skip("the benchmarks are in the repository only", allow_module_level=True)
+sys.path.insert(0, str(BENCH))
 
 import census  # noqa: E402
 

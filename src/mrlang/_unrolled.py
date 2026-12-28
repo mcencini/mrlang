@@ -22,6 +22,7 @@ from ._batch import Batch, together
 from ._blocks import ADMMBlock, ProximalBlock, _silent, read_once
 from ._denoiser import Denoiser
 from ._keeping import Keeping, current
+from ._solvers import square
 from ._stream import _bytes
 
 __all__ = ["Unrolled"]
@@ -82,8 +83,13 @@ def _scans(normal, b) -> Batch | None:
     """The scans of a batch, or None for a single one."""
     if isinstance(normal, Batch):
         return normal
+    square(normal)
     own = getattr(normal, "ishape", None)
-    if own is None or not isinstance(b, torch.Tensor) or b.dim() <= len(own):
+    if own is None or not isinstance(b, torch.Tensor):
+        return None
+    if tuple(b.shape)[-len(own) :] != tuple(own):
+        raise ValueError(f"an operator on {tuple(own)}, and images of {tuple(b.shape)}")
+    if b.dim() == len(own):
         return None
     if b.dim() > len(own) + 1:
         raise ValueError(f"one axis of scans before {tuple(own)}, not {tuple(b.shape)}")

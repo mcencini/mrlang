@@ -22,6 +22,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <type_traits>
 #include <vector>
 
@@ -766,7 +767,7 @@ struct Cpu : Passes<Cpu> {
         for (int64_t i = 0; i < count; ++i)
           m[i] += square<real>(z[at + o + i * stride]);
       });
-      kept(m, tf, count);
+      kept(m, tf, count, l, at, stride);
       const real whole = ball ? 0 : 1, sign = ball ? 1 : -1;
       joint(l, [&](int64_t o) {
 #pragma omp simd
@@ -776,11 +777,46 @@ struct Cpu : Passes<Cpu> {
     });
   }
 
-  /// c = t / max(|w|, t) from |w|^2: shrinking w by t leaves (1 - c) w.
-  static void kept(real *m, real t, int64_t count) {
+  /// c = t / max(|w|, t) from |w|^2: shrinking w by t leaves (1 - c) w.  The run begins at
+  /// entry `at`; `part`: which number of its pairs.
+  template <class S>
+  static void kept(real *m, real t, int64_t count, const Layout &l, int64_t at, S stride,
+                   int part = 0) {
+    if (l.where) {
+      real own[RUN];
+      thresholds(own, t, count, l, at, stride, part);
+#pragma omp simd
+      for (int64_t i = 0; i < count; ++i)
+        m[i] = own[i] / std::max(std::sqrt(m[i]), std::max(own[i], SMALLEST));
+      return;
+    }
 #pragma omp simd
     for (int64_t i = 0; i < count; ++i)
       m[i] = t / std::max(std::sqrt(m[i]), t);
+  }
+  static constexpr real SMALLEST = std::numeric_limits<real>::min();
+
+  /// The threshold t at each entry of a run, which lies within one copy of the factors.
+  template <class S>
+  static void thresholds(real *own, real t, int64_t count, const Layout &l, int64_t at, S stride,
+                         int part = 0) {
+    const int64_t step = (l.pairs ? 2 : 1) * int64_t(stride);
+    const int64_t first = (l.pairs ? 2 : 1) * (at % l.wheres) + part;
+    if (l.narrow) {
+      const auto *w = static_cast<const uint16_t *>(l.where) + first;
+#pragma omp simd
+      for (int64_t i = 0; i < count; ++i) {
+        const uint32_t bits = uint32_t(w[i * step]) << 16;
+        float wide;
+        std::memcpy(&wide, &bits, 4);
+        own[i] = t * real(wide);
+      }
+    } else {
+      const auto *w = static_cast<const float *>(l.where) + first;
+#pragma omp simd
+      for (int64_t i = 0; i < count; ++i)
+        own[i] = t * real(w[i * step]);
+    }
   }
 
   /// z = the shrunk w and, unless it is null, u = w - z.
@@ -826,9 +862,9 @@ struct Cpu : Passes<Cpu> {
           }
         }
       });
-      kept(m, tf, count);
+      kept(m, tf, count, l, at, stride);
       if constexpr (Pairs)
-        kept(q, tf, count);
+        kept(q, tf, count, l, at, stride, 1);
       joint(l, [&](int64_t o) {
         const F mine = f;
         cx *const out = to;
@@ -869,12 +905,17 @@ struct Cpu : Passes<Cpu> {
           d[i] += p[j] * z[j] + p[j + 1] * z[j + 1];
         }
       });
+      real by[RUN];
+      if (l.where)
+        thresholds(by, 1, count, l, at, s);
+      else
+        std::fill_n(by, count, real(1));
       for (int64_t i = 0; i < count; ++i) {
-        const real length = std::sqrt(m[i]), size = length + more;
-        const bool on = length > 0 && size > tf;
-        sum += on ? d[i] / length : real(0);
-        d[i] = on ? tf / size * d[i] / m[i] : real(0);
-        m[i] = on ? 1 - tf / size : real(0);
+        const real length = std::sqrt(m[i]), size = length + by[i] * more, own = by[i] * tf;
+        const bool on = length > 0 && size > own;
+        sum += on ? by[i] * d[i] / length : real(0);
+        d[i] = on ? own / size * d[i] / m[i] : real(0);
+        m[i] = on ? 1 - own / size : real(0);
       }
       total -= sum;
       joint(l, [&](int64_t o) {
@@ -899,7 +940,7 @@ struct Cpu : Passes<Cpu> {
         for (int64_t i = 0; i < count; ++i)
           m[i] += square<real>(w[at + o + i * stride]);
       });
-      kept(m, tf, count);
+      kept(m, tf, count, l, at, stride);
       joint(l, [&](int64_t o) {
         const F mine = f;
 #pragma omp simd
@@ -922,8 +963,8 @@ struct Cpu : Passes<Cpu> {
           q[i] += a.y * a.y;
         }
       });
-      kept(m, tf, count);
-      kept(q, tf, count);
+      kept(m, tf, count, l, at, stride);
+      kept(q, tf, count, l, at, stride, 1);
       joint(l, [&](int64_t o) {
         const F mine = f;
 #pragma omp simd
@@ -948,12 +989,17 @@ struct Cpu : Passes<Cpu> {
           d[i] += dot<real>(a, w[at + o + i * stride]);
         }
       });
+      real own[RUN];
+      if (l.where)
+        thresholds(own, tf, count, l, at, stride);
+      else
+        std::fill_n(own, count, tf);
 #pragma omp simd
       for (int64_t i = 0; i < count; ++i) {
         const real size = std::sqrt(m[i]);
-        const bool on = size > tf;
-        d[i] = on ? tf / size * d[i] / m[i] : real(0);
-        m[i] = on ? 1 - tf / size : real(0);
+        const bool on = size > own[i];
+        d[i] = on ? own[i] / size * d[i] / m[i] : real(0);
+        m[i] = on ? 1 - own[i] / size : real(0);
       }
       joint(l, [&](int64_t o) {
         const F mine = f;
