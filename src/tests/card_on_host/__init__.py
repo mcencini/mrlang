@@ -5,6 +5,7 @@ import contextlib
 import ctypes
 import getpass
 import hashlib
+import importlib
 import os
 import pathlib
 import re
@@ -112,12 +113,20 @@ def _user() -> str:
     return str(os.getuid()) if hasattr(os, "getuid") else getpass.getuser()
 
 
-def _parts(unit: pathlib.Path, wanted: bool) -> list[pathlib.Path]:
-    if not wanted:
-        return [unit]
-    files = []
-    for k in range(int(re.search(r"/\* parts: (\d+) \*/", unit.read_text())[1])):
-        files.append(unit.with_suffix(f".{k}.cu"))
+def build_lines():
+    """``tools/build_lines.py``."""
+    sys.path.insert(0, str(RUNTIME.parent / "tools"))
+    return importlib.import_module("build_lines")
+
+
+def _in_parts(units: list[pathlib.Path], folder: pathlib.Path) -> list[pathlib.Path]:
+    """The files that the library is compiled of: the passes of the units apart from
+    them, and each in its parts."""
+    build, files = build_lines(), []
+    for unit, k in (
+        part for u in build.passes_apart(units, folder) for part in build.parts(u, None)
+    ):
+        files.append(folder / f"{unit.stem}.{k}.cu")
         files[-1].write_text(f'#define MRLANG_PART {k}\n#include "{unit.name}"\n')
     return files
 
@@ -185,9 +194,10 @@ def lines(
     levels = _launched(levels.replace('"../', f'"{RUNTIME}/'))
     (out / "levels.cuh").write_text(levels)
     built = out / "lines_on_host.so"
+    units = [folder / u.name for u in units]
     common = "support", "blocks", "fold", "wavelet", "grid", "half_made", "acquired"
     sources = [folder / f"{name}.cu" for name in common if shared]
-    sources += [part for u in units for part in _parts(folder / u.name, parts)]
+    sources += _in_parts(units, folder) if parts else units
     how = "-std=c++20 -O2 -fPIC -pthread -w".split()
     how += [
         f"-I{HERE}",
