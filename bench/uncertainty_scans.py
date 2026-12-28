@@ -3,18 +3,18 @@
     python bench/uncertainty_scans.py apart
     python bench/uncertainty_scans.py joint --std 5e-3 --scans 100
 
-Maps of R2 and of the signal from a multi-echo scan of every second line.  The coils come
-from the middle lines of its first echo, by ``tools.nlinv``, inside the program: ``apart``
-reconstructs each echo by CG and fits then, ``joint`` fits straight to the samples.
-Every scan has its own noise.  Printed, inside the object:
+Maps of R2 and of the signal from a multi-echo scan of every second line.  The coils
+come from the middle lines of its first echo, by ``tools.nlinv``, inside the program:
+``apart`` reconstructs each echo by CG and fits then, ``joint`` fits straight to the
+samples.  Every scan has its own noise.  Printed, inside the object:
 
 - bias: the mean of all scans less the truth, in standard deviations of one scan, with
   what is expected of so many scans without one;
 - ratio: the standard deviation from one scan, by ``--probes`` draws, over that of all;
 - correlation of the two maps in a voxel, from one scan and over all;
-- held: how often 1.96 standard deviations around a scan's result hold the truth, and the
-  mean of all scans, which leaves the bias out; for voxels of ``--looked`` scans, and for
-  the mean of a region in every scan, by its gradient.
+- held: how often 1.96 standard deviations around a scan's result hold the truth, and
+  the mean of all scans, which leaves the bias out; for voxels of ``--looked`` scans,
+  and for the mean of a region in every scan, by its gradient.
 """
 
 import argparse
