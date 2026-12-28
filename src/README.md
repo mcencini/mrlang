@@ -38,6 +38,7 @@ takes one that acts on the image; `mr.admm` takes one or several of any kind.
 | `TotalVariation(axes, weight, ...)` | L1 of the gradient magnitude |
 | `LocallyLowRank(axes, weight, ...)` | singular values of image blocks, weight scaled by block size as in BART; shifted, overlapping, or with a window as in riesling |
 | `LocallySparse(axes, weight, joint_axes, ...)` | cosine transform of image blocks, coefficients shrunk together along coils or echoes: CLEAR's second penalty |
+| `SimilarPatches(axes, weight, joint_axes, ...)` | singular values of groups of similar patches, over the patches and over the contrasts or shots: PROST and HD-PROST (docs/design/similar-patches.md) |
 | `Average(prior, prior, ...)` | several priors as one, for solvers that take one: the mean of their proximal steps, as in CLEAR; close to their sum, which `mr.admm` takes as a list |
 | `NonNegative()` | real and imaginary parts at least zero |
 | `InDictionary(dictionary, axis)` | every voxel an atom of a dictionary times a number, as in CoverBLIP; not convex |
@@ -407,6 +408,15 @@ reconstruction or, as a prior, inside one:
 The match is that of a search through all atoms, most of which a bound leaves out
 ([docs/design/dictionary-matching.md](../docs/design/dictionary-matching.md)).
 
+Where maps are wanted after a reconstruction and not inside one, `mrlang.tools.PERK`
+learns them from simulated signals, for any number of parameters:
+
+    train = tools.PERK(signals, torch.stack([T1, T2], 1), noise=0.01)  # (n, K), (n, 2)
+    (T1, T2), density = train(x)
+
+Density and phase need no training. It has gradients for the images
+([docs/design/perk.md](../docs/design/perk.md)).
+
 A temporal subspace is another problem, and only ever yours to choose: no
 model, solver or compiled kernel adds one or lowers its rank. To solve in one,
 give the same `basis=B` to the model and to the encoding:
@@ -521,7 +531,7 @@ transform (Haar, db2, db4) and `mr.low_rank_threshold` the proximal operator
 of the locally-low-rank prior for an image series; `mr.Gradient` (total
 variation) is compiled too.
 
-`tools/build_modules.py` builds the modules behind `LocallyLowRank`, `LocallySparse` and
+`tools/build_modules.py` builds the modules behind `LocallyLowRank`, `LocallySparse`, `SimilarPatches` and
 `low_rank_threshold` (same toolchain as the NUFFT). It shrinks every block in
 the image's own storage, so the prior needs no extra memory: matrices with a
 shorter side up to 48 on CUDA and up to 8 on the CPU. Larger ones, gradients
