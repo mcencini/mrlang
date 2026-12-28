@@ -107,6 +107,66 @@ def separate(normal: LinearOperator) -> Separate | None:
     return kept["_separate"]
 
 
+class Apart:
+    """What makes a series of images as ``ones``, of an image each; ``axis``: the one
+    that the images are of what it takes."""
+
+    def __init__(self, ones: list[LinearOperator], axis: int) -> None:
+        self.ones, self.axis = ones, axis
+
+    @functools.cached_property
+    def block(self) -> _Block | None:
+        """The steps of a solver that makes them itself, where every image is in one
+        piece on both sides."""
+        if self.axis:
+            return None
+        return _Block([(1.0, one) for one in self.ones], 0, 0, inew=True, onew=True)
+
+
+def apart(op: LinearOperator, device: torch.device) -> Apart | None:
+    """The normal operator of a series of large images on a processor, or the adjoint of
+    their encoding, as those of one image each, where they are apart
+    (``cost::series_apart``): the coils' images of one image are held in place of all.
+    None: as it is.  So is an encoding, whose samples are most of what it takes.
+    Times: docs/design/memory-and-streams.md."""
+    if device.type != "cpu":
+        return None
+    kept = op._kept
+    if "one by one" not in kept:
+        kept["one by one"] = _one_by_one(op)
+    return kept["one by one"]
+
+
+def _one_by_one(op: LinearOperator) -> Apart | None:
+    factors = op._factors()
+    if len(factors) < 3 or op.__dict__.get("_whole"):
+        return None
+    plain = [_plain(f)[0] for f in factors]
+    if any(getattr(f, "_refilled", False) for f in plain):
+        return None  # the pattern of the next frame need not be of this kind
+    if any(type(f) is _coils.CoilKernels for f in plain):
+        return None  # every image would make the maps from them again
+    if op.ishape == op.oshape and adjoint_pair(factors[0], factors[-1]):
+        normal, image = op, op.ishape
+    else:  # which images are apart is known of the normal operator
+        turned = [f.H for f in reversed(factors)]
+        image, normal = op.oshape, _product([*factors, *turned])
+    points = max(math.prod(f.oshape) for f in factors) // max(image[0], 1)
+    if not extension().series_apart(False, points):
+        return None
+    found = _separate(normal)
+    if found is None or not found.whole or found.axes != (0,) or found.copies:
+        return None
+    if found.stride != torch.empty(found.shape, device="meta").stride():
+        return None  # an image is not in one piece
+    back, shared = len(image) - found.at, {}
+    cuts = [_cut(factors, back, t, 0, shared) for t in range(found.count)]
+    if None in cuts:
+        return None
+    ones = [_product(cut) for cut in cuts]
+    return Apart(ones, len(op.ishape) - back)
+
+
 def _separate(normal: LinearOperator) -> Separate | None:
     factors = normal._factors()
     # What only lays the image out, on either side.

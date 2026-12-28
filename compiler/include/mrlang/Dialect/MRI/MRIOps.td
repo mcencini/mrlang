@@ -592,7 +592,7 @@ def MRI_GramOp : MRI_Op<"gram", [Pure]> {
   let assemblyFormat = "$mask `,` $basis attr-dict `:` type($mask) `,` type($basis) `->` type($result)";
 }
 
-def MRI_NufftOp : MRI_Op<"nufft", [Pure]> {
+def MRI_NufftOp : MRI_Op<"nufft", [Pure, AttrSizedOperandSegments]> {
   let summary = "From an image to samples off the grid.";
   let description = [{
     The transform over `axes`, the last of the domain, to the places that
@@ -606,13 +606,21 @@ def MRI_NufftOp : MRI_Op<"nufft", [Pure]> {
     `periodic` have every sample on the image's own grid.  `centered` says
     where the origins are.  Without sizes nothing was planned, and no rule
     touches it.
+
+    `along`: weights of the samples for each term of an `mri.batch`, or their
+    adjoints.  It then reads the axis of the terms and adds them up,
+    `sum_l along_l A x_l`: a basis with a coefficient for each term.
   }];
   let arguments = (ins AnyRankedTensor:$samples, Variadic<Index>:$sizes,
+                       Variadic<MRI_LinopType>:$along,
                        DenseI64ArrayAttr:$axes, DenseI64ArrayAttr:$parity,
                        DenseI64ArrayAttr:$periodic, UnitAttr:$basis,
                        UnitAttr:$centered);
   let results = (outs MRI_LinopType:$result);
-  let assemblyFormat = "$samples `sizes` `(` $sizes `)` attr-dict `:` type($samples) `as` type($result)";
+  let assemblyFormat = [{
+    $samples `sizes` `(` $sizes `)` (`along` `(` $along^ `:` type($along) `)`)?
+    attr-dict `:` type($samples) `as` type($result)
+  }];
 }
 
 def MRI_TransferOp : MRI_Op<"transfer", [Pure]> {
@@ -671,17 +679,23 @@ def MRI_BatchOp : MRI_Op<"batch", [Pure]> {
   let assemblyFormat = "$terms attr-dict `:` type($terms) `as` type($result)";
 }
 
-def MRI_EachOp : MRI_Op<"each", [Pure]> {
+def MRI_EachOp : MRI_Op<"each", [Pure, AttrSizedOperandSegments]> {
   let summary = "One factor of an `mri.batch`, over the axis of the terms.";
   let description = [{
     With one operand every term has this same operator; else there is one for
     each term.  `repeat`: it reads the image once and has the axis in its
-    output only.  `sum`: it has it in its input only, and adds the terms up.
+    output only.  `sum`: it has it in its input only, and adds the terms up,
+    with `along` each times its own weights of the output, or their adjoint:
+    a matrix that does both in one.
   }];
-  let arguments = (ins Variadic<MRI_LinopType>:$of, UnitAttr:$repeat,
+  let arguments = (ins Variadic<MRI_LinopType>:$of,
+                       Variadic<MRI_LinopType>:$along, UnitAttr:$repeat,
                        UnitAttr:$sum);
   let results = (outs MRI_LinopType:$result);
-  let assemblyFormat = "$of attr-dict `:` type($of) `as` type($result)";
+  let assemblyFormat = [{
+    $of (`along` `(` $along^ `:` type($along) `)`)? attr-dict `:` type($of) `as`
+    type($result)
+  }];
 }
 
 //===----------------------------------------------------------------------===//
@@ -876,6 +890,12 @@ def MRI_EPGOp : MRI_Op<"epg", [AttrSizedOperandSegments,
     their intervals.  `absorption[2 * shape + (0:2), voxel]` is the semisolid pool's
     lineshape at the pulse and its derivative by B0, and
     `pulse_values[i, 9]` minus what a pulse deposits per squared radian.
+    With `dipolar` the semisolid pool also holds dipolar order, one more
+    longitudinal state of every order, which no pool exchanges with.  An interval
+    only lets it decay, by an entry that follows the others of `exchange`.  A
+    pulse takes from both orders by the exponential of a symmetric matrix:
+    `absorption[6 * shape + (0:3), voxel]` holds its entries 00, 01 and 11 in the
+    place of the lineshape, and the next three rows their derivatives by B0.
     Diffusion and flow act on all pools alike, after the operators; what flows
     in is at rest with every pool's share.  Flow's columns of `pulse_values`
     then start at 10.
@@ -913,7 +933,7 @@ def MRI_EPGOp : MRI_Op<"epg", [AttrSizedOperandSegments,
     `by_exchange`, which are laid out as those; the last row of `exchange` then
     holds the rates that the operators are the exponentials of.  For a
     derivative by B0 a row per shape follows in `absorption`, the second
-    derivative of its lineshape.
+    derivative of its lineshape, or three with `dipolar`.
 
     `repeated(start, period, repeats)` says that the pulses `[start, start + period)`
     come `repeats` times in a row, with their samples, one to four a period: these
@@ -960,7 +980,7 @@ def MRI_EPGOp : MRI_Op<"epg", [AttrSizedOperandSegments,
                        UnitAttr:$projected, I64Attr:$capacity,
                        DefaultValuedAttr<I64Attr, "0">:$spread,
                        DefaultValuedAttr<I64Attr, "1">:$pools,
-                       UnitAttr:$semisolid, UnitAttr:$formed);
+                       UnitAttr:$semisolid, UnitAttr:$dipolar, UnitAttr:$formed);
   let assemblyFormat = [{
     `pulses` `(` $pulse_ints `,` $pulse_values `)`
     `samples` `(` $sample_ints `,` $sample_times `,` $factors `)`

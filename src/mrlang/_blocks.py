@@ -41,7 +41,7 @@ from ._autograd import apart, live, tracked
 from ._field import Strained
 from ._linop import LinearOperator
 from ._precond import bind, chosen, held
-from ._solvers import _check_untransformed, _inner, _one_prior, _steps, max_eig
+from ._solvers import _check_untransformed, _inner, _one_prior, _steps, max_eig, square
 from ._solvers import _fixed as _fixed_prior
 from ._tape import LinearSolve
 
@@ -222,6 +222,7 @@ class ProximalBlock(nn.Module):
     def forward(self, state, normal, last: bool = False):
         """The state after one more iteration; after the ``last``, only ``output``
         may read it."""
+        square(normal)
         return self._advance(state, normal, last)
 
     #: What of a state a step may read after it has called a prior: these arrays

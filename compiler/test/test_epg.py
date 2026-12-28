@@ -18,7 +18,11 @@ sys.path[:0] = [str(SRC), str(SRC / "tests")]
 import mrlang as mr  # noqa: E402
 from mrlang import _compile, _epg  # noqa: E402
 from mrlang._runtime import kernel  # noqa: E402
-from test_models import off_the_textbook  # noqa: E402
+from test_models import (  # noqa: E402
+    off_the_textbook,
+    random_mixture,
+    random_simulation,
+)
 
 
 @pytest.fixture()
@@ -187,7 +191,9 @@ def test_a_period_as_one_matrix(card_version, shaped, turns, coefficients, unkno
 
 
 @pytest.mark.parametrize("wrt", [(), ("T1", "T2"), ("B1",)])
-@pytest.mark.parametrize("what", ["", "flow and diffusion", "pool B", "bound pool"])
+@pytest.mark.parametrize(
+    "what", ["", "flow and diffusion", "pool B", "bound pool", "dipolar pool"]
+)
 @pytest.mark.parametrize("name", ["one axis", "mrf", "shaped"])
 def test_the_way_back_agrees(monkeypatch, tmp_path, name, what, wrt):
     """The card's gradient by the train and the tissue, whose states are dephased in
@@ -235,6 +241,9 @@ def test_the_way_back_agrees(monkeypatch, tmp_path, name, what, wrt):
         "poolC",
         "poolC shims D v",
         "poolE D v",
+        "bound dipolar",
+        "pools dipolar",
+        "bound dipolar D v",
     ],
 )
 @pytest.mark.parametrize("steady", [False, True])
@@ -245,6 +254,8 @@ def test_registers_and_vectors_agree_with_a_field(card_version, name, steady, si
     lengths = 12.0 if steady else torch.linspace(9, 14, 30)
     if "shape" in name:
         geometry |= dict(shape=mr.PulseShape.sinc(2.0), slice_samples=3)
+    if "dipolar" in name:
+        geometry["shape"] = mr.PulseShape.sinc(2.0).off_resonance((0, 3e3), (1, 9))
     s = mr.MRF(torch.linspace(5, 70, 30), lengths, TI=20.0, **geometry)
     known = {}
     if "shims" in name:
@@ -289,6 +300,8 @@ def test_registers_and_vectors_agree_with_a_field(card_version, name, steady, si
             "bound_exchange": torch.linspace(3, 9, n),
             "bound_T1": torch.linspace(500, 900, n),
         }
+    if "dipolar" in name:
+        maps["bound_T1D"] = torch.linspace(1, 12, n)
     B = torch.randn(5, s.tables.samples, dtype=torch.complex64)
     M = s.operator((n,), *maps, basis=B, known=known)
     x = M.initial(1.0, **maps)
@@ -357,13 +370,14 @@ def test_balanced_trains_keep_one_order(card_version, coefficients):
 
 
 @pytest.mark.parametrize("size", [(16, 0), (16, 16)])
-def test_random_trains_on_a_card_are_the_textbook_ones(card_version, size):
+@pytest.mark.parametrize("simulation", [random_simulation, random_mixture])
+def test_random_trains_on_a_card_are_the_textbook_ones(card_version, size, simulation):
     """The trains of test_models.py, the orders in registers."""
     card_version["size"], card_version["on"] = size, True
     first, last = map(int, os.environ.get("MRLANG_TRAINS", "0:80").split(":"))
     wrong = []
     for seed in range(first, last):
-        errors = off_the_textbook(seed)
+        errors = off_the_textbook(seed, simulation=simulation)
         if not all(e < (3e-5 if k == "signal" else 5e-4) for k, e in errors.items()):
             wrong.append((seed, errors))
     assert not wrong, wrong[:5]

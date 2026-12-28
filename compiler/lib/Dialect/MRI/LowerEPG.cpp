@@ -33,6 +33,7 @@
 //   exchanging pools                  _pools.py and _layout_complex.hpp
 //                                     (relax_pools, SATURATES in pulse);
 //                                     formed here from runtime/pools.h
+//   dipolar order, in no BlochSim     docs/design/dipolar-order.md
 //   rotation of a shaped pulse        _layout_complex.hpp, rotate_spinor and
 //                                     the table read in pulse
 //
@@ -154,16 +155,23 @@ inline Symbol where_(const Mask &which, const Symbol &a, const Symbol &b) {
 
 inline Symbol exact_exp(const Symbol &x) { return {emit->expAndExpm1(x.value()).first}; }
 inline Symbol exact_sqrt(const Symbol &x) {
+  auto noted = [&](Value root) -> Symbol {
+    mrlang::mri::Math plain = *emit;
+    plain.tape = nullptr;
+    if (emit->tape)
+      emit->note(root, {{x.v, Tape::TIMES, plain.div(plain.cst(0.5), root)}});
+    return {root};
+  };
   if (emit->lanes > 1)
-    return {emit->b.create<math::SqrtOp>(emit->loc, x.value())};
+    return noted(emit->b.create<math::SqrtOp>(emit->loc, x.value()));
   // By name: math.sqrt becomes a library call on a card.
   auto name = emit->b.getStringAttr(emit->real.isF32() ? "llvm.sqrt.f32" : "llvm.sqrt.f64");
-  return {emit->b
-              .create<LLVM::CallIntrinsicOp>(emit->loc, TypeRange{emit->real}, name,
-                                             ValueRange{x.value()},
-                                             LLVM::FastmathFlagsAttr::get(
-                                                 emit->b.getContext(), {}))
-              .getResult(0)};
+  return noted(emit->b
+                   .create<LLVM::CallIntrinsicOp>(emit->loc, TypeRange{emit->real}, name,
+                                                  ValueRange{x.value()},
+                                                  LLVM::FastmathFlagsAttr::get(
+                                                      emit->b.getContext(), {}))
+                   .getResult(0));
 }
 inline Symbol exact_sin(const Symbol &x) {
   return x.v ? Symbol{emit->sincos(x.v).first} : x;
@@ -206,8 +214,9 @@ public:
         wrt(op.getWrt().begin(), op.getWrt().end()),
         sets(op.getPhased() ? 2 : 1), parts(1 + wrt.size()),
         pools(op.getExchange() ? op.getPools() : 1),
-        semisolid(op.getExchange() && op.getSemisolid()), banks(sets * pools),
-        comps(sets * parts * (3 * pools + semisolid)),
+        semisolid(op.getExchange() && op.getSemisolid()),
+        dipolar(semisolid && op.getDipolar()), banks(sets * pools),
+        comps(sets * parts * (3 * pools + semisolid + dipolar)),
         spread(unroll ? op.getSpread() : 0),
         looped(unroll && !spread && !inRegisters()),
         tabled(!unroll || looped || (unroll && !spread && op.getTotals())),
@@ -270,7 +279,8 @@ private:
     }
     b.create<memref::StoreOp>(loc, v, buffer, ValueRange{m.index(at)});
   }
-  /// Pools that precess follow each other as further pairs of sets.
+  /// Pools that precess follow each other as further pairs of sets, then come the
+  /// semisolid one and last its dipolar order.
   int component(int set, int part, int which) const {
     return (set * parts + part) * 3 + which;
   }
@@ -494,7 +504,7 @@ private:
   /// What an interval does to a group of pools: see `pools` of mri.epg.
   int longitudinal() const { return pools + semisolid; }
   int width() const {
-    return longitudinal() * (longitudinal() + 1) + 2 * pools * pools;
+    return longitudinal() * (longitudinal() + 1) + 2 * pools * pools + dipolar;
   }
   int derivative(int part) const { // of the operators; 0 is none
     int64_t of = part > 0 ? wrt[part - 1] : 0;
@@ -511,6 +521,8 @@ private:
       n += derivative(t) > 0;
     return n;
   }
+  void saturate(Value power, Value angle, Value flip, ArrayRef<Value> lines,
+                ArrayRef<Value> slopes);
   template <class F> void closedForms(F &&body);
   void formOperators(Value seconds);
   void formSampled(Value seconds);
@@ -618,7 +630,7 @@ private:
   Value voxels;
   SmallVector<int64_t> wrt;
   int sets, parts, pools;
-  bool semisolid;
+  bool semisolid, dipolar;
   int banks, comps;
   int64_t spread;
   bool looped;
@@ -640,7 +652,8 @@ private:
   Value winding;            // GPU: { cos, sin } of one order; else of each
   Value mix, mixed; // cells: operators of the interval; of a sample, summed
   Value rests;      // cells: what every pool holds at rest, by block
-  Value absorb;     // cells: what the semisolid pool keeps, by B1, by B0
+  Value absorb;     // cells: what the semisolid pool keeps, by B1, by B0; with
+                    // dipolar order each the entries 00, 01 and 11 of a matrix
   // On the way back.
   DenseMap<std::pair<Value, int64_t>, Value> written; // cells, while on the tape
   DenseMap<int64_t, Value> columns;                   // of the row on the tape
@@ -1108,12 +1121,12 @@ template <class F> void Emitter::closedForms(F &&body) {
     else
       with(kind, mrlang::Multi<2, Symbol>{});
   };
-  if (semisolid && pools > 1)
-    of(mrlang_pools::Pools<1, true>{});
+  if (dipolar)
+    pools > 1 ? of(mrlang_pools::Pools<1, 2>{}) : of(mrlang_pools::Pools<0, 2>{});
   else if (semisolid)
-    of(mrlang_pools::Pools<0, true>{});
+    pools > 1 ? of(mrlang_pools::Pools<1, 1>{}) : of(mrlang_pools::Pools<0, 1>{});
   else
-    of(mrlang_pools::Pools<1, false>{});
+    of(mrlang_pools::Pools<1, 0>{});
 }
 
 // Which form three pools' exponential takes cannot be decided here: whoever
@@ -1152,6 +1165,8 @@ void Emitter::formOperators(Value seconds) {
       put(n * n + n + 2 * i, f.at[i / m_][i % m_].re);
       put(n * n + n + 2 * i + 1, f.at[i / m_][i % m_].im);
     }
+    if constexpr (P::DIPOLAR)
+      put(P::ENTRIES - 1, exact_exp(rates.dipolar * time));
   });
 }
 
@@ -1193,6 +1208,14 @@ template <class F> void Emitter::growing(Value dt, F &&entry, bool across) {
           }
         put(from + 2 * (i * pools + j), re), put(from + 2 * (i * pools + j) + 1, im);
       }
+    if (dipolar && !across) {
+      Value sum;
+      for (auto [r, e] : terms) {
+        Value each = m.mul(rate(r + w - 1), entry(e + w - 1));
+        sum = sum ? m.add(sum, each) : each;
+      }
+      put(w - 1, sum);
+    }
   }
 }
 
@@ -1229,10 +1252,19 @@ void Emitter::formSampled(Value seconds) {
 }
 
 /// Relaxation and exchange of one order, `x` as in `step` for every pool and
-/// `z` the semisolid one per set and part.
+/// `z` the semisolid one per set and part, then its dipolar order.
 void Emitter::exchange(SmallVectorImpl<Triple> &x, SmallVectorImpl<Value> &z,
                        bool zeroth) {
   int n = longitudinal(), w = width();
+  // Tangents first: they need the state before it decays.
+  for (int set = 0; dipolar && set < sets; ++set)
+    for (int t = parts - 1; t >= 0; --t) {
+      Value *y = &z[(sets + set) * parts];
+      Value v = m.mul(y[t], get(mix, w - 1));
+      if (int block = derivative(t))
+        v = m.mad(y[0], get(mix, block * w + w - 1), v);
+      y[t] = v;
+    }
   SmallVector<Triple> x0(x.begin(), x.end());
   SmallVector<Value> z0(z.begin(), z.end());
   auto along = [&](int pool, int set, int t) {
@@ -1310,8 +1342,33 @@ void Emitter::orders(const Pulse &q, bool frame, bool zeroth,
   }
   if (!semisolid)
     return;
-  if (velocity || diffusion)
-    along(q, inflow, z, order, rest(pools));
+  if (velocity || diffusion) {
+    const int half = sets * parts;
+    SmallVector<Value> held(z.begin(), z.begin() + half), order2(z.begin() + half, z.end());
+    along(q, inflow, held, order, rest(pools));
+    if (dipolar) // of which there is none at rest
+      along(q, false, order2, order, {});
+    z = held, z.append(order2);
+  }
+  if (dipolar) {
+    for (int set = 0; set < sets; ++set) {
+      const int one = set * parts, two = (sets + set) * parts;
+      auto turned = [&](int t, int from) -> Pair { // by a symmetric matrix
+        Value a = get(absorb, from), c = get(absorb, from + 1), d = get(absorb, from + 2);
+        return {m.mad(a, z[one + t], m.mul(c, z[two + t])),
+                m.mad(c, z[one + t], m.mul(d, z[two + t]))};
+      };
+      for (int t = parts - 1; t >= 0; --t) {
+        auto [v, u] = turned(t, 0);
+        if (t > 0 && (wrt[t - 1] == B1 || wrt[t - 1] == B0)) {
+          auto [dv, du] = turned(0, wrt[t - 1] == B1 ? 3 : 6);
+          v = m.add(v, dv), u = m.add(u, du);
+        }
+        z[one + t] = v, z[two + t] = u;
+      }
+    }
+    return;
+  }
   Value kept = get(absorb, 0);
   for (int set = 0; set < sets; ++set)
     for (int t = parts - 1; t >= 0; --t) {
@@ -2132,18 +2189,26 @@ Emitter::Pulse Emitter::arrive(Value i, Value flags) {
       if (op.getShims())
         angle = m.select(flag(flags, ARRAY), flip, angle);
       // Where on the lineshape a pulse is played goes with its shape.
-      Value at = m.imul(asIndex(table(op.getPulseInts(), i, 5)), m.index(2));
-      Value line = gather(op.getAbsorption(), {at});
-      Value slope = gather(op.getAbsorption(), {m.iadd(at, m.index(1))});
-      m.note(line, {{b0, Tape::TIMES, slope}});
-      if (m.tape && by(B0)) { // the slopes' own follow all lines
-        Value shapes = b.create<arith::DivUIOp>(
-            loc, b.create<memref::DimOp>(loc, op.getAbsorption(), 0), m.index(3));
-        Value bend = gather(op.getAbsorption(),
-                            {m.iadd(m.imul(shapes, m.index(2)),
-                                    asIndex(table(op.getPulseInts(), i, 5)))});
-        m.note(slope, {{b0, Tape::TIMES, bend}});
+      const int64_t each = dipolar ? 3 : 1;
+      Value shape = asIndex(table(op.getPulseInts(), i, 5));
+      Value at = m.imul(shape, m.index(2 * each));
+      SmallVector<Value> lines, slopes;
+      for (int64_t c = 0; c < each; ++c) {
+        Value line = gather(op.getAbsorption(), {m.iadd(at, m.index(c))});
+        Value slope = gather(op.getAbsorption(), {m.iadd(at, m.index(each + c))});
+        m.note(line, {{b0, Tape::TIMES, slope}});
+        if (m.tape && by(B0)) { // the slopes' own follow all lines
+          Value shapes = b.create<arith::DivUIOp>(
+              loc, b.create<memref::DimOp>(loc, op.getAbsorption(), 0), m.index(3 * each));
+          Value from = m.iadd(m.imul(shapes, m.index(2 * each)), m.imul(shape, m.index(each)));
+          m.note(slope, {{b0, Tape::TIMES,
+                          gather(op.getAbsorption(), {m.iadd(from, m.index(c))})}});
+        }
+        lines.push_back(line), slopes.push_back(slope);
       }
+      if (dipolar)
+        return saturate(power, angle, flip, lines, slopes);
+      Value line = lines[0], slope = slopes[0];
       Value deposit = m.mul(power, m.mul(angle, angle));
       Value kept = m.expAndExpm1(m.neg(m.mul(deposit, line))).first;
       set(absorb, kept, 0);
@@ -2204,6 +2269,47 @@ Emitter::Pulse Emitter::arrive(Value i, Value flags) {
     }
   }
   return q;
+}
+
+/// `absorb` for a pool with dipolar order.  The pulse deposits `power` times the
+/// squared `angle`, and `lines` are the entries of the matrix that takes from the
+/// two orders per unit of it: what they keep is an exponential.
+void Emitter::saturate(Value power, Value angle, Value flip, ArrayRef<Value> lines,
+                       ArrayRef<Value> slopes) {
+  mrlang::symbolic::Emitting scope(m);
+  // The entries, then their derivatives by B1 and by B0 where they are asked for,
+  // and where in `absorb` what is made of them goes.
+  Value deposit = m.neg(m.mul(power, m.mul(angle, angle)));
+  SmallVector<Symbol> given;
+  SmallVector<int64_t> to{0};
+  auto times = [&](Value by, ArrayRef<Value> entries) {
+    for (Value entry : entries)
+      given.push_back({m.mul(by, entry)});
+  };
+  times(deposit, lines);
+  if (by(B1))
+    times(m.mul(m.cst(-2.0), m.mul(power, m.mul(angle, flip))), lines), to.push_back(3);
+  if (by(B0))
+    times(deposit, slopes), to.push_back(6);
+  auto with = [&](auto number) {
+    using N = decltype(number);
+    using Split = mrlang_pools::Parts<N>;
+    N entries[3];
+    for (int c = 0; c < 3; ++c)
+      entries[c] = Split::make([&](int part) {
+        return size_t(part) < to.size() ? given[part * 3 + c] : Symbol{};
+      });
+    const auto kept = mrlang_pools::exponential(mrlang_pools::Matrix<N, 2>{
+        {{entries[0], entries[1]}, {entries[1], entries[2]}}});
+    const N out[] = {kept.at[0][0], kept.at[0][1], kept.at[1][1]};
+    for (int c = 0; c < 3; ++c)
+      Split::split(out[c], [&](int part, const Symbol &v) {
+        if (size_t(part) < to.size())
+          set(absorb, v.value(), to[part] + c);
+      });
+  };
+  // A direction that is not asked for is zero, and nothing is written for it.
+  to.size() == 1 ? with(Symbol{}) : with(mrlang::Multi<2, Symbol>{});
 }
 
 /// The states from before pulse `i` to after it.
@@ -2408,9 +2514,9 @@ void Emitter::run(Value voxelStart) {
       set(mixed, m.cst(0.0), i);
     if (velocity)
       rests = cell(blocks() * longitudinal());
-    absorb = cell(3);
-    for (int64_t i = 0; i < 3; ++i)
-      set(absorb, m.cst(i == 0 ? 1.0 : 0.0), i);
+    absorb = cell(dipolar ? 9 : 3);
+    for (int64_t i = 0; i < (dipolar ? 9 : 3); ++i)
+      set(absorb, m.cst(i == 0 || (dipolar && i == 2) ? 1.0 : 0.0), i);
   }
   if (op.getProfile()) {
     shaped = cell(2 * SHAPED);

@@ -53,7 +53,14 @@ jobs:
             Mathlib.Tactic.LinearCombination \
             Mathlib.Algebra.BigOperators.Fin \
             Mathlib.Algebra.GeomSum \
-            Mathlib.Analysis.SpecialFunctions.Complex.Log
+            Mathlib.Analysis.SpecialFunctions.Complex.Log \
+            Mathlib.Probability.Variance \
+            Mathlib.LinearAlgebra.Matrix.PosDef \
+            Mathlib.Data.Real.StarOrdered \
+            Mathlib.Data.Matrix.ColumnRowPartitioned \
+            Mathlib.Data.Matrix.Block \
+            Mathlib.Analysis.Calculus.FDeriv.Prod \
+            Mathlib.Analysis.Calculus.FDeriv.Comp
           lake build
           lake env lean MriVerification.lean
           lake env lean MriVerification/PlaceLanes.lean

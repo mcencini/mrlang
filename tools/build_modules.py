@@ -13,6 +13,7 @@ series seen by unknown coils (runtime/series.h), trains that repeat
 a matrix a voxel (runtime/voxel_basis.h),
 low rank among similar patches (runtime/similar.h),
 regression with kernels (runtime/perk.h),
+draws of noise and covariances (runtime/moments.h),
 gradient design (runtime/design) and the calls from Python (runtime/python).
 Each is one small library per CPU instruction level and, with NVCC set to
 NVIDIA's compiler, one for CUDA; gradient design and the calls run on the host
@@ -69,6 +70,7 @@ MODULES = (
     "voxel_basis",
     "similar",
     "perk",
+    "moments",
     "trains",
     "rules",
 )

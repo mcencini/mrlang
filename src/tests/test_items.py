@@ -5,7 +5,7 @@ import math
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _items, _layout, priors
+from mrlang import _apply, _items, _layout, priors
 from mrlang._call import extension
 
 FRAMES = 5
@@ -240,3 +240,62 @@ def test_sets_of_maps_go_with_an_entry_of_other_axes_each(how):
     inner = torch.vdot(A(x).flatten(), y.flatten())
     assert abs(inner - torch.vdot(x.flatten(), A.H(y).flatten())) < 1e-4 * abs(inner)
     close(A.N(x), A.H(A(x)), 5e-3)
+
+
+class _Always:
+    """The rules of ``runtime/common/cost.h``, but every series an image at a time."""
+
+    def __getattr__(self, name):
+        return (lambda *_: True) if name == "series_apart" else getattr(REAL, name)
+
+
+REAL = extension()
+
+
+@pytest.mark.parametrize("seed", range(3))
+@pytest.mark.parametrize("kind", ["planes", "bfloat16", "volumes", "kernels"])
+def test_a_series_an_image_after_the_other(kind, seed, monkeypatch):
+    """Its products and solves are those of all images together."""
+    A, cpu = problem(kind), torch.device("cpu")
+    x, y = cplx(*A.ishape, seed=seed), cplx(*A.oshape, seed=seed)
+    prior = priors.L1(0.05, joint_axes=(0,))
+
+    def made(A):
+        added = x.clone()
+        started = _native_added(A.N, x, added)
+        return (
+            *(A(x), A.H(y), A.N(x), started),
+            mr.fista(A.N, A.H(y), prior, iters=4, step=0.1),
+            mr.cg(A.N, A.H(y), iters=4, lam=0.1),
+        )
+
+    whole = made(A)
+    assert _items.apart(A.N, cpu) is None  # too small to pay
+    monkeypatch.setattr(_items, "extension", _Always)
+    A = problem(kind)
+    for a, b in zip(made(A), whole, strict=True):
+        close(a, b, 1e-5)
+    for op in (A.N, A.H):
+        found = _items.apart(op, cpu)
+        assert found is None if kind == "kernels" else len(found.ones) == FRAMES
+    assert _items.apart(A, cpu) is None
+
+
+def _native_added(op, x, onto):
+    """``onto + op(x)``, as a sum of operators makes it."""
+    y = _apply._run(op, x, onto, add=True)
+    return y if y.data_ptr() == onto.data_ptr() else onto + y
+
+
+def test_large_images_of_a_series_go_one_by_one():
+    maps, mask = cplx(3, 48, 120, 128), (rand(3, 1, 120, 128) < 0.5).float()
+    A = mr.Sense(maps, mask=mask, image_shape=(3, 48, 120, 128))
+    cpu = torch.device("cpu")
+    assert len(_items.apart(A.N, cpu).ones) == 3
+    alike = mr.Sense(maps, mask=mask[:1], image_shape=(3, 48, 120, 128))
+    x = cplx(3, 48, 120, 128)
+    for op in (A, alike):
+        got = op.N(x)
+        for t in range(3):
+            m = mask[t if op is A else 0]
+            close(got[t], mr.Sense(maps, mask=m, image_shape=maps.shape[1:]).N(x[t]))

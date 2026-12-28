@@ -213,14 +213,14 @@ The identities behind the rules are proved for all sizes in
 | `VolumeIntoPlanes` | `alike_along_axes` for the transforms | yes |
 | `CoilEnergy` | `coil_energy`, `shared_coil_energy` | yes |
 | `WeightsAround` | `weights_around`, `weights_around_real` | yes |
-| `SubspaceGram` | `gram_paired_rewrite`, `gram_once_rewrite` | yes |
+| `SubspaceGram` | `gram_paired_rewrite`, `gram_once_rewrite`, `gram_of_a_sample` | yes, also a basis that varies along the samples |
 | `SideBySide` | `mask_leaves_the_sum` | yes, the forward direction |
 | `CarryWeights`, `OwnNormal`, `ZeroProduct`, `ProductIntoItems` | by definition of what they write | yes |
 | `ShortTransforms` | `fold_places`, `fold_both`, `phase_between_goes`, `rooted` | yes |
 | `SlicesTogether` | `fold_places` with a shift for each slice | yes |
 | `NufftNormal` | `zero_filled`, `on_the_grid`, `by_parity`, `half_a_frequency` | yes |
 | `KernelsIntoMaps` | `kernels_into_maps`, `lattice_changes_nothing` | yes |
-| `SumIntoSamples` | none yet | not yet |
+| `SumIntoSamples` | `terms_into_the_basis` | yes |
 
 Operators are linear over the real numbers only in these proofs, as the
 derivative of a model with real parameters is no more than that.
@@ -241,8 +241,10 @@ without a basis, and each axis is zero-filled, taken by parity or on the grid
 already. What the grid's frequencies are multiplied by (`mri.transfer`) is the exact
 sum over the samples; the frontend computes it by gridding, to its tolerance. For
 `KernelsIntoMaps` the kernels are random ones on a pattern, with and without slices.
-`SumIntoSamples` is not covered: the `mri.nufft` it writes does not say which
-weights became its basis, so the product alone has no meaning to compare.
+For `SumIntoSamples` the terms have weights of their own on the samples, or on both sides,
+beside weights they share. `mri.nufft` and `mri.each` take the weights of the terms as an
+operand, and the sum over them is what is compared. The matrices `src/mrlang/_beside.py`
+makes for it are compared with the sums of the terms too.
 
 The check found six wrong cases, all repaired with it. The first five were not
 reached by the defaults of the frontend:
@@ -328,15 +330,87 @@ Signal models (`mri.epg`) have the same kind of check: `test_random_trains_are_t
 in `src/tests/test_models.py` plays random trains (pulses, waits, gradients that may take
 no time, samples, spoilers and inversions in any order) to random tissue and compares the
 signal and its derivatives by T1, T2, B1, off-resonance, inversion efficiency and diffusion
-with a textbook simulation in double precision; `compiler/test/test_epg.py` does so for
+with a textbook simulation in double precision.  A second one has up to four pools that
+exchange with free water, a bound pool, spins that move along the gradient, and pulses
+with a shape; half of its trains have those.  `compiler/test/test_epg.py` does the same for
 the card's version of the kernel.  `MRLANG_TRAINS=first:last` takes others.  4,000 trains found
 one fault: the field was read off the samples, which holds only where order and time
-grow together, although some gradients took no time.
+grow together, although some gradients took no time.  10,000 with pools, motion and shaped
+pulses found none.
 
 Not checked: the spreading itself (`test_nufft_on_host.py` compares it with direct sums),
-models with exchanging pools, flow and shaped pulses on random trains (fixed ones are
-compared with BlochSim), what NVIDIA's compiler makes of a card's kernels, and that threads do not
-write to the same place where the result happens to be right.
+models with fresh spins that flow in, slices of several positions and transmit arrays on
+random trains (fixed ones are compared with BlochSim), what NVIDIA's compiler makes of a
+card's kernels, and that threads do not write to the same place where the result happens
+to be right.
+
+## Uncertainty of a reconstruction
+
+`Uncertainty.lean` proves what the propagation of uncertainty (issue #230) rests on, for
+any finite sizes. Everything is in real coordinates: a complex number is its real part
+and its imaginary part, a variance is that of one quadrature, and the transpose is the
+one of the real inner product. A source has one identity, so branches that read it share
+its draw. Expectations are integrals over a probability space, and what they need
+is asked for: second moments that exist, and nothing of the distribution.
+
+| Statement | Theorem | Needs |
+|---|---|---|
+| the covariance behind an affine program is `J C J^T` | `covariance_pushforward`, `first_order_is_exact` | second moments |
+| a joint covariance is symmetric and has no negative variance | `covariance_symmetric`, `covariance_positive` | second moments |
+| `C = L L^T` need not be formed | `factor_pushforward` | |
+| outputs of one source have blocks between them; branches joined again have two cross terms | `fork`, `join`, `branches` | |
+| parts may be added only for sources without a covariance between them | `independent_sources`, `a_shared_source_is_not_two` (0, and not 2) | |
+| complex programs on complex covariances, whitening | `circular_noise`, `quadrature_variance`, `coil_factor`, `complex_second_moment`, `whitening` | noise whose quadratures are alike and uncorrelated within each coil |
+| stages one after the other pass on the whole covariance | `stages` | derivatives at the point |
+| the variance of a region takes one product with `J^T` | `forward_is_backward`, `task_variance`, `task_variance_of_a_factor` | |
+| the gradient of `w -> <J^T w, v>` is `J v` at every `w`: a backward pass gives the forward one | `transpose_of_a_transpose`, `chain_backward` | |
+| chosen outputs or pairs of them give those entries of the whole, and a block of them is a covariance | `chosen_outputs`, `chosen_pairs`, `chosen_block_positive` | |
+| the mean of `v v^T` over probes, not centred, has no bias | `probe`, `probes_unbiased` | probes with second moments of one |
+| that estimate has no negative variance, whatever the probes were | `estimate_positive` | |
+| sums and centred moments of parts merge exactly | `parts_add`, `one_more`, `merge_means`, `merge_comoments` | parts that are not empty |
+| centred moments of repeats over `K - 1` have no bias, for nonlinear programs too | `repeats_unbiased` | repeats that are uncorrelated |
+
+`Sensitivities.lean` has the derivatives of a converged solution. That the result solves
+the equation for all inputs nearby, that it has a derivative and that the system can be
+solved are assumptions; no solver is proved to converge.
+
+| Statement | Theorem |
+|---|---|
+| a solution of `G(x, z) = 0`: `A x' + B = 0` | `tangent_equation` |
+| a proximal step that changes nothing any more: `x' = P_x x' + P_z` | `fixed_point_equation` |
+| forward takes one solve a direction, backward one with the transpose | `tangent_solve`, `adjoint_solve`, `symmetric_solve` |
+| the error of a sensitivity is at most its residual over the least curvature | `residual_bound` |
+| what Gauss-Newton leaves out: a solve with the residual's curvature | `without_curvature` |
+| the covariance of a regularized fit is `H - H Q H`, and not the inverse Hessian `H` | `regularized_covariance` |
+
+These are statements on numbers without rounding, for the covariance that is given and
+the derivative at one point. They do not say that a scanner's noise is so, how far a few
+probes are from their mean, how good first order is, or that a derivative the frontend
+computes is the one of the program: the last is a comparison with the compiled code,
+which comes with the native functions. No compiled code is tied to them yet.
+
+## Products put together from passes
+
+`runtime/common/compose.h` plans the passes of a product that has no kernel (#215, #225).
+What it relies on is proved in `Passes.lean`, for all sizes:
+
+| In `compose.h` | Theorem |
+| --- | --- |
+| `windows`: arrays kept only where they are not zero and are read | `only_the_window` |
+| a zero-fill or crop is no pass | `weights_through_a_shift` |
+| `sampled`: a transform changes places with samples picked along other axes | `axes_apart` |
+| `parts`: images that never meet are done one part after the other | `parts_in_turn` |
+| `terms`: terms with the same factors are more images of one product | `terms_are_images` |
+| arrays that live at the same time do not meet | `placed_apart`, `others_stay` |
+| `stays`: passes that write where they read | `in_place` |
+| samples and their adjoint, each place written once | `collect_is_the_adjoint` |
+| a roll is up to eight copies | `roll_is_two_boxes` for one axis |
+| centred transforms by signs, and the sign in their scale | `centred` |
+
+A number goes to the last pass as in `real_number_moves`; a complex one stays a weight, as
+it may not pass a real part (`complex_number_does_not_move`). The theorems do not read the C++:
+that `parts` finds the images that hang together, and that no index goes wrong on the way,
+is what the random products of `src/tests/test_composed.py` are for.
 
 ## Reproducing proof checks
 
@@ -358,6 +432,7 @@ lake exe cache get Mathlib.Data.Complex.Module \
   Mathlib.Data.Complex.BigOperators Mathlib.Tactic.LinearCombination \
   Mathlib.Analysis.SpecialFunctions.Trigonometric.Basic \
   Mathlib.Algebra.BigOperators.Fin Mathlib.Algebra.GeomSum \
+  Mathlib.Data.Matrix.Block \
   Mathlib.Analysis.SpecialFunctions.Complex.Log
 lake build
 lake env lean MriVerification.lean

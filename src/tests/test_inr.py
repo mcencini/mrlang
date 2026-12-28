@@ -49,7 +49,7 @@ def test_any_number_of_threads_makes_the_same_image():
     try:
         torch.set_num_threads(1)
         assert torch.equal(G(theta), x)
-        assert close(G.linearize(theta).H(s), slope) < 1e-5
+        assert close(G.linearize(theta).H(s), slope) < 2e-5  # as above
     finally:
         torch.set_num_threads(threads)
 

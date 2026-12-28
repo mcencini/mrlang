@@ -20,13 +20,15 @@ the sum of the normal operators of its rows, each in its own fused form.
 from __future__ import annotations
 
 import itertools
+import math
 from collections.abc import Sequence
 from numbers import Number
 
 import torch
 
 from ._autograd import remember, remember_adjoint
-from ._linop import LinearOperator, _Compose, _product
+from ._call import extension
+from ._linop import LinearOperator, RealPart, _Adjoint, _Compose, _product
 
 
 def _plain(value) -> float | complex:
@@ -192,13 +194,16 @@ class _Block(LinearOperator):
         terms = [(abs(a) ** 2, t.N) for a, t in self.terms]
         return _Block(terms, self.iaxis, self.iaxis, self.inew, self.inew)
 
-    def _apply_native(self, x: torch.Tensor, run=None) -> torch.Tensor:
+    def _apply_native(self, x: torch.Tensor, run=None, into=None) -> torch.Tensor:
+        """``into``: where the parts of the output go."""
         if self.oaxis is None:
             return self._summed(x, run)
         if run is None:
             from ._apply import _run as run
 
-        out = torch.empty(self.oshape, dtype=x.dtype, device=x.device)
+        out = into
+        if out is None:
+            out = torch.empty(self.oshape, dtype=x.dtype, device=x.device)
         for (a, op), ipart, opart in zip(
             self.terms, self._iparts, self._oparts, strict=True
         ):
@@ -349,6 +354,190 @@ def _normals(terms: list[tuple[float | complex, LinearOperator]]) -> LinearOpera
         done = len(terms) - len(rest)
         for part in itertools.chain(*new[: done if done > 1 else 0]):
             part._kept.pop("N", None)
+    return out
+
+
+class _MovedBlock(LinearOperator):
+    """Blocks whose parts are read from, or written to, where a ``Permute`` before or
+    behind them has the entries: frames made one after the other and stored coils
+    first.  The output is there once, not once more in another order."""
+
+    _native = True
+    _any_precision = True
+
+    def __init__(self, block: _Block, before: list, behind: list) -> None:
+        self.block, self.terms = block, block.terms
+        self.before, self.behind = before, behind  # in order of application
+        self.ishape = (before or [block])[0].ishape
+        self.oshape = (behind or [block])[-1].oshape
+
+    @property
+    def _label(self) -> str:
+        return f"{self.block._label}, each where its entries lie"
+
+    def _name(self) -> str:
+        parts = [*reversed(self.behind), self.block, *reversed(self.before)]
+        return " @ ".join(f._name() for f in parts)
+
+    def _reversed(self) -> LinearOperator:
+        moves = [f.H for f in reversed(self.behind)], [
+            f.H for f in reversed(self.before)
+        ]
+        return _MovedBlock(self.block._reversed(), *moves)
+
+    def _seen(self, x: torch.Tensor) -> torch.Tensor:
+        """The input as the blocks take it, without a copy."""
+        for f in self.before:
+            x = f.H._looked_at(x)
+        return x
+
+    def _placed(self, out: torch.Tensor) -> torch.Tensor:
+        """The output as the blocks leave it."""
+        for f in reversed(self.behind):
+            out = f._looked_at(out)
+        return out
+
+    def _apply_native(self, x: torch.Tensor, run=None) -> torch.Tensor:
+        x = self._seen(x)
+        if not self.behind:
+            return self.block._apply_native(x, run)
+        out = torch.empty(self.oshape, dtype=x.dtype, device=x.device)
+        self.block._apply_native(x, run, self._placed(out))
+        return out
+
+
+def _whole_real(f: LinearOperator):
+    """The ``RealPart`` that ``f`` or its adjoint is, if it takes every entry."""
+    part = f.op if isinstance(f, _Adjoint) else f
+    fits = type(part) is RealPart and part.count == part.ishape[0]
+    return part if fits and getattr(part, "_live", None) is None else None
+
+
+def _real_inside(block: _Block, real: LinearOperator, between: list, ahead: bool):
+    """``block`` with the real part ``real`` taken by each term of its part, or None.
+    ``between``: the moves of axes that lie between the two; ``ahead``: whether the
+    images are the input.  Then there is one real image at a time, not a series."""
+    from ._shape import Reshape
+
+    if not ahead and any(complex(a).imag for a, _ in block.terms):
+        return None  # i times a real part is not the real part of i times it
+    axis, new, parts = block.iaxis, block.inew, block._iparts
+    if not ahead:
+        axis, new, parts = block.oaxis, block.onew, block._oparts
+    scale = _whole_real(real).scale
+    if scale is not None:
+        scale = scale.expand(real.ishape)
+        try:
+            for f in between if ahead else reversed(between):
+                scale = (f.H if ahead else f)._looked_at(scale)
+        except RuntimeError:
+            return None
+    terms = []
+    for (a, t), part in zip(block.terms, parts, strict=True):
+        shape, own = t.ishape if ahead else t.oshape, None
+        if isinstance(t, Zero):
+            terms.append((a, t))
+            continue
+        if scale is not None:
+            own = _part(scale, axis, new, part)
+            while own.dim() > 1 and own.stride(0) == 0:
+                own = own[0]  # the same for all entries
+            if not own.is_contiguous():
+                return None  # it would be there twice
+        # As (entries that share the scale, its lines, a line): one form for all.
+        line = shape[-1]
+        lines = 1 if own is None else own.numel() // line
+        lay = (math.prod(shape) // (lines * line), lines, line)
+        one = RealPart(lay, lay[0], None if own is None else own.reshape(lay[1:]))
+        one = one.H if isinstance(real, _Adjoint) else one
+        one = [Reshape(shape, one.oshape), one, Reshape(one.ishape, shape)]
+        terms.append((a, _product([t, *one] if ahead else [*one, t])))
+    return block._like(terms)
+
+
+#: Steps more for each block on a card where it takes its own part of the output, of the
+#: input, or the real part, and the launches a step costs with what Python adds.  A40,
+#: 200 frames of 64^2 and 40 of 192^2: 14, 40 and 55 us a frame.
+OUTPUT, INPUT, REAL = 1, 3, 4
+LAUNCHES = 2.4
+
+
+def _worth(block: _Block, steps: int, shape: Sequence[int], device) -> bool:
+    """Whether the blocks take over a pass over a series of ``shape``, which is there
+    twice otherwise.  On a card a pass costs little beside a few launches for each of
+    many small blocks: 200 frames of 64^2, the adjoint with 8 coils, took 13.5 ms
+    for 4.6 on an A40, and 6 volumes of 192^3 58 for 57 in 2 GiB less."""
+    if device.type != "cuda":
+        return True
+    from . import _choices, _stream
+
+    held = 8 * math.prod(shape)
+    if held > _stream.available(device) // 4:
+        return True
+    m, count = _choices.machine(device), len(block.terms)
+    most = 8 * max(math.prod(block.ishape), math.prod(block.oshape))
+    step = LAUNCHES * m.launch * count
+    # The blocks themselves: at least a pass each for maps, transforms and pattern.
+    apart = 8 * most / m.memory + 3 * step
+    times = apart, apart + steps * step
+    return extension().taken(times, (held + most, most)) == 1
+
+
+def moved(order: list[LinearOperator], device: torch.device) -> list[LinearOperator]:
+    """``order``, factors in order of application, with the moves of axes beside blocks
+    made by the blocks themselves, where every part lies at even distances then, and
+    with the real part of a series taken by each block, where that pays (``_worth``).
+    """
+    from ._shape import Permute, Reshape
+
+    def moves(run: list) -> bool:
+        return any(not f._view for f in run)
+
+    def there(shape, look) -> bool:
+        try:
+            look(torch.empty(shape, device="meta"))
+        except RuntimeError:
+            return False
+        return True
+
+    out: list[LinearOperator] = []
+    at = 0
+    while at < len(order):
+        f = order[at]
+        at += 1
+        if type(f) is not _Block:
+            out.append(f)
+            continue
+        before, behind = [], []
+        while f.iaxis is not None and out:
+            if type(out[-1]) in (Permute, Reshape):
+                before.insert(0, out.pop())
+                continue
+            real = _whole_real(out[-1]) and _worth(f, REAL, f.ishape, device)
+            real = real and _real_inside(f, out[-1], before, True)
+            if not real:
+                break
+            f = real
+            out.pop()
+        while f.oaxis is not None and at < len(order):
+            if type(order[at]) not in (Permute, Reshape):
+                real = _whole_real(order[at]) and _worth(f, REAL, f.oshape, device)
+                real = real and _real_inside(f, order[at], behind, False)
+                if not real:
+                    break
+                f = real
+            else:
+                behind.append(order[at])
+            at += 1
+        first = before if moves(before) and _worth(f, INPUT, f.ishape, device) else []
+        if first and not there(first[0].ishape, _MovedBlock(f, first, [])._seen):
+            first = []
+        last = behind if moves(behind) and _worth(f, OUTPUT, f.oshape, device) else []
+        if last and not there(last[-1].oshape, _MovedBlock(f, [], last)._placed):
+            last = []
+        out += [] if first else before
+        out.append(_MovedBlock(f, first, last) if first or last else f)
+        out += [] if last else behind
     return out
 
 

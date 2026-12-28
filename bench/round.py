@@ -14,8 +14,11 @@ at some moment does not hit both.  The lock is given back every minute.
 ms           the best call of all processes, an iteration for solves
 runs         the best call of each process
 spread       how far those are apart, or half of a process's calls if that is more
-peak_mib     what a call takes beside all that is there before it, its result included
-held_mib     what the operator keeps beside the user's data
+peak_mib     what PyTorch adds in a call beside all that is there before it, its result
+             included; not the work space kernels ask the driver for (own_mib has it)
+held_mib     what the operator keeps on the card between calls beside the user's data: a
+             Toeplitz function, for one.  Two ways are compared by the sum of both: one
+             that keeps nothing may take more in a call and yet need less
 setup_mib    the peak of making the operator and of its first call, beside the data
 reserved_mib the most PyTorch took from the card, the user's data included: grows where
              an array is taken twice because a freed one was cut up
@@ -29,6 +32,9 @@ noise        the same distance between two processes of one round
 
 A case without a reference (training) has got worse if its result moved by more than
 1e-2.  Where the result got worse, less time or memory is not listed as better.
+
+The peak of a call or what is kept is worse only where their sum is larger too: what
+only moved from one to the other is listed under "Also".
 
 A time counts as slower beyond 3 % and beyond twice the spread of either round.  With
 ``--before`` (the ``src`` of the earlier code) such a case then runs in turns with the
@@ -52,6 +58,7 @@ MIB = 2**20
 #: Below these a change is not reported: relative, and in ms, MiB or as an error.
 SLOWER, LARGER, WORSE = (0.03, 0.02), (0.03, 4), (0.02, 1e-6)
 MOVED = 1e-4
+IN_ALL = ("peak_mib", "held_mib")
 OTHER = 1e-2  # for a case without an error; training moves by 1e-3 between rounds
 MEMORY = ("peak_mib", "held_mib", "setup_mib", "reserved_mib", "own_mib")
 
@@ -434,11 +441,16 @@ def report(old: dict, new: dict) -> int:
             worse.append("slower  " + text + peaks)
         elif beyond(after, before, (noise, SLOWER[1])):
             gains.append("faster  " + text + peaks)
+        more = needs(now) - needs(was)
         for key in MEMORY:
             if key in was and key in now:
                 text = f"{name}: {key[:-4]} {was[key]:.0f} to {now[key]:.0f} MiB"
                 if beyond(was[key], now[key], LARGER):
-                    worse.append("larger  " + text)
+                    if key in IN_ALL and not beyond(was[key], was[key] + more, LARGER):
+                        text += f", in all {needs(was):.0f} to {needs(now):.0f}"
+                        other.append(text)
+                    else:
+                        worse.append("larger  " + text)
                 elif beyond(now[key], was[key], LARGER):
                     gains.append("smaller " + text)
     for title, lines in (("Worse", worse), ("Better", better), ("Also", other)):
@@ -450,11 +462,20 @@ def report(old: dict, new: dict) -> int:
     return int(bool(worse))
 
 
+def needs(row: dict) -> float:
+    """MiB beside the user's data while a call runs."""
+    return sum(row.get(key, 0) for key in IN_ALL)
+
+
+def memory(row: dict) -> str:
+    return f"{row['peak_mib']:.0f} + {row.get('held_mib', 0):.0f}"
+
+
 def table(old: dict, new: dict) -> None:
     limits = HERE / "limits.jsonl"  # counted without a card, by bench/limits.py
     least = read(limits) if limits.exists() else {}
-    print("\n| case | ms before | ms | noise | peak, MiB before | peak, MiB "
-          "| process, MiB | error | ms / least ms |")  # fmt: skip
+    print("\n| case | ms before | ms | noise | peak + held, MiB before "
+          "| peak + held, MiB | process, MiB | error | ms / least ms |")  # fmt: skip
     print("|---|---|---|---|---|---|---|---|---|")
     for name, now in new.items():
         if "ms" not in now:
@@ -462,8 +483,8 @@ def table(old: dict, new: dict) -> None:
         was, bound = old.get(name, {}), least.get(name, {}).get("least_ms")
         cells = [name, f"{was['ms']:.2f}" if "ms" in was else "", f"{now['ms']:.2f}"]
         cells += [f"{100 * now['spread']:.1f} %"]
-        cells += [f"{was['peak_mib']:.0f}" if "ms" in was else ""]
-        cells += [f"{now['peak_mib']:.0f}", str(now.get("own_mib", ""))]
+        cells += [memory(was) if "ms" in was else ""]
+        cells += [memory(now), str(now.get("own_mib", ""))]
         if now["error"] is not None:
             cells += [f"{now['error']:.2g}"]
         else:
