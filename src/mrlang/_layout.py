@@ -891,12 +891,14 @@ def maps_inside(op: LinearOperator, device) -> LinearOperator | None:
             w = as_given(f) if hasattr(f, "weights") else None
             if torch.is_tensor(w) and w.device != device:
                 return None  # streamed in slabs
-        if min(C.kernels.shape[1:]) < 2 or not _taken_on_card(core):
+        if not _taken_on_card(core):
             return None
         C = C.on(device)
     elif len(C.ishape) != 3 or not _cost.made_inside(C.oshape[0], C.ishape):
         return None  # small enough for all maps to be made once and kept
     M = _coils.Made(C)
+    if card and M.thin:
+        return None
     made = [M.H, *factors[1:-1], M]
     if C.scale is not None:
         S = Diagonal(C.scale, C.ishape)

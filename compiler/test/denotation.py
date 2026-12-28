@@ -884,6 +884,11 @@ class Meaning:
     def _mri_ramp(self, step, numbers):
         return ramp(numbers, step.attrs["axis"])
 
+    def _mri_expand(self, step, core, *by):
+        for i, matrix in enumerate(by):
+            core = _along(matrix, core, core.ndim - len(by) + i)
+        return core
+
     def _mri_joint(self, step, jac, images, maps):
         return joint(jac, images, maps)
 

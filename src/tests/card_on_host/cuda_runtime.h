@@ -16,9 +16,15 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <functional>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
+#ifdef MRLANG_FIBERS
+#include <csetjmp>
+#include <ucontext.h>
+#endif
 
 #define __device__
 #define __host__
@@ -106,7 +112,44 @@ inline cudaError_t cudaStreamSynchronize(cudaStream_t) { return cudaSuccess; }
 // Apple's std::barrier polls, and with far more lanes than cores a test that
 // takes a second on Linux took three quarters of an hour. Waiting on a condition
 // variable sleeps at once; elsewhere std::barrier is several times faster.
-#ifdef __APPLE__
+#ifdef MRLANG_FIBERS
+// The lanes of a block take turns on one thread, each with a stack of its own: much
+// faster than threads that wait for each other, but it finds no races.
+struct Fibers {
+  struct Fiber {
+    ucontext_t first;
+    jmp_buf at;
+    bool begun, done;
+  };
+  static constexpr size_t STACK = 1 << 18;
+  std::unique_ptr<char[]> stacks;
+  size_t room = 0, now = 0;
+  std::vector<Fiber> all;
+  jmp_buf home;
+  uint64_t moved = 0; // how many meetings were complete
+  const std::function<void()> *body = nullptr;
+};
+inline thread_local Fibers fibers;
+
+class Barrier {
+public:
+  explicit Barrier(int count) : count(count), left(count) {}
+  void arrive_and_wait() {
+    const uint64_t round = rounds;
+    if (--left == 0) {
+      left = count, ++rounds, ++fibers.moved;
+      return;
+    }
+    while (rounds == round)
+      if (!_setjmp(fibers.all[fibers.now].at))
+        _longjmp(fibers.home, 1);
+  }
+
+private:
+  uint64_t rounds = 0;
+  int count, left;
+};
+#elif defined(__APPLE__)
 class Barrier {
 public:
   explicit Barrier(int count) : count(count), left(count) {}
@@ -132,7 +175,7 @@ using Barrier = std::barrier<>;
 #endif
 
 inline thread_local dim3 blockIdx, threadIdx, gridDim, blockDim;
-inline thread_local Barrier *warp, *whole;
+inline thread_local Barrier *card_warp, *card_block;
 inline thread_local double *lanes;
 
 inline thread_local int *places; // this lane's meeting and the last one, all lanes
@@ -143,7 +186,7 @@ inline thread_local unsigned met;
 inline void __syncthreads(int line = __builtin_LINE()) {
   int *mine = places + (met++ % 2) * blockDim.x;
   mine[threadIdx.x] = line;
-  whole->arrive_and_wait();
+  card_block->arrive_and_wait();
   if (mine[0] != line && !apart.exchange(true))
     std::fprintf(stderr, "lanes of a block wait at lines %d and %d\n", mine[0], line);
 }
@@ -151,10 +194,10 @@ inline void __syncthreads(int line = __builtin_LINE()) {
 template <class T> T __shfl_xor_sync(unsigned, T x, int apart) {
   const int lane = threadIdx.x & 31;
   std::memcpy(lanes + lane, &x, sizeof x);
-  warp->arrive_and_wait();
+  card_warp->arrive_and_wait();
   T other;
   std::memcpy(&other, lanes + (lane ^ apart), sizeof x);
-  warp->arrive_and_wait();
+  card_warp->arrive_and_wait();
   return other;
 }
 
@@ -187,7 +230,7 @@ inline float exp_(float x) { return std::exp(x); }
 inline void sincos_(float x, float &s, float &c) { s = std::sin(x), c = std::cos(x); }
 } // namespace mrlang
 
-inline void __syncwarp() { warp->arrive_and_wait(); }
+inline void __syncwarp() { card_warp->arrive_and_wait(); }
 
 inline int atomicMax(int *to, int value) {
   static std::mutex one;
@@ -197,6 +240,67 @@ inline int atomicMax(int *to, int value) {
   return old;
 }
 
+#ifdef MRLANG_FIBERS
+/// Every lane until it waits, and again until all are done; `turn(i)` before lane i goes on.
+inline void take_turns(int width, const std::function<void()> &body,
+                       const std::function<void(int)> &turn) {
+  Fibers &f = fibers;
+  if (f.room < width * Fibers::STACK)
+    f.room = width * Fibers::STACK, f.stacks.reset(new char[f.room]);
+  f.all.clear(), f.all.resize(width), f.body = &body;
+  for (volatile int left = width; left;) {
+    const uint64_t before = f.moved;
+    const int were = left;
+    for (volatile int i = 0; i < width; i = i + 1) {
+      Fibers::Fiber &one = f.all[i];
+      if (one.done)
+        continue;
+      f.now = i, turn(i);
+      if (_setjmp(f.home))
+        continue;
+      if (one.begun)
+        _longjmp(one.at, 1);
+      one.begun = true;
+      getcontext(&one.first);
+      one.first.uc_stack.ss_sp = f.stacks.get() + i * Fibers::STACK;
+      one.first.uc_stack.ss_size = Fibers::STACK;
+      makecontext(&one.first, +[] {
+        (*fibers.body)();
+        fibers.all[fibers.now].done = true;
+        _longjmp(fibers.home, 1);
+      }, 0);
+      setcontext(&one.first);
+    }
+    left = int(std::count_if(f.all.begin(), f.all.end(), [](auto &one) { return !one.done; }));
+    if (left == were && f.moved == before) {
+      std::fprintf(stderr, "lanes of a block wait for each other for ever\n");
+      std::abort();
+    }
+  }
+}
+
+template <class F> void launch(dim3 blocks, int width, int, cudaStream_t, F kernel) {
+  for (unsigned block = 0; block < blocks.x * blocks.y * blocks.z; ++block) {
+    Barrier all(width);
+    std::deque<Barrier> meet;
+    std::vector<double> shared(width);
+    std::vector<int> where(2 * width);
+    std::vector<unsigned> times(width);
+    for (int first = 0; first < width; first += 32)
+      meet.emplace_back(32);
+    blockIdx = dim3(block % blocks.x, block / blocks.x % blocks.y, block / blocks.x / blocks.y);
+    gridDim = blocks, blockDim = dim3(width, 1, 1);
+    card_block = &all, places = where.data();
+    int last = -1;
+    take_turns(width, kernel, [&](int i) {
+      if (last >= 0)
+        times[last] = met;
+      last = i, met = times[i];
+      threadIdx = dim3(i, 0, 0), card_warp = &meet[i / 32], lanes = &shared[i / 32 * 32];
+    });
+  }
+}
+#else
 template <class F> void launch(dim3 blocks, int width, int, cudaStream_t, F kernel) {
   for (unsigned block = 0; block < blocks.x * blocks.y * blocks.z; ++block) {
     Barrier all(width);
@@ -211,7 +315,7 @@ template <class F> void launch(dim3 blocks, int width, int, cudaStream_t, F kern
         blockIdx = dim3(block % blocks.x, block / blocks.x % blocks.y, block / blocks.x / blocks.y);
         threadIdx = dim3(i, 0, 0), gridDim = blocks;
         blockDim = dim3(width, 1, 1);
-        whole = &all, warp = &meet[i / 32], lanes = &shared[i / 32 * 32];
+        card_block = &all, card_warp = &meet[i / 32], lanes = &shared[i / 32 * 32];
         places = where.data(), met = 0;
         kernel();
       });
@@ -219,3 +323,4 @@ template <class F> void launch(dim3 blocks, int width, int, cudaStream_t, F kern
       t.join();
   }
 }
+#endif

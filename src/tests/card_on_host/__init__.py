@@ -129,12 +129,19 @@ def emitted(op, folder: pathlib.Path) -> tuple[pathlib.Path, list]:
 
 
 def lines(
-    out: pathlib.Path, *units: pathlib.Path, define=(), counted=False, parts=False
+    out: pathlib.Path,
+    *units: pathlib.Path,
+    define=(),
+    counted=False,
+    parts=False,
+    fibers=False,
 ) -> ctypes.CDLL:
     """What generated line kernels share (``runtime/cuda/lines/support.cu``) and
     the ``units`` of ``mri-emit-lines``, a block's threads as threads.  ``counted``:
     with clang, every load and store of the card's memory added up (count.cpp).
-    ``parts``: the units compiled in parts, as tools/build_lines.py does."""
+    ``parts``: the units compiled in parts, as tools/build_lines.py does.
+    ``fibers``: a block's threads take turns on one of the processor's, some forty
+    times faster; races between them are not found."""
     folder = out / "lines"
     folder.mkdir(exist_ok=True)
     shutil.copy(RUNTIME / "cuda" / "fitted.h", out)
@@ -165,6 +172,8 @@ def lines(
     how = "-std=c++20 -O2 -fPIC -pthread -w".split()
     how += [f"-I{HERE}", f"-I{folder}", "-include", str(HERE / "cuda_lines.h")]
     how += [f"-D{name}" for name in define]
+    if fibers:  # jumps between stacks are what the fortified longjmp stops
+        how += ["-DMRLANG_FIBERS", "-U_FORTIFY_SOURCE"]
     compiler, objects = COMPILER, []
     if not counted:
         how.append(OWN)

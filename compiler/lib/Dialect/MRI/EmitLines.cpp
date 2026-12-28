@@ -376,6 +376,35 @@ void emitSignature(raw_ostream &os, func::FuncOp fn) {
   os << ")\n";
 }
 
+/// Every kernel of a zero-filled product and back takes its sizes from one end.  The
+/// sizes of the other are arguments of their own, and need not be the same: an image
+/// may go to one of another size.  Then the kernel is not for it, nor where an axis that
+/// no transform goes along is zero-filled.
+void emitAlike(raw_ostream &os, func::FuncOp fn) {
+  SmallVector<Factor> factors;
+  fn.walk([&](ApplyOp op) { flatten(op.getOp(), false, factors); });
+  auto same = [&](Value x, Value y) {
+    int a = argumentOf(x), b = argumentOf(y);
+    if (a >= 0 && b >= 0 && a != b)
+      os << "\tif (a" << a << " != a" << b << ")\n\t\treturn 1;\n";
+  };
+  SmallVector<int64_t> along;
+  for (const Factor &f : factors)
+    if (auto fft = dyn_cast<FFTOp>(f.op))
+      along.append(fft.getAxes().begin(), fft.getAxes().end());
+  for (size_t i = 0, n = factors.size(); i < n / 2; ++i) {
+    auto there = dyn_cast<PadOp>(factors[i].op), back = dyn_cast<PadOp>(factors[n - 1 - i].op);
+    if (!there || !back || factors[i].adjoint == factors[n - 1 - i].adjoint)
+      continue;
+    for (auto [x, y] : llvm::zip(there.getSizes(), back.getSizes()))
+      same(x, y);
+    const int64_t rank = there.getSizes().size() / 2;
+    for (int64_t axis = 0; axis < rank; ++axis)
+      if (!llvm::is_contained(along, axis))
+        same(there.getSizes()[axis], there.getSizes()[rank + axis]);
+  }
+}
+
 /// Where a kernel for a processor has seen that it takes the product, and before it
 /// does anything: what it can do beside writing its answer into an array nobody reads,
 /// for a caller that asks (`Tune::ask`, lines.cuh).  `place`: the input and the output may
@@ -894,7 +923,9 @@ bool emitChain(func::FuncOp fn, ApplyOp apply, const Plan &plan, StringRef outpu
   os << "\n/* parts: " << (middle ? 12 : three ? 9 : 4) << " */\n#if MRLANG_FIRST\n";
 
   emitSignature(os, fn);
-  os << "{\n\tusing namespace " << name << "_ns;\n\n\tRun r;\n";
+  os << "{\n";
+  emitAlike(os, fn);
+  os << "\tusing namespace " << name << "_ns;\n\n\tRun r;\n";
   // The block's sizes: the input's, or the output's after a zero-fill.
   unsigned big = resized ? out : static_cast<unsigned>(in);
   unsigned bigRank = resized ? outRank : inRank;
@@ -1290,7 +1321,9 @@ bool emitColumns(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, Strin
   }
   os << "#if MRLANG_FIRST\n";
   emitSignature(os, fn);
-  os << "{\n\tColumned f = {};\n\n";
+  os << "{\n";
+  emitAlike(os, fn);
+  os << "\tColumned f = {};\n\n";
   auto same = [&](int arg, unsigned axis, unsigned a) {
     os << "\tif (z" << arg << "_" << axis << " != z0_" << lead + a << ")\n\t\treturn 1;\n";
   };
@@ -1423,7 +1456,9 @@ bool emitSeries(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, String
      << "MRLANG_SERIES(" << (maps.pairs ? "PairMaps, " : "Maps, ") << matrix << (sets ? ", true, " : ", false, ") << parts
      << ")\n/* parts: " << parts << " */\n#if MRLANG_FIRST\n";
   emitSignature(os, fn);
-  os << "{\n\tSeries f = {};\n\n";
+  os << "{\n";
+  emitAlike(os, fn);
+  os << "\tSeries f = {};\n\n";
   auto axis = [&](unsigned a) { return behind && a == 0 ? 0 : lead + a; }; // of the image
   for (unsigned a = 0; a < d; ++a) {
     os << "\tf.n[" << a << "] = (size_t)z0_" << axis(a) << ";\n";
@@ -1582,7 +1617,9 @@ bool emitFolded(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, String
      << (made.empty() ? "fold.cuh" : "made.cuh") << "\"\n\n"
      << "using namespace mrlang_lines;\n\n";
   emitSignature(os, fn);
-  os << "{\n\tFolded f = {};\n\n";
+  os << "{\n";
+  emitAlike(os, fn);
+  os << "\tFolded f = {};\n\n";
   for (int a = 0; a < 2; ++a)
     os << "\tf.N[" << a << "] = " << (a < shift ? "1" : "(size_t)" + size(0, a - shift)) << ";\n";
   os << "\tf.nx = " << (lead ? "1" : "(size_t)" + size(0, d - 1)) << ";\n"
@@ -1789,7 +1826,9 @@ bool emitTurns(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, StringR
      << " }; /* the store is one of the values as they are; `taken` does something */\n};\n\n} // namespace\n\n";
 
   emitSignature(os, fn);
-  os << "{\n\tusing namespace " << name << "_ns;\n\n\tRun r;\n\tLeg legs[" << found.legs.size() << "] = {};\n\n";
+  os << "{\n";
+  emitAlike(os, fn);
+  os << "\tusing namespace " << name << "_ns;\n\n\tRun r;\n\tLeg legs[" << found.legs.size() << "] = {};\n\n";
   for (unsigned i = 0; i < d; ++i) {
     os << "\tr.n[" << i << "] = (size_t)z" << in << "_" << i + inputType.getRank() - d << ";\n";
     for (const Pointwise &p : all)
@@ -2013,7 +2052,9 @@ bool emitGridded(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, Strin
   os << "} // namespace\n#endif\n\n";
 
   emitSignature(os, fn);
-  os << "{\n#ifndef MRLANG_LINES_CUBE\n\treturn 1;\n#else\n\tusing namespace " << name << "_ns;\n\n"
+  os << "{\n";
+  emitAlike(os, fn);
+  os << "#ifndef MRLANG_LINES_CUBE\n\treturn 1;\n#else\n\tusing namespace " << name << "_ns;\n\n"
      << "\tconst MrlangSamples* const s = samples_given();\n\n\tif (nullptr == s)\n\t\treturn 1;\n\n\tRun r = {};\n";
   const Image &image = there ? from : to;
   for (unsigned i = 0; i < d; ++i)
@@ -2200,7 +2241,9 @@ bool emitLined(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, StringR
   os << "/* Generated by mrlang-opt --mri-emit-lines: do not edit. */\n#include \"lined.cuh\"\n\n"
      << "using namespace mrlang_lines;\n\n";
   emitSignature(os, fn);
-  os << "{\n\tLined f = {};\n\n";
+  os << "{\n";
+  emitAlike(os, fn);
+  os << "\tLined f = {};\n\n";
   auto start = [&](int arg, const char *type) {
     os << "(" << type << ")a" << arg << " + o" << arg << ";\n";
   };
@@ -2320,7 +2363,9 @@ bool emitLevels(func::FuncOp fn, ApplyOp apply, ArrayRef<Factor> factors, String
   os << "/* Generated by mrlang-opt --mri-emit-lines: do not edit. */\n#include \"wavelet.cuh\"\n\n"
      << "using namespace mrlang_lines;\n\n";
   emitSignature(os, fn);
-  os << "{\n\tconst unsigned along[] = { ";
+  os << "{\n";
+  emitAlike(os, fn);
+  os << "\tconst unsigned along[] = { ";
   llvm::interleaveComma(along, os);
   os << " };\n\tconst int64_t shape[] = { ";
   for (unsigned d = 0; d < rank; ++d)
@@ -3386,7 +3431,9 @@ struct EmitLinesPass : PassWrapper<EmitLinesPass, OperationPass<func::FuncOp>> {
     // memref is two pointers, an offset, its sizes and its strides.
     emitSignature(os, fn);
     unsigned out = fn.getFunctionType().getNumInputs() - 1;
-    os << "{\n\tusing namespace " << name << "_ns;\n\n\tRun r;\n";
+    os << "{\n";
+    emitAlike(os, fn);
+    os << "\tusing namespace " << name << "_ns;\n\n\tRun r;\n";
     for (unsigned i = 0; i < d; ++i)
       os << "\tr.n[" << i << "] = (size_t)" << small[lead + i] << ";\n"
          << "\tr.P[" << i << "] = (unsigned)" << large[lead + i] << ";\n";
