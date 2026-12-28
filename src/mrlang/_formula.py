@@ -1,0 +1,329 @@
+"""Signal equations written in PyTorch, run many voxels at a time by the runtime
+(runtime/formula.h), and their derivatives, which are never stored.
+
+``read`` gives the equation as programs of steps, or None where PyTorch has to run the
+function: ``_equation.py`` says what can be read.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import functools
+import math
+import weakref
+
+import torch
+
+from . import _equation, _items, _stream
+from ._linop import LinearOperator
+from ._runtime import formula_library
+
+#: What a program computes (`What` in runtime/formula.h).
+SIGNAL, PRODUCT, ADJOINT, MATRIX, NORMAL = 1, 2, 4, 8, 16
+
+
+class _Array(ctypes.Structure):
+    _fields_ = [
+        ("data", ctypes.c_void_p),
+        ("item", ctypes.c_int64),
+        ("part", ctypes.c_int64),
+        ("strides", ctypes.c_int64 * 4),
+        ("adds", ctypes.c_int64),
+    ]
+
+
+class _Task(ctypes.Structure):
+    _fields_ = [
+        ("n", ctypes.c_int64 * 4),
+        ("arrays", _Array * _equation.KNOWN),
+        ("known", ctypes.POINTER(_Array)),
+    ]
+
+
+def serves(x: torch.Tensor) -> bool:
+    """Whether there are kernels for unknowns like ``x``."""
+    fits = x.dtype == torch.float32 and 2 <= x.dim() <= 5 and x.numel() > 0
+    return fits and formula_library(x.device.type) is not None
+
+
+def read(model, x: torch.Tensor) -> Formula | None:
+    """The equation ``model``, from ``(*voxels, unknowns)`` to ``(*voxels, contrasts)``,
+    for unknowns like ``x``; None where PyTorch has to run it."""
+    try:
+        return _read(model, x)
+    except Exception:  # what PyTorch or the user's code makes of a stand-in
+        return None
+
+
+def _read(model, x: torch.Tensor) -> Formula:
+    nodes, outputs = _equation.read(model, x)
+    made = Formula(nodes, outputs, x.shape[-1])
+    most = _most(x.device.type)
+    for what in (PRODUCT, NORMAL) if most < math.inf else ():
+        if made.program(what, 0, made.contrasts).sizes[2] > most:
+            raise _equation.Unreadable("more registers than a card's kernel has")
+    return made
+
+
+#: Programs by the equation's nodes: a fit reads its function again at every step.
+_PROGRAMS: dict = {}
+
+
+class _Program:
+    """Steps that ``runtime/formula_writer.h`` wrote, on the host, and on a card."""
+
+    def __init__(
+        self, table, outputs, unknowns: int, what: int, first: int, count: int
+    ):
+        lib = formula_library("cpu")
+        self.at = lib.mrlang_cpu_formula_write(
+            *(table.data_ptr(), len(table), outputs.data_ptr(), len(outputs)),
+            *(unknowns, what, first, count),
+        )
+        if not self.at:
+            raise MemoryError("a signal equation too long for its registers")
+        weakref.finalize(self, lib.mrlang_cpu_formula_drop, self.at)
+        self.sizes = (ctypes.c_int64 * 3)()
+        lib.mrlang_cpu_formula_read(self.at, self.sizes, None, None)
+
+    @functools.cached_property
+    def tables(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """The steps and the ports, for a card."""
+        steps, ports, _ = self.sizes
+        held = torch.empty(steps, 4, dtype=torch.int32), torch.empty(ports, 3).int()
+        read = formula_library("cpu").mrlang_cpu_formula_read
+        read(self.at, self.sizes, *(t.data_ptr() for t in held))
+        return held
+
+
+class Formula:
+    """A signal equation of one voxel, for all of them.  It holds its operations."""
+
+    def __init__(
+        self, nodes: _equation._Nodes, outputs: torch.Tensor, unknowns: int
+    ) -> None:
+        self.table, self.outputs, self.maps = nodes.table(), outputs, nodes.maps
+        self.unknowns, self.contrasts = unknowns, len(outputs)
+        self._key = self.table.numpy().tobytes(), outputs.numpy().tobytes(), unknowns
+
+    def program(self, what: int, first: int, count: int) -> _Program:
+        key = hash(self._key), what, first, count
+        held = _PROGRAMS.get(key)
+        if held is None or held[0] != self._key:
+            if len(_PROGRAMS) >= 256:
+                _PROGRAMS.clear()
+            made = _Program(self.table, self.outputs, self.unknowns, what, first, count)
+            held = _PROGRAMS[key] = self._key, made
+        return held[1]
+
+    def _run(self, what: int, first: int, count: int, voxels, adds=False, **arrays):
+        task = _Task()
+        task.n[:] = (1,) * (4 - len(voxels)) + tuple(voxels)
+        names = "x", "d", "v", "y", "g", "J"
+        for name, t in arrays.items():
+            to, c = task.arrays[names.index(name)], t.is_complex()
+            t = torch.view_as_real(t) if c else t
+            to.data, to.part = t.data_ptr(), int(c)
+            if name in "xdg":
+                to.item, strides = t.stride(-1), t.stride()[:-1]
+            elif name == "J":  # contrasts, unknowns, voxels
+                to.item, strides = t.stride(1), t.stride()[2 : 2 + len(voxels)]
+            else:
+                to.item, strides = t.stride(0), t.stride()[1 : 1 + len(voxels)]
+            to.strides[:] = (0,) * (4 - len(voxels)) + tuple(strides)
+            to.adds = adds and name == "g"
+        known = (_Array * max(1, len(self.maps)))()
+        for to, (t, offset, strides) in zip(known, self.maps, strict=False):
+            to.data = t.data_ptr() + 4 * offset
+            to.strides[:] = (0,) * (4 - len(voxels)) + tuple(strides[: len(voxels)])
+        task.known = known
+        device = next(iter(arrays.values())).device
+        _start(device.type)(self.program(what, first, count), task, device)
+
+    def signal(self, x, first: int = 0, count: int | None = None) -> torch.Tensor:
+        """``(contrasts, *voxels)``, complex, of ``count`` contrasts from ``first``."""
+        return self._images(SIGNAL, first, count, x=x)
+
+    def product(self, x, d, first: int = 0, count: int | None = None) -> torch.Tensor:
+        """The derivative at ``x`` times a change ``d`` of the unknowns."""
+        return self._images(PRODUCT, first, count, x=x, d=d)
+
+    def _images(self, what: int, first: int, count: int | None, **given):
+        count = self.contrasts - first if count is None else count
+        x = given["x"]
+        shape = (count, *x.shape[:-1])
+        y = torch.empty(shape, dtype=torch.complex64, device=x.device)
+        # Real signals have no other part to write.
+        if bool((self.outputs[first : first + count, 1] < 0).any()):
+            y.zero_()
+        self._run(what, first, count, x.shape[:-1], **given, y=y)
+        return y
+
+    def adjoint(self, x, v, first: int = 0, add_to: torch.Tensor | None = None):
+        """``Re(J^H v)``, of the contrasts ``v`` from ``first`` on."""
+        g = torch.empty_like(x) if add_to is None else add_to
+        how = {"x": x, "v": v, "g": g, "adds": add_to is not None}
+        self._run(ADJOINT, first, len(v), x.shape[:-1], **how)
+        return g
+
+    def matrix(self, x: torch.Tensor) -> torch.Tensor:
+        """The derivative itself, ``(contrasts, unknowns, *voxels)``."""
+        shape = (self.contrasts, self.unknowns, *x.shape[:-1])
+        J = torch.empty(shape, dtype=torch.complex64, device=x.device)
+        if bool((self.outputs[:, 1] < 0).any()):
+            J.zero_()
+        self._run(MATRIX, 0, self.contrasts, x.shape[:-1], x=x, J=J)
+        return J
+
+
+class Derivative(LinearOperator):
+    """The derivative of a signal equation at ``x``, worked out from the maps in every
+    product: from changes ``(*voxels, unknowns)`` to ``(contrasts, *voxels)``."""
+
+    _native = True
+    _label = "a signal equation, worked out from its maps"
+    toeplitz = False
+
+    def __init__(self, formula: Formula, x: torch.Tensor, held, adjoint=False) -> None:
+        self.formula, self.x, self._held, self.adjoint = formula, x, held, adjoint
+        shapes = tuple(x.shape), (formula.contrasts, *x.shape[:-1])
+        self.ishape, self.oshape = shapes[::-1] if adjoint else shapes
+
+    def _reversed(self) -> LinearOperator:
+        return Derivative(self.formula, self.x, self._held, not self.adjoint)
+
+    def _apply_native(self, v: torch.Tensor) -> torch.Tensor:
+        if self.adjoint:
+            return self.formula.adjoint(self.x, _plain(v, torch.complex64))
+        return self.formula.product(self.x, _plain(v, torch.float32))
+
+    def matrices(self) -> LinearOperator:
+        """The same with a matrix in every voxel, for who has to see them."""
+        J = self._held(self.x)
+        return J.H if self.adjoint else J
+
+    def _name(self) -> str:
+        return f"Signal equation{'.H' if self.adjoint else ''}"
+
+    def __repr__(self) -> str:
+        n = self.formula.unknowns, self.formula.contrasts
+        return f"Derivative({n[0]} unknowns, {n[1]} contrasts)"
+
+
+def _plain(v: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    if v.is_complex() and not dtype.is_complex:
+        v = v.real
+    return v.to(dtype).resolve_conj().resolve_neg()
+
+
+class Normal(LinearOperator):
+    """``J^H N J`` of a signal equation, some contrasts at a time: only their images are
+    held.  ``N``: of an encoding, which has the contrasts apart; None for images."""
+
+    _native = True
+    toeplitz = False
+
+    #: Bytes of images worked on at once, by device.
+    TOGETHER = {"cpu": 16 << 20, "cuda": 256 << 20}
+
+    def __init__(self, J: Derivative, N: LinearOperator | None) -> None:
+        self.J, self.encoding, self.items = J, N, None
+        self.ishape = self.oshape = J.ishape
+        if N is not None:
+            self.items = _items.separate(N)
+
+    @staticmethod
+    def serves(J: LinearOperator, N: LinearOperator | None) -> bool:
+        if not isinstance(J, Derivative) or J.adjoint:
+            return False
+        if N is None:
+            return True
+        found = _items.separate(N) if tuple(N.ishape) == J.oshape else None
+        like = torch.empty(J.oshape, device="meta")
+        return found is not None and (found.axes, found.shape, found.stride) == (
+            (0,),
+            J.oshape,
+            like.stride(),
+        )
+
+    @property
+    def H(self) -> LinearOperator:
+        return self
+
+    @property
+    def _label(self) -> str:
+        if self.items is None:
+            return Derivative._label
+        return f"{self._count()} of {self.items.count} contrasts at a time"
+
+    def _count(self) -> int:
+        one = 8 * math.prod(self.J.x.shape[:-1])
+        device = self.J.x.device
+        room = min(self.TOGETHER.get(device.type, 0), _stream.available(device) // 8)
+        return max(1, min(room // one, self.items.count))
+
+    def _of(self, first: int, size: int) -> LinearOperator:
+        """The encoding of some contrasts, kept with the whole one for the next step
+        unless that would be a copy of its weights."""
+        if self.items.copies:
+            return self.items.one(first, size)
+        kept = self.encoding._kept.setdefault("some contrasts", {})
+        if (first, size) not in kept:
+            kept[first, size] = self.items.one(first, size)
+        return kept[first, size]
+
+    def _apply_native(self, d: torch.Tensor) -> torch.Tensor:
+        J, given = self.J, d
+        d = _plain(d, torch.float32)
+        g = torch.empty_like(J.x) if self.items is None else torch.zeros_like(J.x)
+        if self.items is None:
+            how = {"x": J.x, "d": d, "g": g}
+            J.formula._run(NORMAL, 0, J.formula.contrasts, J.x.shape[:-1], **how)
+        else:
+            count, all_of_them = self._count(), self.items.count
+            for t in range(0, all_of_them, count):
+                n = min(count, all_of_them - t)
+                images = J.formula.product(J.x, d, t, n)
+                if self.items.whole:
+                    images = self._of(t, n)(images)
+                else:
+                    for i in range(n):
+                        images[i] = self._of(t + i, 0)(images[i])
+                J.formula.adjoint(J.x, images, t, add_to=g)
+        return g.to(given.dtype)
+
+    def _name(self) -> str:
+        return "Normal operator of a signal equation"
+
+    def __repr__(self) -> str:
+        return f"Normal({self.J!r}, {self.encoding!r})"
+
+
+@functools.cache
+def _start(kind: str):
+    """``call(program, task, device)`` by the kernels for ``kind``."""
+    lib = formula_library(kind)
+
+    def on_host(program: _Program, task: _Task, device: torch.device) -> None:
+        lib.mrlang_cpu_formula(program.at, ctypes.byref(task))
+
+    def on_card(program: _Program, task: _Task, device: torch.device) -> None:
+        steps, ports = program.tables
+        room = 16 * len(steps) + 48 * len(ports)
+        held = torch.empty(room, dtype=torch.uint8, device=device)
+        given = steps.data_ptr(), ports.data_ptr(), program.sizes, ctypes.byref(task)
+        with torch.cuda.device(device):
+            stream = torch.cuda.current_stream(device).cuda_stream
+            failed = lib.mrlang_cuda_formula(*given, held.data_ptr(), stream)
+        if failed:
+            raise RuntimeError("a card's kernel for a signal equation failed")
+
+    return on_host if kind == "cpu" else on_card
+
+
+@functools.cache
+def _most(kind: str) -> float:
+    """Registers of the longest program there are kernels for."""
+    return (
+        math.inf if kind == "cpu" else formula_library(kind).mrlang_cuda_formula_most()
+    )

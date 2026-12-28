@@ -34,6 +34,8 @@ void registerEPGPasses();
 void registerMatrixPasses();
 /// Kernels that take a place of the grid at a time (SharePlaces.cpp).
 void registerPlacesPasses();
+/// A signal model in the encoding of images of few samples, as CUDA C++ (EmitSpokes.cpp).
+void registerSpokesPasses();
 /// Echo trains with a field map -> one launch on a card (LowerEchoes.cpp).
 void registerEchoesPasses();
 /// And as transforms along them, on a processor (LowerTrains.cpp).

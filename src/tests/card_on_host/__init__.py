@@ -34,7 +34,7 @@ def build(name: str, out: pathlib.Path):
 
 def _launched(text: str) -> str:
     text, launches = re.subn(
-        r"((?:k_\w+|turned_kernel)(?:<[^;]*?>)?)\s*<<<(.*?)>>>\((.*?)\);",
+        r"((?:k_\w+|turned_kernel|there_kernel|back_kernel)(?:<[^;]*?>)?)\s*<<<(.*?)>>>\((.*?)\);",
         r"launch(\2, [&] { \1(\3); });",
         text,
         flags=re.S,
@@ -50,12 +50,13 @@ def library(name: str, out: pathlib.Path, *flags: str) -> ctypes.CDLL:
     file = RUNTIME / "cuda" / (name if "." in name else f"{name}.cu")
     text = file.read_text()
     # They launch too.
-    headers = "levels.cuh", "lines/turned.cuh"
+    headers = "levels.cuh", "lines/turned.cuh", "lines/spokes.cuh"
     for shared in headers:
         header = (RUNTIME / "cuda" / shared).read_text()
         text = text.replace(f'#include "{shared}"', header, 1)
         text = text.replace(f'#include "{shared}"', "")
     text = _launched(text)
+    text = _found(text)
     text = text.replace('#include "../', f'#include "{RUNTIME}/')
     text = text.replace('#include "fitted.h"', f'#include "{RUNTIME}/cuda/fitted.h"')
     source, built = out / f"{name}.cpp", out / f"{name}_on_host.so"
@@ -66,6 +67,13 @@ def library(name: str, out: pathlib.Path, *flags: str) -> ctypes.CDLL:
     _compile([COMPILER, OWN, *how, *flags, f"-I{HERE}", source], built)
     # Loaded from `out`, so that nobody shares its variables.
     return ctypes.CDLL(str(built))
+
+
+def _found(text: str) -> str:
+    """What `lines/spokes.cuh` includes, from wherever its text is."""
+    text = text.replace('#include "../../series.h"', f'#include "{RUNTIME}/series.h"')
+    transform = RUNTIME / "cuda" / "lines" / "transform.h"
+    return text.replace('#include "transform.h"', f'#include "{transform}"')
 
 
 def _compile(command: list, built: pathlib.Path) -> None:
@@ -128,13 +136,34 @@ def emitted(op, folder: pathlib.Path) -> tuple[pathlib.Path, list]:
     return unit, weights
 
 
+def spokes(text: str, folder: pathlib.Path):
+    """The kernel with the model ``text`` inside (``mri-emit-spokes``), in parts."""
+    opt = RUNTIME.parent / "build" / "compiler" / "mrlang-opt"
+    if not opt.exists():
+        pytest.skip("needs the compiler (build/compiler/mrlang-opt)")
+    source, unit = folder / "k.mlir", folder / "k.cu"
+    source.write_text(text.replace("@mrlang_kernel(", "@k("))
+    passes = ["--canonicalize", "--mri-lower-to-linalg", "--mri-share-places"]
+    run = [opt, source, *passes, f"--mri-emit-spokes=output={unit}", "-o", "/dev/null"]
+    subprocess.run([str(a) for a in run], check=True)
+    entry = lines(folder, unit, parts=True, shared=False).k
+    entry.argtypes, entry.restype = [ctypes.c_void_p] * 6, ctypes.c_int64
+    return entry
+
+
 def lines(
-    out: pathlib.Path, *units: pathlib.Path, define=(), counted=False, parts=False
+    out: pathlib.Path,
+    *units: pathlib.Path,
+    define=(),
+    counted=False,
+    parts=False,
+    shared=True,
 ) -> ctypes.CDLL:
     """What generated line kernels share (``runtime/cuda/lines/support.cu``) and
     the ``units`` of ``mri-emit-lines``, a block's threads as threads.  ``counted``:
     with clang, every load and store of the card's memory added up (count.cpp).
-    ``parts``: the units compiled in parts, as tools/build_lines.py does."""
+    ``parts``: the units compiled in parts, as tools/build_lines.py does.  ``shared``:
+    with what most of them call."""
     folder = out / "lines"
     folder.mkdir(exist_ok=True)
     shutil.copy(RUNTIME / "cuda" / "fitted.h", out)
@@ -142,7 +171,7 @@ def lines(
         text = re.sub(
             r"(\w+_kernel(?:<[^;<>]*>)?)<<<(.*?)>>>\((.*?)\);",
             r"launch_grid(\2, [&] { \1(\3); });",
-            file.read_text(),
+            file.read_text().replace('"../../series.h"', f'"{RUNTIME}/series.h"'),
             flags=re.S,
         )
         # One block runs at a time; 99 KiB is the most one may hold (cube.cuh).
@@ -152,18 +181,17 @@ def lines(
     levels = _launched(levels.replace('"../', f'"{RUNTIME}/'))
     (out / "levels.cuh").write_text(levels)
     built = out / "lines_on_host.so"
-    sources = [
-        folder / "support.cu",
-        folder / "blocks.cu",
-        folder / "fold.cu",
-        folder / "wavelet.cu",
-        folder / "grid.cu",
-        folder / "half_made.cu",
-        folder / "acquired.cu",
-        *(part for u in units for part in _parts(folder / u.name, parts)),
-    ]
+    common = "support", "blocks", "fold", "wavelet", "grid", "half_made", "acquired"
+    sources = [folder / f"{name}.cu" for name in common if shared]
+    sources += [part for u in units for part in _parts(folder / u.name, parts)]
     how = "-std=c++20 -O2 -fPIC -pthread -w".split()
-    how += [f"-I{HERE}", f"-I{folder}", "-include", str(HERE / "cuda_lines.h")]
+    how += [
+        f"-I{HERE}",
+        f"-I{folder}",
+        f"-I{RUNTIME / 'cuda' / 'lines'}",
+        "-include",
+        str(HERE / "cuda_lines.h"),
+    ]
     how += [f"-D{name}" for name in define]
     compiler, objects = COMPILER, []
     if not counted:

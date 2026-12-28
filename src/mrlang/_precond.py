@@ -23,6 +23,7 @@ from ._algebra import _Block, _Scale
 from ._algebra import total as added
 from ._autograd import live, outside_transforms
 from ._coils import CoilKernels, kernels_to_maps
+from ._formula import Derivative
 from ._linop import (
     FFT,
     Coils,
@@ -191,6 +192,8 @@ class Circulant:
         J S`` is near a circulant matrix again: the mean of ``A``'s over the
         directions the columns point in.  Hence ``S C^-1 S^H``."""
         factors = J._factors()
+        if isinstance(factors[-1], Derivative):
+            factors = [*factors[:-1], *factors[-1].matrices()._factors()]
         # The encoding may stand in front of the model's derivative.
         pairs = list(zip(factors, factors[1:], strict=False))
         at = [k for k, p in enumerate(pairs) if [*map(type, p)] == [Mix, RealPart]]
