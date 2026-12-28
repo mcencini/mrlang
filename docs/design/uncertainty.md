@@ -177,7 +177,20 @@ same array, and the recorded program is given back before it. With a draw for th
 these it was 172 and 150 MiB on an A40, where replicas had the same 64 and 76.
 `test_draws_hold_the_data_once` counts it.
 
-`bench/uncertainty.py` runs both on a processor or a card. Not measured yet: tight budgets.
+On an A40, 256 x 256, 8 coils, 8 echoes, 20 draws (`bench/uncertainty.py`):
+
+| | the program once | replicas | probes |
+| --- | --- | --- | --- |
+| CG for each echo, then the fit | 0.04 s | 0.73 s | 0.43 s |
+| straight to the samples | 0.69 s | 13.84 s | 3.18 s |
+
+The median ratio of the standard deviations was 0.98 to 1.00. Not measured yet: tight budgets.
+
+`covariance` does not go over to replicas by itself. Probes were at worst level with them in
+time and in memory, and what the two find is not the same number where a program is not
+linear: a choice by the clock would make a result depend on the machine's load. It takes
+gradients where there are fewer outputs than probes, and names replicas where a derivative is
+missing.
 
 ## Coils found in the same data
 
@@ -231,6 +244,6 @@ beside the object, while the ratio inside was right.
 
 ## Next
 
-- Choosing between probes and replicas by cost, several draws at once, a budget (M5).
+- Tight memory budgets on a card, several draws at once where memory allows (M5).
 - The derivative of a converged Gauss-Newton fit with the curvature it leaves out, and other
   calibrations inside the program (M4): field maps, shared by several scans.
