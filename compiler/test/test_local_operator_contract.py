@@ -309,8 +309,7 @@ class LocalOperatorContract(unittest.TestCase):
         for line, want in zip(output.splitlines(), expected, strict=True):
             numbers = list(map(float, line.split()))
             got = [
-                complex(a, b)
-                for a, b in zip(numbers[::2], numbers[1::2], strict=True)
+                complex(a, b) for a, b in zip(numbers[::2], numbers[1::2], strict=True)
             ]
             self.assertEqual(got, want)
 
