@@ -54,6 +54,19 @@ for case in ("192", "192-512", "192-300", "255", "255-512"):
     print(case, "differs by", float((a - b).norm() / a.norm()))
 END
   ;;
+213) # weights by place
+  grep -v '"where"' "$new/src/tests/bench_edges.py" >"$here/edges_without.py" # what main knows too
+  both "$here/edges_without.py" cuda 256 256 256
+  both "$here/edges_without.py" cuda 192 192 192
+  with "$new" "$new/src/tests/bench_edges.py" cuda 256 256 256
+  for code in "$old" "$new"; do
+    python -u "$b/round.py" run --lock ~/a40.lock --turns 2 --only admm-tv-lines fista-wavelet-lines fista-llr-lines cg-lines-256 \
+      --src "$code/src" --out "$here/$(basename "$code").jsonl" 2>&1 | tail -n 20
+  done
+  python "$b/round.py" compare "$here/$(basename "$old").jsonl" "$here/$(basename "$new").jsonl"
+  with "$new" -m pytest -q -rfs --tb=short -p no:cacheprovider "$new"/src/tests/test_robust.py \
+    "$new"/src/tests/test_native_solvers.py "$new"/src/tests/test_step_gradients.py
+  ;;
 203) # primal-dual a few places at a time
   with "$old" "$b/primal_dual.py" cuda 192 256 --save "$here/main.pt"
   with "$new" "$b/primal_dual.py" cuda 192 256 --against "$here/main.pt"
