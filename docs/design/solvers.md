@@ -1264,7 +1264,8 @@ echoes with a pattern each, 8 coils, `irgnm`, 6 steps of 10 cg iterations, four 
 
 A model says that it works voxel by voxel with `_voxels`: `MultiEcho`, `LookLocker` and the
 sequences do, but not with a smooth map or a transmit field a pulse. `mr.SignalModel` does
-not, as nobody knows what a user's function holds. A prior of `irgnm` may look within the
+where the function can be read as an equation ([signal equations](signal-equations.md)): what it
+closes over is then known for every voxel. A function that cannot be read keeps the volume whole. A prior of `irgnm` may look within the
 planes: its random shifts are the same for all parts. One that looks along the readout, a
 preconditioner, a callback and images that are held to be real keep the volume whole.
 
