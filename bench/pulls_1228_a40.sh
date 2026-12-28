@@ -1,0 +1,39 @@
+#!/bin/bash
+# Pull requests 178, 179, 183 and 187 on the A40, each alone against main:
+#   pulls_1228_a40.sh PART NEW OLD, with the parts below; NEW holds bench/ and all tests
+. ~/mrlang-a40/env.sh
+prlimit --core=1:1 --pid $$
+export PYTHONFAULTHANDLER=1 PYTHONDONTWRITEBYTECODE=1 MRLANG_WISDOM=0 TMPDIR=$PWD
+new=$HOME/mrlang-a40/$2 old=$HOME/mrlang-a40/$3 here=$PWD
+with() { # the code's folder, then what to run
+  local code=$1
+  shift
+  echo "== $(cat "$code/COMMIT"): ${*//$HOME\/mrlang-a40\//}"
+  PYTHONPATH=$code/src:$new/src/tests:$new/bench \
+    flock ~/a40.lock timeout 2400 python -u "$@" 2>&1 | tail -n 400
+}
+both() { for code in "$old" "$new"; do with "$code" "$@"; done; }
+b=$new/bench
+case $1 in
+178-small) both "$b/seeds_on_card.py" encodings 941000 941240; both "$b/indexed_reads.py" small x ;;
+178-2d) both "$b/indexed_reads.py" 2d "$here/kept" none 512MiB 64MiB ;;
+178-3d) both "$b/indexed_reads.py" 3d "$here/kept" none 512MiB 64MiB; both "$b/indexed_reads.py" others "$here/kept" none ;;
+179-small) both "$b/seeds_on_card.py" encodings 941300 941540; both "$b/wave_sets.py" small x ;;
+179-2d) both "$b/wave_sets.py" 2d "$here/kept" none 512MiB 128MiB ;;
+179-3d) both "$b/wave_sets.py" 3d "$here/kept" none 512MiB 128MiB ;;
+183-small) both "$b/seeds_on_card.py" solves 942000 942240; both "$b/slab_tails.py" small ;;
+183-large) both "$b/slab_tails.py" large none 512MiB 128MiB ;;
+187-seeds) both "$b/long_seeds.py" ;;
+187-times)
+  both "$b/long_gradient.py" 64 cuda 40
+  MRLANG_MEMORY_BUDGET=32MiB both "$b/long_gradient.py" 64 cuda 40
+  both "$b/long_gradient.py" 192 cuda 40
+  ;;
+fixed) with "$new" "$new/src/tests/random_on_card.py" ;; # the 76 fixed cases
+fresh) with "$new" "$new/src/tests/random_on_card.py" "$4" 990000 --minutes 15 ;;
+rounds) # the benchmark of every merge
+  for code in "$old" "$new"; do
+    python -u "$b/round.py" run --lock ~/a40.lock --turns 1 --src "$code/src" --out "$here/$(basename "$code").jsonl" 2>&1 | tail -n 60
+  done
+  ;;
+esac
