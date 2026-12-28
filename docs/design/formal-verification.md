@@ -369,6 +369,19 @@ is asked for: second moments that exist, and nothing of the distribution.
 | sums and centred moments of parts merge exactly | `parts_add`, `one_more`, `merge_means`, `merge_comoments` | parts that are not empty |
 | centred moments of repeats over `K - 1` have no bias, for nonlinear programs too | `repeats_unbiased` | repeats that are uncorrelated |
 
+`Sensitivities.lean` has the derivatives of a converged solution. That the result solves
+the equation for all inputs nearby, that it has a derivative and that the system can be
+solved are assumptions; no solver is proved to converge.
+
+| Statement | Theorem |
+|---|---|
+| a solution of `G(x, z) = 0`: `A x' + B = 0` | `tangent_equation` |
+| a proximal step that changes nothing any more: `x' = P_x x' + P_z` | `fixed_point_equation` |
+| forward takes one solve a direction, backward one with the transpose | `tangent_solve`, `adjoint_solve`, `symmetric_solve` |
+| the error of a sensitivity is at most its residual over the least curvature | `residual_bound` |
+| what Gauss-Newton leaves out: a solve with the residual's curvature | `without_curvature` |
+| the covariance of a regularized fit is `H - H Q H`, and not the inverse Hessian `H` | `regularized_covariance` |
+
 These are statements on numbers without rounding, for the covariance that is given and
 the derivative at one point. They do not say that a scanner's noise is so, how far a few
 probes are from their mean, how good first order is, or that a derivative the frontend

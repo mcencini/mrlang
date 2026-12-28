@@ -5,6 +5,7 @@ import MriVerification.ProductRules
 import MriVerification.ShortTransforms
 import MriVerification.Convolutions
 import MriVerification.Uncertainty
+import MriVerification.Sensitivities
 
 -- Review trusted axioms explicitly in CI. The guarded commands also reject
 -- a changed assumption set (e.g. sorryAx); do not just grep for "sorry".
