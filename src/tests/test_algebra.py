@@ -240,7 +240,7 @@ def test_parts_at_uneven_distances_are_moved_behind_the_blocks():
     A = mr.Permute((6, 2, 6, 6), (1, 0, 2, 3)) @ mr.Reshape((6, 2, 6, 6), B.oshape) @ B
     x = torch.randn(A.ishape, dtype=torch.complex64)
     want = B(x).reshape(6, 2, 6, 6).permute(1, 0, 2, 3)
-    assert rel(A(x), want) < 1e-6  # each processor rounds a lane and a rest its way
+    torch.testing.assert_close(A(x), want)  # each by the way that was timed faster
 
 
 @pytest.mark.parametrize("phase", [None, "shared", "each"])
