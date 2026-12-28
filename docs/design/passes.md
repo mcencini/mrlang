@@ -1,6 +1,9 @@
 # Passes in place of products
 
-Part 1.2 of #151. Written 2026-12-28. Nothing of it is built yet.
+Part 1.2 of #151. Written 2026-12-28. Steps a and b are built for the card's library: with
+the products that hold contractions at a line boundary, 1,385 kernels hold 4,920 passes, of
+which 738 are different. A build compiles 4,156 parts where it compiled 6,804. The first
+table below is the count before that work.
 
 ## Where we are
 
@@ -67,6 +70,20 @@ write out the images of all coils.
 | f | the list of products goes, but for the measured whole kernels | `tools/every_weight.py` is removed |
 
 The processor's library follows the same signatures through the host side of `lines.cuh`.
+
+## A pass in a unit
+
+`mri-emit-lines` writes a pass as a struct in the namespace `mrlang_passes`, with a name made
+of its text (`In_`, `Mid_`, `Out_` and 16 digits). Its members are those of `Frame`
+(lines.cuh): the walk, the arrays, and slots `w[0..7]` for weights: from 0 for the load, 2 for
+the middle, 4 for the store, 6 for a matrix over coefficients. `ModelFrame` adds the places of a signal model. A frame has
+at most 416 bytes, as the launch over planes holds eight of them and may have 4,096 bytes of
+arguments.
+
+`passes_apart` in tools/build_lines.py takes the launches of these structs out of the units,
+one unit for each name, and leaves each product with its host code, its planes, cubes and
+series. Two kernels with the same pass share its machine code and its text in the library.
+A unit still compiles alone and whole, which the tests on a host and the callbacks use.
 
 ## What could go wrong
 
