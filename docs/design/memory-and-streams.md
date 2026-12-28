@@ -80,8 +80,8 @@ Three rules follow.
 Slabs are of coils. Where every image of a series has a pattern of its own, a slab holds the
 images of its coils for the whole series: four coils of 9 volumes are 36 of them. On a
 processor the normal operator and the adjoint of such a series therefore go an image at a
-time (`_items.apart`), where the coils' images of the whole series take 128 MiB and
-those of one image 4 MiB (`cost::series_apart`). Smaller ones, and maps made from k-space kernels, stay together. The
+time (`_items.apart`), from 2^21 points of one image on, counted over all coils
+(`cost::series_apart`). Smaller images, and maps made from k-space kernels, stay together. The
 encoding itself does too: its samples are most of what it takes.
 
 Four cores, 9 volumes of 96 x 128 x 128, 8 coils, medians of three; the images are the same to
@@ -91,7 +91,6 @@ the last bit:
 | --- | --- | --- |
 | normal operator | 600 ms, 701 MiB | 381 ms, 107 MiB |
 | adjoint | 390 ms, 701 MiB | 435 ms, 203 MiB |
-| normal operator, 60 images of 256 x 256 | 396 ms, 509 MiB | 187 ms, less than 1 MiB |
 | `fista`, wavelets joint over the series, 5 iterations | 2.7 s, 942 MiB | 1.9 s, 348 MiB |
 | `admm`, total variation along the series, 3 x 4 iterations | 9.3 s, 1079 MiB | 6.6 s, 533 MiB |
 

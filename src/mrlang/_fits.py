@@ -39,7 +39,7 @@ class _Series(_layout.Flat):
         has a pattern for every image beside maps that they share.  Small ones together
         on a processor."""
         points = self.coils * maps.shape[1] * math.prod(self.image[1:])
-        if extension().series_apart(maps.device.type == "cuda", points, self.count):
+        if extension().series_apart(maps.device.type == "cuda", points):
             ones = [(1.0, super(_Series, self).around(maps, w)) for w in between]
             return _Block(ones, 0, 0, inew=True, onew=True)
         image = (self.count, maps.shape[1], *self.image[1:])
