@@ -6,7 +6,6 @@ places at hand alone, as ``_places.py`` does for linear solves."""
 
 from __future__ import annotations
 
-import math
 from types import SimpleNamespace
 
 import torch
@@ -129,12 +128,14 @@ def plan(problem, x0: torch.Tensor, products: int, prior=None) -> Fits | None:
     """How to fit a few places at a time where that pays, for so many ``products`` with
     the derivative.  ``prior``: of the unknowns."""
     asked = _places._asked()
-    if problem.E is None or problem.framed is not None or asked == 0:
+    if problem.E is None or problem.framed is not None:
+        return None
+    if not extension().may_part(products, asked):
         return None
     b, normal = problem.b, problem.E.N
     if x0.dtype.to_complex() != torch.complex64 or b.dtype != torch.complex64:
         return None
-    if products < _places.ENOUGH or {x0.dim(), b.dim()} != {4}:
+    if {x0.dim(), b.dim()} != {4}:
         return None
     inner, real, weight = _layout.about_image(normal)
     if real is not None:
@@ -154,24 +155,17 @@ def plan(problem, x0: torch.Tensor, products: int, prior=None) -> Fits | None:
         if prior is None:
             return None
     card = b.device.type == "cuda"
-    if asked is None and card and _layout.folded(normal, b.device):
-        return None
     # Beside the data the images twice, their derivative, and seven of the unknowns.
     maps = x0.numel() / b[0].numel()
     held = 3 + maps + 7 * maps * x0.element_size() / b.element_size() / len(b)
-    if card and not _places._many(asked):
-        points = math.prod(flat.image[-2:])
-        size = extension().fits_at_once(
-            *(flat.image[0], points, flat.coils, flat.count, held),
-            _stream.budget(b.device),
-        )
-    else:
-        _, size = extension().places(
-            *((flat.said(weight is not None),), (), ()),
-            (card, torch.get_num_threads(), products, held, 0),
-            *(_places._many(asked), _layout._asked(_layout.ORDERED)),
-        )
-    if not size or size >= flat.image[0]:
+    budget = _stream.budget(b.device) if card else 0
+    folds = card and _layout.folded(normal, b.device)
+    size = extension().fits(
+        flat.said(weight is not None, folds),
+        (card, torch.get_num_threads(), products, held, budget),
+        *(asked, _layout._asked(_layout.ORDERED)),
+    )
+    if not size:
         return None
     series = type(flat) is _Series
     order = (0, *(1 + a for a in volume)) if series else tuple(flat.order)
