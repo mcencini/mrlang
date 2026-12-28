@@ -16,8 +16,8 @@ it tests. Which kernels are built follows from the sources alone, never from the
 libraries that lie in the package (`every_form_is_there` in tools/build_kernels.py).
 
 The `wheels` workflow builds them from source and runs the tests of the installed wheel
-on each platform. Pull requests build Linux x86-64 only, unless they carry the
-`all-platforms` label. Nothing is published.
+on each platform. It runs for every push to `main`, and for a pull request only with
+the label `wheels` (Linux x86-64) or `all-platforms`. Nothing is published.
 
 macOS is outside the main matrix, as it is kept from blocking elsewhere in the
 pulserver projects: `macos-wheel` and `macos-test` are jobs of their own that
