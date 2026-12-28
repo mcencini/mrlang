@@ -662,21 +662,27 @@ int prox_back(V &v, void **buffers, Prox &g, void *z, void *point, double step, 
   cx *const p = static_cast<cx *>(room), *const q = p + whole;
   // The step is S T W, with the synthesis S.  Its transpose is W^H T S^H, where S^H is an
   // analysis with the second pair of filters, and W^H a synthesis with the first.
-  auto analysis = [&](void *image, cx *c, const float *filters, int mode) {
+  auto analysis = [&](void *image, cx *c, const float *filters, int mode, void *work) {
     if (g.levels) { // what lies between the bands stays as it is
       v.zero(c, whole);
       Prox h = g;
       h.filters = filters;
       h.modes[0] = h.modes[1] = mode;
-      if (int done = v.levels(h, image, c, shift, 0.0, true, false); done != 2)
+      if (int done = v.levels(h, image, c, shift, 0.0, true, false, work); done != 2)
         return done;
     }
     v.roll(image, dense, c, inside, g.rank, g.shape, shift, 1);
     return v.wavelet(g.function, c, g.rank, inside, g.steps, g.count, filters, g.taps, mode);
   };
   const float *const second = g.filters + 2 * g.taps;
-  if (analysis(point, p, g.filters, g.modes[0]) ||
-      analysis(z, q, g.ahead ? g.filters : second, g.modes[0] & (g.ahead ? -1 : g.modes[1])))
+  // The card's fused levels otherwise keep their intermediate low bands in the
+  // image itself (Levels::place, runtime/cuda/levels.cuh).  The point is read-only,
+  // but q is unused until its own analysis.  Every intermediate low band is
+  // matched in size by a disjoint high band in the coefficients, so q has room
+  // for all of them.  The analysis of z needs no such room: z is to be replaced.
+  if (analysis(point, p, g.filters, g.modes[0], q) ||
+      analysis(z, q, g.ahead ? g.filters : second, g.modes[0] & (g.ahead ? -1 : g.modes[1]),
+               nullptr))
     return 1;
   v.tangent(q, p, t, 0, g.layout, slot);
   const float *const back = g.ahead ? second : g.filters;
