@@ -63,6 +63,13 @@ class NonlinearOperator:
         its derivative to save memory."""
         return self._relinearize(x, J)
 
+    #: The axes of the unknowns in front of those of space.
+    _ahead = 1
+
+    def _read_for(self, x: torch.Tensor) -> NonlinearOperator:
+        """This model as it is now, for a fit of unknowns like ``x``."""
+        return self
+
     def _voxels(self, axis: int, at: int, count: int) -> NonlinearOperator | None:
         """This model for ``count`` places from ``at`` on along ``axis`` of the image;
         None where it does not say that it works voxel by voxel."""

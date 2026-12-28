@@ -48,7 +48,7 @@ template <auto F> PyMethodDef answers(const char *name, const char *doc) {
 namespace arrange = mrlang::arrange;
 
 /// (order, image in that order, coils, coefficients, bytes of the maps of a place that a
-/// whole solve does not copy, places it goes by, a sum, a weight in its maps)
+/// whole solve does not copy, places it goes by, a sum, a weight in its maps, a card's short transforms)
 template <> struct From<arrange::Product> {
   static arrange::Product get(PyObject *o) {
     const Tuple f = From<Tuple>::get(o);
@@ -56,7 +56,7 @@ template <> struct From<arrange::Product> {
       return {};
     return {f.at<std::vector<int>>(0), f.at<mrlang::cost::Shape>(1), f.at<int64_t>(2),
             f.at<int64_t>(3),          f.at<int64_t>(4),             f.at<int64_t>(5),
-            f.at<bool>(6),             f.at<bool>(7)};
+            f.at<bool>(6),             f.at<bool>(7),                f.at<bool>(8)};
   }
 };
 /// (axes, arrays of the whole image, follows a product)
@@ -84,6 +84,22 @@ PyObject *arrange_places(std::vector<arrange::Product> products, std::vector<arr
   if (PyErr_Occurred())
     return nullptr;
   return object(arrange::places(products, priors, {terms.begin(), terms.end()}, solve, asked, order));
+}
+PyObject *arrange_fits(arrange::Product product, arrange::Solve solve, int64_t asked, int order) {
+  if (PyErr_Occurred())
+    return nullptr;
+  return object(arrange::fits(product, solve, asked, order));
+}
+PyObject *arrange_items(int64_t count, int64_t each, bool whole, arrange::Solve solve,
+                        int64_t asked) {
+  if (PyErr_Occurred())
+    return nullptr;
+  return object(arrange::items(count, each, whole, solve, asked));
+}
+PyObject *arrange_turned(int64_t applications, int64_t copy, int64_t points, int64_t spare,
+                         bool copies, bool lend, int asked) {
+  return object(int(
+      arrange::turned_on_card(applications, copy, points, spare, copies, lend, asked)));
 }
 PyObject *arrange_apart(arrange::Product product, arrange::Solve solve, double whole, double few,
                         int64_t size, int64_t maps, int64_t terms, double memory) {

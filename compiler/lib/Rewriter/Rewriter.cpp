@@ -131,6 +131,8 @@ enum Flag : int64_t {
                   // number's imaginary part, can take it from between its adjoint
   Complex = 32,   // Multiply: Fixed, and not real
   Packed = 2,     // Mix
+  Few = 4,        // Mix: several rows, and too few columns for its normal matrix to
+                  // be the more to compute
   Isometry = 4,   // Opaque: A^H A is the identity
   Coisometry = 8, // Opaque: A A^H is
   Hermitian = 16, // Opaque: A is A^H
@@ -496,6 +498,8 @@ mrlang_cpu_rewrite(const int64_t *in, int64_t *out) {
       f = b.create<MixOp>(loc, type, weight(), Value(),
                           b.getI64IntegerAttr(in[7]),
                           b.getBoolAttr(flags & Packed));
+      if (flags & Few)
+        f.getDefiningOp()->setAttr("few", b.getUnitAttr());
       break;
     case Fft: // two of other sizes are not one operator: hence the name
       f = b.create<FFTOp>(loc, type, b.getDenseI64ArrayAttr(bitsOf(in[6])),
