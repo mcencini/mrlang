@@ -2,6 +2,7 @@
 block of the launch at once, a thread of the card a thread here."""
 
 import ctypes
+import re
 
 import card_on_host
 import mrlang as mr
@@ -325,3 +326,13 @@ def test_readouts_turned_in_front_of_their_planes(kept, scale, tmp_path, monkeyp
     assert (y[3:5] == 0).all()
     # Rounded alike there and back: solvers and implicit gradients need that.
     assert abs(torch.vdot(x.ravel(), y.ravel()).imag) < 1e-6 * x.norm() * y.norm()
+
+
+def test_units_that_share_a_pass_share_what_it_touches():
+    """The linker keeps one unit's copy of a pass that several have.  A variable of each
+    unit's own would be that unit's in it, and another's in the loop around it: threads
+    then added to one image without waiting for each other."""
+    lines = card_on_host.RUNTIME / "cuda" / "lines"
+    own = r"^static (?!const|inline|_assert)[\w ]*\w+[ *&]+\w+( = [^()]*|\{.*\})?;"
+    found = {f.name: re.findall(own, f.read_text(), re.M) for f in lines.glob("*.cuh")}
+    assert not any(found.values()), found

@@ -2371,7 +2371,9 @@ struct MyTurn
 	void done() { turns->passed[group++].store(coil + 1, std::memory_order_release); }
 };
 
-static thread_local MyTurn my_turn;
+/* One for all units of a library: they share the passes that touch it, of which the linker
+ * keeps one unit's copy. */
+inline thread_local MyTurn my_turn;
 
 #ifndef MRLANG_LINES_GROUP
 #define MRLANG_LINES_GROUP 32 /* rows added at a time */
