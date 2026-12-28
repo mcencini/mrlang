@@ -1662,6 +1662,7 @@ def gauss_newton(
 
     real, valued = not x0.is_complex(), damping > 0 or search
     framed = problem.framed is not None and damping == 0
+    partly = not framed and problem.partly(x0) is not None
     dtype = (problem.y if framed else problem.b).dtype
 
     def vector(v: torch.Tensor) -> torch.Tensor:
@@ -1671,17 +1672,18 @@ def gauss_newton(
     pool = Pool([torch.empty_like(x) for _ in range(4)])
     room = -1 if shrinks is None else _loops.shares(shrinks.prior, pool, x)
     at_x, at_b, at_s, at_n, size, width = pool.add(x), -1, -1, -1, 0, 0
-    if not framed:
+    if not (framed or partly):
         b = vector(problem.b)
         size, width = b.numel(), b.element_size()
         at_b, at_s = pool.add(b), pool.new(b.shape)
         at_n = at_s if problem.E is None else pool.new(b.shape)
     at_c = -1 if centre is None else pool.add(vector(centre))
-    held = pool.new(x.shape) if valued or (framed and shrinks) else -1
+    apart = framed or partly
+    held = pool.new(x.shape) if valued or (apart and shrinks) else -1
     lands = held if shrinks else 1  # the gradient, where cg expects it
     at_z = -1 if precond is None else CG_Q
     points, kept = (Point * 2)(), [{}, {}]
-    if framed and not (shrinks or search):
+    if apart and not valued and not shrinks:
         held = lands
     encoding = None if at_s == at_n else Program(problem.E.N, pool)
     whole = (_Program * 1)()
@@ -1709,6 +1711,19 @@ def gauss_newton(
             # stays as it is until the next derivative, but not in a search.
             holds = search if framed else derivative
             v = v.real.clone() if real else v.clone() if holds else v
+            if partly:
+                if derivative:
+                    k.clear()
+                normal = problem.partly(v)
+                gradient, value = normal.compare(problem.b, bool(derivative), valued)
+                run.misfit = energy + value
+                if derivative:
+                    pool.at(lands).copy_(gradient)
+                    k["J"], k["normal"] = normal.J, normal
+                    k["programs"] = [Program(normal, pool)]
+                    points[i].normal = k["programs"][0].struct()
+                    refresh()
+                return
             if framed:
                 # The last derivative goes before there is another.  (A structure
                 # of ctypes holds on to what a pointer had before a None.)

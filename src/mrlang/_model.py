@@ -546,6 +546,18 @@ class _Problem:
         s, J = self.inner._approximate(x, None)
         return s, self.E.N(s) if self.E is not None else s, J
 
+    def partly(self, x: torch.Tensor) -> _formula.Normal | None:
+        """``J^H E^H E J`` at ``x`` where the images of all contrasts are never held
+        together: then nor are the signal and what the encoding makes of it."""
+        if self.E is None or not isinstance(self.inner, SignalModel):
+            return None
+        f = self.inner._formula(x)
+        J = None if f is None else _formula.Derivative(f, x.detach(), None)
+        if J is None or not _formula.Normal.serves(J, self.E.N):
+            return None
+        normal = _formula.Normal(J, self.E.N)
+        return normal if normal.partly else None
+
     def normal(self, J: LinearOperator) -> LinearOperator:
         N = None if self.E is None else self.E.N
         if _formula.Normal.serves(J, N):
