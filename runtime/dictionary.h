@@ -58,7 +58,7 @@ template <class T> struct Problem {
   int32_t K, parts, paired; // paired: whether the image is complex
   int32_t project;          // the image becomes scale x atom
   int32_t known;            // `place` is given, and nothing is searched
-  int32_t whole;            // every atom is scored
+  int32_t whole;            // 1: every atom is scored, -1: never, 0: where that is faster
 };
 
 /// Mirrored by _Atoms in _dictionary.py: what is made of the atoms, for the host.

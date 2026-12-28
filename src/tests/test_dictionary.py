@@ -13,7 +13,9 @@ from mrlang._runtime import dictionary_library
 pytestmark = pytest.mark.skipif(
     dictionary_library("cpu") is None, reason="the module is not built"
 )
-WHERE = ["cpu", "card on host"] + ["cuda"] * torch.cuda.is_available()
+WHERE = ["cpu", "card on host", "card on host, searched"] + [
+    "cuda"
+] * torch.cuda.is_available()
 KINDS = {  # of the image and of the atoms
     "real": (torch.float32, torch.float32),
     "complex": (torch.complex64, torch.float32),
@@ -35,10 +37,17 @@ def card(tmp_path_factory):
 
 @pytest.fixture(params=WHERE)
 def device(request, monkeypatch):
-    if request.param == "card on host":
+    if request.param.startswith("card on host"):
         run = request.getfixturevalue("card")
         monkeypatch.setattr(_dictionary, "_entry", lambda device: run)
         monkeypatch.setattr(_dictionary, "_by_atom", lambda device: True)
+        if "searched" in request.param:  # small dictionaries would not be
+            whole = mr.Dictionary._run
+            monkeypatch.setattr(
+                mr.Dictionary,
+                "_run",
+                lambda *given, **asked: whole(*given, **{"whole": -1, **asked}),
+            )
         return torch.device("cpu")
     return torch.device(request.param)
 

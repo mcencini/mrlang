@@ -240,11 +240,21 @@ __global__ void __launch_bounds__(WIDTH) k_every(Problem<T> p) {
 
 unsigned blocks(int64_t voxels, int64_t each) { return unsigned((voxels + each - 1) / each); }
 
+/// Whether scoring all atoms is faster than the search, which looks at few of them but
+/// waits for the card's memory.  A40, 256^3: level at 37,000 real atoms of 5 numbers, by
+/// 1.7 times faster at 10 numbers and 1.2 at complex ones, whose searches grow as the
+/// number of atoms to the power 0.43.
+template <class T> bool all_of_them(const Problem<T> &p) {
+  if (p.whole)
+    return p.whole > 0;
+  return p.groups * GROUP <= int64_t(p.parts == 2 ? 10000 : 7500) * p.K;
+}
+
 template <class T, int K, int PARTS, bool PAIRED>
 void launch(const Problem<T> &p, cudaStream_t stream) {
   const int64_t voxels = p.outer * p.inner;
   if constexpr (K > 0) {
-    if (p.whole && !p.known) {
+    if (!p.known && all_of_them(p)) {
       const dim3 grid(blocks(voxels, int64_t(WIDTH) * VOXELS));
       k_every<T, K, PARTS, PAIRED><<<grid, WIDTH, 0, stream>>>(p);
       return;

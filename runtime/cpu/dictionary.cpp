@@ -178,7 +178,7 @@ template <bool TWO, bool PAIRED, class T> struct Search {
     if (!something(norm2))
       return p.first; // nothing, or no number
     best = T(-1), place = 0;
-    if (p.whole) {
+    if (p.whole > 0) {
       for (int64_t g = 0; g < p.groups; ++g)
         look(g);
       return place;

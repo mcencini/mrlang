@@ -83,9 +83,25 @@ those of a slab.
 node of the tree, middles or atoms, so that threads at different places of the tree still
 do the same thing. The numbers of an atom are together there, and are read through the
 card's caches. `k_every` is BlochSim's kernel (`_match.cu`), which scores all atoms from
-shared memory, four voxels a thread; it takes over what `whole` asks for. Which of the two
-is faster on a card, and from what number of atoms on, is not measured yet: until then
-the search is used always.
+shared memory, four voxels a thread.
+
+An A40, the same volume; seconds, and MiB at the peak beyond the volume (2d2dd7c2). Both find
+the same atom in all voxels.
+
+| `K`, atoms | search | every atom | BlochSim | BlochSim, 100 groups |
+| --- | --- | --- | --- | --- |
+| 5, 5,075 | 0.381, 320 | 0.129, 64 | 0.306*, 213 | 1.21*, 973 |
+| 5, 36,881 | 0.935, 321 | 0.915, 64 | 2.20*, 213 | 1.93*, 971 |
+| 10, 36,881 | 2.67, 322 | 1.58, 64 | 2.54*, 357 | 1.90*, 1060 |
+| 5, 36,881 complex | 1.77, 322 | 1.48, 64 | 44.1*, 12462 | 1.74*, 1499 |
+| 5, 298,106 | 2.27, 331 | 7.54, 64 | 17.6*, 213 | 9.12*, 2956 |
+
+The search returned all results here, 320 MiB, the others the index alone, 64 MiB. A search
+hops through the card's memory, scoring all atoms reads them in order from the cache: a voxel
+and atom cost 1.5e-12 s with `K` = 5, 2.6e-12 with 10 and 2.4e-12 complex, whatever the
+number of atoms, and the time of a search grows as that number to the power 0.43. So
+`all_of_them` takes every atom up to 7500 `K` real ones or 10000 `K` complex ones, and the
+search beyond. On a processor the search is always faster.
 
 ## As a prior
 

@@ -164,6 +164,8 @@ for name, (K, turning, step) in CASES.items():
         return index
 
     found = timed("match", lambda x: d.match(x).index, x)
+    if cuda:  # which of the two `match` takes is the kernel's choice
+        timed("search", lambda x: index_only(x, whole=-1), x)
     every = timed(
         "every atom", lambda x: index_only(x, whole=1), x, share, 3 if cuda else 1
     )
