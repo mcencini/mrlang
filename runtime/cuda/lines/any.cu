@@ -17,6 +17,8 @@ MRLANG_KINDS(mixed, mrlang_lines::Across)
 MRLANG_KINDS(any_strided, mrlang_lines::AnyLine<0>)
 MRLANG_KINDS(any_strided, mrlang_lines::AnyLine<1>)
 MRLANG_KINDS(any_row, mrlang_lines::AnyLine<2>)
+MRLANG_KINDS(any_round, mrlang_lines::AnyRound<0>)
+MRLANG_KINDS(any_round, mrlang_lines::AnyRound<1>)
 MRLANG_KINDS(any_inner, mrlang_lines::Crossing)
 MRLANG_KINDS(any_inner, mrlang_lines::Weighing)
 MRLANG_KINDS(any_mixed, mrlang_lines::Mixed<0>)
@@ -924,6 +926,54 @@ static bool from_where_it_lies(const AnyLine<AX>& op, const Geom& m, unsigned P,
 }
 #endif
 
+#ifdef MRLANG_LINES_LIBRARY
+/* A transform along an outer axis, weights, and the one back: some columns of a row at a time, as
+ * they lie, in a thread's cache. */
+template <int AX>
+static bool round_trip(const AnyLine<AX>& op, const List& middle, const Geom& m, unsigned P, size_t rows)
+{
+	const size_t T = shared_panel(P, m.nx, rows), across = (m.nx + T - 1) / T;
+
+	over_threads(rows * across, [&](size_t begin, size_t end) {
+
+		std::vector<cplx> tile(T * P);
+
+		for (size_t u = begin; u < end; u++) {
+
+			const size_t by = u / across, x0 = (u % across) * T, wide = std::min(m.nx - x0, T), first = x0 + by * m.O_in;
+			const int64_t shape[2] = { (int64_t)P, (int64_t)wide }, strides[2] = { (int64_t)T, 1 };
+			const auto sign = [&](cplx* row, unsigned j) {
+
+				if (m.centred && (0 != (j & 1)))
+					for (size_t c = 0; c < wide; c++)
+						row[c] = cscale(row[c], -1.f);
+			};
+
+			for (unsigned j = 0; j < P; j++) {
+
+				op.load_many(first + j * m.S_in, wide, tile.data() + j * T);
+				sign(tile.data() + j * T, j);
+			}
+
+			mrlang_cpu_fft_strided_f32(tile.data(), 2, shape, strides, 1, 1, 1., 1);
+
+			for (unsigned j = 0; j < P; j++)
+				weigh(middle, 0, (0 == AX) ? j : (unsigned)by, (0 == AX) ? (unsigned)by : j, (unsigned)x0, tile.data() + j * T, wide);
+
+			mrlang_cpu_fft_strided_f32(tile.data(), 2, shape, strides, 1, 0, 1., 1);
+
+			for (unsigned j = 0; j < P; j++) {
+
+				sign(tile.data() + j * T, j);
+				op.store_many(first + j * m.S_in, wide, tile.data() + j * T);
+			}
+		}
+	});
+
+	return true;
+}
+#endif
+
 struct Any {
 
 	std::vector<compose::Factor> factors;
@@ -1179,6 +1229,41 @@ struct Any {
 
 			return (0 == p.axis) ? strided(AnyLine<0>{ side[0], side[1], d1, d2, scale, 0 }, d[1])
 					     : strided(AnyLine<1>{ side[0], side[1], d1, d2, scale, 0 }, d[0]);
+		}
+
+		if (compose::Pass::ROUND == p.kind) {
+
+			const unsigned P = (unsigned)p.length;
+			size_t d[3] = { (size_t)p.in[0], (size_t)p.in[1], (size_t)p.in[2] };
+			Length l;
+			List middle, beyond;
+
+			d[p.axis] = P;
+
+			if (!length_of(P, &l) || !list(p.middle, &middle) || !list(next.middle, &beyond))
+				return false;
+
+			const unsigned d1 = (unsigned)d[1], d2 = (unsigned)d[2];
+			const size_t S = (0 == p.axis) ? d[1] * d[2] : d[2], O = (0 == p.axis) ? d[2] : (size_t)P * d[2];
+			const Geom m = { d[2], S, O, S, O, (unsigned)(p.from + p.in[p.axis]), (unsigned)(p.to + p.out[p.axis]), 0u, 0u, p.centred ? 1u : 0u };
+			const auto round = [&](auto line, size_t rows) {
+#ifdef MRLANG_LINES_LIBRARY
+				return round_trip(line, middle, m, P, rows);
+#else
+				using Op = AnyRound<decltype(line)::axis>;
+
+				Weighing weights{ middle, {}, { 1.f, 0.f }, 0 }, others = weights;	/* the scale is the store's */
+
+				others.w = beyond;
+
+				const auto ops = many(Op{ line, weights }, Op{ { other[0], other[1], d1, d2, scale, 0 }, others }, beside);
+
+				return by_length(l, [&](auto l) { return launch_any_round(m, l, ops, s, rows); });
+#endif
+			};
+
+			return (0 == p.axis) ? round(AnyLine<0>{ side[0], side[1], d1, d2, scale, 0 }, d[1])
+					     : round(AnyLine<1>{ side[0], side[1], d1, d2, scale, 0 }, d[0]);
 		}
 
 #ifdef MRLANG_LINES_CUBE
