@@ -26,6 +26,7 @@ class Sizes:
     def __init__(self, f, rng):
         self.rng, self.same, self.known = rng, {}, {}
         self.long, self.wide, self.sums, self.halves = set(), [], [], []
+        self.outer = []  # of `wide`, those that are not the readout
         self.few, self.parts = [], []  # not more than; a divisor of
         self.tables = {}  # of places: the weights, the table, the image, the axis, runs
         self.synthesis = set()  # matrices of a transform (mri.expand)
@@ -133,7 +134,8 @@ class Sizes:
         elif name == "mri.pad":
             r = len(into)
             self.counts += zip(step.operands, into + onto, strict=True)
-            self.wide += [pair for pair in zip(into, onto, strict=True)]
+            self.wide += zip(into, onto, strict=True)
+            self.outer += zip(into[:-1], onto[:-1], strict=True)
             assert len(step.operands) == 2 * r
         elif name == "mri.mix" and not a.get("over"):
             axis = a["axis"]
@@ -201,9 +203,13 @@ class Sizes:
 
     def chosen(self) -> dict:
         """A size for each, by the first of those that are the same."""
+        if self.rng.random() < 0.4:  # zero-filled along the readout alone
+            for pair in self.outer:
+                self._join(*pair)
         n, rng = dict(self.known), self.rng
         first = self._first
         wide = [(first(small), first(big)) for small, big in self.wide]
+        wide = [pair for pair in wide if pair[0] != pair[1]]
         long = {first(a) for a in self.long}
         if self.steps:
             self._waves(n)

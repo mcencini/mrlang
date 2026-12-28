@@ -146,7 +146,10 @@ WAYS = {"card": on_a_card, "processor": on_a_processor}
 
 
 def built_for(unit, way):
-    """Whether a unit is one of the card's library, or of a processor's."""
+    """Whether a unit is one of the card's library, or of a processor's, and a product:
+    the radial fits are loops."""
+    if "mri.apply" not in unit.with_suffix(".mlir").read_text():
+        return False
     if way == "processor":
         return build_lines.for_processors(unit)
     return '"made.cuh"' not in unit.read_text()  # which has no way for a card
