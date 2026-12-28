@@ -265,7 +265,7 @@ def test_images_from_correlated_coils(device):
     """Variances and covariances of A^H y, all pairs of its parts, with unlike coils and
     a noise level that changes over k-space."""
     A, y = scan()
-    std = 0.1 + torch.rand(7, 6)
+    std = 0.1 + torch.rand(7, 6, generator=torch.Generator().manual_seed(2))
     psi = positive(3)
     noise = Noisy(y, std, psi)
 
@@ -286,7 +286,8 @@ def test_images_from_correlated_coils(device):
             want = x[v, i, v, j]
             allowed = ((x[v, i, v, i] * x[v, j, v, j] + want**2) / 200).sqrt()
             z = (found.between(a, b).flatten().double() - want) / allowed
-            assert float(z.abs().max()) < 5 and 0.6 < float(z.square().mean()) < 1.5
+            # The voxels share few independent draws: 0.43 to 1.76 for 150 seeds.
+            assert float(z.abs().max()) < 5 and 0.4 < float(z.square().mean()) < 1.9
     third = whole[84:, 84:].diagonal()
     assert off(found.std(1), third.sqrt()) < 0.08
     assert max(found.linearity) < 1e-4
