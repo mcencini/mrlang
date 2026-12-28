@@ -120,7 +120,7 @@ def _records(f: LinearOperator, device, held: list) -> list[list[int]] | None:
         held.append(_once(w))
         weights = _laid(w, f.oshape, f.pairs)
         return [_record(WEIGHTS, adjoint, *shapes, weights=weights)]
-    if type(f) is Mix and f.places is None:
+    if type(f) is Mix:
         w, first = as_given(f), 1 if f.packed else 2
         if not _there(w, device):
             return None
@@ -128,6 +128,8 @@ def _records(f: LinearOperator, device, held: list) -> list[list[int]] | None:
             return None
         behind = f.ishape[f.axis + 1 :]
         lead = w.shape[:first]
+        if f.places is not None:  # kept where it is not zero
+            return _kept(f, w, device, held)
         full = w.reshape(
             *lead, *[1] * (len(behind) + first - w.dim()), *w.shape[first:]
         )
@@ -179,6 +181,35 @@ def _records(f: LinearOperator, device, held: list) -> list[list[int]] | None:
         value = f.value.conjugate() if adjoint else f.value
         return [_scaled(value, f.oshape, device, held)]
     return None
+
+
+def _kept(f, w, device, held: list) -> list[list[int]] | None:
+    """A packed matrix read through a table of places: the table's strides behind it."""
+    if not _there(f.places, device):
+        return None
+    shape = f.ishape[f.axis + 1 :]
+    places, line = f.places, 0
+    if f.runs:  # two numbers for a line: no step along it
+        places, line = places[..., :1], shape[-1]
+    w = w if w.stride(1) == 1 or w.shape[1] < 2 else w.contiguous()
+    held += [w, f.places]
+    around = places.expand(*shape[:-1], 1) if f.runs else places.expand(shape)
+    steps = zip(around.shape, around.stride(), strict=True)
+    strides = [0 if n == 1 else s for n, s in steps]
+    given = w.data_ptr(), NUMBERS[w.dtype], [w.stride(0), 0, *strides]
+    table = f.places.data_ptr(), line
+    return [
+        _record(
+            MATRIX,
+            False,
+            f.ishape,
+            f.oshape,
+            flags=PACKED,
+            weights=given,
+            axis=f.axis,
+            axes=table,
+        )
+    ]
 
 
 def _whole(coils: int, one: int, device) -> bool:

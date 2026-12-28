@@ -190,7 +190,7 @@ static void row_times(const Table& m, unsigned i, unsigned count, size_t k, cons
 {
 	memset((void*)to, 0, sizeof(cplx) * n);
 
-	for (unsigned j = 0; j < count; j++) {
+	for (unsigned j = 0; (Table::NOWHERE != k) && (j < count); j++) {
 
 		unsigned kind = m.kind;
 		ptrdiff_t at = (ptrdiff_t)i * m.row + (ptrdiff_t)j * m.column;
@@ -203,8 +203,20 @@ static void row_times(const Table& m, unsigned i, unsigned count, size_t k, cons
 			kind = (i > j) ? compose::conjugate(kind) : kind;
 		}
 
-		times<true>(v + j * S, m.p + at + (ptrdiff_t)k * (ptrdiff_t)compose::bytes_of(kind), m.s2, kind, to, n);
+		times<true>(v + j * S, m.p + at + (ptrdiff_t)k * (ptrdiff_t)compose::bytes_of(kind), m.along(), kind, to, n);
 	}
+}
+
+/* How many of `n` neighbours, whose first has the matrix `k`, have theirs one after the other,
+ * or none. */
+static size_t together(const Table& m, size_t k, unsigned a, unsigned b, unsigned c, size_t n)
+{
+	size_t some = (nullptr == m.kept) ? n : 1;
+
+	while ((some < n) && (m.at(a, b, (unsigned)(c + some)) == ((Table::NOWHERE == k) ? k : k + some)))
+		some++;
+
+	return some;
 }
 
 /* Up to MRLANG_LINES_RUN neighbours: the images `S` apart in `v`, which is written over, and
@@ -231,15 +243,22 @@ void Across::run(cplx* v, size_t S, cplx* to, size_t D, unsigned a, unsigned b, 
 	std::vector<cplx> more((many > MRLANG_ANY_MOST) ? (size_t)many * MRLANG_LINES_RUN : 0);
 	cplx* const made = more.empty() ? some : more.data();
 	cplx s[MRLANG_LINES_RUN];
-	const size_t k = there.at(a, b, c);
 
 	if (1 == matrices) {
 
-		for (unsigned i = 0; i < rows; i++)
-			row_times(there, i, count, k, v, S, made + i * MRLANG_LINES_RUN, n);
+		for (size_t from = 0, some; from < n; from += some) {
+
+			const size_t k = there.at(a, b, (unsigned)(c + from));
+
+			some = together(there, k, a, b, (unsigned)(c + from), n - from);
+
+			for (unsigned i = 0; i < rows; i++)
+				row_times(there, i, count, k, v + from, S, made + i * MRLANG_LINES_RUN + from, some);
+		}
 
 	} else {
 
+		const size_t k = there.at(a, b, c);
 		const size_t l = back.at(a, b, c);
 		const size_t size = (size_t)compose::bytes_of(back.kind);
 
@@ -437,7 +456,8 @@ static bool list(const std::vector<compose::Weight>& w, List* l)
 
 static Table table(const compose::Matrix& m)
 {
-	return Table{ m.data, (ptrdiff_t)m.row, (ptrdiff_t)m.column, (unsigned)m.s[0], (unsigned)m.s[1], (unsigned)m.s[2], m.number, m.packed ? 1u : 0u };
+	return Table{ m.data, (ptrdiff_t)m.row, (ptrdiff_t)m.column, (unsigned)m.s[0], (unsigned)m.s[1], (unsigned)m.s[2], m.number, m.packed ? 1u : 0u,
+		m.kept, (unsigned)m.line, (unsigned)m.begin };
 }
 
 struct Any {

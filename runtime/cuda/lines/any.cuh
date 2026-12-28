@@ -266,12 +266,20 @@ struct AnyLine {
 #endif
 };
 
+/* The matrices of a place are found by a step along each axis or, kept only where they are
+ * not zero, in a table: of every place, or of the run that is kept of a line (`Mix`). */
 struct Table {
+
+	static constexpr size_t NOWHERE = ~(size_t)0;
 
 	const char* p;
 	ptrdiff_t row, column;	/* bytes */
 	unsigned s0, s1, s2;
 	unsigned kind, packed;
+	const int* kept;
+	unsigned line, begin;	/* of a table of runs */
+
+	MRLANG_DEVICE unsigned along(void) const { return (nullptr != kept) ? 1 : s2; }
 
 	/* `v` times the entry of row `i` and column `j`. */
 	MRLANG_DEVICE cplx operator()(cplx v, unsigned i, unsigned j, size_t k) const
@@ -283,7 +291,21 @@ struct Table {
 
 		return weighed(v, p + (ptrdiff_t)(lo + hi * (hi + 1) / 2) * row, k, ((i > j) && (compose::REALS != kind) && (compose::BF16 != kind)) ? kind ^ 1u : kind);
 	}
-	MRLANG_DEVICE size_t at(unsigned a, unsigned b, unsigned c) const { return (size_t)a * s0 + (size_t)b * s1 + (size_t)c * s2; }
+	MRLANG_DEVICE size_t at(unsigned a, unsigned b, unsigned c) const
+	{
+		const size_t k = (size_t)a * s0 + (size_t)b * s1 + (size_t)c * s2;
+
+		if (nullptr == kept)
+			return k;
+
+		if (0 == line)
+			return (kept[k] < 0) ? NOWHERE : (size_t)kept[k];
+
+		const unsigned run = (unsigned)kept[k + 1], first = run & 0xffff;
+		const unsigned to = c + begin, e = (to < first) ? to + line - first : to - first;
+
+		return (e < run >> 16) ? (size_t)kept[k] + e : NOWHERE;
+	}
 
 	/* Row `i` times the `many` images `v`, `S` apart. */
 	template <unsigned R>
@@ -415,6 +437,15 @@ struct Across {
 
 		const size_t k = there.at(a, b, c);
 
+		if (Table::NOWHERE == k) {	/* packed, and by itself */
+
+			MRLANG_UNROLL
+			for (unsigned j = 0; j < many; j++)
+				last(czero(), j);
+
+			return;
+		}
+
 		if (1 == matrices) {
 
 			if constexpr (R > 1)
@@ -474,6 +505,7 @@ struct Across {
 		middle.go(b.middle, i);
 		behind.go(b.behind, i);
 		stepped(there.p, there.p, b.there.p, i);
+		stepped(there.kept, there.kept, b.there.kept, i);
 		stepped(back.p, back.p, b.back.p, i);
 	}
 
@@ -865,7 +897,9 @@ __global__ void wide_kernel(Wide w, unsigned held, unsigned sums)
 	/* Row `i` times the images that are held. */
 	const auto row = [&](unsigned i, unsigned t, unsigned a, unsigned b, unsigned c) {
 
-		return op.there.template row_times<0>(all + t, T, i, held, op.there.at(a, b, c));
+		const size_t k = op.there.at(a, b, c);
+
+		return (Table::NOWHERE == k) ? czero() : op.there.template row_times<0>(all + t, T, i, held, k);
 	};
 
 	each(held, [&](unsigned j, unsigned t, unsigned a, unsigned b, unsigned c) { all[j * T + t] = load(j, a, b, c); });
@@ -906,7 +940,7 @@ __global__ void wide_kernel(Wide w, unsigned held, unsigned sums)
 
 			} else if (0 != m.packed) {
 
-				for (unsigned i = 0; i < n; i++)
+				for (unsigned i = 0; (Table::NOWHERE != k) && (i < n); i++)
 					v = cadd(v, m(few[i * T + t], j, begin + i, k));
 
 			} else {

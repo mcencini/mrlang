@@ -46,7 +46,10 @@ struct Factor {
   int64_t axis;        ///< of a matrix; how many entries of the first axis become real; of
                        ///< terms: that of the input they share out, -1: all read all of it
   int64_t axes[8];     ///< of a transform: 1 for those it has; of an order: the order; of
-                       ///< terms: the first one as `axis` for the output, -1: they add up
+                       ///< terms: the first one as `axis` for the output, -1: they add up;
+                       ///< of a matrix that is kept where it is not zero: the address of a
+                       ///< table of int32, whose strides are then those behind the matrix,
+                       ///< and the length of a line for a table of runs, else 0 (`Mix`)
   double value[2];     ///< of a scale
   // GATHER reads the first `type` axes from `axis` on at the places a table names, one for
   // each entry of the same axes of the output, -1 for none.  Its adjoint adds up what
@@ -77,6 +80,8 @@ struct Matrix {
   Triple s{};
   unsigned number = COMPLEX;
   bool packed = false;
+  const int32_t *kept = nullptr; ///< the entry of a place, below zero for none; `s` is of this
+  int64_t line = 0, begin = 0;   ///< of a table of runs: a line's length, where the pass begins
 };
 
 /// The table of a `Factor::GATHER`, over axes `begin` to `end`.
@@ -161,6 +166,8 @@ struct Token {
   std::vector<int64_t> lead, steps; ///< the images' axes and the weights' strides along them
   int64_t outer = 1, inner = 1, to = 1, from = 1, row = 0, column = 0;
   bool packed = false;
+  const int32_t *kept = nullptr;
+  int64_t line = 0;
   std::vector<int64_t> moved; ///< which image of the input an image of the output is
   int axis = 0;
   int64_t length = 0;
@@ -175,7 +182,8 @@ struct Token {
     return kind == o.kind && before == o.before && after == o.after && shift == o.shift &&
            wider == o.wider && narrower == o.narrower && number == o.number && s == o.s &&
            outer == o.outer && inner == o.inner && to == o.to && from == o.from &&
-           row == o.row && column == o.column && packed == o.packed && axis == o.axis &&
+           row == o.row && column == o.column && packed == o.packed && line == o.line &&
+           (nullptr == kept) == (nullptr == o.kept) && axis == o.axis &&
            length == o.length && forward == o.forward && centred == o.centred &&
            table.begin == o.table.begin && table.end == o.table.end;
   }
@@ -542,6 +550,10 @@ struct Maker {
         t.kind = Token::MIX;
         t.data = g.data;
         t.packed = g.flags & Factor::PACKED;
+        t.kept = reinterpret_cast<const int32_t *>(g.axes[0]);
+        t.line = g.axes[1];
+        if (t.line != 0 && t.line != go[2])
+          return no("the spatial axes are taken apart");
         t.outer = product(g.in, g.axis);
         t.inner = product(g.in + g.axis + 1, li - g.axis - 1);
         t.to = adjoint ? g.in[g.axis] : g.out[g.axis];
@@ -1004,7 +1016,10 @@ struct Maker {
     int64_t at = offset_of(t, inner);
     for (int d = 0; d < 3; ++d)
       at += window[k].lo[d] * t.s[d];
-    m.data = t.data + at * bytes_of(t.number);
+    m.data = t.data + (t.kept ? 0 : at * bytes_of(t.number));
+    m.kept = t.kept ? t.kept + at : nullptr;
+    m.line = t.line;
+    m.begin = t.line ? window[k].lo[2] : 0;
     m.row = t.row;
     m.column = t.column;
     m.s = t.s;
@@ -1397,7 +1412,8 @@ inline bool goes_on(const Pass &a, const Pass &b, const Pass &c, int64_t i) {
   for (size_t k = 0; ok && k < a.matrices.size(); ++k) {
     const Matrix &u = a.matrices[k], &v = b.matrices[k], &w = c.matrices[k];
     ok = u.s == w.s && u.row == w.row && u.column == w.column && u.number == w.number &&
-         u.packed == w.packed && w.data - u.data == i * (v.data - u.data);
+         u.packed == w.packed && u.line == w.line && u.begin == w.begin &&
+         w.data - u.data == i * (v.data - u.data) && w.kept - u.kept == i * (v.kept - u.kept);
   }
   return ok;
 }
