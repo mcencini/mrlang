@@ -337,7 +337,7 @@ def _factor(
         around = getattr(g, "around", None)
         if state.get("matrix") and not (around and isinstance(around[1], Mix)):
             flags |= MATRIX | FILLED * (around is not None)
-        flags |= IMAGES * (around is None and getattr(g, "_apart", False))
+        flags |= IMAGES * (around is None and getattr(g, "_images_apart", False))
     elif hasattr(g, "_merged"):
         kind, adjoint, rank = KERNELS, g.adjoint, g.sampled.dim()
         into, onto = (len(shape) for shape in (g.ishape, g.oshape)[:: 1 - 2 * adjoint])

@@ -640,6 +640,11 @@ def _run(
     op = _lattice.stand_in(op, x.device, dtype)
     if dtype == torch.complex64 and (few := _items.apart(op, x.device)) is not None:
         return _one_by_one(few, x, out, add, op.oshape)
+    if dtype == torch.complex64 and kind == "cpu":
+        from . import _places  # made on top of this
+
+        if (y := _places.alone(op, x, out, add)) is not None:
+            return y
     if (passes := _composed.chosen(op, x.device, dtype)) is not None:
         to = out if out is not None and out.dtype == dtype else None
         to = to if to is not None and to.device == x.device else None

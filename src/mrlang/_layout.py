@@ -1505,16 +1505,20 @@ class Several(_Again):
         return self.order, self.image, self.coils, self.count, 0, 0, True, True, folds
 
     def normal(self, _gathered, phase, to) -> LinearOperator:
-        """See ``Flat.normal``: always with a copy of the maps.  Those that the terms
-        share are copied once, with the weights around the products."""
+        """See ``Flat.normal``: always with a copy of the maps."""
+        way = self.way()
+        room, _, made = way.lent(to, self.image[0], self.terms[0][1].maps.device)
+        way.fill(room, 0, phase)
+        return made
+
+    def way(self) -> Several:
+        """Itself; or, where the terms share their maps, with one copy of these and the
+        weights around the products."""
         maps = [f.maps for _, f, _ in self.terms]
         if self._once is None and maps[0].dtype == torch.complex64:
             if all(_seen(m) == _seen(maps[0]) for m in maps):
                 self._once = _Shared(self.terms)
-        way = self._once or self
-        room, _, made = way.lent(to, self.image[0], maps[0].device)
-        way.fill(room, 0, phase)
-        return made
+        return self._once or self
 
     def room(self, places: int, device) -> torch.Tensor:
         one = self.terms[0][1].room(places, "meta")
