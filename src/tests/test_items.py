@@ -388,3 +388,21 @@ def test_generalized_variation_of_a_series_a_few_at_a_time(frames, given, monkey
     few = solve()
     assert (few - whole).norm() < 1e-4 * whole.norm()
     assert x0 is None or torch.equal(x0, held)
+
+
+@pytest.mark.parametrize("shape", [(1, 24, 20), (24, 1, 20)])
+def test_an_axis_of_length_1_costs_nothing_from_the_second_call_on(shape):
+    """The product without it is planned once: its launch takes the shapes with it."""
+    torch.manual_seed(5)
+    maps = torch.randn(3, *shape, dtype=torch.complex64)
+    A = mr.Sense(maps, mask=(torch.rand(*shape) < 0.5).float())
+    x = torch.randn(*shape, dtype=torch.complex64)
+    for op, v in ((A, x), (A.H, A(x)), (A.N, x)):
+        first = op(v)
+        assert "ready" in op._kept and "again" in op._kept
+        again = op(v)
+        assert again.shape == first.shape == op.oshape
+        assert torch.equal(again, first)
+        out = torch.ones(op.oshape, dtype=v.dtype)
+        got = _apply._run(op, v, out, add=True)
+        assert torch.allclose(got - 1 if got is out else got, first, atol=1e-4)
