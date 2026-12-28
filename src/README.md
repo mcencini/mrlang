@@ -44,6 +44,11 @@ takes one that acts on the image; `mr.admm` takes one or several of any kind.
 | `InDictionary(dictionary, axis)` | every voxel an atom of a dictionary times a number, as in CoverBLIP; not convex |
 | `ImplicitPrior(denoiser, sigma)` | a denoiser as the proximal step |
 
+`L1` and `TotalVariation` take `where=`, factors of the weight from 0 to 1 for each
+voxel, so that known edges stay: `mr.tools.smooth_where(anatomy, axes)` finds
+them. `mr.tools.reweighted(solve, A, y)` runs any solve again with less weight
+for samples that did not fit, or for whole shots.
+
 Anything with `prox(v, step)` and `transform(shape)` is a prior, and `fista`
 still takes a plain function `prox(v, step)`.
 
