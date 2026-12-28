@@ -991,6 +991,16 @@ def test_a_branch_that_was_cut_shows_in_linearity(device):
     assert max(covariance(lambda a: a + a, y).linearity) < 1e-5
 
 
+def test_a_run_that_fails_is_said(device):
+    """In its voxels alone, and none is left out."""
+    y = Noisy(torch.tensor([[1.0, 0.0], [1.0, 1.0]]), 0.1)
+    with pytest.warns(UserWarning, match="1 of 4 voxels"):
+        found = replicas(lambda a: a.sqrt(), y, count=20)
+    assert found.std(0).isfinite().tolist() == [[True, False], [True, True]]
+    with pytest.warns(UserWarning, match="1 of 4 voxels"):
+        covariance(lambda a: a.sqrt(), y, check=False)
+
+
 @pytest.mark.parametrize("way", ["gradients", "probes"])
 def test_the_best_atom_of_a_dictionary(way):
     """It has no derivative, alone or beside what has one.  The fit that starts at it

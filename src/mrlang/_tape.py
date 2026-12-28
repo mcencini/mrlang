@@ -47,6 +47,7 @@ from ._linop import (
     bare,
     real_images,
 )
+from ._real import norm
 from ._solvers import _penalised
 
 RUN, SUM, SHRINK, CLAMP, TANGENT, MASK, DOT, SOLVE = range(8)
@@ -1260,7 +1261,7 @@ def iterated(made, begin, source, term, total, iters: int, tol: float, mixing=No
     inputs += [total[i] for i in order]
     state = range(len(inputs) - len(order), len(inputs))
     others = [t for i, t in enumerate(total) if t is not None and i not in moving]
-    beside = sum(float(torch.linalg.vector_norm(t)) ** 2 for t in others)
+    beside = sum(norm(t) ** 2 for t in others)
     how = beside, None, node.drawn
     found = run.repeat(inputs, state, [node.values], iters, tol, *how)
     if found is None:

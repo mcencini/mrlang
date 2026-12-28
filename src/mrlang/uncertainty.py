@@ -32,6 +32,7 @@ import dataclasses
 import functools
 import itertools
 import math
+import warnings
 from collections.abc import Callable, Sequence
 
 import torch
@@ -39,6 +40,7 @@ import torch
 from ._autograd import transposing
 from ._carried import within
 from ._drawn import Drawn, entries_at_once, in_parts
+from ._real import norm
 from ._runtime import card_hint, moments_library
 from ._stream import within_budget
 
@@ -598,8 +600,8 @@ def _local(J: _Sensitivity, sources, outputs: _Outputs, seed: int) -> bool:
     for g in found:
         # In place, because it is as large as the data; not where axes were expanded.
         g = g if g.is_contiguous() else g.contiguous()
-        size = float(torch.linalg.vector_norm(g))
-        if float(torch.linalg.vector_norm(g.masked_fill_(some, 0))) > 1e-3 * size:
+        size = norm(g)
+        if norm(g.masked_fill_(some, 0)) > 1e-3 * size:
             return False
     return True
 
@@ -638,9 +640,21 @@ def _linearity(program, sources, outputs, draw, into, along, maps) -> list[float
     for i, at in enumerate(along):
         half = (outputs.view(up, i) - outputs.view(down, i)) / 2
         size = math.sqrt(max(float(maps[outputs.pairs.index((i, i))].sum()), 0))
-        off = float(torch.linalg.vector_norm(half - at))
+        off = norm(half - at)
         out.append(off / size if size else (math.inf if off else 0.0))
     return out
+
+
+def _failed(maps: torch.Tensor, what: str) -> None:
+    """Says where a run failed: its voxels stay undefined, because to leave the run out
+    would be an answer for the noise that did no harm."""
+    gone = int((~maps.isfinite()).reshape(len(maps), -1).any(0).sum())
+    if gone:
+        warnings.warn(
+            f"{gone} of {maps[0].numel()} voxels are not finite in at least one "
+            f"{what}: their covariance is not defined, and nan here",
+            stacklevel=4,
+        )
 
 
 def _within_budget(found: Callable) -> Callable:
@@ -745,6 +759,7 @@ def covariance(
                 along = [outputs.view(made, i) for i in range(len(outputs.names))]
             del made
         maps = sums.maps()
+    _failed(maps, "derivative")
     value = tuple(t.detach() for t in J.made)
     del J  # what was recorded, before the program runs again
     linear = None
@@ -778,7 +793,10 @@ def replicas(
 
     What else is random in the program counts as well: a prior that shifts its blocks at
     random goes on with its shifts from run to run if it was made outside the program,
-    and starts anew if it is made inside."""
+    and starts anew if it is made inside.
+
+    No run is left out: a voxel that is not finite in one of them has no covariance
+    (nan), and a warning says how many there are."""
     sources = _sources(data)
     if count < 2:
         raise ValueError("count: at least 2")
@@ -795,6 +813,7 @@ def replicas(
         outputs.view(value, i).copy_(mean)
     off = 1 / math.sqrt(2 * (count - 1))
     maps = sums.maps()
+    _failed(maps, "run")
     return Covariance(
         tuple(value), outputs.names, outputs.pairs, maps, "replicas", count, off
     )

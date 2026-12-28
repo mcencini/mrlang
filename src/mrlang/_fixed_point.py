@@ -26,6 +26,7 @@ from ._autograd import Once, apart, images_only, live, tracked, transposing
 from ._blocks import ProximalBlock, _learns
 from ._carried import within
 from ._linop import LinearOperator
+from ._real import norm
 from ._unrolled import _each, _fields, _scans, _tensors, _with
 
 __all__ = ["FixedPoint"]
@@ -495,7 +496,7 @@ def _leading(block, state, names) -> list[int]:
 
 
 def _norm(values) -> float:
-    return math.sqrt(sum(float(torch.linalg.vector_norm(v)) ** 2 for v in values))
+    return math.sqrt(sum(norm(v) ** 2 for v in values))
 
 
 def _moved(new, old) -> float:
