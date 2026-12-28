@@ -45,18 +45,20 @@ from ._links import (
 )
 from ._pools import (
     POOL_PROPERTIES,
-    absorption,
     carried,
     completed,
+    entries_of,
     in_kernel,
     operators,
     pools_held,
+    pools_kind,
     properties,
+    saturated,
     uniform_t2,
 )
 from ._repeats import outputs, period_of, simulated
 from ._runtime import kernel
-from ._transition import BINS, HARD, THETA_MAX, PulseShape, transition_table
+from ._transition import BINS, FARTHEST, HARD, PulseShape, reach_of, transition_table
 
 # Keep in step with compiler/lib/Dialect/MRI/LowerEPG.cpp.
 NEW_INTERVAL, NEW_FLIP, FIXED, NEW_PHASE, SPOIL, INVERT = 1, 2, 4, 8, 16, 32
@@ -92,10 +94,10 @@ REGISTERS = 144
 
 def layouts(wrt: tuple[int, ...], phased: bool, kind: str) -> list[tuple[int, int]]:
     """The layouts a class of kernels is compiled for, by growing size."""
-    pools, semisolid = 1, "semisolid" in kind
+    pools, bound = 1, ("semisolid" in kind) + ("dipolar" in kind)
     if kind.startswith("pools"):
         pools = int(kind.split("+")[0].removeprefix("pools"))
-    each = (1 + phased) * (1 + len(wrt)) * (3 * pools + semisolid)
+    each = (1 + phased) * (1 + len(wrt)) * (3 * pools + bound)
     least = 2 if "flow" in kind or "diffusion" in kind else 1  # effects on orders
     alone = [
         orders
@@ -148,11 +150,18 @@ PERIODIC = ("", "field", "profile")
 #: its derivatives and the misfit while they simulate (``products``).
 FITTED = ("", "field", "diffusion")
 
-#: The pools that have kernels: how many precess, and whether one more does not
-#: (see ``_pools.pools_held``); without and with effects on the orders.
+#: The pools that have kernels: how many precess, whether one more does not and
+#: whether it has dipolar order (see ``_pools.pools_held``); without and with
+#: effects on the orders.
 POOL_KERNELS = {
-    "": ("pools2", "pools1+semisolid", "pools2+semisolid", "pools3+semisolid"),
-    "+flow+diffusion+shims": tuple(f"pools{m}+semisolid" for m in (1, 2, 3, 5)),
+    "": (
+        *("pools2", "pools1+semisolid", "pools2+semisolid", "pools3+semisolid"),
+        *("pools1+semisolid+dipolar", "pools2+semisolid+dipolar"),
+    ),
+    "+flow+diffusion+shims": (
+        *(f"pools{m}+semisolid" for m in (1, 2, 3, 5)),
+        "pools2+semisolid+dipolar",
+    ),
 }
 
 #: What the shims of a transmit array do to every voxel, ``(V, 1 + shims)``: a
@@ -256,8 +265,8 @@ class Train:
                 self.pulse(fraction * flip, phase, piece, shim)
                 self.wait(seconds / 2)
             return self
-        if shape is not None and abs(flip) > THETA_MAX:
-            raise ValueError("a shaped pulse is tabulated up to a full turn")
+        if shape is not None and abs(flip) > FARTHEST:
+            raise ValueError("a shaped pulse is tabulated up to four full turns")
         leaves = self._leaf(flip), self._leaf(phase), self._shim(shim)
         self.events.append(("pulse", plain(flip), plain(phase), shape, *leaves))
         return self
@@ -412,8 +421,8 @@ class Tables:
     links: Links | None = None
     #: With flow: what one order winds, in rad/m.
     winding: float = 0.0
-    #: How far off resonance each shape is played, in Hz.
-    offsets: tuple[float, ...] = (0.0,)
+    #: How far off resonance each shape is played, in Hz, and with what power.
+    bands: tuple[tuple[tuple[float, float], ...], ...] = (((0.0, 1.0),),)
     #: With flow: one over what a voxel measures along it, in 1/m, or zero.
     washout: float = 0.0
     #: Equal parts of the train, each projected on a basis by itself; their
@@ -728,6 +737,10 @@ def _tables(
         ahead += pulses[i]["shifts"]
     reached = 0
     ints, values = [], []
+    reach = [
+        reach_of(p["flip"] for p in pulses if p.get("shape") == i)
+        for i in range(max(1, len(shapes)))
+    ]
 
     def interval(row: dict) -> tuple[float, float]:
         return row["dt"], row.get("moment", 0.0)
@@ -770,7 +783,7 @@ def _tables(
         )
         if shaped:
             ints[-1].append(p.get("shape", 0))
-            values[-1].append((BINS - 1) / THETA_MAX)
+            values[-1].append((BINS - 1) / reach[p.get("shape", 0)])
         if shaped and winds and not pools:  # those that kernels with shims read
             ints[-1].append(p.get("shim", 0))
         if pools:
@@ -802,7 +815,11 @@ def _tables(
         if positions is None:
             positions = torch.zeros(1, dtype=torch.float64)
         profile = torch.stack(
-            [transition_table(s, positions) for s in shapes or [HARD]], 1
+            [
+                transition_table(s, positions, far)
+                for s, far in zip(shapes or [HARD], reach, strict=True)
+            ],
+            1,
         )
     lengths = None
     if pools:  # the rows of the operators, after that of the state at rest
@@ -826,7 +843,7 @@ def _tables(
         lengths,
         links,
         flow or 0.0,
-        tuple(s.offset_hz for s in shapes) or (0.0,),
+        tuple(s.bands for s in shapes or [HARD]),
         washout,
     )
 
@@ -920,7 +937,8 @@ def epg_form(
     attrs += [f"spread = {spread} : i64"] * bool(spread)
     if several:
         attrs += [f"pools = {pools.removeprefix('pools')} : i64"]
-        attrs += ["semisolid"] * ("semisolid" in kind) + ["formed"] * formed
+        attrs += [x for x in ("semisolid", "dipolar") if x in kind]
+        attrs += ["formed"] * formed
     return "\n".join(
         [
             f"func.func @mrlang_kernel({', '.join(f'%{n}: {t}' for n, t in args)}) {{",
@@ -978,8 +996,7 @@ def simulation_kind(names) -> str:
     several pools it says how many precess, and whether one more does not."""
     parts = []
     if set(names) & set(POOL_PROPERTIES):
-        letters, bound = carried(names)
-        parts += [f"pools{1 + len(letters)}"] + ["semisolid"] * bound
+        parts.append(pools_kind(*carried(names)))
     parts += ["shims"] * (DRIVEN[0] in names) + ["flow"] * ("velocity" in names)
     parts += ["diffusion"] * ("D" in names)
     return "+".join(parts or ["field"] * bool(set(names) & set(FIELD)))
@@ -1263,20 +1280,20 @@ def _with_pools(tables, tissue, signal, basis, wrt, amplitude, chain, jacobian):
     formed = (
         FORMED and not moves and in_kernel(tissue, tables.lengths, letters, semisolid)
     )
-    kind = f"pools{1 + len(letters)}" + "+semisolid" * semisolid
+    kind = pools_kind(letters, semisolid)
     kind += "+flow+diffusion+shims" * moves + "+formed" * formed
-    m = 1 + len(letters)
-    entries = (m + semisolid) * (m + semisolid + 1) + 2 * m * m
+    entries = entries_of(letters, semisolid)
     bytes_each = 4 * 3 * entries * (1 + len(tables.lengths))
     step = max(64, POOLED[device.type] // bytes_each // 64 * 64)
     if formed:
         step = signal.shape[-1]
-    lines = torch.zeros((2 * len(tables.offsets), signal.shape[-1]), device=device)
     if bound:
         b0 = tissue.get("B0")
-        b0 = lines[0] if b0 is None else b0
-        read = {f: absorption(b0 - f, t2) for f in set(tables.offsets)}
-        lines = torch.cat([read[f] for f in tables.offsets])
+        b0 = torch.zeros_like(tissue["T1"]) if b0 is None else b0
+        lines = saturated(b0, tables.bands, t2, bound)[:2]
+        lines = lines.transpose(0, 1).flatten(0, 2)
+    else:
+        lines = torch.zeros((2 * len(tables.bands), signal.shape[-1]), device=device)
     for v in range(0, signal.shape[-1], step):
         c = slice(v, min(v + step, signal.shape[-1]))
         some = {k: t[c] for k, t in tissue.items() if t is not None}

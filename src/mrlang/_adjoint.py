@@ -45,13 +45,15 @@ from ._epg import (
 from ._links import PER_ROW, PER_SAMPLE, Links
 from ._pools import (
     POOL_PROPERTIES,
-    absorption,
     back_to_tissue,
     carried,
     completed,
+    entries_of,
     operators_and_rates,
     operators_with_rates,
     pools_held,
+    pools_kind,
+    saturated,
     uniform_t2,
 )
 from ._runtime import adjoint_library, card_hint, kernel
@@ -128,8 +130,7 @@ def _pooled(tables, tissue, cotangent, direction, change):
     moves = bool({"D", "velocity", DRIVEN[0]} & set(tissue))
     letters, semisolid, _ = pools_held(letters, bound, moves)
     pools, lengths = 1 + len(letters), tables.lengths
-    along = pools + semisolid
-    entries = along * (along + 1) + 2 * pools**2
+    entries = entries_of(letters, semisolid)
     # The operators and the gradient by them, and the derivatives of both.
     each = 4 * 2 * entries * (2 + len(lengths)) * (1 if direction is None else 2)
     step = max(64, POOLED[cotangent.device.type] // each // 64 * 64)
@@ -147,9 +148,9 @@ def _pooled(tables, tissue, cotangent, direction, change):
         lines = None
         if bound:
             b0 = some.get("B0", torch.zeros_like(some["T1"]))
-            read = {f: _lines(b0 - f, t2) for f in set(tables.offsets)}
+            read = saturated(b0, tables.bands, t2, bound)[:, :, 0]
             line, slope_of_line = (
-                torch.cat([read[f][i] for f in tables.offsets]) for i in range(2)
+                x.transpose(0, 1).flatten(0, 1) for x in (read[:2], read[1:])
             )
             lines = line, slope_of_line * ways["B0"] if "B0" in ways else None
         by_train, by = _sweep(
@@ -164,17 +165,6 @@ def _pooled(tables, tissue, cotangent, direction, change):
         parts.append((by_train, {**out, **by}))
     trains, tissues = zip(*parts, strict=True)
     return sum(trains), {k: torch.cat([t[k] for t in tissues]) for k in tissues[0]}
-
-
-def _lines(offset: torch.Tensor, t2: float) -> tuple[torch.Tensor, torch.Tensor]:
-    """What a semisolid pool absorbs at an offset and that by the offset,
-    ``(2, V)``, and the derivatives of both by the offset."""
-    with torch.enable_grad():
-        offset = offset.detach().requires_grad_()
-        line = absorption(offset, t2)
-        (bend,) = torch.autograd.grad(line[1].sum(), offset)
-    line = line.detach()
-    return line, torch.stack([line[1], bend])
 
 
 def _sweep(tables, tissue, cotangent, direction, change, pools=None):
@@ -368,8 +358,7 @@ def _back_through_pools(tables, tissue, cotangent, names, held):
     letters, bound, semisolid, moves = held
     t2 = uniform_t2(tissue.get("bound_T2")) if bound else None
     pools, lengths = 1 + len(letters), tables.lengths
-    along = pools + semisolid
-    entries = along * (along + 1) + 2 * pools**2
+    entries = entries_of(letters, semisolid)
     kind = "+flow+diffusion+shims" * moves
     launches = _launches(names, "flow", (_OTHERS, (6, 9)))
     most = 3 if any(7 in kwrt for kwrt, _ in launches) else 1
@@ -378,7 +367,7 @@ def _back_through_pools(tables, tissue, cotangent, names, held):
     step = max(64, POOLED[cotangent.device.type] // each // 64 * 64)
     others = max(len(kwrt) for kwrt, _ in launches)
     step = min(step, _at_once(tables, cotangent.device, pools, semisolid, others))
-    form = f"pools{pools}" + "+semisolid" * semisolid + kind
+    form = pools_kind(letters, semisolid) + kind
     out = []
     for v in range(0, cotangent.shape[-1], step):
         c = slice(v, v + step)
@@ -387,12 +376,11 @@ def _back_through_pools(tables, tissue, cotangent, names, held):
         maps = {k: t for k, t in some.items() if k in (*TISSUE[2:], *PER_PULSE)}
         one, zero = torch.ones_like(some["T1"]), torch.zeros_like(some["T1"])
         # Of each pulse that saturates: the line, its slope and the slope's own.
-        lines = zero.expand(3 * max(1, len(tables.offsets)), -1)
+        lines = zero.expand(3 * len(tables.bands), -1)
         if t2 is not None:
-            b0 = some.get("B0", zero)
-            read = {f: _lines(b0 - f, t2) for f in set(tables.offsets)}
-            lines = [read[f][0] for f in tables.offsets]
-            lines = torch.cat([*lines, *(read[f][1][1:] for f in tables.offsets)])
+            read = saturated(some.get("B0", zero), tables.bands, t2, bound)
+            lines = read[:2].transpose(0, 1).flatten(0, 2)
+            lines = torch.cat([lines, read[2].flatten(0, 1)])
         parts = []
         for kwrt, by in launches:
             inside = by if 7 in kwrt else ()
@@ -588,7 +576,8 @@ class _Signal(Once):
         maps = ctx.saved_tensors
         tissue = dict(zip(ctx.properties, maps, strict=True))
         tables = ctx.tables
-        if os.environ.get("MRLANG_BACK"):
+        # Dipolar order is only in the compiler's kernels.
+        if os.environ.get("MRLANG_BACK") or "bound_T1D" in tissue:
             whole = grad if ctx.names else grad[:, None]
             by_train, by_tissue = _back(tables, tissue, whole, ctx.names)
         elif not ctx.names:

@@ -25,7 +25,7 @@ import torch
 from ._runtime import pools_library
 
 LETTERS = "BCDE"
-BOUND = ("bound_fraction", "bound_exchange", "bound_T1", "bound_T2")
+BOUND = ("bound_fraction", "bound_exchange", "bound_T1", "bound_T2", "bound_T1D")
 FREE = ("fraction", "exchange", "T1", "T2", "shift")
 POOL_PROPERTIES = BOUND + tuple(f"pool{x}_{what}" for x in LETTERS for what in FREE)
 
@@ -34,12 +34,14 @@ BOUND_T2 = 12e-3
 VECTOR = 16  # voxels the tables are padded to
 
 
-def carried(names) -> tuple[str, bool]:
-    """The letters of the exchanging pools, and whether there is a semisolid one."""
+def carried(names) -> tuple[str, int]:
+    """The letters of the exchanging pools, and how many orders the semisolid one
+    has: none without one, its Zeeman order, or that and dipolar order."""
     letters = "".join(x for x in LETTERS if f"pool{x}_fraction" in names)
     if letters != LETTERS[: len(letters)]:
         raise ValueError("pools are named in order: poolB, then poolC, ...")
-    bound = "bound_fraction" in names
+    bound = int("bound_fraction" in names)
+    bound += bound and "bound_T1D" in names
     needed = [f"pool{x}_{what}" for x in letters for what in FREE[:4]]
     needed += BOUND[:3] if bound else ()
     known = [f"pool{x}_{what}" for x in letters for what in FREE]
@@ -55,21 +57,40 @@ def carried(names) -> tuple[str, bool]:
     return letters, bound
 
 
-def pools_held(letters: str, bound: bool, moves: bool) -> tuple[str, bool, bool]:
+def pools_held(letters: str, bound: int, moves: bool) -> tuple[str, int, bool]:
     """The kernels that such a tissue runs in, by the pools they have and
     whether orders are damped and turn.  Tissue has pools to spare in some,
     which ``completed`` leaves empty: compiled kernels for every combination
     would be many, and an empty pool costs little beside the others."""
+    if bound > 1:
+        if len(letters) > 1:
+            raise NotImplementedError(
+                "a semisolid pool with bound_T1D beside more than one other pool"
+            )
+        return "B" if moves else letters, bound, moves
     if len(letters) > 1:
         moves |= len(letters) > 2
-        letters, bound = LETTERS[: 2 if len(letters) == 2 else 4], True
-    return letters, bound or moves, moves
+        letters, bound = LETTERS[: 2 if len(letters) == 2 else 4], 1
+    return letters, int(bound or moves), moves
+
+
+def pools_kind(letters: str, bound: int) -> str:
+    """The name of the kernels for these pools."""
+    kind = f"pools{1 + len(letters)}" + "+semisolid" * (bound > 0)
+    return kind + "+dipolar" * (bound > 1)
+
+
+def entries_of(letters: str, bound: int) -> int:
+    """The numbers of an interval's operators, see ``mri.epg``."""
+    m = 1 + len(letters)
+    n = m + (bound > 0)
+    return n * (n + 1) + 2 * m * m + (bound > 1)
 
 
 EMPTY = dict(fraction=0.0, exchange=0.0, T1=1000.0, T2=100.0, shift=0.0)
 
 
-def completed(tissue: dict[str, torch.Tensor], letters: str, bound: bool):
+def completed(tissue: dict[str, torch.Tensor], letters: str, bound: int):
     """The tissue with the pools ``letters`` and ``bound``, empty where it has
     none."""
     more = {f"pool{x}_{what}": v for x in letters for what, v in EMPTY.items()}
@@ -81,7 +102,7 @@ def completed(tissue: dict[str, torch.Tensor], letters: str, bound: bool):
     }
 
 
-def generators(tissue: dict[str, torch.Tensor], letters: str, bound: bool):
+def generators(tissue: dict[str, torch.Tensor], letters: str, bound: int):
     """Longitudinal ``(V, n, n)`` and transverse ``(V, m, m)`` rates in 1/s, and
     the magnetizations at rest ``(V, n)``."""
     zero = torch.zeros_like(tissue["T1"])
@@ -97,7 +118,7 @@ def generators(tissue: dict[str, torch.Tensor], letters: str, bound: bool):
     outward = [k * f for k, f in zip(exchange, fraction, strict=True)]
     inward = [k * free for k in exchange]
     m = 1 + len(letters)
-    n = m + bound
+    n = m + (bound > 0)
     A = [[zero] * n for _ in range(n)]
     A[0][0] = -sum(outward) - 1000.0 / tissue["T1"]
     C = [[torch.complex(zero, zero)] * m for _ in range(m)]
@@ -118,23 +139,35 @@ def generators(tissue: dict[str, torch.Tensor], letters: str, bound: bool):
     return A, C, rest
 
 
-def _table(tissue, lengths, letters: str, bound: bool) -> torch.Tensor:
+def _table(tissue, lengths, letters: str, bound: int) -> torch.Tensor:
     """``(1 + lengths, voxels, entries)``; see ``operators``."""
     tau = lengths.to(tissue["T1"].device, torch.float64)[:, None, None, None]
     A, C, rest = generators(tissue, letters, bound)
     E, F = torch.linalg.matrix_exp(A * tau), torch.linalg.matrix_exp(C * tau)
     grown = rest - (E @ rest[..., None])[..., 0]
-    rows = torch.cat([E.flatten(-2), grown, torch.view_as_real(F).flatten(-3)], -1)
-    return torch.cat([_line(torch.zeros_like(A), rest, torch.zeros_like(C)), rows])
+    decay = _decay(tissue, bound)
+    rows = [E.flatten(-2), grown, torch.view_as_real(F).flatten(-3)]
+    rows = torch.cat(
+        [*rows, torch.exp(decay * tau[..., 0]).expand(*grown.shape[:2], -1)], -1
+    )
+    still = torch.zeros_like(A), rest, torch.zeros_like(C), torch.zeros_like(decay)
+    return torch.cat([_line(*still), rows])
 
 
-def _line(A, rest, C):
-    parts = A.flatten(-2), rest, torch.view_as_real(C).flatten(-2).flatten(-2)
+def _decay(tissue, bound: int) -> torch.Tensor:
+    """The rate of the dipolar order in 1/s, ``(V, 1)``, or none, ``(V, 0)``."""
+    if bound > 1:
+        return -1000.0 / tissue["bound_T1D"][:, None]
+    return tissue["T1"].new_empty((tissue["T1"].shape[0], 0))
+
+
+def _line(A, rest, C, decay):
+    parts = A.flatten(-2), rest, torch.view_as_real(C).flatten(-2).flatten(-2), decay
     return torch.cat(parts, -1)[None]
 
 
-#: The numbers of exchanging pools, without and with a semisolid one, in C++.
-COMPILED = ((1, False), (0, True), (1, True), (2, True), (4, True))
+#: The numbers of exchanging pools, and of the semisolid one's orders, in C++.
+COMPILED = ((1, 0), (0, 1), (1, 1), (2, 1), (4, 1), (0, 2), (1, 2))
 
 
 class _Problem(ctypes.Structure):
@@ -170,8 +203,7 @@ def _compiled(tissue, lengths, letters, bound, along=(), rates=False, grad=None)
     moved = torch.stack([stacked(maps) for maps in along]) if along else None
     voxels, parts = given.shape[-1], 1 + len(along)
     times = lengths.to(given.device, torch.float64).contiguous()
-    n = 1 + len(letters) + bound
-    entries = n * (n + 1) + 2 * (1 + len(letters)) ** 2
+    entries = entries_of(letters, bound)
     if grad is None:
         padded = voxels + -voxels % VECTOR
         shape = (1 + len(times) + rates, parts * entries, padded)
@@ -195,10 +227,11 @@ def _compiled(tissue, lengths, letters, bound, along=(), rates=False, grad=None)
     return out
 
 
-def _properties(letters: str, bound: bool) -> list[str]:
+def _properties(letters: str, bound: int) -> list[str]:
     """The properties the operators depend on, in runtime/pools.h's order."""
     exchanging = [f"pool{x}_{what}" for x in letters for what in FREE]
-    return ["T1", "T2", *exchanging, *(BOUND[:3] if bound else ())]
+    own = BOUND[: 3 * (bound > 0)] + BOUND[4:] * (bound > 1)
+    return ["T1", "T2", *exchanging, *own]
 
 
 def _padded(table: torch.Tensor) -> torch.Tensor:
@@ -223,7 +256,7 @@ def operators(
     tissue: dict[str, torch.Tensor],
     lengths: torch.Tensor,
     letters: str,
-    bound: bool,
+    bound: int,
     wrt: tuple[str | None, ...] = (),
 ) -> torch.Tensor:
     """What intervals of these lengths do, ``(1 + lengths, entries, voxels)``
@@ -259,12 +292,12 @@ def operators(
 SPREAD = 4.0
 
 
-def in_kernel(tissue, lengths, letters: str, bound: bool) -> bool:
+def in_kernel(tissue, lengths, letters: str, bound: int) -> bool:
     """Whether a kernel can form the operators itself, where an interval differs
     from the one before.  Two pools' closed form is short.  That of three is a
     series while the eigenvalues of every interval are close together, which one
     pass over the voxels tells: BlochSim's ``narrow_three_pool``."""
-    if len(letters) + bound < 2:
+    if len(letters) + (bound > 0) < 2:
         return True
     if letters != "B":
         return False
@@ -283,7 +316,7 @@ def in_kernel(tissue, lengths, letters: str, bound: bool) -> bool:
     return bool(rate * float(lengths.max()) <= SPREAD)
 
 
-def properties(tissue, lengths, letters: str, bound: bool, wrt=()) -> torch.Tensor:
+def properties(tissue, lengths, letters: str, bound: int, wrt=()) -> torch.Tensor:
     """What a kernel forms the operators from, instead of ``operators``: ``(1 +
     wrt, properties, voxels)``, the tissue and the directions of derivatives."""
     names = _properties(letters, bound)
@@ -296,7 +329,7 @@ def properties(tissue, lengths, letters: str, bound: bool, wrt=()) -> torch.Tens
     return _padded(table.movedim(-1, 1))
 
 
-def operators_and_rates(tissue, lengths, letters: str, bound: bool, along=None):
+def operators_and_rates(tissue, lengths, letters: str, bound: int, along=None):
     """The operators for a sweep back (``runtime/epg_adjoint_pools.h``), with a
     last row for the rates they are the exponentials of, and their derivative
     along the directions ``along``, or None."""
@@ -310,7 +343,8 @@ def operators_and_rates(tissue, lengths, letters: str, bound: bool, along=None):
     def table(tissue):
         A, C, rest = generators(tissue, letters, bound)
         whole = _table(tissue, lengths, letters, bound)
-        return torch.cat([whole, _line(A, torch.zeros_like(rest), C)])
+        last = _line(A, torch.zeros_like(rest), C, _decay(tissue, bound))
+        return torch.cat([whole, last])
 
     moved = {k: v for k, v in _inside(along or {}).items() if k in tissue}
     if not moved:
@@ -323,7 +357,7 @@ def operators_and_rates(tissue, lengths, letters: str, bound: bool, along=None):
     return _padded(value), _padded(slope)
 
 
-def operators_with_rates(tissue, lengths, letters: str, bound: bool, ways=()):
+def operators_with_rates(tissue, lengths, letters: str, bound: int, ways=()):
     """The operators for a sweep back (``mri.epg`` with ``back``): as ``operators``
     returns them, with a last row for the rates they are the exponentials of, and
     their derivatives along each of ``ways``."""
@@ -338,7 +372,7 @@ def operators_with_rates(tissue, lengths, letters: str, bound: bool, ways=()):
     return torch.cat([own, *slopes[: len(ways)]], 1)
 
 
-def back_to_tissue(tissue, lengths, letters: str, bound: bool, grad, along=None):
+def back_to_tissue(tissue, lengths, letters: str, bound: int, grad, along=None):
     """The gradient by the tissue from ``grad``, that by the operators,
     ``(parts, 2 + lengths, entries, voxels)``.  With two parts the second is the
     derivative of the first while the tissue moves ``along``, and so is what is
@@ -370,6 +404,7 @@ def back_to_tissue(tissue, lengths, letters: str, bound: bool, grad, along=None)
 # --- the semisolid pool's absorption ----------------------------------------------
 
 REACH_HZ, KNOTS, CUTOFF_HZ, QUADRATURE = 33e3, 128, 1e3, 20000
+AT_ONCE = 1 << 18  # voxels whose place on the lineshape is worked out together
 
 
 def _super_lorentzian(offset: torch.Tensor, t2: float):
@@ -424,8 +459,8 @@ def _lineshape(t2: float, blocks: int) -> tuple[torch.Tensor, float]:
 
 
 def absorption(b0: torch.Tensor, t2_ms: float) -> torch.Tensor:
-    """``(2, voxels)``: the lineshape where a voxel meets the pulse, played on
-    the carrier, and its derivative by B0."""
+    """``(3, voxels)``: the lineshape where a voxel meets the pulse, played on
+    the carrier, and its first and second derivatives by B0."""
     far = b0.abs().to(torch.float64)
     most = float(far.detach().max()) if far.numel() else 0.0
     table, step = _lineshape(1e-3 * t2_ms, max(1, math.ceil(most / REACH_HZ)))
@@ -445,7 +480,42 @@ def absorption(b0: torch.Tensor, t2_ms: float) -> torch.Tensor:
         + (3 * u**2 - 4 * u + 1) * d0
         + (3 * u**2 - 2 * u) * d1
     )
-    return torch.stack([value, slope * torch.sign(b0)]).to(torch.float32)
+    bend = (12 * u - 6) * (y0 - y1) / step + (6 * u - 4) * d0 + (6 * u - 2) * d1
+    out = [value, slope * torch.sign(b0), bend / step]
+    return torch.stack(out).to(torch.float32)
+
+
+def saturated(b0: torch.Tensor, bands, t2_ms: float, bound: int) -> torch.Tensor:
+    """``(3, pulses, entries, voxels)``: what each pulse takes from the semisolid
+    pool per unit that it deposits, and the first and second derivatives by B0.
+    A pulse has its bands, ``(Hz, power)`` each.
+
+    For Zeeman order alone there is one entry, the lineshape ``G`` at the bands.
+    With dipolar order a band takes ``G`` times ``[[1, -a], [-a, a^2]]`` from the
+    two (Provotorov's theory; Varma et al., J Magn Reson 260, 2015): ``a`` is how
+    far it is from resonance over the local field, ``1 / (sqrt(15) T2)`` for a
+    super-Lorentzian, in which the dipolar order is measured as well."""
+    if b0.shape[0] > AT_ONCE:  # which takes twenty times its result on the way
+        entries = 3 if bound > 1 else 1
+        out = torch.empty((3, len(bands), entries, b0.shape[0]), device=b0.device)
+        for v in range(0, b0.shape[0], AT_ONCE):
+            some = slice(v, v + AT_ONCE)
+            out[..., some] = saturated(b0[some], bands, t2_ms, bound)
+        return out
+    read = {f: absorption(b0 - f, t2_ms) for f in {f for own in bands for f, _ in own}}
+    if bound > 1:
+        c = 2 * math.pi * math.sqrt(15.0) * 1e-3 * t2_ms
+        for f, line in read.items():
+            a = c * (b0 - f)
+            g, d, e = line[0], line[1] / c, line[2] / c**2  # by a
+            across = -a * g, -(g + a * d), -(2 * d + a * e)
+            twice = a * a * g, 2 * a * g + a * a * d, 2 * g + 4 * a * d + a * a * e
+            scale = line.new_tensor([1.0, c, c * c])[:, None, None]
+            rows = [torch.stack(x, 1) for x in ((g, d, e), across, twice)]
+            read[f] = torch.stack([r.mT for r in rows], 1) * scale
+    else:
+        read = {f: line[:, None] for f, line in read.items()}
+    return torch.stack([sum(p * read[f] for f, p in own) for own in bands], 1)
 
 
 def uniform_t2(t2) -> float:
