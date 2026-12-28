@@ -225,6 +225,14 @@ def _entries(lib):
     return lib
 
 
+class _Passes:
+    """The passes in the library, let go with the last handle on their operator."""
+
+    def __init__(self, lib, at: int) -> None:
+        self.lib, self.at = lib, at
+        weakref.finalize(self, lib.mrlang_lines_any_drop, at)
+
+
 class Composed(LinearOperator):
     """``op`` as passes that were put together for it."""
 
@@ -235,9 +243,8 @@ class Composed(LinearOperator):
 
     def __init__(self, op: LinearOperator, passes, lib, held: list) -> None:
         self.op, self.ishape, self.oshape = bare(op), op.ishape, op.oshape
-        self._passes, self._lib, self._held = passes[0], lib, held
+        self._passes, self._lib, self._held = _Passes(lib, passes[0]), lib, held
         self.parts, self.passes, self.work = passes[1:]
-        weakref.finalize(self, lib.mrlang_lines_any_drop, self._passes)
 
     def _factors(self) -> list[LinearOperator]:
         return [self]
@@ -254,7 +261,7 @@ class Composed(LinearOperator):
         x = x.contiguous()
         if out is None:
             out = torch.empty(self.oshape, dtype=x.dtype, device=x.device)
-        given = self._passes, x.data_ptr(), out.data_ptr(), int(add)
+        given = self._passes.at, x.data_ptr(), out.data_ptr(), int(add)
         if x.is_cuda:
             stream = torch.cuda.current_stream(x.device).cuda_stream
             self._lib.mrlang_lines_stream(stream)
