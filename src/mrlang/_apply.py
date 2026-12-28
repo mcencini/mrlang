@@ -15,7 +15,7 @@ import os
 
 import torch
 
-from . import _call, _choices, _lattice, _stream
+from . import _call, _choices, _items, _lattice, _stream
 from ._autograd import apply_live, live, outside_transforms
 from ._call import extension
 from ._linop import (
@@ -600,6 +600,8 @@ def _run(
             "arrays of 2^32 elements or more are not supported on a card"
         )
     op = _lattice.stand_in(op, x.device, dtype)
+    if dtype == torch.complex64 and (few := _items.apart(op, x.device)) is not None:
+        return _one_by_one(few, x, out, add, op.oshape)
     if _parts(op, x.device, dtype) is None:  # else each in slabs of its own
         onto, into = (out, None) if add else (None, out)
         streamed = _stream.run(op, x, _run, into, onto)
@@ -648,6 +650,21 @@ def _run(
     # Kernels run on PyTorch's own stream, on the current card.
     with torch.cuda.device(x.device) if kind == "cuda" else contextlib.nullcontext():
         return launch.run(x, out, spend, add and out is not None)
+
+
+def _one_by_one(found, x: torch.Tensor, out: torch.Tensor | None, add: bool, shape):
+    """``_run`` for a series whose images go one after the other (``_items.apart``)."""
+    x = x.to(torch.complex64).contiguous()
+    if out is None or (out.dtype, out.device) != (x.dtype, x.device):
+        out, add = torch.empty(shape, dtype=x.dtype, device=x.device), False
+    images = out.view(shape)
+    for one, source, target in zip(
+        found.ones, x.unbind(found.axis), images, strict=True
+    ):
+        y = _run(one, source.contiguous(), target, add=add)
+        if y.data_ptr() != target.data_ptr():
+            target.add_(y) if add else target.copy_(y)
+    return out
 
 
 def _repeated(launch, split, device, x, out, spend, add) -> torch.Tensor | None:
