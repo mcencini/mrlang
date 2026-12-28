@@ -10,6 +10,7 @@
 #define MRLANG_CUDA_NEAREST_H
 
 #include "../cones.h"
+#include "../cuda/staged.h"
 
 namespace mrlang_formula {
 
@@ -173,7 +174,7 @@ __device__ __forceinline__ void every(const Cones &c, float *stage, int room, X 
 #pragma unroll
   for (int v = 0; v < V; ++v)
     best[v] = -1, place[v] = 0;
-  const int n = (K ? K : c.K) * PARTS, tile = room / n;
+  const int n = (K ? K : c.K) * PARTS, tile = room / n / 4 * 4; // whole float4 on both sides
   const int64_t count = c.groups * GROUP;
   const auto scored = [&](const One (&s)[V]) {
     for (int64_t start = 0; start < count; start += tile ? tile : GROUP) {
@@ -182,8 +183,7 @@ __device__ __forceinline__ void every(const Cones &c, float *stage, int room, X 
       const float *d = c.rows + start * n;
       if (tile) {
         __syncthreads();
-        for (int i = threadIdx.x; i < here * n; i += T)
-          stage[i] = d[i];
+        staged<T>(stage, here * n, [d](int i, int &place) { return d + (place = 4 * i); });
         __syncthreads();
         d = stage;
       }

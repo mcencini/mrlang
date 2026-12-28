@@ -7,6 +7,7 @@
 #include <cuda_runtime.h>
 
 #include "../cuda/nearest.h"
+#include "../cuda/staged.h"
 
 #include <algorithm>
 #include <type_traits>
@@ -122,11 +123,32 @@ struct Rows {
   int64_t turns_input, weight_output;
 };
 
+/// Results of the voxels of a thread: OUT of them in registers of its own, which no
+/// other step has to wait for, or with OUT 0 those of the program.
+template <int OUT, int V> struct Sums {
+  float held[V][OUT ? OUT : 1];
+
+  /// `add(to)` for the numbers [from, to) of them, where `to(v)` is a sum.
+  template <class At, class F>
+  __device__ __forceinline__ void each(int first, int from, int to, At at, int into, F add) {
+    if constexpr (OUT != 0) {
+#pragma unroll
+      for (int p = 0; p < OUT; ++p)
+        if (p >= first + from && p < first + to)
+          add(p - first, [&](int v) -> float & { return held[v][p]; });
+    } else {
+      for (int p = from; p < to; ++p)
+        add(p, [&](int v) -> float & { return at(into + first + p, v); });
+    }
+  }
+};
+
 /// `count` rows of a table, N at a time, of a step (`Kind`).  `at(r, v)`: register r of
 /// voxel v of this thread.
-template <int SHAPE, int N, int V, class At>
+template <int SHAPE, int N, int V, int OUT, class At>
 __device__ __forceinline__ void add_rows(const Rows &q, int count, int D, int P, int kind, bool also,
-                                         int few, Range wanted, int from, int to, int values, At at) {
+                                         int few, Range wanted, int from, int to, int behind, At at,
+                                         Sums<OUT, V> &sums) {
   for (int f = 0; f < count; f += N) {
     float angle[V][N] = {}, by[V][N] = {}, x[V];
     const auto of = [&](int r) {
@@ -157,76 +179,86 @@ __device__ __forceinline__ void add_rows(const Rows &q, int count, int D, int P,
         by[v][j] *= slope;
       }
     if (kind == VALUES || also)
-      for (int p = wanted.from; p < wanted.to; ++p)
-        gather(angle, q.weight + p * q.weight_output + f,
-                  [&](int v) -> float & { return at(values + p, v); });
+      sums.each(behind, wanted.from, wanted.to, at, to, [&](int p, auto sum) {
+        gather(angle, q.weight + p * q.weight_output + f, sum);
+      });
     if (kind == FORTH)
-      for (int p = 0; p < few; ++p)
-        gather(by, q.weight + p * q.weight_output + f,
-                  [&](int v) -> float & { return at(to + p, v); });
+      sums.each(0, 0, few, at, to, [&](int p, auto sum) {
+        gather(by, q.weight + p * q.weight_output + f, sum);
+      });
     if (kind == BACK)
-      for (int d = 0; d < few; ++d)
-        gather(by, q.turns + d * q.turns_input + f,
-                  [&](int v) -> float & { return at(to + d, v); });
+      sums.each(0, 0, few, at, to, [&](int d, auto sum) {
+        gather(by, q.turns + d * q.turns_input + f, sum);
+      });
   }
 }
 
 /// A step with a table.  The T threads of the block first copy some rows to `stage`, in
 /// shared memory (as BlochSim's kernels do, src/blochsim/_perk_kernels.hpp): the registers
 /// of the voxels leave little of the cache, which is the same memory.
-template <int SHAPE, int T, int V, class At>
-__device__ __forceinline__ void rows(const Table &q, int kind, int few, Range wanted, int from,
-                                     int to, float *stage, At at) {
+/// N rows at a time; OUT: see `Sums`.
+template <int SHAPE, int T, int V, int N, int OUT, class At>
+__device__ __forceinline__ void rows(const Table &q, int held, int kind, int few, Range wanted,
+                                     int from, int to, float *stage, At at) {
   const int D = q.inputs, P = q.outputs, columns = 1 + D + P;
   const bool also = kind & ALSO;
-  kind &= 3;
-  const int first = kind == BACK ? D : P, out = first + (also ? P : 0);
-  const int values = kind == VALUES ? to : to + first;
+  kind = N == MORE ? int(VALUES) : kind & 3; // told apart when this is compiled
+  const int behind = kind == VALUES ? 0 : kind == BACK ? D : P, out = behind + (also ? P : 0);
   if (!also)
     wanted = {0, uint16_t(few)};
+  Sums<OUT, V> sums = {};
 #pragma unroll
   for (int v = 0; v < V; ++v)
-    for (int p = 0; p < out; ++p)
+    for (int p = 0; !OUT && p < (out ? out : P); ++p)
       at(to + p, v) = 0.f;
-  int held = STAGE / columns;
-  held = held / (held < MORE ? SOME : MORE) * (held < MORE ? SOME : MORE);
   const auto add_some = [&](const Rows &some, int count) {
-    if (kind == VALUES && held % MORE == 0)
-      add_rows<SHAPE, MORE, V>(some, count, D, P, VALUES, false, few, wanted, from, to, values, at);
-    else
-      add_rows<SHAPE, SOME, V>(some, count, D, P, kind, also, few, wanted, from, to, values, at);
+    add_rows<SHAPE, N, V>(some, count, D, P, kind, also, few, wanted, from, to, behind, at, sums);
   };
-  if (!held)
-    return add_some({q.turns, q.shift, q.weight, q.turns_input, q.weight_output}, q.rows);
+  const auto done = [&] {
+#pragma unroll
+    for (int p = 0; p < OUT; ++p)
+#pragma unroll
+      for (int v = 0; v < V; ++v)
+        if (p < (out ? out : P))
+          at(to + p, v) = sums.held[v][p];
+  };
+  if (!held) {
+    add_some({q.turns, q.shift, q.weight, q.turns_input, q.weight_output}, q.rows);
+    return done();
+  }
   const Rows some{stage + held, stage, stage + (1 + D) * held, held, held};
   for (int f = 0; f < q.rows; f += held) {
     const int left = (q.rows - f + MORE - 1) / MORE * MORE;
     const int count = left < held ? left : held, each = count / 4;
     __syncthreads(); // nobody reads the last ones any more
-    // Four times four numbers a thread are on their way before the first is waited for.
-    constexpr int WAYS = 4;
-    for (int i = threadIdx.x; i < columns * each; i += WAYS * T) {
-      float4 four[WAYS];
-      int place[WAYS];
-#pragma unroll
-      for (int k = 0; k < WAYS; ++k) {
-        const int c = (i + k * T) / each, j = 4 * (i + k * T - c * each);
-        place[k] = c < columns ? c * held + j : -1;
-        if (c < columns)
-          four[k] = *reinterpret_cast<const float4 *>(
-              (c == 0   ? q.shift
-               : c <= D ? q.turns + (c - 1) * q.turns_input
-                        : q.weight + (c - 1 - D) * q.weight_output) +
-              f + j);
-      }
-#pragma unroll
-      for (int k = 0; k < WAYS; ++k)
-        if (place[k] >= 0)
-          *reinterpret_cast<float4 *>(stage + place[k]) = four[k];
-    }
+    staged<T>(stage, columns * count, [&](int i, int &place) {
+      const int c = i / each, j = 4 * (i - c * each);
+      place = c * held + j;
+      return (c == 0   ? q.shift
+              : c <= D ? q.turns + (c - 1) * q.turns_input
+                       : q.weight + (c - 1 - D) * q.weight_output) +
+             f + j;
+    });
     __syncthreads();
     add_some(some, count);
   }
+  done();
+}
+
+template <int SHAPE, int T, int V, class At>
+__device__ __forceinline__ void rows(const Table &q, int kind, int few, Range wanted, int from,
+                                     int to, float *stage, At at) {
+  constexpr int FEW = 8; // sums over a table have few outputs mostly
+  const int first = (kind & 3) == BACK ? q.inputs : q.outputs;
+  const int out = first + (kind & ALSO ? q.outputs : 0);
+  int held = STAGE / (1 + q.inputs + q.outputs);
+  held = held / (held < MORE ? SOME : MORE) * (held < MORE ? SOME : MORE);
+  if (kind == VALUES && held % MORE == 0 && out <= FEW)
+    rows<SHAPE, T, V, MORE, FEW>(q, held, kind, few, wanted, from, to, stage, at);
+  else if (out <= LATE)
+    rows<SHAPE, T, V, SOME, LATE>(q, held, kind, few, wanted, from, to, stage, at);
+  else
+    rows<SHAPE, T, V, SOME, 0>(q, held, kind, few, wanted, from, to, stage, at);
 }
 
 /// What a kernel is made for: the function of its tables, NONE or SEVERAL of them, or
@@ -353,6 +385,7 @@ template <int T, int V, int SHAPE> __global__ void k_formula(Card q) {
       case KDIV: r = k / a; break;
       case FMA: r = fmaf(a, b, c); break;
       case FMAK: r = fmaf(a, k, c); break;
+      case FNMA: r = fmaf(-a, b, c); break;
       case EXP: r = expf(a); break;
       case LOG: r = logf(a); break;
       case SQRT: r = sqrtf(a); break;
@@ -415,7 +448,9 @@ template <int K> bool launched_signals(const Card &q, const Table &t, cudaStream
     const auto run = [&](auto shape) {
       constexpr int SHAPE = decltype(shape)::value;
       if (all_of_them(t, c)) { // which more voxels of a thread share
-        if (fit >= 256)
+        if (fit >= 512)
+          launch_with<128, 4, of_signals(K, SHAPE, true)>(q, stream);
+        else if (fit >= 256)
           launch_with<64, 4, of_signals(K, SHAPE, true)>(q, stream);
         else if (fit >= 128)
           launch_with<64, 2, of_signals(K, SHAPE, true)>(q, stream);
