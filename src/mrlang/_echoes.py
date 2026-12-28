@@ -11,7 +11,7 @@ import torch
 from ._autograd import tracked
 from ._joint import SmoothUnknown
 from ._linop import Diagonal, LinearOperator, Mix, RealPart
-from ._nlop import NonlinearOperator
+from ._nlop import NonlinearOperator, narrowed
 from ._samples import Factors
 
 #: The proton gyromagnetic ratio over 2 pi, in Hz/T.
@@ -165,6 +165,9 @@ class MultiEcho(NonlinearOperator):
         x = x if self._smooth is None else self._smooth(x)
         by = torch.tensor(self.scale, device=x.device)
         return x * by.reshape(-1, *(1,) * (x.dim() - 1))
+
+    def _voxels(self, axis: int, at: int, count: int):
+        return None if self._smooth is not None else narrowed(self, axis, count)
 
     def _run(self, x: torch.Tensor, w: torch.Tensor | None, bare: bool):
         """The signal; into ``w`` its derivatives by the unknowns, ``bare`` of
