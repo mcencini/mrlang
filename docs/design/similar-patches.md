@@ -116,4 +116,15 @@ a processor with AVX-512, with the memory beside the image:
 | the gradient | 25 s | 341 MiB, 270 of it the result |
 
 Overlapping low-rank blocks take 0.7 s for that image. So this prior is for a card, or for
-few iterations. No card has run it yet. Its kernels assemble without a stack frame.
+few iterations. On the card its kernels assemble without a stack frame.
+
+A40, five contrasts, memory beside the image, `src/tests/bench_similar.py`:
+
+| | 192³ (270 MiB) | 256³ (640 MiB) |
+|---|---|---|
+| step, places searched | 5.64 s, 40 MiB | 15.0 s, 76 MiB |
+| first step with `like` | 1.59 s, 64 MiB | 3.82 s, 152 MiB |
+| later steps with `like` | 0.71 s, 29 MiB | 1.69 s, 52 MiB |
+| gradient | 2.66 s, 324 MiB | 5.86 s, 736 MiB |
+
+The search is 87 to 89 % of a full step, so it is what a faster kernel would have to change.
