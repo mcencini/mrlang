@@ -19,6 +19,7 @@ import pytest
 if not all(map(shutil.which, ("clang-18", "llvm-dis-18", "gcc"))):
     pytest.skip("needs clang-18 and gcc's sanitizer", allow_module_level=True)
 
+from mrlang import _compile
 from test_card_matrix_on_host import IMAGE, on_host
 from test_lowering import (
     BUFFERS,
@@ -28,8 +29,6 @@ from test_lowering import (
     differences,
     instrumented,
 )
-
-from mrlang import _compile
 
 #: What the driver and runtime/cuda do for a kernel.  ``runs`` has the kernels.
 CARD = r"""
