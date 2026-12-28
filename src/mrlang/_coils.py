@@ -100,6 +100,21 @@ def maps_at(C: CoilKernels, axis: int, first: int, out: torch.Tensor) -> None:
         out.mul_(part.reshape(places, *out.shape[2:]))
 
 
+def kernels_at(C: CoilKernels, back: int, place: int) -> CoilKernels | None:
+    """``C`` for one place of its image along the axis ``back`` from the end, which is no
+    longer there: the kernels are transformed along it for this place alone."""
+    if len(C.spatial) < 2:
+        return None
+    axis = len(C.spatial) - back
+    kernels = C.kernels.movedim(1 + axis, -1)
+    how = kernels.shape[-1], C.spatial[axis], kernels.dtype, kernels.device
+    T = _synthesis(*how, C.oversampling)
+    scale = None if C.scale is None else C.scale.select(axis, place)
+    at = len(C.ishape) - back
+    image = (*C.ishape[:at], *C.ishape[at + 1 :])
+    return CoilKernels(kernels @ T[place], image, C.oversampling, scale)
+
+
 def _expanded(kernels, spatial, out, oversampling) -> torch.Tensor:
     lead = kernels.dim() - len(spatial)
     cur = kernels
