@@ -134,7 +134,9 @@ def sweep(library, count):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[2])
+    parser.add_argument(
+        "--root", type=Path, default=Path(__file__).resolve().parents[2]
+    )
     parser.add_argument("--seed", type=int, default=190)
     parser.add_argument("--sweep", type=int, default=0)
     args = parser.parse_args()
@@ -143,6 +145,8 @@ if __name__ == "__main__":
         errors = probe(library, args.seed)
         print(f"Seed {args.seed}: source, cotangent, gradient relative errors {errors}")
         if max(errors) >= THRESHOLD:
-            print(f"Existing numerical symptom: exceeds original {THRESHOLD:g} threshold")
+            print(
+                f"Existing numerical symptom: exceeds original {THRESHOLD:g} threshold"
+            )
         if args.sweep > 0:
             sweep(library, args.sweep)
