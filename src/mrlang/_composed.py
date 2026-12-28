@@ -13,7 +13,8 @@ import weakref
 
 import torch
 
-from . import _call, _runtime
+from . import _runtime
+from ._call import extension
 from ._linop import (
     FFT,
     LinearOperator,
@@ -33,6 +34,8 @@ CENTRED, CORNER, PACKED = 1, 2, 4
 NUMBERS = {torch.complex64: 0, torch.float32: 2, torch.bfloat16: 3}
 PAIRS = 4
 WORDS = 44  # of a factor
+#: Maps kept as k-space kernels are made whole for passes up to this many bytes.
+WHOLE_MAPS = 32 * 2**20
 
 
 def _eight(n) -> list[int]:
@@ -61,6 +64,14 @@ def _laid(w: torch.Tensor, shape, pairs: bool = False) -> tuple[int, int, list[i
     return w.data_ptr(), NUMBERS[w.dtype], strides
 
 
+def _there(w, device) -> bool:
+    """Whether the weights lie in memory on ``device``: what a transform of
+    ``torch.func`` follows has no address."""
+    if not isinstance(w, torch.Tensor) or w.device != device:
+        return False
+    return not torch._C._functorch.is_functorch_wrapped_tensor(w)
+
+
 def _records(f: LinearOperator, device, held: list) -> list[list[int]] | None:
     """What compose.h is told of ``f``, in the order of application; None for a factor
     it does not know.  ``held``: the arrays that must live as long."""
@@ -78,7 +89,7 @@ def _records(f: LinearOperator, device, held: list) -> list[list[int]] | None:
         return None
     if type(f) is Served:  # an axis of its own for the images that share a map
         w = as_given(f)
-        if not isinstance(w, torch.Tensor) or w.device != device:
+        if not _there(w, device):
             return None
         coils, sets = w.shape[:2]
         spatial = f.ishape[1:]
@@ -86,11 +97,12 @@ def _records(f: LinearOperator, device, held: list) -> list[list[int]] | None:
         held.append(w)
         weights = _laid(w.unsqueeze(2), (coils, *inner), f.pairs)
         return [_record(WEIGHTS, adjoint, inner, (coils, *inner), weights=weights)]
-    # Maps kept as k-space kernels are made in slabs (``_inflate``).
-    made = hasattr(f, "_inflate")
+    if f.oshape[0] * getattr(f, "_inflated_bytes", 0) > WHOLE_MAPS:
+        return None
+    made = hasattr(f, "_inflate")  # anew for every slab
     if isinstance(f, Multiply) and not (f._each or f._rounded or made):
         w = as_given(f)
-        if not isinstance(w, torch.Tensor) or w.device != device:
+        if not _there(w, device):
             return None
         if not f.pairs and w.dtype not in NUMBERS:
             return None
@@ -99,7 +111,7 @@ def _records(f: LinearOperator, device, held: list) -> list[list[int]] | None:
         return [_record(WEIGHTS, adjoint, *shapes, weights=weights)]
     if type(f) is Mix and f.places is None:
         w, first = as_given(f), 1 if f.packed else 2
-        if not isinstance(w, torch.Tensor) or w.device != device:
+        if not _there(w, device):
             return None
         if w.dtype not in NUMBERS:
             return None
@@ -230,7 +242,7 @@ def _apart(op: LinearOperator, device: torch.device) -> bool:
         if len(run) > 1 and max(held[:-1]) > ends:
             if not _apply._there(_apply._product(run), device, dtype):
                 kernels = _apply._runs(run, device, dtype)
-                cuts = _call.extension().cuts(tuple(held[:-1]), kernels)
+                cuts = extension().cuts(tuple(held[:-1]), kernels)
                 if not cuts or max(held[c - 1] for c in cuts) > ends:
                     return True
         if run and at < len(order) and held[-1] > ends:
@@ -248,8 +260,7 @@ def chosen(op: LinearOperator, device: torch.device, dtype) -> Composed | None:
     key = "composed", device
     if key not in op._kept:
         op._kept[key] = None
-        found = composed(op, device)
-        if isinstance(found, Composed) and _apart(op, device):
+        if _apart(op, device) and isinstance(found := composed(op, device), Composed):
             op._kept[key] = found
     return op._kept[key]
 
