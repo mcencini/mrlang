@@ -442,7 +442,8 @@ def library(request, tmp_path_factory):
     return card_on_host.for_processor(out, "any"), 400, 24
 
 
-def _checked(seed, lib, monkeypatch, longest=24, factors=None):
+def _checked(seed, lib, monkeypatch, longest=24, factors=None, place=None):
+    """None, or why the product has no passes.  ``place``: where its input lies."""
     factors = factors or drawn(seed, longest)
     monkeypatch.setattr(_composed, "_library", lambda device: _composed._entries(lib))
     op = _Compose(list(reversed(factors)), simple=True)
@@ -451,6 +452,7 @@ def _checked(seed, lib, monkeypatch, longest=24, factors=None):
         return made
     g = torch.Generator().manual_seed(seed)
     x = torch.randn(op.ishape, dtype=torch.complex64, generator=g)
+    x = place(x) if place else x
     want, single = x.to(torch.complex128), x
     for f in reversed(op._factors()):
         want = applied(f, want)
