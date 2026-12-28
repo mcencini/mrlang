@@ -91,12 +91,19 @@ def test_a_loop_ends_where_nothing_moves(name, monkeypatch):
         assert torch.equal(got, want) and model.iterations == taken
 
 
+def pointed(name, A):
+    """A block that comes to a point."""
+    if name == "ist":
+        return mr.ISTBlock(P.L1(0.01), eigen=True)
+    return BLOCKS[name](A, (-3, -2, -1))
+
+
 @pytest.mark.parametrize("learned", [False, True])
 @pytest.mark.parametrize("name", ["ist", "admm", "admm, tgv", "admm, infimal", "pridu"])
 def test_the_gradient_of_a_fixed_point_is_one_loop(name, learned, monkeypatch):
     A, b = problem("cpu", (8, 10, 6))
-    make = BLOCKS[name] if name != "ist" else lambda A, ax: mr.ISTBlock(P.L1(0.01), eigen=True)  # fmt: skip # noqa: E501
     own, taken = _tape.iterated, []
+    monkeypatch.setattr(_fixed_point._tape, "settled", lambda *args: None)
 
     def spy(*args):
         found = None if taken else own(*args)
@@ -106,7 +113,7 @@ def test_the_gradient_of_a_fixed_point_is_one_loop(name, learned, monkeypatch):
     monkeypatch.setattr(_fixed_point._tape, "iterated", spy)
     results = []
     for _ in range(2):  # in C++, and then not
-        block, image = make(A, (-3, -2, -1)), b.clone().requires_grad_()
+        block, image = pointed(name, A), b.clone().requires_grad_()
         settings = list(block.parameters()) if learned else []
         for p in settings:
             p.requires_grad_()
@@ -124,11 +131,12 @@ def test_the_gradient_of_a_fixed_point_is_one_loop(name, learned, monkeypatch):
 
 
 @pytest.mark.parametrize("learned", [False, True])
+@pytest.mark.parametrize("tol", [0.0, 1e-2, 1e-6])
 @pytest.mark.parametrize("name", ["ist", "pridu", "admm"])
-def test_the_gradient_without_a_tolerance_holds_no_last_term(
-    name, learned, monkeypatch
+def test_the_gradient_of_a_fixed_point_holds_no_last_term(
+    name, tol, learned, monkeypatch
 ):
-    """The gradient of a point is then one state that goes round, but for a step with a
+    """The gradient of a point is one state that goes round, but for a step with a
     linear solve: that may stop early only where it is given a small term."""
     A, b = problem("cpu", (8, 10, 6))
     own, on, make, taken, held = _tape.settled, True, _tape._iterating, [], []
@@ -145,19 +153,23 @@ def test_the_gradient_without_a_tolerance_holds_no_last_term(
 
     monkeypatch.setattr(_fixed_point._tape, "settled", spy)
     monkeypatch.setattr(_tape, "_iterating", made)
-    results = []
+    results, counts = [], []
     for on in (True, False):  # noqa: B007
-        block, image = BLOCKS[name](A, (-3, -2, -1)), b.clone().requires_grad_()
+        block, image = pointed(name, A), b.clone().requires_grad_()
         settings = list(block.parameters()) if learned else []
         for p in settings:
             p.requires_grad_()
-        out = mr.FixedPoint(block, 12, 0.0)(A.N, image)
+        model = mr.FixedPoint(block, 40 if tol else 12, tol)
+        out = model(A.N, image)
         out.abs().square().sum().backward()
         found = [p.grad for p in settings if p.grad is not None]
         results.append([image.grad, *found])
-    assert taken == [name != "admm", False]
+        counts.append(model.backward_iterations)
+    once = name != "admm" and tol != 1e-6
+    assert taken == [once, False] and counts[0] == counts[1] <= (40 if tol else 12)
+    assert tol != 1e-2 or counts[0] < 40
     # Of one array, the gradient from outside is as large as the last term.
-    assert name == "admm" or held[0] < held[1] + (name == "ist")
+    assert not once or held[0] < held[1] + (name == "ist")
     for g, w in zip(*results, strict=True):
         assert float((g - w).norm()) <= (1e-2 if w.dim() < 1 else 1e-5) * float(
             w.norm()
