@@ -3,6 +3,7 @@
 import pytest
 import torch
 from bench_auto_cg import measure, proposal, screened
+from bench_cg_scale import compare, scaled
 from test_precond import problem
 
 
@@ -42,3 +43,32 @@ def test_spread_screen_and_shift_guards():
     assert screened(normal, b, top * 1e-4, 2)[0] is None
     assert screened(normal, b * 0, top, 300)[0] is None
     assert screened(normal, b, 0, 300)[0] is None
+
+
+@pytest.mark.parametrize("top", [0.0, -1.0, float("nan"), float("inf")])
+def test_bad_scale_cannot_authorize_setup(top):
+    assert scaled(None, None, 1e-4, 300, top=top)[1] == "invalid supplied scale"
+
+
+def test_supplied_scale_can_skip_without_applying_the_normal(monkeypatch):
+    def forbidden(*args):
+        pytest.fail("screening used an operator or built a preconditioner")
+
+    monkeypatch.setattr("bench_cg_scale.proposal", forbidden)
+    assert scaled(forbidden, None, 0.02, 300, top=2)[0] is None
+
+
+def test_scale_preserves_shift_and_iteration_guards():
+    encoding, b, top = problem("radial", "cpu", 64)
+    normal = encoding.N
+    assert scaled(normal, b, top * 1e-3, 300, top=top)[0] is not None
+    assert scaled(normal, b, 0, 300, top=top)[0] is None
+    assert scaled(normal, b, top * 1e-3, 2, top=top)[0] is None
+
+
+def test_shared_control_suppresses_ratios_if_residual_misses():
+    encoding, b, top = problem("radial", "cpu", 64)
+    result = compare(encoding, b, top * 1e-3, top, iters=1)
+    assert not result["reached"]
+    assert result["speedup"] == {"screened": None, "scaled": None}
+    assert len({tuple(run) for run in result["rounds"]}) == 6

@@ -1,0 +1,197 @@
+"""Internal CPU frontend for the compiler's fixed-grid finite offsets."""
+
+from __future__ import annotations
+
+import functools
+import operator
+from collections.abc import Sequence
+from typing import NamedTuple
+
+import torch
+
+from . import _runtime
+from ._call import call
+
+_ELEMENT = {
+    torch.float32: "f32",
+    torch.float64: "f64",
+    torch.complex64: "complex<f32>",
+    torch.complex128: "complex<f64>",
+}
+
+
+_REAL = {torch.complex64: torch.float32, torch.complex128: torch.float64}
+
+
+class _Spec(NamedTuple):
+    shape: tuple[int, ...]
+    dtype: torch.dtype
+    weight_shape: tuple[int, ...]
+    weight_dtype: torch.dtype
+    offsets: tuple[tuple[int, ...], ...]
+    periodic: tuple[bool, ...]
+    clamp: tuple[bool, ...]
+
+
+def _offset(d):
+    if isinstance(d, bool):
+        raise TypeError("an offset must be an integer")
+    d = operator.index(d)
+    if not -(2**63) <= d < 2**63:
+        raise ValueError("offset outside signed 64-bit range")
+    return d
+
+
+def stencil(
+    field: torch.Tensor,
+    weights: torch.Tensor,
+    offsets: Sequence[Sequence[int]],
+    periodic: Sequence[bool],
+    *,
+    clamp: Sequence[bool] | None = None,
+    adjoint: bool = False,
+) -> torch.Tensor:
+    """Sum weights[t,p] * field[p + offsets[t]], or apply the field adjoint.
+
+    Nonperiodic axes use zero exterior unless their clamp flag is true.
+    Give one weight per term, or one per term and output point.
+    Uses the CPU compiler with MRLANG_JIT=1.
+    Both arguments support PyTorch derivatives.
+    """
+    for x in (field, weights):
+        if x.device.type != "cpu" or x.layout != torch.strided:
+            raise ValueError("stencil needs strided CPU tensors")
+    if not field.ndim or not field.numel():
+        raise ValueError("stencil needs a nonempty grid")
+    if field.dtype not in _ELEMENT or weights.dtype not in (
+        field.dtype,
+        _REAL.get(field.dtype, field.dtype),
+    ):
+        raise TypeError("use real or complex f32/f64 and matching or real weights")
+    shifts = tuple(tuple(_offset(d) for d in row) for row in offsets)
+    flags = tuple(periodic)
+    if not shifts or any(len(row) != field.ndim for row in shifts):
+        raise ValueError("give one or more full-rank offsets")
+    if len(flags) != field.ndim or any(not isinstance(p, bool) for p in flags):
+        raise ValueError("give one boolean periodic flag per grid axis")
+    edges = tuple(clamp) if clamp is not None else (False,) * field.ndim
+    if len(edges) != field.ndim or any(not isinstance(p, bool) for p in edges):
+        raise ValueError("give one boolean clamp flag per grid axis")
+    if any(wrap and edge for wrap, edge in zip(flags, edges, strict=True)):
+        raise ValueError("an axis cannot be both periodic and clamped")
+    shape = tuple(field.shape)
+    if weights.shape not in ((len(shifts),), (len(shifts), *shape)):
+        raise ValueError("weights must have shape (terms,) or (terms, *grid)")
+    spec = _Spec(
+        shape, field.dtype, tuple(weights.shape), weights.dtype, shifts, flags, edges
+    )
+    if adjoint:
+        return _Apply.apply(spec, None, weights, field)
+    return _Apply.apply(spec, field, weights, None)
+
+
+def _type(shape, dtype):
+    return "tensor<" + "".join(f"{n}x" for n in shape) + _ELEMENT[dtype] + ">"
+
+
+@functools.lru_cache(maxsize=256)
+def _form(spec, missing):
+    grid = _type(spec.shape, spec.dtype)
+    weights = _type(spec.weight_shape, spec.weight_dtype)
+    domain, fixed = (weights, grid) if missing == 1 else (grid, weights)
+    by = "by_weights, " if missing == 1 else ""
+    shifts = ", ".join(str(d) for row in spec.offsets for d in row)
+    flags = ", ".join(str(p).lower() for p in spec.periodic)
+    clamp = ""
+    if any(spec.clamp):
+        edges = ", ".join(str(p).lower() for p in spec.clamp)
+        clamp = f", clamp = array<i1: {edges}>"
+    op = f"!mri.linop<{domain} -> {grid}>"
+    before, after = (domain, grid) if missing == 2 else (grid, domain)
+    tin, given, out = (t.replace("tensor", "memref") for t in (before, fixed, after))
+    lines = [
+        f"func.func @mrlang_kernel(%a: {tin}, %b: {given}, %out: {out}) {{",
+        f"  %x = bufferization.to_tensor %a restrict : {tin}",
+        f"  %v = bufferization.to_tensor %b restrict : {given}",
+        f"  %s = mri.stencil %v {{{by}offsets = array<i64: {shifts}>, "
+        f"periodic = array<i1: {flags}>{clamp}}} : {fixed} as {op}",
+    ]
+    name = "%s"
+    if missing != 2:
+        lines.append(f"  %h = mri.adjoint %s : {op}")
+        name = "%h"
+    lines += [
+        f"  %y = mri.apply {name}, %x : !mri.linop<{before} -> {after}>, {before}",
+        "  bufferization.materialize_in_destination %y in restrict writable "
+        f"%out : ({after}, {out}) -> ()",
+        "  return",
+        "}",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+class _Apply(torch.autograd.Function):
+    """Fill the missing slot of Re <y, A(w)x>. Its three partial gradients
+    are the field adjoint, coefficient adjoint and forward map respectively.
+    """
+
+    @staticmethod
+    def forward(spec, x, w, y):
+        missing = (x, w, y).index(None)
+        fn = _runtime.kernel(
+            _form(spec, missing),
+            False,
+            "cpu",
+            spec.dtype in (torch.float64, torch.complex128),
+        )
+        if fn is None:
+            raise RuntimeError("stencil needs MRLANG_JIT=1 and a built compiler")
+        source = x if y is None else y
+        fixed = x if w is None else w
+        source = source.resolve_conj().resolve_neg().contiguous()
+        fixed = fixed.resolve_conj().resolve_neg().contiguous()
+        # The two to_tensor operations promise distinct buffers (restrict).
+        if torch._C._overlaps(source, fixed):
+            fixed = fixed.clone()
+        shape, dtype = (
+            (spec.weight_shape, spec.weight_dtype)
+            if w is None
+            else (spec.shape, spec.dtype)
+        )
+        out = torch.empty(shape, dtype=dtype, device="cpu")
+        call(fn, source, fixed, out, kind="cpu")
+        return out
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        ctx.spec, *slots = inputs
+        ctx.missing = slots.index(None)
+        ctx.save_for_backward(*slots)
+        ctx.save_for_forward(*slots)
+        ctx.set_materialize_grads(False)
+
+    @staticmethod
+    def backward(ctx, grad):
+        if grad is None:
+            return (None,) * 4
+        slots = list(ctx.saved_tensors)
+        slots[ctx.missing] = grad
+        result = [None] * 4
+        for i, needed in enumerate(ctx.needs_input_grad[1:]):
+            if needed:
+                args = slots.copy()
+                args[i] = None
+                result[i + 1] = _Apply.apply(ctx.spec, *args)
+        return tuple(result)
+
+    @staticmethod
+    def jvp(ctx, _, dx, dw, dy):
+        result = None
+        for i, d in enumerate((dx, dw, dy)):
+            if d is not None:
+                args = list(ctx.saved_tensors)
+                args[i] = d
+                term = _Apply.apply(ctx.spec, *args)
+                result = term if result is None else result + term
+        return result

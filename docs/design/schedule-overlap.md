@@ -92,3 +92,58 @@ for size in 192 256 256-chosen; do
 done
 python -m unittest bench.test_schedule_leading bench.test_schedule_overlap
 ```
+
+## Should every vacancy be filled?
+
+[Selective backfill](../../bench/schedule_selective.py) takes the
+leading list unchanged when it has one or three names. With exactly
+two names, add the lowest predicted cost outside the list if available.
+Keep native order for ties and for the final list. This post hoc rule
+recovers the four omitted winners above while skipping the expansion
+of singleton lists.
+
+At #457 revision `92cd2fcc`, the complete `_choices.py` has the same
+digest as at `011a7911`. The replay checks the pinned function for both
+caps on all 122 decisions. Using rounds 1–3 as before gives the following
+totals. Each sample is one name in one archived round.
+
+| Cap | Filter | Names | Samples | Sum, s | Within 5% | Worst loss |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Strict | Leading | 202 | 606 | 7.24 | 116 | 63.86% |
+| Strict | Selective | 262 | 786 | 9.54 | 120 | 12.94% |
+| Strict | Fill | 325 | 975 | 11.69 | 120 | 12.94% |
+| +1% | Leading | 205 | 615 | 7.26 | 115 | 63.86% |
+| +1% | Selective | 268 | 804 | 9.57 | 119 | 12.94% |
+| +1% | Fill | 325 | 975 | 11.64 | 119 | 12.94% |
+
+Try every choice of three trial rounds from nine. Select by minimum
+on those three and score against the fastest feasible median on the
+other six. All 84 splits give the same coverage counts in the table.
+At either cap, leading's worst loss ranges from 63.83% to 63.99%
+(#440 256 ordinal 16). Both alternatives range from 12.94% to 13.10%
+(#448 192 ordinal 47). These splits reuse measurements and only test
+round sensitivity.
+
+**One decision changes despite equal coverage.** Under the strict cap
+on regular 3 × 2 forward (#448 192 ordinal 40), selective keeps
+`launches 7` where fill selects `launches 4`. Its median is 2.85–3.13%
+slower across splits. All other strict selections agree, and all
+selections agree at +1%. Selective saves 189 samples (19.4%) and
+2.143–2.149 summed seconds against strict fill. At +1% it saves
+171 samples (17.5%) and 2.064–2.070 seconds.
+
+The sums count even singleton lists. In #457, `_composed.py` may
+adjust costs and add a separate kernel option after leading.
+`_choices.pick` can skip trials entirely, filter by predicted proximity,
+stop on a time budget or prefer lower memory. A live comparison would
+need first-call time and the actual names tried under these controls.
+
+```sh
+out=$(mktemp -d)
+git show 92cd2fcc:src/mrlang/_choices.py > "$out/choices.py"
+for size in 192 256 256-chosen; do
+  git show "a7a5eec6:bench/schedule_data/schedules-$size.jsonl.gz" > "$out/$size.gz"
+done
+python -m bench.schedule_selective "$out/choices.py" "$out"/*.gz > "$out/splits.json"
+python -m unittest bench.test_schedule_selective
+```

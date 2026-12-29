@@ -84,9 +84,15 @@ def _largest(f) -> float:
 def _most(coils) -> float:
     """The largest sum over ``coils`` of the squares of their numbers along the last
     axis."""
+    sums = _squares(coils)
+    return float(sums.max()) if sums is not None and sums.numel() else 0.0
+
+
+def _squares(coils) -> torch.Tensor | None:
+    """Sum squared components over coils in a single real image."""
     sums = None
     for coil in coils:
         for part in coil.unbind(-1):
             part = part if part.dtype == torch.float64 else part.float()
             sums = part.square() if sums is None else sums.addcmul_(part, part)
-    return float(sums.max()) if sums is not None and sums.numel() else 0.0
+    return sums

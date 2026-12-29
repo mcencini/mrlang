@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "Arithmetic.h"
+#include "mrlang/Dialect/MRI/LocalStencil.h"
 #include "mrlang/Dialect/MRI/MRIDialect.h"
 #include "mrlang/Dialect/MRI/MRIOps.h"
 #include "mrlang/Dialect/MRI/Passes.h"
@@ -18,6 +19,7 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Math/IR/Math.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Dialect/Utils/StructuredOpsUtils.h"
 #include "mlir/Pass/PassRegistry.h"
@@ -1126,6 +1128,211 @@ Data emitDwt(OpBuilder &b, Location loc, DwtOp op, Data x, bool adjoint) {
   return Data(generic.getResult(0), sizes);
 }
 
+stencil::Boundary stencilBoundary(StencilOp op, unsigned axis) {
+  if (op.getPeriodic()[axis])
+    return stencil::Boundary::Periodic;
+  auto clamp = op.getClamp();
+  return clamp && (*clamp)[axis] ? stencil::Boundary::Clamp
+                                 : stencil::Boundary::Zero;
+}
+
+/// Keep periodic steps in [0,n) and zero-exterior steps in [-n,n].
+int64_t stencilStep(StencilOp op, size_t term, unsigned axis,
+                    stencil::Direction direction) {
+  auto grid = op.getType().getCodomain();
+  int64_t n = grid.getDimSize(axis);
+  auto mode = stencilBoundary(op, axis);
+  if (mode == stencil::Boundary::Clamp && n == 1)
+    return 0;
+  int64_t delta = op.getOffsets()[term * grid.getRank() + axis];
+  int64_t d = stencil::displacement(delta, n, mode, direction);
+  return mode == stencil::Boundary::Periodic && d < 0 ? d + n : d;
+}
+
+/// Even for an absent term, speculative extracts need valid coordinates.
+Value offsetIndex(OpBuilder &b, Location loc, Value i, int64_t n, Value d,
+                  stencil::Boundary mode, Value &valid) {
+  Value extent = b.create<arith::ConstantIndexOp>(loc, n);
+  Value shifted = b.create<arith::AddIOp>(loc, i, d);
+  // A negative shift past zero also fails this unsigned comparison.
+  Value inside = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ult,
+                                         shifted, extent);
+  Value other;
+  if (mode == stencil::Boundary::Periodic) {
+    other = b.create<arith::SubIOp>(loc, shifted, extent);
+  } else if (mode == stencil::Boundary::Clamp) {
+    Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
+    Value last = b.create<arith::ConstantIndexOp>(loc, n - 1);
+    Value left = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, d, zero);
+    other = b.create<arith::SelectOp>(loc, left, zero, last);
+  } else {
+    other = b.create<arith::ConstantIndexOp>(loc, 0);
+    valid = valid ? b.create<arith::AndIOp>(loc, valid, inside).getResult()
+                  : inside;
+  }
+  return b.create<arith::SelectOp>(loc, inside, shifted, other);
+}
+
+/// Half-open preimage of a single clamped coordinate i. The reversed
+/// displacement d gives an ordinary singleton or empty interval. At the
+/// endpoint that was clamped, extend it to include every aliased source.
+std::pair<Value, Value> clampPreimage(OpBuilder &b, Location l, Value i,
+                                      int64_t n, int64_t d) {
+  auto index = [&](int64_t v) { return b.create<arith::ConstantIndexOp>(l, v); };
+  Value shifted = b.create<arith::AddIOp>(l, i, index(d));
+  Value inside = b.create<arith::CmpIOp>(l, arith::CmpIPredicate::ult,
+                                         shifted, index(n));
+  Value first = b.create<arith::SelectOp>(l, inside, shifted, index(d > 0 ? n : 0));
+  Value next = b.create<arith::AddIOp>(l, shifted, index(1));
+  Value end = b.create<arith::SelectOp>(l, inside, next, first);
+  Value edge = b.create<arith::CmpIOp>(l, arith::CmpIPredicate::eq, i,
+                                       index(d > 0 ? 0 : n - 1));
+  if (d > 0)
+    first = b.create<arith::SelectOp>(l, edge, index(0), first);
+  else
+    end = b.create<arith::SelectOp>(l, edge, index(n), end);
+  return {first, end};
+}
+
+/// Adjoint by the coefficients. Keep one parallel dimension per term,
+/// reducing the grid dimensions only for spatially shared coefficients.
+Data emitStencilWeights(OpBuilder &b, Location loc, StencilOp op, Data y) {
+  auto grid = op.getType().getCodomain();
+  auto weights = op.getType().getDomain();
+  Type elem = weights.getElementType();
+  unsigned rank = grid.getRank(), full = rank + 1;
+  bool shared = weights.getRank() == 1;
+  SmallVector<OpFoldResult> sizes;
+  for (int64_t n : weights.getShape())
+    sizes.push_back(b.getIndexAttr(n));
+  Value init = b.create<tensor::EmptyOp>(loc, sizes, elem);
+  SmallVector<utils::IteratorType> iterators(full, utils::IteratorType::parallel);
+  auto output = b.getMultiDimIdentityMap(full);
+  if (shared) {
+    init = b.create<linalg::FillOp>(loc, emitZero(b, loc, elem), init).getResult(0);
+    std::fill(iterators.begin() + 1, iterators.end(), utils::IteratorType::reduction);
+    output = AffineMap::get(full, 0, b.getAffineDimExpr(0));
+  }
+  auto input = AffineMap::getMinorIdentityMap(full, rank, b.getContext());
+  auto generic = b.create<linalg::GenericOp>(
+      loc, TypeRange{init.getType()}, ValueRange{y.value}, ValueRange{init},
+      ArrayRef<AffineMap>{input, output}, iterators,
+      [&](OpBuilder &nb, Location l, ValueRange args) {
+        Value t = nb.create<linalg::IndexOp>(l, 0);
+        SmallVector<Value> from;
+        Value valid;
+        for (unsigned a = 0; a < rank; ++a) {
+          // The displacement depends only on the outer term loop.
+          Value step;
+          for (int64_t k = 0; k < weights.getDimSize(0); ++k) {
+            int64_t d = stencilStep(op, k, a, stencil::Direction::Forward);
+            Value v = nb.create<arith::ConstantIndexOp>(l, d);
+            if (k) {
+              Value match = nb.create<arith::CmpIOp>(
+                  l, arith::CmpIPredicate::eq, t,
+                  nb.create<arith::ConstantIndexOp>(l, k));
+              v = nb.create<arith::SelectOp>(l, match, v, step);
+            }
+            step = v;
+          }
+          Value i = nb.create<linalg::IndexOp>(l, a + 1);
+          from.push_back(offsetIndex(nb, l, i, grid.getDimSize(a), step,
+                                     stencilBoundary(op, a), valid));
+        }
+        Value v = nb.create<tensor::ExtractOp>(l, op.getGiven(), from);
+        Value term = emitProduct(nb, l, v, args[0], grid.getElementType(), true);
+        if (elem != grid.getElementType())
+          term = nb.create<complex::ReOp>(l, term);
+        Value base = shared ? args[1] : emitZero(nb, l, elem);
+        if (shared)
+          term = emitSum(nb, l, base, term, elem);
+        if (valid)
+          term = nb.create<arith::SelectOp>(l, valid, term, base);
+        nb.create<linalg::YieldOp>(l, term);
+      });
+  return Data(generic.getResult(0), sizes);
+}
+
+/// One parallel gather in either direction. Capture the source separately
+/// from the output so that a neighbouring read cannot be overwritten.
+Data emitStencil(OpBuilder &b, Location loc, StencilOp op, Data x, bool adjoint) {
+  x = settle(b, loc, x);
+  if (op.getByWeights() && adjoint)
+    return emitStencilWeights(b, loc, op, x);
+  auto grid = op.getType().getCodomain();
+  Value field = op.getByWeights() ? op.getGiven() : x.value;
+  Value weights = op.getByWeights() ? x.value : op.getGiven();
+  Type elem = grid.getElementType();
+  unsigned rank = grid.getRank();
+  auto direction = adjoint ? stencil::Direction::Adjoint
+                           : stencil::Direction::Forward;
+  bool varying = cast<RankedTensorType>(weights.getType()).getRank() > 1;
+  auto offsets = op.getOffsets();
+  if (op.getByWeights())
+    x.sizes = tensor::getMixedSizes(b, loc, field);
+  refine(b, x.sizes, grid);
+  Value init = b.create<tensor::EmptyOp>(loc, x.sizes, elem);
+  SmallVector<utils::IteratorType> iterators(rank, utils::IteratorType::parallel);
+  auto generic = b.create<linalg::GenericOp>(
+      loc, TypeRange{init.getType()}, ValueRange{}, ValueRange{init},
+      ArrayRef<AffineMap>{b.getMultiDimIdentityMap(rank)}, iterators,
+      [&](OpBuilder &nb, Location l, ValueRange) {
+        SmallVector<Value> point;
+        for (unsigned a = 0; a < rank; ++a)
+          point.push_back(nb.create<linalg::IndexOp>(l, a));
+        Value sum = emitZero(nb, l, elem);
+        for (size_t t = 0; t < offsets.size() / rank; ++t) {
+          SmallVector<Value> from(point), lower, upper, steps;
+          SmallVector<unsigned> axes;
+          Value valid;
+          bool empty = false;
+          for (unsigned a = 0; a < rank; ++a) {
+            int64_t n = grid.getDimSize(a);
+            int64_t d = stencilStep(op, t, a, direction);
+            if (!d)
+              continue;
+            auto mode = stencilBoundary(op, a);
+            if (mode == stencil::Boundary::Zero && (d == n || d == -n)) {
+              empty = true;
+              break;
+            }
+            if (adjoint && mode == stencil::Boundary::Clamp) {
+              auto bounds = clampPreimage(nb, l, point[a], n, d);
+              axes.push_back(a);
+              lower.push_back(bounds.first);
+              upper.push_back(bounds.second);
+              steps.push_back(nb.create<arith::ConstantIndexOp>(l, 1));
+            } else {
+              Value step = nb.create<arith::ConstantIndexOp>(l, d);
+              from[a] = offsetIndex(nb, l, point[a], n, step, mode, valid);
+            }
+          }
+          if (empty)
+            continue;
+          // With no shifted clamp axes the body is emitted once, as before.
+          auto accumulate = [&](OpBuilder &body, Location where, ValueRange ivs,
+                                ValueRange acc) -> scf::ValueVector {
+            for (auto [axis, iv] : llvm::zip(axes, ivs))
+              from[axis] = iv;
+            SmallVector<Value> at{body.create<arith::ConstantIndexOp>(where, t)};
+            if (varying)
+              llvm::append_range(at, adjoint ? from : point);
+            Value w = body.create<tensor::ExtractOp>(where, weights, at);
+            Value v = body.create<tensor::ExtractOp>(where, field, from);
+            Value term = emitProduct(body, where, w, v, elem, adjoint);
+            Value next = emitSum(body, where, acc[0], term, elem);
+            if (valid)
+              next = body.create<arith::SelectOp>(where, valid, next, acc[0]);
+            return {next};
+          };
+          sum = scf::buildLoopNest(nb, l, lower, upper, steps, ValueRange{sum},
+                                   accumulate).results.front();
+        }
+        nb.create<linalg::YieldOp>(l, sum);
+      });
+  return Data(generic.getResult(0), x.sizes);
+}
+
 /// mri.grad.  Both directions read a neighbour along an axis that depends
 /// on the leading index, so the neighbour is fetched with tensor.extract
 /// inside the pass; the pass must not write into the buffer it reads.
@@ -1147,14 +1354,37 @@ Data emitGrad(OpBuilder &b, Location loc, GradOp op, Data x, bool adjoint) {
   refine(b, small, domain);
   large.push_back(b.getIndexAttr(axes.size()));
   large.append(small.begin(), small.end());
-  SmallVector<Value> extents;
-  for (OpFoldResult size : small)
-    extents.push_back(getValueOrCreateConstantIndexOp(b, loc, size));
+  // Project each stacked difference onto its periodic axis. Group repeated
+  // axes for index calculation only: each channel still contributes its own
+  // difference, in the original order. Dynamic sizes wrap in the loop.
+  auto direction = adjoint ? stencil::Direction::Adjoint
+                           : stencil::Direction::Forward;
+  SmallVector<SmallVector<unsigned>> channels(rank);
+  SmallVector<int64_t> steps(rank);
+  SmallVector<Value> extents(rank);
+  bool local = true;
+  for (unsigned k = 0; k < axes.size(); ++k) {
+    unsigned d = axes[k];
+    if (channels[d].empty()) {
+      int64_t n = domain.getDimSize(d);
+      // An empty grid executes no iterations. Never take a remainder by zero.
+      steps[d] = n > 0
+                     ? stencil::displacement(1, n, stencil::Boundary::Periodic,
+                                             direction)
+                     : (adjoint ? -1 : 1);
+      if (steps[d]) {
+        extents[d] = getValueOrCreateConstantIndexOp(b, loc, small[d]);
+        local = false;
+      }
+    }
+    channels[d].push_back(k);
+  }
 
   Value source = x.value;
-  // Indices of the neighbour: +1 (forward) or -1 (adjoint) along the axis
-  // the leading index selects, wrapping around.
-  auto neighbour = [&](OpBuilder &nb, Location l) {
+  auto neighbour = [&](OpBuilder &nb, Location l, Value centre) {
+    // Preserve centre - centre, including for non-finite values.
+    if (local)
+      return centre;
     Value a = nb.create<linalg::IndexOp>(l, 0);
     Value zero = nb.create<arith::ConstantIndexOp>(l, 0);
     Value one = nb.create<arith::ConstantIndexOp>(l, 1);
@@ -1163,28 +1393,36 @@ Data emitGrad(OpBuilder &b, Location loc, GradOp op, Data x, bool adjoint) {
       idx.push_back(a);
     for (unsigned d = 0; d < rank; ++d) {
       Value i = nb.create<linalg::IndexOp>(l, d + 1);
-      for (unsigned k = 0; k < axes.size(); ++k) {
-        if (axes[k] != static_cast<int64_t>(d))
-          continue;
-        Value here = nb.create<arith::CmpIOp>(
+      if (!steps[d]) {
+        idx.push_back(i);
+        continue;
+      }
+      Value moved;
+      if (steps[d] > 0) {
+        Value next = nb.create<arith::AddIOp>(l, i, one);
+        Value wrap = nb.create<arith::CmpIOp>(l, arith::CmpIPredicate::eq,
+                                              next, extents[d]);
+        moved = nb.create<arith::SelectOp>(l, wrap, zero, next);
+      } else {
+        Value first = nb.create<arith::CmpIOp>(l, arith::CmpIPredicate::eq,
+                                               i, zero);
+        Value last = nb.create<arith::SubIOp>(l, extents[d], one);
+        moved = nb.create<arith::SelectOp>(
+            l, first, last, nb.create<arith::SubIOp>(l, i, one));
+      }
+      if (channels[d].size() == axes.size()) {
+        idx.push_back(moved);
+        continue;
+      }
+      Value here;
+      for (unsigned k : channels[d]) {
+        Value match = nb.create<arith::CmpIOp>(
             l, arith::CmpIPredicate::eq, a,
             nb.create<arith::ConstantIndexOp>(l, k));
-        Value moved;
-        if (!adjoint) {
-          Value next = nb.create<arith::AddIOp>(l, i, one);
-          Value wrap = nb.create<arith::CmpIOp>(l, arith::CmpIPredicate::eq,
-                                                next, extents[d]);
-          moved = nb.create<arith::SelectOp>(l, wrap, zero, next);
-        } else {
-          Value first = nb.create<arith::CmpIOp>(l, arith::CmpIPredicate::eq,
-                                                 i, zero);
-          Value last = nb.create<arith::SubIOp>(l, extents[d], one);
-          moved = nb.create<arith::SelectOp>(
-              l, first, last, nb.create<arith::SubIOp>(l, i, one));
-        }
-        i = nb.create<arith::SelectOp>(l, here, moved, i);
+        here = here ? nb.create<arith::OrIOp>(l, here, match).getResult()
+                    : match;
       }
-      idx.push_back(i);
+      idx.push_back(nb.create<arith::SelectOp>(l, here, moved, i));
     }
     return nb.create<tensor::ExtractOp>(l, source, idx).getResult();
   };
@@ -1206,7 +1444,7 @@ Data emitGrad(OpBuilder &b, Location loc, GradOp op, Data x, bool adjoint) {
         ArrayRef<AffineMap>{smallMap, fullMap}, iterators,
         [&](OpBuilder &nb, Location l, ValueRange args) {
           nb.create<linalg::YieldOp>(
-              l, difference(nb, l, neighbour(nb, l), args[0]));
+              l, difference(nb, l, neighbour(nb, l, args[0]), args[0]));
         });
     return Data(generic.getResult(0), large);
   }
@@ -1217,7 +1455,7 @@ Data emitGrad(OpBuilder &b, Location loc, GradOp op, Data x, bool adjoint) {
       loc, TypeRange{init.getType()}, ValueRange{source}, ValueRange{init},
       ArrayRef<AffineMap>{fullMap, smallMap}, iterators,
       [&](OpBuilder &nb, Location l, ValueRange args) {
-        Value term = difference(nb, l, neighbour(nb, l), args[0]);
+        Value term = difference(nb, l, neighbour(nb, l, args[0]), args[0]);
         nb.create<linalg::YieldOp>(l, emitSum(nb, l, args[1], term, elem));
       });
   return Data(generic.getResult(0), small);
@@ -1582,6 +1820,8 @@ Data emitApply(OpBuilder &b, Location loc, Value linop, Data x, bool adjoint,
     return emitPad(b, loc, op, x, adjoint);
   if (auto op = dyn_cast_or_null<FoldOp>(def))
     return emitFold(b, loc, op, x, adjoint);
+  if (auto op = dyn_cast_or_null<StencilOp>(def))
+    return emitStencil(b, loc, op, x, adjoint);
   if (auto op = dyn_cast_or_null<GradOp>(def))
     return emitGrad(b, loc, op, x, adjoint);
   if (auto op = dyn_cast_or_null<MixOp>(def))
@@ -1796,7 +2036,7 @@ struct LowerToLinalgPass
   void getDependentDialects(DialectRegistry &registry) const override {
     registry.insert<linalg::LinalgDialect, tensor::TensorDialect,
                     arith::ArithDialect, complex::ComplexDialect,
-                    math::MathDialect>();
+                    math::MathDialect, scf::SCFDialect>();
   }
 
   void runOnOperation() override {

@@ -1,0 +1,75 @@
+# Workspace and peak memory in the A40 development runs
+
+Run `python -m bench.schedule_work_caps` with each gzipped export from
+a7a5eec6 on standard input. The digest check pins the source records.
+Exclude rows with incomplete comparisons or any measured peak below the
+declared work. The three exports overlap and belong to different runs.
+
+For each row count one miss if any eligible plan passes the workspace
+screen and exceeds the larger measured peak of hand and rules. Repeat
+with a 1% allowance on that peak. The first screen admits up to the
+rules workspace W. The second admits up to W + max(32 MiB, floor(W/100)).
+It isolates the padding term of #457 at 59923815. Available memory,
+separate kernel estimates, shortlisting, wisdom and cold trials are
+outside this comparison. These counts describe possible admissions,
+not winners or a measurement of the new branch.
+
+| Export | Usable rows | W strict | W +1% | Padded strict | Padded +1% |
+|---|---:|---:|---:|---:|---:|
+| #448 192 | 44 | 0 | 0 | 7 | 6 |
+| #440 256 | 44 | 0 | 0 | 8 | 8 |
+| #448 256 partial | 32 | 2 | 2 | 9 | 9 |
+
+Both misses at W had exactly the same declared work as the rules.
+In slices with basis 4 N, two 64 MiB plans peaked at 130 and 370 MiB.
+In alike readout last N, two 128 MiB plans peaked at 258 and 498 MiB
+(hand 260 MiB). A workspace threshold alone cannot separate either
+pair. Record actual peaks separately from the estimate. The common
+240 MiB difference does not identify which allocation caused it.
+
+## What the 240 MiB difference measures
+
+Run `python -m bench.schedule_peak_parts` on each of the same three
+compressed exports. In each usable row compare an eligible plan with the
+lowest peak at **the same declared work**. Ignore singletons. Three plans
+exceeded their peers by more than 32 MiB. The neighboring columns use
+each neighbor's own equal-work peers. Units are MiB, in eligible export
+order, which need not be the order of timed rounds.
+
+| Export and normal | Previous excess | Excess | Next excess |
+|---|---:|---:|---:|
+| #440 256 alike, last, basis of 4 | 14.3125 | 252.0625 | 0 |
+| #448 256 partial slices, basis of 4 | 14.3125 | 240 | 0 |
+| #448 256 partial alike, readout last | 14.3125 | 240 | 0 |
+
+The previous plans used launches 4, 8 and 8 respectively. The affected
+plans used launches 8, images and launches 1. In readout last the same
+printed sequence of passes with launches 1 had peaks of 498 and 258 MiB
+in the short and given forms. The preceding 14.3125 MiB also occurred
+without a large spike in readout first. These observations motivate
+varying the preceding plan in a repeat. They do not prove carryover.
+
+The archive has no source commit in the run record or per-allocator
+measurements. For comparison, at 12dc1d1c the named non-plane paths in
+`runtime/cuda/lines/any.cu` request scratch from slot zero using
+`held(keep)`. For ordinary calls without accumulation, this corresponds
+to the non-plane estimate in `takes()`. The support library also allocates
+transform tables, which the scratch counter excludes. The inspected
+source cannot be identified as the exact historical binary.
+
+In `bench/schedule_times.py`, the reported peak is the incremental PyTorch
+high-water mark plus the positive part of the drop in **device-wide** free
+memory after subtracting the change in PyTorch reservations. A driver or
+another process can change the second term. Conversely, scratch released
+before the end snapshot can be invisible. Neither plan attribution nor
+the simultaneous peak of all allocations can be recovered from this sum.
+
+For a separate diagnostic on one isolated development card, call
+`y, reading = bench.schedule_peak_parts.measure(made._apply_native, x)`
+on each member of a pair and verify each output. Repeat in both orders
+and with the preceding plan omitted. Retain all readings. Compare
+`torch_peak`, `line_delta`, and `cached_delta` first. The signed
+`unexplained` remainder includes untracked library and device activity.
+If only that term jumps, a process-level allocation trace is needed to
+identify its owner. The diagnostic has CPU simulation tests only. It
+does not adjust any historical peak, runner or admission decision.
