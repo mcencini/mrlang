@@ -20,7 +20,7 @@ a sequence of the kernels of its factors, and its plan says so.
 """
 
 from . import _wisdom as wisdom
-from . import design, nets, priors, trains
+from . import design, nets, priors, trains, uncertainty
 from ._across import joint_series
 from ._adam import adam
 from ._algebra import (
@@ -35,10 +35,12 @@ from ._algebra import (
 from ._apply import MissingKernel
 from ._batch import Batch
 from ._blocks import ADMMBlock, FISTABlock, ISTBlock, LinearSolve, ProximalBlock
+from ._cg_steps import cg_steps
 from ._coils import CoilKernels, coil_kernels, kernels_to_maps
 from ._compass import compass
 from ._compile import CompileError
 from ._denoiser import Denoiser
+from ._dictionary import Dictionary
 from ._distributed import distribute
 from ._echoes import InversionMultiEcho, MultiEcho, fat_signal
 from ._encodings import DynamicNUFFT, FieldCorrected, Segmented, Sense
@@ -46,8 +48,10 @@ from ._epg import Train
 from ._files import series
 from ._fixed_point import FixedPoint
 from ._grappa import Grappa, SliceGrappa
+from ._inr import INR
 from ._joint import JointCoils, LookLocker, LookLockerT1, SmoothMaps, SmoothUnknown
 from ._lbfgs import lbfgs
+from ._least_squares import least_squares, lsmr, lsqr
 from ._linop import (
     FFT,
     Coils,
@@ -89,6 +93,7 @@ from ._solvers import admm, cg, fista, max_eig, soft_threshold, solver_plan
 from ._stream import memory, pin, release, reserve
 from ._torchop import TorchOp
 from ._transition import PulseShape
+from ._tune_least_squares import tune_least_squares
 from ._unfold import SenseUnfolding
 from ._unrolled import Unrolled
 from ._varpro import varpro
@@ -119,14 +124,17 @@ __all__ = [
     "priors",
     "nets",
     "Denoiser",
+    "Dictionary",
     "Unrolled",
     "design",
     "trains",
+    "uncertainty",
     "concatenate",
     "stack",
     "hstack",
     "block_diag",
     "block",
+    "INR",
     "Identity",
     "Zero",
     "Diagonal",
@@ -157,6 +165,11 @@ __all__ = [
     "jit_compile_count",
     "threads_attached",
     "cg",
+    "cg_steps",
+    "least_squares",
+    "tune_least_squares",
+    "lsmr",
+    "lsqr",
     "admm",
     "adam",
     "compass",

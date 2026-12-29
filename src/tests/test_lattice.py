@@ -141,6 +141,15 @@ def test_weights_on_a_lattice_are_kept():
     assert far(A.N(x), (maps.conj() * F.H(mask * ramp * y)).sum(0)) < 1e-6
 
 
+def test_weights_below_zero_on_shifted_lines():
+    """They have no root that could go into the phases of a fold."""
+    shape, pattern = CASES["shifted by part of a place"]
+    F = mr.FFT(shape, (0, 1, 2), centred=True)
+    x = problem(shape)[1]
+    A = F.H @ mr.Diagonal(-1.5 * pattern, shape) @ F
+    assert far(A(x), -1.5 * F.H(pattern * F(x))) < 1e-5
+
+
 @pytest.mark.parametrize("kind", ["random", "centre", "full"])
 def test_a_pattern_that_is_not_regular_is_left_alone(kind):
     shape = (8, 24, 10)
@@ -609,7 +618,7 @@ def test_slices_excited_together_a_coil_at_a_time_and_in_a_solve():
     [((32, 432, 496), 4, 2, 0.75, 4), ((90, 128, 128), 2, 3, 1.0, 0)],
 )
 def test_a_cards_fold_kernel_is_given_all_coils(
-    shape, ry, rz, part, coils, monkeypatch
+    shape, ry, rz, part, coils, monkeypatch, card_kernels
 ):
     """It walks them itself, a few to a read of the image.  Given one by one the
     image was read for each, and the plain kernel, slower by half, was taken."""
@@ -673,6 +682,25 @@ def test_samples_given_as_a_list_take_short_transforms_too(name, weighted, devic
             continue
         listed = next(f for f in folds if len(positions) in f.ishape)
         assert math.prod(listed.oshape[1:3]) < whole
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_segments_over_a_regular_list_of_samples(device):
+    """Weights on the samples stand behind the list; the short transforms' kernels have
+    no form with them, and the normal operator stopped."""
+    g = torch.Generator().manual_seed(4)
+    noise = lambda *s: torch.randn(s, dtype=torch.complex64, generator=g)  # noqa: E731
+    maps, x = noise(3, 6, 10, 8).to(device), noise(6, 10, 8).to(device)
+    positions = torch.cartesian_prod(torch.arange(6), torch.arange(0, 10, 2))
+    b, c = noise(2, 8).to(device), noise(2, 6, 10, 8).to(device)
+    E = mr.Sense(maps, positions=positions.to(device))
+    A = mr.Segmented(E, b[:, None], c, form="chains")
+    k = torch.fft.ifftshift(maps * (c[:, None] * x), dim=(-3, -2, -1))
+    k = torch.fft.fftshift(torch.fft.fftn(k, dim=(-3, -2, -1)), dim=(-3, -2, -1))
+    want = (b[:, None, None] * k[:, :, positions[:, 0], positions[:, 1]]).sum(0)
+    scale = torch.linalg.vecdot(want.flatten(), A(x).flatten()) / want.norm() ** 2
+    assert (A(x) - scale * want).norm() < 1e-5 * A(x).norm()
+    assert (A.N(x) - A.H(A(x))).norm() < 1e-5 * A.N(x).norm()
 
 
 @pytest.mark.parametrize("kind", ["one twice", "no lattice", "a gradient"])

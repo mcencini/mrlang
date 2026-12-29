@@ -323,6 +323,12 @@ beside point, were slower on that card and are off (`MRLANG_PLANES`): it
 fetches 64 bytes at a time, and either layout jumps from line to line in the
 image.
 
+The full-transform callback requires a distinct packed entry at each sampled
+point. Where entries are shared along a whole readout, only the plane callback
+can gather the spectra without two points overwriting one another.
+`MRLANG_PLANES=0` disables the plane callback; it does not admit a full-volume
+callback for those shared entries. The other legal kernels remain candidates.
+
 With the coils as k-space kernels (`mr.Sense(kernels, shape, kernels=True)`,
 bartorch's `kernels=True`, or a number to make them from full maps) the map of
 one coil at a time is made in one buffer, the transforms add into the
@@ -338,7 +344,7 @@ RTX 4060 or on a 4-core cloud CPU:
 | whole or in slabs; slab size | `_stream.WHOLE_UP_TO` 32 MiB, `SLAB_TARGET` 16 MiB |
 | doubled grid, frequency sets, pairs, octet, the generated kernel whole or in units | none any more: `_schedules.py` (seconds and bytes of each; speeds on a card provisional until fitted) |
 | line kernels, library transforms, or callbacks inside those | none any more: `_choices.kernel_of`; `MRLANG_LINES=1`, `0` or `callbacks` by hand |
-| segments in one coil loop | `segments_in_cache` 1 MiB, `segments_stacked` (0.9, 0.2) |
+| segments in one coil loop | `segments_in_cache` 1 MiB on a processor, `segments_stacked` 0.1, and seconds on a card |
 | items in one coil loop | none any more in 2-D: `_choices.together`; volumes one by one |
 | Cartesian normal over varying axes only | `SKIP_CONSTANT_AXES` off |
 | lines to a tile where a launch has few blocks | `spread` in lines.cuh: at least 2.5 blocks a processor |
@@ -689,8 +695,9 @@ to 87 %, wavelets or finite differences 5 to 24 %, vector passes 3 to 7 %.
    place run before the next one: that is Anderson, Tamir et al., one readout
    place after the other, found by the general rule.  A shift that differs from
    one iteration to the next along the places ends a trip (`sweep.h`).
-5. **Maps read as they lie** (`Step.gather`, `_cost.scattered`): eight places at
-   a time are brought into the kernel's order, in place of a second copy.
+5. **Maps read as they lie** (`Step.gather`): eight places at a time are brought
+   into the kernel's order, times a phase of the image where there is one.  A
+   processor makes no copy of the maps (`arrange::ordered`).
 6. **Conjugate gradients and ADMM** by the same two rules (`Cpu::joins`,
    `Cpu::trips`).  The new direction, the product with it and their scalar
    product are one trip, the step along the residual another: a scalar that a

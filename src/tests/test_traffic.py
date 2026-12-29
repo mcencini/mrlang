@@ -19,7 +19,7 @@ OPT = ROOT / "build" / "compiler" / "mrlang-opt"
 @pytest.mark.skipif(
     not card_on_host.COUNTING or not OPT.exists(), reason="needs clang and mrlang-opt"
 )
-def test_bytes_a_voxel_are_those_of_the_passes():
+def test_bytes_a_voxel_are_those_of_the_passes(card_kernels):
     """Radial, 2 coils: the image and the maps once each way for every coil, the
     function once, the answer added up, and four half-done copies between passes."""
     import limits
@@ -81,7 +81,9 @@ def test_the_plan_is_made_as_on_an_a40_and_leaves_no_trace():
 
 
 @pytest.mark.parametrize("coils, together", [(12, 12), (32, 12)])
-def test_short_transforms_take_the_coils_together_within_six_images(coils, together):
+def test_short_transforms_take_the_coils_together_within_six_images(
+    coils, together, card_kernels
+):
     """Else each call reads, or writes and adds, the whole image for one coil."""
     import traffic
     from bench_epi import CASES, lattice
@@ -127,6 +129,52 @@ def test_slow_loads_and_lost_arithmetic_are_faults():
     assert len(machine_code.faults(now, now | {"float": 2})) == 1
 
 
+PTXAS = """
+ptxas info    : Compiling entry function 'pass_kernel' for 'sm_86'
+ptxas info    : Function properties for pass_kernel
+    344 bytes stack frame, 16 bytes spill stores, 24 bytes spill loads
+ptxas info    : Used 62 registers, used 1 barriers, 440 bytes cmem[0]
+"""
+
+
+def test_registers_that_spill_or_leave_room_for_fewer_blocks_are_faults():
+    import machine_code
+
+    found = machine_code.reported(PTXAS)
+    assert found == {"pass_kernel": {"registers": 62, "spill": 16, "frame": 344}}
+    now = dict.fromkeys(machine_code.KINDS, 0) | found["pass_kernel"]
+    assert len(machine_code.faults(now, None)) == 2
+    assert not machine_code.faults(now, now)
+    assert not machine_code.faults(now, now | {"registers": 57})  # of eight, as many
+    assert len(machine_code.faults(now, now | {"registers": 32})) == 1
+    assert len(machine_code.faults(now, now | {"registers": 32, "spill": 8})) == 2
+    # The registers lie in four parts: 768 threads with 80 of them, not 819.
+    assert machine_code.at_once(80) == 3
+    assert machine_code.at_once(88) == 2
+
+
+def test_kernels_of_one_name_in_several_files_are_told_apart():
+    """The order of the files decided which one a kernel was compared with (#430)."""
+    import machine_code
+
+    now = [("k", {"registers": 128}), ("k", {"registers": 64})]
+    small, large = {"registers": 32}, {"registers": 128}
+    for before in ([small, large], [large, small]):
+        lines, bad = machine_code.compared(now, {"k": before})
+        assert bad == 0
+        assert [n for n in lines if "unclear, 2 of this name before" in n]
+    lines, bad = machine_code.compared(now, {"k": [small]})
+    assert bad == 2
+    assert machine_code.compared(now, {}) == ([], 0)
+
+    text = ".visible .entry k(\n)\n{{\n$L__BB{}_2:\n{}\n}}\n"
+    text += ".weak .entry other(\n)\n{{\n}}\n"
+    first = machine_code.variants(text.format(1, "add"))
+    assert set(first) == {"k", "other"}
+    assert machine_code.variants(text.format(7, "add")) == first
+    assert machine_code.variants(text.format(1, "mul"))["k"] != first["k"]
+
+
 def test_a_volume_short_of_lines_along_one_axis_only_is_slices():
     """Every place of the first axis is an image of its own then, as it lies: no
     transform along that axis, and no turning of the maps."""
@@ -149,17 +197,18 @@ def test_a_volume_short_of_lines_along_one_axis_only_is_slices():
 
 @pytest.mark.parametrize("regular", [True, False])
 def test_a_solve_on_a_regular_pattern_keeps_its_short_transforms(regular, monkeypatch):
-    """A few places at a time are for whole ones: 68 ms for 51 on an A40."""
+    """A few places at a time are for whole ones: 68 ms for 51 on an A40.  And for
+    volumes that are not thin: 32 x 192 x 192 takes 1.8 ms whole and 3.9 by places."""
     import traffic
     from mrlang import _layout, _places, _runtime
 
     if _runtime.lines() is None:
         pytest.skip("no line kernels for a card are installed")
-    some = torch.zeros(32, 128, 1)
+    some = torch.zeros(64, 128, 1)
     some[::2, ::4] = 1
     if not regular:
         some = (torch.rand(some.shape, generator=torch.Generator()) < 0.3).float()
-    op = mr.Sense(torch.ones(8, 32, 128, 128, dtype=torch.complex64), mask=some).N
+    op = mr.Sense(torch.ones(8, 64, 128, 128, dtype=torch.complex64), mask=some).N
     flat = _layout._flat(op)
     flat.maps = flat.maps.as_subclass(traffic.OnCard)
     own, op = _layout._flat, traffic.on_card(op)

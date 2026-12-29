@@ -35,11 +35,13 @@ import os
 import subprocess
 import sys
 import time
+import warnings
 import weakref
 
 import torch
 
 from ._call import extension
+from ._carried import Carried
 from ._linop import (
     _DERIVED,
     FFT,
@@ -49,7 +51,6 @@ from ._linop import (
     Mix,
     Multiply,
     Pad,
-    Spread,
     _Adjoint,
     _Compose,
     as_given,
@@ -94,9 +95,7 @@ _DEFAULT = Settings(
     budget=_bytes(os.environ.get("MRLANG_MEMORY_BUDGET")),
     headroom=float(os.environ.get("MRLANG_HEADROOM", HEADROOM)),
 )
-_SETTINGS: contextvars.ContextVar[Settings] = contextvars.ContextVar(
-    "mrlang_memory", default=_DEFAULT
-)
+_SETTINGS = Carried("memory", default=_DEFAULT)
 
 
 @contextlib.contextmanager
@@ -321,6 +320,11 @@ _LARGE = 32 << 20
 #: card computes, which holds it on the card for a while longer.
 _ROOMY = 16
 
+#: Whether what waits for its gradient is of one step alone, see ``one_step``.
+_ONE_STEP: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_ONE_STEP", default=False
+)
+
 #: By device: the stream of those copies.
 _COPIES: dict = {}
 #: By address: when the image there has left the card.
@@ -360,9 +364,12 @@ def aside(t: torch.Tensor, size: int | None = None) -> torch.Tensor | None:
     ``size``: the bytes of the image, where ``t`` is a smaller form of it.
 
     Where the card has room the copy is made beside the computing; PyTorch then gives
-    the memory on once it is done, and ``leaving`` says if it still is not."""
+    the memory on once it is done, and ``leaving`` says if it still is not.  Within
+    ``one_step`` it stays then."""
     size = t.numel() * t.element_size() if size is None else size
     if not t.is_cuda or size < _LARGE:
+        return None
+    if _ONE_STEP.get() and _roomy(t, t.device):
         return None
     try:
         held = torch.empty(t.shape, dtype=t.dtype, pin_memory=True)
@@ -378,6 +385,18 @@ def aside(t: torch.Tensor, size: int | None = None) -> torch.Tensor | None:
     t.record_stream(copies)
     _LEAVING[t.data_ptr()] = copies.record_event()
     return held
+
+
+@contextlib.contextmanager
+def one_step():
+    """Within, one step is recorded for a whole solve.  Its gradient reads what it
+    keeps from the first turn on, so the most that the solve holds is the same if that
+    waits in host memory, and both copies are time on top."""
+    token = _ONE_STEP.set(True)
+    try:
+        yield
+    finally:
+        _ONE_STEP.reset(token)
 
 
 def beside(t: torch.Tensor) -> torch.Tensor:
@@ -572,6 +591,11 @@ def budget(device: torch.device) -> int:
     return max(left, 0)
 
 
+def given_budget() -> int | None:
+    """The bytes that the program allows by itself (``mr.memory(budget=)``), or None."""
+    return _SETTINGS.get().budget
+
+
 def spare(device: torch.device) -> int:
     """Bytes that may be taken for speed alone: they leave the whole headroom, of which
     ``budget`` gives up to half where little is left."""
@@ -642,9 +666,8 @@ def _unsliced(f: LinearOperator, take) -> LinearOperator:
         return _unsliced(f.op, take).H
     spread = fleeting(f)
     if spread is not None:
-        w = _here(take, spread.compact)
-        same = w is spread.compact
-        return f if same else _clone(f, _spread=Spread(w, spread.shape))
+        there = spread.of(_here(take, spread.compact))
+        return f if there is spread else _clone(f, _spread=there)
     if isinstance(f, Multiply):
         w = _here(take, f.weights)
         return f if w is f.weights else _clone(f, weights=w)
@@ -695,7 +718,7 @@ def _restrict(f: LinearOperator, present: bool):
                 if covers:
                     spread = spread.part(n, take)
                 else:
-                    spread = Spread(take.whole(spread.compact), spread.shape)
+                    spread = spread.of(take.whole(spread.compact))
                 return _clone(
                     f,
                     _spread=spread,
@@ -876,6 +899,31 @@ class Choice:
     @property
     def whole(self) -> bool:
         return self.slabs == 1 and not self.host and not self.input_on_host
+
+
+class Passes:
+    """The passes of a product that could go in slabs.  They hold little by themselves,
+    so only what the user sets by hand is asked: entries of a slab, a budget, or
+    another device for the arithmetic."""
+
+    def __init__(self, split: Split, work: int) -> None:
+        most = max(math.prod(f.oshape) for f in split.core)
+        self.work, self.least = work, 8 * most // split.count  # a slab of one entry
+
+    def whole(self, device: torch.device) -> bool:
+        s = _SETTINGS.get()
+        if s.slab is not None:
+            return False
+        if s.device and _device(torch.device(s.device)) != _device(device):
+            return False
+        return s.budget is None or self.work <= max(s.budget, self.least)
+
+
+def whole(split: Split | Passes, device: torch.device) -> bool:
+    """Whether what ``split`` divides runs in one go now."""
+    if type(split) is Passes:
+        return split.whole(device)
+    return choose(split, device).whole
 
 
 def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choice:
@@ -1062,8 +1110,12 @@ def _walks(split: Split, device, host, input_on_host: bool) -> bool:
         return False
     if "panels" not in split.cache:
         # Not every form has one: the catalog is the host's own.
+        # What only moves elements (`Reshape`, `Permute`) has no place in a kernel.
+        from ._shape import _Moves
+
         op = _product(split.core)
-        split.cache["panels"] = _runtime.line_kernel(op, device)
+        views = any(isinstance(f, _Moves) for f in op._factors())
+        split.cache["panels"] = not views and _runtime.line_kernel(op, device)
     return split.cache["panels"]
 
 
@@ -1131,16 +1183,15 @@ def _in_one(split: Split, device: torch.device) -> bool:
         return False
     if _runtime.lines() is None and _runtime.callback_lines() is None:
         return False
-    if ("one", device) not in split.cache:
+    key = "one", device, _SETTINGS.get().budget  # which ways fit depends on it
+    if key not in split.cache:
         from ._apply import _step
 
         op = _product(split.core)
-        split.cache["one", device] = False  # what is asked while a trial runs
+        split.cache[key] = False  # what is asked while a trial runs
         fn = getattr(_step(op, device, torch.complex64), "fn", None)
-        split.cache["one", device] = any(
-            getattr(fn, name, False) for name in ("inside", "fused")
-        )
-    return split.cache["one", device]
+        split.cache[key] = any(getattr(fn, name, False) for name in ("inside", "fused"))
+    return split.cache[key]
 
 
 def _mib(n: int) -> str:
@@ -1422,7 +1473,51 @@ def run(op: LinearOperator, x: torch.Tensor, run_whole, into=None, onto=None):
     return result.to(home)
 
 
-def _cached(split: Split, key: str, make):
+def entries(split: Split, first: int, count: int) -> LinearOperator:
+    """The core of ``split`` for some entries of its axis, with weights that are where
+    it runs; kept."""
+
+    def make():
+        taken: dict = {}
+
+        def take(w):  # one slice for one weight, however many factors hold it
+            return taken.setdefault(id(w), w[first : first + count])
+
+        take.whole = lambda w: w
+        take.rows = lambda w: w[first : first + count]
+        return _product([build(count, take) for build in split.builders])
+
+    return _cached(split, ("entries", first, count), make)
+
+
+def inflate(op: LinearOperator, token) -> None:
+    """Maps that ``op``, some entries of another, keeps as kernels: made now."""
+    for f in _plain(op._factors()):
+        if hasattr(f, "_inflate"):
+            f._inflate(token)
+
+
+@contextlib.contextmanager
+def within_budget(device: torch.device, what: str, instead: str):
+    """Around work on a card whose memory is not planned as a whole: says so where it
+    took more than the budget set by hand.  ``instead``: what takes less."""
+    most = given_budget()
+    if most is None or device.type != "cuda":
+        yield
+        return
+    held, before = _own(device), torch.cuda.max_memory_allocated(device)
+    yield
+    peak = torch.cuda.max_memory_allocated(device)
+    # A higher peak from before hides this one: PyTorch's count is the program's own.
+    if peak > before and peak - held > most:
+        warnings.warn(
+            f"{what} took {_mib(peak - held)} beside what was held, over the "
+            f"{_mib(most)} of mr.memory(budget=): {instead}",
+            stacklevel=4,
+        )
+
+
+def _cached(split: Split, key, make):
     if key not in split.cache:
         split.cache[key] = make()
     return split.cache[key]

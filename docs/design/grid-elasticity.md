@@ -1,0 +1,52 @@
+# Grid elasticity (#287)
+
+The private CPU helper `mrlang._elasticity.elasticity(grid, u, lam, mu)`
+uses the symmetric gradient E of a `GridDifferences` instance. Displacement
+channels follow the selected grid axes. Each real Lamé parameter can be
+a scalar tensor or an independent field on the grid.
+
+For strain ε = Eu, stress is σ = λ tr(ε) I + 2μ ε. The helper returns
+
+* the summed energy ½ Re ⟨ε, σ⟩ with unit weight per grid point,
+* the stiffness action Eᴴσ, the energy gradient under the real inner
+  product, including for complex displacements.
+
+The packed shear channels carry the Frobenius metric. Material coefficients
+multiply strain before the adjoint so a spatial change in stiffness affects
+neighboring sites. For d displacement channels, μ ≥ 0 and λ + 2μ/d ≥ 0
+suffice for nonnegative energy. The caller chooses these parameters.
+
+Spacing scales the derivatives. A physical volume integral would also
+weight the sum by cell volume. Boundary modes specify discrete extension
+rules and the adjoint accounts for repeated samples on clamped edges.
+The helper makes no continuum traction assumption. Central differences
+can admit extra null modes such as periodic alternating displacements.
+
+`src/tests/test_elasticity.py` differentiates an independent full-matrix
+energy to check stiffness and sensitivities to displacement, both material
+parameters and spacing. It also checks translation and simple shear.
+
+## Anisotropic material
+
+`mrlang._elasticity.anisotropic(grid, u, stiffness)` returns the same
+two outputs for a real symmetric stiffness matrix C in Mandel coordinates.
+Both axes follow the symmetric gradient channels, with the diagonal
+entries first and the upper shear entries multiplied by √2. This
+normalization preserves the full tensor inner product. With q packed
+strain channels, pass the q(q+1)/2 entries of C's upper triangle in row
+order. Use one vector for the entire grid or append the grid shape for
+spatially varying stiffness.
+
+For example, in two dimensions the strain channels are ε₀₀, ε₁₁, √2 ε₀₁.
+The six coefficients are C₀₀, C₀₁, C₀₂, C₁₁, C₁₂, C₂₂. For the isotropic
+law these reduce to λ+2μ, λ, 0, λ+2μ, 0, 2μ. Three dimensions require
+21 coefficients. Material stability remains the caller's responsibility.
+Positive semidefinite C suffices for nonnegative energy.
+
+Each off-diagonal entry contributes to two stress components. The
+stiffness action Eᴴ C E u uses the same discrete gradient and adjoint
+as the isotropic model. The implementation avoids expanding the full
+spatial stiffness matrix. `test_anisotropic.py` compares the energy,
+action and mixed Hessian products in complex displacement, real
+stiffness and grid spacing against a full strain matrix and dense
+channel contraction.

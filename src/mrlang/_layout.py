@@ -31,7 +31,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import torch
 
-from . import _apply, _choices, _coils, _cost, _lattice, _runtime, _stream
+from . import _apply, _choices, _coils, _cost, _counts, _lattice, _runtime, _stream
 from ._autograd import live
 from ._call import extension
 from ._field import Strained
@@ -52,6 +52,8 @@ from ._linop import (
     _real_parts,
     adjoint_pair,
     as_given,
+    refilled,
+    weighed,
 )
 from ._rewrite import _plain, planes
 from ._shape import Permute, Reshape
@@ -78,22 +80,38 @@ class Order:
     def back_split(self, v: torch.Tensor, G, there) -> torch.Tensor:
         """A split of ADMM, ``G x`` for the caller's transform and ``there`` for
         the same one here: finite differences lie in the order of their axes."""
-        v = self.back(v)
         if G is None:
-            return v
+            return self.back(v)
         if type(G) is Strained:
-            return v[G.order(there, self.order)]
-        at = [there.axes.index(self.order.index(a)) for a in G.axes]
-        return v[at]
+            at = G.order(there, self.order)
+        else:
+            at = [there.axes.index(self.order.index(a)) for a in G.axes]
+        # In the memory of ``v``, which nobody else reads: an image at a time.
+        v = v.contiguous()
+        out = v.view(len(at), *(v.shape[1:][a] for a in self._back))
+        left = set(range(len(at)))
+        while left:
+            first = to = min(left)
+            held = self._turn(v[to], self._back, copy=True)
+            while True:
+                left.remove(to)
+                if at[to] == first:
+                    out[to] = held
+                    break
+                out[to] = self._turn(v[at[to]], self._back)
+                to = at[to]
+        return out
 
     def watch(self, monitor: Callable | None) -> Callable | None:
         """``monitor`` as the solver calls it."""
         return monitor and (lambda i, x: monitor(i, self.back(x)))
 
     @staticmethod
-    def _turn(x: torch.Tensor, order: Sequence[int]) -> torch.Tensor:
+    def _turn(x: torch.Tensor, order: Sequence[int], copy=False) -> torch.Tensor:
         lead = x.dim() - len(order)
-        return contiguous(x.permute(*range(lead), *(lead + a for a in order)))
+        turned = x.permute(*range(lead), *(lead + a for a in order))
+        out = contiguous(turned)
+        return out.clone() if copy and out.data_ptr() == x.data_ptr() else out
 
 
 def contiguous(x: torch.Tensor) -> torch.Tensor:
@@ -275,13 +293,12 @@ def moved(prior, order: Sequence[int]):
     return None if make is None else make(tuple(order))
 
 
-#: Whether a solve has its axes in the order of the product's kernels, and whether it
-#: gathers the coil maps from where they lie; None: as runtime/common/arrange.h says.
+#: Whether a solve has its axes in the order of the product's kernels; None: as
+#: runtime/common/arrange.h says.
 ORDERED: bool | None = None
-SCATTERED: bool | None = None
 
-#: `Maps::Gathered` of arrange.h.
-GATHERED = 2
+#: `Maps` of arrange.h.
+COPIED, LENT = 1, 2
 
 #: Every axis, for what may look anywhere.
 EVERY = (1 << 32) - 1
@@ -295,33 +312,31 @@ def _bits(axes: Sequence[int], rank: int) -> int:
     return sum(1 << a for a in {a % rank for a in axes})
 
 
-def looks(prior, rank: int) -> tuple[int, bool, bool]:
+def looks(prior, rank: int) -> tuple[int, bool]:
     """What runtime/common/arrange.h asks about a prior on images of ``rank`` axes: as
-    bits, those along which it looks from one voxel to another; whether it has arrays
-    for the whole image; whether C++ may run its step a place at a time (sweep.h)."""
+    bits, those along which it looks from one voxel to another; and whether it has
+    arrays for the whole image."""
     from . import priors  # made on top of the solvers
     from ._denoiser import Denoiser
 
     kind = type(prior)
     if hasattr(prior, "fill"):  # voxel by voxel, for the places at hand
-        return 0, False, False
+        return 0, False
     if kind is priors.ImplicitPrior:  # a network over flat images
         net = prior.denoiser
         known = isinstance(net, Denoiser) and not net._forward_hooks
         if not known or prior._transform is not None:
-            return EVERY, False, False
-        return _bits(net._looks(rank), rank), False, False
+            return EVERY, False
+        return _bits(net._looks(rank), rank), False
     if kind is priors.Average:
         known = priors.L1, priors.Wavelet, priors.LocallyLowRank, priors.LocallySparse
         if any(type(p) not in known for p in prior.priors):
-            return EVERY, False, False
+            return EVERY, False
         each = [looks(p, rank) for p in prior.priors]
         return (
             functools.reduce(int.__or__, (e[0] for e in each)),
             any(e[1] for e in each),
-            False,
         )
-    follows = kind in (priors.L1, priors.L2, priors.NonNegative, priors.Wavelet)
     axes = *(getattr(prior, "axes", None) or ()), *(
         getattr(prior, "joint_axes", None) or ()
     )
@@ -329,18 +344,32 @@ def looks(prior, rank: int) -> tuple[int, bool, bool]:
         # Without joint axes every other one is.  A weight by the number of blocks is
         # that of the whole image (`_places._weighed`), if it is a number.
         whole = prior.scaled and torch.is_tensor(prior.weight)
-        return EVERY if prior.joint_axes is None else _bits(axes, rank), whole, False
+        return EVERY if prior.joint_axes is None else _bits(axes, rank), whole
     known = (
+        priors.L1,
+        priors.L2,
+        priors.NonNegative,
+        priors.Wavelet,
         priors.TotalVariation,
         priors.TotalGeneralizedVariation,
         priors.LocallySparse,
     )
-    if follows or kind in known:
+    if kind in known:
         arrays = kind is not priors.LocallySparse and any(
             torch.is_tensor(v) and v.numel() != 1 for v in vars(prior).values()
         )
-        return _bits(axes, rank), arrays, follows
-    return EVERY, False, False
+        return _bits(axes, rank), arrays
+    return EVERY, False
+
+
+def solved(laid, run: Callable, *images, monitor=None) -> torch.Tensor:
+    """The image from ``run(normal, priors, *images)`` in the order of ``laid``
+    (``plan``); with a ``monitor``, that comes last."""
+    order, priors = laid
+    there = [order.there(x) for x in images]
+    if monitor is not None:
+        there.append(order.watch(monitor))
+    return order.back(run(order.normal, priors, *there))
 
 
 def plan(
@@ -349,14 +378,12 @@ def plan(
     b: torch.Tensor,
     device,
     applications: int,
-    trips: bool = False,
     lend: Lending | None = None,
 ):
     """The order for a solve that applies ``normal`` so many times to images
     like ``b``, with the priors for it: ``(Order, priors)``, or None to leave
-    everything where it is.  With ``trips`` nothing in the loop asks for a whole
-    image, so that products of one place can follow one another.  ``lend``: where the
-    maps and the data may be turned where they lie."""
+    everything where it is.  ``lend``: where the maps and the data may
+    be turned where they lie."""
     device = b.device if device is None else torch.device(device)
     if device != b.device or b.dtype != torch.complex64:
         return None
@@ -365,6 +392,8 @@ def plan(
     if device.type != "cpu":
         return None
     if not isinstance(normal, LinearOperator) or normal.ishape != tuple(b.shape):
+        return None
+    if b.ndim < 3:  # Both Flat and a sum of Flats need a volume.
         return None
     inner, real, weight = about_image(normal)
     if any(_lattice.stand_in(op, device) is not op for op in (normal, inner)):
@@ -377,13 +406,9 @@ def plan(
         return None
     order = found.order
     shape = [b.shape[a] for a in order]
-    maps = extension().ordered(
-        found.said(weight is not None),
-        tuple(looks(p, b.dim()) for p in priors),
-        (False, torch.get_num_threads(), applications, 0.0, _stream.budget(device)),
-        *(trips, _asked(ORDERED), _asked(SCATTERED)),
-    )
-    if not maps:
+    solve = False, torch.get_num_threads(), applications, 0.0, _stream.budget(device)
+    said = found.said(weight is not None)
+    if not extension().ordered(said, solve, _asked(ORDERED)):
         return None
     priors = [moved(p, order) for p in priors]
     if any(p is None for p in priors):
@@ -392,16 +417,36 @@ def plan(
         G = p.transform(tuple(shape))
         if G is not None and type(G) not in (Gradient, Strained, Pair):
             return None
-    laid = Order(order, None)
-    made = found.normal(maps == GATHERED, weight, laid)
-    one = made.terms[0][1] if type(found) is Several else made
-    one = weighted(one)[0]
-    if not _runtime.line_kernel(one, device):
+    made = _laid(normal, found, real, weight, device)
+    if made is None:
         return None
-    if real is not None:
-        made = real_around(made, device)
+    laid = Order(order, None)
     laid.normal = made
     return laid, priors
+
+
+def _laid(normal, found, real, weight, device) -> LinearOperator | None:
+    """The operator that ``plan`` puts in the place of ``normal`` on a processor, or
+    None where no kernel takes it.  Kept with ``normal`` until a weight is written into:
+    what is planned for it stays with it, and planning takes as long as several
+    iterations on a small volume."""
+    # Not with a large phase, of which it has a copy.
+    small = weight is None or weight.numel() * weight.element_size() <= SMALL
+    plain = type(found) is Flat and small
+    seen = _written(normal._factors()) if plain else None
+    key = "laid", device
+    kept = None if seen is None else normal._kept.get(key)
+    if kept is not None and kept[0] == seen:
+        return kept[1]
+    made = found.lies(weight)
+    one = made.terms[0][1] if type(found) is Several else made
+    if not _runtime.line_kernel(weighted(one)[0], device):
+        made = None
+    elif real is not None:
+        made = real_around(made, device)
+    if seen is not None:
+        normal._kept[key] = seen, made
+    return made
 
 
 def _on_card(normal, priors, b: torch.Tensor, applications: int, lend=None):
@@ -411,13 +456,11 @@ def _on_card(normal, priors, b: torch.Tensor, applications: int, lend=None):
     solve turns them once: where they lie, if nobody looks (``Lending``); or into a
     copy, which is up to four times the memory and has to be asked for
     (``mr.memory(copies=True)``)."""
-    asked = os.environ.get(
-        "MRLANG_TURNED"
-    )  # 0: never, 1: always a copy, 2: always lent
-    copies = asked == "1" or (asked is None and _stream.copies())
-    lent = lend is not None and asked in (None, "2")
-    lent = lent and (asked == "2" or _cost.lent_on_card(applications))
-    if not (copies or lent) or not isinstance(normal, LinearOperator):
+    # 0: never, 1: with a copy, 2: lent
+    asked, copies = int(os.environ.get("MRLANG_TURNED", -1)), _stream.copies()
+    if not isinstance(normal, LinearOperator):
+        return None
+    if asked == 0 or (asked < 0 and not copies and lend is None):
         return None
     if normal.ishape != tuple(b.shape) or folded(normal, b.device):
         return None
@@ -441,9 +484,12 @@ def _on_card(normal, priors, b: torch.Tensor, applications: int, lend=None):
         return None  # one pass over the image in its own order, as in `one_axis`
     copy = found.maps.numel() * found.maps.element_size()
     spare = _stream.spare(b.device)
-    if copies and _cost.copied_on_card(applications, copy, b.numel(), spare):
+    maps = extension().turned_on_card(
+        *(applications, copy, b.numel(), spare, copies, lend is not None, asked)
+    )
+    if maps == COPIED:
         made, lend = found.normal(), None
-    elif lent:
+    elif maps == LENT:
         kernels = found.around(torch.empty_like(found.maps[:, :1]), found.between)
         if not _runtime.line_kernel(kernels, b.device):
             return None  # before anything is turned
@@ -765,8 +811,15 @@ def outermost(normal: LinearOperator, device) -> LinearOperator | None:
     return made
 
 
-#: How much less a longer grid has to take by the formula to be made.
+#: How much less a longer grid has to take by the formula to be made, and how much more
+#: it may where its slices stay in the card's cache (counts.h, ``plane``): it works in
+#: a third to two fifths less then, and keeps 4 to 16 MiB more for the function.  A40,
+#: 8 coils, told and measured part of the time inside cuFFT: in the cache
+#: 40 x 262 x 256 1.04 and 0.82 (26 MiB for 44), 40 x 164 x 164 1.02 and 0.58,
+#: 40 x 298 x 256 0.95 and 0.72; not in it 40 x 410 x 400 1.00 and 1.24,
+#: 160 x 164 x 160 1.06 and 1.04, 64 x 262 x 256 1.11 and 1.01.
 LONGER = 0.9
+IN_CACHE = 1.05
 
 
 def longer(normal: LinearOperator, device) -> LinearOperator | None:
@@ -818,9 +871,15 @@ def longer(normal: LinearOperator, device) -> LinearOperator | None:
             return None
     except NotImplementedError:
         return None
-    ways = ("plain", "callbacks") if normal._even() else ("plain",)
+    # Odd lengths go inside cuFFT too (`_runtime.odd_kernel`), but with a prime above 13
+    # its time is told too short: 40 x 255 x 255 takes 11.1 ms, not 7.6.
+    inside = normal._even() or all(pow(30030, 64, n) == 0 for n in small)
+    ways = ("plain", "callbacks") if inside else ("plain",)
     now = min(_choices.predicted(normal, way, device) for way in ways)
-    if _choices.predicted(planned, "lines", device) > LONGER * now:
+    processors = int(_choices.machine(device).processors)
+    cached = len(_counts.lines(planned, processors)) == 1
+    most = IN_CACHE if cached else LONGER
+    if _choices.predicted(planned, "lines", device) > most * now:
         return None
     made = filled(_on_longer(w.float(), small, long, F.centered))
     made._in_lines = True
@@ -881,12 +940,14 @@ def maps_inside(op: LinearOperator, device) -> LinearOperator | None:
             w = as_given(f) if hasattr(f, "weights") else None
             if torch.is_tensor(w) and w.device != device:
                 return None  # streamed in slabs
-        if min(C.kernels.shape[1:]) < 2 or not _taken_on_card(core):
+        if not _taken_on_card(core):
             return None
         C = C.on(device)
     elif len(C.ishape) != 3 or not _cost.made_inside(C.oshape[0], C.ishape):
         return None  # small enough for all maps to be made once and kept
     M = _coils.Made(C)
+    if card and M.thin:
+        return None
     made = [M.H, *factors[1:-1], M]
     if C.scale is not None:
         S = Diagonal(C.scale, C.ishape)
@@ -1118,17 +1179,19 @@ def _volume(space) -> tuple[int, ...]:
 
 def _alike(f: LinearOperator, axis: int) -> tuple[int, ...]:
     """The axis of the weights of ``f`` that is ``axis`` of the volume, where
-    they are alike along it.  Read off the values where nothing else says so."""
+    they are alike along it.  Read off the values where nothing else says so and
+    they are there to stay."""
     w, matrix = as_given(f), type(f) is Mix
     at = w.dim() - 3 + axis
     if at < int(matrix):  # not given at all
         return ()
     known = w.shape[at] == 1 != f.oshape[axis - 3]
     known = known or (not matrix and len(f.oshape) - 3 + axis in f._constant)
-    return (at,) if known or _same(w, at) else ()
+    lasts = not refilled(_plain(f)[0])
+    return (at,) if known or (lasts and _same(w, at)) else ()
 
 
-#: Bytes that may stay on a card between two solves.
+#: Bytes that may stay on a device between two solves.
 SMALL = 1 << 20
 
 
@@ -1161,6 +1224,10 @@ def _flat(normal: LinearOperator, axes: Sequence[int] = (2, 1, 0)):
     found = normal.__dict__.get("_apart")
     if found is not None:  # made in this form (_encodings._stacked)
         return found if found.order[0] - found.lead in axes else None
+    # VolumeIntoPlanes requires at least three input axes. Reject a plane
+    # before walking its weights, even on a hit in the layout cache.
+    if len(normal.ishape) < 3:
+        return None
     factors, key = normal._factors(), ("flat", *axes)
     seen = _written(factors)
     kept = None if seen is None else normal._kept.get(key)
@@ -1280,15 +1347,16 @@ class _Again:
     def lent(self, to, places: int, device) -> tuple:
         """An array for the maps of so many places, what is alike at all of them and
         the operator between them (``around``), for as long as ``to`` lives.  The
-        operator waits for the next solve, with its kernels and plans; the memory of the
-        maps does not.  Those plans have addresses in them, so they serve again where
-        the maps come to lie where they were, as an allocator that is asked for the same
-        arrays in the same order nearly always has it."""
+        operator waits for the next solve, with its kernels and plans; the memory of
+        maps above ``SMALL`` does not.  Those plans have addresses in them, so they
+        serve again where the maps come to lie where they were, as an allocator that is
+        asked for the same arrays in the same order nearly always has it."""
         key = places, str(device)
         at, found = self._few.pop(key, (0, None))  # nobody else's meanwhile
         if found is not None:
             maps, between, _ = found
-            maps.untyped_storage().resize_(maps.numel() * maps.element_size())
+            if not maps.untyped_storage().nbytes():
+                maps.untyped_storage().resize_(maps.numel() * maps.element_size())
             if maps.data_ptr() != at:
                 found = maps, between, self.around(maps, between)
         else:
@@ -1300,7 +1368,8 @@ class _Again:
     def _back(self, key, found) -> None:
         maps, between, _ = found
         at = maps.data_ptr()
-        maps.untyped_storage().resize_(0)
+        if maps.numel() * maps.element_size() > SMALL:
+            maps.untyped_storage().resize_(0)
         self._done()
         # A large copy on the card is not to stay there.
         small = between.numel() * between.element_size() <= SMALL
@@ -1332,14 +1401,14 @@ class Flat(_Again):
         #: Whether `around` leaves out the transform along the last axis (`places`).
         self.straight = False
 
-    def said(self, phased: bool = False) -> tuple:
+    def said(self, phased: bool = False, folds: bool = False) -> tuple:
         """What runtime/common/arrange.h asks about it (`Product`)."""
         shape = self.coils, self.count
         maps = 0  # of a place, where a whole solve reads them as they lie
         if self.straight and self.kernels is None and self.maps.device.type == "cuda":
             maps = self.coils * self.maps.element_size() * (1 + self.pairs)
             maps *= math.prod(self.image[-2:])
-        return self.order, self.image, *shape, maps, 0, False, phased
+        return self.order, self.image, *shape, maps, 0, False, phased, folds
 
     def _done(self) -> None:
         self._crossing = None  # it has page-locked memory
@@ -1384,33 +1453,38 @@ class Flat(_Again):
                 _bring(maps.narrow(1, first, into.shape[1]), into)
         if phase is not None:
             some = self._turned(phase).narrow(0, first, room.shape[1])
-            _times(room, some.contiguous(), self.pairs, room)
+            weighed(room, some.contiguous(), self.pairs, room)
 
     def _turned(self, phase: torch.Tensor) -> torch.Tensor:
         """A volume with its axes in this order."""
         order = [a - self.lead for a in self.order if a >= self.lead]
         return phase.reshape(self.shape[self.lead :]).permute(order)
 
-    def normal(self, gathered: bool = False, phase=None, to=None) -> LinearOperator:
-        """The operator on the image in this order.  ``gathered``: from the maps where
-        they lie.  ``phase``: of the image, one volume for all coefficients; it goes
-        into the copy of the maps.  With ``to`` that copy lasts as long as ``to``."""
-        if to is None or gathered:
-            maps = self.maps
-            if phase is not None:
-                maps = _times(maps, self._turned(phase), self.pairs)
-            made = self.around(maps if gathered else contiguous(maps), self.between)
-        else:
-            room, _, made = self.lent(to, self.image[0], self.maps.device)
-            self.fill(room, 0, phase)
+    def normal(self) -> LinearOperator:
+        """The operator on the image in this order, with a copy of the maps in it."""
+        made = self.around(contiguous(self.maps), self.between)
         made._in_lines = True  # only these kernels join the solver's passes
         return made
 
-    def around(self, maps: torch.Tensor, between: torch.Tensor) -> LinearOperator:
-        """The operator on as many places as ``maps`` has."""
+    def lies(self, phase=None) -> LinearOperator:
+        """The operator that reads the maps where they lie, and a ``phase`` as well."""
+        maps = self.maps
+        if phase is not None:
+            maps = maps.view_as(maps)  # one of its own: they are not to keep the phase
+            shape = maps.shape[1 : maps.dim() - self.pairs]
+            turned = self._turned(phase).to(torch.complex64)
+            phase = turned.unsqueeze(1) if self.lead else turned
+            phase = phase.resolve_conj().expand(shape)
+        made = self.around(maps, self.between, phase)
+        made._in_lines = True  # only these kernels join the solver's passes
+        return made
+
+    def around(self, maps: torch.Tensor, between, times=None) -> LinearOperator:
+        """The operator on as many places as ``maps`` has, every coil ``times`` a
+        volume where one is given."""
         image = (maps.shape[1], *self.image[1:])
         full = (self.coils, *image)
-        D = _Placed(maps, image, self.pairs)
+        D = _Placed(maps, image, self.pairs, times=times)
         if self.straight:
             w = between[..., 0] if self.lead else between[:, 0].expand(image[0], -1)
             w = torch.fft.ifftshift(w, dim=-1) if self.centred else w
@@ -1473,20 +1547,28 @@ class Several(_Again):
         self.corner, self._few = first.corner, {}
         self._once: _Shared | None = None
 
-    def said(self, _phased: bool = False) -> tuple:
-        return self.order, self.image, self.coils, self.count, 0, 0, True, True
+    def said(self, _phased: bool = False, folds: bool = False) -> tuple:
+        return self.order, self.image, self.coils, self.count, 0, 0, True, True, folds
 
-    def normal(self, _gathered, phase, to) -> LinearOperator:
-        """See ``Flat.normal``: always with a copy of the maps.  Those that the terms
-        share are copied once, with the weights around the products."""
+    def lies(self, phase=None) -> LinearOperator:
+        """See ``Flat.lies``."""
+        from ._algebra import _Block
+
+        terms = []
+        for a, f, weight in self.terms:
+            if weight is not None and phase is not None:
+                weight = weight * phase
+            terms.append((a, f.lies(phase if weight is None else weight)))
+        return _Block(terms)
+
+    def way(self) -> Several:
+        """Itself; or, where the terms share their maps, with one copy of these and the
+        weights around the products."""
         maps = [f.maps for _, f, _ in self.terms]
         if self._once is None and maps[0].dtype == torch.complex64:
             if all(_seen(m) == _seen(maps[0]) for m in maps):
                 self._once = _Shared(self.terms)
-        way = self._once or self
-        room, _, made = way.lent(to, self.image[0], maps[0].device)
-        way.fill(room, 0, phase)
-        return made
+        return self._once or self
 
     def room(self, places: int, device) -> torch.Tensor:
         one = self.terms[0][1].room(places, "meta")
@@ -1625,49 +1707,35 @@ def _locked(shape, dtype, pinned: bool) -> torch.Tensor:
         return torch.empty(shape, dtype=dtype, device="cpu")
 
 
-def _times(maps: torch.Tensor, phase: torch.Tensor, pairs: bool, out=None):
-    """Coil maps, as they are stored, times one volume, in a copy or in ``out``.
-    Maps in half precision are rounded once more, by as much as when they were
-    stored."""
-    out = (
-        torch.empty_like(maps, memory_format=torch.contiguous_format)
-        if out is None
-        else out
-    )
-    for one, into in zip(maps, out, strict=True):  # a coil at a time
-        if pairs:
-            one = torch.view_as_complex(one.float().contiguous())
-        one = one * phase.reshape(one.shape)
-        into.copy_(torch.view_as_real(one) if pairs else one)
-    return out
-
-
 class _Placed(Coils):
     """Coil maps with an axis of places in front of the image's plane, which
     all its coefficients see: ``(coils, places, 1, y, x)``, and the parts last
     for ``pairs``.  Maps that are not in one piece are read as they lie.  ``ones``:
-    the axes of the maps that all of the image shares, where others than that."""
+    the axes of the maps that all of the image shares, where others than that.
+    ``times``: a volume that multiplies every coil as it is read."""
 
-    def __init__(self, maps: torch.Tensor, image, pairs: bool, ones=None) -> None:
+    def __init__(self, maps, image, pairs: bool, ones=None, times=None) -> None:
         if ones is None:
             ones = (2,) if len(image) == 4 else ()
         self._shared = self._ones = ones
         self.ishape = tuple(image)
         self.oshape = (maps.shape[0], *self.ishape)
-        self.weights, self.pairs = maps, pairs
+        self.weights, self.pairs, self.times = maps, pairs, times
         self._constant = tuple(1 + d for d in self._ones)
 
     def _argument(self):
         # By the weights it has now: a part for some coils is a copy of this with
         # weights of its own (``_stream``), one tensor for the maps and their adjoint.
         w = self.weights
-        if w.is_contiguous():
+        if w.is_contiguous() and self.times is None:
             return w
-        if (
-            "_mrlang_scattered" not in w.__dict__
-        ):  # an alias: ``w`` does not hold itself
-            w.__dict__["_mrlang_scattered"] = Scattered(w.view(w.shape))
-        return w.__dict__["_mrlang_scattered"]
+        found = w.__dict__.get("_mrlang_scattered")
+        if found is None or found.times is not self.times:
+            # An alias: ``w`` does not hold itself.
+            found = w.__dict__["_mrlang_scattered"] = Scattered(
+                w.view(w.shape), self.times
+            )
+        return found
 
 
 class _Kept(Coils):

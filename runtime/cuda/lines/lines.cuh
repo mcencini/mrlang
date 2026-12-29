@@ -291,22 +291,60 @@ struct Last {
 	unsigned size[MRLANG_LAST_AXES] = {}, stride[MRLANG_LAST_AXES] = {};
 	float times[MRLANG_LAST_AXES] = {};	/* with rho */
 
-	/* v and an entry beside its neighbours along axis K, as `Laplacian` in
-	 * runtime/common/differences.h.  No loop over the axes: an array in a struct that is
-	 * asked at a running place moves to the stack, with the struct. */
+	/* Where entry g is along axis K < `rank`.  No loop over the axes: an array in a struct
+	 * that is asked at a running place moves to the stack, with the struct. */
+	template <unsigned K>
+	MRLANG_DEVICE unsigned place(size_t g) const
+	{
+		const unsigned k = K;
+
+		return (unsigned)(p + g - whole) / stride[k] % size[k];
+	}
+
+	/* The neighbours along that axis of entry g, which is at place c of it. */
+	template <unsigned K>
+	MRLANG_DEVICE void beside(size_t g, unsigned c, cplx* ahead, cplx* behind) const
+	{
+		const unsigned k = K;
+		const unsigned n = size[k];
+		const int64_t by = stride[k];
+
+		*ahead = p[(int64_t)g + ((c + 1 < n) ? by : -(int64_t)(n - 1) * by)];
+		*behind = p[(int64_t)g + ((0 != c) ? -by : (int64_t)(n - 1) * by)];
+	}
+
+	/* v and the entry a beside them, as `Laplacian` in runtime/common/differences.h. */
+	template <unsigned K>
+	MRLANG_DEVICE cplx bent(cplx a, cplx ahead, cplx behind, cplx v) const
+	{
+		const unsigned k = K;
+
+		return cadd(v, cscale(csub(cadd(a, a), cadd(ahead, behind)), times[k]));
+	}
+
 	template <unsigned K>
 	MRLANG_DEVICE cplx near(size_t g, cplx a, cplx v) const
 	{
 		if (K >= rank)
 			return v;
 
-		const unsigned k = K;
-		const unsigned n = size[k], c = (unsigned)(p + g - whole) / stride[k] % n;
-		const int64_t by = stride[k];
-		const cplx ahead = p[(int64_t)g + ((c + 1 < n) ? by : -(int64_t)(n - 1) * by)];
-		const cplx behind = p[(int64_t)g + ((0 != c) ? -by : (int64_t)(n - 1) * by)];
+		cplx ahead, behind;
 
-		return cadd(v, cscale(csub(cadd(a, a), cadd(ahead, behind)), times[k]));
+		beside<K>(g, place<K>(g), &ahead, &behind);
+		return bent<K>(a, ahead, behind, v);
+	}
+
+	/* `run` for each of the axes that have differences, for a kernel that takes all of its
+	 * entries along one axis before the next. */
+	template <unsigned K = 0, class F>
+	MRLANG_DEVICE void each_axis(const F& run) const
+	{
+		if constexpr (K < MRLANG_LAST_AXES)
+			if (K < rank) {
+
+				run(std::integral_constant<unsigned, K>{});
+				each_axis<K + 1>(run);
+			}
 	}
 
 	MRLANG_DEVICE double operator()(size_t g, cplx& v) const
@@ -421,6 +459,45 @@ inline unsigned row_tile_for(unsigned P, unsigned asked)
 
 	return (row_tile_of(P) < 4) ? row_tile_of(P) : 4;
 }
+
+/* What the passes of a kernel are handed, laid out alike for every product, so that two
+ * products share the passes that they have in common (EmitLines.cpp, `Shared`).  A pass
+ * reads what it is for; the rest is not set. */
+struct Frame {
+
+	const cplx* src;
+	cplx* dst;
+	cplx* buf[2];
+	const void* w[8];		/* the weights; the pass knows what they are */
+	size_t n[3];
+	size_t m[3], off[3];		/* an image within the block, and where it begins */
+	unsigned P[3];			/* the zero-filled lengths */
+	Length len[3];
+	unsigned count;			/* coefficients */
+	unsigned zs;			/* the slab of the first axis the inner passes are at */
+	size_t z0;
+	size_t apart, block, entry;	/* from one to the next: buffers, images, entries of a matrix */
+	const int* at;			/* where a function kept in part lies */
+	size_t kept;
+	bool adds;			/* the answer is added to what the output holds */
+	float scale;
+	Last last;			/* a solver's work in the last store */
+};
+
+/* The arguments of a launch may take 4096 bytes, and one over flat images has eight. */
+static_assert(sizeof(Frame) <= 416, "a frame too large for the launches over planes");
+
+/* The same with a signal model in the first load and the last store. */
+struct ModelFrame : Frame {
+
+	const void* jac;		/* of this image, a map after the other */
+	size_t step, V;
+	unsigned maps, reals;		/* the first `reals` maps are real numbers */
+	const cplx* amp;
+	const cplx *coil, *frame;	/* this coil's map, this image */
+	size_t own;			/* where the unknown map of this coil lies */
+	cplx *sum, *back;		/* on the host: this image from the maps, and back */
+};
 
 /* The kinds of pass whose blocks are chosen: along an outer axis, along the
  * innermost, and along the innermost with a matrix across coefficients, a
@@ -551,6 +628,17 @@ MRLANG_DEVICE cplx load_at(const Op& op, size_t g, unsigned, unsigned, unsigned,
 	return op.load(g);
 }
 
+/* `run` with the operation of a pass for a loop over its loads or, else, its stores.  One that is
+ * asked at every value how its weights are stored hands over one that knows (any.cuh). */
+template <class Op>
+struct asks : std::false_type {};
+
+template <bool LOADS, class Op, class Run>
+MRLANG_DEVICE void settled(const Op& op, const Run& run)
+{
+	run(op);
+}
+
 /* Whether the maps of an operation are made on the spot (half_made.cuh), and the pass may
  * make those of eight voxels at once and hand them over. */
 template <class Op, class = void>
@@ -636,41 +724,50 @@ struct Walk {
 };
 
 /* How many values a thread asks the card's memory for before it needs the first
- * (A40, 256^3, the innermost pass: 16.5 ms with 1, 15.9 with 2, 15.8 with 4 and 8).
- * A value that is not read is set all the same: left as it was it would be carried
- * around a loop outside, as that over the coils, in registers there are not enough of. */
+ * (A40, 256^3, the innermost pass: 16.5 ms with 1, 15.9 with 2, 15.8 with 4 and 8). */
 #define MRLANG_AHEAD 4
+
+/* N places at a time while there are as many, asked once for all of them: with a question before
+ * each, the card waits for a value before it asks for the next.  What is left goes by halves. */
+template <unsigned N, class Get, class Put>
+MRLANG_DEVICE void together(Walk w, unsigned rows, const Get& get, const Put& put)
+{
+	while (w.row < rows) {
+
+		Walk back = w, last = w;
+
+		MRLANG_UNROLL
+		for (unsigned i = 1; i < N; i++)
+			last.next();
+
+		if (last.row >= rows)
+			break;
+
+		cplx v[N];
+
+		MRLANG_UNROLL
+		for (unsigned i = 0; i < N; i++, w.next())
+			v[i] = get(w.row, w.col);
+
+		MRLANG_UNROLL
+		for (unsigned i = 0; i < N; i++, back.next())
+			put(back.row, back.col, v[i]);
+	}
+
+	if constexpr (N > 1)
+		together<N / 2>(w, rows, get, put);
+}
+
+/* The same for the loads of an operation: one where it asks at every value. */
+template <class Op>
+constexpr unsigned ahead_of = asks<std::decay_t<Op>>::value ? 1 : MRLANG_AHEAD;
 
 /* get(row, col) of the first `rows` rows of a tile, then put(row, col, value), some
  * ahead. */
-template <class Get, class Put>
+template <unsigned N = MRLANG_AHEAD, class Get, class Put>
 MRLANG_DEVICE void ahead(unsigned rows, unsigned width, unsigned tid, unsigned nthreads, Get get, Put put)
 {
-	for (Walk w(width, tid, nthreads); w.row < rows; ) {
-
-		cplx v[MRLANG_AHEAD];
-		Walk back = w;
-
-		MRLANG_UNROLL
-		for (unsigned i = 0; i < MRLANG_AHEAD; i++) {
-
-			if (w.row < rows)
-				v[i] = get(w.row, w.col);
-			else
-				v[i] = czero();
-
-			w.next();
-		}
-
-		MRLANG_UNROLL
-		for (unsigned i = 0; i < MRLANG_AHEAD; i++) {
-
-			if (back.row < rows)
-				put(back.row, back.col, v[i]);
-
-			back.next();
-		}
-	}
+	together<N>(Walk(width, tid, nthreads), rows, get, put);
 }
 
 /* The rest of `strided_tile` below, once the tile holds what its threads have read. */
@@ -702,13 +799,16 @@ MRLANG_DEVICE double strided_filled(const Geom& m, L l, const Op& op, bool fwd, 
 		inverse(tile, Q, T, l, turns, m.n_out, tid, nthreads);
 	}
 
-	for (Walk w(T, tid, nthreads); w.row < m.n_out; w.next()) {
+	settled<false>(op, [&](const auto& op) {
 
-		const unsigned c = w.col, j = w.row, to = m.scatter ? order(l, j) : j;
+		for (Walk w(T, tid, nthreads); w.row < m.n_out; w.next()) {
 
-		if (x0 + c < m.nx)
-			sum += store_at(op, out + (size_t)to * m.S_out + c, signed_at(tile[(size_t)j * Q + c], to, m.centred), to, (unsigned)by, (unsigned)(x0 + c), 0);
-	}
+			const unsigned c = w.col, j = w.row, to = m.scatter ? order(l, j) : j;
+
+			if (x0 + c < m.nx)
+				sum += store_at(op, out + (size_t)to * m.S_out + c, signed_at(tile[(size_t)j * Q + c], to, m.centred), to, (unsigned)by, (unsigned)(x0 + c), 0);
+		}
+	});
 
 	return sum;
 }
@@ -765,13 +865,19 @@ MRLANG_DEVICE double strided_tile(const Geom& m, L l, const Op& op, bool fwd, un
 		}
 	}
 
-	ahead(filled, T, tid, nthreads, [&](unsigned j, unsigned c) {
+	/* Past the end of a row the last place is read once more, for values that nobody stores. */
+	const unsigned most = (unsigned)(m.nx - x0) - 1;
 
-		const unsigned from = m.gather ? order(l, j) : j;
+	settled<true>(op, [&](const auto& op) {
 
-		return (x0 + c < m.nx) ? signed_at(load_at(op, in + (size_t)from * m.S_in + c, from, (unsigned)by, (unsigned)(x0 + c), 0), from, m.centred) : czero();
+		ahead<ahead_of<decltype(op)>>(filled, T, tid, nthreads, [&](unsigned j, unsigned col) {
 
-	}, [&](unsigned j, unsigned c, cplx v) { tile[(size_t)j * Q + c] = v; });
+			const unsigned from = m.gather ? order(l, j) : j, c = (col < most) ? col : most;
+
+			return signed_at(load_at(op, in + (size_t)from * m.S_in + c, from, (unsigned)by, (unsigned)(x0 + c), 0), from, m.centred);
+
+		}, [&](unsigned j, unsigned c, cplx v) { tile[(size_t)j * Q + c] = v; });
+	});
 
 	return strided_filled(m, l, op, fwd, T, tile, turns, bx, by, tid, nthreads);
 }
@@ -846,6 +952,30 @@ struct RowAt {
 
 	MRLANG_DEVICE RowAt(size_t r, size_t plane)
 		: row(r), z((unsigned)r / (unsigned)plane), y((unsigned)r - z * (unsigned)plane) {}
+
+	MRLANG_DEVICE RowAt(size_t r, unsigned _z, unsigned _y) : row(r), z(_z), y(_y) {}
+};
+
+/* The rows of a block, which divides once: the place of row c is found from that of the first
+ * one without another division, which is some 20 instructions for every value of a loop. */
+struct RowsAt {
+
+	RowAt from;
+	unsigned plane, parts;	/* 2^32 parts of one by `plane`, rounded down */
+
+	MRLANG_DEVICE RowsAt(size_t first, size_t _plane)
+		: from(first, _plane), plane((unsigned)_plane), parts(0xffffffffu / (unsigned)_plane) {}
+
+	MRLANG_DEVICE RowAt operator()(unsigned c) const
+	{
+		const unsigned y = from.y + c;
+		/* The first is right while y times `plane` stays below 2^32, and never too large.  For
+		 * longer planes than that no block goes over more than one end of them. */
+		const unsigned many = (unsigned)(((unsigned long long)parts * (y + 1u)) >> 32), one = (y >= plane) ? 1 : 0;
+		const unsigned past = (many < one) ? one : many;
+
+		return RowAt(from.row + c, from.z + past, y - past * plane);
+	}
 };
 
 /* A transform alone along the innermost axis: T rows of P to a block,
@@ -869,16 +999,17 @@ MRLANG_DEVICE void row_block(size_t rows, size_t plane, L l, const cplx* table, 
 	 * memory for places far from one another, for what is stored and for every weight.
 	 * A40, wave encoding, 64 x 256 x 256 (768 along the readout), 8 coils, ms: 19.9 with
 	 * `visited`, 17.4 with 4 neighbours to a warp, 16.8 with 32. */
-	for (unsigned c = 0; c < T; c++) {
+	settled<true>(op, [&](const auto& op) {
 
-		const RowAt at(bx * T + c, plane);
-		const bool there = bx * T + c < rows;
+		ahead<ahead_of<decltype(op)>>(T, P, tid, nthreads, [&](unsigned c, unsigned j) {
 
-		for (unsigned j = tid; j < P; j += nthreads) {
+			const size_t row = bx * T + c;
+			const RowAt at((row < rows) ? row : rows - 1, plane);	/* past the last: nobody stores it */
 
-						tile[(size_t)(fwd ? j : spot(l, j)) * Q + c] = there ? signed_at(load_at(op, at.row * P + j, at.z, at.y, j, 0), j, centred) : czero();
-		}
-	}
+			return signed_at(load_at(op, at.row * P + j, at.z, at.y, j, 0), j, centred);
+
+		}, [&](unsigned c, unsigned j, cplx v) { tile[(size_t)(fwd ? j : spot(l, j)) * Q + c] = v; });
+	});
 
 	MRLANG_SYNC();
 
@@ -887,15 +1018,16 @@ MRLANG_DEVICE void row_block(size_t rows, size_t plane, L l, const cplx* table, 
 	else
 		inverse(tile, Q, T, l, turns, P, tid, nthreads);
 
-	for (unsigned c = 0; (c < T) && (bx * T + c < rows); c++) {
+	settled<false>(op, [&](const auto& op) {
 
-		const RowAt at(bx * T + c, plane);
+		for (unsigned c = 0; (c < T) && (bx * T + c < rows); c++) {
 
-		for (unsigned j = tid; j < P; j += nthreads) {
+			const RowAt at(bx * T + c, plane);
 
-			(void)store_at(op, at.row * P + j, signed_at(tile[(size_t)(fwd ? spot(l, j) : j) * Q + c], j, centred), at.z, at.y, j, 0);
+			for (unsigned j = tid; j < P; j += nthreads)
+				(void)store_at(op, at.row * P + j, signed_at(tile[(size_t)(fwd ? spot(l, j) : j) * Q + c], j, centred), at.z, at.y, j, 0);
 		}
-	}
+	});
 }
 
 /* The pass along the innermost axis: T rows of `nx` to a block -- `rows`
@@ -1113,6 +1245,12 @@ template <class T>
 MRLANG_DEVICE void stepped(const T*& to, const T* a, const T* b, size_t k)
 {
 	to += (ptrdiff_t)k * (b - a);
+}
+
+/* The same for weights of whatever kind. */
+MRLANG_DEVICE void stepped(const void*& to, const void* a, const void* b, size_t k)
+{
+	to = (const char*)to + (ptrdiff_t)k * ((const char*)b - (const char*)a);
 }
 
 /* Flat images of many slices, frames, coils and coefficients go through a pass
@@ -1340,7 +1478,7 @@ mrlang_limits limits(void);
 inline unsigned filling(int registers, size_t shared)
 {
 	const mrlang_limits l = limits();
-	int warps = MRLANG_FILE_REGISTERS / (MRLANG_WARP * ((registers + 7) / 8 * 8));
+	int warps = mrlang_warps_fit(registers);
 	int blocks = l.shared / (int)shared;
 
 	warps = (warps < l.warps) ? warps : l.warps;
@@ -1421,7 +1559,7 @@ bool launch_row(size_t rows, size_t plane, L l, Op op, cudaStream_t stream, bool
 		return false;
 
 	l.bare = tune().bare;
-	row_kernel<Op, L><<<(unsigned)((rows + T - 1) / T), b.threads, shared_of(l.P, T), stream>>>(rows, plane, l, table, op, fwd ? 1 : 0, centred, T);
+	row_kernel<Op, L><<<(unsigned)((rows + T - 1) / T), b.threads, shared_of(l.P, T, b.threads), stream>>>(rows, plane, l, table, op, fwd ? 1 : 0, centred, T);
 	return true;
 }
 #endif
@@ -1450,7 +1588,7 @@ bool pass_whole(size_t n, Length l, unsigned centred, Op op, cudaStream_t stream
 	l.bare = tune().bare;
 	return by_length(l, [&] (auto l) {
 
-		whole_kernel<Op, decltype(l)><<<1, threads_for(l.P), shared_of(l.P, 1), stream>>>(n, l, centred, table, op);
+		whole_kernel<Op, decltype(l)><<<1, threads_for(l.P), shared_of(l.P, 1, threads_for(l.P)), stream>>>(n, l, centred, table, op);
 		return true;
 	});
 #endif
@@ -1938,7 +2076,7 @@ bool launch_strided(const Geom& m, L l, Op op, cudaStream_t stream, size_t rows,
 	l.bare = tune().bare;
 
 	dim3 grid((unsigned)((m.nx + T - 1) / T), (unsigned)rows);
-	strided_kernel<Op, L><<<grid, b.threads, shared_of(l.P, T), stream>>>(m, l, table, op, fwd ? 1 : 0, T);
+	strided_kernel<Op, L><<<grid, b.threads, shared_of(l.P, T, b.threads), stream>>>(m, l, table, op, fwd ? 1 : 0, T);
 	return true;
 }
 
@@ -1960,7 +2098,7 @@ bool launch_inner(cplx* B, size_t rows, size_t nx, L l, const Outer& outer, Op o
 		return false;
 
 	l.bare = tune().bare;
-	inner_kernel<Op, L><<<(unsigned)((rows + T - 1) / T), b.threads, shared_of(l.P, T), stream>>>(B, rows, nx, l, outer, table, op, T);
+	inner_kernel<Op, L><<<(unsigned)((rows + T - 1) / T), b.threads, shared_of(l.P, T, b.threads), stream>>>(B, rows, nx, l, outer, table, op, T);
 	return true;
 }
 
@@ -1978,7 +2116,7 @@ bool launch_turned(const Geom& m, L l, typename Two::In in, typename Two::Out ou
 	l.bare = tune().bare;
 
 	dim3 grid((unsigned)((m.nx + T - 1) / T), (unsigned)rows);
-	turned_kernel<typename Two::In, typename Two::Out, L><<<grid, b.threads, shared_of(l.P, T), stream>>>(m, l, table, in, out, T);
+	turned_kernel<typename Two::In, typename Two::Out, L><<<grid, b.threads, shared_of(l.P, T, b.threads), stream>>>(m, l, table, in, out, T);
 	return true;
 }
 
@@ -2003,7 +2141,7 @@ bool launch_mixed(cplx* B, size_t rows, size_t nx, unsigned count, size_t apart,
 	const Launch b(MRLANG_WHO, { l.P, rows, nx, count }, PASS_MIXED, l.P, count, rows * count, room, stream);
 
 	l.bare = tune().bare;
-	mixed_kernel<Op, L><<<(unsigned)rows, b.threads, shared_of(l.P, count), stream>>>(B, nx, count, apart, l, outer, table, op);
+	mixed_kernel<Op, L><<<(unsigned)rows, b.threads, shared_of(l.P, count, b.threads), stream>>>(B, nx, count, apart, l, outer, table, op);
 	return true;
 }
 
@@ -2031,7 +2169,7 @@ bool launch_strided_many(const Geom& m, L l, Ops ops, cudaStream_t stream, Image
 	l.bare = tune().bare;
 
 	dim3 grid(all.count * all.coils, (unsigned)((m.nx + T - 1) / T), all.items);
-	strided_many_kernel<Ops, L><<<grid, b.threads, shared_of(l.P, T), stream>>>(m, l, table, ops, all, T);
+	strided_many_kernel<Ops, L><<<grid, b.threads, shared_of(l.P, T, b.threads), stream>>>(m, l, table, ops, all, T);
 	return true;
 }
 
@@ -2056,7 +2194,7 @@ bool launch_strided_added(const Geom& m, L l, Ops ops, cudaStream_t stream, Imag
 	l.bare = tune().bare;
 
 	dim3 grid(all.count, (unsigned)((m.nx + T - 1) / T), all.items);
-	strided_added_kernel<Ops, L><<<grid, b.threads, shared_of(l.P, T), stream>>>(m, l, table, ops, all, T);
+	strided_added_kernel<Ops, L><<<grid, b.threads, shared_of(l.P, T, b.threads), stream>>>(m, l, table, ops, all, T);
 	return true;
 }
 
@@ -2080,7 +2218,7 @@ bool launch_inner_many(size_t rows, size_t nx, L l, const Outer& outer, Ops ops,
 	l.bare = tune().bare;
 
 	dim3 grid((unsigned)many, (unsigned)((rows + T - 1) / T));
-	inner_many_kernel<Ops, L><<<grid, b.threads, shared_of(l.P, T), stream>>>(rows, nx, l, outer, table, ops, T);
+	inner_many_kernel<Ops, L><<<grid, b.threads, shared_of(l.P, T, b.threads), stream>>>(rows, nx, l, outer, table, ops, T);
 	return true;
 }
 
@@ -2100,7 +2238,7 @@ bool launch_mixed_many(size_t rows, size_t nx, unsigned count, size_t apart, L l
 
 	dim3 grid((unsigned)many, (unsigned)rows);
 	const Launch b(MRLANG_WHO, { l.P, rows, many, nx, count }, PASS_MIXED, l.P, count, rows * many * count, room, stream);
-	mixed_many_kernel<Ops, L><<<grid, b.threads, shared_of(l.P, count), stream>>>(nx, count, apart, l, outer, table, ops);
+	mixed_many_kernel<Ops, L><<<grid, b.threads, shared_of(l.P, count, b.threads), stream>>>(nx, count, apart, l, outer, table, ops);
 	return true;
 }
 
@@ -2155,6 +2293,17 @@ extern "C" MRLANG_SHARED void mrlang_parallel_items(void (*body)(void*, int64_t,
 extern "C" MRLANG_SHARED void* mrlang_take(uint64_t bytes);
 extern "C" MRLANG_SHARED void mrlang_give(void* data);
 
+/* Working memory of a thread, of the kind that is kept from call to call: what is taken anew
+ * costs a fault for each of its pages. */
+struct Lent {
+
+	cplx* const p;
+
+	explicit Lent(size_t n, bool zero = false) : p((cplx*)mrlang_take(sizeof(cplx) * n)) { if (nullptr == p) throw std::bad_alloc(); if (zero) memset((void*)p, 0, sizeof(cplx) * n); }
+	~Lent() { mrlang_give(p); }
+	Lent(const Lent&) = delete;
+};
+
 /* What a panel may take of the cache. */
 #ifndef MRLANG_LINES_PANEL
 #define MRLANG_LINES_PANEL (256 * 1024)
@@ -2179,16 +2328,31 @@ inline void transformed(cplx* lines, size_t count, unsigned P, bool fwd)
 	mrlang_cpu_fft_strided_f32(lines, 2, shape, strides, 2, fwd ? 1 : 0, 1.0, 1);
 }
 
+/* The arrays of the run that a thread is in, in place of those that the passes keep: so several
+ * threads run the same passes, each on arrays of its own (`mrlang_lines_any_places`). */
+inline const std::vector<const char*>*& arrays_here(void)
+{
+	static thread_local const std::vector<const char*>* here = nullptr;
+	return here;
+}
+
 /* f(begin, end) for parts of the items, which threads take as they get
  * through them; `once`: one part for each thread. */
 template <class F>
 void over_threads(size_t count, F f, bool once = false)
 {
+	struct Run { F& f; const std::vector<const char*>* here; } run = { f, arrays_here() };
+
 	(once ? mrlang_parallel_for : mrlang_parallel_items)([](void* context, int64_t begin, int64_t end) {
 
-		(*static_cast<F*>(context))((size_t)begin, (size_t)end);
+		const Run& run = *static_cast<const Run*>(context);
+		const std::vector<const char*>* const before = arrays_here();
 
-	}, &f, (int64_t)count);
+		arrays_here() = run.here;
+		run.f((size_t)begin, (size_t)end);
+		arrays_here() = before;
+
+	}, &run, (int64_t)count);
 }
 
 extern "C" MRLANG_SHARED int mrlang_max_threads(void);
@@ -2241,28 +2405,27 @@ inline bool side_by_side(size_t count, size_t held, size_t many, bool flat)
 template <class F>
 bool planes_apart(size_t count, size_t held, cplx* dst, size_t out, bool sum, F f)
 {
-	std::map<size_t, std::vector<cplx>> parts;
+	std::map<size_t, std::unique_ptr<Lent>> parts;
 	std::mutex guard;
 	std::atomic<bool> ok{ true };
 
 	over_threads(count, [&](size_t begin, size_t end) {
 
-		std::vector<cplx> first(held);
+		const Lent first(held);
 		cplx* to = dst;
 
 		if (sum && (0 != begin)) {
 
-			std::vector<cplx>* mine;
-			{
-				std::lock_guard<std::mutex> lock(guard);
-				mine = &parts[begin];
-			}
-			mine->assign(out, czero());
-			to = mine->data();
+			std::unique_ptr<Lent> mine(new Lent(out, true));
+
+			to = mine->p;
+
+			std::lock_guard<std::mutex> lock(guard);
+			parts[begin] = std::move(mine);
 		}
 
 		for (size_t i = begin; ok && (i < end); i++)
-			if (!f(i, to, first.data()))
+			if (!f(i, to, first.p))
 				ok = false;
 	}, sum);
 
@@ -2271,7 +2434,7 @@ bool planes_apart(size_t count, size_t held, cplx* dst, size_t out, bool sum, F 
 
 			for (const auto& part : parts)
 				for (size_t g = begin; g < end; g++)
-					dst[g] = cadd(dst[g], part.second[g]);
+					dst[g] = cadd(dst[g], part.second->p[g]);
 		});
 
 	return ok;
@@ -2326,7 +2489,9 @@ struct MyTurn
 	void done() { turns->passed[group++].store(coil + 1, std::memory_order_release); }
 };
 
-static thread_local MyTurn my_turn;
+/* One for all units of a library: they share the passes that touch it, of which the linker
+ * keeps one unit's copy. */
+inline thread_local MyTurn my_turn;
 
 #ifndef MRLANG_LINES_GROUP
 #define MRLANG_LINES_GROUP 32 /* rows added at a time */
@@ -2811,8 +2976,83 @@ bool pass_turned(const Geom& m, Length l, In in, Out out, cudaStream_t stream, s
 template <class Op>
 bool pass_whole(size_t, Length, unsigned, Op, cudaStream_t) { return false; }
 
+/* The signs of a centred transform over a row. */
+inline void row_signed(cplx* row, unsigned P, unsigned centred)
+{
+	for (unsigned j = 1; (0 != centred) && (j < P); j += 2)
+		row[j] = signed_at(row[j], 1, 1);
+}
+
+/* A row of `pass_row`, at once where the operation can. */
 template <class Op>
-bool pass_row(size_t, size_t, Length, Op, cudaStream_t, bool, unsigned) { return false; }
+auto row_loaded(const Op& op, size_t row, size_t, unsigned P, unsigned centred, cplx* v, int) -> decltype(op.load_many(row, P, v))
+{
+	op.load_many(row * P, P, v);
+	row_signed(v, P, centred);
+}
+
+template <class Op>
+void row_loaded(const Op& op, size_t row, size_t plane, unsigned P, unsigned centred, cplx* v, long)
+{
+	const RowAt at(row, plane);
+
+	for (unsigned j = 0; j < P; j++)
+		v[j] = signed_at(load_at(op, at.row * P + j, at.z, at.y, j, 0), j, centred);
+}
+
+template <class Op>
+auto row_stored(const Op& op, size_t row, size_t, unsigned P, unsigned centred, cplx* v, int) -> decltype(op.store_many(row, P, v))
+{
+	row_signed(v, P, centred);
+	op.store_many(row * P, P, v);
+}
+
+template <class Op>
+void row_stored(const Op& op, size_t row, size_t plane, unsigned P, unsigned centred, cplx* v, long)
+{
+	const RowAt at(row, plane);
+
+	for (unsigned j = 0; j < P; j++)
+		(void)store_at(op, at.row * P + j, signed_at(v[j], j, centred), at.z, at.y, j, 0);
+}
+
+/* A standalone transform along the innermost axis. The library produces
+ * natural frequency order in both directions. As in row_block, the functor
+ * handles padding/crop and weights, with the centering signs at each end.
+ * Hold only a cache-sized panel per worker, never a full bank of rows. */
+template <class Op>
+bool pass_row(size_t rows, size_t plane, Length l, Op op, cudaStream_t, bool fwd, unsigned centred)
+{
+	const unsigned P = l.P;
+	if (!P || !plane || rows > (size_t)unsigned(-1) || plane > (size_t)unsigned(-1) || rows > size_t(-1) / P)
+		return false;
+	if (!rows)
+		return true;
+
+	const size_t T = shared_panel(P, rows, 1);
+	const size_t panels = (rows - 1) / T + 1;
+
+	over_threads(panels, [&](size_t begin, size_t end) {
+
+		std::vector<cplx> buf(T * P);
+
+		for (size_t u = begin; u < end; u++) {
+
+			const size_t r0 = u * T;
+			const size_t high = (rows - r0 < T) ? rows - r0 : T;
+
+			for (size_t c = 0; c < high; c++)
+				row_loaded(op, r0 + c, plane, P, centred, buf.data() + c * P, 0);
+
+			transformed(buf.data(), high, P, fwd);
+
+			for (size_t c = 0; c < high; c++)
+				row_stored(op, r0 + c, plane, P, centred, buf.data() + c * P, 0);
+		}
+	});
+
+	return true;
+}
 
 
 #else /* the card's blocks, one after the other, as one thread: for tests */

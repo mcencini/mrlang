@@ -14,7 +14,7 @@ import functools
 import itertools
 import math
 import struct
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 import torch
 
@@ -33,6 +33,7 @@ from ._linop import (
     _gram,
     _once,
     as_given,
+    refilled,
 )
 from ._runtime import rewrite_library
 
@@ -40,6 +41,7 @@ from ._runtime import rewrite_library
 ANSWER, ROOM = 3, 16
 OPAQUE, MULTIPLY, TRANSFORM, MIX, SCALE, NUFFT, UNITS, REAL = 0, 1, 2, 4, 5, 6, 7, 8
 PAIRS, PACKED, ISOMETRY, COISOMETRY, HERMITIAN = 1, 2, 4, 8, 16
+FEW = 4  # of a matrix of several rows: columns, for as many
 SERVES, FIXED, ROOMY, TAKEN, COMPLEX = 2, 4, 8, 16, 32  # of a multiplication
 BASIS, CENTERED, MAPS, MATRIX, FILLED, SCALED = 32, 64, 128, 256, 512, 1024
 UNPLANNED, TERM, NORMAL, BESIDE = 2048, 9, 1, 2
@@ -48,11 +50,13 @@ EACH, ALONG, NOTHING, TERMS = 9, 10, 11, 12
 ZERO, OPEN, CLOSE, APART, TOTAL = 11, 12, 13, 4096, 16
 KERNELS, WRAP, SLICES, MERGED = 14, 8192, 16384, 13
 REGULAR, SHIFTED, TOGETHER, OTHER_VARIES, LINES_VARY = 15, 1, 2, 4, 8
+NEGATIVE = 16
 BANDS, MOVED, EVEN = 16, 1, 2
+READOUT = 17
 PLANES, ITEMS, ALONG_AXES, SUMMABLE = 32, 64, 131072, 262144
 IMAGES = 524288  # of a sum over units: it takes those along the first axis apart
 FOLDED, HELD, OWN_NORMAL, FLAT, SEPARATE = 14, 15, 16, 17, 18
-JOINED, TIMES, CARRIED, WEIGHED = 19, 21, 22, 23
+JOINED, TIMES, CARRIED, WEIGHED, CONVOLVED = 19, 21, 22, 23, 24
 #: Of an operator: A^H A, or A A^H, has a form of its own.
 NORMED, CONORMED = 32768, 65536
 #: Which fold of a lattice, as FOLDED says it.
@@ -139,6 +143,10 @@ class _Held(_Names):
         if not isinstance(g, Multiply) or f._unitary() is not None:
             return super().__call__(f)
         w = as_given(g)
+        # Transform wrappers may have no storage and two views of a primal
+        # can carry different tangents. Use operator identity in that case.
+        if torch._C._functorch.is_functorch_wrapped_tensor(w):
+            return super().__call__(f)
         like = w.shape, w.dtype, w.device, g.ishape, g.oshape, g.pairs
         # Of two copies one may be learned, or written into later.
         apart = live(g) or getattr(g, "_rewritten", False)
@@ -235,7 +243,7 @@ def _varies(f: LinearOperator) -> int | None:
     g, _ = _plain(f)
     if not isinstance(g, Multiply) or g.ishape != g.oshape or g.pairs or live(g):
         return None
-    if getattr(g, "_rewritten", False) or getattr(g, "_refilled", False):
+    if refilled(g):
         return None
     if as_given(g).dtype in (torch.float64, torch.complex128):
         return None
@@ -318,10 +326,13 @@ def _factor(
     elif isinstance(g, Multiply):
         kind, flags = MULTIPLY, PAIRS * g.pairs | SERVES * g._each
         # Maps may still have to be made (CoilKernels): not asked for.
-        rank = as_given(g).dim() if into == onto else onto
+        rank = as_given(g).dim() - g.pairs if into == onto else onto
     elif isinstance(g, Mix):
         kind, flags, axis = MIX, PACKED * g.packed, g.axis
         w = as_given(g)
+        if not g.packed:
+            rows = g.oshape[g.axis]
+            flags |= FEW * (rows > 1 and g.ishape[g.axis] < 4 * rows)
         rank = w.dim() if isinstance(w, torch.Tensor) else 64
     elif isinstance(g, RealPart):
         kind, flags = REAL, SCALED * (g.scale is not None)
@@ -331,7 +342,7 @@ def _factor(
         around = getattr(g, "around", None)
         if state.get("matrix") and not (around and isinstance(around[1], Mix)):
             flags |= MATRIX | FILLED * (around is not None)
-        flags |= IMAGES * (around is None and getattr(g, "_apart", False))
+        flags |= IMAGES * (around is None and getattr(g, "_images_apart", False))
     elif hasattr(g, "_merged"):
         kind, adjoint, rank = KERNELS, g.adjoint, g.sampled.dim()
         into, onto = (len(shape) for shape in (g.ishape, g.oshape)[:: 1 - 2 * adjoint])
@@ -414,7 +425,7 @@ def rewritten(
             some = [(_plain(factors[k])[0], turned) for _, k, turned in these]
             out, merged = [*out, _times(some)], True
         elif what == CARRIED:
-            out, merged = [*out, factors[a + 1]._taken(factors[a])], True
+            out, merged = out + factors[a + 1]._taken(factors[a])._factors(), True
         elif what == NOTHING:
             out.append(Zero(factors[0].oshape, factors[-1].ishape))
         else:
@@ -612,7 +623,7 @@ def _joined(
     return _linop._simplest([*factors[:at], middle, *factors[at + count :]])
 
 
-def folded(factors: Sequence) -> list | None:
+def folded(factors: Sequence, alike: Callable | None = None) -> list | None:
     """The product with short transforms: ``factors`` are operators, or what is
     known of a regular pattern (``_lattice._Regular``) or, with whether it is the
     adjoint, of slices excited together (``_lattice._Bands``).  An entry is a factor
@@ -620,12 +631,23 @@ def folded(factors: Sequence) -> list | None:
     folds, ``(pattern, "held", one)`` for its weights, or ``(axes,
     centred, adjoint)`` for a transform.  None where no pattern
     stands beside its transform.
+
+    ``alike(f)``: the axes pointwise weights do not vary along, or None where that is
+    not known.  Given, a step along the readout between a transform and its adjoint is
+    a convolution, ``(step, "convolved", axes, weights)``, with the weights that go into
+    its function.
     """
     names, words, bands = _Names(), [], {}
     for i, f in enumerate(factors):
         if isinstance(f, LinearOperator):
-            known = type(_plain(f)[0]) is FFT
-            words += _factor(f, names(f), known=known)
+            g, _ = _plain(f)
+            along = alike(g) if alike and isinstance(g, Multiply) else None
+            some = _factor(f, names(f), known=type(g) is FFT or along is not None)
+            if along is not None:
+                some[7] = sum(1 << a for a in along)
+            elif alike and hasattr(g, "_on_shape") and g.ishape == g.oshape:
+                some[0], some[7] = READOUT, len(g.ishape) - 1
+            words += some
             continue
         if isinstance(f, tuple):
             f, adjoint = f
@@ -638,13 +660,14 @@ def folded(factors: Sequence) -> list | None:
         (along, across), flags = f.found.varies, SHIFTED * (f.found.step != 0)
         flags |= TOGETHER * f.found.together
         flags |= OTHER_VARIES * along | LINES_VARY * across
+        flags |= NEGATIVE * bool((f.found.weights < 0).any())
         rank, at = len(f.shape), -1 if other is None else other
         words += [REGULAR, 0, len(factors) + i, flags, rank, rank, 2, lines, at, 0]
     room = _answer((len(factors), 0, *words))
     out: list = []
     changed = False
-    for i in range(1, len(room), ANSWER):
-        what, a, b = room[i : i + ANSWER]
+    rows = zip(*[iter(room[1:])] * ANSWER, strict=True)
+    for what, a, b in rows:
         if what in (FOLDED, HELD):
             changed = True
             of = factors[a][0] if isinstance(factors[a], tuple) else factors[a]
@@ -652,6 +675,11 @@ def folded(factors: Sequence) -> list | None:
             out.append((of, FOLDS[b >> 2], bool(b & 2), bool(b & 1)))
         elif what == HELD:
             out.append((of, "held", bool(b)))
+        elif what == CONVOLVED:
+            changed, bits = True, next(rows)[2]
+            axes = tuple(k for k in range(64) if bits >> k + 1 & 1)
+            weights = [factors[next(rows)[1]] for _ in range(b)]
+            out.append((factors[a], "convolved", axes, weights))
         elif what == FOURIER:
             axes = tuple(k for k in range(64) if b >> k + 1 & 1)
             out.append((axes, bool(a), bool(b & 1)))

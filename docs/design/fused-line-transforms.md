@@ -288,6 +288,25 @@ and go once the measurement is in. `MRLANG_LINES_LIBRARY` points the
 runtime at such a build. `bare` separates the schedule's loads and stores
 from either transform.
 
+## Odd lengths inside the library transform
+
+For a centred transform followed by its adjoint, centring is a cyclic shift
+of the middle frequency function, also at odd lengths (`rolled` in
+`runtime/cuda/lines/callbacks.cuh`). The planner can therefore select the
+callback kernel without materializing the two phase arrays. The existing
+cost comparison with the plain kernel still applies; the generated callback
+limit of 16 coefficients is unchanged. The host tests exercise the same
+load, middle and store at odd lengths.
+
+Two things kept the planner from the faster way at 255^3 (8 coils, A40) in a budget of
+512 MiB: CG took 359 ms with the plain kernels and 479 with callbacks, and the process
+held the same, 961 and 964 MiB. The plain kernel for eight coils at once does not fit, and
+the planner never asked about one coil at a time, which is how it runs it
+(`_choices.calls`). And 255 is odd with a prime above 13: a callback at an end of such a
+transform costs cuFFT about two more trips through memory (`callbacks` in
+`runtime/common/counts.h`). Even lengths with such a prime gain by callbacks (40 x 262 x 262
+7.9 to 5.7 ms), and so do odd ones without. Why cuFFT does so is not known.
+
 ## A transform on its own
 
 First of the rules of `docs/design/compiler-roadmap.md`: `post* fft pre*`
@@ -420,6 +439,12 @@ The compiler writes the whole gridded product of a volume (`mri.grid`, `emitGrid
 filling and the transform. Only the spreading and the reading off of the samples are called.
 The transforms by hand that did this before are gone.
 
+The volume-only map synthesis in these passes requires three spatial axes.
+A 2-D encoding with coil kernels is left to the existing native transform
+and coil-slab path, before any maps are copied or synthesized for this
+volume kernel. Two-dimensional map synthesis within a gridded pass requires
+a separate compiled implementation; the same encoding remains valid.
+
 Maps that are kept as small k-space kernels (24³ samples a coil, as NLINV gives them) are
 made in the pass that reads or writes the image (`lines/half_made.cuh`). Two axes are taken
 beforehand into 7 to 12 MiB, the third one is a sum over 24 samples at every voxel. Voxels
@@ -460,6 +485,16 @@ value after the other. They are now read within the last butterflies there and t
 back (`there_and_back`, `lines/between.h`), 16 or 8 a thread at once, and that also saves two
 trips through shared memory. Loads of image, maps and grid go through `ahead`, 4 at once; 8
 gained nothing more.
+
+The last stores of a kernel wait in the same way where they also read: the answer so far, a
+solver's vectors. A compiler keeps the order of a store and of a load through another pointer, so
+"read, add, write" for one value after another is one wait for each, even in a loop that is
+unrolled; `nvcc -ptx` shows it without a card. The kernel for time frames (`series.cuh`) reads for
+all of a thread's values before the first of them is written: a solve with its step inside takes
+1.14 ms an iteration for 1.25 (A40, 96 MiB). The same in the other kernels was no gain and is
+not there: for planes in the cache (`plane.cuh`, maps and answer 4 at once) CG at 256³ took
+14.08 ms for 13.52; strips (T2 shuffling) and regular
+patterns stayed within 1 %.
 
 One pass, 192³ and 256³, a coil, ms:
 

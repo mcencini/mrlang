@@ -84,6 +84,10 @@ def blocks(A, learned, device):
         "admm, circulant": lambda: mr.ADMMBlock(
             several[:2], precond=mr.Circulant(A), **solve
         ),
+        # Before it has converged, a step that is lost shows.
+        "admm, a few steps": lambda: mr.ADMMBlock(
+            several[:2], precond=mr.Circulant(A), cg_iters=4, cg_tol=0.0
+        ),
         "pridu": lambda: mr.PRIDUBlock(P.TotalVariation(tv, w(0.1))),
         "pridu, several": lambda: mr.PRIDUBlock(several),
         "pridu, tgv": lambda: mr.PRIDUBlock(
@@ -149,6 +153,19 @@ def test_a_step_in_cpp_is_the_step_in_pytorch(name, learned, device):
                 assert rel(a, c) < (2e-5 if c.dim() else 1e-4)
             elif a is not None:
                 assert not a.any()
+
+
+@pytest.mark.parametrize("held", [0.0, 1.0])
+def test_a_preconditioner_is_planned_before_it_has_numbers(held, monkeypatch):
+    """New memory often holds the same number everywhere, a large array always: that is
+    no reason to leave out the transforms around weights still to come."""
+    monkeypatch.setattr(
+        torch, "empty_like", lambda t, **k: torch.full_like(t, held, **k)
+    )
+    A, b = problem("cpu", (16, 12))
+    block = blocks(A, False, "cpu")["admm, a few steps"]()
+    want = unrolled(block, A, b, native=False)[0]
+    assert rel(unrolled(block, A, b)[0], want) < 2e-5
 
 
 @pytest.mark.parametrize("name", ["ist", "fista", "ist, positive"])
@@ -257,10 +274,12 @@ def test_no_image_of_the_last_iteration_stays_beside_a_network(training, monkeyp
     monkeypatch.setattr(_native, "LENT", 0)
     normal, b, alive = mr.Diagonal(torch.rand(9, 8, 7)), cplx(9, 8, 7), []
     run = _smooth._descend
+    # Those another library kept from ``torch.func``'s transforms have no memory.
+    traced = torch._C._functorch.is_functorch_wrapped_tensor
 
     def counted(*given):
         size = b.numel() * 8
-        there = [t for t in gc.get_objects() if isinstance(t, torch.Tensor) and not t.is_meta and t.untyped_storage().nbytes() == size]  # fmt: skip # noqa: E501
+        there = [t for t in gc.get_objects() if isinstance(t, torch.Tensor) and not t.is_meta and not traced(t) and t.untyped_storage().nbytes() == size]  # fmt: skip # noqa: E501
         alive.append(len({t.data_ptr() for t in there}))
         copies = {t.data_ptr() for t in there if t.shape == b.shape and torch.equal(t, given[1])}  # fmt: skip # noqa: E501
         assert len(copies) == 1  # the step reads the only one
@@ -1078,6 +1097,26 @@ def test_what_a_step_of_total_generalized_variation_holds():
     assert max(own) <= 40
 
 
+@pytest.mark.parametrize("name, images", [("admm", 7), ("pridu", 7)])
+def test_the_transpose_of_total_variation_stores_no_differences(
+    name, images, monkeypatch
+):
+    """Who reads those of an image forms them, in the pass over what it adds to them."""
+    A, b = problem("cpu", (16, 12, 10))
+    prior = mr.priors.TotalVariation((-3, -2, -1), 0.03)
+    block = mr.ADMMBlock(prior, cg_iters=5) if name == "admm" else mr.PRIDUBlock(prior)
+    held, make = [], mr._tape.Compiled.__init__
+
+    def made(self, *args):
+        make(self, *args)
+        held.append(self.vectors)
+
+    out = mr.Unrolled(block, 4)(A.N, b.clone().requires_grad_())
+    monkeypatch.setattr(mr._tape.Compiled, "__init__", made)
+    out.abs().square().sum().backward()
+    assert held and max(held) <= images
+
+
 def test_blocks_with_another_prior_each():
     """The state of one goes into the next, whatever that holds of its own."""
     A, b = problem("cpu", (16, 12))
@@ -1317,7 +1356,13 @@ def large(shape=(48, 40, 36)):
 
 
 @pytest.mark.parametrize("places", ["0", "8"])
-@pytest.mark.parametrize("name", ["ist", "fista", "admm", "admm, two", "a rho each"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        *("ist", "fista", "admm", "admm, two", "a rho each"),
+        *("pridu", "pridu, two", "pridu, tgv"),
+    ],
+)
 def test_an_unrolled_network_runs_as_the_solvers_do(name, places, monkeypatch):
     """A few places of the readout after others, or in the order of the axes that
     suits the products."""
@@ -1336,6 +1381,11 @@ def test_an_unrolled_network_runs_as_the_solvers_do(name, places, monkeypatch):
                 [P.TotalVariation((1, 2), w), P.L1(0.01)], **rho
             ),
             "a rho each": lambda: mr.ADMMBlock(prior, rho=[0.5, 0.6, 0.8], cg_iters=12),
+            "pridu": lambda: mr.PRIDUBlock(P.TotalVariation((1, 2), w)),
+            "pridu, two": lambda: mr.PRIDUBlock(
+                [prior, P.TotalVariation((1, 2), w), P.L1(0.01)], ratio=0.5
+            ),
+            "pridu, tgv": lambda: mr.PRIDUBlock(P.TotalGeneralizedVariation((1, 2), w)),
         }[name]()
         made.native = native
         return made
@@ -1343,12 +1393,15 @@ def test_an_unrolled_network_runs_as_the_solvers_do(name, places, monkeypatch):
     with torch.no_grad():
         # On a network of its own: it moves the prior's random shifts on.
         assert mr.Unrolled(block(True), 6)._whole(A.N, b, None) is not None
-        got = mr.Unrolled(block(True), 6)(A.N, b)
-        assert rel(got, mr.Unrolled(block(False), 6)(A.N, b)) < 3e-4
+        for x0 in (None, 0.5 * b):
+            got = mr.Unrolled(block(True), 6)(A.N, b, x0)
+            assert rel(got, mr.Unrolled(block(False), 6)(A.N, b, x0)) < 3e-4
 
 
 @pytest.mark.parametrize("memory", [0, "8G"])
-@pytest.mark.parametrize("kind", ["wavelet", "tv", "network", "mixed", "a rho each"])
+@pytest.mark.parametrize(
+    "kind", ["wavelet", "tv", "network", "mixed", "a rho each", "pridu"]
+)
 def test_an_unrolled_network_learns_a_few_places_at_a_time(kind, memory, monkeypatch):
     """The gradients are those of the whole image; the last part shares places with
     the one before.  With memory to spare the parts do not run twice."""
@@ -1371,6 +1424,9 @@ def test_an_unrolled_network_learns_a_few_places_at_a_time(kind, memory, monkeyp
             "mixed": lambda: mr.ADMMBlock([denoiser(), P.L1(weight)], **exact),
             "a rho each": lambda: mr.ADMMBlock(
                 denoiser(), **exact | {"rho": [0.5, 0.6, 0.8]}
+            ),
+            "pridu": lambda: mr.PRIDUBlock(
+                [denoiser(), P.TotalVariation(2, weight)], step=0.1, eigen=False
             ),
         }[kind]()
         return made.requires_grad_()
@@ -1447,7 +1503,7 @@ def test_when_a_card_takes_a_gradient_of_the_whole_image(monkeypatch):
 
 
 @pytest.mark.parametrize("anderson", [0, 4])
-@pytest.mark.parametrize("kind", ["wavelet", "tv", "network"])
+@pytest.mark.parametrize("kind", ["wavelet", "tv", "network", "pridu"])
 def test_a_fixed_point_is_found_a_few_places_at_a_time(kind, anderson, monkeypatch):
     """And its gradient: every part has a fixed point of its own."""
     monkeypatch.setenv("MRLANG_PLACES", "7")
@@ -1468,6 +1524,7 @@ def test_a_fixed_point_is_found_a_few_places_at_a_time(kind, anderson, monkeypat
             ),
             "tv": lambda: mr.ADMMBlock(P.TotalVariation((1, 2), weight), **exact),
             "network": lambda: mr.ADMMBlock(learned, **exact),
+            "pridu": lambda: mr.PRIDUBlock(P.TotalVariation((1, 2), weight)),
         }[kind]()
         return made.requires_grad_()
 
@@ -1484,7 +1541,7 @@ def test_a_fixed_point_is_found_a_few_places_at_a_time(kind, anderson, monkeypat
         x = model(A.N, given)
         value = (x * x.conj().roll(3, 1)).real.sum()
         # The point does not depend on how far a step goes.
-        idle = "block.step", "block.rho", "block.alpha"
+        idle = "block.step", "block.rho", "block.alpha", "block.sigma", "block.tau"
         named = model.named_parameters()
         wanted = [given, *(p for name, p in named if name not in idle)]
         grads = torch.autograd.grad(value, wanted)
@@ -1536,3 +1593,71 @@ def test_a_network_over_planes_leaves_the_places_apart(kind, places, monkeypatch
         monkeypatch.setattr(mr.Denoiser, "_looks", lambda _, rank: range(rank))
         denoiser._generator.manual_seed(4)
         assert rel(got, solve()) < 3e-4
+
+
+@pytest.mark.parametrize("solves", [True, False])
+def test_a_solver_in_parts_estimates_its_step_on_the_parts(monkeypatch, solves):
+    """A network does so on the whole image: its steps may not depend on the memory."""
+    from mrlang import _pridu
+
+    seen, largest = [], _pridu._largest
+    monkeypatch.setenv("MRLANG_PLACES", "6")
+    monkeypatch.setattr(
+        _pridu, "_largest", lambda N, G, b: seen.append(b.shape[0]) or largest(N, G, b)
+    )
+    maps = torch.randn(3, 24, 20, 16, dtype=torch.complex64)
+    A = mr.Sense(maps, mask=(torch.rand(1, 20, 16) < 0.6).float())
+    b = A.N(torch.randn(24, 20, 16, dtype=torch.complex64))
+    prior = P.TotalGeneralizedVariation((-2, -1), 0.05 * float(b.abs().mean()))
+    if solves:
+        got = mr.pridu(A.N, b, prior, iters=400)
+        assert seen == [6] * 4
+        monkeypatch.setenv("MRLANG_PLACES", "0")
+        assert rel(got, mr.pridu(A.N, b, prior, iters=400)) < 1e-3
+    else:
+        mr.Unrolled(mr.PRIDUBlock(prior), 4)(A.N, b)
+        assert seen == [24]
+
+
+TV = mr.priors.TotalVariation((-2, -1), 0.01)
+TAKES_A_NORMAL = {
+    "cg": lambda N, b: mr.cg(N, b, iters=2),
+    "fista": lambda N, b: mr.fista(N, b, mr.priors.L1(0.01), iters=2),
+    "admm": lambda N, b: mr.admm(N, b, TV, iters=2),
+    "pridu": lambda N, b: mr.pridu(N, b, TV, iters=2),
+    "network": lambda N, b: mr.Unrolled(mr.ADMMBlock(TV), iterations=2)(N, b),
+    "eigenvalue": lambda N, b: mr.max_eig(N, b),
+}
+
+
+@pytest.mark.parametrize("solve", TAKES_A_NORMAL.values(), ids=TAKES_A_NORMAL)
+def test_an_encoding_is_no_normal_operator(solve):
+    """Its samples would be written past the arrays of the image."""
+    maps = torch.randn(4, 8, 9, dtype=torch.complex64)
+    A = mr.Sense(maps, mask=torch.ones(8, 9))
+    y = A(torch.randn(8, 9, dtype=torch.complex64))
+    with pytest.raises(ValueError, match="A.N with A.H"):
+        solve(A, y)
+    with pytest.raises(ValueError, match=r"images of|not \(5, 9\)"):
+        solve(A.N, A.H(y)[:5])
+    solve(A.N, A.H(y))
+
+
+def test_the_last_transposed_step_makes_only_what_is_read(monkeypatch):
+    """After the loop over the transpose one step gives the gradient of what the solve
+    was given.  Nobody reads those of its duals, nine images for TGV.  In the loop
+    sums of the same arrays are made together, or they need three images more."""
+    A, b = problem("cpu", (16, 12, 10))
+    prior = mr.priors.TotalGeneralizedVariation((-3, -2, -1), 0.03)
+    at = b.clone().requires_grad_()
+    out = mr.pridu(A.N, at, prior, iters=20)
+    held, make = [], mr._tape.Compiled.__init__
+
+    def made(self, *args):
+        make(self, *args)
+        held.append(self.vectors)
+
+    monkeypatch.setattr(mr._tape.Compiled, "__init__", made)
+    out.abs().square().sum().backward()
+    turn, last = held
+    assert turn <= 6 and last <= 1

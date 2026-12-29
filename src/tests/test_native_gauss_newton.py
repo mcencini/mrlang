@@ -539,3 +539,44 @@ def test_the_kernels_of_a_card(tmp_path, monkeypatch):
     for solve, want in zip(solves, wanted, strict=True):
         assert rel(solve(), want) < 1e-4
     assert len(calls) == len(solves)
+
+
+@pytest.mark.parametrize("learned", ["maps", "field", "data"])
+@pytest.mark.parametrize("fit", ["gauss_newton", "irgnm"])
+def test_gradient_by_what_a_fit_is_made_of_with_a_misfit_left(fit, learned):
+    """The model is linear in its unknowns, so that no curvature is left out, and a
+    tenth of the data is nothing the model can explain."""
+
+    def random(*shape):
+        return torch.randn(shape, generator=rng, dtype=torch.complex64)
+
+    rng, n = torch.Generator().manual_seed(5), 8
+    times = torch.arange(1.0, 6.0)
+    given = {"maps": random(3, n, n), "field": random(n, n).real / 3}
+    given["data"] = 2 * given["maps"][:, None] + random(3, 5, n, n) / 4
+    # Of the same draws each time: some directions have next to no derivative, and
+    # differences in single precision do not find it.
+    along = {
+        k: torch.randn(v.shape, generator=rng, dtype=v.dtype) for k, v in given.items()
+    }
+    seen = random(n, n, 2)
+
+    def solved(step):
+        held = {k: v + step * along[k] * (k == learned) for k, v in given.items()}
+        turn = held["field"][..., None] * times
+
+        def model(x):  # its real and imaginary part, that turns
+            return torch.complex(x[..., :1], x[..., 1:]) * torch.exp(1j * turn)
+
+        F = mr.Coils(held["maps"], (5, n, n)) @ mr.SignalModel(model)
+        x = torch.zeros(n, n, 2)
+        if fit == "gauss_newton":
+            x = mr.gauss_newton(F, held["data"], x, lam=0.5, iters=20)
+        else:
+            x = mr.irgnm(F, held["data"], x, alpha=0.5, alpha_min=0.5, iters=8)
+        return (x * seen.real).sum()
+
+    step = torch.zeros((), requires_grad=True)
+    (found,) = torch.autograd.grad(solved(step), step)
+    want = (solved(2e-3) - solved(-2e-3)) / 4e-3
+    assert float(found) == pytest.approx(float(want), rel=5e-3)

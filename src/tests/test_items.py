@@ -5,7 +5,7 @@ import math
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _items, priors
+from mrlang import _apply, _coils, _items, _layout, priors
 from mrlang._call import extension
 
 FRAMES = 5
@@ -62,18 +62,26 @@ def _problem(kind, frames=FRAMES):
     if kind == "gridded":
         traj = (rand(frames, 900, 3) - 0.5) * 6
         return mr.Sense(cplx(3, *volume), traj=traj, basis=(None,), toeplitz=False)
+    if kind in ("slices", "slices, basis"):
+        maps, more = cplx(2, 3, *plane), [(None,), (None, basis)][kind != "slices"]
+        times = (frames, 4) if kind != "slices" else (frames,)
+        phase = torch.polar(torch.ones(2, 12, 1), 6 * rand(2, 12, 1))
+        how = {"mask": (rand(*times, 12, 1) < 0.6).float(), "slice_phase": phase}
+        return mr.Sense(maps, basis=more, **how)
     raise ValueError(kind)
 
 
 KINDS = (
     *("planes", "bfloat16", "volumes", "kernels", "contrasts", "contrasts first"),
-    *("radial planes", "radial", "gridded"),
+    *("radial planes", "radial", "gridded", "slices", "slices, basis"),
 )
 
 
 @pytest.fixture(autouse=True)
 def few(monkeypatch):
     monkeypatch.setenv("MRLANG_PLACES", "2")
+    # Also so small slices excited together in one kernel, frames beside each other.
+    monkeypatch.setattr(_layout, "takes_with_basis", lambda *_: True)
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -88,9 +96,9 @@ def test_items_together_are_the_whole(kind, device):
     for i in range(FRAMES):
         found.view(back)[i] = found.one(i, 0)(there[i].contiguous())
     close(back, want)
-    if found.beside:
-        some = found.one(1, 3)(there[1:4].contiguous())
-        close(some, found.view(want)[1:4])
+    if found.whole:
+        few = there[1:4].movedim(0, found.at).contiguous()
+        close(found.one(1, 3)(few).movedim(found.at, 0), found.view(want)[1:4])
 
 
 def test_what_joins_the_frames_has_no_items():
@@ -137,6 +145,7 @@ def test_a_solve_goes_item_by_item(kind, device, monkeypatch):
         return mr.admm(A.N, b, tv, rho=0.5, iters=6, cg_iters=40, cg_tol=1e-7)
 
     close(admm(), whole(admm, monkeypatch), 1e-3)
+    assert [type(p) for p in planned if p is not None] == [_items.Items] * 3
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -196,11 +205,9 @@ def test_the_largest_eigenvalue_over_the_items(kind, device):
 def test_a_card_takes_small_frames_together():
     """Until the solver's vectors are 256 MiB; volumes one by one (cost.h)."""
 
-    def at_once(items, *image, coils_in_front=True):
+    def at_once(items, *image):
         points = math.prod(image)
-        return extension().items_at_once(
-            *(True, items, points, True, coils_in_front, 4.0, 4, -1)
-        )
+        return extension().items(items, points, True, (True, 4, 10, 4.0, 0), -1)
 
     assert at_once(200, 192, 192) == 0  # all
     assert at_once(2000, 192, 192) == 223
@@ -233,3 +240,218 @@ def test_sets_of_maps_go_with_an_entry_of_other_axes_each(how):
     inner = torch.vdot(A(x).flatten(), y.flatten())
     assert abs(inner - torch.vdot(x.flatten(), A.H(y).flatten())) < 1e-4 * abs(inner)
     close(A.N(x), A.H(A(x)), 5e-3)
+
+
+@pytest.mark.parametrize("axis", [-5, -3])
+def test_axes_of_one_length_that_change_places(axis, monkeypatch):
+    """A frame alone has the three sets of maps before the three coefficients, and the
+    prior looks along one of the two."""
+    basis = torch.linalg.qr(rand(4, 4))[0][:3]
+    mask = (rand(4, 6, 12, 1) < 0.6).float()
+
+    def solve(places):
+        monkeypatch.setenv("MRLANG_PLACES", places)
+        A = mr.Sense(cplx(3, 4, 12, 16), sets=True, basis=(basis, None), mask=mask)
+        assert A.ishape == (3, 6, 3, 12, 16)
+        prior = priors.Wavelet((axis,), 3.0, edges="mirror", family="haar")
+        b = A.N(cplx(*A.ishape))
+        return mr.fista(A.N, b, prior, step=0.2, iters=6)
+
+    close(solve("2"), solve("0"), 1e-5)
+
+
+@pytest.mark.parametrize("sets, kept", [(2, 2), (3, 2), (2, 3)])
+@pytest.mark.parametrize("prior", ["l1", "along the frames"])
+@pytest.mark.parametrize("together", ["1", "2", "4"])
+def test_linear_solves_of_frames_with_sets_and_coefficients(
+    sets, kept, prior, together, monkeypatch
+):
+    """Those inside ADMM go frame by frame beside any prior, and a frame alone has the
+    sets of maps before the coefficients."""
+    basis = torch.linalg.qr(rand(4, 4))[0][:kept]
+    mask = (rand(4, 6, 12, 1) < 0.6).float()
+    maps, taken, own = cplx(sets, 4, 12, 16), [], _items.plan
+    monkeypatch.setattr(
+        _items, "plan", lambda *a, **k: taken.append(own(*a, **k)) or taken[-1]
+    )
+
+    def solve(places):
+        monkeypatch.setenv("MRLANG_PLACES", places)
+        A = mr.Sense(maps, sets=True, basis=(basis, None), mask=mask)
+        assert A.ishape == (kept, 6, sets, 12, 16)
+        torch.manual_seed(3)
+        b = A.N(cplx(*A.ishape))
+        some = {"l1": priors.L1(2.0, (0, 2)), "along the frames": priors.L1(2.0, (1,))}
+        exact = {"cg_iters": 60, "cg_tol": 1e-7}
+        return mr.admm(A.N, b, some[prior], rho=1.0, iters=3, **exact)
+
+    want = solve("0")
+    taken.clear()
+    close(solve(together), want, 1e-5)
+    assert together == "1" or any(taken)
+
+
+class _Always:
+    """The rules of ``runtime/common/cost.h``, but every series an image at a time."""
+
+    def __getattr__(self, name):
+        return (lambda *_: True) if name == "series_apart" else getattr(REAL, name)
+
+
+REAL = extension()
+
+
+@pytest.mark.parametrize("seed", range(3))
+@pytest.mark.parametrize("kind", ["planes", "bfloat16", "volumes", "kernels"])
+def test_a_series_an_image_after_the_other(kind, seed, monkeypatch):
+    """Its products and solves are those of all images together."""
+    A, cpu = problem(kind), torch.device("cpu")
+    x, y = cplx(*A.ishape, seed=seed), cplx(*A.oshape, seed=seed)
+    prior = priors.L1(0.05, joint_axes=(0,))
+
+    def made(A):
+        added = x.clone()
+        started = _native_added(A.N, x, added)
+        return (
+            *(A(x), A.H(y), A.N(x), started),
+            mr.fista(A.N, A.H(y), prior, iters=4, step=0.1),
+            mr.cg(A.N, A.H(y), iters=4, lam=0.1),
+        )
+
+    whole = made(A)
+    assert _items.apart(A.N, cpu) is None  # too small to pay
+    monkeypatch.setattr(_items, "extension", _Always)
+    A = problem(kind)
+    for a, b in zip(made(A), whole, strict=True):
+        close(a, b, 1e-5)
+    for op in (A.N, A.H):
+        found = _items.apart(op, cpu)
+        assert found is None if kind == "kernels" else len(found.ones) == FRAMES
+    assert _items.apart(A, cpu) is None
+
+
+def _native_added(op, x, onto):
+    """``onto + op(x)``, as a sum of operators makes it."""
+    y = _apply._run(op, x, onto, add=True)
+    return y if y.data_ptr() == onto.data_ptr() else onto + y
+
+
+def test_large_images_of_a_series_go_one_by_one():
+    maps, mask = cplx(3, 48, 120, 128), (rand(3, 1, 120, 128) < 0.5).float()
+    A = mr.Sense(maps, mask=mask, image_shape=(3, 48, 120, 128))
+    cpu = torch.device("cpu")
+    assert len(_items.apart(A.N, cpu).ones) == 3
+    alike = mr.Sense(maps, mask=mask[:1], image_shape=(3, 48, 120, 128))
+    x = cplx(3, 48, 120, 128)
+    for op in (A, alike):
+        got = op.N(x)
+        for t in range(3):
+            m = mask[t if op is A else 0]
+            close(got[t], mr.Sense(maps, mask=m, image_shape=maps.shape[1:]).N(x[t]))
+
+
+@pytest.mark.parametrize("shape", [(1, 24, 20), (24, 1, 20), (24, 20, 1)])
+@pytest.mark.parametrize("frames", [0, 1, 6])
+def test_axes_of_length_one_keep_no_product_from_its_kernel(shape, frames):
+    """Kernels are found by the axes of a product; those are of the one without them."""
+    lead = (frames,) if frames else ()
+    flat = tuple(n for n in (*lead, *shape) if n > 1)
+    maps, x = cplx(4, *shape), cplx(*lead, *shape)
+    mask = (rand(*lead, *shape) > 0.4).float()
+    A = mr.Sense(maps, mask=mask, image_shape=(*lead, *shape))
+    B = mr.Sense(maps.squeeze(), mask=mask.view(flat), image_shape=flat)
+    y = A(x)
+    assert torch.equal(y.flatten(), B(x.view(flat)).flatten())
+    assert torch.equal(A.H(y).flatten(), B.H(y.view(B.oshape)).flatten())
+    assert torch.equal(A.N(x).flatten(), B.N(x.view(flat)).flatten())
+    for op in (A, A.H, A.N):
+        assert ": 1 fused kernel" in op.plan()
+    solved = [
+        mr.cg(op.N, op.H(z), iters=5) for op, z in ((A, y), (B, y.view(B.oshape)))
+    ]
+    a, b = (x.flatten() for x in solved)
+    assert (a - b).norm() < 1e-5 * b.norm()
+
+
+def test_parts_of_a_series_keep_their_plans():
+    A = mr.Sense(
+        cplx(4, 32, 32), mask=(rand(12, 32, 32) > 0.4).float(), image_shape=(12, 32, 32)
+    )
+    found = _items.separate(A.N)
+    assert found.one(0, 3) is found.one(0, 3)
+    assert found.one(0, 3) is not found.one(3, 3)
+
+
+def test_parts_of_a_series_overlap_little():
+    each = 48 * 96 * 96
+    items = extension().items
+    assert items(8, each, True, (False, 4, 20, 4.0, 0), -1) == 2
+    assert items(9, each, True, (False, 4, 20, 4.0, 0), -1) == 3
+
+
+@pytest.mark.parametrize("back", [1, 2, 3])
+@pytest.mark.parametrize("scaled", [False, True])
+def test_maps_kept_as_kernels_at_one_place(back, scaled):
+    spatial = (6, 9, 10)
+    scale = 1 + rand(*spatial) if scaled else None
+    C = _coils.CoilKernels(
+        cplx(4, 3, 2, 5), (2, *spatial), 2.0 if scaled else 1.0, scale
+    )
+    x = cplx(2, *spatial)
+    one = _coils.kernels_at(C, back, 4)
+    whole, part = C(x).select(-back, 4), one(x.select(-back, 4))
+    assert (part - whole).norm() < 1e-6 * whole.norm()
+
+
+@pytest.mark.parametrize("lead", [(), (3,)])
+def test_kernels_of_maps_beside_an_axis_of_length_one(lead):
+    shape = (*lead, 24, 1, 20)
+    maps = mr.kernels_to_maps(cplx(4, 5, 1, 8), shape[-3:])
+    kept = _coils.KernelMaps(cplx(4, 5, 1, 8), shape[-3:])
+    mask = (rand(24, 1, 20) > 0.4).float()
+    x = cplx(*shape)
+    with torch.no_grad():
+        for C in (_coils.coils_of(kept, shape), _coils.coils_of(maps, shape)):
+            A = mr.Sampling(mask, (4, *shape)) @ mr.FFT((4, *shape), (-3, -1)) @ C
+            short = _items.without_ones(A.N, x.device, torch.complex64)
+            want = A.H(A(x))
+            assert (A.N(x) - want).norm() < 1e-5 * want.norm()
+            assert short is None or (short(x) - want).norm() < 1e-5 * want.norm()
+
+
+@pytest.mark.parametrize("frames", [6, 7])
+@pytest.mark.parametrize("given", [False, True])
+def test_generalized_variation_of_a_series_a_few_at_a_time(frames, given, monkeypatch):
+    shape = (frames, 18, 20)
+    A = mr.Sense(cplx(4, 18, 20), mask=(rand(*shape) > 0.4).float(), image_shape=shape)
+    b, prior = A.H(A(cplx(*shape))), priors.TotalGeneralizedVariation((-2, -1), 0.01)
+    x0 = cplx(*shape, seed=5) if given else None
+    held = None if x0 is None else x0.clone()
+
+    def solve():
+        return mr.admm(A.N, b, prior, iters=8, cg_iters=5, x0=x0)
+
+    monkeypatch.setenv("MRLANG_PLACES", "0")
+    whole = solve()
+    monkeypatch.setenv("MRLANG_PLACES", "3")
+    few = solve()
+    assert (few - whole).norm() < 1e-4 * whole.norm()
+    assert x0 is None or torch.equal(x0, held)
+
+
+@pytest.mark.parametrize("shape", [(1, 24, 20), (24, 1, 20)])
+def test_an_axis_of_length_1_costs_nothing_from_the_second_call_on(shape):
+    """The product without it is planned once: its launch takes the shapes with it."""
+    torch.manual_seed(5)
+    maps = torch.randn(3, *shape, dtype=torch.complex64)
+    A = mr.Sense(maps, mask=(torch.rand(*shape) < 0.5).float())
+    x = torch.randn(*shape, dtype=torch.complex64)
+    for op, v in ((A, x), (A.H, A(x)), (A.N, x)):
+        first = op(v)
+        assert "ready" in op._kept and "again" in op._kept
+        again = op(v)
+        assert again.shape == first.shape == op.oshape
+        assert torch.equal(again, first)
+        out = torch.ones(op.oshape, dtype=v.dtype)
+        got = _apply._run(op, v, out, add=True)
+        assert torch.allclose(got - 1 if got is out else got, first, atol=1e-4)

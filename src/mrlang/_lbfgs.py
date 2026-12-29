@@ -11,7 +11,7 @@ from collections.abc import Callable
 
 import torch
 
-from . import _layout, _native, _stream
+from . import _layout, _native, _places, _stream
 from ._adam import _own, both, in_the_image, unknowns
 from ._misfit import Misfit
 from ._runtime import solver_library
@@ -92,32 +92,46 @@ def lbfgs(
 
 
 def _fitted(loss: Misfit, x: torch.Tensor, limits, monitor) -> torch.Tensor:
-    """All of it in C++."""
+    """All of it in C++, where the encoding and the prior leave places apart a few of
+    them after others (``_places.py``)."""
     iters, memory = limits[:2]
     with torch.no_grad():
         N, b = loss.F.N, _own(loss.F.H(loss.y.detach()))
         x = torch.broadcast_to(x, b.shape)
         inside = [] if loss.prior is None else [loss.prior]
-        plain = all(hasattr(p, "moved") for p in inside)
+        plain = monitor is None and all(hasattr(p, "moved") for p in inside)
         pairs = memory if _native.halved_history(b) else 2 * memory
+
+        def run(N, b, inside, x, energy=loss.energy, watch=None):
+            """On ``b`` and ``x`` themselves."""
+            _native.lbfgs(
+                *([x], None, *limits),
+                fit=(N, b, loss.lam, inside[0] if inside else None, energy),
+                monitor=watch,
+            )
+            return x
+
         # x, the product, the direction and b, which becomes a gradient
-        with _stream.reserve(b, 4 + pairs + _stream.to_come(b, N)):
-            laid = None
-            if monitor is None and plain:
-                laid = _layout.plan(N, inside, b, None, iters, True)
-            given, back = x, None
+        held, parts = 4 + pairs, None
+        if plain:
+            parts = _places.plan(N, inside, b, b.device, iters, held)
+        if parts is not None:
+            share = loss.energy * parts.size / parts.count
+            with _stream.reserve(parts.like, held + _stream.to_come(parts.like, N)):
+                return parts.solve(
+                    lambda N, b, inside, x, _: run(N, _own(b), inside, _own(x), share),
+                    x,
+                )
+        with _stream.reserve(b, held + _stream.to_come(b, N)):
+            laid = _layout.plan(N, inside, b, None, iters) if plain else None
             if laid is not None:
                 order, inside = laid
-                N, b, x, back = order.normal, order.there(b), order.there(x), order.back
-            if x.data_ptr() == given.data_ptr():  # x0 is not changed
-                x = _own(x)
+                there = order.there(x)
+                there = _own(there) if there.data_ptr() == x.data_ptr() else there
+                return order.back(run(order.normal, order.there(b), inside, there))
+            x = _own(x)  # x0 is not changed
 
             def watch(i: int, value: float) -> bool:
                 return monitor(i, x, torch.tensor(value, dtype=torch.float64)) is True
 
-            _native.lbfgs(
-                *([x], None, *limits),
-                fit=(N, b, loss.lam, inside[0] if inside else None, loss.energy),
-                monitor=None if monitor is None else watch,
-            )
-        return x if back is None else back(x)
+            return run(N, b, inside, x, watch=None if monitor is None else watch)

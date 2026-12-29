@@ -177,9 +177,11 @@ def test_calls_of_one_network_share_a_sum(device, monkeypatch):
 
 
 @pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("batch", [1, 3])
 @pytest.mark.parametrize("patch", [6, 5, None])
-def test_images_wait_as_the_network_takes_them(device, patch, monkeypatch):
-    """In half precision: the same numbers as without, up to the summing."""
+def test_images_wait_as_the_network_takes_them(device, patch, batch, monkeypatch):
+    """In half precision: the same numbers as without.  Timing must not choose how many
+    patches go in a pass: that alone moves a gradient in bfloat16 by 1e-3."""
     if patch is None:
         patch = 12
     monkeypatch.setenv("MRLANG_HALVES", "1")
@@ -196,7 +198,7 @@ def test_images_wait_as_the_network_takes_them(device, patch, monkeypatch):
         monkeypatch.setattr(_denoiser, "_leaves", lambda t, on=on: on)
         torch.manual_seed(0)
         net = Net().to(device)
-        D = mr.Denoiser(net, patch, device=device, dtype=torch.bfloat16, seed=3, scale=None)  # fmt: skip # noqa: E501
+        D = mr.Denoiser(net, patch, device=device, dtype=torch.bfloat16, batch=batch, channels_last=False, seed=3, scale=None)  # fmt: skip # noqa: E501
         x = cplx(2, N, N, N, seed=4).to(device)
         x[0, :6] = 0  # patches that are not run
         x.requires_grad_()
@@ -205,7 +207,7 @@ def test_images_wait_as_the_network_takes_them(device, patch, monkeypatch):
         assert (made[-1] is not None) is on
     assert made[-1].dtype == torch.bfloat16 and made[-1].shape == (*x.shape, 2)
     for a, b in zip(*found, strict=True):
-        assert rel(a, b) < 1e-3
+        assert rel(a, b) < (1e-5 if device == "cpu" else 1e-3)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
@@ -412,6 +414,50 @@ def test_what_a_step_keeps_for_the_gradient_may_wait_elsewhere(block, monkeypatc
     for a, b in zip(steps(learned), want, strict=True):
         assert rel(a, b) < 1e-5
     assert moved and all(torch.isfinite(t.abs()).all() for t in moved)
+
+
+def test_what_one_recorded_step_keeps_stays_where_there_is_room(monkeypatch):
+    """For a fixed point's gradient, which reads it in every turn: a copy in host
+    memory and back would only take time.  What many steps keep leaves the card."""
+
+    class OnCard:  # as much of a tensor as ``aside`` asks for before it copies
+        is_cuda, device = True, torch.device("cuda")
+        shape, dtype = (_stream._LARGE,), torch.uint8
+        numel, element_size = (lambda s: s.shape[0]), (lambda s: 1)
+
+    class Copied(Exception):
+        pass
+
+    def pinned(*_, **how):
+        assert how["pin_memory"]
+        raise Copied
+
+    def leaves(room):
+        monkeypatch.setattr(_stream, "_roomy", lambda t, device: room)
+        try:
+            with monkeypatch.context() as m:
+                m.setattr(torch, "empty", pinned)
+                assert _stream.aside(OnCard()) is None
+        except Copied:
+            return True
+        return False
+
+    seen = []
+    real = _stream.aside
+    monkeypatch.setattr(
+        _stream, "aside", lambda *a: seen.append(_stream._ONE_STEP.get()) or real(*a)
+    )
+    A, b = encoding("cpu"), cplx(N, N, N, seed=4).requires_grad_()
+    mr.pridu(A.N, b, mr.priors.TotalVariation((0, 1, 2), 0.01), iters=4)
+    assert seen and all(seen)
+    seen.clear()
+    unrolled("pridu", "cpu")
+    assert seen and not any(seen)
+
+    monkeypatch.setattr(_stream, "aside", real)
+    assert leaves(True) and leaves(False)
+    with _stream.one_step():
+        assert not leaves(True) and leaves(False)
 
 
 def unrolled(name, device):

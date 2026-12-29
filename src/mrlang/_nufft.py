@@ -24,6 +24,7 @@ from ._algebra import total
 from ._autograd import (
     Samples,
     constant,
+    live,
     outside_transforms,
     plain_tensor,
     recorded,
@@ -40,7 +41,9 @@ from ._linop import (
     Multiply,
     Pad,
     _Adjoint,
+    _once,
     _product,
+    as_given,
     bare,
     keep_runs,
     run_places,
@@ -49,6 +52,18 @@ from ._runtime import gridded_takes, nufft_library
 
 TOLERANCE = 1e-3  # bartorch's default
 UPSAMPLING = 1.25  # bartorch's default
+
+
+class _MapLayout(ctypes.Structure):
+    """The native map bank's strides in complex entries, not bytes."""
+
+    _fields_ = [
+        ("coil", ctypes.c_int64),
+        ("set", ctypes.c_int64),
+        ("image", ctypes.c_int64),
+        ("sets", ctypes.c_int),
+        ("pairs", ctypes.c_int),
+    ]
 
 
 class _Transform(ctypes.Structure):
@@ -65,6 +80,7 @@ class _Transform(ctypes.Structure):
         ("scale", ctypes.c_float),
         ("room", ctypes.c_void_p),
         ("stream", ctypes.c_void_p),
+        ("layout", _MapLayout),
     ]
 
 
@@ -180,12 +196,13 @@ class _Points:
         scale: float = 1.0,
         add: bool = False,
         kept: dict | None = None,
+        layout: _MapLayout | None = None,
     ) -> None:
         """``batch`` transforms times ``scale`` and the ``weights`` of the
         samples; with ``maps``, one a transform, of one image times each (on the
         CPU always with maps).  ``add``: to what the output holds.  ``kept``: what a
         caller who transforms other arrays in the same way hands over each time."""
-        if self.grid() is not None:
+        if layout is None and self.grid() is not None:
             from ._gridded import once
 
             how = maps, weights, scale, add, kept
@@ -201,6 +218,11 @@ class _Points:
             None if weights is None else weights.data_ptr(),
             scale,
         )
+        if maps is not None:
+            voxels = math.prod(self.given[1])
+            how.layout = (
+                layout if layout is not None else _MapLayout(voxels, 0, 0, 1, 0)
+            )
         if self.kind == "cpu":
             if self.lib.mrlang_cpu_nufft_sense(self.handle, ctypes.byref(how)):
                 raise RuntimeError(self._error().decode())
@@ -771,7 +793,7 @@ class _SetWalk(LinearOperator):
         )
 
     def _apply_native(self, x: torch.Tensor, into=None) -> torch.Tensor:
-        from ._apply import _run, one_kernel
+        from ._apply import _run, again, one_kernel
 
         terms = self.terms
         if x.device != self.device:
@@ -784,12 +806,19 @@ class _SetWalk(LinearOperator):
         out = None
         # Where a unit is one generated line kernel, the units after the
         # first add into its answer (bartorch ZOut::store, paired.cu): no
-        # volume of a unit's own, and no pass to add it.
+        # volume of a unit's own, and no pass to add it.  Each unit must also run as it
+        # did before (``again``): what was seen of one says nothing of a unit that now
+        # goes in slabs, as in a solve that keeps a part of the budget for itself.
         sure = self.state.get(self._adds)
+        spoilt = False
         crossing = _Crossing(self.host, self.device, self.state)
         for i, _, wait, done in crossing.turns():
+            if spoilt:  # the crossing ends in order, and all is done once more
+                wait()
+                done()
+                continue
             before = (calls["fused"], calls["plain"])
-            if out is not None and sure:
+            if out is not None and sure and (unit := again(terms[i][1], x)):
                 # The kernel waits for the unit before its first middle
                 # pass and marks its last: the unit crosses under the passes
                 # before, the next one under the passes after (bartorch
@@ -798,7 +827,7 @@ class _SetWalk(LinearOperator):
                 _runtime.lines_mark()
                 _runtime.tune_lines(keep=1)
                 try:
-                    y = _run(terms[i][1], x, out=out)
+                    y = unit(out)
                 finally:
                     _runtime.tune_lines(keep=0)
                 ran = (calls["fused"], calls["plain"]) == (before[0] + 1, before[1])
@@ -806,12 +835,15 @@ class _SetWalk(LinearOperator):
                     done(marked=_runtime.lines_marked)
                     continue
                 _runtime.lines_marked()  # clears what was asked
-                if y is out:
-                    raise RuntimeError("a unit did not add into the answer")
-                # The answer was made elsewhere (a plan in slabs): it is
-                # untouched, and the unit is taken again the plain way.
-                del y
                 sure = self.state[self._adds] = False
+                if y is out:  # by another kernel, over the units before
+                    spoilt, out = True, None
+                    del y
+                    done()
+                    continue
+                # The answer was made elsewhere: it is untouched, and the unit is taken
+                # again the plain way.
+                del y
                 before = (calls["fused"], calls["plain"])
             wait()
             if out is None:
@@ -832,6 +864,8 @@ class _SetWalk(LinearOperator):
             elif y is not out:
                 out.add_(y)
             del y
+        if spoilt:
+            return self._apply_native(x, into)  # adds them up itself from now on
         return out
 
 
@@ -1173,6 +1207,48 @@ class NUFFT(LinearOperator):
     def _reversed(self) -> LinearOperator:
         return self._turned()
 
+    def _between(self, weights: LinearOperator) -> torch.Tensor | None:
+        """Weights of the output as numbers from zero up for every sample, alike for all
+        that is transformed; None where they are not."""
+        w = as_given(weights)
+        if w.is_complex():
+            return None
+        w = w.reshape((1,) * (len(self.oshape) - w.dim()) + w.shape)
+        w = _once(w.expand(self.oshape))
+        lead = len(self.batch)
+        if any(n != 1 for n in w.shape[:lead]) or bool((w < 0).any()):
+            return None
+        return w.reshape(w.shape[lead:]).expand(self.samples)
+
+    def _takes(self, weights: LinearOperator) -> bool:
+        if self.adjoint or live(self) or "_partitions" in self.__dict__:
+            return False
+        return self._between(weights) is not None
+
+    def _taken(self, weights: LinearOperator) -> LinearOperator:
+        root = self._between(weights).to(self.traj.device, torch.float32).sqrt()
+        if self.weights is not None:
+            root = root * self.weights * math.sqrt(math.prod(self.spatial))
+        return self._weighted(root).N
+
+    def _weighted(self, weights: torch.Tensor, shape=None, basis=None) -> NUFFT:
+        """The same transform with other weights, and another basis for ``shape``."""
+        return NUFFT(
+            self.traj,
+            self.ishape if shape is None else shape,
+            weights=weights,
+            toeplitz=self.asked,
+            tolerance=self.tolerance,
+            upsampling=self.upsampling,
+            psf_tolerance=self.psf_tolerance,
+            psf_upsampling=self.psf_upsampling,
+            max_batch=self.max_batch,
+            low_memory=self.low_memory,
+            compress=self.compress,
+            basis=self.basis if basis is None else basis,
+            storage=torch.float32 if self._unrounded else self.storage,
+        )
+
     def _normal(self) -> LinearOperator:
         if self.adjoint or not self.toeplitz:
             return self._squared()
@@ -1223,10 +1299,10 @@ class NUFFT(LinearOperator):
                 # bartorch empties its cache there (end of toeplitz_for).
                 torch.cuda.empty_cache()
         for f in out._factors():  # as the schedule counted, whatever is free then
-            if self._taken.slots and isinstance(getattr(f, "state", None), dict):
+            if self._schedule.slots and isinstance(getattr(f, "state", None), dict):
                 own = f.state if isinstance(f, _SetWalk) else None
                 own = f.state.setdefault("slots_", {}) if own is None else own
-                own["wanted"], own["lent"] = self._taken.slots, self._taken.lent
+                own["wanted"], own["lent"] = self._schedule.slots, self._schedule.lent
         self._count_costs(out)
         if key is not None:
             try:
@@ -1301,7 +1377,7 @@ class NUFFT(LinearOperator):
         if self.traj.device.type != "cuda" or self.toeplitz is not True:
             return
         try:
-            out._costs = {"found": self._schedules(), "chosen": self._taken}
+            out._costs = {"found": self._schedules(), "chosen": self._schedule}
         except AttributeError:
             pass
 
@@ -1382,7 +1458,7 @@ class NUFFT(LinearOperator):
         # An axis along which every sample lies on the grid is periodic at
         # the image's own size: it is not doubled, and has one set.
         whole = self._whole_axes()
-        taken = self._taken = self._scheduled()
+        taken = self._schedule = self._scheduled()
         by_sets = any(whole) or taken.name != "grid"
         if not by_sets:
             whole = (False,) * ndim
@@ -1675,7 +1751,7 @@ class NUFFT(LinearOperator):
                 terms.append(phased(bits, K))
         out = total([(1.0, term) for term in terms])
         out._sets = True  # see _linop._product
-        out._apart = lead > (self.basis is not None)
+        out._images_apart = lead > (self.basis is not None)
         return out
 
     def _reach(self, whole: tuple[bool, ...]) -> torch.Tensor:
@@ -1946,7 +2022,7 @@ class NUFFT(LinearOperator):
         if self._part is not None:
             splits = len(self._part)
         else:
-            splits = max(min(int(self._splits), ndim), self._taken.splits)
+            splits = max(min(int(self._splits), ndim), self._schedule.splits)
         if splits and any(whole):
             raise ValueError("units of the zero-filled grid take no axis on the grid")
         long = tuple(
@@ -2593,7 +2669,12 @@ def live_sense(first, second, x: torch.Tensor) -> torch.Tensor | None:
     if torch._C._are_functorch_transforms_active():
         return None
     op = _SenseNUFFT.match(first, second, x.device)
-    if op is None or x.dtype != torch.complex64 or tuple(x.shape) != op.ishape:
+    if (
+        op is None
+        or op.bank is not None
+        or x.dtype != torch.complex64
+        or tuple(x.shape) != op.ishape
+    ):
         return None
     nufft = op.nufft
     mult = second.op if nufft.adjoint else first
@@ -2634,12 +2715,19 @@ class _SenseNUFFT(LinearOperator):
         library = "FINUFFT" if self.maps.device.type == "cpu" else "cuFINUFFT"
         return library + ", coil maps and weights fused"
 
-    def __init__(self, nufft: NUFFT, maps: torch.Tensor) -> None:
-        self.nufft, self.maps = nufft, maps
+    def __init__(
+        self,
+        nufft: NUFFT,
+        maps: torch.Tensor,
+        bank: tuple[bool, bool, bool] | None = None,
+    ) -> None:
+        self.nufft, self.maps, self.bank = nufft, maps, bank
         self.adjoint = nufft.adjoint
         image, samples = nufft.spatial, (maps.shape[0], *nufft.samples)
         if nufft.basis is not None:
             image = (nufft.basis.shape[0], *image)
+        if bank is not None and bank[0]:  # an explicit input-set axis (Mix)
+            image = (maps.shape[1], *image)
         self.ishape, self.oshape = (
             (samples, image) if self.adjoint else (image, samples)
         )
@@ -2648,8 +2736,11 @@ class _SenseNUFFT(LinearOperator):
     def match(
         first: LinearOperator, second: LinearOperator, device: torch.device
     ) -> _SenseNUFFT | None:
-        """The fused step for two consecutive factors (in order of
-        application), where one exists."""
+        """A voxelwise matrix next to the transform. Only shape and strides
+        are described here; its contraction is part of the native load/store.
+        The spatial grid must be dense but coils, sets and coefficients need
+        not be consecutive, so views of a map bank do not allocate another one.
+        """
         if device.type not in ("cuda", "cpu"):
             return None
         if isinstance(second, NUFFT) and not second.adjoint:
@@ -2660,26 +2751,57 @@ class _SenseNUFFT(LinearOperator):
             nufft, mult = first, second.op
         else:
             return None
-        if not isinstance(mult, Multiply) or len(nufft.batch) != 1:
+        if not isinstance(mult, Multiply | Mix) or len(nufft.batch) != 1:
             return None
-        w, image, maps = mult.weights, nufft.spatial, (*nufft.batch, *nufft.spatial)
-        if nufft.basis is not None:  # the maps are shared by the coefficients
-            image = (nufft.basis.shape[0], *image)
-            maps = (*nufft.batch, 1, *nufft.spatial)
-            if (
-                nufft.batch == (1,)
-                and w.dim() == len(maps)
-                and 1 in getattr(mult, "_constant", ())
-            ):
-                w = w[:, :1]  # one coil: ``Multiply`` repeated it for each
-        if (
-            mult.pairs
-            or w.dtype != torch.complex64
-            or tuple(w.shape) != maps
-            or tuple(mult.ishape) != tuple(image)
+        spatial = tuple(nufft.spatial)
+        image = spatial if nufft.basis is None else (nufft.basis.shape[0], *spatial)
+        if tuple(mult.oshape) != (*nufft.batch, *image):
+            return None
+        w = as_given(mult)
+        mix = isinstance(mult, Mix)
+        pairs = not mix and mult.pairs
+        if pairs:
+            if w.dtype != torch.bfloat16 or w.shape[-1] != 2 or w.stride(-1) != 1:
+                return None
+        elif w.dtype != torch.complex64:
+            return None
+        # All voxels (and both halves of a pair) must be consecutive. Length-one
+        # axes do not matter. Reject other layouts, never copy a bank to fit one.
+        last = len(spatial) + int(pairs)
+        if tuple(w.shape[-last:]) != (*spatial, *((2,) if pairs else ())):
+            return None
+        expect = 1
+        for size, stride in zip(
+            reversed(w.shape[-last:]), reversed(w.stride()[-last:]), strict=True
         ):
+            if size > 1 and stride != expect:
+                return None
+            expect *= size
+        if mix:
+            if mult.axis != 0 or mult.packed or tuple(mult.ishape[1:]) != image:
+                return None
+            if tuple(w.shape[:2]) != (nufft.batch[0], mult.ishape[0]):
+                return None
+            lead = w.dim() - last
+        else:
+            if tuple(mult.ishape) != image or w.shape[0] != nufft.batch[0]:
+                return None
+            # The map matrix has one input set. Keep the existing shared-map
+            # ABI where possible (including the compiler's gridded path).
+            lead = w.dim() - last + 1
+            w = w.unsqueeze(1)
+        if lead not in (2, 3) or lead == 3 and nufft.basis is None:
             return None
-        return _SenseNUFFT(nufft, w.reshape(*nufft.batch, *nufft.spatial))
+        by_coefficient = lead == 3
+        if by_coefficient and w.shape[2] not in (1, image[0]):
+            return None
+        if pairs and any(stride % 2 for stride in w.stride()[:lead]):
+            return None
+        if not mix and not pairs and (not by_coefficient or w.shape[2] == 1):
+            shared = w[:, 0, 0] if by_coefficient else w[:, 0]
+            if shared.is_contiguous():
+                return _SenseNUFFT(nufft, shared)
+        return _SenseNUFFT(nufft, w, (mix, by_coefficient, pairs))
 
     @staticmethod
     def joined(order: list, device: torch.device) -> list:
@@ -2714,16 +2836,34 @@ class _SenseNUFFT(LinearOperator):
 
         scale = n._scale if n.weights is None else 1.0
         for a, weights in n._rows():
+            maps, layout = self.maps, None
+            if self.bank is None:
+                each = image if a is None else image[a]
+            else:
+                sets, by_coefficient, pairs = self.bank
+                if by_coefficient:
+                    maps = maps.select(2, 0 if maps.shape[2] == 1 else a)
+                each = image if a is None else image.select(int(sets), a)
+                # The native ABI counts complex entries, even for bfloat16 pairs.
+                width = 2 if pairs else 1
+                layout = _MapLayout(
+                    maps.stride(0) // width,
+                    maps.stride(1) // width,
+                    each.stride(0) if sets else 0,
+                    maps.shape[1],
+                    int(pairs),
+                )
             n._points.transform(
                 self.adjoint,
                 coils,
-                image if a is None else image[a],
+                each,
                 samples,
-                self.maps,
+                maps,
                 weights,
                 scale,
                 # Every coefficient has an image; the samples are their sum.
                 add or (bool(a) and not self.adjoint),
+                layout=layout,
             )
         return out
 
@@ -2740,10 +2880,10 @@ class _SenseNUFFT(LinearOperator):
             else:
                 w = torch.broadcast_to(weights, n.samples) * scale
                 n.weights = w.to(torch.complex64).contiguous()
-        return _SenseNUFFT(n, self.maps if maps is None else maps)
+        return _SenseNUFFT(n, self.maps if maps is None else maps, self.bank)
 
     def _reversed(self) -> LinearOperator:
-        return _SenseNUFFT(self.nufft._turned(), self.maps)
+        return _SenseNUFFT(self.nufft._turned(), self.maps, self.bank)
 
     def _coil_images(self, samples: torch.Tensor):
         """The adjoint of ``samples``, and the coils' images it is the sum of:

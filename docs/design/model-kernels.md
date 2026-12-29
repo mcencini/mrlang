@@ -6,12 +6,12 @@ Kernels leave once a generated one gives the same numbers in no more time and me
 | By hand | What it does | By the compiler |
 | --- | --- | --- |
 | between the maps and the images around the encoding, in volumes and in 2-D | what BART's `moba` and `nlinv` do there | **only by the compiler** since 2026-12-26: `mri-share-places`, below |
-| `series.*`, few samples an image (`k_there`, `k_back`) | the same with the encoding of a spoke in the kernel | no: a transform along one axis and a sum along the other; on a card they take 0.5 to 0.7 of a convolution's time |
+| `series.*`, few samples an image | the encoding of a spoke, without a grid of two dimensions | the model's part since 2026-12-26, [below](#few-samples-an-image); by hand stays the encoding, which knows no model |
 | `epg_adjoint*` | gradients by the sequence and the tissue, one sweep back | **written** (2026-12-26): `mri.epg` with `back`, below; by hand until it is timed on the A40 |
 | `pools.h` | what an interval does to exchanging pools | made once for a train, small; held-by-formula kernels are `mri.epg`'s |
 | `repeats.*` | balanced trains that repeat: a matrix a period | **written** (2026-12-26): `mri.epg` with `repeated`, [below](#a-train-that-repeats-mriepg-with-repeated); by hand until it is timed on the A40 |
 | `pulse.*`, `trains.*` | design of pulses and trains | no; a solve on the host |
-| `varpro.h` | fits voxel by voxel, between two calls of the model | no; a candidate for `mri-share-places`, as it is one pass over the voxels |
+| `varpro.h` | the steps of a fit voxel by voxel, between two calls of the model | stays, as the steps of the other solvers: the model's kernels, which are the compiler's, take 99.4 to 99.8 % of such a fit, 97 % where it hands over images (16384 voxels, one core, 60 and 500 pulses) |
 
 ## The way back through a train (`mri.epg` with `back`)
 
@@ -135,9 +135,48 @@ On an A40, against those by hand (volumes and fits at 962bc50f, 2-D at 8090b0bd)
 
 The same with a budget of 8 GB, and the same T1 maps.
 
-What is left by hand waits: nothing would get quicker or smaller by it.  The kernels for
-few samples an image are a transform and a sum over samples in shared memory, much like
-gridding, which is a building block of the compiler's own kernels too.
+### Few samples an image
+
+An image with a spoke or two is encoded by a transform along each row and a plain sum from
+row to row (`runtime/series.h`, `Samples`), much like gridding, which is a building block of
+the compiler's own kernels too.  Until 2026-12-26 (7f53d897 has it) the maps, the derivative
+and its formulas were written into these kernels once more, by hand, for each kind of
+derivative.  Now they take images, and the passes are those of the section before.
+
+One pass after the other, the images of all coils go to the memory and back: a quarter more
+time on a processor.  So there the compiler's kernels are called for 16 rows and 4 images at
+a time, in the loop of the encoding: `Between.in_parts` gives each argument of a kernel as
+a number and what one more voxel, image or address adds to it, and any code that works in
+parts can call it so.  One core, a product with `J^H E^H E J`, by hand / by the compiler:
+
+| T1 fit | by hand | by the compiler |
+| --- | --- | --- |
+| 192^2, 8 coils, 60 images of a spoke | 138 ms | 142 ms |
+| 256^2, 16 coils, 20 images of a spoke | 197 ms | 189 ms |
+| 320^2, 12 coils, 30 images of two spokes | 511 ms | 472 ms |
+
+The memory is the same.
+
+A card can not call one kernel from another.  With the passes one after the other, a few
+images at a time, fits took 12 to 39 % more time than by hand, and the images of the coils
+up to 24 MiB (A40, 192^2 to 320^2): many launches, each too small for the card.  So there
+the compiler writes the model into the encoding's kernel, and the images of the coils are
+never there:
+
+- `spoke_form` in `_between.py` says in the compiler's language what the model is for a
+  voxel and an image: what the image is, what the changes of the coil maps are multiplied
+  by, and what a number of the image says of each map.
+- `mri-share-places` turns that into scalar arithmetic, as in the section before, with
+  what is the same for all images outside the loop over them.
+- `mri-emit-spokes` (`EmitSpokes.cpp`) prints it as a C++ type of three functions.
+  What prints arithmetic is apart (`PrintScalars.cpp`) and knows no kernel.
+- `runtime/cuda/lines/spokes.cuh` is the encoding, a template over that type.  A block
+  takes up to 16 rows of an image, makes it once, and then goes from coil to coil.  All
+  images are one launch there and one back.
+
+A model without a kernel of its own is a new form, not a new kernel.  A thread has 64
+registers and moves at most eight bytes to slow memory, 24 in the kernels that take a single
+row, of the largest images.  `bench/few_samples.py` times it.
 
 What the images say of a voxel's maps together, the matrix that `mr.Voxelwise` divides by
 (`coupled_form` in `_between.py`), is the compiler's too.  60 images, three maps, 96^3, four

@@ -22,7 +22,11 @@ section IV; BART's users, who transform the readout and loop over it.
 
 from __future__ import annotations
 
+import contextlib
 import copy
+import ctypes
+import functools
+import math
 import os
 import threading
 import types
@@ -30,24 +34,16 @@ from collections.abc import Callable, Sequence
 
 import torch
 
-from . import _items, _layout, _native, _stream
+from . import _choices, _items, _lattice, _layout, _native, _stream
 from ._apply import _leading
 from ._call import extension
 from ._linop import Gradient, LinearOperator
 
-#: Applications from which one more pass over the maps is nothing.
-ENOUGH = 4
 
-
-def _asked() -> int | None:
-    """``MRLANG_PLACES``: 0 never, 1 by the rule, more: so many at a time."""
+def _asked() -> int:
+    """``MRLANG_PLACES``: 0 never, 1 by the rule, more: so many at a time; or -1."""
     asked = os.environ.get("MRLANG_PLACES", "")
-    return int(asked) if asked.isdigit() else None
-
-
-def _many(asked: int | None) -> int:
-    """So many at a time, if a number was asked for; else 0."""
-    return asked if (asked or 0) > 1 else 0
+    return int(asked) if asked.isdigit() else -1
 
 
 def _axes(prior) -> tuple[int, ...] | None:
@@ -97,6 +93,18 @@ def images(normal, priors: Sequence, b: torch.Tensor) -> torch.Tensor | None:
     return b.reshape(-1, *normal.ishape)
 
 
+def first(stack, b: torch.Tensor, x0):
+    """What a solve of ``images`` is planned for: one of them, how many there are, and
+    the starts of all; or ``b`` alone, where there is no stack."""
+    if stack is None:
+        return b, 1, x0
+    if isinstance(x0, list):
+        x0 = [x0.pop().reshape(stack.shape)]
+    elif x0 is not None:
+        x0 = x0.expand(b.shape).reshape(stack.shape)
+    return stack[0], len(stack), x0
+
+
 def generators(priors: Sequence) -> list[torch.Generator]:
     """Those that the priors draw their random shifts from."""
     from .priors import Average
@@ -144,13 +152,15 @@ def plan(
     vectors: float,
     terms: Sequence[Gradient] = (),
     items: bool = True,
+    turns: bool = False,
 ) -> Places | _items.Items | None:
     """How to solve for a few places at a time on ``device``, with ``vectors``
     arrays like the image held by the solver; None to solve for all at once.
     ``terms``: what a linear solve has beside ``normal`` (``within``).  ``items``:
-    or for a few frames, each with an operator of its own (``_items.py``)."""
+    or for a few frames, each with an operator of its own (``_items.py``).  ``turns``:
+    a solve of all at once may turn the arrays where they lie (``_layout.Lending``)."""
     asked = _asked()
-    if asked == 0 or applications < ENOUGH or b.dtype != torch.complex64:
+    if b.dtype != torch.complex64 or not extension().may_part(applications, asked):
         return None
     if not isinstance(normal, LinearOperator) or normal.ishape != tuple(b.shape):
         return None
@@ -159,32 +169,24 @@ def plan(
     flat = _layout._flat(inner) or _layout.several(inner)
     if flat is None and items:
         return _items.plan(normal, priors, b, device, applications, vectors, terms)
-    # On a card a pass more on either side, or for the maps: not timed yet:
-    # MRLANG_PLACES asks for it.
-    around = real is not None or weight is not None
-    around = around or type(flat) is _layout.Several
-    if flat is None or (around and not asked and device.type != "cpu"):
+    if flat is None:
         return None
-    # A card's short transforms are of whole volumes.  A40, 12 coils, ten products of
-    # conjugate gradients, ms and MiB by places and whole: 32 x 432 x 496 68.0, 262
-    # and 50.6, 209; 90 x 128 x 128 39.5, 196 and 10.3, 46; 4 x 240 x 240 9.9, 31 and
-    # 3.1, 7.
-    if asked is None and device.type == "cuda":
-        here = flat.kernels is None and b.device == device == flat.maps.device
-        if here and _layout.folded(normal, device):
-            return None
+    card, found = device.type == "cuda", None
+    here = card and b.device == device
+    folds = here and flat.kernels is None and flat.maps.device == device
+    folds = folds and _layout.folded(normal, device)
     # Along another axis where the products are faster so and nothing looks across it.
     flats = [f for f in (_layout.places(inner, device), flat) if f is not None]
-    card, found = device.type == "cuda", None
     budget = _stream.budget(device) if card else 0
     rank, seen = b.dim(), [_layout._bits(g.axes, b.dim()) for g in terms]
+    solve = card, torch.get_num_threads(), applications, float(vectors), budget
     while flats and found is None:
         k, size = extension().places(
-            tuple(f.said(weight is not None) for f in flats),
+            tuple(f.said(weight is not None, folds) for f in flats),
             tuple(_layout.looks(p, rank) for p in priors),
             tuple(seen),
-            (card, torch.get_num_threads(), applications, float(vectors), budget),
-            *(_many(asked), _layout._asked(_layout.ORDERED)),
+            solve,
+            *(asked, _layout._asked(_layout.ORDERED)),
         )
         if not size:
             return None
@@ -194,12 +196,195 @@ def plan(
             found = None
     if found is None:
         return None
+    here = here and asked < 0
+    how = weight is not None, device, turns
+    if here and not _faster(normal, flat, solve, size, *how):
+        return None
     priors = [_weighed(p, flat.image) for p in found]
     terms = [_turned(g, flat.order, b.shape) for g in terms]
     few = Places(flat, priors, b, device, size, real, weight)
     few.held = vectors
     few.terms = [Gradient(few.like.shape, g.axes, g.scales) for g in terms]
     return few
+
+
+def _faster(
+    normal, flat, solve, size: int, phased: bool, device, turns: bool = False
+) -> bool:
+    """Whether a card takes less time, or less memory in about the same, for ``size``
+    places after others than for the whole image as it lies: by the seconds that a
+    product takes either way (runtime/common/arrange.h)."""
+    several = type(flat) is _layout.Several
+    one = flat.terms[0][1] if several else flat
+    if one.kernels is not None or one.maps.device != device:
+        return True  # the maps are made for a few places, or cross once in a solve
+    kept, key = normal._kept, ("places", size, str(device))
+    if key not in kept:
+        inner = _layout.about_image(normal)[0]
+        terms = [t for _, t in inner.terms] if several else [inner]
+        few = flat.around(flat.room(size, "meta"), flat.between)
+        few = [t for _, t in few.terms] if several else [few]
+        whole = [_layout.weighted(t)[0] for t in terms]
+        whole = [_lattice.stand_in(t, device) for t in whole]
+        kept[key] = [
+            sum(_choices.predicted(op, "lines", device, queued) for op in ops)
+            for ops, queued in ((whole, False), (few, False), (few, True))
+        ]
+    whole, few, queued = kept[key]
+    few += (-(-flat.image[0] // size) - 1) * queued
+    return extension().apart_on_card(
+        flat.said(phased),
+        solve,
+        *(whole, few, size, one.maps.numel() * one.maps.element_size()),
+        *(len(flat.terms) if several else 1, _choices.machine(device).memory),
+        turns,
+    )
+
+
+class _Alone:
+    """A product on its own on a processor, a few places after others (``each`` in
+    runtime/solvers.h)."""
+
+    #: What all of them work in, one at a time: nothing stays there between two parts.
+    _room = torch.empty(0, dtype=torch.uint8)
+    lock = threading.Lock()
+
+    def __init__(self, flat, size: int, real, weight) -> None:
+        self.count = flat.count
+        maps, image = flat.room(size, "meta"), (size, *flat.image[1:])
+        arrays = [(maps.shape, maps.dtype), *[(image, torch.complex64)] * 2]
+        sizes = [math.prod(shape) * dtype.itemsize for shape, dtype in arrays]
+        ends = [0]
+        for some in sizes:
+            ends.append(-(-(ends[-1] + some) // 64) * 64)
+        if len(_Alone._room) < ends[-1]:
+            _Alone._room = torch.empty(ends[-1], dtype=torch.uint8)
+        self._own = _Alone._room
+        room, *vectors = (
+            self._own[at : at + some].view(dtype).view(shape)
+            for at, some, (shape, dtype) in zip(ends, sizes, arrays, strict=False)
+        )
+        normal = flat.around(room, flat.between)
+        normal._whole = True
+        if real is not None:
+            normal = _layout.real_around(normal, room.device)
+            normal._whole = True
+        self._pool = _native.Pool(vectors)
+        self._program = _native.Program(normal, self._pool)
+        self._struct = self._program.struct()
+        few = types.SimpleNamespace(flat=flat, maps=room, phase=weight)
+        few.size, few.count = size, flat.image[0]
+        self._each = _native.Each(
+            _native.parts_of(few, self._pool), ctypes.addressof(self._struct)
+        )
+        self._each.kind = _native.EACH_PRODUCT
+
+    def there(self) -> bool:
+        """Whether the arrays are still those that the kernels were given."""
+        return self._own is _Alone._room
+
+    def run(self, x: torch.Tensor, out: torch.Tensor, add: bool) -> None:
+        self._each.b, self._each.x = x.data_ptr(), out.data_ptr()
+        self._each.started = int(add)
+        _native._run("each", self._pool, self._each)
+
+
+def alone(op: LinearOperator, x: torch.Tensor, out=None, add=False):
+    """``op(x)`` of a normal operator and an image as it lies on a processor, a few
+    places at a time in the order that suits the kernels; None to run it as it is
+    written.  A solve has all its arrays in that order (``_layout.plan``); a step of a
+    network, or of a loop in PyTorch, has a product to itself.  ``out``, ``add``: see
+    ``_apply._run``."""
+    with _alone(op, x.device) as made:
+        if made is None:
+            return None
+        x = x.contiguous()
+        if out is None or not out.is_contiguous() or out.dtype != x.dtype:
+            out, add = torch.empty_like(x), False
+        made.run(x, out, add)
+        return out
+
+
+def alone_in_solves(op: LinearOperator, device, series: bool = False) -> bool:
+    """Whether a solver that has its arrays as they lie takes this product so too.  Not
+    that of its only image, whose kernel does part of the solver's sums meanwhile;
+    that of one of a ``series`` does not."""
+    with _alone(op, device) as made:
+        return made is not None and (series or made.count > 1)
+
+
+@contextlib.contextmanager
+def _alone(op: LinearOperator, device):
+    """The ``_Alone`` of ``op``, or None: one at a time works in the arrays."""
+    from ._algebra import _Block
+
+    if len(op.ishape) < 3:  # _made_alone needs a Flat or a sum of Flats.
+        yield None
+        return
+    asked, factors = _asked(), op._factors()
+    if type(op) is _Block and (op.iaxis, op.oaxis) == (None, None):  # a sum
+        factors = [f for _, term in op.terms for f in term._factors()]
+    laid = any(op.__dict__.get(k) for k in ("_whole", "_in_lines", "_no_passes"))
+    normal = device.type == "cpu" and op.ishape == op.oshape and len(factors) >= 5
+    seen = _layout._written(factors) if asked and normal and not laid else None
+    if seen is None or not _Alone.lock.acquire(blocking=False):
+        yield None
+        return
+    try:
+        budget = _stream.given_budget() or 0
+        key = "alone", torch.get_num_threads(), asked, budget
+        was, made = op._kept.get(key, (None, None))
+        if was != seen or (made is not None and not made.there()):
+            made = _made_alone(op, asked, budget)
+            if made is not None and asked < 0 and not _pays(op, made, device):
+                made = None
+            op._kept[key] = seen, made
+        yield made
+    finally:
+        _Alone.lock.release()
+
+
+def _pays(op: LinearOperator, made: _Alone, device) -> bool:
+    """Whether a product is faster a few places at a time than the best way through all
+    of it: timed once where there is patience for it, otherwise by the rule, which
+    says so."""
+    from . import _apply, _choices, _composed
+
+    whole = _composed.chosen(op, device, torch.complex64)
+    choice = op._kept.get(("choice", device))
+    if choice is None or "rules" not in choice:  # nothing to choose from, or forced
+        return True
+    if whole is None and (parts := _composed.kernels_of(op, device)) is None:
+        return True
+
+    def runs():
+        ends = 8 * math.prod(op.oshape)
+        x = _choices.example(op.ishape, torch.complex64, device, ends)
+        if x is None:
+            return None
+        out = torch.empty(op.oshape, dtype=torch.complex64)
+        if whole is None:
+            other = functools.partial(_apply._run, parts, x)
+        else:
+            other = functools.partial(whole._apply_native, x, out)
+        return {"places": lambda: made.run(x, out, False), "whole": other}
+
+    costs = {"places": choice["rules_s"], "whole": 1.1 * choice["rules_s"]}
+    case = _composed.case_of(op), choice["rules"], choice["selected"]
+    return _choices.pick("alone", case, costs, runs, device) == "places"
+
+
+def _made_alone(op: LinearOperator, asked: int, budget: int) -> _Alone | None:
+    inner, real, weight = _layout.about_image(op)
+    flat = _layout._flat(inner) or _layout.several(inner)
+    if not isinstance(flat, _layout._Again):  # lines of echo trains hold more than maps
+        return None
+    flat = flat.way() if isinstance(flat, _layout.Several) else flat
+    size = extension().alone_at_once(
+        *(flat.image[0], flat.image[-2:], flat.coils, flat.count),
+        *(torch.get_num_threads(), budget, asked if asked > 1 else 0),
+    )
+    return _Alone(flat, size, real, weight) if size else None
 
 
 def _turned(g: Gradient, order, shape) -> Gradient:
@@ -218,7 +403,7 @@ def within(normal, G: Sequence, b: torch.Tensor, device, iters: int):
     if terms and _native.grid(tuple(b.shape), *terms) is None:
         return None
     few = plan(normal, [], b, device, iters, 4, terms)
-    if few is None and _asked() != 0 and torch.device(device).type == "cpu":
+    if few is None and _asked() and torch.device(device).type == "cpu":
         laid = _layout.plan(normal, [_Term(g) for g in terms], b, device, iters)
         few = laid and Turned(laid[0], [p.g for p in laid[1]], b)
     return few
@@ -350,7 +535,7 @@ class Places(_Solve):
             for i, whole in enumerate(given):
                 self._replay()
                 b = self._bring(whole, at)
-                limit = _items.limit(self, tol, sizes[i], b)
+                limit = _items.limit(self, at, tol, sizes[i], b)
                 start = None if x0 is None else self._bring(x0[i], at)
                 x = run(self.normal, b, self.priors, start, limit)
                 self.of(out[i], at).copy_(x)

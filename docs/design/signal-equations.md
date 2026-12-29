@@ -1,0 +1,184 @@
+# Signal equations that a user writes
+
+A user has a formula for the signal of a voxel and writes it in PyTorch:
+
+```python
+def ivim(x):                                   # (..., 4) -> (..., b-values)
+    s, f, d, fast = (x[..., i : i + 1] for i in range(4))
+    return s * (f * torch.exp(-b * fast) + (1 - f) * torch.exp(-b * d))
+
+x = mr.gauss_newton(E @ mr.SignalModel(ivim), y, x0)
+```
+
+Before, PyTorch differentiated it by each unknown in turn and all derivatives were held: images
+times unknowns times contrasts, 7 GiB for a diffusion tensor with 31 contrasts at 128³.  Now the
+function is read once, and the runtime works out signal and derivative together, voxel by voxel, in
+every product.  Nothing of the size of the derivative exists.
+
+## From the function to a program
+
+1. **Reading** (`src/mrlang/_equation.py`).  The function runs once on a stand-in whose entries are
+   names of numbers, not numbers.  All voxels have the same names, so this takes 1 to 1.5 ms whatever
+   the size of the image.  What comes out is the arithmetic of one voxel as a list of operations.
+2. **Simplifying and differentiating** (`runtime/formula_writer.h`).  Equal operations become one,
+   constants are folded.  The product with `J` carries a change along with the values; the product with
+   `J^H` goes back through the operations, a contrast at a time, and through what the contrasts
+   share once at the end.
+3. **Placing**.  Operations come when a contrast needs them, so that few numbers are alive at a time;
+   products and sums become one step, a sine and cosine of the same angle too.  Each number gets a
+   register.
+4. **Running** (`runtime/cpu/formula.cpp`, `runtime/cuda/formula.cu`).  One kernel runs any program.
+   A processor does each step for 32 to 256 voxels at once, whose registers stay in the first cache.
+   On a card a thread does one voxel, with its registers in shared memory.
+
+Nothing is compiled on the user's machine.
+
+## Products with a large matrix
+
+A regression with a thousand features, a small network in every voxel or a distribution of
+many rates is a product with a large matrix, a function of each result, and a product with
+another matrix:
+
+    y = shape(x @ turns.T + shift) @ weight
+
+One by one these would be tens of thousands of steps. The reader keeps such a product as it
+is, from 32 columns on (`_Rows` in `_equation.py`), while the function only shifts and
+scales it and takes a cosine, sine, `tanh`, `exp` or `relu` of it. A second matrix makes one
+step of it, with the numbers in a table that all voxels share (`Table` in
+`runtime/formula.h`). Anything else done with the product writes it out as before.
+
+The step has three forms: the sums, their change with a change of `x`, and the way back. The
+writer takes them where it takes the slope of other operations, so all programs have them.
+Where the sums and their derivative are needed for the same `x`, and the derivative does not
+wait for the sums, they are one step, as the angles are the same.
+
+A processor takes the rows one after another for four registers of voxels, whose sums stay
+in the first cache. A card's thread takes 16 or 32 rows at a time for one or two voxels, in
+registers; a block first copies the next 1000 numbers of the table to its shared memory, so
+that its threads read the global memory once between them. The angles want a table's numbers
+input after input, and the sums want them row after row: a card has them both ways, and a
+thread keeps its sums in registers until the last row. Nothing that has the size of rows
+times voxels exists.
+
+A thread gets the registers of its kernel's largest branch, used or not, and they decide how
+many blocks a processor of the card runs. So there is a kernel for up to 4, 8, 16 and 24 sums
+and one for any number (`Room` in `runtime/formula.h`), each told how many blocks are to
+fit. Images are read where they are needed, often again, and a voxel's place is worked out
+each time. So axes that follow each other in every array are made one (`brief`): dividing a
+voxel's number by the sizes of an image took as long as 1000 rows.
+
+The fewer registers a program needs, the more voxels are on a card at a time. Two rules keep
+them few. Of the numbers a step needs, the one that takes the most steps to come to is
+worked out first: a long sum then adds up as it goes, and its terms do not wait for each other.
+And what was read may be read again, so it takes no register during a table's rows. That tells
+how few registers there may be (`read_again`). With that number the steps are laid out once more,
+and what was read stays as long as there is room: what is needed last goes first (`keep`, Belady's
+rule), as long as as many voxels fit on a card (`blocks_of`). The regression with 10 complex
+contrasts needs 22 registers a voxel, and 43 with its gradient, where all that is read would take
+20 alone.
+
+Outside a table's rows most of a card's time is waiting: for a step, for the registers it reads,
+for an image. So up to four steps that need nothing of each other are done at once (`at_once`).
+Sums and products of any kind go together, as each is `+-x y + z`; so do readings, and writings. The
+writer moves steps up to make such groups where registers allow it (`together`). And where
+voxels have one axis the address of an image is in the step itself, so that nothing has to be read
+to find it.
+
+What a step gives may lie where its inputs were (`LATE`). Beside very many rows even the other
+steps cost little: where it saves enough registers (`cost`), what is needed later is worked out
+again after them.
+
+`tools.PERK` is written this way ([perk.md](perk.md)).
+
+## The best row, and a row by its number
+
+    index = (x @ rows.mH).abs().argmax(-1)
+    y = numbers[index]
+
+are two more steps with a table, NEAREST and TAKEN in `runtime/formula.h`. For the first,
+real or complex, no scores are kept, and where the rows are of norm one most are left out by a
+bound that does not change the answer ([dictionary-matching.md](dictionary-matching.md)). The second
+serves lists that are looked up by any whole number, such as a curve between two of whose entries
+an equation interpolates. Neither has a derivative by the number: it jumps.
+
+`mr.Dictionary` is written this way.
+
+Tables are kept by their numbers as long as an equation uses them, so a fit that reads its
+function again at every step does not copy them, or put rows into groups, again.
+
+## The normal operator of a fit
+
+`J^H E^H E J` is worked through some contrasts at a time where the encoding leaves them apart:
+images of these, the encoding's normal operator, back to the unknowns.  Only these images are held.
+Together they take 16 MiB on a processor and 256 MiB on a card, or one contrast if that is more.  The
+encoding of a contrast is kept for the next product; a mask stays as small as it was given.
+
+The gradient and the misfit of a step are made the same way (`_formula.Normal.compare`): beside
+`E^H y` a fit then holds no images of all contrasts, neither the signal nor what the encoding makes
+of it.
+
+An encoding that mixes the contrasts (a subspace, for one) gets all their images at once.
+
+## What is read
+
+Known maps (a B1 map, say), complex numbers, `torch.where`, products of matrices, `einsum`, sums,
+stacking, indexing, also by whole numbers of the voxel's own, `argmax`, writing into arrays the function made itself, and the usual functions: `exp`,
+`log`, `sqrt`, `sin`, `cos`, `tanh`, `erf`, `atan2`, powers and what is made of them.
+
+PyTorch runs a function as before if it
+
+- decides by the values with `if`, or mixes voxels;
+- needs a gradient by an array it closes over;
+- is a network, or longer than 2^18 operations; on a card, if it needs more than 384 registers, or
+  1408 with a table;
+- brings its own derivative (`jacobian`, `A_jvp`, `A_vjp`);
+- has unknowns that are not `float32`, or more than four axes of voxels.
+
+Gradients of a solve by its data go through as for any other operator.
+
+## Times
+
+Processor, Xeon 2.1 GHz, 4 threads, AVX-512; ms / MiB at the peak beyond unknowns and data, result
+included (`src/tests/bench_formula.py`), 128³.  *Held*: PyTorch's derivatives, as before.
+
+|  | IVIM: 4 unknowns, 9 b-values | tensor: 7 unknowns, 31 contrasts | sodium, two pools: 5 unknowns, 16 contrasts |
+| --- | --- | --- | --- |
+| signal, equation | 33 / 144 | 104 / 496 | 73 / 256 |
+| signal, PyTorch | 163 / 360 | 433 / 1241 | 855 / 920 |
+| `J d`, equation | 43 / 208 | 127 / 608 | 109 / 336 |
+| `J d`, held | 73 / 209 | 363 / 610 | 140 / 332 |
+| `J^H v`, equation | 27 / 32 | 54 / 57 | 77 / 41 |
+| `J^H v`, held | 34 / 96 | 241 / 168 | 95 / 120 |
+| working out the derivatives, held only | 1906 / 1326 | 7084 / 7502 | 10521 / 3726 |
+| normal operator with 8 coils, equation | 714 / 222 | 2529 / 341 | 1214 / 269 |
+| normal operator with 8 coils, held | 631 / 1658 | 2767 / 5432 | 1206 / 2848 |
+
+Whole fits, three Newton steps with at most 20 iterations of CG each, eight coils, undersampled:
+
+| | held | equation | error held / equation |
+| --- | --- | --- | --- |
+| IVIM, 96 x 128 x 128, 9 b-values | 40.7 s / 3654 MiB | 36.6 s / 1657 MiB | 0.1625 / 0.1625 |
+| tensor, 64 x 96 x 96, 31 contrasts | 49.6 s / 5948 MiB | 28.6 s / 2113 MiB | 0.0560 / 0.0556 |
+
+Three steps are not a finished fit; they are the same work for both.  What was left of the memory
+were mostly the images of all contrasts, of the data, the signal and the misfit, and those of the
+coils for all of them.  Since 2026-12-28 only `E^H y` is held for all contrasts.  Two unknowns, 31
+contrasts of 64 x 96 x 96, 8 coils, points at random (139 MiB for one series of images): `irgnm`
+175 MiB for 1142 before, `gauss_newton` 206 for 1115, in the same time.
+
+Results agree with double precision to about 1e-7.
+
+An A40, 192³ (f19e7f75).  The held derivatives themselves are not in these peaks: 8 bytes an
+unknown, contrast and voxel, 1.9 GiB for IVIM and 11 GiB for the tensor.
+
+|  | IVIM | tensor | sodium |
+| --- | --- | --- | --- |
+| signal, equation | 6.1 / 486 | 11.8 / 1674 | 11.6 / 864 |
+| signal, PyTorch | 14.2 / 1216 | 38.6 / 4194 | 33.8 / 3078 |
+| `J d`, equation | 6.8 / 702 | 20.1 / 2052 | 20.9 / 1134 |
+| `J d`, held | 9.9 / 702 | 49.0 / 2052 | 21.2 / 1134 |
+| `J^H v`, equation | 3.3 / 108 | 14.6 / 190 | 25.4 / 136 |
+| `J^H v`, held | 6.7 / 324 | 28.1 / 568 | 13.7 / 406 |
+| working out the derivatives, held only | 153 / 4482 | 563 / 25299 | 610 / 12339 |
+| normal operator with 8 coils, equation | 94.9 / 864 | 336 / 1107 | 197 / 945 |
+| normal operator with 8 coils, held | 275 / 676 | 1418 / 1594 | 562 / 972 |

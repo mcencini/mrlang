@@ -1,12 +1,13 @@
-// A model's derivative seen by unknown coils, on the host: see ../series.h.
+// Images of few samples, and the systems within a voxel, on the host: see ../series.h.
 
 #include "../series.h"
 
 #include "../common/lanes.h"
+#include "../common/lines.h"
+#include "shuffles.h"
 
 #include <algorithm>
 #include <omp.h>
-#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -14,69 +15,45 @@ using namespace mrlang_series;
 
 namespace {
 
-const Product &product(const Problem &p) { return *static_cast<const Product *>(p.w); }
-
-// Few samples an image: columns side by side in the lanes of a register.
+// Few samples an image: rows side by side in the lanes of a register.
 using mrlang::LANES;
 using mrlang::Wide;
 using Lane = Complex<Wide>;
 
 Lane operator*(Wide a, Lane b) { return {a * b.x, a * b.y}; }
 Lane operator*(float a, Lane b) { return {a * b.x, a * b.y}; }
-Wide conj(Wide a) { return a; }
 
-Wide load(const float *from) {
-  Wide a;
-  std::memcpy(&a, from, sizeof a);
-  return a;
-}
-
-Lane load(const cx *from) {
-  float x[LANES], y[LANES];
-  for (int i = 0; i < LANES; ++i)
-    x[i] = from[i].x, y[i] = from[i].y;
-  return {load(x), load(y)};
-}
-
-Wide load(const Half *from) {
-  float x[LANES];
-  for (int i = 0; i < LANES; ++i)
-    x[i] = value(from[i]);
-  return load(x);
-}
-
-/// exp(-a) (Cephes' expf), for what is not far below zero.
-Wide falling(Wide a) {
-  Wide n, two;
-  for (int i = 0; i < LANES; ++i) {
-    a[i] = std::min(std::max(-a[i], -87.f), 88.f);
-    n[i] = std::rint(a[i] * 1.44269504088896341f);
+/// LANES rows, `apart` from one to the next, of `count` columns: to(x, column).
+template <class To> void read(const cx *from, int64_t apart, int64_t count, To to) {
+  for (int64_t x = 0; x < count; x += LANES) {
+    x = std::min(x, count - LANES); // the last ones overlap others
+    Wide re[LANES], im[LANES];
+    for (int i = 0; i < LANES; ++i) {
+      Wide two[2];
+      std::memcpy(two, from + i * apart + x, sizeof two);
+      re[i] = pick<Every<0>>(two[0], two[1]), im[i] = pick<Every<1>>(two[0], two[1]);
+    }
+    turned(re), turned(im);
+    for (int i = 0; i < LANES; ++i)
+      to(x + i, Lane{re[i], im[i]});
   }
-  const Wide r = a - n * 0.693359375f + n * 2.12194440e-4f;
-  const Wide q = ((((1.9875691500e-4f * r + 1.3981999507e-3f) * r + 8.3334519073e-3f) * r + 4.1665795894e-2f) * r + 1.6666665459e-1f) * r + 5.0000001201e-1f;
-  for (int i = 0; i < LANES; ++i) {
-    const int32_t bits = (int32_t(n[i]) + 127) << 23;
-    std::memcpy(reinterpret_cast<char *>(&two) + 4 * i, &bits, 4);
-  }
-  return (q * r * r + r + 1.f) * two;
 }
 
-struct Side { // LANES voxels side by side
-  using Many = Lane;
-  Lane operator()(const cx *from) const { return load(from); }
-  Wide operator()(const float *from) const { return load(from); }
-  Lane all(cx a) const { return {Wide{} + a.x, Wide{} + a.y}; }
-  Wide decay(Wide a) const { return falling(a); }
-};
-
-void onto(cx *to, Lane a, int skip) {
-  if (skip) { // columns of another thread's
-    for (int i = skip; i < LANES; ++i)
-      to[i].x += a.x[i], to[i].y += a.y[i];
-    return;
+/// The way back, but for the first rows, which are another batch's.
+template <class Of> void write(cx *to, int64_t apart, int64_t count, int skip, Of of) {
+  for (int64_t x = 0; x < count; x += LANES) {
+    x = std::min(x, count - LANES);
+    Wide re[LANES], im[LANES];
+    for (int i = 0; i < LANES; ++i) {
+      const Lane a = of(x + i);
+      re[i] = a.x, im[i] = a.y;
+    }
+    turned(re), turned(im);
+    for (int i = skip; i < LANES; ++i) {
+      const Wide two[2] = {pick<Zip<0>>(re[i], im[i]), pick<Zip<LANES / 2>>(re[i], im[i])};
+      std::memcpy(to + i * apart + x, two, sizeof two);
+    }
   }
-  for (int i = 0; i < LANES; ++i)
-    to[i].x += a.x[i], to[i].y += a.y[i];
 }
 
 /// The sum over the lanes, by halves.
@@ -157,62 +134,89 @@ Lane *transform(Lane *a, Lane *b, int64_t L, const cx *turns) {
 
 constexpr int64_t TOGETHER = 16; // images whose samples are held at a time
 
-/// LANES columns of an image, those from `done` on: the last ones of an image
-/// overlap others where the columns are no multiple.
-template <class W, int WIDTH> struct Columns {
-  static constexpr bool PRODUCTS = std::is_same_v<W, Product>;
+/// The kernels take 45 to 74 arguments, and no notice of more: these conventions let the
+/// caller clear them away.
+constexpr int MOST_WORDS = 96;
+
+/// A kernel, told these.
+void call(const Kernel &k, const int64_t (&told)[PARTS]) {
+  int64_t words[MOST_WORDS] = {};
+  std::copy(k.words, k.words + k.count, words);
+  for (int i = 0; i < k.changed; ++i)
+    words[k.changes[i].word] += k.changes[i].step * told[k.changes[i].told];
+  mrlang_lines_call::callN<MOST_WORDS>(k.fn, words, false);
+}
+
+/// LANES rows of some images: the last ones overlap others where the rows are no multiple.
+template <int WIDTH> struct Rows {
   const Samples &q;
-  const Problem &p = q.p;
-  Lane *mem, *phase = mem, *image = phase + q.samples, *a = image + q.rows, *b = a + q.grid;
-  Lane *grid = b + q.grid, *signal = grid + q.grid + q.width;
-  int64_t t, x;
-  int skip; // the lanes that another batch has
+  std::vector<char> held;
+  Lane *phase, *image, *a, *b, *grid, *maps; // maps: known coils', of these rows
+  cx *here;                                  // (coils, together, rows, columns), where made here
+  int64_t row = -1, y = 0;
+  int skip = 0; // the lanes that another batch has
   Wide on;
 
-  static size_t size(const Samples &q) { return q.samples + (1 + PRODUCTS) * q.rows + 3 * q.grid + q.width; }
+  Rows(const Samples &q) : q(q) {
+    const size_t line = q.columns, slab = q.made ? size_t(q.coils * q.together) * line : 0;
+    const size_t known = q.S ? size_t(q.coils) * line : 0;
+    const size_t lanes = q.samples + line + 3 * q.grid + q.width + known + slab;
+    held.resize((lanes + 1) * sizeof(Lane));
+    phase = reinterpret_cast<Lane *>((reinterpret_cast<size_t>(held.data()) + alignof(Lane) - 1) &
+                                     ~(alignof(Lane) - 1));
+    image = phase + q.samples, a = image + line, b = a + q.grid, grid = b + q.grid;
+    maps = grid + q.grid + q.width, here = reinterpret_cast<cx *>(maps + known);
+  }
 
-  void at(int64_t frame, int64_t b) {
-    t = frame, x = std::min(b * LANES, q.columns - LANES);
-    skip = int(b * LANES - x);
+  void at(int64_t batch) {
+    if (row == batch)
+      return;
+    row = batch, y = std::min(batch * LANES, q.rows - LANES);
+    skip = int(batch * LANES - y);
+    for (int i = 0; i < LANES; ++i)
+      on[i] = i >= skip;
+    for (int64_t c = 0; q.S && c < q.coils; ++c)
+      read(q.S + (c * q.rows + y) * q.columns, q.columns, q.columns,
+           [&](int64_t x, Lane v) { maps[c * q.columns + x] = v; });
+  }
+  void phases(int64_t t) {
     Wide lane;
     for (int i = 0; i < LANES; ++i)
-      lane[i] = float(x - q.columns / 2 + i), on[i] = i >= skip;
+      lane[i] = float(y - q.rows / 2 + i);
     const float *across = q.across + t * q.samples;
     for (int64_t j = 0; j < q.samples; ++j)
       phase[j] = turn(-across[j] * lane);
   }
-  int64_t place(int64_t y) const { return y -= q.rows / 2, y < 0 ? y + q.grid : y; }
-  const W *w(int64_t m) const { return static_cast<const W *>(p.w) + (t * p.maps + m) * p.voxels + x; }
+  int64_t place(int64_t x) const { return x -= q.columns / 2, x < 0 ? x + q.grid : x; }
 
-  /// The signal in row y; that of a Product is made once for all coils.
-  bool known() const { return !PRODUCTS && !p.s; }
-  Lane seen(int64_t y) const { return PRODUCTS ? signal[y] : load(p.s + t * p.voxels + y * q.columns + x); }
-  void signals() {
-    if constexpr (PRODUCTS)
-      for (int64_t y = 0; y < q.rows; ++y)
-        signal[y] = Factors(product(p), p, t).signal(y * q.columns + x, Side{});
+  /// These rows of coil c in image t, the i-th of `n` that go together.
+  template <class T> T *rows(T *images, int64_t c, int64_t t, int64_t i) const {
+    return q.made ? here + (c * q.together + i) * LANES * q.columns : images + q.image(c, t) + y * q.columns;
+  }
+  void pass(const Kernel *kernels, const cx *z, int64_t t, int64_t n) const {
+    const int64_t start = skip * q.columns;
+    const int64_t told[PARTS] = {y * q.columns + start, LANES * q.columns - start, t, n,
+                                 int64_t(here + start), int64_t(z), LANES * q.columns};
+    for (int k = 0; k < q.kernels; ++k)
+      call(kernels[k], told);
   }
 
-  void there(const cx *z, cx *d) {
-    const int64_t nx = q.columns, L = q.grid;
-    for (int64_t y = 0; y < q.rows; ++y) {
-      Lane sum{};
-      if constexpr (PRODUCTS)
-        Factors(product(p), p, t).both(z, y * nx + x, Side{}, signal[y], sum);
-      else
-        for (int64_t m = 0; m < p.maps; ++m)
-          sum = sum + load(w(m) + y * nx) * load(z + m * p.voxels + y * nx + x);
-      if (known())
-        sum = load(z + t * p.voxels + y * nx + x);
-      image[y] = (q.roll[y] * on) * sum;
-    }
-    for (int64_t c = 0; c < p.coils; ++c, d += q.samples) {
-      const cx *S = p.S + c * p.voxels + x, *k = z + (p.maps + c) * p.voxels + x;
-      std::fill(a + q.rows / 2, a + L - q.rows / 2, Lane{});
-      for (int64_t y = 0; y < q.rows; ++y)
-        a[place(y)] = load(S + y * nx) * image[y];
-      for (int64_t y = 0; !known() && y < q.rows; ++y)
-        a[place(y)] = a[place(y)] + (q.roll[y] * on) * (seen(y) * load(k + y * nx));
+  /// To the samples d, `each` for an image, from n images at t.
+  void there(const cx *in, cx *d, int64_t t, int64_t n, int64_t each) {
+    if (q.made)
+      pass(q.made, in, t, n);
+    for (int64_t i = 0; i < n; ++i)
+      one(in, d + i * each, t + i, i);
+  }
+  void one(const cx *in, cx *d, int64_t t, int64_t i) {
+    const int64_t L = q.grid;
+    phases(t);
+    for (int64_t c = 0; c < q.coils; ++c, d += q.samples) {
+      std::fill(a + q.columns / 2, a + L - q.columns / 2, Lane{});
+      read(rows(in, c, t, i), q.columns, q.columns, [&](int64_t x, Lane u) {
+        const Lane v = (q.roll[x] * on) * u;
+        a[place(x)] = q.S ? maps[c * q.columns + x] * v : v;
+      });
       const Lane *done = transform(a, b, L, q.turns);
       std::copy(done, done + L, grid);
       std::copy(done, done + q.width, grid + L);
@@ -220,81 +224,75 @@ template <class W, int WIDTH> struct Columns {
       const int32_t *first = q.first + t * q.samples;
       for (int64_t j = 0; j < q.samples; ++j, taps += q.width) {
         Lane sum{};
-        for (int i = 0; i < WIDTH; ++i)
-          sum = sum + taps[i] * grid[first[j] + i];
+        for (int k = 0; k < WIDTH; ++k)
+          sum = sum + taps[k] * grid[first[j] + k];
         add(d[j], total(sum * phase[j]));
       }
     }
   }
 
-  void back(const cx *d, cx *z) {
-    const int64_t nx = q.columns, L = q.grid;
-    signals();
+  void back(const cx *d, cx *out, int64_t t, int64_t n, int64_t each) {
+    for (int64_t i = 0; i < n; ++i)
+      other(d + i * each, out, t + i, i);
+    if (q.gathered)
+      pass(q.gathered, out, t, n);
+  }
+  void other(const cx *d, cx *out, int64_t t, int64_t i) {
+    const int64_t L = q.grid, nx = q.columns;
     const float *energy = q.energy ? q.energy + t * q.samples : nullptr;
-    std::fill(image, image + q.rows, Lane{});
-    for (int64_t c = 0; c < p.coils; ++c, d += q.samples) {
+    phases(t);
+    std::fill(image, image + nx, Lane{});
+    for (int64_t c = 0; c < q.coils; ++c, d += q.samples) {
       std::fill(grid, grid + L + q.width, Lane{});
       const float *taps = q.taps + t * q.samples * q.width;
       const int32_t *first = q.first + t * q.samples;
       for (int64_t j = 0; j < q.samples; ++j, taps += q.width) {
         const cx e = energy ? energy[j] * d[j] : d[j];
         const Lane v = Lane{Wide{} + e.x, Wide{} + e.y} * conj(phase[j]);
-        for (int i = 0; i < WIDTH; ++i)
-          grid[first[j] + i] = grid[first[j] + i] + taps[i] * v;
+        for (int k = 0; k < WIDTH; ++k)
+          grid[first[j] + k] = grid[first[j] + k] + taps[k] * v;
       }
-      for (int64_t i = 0; i < q.width; ++i)
-        grid[i] = grid[i] + grid[L + i];
-      for (int64_t i = 0; i < L; ++i) // the other sign: the parts swapped
-        a[i] = {grid[i].y, grid[i].x};
+      for (int64_t k = 0; k < q.width; ++k)
+        grid[k] = grid[k] + grid[L + k];
+      for (int64_t k = 0; k < L; ++k) // the other sign: the parts swapped
+        a[k] = {grid[k].y, grid[k].x};
       const Lane *done = transform(a, b, L, q.turns);
-      const cx *S = p.S + c * p.voxels + x;
-      cx *k = z + (p.maps + c) * p.voxels + x;
-      for (int64_t y = 0; y < q.rows; ++y) {
-        const Lane v = done[place(y)], u = (q.roll[y] * on) * Lane{v.y, v.x};
-        image[y] = image[y] + conj(load(S + y * nx)) * u;
-        if (!known())
-          onto(k + y * nx, conj(seen(y)) * u, skip);
-      }
+      const auto column = [&](int64_t x) {
+        const Lane v = done[place(x)];
+        return q.roll[x] * Lane{v.y, v.x};
+      };
+      if (!q.S)
+        write(rows(out, c, t, i), nx, nx, skip, column);
+      for (int64_t x = 0; q.S && x < nx; ++x)
+        image[x] = image[x] + conj(maps[c * nx + x]) * column(x);
     }
-    for (int64_t y = 0; known() && y < q.rows; ++y)
-      onto(z + t * p.voxels + y * nx + x, image[y], skip);
-    if constexpr (PRODUCTS) {
-      const Factors w(product(p), p, t);
-      for (int64_t y = 0; y < q.rows; ++y)
-        w.gather(image[y], signal[y], y * nx + x, Side{},
-                 [&](int64_t m, Lane a) { onto(z + m * p.voxels + y * nx + x, a, skip); });
-    } else {
-      for (int64_t m = 0; m < p.maps; ++m)
-        for (int64_t y = 0; y < q.rows; ++y)
-          onto(z + m * p.voxels + y * nx + x, conj(load(w(m) + y * nx)) * image[y], skip);
-    }
+    if (q.S)
+      write(rows(out, 0, t, i), nx, nx, skip, [&](int64_t x) { return image[x]; });
   }
 };
 
-/// By columns and not by images: what comes back is a sum over the images, and
-/// no two threads write the same voxel.  What goes there each thread sums by
-/// itself, over few images at a time.
-template <class W, int WIDTH> void encode(const Samples &q, const cx *in, cx *out) {
-  const Problem &p = q.p;
-  const int64_t batches = (q.columns + LANES - 1) / LANES, each = p.coils * q.samples;
+/// By rows and not by images: no two threads write the same voxel.  What goes there each
+/// thread sums by itself, over few images at a time.  Without kernels in it, `out` may be
+/// `in`.
+template <int WIDTH> void encode(const Samples &q, const cx *in, cx *out) {
+  const int64_t batches = (q.rows + LANES - 1) / LANES, each = q.coils * q.samples;
+  const int64_t step = q.made ? q.together : 1;
   const int threads = omp_get_max_threads();
   std::vector<cx> sums(q.there ? threads * TOGETHER * each : 0);
 #pragma omp parallel num_threads(threads)
   {
-    std::vector<char> held(Columns<W, WIDTH>::size(q) * sizeof(Lane) + alignof(Lane));
-    const size_t start = (reinterpret_cast<size_t>(held.data()) + alignof(Lane) - 1) & ~(alignof(Lane) - 1);
-    Columns<W, WIDTH> columns{q, q.p, reinterpret_cast<Lane *>(start)};
-    for (int64_t t = 0; t < p.frames; t += TOGETHER) {
-      const int64_t n = std::min(TOGETHER, p.frames - t);
+    Rows<WIDTH> rows(q);
+    for (int64_t t = 0; t < q.frames; t += TOGETHER) {
+      const int64_t n = std::min(TOGETHER, q.frames - t);
       const cx *d = q.there ? sums.data() : in + t * each;
       if (q.there) {
         cx *mine = sums.data() + omp_get_thread_num() * TOGETHER * each;
         std::fill(mine, mine + n * each, cx{});
 #pragma omp for schedule(static) collapse(2)
         for (int64_t b = 0; b < batches; ++b)
-          for (int64_t i = 0; i < n; ++i) {
-            columns.at(t + i, b);
-            columns.there(in, mine + i * each);
+          for (int64_t i = 0; i < n; i += step) {
+            rows.at(b);
+            rows.there(in, mine + i * each, t + i, std::min(step, n - i), each);
           }
         cx *to = q.back ? sums.data() : out + t * each;
 #pragma omp for schedule(static)
@@ -308,9 +306,9 @@ template <class W, int WIDTH> void encode(const Samples &q, const cx *in, cx *ou
       if (q.back) {
 #pragma omp for schedule(static)
         for (int64_t b = 0; b < batches; ++b)
-          for (int64_t i = 0; i < n; ++i) {
-            columns.at(t + i, b);
-            columns.back(d + i * each, out);
+          for (int64_t i = 0; i < n; i += step) {
+            rows.at(b);
+            rows.back(d + i * each, out, t + i, std::min(step, n - i), each);
           }
       }
     }
@@ -318,13 +316,13 @@ template <class W, int WIDTH> void encode(const Samples &q, const cx *in, cx *ou
 }
 
 /// The width of the kernel is known to the compiler.
-template <class W, int WIDTH = 5> int run(const Samples &q, const cx *in, cx *out) {
+template <int WIDTH = 5> int run(const Samples &q, const cx *in, cx *out) {
   if constexpr (WIDTH > 9) {
     return 1;
   } else {
     if (q.width != WIDTH)
-      return run<W, WIDTH + 1>(q, in, out);
-    encode<W, WIDTH>(q, in, out);
+      return run<WIDTH + 1>(q, in, out);
+    encode<WIDTH>(q, in, out);
     return 0;
   }
 }
@@ -333,11 +331,10 @@ template <class W, int WIDTH = 5> int run(const Samples &q, const cx *in, cx *ou
 
 // Few samples an image, there, back or both, which then hold no samples outside.
 extern "C" __attribute__((visibility("default"))) int64_t
-mrlang_cpu_few_samples(const cx *in, const cx *, cx *out, cx *, const Samples *q) {
-  if (q->p.real == PRODUCT)
-    return run<Product>(*q, in, out);
-  return q->p.real ? run<Half>(*q, in, out) : run<cx>(*q, in, out);
+mrlang_cpu_samples(const cx *in, const cx *, cx *out, cx *, const Samples *q) {
+  return run(*q, in, out);
 }
+
 namespace {
 
 template <class Act> void each_voxel(int64_t voxels, Act act) {

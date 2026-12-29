@@ -38,6 +38,8 @@ from mrlang import (  # noqa: E402
     _gridded,
     _lattice,
     _layout,
+    _real,
+    _runtime,
     _wave,
 )
 from mrlang._adjoint import catalog as back_catalog  # noqa: E402
@@ -140,6 +142,14 @@ def catalog() -> list[mr.LinearOperator]:
                             storage=torch.bfloat16,
                         )
                     )
+        # Pointwise weights that keep their broadcast axes: the kernel reads
+        # the small array, not a copy expanded over the image. Every singleton
+        # layout for these ranks has the same multiply lowering.
+        for wrank in range(1, rank + 1):
+            for weights in itertools.product((1, 2), repeat=wrank):
+                if 1 in weights:
+                    for make in (c, r):
+                        add(_wave._along(mr.Diagonal, make(*weights), shape))
         for naxes in range(1, min(rank, 3) + 1):
             for centered in (False, True):
                 add(
@@ -170,6 +180,10 @@ def catalog() -> list[mr.LinearOperator]:
                 if axis < rank - 1:
                     for make in (c, r):
                         add(mr.Mix(make(2, 2, *shape[axis + 1 :]), shape, axis=axis))
+                        # A matrix along the last axis alone, a basis and segments
+                        # along the readout: ``_apply._flat`` brings all to this.
+                        if rank == 4 and axis == 1:
+                            add(mr.Mix(make(2, 2, shape[-1]), shape, axis=axis))
                         # Hermitian, by its upper triangle.
                         n = shape[axis]
                         add(
@@ -839,6 +853,7 @@ def catalog() -> list[mr.LinearOperator]:
         for s in (False, True):
             ops.append(_columned((2, 2, 2), matrix=matrix, kernels=True, scaled=s))
     ops += _folded_kernels()
+    ops += boundary_catalog(ops)  # plain kernels also cover declined line schedules
     return completed(ops)
 
 
@@ -951,6 +966,25 @@ def _series(
     return C.H @ F.H @ _Lines(r(2, 2, 1), C.oshape) @ F @ C
 
 
+def _lined(storage=None, kernels=False, scaled=False, across=False) -> list:
+    """The acquired lines of a volume's k-space, back, and both
+    (runtime/cuda/lines/lined.cuh).
+    ``across``: a matrix over the partitions in place of the transform there."""
+    from mrlang._coils import CoilKernels, Made
+    from mrlang._sampled import Lines
+
+    shape = (2, 2, 2)
+    if kernels:
+        C = Made(CoilKernels(c(2, *shape), shape))
+    else:
+        C = mr.Coils(c(2, *shape), shape, storage=storage)
+    F = mr.FFT(C.oshape, axes=(2,) if across else (1, 2), centred=False)
+    A = Lines(torch.zeros(3, dtype=torch.int32), c(3), C.oshape)
+    A = A @ mr.Mix(c(2, 2), C.oshape, axis=1) @ F if across else A @ F
+    A = A @ C @ mr.Diagonal(r(*shape), shape) if scaled else A @ C
+    return [A, A.H, A.H @ A]
+
+
 def _turned(shape) -> mr.LinearOperator:
     """A volume moved and turned (runtime/cuda/lines/turns.cuh): one form for every
     pose, and for the way back, which is a ramp too."""
@@ -1021,6 +1055,47 @@ def made_catalog() -> list[mr.LinearOperator]:
     return ops
 
 
+def boundary_catalog(ops) -> list[mr.LinearOperator]:
+    """Dense leading-axis contractions at either end of spatial line chains.
+
+    Derive the ABI from existing chains, without adding acquisition-specific
+    forms. The compiler decides which shapes its boundary lowering accepts.
+    """
+    from mrlang._linop import _Adjoint, _Compose, same
+
+    result = []
+    for op in ops:
+        factors = list(op._factors())
+        if len(factors) < 3:
+            continue
+        last, first = factors[0], factors[-1]
+        load = first if type(first) is mr.Coils else None
+        store = last.op if isinstance(last, _Adjoint) else None
+        if type(store) is not mr.Coils:
+            store = None
+        if load is None and store is None:
+            continue
+        C = load if load is not None else store
+        d = len(C.ishape)
+        if d not in (2, 3) or tuple(C.oshape[1:]) != C.ishape:
+            continue
+        if load is not None and store is not None and not same(load, store):
+            continue
+        transforms = [f.op if isinstance(f, _Adjoint) else f for f in factors]
+        axes = {tuple(f.axes) for f in transforms if type(f) is mr.FFT}
+        if len(axes) < 2 or any(0 in a for a in axes):
+            continue
+        if any(isinstance(f, mr.Mix) for f in transforms):
+            continue  # independent coefficients and middle matrices come later
+        M = mr.Mix(c(C.oshape[0], 2, *C.ishape), (2, *C.ishape), axis=0)
+        if load is not None:
+            factors[-1] = M
+        if store is not None:
+            factors[0] = M.H
+        result.append(_Compose(factors, simple=True))
+    return result
+
+
 def line_catalog() -> list[mr.LinearOperator]:
     """Products that are line kernels alone: nothing else stands in for them."""
     from mrlang import _rigid
@@ -1029,7 +1104,14 @@ def line_catalog() -> list[mr.LinearOperator]:
     # and what both change by, or give against a second one, by the pose.
     pairs = (_rigid.TANGENT, _rigid.GRADIENT)
     ops = [_rigid.turning(way, True) for way in (_rigid.FORWARD, _rigid.ADJOINT)]
-    return ops + [_rigid.turning(way, on) for way in pairs for on in (False, True)]
+    ops += [_rigid.turning(way, on) for way in pairs for on in (False, True)]
+    # The lines a scan acquired, of maps and transforms taken along the others alone.
+    for across in (False, True):
+        for storage in (None, torch.bfloat16):
+            ops += _lined(storage, across=across)
+        for s in (False, True):
+            ops += _lined(kernels=True, scaled=s, across=across)
+    return ops
 
 
 def model_catalog() -> list[mr.LinearOperator]:
@@ -1216,6 +1298,12 @@ def build(stem: str, kind: str, forms, out: pathlib.Path, target) -> None:
     print(f"{kind}: {len(symbols)} kernels, {sizes}, {time.perf_counter() - t:.0f} s")
 
 
+def every_form_is_there() -> None:
+    """What is built must not follow from the libraries that lie in the package."""
+    _apply.kernels = lambda op, device: 1
+    _runtime.has_kernel = _real.has_kernel = lambda op, device: (True, False)
+
+
 def main() -> None:
     """``--models`` builds only the signal models' libraries (``models_*``).
 
@@ -1226,21 +1314,23 @@ def main() -> None:
     parser.add_argument("--double", action="store_true")
     parser.add_argument("--models", action="store_true")
     parser.add_argument("--kernels", action="store_true", help="all but the models")
+    parser.add_argument("--host", action="store_true", help="nothing for a card")
     parser.add_argument("--target", choices=sorted(TARGETS), default=host_target().name)
     args = parser.parse_args()
     target = TARGETS[args.target]
     out = args.out or pathlib.Path(mr.__file__).parent / "_kernels"
     out.mkdir(parents=True, exist_ok=True)
     # CUDA is built for x86-64 Linux only so far.
-    kinds = ("cpu", "cuda") if target.name == "linux-x86_64" else ("cpu",)
+    card = target.name == "linux-x86_64" and not args.host
+    kinds = ("cpu", "cuda") if card else ("cpu",)
     if args.double:
         forms = both_parities(catalog(), torch.complex128)
         for kind in kinds:
             build("kernels64", kind, forms, out, target)
         return
     # Some operators are put together by the kernels there are.  Those installed may be
-    # none, or of an earlier version: here every form counts as one kernel.
-    _apply.kernels = lambda op, device: 1
+    # none, or of an earlier version: here every form is one kernel and there.
+    every_form_is_there()
     # The runtime first: on Windows the kernels link against its import library.
     for kind in kinds:
         build_runtime(kind, out / f"runtime_{kind}{target.suffix}", target)

@@ -41,12 +41,18 @@ enum Kind : int32_t { KERNEL = 0, HOST = 1, SCALE = 2, ADD = 3, LINES = 4 };
 /// Buffers a step names: the operator's own input and output, or a number.
 enum : int32_t { INPUT = -1, OUTPUT = -2 };
 
+constexpr int MAX_RANK = 8;
+
 /// The weight that starts at argument `at`, of `rank` axes, the second being
 /// the places, and `bytes` an entry; its strides, counted in `unit` bytes, say
 /// how it lies.  Without the last axis of a pair, which is contiguous.
 struct Gather {
   int64_t at, rank, bytes, unit;
   int64_t dims; // of the argument: rank, and one more for a pair
+  /// Null, or a volume of complex numbers that multiplies every coil, with the strides
+  /// of the weight's axes from the second on, counted in entries.
+  const Complex<float> *times;
+  int64_t by[MAX_RANK];
 };
 
 /// One step.  Mirrors _native.Step in Python.
@@ -373,8 +379,12 @@ inline double largest(const std::vector<double> &d, const std::vector<double> &e
 /// matrix.  12 products come closer to it than 30 of BART's `power`, which
 /// looks at the last vector alone (at most 1.4 % below against 3.7 over six
 /// encodings).  The buffers are those of `cg`, but x is not used; r is the start.
+/// `most`: no eigenvalue is above it.  It is returned, and no further product made, as
+/// soon as one is known to be within `CLOSE` of it.  Zero: nothing is known.
 /// Negative: a host step failed.
-template <class V> double lanczos(V &v, const Program &A, int64_t n, int64_t iters) {
+constexpr double CLOSE = 1.05;
+template <class V>
+double lanczos(V &v, const Program &A, int64_t n, int64_t iters, double most = 0) {
   void **buffers = A.buffers;
   void *r = buffers[CG_R], *p = buffers[CG_P], *q = buffers[CG_Q];
   const auto trips = v.trips(A);
@@ -402,6 +412,8 @@ template <class V> double lanczos(V &v, const Program &A, int64_t n, int64_t ite
     first = d.empty() ? old : first;
     const double beta = fresh / old, over = pq / old; // 1 / alpha
     d.push_back(over + kept);
+    if (most > 0 && CLOSE * largest(d, e) >= most)
+      return most;
     e.push_back(std::sqrt(beta) * over);
     kept = beta * over;
     if (fresh < 1e-10 * first) // solved: what follows is rounding
@@ -431,7 +443,6 @@ enum ProxKind : int32_t {
   PROX_BOX = 12,        // both parts of z between `weight` and `high`
 };
 
-constexpr int MAX_RANK = 8;
 
 struct Prox {
   int32_t kind, rank;
@@ -462,7 +473,8 @@ struct Prox {
   void *levels;          // PROX_WAVELET: mrlang_cuda_wavelet_levels, or null
   void *derivative;      // PROX_LOW_RANK: mrlang_*_low_rank_derivative, or null
   int64_t ahead;         // PROX_WAVELET at a point: the derivative, not its transpose
-  double high;           // PROX_BOX
+  double high;           // PROX_BOX; PROX_TANGENT: what the shrinkage took off, where the
+                         // point is what it returned, else 0
 };
 
 using Monitor = int (*)(void *context, int64_t iteration, int32_t buffer);
@@ -581,8 +593,11 @@ template <class V> int prox(V &v, void **buffers, Prox &g, int32_t z, double ste
     v.boxed(a, g.weight, g.high, g.size);
     return 0;
   case PROX_TANGENT:
-    if (t > 0)
-      v.tangent(a, g.point, t, 0, g.layout, -1);
+    if (t > 0) {
+      if (g.rank <= MAX_RANK && g.shape[0] > 0)
+        v.shaped(g.rank, g.shape);
+      v.tangent(a, static_cast<const cx *>(g.point), t, g.high, g.layout, -1);
+    }
     return 0;
   case PROX_LOW_RANK:
     if (t > 0) {
@@ -662,26 +677,32 @@ int prox_back(V &v, void **buffers, Prox &g, void *z, void *point, double step, 
   cx *const p = static_cast<cx *>(room), *const q = p + whole;
   // The step is S T W, with the synthesis S.  Its transpose is W^H T S^H, where S^H is an
   // analysis with the second pair of filters, and W^H a synthesis with the first.
-  auto analysis = [&](void *image, cx *c, const float *filters, int mode) {
+  auto analysis = [&](void *image, cx *c, const float *filters, int mode, void *work) {
     if (g.levels) { // what lies between the bands stays as it is
       v.zero(c, whole);
       Prox h = g;
       h.filters = filters;
       h.modes[0] = h.modes[1] = mode;
-      if (int done = v.levels(h, image, c, shift, 0.0, true, false); done != 2)
+      if (int done = v.levels(h, image, c, shift, 0.0, true, false, work); done != 2)
         return done;
     }
     v.roll(image, dense, c, inside, g.rank, g.shape, shift, 1);
     return v.wavelet(g.function, c, g.rank, inside, g.steps, g.count, filters, g.taps, mode);
   };
   const float *const second = g.filters + 2 * g.taps;
-  if (analysis(point, p, g.filters, g.modes[0]) ||
-      analysis(z, q, g.ahead ? g.filters : second, g.modes[0] & (g.ahead ? -1 : g.modes[1])))
+  // The card's fused levels otherwise keep their intermediate low bands in the
+  // image itself (Levels::place, runtime/cuda/levels.cuh).  The point is read-only,
+  // but q is unused until its own analysis.  Every intermediate low band is
+  // matched in size by a disjoint high band in the coefficients, so q has room
+  // for all of them.  The analysis of z needs no such room: z is to be replaced.
+  if (analysis(point, p, g.filters, g.modes[0], q) ||
+      analysis(z, q, g.ahead ? g.filters : second, g.modes[0] & (g.ahead ? -1 : g.modes[1]),
+               nullptr))
     return 1;
-  v.tangent(q, p, t, 0, g.layout, slot);
+  v.tangent(q, static_cast<const cx *>(p), t, 0, g.layout, slot);
   const float *const back = g.ahead ? second : g.filters;
   const int mode = g.ahead ? g.modes[1] : g.modes[0] | g.modes[1];
-  if (g.levels && (g.ahead || g.modes[0] == (g.modes[0] & g.modes[1]))) { // no mirror
+  if (g.levels) {
     Prox h = g;
     h.filters = back - 2 * g.taps; // those of the way back come second there
     h.modes[1] = mode;
@@ -722,10 +743,32 @@ template <class V> int64_t each(V &v, Each &f) {
       v.zero(own[CG_X], cut.few());
       v.combine(false, 1.0, f.b, own[CG_R], cut.few());
       v.clear(0, SLOTS);
-      const double found = lanczos(v, *system->normal, cut.few(), f.iters);
+      const double found = lanczos(v, *system->normal, cut.few(), f.iters, f.most);
       if (!(found >= 0) || v.failed)
         return -1;
       f.tol = std::max(f.tol, found);
+      if (f.most > 0 && found >= f.most) // no part has more
+        break;
+    }
+    return 0;
+  }
+  if (f.kind == EACH_PRODUCT) {
+    const auto &product = *static_cast<const Program *>(f.run);
+    cx *const x = static_cast<cx *>(product.buffers[0]);
+    cx *const y = static_cast<cx *>(product.buffers[1]);
+    for (int64_t at = 0; at < parts.count; at += parts.size) {
+      Cut<V> cut(v, parts, at);
+      if (cut.open())
+        return -1;
+      cut.bring(static_cast<const cx *>(f.b), x);
+      if (apply(v, product, 0, 1) || v.failed)
+        return -1;
+      if (f.started) { // added to what is there
+        cut.bring(static_cast<const cx *>(f.x), x);
+        v.combine(true, 1.0, x, y, cut.few());
+      }
+      v.flush();
+      cut.back(y, static_cast<cx *>(f.x));
     }
     return 0;
   }

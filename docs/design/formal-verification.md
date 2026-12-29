@@ -1,0 +1,491 @@
+# Formal verification of compiler rules
+
+Part of #151; tracker #173. This is independent of the current line-pass
+composition and NUFFT implementation work. The initial proof sources live in
+`verification/`; nothing imports Lean or Mathlib from the compiler, wheel,
+or runtime. This is not a verified compiler or generated CUDA kernel yet.
+
+## A semantic boundary
+
+The dialect in `compiler/include/mrlang/Dialect/MRI/MRIOps.td` describes
+operators, not materialized data: compositions apply the last factor first
+and adjoints are conjugate transposes. `mri.mix` is a matrix along one axis,
+possibly per voxel, with two leading weight axes (output then input) and
+the remaining axes broadcast over data. `mri.fft` is unitary with scale
+and centering defined by its attributes.
+
+Model an image as a finite complex tensor of n spatial places and i input
+coefficients. The leading output-channel count is o, and the transformed
+spatial count k. Spatial multi-indices are represented by a logical
+bijection to `Fin n` or `Fin k`. Map weights are a function W(v,a,b) of
+voxel, output channel and input coefficient, in logical order; they need
+not be stored in this order. A spatial transform is a complex matrix
+T(q,v), the *same* for every output channel. Its entries include every
+normalization and centering convention. For a centred unitary DFT, for
+example, the entries on an axis of length n are
+`exp(-2πi(q-floor(n/2))(v-floor(n/2))/n)/sqrt(n)`; uncentred uses unshifted
+coordinates. A product along several axes can be represented by one T.
+The proof does not recognize or verify a particular FFT, NUFFT, gridding,
+permutation, centering or scaling implementation. The compiler must show
+that the transform really has the specified logical T, and has the same
+T for every channel.
+
+The separate forward operator first computes
+`u(v,a) = sum_b W(v,a,b) x(v,b)`, then
+`z(q,a) = sum_v T(q,v) u(v,a)`. The fused denotation defines
+`z(q,a) = sum_v sum_b T(q,v) W(v,a,b) x(v,b)`, without naming
+a full intermediate channel image. The reverse goes from
+`r(v,a) = sum_q conj(T(q,v)) y(q,a)` to
+`x'(v,b) = sum_a conj(W(v,a,b)) r(v,a)`; the fused denotation
+is the corresponding double sum.
+
+These are semantic equalities, not a proposed dense Fourier implementation:
+the real implementation should keep its fast transforms and apply the map
+contraction on load and the conjugate reduction on store. The exact-algebra
+proof places no performance or memory claim on that implementation.
+
+In `MapBoundary.lean`, the proofs use distributivity and associativity of
+complex multiplication to establish forward and backward equality for
+**all** dimensions and weights. Independent inner-product identities
+prove that the two fused forms are adjoints, using the inner product
+conjugate-linear in its first argument. Interchanging finite sums
+is justified by their commutativity, not by a floating-point
+reassociation assumption.
+
+## Shapes and strides
+
+The types `Fin n`, `Fin k`, `Fin o` and `Fin i` make logical dimension
+compatibility explicit; there are no out-of-range logical indices.
+`StridedMaps.lean` models a read-only affine map bank at a nonnegative
+element offset, with nonnegative voxel, output-channel and input-coefficient
+strides. Zero strides permit broadcasts.
+
+The caller supplies actual storage size and the bound
+
+    offset + (n-1)*voxel_stride + (o-1)*out_stride + (i-1)*in_stride < size
+
+(natural subtraction). From this bound the Lean function `MapLayout.address`
+returns a `Fin size` for every logical entry; its range proof is checked
+even though the proof itself has no runtime representation.
+`strided_fusion` applies the equivalences to the resulting view.
+For empty domains there are no corresponding logical reads; the stated
+bound is conservative. This does not establish a bound for the input
+image, transform buffers, stores, or arbitrary negative strides.
+
+The candidate correspondence to the ongoing #174 implementation is
+`runtime/common/nufft_maps.h::MrlangMapLayout` and
+`mrlang_nufft_maps::at` (on #174, not yet main):
+voxel stride one, output axis coil, input axis set, strides in complex
+entries, and a selected coefficient encoded by the base pointer.
+The read of bfloat16 pairs needs a separate exact-storage decoding
+argument and machine offset multiplication by two must be checked.
+The map/transform proof does not supply these.
+Similarly, `compiler/lib/Dialect/MRI/EmitLines.cpp` describes a matrix
+loaded through on the forward side and its conjugate transpose at the
+reverse store. `runtime/common/rules.h::Lines` admits surrounding Mix
+operations according to schedule guards. Both are correspondence
+candidates, not verified lowering in this PR. No edits to these sources.
+
+## Trusted components and remaining obligations
+
+The exact semantics uses ordinary Mathlib complex numbers and finite sums;
+Lean's logical kernel checks the proof terms using Mathlib's standard
+axioms. There are no new axioms or admitted proofs. CI checks each main
+theorem's axiom dependencies against its expected standard list (and prints
+them), and treats proof-file warnings as errors.
+This mathematical layer has no reconstruction-time theorem-proving cost.
+
+Before applying verification to a real compiler rewrite, independently
+establish and test:
+
+- The IR shape, matrix axis, spatial coordinate bijection and same-transform
+  preconditions. Include identical scale, centering, direction, padding
+  and cropping where relevant. Do not silently flatten a noncontiguous
+  view or a channel-dependent trajectory. Packed/compressed matrices,
+  gather/scatter and real-part operators are not modeled here.
+- The finite-layout bound in *checked* C++ machine arithmetic, actual
+  allocated capacity, element byte strides, signedness and overflow of
+  every computed address. Read-only storage may overlap; store aliasing,
+  ownership, lifetimes, scratch allowances and concurrency need their
+  own proof obligations.
+- The emitted load/transform/store code has the denotation asserted in the
+  theorem, under the stated guards. Tie a stable theorem identifier
+  to the specific compiler rewrite, make guards independently testable,
+  and fail the verification gate if a change breaks their correspondence.
+  This stage follows stabilization of the current composable passes.
+- IEEE float32/bfloat16 rounding/order, scaling, reduction precision,
+  exact decoding, FFT library semantics, NUFFT approximation and error
+  bounds are separate numerical obligations. Keep current written-double
+  reference, fresh random seeds, host card simulation and A40 validation
+  at exact-head provenance. Never loosen numerical tolerances or infer
+  peak memory or latency from a proof.
+
+The first slice adds a checkable semantic model and theorems. The
+following section adds a tested correspondence at the MRI rewrite level;
+#173 remains open for executable and numerical correspondence. MLIR/SMT buffer obligations and any LLVM-level Alive2
+checks should complement, not replace, these domain identities.
+
+## A first correspondence to an existing MRI rewrite
+
+`NormalRules.cpp::SubspaceGram`, registered only in the normal simplifier,
+replaces `B^H M^H M B`, and the separately guarded `B^H W B`, with
+`mri.gram` followed by a packed `mri.mix`. Its target denotation is
+documented in `MRIOps.td` (GramOp and MixOp). At each sample p and output
+coefficient i, the source first evaluates a basis B shared across places,
+weights the frame values, and reduces by the conjugate transpose of B.
+The target stores a matrix of coefficients instead of introducing a
+frame-sized intermediate:
+
+    G[p,i,j] = sum_t conj(B[t,i]) w[p,t] B[t,j]
+
+For the paired mask, w[p,t] = conj(M[p,t]) M[p,t]. For the once form w is
+the real weight itself, which can be negative and must not be squared.
+
+`SubspaceGram.lean` checks the following universal statements over
+independent finite sample, frame and coefficient counts:
+
+- `weighted_normal`: the nested source sum equals the action of G,
+  for arbitrary complex weights as well as arbitrary complex B.
+- `gram_hermitian`, `unpack_gram`: self-conjugate weights imply
+  Hermitian G; selecting its upper triangle and reading the conjugate
+  of reflected entries reconstructs every logical entry.
+- `gram_paired_rewrite` and `gram_once_rewrite`: these establish
+  both exact source-to-packed-target equalities, with no supplied
+  Hermitian assumption on the basis or paired mask.
+- `upper_offset_bound` and `upper_offset_injective`: the BART/MRI
+  packing index i + j(j+1)/2 is less than n(n+1)/2 for
+  i <= j < n, and distinct upper-triangular entries cannot have the
+  same offset. These are natural-number (not machine arithmetic) facts.
+
+The offset formula is the one in `MRIOps.td` and `_linop.py::_gram`,
+from BART/bartorch's upper-triangle representation. The Lean upper triangle
+is itself logical; checked machine arithmetic, pointer layout and the
+actual storage access still require a correspondence argument.
+
+`compiler/test/test_formal_subspace_gram.py` invokes the real
+`mrlang-opt --mri-simplify-products` on MRI IR rather than reimplementing
+the matcher. It checks operand order (mask, basis), axis, packed mix,
+the `once` attribute and the absence of the old intermediate for admitted
+forms. Its negative cases check that the rewrite is not performed for
+non-normal simplification, a single complex weight, an unmarked single
+weight, a spatially varying or packed basis, a mask that may vary along an
+axis preceding the frame axis, pair-encoded weights, and a different
+left basis. Positive cases include complex and real paired masks and
+real once weights, including a non-leading frame axis. These are
+regression checks on the actual compiler rule, not a proof of the C++
+matcher. Runtime shape compatibility and the logical source interpretation
+remain obligations of the caller.
+
+The compiler's existing CI runs these tests alongside its real compiler
+build, and the proof-only workflow audits the seven new theorems without
+new dependencies. In particular this does **not** prove the C++
+serialization (`compiler/lib/Rewriter/Rewriter.cpp`), its interpreter
+(`src/mrlang/_rewrite.py`), the current materialization of the Gram
+(`src/mrlang/_linop.py::_gram`), generated packed-matrix load/store code,
+or floating-point execution. Those are the next correspondence layers.
+The checked identity does not settle whether the packed Gram is smaller
+or faster than a factorized execution, which remains a planner/cost
+decision.
+
+## Every rule for products, against what the operators mean
+
+`compiler/test/denotation.py` writes out in plain sums what the operators of
+the dialect mean, after their descriptions in `MRIOps.td`, in double precision.
+`compiler/test/test_denotation.py` makes random products, lets the real
+`mrlang-opt` rewrite them, and compares the two functions of the image. It is a
+check of each result (translation validation), so it covers the C++ matcher, its
+guards and the order in which rules meet, which a proof of the identity does not.
+An operator the dialect does not know is a random matrix that has what its
+attributes promise and nothing more. Weights come with axes of size one, known or
+not, as complex numbers, real ones and pairs.
+
+The identities behind the rules are proved for all sizes in
+`verification/MriVerification/`:
+
+| Rule | Theorem | Random products |
+| --- | --- | --- |
+| `CancelInverses` | `cancel_inverses` | yes |
+| `GatherNumbers` | `real_number_moves`, `complex_number_does_not_move` | yes |
+| `OpenSums`, `GatherTerms` | `open_sums`, `gather_terms` | yes |
+| `ShareEnds` | `share_ends` | yes |
+| `IntoUnits` | `into_units` | yes |
+| `AlikeAlongAxes` | `alike_along_axes` | yes |
+| `VolumeIntoPlanes` | `alike_along_axes` for the transforms | yes |
+| `CoilEnergy` | `coil_energy`, `shared_coil_energy` | yes |
+| `WeightsAround` | `weights_around`, `weights_around_real` | yes |
+| `SubspaceGram` | `gram_paired_rewrite`, `gram_once_rewrite`, `gram_of_a_sample` | yes, also a basis that varies along the samples |
+| `SideBySide` | `mask_leaves_the_sum` | yes, the forward direction |
+| `CarryWeights`, `OwnNormal`, `ZeroProduct`, `ProductIntoItems` | by definition of what they write | yes |
+| `ShortTransforms` | `fold_places`, `fold_both`, `phase_between_goes`, `rooted` | yes |
+| `ReadoutConvolution`, `ConvolveFolded`, `OneConvolution` | `readout_convolution`, `fold_and_convolution`, `one_convolution`; `weights_that_change_stay` for the guard | yes |
+| `SlicesTogether` | `fold_places` with a shift for each slice | yes |
+| `NufftNormal` | `zero_filled`, `on_the_grid`, `by_parity`, `half_a_frequency` | yes |
+| `KernelsIntoMaps` | `kernels_into_maps`, `lattice_changes_nothing` | yes |
+| `SumIntoSamples` | `terms_into_the_basis` | yes |
+
+Operators are linear over the real numbers only in these proofs, as the
+derivative of a model with real parameters is no more than that.
+`complex_number_does_not_move` shows that a rule may not move a complex number
+through one.
+
+The rules for regular undersampling write folds whose tables the dialect only
+names (`mri.places`). `denotation.py` makes these tables from the lattice, by the
+sums; `compiler/test/test_lattice_tables.py` compares those of
+`src/mrlang/_lattice.py`, which are what runs, with them, and what the frontend says
+of a lattice with what is true of it. In `ShortTransforms.lean` the entries of a
+transform are `e(k r / n)`, where of `e` only is used that sums become products
+and whole turns are none (`turn_exp`: `exp(-2πi x)` is so). Places are integers,
+so every centring is covered.
+
+For `NufftNormal` samples lie at random places with random weights, with and
+without a basis, and each axis is zero-filled, taken by parity or on the grid
+already. What the grid's frequencies are multiplied by (`mri.transfer`) is the exact
+sum over the samples; the frontend computes it by gridding, to its tolerance. For
+`KernelsIntoMaps` the kernels are random ones on a pattern, with and without slices.
+For `SumIntoSamples` the terms have weights of their own on the samples, or on both sides,
+beside weights they share. `mri.nufft` and `mri.each` take the weights of the terms as an
+operand, and the sum over them is what is compared. The matrices `src/mrlang/_beside.py`
+makes for it are compared with the sums of the terms too.
+
+The check found six wrong cases, all repaired with it. The first five were not
+reached by the defaults of the frontend:
+
+- `AlikeAlongAxes` counted the axis that holds the two parts of a number stored
+  as `pairs` as one of the image, and so left out a transform along an axis the
+  weights vary along. `VolumeIntoPlanes` and `ProductIntoItems` counted in the
+  same way.
+- `AlikeAlongAxes` wrote a forward transform for one marked `inverse`.
+- `WeightsAround` multiplied weights stored as `pairs` with `mri.times`, which
+  has no form for them.
+- `CoilEnergy` lost the number of coils for maps known to be alike along them.
+- `KernelsIntoMaps` took an inverse transform for a forward one.
+- `ShortTransforms` put the root of the weights into the phases of a fold where
+  the lines are shifted by parts of a place. For weights below zero that is not a
+  number (`no_root_below_zero`), as `F^H W F` with such a `W` showed. They now stay
+  beside the transform along the lines.
+
+A new rule belongs into this check: give the operator it writes a meaning in
+`denotation.py`, and let a family of `test_denotation.py` make products it
+applies to. `MRLANG_SEEDS=100000:142000` takes other products than the fixed
+ones; take fresh ones after each change of a rule. What is checked there is the
+rewritten product, not the kernel it is compiled to, nor rounding.
+
+## From a product to its loops
+
+`compiler/test/test_lowering.py` takes random products of the operators the
+frontend writes through all passes of a processor's kernels (`_compile.py`) and
+clang, at every level this machine has, and compares what the code makes of random
+arrays with the same plain sums: to 2e-3 in single precision (the window of an echo
+train and weights kept in bfloat16 are the coarsest) and 1e-11 in double. The code
+runs under AddressSanitizer with each array and each buffer a block of its own, so
+reading or writing outside of one, or after it was given back, ends the run.
+Buffers come filled with numbers that are none, so one read before it is written
+shows; inputs have to stay as they were, and every buffer has to be given back.
+Products have up to nine factors, or are echo trains with a field map
+(`LowerTrains.cpp`).
+
+`compiler/test/test_card_lowering.py` does the same with the kernels for a card, run by
+the processor: thread and block numbers are variables, the threads of a block take
+turns from barrier to barrier, and shared memory starts with numbers that are none in
+every block. A barrier that not all threads come to ends the run. The runtime's cuFFT
+is a plain sum there.
+
+The check found one wrong case. The factor and the signs of a transform go into a sum in
+front of it, onto its terms (`termOf`, `LowerToLinalg.cpp`), but a sum may start at
+something other than zero: that of `mri.joint` starts at the images of moving coil
+maps, which stayed without them. Of 2,892 forms of the shipped libraries four were
+wrong, `J^H F^H K F J` for centred transforms of even sizes, on a processor and a
+card alike. `mr.JointCoils` puts its steps together otherwise and was right.
+
+`compiler/test/test_line_units.py` takes the kernels of lines (`EmitLines.cpp`), which
+are written from a product as a whole. `line_units.py` reads from the text of each form
+that `tools/build_lines.py` has a kernel for which sizes have to be the same, and
+chooses sizes and numbers. The processor runs the kernel (`src/tests/card_on_host`), and
+its answer has to be the product's to 3e-5 (2e-3 where maps are rounded), unless it says that a size is not for it.
+The units of a processor's library run as `tools/build_lines.py` builds them, and also
+add to their output or write where the input lies if they say that they can, as solvers
+ask of them. A fixed sample of 24 kernels runs with the tests,
+`MRLANG_LINE_UNITS=0:1400` takes all. What this found:
+
+- A kernel of a zero-filled product took its sizes from the first pad and did not look
+  at the last, so with other sizes after than before it wrote outside of its output. It
+  now leaves such a product to the plain kernel.
+- A card's kernel that makes coil maps from their k-space kernels (`half_made.cuh`) goes
+  from one sample to the next by a power of one root, so the matrices of `mri.expand`
+  have to be those of a transform; the operator's definition did not say so. Where a
+  volume has fewer slices than the kernels have samples the first columns were zero,
+  no root could be read, and the image came out as zero. `Made` (`_coils.py`) now leaves
+  those samples out.
+- A processor's kernel for regular undersampling that makes the maps (`made.cuh`) left out
+  the convolution along the readout that samples on ramps add, so the normal operator of
+  such a scan was another one. It now makes the maps of a few coils in full and goes the
+  way of given maps.
+
+Kernels with samples off the grid (`mri.grid`) call the spreading and the reading off,
+which are written by hand.  Where the samples lie is not in the product, so the check
+gives them a random matrix for it, of a random part of the grid.  The transforms, the
+maps, the weights and the rows of a basis around it are held to 3e-5 that way, which the
+approximation of a non-uniform transform would hide.
+
+Signal models (`mri.epg`) have the same kind of check: `test_random_trains_are_the_textbook_ones`
+in `src/tests/test_models.py` plays random trains (pulses, waits, gradients that may take
+no time, samples, spoilers and inversions in any order) to random tissue and compares the
+signal and its derivatives by T1, T2, B1, off-resonance, inversion efficiency and diffusion
+with a textbook simulation in double precision.  A second one has up to four pools that
+exchange with free water, a bound pool, spins that move along the gradient, and pulses
+with a shape; half of its trains have those.  `compiler/test/test_epg.py` does the same for
+the card's version of the kernel.  `MRLANG_TRAINS=first:last` takes others.  4,000 trains found
+one fault: the field was read off the samples, which holds only where order and time
+grow together, although some gradients took no time.  10,000 with pools, motion and shaped
+pulses found none.
+
+Not checked: the spreading itself (`test_nufft_on_host.py` compares it with direct sums),
+models with fresh spins that flow in, slices of several positions and transmit arrays on
+random trains (fixed ones are compared with BlochSim), what NVIDIA's compiler makes of a
+card's kernels, and that threads do not write to the same place where the result happens
+to be right.
+
+## Uncertainty of a reconstruction
+
+`Uncertainty.lean` proves what the propagation of uncertainty (issue #230) rests on, for
+any finite sizes. Everything is in real coordinates: a complex number is its real part
+and its imaginary part, a variance is that of one quadrature, and the transpose is the
+one of the real inner product. A source has one identity, so branches that read it share
+its draw. Expectations are integrals over a probability space, and what they need
+is asked for: second moments that exist, and nothing of the distribution.
+
+| Statement | Theorem | Needs |
+|---|---|---|
+| the covariance behind an affine program is `J C J^T` | `covariance_pushforward`, `first_order_is_exact` | second moments |
+| a joint covariance is symmetric and has no negative variance | `covariance_symmetric`, `covariance_positive` | second moments |
+| `C = L L^T` need not be formed | `factor_pushforward` | |
+| outputs of one source have blocks between them; branches joined again have two cross terms | `fork`, `join`, `branches` | |
+| parts may be added only for sources without a covariance between them | `independent_sources`, `a_shared_source_is_not_two` (0, and not 2) | |
+| complex programs on complex covariances, whitening | `circular_noise`, `quadrature_variance`, `coil_factor`, `complex_second_moment`, `whitening` | noise whose quadratures are alike and uncorrelated within each coil |
+| stages one after the other pass on the whole covariance | `stages` | derivatives at the point |
+| the variance of a region takes one product with `J^T` | `forward_is_backward`, `task_variance`, `task_variance_of_a_factor` | |
+| the gradient of `w -> <J^T w, v>` is `J v` at every `w`: a backward pass gives the forward one | `transpose_of_a_transpose`, `chain_backward` | |
+| chosen outputs or pairs of them give those entries of the whole, and a block of them is a covariance | `chosen_outputs`, `chosen_pairs`, `chosen_block_positive` | |
+| the mean of `v v^T` over probes, not centred, has no bias | `probe`, `probes_unbiased` | probes with second moments of one |
+| that estimate has no negative variance, whatever the probes were | `estimate_positive` | |
+| sums and centred moments of parts merge exactly | `parts_add`, `one_more`, `merge_means`, `merge_comoments` | parts that are not empty |
+| centred moments of repeats over `K - 1` have no bias, for nonlinear programs too | `repeats_unbiased` | repeats that are uncorrelated |
+
+`Sensitivities.lean` has the derivatives of a converged solution. That the result solves
+the equation for all inputs nearby, that it has a derivative and that the system can be
+solved are assumptions; no solver is proved to converge.
+
+| Statement | Theorem |
+|---|---|
+| a solution of `G(x, z) = 0`: `A x' + B = 0` | `tangent_equation` |
+| a proximal step that changes nothing any more: `x' = P_x x' + P_z` | `fixed_point_equation` |
+| forward takes one solve a direction, backward one with the transpose | `tangent_solve`, `adjoint_solve`, `symmetric_solve` |
+| the error of a sensitivity is at most its residual over the least curvature | `residual_bound` |
+| what Gauss-Newton leaves out: a solve with the residual's curvature | `without_curvature` |
+| the covariance of a regularized fit is `H - H Q H`, and not the inverse Hessian `H` | `regularized_covariance` |
+
+`Calibration.lean` has coil maps found in the same data as the image (M4), maps `s z` and an
+image `R(s z, z)`, to first order at a point where both have a derivative:
+
+| Statement | Theorem |
+|---|---|
+| the derivative is the sum over both ways, through the maps and past them | `two_ways` |
+| the covariance has two terms that belong to both ways | `same_data` |
+| for a calibration scan of its own, and only then, the parts add up | `own_scan` |
+| an output that does not change with the maps has the covariance of known maps | `maps_cancel` |
+| a chosen number, as a best atom, gives zero to first order, which says nothing of its noise | `a_choice`, `a_zero_is_not_certainty` |
+| the image's derivative with maps by Gauss-Newton is off by the curvature left out, and by nothing where the maps explain the data | `without_curvature`, `exact_where_it_fits` |
+
+These are statements on numbers without rounding, for the covariance that is given and
+the derivative at one point. They do not say that a scanner's noise is so, how far a few
+probes are from their mean, how good first order is, or that a derivative the frontend
+computes is the one of the program: the last is a comparison with the compiled code,
+which `src/tests/test_uncertainty.py` and `src/tests/test_random_steps.py` are for.
+`src/tests/test_random_calibrations.py` compares small reconstructions, whose coil maps come
+from the data or from a scan of their own, with matrices written out in double precision:
+covariances and derivatives agree to 2e-5. `MRLANG_CALIBRATIONS=100:160` takes others.
+
+## Products put together from passes
+
+`runtime/common/compose.h` plans the passes of a product that has no kernel (#215, #225).
+What it relies on is proved in `Passes.lean`, for all sizes:
+
+| In `compose.h` | Theorem |
+| --- | --- |
+| `windows`: arrays kept only where they are not zero and are read | `only_the_window` |
+| a zero-fill or crop is no pass | `weights_through_a_shift` |
+| `sampled`: a transform changes places with samples picked along other axes | `axes_apart` |
+| `parts`: images that never meet are done one part after the other | `parts_in_turn` |
+| `terms`: terms with the same factors are more images of one product | `terms_are_images` |
+| arrays that live at the same time do not meet | `placed_apart`, `others_stay` |
+| `stays`: passes that write where they read | `in_place` |
+| `groups`: a pass of several parts in one launch | `one_launch`; that each part has working memory of its own, and what the output's first write is, are its premises |
+| samples and their adjoint, each place written once | `collect_is_the_adjoint` |
+| a roll is up to eight copies | `roll_is_two_boxes` for one axis |
+| centred transforms by signs, and the sign in their scale | `centred` |
+
+A number goes to the last pass as in `real_number_moves`; a complex one stays a weight, as
+it may not pass a real part (`complex_number_does_not_move`). The theorems do not read the C++:
+that `parts` finds the images that hang together, and that no index goes wrong on the way,
+is what the random products of `src/tests/test_composed.py` are for.
+
+`src/tests/test_random_products.py` makes larger products, by the same meaning of each
+factor, because some faults lie only there: `long` has matrices over 64 images on both
+sides, `crowd` a matrix and up to twelve weights between a transform and its adjoint,
+`volume` second axes that go in three trips, `few` lengths of which the tiles leave a rest.
+`folded` has places that fall on each other, `around` any small product between a transform
+and its adjoint, which may cancel, and `planes` many planes whose coils add up. A third of the
+products have a weight several times, or weights that begin at one number and go on otherwise.
+Weights lie with other strides, or end at a page that nobody may touch, and so does the
+input: a read past the end stops the program. On the card's side a block's shared memory
+begins as nan, and a write behind what its launch asked for stops the program too.
+`MRLANG_PRODUCTS=20000:21000` takes fresh ones, `MRLANG_FAMILIES=long,volume` some of the
+kinds. Run it after each change of `compose.h`, `any.cu(h)` or `lines.cuh`; the last also
+needs `compiler/test/test_line_units.py`. With the repair of #274 undone the 16 fixed
+products of `long` fail. The threads of a block take turns there, so races are not seen.
+
+## Arrays that solvers share
+
+A solver's step is a list of operations (`runtime/common/list.h`), which gives an array the
+memory of one that is not needed any more, that of a linear solve's vectors, or that of the
+step before. `src/tests/test_random_steps.py` draws lists of up to eleven operations, which
+no solver may have, and runs them by the loops that solvers run: a step alone, a step in the
+memory of the one before, and many steps in one loop. The answer, and the gradient by the
+data and two learned settings, have to be those of each operation done by itself in PyTorch,
+every array in memory of its own. Some outputs have no gradient, and some solves go on from
+the one of the step before. What the caller gave has to stay as it was.
+The derivative that maps of uncertainty take is compared with the same gradients, as
+`<w, J v> = <Jᵀ w, v>` (`tangent_solve`, `adjoint_solve`).
+`MRLANG_STEPS=1000:2000` takes other lists than the fixed ones.
+
+`in_place` and `placed_apart` are the statements behind it. That the C++ finds when an
+array is needed for the last time is not proved, only checked so. Broken on purpose, by
+taking the memory of an array one operation too early or by writing where an operation still
+reads, the lists fail. Not covered: solves that wait in host memory, arrays in half
+precision, and a card.
+
+## Reproducing proof checks
+
+Use Lean 4.19.0 as pinned in `verification/lean-toolchain` and Mathlib
+commit `c44e0c8ee63ca166450922a373c7409c5d26b00b` in the Lake files.
+The proof-only CI workflow installs the pinned Lean release, fetches the
+corresponding Mathlib dependency cache for the used imports, builds
+the proofs and prints the trusted axioms. No toolchain or compiled proof
+objects are committed.
+
+From the repository root, with the specified Lean/Lake already on PATH:
+
+```sh
+cd verification
+lake exe cache get Mathlib.Data.Complex.Module \
+  Mathlib.Algebra.BigOperators.Ring.Finset \
+  Mathlib.Algebra.BigOperators.Group.Finset.Sigma \
+  Mathlib.Algebra.Star.BigOperators Mathlib.Data.Fintype.Basic \
+  Mathlib.Data.Complex.BigOperators Mathlib.Tactic.LinearCombination \
+  Mathlib.Analysis.SpecialFunctions.Trigonometric.Basic \
+  Mathlib.Algebra.BigOperators.Fin Mathlib.Algebra.GeomSum \
+  Mathlib.Data.Matrix.Block \
+  Mathlib.Analysis.SpecialFunctions.Complex.Log
+lake build
+lake env lean MriVerification.lean
+```

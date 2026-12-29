@@ -40,7 +40,7 @@ from ._epg import (
     simulation_kind,
 )
 from ._linop import LinearOperator, Mix, RealPart
-from ._nlop import NonlinearOperator
+from ._nlop import NonlinearOperator, narrowed
 from ._pools import POOL_PROPERTIES
 from ._pulse import GAMMA, spinors
 from ._settling import carries_one_order, probes, steady
@@ -492,7 +492,7 @@ class EPGSequence:
 
 
 def _is_time(name: str) -> bool:
-    return name[-2:] in ("T1", "T2") or name == "T2prime"
+    return name.endswith(("T1", "T2", "T1D")) or name == "T2prime"
 
 
 def _wants_grad(v) -> bool:
@@ -574,7 +574,10 @@ class SequenceModel(NonlinearOperator):
     as in BlochSim: ``poolB_fraction``, ``_exchange`` (1/s), ``_T1``, ``_T2``
     and ``_shift`` (Hz), then ``poolC`` and so on, and a semisolid pool by
     ``bound_fraction``, ``bound_exchange``, ``bound_T1`` and ``bound_T2``.
-    Pulses saturate that one, by the power their ``mr.PulseShape`` has.
+    Pulses saturate that one, by the power their ``mr.PulseShape`` has.  With
+    ``bound_T1D`` (ms) it holds dipolar order as well, which pulses off resonance
+    turn its magnetization into, unless they are played on both sides at once
+    (inhomogeneous magnetization transfer).
 
     ``basis`` ``(coefficients, samples)``, with orthonormal rows, makes the
     output the coefficients of the train on it: the train is projected while
@@ -669,6 +672,21 @@ class SequenceModel(NonlinearOperator):
     @property
     def tables(self) -> Tables:
         return self.sequence.tables_for(self.kind)
+
+    def _voxels(self, axis: int, at: int, count: int):
+        if self._driven or self._phase is not None:
+            return None  # what the pulses are at every voxel
+        few, size = narrowed(self, axis, count), self.shape[axis]
+        few.shape, few._on, behind = few.ishape[1:], {}, len(self.shape) - axis
+        few.known = {
+            k: (
+                v.narrow(-behind, at, count)
+                if v.dim() >= behind and v.shape[-behind] == size > 1
+                else v
+            )
+            for k, v in self.known.items()
+        }
+        return few
 
     # -- between variables and properties ---------------------------------------
 

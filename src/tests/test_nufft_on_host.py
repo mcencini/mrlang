@@ -35,6 +35,13 @@ class Points(ctypes.Structure):
     ]
 
 
+class MapLayout(ctypes.Structure):
+    _fields_ = [
+        *((n, ctypes.c_int64) for n in ("coil", "set", "image")),
+        *((n, ctypes.c_int) for n in ("sets", "pairs")),
+    ]
+
+
 class Fine(ctypes.Structure):
     _fields_ = [
         *((n, Three) for n in ("modes", "fine")),
@@ -43,6 +50,7 @@ class Fine(ctypes.Structure):
         *((n, ctypes.c_uint) for n in ("voxels", "grid", "items", "batch")),
         ("scale", ctypes.c_float),
         *((n, ctypes.c_int) for n in ("one", "add")),
+        ("layout", MapLayout),
     ]
 
 
@@ -151,7 +159,7 @@ class Plan:
             for n in self.fine
         ]
 
-    def around(self, image, maps, items, batch, scale=1.0, add=0):
+    def around(self, image, maps, items, batch, scale=1.0, add=0, layout=None):
         voxels = math.prod(self.modes)
         return filled(
             Fine,
@@ -167,6 +175,7 @@ class Plan:
             scale=scale,
             one=int(maps is not None),
             add=add,
+            layout=MapLayout(voxels, 0, 0, 1, 0) if layout is None else layout,
         )
 
     def fft(self, grids, sign):
@@ -262,6 +271,88 @@ def test_adjoint_writes_the_exact_sum(lib, modes, sigma, tolerance, error):
         how = plan.around(image, maps[c], items=1, batch=1, add=1)
         lib.fine_store(ctypes.byref(how), ctypes.c_void_p(pointer(grids[c])))
     assert off(image - there, (maps.conj() * exact).sum(0)) < error
+
+
+@pytest.mark.parametrize("modes", [(7, 9), (6, 5, 7)])
+@pytest.mark.parametrize("pairs", [False, True])
+@pytest.mark.parametrize("sets", [1, 3])
+def test_strided_map_bank_in_both_image_passes(lib, modes, pairs, sets):
+    """The coefficient is a view inside each coil/set. The grid load and both
+    forms of the grid store take it without writing any other coefficient.
+    """
+    rng = np.random.default_rng(20261227 + sets + len(modes))
+    plan = Plan(modes, positions(rng, len(modes), 213), 2.0, 1e-5)
+    voxels, coils, coeffs = math.prod(modes), 3, 4
+    X = noise(rng, sets, coeffs, voxels)
+    maps = noise(rng, coils, sets, coeffs, voxels)
+    if pairs:
+        raw = (maps.view(np.uint32) >> 16).astype(np.uint16)
+        maps = (raw.astype(np.uint32) << 16).view(np.complex64)
+        stored_maps = raw.reshape(coils, sets, coeffs, voxels, 2)
+    else:
+        stored_maps = maps
+    a = 2
+    image, stored = X[:, a], stored_maps[:, :, a]
+    layout = MapLayout(
+        sets * coeffs * voxels, coeffs * voxels, coeffs * voxels, sets, int(pairs)
+    )
+    E = plan.exact()
+    count = E.shape[0]
+    expected = np.einsum("csi,si->ci", maps[:, :, a].astype(complex), image) @ E.T
+    grids = np.empty((coils + 1, plan.grid), np.complex64)
+    how = plan.around(image, stored, coils, coils + 1, layout=layout)
+    lib.fine_load(ctypes.byref(how), ctypes.c_void_p(pointer(grids)))
+    assert not grids[-1].any()
+    grids = plan.fft(grids, -1)
+    samples = np.empty((coils, count), np.complex64)
+    assert lib.points_gather(
+        ctypes.byref(plan.points),
+        None,
+        ctypes.c_void_p(pointer(grids)),
+        ctypes.c_void_p(pointer(samples)),
+        0,
+        coils,
+    )
+    assert off(samples, expected) < 2e-5
+
+    samples = noise(rng, coils, count)
+    expected = np.einsum(
+        "csi,ci->si", maps[:, :, a].astype(complex).conj(), samples @ E.conj()
+    )
+    grids = np.zeros((coils, plan.grid), np.complex64)
+    assert lib.points_spread(
+        ctypes.byref(plan.points),
+        None,
+        ctypes.c_void_p(pointer(samples)),
+        ctypes.c_void_p(pointer(grids)),
+        coils,
+    )
+    grids = plan.fft(grids, 1)
+    for callback in (False, True):
+        for add in (0, 1):
+            into = X.copy()
+            if callback:
+                for c in range(coils):
+                    how = plan.around(
+                        into[:, a],
+                        stored[c],
+                        1,
+                        1,
+                        scale=0.25,
+                        add=bool(add or c),
+                        layout=layout,
+                    )
+                    lib.fine_store(
+                        ctypes.byref(how), ctypes.c_void_p(pointer(grids[c]))
+                    )
+            else:
+                how = plan.around(
+                    into[:, a], stored, coils, coils, scale=0.25, add=add, layout=layout
+                )
+                lib.fine_store_pass(ctypes.byref(how), ctypes.c_void_p(pointer(grids)))
+            assert off(into[:, a] - add * X[:, a], 0.25 * expected) < 2e-5
+            assert np.array_equal(into[:, :a], X[:, :a])
+            assert np.array_equal(into[:, a + 1 :], X[:, a + 1 :])
 
 
 def touched(lib, plan):
@@ -398,16 +489,55 @@ class Library:
             return floats.view(np.complex64).reshape(shape)
 
         t = h.transforms
-        maps = seen(h.maps, t, voxels) if h.maps else np.ones((1, 1))
         weights = seen(h.weights, count) if h.weights else np.ones(1)
-        image = seen(h.image, *(() if h.maps else (t,)), voxels)
         samples = seen(h.samples, t, count)
-        if h.adjoint:
-            to = image
-            made = (samples * weights.conj()) @ self.exact.conj() * maps.conj()
-            made = made.sum(0) if h.maps else made
+        if h.maps:
+            layout = h.layout
+
+            def strided(at, shape, strides, dtype):
+                dtype = np.dtype(dtype)
+                last = sum((n - 1) * s for n, s in zip(shape, strides, strict=True)) + 1
+                buf = (ctypes.c_char * (last * dtype.itemsize)).from_address(at)
+                return np.ndarray(
+                    shape,
+                    dtype=dtype,
+                    buffer=buf,
+                    strides=tuple(s * dtype.itemsize for s in strides),
+                )
+
+            shape = (t, layout.sets, voxels)
+            if layout.pairs:
+                pairs = strided(
+                    h.maps,
+                    (*shape, 2),
+                    (2 * layout.coil, 2 * layout.set, 2, 1),
+                    np.uint16,
+                )
+                maps = (pairs.astype(np.uint32) << 16).view(np.complex64)[..., 0]
+            else:
+                maps = strided(
+                    h.maps, shape, (layout.coil, layout.set, 1), np.complex64
+                )
+            image = strided(
+                h.image, (layout.sets, voxels), (layout.image, 1), np.complex64
+            )
+            if h.adjoint:
+                to, made = image, np.einsum(
+                    "csi,ci->si",
+                    maps.conj(),
+                    (samples * weights.conj()) @ self.exact.conj(),
+                )
+            else:
+                to, made = (
+                    samples,
+                    np.einsum("csi,si->ci", maps, image) @ self.exact.T * weights,
+                )
         else:
-            to, made = samples, (maps * image) @ self.exact.T * weights
+            image = seen(h.image, t, voxels)
+            if h.adjoint:
+                to, made = image, (samples * weights.conj()) @ self.exact.conj()
+            else:
+                to, made = samples, image @ self.exact.T * weights
         to[...] = made * h.scale + (to if h.add else 0)
         return 0
 
@@ -463,6 +593,181 @@ def test_what_the_card_is_asked_for(rank, weighted, monkeypatch):
     A._points.places.mul_(1.0)
     A._apply_native(C(x))
     assert lib.plans == 2
+
+
+@pytest.mark.parametrize("rank", [0, 3])
+@pytest.mark.parametrize("kind", ["sets", "coefficients", "pairs"])
+@pytest.mark.parametrize("simulated", [True, False], ids=["mock", "rebuilt"])
+def test_native_admits_a_map_bank(rank, kind, simulated, monkeypatch):
+    """The planner must pass the original strided bank, and the same descriptor
+    must apply the encoding and its adjoint, even when a basis is present.
+    The mocked library interprets the ABI in double-precision sums.
+    """
+    import mrlang as mr
+    import torch
+    from mrlang import _nufft
+    from mrlang._linop import as_given
+
+    rng = np.random.default_rng(814028 + rank)
+    frames, count, coils, spatial = 4, 17, 3, (6, 9)
+    k = rng.uniform(-math.pi, math.pi, (2, frames * count))
+    traj = torch.tensor(
+        k.T / (2 * math.pi) * spatial[::-1], dtype=torch.float32
+    ).reshape(frames, count, 2)
+    basis = torch.tensor(noise(rng, rank, frames)) if rank else None
+    weights = torch.tensor(noise(rng, frames, count))
+    image = (rank, *spatial) if rank else spatial
+    A = mr.NUFFT(traj, (coils, *image), weights=weights, basis=basis, tolerance=1e-6)
+    sets = 2 if kind == "sets" else 1
+    if kind == "sets":
+        maps = torch.tensor(noise(rng, coils, sets, *image))
+        C = mr.Mix(maps, (sets, *image))
+    else:
+        maps = torch.tensor(noise(rng, coils, *image))
+        C = mr.Coils(maps, image, storage=torch.bfloat16 if kind == "pairs" else None)
+        if kind == "pairs":
+            maps = torch.view_as_complex(as_given(C).float())
+    x, y = torch.tensor(noise(rng, *C.ishape)), torch.tensor(noise(rng, *A.oshape))
+    # Reference: plain multiplication and separate native NUFFT, not the matcher.
+    coil_images = (
+        torch.einsum("cs...,s...->c...", maps, x) if kind == "sets" else maps * x
+    )
+    expected = A._apply_native(coil_images.contiguous())
+    back = A.H._apply_native(y)
+    expected_back = (
+        torch.einsum("cs...,c...->s...", maps.conj(), back)
+        if kind == "sets"
+        else (maps.conj() * back).sum(0)
+    )
+    fused = _nufft._SenseNUFFT.match(C, A, x.device)
+    reverse = _nufft._SenseNUFFT.match(A.H, C.H, x.device)
+    assert fused is not None and reverse is not None
+    assert (
+        fused.maps.untyped_storage().data_ptr()
+        == as_given(C).untyped_storage().data_ptr()
+    )
+    assert fused.ishape == C.ishape and fused.oshape == A.oshape
+    if simulated:
+        lib = Library(Plan(spatial[::-1], k))
+        lib.mrlang_cpu_nufft_sense = lib.mrlang_cuda_nufft_apply
+        monkeypatch.setattr(A._points, "lib", lib)
+    assert off(fused._apply_native(x).numpy(), expected.numpy()) < 2e-5
+    assert off(reverse._apply_native(y).numpy(), expected_back.numpy()) < 2e-5
+    if simulated:
+        assert lib.calls == [(coils, int(a > 0)) for a in range(max(rank, 1))] + [
+            (coils, 0)
+        ] * max(rank, 1)
+    # Both directions must also add directly to the given output (no new image bank).
+    for native, given, answer in ((fused, x, expected), (reverse, y, expected_back)):
+        into = torch.tensor(noise(rng, *native.oshape))
+        before = into.clone()
+        assert native._apply_native(given, into, add=True).data_ptr() == into.data_ptr()
+        assert off((into - before).numpy(), answer.numpy()) < 2e-5
+
+
+@pytest.mark.parametrize("group", range(4))
+@pytest.mark.parametrize("simulated", [True, False], ids=["mock", "rebuilt"])
+def test_fresh_map_banks_against_double(group, simulated, monkeypatch):
+    """Fresh independent 2-D/3-D encodings with a mix of set counts, basis ranks,
+    half storage, sample weights and strides. The native call consumes the
+    bank; an explicit DFT in complex128 is the independent reference.
+    """
+    import types
+
+    import mrlang as mr
+    import torch
+    from mrlang import _nufft
+    from mrlang._linop import as_given
+
+    for seed in range(918000 + group * 30, 918030 + group * 30):
+        rng = np.random.default_rng(seed)
+        dim = int(rng.integers(2, 4))
+        spatial = tuple(int(n) for n in rng.integers(3, 8, size=dim))
+        frames, count, coils = (int(n) for n in rng.integers([2, 7, 2], [5, 18, 5]))
+        rank = int(rng.integers(0, 4))
+        kind = int(rng.integers(0, 3))
+        sets = int(rng.integers(1, 4)) if kind == 0 else 1
+        image = (rank, *spatial) if rank else spatial
+        k = rng.uniform(-math.pi, math.pi, (dim, frames * count))
+        traj = torch.tensor(
+            k.T / (2 * math.pi) * spatial[::-1], dtype=torch.float32
+        ).reshape(frames, count, dim)
+        # Use the *stored* trajectory in the explicit sum.
+        k = (
+            traj.numpy().reshape(-1, dim).T.astype(float)
+            * (2 * math.pi / np.array(spatial[::-1]))[:, None]
+        )
+        exact = Plan.exact(types.SimpleNamespace(k=k, modes=spatial[::-1])) / math.sqrt(
+            math.prod(spatial)
+        )
+        basis = torch.tensor(noise(rng, rank, frames)) if rank else None
+        weights = (
+            torch.tensor(noise(rng, frames, count)) if rng.integers(0, 2) else None
+        )
+        A = mr.NUFFT(
+            traj, (coils, *image), basis=basis, weights=weights, tolerance=1e-5
+        )
+        if kind == 0:
+            maps = torch.tensor(noise(rng, coils, sets, *image))
+            C = mr.Mix(maps, (sets, *image))
+            M = maps.numpy().reshape(coils, sets, max(rank, 1), -1).astype(complex)
+        else:
+            C = mr.Coils(
+                torch.tensor(noise(rng, coils, *image)),
+                image,
+                storage=torch.bfloat16 if kind == 2 else None,
+            )
+            maps = as_given(C)
+            if kind == 2:
+                maps = torch.view_as_complex(maps.float())
+            M = maps.numpy().reshape(coils, 1, max(rank, 1), -1).astype(complex)
+        x = torch.tensor(noise(rng, *C.ishape))
+        y = torch.tensor(noise(rng, *A.oshape))
+        X = x.numpy().reshape(sets, max(rank, 1), -1).astype(complex)
+        Y = y.numpy().reshape(coils, -1).astype(complex)
+        B = np.ones((1, frames)) if rank == 0 else basis.numpy().astype(complex)
+        W = np.broadcast_to(
+            np.ones((frames, count)) if weights is None else weights.numpy(),
+            (frames, count),
+        ).reshape(-1)
+        R = B.repeat(count, axis=1) * W
+        forward = np.einsum("csai,sai,pi,ap->cp", M, X, exact, R, optimize=True)
+        adjoint = np.einsum(
+            "csai,cp,pi,ap->sai", M.conj(), Y, exact.conj(), R.conj(), optimize=True
+        )
+        fused = _nufft._SenseNUFFT.match(C, A, x.device)
+        reverse = _nufft._SenseNUFFT.match(A.H, C.H, x.device)
+        assert fused is not None and reverse is not None, seed
+        if simulated:
+            lib = Library(
+                types.SimpleNamespace(
+                    exact=lambda exact=exact, spatial=spatial: exact
+                    * math.sqrt(math.prod(spatial))
+                )
+            )
+            lib.mrlang_cpu_nufft_sense = lib.mrlang_cuda_nufft_apply
+            monkeypatch.setattr(A._points, "lib", lib)
+        assert (
+            off(fused._apply_native(x).numpy().reshape(forward.shape), forward) < 2e-4
+        ), seed
+        assert (
+            off(reverse._apply_native(y).numpy().reshape(adjoint.shape), adjoint) < 2e-4
+        ), seed
+
+        expected_normal = np.einsum(
+            "csai,cp,pi,ap->sai",
+            M.conj(),
+            forward,
+            exact.conj(),
+            R.conj(),
+            optimize=True,
+        )
+        normal = (
+            reverse._apply_native(fused._apply_native(x))
+            .numpy()
+            .reshape(expected_normal.shape)
+        )
+        assert off(normal, expected_normal) < 4e-4, seed
 
 
 def test_the_samples_of_a_series_are_remembered(monkeypatch):

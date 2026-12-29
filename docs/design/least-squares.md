@@ -1,0 +1,260 @@
+# Matrix-free MRI least squares (#290, #259)
+
+Use the acquisition data directly. For example, with a square-root sample
+weight W, encoding E and data y, solve ||W(E x − y)||² + λ ||x||².
+
+```python
+import mrlang as mr
+
+fit = mr.least_squares(W @ E, W(y), method="auto", damp=lam**0.5)
+if not fit.converged:
+    raise RuntimeError(f"normal residual {fit.normal_residual:g}")
+image = fit.x
+```
+
+The two explicit calls are `mr.lsqr(A, b, damp=d)` and
+`mr.lsmr(A, b, damp=d)`. They pin the method. Here A = W E, b = W y
+and d is the nonnegative damping coefficient. No weight, constraint,
+damping or preconditioner is inferred. A shifted normal right side by
+itself does not specify these data. The existing shifted solver and CG
+retain their original interfaces and never switch to a least-squares method.
+
+The initial scope is one fixed complex64 CPU acquisition with the exact
+output shape. Examples include dense Mix, coil sensitivities, diagonal
+sampling, FFT and direct NUFFT without a Toeplitz approximation.
+Use a rebuilt CPU solvers library. There is no GPU loop, warm start,
+general constraint handling or batching over extra dimensions.
+
+## Selection and stopping
+
+The native loop binds the forward and adjoint programs once. Each step
+extends a Golub–Kahan bidiagonalization. The rotations follow Paige and
+Saunders (LSQR, 1982) or Fong and Saunders (LSMR, 2011). Existing vector
+passes update a bounded set of buffers. No normal matrix is assembled.
+The zero start gives the minimum-norm convention in exact arithmetic
+for undamped singular problems. Finite precision may lose orthogonality.
+
+Every `check` steps, at breakdown and at the iteration cap, recompute
+r = A x − b and g = Aᴴ r + d² x from the original programs. The result
+reports both norms and requires ||g|| ≤ tol ||Aᴴ b|| for convergence.
+A stationary zero start returns immediately. Each check costs another
+forward and adjoint pair. Nonconverged results remain explicit.
+
+Auto prefers LSMR because it minimizes the normal residual over the
+current Krylov subspace in exact arithmetic. LSQR minimizes the augmented
+residual and saves one image. For n image and m data entries, LSQR holds
+8(4n + 2m) bytes and LSMR holds 8(5n + 2m). Auto selects LSQR if only
+it fits `max_state_bytes`. An infeasible request raises before allocating
+the vectors. The budget includes x and excludes the input, any input
+layout copy, operator scratch, weights and metadata. This is a state
+budget, with no prediction of wall time or total peak memory.
+
+## Controlled CPU comparison
+
+Run `PYTHONPATH=src python src/tests/bench_least_squares.py` with the
+rebuilt module. On a seeded 48 × 24 complex Mix with tolerance 1e-5,
+check interval 5 and 100 steps maximum, these are total forward and
+adjoint products including right-side preparation and internal checks.
+CG uses a counted callback for Aᴴ(A x), so timings would be misleading.
+
+| Nominal condition | d | CG | LSQR | LSMR |
+| --- | --- | --- | --- | --- |
+| 10 | 0 | 71 | 85 | 73 |
+| 10 | .01 | 71 | 85 | 73 |
+| 1,000 | 0 | 191 | 205 | 145 |
+| 1,000 | .01 | 101 | 121 | 109 |
+| 100,000 | 0 | 71 | 85 | 85 |
+| 100,000 | .01 | 51 | 61 | 61 |
+
+CG held 960 bytes including its right side, LSQR 1,536 and LSMR 1,728.
+All 18 passed an independent complex128 normal-residual check. At 100,000
+without damping, all three differed by about 97% from the complex128 SVD
+solution. At d = .01 the errors against the corresponding damped solution
+were 0.33–0.36%. A small normal residual alone gives little protection
+against ill-conditioning. Changing d changes the reconstruction objective
+and always requires an explicit request.
+
+## Implicit derivatives in the acquisition data (#290, #294)
+
+For a fixed Cartesian or local encoding and positive damping, pass
+`implicit=True` to differentiate the converged solution. For example,
+
+```python
+y = y.detach().requires_grad_()
+fit = mr.lsmr(E, y, damp=0.1, implicit=True)
+gradient, = torch.autograd.grad(fit.x.abs().square().sum(), y)
+```
+
+With J = (Aᴴ A + d² I)⁻¹ Aᴴ the forward tangent is J δb. The adjoint
+Jᴴ = (A Aᴴ + d² I)⁻¹ A follows by multiplying both sides by the two
+shifted matrices. Both are invertible because d > 0. The reverse pass
+therefore solves the same least-squares problem with Aᴴ as its encoding.
+This also gives repeated reverse derivatives through nonlinear losses.
+No iteration history is retained. The derivative describes the unique
+minimizer, independently of the precise iteration where the solve stops.
+
+Each call reuses the selected method and enforces the same tolerances,
+iteration limit and state cap. The reverse solve swaps image and data
+sizes, so it can exceed a cap that admits the primal. Nonconvergence
+raises even for the primal in implicit mode. Statistics describe only
+the original solve. Keep the encoding fixed through all derivatives.
+
+Supported interfaces are PyTorch autograd and forward AD. Trainable
+weights, NUFFT derivatives, torch.func transforms and derivatives of
+truncated LSQR or LSMR iterations remain outside this contract.
+
+## Opting into direct reductions and CG (#259)
+
+For a fixed, positively damped CPU problem, authorize normal equations
+when choosing a solver with
+
+```python
+fit = mr.least_squares(A, b, method="auto", damp=0.5, allow_normal=True)
+print(fit.method, fit.reason, fit.converged, fit.state_bytes)
+```
+
+The existing default keeps selection between LSQR and LSMR. A request
+for any of `"direct"`, `"cg"`, `"lsqr"` or `"lsmr"` pins that algorithm.
+The first two require positive damping and `implicit=False`. Auto keeps
+the original pair for undamped or implicit solves. No shift is added
+to obtain eligibility.
+
+The selector uses structure and vector storage. It makes no wall-time
+prediction. With n image entries and m acquisition entries it applies
+these rules in order.
+
+1. With no state cap, prefer a verified direct reduction from the
+   [shifted solver](shifted-choice.md). These include pointwise coil
+   power, unitary Fourier coordinate changes and independent dense Mix
+   blocks. Automatic Cholesky requires at most as many columns as rows
+   and as the iteration limit. Forming the local Gram alone takes work
+   proportional to one matrix application per column.
+2. Consider CG for m ≥ 2n, where keeping one fewer acquisition vector
+   saves at least a quarter of LSQR state. Also use CG if LSQR exceeds
+   the cap and CG fits. Bind A and Aᴴ once as successive programs. The
+   original right side Aᴴb becomes the initial residual, giving 8(4n+m)
+   bytes of vector state including the intermediate data vector.
+3. Otherwise prefer LSMR and then LSQR as described above. If no eligible
+   solver fits, raise before allocating the solver vectors.
+
+Direct reports the solution, image residual and data residual sizes
+together. Local factors, coordinate changes and operator workspace are
+extra. With a state cap, auto excludes direct and a pinned direct request
+raises. A solver-state cap does not bound process peak memory.
+
+Direct and CG solve (AᴴA + d²I)x = Aᴴb. Both count right-side formation
+and a final forward and adjoint check of the original residual. Direct
+reports zero iterations. CG tests its recursive residual periodically,
+targeting half the requested tolerance with a single-precision epsilon
+floor to allow for rounding drift. Only the recomputed
+normal residual at the user's tolerance determines `converged`. No
+algorithm is substituted after a failed solve.
+
+The test `test_budget_boundaries_and_pins` uses the same complex 5 × 4
+Mix and data at d = 0.5. Uncapped auto selected direct. Caps of 240,
+208 and 168 bytes selected LSMR, LSQR and CG respectively. All four
+agreed within the tested tolerance. A cap of 167 bytes was rejected.
+
+## Timing repeated CPU solves
+
+When the same fixed encoding will serve many similar acquisitions, measure
+the eligible methods on representative data once. Tuning is explicit.
+
+```python
+plan = mr.tune_least_squares(A, representative, damp=0.5, allow_normal=True)
+print(plan.method, plan.reason, plan.tuning_ns)
+for trial in plan.trials:
+    print(trial.method, trial.median_ns, trial.iterations, trial.rejection)
+fit = plan.solve(next_acquisition)
+```
+
+The structural policy above supplies the baseline. Its eligibility rules
+also govern timing, including the opt-in for normal equations, positive
+damping for CG and direct, and the solver-state cap. Tuning is restricted
+to fixed, untracked complex64 CPU data. A stationary zero start has no
+representative iteration cost and is rejected.
+
+Each method gets a warmup and then five rounds by default (3 to 31
+configurable). A private seeded shuffle changes order each round. Each
+sample includes a complete call, with setup, any local factorization,
+iterations and the original residual check. Every warmup and timed
+solution must converge to qualify. A numerical failure removes that
+method. The plan retains timings, iteration counts and relative normal
+residuals for successful timing samples. A rejection takes precedence
+over any earlier samples. Unexpected implementation errors propagate.
+
+To displace a converged baseline, a candidate needs both a lower median
+and wins in at least three quarters of paired rounds. This is a noise
+guard. It offers no statistical guarantee. The lowest median among those
+challengers wins. If the baseline failed, use the lowest converged median.
+If none converge, raise. Calibration cost includes rejected trials and
+warmups. A saving per acquisition must cover this cost over future uses.
+
+The plan pins the method and numerical settings. It retains the operator,
+with no cached images or factorization. It checks CPU thread count,
+explicit memory budget and PyTorch weight versions before each solve.
+Replay and implicit backward also check source tensor identity. A new
+weight can have the same version counter as the original. Construct a
+fresh operator when replacing weights or a trajectory and retune any
+plan. Keep the operator fixed. Modifying storage outside
+PyTorch or changing system load can invalidate timings. Retune when the
+acquisition distribution changes. A replay that misses the target raises
+and never silently changes methods. Existing auto and pinned calls have
+no tuning overhead.
+
+### CPU timing check
+
+Run `PYTHONPATH=src python src/tests/bench_least_squares_tune.py` with
+optimized native kernels. Two fresh processes pinned to one CPU used
+seven calibration rounds and 15 paired noisy acquisitions per problem.
+The table reports each run in order. Positive median savings mean the
+plan was faster than structural auto, before paying for calibration.
+
+| Problem | Auto | Tuned | Calibration (ms) | Median paired savings (µs) |
+| --- | --- | --- | --- | --- |
+| 12 × 6 Mix | direct | LSQR / LSMR | 30 / 44 | 569 / 630 |
+| 32² Cartesian | direct | LSQR / direct | 41 / 31 | 151 / −324 |
+| 32² weighted | CG | CG / LSMR | 42 / 34 | 429 / 441 |
+| 32² radial | CG | CG / CG | 262 / 340 | −174 / 1009 |
+
+Mix would repay calibration after roughly 53 and 71 similar solves at
+these medians. On every imaging problem the middle half of paired
+differences spanned zero in both runs, even when comparing the same
+method. These measurements do not establish an imaging speedup.
+All 240 solves passed an independent normal residual check at 1e-5,
+with a maximum relative residual below 5.12e-6.
+
+### Choosing when to check convergence
+
+Pass `check="auto"` to `mr.tune_least_squares` to time residual check
+intervals alongside methods. Integer intervals stay fixed, including
+the default of five. Each interval has its own warmup, paired samples
+and rejection status in `plan.trials`. Replay uses `plan.check` with
+the same tolerance and iteration limit.
+
+The five-step warmup supplies a rough iteration count. For LSQR and
+LSMR, a check costs another forward and adjoint. If the first check
+already passes, try checking every step to avoid unnecessary iterations.
+If the solve needs over ten iterations, try checking every ten steps
+to reduce those extra products. CG can test its recursive estimate
+cheaply, so it also tries every step. The final acceptance test still
+uses the original equation. Direct solves need no interval search.
+
+For a development comparison, run
+`PYTHONPATH=src python src/tests/bench_least_squares_tune.py --size 96 --auto-check`.
+Two one-thread processes on the same pinned CPU each used seven rounds
+and 15 paired noisy acquisitions per problem. Savings are relative to
+structural auto, including the cost of each replay but excluding tuning.
+
+| Imaging problem | Selection (method / interval) by run | Calibration (ms) | Median paired savings (ms) |
+| --- | --- | --- | --- |
+| Cartesian | LSQR / 1, LSMR / 1 | 161, 192 | 0.98, 1.00 |
+| Weighted | LSMR / 5, LSMR / 5 | 190, 180 | 0.65, 0.79 |
+| Radial | LSMR / 5, LSMR / 5 | 2844, 2980 | 2.15, 10.28 |
+
+The Cartesian problem reached tolerance after one step. The observed
+medians would cover calibration in roughly 165–192 acquisitions.
+The first weighted and radial runs had paired interquartile ranges
+spanning zero. Both retained interval five, so their results give no
+evidence of a benefit from changing the interval. All 180 imaging
+solutions passed the independent residual check at 1e-5.

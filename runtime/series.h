@@ -1,28 +1,18 @@
-// The derivative of a signal model seen by coils whose maps are unknowns too,
-// some images of a series at a time: the bodies shared by the host and the card.
+// What fits of image series do beside the compiler's kernels: the encoding of images of
+// few samples, and the systems within a voxel (`Within`, for mr.Voxelwise).
 //
-//   images:  u[c, t] = S[c] sum_m w[t, m] z[m] + s[t] z[maps + c]
-//   gather:  z[m] += sum_t conj(w[t, m]) sum_c conj(S[c]) u[c, t]
-//            z[maps + c] += sum_t conj(s[t]) u[c, t]
+// Images of few samples (a spoke of its own each).  The usual ways take a transform of a
+// doubled grid there and one back for each image, or read a function of that size.
+// Instead: a gridded transform along each row, and from row to row the plain sum over the
+// samples,
 //
-// What BART's moba and nlinv apply around the encoding of every image (src/noir/
-// model.c, src/moba/moba.c, by a chain of generic operators), in one pass over
-// the voxels.  w is real in half precision, as the solvers keep it where a
-// signal is real, or complex.  The compiler writes these passes (mrlang/_between.py).
+//   d[t, c, j] = sum_y exp(-2 pi i across[t, j] y) sum_q taps[t, j, q]
+//                X[t, c, y, first[t, j] + q],   X: roll[x] u[c, t, y, x] along x
 //
-// Here are those for images of few samples (a spoke of its own each), with the
-// encodings in them.  The usual ways take a transform of a doubled grid there and one back for
-// each image, or read a function of that size.  Instead: a gridded transform
-// along the columns only, and along the rows the plain sum over the samples,
-//
-//   d[t, c, j] = sum_x exp(-2 pi i across[t, j] x) sum_q taps[t, j, q]
-//                Y[t, c, first[t, j] + q, x],   Y: roll[y] u[c, t, y, x] along y
-//
-// which costs (columns x samples) and not (columns x rows), but holds nothing
-// between the way there and the way back other than the samples.  The kernel's
-// values and the correction for them (FINUFFT's kernel) are tables of the caller.
-// Without maps and `s`, the unknowns are the images themselves, one after the
-// other in z, seen by known coils.
+// which costs (rows x samples) and not (rows x columns).  The kernel's values and the
+// correction for them (FINUFFT's kernel) are tables of the caller.  The images are seen by
+// known coils, or a model's kernels make those of each coil (mrlang/_between.py); on a card
+// the model is inside the encoding (cuda/lines/spokes.cuh).
 
 #pragma once
 
@@ -39,133 +29,41 @@ using mrlang::Complex;
 using mrlang::conj;
 using mrlang::cx;
 
-struct Problem {
-  const cx *S;   // (coils, voxels)
-  const cx *s;   // (frames, voxels)
-  const void *w; // (frames, maps, voxels)
-  double factor; // of what is gathered
-  int64_t maps, coils, frames, voxels;
-  int32_t real, gather; // whether w is bfloat16, and 0 or AMPLITUDE
+/// A generated kernel of the passes between maps and images, called for some voxels and
+/// images at a time: its arguments, to some of which a number of the call is added, times
+/// `step`.  Mirrors _between.py, `Between.in_parts`.
+enum Told : int32_t { FIRST, PLACES, IMAGE, IMAGES, HERE, MAPS, ROOM, PARTS };
+struct Change {
+  int32_t word, told;
+  int64_t step;
 };
-/// `gather`: `s` is one image, the amplitude, and the signal that times the last map
-/// of w.
-enum : int32_t { AMPLITUDE = 4 };
+struct Kernel {
+  void *fn;
+  const int64_t *words;
+  const Change *changes;
+  int32_t count, changed;
+};
 
 struct Samples {
-  Problem p;           // `factor`, `gather` are not read
+  const cx *S;         // (coils, rows * columns): the images are (frames, ..), seen by these;
+                       // or null: they are (coils, frames, ..)
+  const Kernel *made, *gathered; // on the host: null, or the images are never there as a
+                       // whole; these make them from the maps, and gather them, some rows
+                       // and `together` images at a time.  For a card's kernel with a model
+                       // inside (cuda/lines/spokes.cuh): `made` holds what it is told
   const float *taps;   // (frames, samples, width)
   const int32_t *first; // (frames, samples), of the width's places on the fine grid
-  const float *across; // (frames, samples), turns from a column to the next
+  const float *across; // (frames, samples), turns from a row to the next
   const float *energy; // (frames, samples): of the samples before the way back, or null
-  const float *roll;   // (rows)
+  const float *roll;   // (columns)
   const cx *turns;     // (grid): exp(-2 pi i k / grid)
-  int64_t samples, width, rows, columns, grid;
+  int64_t coils, frames, samples, width, rows, columns, grid;
   int32_t there, back; // which halves; the samples are (frames, coils, samples)
-  int32_t tile, threads; // of a card's block: at most how many columns, and threads; 0 is by itself
-};
+  int32_t tile, threads; // of a card's block: at most how many rows, and threads; 0 is by itself
+  int32_t kernels, together; // how many there are of `made`, and of `gathered`
 
-/// Where `real` is PRODUCT, `w` points to this and `s` is not read: echo trains at
-/// several times after an inversion (mrlang/_echoes.py), whose derivative is large
-/// and is made of little,
-///   w[t, m] = L[e] (a[t, m] + b[t, m] D[i, slot[m]])   for m from `signals` on
-///   s[t]    = sum_m w[t, m] x[m]                       for m from `linear` on
-///   w[t, m] = a[t, m] s[t]                             for m below `signals`
-/// with e and i, the echo and the time after the inversion, from `at`.  Without L
-/// there is one echo, and L is one.  Without D it is not held either:
-///   D[i, k] = exp(-after[i] rates[k])
-struct Product {
-  const cx *L;         // (echoes, voxels), or null
-  const float *D;      // (times, slots, voxels), or null
-  const cx *x;         // (maps, voxels)
-  const cx *a, *b;     // (frames, maps)
-  const int32_t *at;   // (frames, 2)
-  const int32_t *slot; // (maps)
-  const float *rates;  // (slots, voxels)
-  const float *after;  // (times)
-  int64_t slots, signals, linear;
-};
-constexpr int SLOTS = 4; // at most
-enum : int32_t { PRODUCT = 2 };
-
-/// A voxel at a time; the host also has one that reads several.
-struct One {
-  using Many = cx;
-  MRLANG_HD cx operator()(const cx *from) const { return *from; }
-  MRLANG_HD float operator()(const float *from) const { return *from; }
-  MRLANG_HD cx all(cx a) const { return a; }
-  MRLANG_HD float decay(float a) const { return std::exp(-a); }
-};
-
-/// One image of a Product.
-struct Factors {
-  const Product &f;
-  int64_t maps, voxels;
-  const cx *L, *a, *b;
-  const float *D;
-  float after;
-
-  MRLANG_HD Factors(const Product &f, const Problem &p, int64_t t)
-      : f(f), maps(p.maps), voxels(p.voxels), L(f.L ? f.L + f.at[2 * t] * p.voxels : nullptr), a(f.a + t * p.maps),
-        b(f.b + t * p.maps), D(f.D ? f.D + f.at[2 * t + 1] * f.slots * p.voxels : nullptr),
-        after(f.D ? 0.f : f.after[f.at[2 * t + 1]]) {}
-
-  /// What the decays are at some voxels.
-  template <class Load> struct Decays {
-    decltype(Load()(static_cast<const float *>(nullptr))) of[SLOTS];
-  };
-  template <class Load> MRLANG_HD Decays<Load> decays(int64_t v, Load load) const {
-    Decays<Load> d;
-    for (int64_t k = 0; k < f.slots; ++k)
-      d.of[k] = D ? load(D + k * voxels + v) : load.decay(after * load(f.rates + k * voxels + v));
-    return d;
-  }
-  template <class Load> MRLANG_HD typename Load::Many echo(int64_t v, Load load) const {
-    return L ? load(L + v) : load.all({1.f, 0.f});
-  }
-  template <class Load> MRLANG_HD typename Load::Many weight(int64_t m, const Decays<Load> &d, Load load) const {
-    return load.all(a[m]) + d.of[f.slot[m]] * load.all(b[m]);
-  }
-  template <class Load> MRLANG_HD typename Load::Many signal(int64_t v, Load load) const {
-    return signal(v, decays(v, load), load);
-  }
-  template <class Load>
-  MRLANG_HD typename Load::Many signal(int64_t v, const Decays<Load> &d, Load load) const {
-    typename Load::Many sum{};
-    for (int64_t m = f.linear; m < maps; ++m)
-      sum = sum + weight(m, d, load) * load(f.x + m * voxels + v);
-    return echo(v, load) * sum;
-  }
-  /// The signal, and the image of the maps.
-  template <class Load>
-  MRLANG_HD void both(const cx *z, int64_t v, Load load, typename Load::Many &s, typename Load::Many &image) const {
-    typename Load::Many still{}, sum{}, turn{};
-    const Decays<Load> d = decays(v, load);
-    for (int64_t m = f.signals; m < maps; ++m) {
-      const typename Load::Many w = weight(m, d, load);
-      sum = sum + w * load(z + m * voxels + v);
-      if (m >= f.linear)
-        still = still + w * load(f.x + m * voxels + v);
-    }
-    for (int64_t m = 0; m < f.signals; ++m)
-      turn = turn + load.all(a[m]) * load(z + m * voxels + v);
-    const typename Load::Many by = echo(v, load);
-    s = by * still;
-    image = by * sum + s * turn;
-  }
-  /// add(map, value) for what each map receives of an image.
-  template <class Load, class Add>
-  MRLANG_HD void gather(typename Load::Many u, typename Load::Many s, int64_t v, Load load, Add add) const {
-    gather(u, s, v, decays(v, load), load, add);
-  }
-  template <class Load, class Add>
-  MRLANG_HD void gather(typename Load::Many u, typename Load::Many s, int64_t v, const Decays<Load> &d, Load load,
-                        Add add) const {
-    const typename Load::Many by = conj(s) * u, rest = conj(echo(v, load)) * u;
-    for (int64_t m = 0; m < f.signals; ++m)
-      add(m, conj(load.all(a[m])) * by);
-    for (int64_t m = f.signals; m < maps; ++m)
-      add(m, conj(weight(m, d, load)) * rest);
-  }
+  /// Where an image is, in voxels.
+  MRLANG_HD int64_t image(int64_t c, int64_t t) const { return (S ? t : c * frames + t) * rows * columns; }
 };
 
 struct Half { // bfloat16
@@ -182,24 +80,11 @@ MRLANG_HD float value(Half h) {
 #endif
   return f;
 }
-MRLANG_HD cx value(cx a) { return a; }
-MRLANG_HD float conj(float a) { return a; }
 
 MRLANG_HD void add(cx &a, cx b) {
   a.x += b.x;
   a.y += b.y;
 }
-
-/// The signal of image t at some voxels, whose matrix is `w`.
-template <class W> struct Signal {
-  const cx *s;
-  const W *last;
-
-  MRLANG_HD Signal(const Problem &p, const W *w, int64_t t, int64_t v)
-      : s(p.s + (p.gather & AMPLITUDE ? 0 : t * p.voxels) + v),
-        last(p.gather & AMPLITUDE ? w + (p.maps - 1) * p.voxels : nullptr) {}
-  MRLANG_HD cx operator[](int64_t i) const { return last ? value(last[i]) * s[i] : s[i]; }
-};
 
 /// What a Gauss-Newton system couples within a voxel (mr.Voxelwise): the real, symmetric
 /// matrix of P unknowns there, as the volumes of its lower triangle, row by row.

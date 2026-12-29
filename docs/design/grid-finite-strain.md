@@ -1,0 +1,77 @@
+# Finite strain on a CPU grid (#287)
+
+The private helper `stvk(grid, u, lam, mu, direction=v)` in
+`mrlang._finite_strain` computes the St Venant–Kirchhoff energy, its
+displacement gradient and the action of its Hessian on v. Omitting v
+skips the Hessian action and returns None in the third slot.
+
+For the row-wise displacement gradient G, deformation gradient F = I + Gu
+and Green strain E = (FᵀF − I)/2, the second Piola stress is
+S = C(E) = λ tr(E) I + 2μ E. Each Lamé parameter can be a scalar or a
+field. Energy sums E:S/2 with unit weight per site, following
+[the linear model](grid-elasticity.md). Displacements are real.
+
+The positive-sign residual is Gᴴ(FS). Its tangent for H = Gv is
+Gᴴ(HS + F C(sym(FᵀH))). The first term matters at nonzero stress.
+The adjoint applies the same discrete extension rules as the forward
+difference. No global stiffness matrix is assembled.
+
+This polynomial model admits inverted elements and can lose stability
+under compression. It supplies no determinant barrier. Boundary
+extensions can break a rigid motion, so the rotation check only weights
+sites with a full forward stencil. Further tests differentiate an
+independent componentwise strain energy, including derivatives with
+respect to material and spacing, and check the linear limit at u = 0.
+
+## Compressible neo-Hookean material
+
+`neo_hookean(grid, u, lam, mu, direction=v)` uses the same discrete
+gradient, adjoint, material layouts and return convention. With d
+displacement components and L = log det F, the site energy is
+μ (F:F − d − 2L)/2 + λ L²/2. For B = F⁻ᵀ the first Piola stress is
+P = μ F + (λ L − μ) B. Its tangent in direction H is
+μ H + λ (B:H) B − (λ L − μ) B Hᵀ B.
+
+The helper checks the determinant sign and finite log magnitude before
+inversion at every site, including boundaries and zero-modulus sites.
+A failed check raises ValueError. An admissible step remains the caller's
+responsibility. Near-singular positive determinants can still give
+ill-conditioned stresses. For μ > 0 and λ ≥ 0 this energy diverges as
+the determinant tends to zero from above.
+
+The two- and three-dimensional tests expand determinants by hand and
+differentiate the resulting energy independently. A uniaxial compression
+case checks rising energy and rejection of collapsed and inverted sites.
+
+## Mixed products at distinct deformations
+
+For either material, `torch.vmap` can pair each deformation with its own
+grid spacing, material parameters and tangent direction. In the following
+example `energy(u, lam, mu, h)` constructs the grid using h and returns the
+scalar energy. Both tuples have the same four entries, each with a leading
+sample axis.
+
+```python
+gradient = torch.func.grad(energy, argnums=(0, 1, 2, 3))
+
+def product(inputs, direction):
+    return torch.func.jvp(gradient, inputs, direction)[1]
+
+products = torch.vmap(product)(inputs, directions)
+```
+
+Only the boolean domain checks reduce across samples. All spacings must
+be positive and finite. For the neo-Hookean material, the determinant and
+log checks must pass at every site in every sample before inversion. A
+failure raises for the whole call, including with nested mapped axes.
+The products are independent derivatives within the admissible domain.
+See `test_finite_strain.py` for componentwise reference calculations.
+
+For fixed displacement directions v and w, two successive JVPs of
+the scalar energy evaluate the directional stiffness wᵀ Hᵤᵤ v.
+An outer `torch.func.grad` can differentiate this scalar with respect
+to displacement, material fields and spacing without assembling Hᵤᵤ.
+Both finite-strain models are checked against three reverse passes
+through componentwise energies in `test_finite_strain.py`. See the
+[stencil transform limits](face-flux.md#differentiating-directional-curvature)
+for the supported orders.

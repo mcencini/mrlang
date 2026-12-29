@@ -41,16 +41,21 @@ from ._apply import _leading
 from ._autograd import (
     Linearized,
     ProximalSolution,
+    ShiftedSolution,
     Solution,
+    WeightedSolution,
     apart,
     live,
     plain,
     recorded,
     tracked,
 )
+from ._carried import WITHIN
 from ._field import Strained
-from ._linop import LinearOperator, real_images
-from ._real import Pairs, halved, in_complex, is_real
+from ._linop import Gradient, LinearOperator, real_images
+from ._norms import above
+from ._real import Pairs, halved, in_complex, is_real, norm
+from ._rewrite import _plain
 from ._runtime import solver_library
 
 Operator = Callable[[torch.Tensor], torch.Tensor]
@@ -87,8 +92,11 @@ def _in_turns(solver):
     def run(normal, b, *args, **how):
         priors = args[0] if args else how.get("priors", how.get("prior", ()))
         priors = priors if isinstance(priors, list | tuple) else [priors]
-        recorded = torch.is_grad_enabled() and (
-            _moves(normal) or any(map(tracked, (b, *args, *how.values())))
+        # Batched duals cannot be unpacked to inspect tangent presence.
+        # Conservatively share during transforms, including forward-only AD.
+        recorded = torch._C._are_functorch_transforms_active() or (
+            torch.is_grad_enabled()
+            and (_moves(normal) or any(map(tracked, (b, *args, *how.values()))))
         )
         with _stream.sharing(recorded or not all(map(_library_prior, priors))):
             return solver(normal, b, *args, **how)
@@ -142,9 +150,57 @@ def cg(
     The gradient is that of the solution of the system, not of the
     iterations: it takes one more solve with the same settings, stores no
     iterates, and is as accurate as the two solves have converged.
-    ``x0`` gets no gradient, and there are
-    no second derivatives.
+    ``x0`` gets no gradient. With a positive real scalar ``lam``, second
+    derivatives in ``b`` and ``lam`` are available for fixed linear operators.
+    For complex images on the solve device, this also covers learned
+    full-precision Multiply, Diagonal, Coils, Matrices and Mix weights in
+    recorded sums, products and blocks. Packed Mix requires a real diagonal and
+    expands stored locations and triangles for differentiation. Leading
+    batch axes share the weights.
+    Recording the gradient keeps intermediate factor images for every entry.
+    These derivatives assume converged solves. Other trainable operators,
+    callable normals and unshifted systems support first derivatives only.
+
+    For float32 or complex64 CPU right hand sides, torch.func.grad and
+    torch.func.jvp support the positive-shift systems above with default
+    x0 and device, optionally with a fixed linear preconditioner.
+    vmap supports independent right hand sides and scalar shifts sharing
+    a single operator and preconditioner. Each transformed primal or
+    sensitivity solve uses an extra normal application per image to check
+    its relative residual against the larger of the solve tolerance and
+    32 single-precision epsilons. Failure raises RuntimeError. Use cg_steps
+    to differentiate a prescribed number of iterations.
     """
+    if torch._C._are_functorch_transforms_active():
+        from ._func_cg import transformed
+
+        if x0 is not None or device is not None:
+            raise NotImplementedError("torch.func CG requires default start and device")
+        return transformed(
+            normal, b, lam, iters=iters, tol=tol, check=check, precond=precond
+        )
+    # no_grad does not disable forward AD. Use the same implicit tangent
+    # rule, dropping any reverse graph before returning to the caller.
+    fw = torch.autograd.forward_ad
+    if (
+        not torch.is_grad_enabled()
+        and fw._current_level >= 0
+        and fw._is_fwd_grad_enabled()
+        and isinstance(normal, LinearOperator)
+    ):
+        with torch.enable_grad():
+            result = cg(
+                normal,
+                b,
+                lam=lam,
+                x0=x0,
+                iters=iters,
+                tol=tol,
+                check=check,
+                precond=precond,
+                device=device,
+            )
+        return result.clone()
     given = plain(lam)
     tol = _above_rounding(tol, b, 1.0 if given else _NOISE)
     moves = torch.is_grad_enabled() and _moves(normal)
@@ -160,6 +216,16 @@ def cg(
         x = _cg(normal, b, given, x0, **settings, noise=noise)
     if not torch.is_grad_enabled():
         return x
+    if not moves and 0 < given < math.inf and (tracked(b) or tracked(lam)):
+        shift = lam if isinstance(lam, torch.Tensor) else None
+        if shift is None or (shift.ndim == 0 and shift.is_floating_point()):
+
+            def shifted(g, value):
+                how = settings | {"tol": max(tol, WITHIN.get())}
+                return cg(normal, g, lam=given if value is None else value, **how)
+
+            return ShiftedSolution.apply(b, shift, x, shifted)
+
     # dx = (N + lam)^-1 (db - dN x - dlam x): the residual at the solution
     # carries every dependence, and the solve is applied to its derivative.
     source = _source(normal, b, x, moves, device)
@@ -170,15 +236,48 @@ def cg(
     real = None if given else real_images(normal)
 
     def solve(g):
-        return cg(normal, g if real is None else real(g), lam=given, **settings)
+        how = settings | {"tol": max(tol, WITHIN.get())}
+        return cg(normal, g if real is None else real(g), lam=given, **how)
 
+    if (
+        moves
+        and isinstance(normal, LinearOperator)
+        and 0 < given < math.inf
+        and b.is_complex()
+        and (tuple(b.shape) == normal.ishape or _leading(normal, b) is not None)
+        and (device is None or torch.device(device) == b.device)
+        and (
+            not isinstance(lam, torch.Tensor)
+            or (lam.ndim == 0 and lam.is_floating_point())
+        )
+    ):
+        apply, weights = _weighted_normal(normal)
+        if apply is not None and weights:
+
+            def adjoint(g):
+                how = settings | {"tol": max(tol, WITHIN.get())}
+                return cg(normal, g, lam=lam, **how)
+
+            shift = lam if isinstance(lam, torch.Tensor) else None
+            return WeightedSolution.apply(source, b, shift, x, adjoint, apply, *weights)
     return Solution.apply(source, x, solve)
+
+
+def square(normal) -> None:
+    """Refuses an encoding where its normal operator belongs: the solvers' arrays are
+    of one size, and its samples do not fit there."""
+    if isinstance(normal, LinearOperator) and normal.ishape != normal.oshape:
+        raise ValueError(
+            f"solvers take the normal operator, A.N with A.H(y): this one makes "
+            f"{tuple(normal.oshape)} from {tuple(normal.ishape)}"
+        )
 
 
 def _fitted(normal, b: torch.Tensor):
     """``normal`` as it applies to images like ``b``.  With more axes in front
     than its own (frames, repetitions) it runs over their entries, as when it is
     called; the solvers' loops know an operator by one entry's size."""
+    square(normal)
     if not isinstance(normal, LinearOperator) or tuple(b.shape) == normal.ishape:
         return normal
     if _leading(normal, b) is None:
@@ -233,6 +332,86 @@ def _reaches(normal, b, priors) -> bool:
     return tracked(b) or _moves(normal) or not all(map(_fixed, priors))
 
 
+def _weighted_normal(normal):
+    """Expose the learned multipliers of a recorded sum or product as inputs.
+
+    Distinguish each occurrence, including both sides of C.H @ K @ C.
+    Autograd accumulates their partials onto shared tensors. Fixed factors
+    keep using their ordinary operator calls.
+    """
+    from ._algebra import _Block, _part
+    from ._linop import Coils, Diagonal, Matrices, Mix, Multiply, _Adjoint
+
+    weights = []
+
+    def visit(op):
+        if not live(op):
+            return lambda x, values: op(x)
+        kind, parts = op.__dict__.get("_written", (None, ()))
+        if kind == "sum":
+            terms = [(a, visit(t)) for a, t in parts]
+            if any(f is None for _, f in terms):
+                return None
+            return lambda x, values: sum(a * f(x, values) for a, f in terms)
+        if kind == "product":
+            factors = [visit(t) for t in reversed(parts)]
+            if None in factors:
+                return None
+
+            def product(x, values):
+                for f in factors:
+                    x = f(x, values)
+                return x
+
+            return product
+        if kind is not None:
+            return None
+        if type(op) is _Block:
+            terms = [(a, visit(t)) for a, t in op.terms]
+            if any(f is None for _, f in terms):
+                return None
+
+            def block(x, values):
+                # Native blocks write into views. Assemble differentiable
+                # outputs functionally so nested transforms can batch them.
+                ys = [
+                    a * f(_part(x, op.iaxis, op.inew, part), values)
+                    for (a, f), part in zip(terms, op._iparts, strict=True)
+                ]
+                if op.oaxis is None:
+                    return sum(ys)
+                join = torch.stack if op.onew else torch.cat
+                return join(ys, dim=op.oaxis)
+
+            return block
+        adjoint = isinstance(op, _Adjoint)
+        factor = op.op if adjoint else op
+        if type(factor) not in (Matrices, Mix) and (
+            type(factor) not in (Multiply, Diagonal, Coils) or factor.pairs
+        ):
+            return None
+        weight = factor.__dict__.get("_live")
+        if weight is None or factor.weights.dtype == torch.bfloat16:
+            return None
+        index = len(weights)
+        weights.append(weight)
+        return lambda x, values: factor._weighted(x, adjoint, values[index])
+
+    apply = visit(normal)
+    if apply is None:
+        return None, ()
+
+    def evaluate(x, values):
+        if tuple(x.shape) == normal.ishape:
+            return apply(x, values)
+        # Keep the factor axes local to each image, especially for matrices
+        # and adjoint coil sums. Each entry contributes to the same partial.
+        flat = x.reshape(-1, *normal.ishape)
+        return torch.stack([apply(v, values) for v in flat]).reshape_as(x)
+
+    return evaluate, weights
+
+
 def _source(normal, b, x, moves: bool, device=None) -> torch.Tensor:
     """``b``, less what ``normal(x)`` adds to its derivatives at fixed x."""
     if moves:
@@ -262,11 +441,9 @@ def _cg(
     stack = _places.images(normal, [], b)
     if stack is None:
         normal = _fitted(normal, b)
-    elif x0 is not None:
-        x0 = x0.expand(b.shape).reshape(stack.shape)
-    one, count = (b, 1) if stack is None else (stack[0], len(stack))
-    card = b.device.type == "cuda" and _where(b) == device == b.device
-    if precond is None and stack is None and card:
+    one, count, x0 = _places.first(stack, b, x0)
+    here = _where(b) == device == b.device
+    if precond is None and stack is None and here:
         x = _cg_of_pairs(normal, b, lam, x0, iters, tol, check, noise)
         if x is not None:
             return x
@@ -278,28 +455,20 @@ def _cg(
             def run(N, b, _, x0, launch):
                 _loops.cg(N, b, lam, x0, iters, tol, check, launch=launch, noise=noise)
 
-            given = b[None] if stack is None else stack
-            x = _each.solve(parts, "cg", run, given, x0, tol)
-            if x is not None:
-                return x.view(b.shape)
-
             def part(N, b, _, x0, tol):
                 return _cg(N, b, lam, x0, iters, tol, check, noise=noise)
 
-            return parts.solve(part, x0, tol, stack).view(b.shape)
+            return _each.over(parts, "cg", run, part, b, stack, x0, tol)
         laid = _layout.plan(normal, [], one, device, iters * count)
         if laid is not None:
-            order = laid[0]
 
-            def turned(b, x0):
-                given = order.normal, order.there(b), lam, order.there(x0)
-                return order.back(
-                    _cg(*given, iters, tol, check, device=device, noise=noise)
-                )
+            def turned(N, _, b, x0):
+                return _cg(N, b, lam, x0, iters, tol, check, device=device, noise=noise)
 
             if stack is None:
-                return turned(b, x0)
-            return _places.each(turned, [], stack, x0).view(b.shape)
+                return _layout.solved(laid, turned, b, x0)
+            each = functools.partial(_layout.solved, laid, turned)
+            return _places.each(each, [], stack, x0).view(b.shape)
     if stack is not None:
         # Images that have nothing to do with one another, each with the steps
         # that suit it, in the working memory of one.
@@ -335,22 +504,28 @@ def _cg(
     return _native.home(x, b.device)
 
 
-#: Where ADMM solves for real images in pairs: processors go a few places at a time.
+#: Where solves for real images go in pairs whatever the encoding.  Processors go a few
+#: places at a time instead, but for filters in k-space.
 PAIRED = ("cuda",)
+
+
+def _halved(normal, device):
+    """``normal`` on the pairs of an image that is known to be real, or None."""
+    return halved(normal, device, filters=device.type not in PAIRED)
 
 
 def _in_pairs(normal, b, x0, priors, balance, auto: bool, device):
     """ADMM's operator, right-hand side and start on the pairs of an image that is known
-    to be real, on a card, and the way back to that image; None for others."""
-    if device.type not in PAIRED or b.device != device or b.dtype != torch.complex64:
+    to be real, and the way back to that image; None for others."""
+    if b.device != device or b.dtype != torch.complex64:
         return None
     if _native.library(b, device) is None or (auto and _precond.held(normal, b)):
         return None
+    N = _halved(normal, device)
+    if N is None:
+        return None
     given = x0[0] if isinstance(x0, list) else x0  # in a list: ours to use up
     if any(bool(v.imag.any()) for v in (b, given) if v is not None):
-        return None
-    N = halved(normal, device)
-    if N is None:
         return None
     like = b.new_empty(1).expand(N.ishape)
     if not all(
@@ -378,14 +553,12 @@ def _complex_of(pairs: Pairs, x: torch.Tensor, like: torch.Tensor) -> torch.Tens
 
 
 def _cg_of_pairs(normal, b, lam, x0, *more) -> torch.Tensor | None:
-    """``_cg`` for an image that is known to be real, with arrays of half the size, on
-    a card; None for others.  Processors go a few places at a time (``_places``)."""
+    """``_cg`` for an image that is known to be real, with arrays of half the size;
+    None for others."""
     if b.dtype != torch.complex64:
         return None
-    if any(bool(v.imag.any()) for v in (b, x0) if v is not None):
-        return None
-    N = halved(normal, b.device)
-    if N is None:
+    N = _halved(normal, b.device)
+    if N is None or any(bool(v.imag.any()) for v in (b, x0) if v is not None):
         return None
     pairs = Pairs(b.real)
     start = None if x0 is None else pairs.join(x0.real).view(N.ishape)
@@ -466,6 +639,29 @@ EIG_ITERS = 12
 
 
 @apart
+def kept(normal, key: tuple, make: Callable[[], float]) -> float:
+    """What ``make`` finds out about ``normal`` in a dozen products, for the next solve
+    with it: another ``b``, weight or prior, or the solve of a gradient."""
+    if not isinstance(normal, LinearOperator) or live(normal):
+        return make()
+    held = [vars(_plain(f)[0]) for f in normal._factors()]
+    if any(f.get("_refilled", False) for f in held):
+        return make()  # its weights are those of another part by then
+    # PyTorch counts what was written into a tensor: these are weights as they were.
+    # A product may add some that it made of them: only those from before count.
+    now = {
+        (i, name): 0 if v.is_inference() else v._version
+        for i, f in enumerate(held)
+        for name, v in f.items()
+        if isinstance(v, torch.Tensor)
+    }
+    found = normal._kept.setdefault("eigenvalues", {})
+    value, then = found.get(key, (None, {}))
+    if value is None or not then.items() <= now.items():
+        value, _ = found[key] = make(), now
+    return value
+
+
 def max_eig(
     normal: Operator, like: torch.Tensor, iters: int = EIG_ITERS, seed: int = 0
 ) -> float:
@@ -476,18 +672,40 @@ def max_eig(
     ``estimate_maxeigenval``) it stays below, but 12 products come closer
     than 30 of that (at most 1.4 % below against 3.7 % over Cartesian, radial
     and subspace encodings)."""
+    return _top(normal, like, iters, seed)
+
+
+def top(normal: Operator, like: torch.Tensor) -> float:
+    """What a step size is one over: ``max_eig``, or, if the weights of ``normal`` tell
+    one, a number that is not below the largest eigenvalue and at most ``CLOSE`` times
+    it.  Then two or three products mostly do in place of a dozen."""
+    return _top(normal, like, most=above(normal))
+
+
+#: As in runtime/solvers.h.
+CLOSE = 1.05
+
+
+def _start(like: torch.Tensor, seed: int = 0, most: float = 0.0) -> torch.Tensor:
+    """What the search begins with: noise, and with a bound the smooth image too that
+    comes close to it wherever the centre was sampled."""
+    r = _native.noise(like, seed)
+    return r.mul_(0.3).add_(1.0) if most > 0 else r
+
+
+def _top(normal, like, iters: int = EIG_ITERS, seed: int = 0, most: float = 0.0):
     if is_real(like) and isinstance(normal, LinearOperator):
         like = like + 0j  # what it makes of a real image may be complex
-    r = _native.noise(like, seed)
+    r = _start(like, seed, most)
     normal = _fitted(normal, like)
     with _stream.reserve(like, 3), torch.no_grad():
         if is_real(like):
             pairs = Pairs(like)
             few = pairs.join(r)
             if _native.library(few) is not None:
-                return _native.lanczos(pairs.function(normal), few, iters)
+                return _native.lanczos(pairs.function(normal), few, iters, most)
         if _native.library(like) is not None:
-            return _native.lanczos(normal, r, iters)
+            return _native.lanczos(normal, r, iters, most)
         r = normal(r).contiguous()  # nothing that the operator takes to zero
         p, old, kept = r.clone(), float(_dot(r, r)), 0.0
         diagonal, beside, first = [], [], old
@@ -500,32 +718,45 @@ def max_eig(
             fresh = float(_dot(r, r))
             beta, over = fresh / old, pq / old
             diagonal.append(over + kept)
+            if most > 0 and CLOSE * _tridiagonal(diagonal, beside) >= most:
+                return most
             beside.append(math.sqrt(beta) * over)
             kept, old = beta * over, fresh
             if fresh < 1e-10 * first:  # solved: what follows is rounding
                 break
             p.mul_(beta).add_(r)
-    if not diagonal:
-        return 0.0
+    return _tridiagonal(diagonal, beside[:-1]) if diagonal else 0.0
+
+
+def _tridiagonal(diagonal: list[float], beside: list[float]) -> float:
+    """The largest eigenvalue of a small matrix."""
     T = torch.diag(torch.tensor(diagonal, dtype=torch.float64))
-    e = torch.tensor(beside[:-1], dtype=torch.float64)
+    e = torch.tensor(beside, dtype=torch.float64)
     T += torch.diag(e, 1) + torch.diag(e, -1)
     return float(torch.linalg.eigvalsh(T)[-1])
 
 
-def _largest(parts) -> float:
-    """``max_eig`` of a solve taken apart: the largest over its parts."""
-    found = _each.largest(parts, EIG_ITERS, _native.noise)
-    return parts.largest(max_eig) if found is None else found
+def _largest(parts, normal) -> float:
+    """``top`` of a solve with ``normal`` taken apart: the largest over its parts."""
+    most = above(normal)
+    start = functools.partial(_start, most=most)
+    found = _each.largest(parts, EIG_ITERS, start, most)
+    if found is None:
+        found = parts.largest(functools.partial(_top, most=most))
+    return found
 
 
 def soft_threshold(
-    x: torch.Tensor, t: float, joint_axes: tuple[int, ...] = ()
+    x: torch.Tensor,
+    t: float,
+    joint_axes: tuple[int, ...] = (),
+    where: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Shrink the magnitude of every (complex) entry by ``t``: the proximal
     operator of ``t * ||x||_1``.  Entries along ``joint_axes`` share one
-    magnitude, their 2-norm, and are shrunk together.  Works in place, unless
-    it is recorded for a gradient."""
+    magnitude, their 2-norm, and are shrunk together.  ``where``: factors from 0 to 1
+    that broadcast with ``x``, for a threshold that differs from place to place.
+    Works in place, unless it is recorded for a gradient."""
     if t <= 0:
         return x
     if recorded(x, t):
@@ -533,22 +764,32 @@ def soft_threshold(
         size = x.abs()
         if joint_axes:
             size = torch.linalg.vector_norm(x, dim=joint_axes, keepdim=True)
-        return x * (1.0 - t / torch.maximum(size, t))
-    if _native.shrink(x, t, joint_axes):
+        if where is not None:
+            t = t * where.to(x.device, x.real.dtype)
+        least = torch.finfo(size.dtype).tiny
+        return x * (1.0 - t / torch.maximum(size, t).clamp(min=least))
+    if _native.shrink(x, t, joint_axes, where):
         return x
     if joint_axes:
         size = torch.linalg.vector_norm(x, dim=joint_axes, keepdim=True)
     else:
         size = x.abs()
+    if where is not None:
+        t = t * where.to(x.device, size.dtype)
+        least = torch.finfo(size.dtype).tiny
+        return x.mul_(1.0 - t / torch.maximum(size, t).clamp_(min=least))
     # max(|x| - t, 0) / |x|  =  1 - t / max(|x|, t), on one real temporary.
     scale = size.clamp_(min=t).reciprocal_().mul_(-t).add_(1.0)
-    return x.mul_(scale)
+    # t (1 / t) is one but for its rounding.  What is below t becomes zero all the same:
+    # a derivative that keeps the result alone knows it by that (``priors.Tangent``).
+    least = 2 * torch.finfo(scale.dtype).eps
+    return x.mul_(torch.nn.functional.threshold_(scale, least, 0.0))
 
 
 def _nothing_to_solve(b: torch.Tensor) -> bool:
     """BART's ``checkeps``: True for data that is zero, where the start is
     returned as it is; an error for data that is not finite."""
-    size = float(torch.linalg.vector_norm(b.detach()))
+    size = norm(b.detach())
     if not math.isfinite(size):
         raise ValueError("the right-hand side has infinite or undefined values")
     return size == 0.0
@@ -648,17 +889,14 @@ def fista(
         pqr = "optimized" if fast else (1.0, 1.0, 4.0)
     elif isinstance(pqr, str) and pqr != "optimized":
         raise ValueError('pqr is three numbers or "optimized"')
-    recording = torch.is_grad_enabled()
+    recording, known = torch.is_grad_enabled(), normal
     stack = None if monitor else _places.images(normal, [prior], b)
-    one, start, count = b, x0, 1
-    if stack is not None:
-        one, count = stack[0], len(stack)
-        start = None if x0 is None else x0.expand(b.shape).reshape(stack.shape)
-    else:
+    if stack is None:
         normal = _fitted(normal, b)
+    one, count, start = _places.first(stack, b, x0)
     times, parts = iters * count + (0 if step is not None else EIG_ITERS), None
     if monitor is None:
-        parts = _places.plan(normal, [prior], one, _where(b), times, 4)
+        parts = _places.plan(normal, [prior], one, _where(b), times, 4, turns=True)
     # x, z, the gradient and the prox's temporary
     like = parts.like if parts else one
     vectors = 4 + _stream.to_come(like, normal)
@@ -677,7 +915,15 @@ def fista(
             given = order.normal, order.there(one), p, order.watch(monitor)
         N, c, p, watch = given
         if step is None:
-            step = 0.95 / (_largest(parts) if parts else max_eig(N, c))
+            size = None if parts is None else (type(parts).__name__, parts.size)
+            key = "fista", size, tuple(c.shape), c.dtype, c.device, laid is None
+            step = 0.95 / kept(
+                known,
+                key,
+                lambda: (
+                    _largest(parts, normal) if parts else _top(N, c, most=above(normal))
+                ),
+            )
         steps = _steps(step, iters, continuation, hogwild)
         how = {"check": check, "pqr": pqr, "monitor": watch}
 
@@ -688,19 +934,13 @@ def fista(
                 return fista(N, c, priors[0], iters=iters, **more)
             return _run_fista(N, c, _counted(priors[0]), start, steps, tol, **how)
 
-        x = None
         if parts is not None:
 
             def made(N, b, priors, x0, launch):
                 p = _counted(priors[0])
                 _loops.fista(N, b, p, x0, steps, tol, check, pqr, None, launch)
 
-            given = b[None] if stack is None else stack
-            x = _each.solve(parts, "fista", made, given, start, tol)
-        if x is not None:
-            x = x if stack is not None else x[0]
-        elif parts is not None:
-            x = parts.solve(run, start, tol, stack)
+            x = _each.over(parts, "fista", made, run, b, stack, start, tol)
         else:
 
             def whole(b, x0):
@@ -723,19 +963,20 @@ def fista(
 def _run_fista(
     normal, b, prior, x0, steps, tol=0.0, check=5, pqr=None, monitor=None, restart=0
 ):
-    trips = tol == 0 and monitor is None
-    laid = _layout.plan(normal, [prior], b, None, len(steps), trips)
+    laid = _layout.plan(normal, [prior], b, None, len(steps))
     if laid is not None:
-        order, (p,) = laid
-        given = order.normal, order.there(b), p, order.there(x0), steps
-        x = _run_fista(*given, tol, check, pqr, order.watch(monitor), restart)
-        return order.back(x)
+
+        def turned(N, priors, b, x0, watch=None):
+            given = N, b, priors[0], x0, steps, tol, check, pqr
+            return _run_fista(*given, watch, restart)
+
+        return _layout.solved(laid, turned, b, x0, monitor=monitor)
     if _native.library(b) is not None and _call.extension() is not None:
         given = normal, b, prior, x0, steps, tol, check, pqr, monitor
         return _loops.fista(*given, restart=restart)[0]
     prox = getattr(prior, "prox", prior)
     x = torch.zeros_like(b) if x0 is None else x0.clone()
-    stop = tol * float(torch.linalg.vector_norm(b)) if tol > 0 else None
+    stop = tol * norm(b) if tol > 0 else None
     if steps and x0 is not None:  # BART's first prox; a zero start stays zero
         x = prox(x, steps[0][1])
     return _fista(normal, b, prox, x, steps, stop, check, pqr, monitor, restart)
@@ -778,21 +1019,27 @@ def _fixed(prior) -> bool:
     return _library_prior(prior) and all(map(still, vars(prior).values()))
 
 
-def _linear_prox(prior, prox, point, joint_axes=None):
+def _linear_prox(prior, prox, point, step=None):
     """The derivative of a proximal step at ``point``, twice: what a solver
-    takes in its place for the gradient, and for forward mode."""
+    takes in its place for the gradient, and for forward mode.  ``step``: that of a
+    soft threshold, which is applied to ``point`` in place and kept in halves."""
     from . import priors as P
 
     if type(prior) in (P.L1, P.TotalVariation):
         joint = prior.joint_axes
         if type(prior) is P.TotalVariation:
             joint = prior._joint(point.dim())
-        native = P.Tangent(point.detach().contiguous(), plain(prior.weight), joint)
+        where = prior._on_device(point.device).where
+        point = point.detach().contiguous()
+        if step is not None:
+            t = plain(prior.weight) * step
+            point = soft_threshold(point, t, joint, where)
+        native = P.Tangent(point, plain(prior.weight), joint, where, step)
         return native, native
     if type(prior) is P.TotalGeneralizedVariation:
         point = point.detach().contiguous()
         steps = [
-            (len(v), _linear_prox(p, None, v)[0])
+            (len(v), _linear_prox(p, None, v, step)[0])
             for v, p in prior._parts(point.shape)._each(point)
         ]
         native = P.Parts(*steps)
@@ -823,6 +1070,23 @@ def _linear_prox(prior, prox, point, joint_axes=None):
     return once.adjoint, once.tangent
 
 
+def _added(g, x, out):
+    """``out + g(x)`` for finite differences or another transform, in place."""
+    if not isinstance(g, Gradient | Strained):
+        return out.add_(g(x))
+    # A direction at a time: for all of them there would be a second split.
+    for y, a, s in zip(out, g.axes, g.scales, strict=False):
+        y.add_(torch.roll(x, -1, a), alpha=s).sub_(x, alpha=s)
+    return out
+
+
+def _light(point) -> bool:
+    """Whether a derivative keeps what it needs of this split in halves, as the steps
+    of a tape do (``_tape._lighter``)."""
+    known = point.dtype == torch.complex64 and _native.library(point) is not None
+    return known and _native.halves()
+
+
 def _applied(prox) -> Callable:
     """A proximal step, a prior or a function, as a function."""
     return getattr(prox, "prox", prox)
@@ -849,8 +1113,9 @@ def _differentiated(prior, shape):
     return prior, not (_library_prior(prior) and prior._self_adjoint(shape))
 
 
-#: Steps between two restarts of the momentum in a solve whose steps are drawn.
-RESTART = 5
+#: Where the steps of a solve are drawn, its momentum starts again when the image moves
+#: by less in so many of them than in as many before.
+RESTART = 10
 #: A linear solve has not converged where of its right-hand side more is left than this,
 #: with 1 at the start.  Where the steps are drawn the last one's shift stays in what is
 #: left: up to 4.4 in 487 solves with right gradients.
@@ -890,6 +1155,8 @@ def _parameters(prior, prox, point):
 
 def _fista_solution(x, normal, b, prior, step, shrink, iters, pqr):
     """``x`` with the derivatives of FISTA's fixed point (``_autograd``)."""
+    from . import priors as P
+
     if pqr == "optimized":
         # Its proximal steps are of another length each, and the derivative of one
         # is known for one length.
@@ -910,9 +1177,23 @@ def _fista_solution(x, normal, b, prior, step, shrink, iters, pqr):
     p = _parameters(prior, at, point)
     if p is None and not tracked(source):
         return x
-    back, ahead = _linear_prox(prior, at, point())
+    version = x._version
+    if type(prior) is P.L1 and iters and p is None:
+        # What its last step returned is the image: no other array is kept.
+        placed = prior._on_device(x.device)
+        how = placed.joint_axes, placed.where, shrink, False
+        back = ahead = P.Tangent(x.contiguous(), plain(prior.weight), *how)
+    else:
+        back, ahead = _linear_prox(prior, at, point())
     steps = [(step, shrink)] * iters
     slow = 1.0, 1.0, 0.0  # no momentum
+
+    def unchanged():
+        if x._version != version:
+            raise RuntimeError(
+                "the image that mr.fista returned was changed in place, and its "
+                "gradient needs it as it was: change a clone"
+            )
 
     def solve(b, linear):
         """``y = linear(y - step (N y - b))``."""
@@ -924,26 +1205,29 @@ def _fista_solution(x, normal, b, prior, step, shrink, iters, pqr):
             return _run_fista(normal, b, linear, None, steps, pqr=pqr, restart=restart)
 
         at = _applied(linear)
-        size = float(torch.linalg.vector_norm(at(step * b, shrink)))
+        size = norm(at(step * b, shrink))
 
         def left(y):
             v = normal(y).sub_(b).mul_(-step).add_(y)
-            off = float(torch.linalg.vector_norm(at(v, shrink) - y))
+            off = norm(at(v, shrink) - y)
             return off / size if size > 0 else 0.0 if off == 0 else math.inf
 
         return _solved([lambda: run(pqr), lambda: run(slow)], left, _draws(prior))
 
     @torch.no_grad()
     def adjoint(g):
-        # y = D^T (y - s (N y - g / s)), and w = g + y - s N y is the gradient
+        # y = D^T (y - s (N y - g)), and w = g + y / s - N y is the gradient
         # of the proximal step's value.
+        unchanged()
         with _stream.reserve(g, 4):
-            y = solve(g / step, back)
-        w = None if p is None else g + y - step * normal(y)
-        return step * y, () if p is None else (w,)
+            y = solve(g, back)
+        if p is None:
+            return y, ()
+        return y, (normal(y).neg_().add_(g).add_(y, alpha=1 / step),)
 
     @torch.no_grad()
     def tangent(db, dp):
+        unchanged()
         moved = dp[0] if dp else None
 
         def linear(v, t):
@@ -991,7 +1275,7 @@ def _pogm(normal, b, prox, x, steps, stop, check, monitor):
         w = normal(x)
         w.sub_(b)
         close = stop is not None and i % check == 0
-        close = close and float(torch.linalg.vector_norm(w)) < stop
+        close = close and norm(w) < stop
         w.mul_(-step).add_(x)
         of_new, of_x, of_old, stretch = leaps[i]
         x.mul_(-of_x - of_old).add_(u).add_(w, alpha=1 + of_new + of_x)
@@ -1007,8 +1291,8 @@ def _pogm(normal, b, prox, x, steps, stop, check, monitor):
 
 
 def _fista(normal, b, prox, x, steps, stop, check, pqr, monitor, restart=0):
-    """``restart``: the momentum starts again where the image moves by less than in the
-    step before, after so many steps at the least; 0: never."""
+    """``restart``: the momentum starts again where the image moves by less in so many
+    steps than in as many before them; 0: never."""
     if pqr == "optimized":
         return _pogm(normal, b, prox, x, steps, stop, check, monitor)
     p, q, r = pqr
@@ -1020,14 +1304,14 @@ def _fista(normal, b, prox, x, steps, stop, check, pqr, monitor, restart=0):
     # This is the same sequence, cut before the gradient: the first prox has
     # acted on the start, and the first momentum has the weight zero.
     z = x.clone()
-    t, speed, since = longer(1.0), 0.0, 0
+    t, moved = longer(1.0), []
     for i, (step, _) in enumerate(steps):
         residual = normal(z)
         residual.sub_(b)
         # The prox that follows belongs to the next iteration, if there is one.
         shrink = steps[min(i + 1, len(steps) - 1)][1]
         close = stop is not None and i % check == 0
-        close = close and float(torch.linalg.vector_norm(residual)) < stop
+        close = close and norm(residual) < stop
         z.sub_(residual, alpha=step)
         del residual
         new = prox(z, shrink)  # z's storage, updated in place or replaced
@@ -1036,10 +1320,10 @@ def _fista(normal, b, prox, x, steps, stop, check, pqr, monitor, restart=0):
         if close:
             return new
         if restart:
-            moved, since = float(torch.linalg.vector_norm(new - x)), since + 1
-            if since > restart and moved < speed:
-                t, since = 1.0, 0
-            speed = moved
+            moved.append(norm(new - x))
+            before, now = moved[-2 * restart : -restart], moved[-restart:]
+            if len(before) == restart and sum(now) < sum(before):
+                t, moved = 1.0, []
         t_next = longer(t)
         momentum = (t - 1.0) / t_next
         # z <- new + momentum (new - x);  x <- new, with two vectors in play.
@@ -1227,19 +1511,13 @@ def admm(
     if not (recording or balance.wanted or monitor):
         how = dict(rho=rho, iters=iters, cg_iters=cg_iters, cg_tol=cg_tol)
         how |= dict(cg_drop=cg_drop, alpha=alpha, hogwild=hogwild)
-        one, start, count = b, x0, 1
-        if stack is not None:
-            one, count = stack[0], len(stack)
-            if isinstance(x0, list):
-                start = [x0.pop().reshape(stack.shape)]
-            elif x0 is not None:
-                start = x0.expand(b.shape).reshape(stack.shape)
+        one, count, start = _places.first(stack, b, x0)
         parts = None
         if not precond:
             times = count * iters * solve["iters"]
             at = _where(b) if device == b.device else device
             held = 4 + 2 * len(priors)
-            parts = _places.plan(normal, priors, one, at, times, held)
+            parts = _places.plan(normal, priors, one, at, times, held, turns=True)
         if parts is not None:
 
             from . import _splits  # made on top of the solvers
@@ -1252,15 +1530,12 @@ def admm(
 
             shape = tuple(parts.like.shape)
             fields = any(type(p.transform(shape)) is Strained for p in parts.priors)
-            given = b[None] if stack is None else stack
-            x = None if fields else _each.solve(parts, "admm", run, given, start)
-            if x is not None:
-                return x.view(b.shape)
+            run = None if fields else run
 
             def part(N, b, priors, x0, _):
                 return admm(N, b, priors, x0=x0, precond=None, **how)
 
-            return parts.solve(part, start, stack=stack).view(b.shape)
+            return _each.over(parts, "admm", run, part, b, stack, start)
         if stack is not None:
 
             def alone(b, x0):
@@ -1283,17 +1558,17 @@ def admm(
             "total generalized variation has no residuals: leave abstol, reltol "
             "and dynamic_rho out"
         )
-    native = _native.library(b, device) is not None
+    native, paired = _native.library(b, device) is not None, split is not None
     rough = not recording and iters <= _native.ROUGH
     held = [
-        n * (1 if native and _native.one_array(p, g, balance, b) else 2)
+        n * (1 if native and _native.one_array(p, g, balance, b, paired) else 2)
         for n, p, g in zip(sizes, priors, G, strict=True)
     ]
     linear = [
         n for n, m, g in zip(sizes, held, G, strict=True) if g is not None and m != n
     ]
     if native:
-        given = balance, b, rough
+        given = balance, b, rough, paired
         held = [
             m / 2 if _native.halved(p, g, *given) else m
             for m, p, g in zip(held, priors, G, strict=True)
@@ -1324,7 +1599,7 @@ def admm(
     images = [g.gradient if type(g) is Strained else g for g in G]
     precond = _precond.bind(precond, images, like)
     how = {"iters": iters, "inner": solve, "alpha": alpha, "precond": precond}
-    _, parts = _native.movable(priors, G, balance, x0, precond, b, rough)
+    _, parts = _native.movable(priors, G, balance, x0, precond, b, rough, paired)
     if not native:
         parts = []
     apart = _stream.apart(b, vectors, device, parts)
@@ -1333,7 +1608,7 @@ def admm(
     with _stream.reserve(b, vectors, device), torch.no_grad():
         counted = [_counted(p) for p in priors]
         given = normal, b, counted, G, rhos, x0, balance, hogwild, monitor
-        where["paired"] = split is not None
+        where["paired"] = paired
         x, u, rho = _run_admm(
             *given, **how, **where, image_only=not recording, rounds=not recording
         )
@@ -1360,11 +1635,13 @@ def _in_steps(normal, b, x0, priors, iters: int, monitor, how: dict) -> torch.Te
     if monitor is None:
         turns = iters * how["cg_iters"]
         given = how["precond"] is not None  # made for the axes as they are
-        laid = None if given else _layout.plan(normal, priors, b, None, turns, True)
+        laid = None if given else _layout.plan(normal, priors, b, None, turns)
         if laid is not None:
-            order, priors = laid
-            turned = Unrolled(ADMMBlock(priors, **how), iters)
-            return order.back(turned(order.normal, order.there(b), order.there(x0)))
+
+            def turned(N, priors, b, x0):
+                return Unrolled(ADMMBlock(priors, **how), iters)(N, b, x0)
+
+            return _layout.solved(laid, turned, b, x0)
         return Unrolled(block, iters)(normal, b, x0)
     state = block.start(normal, b, x0)
     for i in range(iters):
@@ -1531,6 +1808,8 @@ def _inner(cg_iters: int | None, cg_tol: float | None, cg_drop: float, precond):
 
 def _admm_solution(x, u, rho, normal, b, priors, G, vectors, how):
     """``x`` with the derivatives of ADMM's fixed point (``_autograd``)."""
+    from . import _tape
+
     moves = _moves(normal)
     source = _source(normal, b, x, moves)
     x = x.detach()
@@ -1550,7 +1829,7 @@ def _admm_solution(x, u, rho, normal, b, priors, G, vectors, how):
             if not made:
                 with torch.no_grad():
                     # Of a field the solver has added its part.
-                    made.append(dual.add_(x if g is None else g(x)))
+                    made.append(dual.add_(x) if g is None else _added(g, x, dual))
             return made[0]
 
         p.append(_parameters(prior, at, point))
@@ -1558,7 +1837,16 @@ def _admm_solution(x, u, rho, normal, b, priors, G, vectors, how):
     given = [i for i, v in enumerate(p) if v is not None]
     if not given and not tracked(source):
         return x
-    linear = [_linear_prox(prior, at, point()) for prior, at, point in parts]
+    # Below it halves save nothing that counts, and cost digits of the derivative.
+    large = x.numel() * x.element_size() >= _tape._HALVED
+    linear = []
+    for g, (prior, at, point), v in zip(G, parts, p, strict=True):
+        # Of the size of one array; no gradient of the step's weight reads it again.
+        alone = v is None and type(g) in (Gradient, Strained)
+        step = 1.0 / rho if large and alone and _light(point()) else None
+        linear.append(_linear_prox(prior, at, point(), step))
+    u.clear()  # the caller's list: a point in halves lets go of the whole one
+    parts = [prior for prior, *_ in parts]
     real = None if any(g is None for g in G) else real_images(normal)
 
     def checked(b, w, duals, size):
@@ -1566,8 +1854,8 @@ def _admm_solution(x, u, rho, normal, b, priors, G, vectors, how):
         off = normal(w).sub_(b)
         for g, u in zip(G, duals, strict=True):
             off.add_(u if g is None else g.H(u), alpha=rho)
-        off = float(torch.linalg.vector_norm(off))
-        drawn = any(_draws(prior) for prior, *_ in parts)
+        off = norm(off)
+        drawn = any(map(_draws, parts))
         _solved([lambda: w], lambda _: off / size if size > 0 else 0.0, drawn)
 
     @torch.no_grad()
@@ -1576,9 +1864,11 @@ def _admm_solution(x, u, rho, normal, b, priors, G, vectors, how):
             g = real(g)
         with _stream.reserve(g, vectors):
             back = [pair[0] for pair in linear]
-            w, duals, _ = _run_admm(normal, g, back, G, [rho], **how)
+            # Nobody reads the duals then: the loop may hold them in halves.
+            only = {"image_only": large and not (watched or given)}
+            w, duals, _ = _run_admm(normal, g, back, G, [rho], **how, **only)
             if watched:
-                checked(g, w, duals, float(torch.linalg.vector_norm(g)))
+                checked(g, w, duals, norm(g))
         # The gradient of prox j's value is rho (G_j w + u_j), its argument.
         return w, [
             (duals[i] + (w if G[i] is None else G[i](w))).mul_(rho) for i in given
@@ -1597,14 +1887,14 @@ def _admm_solution(x, u, rho, normal, b, priors, G, vectors, how):
         db = torch.zeros_like(x) if db is None else db.contiguous()
         with _stream.reserve(x, vectors):
             steps = [ahead(i) for i in range(len(G))]
-            only = {"image_only": not watched}
+            only = {"image_only": large and not watched}
             w, duals, _ = _run_admm(normal, db, steps, G, [rho], **how, **only)
             if watched:
-                size = float(torch.linalg.vector_norm(db))
+                size = norm(db)
                 for i, v in moved.items():
                     if v is not None:
                         v = v if G[i] is None else G[i].H(v)
-                        size += rho * float(torch.linalg.vector_norm(v))
+                        size += rho * norm(v)
                 checked(db, w, duals, size)
             return w
 

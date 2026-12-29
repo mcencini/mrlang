@@ -69,3 +69,36 @@ def test_the_slope_in_the_solver(solver, name, monkeypatch):
     assert calls
     for a, b in zip(ours, theirs, strict=True):  # with the same shifts
         assert float((a - b).norm() / b.norm()) < 1e-4
+
+
+@pytest.mark.parametrize("ahead", [False, True])
+@pytest.mark.parametrize("name", ["wavelet", "joint wavelet", "low rank", "cosines"])
+def test_one_step_is_that_of_the_solver(name, ahead, monkeypatch):
+    """``prox``, called on its own, runs the kernels of a solve in the array it was
+    given; PyTorch, which holds an array for every operation, gives the same."""
+    prior = PRIORS[name](randshift=False)
+    slope = P.Slope(prior, problem()[1], ahead)
+    if ahead and not prior._self_adjoint(SHAPE) and "wavelet" not in name:
+        pytest.skip("of blocks there is the transpose only")
+    v = problem()[2]
+    each = [slope] if name in ("low rank", "cosines") else [prior, slope]
+    here = [v.clone() for _ in each]
+    made = [p.prox(a, 0.7) for p, a in zip(each, here, strict=True)]
+    assert all(a.data_ptr() == b.data_ptr() for a, b in zip(made, here, strict=True))
+    monkeypatch.setattr(P, "_applied", lambda *_: None)
+    for p, a in zip(each, made, strict=True):
+        assert torch.linalg.vector_norm(p.prox(v.clone(), 0.7) - a) < 1e-5 * a.norm()
+
+
+def test_the_check_of_a_gradient_records_nothing(monkeypatch):
+    """Whether the gradient of a solve with drawn shifts converged is seen with the
+    solve's own kernels."""
+
+    def recorded(*_, **__):
+        raise AssertionError("PyTorch records a proximal step")
+
+    monkeypatch.setattr(P, "Linearized", recorded)
+    N, b, _ = problem()
+    x = solved("fista", N, b.requires_grad_(), PRIORS["wavelet"]())
+    x.abs().square().sum().backward()
+    assert b.grad.abs().sum() > 0

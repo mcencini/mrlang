@@ -28,9 +28,11 @@ import threading
 
 import torch
 
+from ._autograd import _has_tangent
 from ._line_times import LineTimes, LineTimesNormal
 from ._linop import Coils, LinearOperator, _Adjoint, _Compose
 from ._nufft import NUFFT
+from ._real import norm
 
 #: Bytes of coil images at a time on the way back.
 TOGETHER = {"cpu": 4 << 20, "cuda": 64 << 20}
@@ -62,10 +64,12 @@ def normals(op, parts) -> list[LinearOperator]:
 
 
 def _joined(parts) -> list[LinearOperator] | None:
-    from ._autograd import live
+    from ._autograd import by_field, live
 
     flat = _written(parts)
     for i, (f, g) in enumerate(itertools.pairwise(flat)):
+        if by_field(f) or by_field(g):
+            continue
         if type(f) is type(g) is LineTimes and f.own is g.own:
             if f.adjoint and not g.adjoint:
                 N = LineTimesNormal(g.own, g.ishape)
@@ -113,11 +117,6 @@ def _is_own_adjoint(factors: list) -> bool:
     return n % 2 == 0 and all(
         mirrored(factors[i], factors[n - 1 - i]) for i in range(n // 2)
     )
-
-
-def _norm(x: torch.Tensor) -> float:
-    """Of an array of complex numbers; PyTorch's own takes the root of each."""
-    return float(torch.linalg.vector_norm(torch.view_as_real(x.resolve_conj())))
 
 
 class CoilNormal(LinearOperator):
@@ -174,8 +173,8 @@ class CoilNormal(LinearOperator):
         """The maps' gradient in two runs of the kernel for a coil."""
         from ._apply import _run
 
-        size = _norm(g)
-        s = _norm(x) / size if size else 0.0
+        size = norm(g)
+        s = norm(x) / size if size else 0.0
         if s == 0.0:
             return torch.zeros_like(self.maps)
         out = torch.empty_like(self.maps)
@@ -238,7 +237,9 @@ class _Normal(torch.autograd.Function):
             return None, None, None, None
         if not ctx.needs_input_grad[1]:
             return _Normal.apply(g, maps, own, back), None, None, None
-        if torch.is_grad_enabled():  # to be differentiated again
+        # Forward AD stays active inside a no-grad reverse sweep. The fast
+        # path below writes into scratch with out= and cannot carry tangents.
+        if torch.is_grad_enabled() or _has_tangent(x, maps, g):
             K = own.middle
             one, two = (K.H, K) if there else (K, K.H)
             dm = x.conj() * two(maps * g) + g.conj() * one(maps * x)

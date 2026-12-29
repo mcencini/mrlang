@@ -45,11 +45,16 @@
 /* One copy to a unit and not one to every kernel in it: the transform is
  * most of a kernel's code. */
 #define MRLANG_ONCE static __device__ __noinline__
+/* What a kernel is mostly made of, within it: as a function of its own, which the compiler may
+ * choose when it is long, it finds the kernel's arguments through a stack in the card's memory
+ * (A40: 30 ms for 11). */
+#define MRLANG_WITHIN __device__ __forceinline__
 /* Pointers into shared memory go to such a function as plain arguments and not inside
  * a structure: with kernels of two different tables in a unit (plane.cuh) ptxas would
  * load all of its tables through generic addresses. */
 #else
 #define MRLANG_ONCE inline
+#define MRLANG_WITHIN inline
 #define MRLANG_DEVICE inline
 #define MRLANG_BOTH inline
 #define MRLANG_BOTH_MEMBER
@@ -101,24 +106,38 @@ struct Length {
 	unsigned P;
 	unsigned log2;
 	unsigned odd;
-	unsigned outer;	/* the odd part's first stage */
-	unsigned second;	/* its second, 1 if none; odd / (outer second) is the third */
-	unsigned joined;	/* steps of two taken in one pass with the factor 3 (`twelve`), 0 if none */
-	unsigned bare;	/* timing only: the passes without their transforms */
+	uint8_t outer;	/* the odd part's first stage */
+	uint8_t second;	/* its second, 1 if none, */
+	uint8_t joined;	/* steps of two taken in one pass with the factor 3 (`twelve`), 0 if none */
+	uint8_t bare;	/* timing only: the passes without their transforms */
+	uint8_t third;	/* odd / (outer second) */
+	uint16_t by_outer, by_second, by_third;	/* one over these, in parts of 2^16, */
+	unsigned by_odd;	/* and of 2^32: `order` and `spot` */
 };
+static_assert(28 == sizeof(Length), "a launch over planes has no room for more");
 
-/* Whether a length is one the transform takes, and its parts. */
-MRLANG_BOTH bool length_of(unsigned P, Length* l)
+/* k / d with one over d, rounded up: right for k below 2^B / d, and there are at most 31 x 31
+ * parts.  A card divides whole numbers in some fifteen steps, which a loop over values should
+ * not have. */
+template <unsigned B>
+MRLANG_BOTH unsigned over(unsigned d) { return (d < 2) ? 0 : (unsigned)((1ull << B) / d) + 1; }
+template <unsigned B>
+MRLANG_BOTH unsigned times_over(unsigned k, unsigned by) { return (0 == by) ? k : (unsigned)(((unsigned long long)k * by) >> B); }
+
+/* Whether a length is one the transform takes, and its parts.  `least`: the factors of two
+ * it has to have; 0 where an odd length goes too, all of it in the stages of its factors. */
+MRLANG_BOTH bool length_of(unsigned P, Length* l, unsigned least = 1)
 {
 #ifdef MRLANG_LINES_LIBRARY
 	/* The host with a library's transform: any length. */
 	l->P = P;
 	l->log2 = 0;
 	l->odd = P;
-	l->outer = P;
-	l->second = 1;
+	l->outer = l->second = l->third = 1;	/* nobody asks: the natural order */
 	l->joined = 0;
 	l->bare = 0;
+	l->by_outer = l->by_second = l->by_third = 0;
+	l->by_odd = 0;
 	return P >= 1;
 #endif
 	unsigned rest = P, log2 = 0;
@@ -129,7 +148,7 @@ MRLANG_BOTH bool length_of(unsigned P, Length* l)
 		log2++;
 	}
 
-	if (log2 < 1)
+	if ((P < 2) || (log2 < least))
 		return false;
 
 	unsigned outer = (rest <= MRLANG_LINES_ONCE) ? rest : 0, second = 1;
@@ -165,6 +184,11 @@ MRLANG_BOTH bool length_of(unsigned P, Length* l)
 	 * their multiples by 16.  384 has three passes either way. */
 	l->joined = ((3 == rest) && (log2 > 4) && ((1 == log2 % 4) || (2 == log2 % 4))) ? 2 : 0;
 	l->bare = 0;
+	l->third = rest / (outer * second);
+	l->by_outer = over<16>(l->outer);
+	l->by_second = over<16>(l->second);
+	l->by_third = over<16>(l->third);
+	l->by_odd = over<32>(l->odd);
 	return true;
 }
 
@@ -192,7 +216,7 @@ MRLANG_BOTH bool is_wide(const Length& l)
 	return short_one(l.outer) && short_one(l.second);
 }
 
-MRLANG_DEVICE unsigned reversed(unsigned v, unsigned bits)
+MRLANG_BOTH unsigned reversed(unsigned v, unsigned bits)
 {
 #if defined(__CUDA_ARCH__) && !defined(MRLANG_BIT_BY_BIT)
 	return (0 == bits) ? 0 : (__brev(v) >> (32 - bits));	/* one instruction, the loop some five a bit */
@@ -216,22 +240,20 @@ MRLANG_DEVICE unsigned order(Length l, unsigned e)
 	/* Part r of the odd factor's m holds the frequencies m q + r, q
 	 * bit-reversed; with two stages, part r of the first's holds a r' + r,
 	 * r' the part of the second's, and so on with three. */
-	const unsigned part = e / N, inner = l.odd / l.outer, at = part % inner;
-	const unsigned later = (inner == l.second) ? at : at / (inner / l.second) + l.second * (at % (inner / l.second));
+	const unsigned part = e >> l.log2, inner = l.second * l.third;
+	const unsigned r = times_over<16>(times_over<16>(part, l.by_third), l.by_second), at = part - r * inner;
+	const unsigned q = times_over<16>(at, l.by_third);
 
-	return l.odd * reversed(e % N, l.log2) + l.outer * later + part / inner;
+	return l.odd * reversed(e & (N - 1), l.log2) + l.outer * (q + l.second * (at - q * l.third)) + r;
 #endif
 }
 
 /* The part of the odd factor's m that holds the frequencies m q + r. */
-MRLANG_DEVICE unsigned part_of(Length l, unsigned r)
+MRLANG_BOTH unsigned part_of(Length l, unsigned r)
 {
-	const unsigned inner = l.odd / l.outer, at = r / l.outer;
+	const unsigned at = times_over<16>(r, l.by_outer), q = times_over<16>(at, l.by_second);
 
-	if (1 == inner)
-		return r;
-
-	return (r % l.outer) * inner + ((inner == l.second) ? at : (at % l.second) * (inner / l.second) + at / l.second);
+	return (r - at * l.outer) * l.second * l.third + (at - q * l.second) * l.third + q;
 }
 
 /* The place at which the forward transform leaves the frequency `k`: the
@@ -239,7 +261,7 @@ MRLANG_DEVICE unsigned part_of(Length l, unsigned r)
  * memory in ITS order and through the tile (shared memory, where order
  * costs nothing) in this one, so that the threads of a warp read and write
  * neighbours: one 128-byte line a warp, not a scattered element a thread. */
-MRLANG_DEVICE unsigned spot(Length l, unsigned k)
+MRLANG_BOTH unsigned spot(Length l, unsigned k)
 {
 #if defined(MRLANG_LINES_DX) || defined(MRLANG_LINES_LIBRARY)
 	return k;
@@ -247,7 +269,9 @@ MRLANG_DEVICE unsigned spot(Length l, unsigned k)
 	if (1 == l.odd)
 		return reversed(k, l.log2);
 
-	return (part_of(l, k % l.odd) << l.log2) + reversed(k / l.odd, l.log2);
+	const unsigned q = times_over<32>(k, l.by_odd);
+
+	return (part_of(l, k - q * l.odd) << l.log2) + reversed(q, l.log2);
 #endif
 }
 
@@ -608,9 +632,13 @@ MRLANG_DEVICE Passes passes_of(unsigned log2)
 {
 	Passes p;
 
+	/* None for an odd length, whose stages are all.  A branch for it here cost the kernel of
+	 * planes 2.3 KB of spilled registers (A40: a product took 18 to 41 % longer). */
+	const unsigned some = (0 == log2) ? 1 : (log2 + 3) / 4;
+
 	p.count = (log2 + 3) / 4;
-	p.least = log2 / p.count;
-	p.longer = log2 % p.count;
+	p.least = log2 / some;
+	p.longer = log2 % some;
 	return p;
 }
 
@@ -637,7 +665,10 @@ struct odd {
 	{
 		const unsigned m = M ? M : factor, h = m / 2;
 		const cplx first = take(0);
-		cplx even[HALF], uneven[HALF], all = first;
+		/* Zeros first: what is left as it was, of a smaller factor, is kept by the compiler from
+		 * one round of every loop around this to the next, 60 registers of a kernel that goes
+		 * over coils.  Up to 368 bytes a thread were on its stack, and 24 are left (nvcc). */
+		cplx even[HALF] = {}, uneven[HALF] = {}, all = first;
 
 		MRLANG_UNROLL
 		for (unsigned t = 0; t < HALF; t++) {

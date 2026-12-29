@@ -15,6 +15,7 @@ from ._blocks import ADMMBlock
 from ._field import Strained
 from ._loops import launched
 from ._turns import Arrays
+from .priors import TotalGeneralizedVariation, TotalVariation
 
 
 @dataclasses.dataclass(frozen=True)
@@ -45,7 +46,9 @@ class _Iteration:
         return self.rho
 
     def _one(self, prior, shape) -> bool:
-        return not self.measured and _tape.compiled(prior, shape) is not None
+        if self.measured:
+            return False
+        return _tape.compiled(prior, shape, self.pairs) is not None
 
     def start(self, b) -> _State:
         """The state that a step begins with, but for its arrays."""
@@ -112,14 +115,25 @@ class _Iteration:
                 found.append(given.pop(("u", j)))
                 continue
             w = given.pop(("z", j)).to(like.device)
-            t = _tape.Native(None, like, {})
-            t.pairs = self.pairs
-            t.spent.add(id(w))
-            u = t.finish(t.split(prior, w, 1.0 / rho)[1])
+            axis = _along(prior, w)
+            if axis is None:
+                u = self._dual(prior, w, like, rho)
+            else:  # in the memory of the split, some places at a time
+                u, plans = w, {}
+                for some in w.split(-(-w.shape[axis] // PARTS), axis):
+                    one = like.new_empty(some.shape[1:])
+                    some.copy_(self._dual(prior, some.contiguous(), one, rho, plans))
             found.append(u)
             if type(g) is Strained:
                 g.add(next(fields), u)
         return found
+
+    def _dual(self, prior, w, like, rho: float, plans=None) -> torch.Tensor:
+        """What the step of ``prior`` takes off ``w``, which it may write over."""
+        t = _tape.Native(None, like, {} if plans is None else plans)
+        t.pairs = self.pairs
+        t.spent.add(id(w))
+        return t.finish(t.split(prior, w, 1.0 / rho)[1])
 
     def _measured(self, t, s: _State) -> dict:
         """``iterate`` with the residuals: the sums over all splits are part of the
@@ -156,6 +170,26 @@ class _Iteration:
         t.square([(one, duals)], 4)
         made = {"x": x, "e": e, "z": tuple(z), "u": tuple(u)}
         return made | {"sums": (fresh, duals)}
+
+
+#: So many parts of a split are worked on one after the other once the solve is over.
+PARTS = 8
+
+
+def _along(prior, w) -> int | None:
+    """The first image axis of a split ``w`` whose places a prior on finite differences
+    takes each by itself.  None: there is none, or the split is small."""
+    if type(prior) not in (TotalVariation, TotalGeneralizedVariation):
+        return None
+    if w.numel() * w.element_size() < _tape._HALVED:
+        return None
+    each = [p for *_, p in _native.pieces(prior, w.shape) or [(0, w.shape, prior)]]
+    if any(getattr(p, "where", None) is not None for p in each):
+        return None
+    ndim = w.dim()
+    joint = {a % ndim for p in each for a in _native._joint(p, ndim)}
+    free = (a for a in range(1, ndim) if a not in joint and w.shape[a] >= PARTS)
+    return next(free, None)
 
 
 def _changes(rhos: Sequence[float], hogwild: bool, iters: int) -> list[float]:
@@ -199,7 +233,8 @@ def admm(
     of ``movable``: the solver's passes use them there, and a prior that is
     called back gets its argument on the card."""
     device = b.device if device is None else device
-    away = set(_native.movable(priors, G, balance, x0, precond, b)[0][:apart])
+    movable, _ = _native.movable(priors, G, balance, x0, precond, b, pairs=paired)
+    away = set(movable[:apart])
     own, started = isinstance(x0, list), x0 is not None
     x0 = x0.pop() if own else x0
     if own and x0.device == device and "x" not in away:

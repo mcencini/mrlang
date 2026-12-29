@@ -491,7 +491,7 @@ def Wave(  # noqa: N802
     image = (*lead, *spatial)
     if image_shape is not None and tuple(image_shape) not in (spatial, image):
         raise ValueError(f"the image is {image}, not {tuple(image_shape)}")
-    C = _coils.coils_of(maps, image, storage)
+    C = _coils.coils_of(maps, image, storage, spatial_ndim=len(spatial))
     full = (coils, *lead, *over)
     rank = len(full)
     # A volume's phase is two factors, and its mask one value a readout, where

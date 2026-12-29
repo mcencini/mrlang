@@ -28,6 +28,7 @@ comes before time: what does not fit the budget is not a candidate.
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import ctypes
 import functools
 import math
@@ -37,14 +38,18 @@ from dataclasses import asdict, dataclass, fields, replace
 
 import torch
 
-from . import _counts, _host, _stream, _wisdom
+from . import _counts, _host, _runtime, _stream, _wisdom
 from ._call import extension
 
 #: How often an operator runs for its time to be known (``_best``).
 TRIALS = 5
-#: Counts with every change that makes kernels of the same form faster or
-#: slower: what was timed before it is not looked at again.
-KERNELS = 17
+#: How many ways are timed so well; of more the first look tells which.
+MANY = 4
+#: Seconds after which a trial ends with the ways timed so far, two at least: the
+#: formula that lets them in (``machines::PATIENCE``) may be wrong about the time.
+PATIENCE = 2.0
+#: So many bytes are not worth a thought (``machines::SMALL``).
+SMALL = 32 << 20
 
 
 @dataclass(frozen=True)
@@ -145,20 +150,33 @@ def name(device: torch.device) -> str:
     return called
 
 
-def _best(run, device: torch.device, least: float = 2e-3, times: int = 3) -> float:
-    """Seconds of ``run``, the least of a few (FFTW: ``measure_execution_time``)."""
+def _best(
+    run,
+    device: torch.device,
+    least: float = 2e-3,
+    times: int = 3,
+    alone: bool = False,
+) -> float:
+    """Seconds of ``run``, the least of a few (FFTW: ``measure_execution_time``).
+    ``alone``: the mean of calls in a queue, as in a solver, and of calls that are each
+    waited for.  On a card the first hide what the host does before a launch, up to a
+    quarter of a call of 0.2 ms, and a product is used both ways."""
+    card = device.type == "cuda"
 
-    def once(count: int) -> float:
+    def once(count: int, each: bool = False) -> float:
         t0 = time.perf_counter()
-        for _ in range(count):
+        for i in range(count):
             run()
-        if device.type == "cuda":
-            torch.cuda.synchronize(device)
+            if card and (each or i == count - 1):
+                torch.cuda.synchronize(device)
         return time.perf_counter() - t0
 
     once(1)
     count = max(1, min(1000, int(least / max(once(1), 1e-7)) + 1))
-    return min(once(count) for _ in range(times)) / count
+    best = min(once(count) for _ in range(times))
+    if alone and card and count > 1:
+        best = (best + min(once(count, each=True) for _ in range(times))) / 2
+    return best / count
 
 
 def _probe_operator(n: int, device: torch.device):
@@ -258,10 +276,13 @@ def processor() -> _host.Processor:
     return m
 
 
-def predicted(op, way: str, device: torch.device) -> float:
-    """The seconds an operator takes by one of its kernels (``kernel_of``)."""
+def predicted(op, way: str, device: torch.device, queued: bool = False) -> float:
+    """The seconds an operator takes by one of its kernels (``kernel_of``).
+    ``queued``: on a card that is still busy with the one before, which hides what its
+    launches cost."""
     if device.type != "cpu":
-        m = _numbers(machine(device))
+        m = machine(device)
+        m = _numbers(replace(m, launch=0.0) if queued else m)
         return _counts.counted(op).on_card(_counts.way(op, way), m)
     return _host.predicted(op, way, processor(), _known()["REACHED"]["cpu"])
 
@@ -299,6 +320,11 @@ def _several() -> bool:
     return ready and group.get_world_size() > 1
 
 
+def tries() -> bool:
+    """Whether ways are timed at all."""
+    return _wisdom.on() and not _several()
+
+
 def near(costs: dict) -> list:
     """The ways worth a trial, the one predicted fastest first; that one alone
     where the others are too far behind or a trial would take too long."""
@@ -306,14 +332,142 @@ def near(costs: dict) -> list:
     return [names[i] for i in extension().near(tuple(costs.values()), TRIALS)]
 
 
-def _give_back(device: torch.device) -> None:
+def plan_of(name: str) -> str:
+    """The passes in the name of a way, without the form of the operator in front and
+    without how they are launched behind."""
+    return name.rpartition(" / ")[0].split(": ", 1)[-1]
+
+
+def leading(costs: dict) -> list:
+    """What a card times of ``costs``: the first of them, the way by the rules, the
+    fastest by the formula, and the fastest that goes through the volume in another
+    manner (planes, launches, images), where the formula is off by other things.  Where
+    two of the three are one way, the next by the formula is timed too.  And the fastest
+    of each of two more plans, whose passes none of these has: the formula orders ways
+    through one plan well, and different plans less so.  With one more a slab of motion
+    shots never tried the plan that was fastest, the third by the formula.  On an A40
+    these hold one within a twentieth of the best in 314 of 315 products (issue 412,
+    replayed from recorded times).  Where there is one plan and all agree there is
+    nothing to time."""
+    order = sorted(costs, key=costs.get)
+    manner = {n: n.rpartition(" / ")[2].split()[0] for n in order}
+    other = [n for n in order if manner[n] != manner[order[0]]]
+    lead = {next(iter(costs)), order[0], *other[:1]}
+    if len(lead) == 2:
+        lead.update([n for n in order if n not in lead][:1])
+    plans, more = {plan_of(n) for n in lead}, {}
+    for n in order:
+        if plan_of(n) not in plans:
+            more.setdefault(plan_of(n), n)
+    lead.update(list(more.values())[:2])
+    return [n for n in costs if n in lead]
+
+
+#: What the operator that is planned now is applied to.
+_LENT: contextvars.ContextVar[torch.Tensor | None] = contextvars.ContextVar(
+    "_LENT", default=None
+)
+
+
+#: The bytes that a trial may take beside what the caller gave, where that is limited.
+_WITHIN: contextvars.ContextVar[int | None] = contextvars.ContextVar(
+    "_WITHIN", default=None
+)
+
+
+@contextlib.contextmanager
+def within(bytes_: int | None):
+    """No trial in here takes more arrays than this (``example``); the formula decides
+    where one would.  One limit inside another: the smaller holds."""
+    limits = [n for n in (bytes_, _WITHIN.get()) if n is not None]
+    token = _WITHIN.set(min(limits, default=None))
+    try:
+        yield
+    finally:
+        _WITHIN.reset(token)
+
+
+def example(
+    shape, dtype: torch.dtype, device: torch.device, beside: int = 0
+) -> torch.Tensor | None:
+    """An input to try ways on: the caller's own where it fits, so that a trial holds no
+    more than the call itself.  The images of all coils a second time would be most of
+    what it takes.  ``beside``: the bytes known to be held with it, the output's and
+    those a way works in.  None: with those a card has no room for one, or it is more
+    than ``within`` allows.  What a kernel works in by itself is not known, and is not
+    counted."""
+    x = _LENT.get()
+    lent = x is not None and x.shape == torch.Size(shape)
+    lent = lent and x.dtype == dtype and x.device == device
+    made = not lent or not x.is_contiguous()  # a view with gaps is copied
+    new = beside + made * math.prod(shape) * dtype.itemsize
+    if (most := _WITHIN.get()) is not None and new > most:
+        return None
+    if made and device.type == "cuda" and new > _stream.available(device):
+        return None
+    if lent:
+        return x.detach().contiguous()
+    return torch.ones(tuple(shape), dtype=dtype, device=device)
+
+
+def _give_back(device: torch.device) -> int:
     """What a trial leaves behind, kept by the kernels tried for a next call that
-    those not chosen never get."""
+    those not chosen never get.  The bytes that the kernels kept."""
     from . import _runtime
 
-    _runtime.release_scratch(device)
+    freed = _runtime.release_scratch(device)
     if device.type == "cuda":
         torch.cuda.empty_cache()
+    return freed
+
+
+def _case(what: str, case: tuple, among, device: torch.device) -> tuple[str, str]:
+    """The machine, and the name that the choice ``what`` in ``case`` has there."""
+    machine_name = name(device)
+    version = _runtime.identity(torch.device(device).type)
+    return machine_name, _wisdom.key(machine_name, version, what, case, among)
+
+
+def remembered(what: str, case: tuple, among, device: torch.device) -> str | None:
+    """What ``pick`` found before, for ways that ``case`` alone tells: ``among`` stands
+    for their names, which take time to list."""
+    known = _wisdom.get("winners", _case(what, (*case, "lean"), among, device)[1])
+    return None if known is None else known.get("pick")
+
+
+#: The seconds that the trials within a trial have taken so far.
+_INNER: contextvars.ContextVar[list | None] = contextvars.ContextVar(
+    "_INNER", default=None
+)
+
+
+def _in_turns(ways: dict, close: list, device: torch.device, spent) -> tuple:
+    """Milliseconds of each way in ``close`` that ran, and those that ran in turns, for
+    as long as ``spent()`` leaves patience."""
+    took = {}
+    if len(close) > MANY:  # one short look at each, and only those near the best again
+        for n in close:
+            took[n] = 1e3 * _best(ways[n], device, least=0.0, times=1)
+            _give_back(device)
+            if len(took) > 1 and spent() > PATIENCE / 2:
+                break
+        close = near({n: 1e-3 * took[n] for n in sorted(took, key=took.get)[:MANY]})
+    # In turns, so that a machine that is busy for a while is so for all of them; what
+    # takes less than a millisecond several times a turn, or its noise decides.
+    timed: list = []
+    for turn in range(3 if len(close) > 1 else 1):
+        for n in close[: len(timed)] if turn else close:
+            again = 1e3 * _best(ways[n], device, least=5e-3, times=1, alone=True)
+            took[n] = min(again, took[n]) if turn else again
+            _give_back(device)
+            if not turn:
+                timed.append(n)
+            if len(timed) > 1 and spent() > PATIENCE:
+                break
+        else:
+            continue
+        break
+    return took, timed
 
 
 def pick(
@@ -324,6 +478,8 @@ def pick(
     device: torch.device,
     stay: float = 0.0,
     held: dict | None = None,
+    among=None,
+    told: dict | None = None,
 ) -> str:
     """One of the names in ``costs`` (predicted seconds).
 
@@ -331,8 +487,9 @@ def pick(
     name, a function that applies the operator that way; it is only called
     where the times are close.  ``stay``: the one predicted fastest is kept
     unless another takes less than its time by this part.  ``held``: the bytes
-    each works in, where a leaner one is worth some time (``machines::taken``)."""
-    from ._compile import PIPELINE_VERSION
+    each works in, where a leaner one is worth some time (``machines::taken``).
+    ``among``: as for ``remembered``.  ``told`` gets what decided, and the times."""
+    told = {} if told is None else told
 
     def fastest(times: dict) -> str:
         if held is None:
@@ -343,25 +500,37 @@ def pick(
     first = fastest(costs)
     if held is not None:
         case = *case, "lean"
+    told["decision"] = "only" if len(costs) == 1 else "formula"
     if len(costs) == 1:
         return first
-    machine_name = name(device)
-    version = f"{PIPELINE_VERSION}.{KERNELS}"
-    key = _wisdom.key(machine_name, version, what, case, sorted(costs))
+    machine_name, key = _case(
+        what, case, sorted(costs) if among is None else among, device
+    )
     known = _wisdom.get("winners", key)
     if known is not None and known.get("pick") in costs:
+        told["decision"] = "wisdom"
         return known["pick"]
     close = near(costs)
-    if len(close) == 1 or not _wisdom.on() or runs is None or _several():
+    if len(close) == 1 or not tries() or runs is None:
         return first
     ways = runs()
     if ways is None:
         return first
-    took = {}
-    for n in close:
-        took[n] = 1e3 * _best(ways[n], device, least=1e-3)
-        _give_back(device)
-    best = fastest(took)
+    before, begun = _INNER.set(inner := [0.0]), time.perf_counter()
+
+    def spent() -> float:  # what a way tries for itself, once, is not its own time
+        return time.perf_counter() - begun - inner[0]
+
+    try:
+        took, timed = _in_turns(ways, close, device, spent)
+    finally:
+        _INNER.reset(before)
+        if (outer := _INNER.get()) is not None:
+            outer[0] += time.perf_counter() - begun
+    best = fastest({n: took[n] for n in timed})
+    told.update(decision="trial", trial_ms=took)
+    if held is not None and best != min(timed, key=took.get):
+        told["decision"] = "memory"
     if held is not None:
         first = best
     elif first not in took or took[best] < (1.0 - stay) * took[first]:
@@ -420,6 +589,14 @@ def inside(op) -> int | None:
     return op._kept["inside"]
 
 
+def mixed(op) -> int:
+    """How many coefficients a matrix of the operator mixes, 1 without one."""
+    factors = (_counts._inner(f)[0] for f in op._factors())
+    return max(
+        (f.ishape[f.axis] for f in factors if type(f).__name__ == "Mix"), default=1
+    )
+
+
 def _inside(op) -> int | None:
     factors = [_counts._inner(f)[0] for f in op._factors()]
     at = [i for i, f in enumerate(factors) if type(f).__name__ == "FFT"]
@@ -444,19 +621,27 @@ def _inside(op) -> int | None:
             kept = f.weights.shape[1]
             whole = whole and _apart(weights, kept)
             level = level and _apart(weights[..., 0], kept)
-    if whole and not (level and ALWAYS_PLANES):
+    # Mode 0 is a full transform, not a plane transform with a different
+    # layout. Shared packed entries along a readout only work in plane mode.
+    if whole and not (level and ALWAYS_PLANES and PLANES):
         return 0
-    return PLANES if level else None
+    return PLANES if level and PLANES else None
 
 
-def calls(op) -> list[tuple[int, object]]:
-    """The coils the plain kernel takes at a time on a processor, where it runs
-    in slabs of them (``_stream.choose``): how many slabs, and one of them.  A
-    line kernel is given every coil and walks them itself."""
+def calls(op, room: int | None = None) -> list[tuple[int, object]]:
+    """The coils the plain kernel takes at a time on a processor, or on a card with
+    ``room`` bytes, where it runs in slabs of them (``_stream.choose``): how many slabs,
+    and one of them; none where not even one coil fits.  A line kernel, and one inside
+    the library's transform, is given every coil and walks them itself."""
     split = _stream.find_split(op)
     if split is None or split.sliced or split.pre or split.post or not split.summed:
-        return [(1, op)]
-    some = _host.coils_at_once(8 * split.per_entry, split.count)
+        return [(1, op)] if room is None else []
+    if room is None:
+        some = _host.coils_at_once(8 * split.per_entry, split.count)
+    else:  # two arrays, and as much for the library: `Cut::plan` in slabs.h
+        some = min(room // (3 * 8 * split.per_entry), split.count)
+    if some < 1:
+        return []
 
     def part(coils: int):
         taken: dict[int, torch.Tensor] = {}
@@ -537,7 +722,11 @@ def kernel_of(op, text: str, runs, device: torch.device, ways=("plain", "lines")
         held = 8 * max(math.prod(f.oshape) for f in parts[0][1]._factors())
         room = _stream.available(device)
         if held > room:
-            ways = [w for w in ways if w != "plain"]
+            # On a card it is one a few coils at a time, as the planner runs it.
+            fits = calls(op, room) if device.type == "cuda" else []
+            parts = fits or parts
+            ways = [w for w in ways if w != "plain" or fits]
+            runs = None
         elif held > room // 4:
             runs = None
         if device.type == "cpu" and "lines" in ways and _volumes(op):
@@ -657,11 +846,9 @@ def hear(lib, device: torch.device, said: int, launch: int, what, us) -> None:
     dozens of them, and nothing is run besides.
     What it finds is remembered here as the other choices are, and given to it when
     it meets the launch in another process."""
-    from ._compile import PIPELINE_VERSION
-
     kind, length, count, lines, *found = what
     machine_name = name(device)
-    version = f"{PIPELINE_VERSION}.{KERNELS}"
+    version = _runtime.identity(torch.device(device).type)
     key = _wisdom.key(machine_name, version, "blocks", launch)
     if said == 2:
         pick, rule = ("{}x{}".format(*w) for w in (found[:2], found[2:]))

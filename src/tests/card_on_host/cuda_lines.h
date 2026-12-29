@@ -2,13 +2,18 @@
 // cuda_runtime.h, to run as a card runs them, on the CPU. Included in front of
 // everything, so that the system's own headers do not see __CUDACC__.
 #pragma once
+#define _USE_MATH_DEFINES // MinGW has M_PI only then
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <map>
+#include <mutex>
 #include <string>
 #include <type_traits>
+#include <utility>
 
 #define MRLANG_LINES_ON_HOST
 #include "cuda_runtime.h"
@@ -33,6 +38,7 @@ inline unsigned __float_as_uint(float f) {
 }
 inline int __float2int_rn(float v) { return int(std::lrintf(v)); }
 inline float __bfloat162float(__nv_bfloat16 w) { return __uint_as_float(unsigned(w.bits) << 16); }
+inline unsigned long long __umul64hi(unsigned long long a, unsigned long long b) { return (unsigned long long)(((unsigned __int128)a * b) >> 64); }
 inline int __clz(int v) { return v ? __builtin_clz(unsigned(v)) : 32; }
 
 // The card: how many processors it has, and what was launched on it last.
@@ -69,20 +75,24 @@ inline cudaError_t cudaEventElapsedTime(float *ms, cudaEvent_t a, cudaEvent_t b)
   return *ms = float(1e-3 * (*b - *a)), cudaSuccess;
 }
 enum { cudaDevAttrMultiProcessorCount, cudaDevAttrMaxSharedMemoryPerBlockOptin, cudaDevAttrComputeCapabilityMajor,
-       cudaDevAttrComputeCapabilityMinor, cudaEventDisableTiming, cudaMemcpyHostToDevice };
+       cudaDevAttrComputeCapabilityMinor, cudaDevAttrReservedSharedMemoryPerBlock,
+       cudaEventDisableTiming, cudaMemcpyHostToDevice };
 inline cudaError_t cudaGetDevice(int *device) { return *device = 0, cudaSuccess; }
 inline cudaError_t cudaDeviceGetAttribute(int *value, int what, int) {  // 8.6, as an A40
   *value = what == cudaDevAttrMultiProcessorCount ? card_processors
            : what == cudaDevAttrMaxSharedMemoryPerBlockOptin ? 101376
+           : what == cudaDevAttrReservedSharedMemoryPerBlock ? 1024
            : what == cudaDevAttrComputeCapabilityMajor ? 8 : 6;
   return cudaSuccess;
 }
 #ifdef MRLANG_COUNTED // count.cpp
 extern "C" int count_array(const void *at, size_t bytes);
 extern "C" void count_set(const void *at, size_t bytes);
+extern "C" void count_ended();
 #else
 inline int count_array(const void *, size_t) { return -1; }
 inline void count_set(const void *, size_t) {}
+inline void count_ended() {}
 #endif
 inline cudaError_t cudaMalloc(void **at, size_t n) {
   *at = std::malloc(n);
@@ -96,6 +106,11 @@ inline cudaError_t cudaMemset(void *to, int value, size_t n) {
   return std::memset(to, value, n), count_set(to, n), cudaSuccess;
 }
 #define cudaMemsetAsync(to, value, n, stream) cudaMemset(to, value, n)
+inline cudaError_t cudaMemset2DAsync(void *to, size_t next, int value, size_t row, size_t rows, cudaStream_t) {
+  for (size_t r = 0; r < rows; r++)
+    std::memset((char *)to + r * next, value, row);
+  return cudaSuccess;
+}
 inline cudaError_t cudaStreamWaitEvent(cudaStream_t, cudaEvent_t, unsigned) { return cudaSuccess; }
 inline cudaError_t cudaEventCreateWithFlags(cudaEvent_t *, unsigned) { return cudaErrorInvalidValue; }
 inline cudaError_t cudaEventRecord(cudaEvent_t e, cudaStream_t) { return *e = card_time, cudaSuccess; }
@@ -105,6 +120,29 @@ struct cudaFuncAttributes {
 template <class F> cudaError_t cudaFuncGetAttributes(cudaFuncAttributes *can, F) {
   return can->maxThreadsPerBlock = 384, can->numRegs = 96, cudaSuccess;
 }
+
+#ifdef MRLANG_GUARDED
+// What the blocks of a launch share is nan when it begins, and no byte behind what the
+// launch asked for may have changed when it ends.
+#define CARD_ROOM (1 << 18)
+inline std::mutex card_guard;
+inline unsigned char *card_room = nullptr;
+inline void card_begins(unsigned char *room) {
+  std::lock_guard<std::mutex> hold(card_guard);
+  if (card_room != room)
+    std::memset(card_room = room, 0xff, CARD_ROOM);
+}
+inline void card_ends(size_t shared) {
+  const auto *room = std::exchange(card_room, nullptr);
+  const auto fine = [](unsigned char c) { return c == 0xff; };
+  if (room && (shared > 101376 || !std::all_of(room + shared, room + CARD_ROOM, fine))) {
+    std::fprintf(stderr, "a block wrote past its %zu bytes, or asked for too many\n", shared);
+    std::abort();
+  }
+}
+#else
+inline void card_ends(size_t) {}
+#endif
 
 // A grid of blocks in three dimensions, with shared memory of a size.
 template <class F> void launch_grid(dim3 blocks, int width, size_t shared, cudaStream_t s, F kernel) {
@@ -120,6 +158,8 @@ template <class F> void launch_grid(dim3 blocks, int width, size_t shared, cudaS
       gridDim = blocks;
       kernel();
     });
+  count_ended();
+  card_ends(shared);
 }
 
 // A cooperative launch: all blocks at once, each with shared memory of its own.  Few
@@ -159,5 +199,6 @@ cudaError_t launched_together(Kernel kernel, unsigned blocks, size_t room, cudaS
     });
   for (auto &t : at_once)
     t.join();
+  count_ended();
   return cudaSuccess;
 }

@@ -15,14 +15,16 @@ import ctypes
 import itertools
 import math
 from collections.abc import Iterator, Mapping, Sequence
+from typing import NamedTuple
 
 import torch
 
 from . import _apply, _stream
 from ._algebra import _Block, _Scale
 from ._algebra import total as added
-from ._autograd import live, outside_transforms
-from ._coils import CoilKernels, kernels_to_maps
+from ._autograd import live, outside_transforms, tracked
+from ._coils import CoilKernels, Served, kernels_to_maps
+from ._formula import Derivative
 from ._linop import (
     FFT,
     Coils,
@@ -33,7 +35,10 @@ from ._linop import (
     Pad,
     Ramp,
     RealPart,
+    _Compose,
     _product,
+    adjoint_pair,
+    same,
 )
 from ._runtime import series_library
 from ._shape import Permute, Reshape
@@ -191,6 +196,8 @@ class Circulant:
         J S`` is near a circulant matrix again: the mean of ``A``'s over the
         directions the columns point in.  Hence ``S C^-1 S^H``."""
         factors = J._factors()
+        if isinstance(factors[-1], Derivative):
+            factors = [*factors[:-1], *factors[-1].matrices()._factors()]
         # The encoding may stand in front of the model's derivative.
         pairs = list(zip(factors, factors[1:], strict=False))
         at = [k for k, p in enumerate(pairs) if [*map(type, p)] == [Mix, RealPart]]
@@ -609,6 +616,106 @@ def chosen(
     elif made is not None:
         made.once = True
     return made
+
+
+class CGPlan(NamedTuple):
+    """For one call with the given encoding, right side, shift and iteration cap.
+
+    Eligible means automatic selection passed all guards and built a
+    circulant. Explicit choices pass through without a claim about their use.
+    """
+
+    normal: LinearOperator
+    precond: Circulant | LinearOperator | None
+    eligible: bool
+    reason: str
+
+
+def _direct_encoding(encoding, normal):
+    """A direct forward NUFFT, optionally after coils, with its actual adjoint."""
+    from ._nufft import NUFFT
+
+    if type(encoding) not in (NUFFT, _Compose):
+        return False
+    factors = encoding._factors()
+    if tuple(map(type, factors)) not in ((NUFFT,), (NUFFT, Coils)):
+        return False
+    transform = factors[0]
+    if transform.adjoint or transform.toeplitz or transform.basis is not None:
+        return False
+    if encoding.ishape != transform.spatial:
+        return False
+    # In particular, never infer positivity from a square shape or a
+    # Hermitian flag. A stored approximation need not have the same sign.
+    parts = normal._factors()
+    n = len(factors)
+    if len(parts) != 2 * n or not all(
+        same(f, parts[n + i]) and adjoint_pair(parts[n - i - 1], f)
+        for i, f in enumerate(factors)
+    ):
+        return False
+    tensors = [transform.traj, *(f.weights for f in factors if f.weights is not None)]
+    return all(
+        t.device.type == "cpu"
+        and t.dtype in (torch.float32, torch.complex64)
+        and bool(torch.isfinite(t).all())
+        for t in tensors
+    )
+
+
+def cg_plan(encoding, b, *, lam, iters, precond=None, top=None) -> CGPlan:
+    """Choose only the preconditioner of a shifted CPU CG solve, on request.
+
+    The encoding supplies the normal. The scale estimate top must already
+    be available for this same normal. The argument for a unique solution
+    is for exact adjoint pairs with positive shift. It does not certify
+    rounding, convergence or finite-step agreement.
+    """
+    if not isinstance(encoding, LinearOperator):
+        raise TypeError("expected a linear encoding")
+    normal = encoding.N
+    if not isinstance(precond, str):
+        return CGPlan(normal, precond, False, "caller choice")
+    if precond != "auto":
+        raise ValueError("the only automatic CG preconditioner request is 'auto'")
+
+    def decline(reason):
+        return CGPlan(normal, None, False, reason)
+
+    bounds = torch.finfo(torch.float32)
+    if type(lam) not in (float, int) or not bounds.tiny <= lam <= bounds.max:
+        return decline("need a positive normal-range FP32 shift")
+    if type(top) not in (float, int) or not bounds.tiny <= top <= bounds.max:
+        return decline("need an existing positive normal-range FP32 scale")
+    if not isinstance(iters, int) or iters < _LEAST or lam >= top * (_LEAST**-2):
+        return decline("short solve or small estimated spread")
+    if (
+        b.device.type != "cpu"
+        or b.layout != torch.strided
+        or b.dtype != torch.complex64
+        or tuple(b.shape) != encoding.ishape
+    ):
+        return decline("need one complex64 CPU image")
+    if tracked(b) or live(encoding) or live(normal):
+        return decline("need fixed inputs")
+    if not _direct_encoding(encoding, normal):
+        return decline("need a direct CPU NUFFT and its paired adjoint")
+    if not held(normal, b):
+        return decline("too small or unsupported structure")
+    if not 0 < float(b.norm()) < math.inf:
+        return decline("need a finite, nonzero right side norm")
+    made = chosen(normal, b, b.device, iters)
+    if made is None:
+        return decline("circulant unavailable under setup or memory guards")
+    # Scalar frequencies only. _Bound.set adds the shift, clamps below by
+    # this floor, then inverts. Keep both extremes in the FP32 normal range.
+    if not (
+        math.isfinite(float(made.spectrum.amin()))
+        and made.floor * made.largest >= bounds.tiny
+        and made.largest + lam <= 1 / bounds.tiny
+    ):
+        return decline("unsafe scalar spectrum or inverse range")
+    return CGPlan(normal, made, True, "shifted direct normal with circulant")
 
 
 def bind(precond, G, like: torch.Tensor):
@@ -1044,6 +1151,8 @@ def _device(N, maps) -> torch.device:
 
 def _lead(maps, ndim: int) -> int:
     """How many images in front of the spatial axes have maps of their own."""
+    if type(maps) is Served:  # several neighbours share one: `_each_map` repeats it
+        return math.prod(maps.ishape[:-ndim]) if maps.weights.shape[1] > 1 else 1
     if type(maps) is not Coils:
         return 1
     return math.prod(maps.weights.shape[1 : -ndim - bool(maps.pairs)])

@@ -11,6 +11,8 @@ from collections.abc import Hashable, Sequence
 import torch
 
 from ._autograd import (
+    _has_tangent,
+    by_field,
     constant,
     live,
     outside_transforms,
@@ -36,6 +38,14 @@ _COMPUTE: contextvars.ContextVar[torch.dtype] = contextvars.ContextVar(
 )
 
 
+def _weight_derivative(weights):
+    # no_grad disables reverse recording only. Preserve an explicit dual
+    # even if this operator is being constructed inside that context.
+    return recorded(weights) or (
+        torch.autograd.forward_ad._current_level >= 0 and _has_tangent(weights)
+    )
+
+
 def _tensor_type(rank: int, dtype: torch.dtype | None = None) -> str:
     """A tensor type of ``rank`` dimensions with sizes read at run time:
     kernels are compiled per operator *form*, not per shape."""
@@ -58,16 +68,33 @@ class Later:
 class Scattered(Later):
     """A weight whose entries lie in memory in another order than the kernel
     reads them in: ``view``, a tensor with strides of its own.  A solver's loop
-    gathers a few places of it at a time; any other call makes a copy, once."""
+    gathers a few places of it at a time; any other call makes a copy, once.
+    ``times``: of the shape of one coil of coil maps, multiplies each of them."""
 
-    def __init__(self, view: torch.Tensor) -> None:
-        self.view = view
+    def __init__(self, view: torch.Tensor, times: torch.Tensor | None = None) -> None:
+        self.view, self.times = view, times
         self._copy = None
 
     def make(self) -> torch.Tensor:
-        if self._copy is None:
+        if self._copy is None and self.times is not None:
+            self._copy = weighed(self.view, self.times, not self.view.is_complex())
+        elif self._copy is None:
             self._copy = self.view.contiguous()
         return self._copy
+
+
+def weighed(maps: torch.Tensor, phase: torch.Tensor, pairs: bool, out=None):
+    """Coil maps, as they are stored, times one volume, in a copy or in ``out``.
+    Maps in half precision are rounded once more, by as much as when they were
+    stored."""
+    if out is None:
+        out = torch.empty_like(maps, memory_format=torch.contiguous_format)
+    for one, into in zip(maps, out, strict=True):  # a coil at a time
+        if pairs:
+            one = torch.view_as_complex(one.float().contiguous())
+        one = one * phase.reshape(one.shape)
+        into.copy_(torch.view_as_real(one) if pairs else one)
+    return out
 
 
 def resolved(w):
@@ -78,11 +105,18 @@ def resolved(w):
 class Emitter:
     """Collects the MLIR lines of one operator and the weights it refers to."""
 
-    def __init__(self, even: bool = True, device: torch.device | str = "cpu") -> None:
+    def __init__(
+        self,
+        even: bool = True,
+        device: torch.device | str = "cpu",
+        defer_phases: bool = False,
+    ) -> None:
         #: Centered FFTs may assume even sizes (the sign trick); otherwise
         #: they are emitted with phase weights, which any size allows.
         self.even = even
         self.device = torch.device(device)
+        self.defer_phases = defer_phases
+        self.phases: dict = {}
         self.lines: list[str] = []
         self.weights: list[torch.Tensor] = []
         self.wtypes: list[str] = []
@@ -95,9 +129,17 @@ class Emitter:
         return f"%s{len(self.sizes) - 1}"
 
     def weight(self, w: torch.Tensor, type_: str) -> str:
-        """The argument for a weight; one tensor used twice is passed once."""
+        """The argument for a weight; one tensor used twice is passed once, and
+        so are two ``Spread`` of one tensor: a slab makes one for the mask and
+        one for its adjoint."""
+
+        def one(known) -> bool:
+            if isinstance(known, Spread) and isinstance(w, Spread):
+                return known.compact is w.compact and known.shape == w.shape
+            return known is w
+
         for i, (known, t) in enumerate(zip(self.weights, self.wtypes, strict=False)):
-            if known is w and t == type_:
+            if t == type_ and one(known):
                 return f"%w{i}"
         self.weights.append(w)
         self.wtypes.append(type_)
@@ -119,6 +161,7 @@ _DERIVED = (
     "_pair",
     "_make_normal",
     "_apart",
+    "_images_apart",
     "_with_kernels",
     "_wide",
     "_alone",
@@ -151,6 +194,14 @@ def adjoint_pair(a: LinearOperator, b: LinearOperator) -> bool:
         return same(b.op, a)
     pair = a.__dict__.get("_pair")
     return pair is not None and pair is b.__dict__.get("_pair") and not same(a, b)
+
+
+def _undone(a: LinearOperator, b: LinearOperator) -> bool:
+    """Whether ``a`` is the adjoint of ``b``, as far as their form says."""
+    if adjoint_pair(a, b):
+        return True
+    this, that = a._unitary(), b._unitary()
+    return this is not None and that is not None and this[0] == that[1]
 
 
 class LinearOperator:
@@ -192,8 +243,8 @@ class LinearOperator:
     def _keep_live(self, weights: torch.Tensor) -> None:
         """Keep ``weights`` as they were recorded, where a derivative with
         respect to them is asked for, and only their values for the kernels."""
-        if recorded(weights):
-            self._live = weights
+        if _weight_derivative(weights):
+            self._live = weights if torch.is_grad_enabled() else weights.clone()
             self.weights = constant(self.weights)
 
     def _factors(self) -> list[LinearOperator]:
@@ -231,10 +282,14 @@ class LinearOperator:
         kept = self._kept
         if "H" in kept:
             return kept["H"]
+        if self._made_of_others and self._own_adjoint():
+            self.__dict__["_hermitian"] = True
+            return self
         up = kept["up"]() if "up" in kept else None
         if up is not None:
             return up
-        new = kept["H"] = self._reversed()
+        new = remember_adjoint(None, self) if by_field(self) else self._reversed()
+        kept["H"] = new
         new._kept["up"] = weakref.ref(self)
         new.__dict__["_pair"] = self.__dict__.setdefault("_pair", object())
         return new
@@ -253,13 +308,22 @@ class LinearOperator:
                     made = self._normal()
                 # One that has its derivatives itself (coils that move) keeps them.
                 own = "_live" in made.__dict__ and hasattr(made, "_apply_live")
-                if not live(made) or (make is not None and not own):
+                own = own and not by_field(self)
+                if not live(made) or not own and (make is not None or by_field(self)):
                     made = remember(made, "product", [bare(self.H), bare(self)])
                 kept["N"] = made
             # Its own adjoint, so that a gradient through it and (A^H A)^H (A^H A)
             # run the kernels it has.
             kept["N"].__dict__["_hermitian"] = True
         return kept["N"]
+
+    #: Whether this is a product or a sum, whose adjoint would be another one of the
+    #: same factors.
+    _made_of_others = False
+
+    def _own_adjoint(self) -> bool:
+        """Whether ``A^H`` is ``A``, as far as its form says."""
+        return "_hermitian" in self.__dict__
 
     def _reversed(self) -> LinearOperator:
         """The adjoint, made anew.  It may hold ``bare(self)``, not ``self``."""
@@ -460,7 +524,8 @@ class Spread(Later):
     the normal operator of a subspace encoding needs it once, to make its
     matrix.  Copies of an operator share it, and so the array.
 
-    A small one is written out once and kept.  A large one (``LEAST`` bytes) is
+    A small one is written out once and kept, beside what was given: that they are
+    alike along an axis is known as long as they are.  A large one (``LEAST`` bytes) is
     written out for as long as somebody runs kernels on it: a call, a slab of
     one, a solve.  That is a pass over memory, beside the transforms of all the
     coils, and with the mask of a volume it frees half an image between calls."""
@@ -473,6 +538,7 @@ class Spread(Later):
         self.compact, self.shape = compact, tuple(shape)
         self.brief = brief  # not kept, small as they may be: there are many
         self._made = None  # a weak reference to what is written out now
+        self._full = None  # what is written out for good
 
     def view(self) -> torch.Tensor:
         """All of them, in the memory of what was given."""
@@ -487,7 +553,11 @@ class Spread(Later):
     def fleeting(self) -> bool:
         """Whether they are written out for a while only."""
         whole = tuple(self.compact.shape) == self.shape
-        return not whole and (self.brief or self.bytes >= self.LEAST)
+        return (
+            not whole
+            and self._full is None
+            and (self.brief or self.bytes >= self.LEAST)
+        )
 
     def make(self) -> torch.Tensor:
         """All of them written out: whoever passes the array to a kernel holds
@@ -508,18 +578,32 @@ class Spread(Later):
 
     def whole(self) -> torch.Tensor:
         """All of them written out, from now on."""
-        self.compact = self.compact.expand(self.shape).contiguous()
-        return self.compact
+        if self._full is None:
+            self._full = self.view().contiguous()
+        return self._full
+
+    def of(self, compact: torch.Tensor) -> Spread:
+        """These, given by ``compact``: a copy of what they were given by."""
+        same = compact is self.compact
+        return self if same else Spread(compact, self.shape, self.brief)
 
     def _moved(self, move) -> Spread:
-        return Spread(move(self.compact), self.shape, self.brief)
+        return self.of(move(self.compact))
+
+
+def refilled(f) -> bool:
+    """Whether the weights of ``f`` are written into between runs: what they hold while
+    a run is planned, maybe nothing yet, says nothing of what they will hold in it."""
+    given = f.__dict__
+    return given.get("_rewritten", False) or given.get("_refilled", False)
 
 
 def as_given(op) -> torch.Tensor:
     """The weights of ``op`` in full shape, but not written out where they were
     given alike along an axis: for all that is no kernel."""
-    if "weights" not in op.__dict__ and "_spread" in op.__dict__:
-        return op._spread.view()
+    spread, w = op.__dict__.get("_spread"), op.__dict__.get("weights")
+    if spread is not None and (w is None or w is spread._full):
+        return spread.view()
     return op.weights
 
 
@@ -543,7 +627,7 @@ class _Weighted(LinearOperator):
     """An operator with ``weights``, which may be a ``Spread`` at first."""
 
     def _keep_weights(self, weights: torch.Tensor, shape: Sequence[int]) -> None:
-        if tuple(weights.shape) == tuple(shape) or recorded(weights):
+        if tuple(weights.shape) == tuple(shape) or _weight_derivative(weights):
             self.weights = weights.expand(shape).contiguous()
         else:
             self._spread = Spread(weights.contiguous(), shape)
@@ -662,12 +746,21 @@ class Multiply(_Weighted):
         new.__dict__.update(kept, _rounded=True)
         return new
 
+    def _own_adjoint(self) -> bool:
+        if self.ishape != self.oshape or self.pairs:
+            return False
+        kept = self.__dict__
+        w = kept["weights"] if "weights" in kept else self._spread.compact
+        return not w.is_complex()
+
     def _live_weights(self) -> torch.Tensor:
         """The weights as they were recorded."""
         return self._live
 
     def _apply_live(self, x: torch.Tensor, adjoint: bool) -> torch.Tensor:
-        w = self._live_weights()
+        return self._weighted(x, adjoint, self._live_weights())
+
+    def _weighted(self, x, adjoint, w):
         if not adjoint:
             return w * x
         lead = tuple(range(len(self.oshape) - len(self.ishape)))
@@ -755,6 +848,8 @@ class Coils(Multiply):
         sensitivities: torch.Tensor,
         image_shape: Sequence[int],
         storage: torch.dtype | None = None,
+        *,
+        _spatial_ndim: int | None = None,
     ) -> None:
         image_shape = tuple(image_shape)
         missing = len(image_shape) + 1 - sensitivities.dim()
@@ -767,9 +862,17 @@ class Coils(Multiply):
             coils, *spatial = sensitivities.shape
             sensitivities = sensitivities.reshape(coils, *(1,) * missing, *spatial)
         # Maps shared by a series of 2-D or 3-D images are stored once; the
-        # kernel broadcasts them.
+        # kernel broadcasts them. Where the encoding tells us the geometry,
+        # only an axis preceding its spatial grid is a shared series axis.
+        # A spatial extent of one still takes the ordinary dynamic ABI. A
+        # series of one frame keeps its shared ABI, just like longer series.
         shape = sensitivities.shape
-        if len(shape) in (4, 5) and shape[1] == 1 and 1 not in shape[2:]:
+        if (
+            len(shape) in (4, 5)
+            and shape[1] == 1
+            and (_spatial_ndim is None or len(image_shape) > _spatial_ndim)
+            and 1 not in shape[2:]
+        ):
             self._shared = (1,)
         super().__init__(sensitivities, ishape=image_shape, storage=storage)
 
@@ -821,7 +924,9 @@ class FFT(LinearOperator):
     def _even(self) -> bool:
         return not self.centered or all(self.ishape[a] % 2 == 0 for a in self.axes)
 
-    def _phases(self, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    def _phases(
+        self, device: torch.device, dtype: torch.dtype | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """Weights that center a plain FFT for any sizes:
         ``centered = post * plain(pre * x)``, from
         ``exp(-2 pi i (j-s)(k-s)/n) = exp(-2 pi i s^2/n) exp(2 pi i ks/n)
@@ -829,7 +934,7 @@ class FFT(LinearOperator):
         with ``s = n // 2``.  They span the dimensions from the first
         transformed one on and broadcast over the leading ones."""
         cache = self.__dict__.setdefault("_phase_cache", {})
-        dtype = _COMPUTE.get()
+        dtype = _COMPUTE.get() if dtype is None else dtype
         device = (device, dtype)
         if device not in cache:
             first = self.axes[0]
@@ -864,8 +969,23 @@ class FFT(LinearOperator):
             )
         # Any sizes: a plain transform between two multiplications by phases,
         # which fuse with the neighbouring passes like any other weights.
-        pre, post = self._phases(e.device)
-        wtype = _tensor_type(pre.dim(), pre.dtype)
+        dtype = _COMPUTE.get()
+        wtype = _tensor_type(len(self.ishape) - self.axes[0], dtype)
+        if e.defer_phases:
+            # One pair for an FFT and its adjoint, just as when emitted with
+            # actual tensors. A catalog lookup or a callback never needs them.
+            cache = self.__dict__.setdefault("_phase_cache", {})
+            key = id(cache)
+            if key not in e.phases:
+                fft, device = bare(self), e.device
+
+                def phase(i):
+                    return Later(lambda: fft._phases(device, dtype)[i])
+
+                e.phases[key] = phase(0), phase(1)
+            pre, post = e.phases[key]
+        else:
+            pre, post = self._phases(e.device)
         p = e.emit(f"mri.multiply {e.weight(pre, wtype)} : {wtype} as {self.type}")
         f = e.emit(f"mri.fft {{{attrs}}} : {self.type}")
         q = e.emit(f"mri.multiply {e.weight(post, wtype)} : {wtype} as {self.type}")
@@ -885,6 +1005,8 @@ class Ramp(LinearOperator):
     counts places from ``size // 2`` along the two others of the last three
     axes, ``lo`` along the inner one.  The phases are worked out in the pass
     that uses them and are an array nowhere (``mri.ramp``)."""
+
+    by, gathers = None, False  # of a pair of images (``_rigid._DualRamp``)
 
     def __init__(self, shape, numbers: torch.Tensor, axis: int) -> None:
         self.ishape = self.oshape = tuple(int(n) for n in shape)
@@ -939,8 +1061,8 @@ class Pad(LinearOperator):
         # corner: the input stays at the start of every axis and the zeros
         # follow it (the zero-fill of a convolution on a longer grid).
         self.corner = bool(corner)
-        # wraps: the middle of the input goes to the start of every axis and what is
-        # before it to the end (``_gridded.Grid``).
+        # wraps: the middle of the input goes to the start of the last three axes and
+        # what is before it to their end (``_gridded.Grid``).
         self.wraps = bool(wraps)
         if len(self.ishape) != len(self.oshape) or any(
             o < i for i, o in zip(self.ishape, self.oshape, strict=False)
@@ -1061,6 +1183,8 @@ class Mix(_Weighted):
     ``weights`` is ``(n (n + 1) / 2, *trailing)``, entry ``(i, j)`` with
     ``i <= j`` at ``i + j (j + 1) / 2`` (BART's ``upper_triag_idx``), and the
     lower triangle is read as the conjugate.  :func:`pack_upper` makes one.
+    Trainable triangles require a real diagonal. Its gradient is real,
+    and each upper entry also receives the conjugated lower contribution.
 
     ``places``, with a packed matrix, keeps it only where it is not zero:
     an ``int32`` table over the trailing dimensions giving each place its
@@ -1106,6 +1230,8 @@ class Mix(_Weighted):
             )
             if int(last.max()) >= weights.shape[1]:
                 raise ValueError("a place lies past the entries that are kept")
+            if _weight_derivative(weights) and not weights.shape[1]:
+                raise ValueError("a trainable packed matrix needs a stored column")
             self.places = places.contiguous()
         self.runs = bool(runs)
         self.axis = axis % rank
@@ -1149,6 +1275,12 @@ class Mix(_Weighted):
                 storage
                 or (torch.complex64 if weights.dtype.is_complex else torch.float32)
             )
+        if self.packed and weights.is_complex() and _weight_derivative(weights):
+            i = torch.arange(n, device=weights.device)
+            diagonal = weights[i + i * (i + 1) // 2]
+            primal, tangent = torch.autograd.forward_ad.unpack_dual(diagonal)
+            if any(bool(t.imag.any()) for t in (primal, tangent) if t is not None):
+                raise ValueError("a trainable Hermitian matrix needs a real diagonal")
         self._keep_weights(_once(weights, 1 if self.packed else 2), weights.shape)
         self._keep_live(weights)
         self.oshape = (
@@ -1161,10 +1293,35 @@ class Mix(_Weighted):
     def H(self) -> LinearOperator:
         return self if self.packed else super().H
 
+    def _own_adjoint(self) -> bool:
+        return self.packed
+
     def _apply_live(self, x: torch.Tensor, adjoint: bool) -> torch.Tensor:
+        return self._weighted(x, adjoint, self._live)
+
+    def _weighted(self, x, adjoint, w):
+        if self.places is not None:
+            # Gather only on the derivative path. Repeated locations share
+            # gradients, and absent locations have no edge to column zero.
+            at = self.places.to(device=w.device, dtype=torch.long)
+            if self.runs:
+                start = at[..., 1:] & 0xFFFF
+                length = at[..., 1:] >> 16
+                n = self.ishape[-1]
+                offset = (torch.arange(n, device=w.device) - start) % n
+                at = torch.where(offset < length, at[..., :1] + offset, -1)
+            w = torch.where(at >= 0, w[:, at.clamp_min(0)], 0)
         if self.packed:
-            raise NotImplementedError("a packed matrix is not differentiated")
-        w = self._live.to(torch.complex64)
+            # One learned value per symmetric pair. Indexing sums the two
+            # partials in backward and counts each diagonal exactly once.
+            i = torch.arange(self.ishape[self.axis], device=w.device)
+            j = torch.maximum(i[:, None], i)
+            w = w[torch.minimum(i[:, None], i) + j * (j + 1) // 2]
+            if w.is_complex():
+                shape = (len(i), len(i)) + (1,) * (w.ndim - 2)
+                sign = (i - i[:, None]).sign().reshape(shape)
+                w = torch.complex(w.real, w.imag * sign)
+        w = w.to(torch.complex64)
         if adjoint:
             w = w.transpose(0, 1).conj()
         x = x.movedim(self.axis, 0)
@@ -1214,10 +1371,28 @@ class Matrices(_Weighted):
                 f"{self.ishape} and over the {over} before it"
             )
         self._keep_weights(weights.contiguous(), weights.shape)
+        self._keep_live(weights)
         self.oshape = (
             *self.ishape[:axis],
             weights.shape[over],
             *self.ishape[axis + 1 :],
+        )
+
+    def _apply_live(self, x, adjoint):
+        return self._weighted(x, adjoint, self._live)
+
+    def _weighted(self, x, adjoint, w):
+        if adjoint:
+            w = w.transpose(self.over, self.over + 1).conj()
+        # The matrix shares axes immediately before the contraction and
+        # at the very end. All remaining image axes broadcast independently.
+        axes = list(range(x.ndim))
+        out = x.ndim
+        a = self.axis
+        before = axes[a - self.over : a]
+        after = axes[x.ndim - (w.ndim - self.over - 2) :]
+        return torch.einsum(
+            w, [*before, out, a, *after], x, axes, [*axes[:a], out, *axes[a + 1 :]]
         )
 
     def _emit(self, e: Emitter) -> str:
@@ -1226,6 +1401,83 @@ class Matrices(_Weighted):
             f"mri.mix {e.weight(self.weights, wtype)} {{axis = {self.axis}, "
             f"over = {self.over}}} : {wtype} as {self.type}"
         )
+
+
+class Blend(LinearOperator):
+    """A matrix along ``axis`` for every place, made where it is applied: a sum of a few
+    ``matrices`` ``(count, out, in)`` that all places share, with weights of the place.
+
+    ``weights`` ``(count, *trailing)`` are given, or follow from ``field``, one real
+    number a place ``(*trailing)``: the matrices are then those at ``first``, ``first +
+    step``, ..., and a cubic between the four nearest is taken.  So the phase of a field
+    beside a basis takes one real image instead of a matrix of images.  Beyond the ends
+    the matrix stays that of the end.
+
+    It has no kernel of its own: the passes of ``_composed.py`` take it.
+    """
+
+    _native = _into = True
+    _label = "a matrix a place, made as it is applied"
+
+    def __init__(
+        self,
+        matrices: torch.Tensor,
+        ishape: Sequence[int],
+        axis: int = 0,
+        field: torch.Tensor | None = None,
+        weights: torch.Tensor | None = None,
+        first: float = 0.0,
+        step: float = 1.0,
+    ) -> None:
+        self.ishape = tuple(ishape)
+        self.axis = axis % len(self.ishape)
+        behind = self.ishape[self.axis + 1 :]
+        if (field is None) == (weights is None):
+            raise ValueError("a field or weights say which matrix a place has")
+        count = len(matrices)
+        if matrices.dim() != 3 or matrices.shape[2] != self.ishape[self.axis]:
+            raise ValueError(
+                f"matrices of {tuple(matrices.shape)} do not apply along axis "
+                f"{self.axis} of {self.ishape}"
+            )
+        given = weights if field is None else field
+        given = given.resolve_conj().resolve_neg()
+        if field is None and len(given) != count:
+            raise ValueError(f"{len(given)} weights for {count} matrices")
+        if field is not None and (count < 4 or given.is_complex()):
+            raise ValueError("a real field, and at least four matrices along it")
+        kind = torch.complex64 if given.is_complex() else torch.float32
+        given = given.to(kind)
+        lead = 1 if field is None else 0
+        trail = given.dim() - lead
+        if trail > len(behind) or given.shape[lead:] != behind[len(behind) - trail :]:
+            raise ValueError(
+                f"weights of {tuple(given.shape)} do not match the input {self.ishape}"
+            )
+        self.field = given if field is not None else None
+        self.weights = given if field is None else None
+        # A column after the other: the processor makes a matrix as it lies there.
+        matrices = matrices.to(torch.complex64).resolve_conj().resolve_neg()
+        self.matrices = matrices.mT.contiguous().to(given.device)
+        self.first, self.step, self.adjoint = float(first), float(step), False
+        self.oshape = (*self.ishape[: self.axis], matrices.shape[1], *behind)
+
+    def _reversed(self) -> LinearOperator:
+        return self._turned()
+
+    def _apply_native(self, x: torch.Tensor, out=None) -> torch.Tensor:
+        from . import _composed
+
+        key = "blended", x.device
+        if key not in self._kept:
+            self._kept[key] = _composed.composed(self, x.device)
+        passes = self._kept[key]
+        if isinstance(passes, str):
+            raise _composed.missing(self, passes)
+        return passes._apply_native(x, out)
+
+    def _name(self) -> str:
+        return f"Blend{'.H' if self.adjoint else ''}"
 
 
 class RealPart(LinearOperator):
@@ -1270,6 +1522,9 @@ class RealPart(LinearOperator):
     @property
     def H(self) -> LinearOperator:
         return self if self.scale is None else super().H
+
+    def _own_adjoint(self) -> bool:
+        return self.scale is None
 
     def _emit(self, e: Emitter) -> str:
         scale = ""
@@ -1508,6 +1763,19 @@ class _Compose(LinearOperator):
     def _factors(self) -> list[LinearOperator]:
         return [g for f in self.factors for g in f._factors()]
 
+    _made_of_others = True
+
+    def _own_adjoint(self) -> bool:
+        """``B^H K B``, however it was put together: its factors from the left are the
+        adjoints of those from the right.  Made anew it would have no kernel where the
+        product runs in one that asks for the very same maps on both sides."""
+        if super()._own_adjoint():
+            return True
+        f = self._factors()
+        half = len(f) // 2
+        middle = len(f) % 2 == 0 or f[half]._own_adjoint()
+        return middle and all(map(_undone, f[:half], f[: -half - 1 : -1]))
+
     def _reversed(self) -> LinearOperator:
         return remember_adjoint(_Compose([f.H for f in reversed(self.factors)]), self)
 
@@ -1727,7 +1995,8 @@ def _simplified(flat: list[LinearOperator]) -> list[LinearOperator]:
 
 def _gram(mask: Multiply, basis: Mix, once: bool = False) -> Mix:
     """``B^H |m|^2 B`` as a per-sample matrix, for a mask over (frames,
-    samples) and a basis along the frame axis.  With ``once`` ``B^H m B``, ``m`` real.
+    samples) and a basis along the frame axis, which may have a matrix of its own along
+    the last axes of the samples.  With ``once`` ``B^H m B``, ``m`` real.
     """
     m, B = as_given(mask), basis.weights
     if m.dtype == torch.bfloat16 or B.dtype == torch.bfloat16:
@@ -1743,12 +2012,16 @@ def _gram(mask: Multiply, basis: Mix, once: bool = False) -> Mix:
     # an entry at a time: bartorch's ``upper_triag`` (src/csrc/substitute/
     # nufft_finufft.c) and ``grid_compress`` (src/csrc/ops/grid.c).
     count = B.shape[1]
+    trail = B.shape[2:]
+    lift = (-1, *(1,) * (energy.dim() - 1 - len(trail)), *trail)
     W = torch.empty(
-        (count * (count + 1) // 2, *energy.shape[1:]),
+        (
+            count * (count + 1) // 2,
+            *torch.broadcast_shapes(energy.shape[1:], lift[1:]),
+        ),
         dtype=B.dtype,
         device=m.device,
     )
-    lift = (-1, *(1,) * (energy.dim() - 1))
     for hi in range(count):
         for lo in range(hi + 1):
             pair = (B[:, lo].conj() * B[:, hi]).reshape(lift)
@@ -1763,16 +2036,22 @@ def form(
     device: torch.device | str = "cpu",
     name: str = "mrlang_kernel",
     dtype: torch.dtype = torch.complex64,
+    *,
+    defer_phases: bool = False,
 ) -> tuple[str, list]:
     token = _COMPUTE.set(dtype)
     try:
-        return _form(op, even, device, name)
+        return _form(op, even, device, name, defer_phases)
     finally:
         _COMPUTE.reset(token)
 
 
 def _form(
-    op: LinearOperator, even: bool | None, device: torch.device | str, name: str
+    op: LinearOperator,
+    even: bool | None,
+    device: torch.device | str,
+    name: str,
+    defer_phases: bool = False,
 ) -> tuple[str, list]:
     """The MLIR function applying ``op`` for any sizes, and the arguments its
     kernel takes between input and output: weights, then sizes (integers).
@@ -1780,7 +2059,7 @@ def _form(
 
     ``even`` (default: whether the operator's centered FFT sizes are all
     even) selects how centered FFTs are emitted; see ``Emitter``."""
-    e = Emitter(op._even() if even is None else even, device)
+    e = Emitter(op._even() if even is None else even, device, defer_phases)
     # Canonical spelling: one flat product of elementary operators and
     # adjoints of elementary operators, however the user grouped them, so
     # that (A @ B).H, B.H @ A.H and a slice of a longer product are one form

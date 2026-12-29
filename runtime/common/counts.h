@@ -189,6 +189,9 @@ struct Pass {
   double points = 0;    // products between the transforms: maps, function, matrix
   double folds = 0; // points a fold's kernel takes the time of at the least
   bool meanwhile = false; // read and written while the transforms are at work
+  double again = 0;       // bytes that another block of the launch has brought into the cache
+  double gathered = 0;    // samples that a transform finds by a table as it loads or stores
+  double fill = 1;        // the part of the card that the launch's blocks keep busy
 };
 
 /// Voxels below which the one pass of a fold does not fill a card: at 5 x 136 x 156
@@ -660,6 +663,15 @@ inline int64_t callback_volumes(const Operator &op) {
 /// coefficient, what the maps and the function add to its first read and last write,
 /// and a matrix's own pass over the samples it is kept at.  `alone`: along readouts the
 /// function does not vary along, the two transforms cancel.
+///
+/// Where the first or the last axis of a transform has an odd length with a prime above
+/// 13, the callback there costs the library two more trips.  A40, 8 coils, ms, plain and
+/// callbacks: 40 x 255 x 255, all four transforms with one, 8.2 and 11.1 (7.1 and 10.8
+/// told here, 6.1 without), 40 x 261 x 261 10.0 and 11.5; a CG of 255^3, four of its
+/// six, 1.33 times as long with callbacks (1.37 told here, 0.87 without).  Measured, not
+/// explained: even lengths with such a prime gain by callbacks (40 x 262 x 262 7.9 and
+/// 5.7, 40 x 238 x 238 8.3 and 2.2, 164^3 18.5 and 14.7), and so do odd ones without
+/// (135^3, 225^3).
 inline std::vector<Pass> callbacks(const Operator &op, bool alone) {
   const Batches b(op);
   int64_t points = 0;
@@ -677,8 +689,12 @@ inline std::vector<Pass> callbacks(const Operator &op, bool alone) {
       p.calls = calls;
       p.library = true;
       p.apart = std::find(s.axes.begin(), s.axes.end(), -1) == s.axes.end();
-      for (std::size_t j = 0; j + (alone ? 1 : 0) < s.axes.size(); ++j) {
-        p.moved = 2 * COMPLEX * v * library_trips(s.length(s.axes[j]));
+      const std::size_t axes = s.axes.size() - (alone ? 1 : 0);
+      for (std::size_t j = 0; j < axes; ++j) {
+        const int64_t length = s.length(s.axes[j]), trips = library_trips(length);
+        const bool called = j == 0 || j + 1 == axes;
+        const bool dear = called && trips > 1 && length % 2 == 1;
+        p.moved = 2 * COMPLEX * v * (trips + (dear ? 2 : 0));
         p.work = v * log2(s.length(s.axes[j]));
         found.push_back(p);
       }

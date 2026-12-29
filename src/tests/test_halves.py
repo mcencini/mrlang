@@ -6,7 +6,7 @@ import math
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _native, _stream, _tape
+from mrlang import _native, _solvers, _splits, _stream, _tape
 from test_generalized_variation import problem
 from test_one_array import cards  # noqa: F401
 
@@ -122,6 +122,7 @@ BLOCKS = {
 def gradients(name, monkeypatch, halves, learns, device):
     """Those of six steps, and the images that are kept for them."""
     monkeypatch.setenv("MRLANG_HALVES", str(int(halves)))
+    monkeypatch.setattr(_tape, "_HALVED", 0)
     monkeypatch.setattr(_stream, "_LARGE", 0)
     maps = [problem((12, 9, 10))[1].to(device).roll(k, 0) for k in range(4)]
     A = mr.Sense(torch.stack(maps[1:]) / maps[0].abs().max())
@@ -157,6 +158,82 @@ def test_a_step_keeps_halves_for_its_gradient(name, learns, device, monkeypatch)
     if device == "cuda":
         return  # they wait on the host, outside of PyTorch's books
     assert less < (0.85 if name == "tv by pridu" else 0.75) * more
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_the_gradient_of_a_fixed_point_from_halves(device, monkeypatch):
+    """Its last step is transposed for the state in C++, and then once more for the
+    data."""
+
+    def gradient(halves):
+        monkeypatch.setenv("MRLANG_HALVES", str(int(halves)))
+        maps = [problem((12, 9, 10))[1].to(device).roll(k, 0) for k in range(4)]
+        A = mr.Sense(torch.stack(maps[1:]) / maps[0].abs().max())
+        b = A.N(maps[0]).requires_grad_()
+        x = mr.pridu(A.N, b, P.TotalVariation(AXES, 0.1), iters=30)
+        x.abs().square().sum().backward()
+        return b.grad
+
+    monkeypatch.setattr(_tape, "_HALVED", 0)
+    monkeypatch.setattr(_stream, "_LARGE", 0)
+    assert 0 < rel(gradient(True), gradient(False)) < 1e-4
+
+
+@pytest.mark.parametrize("name", ["tv", "tgv"])
+@pytest.mark.parametrize("spent", [True, False])
+def test_a_fixed_point_keeps_what_the_threshold_leaves(name, spent, monkeypatch):
+    """Not what goes into it, which in halves may lie on the other side: of random
+    solves two in a hundred had a gradient that was 1e-3 to 5e-2 off."""
+    kept, halve = [], _native.halve
+
+    def seen(t):
+        kept.append(t.clone())
+        return halve(t)
+
+    monkeypatch.setattr(_native, "halve", seen)
+    monkeypatch.setattr(_tape, "_HALVED", 0)
+    if not spent:  # its arrays stay with somebody: the result gets one of its own
+        monkeypatch.setattr(_tape, "alone", lambda t: False)
+    normal, b = problem((12, 9, 10))
+
+    def gradient(halves, weight):
+        monkeypatch.setenv("MRLANG_HALVES", str(int(halves)))
+        b.grad = None
+        x = mr.pridu(normal, b.requires_grad_(), DUALS[name](weight), iters=60)
+        x.abs().square().sum().backward()
+        return b.grad
+
+    for weight in (0.01, 0.03, 0.1, 0.3, 1.0):
+        assert rel(gradient(True, weight), gradient(False, weight)) < 5e-4
+    assert any((t == 0).any() for t in kept)
+
+
+@pytest.mark.parametrize("name", ["tv", "tgv"])
+def test_the_gradient_of_admm_solves_in_halves(name, monkeypatch):
+    """The linear solve behind it wants the image alone, unless a weight learns."""
+    seen, own = [], _solvers._run_admm
+
+    def run(*args, **how):
+        seen.append(how.get("image_only", False))
+        return own(*args, **how)
+
+    monkeypatch.setattr(_solvers, "_run_admm", run)
+    monkeypatch.setattr(_tape, "_HALVED", 0)
+    normal, b = problem((18, 12, 14))
+
+    def gradient(halves, learns=False):
+        monkeypatch.setenv("MRLANG_HALVES", str(int(halves)))
+        g, w = b.clone().requires_grad_(), torch.tensor(1.0, requires_grad=learns)
+        x = mr.admm(normal, g, PRIORS[name](w), iters=60, cg_drop=0)
+        seen.clear()
+        x.abs().square().sum().backward()
+        return g.grad
+
+    want = gradient(False)
+    assert 0 < rel(gradient(True), want) < 3e-3 and seen == [True]
+    assert rel(gradient(True, True), want) < 3e-3 and seen == [False]
+    monkeypatch.setattr(_tape, "_HALVED", 1 << 20)  # not for images as small as this
+    assert rel(gradient(True), want) < 1e-6 and seen == [False]
 
 
 def test_a_card_makes_the_same_halves(cards, monkeypatch):  # noqa: F811
@@ -210,3 +287,203 @@ def test_long_loops_hold_no_halves(monkeypatch):
         got = net(A.N, b)
         monkeypatch.setenv("MRLANG_HALVES", "0")
         assert torch.equal(got, net(A.N, b))
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("fixed", [True, False], ids=["fixed point", "unrolled"])
+@pytest.mark.parametrize("name", ["ista", "tv", "tv by pridu", "tgv by pridu"])
+def test_a_derivative_reads_halves_where_they_lie(name, fixed, device, monkeypatch):
+    """What only the derivatives of shrinkages read is not unpacked.  The gradient
+    stays the same, to the bit on a processor, and holds a half for the whole array."""
+    monkeypatch.setattr(_tape, "_HALVED", 0)
+    monkeypatch.setattr(_stream, "_LARGE", 0)
+    blocks = BLOCKS | {
+        "tgv by pridu": lambda: mr.PRIDUBlock(P.TotalGeneralizedVariation(AXES, 0.1))
+    }
+    # 1080 voxels: runs of 256 begin at another entry in every direction's part.
+    x = problem((12, 9, 10))[1].to(device)
+    N = mr.Sense(torch.stack([x.roll(k, 0) for k in range(1, 4)]) / x.abs().max()).N
+    whole, unpacked = _native.unhalve, []
+    monkeypatch.setattr(
+        _native, "unhalve", lambda *a: unpacked.append(a[1]) or whole(*a)
+    )
+
+    def gradient():
+        unpacked.clear()
+        block, b = blocks[name]().to(device), N(x).requires_grad_()
+        net = mr.FixedPoint(block, 8, 0.0) if fixed else mr.Unrolled(block, 4)
+        out = net(N, b)
+        out = (out if isinstance(out, torch.Tensor) else out[0]).abs().square().sum()
+        return torch.autograd.grad(out, b)[0]
+
+    got = gradient()
+    # ADMM's step looks at the whole of its differences besides.
+    assert name == "tv" or not any(len(shape) > 3 for shape in unpacked)
+    open_ = _tape.Compiled._open
+
+    def opened(self, inputs):
+        for i, t in enumerate(inputs):
+            if isinstance(t, _tape._Packed):
+                inputs[i] = whole(*t)
+        open_(self, inputs)
+
+    monkeypatch.setattr(_tape.Compiled, "_open", opened)
+    want = gradient()
+    if got.is_cuda:  # rounds once where the other way rounds twice
+        assert (got - want).norm() < 1e-6 * want.norm()
+    else:
+        assert torch.equal(got, want)
+
+
+def test_thresholded_coefficients_stay_whole_longer(monkeypatch):
+    """Rounding takes some of them over the threshold."""
+    kept, own = [], _tape._lighter
+
+    def lighter(*args):
+        made = own(*args)
+        kept.append(any(shape is not None for shape in made[1]))
+        return made
+
+    monkeypatch.setattr(_tape, "_lighter", lighter)
+    monkeypatch.setattr(_tape, "_HALVED", 0)
+    normal, b = problem((18, 12, 14))
+    for prior, want in ((PRIORS["tv"](1), True), (P.Wavelet((0, 1), 0.1), False)):
+        kept.clear()
+        for block in (mr.PRIDUBlock([prior]), mr.ADMMBlock([prior], rho=0.3)):
+            mr.Unrolled(block, 3)(normal, b.clone().requires_grad_())
+        assert kept and any(kept) == want
+
+
+@pytest.mark.parametrize("name", ["tv", "a direction alone", "tgv"])
+def test_the_gradient_of_admm_keeps_its_point_in_halves(name, monkeypatch):
+    """What the solve behind the gradient linearizes at: read where it lies."""
+    kept, own = [], P.Tangent.__init__
+
+    def init(self, *args, **how):
+        own(self, *args, **how)
+        kept.append(self.kept.dtype)
+
+    monkeypatch.setattr(P.Tangent, "__init__", init)
+    monkeypatch.setattr(_tape, "_HALVED", 0)
+    normal, b = problem((18, 12, 14))
+
+    def gradient(halves, learns=False):
+        monkeypatch.setenv("MRLANG_HALVES", str(int(halves)))
+        kept.clear()
+        g, w = b.clone().requires_grad_(), torch.tensor(1.0, requires_grad=learns)
+        x = mr.admm(normal, g, PRIORS[name](w), iters=60, cg_drop=0)
+        x.abs().square().sum().backward()
+        assert kept
+        return g.grad, set(kept)
+
+    want, seen = gradient(False)
+    assert torch.float16 not in seen
+    got, seen = gradient(True)
+    assert 0 < rel(got, want) < 3e-3 and torch.float16 in seen
+    got, seen = gradient(True, True)
+    assert rel(got, want) < 3e-3 and torch.float16 not in seen
+
+
+@pytest.mark.parametrize("name", ["tv", "a direction alone", "tgv"])
+def test_the_duals_are_made_some_places_at_a_time(name, monkeypatch):
+    """In the memory of the split, and they are those of the whole array."""
+    normal, b = problem((18, 12, 14))
+    seen, own = [], _splits._along
+    monkeypatch.setattr(_splits, "_along", lambda *a: seen.append(own(*a)) or seen[-1])
+    prior = PRIORS[name](1.0)
+
+    def gradient():
+        seen.clear()
+        g = b.clone().requires_grad_()
+        mr.admm(normal, g, prior, iters=30, cg_drop=0).abs().square().sum().backward()
+        return g.grad
+
+    monkeypatch.setenv("MRLANG_HALVES", "0")
+    want = gradient()
+    assert set(seen) == {None}
+    monkeypatch.setattr(_tape, "_HALVED", 0)
+    assert rel(gradient(), want) < 1e-6 and 1 in seen
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("dtype", [torch.complex64, torch.complex128])
+def test_what_is_below_the_threshold_becomes_zero(device, dtype, monkeypatch):
+    """Exactly, in the way of a card too: ``t (1 / t)`` is not one for each ``t``."""
+    monkeypatch.setattr(_native, "shrink", lambda *_: False)
+    random = torch.Generator().manual_seed(1)
+    x = torch.randn(2000, dtype=dtype, generator=random).to(device)
+    for t in torch.rand(100, generator=random).tolist():
+        z = _solvers.soft_threshold(x.clone(), t)
+        assert torch.equal(z == 0, x.abs() <= t)
+
+
+def test_the_gradient_of_admm_with_a_threshold_that_rounds(monkeypatch):
+    """As on a card.  Nearly zero in place of zero read as above the threshold, and this
+    gradient was wrong by nine tenths."""
+    monkeypatch.setattr(_native, "shrink", lambda *_: False)
+    monkeypatch.setattr(_tape, "_HALVED", 0)
+    normal, b = problem((14, 16, 6))
+    prior = P.TotalGeneralizedVariation((0,), 0.1)
+
+    def gradient(halves):
+        monkeypatch.setenv("MRLANG_HALVES", str(int(halves)))
+        g = b.clone().requires_grad_()
+        x = mr.admm(normal, g, prior, rho=0.1, iters=60, alpha=1.6, cg_iters=10)
+        x.abs().square().sum().backward()
+        return g.grad
+
+    assert rel(gradient(True), gradient(False)) < 2e-3
+
+
+DUALS = {
+    "tv": lambda w: P.TotalVariation(AXES, w),
+    "a direction alone": lambda w: P.TotalVariation(AXES, w, isotropic=False),
+    "tgv": lambda w: P.TotalGeneralizedVariation(AXES, w),
+    "no threshold": lambda w: P.TotalGeneralizedVariation(AXES, 0.0),
+}
+
+
+@pytest.mark.parametrize("card", [False, True], ids=["plain", "as on a card"])
+@pytest.mark.parametrize("name", DUALS)
+def test_the_transpose_of_a_primal_dual_solve_holds_its_duals_in_halves(
+    name, card, monkeypatch
+):
+    """From turn to turn, and into the step after the loop, which reads them so."""
+    if card:
+        monkeypatch.setattr(_tape, "_on_card", lambda device: True)
+    normal, b = problem((12, 9, 10))
+    seen, last = [], _tape.last
+
+    def noted(made, begin, total):
+        seen.append([isinstance(v, _native.Rough) for v in total])
+        made = last(made, begin, total)
+        assert not any(isinstance(v, _native.Rough) for v in made)
+        return made
+
+    monkeypatch.setattr(_tape, "last", noted)
+
+    def gradient(least):
+        monkeypatch.setattr(_tape, "_HALVED", least)
+        seen.clear()
+        # The point of the derivatives is kept as it is: this is about the duals.
+        monkeypatch.setattr(_tape, "_halved", lambda *_: 1 << 40)
+        g = b.clone().requires_grad_()
+        mr.pridu(normal, g, DUALS[name](0.05), iters=60).abs().square().sum().backward()
+        return g.grad, any(seen[0])
+
+    want, rough = gradient(1 << 40)
+    assert not rough
+    got, rough = gradient(0)
+    assert rough and rel(got, want) < 1e-4
+    assert torch.equal(got, want) == (name == "no threshold")  # its duals are zero
+
+
+def test_more_turns_or_a_tolerance_take_whole_duals(monkeypatch):
+    normal, b = problem((12, 9, 10))
+    monkeypatch.setattr(_tape, "_HALVED", 0)
+    seen, last = [], _tape.last
+    monkeypatch.setattr(_tape, "last", lambda *a: seen.extend(a[2]) or last(*a))
+    for how in ({"iters": _native.ROUGH + 1}, {"iters": 50, "tol": 1e-4}):
+        g = b.clone().requires_grad_()
+        mr.pridu(normal, g, DUALS["tv"](0.05), **how).abs().square().sum().backward()
+    assert seen and not any(isinstance(v, _native.Rough) for v in seen)

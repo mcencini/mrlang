@@ -1,12 +1,17 @@
 """Build the hand-written modules: the locally-low-rank prior
 (runtime/low_rank.h) and thresholds of transformed blocks
-(runtime/block_transform.h), wavelets of any size (runtime/wavelet.h), the solvers
-(runtime/solvers.h), steps of denoising networks and learned potentials
-(runtime/group_norm.h, runtime/cuda/attention.cuh, potential.cuh), simulations
-backwards (runtime/epg_adjoint.h), exchanging pools (runtime/pools.h), sampled
-pulses (runtime/pulse.h), samples moved to the grid (runtime/igrog.h), the
-lines of shots (runtime/shots.h), series seen by unknown coils (runtime/series.h),
-trains that repeat (runtime/repeats.h),
+(runtime/block_transform.h), wavelets of any size (runtime/wavelet.h), signal
+equations that a user wrote (runtime/formula.h), filters of real images in
+k-space (runtime/real_filter.h), the solvers (runtime/solvers.h),
+steps of denoising networks and learned potentials (runtime/group_norm.h,
+runtime/cuda/attention.cuh, potential.cuh), simulations backwards
+(runtime/epg_adjoint.h), exchanging pools (runtime/pools.h), sampled pulses
+(runtime/pulse.h), samples moved to the grid (runtime/igrog.h), images as small
+networks of the place (runtime/inr.h),
+series seen by unknown coils (runtime/series.h), trains that repeat
+(runtime/repeats.h),
+low rank among similar patches (runtime/similar.h),
+draws of noise and covariances (runtime/moments.h),
 gradient design (runtime/design) and the calls from Python (runtime/python).
 Each is one small library per CPU instruction level and, with NVCC set to
 NVIDIA's compiler, one for CUDA; gradient design and the calls run on the host
@@ -49,14 +54,18 @@ MODULES = (
     "solvers",
     "solvers64",
     "wavelet",
+    "formula",
+    "real_filter",
     "epg_adjoint",
     "pools",
     "pulse",
     "igrog",
-    "shots",
+    "inr",
     "sampled",
     "series",
     "repeats",
+    "similar",
+    "moments",
     "trains",
     "rules",
 )
@@ -81,6 +90,7 @@ LINK = [
     "-static-libgcc",
     "-Wl,--exclude-libs,ALL",
     "-Wl,-z,undefs",
+    f"-Wl,--version-script={ROOT / 'tools' / 'own.map'}",
 ]
 
 

@@ -15,8 +15,10 @@ and the gradients by all its arrays, likewise::
 
 import collections
 import contextlib
+import ctypes
 import math
 import os
+import pathlib
 import random
 import sys
 import traceback
@@ -158,8 +160,9 @@ def moving(shifts, n):
     return torch.polar(torch.ones_like(turns), -2 * torch.pi * turns)
 
 
-def draw(seed):
-    """What a case is (``at``) and its arrays."""
+def draw(seed, frames=()):
+    """What a case is (``at``) and its arrays.  ``frames``: one of these numbers of
+    entries along the first extra axis, whose basis has up to 24 coefficients."""
     r, g = random.Random(seed), torch.Generator().manual_seed(seed)
     cplx = lambda *s: torch.randn(*s, dtype=torch.complex128, generator=g)  # noqa: E731
     unit = lambda *s: torch.polar(  # noqa: E731
@@ -181,10 +184,12 @@ def draw(seed):
 
     axes = r.choice([0, 0, 1, 1, 1, 2]) if kind != "wave" else r.choice([0, 1])
     items = [min(few(), 6) for _ in range(axes)]
+    if frames and axes:
+        items[0] = random.Random(seed).choice(frames)
     basis = []
     for t in items:
         if r.random() < 0.65 or kind == "wave":
-            rank = r.randint(1, t)
+            rank = r.randint(1, min(t, 24))
             B = cplx(t, t) if r.random() < 0.5 else cplx(t, t).real
             basis.append(torch.linalg.qr(B)[0].T[:rank].contiguous().resolve_conj())
         else:
@@ -256,6 +261,7 @@ def draw(seed):
             return torch.stack(torch.unravel_index(flat, n[:p]), -1)
 
         a["positions"] = patterns(places)
+        at["flat"] = p == d and seed % 2 == 1  # one number a sample
         if r.random() < 0.5:
             a["weights"] = patterns(
                 lambda: 0.5 + torch.rand(shots, generator=g).double()
@@ -300,7 +306,7 @@ def draw(seed):
     at["threads"] = r.choice([1, 2, 4])
     # What the cost formulas would choose, chosen here.
     at["short"] = r.choice(["", "", "0", "1"])
-    at["scattered"] = r.choice([None, None, True, False])
+    r.choice([None, None, True, False])  # so that seeds stay what they were
     at["together"] = r.choice([None, None, True, False])
     return at, a
 
@@ -338,7 +344,16 @@ def made(at, a):
         if at["sets"]:
             how["sets"] = True
         if at["kind"] == "positions":
-            how["positions"] = one["positions"]
+            where = one["positions"]
+            if at.get("flat"):  # none of them is left out
+                spatial = one["maps"].shape[-where.shape[-1] :]
+                if at["kernels"]:
+                    spatial = at["image"][-where.shape[-1] :]
+                where = sum(
+                    where[..., i] * math.prod(spatial[i + 1 :])
+                    for i in range(len(spatial))
+                )
+            how["places" if at.get("flat") else "positions"] = where
         if at["kind"] == "traj":
             how["toeplitz"] = at["toeplitz"]
             if at["fine"]:
@@ -364,15 +379,15 @@ def chosen(at, entries: int):
     memory = contextlib.nullcontext()
     if at["budget"] is not None:
         memory = mr.memory(budget=int(8 * at["budget"] * entries))
-    ways = _layout.SCATTERED, _encodings._ITEMS_TOGETHER
+    together = _encodings._ITEMS_TOGETHER
     try:
-        _layout.SCATTERED, _encodings._ITEMS_TOGETHER = at["scattered"], at["together"]
+        _encodings._ITEMS_TOGETHER = at["together"]
         os.environ.update({k: v for k, v in env.items() if v})
         torch.set_num_threads(at["threads"])
         with memory:
             yield
     finally:
-        _layout.SCATTERED, _encodings._ITEMS_TOGETHER = ways
+        _encodings._ITEMS_TOGETHER = together
         torch.set_num_threads(threads)
         for k, v in old.items():
             os.environ.pop(k, None) if v is None else os.environ.update({k: v})
@@ -532,6 +547,11 @@ def gradients(seed, draw=draw):
     return off, close, says
 
 
+def drawn_long(seed):
+    """Scans with many frames, as fingerprinting and shuffling have them."""
+    return draw(seed, frames=(20, 40, 70))
+
+
 def said(seed, draw=draw):
     at, a = draw(seed)
     shapes = {
@@ -545,10 +565,53 @@ def said(seed, draw=draw):
     return f"case {seed}: {at} {shapes}"
 
 
-@pytest.mark.parametrize("seed", [210491])  # frames of a line, kernels, slabs of coils
+# Frames of a line, kernels, slabs of coils; segments merged in front of slabs of coils.
+@pytest.mark.parametrize("seed", [210491, 1400050])
 def test_encodings_that_were_wrong_once(seed):
     off, close = differences(seed)
     assert max(off.values()) < close, (off, said(seed))
+
+
+def test_broadcast_weights_are_in_the_catalog(monkeypatch, tmp_path):
+    """The singleton layouts that two random wave encodings exposed: compile
+    those exact entries, without JIT or expanding their weights, then solve."""
+    from mrlang import _compile, _linop, _runtime
+
+    root = pathlib.Path(__file__).parents[2]
+    if not (root / "build/compiler/mrlang-opt").is_file():
+        pytest.skip("needs the compiler (build/compiler/mrlang-opt)")
+    if not sys.platform.startswith("linux"):
+        pytest.skip("test builds a small Linux catalogue beside the shipped one")
+    monkeypatch.syspath_prepend(str(root / "tools"))
+    import build_kernels
+
+    forms = build_kernels.both_parities(build_kernels.catalog())
+    catalog = {_compile.symbol(text, even): (text, even) for text, even in forms}
+    seeds = (410290, 450175)
+    needed = {}
+    for seed in seeds:
+        at, a = draw(seed)
+        with chosen(at, math.prod(at["image"])):
+            A = made(at, a)
+            for op in (A, A.H, A.N):
+                for f in op._factors():
+                    own = f.op if isinstance(f, _linop._Adjoint) else f
+                    if isinstance(own, mr.Diagonal) and own._ones:
+                        text, _ = _linop.form(f)
+                        name = _compile.symbol(text, f._even())
+                        assert name in catalog, (seed, f, text)
+                        needed[name] = catalog[name]
+    assert needed
+    level = _runtime.cpu_level()
+    path = tmp_path / "broadcast_cpu.so"
+    _compile.build_library(list(needed.values()), "cpu", path, levels=(level,))
+    shipped = _runtime._libraries("cpu", False)
+    lib = ctypes.CDLL(str(_compile.leveled(path, level)))
+    monkeypatch.setitem(_runtime._CATALOGS, ("cpu", False), [lib, *shipped])
+    monkeypatch.setenv("MRLANG_JIT", "0")
+    for seed in seeds:
+        off, close = differences(seed)
+        assert max(off.values()) < close, (off, said(seed))
 
 
 @pytest.mark.parametrize("some", range(8))
@@ -556,9 +619,21 @@ def test_random_encodings_are_the_written_out_sum(some):
     for seed in range(40 * some, 40 * (some + 1)):
         try:
             off, close = differences(seed)
-        except NotImplementedError:
-            continue  # says that it does not exist
+        except NotImplementedError as why:
+            assert str(why), said(seed)  # says what does not exist
+            continue
         assert max(off.values()) < close, (off, said(seed))
+
+
+@pytest.mark.parametrize("some", range(4))
+def test_encodings_of_many_frames_are_the_written_out_sum(some):
+    for seed in range(5 * some, 5 * (some + 1)):
+        try:
+            off, close = differences(seed, drawn_long)
+        except NotImplementedError as why:
+            assert str(why), said(seed, drawn_long)
+            continue
+        assert max(off.values()) < close, (off, said(seed, drawn_long))
 
 
 @pytest.mark.parametrize("some", range(8))
@@ -568,7 +643,8 @@ def test_gradients_of_random_encodings_are_the_written_out_sums(some):
         off, close, says = gradients(seed)
         assert max(off.values()) < close, (off, said(seed))
         for (_, name), why in says.items():
-            assert why.startswith("NotImplementedError"), (name, why, said(seed))
+            assert why.startswith("NotImplementedError: "), why
+            assert len(why) > len("NotImplementedError: "), (name, said(seed))
 
 
 # --- with priors ----------------------------------------------------------------------
@@ -661,16 +737,13 @@ def _off(N, b, lam=1.0):
     return float((mr.cg(N, b, lam=lam, iters=ITERS) - want).norm() / want.norm())
 
 
-@pytest.mark.parametrize("scattered", [False, True])
 @pytest.mark.parametrize("volumes", [None, 2, 8, 40])
 @pytest.mark.parametrize("lines", ["", "0"])
 @pytest.mark.parametrize("shape", [(8, 8, 8), (6, 8, 10), (10, 6, 8)])
-def test_maps_read_as_they_lie_are_each_slabs_own(
-    scattered, volumes, lines, shape, monkeypatch
-):
+def test_maps_read_as_they_lie_are_each_slabs_own(volumes, lines, shape, monkeypatch):
     """Coil maps not copied into a new order of the axes, for a few coils at a time
     and for kernels that read them in order."""
-    monkeypatch.setattr(_layout, "SCATTERED", scattered)
+    monkeypatch.setattr(_layout, "ORDERED", True)  # with many threads it does not pay
     if lines:
         monkeypatch.setenv("MRLANG_LINES", lines)
     g = torch.Generator().manual_seed(3)

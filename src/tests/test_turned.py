@@ -96,6 +96,10 @@ def lends(turned, monkeypatch):
     monkeypatch.setattr(torch.cuda, "device", lambda d: contextlib.nullcontext())
     monkeypatch.setattr(torch.cuda, "current_stream", lambda d: here)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda *d: None)
+    # A thread that an earlier test left behind is not one that may read the maps.
+    alive, older = threading.enumerate, threading.enumerate()
+    now = lambda: [t for t in alive() if t not in older]  # noqa: E731
+    monkeypatch.setattr(threading, "enumerate", now)
 
 
 @pytest.mark.parametrize("coils", [1, 2, 5])

@@ -10,6 +10,7 @@
 #define MRLANG_COMMON_COST_H
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
@@ -213,6 +214,14 @@ inline bool model_apart(int64_t points, int64_t budget) {
   return 2 * COMPLEX * points <= budget / 8;
 }
 
+/// Whether images with a pattern each and the same maps, `points` of all coils of one, go
+/// through the kernel of one image after the other, and not through one for all of them,
+/// which a card does with its library's transform and arrays for all coils' images.  A40,
+/// a fit of 8 echoes, 8 coils, 192^3: 9.9 s together, 3.3 s apart.  Four threads, 16 places
+/// of 32^2, 64^2, 96^2 and 128^2, 8 coils, s for a fit, together and apart: 0.28, 0.37;
+/// 1.09, 1.04; 3.8, 4.1; 20.3, 11.8.
+inline bool series_apart(bool card, int64_t points) { return card || points >= 1 << 21; }
+
 /// Whether several sets of maps run apart from what lies between them on a card, for coil
 /// images of so many points, all coefficients of a basis together.
 ///
@@ -232,20 +241,40 @@ inline bool sets_apart(int64_t points, int64_t budget) {
 /// 8 to 12, 12 segments 87 to 95 and 56 to 101; 256^2, 12 coils, 8 segments, 0.06 a voxel
 /// 44 and 100; 96^3, 6 coils, 6 segments, 1.3 a voxel 1791, 107 MiB and 637, 1619 MiB.
 /// The functions, whose making the third product has paid for, may take an eighth of the
-/// memory there is.  Not measured on a card.
+/// memory there is.
+///
+/// A card grids faster than it reads the matrices.  In ns a segment (a coefficient of a
+/// basis counts as one) and coil, the pair of NUFFTs takes 0.50 for a point of the
+/// upsampled grid and 0.12 for a sample; the other way 0.38 for a point of the doubled
+/// grid and 0.02 more for every segment.  From four normals on an A40, 8 coils, 6
+/// segments, chains and one operator, ms: 192^2, 4 samples a voxel, a basis of 5, 11.2
+/// and 35.4; 256^2, 3 a voxel, 18.0 and 63.0; and 128^3, 4 coils, 1 a voxel, 41.5 and 201.
+/// By these one operator needs 9 samples a voxel for 4 segments in a plane, 23 in a
+/// volume.
 inline bool segments_stacked(int64_t segments, int64_t samples, int64_t voxels, int64_t axes,
-                             int64_t budget) {
+                             int64_t budget, bool card) {
   const int64_t function = 4 * segments * segments * (voxels << axes);
-  return double(samples) >= 0.1 * segments * voxels && function <= budget / 8;
+  if (function > budget / 8)
+    return false;
+  if (!card)
+    return double(samples) >= 0.1 * segments * voxels;
+  const double upsampled = std::pow(1.25, axes) * voxels, doubled = double(voxels << axes);
+  return doubled * (0.38 + 0.02 * segments) < 0.50 * upsampled + 0.12 * samples;
 }
 
 /// The same for Cartesian segments, whose largest images have so many points for each:
 /// while their stack stays in the cache.  4 CPU cores, the normal: 4 coils, 32^2, 8
 /// segments (0.25 MiB) 0.2 ms against 0.8 ms for the chains; 8 coils, 192^2, 2 segments
 /// (4.5 MiB) 4.7 against 1.7 ms, and 8 segments 12.6 against 5.3; 48x64x64, 8 segments,
-/// 105 against 29 ms.  Not measured on a card.
-inline bool segments_in_cache(int64_t segments, int64_t points) {
-  return COMPLEX * segments * points <= 1 << 20;
+/// 105 against 29 ms.
+///
+/// A card runs the stack in fewer trips to its memory.  A40, ms and MiB, one operator and
+/// chains: 192^3, 8 coils, 6 segments 86.5, 1608 and 189, 1624, 2 segments 29.3, 1176 and
+/// 61.3, 1392; 128^3, 6 segments 23.5, 706 and 52.5, 786; 256^3, 4 coils, 4 segments 59.1,
+/// 2586 and 140, 2574.  Under a budget that the images of all coils do not fit it was not
+/// measured.
+inline bool segments_in_cache(int64_t segments, int64_t points, int64_t budget, bool card) {
+  return COMPLEX * segments * points <= (card ? budget : int64_t(1) << 20);
 }
 
 // --- the order of an image ----------------------------------------------------------
@@ -271,18 +300,6 @@ inline bool turned(int64_t places, const Shape &plane, int64_t coils, int64_t co
     return false;
   const double each = 5.0, gain = COMPLEX * entries(plane) * count > OWN ? 2.0 : 4.0;
   return applications * gain * coils * count > each * (coils + 3 * count);
-}
-
-/// Whether coil maps that such a solve wants in another order are gathered a few
-/// places at a time from where they lie, and not copied.
-///
-/// Gathering takes about 2 ns more for a voxel of a coil in every product (4 cores,
-/// 256^3 with 4 coils and 192^3 with 8), against 5 for each of `count` coefficients
-/// in a whole iteration.  So it is right where it is lost beside them, where the
-/// products of a place follow one another (`inside`) and share it, or where a copy
-/// would take more than half of the budget.
-inline bool scattered(int64_t count, int64_t copy, int64_t budget, bool inside) {
-  return inside || 2.0 <= 0.1 * 5.0 * count || 2 * copy > budget;
 }
 
 /// Whether a solve on a card copies the coil maps, `copy` bytes, once into the order of the
@@ -357,11 +374,59 @@ inline int64_t places_at_once(bool card, int64_t places, const Shape &plane, int
              : size;
 }
 
+/// Places at a time of a product on its own, on a processor: 0 for the volume as it lies.
+/// The maps of so many places are brought into one piece, ROOM bytes of them at most but a
+/// place for each thread, and so are the places of the image.  4 threads, 8 coils, ms of a
+/// product as it lies and with 4, 8 and 16 places: 48 x 96^2, rank 4 52, 23, 24, 20;
+/// 32 x 128^2, rank 6 101, 47, 51, 51; 16 x 256^2, rank 4 140, 68, 72, 83; 160^3 95, 65,
+/// 49, 44; 32 x 256^2 38, 26, 26, 30.  Below ALONE entries of all coils' images the
+/// loop around the parts is most of what there is to gain.  `budget`: bytes that the
+/// program was given, or 0; of those, a quarter at most.
+constexpr int64_t ROOM = 16 << 20, ALONE = 1 << 18;
+
+inline int64_t alone_at_once(int64_t places, const Shape &plane, int64_t coils, int64_t count,
+                             int64_t threads, int64_t budget, int64_t asked) {
+  if (asked > 0)
+    return std::min(asked, places);
+  const int64_t flat = entries(plane);
+  if (places * coils * count * flat < ALONE || *std::min_element(plane.begin(), plane.end()) < 2)
+    return 0;
+  if (threads > 1 && 3 * places < 2 * threads * ((places + threads - 1) / threads))
+    return 0;
+  const int64_t one = COMPLEX * coils * flat;
+  const int64_t room = budget > 0 ? std::min(ROOM, budget / 4) : ROOM;
+  if (budget > 0 && std::min(threads, places) * one > room)
+    return 0;
+  const int64_t fit = room / one / threads;
+  return std::min(places, threads * std::clamp<int64_t>(fit, 1, AT_ONCE));
+}
+
+/// The same for fits of a signal model on a card (_fits.py), where a turn is many small
+/// steps beside the products: half of FULL points of one image, half of the places at most.
+/// A40, 8 echoes and coils, 192^3, seconds and MiB of a fit with 8, 16, 24, 48 and all
+/// places: 4.99, 1080; 3.88, 1211; 3.58, 1519; 3.32, 2447; 13.2, 5940.
+inline int64_t fits_at_once(int64_t places, int64_t flat, int64_t coils, int64_t count,
+                            double vectors, int64_t budget) {
+  const double one = COMPLEX * double(flat) * (coils + count * (vectors + 2));
+  const int64_t full = std::max<int64_t>(1, (FULL / 2 + flat - 1) / flat);
+  return even(places, std::min({full, (places + 1) / 2, int64_t(double(budget) / one)}));
+}
+
+/// `size` of `count` made smaller, by a half at most, until parts of one size solve for the
+/// fewest twice: 8 volumes go 2 at a time and not 3, which are 9.
+inline int64_t apart_evenly(int64_t count, int64_t size) {
+  int64_t best = size;
+  const auto twice = [&](int64_t s) { return (count + s - 1) / s * s - count; };
+  for (int64_t s = size - 1; 2 * s >= size && s > 0; --s)
+    best = twice(s) < twice(best) ? s : best;
+  return best;
+}
+
 /// How many frames, phases or contrasts of so many entries (_items.py); 0: all of them.
 /// `whole`: several are one product too; small ones fill a kernel, or a processor's
-/// threads, together.  `beside`: they lie in front of the coefficients there.
-inline int64_t items_at_once(bool card, int64_t items, int64_t each, bool whole, bool beside,
-                             double vectors, int64_t threads, int64_t asked) {
+/// threads, together.
+inline int64_t items_at_once(bool card, int64_t items, int64_t each, bool whole, double vectors,
+                             int64_t threads, int64_t asked) {
   if (!card && asked <= 0 && vectors * COMPLEX * items * each < SMALL)
     return 0;
   if (!whole)
@@ -370,12 +435,9 @@ inline int64_t items_at_once(bool card, int64_t items, int64_t each, bool whole,
   int64_t size = asked > 0 ? asked : (full + each - 1) / each;
   if (card && asked <= 0)
     size = std::max(size, int64_t(MODEST / (vectors * COMPLEX * each)));
-  if (!beside) {
-    if (size > 1 && asked <= 0)
-      return 0;
-    size = 1;
-  }
   size = even(items, size);
+  if (!card && asked <= 0)
+    size = apart_evenly(items, size);
   return size < items ? size : 0;
 }
 

@@ -9,6 +9,9 @@ The module (``mr.Unrolled``, ``mr.FixedPoint``) has
 - ``_run(normal, b, x0)``: the image, recorded where a gradient is wanted;
 - ``_keeps(parts, few)``: whether what all parts record waits for the gradient;
 - ``_rather_whole(parts)``: whether a gradient is better taken of the whole image;
+- ``_solves``: whether it goes to the solution, whatever its steps.  Then their size is
+  estimated on the parts too; a network of so many steps has that of the whole image, or
+  what it makes would depend on the memory;
 - ``_seen(few)``, called when ``_with``'s has run, for what it counted.
 """
 
@@ -19,10 +22,15 @@ import copy
 import torch
 
 from . import _items, _layout, _places, _stream, _turns
-from ._autograd import Once, constant, live
+from ._autograd import Once, constant, live, transposing
 from ._blocks import ADMMBlock, FISTABlock, ISTBlock, _inside
 from ._linop import LinearOperator
-from ._solvers import max_eig
+from ._norms import above
+from ._pridu import PRIDUBlock
+from ._solvers import kept
+
+#: The blocks whose steps look at the image through their priors alone.
+KNOWN = ISTBlock, FISTABlock, ADMMBlock, PRIDUBlock
 
 
 def others(blocks, priors, divisor) -> list:
@@ -40,7 +48,7 @@ def solved(module, blocks, normal, b, x0, iterations: int, tol=0.0):
     """The image of ``module``, whose steps are ``blocks``.  None where an iteration,
     or a prior, has to see the image as it is, and for a gradient that no axis
     leaves apart: the order alone gains nothing there."""
-    if not all(type(p) in (ISTBlock, FISTABlock, ADMMBlock) for p in blocks):
+    if not all(type(p) in KNOWN for p in blocks):
         return None
     if not all(p.native and p._separate() and p._spends() for p in blocks):
         return None
@@ -49,24 +57,40 @@ def solved(module, blocks, normal, b, x0, iterations: int, tol=0.0):
         return None
     priors = [q for p in blocks for q in p.priors]
     times = iterations * max(getattr(p, "cg_iters", 1) for p in blocks)
-    vectors = 4 + len(blocks[0].priors)
+    vectors = blocks[0].held(b)
     parts, laid = _places.plan(normal, priors, b, b.device, times, vectors), None
     if learns and parts is not None and module._rather_whole(parts):
         return None
     if parts is None:
-        laid = None if learns else _layout.plan(normal, priors, b, None, times, True)
+        laid = None if learns else _layout.plan(normal, priors, b, None, times)
         if laid is None:
             return None
     with torch.no_grad():
-        divisor = None
-        if any(getattr(p, "eigen", False) for p in blocks):
-            divisor = max_eig(normal, b)
+        divisor = None  # what the first step begins with: of the whole image
+        if getattr(blocks[0], "eigen", False):
+            if parts is None or not module._solves:
+                divisor = blocks[0].largest(normal, b)
+            else:  # the largest of all parts, which nothing joins
+                (one,) = others(blocks[:1], parts.priors, None)
+
+                def make():
+                    if isinstance(parts, _places.Places):
+                        parts.normal._above = above(normal)
+                    with _stream.reserve(parts.like, vectors):
+                        return parts.largest(one.largest)
+
+                beside = blocks[0]._measures(b)
+                key = type(parts).__name__, parts.size, beside, tuple(b.shape), b.device
+                divisor = make() if beside is None else kept(normal, key, make)
         if laid is not None:
-            order, priors = laid
-            few = module._with(priors, divisor, tol)
-            x = few._run(order.normal, order.there(b), order.there(x0))
-            module._seen(few)
-            return order.back(x)
+
+            def turned(normal, priors, b, x0):
+                few = module._with(priors, divisor, tol)
+                x = few._run(normal, b, x0)
+                module._seen(few)
+                return x
+
+            return _layout.solved(laid, turned, b, x0)
     inputs = b, x0, *module.parameters()
     needs = [x is not None and x.requires_grad for x in inputs]
     run = Parts(module, parts, divisor, vectors, needs, tol)
@@ -125,7 +149,7 @@ class Parts:
         parts, few = self.parts, self.few
         parts._replay()
         leaves = [parts._bring(x, at) for x in (b, x0)]
-        few.tol = _items.limit(parts, self.tol, self.size, leaves[0])
+        few.tol = _items.limit(parts, at, self.tol, self.size, leaves[0])
         for x, need in zip(leaves, self.needs, strict=False):
             if need:
                 x.requires_grad_()
@@ -147,7 +171,9 @@ class Parts:
             back = parts._bring(g, at)
             if after is not None and after < at + parts.size:  # the next one's
                 back = back.clone()
-                back.narrow(0, after - at, at + parts.size - after).zero_()
+                back.narrow(
+                    getattr(parts, "axis", 0), after - at, at + parts.size - after
+                ).zero_()
             kept = self.graphs.get(at) if again else self.graphs.pop(at, None)
             if kept is None:
                 kept = self.recorded(at, b, x0)
@@ -158,7 +184,7 @@ class Parts:
             how = {"allow_unused": True, "retain_graph": at in self.graphs}
             back = back.reshape(parts.like.shape)
             if (tol := getattr(self.module, "backward_tol", None)) is not None:
-                self.few.backward_tol = _items.limit(parts, tol, whole, back)
+                self.few.backward_tol = _items.limit(parts, at, tol, whole, back)
             made = torch.autograd.grad([x], some, [back], **how)
             self.module._seen(self.few)
             del x, leaves, some
@@ -177,6 +203,48 @@ class Parts:
             generator.set_state(state)
         return found
 
+    def push(self, b, x0, moved) -> torch.Tensor:
+        """The change of the image for those of ``b`` and ``x0``, from one part after
+        another."""
+        parts, how = self.parts, {"memory_format": torch.contiguous_format}
+        out = torch.empty_like(b, **how)
+        some = [i for i, d in enumerate(moved) if d is not None]
+        whole = _items.size(moved[some[0]], 1.0)
+        now = [(g, g.get_state()) for g in _places.generators(parts.priors)]
+        for at in parts.starts():
+            kept = self.graphs.get(at)
+            if kept is None:
+                kept = self.recorded(at, b, x0)
+            else:
+                parts.at(at)  # its graph has the operator, not what fills it
+            (x, leaves), kept = kept, None
+            along = torch.zeros_like(parts.like, requires_grad=True)
+            with transposing(), torch.enable_grad():
+                back = torch.autograd.grad(
+                    *([x], [leaves[i] for i in some], [along]),
+                    create_graph=True,
+                    allow_unused=True,
+                )
+            here = [parts._bring(moved[i], at) for i in some]
+            if (tol := getattr(self.module, "backward_tol", None)) is not None:
+                self.few.backward_tol = _items.limit(parts, at, tol, whole, here[0])
+            pairs = [
+                (g, d.reshape(g.shape))
+                for g, d in zip(back, here, strict=True)
+                if g is not None and g.requires_grad
+            ]
+            place = parts.of(out, at)
+            if pairs:
+                back, d = zip(*pairs, strict=True)
+                (made,) = torch.autograd.grad(back, [along], d)
+                place.copy_(made.reshape(place.shape))
+            else:
+                place.zero_()
+            self.module._seen(self.few)
+        for generator, state in now:
+            generator.set_state(state)
+        return out
+
 
 class InParts(Once):
     """All iterations on a few places after others, and their gradient alike: a part
@@ -194,3 +262,13 @@ class InParts(Once):
     def backward(ctx, g):
         b, x0, *_ = ctx.saved_tensors
         return None, *ctx.given.pull(g, b, x0)
+
+    absent = True
+
+    @staticmethod
+    def jvp(ctx, _given, b, x0, *parameters):
+        if any(p is not None and p.any() for p in parameters):
+            raise NotImplementedError("along what is learned")
+        if b is None and x0 is None:
+            return None
+        return ctx.given.push(*ctx.saved_tensors[:2], (b, x0))

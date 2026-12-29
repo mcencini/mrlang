@@ -130,7 +130,9 @@ def test_blocks_do_not_change_the_answer(kind, length, card):
         assert torch.equal(drive(card, kind, rows, length, x, w), by_rule)
         # The table's free places have room beside sixteen lines only where it is added.
         free = length // 16 if side == 16 else 0
-        assert ran(card)[:2] == (threads, 8 * (length * (side + 2) + free))
+        # A solver's sums need a double a thread, more than so few short lines hold.
+        places = max(length * (side + 2) + free, threads)
+        assert ran(card)[:2] == (threads, 8 * places)
     assert news(card) == []
 
 
@@ -160,23 +162,26 @@ COSTS = ctypes.CFUNCTYPE(ctypes.c_double, ctypes.c_int, ctypes.c_int)
 @pytest.fixture
 def solve(card):
     """Launches of one kind, one after another as in a solve, on a card that takes
-    ``us(threads, lines, n)`` for the n-th."""
+    ``us(threads, lines, n)`` for the n-th.  Lines so long that they, not the
+    threads, say how much shared memory a block has."""
 
-    def run(us, times=100, rows=40, behind=0):
+    def run(us, times=100, rows=40, behind=0, length=128):
         made = []
 
         def cost(threads, shared):
-            made.append((threads, shared // (8 * 32) - 2))
+            made.append((threads, shared // (8 * length) - 2))
             return us(*made[-1], len(made) - 1)
 
         kept = COSTS(cost)
         card.card_takes(kept)
-        x, w = torch.randn(rows * 32, dtype=torch.complex64), torch.ones(rows * 32)
-        first = drive(card, STRIDED, rows, 32, x, w)
+        x, w = torch.randn(rows * length, dtype=torch.complex64), torch.ones(
+            rows * length
+        )
+        first = drive(card, STRIDED, rows, length, x, w)
         news(card, _choices.hear)
         for n in range(times):
             card.card_is_behind(int(n < behind))
-            assert torch.equal(drive(card, STRIDED, rows, 32, x, w), first)
+            assert torch.equal(drive(card, STRIDED, rows, length, x, w), first)
             news(card, _choices.hear)
         card.card_takes(COSTS())
         return made
@@ -321,6 +326,7 @@ def three(tmp_path_factory):
     for i in range(3):
         to = out / f"started{i}.so"
         flags = ["-shared", "-fPIC", "-fvisibility=hidden", "-o", str(to)]
+        flags += card_on_host.LOADABLE
         built = [card_on_host.COMPILER, str(out / "started.cpp"), *flags]
         subprocess.run(built, check=True)
         libs.append(ctypes.CDLL(str(to)))
@@ -438,6 +444,7 @@ def test_a_solvers_loop_starts_them_itself(three, monkeypatch):
 
     if _runtime.solver_library("cpu") is None:
         pytest.skip("the solvers are not built")
+    monkeypatch.setenv("MRLANG_COMPOSED", "0")  # listed kernels, not passes
     monkeypatch.setattr(_runtime, "line_libraries", lambda: three)
     g = torch.Generator().manual_seed(3)
     maps = torch.randn(3, 12, 10, dtype=torch.complex64, generator=g)

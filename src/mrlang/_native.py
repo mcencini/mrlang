@@ -22,9 +22,9 @@ from typing import NamedTuple
 
 import torch
 
-from . import _apply, _call, _lattice, _priors, _runtime, _stream
+from . import _apply, _call, _composed, _items, _lattice, _priors, _runtime, _stream
 from ._algebra import Identity, Zero, _Block, _Scale
-from ._autograd import plain
+from ._autograd import plain, plain_tensor
 from ._field import Strained
 from ._linop import (
     FFT,
@@ -62,7 +62,11 @@ MAX_ARGS, MAX_RANK = 160, 8
 class Gather(ctypes.Structure):
     """A weight in another order of its axes.  Mirrors runtime/solvers.h."""
 
-    _fields_ = [(n, ctypes.c_int64) for n in ("at", "rank", "bytes", "unit", "dims")]
+    _fields_ = [
+        *((n, ctypes.c_int64) for n in ("at", "rank", "bytes", "unit", "dims")),
+        ("times", ctypes.c_void_p),
+        ("by", ctypes.c_int64 * MAX_RANK),
+    ]
 
 
 class _Number(ctypes.Union):
@@ -156,18 +160,31 @@ class Pool:
     def lent(self, unused):
         """Within, the arrays at the places ``unused``, and those that operators work
         in, give their memory back to PyTorch; what is in them is lost."""
-        some = [(i, self.at(i)) for i in (*unused, *self.between)]
-        size = [b.untyped_storage().nbytes() for _, b in some]  # some share theirs
-        some = [one for one, n in zip(some, size, strict=True) if n >= LENT]
-        size = [n for n in size if n >= LENT]
-        for _, b in some:
-            b.untyped_storage().resize_(0)
+        # The list may place a prior's room over several of the solver's
+        # vectors.  Lending a view would resize their common storage; even a
+        # second resize to the same size may move it again.  Lend it once, only
+        # if all of its current views are idle, and refresh every pointer.
+        idle = set(unused) | self.between
+        groups = {}
+        for i in range(len(self.buffers)):
+            b = self.at(i)
+            storage = b.untyped_storage()
+            if storage.nbytes() >= LENT:
+                _, views = groups.setdefault(storage._cdata, (storage, []))
+                views.append((i, b))
+        held = []
         try:
+            for storage, views in groups.values():
+                if all(i in idle for i, _ in views):
+                    size = storage.nbytes()
+                    storage.resize_(0)
+                    held.append((storage, size, views))
             yield
         finally:
-            for (i, b), n in zip(some, size, strict=True):
-                b.untyped_storage().resize_(n)
-                self._pointers[i] = b.data_ptr()
+            for storage, size, views in held:
+                storage.resize_(size)
+                for i, b in views:
+                    self._pointers[i] = b.data_ptr()
 
     def at(self, i: int) -> torch.Tensor:
         """The array that is number ``i`` now."""
@@ -246,19 +263,30 @@ def _scattered(step, held: list) -> tuple[list[int], int] | None:
         return None
     words = _call.blank(step.op.ishape)
     for w in step.weights:
+        if isinstance(w, Scattered):
+            held.append(w.times)
         w = w.view if isinstance(w, Scattered) else resolved(w)
         held.append(w)
         words += _call.memref(w) if isinstance(w, torch.Tensor) else [int(w)]
     return words + _call.blank(step.op.oshape), len(words)
 
 
+def _gathers(w: Scattered, at: int) -> Gather:
+    """What brings ``w``, the argument from number ``at`` on, into order."""
+    v, pair = w.view, int(not w.view.is_complex())
+    size = v.element_size()
+    found = Gather(at, v.dim() - pair, size * (1 + pair), size, v.dim())
+    if w.times is not None:
+        found.times = w.times.data_ptr()
+        found.by[: v.dim() - pair - 1] = w.times.stride()
+    return found
+
+
 def _gather(step) -> Gather:
     at = 3 + 2 * len(step.op.ishape)
     for w in step.weights:
         if isinstance(w, Scattered):
-            v, pair = w.view, int(not w.view.is_complex())
-            size = v.element_size()
-            return Gather(at, v.dim() - pair, size * (1 + pair), size, v.dim())
+            return _gathers(w, at)
         w = resolved(w)
         at += 3 + 2 * w.dim() if isinstance(w, torch.Tensor) else 1
     raise AssertionError("no scattered weight")
@@ -288,12 +316,12 @@ def _moves(step, words: list[int], slot: int) -> list[int] | None:
                 return None
             if g.weights.dim() - 1 >= rank - 1:
                 return None
-            along[g.weights.data_ptr()] = -1
+            along[plain_tensor(g.weights).data_ptr()] = -1
         elif isinstance(g, Multiply):
             w = resolved(fleeting(g) or g.weights)
             at = w.dim() - bool(g.pairs) - rank
             alike = at < 0 or w.shape[at] == 1
-            along[w.data_ptr()] = -1 if alike else at
+            along[plain_tensor(w).data_ptr()] = -1 if alike else at
         else:
             return None
     moves = [0] * len(words)
@@ -310,7 +338,7 @@ def _moves(step, words: list[int], slot: int) -> list[int] | None:
         if not isinstance(w, torch.Tensor):
             at += 1
             continue
-        axis = along.get(w.data_ptr())
+        axis = along.get(plain_tensor(w).data_ptr())
         if axis is None:
             return None
         if axis >= 0:
@@ -356,6 +384,7 @@ class Program:
         single = pool.dtype == torch.complex64 and self.device.type == "cpu"
         self._tune = host_settings() if single else None  # of the line kernels
         self._pieces: set[int] = set()  # steps on parts of arrays
+        self._series = False  # whether they are those of one image of many
         self._closed = False  # whether steps read arrays that only they know of
         first = len(pool.buffers)
         if isinstance(op, LinearOperator):
@@ -378,9 +407,25 @@ class Program:
             op._as_steps(self, x, y)  # it knows its own
             return
         op = _lattice.stand_in(op, self.device, self.pool.dtype)
+        if self.pool.dtype == torch.complex64:
+            found = _items.apart(op, self.device)
+            if found is not None and found.block is not None:
+                self._series = True  # an image after the other
+                self._add(found.block, x, y)
+                self._series = False
+                return
+            from . import _places  # made on top of this
+
+            if _places.alone_in_solves(op, self.device, self._series):
+                self._through(op, x, y, "runs a few places at a time")
+                return
         apart = _apply._parts(op, self.device, self.pool.dtype) is not None
         split = None if apart else _stream.find_split(op)
-        if split is not None and not _stream.choose(split, self.device).whole:
+        if split is not None:  # passes hold little by themselves, as outside a solver
+            passes = _composed.chosen(op, self.device, self.pool.dtype)
+            if passes is not None:
+                split = _composed.allowed(op, passes, self.device)
+        if split is not None and not _stream.whole(split, self.device):
             self._through(op, x, y, "runs in slabs")
             return
         plan = _apply._plan(op, self.device, self.pool.dtype)
@@ -389,15 +434,20 @@ class Program:
         if not steps:
             self._combine(SCALE, 1.0, x, y, op.oshape)
         last, at = len(steps) - 1, x
+        # Of the arrays between them every other one is ``y``, where it is as large: so
+        # there is one beside it at a time, however many steps there are.
+        size = math.prod(op.oshape)
         for i, step in enumerate(steps):
-            to = y if i == last else self.pool.temporary(step.op.oshape)
+            alike = x != y and math.prod(step.op.oshape) == size
+            every_other = (last - i) % 2 == 0 and alike
+            to = y if i == last or every_other else self.pool.temporary(step.op.oshape)
             if same(step.op, op) or not (
                 _apply._is_part(step) or isinstance(step.op, _Block)
             ):
                 self._one(step, at, to)
             else:
                 self._add(step.op, at, to)
-            if at >= 0 and i:
+            if at >= 0 and i and at != y:
                 self.pool.free.append(at)
             at = to
 
@@ -409,8 +459,31 @@ class Program:
             self._combine(SCALE, op.value, x, y, op.ishape)
         elif _apply._native(op):
             _apply._check_precision(op, self.pool.dtype)
+            if (called := getattr(op, "called", None)) is not None:
+                fn, words, slot = called  # passes on a processor
+                apart = op.by_places()
+                gathered = None
+                if apart is not None:
+                    fn, words, slot, moves, gathered, _ = apart
+                if gathered is not None:
+                    gather = _gathers(gathered, len(words))
+                    words = [*words, *_call.memref(gathered.view)]
+                    moves = moves + [0] * (len(words) - len(moves))
+                self.call(ctypes.cast(fn, ctypes.c_void_p), words, slot, x, y, keep=op)
+                if apart is not None:
+                    self._each(op.ishape, moves, None if gathered is None else gather)
+                tune = self._tune and ctypes.cast(self._tune, ctypes.c_void_p)
+                self.steps[-1].tune = tune
+                return
             if getattr(op, "_into", False):  # writes where the loop wants it
                 self.direct.add(len(self.steps))
+            alone = (x, y) == (INPUT, OUTPUT) and self.pool.dtype == torch.complex64
+            if (
+                alone
+                and self.device.type == "cuda"
+                and isinstance(op, _composed.Composed)
+            ):
+                self.ends = Ends()  # the last pass may have a solver's sums
             self._host(op._apply_native, x, y, repr(op), op)
         else:
             self._kernel(step, x, y)
@@ -562,13 +635,15 @@ class Program:
         """Has the kernel just added run a place at a time, where it can."""
         if moves is None:
             return
-        shape = step.op.ishape
+        self._each(step.op.ishape, moves, _gather(step) if scattered else None)
+
+    def _each(self, shape, moves: list[int], gather: Gather | None) -> None:
         last = self.steps[-1]
         last.moves = (ctypes.c_int64 * len(moves))(*moves)
         last.shape = (ctypes.c_int64 * len(shape))(*shape)
         last.rank = len(shape)
-        if scattered:
-            last.gather = ctypes.pointer(_gather(step))
+        if gather is not None:
+            last.gather = ctypes.pointer(gather)
 
     def call(
         self, fn, words: list[int], slot: int, x: int, y: int, keep=None, plain=None
@@ -663,29 +738,76 @@ class Layout(ctypes.Structure):
         ("joint", ctypes.c_int64 * 2),
         ("joint_stride", ctypes.c_int64 * 2),
         ("pairs", ctypes.c_int64),
+        ("where", ctypes.c_void_p),
+        ("wheres", ctypes.c_int64),
+        ("narrow", ctypes.c_int64),
     ]
 
 
 def layout(
-    shape: Sequence[int], joint: Sequence[int], pairs: bool = False
+    shape: Sequence[int],
+    joint: Sequence[int],
+    pairs: bool = False,
+    where: torch.Tensor | None = None,
 ) -> Layout | None:
     """How to walk a contiguous array of ``shape`` in groups of the entries
     along the axes ``joint``; None when that takes more than two loops each.  With
-    ``pairs`` an entry is two real numbers, each with a magnitude of its own.  Not to
-    be written into: it is made once."""
-    return _layout_of(tuple(shape), tuple(joint), pairs)
+    ``pairs`` an entry is two real numbers, each with a magnitude of its own.
+    ``where``: factors of the threshold, see ``factors``.  Not to be written into: it
+    is made once."""
+    if where is None:
+        return _layout_of(tuple(shape), tuple(joint), pairs)
+    count = where.numel() // (2 if pairs else 1)
+    found = _layout_of(tuple(shape), tuple(joint), pairs, count)
+    if found is not None:
+        found = Layout.from_buffer_copy(found)
+        found.where, found.wheres = where.data_ptr(), count
+        found.narrow, found.held = where.dtype == torch.bfloat16, where
+    return found
+
+
+def factors(
+    where: torch.Tensor, shape: Sequence[int], joint: Sequence[int]
+) -> torch.Tensor:
+    """``where``, which broadcasts with an array of ``shape``, written out for the last
+    axes of it from the first on along which it varies."""
+    rank = len(shape)
+    w = where.reshape((1,) * (rank - where.dim()) + tuple(where.shape))
+    own = [n if d == 1 else d for n, d in zip(shape, w.shape, strict=True)]
+    if w.dim() != rank or own != list(shape):
+        raise ValueError(
+            f"where: factors of shape {tuple(where.shape)} do not fit {tuple(shape)}"
+        )
+    if any(w.shape[a % rank] != 1 for a in joint):
+        raise ValueError(
+            "where: entries that are shrunk together, those of the joint axes and of all "  # noqa: E501
+            "directions, have one factor"
+        )
+    lead = next((a for a in range(rank) if w.shape[a] != 1), rank - 1)
+    tail = tuple(shape[lead:])
+    return w.reshape(w.shape[lead:]).expand(tail).contiguous()
+
+
+def layout_of(prior, shape: Sequence[int], pairs: bool = False) -> Layout | None:
+    """``layout`` for a prior that is a soft threshold, ``Tangent`` included."""
+    joint = _joint(prior, len(shape))
+    if prior.where is None:
+        return layout(shape, joint, pairs)
+    whole = (*shape[:-1], 2 * shape[-1]) if pairs else tuple(shape)
+    return layout(shape, joint, pairs, prior._factors(whole, joint))
 
 
 @functools.lru_cache(256)
 def _layout_of(
-    shape: tuple[int, ...], joint: tuple[int, ...], pairs: bool
+    shape: tuple[int, ...], joint: tuple[int, ...], pairs: bool, count: int = 0
 ) -> Layout | None:
+    """``count``: a loop ends after so many entries, those there are factors for."""
     joint = {a % len(shape) for a in joint}
     runs: list[list[int]] = []  # [joint or not, size, stride], innermost first
     stride = 1
     for a in reversed(range(len(shape))):
         if shape[a] != 1:
-            if runs and runs[-1][0] == (a in joint):
+            if runs and runs[-1][0] == (a in joint) and stride != count:
                 runs[-1][1] *= shape[a]
             else:
                 runs.append([a in joint, shape[a], stride])
@@ -702,7 +824,7 @@ def _layout_of(
     return out
 
 
-def shrink(x: torch.Tensor, t: float, joint: Sequence[int]) -> bool:
+def shrink(x: torch.Tensor, t: float, joint: Sequence[int], where=None) -> bool:
     """Shrink ``x`` in place as the solvers do, on a processor: PyTorch takes
     the norm along an outer axis one entry at a time.  False: not done."""
     wide = x.dtype is torch.complex128
@@ -711,7 +833,10 @@ def shrink(x: torch.Tensor, t: float, joint: Sequence[int]) -> bool:
     wrapped = torch._C._functorch.is_functorch_wrapped_tensor(x)
     if wrapped or x.is_conj() or not x.is_contiguous():
         return False
-    lib, how = _runtime.solver_library("cpu", wide), layout(x.shape, joint)
+    if where is not None:
+        where = factors(where, x.shape, joint)
+    lib = _runtime.solver_library("cpu", wide)
+    how = layout(x.shape, joint, where=where)
     if lib is None or how is None:
         return False
     if x.numel():
@@ -823,11 +948,14 @@ class ProxStep:
             c.shape[: c.rank] = self.shape
         kind = type(prior)
         if kind in (P.L1, P.TotalVariation):
-            joint = prior.joint_axes if kind is P.L1 else prior._joint(c.rank)
-            self._soft(PROX_SOFT, joint)
+            self._soft(PROX_SOFT, layout_of(prior._on_device(pool.device), self.shape))
         elif kind is P.Tangent:
-            self._soft(PROX_TANGENT, prior.joint_axes)
-            c.point = prior.point.data_ptr()
+            self._soft(PROX_TANGENT, layout_of(prior, self.shape))
+            # What the shrinkage returned is read as it is, its halves are not.
+            result = prior.after is not None and not prior.unit
+            self.point = prior.kept if result else prior.point
+            c.point = self.point.data_ptr()
+            c.high = prior.weight * prior.after if result else 0.0
         elif kind is P.Slope:
             self._slope(pool, turns, skip, coefficients)
             return
@@ -842,7 +970,7 @@ class ProxStep:
             c.kind, c.weight, c.high = PROX_BOX, float(prior.low), float(prior.high)
             return
         elif kind is P.Ball and _number(prior.radius) and float(prior.radius) > 0:
-            self._soft(PROX_BALL, prior.joint_axes)
+            self._soft(PROX_BALL, layout(self.shape, prior.joint_axes))
             c.weight = float(prior.radius)
             return
         elif found := pieces(prior, self.shape):
@@ -921,12 +1049,11 @@ class ProxStep:
             self.c.ahead = prior.ahead
             self.c.coefficients = room
 
-    def _soft(self, kind: int, joint, shape=None) -> None:
-        found = layout(shape or self.shape, joint)
+    def _soft(self, kind: int, found: Layout | None) -> None:
         if found is None:
             self.why = "its joint axes alternate with the others too often"
         else:
-            self.c.kind, self.c.layout = kind, found
+            self.c.kind, self.c.layout, self._held = kind, found, found
 
     def _draws(self, turns: int, skip: bool, draw: Callable[[], list[int]]) -> None:
         """The random shifts of every application, drawn ahead."""
@@ -1005,7 +1132,7 @@ class ProxStep:
         if c.rank > MAX_RANK or lib is None:
             self.why = "it has too many axes" if lib else "its module is not built"
             return
-        self._soft(PROX_WAVELET, prior.joint_axes, W.oshape)
+        self._soft(PROX_WAVELET, layout(W.oshape, prior.joint_axes))
         if c.kind == PROX_HOST:
             return
         fn = getattr(lib, f"mrlang_{self.kind}_wavelet")
@@ -1141,7 +1268,7 @@ class System(ctypes.Structure):
 Parts._fields_ = [
     ("system", ctypes.POINTER(System)),
     *[(n, ctypes.c_int64) for n in ("count", "size")],
-    *[(n, ctypes.c_int64 * 4) for n in ("shape", "stride")],
+    *[(n, ctypes.c_int64 * 4) for n in ("shape", "stride", "near")],
     *[(n, ctypes.c_void_p) for n in ("maps", "room")],
     *[(n, ctypes.c_int64 * 4) for n in ("maps_shape", "maps_stride")],
     ("fill", _FILL),
@@ -1189,14 +1316,18 @@ def parts_of(places, pool: Pool, turn: Callable | None = None) -> Parts:
     """How the image, and the coil maps if there are any, lie apart; ``turn``: what
     else to do when the places from ``first`` on have their turn."""
     flat, room, c = places.flat, places.maps, Parts()
-    stride = torch.empty(flat.shape, device="meta").stride()
     c.count, c.size = places.count, places.size
-    ones = 4 - len(flat.order)
+    ones = 4 - len(flat.image)
     size = (places.size, *flat.image[1:])
     # The places first, then ones, then what is left of the image.
     c.shape[:] = (size[0], *(1,) * ones, *size[1:])
-    far = [stride[a] for a in flat.order]
+    far = getattr(flat, "far", None)
+    if far is None:
+        stride = torch.empty(flat.shape, device="meta").stride()
+        far = [stride[a] for a in flat.order]
     c.stride[:] = (far[0], *(0,) * ones, *far[1:])
+    near = getattr(flat, "near", None) or torch.empty(size, device="meta").stride()
+    c.near[:] = (near[0], *(0,) * ones, *near[1:])
     plain = room is not None and places.phase is None and flat.kernels is None
     # C++ copies single precision, and leaves maps in another to PyTorch.
     single = plain and not flat.pairs and flat.maps.dtype == torch.complex64
@@ -1213,7 +1344,7 @@ def parts_of(places, pool: Pool, turn: Callable | None = None) -> Parts:
     return c
 
 
-EACH_LIST, EACH_PARTS, EACH_LARGEST = range(1, 4)
+EACH_LIST, EACH_PARTS, EACH_LARGEST, EACH_PRODUCT = range(1, 5)
 
 
 class Each(ctypes.Structure):
@@ -1227,6 +1358,7 @@ class Each(ctypes.Structure):
         *[(n, ctypes.c_int64) for n in ("images", "n")],
         ("tol", ctypes.c_double),
         ("iters", ctypes.c_int64),
+        ("most", ctypes.c_double),
     ]
 
 
@@ -1381,8 +1513,8 @@ def noise(like: torch.Tensor, seed: int = 0) -> torch.Tensor:
     return r.to(like.device).to(like.dtype)
 
 
-def lanczos(normal, r: torch.Tensor, iters: int, launch=None) -> float:
-    """See ``_solvers.max_eig``.  Overwrites ``r``, but for a ``launch`` that runs
+def lanczos(normal, r: torch.Tensor, iters: int, most=0.0, launch=None) -> float:
+    """See ``_solvers.top``.  Overwrites ``r``, but for a ``launch`` that runs
     other parts from it, whose result it is."""
     first = r if launch is None else torch.empty_like(r)
     x = r.new_empty(0) if launch is None else torch.zeros_like(r)
@@ -1392,7 +1524,7 @@ def lanczos(normal, r: torch.Tensor, iters: int, launch=None) -> float:
     if launch is not None:
         system = System(ctypes.pointer(s), None, 0, 0.0, 0.0, -1, -1)
         return launch(pool, system, r, iters)
-    return _launch("lanczos", pool, ctypes.byref(s), r.numel(), iters)
+    return _launch("lanczos", pool, ctypes.byref(s), r.numel(), iters, most)
 
 
 def coefficients(prior, shape) -> tuple[int, ...] | None:
@@ -1438,29 +1570,30 @@ def _joint(prior, ndim: int) -> tuple[int, ...]:
     return prior.joint_axes if joint is None else joint(ndim)
 
 
-def one_array(prior, g, balance, like: torch.Tensor) -> bool:
+def one_array(prior, g, balance, like: torch.Tensor, pairs: bool = False) -> bool:
     """Whether ADMM holds one array for this prior instead of two: see ``Shared``
     in runtime/common/differences.h.  Its proximal step then takes a few operations an
     entry, on the image or on finite differences of it; and the residuals,
-    which need both apart, are not wanted."""
+    which need both apart, are not wanted.  ``pairs``: see ``in_pairs``."""
     from . import priors as P
 
     if balance is not None and balance.wanted:
         return False
     if g is None:
         if type(prior) in (P.L1, P.Tangent):
-            return layout(like.shape, prior.joint_axes) is not None
+            return layout_of(prior, like.shape, pairs) is not None
         return type(prior) in (P.L2, P.NonNegative)
     if type(g) is Strained:
         found = pieces(prior, g.oshape) or [(0, g.oshape, prior)]
         return grid(like.shape, g) is not None and all(
-            type(p) in (P.L1, P.Tangent) and layout(part, p.joint_axes) is not None
+            type(p) in (P.L1, P.Tangent) and layout_of(p, part) is not None
             for _, part, p in found
         )
     if type(prior) not in (P.TotalVariation, P.Tangent) or type(g) is not Gradient:
         return False
-    joint = _joint(prior, len(g.oshape))
-    return grid(like.shape, g) is not None and layout(g.oshape, joint) is not None
+    if grid(like.shape, g) is None:
+        return False
+    return layout_of(prior, g.oshape, pairs) is not None
 
 
 def in_pairs(prior, g, balance, like: torch.Tensor) -> bool:
@@ -1477,7 +1610,7 @@ def in_pairs(prior, g, balance, like: torch.Tensor) -> bool:
         joint = prior.joint_axes if g is None else _joint(prior, ndim)
         if (ndim - 1) in {a % ndim for a in joint}:
             return False  # both numbers count for one magnitude
-    return one_array(prior, g, balance, like)
+    return one_array(prior, g, balance, like, pairs=True)
 
 
 #: More iterations than this ask for more digits than halves have: in directions that
@@ -1490,7 +1623,25 @@ def halves() -> bool:
     return os.environ.get("MRLANG_HALVES", "") != "0"
 
 
-def halved(prior, g, balance, like: torch.Tensor, rough: bool) -> bool:
+class Rough(NamedTuple):
+    """An array of this shape in halves of one unit (``Halved`` in halves.h)."""
+
+    tensor: torch.Tensor
+    unit: float
+    shape: tuple[int, ...]
+
+    def wide(self) -> torch.Tensor:
+        at = self.tensor
+        made = torch.empty(self.shape, dtype=at.dtype, device=at.device)
+        halves = torch.view_as_real(at).view(torch.float16).flatten()
+        numbers = torch.view_as_real(made).flatten()
+        numbers = numbers.copy_(halves[: numbers.numel()]).mul_(self.unit)
+        return torch.view_as_complex(numbers.view(*self.shape, 2))
+
+
+def halved(
+    prior, g, balance, like: torch.Tensor, rough: bool, pairs: bool = False
+) -> bool:
     """Whether that one array is in half precision (runtime/common/halves.h): that of
     total variation, plain or generalized, with one or more images a direction, for a
     ``rough`` solve: nobody sees that array, and there are at most ``ROUGH`` iterations.
@@ -1498,11 +1649,11 @@ def halved(prior, g, balance, like: torch.Tensor, rough: bool) -> bool:
     is one image, whose errors are the result's: there it stays as it is."""
     if g is None or not rough or like.dtype != torch.complex64:
         return False
-    return halves() and one_array(prior, g, balance, like)
+    return halves() and one_array(prior, g, balance, like, pairs)
 
 
 def movable(
-    priors, G, balance, x0, precond, like, rough=False
+    priors, G, balance, x0, precond, like, rough=False, pairs=False
 ) -> tuple[list, list[float]]:
     """The arrays of ADMM that only its own passes touch, least used first,
     and their sizes as a multiple of the image.
@@ -1515,7 +1666,7 @@ def movable(
     if balance.wanted:  # G^H u and G^H z are taken of all of them
         return [], []
     each = list(enumerate(zip(G, priors, strict=True)))
-    single = {j for j, (g, p) in each if one_array(p, g, balance, like)}
+    single = {j for j, (g, p) in each if one_array(p, g, balance, like, pairs)}
     found = [
         ("u", j)
         for j, g in enumerate(G)
@@ -1539,7 +1690,7 @@ def movable(
         if type(k) is tuple:
             g, p = G[k[1]], priors[k[1]]
             n = 1.0 if g is None else math.prod(g.oshape) / max(like.numel(), 1)
-            n *= 0.5 if halved(p, g, balance, like, rough) else 1.0
+            n *= 0.5 if halved(p, g, balance, like, rough, pairs) else 1.0
         sizes.append(n)
     return found, sizes
 
@@ -1642,6 +1793,7 @@ def gauss_newton(
 
     real, valued = not x0.is_complex(), damping > 0 or search
     framed = problem.framed is not None and damping == 0
+    partly = not framed and problem.partly(x0) is not None
     dtype = (problem.y if framed else problem.b).dtype
 
     def vector(v: torch.Tensor) -> torch.Tensor:
@@ -1651,17 +1803,18 @@ def gauss_newton(
     pool = Pool([torch.empty_like(x) for _ in range(4)])
     room = -1 if shrinks is None else _loops.shares(shrinks.prior, pool, x)
     at_x, at_b, at_s, at_n, size, width = pool.add(x), -1, -1, -1, 0, 0
-    if not framed:
+    if not (framed or partly):
         b = vector(problem.b)
         size, width = b.numel(), b.element_size()
         at_b, at_s = pool.add(b), pool.new(b.shape)
         at_n = at_s if problem.E is None else pool.new(b.shape)
     at_c = -1 if centre is None else pool.add(vector(centre))
-    held = pool.new(x.shape) if valued or (framed and shrinks) else -1
+    apart = framed or partly
+    held = pool.new(x.shape) if valued or (apart and shrinks) else -1
     lands = held if shrinks else 1  # the gradient, where cg expects it
     at_z = -1 if precond is None else CG_Q
     points, kept = (Point * 2)(), [{}, {}]
-    if framed and not (shrinks or search):
+    if apart and not valued and not shrinks:
         held = lands
     encoding = None if at_s == at_n else Program(problem.E.N, pool)
     whole = (_Program * 1)()
@@ -1689,6 +1842,19 @@ def gauss_newton(
             # stays as it is until the next derivative, but not in a search.
             holds = search if framed else derivative
             v = v.real.clone() if real else v.clone() if holds else v
+            if partly:
+                if derivative:
+                    k.clear()
+                normal = problem.partly(v)
+                gradient, value = normal.compare(problem.b, bool(derivative), valued)
+                run.misfit = energy + value
+                if derivative:
+                    pool.at(lands).copy_(gradient)
+                    k["J"], k["normal"] = normal.J, normal
+                    k["programs"] = [Program(normal, pool)]
+                    points[i].normal = k["programs"][0].struct()
+                    refresh()
+                return
             if framed:
                 # The last derivative goes before there is another.  (A structure
                 # of ctypes holds on to what a pointer had before a None.)
@@ -2161,6 +2327,23 @@ def unhalve(half: torch.Tensor, shape) -> torch.Tensor:
     x = torch.empty(shape, dtype=torch.complex64, device=half.device)
     _converted("unhalve", half, x, x.numel())
     return x
+
+
+def in_halves(x: torch.Tensor) -> tuple[torch.Tensor, float]:
+    """``x`` with pairs of halves, and the unit they are multiples of: for ``Halved``
+    in runtime/common/halves.h.  With one unit for all, small entries keep their digits
+    down to 1e-9 of the largest."""
+    parts = torch.view_as_real(x)
+    low, high = parts.aminmax()
+    unit = float(torch.maximum(-low, high)) / 65504 or 1.0
+    out = torch.empty(parts.shape, dtype=torch.float16, device=x.device)
+    for a, b in zip(parts, out, strict=True):  # not a second array of singles
+        b.copy_(a / unit)
+    return out, unit
+
+
+def from_halves(half: torch.Tensor, unit: float) -> torch.Tensor:
+    return torch.view_as_complex(half.float().mul_(unit))
 
 
 def _converted(name: str, given: torch.Tensor, out: torch.Tensor, n: int) -> None:

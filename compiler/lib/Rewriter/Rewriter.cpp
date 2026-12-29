@@ -11,7 +11,7 @@
 // first):
 //
 //   kind, adjoint, name, flags, rank of the input, rank of the output,
-//   rank of the weights, axis, and the real and imaginary parts of a number
+//   rank of the weights (without the axis of pairs), axis, and the real and imaginary parts of a number
 //   (doubles)
 //
 // For a non-uniform transform the last four are the number of axes it
@@ -28,7 +28,8 @@
 //
 // Pointwise weights have a bit in place of `axis` for each axis of the output
 // they are alike along, where that is of interest, and a matrix across an axis,
-// in the value after it, one for each axis of its weights.  Weights on a lattice have the axis of the lines in place of `axis` and the
+// in the value after it, one for each axis of its weights.  A step along the readout
+// has its axis there.  Weights on a lattice have the axis of the lines in place of `axis` and the
 // other one, or a negative number, as an integer after it.
 //
 // Terms side by side come one after the other, a factor of kind Term before
@@ -70,6 +71,8 @@
 // 22: the weights at this place between the operator after them and its adjoint, as that
 // operator writes them.
 // 23: as 3, with real weights in place of the mask and its adjoint.
+// 24: the convolution that the step at this place is, and how many weights are in its
+// function; then 5, the transform it takes, and the place of each of the weights.
 // Asked for planes (32): 17, the axis of the volume that goes to the front and
 // whether there is a zero-filling; then the places of the coil maps, the
 // transform, the zero-filling and each factor between.
@@ -111,6 +114,7 @@ enum Kind : int64_t {
   Kernels = 14, // GRAPPA
   Regular = 15, // weights on a lattice
   Bands = 16,   // slices excited together
+  Readout = 17, // a step along one axis that is a convolution of the image
 };
 enum Asked : int64_t {
   Normal = 1,
@@ -131,6 +135,8 @@ enum Flag : int64_t {
                   // number's imaginary part, can take it from between its adjoint
   Complex = 32,   // Multiply: Fixed, and not real
   Packed = 2,     // Mix
+  Few = 4,        // Mix: several rows, and too few columns for its normal matrix to
+                  // be the more to compute
   Isometry = 4,   // Opaque: A^H A is the identity
   Coisometry = 8, // Opaque: A A^H is
   Hermitian = 16, // Opaque: A is A^H
@@ -153,6 +159,7 @@ enum Flag : int64_t {
   Together = 2,
   OtherVaries = 4,
   LinesVary = 8,
+  Negative = 16,
   Moved = 1, // Bands: as in the dialect
   Even = 2,
 };
@@ -181,6 +188,7 @@ enum Made : int64_t {
   Times = 21,
   Carried = 22,
   Weighed = 23,
+  Convolved = 24,
 };
 
 struct Rewriter {
@@ -273,6 +281,17 @@ void answered(Value f, SmallVectorImpl<int64_t> &out, int64_t &count) {
     // The operator stands beside its weights, on their right.
     return say(Carried, placeOf(carried.getLoc()), 0);
   }
+  if (auto convolve = dyn_cast<ConvolveOp>(plain)) {
+    int64_t axes = 0;
+    for (int64_t axis : convolve.getAxes())
+      axes |= int64_t(1) << axis;
+    say(Convolved, placeOf(convolve.getReadout().getDefiningOp()->getLoc()),
+        convolve.getWeights().size());
+    say(Fourier, 0, axes << 1);
+    for (Value w : convolve.getWeights())
+      say(Given, placeOf(w.getDefiningOp()->getLoc()), 0);
+    return;
+  }
   if (isa<ZeroOp>(plain))
     return say(Nothing, 0, 0);
   if (auto sum = dyn_cast<SumOp>(plain)) {
@@ -317,7 +336,7 @@ void answered(Value f, SmallVectorImpl<int64_t> &out, int64_t &count) {
                (each.getOf().size() > 1) | each.getRepeat() << 1 |
                    each.getSum() << 2);
   } else if (auto nufft = dyn_cast<NufftOp>(plain)) {
-    if (nufft.getSizes().empty() && nufft.getBasis())
+    if (!nufft.getAlong().empty())
       return say(Along, placeOf(nufft.getLoc()), 0);
   } else if (auto pad = dyn_cast<PadOp>(plain)) {
     return say(Fill, pad.getCorner(), adjoint);
@@ -466,11 +485,16 @@ mrlang_cpu_rewrite(const int64_t *in, int64_t *out) {
                          : 0;
     auto weight = [&]() {
       Value &w = named[name];
-      if (!w)
-        w = weights.addArgument(
-            tensor(in[6], kind == Multiply && (flags & Complex) ? complex64 : real32, ones),
-            loc);
-      return w;
+      if (w)
+        return w;
+      RankedTensorType type =
+          tensor(in[6], kind == Multiply && (flags & Complex) ? complex64 : real32, ones);
+      if (kind == Multiply && (flags & Pairs)) { // re and im along an axis at the end
+        SmallVector<int64_t> sizes(type.getShape());
+        sizes.push_back(2);
+        type = RankedTensorType::get(sizes, real32);
+      }
+      return w = weights.addArgument(type, loc);
     };
     auto flag = [&](int64_t which) {
       return (flags & which) ? b.getUnitAttr() : UnitAttr();
@@ -490,6 +514,8 @@ mrlang_cpu_rewrite(const int64_t *in, int64_t *out) {
       f = b.create<MixOp>(loc, type, weight(), Value(),
                           b.getI64IntegerAttr(in[7]),
                           b.getBoolAttr(flags & Packed));
+      if (flags & Few)
+        f.getDefiningOp()->setAttr("few", b.getUnitAttr());
       break;
     case Fft: // two of other sizes are not one operator: hence the name
       f = b.create<FFTOp>(loc, type, b.getDenseI64ArrayAttr(bitsOf(in[6])),
@@ -512,7 +538,7 @@ mrlang_cpu_rewrite(const int64_t *in, int64_t *out) {
       f = b.create<NufftOp>(loc, type, weight(),
                             SmallVector<Value>(
                                 (flags & Unplanned) ? 0 : in[4] * 2, size),
-                            axes,
+                            /*along=*/ValueRange(), axes,
                             bitsOf(in[7]), bitsOf(in[8]), bool(flags & Basis),
                             bool(flags & Centered));
       break;
@@ -529,11 +555,15 @@ mrlang_cpu_rewrite(const int64_t *in, int64_t *out) {
       f = b.create<RegularOp>(loc, type, weight(), in[8], in[7],
                               bool(flags & Shifted), bool(flags & Together),
                               bool(flags & OtherVaries),
-                              bool(flags & LinesVary));
+                              bool(flags & LinesVary),
+                              bool(flags & Negative));
       break;
     case Bands:
       f = b.create<BandsOp>(loc, type, weight(), in[7], bool(flags & Moved),
                             bool(flags & Even));
+      break;
+    case Readout:
+      f = b.create<ReadoutOp>(loc, type, name, in[7]);
       break;
     case Units: {
       Value body = b.create<OpaqueOp>(loc, type, name, false, false, false,

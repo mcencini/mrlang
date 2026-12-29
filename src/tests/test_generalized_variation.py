@@ -7,7 +7,7 @@ import mrlang as mr
 import pytest
 import torch
 import torch.autograd.forward_ad as fwAD
-from mrlang import _layout, _native, _solvers
+from mrlang import _layout, _native, _pridu, _solvers, _tape
 from test_one_array import cards  # noqa: F401
 
 
@@ -236,3 +236,108 @@ def test_what_cannot_take_it_says_so():
         with pytest.raises(ValueError):
             run()
     assert "stays in C++" in _solvers.solver_plan(normal, prior, b)
+
+
+@pytest.mark.parametrize("scales", [None, (1.0, 0.2), (0.1, 0.3)])
+@pytest.mark.parametrize("beside", [(), ("tv",), ("tv", "tgv", "l1")])
+def test_where_the_largest_eigenvalue_with_a_field_lies(beside, scales):
+    """The steps of the primal-dual algorithm come from the frequencies of the
+    differences and the operator's own eigenvalue, where that is close enough."""
+    shape, axes = (6, 8), (0, 1)
+    made = {
+        "tv": lambda: P.TotalVariation(axes, 0.1),
+        "tgv": lambda: P.TotalGeneralizedVariation(axes, 0.1),
+        "l1": lambda: P.L1(0.1),
+    }
+    priors = [made[name]() for name in beside]
+    priors.append(P.TotalGeneralizedVariation(axes, 0.1, scales=scales))
+    G = [p.transform(shape) for p in priors]
+    g = torch.Generator().manual_seed(3)
+    d = torch.rand(shape, generator=g)
+    fields = [t for t in G if _pridu._strained(t)]
+    size = math.prod(shape)
+    basis = torch.eye(size * (1 + 2 * len(fields)), dtype=torch.complex64)
+    columns = []
+    for e in basis:
+        x, *v = e.view(-1, *shape).split([1, *[2] * len(fields)])
+        x, image, out = x[0], d**2 * x[0], []
+        for t in G:
+            if t is None:
+                image = image + x
+            elif not _pridu._strained(t):
+                image = image + t.N(x)
+        for t, one in zip(fields, v, strict=True):
+            both = t.gram(x, one)
+            image = image + both[0]
+            out.append(both[1:])
+        columns.append(torch.cat([image[None], *out]).reshape(-1))
+    exact = float(torch.linalg.eigvalsh(torch.stack(columns, 1))[-1])
+    least, most = _pridu._between(float(d.max() ** 2), G)
+    assert least * (1 - 1e-5) <= exact <= most * (1 + 1e-5)
+    assert least > 0.4 * most
+
+
+def test_an_eigenvalue_is_found_once():
+    """Not again because a product added what it made of the weights, but after they
+    were written into."""
+    weights, seen = torch.rand(6, 7), []
+    N = mr.Diagonal(weights).N
+
+    def make():
+        seen.append(1)
+        for f in N._factors():
+            vars(_solvers._plain(f)[0])["made"] = torch.ones(3)
+        return 2.0
+
+    for count, change in ((1, 0), (1, 0), (2, 1), (2, 0)):
+        if change:
+            weights.add_(1)
+        assert _solvers.kept(N, ("image",), make) == 2.0
+        assert len(seen) == count
+
+
+@pytest.mark.parametrize("prior", [P.TotalVariation, P.TotalGeneralizedVariation])
+def test_a_gradient_holds_the_duals_twice(monkeypatch, prior):
+    """Those of the point and their gradient, which each step of the backward pass moves
+    in its own memory.  The step before it makes the image alone."""
+    normal, b = problem((9, 6, 7))
+    prior, made, init = prior((-3, -2, -1), 0.05), [], _tape.Compiled.__init__
+
+    def seen(self, *args, **how):
+        init(self, *args, **how)
+        made.append(self)
+
+    monkeypatch.setattr(_tape.Compiled, "__init__", seen)
+    duals = prior.transform(tuple(b.shape)).oshape
+    want = b.clone().requires_grad_()
+    x = mr.pridu(normal, want, prior, iters=12)
+    ahead = len(made)
+    assert [run.cells.count(tuple(duals)) for run in made] == [1] * ahead
+    (got,) = torch.autograd.grad(x.abs().square().sum(), want)
+    assert len(made) > ahead
+    assert all(run.cells.count(tuple(duals)) <= 2 for run in made)
+    block = mr.PRIDUBlock(prior)
+    block.native = False
+    x = mr.FixedPoint(block, 12, 0.0)(normal, want)
+    (whole,) = torch.autograd.grad(x.abs().square().sum(), want)
+    assert rel(got, whole) < 1e-4
+
+
+@pytest.mark.parametrize("weight", [0.0, 0.05])
+def test_what_a_dual_takes_has_its_gradient(weight):
+    """With a weight that is learned, and one at which nothing is taken off."""
+    normal, b = problem((9, 6, 7))
+    found = []
+    for native in (True, False):
+        lam = torch.tensor(weight, requires_grad=True)
+        at = b.clone().requires_grad_()
+        block = mr.PRIDUBlock(P.TotalGeneralizedVariation((-3, -2, -1), lam))
+        block.native = native
+        x = mr.Unrolled(block, 3)(normal, at)
+        found.append(
+            torch.autograd.grad(x.abs().square().sum(), (at, lam), allow_unused=True)
+        )
+    (got, by), (want, more) = found
+    assert rel(got, want) < 1e-5
+    # Without a weight PyTorch's way has no step that the weight is in.
+    assert (weight == 0 and more is None) or abs(by - more) < 1e-3 * want.norm()

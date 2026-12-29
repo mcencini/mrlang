@@ -139,7 +139,7 @@ def test_other_compositions(device):
     assert rel(op.H.H(x), expected) < 2e-6
 
 
-def test_the_plan_is_stated_and_is_what_runs():
+def test_the_plan_is_stated_and_is_what_runs(monkeypatch):
     x, _, maps, mask = problem((4, 64, 48), "cpu")
     A = sense(maps, mask)
     assert "1 fused kernel" in A.N.plan()
@@ -158,6 +158,7 @@ def test_the_plan_is_stated_and_is_what_runs():
         after["fft_unfolded"] == before["fft_unfolded"]
     )  # even sizes: centering folded
 
+    monkeypatch.setenv("MRLANG_COMPOSED", "0")  # the kernel of the catalog
     x, _, maps, mask = problem((3, 15, 20), "cpu")
     A = sense(maps, mask)
     assert "odd FFT size" in A.N.plan() and "1 fused kernel" in A.N.plan()
@@ -170,22 +171,32 @@ def test_the_plan_is_stated_and_is_what_runs():
     )  # odd sizes: still nothing left to the FFT kernel
 
 
-def test_a_composition_outside_the_catalog_runs_unfused_and_says_so():
+@pytest.mark.parametrize("passes", [True, False])
+def test_a_composition_outside_the_catalog_says_what_it_runs(passes, monkeypatch):
+    if not passes:
+        monkeypatch.setenv("MRLANG_COMPOSED", "0")
+    before = mr.jit_compile_count()  # other tests of the process may ask for it
     g = torch.Generator().manual_seed(11)
     a = torch.randn(6, 10, dtype=torch.complex64, generator=g)
     x = torch.randn(6, 10, dtype=torch.complex64, generator=g)
     F = mr.FFT((6, 10), axes=(1,), centred=False)
     op = F @ mr.Diagonal(a) @ F.H @ mr.Diagonal(a) @ F
     plan = op.plan()
-    assert "5 kernels in sequence" in plan and "without fusion" in plan
+    from mrlang import _runtime
+
+    passes = passes and _runtime.cpu_lines() is not None
+    fused = "1 fused kernel" in plan and "passes put together" in plan
+    apart = "5 kernels in sequence" in plan and "without fusion" in plan
+    assert (fused, apart) == (passes, not passes)
     f = lambda v: torch.fft.fft(v, dim=1, norm="ortho")  # noqa: E731
     fi = lambda v: torch.fft.ifft(v, dim=1, norm="ortho")  # noqa: E731
     assert rel(op(x), f(a * fi(a * f(x)))) < 2e-6
-    assert mr.jit_compile_count() == 0  # nothing was compiled on this machine
+    assert mr.jit_compile_count() == before  # nothing was compiled on this machine
 
 
 def test_a_form_without_any_kernel_is_an_error_that_says_what_to_do(monkeypatch):
     monkeypatch.delenv("MRLANG_JIT", raising=False)
+    monkeypatch.setenv("MRLANG_COMPOSED", "0")  # passes take any such weights
     w = torch.zeros((2,) * 6, dtype=torch.complex64)
     with pytest.raises(mr.MissingKernel, match="tools/build_kernels.py"):
         mr.Diagonal(w, storage=torch.bfloat16)(w)
@@ -1952,6 +1963,21 @@ def test_phase_encode_tables_skip_the_readout_in_the_normal(device, monkeypatch)
     assert "1 fused kernel" in plan and "varies along 2 of" in plan
 
 
+@pytest.mark.parametrize("axes", [(0, 1), (0, 1, 2)])
+def test_weights_stored_as_pairs_keep_the_transforms_they_vary_along(axes, monkeypatch):
+    """Two numbers of 16 bits for a complex one are not an axis of the image."""
+    from mrlang import _linop
+
+    monkeypatch.setattr(_linop, "SKIP_CONSTANT_AXES", True)
+    g, shape = torch.Generator().manual_seed(12), (6, 5, 4)
+    w = torch.randn(6, 5, 1, dtype=torch.complex64, generator=g)
+    x = torch.randn(shape, dtype=torch.complex64, generator=g)
+    F = mr.FFT(shape, axes=axes)
+    want = F.H(w * F(x))
+    y = (F.H @ mr.Diagonal(w, shape, storage=torch.bfloat16) @ F)(x)
+    assert (y - want).norm() <= 1e-2 * want.norm()  # what 16 bits leave
+
+
 @pytest.mark.parametrize("how", ["sets", "grid", "lines"])
 @pytest.mark.parametrize("every", ["frame", "sample"])
 @pytest.mark.parametrize("weighted", [False, True])
@@ -2025,6 +2051,30 @@ AROUND = pytest.mark.parametrize(
 )
 
 
+def _line_unit(op, tmp_path):
+    """What mri-emit-lines writes for ``op``, a file with the kernel ``k``, and its
+    weights.  None where there is no compiler."""
+    import pathlib
+    import subprocess
+
+    from mrlang._apply import form
+
+    root = pathlib.Path(__file__).resolve().parents[2]
+    opt = root / "build" / "compiler" / "mrlang-opt"
+    if not opt.exists():
+        return None
+    # Lengths that are not even too: the kernels here say what they do not take.
+    how = {"device": torch.device("cuda"), "dtype": torch.complex64}
+    text, weights = form(op, even=True, **how)
+    (tmp_path / "k.mlir").write_text(text.replace("@mrlang_kernel(", "@k("))
+    unit = tmp_path / "k.cu"
+    pipeline = f"builtin.module(func.func(mri-emit-lines{{output={unit}}}))"
+    run = [str(opt), str(tmp_path / "k.mlir"), f"--pass-pipeline={pipeline}"]
+    subprocess.run([*run, "-o", "/dev/null"], check=True)
+    assert unit.exists(), "the pass did not take this product"
+    return unit, weights
+
+
 def _host_line_kernel(op, tmp_path, define=(), more=()):
     """The kernel mri-emit-lines writes for ``op``, compiled for the CPU:
     the line templates (runtime/cuda/lines) run every block of a pass as one
@@ -2034,20 +2084,12 @@ def _host_line_kernel(op, tmp_path, define=(), more=()):
     import shutil
     import subprocess
 
-    from mrlang._apply import form
-
     root = pathlib.Path(__file__).resolve().parents[2]
-    opt = root / "build" / "compiler" / "mrlang-opt"
     cxx = shutil.which("c++") or shutil.which("g++")
-    if not opt.exists() or cxx is None:
+    made = None if cxx is None else _line_unit(op, tmp_path)
+    if made is None:
         return None
-    text, weights = form(op, device=torch.device("cuda"), dtype=torch.complex64)
-    (tmp_path / "k.mlir").write_text(text.replace("@mrlang_kernel(", "@k("))
-    unit = tmp_path / "k.cu"
-    pipeline = f"builtin.module(func.func(mri-emit-lines{{output={unit}}}))"
-    run = [str(opt), str(tmp_path / "k.mlir"), f"--pass-pipeline={pipeline}"]
-    subprocess.run([*run, "-o", "/dev/null"], check=True)
-    assert unit.exists(), "the pass did not take this product"
+    unit, weights = made
     # The same sources nvcc compiles for a card, as plain C++.
     lines = root / "runtime" / "cuda" / "lines"
     lib = tmp_path / "k.so"
@@ -3424,8 +3466,10 @@ def test_non_cartesian_items_share_one_coil_loop(spatial, low_memory, monkeypatc
     assert rel(E.N(x), each.N(x)) < 1e-5
     plan = E.N.plan()
     assert "not in the kernel catalog" not in plan
-    assert plan.count("[1 fused kernel]") == 2**n
-    assert each.N.plan().count("[1 fused kernel]") == 4 * 2**n
+    # A kernel for each set, or passes for them all.
+    for text, count in ((plan, 2**n), (each.N.plan(), 4 * 2**n)):
+        whole = ": 1 fused kernel" in text.split("\n")[0]
+        assert whole or text.count("[1 fused kernel]") == count
 
 
 @pytest.mark.parametrize("spatial", [(12, 16), (6, 8, 10)])
@@ -4003,7 +4047,7 @@ def test_generated_line_kernels_as_cpu_panels(shape, coils, kind, tmp_path):
     from mrlang._apply import _memref
     from mrlang._linop import Pad, resolved
 
-    if kind != "zero-filled" and any(n % 2 for n in shape):
+    if kind == "cartesian" and any(n % 2 for n in shape):
         pytest.skip("a centred transform is taken at even lengths")
     _runtime.runtime("cpu")  # the kernel binds to its transform and threads
     g = torch.Generator().manual_seed(31)
@@ -4032,9 +4076,46 @@ def test_generated_line_kernels_as_cpu_panels(shape, coils, kind, tmp_path):
     args = []
     for w in map(resolved, weights):
         args += _memref(w) if isinstance(w, torch.Tensor) else [ctypes_int(w)]
-    assert fn(*_memref(x), *args, *_memref(y)) == 0
+    before = torch.get_num_threads()
+    if coils:  # flat images of fewer coils are left to the plain kernel (worth_turns)
+        torch.set_num_threads(min(before, 2 * coils))
+    try:
+        assert fn(*_memref(x), *args, *_memref(y)) == 0
+    finally:
+        torch.set_num_threads(before)
     want = op(x)
     assert (y - want).norm() / want.norm() < 1e-5
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a card")
+@pytest.mark.parametrize("rank", [None, 3])
+def test_odd_lengths_run_inside_the_library_transform(rank, monkeypatch):
+    """A normal operator of odd lengths needs no phases for its centre: the function
+    is read half a period on (`_runtime.odd_kernel`)."""
+    from mrlang import _apply, _choices, _runtime
+
+    if _runtime.callback_lines() is None:
+        pytest.skip("cuFFT takes no callbacks here")
+    g = torch.Generator().manual_seed(36)
+    shape, how = (45, 63, 75), {}
+    mask = torch.rand(*(() if rank is None else (12,)), *shape, generator=g) < 0.3
+    if rank:
+        how["basis"] = torch.linalg.qr(torch.randn(12, rank, generator=g))[0].T
+    maps = torch.randn(3, *shape, dtype=torch.complex64, generator=g)
+    x = torch.randn(*(() if rank is None else (rank,)), *shape, dtype=torch.complex64)
+    want = mr.Sense(maps, mask=mask.float(), **how).N(x)
+    card = {k: v.cuda() for k, v in how.items()}
+    for way in ("callbacks", "0", None):
+        if way is None:
+            monkeypatch.delenv("MRLANG_LINES")
+        else:
+            monkeypatch.setenv("MRLANG_LINES", way)
+        N = mr.Sense(maps.cuda(), mask=mask.float().cuda(), **card).N
+        assert rel(N(x.cuda()).cpu(), want) < 1e-6
+        step = _apply._step(N, torch.device("cuda"), torch.complex64)
+        if way is not None:
+            assert getattr(step.fn, "inside", False) == (way == "callbacks")
+    assert _choices.mixed(N) == (rank or 1)
 
 
 @pytest.mark.parametrize("shape", [(6, 5, 75), (9, 75)])
@@ -4334,8 +4415,12 @@ def test_the_line_libraries_are_here():
     assert _runtime._passes_libraries() == [_runtime.fast_lines(), _runtime.lines()]
 
 
-def _as_on_card(points, adjoint, batch, image, samples, maps, weights, scale, add):
-    """``_Points.transform`` made of plain transforms."""
+def _as_on_card(
+    points, adjoint, batch, image, samples, maps, weights, scale, add, *, layout=None
+):
+    """``_Points.transform`` made of plain transforms for shared maps."""
+    # The bank layouts have their own explicit-sum references in test_nufft_on_host.
+    assert layout is None
     w = 1.0 if weights is None else weights
     if adjoint:
         each = torch.empty_like(maps)
@@ -4412,9 +4497,9 @@ def test_slabs_of_coils_of_a_nufft_add_into_the_answer(
     want = C.H(nufft.H(y)), C.H(nufft.H(nufft(C(x))))
     told, real = [], _Points.transform
 
-    def transform(self, adjoint, *given):
+    def transform(self, adjoint, *given, **kwargs):
         told.append((adjoint, given[-1]))
-        (real if library else _as_on_card)(self, adjoint, *given)
+        (real if library else _as_on_card)(self, adjoint, *given, **kwargs)
 
     monkeypatch.setattr(_Points, "transform", transform)
     slabs, rank = coils // slab, 2 if ranked else 1
@@ -4489,6 +4574,63 @@ def test_coil_transform_with_a_basis_on_a_card(coils):
     assert (B.H(y.cuda()).cpu() - A.H(y)).norm() < 1e-4 * A.H(y).norm()
 
 
+@pytest.mark.parametrize("kernel", ["adds", "slabs", "another", "elsewhere"])
+def test_units_are_summed_whatever_kernel_runs(kernel, monkeypatch):
+    """Of units that added into one answer, a later one goes in slabs, or by a kernel
+    that writes over the answer, or to an array of its own (random case 724055 on a
+    card).
+    With a processor's kernels in place of a card's."""
+    import dataclasses
+
+    from mrlang import _apply, _runtime, _stream
+
+    monkeypatch.setenv("MRLANG_COMPOSED", "0")  # passes go in no slabs
+    g = torch.Generator().manual_seed(5)
+    n, rank = 12, 2
+    traj = (torch.rand(4, 300, 3, generator=g) - 0.5) * n
+    basis = torch.randn(rank, 4, generator=g)
+    x = torch.randn(rank, n, n, n, dtype=torch.complex64, generator=g)
+    maps = torch.randn(3, n, n, n, dtype=torch.complex64, generator=g)
+    A = mr.NUFFT(traj, (3, rank, n, n, n), basis=basis, toeplitz="sets")
+    A._stream_sets = True
+    N = (A @ mr.Coils(maps, (rank, n, n, n))).N
+    assert type(N).__name__ == "_SetWalk" and len(N.makers) == 8
+    want = N._apply_native(x)
+    N.state[N._adds] = True  # as a card found it before
+    keeps, ran = [0], []
+    launched, choose = _apply._launched, _stream.choose
+
+    def fake(launch, device, x, out, spend, add):
+        if not keeps[0]:
+            return launched(launch, device, x, out, spend, add)
+        ran.append(kernel)
+        y = launched(launch, device, x, None, False, False)
+        fused = kernel == "adds" or len(ran) < 3
+        _runtime.LINE_CALLS["fused" if fused else "plain"] += 1
+        if fused:
+            return out.add_(y)
+        return out.copy_(y) if kernel == "another" else y
+
+    monkeypatch.setattr(_apply, "_launched", fake)
+    monkeypatch.setattr(_runtime, "LINE_CALLS", {"fused": 0, "plain": 0})
+    monkeypatch.setattr(_runtime, "tune_lines", lambda keep: keeps.__setitem__(0, keep))
+    monkeypatch.setattr(_runtime, "lines_mark", lambda: None)
+    monkeypatch.setattr(_runtime, "lines_marked", lambda stream=None: True)
+    if kernel == "slabs":
+
+        def in_slabs(*args, **kwargs):
+            return dataclasses.replace(choose(*args, **kwargs), slabs=2)
+
+        monkeypatch.setattr(_stream, "choose", in_slabs)
+        monkeypatch.setattr(_stream, "run", lambda *a: None)  # its slabs: elsewhere
+    into = torch.full_like(x, 7)
+    got = N._apply_native(x, into)
+    assert (got - want).norm() < 1e-6 * want.norm()
+    assert len(ran) == {"adds": 7, "slabs": 0}.get(kernel, 3)
+    assert N.state[N._adds] == (kernel in ("adds", "slabs"))
+    assert (N._apply_native(x) - want).norm() < 1e-6 * want.norm()
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs an NVIDIA card")
 @pytest.mark.parametrize("splits", [1, 2, 3])
 def test_units_add_into_one_answer_on_a_card(splits):
@@ -4531,7 +4673,7 @@ def test_cartesian_items_through_one_coil_loop(spatial, monkeypatch):
     E = mr.Sense(maps, mask=mask, basis=(None, None))
     monkeypatch.setattr(_encodings, "_ITEMS_TOGETHER", False)
     each = mr.Sense(maps, mask=mask, basis=(None, None))
-    assert "1 kernel" in E.N.plan("cpu").splitlines()[0]
+    assert "1 fused kernel" in E.N.plan("cpu").splitlines()[0]
     assert E.oshape == each.oshape
     y = each(x)
     assert (E(x) - y).norm() <= 1e-6 * y.norm()

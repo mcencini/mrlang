@@ -144,8 +144,10 @@ def cg(
     made = step.add(SOLVE, (given[-1],), 0, (1.0, 0), 0, shape, False)
     if started:
         step.start(given[0][-1])
-    inputs = step.finish((made,), (), -1)
-    run = step.forward(None, (True,) * len(inputs))  # b and x0 are r and x already
+    inputs = step.finish((made,), (), -1, False)
+    run = step.forward(
+        None, (True,) * len(inputs), (True,)
+    )  # b and x0 are r and x already
     run.linear_solve(lam, max(check, 1), started, bool(apart))
     loop = Loop(pool, run, program.struct(), system=system)
     run.begin(tol)
@@ -201,7 +203,7 @@ def gradient_steps(
         made = add(STEP, ((1.0, -1, w),), 0, (1.0, shrink)), x
         if restart:
             step.square(((1.0, -1, made[0]), (-1.0, -1, x)), 2, LATER)
-    step.finish(made, (), -1)
+    step.finish(made, (), -1, False)
     run = step.repeated((x, z), False, (), False, False)
     lengths, shrinks = (tuple(float(s[k]) for s in steps) for k in (0, 1))
     momentum = () if leaps else tuple(map(float, pqr))
@@ -235,6 +237,29 @@ def fista(
     loop.list.begin(tol)
     done = launch("fista", pool, loop)
     return pool.at(X), done
+
+
+def applied(prior, v: torch.Tensor, step: float) -> torch.Tensor | None:
+    """The proximal step of ``prior``, in the memory of ``v``: a list of this one
+    operation.  Beside it there is what the prior works in, where one of PyTorch's
+    operations holds an array for each of its results.  None where it is not C++."""
+    shape = tuple(v.shape)
+    whole = _native.coefficients(prior, shape)
+    pool = Pool([v])
+    room = pool.add(v.new_empty(whole)) if whole else -1
+    prox = ProxStep(prior, shape, pool, coefficients=room)
+    if not prox.native:
+        return None
+    one = _call.extension().Step()
+    x = one.array(shape)
+    one.proximal(0, whole or (), ())
+    one.finish(
+        (one.add(STEP, ((1.0, -1, x),), 0, (1.0, 0), 0, shape, False),), (), -1, False
+    )
+    run = one.forward(None, (True,), (True,))
+    run.set((float(step),), 1.0)
+    launched("prox", pool, Loop(pool, run, _native._Program(), prox))
+    return pool.at(0)
 
 
 def shares(prior, pool: Pool, like: torch.Tensor) -> int:

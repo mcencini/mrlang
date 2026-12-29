@@ -4,6 +4,7 @@ import lzma
 import os
 import pathlib
 import shutil
+import subprocess
 import warnings
 
 import pytest
@@ -50,6 +51,24 @@ def test_the_processors_libraries_are_unpacked_too(folder):
     path.with_name(f"{path.name}.xz").write_bytes(lzma.compress(b"for a processor"))
     _packed._FOUND.clear()
     assert _runtime._file("some", "cpu").read_bytes() == b"for a processor"
+
+
+@pytest.mark.parametrize("kind", ["cuda", "cpu"])
+def test_another_build_is_another_identity(folder, kind):
+    """What was timed with a library is not taken for one built since (``_choices``)."""
+    identity = _runtime.identity.__wrapped__
+    path = folder / (NAME if kind == "cuda" else _runtime._file("some", kind).name)
+    seen, page = [], bytes(4096)
+    for made in b"first", b"other", page + b"a" + page, page + b"b" + page, b"first":
+        path.write_bytes(made)
+        seen.append(identity(kind))
+    assert seen[0] == seen[4] and len(set(seen)) == 4
+    # Packed it is the same library, and one for other devices does not count.
+    path.with_name(f"{path.name}.xz").write_bytes(lzma.compress(b"first"))
+    path.unlink()
+    (folder / {"cuda": "some_cpu.so.txt", "cpu": NAME}[kind]).write_bytes(b"else")
+    _packed._FOUND.clear()
+    assert identity(kind) == seen[0]
 
 
 def test_an_old_library_with_a_newer_time_is_not_used(folder, monkeypatch):
@@ -147,3 +166,59 @@ def test_no_kernel_asks_for_a_newer_card_than_it_is_written_for(monkeypatch):
     for path in [*folder.glob("*_cuda.so"), *folder.glob("*_cuda.so.xz")]:
         text = lzma.open(path).read() if path.suffix == ".xz" else path.read_bytes()
         assert not build_lines.too_new(text), path.name
+
+
+def test_windows_is_told_all_that_line_kernels_call(monkeypatch):
+    """A DLL has no undefined symbols: what the kernels call in the runtime is named
+    where they are linked, and one name less is a library that is not built."""
+    tools = pathlib.Path(__file__).resolve().parents[2] / "tools"
+    monkeypatch.syspath_prepend(str(tools))
+    build_lines = pytest.importorskip("build_lines")
+    nm = shutil.which("nm")
+    built = [*_runtime._KERNEL_DIR.glob("lines_cpu_*.so")]
+    if not nm or not built:
+        pytest.skip("needs nm and the line kernels of a processor")
+    run = subprocess.run(
+        [nm, "-D", "--undefined-only", str(built[0])], capture_output=True, text=True
+    )
+    called = {word for word in run.stdout.split() if word.startswith("mrlang_")}
+    assert called and called <= set(build_lines.runtime_calls())
+
+
+def test_who_has_a_generated_kernel(monkeypatch, tmp_path):
+    """Processors have a way of their own for some headers and leave the plain passes
+    out; a card has all but the maps made for a processor and its planes of places."""
+    tools = pathlib.Path(__file__).resolve().parents[2] / "tools"
+    monkeypatch.syspath_prepend(str(tools))
+    build_lines = pytest.importorskip("build_lines")
+
+    def kernel(text, form=""):
+        unit = tmp_path / f"{len(list(tmp_path.iterdir()))}.cu"
+        unit.write_text(text)
+        unit.with_suffix(".mlir").write_text(form)
+        return unit
+
+    names = "fold", "turns", "columns", "made", "series", "lined"
+    own = [kernel(f'#include "{n}.cuh"') for n in names]
+    assert all(map(build_lines.for_processors, own))
+    assert not build_lines.for_processors(kernel('#include "lines.cuh"'))
+    assert build_lines.for_cards(own) == own
+    made = kernel('#include "made.cuh"\nMade maps;')
+    kept = [kernel(f'#include "{n}.cuh"\nMade maps;') for n in ("columns", "lined")]
+    assert build_lines.for_cards([made, *kept, kernel("fold_planes(")]) == kept
+
+
+@pytest.mark.skipif(shutil.which("nm") is None, reason="needs nm")
+def test_a_process_shares_nothing_of_our_c_plus_plus_library():
+    """A symbol marked unique is one for a whole process, however a library is opened:
+    NVIDIA's cuDNN took those of ours and crashed."""
+    folder = pathlib.Path(_runtime._KERNEL_DIR)
+    libraries = sorted(folder.glob("*_cpu*.so"))
+    if not libraries:
+        pytest.skip("no libraries of ELF here")
+    for path in libraries:
+        read = ["nm", "-D", "--defined-only", str(path)]
+        done = subprocess.run(read, capture_output=True, text=True, check=True)
+        names = [line.split() for line in done.stdout.splitlines()]
+        shared = [name for _, kind, name in names if kind == "u"]
+        assert not [name for name in shared if "mrlang" not in name], path.name

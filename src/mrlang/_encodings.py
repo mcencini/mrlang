@@ -12,8 +12,8 @@ from collections.abc import Sequence
 
 import torch
 
-from . import _coils, _line_times, _stream
-from ._autograd import constant, live, recorded, remember
+from . import _coils, _line_times, _stream, _voxel_basis
+from ._autograd import constant, live, no_gradient, off_resonance, recorded, remember
 from ._call import extension
 from ._linop import (
     FFT,
@@ -25,6 +25,7 @@ from ._linop import (
     RealPart,
     Sampling,
     _Adjoint,
+    _once,
     _product,
     as_given,
     bare,
@@ -170,9 +171,8 @@ def Sense(  # noqa: N802
     if places is not None:
         if positions is not None or traj is not None:
             raise ValueError("samples are given by one of traj, positions, places")
-        if sets or slice_phase is not None or isinstance(basis, tuple | list):
-            raise ValueError("places go with one set of maps and at most one basis")
         positions = torch.as_tensor(places)
+    flat = places is not None
     if sets or slice_phase is not None:
         if image_shape is None and mask is not None and kernels is True:
             image_shape = _covered(maps.dim() - 2, mask, None)
@@ -193,8 +193,8 @@ def Sense(  # noqa: N802
         given = maps, image_shape, mask, traj, weights
         if isinstance(basis, tuple | list):
             how = positions, nufft, False, True, slice_phase
-            return _over_axes(*given, tuple(basis), storage, *how)
-        return _with_sets(*given, storage, slice_phase, nufft, basis, positions)
+            return _over_axes(*given, tuple(basis), storage, *how, flat=flat)
+        return _with_sets(*given, storage, slice_phase, nufft, basis, positions, flat)
     if maps.dim() not in (3, 4):
         raise ValueError(
             f"maps are (coils, y, x) or (coils, z, y, x), not {tuple(maps.shape)}"
@@ -210,6 +210,7 @@ def Sense(  # noqa: N802
             storage,
             positions,
             nufft,  # noqa: E501
+            flat=flat,
         )
     coils, spatial = maps.shape[0], tuple(maps.shape[1:])
     if basis is not None and (basis.dim() < 2 or (basis.dim() > 2 and traj is None)):
@@ -229,10 +230,20 @@ def Sense(  # noqa: N802
             f"with {basis.shape[0]} coefficients the image is {(basis.shape[0], *spatial)}, "  # noqa: E501
             f"not {image_shape}"
         )
+    #: What the same encoding is made from with another basis (``_voxel_basis``).
+    again = maps, {
+        "mask": mask,
+        "traj": traj,
+        "weights": weights,
+        "storage": storage,
+        "positions": None if places is not None else positions,
+        "places": places,
+        **nufft,
+    }
     several = len(image_shape) > len(spatial) + 1 and basis is None
     if several and traj is None and positions is None and weights is None and not nufft:
         return _flattened(maps, image_shape, mask, storage)
-    C = _coils.coils_of(maps, image_shape, storage)
+    C = _coils.coils_of(maps, image_shape, storage, spatial_ndim=len(spatial))
     if traj is not None:
         if mask is not None:
             raise ValueError("a trajectory takes weights, not a mask")
@@ -262,7 +273,7 @@ def Sense(  # noqa: N802
         E = NUFFT(traj, C.oshape, weights=weights, basis=basis, **nufft) @ C
         if kept and basis is not None:
             E._make_normal = _stacked(traj, weights, basis, C, nufft)
-        return E
+        return _rebased(E, basis, again)
     if positions is not None:
         if mask is not None or nufft:
             raise ValueError("positions take weights, not a mask or NUFFT options")
@@ -274,9 +285,9 @@ def Sense(  # noqa: N802
             ndim=len(spatial),
             weights=weights,
             basis=basis,
-            flat=places is not None,
+            flat=flat,
         )
-        return S @ F @ C
+        return _rebased(S @ F @ C, basis, again)
     if weights is not None or nufft:
         extra = ["weights"] * (weights is not None) + sorted(nufft)
         raise ValueError(f"{', '.join(extra)}: only for a trajectory or positions")
@@ -284,7 +295,14 @@ def Sense(  # noqa: N802
     A = FFT(C.oshape, axes=range(rank - len(spatial), rank)) @ C
     if basis is not None:
         A = Mix(basis.T, (coils, *image_shape), axis=1) @ A
-    return A if mask is None else Sampling(mask, A.oshape) @ A
+    A = A if mask is None else Sampling(mask, A.oshape) @ A
+    return _rebased(A, basis, again)
+
+
+def _rebased(E: LinearOperator, basis, again) -> LinearOperator:
+    if basis is not None and basis.dim() == 2:
+        E._basis = basis, *again
+    return E
 
 
 def _flattened(maps, image_shape, mask, storage) -> LinearOperator:
@@ -618,9 +636,11 @@ def _over_axes(
     phase=None,
     encode=None,
     over=None,
+    flat=False,
 ):
     """``Sense`` over several extra axes: see ``basis`` there.  ``encode``: another
     encoding with its arguments (``mr.Wave``), whose k-space is ``over`` such sizes.
+    ``flat``: ``positions`` are one number each (``places``).
 
     bartorch's encoding axes (src/bartorch/linop/_sense.py, ``_item_vector``
     and ``_encoding_placement``): an axis the image and the sampling both
@@ -665,7 +685,7 @@ def _over_axes(
         inner = (maps.shape[0], *inner)
     if phase is not None:
         given = sampling, mask is not None, positions, maps.shape[0], over or spatial
-        phase = _phase_of(phase, maps, sizes, *given)
+        phase = _phase_of(phase, maps, sizes, *given, flat)
         phase = phase.movedim(0, n)  # an item's are (sets, [frames,] ...)
         for j in items:
             phase = phase.expand(*phase.shape[:j], sizes[j], *phase.shape[j + 1 :])
@@ -750,18 +770,18 @@ def _over_axes(
         whole._make_normal = lambda: lay.H @ inner.N @ lay
         return whole
     if weights is not None:
-        target = sampling.shape[:-1] if mask is None else sampling.shape
+        target = sampling.shape[:-1] if mask is None and not flat else sampling.shape
         weights = per_item(weights.expand(target))
     table = per_item(sampling)
+    name = "mask" if mask is not None else "traj" if traj is not None else "positions"
+    name = "places" if flat else name
     blocks = []
     for i in range(count):
-        one = {"mask": None, "traj": None, "positions": None}
+        one = {}
         if sets:
             one["sets"] = True
             one["slice_phase"] = None if phase is None else phase[i]
-        one[("mask", "traj", "positions")[[mask, traj, positions].index(sampling)]] = (
-            table[i]
-        )
+        one[name] = table[i]
         blocks.append(
             (encode or Sense)(
                 maps,
@@ -944,40 +964,126 @@ def _stack(traj, weights, spatial):
     return plane[0].contiguous(), w
 
 
+def _each_whole(w: torch.Tensor, shape: Sequence[int]) -> torch.Tensor:
+    """Weights ``(terms, ...)`` over the last axes of ``shape``, over all of them."""
+    lead = (1,) * (len(shape) + 1 - w.dim())
+    return w.reshape(len(w), *lead, *w.shape[1:]).expand(len(w), *shape)
+
+
+def _within_views(encoding, b, c):
+    """``encoding`` without the views and permutations at its ends, those of either end,
+    and the weights ``(terms, ...)`` before and behind it as they are inside of them."""
+    from ._shape import Permute, Reshape
+
+    chain, count = written_out(encoding._factors()), int(b.shape[0])
+    kept = [k for k, f in enumerate(chain) if not isinstance(f, Permute | Reshape)]
+    if not kept or len(kept) == len(chain):
+        return encoding, b, c, [], []
+
+    left, right = chain[: kept[0]], chain[kept[-1] + 1 :]
+    try:
+        for f in left:
+            b = _once(f._under(count)._looked_at(_each_whole(b, f.oshape)), 1)
+        for f in reversed(right):
+            c = f.H._under(count)._looked_at(_each_whole(c, f.ishape))
+    except RuntimeError:  # they vary along a part of an axis there, or do not fit
+        return encoding, b, c, [], []
+    return _product(chain[kept[0] : kept[-1] + 1]), b, c, left, right
+
+
+def _segments_of_blocks(blocks, b, c, form: str) -> LinearOperator:
+    """The segments of every frame or contrast by themselves, as these meet nowhere."""
+    from ._algebra import _Block, _part
+
+    b, c = _each_whole(b, blocks.oshape), _each_whole(c, blocks.ishape)
+
+    def of(w, axis, new, k):
+        return _once(_part(w, axis + 1, new, k), 1)
+
+    terms = []
+    for (a, t), i, o in zip(blocks.terms, blocks._iparts, blocks._oparts, strict=True):
+        bk, ck = of(b, blocks.oaxis, blocks.onew, o), of(
+            c, blocks.iaxis, blocks.inew, i
+        )
+        terms.append((a, Segmented(t, bk, ck, form)))
+    return _Block(terms, blocks.iaxis, blocks.oaxis, blocks.inew, blocks.onew)
+
+
+def _of_maps(chain) -> torch.device | None:
+    """Where the coil maps of a product are."""
+    maps = (f for f in chain if isinstance(f, Coils | _coils.CoilKernels))
+    maps = next(maps, None)
+    if maps is None:
+        return None
+    return (maps.kernels if hasattr(maps, "kernels") else as_given(maps)).device
+
+
 def _segments_together(encoding, b, c, form: str) -> LinearOperator | None:
     """``Segmented`` as one operator: the images times ``c`` are a stack
     through one coil loop and one transform (or two, with a wave), and ``b``
-    adds them at every sample.  Which factors the segments share, and where
-    ``b`` goes, is the compiler's to say (``_beside``)."""
+    adds them at every sample, with the basis over the frames where there is one.
+    Which factors the segments share, and where ``b`` goes, is the compiler's to say
+    (``_beside``)."""
     from . import _apply
+    from ._algebra import _Block
     from ._beside import factors_beside
     from ._shape import Reshape
 
-    count, ndim = int(b.shape[0]), len(encoding.ishape)
-    chain = written_out(encoding._factors())
+    count = int(b.shape[0])
+    whole = b, c
+    inner, b, c, left, right = _within_views(encoding, b, c)
+    if left or right:
+        one = _segments_together(inner, b, c, form)
+        if one is not None:
+            out = _product([*left, one, *right])
+            # The entries of the samples are all there, whatever their order.
+            behind = _product(right) if right else None
+            if "_make_normal" in one.__dict__ or isinstance(one, _Block):
+                out._make_normal = lambda: (
+                    one.N if behind is None else behind.H @ one.N @ behind
+                )
+            return out
+        b, c = whole
+    if isinstance(encoding, _Block) and None not in (encoding.iaxis, encoding.oaxis):
+        return _segments_of_blocks(encoding, b, c, form)
     if count == 1:  # nothing to put together: every factor counts as shared
         return None
+    ndim = len(encoding.ishape)
+    chain = written_out(encoding._factors())
+    try:
+        c = _each_whole(c, encoding.ishape)
+    except RuntimeError:
+        return None  # the chains say what does not fit
     samples = next((f for f in chain if isinstance(f, NUFFT)), None)
     if form == "auto":
         if samples is not None:
-            sizes = math.prod(samples.samples), math.prod(encoding.ishape)
-            room = _stream.budget(samples.traj.device)
-            axes = samples.traj.shape[-1]
-            if not extension().segments_stacked(count, *sizes, axes, room):
+            # A coefficient of a basis takes part as a segment does.
+            voxels = math.prod(samples.spatial)
+            images = count * math.prod(encoding.ishape) // voxels
+            sizes = math.prod(samples.samples), voxels, samples.traj.shape[-1]
+            device = samples.traj.device
+            room, card = _stream.budget(device), device.type == "cuda"
+            if not extension().segments_stacked(images, *sizes, room, card):
                 return None
         else:
             largest = max(math.prod(f.oshape) for f in chain)
-            if not extension().segments_in_cache(count, largest):
+            device = _of_maps(chain) or b.device
+            room = _stream.budget(device)
+            # Samples picked one by one: not measured on a card.
+            card = device.type == "cuda" and not isinstance(chain[0], Sampled)
+            if not extension().segments_in_cache(count, largest, room, card):
                 return None
+    if isinstance(chain[0], Sampled):
+        return _segments_at_positions(chain, b, c)
     if samples is not None:
         device = samples.traj.device
     else:  # an image laid out anew, or its phase, may come before the maps
-        maps = (f for f in chain if isinstance(f, Coils | _coils.CoilKernels))
-        maps = next(maps, None)
-        if maps is None:
+        device = _of_maps(chain)
+        if device is None:
             return None
-        device = (maps.kernels if hasattr(maps, "kernels") else as_given(maps)).device
     b, c = b.to(device), c.to(device)
+    while samples and b.dim() - 1 > len(samples.samples) and b.shape[1] == 1:
+        b = b.squeeze(1)  # alike for every coil
     if samples is not None and b.dim() - 1 <= len(samples.samples):
         # Against the last axes, as ``Diagonal`` has it: a basis is read from the
         # first, and where there are as many shots as samples in one both fit.
@@ -1015,6 +1121,41 @@ def _segments_together(encoding, b, c, form: str) -> LinearOperator | None:
     return out
 
 
+def _segments_at_positions(chain, b, c) -> LinearOperator | None:
+    """Segments of samples at places of the grid, ``c`` over the image: as sets of maps
+    with phases of their own that share their maps; None where the samples are of images
+    without a basis over them."""
+    from ._beside import _repeated, more_images
+
+    S, *middle, C = chain
+    ndim, count = len(S.spatial), len(b)
+    if not isinstance(C, Coils | _coils.CoilKernels) or S.adjoint or live(S):
+        return None
+    if len(S.batch) != 1 and S.batch[1:] != (1,):
+        return None
+    # (terms, frames, shots, *readout), with one entry where they are alike.
+    behind = tuple(S.oshape[len(S.batch) :])
+    phase = b
+    while phase.dim() - 1 > len(behind) and phase.shape[1] == 1:
+        phase = phase.squeeze(1)
+    if phase.dim() - 1 > len(behind):
+        return None  # one of its own for every coil
+    phase = _once(_each_whole(phase, behind), 1).to(S._made, torch.complex64)
+    made = more_images([*middle, C], count, ndim)
+    if made is None:
+        return None
+    *middle, C = made
+    lay, by = _repeated(tuple(c.shape[1:]), ndim, count, c.to(S._made))
+    E = _added_at_positions(
+        _product(middle), C, lay, S.positions, S.weights, phase, S.basis
+    )
+    out = E @ by
+    if out.oshape != chain[0].oshape:
+        return None
+    out._make_normal = lambda: by.H @ E.N @ by
+    return out
+
+
 def _without_real_part(encoding: LinearOperator):
     """``encoding`` as what follows an image of known phase (``RealImage``), and that
     image; or ``encoding`` and None."""
@@ -1039,19 +1180,25 @@ def Segmented(  # noqa: N802
     ``b`` is ``(L, *samples)`` and ``c`` is ``(L, *image)``, each
     broadcasting over the encoding's codomain and domain.
 
-    Over ``Sense(maps, traj=...)`` without a basis, with ``b`` along one
-    coil's samples and ``c`` along the voxels, the sum is one operator
-    (bartorch ``_SegmentedSense`` and ``contracted``,
-    src/bartorch/linop/_mri.py): ``c`` expands the image to one image per
-    segment, ``b`` is a basis along the samples, and the normal operator is
-    the Toeplitz one with a function per pair of segments, upper triangle
-    only, instead of two transforms per segment and coil.  Otherwise the
-    result is the sum of the ``L`` chains.
+    Over ``Sense(maps, traj=...)``, with ``b`` along one coil's samples and
+    ``c`` along the voxels, the sum is one operator (bartorch
+    ``_SegmentedSense`` and ``contracted``, src/bartorch/linop/_mri.py): ``c``
+    expands the image to one image per segment, ``b`` is a basis along the
+    samples, and the normal operator is the Toeplitz one with a function per
+    pair of segments, upper triangle only, instead of two transforms per
+    segment and coil.  A temporal basis of the encoding becomes part of that
+    basis: coefficients and segments together.  Otherwise the result is the
+    sum of the ``L`` chains.
 
-    Over ``Sense(maps, mask=...)`` without a basis the segments likewise go
+    Over ``Sense(maps, mask=...)`` and ``positions`` the segments likewise go
     through one coil loop and one transform, ``b`` adding them at every
     sample; by default only while that stack of images is small
-    (``cost::segments_in_cache``).
+    (``cost::segments_in_cache``).  Frames or contrasts that each have maps or a
+    trajectory of their own have their segments each by themselves.
+
+    Over an encoding with a basis over the frames, with ``b`` that depends on the frame
+    alone, it is the encoding with a few more coefficients behind a small matrix for
+    every voxel (``_voxel_basis.py``).
 
     ``form`` is "auto" (the one operator where it fits and the samples are
     many enough for it to be the faster normal, see ``cost::segments_stacked``),
@@ -1068,6 +1215,10 @@ def Segmented(  # noqa: N802
     encoding, real = _without_real_part(encoding)
     if real is not None:  # the segments are phases: before the imaginary part goes
         return Segmented(encoding, b, c, form) @ real
+    if form != "chains":
+        own = _voxel_basis.of_segments(encoding, b, c)
+        if own is not None:
+            return own
     count = int(b.shape[0])
     together = None
     if form != "chains":
@@ -1108,28 +1259,42 @@ def FieldCorrected(  # noqa: N802
     Cartesian, the operator is exact: a small matrix for every place along the
     readout (``_line_times.py``).
 
+    Where the encoding has a basis over the frames and the time is that of the frame
+    alone (echoes, ``(frames, 1, ...)``), it is the encoding with a few more
+    coefficients behind a small matrix for every voxel (``_voxel_basis.py``), within
+    ``tolerance``.
+
     Else it is approximated by time segments, ``sum_l diag(b_l) E diag(c_l)``
     (see ``Segmented``): as few as keep the phase of every voxel and sample
     within ``tolerance``.  With ``segments`` given, or ``method`` "mti" or "mfi",
     the factors are fitted by ``mri-nufft`` (``pip install mri-nufft``) over 1024
     bins of the field map, as in bartorch's ``FieldCorrected``
     (src/bartorch/linop/_mri.py).  Or they are given as ``coefficients=(b, c)``.
+
+    A ``field_map`` that requires a gradient gets one, whichever way was taken: that of
+    the exact phase, for one more run of the encoding.
     """
     if coefficients is not None:
         b, c = coefficients
         return Segmented(encoding, b, c)
     if field_map is None or readout_time is None:
         raise ValueError("give a field map and readout times, or coefficients")
-    if recorded(*map(torch.as_tensor, (field_map, readout_time))):
-        raise NotImplementedError(
-            "the segments are fitted outside PyTorch, so the field map and the readout "
-            "times get no gradient: detach them, or give coefficients=(b, c)"
-        )
+    no_gradient("FieldCorrected", readout_time=torch.as_tensor(readout_time))
     encoding, real = _without_real_part(encoding)
     if real is not None:  # off resonance has a phase: before the imaginary part goes
         given = dict(mask=mask, segments=segments, method=method, tolerance=tolerance)
         return FieldCorrected(encoding, field_map, readout_time, **given) @ real
+    if recorded(field_map):
+        given = dict(mask=mask, segments=segments, method=method, tolerance=tolerance)
+        still = FieldCorrected(encoding, constant(field_map), readout_time, **given)
+        if mask is not None:  # what is outside is not read
+            on = torch.as_tensor(mask).to(field_map.device) != 0
+            field_map = torch.where(on, field_map, 0.0)
+        return off_resonance(still, field_map, torch.as_tensor(readout_time))
     if segments == -1 and method == "svd":
+        own = _voxel_basis.of_field(encoding, field_map, readout_time, mask, tolerance)
+        if own is not None:
+            return own
         field = torch.broadcast_to(torch.as_tensor(field_map), encoding.ishape)
         support = None
         if mask is not None:
@@ -1203,8 +1368,10 @@ def _with_sets(
     nufft,
     basis=None,
     positions=None,
+    flat=False,
 ):
-    """``Sense`` with several sets of maps: see ``sets`` and ``slice_phase``.
+    """``Sense`` with several sets of maps: see ``sets`` and ``slice_phase``.  ``flat``:
+    ``positions`` are one number each (``places``).
 
     bartorch contracts the sets inside its coil loop (src/bartorch/linop/
     _sense.py, the MAPS dimension; ``_slice_layout`` in _mri.py for the phase
@@ -1253,7 +1420,7 @@ def _with_sets(
         sampling = next((v for v in (mask, traj, positions) if v is not None), None)
         whole = traj is None and positions is None
         given = sampling, whole, positions, count, spatial
-        phase = _phase_of(phase, maps, sizes, *given)
+        phase = _phase_of(phase, maps, sizes, *given, flat)
         if whole and not _lines_on_a_card(maps, mask, phase, basis):
             moved = _moved(maps, mask, phase, basis)
             if moved is not None:
@@ -1267,13 +1434,25 @@ def _with_sets(
             return NUFFT(traj, full, weights=weights, basis=basis, **nufft) @ M
         A = FFT(full, axes=axes) @ M
         if positions is not None:
-            how = dict(ndim=len(spatial), weights=weights, basis=basis)
+            how = dict(ndim=len(spatial), weights=weights, basis=basis, flat=flat)
             return Sampled(positions, full, **how) @ A
         if basis is not None:
             A = Mix(basis.T, full, axis=1) @ A
         return A if mask is None else Sampling(mask, A.oshape) @ A
     if positions is not None:
-        return _phases_at_positions(by_coil, positions, weights, phase, basis, storage)
+        if not flat:
+            given = by_coil, positions, weights, phase, basis, storage
+            return _phases_at_positions(*given)
+        n, onto = len(sizes), (coils, *positions.shape)
+        phase = phase.reshape(*phase.shape, *(1,) * (len(onto) - phase.dim()))
+        phase = phase.expand(*phase.shape[: 1 + n], *onto[1 + n :]).flatten(1 + n)
+        if weights is not None:
+            weights = weights.flatten(n)
+        given = by_coil, _by_axis(positions.flatten(n), spatial), weights, phase
+        E = _phases_at_positions(*given, basis, storage)
+        whole = Reshape(onto, E.oshape) @ E
+        whole._make_normal = lambda: E.N
+        return whole
     if basis is not None:
         given = by_coil, mask, traj, weights, storage, phase, nufft, basis
         return _phases_and_basis(*given)
@@ -1302,8 +1481,25 @@ def _with_sets(
     return A
 
 
+def _by_axis(places, spatial) -> torch.Tensor:
+    """Places given as one number each, as an index along every axis; -1 stays."""
+    at, left = [], places
+    for n in reversed(spatial):
+        at.insert(0, torch.where(places < 0, places, left % n))
+        left = left.div(n, rounding_mode="floor")
+    return torch.stack(at, -1)
+
+
 def _phase_of(
-    phase, like, sizes, sampling, whole: bool, positions, count: int, spatial
+    phase,
+    like,
+    sizes,
+    sampling,
+    whole: bool,
+    positions,
+    count: int,
+    spatial,
+    flat=False,
 ) -> torch.Tensor:
     """The phases of the sets as ``(sets, *axes, ...)``: ``axes`` are as long as
     ``sizes`` or of length one, and behind them are those of the grid (``whole``: all of
@@ -1312,8 +1508,8 @@ def _phase_of(
     given, n = tuple(phase.shape[1:]), len(sizes)
     behind = tuple(spatial)
     if not whole:
-        behind = tuple(sampling.shape[n:-1])
-        if positions is not None:
+        behind = tuple(sampling.shape[n:] if flat else sampling.shape[n:-1])
+        if positions is not None and not flat:
             behind += tuple(spatial[positions.shape[-1] :])
 
     def alike(some, all_of) -> bool:
@@ -1605,9 +1801,8 @@ def _pairs(phase, basis, frame: int) -> torch.Tensor:
 def _phases_at_positions(
     by_coil, positions, weights, phase, basis, storage, transform=None, lines=None
 ):
-    """Sets of maps with phases of their own, sampled at places of the grid: the samples
-    of every set, times its phases, added up.  The normal has a matrix over sets and
-    coefficients at every place, summed from the samples once (``Sampled._normal``)."""
+    """Sets of maps with phases of their own, sampled at places of the grid
+    (``_added_at_positions``)."""
     from ._shape import Reshape
 
     coils, count, *spatial = by_coil.shape
@@ -1616,7 +1811,20 @@ def _phases_at_positions(
     lay = Reshape((count * rank, *spatial), (count, *lead, *spatial))
     C = _served(by_coil, rank, storage)
     F = _grid(C.oshape, len(spatial), transform)
-    spatial = F.oshape[2:]
+    return _added_at_positions(F, C, lay, positions, weights, phase, basis, lines)
+
+
+def _added_at_positions(F, C, lay, positions, weights, phase, basis, lines=None):
+    """Images ``(count, [coefficients,] *spatial)``, as ``lay`` has them for the coils
+    ``C`` and the transform ``F``, sampled at places of the grid: the samples of every
+    one of ``count``, times its ``phase``, added up.  The normal has a matrix over them
+    and the coefficients at every place, summed from the samples once
+    (``Sampled._normal``)."""
+    from ._shape import Reshape
+
+    coils, count, spatial = C.oshape[0], len(phase), F.oshape[2:]
+    lead = () if basis is None else (basis.shape[0],)
+    rank = math.prod(lead)
     apart = (coils, count, *lead, *spatial)
     how = dict(ndim=len(spatial), weights=weights, basis=basis)
     S = Sampled(positions, apart, **how)
@@ -1637,7 +1845,7 @@ def _phases_at_positions(
         across = across.reshape(
             *across.shape, *(1,) * (1 + len(spatial) - d - len(short))
         )
-        B = B.to(by_coil.device, torch.complex64)
+        B = B.to(phase.device, torch.complex64)
         grid = (*spatial[:d], *across.shape[3:])
         n = count * rank
         out = torch.zeros(n * (n + 1) // 2, *grid, dtype=B.dtype, device=B.device)

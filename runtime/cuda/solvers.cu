@@ -153,6 +153,18 @@ __global__ void k_scale(cx *z, const double *norms, Layout l, bool over) {
 }
 
 /// c = t / max(|w|, t): shrinking w by t leaves (1 - c) w.
+/// The entries are those at `at`, where the threshold may be a part of t.
+MRLANG_HD real factor(real m, real t, const Layout &l, int64_t at, int part = 0) {
+  if (l.where) {
+    t *= l.factor(at, part);
+    return t > 0 ? t / fmax(sqrt(m), t) : real(0);
+  }
+  return t / fmax(sqrt(m), t);
+}
+MRLANG_HD cx factor(cx m, real t, const Layout &l, int64_t at) {
+  return {factor(m.x, t, l, at, 0), factor(m.y, t, l, at, 1)};
+}
+
 /// `ball`: c w, what that takes away.
 __global__ void k_shrink(cx *z, real t, Layout l, bool ball) {
   const int64_t n = l.kept[0] * l.kept[1];
@@ -160,7 +172,7 @@ __global__ void k_shrink(cx *z, real t, Layout l, bool ball) {
     const int64_t at = place(l, i);
     real m = 0;
     JOINT(o, l) m += square<real>(z[at + o]);
-    const real c = t / fmax(sqrt(m), t);
+    const real c = factor(m, t, l, at);
     JOINT(o, l) z[at + o] = (ball ? c : 1 - c) * z[at + o];
   }
 }
@@ -173,8 +185,6 @@ template <bool Pairs> MRLANG_HD auto squared(cx a) {
   else
     return square<real>(a);
 }
-MRLANG_HD real factor(real m, real t) { return t / fmax(sqrt(m), t); }
-MRLANG_HD cx factor(cx m, real t) { return {factor(m.x, t), factor(m.y, t)}; }
 
 /// See Cpu::shrink.
 template <bool Pairs, class W>
@@ -189,7 +199,7 @@ __global__ void k_shrink_split(W w, cx *z, cx *u, real t, Layout l) {
       to[at + o] = a;
       m = m + squared<Pairs>(a);
     }
-    const auto c = factor(m, t);
+    const auto c = factor(m, t, l, at);
     JOINT(o, l) {
       const cx a = to[at + o];
       z[at + o] = each_by(less(1, 1, c), a);
@@ -206,13 +216,14 @@ template <bool Pairs, class F, class W> __global__ void k_shrunk(F f, W w, real 
     const int64_t at = place(l, i);
     auto m = squared<Pairs>(cx{0, 0});
     JOINT(o, l) m = m + squared<Pairs>(w[at + o]);
-    const auto c = factor(m, t);
+    const auto c = factor(m, t, l, at);
     JOINT(o, l) f(at + o, c);
   }
 }
 
 /// See Cpu::leaning.
-template <class F, class W> __global__ void k_leaning(F f, W w, const cx *p, real t, Layout l) {
+template <class F, class W, class P>
+__global__ void k_leaning(F f, W w, P p, real t, bool after, Layout l) {
   const int64_t n = l.kept[0] * l.kept[1];
   EACH(i, n) {
     const int64_t at = place(l, i);
@@ -222,21 +233,36 @@ template <class F, class W> __global__ void k_leaning(F f, W w, const cx *p, rea
       m += square<real>(a);
       d += dot<real>(a, w[at + o]);
     }
-    const real size = sqrt(m);
-    const bool on = size > t;
-    const cx c = {on ? 1 - t / size : real(0), on ? t / size * d / m : real(0)};
+    const real length = sqrt(m), own = t * l.factor(at), size = after ? length + own : length;
+    const bool on = length > 0 && size > own;
+    const cx c = {on ? 1 - own / size : real(0), on ? own / size * d / m : real(0)};
     JOINT(o, l) f(at + o, c);
   }
 }
 
-/// A pass of common/differences.h, over fewer than 2^32 entries.
-template <class P, bool Pairs> __global__ void k_near(P pass, Grid grid, int64_t n, double *parts) {
+/// A pass of common/differences.h, over fewer than 2^32 entries.  At most PARTS blocks run,
+/// some three to each unit of a large card: with registers for three the compiler can ask
+/// for all neighbours at once, where it would save registers and wait several times.
+template <class P, bool Pairs>
+__global__ __launch_bounds__(WIDTH, 3) void k_near(P pass, Grid grid, int64_t n, double *parts) {
   __shared__ double shared[P::Out > 0 ? WIDTH : 1];
   double s[P::Out + 1] = {};
+  // Where an entry lies along each axis goes on by a fixed step, without divisions.
+  uint32_t run[P::Rank], step[P::Rank], within[P::Rank];
+  MRLANG_UNROLL
+  for (int k = 0; k < P::Rank; ++k) {
+    run[k] = uint32_t(grid.size[k] * grid.stride[k]);
+    step[k] = WIDTH * gridDim.x % run[k];
+    within[k] = (threadIdx.x + WIDTH * blockIdx.x) % run[k];
+  }
   EACH(i, n) {
     Near<P::Rank, Pairs> beside;
-    for (int k = 0; k < P::Rank; ++k)
-      beside.set(k, uint32_t(i) / uint32_t(grid.stride[k]) % uint32_t(grid.size[k]), grid);
+    MRLANG_UNROLL
+    for (int k = 0; k < P::Rank; ++k) {
+      beside.lies(k, within[k], grid);
+      const uint32_t left = run[k] - step[k]; // up to the run's end, which may be 2^32
+      within[k] = within[k] >= left ? within[k] - left : within[k] + step[k];
+    }
     pass(i, beside, s);
   }
   if (P::Out)
@@ -244,7 +270,9 @@ template <class P, bool Pairs> __global__ void k_near(P pass, Grid grid, int64_t
 }
 
 /// See Cpu::tangent.  `parts`: the scalar's, or null.
-__global__ void k_tangent(cx *z, const cx *p, real t, real lift, Layout l, double *parts) {
+template <class P>
+__global__ void k_tangent(cx *z, P p, real t, real lift, Layout l, bool rest,
+                          double *parts) {
   __shared__ double shared[WIDTH];
   const int64_t n = l.kept[0] * l.kept[1];
   double sum = 0;
@@ -256,15 +284,10 @@ __global__ void k_tangent(cx *z, const cx *p, real t, real lift, Layout l, doubl
       m += a.x * a.x + a.y * a.y;
       d += a.x * b.x + a.y * b.y;
     }
-    const real length = sqrt(m), size = length + lift;
-    const bool on = length > 0 && size > t;
-    sum -= on ? d / length : real(0);
-    d = on ? t / size * d / m : real(0);
-    m = on ? 1 - t / size : real(0);
-    JOINT(o, l) {
-      cx a = p[at + o], b = z[at + o];
-      z[at + o] = {m * b.x + d * a.x, m * b.y + d * a.y};
-    }
+    const real by = l.factor(at), length = sqrt(m);
+    const Bend bend(m, d, length, length + by * lift, by * t, rest);
+    sum -= bend.on ? by * d / length : real(0);
+    JOINT(o, l) z[at + o] = bend(z[at + o], p[at + o]);
   }
   if (parts)
     keep(parts, shared, sum);
@@ -392,6 +415,7 @@ struct Cuda : Passes<Cuda> {
   };
   Nothing alone() const { return {}; }
   Nothing trips(const Program &) const { return {}; }
+  static constexpr bool Fetches = true;
   static constexpr bool joins(const Program &, int32_t, int32_t) { return false; }
   int spread(const Step &, const void *, void *) { return 1; } // the CPU's
   void *queue() const { return stream; }
@@ -517,8 +541,9 @@ struct Cuda : Passes<Cuda> {
     k_shrunk<true, F, W>
         <<<blocks(l.kept[0] * l.kept[1]), WIDTH, 0, stream>>>(f, w, real(t), l);
   }
-  template <class W, class F> void leaning(W w, const cx *p, double t, const Layout &l, F f) {
-    k_leaning<F, W><<<blocks(l.kept[0] * l.kept[1]), WIDTH, 0, stream>>>(f, w, p, real(t), l);
+  template <class W, class P, class F>
+  void leaning(W w, P p, double t, bool after, const Layout &l, F f) {
+    k_leaning<<<blocks(l.kept[0] * l.kept[1]), WIDTH, 0, stream>>>(f, w, p, real(t), after, l);
   }
   template <class P> void near(P pass, const Grid &grid, int64_t n, int slot) {
     double *parts = P::Out ? at(slot) : nullptr;
@@ -529,11 +554,13 @@ struct Cuda : Passes<Cuda> {
       }
     k_near<P, false><<<blocks(n), WIDTH, 0, stream>>>(pass, grid, n, parts);
   }
-  void tangent(void *z, void *point, double t, double lift, const Layout &l, int slot) {
+  template <class P>
+  void tangent(void *z, P point, double t, double lift, const Layout &l, int slot,
+               bool rest = false) {
     if (slot >= 0) // a sum over another size may have filled more parts
       clear(slot, 1);
     k_tangent<<<blocks(l.kept[0] * l.kept[1]), WIDTH, 0, stream>>>(
-        c(z), c(point), real(t), real(lift), l, slot < 0 ? nullptr : at(slot));
+        c(z), point, real(t), real(lift), l, rest, slot < 0 ? nullptr : at(slot));
   }
   int low_rank(void *f, void *z, int rank, const int64_t *table, double t, void *room) {
     using Fn = const char *(*)(void *, int, const int64_t *, float, void *, void *);
@@ -557,7 +584,7 @@ struct Cuda : Passes<Cuda> {
   }
   /// See mrlang_cuda_wavelet_levels.  2: not done.
   int levels(const Prox &g, void *a, void *c, const int64_t *shift, double t, bool there,
-             bool again) {
+             bool again, void *room = nullptr) {
     if (!g.levels)
       return 2;
     using Fn = int (*)(void *, void *, int, const int64_t *, const int64_t *, const int64_t *,
@@ -565,7 +592,7 @@ struct Cuda : Passes<Cuda> {
                        void *, void *);
     return reinterpret_cast<Fn>(g.levels)(a, c, g.rank, g.shape, g.whole, shift, g.steps, g.count,
                                           g.filters, g.taps, g.modes, float(t), there, again,
-                                          nullptr, stream);
+                                          room, stream);
   }
   /// out = in, arrays of one shape and strides of their own.
   void carry(const cx *in, const int64_t *from, void *out, const int64_t *into,
@@ -619,10 +646,10 @@ EXPORT void mrlang_cuda_adam(void *x, void *m, void *v, const void *g, const voi
     go(float(0));
 }
 
-EXPORT double mrlang_cuda_lanczos(const Program *A, int64_t n, int64_t iters, void *scalars,
-                                  void *stream) {
+EXPORT double mrlang_cuda_lanczos(const Program *A, int64_t n, int64_t iters, double most,
+                                  void *scalars, void *stream) {
   Cuda v(scalars, stream);
-  return checked(lanczos(v, *A, n, iters));
+  return checked(lanczos(v, *A, n, iters, most));
 }
 
 // out = in for arrays of four axes, with entries of so many bytes, where the fastest axis

@@ -1,0 +1,416 @@
+"""Opt-in matrix-free least squares for fixed MRI encodings on CPU."""
+
+from __future__ import annotations
+
+import ctypes
+import math
+import weakref
+from typing import NamedTuple
+
+import torch
+
+from . import _native, _shifted, _stream
+from ._autograd import live, tracked
+from ._linop import FFT, LinearOperator, _Adjoint, as_given
+from ._nufft import NUFFT
+from ._runtime import solver_library
+
+
+class LeastSquaresResult(NamedTuple):
+    x: torch.Tensor
+    method: str
+    reason: str
+    iterations: int
+    converged: bool
+    residual: float
+    normal_residual: float
+    initial_normal_residual: float
+    forward_calls: int
+    adjoint_calls: int
+    state_bytes: int
+
+
+def _sources(a):
+    # as_given can construct a fresh view for a broadcast weight. Check
+    # the underlying source without materializing its expanded tensor.
+    for factor in a._factors():
+        op = factor.op if type(factor) is _Adjoint else factor
+        if type(op) is FFT:
+            continue
+        if type(op) is NUFFT:
+            yield op.traj
+            continue
+        spread = vars(op).get("_spread")
+        w = vars(op).get("weights")
+        if spread is not None and (w is None or w is spread._full):
+            yield spread.compact
+        else:
+            yield w
+
+
+def _bindings(a):
+    return tuple(weakref.ref(w) for w in _sources(a))
+
+
+def _check_bindings(a, bindings):
+    current = tuple(_sources(a))
+    if len(current) != len(bindings) or any(
+        ref() is not w or w is None for ref, w in zip(bindings, current, strict=True)
+    ):
+        raise RuntimeError("encoding tensor replaced, construct a fresh operator")
+
+
+class _DataSolution(torch.autograd.Function):
+    """Derivative of the unique damped minimizer for a fixed encoding."""
+
+    @staticmethod
+    def forward(ctx, b, x, a, options, *weights):
+        ctx.a, ctx.options = a, options
+        ctx.bindings = _bindings(a)
+        ctx.save_for_backward(*weights)
+        return x.view_as(x)
+
+    @staticmethod
+    def backward(ctx, g):
+        # Unpack before the solve to check saved weight versions.
+        weights = ctx.saved_tensors
+        _check_bindings(ctx.a, ctx.bindings)
+        # A (Aᴴ A + d² I)⁻¹ = (A Aᴴ + d² I)⁻¹ A.
+        grad = least_squares(ctx.a.H, g, **ctx.options).x
+        return (grad, None, None, None, *(None for _ in weights))
+
+    @staticmethod
+    def jvp(ctx, db, *_):
+        return least_squares(ctx.a, db, **ctx.options).x
+
+
+def _validate(a, b, implicit):
+    if not isinstance(a, LinearOperator) or not isinstance(b, torch.Tensor):
+        raise TypeError("expected an encoding and a data tensor")
+    if (
+        b.device.type != "cpu"
+        or b.dtype != torch.complex64
+        or b.layout != torch.strided
+        or b.shape != a.oshape
+        or not b.numel()
+        or not math.prod(a.ishape)
+    ):
+        raise ValueError("need complex64 CPU data of the encoding output shape")
+    if not isinstance(implicit, bool):
+        raise TypeError("implicit must be a bool")
+    if torch._C._are_functorch_transforms_active():
+        raise ValueError("least squares does not support torch.func transforms")
+    if live(a) or (tracked(b) and not implicit):
+        raise ValueError("least squares currently requires fixed operators and data")
+    weights = []
+    for factor in a._factors():
+        op = factor.op if type(factor) is _Adjoint else factor
+        if type(op) is FFT:
+            continue
+        if type(op) is NUFFT and tracked(op.traj):
+            raise ValueError("need fixed trajectories")
+        if implicit and type(op) is NUFFT:
+            raise ValueError(
+                "implicit least squares needs a Cartesian or local encoding"
+            )
+        _shifted._structure(op)
+        if implicit:
+            weights.append(as_given(op))
+    return weights
+
+
+def _settings(damp, tol, iters, check, max_state_bytes, allow_normal, implicit):
+    if not isinstance(allow_normal, bool):
+        raise TypeError("allow_normal must be a bool")
+    if type(damp) not in (int, float) or not (
+        damp == 0
+        or math.sqrt(torch.finfo(torch.float32).tiny)
+        <= damp
+        <= math.sqrt(torch.finfo(torch.float32).max)
+    ):
+        raise ValueError("need nonnegative damping with representable square")
+    if implicit and not damp:
+        raise ValueError("implicit derivatives require positive damping")
+    if type(tol) not in (int, float) or not 0 < tol < 1:
+        raise ValueError("need a tolerance between zero and one")
+    if any(
+        not isinstance(x, int) or isinstance(x, bool) or not 0 < x < 2**63 - 1
+        for x in (iters, check)
+    ):
+        raise ValueError("need positive iteration and check counts")
+    if max_state_bytes is not None and (
+        not isinstance(max_state_bytes, int)
+        or isinstance(max_state_bytes, bool)
+        or max_state_bytes < 0
+    ):
+        raise ValueError("need a nonnegative integer state budget")
+
+
+def _state_sizes(image, data):
+    return dict(
+        cg=4 * image + data, lsqr=4 * image + 2 * data, lsmr=5 * image + 2 * data
+    )
+
+
+def _iterative(image, data, sizes, use_normal, cap):
+    limit = math.inf if cap is None else cap
+    if use_normal and sizes["lsqr"] > limit:
+        return "cg", "CG fits the state budget with one data vector"
+    if use_normal and data >= 2 * image:
+        return "cg", "CG saves a data vector for a tall encoding"
+    if sizes["lsmr"] > limit:
+        return "lsqr", "LSQR saves one image under the state budget"
+    return "lsmr", "LSMR targets the normal residual"
+
+
+def least_squares(
+    a,
+    b,
+    *,
+    method,
+    damp=0.0,
+    tol=1e-5,
+    iters=100,
+    check=5,
+    max_state_bytes=None,
+    implicit=False,
+    allow_normal=False,
+):
+    """Minimize ||A x - b||² + damp² ||x||² from zero, on complex64 CPU data.
+
+    Pass method="lsqr", "lsmr" or "auto". Auto prefers LSMR for the normal
+    residual stopping test, or LSQR to save one image under max_state_bytes.
+    To also consider a direct reduction and CG, set allow_normal=True
+    with method="auto". Pin either with method="direct" or "cg".
+    Both require positive damping and fixed data without implicit AD.
+    The state cap counts solver vectors including x, excluding b and
+    operator work. Direct factorization needs an uncapped solve.
+    For weighted least squares supply W @ A and W(b) with W the square root
+    weight. The returned residual is ||A x - b||. Convergence requires
+    ||A.H(A x - b) + damp² x|| <= tol ||A.H b||. Inspect result.converged
+    before using a truncated solve. With implicit=True and positive damping,
+    differentiate the converged solution in the data for fixed Cartesian
+    or local operators. Each solve must converge, including in backward.
+    The method and state limit apply to each derivative solve too.
+    """
+    weights = _validate(a, b, implicit)
+    if method not in ("auto", "lsqr", "lsmr", "direct", "cg"):
+        raise ValueError("expected auto, direct, cg, lsqr or lsmr")
+    _settings(damp, tol, iters, check, max_state_bytes, allow_normal, implicit)
+    n, m = math.prod(a.ishape), b.numel()
+    if method in ("direct", "cg"):
+        if implicit or not damp:
+            raise ValueError(
+                "direct and cg require positive damping and implicit=False"
+            )
+    use_normal = method == "auto" and allow_normal and damp > 0 and not implicit
+    image, data = n * b.element_size(), b.nbytes
+    sizes = _state_sizes(image, data)
+    reason = "explicit method"
+    if method == "direct" and max_state_bytes is not None:
+        raise ValueError("direct workspace is not bounded by max_state_bytes")
+    if method == "direct" or (use_normal and max_state_bytes is None):
+        reduction = _reduction(a, iters if method == "auto" else None)
+        if reduction is not None:
+            return _normal_solve(
+                a,
+                b,
+                damp,
+                tol,
+                iters,
+                check,
+                2 * image + data,
+                "direct",
+                reason,
+                reduction,
+            )
+        if method == "direct":
+            raise ValueError("no verified direct reduction for this encoding")
+    if method == "auto":
+        method, reason = _iterative(image, data, sizes, use_normal, max_state_bytes)
+    size = sizes[method]
+    if max_state_bytes is not None and size > max_state_bytes:
+        raise MemoryError(f"{method} needs {size} bytes of solver state")
+    if method == "cg":
+        return _normal_solve(a, b, damp, tol, iters, check, size, method, reason, None)
+    x, steps, stats = _run(a, b, method, size, n, m, iters, check, damp, tol)
+    residual, normal, initial, fc, hc = stats
+    if implicit:
+        if normal > tol * initial:
+            raise RuntimeError("implicit least-squares solve did not converge")
+        if tracked(b):
+            options = dict(
+                method=method,
+                damp=damp,
+                tol=tol,
+                iters=iters,
+                check=check,
+                max_state_bytes=max_state_bytes,
+                implicit=True,
+            )
+            x = _DataSolution.apply(b, x, a, options, *weights)
+    return LeastSquaresResult(
+        x,
+        method,
+        reason,
+        steps,
+        normal <= tol * initial,
+        residual,
+        normal,
+        initial,
+        int(fc),
+        int(hc),
+        size,
+    )
+
+
+def _run(a, b, method, size, n, m, iters, check, damp, tol):
+    """Release the program pool before a forward derivative starts."""
+    lib = solver_library("cpu")
+    fn = getattr(lib, "mrlang_cpu_least_squares", None)
+    if fn is None:
+        raise RuntimeError("rebuild the CPU solver library for least squares")
+    ptr, i64, f64, i32 = ctypes.c_void_p, ctypes.c_int64, ctypes.c_double, ctypes.c_int
+    fn.argtypes = [ptr, ptr, i64, i64, i64, i64, f64, f64, i32, ptr, i32]
+    fn.restype = i64
+    with torch.no_grad(), _stream.reserve(b, size / (m * b.element_size())):
+        b = b.detach().resolve_conj().resolve_neg().contiguous()
+        x = b.new_zeros(a.ishape)
+        hb = torch.zeros_like(x) if method == "lsmr" else b.new_empty(0)
+        pool = _native.Pool(
+            [
+                x,
+                b,
+                torch.empty_like(x),
+                hb,
+                torch.empty_like(b),
+                torch.empty_like(b),
+                torch.empty_like(x),
+                torch.empty_like(x),
+            ]
+        )
+        forward, adjoint = _native.Program(a, pool), _native.Program(a.H, pool)
+        f, h = forward.struct(), adjoint.struct()
+        stats = (f64 * 5)()
+        steps = pool.finish(
+            fn(
+                ctypes.byref(f),
+                ctypes.byref(h),
+                n,
+                m,
+                iters,
+                check,
+                damp,
+                tol,
+                method == "lsmr",
+                stats,
+                torch.get_num_threads(),
+            )
+        )
+        return x, steps, stats
+
+
+def lsqr(a, b, **options):
+    """Matrix-free LSQR. See least_squares for damping and stopping."""
+    return least_squares(a, b, method="lsqr", **options)
+
+
+def lsmr(a, b, **options):
+    """Matrix-free LSMR. See least_squares for damping and stopping."""
+    return least_squares(a, b, method="lsmr", **options)
+
+
+def _reduction(a, limit):
+    # A local Gram must stay small even when a Mix describes a global matrix.
+    try:
+        local, transform, gain = _shifted._coordinates(a)
+    except ValueError:
+        return None
+    if type(local) not in _shifted._LOCAL:
+        return None
+    kind = _shifted._structure(local)
+    if kind == "mix" and limit is not None:
+        rows, cols = as_given(local).shape[:2]
+        if cols > min(rows, limit):
+            return None
+    return local, transform, gain, kind
+
+
+class _Pair(LinearOperator):
+    """Bind both products once without simplifying or forming a Gram."""
+
+    def __init__(self, a):
+        self.encoding = a
+        self.ishape = self.oshape = a.ishape
+
+    def _as_steps(self, program, x, y):
+        tmp = program.pool.temporary(self.encoding.oshape)
+        program._add(self.encoding, x, tmp)
+        program._add(self.encoding.H, tmp, y)
+
+
+def _cg(a, rhs, lam, tol, iters, check):
+    fn = getattr(solver_library("cpu"), "mrlang_cpu_least_squares_cg", None)
+    if fn is None:
+        raise RuntimeError("rebuild the CPU solver library for least-squares CG")
+    i64, f64 = ctypes.c_int64, ctypes.c_double
+    fn.argtypes = [ctypes.c_void_p, i64, i64, i64, f64, f64, ctypes.c_int]
+    fn.restype = i64
+    x = torch.zeros_like(rhs)
+    pool = _native.Pool([x, rhs, torch.empty_like(x), torch.empty_like(x)])
+    pair = _native.Program(_Pair(a), pool)
+    normal = pair.struct()
+    steps = pool.finish(
+        fn(
+            ctypes.byref(normal),
+            rhs.numel(),
+            iters,
+            check,
+            lam,
+            # Recursive residuals can underestimate the original equation.
+            # Leave rounding margin for the final check against the user tol.
+            max(0.5 * tol, torch.finfo(torch.float32).eps),
+            torch.get_num_threads(),
+        )
+    )
+    return x, steps
+
+
+@torch.no_grad()
+def _normal_solve(a, b, damp, tol, iters, check, size, method, reason, reduction):
+    lam = damp**2
+    with _stream.reserve(b, size / b.nbytes):
+        # CG overwrites its starting residual. Even an adjoint returning a
+        # view of b must leave the caller's data intact for the final check.
+        rhs = a.H(b).clone(memory_format=torch.contiguous_format)
+        initial = float(torch.linalg.vector_norm(rhs, dtype=torch.complex128))
+        if not math.isfinite(initial):
+            raise FloatingPointError("nonfinite least-squares right side")
+        steps = 0
+        if not initial:
+            x = torch.zeros_like(rhs)
+            reason = "stationary zero start"
+        elif reduction is not None:
+            x, _, reason = _shifted._direct(a, rhs, lam, tol, *reduction)
+        else:
+            x, steps = _cg(a, rhs, lam, tol, iters, check)
+        del rhs
+        r = a(x) - b
+        g = a.H(r) + lam * x
+        residual = float(torch.linalg.vector_norm(r, dtype=torch.complex128))
+        normal = float(torch.linalg.vector_norm(g, dtype=torch.complex128))
+        if not math.isfinite(residual) or not math.isfinite(normal):
+            raise FloatingPointError("nonfinite least-squares residual")
+    return LeastSquaresResult(
+        x,
+        method,
+        reason,
+        steps,
+        normal <= tol * initial,
+        residual,
+        normal,
+        initial,
+        steps + 1,
+        steps + 2,
+        size,
+    )

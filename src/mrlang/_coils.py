@@ -100,6 +100,21 @@ def maps_at(C: CoilKernels, axis: int, first: int, out: torch.Tensor) -> None:
         out.mul_(part.reshape(places, *out.shape[2:]))
 
 
+def kernels_at(C: CoilKernels, back: int, place: int) -> CoilKernels | None:
+    """``C`` for one place of its image along the axis ``back`` from the end, which is
+    no longer there: the kernels are transformed along it for this place alone."""
+    if len(C.spatial) < 2:
+        return None
+    axis = len(C.spatial) - back
+    kernels = C.kernels.movedim(1 + axis, -1)
+    how = kernels.shape[-1], C.spatial[axis], kernels.dtype, kernels.device
+    T = _synthesis(*how, C.oversampling)
+    scale = None if C.scale is None else C.scale.select(axis, place)
+    at = len(C.ishape) - back
+    image = (*C.ishape[:at], *C.ishape[at + 1 :])
+    return CoilKernels(kernels @ T[place], image, C.oversampling, scale)
+
+
 def _expanded(kernels, spatial, out, oversampling) -> torch.Tensor:
     lead = kernels.dim() - len(spatial)
     cur = kernels
@@ -431,17 +446,27 @@ class Made(LinearOperator):
 
     def __init__(self, C: CoilKernels) -> None:
         self.ishape, self.oshape = C.ishape, C.oshape
+        # Frequencies that the grid of a thin volume does not have are nothing in a map
+        # (`_synthesis`), and a card's kernel takes its root from the first of a row.
+        kernels = C.kernels
+        for axis, n in enumerate(C.spatial, 1):
+            m, wide = kernels.shape[axis], max(n, round(C.oversampling * n))
+            if m > wide:
+                kernels = kernels.narrow(axis, m // 2 - wide // 2, wide)
+        kernels = kernels.contiguous()
         # With coefficients in front of the volume, which see the same maps.
-        self.kernels = C.kernels.view(
-            C.kernels.shape[0], *C._tail[:-3], *C.kernels.shape[1:]
+        self.kernels = kernels.view(
+            kernels.shape[0], *C._tail[: -len(C.spatial)], *kernels.shape[1:]
         )
         # Views, so that axes of one length do not share an argument, which would be
         # a kernel of its own.
         given = self.kernels.dtype, self.kernels.device, C.oversampling
         self.by = [
             _synthesis(m, n, *given).view(n, m)
-            for m, n in zip(self.kernels.shape[-3:], C.spatial, strict=True)
+            for m, n in zip(kernels.shape[1:], C.spatial, strict=True)
         ]
+        # What a card has no way for (half_made.cu): one sample along an axis.
+        self.thin = min(kernels.shape[1:]) < 2
 
     def _emit(self, e) -> str:
         core = maps = _tensor_type(4, torch.complex64)
@@ -490,7 +515,9 @@ def read_maps(maps, kernels, spatial) -> torch.Tensor | KernelMaps:
     """What ``kernels=`` of an encoding asks for: ``maps`` themselves, the
     kernels they are, or kernels of the size it gives made from them."""
     if isinstance(maps, CoilKernels):
-        return maps_of(maps)
+        # With what they were computed from, which its programs do not know.
+        live = maps.__dict__.get("_live") or (maps.kernels, maps.scale)
+        return KernelMaps(live[0], maps.spatial, maps.oversampling, live[1])
     if kernels is False or kernels is None:
         return maps
     if kernels is True:
@@ -516,10 +543,12 @@ def read_sets(maps, kernels, image_shape) -> torch.Tensor:
     return torch.stack(made)
 
 
-def coils_of(maps, image_shape: Sequence[int], storage=None) -> Coils:
+def coils_of(
+    maps, image_shape: Sequence[int], storage=None, *, spatial_ndim: int | None = None
+) -> Coils:
     """The operator of maps, or of the kernels they are kept as."""
     if not isinstance(maps, KernelMaps):
-        return Coils(maps, image_shape, storage=storage)
+        return Coils(maps, image_shape, storage=storage, _spatial_ndim=spatial_ndim)
     if storage is not None:
         raise ValueError("maps kept as kernels have no storage of their own")
     return CoilKernels(maps.kernels, image_shape, maps.oversampling, maps.scale)

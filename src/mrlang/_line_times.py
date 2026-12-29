@@ -981,16 +981,17 @@ class _Few(LinearOperator):
 
     _native = True
 
-    def __init__(self, own: Lines, maps: torch.Tensor, matrices: torch.Tensor) -> None:
+    def __init__(self, own: Lines, maps, matrices, image) -> None:
         self.own, self.maps, self.matrices = own, maps, matrices
-        self.ishape = self.oshape = (len(self.maps), own.nz, own.ny)
+        self.ishape = self.oshape = (len(self.maps), *image)
 
     def _reversed(self) -> LinearOperator:
         return self
 
     def _apply_native(self, x: torch.Tensor, out=None) -> torch.Tensor:
-        v = self.own.there_and_back(_to_lines(self.maps, self.matrices, x))
-        got = _from_lines(self.maps, self.matrices, v)
+        some = x.reshape(len(x), self.own.nz, self.own.ny)
+        v = self.own.there_and_back(_to_lines(self.maps, self.matrices, some))
+        got = _from_lines(self.maps, self.matrices, v).view(self.oshape)
         return got if out is None else out.copy_(got)
 
     def _name(self) -> str:
@@ -1044,10 +1045,11 @@ class Apart:
         if self.train is not None:
             self.at_once = min(own.nx, PLACES * _shared(self.train.count))
 
-    def said(self, phased: bool = False) -> tuple:
+    def said(self, phased: bool = False, folds: bool = False) -> tuple:
         """`Product` of runtime/common/arrange.h: always a few places at a time, as the
         whole volume makes the matrices anew every time."""
-        return self.order, self.image, self.coils, 1, 0, self.at_once, False, phased
+        shape = self.order, self.image, self.coils, 1, 0
+        return *shape, self.at_once, False, phased, folds
 
     def room(self, places: int, device) -> tuple:
         own = self.own
@@ -1079,7 +1081,7 @@ class Apart:
 
     def around(self, room: tuple, _) -> LinearOperator:
         if self.train is None:
-            return _Few(self.own, *room)
+            return _Few(self.own, *room, self.shape[:-1])
         maps, field = room
         if self.series is None:
             normal = self.train.on(maps, field)

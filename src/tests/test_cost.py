@@ -1,5 +1,7 @@
 """What a schedule holds, and which lengths and layouts pay (mrlang._cost)."""
 
+import math
+
 import mrlang as mr
 import pytest
 import torch
@@ -38,6 +40,23 @@ def test_a_small_budget_does_not_bring_the_sets_on_a_processor():
     assert "zero-filled" in mr.Sense(maps, traj=traj, toeplitz=True).N.plan()
     with mr.memory(budget=64 * 1024):
         assert "zero-filled" in mr.Sense(maps, traj=traj, toeplitz=True).N.plan()
+
+
+def test_zero_filling_alone_is_no_convolution():
+    """A stack of two slices, one coil (random case 724051 on a card): the transform
+    mixes the slices, so of ``A^H A`` only the zero-filling goes a slice at a time.  The
+    planner read the axes of a transform that was not in that part."""
+    from mrlang import _stream
+    from mrlang._linop import Pad
+
+    small, long = (2, 96, 64), (2, 192, 128)
+    fill, F = Pad(small, long, corner=True), mr.FFT(long, axes=(0, 1, 2))
+    N = fill.H @ F.H @ mr.Diagonal(torch.rand(long), long) @ F @ fill
+    split = _stream.find_split(N)
+    assert [type(f) for f in split.core] == [Pad] and split.count == 2
+    assert not split.zero_filled
+    with pytest.raises(RuntimeError, match="not a zero-filled convolution"):
+        split.cut.volumes(True, 1)
 
 
 def test_what_the_plan_says_a_line_kernel_holds():
@@ -163,3 +182,24 @@ def test_a_line_kernel_of_slices_gets_all_coils_in_one_call(monkeypatch):
     monkeypatch.setenv("MRLANG_LINES", "0")
     split = _stream.find_split(C.H @ F.H @ K @ F @ C)
     assert not _stream._walks(split, card, [], False)
+
+
+def test_segments_in_one_operator_or_chains_as_an_a40_timed_them():
+    """Points off the grid by chains, and what lies on it in one operator."""
+    from mrlang._call import extension
+
+    stacked, beside = extension().segments_stacked, extension().segments_in_cache
+    room = 38 << 30
+    for images, samples, spatial in (
+        (30, 48 * 8 * 384, (192, 192)),
+        (30, 48 * 8 * 512, (256, 256)),
+        (6, 128**3, (128, 128, 128)),
+    ):
+        given = images, samples, math.prod(spatial), len(spatial), room
+        assert not stacked(*given, True)
+    assert stacked(4, 20 * 192**2, 192**2, 2, room, True)  # many samples, few segments
+    assert stacked(4, int(1.33 * 192**2), 192**2, 2, room, False)  # four cores
+    for coils, segments, n in ((8, 6, 192), (8, 2, 192), (4, 4, 256)):
+        assert beside(segments, coils * n**3, room, True)
+        assert not beside(segments, coils * n**3, room, False)
+        assert not beside(segments, coils * n**3, 1 << 29, True)

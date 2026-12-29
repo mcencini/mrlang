@@ -1,8 +1,9 @@
 // The solvers of ../solvers.h on the CPU, on PyTorch's OpenMP threads
 // (the library is linked without an OpenMP runtime, as the NUFFT module is).
 //
-// Sums are taken in double over the parts of a fixed split, so that a result
-// does not depend on the number of threads.
+// Generic passes sum short runs in array precision, then double over the runs.
+// In the direct path the OpenMP reduction order can change with the thread
+// count, so the scalar result need not have identical bits.
 
 #ifndef MRLANG_REAL
 #define MRLANG_SINGLE // what there is in single precision only is in this library
@@ -11,6 +12,7 @@
 #include "../adam.h"
 #include "../common/symbol.h"
 #include "../layers.h"
+#include "../least_squares.h"
 #include "../lbfgs.h"
 #include "../smooth.h"
 #include "../varpro.h"
@@ -22,6 +24,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <type_traits>
 #include <vector>
 
@@ -211,9 +214,13 @@ struct Cpu : Passes<Cpu> {
   // --- a product one place at a time ------------------------------------------------------
 
   /// Places whose weights are gathered at once: a cache line of each row where
-  /// the places are what lies side by side in memory.
+  /// the places are what lies side by side in memory, else one.
   static int64_t together_of(const Step &s) {
-    return s.gather ? std::max<int64_t>(1, 64 / s.gather->bytes) : 1;
+    if (!s.gather)
+      return 1;
+    const Gather &g = *s.gather;
+    const int64_t apart = s.args[g.at + 3 + g.dims + 1] * g.unit;
+    return std::max<int64_t>(1, 64 / std::max(apart, g.bytes));
   }
 
   /// Copies n[0] x n[1] x ... entries, by steps in bytes; the last loop is the
@@ -223,12 +230,62 @@ struct Cpu : Passes<Cpu> {
                      const int64_t *into) {
     if (rank == 1) {
       const int64_t a = step[0], b = into[0];
+      if (a == sizeof(T) && b == a) {
+        std::memcpy(to, from, n[0] * a);
+        return;
+      }
       for (int64_t i = 0; i < n[0]; ++i)
         std::memcpy(to + i * b, from + i * a, sizeof(T));
       return;
     }
     for (int64_t i = 0; i < n[0]; ++i)
       copied<T>(from + i * step[0], to + i * into[0], rank - 1, n + 1, step + 1, into + 1);
+  }
+
+  static float widened(uint16_t h) {
+    const uint32_t bits = uint32_t(h) << 16;
+    float f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+  }
+  /// The nearest bfloat16, of two as near the even one.
+  static uint16_t rounded(float f) {
+    uint32_t bits;
+    std::memcpy(&bits, &f, 4);
+    return uint16_t((bits + 0x7fff + (bits >> 16 & 1)) >> 16);
+  }
+
+  static void multiply(Complex<float> *w, const Complex<float> *a, int64_t n) {
+#pragma omp simd
+    for (int64_t i = 0; i < n; ++i) {
+      const float x = w[i].x, y = w[i].y;
+      w[i].x = x * a[i].x - y * a[i].y;
+      w[i].y = x * a[i].y + y * a[i].x;
+    }
+  }
+
+  /// w[i] *= a[i] for `n` weights in single precision or in bfloat16, of `bytes` each.
+  static void weigh(char *weights, int64_t bytes, const Complex<float> *a, int64_t n) {
+    if (bytes == 4) {
+      auto *w = reinterpret_cast<uint16_t *>(weights);
+      // Some at a time as floats: compilers make vector code of each of the three loops,
+      // and not of one that converts and multiplies.
+      constexpr int64_t SOME = 256;
+      Complex<float> z[SOME];
+      float *const f = &z[0].x;
+      for (int64_t at = 0; at < n; at += SOME, w += 2 * SOME, a += SOME) {
+        const int64_t some = std::min(SOME, n - at);
+#pragma omp simd
+        for (int64_t i = 0; i < 2 * some; ++i)
+          f[i] = widened(w[i]);
+        multiply(z, a, some);
+#pragma omp simd
+        for (int64_t i = 0; i < 2 * some; ++i)
+          w[i] = rounded(f[i]);
+      }
+      return;
+    }
+    multiply(reinterpret_cast<Complex<float> *>(weights), a, n);
   }
 
   /// The weights of the places around `p`, in the kernel's order: this
@@ -239,6 +296,7 @@ struct Cpu : Passes<Cpu> {
       const Step *step = nullptr;
       int64_t from = -1;
       std::vector<char> data;
+      std::vector<Complex<float>> times;
     } own;
     const Gather &g = *s.gather;
     const int64_t *a = s.args + g.at, *size = a + 3, *lies = size + g.dims;
@@ -258,12 +316,30 @@ struct Cpu : Passes<Cpu> {
         inner /= size[k];
         n[r] = size[k], step[r] = lies[k] * g.unit, into[r++] = inner;
       }
-      n[r] = std::min(few, size[1] - from), step[r] = lies[1] * g.unit, into[r++] = rest;
-      const char *at = reinterpret_cast<const char *>(a[1]) + a[2] * g.unit + from * step[r - 1];
+      const int64_t many = std::min(few, size[1] - from);
+      if (few > 1)
+        n[r] = many, step[r] = lies[1] * g.unit, into[r++] = rest;
+      const char *at =
+          reinterpret_cast<const char *>(a[1]) + (a[2] + from * lies[1]) * g.unit;
       if (g.bytes == 8)
         copied<int64_t>(at, own.data.data(), r, n, step, into);
       else
         copied<int32_t>(at, own.data.data(), r, n, step, into);
+      if (g.times) { // those places of it in the same way, and then every coil
+        const int64_t each = rest / g.bytes / size[0];
+        own.times.resize(few * each);
+        for (int k = 1; k < g.rank - 1; ++k)
+          step[k] = 8 * g.by[k], into[k] = into[k] / g.bytes * 8;
+        if (few > 1)
+          step[r - 1] = 8 * g.by[0], into[r - 1] = 8 * each;
+        copied<int64_t>(reinterpret_cast<const char *>(g.times + from * g.by[0]),
+                        reinterpret_cast<char *>(own.times.data()), r - 1, n + 1, step + 1,
+                        into + 1);
+        for (int64_t q = 0; q < many; ++q)
+          for (int64_t c = 0; c < size[0]; ++c)
+            weigh(own.data.data() + q * rest + c * each * g.bytes, g.bytes,
+                  own.times.data() + q * each, each);
+      }
       own.solve = number, own.step = &s, own.from = from;
     }
     return own.data.data() + (p - from) * rest;
@@ -643,7 +719,7 @@ struct Cpu : Passes<Cpu> {
       runs(l, f);
   }
 
-  /// f(first entry, count) for places [lo, hi) along `axis` of the grid of a
+  /// f(first entry, count, stride) for places [lo, hi) along `axis` of the grid of a
   /// piece, or what its corner leaves of them, on this thread.  Axes that `l`
   /// joins are walked by f.
   template <class F>
@@ -660,7 +736,9 @@ struct Cpu : Passes<Cpu> {
           return true;
       return false;
     };
-    const int last = rank - 1;
+    int run = rank - 1; // the last axis that is not joined
+    while (run >= 0 && joined(run))
+      --run;
     int64_t from[MAX_RANK] = {}, to[MAX_RANK];
     std::copy_n(q.shape.begin(), rank, to);
     from[axis] = lo, to[axis] = hi;
@@ -669,21 +747,18 @@ struct Cpu : Passes<Cpu> {
       for (int k = 0; k < rank; ++k)
         if (from[k] >= to[k])
           return;
-      const bool across = joined(last);
       int64_t at[MAX_RANK];
       std::copy_n(from, rank, at);
-      const int64_t step = across ? 1 : RUN;
       for (;;) {
         int64_t first = 0;
         for (int k = 0; k < rank; ++k)
           first += at[k] * stride[k];
-        const int64_t count = across ? 1 : std::min(RUN, to[last] - at[last]);
-        f(first, count);
-        int k = last;
+        f(first, run < 0 ? 1 : std::min(RUN, to[run] - at[run]), run < 0 ? 1 : stride[run]);
+        int k = run;
         for (; k >= 0; --k) {
           if (joined(k))
             continue;
-          at[k] += k == last ? step : 1;
+          at[k] += k == run ? RUN : 1;
           if (at[k] < to[k])
             break;
           at[k] = from[k];
@@ -737,15 +812,19 @@ struct Cpu : Passes<Cpu> {
 
   /// f(first entry, count, stride, layout) on all runs of kept indices: put
   /// off where that is possible, else now.  `ahead`: it touches the entries of
-  /// one array alone, in place.
-  template <class F> void walk(const Layout &l, bool ahead, F f) {
+  /// one array alone, in place.  `more`: so many times the bytes of two arrays.
+  template <class F> void walk(const Layout &l, bool ahead, F f, double more = 1) {
     mrlang_sweep::Piece q;
     if (placed(l, q) && collecting) {
       q.pointwise = ahead;
+      q.bytes = int64_t(more * double(q.bytes));
       const Layout mine = l;
       q.part = [=](const mrlang_sweep::Piece &q, int axis, int64_t lo, int64_t hi, double *) {
-        part_of(mine, q, axis, lo, hi, [&](int64_t at, int64_t count) {
-          f(at, count, std::integral_constant<int64_t, 1>{}, mine);
+        part_of(mine, q, axis, lo, hi, [&](int64_t at, int64_t count, int64_t stride) {
+          if (stride == 1)
+            f(at, count, ONE, mine);
+          else
+            f(at, count, stride, mine);
         });
       };
       sweep.add(std::move(q));
@@ -766,7 +845,7 @@ struct Cpu : Passes<Cpu> {
         for (int64_t i = 0; i < count; ++i)
           m[i] += square<real>(z[at + o + i * stride]);
       });
-      kept(m, tf, count);
+      kept(m, tf, count, l, at, stride);
       const real whole = ball ? 0 : 1, sign = ball ? 1 : -1;
       joint(l, [&](int64_t o) {
 #pragma omp simd
@@ -776,11 +855,46 @@ struct Cpu : Passes<Cpu> {
     });
   }
 
-  /// c = t / max(|w|, t) from |w|^2: shrinking w by t leaves (1 - c) w.
-  static void kept(real *m, real t, int64_t count) {
+  /// c = t / max(|w|, t) from |w|^2: shrinking w by t leaves (1 - c) w.  The run begins at
+  /// entry `at`; `part`: which number of its pairs.
+  template <class S>
+  static void kept(real *m, real t, int64_t count, const Layout &l, int64_t at, S stride,
+                   int part = 0) {
+    if (l.where) {
+      real own[RUN];
+      thresholds(own, t, count, l, at, stride, part);
+#pragma omp simd
+      for (int64_t i = 0; i < count; ++i)
+        m[i] = own[i] / std::max(std::sqrt(m[i]), std::max(own[i], SMALLEST));
+      return;
+    }
 #pragma omp simd
     for (int64_t i = 0; i < count; ++i)
       m[i] = t / std::max(std::sqrt(m[i]), t);
+  }
+  static constexpr real SMALLEST = std::numeric_limits<real>::min();
+
+  /// The threshold t at each entry of a run, which lies within one copy of the factors.
+  template <class S>
+  static void thresholds(real *own, real t, int64_t count, const Layout &l, int64_t at, S stride,
+                         int part = 0) {
+    const int64_t step = (l.pairs ? 2 : 1) * int64_t(stride);
+    const int64_t first = (l.pairs ? 2 : 1) * (at % l.wheres) + part;
+    if (l.narrow) {
+      const auto *w = static_cast<const uint16_t *>(l.where) + first;
+#pragma omp simd
+      for (int64_t i = 0; i < count; ++i) {
+        const uint32_t bits = uint32_t(w[i * step]) << 16;
+        float wide;
+        std::memcpy(&wide, &bits, 4);
+        own[i] = t * real(wide);
+      }
+    } else {
+      const auto *w = static_cast<const float *>(l.where) + first;
+#pragma omp simd
+      for (int64_t i = 0; i < count; ++i)
+        own[i] = t * real(w[i * step]);
+    }
   }
 
   /// z = the shrunk w and, unless it is null, u = w - z.
@@ -826,9 +940,9 @@ struct Cpu : Passes<Cpu> {
           }
         }
       });
-      kept(m, tf, count);
+      kept(m, tf, count, l, at, stride);
       if constexpr (Pairs)
-        kept(q, tf, count);
+        kept(q, tf, count, l, at, stride, 1);
       joint(l, [&](int64_t o) {
         const F mine = f;
         cx *const out = to;
@@ -842,51 +956,136 @@ struct Cpu : Passes<Cpu> {
     });
   }
 
+  /// `count` entries, every `s`-th from `at` on: where they are, and how far apart.
+  static std::pair<const cx *, int64_t> row(const cx *p, int64_t at, int64_t, int64_t s, cx *) {
+    return {p + at, s};
+  }
+  static std::pair<const cx *, int64_t> row(const Halved &p, int64_t at, int64_t count, int64_t s,
+                                            cx *room) {
+#pragma omp simd
+    for (int64_t i = 0; i < count; ++i)
+      room[i] = p[at + i * s];
+    return {room, 1};
+  }
+  static std::pair<const cx *, int64_t> row(const Packed &p, int64_t at, int64_t count, int64_t s,
+                                            cx *room) {
+    if (s != 1) {
+      for (int64_t i = 0; i < count; ++i)
+        room[i] = p[at + i * s];
+      return {room, 1};
+    }
+    const int64_t from = p.first + at, to = from + count;
+    for (int64_t i = from, end; i < to; i = end) { // of one unit each
+      end = std::min(to, (i / Stored::RUN + 1) * Stored::RUN);
+      const float unit = p.units[i / Stored::RUN];
+      const Half *const h = p.p;
+      cx *const into = room - from;
+#pragma omp simd
+      for (int64_t j = i; j < end; ++j)
+        into[j] = {real(unit * widen(h[j].x)), real(unit * widen(h[j].y))};
+    }
+    return {room, 1};
+  }
+
   /// z = the derivative of the shrinkage by t, applied to z:
   /// (1 - c) z + c p <p, z> / |p|^2 with c = t / |w| where |w| > t, and zero
   /// elsewhere.  p is the shrinkage's argument w, or, with `lift` = t, what it
   /// returned, which is as long as w less t.  To `slot`, unless negative, the
-  /// derivative by t of Re <z, the shrunk w>, for z as given.
-  void tangent(void *z_, void *point_, double t, double lift, const Layout &l, int slot) {
-    flush();
-    auto *z = static_cast<real *>(z_);
-    auto *p = static_cast<const real *>(point_);
+  /// derivative by t of Re <z, the shrunk w>, for z as given.  With `rest`, z less the
+  /// derivative applied to it.
+  /// `point`: a pointer, or `Packed`.
+  template <class P>
+  void tangent(void *z_, P point, double t, double lift, const Layout &l, int slot,
+               bool rest = false) {
+    auto *const z = static_cast<cx *>(z_);
     const real tf = static_cast<real>(t), more = static_cast<real>(lift);
-    const int64_t pieces = (l.kept[1] + RUN - 1) / RUN, all = l.kept[0] * pieces;
+    if (slot < 0)
+      return walk(
+          l, true,
+          [=](int64_t at, int64_t count, auto stride, const Layout &l) {
+            lean(z, point, tf, more, l, false, rest, at, count, stride);
+          },
+          sizeof(P) == sizeof(cx *) ? 1.5 : 1.25);
+    flush();
     double total = 0;
+    const int64_t pieces = (l.kept[1] + RUN - 1) / RUN, all = l.kept[0] * pieces;
 #pragma omp parallel for num_threads(threads) schedule(static) reduction(- : total) if (all > 1)
     for (int64_t k = 0; k < all; ++k) {
       const int64_t from = k % pieces * RUN, s = l.kept_stride[1];
       const int64_t at = k / pieces * l.kept_stride[0] + from * s;
       const int64_t count = std::min(RUN, l.kept[1] - from);
-      real m[RUN], d[RUN], sum = 0;
-      std::fill_n(m, count, real(0));
-      std::fill_n(d, count, real(0));
-      joint(l, [&](int64_t o) {
-        for (int64_t i = 0; i < count; ++i) {
-          const int64_t j = 2 * (at + o + i * s);
-          m[i] += p[j] * p[j] + p[j + 1] * p[j + 1];
-          d[i] += p[j] * z[j] + p[j + 1] * z[j + 1];
-        }
-      });
-      for (int64_t i = 0; i < count; ++i) {
-        const real length = std::sqrt(m[i]), size = length + more;
-        const bool on = length > 0 && size > tf;
-        sum += on ? d[i] / length : real(0);
-        d[i] = on ? tf / size * d[i] / m[i] : real(0);
-        m[i] = on ? 1 - tf / size : real(0);
-      }
-      total -= sum;
-      joint(l, [&](int64_t o) {
-        for (int64_t i = 0; i < count; ++i) {
-          const int64_t j = 2 * (at + o + i * s);
-          z[j] = m[i] * z[j] + d[i] * p[j];
-          z[j + 1] = m[i] * z[j + 1] + d[i] * p[j + 1];
-        }
-      });
+      if (s == 1)
+        total -= lean(z, point, tf, more, l, true, rest, at, count, ONE);
+      else
+        total -= lean(z, point, tf, more, l, true, rest, at, count, s);
     }
-    if (slot >= 0)
-      slots[slot] = total;
+    slots[slot] = total;
+  }
+  static constexpr std::integral_constant<int64_t, 1> ONE{};
+
+  /// ... for `count` places from `at` on, every `s`-th; returns, if `summing`, the sum.
+  template <class P, class S>
+  static real lean(cx *z, P point, real t, real lift, const Layout &l, bool summing, bool rest,
+                   int64_t at, int64_t count, S s) {
+    const real whole = rest ? 0 : 1, sign = rest ? 1 : -1;
+    real m[RUN] = {}, d[RUN] = {}, own[RUN], sum = 0;
+    // What is unpacked for the sums stays for the result, of so many directions.
+    constexpr int KEPT = 6;
+    cx room[KEPT + 1][RUN];
+    int n = 0;
+    joint(l, [&](int64_t o) {
+      const cx *const q = row(point, at + o, count, s, room[std::min(n++, KEPT)]).first;
+      along<P>(s, [&](auto by) {
+        const cx *const w = z + at + o;
+#pragma omp simd
+        for (int64_t i = 0; i < count; ++i) {
+          const cx a = q[i * by], b = w[i * s];
+          m[i] += a.x * a.x + a.y * a.y;
+          d[i] += a.x * b.x + a.y * b.y;
+        }
+      });
+    });
+    if (l.where)
+      thresholds(own, 1, count, l, at, s);
+    else
+      std::fill_n(own, count, real(1));
+    if (summing)
+#pragma omp simd reduction(+ : sum)
+      for (int64_t i = 0; i < count; ++i) {
+        const real length = std::sqrt(m[i]);
+        const bool on = length > 0 && length + own[i] * lift > own[i] * t;
+        sum += on ? own[i] * d[i] / length : real(0);
+      }
+#pragma omp simd
+    for (int64_t i = 0; i < count; ++i) {
+      const real length = std::sqrt(m[i]), size = length + own[i] * lift, off = own[i] * t;
+      const bool on = length > 0 && size > off;
+      const real c = on ? off / size : real(1);
+      d[i] = on ? -sign * c * d[i] / m[i] : real(0);
+      m[i] = whole + sign * c;
+    }
+    n = 0;
+    joint(l, [&](int64_t o) {
+      const bool there = !std::is_pointer_v<P> && n < KEPT;
+      cx *const mine = room[std::min(n++, KEPT)];
+      const cx *const q = there ? mine : row(point, at + o, count, s, mine).first;
+      along<P>(s, [&](auto by) {
+        cx *const w = z + at + o;
+#pragma omp simd
+        for (int64_t i = 0; i < count; ++i) {
+          const cx a = q[i * by], b = w[i * s];
+          w[i * s] = {m[i] * b.x + d[i] * a.x, m[i] * b.y + d[i] * a.y};
+        }
+      });
+    });
+    return sum;
+  }
+  /// f(how far apart the entries of a `row` of `point` are)
+  template <class P, class S, class F> static void along(S s, F f) {
+    if constexpr (std::is_pointer_v<P>)
+      f(s);
+    else
+      f(std::integral_constant<int64_t, 1>{});
   }
 
   /// f(entry, c) for the shrinkage (1 - c) w of w by t.
@@ -899,7 +1098,7 @@ struct Cpu : Passes<Cpu> {
         for (int64_t i = 0; i < count; ++i)
           m[i] += square<real>(w[at + o + i * stride]);
       });
-      kept(m, tf, count);
+      kept(m, tf, count, l, at, stride);
       joint(l, [&](int64_t o) {
         const F mine = f;
 #pragma omp simd
@@ -922,8 +1121,8 @@ struct Cpu : Passes<Cpu> {
           q[i] += a.y * a.y;
         }
       });
-      kept(m, tf, count);
-      kept(q, tf, count);
+      kept(m, tf, count, l, at, stride);
+      kept(q, tf, count, l, at, stride, 1);
       joint(l, [&](int64_t o) {
         const F mine = f;
 #pragma omp simd
@@ -934,8 +1133,10 @@ struct Cpu : Passes<Cpu> {
   }
 
   /// f(entry, {m, e}) for the derivative m w + e p of the shrinkage by t at p,
-  /// applied to w: that of `tangent` with nothing written.
-  template <class W, class F> void leaning(W w, const cx *p, double t, const Layout &l, F f) {
+  /// applied to w: that of `tangent` with nothing written.  `after`: p is what the
+  /// shrinkage returned.
+  template <class W, class P, class F>
+  void leaning(W w, P p, double t, bool after, const Layout &l, F f) {
     flush();
     const real tf = static_cast<real>(t);
     strided(l, [=, &l](int64_t at, int64_t count, auto stride) {
@@ -948,12 +1149,17 @@ struct Cpu : Passes<Cpu> {
           d[i] += dot<real>(a, w[at + o + i * stride]);
         }
       });
+      real own[RUN];
+      if (l.where)
+        thresholds(own, tf, count, l, at, stride);
+      else
+        std::fill_n(own, count, tf);
 #pragma omp simd
       for (int64_t i = 0; i < count; ++i) {
-        const real size = std::sqrt(m[i]);
-        const bool on = size > tf;
-        d[i] = on ? tf / size * d[i] / m[i] : real(0);
-        m[i] = on ? 1 - tf / size : real(0);
+        const real length = std::sqrt(m[i]), size = after ? length + own[i] : length;
+        const bool on = length > 0 && size > own[i];
+        d[i] = on ? own[i] / size * d[i] / m[i] : real(0);
+        m[i] = on ? 1 - own[i] / size : real(0);
       }
       joint(l, [&](int64_t o) {
         const F mine = f;
@@ -968,6 +1174,70 @@ struct Cpu : Passes<Cpu> {
   /// calling thread; returns their sum.  Along a row of the innermost
   /// differentiated axis the neighbours stay at the same distance, but for the
   /// first and the last entry of that axis.
+  /// A lift and the derivatives behind it, a run of entries after the other for each number.
+  template <class L, class P>
+  static void lifted(const Derived<L, P> &pass, const Near<L::Rank> &near, int64_t from,
+                     int64_t count) {
+    constexpr int D = L::Rank, ALL = Derived<L, P>::ALL;
+    cx b[ALL][EXACT];
+    const L lift = pass.lift;
+    entries<0>(0, count, nullptr, [&](int64_t j, real *) {
+      lift.made(from + j, near, [&](int k, cx s) { b[k][j] = s; });
+    });
+    leant(pass.one, from, count, b, D);
+    if constexpr (L::Strains)
+      leant(pass.two, from, count, b + D, ALL - D);
+    for (int k = 0; k < ALL; ++k)
+      entries<0>(0, count, nullptr, [&, out = lift.out + (from + k * lift.n)](int64_t j, real *) {
+        out.put(j, b[k][j]);
+      });
+  }
+  /// See `Differences`' Tangent: of `many` numbers a place, together or apart.
+  template <class P>
+  static void leant(const Tangent<P> &t, int64_t from, int64_t count, cx (*b)[EXACT], int many) {
+    if (t.t <= 0) {
+      for (int k = 0; t.rest && k < many; ++k)
+        std::fill_n(b[k], count, cx{0, 0});
+      return;
+    }
+    if (t.apart && many > 1) {
+      for (int k = 0; k < many; ++k)
+        leant(t, from + k * t.n, count, b + k, 1);
+      return;
+    }
+    cx room[10][EXACT];
+    const cx *p[10];
+    real m[EXACT] = {}, d[EXACT] = {}, by[EXACT];
+    for (int k = 0; k < many; ++k) {
+      p[k] = row(t.point, from + k * t.n, count, 1, room[k]).first;
+#pragma omp simd
+      for (int64_t i = 0; i < count; ++i) {
+        m[i] += p[k][i].x * p[k][i].x + p[k][i].y * p[k][i].y;
+        d[i] += p[k][i].x * b[k][i].x + p[k][i].y * b[k][i].y;
+      }
+    }
+    if (t.l.where)
+      thresholds(by, 1, count, t.l, from, int64_t(1));
+    else
+      std::fill_n(by, count, real(1));
+#pragma omp simd
+    for (int64_t i = 0; i < count; ++i) {
+      const real length = std::sqrt(m[i]), size = length + by[i] * t.lift, own = by[i] * t.t;
+      const bool on = length > 0 && size > own;
+      d[i] = on ? own / size * d[i] / m[i] : real(0);
+      m[i] = on ? own / size : real(1);
+      d[i] = t.rest ? -d[i] : d[i];
+      m[i] = t.rest ? m[i] : 1 - m[i];
+    }
+    for (int k = 0; k < many; ++k)
+#pragma omp simd
+      for (int64_t i = 0; i < count; ++i)
+        b[k][i] = {m[i] * b[k][i].x + d[i] * p[k][i].x, m[i] * b[k][i].y + d[i] * p[k][i].y};
+  }
+
+  template <class P> struct Lifts : std::false_type {};
+  template <class L, class P> struct Lifts<Derived<L, P>> : std::true_type {};
+
   template <bool Pairs, class P>
   static double stretch(const P &pass, const Grid &grid, int64_t lo, int64_t hi) {
     constexpr int D = P::Rank;
@@ -982,7 +1252,10 @@ struct Cpu : Passes<Cpu> {
         beside.set(k, i / grid.stride[k] % grid.size[k], grid);
       const P mine = pass;
       const Near<D, Pairs> known = beside; // unlike `beside`, never passed on by address
-      entries<P::Out>(i, end, &total, [&](int64_t j, real *s) { mine(j, known, s); });
+      if constexpr (Lifts<P>::value)
+        lifted(mine, known, i, end - i);
+      else
+        entries<P::Out>(i, end, &total, [&](int64_t j, real *s) { mine(j, known, s); });
     }
     return total;
   }
@@ -1025,7 +1298,9 @@ struct Cpu : Passes<Cpu> {
   }
 
   /// A card's way to do a level (cuda/wavelet.cu).  Here the steps join the trips.
-  int levels(const Prox &, void *, void *, const int64_t *, double, bool, bool) { return 2; }
+  int levels(const Prox &, void *, void *, const int64_t *, double, bool, bool, void * = nullptr) {
+    return 2;
+  }
   int wavelet(void *f, void *c, int rank, const int64_t *stride, const void *steps, int64_t count,
               const float *filters, int taps, int mode) {
     using Fn = const char *(*)(void *, int, const int64_t *, const void *, int64_t, const float *,
@@ -1197,9 +1472,10 @@ EXPORT void mrlang_cpu_adam(void *x, void *m, void *v, const void *g, const void
           moments<float>(beta1, beta2, step, eps, t));
 }
 
-EXPORT double mrlang_cpu_lanczos(const Program *A, int64_t n, int64_t iters, int threads) {
+EXPORT double mrlang_cpu_lanczos(const Program *A, int64_t n, int64_t iters, double most,
+                                 int threads) {
   Cpu v{threads};
-  return lanczos(v, *A, n, iters);
+  return lanczos(v, *A, n, iters, most);
 }
 
 EXPORT int64_t mrlang_cpu_each(Each *f, int threads) {
@@ -1374,4 +1650,22 @@ EXPORT int64_t mrlang_cpu_symbol(const cx *in, const cx *, cx *out, cx *, const 
 EXPORT void mrlang_cpu_solves(int64_t *out) {
   linear.take(out);
   smooth.take(out + 4);
+}
+
+EXPORT int64_t mrlang_cpu_least_squares(const Program *a, const Program *ah, int64_t n, int64_t m,
+                                         int64_t limit, int64_t check, double damp, double tol,
+                                         int mr, double *stats, int threads) {
+  Cpu v{threads};
+  return v.done(least_squares(v, *a, *ah, n, m, limit, check, damp, tol, mr, stats));
+}
+
+/// Zero-start CG on a bound adjoint pair. Return this solve's iteration
+/// count directly, without consuming the process-wide solver counters.
+EXPORT int64_t mrlang_cpu_least_squares_cg(const Program *normal, int64_t n, int64_t limit,
+                                            int64_t check, double lam, double tol, int threads) {
+  Cpu v{threads};
+  System system{};
+  system.normal = normal;
+  system.lam = lam;
+  return v.done(cg(v, system, n, 0, tol, limit, check));
 }

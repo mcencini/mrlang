@@ -96,7 +96,9 @@ class _Same:
         return self.ends[min(turns, len(self.ends)) - 1]
 
 
-def _described(block, state, normal, count: int, arrays: Arrays, tested) -> list[_Same]:
+def _described(
+    block, state, normal, count: int, arrays: Arrays, tested, zeros=()
+) -> list[_Same]:
     from ._blocks import each_of
 
     shapes = [t.shape for t in arrays.of(state)]
@@ -107,15 +109,21 @@ def _described(block, state, normal, count: int, arrays: Arrays, tested) -> list
         hasattr(p, "_at") for prior in block(0).priors for p in each_of(prior)
     )
     tuned = getattr(getattr(state, "linear", None), "precond", None) is not None
+    # One list for all steps begins with arrays in half precision (``roughly``): that
+    # saves more than a first step of its own, with less to do.
+    known = set() if settled else set(map(id, zeros))
+    nothing = {i for i, v in enumerate(arrays.of(state)) if id(v) in known}
     for k in range(count):
         t = _tape.Turn(normal, state.b, state.plans, shapes)
         t.far = [] if tested else None  # by the step's own measure, if it has one
+        t.zeros = {id(t.state[i]) for i in nothing}
         before = arrays.put(state, t.state)
         made = block(k).iterate(t, before)
         if "k" not in made and hasattr(state, "k"):
             made["k"] = state.k + 1
         after = dataclasses.replace(before, **made)
         plan, values = t.described(arrays.of(after))
+        nothing = ()  # nor another list for the second step, for one term of a sum
         last = found[-1] if found else None
         if (
             last is None
@@ -162,6 +170,8 @@ def run(
     still: float = 0.0,
     mixing=None,
     less: bool | None = None,
+    zero: bool = False,
+    zeros=(),
 ):
     """``count`` steps from ``state``, or until one moves it by less than ``still``
     of its norm: the state, how many were done, and whether it was still.  Fewer
@@ -171,7 +181,9 @@ def run(
     ``less`` given, ``state`` is that of ``start`` and nobody wants more than what the
     last block's ``output`` makes of the end.  Where that is the image as it is, the
     last step leaves out what does not change it; else, where ``less`` is true, all
-    but the last are done, of which a part is enough."""
+    but the last are done, of which a part is enough.  ``zero``: that start is from
+    zero, so that arrays may begin in half precision, where they have no scale yet.
+    ``zeros``: the arrays of ``state`` to which nothing has to be done."""
     nothing = state, 0, False
     kinds = {id(b): b for b in map(block, range(count))}.values()
     if count < 2 or not isinstance(normal, LinearOperator) or live(normal):
@@ -184,7 +196,7 @@ def run(
     with torch.no_grad():
         try:
             tested = still > 0 and mixing is None
-            steps = _described(block, state, normal, count, arrays, tested)
+            steps = _described(block, state, normal, count, arrays, tested, zeros)
         except _tape.Interrupted:
             return nothing
         if mixing is not None and len(steps) != 1:
@@ -192,7 +204,8 @@ def run(
         held = len(arrays.of(state))
         image = less is not None and next(iter(arrays.sizes)) == "x"
         image = image and _bare(block(count - 1))
-        rough = image and len(steps) == 1 and steps[0].plan.roughly(held, count)
+        rough = image and zero and len(steps) == 1
+        rough = rough and steps[0].plan.roughly(held, count)
         if less and not image:
             last = steps[-1]
             last.count -= 1
@@ -234,7 +247,7 @@ def run(
 _JOINED = 32
 
 
-def joined(block, state, normal, count: int) -> torch.Tensor | None:
+def joined(block, state, normal, count: int, zeros=()) -> torch.Tensor | None:
     """The image after ``count`` steps from ``state`` with its gradient, as one list and
     one node of PyTorch's graph: for small images Python would take longer between the
     steps than they do.  Large ones are kept step by step, where each may wait in half
@@ -247,6 +260,7 @@ def joined(block, state, normal, count: int) -> torch.Tensor | None:
     if not all(type(b._tape(state, normal)) is _tape.Native for b in each):
         return None
     t = _tape.Joined(normal, state.b, getattr(state, "plans", {}))
+    t.zeros = set(map(id, zeros))
     try:
         for b in each:
             made = b.iterate(t, state)

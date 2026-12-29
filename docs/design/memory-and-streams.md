@@ -64,9 +64,59 @@ Three rules follow.
   memory is read once when the outermost solver starts and each operator is
   planned once for the iteration, so the plan cannot drift between
   iterations and planning costs nothing per application.
+- **Lending a solver's working memory.** The list of operations marks the
+  places that hold nothing while a prior is called back to Python
+  (`runtime/common/list.h`). Since a prior's scratch can lie over the solver's
+  vectors, `Pool.lent` in `_native.py` lends the backing allocation only when
+  every view of it is idle, makes its memory once again at the end, and
+  refreshes all the current pointers, including offsets into that allocation.
+  Resizing separate views would resize the same allocation multiple times.
 - **The NUFFT splits over coils.** A slab is a transform of fewer coils with
   the same trajectory; the slab size divides the coil count so that the
   library's plan is made once.
+
+### A series, an image after the other
+
+Slabs are of coils. Where every image of a series has a pattern of its own, a slab holds the
+images of its coils for the whole series: four coils of 9 volumes are 36 of them. On a
+processor the normal operator and the adjoint of such a series therefore go an image at a
+time (`_items.apart`), from 2^21 points of one image on, counted over all coils
+(`cost::series_apart`). Smaller images, and maps made from k-space kernels, stay together. The
+encoding itself does too: its samples are most of what it takes.
+
+Four cores, 9 volumes of 96 x 128 x 128, 8 coils, medians of three; the images are the same to
+the last bit:
+
+| | together | an image at a time |
+| --- | --- | --- |
+| normal operator | 600 ms, 701 MiB | 381 ms, 107 MiB |
+| adjoint | 390 ms, 701 MiB | 435 ms, 203 MiB |
+| `fista`, wavelets joint over the series, 5 iterations | 2.7 s, 942 MiB | 1.9 s, 348 MiB |
+| `admm`, total variation along the series, 3 x 4 iterations | 9.3 s, 1079 MiB | 6.6 s, 533 MiB |
+
+### A product on its own, a few places at a time
+
+Where the pattern is alike along the readout, a solve has all its arrays with that axis in
+front, and its products are planes that stay in a core's cache (`_layout.py`). A product that
+a step of a network or a loop in PyTorch asks for has no such solve around it. On a processor
+it goes a few places after others all the same (`_places.alone`; the loop is `each` in
+`runtime/solvers.h`): the maps and the image of these places are brought into arrays that all
+operators share, 16 MiB of maps at most but a place for each thread (`cost::alone_at_once`),
+and the answer is written, or added, where it belongs. A solver whose arrays stay as they
+lie, as with a prior of one's own, takes its products so where there are coefficients.
+
+Four cores, 8 coils, first the volume as it lies:
+
+| | as it lies | a few places at a time |
+| --- | --- | --- |
+| 160^3 | 89 ms | 47 ms |
+| rank 4, 48 x 96^2 | 46 ms, 14 MiB | 16 ms, under 1 MiB |
+| rank 4, 64 x 192^2, bfloat16 maps | 301 ms, 322 MiB | 112 ms, under 1 MiB |
+| the same, maps as k-space kernels | 315 ms, 564 MiB | 125 ms, under 1 MiB |
+| two shots with a phase each, 96 x 128^2 | 66 ms, 95 MiB | 38 ms, 16 MiB |
+| rank 4, 48 x 96^2, `fista`, a prior of one's own, 8 iterations | 463 ms | 173 ms |
+
+`MRLANG_PLACES=0` leaves every product as it lies.
 
 ### Which of a solver's arrays wait on the host
 

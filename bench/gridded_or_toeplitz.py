@@ -81,7 +81,7 @@ def main():
         times.append(time.perf_counter() - start)
     out["ms"] = round(1e3 * statistics.median(times), 1)
     out["MiB"] = round(most(lambda: N(x)))
-    schedule = getattr(A._factors()[0], "_taken", None)
+    schedule = getattr(A._factors()[0], "_schedule", None)
     out["schedule"] = getattr(schedule, "label", None)
     if "card" in given:
         del held

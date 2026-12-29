@@ -29,10 +29,13 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import functools
+import math
 import sys
 
 import torch
 import torch.autograd.forward_ad as fwAD
+
+from ._carried import Carried
 
 
 def tracked(v) -> bool:
@@ -76,6 +79,76 @@ class _Refuse(torch.autograd.Function):
         )
 
 
+def linear_map(g: torch.Tensor, x: torch.Tensor) -> bool:
+    """Whether ``g``, the gradient by ``x`` of a function of it, recorded with
+    ``create_graph``, is one that does not change with ``x`` and can be differentiated
+    by the rest: neither ``x`` nor a function of ours led to it."""
+    start = torch.autograd.graph.get_gradient_edge(x).node
+    names = {f"{one.__name__}Backward" for one in (_Refuse, _Transposed)}
+    seen, rest = set(), [g.grad_fn]
+    while rest:
+        node = rest.pop()
+        if node is None or node in seen:
+            continue
+        if node == start or node.name() in names:
+            return False
+        seen.add(node)
+        rest += [before for before, _ in node.next_functions]
+    return True
+
+
+_TRANSPOSING = Carried("transposing", default=False)
+
+
+@contextlib.contextmanager
+def transposing():
+    """While a gradient is recorded as the linear map that it is of what it is asked
+    along, to be transposed itself: the gradient of ``<J^T w, v>`` for ``w`` is
+    ``J v``.  Functions of ours give their derivative (``jvp``) for that."""
+    token = _TRANSPOSING.set(True)
+    try:
+        yield
+    finally:
+        _TRANSPOSING.reset(token)
+
+
+def transposed() -> bool:
+    """Whether what is being recorded is a gradient for its transpose alone, along
+    zeros: all of its arrays are zero."""
+    return _TRANSPOSING.get() and torch.is_grad_enabled()
+
+
+class _Transposed(torch.autograd.Function):
+    """The gradient of ``node``, a :class:`Once`, along zeros: zeros, whose own
+    gradient is the derivative ``node`` has in forward mode.  Nothing is solved here,
+    and what stands in for the zeros takes no memory."""
+
+    @staticmethod
+    def forward(ctx, node, name, rule, *along):
+        ctx.node, ctx.name, ctx.rule = node, name, rule
+        ctx.asked = [w is not None for w in along]
+        one = next(w for w in along if w is not None)
+        ctx.set_materialize_grads(not rule.absent)
+        return tuple(
+            (None if like is None else one.new_zeros((), dtype=like[1]).expand(like[0]))
+            for like in node.shaped
+        )
+
+    @staticmethod
+    def backward(ctx, *moved):
+        try:
+            out = ctx.rule.jvp(ctx.node, *moved)
+        except NotImplementedError as e:
+            raise NotImplementedError(
+                f"mrlang: {ctx.name} has a gradient, but no derivative in forward mode"
+                + (f" ({e})" if str(e) else "")
+            ) from e
+        out = out if isinstance(out, tuple) else (out,)
+        # Not of outputs that nothing reads.
+        some = (v if on else None for v, on in zip(out, ctx.asked, strict=True))
+        return None, None, None, *some
+
+
 class Once(torch.autograd.Function):
     """A function whose gradient cannot be differentiated, and which says so.
 
@@ -84,6 +157,9 @@ class Once(torch.autograd.Function):
     out, and the second derivative comes out wrong without a word.  Here the
     gradient has an edge to every input."""
 
+    #: Whether ``jvp`` takes None for what does not change, instead of zeros.
+    absent = False
+
     def __init_subclass__(cls, **keywords) -> None:
         super().__init_subclass__(**keywords)
         forward, backward = cls.forward, cls.backward
@@ -91,8 +167,16 @@ class Once(torch.autograd.Function):
         @functools.wraps(forward)
         def first(ctx, *given):
             asks = [t for t in given if isinstance(t, torch.Tensor) and t.requires_grad]
-            ctx.edges = ()
+            ctx.edges, ctx.shaped = (), ()
             if asks:
+                ctx.shaped = tuple(
+                    (
+                        (t.shape, t.dtype)
+                        if isinstance(t, torch.Tensor) and t.requires_grad
+                        else None
+                    )
+                    for t in given
+                )
                 with torch.enable_grad(), fwAD._set_fwd_grad_enabled(False):
                     ctx.edges = (_Edge.apply(*asks),)
             return forward(ctx, *given)
@@ -101,10 +185,12 @@ class Once(torch.autograd.Function):
         def back(ctx, *grads):
             if not torch.is_grad_enabled():
                 return backward(ctx, *grads)
+            name = f"{cls.__module__.rpartition('.')[2]}.{cls.__name__}"
+            if _TRANSPOSING.get():
+                return _Transposed.apply(ctx, name, cls, *grads)
             with torch.no_grad():
                 out = backward(ctx, *grads)
             edges = [*(g for g in grads if g is not None), *ctx.edges]
-            name = f"{cls.__module__.rpartition('.')[2]}.{cls.__name__}"
             return tuple(
                 _Refuse.apply(v, name, *edges) if isinstance(v, torch.Tensor) else v
                 for v in (out if isinstance(out, tuple) else (out,))
@@ -113,7 +199,7 @@ class Once(torch.autograd.Function):
         cls.forward, cls.backward = staticmethod(first), staticmethod(back)
 
 
-_IMAGES_ONLY = contextvars.ContextVar("mrlang_images_only", default=False)
+_IMAGES_ONLY = Carried("images_only", default=False)
 
 
 @contextlib.contextmanager
@@ -221,6 +307,113 @@ def _sharing():
     from ._stream import sharing  # which imports this module
 
     return sharing()
+
+
+def _has_tangent(*values):
+    return any(
+        t is not None and fwAD.unpack_dual(t).tangent is not None for t in values
+    )
+
+
+class ShiftedSolution(torch.autograd.Function):
+    """Implicit derivatives of a fixed Hermitian normal plus a positive shift.
+
+    Save the returned solution, not its detached input, so that differentiating
+    -Re<w,x> reaches both x and the adjoint solution w. Neither solve is unrolled.
+    """
+
+    @staticmethod
+    def forward(ctx, b, shift, x, solve):
+        ctx.solve, ctx.real = solve, not b.is_complex()
+        out = x.view_as(x)
+        ctx.save_for_backward(out if ctx.needs_input_grad[1] else None, shift)
+        ctx.save_for_forward(out, shift)
+        return out
+
+    @staticmethod
+    def backward(ctx, g):
+        x, shift = ctx.saved_tensors
+        tangent = not torch.is_grad_enabled() and _has_tangent(g, shift)
+        with _sharing(), torch.set_grad_enabled(torch.is_grad_enabled() or tangent):
+            w = ctx.solve(_contiguous(g), shift)
+        if tangent:
+            w = w.clone()  # keep forward AD without retaining the reverse graph
+        slope = None
+        if x is not None:
+            slope = -(w.conj() * x).real.sum().to(shift)
+        return (w.real if ctx.real else w), slope, None, None
+
+    @staticmethod
+    def jvp(ctx, db, ds, *_):
+        x, shift = ctx.saved_tensors
+        rhs = db if ds is None else db - ds * x
+        with _sharing():
+            return ctx.solve(_contiguous(rhs), shift)
+
+
+class WeightedSolution(torch.autograd.Function):
+    """A shifted solve whose normal depends on trainable multipliers.
+
+    Ordinary backward uses the original residual at fixed x. When
+    recording backward, take partials with respect to independent views
+    of the weights. This holds x fixed for the first partial while leaving
+    both x and the adjoint solution w attached for the next derivative.
+    """
+
+    @staticmethod
+    def forward(ctx, source, b, shift, x, solve, apply, *weights):
+        ctx.solve, ctx.evaluate = solve, apply
+        out = x.view_as(x)
+        ctx.save_for_backward(out, shift, *weights)
+        ctx.save_for_forward(out, *weights)
+        return out
+
+    @staticmethod
+    def backward(ctx, g):
+        x, shift, *weights = ctx.saved_tensors
+        record = torch.is_grad_enabled()
+        if not record and not _has_tangent(g, x, shift, *weights):
+            with _sharing():
+                w = ctx.solve(_contiguous(g))
+            return (w,) + (None,) * (5 + len(weights))
+        # A forward tangent can cross an ordinary reverse sweep. In this
+        # case we still need the implicit derivative of the adjoint solve.
+        with _sharing(), torch.enable_grad():
+            w = ctx.solve(_contiguous(g))
+            values = [v.view_as(v) for v in weights]
+            active = [v for v in values if v.requires_grad]
+            partials = [None] * len(weights)
+            if active:
+                image = ctx.evaluate(x, values)
+                grads = iter(
+                    torch.autograd.grad(image, active, -w, create_graph=record)
+                )
+                partials = [next(grads) if v.requires_grad else None for v in values]
+        slope = None
+        if ctx.needs_input_grad[2]:
+            slope = -(w.conj() * x).real.sum().to(shift)
+        if not record:
+            w = w.clone()  # drop the reverse graph while keeping the tangent
+        return None, w, slope, None, None, None, *partials
+
+    @staticmethod
+    def jvp(ctx, source, db, ds, _x, _solve, _apply, *dw):
+        x, *weights = ctx.saved_tensors
+        with _sharing():
+            if not torch.is_grad_enabled() or not any(ctx.needs_input_grad):
+                return ctx.solve(_contiguous(source))
+            # The incoming residual tangent used a detached solution. Rebuild
+            # dK x at the saved output so reverse mode can also reach x.
+            _, change = torch.autograd.functional.jvp(
+                lambda *values: ctx.evaluate(x, values),
+                tuple(weights),
+                dw,
+                create_graph=True,
+            )
+            rhs = db - change
+            if ds is not None:
+                rhs = rhs - ds * x
+            return ctx.solve(_contiguous(rhs))
 
 
 class Solution(Once):
@@ -361,12 +554,79 @@ def remember_adjoint(adjoint, op):
     """What ``op`` was written as, for its adjoint."""
     if "_written" in op.__dict__:
         kind, parts = op._written
+        if kind == "field":
+            still, *given, turned = parts
+            return _with_field(still.H, [*given, not turned])
         if kind == "sum":
             parts = [(complex(a).conjugate(), t.H) for a, t in parts]
         else:
             parts = [t.H for t in reversed(parts)]
         adjoint = remember(adjoint, kind, parts)
     return adjoint
+
+
+def _with_field(still, given: list):
+    """``still``, an encoding off resonance or its adjoint, as a function of the field
+    map: its kernels, with ``_ByField`` after them."""
+    new = object.__new__(type(still))
+    new.__dict__.update({k: v for k, v in still.__dict__.items() if k != "_pair"})
+    new._written = "field", [still, *given]
+    return new
+
+
+def by_field(op) -> bool:
+    """Whether ``op`` is an encoding whose field map is learned, a step of its own."""
+    return op.__dict__.get("_written", (None,))[0] == "field"
+
+
+def off_resonance(still, field: torch.Tensor, times: torch.Tensor):
+    """The encoding ``still`` of an image with the phase ``exp(2 pi i field times)``,
+    made for the values of ``field``, with a gradient to it."""
+    return _with_field(still, [field, constant(times), False])
+
+
+class _ByField(Once):
+    """``out = A x``, or ``A^H x`` where ``turned``, as a function of the field map
+    ``f`` in Hz that ``A`` was made for.  With ``T`` what multiplies a sample at time
+    ``t`` by ``2 pi i t``, ``dA x = T A (df x)`` whatever kernel applies ``A``: a
+    gradient takes one more run of it.  ``out`` has its own derivatives by the rest."""
+
+    absent = True
+
+    @staticmethod
+    def forward(ctx, out, field, x, A, times, turned: bool):
+        ctx.A, ctx.turned = A, turned
+        ctx.save_for_backward(x, times)
+        ctx.save_for_forward(x, times)
+        ctx.set_materialize_grads(False)
+        return out.view_as(out)
+
+    @staticmethod
+    def _run(A, v: torch.Tensor) -> torch.Tensor:
+        with torch.no_grad():
+            return A(_contiguous(v))
+
+    @classmethod
+    def backward(cls, ctx, g):
+        if g is None or not ctx.needs_input_grad[1]:
+            return g, None, None, None, None, None
+        x, times = ctx.saved_tensors
+        # Re <g, T A (df x)>, or Re <g, df A^H T^H x>.
+        back = ctx.A if ctx.turned else ctx.A.H
+        image, samples = (g, x) if ctx.turned else (x, g)
+        seen = cls._run(back, samples * (-2j * math.pi * times))
+        return g, (image.conj() * seen).real, None, None, None, None
+
+    @classmethod
+    def jvp(cls, ctx, out, df, *_):
+        if df is None:
+            return out
+        x, times = ctx.saved_tensors
+        if ctx.turned:
+            more = df * cls._run(ctx.A, x * (-2j * math.pi * times))
+        else:
+            more = cls._run(ctx.A, df * x) * (2j * math.pi * times)
+        return more if out is None else out + more
 
 
 def apply_live(op, x: torch.Tensor) -> torch.Tensor:
@@ -378,6 +638,10 @@ def apply_live(op, x: torch.Tensor) -> torch.Tensor:
         if kind == "sum":
             out = [a * t(x) for a, t in parts]
             return sum(out[1:], start=out[0])
+        if kind == "field":
+            still, field, times, turned = parts
+            field = field.expand(still.oshape if turned else still.ishape)
+            return _ByField.apply(still(x), field, constant(x), still, times, turned)
         from ._live_maps import normals
 
         return _in_turn(normals(op, parts), x)
@@ -398,7 +662,10 @@ def _in_turn(factors, x: torch.Tensor) -> torch.Tensor:
 
     waiting = list(factors)
     while waiting:
-        both = live_sense(*waiting[:-3:-1], x) if len(waiting) > 1 else None
+        two = waiting[:-3:-1]
+        both = None
+        if len(two) == 2 and not any(map(by_field, two)):
+            both = live_sense(*two, x)
         x = waiting[-1](x) if both is None else both
         del waiting[-1 if both is None else -2 :]
     return x

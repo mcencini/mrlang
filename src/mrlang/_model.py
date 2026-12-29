@@ -18,12 +18,19 @@ from collections.abc import Callable
 
 import torch
 
-from . import _native, _stream
+from . import _drawn, _fits, _formula, _native, _stream
 from ._algebra import Identity
 from ._autograd import Once, recorded, tracked
 from ._joint import FrameByFrame
 from ._linop import Diagonal, LinearOperator, Mix, RealPart
-from ._nlop import NonlinearOperator, _Chain, _Linear, as_nonlinear, derivative
+from ._nlop import (
+    NonlinearOperator,
+    _Chain,
+    _Linear,
+    _pulled_back,
+    as_nonlinear,
+    derivative,
+)
 from ._precond import Voxelwise, around
 from ._sequences import SequenceModel, jacobian_room
 from ._solvers import (
@@ -57,6 +64,10 @@ class SignalModel(NonlinearOperator):
     def __init__(self, model: Callable[[torch.Tensor], torch.Tensor]) -> None:
         self.model = model
         self._contrasts: int | None = None
+        #: Whether the model may be an equation that the runtime can work out.
+        self._readable = not any(
+            hasattr(model, name) for name in ("jacobian", "A_jvp", "A_vjp")
+        )
 
     def _check(self, x: torch.Tensor) -> None:
         pass
@@ -64,11 +75,30 @@ class SignalModel(NonlinearOperator):
     def _frames_first(self, y: torch.Tensor) -> torch.Tensor:
         return torch.movedim(y, -1, 0).to(torch.complex64).contiguous()
 
+    def _formula(self, x: torch.Tensor) -> _formula.Formula | None:
+        """The model as the arithmetic of one voxel.  It is read anew every time, in a
+        millisecond or two, as what it closes over may have changed."""
+        if not self._readable or not _formula.serves(x):
+            return None
+        found = _formula.read(self.model, x)
+        self._readable = found is not None
+        return found
+
+    _ahead = 0  # the unknowns are the last axis
+
+    def _read_for(self, x: torch.Tensor) -> SignalModel:
+        f = self._formula(x)
+        return self if f is None else _Equation(self, f)
+
     def _evaluate(self, x: torch.Tensor) -> torch.Tensor:
-        return self._frames_first(self.model(x))
+        f = self._formula(x)
+        return self._frames_first(self.model(x)) if f is None else f.signal(x)
 
     def _dense(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """The images, and the matrices ``(contrasts, channels, *spatial)``."""
+        f = self._formula(x)
+        if f is not None:
+            return f.signal(x), f.matrix(x)
         y = self._evaluate(x)
         if hasattr(self.model, "jacobian"):
             J = self.model.jacobian(x)  # (*spatial, channels, contrasts)
@@ -89,28 +119,44 @@ class SignalModel(NonlinearOperator):
     def _evaluate_and_linearize(self, x: torch.Tensor):
         x = x.detach()
         with torch.no_grad():
-            spatial, channels = tuple(x.shape[:-1]), x.shape[-1]
+            f = self._formula(x)
+            if f is not None:
+                held = _formula.Derivative(f, x, lambda x: self._held(f.matrix(x)))
+                return f.signal(x), held
             if self._contrasts is None:
                 self._contrasts = self._evaluate(x).shape[0]
             if 8 * self._contrasts * x.numel() > jacobian_room(x.device):
                 y = self._evaluate(x)
                 return y, self._per_application(x, tuple(y.shape))
             y, J = self._dense(x)
-        first = (channels, *spatial)
+        return y, self._held(J)
+
+    @staticmethod
+    def _held(J: torch.Tensor) -> LinearOperator:
+        """The derivative of matrices ``(contrasts, channels, *spatial)``."""
+        channels, *spatial = first = tuple(J.shape[1:])
         # The compiled kernels want the channels first.
         turn = TorchOp(
             lambda d: torch.movedim(d, -1, 0).to(torch.complex64).contiguous(),
-            tuple(x.shape),
+            (*spatial, channels),
             first,
             adjoint=lambda v: torch.movedim(v, 0, -1).real.contiguous(),
             name="Channels first",
         )
-        return y, Mix(J.contiguous(), first, axis=0) @ RealPart(first, channels) @ turn
+        return Mix(J.contiguous(), first, axis=0) @ RealPart(first, channels) @ turn
 
     def linearize(self, x: torch.Tensor) -> LinearOperator:
         """The derivative at ``x``, from real parameter updates ``(*spatial,
         channels)`` to ``(contrasts, *spatial)``; its adjoint is ``Re(J^H v)``."""
         return self._evaluate_and_linearize(x)[1]
+
+    def _pulled(self, x: torch.Tensor, v: torch.Tensor) -> torch.Tensor | None:
+        own = any(hasattr(self.model, n) for n in ("jacobian", "A_jvp", "A_vjp"))
+        if self._learned() and not own:
+            found = _pulled_back(lambda x: self._frames_first(self.model(x)), x, v)
+            if found is not None:
+                return found
+        return super()._pulled(x, v)
 
     def _per_application(self, x: torch.Tensor, oshape: tuple) -> LinearOperator:
         model, jvp, vjp = self.model, None, None
@@ -127,11 +173,27 @@ class SignalModel(NonlinearOperator):
         )
 
     def _describe(self, device: str) -> list[str]:
-        return [f"{self!r}  [the model's own code, not compiled by mrlang]"]
+        how = "read as an equation where it is one, else the model's own code"
+        return [f"{self!r}  [{how}]"]
 
     def __repr__(self) -> str:
         name = getattr(self.model, "__name__", type(self.model).__name__)
         return f"SignalModel({name})"
+
+
+class _Equation(SignalModel):
+    """A signal model read once, for one fit: then it is known to work voxel by voxel,
+    and what it closes over is known for each."""
+
+    def __init__(self, model: SignalModel, formula: _formula.Formula) -> None:
+        super().__init__(model.model)
+        self._read = formula
+
+    def _formula(self, _x: torch.Tensor) -> _formula.Formula:
+        return self._read
+
+    def _voxels(self, axis: int, at: int, _count: int) -> _Equation:
+        return _Equation(self, self._read.narrowed(axis, at))
 
 
 def _series(F: NonlinearOperator, y: torch.Tensor, x0: torch.Tensor):
@@ -213,7 +275,9 @@ def gauss_newton(
     equation is differentiated, which takes one more linear solve on the same
     operator (``cg_iters`` steps of it, at least 30).  This assumes a converged
     solution, and leaves out the curvature of ``F``, which weighs in with the
-    misfit that remains.
+    misfit that remains: all second derivatives of a signal model, by the unknowns
+    and by what it is made of.  How an encoding, or a model that is linear in the
+    unknowns, changes with what it is made of is counted in full.
     """
     if len(data) == 3:
         E, y, x0 = data
@@ -238,7 +302,21 @@ def _fitted(y, x0, lam, F, settings) -> torch.Tensor:
         return _GaussNewton.apply(y, x0, lam, F, settings, None)
     with torch.no_grad():
         x = _GaussNewton.apply(y, x0, lam, F, settings, None)
-    return _GaussNewton.apply(_data_for(F, y, x), x0, lam, F, settings, x)
+    s = F(x)
+    turned = _turned(F, x, (y - s).detach())
+    y = y + (s.detach() - s)
+    return _GaussNewton.apply(y, x0, lam, F, settings, x, turned)
+
+
+def _turned(F: NonlinearOperator, x: torch.Tensor, r: torch.Tensor):
+    """Zeros, with the gradient of ``J^H r`` for a fixed remaining misfit ``r``: what
+    ``F`` is made of moves its derivative too, and with it the direction in which no
+    misfit may be left.  None where ``J`` stays or its change is not known."""
+    q = F._pulled(x.detach(), r)
+    if q is None:
+        return None
+    q = q if x.is_complex() or not q.is_complex() else q.real
+    return (q - q.detach()).to(x.dtype)
 
 
 def _data_for(F: NonlinearOperator, y: torch.Tensor, x: torch.Tensor):
@@ -267,10 +345,11 @@ def _asks(F: NonlinearOperator) -> bool:
 
 class _GaussNewton(Once):
     """``0 = J^H (F(x) - y) + lam (x - x0)`` at the solution, so ``(J^H J +
-    lam) dx = J^H dy + lam dx0 - dlam (x - x0)``."""
+    lam) dx = J^H dy + lam dx0 - dlam (x - x0) + (dJ)^H (y - F(x))``, the last for a
+    change of what ``F`` is made of (``_turned``)."""
 
     @staticmethod
-    def forward(ctx, y, x0, lam, F, settings, found):
+    def forward(ctx, y, x0, lam, F, settings, found, turned=None):
         if found is None:
             x = _gauss_newton(F, y.detach(), x0.detach(), float(lam), *settings)
         else:
@@ -307,9 +386,9 @@ class _GaussNewton(Once):
             ctx.J = ctx.held = F.linearize(x)
 
     @staticmethod
-    def jvp(ctx, dy, dx0, dlam, *_):
+    def jvp(ctx, dy, dx0, dlam, _F, _settings, _found, turned=None):
         x, x0 = (t.detach() for t in ctx.saved_tensors)
-        rhs = torch.zeros_like(x)
+        rhs = torch.zeros_like(x) if turned is None else turned.to(x.dtype)
         if dy is not None:
             _GaussNewton._linearize(ctx, x)
             rhs = rhs + ctx.J.H(dy).to(x.dtype)
@@ -332,7 +411,8 @@ class _GaussNewton(Once):
             gx = gx.real if ctx.real[1] and gx.is_complex() else gx
         if ctx.needs_input_grad[2]:
             gl = -_dot(w, x - x0).to("cpu")
-        return gy, gx, gl, None, None, None
+        rest = (w if asked else None for asked in ctx.needs_input_grad[3:])
+        return gy, gx, gl, *rest
 
 
 class _Reduced(NonlinearOperator):
@@ -467,6 +547,13 @@ class _Problem:
         if self.framed is None:
             _ = self.b  # now, where a derivative by the data is recorded
 
+    def part(self, inner: NonlinearOperator, E, b: torch.Tensor) -> _Problem:
+        """The problem of some places: their model, their encoding and their images
+        ``E^H y`` (``_fits.py``)."""
+        few = copy.copy(self)
+        few.inner, few.E, few._b = inner, E, b
+        return few
+
     @property
     def b(self) -> torch.Tensor:
         """The data, or the images ``E^H y`` of them."""
@@ -483,7 +570,11 @@ class _Problem:
         if done is not None:
             return *done, None
         _, Ns, J = self.at(x)
-        gradient, normal = J.H(self.b - Ns), self.normal(J)
+        left = self.b - Ns
+        gradient, normal = J.H(left), self.normal(J)
+        if _asks(self.inner):  # the encoding's part is in ``left``
+            turned = _turned(self.inner, x, left.detach())
+            gradient = gradient if turned is None else gradient + turned
         return gradient.add_(normal(x)) if about else gradient, normal, J
 
     def at(self, x: torch.Tensor):
@@ -492,7 +583,22 @@ class _Problem:
         s, J = self.inner._approximate(x, None)
         return s, self.E.N(s) if self.E is not None else s, J
 
+    def partly(self, x: torch.Tensor) -> _formula.Normal | None:
+        """``J^H E^H E J`` at ``x`` where the images of all contrasts are never held
+        together: then nor are the signal and what the encoding makes of it."""
+        if self.E is None or not isinstance(self.inner, SignalModel):
+            return None
+        f = self.inner._formula(x)
+        J = None if f is None else _formula.Derivative(f, x.detach(), None)
+        if J is None or not _formula.Normal.serves(J, self.E.N):
+            return None
+        normal = _formula.Normal(J, self.E.N)
+        return normal if normal.partly else None
+
     def normal(self, J: LinearOperator) -> LinearOperator:
+        N = None if self.E is None else self.E.N
+        if _formula.Normal.serves(J, N):
+            return _formula.Normal(J, N)
         return J.N if self.E is None else J.H @ self.E.N @ J
 
 
@@ -507,15 +613,24 @@ def _native_solver(problem: _Problem, y: torch.Tensor, x0: torch.Tensor) -> bool
 
 def _gauss_newton(F, y, x0, lam, iters, cg_iters, damping, callback, precond, search):
     problem = _Problem(F, y)
-    b, energy = problem.b, float(_dot(y.detach(), y.detach()))
+    b, energy = problem.b, _drawn.energy(y.detach())
     if _native_solver(problem, y, x0):
         inner = {"iters": cg_iters, "tol": 0.0}
-        with _room(b, x0, 8 + (precond is not None)):
+
+        def run(problem, x0, centre, share=1.0, _prior=None):
             return _native.gauss_newton(
-                *(problem, x0, x0 if lam else None, energy, [lam] * iters),
+                *(problem, x0, centre, energy * share, [lam] * iters),
                 *(damping, inner, precond, callback),
                 search=search,
             )
+
+        centre = x0 if lam else None
+        if precond is None and callback is None:
+            parts = _fits.plan(problem, x0, iters * (1 + cg_iters))
+            if parts is not None:
+                return parts.solve(run, x0, centre)
+        with _room(b, x0, 8 + (precond is not None)):
+            return run(problem, x0, centre)
 
     def at(x):
         """Cost, right-hand side and derivative.  The misfit needs no other
@@ -758,21 +873,37 @@ class IRGNMBlock(torch.nn.Module):
         x, xref, problem, k = state.x.detach(), state.xref, state.problem, state.k
         settings = {"iters": self.cg_iters, "tol": self.cg_tol}
         settings["check"] = 1  # as BART: where it stops is part of the answer
-        shrinks, vectors = None, 7 + (self.precond is not None)
+        vectors, turns = 7 + (self.precond is not None), [self.cg_iters] * steps
         if self.prior is not None:
             turns = [self._turns(i) for i in range(k, k + steps)]
-            ridge = self._ridge(x)
-            shrinks = _native.Shrinks(self.prior, turns, ridge, self.step, PRODUCTS)
         images = x if problem.framed is not None else problem.b
-        with torch.no_grad(), _room(images, x, vectors):
-            y = problem.given.detach()
-            energy = float(_dot(y, y)) if self.search else 0.0
-            x = _native.gauss_newton(
-                *(problem, x, None if shrinks else xref, energy),
+        y, energy = problem.given.detach(), 0.0
+        if self.search:
+            energy = float(_dot(y, y))
+
+        def run(problem, x, centre, share=1.0, prior=None):
+            shrinks = None
+            if prior is not None:  # it pulls to zero
+                ridge, centre = self._ridge(x), None
+                shrinks = _native.Shrinks(prior, turns, ridge, self.step, PRODUCTS)
+            return _native.gauss_newton(
+                *(problem, x, centre, energy * share),
                 [float(self.weight(i)) for i in range(k, k + steps)],
                 *(0.0, settings, self.precond, None),
                 *((max(self.relax[0] - k, 0), self.relax[1]), shrinks, self.search),
             )
+
+        with torch.no_grad():
+            parts = None
+            space = slice(-3, None) if problem.inner._ahead else slice(-4, -1)
+            alike = self.ridge is None or max(self.ridge.shape[space], default=1) == 1
+            if self.precond is None and alike:  # in all voxels
+                parts = _fits.plan(problem, x, steps + sum(turns), self.prior)
+            if parts is not None:
+                x = parts.solve(run, x, xref)
+            else:
+                with _room(images, x, vectors):
+                    x = run(problem, x, xref, prior=self.prior)
         return dataclasses.replace(state, x=x, k=k + steps)
 
     def _turns(self, k: int) -> int:

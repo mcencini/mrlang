@@ -5,6 +5,7 @@ import copy
 import ctypes
 import gc
 import math
+import weakref
 
 import mrlang as mr
 import pytest
@@ -293,10 +294,58 @@ def test_the_gradient_reaches_what_a_function_depends_on(device):
     assert rel(g.flatten(), -(w.conj() * x).real) < 1e-4
 
 
-def test_a_second_derivative_is_refused():
+@pytest.mark.parametrize("quadratic", [True, False])
+def test_shifted_solution_mixed_hessian(quadratic):
     A, b = problem("cpu", (4, 3))
-    lam = torch.tensor(0.5, requires_grad=True)
-    x = mr.cg(A.N, b, lam=lam, iters=60)
+    K = matrix(A.N, "cpu").cdouble()
+    c = cplx(*b.shape, seed=9)
+    db = cplx(*b.shape, seed=18)
+    lam = torch.tensor(0.5)
+
+    def products(rhs, shift, dense):
+        rhs = rhs.requires_grad_()
+        shift = shift.requires_grad_()
+        if dense:
+            x = torch.linalg.solve(
+                K + shift * torch.eye(b.numel(), dtype=K.dtype), rhs.flatten()
+            ).view_as(rhs)
+        else:
+            x = mr.cg(A.N, rhs, lam=shift, iters=80, tol=1e-7, check=1)
+        loss = (c.conj() * x).sum().real
+        if quadratic:
+            loss = loss + x.abs().square().sum()
+        inputs = rhs, shift
+        g, slope = torch.autograd.grad(loss, inputs, create_graph=True)
+        along = (g.conj() * db).sum().real + 0.3 * slope
+        return torch.autograd.grad(along, inputs)
+
+    ref = products(b.cdouble(), lam.double(), True)
+    got = products(b, lam, False)
+    for result, want in zip(got, ref, strict=True):
+        torch.testing.assert_close(result, want.to(result), atol=2e-4, rtol=2e-4)
+
+
+def test_shifted_solution_scalar_and_batched_tangents():
+    normal = mr.Identity((3,))
+    b = cplx(2, 3, seed=7)
+    lam = torch.tensor(0.5)
+    with fwAD.dual_level():
+        z = fwAD.make_dual(lam, torch.tensor(0.25))
+        dx = fwAD.unpack_dual(mr.cg(normal, b, lam=z)).tangent
+    torch.testing.assert_close(dx, -0.25 * b / 1.5**2)
+    lam.requires_grad_()
+    x = mr.cg(normal, b, lam=lam)
+    (g,) = torch.autograd.grad(x.abs().square().sum(), lam, create_graph=True)
+    (h,) = torch.autograd.grad(g, lam)
+    torch.testing.assert_close(h, 6 * b.abs().square().sum() / 1.5**4)
+
+
+@pytest.mark.parametrize("callback", [True, False])
+def test_unshifted_or_callback_second_derivative_is_refused(callback):
+    A, b = problem("cpu", (4, 3))
+    lam = torch.tensor(0.5 if callback else 0.0, requires_grad=True)
+    normal = (lambda v: A.N(v)) if callback else A.N
+    x = mr.cg(normal, b, lam=lam, iters=60)
     (g,) = torch.autograd.grad(x.abs().square().sum(), lam, create_graph=True)
     with pytest.raises(RuntimeError):
         torch.autograd.grad(g, lam, retain_graph=True)
@@ -367,6 +416,20 @@ def test_fista_does_what_the_python_loop_does(device, name, warm, monkeypatch):
         half = len(seen) // 2
         assert half and len(seen) == 2 * half
         assert all(rel(p, q) < 1e-5 for p, q in zip(seen, seen[half:], strict=False))
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_fista_starts_its_momentum_again_as_the_python_loop_does(device, monkeypatch):
+    A, b = problem(device, (16, 32))
+
+    def solve(restart):
+        how = {"pqr": (1.0, 1.0, 4.0), "restart": restart}
+        given = A.N, b, mr.priors.L1(0.05), None, [(0.1, 0.005)] * 60
+        return _solvers._run_fista(*given, **how)
+
+    got = solve(4)
+    assert rel(got, in_python(lambda: solve(4), monkeypatch)) < 1e-5
+    assert rel(got, solve(0)) > 1e-4  # it did start again
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -812,7 +875,8 @@ def test_a_kernel_started_from_python_writes_into_the_loops_array(direct):
 
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(_apply, "_run", watched)
-        if not direct:
+        if not direct:  # nor are they the passes of a processor
+            patch.setenv("MRLANG_COMPOSED", "0")
             patch.setattr(
                 _native.Program,
                 "_kernel",
@@ -1145,7 +1209,9 @@ def test_linear_solves_end_once_the_residual_has_fallen(device, circulant):
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(_native, "library", lambda *_: None)
         there, _ = run(30)
-    assert rel(there, got) < 1e-4
+    # Data moved by its rounding moves this one by up to 1.1e-4, on an ARM processor the
+    # two loops lie 3.3e-4 apart; the solution is 9e-4 away.
+    assert rel(there, got) < 5e-4
     assert torch.equal(run(5, cg_iters=4)[0], run(5, cg_iters=4, cg_drop=0)[0])
     with pytest.raises(ValueError, match="cg_drop"):
         run(5, cg_drop=1.0)
@@ -1449,3 +1515,99 @@ def test_fista_from_zero_starts_without_a_product(pqr, tol, monkeypatch):
         assert len(calls) == 7
         monkeypatch.setattr(_native, "library", lambda *_: None)
         assert rel(got, mr.fista(A.N, b, prior, **how)) < 1e-6
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("kind", ["l1", "wavelet", "low rank", "average"])
+def test_solves_with_a_gradient_leave_nothing_behind(kind, device, monkeypatch):
+    """The operator keeps the plans of small solves, but not those that hold the arrays
+    of a solve: a card lost 14 images with every one of them."""
+    from mrlang import _places
+
+    monkeypatch.setenv("MRLANG_PLACES", "4")
+    made = {}
+
+    def count(kind):
+        start, refs = kind.__init__, made.setdefault(kind, [])
+
+        def counted(self, *args, **more):
+            start(self, *args, **more)
+            refs.append(weakref.ref(self))
+
+        monkeypatch.setattr(kind, "__init__", counted)
+
+    # The derivative of a prior holds the image that it is taken at.
+    slope = mr.priors.Tangent if kind == "l1" else mr.priors.Slope
+    count(_places.Places)
+    count(slope)
+    g = torch.Generator().manual_seed(5)
+    shape, axes = (32, 32, 32), (-3, -2, -1)
+    maps = torch.randn(4, *shape, dtype=torch.complex64, generator=g).to(device)
+    mask = (torch.rand(32, 32, 1, generator=g) < 0.5).float().to(device)
+    A = mr.Sense(maps, mask=mask)
+    b = A.N(torch.randn(shape, dtype=torch.complex64, generator=g).to(device))
+    prior = {
+        "l1": lambda w: mr.priors.L1(w),
+        "wavelet": lambda w: mr.priors.Wavelet(axes, w, randshift=False),
+        "low rank": lambda w: mr.priors.LocallyLowRank(
+            (-3,), w, block=4, randshift=False
+        ),
+        "average": lambda w: mr.priors.Average(
+            mr.priors.Wavelet(axes, w, randshift=False), mr.priors.L1(0.01)
+        ),
+    }[kind]
+    held = []
+    for _ in range(4):
+        w = torch.tensor(0.05, requires_grad=True)
+        x = mr.admm(A.N, b.clone().requires_grad_(), prior(w), rho=0.5, iters=3)
+        x.abs().square().sum().backward()
+        del x, w
+        gc.collect()
+        if device == "cuda":
+            torch.cuda.synchronize()
+            held.append(torch.cuda.memory_allocated())
+    for which, refs in made.items():
+        assert refs, f"no {which.__name__} was made"
+        assert not [p for p in refs if p() is not None], which.__name__
+    assert not held or held[-1] - held[0] < b.numel() * b.element_size()
+
+
+@pytest.mark.parametrize("frames", [0, 12])
+def test_the_step_is_found_once_for_an_operator(frames, monkeypatch):
+    """Another right-hand side, weight or prior asks for no more products."""
+    shape = (frames, 40, 40) if frames else (40, 40)
+    maps = torch.randn(4, 40, 40, dtype=torch.complex64)
+    A = mr.Sense(maps, mask=(torch.rand(shape) > 0.4).float(), image_shape=shape)
+    b = A.H(A(torch.randn(shape, dtype=torch.complex64)))
+    found = []
+    lanczos = _native.lanczos
+    monkeypatch.setattr(_native, "lanczos", lambda *a: found.append(1) or lanczos(*a))
+    P = mr.priors
+    for solve in (
+        lambda N, w: mr.fista(N, w * b, P.Wavelet((-2, -1), w), iters=6),
+        lambda N, w: mr.pridu(N, w * b, P.TotalVariation((-2, -1), w), iters=6),
+        lambda N, w: mr.Unrolled(mr.PRIDUBlock(P.TotalVariation((-2, -1), w)), 6)(
+            N, w * b
+        ),
+    ):
+        first, begun = solve(A.N, 0.02), len(found)
+        again = solve(A.N, 0.02)
+        solve(A.N, 0.01)
+        assert len(found) == begun
+        assert torch.equal(first, again)
+    other = mr.Sense(2 * maps, mask=torch.ones(shape), image_shape=shape)
+    begun = len(found)
+    mr.fista(other.N, b, P.Wavelet((-2, -1), 0.01), iters=6)
+    assert len(found) > begun or frames
+
+
+def test_weights_that_were_written_into_have_another_step():
+    maps = torch.randn(4, 24, 24, dtype=torch.complex64)
+    A = mr.Sense(maps, mask=torch.ones(24, 24))
+    x = torch.randn(24, 24, dtype=torch.complex64)
+    prior = mr.priors.Wavelet((-2, -1), 1e-4)
+    mr.fista(A.N, A.H(A(x)), prior, iters=3)
+    maps *= 3
+    # From the old step this would diverge.
+    got = mr.fista(A.N, A.H(A(x)), prior, iters=60)
+    assert (got - x).norm() < 0.1 * x.norm()

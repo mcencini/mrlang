@@ -41,7 +41,15 @@ from ._autograd import apart, live, tracked
 from ._field import Strained
 from ._linop import LinearOperator
 from ._precond import bind, chosen, held
-from ._solvers import _check_untransformed, _inner, _one_prior, _steps, max_eig
+from ._solvers import (
+    _check_untransformed,
+    _inner,
+    _one_prior,
+    _steps,
+    kept,
+    square,
+    top,
+)
 from ._solvers import _fixed as _fixed_prior
 from ._tape import LinearSolve
 
@@ -165,6 +173,10 @@ class ProximalBlock(nn.Module):
         """Whether its priors may be others, one for each, on a part of the image."""
         return True
 
+    def held(self, b: torch.Tensor) -> float:
+        """How many arrays like the image ``b`` its steps hold."""
+        return 4 + len(self.priors)
+
     def recorded(self, state, tol: float):
         """``state`` for the step whose gradient ``mr.FixedPoint`` iterates to
         ``tol``."""
@@ -187,6 +199,14 @@ class ProximalBlock(nn.Module):
     def output(self, state) -> torch.Tensor:
         """The image of a state."""
         return state.x
+
+    #: The arrays of a state that are zero where ``start`` was not given an image, and
+    #: worth knowing as such: nothing is done to them (``Native.zeros``).
+    _nothing: tuple[str, ...] = ()
+
+    def zeros(self, state) -> list[torch.Tensor]:
+        """``_nothing`` of a state that starts from zero."""
+        return [getattr(state, name) for name in self._nothing]
 
     #: Whether steps may be one list with those before and after them: a list has at
     #: most one linear solve.
@@ -218,6 +238,7 @@ class ProximalBlock(nn.Module):
     def forward(self, state, normal, last: bool = False):
         """The state after one more iteration; after the ``last``, only ``output``
         may read it."""
+        square(normal)
         return self._advance(state, normal, last)
 
     #: What of a state a step may read after it has called a prior: these arrays
@@ -246,13 +267,19 @@ class ProximalBlock(nn.Module):
         native = isinstance(self._tape(state, normal), _tape.Native)
         return self.measures and native and self._spends()
 
-    def _advance(self, state, normal, last: bool, theirs=None, far=None):
+    def _advance(
+        self, state, normal, last: bool, theirs=None, far=None, zeros=None, reads=None
+    ):
         """``theirs``: given by who has all the steps and shows nobody a state
         between them, so its memory is the next step's, but for these arrays: what
         the caller gave to ``start``.  ``far``: a list of two numbers the tape adds
-        to, see its ``moved``."""
+        to, see its ``moved``.  ``zeros``: the arrays of ``state`` that are zero, of
+        which those of the new one are left.  ``reads``: the fields of the new state
+        whose values somebody reads, if not all."""
         t = self._tape(state, normal)
         t.far = far
+        if zeros:
+            t.zeros = set(map(id, zeros))
         inner = theirs is not None and isinstance(t, _tape.Native)
         inner = inner and isinstance(normal, LinearOperator) and self._spends()
         t.inner = inner and not last
@@ -263,10 +290,14 @@ class ProximalBlock(nn.Module):
             lasting = [getattr(state, name) for name in self._lasting]
             kept = {id(v) for v in (*lasting, *theirs)}
             t.spent = {id(v) for v in arrays} - kept
-        made = t.finish((self.finish if last else self.iterate)(t, state))
+        made = t.finish((self.finish if last else self.iterate)(t, state), reads)
         if "k" not in made and hasattr(state, "k"):
             made["k"] = state.k + 1
-        return dataclasses.replace(state, **made)
+        state = dataclasses.replace(state, **made)
+        if zeros:
+            there = {id(getattr(state, f.name)) for f in dataclasses.fields(state)}
+            zeros[:] = [v for v in zeros if id(v) in there]
+        return state
 
 
 def each_of(prior) -> list:
@@ -416,8 +447,17 @@ class ISTBlock(ProximalBlock):
         _check_untransformed(self.priors[0], tuple(b.shape))
         x = torch.zeros_like(b) if x0 is None else x0
         if self.eigen and self.divisor is None:
-            return self.State(x, b, max_eig(normal, b.detach()))
+            return self.State(x, b, self.largest(normal, b.detach()))
         return self.State(x, b, self.divisor if self.eigen else 1.0)
+
+    def largest(self, normal, b: torch.Tensor) -> float:
+        """The eigenvalue that divides the step."""
+        key = "image", tuple(b.shape), b.dtype, b.device
+        return kept(normal, key, lambda: top(normal, b))
+
+    def _measures(self, b) -> tuple | None:
+        """What ``largest`` depends on beside the operator, where that can be told."""
+        return ()
 
     def _tau(self, state: State, k: int):
         return self.value(self.step) / state.divisor
@@ -427,7 +467,7 @@ class ISTBlock(ProximalBlock):
         z = t.prox(self.prior_at(0, s.k), s.x, tau)
         return {"x": t.sum((1.0, z), (-tau, t.normal(z)), (tau, s.b))}
 
-    _joins = True
+    _joins, _nothing = True, ("x",)
 
     def _ending(self, t, state: State):
         k = max(state.k - 1, 0)
@@ -445,6 +485,7 @@ class FISTABlock(ISTBlock):
     ``hogwild`` halves the step after 10 iterations, 20 more, 40 more, ..."""
 
     stationary = False  # the momentum grows
+    _nothing = "x", "previous"
 
     @dataclasses.dataclass(frozen=True)
     class State(ISTBlock.State):

@@ -114,7 +114,8 @@ def period_of(tables) -> tuple[int, int, int, int] | None:
     if "period" not in kept:
         kept["period"] = None
         balanced = tables.states == 1 and tables.lengths is None
-        balanced = balanced and tables.parts == 1 and not any(tables.offsets)
+        on_resonance = all(f == 0 for bands in tables.bands for f, _ in bands)
+        balanced = balanced and tables.parts == 1 and on_resonance
         if balanced and not bool(tables.sample_ints[:, 1].any()):
             kept["period"] = _period(tables)
     return kept["period"]
@@ -155,8 +156,10 @@ def outputs(fixed: tuple) -> tuple:
             own = factors[each, filled.to(factors.device)][:, None].contiguous()
             kept.append(((*fixed[:2], ints, fixed[3], own), False))
         else:
-            kept.append((fixed, True))
-    return kept[0]
+            # Remember eligibility without keeping a tuple containing factors on
+            # factors itself. Temporary projections must be released promptly.
+            kept.append(None)
+    return (fixed, True) if kept[0] is None else kept[0]
 
 
 def simulated(tables, tissue, signal, basis, wrt, amplitude, chain, jacobian) -> bool:

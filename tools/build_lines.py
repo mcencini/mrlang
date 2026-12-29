@@ -9,6 +9,7 @@ compiler where LLVM 18 is, nvcc where the oldest glibc is.
 
     python tools/build_lines.py --emit DIR          # the kernels' CUDA C++
     python tools/build_lines.py --units DIR [out]   # compiled into the library
+    python tools/build_lines.py --units DIR --share 2/6   # a sixth of it, to MRLANG_OBJECTS
 
 With --host they build the CPU libraries in its place (--emit DIR --host
 writes only the forms those take).
@@ -25,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import hashlib
 import os
 import pathlib
 import re
@@ -39,6 +41,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 import build_kernels
 import build_modules
 from mrlang import _packed, _runtime
+from mrlang._between import spoke_catalog
 from mrlang._compile import symbol, tool
 from objects import compiled
 
@@ -46,12 +49,79 @@ from objects import compiled
 def parts(unit: pathlib.Path, whole) -> list[tuple]:
     """A unit with each of the parts it says it has (MRLANG_FIRST, lines.cuh): the driver
     translates a file at a time.  ``whole``: with NVIDIA's transform it has none."""
-    said = None if whole else re.search(r"/\* parts: (\d+) \*/", unit.read_text())
-    return [(unit, k) for k in (range(int(said[1])) if said else (None,))]
+    said = None if whole else re.search(r"/\* parts:([\d ]+) \*/", unit.read_text())
+    if not said:
+        return [(unit, None)]
+    numbers = [int(k) for k in said[1].split()]
+    return [(unit, k) for k in (range(numbers[0]) if len(numbers) == 1 else numbers)]
+
+
+#: The launches of a pass that units name (lines.cuh, plane.cuh, cube.cuh, chain.cuh),
+#: with the header that has them and the parts that hold their kernels.
+LAUNCHES = {
+    "KINDS": ("lines", range(1, 4)),
+    "PLANES_OF": ("lines", range(4, 10)),
+    "CUBES": ("cube", range(4, 9)),
+    "CHAINS": ("chain", range(4, 9)),
+}
+LAUNCH = re.compile(rf"^MRLANG_({'|'.join(LAUNCHES)})\((.*)\)$", re.M)
+PASS = re.compile(r"^#ifndef MRLANG_HAS_(\w+)\n.*?^#endif /\* \1 \*/\n", re.M | re.S)
+
+
+def passes_apart(units: list[pathlib.Path], work: pathlib.Path) -> list[pathlib.Path]:
+    """The units with every pass that several have (``Shared``, EmitLines.cpp) as a unit
+    of its own, written into ``work``; each keeps its host's side and what only it has.
+    """
+    out, seen = [], {}
+    for unit in units:
+        text = unit.read_text()
+        said = re.search(r"/\* parts: (\d+) \*/", text)
+        blocks = {m[1]: m[0] for m in PASS.finditer(text)}
+        if not said or not blocks:
+            out.append(unit)
+            continue
+        own = set(range(4, int(said[1])))  # what other launches may be in
+        kept = {0}
+        for launch in LAUNCH.finditer(text):
+            header, those = LAUNCHES[launch[1]]
+            those = [k for k in those if k < 7 or "ROWS" not in launch[2]]
+            own -= set(those) if launch[1] != "KINDS" else set()
+            given = [a.strip() for a in launch[2].split(",")]
+            names = [
+                a.partition("::")[2] for a in given if a.startswith("mrlang_passes")
+            ]
+            if not names and "mrlang_lines::Plain" not in given:
+                kept |= set(those)
+                continue
+            if launch[0] in seen:
+                continue
+            needed = list(names)  # with what these are made of, as the unit has it
+            for name in needed:
+                more = re.findall(r"\b\w+_[0-9a-f]{16}\b", blocks[name])
+                needed += [
+                    n for n in dict.fromkeys(more) if n in blocks and n not in needed
+                ]
+            made = "\n".join(b for n, b in blocks.items() if n in needed)
+            name = hashlib.sha256(launch[0].encode()).hexdigest()[:20]
+            seen[launch[0]] = work / f"pass_{name}.cu"
+            seen[launch[0]].write_text(
+                "/* A pass that several kernels have (tools/build_lines.py). */\n"
+                f'#include <math.h>\n#include "{header}.cuh"\n\n'
+                f"using namespace mrlang_lines;\n\n{made}\n{launch[0]}\n\n"
+                f"/* parts: {' '.join(map(str, those))} */\n"
+            )
+        kept |= own
+        lean = work / f"{unit.stem}.host.cu"
+        mine = " ".join(map(str, sorted(kept)))
+        # One number alone would be how many there are.
+        mine = "1" if kept == {0} else mine
+        lean.write_text(text.replace(said[0], f"/* parts: {mine} */"))
+        out.append(lean)
+    return out + list(seen.values())
 
 
 #: Passes of our own transform that all units share (runtime/cuda/lines).
-OWN = "fold", "wavelet", "blocks", "grid", "half_made"
+OWN = "fold", "wavelet", "blocks", "grid", "half_made", "acquired", "any"
 
 
 def emitted(work: pathlib.Path, only: str = "", names=()) -> list[pathlib.Path]:
@@ -60,6 +130,7 @@ def emitted(work: pathlib.Path, only: str = "", names=()) -> list[pathlib.Path]:
     opt = tool("MRLANG_OPT", str(ROOT / "build" / "compiler" / "mrlang-opt"))
     units = []
     seen = set()
+    build_kernels.every_form_is_there()
     ops = build_kernels.catalog() + build_kernels.model_catalog()
     ops += build_kernels.grid_catalog() + build_kernels.made_catalog()
     ops += build_kernels.line_catalog() + build_kernels.ramp_catalog()
@@ -84,11 +155,27 @@ def emitted(work: pathlib.Path, only: str = "", names=()) -> list[pathlib.Path]:
         )
         if unit.exists():
             units.append(unit)
+    for text in spoke_catalog():  # the kernels of models are not found by a transform
+        name = symbol(text, False)
+        if only in text and (not names or name in names):
+            units.append(work / f"{name}.cu")
+            spokes(text, name, units[-1])
     return units
 
 
+def spokes(text: str, name: str, unit: pathlib.Path) -> None:
+    """Writes the kernel that has the model ``text`` (mrlang._between.spoke_form) inside
+    the encoding of images of few samples."""
+    opt = tool("MRLANG_OPT", str(ROOT / "build" / "compiler" / "mrlang-opt"))
+    src = unit.with_suffix(".mlir")
+    src.write_text(text.replace("@mrlang_kernel(", f"@{name}(", 1))
+    passes = ["--canonicalize", "--mri-lower-to-linalg", "--mri-share-places"]
+    run = [opt, str(src), *passes, f"--mri-emit-spokes=output={unit}"]
+    subprocess.run([*run, "-o", os.devnull], check=True)
+
+
 #: Headers of kernels that a processor has a way of its own for.
-LINED = ("fold", "turns", "columns", "made", "series")
+LINED = ("fold", "turns", "columns", "made", "series", "lined")
 
 
 def host_units(work: pathlib.Path) -> list[pathlib.Path]:
@@ -100,37 +187,55 @@ def host_units(work: pathlib.Path) -> list[pathlib.Path]:
     thread took 1.23 s and 1474 MiB); and the regular patterns (fold.cuh)."""
     units = []
     for unit in emitted(work):
-        form = unit.with_suffix(".mlir").read_text()
-        if "{rounded}" in form:  # processors round nothing
-            unit.unlink()
-            continue
-        corner = "{corner}" in form
-        text = unit.read_text()
-        fold = any(f'"{n}.cuh"' in text for n in LINED)
-        if corner or fold or "flat = same" in text or "MRLANG_LINES_CALLBACKS" in text:
+        if for_processors(unit):
             units.append(unit)
         else:
             unit.unlink()
     return units
 
 
-#: What the CPU line kernels call in the runtime library.
-RUNTIME_CALLS = (
-    "mrlang_cpu_fft_strided_f32",
-    "mrlang_parallel_for",
-    "mrlang_parallel_items",
-    "mrlang_take",
-    "mrlang_give",
-)
+ACQUIRED = '"lined.cuh"'  # acquired lines
+
+
+def for_cards(units: list[pathlib.Path]) -> list[pathlib.Path]:
+    """Those of the generated kernels that a card has.  The planes of places along the
+    readout are a processor's (fold.cuh); maps made in columns and acquired lines have
+    card kernels too."""
+
+    def theirs(text: str) -> bool:
+        made = (
+            "Made maps" in text and '"columns.cuh"' not in text and ACQUIRED not in text
+        )
+        return made or "fold_planes(" in text
+
+    return [u for u in units if not theirs(u.read_text())]
+
+
+def for_processors(unit: pathlib.Path) -> bool:
+    form = unit.with_suffix(".mlir").read_text()
+    if "{rounded}" in form:  # processors round nothing
+        return False
+    text = unit.read_text()
+    if "{corner}" in form or any(f'"{n}.cuh"' in text for n in LINED):
+        return True
+    others = "flat = same", "MRLANG_LINES_CALLBACKS", '"../../common/line_boundary.h"'
+    return any(other in text for other in others)
+
+
+def runtime_calls() -> list[str]:
+    """What the CPU line kernels call in the runtime library: all that lines.cuh
+    declares as shared."""
+    text = (ROOT / "runtime" / "cuda" / "lines" / "lines.cuh").read_text()
+    return re.findall(r'^extern "C" MRLANG_SHARED [^(]*?(\w+)\(', text, re.M)
 
 
 def runtime_implib(work: pathlib.Path, level: str) -> pathlib.Path:
-    """An import library of runtime_cpu_<level>.dll naming RUNTIME_CALLS
+    """An import library of runtime_cpu_<level>.dll naming ``runtime_calls``
     alone: the one the runtime is built with also exports its C runtime,
     which clashes with the one linked into a C++ library."""
     name = f"runtime_cpu_{level}.dll"
     listed = work / f"runtime.{level}.def"
-    calls = "".join(f"  {call}\n" for call in RUNTIME_CALLS)
+    calls = "".join(f"  {call}\n" for call in runtime_calls())
     listed.write_text(f"LIBRARY {name}\nEXPORTS\n{calls}")
     lib = work / f"runtime.{level}.lib"
     dlltool = os.environ.get("DLLTOOL", "llvm-dlltool")
@@ -159,7 +264,7 @@ def host(
         units = sorted(given.glob("*.cu")) if given else host_units(work)
         if not units:
             sys.exit("no kernels to compile")
-        units.append(lines / "support.cu")
+        units += [lines / "support.cu", lines / "any.cu"]
         if target.name in FOREIGN:
             cxx = toolchain(target, work)[0]["c++"]
         elif target != host_target():
@@ -190,14 +295,15 @@ def host(
                 link = ["-shared", "-s", "-static", str(runtime_implib(work, level))]
             else:
                 link = [*build_modules.LINK, "-lm"]
-            subprocess.run(
-                [str(cxx), *map(str, objs), *link, "-o", str(tmp)], check=True
-            )
+            # Named in a file: 900 of them are more than a command of Windows holds.
+            named = work / f"objects.{level}.txt"
+            named.write_text("\n".join(f'"{obj.as_posix()}"' for obj in objs))
+            subprocess.run([str(cxx), f"@{named}", *link, "-o", str(tmp)], check=True)
             if target.name not in FOREIGN:
                 subprocess.run([strip, "--strip-unneeded", str(tmp)], check=True)
             os.replace(tmp, dst)
             size = dst.stat().st_size / 2**10
-            print(f"{dst.name}: {len(units) - 1} kernels, {size:.0f} KiB")
+            print(f"{dst.name}: {len(units) - 2} kernels, {size:.0f} KiB")
 
 
 #: The kernels shipped a second time with cuFFTDx as the transform of a line
@@ -322,7 +428,20 @@ def main() -> None:
     parser.add_argument(
         "--having", default="", help="with --dx: only forms with these texts (commas)"
     )
+    parser.add_argument(
+        "--share",
+        type=lambda v: tuple(int(n) for n in v.split("/")),
+        help="I/N, from 1: only compile the I-th of N shares of the card's units into "
+        "MRLANG_OBJECTS, for who links them; several machines at once",
+    )
     args = parser.parse_args()
+    if args.share:
+        if args.host or args.callbacks or args.dx or args.fast or args.emit:
+            parser.error("--share is for lines_cuda.so alone")
+        if not 1 <= args.share[0] <= args.share[1]:
+            parser.error("--share: I/N, with I from 1 to N")
+        if not os.environ.get("MRLANG_OBJECTS"):
+            parser.error("--share needs a folder in MRLANG_OBJECTS")
     if args.emit:
         args.emit.mkdir(parents=True, exist_ok=True)
         found = (host_units if args.host else emitted)(args.emit.resolve())
@@ -355,21 +474,25 @@ def main() -> None:
         for text in filter(None, args.having.split(",")):
             units = [u for u in units if text in u.read_text()]
 
-        # The planes of places along the readout are a processor's (fold.cuh), and
-        # so are maps made a piece at a time (made.cuh) but in columns.cuh.
-        def theirs(text):
-            made = "Made maps" in text and '"columns.cuh"' not in text
-            return made or "fold_planes(" in text
-
-        units = [u for u in units if not theirs(u.read_text())]
+        units = for_cards(units)
         if args.callbacks or args.dx:  # of our own transform as well
-            own = '"grid.cuh"', '"turns.cuh"', '"columns.cuh"', '"wavelet.cuh"'
+            own = (
+                '"grid.cuh"',
+                '"turns.cuh"',
+                '"columns.cuh"',
+                '"wavelet.cuh"',
+                ACQUIRED,
+            )
+            own += ('"spokes.cuh"',)
             units = [u for u in units if not any(t in u.read_text() for t in own)]
         if args.callbacks:
             callbacks(out, units, work)
             return
         if not units:
             sys.exit("no kernels to compile")
+        kernels = len(units)
+        if not args.dx:
+            units = passes_apart(units, work)
         units.append(lines / "support.cu")
         if not args.dx:  # its passes are of our own transform
             units += [lines / f"{n}.cu" for n in OWN]
@@ -408,10 +531,14 @@ def main() -> None:
             compiled(run, unit, obj, given=lines)
             return obj
 
+        todo = [p for u in units for p in parts(u, args.dx)]
+        if args.share:
+            todo = todo[args.share[0] - 1 :: args.share[1]]
         with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
-            objs = list(
-                pool.map(compile_, [p for u in units for p in parts(u, args.dx)])
-            )
+            objs = list(pool.map(compile_, todo))
+        if args.share:
+            print(f"{len(todo)} objects in {os.environ['MRLANG_OBJECTS']}")
+            return
         dst = out / (f"lines_dx{max(args.dx)}_cuda.so" if args.dx else "lines_cuda.so")
         if args.fast:
             dst = out / "lines_fast_cuda.so"
@@ -428,8 +555,7 @@ def main() -> None:
         os.replace(tmp, dst)
         _packed.belongs(dst)  # not the older one packed beside it
         size = dst.stat().st_size / 2**20
-        shared = 1 + (0 if args.dx else len(OWN))  # and support.cu
-        print(f"{dst.name}: {len(units) - shared} kernels, {size:.1f} MiB")
+        print(f"{dst.name}: {kernels} kernels, {size:.1f} MiB")
 
 
 if __name__ == "__main__":

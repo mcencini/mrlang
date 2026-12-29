@@ -22,6 +22,11 @@ namespace mrlang_lines MRLANG_LOCAL {
 #define MRLANG_MADE_CACHE (1024 * 1024)
 #endif
 
+/* Coils whose maps are made in full at a time for a convolution along the readout. */
+#ifndef MRLANG_MADE_ALONG
+#define MRLANG_MADE_ALONG 4
+#endif
+
 /* How `fold_normal` goes: 0 as its products say, or for the tests always the one way
  * where it can: 1 maps in full, 2 folded before the coils, 3 the coils at the samples. */
 #ifndef MRLANG_MADE_WAY
@@ -57,12 +62,14 @@ struct Matrix {
 			im[i] = from[i].y;
 		}
 
+		const float close = 1e-5f * scale_of();
+
 		for (size_t i = 0; mirrored && (i < n); i++) {
 
 			const size_t other = 2 * centre - i;
 
 			for (size_t j = 0; (i <= 2 * centre) && (other < n) && (j < m); j++)
-				if ((1e-5f * scale_of() < std::fabs(re[i * m + j] - re[other * m + j])) || (1e-5f * scale_of() < std::fabs(im[i * m + j] + im[other * m + j])))
+				if ((close < std::fabs(re[i * m + j] - re[other * m + j])) || (close < std::fabs(im[i * m + j] + im[other * m + j])))
 					mirrored = false;
 		}
 	}
@@ -136,7 +143,7 @@ struct Maker {
 	const Made& from;
 	const Matrix &z, &y, &x;
 	size_t T, wide;			/* the places along x, to a whole piece */
-	std::vector<float> a, b, c, along;	/* the last matrix with its places side by side */
+	Working<float> a, b, c, along;	/* the last matrix with its places side by side */
 
 	Maker(const Made& f, const Matrix* by, size_t T_) : from(f), z(by[0]), y(by[1]), x(by[2]), T(T_), wide((x.n + T_ - 1) / T_ * T_),
 		a(2 * z.m * y.m * T_), b(2 * z.n * y.m * T_), c(2 * y.n * T_), along(2 * wide * x.m)
@@ -149,7 +156,7 @@ struct Maker {
 			}
 	}
 
-	void apply(const Matrix& by, std::vector<float>& in, size_t at, size_t in_half, std::vector<float>& out, size_t W) const
+	void apply(const Matrix& by, Working<float>& in, size_t at, size_t in_half, Working<float>& out, size_t W) const
 	{
 		const float* const re = in.data() + at;
 		float* const to = out.data();
@@ -432,7 +439,7 @@ struct GatheredRow {
 
 	/* The places of the image follow no order a processor could guess, and every one
 	 * is on a page of its own: asked for this many ahead. */
-	void ahead(const cplx* image, size_t member, size_t x0) const
+	__attribute__((always_inline)) void ahead(const cplx* image, size_t member, size_t x0) const
 	{
 		const size_t next = member + 32;
 
@@ -667,8 +674,8 @@ int gathered_normal(const Folded& f, const Made& m, const MadeOf& maps, const Ga
 	over_threads(pieces * f.rows, [&](size_t begin, size_t end) {
 
 		const size_t held = all.most * k * 2 * T, halves = all.widest * lines * 2 * T;
-		std::vector<float> sums(2 * held + many * 2 * T + halves);
-		std::vector<cplx> room(tile), taken(all.taken(f, m));
+		Working<float> sums(2 * held + many * 2 * T + halves);
+		Working<cplx> room(tile), taken(all.taken(f, m));
 		const Maker maker(maps.from, maps.by, T);
 		Folded part = f;
 		size_t row = f.rows;
@@ -940,8 +947,8 @@ int met_normal(const Folded& f, const Made& m, const MadeOf& maps, const Gathere
 	over_threads(pieces * f.rows, [&](size_t begin, size_t end) {
 
 		const size_t held = all.widest * N * 2 * T, met_at = all.widest * meeting.most * 2 * T;
-		std::vector<float> sums(2 * held + all.widest * f.coils * K * 2 * T + met_at);
-		std::vector<cplx> room(all.widest * N * T), taken(all.taken(f, m));
+		Working<float> sums(2 * held + all.widest * f.coils * K * 2 * T + met_at);
+		Working<cplx> room(all.widest * N * T), taken(all.taken(f, m));
 		const Maker maker(maps.from, maps.by, T);
 		float *const in = sums.data(), *const out = in + held, *const samples = out + held, *const half = samples + met_at;
 		size_t row = f.rows;
@@ -1105,6 +1112,56 @@ int met_normal(const Folded& f, const Made& m, const MadeOf& maps, const Gathere
 	return 0;
 }
 
+/* A regular pattern with a convolution along the readout (`Folded::along_x`), which needs
+ * whole lines of it: the maps of a few coils at a time are made in full. */
+inline int made_along_normal(const Folded& given, const Made& m, const MadeOf& maps)
+{
+	const size_t rows = given.N[0] * given.N[1], nx = given.nx, V = rows * nx, T = 16;
+	const size_t coils = (given.coils < MRLANG_MADE_ALONG) ? given.coils : MRLANG_MADE_ALONG;
+	cplx* const full = (cplx*)mrlang_take(sizeof(cplx) * coils * V);
+	int code = 0;
+
+	if (nullptr == full)
+		return 1;
+
+	Folded f = given;
+
+	for (size_t from = 0; (0 == code) && (from < given.coils); from += coils) {
+
+		const size_t some = (given.coils - from < coils) ? given.coils - from : coils;
+
+		over_threads(some * ((nx + T - 1) / T), [&](size_t begin, size_t end) {
+
+			Working<cplx> made(rows * T);
+			Maker maker(maps.from, maps.by, T);
+
+			for (size_t t = begin; t < end; t++) {
+
+				const size_t c = t % some, x0 = t / some * T, wide = (nx - x0 < T) ? nx - x0 : T;
+
+				maker.make(from + c, x0, made.data());
+
+				for (size_t r = 0; r < rows; r++) {
+
+					cplx* const to = full + (c * rows + r) * nx + x0;
+
+					memcpy((void*)to, made.data() + r * T, sizeof(cplx) * wide);
+
+					if (m.scale)
+						weighted(to, m.scale + r * nx + x0, 1, wide);
+				}
+			}
+		});
+
+		f.coils = some;
+		code = folded_along_host(f, Maps{ full, V });
+		f.adds = true;
+	}
+
+	mrlang_give(full);
+	return code;
+}
+
 /* A regular pattern (fold.cuh) a few places of the readout at a time: these of
  * the image are taken out, every coil's maps of them are made and all short lines
  * go through these, and what they add up to is put back. */
@@ -1119,6 +1176,9 @@ inline int fold_normal(const Folded& f, const Made& m)
 		return 1;
 
 	const MadeOf maps(m, n);
+
+	if (nullptr != f.along_x)
+		return made_along_normal(f, m, maps);
 
 	const int way = MRLANG_MADE_WAY;
 	const double full = Gathered::cost_in_full(f, m);
@@ -1147,7 +1207,7 @@ inline int fold_normal(const Folded& f, const Made& m)
 	over_threads((f.nx + T - 1) / T, [&](size_t begin, size_t end) {
 
 		const size_t held = places * T;
-		std::vector<cplx> room(4 * rows * T + T * ((size_t)f.second.many * f.P + 1)), phases(f.rows * places);
+		Working<cplx> room(4 * rows * T + T * ((size_t)f.second.many * f.P + 1)), phases(f.rows * places);
 		std::vector<size_t> place(f.rows * places);
 		cplx *const in = room.data(), *const out = in + rows * T, *const image = out + rows * T, *const made = image + rows * T;
 		Maker maker(maps.from, maps.by, T);

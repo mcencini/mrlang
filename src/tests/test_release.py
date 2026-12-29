@@ -11,7 +11,6 @@ import pytest
 import torch
 from mrlang._apply import Plan
 from mrlang._linop import LinearOperator, _Compose, adjoint_pair, bare, same
-from mrlang._runtime import shots_library
 from mrlang._stream import Split
 from mrlang._wavelet import AnyWavelet
 from test_algebra import DEVICES, cplx
@@ -125,16 +124,14 @@ def posed(device, live=False, **more):
     return E.posed(turns, shifts.requires_grad_(live))
 
 
-# As every other module that is not built yet: without its tests.
-if shots_library("cuda" if torch.cuda.is_available() else "cpu") is not None:
-    OPERATORS |= {
-        "rigid transform": lambda d: mr.RigidTransform(
-            (N, N, N), (1, 1, 1), shift=torch.ones(3)
-        ),
-        "a pose per shot": posed,
-        "poses with a gradient": lambda d: posed(d, live=True),
-        "coils that move": lambda d: posed(d, coil_frame="object"),
-    }
+OPERATORS |= {
+    "rigid transform": lambda d: mr.RigidTransform(
+        (N, N, N), (1, 1, 1), shift=torch.ones(3)
+    ),
+    "a pose per shot": posed,
+    "poses with a gradient": lambda d: posed(d, live=True),
+    "coils that move": lambda d: posed(d, coil_frame="object"),
+}
 
 
 def alive():
@@ -290,9 +287,10 @@ def test_two_handles_are_one_operator():
         assert not adjoint_pair(copy.copy(op.H), op) or op is C
 
 
-def test_what_is_kept_outlives_the_wrapper():
+def test_what_is_kept_outlives_the_wrapper(monkeypatch):
     """A loop that writes ``A.H(..)`` plans the adjoint once, also where it
     was given only the adjoint."""
+    monkeypatch.setenv("MRLANG_COMPOSED", "0")  # passes keep no plan
     A = mr.Sense(maps("cpu"), mask=mask("cpu"))
     y = cplx(*A.oshape)
     want = A.H(y)

@@ -22,9 +22,11 @@ import torch
 from torch import nn
 
 from . import _native, _parts, _stream, _tape, _turns
-from ._autograd import Once, apart, images_only, live, tracked
+from ._autograd import Once, apart, images_only, live, tracked, transposing
 from ._blocks import ProximalBlock, _learns
+from ._carried import within
 from ._linop import LinearOperator
+from ._real import norm
 from ._unrolled import _each, _fields, _scans, _tensors, _with
 
 __all__ = ["FixedPoint"]
@@ -108,6 +110,8 @@ class FixedPoint(nn.Module):
         x = _parts.solved(self, [block], normal, b, x0, self.iters, self.tol)
         return self._run(normal, b, x0) if x is None else x
 
+    _solves = True
+
     def _with(self, priors, divisor, tol: float) -> FixedPoint:
         other = copy.copy(self)
         other._modules = dict(self._modules)
@@ -132,8 +136,8 @@ class FixedPoint(nn.Module):
         learns = _learns(block) or tracked(b)
         learns = learns or not isinstance(normal, LinearOperator) or live(normal)
         learns = learns and torch.is_grad_enabled()
-        # All the steps, and only the image is wanted: from zero, as they are told.
-        image = not learns and self.tol == 0 and x0 is None and self.anderson < 2
+        # All the steps, and only the image is wanted.
+        image = not learns and self.tol == 0 and self.anderson < 2
         with torch.no_grad():
             state = first = block.start(normal, b, x0)
             names = [n for n in _fields(state) if n != "b"]
@@ -146,6 +150,7 @@ class FixedPoint(nn.Module):
                     still=self.tol,
                     mixing=self._mixing(),
                     less=False if image else None,
+                    zero=x0 is None,
                 )
             if done:
                 # The settings are those of every step.
@@ -187,7 +192,11 @@ class FixedPoint(nn.Module):
         state = _with(state, names, begin)
         del point
         if done + count and isinstance(block, ProximalBlock):  # nobody else has these
-            made = block._advance(state, normal, False, (b, x0))
+            # Of the last state only the image is read, and a graph needs no more.
+            image = type(block).output is ProximalBlock.output
+            how = {"reads": ("x",) if image else None}
+            with _stream.one_step():
+                made = block._advance(state, normal, False, (b, x0), **how)
         else:
             made = block(state, normal)
         made = _tensors(made, names)
@@ -323,9 +332,69 @@ class _Implicit(Once):
             return _mixed(pull, d, total, *how) if found is None and mixing else found
 
         iters, tol = owner.backward_iters, owner.backward_tol
-        total, count = _summed(pull, grads, ours, iters, tol, rest)
+        found = None
+        if iters > 0 and not mixing:
+            how = ctx.recorded, begin, ctx.source, grads, iters, tol
+            found = _tape.settled(*how)
+        total, count = found or _summed(pull, grads, ours, iters, tol, rest)
         owner.backward_iterations = max(owner.backward_iterations, count)
+        total = _tape.last(ctx.recorded, begin, total)
         return (None, None, None, None, *total)
+
+    absent = True
+
+    @staticmethod
+    def jvp(ctx, _owner, _begin, _recorded, _source, *moved):
+        """``v = d + J v`` for the change ``d`` that the data make in one step."""
+        owner, begin = ctx.owner, [at for at in ctx.begin if at is not None]
+        # The gradient of a step along zeros, whose own gradient is J v.
+        device = next(v.device for v in moved if v is not None)
+        with transposing(), torch.enable_grad():
+            along = [
+                (
+                    None
+                    if at is None
+                    else torch.zeros(
+                        like[0], dtype=like[1], device=device, requires_grad=True
+                    )
+                )
+                for at, like in zip(ctx.recorded, ctx.shaped[4:], strict=True)
+            ]
+            pulled = torch.autograd.grad(
+                [at for at in ctx.recorded if at is not None],
+                begin,
+                [w for w in along if w is not None],
+                create_graph=True,
+                allow_unused=True,
+            )
+        pulled = iter(pulled)
+        pulled = [None if at is None else next(pulled) for at in ctx.begin]
+
+        def push(values):
+            """What a change of the state is after a step.  The list is empty then."""
+            kept = [
+                (g, v)
+                for g, v in zip(pulled, values, strict=True)
+                if g is not None and g.requires_grad and v is not None
+            ]
+            values.clear()
+            if not kept:
+                return [None] * len(along)
+            some = [w for w in along if w is not None]
+            how = {"retain_graph": True, "allow_unused": True}
+            made, d = zip(*kept, strict=True)
+            made = iter(torch.autograd.grad(made, some, d, **how))
+            return [None if w is None else next(made) for w in along]
+
+        mixing = owner._mixing()
+
+        def rest(d, total, iters, tol):
+            return _mixed(push, d, total, iters, tol, mixing) if mixing else None
+
+        iters, tol = owner.backward_iters, owner.backward_tol
+        total, count = _summed(push, moved, [False] * len(moved), iters, tol, rest)
+        owner.backward_iterations = max(owner.backward_iterations, count)
+        return tuple(total)
 
 
 def _held(arrays) -> list[int]:
@@ -349,7 +418,7 @@ def _summed(pull, grads, ours, iters: int, tol: float, rest):
         # A tenth of what is still allowed for ``v``, and no solve so loose that the
         # steps would not get smaller as they should.
         digits = min(0.1 * tol * whole / size, 0.01) if size > 0 else 0.0
-        with _tape.within(digits), images_only():
+        with within(digits), images_only():
             now = [d is not None for d in new]
             if rest is not None and now == taking:
                 found, rest = rest(new, total, iters - count + 1, tol), None
@@ -436,7 +505,7 @@ def _leading(block, state, names) -> list[int]:
 
 
 def _norm(values) -> float:
-    return math.sqrt(sum(float(torch.linalg.vector_norm(v)) ** 2 for v in values))
+    return math.sqrt(sum(norm(v) ** 2 for v in values))
 
 
 def _moved(new, old) -> float:
@@ -475,7 +544,7 @@ def _anderson(step, x, iters: int, tol: float, mixing, of=None, loose=False):
     for count in range(1, iters + 1):  # noqa: B007
         for i, t in zip(of, before, strict=True):
             x[i] = t.back()
-        with _tape.within(digits):
+        with within(digits):
             x = list(step(x))
         if mixed([x[i] for i in of], [t.there for t in before], tol):
             break

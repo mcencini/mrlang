@@ -82,7 +82,9 @@ def MRI_ExpandOp : MRI_Op<"expand", [Pure]> {
 
     Not an operator but its weights: `mri.multiply` by the result.  Coil maps
     kept as k-space kernels are that, with the transform of a few samples
-    about the centre as the matrices.  A kernel that takes the product a
+    about the centre as the matrices.  They have to be such a transform, of
+    this length or of a longer grid: a card's kernel goes from one sample to
+    the next by a power of one root (half_made.cuh).  A kernel that takes the product a
     piece at a time makes the weights a piece at a time
     (runtime/cuda/lines/made.cuh); a plain one makes all of them.
   }];
@@ -144,9 +146,10 @@ def MRI_PadOp : MRI_Op<"pad", [Pure]> {
     and the zeros follow it: the zero-fill of a convolution taken on a longer
     grid, where no origin has to stay centred.
 
-    With `wraps` its index n/2 goes to index 0, and those before it to the end of
-    the axis: a transform of the grid is then centred about the image's middle
-    without being a centred one (the fine grid of `mri.grid`).
+    With `wraps`, along the last three axes, the image's, its index n/2 goes to index 0
+    and those before it to the end of the axis: a transform of the grid is then centred
+    about the image's middle without being a centred one (the fine grid of `mri.grid`).
+    The axes in front, coils and coefficients, keep their size and their order.
   }];
   let arguments = (ins Variadic<Index>:$sizes, UnitAttr:$corner, UnitAttr:$wraps);
   let results = (outs MRI_LinopType:$result);
@@ -187,6 +190,32 @@ def MRI_FoldOp : MRI_Op<"fold", [Pure]> {
                        UnitAttr:$partial);
   let results = (outs MRI_LinopType:$result);
   let assemblyFormat = "$to `,` $from `,` $phases attr-dict `:` type($to) `,` type($from) `,` type($phases) `as` type($result)";
+  let hasVerifier = 1;
+}
+
+def MRI_StencilOp : MRI_Op<"stencil", [Pure]> {
+  let summary = "Weighted finite offsets on a fixed grid.";
+  let description = [{
+    A single field on a static grid. Each successive rank-sized slice of
+    offsets is one signed displacement d[t]. The periodic flags choose
+    wrap (true) or zero exterior (false) independently on each axis.
+    An optional clamp flag per axis changes zero exterior to extension
+    by the nearest endpoint. Periodic axes cannot also be clamped.
+    Sum w[t,p] x[p + d[t]] at p in term order, including repeated offsets.
+    The weight tensor has shape (terms) or (terms, grid). The adjoint
+    gathers with the conjugated weight at each source point. Include
+    every preimage of a clamped endpoint, including at corners.
+
+    With by_weights the given operand is the fixed field x. The domain
+    is now the weight tensor. The forward map is the same sum applied
+    to weight tangents. Its adjoint sums conj(x[p + d[t]]) y[p] over
+    uses of each weight, taking the real part for real weights.
+  }];
+  let arguments = (ins AnyRankedTensor:$given, DenseI64ArrayAttr:$offsets,
+                       DenseBoolArrayAttr:$periodic,
+                       OptionalAttr<DenseBoolArrayAttr>:$clamp, UnitAttr:$by_weights);
+  let results = (outs MRI_LinopType:$result);
+  let assemblyFormat = "$given attr-dict `:` type($given) `as` type($result)";
   let hasVerifier = 1;
 }
 
@@ -589,7 +618,7 @@ def MRI_GramOp : MRI_Op<"gram", [Pure]> {
   let assemblyFormat = "$mask `,` $basis attr-dict `:` type($mask) `,` type($basis) `->` type($result)";
 }
 
-def MRI_NufftOp : MRI_Op<"nufft", [Pure]> {
+def MRI_NufftOp : MRI_Op<"nufft", [Pure, AttrSizedOperandSegments]> {
   let summary = "From an image to samples off the grid.";
   let description = [{
     The transform over `axes`, the last of the domain, to the places that
@@ -603,13 +632,21 @@ def MRI_NufftOp : MRI_Op<"nufft", [Pure]> {
     `periodic` have every sample on the image's own grid.  `centered` says
     where the origins are.  Without sizes nothing was planned, and no rule
     touches it.
+
+    `along`: weights of the samples for each term of an `mri.batch`, or their
+    adjoints.  It then reads the axis of the terms and adds them up,
+    `sum_l along_l A x_l`: a basis with a coefficient for each term.
   }];
   let arguments = (ins AnyRankedTensor:$samples, Variadic<Index>:$sizes,
+                       Variadic<MRI_LinopType>:$along,
                        DenseI64ArrayAttr:$axes, DenseI64ArrayAttr:$parity,
                        DenseI64ArrayAttr:$periodic, UnitAttr:$basis,
                        UnitAttr:$centered);
   let results = (outs MRI_LinopType:$result);
-  let assemblyFormat = "$samples `sizes` `(` $sizes `)` attr-dict `:` type($samples) `as` type($result)";
+  let assemblyFormat = [{
+    $samples `sizes` `(` $sizes `)` (`along` `(` $along^ `:` type($along) `)`)?
+    attr-dict `:` type($samples) `as` type($result)
+  }];
 }
 
 def MRI_TransferOp : MRI_Op<"transfer", [Pure]> {
@@ -668,17 +705,23 @@ def MRI_BatchOp : MRI_Op<"batch", [Pure]> {
   let assemblyFormat = "$terms attr-dict `:` type($terms) `as` type($result)";
 }
 
-def MRI_EachOp : MRI_Op<"each", [Pure]> {
+def MRI_EachOp : MRI_Op<"each", [Pure, AttrSizedOperandSegments]> {
   let summary = "One factor of an `mri.batch`, over the axis of the terms.";
   let description = [{
     With one operand every term has this same operator; else there is one for
     each term.  `repeat`: it reads the image once and has the axis in its
-    output only.  `sum`: it has it in its input only, and adds the terms up.
+    output only.  `sum`: it has it in its input only, and adds the terms up,
+    with `along` each times its own weights of the output, or their adjoint:
+    a matrix that does both in one.
   }];
-  let arguments = (ins Variadic<MRI_LinopType>:$of, UnitAttr:$repeat,
+  let arguments = (ins Variadic<MRI_LinopType>:$of,
+                       Variadic<MRI_LinopType>:$along, UnitAttr:$repeat,
                        UnitAttr:$sum);
   let results = (outs MRI_LinopType:$result);
-  let assemblyFormat = "$of attr-dict `:` type($of) `as` type($result)";
+  let assemblyFormat = [{
+    $of (`along` `(` $along^ `:` type($along) `)`)? attr-dict `:` type($of) `as`
+    type($result)
+  }];
 }
 
 //===----------------------------------------------------------------------===//
@@ -725,14 +768,48 @@ def MRI_RegularOp : MRI_Op<"regular", [Pure]> {
     samples.  `shifted`: the samples of the next line start elsewhere, and with
     `together` a line further on is a whole number of places aside.
     `other_varies` and `lines_vary` say along which of the two the weights on
-    the lattice are not alike.
+    the lattice are not alike, and `negative` that some are below zero, so that
+    they are no square of anything real.
   }];
   let arguments = (ins AnyRankedTensor:$weights, I64Attr:$other, I64Attr:$lines,
                        UnitAttr:$shifted, UnitAttr:$together,
-                       UnitAttr:$other_varies, UnitAttr:$lines_vary);
+                       UnitAttr:$other_varies, UnitAttr:$lines_vary,
+                       UnitAttr:$negative);
   let results = (outs MRI_LinopType:$result);
   let assemblyFormat = [{
     $weights `along` $other `,` $lines attr-dict `:` type($weights) `as`
+    type($result)
+  }];
+}
+
+def MRI_ReadoutOp : MRI_Op<"readout", [Pure]> {
+  let summary = "A step along one axis of k-space that is a convolution of the image.";
+  let description = [{
+    A matrix `R` along `axis` for which `F^H R F`, `F` the centred transform along that
+    axis, has one number for each distance: `E E^H` from samples off the grid along
+    the axis back to it, as on the ramps of a readout, or the weights of a grid.  `id`
+    says which.
+  }];
+  let arguments = (ins I64Attr:$id, I64Attr:$axis);
+  let results = (outs MRI_LinopType:$result);
+  let assemblyFormat = "$id `along` $axis attr-dict `as` type($result)";
+}
+
+def MRI_ConvolveOp : MRI_Op<"convolve", [Pure]> {
+  let summary = "A convolution of the image by transforms zero-filled along the readout.";
+  let description = [{
+    `F^H (prod weights) R F`, `F` the centred transform over `axes`, for an
+    `mri.readout` `R` along one of them and weights that are alike along that one.
+    It is done with transforms that are not centred, filled with zeros at the end
+    along the axis of `R`, and one function between them:
+    `F^H R F = Z^H G^H diag(d) G Z` (Fessler et al., IEEE Trans Signal Process, 2005,
+    53, 3393).
+  }];
+  let arguments = (ins MRI_LinopType:$readout, Variadic<MRI_LinopType>:$weights,
+                       DenseI64ArrayAttr:$axes);
+  let results = (outs MRI_LinopType:$result);
+  let assemblyFormat = [{
+    $readout (`weights` $weights^)? `over` $axes attr-dict `:` type(operands) `as`
     type($result)
   }];
 }
@@ -871,6 +948,12 @@ def MRI_EPGOp : MRI_Op<"epg", [AttrSizedOperandSegments,
     their intervals.  `absorption[2 * shape + (0:2), voxel]` is the semisolid pool's
     lineshape at the pulse and its derivative by B0, and
     `pulse_values[i, 9]` minus what a pulse deposits per squared radian.
+    With `dipolar` the semisolid pool also holds dipolar order, one more
+    longitudinal state of every order, which no pool exchanges with.  An interval
+    only lets it decay, by an entry that follows the others of `exchange`.  A
+    pulse takes from both orders by the exponential of a symmetric matrix:
+    `absorption[6 * shape + (0:3), voxel]` holds its entries 00, 01 and 11 in the
+    place of the lineshape, and the next three rows their derivatives by B0.
     Diffusion and flow act on all pools alike, after the operators; what flows
     in is at rest with every pool's share.  Flow's columns of `pulse_values`
     then start at 10.
@@ -908,7 +991,7 @@ def MRI_EPGOp : MRI_Op<"epg", [AttrSizedOperandSegments,
     `by_exchange`, which are laid out as those; the last row of `exchange` then
     holds the rates that the operators are the exponentials of.  For a
     derivative by B0 a row per shape follows in `absorption`, the second
-    derivative of its lineshape.
+    derivative of its lineshape, or three with `dipolar`.
 
     `repeated(start, period, repeats)` says that the pulses `[start, start + period)`
     come `repeats` times in a row, with their samples, one to four a period: these
@@ -955,7 +1038,7 @@ def MRI_EPGOp : MRI_Op<"epg", [AttrSizedOperandSegments,
                        UnitAttr:$projected, I64Attr:$capacity,
                        DefaultValuedAttr<I64Attr, "0">:$spread,
                        DefaultValuedAttr<I64Attr, "1">:$pools,
-                       UnitAttr:$semisolid, UnitAttr:$formed);
+                       UnitAttr:$semisolid, UnitAttr:$dipolar, UnitAttr:$formed);
   let assemblyFormat = [{
     `pulses` `(` $pulse_ints `,` $pulse_values `)`
     `samples` `(` $sample_ints `,` $sample_times `,` $factors `)`
@@ -1134,6 +1217,31 @@ def MRI_DualRampOp : MRI_Op<"dual_ramp", [Pure]> {
   let results = (outs MRI_LinopType:$result);
   let assemblyFormat =
       "$numbers `,` $by attr-dict `:` type($numbers) `,` type($by) `as` type($result)";
+  let hasVerifier = 1;
+}
+
+//===----------------------------------------------------------------------===//
+// The lines that were acquired
+//===----------------------------------------------------------------------===//
+
+def MRI_LinesOp : MRI_Op<"lines", [Pure]> {
+  let summary = "Lines of k-space along its last axis, at places of the two axes before.";
+  let description = [{
+    `out[.., l, x] = weights[l] * in[.., at[l] / ny, at[l] % ny, x]` for an input
+    `(.., partitions, ny, x)`; zero where `at[l]` is negative, which is padding.  The
+    adjoint adds up what lines of one place have.
+
+    What is alike along the readout, maps and transforms along the other axes, is
+    computed a few places of it at a time and only where there are lines, through all
+    coils: no coil's image is an array.  A transform along the readout commutes with
+    this operator and is taken on the lines.
+
+    Written by `mri-emit-lines` alone (runtime/cuda/lines/lined.cuh).
+  }];
+  let arguments = (ins AnyRankedTensor:$at, AnyRankedTensor:$weights);
+  let results = (outs MRI_LinopType:$result);
+  let assemblyFormat =
+      "$at `,` $weights attr-dict `:` type($at) `,` type($weights) `as` type($result)";
   let hasVerifier = 1;
 }
 

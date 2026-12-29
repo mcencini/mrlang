@@ -170,3 +170,70 @@ keeps for itself is not in it); two rounds agree within 0.03 ms, images to 4e-7:
 | 4 volumes, maps each, one pattern | 29.0 ms, 192 MiB | 10.4 ms, 64 MiB |
 | 4 volumes, maps each, a pattern each | 29.0 ms, 192 MiB | 10.4 ms, 64 MiB |
 | 32 planes, maps each, complex weight | 0.93 ms, 64 MiB | 0.37 ms, 4 MiB |
+
+The elementary catalogue also completes the real and complex shape-preserving
+pointwise forms whose singleton axes stay in their weights (the small arrays
+made by `_wave._along`, for example). It enumerates the broadcast layouts at
+the ranks already supported by the elementary kernels, including the adjoints.
+This closes missing forms when singleton spatial dimensions make a wave's
+phase or mask sparse along several axes (random seeds 410290 and 450175),
+without expanding the weights into a full image or asking the user to compile.
+It does not yet fuse those split products: that is the work of the passes.
+
+## Diagonal weights along acquired Cartesian readouts
+
+`CarryWeights` also applies when a real, coil-independent sample diagonal
+varies along the readout. For each reached place and readout point the
+function on the grid is the upper triangle of
+`K[i,j] = sum(e at p) |w[e]|^2 d[e,x] conj(B[e,i]) B[e,j]`.
+The shared processor/card implementation in `runtime/sampled.h` reads
+the original weights by strides and sums the existing CSR entries, including
+repeated samples but not padded entries. It never writes a coil-sized
+intermediate nor a broadcast array of sample weights. The processor cost
+function in `runtime/cpu/sampled.cpp` compares dense storage, packed
+storage with an index per voxel, conversion scratch and the memory of
+the explicit coil grid. It declines the rewrite if its construction
+would exceed the working-memory budget or the explicit grid's size.
+Coil-dependent weights still stay outside this rule. The existing
+readout-invariant function stays compact; it need not store the same
+matrix at every readout point.
+
+`bench/readout_weights.py` compares the original (explicit) and carried
+normal, including setup, normal and CG, with peak memory. This rule
+removes one cause of Cartesian cuts, not the general cross-term problem
+of a multi-segment normal.
+
+### A size-one spatial extent versus a series axis
+
+The encoding interface knows which axes make up the spatial grid and passes
+that fact to the coil-map descriptor. The shared-map ABI has a static `1`
+along a series axis, even for one frame, but an ordinary dynamic extent along
+a spatial axis, even for one plane. Inferring the distinction from a size of
+one alone misses kernels in both directions. The original catalogs handle
+these shapes without a new product entry: no maps need to be copied or
+expanded where the geometry and weight layout are unchanged.
+
+
+## Native NUFFT: maps as a contraction, not a catalog of products
+
+The existing FINUFFT image/grid passes (`runtime/cpu/nufft.cpp`) and cuFFT
+load/store callbacks (`runtime/cuda/nufft_fine.cuh`) can consume a voxelwise
+matrix with a coil stride, an input-set stride, and the input image's set
+stride. Selecting a basis coefficient changes only the base pointers. The
+forward loads the sum over input sets, and the adjoint stores the conjugate
+contraction into each set. `runtime/common/nufft_maps.h` also reads the stored
+bfloat16 pairs directly, as `lines/lines.cuh::pair_of` does, without widening
+an array. No extra coil image or expanded coefficient map bank is needed.
+
+Only dense spatial tails are admitted. The legacy shared-map route (including
+the compiled 3-D grid where supported) remains available; the general native
+route keeps the existing fine-grid batching/workspace model. Several coils
+in one adjoint batch use the voxel-owned store pass instead of racing in the
+cuFFT store callback; a single coil can still write through the callback.
+Recorded derivatives of the new map layouts follow the original factors, not
+the specialized shared-map gradient. This is coverage of the native map
+boundary, not a claim that every remaining transform-product cut or gradient
+is fused. The changed NUFFT ABI requires rebuilding the native module before
+running full-reference tests. The A40 must establish whether the new native
+route pays relative to the prior path (time, memory, and accuracy), including
+under a tight memory budget.

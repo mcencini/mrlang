@@ -40,8 +40,15 @@ first, gave gradients about right after 10 steps, their own size off after 40, a
 to 400 times off after 150, with either edges, for blocks as for wavelets, in FISTA as
 in ADMM. So the linear solve draws a new shift for every step too, from a generator of
 its own, and is a stochastic iteration as the solve itself is. FISTA's momentum then
-starts again whenever the image moves by less than in the step before, at the earliest
-after five steps (the speed restart of Su, Boyd and Candès, JMLR 17, 2016, section 5).
+starts again whenever the image moves by less in ten steps than in the ten before them
+(the speed restart of Su, Boyd and Candès, JMLR 17, 2016, section 5). They compare two
+single steps. With drawn shifts chance alone makes every second step shorter than the one
+before, so at first our momentum was given up every five steps or so, and gradients after
+80 to 150 steps had come only about half the way: 0.66 of their size off where 0.15 is
+possible. Without any restart the momentum adds up the noise of the shifts, 0.88 at the
+worst. Over 312 random solves of 40 to 150 steps, the distance to the written-out
+gradient, median / 90 % / largest: single steps 0.20 / 0.42 / 0.66, no restart
+0.15 / 0.35 / 0.88, windows of five 0.17 / 0.33 / 0.48, of ten 0.16 / 0.32 / 0.48.
 The error is that between two unrolled runs with other shifts, 0.1 to 0.5 of the
 gradient after 40 to 150 steps of an undersampled image. Who needs an exact derivative
 of the program takes `randshift=False` or an unrolled network.
@@ -49,7 +56,10 @@ of the program takes `randshift=False` or an unrolled network.
 **`D` in C++.** For wavelets, both kinds of blocks and averages of them (`priors.Slope`)
 the solver takes `D` or its transpose at the solution itself, by the functions that the
 layers use for their gradients (`prox_back`), with the solver's random shifts: nothing
-is recorded and no step goes through Python. A gradient of 40 steps then takes about as
+is recorded and no step goes through Python. For a wavelet on a card, the two coefficient
+arrays of the derivative suffice: while the point is transformed, the other one holds
+the intermediate low bands, so the point stays exactly the same for every application
+of `D`. A gradient of 40 steps then takes about as
 long as its solve. 384 x 384, eight coils, one CPU core, gradient by PyTorch's record of
 the step / by C++ / the solve, in ms: wavelets in FISTA 592 / 349 / 305, in ADMM
 1490 / 1164 / 1114; blocks 374 / 300 / 257 and 1271 / 1051 / 1116. A step of the user's
@@ -62,6 +72,11 @@ computed at the end, for one product with `N` more. FISTA tries once more withou
 momentum, then a `RuntimeError` says what to change. In 487 random solves with right
 gradients at most 4.4 times the right-hand side was left with shifts; the limit is 10
 there and 2 elsewhere (`LEFT`).
+
+Whether it converged is seen by one more step at the end. A proximal step on its own
+(`_loops.applied`) is a list of one operation, so it runs the solve's kernels in the array
+it is given. Through PyTorch that check held 11 images where the run before it holds 4:
+40 FISTA steps with a drawn 3-D wavelet at 128^3 took 14.2 images for the gradient, now 5.4.
 
 ## Steps as layers
 
@@ -410,8 +425,13 @@ What follows one another is merged into one pass over memory.
 network are the same thing to C++: a list of operations on numbered arrays
 (`runtime/common/list.h`), of which passes are joined and which then get their places in
 memory, and which `layer` in `runtime/layers.h` runs as often as asked. ADMM's list is
-that of `ADMMBlock` (`src/mrlang/_splits.py`), so a rule for one serves the other. A
-solver adds:
+that of `ADMMBlock` (`src/mrlang/_splits.py`), so a rule for one serves the other.
+The front-end now shares the same layout entry points for CG, FISTA, ADMM,
+POCS and unrolled steps: `_layout.solved` chooses the order of the axes,
+`_places.first` separates independent images, and `_each.over` applies
+the solve to its places or frames. These are the existing front-end
+operations; moving their application into a pass on the C++ list is still
+Part 2 of the roadmap. A solver adds:
 
 - `When`: operations that run only in some turns, such as the first, all but the last,
   every tenth, or those that change `rho`. All turns of a solve are one list; numbers that
@@ -570,6 +590,36 @@ ms each. Joining any two of its passes, or the prior's with the first of them, s
 
 FISTA from a zero start makes one product less than it has iterations: the first is of
 zeros. This holds for the solves behind its gradients too, which start there.
+
+`mr.Unrolled` leaves out that product too, and the first proximal step of a prior that
+keeps an image of zeros as it is (`priors.THROUGH_ZERO`), in training twice: a tape knows
+the arrays of a start from zero (`Native.zeros`) and makes no operation of them. Scalars
+that only they were multiplied by still get their gradient, which is zero. Six steps
+with a 3-D wavelet, 4 threads, a step of training: 489 to 418 ms at 128^3, 1055 to 864 ms
+for a series of 8 volumes of 48 x 96^2, with 2 images less at the peak. Where all steps
+would be one list, which may begin in half precision, a run without gradients stays as it
+was: a list more takes 0.5 to 1.5 images.
+
+### Residual tolerances across independent places
+
+When a solve is split along an independent axis, the sum of the squared
+residuals of the committed parts must meet the full relative tolerance.
+For a part committing k of n places, with full right-hand-side norm B
+and local norm b, ask for a relative tolerance of
+`tol * sqrt(k/n) * B / b`. The shares k/n sum to one even when the last
+part is widened backwards to reuse a fixed-size operator. The local
+residual norm bounds the residual of the committed subset.
+
+The native loop (`runtime/parts.h::Cut`) zero-fills the already solved
+prefix of that final tile and only writes back its fresh suffix.
+The Python fallback and recorded-part path (`_items.limit`) instead
+solve the full overlap and overwrite it with the last result; the
+preceding part then commits only its prefix. Both allocate by the
+number of *committed*, not allocated, places. The full local right-hand
+side norm remains the normalization; neither the requested tolerance
+nor the fixed-width kernel is changed. Previously both loops allocated
+a full-width tolerance share even to a partial contribution. In a
+5-place solve at width 4 that allowed a sum of squared shares of 8/5.
 
 ### A stack of images
 
@@ -1217,6 +1267,45 @@ The same on an A40, 256 x 256 (the images themselves are 250 MiB):
 The cost is summed in double precision over parts. Near the solution the single-precision
 sums of the Python loop could refuse good steps.
 
+### A few places at a time
+
+Where the encoding leaves the places along an axis apart (a pattern alike along the
+readout), so does the model, and every place is a fit of its own. `_fits.py` then runs the
+whole loop for a few places after others, on a processor as many as the rule for linear
+solves says (`arrange.h`), on a card as many as `fits` there says, and the images, what the
+encoding makes of them and the derivative are held for those places alone. Each image goes
+through the kernel of one image after the other: none takes a pattern for every image
+beside maps that they share (`cost::series_apart`). The places' linear solves have step
+lengths of their own, so after equally many iterations the misfit is not the same: up to 9 % lower or 5 % higher here. R2*, field and water from 8
+echoes with a pattern each, 8 coils, `irgnm`, 6 steps of 10 cg iterations, four cores:
+
+| | whole volume | a few places at a time |
+|---|---|---|
+| 48 x 96 x 96 | 6.1 s, 289 MiB, misfit 0.334 | 3.9 s, 80 MiB, 0.303 |
+| 96 x 128 x 128 | 38.6 s, 1998 MiB, 0.340 | 15.8 s, 575 MiB, 0.328 |
+| the same, wavelets in the plane, 40 | 197 s, 1858 MiB, 0.102 | 74 s, 623 MiB, 0.107 |
+
+That was with the images of a part in one kernel. One after the other the second took 12.4
+to 13.0 s, where the one kernel took 18.6 to 24.1 s that day.
+
+An A40, other patterns, 192 x 192 x 192, images one after the other. The rule takes 28
+places:
+
+| places at a time | time | peak | misfit |
+|---|---|---|---|
+| all | 13.2 s | 5940 MiB | 0.233 |
+| 48 | 3.32 s | 2447 MiB | 0.238 |
+| 24 | 3.58 s | 1519 MiB | 0.240 |
+| 16 | 3.88 s | 1211 MiB | 0.242 |
+| 8 | 4.99 s | 1080 MiB | 0.244 |
+
+A model says that it works voxel by voxel with `_voxels`: `MultiEcho`, `LookLocker` and the
+sequences do, but not with a smooth map or a transmit field a pulse. `mr.SignalModel` does
+where the function can be read as an equation ([signal equations](signal-equations.md)): what it
+closes over is then known for every voxel. A function that cannot be read keeps the volume whole. A prior of `irgnm` may look within the
+planes: its random shifts are the same for all parts. One that looks along the readout, a
+preconditioner, a callback and images that are held to be real keep the volume whole.
+
 ### What a system couples within a voxel
 
 `mr.Voxelwise` solves the steps with a prior by ADMM, preconditioned by a small matrix per
@@ -1590,6 +1679,12 @@ The same on an A40 (0b1e83ba), ms an iteration and MiB:
 | `torch.optim.LBFGS` | 5.7 | 560 | 24.1 | 1890 | 57.2 | 4480 |
 | `mr.lbfgs`, the loss called back | 5.5 | 480 | 18.3 | 1296 | 39.4 | 3072 |
 | `mr.lbfgs(mr.Misfit(A, y))` | 4.1 | 256 | 13.9 | 540 | 26.6 | 1280 |
+
+Where the encoding leaves the readout apart, `mr.lbfgs(mr.Misfit(A, y))` runs a few places
+after others, each part with a history and a search of its own. That is what holds memory
+here: 128 x 192 x 192, 8 coils, four cores, 359 to 86 MiB at 122 ms an iteration either way.
+`mr.adam` holds five images and gained nothing from it (68 to 80 ms), so it keeps the volume
+whole.
 
 For `mr.Misfit` without `lam` or an energy it ends, whatever the tolerances, once the
 gradient is the rounding of the products (four units in the last place of `A^H y`): see

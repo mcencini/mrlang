@@ -12,13 +12,44 @@ from __future__ import annotations
 
 import dataclasses
 import math
+from collections.abc import Iterable
 
 import torch
 
 from ._pulse import _Play
 
 BINS = 64
-THETA_MAX = 2.0 * math.pi
+#: Up to where a table goes at least, in radians, and the largest flip: pulses that
+#: saturate off resonance have more than a full turn.
+THETA_MAX, FARTHEST = 2.0 * math.pi, 8.0 * math.pi
+
+
+def _piece_stamp(waveform) -> tuple | None:
+    """A waveform whose PyTorch writes can be seen, and not a live graph."""
+    # A tensor subclass may have its own, opaque mutation semantics.
+    if (
+        type(waveform) is not torch.Tensor
+        or waveform.is_inference()
+        or waveform.requires_grad
+    ):
+        return None
+    try:
+        # Forward tangents have their own storage and mutation version. A
+        # live dual must not authorize reuse of split numerical pieces.
+        with torch.inference_mode(False):
+            if torch.autograd.forward_ad.unpack_dual(waveform).tangent is not None:
+                return None
+        return (
+            id(waveform),
+            waveform._version,
+            waveform.data_ptr(),
+            waveform.device,
+            waveform.dtype,
+            tuple(waveform.shape),
+            waveform.stride(),
+        )
+    except RuntimeError:
+        return None  # an opaque tensor: do not keep numerical pieces
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
@@ -28,28 +59,43 @@ class PulseShape:
     Its scale does not matter: a pulse is played at the flip angle the train
     gives it.  The phase of its integral adds to that of the pulse.
     ``bandwidth_hz`` is how far the resonance moves across one slice thickness
-    while it plays; zero selects no slice.  ``offset_hz`` is how far from the
-    spins' resonance it is played: see ``off_resonance``.
+    while it plays; zero selects no slice.  ``bands`` are how far from the
+    spins' resonance it is played, in Hz, and the power there relative to that of
+    the envelope: see ``off_resonance``.
     """
 
     waveform: torch.Tensor
     dwell_s: float
     bandwidth_hz: float = 0.0
-    offset_hz: float = 0.0
+    bands: tuple[tuple[float, float], ...] = ((0.0, 1.0),)
 
-    def off_resonance(self, offset_hz: float) -> PulseShape:
+    def off_resonance(self, offset_hz, powers=1.0) -> PulseShape:
         """The same pulse played ``offset_hz`` above the spins' resonance.
 
         One that selects a slice then selects another, at the position
         ``-offset_hz / bandwidth_hz`` in thicknesses; one that does not barely turns the
         spins once the offset is past its bandwidth, and still saturates a
-        semisolid pool.  Its phase is that at the middle of the pulse."""
-        if offset_hz == self.offset_hz:
+        semisolid pool.  Its phase is that at the middle of the pulse.
+
+        Several offsets play the envelope at all of them at once, each with its
+        share of ``powers``, or all with that one: ``off_resonance((-7e3, 7e3),
+        0.5)`` has as much power as one at 7 kHz, and leaves no dipolar order
+        behind, which is what inhomogeneous magnetization transfer compares.
+        ``off_resonance((0, -8e3, 8e3), (1, 2, 2))`` excites with the flip angle
+        and saturates with four times its power beside."""
+        several = isinstance(offset_hz, Iterable)
+        offsets = [float(f) for f in (offset_hz if several else (offset_hz,))]
+        if not isinstance(powers, Iterable):
+            powers = [powers] * len(offsets)
+        bands = tuple(zip(offsets, map(float, powers), strict=True))
+        if not bands or min(p for _, p in bands) < 0:
+            raise ValueError("a pulse needs an offset, and no power below zero")
+        if bands == self.bands:
             return self
         cache = self.__dict__.setdefault("_played_at", {})
-        if offset_hz not in cache:
-            cache[offset_hz] = dataclasses.replace(self, offset_hz=float(offset_hz))
-        return cache[offset_hz]
+        if bands not in cache:
+            cache[bands] = dataclasses.replace(self, bands=bands)
+        return cache[bands]
 
     @property
     def phase(self) -> float:
@@ -62,7 +108,8 @@ class PulseShape:
     def deposit(self) -> float:
         """What it deposits in a semisolid pool, per squared radian of flip
         and unit of its lineshape: ``pi int |w|^2 dt / |int w dt|^2`` in 1/s
-        (BlochSim's ``RfDefinition.saturation``)."""
+        (BlochSim's ``RfDefinition.saturation``).  Of the envelope: a band has
+        its power times as much."""
         w = torch.as_tensor(self.waveform).detach().cpu().to(torch.complex128)
         if w.numel() < 2:  # BlochSim's instantaneous pulse
             return 2 * math.pi**2
@@ -76,11 +123,35 @@ class PulseShape:
         A piece is as long as the whole pulse, and zero but for its own
         samples.  Every shape turns spins off resonance about the middle of its
         pulse, so pieces that share the middle multiply to the whole pulse.
-        One whose samples cancel has no flip angle and joins the next."""
-        cache = self.__dict__.setdefault("_pieces", {})  # one table a piece
-        if count not in cache:
-            cache[count] = self._cut(count)
-        return cache[count]
+        One whose samples cancel has no flip angle and joins the next.
+
+        Reuse pieces only while the waveform and its cached parts have not
+        changed. Make a fresh shape after a write PyTorch cannot see (such
+        as through NumPy). Pieces already put in a train are not updated.
+        """
+        stamp = _piece_stamp(self.waveform)
+        if stamp is None:
+            self.__dict__.pop("_pieces", None)
+            self.__dict__.pop("_pieces_stamp", None)
+            return self._cut(count)
+        if self.__dict__.get("_pieces_stamp") != stamp:
+            # Superseded pieces are held only by the trains that use them.
+            self.__dict__["_pieces"] = {}
+            self.__dict__["_pieces_stamp"] = stamp
+        cache = self.__dict__["_pieces"]  # one table a piece
+        if count in cache:
+            pieces, stamps = cache[count]
+            if stamps == tuple(_piece_stamp(p.waveform) for _, _, p in pieces):
+                return list(pieces)
+        pieces = self._cut(count)
+        stamps = tuple(_piece_stamp(p.waveform) for _, _, p in pieces)
+        if None not in stamps:
+            # Keep the piece identities (the train can share their tables),
+            # but not a list that a caller can rearrange or empty.
+            cache[count] = tuple(pieces), stamps
+        else:
+            cache.pop(count, None)
+        return pieces
 
     def _cut(self, count: int) -> list[tuple[float, float, PulseShape]]:
         w = torch.as_tensor(self.waveform)
@@ -169,9 +240,17 @@ def _composed(weight, theta, turn_z):
     return [torch.complex(*shaped[i : i + 2]) for i in range(0, 8, 2)]
 
 
-def transition_table(shape: PulseShape, positions: torch.Tensor) -> torch.Tensor:
+def reach_of(flips) -> float:
+    """How far in flip angles the table of a pulse goes that is played with these,
+    with room for a B1 of 1.5."""
+    return max(THETA_MAX, 1.5 * max(map(abs, flips), default=0.0))
+
+
+def transition_table(
+    shape: PulseShape, positions: torch.Tensor, reach: float = THETA_MAX
+) -> torch.Tensor:
     """``(positions, BINS, 8)``: the pair (a, b) at every knot and its
-    derivative by the flip angle, real before imaginary."""
+    derivative by the flip angle, real before imaginary; the last is at ``reach``."""
     envelope = torch.as_tensor(shape.waveform).detach().cpu().to(torch.complex128)
     envelope = envelope.reshape(-1)
     area = envelope.sum()
@@ -179,14 +258,17 @@ def transition_table(shape: PulseShape, positions: torch.Tensor) -> torch.Tensor
         raise ValueError("a pulse that integrates to nothing has no flip angle")
     # Divided by its own integral: a spin on resonance turns through the flip
     # angle, about the axis at zero; the phase of the integral is the event's.
-    theta = torch.linspace(0.0, THETA_MAX, BINS, dtype=torch.float64)
+    theta = torch.linspace(0.0, reach, BINS, dtype=torch.float64)
     rate = 2 * math.pi * shape.bandwidth_hz * positions[:, None]
     # Off resonance the phase falls through the pulse, whose middle is where
     # the event sits (BlochSim's ``carrier_ramp``).
     samples = torch.arange(envelope.numel(), dtype=torch.float64)
     middle = (samples - 0.5 * (envelope.numel() - 1)) * shape.dwell_s
-    turned = -2 * math.pi * shape.offset_hz * middle
-    weight = envelope / area * torch.polar(torch.ones_like(turned), turned)
+    weight = torch.zeros_like(envelope)
+    for offset, power in shape.bands:
+        turned = -2 * math.pi * offset * middle
+        weight += torch.polar(torch.full_like(turned, math.sqrt(power)), turned)
+    weight = envelope / area * weight
     a, b, da, db = _composed(weight, theta, rate[:, 0] * shape.dwell_s)
     # Referenced to the middle of the pulse, where the instantaneous event it
     # stands for sits; what a spin turns under the slice gradient either side

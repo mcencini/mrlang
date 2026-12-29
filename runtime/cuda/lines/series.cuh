@@ -279,28 +279,80 @@ MRLANG_DEVICE void series_block(const Series& f, const Map& map, L l, const cplx
 
 	double total = 0.;
 
-	each([&](unsigned i, unsigned c, unsigned j) {
+	/* A thread's entries: `g` of the images, `to` of the answers.  It reads for all of them
+	 * before it writes one: a compiler keeps the order of a write and a read through another
+	 * pointer, so one entry after another would wait for the memory once for each. */
+	const auto entries = [&](const auto& run) {
 
-		if (x0 + c >= nx)
-			return;
+		each([&](unsigned i, unsigned c, unsigned j) {
 
-		MRLANG_UNROLL
-		for (unsigned r = 0; r < R; r++) {
+			if (x0 + c >= nx)
+				return;
 
-			if (Ends && (nullptr != f.down.b)) {
+			MRLANG_UNROLL
+			for (unsigned r = 0; r < R; r++)
+				run(i, r, r * f.between_ranks[0] + at + j * nx + c, r * f.between_ranks[1] + at + j * nx + c);
+		});
+	};
 
-				f.down(r * f.between_ranks[0] + at + j * nx + c, in[i][r], sum[i][r]);
-				continue;
-			}
+	if (Ends && (nullptr != f.down.b)) {
 
-			if (Ends && (nullptr != f.last.p))
-				total += f.last(r * f.between_ranks[0] + at + j * nx + c, sum[i][r]);
+		const Descent& down = f.down;
 
-			cplx* const to = f.dst + r * f.between_ranks[1] + at + j * nx + c;
+		entries([&](unsigned i, unsigned r, size_t g, size_t) {
 
-			*to = f.adds ? cadd(*to, sum[i][r]) : sum[i][r];
-		}
-	});
+			sum[i][r] = cadd(cscale(in[i][r], down.of_z), cadd(cscale(sum[i][r], down.of_answer), cscale(down.b[g], down.of_b)));
+		});
+		entries([&](unsigned i, unsigned r, size_t g, size_t) { down.z[g] = sum[i][r]; });
+		return;
+	}
+
+	if (Ends && (nullptr != f.last.p)) {
+
+		/* All of a thread's places at once.  A load beside the sum in double precision made it
+		 * wait for the memory once a place: 32 frames of 256^2, A40, 0.77 ms in conjugate
+		 * gradients and 0.45 with a gradient step, which reads as much.  p is the image, but
+		 * places kept over the transforms would cost every other step their registers. */
+		entries([&](unsigned i, unsigned r, size_t g, size_t) { in[i][r] = f.last.p[g]; });
+
+		entries([&](unsigned i, unsigned r, size_t, size_t) { sum[i][r] = cadd(sum[i][r], cscale(in[i][r], f.last.lam)); });
+
+		/* The places along the readout and along a line are known: no divisions for them. */
+		const unsigned plane = (unsigned)nx * P, begin = (unsigned)(f.last.p - f.last.whole + image * f.next);
+		const bool planes = (0 == begin % plane) && (0 == (unsigned)f.between_ranks[0] % plane);
+
+		f.last.each_axis([&](auto axis) {
+
+			constexpr unsigned K = decltype(axis)::value;
+			cplx ahead[N][R], behind[N][R];
+			const unsigned k = K;
+			const bool along = planes && (1 == f.last.stride[k]) && (nx == f.last.size[k]);
+			const bool across = planes && (nx == f.last.stride[k]) && (P == f.last.size[k]);
+
+			entries([&](unsigned i, unsigned r, size_t g, size_t) {
+
+				unsigned c, j;
+				split(tid + i * nthreads, T, &c, &j);
+
+				const unsigned place = along ? (unsigned)x0 + c : across ? j : f.last.template place<K>(g);
+
+				f.last.template beside<K>(g, place, &ahead[i][r], &behind[i][r]);
+			});
+			entries([&](unsigned i, unsigned r, size_t, size_t) {
+
+				sum[i][r] = f.last.template bent<K>(in[i][r], ahead[i][r], behind[i][r], sum[i][r]);
+			});
+		});
+		entries([&](unsigned i, unsigned r, size_t, size_t) {
+
+			total += (double)(in[i][r].x * sum[i][r].x + in[i][r].y * sum[i][r].y);
+		});
+	}
+
+	if (f.adds)
+		entries([&](unsigned i, unsigned r, size_t, size_t to) { sum[i][r] = cadd(f.dst[to], sum[i][r]); });
+
+	entries([&](unsigned i, unsigned r, size_t, size_t to) { f.dst[to] = sum[i][r]; });
 
 	if (Ends)
 		f.last.total(total, reinterpret_cast<double*>(smem), image * ((nx + T - 1) / T) + bx, tid, nthreads);

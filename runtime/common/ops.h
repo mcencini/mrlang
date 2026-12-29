@@ -6,6 +6,9 @@
 #define MRLANG_COMMON_OPS_H
 
 #include <cstdint>
+#include <cstring>
+
+#include "complex.h"
 
 namespace mrlang_solvers {
 
@@ -37,6 +40,24 @@ struct Grid {
 struct Layout {
   int64_t kept[2], kept_stride[2], joint[2], joint_stride[2];
   int64_t pairs; // whether an entry is two real numbers, each shrunk with its own magnitude
+  // The threshold may differ from place to place: it is `where` times as large, factors from
+  // 0 to 1 for the last axes of the array, `wheres` entries, and the same for those before.
+  const void *where; // or null
+  int64_t wheres;
+  int64_t narrow; // whether they are bfloat16
+
+  /// The factor for entry `at`; with pairs the one of its number `part`.
+  MRLANG_HD float factor(int64_t at, int part = 0) const {
+    if (!where)
+      return 1;
+    const int64_t own = at < wheres ? at : at % wheres, i = pairs ? 2 * own + part : own;
+    if (!narrow)
+      return static_cast<const float *>(where)[i];
+    const uint32_t bits = uint32_t(static_cast<const uint16_t *>(where)[i]) << 16;
+    float wide;
+    memcpy(&wide, &bits, 4);
+    return wide;
+  }
 };
 
 constexpr int TERMS = 4;
@@ -46,10 +67,11 @@ constexpr int64_t REFRESH = 10;
 
 enum OpKind : int32_t {
   RUN = 0,     // out = A in
-  SUM = 1,     // out = sum_i c_i in_i
+  SUM = 1,     // out = sum_i c_i in_i, and with `dual` that = sum_i d_i in_i
   SHRINK = 2,  // w = sum_i c_i in_i;  out = w shrunk by t;  dual = w - out
   CLAMP = 3,   // out = the parts of in that are above zero
-  TANGENT = 4, // out = the derivative of a shrinkage by t applied to out
+  TANGENT = 4, // out = the derivative of a shrinkage by t applied to out, or with `part`
+               // out less that
   MASK = 5,    // out = out where a clamped array is above zero
   DOT = 6,     // Re <in_0, in_1>
   SOLVE = 7,   // (N + rho K + lam) x = r, in the buffers of `cg`
@@ -89,7 +111,7 @@ struct Op {
   // right-hand side is the residual less in[0] plus in[1], or NORM has seen it: -1.
   int32_t in[TERMS];
   int32_t out, dual; // dual: or -1
-  double c[TERMS];
+  double c[TERMS], d[TERMS]; // d: of a SUM with two results
   double t;
   double lift;            // TANGENT: see `tangent`
   int64_t size;           // complex entries
@@ -112,7 +134,10 @@ struct Op {
   // LIFT, SETTLE, DIVERGE: the array of FACTORS, and those of the directions are
   // `split` numbers apart.  LIFT then has z and w for its other terms.
   int32_t factors;
-  int32_t half;         // with FACTORS: w, and what LIFT makes of it, are in halves
+  int32_t half;         // w, and what LIFT makes of it, are in halves
+  int64_t stored;       // TANGENT: in[0] is `Stored`, of so many entries, or 0
+  // `point` is `Halved`, of this unit, and what the shrinkage returned; or 0.  `beyond`.
+  double unit, further;
   int32_t rank;         // SHRINK: of the array, or 0 where it is not known, and
   const int64_t *shape; // its axes, by which a backend may cut it
   Prox *prox;           // STEP and BACK, which have the array `dual` to work in, or -1

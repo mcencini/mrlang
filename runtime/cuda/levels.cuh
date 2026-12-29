@@ -34,6 +34,7 @@ struct Level {
 template <int TAPS> struct Tile {
   static constexpr int Y = TAPS <= 4 ? 8 : 4, X = 16; // pairs of entries
   static constexpr int H = 2 * Y + TAPS - 2, W = 2 * X + TAPS - 2;
+  static constexpr int THREADS[2] = {128, 256}; // along two axes, along three
   /// `in`: even entries of a row, then odd ones (or low, then high).  A filter
   /// takes every other entry, and the threads of a warp that ask for places two
   /// numbers apart wait for each other at half of the banks.
@@ -111,6 +112,14 @@ struct Plain {
   __device__ __forceinline__ cx load(int64_t at) const { return data[at]; }
   __device__ __forceinline__ void store(int64_t at, cx v) const { data[at] = v; }
 };
+/// An array of zeros, to whose ends what mirrored edges had read is added: there
+/// several blocks may write the same entry.
+struct Folded : Plain {
+  __device__ __forceinline__ void add(int64_t at, cx v) const {
+    atomicAdd(&data[at].x, v.x);
+    atomicAdd(&data[at].y, v.y);
+  }
+};
 struct Shrunk {
   cx *data;
   float t;
@@ -118,6 +127,24 @@ struct Shrunk {
     data[at] = t > 0 ? shrunk(v, t) : v;
   }
 };
+
+/// put(i, load(i)) for i below N on a block of T threads.  A thread asks for all of its
+/// numbers and then waits, once: one at a time it waited for each, some five a plane.
+/// `load` is without branches where it can be, for it is called for the last i again.
+template <int T, int N, class Load, class Put>
+__device__ __forceinline__ void loaded(const Load &load, const Put &put) {
+  constexpr int EACH = (N + T - 1) / T;
+  cx got[EACH];
+  const int first = int(threadIdx.x);
+  MRLANG_EACH
+  for (int r = 0; r < EACH; ++r)
+    got[r] = load(first + r * T < N ? first + r * T : N - 1);
+  MRLANG_EACH
+  for (int r = 0; r < EACH; ++r)
+    if (first + r * T < N)
+      put(first + r * T, got[r]);
+}
+MRLANG_HD int within(int i) { return i < 0 ? 0 : i; }
 
 /// Image to bands.
 template <int TAPS, bool DEEP, class Filters, class From, class Into>
@@ -140,14 +167,19 @@ __global__ void k_split(From image, Into bands, cx *low_band, Level l, Filters f
       const int z = z0 + s, slot = 2 * (s + AHEAD) % TAPS; // of plane 2 z
       const int plane[2] = {DEEP ? source(l, 0, 2 * z, mode) : 0,
                             DEEP ? source(l, 0, 2 * z + 1, mode) : 0};
-      team.each(P * H, W, [&](int e, int x) {
-        const int p = e / H, y = e % H, i = p ? plane[1] : plane[0], j = room.row[y],
-                  k = room.column[x];
-        room.in[p][y][x % 2][x / 2] =
-            (i | j | k) >= 0
-                ? image.load(at.image + i * l.from[0] + j * l.from[1] + k * l.from[2])
-                : cx{};
-      });
+      loaded<Tiles::THREADS[DEEP], P * H * W>(
+          [&](int o) {
+            const int e = o / W, i = e / H ? plane[1] : plane[0], j = room.row[e % H],
+                      k = room.column[o % W];
+            const cx v = image.load(at.image + within(i) * l.from[0] + within(j) * l.from[1] +
+                                    within(k) * l.from[2]);
+            const bool there = (i | j | k) >= 0;
+            return cx{there ? v.x : 0.f, there ? v.y : 0.f};
+          },
+          [&](int o, cx v) {
+            const int e = o / W, x = o % W;
+            room.in[e / H][e % H][x % 2][x / 2] = v;
+          });
       team.sync();
       team.each(P * H, X, [&](int e, int x) {
         const cx *even = room.in[e / H][e % H][0] + x + Q - 1, *odd = even + W / 2;
@@ -206,26 +238,36 @@ __global__ void k_split(From image, Into bands, cx *low_band, Level l, Filters f
   }
 }
 
+/// How many pairs of places a line of bands covers, `ahead` of them before its first:
+/// with `folds` those that a mirrored edge had read too.
+MRLANG_HD int covered(const Level &l, int axis, int ahead, bool folds) {
+  return folds ? l.bands[axis] + ahead : (l.n[axis] + 1) / 2;
+}
+
 /// Bands to image: the transpose of k_split without its edges, which gives the
-/// image back.
+/// image back; into `Folded` with them, the transpose for MIRROR.
 template <int TAPS, bool DEEP, class Filters, class From, class Into>
 __global__ void k_join(From bands, const cx *low_band, Into image, Level l, Filters filters, int mode,
                        int64_t count) {
   using Tiles = Tile<TAPS>;
   constexpr int X = Tiles::X, Y = Tiles::Y, H = Tiles::H, W = Tiles::W, P = DEEP ? 2 : 1;
   constexpr int Q = TAPS / 2, AHEAD = DEEP ? Q - 1 : 0;
+  constexpr bool FOLDS = std::is_same_v<Into, Folded>;
+  constexpr int BEFORE = FOLDS ? Q - 1 : 0; // pairs of places in front of a line
   auto &room = *reinterpret_cast<typename Tiles::template Room<DEEP> *>(scratch);
   const Threads team;
   const Bank &bank = filters.template here<TAPS>();
   // The place of entry j in a band; negative: past its end.
   const auto entry = [&](int axis, int j) {
     const int m = l.bands[axis];
+    if (FOLDS)
+      return j >= BEFORE && j < m + BEFORE ? j - BEFORE : -1;
     return j < m ? j : mode & PERIODIC && j < 2 * m ? j - m : -1;
   };
   for (int64_t b = blockIdx.x; b < count; b += gridDim.x) {
     const Place at(l, b);
     const int x0 = at.x * X, y0 = at.y * Y, z0 = at.z * l.walk;
-    const int pairs = (l.n[0] + 1) / 2;
+    const int pairs = DEEP ? covered(l, 0, BEFORE, FOLDS) : 1;
     const int steps = pairs - z0 < l.walk ? pairs - z0 : l.walk;
     team.each(H / 2, [&](int e) { room.row[e] = entry(1, y0 + e); });
     team.each(W / 2, [&](int x) { room.column[x] = entry(2, x0 + x); });
@@ -233,7 +275,8 @@ __global__ void k_join(From bands, const cx *low_band, Into image, Level l, Filt
     for (int s = -AHEAD; s < steps; ++s) {
       const int z = z0 + s, slot = (s + AHEAD + AHEAD) % Q; // of the bands' plane z + AHEAD
       const int i = DEEP ? entry(0, z + AHEAD) : 0;
-      team.each(P * H, W, [&](int e, int x) {
+      const auto read = [&](int o) {
+        const int e = o / W, x = o % W;
         const int p = e / H, y = e % H, u = y / (H / 2), w = x / (W / 2);
         const int j = room.row[y % (H / 2)], k = room.column[x % (W / 2)];
         cx v{};
@@ -245,7 +288,11 @@ __global__ void k_join(From bands, const cx *low_band, Into image, Level l, Filt
                            (u ? l.high[1] + j : j) * l.into[1] +
                            (w ? l.high[2] + k : k) * l.into[2]);
         }
-        room.in[p][y][w][x % (W / 2)] = v;
+        return v;
+      };
+      loaded<Tiles::THREADS[DEEP], P * H * W>(read, [&](int o, cx v) {
+        const int e = o / W, x = o % W;
+        room.in[e / H][e % H][x / (W / 2)][x % (W / 2)] = v;
       });
       team.sync();
       team.each(P * H, 2 * X, [&](int e, int x) {
@@ -271,8 +318,20 @@ __global__ void k_join(From bands, const cx *low_band, Into image, Level l, Filt
       team.each(P * 2 * Y, 2 * X, [&](int e, int x) {
         const int o = e / (2 * Y), y = e % (2 * Y);
         int i[3] = {DEEP ? 2 * z + o : 0, 2 * y0 + y, 2 * x0 + x};
-        if (i[0] >= l.n[0] || i[1] >= l.n[1] || i[2] >= l.n[2])
+        bool alone = true; // the only place that goes to this entry
+        if constexpr (FOLDS) {
+          for (int d = DEEP ? 0 : 1; d < 3; ++d) {
+            if (i[d] >= 2 * covered(l, d, BEFORE, true))
+              return; // no band reaches there, and the entry it mirrors is not at an end
+            const int at = i[d] - 2 * BEFORE;
+            alone = alone && at >= TAPS && at < l.n[d] - TAPS;
+            i[d] = source(l, d, at, MIRROR);
+          }
+          if ((i[0] | i[1] | i[2]) < 0)
+            return;
+        } else if (i[0] >= l.n[0] || i[1] >= l.n[1] || i[2] >= l.n[2]) {
           return;
+        }
         cx sum{};
         if constexpr (DEEP) {
           for (int q = 0; q < Q; ++q) { // the bands' plane z + q
@@ -285,8 +344,12 @@ __global__ void k_join(From bands, const cx *low_band, Into image, Level l, Filt
         }
         int64_t to = at.image;
         for (int d = 0; d < 3; ++d) {
-          i[d] -= l.shift[d];
+          i[d] -= FOLDS ? 0 : l.shift[d]; // done by source()
           to += (i[d] < 0 ? i[d] + l.n[d] : i[d]) * l.from[d];
+        }
+        if constexpr (FOLDS) {
+          if (!alone)
+            return image.add(to, sum);
         }
         image.store(to, sum);
       });
@@ -452,8 +515,8 @@ struct Levels {
     return true;
   }
 
-  /// Level k as its kernel takes it; returns the number of blocks.
-  int64_t level(Level &l, int k, bool back) const {
+  /// Level k as its kernel takes it, `folds` with `Folded`; returns the number of blocks.
+  int64_t level(Level &l, int k, bool back, bool folds = false) const {
     l = {};
     unsigned done = 0;
     int64_t extents[MAX_RANK], low[MAX_RANK], from[MAX_RANK], into[MAX_RANK], under[MAX_RANK];
@@ -498,7 +561,9 @@ struct Levels {
         l.band[l.others++] = into[d];
         others *= extents[d];
       }
-    const auto pairs = [&](int d) { return int64_t(back ? (l.n[d] + 1) / 2 : l.bands[d]); };
+    const auto pairs = [&](int d) {
+      return int64_t(back ? covered(l, d, taps / 2 - 1, folds) : l.bands[d]);
+    };
     const auto split = [](int64_t n, int64_t by) { return (n + by - 1) / by; };
     l.tiles[2] = split(pairs(2), 16);
     l.tiles[1] = split(pairs(1), taps <= 4 ? 8 : 4);
@@ -544,11 +609,11 @@ struct Levels {
         using F = decltype(from);
         if (first[k + 1] - first[k] == 3)
           k_split<TAPS, true, Filters, F, Into>
-              <<<blocks(n), 256, sizeof(typename Tile<TAPS>::template Room<true>), stream>>>(
+              <<<blocks(n), Tile<TAPS>::THREADS[1], sizeof(typename Tile<TAPS>::template Room<true>), stream>>>(
                   from, at_home(into, k), low(k), l, filters, mode, n);
         else
           k_split<TAPS, false, Filters, F, Into>
-              <<<blocks(n), 128, sizeof(typename Tile<TAPS>::template Room<false>), stream>>>(
+              <<<blocks(n), Tile<TAPS>::THREADS[0], sizeof(typename Tile<TAPS>::template Room<false>), stream>>>(
                   from, at_home(into, k), low(k), l, filters, mode, n);
       };
       if (k)
@@ -565,24 +630,32 @@ struct Levels {
   void back(From from, Into image, Filters filters, int how, cudaStream_t stream) const {
     for (int k = levels - 1; k >= 0; --k) {
       Level l;
-      const int64_t n = level(l, k, true);
+      const bool folds = how & MIRROR;
+      const int64_t n = level(l, k, true, folds);
       if (k < levels - 1 && !apart[k])
         carry(k, true, stream);
       const auto run = [&](auto into) {
         using I = decltype(into);
         if (first[k + 1] - first[k] == 3)
           k_join<TAPS, true, Filters, From, I>
-              <<<blocks(n), 256, sizeof(typename Tile<TAPS>::template Room<true>), stream>>>(
+              <<<blocks(n), Tile<TAPS>::THREADS[1], sizeof(typename Tile<TAPS>::template Room<true>), stream>>>(
                   at_home(from, k), low(k), into, l, filters, how, n);
         else
           k_join<TAPS, false, Filters, From, I>
-              <<<blocks(n), 128, sizeof(typename Tile<TAPS>::template Room<false>), stream>>>(
+              <<<blocks(n), Tile<TAPS>::THREADS[0], sizeof(typename Tile<TAPS>::template Room<false>), stream>>>(
                   at_home(from, k), low(k), into, l, filters, how, n);
       };
-      if (k)
+      if (folds) {
+        int64_t extents[MAX_RANK], own[MAX_RANK];
+        extent(k, extents);
+        cx *const to = k ? held[k - 1] : image.data;
+        cudaMemsetAsync(to, 0, dense(rank, extents, own) * sizeof(cx), stream);
+        run(Folded{{to}});
+      } else if (k) {
         run(Plain{held[k - 1]});
-      else
+      } else {
         run(image);
+      }
     }
   }
 };

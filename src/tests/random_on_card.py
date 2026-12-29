@@ -21,11 +21,11 @@ The exit code is 1 if anything failed.  ``--device cpu`` tries the cases on smal
 import argparse
 import collections
 import ctypes
-import fcntl
 import os
 import pathlib
 import random
 import re
+import subprocess
 import sys
 import tempfile
 import time
@@ -47,9 +47,12 @@ import test_random_encodings as encodings  # noqa: E402
 import test_random_solves as solves  # noqa: E402
 
 DEVICE = "cuda"
-#: The last three: thin volumes for which no kernel ran, and coils as kernels with a
-#: length, or so many coefficients, that the kernel which makes its maps does not take.
-FIXED = [*range(72), 615166, 615164, 700043]
+#: Also test thin volumes, coils as kernels with unsupported lengths or ranks,
+#: and packed readout weights when plane callbacks are disabled (700652).
+FIXED = [*range(72), 615166, 615164, 700043, 700652]
+#: Cases that were wrong with a switch only, right without it.  A library reads its
+#: switches once, so each runs in a process of its own.
+SWITCHED = {700652: {"MRLANG_PLANES": "0"}}
 KINDS = ["slices", "cine", "volume", "stack", "lines", "basis", "cine", "radial"]
 KINDS += ["slices", "wave", "lines", "coefficients", "shots", "stack", "volume", "flat"]
 
@@ -60,8 +63,9 @@ TAKEN += [250, 336, 384, 320, 210, 270]
 #: Odd ones, and those with a prime that is too long: other kernels, or cuFFT.
 OTHERS = [33, 45, 65, 74, 82, 129, 135, 172, 231, 255, 257, 262]
 #: Entries of all coils and frames together, in double precision, and the exponentials
-#: of samples off the grid.
-MOST, EXPONENTIALS = 1 << 23, 1 << 25
+#: of samples off the grid: how many are aimed at, and the most where one spoke is more
+#: than that (4 GiB, and three times as much while they are made).
+MOST, EXPONENTIALS, LARGEST = 1 << 23, 1 << 25, 1 << 28
 
 
 def draw(seed):
@@ -120,6 +124,15 @@ def draw(seed):
         long = n.index(max(n))
         n = (*n[:long], n[long] // 2, *n[long + 1 :])
         points = max(frames, 1) * int(torch.tensor(n).prod())
+    if what in ("stack", "radial"):  # one spoke of 32 samples, in every slice
+
+        def least():
+            return points * 32 * (n[0] if what == "stack" else 1)
+
+        while least() > LARGEST // small and max(n) > 16:
+            long = n.index(max(n))
+            n = (*n[:long], n[long] // 2, *n[long + 1 :])
+            points = max(frames, 1) * int(torch.tensor(n).prod())
     at["spatial"] = n
     lead = [len(B) if B is not None else frames for B in basis]
     at["image"], at["single"] = (*lead, *n), basis != [] and basis != [None]
@@ -282,6 +295,8 @@ class Turn:
 
     def take(self):
         if self.lock and self.file is None:
+            import fcntl  # not on Windows
+
             self.file = open(os.path.expanduser(self.lock), "a")
             fcntl.flock(self.file, fcntl.LOCK_EX)
             self.since = time.time()
@@ -291,6 +306,34 @@ class Turn:
             torch.cuda.empty_cache()
             self.file.close()
             self.file = None
+
+
+def lacking(seed):
+    """The switches of a case that this process was not started with."""
+    asked = SWITCHED.get(seed, {})
+    return {k: v for k, v in asked.items() if os.environ.get(k) != v}
+
+
+def switched(seed):
+    """A case in a process that has its switches: whether it passed."""
+    here = [sys.executable, os.path.abspath(__file__)]
+    env = {**os.environ, **lacking(seed)}
+    print(f"{seed} with {lacking(seed)}:", flush=True)
+    run = [*here, str(seed), "--device", DEVICE]
+    return subprocess.run(run, env=env).returncode == 0
+
+
+def told(seed):
+    """What a case that failed is.  This makes its reference again, for which the card
+    may have no memory: that may be why it failed, and must not end the run."""
+    try:
+        return solves.told(seed, draw)
+    except Exception as e:  # noqa: BLE001
+        why = f"{type(e).__name__}: {str(e)[:200]}"
+    try:
+        return f"{encodings.said(seed, draw)} (its solve cannot be told, {why})"
+    except Exception:  # noqa: BLE001
+        return f"case {seed} cannot be told, {why}"
 
 
 def off_by(seed):
@@ -345,6 +388,11 @@ def main():
         if args.minutes and time.time() - began > 60 * args.minutes:
             break
         turn.take()
+        if lacking(seed):
+            done += 1
+            if not switched(seed):
+                failed[seed] = "in a process of its own, above"
+            continue
         fused, plain = handed_over()
         t, says, seconds = time.perf_counter(), [], {}
         try:
@@ -371,7 +419,7 @@ def main():
         print(f"{seed} {what} {took:.1f} s {seconds} {fused} by line kernels", *says)
         if wrong:
             failed[seed] = wrong
-            print("  FAILED", wrong, "\n  ", solves.told(seed, draw))
+            print("  FAILED", wrong, "\n  ", told(seed))
         sys.stdout.flush()
     turn.give()
     never = [k for k in dict.fromkeys(KINDS) if card and done >= 72 and not kernels[k]]

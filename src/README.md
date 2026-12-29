@@ -38,12 +38,31 @@ takes one that acts on the image; `mr.admm` takes one or several of any kind.
 | `TotalVariation(axes, weight, ...)` | L1 of the gradient magnitude |
 | `LocallyLowRank(axes, weight, ...)` | singular values of image blocks, weight scaled by block size as in BART; shifted, overlapping, or with a window as in riesling |
 | `LocallySparse(axes, weight, joint_axes, ...)` | cosine transform of image blocks, coefficients shrunk together along coils or echoes: CLEAR's second penalty |
+| `SimilarPatches(axes, weight, joint_axes, ...)` | singular values of groups of similar patches, over the patches and over the contrasts or shots: PROST and HD-PROST (docs/design/similar-patches.md) |
 | `Average(prior, prior, ...)` | several priors as one, for solvers that take one: the mean of their proximal steps, as in CLEAR; close to their sum, which `mr.admm` takes as a list |
 | `NonNegative()` | real and imaginary parts at least zero |
+| `InDictionary(dictionary, axis)` | every voxel an atom of a dictionary times a number, as in CoverBLIP; not convex |
 | `ImplicitPrior(denoiser, sigma)` | a denoiser as the proximal step |
+
+`L1` and `TotalVariation` take `where=`, factors of the weight from 0 to 1 for each
+voxel, so that known edges stay: `mr.tools.smooth_where(anatomy, axes)` finds
+them. `mr.tools.reweighted(solve, A, y)` runs any solve again with less weight
+for samples that did not fit, or for whole shots.
 
 Anything with `prox(v, step)` and `transform(shape)` is a prior, and `fista`
 still takes a plain function `prox(v, step)`.
+
+## Real images
+
+`mr.RealImage(phase, shape)` in front of an encoding makes its unknown a real image, `phase`
+None for one that is real as it stands. Where the encoding is made of filters in k-space and
+real weights, `cg` and `admm` then keep half of each spectrum and no complex image:
+
+    F = mr.FFT(shape, (0, 1, 2))
+    A = mr.Diagonal(mask) @ F.H @ mr.Diagonal(dipole) @ F @ mr.RealImage(None, shape)
+    chi = mr.admm(A.N, A.H(field), mr.priors.TotalVariation((0, 1, 2), 1e-3))
+
+([docs/design/real-filters.md](../docs/design/real-filters.md)).
 
 ## Kernels
 
@@ -62,8 +81,10 @@ and contains no compiler.
   and CUDA.
 
 Run the tests with `PYTHONPATH=src python -m pytest src/tests`.
-The `_kernels` libraries in the repository are for Linux x86-64 (glibc 2.17+);
-wheels for other platforms are described in `docs/design/packaging.md`.
+The repository holds no compiled library. In a checkout,
+`python tools/fetch_libraries.py` puts those of main's newest build for Linux
+x86-64 into `mrlang/_kernels` (it needs `gh`), and the scripts `tools/build_*.py`
+build what you change. Wheels: `docs/design/packaging.md`.
 
 ## Non-uniform FFT
 
@@ -131,6 +152,43 @@ unrolled networks (`mr.Unrolled`), or run to their fixed point (`mr.FixedPoint`,
 equilibrium). A solver of one's own is a `mr.ProximalBlock`. See `docs/design/solvers.md`; the
 differences from BART are listed in `docs/design/memory-and-streams.md`.
 
+For fixed complex64 CPU acquisition data, pass the samples directly to
+[least squares](../docs/design/least-squares.md). For example,
+
+```python
+fit = mr.least_squares(A, y, method="auto", damp=0.1, allow_normal=True)
+if not fit.converged:
+    raise RuntimeError(f"normal residual {fit.normal_residual:g}")
+x = fit.x
+```
+
+The penalty coefficient is `damp**2`. Auto chooses between LSQR and LSMR.
+With positive damping, `allow_normal=True` also admits direct reductions
+and CG for fixed problems without implicit differentiation. Inspect
+`fit.method` and `fit.reason` or pin a method by name.
+
+For repeated acquisitions with fixed A, time complete CPU solves once
+with `plan = mr.tune_least_squares(A, y, damp=0.1, allow_normal=True)`.
+Add `check="auto"` to time alternative residual check intervals too.
+Inspect `plan.check` for the interval pinned alongside the method.
+The call `plan.solve(next_y)` reuses the selected method and checks
+convergence. Inspect `plan.trials` and `plan.tuning_ns` to decide whether
+the upfront measurements pay off for your workload.
+
+For gradients of a finite iterate, use
+`mr.cg_steps(A.N, b, iters=3, lam=lam, x0=start)`. This records exactly
+three steps, including the dependence on `start`. An optional
+`precond=mr.Diagonal(scale)` with positive real `scale` applies a learned
+inverse approximation to each residual. Its gradients follow the finite
+iteration too. This interface accepts complex64 CPU images and requires a Hermitian positive definite
+shifted system. Each batch entry has its own recurrence. Recording uses
+memory proportional to the step count by default. For reverse-mode
+gradients, set `checkpoint_every=4` to save the recurrence state every
+four steps and rerun each segment during backward. Keep the operator
+deterministic and unchanged until then. A zero residual before the last
+requested step causes an error. For derivatives of a converged solution
+use `mr.cg`, whose gradient ignores the starting guess.
+
 ```python
 x = mr.fista(A.N, b, W, tol=1e-3, continuation=0.1)      # stops early; a falling weight
 x = mr.admm(A.N, b, [TV, W], reltol=1e-2, abstol=1e-4,   # stops on its residuals
@@ -184,6 +242,22 @@ are given. `mr.SignalModel(model)` does the same for a voxelwise model with
 the channels last, given as a PyTorch function or an external BlochSim
 `ModelOperator`.
 
+A PyTorch function that is a formula of a voxel's unknowns is read once and
+runs in the runtime, with its derivative worked out in every product and never
+stored:
+
+    b = torch.tensor([0, 20, 80, 300, 1000.0]) * 1e-3
+
+    def ivim(x):                               # (..., 4) -> (..., b-values)
+        s, f, d, fast = (x[..., i:i + 1] for i in range(4))
+        return s * (f * torch.exp(-b * fast) + (1 - f) * torch.exp(-b * d))
+
+    x = mr.gauss_newton(E @ mr.SignalModel(ivim), y, x0)
+
+It may use known maps, complex numbers, `torch.where`, products of matrices and
+the usual functions. What looks at the values, mixes voxels or is a network runs
+in PyTorch as it is written.
+
 ## Compiled signal models
 
     seq = mr.MRF(flip, TR=12.0, TI=20.0)          # or mr.FSE(flip, ESP=8.0)
@@ -212,7 +286,10 @@ More pools of a voxel take part when they are named: `poolB_fraction`,
 `poolB_exchange`, `poolB_T1`, `poolB_T2` and `poolB_shift` for one that is
 recorded with the free water, and `bound_fraction`, `bound_exchange` and
 `bound_T1` for a semisolid one that pulses saturate, also off resonance
-(`shape.off_resonance(1500.0)` in `Train.pulse`). Further exchanging pools are
+(`shape.off_resonance(1500.0)` in `Train.pulse`). With `bound_T1D` that pool
+holds dipolar order as well, for inhomogeneous magnetization transfer:
+`shape.off_resonance((-7e3, 7e3), 0.5)` saturates on both sides at once
+(docs/design/dipolar-order.md). Further exchanging pools are
 `poolC`, `poolD` and `poolE`. All of them diffuse and flow with the water. Names
 and units are BlochSim's.
 
@@ -322,7 +399,7 @@ maps with any model's parameters. Together, single-shot T1 mapping as BART's
 The steps then take one image at a time (all coils of it), so the images of
 every coil are never held together. Where an image has few samples, such as one
 spoke, they are encoded without any grid of two dimensions: a gridded transform
-along the columns, and a plain sum over the samples along the rows
+along each row, and a plain sum over the samples from row to row
 (`runtime/series.h`, chosen by itself).
 
 The unknown coils are a small block of k-space each, packed into the
@@ -365,6 +442,25 @@ It is an approximation that you choose, never the compiler. On real data with
 signal from outside the field of view it left artifacts unless the coils had
 been compressed with ROVir first; `mr.Sense(..., traj=traj)` needs no such
 preparation and stays the default.
+
+`mr.Dictionary` matches every voxel with the atoms of a dictionary, after a
+reconstruction or, as a prior, inside one:
+
+    d = mr.Dictionary(atoms, values)             # (n_atoms, K) and (n_atoms, 2): T1, T2
+    index, scale, (T1, T2) = d.match(x)          # x: the K coefficient images
+    x = mr.fista(A.N, A.H(y), mr.priors.InDictionary(d), x0=x)
+
+The match is that of a search through all atoms, most of which a bound leaves out
+([docs/design/dictionary-matching.md](../docs/design/dictionary-matching.md)).
+
+Where maps are wanted after a reconstruction and not inside one, `mrlang.tools.PERK`
+learns them from simulated signals, for any number of parameters:
+
+    train = tools.PERK(signals, torch.stack([T1, T2], 1), noise=0.01)  # (n, K), (n, 2)
+    (T1, T2), density = train(x)
+
+Density and phase need no training. It has gradients for the images
+([docs/design/perk.md](../docs/design/perk.md)).
 
 A temporal subspace is another problem, and only ever yours to choose: no
 model, solver or compiled kernel adds one or lowers its rank. To solve in one,
@@ -480,7 +576,7 @@ transform (Haar, db2, db4) and `mr.low_rank_threshold` the proximal operator
 of the locally-low-rank prior for an image series; `mr.Gradient` (total
 variation) is compiled too.
 
-`tools/build_modules.py` builds the modules behind `LocallyLowRank`, `LocallySparse` and
+`tools/build_modules.py` builds the modules behind `LocallyLowRank`, `LocallySparse`, `SimilarPatches` and
 `low_rank_threshold` (same toolchain as the NUFFT). It shrinks every block in
 the image's own storage, so the prior needs no extra memory: matrices with a
 shorter side up to 48 on CUDA and up to 8 on the CPU. Larger ones, gradients
@@ -492,6 +588,15 @@ and double precision go through `torch.linalg.eigh`, 256 blocks at a time.
 frames). For `E = mask @ basis @ F @ C`, `E.N` never forms the frames: mask
 and basis collapse once into a matrix per k-space sample and the normal
 operator is one fused kernel on coefficient images (`tests/bench_subspace.py`).
+
+A field over the echo times, or known courses of every voxel, may stand beside the basis:
+
+    E = mr.Sense(maps, traj=traj, basis=basis)          # (coefficients, echoes)
+    A = mr.FieldCorrected(E, field, TE[:, None, None])  # Hz, seconds
+
+`A` is then the encoding with a slightly larger basis behind a small matrix a voxel,
+which is made from the field as it is applied
+([docs/design/voxel-basis.md](../docs/design/voxel-basis.md)).
 
 Where the coil maps are unknown too, `mr.Joint(jac, images, maps)` is the
 derivative by both, `maps * (jac dx) + images * dmaps`. `mr.irgnm` uses it for

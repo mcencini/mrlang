@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import functools
+import hashlib
 import importlib.metadata
 import importlib.util
 import os
@@ -122,6 +123,25 @@ def card_libraries() -> list[pathlib.Path]:
         found.discard(library)  # an old one, where a new one cannot be written
         found |= {p for p in [_packed.unpacked(library)] if p.is_file()}
     return sorted(found)
+
+
+@functools.cache
+def identity(kind: str) -> str:
+    """What the libraries for a kind of device are, in a few letters: another build has
+    others, and what was timed with it is not looked at again (``_choices``).  By all
+    their bytes, once a process: a third of a second for the libraries of a card."""
+    if kind == "cuda":
+        found = card_libraries()
+        if "MRLANG_LINES_LIBRARY" in os.environ:
+            found.append(pathlib.Path(os.environ["MRLANG_LINES_LIBRARY"]))
+    else:
+        end = leveled(pathlib.Path(f"_cpu{_SUFFIX}"), cpu_level()).name
+        here = {p.name.removesuffix(".xz") for p in _KERNEL_DIR.glob("*_cpu*")}
+        found = [_packed.unpacked(_KERNEL_DIR / n) for n in here if n.endswith(end)]
+    made = hashlib.sha256()
+    for path in sorted(found):
+        made.update(f"{path.name} {_packed.content(path)} ".encode())
+    return made.hexdigest()[:16]
 
 
 def card_hint(kind: str) -> str:
@@ -437,7 +457,7 @@ def solver_library(kind: str, wide: bool = False) -> ctypes.CDLL | None:
             i64, f64, ptr = ctypes.c_int64, ctypes.c_double, ctypes.c_void_p
             where = [ctypes.c_int] if kind == "cpu" else [ptr, ptr]
             for name, result, args in (
-                ("lanczos", f64, [ptr, i64, i64]),
+                ("lanczos", f64, [ptr, i64, i64, f64]),
                 ("each", i64, [ptr]),
                 ("gauss_newton", i64, [ptr]),
                 ("nmapg", i64, [ptr, ptr]),
@@ -582,20 +602,32 @@ def igrog_library(kind: str) -> ctypes.CDLL | None:
     return _module("igrog", kind, [ctypes.c_void_p])
 
 
-def shots_library(kind: str) -> ctypes.CDLL | None:
-    """The lines that a shot reads of an image (runtime/shots.h)."""
-    return _module("shots", kind, [ctypes.c_void_p])
+def inr_library(kind: str) -> ctypes.CDLL | None:
+    """Images as small networks of the place (runtime/inr.h)."""
+    lib = _module("inr", kind, [ctypes.c_void_p])
+    if lib is not None and kind == "cpu":
+        size = lib.mrlang_cpu_inr_size
+        size.argtypes, size.restype = [ctypes.c_void_p], ctypes.c_int64
+    return lib
 
 
 def sampled_library(kind: str) -> ctypes.CDLL | None:
     """Samples on the grid, gathered and scattered (runtime/sampled.h)."""
-    return _module("sampled", kind, [ctypes.c_void_p])
+    lib = _module("sampled", kind, [ctypes.c_void_p])
+    if lib is not None:
+        gram = getattr(lib, f"mrlang_{kind}_sampled_gram")
+        gram.argtypes = [ctypes.c_void_p] * (1 + (kind == "cuda"))
+        gram.restype = ctypes.c_int64
+        if kind == "cpu":
+            lib.mrlang_cpu_sampled_gram_plan.argtypes = [ctypes.c_int64] * 9
+            lib.mrlang_cpu_sampled_gram_plan.restype = ctypes.c_int32
+    return lib
 
 
 def series_library(kind: str) -> ctypes.CDLL | None:
     """Images of few samples, with unknown coils or known ones, and what a system
     couples within a voxel (runtime/series.h)."""
-    lib = _module("series", kind, [ctypes.c_void_p] * 5, "few_samples")
+    lib = _module("series", kind, [ctypes.c_void_p] * 5, "samples")
     for name in ("factor", "within") if lib else ():
         run = getattr(lib, f"mrlang_{kind}_{name}")
         run.argtypes = [ctypes.c_void_p] * (5 + (kind == "cuda"))
@@ -608,9 +640,69 @@ def repeats_library(kind: str) -> ctypes.CDLL | None:
     return _module("repeats", kind, [ctypes.c_void_p])
 
 
+def similar_library(kind: str) -> ctypes.CDLL | None:
+    """Low rank among similar patches (runtime/similar.h)."""
+    here = [] if kind == "cuda" else [ctypes.c_int32]
+    lib = _module("similar", kind, [ctypes.c_void_p] * (2 + (kind == "cuda")) + here)
+    if lib is not None:
+        room = getattr(lib, f"mrlang_{kind}_similar_room")
+        room.argtypes, room.restype = [ctypes.c_void_p, *here], ctypes.c_int64
+        if kind == "cpu":
+            why = lib.mrlang_cpu_similar_refused
+            why.argtypes, why.restype = [ctypes.c_void_p], ctypes.c_char_p
+    return lib
+
+
+def moments_library(kind: str) -> ctypes.CDLL | None:
+    """Draws of noise and covariances (runtime/moments.h)."""
+    takes = [ctypes.c_void_p, ctypes.c_int32, *[ctypes.c_int32] * (kind == "cpu")]
+    lib = _module("moments", kind, takes, "draws")
+    if lib is not None:
+        sums, draws = (getattr(lib, f"mrlang_{kind}_{n}") for n in ("moments", "draws"))
+        sums.argtypes, sums.restype = draws.argtypes, draws.restype
+    return lib
+
+
 def trains_library() -> ctypes.CDLL | None:
     """Refocusing trains (runtime/trains.h), on the host only."""
     return _module("trains", "cpu", [ctypes.c_void_p, ctypes.c_int32])
+
+
+def formula_library(kind: str) -> ctypes.CDLL | None:
+    """Signal equations that a user wrote (runtime/formula.h).  Programs are written by
+    the host's library, for a card too."""
+    if kind == "cuda" and formula_library("cpu") is None:
+        return None
+    lib = _module("formula", kind, [ctypes.c_void_p] * (2 if kind == "cpu" else 5))
+    if lib is not None and kind == "cuda":
+        most = lib.mrlang_cuda_formula_most
+        most.argtypes, most.restype = [ctypes.c_int64], ctypes.c_int64
+    if lib is not None and kind == "cpu":
+        write, read = lib.mrlang_cpu_formula_write, lib.mrlang_cpu_formula_read
+        sizes = [ctypes.c_int64] * 6
+        write.argtypes = [ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p, *sizes]
+        write.argtypes += [ctypes.c_void_p] * 2
+        write.restype = ctypes.c_void_p
+        read.argtypes, read.restype = [ctypes.c_void_p] * 4, None
+        cones, size = lib.mrlang_cpu_formula_cones, lib.mrlang_cpu_formula_cones_size
+        size.argtypes, size.restype = [ctypes.c_int64] * 5, ctypes.c_int64
+        cones.argtypes = [ctypes.c_void_p, *[ctypes.c_int64] * 5, ctypes.c_void_p]
+        cones.restype = ctypes.c_int64
+        lib.mrlang_cpu_formula_drop.argtypes = [ctypes.c_void_p]
+        lib.mrlang_cpu_formula_drop.restype = None
+    return lib
+
+
+def real_filter_library(kind: str) -> ctypes.CDLL | None:
+    """Filters of real images in k-space (runtime/real_filter.h).  Last comes the
+    runtime's transform, or a card's tables."""
+    lib = _module("real_filter", kind, [ctypes.c_void_p] * 4)
+    if lib is not None:
+        why = getattr(lib, f"mrlang_{kind}_real_filter_error")
+        why.argtypes, why.restype = [], ctypes.c_char_p
+        if kind == "cuda":
+            lib.mrlang_cuda_real_filter_takes.argtypes = [ctypes.c_void_p]
+    return lib
 
 
 def rules_library() -> ctypes.CDLL | None:
@@ -783,7 +875,7 @@ def has_kernel(op, device) -> tuple[bool, bool]:
     from ._linop import form
 
     _, op = _unscaled(op)  # a step of its own
-    text = form(op, device=device)[0]
+    text = form(op, device=device, defer_phases=True)[0]
     kernel(text, op._even(), device.type)  # opens the libraries
     name = symbol(text, op._even())
     plain = any(hasattr(lib, name) for lib in _CATALOGS[device.type, False])
@@ -791,9 +883,9 @@ def has_kernel(op, device) -> tuple[bool, bool]:
     return plain, line_kernel(op, device)
 
 
-def line_kernel(op, device) -> bool:
-    """Whether ``op`` as a whole, up to a number, was compiled to a
-    generated line kernel."""
+def compiled(op, device) -> bool:
+    """Whether ``op`` as a whole, up to a number, was compiled to a generated line
+    kernel."""
     from ._algebra import _unscaled
     from ._linop import form
 
@@ -801,7 +893,36 @@ def line_kernel(op, device) -> bool:
     if lib is None:
         return False
     _, op = _unscaled(op)  # a step of its own
-    return hasattr(lib, symbol(form(op, device=device)[0], True))
+    return hasattr(lib, symbol(form(op, device=device, defer_phases=True)[0], True))
+
+
+def line_kernel(op, device) -> bool:
+    """Whether ``op`` as a whole, up to a number, runs in lines: as a generated kernel,
+    or on a processor as passes, which are put together for any product with a
+    transform."""
+    from . import _composed
+    from ._algebra import _unscaled
+    from ._linop import FFT, _Adjoint
+
+    if compiled(op, device):
+        return True
+    if device.type != "cpu" or cpu_lines() is None:
+        return False
+    _, op = _unscaled(op)
+    if not any(
+        isinstance(f.op if isinstance(f, _Adjoint) else f, FFT) for f in op._factors()
+    ):
+        return False
+    return isinstance(_composed.composed(op, device), _composed.Composed)
+
+
+def spokes(text: str):
+    """The card's encoding of images of few samples with a model inside
+    (``_between.spoke_form``), or None where it was not built."""
+    entry = getattr(lines(), symbol(text, False), None)
+    if entry is not None:
+        entry.argtypes, entry.restype = [ctypes.c_void_p] * 6, ctypes.c_int64
+    return entry
 
 
 def folds(sets: int, places: int, length: int, transformed: bool) -> bool:
@@ -1014,6 +1135,25 @@ def _callback_kernel(text: str, otherwise, inside):
     run.inside, run.in_place = True, None
     run.form = symbol(text, True), "callbacks"
     return run
+
+
+def odd_kernel(op, device):
+    """The kernel inside cuFFT for a normal operator with centred transforms of odd
+    lengths, and its arguments, or None.  Between a transform and its adjoint centring
+    is the function read half a period on, at any length (callbacks.cuh, `rolled`).
+    The plain kernel has phases before and after either transform, read for every
+    coil.  A40, 8 coils, ms and MiB: 135^3 7.7 and 40 to 5.1 and 20, 225^3 36.8 and 176
+    to 24.6 and 88, 135^3 with 4 coefficients 33.9 and 304 to 23.4 and 152."""
+    from . import _choices
+    from ._linop import form
+
+    # MRLANG_LINES_MOST (runtime/cuda/lines/fits.h) coefficients at once.
+    if op._even() or _choices.mixed(op) > 16:
+        return None
+    text, weights = form(op, True, device=device)
+    # Nothing stands in for it: the plain kernel's arguments are others.
+    run = _callback_kernel(text, None, lambda: _choices.inside(op))
+    return None if run is None else (run, weights)
 
 
 def _passes_libraries() -> list:
@@ -1285,6 +1425,14 @@ def lines_ends(ends):
         raise RuntimeError("more than one kernel ran where a solver's sum was taken")
 
 
+def passes_end(lib) -> bool:
+    """Tells passes put together (``_composed.Composed``) what ``lines_ends`` asks for,
+    if it does."""
+    if _ENDS_ASKED is not None:
+        lib.mrlang_lines_ends(ctypes.byref(_ENDS_ASKED))
+    return _ENDS_ASKED is not None
+
+
 class _Way(ctypes.Structure):
     """A form in one library.  Mirrors ``Way`` in runtime/common/lines.h."""
 
@@ -1417,7 +1565,8 @@ def _line_kernel(text: str, plain, libraries=None, prepare=None):
     run.keeps = plain  # what `lines` points at
     # The others do not know the question, and would run.
     knows = all(lib.mrlang_lines_tune(9, 0) >= 0 for lib, _ in found)
-    run.in_place = in_place if "mri.ramp" in text and knows else None
+    answers = "mri.ramp" in text or "mri.fold" in text  # turns.cuh, fold.cu
+    run.in_place = in_place if answers and knows else None
     return run
 
 
@@ -1438,7 +1587,7 @@ def gridded_kernel(op):
     from ._linop import form
 
     lib = lines()
-    text = form(op, device="cuda")[0]
+    text = form(op, device="cuda", defer_phases=True)[0]
     if lib is None or not hasattr(lib, symbol(text, True)):
         return None
     run = _line_kernel(text, None, [lib])

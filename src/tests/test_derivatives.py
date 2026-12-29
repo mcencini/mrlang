@@ -150,8 +150,9 @@ case(
 )
 
 
-def hermitian(p):  # of rank 2: (0, 0), (0, 1), (1, 1)
-    return torch.stack([torch.stack([p[0], p[1]]), torch.stack([p[1].conj(), p[2]])])
+def hermitian(p):  # of rank 2: (0, 0), (0, 1), (1, 1), real on the diagonal
+    a, b, d = p[0].real + 0j, p[1], p[2].real + 0j
+    return torch.stack([torch.stack([a, b]), torch.stack([b.conj(), d])])
 
 
 PACKED = cplx(3, *S)
@@ -161,7 +162,6 @@ case(
     {"p": PACKED},
     lambda p: mr.Mix(p, (K, *S), packed=True),
     lambda x, p: torch.einsum("tkyx,kyx->tyx", hermitian(p), x),
-    fixed=("p",),
 )
 case(
     "RealPart",
@@ -726,8 +726,93 @@ def test_a_network_in_the_place_of_an_operator_learns():
         assert float(g.abs().max()) > 0
 
 
-def test_a_learned_field_map_is_refused():
-    A = mr.Sense(single(MAPS), mask=single(MASK))
-    field = torch.zeros(S, requires_grad=True)
-    with pytest.raises(NotImplementedError, match="field map"):
-        mr.FieldCorrected(A, field, torch.linspace(0, 1e-3, S[1]))
+def _learned_field(kind):
+    """``make(field, maps)`` and the two it starts from."""
+    n = 14, 12
+    y, x = torch.meshgrid(*(torch.linspace(-1, 1, m) for m in n), indexing="ij")
+    maps = torch.stack([torch.exp(-((x - a) ** 2) + 1j * a * y) for a in (-1, 0, 1)])
+    field, maps = 30 * x + 20 * y * x + 5 * y, maps.to(torch.complex64)
+    lines = (torch.arange(14) % 2 == 0).float()[:, None].expand(n).contiguous()
+    times = torch.linspace(0, 2e-2, 14)[:, None]
+    encoding, more, after = (lambda m: mr.Sense(m, mask=lines)), {}, None
+    if kind == "readout":
+        times = torch.linspace(0, 2e-2, 12)
+    elif kind == "mask":
+        times, more = torch.linspace(0, 2e-2, 12), {"mask": x**2 + y**2 < 0.8}
+    elif kind == "real image":
+        phase = torch.exp(1j * y)
+
+        def encoding(m):
+            return mr.Sense(m, mask=lines, phase=phase)
+
+    elif kind in ("trajectory", "one coil"):
+        g = torch.Generator().manual_seed(0)
+        traj = (torch.rand(8, 30, 2, generator=g) - 0.5) * 12
+        times = torch.linspace(0, 2e-2, 30).expand(8, 30)
+
+        def encoding(m):
+            return mr.Sense(m, traj=traj) if kind == "trajectory" else mr.NUFFT(traj, n)
+
+    elif kind == "in a product":
+        after = mr.Diagonal(1 + 0.5 * x, n)
+
+    def make(field, maps):
+        A = mr.FieldCorrected(encoding(maps), field, times, **more)
+        return A if after is None else A @ after
+
+    return make, field, maps
+
+
+FIELDS = "echoes", "readout", "mask", "real image", "trajectory", "one coil"
+
+
+@pytest.mark.parametrize("part", ["A", "H", "N", "cg"])
+@pytest.mark.parametrize("kind", [*FIELDS, "in a product"])
+def test_a_field_map_has_a_gradient(kind, part):
+    """Against differences, with the maps learned beside it and without."""
+    make, field, maps = _learned_field(kind)
+    g = torch.Generator().manual_seed(3)
+    A = make(field, maps)
+
+    def some(shape):
+        return torch.randn(shape, dtype=torch.complex64, generator=g)
+
+    x, v, y = some(A.ishape), some(A.ishape), some(A.oshape)
+
+    def loss(field, maps):
+        A = make(field, maps)
+        if part == "A":
+            return (A(x).conj() * y).sum().real
+        if part == "H":
+            return (A.H(y).conj() * x).sum().real
+        if part == "N":
+            return (A.N(x).conj() * v).sum().real
+        return (mr.cg(A.N, A.H(y), lam=1.0, iters=60, tol=1e-7).conj() * x).sum().real
+
+    f, m = field.clone().requires_grad_(), maps.clone().requires_grad_()
+    (alone,) = torch.autograd.grad(loss(f, maps), f)
+    both = torch.autograd.grad(loss(f, m), (f, m), allow_unused=kind == "one coil")
+    assert torch.allclose(both[0], alone, atol=2e-3 * float(alone.abs().max()))
+    df = alone / alone.abs().max()
+    want = (loss(field + 0.1 * df, maps) - loss(field - 0.1 * df, maps)) / 0.2
+    assert float((alone * df).sum()) == pytest.approx(float(want), rel=1e-2)
+    if kind != "one coil":
+        dm = 1e-2 * both[1] / both[1].abs().max()
+        want = (loss(field, maps + dm) - loss(field, maps - dm)) / 2
+        assert float((both[1].conj() * dm).sum().real) == pytest.approx(
+            float(want), rel=1e-2
+        )
+
+
+def test_a_field_map_has_no_second_derivative_and_the_times_none():
+    make, field, maps = _learned_field("echoes")
+    f = field.clone().requires_grad_()
+    A = make(f, maps)
+    x = torch.ones(A.ishape, dtype=torch.complex64)
+    (g,) = torch.autograd.grad(A(x).abs().square().sum(), f, create_graph=True)
+    with pytest.raises(RuntimeError, match="_ByField"):
+        torch.autograd.grad(g.sum(), f)
+    E = mr.Sense(maps, mask=torch.ones(14, 12))
+    times = torch.linspace(0, 2e-2, 12).requires_grad_()
+    with pytest.raises(NotImplementedError, match="readout_time"):
+        mr.FieldCorrected(E, field, times)

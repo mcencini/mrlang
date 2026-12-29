@@ -41,7 +41,7 @@ def timed(name):
     setattr(_epg, name, run)
 
 
-for name in ("operators", "properties", "absorption", "_launch"):
+for name in ("operators", "properties", "saturated", "_launch"):
     timed(name)
 
 g = torch.Generator().manual_seed(0)
@@ -57,6 +57,7 @@ bound = {
     "bound_exchange": between(2, 6),
     "bound_T1": between(600, 900),
 }
+order = {**bound, "bound_T1D": between(1, 12)}  # dipolar too
 second = {
     "poolB_fraction": between(0.05, 0.25),
     "poolB_exchange": between(4, 12),
@@ -76,9 +77,12 @@ print(
 for title, sequence, known in (
     ("bound pool", alike, bound),
     ("second pool", alike, second),
+    ("dipolar", alike, order),
     ("both", alike, {**second, **bound}),
+    ("both, dipolar", alike, {**second, **order}),
     ("bound, TR varies", apart, bound),
     ("second, TR varies", apart, second),
+    ("dipolar, TR varies", apart, order),
     ("both, TR varies", apart, {**second, **bound}),
 ):
     M = sequence.operator(

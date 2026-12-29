@@ -1,6 +1,7 @@
 """A normal operator whose pattern is alike along the readout, a few places of it
 at a time through all coils (runtime/cuda/lines/columns.cuh)."""
 
+import ctypes
 import pathlib
 
 import mrlang as mr
@@ -386,7 +387,7 @@ def test_a_solve_that_records_a_gradient_keeps_the_maps(solver, monkeypatch):
     asked = []
     monkeypatch.setattr(_layout, "rounded", lambda N, *_: asked.append(1) or N)
     monkeypatch.setattr(_layout, "plan", lambda *_, **more: None)
-    monkeypatch.setattr(mr._places, "plan", lambda *_: None)
+    monkeypatch.setattr(mr._places, "plan", lambda *_, **more: None)
     prior = mr.priors.Wavelet((0, 1, 2), 0.1)
     solve = getattr(mr, solver)
     x = solve(N, b.clone().requires_grad_(), prior, iters=2)
@@ -425,7 +426,7 @@ def test_a_wave_with_a_matrix_a_readout(shape, count, own, tmp_path):
     fn, weights = made
     given = []
     for v in map(resolved, weights):
-        given += [v] if isinstance(v, int) else _memref(v)
+        given += [ctypes.c_int64(v)] if isinstance(v, int) else _memref(v)
     x, full = cplx(count, *shape, seed=1), (2, count, *over)
     A = (
         FFT(full, axes=range(2, d + 1), centred=False)

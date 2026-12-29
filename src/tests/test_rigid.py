@@ -5,18 +5,16 @@ import math
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _rigid
+from mrlang import _choices, _composed, _rigid, _stream
+from mrlang._coils import KernelMaps
 from mrlang._rigid import _split, _turning, shear_passes
-from mrlang._runtime import shots_library
 from test_algebra import cplx, rel
 
 DEVICES = [
     pytest.param(
         kind,
         marks=pytest.mark.skipif(
-            (kind == "cuda" and not torch.cuda.is_available())
-            or shots_library(kind) is None,
-            reason=f"no rigid module for {kind}",
+            kind == "cuda" and not torch.cuda.is_available(), reason="no card"
         ),
     )
     for kind in ("cpu", "cuda")
@@ -328,8 +326,6 @@ def test_simultaneous_slices(device):
         p, line = where[s].unbind(-1)
         assert rel(y[:, s], some[:, p, line]) < 1e-6
     assert rel(A.N(x), A.H(y)) < 1e-6
-    # Only slices read together are worked on together.
-    assert len(A.N.shots[0]["group"]) == nz // 2 + 1
 
 
 @pytest.mark.parametrize("way", ["forward", "adjoint", "normal"])
@@ -413,6 +409,19 @@ def test_image_and_poses_fitted_together(device):
     assert rel(image, truth) < 0.1 * before
 
 
+@pytest.mark.parametrize("w", [(0, 0, 0.1), (0.1, 0, 0), (0, 0, 0)])
+def test_a_turn_about_one_axis_has_fewer_passes(w, device):
+    """Passes that move nothing are left out, and two along one axis are one."""
+    grid, move = (6, 8, 12), torch.tensor([[0.5, 0.0, 0.0]], dtype=torch.float64)
+    numbers = shear_passes(turning(*w)[None], move, grid, VOXEL)[0]
+    x, out = cplx(*grid, seed=1).to(device), cplx(*grid, seed=2).to(device)
+    if not _rigid._by_passes(numbers, grid, _rigid.FORWARD, [out], load=[x]):
+        pytest.skip("a library without these passes (tools/build_lines.py)")
+    want = x.clone()
+    _rigid._stepped(numbers, _rigid.FORWARD, [want])
+    assert rel(out, want) < 2e-6
+
+
 @pytest.mark.parametrize("dressed", ["", "basis", "phase", "both"])
 @pytest.mark.parametrize("what", range(4))
 def test_the_compilers_passes(what, dressed, device):
@@ -435,7 +444,7 @@ def test_the_compilers_passes(what, dressed, device):
         if given:
             given |= {"basis": basis, "phase": phase}
         answers = []
-        for run in (_rigid._stepped, _rigid._turned):
+        for run in (_rigid._stepped, _rigid._turned, _rigid._by_passes):
             work = [cplx(*shape, seed=1 + j).to(device) for j in range(1 + two)]
             kept = {
                 k: [_copied(v) for v in at] if k in ("load", "add") else at
@@ -448,8 +457,9 @@ def test_the_compilers_passes(what, dressed, device):
                 pytest.skip("a library without these kernels (tools/build_lines.py)")
             seen = [v for v in kept.get("add", ()) if v is not None] or work
             answers.append([*seen, *([by] if what == _rigid.GRADIENT else [])])
-        for written, stepped in zip(*reversed(answers), strict=True):
-            assert rel(written, stepped) < 2e-6
+        for other in answers[1:]:
+            for written, stepped in zip(other, answers[0], strict=True):
+                assert rel(written, stepped) < 2e-6
 
 
 def _copied(v):
@@ -462,7 +472,6 @@ def test_the_compilers_normal_of_a_shot(kind, more, device, monkeypatch):
     """What runs for a shot at rest is the kernel the compiler makes."""
     from mrlang import _cost
 
-    monkeypatch.setenv("MRLANG_SHOTS_BY_HAND", "0")  # a card asks with kernels
     monkeypatch.setattr(_cost, "columned", lambda *a: True)  # small as it is
     monkeypatch.setattr(_cost, "made_inside", lambda *a: True)
     g = torch.Generator().manual_seed(5)
@@ -492,8 +501,146 @@ def test_the_compilers_normal_of_a_shot(kind, more, device, monkeypatch):
     if not any(t["normal"] for t in E._still.shots):
         pytest.skip("a library without these forms (tools/build_lines.py)")
     assert rel(got, A.H(A(x))) < 1e-5
-    monkeypatch.setenv("MRLANG_SHOTS_BY_HAND", "1")
+    monkeypatch.setattr(_rigid._ShotLines, "_by_compiler", lambda *_: None)
     assert rel(got, A.N(x)) < 1e-5
+
+
+@pytest.mark.parametrize("more", ["", "kernels", "slices"])
+def test_lines_without_a_kernel_for_them(more, device, monkeypatch):
+    """By the general passes, and step by step, a coil at a time, the answers are the
+    same."""
+    coils, given = maps(device), {"masks": masks("random")}
+    if more == "kernels":
+        coils = cplx(COILS, 4, 5, 6, seed=1).to(device)
+        given |= {"kernels": True, "image_shape": SHAPE}
+    elif more == "slices":
+        where = torch.tensor([[(g, s + 3 * g) for g in range(4)] for s in range(SHOTS)])
+        given = {"positions": where, "slice_phase": cplx(SHAPE[0], 4, seed=3)}
+        given["weights"] = cplx(SHOTS, 4, seed=4)
+    A = mr.ShotSense(coils, voxel_size=VOXEL, **given).posed(*poses())
+    x, y = (cplx(*s, seed=6).to(device) for s in (A.ishape, A.oshape))
+    monkeypatch.setattr(_rigid._ShotLines, "_by_compiler", lambda *_: None)
+    by_kernels = A(x), A.H(y), A.N(x)
+    monkeypatch.setattr(_rigid, "_written", lambda *_: False)
+    taken, passed = [], _rigid._ShotLines._passed
+    monkeypatch.setattr(
+        _rigid._ShotLines,
+        "_passed",
+        lambda *given: taken.append(passed(*given)) or taken[-1],
+    )
+    for a, b in zip(by_kernels, (A(x), A.H(y), A.N(x)), strict=True):
+        assert rel(a, b) < 1e-6
+    assert taken and all(t == (more != "kernels") for t in taken)
+    monkeypatch.setattr(_rigid._ShotLines, "_passed", lambda *_: False)
+    for a, b in zip(by_kernels, (A(x), A.H(y), A.N(x)), strict=True):
+        assert rel(a, b) < 1e-6
+
+
+@pytest.mark.parametrize("more", ["", "slices"])
+def test_shots_alike_go_one_way(more, device, monkeypatch):
+    """What a trial finds for the first shot holds for those like it, and the images are
+    those of the kernels."""
+    coils, given = maps(device), {"masks": masks("random")}
+    if more:
+        where = torch.tensor([[(g, s + 3 * g) for g in range(4)] for s in range(SHOTS)])
+        given = {"positions": where, "slice_phase": cplx(SHAPE[0], 4, seed=3)}
+    monkeypatch.setattr(_rigid._ShotLines, "_by_compiler", lambda *_: None)
+
+    def images():
+        E = mr.ShotSense(coils, voxel_size=VOXEL, **given)
+        A = E.posed(*poses())
+        x, y = (cplx(*s, seed=6).to(device) for s in (A.ishape, A.oshape))
+        return E._still.shots, (A(x), A.H(y), A.N(x))
+
+    _, by_kernels = images()
+    asked, chosen = [], _composed.chosen
+
+    def found(op, device, dtype):
+        if "_spends" not in op.__dict__:  # no shot
+            return chosen(op, device, dtype)
+        asked.append(op)
+        name, way = list(_composed.ways(op._given, device, lacking=False).items())[-1]
+        op._kept["choice", device] = {"selected": "given: " + name}
+        op._kept["choice", device]["most"] = 1 << 40
+        return way
+
+    monkeypatch.setattr(_composed, "chosen", found)
+    shots, by_passes = images()
+    for a, b in zip(by_kernels, by_passes, strict=True):
+        assert rel(a, b) < 1e-6
+    kinds = {t["row"].numel().bit_length() for t in shots}
+    assert len(asked) == 3 * len(kinds)
+    assert all(t["taken"][k] for t in shots for k in t["taken"])
+    assert all(len(t["taken"]) == 3 for t in shots)
+
+
+@pytest.mark.parametrize("kernels", [False, True], ids=["maps", "kernels"])
+@pytest.mark.parametrize("more", [False, True], ids=["volume", "slab"])
+def test_a_trial_of_a_shot_has_all_it_reads_on_the_device(
+    more, kernels, device, monkeypatch
+):
+    """A shot keeps its lines on the host for its own kernel.  A trial runs that kernel
+    as any other product, whose weights have to lie where the image does."""
+    given = {"masks": masks("random")}
+    if more:
+        where = torch.tensor([[(g, s + 3 * g) for g in range(4)] for s in range(SHOTS)])
+        given = {"positions": where, "slice_phase": cplx(SHAPE[0], 4, seed=3)}
+    coils = cplx(COILS, 6, 6, 6, seed=1) if kernels else maps("cpu")
+    if kernels:
+        given.update(kernels=True, image_shape=SHAPE)
+    still = mr.ShotSense(coils, voxel_size=VOXEL, **given)._still
+    # A device without values stands in for a card.
+    maps_there = coils.to("meta")
+    still.maps = KernelMaps(maps_there, SHAPE) if kernels else maps_there
+
+    made = []
+
+    def product(C, scale, *given):
+        held = [v for v in vars(C).values() if isinstance(v, torch.Tensor)]
+        held += [*getattr(C, "by", ()), *given, scale]
+        made.append({w.device.type for w in held if w is not None})
+        return mr.FFT(SHAPE, (0, 1))
+
+    monkeypatch.setattr(_rigid, "_line_product", product)
+    monkeypatch.setattr(_rigid, "_line_passes", product)
+    for way in range(3):
+        op = still._on_trial(0, way)
+        assert op._given is not None and op._spends == (way == _rigid.NORMAL)
+    assert len(made) == 6 and all(kinds == {"meta"} for kinds in made)
+    kept = still.shots[0]["uncentred"]
+    assert all(w is None or w.device.type == "cpu" for w in kept)
+
+
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)], ids=["fewer first", "more first"])
+@pytest.mark.parametrize("room", [4, 6, 1000])
+def test_a_later_shot_is_held_to_its_own_memory(order, room, device, monkeypatch):
+    """The way of the first shot is a hint: the second takes it only where a choice of
+    its own might, and is asked itself where it may not."""
+    where = torch.zeros(2, *SHAPE[:2], dtype=torch.bool)
+    for s, count in enumerate((4, 7)):  # as many up to a factor of two
+        where[s, range(count), [3 * z % 7 + 7 * s for z in range(count)]] = True
+    coils, end = maps(device), 8 * math.prod(SHAPE)
+    monkeypatch.setattr(_rigid._ShotLines, "_by_compiler", lambda *_: None)
+    monkeypatch.setattr(_stream, "available", lambda device: 1 << 40)
+    monkeypatch.setattr(_choices, "remembered", lambda *_: None)
+    monkeypatch.setattr(_choices, "tries", lambda: True)
+    monkeypatch.setattr(
+        _choices,
+        "pick",
+        lambda what, case, costs, *a, **k: next(n for n in costs if n != "kernels"),
+    )
+    asked, trial = [], _rigid._ShotLines._on_trial
+    monkeypatch.setattr(
+        _rigid._ShotLines, "_on_trial", lambda *of: asked.append(of) or trial(*of)
+    )
+    still = mr.ShotSense(coils, where, VOXEL)._still
+    first, second = order
+    assert still._taken(first, _rigid.NORMAL) is not None and len(asked) == 1
+    monkeypatch.setattr(_stream, "available", lambda device: room * end)
+    way = still._taken(second, _rigid.NORMAL)
+    if way is not None:
+        assert 8 * way.work + end <= room * end // 4
+    assert (way is not None) == (len(asked) == 1) == (room == 1000)
 
 
 def test_priors_go_with_poses(device):

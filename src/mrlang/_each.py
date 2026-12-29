@@ -54,8 +54,8 @@ def _fits(parts, solver: str) -> bool:
     return parts.device.type == "cuda" and solver != "admm"
 
 
-def largest(parts, iters: int, noise: Callable) -> float | None:
-    """The largest eigenvalue over the parts (``_solvers.max_eig``), each from
+def largest(parts, iters: int, noise: Callable, most: float = 0.0) -> float | None:
+    """The largest eigenvalue over the parts (``_solvers.top``), each from
     ``noise(like)``; None where only Python can."""
     if parts.b.device != parts.device or _native.library(parts.b) is None:
         return None
@@ -64,9 +64,9 @@ def largest(parts, iters: int, noise: Callable) -> float | None:
         found = []
         for first in parts.starts():
             parts.turn(first)
-            found.append(largest(parts.places, iters, noise))
+            found.append(largest(parts.places, iters, noise, most))
         return max(found)
-    if len(parts.flat.order) > 4 or not _fits(parts, "fista"):
+    if len(parts.flat.image) > 4 or not _fits(parts, "fista"):
         return None
     normal = _Turning(parts) if items else parts.normal
 
@@ -76,13 +76,14 @@ def largest(parts, iters: int, noise: Callable) -> float | None:
             turn = functools.partial(normal.turns.turn, system)
         c = _native.Each(_native.parts_of(parts, pool, turn), ctypes.addressof(system))
         c.kind, c.iters, c.b = _native.EACH_LARGEST, iters, r.data_ptr()
+        c.most = most
         _native._run("each", pool, c)
         return c.tol
 
     held = 5 + _stream.to_come(parts.like, parts.at(0) if items else normal)
     with _stream.reserve(parts.like, held), torch.no_grad():
         r = noise(parts.like).contiguous()
-        return _native.lanczos(normal, r, iters, launch)
+        return _native.lanczos(normal, r, iters, most, launch)
 
 
 def _called(prior, shape, device) -> bool:
@@ -97,6 +98,19 @@ def _called(prior, shape, device) -> bool:
     if type(prior) not in (priors.LocallyLowRank, priors.LocallySparse):
         return False
     return prior._table(tuple(shape), device.type) is None
+
+
+def over(
+    parts, solver: str, made, run: Callable, b: torch.Tensor, stack, x0, tol=0.0
+) -> torch.Tensor:
+    """The image of ``b``, or those of a ``stack``, over the parts of a plan: with
+    ``made`` in one launch (``solve``), else with ``run`` part after part."""
+    given, x = b[None] if stack is None else stack, None
+    if made is not None:
+        x = solve(parts, solver, made, given, x0, tol)
+    if x is None:
+        x = parts.solve(run, x0, tol, stack)
+    return x.view(b.shape)
 
 
 def solve(

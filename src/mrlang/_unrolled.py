@@ -22,6 +22,7 @@ from ._batch import Batch, together
 from ._blocks import ADMMBlock, ProximalBlock, _silent, read_once
 from ._denoiser import Denoiser
 from ._keeping import Keeping, current
+from ._solvers import square
 from ._stream import _bytes
 
 __all__ = ["Unrolled"]
@@ -82,8 +83,13 @@ def _scans(normal, b) -> Batch | None:
     """The scans of a batch, or None for a single one."""
     if isinstance(normal, Batch):
         return normal
+    square(normal)
     own = getattr(normal, "ishape", None)
-    if own is None or not isinstance(b, torch.Tensor) or b.dim() <= len(own):
+    if own is None or not isinstance(b, torch.Tensor):
+        return None
+    if tuple(b.shape)[-len(own) :] != tuple(own):
+        raise ValueError(f"an operator on {tuple(own)}, and images of {tuple(b.shape)}")
+    if b.dim() == len(own):
         return None
     if b.dim() > len(own) + 1:
         raise ValueError(f"one axis of scans before {tuple(own)}, not {tuple(b.shape)}")
@@ -246,6 +252,8 @@ class Unrolled(nn.Module):
             return None
         return _parts.solved(self, self.blocks, normal, b, x0, self.iterations)
 
+    _solves = False  # so many steps, of the size they were trained with
+
     #: Images an iteration keeps for its gradient, with a linear solve or without, and
     #: the part of the budget they may take where nobody says how much.
     _HELD, _MODEST = {True: 7, False: 4}, 8
@@ -302,6 +310,9 @@ class Unrolled(nn.Module):
             state = self.blocks[0].start(normal, b, x0)
             names = _fields(state)
             done = 0
+            # One step alone would have no product, and no gradient for what is in it.
+            zeros = x0 is None and self.iterations > 1 and not self.detach
+            zeros = self.blocks[0].zeros(state) if zeros else []
             if not _turns.learns(self, normal, b, x0):
                 # The last step may be less than the others.
                 less = type(self.blocks[-1]).finish is not ProximalBlock.finish
@@ -309,11 +320,15 @@ class Unrolled(nn.Module):
                     *(self.block, state, normal, self.iterations),
                     theirs=(b, x0),
                     less=less,
+                    zero=x0 is None,
+                    zeros=zeros,
                 )
             elif not self.checkpoint and not self.detach:
                 blocks = all(isinstance(b, ProximalBlock) for b in self.blocks)
                 count = self.iterations if blocks else 0
-                x = _turns.joined(self.block, state, normal, count) if count else None
+                x = None
+                if count:
+                    x = _turns.joined(self.block, state, normal, count, zeros)
                 if x is not None:
                     return x
             for k in range(done, self.iterations):
@@ -323,7 +338,9 @@ class Unrolled(nn.Module):
                 last = k == self.iterations - 1
                 plain = isinstance(block, ProximalBlock) and _silent(block)
                 if plain and not self.checkpoint and not self.detach:
-                    state = block._advance(state, normal, last, theirs=(b, x0))
+                    state = block._advance(
+                        state, normal, last, theirs=(b, x0), zeros=zeros
+                    )
                 else:
                     state = self._step(block, state, normal, names, last)
             return self.block(self.iterations - 1).output(state)

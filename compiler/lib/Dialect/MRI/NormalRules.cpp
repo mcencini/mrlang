@@ -30,6 +30,13 @@ int64_t rankOut(Value v) {
   return cast<LinopType>(v.getType()).getCodomain().getRank();
 }
 
+/// The sizes of pointwise weights as they lie on the data, without the last one of
+/// complex numbers stored as pairs.
+ArrayRef<int64_t> sizesOf(MultiplyOp op) {
+  auto type = cast<RankedTensorType>(op.getWeights().getType());
+  return type.getShape().drop_back(op.getPairs() ? 1 : 0);
+}
+
 /// The same operator, whether it is one op or was written twice.
 bool sameOperator(Value a, Value b) {
   if (a == b)
@@ -105,7 +112,9 @@ struct CancelInverses : RunRule {
   }
 };
 
-/// `C^H C` of coil maps: a multiplication by their energy.
+/// `C^H C` of coil maps: a multiplication by their energy.  Weights that are known to
+/// be alike along an axis the maps make are added up as often as it is long, which the
+/// energy of them does not say.
 struct CoilEnergy : RunRule {
   CoilEnergy(MLIRContext *context) : RunRule(context, 2) {}
   LogicalResult replace(OpBuilder &b, ValueRange run,
@@ -114,6 +123,12 @@ struct CoilEnergy : RunRule {
     if (!coils || coils.getEach() || !isAdjointOf(run[0], run[1]) ||
         rankIn(run[1]) >= rankOut(run[1]))
       return failure();
+    ArrayRef<int64_t> maps = sizesOf(coils), made = coils.getType().getCodomain().getShape();
+    if (maps.size() != made.size())
+      return failure();
+    for (int64_t axis = 0; axis < rankOut(run[1]) - rankIn(run[1]); ++axis)
+      if (maps[axis] == 1 && made[axis] != 1)
+        return failure();
     RankedTensorType image = coils.getType().getDomain();
     auto type = RankedTensorType::get(image.getShape(), b.getF32Type());
     Value energy = b.create<EnergyOp>(coils.getLoc(), type, coils.getWeights(),
@@ -138,7 +153,8 @@ struct WeightsAround : OpRewritePattern<ComposeOp> {
     if (auto adjoint = f.getDefiningOp<AdjointOp>())
       f = adjoint.getInput();
     auto op = f.getDefiningOp<MultiplyOp>();
-    return op && op->hasAttr("varies") ? op : MultiplyOp();
+    // `mri.times` has no form for pairs.
+    return op && op->hasAttr("varies") && !op.getPairs() ? op : MultiplyOp();
   }
   static bool isComplex(Value f) {
     auto weights = cast<RankedTensorType>(fixed(f).getWeights().getType());
@@ -554,8 +570,12 @@ struct SubspaceGram : RunRule {
     auto along = cast<RankedTensorType>(basis.getWeights().getType());
     auto pattern = cast<RankedTensorType>(mask.getWeights().getType());
     int64_t rest = rankOut(B) - static_cast<int64_t>(basis.getAxis());
-    // The mask may not vary along the axes before the frames.
-    if (along.getRank() != 2 || pattern.getRank() > rest)
+    // The mask may not vary along the axes before the frames.  The basis may
+    // along the samples (segments along a readout, sets with a phase each) while it
+    // has fewer coefficients than make the packed matrix the more to compute.
+    if (along.getRank() < 2 || along.getRank() > rest + 1 ||
+        (along.getRank() > 2 && !basis->hasAttr("few")) ||
+        pattern.getRank() > rest)
       return failure();
     RankedTensorType space = basis.getType().getDomain();
     SmallVector<int64_t> shape(rest, ShapedType::kDynamic);
@@ -582,7 +602,8 @@ struct NufftNormal : RunRule {
   LogicalResult replace(OpBuilder &b, ValueRange run,
                         SmallVectorImpl<Value> &out) const override {
     auto nufft = run[1].getDefiningOp<NufftOp>();
-    if (!nufft || nufft.getSizes().empty() || !isAdjointOf(run[0], run[1]))
+    if (!nufft || nufft.getSizes().empty() || !nufft.getAlong().empty() ||
+        !isAdjointOf(run[0], run[1]))
       return failure();
     Location loc = nufft.getLoc();
     RankedTensorType image = nufft.getType().getDomain();
@@ -746,10 +767,10 @@ struct AlikeAlongAxes : OpRewritePattern<ComposeOp> {
         auto weights = f.getDefiningOp<MultiplyOp>();
         if (!weights || rankIn(f) != rankOut(f))
           break;
-        auto type = cast<RankedTensorType>(weights.getWeights().getType());
-        const int64_t lead = rankOut(f) - type.getRank();
+        ArrayRef<int64_t> sizes = sizesOf(weights);
+        const int64_t lead = rankOut(f) - static_cast<int64_t>(sizes.size());
         for (int64_t axis : transform.getAxes())
-          if (axis >= lead && type.getDimSize(axis - lead) != 1)
+          if (axis >= lead && sizes[axis - lead] != 1)
             varies.insert(axis);
         --i;
       }
@@ -759,8 +780,14 @@ struct AlikeAlongAxes : OpRewritePattern<ComposeOp> {
           keep.front() != transform.getAxes().front() ||
           keep.back() - keep.front() + 1 != static_cast<int64_t>(keep.size()))
         continue;
+      // One transform with that of a convolution behind it (OneConvolution).
+      auto behind = j + 1 < all.size() ? all[j + 1].getDefiningOp<ConvolveOp>()
+                                       : ConvolveOp();
+      if (behind && keep.back() + 1 != behind.getAxes().front())
+        continue;
       Value some = rewriter.create<FFTOp>(all[j].getLoc(), all[j].getType(),
-                                          keep, transform.getCentered(), false);
+                                          keep, transform.getCentered(),
+                                          transform.getInverse());
       all[i - 1] = rewriter.create<AdjointOp>(all[i - 1].getLoc(), some);
       all[j] = some;
       rewriter.replaceOpWithNewOp<ComposeOp>(op, op.getType(), all);
@@ -834,13 +861,14 @@ struct VolumeIntoPlanes : OpRewritePattern<ComposeOp> {
         return failure();
       if (matrix && rank == 3)
         apart.erase(0);
-      Value of = matrix ? matrix.getWeights() : weights.getWeights();
-      auto type = cast<RankedTensorType>(of.getType());
-      const int64_t lead = 3 - (type.getRank() - bool(matrix));
+      ArrayRef<int64_t> sizes =
+          matrix ? cast<RankedTensorType>(matrix.getWeights().getType()).getShape().drop_front()
+                 : sizesOf(weights);
+      const int64_t lead = 3 - static_cast<int64_t>(sizes.size());
       if (lead < 0)
         return failure();
       for (int64_t axis = lead; axis < 3; ++axis)
-        if (type.getDimSize(axis - lead + bool(matrix)) != 1)
+        if (sizes[axis - lead] != 1)
           apart.erase(axis);
     }
     if (apart.empty())
@@ -882,9 +910,9 @@ struct ProductIntoItems : OpRewritePattern<ComposeOp> {
       return false;
     if (rankIn(f) == rankOut(f))
       return true;
-    auto type = cast<RankedTensorType>(weights.getWeights().getType());
-    const int64_t at = type.getRank() - back;
-    return at < 0 || type.getDimSize(at) == 1;
+    ArrayRef<int64_t> sizes = sizesOf(weights);
+    const int64_t at = static_cast<int64_t>(sizes.size()) - back;
+    return at < 0 || sizes[at] == 1;
   }
 
   LogicalResult matchAndRewrite(ComposeOp op,
@@ -925,7 +953,8 @@ struct KernelsIntoMaps : OpRewritePattern<ComposeOp> {
     auto transform = as<FFTOp>(f[1], !turned);
     auto kernels = as<KernelsOp>(f.back(), turned);
     if (!maps || !transform || !kernels || !kernels.getWrap() ||
-        !transform.getCentered() || rankOut(maps) != rankIn(maps) + 1)
+        !transform.getCentered() || transform.getInverse() ||
+        rankOut(maps) != rankIn(maps) + 1)
       return false;
     ArrayRef<int64_t> axes = transform.getAxes();
     const int64_t count = kernels.getAxes(), rank = rankOut(maps);
@@ -989,6 +1018,17 @@ Value makeFold(OpBuilder &b, Location loc, Type type, Value weights,
                           places.getPhases(), axis);
 }
 
+/// Whether the type says how many axes there are and nothing of their sizes, as
+/// the types of a product the frontend asks about do.  The short transforms
+/// around a pattern have other sizes, which nothing here knows.
+bool sizesOpen(Value f) {
+  auto type = cast<LinopType>(f.getType());
+  auto open = [](RankedTensorType t) {
+    return llvm::all_of(t.getShape(), ShapedType::isDynamic);
+  };
+  return open(type.getDomain()) && open(type.getCodomain());
+}
+
 /// Turns a product into its adjoint.
 void turn(OpBuilder &b, Location loc, SmallVectorImpl<Value> &all) {
   std::reverse(all.begin(), all.end());
@@ -1048,6 +1088,9 @@ struct ShortTransforms : OpRewritePattern<ComposeOp> {
     }
     void normal() {
       const bool along = regular.getOtherVaries();
+      // Weights with a root go into the phases of a fold; else they stay beside
+      // the transform along the lines, which are all they vary along.
+      const bool rooted = !along && !regular.getNegative();
       SmallVector<int64_t> varies;
       if (along)
         varies.push_back(regular.getOther());
@@ -1063,10 +1106,10 @@ struct ShortTransforms : OpRewritePattern<ComposeOp> {
           all.insert(all.begin(), held(true));
         return;
       }
-      all = {fold("other", !along), transform(regular.getLines()), fold("lines")};
+      all = {fold("other", rooted), transform(regular.getLines()), fold("lines")};
       if (along)
         all.insert(all.begin(), transform(regular.getOther()));
-      square(along ? held(false) : Value());
+      square(rooted ? Value() : held(false));
     }
     void forward(ArrayRef<int64_t> axes) {
       const int64_t lines = regular.getLines(), other = regular.getOther();
@@ -1121,7 +1164,7 @@ struct ShortTransforms : OpRewritePattern<ComposeOp> {
     for (bool normal : {true, false})
       for (size_t i = 0; i < all.size(); ++i) {
         auto regular = all[i].getDefiningOp<RegularOp>();
-        if (!regular)
+        if (!regular || !sizesOpen(regular))
           continue;
         FFTOp right, left;
         if (i + 1 < all.size())
@@ -1193,6 +1236,8 @@ struct SlicesTogether : OpRewritePattern<ComposeOp> {
             !(fft = around(left, bands)))
           continue;
       }
+      if (!sizesOpen(bands))
+        continue;
       const bool square = turned && i + 3 < all.size() &&
                           sameOperator(all[i + 2], bands) &&
                           sameOperator(all[i + 3], fft);
@@ -1245,6 +1290,160 @@ struct SlicesTogether : OpRewritePattern<ComposeOp> {
   }
 };
 
+/// Whether `f` does the same to every place along `axis` and leaves each where it is.
+bool alikeAlong(Value f, int64_t axis) {
+  if (auto adjoint = f.getDefiningOp<AdjointOp>())
+    f = adjoint.getInput();
+  if (rankIn(f) != rankOut(f))
+    return false;
+  auto one = [&](Value weights, int64_t before) { // these many axes are not data's
+    auto type = cast<RankedTensorType>(weights.getType());
+    const int64_t at = axis - rankOut(f) + type.getRank();
+    return at < before || type.getDimSize(at) == 1;
+  };
+  if (auto weights = f.getDefiningOp<MultiplyOp>()) {
+    ArrayRef<int64_t> sizes = sizesOf(weights);
+    const int64_t at = axis - rankOut(f) + static_cast<int64_t>(sizes.size());
+    return at < 0 || sizes[at] == 1;
+  }
+  if (auto regular = f.getDefiningOp<RegularOp>())
+    return axis != regular.getLines() && axis != regular.getOther();
+  if (auto bands = f.getDefiningOp<BandsOp>())
+    return axis != static_cast<int64_t>(bands.getAxis()) && one(bands.getWeights(), 0);
+  return false;
+}
+
+/// `F^H W R F -> F'^H W F' (G^H R G)` with `G` the transform along the axis of `R` and
+/// `F'` the one along the others: a step along the readout, there and back to samples
+/// off the grid on its ramps, is a convolution of the image.  `W`, the sampling of the
+/// lines, is alike along the readout, and may stand on either side of `R`.
+struct ReadoutConvolution : OpRewritePattern<ComposeOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(ComposeOp op,
+                                PatternRewriter &rewriter) const override {
+    SmallVector<Value> all(op.getFactors());
+    for (size_t i = 1; i + 1 < all.size(); ++i) {
+      auto step = all[i].getDefiningOp<ReadoutOp>();
+      if (!step)
+        continue;
+      const int64_t axis = step.getAxis();
+      size_t from = i, to = i + 1;
+      while (from > 0 && alikeAlong(all[from - 1], axis))
+        --from;
+      while (to < all.size() && alikeAlong(all[to], axis))
+        ++to;
+      auto transform = to < all.size() ? all[to].getDefiningOp<FFTOp>() : FFTOp();
+      if (!from || !transform || !transform.getCentered() || transform.getInverse() ||
+          !llvm::is_contained(transform.getAxes(), axis) ||
+          !isAdjointOf(all[from - 1], transform))
+        continue;
+      Location loc = transform.getLoc();
+      SmallVector<int64_t> others;
+      for (int64_t a : transform.getAxes())
+        if (a != axis)
+          others.push_back(a);
+      SmallVector<Value> made;
+      for (size_t k = from; k < to; ++k)
+        if (k != i)
+          made.push_back(all[k]);
+      if (!others.empty()) {
+        Value rest = rewriter.create<FFTOp>(loc, transform.getType(), others,
+                                            /*centered=*/true, /*inverse=*/false);
+        made.insert(made.begin(), rewriter.create<AdjointOp>(loc, rest));
+        made.push_back(rest);
+      }
+      made.push_back(rewriter.create<ConvolveOp>(step.getLoc(), transform.getType(),
+                                                 step, ValueRange(), axis));
+      all.erase(all.begin() + from - 1, all.begin() + to + 1);
+      all.insert(all.begin() + from - 1, made.begin(), made.end());
+      rewriter.replaceOpWithNewOp<ComposeOp>(op, op.getType(), all);
+      return success();
+    }
+    return failure();
+  }
+};
+
+/// `L C -> C L` for a fold `L` of other axes than the convolution `C` is along: fewer
+/// lines go through it.
+struct ConvolveFolded : RunRule {
+  ConvolveFolded(MLIRContext *context) : RunRule(context, 2) {}
+  LogicalResult replace(OpBuilder &b, ValueRange run,
+                        SmallVectorImpl<Value> &out) const override {
+    auto fold = run[0].getDefiningOp<FoldOp>();
+    auto convolve = run[1].getDefiningOp<ConvolveOp>();
+    if (!fold || !convolve)
+      return failure();
+    const int64_t first = fold.getAxis();
+    const int64_t grid = cast<RankedTensorType>(fold.getPhases().getType()).getRank();
+    if (llvm::any_of(convolve.getAxes(), [&](int64_t axis) {
+          return axis >= first && axis < first + grid;
+        }) ||
+        !convolve.getWeights().empty())
+      return failure();
+    RankedTensorType space = cast<LinopType>(run[0].getType()).getCodomain();
+    out.push_back(b.create<ConvolveOp>(
+        convolve.getLoc(), LinopType::get(b.getContext(), space, space),
+        convolve.getReadout(), ValueRange(), convolve.getAxes()));
+    out.push_back(run[0]);
+    return success();
+  }
+};
+
+/// `F^H W F C -> C'`: weights on no lattice between transforms along the other axes go
+/// into the one function of the convolution `C`.
+struct OneConvolution : OpRewritePattern<ComposeOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(ComposeOp op,
+                                PatternRewriter &rewriter) const override {
+    SmallVector<Value> all(op.getFactors());
+    for (size_t i = 2; i < all.size(); ++i) {
+      auto convolve = all[i].getDefiningOp<ConvolveOp>();
+      auto transform = all[i - 1].getDefiningOp<FFTOp>();
+      if (!convolve || !transform || !transform.getCentered() || transform.getInverse())
+        continue;
+      SmallVector<int64_t> axes(transform.getAxes());
+      if (llvm::any_of(axes, [&](int64_t a) {
+            return llvm::is_contained(convolve.getAxes(), a);
+          }))
+        continue;
+      size_t from = i - 1;
+      while (from > 0) {
+        Value f = all[from - 1];
+        if (auto adjoint = f.getDefiningOp<AdjointOp>())
+          f = adjoint.getInput();
+        if (!f.getDefiningOp<MultiplyOp>() ||
+            !llvm::all_of(convolve.getAxes(),
+                          [&](int64_t a) { return alikeAlong(f, a); }))
+          break;
+        --from;
+      }
+      if (!from || !isAdjointOf(all[from - 1], all[i - 1]))
+        continue;
+      SmallVector<Value> weights(all.begin() + from, all.begin() + i - 1);
+      llvm::append_range(weights, convolve.getWeights());
+      llvm::append_range(axes, convolve.getAxes());
+      llvm::sort(axes);
+      Value made = rewriter.create<ConvolveOp>(convolve.getLoc(), convolve.getType(),
+                                               convolve.getReadout(), weights, axes);
+      all.erase(all.begin() + from - 1, all.begin() + i + 1);
+      all.insert(all.begin() + from - 1, made);
+      rewriter.replaceOpWithNewOp<ComposeOp>(op, op.getType(), all);
+      return success();
+    }
+    return failure();
+  }
+};
+
+/// Weights over the output of the operator, or their adjoint.
+MultiplyOp diagonal(Value v) {
+  if (auto adjoint = v.getDefiningOp<AdjointOp>())
+    v = adjoint.getInput();
+  auto weights = v.getDefiningOp<MultiplyOp>();
+  return weights && rankIn(v) == rankOut(v) ? weights : MultiplyOp();
+}
+
 /// Terms that are the same product but for some weights: one product with an
 /// axis for the terms, so that coils are looped and grids are held once for
 /// all.  Frames and contrasts are this (bartorch keeps a kernel for each under
@@ -1254,13 +1453,6 @@ struct SlicesTogether : OpRewritePattern<ComposeOp> {
 struct SideBySide : OpRewritePattern<BatchOp> {
   using OpRewritePattern::OpRewritePattern;
 
-  /// Weights over the output of the operator, or their adjoint.
-  static MultiplyOp diagonal(Value v) {
-    if (auto adjoint = v.getDefiningOp<AdjointOp>())
-      v = adjoint.getInput();
-    auto weights = v.getDefiningOp<MultiplyOp>();
-    return weights && rankIn(v) == rankOut(v) ? weights : MultiplyOp();
-  }
   /// Two diagonals whose weights can lie side by side.
   static bool alike(Value a, Value b) {
     MultiplyOp x = diagonal(a), y = diagonal(b);
@@ -1325,7 +1517,7 @@ struct SideBySide : OpRewritePattern<BatchOp> {
                  repeats = op.getRepeat() && p + 1 == each.size();
       all.push_back(rewriter.create<EachOp>(each[p].front().getLoc(),
                                             each[p].front().getType(), each[p],
-                                            repeats, sums));
+                                            /*along=*/ValueRange(), repeats, sums));
     }
     rewriter.replaceOpWithNewOp<ComposeOp>(op, op.getType(), all);
     return success();
@@ -1333,23 +1525,34 @@ struct SideBySide : OpRewritePattern<BatchOp> {
 };
 
 /// Weights of each term along the samples, added up after the transform all
-/// terms have: a basis of the transform, a coefficient for each term.
+/// terms have: a basis of the transform, a coefficient for each term.  A basis
+/// that is there already, of the transform or a matrix after it, becomes one
+/// over terms and coefficients together (`sum` on the matrix).  Either keeps the
+/// weights as `along`.
 struct SumIntoSamples : RunRule {
   SumIntoSamples(MLIRContext *context) : RunRule(context, 2) {}
   LogicalResult replace(OpBuilder &b, ValueRange run,
                         SmallVectorImpl<Value> &out) const override {
     auto sum = run[0].getDefiningOp<EachOp>();
     auto each = run[1].getDefiningOp<EachOp>();
-    if (!sum || !each || !sum.getSum() || each.getSum() || each.getRepeat() ||
+    if (!sum || !each || !sum.getSum() || !sum.getAlong().empty() ||
+        !diagonal(sum.getOf().front()) || each.getSum() || each.getRepeat() ||
         each.getOf().size() != 1)
       return failure();
+    if (auto basis = each.getOf().front().getDefiningOp<MixOp>()) {
+      if (basis.getPacked() || basis.getOver())
+        return failure();
+      out.push_back(b.create<EachOp>(each.getLoc(), each.getType(), each.getOf(),
+                                     sum.getOf(), /*repeat=*/false, /*sum=*/true));
+      return success();
+    }
     auto nufft = each.getOf().front().getDefiningOp<NufftOp>();
-    if (!nufft || nufft.getBasis())
+    if (!nufft || !nufft.getAlong().empty())
       return failure();
     out.push_back(b.create<NufftOp>(
         nufft.getLoc(), nufft.getType(), nufft.getSamples(), nufft.getSizes(),
-        nufft.getAxes(), nufft.getParity(), nufft.getPeriodic(),
-        /*basis=*/true, nufft.getCentered()));
+        sum.getOf(), nufft.getAxes(), nufft.getParity(), nufft.getPeriodic(),
+        nufft.getBasis(), nufft.getCentered()));
     return success();
   }
 };
@@ -1360,8 +1563,9 @@ void mrlang::mri::populateProductRules(RewritePatternSet &patterns) {
   MLIRContext *context = patterns.getContext();
   ComposeOp::getCanonicalizationPatterns(patterns, context);
   AdjointOp::getCanonicalizationPatterns(patterns, context);
-  patterns.add<AlikeAlongAxes, CancelInverses, CoilEnergy, GatherNumbers, IntoUnits,
-               KernelsIntoMaps, OwnNormal, ShortTransforms, SlicesTogether, SideBySide,
+  patterns.add<AlikeAlongAxes, CancelInverses, CoilEnergy, ConvolveFolded, GatherNumbers,
+               IntoUnits, KernelsIntoMaps, OneConvolution, OwnNormal, ReadoutConvolution,
+               ShortTransforms, SlicesTogether, SideBySide,
                SumIntoSamples, WeightsAround, CarryWeights, ZeroProduct>(context);
   populateSumRules(patterns);
 }

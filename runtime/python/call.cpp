@@ -18,6 +18,7 @@
 
 #include "list.h"
 #include "planner.h"
+#include "../common/indexed_lines.h"
 
 #ifdef _WIN32
 #define MRLANG_EXPORT extern "C" __declspec(dllexport)
@@ -389,6 +390,12 @@ PyObject *attempt(const Plan &plan, PyObject *x) {
   return plan.run(x, nullptr, false, false);
 }
 
+/// Whether `attempt` would run the kernels.
+PyObject *takes(const Plan &plan, PyObject *x) {
+  const int yes = plan.plain(x);
+  return yes < 0 ? nullptr : PyBool_FromLong(yes);
+}
+
 /// (function, arguments, where the output's begin, the output's shape, the
 /// function that stands in for a line kernel or 0, whether it is one, the settings of
 /// the line kernel's library or 0)
@@ -489,6 +496,7 @@ PyMethodDef launch_methods[] = {
                        "to it with add, or another array comes back"),
     python<attempt>("attempt", "attempt(x): the same with every condition checked; None if one is "
                                "not met"),
+    python<takes>("takes", "takes(x): whether every condition of attempt is met"),
     {nullptr, nullptr, 0, nullptr}};
 
 PyType_Slot launch_slots[] = {
@@ -533,6 +541,8 @@ PyMethodDef functions[] = {
                                                 "slots): bytes"),
     answers<mrlang::pieces::cuts>("cuts", "cuts(between, kernels): where a product is cut into "
                                           "pieces that have a kernel"),
+    answers<mrlang::pieces::waists>("waists", "waists(between, ends): where a product is cut "
+                                    "so that no more than its ends lies in between"),
     answers<mrlang::cost::accepted>("accepted", "accepted(held, reference, budget)"),
     answers<mrlang::cost::columned>("columned", "columned(coils, image, card): whether a few places of the "
                                                 "readout go through all coils"),
@@ -547,21 +557,30 @@ PyMethodDef functions[] = {
     answers<mrlang::cost::divided>("divided", "divided(spatial, rank, real, item, count, maps, "
                                               "budget, lean): axes"),
     answers<mrlang::cost::model_apart>("model_apart", "model_apart(points, budget)"),
+    answers<mrlang::cost::series_apart>("series_apart", "series_apart(card, points)"),
+    answers<mrlang::cost::alone_at_once>("alone_at_once", "alone_at_once(places, plane, coils, "
+                                                          "count, threads, budget, asked)"),
     answers<mrlang::cost::sets_apart>("sets_apart", "sets_apart(points, budget)"),
     answers<mrlang::cost::segments_stacked>("segments_stacked", "segments_stacked(segments, "
-                                                                "samples, voxels, axes, budget)"),
+                                                                "samples, voxels, axes, budget, card)"),
     answers<mrlang::cost::segments_in_cache>("segments_in_cache", "segments_in_cache(segments, "
-                                                                  "points)"),
+                                                                  "points, budget, card)"),
     python<arrange_places>("places", "places(products, priors, terms, solve, asked, order): which of "
                                      "the products, and so many places at a time; 0 for all"),
-    python<arrange_ordered>("ordered", "ordered(product, priors, solve, trips, order, gathered): 0 "
-                                       "as they lie, 1 with a copy of the maps, 2 gathering them"),
-    answers<mrlang::cost::items_at_once>(
-        "items_at_once", "items_at_once(card, items, each, whole, beside, vectors, threads, "
-                         "asked): of a solve; 0 for all"),
-    answers<mrlang::cost::lent_on_card>("lent_on_card", "lent_on_card(applications)"),
-    answers<mrlang::cost::copied_on_card>("copied_on_card",
-                                          "copied_on_card(applications, copy, points, spare)"),
+    python<arrange_apart>("apart_on_card", "apart_on_card(product, solve, whole, few, size, maps, "
+                                           "terms, memory, turns): whether a card solves for so many "
+                                           "places at a time, by the seconds of a product"),
+    python<arrange_ordered>("ordered", "ordered(product, solve, order): whether a solve on a "
+                                       "processor has its axes in the order of the product"),
+    answers<mrlang::arrange::open>("may_part", "may_part(applications, asked): whether a solve "
+                                               "may go a few places at a time at all"),
+    python<arrange_items>("items", "items(count, each, whole, solve, asked): so many frames, "
+                                   "phases or contrasts at a time; 0 for all"),
+    python<arrange_fits>("fits", "fits(product, solve, asked, order): so many places of a fit "
+                                 "of a signal model at a time; 0 for all"),
+    python<arrange_turned>("turned_on_card", "turned_on_card(applications, copy, points, spare, "
+                                             "copies, lend, asked): the maps as they lie, 1 with "
+                                             "a copy of them, 2 turned where they lie"),
     answers<mrlang::cost::line>("line", "line(n, library): nanoseconds a point"),
     answers<mrlang::cost::zero_filled>("zero_filled", "zero_filled(n, library): a length"),
     answers<mrlang::cost::by_sets>("by_sets", "by_sets(spatial, whole, library): nanoseconds"),
@@ -615,6 +634,14 @@ PyMethodDef functions[] = {
     answers<host::coils_at_once>("coils_at_once", "coils_at_once(each, coils, threads, whole, "
                                                   "target)"),
     answers<host::groups>("groups", "groups(coils, some): how many calls take how many"),
+    answers<mrlang::indexed::admit>("indexed_lines_admit", "indexed_lines_admit: whether the "
+                                                                     "acquired-line schedule saves memory"),
+    python<indexed_lines_pays>("indexed_lines_pays", "indexed_lines_pays(phase encodes, sampling, "
+                                                     "machine): whether it is faster on a card"),
+    answers<mrlang::indexed::canonicalize>("indexed_lines_table", "indexed_lines_table: canonicalize "
+                                                                 "sampled phase indices and weights"),
+    answers<readout_convolution>("readout_convolution", "readout_convolution(matrix, n, length, out): "
+                                                        "whether a readout's step is a convolution"),
     {nullptr, nullptr, 0, nullptr}};
 
 PyModuleDef definition = {PyModuleDef_HEAD_INIT,

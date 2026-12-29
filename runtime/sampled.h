@@ -78,4 +78,69 @@ MRLANG_SAMPLED_FN cx scatter(const Problem &p, int64_t c, int64_t r, int64_t u, 
   return acc;
 }
 
+
+// The packed Hermitian function of S^H diag(w) S, one matrix at every
+// reached place and readout point. As in bartorch grid_kernel/grid_compress
+// (src/csrc/ops/grid.c), accumulate only entries which reach this place.
+// The extra diagonal can vary over any of the sample/readout axes but not
+// over coils. Read it by its strides, without writing the broadcast out.
+constexpr int GRAM_AXES = 8; // the compiler's maximum elementary tensor rank
+
+struct GramProblem {
+  const cx *weights, *basis;
+  const float *between;
+  const void *reached, *start, *entries;
+  void *out;
+  int32_t *table;  // null: dense. Otherwise index of the matrix at each voxel.
+  int64_t places, readout, frames, shots, coefficients, U;
+  int64_t sizes[GRAM_AXES], strides[GRAM_AXES];
+  int32_t entry_rank, rank, real, wide;
+};
+
+MRLANG_SAMPLED_FN int64_t weight_at(const GramProblem &p, int64_t e, int64_t x) {
+  int64_t at = 0;
+  for (int d = p.rank - 1; d >= p.entry_rank; --d) {
+    at += (x % p.sizes[d]) * p.strides[d];
+    x /= p.sizes[d];
+  }
+  for (int d = p.entry_rank - 1; d >= 0; --d) {
+    at += (e % p.sizes[d]) * p.strides[d];
+    e /= p.sizes[d];
+  }
+  return at;
+}
+
+template <class Index>
+MRLANG_SAMPLED_FN void gram(const GramProblem &p, int64_t pair, int64_t u,
+                            int64_t x) {
+  int64_t j = 0, i = pair;
+  // Upper triangle, in the same order as Mix(packed=True).
+  while (i > j)
+    i -= ++j;
+  const auto *start = static_cast<const Index *>(p.start);
+  const auto *entries = static_cast<const Index *>(p.entries);
+  const auto *reached = static_cast<const Index *>(p.reached);
+  cx sum = {0.f, 0.f};
+  for (int64_t q = start[u]; q < start[u + 1]; ++q) {
+    const int64_t e = entries[q], t = e / p.shots;
+    const cx w = p.weights ? p.weights[e] : cx{1.f, 0.f};
+    const float energy = (w.re * w.re + w.im * w.im) * p.between[weight_at(p, e, x)];
+    cx v = {1.f, 0.f};
+    if (p.basis)
+      v = mulc(p.basis[t * p.coefficients + j], p.basis[t * p.coefficients + i]);
+    sum.re += energy * v.re;
+    sum.im += energy * v.im;
+  }
+  const int64_t voxel = reached[u] * p.readout + x;
+  const int64_t kept = u * p.readout + x;
+  const int64_t at = p.table ? pair * p.U * p.readout + kept
+                             : pair * p.places * p.readout + voxel;
+  if (p.real)
+    static_cast<float *>(p.out)[at] = sum.re;
+  else
+    static_cast<cx *>(p.out)[at] = sum;
+  if (p.table && pair == 0)
+    p.table[voxel] = int32_t(kept);
+}
+
 }  // namespace mrlang_sampled

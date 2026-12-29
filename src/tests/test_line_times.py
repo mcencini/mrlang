@@ -96,13 +96,14 @@ def test_a_gradient_reaches_the_image():
 
 
 @pytest.mark.parametrize("known", [False, True])
-@pytest.mark.parametrize("kind", ["lattice", "together"])
+@pytest.mark.parametrize("kind", ["lattice", "one slice", "together"])
 def test_a_solve_goes_a_few_places_at_a_time(kind, known, monkeypatch):
     E, f, times = case(kind)
     monkeypatch.setitem(_line_times.TOGETHER, "cpu", 1)
     P = mr.Identity(E.ishape)
     if known:
-        P = mr.RealImage(torch.polar(torch.ones(E.ishape), torch.randn(E.ishape)))
+        angle = torch.randn(E.ishape, generator=torch.Generator().manual_seed(2))
+        P = mr.RealImage(torch.polar(torch.ones(E.ishape), angle))
     A = mr.FieldCorrected(E, f, times[:, None]) @ P
     b = A.H(A(cplx(*E.ishape, seed=1)))
     brought = []
@@ -119,6 +120,23 @@ def test_a_solve_goes_a_few_places_at_a_time(kind, known, monkeypatch):
     got = mr.fista(A.N, b, prior, step=step, iters=10)
     want = mr.fista(lambda v: A.H(A(v)), b, prior, step=step, iters=10)
     assert off(got, want) < 1e-5
+    exact = {"rho": 5.0, "cg_iters": 60, "cg_tol": 1e-6}
+    # The primal-dual steps at a length that is given: else it is of the largest
+    # eigenvalue as twelve products find it, up to 4 % too low for these small images
+    # and closer for places than for the whole.
+    step = 0.9 / float(mr.max_eig(A.N, b))
+
+    def primal_dual(N, b, prior, iters):
+        block = mr.PRIDUBlock(prior, step=step, eigen=False)
+        return mr.FixedPoint(block, iters, 0.0)(N, b)
+
+    for solve, how in ((mr.admm, exact), (primal_dual, {})):
+        brought.clear()
+        got = solve(A.N, b, prior, iters=5, **how)
+        assert brought
+        monkeypatch.setenv("MRLANG_PLACES", "0")
+        assert off(got, solve(A.N, b, prior, iters=5, **how)) < 1e-5
+        monkeypatch.delenv("MRLANG_PLACES")
 
 
 @pytest.mark.parametrize("along", ["lines", "samples"])

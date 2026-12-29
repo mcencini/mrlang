@@ -5,9 +5,10 @@ import types
 
 import card_on_host
 import mrlang as mr
+import numpy as np
 import pytest
 import torch
-from mrlang import _infimal, _native
+from mrlang import _infimal, _native, _tape
 from mrlang._runtime import solver_library
 from test_algebra import cplx, rel
 from test_infimal import pairs
@@ -42,11 +43,12 @@ def card(library, monkeypatch):
 
         return call
 
-    solvers = {"mrlang_cpu_layer": on_card("layer")}
+    there = types.SimpleNamespace(**vars(solver_library("cpu")))
+    there.mrlang_cpu_layer = on_card("layer")
+    there.mrlang_cpu_lanczos = solver_library("cpu").mrlang_cpu_lanczos
 
     def run(solve):
         with monkeypatch.context() as patch, torch.no_grad():
-            there = types.SimpleNamespace(**solvers)
             patch.setattr(_native, "solver_library", lambda kind, wide=False: there)
             out = solve()
         assert calls
@@ -106,6 +108,98 @@ def test_bounds(card, solver, which):
     assert rel(got, want) < 1e-6 and rel(want, b) > 0.1
 
 
+@pytest.mark.parametrize("prior", ["TotalVariation", "TotalGeneralizedVariation"])
+def test_sums_with_a_second_result(card, monkeypatch, prior):
+    """An image and its extrapolation from the last one, made in one pass."""
+    size = 9, 14, 12
+    maps, mask = cplx(3, *size, seed=1), cplx(*size, seed=2).real > 0
+    b = mr.Sense(maps, mask=mask).N(cplx(*size, seed=3))
+
+    def solve():  # with a plan of its own
+        N = mr.Sense(maps, mask=mask).N
+        return mr.pridu(N, b, getattr(P, prior)((-3, -2, -1), 0.05), step=0.9, iters=7)
+
+    want = solve()
+    monkeypatch.setattr(_tape, "_on_card", lambda device: True)
+    assert rel(card(solve), want) < 2e-6 and rel(want, b) > 0.1
+
+
+def smooth(prior, size):
+    axes = tuple(range(-len(size), 0))
+    if prior == "each direction":
+        return P.TotalVariation(axes, 0.05, isotropic=False)
+    if prior == "by place":
+        where = torch.rand(size, generator=torch.Generator().manual_seed(4))
+        return P.TotalVariation(axes, 0.05, where=where)
+    return getattr(P, prior)(axes, 0.05)
+
+
+@pytest.mark.parametrize("stored", [False, True])
+@pytest.mark.parametrize("size", [(12, 10), (6, 9, 8)])
+@pytest.mark.parametrize(
+    "prior",
+    ["TotalVariation", "TotalGeneralizedVariation", "each direction", "by place"],
+)
+def test_the_gradient_of_a_primal_dual_solve(card, monkeypatch, prior, size, stored):
+    """Whose derivatives of shrinkages are taken in the pass that makes what they are
+    applied to, at a point in halves (``stored``) or not."""
+    maps, mask = cplx(3, *size, seed=1), cplx(*size, seed=2).real > 0
+    b = mr.Sense(maps, mask=mask).N(cplx(*size, seed=3))
+    monkeypatch.setattr(_tape, "_HALVED", 0 if stored else 1 << 40)
+
+    def solve():
+        N, at = mr.Sense(maps, mask=mask).N, b.clone().requires_grad_()
+        with torch.enable_grad():
+            x = mr.pridu(N, at, smooth(prior, size), step=0.9, iters=9)
+            return torch.autograd.grad(x.abs().square().sum(), at)[0]
+
+    want = solve()
+    monkeypatch.setattr(_tape, "_on_card", lambda device: True)
+    # Halves alone move the gradient by 2e-5 either way.  Where a number lies between
+    # two of them, its last bit in single precision says which it becomes.
+    limit = 5e-5 if stored else 5e-6
+    assert rel(card(solve), want) < limit and rel(want, 2 * b) > 0.1
+
+
+@pytest.mark.parametrize("axes", [(0, 1, 2), (1, 2), (0, 2)])
+@pytest.mark.parametrize("prior", ["TotalVariation", "TotalGeneralizedVariation"])
+def test_threads_that_take_several_voxels(card, monkeypatch, prior, axes):
+    """More voxels than a launch has threads: each finds its next one's neighbours by a
+    fixed step along every axis."""
+    size = (47, 45, 43)
+    assert np.prod(size) > 256 * 256
+    maps = cplx(1, *size, seed=1)
+    maps = maps / maps.abs()
+    N = mr.Sense(maps, mask=cplx(*size, seed=2).real > 0).N
+    b = N(cplx(*size, seed=3))
+
+    def solve():
+        return mr.pridu(N, b, getattr(P, prior)(axes, 0.05), step=0.9, iters=4)
+
+    want = solve()
+    monkeypatch.setattr(_tape, "_on_card", lambda device: True)
+    assert rel(card(solve), want) < 5e-6 and rel(want, b) > 0.1
+
+
+def test_two_sums_before_a_linear_solve(card, monkeypatch):
+    """One pass where there were two: the solve behind them moves up in the list."""
+    size, axes = (6, 9, 8), (-3, -2, -1)
+    maps, mask = cplx(3, *size, seed=1), cplx(*size, seed=2).real > 0
+    b = mr.Sense(maps, mask=mask).N(cplx(*size, seed=3))
+
+    def solve():
+        N, at = mr.Sense(maps, mask=mask).N, b.clone().requires_grad_()
+        prior = P.Average(P.LocallySparse(axes, 0.03, block=(2, 3, 2)), P.L1(0.05))
+        with torch.enable_grad():
+            block = mr.ADMMBlock(prior, rho=0.5, cg_iters=30, cg_tol=1e-7)
+            x = mr.Unrolled(block, 5)(N, at)
+            return torch.autograd.grad(x.abs().square().sum(), at)[0]
+
+    want = solve()
+    monkeypatch.setattr(_tape, "_on_card", lambda device: True)
+    assert rel(card(solve), want) < 5e-6 and rel(want, 2 * b) > 0.1
+
+
 def test_a_series_of_different_operators(card):
     size = 24, 20
     maps = cplx(3, *size, seed=1)
@@ -134,3 +228,78 @@ def test_what_lies_between_the_transforms_of_an_infimal_convolution(
             got = mr.cg(op, b, iters=3, tol=0.0, lam=1.0)
         want = mr.cg(op._apply_native, b, iters=3, tol=0.0, lam=1.0)
         assert rel(got, want) < 2e-6, op
+
+
+@pytest.fixture(scope="module")
+def wavelet(tmp_path_factory):
+    return card_on_host.library("wavelet", tmp_path_factory.mktemp("wavelet"))
+
+
+@pytest.mark.parametrize("ahead", [False, True])
+@pytest.mark.parametrize(
+    "shape, axes, family, edges, joint, levels, randshift",
+    [
+        ((32, 34), (0, 1), "dau2", "mirror", (), None, True),
+        ((2, 32, 32), (1, 2), "haar", "periodic", (0,), None, True),
+        ((32, 36), (0, 1), "db4", "mirror", (), 2, False),
+        ((32, 32), (0, 1), "cdf44", "periodic", (), 2, False),
+        ((20, 32), (0, 1), "cdf44", "mirror", (), 2, True),
+        ((16, 16, 16), (0, 1, 2), "db2", "mirror", (), 2, True),
+        ((18, 72), (0, 1), "dau2", "mirror", (), None, False),
+    ],
+)
+def test_a_wavelet_slope_keeps_its_point(
+    card,
+    wavelet,
+    monkeypatch,
+    ahead,
+    shape,
+    axes,
+    family,
+    edges,
+    joint,
+    levels,
+    randshift,
+):
+    """Repeatedly apply the same linearized step, with its point kept."""
+    g = torch.Generator().manual_seed(740178)
+    b, point = (
+        torch.randn(shape, dtype=torch.complex64, generator=g) for _ in range(2)
+    )
+    kept = point.clone()
+    N = mr.Identity(shape)
+
+    def solve():
+        prior = P.Wavelet(
+            axes,
+            0.6,
+            joint,
+            family=family,
+            edges=edges,
+            levels=levels,
+            seed=3,
+            randshift=randshift,
+        )
+        return mr.fista(N, b, P.Slope(prior, point, ahead), step=0.4, iters=3)
+
+    want = solve()
+    assert torch.equal(point, kept)
+    native = _native.ProxStep._wavelet
+    calls = []
+
+    def step(self, *args):
+        native(self, *args)
+        if self.native:
+            self.c.function = card_on_host.ctypes.cast(
+                wavelet.mrlang_cuda_wavelet, card_on_host.ctypes.c_void_p
+            )
+            self.c.levels = card_on_host.ctypes.cast(
+                wavelet.mrlang_cuda_wavelet_levels, card_on_host.ctypes.c_void_p
+            )
+            calls.append(1)
+
+    monkeypatch.setattr(_native.ProxStep, "_wavelet", step)
+    got = card(solve)
+    assert calls
+    assert torch.equal(point, kept), (rel(point, kept), rel(got, want))
+    assert rel(got, want) < 2e-6

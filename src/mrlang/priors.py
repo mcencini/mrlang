@@ -26,9 +26,10 @@ from collections.abc import Callable, Sequence
 import torch
 import torch.autograd.forward_ad as fwAD
 
-from . import _stream
-from ._autograd import LINEAR, Linearized, plain, recorded
+from . import _native, _stream
+from ._autograd import LINEAR, Linearized, plain, recorded, tracked
 from ._denoiser import Denoiser
+from ._dictionary import Dictionary, Projected
 from ._field import Strained
 from ._infimal import Pair
 from ._linop import Gradient, LinearOperator
@@ -47,6 +48,7 @@ from ._priors import (
     singular_values,
 )
 from ._runtime import block_transform_library
+from ._similar import Search, Shrunk
 from ._smooth import proximal
 from ._solvers import soft_threshold
 from ._wavelet import AnyWavelet
@@ -60,8 +62,10 @@ __all__ = [
     "TotalGeneralizedVariation",
     "LocallyLowRank",
     "LocallySparse",
+    "SimilarPatches",
     "NonNegative",
     "RealAbove",
+    "InDictionary",
     "Successive",
     "Average",
     "Parts",
@@ -97,10 +101,80 @@ def _weight(w: float | torch.Tensor) -> float | torch.Tensor:
     return w if isinstance(w, torch.Tensor) else float(w)
 
 
+def _where(w: torch.Tensor | None) -> torch.Tensor | None:
+    """Factors of a weight as the kernels read them: those that are true or false in
+    16 bits, others as they are given."""
+    if w is None:
+        return None
+    if w.requires_grad:
+        raise ValueError("where: there is no gradient by these factors, only by weight")
+    if w.is_complex():
+        raise TypeError("where: factors are real numbers from 0 to 1")
+    if w.dtype not in (torch.float32, torch.bfloat16):
+        w = w.to(torch.bfloat16 if w.dtype == torch.bool else torch.float32)
+    low, high = (float(v) for v in w.aminmax())
+    if not 0.0 <= low <= high <= 1.0:
+        raise ValueError(f"where: factors from 0 to 1, not from {low:g} to {high:g}")
+    return w
+
+
+class _Placed:
+    """A soft threshold that may be a part of its weight, ``where``, in each place."""
+
+    where: torch.Tensor | None = None
+
+    def _factors(self, shape, joint) -> torch.Tensor:
+        """See ``_native.factors``; kept for the next step."""
+        made = self.__dict__.setdefault("_written", {})
+        if shape not in made:
+            made.clear()
+            made[shape] = _native.factors(self.where, shape, joint)
+        return made[shape]
+
+    def _on_device(self, device: torch.device):
+        """This prior with its factors on ``device``."""
+        if self.where is None or self.where.device == device:
+            return self
+        kept = self.__dict__.get("_there")
+        if kept is None or kept.where.device != device:
+            kept = copy.copy(self)
+            kept.__dict__.pop("_written", None)
+            kept.where = self.where.to(device)
+            self._there = kept
+        return kept
+
+    def _mean(self) -> float:
+        """How large the factors are on average, for ADMM's choice of ``rho``."""
+        if self.where is None:
+            return 1.0
+        if "_average" not in self.__dict__:
+            self._average = float(self.where.mean(dtype=torch.float32))
+        return self._average
+
+    def _placed(self, size: torch.Tensor, joint) -> torch.Tensor:
+        """The magnitudes ``size``, without their joint axes, times the factors."""
+        if self.where is None:
+            return size
+        rank = size.dim() + len(joint)
+        w = self.where.reshape((1,) * (rank - self.where.dim()) + self.where.shape)
+        return size * w.squeeze(joint).to(size.device, size.dtype)
+
+
 def _magnitude(x: torch.Tensor, joint_axes: tuple[int, ...]) -> torch.Tensor:
     if joint_axes:
         return torch.linalg.vector_norm(x, dim=joint_axes)
     return x.abs()
+
+
+def _applied(prior, v: torch.Tensor, step) -> torch.Tensor | None:
+    """The proximal step of ``prior`` in the memory of ``v``, by the kernels that a
+    solve runs; None where a derivative is recorded or there are none."""
+    from . import _loops
+
+    weight = getattr(prior, "prior", prior).weight
+    if tracked(v) or recorded(step, weight) or v.dtype != torch.complex64:
+        return None
+    return _loops.applied(prior, v.resolve_conj().contiguous(), step)
 
 
 class Prior:
@@ -231,26 +305,36 @@ class Prior:
         return f"{type(self).__name__}({inside})"
 
 
-class L1(Prior):
+class L1(_Placed, Prior):
     """``weight * ||x||_1``.  Entries along ``joint_axes`` are kept or
-    shrunk together, as one 2-norm."""
+    shrunk together, as one 2-norm.  ``where``: factors of the weight from 0 to 1, or
+    true and false, that broadcast with the image."""
 
     _named = ("joint_axes",)
 
     def __init__(
-        self, weight: float | torch.Tensor, joint_axes: int | Sequence[int] = ()
+        self,
+        weight: float | torch.Tensor,
+        joint_axes: int | Sequence[int] = (),
+        *,
+        where: torch.Tensor | None = None,
     ) -> None:
         self.weight = _weight(weight)
         self.joint_axes = _axes(joint_axes)
+        self.where = _where(where)
+
+    def moved(self, order):
+        return super().moved(order) if self.where is None else None
 
     def prox(self, v, step):
-        return soft_threshold(v, self.weight * step, self.joint_axes)
+        return soft_threshold(v, self.weight * step, self.joint_axes, self.where)
 
     def _strength(self, shape):
-        return self._thresholds(shape, self.joint_axes)
+        return self._mean() * self._thresholds(shape, self.joint_axes)
 
     def __call__(self, x):
-        return self.weight * _magnitude(x, self.joint_axes).sum()
+        joint = tuple(a % x.dim() for a in self.joint_axes)
+        return self.weight * self._placed(_magnitude(x, joint), joint).sum()
 
 
 class L2(Prior):
@@ -334,6 +418,9 @@ class Wavelet(Prior):
         return torch.randint(0, 2**W.levels, n, generator=self._generator).tolist()
 
     def prox(self, v, step):
+        made = _applied(self, v, step)
+        if made is not None:
+            return made
         W = self.wavelet(v.shape)
         shifts = None
         if self.randshift:
@@ -358,7 +445,7 @@ class Wavelet(Prior):
         return self.weight * _magnitude(c, self.joint_axes).sum()
 
 
-class TotalVariation(Prior):
+class TotalVariation(_Placed, Prior):
     """``weight * sum_r ||(grad x)_r||_2``: isotropic total variation over
     ``axes``.  Its transform is ``Gradient``, so it needs ``admm``.
 
@@ -367,6 +454,11 @@ class TotalVariation(Prior):
 
     ``scales`` multiplies the differences along each of ``axes``, as BART's
     ``--tvscales``: a large one for time makes changes in time dear.
+
+    ``where`` keeps edges that are known: factors of the weight from 0 to 1, or true
+    and false, one for each voxel, or with ``isotropic=False`` one for each direction
+    too, ``(len(axes), *image)``.  ``mr.tools.smooth_where`` takes them from an
+    anatomical image.
     """
 
     _named = ("axes", "joint_axes")
@@ -379,8 +471,10 @@ class TotalVariation(Prior):
         *,
         isotropic: bool = True,
         scales: Sequence[float] | None = None,
+        where: torch.Tensor | None = None,
     ) -> None:
         self.axes = _axes(axes)
+        self.where = _where(where)
         self.scales = _scales(scales, self.axes)
         self.weight = _weight(weight)
         self.joint_axes = _axes(joint_axes)
@@ -401,14 +495,19 @@ class TotalVariation(Prior):
     _rescaled = _rescaled
 
     def prox(self, v, step):
-        return soft_threshold(v, self.weight * step, self._joint(v.dim()))
+        joint = self._joint(v.dim())
+        return soft_threshold(v, self.weight * step, joint, self.where)
+
+    def moved(self, order):
+        return super().moved(order) if self.where is None else None
 
     def _strength(self, shape):
-        return self._thresholds(shape, self.joint_axes)
+        return self._mean() * self._thresholds(shape, self.joint_axes)
 
     def __call__(self, x):
         d = self.transform(x.shape)(x)
-        return self.weight * _magnitude(d, self._joint(d.dim())).sum()
+        joint = self._joint(d.dim())
+        return self.weight * self._placed(_magnitude(d, joint), joint).sum()
 
 
 class TotalGeneralizedVariation(Prior):
@@ -972,26 +1071,218 @@ class LocallySparse(_OnBlocks):
 STEPS = Wavelet, LocallyLowRank, LocallySparse
 
 
-class Tangent(Prior):
+class SimilarPatches(Prior):
+    """Low rank among similar patches of the image, wherever they are: PROST and HD-
+    PROST (Bustin et al., Magn Reson Med 81:102 and 81:3705, 2019).
+
+    Around every ``step``-th voxel along each of ``axes``, a patch of ``block`` voxels
+    is compared with those at most ``search`` voxels away. The ``similar`` nearest ones,
+    with all of their ``joint_axes`` (contrasts, shots, coefficients; every axis not in
+    ``axes`` by default), are made low-rank twice: as a matrix with a row for each
+    patch, and as one with a row for each joint entry. A voxel is the mean over all
+    patches that it is in. One joint entry is allowed: a single image is denoised by its
+    similar patches. Axes in neither are treated independently.
+
+    Patches are looked for anew in every step. ``like`` is an image to compare them in
+    instead, ``(*space)`` or ``(channels, *space)`` with the axes of ``space`` in the
+    order of ``axes``: a reconstruction from before, or a contrast with little noise.
+    Then they are looked for once, and the step is the same function every time.
+
+    ``weight`` times ``step`` is about the noise of a voxel that is removed: the two
+    thresholds are that times ``sqrt(m) + sqrt(n)`` for a matrix of ``m`` by ``n``, the
+    largest singular value of such noise. Singular values are lowered, as in
+    ``LocallyLowRank``; the papers cut them off, along the patch's voxels as well.
+
+    The derivative is the one where every patch keeps its place.
+    """
+
+    _symmetric = False  # one shrinkage follows the other
+
+    def __init__(
+        self,
+        axes: int | Sequence[int],
+        weight: float | torch.Tensor,
+        joint_axes: int | Sequence[int] | None = None,
+        *,
+        block: int | Sequence[int] = 5,
+        similar: int = 20,
+        search: int | Sequence[int] = 7,
+        step: int = 3,
+        like: torch.Tensor | None = None,
+    ) -> None:
+        self.axes, self.weight = _axes(axes), _weight(weight)
+        self.joint_axes = None if joint_axes is None else _axes(joint_axes)
+        self.block, self.search = (
+            (v,) * len(self.axes) if isinstance(v, int) else tuple(map(int, v))
+            for v in (block, search)
+        )
+        for v in (self.block, self.search):
+            if len(v) != len(self.axes):
+                raise ValueError(f"{len(v)} sides for the axes {self.axes}")
+        self.similar, self.step, self.like = int(similar), int(step), like
+        self._searches: dict[tuple, Search] = {}
+        self._found: dict[tuple, list[torch.Tensor]] = {}
+
+    def moved(self, order):
+        other, rank = copy.copy(self), len(order)
+        for name in ("axes", "joint_axes"):
+            if (axes := getattr(self, name)) is not None:
+                setattr(other, name, tuple(order.index(a % rank) for a in axes))
+        other._searches, other._found = {}, {}
+        return other
+
+    def _joint(self, shape) -> list[int]:
+        axes = [a % len(shape) for a in self.axes]
+        if self.joint_axes is None:
+            return [a for a in range(len(shape)) if a not in axes]
+        return [a % len(shape) for a in self.joint_axes]
+
+    def _search(self, shape) -> Search:
+        shape = tuple(shape)
+        if shape not in self._searches:
+            how = self.block, self.search, self.step, self.similar
+            search = Search(shape, self.axes, self._joint(shape), *how)
+            self._searches[shape] = search
+        return self._searches[shape]
+
+    def _widths(self, search: Search) -> tuple[float, float]:
+        """The two thresholds for one of 1."""
+        K, L, V = search.similar, search.entries, math.prod(search.side)
+        return K**0.5 + (L * V) ** 0.5, L**0.5 + (K * V) ** 0.5
+
+    def _strength(self, shape):
+        search = self._search(shape)
+        entries = search.similar * search.entries * math.prod(search.side)
+        # Twice the ``rho`` of single entries, as in LocallyLowRank.
+        return 2**0.5 * float(self.weight) * sum(self._widths(search)) / entries**0.5
+
+    def _compared(self, search: Search, device) -> torch.Tensor | None:
+        """``like`` as real channels."""
+        if self.like is None:
+            return None
+        like, space = self.like.detach(), [search.shape[a] for a in search.axes]
+        if like.dim() == len(space):
+            like = like[None]
+        if list(like.shape[1:]) != space:
+            raise ValueError(f"like: (channels, {space}), not {tuple(like.shape)}")
+        if like.is_complex():
+            like = torch.cat([like.real, like.imag])
+        return like.to(device, torch.float32).contiguous()
+
+    def _places(self, search: Search, device) -> list[torch.Tensor] | None:
+        """Where the patches are that belong together, if ``like`` says so."""
+        if self.like is None:
+            return None
+        if (search.shape, device) not in self._found:
+            found = search.places(device)
+            space = [search.shape[a] for a in search.axes]
+            # Without a threshold the image itself is not read.
+            blank = torch.zeros((), dtype=torch.complex64, device=device).expand(space)
+            axes = range(blank.dim())
+            how = search.side[-len(axes) :], search.reach[-len(axes) :]
+            alone = Search(blank.shape, axes, (), *how, search.step, search.similar)
+            alone.run(
+                blank, (0.0, 0.0), like=self._compared(search, device), places=[found]
+            )
+            self._found[search.shape, device] = [found] * search.images()
+        return self._found[search.shape, device]
+
+    def prox(self, v, step):
+        if v.dtype != torch.complex64:
+            wide = v.to(torch.complex64)
+            out = self.prox(wide, step)
+            return (out if v.is_complex() else out.real).to(v.dtype)
+        search, t = self._search(v.shape), self.weight * step
+        widths, places = self._widths(search), self._places(search, v.device)
+        if recorded(v, t):
+            return Shrunk.apply(v, t, search, widths, None, places)
+        x = v.resolve_conj()
+        if not float(t) > 0:
+            return x
+        thresholds = [float(t) * w for w in widths]
+        search.run(x, thresholds, places=places, known=places is not None)
+        return x
+
+    @torch.no_grad()
+    def __call__(self, x):
+        """The singular values of all groups of patches where they are now, over the
+        number of patches that a voxel is in on average."""
+        x = x.to(torch.complex64).resolve_conj().contiguous()
+        search = self._search(x.shape)
+        places = self._places(search, x.device)
+        if places is None:
+            places = [search.places(x.device) for _ in range(search.images())]
+            search.run(x, (0.0, 0.0), places=places)
+        a, b = self._widths(search)
+        values, space = 0.0, math.prod(search.n)
+        image = x.permute(*search.rest, *search.joint, *search.axes)
+        image = image.reshape(search.images(), search.entries, space)
+        for one, found in zip(image, places, strict=True):
+            for at in search.voxels(found):
+                group = one[:, at]  # joint entries, references, patches, voxels
+                rows = group.permute(1, 2, 0, 3).flatten(2)
+                values = values + a * torch.linalg.svdvals(rows).sum()
+                rows = group.permute(1, 0, 2, 3).flatten(2)
+                values = values + b * torch.linalg.svdvals(rows).sum()
+        patches = math.prod(places[0].shape) * math.prod(search.side)
+        return self.weight * values * (space / patches)
+
+
+class Tangent(_Placed, Prior):
     """The derivative of soft thresholding at ``point``, in the place of the
     proximal step it is the derivative of: what a solver runs with when it
     solves for a gradient.  Not a prior by itself."""
 
     def __init__(
-        self, point: torch.Tensor, weight: float | torch.Tensor, joint_axes=()
+        self,
+        point: torch.Tensor,
+        weight: float | torch.Tensor,
+        joint_axes=(),
+        where: torch.Tensor | None = None,
+        after: float | None = None,
+        halves: bool = True,
     ) -> None:
-        self.point, self.weight, self.joint_axes = point, float(weight), joint_axes
+        """``after``: ``point`` is what a step of that size returned instead, and is
+        kept in half precision, unless ``halves`` is false.  Its zeros are the entries
+        below the threshold, which no rounding changes; those of a rounded argument
+        could cross it."""
+        self.shape, self.after = tuple(point.shape), after
+        #: What is kept: the point, or its halves and their unit.
+        self.kept, self.unit = point, 0.0
+        if after is not None and halves:
+            self.kept, self.unit = _native.in_halves(point)
+        self.weight, self.joint_axes, self.where = float(weight), joint_axes, where
+
+    @property
+    def point(self) -> torch.Tensor:
+        if self.after is None:
+            return self.kept
+        z = _native.from_halves(self.kept, self.unit) if self.unit else self.kept
+        size, t = z.abs(), self.weight * self.after
+        if self.joint_axes:
+            size = torch.linalg.vector_norm(z, dim=self.joint_axes, keepdim=True)
+        if self.where is not None:
+            t = t * self.where.to(z.device, z.real.dtype)
+        by = 1 + torch.where(size > 0, t / size, 0.0)
+        return z.mul_(by) if self.unit else z * by
 
     def moved(self, order):
         joint = tuple(order.index(a % len(order)) for a in self.joint_axes)
-        if self.point.dim() != len(order):  # of a split behind a transform
+        # Of a split behind a transform, or with factors of its own order.
+        if len(self.shape) != len(order) or self.where is not None:
             return None
-        return Tangent(self.point.permute(order).contiguous(), self.weight, joint)
+        point = self.kept
+        if self.unit:
+            point = _native.from_halves(point, self.unit)
+        point = point.permute(order).contiguous()
+        return Tangent(point, self.weight, joint, None, self.after, self.unit > 0)
 
     def prox(self, v, step):
         """(1 - c) v + c p <p, v> / |p|^2 where |p| exceeds the threshold t,
         with c = t / |p|, and zero elsewhere."""
         p, t = self.point, self.weight * step
+        if self.where is not None:
+            t = t * self.where.to(p.device, p.real.dtype)
         inner = (p.real * v.real + p.imag * v.imag) if p.is_complex() else p * v
         square = p.abs().square()
         if self.joint_axes:
@@ -1030,6 +1321,10 @@ class Slope(Prior):
         return Slope(inside, self.point.permute(order).contiguous(), self.ahead)
 
     def prox(self, v, step):
+        made = _applied(self, v, step)
+        if made is not None:
+            return made
+
         def at(p):
             return self.prior.prox(p, step)
 
@@ -1064,6 +1359,10 @@ class NonNegative(Prior):
         return 0.0
 
 
+#: Priors whose step leaves an image of zeros as it is.
+THROUGH_ZERO = *STEPS, L1, L2, NonNegative
+
+
 class RealAbove(Prior):
     """Real numbers, none below ``minimum``: a rate, in a complex unknown."""
 
@@ -1081,6 +1380,42 @@ class RealAbove(Prior):
     def __call__(self, x):
         part, rest = (x.real, x.imag) if x.is_complex() else (x, x.new_zeros(()))
         inside = (part >= self.minimum).all() & (rest == 0).all()
+        return torch.where(inside, 0.0, torch.inf)
+
+    def _cost(self, x):
+        return 0.0
+
+
+class InDictionary(Prior):
+    """Every voxel is an atom of ``dictionary`` times a number, along ``axis`` of the
+    image: the signals that the Bloch equations allow, as in CoverBLIP and BLIP (Davies
+    et al., SIAM J. Imaging Sci. 2014).
+
+    Its proximal step is the projection onto the best atom (``Dictionary.match``),
+    whatever the step's length.  The set is not convex: a solver finds a point that its
+    start leads to, which need not be the closest one.  The derivative is that of the
+    projection with every voxel's atom as it is.
+    """
+
+    _named = ("axes",)
+
+    def __init__(self, dictionary: Dictionary, axis: int = 0) -> None:
+        self.dictionary, self.axes = dictionary, (int(axis),)
+
+    def prox(self, v, step):
+        if recorded(v):
+            return Projected.apply(v, self.dictionary, self.axes[0], None)
+        return self.dictionary.project(v, self.axes[0])
+
+    def __call__(self, x):
+        with torch.no_grad():
+            off = self.dictionary.project(x.clone(), self.axes[0]).sub_(x)
+            # Of atoms whose scores are equal but for rounding any may be found: as
+            # squares they are that far apart, and as vectors by its root.
+            numbers = x.shape[self.axes[0]] * (2 if x.is_complex() else 1)
+            near = 4 * (numbers + 4) * torch.finfo(x.dtype).eps
+            size, off = (torch.linalg.vector_norm(a) for a in (x, off))
+            inside = off <= near**0.5 * size
         return torch.where(inside, 0.0, torch.inf)
 
     def _cost(self, x):

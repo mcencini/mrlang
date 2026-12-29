@@ -3,6 +3,7 @@ the parts in one process and in several (Gloo, on the CPU)."""
 
 import math
 import os
+import sys
 import traceback
 
 import mrlang as mr
@@ -287,7 +288,10 @@ def test_nothing_is_left_when_it_goes():
 
 def _process(rank, size, folder, work, given):
     torch.set_num_threads(1)
-    os.environ["GLOO_SOCKET_IFNAME"] = "lo"
+    # The BSD loopback interface is named lo0, not Linux's lo.
+    # Windows has no name for it that all have: Gloo asks for this machine's address.
+    if sys.platform != "win32":
+        os.environ["GLOO_SOCKET_IFNAME"] = "lo0" if sys.platform == "darwin" else "lo"
     dist.init_process_group(
         "gloo", init_method=f"file://{folder}/store", rank=rank, world_size=size
     )
