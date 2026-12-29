@@ -5,7 +5,7 @@
 //
 // Where the groups lie, and how they go back, is said by a type `Where`:
 //
-//   column(c)    voxel c % V of patch c / V, which has
+//   column(k, v)    voxel v of patch k, which has
 //     x(i), d(i)       joint entry i, and that of what a derivative is along
 //     put(i, y, others)  takes the result, or with `others` what goes to entries that are
 //                      given elsewhere
@@ -91,19 +91,27 @@ struct Shared {
     if (at > most)
       return;
     const size_t voxel = (along ? 2 : 1) * size_t(a.count > 1 ? 2 : 1) * a.K * a.L * sizeof(cx);
-    if (a.count == 1)
-      wide = least(a.V, (at - held) / voxel);
+    // In the place of the eigenvectors, unless that leaves threads without a number to read and
+    // there is room elsewhere.
+    const bool all = (at - held) / sizeof(cx) >= size_t(along ? 2 : 1) * threads;
+    if (a.count == 1 && (all || at + voxel > enough))
+      wide = evenly(a.V, (at - held) / voxel);
     if (wide)
       return;
     held = at;
     if (at + voxel > most)
       return;
-    wide = least(a.V, at + voxel > enough ? 1 : (enough - at) / voxel);
+    wide = evenly(a.V, at + voxel > enough ? 1 : (enough - at) / voxel);
     bytes = at + wide * voxel;
   }
 
-  MRLANG_HD static constexpr int least(int most, size_t fit) {
-    return fit < size_t(most) ? int(fit) : most;
+  /// As many of V voxels at a time as fit, but no more than the same number of pieces needs:
+  /// what a last piece has too much is worked on as well.
+  MRLANG_HD static constexpr int evenly(int V, size_t fit) {
+    if (!fit || fit >= size_t(V))
+      return fit ? V : 0;
+    const int pieces = (V + int(fit) - 1) / int(fit);
+    return (V + pieces - 1) / pieces;
   }
 
   __device__ __forceinline__ static char *base() { return reinterpret_cast<char *>(scratch); }
@@ -132,10 +140,14 @@ struct View {
   bool along_L;
   __device__ __forceinline__ int rows() const { return along_L ? L : K; }
   __device__ __forceinline__ int columns() const { return (along_L ? K : L) * wide; }
-  __device__ __forceinline__ int at(int row, int column) const {
-    const int c = column / wide, v = column % wide;
-    return (along_L ? c * L + row : row * L + c) * wide + v;
+  /// The numbers of a row lie one after the other, `run` at a time, and those of the next
+  /// row `step` further.  Loops over them take no division: the compiler then reads two at once.
+  __device__ __forceinline__ int run() const { return along_L ? wide : L * wide; }
+  __device__ __forceinline__ int step() const { return along_L ? wide : L * wide; }
+  __device__ __forceinline__ int from(int column) const {
+    return along_L ? column / wide * (L - 1) * wide + column : column;
   }
+  __device__ __forceinline__ int at(int row, int column) const { return row * step() + from(column); }
 };
 
 /// The pair (i, j), j <= i, that has the number e.
@@ -181,7 +193,7 @@ template <int KIND, class Where> struct Steps {
       const bool there = v + u < a.V;
       cx x{0.f, 0.f}, d{0.f, 0.f};
       if (there) {
-        const auto column = where.column(k * a.V + v + u);
+        const auto column = where.column(k, v + u);
         x = column.x(l);
         if (along)
           d = column.d(l);
@@ -197,23 +209,28 @@ template <int KIND, class Where> struct Steps {
       load(v), f(v);
   }
 
-  /// Row i, column c of S d, and with B of S d + B x.
-  __device__ __forceinline__ cx entry(const View &u, int row, int column, const cx *S, const cx *d,
+  /// Of S d, and with B of S d + B x, the number in this row; `from`: where its column begins.
+  __device__ __forceinline__ cx entry(const View &u, int row, int from, const cx *S, const cx *d,
                                       const cx *B, const cx *x) const {
     const int k = u.rows(), n = (k + 1) & ~1;
+    const int step = u.step();
+    d += from, S += row * n;
+    if (B)
+      x += from, B += row * n;
     cx sum{0.f, 0.f};
     for (int j = 0; j < k; ++j) {
-      const int at = u.at(j, column);
-      sum = sum + S[row * n + j] * d[at];
+      sum = sum + S[j] * d[j * step];
       if (B)
-        sum = sum + B[row * n + j] * x[at];
+        sum = sum + B[j] * x[j * step];
     }
     return sum;
   }
   __device__ __forceinline__ void times(const View &u, const cx *S, const cx *d, const cx *B,
                                         const cx *x, cx *to) const {
-    team.each(u.rows(), u.columns(),
-              [&](int i, int c) { to[u.at(i, c)] = entry(u, i, c, S, d, B, x); });
+    team.each(a.K * a.L * s.wide, [&](int e) {
+      const int row = e / u.step() % u.rows();
+      to[e] = entry(u, row, e - row * u.step(), S, d, B, x);
+    });
     team.sync();
   }
 
@@ -245,12 +262,18 @@ template <int KIND, class Where> struct Steps {
       int i, j;
       pair(e, i, j);
       cx sum{0.f, 0.f}, cross{0.f, 0.f};
-      for (int c = one % parts; c < columns; c += parts) {
-        const int p = u.at(i, c), q = u.at(j, c);
-        const cx y = x[p], z = conj(x[q]);
-        sum = sum + y * z;
-        if (along && d)
-          cross = cross + d[p] * z + y * conj(d[q]);
+      const int share = (columns + parts - 1) / parts, first = one % parts * share;
+      const int end = first + share < columns ? first + share : columns, run = u.run();
+      for (int c = first; c < end;) {
+        const int ahead = u.along_L ? c % run : c, left = run - ahead;
+        const int many = left < end - c ? left : end - c, p = u.at(i, c), q = u.at(j, c);
+        const cx *const y = x + p, *const z = x + q, *const dy = d + p, *const dz = d + q;
+        for (int m = 0; m < many; ++m) {
+          sum = sum + y[m] * conj(z[m]);
+          if (along && d)
+            cross = cross + dy[m] * conj(z[m]) + y[m] * conj(dz[m]);
+        }
+        c += many;
       }
       if (parts == 1)
         return put(e, sum, cross);
@@ -322,14 +345,14 @@ template <int KIND, class Where> struct Steps {
     entries([&](int e, int k, int l, int w) {
       if (v + w >= a.V)
         return;
-      const auto column = where.column(k * a.V + v + w);
+      const auto column = where.column(k, v + w);
       if (!column.takes(l, others))
         return;
-      const int row = u.along_L ? l : k, c = (u.along_L ? k : l) * s.wide + w;
+      const int row = u.along_L ? l : k, from = e - row * u.step();
       column.put(l,
                  !S      ? (along ? d : x)[e]
-                 : along ? entry(u, row, c, S, d, B, x)
-                         : entry(u, row, c, S, x, nullptr, nullptr),
+                 : along ? entry(u, row, from, S, d, B, x)
+                         : entry(u, row, from, S, x, nullptr, nullptr),
                  others);
     });
     team.sync();
@@ -368,6 +391,11 @@ template <int KIND, class Where> struct Steps {
     return Shared(a, KIND, Where::own(rows), 0, 0, SIZE_MAX);
   }
 
+  __device__ __forceinline__ auto column_of(int c) const {
+    const int k = a.K > 1 ? c / a.V : 0;
+    return where.column(k, c - k * a.V);
+  }
+
   /// A single step along few joint entries, with no voxel in shared memory: every thread
   /// has columns of its own, and each entry is read once for the matrix.  The threads' sums
   /// are added within a warp, and then those of the warps.
@@ -388,7 +416,7 @@ template <int KIND, class Where> struct Steps {
         to[j * R + i] += one.y;
     };
     team.each(columns, [&](int c) {
-      const auto column = where.column(c);
+      const auto column = column_of(c);
       cx x[R], d[R];
       EVERY(i, 0, R) {
         x[i] = column.x(i);
@@ -436,7 +464,7 @@ template <int KIND, class Where> struct Steps {
     const auto give = [&](auto elsewhere) {
       constexpr bool others = decltype(elsewhere)::value; // where d is zero
       team.each(columns, [&](int c) {
-        const auto column = where.column(c);
+        const auto column = column_of(c);
         if (column.given() == others)
           return;
         cx x[R + 1], d[R + 1];

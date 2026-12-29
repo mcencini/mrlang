@@ -71,8 +71,8 @@ template <bool few> struct Blocks {
         deliver(w.p, w.base + at + w.rows[i], y);
     }
   };
-  __device__ __forceinline__ Column column(int c) const {
-    return {*this, far(p, from, c), p.by_joint ? inside(p, from, c) : true};
+  __device__ __forceinline__ Column column(int, int v) const {
+    return {*this, far(p, from, v), p.by_joint ? inside(p, from, v) : true};
   }
 };
 
