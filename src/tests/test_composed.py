@@ -575,13 +575,16 @@ def test_coils_that_fold_there_and_back_take_no_work_space(library, monkeypatch)
     assert (made.passes, made.work) == (5, 0)
 
 
-@pytest.mark.parametrize("way", ["there", "back", "both"])
+@pytest.mark.parametrize("way", ["there", "back", "back, few places", "both"])
 def test_a_transform_takes_the_fold_beside_it(way, library, monkeypatch):
-    """Three passes a coil for a volume one way, one for a single axis and back.  A
-    processor keeps the folds, there and back a plane at a time."""
+    """Three passes a coil for a volume one way, one for a single axis and back.  On the
+    way back many places for a sample are left to a pass that writes the sum of all
+    coils once.  A processor keeps the folds, there and back a plane at a time."""
     lib, *_ = library
     card = lib._name.endswith("lines_on_host.so")
     coils, planes, short, long = 2, 6, (4, 2), (8, 6)
+    if way == "back, few places":
+        short = (4, 6)
     places = [torch.arange(n) % k for n, k in zip(long, short, strict=True)]
     onto = torch.stack(torch.meshgrid(*places, indexing="ij"), -1)
     phases = torch.randn(*long, dtype=torch.complex64)
@@ -597,8 +600,9 @@ def test_a_transform_takes_the_fold_beside_it(way, library, monkeypatch):
         passes = (1, 3 * planes)
     else:
         factors, passes = [maps, fold, FFT(folded, (1, 2, 3)), fold.H], (3, 5)
-        if way == "back":
+        if way != "there":
             factors = [f.H for f in reversed(factors)]
+            passes = (4 if way == "back" else 3, 5)
     op = _Compose(list(reversed(factors)), simple=True)
     assert _checked(0, lib, monkeypatch, factors=factors) is None
     made = _composed.composed(op, torch.device("cpu"))
@@ -608,8 +612,8 @@ def test_a_transform_takes_the_fold_beside_it(way, library, monkeypatch):
 @pytest.mark.parametrize("coils", [1, 3])
 @pytest.mark.parametrize("last", ["lines", "round", "volume"])
 def test_the_last_store_has_a_solvers_sums(last, coils, library, monkeypatch):
-    """``q = N p + lam p + rho G^H G p`` and the parts of ``<p, q>`` in one go on a card,
-    and nothing of it where the answer is added to an array."""
+    """``q = N p + lam p + rho G^H G p`` and the parts of ``<p, q>`` in one go on a
+    card, and nothing of it where the answer is added to an array."""
     lib, *_ = library
     if not lib._name.endswith("lines_on_host.so"):
         pytest.skip("a processor's solvers have loops of their own")
