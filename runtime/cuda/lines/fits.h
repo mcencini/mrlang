@@ -53,6 +53,15 @@ inline size_t shared_of(unsigned P, unsigned T)
 	return sizeof(cplx) * mrlang::planes::shared_values(P, T);
 }
 
+/* The same for a block of so many threads, which adds up a solver's sum there once its lines
+ * are gone, one value of each thread (`Last::total`): more than short lines take. */
+inline size_t shared_of(unsigned P, unsigned T, unsigned threads)
+{
+	const size_t lines = shared_of(P, T), sums = sizeof(double) * threads;
+
+	return (lines > sums) ? lines : sums;
+}
+
 /* Lines of P side by side in a block: as many of 16, 8 or 4 as fit beside
  * the table (octet.cu's rule), or 0 where not even four do. */
 inline unsigned tile_of(unsigned P)
