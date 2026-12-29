@@ -125,6 +125,25 @@ def test_sums_with_a_second_result(card, monkeypatch, prior):
     assert rel(card(solve), want) < 2e-6 and rel(want, b) > 0.1
 
 
+def test_two_sums_before_a_linear_solve(card, monkeypatch):
+    """One pass where there were two: the solve behind them moves up in the list."""
+    size, axes = (6, 9, 8), (-3, -2, -1)
+    maps, mask = cplx(3, *size, seed=1), cplx(*size, seed=2).real > 0
+    b = mr.Sense(maps, mask=mask).N(cplx(*size, seed=3))
+
+    def solve():
+        N, at = mr.Sense(maps, mask=mask).N, b.clone().requires_grad_()
+        prior = P.Average(P.LocallySparse(axes, 0.03, block=(2, 3, 2)), P.L1(0.05))
+        with torch.enable_grad():
+            block = mr.ADMMBlock(prior, rho=0.5, cg_iters=30, cg_tol=1e-7)
+            x = mr.Unrolled(block, 5)(N, at)
+            return torch.autograd.grad(x.abs().square().sum(), at)[0]
+
+    want = solve()
+    monkeypatch.setattr(_tape, "_on_card", lambda device: True)
+    assert rel(card(solve), want) < 5e-6 and rel(want, 2 * b) > 0.1
+
+
 def test_a_series_of_different_operators(card):
     size = 24, 20
     maps = cplx(3, *size, seed=1)
