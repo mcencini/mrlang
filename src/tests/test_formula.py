@@ -537,3 +537,23 @@ def test_gradient_and_misfit_some_contrasts_at_a_time(monkeypatch):
     assert rel(g, J.H(r)) < 1e-6
     assert abs(value - wanted) < 1e-5 * abs(wanted)
     assert _formula.Normal(J, N).compare(b, False, False) == (None, 0.0)
+
+
+@pytest.mark.parametrize("where", ["closure", "global"])
+def test_what_is_made_of_a_learned_number_keeps_its_gradient(where):
+    """Also where the equation computes with it before it meets the unknowns, and where
+    it is a variable of a notebook."""
+    names = {"torch": torch, "a": torch.tensor(0.3, requires_grad=True)}
+    times = names["times"] = torch.tensor([1.0, 2.0, 3.0])
+    if where == "global":
+        model = eval("lambda x: torch.exp(-times * x) * (1 + a * times)", names)
+    else:
+        a = names["a"]
+
+        def model(x):
+            return torch.exp(-times * x) * (1 + a * times)
+
+    x = torch.full((4, 4, 4, 1), 0.5)
+    (g,) = torch.autograd.grad(mr.SignalModel(model)(x).real.sum(), names["a"])
+    want = 64 * (times * torch.exp(-times / 2)).sum()
+    assert float(g) == pytest.approx(float(want), rel=1e-5)
