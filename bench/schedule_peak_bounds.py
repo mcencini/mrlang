@@ -10,7 +10,6 @@ from itertools import product
 from bench.schedule_compact import pool_stats
 from bench.schedule_compact import report as compact
 
-
 MIB = 1 << 20
 
 
