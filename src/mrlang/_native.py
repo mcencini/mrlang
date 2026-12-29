@@ -445,6 +445,12 @@ class Program:
             self._combine(SCALE, op.value, x, y, op.ishape)
         elif _apply._native(op):
             _apply._check_precision(op, self.pool.dtype)
+            if (called := getattr(op, "called", None)) is not None:
+                fn, words, slot = called  # passes on a processor
+                self.call(ctypes.cast(fn, ctypes.c_void_p), words, slot, x, y, keep=op)
+                tune = self._tune and ctypes.cast(self._tune, ctypes.c_void_p)
+                self.steps[-1].tune = tune
+                return
             if getattr(op, "_into", False):  # writes where the loop wants it
                 self.direct.add(len(self.steps))
             alone = (x, y) == (INPUT, OUTPUT) and self.pool.dtype == torch.complex64
