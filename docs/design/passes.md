@@ -166,6 +166,10 @@ order of the images) and nothing about encodings.
   columns, whose image it reads once and whose sum over the coils it writes once. Slices, frames, and
   volumes whose pattern is alike along one of the first two axes go this way. The working memory is that of
   the planes under way, a few MiB, and not the images of all coils. The layout is that of `plane.cuh`.
+  Where the pattern is alike along the readout, the last axis, a plane's places lie apart from each other
+  in memory. A block then takes four neighbouring planes together (`planes::BESIDE`), so that each read of
+  32 bytes is used whole. That is one more way through the product, not yet timed: it is taken only with
+  `MRLANG_PLANES=1`.
 - **A solver's sums are in the last store** on a card, as in the kernels of a list: conjugate gradients'
   `q = N p + lam p + rho G^H G p` and the parts of `<p, q>` are made where the last pass writes the image, so
   the solver goes over it once less. The last pass has to write each value whole: one image, the coils
@@ -276,6 +280,26 @@ one, with a weight as the first pass loads and one as the last stores. No size a
 a machine is in it, so for one product it means the same plan everywhere.
 
 The list is for comparing plans (issue 412). Making an operator does not ask for it.
+
+`runtime/common/score.h` says how long a plan takes on a card, from what its passes do and the
+speeds measured on that card (`card.h`), without a size or a card's name in a rule. For each launch
+it counts
+
+- the bytes that come from the memory, and those another block has just brought into the cache: an
+  image that all coils read, the sum they add to; a block that turns there and back adds its coils
+  up itself, and maps used twice in a pass are read once;
+- the steps of the transforms, with their odd factors;
+- how full the card is: blocks of the launch against the blocks it holds at once by shared memory,
+  the driver's reserve for each included;
+- for planes in one launch, the layout of `planes.h`.
+
+A number that a card does not tell is not taken as zero: without the count of processors a launch is
+taken to be full, and planes have no score. Registers are not counted yet, nor what a gathering
+transform takes beside its lines.
+Against 88 times of plans that the rules chose on an A40 (issue 412, 192 and 256 cubed, 8 coils),
+with nothing fitted to them, the score is off by a factor of 1.14 in the median, 1.24 for four of
+five, 2.8 at worst (samples of a partial Fourier pattern added up beside a transform). It does not
+choose anything yet.
 
 ## What could go wrong
 

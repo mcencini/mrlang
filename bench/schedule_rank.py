@@ -192,6 +192,9 @@ def replay(data, weights, trials=0):
         evaluation = {k: v[trials:] for k, v in samples.items()}
         default = row["selected"]
         base = dict(row, evaluation_ms=evaluation)
+        # Full-run controls and hand peaks describe the original selection.
+        for field in ("automatic", "controls", "reference"):
+            base.pop(field, None)
         rows.setdefault("native", []).append(base)
         for method, order in orders(product, weights[seed]).items():
             rows.setdefault(method, []).append(dict(base, selected=order[0]))
