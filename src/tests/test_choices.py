@@ -1,5 +1,7 @@
 """The choice between ways to run an operator: counted, measured, remembered."""
 
+import collections
+import functools
 import json
 import math
 import os
@@ -335,7 +337,7 @@ def test_close_ways_are_tried_and_remembered(tmp_path, monkeypatch):
     back = []
     monkeypatch.setattr(_runtime, "release_scratch", back.append)
     assert pick({"a": 0.1, "b": 0.11}) == "b"
-    assert back == [HOST, HOST]  # what each one tried would have kept
+    assert set(back) == {HOST} and len(back) > 1  # what each one tried would keep
     monkeypatch.setattr(_wisdom, "_KNOWN", None)
     assert pick({"a": 0.1, "b": 0.11}, never) == "b"
     (entry,) = json.loads((tmp_path / "w.json").read_text())["winners"].values()
@@ -345,6 +347,44 @@ def test_close_ways_are_tried_and_remembered(tmp_path, monkeypatch):
     # Off: nothing is read, tried or written.
     _wisdom.use(False)
     assert pick({"a": 0.1, "b": 0.11}, never) == "a"
+
+
+def test_a_card_times_the_best_of_two_manners_and_the_way_by_the_rules():
+    costs = {"a / planes 1": 9.0, "a / planes 4": 3.0, "b / planes 4": 4.0}
+    costs |= {"b / launches 2": 6.0, "b / images": 7.0}
+    lead = ["a / planes 1", "a / planes 4", "b / launches 2"]
+    assert _choices.leading(costs) == lead
+    assert _choices.leading({"a / planes 1": 1.0, "a / planes 4": 2.0}) == lead[:1]
+
+
+def test_many_ways_are_looked_at_once_and_the_near_ones_again(tmp_path, monkeypatch):
+    """And a trial that takes longer than the formula said ends with what it has."""
+    now = [0.0]  # a clock of its own: a busy machine must not decide
+    monkeypatch.setattr(_choices.time, "perf_counter", lambda: now[0])
+    monkeypatch.setenv("MRLANG_WISDOM", str(tmp_path / "w.json"))
+    monkeypatch.setattr(_wisdom, "_ON", None)
+    monkeypatch.setattr(_wisdom, "_KNOWN", None)
+    seconds = {n: 1e-3 * (12 - k) for k, n in enumerate("abcdefghij")}
+    ran = collections.Counter()
+
+    def way(n):
+        ran[n] += 1
+        now[0] += seconds[n]
+
+    def pick(case):
+        ran.clear()
+        costs, told = dict.fromkeys(seconds, 1e-4), {}
+        runs = {n: functools.partial(way, n) for n in seconds}
+        found = _choices.pick("many", case, costs, lambda: runs, HOST, told=told)
+        return found, told
+
+    found, told = pick(1)
+    assert found == "j" and told["decision"] == "trial"
+    assert len(told["trial_ms"]) == 10 and ran["j"] > ran["a"]
+    assert pick(1) == ("j", {"decision": "wisdom"}) and not ran
+    monkeypatch.setattr(_choices, "PATIENCE", 1e-3)
+    found, told = pick(2)
+    assert found == "b" and set(ran) == {"a", "b"}
 
 
 def test_a_leaner_way_is_worth_a_little_time(monkeypatch):
@@ -724,3 +764,25 @@ def test_a_regular_pattern_on_a_card_takes_its_kernel(monkeypatch, places, one_p
     monkeypatch.setattr(_choices, "name", lambda _: "a card")
     way = _choices.kernel_of(op, "form", None, torch.device("cuda"))
     assert way == ("lines" if one_pass else "plain")
+
+
+def test_a_trial_reads_what_the_caller_gave(tmp_path, monkeypatch):
+    """The first call holds no second input: for ``A^H`` the images of all coils."""
+    monkeypatch.setenv("MRLANG_WISDOM", str(tmp_path / "wisdom.json"))
+    monkeypatch.setattr(_wisdom, "_ON", None)
+    monkeypatch.setattr(_wisdom, "_KNOWN", None)
+    monkeypatch.setattr(_choices, "near", list)  # all ways, however far apart
+    example, read = _choices.example, []
+
+    def seen(*of):
+        read.append(example(*of))
+        return read[-1]
+
+    monkeypatch.setattr(_choices, "example", seen)
+    maps = torch.randn(4, 32, 48, dtype=torch.complex64)
+    A = mr.Sense(maps, mask=torch.rand(32, 48) < 0.4)
+    y = torch.randn(A.oshape, dtype=torch.complex64)
+    A.H(y)
+    assert read and all(x.data_ptr() == y.data_ptr() for x in read)
+    assert _choices._LENT.get() is None
+    _wisdom.use(False)

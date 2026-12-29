@@ -294,10 +294,58 @@ def test_the_gradient_reaches_what_a_function_depends_on(device):
     assert rel(g.flatten(), -(w.conj() * x).real) < 1e-4
 
 
-def test_a_second_derivative_is_refused():
+@pytest.mark.parametrize("quadratic", [True, False])
+def test_shifted_solution_mixed_hessian(quadratic):
     A, b = problem("cpu", (4, 3))
-    lam = torch.tensor(0.5, requires_grad=True)
-    x = mr.cg(A.N, b, lam=lam, iters=60)
+    K = matrix(A.N, "cpu").cdouble()
+    c = cplx(*b.shape, seed=9)
+    db = cplx(*b.shape, seed=18)
+    lam = torch.tensor(0.5)
+
+    def products(rhs, shift, dense):
+        rhs = rhs.requires_grad_()
+        shift = shift.requires_grad_()
+        if dense:
+            x = torch.linalg.solve(
+                K + shift * torch.eye(b.numel(), dtype=K.dtype), rhs.flatten()
+            ).view_as(rhs)
+        else:
+            x = mr.cg(A.N, rhs, lam=shift, iters=80, tol=1e-7, check=1)
+        loss = (c.conj() * x).sum().real
+        if quadratic:
+            loss = loss + x.abs().square().sum()
+        inputs = rhs, shift
+        g, slope = torch.autograd.grad(loss, inputs, create_graph=True)
+        along = (g.conj() * db).sum().real + 0.3 * slope
+        return torch.autograd.grad(along, inputs)
+
+    ref = products(b.cdouble(), lam.double(), True)
+    got = products(b, lam, False)
+    for result, want in zip(got, ref, strict=True):
+        torch.testing.assert_close(result, want.to(result), atol=2e-4, rtol=2e-4)
+
+
+def test_shifted_solution_scalar_and_batched_tangents():
+    normal = mr.Identity((3,))
+    b = cplx(2, 3, seed=7)
+    lam = torch.tensor(0.5)
+    with fwAD.dual_level():
+        z = fwAD.make_dual(lam, torch.tensor(0.25))
+        dx = fwAD.unpack_dual(mr.cg(normal, b, lam=z)).tangent
+    torch.testing.assert_close(dx, -0.25 * b / 1.5**2)
+    lam.requires_grad_()
+    x = mr.cg(normal, b, lam=lam)
+    (g,) = torch.autograd.grad(x.abs().square().sum(), lam, create_graph=True)
+    (h,) = torch.autograd.grad(g, lam)
+    torch.testing.assert_close(h, 6 * b.abs().square().sum() / 1.5**4)
+
+
+@pytest.mark.parametrize("callback", [True, False])
+def test_unshifted_or_callback_second_derivative_is_refused(callback):
+    A, b = problem("cpu", (4, 3))
+    lam = torch.tensor(0.5 if callback else 0.0, requires_grad=True)
+    normal = (lambda v: A.N(v)) if callback else A.N
+    x = mr.cg(normal, b, lam=lam, iters=60)
     (g,) = torch.autograd.grad(x.abs().square().sum(), lam, create_graph=True)
     with pytest.raises(RuntimeError):
         torch.autograd.grad(g, lam, retain_graph=True)

@@ -285,6 +285,15 @@ template <int N> struct Others {
     return s;
   }
 };
+/// ... c w, however w is held
+template <class W> struct Scaled {
+  W w;
+  real c;
+  int64_t n;
+  template <int Kind> MRLANG_HD cx add(cx s, int64_t i, int k, int D) const {
+    return s + c * w[i + (Kind ? D + k : k) * n];
+  }
+};
 /// ... a shrinkage and what it was made of
 template <class Z> struct Together {
   Z z1, z2;
@@ -357,6 +366,12 @@ template <class P> struct Tangent {
       b[k] = bend(b[k], a[k]);
   }
   template <int N> MRLANG_HD void apply(int64_t i, cx *b) const {
+    if (t <= 0) { // the derivative of nothing taken off is all of it
+      MRLANG_UNROLL
+      for (int k = 0; rest && k < N; ++k)
+        b[k] = {0, 0};
+      return;
+    }
     if (!apart)
       return group<N>(i, b);
     MRLANG_UNROLL
@@ -400,15 +415,15 @@ template <class L, class P> struct Derived {
 };
 
 /// The transposes: out = G^H w, or a field w + E^H w
-template <int D, bool Field> struct Drop {
+template <int D, bool Field, class W = Whole> struct Drop {
   static constexpr int Rank = D, Out = 0;
   static constexpr bool Paired = !Field;
-  const cx *w;
+  W w;
   cx *out;
   int64_t n;
   template <bool Pairs>
   MRLANG_HD cx back(int64_t i, const Near<D, Pairs> &near, int at, int k) const {
-    const cx *a = w + at * n;
+    const W a = w + at * n;
     return near.scale[k] * (near.before(a, i, k) - a[i]);
   }
   template <class S, bool Pairs>
@@ -609,16 +624,16 @@ template <class Backend> struct Differences {
         lift<D>(x, field, a, b, both, out, gradient);
     });
   }
-  /// See `Derived`: of an image and as many as two arrays, or of an image with its field.
-  template <class P>
-  void derived(void *x, void *field, double a, double b, int terms, void *const *in,
-            const double *by, void *out, const Tangent<P> &one, const Tangent<P> &two) const {
+  /// See `Derived`: of an image and other terms, or of an image with its field.
+  template <class More, class W, class P>
+  void derived(void *x, void *field, double a, double b, const More &more, W out,
+               const Tangent<P> &one, const Tangent<P> &two) const {
     ranked([&](auto d) {
       constexpr int D = d;
       auto run = [&](auto second) {
         constexpr bool E = second;
-        using L = Lift<D, true, E, Others<2>, Whole, E>;
-        const L made{c(x), c(field), real(a), real(b), others(terms, in, by), Whole{c(out)}, n};
+        using L = Lift<D, true, E, More, W, E>;
+        const L made{c(x), c(field), real(a), real(b), more, out, n};
         v.near(Derived<L, P>{made, one, two}, grid, n, -1);
       };
       if (field)
@@ -645,13 +660,13 @@ template <class Backend> struct Differences {
     else
       run(no, yes, yes);
   }
-  void drop(void *w, void *out, bool field) const {
+  template <class W> void drop(W w, void *out, bool field) const {
     ranked([&](auto d) {
       constexpr int D = d;
       if (field)
-        v.near(Drop<D, true>{c(w), c(out), n}, grid, n, -1);
+        v.near(Drop<D, true, W>{w, c(out), n}, grid, n, -1);
       else
-        v.near(Drop<D, false>{c(w), c(out), n}, grid, n, -1);
+        v.near(Drop<D, false, W>{w, c(out), n}, grid, n, -1);
     });
   }
   template <class Z> void pull(Z z1, Z z2, void *out) const {

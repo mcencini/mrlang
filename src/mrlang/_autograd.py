@@ -309,6 +309,113 @@ def _sharing():
     return sharing()
 
 
+def _has_tangent(*values):
+    return any(
+        t is not None and fwAD.unpack_dual(t).tangent is not None for t in values
+    )
+
+
+class ShiftedSolution(torch.autograd.Function):
+    """Implicit derivatives of a fixed Hermitian normal plus a positive shift.
+
+    Save the returned solution, not its detached input, so that differentiating
+    -Re<w,x> reaches both x and the adjoint solution w. Neither solve is unrolled.
+    """
+
+    @staticmethod
+    def forward(ctx, b, shift, x, solve):
+        ctx.solve = solve
+        out = x.view_as(x)
+        ctx.save_for_backward(out if ctx.needs_input_grad[1] else None, shift)
+        ctx.save_for_forward(out, shift)
+        return out
+
+    @staticmethod
+    def backward(ctx, g):
+        x, shift = ctx.saved_tensors
+        tangent = not torch.is_grad_enabled() and _has_tangent(g, shift)
+        with _sharing(), torch.set_grad_enabled(torch.is_grad_enabled() or tangent):
+            w = ctx.solve(_contiguous(g), shift)
+        if tangent:
+            w = w.clone()  # keep forward AD without retaining the reverse graph
+        slope = None
+        if x is not None:
+            slope = -(w.conj() * x).real.sum().to(shift)
+        return w, slope, None, None
+
+    @staticmethod
+    def jvp(ctx, db, ds, *_):
+        x, shift = ctx.saved_tensors
+        rhs = db if ds is None else db - ds * x
+        with _sharing():
+            return ctx.solve(_contiguous(rhs), shift)
+
+
+class WeightedSolution(torch.autograd.Function):
+    """A shifted solve whose normal depends on trainable multipliers.
+
+    Ordinary backward uses the original residual at fixed x. When
+    recording backward, take partials with respect to independent views
+    of the weights. This holds x fixed for the first partial while leaving
+    both x and the adjoint solution w attached for the next derivative.
+    """
+
+    @staticmethod
+    def forward(ctx, source, b, shift, x, solve, apply, *weights):
+        ctx.solve, ctx.evaluate = solve, apply
+        out = x.view_as(x)
+        ctx.save_for_backward(out, shift, *weights)
+        ctx.save_for_forward(out, *weights)
+        return out
+
+    @staticmethod
+    def backward(ctx, g):
+        x, shift, *weights = ctx.saved_tensors
+        record = torch.is_grad_enabled()
+        if not record and not _has_tangent(g, x, shift, *weights):
+            with _sharing():
+                w = ctx.solve(_contiguous(g))
+            return (w,) + (None,) * (5 + len(weights))
+        # A forward tangent can cross an ordinary reverse sweep. In this
+        # case we still need the implicit derivative of the adjoint solve.
+        with _sharing(), torch.enable_grad():
+            w = ctx.solve(_contiguous(g))
+            values = [v.view_as(v) for v in weights]
+            active = [v for v in values if v.requires_grad]
+            partials = [None] * len(weights)
+            if active:
+                image = ctx.evaluate(x, values)
+                grads = iter(
+                    torch.autograd.grad(image, active, -w, create_graph=record)
+                )
+                partials = [next(grads) if v.requires_grad else None for v in values]
+        slope = None
+        if ctx.needs_input_grad[2]:
+            slope = -(w.conj() * x).real.sum().to(shift)
+        if not record:
+            w = w.clone()  # drop the reverse graph while keeping the tangent
+        return None, w, slope, None, None, None, *partials
+
+    @staticmethod
+    def jvp(ctx, source, db, ds, _x, _solve, _apply, *dw):
+        x, *weights = ctx.saved_tensors
+        with _sharing():
+            if not torch.is_grad_enabled() or not any(ctx.needs_input_grad):
+                return ctx.solve(_contiguous(source))
+            # The incoming residual tangent used a detached solution. Rebuild
+            # dK x at the saved output so reverse mode can also reach x.
+            _, change = torch.autograd.functional.jvp(
+                lambda *values: ctx.evaluate(x, values),
+                tuple(weights),
+                dw,
+                create_graph=True,
+            )
+            rhs = db - change
+            if ds is not None:
+                rhs = rhs - ds * x
+            return ctx.solve(_contiguous(rhs))
+
+
 class Solution(Once):
     """``x``, the solution of ``K x = b`` found already, as a function of the
     residual ``source``, whose derivatives are those of ``b - K x`` at fixed

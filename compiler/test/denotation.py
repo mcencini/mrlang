@@ -944,6 +944,55 @@ class Meaning:
             return self._by_unit(lambda: mix(w(), axis, packed))
         return mix(w, step.attrs["axis"], step.attrs.get("packed", False))
 
+    def _mri_stencil(self, step, given):
+        # Enumerate forward edges. The adjoint scatters those same edges
+        # rather than deriving a second set of displacements.
+        periodic = step.attrs["periodic"]
+        offsets = step.attrs["offsets"]
+        rank = len(periodic)
+        clamp = step.attrs.get("clamp", [False] * rank)
+
+        def apply(x, weights, adjoint):
+            out = np.zeros_like(x)
+            for p in np.ndindex(x.shape):
+                for t in range(len(weights)):
+                    q = []
+                    for a, n in enumerate(x.shape):
+                        i = p[a] + offsets[t * rank + a]
+                        if clamp[a]:
+                            i = max(0, min(i, n - 1))
+                        if not periodic[a] and not 0 <= i < n:
+                            break
+                        q.append(i % n)
+                    else:
+                        w = weights[t] if weights.ndim == 1 else weights[(t, *p)]
+                        if adjoint:
+                            out[tuple(q)] += w.conjugate() * x[p]
+                        else:
+                            out[p] += w * x[tuple(q)]
+            return out
+
+        if not step.attrs.get("by_weights"):
+            return Operator(
+                lambda x: apply(x, given, False), lambda y: apply(y, given, True)
+            )
+
+        shape, _ = ends(step.types[0])
+        real = "complex<" not in step.types[0].split(" -> ")[0]
+
+        def back(y):
+            # Probe coefficient basis vectors through the forward sum.
+            result = np.empty(shape, dtype=float if real else complex)
+            basis = np.zeros_like(result)
+            for i in np.ndindex(*shape):
+                basis[i] = 1
+                value = np.vdot(apply(given, basis, False), y)
+                result[i] = value.real if real else value
+                basis[i] = 0
+            return result
+
+        return Operator(lambda w: apply(given, w, False), back)
+
     def _mri_grad(self, step):
         return differences(step.attrs["axes"])
 

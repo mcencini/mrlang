@@ -157,6 +157,22 @@ order of the images) and nothing about encodings.
   place of three. A processor keeps them apart, as what lies between them stays in its cache.
   On the way back every coil then adds to the image by itself, where a pass over all of them writes their sum
   once. So it is done only where that moves less: up to two places a sample one way, four there and back.
+  Samples that no place goes to hold zeros, written by a launch before the samples. One more way, by its
+  name (`>0`) and not by the rules, has the transform write them with its samples (`compose::fill`, a list of
+  them for each place). It is legal where every place of the table has a sample and no other pass writes to
+  that image. The memory gets each entry once and no launch only waits for it.
+  Where some places of the grid have no sample, an undersampled scan, the transform needs a list that says of
+  every place where its samples begin (`Table::whole`, 4 bytes a place, so only for 16 values or more behind
+  each). It then writes the acquired lines alone, and on the way back reads those alone: no launch that
+  clears the grid, none that scatters. That is one more way by its name (`line1>`, `<line1`), not one that
+  the rules take (`Limits::holes`).
+- **A group goes there and back in one pass along any axis** on a card: the coefficients of a basis are
+  transformed, meet their matrix and are transformed back while a block holds them. Along the last axis the
+  rules do that; along an outer one, where a pattern is alike along the readout, it is one more way by its
+  name (`inner0`, `inner1`, `Limits::groups`): three trips through the memory a coefficient, not five. A block
+  has four such lines beside each other, so that each read of 32 bytes is used whole. It is legal where the
+  matrix needs no list of its places and the transform is neither cropped nor filled there. The kernel is
+  that of the last axis, told where its lines lie.
 - **Coils that load one image** run at the same time on a card: blocks with the same places of all coils
   follow each other in a launch, so the image comes from the card's memory for the first and from its cache
   for the others. Coils with arrays of their own go one after the other.
@@ -166,6 +182,10 @@ order of the images) and nothing about encodings.
   columns, whose image it reads once and whose sum over the coils it writes once. Slices, frames, and
   volumes whose pattern is alike along one of the first two axes go this way. The working memory is that of
   the planes under way, a few MiB, and not the images of all coils. The layout is that of `plane.cuh`.
+  Where the pattern is alike along the readout, the last axis, a plane's places lie apart from each other
+  in memory. A block then takes four neighbouring planes together (`planes::BESIDE`), so that each read of
+  32 bytes is used whole. That is one more way through the product, not yet timed: it is taken only with
+  `MRLANG_PLANES=1`.
 - **A solver's sums are in the last store** on a card, as in the kernels of a list: conjugate gradients'
   `q = N p + lam p + rho G^H G p` and the parts of `<p, q>` are made where the last pass writes the image, so
   the solver goes over it once less. The last pass has to write each value whole: one image, the coils
@@ -243,8 +263,8 @@ both ways and the faster one is remembered; the others go by the memory. `MRLANG
 turns it off. To those who call them, a processor's passes are a line kernel like any other
 (`mrlang_lines_any_call`): repeated calls and the solvers' loops start them without Python.
 
-It does not know samples off the grid (step d) or maps kept as k-space kernels. It refuses terms with
-different factors, and a roll of an image, or samples of a grid, of which only a part is there.
+It does not know samples off the grid (step d), nor on a card maps kept as k-space kernels. It refuses
+terms with different factors, and a roll of an image, or samples of a grid, of which only a part is there.
 
 `src/tests/test_composed.py` draws products of up to 24 factors and compares them with every
 factor written out in double precision, for the processor's code and for the card's.
@@ -256,6 +276,27 @@ entry is made where it is used, in a pass of its own once for all coils. Four th
 there / back, beside a loop written for it (`runtime/voxel_basis.h`): 64 x 160 x 160, 4 to 16
 images 32.1 / 27.8 and 30.9 / 29.2; 3 to 8 images 16.2 / 18.0 and 22.7 / 18.8. No working memory
 in either.
+
+Coil maps kept as k-space kernels (`CoilKernels`) are weights that are made where they are used
+(`Factor::EXPANDED`, `expand.cuh`), on a processor. A map is the sum over a few samples of a coil's
+spectrum times a matrix along each axis. A thread makes the box of a map that its strip reads, and
+from there it is a weight like any other: the load and the store of a coil share it, and no pass has
+code of its own for it. Where samples fold onto a short grid, a thread makes only the rows that meet
+at its places. Columns to the left and right of the middle one are each other's conjugate, and so are
+rows, so a quarter of the products is left. A strip is as large as half of a core's own cache.
+
+There and back, 6 coils with 24 x 24 x 24 samples, 160 x 160 x 160, ms (MiB of the process beside the
+images), in turns with the kernels written for it (`made.cuh` and `mri.expand`), the better of two:
+
+| samples | 4 threads | by hand | 1 thread | by hand |
+|---|---|---|---|---|
+| every 2nd along two axes | 32 (137) | 45 (129) | 107 (85) | 123 (108) |
+| the same, shifted from row to row | 35 (97) | 43 (128) | 109 (84) | 124 (107) |
+| every 3rd along one axis | 59 (126) | 74 (139) | 193 (144) | 190 (117) |
+| 30 % of the lines | 63 (97) | 60 (139) | 201 (112) | 187 (117) |
+| half of the points | 113 (149) | 149 (364) | 302 (171) | 314 (170) |
+
+The memory moves by an image, 31 MiB, from run to run.
 
 ## More than one way through a product
 
@@ -275,7 +316,92 @@ then the passes of each part: `3d 8*[line0(1|0) line1 inner line1 line0(0|1)]` i
 one, with a weight as the first pass loads and one as the last stores. No size and no limit of
 a machine is in it, so for one product it means the same plan everywhere.
 
-The list is for comparing plans (issue 412). Making an operator does not ask for it.
+Threads, or a card's blocks, can go through one plan in several ways too. `Any::settle` in
+any.cu makes what one of them needs or says why the plan has none:
+
+- on a processor `strips` (a thread takes some places through all passes), `coils` (a volume of
+  its own for each thread), `slabs` and `folds` (for samples in a regular pattern), `parts` (a
+  coil for each thread, a sum of its own) and `passes` (all threads in one pass after the other);
+- on a card `planes 16` (three passes in one launch, 16 columns of a plane to a block; also 8, 6
+  and 4) and `launches 4` (a pass after the other, up to 4 parts at once; also 1, 2 and so on up
+  to all of them). Without a number it is the one by the rules of planes.h. By name only what
+  fits the card counts, not whether planes.h finds it worth while;
+- on a card also `images`: each part by itself, and passes of it that do the same to one image
+  after the other, the partitions of a slab or the images of a basis, in one launch. They may
+  where they follow one another evenly and none reads or writes what another one writes; adding
+  up in one image is no obstacle for what adds with atomic additions (`compose::alongside`). It
+  takes no memory more than `launches 1`, and fills a card that one flat image leaves idle.
+  `images 8` does it for up to 8 parts at once.
+
+What adds up in one image waits for its turn within a block, so a launch of nothing else is as
+small as one image: the slices of a shot that add up in a coil's samples ran as 64 blocks of an
+A40. Where images to add up in lie beside each other, a launch takes both: blocks side by side for
+each image, one after the other in a block what adds up in it. `launches N` does so for parts
+(`compose::beside`, all coils while the slices of each add up) and `images N` for the passes of a
+part and the parts (`compose::crossed`, on the way back all slices while the coils of each add
+up). Legal where the steps from one to the next are even both ways and each writes to images of
+its own; so far for one transform along an outer axis.
+
+`_composed.ways(op, device)` lists every plan with each of these, named by both: `3d ... /
+strips`. The way by the rules comes first, and `lacking=False` leaves out what cannot run.
+`_composed.composed(op, device, name)` makes one or says why not; nothing takes its place. A
+new way is a word in `Any::Way` and `way_names` and a case in `settle`.
+
+## Which way runs
+
+The first call of a product chooses, and wisdom keeps the name (`_composed._taken`). The
+candidates are every way that can run of every form of the operator, and the kernels of its
+parts (`kernels`):
+
+- A **form** is how the product is written. For samples in a regular pattern `_lattice.stand_in`
+  makes one with short transforms. Its ways are named `short: ...` and those of the operator as
+  given `given: ...`. No rule says which is better.
+- The **formula** only says what is not worth a trial: on a card the score of its launches
+  (`Composed.seconds`), on a processor the bytes that the passes move. Those know nothing of a
+  cache, so the first way of each form is always looked at.
+- **Memory** comes first, for the trial as well: a way that works in more than both the way by the
+  rules and the kernels (1 % or 32 MiB more are allowed) is not tried, nor taken out of wisdom. So
+  launches side by side, 6 to 15 % faster on the A40 for 4 to 6 times the memory, do not win by
+  that alone.
+- On a card the kernels and three ways are timed: the one by the rules, the best by the score, and
+  the best that goes through the volume in another manner (`planes`, `launches`, `images`). On an
+  A40 those hold one within 5 % of the best in 120 of 122 products (issue 412).
+- The **trial** runs each way once, then the best four in turns (`_choices.pick`), and ends
+  after two seconds with what it has. Of ways within a twentieth the leanest in memory wins.
+- Without a trial (wisdom off, a product that takes too long) the way by the rules runs, on a
+  card the kernels where all are there.
+- On a processor a normal operator can also go a few places at a time (`_places.alone`). That
+  is compared with the winner in the same manner.
+
+`_composed.told(op, device)` tells the candidates, what is known of each, the times, what was
+taken and why. `_composed.force(op, device, name)` takes one by hand; wisdom is neither asked
+nor told.
+
+A pattern written out in full that is the same along an axis counts as one that was given so:
+the transforms along that axis undo each other. The values are read once, when the passes are
+made.
+
+`runtime/common/score.h` says how long a plan takes on a card, from what its passes do and the
+speeds measured on that card (`card.h`), without a size or a card's name in a rule. For each launch
+it counts
+
+- the bytes that come from the memory, and those another block has just brought into the cache: an
+  image that all coils read, the sum they add to; a block that turns there and back adds its coils
+  up itself, and maps used twice in a pass are read once;
+- launches that only write zeros, before the samples of a pattern are put among them;
+- samples that a transform finds by a table, at the speed of `Machine::folds`: that runs while the
+  memory works, so the longer of the two counts;
+- the steps of the transforms, with their odd factors;
+- how full the card is: blocks of the launch against the blocks it holds at once by shared memory,
+  the driver's reserve for each included;
+- for planes in one launch, the layout of `planes.h`.
+
+A number that a card does not tell is not taken as zero: without the count of processors a launch is
+taken to be full, and planes have no score. Registers are not counted yet.
+Against 88 times of plans that the rules chose on an A40 (issue 412, 192 and 256 cubed, 8 coils),
+with no number fitted to them, the score is off by a factor of 1.12 in the median, 1.20 for four of
+five, 1.47 at worst. What it counts was chosen by looking at them, so new cases may be further off.
+It does not choose anything yet.
 
 ## What could go wrong
 

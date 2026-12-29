@@ -178,7 +178,11 @@ def of_segments(encoding, b, c) -> LinearOperator | None:
     if basis is None or recorded(b, c):
         return None
     K, frames = basis.shape
-    b = _of_frames(constant(b), tuple(encoding.oshape[1:]))
+    samples = tuple(encoding.oshape[1:])
+    b = constant(b)
+    if b.dim() <= len(samples):  # its first axis is that of the terms, always
+        b = b.reshape(len(b), *(1,) * (len(samples) + 1 - b.dim()), *b.shape[1:])
+    b = _of_frames(b, samples)
     image = tuple(encoding.ishape[1:])
     c = _of_places(constant(c), image, 1)
     if b is None or c is None:

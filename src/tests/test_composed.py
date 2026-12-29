@@ -1,13 +1,16 @@
 """Products put together from passes (compose.h, runtime/cuda/lines/any.cu)
 against every factor written out in double precision."""
 
+import collections
 import contextlib
 import ctypes
 import functools
 import itertools
+import json
 import math
 import pathlib
 import random
+import shutil
 import subprocess
 import sys
 
@@ -16,7 +19,7 @@ import mrlang as mr
 import numpy as np
 import pytest
 import torch
-from mrlang import _apply, _composed, _loops, _native, _rigid
+from mrlang import _apply, _choices, _composed, _lattice, _loops, _native, _rigid
 from mrlang._algebra import Identity, _Block, _part, _Scale
 from mrlang._algebra import _plain as _as_plain
 from mrlang._lattice import Fold
@@ -516,12 +519,19 @@ def library(request, tmp_path_factory):
     return card_on_host.for_processor(out, "any"), 400, 24
 
 
-def _checked(seed, lib, monkeypatch, longest=24, factors=None, place=None):
-    """None, or why the product has no passes.  ``place``: where its input lies."""
+def _card_is(lib, processors: int) -> None:
+    """The emulated card has so many from now on: a library asks once and remembers."""
+    lib.card_is(processors)
+    lib.mrlang_lines_blocks_forget()
+
+
+def _checked(seed, lib, monkeypatch, longest=24, factors=None, place=None, way=None):
+    """None, or why the product has no passes.  ``place``: where its input lies.
+    ``way``: one of its ways (``_composed.ways``) in place of that by the rules."""
     factors = factors or drawn(seed, longest)
     monkeypatch.setattr(_composed, "_library", lambda device: _composed._entries(lib))
     op = _Compose(list(reversed(factors)), simple=True)
-    made = _composed.composed(op, torch.device("cpu"))
+    made = _composed.composed(op, torch.device("cpu"), way)
     if isinstance(made, str):
         return made
     g = torch.Generator().manual_seed(seed)
@@ -541,6 +551,56 @@ def _checked(seed, lib, monkeypatch, longest=24, factors=None, place=None):
     got = made._apply_native(x, before.clone(), add=True)
     assert (got - before - want).abs().max() / most < 3e-5, (seed, op)
     return None
+
+
+def _some_places(seed, longest):
+    """Coil images, a transform along some axes, and samples at some places of the first
+    axis or two, a few of them several times: there, back, or there and back."""
+    r, g = random.Random(seed), torch.Generator().manual_seed(seed)
+    cplx = functools.partial(torch.randn, dtype=torch.complex64, generator=g)
+    lengths = [n for n in (2, 3, 4, 6, 8, 12) if n <= longest]
+    grid, k = [r.choice(lengths) for _ in "zyx"], r.randint(1, 2)
+    shape, size = (r.choice([1, 2, 5]), *grid), math.prod(grid[:k])
+    many = r.randint(max(1, size // 8), size)
+    place = torch.randperm(size, generator=g)[:many]
+    if r.random() < 0.4:
+        place = torch.randint(size, (many,), generator=g)
+    place = torch.where(torch.rand(many, generator=g) < 0.1, -1, place)  # padding
+    w = cplx(*place.shape) if r.random() < 0.5 else None
+    axes = r.choice([(1,), (2,), (1, 2), (1, 2, 3)])
+    there = [
+        mr.Coils(cplx(*shape), tuple(grid)),
+        FFT(shape, axes, centered=r.random() < 0.5),
+        _rows(place, shape, k, w),
+    ]
+    back = [f.H for f in reversed(there)]
+    way = r.random()
+    return there if way < 0.4 else back if way < 0.8 else there + back
+
+
+def _shot_of_a_slab(seed, longest):
+    """The lines of a shot, of partitions that a matrix makes from the slices: these add
+    up in each coil's samples, and come from them."""
+    r, g = random.Random(seed), torch.Generator().manual_seed(seed)
+    cplx = functools.partial(torch.randn, dtype=torch.complex64, generator=g)
+    coils, slices = r.choice([1, 2, 3, 5]), r.choice([1, 2, 3, 5, 8])
+    rows = r.randint(1, 5)
+    lengths = [n for n in (2, 4, 6, 8, 12) if n <= longest]
+    y, x = r.choice(lengths), r.choice(lengths)
+    at = torch.randperm(rows * y, generator=g)[: r.randint(1, max(1, rows * y // 2))]
+    C = mr.Coils(cplx(coils, slices, y, x), (slices, y, x))
+    A = _rigid._line_passes(C, None, at.int(), cplx(len(at)), cplx(rows, slices))
+    way = r.random()
+    op = A if way < 0.4 else A.H if way < 0.6 else A.H @ A
+    return list(reversed(op._factors()))
+
+
+def _rows(place, shape, k, w):
+    """Samples of whole planes (``k`` 1) or lines (2) of a grid."""
+    at = [place] if k == 1 else [place.div(shape[2], rounding_mode="floor"), place]
+    if k == 2:
+        at[1] = torch.where(place < 0, -1, place % shape[2])
+    return Sampled(torch.stack(at, -1), shape, 3, w)
 
 
 def _coils_that_fold(seed, longest):
@@ -585,6 +645,181 @@ def test_coils_that_fold_go_together_at_every_place(some, library, monkeypatch):
         refused.append(_checked(seed, lib, monkeypatch, longest, factors))
     assert set(refused) <= {None, "a length that the transform does not take"}
     assert refused.count(None) > len(refused) // 2
+
+
+@pytest.mark.parametrize("some", range(4))
+def test_every_way_through_a_product_gives_its_image(some, library, monkeypatch):
+    """Not only the one by the rules: each order of passes, and each way that threads
+    or blocks go through them.  Its name makes it again, and other names nothing."""
+    lib, most, longest = library
+    monkeypatch.setattr(_composed, "_library", lambda device: _composed._entries(lib))
+    host, seen = torch.device("cpu"), collections.Counter()
+    for seed in range(40_000 + some, 40_000 + most // 4, 4):
+        folds = seed % 8 < 4
+        factors = _coils_that_fold(seed, longest) if folds else drawn(seed, longest)
+        op = _Compose(list(reversed(factors)), simple=True)
+        listed = _composed.ways(op, host)
+        made = {n: way for n, way in listed.items() if not isinstance(way, str)}
+        assert set(_composed.ways(op, host, lacking=False)) == set(made)
+        if isinstance(ruled := _composed.composed(op, host), str):
+            assert not made
+            continue
+        first = made[next(iter(listed))]
+        told = ("parts", "passes", "work", "launches", "moved")
+        assert all(getattr(first, t) == getattr(ruled, t) for t in told)
+        g = torch.Generator().manual_seed(seed)
+        x = torch.randn(op.ishape, dtype=torch.complex64, generator=g)
+        want, single = x.to(torch.complex128), x
+        for f in reversed(op._factors()):
+            want = applied(f, want)
+            single = applied(f, single).to(torch.complex64)
+        rounding = 1e6 * float((single - want).abs().max())
+        size = max(rounding, float(want.abs().max()), 0.1 * float(x.abs().max()))
+        for name, way in made.items():
+            seen[name.split(" / ")[1]] += 1
+            got = way._apply_native(x)
+            assert (got - want).abs().max() / size < 2e-5, (seed, name, op)
+            again = _composed.composed(op, host, name)
+            assert torch.equal(again._apply_native(x), got), (seed, name)
+        for name, why in listed.items():
+            if name not in made:
+                assert why and isinstance(_composed.composed(op, host, name), str)
+        assert isinstance(_composed.composed(op, host, "3d [] / passes"), str)
+    assert len(seen) > (0 if most == 40 else 3), seen
+
+
+@pytest.mark.parametrize("alike", [(0,), (1,), (2,), (0, 1), (0, 2), (1, 2), (0, 1, 2)])
+def test_a_pattern_written_out_in_full_is_alike_all_the_same(
+    alike, library, monkeypatch
+):
+    """Transforms along an axis on which the pattern does not depend undo each other,
+    whether it was given so or as an array of all samples."""
+    monkeypatch.setattr(
+        _composed, "_library", lambda device: _composed._entries(library[0])
+    )
+    grid, host = (6, 4, 8), torch.device("cpu")
+    g = torch.Generator().manual_seed(5)
+    few = [1 if d in alike else n for d, n in enumerate(grid)]
+    mask = torch.rand(*few, generator=g) > 0.5
+    maps = torch.randn(2, *grid, dtype=torch.complex64, generator=g)
+    x = torch.randn(*grid, dtype=torch.complex64, generator=g)
+    made = []
+    for given in (mask, mask.expand(grid).contiguous()):
+        N = mr.Sense(maps, mask=given.float()).N
+        made.append(_composed.composed(_Compose(N._factors(), simple=True), host))
+    assert made[0].passes == made[1].passes and made[0].moved == made[1].moved
+    got, want = made[1]._apply_native(x), made[0]._apply_native(x)
+    assert (got - want).norm() <= 1e-6 * want.norm()
+    mask = mask.expand(grid).clone()  # one sample is not alike
+    mask[0, 0, 0] = ~mask[0, 0, 0]
+    N = _Compose(mr.Sense(maps, mask=mask.float()).N._factors(), simple=True)
+    y = x.to(torch.complex128)
+    for f in reversed(N._factors()):
+        y = applied(f, y)
+    assert (_composed.composed(N, host)._apply_native(x) - y).norm() < 1e-5 * y.norm()
+
+
+def test_images_that_take_turns_group_the_rows_of_each_plane():
+    """Several images of a part add to one: a thread that takes the planes one by one
+    never waits for rows of a group that it only comes to in the next plane."""
+    grid, host = (6, 10, 16), torch.device("cpu")
+    if _composed._library(host) is None:
+        pytest.skip("no kernels")
+    g = torch.Generator().manual_seed(2)
+    mask = (torch.rand(1, 10, 1, generator=g) > 0.4).float()
+    maps, b, c, x = (
+        torch.randn(*shape, dtype=torch.complex64, generator=g)
+        for shape in ((3, *grid), (4, 16), (4, *grid), grid)
+    )
+    S = mr.Segmented(mr.Sense(maps, mask=mask), b, c)
+    want = S.H(S(x))
+    seen = 0
+    for name, op in _composed.ways(S.N, host).items():
+        if isinstance(op, str) or not name.endswith("coils"):
+            continue
+        seen += 1
+        assert (op._apply_native(x) - want).norm() < 1e-5 * want.norm(), name
+    assert seen
+
+
+def test_listed_lines_are_compared_with_the_ways_of_the_product():
+    """Lines given by their places have a kernel of their own; the ways through the
+    product as it was given are candidates beside it."""
+    grid, host = (48, 48, 48), torch.device("cpu")
+    if _composed._library(host) is None:
+        pytest.skip("no kernels")
+    g = torch.Generator().manual_seed(5)
+    at = (torch.rand(48, 48, generator=g) < 0.05).nonzero()
+    maps = torch.randn(8, *grid, dtype=torch.complex64, generator=g)
+    for back in (False, True):
+        A = mr.Sense(maps, positions=at)
+        A = A.H if back else A
+        short = _lattice.stand_in(A, host)
+        if not short.__dict__.get("_in_lines"):
+            pytest.skip("no kernel for the lines alone")
+        x = torch.randn(*A.ishape, dtype=torch.complex64, generator=g)
+        want = _composed.kernels_of(short, host)(x)
+        every = _composed.told(A, host)["candidates"]
+        names = [c["name"] for c in every if c["state"] == "eligible"]
+        assert _composed.PARTS in names and len(names) > 1
+        for name in names:
+            _composed.force(A, host, name)
+            assert (A(x) - want).norm() < 1e-5 * want.norm(), name
+
+
+def test_the_trial_may_take_any_way(monkeypatch):
+    """An operator gives its image whichever way it is told to go, by the choice or by
+    hand, and says what it had to choose from."""
+    from mrlang import _choices
+
+    grid, host = (12, 10, 16), torch.device("cpu")
+    if _composed._library(host) is None:
+        pytest.skip("no kernels")
+    g = torch.Generator().manual_seed(1)
+    maps = torch.randn(3, *grid, dtype=torch.complex64, generator=g)
+    mask = (torch.rand(12, 10, 1, generator=g) > 0.4).float()
+    phase = torch.randn(*grid, dtype=torch.complex64, generator=g)
+    x = torch.randn(*grid, dtype=torch.complex64, generator=g)
+    monkeypatch.setenv("MRLANG_PLACES", "0")
+
+    def normal():
+        S = mr.Sense(maps, mask=mask.expand(grid).contiguous())
+        return (S @ mr.Diagonal(phase, grid)).N
+
+    want, names = normal()(x), []
+    offered, pick = [], _choices.pick
+
+    def take(what, case, costs, *how, told=None, **more):
+        if what != "passes":
+            return pick(what, case, costs, *how, told=told, **more)
+        offered.append((len(case[0][0]), list(costs)))  # the factors, and the ways
+        told["decision"] = "trial"
+        return names[-1] if names and names[-1] in costs else next(iter(costs))
+
+    monkeypatch.setattr(_choices, "pick", take)
+    monkeypatch.setattr(_choices, "remembered", lambda *case: None)
+    op = normal()
+    op(x)
+    every = max(offered)[1]
+    assert _composed.PARTS in every and len(every) > 4
+    for name in every:
+        names.append(name)
+        op = normal()
+        assert (op(x) - want).norm() < 1e-5 * want.norm(), name
+        choice = next(c for k, c in op._kept.items() if k[0] == "choice")
+        assert choice["selected"] == name
+        _composed.force(by_hand := normal(), host, name)
+        assert (by_hand(x) - want).norm() < 1e-5 * want.norm(), name
+        assert (by_hand(x) - want).norm() < 1e-5 * want.norm(), name
+    monkeypatch.setattr(_choices, "pick", pick)
+    told = _composed.told(normal(), host)
+    states = {c["name"]: c["state"] for c in told["candidates"]}
+    assert set(every) <= set(states) and "not_representable" in states.values()
+    assert states[told["selected"]] == "eligible"
+    assert told["decision"] in ("formula", "wisdom", "trial")
+    json.dumps(told)
+    with pytest.raises(ValueError, match="no way of that name"):
+        _composed.force(normal(), host, "3d [] / sideways")
 
 
 def test_coils_that_fold_there_and_back_take_no_work_space(library, monkeypatch):
@@ -633,6 +868,49 @@ def test_a_transform_takes_the_fold_beside_it(way, library, monkeypatch):
     assert made.passes == coils * passes[0 if card else 1]
 
 
+@pytest.mark.parametrize("d", [1, 2])
+@pytest.mark.parametrize("axis", [0, 1])
+@pytest.mark.parametrize("seed", range(3))
+def test_the_last_transform_writes_the_zeros_too(seed, axis, d, library, monkeypatch):
+    """Samples that no place goes to are written with those that have one, as a way of
+    its own, and left alone where the answer is added.  Where a place has no sample
+    there is nobody to write some of them, so no such way."""
+    lib, *_ = library
+    if not lib._name.endswith("lines_on_host.so"):
+        pytest.skip("a processor keeps the samples apart")
+    monkeypatch.setattr(_composed, "_library", lambda device: _composed._entries(lib))
+    monkeypatch.setattr(_composed, "ZEROS_LISTED", 4)  # images this small
+    monkeypatch.setattr(_composed, "BESIDE", {"cpu"})
+    host, g = torch.device("cpu"), torch.Generator().manual_seed(seed)
+    grid = [(4, 6, 5), (6, 8, 3), (8, 2, 7)][seed]
+    grid = grid[axis:]
+    many = math.prod(grid[:d])
+    places = torch.full((3 * many + seed,), -1)
+    places[torch.randperm(len(places), generator=g)[:many]] = torch.arange(many)
+    places[(places < 0).nonzero()[: seed * many // 4, 0]] = 0  # some twice
+    maps = mr.Coils(torch.randn(3, *grid, dtype=torch.complex64, generator=g), grid)
+    for all_reached in (True, False):
+        if not all_reached:
+            places[places == 0] = -1
+        at = [places] if d == 1 else [places // grid[1], places % grid[1]]
+        at = torch.stack(at, -1).masked_fill(places[:, None] < 0, -1)
+        S = Sampled(at, (3, *grid), len(grid))
+        op = _Compose([S, FFT((3, *grid), (1,)), maps], simple=True)
+        ways = _composed.ways(op, host, lacking=False)
+        some = {n: way for n, way in ways.items() if ">0" in n}
+        assert bool(some) == all_reached
+        x = torch.randn(grid, dtype=torch.complex64, generator=g)
+        want = S(FFT((3, *grid), (1,))(maps(x)))
+        assert (want == 0).any()
+        for way in some.values():
+            out = torch.full_like(want, torch.nan)
+            way._apply_native(x, out)
+            assert (out - want).abs().max() < 1e-5 * want.abs().max()
+            out = torch.ones_like(want)
+            way._apply_native(x, out, add=True)
+            assert (out - 1 - want).abs().max() < 1e-5 * (1 + want.abs().max())
+
+
 @pytest.mark.parametrize("coils", [1, 3])
 @pytest.mark.parametrize(
     "last",
@@ -660,7 +938,7 @@ def test_the_last_store_has_a_solvers_sums(last, coils, library, monkeypatch):
     op = _Compose([maps.H, F.H, W, F, maps], simple=True)
     made = _composed.composed(op, torch.device("cpu"))
     assert made.passes == coils * (1 if last == "round" else 3)
-    lib.card_is(4 if last == "planes" else 2)  # half full, or too few blocks for it
+    _card_is(lib, 4 if last == "planes" else 2)  # half full, or too few blocks for it
     p, lam, rho, times = cplx(*grid), 0.3, 0.7, (1.0, 0.5, 2.0)
     want = made._apply_native(p) + lam * p
     for d, t in enumerate(times):
@@ -790,22 +1068,6 @@ def test_a_transform_of_odd_length(axis, n, library, monkeypatch):
         W = Multiply(torch.randn(*grid, dtype=torch.complex64, generator=g), shape)
         for factors in ([F], [F.H], [F, W, F.H], [W, F, W]):
             assert _checked(n, lib, monkeypatch, factors=factors) is None
-
-
-def test_a_pass_more_over_all_coils_is_a_cut_too(monkeypatch):
-    """The transforms of all coils hold no more than the data here, and still they are
-    written and read once more between two kernels.  Weights alone are no such pass."""
-    n, g = (6, 5, 4), torch.Generator().manual_seed(1)
-    cplx = lambda *s: torch.randn(s, dtype=torch.complex64, generator=g)  # noqa: E731
-    frames, coils = mr.Mix(cplx(2, 2), (4, 2, *n), axis=1), (4, 2, *n)
-    A = frames @ FFT(coils, (2, 3, 4)) @ mr.Coils(cplx(4, 1, *n), (2, *n))
-    weighted = mr.Diagonal(cplx(*n), coils) @ FFT(coils, (2, 3, 4))
-    kernels = [(0, 2), (2, 3)]
-    monkeypatch.setattr(_apply, "_runs", lambda *_: tuple(kernels))
-    monkeypatch.setattr(_apply, "_there", lambda *_: False)
-    assert _composed._apart(A, torch.device("cpu"))
-    small = weighted @ mr.Coils(cplx(4, 1, *n), (2, *n))
-    assert not _composed._apart(small, torch.device("cpu"))  # weights alone
 
 
 @pytest.mark.parametrize("some", range(4))
@@ -1026,8 +1288,11 @@ def test_phases_where_a_thread_has_some_places(axis, coils, library, monkeypatch
     F = FFT(shape, tuple(len(lead) + d for d in range(3)), centered=False)
     numbers = torch.tensor([0.03, 0.04, 1.3], dtype=torch.float64)
     ramp = Ramp(shape, numbers, len(lead) + axis)
+    # What a card's kernels cannot do they say.
+    beside = "phases that follow from the place, beside other weights"
+    may = (None,) if library[1] > 40 else (None, beside)
     for factors in ([F, ramp], [ramp, F.H], [F, ramp, F.H]):
-        assert _checked(1, library[0], monkeypatch, factors=factors) is None
+        assert _checked(1, library[0], monkeypatch, factors=factors) in may
 
 
 @pytest.mark.parametrize("back", [False, True])
@@ -1088,9 +1353,13 @@ def test_a_volume_or_two_through_shears(what, seed, library, monkeypatch):
     kept[r.randrange(5)] = True
     numbers, by = 0.1 * torch.randn(2, 5, 3, dtype=torch.float64, generator=g)
     numbers, by = numbers * kept, by * kept if r.random() < 0.7 else by
-    two, back = what in (_rigid.TANGENT, _rigid.GRADIENT), what in (
-        _rigid.ADJOINT,
-        _rigid.GRADIENT,
+    two, back = (
+        what in (_rigid.TANGENT, _rigid.GRADIENT),
+        what
+        in (
+            _rigid.ADJOINT,
+            _rigid.GRADIENT,
+        ),
     )
     K, phase = r.choice([None, 1, 3]), w(*grid) if r.random() < 0.5 else None
     basis = None if K is None else w(K)
@@ -1117,6 +1386,47 @@ def test_a_volume_or_two_through_shears(what, seed, library, monkeypatch):
                 assert (want is None) == (got is None)
                 if want is not None:
                     assert (got - want).abs().max() < 1e-5 * want.abs().max()
+
+
+@pytest.fixture
+def one_thread():
+    """Some ways through a volume are only taken by a thread that has it to itself."""
+    before = torch.get_num_threads()
+    torch.set_num_threads(1)
+    yield
+    torch.set_num_threads(before)
+
+
+@pytest.mark.parametrize("there, back", [(True, False), (False, True), (True, True)])
+@pytest.mark.parametrize("between", ["weights", "matrix"])
+def test_a_short_axis_centred_one_way_alone(
+    there, back, between, library, monkeypatch, one_thread
+):
+    """The signs of its samples do not cancel then."""
+    whole = (5, 2, 4, 48)
+    g = torch.Generator().manual_seed(3)
+    if between == "matrix":
+        W = mr.Mix(torch.randn(5, 5, dtype=torch.complex64, generator=g), whole, 0)
+    else:
+        weights = torch.randn(whole, dtype=torch.complex64, generator=g)
+        W = mr.Diagonal(weights, whole)
+    row, short = FFT(whole, (3,)), [FFT(whole, (2,), centered=c) for c in (there, back)]
+    factors = [short[0], row, W, row.H, short[1].H]
+    assert _checked(3, library[0], monkeypatch, factors=factors) is None
+
+
+@pytest.mark.parametrize("before", [False, True])
+def test_a_matrix_of_channels_beside_the_coils(before, library, monkeypatch):
+    """Every coil has its channels: a transform stores or reads one image alone."""
+    g = torch.Generator().manual_seed(4)
+    noise = lambda *s: torch.randn(s, dtype=torch.complex64, generator=g)  # noqa: E731
+    F, W = FFT((1, 12), (1,)), mr.Diagonal(noise(1, 12), (1, 12))
+    S = Multiply(noise(4, 1, 12), (1, 12))
+    M = mr.Mix(noise(1, 2), (4, 2, 12), 1)  # two channels into one
+    factors = [F, W, F.H, S, M.H]
+    if before:
+        factors = [f.H for f in reversed(factors)]
+    assert _checked(4, library[0], monkeypatch, factors=factors) is None
 
 
 @pytest.mark.parametrize("crop", ["in", "out", "both", "neither"])
@@ -1282,6 +1592,131 @@ def _planes(seed: int, longest: int) -> tuple:
     )
 
 
+def test_planes_are_refused_with_their_reason(library, monkeypatch):
+    lib, many, _ = library
+    if many != 40:
+        pytest.skip("a processor has strips")
+    monkeypatch.setattr(_composed, "_library", lambda device: _composed._entries(lib))
+
+    def refused(factors):
+        op = _Compose(list(reversed(factors)), simple=True)
+        listed = _composed.ways(op, torch.device("cpu")).items()
+        return {n.split(" / ")[-1]: w for n, w in listed if isinstance(w, str)}
+
+    _card_is(lib, 1)
+    assert "than the card holds" in refused(_planes(0, 8)[0])["planes 4"]
+    _card_is(lib, 1000)
+    # Four planes beside each other go as one: a block has a multiple of four columns.
+    assert "share evenly" in refused(_along_the_readout(0)[0])["planes 6"]
+    _card_is(lib, 2)
+
+
+def test_planes_and_launches_of_every_size_by_name(library, monkeypatch):
+    """Blocks with any number of a plane's columns, and any number of parts a launch,
+    whether or not the rules of planes.h would take them; and each says what it does."""
+    lib, many, _ = library
+    if many != 40:
+        pytest.skip("a processor has strips")
+    monkeypatch.setattr(_composed, "_library", lambda device: _composed._entries(lib))
+    card, ran = _choices.Machine(4e11, 2e12, 6e6, 1e12, 1e12, 1e12, 5e-6), set()
+    for seed in range(4):
+        factors, blocks = _planes(seed, 8)
+        op = _Compose(list(reversed(factors)), simple=True)
+        for units in (max(1, blocks // 2), 4 * blocks):  # too few, and far too many
+            _card_is(lib, units)
+            for name, way in _composed.ways(op, torch.device("cpu")).items():
+                if units < blocks and "planes" not in name:
+                    continue
+                why = _checked(seed, lib, monkeypatch, factors=factors, way=name)
+                assert (why is None) == (not isinstance(way, str)), (seed, name, why)
+                if why is None:
+                    ran.add(name.split(" / ")[-1])
+                    assert len(way.counted()) == way.launches
+                    assert way.seconds(card) > 0
+    _card_is(lib, 2)
+    assert ran > {*(f"planes {n}" for n in (4, 6, 8, 16)), "launches 1", "launches 2"}
+
+
+def test_like_images_of_a_part_in_one_launch_by_name(library, monkeypatch):
+    """The images of a basis or the partitions of a slab, each with passes of its own
+    that do the same: fewer launches, the same images; a pass that needs what another
+    one writes stays behind it."""
+    lib, many, _ = library
+    if many != 40:
+        pytest.skip("a processor has no launches")
+    monkeypatch.setattr(_composed, "_library", lambda device: _composed._entries(lib))
+    ran = 0
+    for seed in range(48):
+        factors = drawn(seed, 12)
+        op = _Compose(list(reversed(factors)), simple=True)
+        ways = _composed.ways(op, torch.device("cpu"))
+        for name, way in ways.items():
+            plan, _, how = name.rpartition(" / ")
+            if how == "images" and not isinstance(way, str):
+                assert way.launches < way.passes, (seed, name)
+                assert len(way.counted()) >= way.launches
+                why = _checked(seed, lib, monkeypatch, factors=factors, way=name)
+                assert why is None, (seed, name)
+                ran += 1
+    assert ran > 10
+
+
+def test_what_adds_up_waits_in_a_block_beside_the_others(library, monkeypatch):
+    """The slices that add up in the samples of a coil go one after the other, all coils
+    side by side; and on the way back the coils that add up in a slice, all slices."""
+    lib, many, _ = library
+    if many != 40:
+        pytest.skip("a processor has no launches")
+    monkeypatch.setattr(_composed, "_library", lambda device: _composed._entries(lib))
+    monkeypatch.setattr(_composed, "BESIDE", {"cpu"})
+    monkeypatch.setattr(_composed, "BEHIND", 1)
+    once = both = 0
+    for seed in range(60):
+        factors = _shot_of_a_slab(seed, 12)
+        op = _Compose(list(reversed(factors)), simple=True)
+        ways = _composed.ways(op, torch.device("cpu"))
+        for name, way in ways.items():
+            if isinstance(way, str) or not (">" in name or "<" in name):
+                continue
+            why = _checked(seed, lib, monkeypatch, factors=factors, way=name)
+            assert why is None, (seed, name)
+            slices, coils = factors[0].oshape[1], factors[0].oshape[0]
+            if min(slices, coils) > 1:
+                once += "*[line1>(1|1)]" in name and way.launches <= 2 < way.passes
+                both += " / images " in name and way.launches <= 3 < way.passes
+    assert min(once, both) > 3, (once, both)
+
+
+def test_a_transform_takes_samples_at_some_places_only(library, monkeypatch):
+    """Where not every place of the grid has a sample, a transform may still write to
+    the samples itself and add them up as it loads; the other places are zero."""
+    lib, many, _ = library
+    if many != 40:
+        pytest.skip("a processor keeps tables apart")
+    monkeypatch.setattr(_composed, "_library", lambda device: _composed._entries(lib))
+    monkeypatch.setattr(_composed, "BESIDE", {"cpu"})
+    monkeypatch.setattr(_composed, "BEHIND", 1)
+    writes = loads = lists = 0
+    for seed in range(60):
+        factors = _some_places(seed, 12)
+        op = _Compose(list(reversed(factors)), simple=True)
+        ways = _composed.ways(op, torch.device("cpu"))
+        for name, way in ways.items():
+            if isinstance(way, str) or not (">" in name or "<" in name):
+                continue
+            why = _checked(seed, lib, monkeypatch, factors=factors, way=name)
+            assert why is None, (seed, name)
+            writes += ">" in name
+            loads += "<" in name
+        # The list has a number for every place of the sampled axes, not of the readout.
+        for f in factors:
+            f = getattr(f, "op", f)
+            for begins in f.__dict__.get("_begins", {}).values():
+                assert begins.numel() == math.prod(f.spatial[: f.d]) + 1, seed
+                lists += 1
+    assert min(writes, loads, lists) > 20
+
+
 @pytest.mark.parametrize("some", range(4))
 def test_all_coils_of_a_plane_go_in_one_launch(some, library, monkeypatch):
     """What lies between the passes of a plane stays in a card's cache.  A readout
@@ -1292,12 +1727,118 @@ def test_all_coils_of_a_plane_go_in_one_launch(some, library, monkeypatch):
     together = 0
     for seed in range(100 * some, 100 * some + 8):
         factors, blocks = _planes(seed, 12)
-        lib.card_is((blocks + 1) // 2)
+        _card_is(lib, (blocks + 1) // 2)
         before = lib.card_ran_together()
         assert _checked(seed, lib, monkeypatch, factors=factors) is None
         together += lib.card_ran_together() > before
-    lib.card_is(2)
+    _card_is(lib, 2)
     assert together > 2
+
+
+def _along_the_readout(seed: int) -> tuple:
+    """Coils there and back along the first two axes, at every place of a readout that
+    no transform goes along: four planes at a time, beside each other in memory."""
+    r, g = random.Random(seed), torch.Generator().manual_seed(seed)
+    cplx = lambda *s: torch.randn(s, dtype=torch.complex64, generator=g)  # noqa: E731
+    coils, items = r.randint(1, 3), r.choice([1, 1, 2])
+    image = (
+        items,
+        r.choice([4, 6, 8, 12]),
+        r.choice([4, 6, 8, 12]),
+        4 * r.randint(1, 4),
+    )
+    lead, wide = (
+        (coils, *image),
+        (coils, items, image[1] + r.choice([0, 0, 4]), *image[2:]),
+    )
+    storage = lambda: r.choice([None, torch.bfloat16])  # noqa: E731
+    some = lambda s: tuple(1 if r.random() < 0.3 else n for n in s)  # noqa: E731
+    A = [mr.Diagonal(cplx(*some(image)), image, storage())] if r.random() < 0.4 else []
+    own = (1, *image[1:]) if r.random() < 0.5 else image
+    A.append(mr.Coils(cplx(coils, *own), image, storage()))
+    if r.random() < 0.3:
+        A.append(mr.Diagonal(torch.rand(*some(lead), generator=g), lead))
+    if lead != wide:
+        A.append(Pad(lead, wide))
+    A.append(FFT(wide, (2, 3), centered=r.random() < 0.5))
+    mask = cplx(*wide[2:4], r.choice([1, wide[4]]))  # alike along no transform
+    middle = mr.Diagonal(mask, wide, storage())
+    width = 8 if wide[2] & (wide[2] - 1) else 16
+    blocks = items * image[3] // 4 * -(-4 * image[2] // width)
+    return [*A, middle, *[f.H for f in reversed(A)]], blocks
+
+
+def test_planes_along_the_readout_go_in_one_launch(library, monkeypatch, tmp_path):
+    """Four beside each other as one, where that is asked for (MRLANG_PLANES)."""
+    lib, many, _ = library
+    if many != 40:
+        pytest.skip("a processor has strips")
+    factors, blocks = _along_the_readout(0)
+    _card_is(lib, (blocks + 1) // 2)
+    before = lib.card_ran_together()
+    assert _checked(0, lib, monkeypatch, factors=factors) is None
+    assert lib.card_ran_together() == before  # not by itself
+    _card_is(lib, 2)
+    monkeypatch.setenv("MRLANG_PLANES", "1")  # a library asks once
+    lib = ctypes.CDLL(str(shutil.copy(lib._name, tmp_path / "asked.so")))
+    together = 0
+    for seed in range(24):
+        factors, blocks = _along_the_readout(seed)
+        _card_is(lib, (blocks + 1) // 2)
+        before = lib.card_ran_together()
+        assert _checked(seed, lib, monkeypatch, factors=factors) is None, seed
+        together += lib.card_ran_together() > before
+    assert together > 12
+
+
+def _groups_along(seed: int) -> list:
+    """Coils of a few coefficients, a matrix across these at every frequency, and back,
+    with no transform along the readout: the matrix is alike there or not."""
+    r, g = random.Random(seed), torch.Generator().manual_seed(seed)
+    cplx = lambda *s: torch.randn(s, dtype=torch.complex64, generator=g)  # noqa: E731
+    coils, rank = r.randint(1, 2), r.choice([2, 3, 4, 5, 8, 9])
+    image = (rank, *(r.choice([2, 4, 6, 8]) for _ in "zy"), r.choice([1, 3, 4, 6, 9]))
+    lead = (coils, *image)
+    centred = r.random() < 0.5
+    A = [mr.Coils(cplx(coils, 1, *image[1:]), image)]
+    A += [FFT(lead, (d,), centered=centred) for d in r.choice([(2, 3), (3, 2)])]
+    if r.random() < 0.3:
+        A.append(mr.Diagonal(cplx(*lead[1:]), lead))
+    alike = (*image[1:3], r.choice([1, image[3]]))
+    if r.random() < 0.6:
+        w = cplx(rank * (rank + 1) // 2, *alike)
+        for i in range(rank):
+            w[i + i * (i + 1) // 2].imag = 0
+        kinds = [w, w.real.contiguous(), w.real.to(torch.bfloat16)]
+        w = r.choice(kinds).expand(-1, *image[1:])
+        middle = [mr.Mix(w, lead, 1, packed=True)]
+    else:
+        M = mr.Mix(r.choice([cplx, torch.rand])(r.randint(1, 7), rank), lead, 1)
+        middle = [M, mr.Diagonal(torch.rand(*alike), M.oshape), M.H]
+    return [*A, *middle, *[f.H for f in reversed(A)]]
+
+
+@pytest.mark.parametrize("some", range(2))
+def test_a_group_goes_there_and_back_along_any_axis(some, library, monkeypatch):
+    """The matrix between the transforms along an outer axis is in their pass: three
+    trips through the memory in place of five, as a way of its own."""
+    lib, many, _ = library
+    if many != 40:
+        pytest.skip("a processor has strips")
+    monkeypatch.setattr(_composed, "_library", lambda device: _composed._entries(lib))
+    ran = collections.Counter()
+    for seed in range(some, 24, 2):
+        factors = _groups_along(seed)
+        op = _Compose(list(reversed(factors)), simple=True)
+        ways = _composed.ways(op, torch.device("cpu"), lacking=False)
+        assert "inner0" not in (first := next(iter(ways))) and "inner1" not in first
+        for name in ways:
+            for inner in ("inner0", "inner1"):
+                if inner in name and name.endswith(("launches 1", "images")):
+                    why = _checked(seed, lib, monkeypatch, factors=factors, way=name)
+                    assert why is None, (seed, name)
+                    ran[inner] += 1
+    assert min(ran["inner0"], ran["inner1"]) > 3, ran
 
 
 def _rounds(seed: int) -> list:
@@ -1349,9 +1890,9 @@ def test_planes_that_do_not_go_in_one_launch(what, library, monkeypatch):
         F0, F2 = FFT(lead, (2,)), FFT(lead, (3,))
         B = mr.Diagonal(cplx(12, 10), lead)
         factors = [maps, F0, B, F2, w, F2.H, F0.H, maps.H]
-    lib.card_is(4)
+    _card_is(lib, 4)
     assert _checked(1, lib, monkeypatch, factors=factors) is None
-    lib.card_is(2)
+    _card_is(lib, 2)
 
 
 @pytest.mark.parametrize(
@@ -1537,8 +2078,9 @@ def test_the_maps_of_all_coils_are_not_made_where_few_were_asked_for(library):
     g = torch.Generator().manual_seed(2)
     k = torch.randn(6, 3, 3, dtype=torch.complex64, generator=g)
     K = mr.CoilKernels(k, (8, 12))
-    with mr.memory(slab=2):
-        assert _composed._records(K, torch.device("cpu"), []) is None
+    with mr.memory(slab=2):  # made where they are used, a few places at a time
+        (record,) = _composed._records(K, torch.device("cpu"), [])
+    assert record[2] & _composed.EXPANDED
     assert K._bank.made is None
     assert _composed._records(K, torch.device("cpu"), []) is not None
 

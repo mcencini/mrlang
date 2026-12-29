@@ -140,9 +140,9 @@ constexpr double CHEAP = 0.1;
 /// FFTW_TIME_LIMIT).
 constexpr double PATIENCE = 2.0;
 
-/// The ways worth a trial by their predicted seconds, the fastest first; that one alone
-/// where the others are too far behind or a trial would take too long.  `runs`: how
-/// often a trial runs each.
+/// The ways worth a trial by their predicted seconds, the fastest first, as many as there is
+/// patience for; that one alone where the others are too far behind or a trial of two would
+/// take too long.  `runs`: how often a trial runs each.
 inline std::vector<int> near(const std::vector<double> &seconds, int64_t runs) {
   std::vector<int> order(seconds.size());
   std::iota(order.begin(), order.end(), 0);
@@ -155,12 +155,13 @@ inline std::vector<int> near(const std::vector<double> &seconds, int64_t runs) {
     return order;
   std::vector<int> close;
   double took = 0;
-  for (int i : order)
-    if (seconds[i] < CLOSE * seconds[order[0]]) {
-      close.push_back(i);
-      took += seconds[i];
-    }
-  if (runs * took < PATIENCE)
+  for (int i : order) {
+    took += seconds[i];
+    if (seconds[i] >= CLOSE * seconds[order[0]] || runs * took >= PATIENCE)
+      break;
+    close.push_back(i);
+  }
+  if (close.size() > 1)
     return close;
   return {order[0]};
 }
