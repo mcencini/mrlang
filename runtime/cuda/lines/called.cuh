@@ -10,6 +10,15 @@
 
 namespace mrlang_lines {
 
+/* Entries that `call` holds beside the arrays of the plan, where those have no gaps: samples
+ * with their weights, or before they are added to others. */
+static inline int64_t held_by_call(const compose::Pass& p)
+{
+	const bool weighs = !p.load.weights.empty() || (1.f != p.scale[0]) || (0.f != p.scale[1]);
+
+	return (p.forward ? p.store.adds : weighs) ? p.samples[2] * ((p.table.begin < 2) ? p.samples[1] : 1) * ((p.table.begin < 1) ? p.samples[0] : 1) : 0;
+}
+
 /* `side` of one image (`Any::sides`).  `copy(in, out, n, whole)`: from one side to the other,
  * `whole` with the weights and the scale of the pass.  What does not lie as the function has it,
  * or is added to, goes through an image of its own. */

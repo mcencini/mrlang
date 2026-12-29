@@ -212,8 +212,14 @@ between two kernels otherwise. Small operators are timed once
 both ways and the faster one is remembered; the others go by the memory. `MRLANG_COMPOSED=0`
 turns it off.
 
-It does not know samples off the grid (step d) or maps kept as k-space kernels. It refuses terms with
-different factors, and a roll of an image, or samples of a grid, of which only a part is there.
+Samples off the grid (step d), on a processor: a non-uniform transform is weights along each axis
+(the transform of what spreads the samples), a zero-fill, a centred transform and a pass of a kind
+of its own, `CALL`, in which FINUFFT reads the samples off the grid or spreads them
+(`runtime/cuda/lines/called.cuh`). Everything but that pass is planned like any other factor. No points
+are moved: FINUFFT has k = 0 in the middle of its grid, as a centred transform does. On a card
+the passes do not take them yet.
+
+It does not know maps kept as k-space kernels. It refuses terms with different factors, and a roll of an image, or samples of a grid, of which only a part is there.
 
 `src/tests/test_composed.py` draws products of up to 24 factors and compares them with every
 factor written out in double precision, for the processor's code and for the card's.

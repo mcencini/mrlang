@@ -3114,6 +3114,16 @@ extern "C" void* mrlang_lines_any(const compose::Factor* factors, int64_t count,
 	for (const compose::Part& part : any->plan.parts)
 		found[1] += (int64_t)part.passes.size();
 
+#ifdef MRLANG_LINES_LIBRARY
+	int64_t beside = 0;
+
+	for (const compose::Part& part : any->plan.parts)
+		for (const compose::Pass& p : part.passes)
+			beside = std::max(beside, (compose::Pass::CALL == p.kind) ? held_by_call(p) : 0);
+
+	found[2] += beside;
+#endif
+
 	return any.release();
 }
 
