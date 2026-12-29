@@ -862,6 +862,29 @@ def test_large_volumes_alike_along_rows(grid, library, monkeypatch):
     assert _checked(1, library[0], monkeypatch, factors=factors) is None
 
 
+@pytest.mark.parametrize("way", ["there", "back", "normal", "partial"])
+@pytest.mark.parametrize("by", [(1, 4), (2, 2), (3, 2), (4, 1)])
+def test_coils_of_a_regular_pattern(by, way, library, monkeypatch):
+    """Coils that fold: each is taken whole by a thread and adds in its order, and with
+    weights on part of the lines all coils go through one place of an axis together."""
+    if library[1] < 100:
+        pytest.skip("a card's threads one by one take minutes")
+    g = torch.Generator().manual_seed(4 * by[0] + by[1])
+    cplx = functools.partial(torch.randn, dtype=torch.complex64, generator=g)
+    short = (24 // by[0], 48 // by[1])
+    grid, lead = (24, 48, 40), (5, 24, 48, 40)
+    there = [torch.arange(n) % m for n, m in zip(grid, short)]
+    onto = torch.stack(torch.meshgrid(*there, indexing="ij"), -1)
+    fold = Fold(onto, cplx(*grid[:2]), short, lead, 1)
+    folded = (5, *short, 40)
+    A = [mr.Coils(cplx(*lead), grid), fold, FFT(folded, (1, 2))]
+    lines = (torch.arange(short[0]) < 3 * short[0] // 4).float().reshape(-1, 1, 1)
+    weight = [mr.Diagonal(lines, folded)] if way == "partial" else []
+    back = [f.H for f in reversed(A)]
+    factors = {"there": A, "back": back}.get(way, [*A, *weight, *back])
+    assert _checked(1, library[0], monkeypatch, factors=factors) is None
+
+
 @pytest.mark.parametrize("rank, frames", [(5, 70), (20, 33), (64, 100), (70, 90)])
 @pytest.mark.parametrize(
     "what", ["there", "back", "normal", "packed", "summed", "both"]

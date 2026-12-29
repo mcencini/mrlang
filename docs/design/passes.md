@@ -172,7 +172,7 @@ order of the images) and nothing about encodings.
   taken together. The matrix is applied along the row, four entries at a time.
 
   Transforms with nothing between them are one call of the library, over planes or over a small volume,
-  there, back, or both with what lies between: a volume of up to 5 MiB in a thread's own memory, more
+  there, back, or both with what lies between: a small volume in a thread's own memory, more
   while all of them together stay within 32 MiB. Where parts are enough for the threads, each thread
   takes parts, and the coils add to one image in their order, some rows at a time, without images of
   their own. Where the weights between the transforms are real or complex factors alike along the
@@ -181,6 +181,16 @@ order of the images) and nothing about encodings.
   that goes some places of the readout at a time, 64 or as few as their arrays fit a thread's share of
   32 MiB. Each place is a plane of its own then, turned to lie in one piece: the library takes 1.1 ns a
   point for planes of 128 x 256 so, 1.5 to 2.5 for some columns at a time.
+
+  Coils that fold onto a short grid (a regular pattern) go the same way: a thread takes a coil whole
+  and the coils add to the image in their order, 64 pieces at a time, so that a thread waits for a piece
+  and not for a coil. The sum is the same for any number of threads. Where one outer axis alone is
+  transformed between two folds, all coils go through one place of the other axis together instead.
+  Both are legal because no array but the image is shared, and a place of it is written in one order.
+
+  What fits is asked of the processor and not fixed: a strip is half of a core's own cache, a plane in
+  one piece twice and a volume in one piece two and a half times that cache (`core_cache`,
+  `runtime/common/caches.h`; `MRLANG_CORE_CACHE` in KiB tries another).
 
   There and back with 8 coils, 4 threads, ms, beside the faster of the kernels written for it and
   generated for it:

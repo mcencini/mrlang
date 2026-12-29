@@ -603,6 +603,9 @@ static void zero(const AnyZero& op, const size_t* n)
  * into its caller: GCC drops the call of a function that only asks. */
 #define MRLANG_FOLD_AHEAD 8
 
+/* Pieces of an image that coils which fold add to one after the other (`folds_in_turn`). */
+#define MRLANG_FOLD_TURNS 64
+
 __attribute__((always_inline)) inline void ask(const void* from, size_t bytes)
 {
 	const uintptr_t end = (uintptr_t)from + bytes;
@@ -625,25 +628,313 @@ __attribute__((always_inline)) inline void ask(const List& l, unsigned item, uns
 	}
 }
 
-/* `x` with the weights of a list, added to `y`: one weight goes with the sum. */
-static void add_weighed(const List& l, unsigned item, unsigned a, unsigned b, unsigned c, const cplx* x, cplx* y, size_t n)
+/* y = x w h, or added to y, with a number for all neighbours. */
+template <unsigned KIND, bool ADDS>
+void times_all(const cplx* x, const char* w, size_t s, cplx* y, size_t n, cplx h)
 {
-	if (1 == l.n) {
+	const auto loop = [&](auto at) {
 
-		const Listed& f = l.f0;
-		const char* const w = f.w + (ptrdiff_t)item * f.step + (size_t)compose::bytes_of(f.kind) * f.at(a, b, c);
+		MRLANG_APART
+		for (size_t i = 0; i < n; i++) {
 
-		times<true>(x, w, f.s2, f.kind, y, n);
+			const cplx v = cmul(weighed(x[i], w, at(i), KIND), h);
+
+			y[i] = ADDS ? cadd(y[i], v) : v;
+		}
+	};
+
+	if (1 == s)
+		loop([](size_t i) { return i; });
+	else
+		loop([s](size_t i) { return i * s; });
+}
+
+template <bool ADDS>
+static void times_all(const cplx* x, const char* w, size_t s, unsigned kind, cplx* y, size_t n, cplx h)
+{
+	switch (kind) {
+	case 0: times_all<0, ADDS>(x, w, s, y, n, h); return;
+	case 1: times_all<1, ADDS>(x, w, s, y, n, h); return;
+	case 2: times_all<2, ADDS>(x, w, s, y, n, h); return;
+	case 3: times_all<3, ADDS>(x, w, s, y, n, h); return;
+	case 4: times_all<4, ADDS>(x, w, s, y, n, h); return;
+	default: times_all<5, ADDS>(x, w, s, y, n, h);
+	}
+}
+
+/* `x` with the weights of a list written to `y`, or added to it, in as few loops as there are
+ * weights that differ along the row: those that do not are one number, which goes with the last. */
+template <bool ADDS>
+static void weighed_to(const List& l, unsigned item, unsigned a, unsigned b, unsigned c, const cplx* x, cplx* y, size_t n, cplx h = { 1.f, 0.f })
+{
+	const Listed* const all[] = { &l.f0, &l.f1, &l.f2, &l.f3 };
+	const auto of = [&](const Listed& f) { return f.w + (ptrdiff_t)item * f.step + (ptrdiff_t)compose::bytes_of(f.kind) * (ptrdiff_t)f.at(a, b, c); };
+	const Listed* some[4];
+	unsigned many = 0;
+	bool in_order = false;	/* a real part of a product is not the product of real parts */
+	cplx t[MRLANG_FOLD_RUN];
+
+	for (unsigned k = 0; k < l.n; k++)
+		in_order = in_order || (compose::REAL_PART == all[k]->kind);
+
+	for (unsigned k = 0; k < l.n; k++) {
+
+		if (compose::AS_IT_IS == all[k]->kind)
+			continue;
+
+		if ((0 == all[k]->s2) && !in_order)
+			h = weighed(h, of(*all[k]), 0, all[k]->kind);
+		else
+			some[many++] = all[k];
+	}
+
+	const bool plain = (1.f == h.x) && (0.f == h.y);
+
+	if (0 == many) {
+
+		if (plain && !ADDS)
+			memmove((void*)y, x, sizeof(cplx) * n);
+		else if (plain)
+			times<7, ADDS>(x, nullptr, 0, y, n, 1.f);
+		else
+			times_all<7, ADDS>(x, nullptr, 0, y, n, h);
+
 		return;
 	}
 
-	cplx t[MRLANG_FOLD_RUN];
+	for (unsigned k = 0; k + 1 < many; k++) {
 
-	memcpy(t, x, sizeof(cplx) * n);
-	weigh(l, item, a, b, c, t, n);
+		times<false>(x, of(*some[k]), some[k]->s2, some[k]->kind, t, n);
+		x = t;
+	}
 
-	for (size_t i = 0; i < n; i++)
-		y[i] = cadd(y[i], t[i]);
+	const Listed& last = *some[many - 1];
+
+	if (plain) {
+
+		times<ADDS>(x, of(last), last.s2, last.kind, y, n);
+
+	} else if ((last.kind < 6) && (0 != last.s2)) {
+
+		times_all<ADDS>(x, of(last), last.s2, last.kind, y, n, h);
+
+	} else {
+
+		times<false>(x, of(last), last.s2, last.kind, t, n);
+		times_all<7, ADDS>(t, nullptr, 0, y, n, h);
+	}
+}
+
+/* The sum of M neighbours' runs, each with a weight for every place, in one loop: the sum stays in
+ * a register, where one loop for each reads and writes it M times. */
+template <unsigned KIND, unsigned M, bool ADDS>
+static void sum_of(const cplx* const* x, const char* const* w, cplx* y, size_t n)
+{
+	const cplx *x0 = x[0], *x1 = x[1], *x2 = x[(M > 2) ? 2 : 0], *x3 = x[(M > 3) ? 3 : 0];
+	const char *w0 = w[0], *w1 = w[1], *w2 = w[(M > 2) ? 2 : 0], *w3 = w[(M > 3) ? 3 : 0];
+
+	MRLANG_APART
+	for (size_t i = 0; i < n; i++) {
+
+		cplx v = cadd(weighed(x0[i], w0, i, KIND), weighed(x1[i], w1, i, KIND));
+
+		if constexpr (M > 2)
+			v = cadd(v, weighed(x2[i], w2, i, KIND));
+
+		if constexpr (M > 3)
+			v = cadd(v, weighed(x3[i], w3, i, KIND));
+
+		y[i] = ADDS ? cadd(y[i], v) : v;
+	}
+}
+
+template <unsigned M, bool ADDS>
+static bool sum_of(unsigned kind, const cplx* const* x, const char* const* w, cplx* y, size_t n)
+{
+	switch (kind) {
+	case 0: sum_of<0, M, ADDS>(x, w, y, n); return true;
+	case 1: sum_of<1, M, ADDS>(x, w, y, n); return true;
+	case 4: sum_of<4, M, ADDS>(x, w, y, n); return true;
+	case 5: sum_of<5, M, ADDS>(x, w, y, n); return true;
+	default: return false;
+	}
+}
+
+/* What a thread folds with: the samples of a place, before and after. */
+struct FoldRoom {
+
+	std::vector<cplx> in, out;
+	std::vector<std::array<unsigned, 3>> at;
+	std::vector<const cplx*> from;
+
+	FoldRoom(const AnyFold& f, size_t most) : in((RISE != f.way) ? most * MRLANG_FOLD_RUN : 0), out((FALL != f.way) ? most * MRLANG_FOLD_RUN : 0), at(most), from(most) {}
+};
+
+/* `some` neighbours, `p` the first of them. */
+static void fold_run(const AnyFold& f, const Fallen& p, size_t some, FoldRoom& room)
+{
+	const size_t R = MRLANG_FOLD_RUN;
+	const bool falls = RISE != f.way, rises = FALL != f.way;
+	auto &in = room.in, &out = room.out;
+	auto& at = room.at;
+	auto& from = room.from;
+	cplx v[MRLANG_FOLD_RUN];
+
+	const size_t place = (FALL == f.way) ? f.out.at(p.i, p.j, p.k) : f.in.at(p.i, p.j, p.k);
+
+	for (int m = 0; m < p.n; m++)
+		p.sample(f, m, at[m][0], at[m][1], at[m][2]);
+
+	const auto ahead = [&](const List& l, unsigned item, int m) __attribute__((always_inline)) {
+
+		const int next = m + MRLANG_FOLD_AHEAD, then = next % p.n;
+
+		item += (unsigned)(next / p.n);
+
+		if (item < f.items)
+			ask(l, item, at[then][0], at[then][1], at[then][2], some);
+	};
+
+	const bool one = (1.f == f.scale.x) && (0.f == f.scale.y);
+
+	for (unsigned item = 0; item < f.items; item++) {
+
+		const cplx* sum = v;
+
+		if (falls) {
+
+			for (int m = 0; ((0 == item) || (0 != f.in.image)) && (m < p.n); m++) {
+
+				const auto [a, b, c] = at[m];
+
+				from[m] = f.in.p + f.in.at(a, b, c) + item * f.in.image;
+
+				if (f.in.w.n > 0) {	/* once for all items */
+
+					weighed_to<false>(f.in.w, 0, a, b, c, from[m], in.data() + m * R, some);
+					from[m] = in.data() + m * R;
+				}
+			}
+
+			/* The sum is made where it goes, if nothing else is there or comes after. */
+			const bool there = !rises && !f.summed(item) && (0 == f.middle.n) && one;
+			cplx* const to = there ? f.out.p + place + item * f.out.image : v;
+
+			if (0 == p.n)
+				memset((void*)to, 0, sizeof(cplx) * some);
+
+			int first = 0;
+
+			/* Four or fewer together, where each has one weight and it goes along the row. */
+			if ((1 == f.there.n) && (1 == f.there.f0.s2)) {
+
+				const Listed& l = f.there.f0;
+
+				while (p.n - first > 1) {
+
+					const int together = std::min(p.n - first, 4);
+					const char* w[4];
+
+					for (int m = 0; m < together; m++) {
+
+						const auto [a, b, c] = at[first + m];
+
+						ahead(f.there, item, first + m);
+						w[m] = l.w + (ptrdiff_t)item * l.step + (ptrdiff_t)compose::bytes_of(l.kind) * (ptrdiff_t)l.at(a, b, c);
+					}
+
+					const auto sum = [&](auto adds) {
+
+						constexpr bool ADDS = decltype(adds)::value;
+						const cplx* const* const x = from.data() + first;
+
+						return (4 == together) ? sum_of<4, ADDS>(l.kind, x, w, to, some) : (3 == together) ? sum_of<3, ADDS>(l.kind, x, w, to, some)
+							: sum_of<2, ADDS>(l.kind, x, w, to, some);
+					};
+
+					if (!((0 == first) ? sum(std::false_type{}) : sum(std::true_type{})))
+						break;
+
+					first += together;
+				}
+			}
+
+			for (int m = first; m < p.n; m++) {
+
+				ahead(f.there, item, m);
+
+				if (0 == m)
+					weighed_to<false>(f.there, item, at[m][0], at[m][1], at[m][2], from[m], to, some);
+				else
+					weighed_to<true>(f.there, item, at[m][0], at[m][1], at[m][2], from[m], to, some);
+			}
+
+			if (there)
+				continue;
+
+			weigh(f.middle, item, p.i, p.j, p.k, v, some);
+
+		} else {
+
+			sum = f.in.p + place + item * f.in.image;
+
+			if (f.middle.n > 0) {
+
+				weighed_to<false>(f.middle, item, p.i, p.j, p.k, sum, v, some);
+				sum = v;
+			}
+		}
+
+		if (!rises) {
+
+			write(f.out.p + place + item * f.out.image, v, f.scale, f.summed(item), some);
+			continue;
+		}
+
+		/* Straight to where they go, as nothing else is added there or weighs them. */
+		if (((0 != f.out.image) || (1 == f.items)) && (0 == f.out.w.n)) {
+
+			for (int m = 0; m < p.n; m++) {
+
+				const auto [a, b, c] = at[m];
+				cplx* const to = f.out.p + f.out.at(a, b, c) + item * f.out.image;
+
+				if (!falls)
+					ahead(f.back, item, m);
+
+				if (f.summed(item))
+					weighed_to<true>(f.back, item, a, b, c, sum, to, some, f.scale);
+				else
+					weighed_to<false>(f.back, item, a, b, c, sum, to, some, f.scale);
+			}
+
+			continue;
+		}
+
+		if ((0 == item) || (0 != f.out.image))
+			memset((void*)out.data(), 0, sizeof(cplx) * p.n * R);
+
+		for (int m = 0; m < p.n; m++) {
+
+			if (!falls)
+				ahead(f.back, item, m);
+
+			weighed_to<true>(f.back, item, at[m][0], at[m][1], at[m][2], sum, out.data() + m * R, some);
+		}
+
+		if ((0 == f.out.image) && (item + 1 < f.items))
+			continue;
+
+		const bool adds = f.summed((0 == f.out.image) ? 0 : item);
+
+		for (int m = 0; m < p.n; m++) {
+
+			const auto [a, b, c] = at[m];
+
+			weigh(f.out.w, 0, a, b, c, out.data() + m * R, some);
+			write(f.out.p + f.out.at(a, b, c) + item * f.out.image, out.data() + m * R, f.scale, adds, some);
+		}
+	}
 }
 
 /* `count` places of the short grid, what lies behind the table's axes in runs; none has
@@ -652,13 +943,12 @@ static bool fold(const AnyFold& f, size_t count, size_t most)
 {
 	const size_t R = MRLANG_FOLD_RUN;
 	const size_t row = f.rest.n2.n, rows = f.each.n / row;
-	const bool falls = RISE != f.way, rises = FALL != f.way;
 
 	/* Rows in front of the table's axes go one after the other, as they lie. */
 	const bool front = rows > f.rest.n1.n;
 	const size_t outer = front ? rows : 1, inner = front ? 1 : rows;
 
-	over_threads(outer * count, [&](size_t begin, size_t end) {
+	const auto some_places = [&](size_t begin, size_t end) {
 
 		if (row < 8) {
 
@@ -677,90 +967,35 @@ static bool fold(const AnyFold& f, size_t count, size_t most)
 			return;
 		}
 
-		std::vector<cplx> in(falls ? most * R : 0), out(rises ? most * R : 0);
-		std::vector<std::array<unsigned, 3>> at(most);
-		cplx v[MRLANG_FOLD_RUN];
+		FoldRoom room(f, most);
 
 		for (size_t k = begin; k < end; k++)
 			for (size_t l = 0; l < inner; l++)
 				for (size_t from = 0; from < row; from += R) {
 
 					const size_t some = std::min(R, row - from);
-					const Fallen p(f, (front ? k % count : k) * f.each.n + (front ? k / count : l) * row + from);
-					const size_t place = (FALL == f.way) ? f.out.at(p.i, p.j, p.k) : f.in.at(p.i, p.j, p.k);
 
-					for (int m = 0; m < p.n; m++)
-						p.sample(f, m, at[m][0], at[m][1], at[m][2]);
-
-					const auto ahead = [&](const List& l, unsigned item, int m) __attribute__((always_inline)) {
-
-						const int next = m + MRLANG_FOLD_AHEAD, then = next % p.n;
-
-						item += (unsigned)(next / p.n);
-
-						if (item < f.items)
-							ask(l, item, at[then][0], at[then][1], at[then][2], some);
-					};
-
-					for (unsigned item = 0; item < f.items; item++) {
-
-						if (falls) {
-
-							for (int m = 0; ((0 == item) || (0 != f.in.image)) && (m < p.n); m++) {
-
-								const auto [a, b, c] = at[m];
-
-								memcpy((void*)(in.data() + m * R), f.in.p + f.in.at(a, b, c) + item * f.in.image, sizeof(cplx) * some);
-								weigh(f.in.w, 0, a, b, c, in.data() + m * R, some);
-							}
-
-							memset((void*)v, 0, sizeof(cplx) * some);
-
-							for (int m = 0; m < p.n; m++) {
-
-								ahead(f.there, item, m);
-								add_weighed(f.there, item, at[m][0], at[m][1], at[m][2], in.data() + m * R, v, some);
-							}
-
-						} else {
-
-							memcpy(v, f.in.p + place + item * f.in.image, sizeof(cplx) * some);
-						}
-
-						weigh(f.middle, item, p.i, p.j, p.k, v, some);
-
-						if (!rises) {
-
-							write(f.out.p + place + item * f.out.image, v, f.scale, f.summed(item), some);
-							continue;
-						}
-
-						if ((0 == item) || (0 != f.out.image))
-							memset((void*)out.data(), 0, sizeof(cplx) * p.n * R);
-
-						for (int m = 0; m < p.n; m++) {
-
-							if (!falls)
-								ahead(f.back, item, m);
-
-							add_weighed(f.back, item, at[m][0], at[m][1], at[m][2], v, out.data() + m * R, some);
-						}
-
-						if ((0 == f.out.image) && (item + 1 < f.items))
-							continue;
-
-						const bool adds = f.summed((0 == f.out.image) ? 0 : item);
-
-						for (int m = 0; m < p.n; m++) {
-
-							const auto [a, b, c] = at[m];
-
-							weigh(f.out.w, 0, a, b, c, out.data() + m * R, some);
-							write(f.out.p + f.out.at(a, b, c) + item * f.out.image, out.data() + m * R, f.scale, adds, some);
-						}
-					}
+					fold_run(f, Fallen(f, (front ? k % count : k) * f.each.n + (front ? k / count : l) * row + from), some, room);
 				}
-	});
+	};
+
+	if (nullptr == my_turn.turns) {
+
+		over_threads(outer * count, some_places);
+		return true;
+	}
+
+	/* This thread's coil adds to the image some places after the one before it. */
+	const size_t all = outer * count;
+
+	for (size_t g = 0; g < MRLANG_FOLD_TURNS; g++) {
+
+		if (!my_turn.wait())
+			return false;
+
+		some_places(all * g / MRLANG_FOLD_TURNS, all * (g + 1) / MRLANG_FOLD_TURNS);
+		my_turn.done();
+	}
 
 	return true;
 }
@@ -970,17 +1205,18 @@ static void table(const compose::Matrix& m, Blended* t)
 }
 
 #ifdef MRLANG_LINES_LIBRARY
-/* What a thread holds of a strip, in bytes: a part of the cache that is a core's own. */
-#define MRLANG_STRIP (1 << 20)
+/* What a thread holds of a strip, in bytes: half of the cache that is a core's own. */
+static int64_t strip_bytes(void) { return mrlang::core_cache() / 2; }
 
-/* Of a plane, which the library reads more often than a strip is read. */
-#define MRLANG_FLAT (4 << 20)
+/* Of a plane, which the library reads more often than a strip is read: twice that cache. */
+static int64_t flat_bytes(void) { return 2 * mrlang::core_cache(); }
 
-/* Of volumes, there and back by two calls of the library: of one, or of those of all threads.
- * 64 x 128 x 128 for 8 coils takes 15.0 ms with a volume for each of 4 threads (32 MiB), 21.1
- * with one for all. */
-#define MRLANG_BOX (5 << 20)
+/* Of volumes, there and back by two calls of the library: two and a half of these caches for one.
+ * With few threads more, as long as all of them together stay within what may be held beside
+ * the images (a bound of the memory, not of the speed): 64 x 128 x 128 for 8 coils takes 15.0 ms
+ * with a volume for each of 4 threads (32 MiB), 21.1 with one for all (2 MiB of cache a core). */
 #define MRLANG_BOXES (32 << 20)
+static size_t box_bytes(void) { return (size_t)(mrlang::core_cache() / 2 * 5); }
 
 static int64_t threads_of(void) { return mrlang_max_threads(); }
 #else
@@ -1257,7 +1493,7 @@ struct Any {
 #endif
 
 	/* A pass that picks samples or folds, `side` of the first item and `other` of the second. */
-	bool folded(const compose::Pass& p, const compose::Pass& next, const Side* side, const Side* other, unsigned items, const compose::Strip& strip) const
+	bool folded(const compose::Pass& p, const compose::Pass& next, const Side* side, const Side* other, unsigned items, const compose::Strip& strip, AnyFold* only = nullptr, bool zeros = true) const
 	{
 		const compose::Table& t = p.table;
 		compose::Triple grid = p.grid, samples = p.samples, rest = p.in;
@@ -1307,7 +1543,7 @@ struct Any {
 		const bool part = strip.has(t.begin);
 		const int64_t reached = (FALL != f.way) ? t.all : part ? 0 : t.many;
 
-		if ((reached < made[0] * made[1] * made[2]) && !(part && (RISE == f.way))) {
+		if (zeros && (reached < made[0] * made[1] * made[2]) && !(part && (RISE == f.way))) {
 
 			const size_t n[3] = { (size_t)p.out[0], (size_t)p.out[1], (size_t)p.out[2] };
 			AnyZero op = { f.out, Divisor((unsigned)n[1]), Divisor((unsigned)n[2]) };
@@ -1323,6 +1559,12 @@ struct Any {
 
 				op.out.p += f.out.image;
 			}
+		}
+
+		if (nullptr != only) {	/* the caller goes over the places */
+
+			*only = f;
+			return true;
 		}
 
 		return fold(f, (size_t)t.many, (size_t)t.most);
@@ -1906,7 +2148,7 @@ struct Any {
 	 * images it stores, and how many do so before it. */
 	struct Turn { int64_t image; size_t rank; };
 	std::vector<std::vector<Turn>> in_turn;
-	size_t box = MRLANG_BOX;	/* bytes of a volume that a thread may hold */
+	size_t box = box_bytes();	/* bytes of a volume that a thread may hold */
 
 	size_t rows_apart(void) const { return (size_t)(plan.output[0] * plan.output[1] + MRLANG_LINES_GROUP - 1) / MRLANG_LINES_GROUP; }
 
@@ -1928,7 +2170,7 @@ struct Any {
 		if (plan.clears || (plan.parts.size() < 2))
 			return;
 
-		box = std::max((size_t)MRLANG_BOX, (size_t)MRLANG_BOXES / std::min(plan.parts.size(), (size_t)threads_of()));
+		box = std::max(box_bytes(), (size_t)MRLANG_BOXES / std::min(plan.parts.size(), (size_t)threads_of()));
 
 		for (size_t k = 0; k < plan.parts.size(); k++) {
 
@@ -1946,6 +2188,262 @@ struct Any {
 			for (int64_t image : images)
 				in_turn.back().push_back({ image, many[(size_t)image]++ });
 		}
+	}
+
+	/* Images that fold and are then transformed along one axis alone, there and back, as those of
+	 * a regular pattern where only some of its lines were left out: at each place of the
+	 * other outer axis a thread folds, transforms and unfolds the coils one after the other.  It
+	 * holds one line for each place of a row, and what the coils share stays in its cache.  A
+	 * volume of each coil went through the memory three times before. */
+	bool in_slabs = false;
+	std::vector<compose::Group> slabs;	/* coils that go together: what they share is read once */
+	std::vector<int> which_place;	/* the entry of the table for a place of its grid */
+
+	void folds_in_slabs(void)
+	{
+		if (plan.clears || strip.any() || (plan.parts.size() < 2))
+			return;
+
+		const compose::Pass& first = plan.parts[0].passes[0];
+		const compose::Table& t = first.table;
+
+		int64_t reached = 1;
+
+		for (int d = t.begin; d < t.end; d++)
+			reached *= first.grid[(size_t)d];
+
+		if ((3 != plan.parts[0].passes.size()) || (t.end > 2) || (t.many != reached) || (first.out[2] < 8))
+			return;
+
+		for (const compose::Part& part : plan.parts) {
+
+			if (3 != part.passes.size())
+				return;
+
+			const compose::Pass &there = part.passes[0], &mid = part.passes[1], &back = part.passes[2];
+			const compose::Pass& like = plan.parts[0].passes[1];
+
+			if ((compose::Pass::PICK != there.kind) || there.forward || (compose::Pass::PICK != back.kind) || !back.forward || (compose::Pass::ROUND != mid.kind))
+				return;
+
+			if (!(there.table == t) || !(back.table == t) || (there.grid != first.grid) || (back.grid != first.grid) || (there.samples != first.samples) || (back.samples != first.samples))
+				return;
+
+			if ((there.load.array >= 0) || (back.store.array != compose::Place::OUTPUT) || (there.out != first.out) || (mid.in != there.out) || (mid.out != there.out) || (back.in != there.out))
+				return;
+
+			if ((mid.axis != like.axis) || (mid.length != there.out[(size_t)mid.axis]) || (0 != mid.from) || (0 != mid.to) || (1 != mid.count) || (mid.load.table.many > 0) || (mid.store.table.many > 0))
+				return;
+
+			for (const compose::Triple* n : { &there.first, &there.then, &mid.first, &mid.then, &back.first, &back.then })
+				if (*n != compose::Triple{})
+					return;
+
+			/* One array between each two of them, and nothing beside it. */
+			const compose::Place* const same[] = { &there.store, &mid.load, &mid.store, &back.load };
+
+			for (const compose::Place* at : same)
+				if ((at->array < 0) || (at->array != there.store.array) || (at->image != there.store.image) || at->adds || (part.arrays[(size_t)at->array].box != there.out))
+					return;
+		}
+
+		const compose::Triple& n = first.out;
+		const int axis = plan.parts[0].passes[1].axis;
+
+		if (((size_t)n[(size_t)(1 - axis)] < (size_t)threads_of()) || (sizeof(cplx) * slab() > (size_t)flat_bytes()))
+			return;
+
+		slabs = compose::groups(plan, std::max((int64_t)1, strip_bytes() / (int64_t)(sizeof(cplx) * slab())));
+
+		which_place.assign((size_t)t.many, 0);
+
+		for (int64_t k = 0; k < t.many; k++)
+			which_place[(size_t)t.reached[k]] = (int)k;
+
+		in_slabs = true;
+	}
+
+	size_t slab(void) const
+	{
+		const compose::Pass& mid = plan.parts[0].passes[1];
+
+		int64_t items = 1;
+
+		for (const compose::Group& group : slabs)
+			items = std::max(items, group.items);
+
+		return (size_t)(items * mid.length * mid.in[2]);
+	}
+
+	bool run_slabs(const cplx* src, cplx* dst, bool keep) const
+	{
+		struct Both { AnyFold there, back; Side in, out; List middle; cplx scale; bool centred; unsigned items; };
+		std::vector<Both> all(slabs.size());
+		const compose::Pass& first = plan.parts[0].passes[1];
+		const compose::Table& t = plan.parts[0].passes[0].table;
+		const size_t P = (size_t)first.length, n1 = (size_t)first.in[1], n2 = (size_t)first.in[2];
+		const bool outer = 0 == first.axis;
+
+		for (size_t k = 0; k < all.size(); k++) {
+
+			const compose::Part& part = plan.parts[(size_t)slabs[k].first];
+			const unsigned items = (unsigned)slabs[k].items;
+			const compose::Part& next = plan.parts[(size_t)slabs[k].first + (items > 1 ? 1 : 0)];
+			Side side[3][2], other[3][2];
+			List beside;
+
+			for (size_t i = 0; i < 3; i++)	/* where the array lies is known below */
+				if (!sides(part.passes[i], part, src, dst, keep, dst, {}, side[i]) || !sides(next.passes[i], next, src, dst, keep, dst, {}, other[i]))
+					return false;
+
+			/* Places that no sample falls on are set to zero here, once for all. */
+			if (   !folded(part.passes[0], next.passes[0], side[0], other[0], items, {}, &all[k].there, false)
+			    || !folded(part.passes[2], next.passes[2], side[2], other[2], items, {}, &all[k].back)
+			    || !list(part.passes[1].middle, &all[k].middle) || !list(next.passes[1].middle, &beside))
+				return false;
+
+			all[k].middle.beside(beside);
+			side[1][0].w.beside(other[1][0].w);
+			side[1][1].w.beside(other[1][1].w);
+			all[k].items = items;
+
+			all[k].in = side[1][0];
+			all[k].out = side[1][1];
+			all[k].scale = { part.passes[1].scale[0], part.passes[1].scale[1] };
+			all[k].centred = part.passes[1].centred;
+		}
+
+		over_threads((size_t)first.in[(size_t)(1 - first.axis)], [&](size_t begin, size_t end) {
+
+			const Lent held(slab());
+			FoldRoom down(all[0].there, (size_t)t.most), up(all[0].back, (size_t)t.most);
+			const int64_t shape[2] = { (int64_t)P, (int64_t)n2 }, strides[2] = { (int64_t)n2, 1 };
+
+			for (size_t u = begin; u < end; u++)
+				for (const Both& one : all) {
+
+					AnyFold there = one.there, back = one.back;
+
+					/* The place of the other axis is not counted in what is held. */
+					for (Side* const at : { &there.out, &back.in }) {
+
+						at->p = held.p - (outer ? u * n2 : 0);
+						at->e1 = outer ? 1 : 0;
+						at->e2 = (unsigned)n2;
+						at->image = P * n2;
+					}
+
+					const auto folds = [&](const AnyFold& f, FoldRoom& room) {
+
+						for (size_t j = 0; j < P; j++) {
+
+							const size_t a = outer ? j : u, b = outer ? u : j;
+							const bool has[2] = { 0 == t.begin, 2 == t.end };
+							const size_t place = has[0] ? (has[1] ? a * n1 + b : a) : b;
+							const size_t rest = has[0] ? (has[1] ? 0 : b) : a;
+
+							for (size_t c = 0; c < n2; c += MRLANG_FOLD_RUN)
+								fold_run(f, Fallen(f, (size_t)which_place[place], rest * n2 + c), std::min((size_t)MRLANG_FOLD_RUN, n2 - c), room);
+						}
+					};
+					const auto rows = [&](unsigned item, const List& w, cplx scale, bool centred) {
+
+						for (size_t j = 0; j < P; j++) {
+
+							const bool odd = centred && (0 != (j & 1));
+							const cplx by = odd ? cscale(scale, -1.f) : scale;
+							cplx* const row = held.p + (item * P + j) * n2;
+
+							weigh(w, item, (unsigned)(outer ? j : u), (unsigned)(outer ? u : j), 0, row, n2);
+
+							if ((1.f != by.x) || (0.f != by.y))
+								write(row, row, by, false, n2);
+						}
+					};
+
+					folds(there, down);
+
+					for (unsigned item = 0; item < one.items; item++) {
+
+						cplx* const lines = held.p + item * P * n2;
+
+						rows(item, one.in.w, { 1.f, 0.f }, one.centred);
+						mrlang_cpu_fft_strided_f32(lines, 2, shape, strides, 1, 1, 1., 1);
+						rows(item, one.middle, { 1.f, 0.f }, false);
+						mrlang_cpu_fft_strided_f32(lines, 2, shape, strides, 1, 0, 1., 1);
+						rows(item, one.out.w, one.scale, one.centred);
+					}
+
+					folds(back, up);
+				}
+		});
+
+		return true;
+	}
+
+	/* Parts that end with a fold onto the output, whose arrays a thread may hold: each thread
+	 * takes parts from the first pass to the last, and the coils of an image add to it in their
+	 * order, a piece of it at a time.  For each part the coils before it. */
+	std::vector<size_t> in_folds;
+
+	void folds_in_turn(void)
+	{
+		const size_t many = std::max(box_bytes(), (size_t)MRLANG_BOXES / std::min(std::max(plan.parts.size(), (size_t)1), (size_t)threads_of()));
+		std::map<int64_t, std::pair<size_t, size_t>> by;	/* of an image: the first part, and how many */
+
+		if (plan.clears || strip.any() || !in_turn.empty() || (plan.parts.size() < 2) || (0 == plan.work) || (sizeof(cplx) * (size_t)held() > many))
+			return;
+
+		for (size_t k = 0; k < plan.parts.size(); k++) {
+
+			const compose::Part& part = plan.parts[k];
+			const compose::Pass& p = part.passes.back();
+			bool good = (compose::Pass::PICK == p.kind) && p.forward && (compose::Place::OUTPUT == p.store.array) && (1 == p.count);
+
+			for (size_t i = 0; i + 1 < part.passes.size(); i++)
+				good = good && (compose::Place::OUTPUT != part.passes[i].store.array);
+
+			const auto at = by.emplace(p.store.image, std::make_pair(k, (size_t)0)).first;
+			const compose::Pass& was = plan.parts[at->second.first].passes.back();
+
+			/* The same piece of the image is the same places for all of them. */
+			if (!good || !(was.table == p.table) || (was.in != p.in) || (was.out != p.out) || (was.grid != p.grid) || (was.samples != p.samples)) {
+
+				in_folds.clear();
+				return;
+			}
+
+			in_folds.push_back(at->second.second++);
+		}
+
+		box = many;
+	}
+
+	bool run_folds(const cplx* src, cplx* dst, bool keep) const
+	{
+		const size_t parts = plan.parts.size();
+		Turns turns((size_t)plan.outputs * MRLANG_FOLD_TURNS);
+
+		over_threads(std::min(parts, (size_t)threads_of()), [&](size_t, size_t) {
+
+			const Lent work((size_t)held());
+
+			for (size_t k; !turns.stop && ((k = turns.next++) < parts);) {
+
+				const size_t last = plan.parts[k].passes.size() - 1;
+				const compose::Group one = { (int64_t)k, 1 };
+				bool ok = run(0, last, one, src, dst, keep, work.p, {}, {}, true);
+
+				my_turn = MyTurn{ &turns, in_folds[k], (size_t)plan.parts[k].passes[last].store.image * MRLANG_FOLD_TURNS };
+				ok = ok && run(last, one, src, dst, keep, work.p);
+				my_turn = MyTurn{};
+
+				if (!ok)
+					turns.stop = true;
+			}
+		});
+
+		return !turns.stop;
 	}
 
 	/* All that goes along `axes` with nothing else between it, by one call of the library for
@@ -2174,7 +2672,7 @@ struct Any {
 		const bool whole = 0 != (axes & 1);
 		const size_t P2 = (size_t)P[2], rows = (size_t)(P[0] * P[1]);
 
-		if ((sizeof(cplx) * C * rows * P2 > (whole ? box : (nullptr != turns) || (nullptr != asked) ? std::max(box, (size_t)MRLANG_FLAT) : (size_t)MRLANG_FLAT)) || (((axes & 1) != 0) && ((which > 0) || (end < part.passes.size()))))
+		if ((sizeof(cplx) * C * rows * P2 > (whole ? box : (nullptr != turns) || (nullptr != asked) ? std::max(box, (size_t)flat_bytes()) : (size_t)flat_bytes())) || (((axes & 1) != 0) && in_folds.empty() && ((which > 0) || (end < part.passes.size()))))
 			return 0;
 
 		if (nullptr != asked) {
@@ -2203,8 +2701,10 @@ struct Any {
 
 		/* An answer that is a box, and this one's alone or first, is made where it goes. */
 		const End& goes = last[0];
-		const bool here = whole && (nullptr == inner) && !goes.line.out.adds && ((nullptr == turns) || (!adds && (0 == in_turn[(size_t)part_of][0].rank)))
-			&& (goes.n == P) && (goes.line.out.e1 == (unsigned)P[1]) && (goes.line.out.e2 == (unsigned)P[2]) && (compose::Place::OUTPUT == part.passes[back[0].last].store.array);
+		const compose::Place &from = part.passes[there[0].first].load, &onto = part.passes[back[0].last].store;
+		const bool same = (from.array >= 0) && (from.array == onto.array) && (from.image == onto.image);
+		const bool here = (whole || same) && (nullptr == inner) && !goes.line.out.adds && ((nullptr == turns) || (!adds && (0 == in_turn[(size_t)part_of][0].rank)))
+			&& (whole ? (goes.n == P) : ((goes.n[1] == P[1]) && (goes.n[2] == P[2]))) && (goes.line.out.e1 == (unsigned)P[1]) && (goes.line.out.e2 == (unsigned)P[2]) && ((compose::Place::OUTPUT == onto.array) || (same && (first[0].n == goes.n)));
 
 		/* Rows that begin a page's part apart fall on one another in a cache: 512^2 took 0.38 ms,
 		 * 0.29 with 8 entries between them, 1024^2 2.4 and 1.7. */
@@ -2272,32 +2772,43 @@ struct Any {
 			}
 		};
 		/* A row of the box, its signs in turn. */
-		const auto sign = [](const End& e, cplx* row, size_t a, size_t b) {
+		const auto sign = [](const End& e, cplx* row, size_t a, size_t b, float scale = 1.f) {
 
-			const float even = ((e.sign[0] && (0 != (a & 1))) != (e.sign[1] && (0 != (b & 1)))) ? -1.f : 1.f;
+			const float even = ((e.sign[0] && (0 != (a & 1))) != (e.sign[1] && (0 != (b & 1)))) ? -scale : scale;
 			const size_t n = (size_t)e.n[2];
 
 			if (e.sign[2]) {
 
-				const float by[2] = { (0 != (e.at[2] & 1)) ? -even : even, (0 != (e.at[2] & 1)) ? even : -even };
+				const float first = (0 != (e.at[2] & 1)) ? -even : even;
+				float* const v = (float*)row;
+
+				MRLANG_LANES
+				for (size_t c = 0; c < n / 2; c++) {
+
+					v[4 * c] *= first;
+					v[4 * c + 1] *= first;
+					v[4 * c + 2] *= -first;
+					v[4 * c + 3] *= -first;
+				}
+
+				if (0 != (n & 1))
+					row[n - 1] = cscale(row[n - 1], first);
+
+			} else if (1.f != even) {
 
 				for (size_t c = 0; c < n; c++)
-					row[c] = cscale(row[c], by[c & 1]);
-
-			} else if (even < 0.f) {
-
-				for (size_t c = 0; c < n; c++)
-					row[c] = cscale(row[c], -1.f);
+					row[c] = cscale(row[c], even);
 			}
 		};
 
 		over_threads(whole ? 1 : n0, [&](size_t begin, size_t end) {
 
 			const Lent own(turns_over ? P2 * S1 + ROWS * P2 : here ? 0 : C * S);
-			cplx* const room = here ? goes.line.out.p : own.p;
-			cplx* const some = room + P2 * S1;	/* rows on their way into the planes */
+			cplx* const some = own.p + P2 * S1;	/* rows on their way into the planes */
 
 			for (size_t z = begin; z < end; z++) {
+
+				cplx* const room = here ? goes.line.out.p + z * S : own.p;
 
 				for (size_t c = 0; c < C; c++) {
 
@@ -2312,6 +2823,10 @@ struct Any {
 						if ((i >= (size_t)e.n[0]) || (j >= (size_t)e.n[1])) {
 
 							memset((void*)row, 0, sizeof(cplx) * P2);
+
+						} else if (here && same && (0 == e.line.in.w.n)) {
+
+							sign(e, row, a, b);	/* it is there */
 
 						} else {
 
@@ -2387,8 +2902,15 @@ struct Any {
 						if ((nullptr != turns) && (0 == (from + r) % MRLANG_LINES_GROUP) && !turn.wait())
 							return;
 
-						sign(e, row, a, b);
-						line.store_many((from + r) * n, n, row);
+						if (here && (0 == line.out.w.n) && (0.f == line.scale.y)) {
+
+							sign(e, row, a, b, line.scale.x);
+
+						} else {
+
+							sign(e, row, a, b);
+							line.store_many((from + r) * n, n, row);
+						}
 
 						if ((nullptr != turns) && ((0 == (from + r + 1) % MRLANG_LINES_GROUP) || (from + r + 1 == all)))
 							turn.done();
@@ -2474,8 +2996,8 @@ struct Any {
 	 * for 8 coils took 15 ms, in pieces of 64 of a row 19 (4 cores). */
 	void in_strips(void)
 	{
-		const int64_t threads = mrlang_max_threads(), fits = MRLANG_STRIP / (int64_t)sizeof(cplx);
-		const int64_t room = std::max((int64_t)MRLANG_FLAT, MRLANG_BOXES / threads) / (int64_t)sizeof(cplx);
+		const int64_t threads = mrlang_max_threads(), fits = strip_bytes() / (int64_t)sizeof(cplx);
+		const int64_t room = std::max(flat_bytes(), (int64_t)MRLANG_BOXES / threads) / (int64_t)sizeof(cplx);
 		const auto most = [](const std::vector<compose::Group>& groups) {
 
 			int64_t items = 1;
@@ -2544,7 +3066,7 @@ struct Any {
 	bool staged(int64_t which, const cplx* src, cplx* dst, bool keep, cplx* work) const
 	{
 		const compose::Part& part = plan.parts[(size_t)which];
-		const int64_t threads = mrlang_max_threads(), fits = MRLANG_STRIP / (int64_t)sizeof(cplx);
+		const int64_t threads = mrlang_max_threads(), fits = strip_bytes() / (int64_t)sizeof(cplx);
 
 		int64_t held = 1;
 
@@ -2689,6 +3211,12 @@ struct Any {
 
 			return ran(!turns.stop);
 		}
+
+		if (in_slabs)
+			return ran(run_slabs(src, dst, keep));
+
+		if (!in_folds.empty() && side_by_side(parts, 0, 1, true))
+			return ran(run_folds(src, dst, keep));
 
 		/* Small images: a thread takes a part from the first pass to the last. */
 		if ((parts > 1) && (groups.size() == parts) && side_by_side(parts, (size_t)plan.work, 1, true)) {
@@ -2847,12 +3375,14 @@ extern "C" void* mrlang_lines_any(const compose::Factor* factors, int64_t count,
 #ifdef MRLANG_LINES_LIBRARY
 	any->in_strips();
 	any->in_boxes();
+	any->folds_in_slabs();
+	any->folds_in_turn();
 	any->own = any->together();
 #endif
 #ifdef MRLANG_LINES_LIBRARY
-	const bool threads = any->strip.any() || (!any->in_turn.empty() && side_by_side((size_t)any->plan.parts.size(), 0, 1, true));
+	const bool threads = any->strip.any() || ((!any->in_turn.empty() || !any->in_folds.empty()) && side_by_side((size_t)any->plan.parts.size(), 0, 1, true));
 
-	found[2] = any->held() * (threads ? threads_of() : 1);
+	found[2] = any->in_slabs ? (int64_t)any->slab() * threads_of() : any->held() * (threads ? threads_of() : 1);
 #else
 	found[2] = any->held() * (any->strip.any() ? threads_of() : 1);
 
