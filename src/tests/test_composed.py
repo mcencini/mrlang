@@ -1809,8 +1809,9 @@ def test_the_maps_of_all_coils_are_not_made_where_few_were_asked_for(library):
     g = torch.Generator().manual_seed(2)
     k = torch.randn(6, 3, 3, dtype=torch.complex64, generator=g)
     K = mr.CoilKernels(k, (8, 12))
-    with mr.memory(slab=2):
-        assert _composed._records(K, torch.device("cpu"), []) is None
+    with mr.memory(slab=2):  # made where they are used, a few places at a time
+        (record,) = _composed._records(K, torch.device("cpu"), [])
+    assert record[2] & _composed.EXPANDED
     assert K._bank.made is None
     assert _composed._records(K, torch.device("cpu"), []) is not None
 

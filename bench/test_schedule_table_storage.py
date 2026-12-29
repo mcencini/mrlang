@@ -41,4 +41,5 @@ class TableStorage(unittest.TestCase):
         self.assertIs(_composed.BESIDE, previous)
         self.assertEqual(out["distinct"], 1)
         self.assertEqual(out["grid_bytes"], 4 * (36**2 + 1))
+        self.assertEqual(out["allocated_bytes"], out["grid_bytes"])
         self.assertEqual(out["allocated_bytes"], out["forms"]["alias"]["bytes"])
