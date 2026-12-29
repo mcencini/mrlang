@@ -116,22 +116,40 @@ general search candidate is to tile independent groups identified from
 the fold tables along with the untouched readout. Require disjoint
 outputs, complete transform lines and the same coil reduction order.
 
-### First counter to add
+### Does clearing unused scratch explain the gap?
 
-Check the expansion branch in `fold_run` before attributing the loss to
-the FFT or choosing a tile size. The direct store requires an empty
-`f.out.w` list. A phase in addition to the coil map can leave a weight
-there after `shared`. On the scratch path the first item clears
-`p.n * MRLANG_FOLD_RUN` complex entries, then uses only `some` entries
-at each sample offset. With two samples and a capacity of 256 this
-clears 4,096 bytes per run for 512 or 256 active bytes. **If every outer
-expansion takes that path**, cumulative clears would total 528 MiB at
-one thread and 1,056 MiB at four, for 66 MiB of active entries in either
-case. The same small buffer can be reused many times.
+A [second probe](data/cpu-split-clear.jsonl) counted visits inside the
+scratch clear in `fold_run` during an untimed shifted normal. Every outer
+expansion took this path, 135,168 times on one thread and 270,336 times
+on four. All had nonempty `f.out.w`, which precludes a direct store.
+For two samples the full clear covers 2 × 256 complex entries, or 4,096
+bytes per visit. Only 512 or 256 bytes are active. Cumulative full clears
+totaled 528 and 1,056 MiB respectively, versus 66 MiB of active entries
+in either case. The same small buffer can be reused many times. These
+are logical clear sizes, not measured DRAM traffic.
 
-The trace lacks the direct-store flag. Count scratch-path runs, cleared
-bytes and active bytes separately. If confirmed, compare initializing
-only the active spans with the current full clear while holding the plan
-fixed. Check accumulation, conjugation, uneven final chunks and numerical
-agreement before timing. This tests a general code generation change
-independently of the search over group and strip layouts.
+A runtime switch in one temporary -O2 library selected either the full
+clear or a clear of just the active span of each sample in the expansion.
+The stride, middle fold, bound plan and inputs stayed fixed. Both modes
+produced equal outputs under `torch.equal` and relative error below 2e-7
+against the FFT reference. With counters disabled, two warmup rounds
+preceded 11 pairs of whole applications in shuffled order (seed 412).
+
+| Threads | Full median ms | Active median ms | Median paired active/full | Ratio MAD | Active faster |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 307.13 | 283.33 | 0.953 | 0.060 | 9/11 |
+| 4 | 115.04 | 101.73 | 0.955 | 0.132 | 6/11 |
+
+The median paired change was smaller than the median absolute deviation
+on both runs. This test offers little evidence that shortening the clear
+alone closes the gap. Prioritize a tile keeping inputs and accumulation
+local across coils. The probe covers one shape with even strips. Check
+uneven tails and other weight patterns before generalizing it.
+
+Run under the same environment as the trace above.
+
+```sh
+for n in 1 4; do
+  OMP_NUM_THREADS=$n MKL_NUM_THREADS=$n python -m bench.schedule_split_clear --threads "$n"
+done
+```

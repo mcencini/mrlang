@@ -71,3 +71,27 @@ class FoldTrace(unittest.TestCase):
         self.assertEqual(
             cases, {(p, n) for p in ("explicit", "shifted") for n in (1, 4)}
         )
+
+    def test_split_scratch_archive(self):
+        path = (
+            Path(__file__).resolve().parents[1]
+            / "docs/design/data/cpu-split-clear.jsonl"
+        )
+        rows = list(map(json.loads, path.read_text().splitlines()))
+        self.assertEqual([r["threads"] for r in rows], [1, 4])
+        for row in rows:
+            self.assertTrue(row["diagnostic_only"])
+            self.assertEqual(row["folds"], [3, 2])
+            self.assertEqual(row["unfolds"], [2, 3])
+            checks = row["checks"]
+            self.assertEqual(checks["full"], checks["active"])
+            full = checks["full"]
+            self.assertLess(full["relative_error"], 1e-4)
+            self.assertEqual(full["runs"], 135168 if row["threads"] == 1 else 270336)
+            self.assertEqual(full["with_weights"], full["runs"])
+            self.assertEqual(full["full_bytes"], 4096 * full["runs"])
+            self.assertEqual(full["active_bytes"], 66 * 1024**2)
+            for mode in ("full", "active"):
+                samples = row["samples_ms"][mode]
+                self.assertEqual(len(samples), 11)
+                self.assertGreater(min(samples), 0)
