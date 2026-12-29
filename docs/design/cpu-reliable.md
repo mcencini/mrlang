@@ -56,3 +56,22 @@ of sampled call durations range from 0.44 to 0.53 ms per product across
 the four replays. Setup, warmups and decision overhead are excluded.
 The archives interleave other eligible names during measurement, so this
 simulation cannot establish actual tuning latency or a production gain.
+
+## Sensitivity to trial order
+
+Repeat the same choices separately on source rounds 4–6 and 7–9.
+Each replay still uses only three rounds. Keep the entire opposite
+recording for evaluation. Each cell gives raw median → agreement.
+
+| Workers | Trial → evaluation | Harms 4–6 | Harms 7–9 | Within 5% 4–6 | Within 5% 7–9 |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | 1 → 2 | 5 → 5 | 8 → 2 | 117 → 113 | 110 → 114 |
+| 1 | 2 → 1 | 8 → 1 | 5 → 3 | 114 → 116 | 116 → 114 |
+| 4 | 1 → 2 | 12 → 5 | 14 → 8 | 99 → 99 | 100 → 97 |
+| 4 | 2 → 1 | 19 → 6 | 17 → 9 | 98 → 107 | 103 → 105 |
+
+Agreement only vetoes raw median switches, so harmful switches can
+never increase. It removed at least one harmful switch in seven of
+eight later comparisons but also vetoed useful switches in all eight.
+Coverage improved in four, stayed flat in one and fell in three.
+These windows share evaluation samples and products.

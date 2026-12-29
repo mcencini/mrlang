@@ -60,6 +60,23 @@ class Reliable(unittest.TestCase):
         first["automatic"]["ms"].extend([1] * 5)
         self.assertEqual(picks(prepare([first])[1]), base)
 
+    def test_disjoint_windows_and_matching_cost(self):
+        first = recording(1)
+        names = list(first["evaluation_ms"])
+        for i, v in enumerate(first["evaluation_ms"].values()):
+            v.extend([i + 1] * 3 + [1 if i == 1 else 5] * 3)
+        first["automatic"]["ms"].extend([1] * 6)
+        source, target = prepare([first]), prepare([recording(2)])
+        for start, winner, cost in ((0, 2, 27), (3, 0, 18), (6, 1, 33)):
+            self.assertEqual(picks(source[1], start)[0]["agreement"], names[winner])
+            run = compare(source, target, start)
+            self.assertEqual(run["median_trial_ms"], cost)
+            self.assertEqual(run["results"]["agreement"]["max_loss"], 3 - winner)
+        with self.assertRaises(ValueError):
+            picks(source[1], 1)
+        with self.assertRaises(ValueError):
+            picks(target[1], 3)
+
     def test_same_run_or_changed_context(self):
         source = prepare([recording(1)])
         with self.assertRaises(ValueError):

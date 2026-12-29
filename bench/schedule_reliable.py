@@ -38,15 +38,17 @@ def choose(trials):
     )
 
 
-def picks(product):
+def picks(product, start=0):
+    if start not in (0, 3, 6):
+        raise ValueError("use disjoint three-round windows")
     row = product.row
     order = sorted(product.vectors, key=lambda n: product.vectors[n]["log_traffic"])
     keep = shortlist(row["selected"], order)
-    trials = {n: row["evaluation_ms"][n][:3] for n in keep}
+    trials = {n: row["evaluation_ms"][n][start : start + 3] for n in keep}
     return choose(trials), keep
 
 
-def compare(source, target):
+def compare(source, target, start=0):
     """Freeze choices before consulting target times. Oracle uses target only."""
     if not source or source.keys() != target.keys():
         raise ValueError("changed product set")
@@ -62,8 +64,10 @@ def compare(source, target):
             or before["case"]["order_seed"] == row["case"]["order_seed"]
         ):
             raise ValueError("need matching products with distinct timing orders")
-        choices, keep = picks(product)
-        spent.append(sum(sum(before["evaluation_ms"][n][:3]) for n in keep))
+        choices, keep = picks(product, start)
+        spent.append(
+            sum(sum(before["evaluation_ms"][n][start : start + 3]) for n in keep)
+        )
         choices["oracle"] = min(keep, key=lambda n: median(row["evaluation_ms"][n]))
         for method, name in choices.items():
             rows.setdefault(method, []).append(dict(row, selected=name))
@@ -102,7 +106,18 @@ def study(label):
     forward, reverse = compare(one, two), compare(two, one)
     paired = [(picks(one[k])[0], picks(two[k])[0]) for k in one]
     changed = {m: sum(a[m] != b[m] for a, b in paired) for m in paired[0][0]}
-    return dict(forward=forward, reverse=reverse, changed_choices=changed)
+    sensitivity = {
+        f"{start+1}-{start+3}": dict(
+            forward=compare(one, two, start), reverse=compare(two, one, start)
+        )
+        for start in (3, 6)
+    }
+    return dict(
+        forward=forward,
+        reverse=reverse,
+        changed_choices=changed,
+        sensitivity=sensitivity,
+    )
 
 
 if __name__ == "__main__":
