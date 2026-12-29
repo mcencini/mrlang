@@ -162,7 +162,7 @@ def test_weighted_coil_guards_check_every_fft_axis_exactly():
         with pytest.raises(ValueError, match="varying magnitude"):
             _shifted.solve(a, b, method="auto", lam=0.5)
     for mask in (
-        mr.Diagonal(w.cfloat(), coils.oshape),
+        mr.Diagonal(w.cfloat().requires_grad_(), coils.oshape),
         mr.Sampling(w.clone().requires_grad_(), coils.oshape),
         mr.Sampling(w, coils.oshape, storage=torch.bfloat16),
         mr.Diagonal(w * torch.inf, coils.oshape),
@@ -215,3 +215,49 @@ def test_coil_axis_cannot_move_to_input():
     weights = mr.Diagonal(torch.tensor([[0.0], [1.0]]), coils.oshape)
     with pytest.raises(ValueError, match="coil axis"):
         _shifted.solve(weights @ f @ coils, b, method="auto", lam=0.5)
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_complex_coil_weights_against_dense(partial):
+    shape = (4,)
+    gen = torch.Generator().manual_seed(259)
+    maps = torch.randn((2, 1 if partial else 4), dtype=torch.complex64, generator=gen)
+    weights = torch.tensor([[3 + 4j, -5j, -4 + 3j, 5], [1j, 1, -1, -1j]])
+    if partial:
+        weights[:, 1] = 0
+        weights[0, 3] = 2 - 1j
+    coils = mr.Coils(maps, shape)
+    f = mr.FFT(coils.oshape, axes=-1, centred=False)
+    a = mr.Diagonal(weights) @ f @ coils
+    b = torch.randn(shape, dtype=torch.complex64, generator=gen)
+    result = _shifted.solve(a, b, method="auto", lam=1.0)
+    assert result.method == ("fft_diagonal" if partial else "diagonal")
+    pinned = _shifted.solve(a, b, method="auto", lam=1.0, iters=50)
+    assert pinned.method == "cg" and pinned.residual <= 1e-5
+    basis = torch.eye(4, dtype=torch.complex128)
+    dense = (
+        weights[..., None] * torch.fft.fft(maps[..., None] * basis, dim=1, norm="ortho")
+    ).flatten(0, 1)
+    want = torch.linalg.solve(dense.mH @ dense + torch.eye(4), b.cdouble())
+    torch.testing.assert_close(result.x, want.cfloat(), rtol=3e-6, atol=2e-6)
+
+
+def test_complex_weights_do_not_hide_variation_in_rounded_magnitude():
+    maps = torch.tensor([[1.0, 2.0], [2.0, 1.0]])
+    coils = mr.Coils(maps, (2,))
+    f = mr.FFT(coils.oshape, axes=-1)
+    w = torch.tensor([1 + 0j, 1 + 2**-40 * 1j])
+    assert w.cdouble().abs().unique().numel() == 1
+    with pytest.raises(ValueError, match="varying magnitude"):
+        _shifted.solve(
+            mr.Diagonal(w, coils.oshape) @ f @ coils, w, method="auto", lam=1.0
+        )
+
+
+def test_complex_power_across_chunks():
+    z = torch.full((257, 257), 3 + 4j, dtype=torch.complex64)
+    z[-1, -1] = -5j
+    ref = z[:, :1].expand_as(z)
+    assert _shifted._equal_power(z, ref)
+    z[-1, -1] = 2**-40 - 5j
+    assert not _shifted._equal_power(z, ref)
