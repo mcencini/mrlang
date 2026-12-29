@@ -577,3 +577,37 @@ def test_what_a_solve_found_of_the_encoding_is_kept_until_a_weight_changes():
     fresh = mr.cg(lambda x: N(x), b, iters=5, lam=0.1)
     assert float((before - again).norm()) > 1e-2 * float(again.norm())
     assert float((again - fresh).norm()) < 1e-5 * float(again.norm())
+
+
+@pytest.mark.parametrize("phased", [False, True])
+def test_a_second_solve_plans_nothing_again(phased, monkeypatch):
+    """The operator in the other order stays with the one it stands for, and what is
+    planned for it with that, until a weight is written into."""
+    monkeypatch.setattr(_layout, "ORDERED", True)
+    E, b = _problem()
+    maps = E._factors()[-1].weights
+    if phased:
+        g = torch.Generator().manual_seed(5)
+        phase = torch.polar(torch.ones(b.shape), torch.rand(b.shape, generator=g))
+        E = E @ mr.Diagonal(phase, b.shape)
+    N = E.N
+    laid, _ = _layout.plan(N, [], b, None, 20)
+    again, _ = _layout.plan(N, [], b, None, 20)
+    assert again.normal is laid.normal and again is not laid
+    before = mr.cg(N, b, lam=0.1, iters=4)
+    made, begin = [], type(laid.normal).__init__
+
+    def counted(self, *given, **named):
+        made.append(self)
+        begin(self, *given, **named)
+
+    monkeypatch.setattr(type(laid.normal), "__init__", counted)
+    assert torch.equal(mr.cg(N, b, lam=0.1, iters=4), before)
+    assert not made or phased  # what is inside the phase is a product of its own
+    maps.mul_(0.5)
+    changed, _ = _layout.plan(N, [], b, None, 20)
+    assert changed.normal is not laid.normal
+    after = mr.cg(N, b, lam=0.1, iters=4)
+    monkeypatch.setattr(_layout, "ORDERED", False)
+    _close(after, mr.cg(N, b, lam=0.1, iters=4))
+    assert (after - before).norm() > 1e-2 * after.norm()
