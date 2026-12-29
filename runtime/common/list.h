@@ -127,6 +127,7 @@ struct Node {
   bool rest = false;    // TANGENT: what that is applied to less its result
   int learned = NONE;   // DOT, TANGENT, BACK: the scalar whose gradient has
   double by = 0;        // the operation's number times this
+  Coefficient past = {}; // SUM with a `dual`: that is t out + past `beside`
   int start = NONE;     // SOLVE.  STEP: an array near the result, for who can use one
   bool started = false; // the same once its start is copied
   Known known = Known::Nothing;
@@ -144,7 +145,8 @@ struct Node {
   int factors = NONE;
   int64_t each = 0;  // ... which are so far apart from one direction to the next
   int shrunk = NONE; // ... and the `what` of the shrinkage
-  int beside = NONE; // SETTLE: the image.  DIVERGE: the field
+  int beside = NONE; // SETTLE: the image.  DIVERGE: the field.  SUM with a `dual`:
+                     // one of its terms
   // In which turns it runs, see `When`.  One that is AHEAD of them may write into an
   // input, which then has its value.
   int when = ALWAYS;
@@ -602,7 +604,8 @@ public:
 
   Compiled(Nodes nodes, std::vector<Shape> sizes, std::vector<int> given, std::vector<int> made,
            const std::vector<char> &lent, const std::vector<What> &whats, int learned,
-           const std::vector<int> &state = {}, bool many = false, bool image = false)
+           const std::vector<int> &state = {}, bool many = false, bool image = false,
+           bool card = false)
       : shapes(std::move(sizes)), inputs(std::move(given)), outputs(std::move(made)),
         gradient(learned) {
     nodes = thinned(std::move(nodes), outputs, shapes, whats);
@@ -635,6 +638,8 @@ public:
     whole = shapes;
     halves.assign(shapes.size(), 0);
     rough(state);
+    if (card)
+      pairs();
     place();
     wait();
     write(whats);
@@ -688,6 +693,9 @@ public:
         rho = s.t.value(values);
         o.c[0] = rho;
         o.c[1] = rho * identities;
+      } else if (s.kind == SUM && s.dual != NONE) {
+        o.t = s.t.value(values);
+        o.ratio = s.past.value(values);
       }
     }
     return rho;
@@ -1111,6 +1119,48 @@ private:
     }
   }
 
+  /// A sum and the next one, of its result and one of the arrays it is made of, are one
+  /// pass: an image and the extrapolation from the last one, say.  Not where a product
+  /// takes the first into its last store (`passing`), and for a card alone: a processor's
+  /// passes share their trips through the cache already (runtime/cpu/sweep.h).
+  void pairs() {
+    for (std::size_t i = 0; i + 1 < steps.size(); ++i) {
+      Node &one = steps[i];
+      const Node &next = steps[i + 1];
+      if (one.kind != SUM || next.kind != SUM || one.dual != NONE || next.dual != NONE ||
+          (one.when != ALWAYS && one.when != next.when) ||
+          (next.when != ALWAYS && next.when != LATER) || next.source.size() != 2 || one.source.empty() || shapes[one.out] != shapes[next.out] ||
+          takes(i))
+        continue;
+      const int at = next.source[0].v == one.out ? 0 : 1;
+      const Term &own = next.source[at], &old = next.source[1 - at];
+      const bool known = std::any_of(one.source.begin(), one.source.end(),
+                                     [&](const Term &t) { return t.v == old.v; });
+      if (own.v != one.out || !known)
+        continue;
+      one.dual = next.out;
+      one.t = own.c;
+      one.past = old.c;
+      one.beside = old.v;
+      steps.erase(steps.begin() + i + 1);
+      solve -= solve > int(i); // it is one place further ahead
+    }
+  }
+
+  /// Whether the sum i has a term that a product makes for it alone.
+  bool takes(std::size_t i) const {
+    for (const Term &t : steps[i].source) {
+      int readers = 0, makers = 0;
+      for (const Node &n : steps) {
+        n.reads([&](int v) { readers += v == t.v; });
+        makers += n.kind == RUN && n.out == t.v;
+      }
+      if (makers && readers == 1 && !std::count(outputs.begin(), outputs.end(), t.v))
+        return true;
+    }
+    return false;
+  }
+
   /// The place of every array: those that are read for the last time leave
   /// theirs to the next of the same shape, a sum's already to its result.
   /// Conjugate gradients have the first four, or two if taken apart.
@@ -1318,7 +1368,7 @@ private:
     const bool once = s.size() > 1 && std::count_if(s.begin(), s.end(), [&](const Term &t) {
                                         return t.v == steps[i].out;
                                       }) == 1;
-    return steps[next].kind == SUM && once ? int(next - i) : 0;
+    return steps[next].kind == SUM && steps[next].dual == NONE && once ? int(next - i) : 0;
   }
 
   /// Where source k stands in an `Op`.
@@ -1359,6 +1409,8 @@ private:
         o.point = whats[from].point;
         o.beyond = whats[from].beyond;
       }
+      if (s.kind == SUM && s.dual != NONE)
+        o.split = cell[s.beside];
       if (s.kind == SETTLE || s.kind == DIVERGE) {
         o.in[0] = at(s.beside);
         o.in[1] = cell[s.source[0].v];
@@ -1451,6 +1503,7 @@ public:
   int constant = NONE;      // an array that every step has
   int count = 0;            // of the learned scalars
   int measured = 0;         // of the numbers it returns, see `measure`
+  bool card = false;        // its lists run on one, see `Compiled::pairs`
 
   int array(Shape shape) {
     entries(shape); // validate before the descriptor enters the list
@@ -1474,8 +1527,9 @@ public:
   }
 
   /// The list is complete.
-  void finish(std::vector<int> made, const Flags &learns, int always) {
+  void finish(std::vector<int> made, const Flags &learns, int always, bool there = false) {
     outputs = std::move(made);
+    card = there;
     constant = always;
     for (Node &n : nodes)
       if (n.what != NONE && whats[n.what].across != EVERY)
@@ -1522,7 +1576,7 @@ public:
       made.push_back(v);
     }
     return new Compiled(std::move(all), std::move(sizes), inputs, std::move(made), lent, whats,
-                        measured);
+                        measured, {}, false, false, card);
   }
 
   /// The step again and again: output i is the input `state[i]` of the next one.
@@ -1535,12 +1589,12 @@ public:
                      bool image = false) const {
     const Flags all(state.size(), tested && !measured);
     return repeated(nodes, shapes, inputs, outputs, state, mixed.empty() ? all : mixed, whats,
-                    measured, rough, image);
+                    measured, rough, image, card);
   }
   static Compiled *repeated(Nodes all, std::vector<Shape> sizes, std::vector<int> inputs,
                             std::vector<int> made, const std::vector<int> &state,
                             const Flags &compared, const std::vector<What> &whats, int measured,
-                            bool rough = false, bool image = false) {
+                            bool rough = false, bool image = false, bool card = false) {
     Flags lent(inputs.size());
     for (std::size_t i = 0; i < inputs.size(); ++i) {
       const auto at = std::find(state.begin(), state.end(), inputs[i]);
@@ -1560,7 +1614,7 @@ public:
     }
     auto *list =
         new Compiled(std::move(all), std::move(sizes), std::move(inputs), std::move(made), lent,
-                     whats, measured, rough ? state : std::vector<int>{}, true, image);
+                     whats, measured, rough ? state : std::vector<int>{}, true, image, card);
     try {
       list->repeat(state, compared);
     } catch (...) {

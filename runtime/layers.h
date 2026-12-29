@@ -317,6 +317,10 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms, bool ahead = fals
     case SUM:
       if (o.terms == 0)
         v.combine(false, 0, out, out, o.size);
+      else if (dual)
+        summed(Counted(o), buffers, [&](auto s) {
+          v.further(s, out, buffers[o.split], dual, o.t, o.ratio, o.size);
+        });
       else if (const Counted s(o); s.terms > 1 || s.c[0] != 1 || s.in[0] != o.out)
         summed(s, buffers, [&](auto s) { v.assign(s, out, o.size); });
       break;
