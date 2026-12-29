@@ -25,12 +25,13 @@ import platform
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 import types
 from pathlib import Path
 
 import torch
-from mrlang import _apply, _composed, _lattice, _packed, _runtime
+from mrlang import _apply, _choices, _composed, _lattice, _packed, _runtime
 
 from bench import groups, schedule_holdout
 from bench.schedule_experiment import _mad, measure
@@ -41,10 +42,50 @@ HAND = "by hand"
 UNFORCED, CALLED = "unforced", "called"
 #: Further from the image by hand than this, relative, a way is wrong.
 CLOSE = 2e-6
-#: What no library says of a way yet.
-UNKNOWN = dict.fromkeys(
-    ("launches", "threads", "blocks", "shared_bytes", "predicted_s")
-)
+#: What a library may not tell of a way.
+UNKNOWN = dict.fromkeys(("launches", "predicted_s", "counts", "ran"))
+
+
+def _told(made, device) -> dict:
+    """What a library says of a way before it runs: on a card also its launches, what
+    each of them does (runtime/common/score.h) and the time that this should take."""
+    told = {"work_bytes": 8 * made.work, "moved_bytes": made.moved}
+    if device.type != "cuda" or not hasattr(made._lib, "mrlang_lines_any_counts"):
+        return told
+    passes = made.counted()
+    if passes is not None:
+        told["counts"] = [p._asdict() for p in passes]
+        told["predicted_s"] = made.seconds(_choices.machine(device))
+    return told | {"launches": made.launches}
+
+
+def _ran(run, x) -> list[dict]:
+    """The launches of one run on a card, as the profiler tells them: the kernel, whose
+    name finds registers, stack and spills in the library, threads and shared bytes of a
+    block, and blocks.  What it does not tell is None."""
+    kinds = [torch.profiler.ProfilerActivity.CUDA]
+    with torch.profiler.profile(activities=kinds) as seen:
+        run(x)
+        torch.cuda.synchronize()
+    with tempfile.TemporaryDirectory() as d:
+        seen.export_chrome_trace(f"{d}/trace.json")
+        events = json.loads(Path(f"{d}/trace.json").read_text())["traceEvents"]
+    ran = [e for e in events if e.get("cat") == "kernel"]
+    out = []
+    for e in sorted(ran, key=lambda e: e["ts"]):
+        a = e.get("args", {})
+        grid, block = a.get("grid"), a.get("block")
+        out.append(
+            {
+                "kernel": e["name"],
+                "us": e["dur"],
+                "blocks": grid and math.prod(grid),
+                "threads": block and math.prod(block),
+                "shared_bytes": a.get("shared memory"),
+                "registers": a.get("registers per thread"),
+            }
+        )
+    return out
 
 
 class Ways:
@@ -76,12 +117,11 @@ class Ways:
                 if k == 0 and first:
                     self.selected = name
                 self.made[name] = made
-                counted = {"work_bytes": 8 * made.work, "moved_bytes": made.moved}
                 self.candidates.append(
                     {"name": name, "state": "eligible", "reason": ""}
                     | UNKNOWN
                     | {"passes": made.passes}
-                    | counted
+                    | _told(made, device)
                 )
 
 
@@ -162,6 +202,9 @@ def timed(op, x, forms: dict, case: dict, device, clock, rounds: int) -> dict:
             row["controls"][name] = {"reason": f"{type(e).__name__}: {e}"[:300]}
     synchronize = torch.cuda.synchronize if clock.card else lambda: None
     ms = measure(runs, check=lambda *_: None, synchronize=synchronize, repeats=rounds)
+    for way in ways.candidates if clock.card else ():
+        if way["name"] in runs:  # after the times, which a profiler would change
+            way["ran"] = _ran(ways.made[way["name"]]._apply_native, x)
     for name, control in row["controls"].items():
         control["ms"] = ms.pop(name, None)
     if HAND not in runs:
