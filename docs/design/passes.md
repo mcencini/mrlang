@@ -338,13 +338,13 @@ parts (`kernels`):
 - The **formula** only says what is not worth a trial: on a card the score of its launches
   (`Composed.seconds`), on a processor the bytes that the passes move. Those know nothing of a
   cache, so the first way of each form is always looked at.
-- **Memory** comes first, for the trial as well: a way that works in more than what goes in and
-  comes out, or in more than both the way by the rules and the kernels (1 % or 32 MiB more are allowed),
-  is tried only where the product has no other. So launches side by side, 6 to 15 % faster on the
-  A40 for 4 to 6 times the memory, do not win by that alone.
-- On a card only the way by the rules, the kernels and the best three by the score are timed.
-  On an A40 the best of those three was within 5 % of the best of all in 44 of 45 products at
-  256 and in 42 at 192.
+- **Memory** comes first, for the trial as well: a way that works in more than both the way by the
+  rules and the kernels (1 % or 32 MiB more are allowed) is not tried, nor taken out of wisdom. So
+  launches side by side, 6 to 15 % faster on the A40 for 4 to 6 times the memory, do not win by
+  that alone.
+- On a card the kernels and three ways are timed: the one by the rules, the best by the score, and
+  the best that goes through the volume in another manner (`planes`, `launches`, `images`). On an
+  A40 those hold one within 5 % of the best in 120 of 122 products (issue 412).
 - The **trial** runs each way once, then the best four in turns (`_choices.pick`), and ends
   after two seconds with what it has. Of ways within a twentieth the leanest in memory wins.
 - Without a trial (wisdom off, a product that takes too long) the way by the rules runs, on a

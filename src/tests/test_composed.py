@@ -19,7 +19,7 @@ import mrlang as mr
 import numpy as np
 import pytest
 import torch
-from mrlang import _apply, _choices, _composed, _loops, _native, _rigid
+from mrlang import _apply, _choices, _composed, _lattice, _loops, _native, _rigid
 from mrlang._algebra import Identity, _Block, _part, _Scale
 from mrlang._algebra import _plain as _as_plain
 from mrlang._lattice import Fold
@@ -723,6 +723,31 @@ def test_images_that_take_turns_group_the_rows_of_each_plane():
         seen += 1
         assert (op._apply_native(x) - want).norm() < 1e-5 * want.norm(), name
     assert seen
+
+
+def test_listed_lines_are_compared_with_the_ways_of_the_product():
+    """Lines given by their places have a kernel of their own; the ways through the
+    product as it was given are candidates beside it."""
+    grid, host = (48, 48, 48), torch.device("cpu")
+    if _composed._library(host) is None:
+        pytest.skip("no kernels")
+    g = torch.Generator().manual_seed(5)
+    at = (torch.rand(48, 48, generator=g) < 0.05).nonzero()
+    maps = torch.randn(8, *grid, dtype=torch.complex64, generator=g)
+    for back in (False, True):
+        A = mr.Sense(maps, positions=at)
+        A = A.H if back else A
+        short = _lattice.stand_in(A, host)
+        if not short.__dict__.get("_in_lines"):
+            pytest.skip("no kernel for the lines alone")
+        x = torch.randn(*A.ishape, dtype=torch.complex64, generator=g)
+        want = _composed.kernels_of(short, host)(x)
+        every = _composed.told(A, host)["candidates"]
+        names = [c["name"] for c in every if c["state"] == "eligible"]
+        assert _composed.PARTS in names and len(names) > 1
+        for name in names:
+            _composed.force(A, host, name)
+            assert (A(x) - want).norm() < 1e-5 * want.norm(), name
 
 
 def test_the_trial_may_take_any_way(monkeypatch):

@@ -679,6 +679,12 @@ def _apart_from(op: LinearOperator, device: torch.device):
 
     parts = _Compose(op._factors(), simple=True)
     parts.__dict__["_no_passes"] = True
+    if op.__dict__.get("_in_lines"):  # their steps are written down already
+        parts.__dict__ |= {
+            "_in_lines": True,
+            "_whole": op.__dict__.get("_whole", False),
+        }
+        parts._kept["plans"] = dict(op._kept.get("plans", {}))
     parts._kept.update({("gridded", device): None, ("short", device): None})
     try:
         plan = _apply._plan(parts, device)
@@ -711,8 +717,11 @@ def kernels_of(op: LinearOperator, device: torch.device) -> LinearOperator | Non
 def _forms(op: LinearOperator) -> dict[str, LinearOperator]:
     """``op`` in each form it is written in, by what the names of its ways begin with:
     with short transforms where samples in a regular pattern allow them
-    (``_lattice.stand_in``), and as it was given."""
+    (``_lattice.stand_in``), and as it was given.  Lines whose places are listed have
+    kernels alone, and their ways are those of what was given."""
     given = op.__dict__.get("_given")
+    if op.__dict__.get("_in_lines"):
+        return {} if given is None else {"given: ": given}
     return {"": op} if given is None else {"short: ": op, "given: ": given}
 
 
@@ -767,15 +776,14 @@ def _taken(
     if parts is not None and parts[1] < 0:
         told.update(selected=PARTS, decision="only")
         return None
-    # Memory comes before time, in the trial as well: a way that works in more than what
-    # goes in and comes out is only for a product that has no other.  Nor is one timed
-    # that needs more than both the way by the rules and the kernels: launches side by
-    # side are 6 to 15 % faster for 4 to 6 times the memory.  A little more is allowed.
+    # Memory comes before time, in the trial as well: none is timed that needs more than
+    # both the way by the rules and the kernels, whose images in between count as far as
+    # what goes in and comes out: launches side by side are 6 to 15 % faster for 4 to 6
+    # times the memory.  A little more is allowed.
     ends = 8 * (math.prod(op.ishape) + math.prod(op.oshape))
     room = _stream.available(device)
-    usual = max(8 * passes.work, 0 if parts is None else parts[1])
-    most = min(ends, usual)
-    most = min(most + max(_choices.SMALL, most // 100), room // 4)
+    usual = max(8 * passes.work, 0 if parts is None else min(ends, parts[1]))
+    most = min(usual + max(_choices.SMALL, usual // 100), room // 4)
     if parts is not None and parts[1] > most:
         parts = None
     elif parts is not None and device.type == "cuda":
@@ -786,7 +794,9 @@ def _taken(
     case, among = (case_of(op), plan), ("ways", parts is not None)
     if (name := _choices.remembered("passes", case, among, device)) is not None:
         found = None if name == PARTS else _way_of(op, device, name)
-        if not isinstance(found, str) and (found is not None or parts is not None):
+        # There may be less room than when it was timed.
+        fits = found is None or isinstance(found, str) or 8 * found.work <= most
+        if fits and not isinstance(found, str) and (found or parts) is not None:
             told.update(selected=name, decision="wisdom")
             return found
 
@@ -815,7 +825,8 @@ def _taken(
         costs[leads] = min(costs[leads], 1.1 * first)
     costs[rules] = first
     if parts is not None:
-        kernels = first / 1.1 if device.type == "cuda" else 1.1 * first
+        ahead = device.type == "cuda" or op.__dict__.get("_in_lines")
+        kernels = first / 1.1 if ahead else 1.1 * first
         others = list(costs.items())[1:]
         costs = {rules: first, PARTS: kernels, **dict(others)}
         held[PARTS] = parts[1]
@@ -853,7 +864,7 @@ def chosen(op: LinearOperator, device: torch.device, dtype) -> Composed | None:
     """``op`` as passes wherever there are any and a trial does not show its kernels to
     be faster (``_taken``)."""
     kept = op.__dict__
-    if dtype != torch.complex64 or kept.get("_in_lines") or kept.get("_no_passes"):
+    if dtype != torch.complex64 or kept.get("_no_passes") or not _forms(op):
         return None
     if len(op._factors()) < 2 or os.environ.get("MRLANG_COMPOSED") == "0":
         return None
