@@ -1769,37 +1769,58 @@ struct Group {
 
 namespace detail {
 
-/// Whether `c` is `a` but for where it reads and writes, and lies `i` times as far on as `b`.
-inline bool goes_on(const std::vector<Weight> &a, const std::vector<Weight> &b,
-                    const std::vector<Weight> &c, int64_t i) {
-  bool ok = a.size() == b.size() && a.size() == c.size();
-  for (size_t k = 0; ok && k < a.size(); ++k)
-    ok = a[k].s == c[k].s && a[k].step == c[k].step && a[k].number == c[k].number &&
-         c[k].data - a[k].data == i * (b[k].data - a[k].data);
-  return ok;
+/// Whether two passes do the same, wherever they read and write.
+inline bool like(const std::vector<Weight> &a, const std::vector<Weight> &c) {
+  return std::equal(a.begin(), a.end(), c.begin(), c.end(), [](const Weight &u, const Weight &w) {
+    return u.s == w.s && u.step == w.step && u.number == w.number;
+  });
 }
 
-inline bool goes_on(const Place &a, const Place &b, const Place &c, int64_t i) {
+inline bool like(const Place &a, const Place &c) {
   return a.array == c.array && a.step == c.step && a.table == c.table && a.grid == c.grid &&
-         a.samples == c.samples && c.image - a.image == i * (b.image - a.image) &&
-         goes_on(a.weights, b.weights, c.weights, i);
+         a.samples == c.samples && like(a.weights, c.weights);
 }
 
-inline bool goes_on(const Pass &a, const Pass &b, const Pass &c, int64_t i) {
-  bool ok = a.kind == c.kind && a.axis == c.axis && a.forward == c.forward &&
-            a.centred == c.centred && a.length == c.length && a.from == c.from && a.to == c.to &&
-            a.cut == c.cut && a.table == c.table && a.grid == c.grid && a.samples == c.samples && a.in == c.in && a.out == c.out && a.first == c.first && a.then == c.then &&
-            a.count == c.count && a.rows == c.rows && a.scale[0] == c.scale[0] &&
-            a.scale[1] == c.scale[1] && goes_on(a.middle, b.middle, c.middle, i) &&
-            goes_on(a.load, b.load, c.load, i) && goes_on(a.store, b.store, c.store, i) &&
-            a.matrices.size() == b.matrices.size() && a.matrices.size() == c.matrices.size();
-  for (size_t k = 0; ok && k < a.matrices.size(); ++k) {
-    const Matrix &u = a.matrices[k], &v = b.matrices[k], &w = c.matrices[k];
-    ok = u.s == w.s && u.row == w.row && u.column == w.column && u.number == w.number &&
-         u.packed == w.packed && u.line == w.line && u.begin == w.begin && u.blend.same(w.blend) &&
-         w.blend.data - u.blend.data == i * (v.blend.data - u.blend.data) &&
-         w.data - u.data == i * (v.data - u.data) && w.kept - u.kept == i * (v.kept - u.kept);
+inline bool like(const Pass &a, const Pass &c) {
+  return a.kind == c.kind && a.axis == c.axis && a.forward == c.forward && a.centred == c.centred &&
+         a.length == c.length && a.from == c.from && a.to == c.to && a.cut == c.cut &&
+         a.table == c.table && a.grid == c.grid && a.samples == c.samples && a.in == c.in &&
+         a.out == c.out && a.first == c.first && a.then == c.then && a.count == c.count &&
+         a.rows == c.rows && a.scale[0] == c.scale[0] && a.scale[1] == c.scale[1] &&
+         like(a.middle, c.middle) && like(a.load, c.load) && like(a.store, c.store) &&
+         std::equal(a.matrices.begin(), a.matrices.end(), c.matrices.begin(), c.matrices.end(),
+                    [](const Matrix &u, const Matrix &w) {
+                      return u.s == w.s && u.row == w.row && u.column == w.column &&
+                             u.number == w.number && u.packed == w.packed && u.line == w.line &&
+                             u.begin == w.begin && u.blend.same(w.blend);
+                    });
+}
+
+/// Where a pass reads and writes, in images and bytes.
+template <class What> void places_of(const Pass &p, const What &what) {
+  const auto bytes = [&](const void *at) { what(int64_t(reinterpret_cast<intptr_t>(at))); };
+  for (const Place *at : {&p.load, &p.store}) {
+    what(at->image);
+    for (const Weight &w : at->weights)
+      bytes(w.data);
   }
+  for (const Weight &w : p.middle)
+    bytes(w.data);
+  for (const Matrix &m : p.matrices)
+    bytes(m.data), bytes(m.blend.data), bytes(m.kept);
+}
+
+/// Whether `c` is `a` but for that, and lies `i` times as far on as `b`.
+inline bool goes_on(const Pass &a, const Pass &b, const Pass &c, int64_t i) {
+  if (!like(a, b) || !like(a, c))
+    return false;
+  std::array<std::vector<int64_t>, 3> at;
+  const Pass *const all[] = {&a, &b, &c};
+  for (size_t k = 0; k < 3; ++k)
+    places_of(*all[k], [&](int64_t place) { at[k].push_back(place); });
+  bool ok = true;
+  for (size_t k = 0; ok && k < at[0].size(); ++k)
+    ok = at[2][k] - at[0][k] == i * (at[1][k] - at[0][k]);
   return ok;
 }
 
@@ -1870,6 +1891,101 @@ inline std::vector<Group> groups(const Plan &plan, int64_t most) {
       n /= 2;
     out.push_back({first, n});
     first += n;
+  }
+  return out;
+}
+
+/// Parts that take flat images through a transform along an outer axis, the innermost one with
+/// its adjoint and the way back: all of `items` images times `coils` that add up in each.  A
+/// card may then do the three passes of a plane in one launch, and keep what lies between them
+/// in its cache (runtime/cuda/lines/plane.cuh).
+struct Planes {
+  int64_t items = 0, coils = 0;
+  int64_t item = 0, coil = 0; ///< from a part to that of the next image, and of the next coil
+  int64_t first = 0;
+};
+
+namespace detail {
+
+/// Whether from one image to the next, and from one coil to the next, everything goes on by as
+/// much, and only the first coil of an image writes it anew.
+inline bool even(const Plan &plan, const Planes &p) {
+  const auto part = [&](int64_t c, int64_t i) -> const Part & {
+    return plan.parts[size_t(p.first + c * p.coil + i * p.item)];
+  };
+  const auto places = [](const Part &part, std::vector<int64_t> *to) {
+    to->clear();
+    for (const Pass &pass : part.passes)
+      places_of(pass, [&](int64_t place) { to->push_back(place); });
+  };
+  std::array<std::vector<int64_t>, 4> at;
+  places(part(0, 0), &at[0]);
+  places(part(0, p.items > 1 ? 1 : 0), &at[1]);
+  places(part(p.coils > 1 ? 1 : 0, 0), &at[2]);
+  for (int64_t c = 0; c < p.coils; ++c)
+    for (int64_t i = 0; i < p.items; ++i) {
+      const Part &a = part(0, 0), &b = part(c, i);
+      if (!alike(a, b) || b.passes.back().store.adds != (c > 0))
+        return false;
+      for (size_t k = 0; k < a.passes.size(); ++k)
+        if (!like(a.passes[k], b.passes[k]))
+          return false;
+      places(b, &at[3]);
+      for (size_t k = 0; k < at[0].size(); ++k)
+        if (at[3][k] - at[0][k] != i * (at[1][k] - at[0][k]) + c * (at[2][k] - at[0][k]))
+          return false;
+    }
+  return true;
+}
+
+} // namespace detail
+
+/// All parts as such, or none: as many images at once as go on evenly, such as the slices of
+/// one frame where all frames have the same maps.
+inline std::vector<Planes> planes(const Plan &plan) {
+  const auto &parts = plan.parts;
+  const int64_t all = int64_t(parts.size());
+  if (all < 1 || parts[0].passes.size() != 3)
+    return {};
+  const Pass &to = parts[0].passes[0], &row = parts[0].passes[1], &from = parts[0].passes[2];
+  const int a = to.axis;
+  if (to.kind != Pass::LINE || from.kind != Pass::LINE || row.kind != Pass::INNER || a == 2 ||
+      from.axis != a || !to.forward || from.forward || to.length != from.length ||
+      to.centred != from.centred || row.count != 1 || !row.matrices.empty() ||
+      to.load.array != Place::INPUT || from.store.array != Place::OUTPUT ||
+      to.load.table.many != 0 || from.store.table.many != 0)
+    return {};
+  // All of k-space lies between them, and a plane begins and ends with the same rows.
+  if (to.to != 0 || from.from != 0 || to.out != row.in || row.in != from.in ||
+      row.in[a] != to.length || to.in[1 - a] != from.out[1 - a] || to.in[2] != from.out[2])
+    return {};
+  const auto image = [&](int64_t k) {
+    const auto &passes = parts[size_t(k)].passes;
+    return passes.size() == 3 ? passes[2].store.image : -1;
+  };
+  const bool coils_first = all > 1 && image(1) == image(0);
+  int64_t run = 1;
+  while (run < all && (image(run) == image(0)) == coils_first)
+    ++run;
+  if (all % run != 0)
+    return {};
+  Planes p = coils_first ? Planes{all / run, run, run, 1} : Planes{run, all / run, 1, run};
+  const int64_t items = p.items;
+  // The coils of an image write to it, and none of another one does.
+  for (int64_t i = 0; i < items; ++i)
+    for (int64_t c = 0; c < p.coils; ++c)
+      if (image(i * p.item + c * p.coil) != image(i * p.item) ||
+          (i > 0 && image(i * p.item) <= image((i - 1) * p.item)))
+        return {};
+  while (p.items > 1 && !detail::even(plan, p))
+    do
+      --p.items;
+    while (items % p.items != 0);
+  std::vector<Planes> out;
+  for (p.first = 0; p.first < items * p.item; p.first += p.items * p.item) {
+    if (!detail::even(plan, p))
+      return {};
+    out.push_back(p);
   }
   return out;
 }

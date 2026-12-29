@@ -611,7 +611,7 @@ def test_a_transform_takes_the_fold_beside_it(way, library, monkeypatch):
 
 
 @pytest.mark.parametrize("coils", [1, 3])
-@pytest.mark.parametrize("last", ["lines", "round", "volume"])
+@pytest.mark.parametrize("last", ["lines", "planes", "round", "volume"])
 def test_the_last_store_has_a_solvers_sums(last, coils, library, monkeypatch):
     """``q = N p + lam p + rho G^H G p`` and the parts of ``<p, q>`` in one go on a
     card, and nothing of it where the answer is added to an array."""
@@ -622,12 +622,13 @@ def test_the_last_store_has_a_solvers_sums(last, coils, library, monkeypatch):
     g = torch.Generator().manual_seed(coils)
     cplx = lambda *n: torch.randn(n, dtype=torch.complex64, generator=g)  # noqa: E731
     grid = (12, 128, 18) if last == "volume" else (6, 8, 10)
-    axes = {"lines": (1, 3), "round": (2,), "volume": (1, 2, 3)}[last]
+    axes = {"round": (2,), "volume": (1, 2, 3)}.get(last, (1, 3))
     maps = mr.Coils(cplx(coils, *grid), grid)
     F, W = FFT((coils, *grid), axes), Multiply(cplx(*grid), (coils, *grid))
     op = _Compose([maps.H, F.H, W, F, maps], simple=True)
     made = _composed.composed(op, torch.device("cpu"))
-    assert made.passes == coils * {"lines": 3, "round": 1, "volume": 3}[last]
+    assert made.passes == coils * (1 if last == "round" else 3)
+    lib.card_is(4 if last == "planes" else 2)  # half full, or too few blocks for it
     p, lam, rho, times = cplx(*grid), 0.3, 0.7, (1.0, 0.5, 2.0)
     want = made._apply_native(p) + lam * p
     for d, t in enumerate(times):
@@ -905,6 +906,71 @@ def test_a_pattern_alike_along_the_readout(readout, library, monkeypatch):
         made = _composed.composed(op, torch.device("cpu"))
         assert made.passes == 2 * 3
         assert mask.weights.stride(readout)  # written out now
+
+
+def _blocks(planes: int, longest: int, columns: int) -> int:
+    """How many go at once (planes.h): sixteen columns each where the outer axis has a
+    power of two, else eight."""
+    width = 8 if longest & (longest - 1) else 16
+    return planes * -(-columns // width)
+
+
+def _planes(seed: int, longest: int) -> tuple:
+    """Coils of planes there and back: items, whichever axis the planes lie along,
+    zero-filled or not, and what weights all coils share or have for themselves."""
+    r, g = random.Random(seed), torch.Generator().manual_seed(seed)
+    cplx = lambda *s: torch.randn(s, dtype=torch.complex64, generator=g)  # noqa: E731
+    axis, coils, items = r.choice([2, 3]), r.randint(1, 3), r.choice([1, 1, 2, 3])
+    image = [r.choice([n for n in (4, 6, 8, 12) if n <= longest]) for _ in "zy"]
+    image = (items, *image, r.choice([12, 16, 20, 24]))
+    wide = [1, *image]
+    if r.random() < 0.4:
+        wide[axis] += r.choice([2, 4])
+        wide[4] = r.choice([32, wide[4]])
+    lead, full = (coils, *image), (coils, *wide[1:])
+    storage = lambda: r.choice([None, torch.bfloat16])  # noqa: E731
+    some = lambda s: tuple(1 if r.random() < 0.3 else n for n in s)  # noqa: E731
+    A = []
+    if r.random() < 0.4:
+        A.append(mr.Diagonal(cplx(*some(image)), image, storage()))
+    alike = r.random() < 0.5  # items with the same maps: those along z go in one launch
+    own = (1, *image[1:]) if alike else image
+    at_once = 1 if alike and axis == 3 else items
+    A.append(mr.Coils(cplx(coils, *own), image, storage()))
+    if r.random() < 0.3:
+        A.append(mr.Diagonal(torch.rand(*some(lead), generator=g), lead))
+    if lead != full:
+        A.append(Pad(lead, full))
+    A.append(FFT(full, (axis, 4), centered=r.random() < 0.5))
+    middle = [
+        mr.Diagonal(cplx(*full[2:]), full, storage())
+    ]  # the first is alike nowhere
+    if r.random() < 0.5:
+        middle.append(mr.Diagonal(cplx(*some(full[:2]), *full[2:]), full))
+    B = list(A)
+    if r.random() < 0.2:  # other maps on the way back
+        maps = mr.Coils(cplx(coils, *image), image)
+        B = [maps if isinstance(f, mr.Coils) else f for f in A]
+    return [*A, *middle, *[f.H for f in reversed(B)]], _blocks(
+        at_once * image[4 - axis], full[axis], image[3]
+    )
+
+
+@pytest.mark.parametrize("some", range(4))
+def test_all_coils_of_a_plane_go_in_one_launch(some, library, monkeypatch):
+    """What lies between the passes of a plane stays in a card's cache."""
+    lib, many, _ = library
+    if many != 40:
+        pytest.skip("a processor has strips")
+    together = 0
+    for seed in range(100 * some, 100 * some + 8):
+        factors, blocks = _planes(seed, 12)
+        lib.card_is((blocks + 1) // 2)
+        before = lib.card_ran_together()
+        assert _checked(seed, lib, monkeypatch, factors=factors) is None
+        together += lib.card_ran_together() > before
+    lib.card_is(2)
+    assert together > 4
 
 
 @pytest.mark.parametrize(
