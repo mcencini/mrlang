@@ -6,10 +6,12 @@
 #include "formula.h"
 
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <map>
 #include <memory>
 #include <numeric>
+#include <set>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -279,7 +281,7 @@ public:
     if (g.nodes.size() >= (size_t(1) << 24) || !scheduled(out, false))
       return false;
     Program other;
-    if (!blocks.empty() && scheduled(other, true) && 10 * other.registers <= 9 * out.registers)
+    if (!blocks.empty() && scheduled(other, true) && 20 * cost(other) < 19 * cost(out))
       out = std::move(other);
     return true;
   }
@@ -770,8 +772,8 @@ private:
       for (int other : all) {
         const Node o = g.nodes[other];
         const std::vector<int> &of = g.lists[o.b];
-        if ((o.c != FORTH && o.c != BACK) || o.a != v.a || !std::equal(x.begin(), x.end(), of.begin()) ||
-            made_of(other, one))
+        if ((o.c != FORTH && o.c != BACK) || o.a != v.a ||
+            !std::equal(x.begin(), x.end(), of.begin()) || made_of(other, one))
           continue;
         const int behind = o.c == BACK ? inputs(o) : outputs_of(o);
         g.nodes[other].c |= ALSO;
@@ -888,9 +890,7 @@ private:
     }
     for (const auto &[from, port] : last)
       stored(from, port);
-    if (!blocks.empty())
-      read_again(out);
-    return out.ports.size() < 65536 && registers(out);
+    return out.ports.size() < 65536 && placed(out);
   }
 
   struct Ends {
@@ -974,82 +974,360 @@ private:
     }
   }
 
-  /// A register for every name from its first step to its last.
-  bool registers(Program &out) {
-    std::vector<int> last(next, -1), at(next, -1), free;
-    for (size_t s = 0; s < out.steps.size(); ++s)
+  /// The steps before they have registers, to try more than one way.
+  struct Draft {
+    std::vector<Step> steps;
+    std::vector<int> names[4], block_of;
+    int next;
+  };
+  Draft draft(const Program &out) const {
+    return {out.steps, {names[0], names[1], names[2], names[3]}, block_of, next};
+  }
+  void take(const Draft &d, Program &out) {
+    out.steps = d.steps, out.registers = 0, block_of = d.block_of, next = d.next;
+    for (int k = 0; k < 4; ++k)
+      names[k] = d.names[k];
+  }
+
+  /// Beside the many rows of a table registers decide how many voxels a card's block of
+  /// threads has.  `read_again` tells how few there may be, and `keep` reads as
+  /// seldom as they allow.
+  bool placed(Program &out) {
+    if (blocks.empty())
+      return registers(out);
+    const Draft all = draft(out);
+    read_again(out);
+    if (!registers(out))
+      return false;
+    const int least = out.registers;
+    Program best = std::move(out);
+    out.ports = best.ports;
+    for (int most = least + 2; most > least - 8; --most)
+      for (int some : {0, most, most - 1, most - 2}) {
+        take(all, out);
+        keep(most, out);
+        if (some)
+          together(some, out);
+        if (registers(out) && out.registers <= least && effort(out) < effort(best))
+          best = out;
+      }
+    out = std::move(best);
+    return true;
+  }
+
+  /// Of a voxel on a card, whose shared memory has room for as many voxels as they need few
+  /// registers, beside some of the table.  A step takes as long as some products.
+  double cost(const Program &p) const {
+    double rows = 0.;
+    for (const Step &q : p.steps)
+      if (q.op == ROWS) {
+        const int32_t *const t = sizes + 4 * q.b;
+        rows += double(t[3]) * (t[0] + t[1] + 10);
+      }
+    return (p.registers + 8) * (rows + 16. * double(effort(p)));
+  }
+
+  /// What the steps cost: a wait for an array is as long as some steps, and readings that
+  /// follow each other wait once.
+  static int64_t effort(const Program &p) {
+    int64_t waits = 0;
+    int row = 0;
+    for (const Step &q : p.steps) {
+      row = q.op == LOAD ? row + 1 : 0;
+      waits += row % 4 == 1 || q.op == TAKE;
+    }
+    return int64_t(p.steps.size()) + 4 * waits;
+  }
+
+  /// Up to four of the next readings of arrays follow each other, where `most` registers
+  /// allow it: a card then waits once for them.
+  void together(int most, Program &out) {
+    constexpr int NEAR = 24; // steps
+    const Lives l = lives(out);
+    std::vector<int> need = l.need([&](int name) { return l.last[name]; });
+    const Draft all = draft(out);
+    const int count = int(all.steps.size());
+    std::vector<char> done(count, 0);
+    out.steps.clear();
+    for (auto &n : names)
+      n.clear();
+    const auto write = [&](int s) {
+      done[s] = 1, out.steps.push_back(all.steps[s]);
+      for (int k = 0; k < 4; ++k)
+        names[k].push_back(all.names[k][s]);
+    };
+    for (int s = 0; s < count; ++s) {
+      if (done[s])
+        continue;
+      write(s);
+      int some = all.steps[s].op == LOAD;
+      for (int i = s + 1, high = need[s]; some && some < 4 && i < count && i < s + NEAR; ++i) {
+        if (all.steps[i].op == ROWS || high >= most)
+          break;
+        if (all.steps[i].op == LOAD && !done[i]) {
+          for (int j = s; j < i; ++j)
+            high = std::max(high, ++need[j]);
+          write(i), ++some;
+        }
+        high = std::max(high, need[i]);
+      }
+    }
+  }
+
+  /// From which step to which a name is needed.
+  struct Lives {
+    std::vector<int> from, begin; // begin: a block's registers are all taken with the first
+    std::vector<int> last, until; // until: in a block
+    std::vector<std::vector<int>> uses; // the first one last
+    std::vector<int> more;              // registers of a step alone
+    int stored;                         // the first store of a signal
+    std::vector<char> again;            // what was read, and may be wherever it is needed
+
+    /// Registers during every step, with each name until `end(name)`.
+    template <class End> std::vector<int> need(const End &end) const {
+      const int count = int(more.size());
+      std::vector<int> before(count + 1, 0), after(count + 1, 0), all(count);
+      for (int name = 0; name < int(from.size()); ++name)
+        if (const int one = begin[name], to = end(name); one >= 0 && to > one)
+          ++before[one + 1], --before[to + 1], ++after[one], --after[to];
+      for (int s = 0; s < count; ++s) {
+        if (s)
+          before[s] += before[s - 1], after[s] += after[s - 1];
+        all[s] = std::max(before[s], after[s]) + more[s];
+      }
+      return all;
+    }
+  };
+
+  Lives lives(const Program &out) const {
+    const int count = int(out.steps.size());
+    const std::vector<int> none(next, -1);
+    Lives l{
+        none, none, none, none, std::vector<std::vector<int>>(next), std::vector<int>(count + 1),
+        count};
+    l.again.assign(next, 0);
+    for (int s = 0; s < count; ++s)
+      if (const int op = out.steps[s].op; op == LOAD || (op == TAKE && !l.again[names[1][s]]))
+        l.again[names[0][s]] = 1;
+    for (int s = count; s-- > 0;) {
+      const int op = out.steps[s].op;
       for (int k = 1; k < 4; ++k)
         if (read(out, s, k))
-          last[names[k][s]] = int(s);
-    for (size_t s = 0; s < out.steps.size(); ++s)
-      if (out.steps[s].op == ROWS)
+          if (auto &u = l.uses[names[k][s]]; u.empty() || u.back() != s)
+            u.push_back(s), l.last[names[k][s]] = std::max(l.last[names[k][s]], s);
+      if (op == ROWS) {
         for (int name : blocks[names[1][s]])
-          last[name] = std::max(last[name], int(s));
-    std::vector<int> begins(blocks.size(), -1); // the first register of a block
-    // Registers that follow each other: the first free ones, or the last with new ones.
-    const auto together = [&](int b) {
-      const int size = int(blocks[b].size());
-      std::sort(free.begin(), free.end());
-      size_t from = 0, i = 0;
-      for (; i < free.size() && int(i - from) < size; ++i)
-        if (i > from && free[i] != free[i - 1] + 1)
-          from = i;
-      if (int(i - from) < size && (free.empty() || free.back() + 1 != out.registers))
-        from = i;
-      begins[b] = from < i ? free[from] : out.registers;
-      out.registers = std::max(out.registers, begins[b] + size);
-      free.erase(free.begin() + from, free.begin() + i);
-      for (int k = 0; k < size; ++k)
-        if (blocks[b][k] >= 0)
-          at[blocks[b][k]] = begins[b] + k;
-    };
-    const auto taken = [&](int name) {
-      if (block_of[name] >= 0) {
-        if (begins[block_of[name]] < 0)
-          together(block_of[name]);
-        return uint16_t(at[name]);
-      }
-      if (free.empty())
-        free.push_back(out.registers++);
-      at[name] = free.back(), free.pop_back();
-      return uint16_t(at[name]);
-    };
-    for (size_t s = 0; s < out.steps.size(); ++s) {
-      Step &q = out.steps[s];
-      if (q.op == ROWS) {
-        const int in = names[1][s], to = names[0][s];
-        const auto leave = [&] {
-          for (int name : blocks[in])
-            if (last[name] == int(s))
-              free.push_back(at[name]), last[name] = -1;
-        };
-        q.a = uint16_t(laid_at.count(in) ? laid_at.at(in) : begins[in]);
-        if (blocks[to].size() <= size_t(LATE))
-          leave();
-        together(to);
-        q.to = uint16_t(begins[to]);
-        q.b = uint16_t(names[2][s]), q.c = uint16_t(names[3][s]);
-        const std::vector<int> &out_of = blocks[to];
-        const Ends ends = ends_of(out_of, q.c, names[2][s]);
-        q.few = ends.few;
-        std::memcpy(&q.k, &ends.values, sizeof q.k);
-        leave();
-        for (size_t k = 0; k < blocks[to].size(); ++k)
-          if (blocks[to][k] < 0)
-            free.push_back(begins[to] + int(k));
+          l.last[name] = std::max(l.last[name], s), l.until[name] = std::max(l.until[name], s);
+        for (int name : blocks[names[0][s]])
+          if (name >= 0 && l.last[name] >= 0)
+            l.from[name] = s;
+          else
+            ++l.more[s];
         continue;
       }
-      uint16_t *const to[4] = {&q.to, &q.a, &q.b, &q.c};
+      if (op == STORE) {
+        l.stored = out.ports[names[2][s]].array == SIGNAL ? s : l.stored;
+        continue;
+      }
+      l.from[names[0][s]] = s;
+      if (op == SINCOS)
+        l.from[names[3][s]] = s;
+      for (int k = 1; k < 4 && l.again[names[0][s]]; ++k) // wherever it is done again
+        if (read(out, s, k))
+          l.last[names[k][s]] = std::max(l.last[names[k][s]], l.last[names[0][s]]);
+    }
+    l.begin = l.from;
+    for (int s = 0; s < count; ++s)
+      if (out.steps[s].op == ROWS) {
+        const std::vector<int> &in = blocks[names[1][s]];
+        int first = s;
+        for (int name : in)
+          first = std::min(first, l.from[name]);
+        for (int name : in)
+          l.begin[name] = first;
+      }
+    return l;
+  }
+
+  /// What was read stays as long as there are registers, `most` of them, and then what is
+  /// needed last is given up and read again (Belady, IBM Syst J 5:78, 1966).
+  void keep(int most, Program &out) {
+    Lives l = lives(out);
+    const Draft all = draft(out);
+    const int count = int(all.steps.size());
+    const auto again = [&](int name) { return bool(l.again[name]); };
+    const std::vector<int> need =
+        l.need([&](int name) { return again(name) ? l.until[name] : l.last[name]; });
+    auto &uses = l.uses;
+    const auto &from = l.from, &until = l.until;
+    std::vector<std::array<bool, 4>> reads(count);
+    for (int s = 0; s < count; ++s)
+      for (int k = 0; k < 4; ++k)
+        reads[s][k] = k && read(out, s, k) && again(names[k][s]);
+    out.steps.clear();
+    for (auto &n : names)
+      n.clear();
+    const auto write = [&](const Step &q, const std::array<int, 4> &of) {
+      out.steps.push_back(q);
+      for (int k = 0; k < 4; ++k)
+        names[k].push_back(of[k]);
+    };
+    std::vector<int> now(all.next, -1), held; // the name of what was read; and all that have one
+    for (int s = 0; s < count; ++s) {
+      std::array<int, 4> of{all.names[0][s], all.names[1][s], all.names[2][s], all.names[3][s]};
+      for (int k = 1; k < 4; ++k) {
+        if (!reads[s][k])
+          continue;
+        const int name = of[k];
+        if (now[name] < 0) {
+          const int at = from[name];
+          now[name] = next++, block_of.push_back(-1), held.push_back(name);
+          write(all.steps[at], {now[name], all.names[1][at], all.names[2][at], all.names[3][at]});
+        }
+        of[k] = now[name];
+      }
       for (int k = 1; k < 4; ++k)
-        if (names[k][s] >= 0)
-          *to[k] = read(out, s, k) ? uint16_t(at[names[k][s]]) : uint16_t(names[k][s]);
+        if (reads[s][k] && !uses[all.names[k][s]].empty() && uses[all.names[k][s]].back() == s)
+          uses[all.names[k][s]].pop_back();
+      write(all.steps[s], of);
+      if (all.steps[s].op != STORE && all.steps[s].op != ROWS && again(of[0]))
+        now[of[0]] = of[0], held.push_back(of[0]);
+      const auto drop = [&](size_t i) {
+        now[held[i]] = -1, held[i] = held.back(), held.pop_back();
+      };
+      for (size_t i = held.size(); i-- > 0;)
+        if (uses[held[i]].empty())
+          drop(i);
+      // What the next step needs, beside what it finds.
+      int room = most - need[s + 1];
+      for (int name : held)
+        room -= until[name] <= s; // else it is in a block, which stays
+      while (room < 0) {
+        int far = -1;
+        for (int i = 0; i < int(held.size()); ++i) {
+          const int name = held[i], use = uses[name].back();
+          // The signal may be stored in the place of the unknowns.
+          if (until[name] <= s && use > s + 1 && use <= l.stored &&
+              (far < 0 || use > uses[held[far]].back()))
+            far = i;
+        }
+        if (far < 0)
+          break;
+        drop(far), ++room;
+      }
+    }
+  }
+
+  /// A register for every name from its first step to its last.  Blocks, whose registers
+  /// follow each other, have their places first; every other name takes of the registers
+  /// that are free until its last step the one that a block needs soonest.
+  bool registers(Program &out) {
+    const int count = int(out.steps.size());
+    // Step s reads at 2 s and has its results from 2 s + 1 on.
+    std::vector<int> last(next, -1), begin(next, -1), at(next, -1), begins(blocks.size(), 0);
+    std::vector<std::array<int, 2>> order; // when a block begins, and which
+    for (int s = 0; s < count; ++s) {
+      const Step &q = out.steps[s];
       for (int k = 1; k < 4; ++k)
-        if (read(out, s, k) && last[names[k][s]] == int(s))
-          free.push_back(at[names[k][s]]), last[names[k][s]] = -1;
-      if (q.op != STORE)
-        q.to = taken(names[0][s]);
+        if (read(out, s, k))
+          last[names[k][s]] = 2 * s;
+      if (q.op != STORE && q.op != ROWS)
+        begin[names[0][s]] = 2 * s + 1;
+      if (q.op != ROWS)
+        continue;
+      const std::vector<int> &in = blocks[names[1][s]], &to = blocks[names[0][s]];
+      int first = 2 * s;
+      for (int name : in)
+        last[name] = 2 * s, first = std::min(first, begin[name]);
+      order.push_back({first, names[1][s]});
+      order.push_back({2 * s + (to.size() <= size_t(LATE)), names[0][s]});
+    }
+    std::sort(order.begin(), order.end());
+    std::vector<std::vector<std::array<int, 2>>> held; // by blocks: from, to; the first one last
+    for (const auto &[from, b] : order) {
+      const std::vector<int> &all = blocks[b];
+      int place = 0, fits = 0;
+      for (; fits < int(all.size()); ++fits)
+        if (const size_t r = place + fits; r < held.size() && !held[r].empty() &&
+                                           held[r].back()[1] >= from)
+          place += fits + 1, fits = -1;
+      begins[b] = place;
+      held.resize(std::max(held.size(), place + all.size()));
+      for (int k = 0; k < int(all.size()); ++k) {
+        held[place + k].push_back({from, all[k] < 0 ? from : std::max(from, last[all[k]])});
+        if (all[k] >= 0)
+          at[all[k]] = place + k;
+      }
+    }
+    for (auto &one : held)
+      std::reverse(one.begin(), one.end());
+    out.registers = int(held.size());
+    constexpr int NEVER = std::numeric_limits<int>::max();
+    std::set<std::array<int, 2>> free; // until when, and which
+    const auto leave = [&](int r) {
+      free.insert({r < int(held.size()) && !held[r].empty() ? held[r].back()[0] : NEVER, r});
+    };
+    for (int r = 0; r < out.registers; ++r)
+      leave(r);
+    std::vector<std::vector<int>> from(2 * count + 2), to(2 * count + 2); // registers of blocks
+    for (int r = 0; r < out.registers; ++r)
+      for (const auto &one : held[r])
+        from[one[0]].push_back(r), to[one[1]].push_back(r);
+    const auto now = [&](int time) {
+      for (int r : from[time])
+        free.erase({time, r});
+    };
+    const auto then = [&](int time) {
+      for (int r : to[time])
+        held[r].pop_back(), leave(r);
+    };
+    const auto taken = [&](int name) {
+      if (at[name] < 0) {
+        auto found = free.lower_bound({std::max(last[name], begin[name]) + 1, 0});
+        if (found == free.end())
+          return uint16_t(at[name] = out.registers++);
+        at[name] = (*found)[1], free.erase(found);
+      }
+      return uint16_t(at[name]);
+    };
+    for (int s = 0; s < count; ++s) {
+      Step &q = out.steps[s];
+      now(2 * s);
+      if (q.op == ROWS) {
+        const std::vector<int> &all = blocks[names[0][s]];
+        const int in = names[1][s];
+        q.a = uint16_t(laid_at.count(in) ? laid_at.at(in) : begins[in]), q.to = uint16_t(begins[names[0][s]]);
+        q.b = uint16_t(names[2][s]), q.c = uint16_t(names[3][s]);
+        const Ends ends = ends_of(all, q.c, names[2][s]);
+        q.few = ends.few;
+        std::memcpy(&q.k, &ends.values, sizeof q.k);
+        then(2 * s), now(2 * s + 1), then(2 * s + 1);
+        continue;
+      }
+      uint16_t *const of[4] = {&q.to, &q.a, &q.b, &q.c};
+      std::array<int, 3> gone{-1, -1, -1};
+      for (int k = 1; k < 4; ++k) {
+        const int name = names[k][s];
+        if (name < 0)
+          continue;
+        *of[k] = uint16_t(read(out, s, k) ? at[name] : name);
+        if (read(out, s, k) && last[name] == 2 * s && block_of[name] < 0)
+          gone[k - 1] = at[name], last[name] = -1;
+      }
+      for (int r : gone)
+        if (r >= 0)
+          leave(r);
+      then(2 * s), now(2 * s + 1);
+      if (q.op == STORE)
+        continue;
+      const int made[2] = {names[0][s], q.op == SINCOS ? names[3][s] : -1};
+      q.to = taken(made[0]);
       if (q.op == SINCOS)
-        q.c = taken(names[3][s]);
+        q.c = taken(made[1]);
+      for (int name : made)
+        if (name >= 0 && block_of[name] < 0 && last[name] < 0)
+          leave(at[name]);
+      then(2 * s + 1);
     }
     return out.registers < 65536;
   }
