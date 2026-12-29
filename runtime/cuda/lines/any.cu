@@ -1,6 +1,7 @@
 /* Any product as passes (any.cuh): the entries, and what a processor does with a run. */
 #include "any.cuh"
 
+#include <map>
 #include <memory>
 #include <new>
 
@@ -44,9 +45,9 @@ namespace mrlang_lines MRLANG_LOCAL {
 
 #ifdef MRLANG_LINES_LIBRARY
 
-/* y = x w, or added to y, for n neighbours; `s` entries from a weight to the next. */
+/* y = x w, or added to y, for n neighbours; `s` entries from a weight to the next.  y may be x. */
 template <unsigned KIND, bool ADDS>
-void times(const cplx* __restrict x, const char* w, size_t s, cplx* __restrict y, size_t n)
+void times(const cplx* x, const char* w, size_t s, cplx* y, size_t n)
 {
 	const auto loop = [&](auto at) {
 
@@ -84,30 +85,28 @@ void times(const cplx* x, const char* w, size_t s, unsigned kind, cplx* y, size_
 	}
 }
 
-/* The weights of a list over a run of a row, in place. */
-static void weigh(const List& l, unsigned image, unsigned a, unsigned b, unsigned c, cplx* v, size_t n)
+/* The weights of a list over a run of a row, on the way from `v` to `to`, which may be `v`. */
+static void weigh(const List& l, unsigned image, unsigned a, unsigned b, unsigned c, const cplx* v, cplx* to, size_t n)
 {
 	const Listed* const all[] = { &l.f0, &l.f1, &l.f2, &l.f3 };
-	cplx t[MRLANG_LINES_RUN];
 
-	for (size_t from = 0; (0 != l.n) && (from < n); from += MRLANG_LINES_RUN) {
+	for (unsigned k = 0; k < l.n; k++) {
 
-		const size_t some = std::min(n - from, (size_t)MRLANG_LINES_RUN);
+		const Listed& f = *all[k];
 
-		for (unsigned k = 0; k < l.n; k++) {
+		if (compose::AS_IT_IS == f.kind)
+			continue;
 
-			const Listed& f = *all[k];
-
-			if (compose::AS_IT_IS == f.kind)
-				continue;
-
-			const size_t size = (size_t)compose::bytes_of(f.kind);
-			const char* w = f.w + (ptrdiff_t)image * f.step + size * f.at(a, b, (unsigned)(c + from));
-
-			memcpy(t, v + from, sizeof(cplx) * some);
-			times<false>(t, w, f.s2, f.kind, v + from, some);
-		}
+		times<false>(v, f.w + (ptrdiff_t)image * f.step + (size_t)compose::bytes_of(f.kind) * f.at(a, b, c), f.s2, f.kind, to, n);
+		v = to;
 	}
+
+	if (v != to)
+		memcpy((void*)to, v, sizeof(cplx) * n);
+}
+static void weigh(const List& l, unsigned image, unsigned a, unsigned b, unsigned c, cplx* v, size_t n)
+{
+	weigh(l, image, a, b, c, v, v, n);
 }
 
 static void write(cplx* to, const cplx* v, cplx scale, bool adds, size_t n)
@@ -763,7 +762,9 @@ static void shared(const List& all, bool one, bool loads, List* image, List* own
 		real = real || part;
 	}
 
-	for (const auto& [list, to] : { std::pair<std::vector<Listed>*, List*>{ &goes, image }, { &stays, own } }) {
+	const std::pair<std::vector<Listed>*, List*> both[] = { { &goes, image }, { &stays, own } };
+
+	for (const auto& [list, to] : both) {
 
 		if (!loads)
 			std::reverse(list->begin(), list->end());
@@ -857,45 +858,69 @@ static int64_t threads_of(void) { return 1; }
 
 #ifdef MRLANG_LINES_LIBRARY
 /* A transform along an axis of an array that a cache holds, where the values lie: no line is
- * gathered.  `rows` times P rows. */
+ * gathered, and all of them are one call.  `rows` times P rows. */
 template <int AX>
 static bool where_it_lies(const AnyLine<AX>& op, const Geom& m, unsigned P, size_t rows, bool forward)
 {
 	const Side &in = op.in, &out = op.out;
-	const int64_t shape[2] = { (int64_t)P, (int64_t)m.nx }, strides[2] = { (int64_t)((0 == AX) ? (size_t)out.e1 * out.e2 : out.e2), 1 };
+	const unsigned na = (0 == AX) ? P : (unsigned)rows, nb = (0 == AX) ? (unsigned)rows : P;
+	const int64_t shape[3] = { (int64_t)na, (int64_t)nb, (int64_t)m.nx }, strides[3] = { (int64_t)((size_t)out.e1 * out.e2), (int64_t)out.e2, 1 };
+	const auto sign = [&](cplx* row, unsigned j, float by) {
 
-	for (size_t by = 0; by < rows; by++) {
+		by = (m.centred && (0 != (j & 1))) ? -by : by;
 
-		const auto each = [&](const Side& side, const auto& what) {
+		if (1.f != by)
+			for (size_t c = 0; c < m.nx; c++)
+				row[c] = cscale(row[c], by);
+	};
 
-			for (unsigned j = 0; j < P; j++) {
+	for (unsigned a = 0; a < na; a++)
+		for (unsigned b = 0; b < nb; b++) {
 
-				const unsigned a = (0 == AX) ? j : (unsigned)by, b = (0 == AX) ? (unsigned)by : j;
+			cplx* const row = out.p + out.at(a, b, 0);
 
-				what(out.p + out.at(a, b, 0), a, b);
-				weigh(side.w, 0, a, b, 0, out.p + out.at(a, b, 0), m.nx);
-			}
-		};
-		const auto sign = [&](cplx* row, unsigned j, float by) {
-
-			by = (m.centred && (0 != (j & 1))) ? -by : by;
-
-			if (1.f != by)
-				for (size_t c = 0; c < m.nx; c++)
-					row[c] = cscale(row[c], by);
-		};
-
-		each(in, [&](cplx* row, unsigned a, unsigned b) {
-
-			if (in.p != out.p)
-				memcpy((void*)row, in.p + in.at(a, b, 0), sizeof(cplx) * m.nx);
-
+			weigh(in.w, 0, a, b, 0, in.p + in.at(a, b, 0), row, m.nx);
 			sign(row, (0 == AX) ? a : b, 1.f);
-		});
+		}
 
-		mrlang_cpu_fft_strided_f32(out.p + ((0 == AX) ? out.at(0, (unsigned)by, 0) : out.at((unsigned)by, 0, 0)), 2, shape, strides, 1, forward ? 1 : 0, 1., 1);
-		each(out, [&](cplx* row, unsigned a, unsigned b) { sign(row, (0 == AX) ? a : b, op.scale.x); });
-	}
+	mrlang_cpu_fft_strided_f32(out.p, 3, shape, strides, (0 == AX) ? 1 : 2, forward ? 1 : 0, 1., 1);
+
+	for (unsigned a = 0; a < na; a++)
+		for (unsigned b = 0; b < nb; b++) {
+
+			cplx* const row = out.p + out.at(a, b, 0);
+
+			weigh(out.w, 0, a, b, 0, row, m.nx);
+			sign(row, (0 == AX) ? a : b, op.scale.x);
+		}
+
+	return true;
+}
+
+/* The same where the values lie before, and what is left of them there is of no use, onto what
+ * others add to as well. */
+template <int AX>
+static bool from_where_it_lies(const AnyLine<AX>& op, const Geom& m, unsigned P, size_t rows, bool forward)
+{
+	const Side& out = op.out;
+	AnyLine<AX> here = op;
+
+	here.out = op.in;
+	here.out.w = List{};
+
+	if (!where_it_lies(here, m, P, rows, forward))
+		return false;
+
+	const unsigned na = (0 == AX) ? P : (unsigned)rows, nb = (0 == AX) ? (unsigned)rows : P;
+
+	for (unsigned a = 0; a < na; a++)
+		for (unsigned b = 0; b < nb; b++) {
+
+			cplx* const row = here.out.p + here.out.at(a, b, 0);
+
+			weigh(out.w, 0, a, b, 0, row, m.nx);
+			write(out.p + out.at(a, b, 0), row, { 1.f, 0.f }, out.adds, m.nx);
+		}
 
 	return true;
 }
@@ -907,6 +932,7 @@ struct Any {
 	compose::Plan plan;
 	std::vector<compose::Group> groups;	/* parts that go together */
 	compose::Strip strip;	/* the first of the strips that a thread takes through all passes */
+	std::vector<std::vector<int64_t>> own;	/* a processor's parts by the images they write to */
 
 	/* Entries of working memory. */
 	int64_t held(void) const
@@ -1104,6 +1130,7 @@ struct Any {
 
 		if (compose::Pass::LINE == p.kind) {
 
+			const bool last = which + 1 == part.passes.size();	/* nobody reads what it loads any more */
 			const unsigned P = (unsigned)p.length;
 			size_t d[3] = { (size_t)p.in[0], (size_t)p.in[1], (size_t)p.in[2] };
 			Length l;
@@ -1140,6 +1167,9 @@ struct Any {
 				if (strip.any() && (0 <= p.store.array) && !side[1].adds && (p.in == p.out) && (P == (unsigned)p.in[p.axis])
 						&& (side[0].e2 == side[1].e2) && (side[0].e1 == side[1].e1) && (0.f == scale.y))
 					return where_it_lies(op, m, P, rows, p.forward);
+
+				if (strip.any() && last && (0 <= p.load.array) && (p.in == p.out) && (P == (unsigned)p.in[p.axis]) && (0.f == scale.y))
+					return from_where_it_lies(op, m, P, rows, p.forward);
 
 				return pass(m, l, op, s, rows, p.forward);
 #else
@@ -1417,6 +1447,50 @@ struct Any {
 		groups = compose::groups(plan, folds ? fits / one : 1);
 	}
 
+	/* The parts by the images of the output they share. */
+	std::vector<std::vector<int64_t>> together(void) const
+	{
+		std::vector<int64_t> up(plan.parts.size());
+		std::map<int64_t, int64_t> by;
+
+		for (size_t k = 0; k < up.size(); k++)
+			up[k] = (int64_t)k;
+
+		const auto top = [&](int64_t k) {
+
+			while (up[(size_t)k] != k)
+				k = up[(size_t)k];
+
+			return k;
+		};
+
+		for (size_t k = 0; k < up.size(); k++)
+			for (const compose::Pass& p : plan.parts[k].passes)
+				for (int64_t c = 0; (compose::Place::OUTPUT == p.store.array) && (c < ((1 == p.matrices.size()) ? p.rows : p.count)); c++) {
+
+					const int64_t to = by.emplace(p.store.image + c * p.store.step, (int64_t)k).first->second;
+
+					const int64_t a = top(to), b = top((int64_t)k);
+
+					up[(size_t)std::max(a, b)] = std::min(a, b);
+				}
+
+		std::vector<std::vector<int64_t>> out;
+		std::map<int64_t, size_t> at;
+
+		for (size_t k = 0; k < up.size(); k++) {
+
+			const auto found = at.emplace(top((int64_t)k), out.size());
+
+			if (found.second)
+				out.emplace_back();
+
+			out[found.first->second].push_back((int64_t)k);
+		}
+
+		return out;
+	}
+
 	/* Whether two parts write to one image. */
 	bool meets(void) const
 	{
@@ -1456,6 +1530,26 @@ struct Any {
 
 		/* Small images: a thread takes a part from the first pass to the last. */
 		if ((parts > 1) && (groups.size() == parts) && side_by_side(parts, (size_t)plan.work, 1, true)) {
+
+			/* Parts that write to one image, the coils of a plane, are one thread's: so none
+			 * needs an image of its own to add up in. */
+			if ((own.size() < parts) && (own.size() >= 2 * (size_t)threads_of())) {
+
+				if (!keep)
+					memset((void*)dst, 0, sizeof(cplx) * written());
+
+				ok = planes_apart(own.size(), (size_t)plan.work, dst, written(), false, [&](size_t k, cplx* to, cplx* work) {
+
+					bool done = true;
+
+					for (int64_t part : own[k])
+						done = done && run(compose::Group{ part, 1 }, src, to, true, work);
+
+					return done;
+				});
+
+				return ran(ok);
+			}
 
 			const bool sums = meets();
 
@@ -1552,6 +1646,7 @@ extern "C" void* mrlang_lines_any(const compose::Factor* factors, int64_t count,
 	any->groups = compose::groups(any->plan, std::min(together, (int64_t)(1 << 15)));
 #ifdef MRLANG_LINES_LIBRARY
 	any->in_strips();
+	any->own = any->together();
 #endif
 	found[2] = any->held() * (any->strip.any() ? threads_of() : 1);
 	found[3] = 0;

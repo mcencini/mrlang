@@ -515,7 +515,8 @@ class Spread(Later):
     the normal operator of a subspace encoding needs it once, to make its
     matrix.  Copies of an operator share it, and so the array.
 
-    A small one is written out once and kept.  A large one (``LEAST`` bytes) is
+    A small one is written out once and kept, beside what was given: that they are
+    alike along an axis is known as long as they are.  A large one (``LEAST`` bytes) is
     written out for as long as somebody runs kernels on it: a call, a slab of
     one, a solve.  That is a pass over memory, beside the transforms of all the
     coils, and with the mask of a volume it frees half an image between calls."""
@@ -528,6 +529,7 @@ class Spread(Later):
         self.compact, self.shape = compact, tuple(shape)
         self.brief = brief  # not kept, small as they may be: there are many
         self._made = None  # a weak reference to what is written out now
+        self._full = None  # what is written out for good
 
     def view(self) -> torch.Tensor:
         """All of them, in the memory of what was given."""
@@ -542,7 +544,11 @@ class Spread(Later):
     def fleeting(self) -> bool:
         """Whether they are written out for a while only."""
         whole = tuple(self.compact.shape) == self.shape
-        return not whole and (self.brief or self.bytes >= self.LEAST)
+        return (
+            not whole
+            and self._full is None
+            and (self.brief or self.bytes >= self.LEAST)
+        )
 
     def make(self) -> torch.Tensor:
         """All of them written out: whoever passes the array to a kernel holds
@@ -563,8 +569,9 @@ class Spread(Later):
 
     def whole(self) -> torch.Tensor:
         """All of them written out, from now on."""
-        self.compact = self.compact.expand(self.shape).contiguous()
-        return self.compact
+        if self._full is None:
+            self._full = self.view().contiguous()
+        return self._full
 
     def of(self, compact: torch.Tensor) -> Spread:
         """These, given by ``compact``: a copy of what they were given by."""
@@ -578,8 +585,9 @@ class Spread(Later):
 def as_given(op) -> torch.Tensor:
     """The weights of ``op`` in full shape, but not written out where they were
     given alike along an axis: for all that is no kernel."""
-    if "weights" not in op.__dict__ and "_spread" in op.__dict__:
-        return op._spread.view()
+    spread, w = op.__dict__.get("_spread"), op.__dict__.get("weights")
+    if spread is not None and (w is None or w is spread._full):
+        return spread.view()
     return op.weights
 
 

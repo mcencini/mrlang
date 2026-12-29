@@ -725,6 +725,86 @@ def test_weights_between_a_transform_and_its_adjoint(stored, n, library, monkeyp
     assert _checked(n, library[0], monkeypatch, factors=factors) is None
 
 
+@pytest.mark.parametrize("matrix", [False, True])
+def test_the_coils_of_a_plane_add_up_on_one_thread(matrix, library, monkeypatch):
+    """Many planes of a few coils, all of which write to the image of their plane."""
+    g = torch.Generator().manual_seed(int(matrix))
+    lead, plane = (3, 40), (12, 16)
+    cplx = lambda *s: torch.randn(s, dtype=torch.complex64, generator=g)  # noqa: E731
+    A = [mr.Coils(cplx(3, 40, *plane), (40, *plane)), FFT((*lead, *plane), (2, 3))]
+    A += [mr.Diagonal(torch.rand(*plane, generator=g), (*lead, *plane))]
+    if matrix:  # the coils mixed: a part has all of them
+        A.append(mr.Mix(cplx(3, 3), (*lead, *plane), axis=0))
+    factors = A + [f.H for f in reversed(A)]
+    assert _checked(1, library[0], monkeypatch, factors=factors) is None
+
+
+def _alike_along(seed: int, longest: int) -> list:
+    """A product with weights and matrices that are alike along some axes, between
+    transforms along some and their adjoints."""
+    r, g = random.Random(seed), torch.Generator().manual_seed(seed)
+    grid = tuple(
+        r.choice([n for n in (2, 4, 6, 8, 12, 16) if n <= longest]) for _ in "zyx"
+    )
+    lead = (r.randint(1, 3), r.randint(1, 3), *grid)
+    cplx = lambda *s: torch.randn(s, dtype=torch.complex64, generator=g)  # noqa: E731
+    some = lambda: tuple(n if r.random() < 0.5 else 1 for n in grid)  # noqa: E731
+    F = FFT(lead, r.sample((2, 3, 4), r.randint(1, 3)), centered=r.random() < 0.5)
+    between = []
+    for _ in range(r.randint(0, 3)):
+        kind = r.randrange(5)
+        if kind == 0:
+            w = torch.rand(*some(), generator=g)
+            between.append(mr.Diagonal(w, lead, r.choice([None, torch.bfloat16])))
+        elif kind == 1:
+            between.append(mr.Diagonal(cplx(lead[0], 1, *some()), lead))
+        elif kind == 2:
+            m = cplx(lead[1], lead[1], *some()).expand(lead[1], lead[1], *grid)
+            between.append(mr.Mix(m, lead, axis=1))
+        elif kind == 3:
+            axis = r.randrange(5)
+            between.append(mr.Roll(lead, r.randrange(lead[axis]), axis))
+        else:
+            other = r.sample((2, 3, 4), r.randint(1, 2))
+            between.append(FFT(lead, other, centered=r.random() < 0.5))
+    if r.random() < 0.5:
+        between += [f.H for f in reversed(between)]
+    around = [mr.Diagonal(cplx(*lead), lead)] if r.random() < 0.7 else []
+    pair = [F, *between, F.H] if r.random() < 0.8 else [F.H, *between, F]
+    return [*around, *pair, *[f.H for f in around]]
+
+
+@pytest.mark.parametrize("some", range(4))
+def test_transforms_with_nothing_between_that_differs(some, library, monkeypatch):
+    """They cancel along the axes where all that is between them is alike."""
+    lib, many, _ = library
+    done = 0
+    for seed in range(100 * some, 100 * some + (6 if many == 40 else 60)):
+        factors = _alike_along(seed, 16)
+        done += _checked(seed, lib, monkeypatch, factors=factors) is None
+    assert done
+
+
+@pytest.mark.parametrize("readout", range(3))
+def test_a_pattern_alike_along_the_readout(readout, library, monkeypatch):
+    """Its transform is left out, before and after a kernel had the weights written out,
+    unless three trips do the whole volume and four would be needed without it."""
+    g = torch.Generator().manual_seed(readout)
+    grid = (16, 128, 20)
+    maps = torch.randn(2, *grid, dtype=torch.complex64, generator=g)
+    some = [1 if d == readout else n for d, n in enumerate(grid)]
+    mask = mr.Diagonal((torch.rand(some, generator=g) > 0.5).float(), (2, *grid))
+    A = [mr.Coils(maps, grid), FFT((2, *grid), (1, 2, 3), centered=True), mask]
+    factors = A + [f.H for f in reversed(A)]
+    for _ in "ab":
+        assert _checked(5, library[0], monkeypatch, factors=factors) is None
+        op = _Compose(list(reversed(factors)), simple=True)
+        made = _composed.composed(op, torch.device("cpu"))
+        card = library[1] == 40
+        assert made.passes == 2 * (4 if readout == 2 and not card else 3)
+        assert mask.weights.stride(readout)  # written out now
+
+
 @pytest.mark.parametrize(
     "grid, centred, coils",
     [

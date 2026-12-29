@@ -1550,10 +1550,12 @@ public:
   /// `outputs[after[i]]` is what the step makes of the i-th of them.  Its inputs are
   /// what it wants of the step, then d, in the order of the step's outputs, then the
   /// sums, in the order of its inputs.
-  /// `mixed`: for Anderson acceleration a turn takes v to d + J^T v for the first d,
-  /// which are the last inputs in the place of the sums.
+  /// `first`, by input, unless empty: a turn takes v to g + J^T v instead, for the g of
+  /// those inputs that have one, which are the last inputs in the place of the sums.  That
+  /// holds v alone, not d and the sum, but does not know how large d is.  `mixed`: for
+  /// Anderson acceleration.
   Backward adjoint(const Flags &needs, const Flags &some, const std::vector<int> &after,
-                   bool mixed);
+                   const Flags &first, bool mixed);
 
   /// The list that turns changes of the inputs that `moved` into those of the outputs,
   /// at the learned scalars as they are.  Its inputs are what it wants of the step, then
@@ -2165,12 +2167,16 @@ inline Step::Backward Step::tangent(const Flags &needs, const Flags &moved, cons
 }
 
 inline Step::Backward Step::adjoint(const Flags &needs, const Flags &some,
-                                    const std::vector<int> &after, bool mixed) {
+                                    const std::vector<int> &after, const Flags &first,
+                                    bool mixed) {
   Flags given(outputs.size());
   for (int i : after)
     given.at(i) = 1;
   Transpose t(*this, some, given, false);
   Backward out{nullptr, wanted(needs, t.held), t.places};
+  const bool terms = first.empty();
+  if (!terms && first.size() != after.size())
+    throw std::invalid_argument("not a flag for every array");
   if (after.size() != t.places.size() || t.incoming.size() != after.size() ||
       std::count(t.places.begin(), t.places.end(), int(NONE)))
     throw std::invalid_argument("not every array has a gradient of its own");
@@ -2189,9 +2195,13 @@ inline Step::Backward Step::adjoint(const Flags &needs, const Flags &some,
     const int d = t.outputs[t.places[i]];
     made.push_back(d);
     state.push_back(place[after[i]]);
+    if (!terms && !first[i]) {
+      wholes.push_back(d);
+      continue;
+    }
     sums.push_back(like(d));
     wholes.push_back(like(d));
-    if (mixed) {
+    if (!terms) {
       t.nodes.push_back(sum(wholes.back(), {{{}, sums.back()}, {{}, d}}));
       continue;
     }
@@ -2200,7 +2210,7 @@ inline Step::Backward Step::adjoint(const Flags &needs, const Flags &some,
     t.nodes.push_back(square(wholes.back(), 1));
   }
   from.insert(from.end(), sums.begin(), sums.end());
-  if (mixed) {
+  if (!terms) {
     made = wholes;
   } else {
     made.insert(made.end(), wholes.begin(), wholes.end());
@@ -2208,8 +2218,8 @@ inline Step::Backward Step::adjoint(const Flags &needs, const Flags &some,
   }
   const Flags compared(state.size(), mixed);
   out.list = repeated(std::move(t.nodes), std::move(t.shapes), std::move(from), std::move(made),
-                      state, compared, whats, mixed ? 0 : 2);
-  out.list->series = true;
+                      state, compared, whats, terms ? 2 : 0);
+  out.list->series = terms || mixed;
   return out;
 }
 

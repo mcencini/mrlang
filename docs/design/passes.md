@@ -123,6 +123,13 @@ order of the images) and nothing about encodings.
     they add up to is written once. What the coils share, the phases, goes to the image.
   - *Axes in front are places too* where nothing is kept between passes: one pass over a volume, not
     one for each plane.
+- **Transforms that cancel.** A transform along an axis goes past everything that is alike along that
+  axis: weights and matrices with one value for all its places, transforms along others, images that
+  move. Where it so meets its adjoint, both are nothing (`Maker::cancelled`). The normal operator of a
+  pattern that is alike along the readout has transforms along the phase encodes only, and where the
+  readout is one of the first axes, strips of it. A card keeps the whole transform where three trips
+  through a volume take the place of four (`planned`). That weights are alike along an axis is known
+  from how they were given, before and after they were written out for a kernel (`Spread`, `_linop.py`).
 - **Strips.** Where no pass mixes an axis, all passes can do some places of it before the next ones.
   On a processor a thread does that with as many places as its cache holds the arrays of. The arrays
   are then as small as a strip: 3.8 MiB for 18.8 of a coil image of 96 x 160 x 160 transformed along
