@@ -23,7 +23,7 @@ The initial scope is one fixed complex64 CPU acquisition with the exact
 output shape. Examples include dense Mix, coil sensitivities, diagonal
 sampling, FFT and direct NUFFT without a Toeplitz approximation.
 Use a rebuilt CPU solvers library. There is no GPU loop, warm start,
-general constraint handling, batching over extra dimensions or AD rule yet.
+general constraint handling or batching over extra dimensions.
 
 ## Selection and stopping
 
@@ -73,3 +73,32 @@ solution. At d = .01 the errors against the corresponding damped solution
 were 0.33–0.36%. A small normal residual alone gives little protection
 against ill-conditioning. Changing d changes the reconstruction objective
 and always requires an explicit request.
+
+## Implicit derivatives in the acquisition data (#290, #294)
+
+For a fixed Cartesian or local encoding and positive damping, pass
+`implicit=True` to differentiate the converged solution. For example,
+
+```python
+y = y.detach().requires_grad_()
+fit = mr.lsmr(E, y, damp=0.1, implicit=True)
+gradient, = torch.autograd.grad(fit.x.abs().square().sum(), y)
+```
+
+With J = (Aᴴ A + d² I)⁻¹ Aᴴ the forward tangent is J δb. The adjoint
+Jᴴ = (A Aᴴ + d² I)⁻¹ A follows by multiplying both sides by the two
+shifted matrices. Both are invertible because d > 0. The reverse pass
+therefore solves the same least-squares problem with Aᴴ as its encoding.
+This also gives repeated reverse derivatives through nonlinear losses.
+No iteration history is retained. The derivative describes the unique
+minimizer, independently of the precise iteration where the solve stops.
+
+Each call reuses the selected method and enforces the same tolerances,
+iteration limit and state cap. The reverse solve swaps image and data
+sizes, so it can exceed a cap that admits the primal. Nonconvergence
+raises even for the primal in implicit mode. Statistics describe only
+the original solve. Keep the encoding fixed through all derivatives.
+
+Supported interfaces are PyTorch autograd and forward AD. Trainable
+weights, NUFFT derivatives, torch.func transforms and derivatives of
+truncated LSQR or LSMR iterations remain outside this contract.
