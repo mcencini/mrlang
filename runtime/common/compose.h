@@ -2592,7 +2592,11 @@ inline std::vector<Candidate> plans(const Factor *factors, int64_t count, const 
 inline Plan plan(const Factor *factors, int64_t count, const Limits &limits, const std::string &name) {
   Plan one;
   one.why = "no plan of that name";
-  for (Candidate &c : plans(factors, count, limits)) {
+  std::vector<Candidate> all = plans(factors, count, limits, false);
+  // The rest takes most of the time, and only says why a name has no kernel.
+  if (std::none_of(all.begin(), all.end(), [&](const Candidate &c) { return c.name == name; }))
+    all = plans(factors, count, limits);
+  for (Candidate &c : all) {
     if (c.name != name || c.state == Candidate::NOT_REPRESENTABLE)
       continue;
     if (c.state == Candidate::NOT_COMPILED) {
