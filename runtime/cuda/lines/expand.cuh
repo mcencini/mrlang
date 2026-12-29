@@ -368,8 +368,10 @@ class Expanding {
 				k++;
 			}
 
-			if (!found)
-				all.push_back(found = std::make_shared<Lines>(mine, first, t.pairs));
+			if (!found) {  // no make_shared: its tag is one symbol for a whole process
+				found = std::shared_ptr<Lines>(new Lines(mine, first, t.pairs));
+				all.push_back(found);
+			}
 		}
 
 		std::call_once(found->once, [&] { found->make(t); });
