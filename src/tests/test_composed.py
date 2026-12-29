@@ -518,6 +518,12 @@ def library(request, tmp_path_factory):
     return card_on_host.for_processor(out, "any"), 400, 24
 
 
+def _card_is(lib, processors: int) -> None:
+    """The emulated card has so many from now on: a library asks once and remembers."""
+    lib.card_is(processors)
+    lib.mrlang_lines_blocks_forget()
+
+
 def _checked(seed, lib, monkeypatch, longest=24, factors=None, place=None, way=None):
     """None, or why the product has no passes.  ``place``: where its input lies.
     ``way``: one of its ways (``_composed.ways``) in place of that by the rules."""
@@ -704,7 +710,7 @@ def test_the_last_store_has_a_solvers_sums(last, coils, library, monkeypatch):
     op = _Compose([maps.H, F.H, W, F, maps], simple=True)
     made = _composed.composed(op, torch.device("cpu"))
     assert made.passes == coils * (1 if last == "round" else 3)
-    lib.card_is(4 if last == "planes" else 2)  # half full, or too few blocks for it
+    _card_is(lib, 4 if last == "planes" else 2)  # half full, or too few blocks for it
     p, lam, rho, times = cplx(*grid), 0.3, 0.7, (1.0, 0.5, 2.0)
     want = made._apply_native(p) + lam * p
     for d, t in enumerate(times):
@@ -1329,7 +1335,7 @@ def test_planes_and_launches_of_every_size_by_name(library, monkeypatch):
         factors, blocks = _planes(seed, 8)
         op = _Compose(list(reversed(factors)), simple=True)
         for units in (max(1, blocks // 2), 4 * blocks):  # too few, and far too many
-            lib.card_is(units)
+            _card_is(lib, units)
             for name, way in _composed.ways(op, torch.device("cpu")).items():
                 if units < blocks and "planes" not in name:
                     continue
@@ -1339,7 +1345,7 @@ def test_planes_and_launches_of_every_size_by_name(library, monkeypatch):
                     ran.add(name.split(" / ")[-1])
                     assert len(way.counted()) == way.launches
                     assert way.seconds(card) > 0
-    lib.card_is(2)
+    _card_is(lib, 2)
     assert ran > {*(f"planes {n}" for n in (4, 6, 8, 16)), "launches 1", "launches 2"}
 
 
@@ -1377,11 +1383,11 @@ def test_all_coils_of_a_plane_go_in_one_launch(some, library, monkeypatch):
     together = 0
     for seed in range(100 * some, 100 * some + 8):
         factors, blocks = _planes(seed, 12)
-        lib.card_is((blocks + 1) // 2)
+        _card_is(lib, (blocks + 1) // 2)
         before = lib.card_ran_together()
         assert _checked(seed, lib, monkeypatch, factors=factors) is None
         together += lib.card_ran_together() > before
-    lib.card_is(2)
+    _card_is(lib, 2)
     assert together > 2
 
 
@@ -1424,17 +1430,17 @@ def test_planes_along_the_readout_go_in_one_launch(library, monkeypatch, tmp_pat
     if many != 40:
         pytest.skip("a processor has strips")
     factors, blocks = _along_the_readout(0)
-    lib.card_is((blocks + 1) // 2)
+    _card_is(lib, (blocks + 1) // 2)
     before = lib.card_ran_together()
     assert _checked(0, lib, monkeypatch, factors=factors) is None
     assert lib.card_ran_together() == before  # not by itself
-    lib.card_is(2)
+    _card_is(lib, 2)
     monkeypatch.setenv("MRLANG_PLANES", "1")  # a library asks once
     lib = ctypes.CDLL(str(shutil.copy(lib._name, tmp_path / "asked.so")))
     together = 0
     for seed in range(24):
         factors, blocks = _along_the_readout(seed)
-        lib.card_is((blocks + 1) // 2)
+        _card_is(lib, (blocks + 1) // 2)
         before = lib.card_ran_together()
         assert _checked(seed, lib, monkeypatch, factors=factors) is None, seed
         together += lib.card_ran_together() > before
@@ -1490,9 +1496,9 @@ def test_planes_that_do_not_go_in_one_launch(what, library, monkeypatch):
         F0, F2 = FFT(lead, (2,)), FFT(lead, (3,))
         B = mr.Diagonal(cplx(12, 10), lead)
         factors = [maps, F0, B, F2, w, F2.H, F0.H, maps.H]
-    lib.card_is(4)
+    _card_is(lib, 4)
     assert _checked(1, lib, monkeypatch, factors=factors) is None
-    lib.card_is(2)
+    _card_is(lib, 2)
 
 
 @pytest.mark.parametrize(
