@@ -211,12 +211,25 @@ def for_cards(units: list[pathlib.Path]) -> list[pathlib.Path]:
     return [u for u in units if not theirs(u.read_text())]
 
 
+#: What the general passes put together for any product (compose.h, any.cu).  A processor
+#: has no kernel of its own for a product of these alone with a matrix across the images,
+#: zero-filling, or both beside its transforms.  For one image there and back a listed
+#: kernel is still 4 to 13 % ahead where a mask is alike along an axis.
+IN_PASSES = {"adjoint", "apply", "compose", "fft", "multiply", "mix", "pad"}
+BESIDE = {"mix", "pad"}
+
+
 def for_processors(unit: pathlib.Path) -> bool:
     form = unit.with_suffix(".mlir").read_text()
     if "{rounded}" in form:  # processors round nothing
         return False
     text = unit.read_text()
-    if "{corner}" in form or any(f'"{n}.cuh"' in text for n in LINED):
+    if any(f'"{n}.cuh"' in text for n in LINED):
+        return True
+    steps = set(re.findall(r"(?<=[= ]mri\.)\w+(?= )", form))
+    if steps <= IN_PASSES and steps & BESIDE:
+        return False
+    if "{corner}" in form:
         return True
     others = "flat = same", "MRLANG_LINES_CALLBACKS", '"../../common/line_boundary.h"'
     return any(other in text for other in others)
