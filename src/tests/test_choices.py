@@ -378,6 +378,23 @@ def test_a_card_times_two_plans_that_the_others_do_not_have():
     ]
 
 
+def test_a_way_more_costs_no_faster_one_its_trial():
+    # GPT's example (issue 412), in milliseconds: four ways are cheap together, and a
+    # slow one more made them dear, so that only the nearest two were left.
+    few = {"a": 2e-3, "b": 2.38e-3, "c": 3.74e-3, "d": 3.85e-3}
+    assert _choices.near(few) == list(few)
+    assert _choices.near({**few, "e": 9e-3}) == list(few)
+    g = torch.Generator().manual_seed(7)
+    for _ in range(300):
+        size = 10.0 ** float(torch.rand((), generator=g) * 5 - 5)
+        many = torch.rand(int(torch.randint(1, 8, (), generator=g)), generator=g)
+        costs = {str(k): size * (0.2 + float(v)) for k, v in enumerate(many)}
+        slow = 10 * max(costs.values()) * float(torch.rand((), generator=g))
+        slow = max(slow, max(costs.values()))
+        alone, more = _choices.near(costs), _choices.near({**costs, "slow": slow})
+        assert more[: len(alone)] == alone
+
+
 def test_many_ways_are_looked_at_once_and_the_near_ones_again(tmp_path, monkeypatch):
     """And a trial that takes longer than the formula said ends with what it has."""
     now = [0.0]  # a clock of its own: a busy machine must not decide
