@@ -1929,15 +1929,18 @@ def _gram(mask: Multiply, basis: Mix, once: bool = False) -> Mix:
     the last axes of the samples.  With ``once`` ``B^H m B``, ``m`` real.
     """
     m, B = as_given(mask), basis.weights
-    if m.dtype == torch.bfloat16 or B.dtype == torch.bfloat16:
-        m, B = m.to(torch.float32), B.to(torch.float32)
     axis = basis.axis
     whole = basis.oshape[axis + 1 :]
     # (frames, *samples), once along an axis the mask is alike.
     m = _once(m.expand(basis.oshape[axis:]), 1)
-    energy = (m if once else m.abs() ** 2).to(
-        B.dtype if B.dtype.is_complex else torch.float32
+    # Widen narrow storage without casting a complex operand to real. Keep
+    # the explicit double precision of either operand in the products and sum.
+    real = torch.promote_types(
+        torch.float32, torch.promote_types(m.real.dtype, B.real.dtype)
     )
+    m = m.to(torch.promote_types(m.dtype, real))
+    B = B.to(torch.promote_types(B.dtype, real))
+    energy = m if once else m.abs() ** 2
     # Hermitian at every sample, so the upper triangle is the whole of it,
     # an entry at a time: bartorch's ``upper_triag`` (src/csrc/substitute/
     # nufft_finufft.c) and ``grid_compress`` (src/csrc/ops/grid.c).
