@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import torch
 
+from ._differences import _AllValid
 from ._vector_differences import GridDifferences
 
 
@@ -92,7 +93,7 @@ def _stvk(f, df, lam, mu, eye):
 
 def _neo_hookean(f, df, lam, mu, eye):
     sign, log_j = torch.linalg.slogdet(f)
-    if not bool(((sign > 0) & torch.isfinite(log_j)).all()):
+    if not bool(_AllValid.apply((sign > 0) & torch.isfinite(log_j))):
         raise ValueError("deformation must have positive determinant and finite log-J")
     norm = f.square().sum((-2, -1))
     energy = (mu * (norm - len(eye) - 2 * log_j) + lam * log_j.square()).sum() / 2
