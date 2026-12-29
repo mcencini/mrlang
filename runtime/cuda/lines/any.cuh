@@ -112,6 +112,9 @@ struct Moving {
 
 	unsigned P, axis;
 	float k0, k1, k2;	/* of the line's own axis: t at the origin */
+#ifdef MRLANG_LINES_LIBRARY
+	unsigned start = 0;	/* the first place along that axis, where a thread has some of them */
+#endif
 
 	Moving() = default;
 	Moving(const compose::Phase& p, const double* numbers)
@@ -129,17 +132,33 @@ struct Moving {
 		k0 = (float)(by * k[0]);
 		k1 = (float)(by * k[1]);
 		k2 = (float)(by * k[2]);
+#ifdef MRLANG_LINES_LIBRARY
+		start = (unsigned)p.from[p.axis];
+#endif
 	}
+#ifdef MRLANG_LINES_LIBRARY
+	explicit Moving(const Listed& l)
+		: P((unsigned)((uintptr_t)l.w >> 2) & 0xFFFFFFu), axis((unsigned)((uintptr_t)l.w & 3)), k0(number(l.s0)), k1(number(l.s1)), k2(number(l.s2)), start((unsigned)((uint64_t)(uintptr_t)l.w >> 32)) {}
+
+	operator Listed() const { return { (const char*)(uintptr_t)(((uint64_t)start << 32) | ((uint64_t)P << 2) | axis), 0, bits(k0), bits(k1), bits(k2), compose::PHASES }; }
+#else
 	MRLANG_BOTH_MEMBER explicit Moving(const Listed& l)
 		: P((unsigned)((uintptr_t)l.w >> 2)), axis((unsigned)((uintptr_t)l.w & 3)), k0(number(l.s0)), k1(number(l.s1)), k2(number(l.s2)) {}
 
 	operator Listed() const { return { (const char*)(((uintptr_t)P << 2) | axis), 0, bits(k0), bits(k1), bits(k2), compose::PHASES }; }
+#endif
 
 	static MRLANG_BOTH_MEMBER float number(unsigned b) { union { unsigned b; float x; } u; u.b = b; return u.x; }
 	static MRLANG_BOTH_MEMBER unsigned bits(float x) { union { unsigned b; float x; } u; u.x = x; return u.b; }
 
 	/* The frequency, below zero in the second half of a line. */
-	MRLANG_BOTH_MEMBER int frequency(unsigned f) const { return (f < (P + 1) / 2) ? (int)f : (int)f - (int)P; }
+	MRLANG_BOTH_MEMBER int frequency(unsigned f) const
+	{
+#ifdef MRLANG_LINES_LIBRARY
+		f += start;
+#endif
+		return (f < (P + 1) / 2) ? (int)f : (int)f - (int)P;
+	}
 
 	/* t of the line through a place. */
 	MRLANG_BOTH_MEMBER float line(unsigned a, unsigned b, unsigned c) const

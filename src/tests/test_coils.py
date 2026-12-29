@@ -14,6 +14,7 @@ def test_a_slab_of_maps_made_from_kernels_is_one_kernel(rank, monkeypatch):
     pieces: 174 ms instead of bartorch's 112 on the A40, gridded, 256^3)."""
     from mrlang import _apply
 
+    monkeypatch.setenv("MRLANG_COMPOSED", "0")  # passes go in no slabs
     g = torch.Generator().manual_seed(4)
     n, coils = (8, 10, 12), 3
     maps = torch.randn(coils, *n, dtype=torch.complex64, generator=g)
@@ -43,12 +44,13 @@ def test_a_slab_of_maps_made_from_kernels_is_one_kernel(rank, monkeypatch):
 
 
 @pytest.mark.parametrize("coils", [4, 5])
-def test_slabs_add_into_one_answer(coils):
+def test_slabs_add_into_one_answer(coils, monkeypatch):
     """Where a slab is one kernel of a card, those after the first add into the
     answer, and the answer is where the solver wants it: no volume of a slab's
     own.  The card's kernel is played by the CPU's here."""
     from mrlang import _apply, _stream
 
+    monkeypatch.setenv("MRLANG_COMPOSED", "0")  # passes go in no slabs
     g = torch.Generator().manual_seed(5)
     n = (8, 10, 12)
     maps = torch.randn(coils, *n, dtype=torch.complex64, generator=g)
