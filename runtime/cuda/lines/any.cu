@@ -4173,16 +4173,13 @@ extern "C" void* mrlang_lines_any_named(const compose::Factor* factors, int64_t 
 		/* That by the rules is there at once. */
 		compose::Plan plan = compose::plan(factors, count, limits_of());
 
-		if (!plan.good || (compose::name_of(plan) != all.substr(0, at))) {
+		if (!plan.good || (compose::name_of(plan) != all.substr(0, at)))
+			plan = compose::plan(factors, count, limits_of(), all.substr(0, at));
 
-			size_t alike = 0;
+		if (!plan.good) {
 
-			for (compose::Candidate& c : compose::plans(factors, count, limits_of(), false))
-				if ((c.name == all.substr(0, at)) && (1 == ++alike))
-					plan = std::move(c.plan);
-
-			if (1 != alike)
-				return nullptr;
+			*why = plan.why;
+			return nullptr;
 		}
 
 		std::unique_ptr<Any> any = way_through(factors, count, plan, (Any::Way)k, why);
