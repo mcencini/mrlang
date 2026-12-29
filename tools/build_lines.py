@@ -193,7 +193,7 @@ def host_units(work: pathlib.Path) -> list[pathlib.Path]:
     return units
 
 
-LINED = '"lined.cuh"'
+ACQUIRED = '"lined.cuh"'  # acquired lines
 
 
 def for_cards(units: list[pathlib.Path]) -> list[pathlib.Path]:
@@ -202,7 +202,9 @@ def for_cards(units: list[pathlib.Path]) -> list[pathlib.Path]:
     card kernels too."""
 
     def theirs(text: str) -> bool:
-        made = "Made maps" in text and '"columns.cuh"' not in text and LINED not in text
+        made = (
+            "Made maps" in text and '"columns.cuh"' not in text and ACQUIRED not in text
+        )
         return made or "fold_planes(" in text
 
     return [u for u in units if not theirs(u.read_text())]
@@ -460,7 +462,13 @@ def main() -> None:
 
         units = for_cards(units)
         if args.callbacks or args.dx:  # of our own transform as well
-            own = '"grid.cuh"', '"turns.cuh"', '"columns.cuh"', '"wavelet.cuh"', LINED
+            own = (
+                '"grid.cuh"',
+                '"turns.cuh"',
+                '"columns.cuh"',
+                '"wavelet.cuh"',
+                ACQUIRED,
+            )
             own += ('"spokes.cuh"',)
             units = [u for u in units if not any(t in u.read_text() for t in own)]
         if args.callbacks:

@@ -165,3 +165,26 @@ def test_windows_is_told_all_that_line_kernels_call(monkeypatch):
     )
     called = {word for word in run.stdout.split() if word.startswith("mrlang_")}
     assert called and called <= set(build_lines.runtime_calls())
+
+
+def test_who_has_a_generated_kernel(monkeypatch, tmp_path):
+    """Processors have a way of their own for some headers and leave the plain passes
+    out; a card has all but the maps made for a processor and its planes of places."""
+    tools = pathlib.Path(__file__).resolve().parents[2] / "tools"
+    monkeypatch.syspath_prepend(str(tools))
+    build_lines = pytest.importorskip("build_lines")
+
+    def kernel(text, form=""):
+        unit = tmp_path / f"{len(list(tmp_path.iterdir()))}.cu"
+        unit.write_text(text)
+        unit.with_suffix(".mlir").write_text(form)
+        return unit
+
+    names = "fold", "turns", "columns", "made", "series", "lined"
+    own = [kernel(f'#include "{n}.cuh"') for n in names]
+    assert all(map(build_lines.for_processors, own))
+    assert not build_lines.for_processors(kernel('#include "lines.cuh"'))
+    assert build_lines.for_cards(own) == own
+    made = kernel('#include "made.cuh"\nMade maps;')
+    kept = [kernel(f'#include "{n}.cuh"\nMade maps;') for n in ("columns", "lined")]
+    assert build_lines.for_cards([made, *kept, kernel("fold_planes(")]) == kept
