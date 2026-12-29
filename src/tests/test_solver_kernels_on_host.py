@@ -154,8 +154,8 @@ def test_the_gradient_of_a_primal_dual_solve(card, monkeypatch, prior, size, sto
 
     want = solve()
     monkeypatch.setattr(_tape, "_on_card", lambda device: True)
-    # Halves alone move the gradient by 2e-5 either way.  Where a number lies between two
-    # of them, its last bit in single precision says which it becomes.
+    # Halves alone move the gradient by 2e-5 either way.  Where a number lies between
+    # two of them, its last bit in single precision says which it becomes.
     limit = 5e-5 if stored else 5e-6
     assert rel(card(solve), want) < limit and rel(want, 2 * b) > 0.1
 
