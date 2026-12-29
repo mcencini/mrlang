@@ -1406,6 +1406,7 @@ int main() {
 """
 
 
+@pytest.mark.skipif(card_on_host.COMPILER is None, reason="no g++")
 def test_passes_that_share_an_axis_are_one_trip(tmp_path):
     """A thread takes some places of an axis through all passes that leave it alone."""
     (tmp_path / "stages.cpp").write_text(STAGES)
@@ -1440,3 +1441,23 @@ def test_a_header_of_line_kernels_can_be_in_several_units():
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
+
+
+@pytest.mark.parametrize("place", ["alone", "between", "nothing_else"])
+@pytest.mark.parametrize("centered", [True, False])
+def test_a_transform_of_length_1_is_nothing(place, centered, library, monkeypatch):
+    """A single slice given with three axes, which no length of a transform excludes."""
+    lib = library[0]
+    g = torch.Generator().manual_seed(1)
+    cplx = functools.partial(torch.randn, dtype=torch.complex64, generator=g)
+    image = (1, 8, 12)
+    lead = (3, *image)
+    C, axes = mr.Coils(cplx(*lead), image), (1, 2, 3)
+    if place == "alone":
+        factors = [C, FFT(lead, axes, centered=centered)]
+    elif place == "between":
+        F = FFT(lead, axes, centered=centered)
+        factors = [C, F, mr.Diagonal(cplx(*image), lead), F.H, C.H]
+    else:
+        factors = [C, FFT(lead, (1,), centered=centered), mr.Diagonal(cplx(*lead))]
+    assert _checked(1, lib, monkeypatch, factors=factors) is None
