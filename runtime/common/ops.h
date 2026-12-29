@@ -135,6 +135,7 @@ struct Op {
   // `split` numbers apart.  LIFT then has z and w for its other terms.
   int32_t factors;
   int32_t half;         // with FACTORS: w, and what LIFT makes of it, are in halves
+  int64_t stored;       // TANGENT: in[0] is `Stored`, of so many entries, or 0
   int32_t rank;         // SHRINK: of the array, or 0 where it is not known, and
   const int64_t *shape; // its axes, by which a backend may cut it
   Prox *prox;           // STEP and BACK, which have the array `dual` to work in, or -1

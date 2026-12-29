@@ -122,6 +122,7 @@ BLOCKS = {
 def gradients(name, monkeypatch, halves, learns, device):
     """Those of six steps, and the images that are kept for them."""
     monkeypatch.setenv("MRLANG_HALVES", str(int(halves)))
+    monkeypatch.setattr(_tape, "_HALVED", 0)
     monkeypatch.setattr(_stream, "_LARGE", 0)
     maps = [problem((12, 9, 10))[1].to(device).roll(k, 0) for k in range(4)]
     A = mr.Sense(torch.stack(maps[1:]) / maps[0].abs().max())
@@ -173,6 +174,7 @@ def test_the_gradient_of_a_fixed_point_from_halves(device, monkeypatch):
         x.abs().square().sum().backward()
         return b.grad
 
+    monkeypatch.setattr(_tape, "_HALVED", 0)
     monkeypatch.setattr(_stream, "_LARGE", 0)
     assert 0 < rel(gradient(True), gradient(False)) < 3e-3
 
@@ -228,3 +230,64 @@ def test_long_loops_hold_no_halves(monkeypatch):
         got = net(A.N, b)
         monkeypatch.setenv("MRLANG_HALVES", "0")
         assert torch.equal(got, net(A.N, b))
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("fixed", [True, False], ids=["fixed point", "unrolled"])
+@pytest.mark.parametrize("name", ["ista", "tv", "tv by pridu", "tgv by pridu"])
+def test_a_derivative_reads_halves_where_they_lie(name, fixed, device, monkeypatch):
+    """What only the derivatives of shrinkages read is not unpacked: to the bit the same
+    gradient, which holds a half in place of the whole array."""
+    monkeypatch.setattr(_tape, "_HALVED", 0)
+    monkeypatch.setattr(_stream, "_LARGE", 0)
+    blocks = BLOCKS | {
+        "tgv by pridu": lambda: mr.PRIDUBlock(P.TotalGeneralizedVariation(AXES, 0.1))
+    }
+    # 1080 voxels: runs of 256 begin at another entry in every direction's part.
+    x = problem((12, 9, 10))[1].to(device)
+    N = mr.Sense(torch.stack([x.roll(k, 0) for k in range(1, 4)]) / x.abs().max()).N
+    whole, unpacked = _native.unhalve, []
+    monkeypatch.setattr(
+        _native, "unhalve", lambda *a: unpacked.append(a[1]) or whole(*a)
+    )
+
+    def gradient():
+        unpacked.clear()
+        block, b = blocks[name]().to(device), N(x).requires_grad_()
+        net = mr.FixedPoint(block, 8, 0.0) if fixed else mr.Unrolled(block, 4)
+        out = net(N, b)
+        out = (out if isinstance(out, torch.Tensor) else out[0]).abs().square().sum()
+        return torch.autograd.grad(out, b)[0]
+
+    got = gradient()
+    # ADMM's step looks at the whole of its differences besides.
+    assert name == "tv" or not any(len(shape) > 3 for shape in unpacked)
+    open_ = _tape.Compiled._open
+
+    def opened(self, inputs):
+        for i, t in enumerate(inputs):
+            if isinstance(t, _tape._Packed):
+                inputs[i] = whole(*t)
+        open_(self, inputs)
+
+    monkeypatch.setattr(_tape.Compiled, "_open", opened)
+    assert torch.equal(got, gradient())
+
+
+def test_thresholded_coefficients_stay_whole_longer(monkeypatch):
+    """Rounding takes some of them over the threshold."""
+    kept, own = [], _tape._lighter
+
+    def lighter(*args):
+        made = own(*args)
+        kept.append(any(shape is not None for shape in made[1]))
+        return made
+
+    monkeypatch.setattr(_tape, "_lighter", lighter)
+    monkeypatch.setattr(_tape, "_HALVED", 0)
+    normal, b = problem((18, 12, 14))
+    for prior, want in ((PRIORS["tv"](1), True), (P.Wavelet((0, 1), 0.1), False)):
+        kept.clear()
+        for block in (mr.PRIDUBlock([prior]), mr.ADMMBlock([prior], rho=0.3)):
+            mr.Unrolled(block, 3)(normal, b.clone().requires_grad_())
+        assert kept and any(kept) == want

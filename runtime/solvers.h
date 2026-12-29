@@ -593,7 +593,7 @@ template <class V> int prox(V &v, void **buffers, Prox &g, int32_t z, double ste
     return 0;
   case PROX_TANGENT:
     if (t > 0)
-      v.tangent(a, g.point, t, 0, g.layout, -1);
+      v.tangent(a, static_cast<const cx *>(g.point), t, 0, g.layout, -1);
     return 0;
   case PROX_LOW_RANK:
     if (t > 0) {
@@ -695,7 +695,7 @@ int prox_back(V &v, void **buffers, Prox &g, void *z, void *point, double step, 
       analysis(z, q, g.ahead ? g.filters : second, g.modes[0] & (g.ahead ? -1 : g.modes[1]),
                nullptr))
     return 1;
-  v.tangent(q, p, t, 0, g.layout, slot);
+  v.tangent(q, static_cast<const cx *>(p), t, 0, g.layout, slot);
   const float *const back = g.ahead ? second : g.filters;
   const int mode = g.ahead ? g.modes[1] : g.modes[0] | g.modes[1];
   if (g.levels && (g.ahead || g.modes[0] == (g.modes[0] & g.modes[1]))) { // no mirror
