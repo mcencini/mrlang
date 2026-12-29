@@ -958,7 +958,8 @@ def _planes(seed: int, longest: int) -> tuple:
 
 @pytest.mark.parametrize("some", range(4))
 def test_all_coils_of_a_plane_go_in_one_launch(some, library, monkeypatch):
-    """What lies between the passes of a plane stays in a card's cache."""
+    """What lies between the passes of a plane stays in a card's cache.  A readout
+    zero-filled off its middle has two passes and does not go this way."""
     lib, many, _ = library
     if many != 40:
         pytest.skip("a processor has strips")
@@ -970,7 +971,7 @@ def test_all_coils_of_a_plane_go_in_one_launch(some, library, monkeypatch):
         assert _checked(seed, lib, monkeypatch, factors=factors) is None
         together += lib.card_ran_together() > before
     lib.card_is(2)
-    assert together > 4
+    assert together > 2
 
 
 @pytest.mark.parametrize(
