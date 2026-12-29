@@ -51,14 +51,34 @@ def load(factory, shape):
     return maps, mask, data
 
 
-def attempt(factory, shape, shift, cost, name, live):
+def admission_floor(meta, b, shift, data_norm, mismatch):
+    """Lower bound on the tolerance needed by the spatial estimate.
+
+    data_norm is ||y|| for masked y, mismatch is ||b-Q.H y||.
+    """
+    codes, scale, _, q, _ = meta
+    q = max(q, float(codes.max()) * scale)  # Also bound the weighted residual.
+    root = math.sqrt(shift)
+    upper = data_norm / (2 * root) + mismatch / shift
+    # Maximize a + q*(1-a²/(4*shift)) over [0,2*sqrt(shift)].
+    factor = q + shift / q if q >= root else 2 * root
+    if not math.isfinite(upper) or upper <= 0:
+        return 0.0
+    return float((codes.double() * scale * b.cdouble()).norm()) / (
+        upper * shift * factor
+    )
+
+
+def attempt(factory, shape, shift, cost, name, live, *, tolerance=None):
     import mrlang as mr
 
     if name == "fp32":
         op, b = original(*load(factory, shape))
     else:
         try:
-            op, b, meta, _, source = from_inputs(*load(factory, shape), cost, name)
+            maps, mask, data = load(factory, shape)
+            op, b, meta, _, source = from_inputs(maps, mask, data, cost, name)
+            del maps
         except ValueError as exc:
             return None, dict(reason=str(exc), products=0)
         live.extend(
@@ -68,6 +88,19 @@ def attempt(factory, shape, shift, cost, name, live):
             raise AssertionError("FP32 maps still live")
     if not torch.isfinite(b).all() or not b.any():
         return None, dict(reason="invalid or zero RHS", products=0)
+    extra = {}
+    if tolerance is not None and name != "fp32":
+        y = data * mask
+        floor = admission_floor(
+            meta,
+            b,
+            shift,
+            float(y.cdouble().norm()),
+            float((b.cdouble() - op.H(y)).norm()),
+        )
+        extra = dict(floor=floor, extra_adjoints=1)
+        if math.isfinite(floor) and floor > tolerance * 1.0001:
+            return None, dict(reason="estimate floor", products=0, **extra)
     normal = op.N
     products = 0
 
@@ -80,7 +113,7 @@ def attempt(factory, shape, shift, cost, name, live):
     qx = op(x)
     r = b - op.H(qx) - shift * x
     if not torch.isfinite(r).all():
-        return None, dict(reason="nonfinite residual", products=products + 1)
+        return None, dict(reason="nonfinite residual", products=products + 1, **extra)
     if name == "fp32":
         bound = relative_bound(
             float(r.cdouble().norm()), shift, float(x.cdouble().norm())
@@ -88,11 +121,11 @@ def attempt(factory, shape, shift, cost, name, live):
     else:
         _, _, local = estimate(meta, x, b, qx, r)
         bound = image_estimates(meta, x, b, qx, r, shift, local)["spatial"]
-    return x, dict(bound=bound, products=products + 1)
+    return x, dict(bound=bound, products=products + 1, **extra)
 
 
 @torch.no_grad()
-def choose(factory, shape, shift, budget, tolerance):
+def choose(factory, shape, shift, budget, tolerance, *, prune=False):
     """Regenerate the identical fixture on demand, retaining one operator."""
     if not (
         math.isfinite(shift)
@@ -107,7 +140,8 @@ def choose(factory, shape, shift, budget, tolerance):
     for cost, name in order(shape, budget):
         start = perf_counter_ns()
         live = []
-        x, row = attempt(factory, shape, shift, cost, name, live)
+        options = dict(tolerance=tolerance) if prune else {}
+        x, row = attempt(factory, shape, shift, cost, name, live, **options)
         if not all(token.expired() for token in live):
             raise AssertionError("packed storage retained between attempts")
         row.update(storage=name, bytes=cost, ms=(perf_counter_ns() - start) / 1e6)
@@ -123,7 +157,7 @@ def choose(factory, shape, shift, budget, tolerance):
     return None, history
 
 
-def study(seed, rate, shift):
+def study(seed, rate, shift, *, prune=False):
     from mrlang import _runtime
 
     if _runtime.solver_library("cpu") is None:
@@ -135,7 +169,7 @@ def study(seed, rate, shift):
     outcomes = []
     for budget, tolerance in ((4400, 0.05), (4896, 0.03), (6432, 0.01), (8192, 0.01)):
         start = perf_counter_ns()
-        x, history = choose(factory, (4, 16, 16), shift, budget, tolerance)
+        x, history = choose(factory, (4, 16, 16), shift, budget, tolerance, prune=prune)
         elapsed = (perf_counter_ns() - start) / 1e6
         outcomes.append(
             (
