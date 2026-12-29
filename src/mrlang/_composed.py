@@ -140,7 +140,8 @@ def _records(f: LinearOperator, device, held: list) -> list[list[int]] | None:
         f.oshape[0], one, device
     ):
         return _expanded(f, device, held, adjoint)
-    made = hasattr(f, "_inflate")  # anew for every slab
+    # Maps made anew for every slab, on a processor always in the same array.
+    made = hasattr(f, "_inflate") and device.type != "cpu"
     if isinstance(f, Multiply) and not (f._each or f._rounded or made):
         w = as_given(f)
         if w.is_meta:

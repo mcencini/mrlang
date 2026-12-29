@@ -894,11 +894,12 @@ def line_kernel(op, device) -> bool:
     if lib is None:
         return False
     _, op = _unscaled(op)  # a step of its own
-    if hasattr(lib, symbol(form(op, device=device, defer_phases=True)[0], True)):
+    text = form(op, device=device, defer_phases=True)[0]
+    if hasattr(lib, symbol(text, True)):
         return True
-    return device.type == "cpu" and isinstance(
-        _composed.composed(op, device), _composed.Composed
-    )
+    if device.type != "cpu" or "mri.fft" not in text:
+        return False
+    return isinstance(_composed.composed(op, device), _composed.Composed)
 
 
 def spokes(text: str):
