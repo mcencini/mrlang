@@ -62,7 +62,9 @@ inline double seconds(const std::vector<counts::Pass> &passes, const Machine &m)
     const double bytes = p.moved * ((1.0 - kept) / m.memory + kept / m.cache) + p.again / m.cache;
     const double rate = !p.library ? m.lines : p.apart ? m.apart : m.library;
     const double steps = p.work / rate + (p.folds ? p.folds / m.folds : p.points / m.products);
-    total += (bytes + steps) / p.fill + p.calls * m.launch;
+    // Samples found by a table: two divisions and two reads for each, while the memory works.
+    const double finds = p.gathered / m.folds;
+    total += std::max(bytes + steps, finds) / p.fill + p.calls * m.launch;
   }
   return total;
 }

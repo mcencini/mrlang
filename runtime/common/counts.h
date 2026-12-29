@@ -190,6 +190,7 @@ struct Pass {
   double folds = 0; // points a fold's kernel takes the time of at the least
   bool meanwhile = false; // read and written while the transforms are at work
   double again = 0;       // bytes that another block of the launch has brought into the cache
+  double gathered = 0;    // samples that a transform finds by a table as it loads or stores
   double fill = 1;        // the part of the card that the launch's blocks keep busy
 };
 
