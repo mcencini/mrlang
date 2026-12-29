@@ -228,8 +228,9 @@ static void put_on(const Listed& f, unsigned image, unsigned a, unsigned b, unsi
 		times<ADDS>(v, f.w + (ptrdiff_t)image * f.step + (size_t)compose::bytes_of(f.kind) * f.at(a, b, c), f.s2, f.kind, to, n, h);
 }
 
-/* The weights of a list over a run of a row, on the way from `v` to `to`, which may be `v`. */
-static void weigh(const List& l, unsigned image, unsigned a, unsigned b, unsigned c, const cplx* v, cplx* to, size_t n)
+/* The weights of a list and a number `h` over a run of a row, on the way from `v` to `to`,
+ * which may be `v`. */
+static void weigh(const List& l, unsigned image, unsigned a, unsigned b, unsigned c, const cplx* v, cplx* to, size_t n, float h = 1.f)
 {
 	const Listed* const all[] = { &l.f0, &l.f1, &l.f2, &l.f3 };
 
@@ -240,8 +241,21 @@ static void weigh(const List& l, unsigned image, unsigned a, unsigned b, unsigne
 		if (compose::AS_IT_IS == f.kind)
 			continue;
 
-		put_on<false>(f, image, a, b, c, v, to, n);
+		put_on<false>(f, image, a, b, c, v, to, n, h);
 		v = to;
+		h = 1.f;
+	}
+
+	if (1.f != h) {
+
+		const float* const from = reinterpret_cast<const float*>(v);
+		float* const y = reinterpret_cast<float*>(to);
+
+		MRLANG_LANES
+		for (size_t i = 0; i < 2 * n; i++)
+			y[i] = from[i] * h;
+
+		return;
 	}
 
 	if (v != to)
@@ -284,9 +298,9 @@ struct Kept {
 };
 
 template <int AX>
-static Kept kept(const Side& s, unsigned d1, unsigned d2, size_t g, size_t n)
+static Kept kept(const Side& s, unsigned a, unsigned b, unsigned c, size_t n)
 {
-	Kept k = { (unsigned)(g / d2 / d1), (unsigned)(g / d2 % d1), (unsigned)(g % d2), 0, n };
+	Kept k = { a, b, c, 0, n };
 
 	if (2 != AX) {
 
@@ -313,7 +327,19 @@ static void rowed_sum(const Rowed& row, const cplx* from, cplx* to, size_t n);
 template <int AX>
 void AnyLine<AX>::load_many(size_t g, size_t n, cplx* v) const
 {
-	const Kept k = kept<AX>(in, d1, d2, g, n);
+	load_at((unsigned)(g / d2 / d1), (unsigned)(g / d2 % d1), (unsigned)(g % d2), n, v, 1.f);
+}
+
+template <int AX>
+void AnyLine<AX>::store_many(size_t g, size_t n, const cplx* v) const
+{
+	store_at((unsigned)(g / d2 / d1), (unsigned)(g / d2 % d1), (unsigned)(g % d2), n, v, 1.f);
+}
+
+template <int AX>
+void AnyLine<AX>::load_at(unsigned a, unsigned b, unsigned c, size_t n, cplx* v, float h) const
+{
+	const Kept k = kept<AX>(in, a, b, c, n);
 
 	if (k.n != n)
 		memset((void*)v, 0, sizeof(cplx) * n);
@@ -329,13 +355,14 @@ void AnyLine<AX>::load_many(size_t g, size_t n, cplx* v) const
 		from = v + k.before;
 	}
 
-	weigh(in.w, 0, k.a, k.b, k.c, from, v + k.before, k.n);
+	weigh(in.w, 0, k.a, k.b, k.c, from, v + k.before, k.n, h);
 }
 
 template <int AX>
-void AnyLine<AX>::store_many(size_t g, size_t n, const cplx* v) const
+void AnyLine<AX>::store_at(unsigned a, unsigned b, unsigned c, size_t n, const cplx* v, float h) const
 {
-	const Kept k = kept<AX>(out, d1, d2, g, n);
+	const cplx scale = cscale(this->scale, h);
+	const Kept k = kept<AX>(out, a, b, c, n);
 	cplx t[MRLANG_LINES_RUN];
 
 	if (0 != out.row.many) {
@@ -4123,7 +4150,8 @@ struct Any {
 		const auto ends = [&](const Chain& chain, bool load, std::vector<End>* all) {
 
 			const compose::Pass& own = part.passes[load ? chain.first : chain.last];
-			const compose::Pass p = strip.any() ? compose::cut(own, strip) : own;
+			const compose::Pass some = strip.any() ? compose::cut(own, strip) : compose::Pass{};
+			const compose::Pass& p = strip.any() ? some : own;	/* a copy of it takes as long as a row */
 			End e = {};
 			Side side[2];
 
@@ -4170,7 +4198,8 @@ struct Any {
 			if (!ends(there[c], true, &first) || !ends(back[c], false, &last))
 				return 0;
 
-		const compose::Pass mid = (nullptr == inner) ? compose::Pass{} : strip.any() ? compose::cut(*inner, strip) : *inner;
+		const compose::Pass some = ((nullptr != inner) && strip.any()) ? compose::cut(*inner, strip) : compose::Pass{};
+		const compose::Pass& mid = ((nullptr != inner) && !strip.any()) ? *inner : some;
 		Across op{};
 		unsigned half = 0;
 
@@ -4332,10 +4361,14 @@ struct Any {
 				mrlang_cpu_fft_strided_f32(plane, 2, size, apart, 3, 0, 1., 1);
 			}
 		};
-		/* A row of the box, its signs in turn. */
-		const auto sign = [](const End& e, cplx* row, size_t a, size_t b, float scale = 1.f) {
+		const auto sign_of = [](const End& e, size_t a, size_t b) {
 
-			const float even = ((e.sign[0] && (0 != (a & 1))) != (e.sign[1] && (0 != (b & 1)))) ? -scale : scale;
+			return ((e.sign[0] && (0 != (a & 1))) != (e.sign[1] && (0 != (b & 1)))) ? -1.f : 1.f;
+		};
+		/* A row of the box, its signs in turn. */
+		const auto sign = [&](const End& e, cplx* row, size_t a, size_t b, float scale = 1.f) {
+
+			const float even = scale * sign_of(e, a, b);
 			const size_t n = (size_t)e.n[2];
 
 			if (e.sign[2]) {
@@ -4376,9 +4409,10 @@ struct Any {
 					const End& e = first[c];
 					const size_t lo = (size_t)e.at[2], n = (size_t)e.n[2];
 
-					for (size_t r = 0; r < rows; r++) {
+					/* Rows are counted, not divided: for one of 64 that took as long as its weights. */
+					for (size_t r = 0, a = 0, b = 0; r < rows; r++, b = (b + 1 == (size_t)P[1]) ? 0 : b + 1, a += (0 == b)) {
 
-						const size_t a = r / (size_t)P[1], b = r % (size_t)P[1], i = a - (size_t)e.at[0], j = b - (size_t)e.at[1];
+						const size_t i = a - (size_t)e.at[0], j = b - (size_t)e.at[1];
 						cplx* const row = turns_over ? some + (b % ROWS) * P2 : room + c * S + r * R;
 
 						if ((i >= (size_t)e.n[0]) || (j >= (size_t)e.n[1])) {
@@ -4392,8 +4426,12 @@ struct Any {
 						} else {
 
 							memset((void*)row, 0, sizeof(cplx) * lo);
-							e.line.load_many((((whole ? 0 : z) + i) * (size_t)e.n[1] + j) * n, n, row + lo);
-							sign(e, row + lo, a, b);
+							/* One sign for all of a row goes with the weights. */
+							e.line.load_at((unsigned)((whole ? 0 : z) + i), (unsigned)j, 0, n, row + lo, e.sign[2] ? 1.f : sign_of(e, a, b));
+
+							if (e.sign[2])
+								sign(e, row + lo, a, b);
+
 							memset((void*)(row + lo + n), 0, sizeof(cplx) * (P2 - lo - n));
 						}
 
@@ -4439,7 +4477,7 @@ struct Any {
 							transform(room + c * S, false);
 					}
 
-					const size_t from = whole ? 0 : z * (size_t)e.n[1], many = (size_t)(e.n[0] * e.n[1]);
+					const size_t many = (size_t)(e.n[0] * e.n[1]);
 					MyTurn turn;
 
 					if (nullptr != turns) {
@@ -4451,10 +4489,9 @@ struct Any {
 						line.out.adds = adds || (mine.rank > 0);
 					}
 
-					for (size_t r = 0; r < many; r++) {
+					for (size_t r = 0, plane = 0, of = 0; r < many; r++, of = (of + 1 == (size_t)e.n[1]) ? 0 : of + 1, plane += (0 == of)) {
 
-						const size_t a = r / (size_t)e.n[1] + (size_t)e.at[0], b = r % (size_t)e.n[1] + (size_t)e.at[1];
-						const size_t of = r % (size_t)e.n[1], in = of % ROWS;
+						const size_t a = plane + (size_t)e.at[0], b = of + (size_t)e.at[1], in = of % ROWS;
 						cplx* const row = (turns_over ? some + in * P2 : room + c * S + (a * (size_t)P[1] + b) * R) + lo;
 
 						if (turns_over && (0 == in))
@@ -4469,8 +4506,10 @@ struct Any {
 
 						} else {
 
-							sign(e, row, a, b);
-							line.store_many((from + r) * n, n, row);
+							if (e.sign[2])
+								sign(e, row, a, b);
+
+							line.store_at((unsigned)((whole ? 0 : z) + plane), (unsigned)of, 0, n, row, e.sign[2] ? 1.f : sign_of(e, a, b));
 						}
 
 						if ((nullptr != turns) && ((0 == (of + 1) % MRLANG_LINES_GROUP) || (of + 1 == (size_t)e.n[1])))
