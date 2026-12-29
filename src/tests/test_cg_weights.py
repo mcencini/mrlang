@@ -162,8 +162,17 @@ def test_batched_mix_shared_curvature(varying, real):
 
 
 @pytest.mark.parametrize("varying", [True, False])
-def test_matrices_mixed_curvature(varying):
+def test_matrices_mixed_curvature(varying, monkeypatch, tmp_path):
+    import shutil
+
     from mrlang._linop import Matrices
+
+    # Matrices has no general AOT lowering yet; exercise its compiled path
+    # explicitly, rather than relying on a developer's global JIT setting.
+    if not shutil.which("mlir-translate-18"):
+        pytest.skip("needs the compiler (LLVM 18), which an installation does not have")
+    monkeypatch.setenv("MRLANG_JIT", "1")
+    monkeypatch.setenv("MRLANG_CACHE", str(tmp_path))
 
     shape = (2, 2, 3, 2, 4)
     w = cplx(2, 5, 3, *((4,) if varying else ()), seed=24) / 3
