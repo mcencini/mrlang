@@ -7,12 +7,16 @@ from test_algebra import cplx
 from test_cg_weights import system
 
 
+@pytest.mark.parametrize("real", [False, True])
 @pytest.mark.parametrize("kind", ["shared", "maps", "mix"])
-def test_func_cg(kind):
+def test_func_cg(kind, real):
     shape = (6,) if kind == "mix" else (4, 4)
     w = cplx(*{"shared": shape, "maps": (3, 4, 4), "mix": (8, 6)}[kind], seed=12) / 3
     b = cplx(*shape, seed=13)
     directions = cplx(*w.shape, seed=14), cplx(*shape, seed=15), torch.tensor(0.25)
+    if real:
+        b = b.real
+        directions = directions[0], directions[1].real, directions[2]
 
     def products(args, dirs, dense):
         def solve(m, r, s):
@@ -22,7 +26,9 @@ def test_func_cg(kind):
                 n = system(m, kind, dense)
             if dense:
                 K = n + s * torch.eye(r.numel(), dtype=n.dtype)
-                return torch.linalg.solve(K.to(r.dtype), r.flatten()).reshape_as(r)
+                return torch.linalg.solve(
+                    K.to(m.dtype), r.flatten().to(m.dtype)
+                ).reshape_as(r)
             return mr.cg(n, r, lam=s, iters=80, tol=1e-7, check=1)
 
         def loss(*v):

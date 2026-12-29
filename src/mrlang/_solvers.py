@@ -158,8 +158,9 @@ def cg(
     These derivatives assume converged solves. Other trainable operators,
     callable normals and unshifted systems support first derivatives only.
 
-    For complex64 CPU inputs, torch.func.grad and torch.func.jvp support
-    the positive-shift systems above with default x0, device and precond.
+    For float32 or complex64 CPU right hand sides, torch.func.grad and
+    torch.func.jvp support the positive-shift systems above with default
+    x0, device and precond.
     Use leading batch axes directly. There is no vmap rule.
     """
     if torch._C._are_functorch_transforms_active():
