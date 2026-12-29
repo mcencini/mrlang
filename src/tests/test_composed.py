@@ -1580,9 +1580,9 @@ def _groups_along(seed: int) -> list:
     coils, rank = r.randint(1, 2), r.choice([2, 3, 4, 5, 8, 9])
     image = (rank, *(r.choice([2, 4, 6, 8]) for _ in "zy"), r.choice([1, 3, 4, 6, 9]))
     lead = (coils, *image)
-    axes = r.choice([(2,), (3,), (2, 3)])
+    centred = r.random() < 0.5
     A = [mr.Coils(cplx(coils, 1, *image[1:]), image)]
-    A.append(FFT(lead, axes, centered=r.random() < 0.5))
+    A += [FFT(lead, (d,), centered=centred) for d in r.choice([(2, 3), (3, 2)])]
     if r.random() < 0.3:
         A.append(mr.Diagonal(cplx(*lead[1:]), lead))
     alike = (*image[1:3], r.choice([1, image[3]]))
@@ -1591,7 +1591,8 @@ def _groups_along(seed: int) -> list:
         for i in range(rank):
             w[i + i * (i + 1) // 2].imag = 0
         kinds = [w, w.real.contiguous(), w.real.to(torch.bfloat16)]
-        middle = [mr.Mix(r.choice(kinds), lead, 1, packed=True)]
+        w = r.choice(kinds).expand(-1, *image[1:])
+        middle = [mr.Mix(w, lead, 1, packed=True)]
     else:
         M = mr.Mix(r.choice([cplx, torch.rand])(r.randint(1, 7), rank), lead, 1)
         middle = [M, mr.Diagonal(torch.rand(*alike), M.oshape), M.H]
