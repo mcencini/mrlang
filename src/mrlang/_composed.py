@@ -17,7 +17,6 @@ from itertools import pairwise
 import torch
 
 from . import _call, _counts, _runtime, _stream
-from ._call import launch
 from ._linop import (
     FFT,
     Blend,
