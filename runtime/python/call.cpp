@@ -534,6 +534,8 @@ PyMethodDef functions[] = {
                                                 "slots): bytes"),
     answers<mrlang::pieces::cuts>("cuts", "cuts(between, kernels): where a product is cut into "
                                           "pieces that have a kernel"),
+    answers<mrlang::pieces::waists>("waists", "waists(between, ends): where a product is cut "
+                                    "so that no more than its ends lies in between"),
     answers<mrlang::cost::accepted>("accepted", "accepted(held, reference, budget)"),
     answers<mrlang::cost::columned>("columned", "columned(coils, image, card): whether a few places of the "
                                                 "readout go through all coils"),
