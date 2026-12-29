@@ -1,15 +1,92 @@
-"""Read _choices.pick decisions without changing the planner or user cache.
+"""Read native decisions or _choices.pick wisdom without touching the planner.
 
-python -m bench.schedule_trace FILE KEY [--evaluation INDEPENDENT.json]
+python -m bench.schedule_trace FILE [KEY] [--evaluation INDEPENDENT.json]
+For a native decision omit KEY and match case, level and parent in evaluation.
+For saved wisdom supply KEY.
 The optional file contains {"key": "...", "machine": "...", "when": ...,
 "evaluation_ms": {"candidate": [1.2, 1.3]}} for the exact saved decision.
 """
 
 import argparse
 import json
+import math
 from pathlib import Path
 
-from bench.schedule_regret import audit
+from bench.schedule_regret import _median, audit
+from bench.schedule_search import native_candidates
+
+
+def decision(row, evaluation_ms=None):
+    """Audit one native decision. Never combine operator, plan and block choices."""
+    if not row.get("case") or "parent" not in row:
+        raise ValueError("missing decision identity")
+    level = row["level"]
+    if level not in ("operator", "plan", "blocks"):
+        raise ValueError("unrecognized decision level")
+    why = row["decision"]
+    if why not in ("only", "formula", "memory", "trial", "wisdom", "forced", "none"):
+        raise ValueError("unknown decision policy")
+    candidates = row["candidates"]
+    eligible = {c["name"]: c for c in native_candidates(candidates)}
+    for candidate in candidates:
+        if candidate["state"] != "eligible" and not candidate.get("reason"):
+            raise ValueError("a refusal needs its cause")
+        for field in ("moved_bytes", "work_bytes", "peak_bytes", "launches"):
+            value = candidate.get(field)
+            if value is not None and (type(value) is not int or value < 0):
+                raise ValueError(f"invalid {field}")
+        value = candidate.get("predicted_s")
+        if value is not None and (
+            type(value) not in (int, float) or not math.isfinite(value) or value < 0
+        ):
+            raise ValueError("invalid prediction")
+    selected = row["selected"]
+    if why == "none":
+        if selected is not None:
+            raise ValueError("unexpected winner")
+    elif selected not in eligible or (why == "only" and len(eligible) != 1):
+        raise ValueError("inconsistent winner")
+    trials = row["trial_ms"]
+    if not trials.keys() <= eligible.keys():
+        raise ValueError("trial of a refused or absent candidate")
+    for value in trials.values():
+        _median([value])
+    if why in ("trial", "memory") and trials and selected not in trials:
+        raise ValueError("winner absent from trials")
+    if why == "trial" and not trials:
+        raise ValueError("trial decision without measurements")
+    if why == "forced" and trials:
+        raise ValueError("forcing must bypass trials")
+    if not trials and not row.get("skip_reason"):
+        raise ValueError("explain why trials were skipped")
+    shortlist = row.get("shortlist")
+    if shortlist is not None and (
+        not isinstance(shortlist, list)
+        or len(set(shortlist)) != len(shortlist)
+        or not trials.keys() <= set(shortlist) <= eligible.keys()
+    ):
+        raise ValueError("inconsistent shortlist")
+    times = {} if evaluation_ms is None else evaluation_ms
+    if not times.keys() <= eligible.keys():
+        raise ValueError("evaluation outside eligible set")
+    medians = {name: _median(samples) for name, samples in times.items()}
+
+    def gap(subset, baseline):
+        if not subset or not baseline or not set(baseline) <= medians.keys():
+            return None
+        return min(medians[n] for n in subset) / min(medians[n] for n in baseline) - 1
+
+    picked = [selected] if selected in medians else []
+    return {
+        **row,
+        "missing": sorted(eligible.keys() - medians.keys()),
+        "evaluation_ms": times,
+        "median_ms": medians,
+        "time_gap": gap(picked, eligible),
+        "ranking_loss": gap(shortlist, eligible) if why == "trial" else None,
+        "trial_coverage_loss": gap(trials, shortlist) if why == "trial" else None,
+        "selection_loss": gap(picked, trials) if why == "trial" else None,
+    }
 
 
 def trace(wisdom, key, evaluation=None):
@@ -38,8 +115,10 @@ def trace(wisdom, key, evaluation=None):
     for field in ("best_generated_ms", "portfolio_loss", "generation_vs_reference"):
         del result[field]
     del result["selected_vs_reference"]
+    loss = result.pop("selection_loss")
     return {
         **result,
+        "winner_vs_timed": loss,
         "what": entry["what"],
         "predicted_ms": entry["predicted_ms"],
         "trial_ms": entry["ms"],
@@ -51,11 +130,19 @@ def trace(wisdom, key, evaluation=None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("file", type=Path)
-    parser.add_argument("key")
+    parser.add_argument("key", nargs="?", help="omit for a native decision")
     parser.add_argument("--evaluation", type=Path)
     args = parser.parse_args()
     saved = json.loads(args.file.read_text(encoding="utf-8"))
     data = None
     if args.evaluation:
         data = json.loads(args.evaluation.read_text(encoding="utf-8"))
-    print(json.dumps(trace(saved, args.key, data), allow_nan=False))
+    if args.key is not None:
+        result = trace(saved, args.key, data)
+    else:
+        if data is not None:
+            for field in ("case", "level", "parent"):
+                if saved[field] != data[field]:
+                    parser.error(f"mismatched {field}")
+        result = decision(saved, None if data is None else data["evaluation_ms"])
+    print(json.dumps(result, allow_nan=False))

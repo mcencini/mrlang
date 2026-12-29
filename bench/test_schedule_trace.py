@@ -7,7 +7,76 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from bench.schedule_trace import trace
+from bench.schedule_experiment import evaluate_native
+from bench.schedule_trace import decision, trace
+
+
+class NativeTrace(unittest.TestCase):
+    def setUp(self):
+        self.row = {
+            "case": "frozen",
+            "level": "plan",
+            "parent": "passes",
+            "candidates": [
+                {"name": "a", "state": "eligible", "peak_bytes": 64},
+                {"name": "b", "state": "eligible", "peak_bytes": 128},
+                {"name": "c", "state": "not_compiled", "reason": "missing form"},
+            ],
+            "selected": "a",
+            "shortlist": ["a", "b"],
+            "trial_ms": {"a": 1.04, "b": 1.0},
+            "decision": "memory",
+        }
+
+    def test_policy_is_not_timing_error(self):
+        samples = {"a": [1.04], "b": [1.0]}
+        result = decision(self.row, samples)
+        self.assertAlmostEqual(result["time_gap"], 0.04)
+        self.assertIsNone(result["selection_loss"])
+        timed = decision(self.row | {"decision": "trial"}, samples)
+        self.assertAlmostEqual(timed["selection_loss"], 0.04)
+        self.assertEqual(timed["ranking_loss"], 0)
+        self.assertIsNone(decision(self.row)["time_gap"])
+
+    def test_no_silent_fallback(self):
+        asked = []
+
+        def prepare(name):
+            asked.append(name)
+            forced = dict(
+                self.row,
+                selected=name,
+                decision="forced",
+                trial_ms={},
+                skip_reason="force",
+            )
+            return forced, lambda: name
+
+        ticks = iter(range(100))
+        result = evaluate_native(
+            self.row,
+            prepare,
+            check=self.assertEqual,
+            synchronize=lambda: None,
+            clock=lambda: next(ticks),
+        )
+        self.assertEqual(asked, ["a", "b"])
+        self.assertEqual(result["missing"], [])
+        with self.assertRaises(ValueError):
+            evaluate_native(self.row, lambda name: prepare("a"))
+
+    def test_invalid_decisions(self):
+        for change in (
+            {"trial_ms": {}},
+            {"trial_ms": {"c": 1}},
+            {"shortlist": ["a"]},
+            {"selected": "c"},
+            {"decision": "forced"},
+            {"level": "unknown"},
+            {"candidates": [{"name": "a", "state": "illegal"}]},
+        ):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                decision(self.row | change)
 
 
 class TestTrace(unittest.TestCase):
@@ -31,13 +100,13 @@ class TestTrace(unittest.TestCase):
 
     def test_splits_trials_and_evaluation(self):
         observed = trace(self.saved, self.key)
-        self.assertIsNone(observed["selection_loss"])
+        self.assertIsNone(observed["winner_vs_timed"])
         self.assertEqual(observed["missing"], ["a", "b", "c"])
         self.assertNotIn("portfolio_loss", observed)
         fresh = {**observed["case"], "evaluation_ms": {"a": [3], "b": [2], "c": [1]}}
         result = trace(self.saved, self.key, fresh)
         self.assertEqual(result["ranking_loss"], 1)
-        self.assertEqual(result["selection_loss"], 0.5)
+        self.assertEqual(result["winner_vs_timed"], 0.5)
         for field in ("key", "machine", "when"):
             with self.subTest(field=field), self.assertRaises(ValueError):
                 trace(self.saved, self.key, {**fresh, field: None})
