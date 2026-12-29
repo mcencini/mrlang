@@ -39,29 +39,35 @@ def screened(normal, b, lam, iters):
     return proposal(normal, b, lam, iters)
 
 
+def trial(normal, b, lam, iters, tol, policy):
+    """Time setup and solve, checking the original residual outside the timer."""
+    start = time.perf_counter()
+    pre, reason = (
+        policy(normal, b, lam, iters) if policy is not None else (None, "plain")
+    )
+    built = time.perf_counter()
+    x = mr.cg(normal, b, lam=lam, iters=iters, tol=tol, precond=pre)
+    end = time.perf_counter()
+    error = float((normal(x) + lam * x - b).norm() / b.norm())
+    return x, dict(
+        reason=reason,
+        setup_ms=1000 * (built - start),
+        total_ms=1000 * (end - start),
+        spectrum_bytes=0 if pre is None else pre.spectrum.nbytes,
+        residual=error,
+    )
+
+
 def measure(encoding, b, lam, iters=300, tol=1e-5, repeats=3, policy=proposal):
     normal = encoding.N
-
-    def run(auto):
-        start = time.perf_counter()
-        pre, reason = policy(normal, b, lam, iters) if auto else (None, "plain")
-        built = time.perf_counter()
-        x = mr.cg(normal, b, lam=lam, iters=iters, tol=tol, precond=pre)
-        end = time.perf_counter()
-        error = float((normal(x) + lam * x - b).norm() / b.norm())
-        return x, dict(
-            reason=reason,
-            setup_ms=1000 * (built - start),
-            total_ms=1000 * (end - start),
-            spectrum_bytes=0 if pre is None else pre.spectrum.nbytes,
-            residual=error,
-        )
 
     samples = {"plain": [], "auto": []}
     answers = {}
     for i in range(repeats + 1):
         for name in reversed(samples) if i % 2 else samples:
-            x, record = run(name == "auto")
+            x, record = trial(
+                normal, b, lam, iters, tol, policy if name == "auto" else None
+            )
             if i:
                 samples[name].append(record)
                 answers[name] = x
