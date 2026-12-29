@@ -336,17 +336,44 @@ _LENT: contextvars.ContextVar[torch.Tensor | None] = contextvars.ContextVar(
 )
 
 
-def example(shape, dtype: torch.dtype, device: torch.device) -> torch.Tensor | None:
+#: The bytes that a trial may take beside what the caller gave, where that is limited.
+_WITHIN: contextvars.ContextVar[int | None] = contextvars.ContextVar(
+    "_WITHIN", default=None
+)
+
+
+@contextlib.contextmanager
+def within(bytes_: int | None):
+    """No trial in here takes more arrays than this (``example``); the formula decides
+    where one would.  One limit inside another: the smaller holds."""
+    limits = [n for n in (bytes_, _WITHIN.get()) if n is not None]
+    token = _WITHIN.set(min(limits, default=None))
+    try:
+        yield
+    finally:
+        _WITHIN.reset(token)
+
+
+def example(
+    shape, dtype: torch.dtype, device: torch.device, beside: int = 0
+) -> torch.Tensor | None:
     """An input to try ways on: the caller's own where it fits, so that a trial holds no
     more than the call itself.  The images of all coils a second time would be most of
-    what it takes.  None: a card has no room for one."""
+    what it takes.  ``beside``: the bytes known to be held with it, the output's and
+    those a way works in.  None: with those a card has no room for one, or it is more
+    than ``within`` allows.  What a kernel works in by itself is not known, and is not
+    counted."""
     x = _LENT.get()
-    if x is not None and x.shape == torch.Size(shape):
-        if x.dtype == dtype and x.device == device:
-            return x.detach().contiguous()
-    if device.type == "cuda":
-        if math.prod(shape) * dtype.itemsize > _stream.available(device):
-            return None
+    lent = x is not None and x.shape == torch.Size(shape)
+    lent = lent and x.dtype == dtype and x.device == device
+    made = not lent or not x.is_contiguous()  # a view with gaps is copied
+    new = beside + made * math.prod(shape) * dtype.itemsize
+    if (most := _WITHIN.get()) is not None and new > most:
+        return None
+    if made and device.type == "cuda" and new > _stream.available(device):
+        return None
+    if lent:
+        return x.detach().contiguous()
     return torch.ones(tuple(shape), dtype=dtype, device=device)
 
 
