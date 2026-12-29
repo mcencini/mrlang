@@ -306,15 +306,15 @@ PyObject *step_saved(Step &step, Flags needs) {
       .release();
 }
 
-PyObject *step_forward(Step &step, PyObject *needs, Flags lent) {
+PyObject *step_forward(Step &step, PyObject *needs, Flags lent, Flags reads) {
   const bool any = needs != Py_None;
   const Flags wants = any ? From<Flags>::get(needs) : Flags(step.inputs.size());
   if (!sized("inputs", wants.size(), step.inputs.size()) ||
-      !sized("inputs", lent.size(), step.inputs.size()))
+      !sized("inputs", lent.size(), step.inputs.size()) ||
+      !sized("outputs", reads.size(), step.outputs.size()))
     return nullptr;
-  return holder(compiled_type,
-                step.forward(any ? step.saved(wants) : std::vector<mrlang::list::Kept>{}, lent))
-      .release();
+  const auto saved = any ? step.saved(wants) : std::vector<mrlang::list::Kept>{};
+  return holder(compiled_type, step.forward(saved, lent, reads)).release();
 }
 
 /// The step repeated: output i is input `state[i]` of the next one.
@@ -411,7 +411,8 @@ PyMethodDef step_methods[] = {
                                 "first the lowest, along which entries depend on others"),
     python<step_finish>("finish", "finish(outputs, learned, constant): the inputs"),
     python<step_saved>("saved", "saved(needs): what the step keeps for its gradient"),
-    python<step_forward>("forward", "forward(needs, lent): the step's list"),
+    python<step_forward>("forward", "forward(needs, lent, reads): the step's list, which makes those outputs "
+                                    "that somebody reads"),
     python<step_repeated>("repeated",
                           "repeated(state, tested, mixed, rough, image): the step again and again, "
                           "whose outputs are these inputs of the next"),

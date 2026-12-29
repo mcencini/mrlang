@@ -192,7 +192,10 @@ class FixedPoint(nn.Module):
         state = _with(state, names, begin)
         del point
         if done + count and isinstance(block, ProximalBlock):  # nobody else has these
-            made = block._advance(state, normal, False, (b, x0))
+            # Of the last state only the image is read, and a graph needs no more.
+            image = type(block).output is ProximalBlock.output
+            how = {"reads": ("x",) if image else None}
+            made = block._advance(state, normal, False, (b, x0), **how)
         else:
             made = block(state, normal)
         made = _tensors(made, names)

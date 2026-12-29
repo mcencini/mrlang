@@ -956,8 +956,10 @@ struct Cpu : Passes<Cpu> {
   /// (1 - c) z + c p <p, z> / |p|^2 with c = t / |w| where |w| > t, and zero
   /// elsewhere.  p is the shrinkage's argument w, or, with `lift` = t, what it
   /// returned, which is as long as w less t.  To `slot`, unless negative, the
-  /// derivative by t of Re <z, the shrunk w>, for z as given.
-  void tangent(void *z_, void *point_, double t, double lift, const Layout &l, int slot) {
+  /// derivative by t of Re <z, the shrunk w>, for z as given.  With `rest`, z less the
+  /// derivative applied to it.
+  void tangent(void *z_, void *point_, double t, double lift, const Layout &l, int slot,
+               bool rest = false) {
     flush();
     auto *z = static_cast<real *>(z_);
     auto *p = static_cast<const real *>(point_);
@@ -989,7 +991,9 @@ struct Cpu : Passes<Cpu> {
         const bool on = length > 0 && size > own;
         sum += on ? by[i] * d[i] / length : real(0);
         d[i] = on ? own / size * d[i] / m[i] : real(0);
-        m[i] = on ? 1 - own / size : real(0);
+        m[i] = on ? own / size : real(1);
+        d[i] = rest ? -d[i] : d[i];
+        m[i] = rest ? m[i] : 1 - m[i];
       }
       total -= sum;
       joint(l, [&](int64_t o) {
