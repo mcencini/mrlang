@@ -380,9 +380,10 @@ parts (`kernels`):
   the least runs, and `told` says `memory`. So
   launches side by side, 6 to 15 % faster on the A40 for 4 to 6 times the memory, do not win by
   that alone.
-- On a card the kernels and three ways are timed: the one by the rules, the best by the score, and
-  the best that goes through the volume in another manner (`planes`, `launches`, `images`). On an
-  A40 those hold one within 5 % of the best in 120 of 122 products (issue 412).
+- On a card the kernels and up to four ways are timed: the one by the rules, the best by the score,
+  the best that goes through the volume in another manner (`planes`, `launches`, `images`), and the
+  best of the plans that none of those has. Replayed on recorded A40 times, those hold one within
+  5 % of the best in 223 of 225 products (issue 412).
 - The **trial** runs each way once, then the best four in turns (`_choices.pick`), and ends
   after two seconds with what it has. Of ways within a twentieth the leanest in memory wins.
 - Without a trial (wisdom off, a product that takes too long) the way by the rules runs, on a
