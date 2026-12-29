@@ -4,6 +4,7 @@
 
 #include "../common/lanes.h"
 #include "../common/lines.h"
+#include "shuffles.h"
 
 #include <algorithm>
 #include <omp.h>
@@ -21,32 +22,6 @@ using Lane = Complex<Wide>;
 
 Lane operator*(Wide a, Lane b) { return {a * b.x, a * b.y}; }
 Lane operator*(float a, Lane b) { return {a * b.x, a * b.y}; }
-
-/// Of two registers in a row the numbers that `Which` names.
-template <class Which, int... I> Wide pick(Wide a, Wide b, std::integer_sequence<int, I...>) {
-  return __builtin_shufflevector(a, b, Which::at(I)...);
-}
-template <class Which> Wide pick(Wide a, Wide b) {
-  return pick<Which>(a, b, std::make_integer_sequence<int, LANES>{});
-}
-template <int ODD> struct Every { // second one: the real or the imaginary parts
-  static constexpr int at(int i) { return 2 * i + ODD; }
-};
-template <int FROM> struct Zip { // one of each in turn, from there on
-  static constexpr int at(int i) { return FROM + i / 2 + (i % 2) * LANES; }
-};
-
-/// Rows become columns.
-void turned(Wide (&a)[LANES]) {
-  for (int n = 1; n < LANES; n *= 2) {
-    Wide b[LANES];
-    for (int i = 0; i < LANES / 2; ++i) {
-      b[2 * i] = pick<Zip<0>>(a[i], a[i + LANES / 2]);
-      b[2 * i + 1] = pick<Zip<LANES / 2>>(a[i], a[i + LANES / 2]);
-    }
-    std::copy(b, b + LANES, a);
-  }
-}
 
 /// LANES rows, `apart` from one to the next, of `count` columns: to(x, column).
 template <class To> void read(const cx *from, int64_t apart, int64_t count, To to) {

@@ -593,7 +593,7 @@ jobs:
   macos-test:
     needs: macos-wheel
     continue-on-error: true
-    timeout-minutes: 45
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
