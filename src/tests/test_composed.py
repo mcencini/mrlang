@@ -16,7 +16,7 @@ import mrlang as mr
 import numpy as np
 import pytest
 import torch
-from mrlang import _apply, _composed, _loops, _native
+from mrlang import _apply, _composed, _loops, _native, _rigid
 from mrlang._algebra import Identity, _Block, _part, _Scale
 from mrlang._algebra import _plain as _as_plain
 from mrlang._lattice import Fold
@@ -25,6 +25,7 @@ from mrlang._linop import (
     Blend,
     Multiply,
     Pad,
+    Ramp,
     RealPart,
     _Adjoint,
     _Compose,
@@ -124,10 +125,26 @@ def applied(f, x):
         return _sampled(f, x, adjoint != f.adjoint)
     if isinstance(f, Fold):
         return _folded(f, x, adjoint)
+    if isinstance(f, Ramp):
+        w = _phases(f)
+        return x * (w.conj() if adjoint else w)
     if isinstance(f, _Scale):
         value = complex(f.value)
         return x * (value.conjugate() if adjoint else value)
     raise AssertionError(type(f))
+
+
+def _phases(f):
+    """What a ``Ramp`` multiplies with, written out."""
+    axis = f.axis - len(f.ishape) + 3
+    at = [torch.arange(n, dtype=torch.float64) - n // 2 for n in f.ishape[-3:]]
+    at[axis] = torch.fft.fftfreq(len(at[axis]), dtype=torch.float64)
+    z, y, x = torch.meshgrid(*at, indexing="ij")
+    hi, lo = (c for d, c in enumerate((z, y, x)) if d != axis)
+    k = f.numbers.reshape(*f.numbers.shape[:-1], 1, 1, 1, 3)
+    line = k[..., 0] * lo + k[..., 1] * hi + k[..., 2]
+    turn = -2 * math.pi * line * (z, y, x)[axis]
+    return torch.polar(torch.ones_like(turn), turn)
 
 
 def _by_places(f, x, adjoint):
@@ -900,6 +917,126 @@ def test_coils_go_through_a_launch_together(way, library, monkeypatch):
     assert made.moved > 8 * 2 * made.passes * 640 // 2
 
 
+def _sheared(seed, longest):
+    """Transforms with a phase that follows from the place between them and back, along
+    any axes one after the other, between weights, for one image or several."""
+    r, g = random.Random(seed), torch.Generator().manual_seed(seed)
+    sizes = [n for n in (1, 2, 4, 5, 8, 9, 10, 12, 16, 24) if n <= longest]
+    grid = [r.choice(sizes) for _ in range(3)]
+    images = r.choice([(), (), (1,), (3,), (2, 2)])
+    shape = (*images, *grid)
+    w = lambda *n: torch.randn(*n, dtype=torch.complex64, generator=g)  # noqa: E731
+    there = [mr.Diagonal(w(*grid), shape)] if r.random() < 0.3 else []
+    for _ in range(r.randint(1, 5)):
+        axis = len(shape) - 1 - r.randrange(3)
+        own = images[-1:] if images and r.random() < 0.6 else ()
+        numbers = torch.randn(*own, 3, dtype=torch.float64, generator=g)
+        F = FFT(shape, (axis,), centered=r.random() < 0.3 and shape[axis] % 2 == 0)
+        ramp = Ramp(shape, numbers * torch.tensor([0.1, 0.1, 2.0]), axis)
+        there += [F, ramp.H if r.random() < 0.3 else ramp, F.H]
+    if r.random() < 0.3:
+        there.append(mr.Diagonal(w(*grid), shape).H)
+    return [f.H for f in reversed(there)] if r.random() < 0.3 else there
+
+
+@pytest.mark.parametrize("some", range(4))
+def test_phases_that_follow_from_the_place(some, library, monkeypatch):
+    lib, most, longest = library
+    for seed in range(some * most // 4, (some + 1) * most // 4):
+        factors = _sheared(seed, longest)
+        refused = _checked(seed, lib, monkeypatch, factors=factors)
+        assert refused in (None, "a length that the transform does not take"), seed
+
+
+@pytest.mark.parametrize("back", [False, True])
+def test_weights_that_are_told_with_every_run(back, library, monkeypatch):
+    """The same passes with other numbers and arrays, in no more memory than an image
+    where they may write over what they read."""
+    lib, grid, K = library[0], (4, 6, 9), 3
+    monkeypatch.setattr(_composed, "_library", lambda device: _composed._entries(lib))
+    g = torch.Generator().manual_seed(3)
+    w = lambda *n: torch.randn(*n, dtype=torch.complex64, generator=g)  # noqa: E731
+
+    def factors(row, phase, numbers):
+        out = [mr.Mix(row, (K, *grid)), Reshape(grid, (1, *grid))]
+        out.append(Multiply(phase, grid))
+        for axis, k in zip((2, 1, 0), numbers, strict=True):
+            F = FFT(grid, (axis,), centered=False)
+            out += [F, Ramp(grid, k, axis), F.H]
+        return _Compose([f.H for f in out] if back else out[::-1], simple=True)
+
+    given = [
+        torch.empty(n, dtype=torch.complex64, device="meta") for n in ((1, K), grid)
+    ]
+    told = factors(*given, torch.zeros(3, 3, dtype=torch.float64))
+    made = _composed.composed(told, torch.device("cpu"))
+    for _ in range(3):
+        row, phase = w(1, K), w(*grid)
+        numbers = torch.randn(3, 3, dtype=torch.float64, generator=g)
+        op = factors(row, phase, numbers)
+        x, before = w(*op.ishape), w(*op.oshape)
+        want = x.to(torch.complex128)
+        for f in reversed(op._factors()):
+            want = applied(f, want)
+        order = (phase, row) if back else (row, phase)
+        # As the passes meet them, not as they stand in the product.
+        moves = -numbers.flip(0) if back else numbers
+        for spends in (False, True):
+            made.given(moves, order, spends)
+            got = made._apply_native(x.clone(), before.clone(), add=True)
+            assert (got - before - want).abs().max() < 2e-5 * want.abs().max()
+        got = made._apply_native(x)
+        assert (got - want).abs().max() < 2e-5 * want.abs().max()
+
+
+@pytest.mark.parametrize("seed", range(16))
+@pytest.mark.parametrize("what", range(4))
+def test_a_volume_or_two_through_shears(what, seed, library, monkeypatch):
+    """Moved, moved back, changed with the numbers and differentiated by them, against
+    the same step by step: read, written and kept in any places, one of two missing."""
+    lib, _, longest = library
+    monkeypatch.setattr(_composed, "_library", lambda device: _composed._entries(lib))
+    _rigid._planned.cache_clear()
+    r, g = random.Random(seed), torch.Generator().manual_seed(seed)
+    w = lambda *n: torch.randn(*n, dtype=torch.complex64, generator=g)  # noqa: E731
+    lengths = [1, 3, 4, 8, 12, 16] + [36, 100] * (longest > 12)
+    grid = tuple(r.choice(lengths) for _ in range(3))
+    grid = grid if max(grid) > 1 else (4, 1, 6)
+    kept = torch.rand(5, 1, generator=g) < 0.8  # a pass that moves nothing is none
+    kept[r.randrange(5)] = True
+    numbers, by = 0.1 * torch.randn(2, 5, 3, dtype=torch.float64, generator=g)
+    numbers, by = numbers * kept, by * kept if r.random() < 0.7 else by
+    two, back = what in (_rigid.TANGENT, _rigid.GRADIENT), what in (
+        _rigid.ADJOINT,
+        _rigid.GRADIENT,
+    )
+    K, phase = r.choice([None, 1, 3]), w(*grid) if r.random() < 0.5 else None
+    basis = None if K is None else w(K)
+    many = grid if K is None else (K, *grid)
+    volumes = [w(*grid) for _ in range(1 + two)]
+    images = [w(*many) for _ in range(1 + two)]
+    for lacks in (False, True) if two else (False,):
+        if lacks:
+            images[1 if what == _rigid.TANGENT else 0] = None
+        for ends in (False, True):
+            seen = []
+            for run in (_rigid._stepped, _rigid._by_passes):
+                work = [v.clone() for v in volumes]
+                more = {"by": by.clone()} if two else {}
+                if ends:
+                    kept = [None if v is None else v.clone() for v in images]
+                    more |= {"add" if back else "load": kept}
+                    more |= {"basis": basis, "phase": phase}
+                sizes = () if run is _rigid._stepped else (grid,)
+                assert run(numbers, *sizes, what, work, **more) is not False
+                seen.append([v for v in (kept if ends and back else work)])
+                seen[-1] += [more["by"]] if what == _rigid.GRADIENT else []
+            for want, got in zip(*seen, strict=True):
+                assert (want is None) == (got is None)
+                if want is not None:
+                    assert (got - want).abs().max() < 1e-5 * want.abs().max()
+
+
 @pytest.mark.parametrize("n", [16, 48, 128])
 @pytest.mark.parametrize(
     "stored",
@@ -1196,6 +1333,37 @@ def test_a_matrix_by_itself_is_a_pass(way, spatial, library, monkeypatch):
     M = mr.Mix(w, (3, 6, *spatial), axis=1)
     factors = [M if way == "A" else M.H]
     assert _checked(1, library[0], monkeypatch, factors=factors) is None
+
+
+@pytest.mark.parametrize("axis", [2, 3, 4])
+@pytest.mark.parametrize("K", [1, 2, 5])
+@pytest.mark.parametrize("stored", ["complex", "real"])
+@pytest.mark.parametrize("way", ["there", "back", "both", "there and back"])
+def test_a_basis_at_one_shot_goes_with_the_transform(
+    way, stored, K, axis, library, monkeypatch
+):
+    """Images are read as their sum, or their sum is added to each, by the pass of the
+    transform next to that."""
+    lib, _, longest = library
+    lead, grid = (2, 3), (4, 12 if longest > 12 else 6, 8)
+    g = torch.Generator().manual_seed(K + axis)
+    w = lambda *n: torch.randn(*n, dtype=torch.complex64, generator=g)  # noqa: E731
+    basis = w(1, K) if stored == "complex" else w(1, K).real
+    M = mr.Mix(basis, (lead[0], K, lead[1], *grid), axis=1)
+    one = (lead[0], 1, lead[1], *grid)
+    D, F = mr.Diagonal(w(*grid), one), FFT(one, (axis + 1,))
+    turns, E = mr.Diagonal(w(grid[axis - 2], *[1] * (4 - axis)), one), w(*grid)
+    factors = {
+        "there": [M, D, F],
+        "back": [F.H, D, M.H],
+        "both": [M, D, F, turns, F.H, D.H, M.H],
+        "there and back": [M, F, mr.Diagonal(E, one), F.H, M.H],
+    }[way]
+    assert _checked(3, lib, monkeypatch, factors=factors) is None
+    if longest > 12:  # a card has such kernels where phases follow from the place
+        op = _Compose(list(reversed(factors)), simple=True)
+        made = _composed.composed(op, torch.device("cpu"))
+        assert made.passes == made.parts
 
 
 @pytest.mark.parametrize("K, J, count", [(1, 3, 4), (5, 17, 9), (20, 33, 5)])

@@ -64,6 +64,18 @@ def _note(library: pathlib.Path, packed: str, own: str) -> None:
     _replaced(_beside(library, ".from"), lambda part: part.write_text(text))
 
 
+def content(library: pathlib.Path) -> str:
+    """The hash of a library's bytes; the largest are unpacked, and theirs is written
+    down beside them."""
+    try:
+        said, now = json.loads(_beside(library, ".from").read_text()), library.stat()
+        if (now.st_size, now.st_mtime_ns) == (said["size"], said["time"]):
+            return said["library"]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return _hash(library)
+
+
 def _state(library: pathlib.Path, packed: str) -> str:
     """Either "fits"; or "old", it came with another packed file; or "unknown", nobody
     wrote where it is from, or it was changed since."""

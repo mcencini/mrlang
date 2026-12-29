@@ -6,7 +6,8 @@ under runtime/cuda, and of the kernels that the compiler generates every N-th.
 
 A processor's build cannot see a function for the card that the host calls, as the marks
 are empty there, and versions differ in what they refuse.  Only the front ends run (for
-the card within ``cudafe++``), a second a file.  ``--fetch`` unpacks the parts of a
+the card within ``cudafe++``) and the host's compiler, without code, on what they leave
+it: some seconds a file.  ``--fetch`` unpacks the parts of a
 toolkit that this needs, some 100 MB; neither a card nor its driver is needed.
 """
 
@@ -72,6 +73,12 @@ def refused(toolkit: pathlib.Path, unit: pathlib.Path, work: pathlib.Path) -> st
             elif "cudafe++" in step or " -E " in step:
                 script.append(re.sub(r"/tmp/(?=tmpxft)", f"{own}/", step))
                 ran = ran or "cudafe++" in step
+                if stub := re.search(r'--stub_file_name "([^"]+)"', step):
+                    # What the card's compiler would write, which this does without.
+                    script.append(f"touch {shlex.quote(f'{own}/{stub[1]}')}")
+            elif re.search(r"cudafe1\.cpp\"? ", step):  # what the host's compiler gets
+                step = re.sub(r"/tmp/(?=tmpxft)", f"{own}/", step)
+                script.append(step.replace(" -c ", " -fsyntax-only -w ", 1))
         if not ran:
             return f"nvcc names no front end:\n{steps}"
         done = subprocess.run(

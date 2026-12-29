@@ -102,6 +102,11 @@ inline cudaError_t cudaMemset(void *to, int value, size_t n) {
   return std::memset(to, value, n), count_set(to, n), cudaSuccess;
 }
 #define cudaMemsetAsync(to, value, n, stream) cudaMemset(to, value, n)
+inline cudaError_t cudaMemset2DAsync(void *to, size_t next, int value, size_t row, size_t rows, cudaStream_t) {
+  for (size_t r = 0; r < rows; r++)
+    std::memset((char *)to + r * next, value, row);
+  return cudaSuccess;
+}
 inline cudaError_t cudaStreamWaitEvent(cudaStream_t, cudaEvent_t, unsigned) { return cudaSuccess; }
 inline cudaError_t cudaEventCreateWithFlags(cudaEvent_t *, unsigned) { return cudaErrorInvalidValue; }
 inline cudaError_t cudaEventRecord(cudaEvent_t e, cudaStream_t) { return *e = card_time, cudaSuccess; }
