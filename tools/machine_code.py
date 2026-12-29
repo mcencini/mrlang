@@ -177,9 +177,7 @@ def variants(text: str) -> dict[str, str]:
     found = {}
     for part in re.split(r"(?=^(?:\.\w+ )*\.entry )", text, flags=re.M)[1:]:
         name = re.search(r"\.entry (\w+)", part)[1]
-        body = re.sub(
-            r"BB\d+_|^\s*\.loc.*\n", "", part.partition("\n}")[0], flags=re.M
-        )
+        body = re.sub(r"BB\d+_|^\s*\.loc.*\n", "", part.partition("\n}")[0], flags=re.M)
         found[name] = hashlib.sha256(body.encode()).hexdigest()
     return found
 
@@ -321,9 +319,9 @@ def main() -> int:
             unit, part = job
             ours = unit.is_relative_to(ROOT / "runtime")
             here = [at / unit.relative_to(ROOT) if ours else unit for at in (new, old)]
-            now, before = [
+            now, before = (
                 (u, at / lines, part) for u, at in zip(here, (new, old), strict=True)
-            ]
+            )
             if not (a.against and here[1].exists()):  # the commit may not have it yet
                 return machine_code(*now), {}
             if expanded(*now) == expanded(*before):
