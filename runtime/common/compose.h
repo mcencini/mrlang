@@ -414,6 +414,12 @@ struct Maker {
     tokens = std::move(all.tokens);
     grid = std::move(all.grid);
     factor = all.factor;
+    for (size_t k = tokens.size(); k-- > 0 && tokens.size() > 1;) // where nothing moves
+      if (tokens[k].kind == Token::MOVE && tokens[k].moved.empty() && tokens[k].terms.empty() &&
+          tokens[k].before == tokens[k].after && grid[k] == grid[k + 1]) {
+        tokens.erase(tokens.begin() + std::ptrdiff_t(k));
+        grid.erase(grid.begin() + std::ptrdiff_t(k));
+      }
     cancel = cancel && cancelled();
     sampled();
     if (limits.tables)
