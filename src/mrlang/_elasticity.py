@@ -19,6 +19,12 @@ def elasticity(
     scalar or grid-shaped. The discrete inner product gives each site unit
     weight. Material stability is up to the caller.
     """
+    strain, stress = _isotropic_stress(grid, u, lam, mu)
+    energy = 0.5 * (strain.conj() * stress).real.sum()
+    return energy, grid.symmetric_gradient(stress, adjoint=True)
+
+
+def _lame(u, lam, mu):
     for c in (lam, mu):
         if (
             c.device != u.device
@@ -31,15 +37,16 @@ def elasticity(
         if c.ndim and c.shape != u.shape[1:]:
             raise ValueError("Lamé parameters must be scalar or grid-shaped")
 
+
+def _isotropic_stress(grid, u, lam, mu):
+    _lame(u, lam, mu)
     strain = grid.symmetric_gradient(u)
     n = len(grid.axes)
     # The first n entries are the diagonal. The packed shear components
     # already include sqrt(2), so their product counts both off-diagonals.
     pressure = lam * strain[:n].sum(0)
     shear = 2 * mu * strain
-    stress = torch.cat((shear[:n] + pressure, shear[n:]))
-    energy = 0.5 * (strain.conj() * stress).real.sum()
-    return energy, grid.symmetric_gradient(stress, adjoint=True)
+    return strain, torch.cat((shear[:n] + pressure, shear[n:]))
 
 
 def anisotropic(
@@ -142,6 +149,48 @@ def anisotropic_equilibrium(
     Require positive, strictly dominant material diagonals and a
     positive shift. Check the original residual on every implicit solve.
     """
+    return _equilibrium(grid, load, (stiffness,), _stress, shift, iters, tol)
+
+
+def isotropic_equilibrium(
+    grid: GridDifferences,
+    load: torch.Tensor,
+    lam: torch.Tensor,
+    mu: torch.Tensor,
+    *,
+    shift: torch.Tensor,
+    iters: int,
+    tol: float,
+) -> torch.Tensor:
+    """Implicit shifted solve with scalar or spatial isotropic Lamé moduli.
+
+    Check shear and volumetric eigenvalues directly in the material basis.
+    This includes semidefinite materials because the shift is positive.
+    """
+    return _equilibrium(grid, load, (lam, mu), _isotropic_stress, shift, iters, tol)
+
+
+def _dominant(grid, load, stiffness):
+    from ._differences import _AllValid
+
+    n = _material(grid, load, stiffness)
+    # Gershgorin test on each packed symmetric material matrix. Accumulate
+    # one off-diagonal row at a time and leave room for rounding the sum.
+    c = stiffness.detach()
+    for i in range(n):
+        diag = i * (2 * n - i + 1) // 2
+        radius = torch.zeros_like(c[0], dtype=torch.float64)
+        for j in range(n):
+            if i != j:
+                row, col = sorted((i, j))
+                index = row * (2 * n - row + 1) // 2 + col - row
+                radius = radius + c[index].abs()
+        bound = radius * (1 + 2 * n * torch.finfo(torch.float64).eps)
+        if not bool(_AllValid.apply(torch.isfinite(c[diag]) & (c[diag] > bound))):
+            raise ValueError("need positive, strictly dominant stiffness diagonals")
+
+
+def _equilibrium(grid, load, material, stress, shift, iters, tol):
     from ._autograd import outside_transforms, plain_tensor
     from ._differences import _AllValid, _spacing
     from ._func_cg import _Solve
@@ -171,40 +220,36 @@ def anisotropic_equilibrium(
         > 1
     ):
         raise NotImplementedError("equilibrium supports one forward level")
-    n = _material(grid, load, stiffness)
     if not bool(_AllValid.apply(torch.isfinite(shift) & (shift >= bounds.tiny))):
         raise ValueError("need a positive normal-range shift")
-    # Gershgorin test on each packed symmetric material matrix. Accumulate
-    # one off-diagonal row at a time and leave room for rounding the sum.
-    c = stiffness.detach()
-    for i in range(n):
-        diag = i * (2 * n - i + 1) // 2
-        radius = torch.zeros_like(c[0], dtype=torch.float64)
-        for j in range(n):
-            if i != j:
-                row, col = sorted((i, j))
-                index = row * (2 * n - row + 1) // 2 + col - row
-                radius = radius + c[index].abs()
-        bound = radius * (1 + 2 * n * torch.finfo(torch.float64).eps)
-        if not bool(_AllValid.apply(torch.isfinite(c[diag]) & (c[diag] > bound))):
-            raise ValueError("need positive, strictly dominant stiffness diagonals")
+    grid._check(load, len(grid.axes))
+    if stress is _isotropic_stress:
+        _lame(load, *material)
+        lam, mu = (v.detach().double() for v in material)
+        bulk = len(grid.axes) * lam + 2 * mu
+        valid = torch.isfinite(bulk) & (bulk >= 0) & (mu >= 0)
+        if not bool(_AllValid.apply(valid)):
+            raise ValueError("need finite nonnegative shear and bulk moduli")
+    else:
+        _dominant(grid, load, *material)
     h = _spacing(grid.spacing, len(grid.boundary), torch.float32)
     axes, boundary, scheme = grid.axes, grid.boundary, grid.scheme
 
     def evaluate(x, weights):
-        c, spacing = weights
+        *coefficients, spacing = weights
         geometry = GridDifferences(
             axes, spacing=spacing, boundary=boundary, scheme=scheme
         )
-        return _Stiffness(geometry, x.shape, c)(x)
+        _, sigma = stress(geometry, x, *coefficients)
+        return geometry.symmetric_gradient(sigma, adjoint=True)
 
     with outside_transforms():
-        fixed = tuple(plain_tensor(v).detach() for v in (stiffness, h))
+        fixed = tuple(plain_tensor(v).detach() for v in (*material, h))
 
     def normal(x):
         return evaluate(x, fixed)
 
     normal.ishape = tuple(load.shape)
     return _Solve.apply(
-        load, shift, normal, evaluate, (iters, tol, 1, None), stiffness, h
+        load, shift, normal, evaluate, (iters, tol, 1, None), *material, h
     )

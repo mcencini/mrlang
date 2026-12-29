@@ -34,6 +34,10 @@ class CompileError(RuntimeError):
     """An operator form could not be compiled, or the compiler is not installed."""
 
 
+class NotOneKernel(CompileError):
+    """A form that the compiler has no kernel for: it takes several steps."""
+
+
 def symbol(text: str, even: bool) -> str:
     """The name of the kernel for a form.  ``even``: compiled on the promise
     that centered FFTs only see even sizes (centering folded into passes)."""
@@ -56,7 +60,9 @@ def tool(env: str, *candidates: str) -> str:
 def run(cmd: list[str]) -> None:
     result = subprocess.run(cmd, capture_output=True, text=True)
     if result.returncode != 0:
-        raise CompileError(
+        # What LowerToLinalg.cpp says of a form with a part that it does not know.
+        unknown = "not built from mri ops this pass" in result.stderr
+        raise (NotOneKernel if unknown else CompileError)(
             f"{pathlib.Path(cmd[0]).name} failed:\n{result.stderr.strip()}"
         )
 

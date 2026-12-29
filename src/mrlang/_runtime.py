@@ -19,7 +19,7 @@ from . import _fft, _packed
 from ._compile import (
     CPU_LEVELS,
     WAVELET_NAMES,
-    CompileError,
+    NotOneKernel,
     build_library,
     host_target,
     leveled,
@@ -33,6 +33,8 @@ _RUNTIMES: dict[str, ctypes.CDLL] = {}
 _CATALOGS: dict[tuple[str, bool], list[ctypes.CDLL]] = {}
 _JIT: dict[str, ctypes.CDLL] = {}
 _JIT_COMPILES = 0
+#: Forms that the compiler was asked for and has no kernel for.
+_SEVERAL_STEPS: set[str] = set()
 _LEVEL: str | None = None
 _SUFFIX = host_target().suffix
 # Load now, symbols visible to libraries loaded later (Windows has no flags).
@@ -819,11 +821,11 @@ def kernel(
     name = symbol(text, even)
     known = _libraries(kind, double)
     fn = next((f for c in known if (f := getattr(c, name, None))), None)
-    if fn is None and jit_enabled():
+    if fn is None and jit_enabled() and name not in _SEVERAL_STEPS:
         try:
             fn = _jit(text, even, kind)
-        except CompileError:
-            raise
+        except NotOneKernel:  # as without the compiler: runs of its factors, or passes
+            _SEVERAL_STEPS.add(name)
     if fn is not None:
         fn.restype = None
     if not double and kind == "cuda" and "mri.dwt" in text and "mri.fft" not in text:

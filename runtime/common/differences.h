@@ -37,22 +37,12 @@ template <int D, bool Pairs = false> struct Near {
   int along; // the axis of the pairs, or -1
 
   MRLANG_HD Near() : along(-1) {}
-  /// Entry i lies `within` a run of size * stride entries along axis k.
-  MRLANG_HD void lies(int k, int64_t within, const Grid &grid) {
-    const int64_t stride = grid.stride[k], run = grid.size[k] * stride;
-    ahead[k] = within + stride < run ? stride : stride - run;
-    behind[k] = within >= stride ? -stride : run - stride;
-    mark(k, grid);
-  }
   MRLANG_HD void set(int k, int64_t at, const Grid &grid) {
     const int64_t size = grid.size[k], stride = grid.stride[k];
     ahead[k] = at + 1 < size ? stride : -at * stride;
     behind[k] = at ? -stride : (size - 1) * stride;
-    mark(k, grid);
-  }
-  MRLANG_HD void mark(int k, const Grid &grid) {
     scale[k] = real(grid.scale[k]);
-    if (Pairs && grid.stride[k] == 1)
+    if (Pairs && stride == 1)
       along = k;
   }
   /// The neighbours of entry i of x along axis k, of an array or what is read like one
