@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import math
+import weakref
 from typing import NamedTuple
 
 import torch
@@ -29,12 +30,43 @@ class LeastSquaresResult(NamedTuple):
     state_bytes: int
 
 
+def _sources(a):
+    # as_given can construct a fresh view for a broadcast weight. Check
+    # the underlying source without materializing its expanded tensor.
+    for factor in a._factors():
+        op = factor.op if type(factor) is _Adjoint else factor
+        if type(op) is FFT:
+            continue
+        if type(op) is NUFFT:
+            yield op.traj
+            continue
+        spread = vars(op).get("_spread")
+        w = vars(op).get("weights")
+        if spread is not None and (w is None or w is spread._full):
+            yield spread.compact
+        else:
+            yield w
+
+
+def _bindings(a):
+    return tuple(weakref.ref(w) for w in _sources(a))
+
+
+def _check_bindings(a, bindings):
+    current = tuple(_sources(a))
+    if len(current) != len(bindings) or any(
+        ref() is not w or w is None for ref, w in zip(bindings, current, strict=True)
+    ):
+        raise RuntimeError("encoding tensor replaced, construct a fresh operator")
+
+
 class _DataSolution(torch.autograd.Function):
     """Derivative of the unique damped minimizer for a fixed encoding."""
 
     @staticmethod
     def forward(ctx, b, x, a, options, *weights):
         ctx.a, ctx.options = a, options
+        ctx.bindings = _bindings(a)
         ctx.save_for_backward(*weights)
         return x.view_as(x)
 
@@ -42,6 +74,7 @@ class _DataSolution(torch.autograd.Function):
     def backward(ctx, g):
         # Unpack before the solve to check saved weight versions.
         weights = ctx.saved_tensors
+        _check_bindings(ctx.a, ctx.bindings)
         # A (Aᴴ A + d² I)⁻¹ = (A Aᴴ + d² I)⁻¹ A.
         grad = least_squares(ctx.a.H, g, **ctx.options).x
         return (grad, None, None, None, *(None for _ in weights))

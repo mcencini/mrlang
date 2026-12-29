@@ -193,7 +193,10 @@ warmups. A saving per acquisition must cover this cost over future uses.
 The plan pins the method and numerical settings. It retains the operator,
 with no cached images or factorization. It checks CPU thread count,
 explicit memory budget and PyTorch weight versions before each solve.
-Keep the operator fixed. Replacing tensors, modifying storage outside
+Replay and implicit backward also check source tensor identity. A new
+weight can have the same version counter as the original. Construct a
+fresh operator when replacing weights or a trajectory and retune any
+plan. Keep the operator fixed. Modifying storage outside
 PyTorch or changing system load can invalidate timings. Retune when the
 acquisition distribution changes. A replay that misses the target raises
 and never silently changes methods. Existing auto and pinned calls have
