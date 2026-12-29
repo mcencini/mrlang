@@ -64,7 +64,7 @@ def observations(rows):
             or row["level"] != "plan"
             or row["decision"] != "formula"
             or audited["missing"]
-            or row.get("wrong_results")
+            or row.get("wrong_results") != {}
             or case["seed"] in cases
         ):
             raise ValueError("need unique complete numerically valid CPU decisions")

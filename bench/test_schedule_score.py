@@ -40,7 +40,10 @@ class Score(unittest.TestCase):
         self.assertEqual(metrics["fitted"]["worst_loss"], 0)
 
     def test_refuse_incomplete_or_inconsistent(self):
+        unchecked = trace()
+        del unchecked["wrong_results"]
         for rows in (
+            [unchecked],
             [],
             [trace(), trace()],
             [trace(), dict(trace(2), case=dict(seed=2, threads=4))],
