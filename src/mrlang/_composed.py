@@ -24,6 +24,7 @@ from ._linop import (
     Mix,
     Multiply,
     Pad,
+    Ramp,
     RealPart,
     _Adjoint,
     _once,
@@ -33,7 +34,7 @@ from ._linop import (
 
 #: ``Factor::Kind`` of compose.h.
 WEIGHTS, MATRIX, TRANSFORM, RESIZE, REAL, VIEW = range(6)
-ORDER, SCALE, TERMS, END, ROLL, GATHER = range(6, 12)
+ORDER, SCALE, TERMS, END, ROLL, GATHER, RAMP = range(6, 13)
 CENTRED, CORNER, PACKED, BLENDED = 1, 2, 4, 8
 #: ``Number`` of compose.h.
 NUMBERS = {torch.complex64: 0, torch.float32: 2, torch.bfloat16: 3}
@@ -158,6 +159,12 @@ def _records(f: LinearOperator, device, held: list) -> list[list[int]] | None:
         ]
         steps.insert(1, _record(TRANSFORM, adjoint, *shapes, axes=axes))
         return steps[::-1] if adjoint else steps
+    if type(f) is Ramp:
+        rows = sum(len(_rows(g)) for g in held if type(g) is Ramp)
+        held.append(f)  # what it moves by is told with every run
+        step = [int(f.numbers.dim() == 2)]
+        ramp = _record(RAMP, adjoint, *shapes, weights=(0, rows, step), axis=f.axis)
+        return [ramp]
     if type(f) is Pad and not (f.wraps and not f.corner):
         return [_record(RESIZE, adjoint, *shapes, flags=CORNER if f.corner else 0)]
     if type(f) is RealPart:
@@ -187,6 +194,10 @@ def _records(f: LinearOperator, device, held: list) -> list[list[int]] | None:
         value = f.value.conjugate() if adjoint else f.value
         return [_scaled(value, f.oshape, device, held)]
     return None
+
+
+def _rows(ramp: Ramp) -> torch.Tensor:
+    return ramp.numbers.reshape(-1, 3)
 
 
 def _kept(f, w, device, held: list) -> list[list[int]] | None:
@@ -399,6 +410,9 @@ def _entries(lib):
     lib.mrlang_lines_any.restype = ctypes.c_void_p
     lib.mrlang_lines_any_run.argtypes = [*[ctypes.c_void_p] * 3, ctypes.c_int]
     lib.mrlang_lines_any_drop.argtypes = [ctypes.c_void_p]
+    numbers = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64]
+    lib.mrlang_lines_any_numbers.argtypes = numbers
+    lib.mrlang_lines_any_numbers.restype = None
     lib.mrlang_lines_any_drop.restype = None
     return lib
 
@@ -423,6 +437,14 @@ class Composed(LinearOperator):
         self.op, self.ishape, self.oshape = bare(op), op.ishape, op.oshape
         self._passes, self._lib, self._held = _Passes(lib, passes[0]), lib, held
         self.parts, self.passes, self.work, self.launches, self.moved = passes[1:]
+        if ramps := [_rows(f) for f in held if type(f) is Ramp]:
+            self.moves(torch.cat([n.cpu() for n in ramps]))
+
+    def moves(self, numbers: torch.Tensor) -> None:
+        """The ``(ramps, 3)`` numbers of the ramps, in the order they are applied, for
+        the runs from now on: other poses need no new passes."""
+        given = numbers.to("cpu", torch.float64).contiguous()
+        self._lib.mrlang_lines_any_numbers(self._passes.at, given.data_ptr(), len(given))
 
     def _factors(self) -> list[LinearOperator]:
         return [self]

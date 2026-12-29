@@ -25,6 +25,10 @@ MRLANG_KINDS(any_strided, mrlang_lines::AnyRising<0>)
 MRLANG_KINDS(any_strided, mrlang_lines::AnyRising<1>)
 MRLANG_KINDS(any_round, mrlang_lines::AnyRoundBetween<0>)
 MRLANG_KINDS(any_round, mrlang_lines::AnyRoundBetween<1>)
+MRLANG_KINDS(any_round, mrlang_lines::AnyShear<0>)
+MRLANG_KINDS(any_round, mrlang_lines::AnyShear<1>)
+MRLANG_KINDS(any_row_round, mrlang_lines::AnyRowRound<mrlang_lines::Weighing>)
+MRLANG_KINDS(any_row_round, mrlang_lines::AnyRowRound<mrlang_lines::Moving>)
 MRLANG_KINDS(any_inner, mrlang_lines::Crossing)
 MRLANG_KINDS(any_inner, mrlang_lines::Weighing)
 MRLANG_KINDS(any_mixed, mrlang_lines::Mixed<0>)
@@ -102,6 +106,101 @@ void times(const cplx* x, const char* w, size_t s, unsigned kind, cplx* y, size_
 	}
 }
 
+/* y = x exp(-2 pi i f t) for n neighbours from a place on, or added to y.  Along the row t
+ * goes on by equal steps, or f does up to where it begins below zero: what turns one value
+ * turns the next by as much more, from numbers in double precision every so many. */
+template <bool ADDS>
+static void move(const Moving& m, unsigned a, unsigned b, unsigned c, const cplx* x, cplx* y, size_t n, float h)
+{
+	enum { W = 16 };
+
+	const double k0 = (double)m.k0, k1 = (double)m.k1, k2 = (double)m.k2;
+	const double line = k0 * ((0 == m.axis) ? 1. : (double)a) + k1 * ((1 == m.axis) ? 1. : (double)b);	/* but for the last axis */
+
+	for (size_t begin = 0, end; begin < n; begin = end) {
+
+		double at, by;
+
+		end = n;
+
+		if (2 == m.axis) {
+
+			const size_t f = c + begin, half = (m.P + 1) / 2;
+
+			if (f < half)
+				end = std::min(n, half - c);
+
+			by = line + k2;
+			at = by * (double)m.frequency((unsigned)f);
+
+		} else {
+
+			const double f = (double)m.frequency((0 == m.axis) ? a : b);
+
+			by = f * k2;
+			at = f * line + by * (double)(c + begin);
+		}
+
+		at *= -2. * M_PI;
+		by *= -2. * M_PI;
+
+		double re = cos(at), im = sin(at);
+		const double cw = cos(by * W), sw = sin(by * W), c1 = cos(by), s1 = sin(by);
+		alignas(64) float t_re[W], t_im[W];
+
+		for (double r = 1., i = 0., k = 0; k < W; k++) {
+
+			t_re[(int)k] = (float)r;
+			t_im[(int)k] = (float)i;
+
+			const double next = r * c1 - i * s1;
+
+			i = r * s1 + i * c1;
+			r = next;
+		}
+
+		for (size_t k = begin; k < end; k += W) {
+
+			const float u = h * (float)re, v = h * (float)im;
+			const unsigned some = (unsigned)std::min(end - k, (size_t)W);
+			const float* from = (const float*)(x + k);
+			float* to = (float*)(y + k);
+			const auto run = [&](unsigned many) __attribute__((always_inline)) {
+
+				MRLANG_LANES
+				for (unsigned w = 0; w < many; w++) {
+
+					const float p = u * t_re[w] - v * t_im[w], q = u * t_im[w] + v * t_re[w];
+					const float xr = from[2 * w], xi = from[2 * w + 1];
+
+					to[2 * w] = (ADDS ? to[2 * w] : 0.f) + (xr * p - xi * q);
+					to[2 * w + 1] = (ADDS ? to[2 * w + 1] : 0.f) + (xr * q + xi * p);
+				}
+			};
+
+			if (W == some)
+				run(W);
+			else
+				run(some);
+
+			const double next = re * cw - im * sw;
+
+			im = re * sw + im * cw;
+			re = next;
+		}
+	}
+}
+
+/* `v` with the weights of image `image` from a place on, into `to`, or added to it. */
+template <bool ADDS>
+static void put_on(const Listed& f, unsigned image, unsigned a, unsigned b, unsigned c, const cplx* v, cplx* to, size_t n, float h = 1.f)
+{
+	if (compose::PHASES == f.kind)
+		move<ADDS>(Moving(f), a, b, c, v, to, n, h);
+	else
+		times<ADDS>(v, f.w + (ptrdiff_t)image * f.step + (size_t)compose::bytes_of(f.kind) * f.at(a, b, c), f.s2, f.kind, to, n, h);
+}
+
 /* The weights of a list over a run of a row, on the way from `v` to `to`, which may be `v`. */
 static void weigh(const List& l, unsigned image, unsigned a, unsigned b, unsigned c, const cplx* v, cplx* to, size_t n)
 {
@@ -114,7 +213,7 @@ static void weigh(const List& l, unsigned image, unsigned a, unsigned b, unsigne
 		if (compose::AS_IT_IS == f.kind)
 			continue;
 
-		times<false>(v, f.w + (ptrdiff_t)image * f.step + (size_t)compose::bytes_of(f.kind) * f.at(a, b, c), f.s2, f.kind, to, n);
+		put_on<false>(f, image, a, b, c, v, to, n);
 		v = to;
 	}
 
@@ -206,9 +305,9 @@ void AnyLine<AX>::store_many(size_t g, size_t n, const cplx* v) const
 	if ((1 == out.w.n) && (compose::AS_IT_IS != out.w.f0.kind) && (0.f == scale.y) && (k.n > 0)) {
 
 		const Listed& f = out.w.f0;
-		const auto put = (0 != out.adds) ? times<true> : times<false>;
+		const auto put = (0 != out.adds) ? put_on<true> : put_on<false>;
 
-		put(v + k.before, f.w + (size_t)compose::bytes_of(f.kind) * f.at(k.a, k.b, k.c), f.s2, f.kind, out.p + out.at(k.a, k.b, k.c), k.n, scale.x);
+		put(f, 0, k.a, k.b, k.c, v + k.before, out.p + out.at(k.a, k.b, k.c), k.n, scale.x);
 		return;
 	}
 
@@ -620,7 +719,7 @@ __attribute__((always_inline)) inline void ask(const List& l, unsigned item, uns
 		const Listed& f = *all[k];
 		const size_t size = (size_t)compose::bytes_of(f.kind);
 
-		if (1 == f.s2)
+		if ((1 == f.s2) && (compose::PHASES != f.kind))
 			ask(f.w + (ptrdiff_t)item * f.step + size * f.at(a, b, c), n * size);
 	}
 }
@@ -630,10 +729,7 @@ static void add_weighed(const List& l, unsigned item, unsigned a, unsigned b, un
 {
 	if (1 == l.n) {
 
-		const Listed& f = l.f0;
-		const char* const w = f.w + (ptrdiff_t)item * f.step + (size_t)compose::bytes_of(f.kind) * f.at(a, b, c);
-
-		times<true>(x, w, f.s2, f.kind, y, n);
+		put_on<true>(l.f0, item, a, b, c, x, y, n);
 		return;
 	}
 
@@ -839,7 +935,8 @@ static bool each(const AnyEach& op, const AnyEach& next, Beside beside, const si
 
 #endif
 
-static bool list(const std::vector<compose::Weight>& w, List* l)
+/* `numbers`: three for each row of what `compose::Phase` names. */
+static bool listed(const std::vector<compose::Weight>& w, const std::vector<double>& numbers, List* l)
 {
 	*l = List{};
 	l->n = (unsigned)w.size();
@@ -849,8 +946,21 @@ static bool list(const std::vector<compose::Weight>& w, List* l)
 
 	Listed* const all[] = { &l->f0, &l->f1, &l->f2, &l->f3 };
 
-	for (size_t k = 0; k < w.size(); k++)
-		*all[k] = Listed{ w[k].data, (ptrdiff_t)w[k].step, (unsigned)w[k].s[0], (unsigned)w[k].s[1], (unsigned)w[k].s[2], w[k].number };
+	for (size_t k = 0; k < w.size(); k++) {
+
+		if (compose::PHASES != w[k].number) {
+
+			*all[k] = Listed{ w[k].data, (ptrdiff_t)w[k].step, (unsigned)w[k].s[0], (unsigned)w[k].s[1], (unsigned)w[k].s[2], w[k].number };
+			continue;
+		}
+
+		const size_t row = 3 * (size_t)w[k].phase.row;
+
+		if (row + 3 > numbers.size())
+			return false;
+
+		*all[k] = Moving(w[k].phase, numbers.data() + row);
+	}
 
 	return true;
 }
@@ -1125,6 +1235,52 @@ static bool round_trip(const AnyLine<AX>& op, const List& middle, const Geom& m,
 }
 #endif
 
+#ifdef MRLANG_LINES_LIBRARY
+/* The same along the last axis, some rows in a thread's cache. */
+static bool row_trip(const AnyLine<2>& op, const List& middle, size_t rows, size_t plane, unsigned P, bool centred)
+{
+	const size_t T = std::max((size_t)1, (size_t)16384 / P);
+
+	over_threads((rows + T - 1) / T, [&](size_t begin, size_t end) {
+
+		const Lent tile(T * P);
+		const int64_t strides[2] = { (int64_t)P, 1 };
+
+		for (size_t u = begin; u < end; u++) {
+
+			const size_t first = u * T, some = std::min(rows - first, T);
+			const int64_t shape[2] = { (int64_t)some, (int64_t)P };
+			const auto sign = [&](cplx* row) {
+
+				for (unsigned j = 1; centred && (j < P); j += 2)
+					row[j] = cscale(row[j], -1.f);
+			};
+
+			for (size_t r = 0; r < some; r++) {
+
+				op.load_many((first + r) * P, P, tile.p + r * P);
+				sign(tile.p + r * P);
+			}
+
+			mrlang_cpu_fft_strided_f32(tile.p, 2, shape, strides, 2, 1, 1., 1);
+
+			for (size_t r = 0; r < some; r++)
+				weigh(middle, 0, (unsigned)((first + r) / plane), (unsigned)((first + r) % plane), 0, tile.p + r * P, P);
+
+			mrlang_cpu_fft_strided_f32(tile.p, 2, shape, strides, 2, 0, 1., 1);
+
+			for (size_t r = 0; r < some; r++) {
+
+				sign(tile.p + r * P);
+				op.store_many((first + r) * P, P, tile.p + r * P);
+			}
+		}
+	});
+
+	return true;
+}
+#endif
+
 struct Any {
 
 	std::vector<compose::Factor> factors;
@@ -1133,10 +1289,19 @@ struct Any {
 	compose::Strip strip;	/* the first of the strips that a thread takes through all passes */
 	std::vector<std::vector<int64_t>> own;	/* a processor's parts by the images they write to */
 	std::vector<compose::Planes> planes;	/* for a card, which may take them a plane at a time */
+	std::vector<double> numbers;	/* of the weights that follow from their place, of the next run */
+
+	bool list(const std::vector<compose::Weight>& w, List* l) const { return listed(w, numbers, l); }
+
+	/* Whether an array lies in the output, which is written anew then. */
+	bool lodges(bool keep) const { return (plan.lodged >= 0) && !keep && !strip.any(); }
 
 	/* Entries of working memory. */
-	int64_t held(void) const
+	int64_t held(bool keep = false) const
 	{
+		if (lodges(keep))
+			return plan.beside;
+
 		int64_t items = 1;
 
 		for (const compose::Group& group : groups)
@@ -1162,7 +1327,8 @@ struct Any {
 					box[d] = strip.n[d];
 
 			const size_t size = (size_t)(box[0] * box[1] * box[2]);
-			cplx* const base = own ? work + strip.held(part.arrays[at.array].offset) : (0 == k) ? (cplx*)src + plan.reads : dst + plan.writes;
+			const bool lodged = own && !adds && (at.array == plan.lodged) && lodges(adds) && (strip.whole || !strip.any());
+			cplx* const base = lodged ? dst + plan.writes : own ? work + strip.held(part.arrays[at.array].offset) : (0 == k) ? (cplx*)src + plan.reads : dst + plan.writes;
 
 			const compose::Triple& begin = (0 == k) ? p.first : p.then;
 
@@ -1474,6 +1640,16 @@ struct Any {
 #ifdef MRLANG_LINES_LIBRARY
 				return round_trip(line, middle, m, P, rows);
 #else
+				if ((1 == middle.n) && (compose::PHASES == middle.f0.kind)) {
+
+					using Shear = AnyShear<decltype(line)::axis>;
+
+					const Moving moves(middle.f0);
+					const auto ops = many(Shear{ line, moves }, Shear{ { other[0], other[1], d1, d2, scale, 0 }, moves }, beside);
+
+					return by_length(l, [&](auto l) { return launch_any_round(m, l, ops, s, rows, answer, 1u, side[1].adds, side[0].p == other[0].p); });
+				}
+
 				constexpr int AX = decltype(line)::axis;
 				Weighing weights{ middle, {}, { 1.f, 0.f }, 0 }, others = weights;	/* the scale is the store's */
 
@@ -1495,6 +1671,29 @@ struct Any {
 					     : launch(AnyRound<AX>{ line, weights });
 #endif
 			};
+
+			if (2 == p.axis) {
+
+				const AnyLine<2> line{ side[0], side[1], d1, d2, scale, 0 };
+#ifdef MRLANG_LINES_LIBRARY
+				return row_trip(line, middle, d[0] * d[1], d[1], P, p.centred);
+#else
+				const AnyLine<2> then{ other[0], other[1], d1, d2, scale, 0 };
+				const auto rows = [&](auto mid, auto beyond) {
+
+					using Op = AnyRowRound<decltype(mid)>;
+
+					const auto ops = many(Op{ line, mid }, Op{ then, beyond }, beside);
+
+					return by_length(l, [&](auto l) { return launch_any_row_round(d[0] * d[1], d[1], l, ops, s, p.centred ? 1u : 0u); });
+				};
+
+				if ((1 == middle.n) && (compose::PHASES == middle.f0.kind))
+					return rows(Moving(middle.f0), Moving(middle.f0));
+
+				return rows(Weighing{ middle, {}, { 1.f, 0.f }, 0 }, Weighing{ beyond, {}, { 1.f, 0.f }, 0 });
+#endif
+			}
 
 			return (0 == p.axis) ? round(AnyLine<0>{ side[0], side[1], d1, d2, scale, 0 }, d[1])
 					     : round(AnyLine<1>{ side[0], side[1], d1, d2, scale, 0 }, d[0]);
@@ -1812,7 +2011,7 @@ struct Any {
 	{
 		const compose::Part& part = plan.parts[(size_t)groups.back().first];
 		const compose::Pass& p = part.passes.back();
-		const bool line = ((compose::Pass::LINE == p.kind) && (2 != p.axis)) || (compose::Pass::ROUND == p.kind);
+		const bool line = ((compose::Pass::LINE == p.kind) && (2 != p.axis)) || ((compose::Pass::ROUND == p.kind) && (2 != p.axis));
 
 		return (1 == plan.outputs) && !plan.clears && (0 == plan.writes) && (p.out == plan.output) && (0 == p.store.table.many) && (0 == p.load.table.many)
 			&& (compose::Place::OUTPUT == p.store.array) && (line || ((compose::Pass::SIDE == p.kind) && !p.forward));
@@ -2321,7 +2520,7 @@ struct Any {
 			return ran(1 == went);
 		}
 #endif
-		cplx* const work = (cplx*)scratch(0, sizeof(cplx) * (size_t)std::max(held(), (int64_t)1));
+		cplx* const work = (cplx*)scratch(0, sizeof(cplx) * (size_t)std::max(held(keep), (int64_t)1));
 
 		if (nullptr == work)
 			return 2;
@@ -2397,7 +2596,7 @@ static constexpr std::array<int64_t, 2> (*cut)(const compose::Triple&) = nullptr
  * `why` why there are none. */
 extern "C" void* mrlang_lines_any(const compose::Factor* factors, int64_t count, int64_t* found, const char** why)
 {
-	std::unique_ptr<Any> any(new (std::nothrow) Any{ { factors, factors + count }, {}, {}, {} });
+	std::unique_ptr<Any> any(new (std::nothrow) Any{ { factors, factors + count }, {}, {}, {}, {}, {}, {} });
 
 	if (!any)
 		return nullptr;
@@ -2444,6 +2643,12 @@ extern "C" void* mrlang_lines_any(const compose::Factor* factors, int64_t count,
 extern "C" int mrlang_lines_any_run(const void* any, const void* src, void* dst, int adds)
 {
 	return static_cast<const Any*>(any)->run((const cplx*)src, (cplx*)dst, 0 != adds);
+}
+
+/* The numbers of `Factor::RAMP`, three a row, for the runs from now on. */
+extern "C" void mrlang_lines_any_numbers(void* any, const double* numbers, int64_t rows)
+{
+	static_cast<Any*>(any)->numbers.assign(numbers, numbers + 3 * rows);
 }
 
 extern "C" void mrlang_lines_any_drop(void* any) { delete static_cast<Any*>(any); }
