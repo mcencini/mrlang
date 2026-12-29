@@ -76,3 +76,62 @@ for n in 1 4; do
 done
 python -m unittest bench.test_schedule_fold_trace
 ```
+
+## What the two outer folds repeat
+
+Count a sample once each time it contributes to a reduction or receives an
+expanded value. For eight coils there are 8 × 66 × 128 × 128 = 8,650,752
+complex samples per outer direction. The middle fold works on half that
+grid in each direction. Thus the outer pair handles twice as many samples
+as the middle pair, yet its measured time on one thread was 15.2–16.6
+times as long. The outer pair also executes six times as many `fold_run`
+bodies. The middle call handles both directions at 1,408 places per strip,
+while each outer call visits 64 × 66 places in just one direction.
+
+The shifted trace has one coil per item group. In `any.cu` at 4b62956a,
+`strips` runs each group through the strip before moving to the next.
+For each coil the outer passes read the input and update the output over
+the same spatial region. In complex64 a whole image is 8.25 MiB. Across
+coils the logical input reads and output writes are 66 MiB each, plus
+57.75 MiB of output reads for seven additions when the first coil
+overwrites. Map reads account for another 66 MiB each way. A 16-wide
+strip touches 128 contiguous bytes of a 1,024-byte row at a time. The
+two samples meeting at a short place lie 64 such rows apart. In
+`fold_run`, looking eight samples ahead advances four items for a pair,
+so the prefetch guard fails on these single-item calls. These counts
+describe source accesses. Cache hits, write allocation and actual memory
+bandwidth were not measured.
+
+The [listed symbol](data/cpu-routes-404.jsonl) for this input,
+`mrlang_k_00ea5ef12c91c15b7c19`, calls `fold_normal` in
+`runtime/cuda/lines/fold.cuh`. Its CPU path `folded_host` partitions the
+22 independent groups of three partitions, keeping the full length-64
+transform within each task. For 3 × 2 × 64 = 384 places its 512 KiB
+sizing formula gives chunks of 56, 56 and 16 readout positions, or 66
+tasks. `FoldedPiece::take` loads and phases the input once into local
+storage. The coil loop accumulates locally and `put_down` writes the
+result once. This still moves data through scratch and reads the maps,
+but it moves repeated input and output access into a compact tile. A
+general search candidate is to tile independent groups identified from
+the fold tables along with the untouched readout. Require disjoint
+outputs, complete transform lines and the same coil reduction order.
+
+### First counter to add
+
+Check the expansion branch in `fold_run` before attributing the loss to
+the FFT or choosing a tile size. The direct store requires an empty
+`f.out.w` list. A phase in addition to the coil map can leave a weight
+there after `shared`. On the scratch path the first item clears
+`p.n * MRLANG_FOLD_RUN` complex entries, then uses only `some` entries
+at each sample offset. With two samples and a capacity of 256 this
+clears 4,096 bytes per run for 512 or 256 active bytes. **If every outer
+expansion takes that path**, cumulative clears would total 528 MiB at
+one thread and 1,056 MiB at four, for 66 MiB of active entries in either
+case. The same small buffer can be reused many times.
+
+The trace lacks the direct-store flag. Count scratch-path runs, cleared
+bytes and active bytes separately. If confirmed, compare initializing
+only the active spans with the current full clear while holding the plan
+fixed. Check accumulation, conjugation, uneven final chunks and numerical
+agreement before timing. This tests a general code generation change
+independently of the search over group and strip layouts.
