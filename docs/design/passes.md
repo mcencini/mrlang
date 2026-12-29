@@ -166,6 +166,13 @@ order of the images) and nothing about encodings.
   each). It then writes the acquired lines alone, and on the way back reads those alone: no launch that
   clears the grid, none that scatters. That is one more way by its name (`line1>`, `<line1`), not one that
   the rules take (`Limits::holes`).
+- **A group goes there and back in one pass along any axis** on a card: the coefficients of a basis are
+  transformed, meet their matrix and are transformed back while a block holds them. Along the last axis the
+  rules do that; along an outer one, where a pattern is alike along the readout, it is one more way by its
+  name (`inner0`, `inner1`, `Limits::groups`): three trips through the memory a coefficient, not five. A block
+  has four such lines beside each other, so that each read of 32 bytes is used whole. It is legal where the
+  matrix needs no list of its places and the transform is neither cropped nor filled there. The kernel is
+  that of the last axis, told where its lines lie.
 - **Coils that load one image** run at the same time on a card: blocks with the same places of all coils
   follow each other in a launch, so the image comes from the card's memory for the first and from its cache
   for the others. Coils with arrays of their own go one after the other.

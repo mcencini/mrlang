@@ -1572,6 +1572,55 @@ def test_planes_along_the_readout_go_in_one_launch(library, monkeypatch, tmp_pat
     assert together > 12
 
 
+def _groups_along(seed: int) -> list:
+    """Coils of a few coefficients, a matrix across these at every frequency, and back,
+    with no transform along the readout: the matrix is alike there or not."""
+    r, g = random.Random(seed), torch.Generator().manual_seed(seed)
+    cplx = lambda *s: torch.randn(s, dtype=torch.complex64, generator=g)  # noqa: E731
+    coils, rank = r.randint(1, 2), r.choice([2, 3, 4, 5, 8, 9])
+    image = (rank, *(r.choice([2, 4, 6, 8]) for _ in "zy"), r.choice([1, 3, 4, 6, 9]))
+    lead = (coils, *image)
+    axes = r.choice([(2,), (3,), (2, 3)])
+    A = [mr.Coils(cplx(coils, 1, *image[1:]), image)]
+    A.append(FFT(lead, axes, centered=r.random() < 0.5))
+    if r.random() < 0.3:
+        A.append(mr.Diagonal(cplx(*lead[1:]), lead))
+    alike = (*image[1:3], r.choice([1, image[3]]))
+    if r.random() < 0.6:
+        w = cplx(rank * (rank + 1) // 2, *alike)
+        for i in range(rank):
+            w[i + i * (i + 1) // 2].imag = 0
+        kinds = [w, w.real.contiguous(), w.real.to(torch.bfloat16)]
+        middle = [mr.Mix(r.choice(kinds), lead, 1, packed=True)]
+    else:
+        M = mr.Mix(r.choice([cplx, torch.rand])(r.randint(1, 7), rank), lead, 1)
+        middle = [M, mr.Diagonal(torch.rand(*alike), M.oshape), M.H]
+    return [*A, *middle, *[f.H for f in reversed(A)]]
+
+
+@pytest.mark.parametrize("some", range(2))
+def test_a_group_goes_there_and_back_along_any_axis(some, library, monkeypatch):
+    """The matrix between the transforms along an outer axis is in their pass: three
+    trips through the memory in place of five, as a way of its own."""
+    lib, many, _ = library
+    if many != 40:
+        pytest.skip("a processor has strips")
+    monkeypatch.setattr(_composed, "_library", lambda device: _composed._entries(lib))
+    ran = collections.Counter()
+    for seed in range(some, 40, 2):
+        factors = _groups_along(seed)
+        op = _Compose(list(reversed(factors)), simple=True)
+        ways = _composed.ways(op, torch.device("cpu"), lacking=False)
+        assert "inner0" not in (first := next(iter(ways))) and "inner1" not in first
+        for name in ways:
+            for inner in ("inner0", "inner1"):
+                if inner in name and name.endswith(("launches 1", "images")):
+                    why = _checked(seed, lib, monkeypatch, factors=factors, way=name)
+                    assert why is None, (seed, name)
+                    ran[inner] += 1
+    assert min(ran["inner0"], ran["inner1"]) > 5, ran
+
+
 def _rounds(seed: int) -> list:
     """Coils with weights between a transform along one axis and its adjoint, with or
     without a fold around them: a regular pattern, part of its lines left out."""
