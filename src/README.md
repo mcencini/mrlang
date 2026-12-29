@@ -152,6 +152,21 @@ unrolled networks (`mr.Unrolled`), or run to their fixed point (`mr.FixedPoint`,
 equilibrium). A solver of one's own is a `mr.ProximalBlock`. See `docs/design/solvers.md`; the
 differences from BART are listed in `docs/design/memory-and-streams.md`.
 
+For fixed complex64 CPU acquisition data, pass the samples directly to
+[least squares](../docs/design/least-squares.md). For example,
+
+```python
+fit = mr.least_squares(A, y, method="auto", damp=0.1, allow_normal=True)
+if not fit.converged:
+    raise RuntimeError(f"normal residual {fit.normal_residual:g}")
+x = fit.x
+```
+
+The penalty coefficient is `damp**2`. Auto chooses between LSQR and LSMR.
+With positive damping, `allow_normal=True` also admits direct reductions
+and CG for fixed problems without implicit differentiation. Inspect
+`fit.method` and `fit.reason` or pin a method by name.
+
 For gradients of a finite iterate, use
 `mr.cg_steps(A.N, b, iters=3, lam=lam, x0=start)`. This records exactly
 three steps, including the dependence on `start`. An optional

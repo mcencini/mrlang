@@ -102,3 +102,54 @@ the original solve. Keep the encoding fixed through all derivatives.
 Supported interfaces are PyTorch autograd and forward AD. Trainable
 weights, NUFFT derivatives, torch.func transforms and derivatives of
 truncated LSQR or LSMR iterations remain outside this contract.
+
+## Opting into direct reductions and CG (#259)
+
+For a fixed, positively damped CPU problem, authorize normal equations
+when choosing a solver with
+
+```python
+fit = mr.least_squares(A, b, method="auto", damp=0.5, allow_normal=True)
+print(fit.method, fit.reason, fit.converged, fit.state_bytes)
+```
+
+The existing default keeps selection between LSQR and LSMR. A request
+for any of `"direct"`, `"cg"`, `"lsqr"` or `"lsmr"` pins that algorithm.
+The first two require positive damping and `implicit=False`. Auto keeps
+the original pair for undamped or implicit solves. No shift is added
+to obtain eligibility.
+
+The selector uses structure and vector storage. It makes no wall-time
+prediction. With n image entries and m acquisition entries it applies
+these rules in order.
+
+1. With no state cap, prefer a verified direct reduction from the
+   [shifted solver](shifted-choice.md). These include pointwise coil
+   power, unitary Fourier coordinate changes and independent dense Mix
+   blocks. Automatic Cholesky requires at most as many columns as rows
+   and as the iteration limit. Forming the local Gram alone takes work
+   proportional to one matrix application per column.
+2. Consider CG for m ≥ 2n, where keeping one fewer acquisition vector
+   saves at least a quarter of LSQR state. Also use CG if LSQR exceeds
+   the cap and CG fits. Bind A and Aᴴ once as successive programs. The
+   original right side Aᴴb becomes the initial residual, giving 8(4n+m)
+   bytes of vector state including the intermediate data vector.
+3. Otherwise prefer LSMR and then LSQR as described above. If no eligible
+   solver fits, raise before allocating the solver vectors.
+
+Direct reports the solution, image residual and data residual sizes
+together. Local factors, coordinate changes and operator workspace are
+extra. With a state cap, auto excludes direct and a pinned direct request
+raises. A solver-state cap does not bound process peak memory.
+
+Direct and CG solve (AᴴA + d²I)x = Aᴴb. Both count right-side formation
+and a final forward and adjoint check of the original residual. Direct
+reports zero iterations. CG tests its recursive residual periodically,
+with the native single-precision tolerance floor. Only the recomputed
+normal residual at the user's tolerance determines `converged`. No
+algorithm is substituted after a failed solve.
+
+The test `test_budget_boundaries_and_pins` uses the same complex 5 × 4
+Mix and data at d = 0.5. Uncapped auto selected direct. Caps of 240,
+208 and 168 bytes selected LSMR, LSQR and CG respectively. All four
+agreed within the tested tolerance. A cap of 167 bytes was rejected.
