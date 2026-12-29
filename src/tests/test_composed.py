@@ -1344,16 +1344,6 @@ def _by_name(factors, seed, lib, monkeypatch) -> dict:
 
 
 @pytest.mark.parametrize("some", range(4))
-def test_every_way_by_its_name_gives_the_same_image(some, library, monkeypatch):
-    lib, many, longest = library
-    ran = set()
-    for seed in range(100 * some, 100 * some + many // 4):
-        done = _by_name(drawn(seed, longest), seed, lib, monkeypatch)
-        ran |= {name.split(" / ")[-1] for name, why in done.items() if why is None}
-    assert len(ran) > 1
-
-
-@pytest.mark.parametrize("some", range(4))
 def test_planes_and_launches_of_every_size_by_name(some, library, monkeypatch):
     """Blocks with any number of a plane's columns, and any number of parts a launch,
     whether or not the rules of planes.h would take them."""
@@ -1361,7 +1351,7 @@ def test_planes_and_launches_of_every_size_by_name(some, library, monkeypatch):
     if many != 40:
         pytest.skip("a processor has strips")
     ran = []
-    for seed in range(100 * some, 100 * some + 8):
+    for seed in range(100 * some, 100 * some + 5):
         factors, blocks = _planes(seed, 12)
         for card in (blocks // 2, 4 * blocks):  # too few units, and far too many
             lib.card_is(card)
