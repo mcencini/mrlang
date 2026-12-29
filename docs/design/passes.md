@@ -252,8 +252,8 @@ both ways and the faster one is remembered; the others go by the memory. `MRLANG
 turns it off. To those who call them, a processor's passes are a line kernel like any other
 (`mrlang_lines_any_call`): repeated calls and the solvers' loops start them without Python.
 
-It does not know samples off the grid (step d) or maps kept as k-space kernels. It refuses terms with
-different factors, and a roll of an image, or samples of a grid, of which only a part is there.
+It does not know samples off the grid (step d), nor on a card maps kept as k-space kernels. It refuses
+terms with different factors, and a roll of an image, or samples of a grid, of which only a part is there.
 
 `src/tests/test_composed.py` draws products of up to 24 factors and compares them with every
 factor written out in double precision, for the processor's code and for the card's.
@@ -265,6 +265,27 @@ entry is made where it is used, in a pass of its own once for all coils. Four th
 there / back, beside a loop written for it (`runtime/voxel_basis.h`): 64 x 160 x 160, 4 to 16
 images 32.1 / 27.8 and 30.9 / 29.2; 3 to 8 images 16.2 / 18.0 and 22.7 / 18.8. No working memory
 in either.
+
+Coil maps kept as k-space kernels (`CoilKernels`) are weights that are made where they are used
+(`Factor::EXPANDED`, `expand.cuh`), on a processor. A map is the sum over a few samples of a coil's
+spectrum times a matrix along each axis. A thread makes the box of a map that its strip reads, and
+from there it is a weight like any other: the load and the store of a coil share it, and no pass has
+code of its own for it. Where samples fold onto a short grid, a thread makes only the rows that meet
+at its places. Columns to the left and right of the middle one are each other's conjugate, and so are
+rows, so a quarter of the products is left. A strip is as large as half of a core's own cache.
+
+There and back, 6 coils with 24 x 24 x 24 samples, 160 x 160 x 160, ms (MiB of the process beside the
+images), in turns with the kernels written for it (`made.cuh` and `mri.expand`), the better of two:
+
+| samples | 4 threads | by hand | 1 thread | by hand |
+|---|---|---|---|---|
+| every 2nd along two axes | 32 (137) | 45 (129) | 107 (85) | 123 (108) |
+| the same, shifted from row to row | 35 (97) | 43 (128) | 109 (84) | 124 (107) |
+| every 3rd along one axis | 59 (126) | 74 (139) | 193 (144) | 190 (117) |
+| 30 % of the lines | 63 (97) | 60 (139) | 201 (112) | 187 (117) |
+| half of the points | 113 (149) | 149 (364) | 302 (171) | 314 (170) |
+
+The memory moves by an image, 31 MiB, from run to run.
 
 ## More than one way through a product
 

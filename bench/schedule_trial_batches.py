@@ -55,7 +55,7 @@ def trial(run, names, seed, arm):
     return samples
 
 
-def record(row, context):
+def record(row, context, *, blocks=None):
     import torch
     from mrlang import _composed
 
@@ -101,10 +101,14 @@ def record(row, context):
         ):
             raise ArithmeticError((seed, name, err))
         errors[name] = err
-    trials = {
-        arm: trial(run, keep, seed + 4000 + 1000 * repeat, arm)
-        for arm in design(seed, repeat)
-    }
+    trials = (
+        blocks(run, keep, seed, repeat)
+        if blocks is not None
+        else {
+            arm: trial(run, keep, seed + 4000 + 1000 * repeat, arm)
+            for arm in design(seed, repeat)
+        }
+    )
     return dict(case=case, shortlist=keep, errors=errors, trials=trials)
 
 

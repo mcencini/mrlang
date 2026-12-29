@@ -102,8 +102,16 @@ struct Listed {
 	ptrdiff_t step;		/* bytes to those of the next image of a group */
 	unsigned s0, s1, s2;	/* entries for a step along each axis */
 	unsigned kind;
+#ifdef MRLANG_LINES_LIBRARY
+	const unsigned* only[2] = { nullptr, nullptr };	/* of weights for some places alone: which one a place is */
 
+	size_t at(unsigned a, unsigned b, unsigned c) const
+	{
+		return (size_t)((nullptr != only[0]) ? only[0][a] : a) * s0 + (size_t)((nullptr != only[1]) ? only[1][b] : b) * s1 + (size_t)c * s2;
+	}
+#else
 	MRLANG_DEVICE size_t at(unsigned a, unsigned b, unsigned c) const { return (size_t)a * s0 + (size_t)b * s1 + (size_t)c * s2; }
+#endif
 };
 
 /* Weights that follow from their place (compose::Phase), of which only what a line moves by is
@@ -3351,15 +3359,15 @@ bool pass_fold(const AnyFold& f, size_t count, cudaStream_t stream)
 struct AnyZero {
 
 	Side out;
-	Divisor n1, n2;
+	Divisor n0, n1, n2;
 
 	MRLANG_DEVICE char load(size_t) const { return 0; }
 	MRLANG_DEVICE void store(size_t g, char) const
 	{
-		unsigned b, c;
-		const unsigned a = (unsigned)n1(n2(g, c), b);
+		unsigned a, b, c;
+		const size_t item = n0(n1(n2(g, c), b), a);
 
-		out.p[out.at(a, b, c)] = czero();
+		out.p[out.at(a, b, c) + item * out.image] = czero();
 	}
 };
 
