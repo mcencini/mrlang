@@ -2,6 +2,7 @@
 // cuda_runtime.h, to run as a card runs them, on the CPU. Included in front of
 // everything, so that the system's own headers do not see __CUDACC__.
 #pragma once
+#define _USE_MATH_DEFINES // MinGW has M_PI only then
 #include <algorithm>
 #include <array>
 #include <cmath>
