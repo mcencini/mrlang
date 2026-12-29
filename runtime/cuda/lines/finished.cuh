@@ -191,7 +191,7 @@ template <int AX> using AnyFinished = Finished<AX, false>;
 /* Every place of the image in a tile of T lines, times its weight: `each(place, column, weight)`,
  * places counted from the first one of the image. */
 template <int AX, class Each>
-MRLANG_DEVICE void by_halves(const Halved<AX>& w, unsigned T, unsigned live, unsigned b, unsigned x0, unsigned tid, unsigned nthreads, const Each& each)
+MRLANG_WITHIN void by_halves(const Halved<AX>& w, unsigned T, unsigned live, unsigned b, unsigned x0, unsigned tid, unsigned nthreads, const Each& each)
 {
 	if (w.shared()) {
 
@@ -220,9 +220,12 @@ MRLANG_DEVICE void by_halves(const Halved<AX>& w, unsigned T, unsigned live, uns
 }
 
 /* `strided_block` (lines.cuh) of such a pass; `end`: whose stores end like that.  The image has its
- * places in their natural order, the frequencies are on the other side. */
+ * places in their natural order, the frequencies are on the other side.
+ *
+ * The weights go to the tile, for the image to meet there: the eight places that share a sum would
+ * each need a load or a store of their own, nine copies of what may be long. */
 template <bool LOADS, int AX, class Op, class L>
-MRLANG_DEVICE void finished_block(const Geom& m, L l, const cplx* table, const Op& op, const Side& image, const Halved<AX>& w, bool fwd, unsigned T, cplx* smem,
+MRLANG_WITHIN void finished_block(const Geom& m, L l, const cplx* table, const Op& op, const Side& image, const Halved<AX>& w, bool fwd, unsigned T, cplx* smem,
 		unsigned bx, unsigned by, unsigned tid, unsigned nthreads)
 {
 	const Row Q = row_across(T);
@@ -232,20 +235,25 @@ MRLANG_DEVICE void finished_block(const Geom& m, L l, const cplx* table, const O
 	cplx* const tile = staged(smem, table, l, tid, nthreads);
 	double sum = 0.;
 
+	const auto there = [&](unsigned j, unsigned c) { return (j - image.from < image.n) && (c < live); };
+
 	if constexpr (LOADS) {
 
-		/* Zeros in front of the image, and in the columns past its end. */
-		for (Walk k(T, tid, nthreads); k.row < filled; k.next())
-			if ((k.row < image.from) || (k.row >= image.from + image.n) || (k.col >= live))
-				tile[(size_t)k.row * Q + k.col] = czero();
+		by_halves(w, T, live, by, x0, tid, nthreads, [&](unsigned z, unsigned c, cplx v) { tile[(size_t)(image.from + z) * Q + c] = v; });
+
+		MRLANG_SYNC();
 
 		settled<true>(op, [&](const auto& op) {
 
-			by_halves(w, T, live, by, x0, tid, nthreads, [&](unsigned z, unsigned c, cplx v) {
+			ahead<ahead_of<decltype(op)>>(filled, T, tid, nthreads, [&](unsigned j, unsigned c) {
 
-				const unsigned j = image.from + z;
+				return there(j, c) ? signed_at(op.load(0, j, by, x0 + c), j, m.centred) : czero();
 
-				tile[(size_t)j * Q + c] = signed_at(cmul(op.load(0, j, by, x0 + c), v), j, m.centred);
+			}, [&](unsigned j, unsigned c, cplx v) {
+
+				cplx& at = tile[(size_t)j * Q + c];
+
+				at = there(j, c) ? cmul(v, at) : czero();
 			});
 		});
 
@@ -279,14 +287,20 @@ MRLANG_DEVICE void finished_block(const Geom& m, L l, const cplx* table, const O
 			inverse(tile, Q, T, l, turns, m.n_out, tid, nthreads);
 		}
 
+		by_halves(w, T, live, by, x0, tid, nthreads, [&](unsigned z, unsigned c, cplx v) {
+
+			cplx& at = tile[(size_t)(image.from + z) * Q + c];
+
+			at = cmul(at, v);
+		});
+
+		MRLANG_SYNC();
+
 		settled<false>(op, [&](const auto& op) {
 
-			by_halves(w, T, live, by, x0, tid, nthreads, [&](unsigned z, unsigned c, cplx v) {
-
-				const unsigned j = image.from + z;
-
-				sum += store_at(op, 0, signed_at(cmul(tile[(size_t)j * Q + c], v), j, m.centred), j, by, x0 + c, 0);
-			});
+			for (Walk k(T, tid, nthreads); k.row < m.n_out; k.next())
+				if (there(k.row, k.col))
+					sum += store_at(op, 0, signed_at(tile[(size_t)k.row * Q + k.col], k.row, m.centred), k.row, by, x0 + k.col, 0);
 		});
 	}
 
