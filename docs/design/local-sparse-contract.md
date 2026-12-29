@@ -299,3 +299,51 @@ outside the public namespace and the solver planner.
 Run `pytest src/tests/test_stencil.py` with the compiler available. The
 tests enable JIT in an isolated cache, compare the emitted CPU loops to
 differentiable pointwise sums, and check first and second derivatives.
+
+## Differentiable finite differences
+
+The internal CPU helper `mrlang._differences.difference` uses one
+`mri.stencil` application per derivative. Supply the scheme, one positive
+finite spacing per grid axis and a boundary per axis (`periodic`, `zero`
+or `clamp`). Spacing may differ between axes and is constant along each
+axis. Negative axes follow Python indexing.
+
+| Axes | Scheme | Samples and weights before spacing |
+| --- | --- | --- |
+| `a` | `forward`, `backward` | Subtract adjacent samples at offsets (0, 1) or (−1, 0), higher minus lower. |
+| `a` | `central` | Subtract offset −1 from +1 and divide by two. |
+| `(a, a)` | `forward`, `backward`, `central` | Use (1, −2, 1) at consecutive offsets starting at 0, −2 or −1 respectively. |
+| `(a, b)` with distinct axes | Any of the three | Take the four products of the first derivative weights along a and b. |
+
+Divide by the spacing for every listed axis, including repeated axes.
+All offsets use the original field's exterior extension. This matters for
+one-sided second derivatives near a boundary, where extending an intermediate
+first derivative can produce a different result.
+
+```python
+import torch
+from mrlang._differences import difference
+
+x = torch.randn(4, 6, dtype=torch.complex64, requires_grad=True)
+h = torch.tensor([0.75, 2.0], requires_grad=True)
+c = torch.ones(x.shape, requires_grad=True)
+grid = dict(spacing=h, boundary=("clamp", "periodic"))
+mixed = difference(x, (0, 1), scheme="central", coefficient=c, **grid)
+dx, dh, dc = torch.autograd.grad(mixed.abs().square().sum(), (x, h, c))
+
+g = difference(x, 0, scheme="forward", **grid)
+flux = difference(g, 0, scheme="forward", **grid, coefficient=c, adjoint=True)
+```
+
+A scalar tensor or field-shaped coefficient multiplies the derivative
+at the output point. Its adjoint multiplies by the conjugate before
+applying the stencil adjoint. The example computes `D.H (c D x)` with a
+real face coefficient and zero flux at the last row. The coefficient
+multiplication is a separate PyTorch operation to avoid duplicating a
+whole field for each stencil term. Changing spacing changes the weight
+values of the same compiled form.
+
+Run `pytest src/tests/test_differences.py` with the CPU compiler and
+runtime available. Checks include physical polynomial derivatives, joint
+field, spacing and coefficient gradients, and comparison of periodic
+forward differences with `Gradient` and isotropic `TotalVariation`.
