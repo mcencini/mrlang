@@ -4,8 +4,8 @@ PYTHONPATH=src python bench/check_schedule_basis.py
 PYTHONPATH=src:src/tests python bench/check_schedule_basis.py --emulate
 
 Public CPU calls run first on independent operators. For private forced handles
-the caller must run fresh(operator) after writes before using saved addresses.
-Emulation covers forced handles only. Use with the refresh API from #626.
+renew the operator and look up its plan again before using saved addresses.
+Emulation covers forced handles only. Requires #639.
 """
 
 import argparse
@@ -16,7 +16,8 @@ from unittest.mock import patch
 
 import mrlang as mr
 import torch
-from mrlang import _apply, _composed
+from mrlang import _composed
+from schedule_probe_plan import forced
 
 CPU = torch.device("cpu")
 
@@ -72,14 +73,14 @@ def case(frames, shape, counts, *, public=False):
             print("UNAVAILABLE", label, mode, _composed.composed(operator, CPU))
             counts["unavailable"] += 1
         for name in names:
-            plan = _composed.composed(operator, CPU, name)
+            plan = forced(operator, CPU, name)
             if isinstance(plan, str):
                 print("REFUSED", label, mode, name, plan)
                 counts["failed"] += 1
                 continue
             counts["ways"] += 1
             counts["coils"] += int(name.endswith(" / coils"))
-            plans.append((mode, name, plan))
+            plans.append((mode, name))
     # Keep broadcast axes broadcast. A materialized .weights tensor can be a
     # cache separate from the compact values the operator was given.
     current = [maps, basis, weight]
@@ -109,13 +110,15 @@ def case(frames, shape, counts, *, public=False):
                     counts["public_failed"] += 1
                     print("PUBLIC FAIL", label, stage, mode, error, flush=True)
             continue
-        for mode, name, plan in plans:
+        for mode, name in plans:
             src, want = expected[mode]
             for add in (False, True):
                 counts["calls"] += 1
                 before = sample(want.shape, 17)
                 arg = src.clone()
-                _apply.fresh(operators[mode])
+                plan = forced(operators[mode], CPU, name)
+                if isinstance(plan, str):
+                    raise RuntimeError((label, stage, mode, name, plan))
                 result = plan._apply_native(arg, before.clone(), add=add)
                 ref = want + before if add else want
                 peak = max(1, float(ref.abs().max()))
