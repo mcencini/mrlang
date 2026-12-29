@@ -1325,7 +1325,7 @@ struct Any {
 
 					const auto ops = many(one, then, beside);
 
-					return by_length(l, [&](auto l) { return launch_any_strided(m, l, ops, s, rows, p.forward, answer, falls ? (unsigned)p.load.table.most : 1u); });
+					return by_length(l, [&](auto l) { return launch_any_strided(m, l, ops, s, rows, p.forward, answer, (unsigned)std::max(p.load.table.most, std::max(p.store.table.most, (int64_t)1)), side[1].adds); });
 				};
 				constexpr int AX = decltype(op)::axis;
 				const Gathered fall = gathered(p.load), rise = gathered(p.store);
@@ -1973,6 +1973,18 @@ struct Any {
 	}
 };
 
+/* What a block may keep of an image that its coils add up in, beside a tile. */
+static int64_t kept_of(void)
+{
+#ifdef MRLANG_LINES_LIBRARY
+	return 0;
+#else
+	const char* const wanted = getenv("MRLANG_SHELVES");	/* trial, any.cuh */
+
+	return ((nullptr != wanted) && (0 == (atoi(wanted) & 2))) ? 0 : 36 * 1024 / (int64_t)sizeof(cplx);
+#endif
+}
+
 static bool takes_length(int64_t P, int axis)
 {
 	Length l;
@@ -2029,7 +2041,7 @@ extern "C" void* mrlang_lines_any(const compose::Factor* factors, int64_t count,
 	if (!any)
 		return nullptr;
 
-	any->plan = compose::plan(factors, count, { MRLANG_ANY_MOST, MRLANG_LISTED, takes_length, takes_group, cut, MRLANG_ANY_TABLES });
+	any->plan = compose::plan(factors, count, { MRLANG_ANY_MOST, MRLANG_LISTED, takes_length, takes_group, cut, MRLANG_ANY_TABLES, kept_of() });
 	*why = any->plan.why;
 
 	if (!any->plan.good)

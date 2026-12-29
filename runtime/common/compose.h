@@ -193,6 +193,7 @@ struct Limits {
   std::array<int64_t, 2> (*cut)(const Triple &) = nullptr; ///< how the second axis of a volume
                                                            ///< is shared out, zeros: not at all
   bool tables = false; ///< whether a transform takes a table where it loads and stores
+  int64_t kept = 0; ///< values that a block can keep while it goes over the images that add up
 };
 
 namespace detail {
@@ -1147,7 +1148,8 @@ struct Maker {
       rises = rises && (joined[i].kind == Pass::ROUND || !falls);
       if (rises) {
         const size_t next = i + 2 < joined.size() ? joined[i + 2].begin : n;
-        rises = pays(joined[i + 1].begin, joined[i + 1].end, next, falls ? 2 : 1);
+        rises = pays(joined[i + 1].begin, joined[i + 1].end, next, falls ? 2 : 1,
+                     tokens[joined[i].begin].length);
         falls = falls && rises;
       }
       if (rises) {
@@ -1196,7 +1198,12 @@ struct Maker {
   /// and written once more for each.  Such a sum is in the card's cache, so it counts half
   /// (A40, 8 coils: two places a sample pay, four are level or up to 23 % slower, 24 take
   /// twice the time).  Loading one image for many costs nothing: their blocks run together.
-  bool pays(size_t begin, size_t end, size_t next, int64_t folds) const {
+  /// A block that can keep the sums of four lines (of `length`) adds to the image but once.
+  bool pays(size_t begin, size_t end, size_t next, int64_t folds, int64_t length) const {
+    int64_t image = 0;
+    const int64_t most = tokens[begin].term(image, tokens[begin].before).table.most;
+    if (4 * length * ((most + 3) / 4 * 4) <= limits.kept)
+      return true;
     const int64_t images = images_at(end);
     int64_t sums = images;
     for (size_t k = end; k <= next; ++k)

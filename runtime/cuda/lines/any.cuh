@@ -337,6 +337,57 @@ MRLANG_DEVICE void settled(const Shelved<Op>& op, const Run& run)
 	settled<LOADS>(op.f, [&](const auto& f) { run(Shelved<std::decay_t<decltype(f)>>{ f, op.shelves, op.x0, op.T, op.samples, op.first }); });
 }
 
+/* The same for a place that all coils add up in, which the last of them writes. */
+struct Added {
+
+	Ending end;
+	cplx* at;
+	unsigned before;	/* whether the sum is added to what is there */
+	bool first, whole;	/* coil */
+	mutable unsigned m;
+
+	MRLANG_DEVICE bool full(cplx& v) const
+	{
+		cplx& sum = at[m++];
+
+		v = first ? v : cadd(sum, v);
+
+		if (!whole)
+			sum = v;
+
+		return whole;
+	}
+	MRLANG_DEVICE unsigned adds(unsigned) const { return whole ? before : 0; }
+	MRLANG_DEVICE double operator()(const cplx* to, cplx& v) const { return end(to, v); }
+};
+
+template <class Op>
+struct Totalled {
+
+	const Op& f;
+	Ending end;
+	cplx* shelves;
+	size_t x0;
+	unsigned T, samples, before;
+	bool first, whole;
+
+	MRLANG_DEVICE cplx load(size_t g, unsigned line, unsigned row, unsigned col) const { return f.load(g, line, row, col); }
+	MRLANG_DEVICE double store(size_t, cplx v, unsigned line, unsigned row, unsigned col) const
+	{
+		return f.store_then(v, line, row, col, Added{ end, shelves + ((size_t)line * T + (col - x0)) * samples, before, first, whole, 0 });
+	}
+	MRLANG_DEVICE const Ending& last(void) const { return end; }
+};
+
+template <class Op>
+struct asks<Totalled<Op>> : asks<Op> {};
+
+template <bool LOADS, class Op, class Run>
+MRLANG_DEVICE void settled(const Totalled<Op>& op, const Run& run)
+{
+	settled<LOADS>(op.f, [&](const auto& f) { run(Totalled<std::decay_t<decltype(f)>>{ f, op.end, op.shelves, op.x0, op.T, op.samples, op.before, op.first, op.whole }); });
+}
+
 /* A transform along axis AX of an image.  Places are counted over lines of the transform's
  * length, whatever part of them is kept. */
 template <int AX>
@@ -1602,6 +1653,14 @@ struct Shelving {
 	unsigned samples;	/* read of a place at most */
 };
 
+/* Where it has the sum that they make. */
+struct Summing {
+
+	Answer answer;
+	size_t shelves;
+	unsigned samples, before;
+};
+
 template <class End, class Op>
 MRLANG_DEVICE decltype(auto) in_of(const End& end, const Op& op, unsigned coil, unsigned coils, unsigned char*, size_t, unsigned) { return end.in(op, coil, coils); }
 template <class Op>
@@ -1609,6 +1668,20 @@ MRLANG_DEVICE Shelved<Op> in_of(const Shelving& s, const Op& op, unsigned coil, 
 {
 	return { op, reinterpret_cast<cplx*>(smem + s.shelves), x0, T, s.samples, 0 == coil };
 }
+
+template <class Op>
+MRLANG_DEVICE Totalled<Op> in_of(const Summing& s, const Op& op, unsigned coil, unsigned coils, unsigned char* smem, size_t x0, unsigned T)
+{
+	return { op, s.answer.end(coil, coils), reinterpret_cast<cplx*>(smem + s.shelves), x0, T, s.samples, s.before, 0 == coil, coil + 1 == coils };
+}
+
+/* The passes that may add up so. */
+template <class Op>
+struct sums : std::false_type {};
+template <int AX>
+struct sums<AnyLine<AX>> : std::true_type {};
+template <int AX>
+struct sums<AnyGathering<AX, false, true>> : std::true_type {};
 
 /* The passes that may read so. */
 template <class Op>
@@ -1655,7 +1728,7 @@ struct hungry<Mixed<R>> : std::integral_constant<bool, (0 == R) || (R > 4)> {};
 /* No more blocks than two share a processor where each keeps values from coil to coil: their
  * threads may as well have all of its registers. */
 #ifdef __maxnreg__
-#define MRLANG_STRIDED_REGISTERS(OP, L, END) __maxnreg__((std::is_same<END, Shelving>::value ? 128 : std::is_same<L, Heavy>::value ? 128 : hungry<OP>::value ? 96 : std::is_same<OP, Weighing>::value ? 80 : 64))
+#define MRLANG_STRIDED_REGISTERS(OP, L, END) __maxnreg__((std::is_same<END, Shelving>::value || std::is_same<END, Summing>::value ? 128 : std::is_same<L, Heavy>::value ? 128 : hungry<OP>::value ? 96 : std::is_same<OP, Weighing>::value ? 80 : 64))
 #else
 #define MRLANG_STRIDED_REGISTERS(OP, L, END)
 #endif
@@ -2279,15 +2352,16 @@ inline unsigned shared_threads(size_t places)
 }
 
 template <class Op, class L>
-bool launch_any_strided(const Geom& m, L l, const Many<Op>& given, cudaStream_t stream, size_t rows, bool fwd, const Answer& answer, unsigned samples)
+bool launch_any_strided(const Geom& m, L l, const Many<Op>& given, cudaStream_t stream, size_t rows, bool fwd, const Answer& answer, unsigned samples, unsigned before)
 {
+	/* `samples` a place has at most; `before`: the first coil adds to what is there. */
 	const auto go = [&](const Many<Op>& ops, auto end) {
 
 		using End = decltype(end);
-		constexpr bool SHELVES = std::is_same<End, Shelving>::value;
+		constexpr bool SHELVES = std::is_same<End, Shelving>::value, SUMS = std::is_same<End, Summing>::value;
 		static const Room room = room_of(any_strided_kernel<Op, L, End>);
 		const size_t many = rows * ops.items;
-		const Launch b(MRLANG_WHO, { l.P, m.nx, many, m.S_in, m.n_in, m.n_out, fwd, ops.coils, SHELVES ? 2 : answers<Op>::value && std::is_same<End, Answer>::value }, PASS_STRIDED, l.P, 1, m.nx * many, room, stream);
+		const Launch b(MRLANG_WHO, { l.P, m.nx, many, m.S_in, m.n_in, m.n_out, fwd, ops.coils, SHELVES ? 2 : SUMS ? 3 : answers<Op>::value && std::is_same<End, Answer>::value }, PASS_STRIDED, l.P, 1, m.nx * many, room, stream);
 		const cplx* table = twiddles(l.P);
 		unsigned T = b.lines, threads = b.threads;
 		size_t shared = shared_of(l.P, T);
@@ -2295,12 +2369,14 @@ bool launch_any_strided(const Geom& m, L l, const Many<Op>& given, cudaStream_t 
 		if ((0 == T) || (nullptr == table))
 			return false;
 
-		if constexpr (SHELVES) {
+		if constexpr (SHELVES || SUMS) {
 
+			/* Lines whose places come in the order of the frequencies have all of them. */
+			const size_t high = SUMS ? (m.scatter ? l.P : m.n_out) : m.gather ? l.P : m.n_in;
 			const auto whole = [&]() {
 
 				end.shelves = (shared_of(l.P, T) + 15) / 16 * 16;
-				return end.shelves + sizeof(cplx) * m.n_in * T * end.samples;
+				return end.shelves + sizeof(cplx) * high * T * end.samples;
 			};
 
 			while (((shared = whole()) > MRLANG_LINES_SHARED) && (T > 4))
@@ -2309,8 +2385,7 @@ bool launch_any_strided(const Geom& m, L l, const Many<Op>& given, cudaStream_t 
 			if (shared > MRLANG_LINES_SHARED)
 				return false;
 
-			/* Two such blocks have a processor to themselves. */
-			threads = (shared > MRLANG_LINES_SHARED / 2) ? std::max(threads, 256u) : threads;
+			threads = (shared > MRLANG_LINES_SHARED / 2) ? shared_threads((size_t)l.P * T) : threads;
 		}
 
 		l.bare = tune().bare;
@@ -2320,12 +2395,14 @@ bool launch_any_strided(const Geom& m, L l, const Many<Op>& given, cudaStream_t 
 		return true;
 	};
 
+	static const char* const wanted = getenv("MRLANG_SHELVES");	/* trial: 1 an image that is read, 2 one that is added to, 3 both */
+	const int kept = (nullptr == wanted) ? 3 : atoi(wanted);
+
+	samples = (samples > 1) ? (samples + 3) / 4 * 4 : 1;	/* read in fours (`Gathers`) */
+
 	/* An image that all items load is read once if one block has them all. */
-	if constexpr (shelves<Op>::value) {
-
-		static const char* const wanted = getenv("MRLANG_SHELVES");	/* trial */
-
-		if (given.one && (given.items > 1) && ((nullptr == wanted) || (0 != atoi(wanted)))) {
+	if constexpr (shelves<Op>::value)
+		if (given.one && (given.items > 1) && (0 != (kept & 1))) {
 
 			Many<Op> ops = given;
 
@@ -2333,11 +2410,13 @@ bool launch_any_strided(const Geom& m, L l, const Many<Op>& given, cudaStream_t 
 			ops.items = 1;
 			ops.one = false;
 
-			/* Samples are read in fours (`Gathers`). */
-			if (go(ops, Shelving{ 0, (samples > 1) ? (samples + 3) / 4 * 4 : 1 }))
+			if (go(ops, Shelving{ 0, samples }))
 				return true;
 		}
-	}
+
+	if constexpr (sums<Op>::value)
+		if ((given.coils > 1) && (0 != (kept & 2)) && go(given, Summing{ answer, 0, samples, before }))
+			return true;
 
 	return by_answer<Op>(answer, [&](auto end) { return go(given, end); });
 }
@@ -2567,7 +2646,7 @@ bool launch_any_turn(const Cube& m, const Many<Weighing>& ops, cplx* grid, ptrdi
 
 #endif
 
-#define MRLANG_KIND_any_strided(OP, L) template bool mrlang_lines::launch_any_strided<OP, mrlang_lines::L>(const mrlang_lines::Geom&, mrlang_lines::L, const mrlang_lines::Many<OP>&, cudaStream_t, size_t, bool, const mrlang_lines::Answer&, unsigned);
+#define MRLANG_KIND_any_strided(OP, L) template bool mrlang_lines::launch_any_strided<OP, mrlang_lines::L>(const mrlang_lines::Geom&, mrlang_lines::L, const mrlang_lines::Many<OP>&, cudaStream_t, size_t, bool, const mrlang_lines::Answer&, unsigned, unsigned);
 #define MRLANG_KIND_any_row(OP, L) template bool mrlang_lines::launch_any_row<OP, mrlang_lines::L>(size_t, size_t, mrlang_lines::L, const mrlang_lines::Many<OP>&, cudaStream_t, bool, unsigned);
 #define MRLANG_KIND_any_round(OP, L) template bool mrlang_lines::launch_any_round<OP, mrlang_lines::L>(const mrlang_lines::Geom&, mrlang_lines::L, const mrlang_lines::Many<OP>&, cudaStream_t, size_t, const mrlang_lines::Answer&, unsigned, unsigned, bool);
 #define MRLANG_KIND_any_inner(OP, L) template bool mrlang_lines::launch_any_inner<OP, mrlang_lines::L>(mrlang_lines::cplx*, ptrdiff_t, size_t, size_t, mrlang_lines::L, const mrlang_lines::Outer&, const mrlang_lines::Many<OP>&, cudaStream_t);
