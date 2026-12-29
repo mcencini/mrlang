@@ -33,9 +33,7 @@ def test_pulse_pieces_are_rebound_after_an_edit_to_the_base():
     _check_pieces(shape.pieces(3), cold.pieces(3))
     assert shape.pieces(3)[0][2] is not other[0][2]
     # The previously constructed pieces are still valid snapshots.
-    torch.testing.assert_close(
-        old[0][2].waveform, torch.tensor([1.0, 2.0, 0.0, 0.0])
-    )
+    torch.testing.assert_close(old[0][2].waveform, torch.tensor([1.0, 2.0, 0.0, 0.0]))
 
 
 def test_new_train_uses_the_edited_pulse_not_the_previous_train():
@@ -153,3 +151,26 @@ def test_pulse_piece_cache_does_not_reuse_forward_tangents(dtype, count, edit):
                 assert actual.tangent is None
             else:
                 torch.testing.assert_close(actual.tangent, expected.tangent)
+
+
+@pytest.mark.parametrize("held", ["constant", "live", "inference", "numpy"])
+def test_a_train_plays_the_same_pieces_in_all_its_pulses(held):
+    w = torch.hann_window(64)
+    if held == "inference":
+        with torch.inference_mode():
+            w = w.clone()
+    given = {"live": lambda: w.requires_grad_(), "numpy": w.numpy}.get(
+        held, lambda: w
+    )()
+    shape, train = mr.PulseShape(given, 1e-5), mr.Train()
+    for k in range(5):
+        train.pulse(0.5 + k, shape=shape, parts=4)
+
+    def tables():
+        return len({id(e[3]) for e in train.events if e[0] == "pulse"})
+
+    assert tables() == 4
+    with torch.inference_mode():  # an inference tensor is written only here
+        given[:8] = 0.5
+    train.pulse(0.5, shape=shape, parts=4)
+    assert tables() == 8
