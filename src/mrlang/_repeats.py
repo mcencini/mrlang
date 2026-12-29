@@ -156,8 +156,10 @@ def outputs(fixed: tuple) -> tuple:
             own = factors[each, filled.to(factors.device)][:, None].contiguous()
             kept.append(((*fixed[:2], ints, fixed[3], own), False))
         else:
-            kept.append((fixed, True))
-    return kept[0]
+            # Remember eligibility without keeping a tuple containing factors on
+            # factors itself. Temporary projections must be released promptly.
+            kept.append(None)
+    return (fixed, True) if kept[0] is None else kept[0]
 
 
 def simulated(tables, tissue, signal, basis, wrt, amplitude, chain, jacobian) -> bool:
