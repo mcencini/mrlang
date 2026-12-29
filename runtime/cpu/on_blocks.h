@@ -6,6 +6,7 @@
 
 #include "../blocks.h"
 #include "patches.h"
+#include "shuffles.h"
 
 #include <algorithm>
 #include <vector>
@@ -27,6 +28,7 @@ struct Group {
         mine(LANES * p.voxels) {
     for (int g = 0; g < LANES; ++g)
       offsets(Corner{}, g);
+    beside = run == 1 || columns[1] - columns[0] == 1;
     for (int v = 0; v < p.voxels; ++v)
       middle[v] = inside(p, Corner{}, v);
   }
@@ -37,6 +39,8 @@ struct Group {
       const Corner c = corner(p, from + g);
       if (c.around || around[g])
         offsets(c, g);
+      const int last = p.image.count - 1;
+      cut[g] = c.around && c.start[last] + p.side[last] > p.image.size[last];
       around[g] = c.around, base[g] = p.data + c.at, gives[g] = middle.data();
       if (c.around && p.extended) {
         char *const own = &mine[g * p.voxels];
@@ -49,12 +53,13 @@ struct Group {
 
   /// Of `count` groups from g on, whose arrays lie side by side.
   void load(int g, int count, float *to) const {
+    if (strips(count))
+      return load_strips(p.data, to);
     // The next block mostly lies beside this one.  Its rows are too short, and too far from
     // each other, for the processor to see them coming.
-    const int64_t next = g + 1 < lanes ? base[g + 1] - base[g] : 0;
+    const int64_t next = (g + 1 < lanes ? base[g + 1] - base[g] : 0) * count;
     each_run(g, count, [&](int w, int i, int v, const cx *from, auto by, auto n) {
-      if (count == 1)
-        __builtin_prefetch(from + next);
+      __builtin_prefetch(from + next);
       float *const re = to + (w - g) + at(i, v), *const im = re + s.half();
       const auto each = [&](auto by, auto apart) {
         for (int j = 0; j < n; ++j)
@@ -66,6 +71,8 @@ struct Group {
 
   /// The derivative's argument.  A gradient at a voxel is one at the block that gives it.
   void load_along(int g, int count, float *to) const {
+    if (strips(count) && !over)
+      return load_strips(p.along, to);
     each_run(g, count, [&](int w, int i, int v, const cx *x, auto by, auto n) {
       float *const re = to + (w - g) + at(i, v), *const im = re + s.half();
       const cx *const from = p.along + (x - p.data);
@@ -80,6 +87,8 @@ struct Group {
   /// Back into the image.  `others`: only what the derivative adds to numbers that other
   /// blocks give, which all have their result by now.
   void give(int g, int count, const float *from, bool others) const {
+    if (strips(count) && all)
+      return give_strips(from);
     each_run(g, count, [&](int w, int i, int v, cx *x, auto by, auto n) {
       const float *const re = from + (w - g) + at(i, v), *const im = re + s.half();
       const auto value = [&](int j, auto apart) { return cx{re[j * apart], im[j * apart]}; };
@@ -120,11 +129,12 @@ private:
   using ONE = std::integral_constant<int, 1>;
   using LANED = std::integral_constant<int, LANES>;
   const int run; // numbers along V that lie as far from each other
+  bool beside = true; // the numbers of a run are neighbours
   std::vector<int64_t> rows, columns;
   std::vector<char> middle, mine; // whether a voxel's result is taken; of those over an edge
   cx *base[LANES];
   const char *gives[LANES];
-  bool around[LANES] = {};
+  bool around[LANES] = {}, cut[LANES] = {}; // over an edge; and that of the last axis: its runs
 
   static int run_of(const Problem &p) {
     const Axes &a = p.by_joint ? p.image : p.joints;
@@ -136,10 +146,92 @@ private:
   bool takes(int g, int i, int v) const { return gives[g][p.by_joint ? v : i] != 0; }
 
   void offsets(const Corner &c, int g) {
-    for (int i = 0; i < s.L; ++i)
-      rows[g * s.L + i] = near(p, c, i);
-    for (int v = 0; v < s.V; ++v)
-      columns[g * s.V + v] = far(p, c, v);
+    int64_t *const voxels = p.by_joint ? &columns[g * s.V] : &rows[g * s.L];
+    int64_t *const joints = p.by_joint ? &rows[g * s.L] : &columns[g * s.V];
+    for (int i = 0; i < p.joint; ++i)
+      joints[i] = place(p.joints, i);
+    // Axis by axis, in place from the last one on: `voxel` asks for every axis every time.
+    int many = 1;
+    voxels[0] = 0;
+    for (int d = 0; d < p.image.count; ++d) {
+      const int side = p.side[d];
+      for (int v = many - 1; v >= 0; --v)
+        for (int i = side - 1; i >= 0; --i) {
+          bool beyond;
+          const int64_t at = c.around ? along_axis(p, d, c.start[d], i, beyond) - c.start[d] : i;
+          voxels[v * side + i] = voxels[v] + at * p.image.stride[d];
+        }
+      many *= side;
+    }
+  }
+
+  /// Numbers of a block that come and go together: a quarter of a register's.
+  static constexpr int STRIP = LANES / 4, HALF = LANES / 2;
+  /// Whether the runs of LANES blocks are made of strips.
+  bool strips(int count) const {
+    return s.apart > 1 && count == LANES && beside && run % STRIP == 0;
+  }
+  /// f(place in the array, first voxel, where the lanes' rows begin, whether all blocks have
+  /// their voxels at the places of the first one) for every strip.
+  template <class F> void each_strip(const F &f) const {
+    const auto each = [&](auto alike) {
+      for (int i = 0; i < s.L; ++i) {
+        int64_t row[LANES];
+        for (int w = 0; w < LANES; ++w)
+          row[w] = base[w] - p.data + rows[w * s.L + i];
+        for (int v = 0; v < s.V; v += STRIP)
+          f(int64_t(i) * s.wide + int64_t(v) * LANES, v, row, alike);
+      }
+    };
+    std::any_of(around, around + LANES, [](bool a) { return a; }) ? each(std::false_type())
+                                                                  : each(std::true_type());
+  }
+  /// The strips of LANES blocks, two to a register, become registers of the array: one store
+  /// where numbers by themselves take LANES.
+  [[gnu::noinline]] void load_strips(const cx *image, float *to) const {
+    const int64_t next = (base[1] - base[0]) * LANES;
+    each_strip([&](int64_t at, int v, const int64_t *row, auto alike) {
+      Wide a[HALF];
+      cx own[LANES][STRIP];
+      const auto strip = [&](int w) {
+        const int64_t *const column = &columns[(alike ? 0 : w * s.V) + v];
+        const cx *const from = image + row[w];
+        if (alike || !cut[w])
+          return from + *column;
+        for (int q = 0; q < STRIP; ++q)
+          own[w][q] = from[column[q]];
+        return static_cast<const cx *>(own[w]);
+      };
+      if (v % run == 0)
+        for (int w = 0; w < LANES; ++w)
+          __builtin_prefetch(image + row[w] + columns[v] + next);
+      for (int w = 0; w < HALF; ++w)
+        a[w] = joined(strip(w), strip(w + HALF));
+      turned(a);
+      for (int q = 0; q < STRIP; ++q)
+        put(to + at + q * LANES, a[2 * q]), put(to + at + s.half() + q * LANES, a[2 * q + 1]);
+    });
+  }
+  [[gnu::noinline]] void give_strips(const float *from) const {
+    cx *const image = p.sum ? p.sum : p.along ? p.along : p.data;
+    each_strip([&](int64_t at, int v, const int64_t *row, auto alike) {
+      Wide a[HALF];
+      for (int q = 0; q < STRIP; ++q)
+        a[2 * q] = get(from + at + q * LANES), a[2 * q + 1] = get(from + at + s.half() + q * LANES);
+      turned(a);
+      for (int w = 0; w < LANES; ++w) {
+        cx *const to = image + row[w];
+        const int64_t *const column = &columns[(alike ? 0 : w * s.V) + v];
+        if ((alike || !cut[w]) && !p.sum) {
+          part(a[w % HALF], w / HALF, to + *column);
+          continue;
+        }
+        cx made[STRIP];
+        part(a[w % HALF], w / HALF, made);
+        for (int q = 0; q < STRIP; ++q)
+          to[column[q]] = p.sum ? to[column[q]] + p.part * made[q] : made[q];
+      }
+    });
   }
 
   /// f(group, row, number, where the first one is, how far they are apart, how many)
@@ -177,7 +269,7 @@ private:
         for (int w = g; w < g + count; ++w) {
           const int64_t *const at = &columns[w * s.V + v];
           cx *const row = base[w] + rows[w * s.L + i];
-          if (around[w] && p.by_joint)
+          if (cut[w] && p.by_joint)
             for (int j = 0; j < n; ++j)
               f(w, i, v + j, row + at[j], ONE(), 1);
           else
