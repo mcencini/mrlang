@@ -123,11 +123,10 @@ def run_case(label, coils, grid, slab, counts):
                 variant = "setup"
                 try:
                     tests = calls(plan, mode, arg, want, counts)
-                    for variant, got, ref, src, kept in tests:
+                    for kind, got, ref, src, kept in tests:
+                        variant = kind
                         tol = 3e-5 * max(1.0, float(ref.abs().max()))
-                        torch.testing.assert_close(
-                            got.cdouble(), ref, atol=tol, rtol=0
-                        )
+                        torch.testing.assert_close(got.cdouble(), ref, atol=tol, rtol=0)
                         if src is not None:
                             torch.testing.assert_close(src, kept, atol=0, rtol=0)
                 except (AssertionError, RuntimeError) as error:
@@ -135,6 +134,34 @@ def run_case(label, coils, grid, slab, counts):
                     what = (label, stage, mode, name, variant)
                     print("FAIL", *what, error, flush=True)
     return failures
+
+
+def public_weights():
+    """Same logical Sampled weights, contiguous or strided, on a reused handle."""
+    at = torch.tensor([[2], [0], [2], [-1]])
+    x = sample((3, 5), 71)
+    y = sample((4, 5), 72)
+    failed = []
+    for step in (1, 2):
+        w = torch.ones(4 * step, dtype=x.dtype)[::step]
+        op = mr.Sampled(at, x.shape, ndim=2, weights=w)
+        for stage, value in enumerate((1, 0, 1)):
+            op.weights.fill_(value)
+            z = x.cdouble().requires_grad_()
+            ref = torch.stack((z[2], z[0], z[2], 0 * z[0])) * value
+            (back,) = torch.autograd.grad(ref, z, y.cdouble(), retain_graph=True)
+            (normal,) = torch.autograd.grad(ref, z, ref.detach())
+            new = mr.Sampled(at, x.shape, ndim=2, weights=w)
+            for label, src, want in (("A", x, ref), ("H", y, back), ("N", x, normal)):
+                for kind, a in (("reuse", op), ("fresh", new)):
+                    route = {"A": a, "H": a.H, "N": a.N}[label]
+                    got = route(src).cdouble()
+                    if not torch.allclose(got, want, atol=1e-6, rtol=1e-6):
+                        err = float((got - want.detach()).abs().max())
+                        failed.append((step, stage, label, kind, err))
+    if failed:
+        raise AssertionError(f"sample weight mismatches {failed}")
+    print("sample weights: repeated and padded A, H and N passed at both strides")
 
 
 def public_motion():
@@ -198,6 +225,7 @@ def main():
             raise RuntimeError("build the CPU library of passes first")
         status = check(False)
         public_motion()
+        public_weights()
         return status
 
     import card_on_host
