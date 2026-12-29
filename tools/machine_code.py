@@ -9,7 +9,7 @@ for an A40, and read back with cuobjdump. It fails where the text holds instruct
 newer cards only, which a driver refuses. A kernel should have
 
 - no *stack* loads: an array read at a place known only at run time lies in the card's
-  memory, up to 8 times slower;
+  memory, up to 8 times slower; *frame* tells the bytes of that stack;
 - no *generic* loads: the compiler lost track of which memory a pointer means;
 - no *spill*, bytes of registers that found no room and go through that same memory.
 
@@ -51,9 +51,11 @@ SLOW = "generic", "stack"
 SAID = {
     "registers": r"Used (\d+) registers",
     "spill": r"(\d+) bytes spill stores",
+    "frame": r"(\d+) bytes stack frame",
 }
-#: Registers of a processor on NVIDIA's cards since Volta, and threads of a usual block.
-REGISTERS, THREADS = 65536, 256
+#: On NVIDIA's cards since Volta the registers of a processor lie in four parts, and a
+#: warp's in one of them, that many a lane; and the threads of a usual block.
+PARTS, LANE, THREADS = 4, 512, 256
 #: For an A40, out of the text that is shipped for every card: its driver refuses the
 #: whole file for one instruction that this text's generation does not know.
 SHIPPED = "arch=compute_60,code=sm_86"
@@ -74,7 +76,7 @@ def counted(sass: str) -> dict[str, dict[str, int]]:
 
 
 def reported(said: str) -> dict[str, dict[str, int]]:
-    """Registers and spill of each kernel in what ``ptxas -v`` printed."""
+    """Registers, spill and stack of each kernel in what ``ptxas -v`` printed."""
     kernels: dict = {}
     now = None
     for line in said.splitlines():
@@ -89,7 +91,8 @@ def reported(said: str) -> dict[str, dict[str, int]]:
 
 def at_once(registers: int) -> int:
     """Blocks that a processor has registers for; it gives them out in eights."""
-    return REGISTERS // (THREADS * max(8, -(-registers // 8) * 8))
+    warps = PARTS * (LANE // max(8, -(-registers // 8) * 8))
+    return warps // (THREADS // 32)
 
 
 def machine_code(
@@ -149,9 +152,10 @@ def faults(now: dict, before: dict | None) -> list[str]:
         for k in SLOW
         if now[k] > least[k]
     ]
-    spill, least = now.get("spill", 0), (before or {}).get("spill", 0)
-    if spill > least:
-        found.append(f"{spill} bytes of registers spilled" + was.format(least))
+    for kind, what in ("spill", "registers spilled"), ("frame", "stack"):
+        has, least = now.get(kind, 0), (before or {}).get(kind, 0)
+        if has > least:
+            found.append(f"{has} bytes of {what}" + was.format(least))
     if before and "registers" in now and "registers" in before:
         fit, did = at_once(now["registers"]), at_once(before["registers"])
         if fit < did:

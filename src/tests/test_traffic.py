@@ -141,13 +141,16 @@ def test_registers_that_spill_or_leave_room_for_fewer_blocks_are_faults():
     import machine_code
 
     found = machine_code.reported(PTXAS)
-    assert found == {"pass_kernel": {"registers": 62, "spill": 16}}
+    assert found == {"pass_kernel": {"registers": 62, "spill": 16, "frame": 344}}
     now = dict.fromkeys(machine_code.KINDS, 0) | found["pass_kernel"]
-    assert len(machine_code.faults(now, None)) == 1
+    assert len(machine_code.faults(now, None)) == 2
     assert not machine_code.faults(now, now)
     assert not machine_code.faults(now, now | {"registers": 57})  # of eight, as many
     assert len(machine_code.faults(now, now | {"registers": 32})) == 1
     assert len(machine_code.faults(now, now | {"registers": 32, "spill": 8})) == 2
+    # The registers lie in four parts: 768 threads with 80 of them, not 819.
+    assert machine_code.at_once(80) == 3
+    assert machine_code.at_once(88) == 2
 
 
 def test_a_volume_short_of_lines_along_one_axis_only_is_slices():
