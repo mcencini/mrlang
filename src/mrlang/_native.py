@@ -925,8 +925,11 @@ class ProxStep:
             self._soft(PROX_SOFT, layout_of(prior._on_device(pool.device), self.shape))
         elif kind is P.Tangent:
             self._soft(PROX_TANGENT, layout_of(prior, self.shape))
-            self.point = prior.point
+            # What the shrinkage returned is read as it is, its halves are not.
+            result = prior.after is not None and not prior.unit
+            self.point = prior.kept if result else prior.point
             c.point = self.point.data_ptr()
+            c.high = prior.weight * prior.after if result else 0.0
         elif kind is P.Slope:
             self._slope(pool, turns, skip, coefficients)
             return

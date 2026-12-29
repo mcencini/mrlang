@@ -991,6 +991,8 @@ def _parameters(prior, prox, point):
 
 def _fista_solution(x, normal, b, prior, step, shrink, iters, pqr):
     """``x`` with the derivatives of FISTA's fixed point (``_autograd``)."""
+    from . import priors as P
+
     if pqr == "optimized":
         # Its proximal steps are of another length each, and the derivative of one
         # is known for one length.
@@ -1011,9 +1013,23 @@ def _fista_solution(x, normal, b, prior, step, shrink, iters, pqr):
     p = _parameters(prior, at, point)
     if p is None and not tracked(source):
         return x
-    back, ahead = _linear_prox(prior, at, point())
+    version = x._version
+    if type(prior) is P.L1 and iters and p is None:
+        # What its last step returned is the image: no other array is kept.
+        placed = prior._on_device(x.device)
+        how = placed.joint_axes, placed.where, shrink, False
+        back = ahead = P.Tangent(x.contiguous(), plain(prior.weight), *how)
+    else:
+        back, ahead = _linear_prox(prior, at, point())
     steps = [(step, shrink)] * iters
     slow = 1.0, 1.0, 0.0  # no momentum
+
+    def unchanged():
+        if x._version != version:
+            raise RuntimeError(
+                "the image that mr.fista returned was changed in place, and its "
+                "gradient needs it as it was: change a clone"
+            )
 
     def solve(b, linear):
         """``y = linear(y - step (N y - b))``."""
@@ -1036,15 +1052,18 @@ def _fista_solution(x, normal, b, prior, step, shrink, iters, pqr):
 
     @torch.no_grad()
     def adjoint(g):
-        # y = D^T (y - s (N y - g / s)), and w = g + y - s N y is the gradient
+        # y = D^T (y - s (N y - g)), and w = g + y / s - N y is the gradient
         # of the proximal step's value.
+        unchanged()
         with _stream.reserve(g, 4):
-            y = solve(g / step, back)
-        w = None if p is None else g + y - step * normal(y)
-        return step * y, () if p is None else (w,)
+            y = solve(g, back)
+        if p is None:
+            return y, ()
+        return y, (normal(y).neg_().add_(g).add_(y, alpha=1 / step),)
 
     @torch.no_grad()
     def tangent(db, dp):
+        unchanged()
         moved = dp[0] if dp else None
 
         def linear(v, t):
