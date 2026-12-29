@@ -190,6 +190,7 @@ struct Found {
   const Room &room;
   int *const corners;
   static constexpr Others others = NEVER;
+  static constexpr bool TABLED = false;
   static constexpr int own(int K) { return 3 * K * int(sizeof(int)); }
   __device__ __forceinline__ Found(const Similar &p, const Room &room)
       : p(p), room(room), corners(reinterpret_cast<int *>(scratch)) {}
