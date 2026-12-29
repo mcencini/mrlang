@@ -7,6 +7,7 @@ by ``runtime/cuda/lines/any.cu``.  This module only says what the factors are.
 from __future__ import annotations
 
 import ctypes
+import functools
 import math
 import os
 import types
@@ -15,7 +16,7 @@ from itertools import pairwise
 
 import torch
 
-from . import _call, _counts, _runtime
+from . import _call, _counts, _runtime, _stream
 from ._linop import (
     FFT,
     Blend,
@@ -70,6 +71,22 @@ def _laid(w: torch.Tensor, shape, pairs: bool = False) -> tuple[int, int, list[i
     given = w.expand(shape)
     strides = [0 if n == 1 else s for n, s in zip(shape, given.stride(), strict=True)]
     return w.data_ptr(), NUMBERS[w.dtype], strides
+
+
+def _alike(f: LinearOperator, w: torch.Tensor) -> torch.Tensor:
+    """A pattern or another real function with one entry along every axis where all are
+    the same: the transforms there and back along it undo each other.  Not one that is
+    written into between runs."""
+    if w.is_complex() or w.requires_grad or getattr(f, "_refilled", False):
+        return w
+    from ._choices import _level
+
+    for axis, n in enumerate(w.shape):
+        first = w.narrow(axis, 0, 1)
+        if n > 1 and torch.equal(w.narrow(axis, n - 1, 1), first):
+            lines = w.movedim(axis, -1)
+            w = first if _level(lines if w.dim() > 1 else lines[None]) else w
+    return w
 
 
 def _told(w: torch.Tensor, shape, held: list) -> tuple[int, int, list[int]]:
@@ -134,6 +151,7 @@ def _records(f: LinearOperator, device, held: list) -> list[list[int]] | None:
         if not f.pairs and w.dtype not in NUMBERS:
             return None
         held.append(_once(w))
+        w = w if f.pairs else _alike(f, w)
         weights = _laid(w, f.oshape, f.pairs)
         steps = [_record(WEIGHTS, adjoint, *shapes, weights=weights)]
         # A volume that multiplies every coil beside its map (`_layout._Placed`).
@@ -293,8 +311,6 @@ def _blended(f, adjoint: bool, device, held: list) -> list[list[int]] | None:
 def _whole(coils: int, one: int, device) -> bool:
     """Whether maps kept as kernels, of ``one`` bytes a coil, may be made for all
     coils at once: few bytes, and nobody asked for fewer coils at a time."""
-    from . import _stream
-
     slab = _stream._SETTINGS.get().slab
     if slab is not None and slab < coils:
         return False
@@ -721,81 +737,265 @@ def _between(plan, device: torch.device) -> int:
     return most
 
 
-def _faster(op: LinearOperator, passes: Composed, device: torch.device) -> bool:
-    """Whether ``passes`` run rather than the kernels of parts of ``op``.  No formula
-    tells the two apart: slices excited together (2 x 128^3, 8 coils, samples picked
-    one by one, 4 threads) took 80 ms for 319.  Small operators are timed once, the
-    others go by the memory: the passes never have the images of the coils.  On a card
-    the kernels stay where nothing was timed, all are there and the memory is enough.
-    A part without one is a pass already, and joined with what lies beside it."""
-    from . import _apply, _choices, _stream
+def _apart_from(op: LinearOperator, device: torch.device):
+    """``op`` by the kernels of its parts, and the bytes between them, -1 where nothing
+    is to be done.  None where one is missing or a part is passes already."""
+    from . import _apply
     from ._linop import _Compose
 
-    ends = [(math.prod(f.ishape), math.prod(f.oshape)) for f in op._factors()]
-    moved = 16 * sum(max(e) for e in ends)
-    if device.type == "cuda":
-        rate = _choices.machine(device).memory
-    else:
-        rate = _choices.processor().moving[-1][1]
-    held = {"passes": 8 * passes.work}
     parts = _Compose(op._factors(), simple=True)
     parts.__dict__["_no_passes"] = True
+    if op.__dict__.get("_in_lines"):  # their steps are written down already
+        parts.__dict__ |= {
+            "_in_lines": True,
+            "_whole": op.__dict__.get("_whole", False),
+        }
+        parts._kept["plans"] = dict(op._kept.get("plans", {}))
     parts._kept.update({("gridded", device): None, ("short", device): None})
     try:
         plan = _apply._plan(parts, device)
-    except _apply.MissingKernel:  # one of them has none
-        return True
-    if all(_apply._view(s.op) for s in plan.steps):  # nothing moves
-        return False
+    except _apply.MissingKernel:
+        return None
     if device.type == "cuda" and any(isinstance(s.op, Composed) for s in plan.steps):
-        return True
-    held["parts"] = _between(plan, device)
-    if device.type == "cuda":  # where the passes have no room, the kernels go in slabs
-        if held["passes"] + 8 * math.prod(op.oshape) > _stream.available(device):
-            return False
-    if held["parts"] > _stream.available(device) // 4:
-        return True
+        return None
+    if all(_apply._view(s.op) for s in plan.steps):  # nothing moves
+        return parts, -1
+    return parts, _between(plan, device)
+
+
+def case_of(op: LinearOperator) -> tuple:
+    """What tells ``op`` from others in wisdom, as far as names do."""
+
+    def kinds(f) -> tuple:  # of the numbers that its weights are stored in
+        held = (f.op if isinstance(f, _Adjoint) else f).__dict__.values()
+        return tuple(str(w.dtype) for w in held if isinstance(w, torch.Tensor))
+
+    told = [(f._name(), f.ishape, f.oshape, kinds(f)) for f in op._factors()]
+    return tuple(told), os.environ.get("MRLANG_CORE_CACHE", "")
+
+
+def kernels_of(op: LinearOperator, device: torch.device) -> LinearOperator | None:
+    """``op`` by the kernels of its parts where all are there."""
+    parts = _apart_from(op, device)
+    return None if parts is None else parts[0]
+
+
+def _forms(op: LinearOperator) -> dict[str, LinearOperator]:
+    """``op`` in each form it is written in, by what the names of its ways begin with:
+    with short transforms where samples in a regular pattern allow them
+    (``_lattice.stand_in``), and as it was given.  Lines whose places are listed have
+    kernels alone, and their ways are those of what was given."""
+    given = op.__dict__.get("_given")
+    if op.__dict__.get("_in_lines"):
+        return {} if given is None else {"given: ": given}
+    return {"": op} if given is None else {"short: ": op, "given: ": given}
+
+
+def _every_way(op: LinearOperator, device: torch.device, lacking: bool) -> dict:
+    """The ``ways`` of all forms."""
+    out, seen = {}, set()
+    for form, written in _forms(op).items():
+        for name, way in ways(written, device, lacking).items():
+            same = name, *((way.moved, way.work) if isinstance(way, Composed) else ())
+            if same not in seen:
+                out[form + name] = way
+            seen.add(same)
+    return out
+
+
+def _way_of(op: LinearOperator, device: torch.device, name: str) -> Composed | str:
+    """That of a name in ``_every_way``, or why not."""
+    for form, written in _forms(op).items():
+        if name.startswith(form):
+            return composed(written, device, name[len(form) :])
+    return "no way of that name"
+
+
+#: The kernels of the parts of a product, beside the names of its passes.
+PARTS = "kernels"
+
+
+def _taken(
+    op: LinearOperator, passes: Composed, device: torch.device
+) -> Composed | None:
+    """The way through ``op``, one of ``ways``, or None for the kernels of its parts.
+    No formula tells them apart well: slices excited together (2 x 128^3, 8 coils,
+    samples picked one by one, 4 threads) took 80 ms for 319.  So they are timed once as
+    far as there is patience for it.  Where there is none ``passes``, the way by the
+    rules, runs, and on a card the kernels if all are there and the memory is enough."""
+    from . import _apply, _choices
+
+    card = _choices.machine(device) if device.type == "cuda" else None
+    rate = card.memory if card else _choices.processor().moving[-1][1]
+
+    def seconds(way: Composed) -> float:
+        """By the score of a card's launches; for a processor there is none yet."""
+        known = way.seconds(card) if card else None
+        return way.moved / rate if known is None else known
+
+    # The plan by the rules stands for what the factors' names do not tell, such as
+    # which lines were sampled.
+    plan = passes.parts, passes.passes, passes.work, passes.launches, passes.moved
+    told: dict = {"candidates": {}, "rules": plan, "rules_s": seconds(passes)}
+    op._kept["choice", device] = told
+    parts = _apart_from(op, device)
+    if parts is not None and parts[1] < 0:
+        told.update(selected=PARTS, decision="only")
+        return None
+    # Memory comes before time, in the trial as well: none is timed that needs more than
+    # both the way by the rules and the kernels, whose images in between count as far as
+    # what goes in and comes out: launches side by side are 6 to 15 % faster for 4 to 6
+    # times the memory.  A little more is allowed.
+    ends = 8 * (math.prod(op.ishape) + math.prod(op.oshape))
+    room = _stream.available(device)
+    usual = max(8 * passes.work, 0 if parts is None else min(ends, parts[1]))
+    most = min(usual + max(_choices.SMALL, usual // 100), room // 4)
+    if parts is not None and parts[1] > most:
+        parts = None
+    elif parts is not None and device.type == "cuda":
+        if 8 * (passes.work + math.prod(op.oshape)) > room:
+            told.update(selected=PARTS, decision="memory")  # they can go in slabs
+            return None
+
+    case, among = (case_of(op), plan), ("ways", parts is not None)
+    if (name := _choices.remembered("passes", case, among, device)) is not None:
+        found = None if name == PARTS else _way_of(op, device, name)
+        # There may be less room than when it was timed.
+        fits = found is None or isinstance(found, str) or 8 * found.work <= most
+        if fits and not isinstance(found, str) and (found or parts) is not None:
+            told.update(selected=name, decision="wisdom")
+            return found
+
+    listed = _every_way(op, device, lacking=False)
+    held = {n: 8 * w.work for n, w in listed.items() if isinstance(w, Composed)}
+    lean = {n: listed[n] for n, bytes_ in held.items() if bytes_ <= most}
+    if not lean and parts is not None:
+        told.update(selected=PARTS, decision="memory")
+        return None
+    fits = lean or {(n := min(held, key=held.get)): listed[n]}
+    rules = next(iter(fits))
+    if card is not None:
+        fits = {
+            n: fits[n]
+            for n in _choices.leading({n: seconds(w) for n, w in fits.items()})
+        }
+    # The formula tells what is not worth a trial, and no more: the bytes moved do not
+    # know what stays in a cache.  So the way by the rules is only left for one that was
+    # timed.
+    # What a kernel of all of ``op`` works in is not known, and on a card the kernels
+    # win as a rule.
+    first = told["rules_s"]
+    costs = {n: max(first + 0.1 * (s := seconds(w)), 1.1 * s) for n, w in fits.items()}
+    for form in _forms(op):  # each is looked at, however many bytes it moves
+        leads = next((n for n in fits if n.startswith(form)), rules)
+        costs[leads] = min(costs[leads], 1.1 * first)
+    costs[rules] = first
+    if parts is not None:
+        ahead = device.type == "cuda" or op.__dict__.get("_in_lines")
+        kernels = first / 1.1 if ahead else 1.1 * first
+        others = list(costs.items())[1:]
+        costs = {rules: first, PARTS: kernels, **dict(others)}
+        held[PARTS] = parts[1]
+    held = {n: held[n] for n in costs}
 
     def runs():
         x = _choices.example(op.ishape, torch.complex64, device)
         if x is None:
             return None
-        return {
-            "passes": lambda: passes._apply_native(x),
-            "parts": lambda: _apply._run(parts, x),
-        }
+        given = {n: functools.partial(w._apply_native, x) for n, w in fits.items()}
+        if parts is not None:
+            given[PARTS] = lambda: _apply._run(parts[0], x)
+        return given
 
-    # The plan stands for what the factors' names do not tell: which lines were sampled.
-    plan = passes.parts, passes.passes, passes.work, passes.launches, passes.moved
-    case = *((f._name(), f.ishape, f.oshape) for f in op._factors()), plan
-    costs = dict.fromkeys(held, moved / rate)
-    if device.type == "cuda":
-        # There the kernels win as a rule: the passes have to be seen to be faster
-        # (`taken` lets a leaner way lose a twentieth).
-        costs["passes"] *= 1.1
-    else:
-        # Here the passes do, and what a kernel of all of ``op`` works in is not known.
-        costs["parts"] *= 1.1
-    return _choices.pick("passes", case, costs, runs, device, held=held) == "passes"
+    how = {"held": held, "among": among, "told": told}
+    name = _choices.pick("passes", case, costs, runs, device, **how)
+    known = {n: _known_of(fits.get(n), held[n], costs[n]) for n in costs}
+    told.update(selected=name, candidates=known)
+    return None if name == PARTS else fits[name]
+
+
+def _known_of(way: Composed | None, held: int, seconds: float | None) -> dict:
+    """What is known of a way before it runs; None where that is nothing."""
+    return {
+        "state": "eligible",
+        "reason": None,
+        "moved_bytes": None if way is None else way.moved,
+        "work_bytes": held,
+        "launches": None if way is None else way.launches,
+        "predicted_s": seconds,
+    }
 
 
 def chosen(op: LinearOperator, device: torch.device, dtype) -> Composed | None:
-    """``op`` as passes wherever there are any and no trial shows its kernels to be
-    faster (``_faster``)."""
+    """``op`` as passes wherever there are any and a trial does not show its kernels to
+    be faster (``_taken``)."""
     kept = op.__dict__
-    if dtype != torch.complex64 or kept.get("_in_lines") or kept.get("_no_passes"):
+    if dtype != torch.complex64 or kept.get("_no_passes") or not _forms(op):
         return None
     if len(op._factors()) < 2 or os.environ.get("MRLANG_COMPOSED") == "0":
         return None
     key = "composed", device
     if key not in op._kept:
         op._kept[key] = None
-        if isinstance(found := composed(op, device), Composed):
-            if _faster(op, found, device):
-                op._kept[key] = found
-            else:
-                op._kept["slower", device] = True
+        for written in _forms(op).values():
+            if isinstance(found := composed(written, device), Composed):
+                op._kept[key] = _taken(op, found, device)
+                break
     return op._kept[key]
+
+
+def allowed(op: LinearOperator, passes: Composed, device: torch.device):
+    """What says before each run whether ``passes`` may take ``op`` whole, or None where
+    nothing else could: with slabs or a budget set by hand it goes in slabs instead,
+    unless the passes hold no more than that (``_stream.Passes``)."""
+    forced = op._kept.get(("choice", device), {}).get("decision") == "forced"
+    split = None if forced or op.__dict__.get("_whole") else _stream.find_split(op)
+    return None if split is None else _stream.Passes(split, 8 * passes.work)
+
+
+def force(op: LinearOperator, device: torch.device, way: str) -> None:
+    """From now on ``op`` goes the way of this name, one of ``ways`` or ``PARTS``, the
+    kernels of its parts.  An error where it cannot; wisdom neither asked nor told."""
+    from . import _lattice
+
+    op._kept.clear()  # what would call the way taken before
+    op = _lattice.stand_in(op, device)
+    found = None
+    if way != PARTS and isinstance(found := _way_of(op, device, way), str):
+        raise ValueError(f"no way {way!r} through {op!r}: {found}")
+    if way == PARTS and _apart_from(op, device) is None:
+        raise ValueError(f"no kernels of the parts of {op!r}")
+    op._kept["composed", device] = found
+    op._kept["choice", device] = {"selected": way, "decision": "forced"}
+
+
+def told(op: LinearOperator, device: torch.device) -> dict:
+    """What there was to choose from for ``op`` and what was taken, why and by which
+    numbers, as docs/design/schedule-audit.md asks for it.  None: not known."""
+    from . import _lattice
+
+    op = _lattice.stand_in(op, device)
+    chosen(op, device, torch.complex64)
+    kept = op._kept.get(("choice", device), {})
+    unknown = dict.fromkeys(("moved_bytes", "work_bytes", "launches", "predicted_s"))
+    every = {}
+    for name, way in _every_way(op, device, True).items():
+        if isinstance(way, str):
+            every[name] = {"state": "not_representable", "reason": way, **unknown}
+        else:
+            every[name] = _known_of(way, 8 * way.work, None)
+    if (parts := _apart_from(op, device)) is not None:
+        every[PARTS] = _known_of(None, parts[1], None)
+    every.update(kept.get("candidates", {}))
+    return {
+        "level": "plan",
+        "parent": "passes",
+        "case": [[f._name(), list(f.ishape), list(f.oshape)] for f in op._factors()],
+        "candidates": [{"name": n, **known} for n, known in every.items()],
+        "trial_ms": kept.get("trial_ms", {}),
+        "selected": kept.get("selected"),
+        "decision": kept.get("decision"),
+    }
 
 
 def alone(f: LinearOperator, device: torch.device, dtype) -> Composed | None:

@@ -1817,7 +1817,7 @@ struct Any {
 	std::vector<compose::Group> groups;	/* parts that go together */
 	/* How threads or blocks go through the passes, none of which changes the answer: by the rules
 	 * below, or one of them that was asked for by its name (`way_of`). */
-	enum Way { RULES, STRIPS, COILS, SLABS, FOLDS, PARTS, PASSES, PLANES, LAUNCHES, IMAGES, WAYS };
+	enum Way { RULES, STRIPS, THIN, COILS, SLABS, FOLDS, PARTS, PASSES, PLANES, LAUNCHES, IMAGES, WAYS };
 
 	Way way = RULES;
 	/* Of a card's way: the parts of a launch, or the columns of a plane that a block has.  0: as
@@ -3137,7 +3137,10 @@ struct Any {
 	std::vector<std::vector<Turn>> in_turn;
 	size_t box = box_bytes();	/* bytes of a volume that a thread may hold */
 
-	size_t rows_apart(void) const { return (size_t)(plan.output[0] * plan.output[1] + MRLANG_LINES_GROUP - 1) / MRLANG_LINES_GROUP; }
+	/* The groups of rows that take turns.  None goes on from one plane into the next: a thread
+	 * that takes the planes one by one, and in each the coils one after the other, would wait for
+	 * the rest of a group that it only comes to later. */
+	size_t rows_apart(void) const { return (size_t)(plan.output[0] * ((plan.output[1] + MRLANG_LINES_GROUP - 1) / MRLANG_LINES_GROUP)); }
 
 	/* The axes that the passes of a part mix. */
 	static int axes_of(const compose::Part& part)
@@ -3895,7 +3898,7 @@ struct Any {
 							transform(room + c * S, false);
 					}
 
-					const size_t from = whole ? 0 : z * (size_t)e.n[1], many = (size_t)(e.n[0] * e.n[1]), all = (whole ? 1 : n0) * many;
+					const size_t from = whole ? 0 : z * (size_t)e.n[1], many = (size_t)(e.n[0] * e.n[1]);
 					MyTurn turn;
 
 					if (nullptr != turns) {
@@ -3903,20 +3906,20 @@ struct Any {
 						const Turn& mine = in_turn[(size_t)part_of][c];
 
 						turn = MyTurn{ turns, mine.rank, (size_t)mine.image * rows_apart() };
-						turn.group += from / MRLANG_LINES_GROUP;
+						turn.group += (whole ? 0 : z) * (((size_t)e.n[1] + MRLANG_LINES_GROUP - 1) / MRLANG_LINES_GROUP);
 						line.out.adds = adds || (mine.rank > 0);
 					}
 
 					for (size_t r = 0; r < many; r++) {
 
 						const size_t a = r / (size_t)e.n[1] + (size_t)e.at[0], b = r % (size_t)e.n[1] + (size_t)e.at[1];
-						const size_t in = (r % (size_t)e.n[1]) % ROWS;
+						const size_t of = r % (size_t)e.n[1], in = of % ROWS;
 						cplx* const row = (turns_over ? some + in * P2 : room + c * S + (a * (size_t)P[1] + b) * R) + lo;
 
 						if (turns_over && (0 == in))
 							over_rows(room, some, a, b, std::min(ROWS, (size_t)(e.n[1] + e.at[1]) - b), false);
 
-						if ((nullptr != turns) && (0 == (from + r) % MRLANG_LINES_GROUP) && !turn.wait())
+						if ((nullptr != turns) && (0 == of % MRLANG_LINES_GROUP) && !turn.wait())
 							return;
 
 						if (here && (0 == line.out.w.n) && (0.f == line.scale.y)) {
@@ -3929,7 +3932,7 @@ struct Any {
 							line.store_many((from + r) * n, n, row);
 						}
 
-						if ((nullptr != turns) && ((0 == (from + r + 1) % MRLANG_LINES_GROUP) || (from + r + 1 == all)))
+						if ((nullptr != turns) && ((0 == (of + 1) % MRLANG_LINES_GROUP) || (of + 1 == (size_t)e.n[1])))
 							turn.done();
 					}
 				}
@@ -4013,7 +4016,7 @@ struct Any {
 	/* Strips whose arrays a core's cache holds for all items, as far as they can be cut; and as
 	 * many items as it does hold.  Rows stay whole where another axis can be cut: 48 x 80 x 160
 	 * for 8 coils took 15 ms, in pieces of 64 of a row 19 (4 cores). */
-	void in_strips(void)
+	void in_strips(const int64_t run = MRLANG_LINES_RUN, const int64_t turns = 2)
 	{
 		const int64_t threads = mrlang_max_threads(), fits = strip_bytes() / (int64_t)sizeof(cplx);
 		const int64_t room = std::max(flat_bytes(), (int64_t)MRLANG_BOXES / threads) / (int64_t)sizeof(cplx);
@@ -4045,14 +4048,14 @@ struct Any {
 		const int64_t together = folds ? most(compose::groups(plan, (int64_t)plan.parts.size())) : 1;
 		const int64_t part = folds ? 4 : 1;
 		/* Of such passes all threads end together. */
-		const int64_t wanted = ((plan.work > 0) ? 2 : 1) * threads;
+		const int64_t wanted = ((plan.work > 0) ? turns : 1) * threads;
 		int64_t held = together * kept, many = 1;
 		compose::Strip cut;
 
 		for (int d = 0; d < 3; d++) {
 
 			const int64_t of = compose::detail::unmixed(plan, d);
-			int64_t least = (2 != d) ? 1 : (plan.work > 0) ? MRLANG_LINES_RUN : 16;
+			int64_t least = (2 != d) ? 1 : (plan.work > 0) ? run : 16;
 
 			while ((least > 16) && (of > 0) && (held / of * least > room))
 				least /= 2;
@@ -4349,6 +4352,10 @@ struct Any {
 		if (may(STRIPS))
 			in_strips();
 
+		/* As thin as pays for its trips to the memory, and one for each thread at least. */
+		if (THIN == way)
+			in_strips(16, 1);
+
 		if (may(COILS))
 			in_boxes();
 
@@ -4362,7 +4369,7 @@ struct Any {
 
 		switch (way) {
 		case RULES: case PASSES: return nullptr;
-		case STRIPS: return strip.any() ? nullptr : "no axis that all passes leave alone, with a strip for every thread's cache";
+		case STRIPS: case THIN: return strip.any() ? nullptr : "no axis that all passes leave alone, with a strip for every thread's cache";
 		case COILS: return !in_turn.empty() ? nullptr : "parts that are not one transform there and back in a thread's memory";
 		case SLABS: return in_slabs ? nullptr : "parts that are not a fold, one axis there and back, and a fold";
 		case FOLDS: return !in_folds.empty() ? nullptr : "parts that do not end with a fold onto one image in a thread's memory";
@@ -4478,7 +4485,7 @@ struct Any {
 		const int64_t threads = std::min((int64_t)threads_of(), std::max((int64_t)plan.parts.size(), (int64_t)1));
 
 		switch (taken()) {
-		case STRIPS: return held() * (int64_t)threads_of();
+		case STRIPS: case THIN: return held() * (int64_t)threads_of();
 		case SLABS: return (int64_t)slab() * (int64_t)threads_of();
 		case COILS: case FOLDS: return held() * threads;
 		case PARTS: return (held() + (meets() ? (int64_t)written() : 0)) * threads;
@@ -4492,7 +4499,7 @@ struct Any {
 	}
 };
 
-static const char* const way_names[Any::WAYS] = { "", "strips", "coils", "slabs", "folds", "parts", "passes", "planes", "launches", "images" };
+static const char* const way_names[Any::WAYS] = { "", "strips", "thin strips", "coils", "slabs", "folds", "parts", "passes", "planes", "launches", "images" };
 
 static std::string way_name(Any::Way way, int64_t many) { return way_names[way] + ((0 != many) ? " " + std::to_string(many) : std::string()); }
 
