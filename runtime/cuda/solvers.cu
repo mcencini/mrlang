@@ -240,14 +240,29 @@ __global__ void k_leaning(F f, W w, P p, real t, bool after, Layout l) {
   }
 }
 
-/// A pass of common/differences.h, over fewer than 2^32 entries.
-template <class P, bool Pairs> __global__ void k_near(P pass, Grid grid, int64_t n, double *parts) {
+/// A pass of common/differences.h, over fewer than 2^32 entries.  At most PARTS blocks run,
+/// some three to each unit of a large card: with registers for three the compiler can ask
+/// for all neighbours at once, where it would save registers and wait several times.
+template <class P, bool Pairs>
+__global__ __launch_bounds__(WIDTH, 3) void k_near(P pass, Grid grid, int64_t n, double *parts) {
   __shared__ double shared[P::Out > 0 ? WIDTH : 1];
   double s[P::Out + 1] = {};
+  // Where an entry lies along each axis goes on by a fixed step, without divisions.
+  uint32_t run[P::Rank], step[P::Rank], within[P::Rank];
+  MRLANG_UNROLL
+  for (int k = 0; k < P::Rank; ++k) {
+    run[k] = uint32_t(grid.size[k] * grid.stride[k]);
+    step[k] = WIDTH * gridDim.x % run[k];
+    within[k] = (threadIdx.x + WIDTH * blockIdx.x) % run[k];
+  }
   EACH(i, n) {
     Near<P::Rank, Pairs> beside;
-    for (int k = 0; k < P::Rank; ++k)
-      beside.set(k, uint32_t(i) / uint32_t(grid.stride[k]) % uint32_t(grid.size[k]), grid);
+    MRLANG_UNROLL
+    for (int k = 0; k < P::Rank; ++k) {
+      beside.lies(k, within[k], grid);
+      const uint32_t left = run[k] - step[k]; // up to the run's end, which may be 2^32
+      within[k] = within[k] >= left ? within[k] - left : within[k] + step[k];
+    }
     pass(i, beside, s);
   }
   if (P::Out)
