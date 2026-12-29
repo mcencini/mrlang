@@ -1,6 +1,7 @@
 # Steps on patches: one rule
 
-Status: a design. Nothing of it is built yet. It is to replace, and delete:
+Status: a design, of which the steps on a group are built on the processor
+(`runtime/cpu/patches.h`). It is to replace, and delete:
 
 | today | what it does | lines |
 | --- | --- | --- |
@@ -72,8 +73,26 @@ patch and no search, 96 x 160 x 160 and 5 contrasts, 4 threads:
 | blocks of 8 | 15 ms | 46 ms | 44 ms |
 | blocks of 4 | 19 ms | 56 ms | 55 ms |
 
-So it is not the search that costs, but the way through a copy of the planes and the sums. The
-same step without them is the first thing to build.
+So it is not the search that costs, but the way through a copy of the planes and the sums.
+
+**On the processor both now run the same steps** (`Steps` in `runtime/cpu/patches.h`), and each
+says only where its groups lie. One thread, milliseconds, by hand / now, the shorter of two turns:
+
+| | step | gradient |
+| --- | --- | --- |
+| low rank, 5 x 64 x 160 x 160, blocks of 8 | 39.0 / 30.1 | |
+| the same, blocks of 4 | 50.3 / 34.3 | |
+| 10 contrasts, blocks of 8 | 110.6 / 92.6 | |
+| 100 frames x 192 x 192, blocks of 6 | 105.7 / 103.4 | |
+| 5 x 32 x 160 x 160, blocks of 5 with windows of 3 | 115.9 / 126.0 | |
+| similar, 5 x 16 x 48 x 48, 10 patches of 5, places known | 56.3 / 51.2 | 130.3 / 121.7 |
+| the same, 8 patches of 4 | 10.0 / 10.5 | 21.3 / 21.3 |
+| the same, 6 patches of 3 | 28.8 / 31.6 | 62.8 / 63.2 |
+
+What made blocks faster is the order of reading: a group is asked for while the one beside it is
+read. Windows and very small patches are still 5 to 10 % slower. A thread holds 17 arrays of a
+group, 0.4 MiB for 5 contrasts and blocks of 8, where low rank held some columns before; similar
+patches hold half of what they did.
 
 ## Order
 
