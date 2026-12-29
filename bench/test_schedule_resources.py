@@ -20,9 +20,12 @@ class ResourceTests(unittest.TestCase):
 
     def test_cuda_ptxas_row(self):
         # #414 machine_code.reported(PTXAS)["pass_kernel"], plus SASS counts.
-        facts = from_ptxas({"registers": 62, "spill": 16, "shared": 5}, "ptxas/v1")
+        facts = from_ptxas(
+            {"registers": 62, "spill": 16, "frame": 344, "shared": 5}, "ptxas/v1"
+        )
         self.assertEqual(facts["registers"], Fact(62, "ptxas/v1", "compiled"))
         self.assertEqual(facts["spill_stores"].value, 16)
+        self.assertEqual(facts["stack_frame"].value, 344)
         self.assertNotIn("group_memory", facts)
         facts.update(fixture(max_registers=255, threads=256, max_threads=1024))
         self.assertEqual(
@@ -30,6 +33,22 @@ class ResourceTests(unittest.TestCase):
         )
         self.assertIsNone(from_ptxas({"spill": 0}, "ptxas/v1")["spill_stores"].value)
         self.assertIsNone(from_ptxas({}, "ptxas/v1")["registers"].value)
+        self.assertIsNone(from_ptxas({}, "old-parser")["stack_frame"].value)
+
+    def test_calibration_and_residency_are_context(self):
+        for backend in ("cpu", "cuda", "hip", "metal"):
+            facts = fixture(
+                memory_bandwidth=200_000_000_000,
+                cache_bytes=8 << 20,
+                cache_bandwidth=None,
+                launch_ns=4200,
+            )
+            if backend != "cpu":
+                facts.update(fixture(resident_groups=None, group_bandwidth=10**12))
+            self.assertEqual(check_limits(backend, facts), check_limits(backend, {}))
+            self.assertEqual(units(backend)["launch_ns"], "ns/dispatch")
+        with self.assertRaises(ValueError):
+            check_limits("cuda", fixture(memory_bandwidth=0))
 
     def test_hip_scopes(self):
         for width in (32, 64):

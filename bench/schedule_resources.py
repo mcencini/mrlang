@@ -37,18 +37,42 @@ _LIMITS = {
     "hip": {**_COMMON, **_GROUP, "vgpr": "VGPR/lane", "sgpr": "SGPR/wave"},
     "metal": {**_COMMON, **_GROUP},
 }
+_CALIBRATION = {
+    "cache_bytes": "bytes/cache domain",
+    "cache_bandwidth": "bytes/s/device",
+    "memory_bandwidth": "bytes/s/device",
+    "launch_ns": "ns/dispatch",
+}
+_RESIDENCY = {
+    "resident_groups": "groups/compute unit",
+    "group_bandwidth": "bytes/s/device",
+}
 _CONTEXT = {
-    "cpu": {"simd_bytes": "bytes/vector", "cache_bytes": "bytes/cache domain"},
-    "cuda": {"subgroup": "threads/warp", "spill_stores": "static bytes/thread"},
+    "cpu": {"simd_bytes": "bytes/vector"},
+    "cuda": {
+        "subgroup": "threads/warp",
+        "spill_stores": "static bytes/thread",
+        "stack_frame": "bytes/thread",
+    },
     "hip": {"subgroup": "threads/wave"},
     "metal": {"subgroup": "threads/SIMD group"},
 }
 
 
 def units(backend):
-    """Names, units and scopes. max_* denotes an applicable hard bound."""
+    """Names, units and scopes. max_* denotes an applicable hard bound.
+
+    Record cache level and domain, bandwidth benchmark and the native compute
+    unit (e.g. SM or CU) in the source. Residency concerns this group's launch.
+    """
     limits = _LIMITS[backend]
-    return {**limits, **{"max_" + k: v for k, v in limits.items()}, **_CONTEXT[backend]}
+    return {
+        **limits,
+        **{"max_" + k: v for k, v in limits.items()},
+        **_CALIBRATION,
+        **(_RESIDENCY if backend != "cpu" else {}),
+        **_CONTEXT[backend],
+    }
 
 
 def check_limits(backend, facts):
@@ -56,7 +80,14 @@ def check_limits(backend, facts):
     extra = facts.keys() - units(backend).keys()
     if extra:
         raise ValueError(f"unrecognized {backend} fields: {sorted(extra)}")
-    for key in ("threads", "subgroup", "simd_bytes"):
+    for key in (
+        "threads",
+        "subgroup",
+        "simd_bytes",
+        "memory_bandwidth",
+        "group_bandwidth",
+        "cache_bandwidth",
+    ):
         if key in facts and facts[key].value == 0:
             raise ValueError(f"zero {key}")
     result = {"exceeded": [], "unknown": [], "estimated_over": []}
@@ -82,7 +113,11 @@ def from_ptxas(row, source):
     """
     return {
         key: Fact(None if row.get(column) == 0 else row.get(column), source, "compiled")
-        for key, column in (("registers", "registers"), ("spill_stores", "spill"))
+        for key, column in (
+            ("registers", "registers"),
+            ("spill_stores", "spill"),
+            ("stack_frame", "frame"),
+        )
     }
 
 
