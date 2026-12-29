@@ -27,12 +27,13 @@ namespace mrlang_solvers {
 /// The terms of a sum that count.  Nobody may have filled the array of one with zero.
 struct Counted {
   int32_t in[TERMS], terms = 0;
-  double c[TERMS];
+  double c[TERMS], d[TERMS]; // d: of the second result, if any
 
   explicit Counted(const Op &o) {
     for (int k = 0; k < o.terms; ++k)
-      if (o.c[k] != 0 || (terms == 0 && k + 1 == o.terms)) {
+      if (o.c[k] != 0 || o.d[k] != 0 || (terms == 0 && k + 1 == o.terms)) {
         in[terms] = o.in[k];
+        d[terms] = o.d[k];
         c[terms++] = o.c[k];
       }
   }
@@ -120,6 +121,52 @@ template <class V> bool fused(V &v, const Op &o, const Op &next, void **buffers)
   default:
     return make(std::integral_constant<int, 3>{});
   }
+}
+
+/// The operation `i`, a lift, and the derivatives of shrinkages applied to it where it lies,
+/// as one pass: the last operation that this did, or `i` for none.
+template <class V, class Due>
+int64_t derived(V &v, const Layer &f, int64_t i, void **buffers, const Due &due) {
+  const Op &o = f.ops[i];
+  const bool field = o.in[1] >= 0;
+  if (o.factors >= 0 || o.in[0] < 0 || field == bool(o.part) || o.grid->pairs || o.terms < 1)
+    return i;
+  const int count = field ? 2 : 1, rank = int(o.grid->rank);
+  const Op *found[2] = {};
+  int64_t last = i;
+  for (int k = 0; k < count; ++last) {
+    if (last + 1 == f.count)
+      return i;
+    const Op &next = f.ops[last + 1];
+    const bool same = next.kind == SUM && next.dual < 0 && next.terms == 1 && next.c[0] == 1 &&
+                      next.in[0] == o.out && next.out == o.out;
+    if (same)
+      continue;
+    const int64_t size = o.size * (k ? rank * (rank + 1) / 2 : rank);
+    if (next.kind != TANGENT || next.out != o.out || !due(next) || next.t <= 0 || next.result ||
+        next.split != k * o.size * rank || next.size != size ||
+        !Tangent<cx *>::fits(*next.layout, o.size, int(size / o.size)))
+      return i;
+    found[k++] = &next;
+  }
+  auto at = [&](int k) { return o.in[k] < 0 ? nullptr : buffers[o.in[k]]; };
+  void *in[] = {at(2), at(3)};
+  auto run = [&](auto point) {
+    using P = decltype(point(*found[0]));
+    auto one = [&](const Op &t) {
+      const Layout &l = *t.layout;
+      const bool apart = l.joint[0] * l.joint[1] == 1;
+      return Tangent<P>{point(t), l, real(t.t), real(t.lift), t.part != 0, apart, o.size};
+    };
+    Differences<V>{v, *o.grid, o.size}.derived(at(0), at(1), o.c[0], o.c[1], o.terms, in, o.c + 2,
+                                            buffers[o.out], one(*found[0]),
+                                            one(*found[count - 1]));
+  };
+  if (found[0]->stored)
+    run([&](const Op &t) { return Packed(buffers[t.in[0]], t.stored, t.split); });
+  else
+    run([&](const Op &t) { return static_cast<const cx *>(buffers[t.in[0]]) + t.split; });
+  return last;
 }
 
 /// Keeps apart what was put off and proximal steps in the same memory: a place of a
@@ -317,6 +364,9 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms, bool ahead = fals
     case SUM:
       if (o.terms == 0)
         v.combine(false, 0, out, out, o.size);
+      else if (dual)
+        summed(Counted(o), buffers,
+               [&, s = Counted(o)](auto w) { v.both(w, s.d, out, dual, o.size); });
       else if (const Counted s(o); s.terms > 1 || s.c[0] != 1 || s.in[0] != o.out)
         summed(s, buffers, [&](auto s) { v.assign(s, out, o.size); });
       break;
@@ -476,6 +526,11 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms, bool ahead = fals
         });
         break;
       }
+      if constexpr (V::Fetches)
+        if (const int64_t last = derived(v, f, i, buffers, due); last > i) {
+          i = last;
+          break;
+        }
       Differences<V>{v, *o.grid, o.size}.lift(at(0), at(1), o.c[0], o.c[1], o.terms, in, o.c + 2,
                                               out, o.part);
       break;

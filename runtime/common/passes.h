@@ -322,6 +322,40 @@ template <class W> struct Assign {
   template <class S> MRLANG_HD void operator()(int64_t i, S *) const { out[i] = w(i); }
 };
 
+/// Two sums of the same arrays, into the memory of any of them
+template <int N> struct Both {
+  static constexpr int In = 0, Out = 0;
+  Sum<N> w;
+  real d[N];
+  cx *out, *dual;
+  template <class S> MRLANG_HD void operator()(int64_t i, S *) const {
+    cx a = w.c[0] * w.in[0][i], b = d[0] * w.in[0][i];
+    for (int k = 1; k < N; ++k) {
+      const cx v = w.in[k][i];
+      a = a + w.c[k] * v;
+      b = b + d[k] * v;
+    }
+    out[i] = a;
+    dual[i] = b;
+  }
+};
+
+/// The derivative of a shrinkage by `own`, of a group whose point has the size `length` and
+/// is `size` before it was shrunk, applied to b:  b[o] -> m b[o] + d a[o], where `square` is
+/// |a|^2 and `along` is <a, b>.  With `rest` b less that.
+struct Bend {
+  real m, d;
+  bool on;
+  MRLANG_HD Bend(real square, real along, real length, real size, real own, bool rest) {
+    on = length > 0 && size > own;
+    d = on ? own / size * along / square : real(0);
+    m = on ? own / size : real(1);
+    d = rest ? -d : d;
+    m = rest ? m : 1 - m;
+  }
+  MRLANG_HD cx operator()(cx b, cx a) const { return {m * b.x + d * a.x, m * b.y + d * a.y}; }
+};
+
 /// The parts of z stay where those of p are above zero: the derivative of Clamp,
 /// from what that returned.
 struct Mask {
@@ -413,6 +447,10 @@ template <class Backend> class Passes {
   static cx *c(void *p) { return static_cast<cx *>(p); }
 
 public:
+  /// Whether every pass reads its arrays from memory again: then it is worth more to join
+  /// two of them than where they share their trips through a cache (cpu/sweep.h).
+  static constexpr bool Fetches = false;
+
   /// out = f in, or out += f in
   void combine(bool add, double f, void *in, void *out, int64_t n) {
     if (add)
@@ -556,6 +594,11 @@ public:
   }
   void mask(void *z, void *p, int64_t n) { run(Mask{c(z), c(p)}, n); }
   template <class W> void assign(W w, void *out, int64_t n) { run(Assign<W>{w, c(out)}, n); }
+  template <int N> void both(const Sum<N> &w, const double *d, void *out, void *dual, int64_t n) {
+    Both<N> p{w, {}, c(out), c(dual)};
+    std::copy_n(d, N, p.d);
+    run(p, n);
+  }
 };
 
 } // namespace mrlang_solvers

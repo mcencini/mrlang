@@ -177,9 +177,11 @@ def test_calls_of_one_network_share_a_sum(device, monkeypatch):
 
 
 @pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("batch", [1, 3])
 @pytest.mark.parametrize("patch", [6, 5, None])
-def test_images_wait_as_the_network_takes_them(device, patch, monkeypatch):
-    """In half precision: the same numbers as without, up to the summing."""
+def test_images_wait_as_the_network_takes_them(device, patch, batch, monkeypatch):
+    """In half precision: the same numbers as without.  Timing must not choose how many
+    patches go in a pass: that alone moves a gradient in bfloat16 by 1e-3."""
     if patch is None:
         patch = 12
     monkeypatch.setenv("MRLANG_HALVES", "1")
@@ -196,7 +198,7 @@ def test_images_wait_as_the_network_takes_them(device, patch, monkeypatch):
         monkeypatch.setattr(_denoiser, "_leaves", lambda t, on=on: on)
         torch.manual_seed(0)
         net = Net().to(device)
-        D = mr.Denoiser(net, patch, device=device, dtype=torch.bfloat16, seed=3, scale=None)  # fmt: skip # noqa: E501
+        D = mr.Denoiser(net, patch, device=device, dtype=torch.bfloat16, batch=batch, channels_last=False, seed=3, scale=None)  # fmt: skip # noqa: E501
         x = cplx(2, N, N, N, seed=4).to(device)
         x[0, :6] = 0  # patches that are not run
         x.requires_grad_()
@@ -205,7 +207,7 @@ def test_images_wait_as_the_network_takes_them(device, patch, monkeypatch):
         assert (made[-1] is not None) is on
     assert made[-1].dtype == torch.bfloat16 and made[-1].shape == (*x.shape, 2)
     for a, b in zip(*found, strict=True):
-        assert rel(a, b) < 1e-3
+        assert rel(a, b) < (1e-5 if device == "cpu" else 1e-3)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
