@@ -340,6 +340,208 @@ MRLANG_DEVICE void settled(const AnyLine<AX>& op, const Run& run)
 		run(op);
 }
 
+/* The weights are read by the list, a kind asked for at every value.  Unrolled over samples or
+ * items that is code of a MiB and more than 255 registers (ptxas -v, sm_86), so then one goes
+ * after the other. */
+enum { MIXED = ~0u };
+
+/* The samples of each place of a short grid, which has some at all of them (compose::Place). */
+struct Gathered {
+
+	const int *start, *entries;
+	unsigned t0, t1, t2;	/* the place in the table: a step along each axis */
+	unsigned r1, r2;	/* extents of the samples along the axes of the table, 1 along others */
+	unsigned most;		/* samples of a place */
+
+	MRLANG_DEVICE size_t which(unsigned a, unsigned b, unsigned c) const { return ((size_t)a * t0 + (size_t)b * t1) + (size_t)c * t2; }
+	/* Sample number `entry` of a place, which is given and goes to that of the sample. */
+	MRLANG_DEVICE void sample(int entry, unsigned& a, unsigned& b, unsigned& c) const
+	{
+		const unsigned k = (unsigned)entries[entry], plane = k / r2;
+
+		c = (0 != t2) ? k % r2 : c;
+		b = (0 != t1) ? plane % r1 : b;
+		a = (0 != t0) ? plane / r1 : a;
+	}
+};
+
+/* `AnyLine` that adds up the samples of its places as it loads (FALLS), or takes its places back
+ * to the samples as it stores (RISES).  `from` and `n` of the line's sides are those of its
+ * places; the weights are the samples'. */
+template <int AX, bool FALLS, bool RISES>
+struct AnyGathering {
+
+	static constexpr int axis = AX;
+
+	AnyLine<AX> line;
+	Gathered fall, rise;
+
+	MRLANG_DEVICE cplx load(size_t g, unsigned j, unsigned row, unsigned col) const { return line.load(g, j, row, col); }
+	MRLANG_DEVICE void store(size_t g, cplx v, unsigned j, unsigned row, unsigned col) const { line.store(g, v, j, row, col); }
+
+	void beside(const AnyGathering& b) { line.beside(b.line); }
+	MRLANG_DEVICE void go(const AnyGathering& b, size_t i) { line.go(b.line, i); }
+};
+
+template <int AX> using AnyFalling = AnyGathering<AX, true, false>;
+template <int AX> using AnyRising = AnyGathering<AX, false, true>;
+template <int AX> using AnyBetween = AnyGathering<AX, true, true>;
+
+/* Its way in or out, M samples at a time, each with one weight stored as K says and with MORE a
+ * complex number beside it (the phase of a shift), or with K = MIXED a list of them. */
+template <int AX, unsigned K, bool MORE, unsigned M>
+struct Gathers {
+
+	const AnyLine<AX>& f;
+	const Gathered& t;
+
+	/* A weight as it is stored, or its conjugate. */
+	template <unsigned KIND>
+	static MRLANG_DEVICE cplx one(const Listed& w, unsigned item, unsigned a, unsigned b, unsigned c)
+	{
+		const cplx u = weighed({ 1.f, 0.f }, w.w + (ptrdiff_t)item * w.step, w.at(a, b, c), KIND);
+
+		return { u.x, (0 != (w.kind & 1u)) ? -u.y : u.y };
+	}
+	static MRLANG_DEVICE cplx weigh(const List& w, cplx v, unsigned item, unsigned a, unsigned b, unsigned c)
+	{
+		if constexpr (MIXED == K) {
+
+			return w(v, item, a, b, c);
+
+		} else {
+
+			if constexpr (compose::AS_IT_IS != K)
+				v = cmul(v, one<K>(w.f0, item, a, b, c));
+
+			if constexpr (MORE)
+				v = cmul(v, one<compose::COMPLEX>(w.f1, item, a, b, c));
+
+			return v;
+		}
+	}
+
+	/* Where there are fewer samples the first is read once more and counts nothing, and so
+	 * for places beyond what is there: no choice lies between two reads. */
+	MRLANG_DEVICE cplx load(size_t, unsigned line, unsigned row, unsigned col) const
+	{
+		unsigned a = (1 == AX) ? row : line, b = (1 == AX) ? line : row, c = col;
+		unsigned& j = (0 == AX) ? a : b;
+		const bool there = j - f.in.from < f.in.n;
+
+		j = there ? j - f.in.from : 0;
+
+		const size_t which = t.which(a, b, c);
+		const int from = t.start[which], n = t.start[which + 1] - from;
+		cplx sum = czero();
+
+		for (int done = 0; done < n; done += (int)M) {
+
+			cplx v[M];
+
+			MRLANG_UNROLL
+			for (unsigned m = 0; m < M; m++) {
+
+				const bool some = done + (int)m < n;
+				unsigned x = a, y = b, z = c;
+
+				t.sample(from + (some ? done + (int)m : 0), x, y, z);
+				v[m] = cscale(weigh(f.in.w, f.in.p[f.in.at(x, y, z) + f.item * f.in.image], f.item, x, y, z), some ? 1.f : 0.f);
+			}
+
+			MRLANG_UNROLL
+			for (unsigned m = 0; m < M; m++)
+				sum = cadd(sum, v[m]);
+		}
+
+		return { there ? sum.x : 0.f, there ? sum.y : 0.f };
+	}
+
+	MRLANG_DEVICE void store(size_t, cplx v, unsigned line, unsigned row, unsigned col) const
+	{
+		unsigned a = (1 == AX) ? row : line, b = (1 == AX) ? line : row, c = col;
+		unsigned& j = (0 == AX) ? a : b;
+
+		j -= f.out.from;
+
+		if (j >= f.out.n)
+			return;
+
+		const size_t which = t.which(a, b, c);
+		const int from = t.start[which], n = t.start[which + 1] - from;
+
+		v = cmul(v, f.scale);
+
+		for (int done = 0; done < n; done += (int)M) {
+
+			cplx u[M], was[M];
+			cplx* to[M];
+
+			MRLANG_UNROLL
+			for (unsigned m = 0; m < M; m++) {
+
+				const bool some = done + (int)m < n;
+				unsigned x = a, y = b, z = c;
+
+				t.sample(from + (some ? done + (int)m : 0), x, y, z);
+				to[m] = f.out.p + f.out.at(x, y, z) + f.item * f.out.image;
+				u[m] = weigh(f.out.w, v, f.item, x, y, z);
+				was[m] = (0 != f.out.adds) ? *to[m] : czero();
+			}
+
+			MRLANG_UNROLL
+			for (unsigned m = 0; m < M; m++)
+				if (done + (int)m < n)
+					*to[m] = cadd(was[m], u[m]);
+		}
+	}
+};
+
+/* A place of several samples is as many reads as a thread waits for at once. */
+template <int AX, bool FALLS, bool RISES>
+struct asks<AnyGathering<AX, FALLS, RISES>> : std::true_type {};
+template <int AX, unsigned K, bool MORE, unsigned M>
+struct asks<Gathers<AX, K, MORE, M>> : std::integral_constant<bool, (M > 1) || (MIXED == K)> {};
+
+template <bool LOADS, int AX, bool FALLS, bool RISES, class Run>
+MRLANG_DEVICE void settled(const AnyGathering<AX, FALLS, RISES>& op, const Run& run)
+{
+	if constexpr (LOADS ? FALLS : RISES) {
+
+		const AnyLine<AX>& f = op.line;
+		const List& w = LOADS ? f.in.w : f.out.w;
+		const Gathered& t = LOADS ? op.fall : op.rise;
+
+		const auto with = [&](auto known, auto more) {
+
+			if (1 == t.most)
+				run(Gathers<AX, decltype(known)::value, decltype(more)::value, 1>{ f, t });
+			else
+				run(Gathers<AX, decltype(known)::value, decltype(more)::value, 4>{ f, t });
+		};
+		const std::integral_constant<unsigned, compose::COMPLEX> whole{};
+		const std::integral_constant<unsigned, compose::PAIRS> half{};
+		const bool more = (2 == w.n) && (compose::COMPLEX == (w.f1.kind & ~1u));
+
+		if (0 == w.n)
+			with(std::integral_constant<unsigned, compose::AS_IT_IS>{}, std::false_type{});
+		else if ((1 == w.n) && (compose::COMPLEX == (w.f0.kind & ~1u)))
+			with(whole, std::false_type{});
+		else if ((1 == w.n) && (compose::PAIRS == (w.f0.kind & ~1u)))
+			with(half, std::false_type{});
+		else if (more && (compose::COMPLEX == (w.f0.kind & ~1u)))
+			with(whole, std::true_type{});
+		else if (more && (compose::PAIRS == (w.f0.kind & ~1u)))
+			with(half, std::true_type{});
+		else
+			run(Gathers<AX, MIXED, false, 1>{ f, t });
+
+	} else {
+
+		settled<LOADS>(op.line, run);
+	}
+}
+
 /* The matrices of a place are found by a step along each axis or, kept only where they are
  * not zero, in a table: of every place, or of the run that is kept of a line (`Mix`). */
 struct Table {
@@ -806,15 +1008,16 @@ struct Across1 {
 
 /* A transform along one of the first two axes and the one back (compose::Pass::ROUND): the
  * ends are those of a transform alone, and the weights between go with the last butterflies. */
-template <int AX>
+template <int AX, class Line = AnyLine<AX>>
 struct AnyRound {
 
-	AnyLine<AX> line;
+	Line line;
 	Weighing mid;
 
 	void beside(const AnyRound& b) { line.beside(b.line); mid.beside(b.mid); }
 	MRLANG_DEVICE void go(const AnyRound& b, size_t i) { line.go(b.line, i); mid.go(b.mid, i); }
 };
+template <int AX> using AnyRoundBetween = AnyRound<AX, AnyBetween<AX>>;
 
 /* The weights of a line along an outer axis, stored as K says: one place and a step.  With the
  * three places of each frequency the block had 512 bytes to read back from the stack. */
@@ -841,8 +1044,8 @@ struct KnownStepping {
 };
 
 /* `turned_block` of lines.cuh with the ways that weights are stored asked outside the loops. */
-template <int AX, class L>
-MRLANG_DEVICE void any_round_block(const Geom& m, L l, const cplx* table, const AnyRound<AX>& op, unsigned T, cplx* smem,
+template <int AX, class Line, class L>
+MRLANG_DEVICE void any_round_block(const Geom& m, L l, const cplx* table, const AnyRound<AX, Line>& op, unsigned T, cplx* smem,
 		size_t bx, size_t by, unsigned tid, unsigned nthreads)
 {
 	const Row Q = row_across(T);
@@ -854,7 +1057,7 @@ MRLANG_DEVICE void any_round_block(const Geom& m, L l, const cplx* table, const 
 
 	settled<true>(op.line, [&](const auto& line) {
 
-		ahead(filled, T, tid, nthreads,
+		ahead<ahead_of<decltype(line)>>(filled, T, tid, nthreads,
 			[&](unsigned j, unsigned c) { return signed_at(line.load(0, j, row, x0 + ((c < most) ? c : most)), j, m.centred); },
 			[&](unsigned j, unsigned c, cplx v) { tile[(size_t)j * Q + c] = v; });
 	});
@@ -1823,11 +2026,6 @@ struct Places {
  * read once, and what they add to one image is written once.  A pass for every item read the
  * image again for every coil (8 coils on a processor: twice the time). */
 enum Way { FALL, RISE, FALL_AND_RISE };
-
-/* The weights are read by the list, a kind asked for at every value.  Unrolled over samples or
- * items that is code of a MiB and more than 255 registers (ptxas -v, sm_86), so then one goes
- * after the other. */
-enum { MIXED = ~0u };
 
 struct AnyFold {
 

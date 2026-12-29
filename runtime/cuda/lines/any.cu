@@ -19,6 +19,12 @@ MRLANG_KINDS(any_strided, mrlang_lines::AnyLine<1>)
 MRLANG_KINDS(any_row, mrlang_lines::AnyLine<2>)
 MRLANG_KINDS(any_round, mrlang_lines::AnyRound<0>)
 MRLANG_KINDS(any_round, mrlang_lines::AnyRound<1>)
+MRLANG_KINDS(any_strided, mrlang_lines::AnyFalling<0>)
+MRLANG_KINDS(any_strided, mrlang_lines::AnyFalling<1>)
+MRLANG_KINDS(any_strided, mrlang_lines::AnyRising<0>)
+MRLANG_KINDS(any_strided, mrlang_lines::AnyRising<1>)
+MRLANG_KINDS(any_round, mrlang_lines::AnyRoundBetween<0>)
+MRLANG_KINDS(any_round, mrlang_lines::AnyRoundBetween<1>)
 MRLANG_KINDS(any_inner, mrlang_lines::Crossing)
 MRLANG_KINDS(any_inner, mrlang_lines::Weighing)
 MRLANG_KINDS(any_mixed, mrlang_lines::Mixed<0>)
@@ -687,6 +693,22 @@ static bool is_wide(size_t count, size_t matrices, size_t rows)
 	return (count > MRLANG_LINES_MOST) || ((1 == matrices) && (rows > MRLANG_LINES_MOST));
 }
 
+/* The transform's own fields of a pass, with or without tables at its ends. */
+template <int AX>
+static AnyLine<AX>& line_of(AnyLine<AX>& f) { return f; }
+template <int AX, bool FALLS, bool RISES>
+static AnyLine<AX>& line_of(AnyGathering<AX, FALLS, RISES>& f) { return f.line; }
+
+/* Of two weights at a table, a complex number is the second (`Gathers`). */
+static void in_order(List& w)
+{
+	if ((2 == w.n) && (compose::COMPLEX == (w.f0.kind & ~1u)) && (compose::PAIRS == (w.f1.kind & ~1u)))
+		std::swap(w.f0, w.f1);
+}
+
+/* So many blocks to an item keep a card busy: twelve for each of the 84 processors of an A40. */
+#define MRLANG_ANY_SHARES 1024
+
 /* Items as `Many` has them. */
 struct Beside {
 
@@ -1055,6 +1077,49 @@ struct Any {
 		return true;
 	}
 
+	/* Zeros where the samples of a table that lie at none of its places go, before its other ones
+	 * are written; `next` of the items after the first. */
+	static void unreached(const compose::Place& at, const compose::Triple& out, const Side& first, const Side& next, unsigned items)
+	{
+		const compose::Table& t = at.table;
+		compose::Triple n = out;
+		int64_t samples = 1;
+
+		for (int d = t.begin; d < t.end; d++)
+			samples *= n[d] = at.samples[d];
+
+		if (t.all >= samples)
+			return;
+
+		const size_t places[3] = { (size_t)n[0], (size_t)n[1], (size_t)n[2] };
+		AnyZero op = { first, Divisor((unsigned)n[1]), Divisor((unsigned)n[2]) };
+
+		for (unsigned item = 0; item < ((next.p == first.p) ? 1 : items); item++) {
+
+			if (0 == ((0 == item) ? first.adds : next.adds))
+				zero(op, places);
+
+			op.out.p += next.p - first.p;
+		}
+	}
+
+#ifndef MRLANG_LINES_LIBRARY
+	static Gathered gathered(const compose::Place& at)
+	{
+		const compose::Table& t = at.table;
+		unsigned step[3] = { 0, 0, 0 }, along[3] = { 1, 1, 1 }, behind = 1;
+
+		for (int d = t.end - 1; d >= t.begin; d--) {
+
+			step[d] = behind;
+			behind *= (unsigned)at.grid[d];
+			along[d] = (unsigned)at.samples[d];
+		}
+
+		return { t.start, t.entries, step[0], step[1], step[2], along[1], along[2], (unsigned)t.most };
+	}
+#endif
+
 	/* A pass that picks samples or folds, `side` of the first item and `other` of the second. */
 	bool folded(const compose::Pass& p, const compose::Pass& next, const Side* side, const Side* other, unsigned items, const compose::Strip& strip) const
 	{
@@ -1166,15 +1231,34 @@ struct Any {
 		if (!sides(next, after, src, dst, adds, work + (group.items > 1 ? held : 0), strip, other))
 			return false;
 
+		const bool falls = p.load.table.many > 0, rises = p.store.table.many > 0;
+
 		if (compose::detail::Maker::picks(p.kind))
 			return folded(p, next, side, other, (unsigned)group.items, strip);
 
 #ifndef MRLANG_LINES_LIBRARY
 		const bool one = (compose::Place::OUTPUT == p.store.array) && (p.store.image == next.store.image);
 		const Beside beside = { one ? 1u : (unsigned)group.items, one ? (unsigned)group.items : 1u };
+		/* An image that all items load is still in the card's cache for the next one where a block
+		 * goes over them; with few blocks the card would stand idle. */
+		const size_t blocks = (size_t)(p.in[0] * p.in[1] * p.in[2] / std::max<int64_t>(1, p.in[p.axis])) / 8;
+		const bool shares = one || ((side[0].p == other[0].p) && (blocks >= MRLANG_ANY_SHARES));
+		const Beside loading = { shares ? 1u : (unsigned)group.items, shares ? (unsigned)group.items : 1u };
 #endif
 
 		const cplx scale = { p.scale[0], p.scale[1] };
+
+		for (Side* const ends : { side, other }) {
+
+			if (falls)
+				in_order(ends[0].w);
+
+			if (rises)
+				in_order(ends[1].w);
+		}
+
+		if (rises)
+			unreached(p.store, p.out, side[1], other[1], (unsigned)group.items);
 
 		if (compose::Pass::LINE == p.kind) {
 
@@ -1196,7 +1280,7 @@ struct Any {
 #ifdef MRLANG_LINES_LIBRARY
 				return pass_row(d[0] * d[1], d[1], l, op, s, p.forward, p.centred);
 #else
-				const auto ops = many(op, AnyLine<2>{ other[0], other[1], d1, d2, scale, 0 }, beside);
+				const auto ops = many(op, AnyLine<2>{ other[0], other[1], d1, d2, scale, 0 }, loading);
 
 				return by_length(l, [&](auto l) { return launch_any_row(d[0] * d[1], d[1], l, ops, s, p.forward, p.centred ? 1u : 0u); });
 #endif
@@ -1221,9 +1305,21 @@ struct Any {
 
 				return pass(m, l, op, s, rows, p.forward);
 #else
-				const auto ops = many(op, decltype(op){ other[0], other[1], d1, d2, scale, 0 }, beside);
+				const auto launch = [&](auto one) {
 
-				return by_length(l, [&](auto l) { return launch_any_strided(m, l, ops, s, rows, p.forward); });
+					auto then = one;
+
+					line_of(then) = decltype(op){ other[0], other[1], d1, d2, scale, 0 };
+
+					const auto ops = many(one, then, loading);
+
+					return by_length(l, [&](auto l) { return launch_any_strided(m, l, ops, s, rows, p.forward); });
+				};
+				constexpr int AX = decltype(op)::axis;
+				const Gathered fall = gathered(p.load), rise = gathered(p.store);
+
+				return falls ? launch(AnyFalling<AX>{ op, fall, rise })
+						: rises ? launch(AnyRising<AX>{ op, fall, rise }) : launch(op);
 #endif
 			};
 
@@ -1250,15 +1346,25 @@ struct Any {
 #ifdef MRLANG_LINES_LIBRARY
 				return round_trip(line, middle, m, P, rows);
 #else
-				using Op = AnyRound<decltype(line)::axis>;
-
+				constexpr int AX = decltype(line)::axis;
 				Weighing weights{ middle, {}, { 1.f, 0.f }, 0 }, others = weights;	/* the scale is the store's */
 
 				others.w = beyond;
 
-				const auto ops = many(Op{ line, weights }, Op{ { other[0], other[1], d1, d2, scale, 0 }, others }, beside);
+				const auto launch = [&](auto one) {
 
-				return by_length(l, [&](auto l) { return launch_any_round(m, l, ops, s, rows); });
+					auto then = one;
+
+					line_of(then.line) = decltype(line){ other[0], other[1], d1, d2, scale, 0 };
+					then.mid = others;
+
+					const auto ops = many(one, then, loading);
+
+					return by_length(l, [&](auto l) { return launch_any_round(m, l, ops, s, rows); });
+				};
+
+				return falls ? launch(AnyRoundBetween<AX>{ { line, gathered(p.load), gathered(p.store) }, weights })
+					     : launch(AnyRound<AX>{ line, weights });
 #endif
 			};
 
@@ -1707,6 +1813,14 @@ static constexpr std::array<int64_t, 2> (*cut)(const compose::Triple&) = nullptr
 
 } // namespace
 
+/* A processor keeps the passes of a table and of a transform apart: both go over strips in a
+ * thread's cache, and what lies between them stays there. */
+#ifdef MRLANG_LINES_LIBRARY
+#define MRLANG_ANY_TABLES false
+#else
+#define MRLANG_ANY_TABLES true
+#endif
+
 /* The passes of a product of `count` factors (compose.h), or null: `found` says how many
  * parts, passes, entries of working memory, launches on a card and bytes read and written;
  * `why` why there are none. */
@@ -1717,7 +1831,7 @@ extern "C" void* mrlang_lines_any(const compose::Factor* factors, int64_t count,
 	if (!any)
 		return nullptr;
 
-	any->plan = compose::plan(factors, count, { MRLANG_ANY_MOST, MRLANG_LISTED, takes_length, takes_group, cut });
+	any->plan = compose::plan(factors, count, { MRLANG_ANY_MOST, MRLANG_LISTED, takes_length, takes_group, cut, MRLANG_ANY_TABLES });
 	*why = any->plan.why;
 
 	if (!any->plan.good)

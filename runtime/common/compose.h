@@ -127,6 +127,10 @@ struct Place {
   int64_t image = 0, step = 0;
   bool adds = false;
   std::vector<Weight> weights; ///< in the order they are applied
+  /// Of a transform that adds up the samples of its places as it loads, or takes them back to
+  /// the samples as it stores: the extents of what the table is about, and that.
+  Table table;
+  Triple grid{}, samples{};
 };
 
 struct Pass {
@@ -188,6 +192,7 @@ struct Limits {
   bool (*mixes)(int64_t length, int64_t count) = nullptr; ///< a group in an innermost pass
   std::array<int64_t, 2> (*cut)(const Triple &) = nullptr; ///< how the second axis of a volume
                                                            ///< is shared out, zeros: not at all
+  bool tables = false; ///< whether a transform takes a table where it loads and stores
 };
 
 namespace detail {
@@ -316,10 +321,12 @@ inline int64_t on(const Token &t, int64_t i) {
 }
 
 /// A pass before its images are told apart: `core` between what is loaded with and what
-/// is stored with, as places in the list of tokens.
+/// is stored with, as places in the list of tokens.  A transform may have a pick just before
+/// its core and one just behind it.
 struct Draft {
   Pass::Kind kind;
   size_t load, core, end, store;
+  bool falls = false, rises = false;
 };
 
 struct Maker {
@@ -997,6 +1004,7 @@ struct Maker {
     struct Core {
       Pass::Kind kind;
       size_t begin, end;
+      bool falls = false, rises = false;
     };
     std::vector<Core> cores;
     for (size_t k = next_core(0); k < n;) {
@@ -1100,6 +1108,34 @@ struct Maker {
       const auto at = joined.begin() + (i - 2);
       joined.insert(joined.erase(at, at + 5), made, made + 3);
     }
+    // Samples are added up where a transform along an outer axis loads, and go back to their
+    // places where it stores.  One that goes there and back has both or none, one alone the
+    // first if it could have both: fewer kernels.
+    const auto near = [&](size_t i, Pass::Kind kind, bool forward) {
+      return i < joined.size() && joined[i].kind == kind && every(joined[i].begin) &&
+             tokens[joined[i].begin].forward == forward;
+    };
+    for (size_t i = 0; limits.tables && join && i < joined.size(); ++i) {
+      if ((joined[i].kind != Pass::LINE && joined[i].kind != Pass::ROUND) ||
+          tokens[joined[i].begin].axis == 2)
+        continue;
+      bool falls = i > 0 && near(i - 1, Pass::PICK, false) && joined[i - 1].end == joined[i].begin;
+      bool rises = near(i + 1, Pass::PICK, true) && joined[i].end == joined[i + 1].begin;
+      if (joined[i].kind == Pass::ROUND)
+        falls = rises = falls && rises;
+      rises = rises && (joined[i].kind == Pass::ROUND || !falls);
+      if (rises) {
+        joined[i].end = joined[i + 1].end;
+        joined[i].rises = true;
+        joined.erase(joined.begin() + std::ptrdiff_t(i + 1));
+      }
+      if (falls) {
+        joined[i].begin = joined[i - 1].begin;
+        joined[i].falls = true;
+        joined.erase(joined.begin() + std::ptrdiff_t(i - 1));
+        --i;
+      }
+    }
     // What lies between two of them.  The one before can store sums over images, the one
     // after load an image several times, both with a few weights; copies do the rest.
     size_t at = 0;
@@ -1114,7 +1150,8 @@ struct Maker {
         --q;
       p = std::min(p, q);
       if (before) {
-        drafts.push_back({joined[i - 1].kind, at, joined[i - 1].begin, joined[i - 1].end, p});
+        const Core &c = joined[i - 1];
+        drafts.push_back({c.kind, at, c.begin + c.falls, c.end - c.rises, p, c.falls, c.rises});
         at = p;
       }
       for (bool some = !before && !after; p < q || some; some = false) {
@@ -1125,6 +1162,17 @@ struct Maker {
       }
     }
     return true;
+  }
+  /// Whether a pick has samples at every place of its grid, for all images.
+  bool every(size_t k) const {
+    const Triple &places = tokens[k].forward ? grid[k] : grid[k + 1];
+    bool ok = true;
+    for (int64_t j = 0; ok && j < images_at(k); ++j) {
+      int64_t image = j;
+      const Table &t = tokens[k].term(image, tokens[k].before).table;
+      ok = t.many == product(&places[size_t(t.begin)], t.end - t.begin);
+    }
+    return ok;
   }
   /// How far one side of a pass gets from `from` on: up to a token that is `what`, or one
   /// weight too many.
@@ -1236,6 +1284,14 @@ struct Maker {
     return m;
   }
 
+  /// The table of a pick at one side of a transform.
+  void gathers(size_t k, int64_t image, Place *side) const {
+    const Token &t = tokens[k].term(image, tokens[k].before);
+    side->table = t.table;
+    side->grid = t.forward ? grid[k] : grid[k + 1];
+    side->samples = t.forward ? grid[k + 1] : grid[k];
+  }
+
   /// The passes of a draft, each over one image or one group; `load.image` and
   /// `store.image` count over all images.
   bool passes(const Draft &d, std::vector<Pass> *all) const {
@@ -1297,7 +1353,12 @@ struct Maker {
       const int64_t n = images_at(d.core);
       for (int64_t j = 0; j < n; ++j) {
         Pass q = p;
-        q.load.image = loads(d.load, d.core, j, &q.load.weights);
+        const size_t from = d.core - d.falls, to = d.end + d.rises;
+        q.load.image = loads(d.load, from, j, &q.load.weights);
+        if (d.falls)
+          gathers(from, j, &q.load);
+        if (d.rises)
+          gathers(d.end, j, &q.store);
         if (inside(d.kind) || d.kind == Pass::FOLD || d.kind == Pass::ROUND)
           stores(d.core + 1, d.end - 1, j, &q.middle);
         if (picks(d.kind)) {
@@ -1308,7 +1369,7 @@ struct Maker {
           q.grid = t.forward ? grid[d.core] : grid[d.core + 1];
           q.samples = t.forward ? grid[d.end] : grid[d.core];
         }
-        q.store.image = stores(d.end, d.store, j, &q.store.weights);
+        q.store.image = stores(to, d.store, j, &q.store.weights);
         all->push_back(std::move(q));
       }
       return true;
@@ -1460,7 +1521,8 @@ struct Maker {
       for (Pass &p : all[s]) {
         const int64_t part = owner[which++];
         bool same = s > 0 && s + 1 < steps && p.load.step == p.store.step && p.count == many_out(p) &&
-                    p.first == p.then && !picks(p.kind) && p.kind != Pass::SIDE;
+                    p.first == p.then && !picks(p.kind) && p.kind != Pass::SIDE &&
+                    p.load.table == p.store.table && p.load.table.many == 0;
         // Long on both sides: a part of the rows is written, then all is read once more.
         if (p.matrices.size() == 1 && std::min(p.count, p.rows) > limits.most)
           same = false;
@@ -1677,7 +1739,8 @@ inline bool goes_on(const std::vector<Weight> &a, const std::vector<Weight> &b,
 }
 
 inline bool goes_on(const Place &a, const Place &b, const Place &c, int64_t i) {
-  return a.array == c.array && a.step == c.step && c.image - a.image == i * (b.image - a.image) &&
+  return a.array == c.array && a.step == c.step && a.table == c.table && a.grid == c.grid &&
+         a.samples == c.samples && c.image - a.image == i * (b.image - a.image) &&
          goes_on(a.weights, b.weights, c.weights, i);
 }
 
@@ -1802,6 +1865,8 @@ inline int64_t unmixed(const Plan &plan, int axis) {
         ok = ok && (p.forward ? p.store.array == Place::OUTPUT : p.load.array == Place::INPUT);
         continue;
       }
+      for (const Place *side : {&p.load, &p.store})
+        ok = ok && (side->table.many == 0 || axis < side->table.begin || side->table.end <= axis);
       ok = ok && p.kind != Pass::SIDE && p.kind != Pass::TURN && p.first[axis] == 0 && p.then[axis] == 0 &&
            ((p.kind != Pass::LINE && p.kind != Pass::ROUND) || p.axis != axis) && (p.kind != Pass::INNER || axis != 2);
       for (const Matrix &m : p.matrices)
@@ -1863,11 +1928,17 @@ inline Pass cut(Pass p, const Strip &strip) {
 /// Bytes of images that the passes read and write; what is added to is read as well.
 inline int64_t moved(const Plan &plan) {
   const auto size = [](const Triple &n) { return n[0] * n[1] * n[2]; };
+  const auto through = [&](const Place &side, Triple n) { // the samples, where there is a table
+    for (int d = side.table.begin; d < side.table.end; ++d)
+      n[size_t(d)] = side.samples[size_t(d)];
+    return size(n);
+  };
   int64_t values = 0;
   for (const Part &part : plan.parts)
     for (const Pass &p : part.passes) {
       const int64_t made = p.matrices.size() == 1 ? p.rows : p.count;
-      values += p.count * size(p.in) + (p.store.adds ? 2 : 1) * (p.store.step ? made : 1) * size(p.out);
+      values += p.count * through(p.load, p.in) +
+                (p.store.adds ? 2 : 1) * (p.store.step ? made : 1) * through(p.store, p.out);
     }
   return 8 * values;
 }
