@@ -117,3 +117,23 @@ Two simultaneous forward levels are unsupported. The tested mixed
 products use reverse-over-reverse and forward-over-reverse.
 `test_elastic_equilibrium.py` compares them to a direct complex128 solve
 of the independently differentiated full strain energy.
+
+## Equilibrium with isotropic moduli
+
+Use `isotropic_equilibrium(grid, load, lam, mu, shift=s, iters=60,
+tol=5e-6)` for the isotropic law. Each Lamé parameter is a scalar
+or spatial float32 tensor. This path shares the implicit solver,
+residual checks and shift requirements above. It evaluates stress
+directly from the two parameters, without expanding an anisotropic
+matrix.
+
+In d dimensions the material acts by 2μ on trace-free strains and
+by dλ + 2μ on multiples of the identity. Both values must be finite
+and nonnegative at every site. Zero is admissible because the shift
+is strictly positive. For example, λ = 3 and μ = 0.75 give stable
+three-dimensional elasticity. Each normal-strain row has diagonal
+4.5 and off-diagonal sum 6, outside the generic dominance check.
+
+`test_isotropic_equilibrium.py` compares the solution and joint
+derivatives in load, both moduli, spacing and shift with a dense
+complex128 solve from the full strain energy.
