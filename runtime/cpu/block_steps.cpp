@@ -30,9 +30,9 @@ double every_block(const Problem &p, const List &list, int threads) {
       if (r.what == Row::TURN)
         steps.turn(list.matrices + r.matrix, p.side[r.axis], stride(p, r.axis), r.back);
       else if (r.what == Row::SOFTEN)
-        steps.soften(p.t, r.per, r.together);
+        steps.soften(p.t, r.per, r.together, list.shape(r));
       else
-        steps.lower(true, p.t, r.per);
+        steps.lower(true, p.t, r.per, list.shape(r));
     }
   });
 }

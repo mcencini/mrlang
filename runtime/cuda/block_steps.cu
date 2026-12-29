@@ -18,7 +18,7 @@ constexpr int THREADS = 128;
 constexpr int NUMBERS = 512; // of all matrices: they are an argument of the kernel
 constexpr size_t SHARED = 47 * 1024;
 
-/// The matrices, one behind the other.
+/// The matrices and functions, one behind the other.
 struct Bases {
   float f[NUMBERS];
 };
@@ -30,16 +30,19 @@ List steps(const Problem &p, const Table &list) {
     if (r.what == Row::TURN)
       a.turn(p.side[r.axis], stride(p, r.axis), r.matrix, r.back);
     else if (r.what == Row::SOFTEN)
-      a.soften(p.t, r.per, r.together);
+      a.soften(p.t, r.per, r.together, r.shape);
     else
-      a.lower(true, p.t, 0, r.per);
+      a.lower(true, p.t, 0, r.per, r.shape);
   }
   return a;
 }
 
+/// Whether it takes more than turns and sizes that are lowered.
+bool general(const Table &list) { return list.any(Row::LOWER) || list.shaped(); }
+
 /// A derivative takes the steps in the opposite order, unless that is the same.
 int kind(const Problem &p, const Table &list) {
-  return !p.along ? STEP : list.mirrored && !list.any(Row::LOWER) ? ALONG : BACK;
+  return !p.along ? STEP : list.mirrored && !general(list) ? ALONG : BACK;
 }
 
 Shared shared(const Problem &p, const Table &list, List &a) {
@@ -79,8 +82,8 @@ const char *step(const Problem &p, const Table &list, void *room, double *slope,
     return nullptr;
   Bases bases{};
   std::copy_n(list.matrices, list.numbers, bases.f);
-  constexpr int NONE_LOWERED = TURN | SOFTEN, ALL = TURN | SOFTEN | LOWER;
-  const bool all = list.any(Row::LOWER);
+  constexpr int NONE_LOWERED = TURN | SOFTEN, ALL = TURN | SOFTEN | LOWER | SHAPED;
+  const bool all = general(list);
   const int how = kind(p, list);
   const auto run = [&](const Problem &q) {
     const unsigned many = blocks(q.blocks);

@@ -146,12 +146,15 @@ struct Unfolded {
   }
 };
 
-/// Lowers the singular values of the array unfolded along one side by t.
+/// Lowers the singular values of the array unfolded along one side by t, or multiplies them by a
+/// function of them (`Shaped`).
 struct Lowering {
   Unfolded u;
   float t;
+  const float *shape;
   Matrices m; // which has the derivative for t, too
-  Lowering(const Sizes &s, bool along_L, float t) : u(s, along_L), t(t), m(u.rows) {}
+  Lowering(const Sizes &s, bool along_L, float t, const float *shape)
+      : u(s, along_L), t(t), shape(shape), m(u.rows) {}
 
   Z *G() { return m.held.data(); }
   Z *Q() { return m.Q(u.rows); }
@@ -173,7 +176,10 @@ struct Lowering {
     u.mirror(G());
     if (along)
       u.mirror(Q());
-    m.solve(u.rows, t, along);
+    if (shape)
+      m.solve(u.rows, Shaped{shape, t}, along);
+    else
+      m.solve(u.rows, Soft{t}, along);
   }
 };
 
@@ -338,18 +344,24 @@ private:
 };
 
 /// Lowers the size of the numbers by t: that of all joint entries of a voxel together, or of
-/// every number alone.
+/// every number alone.  Or it multiplies them by a function of the size (`Shaped`).
 struct Softening {
   Sizes s;
   float t;
   bool together;
+  const float *shape;
   double slope = 0.;
   std::vector<float> keep, bend;
-  Softening(const Sizes &s, float t, bool together)
-      : s(s), t(t), together(together), keep(s.used), bend(s.used) {}
+  Softening(const Sizes &s, float t, bool together, const float *shape)
+      : s(s), t(t), together(together), shape(shape), keep(s.used), bend(s.used) {}
 
   /// In place; or for a derivative at x, of d in place.
   void operator()(float *x, float *d) {
+    shape ? scale(Shaped{shape, t}, x, d) : scale(t, x, d);
+  }
+
+private:
+  template <class Gain> void scale(const Gain f, float *x, float *d) {
     for (int one = 0; one < (together ? s.K : s.K * s.L); ++one) {
       Wide sum{};
       for (int v = 0; v < s.used; v += LANES) {
@@ -361,7 +373,7 @@ struct Softening {
             cross += a * get(d + r + v);
         });
         Wide a, b;
-        sum += mrlang_block_steps::weights(size, cross, t, a, b);
+        sum += mrlang_block_steps::weights(size, cross, f, a, b);
         put(&keep[v], a), put(&bend[v], b);
       }
       slope += ::sum(sum);
@@ -375,7 +387,6 @@ struct Softening {
     }
   }
 
-private:
   /// The rows whose size is one: of a patch, or a single one.
   template <class F> void each_row(int one, const F &f) const {
     const int step = together ? s.K : s.L * s.K;
@@ -397,19 +408,19 @@ struct Steps {
   std::vector<Step> all;
 
   explicit Steps(const Sizes &s) : s(s) {}
-  /// Thresholds are t times `per`.
-  void lower(bool along_L, float t, float per = 1.f) {
+  /// Thresholds are t times `per`, or with a `shape` it is that function of the sizes.
+  void lower(bool along_L, float t, float per = 1.f, const float *shape = nullptr) {
     all.push_back({LOWER, int(lowerings.size()), false, per});
-    lowerings.emplace_back(s, along_L, t * per);
+    lowerings.emplace_back(s, along_L, t * per, shape);
   }
   /// By a matrix, or with `back` by its transpose.
   void turn(const float *M, int side, int stride, bool back) {
     all.push_back({TURN, int(turnings.size()), back, 0.f});
     turnings.emplace_back(s, M, side, stride);
   }
-  void soften(float t, float per, bool together) {
+  void soften(float t, float per, bool together, const float *shape) {
     all.push_back({SOFTEN, int(softenings.size()), false, per});
-    softenings.emplace_back(s, t * per, together);
+    softenings.emplace_back(s, t * per, together, shape);
   }
 
   /// Groups that are done together: small matrices are diagonalised side by side.  Without

@@ -41,14 +41,16 @@ constexpr int FEW = 8;
 /// LOWER: the singular values, by t, of the array unfolded along the patches or the joint
 /// entries.  TURN: by a real matrix along an axis of the patches, or by its transpose.
 /// SOFTEN: the size of the numbers, that of all joint entries of a voxel together or of every
-/// one alone, by t.
-enum What { LOWER = 1, TURN = 2, SOFTEN = 4 };
+/// one alone, by t.  SHAPED: either may have any function of them instead (`Shaped`), whose
+/// numbers lie among those of the matrices.
+enum What { LOWER = 1, TURN = 2, SOFTEN = 4, SHAPED = 8 };
 
 struct Step {
   int what = 0;
   bool along_L = false;     // LOWER
   float t = 0.f, per = 1.f; // LOWER, SOFTEN: the threshold, and its derivative for the caller's
   bool together = true;     // SOFTEN
+  int shape = -1;           // LOWER, SOFTEN: where the numbers of a function begin
   int slope = 0;            // and the number of its derivative for t
   int side = 0, stride = 0; // TURN: the axis, in voxels
   int matrix = 0;           // where its numbers begin
@@ -62,17 +64,19 @@ struct List {
   Step step[MOST] = {};
   MRLANG_HD constexpr List(int K, int L, int V) : K(K), L(L), V(V) {}
   /// The threshold is t times `per`.
-  MRLANG_HD constexpr void lower(bool along_L, float t, int slope = 0, float per = 1.f) {
+  MRLANG_HD constexpr void lower(bool along_L, float t, int slope = 0, float per = 1.f,
+                                 int shape = -1) {
     Step &a = step[count++];
     a.what = LOWER, a.along_L = along_L, a.t = t * per, a.per = per, a.slope = slope;
+    a.shape = shape;
   }
   MRLANG_HD constexpr void turn(int side, int stride, int matrix, bool back) {
     Step &a = step[count++];
     a.what = TURN, a.side = side, a.stride = stride, a.matrix = matrix, a.back = back;
   }
-  MRLANG_HD constexpr void soften(float t, float per, bool together) {
+  MRLANG_HD constexpr void soften(float t, float per, bool together, int shape) {
     Step &a = step[count++];
-    a.what = SOFTEN, a.t = t * per, a.per = per, a.together = together;
+    a.what = SOFTEN, a.t = t * per, a.per = per, a.together = together, a.shape = shape;
   }
   MRLANG_HD constexpr int rows(int a) const { return step[a].along_L ? L : K; }
   MRLANG_HD constexpr int many(int what) const {
@@ -376,8 +380,28 @@ template <int KIND, int DOES, class Where> struct Steps {
     }
   }
 
+  /// f(gain), with what step i makes of a size.
+  template <class F> __device__ __forceinline__ void with_gain(int i, F f) const {
+    const float t = step[i].t;
+    if constexpr (DOES & SHAPED)
+      if (step[i].shape >= 0)
+        return f(Shaped{reinterpret_cast<const float *>(s.base() + s.matrices) + step[i].shape, t});
+    f(Soft{t});
+  }
+  /// The weights for a size of step i, and the derivative for its threshold.
+  __device__ __forceinline__ float weights(int i, float square, float cross, float &keep,
+                                           float &bend) const {
+    float part = 0.f;
+    with_gain(i, [&](auto f) {
+      if constexpr (std::is_same_v<decltype(f), Soft>)
+        part = mrlang_block_steps::weights(square, cross, f.t, keep, bend);
+      else
+        part = mrlang_block_steps::weights(square, cross, f, keep, bend);
+    });
+    return part;
+  }
+
   __device__ __forceinline__ void soften(int i, bool x, bool d, bool first) const {
-    using mrlang_block_steps::weights;
     const auto change = [&](int e, float keep, float bend) {
       if (along && d)
         D()[e] = keep * D()[e] + bend * X()[e];
@@ -388,7 +412,7 @@ template <int KIND, int DOES, class Where> struct Steps {
       team.each(size(), [&](int e) {
         float keep, bend;
         const float cross = along && d ? dot<float>(X()[e], D()[e]) : 0.f;
-        const float part = weights(square<float>(X()[e]), cross, step[i].t, keep, bend);
+        const float part = weights(i, square<float>(X()[e]), cross, keep, bend);
         if (along && d && first)
           add_slope(i, part);
         change(e, keep, bend);
@@ -406,7 +430,7 @@ template <int KIND, int DOES, class Where> struct Steps {
           if (along && d)
             cross += dot<float>(X()[e], D()[e]);
         }
-        const float part = weights(sum, cross, step[i].t, keep, bend);
+        const float part = weights(i, sum, cross, keep, bend);
         if (along && d && first)
           add_slope(i, part);
         for (int l = 0; l < L; ++l)
@@ -498,8 +522,7 @@ template <int KIND, int DOES, class Where> struct Steps {
       float *const keep = sums(0), *const bend = sums(1);
       team.each(K * V, [&](int e) {
         float a, b;
-        const float part = mrlang_block_steps::weights(keep[e], along && d ? bend[e] : 0.f,
-                                                           step[i].t, a, b);
+        const float part = weights(i, keep[e], along && d ? bend[e] : 0.f, a, b);
         keep[e] = a;
         if (along && d)
           bend[e] = b, add_slope(i, part);
@@ -508,10 +531,12 @@ template <int KIND, int DOES, class Where> struct Steps {
     }
     const int k = step[i].along_L ? L : K, n = (k + 1) & ~1;
     const Work<float> w = s.work(n);
-    if (along && d)
-      derivative(team, k, step[i].t, w, s.second(n), [&](int, float part) { add_slope(i, part); });
-    else
-      shrinkage(team, k, step[i].t, w);
+    with_gain(i, [&](auto f) {
+      if (along && d)
+        derivative(team, k, f, w, s.second(n), [&](int, float part) { add_slope(i, part); });
+      else
+        shrinkage(team, k, f, w);
+    });
     const auto keep = [&](int at, const cx *from) {
       if (at < 0)
         return;

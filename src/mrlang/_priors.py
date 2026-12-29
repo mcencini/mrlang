@@ -8,6 +8,7 @@ large ones.
 from __future__ import annotations
 
 import ctypes
+import itertools
 import math
 import struct
 from collections.abc import Callable, Sequence
@@ -523,7 +524,10 @@ class BlockStep(NamedTuple):
     """One step on a block (runtime/block_steps.h): ``TURN`` by a real ``matrix`` along
     ``axis``, one of the blocked axes, or with ``back`` by its transpose; ``SOFTEN`` the
     size of the numbers by ``per`` times the threshold, that of all joint entries of a
-    voxel ``together`` or of each alone; or ``LOWER`` the singular values by that."""
+    voxel ``together`` or of each alone; or ``LOWER`` the singular values by that.
+    With ``shape`` they are not lowered but multiplied by
+    ``a + b (t / s) + c (t / s)^2`` of their size: rows of the size over t
+    up to which one holds, a, b and c."""
 
     what: int
     axis: int = 0
@@ -531,6 +535,7 @@ class BlockStep(NamedTuple):
     back: bool = False
     together: bool = True
     per: float = 1.0
+    shape: tuple[tuple[float, ...], ...] | None = None
 
 
 def mirrored(steps: Sequence[BlockStep]) -> bool:
@@ -573,11 +578,16 @@ def _block_steps_table(
             at[id(s.matrix)] = len(numbers)
             numbers += s.matrix.flatten().tolist()
         first = at[id(s.matrix)] if s.what == TURN else 0
+        curve = -1
+        if s.shape is not None:
+            curve = len(numbers)
+            numbers += [len(s.shape), *itertools.chain(*s.shape)]
         axis = order.index(s.axis) if s.what == TURN else 0
-        ints = s.what, axis, s.back, first, s.together
-        listed += struct.pack("5if", *map(int, ints), s.per)
+        ints = s.what, axis, s.back, first, s.together, curve
+        listed += struct.pack("6if", *map(int, ints), s.per)
     behind = struct.pack("3q", len(steps), len(numbers), mirrored(steps)) + listed
-    behind += struct.pack(f"{len(numbers)}f", *numbers) + bytes(-len(numbers) % 2 * 4)
+    behind += struct.pack(f"{len(numbers)}f", *numbers)
+    behind += bytes(-len(behind) % 8)
     table = (ctypes.c_int64 * (len(rows) + len(behind) // 8))(*rows)
     ctypes.memmove(ctypes.addressof(table) + 8 * len(rows), behind, len(behind))
     room = getattr(lib, f"mrlang_{kind}_block_steps_room")

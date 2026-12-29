@@ -5,6 +5,8 @@
 //            (coils, echoes) of a voxel together, or of every one alone
 //   LOWER    the same for the singular values of the block, joint entries by voxels
 //
+// or instead of lowered, any function of size and t that is `Shaped` (low_rank.h),
+//
 // in any order ({cpu,cuda}/patches.h, docs/design/steps-on-patches.md).  Turns by an
 // orthonormal matrix, a threshold and the turns back are the proximal operator of
 //
@@ -42,6 +44,15 @@ template <class T> MRLANG_HD T weights(T square, T cross, float t, T &keep, T &b
   bend = select(on, (t * by) * (by * cross) * by, zero);
   return select(on, zero - cross * by, zero);
 }
+/// The same for any function of the size: f, its derivative for the size over the size times
+/// `cross`, and that for t times `cross`.
+template <class T>
+MRLANG_HD T weights(T square, T cross, const mrlang_low_rank::Shaped &f, T &keep, T &bend) {
+  const T size = root(square), by = f.over(1.f, size), slope = cross * f.by_t(size);
+  keep = f(size);
+  bend = all<T>(-f.t) * (slope * by * by);
+  return slope;
+}
 
 /// A step as the table has it.
 struct Row {
@@ -51,15 +62,23 @@ struct Row {
   int32_t back;     // TURN: by the transpose
   int32_t matrix;   // TURN: where its numbers begin
   int32_t together; // SOFTEN: all joint entries of a voxel
+  int32_t shape;    // SOFTEN, LOWER: where the numbers of a function begin, or -1
   float per;        // SOFTEN, LOWER: the threshold is this times t
 };
-static_assert(sizeof(Row) == 24);
+static_assert(sizeof(Row) == 28);
 
 struct List {
   int count, numbers;
   bool mirrored; // whether its derivative is its own adjoint
   const Row *rows;
-  const float *matrices; // side x side numbers each, a row for each coefficient
+  const float *matrices; // side x side numbers each, a row for each coefficient; and functions
+  const float *shape(const Row &r) const { return r.shape < 0 ? nullptr : matrices + r.shape; }
+  bool shaped() const {
+    for (int i = 0; i < count; ++i)
+      if (rows[i].what != Row::TURN && rows[i].shape >= 0)
+        return true;
+    return false;
+  }
   bool any(int what) const {
     for (int i = 0; i < count; ++i)
       if (rows[i].what == what)

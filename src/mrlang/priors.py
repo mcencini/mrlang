@@ -1130,7 +1130,9 @@ class Blockwise(Prior):
     - a real matrix along one of the block's axes;
     - the size of entries, or of all joint entries of a voxel together, lowered by a
       multiple of ``t`` down to zero;
-    - the same for the singular values of joint entries by voxels.
+    - the same for the singular values of joint entries by voxels;
+    - or either times ``a + b (t / s) + c (t / s)^2`` of their size ``s``, with other
+      numbers between a few sizes: hard and firm thresholds, a largest size.
 
     It does not matter how they are written.  Every other function runs in PyTorch, some
     blocks at a time (``torch.vmap``).
@@ -1178,7 +1180,7 @@ class Blockwise(Prior):
             steps = _steps.read(self.function, joint, as_is._cut(shape)[0], t)
         except Unreadable:
             return as_is
-        if [s.what for s in steps] != [LOWER]:
+        if [s.what for s in steps] != [LOWER] or steps[0].shape:
             return BlockSteps(self, steps)
         weight, how = self.weight * steps[0].per, dict(block=self.block, scaled=False)
         how |= dict(randshift=self.randshift, overlapping=self.overlapping)

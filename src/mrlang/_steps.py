@@ -6,14 +6,14 @@
 - ``_Entries``, an array whose entries are some of the block's, by number, so that every
   change of shape or order is one of these numbers;
 - ``_Sizes``, functions of a size: the absolute value of an entry, the norm of a voxel's
-  joint entries, or a singular value.  As the threshold is known, each is a sum of powers of
-  the size between a few places where it bends (``_Curve``), which comparisons, ``clamp``
-  and ``where`` keep;
+  joint entries, or a singular value.  As the threshold is known, each is a sum of
+  powers of the size between a few places where it bends (``_Curve``), which comparisons,
+  ``clamp`` and ``where`` keep;
 - ``_Factor``, one of the two matrices of singular vectors.
 
 An array times a function of its own sizes is a step, and so is one that is put together
-again from its singular vectors, or multiplied by a real matrix along one axis.  Anything
-else is refused with ``Unreadable``, and the function runs in PyTorch instead.
+again from its singular vectors, or multiplied by a real matrix along one axis.
+Anything else is refused with ``Unreadable``, and the function runs in PyTorch instead.
 """
 
 from __future__ import annotations
@@ -32,11 +32,11 @@ NEAR = 1e-6
 
 
 class _Curve:
-    """A function of a size s > 0: up to each of ``ends`` (the last is infinite) a sum of
-    ``c * s ** p``, as ``{p: c}``, or for a comparison whether it holds.
+    """A function of a size s > 0: up to each of ``ends`` (the last is infinite) a sum
+    of ``c * s ** p``, as ``{p: c}``, or for a comparison whether it holds.
 
-    ``degree``: how it grows where the size and the threshold do together, None for zero,
-    which grows in any way.  A gain of degree zero is the same function for every
+    ``degree``: how it grows where the size and the threshold do together, None for
+    zero, which grows in any way.  A gain of degree zero is the same function for every
     threshold, measured by it.  Where such a degree does not exist it is NaN."""
 
     def __init__(self, ends: Sequence[float], parts: Sequence, degree=0.0) -> None:
@@ -111,9 +111,10 @@ def _joined(a, b):
 def _each(a: _Curve, b: _Curve, make: Callable, degree) -> _Curve:
     """``make(p, q)`` wherever both are one sum of powers."""
     ends = sorted({*a.ends, *b.ends})
-    at = lambda f, end: f.parts[
-        next(i for i, e in enumerate(f.ends) if e >= end)
-    ]  # noqa: E731
+
+    def at(f, end):
+        return f.parts[next(i for i, e in enumerate(f.ends) if e >= end)]
+
     return _Curve(ends, [make(at(a, e), at(b, e)) for e in ends], degree)
 
 
@@ -159,8 +160,8 @@ def _choice(where: _Curve, a: _Curve, b: _Curve) -> _Curve:
 
 
 class _Reading:
-    """The steps so far.  ``array``: how often the block has been replaced by what a step
-    makes of it; only the newest can be read."""
+    """The steps so far.  ``array``: how often the block has been replaced by what a
+    step makes of it; only the newest can be read."""
 
     def __init__(self, joint: int, sides: Sequence[int]) -> None:
         self.joint, self.sides = joint, tuple(sides)
@@ -173,23 +174,29 @@ class _Reading:
     def add(self, step: BlockStep, gain: _Curve | None = None) -> None:
         self.array += 1
         if gain is not None:
-            per = _soft(gain)
-            if per == 0.0:
+            if gain.is_number() == 1.0:
                 return
-            step = step._replace(per=per)
+            per = _soft(gain)
+            step = step._replace(per=per or 1.0, shape=None if per else _shape(gain))
         self.steps.append(step)
         self.gains.append(gain)
 
 
-def _soft(gain: _Curve) -> float:
+def _soft(gain: _Curve) -> float | None:
     """c where a gain is ``max(1 - c / s, 0)``."""
-    if gain.is_number() == 1.0:
-        return 0.0
     if len(gain.parts) == 2 and not gain.parts[0] and set(gain.parts[1]) == {0, -1}:
         c = -gain.parts[1][-1]
         if abs(gain.parts[1][0] - 1) < NEAR and abs(gain.ends[0] - c) < NEAR * c:
             return c
-    raise Unreadable("sizes that are not lowered by a number, down to zero")
+    return None
+
+
+def _shape(gain: _Curve) -> tuple[tuple[float, ...], ...]:
+    """The gain as rows of ``BlockStep.shape``."""
+    if set(gain.parts[0]) - {0} or any(set(p) - {0, -1, -2} for p in gain.parts):
+        raise Unreadable("a function of sizes with other powers")
+    rows = zip(gain.ends, gain.parts, strict=True)
+    return tuple((end, *(p.get(-q, 0.0) for q in range(3))) for end, p in rows)
 
 
 class _Stand(torch.Tensor):
@@ -233,8 +240,8 @@ class _Stand(torch.Tensor):
 
 
 def _block_first(how, *of):
-    """The arguments of ``einsum`` with the block in front: they are multiplied from left
-    to right, and two matrices along different axes would become one."""
+    """The arguments of ``einsum`` with the block in front: they are multiplied from
+    left to right, and two matrices along different axes would become one."""
     of = of[0] if len(of) == 1 and isinstance(of[0], list | tuple) else of
     if not isinstance(how, str):
         return how, *of
@@ -307,11 +314,12 @@ def _rule(*names: str):
     return keep
 
 
-# --- another shape or order -------------------------------------------------------------
+# --- another shape or order -----------------------------------------------------------
 
 
 @_rule(
-    *"view reshape _unsafe_view permute transpose t mT numpy_T expand unsqueeze squeeze".split(),
+    *"view reshape _unsafe_view permute transpose t mT numpy_T".split(),
+    *"expand unsqueeze squeeze".split(),
     *"select slice flip alias detach clone contiguous diagonal lift_fresh".split(),
 )
 def _moved(func, x, *args, **kwargs):
@@ -335,7 +343,7 @@ def _converted(func, x, *args, dtype=None, **kwargs):
     return x.like(x.at, dtype=dtype)
 
 
-# --- numbers ----------------------------------------------------------------------------
+# --- numbers --------------------------------------------------------------------------
 
 
 def _curve(x, like: _Stand) -> _Sizes:
@@ -502,7 +510,7 @@ def _reciprocal(func, a):
     return _pow(None, a, -1)
 
 
-# --- choices ----------------------------------------------------------------------------
+# --- choices --------------------------------------------------------------------------
 
 
 def _larger(a, b, sign: float = 1.0):
@@ -577,7 +585,7 @@ def _constant(func, x, **kwargs):
     return _Sizes(*args, None, _Curve.number(value))
 
 
-# --- sizes ------------------------------------------------------------------------------
+# --- sizes ----------------------------------------------------------------------------
 
 
 _SIZE = _Curve([math.inf], [{1: 1.0}], 1.0)
@@ -649,7 +657,7 @@ def _summed(func, x, dim=None, keepdim=False, *, dtype=None):
     return x.like(at, "joint", x.curve, x.array)
 
 
-# --- matrices ---------------------------------------------------------------------------
+# --- matrices -------------------------------------------------------------------------
 
 
 @_rule("_linalg_svd")
@@ -738,7 +746,7 @@ def _turned(M: torch.Tensor, x: _Entries) -> _Entries:
         M = M.real
     M = M.detach().to("cpu", torch.float64)
     n = at.shape[1]
-    for axis, side in enumerate(r.sides):
+    for axis, side in enumerate(r.sides):  # noqa: B007
         stride //= side
         place = at // stride % side
         first = place[0, :, 0]
@@ -751,7 +759,7 @@ def _turned(M: torch.Tensor, x: _Entries) -> _Entries:
     if M.shape != (n, n):
         raise Unreadable("a matrix that is not square")
     ordered = torch.empty_like(M)
-    ordered[first[:, None], first] = M
+    ordered[:, first] = M
     for matrix in r.matrices:
         if torch.equal(matrix.mT, ordered) or torch.equal(matrix, ordered):
             back = torch.equal(matrix.mT, ordered)
@@ -760,10 +768,12 @@ def _turned(M: torch.Tensor, x: _Entries) -> _Entries:
     else:
         r.matrices.append(ordered)
         r.add(BlockStep(TURN, axis, ordered))
-    return x.like(x.at, r.array, None, None)
+    # Row i of the result is entry i along the axis, wherever row i of x was.
+    at = (rest + torch.arange(n)[:, None] * stride).reshape(x.shape)
+    return x.like(at, r.array, None, None)
 
 
-# --- the function -----------------------------------------------------------------------
+# --- the function ---------------------------------------------------------------------
 
 
 def read(
