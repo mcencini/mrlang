@@ -92,10 +92,32 @@ says only where its groups lie. One thread, milliseconds, by hand / now, the sho
 | the same, 6 patches of 3 | 28.8 / 31.6 | 62.8 / 63.2 |
 
 What made blocks faster is the order of reading: a group is asked for while the one beside it is
-read. Windows, very small patches and the
-gradient on a shifted grid are still 5 to 15 % slower. A thread holds 17 arrays of a
+read. Windows and the gradient on a shifted
+grid are still 5 to 15 % slower. A thread holds 17 arrays of a
 group, 0.4 MiB for 5 contrasts and blocks of 8, where low rank held some columns before; similar
 patches hold half of what they did.
+
+**Transforms of blocks are a list too** on the processor: turns by a matrix along each axis,
+`SOFTEN` (the size of a voxel's joint entries lowered by t, the first `POINT`), and the turns
+back. Lines of 4 to 8 voxels do not fill a register, so where a list lowers no singular values
+and the arrays take at most 2 MiB a thread, 4 to 16 blocks lie side by side in one array, each
+number beside those of the other blocks; every step is then done in place. One thread,
+AVX-512, 0.5 as the threshold, milliseconds, by hand / now:
+
+| | step | gradient |
+| --- | --- | --- |
+| 4 x 48 x 128 x 128, blocks of 8, joint | 20.7 / 15.3 | 43.6 / 33.7 |
+| the same, 1 contrast | 5.6 / 3.9 | 10.6 / 7.2 |
+| the same, blocks of 4 | 10.5 / 12.5 | 25.4 / 31.5 |
+| 8 x 256 x 256, blocks of 8 | 2.0 / 2.1 | 3.9 / 4.2 |
+| 32 x 48 x 64 x 64, blocks of 8 | 70.4 / 39.2 | 161 / 167 |
+| 8 x 256 x 256, first axis turned too | 3.7 / 2.8 | 6.8 / 5.0 |
+| 5 x 48 x 120 x 120, blocks of 6 x 6 x 5 | 17.3 / 15.5 | 37.8 / 35.4 |
+
+Blocks of 4 are 20 to 25 % slower and stay open. The arrays took 0.5 MiB a thread at most before.
+Registers that begin where a line of the cache does, and loads that are no function calls,
+made similar patches faster as well: step 53.3 / 43.5, 10.2 / 8.6, 28.6 / 26.7, gradient
+134.6 / 105.8, 21.5 / 17.7, 63.7 / 54.7 for the last three rows of the first table.
 
 ## Order
 
