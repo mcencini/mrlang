@@ -2,7 +2,15 @@
 
 import unittest
 
-from bench.schedule_rank import cross_fit, features, fit, orders, prepare, replay
+from bench.schedule_rank import (
+    cross_fit,
+    features,
+    fit,
+    orders,
+    prepare,
+    recurring,
+    replay,
+)
 
 
 def row(seed, shape):
@@ -26,6 +34,27 @@ def row(seed, shape):
 
 
 class Rank(unittest.TestCase):
+    def test_structure_with_repeated_parts(self):
+        c = dict(
+            name="3d 3*[+round0 2*round0 line2(2|1) round0+]",
+            work_bytes=0,
+            moved_bytes=512,
+        )
+        x = features(c, (12, 4, 8), rich=True)
+        self.assertEqual(x["round_repeat"], 2 / 5)
+        self.assertEqual(x["round_log_stride"], 4)
+        self.assertAlmostEqual(x["round_log_odd"], 1.267970000576925)
+        self.assertEqual(x["round_row"], 2 / 5)
+        self.assertEqual(x["line_extra"], 2 / 5)
+
+    def test_miss_must_repeat(self):
+        first = prepare([row(0, [4, 4, 4])])
+        weights = {0: fit(first)}
+        second = row(0, [4, 4, 4])
+        self.assertIn(0, recurring(first, prepare([second]), weights))
+        second["evaluation_ms"][second["selected"]] = [1] * 6
+        self.assertEqual(recurring(first, prepare([second]), weights), {})
+
     def test_expanded_axes(self):
         c = dict(name="3d 3*[2*round2 inner line0]", work_bytes=0, moved_bytes=1024)
         counts = features(c, (2, 4, 8))

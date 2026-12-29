@@ -5,8 +5,10 @@ The score orders alternatives of one product, not absolute times. All
 training and grouping use run 1 only. Run 2 repeats the same products.
 """
 
+import argparse
 import json
 import math
+import re
 import statistics
 from dataclasses import dataclass
 from itertools import combinations
@@ -16,7 +18,7 @@ from bench.schedule_resources import integer
 from bench.schedule_score import _PART, _PASS, DATA, counts, observations
 
 
-def features(candidate, shape):
+def features(candidate, shape, rich=False):
     """Expand #419 names for these 3-D, shape-preserving FFT products only."""
     name = candidate["name"]
     moved, work = candidate["moved_bytes"], candidate["work_bytes"]
@@ -30,11 +32,29 @@ def features(candidate, shape):
         raise ValueError("need a 3-D plan with traffic and workspace")
     total, rounds = counts(name)
     inner = last = length = 0
+    stride = odd = repeat = boundary = extra = 0
     for part in _PART.finditer(name):
+        previous = None
         for token in part[2].split():
             item = _PASS.fullmatch(token)
             n = int(part[1] or 1) * int(item[1] or 1)
             kind = item[2]
+            if rich:
+                if kind.startswith("round"):
+                    axis = int(kind[-1])
+                    size = shape[axis]
+                    stride += n * math.log2(math.prod(shape[axis + 1 :]))
+                    odd += n * math.log2(size // (size & -size))
+                    # Adjacent equal ROUND axes inside each part only.
+                    repeat += n
+                    if previous != kind:
+                        repeat -= int(part[1] or 1)
+                    boundary += n * token.count("+")
+                elif kind.startswith("line"):
+                    match = re.search(r"\((\d+)\|(\d+)\)", token)
+                    if match:
+                        extra += n * max(0, sum(map(int, match.groups())) - 1)
+                previous = kind
             if kind == "inner":
                 inner += n
                 last += n
@@ -45,7 +65,7 @@ def features(candidate, shape):
                     length += n * math.log2(shape[axis])
             elif kind != "copy":
                 raise ValueError("unsupported development pass")
-    return dict(
+    vector = dict(
         log_traffic=math.log2(moved),
         log_workspace=math.log2(1 + work),
         log_passes=math.log2(total),
@@ -56,6 +76,16 @@ def features(candidate, shape):
         round_log_volume=rounds / total * math.log2(math.prod(shape)),
     )
 
+    if rich:
+        vector.update(
+            round_log_stride=stride / total,
+            round_log_odd=odd / total,
+            round_repeat=repeat / total,
+            round_row=boundary / total,
+            line_extra=extra / total,
+        )
+    return vector
+
 
 @dataclass
 class Product:
@@ -64,7 +94,7 @@ class Product:
     vectors: dict
 
 
-def prepare(rows):
+def prepare(rows, rich=False):
     rows = list(rows)
     observations(rows)  # #413 validation, context checks and numerical guards
     result = {}
@@ -77,7 +107,7 @@ def prepare(rows):
         if len(rounds) != 1 or min(rounds) < 2:
             raise ValueError("need paired rounds")
         vectors = {
-            c["name"]: features(c, shape)
+            c["name"]: features(c, shape, rich)
             for c in row["candidates"]
             if c["state"] == "eligible"
         }
@@ -187,10 +217,29 @@ def replay(data, weights, trials=0):
     return result
 
 
-def study():
+def recurring(data, repeat, weights):
+    """Describe repeatable native misses only after fitting on run 1."""
+    misses = {}
+    for seed, product in data.items():
+        default = product.row["selected"]
+        records = []
+        for p in (product, repeat[seed]):
+            times = {k: statistics.median(v) for k, v in p.row["evaluation_ms"].items()}
+            winner = min(times, key=times.get)
+            records.append(dict(best=winner, loss=times[default] / times[winner] - 1))
+        if all(r["loss"] > 0.05 for r in records):
+            misses[seed] = dict(
+                default=default,
+                grouped=orders(product, weights[seed])["pair"][0],
+                runs=records,
+            )
+    return misses
+
+
+def study(rich=False):
     def read(run):
         with (DATA / f"cpu-plan-trials-{run}.jsonl").open(encoding="utf-8") as file:
-            return prepare(map(json.loads, file))
+            return prepare(map(json.loads, file), rich)
 
     data = read(1)
     out = cross_fit(data)
@@ -207,6 +256,7 @@ def study():
         products=len(data),
         groups=len({p.group for p in data.values()}),
         weights=beta,
+        recurring_native_misses=recurring(data, repeat, out),
         grouped=replay(data, out),
         grouped_split=replay(data, out, 3),
         repeat_grouped=replay(repeat, out),
@@ -216,4 +266,8 @@ def study():
 
 
 if __name__ == "__main__":
-    print(json.dumps(study(), indent=2))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--rich", action="store_true", help="include five extra structural features"
+    )
+    print(json.dumps(study(parser.parse_args().rich), indent=2))

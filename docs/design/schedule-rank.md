@@ -67,3 +67,43 @@ reach 117/128 on run 1 and 106/128 on the repeat (full fit). Trials with
 either traffic or paired ranking drop those to 105 and 100. Worst loss
 rises from 60.35% to 79.45% on run 1 and stays at 97.09% on the repeat.
 This split gives no support for paying for short trials on this corpus.
+
+## Recurring misses and structural follow-up
+
+Both runs exceed 5% native loss on just four products. Each has three
+ROUND passes per part and the same winner on both runs, six LINE passes
+per part operating on the same axes in pairs. LINE estimates 1.67–2×
+the traffic with unchanged workspace. Ranking by traffic misses this
+tradeoff. The traces have no separate timings for the transform and
+weight operations, so they cannot establish which operation causes it.
+
+| Product | Native name after 3d | Winning LINE axes per part | Native loss run 1 | Repeat |
+| --- | --- | --- | ---: | ---: |
+| 41242 | `[round2 round0 round1+]` | 22 00 11 | 21.71% | 6.89% |
+| 41276 | `[+round2 round1 round2+]` | 22 11 22 | 6.98% | 40.49% |
+| 41285 | `[2*round1 round0]` | 11 11 00 | 12.44% | 9.60% |
+| 41327 | `3*[round2 2*round0]` | 22 00 00 | 13.19% | 9.89% |
+
+There are 26 products with three ROUND passes per part as default and
+a six-LINE alternative per part. For instance, 41294 shares 41242's
+native name but stays within 5% on both runs. The shared structure alone
+gives little reason to switch.
+
+Run `python -m bench.schedule_rank --rich` for full winner names and an
+exploratory follow-up designed after examining both runs. It adds five
+sums divided by pass count. For ROUND, accumulate log2 of nominal
+row-major element stride, log2 of the odd factor left after stripping
+powers of two from axis length, adjacent repeats on the same axis within
+a part, and row operations (`+`). For LINE, count load and store weights
+beyond the first on each pass. These are structural proxies. The fit
+still uses run 1 only and the same five spatial folds.
+
+| Evaluation | Within 5% of 128 | Mean loss | p95 loss | Worst loss |
+| --- | ---: | ---: | ---: | ---: |
+| Run 1 grouped | 107 | 2.266% | 13.19% | 30.81% |
+| Repeat grouped | 111 | 3.725% | 14.20% | 139.28% |
+| Repeat full fit | 112 | 3.665% | 19.78% | 139.28% |
+
+The richer grouped score corrects only 41285 among the four recurring
+misses. It also incurs new losses, including 18.42% and 10.04% on 41233
+across the two runs. Keep these features experimental.
