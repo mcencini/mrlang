@@ -456,7 +456,8 @@ jobs:
   # sources are not on the path: the tests are copied aside first.
   test:
     needs: [platforms, wheel]
-    if: ${{ !failure() && !cancelled() && needs.wheel.result == 'success' }}
+    # Also where the wheel of another system failed: its own tests stop at once.
+    if: ${{ !cancelled() && contains(fromJSON('["success", "failure"]'), needs.wheel.result) }}
     strategy:
       fail-fast: false
       matrix:
