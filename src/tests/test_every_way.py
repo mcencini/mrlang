@@ -98,7 +98,9 @@ def uneven(d: Draw) -> list:
     F = FFT(one, (1,), centred=False)
     terms = [Multiply(W[k : k + 1], one) @ F for k in at]
     rows = [mr.hstack(terms[k : k + each]) for k in range(0, len(terms), each)]
-    return [mr.block_diag(rows)]
+    B = mr.block_diag(rows)
+    back = [FFT(B.oshape, (len(B.oshape) - 1,), centred=False)]
+    return [B, *back[: r.randrange(2)]]
 
 
 FAMILIES = {

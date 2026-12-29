@@ -2476,6 +2476,19 @@ inline Crossed crossed(const Plan &plan, const Group &g, size_t k, int64_t n) {
   return std::adjacent_find(images.begin(), images.end()) == images.end() ? Crossed::EACH : Crossed::APART;
 }
 
+/// Launches for the passes `k` to `k + n` of each part of a group by itself (`Crossed::APART`), by
+/// `what(part, first, many)`: parts that are alike may go on evenly for less far.
+template <class What> void by_parts(const Plan &plan, const Group &g, size_t k, int64_t n, const What &what) {
+  for (int64_t i = 0; i < g.items; ++i) {
+    const Part &part = plan.parts[size_t(g.first + i)];
+    for (int64_t at = 0; at < n;) {
+      const int64_t many = alongside(plan, part, k + size_t(at), n - at);
+      what(part, k + size_t(at), many);
+      at += many;
+    }
+  }
+}
+
 /// The launches of a card for these groups, with like passes of a part in one or not.
 inline int64_t launches(const Plan &plan, const std::vector<Group> &groups, bool together = false) {
   int64_t all = 0;
@@ -2483,7 +2496,10 @@ inline int64_t launches(const Plan &plan, const std::vector<Group> &groups, bool
     const Part &part = plan.parts[size_t(g.first)];
     for (size_t k = 0; k < part.passes.size();) {
       const int64_t n = together ? alongside(plan, part, k, 1 << 15) : 1;
-      all += n > 1 ? crossed(plan, g, k, n) == Crossed::APART ? g.items : 1 : detail::doubled(plan, g, k) ? 1 : g.times;
+      if (n > 1 && crossed(plan, g, k, n) == Crossed::APART)
+        by_parts(plan, g, k, n, [&](const Part &, size_t, int64_t) { ++all; });
+      else
+        all += n > 1 || detail::doubled(plan, g, k) ? 1 : g.times;
       k += size_t(n);
     }
   }

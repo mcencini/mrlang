@@ -2355,9 +2355,22 @@ struct Any {
 				second = 1;
 				break;
 			default:
-				for (int64_t i = 0; i < given.items; i++)
-					if (!run(which, { given.first + i, 1 }, src, dst, adds, work + i * plan.work, strip, (i + 1 == given.items) ? last : Last{}, alongside))
-						return false;
+				/* The passes of each part that go on evenly, which need not be those of the first. */
+				for (int64_t i = 0; i < given.items; i++) {
+
+					const compose::Group one = { given.first + i, 1 };
+					const size_t end = which + (size_t)alongside;
+
+					for (size_t k = which; k < end;) {
+
+						const int64_t n = compose::alongside(plan, plan.parts[(size_t)one.first], k, (int64_t)(end - k));
+
+						if (!run(k, one, src, dst, adds, work + i * plan.work, strip, ((i + 1 == given.items) && (k + (size_t)n == end)) ? last : Last{}, n))
+							return false;
+
+						k += (size_t)n;
+					}
+				}
 
 				return true;
 			}

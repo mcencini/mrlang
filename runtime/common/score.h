@@ -364,16 +364,30 @@ inline std::vector<counts::Pass> launches(const compose::Plan &plan,
       const compose::Part &part = plan.parts[size_t(g.first)];
       const int64_t n = together ? compose::alongside(plan, part, k, 1 << 15) : 1;
       const compose::Crossed how = compose::crossed(plan, g, k, n);
+      if (n > 1 && how == compose::Crossed::APART) {
+        compose::by_parts(plan, g, k, n, [&](const compose::Part &one, size_t first, int64_t many) {
+          const compose::Pass &p = one.passes[first], *next = many > 1 ? &one.passes[first + 1] : nullptr;
+          if (const counts::Pass before = zeros(p, next, many, many > 1); before.moved > 0)
+            all.push_back(before);
+          if (!apart(p, room))
+            all.push_back(launch(p, next, many, room, 1, many > 1));
+          else
+            for (int64_t i = 0; i < many; ++i)
+              for (const counts::Pass &c : rows(p, room))
+                all.push_back(c);
+        });
+        k += size_t(n);
+        continue;
+      }
       const bool passes = n > 1 && how != compose::Crossed::ACROSS;
       const compose::Pass *next = passes        ? &part.passes[k + 1]
                                   : g.items > 1 ? &plan.parts[size_t(g.first) + 1].passes[k]
                                                 : nullptr;
       const int64_t many = passes ? n : g.items;
-      const bool split = n > 1 && how == compose::Crossed::APART;
       // Groups one behind the other of which each has a launch of its own here.
       const bool alone = n < 2 && g.times > 1 && !compose::detail::doubled(plan, g, k);
-      const int64_t times = n < 2 ? (alone ? 1 : g.times) : split ? 1 : how == compose::Crossed::ACROSS ? n : g.items;
-      const int64_t again = split ? g.items : alone ? g.times : 1;
+      const int64_t times = n < 2 ? (alone ? 1 : g.times) : how == compose::Crossed::ACROSS ? n : g.items;
+      const int64_t again = alone ? g.times : 1;
       // The first of the second time: of the next part, or the next pass where parts add up.
       const compose::Pass *far = times < 2 ? nullptr
                                  : how == compose::Crossed::ACROSS ? &part.passes[k + 1]
