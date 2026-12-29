@@ -93,6 +93,11 @@ def evaluate(row):
         selected=selected,
         policy=row["decision"],
         missing=missing,
+        refusals=[
+            {key: c[key] for key in ("name", "state", "reason")}
+            for c in trace["candidates"]
+            if c["state"] != "eligible"
+        ],
         wrong_results=wrong,
         problems=problems,
         trials=len(row["trial_ms"]),
