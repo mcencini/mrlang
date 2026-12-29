@@ -698,7 +698,7 @@ int prox_back(V &v, void **buffers, Prox &g, void *z, void *point, double step, 
   v.tangent(q, static_cast<const cx *>(p), t, 0, g.layout, slot);
   const float *const back = g.ahead ? second : g.filters;
   const int mode = g.ahead ? g.modes[1] : g.modes[0] | g.modes[1];
-  if (g.levels && (g.ahead || g.modes[0] == (g.modes[0] & g.modes[1]))) { // no mirror
+  if (g.levels) {
     Prox h = g;
     h.filters = back - 2 * g.taps; // those of the way back come second there
     h.modes[1] = mode;
