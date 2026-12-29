@@ -71,6 +71,18 @@ def compare(first, second):
     )
 
 
+def predecessor(event):
+    """For a within-export outlier use the target's own preceding plan."""
+    name = event["second"]["previous"]
+    if (
+        not name
+        or name == event["name"]
+        or ("peer" not in event and name != event["first"]["previous"])
+    ):
+        raise ValueError("need a common preceding plan")
+    return name
+
+
 def replay(event, runs, x, reference, *, rounds=3, meter=measure):
     """Repeat one matched pair on an isolated development card.
 
@@ -83,9 +95,7 @@ def replay(event, runs, x, reference, *, rounds=3, meter=measure):
     if rounds < 1:
         raise ValueError("need a positive number of rounds")
     target = event["name"]
-    previous = event["first"]["previous"]
-    if not previous or previous != event["second"]["previous"] or previous == target:
-        raise ValueError("need a common preceding plan")
+    previous = predecessor(event)
     if not {previous, target} <= runs.keys():
         raise ValueError("both named plans must be available")
     import torch
