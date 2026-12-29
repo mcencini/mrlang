@@ -1,0 +1,121 @@
+"""Numerical reuse of shaped-pulse pieces when building new trains."""
+
+import weakref
+
+import mrlang as mr
+import pytest
+import torch
+
+
+def _check_pieces(parts, wanted):
+    assert [f for f, _, _ in parts] == pytest.approx([f for f, _, _ in wanted])
+    assert [t for _, t, _ in parts] == pytest.approx([t for _, t, _ in wanted])
+    for (_, _, got), (_, _, want) in zip(parts, wanted, strict=True):
+        torch.testing.assert_close(got.waveform, want.waveform)
+        assert got.dwell_s == want.dwell_s
+        assert got.bands == want.bands
+
+
+def test_pulse_pieces_are_rebound_after_an_edit_to_the_base():
+    base = torch.tensor([0.0, 1.0, 2.0, 3.0, 4.0, 0.0])
+    shape = mr.PulseShape(base[1:-1], 1e-4).off_resonance(1234.0)
+    old = shape.pieces(2)
+    other = shape.pieces(3)
+    assert [f for f, _, _ in old] == pytest.approx([3 / 10, 7 / 10])
+    # Unchanged pieces keep their identities for shared transition tables.
+    assert all(a[2] is b[2] for a, b in zip(old, shape.pieces(2), strict=True))
+    base[1:3].mul_(3)
+    new = shape.pieces(2)
+    assert [f for f, _, _ in new] == pytest.approx([9 / 16, 7 / 16])
+    assert all(a[2] is not b[2] for a, b in zip(old, new, strict=True))
+    cold = mr.PulseShape(base[1:-1].clone(), 1e-4).off_resonance(1234.0)
+    _check_pieces(new, cold.pieces(2))
+    _check_pieces(shape.pieces(3), cold.pieces(3))
+    assert shape.pieces(3)[0][2] is not other[0][2]
+    # The previously constructed pieces are still valid snapshots.
+    torch.testing.assert_close(
+        old[0][2].waveform, torch.tensor([1.0, 2.0, 0.0, 0.0])
+    )
+
+
+def test_new_train_uses_the_edited_pulse_not_the_previous_train():
+    w = torch.tensor([1.0, 2.0, 3.0, 4.0])
+    shape = mr.PulseShape(w, 1e-4)
+
+    def pulses(s):
+        train = mr.Train().pulse(1.0, shape=s, parts=2)
+        return [(e[1], e[3]) for e in train.events if e[0] == "pulse"]
+
+    old = pulses(shape)
+    w[:2].mul_(3)
+    updated = pulses(shape)
+    cold = pulses(mr.PulseShape(w.clone(), shape.dwell_s))
+    assert [f for f, _ in updated] == pytest.approx([9 / 16, 7 / 16])
+    assert [f for f, _ in cold] == pytest.approx([f for f, _ in updated])
+    assert [f for f, _ in old] == pytest.approx([3 / 10, 7 / 10])
+    for (_, got), (_, want) in zip(updated, cold, strict=True):
+        torch.testing.assert_close(got.waveform, want.waveform)
+
+
+def test_pulse_piece_cache_cannot_be_corrupted_by_its_result():
+    shape = mr.PulseShape(torch.tensor([1.0, 2.0, 3.0, 4.0]), 1e-4)
+    parts = shape.pieces(2)
+    kept = shape.pieces(3)
+    first = parts[0][2]
+    parts.clear()
+    assert shape.pieces(2)[0][2] is first
+    first.waveform.add_(1)
+    new = shape.pieces(2)
+    assert new[0][2] is not first
+    _check_pieces(new, mr.PulseShape(shape.waveform.clone(), 1e-4).pieces(2))
+    assert shape.pieces(3)[0][2] is kept[0][2]
+
+
+def test_an_unversioned_pulse_waveform_is_not_reused():
+    with torch.inference_mode():
+        base = torch.tensor([0.0, 1.0, 2.0, 3.0, 4.0])
+        shape = mr.PulseShape(base[1:], 1e-4)
+        old = shape.pieces(2)
+        assert old[0][2] is not shape.pieces(2)[0][2]
+        base[1:3].mul_(3)
+        new = shape.pieces(2)
+        assert [f for f, _, _ in new] == pytest.approx([9 / 16, 7 / 16])
+        assert "_pieces" not in shape.__dict__
+        torch.testing.assert_close(
+            old[0][2].waveform, torch.tensor([1.0, 2.0, 0.0, 0.0])
+        )
+
+
+def test_pulse_pieces_do_not_reuse_live_gradient_graphs():
+    w = torch.tensor([1.0, 2.0, 3.0, 4.0], requires_grad=True)
+    shape = mr.PulseShape(w, 1e-4)
+    parts = []
+    for _ in range(2):
+        part = shape.pieces(2)[0][2].waveform
+        parts.append(part)
+        assert part.requires_grad
+        part.sum().backward()
+    assert parts[0] is not parts[1]
+    torch.testing.assert_close(w.grad, torch.tensor([2.0, 2.0, 0.0, 0.0]))
+    assert "_pieces" not in shape.__dict__
+
+
+def test_superseded_pulse_pieces_are_not_retained():
+    w = torch.tensor([1.0, 2.0, 3.0, 4.0])
+    shape = mr.PulseShape(w, 1e-4)
+    seen = weakref.ref(shape.pieces(3)[0][2])
+    assert seen() is not None
+    w[:2].mul_(3)
+    shape.pieces(2)
+    assert seen() is None
+
+
+def test_unversioned_piece_results_are_not_retained():
+    shape = mr.PulseShape(torch.tensor([1.0, 2.0, 3.0, 4.0]), 1e-4)
+    with torch.inference_mode():
+        old = shape.pieces(2)
+        assert old[0][2].waveform.is_inference()
+        old[0][2].waveform.add_(1)
+        new = shape.pieces(2)
+        assert new[0][2] is not old[0][2]
+        _check_pieces(new, mr.PulseShape(shape.waveform.clone(), 1e-4).pieces(2))
