@@ -77,3 +77,38 @@ def test_weighted_sense(solve):
     j = torch.linalg.solve(a.mH @ a + 0.49 * torch.eye(16, dtype=a.dtype), a.mH)
     ref = 2 * j.mH @ (j @ b.cdouble().flatten())
     torch.testing.assert_close(grad.flatten().cdouble(), ref, rtol=6e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("method", ["lsqr", "lsmr", "cg", "direct", "tune"])
+def test_refresh_before_binding_retained_coil_normal(method):
+    maps = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+    n = mr.Coils(maps, (2,)).N
+    b = torch.tensor([1 + 2j, 3 - 4j], dtype=torch.complex64)
+    maps.mul_(2)
+    opts = dict(damp=0.5, check=1)
+    if method == "tune":
+        result = mr.tune_least_squares(n, b, rounds=3, **opts).solve(b)
+    else:
+        result = mr.least_squares(n, b, method=method, **opts)
+    energy = maps.square().sum(0)
+    assert result.converged
+    torch.testing.assert_close(
+        result.x, energy * b / (energy.square() + 0.25), rtol=2e-5, atol=1e-7
+    )
+
+
+@pytest.mark.parametrize("action", ["backward", "replay"])
+def test_refuse_derived_coil_weight_change(action):
+    maps = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+    n = mr.Coils(maps, (2,)).N
+    b = torch.ones(2, dtype=torch.complex64)
+    if action == "backward":
+        x = mr.lsqr(n, b.requires_grad_(), implicit=True, damp=0.5, check=1).x
+    else:
+        plan = mr.tune_least_squares(n, b, damp=0.5, rounds=3, check=1)
+    maps.mul_(2)
+    with pytest.raises(RuntimeError, match="tensor replaced"):
+        if action == "backward":
+            torch.autograd.grad(x.real.sum(), b)
+        else:
+            plan.solve(b)

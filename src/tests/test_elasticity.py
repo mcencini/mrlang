@@ -20,8 +20,10 @@ def full_energy(grid, u, lam, mu):
     jac = torch.stack([row(v) for v in u])
     strain = (jac + jac.transpose(0, 1)) / 2
     trace = strain.diagonal(dim1=0, dim2=1).sum(-1)
+    # Keep the quadratic smooth at zero for dense stiffness Hessians.
     return (
-        0.5 * lam * trace.abs().square() + mu * strain.abs().square().sum((0, 1))
+        0.5 * lam * (trace.conj() * trace).real
+        + mu * (strain.conj() * strain).real.sum((0, 1))
     ).sum()
 
 

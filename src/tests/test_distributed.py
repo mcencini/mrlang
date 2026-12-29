@@ -446,6 +446,32 @@ def test_gradients_are_those_of_the_whole(tmp_path):
     processes(2, work_gradients, tmp_path)
 
 
+def work_written_maps(rank, size):
+    """Maps written into, by every process and by one: each notices for itself."""
+    maps, make = encodings()["cartesian"]
+    x = rand(N, N)
+    for learned in (False, True):
+        c = maps.clone().requires_grad_(learned)
+        whole = make(c)
+        D = mr.distribute(whole)
+        normal, back = D.N, D.H
+        with torch.no_grad():
+            normal(x)
+            c.mul_(2)
+            close(D(x), 2 * D.share(make(maps)(x)))
+            same_everywhere(normal(x))
+            close(normal(x), 4 * make(maps).N(x))
+            close(back(D(x)), 4 * make(maps).N(x))
+            if rank == 0:
+                c.div_(2)  # its coils count once from here on, the others' four times
+            close(D(x), (1 + (rank > 0)) * D.share(make(maps)(x)))
+            same_everywhere(normal(x))
+
+
+def test_maps_written_into_in_processes(tmp_path):
+    processes(2, work_written_maps, tmp_path)
+
+
 def work_training(rank, size):
     """An unrolled network under DistributedDataParallel (each process its own
     subjects), and the same on one encoding shared by the processes."""

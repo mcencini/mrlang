@@ -53,6 +53,9 @@ def _bindings(a):
 
 
 def _check_bindings(a, bindings):
+    # A source write may have invalidated derived weights even when the
+    # saved tensor itself has not changed. Refresh before comparing.
+    a._renew()
     current = tuple(_sources(a))
     if len(current) != len(bindings) or any(
         ref() is not w or w is None for ref, w in zip(bindings, current, strict=True)
@@ -100,6 +103,9 @@ def _validate(a, b, implicit):
         raise TypeError("implicit must be a bool")
     if torch._C._are_functorch_transforms_active():
         raise ValueError("least squares does not support torch.func transforms")
+    # Bind both products from one revision. Accessing a.H can otherwise
+    # renew the operator after the native forward has already been bound.
+    a._renew()
     if live(a) or (tracked(b) and not implicit):
         raise ValueError("least squares currently requires fixed operators and data")
     weights = []

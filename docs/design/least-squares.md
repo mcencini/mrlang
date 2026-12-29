@@ -258,3 +258,62 @@ The first weighted and radial runs had paired interquartile ranges
 spanning zero. Both retained interval five, so their results give no
 evidence of a benefit from changing the interval. All 180 imaging
 solutions passed the independent residual check at 1e-5.
+
+### Selecting for a solve and its data gradient
+
+When each reconstruction feeds a differentiable loss, supply an example
+gradient of that loss with respect to the output image. For example,
+
+```python
+plan = mr.tune_least_squares(A, y.detach(), damp=0.5,
+                             cotangent=g.detach(), check="auto")
+x = plan.solve(next_y.requires_grad_()).x
+loss(x).backward()
+```
+
+This opts into implicit data derivatives on replay. The encoding must be
+fixed, local or Cartesian. Positive damping is required. Only LSQR and
+LSMR support this mode. Neither calibration input is retained by the plan.
+Each sample times one solve with A and one with A.H on the example
+cotangent. This measures the numerical work without building a gradient
+graph or timing the loss. Both solves must pass the original residual
+check. Inspect `trial.adjoint_iterations` and
+`trial.adjoint_relative_residuals` alongside the forward diagnostics.
+
+The solver-state cap applies separately to each direction. For a 9 × 4
+complex64 matrix LSQR needs 272 bytes forward and 352 backward, so the
+tuner rejects a 351-byte cap before timing. These sizes exclude operator
+work and tensors retained by the calling application.
+
+Run `PYTHONPATH=src python src/tests/bench_least_squares_grad.py` to
+compare actual forward and reverse calls on 12 fresh acquisitions per
+64² problem. In one pinned CPU run, Cartesian LSQR checking every step
+saved a median 1.46 ms per pair after 68 ms calibration. Weighted LSMR
+kept the default interval of five and cost an extra 0.28 ms per pair
+after 57 ms calibration. All 96 recomputed relative normal residuals
+were below 2.30e-6. Timings depend on load and the chosen cotangent.
+
+### Estimating the number of replays needed
+
+After calibration, `plan.baseline` identifies the structural method
+and interval. `plan.paired_savings_ns` subtracts the selected time from
+the baseline time within each shuffled round. Both calls pin their
+respective methods. An implicit trial counts a solve and its adjoint
+together. These timings exclude the external replay wrapper.
+
+`plan.break_even()` divides total calibration time, including warmups
+and rejected trials, by the median paired saving and rounds up.
+`plan.break_even(conservative=True)` uses the inclusive lower quartile
+of the savings instead. Either returns `None` if its saving is nonpositive
+or the baseline did not converge. Keeping the baseline gives zero paired
+savings. The estimate uses the same samples as selection and can be
+optimistic. Measure fresh data before planning a long run.
+
+One development run with `--size 96 --auto-check` illustrates the
+uncertainty. The Cartesian estimate was 215 replays at the median or
+264 at the lower quartile. Calibration took 188 ms and 15 fresh pairs
+saved a median 0.94 ms, suggesting about 200 replays. Radial CG gave
+840 versus 9,243 estimated replays. Its fresh median of 1.13 ms against
+2.64 s calibration implied about 2,330. Weighted CG retained its original
+interval and reported no payback. These diagnostics leave selection and
+explicit solver choices unchanged.

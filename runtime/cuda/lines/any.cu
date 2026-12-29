@@ -3,7 +3,9 @@
 #include "pair.cuh"
 #include "expand.cuh"
 #include "finished.cuh"
+#include "registers.cuh"
 
+#include <atomic>
 #include <map>
 #include <memory>
 #include <new>
@@ -561,6 +563,88 @@ static void row_times(const Table& m, unsigned i, unsigned count, size_t k, cons
 	}
 }
 
+#ifdef MRLANG_SHUFFLES
+/* C images `S` apart times the Hermitian matrices of which one triangle is kept, `row` bytes from
+ * an entry to the next: all rows in one trip.  Each image is read once and not C times, and an
+ * entry once for the two places it has.  1.5 to 2 times as fast as a row at a time for 2 to 8. */
+template <bool ADDS, size_t... C>
+static size_t square_times(const char* m, ptrdiff_t row, bool conj, const cplx* v, size_t S, cplx* to, size_t D, size_t n, std::index_sequence<C...> of)
+{
+	constexpr size_t W = Turned::W;
+	constexpr std::make_index_sequence<W> lanes{};
+	const Register::all signs = Turned::signs(lanes) * (conj ? -1.f : 1.f);
+	size_t i = 0;
+
+	for (; i + W / 2 <= n; i += W / 2) {
+
+		const Register::all x[] = { Register::of((const float*)(v + C * S + i))... };
+		const Register::all turned[] = { Turned::swap(x[C], lanes)... };
+		Register::all re[] = { (void(C), Register::all{})... }, im[] = { (void(C), Register::all{})... };
+
+		const auto entry = [&](auto lo, auto hi) __attribute__((always_inline)) {
+
+			constexpr size_t L = decltype(lo)::value, H = decltype(hi)::value;
+
+			if constexpr (L <= H) {
+
+				const Register::all e = Register::of((const float*)(m + (ptrdiff_t)(L + H * (H + 1) / 2) * row) + 2 * i);
+				const Register::all a = Turned::real(e, lanes), b = Turned::imag(e, lanes);
+
+				re[L] += a * x[H];
+				im[L] += b * turned[H];
+
+				if constexpr (L < H) {
+
+					re[H] += a * x[L];
+					im[H] -= b * turned[L];
+				}
+			}
+		};
+		const auto column = [&](auto hi) __attribute__((always_inline)) { (entry(std::integral_constant<size_t, C>{}, hi), ...); };
+		const auto store = [&](size_t c) __attribute__((always_inline)) {
+
+			float* const y = (float*)(to + c * D + i);
+			const Register::all sum = re[c] + im[c] * signs;
+
+			Register::to(y, ADDS ? Register::of(y) + sum : sum);
+		};
+
+		(column(std::integral_constant<size_t, C>{}), ...);
+		(store(C), ...);
+	}
+
+	(void)of;
+	return i;
+}
+#endif
+
+/* All rows of the matrices of a run of places times the images, `S` apart, into `to`, `D` apart.  */
+static void rows_times(const Table& m, unsigned rows, unsigned count, size_t k, const cplx* v, size_t S, cplx* to, size_t D, size_t n)
+{
+	size_t done = 0;
+
+#ifdef MRLANG_SHUFFLES
+	if ((Table::NOWHERE != k) && (0 != m.packed) && (rows == count) && (1 == m.along()) && (compose::COMPLEX == m.kind / 2 * 2)) {
+
+		const char* const from = m.p + (ptrdiff_t)k * (ptrdiff_t)compose::bytes_of(m.kind);
+		const auto all = [&](auto of) { return square_times<false>(from, m.row, 0 != m.kind % 2, v, S, to, D, n, of); };
+
+		switch (count) {
+		case 2: done = all(std::make_index_sequence<2>{}); break;
+		case 3: done = all(std::make_index_sequence<3>{}); break;
+		case 4: done = all(std::make_index_sequence<4>{}); break;
+		case 5: done = all(std::make_index_sequence<5>{}); break;
+		case 6: done = all(std::make_index_sequence<6>{}); break;
+		case 7: done = all(std::make_index_sequence<7>{}); break;
+		case 8: done = all(std::make_index_sequence<8>{}); break;
+		default: break;
+		}
+	}
+#endif
+	for (unsigned i = 0; (done < n) && (i < rows); i++)
+		row_times(m, i, count, (Table::NOWHERE == k) ? k : k + done, v + done, S, to + i * D + done, n - done);
+}
+
 /* The images of a row, that times each, as one. */
 static void rowed_sum(const Rowed& row, const cplx* from, cplx* to, size_t n)
 {
@@ -643,8 +727,7 @@ void AcrossOf<Table>::run(const cplx* from, size_t F, cplx* room, size_t S, cplx
 
 			some = together(there, k, a, b, (unsigned)(c + from), n - from);
 
-			for (unsigned i = 0; i < rows; i++)
-				row_times(there, i, count, k, v + from, S, made + i * MRLANG_LINES_RUN + from, some);
+			rows_times(there, rows, count, k, v + from, S, made + from, MRLANG_LINES_RUN, some);
 		}
 
 	} else {
@@ -3986,37 +4069,64 @@ struct Any {
 		return !turns.stop;
 	}
 
-	/* All that goes along `axes` with nothing else between it, by one call of the library for
-	 * each direction: transforms there, weights or a matrix across the images beside a transform
-	 * along the last axis and its adjoint, and those back; or transforms one way only.  Over a
-	 * plane that a core's cache holds, or over a small volume; no line is gathered, and the
-	 * library takes both axes of 128^2 in the time of one (oneMKL, 92 against 40 GFlop/s of a
-	 * core) and a volume of 48 x 96 x 96 in that of its first axis (0.56 ms).  A
-	 * volume lies in what there is for the arrays between its passes.  `asked`: nothing is done, and these are the
-	 * images it would store, in that order; `turns`: others add to them too (`in_boxes`).  The
-	 * answer: how many passes that were, 0: others.  Several images that go one way only are
-	 * taken one after the other (`only`), once each of them is known to go so (`dry`). */
-	size_t at_once(int axes, size_t which, size_t to, int64_t part_of, const cplx* src, cplx* dst, bool adds, cplx* work, const compose::Strip& strip, std::vector<int64_t>* asked = nullptr, Turns* turns = nullptr, int64_t only = -1, bool dry = false) const
+	/* Which passes `at_once` takes in one call: it follows from the plan alone.  Each coil of
+	 * each place asks for it, and working it out took a tenth of the time of 24 planes of 64^2:
+	 * what was found is kept (`joined`). */
+	struct Joined {
+
+		int axes;
+		size_t which, to;
+		int64_t only;
+		bool good;
+		std::vector<Chain> there, back;
+		const compose::Pass* inner;
+		size_t end, images;
+	};
+
+	struct Known {
+
+		std::atomic<const Joined*> found{ nullptr };
+
+		~Known() { delete found.load(); }
+	};
+
+	std::vector<std::vector<Known>> known;	/* for each pass of each part, once nothing changes the plan */
+
+	/* What is kept, or `now` where it is another question than the first one asked there. */
+	const Joined* joined(int axes, size_t which, size_t to, size_t part, int64_t only, std::unique_ptr<const Joined>* now) const
 	{
-		const compose::Part& part = plan.parts[(size_t)part_of];
-		static cplx nowhere;	/* what is only asked has no arrays */
+		const size_t at = which + (size_t)std::max(only, (int64_t)0);
+		Known* const slot = ((part < known.size()) && (at < known[part].size())) ? const_cast<Known*>(&known[part][at]) : nullptr;
+		const Joined* kept = (nullptr != slot) ? slot->found.load(std::memory_order_acquire) : nullptr;
 
-		if (nullptr != asked) {
+		if ((nullptr != kept) && (axes == kept->axes) && (to == kept->to) && (only == kept->only) && (which == kept->which))
+			return kept;
 
-			src = &nowhere;
-			dst = work = &nowhere;
+		std::unique_ptr<Joined> made(new Joined{ axes, which, to, only, false, {}, {}, nullptr, 0, 1 });
+
+		made->good = join(plan.parts[part], axes, which, to, only, made.get());
+
+		if (!made->good) {	/* nobody reads them */
+
+			made->there = std::vector<Chain>();
+			made->back = std::vector<Chain>();
 		}
 
-		Expanding::mine().begin(nullptr != asked);
+		if ((nullptr != slot) && (nullptr == kept) && slot->found.compare_exchange_strong(kept, made.get(), std::memory_order_acq_rel))
+			return made.release();
 
+		*now = std::move(made);
+		return now->get();
+	}
+
+	static bool join(const compose::Part& part, int axes, size_t which, size_t to, int64_t only, Joined* made)
+	{
 		const auto is = [&](size_t k, compose::Pass::Kind kind) { return (k < to) && (kind == part.passes[k].kind); };
-		std::vector<Chain> there, back;
-		size_t end = which, C = 1;
-		const compose::Pass* inner = nullptr;
+		std::vector<Chain> &there = made->there, &back = made->back;
+		size_t &end = made->end, &C = made->images;
+		const compose::Pass*& inner = made->inner;
 
-		for (int d = 0; d < 3; d++)
-			if ((0 != (axes >> d & 1)) && strip.has(d))
-				return 0;
+		end = which;
 
 		while (is(end, compose::Pass::LINE) && part.passes[end].forward && (2 != part.passes[end].axis))
 			end++;
@@ -4029,20 +4139,20 @@ struct Any {
 			const int axis = is(end, compose::Pass::INNER) ? 2 : inner->axis;
 
 			if ((0 == (axes >> axis & 1)) || (inner->load.table.many > 0) || (inner->store.table.many > 0))
-				return 0;
+				return false;
 
 			/* A pair of images whose matrix is made on the way is a pass of its own kind. */
 			if (((compose::Pass::ROUND == inner->kind) && !inner->matrices.empty()) || (0 != inner->load.row.many) || (0 != inner->store.row.many))
-				return 0;
+				return false;
 
 			if (((1 == inner->matrices.size()) && ((size_t)inner->rows != C)) || (!inner->matrices.empty() && (nullptr != inner->matrices[0].blend.data)))
-				return 0;
+				return false;
 
 			if ((end - which != chains(part, which, end, axes & ~(1 << axis), false, &there)) || (0 == (end = chains(part, which + (end - which) + 1, std::min(to, 2 * end - which + 1), axes & ~(1 << axis), false, &back))))
-				return 0;
+				return false;
 
 			if ((there.size() != C) || (back.size() != C) || part.passes[back[0].first].forward)
-				return 0;
+				return false;
 
 			end = (size_t)(inner - part.passes.data()) + 1 + end;
 
@@ -4059,14 +4169,14 @@ struct Any {
 
 				if ((one.store.array < 0) || (one.store.array != inner->load.array) || (one.store.image != inner->load.image + j * inner->load.step) || one.store.adds || (0 != one.store.row.many)
 						|| !one.store.weights.empty() || (one.out != inner->in) || (inner->in[(size_t)axis] != inner->length))
-					return 0;
+					return false;
 
 				if ((two.load.array != inner->store.array) || (two.load.image != inner->store.image + j * inner->store.step) || inner->store.adds || (0 != two.load.row.many)
 						|| !two.load.weights.empty() || (two.in != inner->out) || (inner->in != inner->out))
-					return 0;
+					return false;
 
 				if ((inner->load.array != inner->store.array) || (inner->load.image != inner->store.image) || (inner->load.step != inner->store.step))
-					return 0;
+					return false;
 			}
 
 		} else {
@@ -4080,7 +4190,7 @@ struct Any {
 			}
 
 			if ((0 == n) || (n < 2 * there.size()))	/* the library gains with two axes and more */
-				return 0;
+				return false;
 
 			end = which + n;
 
@@ -4110,7 +4220,7 @@ struct Any {
 
 					return holds_image(at, p.load.array, image) && !at.adds;
 				}))
-					return 0;
+					return false;
 			}
 		}
 
@@ -4126,8 +4236,48 @@ struct Any {
 				const compose::Array &x = part.arrays[(size_t)from], &y = part.arrays[(size_t)onto];
 
 				if ((x.offset < y.offset + y.size()) && (y.offset < x.offset + x.size()))
-					return 0;
+					return false;
 			}
+
+		return true;
+	}
+
+	/* All that goes along `axes` with nothing else between it, by one call of the library for
+	 * each direction: transforms there, weights or a matrix across the images beside a transform
+	 * along the last axis and its adjoint, and those back; or transforms one way only.  Over a
+	 * plane that a core's cache holds, or over a small volume; no line is gathered, and the
+	 * library takes both axes of 128^2 in the time of one (oneMKL, 92 against 40 GFlop/s of a
+	 * core) and a volume of 48 x 96 x 96 in that of its first axis (0.56 ms).  A
+	 * volume lies in what there is for the arrays between its passes.  `asked`: nothing is done, and these are the
+	 * images it would store, in that order; `turns`: others add to them too (`in_boxes`).  The
+	 * answer: how many passes that were, 0: others.  Several images that go one way only are
+	 * taken one after the other (`only`), once each of them is known to go so (`dry`). */
+	size_t at_once(int axes, size_t which, size_t to, int64_t part_of, const cplx* src, cplx* dst, bool adds, cplx* work, const compose::Strip& strip, std::vector<int64_t>* asked = nullptr, Turns* turns = nullptr, int64_t only = -1, bool dry = false) const
+	{
+		const compose::Part& part = plan.parts[(size_t)part_of];
+		static cplx nowhere;	/* what is only asked has no arrays */
+
+		if (nullptr != asked) {
+
+			src = &nowhere;
+			dst = work = &nowhere;
+		}
+
+		Expanding::mine().begin(nullptr != asked);
+
+		for (int d = 0; d < 3; d++)
+			if ((0 != (axes >> d & 1)) && strip.has(d))
+				return 0;
+
+		std::unique_ptr<const Joined> now;
+		const Joined* const joined = this->joined(axes, which, to, (size_t)part_of, only, &now);
+
+		if (!joined->good)
+			return 0;
+
+		const std::vector<Chain> &there = joined->there, &back = joined->back;
+		const size_t end = joined->end, C = joined->images;
+		const compose::Pass* const inner = joined->inner;
 
 		if ((nullptr == inner) && (there.size() > 1)) {
 
@@ -4960,6 +5110,10 @@ struct Any {
 			folds_in_turn();
 
 		own = this->together();
+		known = std::vector<std::vector<Known>>(plan.parts.size());
+
+		for (size_t k = 0; k < known.size(); k++)
+			known[k] = std::vector<Known>(plan.parts[k].passes.size());
 
 		switch (way) {
 		case RULES: case PASSES: return nullptr;

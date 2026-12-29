@@ -258,11 +258,36 @@ class Train:
             torch.is_inference_mode_enabled(),
             raw.requires_grad,
         )
-        _, values, pieces, old_mode = self._cuts.get(key, (None, None, None, None))
-        if values is None or old_mode != mode or not torch.equal(values, w):
-            pieces = shape.pieces(parts)
-            self._cuts[key] = shape, w.clone(), pieces, mode
-        return pieces
+        _, values, pieces, old_mode, stamps = self._cuts.get(
+            key, (None, None, None, None, None)
+        )
+        if (
+            values is None
+            or old_mode != mode
+            or not torch.equal(values, w)
+            or not all(
+                (
+                    torch.equal(p.waveform, stamp)
+                    if isinstance(stamp, torch.Tensor)
+                    else p.waveform._version == stamp
+                )
+                for (_, _, p), stamp in zip(pieces, stamps, strict=True)
+            )
+        ):
+            pieces = tuple(shape.pieces(parts))
+            # The pieces are also exposed through events. Inference tensors
+            # have no version counter, so retain values for those only.
+            stamps = tuple(
+                (
+                    p.waveform._version
+                    if type(p.waveform) is torch.Tensor
+                    and not p.waveform.is_inference()
+                    else p.waveform.detach().clone()
+                )
+                for _, _, p in pieces
+            )
+            self._cuts[key] = shape, w.clone(), pieces, mode, stamps
+        return list(pieces)
 
     def pulse(
         self,

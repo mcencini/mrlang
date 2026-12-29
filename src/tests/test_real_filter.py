@@ -7,7 +7,8 @@ import card_on_host
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _real, _real_filter, _solvers
+from mrlang import _lattice, _real, _real_filter, _solvers
+from mrlang._linop import RealPairs
 from mrlang.priors import L1, NonNegative, TotalVariation
 
 WHERE = ["cpu", "card on host"] + ["cuda"] * torch.cuda.is_available()
@@ -113,6 +114,65 @@ def test_the_normal_operator_is_that_of_complex_images(
         assert float((got - want).norm() / want.norm()) < 2e-6, name
         N._apply_native(p, p)  # where it lies
         assert torch.equal(p, y)
+
+
+@pytest.mark.parametrize("shape", [(8, 6, 16), (12, 8)])
+def test_an_ordinary_call_takes_the_filter(shape, device):
+    """What a solver takes, a product written out on pairs takes as well, also after its
+    function of frequency was changed where it lies."""
+    F = mr.FFT(shape, tuple(range(len(shape))), centred=False)
+    R, dims = RealPairs(shape), tuple(range(len(shape)))
+    h = spectrum(shape, dims, False, False).to(device)
+    w = numbers(*shape, seed=3).to(device)
+    H, W = mr.Diagonal(h, shape), mr.Diagonal(w)
+    x = numbers(*shape, seed=5).to(device)
+    p = torch.view_as_complex(x.clone().view(*shape[:-1], -1, 2))
+
+    def took(A):
+        return isinstance(_lattice.stand_in(A, p.device), _real_filter.RealFilter)
+
+    def error_of(A, want):
+        got = torch.view_as_real(A(p)).reshape(shape)
+        return float((got - want).norm() / want.norm())
+
+    A = R.H @ F.H @ H @ F @ R
+    B = R.H @ W @ F.H @ H @ F @ W @ R
+    for _ in range(2):  # first even, then a function that is not
+        there = plain(h, x.double(), dims, False).real
+        assert took(A) and error_of(A, there) < 2e-6
+        there = w * plain(h, w * x.double(), dims, False).real
+        assert took(B) and error_of(B, there) < 2e-6
+        h.copy_(numbers(*shape, seed=6))
+    C = mr.Diagonal(h + 1j * h, shape)
+    for other in (R.H @ F.H @ C @ F @ R, R.H @ F.H @ H @ F @ W @ R):
+        assert not took(other)  # not their own adjoints
+
+
+@pytest.mark.parametrize("centred", [False, True])
+def test_reused_pairs_leave_and_return_to_two_filters(centred):
+    """The first filter can leave an imaginary part needed by the second.
+    Changing the spectrum must undo that shortcut, even on a warm call."""
+    shape, dims = (8, 12), (0, 1)
+    F, R = mr.FFT(shape, dims, centred=centred), RealPairs(shape)
+    h = spectrum(shape, dims, False, centred)
+    w, x = numbers(*shape, seed=3), numbers(*shape, seed=5)
+    H, W = mr.Diagonal(h), mr.Diagonal(w)
+    op = R.H @ F.H @ H @ F @ W @ F.H @ H @ F @ R
+    pairs = torch.view_as_complex(x.view(shape[0], -1, 2))
+    original = h.clone()
+    for even, value in [
+        (True, original),
+        (False, numbers(*shape, seed=6)),
+        (True, original),
+    ]:
+        h.copy_(value)
+        middle = w * plain(h, x.double(), dims, centred)
+        want = plain(h, middle, dims, centred).real
+        for _ in range(2):
+            got = torch.view_as_real(op(pairs)).reshape(shape)
+            assert (got - want).norm() < 2e-6 * want.norm()
+        plan = _lattice.stand_in(op, pairs.device)
+        assert isinstance(plan, _real_filter.RealFilter) == even
 
 
 def test_what_does_not_keep_an_image_real_is_left_alone():

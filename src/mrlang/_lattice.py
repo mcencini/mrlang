@@ -31,7 +31,7 @@ from __future__ import annotations
 
 import copy
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 import torch
@@ -46,10 +46,12 @@ from ._linop import (
     Mix,
     Multiply,
     Pad,
+    RealPairs,
     _Adjoint,
     _Compose,
     _once,
     _tensor_type,
+    _undone,
     adjoint_pair,
     as_given,
     bare,
@@ -590,6 +592,45 @@ def _on_grid(whole: torch.Tensor, axes: tuple[int, ...], shape) -> _Regular | No
     return best
 
 
+def _of_pairs(op: _Compose, device: torch.device) -> LinearOperator | None:
+    """The normal operator of a real image on its pairs, ``R.H @ N @ R``, as filters in
+    the memory of the image (``_real_filter``), which a solver takes as well.  Looked
+    for again once a weight was written into: whether a function of frequency keeps an
+    image real is read from its values."""
+    factors = op._factors()
+    if len(factors) < 3 or type(factors[-1]) is not RealPairs:
+        return None
+    from . import _layout, _real_filter  # made on top of this module
+
+    first, R = factors[0], factors[-1]
+    if type(first) is not _Adjoint or not same(first.op, R) or R.scale is not None:
+        return None
+    if (seen := _layout._written(factors)) is None:
+        return None
+    key = "pairs", device
+    if op._kept.get(key, (None,))[0] != seen:
+        made = None
+        if _alike_back(factors[1:-1]):
+            made = _real_filter.of(_Compose(factors[1:-1], simple=True), R, device)
+        op._kept[key] = seen, made
+    return op._kept[key][1]
+
+
+def _alike_back(factors: Sequence[LinearOperator]) -> bool:
+    """Whether a product is its own adjoint by its form: each factor is the adjoint of
+    the one as far from the other end, and one in the middle is a real weight."""
+    for f, g in zip(factors, factors[::-1], strict=True):
+        if f is not g and _undone(f, g):
+            continue
+        a, b = (_plainly(v) for v in (f, g))
+        if not (same(a, b) and isinstance(a, Diagonal)):
+            return False
+        w = as_given(a)
+        if not isinstance(w, torch.Tensor) or w.is_complex():
+            return False
+    return True
+
+
 def stand_in(op: LinearOperator, device: torch.device, dtype=torch.complex64):
     """What runs in place of ``op`` on ``device``: the same product with short
     transforms where a regular pattern allows them, and with ramp resampling on
@@ -602,6 +643,8 @@ def stand_in(op: LinearOperator, device: torch.device, dtype=torch.complex64):
         op._kept[gridded] = _gridded.whole(op, device)
     if op._kept[gridded] is not None:
         return op._kept[gridded]
+    if (filters := _of_pairs(op, device)) is not None:
+        return filters
     if _cost.shortened(device) is False or getattr(op, "_in_lines", False):
         return op
     key = "short", device

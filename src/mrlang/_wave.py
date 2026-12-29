@@ -21,6 +21,7 @@ import torch
 from . import _coils, _runtime
 from ._autograd import recorded
 from ._linop import FFT, Diagonal, LinearOperator, Mix, Resize, Sampling, as_given
+from ._origin import noted
 
 #: The gyromagnetic ratio of hydrogen, in Hz per Gauss, as BART's ``wavepsf`` has it.
 _LARMOR = 4257.56
@@ -396,6 +397,7 @@ def _over_axes(
     return _encodings._over_axes(*given, **how)
 
 
+@noted
 def Wave(  # noqa: N802
     maps: torch.Tensor,
     readout: int,

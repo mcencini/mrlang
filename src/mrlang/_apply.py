@@ -16,7 +16,7 @@ import types
 
 import torch
 
-from . import _call, _choices, _composed, _items, _lattice, _stream
+from . import _call, _choices, _composed, _items, _lattice, _origin, _stream
 from ._autograd import apply_live, constant, live, outside_transforms, transposed
 from ._call import extension
 from ._drawn import Drawn, by_entries
@@ -941,7 +941,10 @@ def _attempt(op: LinearOperator, x: torch.Tensor) -> torch.Tensor | None:
     ready = op._kept.get("ready")
     if ready is None:
         return None
-    launch, splits = ready
+    launch, splits, counts = ready
+    for counter, then in counts:
+        if counter._version != then:  # something was written into the weights
+            return None
     for split in splits:
         if not _stream.whole(split, x.device):
             return None
@@ -967,7 +970,8 @@ def _keep_ready(op: LinearOperator, device: torch.device) -> None:
     if (passes := ran._kept.get(("composed", device))) is not None:
         if (launch := passes.launch_of(device)) is not None:
             split = _composed.allowed(ran, passes, device)
-            op._kept["ready"] = launch, () if split is None else (split,)
+            splits = () if split is None else (split,)
+            op._kept["ready"] = launch, splits, _origin.counters(op)
         return
     plan = ran._kept.get("plans", {}).get(torch.complex64, {}).get(device)
     if plan is None:
@@ -986,7 +990,7 @@ def _keep_ready(op: LinearOperator, device: torch.device) -> None:
     if plan.launch is not None:
         found = [_split_of(part, device) for part in parts or [ran]]
         splits = tuple(split for split in found if split is not None)
-        op._kept["ready"] = plan.launch, splits
+        op._kept["ready"] = plan.launch, splits, _origin.counters(op)
         if len(parts) == 1:  # inside solvers too
             op._kept.setdefault("again", (plan.launch, found[0], device))
 
@@ -1054,6 +1058,7 @@ def apply(op: LinearOperator, x: torch.Tensor) -> torch.Tensor:
     y = None if followed else _attempt(op, x)
     if y is not None:
         return y
+    op._renew()
     if tuple(x.shape) != tuple(op.ishape):
         if _leading(op, x) is None:
             raise ValueError(f"{op!r} applied to a tensor of shape {tuple(x.shape)}")
