@@ -18,7 +18,7 @@ from bench.dictionary_tiles import signals
 def build(folder):
     f = compile_cpu(folder, __file__).adaptive
     p = ctypes.c_void_p
-    f.argtypes = [p] * 4 + [ctypes.c_int] * 6 + [ctypes.c_double] * 2 + [p] * 2
+    f.argtypes = [p] * 4 + [ctypes.c_int] * 7 + [ctypes.c_double] * 2 + [p] * 2
     f.restype = ctypes.c_int
     return f
 
@@ -39,10 +39,12 @@ def ms(start):
     return (perf_counter_ns() - start) * 1e-6
 
 
-def match(f, d, table, x, cap, batch):
+def match(f, d, table, x, cap, batch, *, fixed=False):
     start = perf_counter_ns()
     rows, norms, unit, limits = table
     components = 64 if x.is_complex() else 32
+    three = rows.dtype == torch.uint8 and cap > 0
+    layout = (len(unit) // 64, components, 64)
     if (
         x.ndim != 2
         or len(x) != 32
@@ -53,9 +55,12 @@ def match(f, d, table, x, cap, batch):
         or norms.shape != (len(unit),)
         or unit.dtype != torch.float32
         or unit.shape != (len(d.atoms), components)
-        or rows.shape != (len(unit) // 64, components, 64)
-        or rows.dtype
-        not in ((torch.float16, torch.bfloat16) if cap else (torch.float32,))
+        or rows.shape != ((*layout, 3) if three else layout)
+        or (
+            not three
+            and rows.dtype
+            not in ((torch.float16, torch.bfloat16) if cap else (torch.float32,))
+        )
     ):
         raise ValueError("unexpected timed fixture")
     index = torch.empty(x.shape[1], dtype=torch.int32)
@@ -72,8 +77,9 @@ def match(f, d, table, x, cap, batch):
             len(part),
             len(x),
             x.is_complex(),
-            rows.dtype == torch.bfloat16,
+            2 if three else rows.dtype == torch.bfloat16,
             cap,
+            fixed,
             *limits,
             index[i:].data_ptr(),
             width[i:].data_ptr(),
