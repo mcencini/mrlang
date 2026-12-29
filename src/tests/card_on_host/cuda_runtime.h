@@ -116,7 +116,9 @@ inline cudaError_t cudaStreamSynchronize(cudaStream_t) { return cudaSuccess; }
 // variable sleeps at once; elsewhere std::barrier is several times faster.
 #ifdef MRLANG_FIBERS
 // The lanes of a block take turns on one thread, each with a stack of its own: much
-// faster than threads that wait for each other, but it finds no races.
+// faster than threads that wait for each other.  Every other block they go from the
+// last lane to the first: where a meeting is missing, a lane that reads what another
+// writes comes too early in one of the two.
 struct Fibers {
   struct Fiber {
     ucontext_t first;
@@ -129,6 +131,7 @@ struct Fibers {
   std::vector<Fiber> all;
   jmp_buf home;
   uint64_t moved = 0; // how many meetings were complete
+  bool back = false;  // from the last lane to the first
   const std::function<void()> *body = nullptr;
 };
 inline thread_local Fibers fibers;
@@ -254,11 +257,12 @@ inline void take_turns(int width, const std::function<void()> &body,
   Fibers &f = fibers;
   if (f.room < width * Fibers::STACK)
     f.room = width * Fibers::STACK, f.stacks.reset(new char[f.room]);
-  f.all.clear(), f.all.resize(width), f.body = &body;
+  f.all.clear(), f.all.resize(width), f.body = &body, f.back = !f.back;
   for (volatile int left = width; left;) {
     const uint64_t before = f.moved;
     const int were = left;
-    for (volatile int i = 0; i < width; i = i + 1) {
+    for (volatile int k = 0; k < width; k = k + 1) {
+      const int i = f.back ? width - 1 - k : k;
       Fibers::Fiber &one = f.all[i];
       if (one.done)
         continue;

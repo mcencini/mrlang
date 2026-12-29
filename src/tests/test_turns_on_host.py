@@ -253,7 +253,7 @@ def test_a_pose_and_what_it_changes(what, beside, way, tmp_path, monkeypatch):
         assert rigid._turned(turned, grid, what, work, by=found)
         assert _rel(work[-1], want) < 1e-6
         if two:
-            assert _rel(found.flip(0), sums) < 1e-6
+            assert _rel(found.flip(0), sums) < 3e-6  # as above
             assert _rel(work[0], rigid._moved(a, passes, True)) < 1e-6
 
 

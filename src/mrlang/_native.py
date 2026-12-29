@@ -24,7 +24,7 @@ import torch
 
 from . import _apply, _call, _composed, _items, _lattice, _priors, _runtime, _stream
 from ._algebra import Identity, Zero, _Block, _Scale
-from ._autograd import plain
+from ._autograd import plain, plain_tensor
 from ._field import Strained
 from ._linop import (
     FFT,
@@ -316,12 +316,12 @@ def _moves(step, words: list[int], slot: int) -> list[int] | None:
                 return None
             if g.weights.dim() - 1 >= rank - 1:
                 return None
-            along[g.weights.data_ptr()] = -1
+            along[plain_tensor(g.weights).data_ptr()] = -1
         elif isinstance(g, Multiply):
             w = resolved(fleeting(g) or g.weights)
             at = w.dim() - bool(g.pairs) - rank
             alike = at < 0 or w.shape[at] == 1
-            along[w.data_ptr()] = -1 if alike else at
+            along[plain_tensor(w).data_ptr()] = -1 if alike else at
         else:
             return None
     moves = [0] * len(words)
@@ -338,7 +338,7 @@ def _moves(step, words: list[int], slot: int) -> list[int] | None:
         if not isinstance(w, torch.Tensor):
             at += 1
             continue
-        axis = along.get(w.data_ptr())
+        axis = along.get(plain_tensor(w).data_ptr())
         if axis is None:
             return None
         if axis >= 0:

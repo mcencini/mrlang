@@ -30,7 +30,7 @@ ONCE_WRONG = {"crowd": (1008, 1013, 4014), "around": (1013, 1016)}
 @pytest.fixture(scope="module")
 def library(tmp_path_factory):
     unit = card_on_host.RUNTIME / "cuda" / "lines" / "any.cu"
-    how = {"define": ("MRLANG_CUBE_LEAST=1",), "fibers": True, "counted": True}
+    how = {"define": ("MRLANG_CUBE_LEAST=1",), "counted": True}
     lib = card_on_host.lines(tmp_path_factory.mktemp("counts"), unit, **how)
     lib.count_touched.restype = lib.mrlang_lines_held_bytes.restype = ctypes.c_uint64
     lib.card_is(84)  # processors enough for planes in one launch

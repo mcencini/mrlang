@@ -19,7 +19,7 @@ from bench.dictionary_timed import ms
 def build(folder):
     f = compile_cpu(folder, dictionary_compact.__file__).tiled
     p, i = ctypes.c_void_p, ctypes.c_int
-    f.argtypes = [p] * 3 + [i] * 4 + [p] * 4 + [i]
+    f.argtypes = [p] * 3 + [i] * 4 + [p] * 4 + [i, i]
     f.restype = i
     return f
 
@@ -78,6 +78,7 @@ def apply(f, d, x, room):
         proj.data_ptr(),
         room.data_ptr(),
         room.numel(),
+        0,
     ):
         raise ValueError("invalid workspace or nonfinite signal")
     return index, scale, proj

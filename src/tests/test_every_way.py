@@ -25,7 +25,7 @@ import pytest
 import torch
 from mrlang import _composed
 from mrlang._lattice import Fold
-from mrlang._linop import _Compose
+from mrlang._linop import FFT, Multiply, _Compose
 from test_composed import (
     REFUSED,
     _alike_along,
@@ -42,7 +42,7 @@ from test_random_products import KINDS, Draw, _at_an_edge
 FIRST, LAST = map(int, os.environ.get("MRLANG_WAYS", "0:10").split(":"))
 NAMES = [n for n in os.environ.get("MRLANG_NAMES", "").split(",") if n]
 PROCESSOR = {"strips", "thin", "coils", "slabs", "folds", "parts", "passes"}
-CARD = {"planes", "launches", "images"}
+CARD = {"planes", "turned", "launches", "images"}
 
 pytestmark = pytest.mark.skipif(card_on_host.COMPILER is None, reason="no g++")
 
@@ -86,6 +86,20 @@ def kernels(d: Draw) -> list:
     return factors if coils else []
 
 
+def uneven(d: Draw) -> list:
+    """Sums of transforms, their weights in one array but not evenly apart: groups that
+    look alike and are not one launch."""
+    r = d.r
+    sums, each = r.choice([2, 3, 4]), r.choice([2, 3])
+    one = (1, r.choice([4, 6, 8]), r.choice([4, 8, 12]))
+    at = [k * r.choice([1, 1, 2]) + r.choice([0, 0, 0, 1]) for k in range(sums * each)]
+    W = d.cplx(max(at) + 1, *one[1:])
+    F = FFT(one, (1,), centred=False)
+    terms = [Multiply(W[k : k + 1], one) @ F for k in at]
+    rows = [mr.hstack(terms[k : k + each]) for k in range(0, len(terms), each)]
+    return [mr.block_diag(rows)]
+
+
 FAMILIES = {
     "small": lambda d: drawn(d.r.randrange(1 << 40), 24, odd=d.r.random() < 0.3),
     "folds": lambda d: _coils_that_fold(d.r.randrange(1 << 40), 24),
@@ -95,6 +109,7 @@ FAMILIES = {
     "readout": lambda d: _along_the_readout(d.r.randrange(1 << 40))[0],
     "volumes": volumes,
     "lattice": lattice,
+    "uneven": uneven,
     **KINDS,
     "kernels": kernels,
 }
@@ -119,7 +134,7 @@ def library(request, tmp_path_factory):
         if sys.platform != "linux":
             pytest.skip("a block's threads take turns on Linux only")
         unit = card_on_host.RUNTIME / "cuda" / "lines" / "any.cu"
-        how = {"define": ("MRLANG_CUBE_LEAST=1",), "fibers": True, "guarded": True}
+        how = {"define": ("MRLANG_CUBE_LEAST=1",), "guarded": True}
         lib, every, share = card_on_host.lines(out, unit, **how), CARD, 5
     ran = collections.Counter()
     yield lib, share, ran

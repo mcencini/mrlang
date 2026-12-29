@@ -923,7 +923,7 @@ def test_what_a_way_tries_for_itself_is_not_its_time(tmp_path, monkeypatch):
     assert _choices._INNER.get() is None
 
 
-def test_every_plan_is_looked_at_once_whatever_the_formula_says(monkeypatch):
+def test_plans_that_move_twice_the_bytes_are_timed_too(monkeypatch):
     # Bytes moved do not know what stays in a cache: the plan with the most of them may
     # be the fastest, so one way of each is near enough to be timed.
     g = torch.Generator().manual_seed(4)
@@ -946,7 +946,11 @@ def test_every_plan_is_looked_at_once_whatever_the_formula_says(monkeypatch):
     for name, cost in costs.items():
         plans.setdefault(_choices.plan_of(name), []).append(cost / first)
     assert len(plans) > 3 and max(max(p) for p in plans.values()) > 1.6
-    assert max(min(p) for p in plans.values()) < 1.6  # ``CLOSE``, machines.h
+    # Through the filter itself, for times that are not cheap and leave patience.
+    unit = 0.01 / first
+    timed = _choices.near({n: unit * cost for n, cost in costs.items()})
+    assert {_choices.plan_of(n) for n in timed} == set(plans)
+    assert len(timed) < len(costs)
 
 
 def test_a_way_that_the_limit_holds_back_has_the_kernels_read():

@@ -41,23 +41,70 @@ def _unitary_fft(transform):
     return type(forward) is FFT and transform._unitary()[2:] == (True, True)
 
 
-def _coil_gain(mask, transform):
-    """Prove D* D is constant along every transformed axis, exactly."""
+def _power(z):
+    """Exact squared magnitude of finite complex64 as two doubles."""
+    # Each square fits exactly. FastTwoSum recovers the rounding error
+    # of their sum, including tiny components lost even in float64.
+    a = z.real.double().square()
+    b = z.imag.double().square()
+    total = a + b
+    error = torch.minimum(a, b) - (total - torch.maximum(a, b))
+    return total, error
+
+
+def _equal_power(x, y):
+    """Compare complex weights against a broadcast slice with bounded scratch."""
+    if x.numel() > 65536:
+        dim = max(range(x.ndim), key=x.size)
+        return all(
+            _equal_power(a, b)
+            for a, b in zip(x.chunk(2, dim), y.chunk(2, dim), strict=True)
+        )
+    a, ea = _power(x)
+    b, eb = _power(y)
+    return torch.equal(a, b) and torch.equal(ea, eb)
+
+
+def _weighted_coils(mask, transform, coils):
+    """Cancel each FFT axis through D* D or move it through C."""
     _structure(mask)
+    _structure(coils)
     w = _once(as_given(mask).expand(mask.oshape))
-    if w.is_complex() or not bool(torch.isfinite(w).all()):
-        raise ValueError("need finite real Fourier weights")
-    axes = transform.op.axes if type(transform) is _Adjoint else transform.axes
-    gain = w.abs()
-    for axis in axes:
-        if gain.size(axis) > 1:
-            first = gain.narrow(axis, 0, 1)
-            if not torch.equal(gain, first.expand_as(gain)):
-                raise ValueError("varying magnitude along an FFT axis")
+    if not bool(torch.isfinite(w).all()):
+        raise ValueError("need finite Fourier weights")
+    inverse = type(transform) is _Adjoint
+    forward = transform.op if inverse else transform
+    # For complex weights defer rounding the magnitude until after selection.
+    gain = w if w.is_complex() else w.abs()
+    equal = _equal_power if w.is_complex() else torch.equal
+    maps = _once(as_given(coils).expand(coils.oshape))
+    axes = []
+    for axis in forward.axes:
+        if gain.size(axis) == 1:
+            continue
+        first = gain.narrow(axis, 0, 1)
+        if equal(gain, first.expand_as(gain)):
             gain = first
-    if gain.numel() < w.numel():
+            continue
+        # F C = C F_image requires constant complex maps, including phase.
+        # The leading coil axis has no counterpart in the input image.
+        if axis == 0:
+            raise ValueError("varying magnitude along the transformed coil axis")
+        if not torch.equal(maps, maps.narrow(axis, 0, 1).expand_as(maps)):
+            raise ValueError("varying magnitude and coil maps along an FFT axis")
+        axes.append(axis - 1)
+    if gain.is_complex():
+        gain = gain.abs()
+        if not bool(torch.isfinite(gain).all()):
+            raise ValueError("Fourier magnitude exceeds float32 range")
+    elif gain.numel() < w.numel():
         gain = gain.clone()
-    return gain.expand(mask.oshape[0], *gain.shape[1:])
+    change = (
+        FFT(coils.ishape, axes, inverse=inverse, centred=forward.centered)
+        if axes
+        else None
+    )
+    return coils, change, gain.expand(mask.oshape[0], *gain.shape[1:])
 
 
 def _coordinates(a):
@@ -78,7 +125,7 @@ def _coordinates(a):
                 and type(coils) is Coils
                 and _unitary_fft(transform)
             ):
-                return coils, None, _coil_gain(mask, transform)
+                return _weighted_coils(mask, transform, coils)
     return a, None, None
 
 
@@ -239,6 +286,8 @@ def solve(
             x = _diagonal.shifted(local, rhs, lam=lam, gain=gain)
         if transform is not None:
             chosen, reason = "fft_" + chosen, reason + " in Fourier coordinates"
+            if gain is not None:
+                reason += " with constant coil maps on retained FFT axes"
             x = transform.H(x)
         elif gain is not None:
             reason += " with constant-magnitude weights along FFT axes"
