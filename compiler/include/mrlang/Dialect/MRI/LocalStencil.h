@@ -45,6 +45,14 @@ struct Read {
   Region source;
 };
 
+/// Signed displacement of one periodic term along an axis of positive
+/// extent. A zero result aliases the centre, including in the adjoint.
+/// Reduce before reversing so INT64_MIN is safe.
+inline int64_t periodicShift(int64_t delta, int64_t extent, Direction direction) {
+  int64_t step = delta % extent;
+  return direction == Direction::Adjoint ? -step : step;
+}
+
 namespace detail {
 
 /// The input coordinate and the clipped offset are each bounded by n.
@@ -58,10 +66,12 @@ inline int64_t clipped(int64_t x, int64_t d, int64_t last) {
 }
 
 inline Axis shift(const Axis &axis, int64_t n, Boundary boundary, int64_t delta,
-                  bool adjoint) {
-  int64_t d = boundary == Boundary::Periodic ? delta % n
-                                             : std::clamp(delta, -n, n);
-  if (adjoint)
+                  Direction direction) {
+  bool adjoint = direction == Direction::Adjoint;
+  int64_t d = std::clamp(delta, -n, n);
+  if (boundary == Boundary::Periodic)
+    d = periodicShift(delta, n, direction);
+  else if (adjoint)
     d = -d;
   Axis pieces;
   for (auto [lo, hi] : axis) {
@@ -141,7 +151,7 @@ reads(const Stencil &s, const Region &requested, Direction direction) {
     Region source{adjoint ? t.output : t.input, {}};
     for (std::size_t a = 0; a < rank; ++a) {
       auto spans = detail::shift(requested.axes[a], s.shape[a], s.boundary[a],
-                                 t.offset[a], adjoint);
+                                 t.offset[a], direction);
       if (spans.empty())
         break;
       source.axes.push_back(std::move(spans));
