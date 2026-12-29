@@ -281,6 +281,26 @@ a machine is in it, so for one product it means the same plan everywhere.
 
 The list is for comparing plans (issue 412). Making an operator does not ask for it.
 
+`runtime/common/score.h` says how long a plan takes on a card, from what its passes do and the
+speeds measured on that card (`card.h`), without a size or a card's name in a rule. For each launch
+it counts
+
+- the bytes that come from the memory, and those another block has just brought into the cache: an
+  image that all coils read, the sum they add to; a block that turns there and back adds its coils
+  up itself, and maps used twice in a pass are read once;
+- the steps of the transforms, with their odd factors;
+- how full the card is: blocks of the launch against the blocks it holds at once by shared memory,
+  the driver's reserve for each included;
+- for planes in one launch, the layout of `planes.h`.
+
+A number that a card does not tell is not taken as zero: without the count of processors a launch is
+taken to be full, and planes have no score. Registers are not counted yet, nor what a gathering
+transform takes beside its lines.
+Against 88 times of plans that the rules chose on an A40 (issue 412, 192 and 256 cubed, 8 coils),
+with nothing fitted to them, the score is off by a factor of 1.14 in the median, 1.24 for four of
+five, 2.8 at worst (samples of a partial Fourier pattern added up beside a transform). It does not
+choose anything yet.
+
 ## What could go wrong
 
 - **Launches.** One more function call on the host for a pass, some nanoseconds.
