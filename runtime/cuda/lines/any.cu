@@ -1300,7 +1300,7 @@ struct Any {
 
 			d[p.axis] = P;
 
-			if (!length_of(P, &l))
+			if (!length_of(P, &l, 0))
 				return false;
 
 			const unsigned d1 = (unsigned)d[1], d2 = (unsigned)d[2];
@@ -1367,7 +1367,7 @@ struct Any {
 
 			d[p.axis] = P;
 
-			if (!length_of(P, &l) || !list(p.middle, &middle) || !list(next.middle, &beyond))
+			if (!length_of(P, &l, 0) || !list(p.middle, &middle) || !list(next.middle, &beyond))
 				return false;
 
 			const unsigned d1 = (unsigned)d[1], d2 = (unsigned)d[2];
@@ -1408,7 +1408,7 @@ struct Any {
 
 			Length first, rows;
 
-			if (!length_of((unsigned)p.in[0], &first) || !length_of((unsigned)p.in[2], &rows))
+			if (!length_of((unsigned)p.in[0], &first) || !length_of((unsigned)p.in[2], &rows, 0))
 				return false;
 
 			const Cube m = { { (unsigned)p.in[0], (unsigned)p.in[1], (unsigned)p.in[2] }, (unsigned)p.cut[0], (unsigned)p.cut[1],
@@ -1473,7 +1473,7 @@ struct Any {
 			Length l;
 			Outer outer = {};
 
-			if (!length_of((unsigned)p.length, &l))
+			if (!length_of((unsigned)p.length, &l, 0))
 				return false;
 
 			/* The lines lie in their natural order: one pass was taken whose
@@ -1995,7 +1995,7 @@ static bool takes_length(int64_t P, int axis)
 {
 	Length l;
 
-	return (P < (1 << 15)) && length_of((unsigned)P, &l) && ((2 == axis) ? (0 != row_tile_of((unsigned)P)) : (0 != tile_of((unsigned)P)));
+	return (P < (1 << 15)) && length_of((unsigned)P, &l, 0) && ((2 == axis) ? (0 != row_tile_of((unsigned)P)) : (0 != tile_of((unsigned)P)));
 }
 
 static bool takes_group(int64_t P, int64_t count)

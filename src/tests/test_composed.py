@@ -347,11 +347,14 @@ def _some_fold(lead, grid, lengths, r, g):
     return (f.H if turned else f), to
 
 
-def drawn(seed: int, longest: int):
-    """A product of random factors, in the order of application."""
+def drawn(seed: int, longest: int, odd: bool = False):
+    """A product of random factors, in the order of application.  ``odd``: on grids of
+    odd lengths too."""
     r, g = random.Random(seed), torch.Generator().manual_seed(seed)
     d = r.choice([1, 2, 2, 3, 3])
     lengths = [v for v in (2, 4, 6, 8, 10, 12, 16, 20, 24) if v <= longest]
+    if odd:
+        lengths = [v for v in (3, 5, 7, 9, 15, 21) if v <= longest] + lengths[1:]
     grid = [r.choice(lengths) for _ in range(d)]
     lead = [r.choice([1, 2, 3, 4]) for _ in range(r.choice([0, 1, 1, 2]))]
     out = []
@@ -643,6 +646,29 @@ def test_passes_that_a_thread_takes_together(seed, longest, library, monkeypatch
     if library[1] == 40:
         pytest.skip("a card takes a pass after the other")
     assert _checked(seed, library[0], monkeypatch, longest) is None
+
+
+@pytest.mark.parametrize("some", range(4))
+def test_random_products_of_odd_lengths(some, library, monkeypatch):
+    lib, most, longest = library
+    given = [drawn(20_000 + s, longest, odd=True) for s in range(some, most, 4)]
+    refused = [_checked(len(f), lib, monkeypatch, factors=f) for f in given]
+    assert sum(why is not None for why in refused) < 0.4 * most / 4 + 3, refused
+
+
+@pytest.mark.parametrize("n", [3, 11, 21, 27, 45, 75, 105, 31, 341])
+@pytest.mark.parametrize("axis", [1, 2, 3])
+def test_a_transform_of_odd_length(axis, n, library, monkeypatch):
+    """One way, there and back, over the array and between two others."""
+    lib, *_ = library
+    grid = [4, 6, 8]
+    grid[axis - 1] = n
+    shape, g = (2, *grid), torch.Generator().manual_seed(n)
+    for centred in (False, True):
+        F = FFT(shape, (axis,), centred=centred)
+        W = Multiply(torch.randn(*grid, dtype=torch.complex64, generator=g), shape)
+        for factors in ([F], [F.H], [F, W, F.H], [W, F, W]):
+            assert _checked(n, lib, monkeypatch, factors=factors) is None
 
 
 def test_a_pass_more_over_all_coils_is_a_cut_too(monkeypatch):

@@ -30,6 +30,8 @@ COUNTING = shutil.which("clang++") or shutil.which("clang++-18")
 OWN = "-fno-gnu-unique"
 if sys.platform == "darwin":
     OWN = "-Wl,-unexported_symbol,__Z*"
+#: What a library needs for ctypes to load it: MinGW's runtime DLLs are not on its path.
+LOADABLE = ["-static"] if sys.platform == "win32" else []
 
 
 def build(name: str, out: pathlib.Path):
@@ -67,9 +69,7 @@ def library(name: str, out: pathlib.Path, *flags: str) -> ctypes.CDLL:
     source, built = out / f"{name}.cpp", out / f"{name}_on_host.so"
     source.write_text(text)
     how = "-std=c++20 -O2 -fPIC -shared -pthread -w".split()
-    if sys.platform == "win32":
-        how.append("-static")  # MinGW's runtime DLLs are not on ctypes' path
-    _compile([COMPILER, OWN, *how, *flags, f"-I{HERE}", source], built)
+    _compile([COMPILER, OWN, *how, *LOADABLE, *flags, f"-I{HERE}", source], built)
     # Loaded from `out`, so that nobody shares its variables.
     return ctypes.CDLL(str(built))
 
@@ -233,8 +233,8 @@ def lines(
     for source in sources:  # most are the same from one test to the next
         objects.append(folder / f"{source.stem}.o")
         _compile([compiler, *how, "-c", "-x", "c++", source], objects[-1])
-    link = [compiler, "-shared", "-pthread", *how[-1:], *objects, "-o", built]
-    subprocess.run(link, check=True)
+    link = [compiler, "-shared", "-pthread", *LOADABLE, *how[-1:], *objects]
+    subprocess.run([*link, "-o", built], check=True)
     return ctypes.CDLL(str(built))
 
 
@@ -250,9 +250,11 @@ def for_processor(out: pathlib.Path, *names: str) -> ctypes.CDLL:
         objects.append(out / f"{name}.o")
         source = lines / f"{name}.cu"
         _compile([COMPILER, *how, f"-I{lines}", "-c", "-x", "c++", source], objects[-1])
-    link = [COMPILER, "-shared", OWN]
+    link = [COMPILER, "-shared", OWN, *LOADABLE]
     if sys.platform == "darwin":  # its linker asks for every symbol (build_lines.py)
         link.append("-Wl,-undefined,dynamic_lookup")
+    called = _runtime.runtime("cpu")
+    if sys.platform == "win32":  # and so does this one's, which reads them off a DLL
+        objects.append(called._name)
     subprocess.run([*link, *objects, "-o", built], check=True)
-    _runtime.runtime("cpu")
     return ctypes.CDLL(str(built))

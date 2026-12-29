@@ -321,6 +321,7 @@ def three(tmp_path_factory):
     for i in range(3):
         to = out / f"started{i}.so"
         flags = ["-shared", "-fPIC", "-fvisibility=hidden", "-o", str(to)]
+        flags += card_on_host.LOADABLE
         built = [card_on_host.COMPILER, str(out / "started.cpp"), *flags]
         subprocess.run(built, check=True)
         libs.append(ctypes.CDLL(str(to)))

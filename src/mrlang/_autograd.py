@@ -79,6 +79,24 @@ class _Refuse(torch.autograd.Function):
         )
 
 
+def linear_map(g: torch.Tensor, x: torch.Tensor) -> bool:
+    """Whether ``g``, the gradient by ``x`` of a function of it, recorded with
+    ``create_graph``, is one that does not change with ``x`` and can be differentiated
+    by the rest: neither ``x`` nor a function of ours led to it."""
+    start = torch.autograd.graph.get_gradient_edge(x).node
+    names = {f"{one.__name__}Backward" for one in (_Refuse, _Transposed)}
+    seen, rest = set(), [g.grad_fn]
+    while rest:
+        node = rest.pop()
+        if node is None or node in seen:
+            continue
+        if node == start or node.name() in names:
+            return False
+        seen.add(node)
+        rest += [before for before, _ in node.next_functions]
+    return True
+
+
 _TRANSPOSING = Carried("transposing", default=False)
 
 
