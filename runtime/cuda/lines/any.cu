@@ -2034,7 +2034,8 @@ struct Any {
 			zero(op, places, ((next.p == first.p) || (0 != next.adds)) ? 1 : items);
 	}
 
-	static Gathered gathered(const compose::Place& at)
+	/* `fills`: who stores by it writes the zeros of `unreached` too, where nothing is added. */
+	static Gathered gathered(const compose::Place& at, bool fills = false)
 	{
 		const compose::Table& t = at.table;
 		unsigned step[3] = { 0, 0, 0 }, along[3] = { 1, 1, 1 }, behind = 1;
@@ -2046,7 +2047,7 @@ struct Any {
 			along[d] = (unsigned)at.samples[d];
 		}
 
-		return { (nullptr != t.whole) ? t.whole : t.start, t.entries, step[0], step[1], step[2], along[1], along[2], (unsigned)t.most };
+		return { (nullptr != t.whole) ? t.whole : t.start, t.entries, step[0], step[1], step[2], along[1], along[2], (unsigned)t.most, t.others, fills ? (unsigned)t.each : 0 };
 	}
 #endif
 
@@ -2364,7 +2365,7 @@ struct Any {
 				in_order(ends[1].w);
 		}
 
-		if (rises)
+		if (rises && !p.store.fills)
 			unreached(p.store, p.out, side[1], other[1], (unsigned)group.items);
 #endif
 
@@ -2423,7 +2424,7 @@ struct Any {
 					return by_length(l, [&](auto l) { return launch_any_strided(m, l, ops, s, rows, p.forward, answer); });
 				};
 				constexpr int AX = decltype(op)::axis;
-				const Gathered fall = gathered(p.load), rise = gathered(p.store);
+				const Gathered fall = gathered(p.load), rise = gathered(p.store, p.store.fills && !side[1].adds);
 
 				return falls ? launch(AnyFalling<AX>{ op, fall, rise })
 						: rises ? launch(AnyRising<AX>{ op, fall, rise }) : launch(op);

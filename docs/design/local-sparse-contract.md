@@ -99,3 +99,46 @@ Do not infer that a checked reference equals a compiled implementation
 without a correspondence test. Keep user-specified discretization, precision,
 algorithm and numerical contract binding; changing storage/scheduling is
 allowed only within that contract.
+
+## Masked face fluxes and two-step reach (#287)
+
+The executable reference now tests a specific conservative discretization
+on complex 2D and 3D fields. Axis `a` has constant spacing `h[a]`. A
+positive face from `p` to `q = p + e[a]` contributes
+`g = (x[q] - x[p]) / h[a]` to `D x`. Wrap only on designated periodic
+axes. Close all other exterior faces and every face touching an inactive
+voxel by disabling the **whole** face. Masked outputs are zero. On a
+periodic axis of length two, retain both oriented faces and both
+coefficients.
+
+For real face weights `w`, use `F = D.H (w g)`. Each face sends equal
+and opposite contributions to its endpoints. This preserves zero total
+flux and yields a positive semidefinite operator for nonnegative weights.
+With unit spacing, closed ends, input `[0, 1, 2]` and face weights
+`[1, 3]`, the result is `[-1, -2, 3]`. Pointwise multiplication of the
+unweighted normal would keep the middle value zero. Closing both faces
+at a masked middle voxel also differs from setting its input to zero.
+
+A nonlinear example adds `|g|² g` to the face flux. For perturbations
+`dx` and `dw`, let `u = D dx`. The joint linearization sends
+
+```
+(w + |g|²) u + (dw + 2 Re(conj(g) u)) g
+```
+
+through `D.H`. The state derivative is self-adjoint under the real part
+of the complex inner product. The real coefficient cotangent against
+`y` is `Re(conj(g) D y)`, even at trainable zero weights. Tests compare
+the incidence calculation with an independent two-sided voxel gather,
+differentiate the gather along joint perturbations by a five-point
+formula exact for cubics, and check the real adjoint pairing. Bounded
+dyadic inputs permit exact comparisons. The mask and spacing are fixed.
+
+For two applications, trace owned output columns back to incident
+faces and their endpoints twice. A masked 5 × 3 witness gathers just
+these source values, recomputes the necessary intermediate halo and
+compares owned outputs with the full grid. One halo step misses a
+wrapped dependency. A separate face partition adds remote transpose
+contributions. These tests establish small reference examples only.
+They do not measure communication, implement general lowering or
+establish continuum accuracy.

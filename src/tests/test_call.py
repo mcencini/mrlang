@@ -139,7 +139,9 @@ def test_terms_run_again_without_being_looked_at(device, summed, monkeypatch):
         assert torch.allclose(op(x), want[0], rtol=1e-5, atol=1e-5)
 
 
-def test_streaming_is_still_asked_for():
+def test_streaming_is_still_asked_for(monkeypatch):
+    # Passes hold a few places at a time and are never split.
+    monkeypatch.setenv("MRLANG_COMPOSED", "0")
     op = operators("cpu")["normal"]
     x = cplx(*op.ishape, seed=3)
     want = op(x)

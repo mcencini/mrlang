@@ -851,6 +851,49 @@ def test_a_transform_takes_the_fold_beside_it(way, library, monkeypatch):
     assert made.passes == coils * passes[0 if card else 1]
 
 
+@pytest.mark.parametrize("d", [1, 2])
+@pytest.mark.parametrize("axis", [0, 1])
+@pytest.mark.parametrize("seed", range(3))
+def test_the_last_transform_writes_the_zeros_too(seed, axis, d, library, monkeypatch):
+    """Samples that no place goes to are written with those that have one, as a way of
+    its own, and left alone where the answer is added.  Where a place has no sample
+    there is nobody to write some of them, so no such way."""
+    lib, *_ = library
+    if not lib._name.endswith("lines_on_host.so"):
+        pytest.skip("a processor keeps the samples apart")
+    monkeypatch.setattr(_composed, "_library", lambda device: _composed._entries(lib))
+    monkeypatch.setattr(_composed, "ZEROS_LISTED", 4)  # images this small
+    monkeypatch.setattr(_composed, "BESIDE", {"cpu"})
+    host, g = torch.device("cpu"), torch.Generator().manual_seed(seed)
+    grid = [(4, 6, 5), (6, 8, 3), (8, 2, 7)][seed]
+    grid = grid[axis:]
+    many = math.prod(grid[:d])
+    places = torch.full((3 * many + seed,), -1)
+    places[torch.randperm(len(places), generator=g)[:many]] = torch.arange(many)
+    places[(places < 0).nonzero()[: seed * many // 4, 0]] = 0  # some twice
+    maps = mr.Coils(torch.randn(3, *grid, dtype=torch.complex64, generator=g), grid)
+    for all_reached in (True, False):
+        if not all_reached:
+            places[places == 0] = -1
+        at = [places] if d == 1 else [places // grid[1], places % grid[1]]
+        at = torch.stack(at, -1).masked_fill(places[:, None] < 0, -1)
+        S = Sampled(at, (3, *grid), len(grid))
+        op = _Compose([S, FFT((3, *grid), (1,)), maps], simple=True)
+        ways = _composed.ways(op, host, lacking=False)
+        some = {n: way for n, way in ways.items() if ">0" in n}
+        assert bool(some) == all_reached
+        x = torch.randn(grid, dtype=torch.complex64, generator=g)
+        want = S(FFT((3, *grid), (1,))(maps(x)))
+        assert (want == 0).any()
+        for way in some.values():
+            out = torch.full_like(want, torch.nan)
+            way._apply_native(x, out)
+            assert (out - want).abs().max() < 1e-5 * want.abs().max()
+            out = torch.ones_like(want)
+            way._apply_native(x, out, add=True)
+            assert (out - 1 - want).abs().max() < 1e-5 * (1 + want.abs().max())
+
+
 @pytest.mark.parametrize("coils", [1, 3])
 @pytest.mark.parametrize(
     "last",

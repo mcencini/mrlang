@@ -375,6 +375,62 @@ def _begins(reached, start, f, device, held: list, places: int, behind: int) -> 
     return made[device].data_ptr()
 
 
+#: Of the bytes of the samples, this part at most goes to a list of their zeros.
+ZEROS_LISTED = 1 / 16
+
+
+def _others(f, table, device, line: int, samples: int, held: list) -> list[int]:
+    """Two more such words: the samples that no place goes to, shared out among the
+    places, for who writes the zeros with the samples; none where every sample has a
+    place, and where the list is long beside all ``samples`` of all images.  ``line``:
+    of the table's samples, so many follow each other in the memory."""
+    place, reached, start, entries = table
+    left, many = place.numel() - len(entries), len(reached)
+    if device.type not in BESIDE or not left or not many:
+        return [0, 0]
+    kept = f.__dict__.setdefault("_zeros", {})
+    if place.device not in kept:
+        kept[place.device] = _shared_out(table, line)
+    zeros = kept[place.device]
+    if 4 * zeros.numel() > ZEROS_LISTED * 8 * samples:
+        return [0, 0]
+    held.append(zeros)
+    return [zeros.data_ptr(), zeros.numel() // many]
+
+
+def _shared_out(table, line: int) -> torch.Tensor:
+    """The samples of no place, a row for each place with -1 behind the last.  One goes
+    with the sample before it in its line, and in a line without any with that of the
+    line before: so a block writes whole stretches of the memory.  Where that leaves a
+    place more than twice its share, they go evenly, in order."""
+    place, reached, start, entries = table
+    device, many = place.device, len(reached)
+    some = (place >= 0).reshape(-1, line)
+    at = torch.arange(line, device=device).expand_as(some)
+    before = torch.where(some, at, -1).cummax(1).values
+    before = torch.where(before < 0, some.int().argmax(1, keepdim=True), before)
+    full = some.any(1)
+    rows = torch.arange(len(some), device=device)
+    of = torch.where(full, rows, -1).cummax(0).values
+    of = torch.where(of < 0, full.int().argmax(), of)
+    zeros = (~some).reshape(-1).nonzero()[:, 0]
+    y, x = of[zeros // line], zeros % line
+    owner = torch.searchsorted(reached, place[y * line + before[y, x]])
+    counts = torch.bincount(owner, minlength=many)
+    each = -(-len(zeros) // many)
+    if int(counts.max()) > 2 * each:
+        rank = torch.argsort(entries[start[:-1].long()])
+        owner = rank[torch.arange(len(zeros), device=device) // each]
+        counts = torch.bincount(owner, minlength=many)
+    each = int(counts.max())
+    order = torch.argsort(owner, stable=True)
+    first = counts.cumsum(0) - counts
+    nth = torch.arange(len(zeros), device=device) - first[owner[order]]
+    out = torch.full((many * each,), -1, dtype=torch.int32, device=device)
+    out[owner[order] * each + nth] = zeros[order].to(torch.int32)
+    return out
+
+
 def _folded(f, device, held: list, adjoint: bool) -> list[list[int]] | None:
     """Places that fall on each other: the adjoint reads for every long place the short
     one it falls on, as samples are read from a grid, and turns it by its phase."""
@@ -395,7 +451,11 @@ def _folded(f, device, held: list, adjoint: bool) -> list[list[int]] | None:
     k, table = f.onto.shape[-1], tables[device]
     held += [*table, f.phases]
     size = math.prod(f.oshape[f.axis :][:k]), math.prod(f.oshape[f.axis + k :])
-    given = table[0].data_ptr(), k, _reads(table, f, device, held, *size)
+    words = [
+        *_reads(table, f, device, held, *size),
+        *_others(f, table, device, f.onto.shape[k - 1], math.prod(f.ishape), held),
+    ]
+    given = table[0].data_ptr(), k, words
     behind = [1] * (len(f.ishape) - f.axis - k)
     phases = f.phases.reshape(*f.phases.shape, *behind)
     weights = _laid(phases, f.ishape)
@@ -437,7 +497,14 @@ def _gathered(f, device, held: list, adjoint: bool) -> list[list[int]] | None:
     held += table
     shapes = (*batch, *some, *spatial), (*batch, *some, *made)
     size = math.prod(f.spatial[: f.d]), math.prod(f.rest)
-    given = place.data_ptr(), axes, _reads(table, f, device, held, *size)
+    given = (
+        place.data_ptr(),
+        axes,
+        [
+            *_reads(table, f, device, held, *size),
+            *_others(f, table, device, laid[-1], math.prod(shapes[1]), held),
+        ],
+    )
     out = [_record(GATHER, adjoint, *shapes, weights=given, axis=front)]
     ones, shape = [1] * back, (*batch, *made)
     if basis is not None:
@@ -626,7 +693,7 @@ class Composed(LinearOperator):
             fn, words, slot = self.called
             kernel = types.SimpleNamespace(line=fn, plain=None)
             steps = [(kernel, words, slot, self.oshape)]
-            made = launch(steps, self.ishape, torch.complex64, device)
+            made = _call.launch(steps, self.ishape, torch.complex64, device)
             self._kept["launch"] = made
         return self._kept["launch"]
 
