@@ -1271,11 +1271,19 @@ class Mix(_Weighted):
         return self.packed
 
     def _apply_live(self, x: torch.Tensor, adjoint: bool) -> torch.Tensor:
-        if self.packed:
-            raise NotImplementedError("a packed matrix is not differentiated")
+        if self.packed and (self.places is not None or self._live.is_complex()):
+            raise NotImplementedError(
+                "only dense real packed matrices are differentiated"
+            )
         return self._weighted(x, adjoint, self._live)
 
     def _weighted(self, x, adjoint, w):
+        if self.packed:
+            # One learned value per symmetric pair. Indexing sums the two
+            # partials in backward and counts each diagonal exactly once.
+            i = torch.arange(self.ishape[self.axis], device=w.device)
+            j = torch.maximum(i[:, None], i)
+            w = w[torch.minimum(i[:, None], i) + j * (j + 1) // 2]
         w = w.to(torch.complex64)
         if adjoint:
             w = w.transpose(0, 1).conj()
