@@ -57,6 +57,11 @@ with its shifts, and they count.
 | `"probes"` | one `J v` for each draw | to first order, up to the error of the draws |
 | `replicas` | one run of the program for each draw | up to the error of the draws, with no derivative and no linearity |
 
+`error` is that of the draws, `1 / sqrt(2 K)`, for normally distributed outputs. Probes always
+are. Of `replicas` it is a reference only: a threshold that one draw in a hundred passes shows no
+noise at all in 37 % of runs of 100, and the standard deviation is off by 0.63 of itself, not 0.07
+(exact reference by GPT, bd8b3560). No number of draws tells of what they did not meet.
+
 `"auto"` takes gradients where they are exact and no more than the probes. Whether a voxel
 depends on its own data only is not asked but found out: then `J^T (s w) = s J^T w` for signs
 `s` that differ from voxel to voxel. It takes two gradients, with random signs and weights.
@@ -86,6 +91,24 @@ added and taken away, and gives half the difference less `J v`, relative to the 
 output, as `linearity`. It is large where the noise is too large for first order, where a
 solver stopped before its solution, where a prior switches, and where a branch
 lost its derivative (`detach`). It is a measurement along one draw, not a bound.
+
+Above 0.05 the program runs twice more with an eighth of that draw, as `derivative`. What a
+bent program adds goes away with the step, a derivative that is another program's does not, and
+rounding grows, so a warning comes where both numbers are above 0.1. SENSE with every third line
+of 64 x 64, 6 coils, the magnitude of `mr.cg` after some iterations, 200 draws and repeats:
+
+| iterations | median of draws / repeats | `linearity` | `derivative` | |
+| --- | --- | --- | --- | --- |
+| 3 | 1.07 | 0.29 | 0.10 | |
+| 5 | 1.57 | 0.53 | 0.47 | warning |
+| 8 | 1.13 | 0.31 | 0.16 | warning |
+| 12 | 1.01 | 0.27 | 0.05 | |
+| 40 | 1.00 | 0.26 | 0.04 | |
+
+`linearity` alone does not tell 8 iterations from 40: most of it is the magnitude where there is
+no object. For a run that is meant to stop early take `replicas`. The derivative of the steps
+themselves would take a product with the encoding for every step and draw, as a repeat does, so
+it would save nothing in a map.
 
 ## Draws and sums
 
@@ -127,7 +150,7 @@ Checked in `test_uncertainty.py`, on a processor in single precision.
 | In the program | Numbers | Maps | |
 | --- | --- | --- | --- |
 | PyTorch operations, mrlang's linear operators, NUFFT | yes | yes | |
-| `mr.cg` | yes | yes | converged; a run cut short has the derivative of its solution (`linearity` shows it) |
+| `mr.cg` | yes | yes | converged; a run cut short has the derivative of its solution, and a warning says so where that matters |
 | `mr.fista`, `mr.admm` with L1 or total variation | yes | yes | where a prior made the image flat, first order can be far off |
 | the same with wavelets that shift at random | approximate | approximate | the derivative is that of the mean over shifts. In an object of 32 x 32, against repeats: median of the standard deviation 2.5 % low, single voxels up to some tens of percent off, `linearity` 0.7. Take `replicas` |
 | `mr.varpro`, `mr.gauss_newton`, `mr.irgnm` | yes | yes | leaves out the second derivatives of the signal model times the misfit that remains, those by the unknowns and those by what the model is made of (known maps, flip angles). Counted in full, since 2026-12-29: how an encoding (coil maps, field map) changes the direction in which no misfit may be left, `(dE)^H (y - F(x))`, and the same for a model written in PyTorch that is linear in its unknowns. Before, `gauss_newton` with noisy coil maps had a derivative of the wrong size wherever a misfit stayed. One mixed second derivative without the one by the unknowns would be worse than none: they cancel where a parameter only scales an unknown |
@@ -257,15 +280,15 @@ The same on an A40, 1024 x 1024, and 256 x 256 for `irgnm`; what PyTorch hands o
 | --- | --- | --- | --- | --- |
 | `fista`, L1 | 0.33 s | 9.9 s, 112 MiB | 10.9 s, 124 MiB | 1.00 |
 | `admm`, total variation | 0.46 s | 22.9 s, 128 MiB | 25.9 s, 144 MiB | 0.93 |
-| 10 steps of ADMM, `Unrolled` | 0.11 s | 5.4 s, 128 MiB | 11.4 s, 304 MiB | 0.93 |
-| `pridu`, total variation | 0.58 s | 21.5 s, 132 MiB | 34.8 s, 312 MiB | 0.93 |
+| 10 steps of ADMM, `Unrolled` | 0.11 s | 5.4 s, 128 MiB | 11.4 s, 232 MiB | 0.93 |
+| `pridu`, total variation | 0.58 s | 21.6 s, 132 MiB | 34.7 s, 304 MiB | 0.93 |
 | `FixedPoint`, L1 | 0.05 s | 2.4 s, 112 MiB | 3.7 s, 144 MiB | 1.00 |
 | `varpro` | 0.05 s | 2.4 s, 240 MiB | 0.36 s, 244 MiB | 1.00 |
 | `irgnm` on the samples | 0.78 s | 38.9 s, 72 MiB | 4.8 s, 74 MiB | 0.99, 1.00 |
 
 So draws win where the program is not linear, by 3 to 8 times. For one image repeats are as good
-or up to twice as fast, and for `Unrolled` and `pridu` they take less than half the memory on a
-card: take `replicas` there. (`pridu` is from before #339, which keeps one state less.)
+or up to twice as fast, and for `Unrolled` and `pridu` they take about half the memory on a
+card: take `replicas` there. (These two rows are with #362, before it 304 and 312 MiB.)
 
 The 7 % are what a first order leaves out, not a wrong derivative. The noise carries
 differences over the threshold of total variation, and with less noise they go away
