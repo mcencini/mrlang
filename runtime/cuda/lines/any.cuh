@@ -645,6 +645,8 @@ MRLANG_DEVICE void settled(const AnyRows<AX>& op, const Run& run)
 {
 	if (0 != (LOADS ? op.in : op.out).row.many)
 		run(RowedLine<AX>{ op });
+	else if (0 == (LOADS ? op.in : op.out).w.n)
+		run(KnownLine<AX, compose::AS_IT_IS>{ op });
 	else
 		run(static_cast<const AnyLine<AX>&>(op));
 }
@@ -1801,6 +1803,26 @@ struct Together {
 		: item(ops.one ? block % ops.items : block / (blocks / ops.items)), x(ops.one ? block / ops.items : block % (blocks / ops.items)) {}
 };
 
+/* A kernel has a loop over coils, and what is alike in all of them stays in registers through it
+ * (60 of them, ptxas).  The stage of a large odd factor needs more than are left then: half of
+ * its values went to the card's memory (A40, rows of 496: 0.77 ms for 0.51).  So one coil has a
+ * kernel of its own at such lengths, without the loop. */
+template <class One, class Op>
+MRLANG_DEVICE unsigned coils_of(const Many<Op>& ops)
+{
+	return One::value ? 1 : ops.coils;
+}
+
+template <class L, class Run>
+bool by_coils(unsigned coils, const Run& run)
+{
+	if constexpr (std::is_same<L, Heavy>::value)
+		if (1 == coils)
+			return run(std::true_type{});
+
+	return run(std::false_type{});
+}
+
 /* What a kernel does with the values that its last coil makes whole: nothing, or a solver's sums.
  * These are kernels of their own: carried by all, they cost 1 to 6 % where nobody asks for
  * them (A40, 192^3 and 256^3). */
@@ -1876,13 +1898,13 @@ struct hungry<Mixed<R>> : std::integral_constant<bool, (0 == R) || (R > 4)> {};
 #define MRLANG_ANY_REGISTERS(OP, L)
 #endif
 
-template <class Op, class L, class End>
+template <class Op, class L, class End, class One>
 __global__ MRLANG_ANY_REGISTERS(Op, L) void any_strided_kernel(Geom m, L l, const cplx* table, Many<Op> ops, int fwd, unsigned T, End end)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
 	const Together mine(blockIdx.x, gridDim.x, ops);
 
-	for (unsigned c = 0; c < ops.coils; c++) {
+	for (unsigned c = 0; c < coils_of<One>(ops); c++) {
 
 		if (c > 0)
 			__syncthreads();
@@ -1902,13 +1924,13 @@ __global__ MRLANG_ANY_REGISTERS(Op, L) void any_strided_kernel(Geom m, L l, cons
 #define MRLANG_ROUND_REGISTERS(L, END)
 #endif
 
-template <class Op, class L, class End>
+template <class Op, class L, class End, class One>
 __global__ MRLANG_ROUND_REGISTERS(L, End) void any_round_kernel(Geom m, L l, const cplx* table, Many<Op> ops, unsigned T, End end)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
 	const Together mine(blockIdx.x, gridDim.x, ops);
 
-	for (unsigned c = 0; c < ops.coils; c++) {
+	for (unsigned c = 0; c < coils_of<One>(ops); c++) {
 
 		if (c > 0)
 			__syncthreads();
@@ -1918,13 +1940,13 @@ __global__ MRLANG_ROUND_REGISTERS(L, End) void any_round_kernel(Geom m, L l, con
 	}
 }
 
-template <class Op, class L>
+template <class Op, class L, class One>
 __global__ MRLANG_ROUND_REGISTERS(L, Op) void any_row_round_kernel(size_t rows, size_t plane, L l, const cplx* table, Many<Op> ops, unsigned centred, unsigned T)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
 	const Together mine(blockIdx.x, gridDim.x, ops);
 
-	for (unsigned c = 0; c < ops.coils; c++) {
+	for (unsigned c = 0; c < coils_of<One>(ops); c++) {
 
 		if (c > 0)
 			__syncthreads();
@@ -1934,13 +1956,13 @@ __global__ MRLANG_ROUND_REGISTERS(L, Op) void any_row_round_kernel(size_t rows, 
 	}
 }
 
-template <class Op, class L>
+template <class Op, class L, class One>
 __global__ MRLANG_ANY_REGISTERS(Op, L) void any_row_kernel(size_t rows, size_t plane, L l, const cplx* table, Many<Op> ops, int fwd, unsigned centred, unsigned T)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
 	const Together mine(blockIdx.x, gridDim.x, ops);
 
-	for (unsigned c = 0; c < ops.coils; c++) {
+	for (unsigned c = 0; c < coils_of<One>(ops); c++) {
 
 		if (c > 0)
 			__syncthreads();
@@ -2513,10 +2535,11 @@ inline unsigned shared_threads(size_t places)
 template <class Op, class L>
 bool launch_any_strided(const Geom& m, L l, const Many<Op>& ops, cudaStream_t stream, size_t rows, bool fwd, const Answer& answer)
 {
-	return by_answer<Op>(answer, [&](auto end) {
+	return by_coils<L>(ops.coils, [&](auto one) { return by_answer<Op>(answer, [&](auto end) {
 
 		using End = decltype(end);
-		static const Room room = room_of(any_strided_kernel<Op, L, End>);
+		using One = decltype(one);
+		static const Room room = room_of(any_strided_kernel<Op, L, End, One>);
 		const size_t many = rows * ops.items;
 		const Launch b(MRLANG_WHO, { l.P, m.nx, many, m.S_in, m.n_in, m.n_out, fwd, ops.coils, answers<Op>::value && std::is_same<End, Answer>::value }, PASS_STRIDED, l.P, 1, m.nx * many, room, stream);
 		const unsigned T = b.lines;
@@ -2528,9 +2551,9 @@ bool launch_any_strided(const Geom& m, L l, const Many<Op>& ops, cudaStream_t st
 		l.bare = tune().bare;
 
 		const dim3 grid((unsigned)((m.nx + T - 1) / T) * ops.items, (unsigned)rows);
-		any_strided_kernel<Op, L, End><<<grid, b.threads, shared_of(l.P, T, b.threads), stream>>>(m, l, table, ops, fwd ? 1 : 0, T, end);
+		any_strided_kernel<Op, L, End, One><<<grid, b.threads, shared_of(l.P, T, b.threads), stream>>>(m, l, table, ops, fwd ? 1 : 0, T, end);
 		return true;
-	});
+	}); });
 }
 
 template <class Op, class L>
@@ -2538,11 +2561,12 @@ bool launch_any_round(const Geom& m, L l, const Many<Op>& ops, cudaStream_t stre
 {
 	/* `samples` a place has at most; `before`: the first coil adds to what is there; `same`: all
 	 * coils load one image.  `keeps`: the shared memory of T lines and so many threads with what a block keeps, 0: none. */
-	const auto go = [&](auto end, const auto& keeps) {
+	const auto go = [&](auto one, auto end, const auto& keeps) {
 
 		using End = decltype(end);
+		using One = decltype(one);
 		constexpr bool KEEPS = std::is_same<End, Keeping>::value;
-		static const Room room = room_of(any_round_kernel<Op, L, End>);
+		static const Room room = room_of(any_round_kernel<Op, L, End, One>);
 		const size_t many = rows * ops.items;
 		const Launch b(MRLANG_WHO, { l.P, m.nx, many, m.S_in, m.n_in, m.n_out, ops.coils, KEEPS ? 2 : answers<Op>::value && std::is_same<End, Answer>::value }, PASS_STRIDED, l.P, 1, m.nx * many, room, stream);
 		const cplx* table = twiddles(l.P);
@@ -2580,7 +2604,7 @@ bool launch_any_round(const Geom& m, L l, const Many<Op>& ops, cudaStream_t stre
 		l.bare = tune().bare;
 
 		const dim3 grid((unsigned)((m.nx + T - 1) / T) * ops.items, (unsigned)rows);
-		any_round_kernel<Op, L, End><<<grid, threads, shared, stream>>>(m, l, table, ops, T, end);
+		any_round_kernel<Op, L, End, One><<<grid, threads, shared, stream>>>(m, l, table, ops, T, end);
 		return true;
 	};
 
@@ -2598,49 +2622,57 @@ bool launch_any_round(const Geom& m, L l, const Many<Op>& ops, cudaStream_t stre
 			return (from + (same ? 2 : 1) * size <= MRLANG_LINES_SHARED) ? from + (same ? 2 : 1) * size : 0;
 		};
 
-		if (go(Keeping{ answer, 0, 0, before }, keeps))
+		if (go(std::false_type{}, Keeping{ answer, 0, 0, before }, keeps))
 			return true;
 	}
 
-	return by_answer<Op>(answer, [&](auto end) { return go(end, nullptr); });
+	return by_coils<L>(ops.coils, [&](auto one) { return by_answer<Op>(answer, [&](auto end) { return go(one, end, nullptr); }); });
 }
 
 template <class Op, class L>
 bool launch_any_row(size_t rows, size_t plane, L l, const Many<Op>& ops, cudaStream_t stream, bool fwd, unsigned centred)
 {
-	static const Room room = room_of(any_row_kernel<Op, L>);
-	const size_t many = rows * ops.items;
-	const Launch b(MRLANG_WHO, { l.P, many, fwd, ops.coils }, PASS_INNER, l.P, 1, many, room, stream);
-	const unsigned T = b.lines;
-	const cplx* table = twiddles(l.P);
+	return by_coils<L>(ops.coils, [&](auto one) {
 
-	if ((0 == T) || (nullptr == table))
-		return false;
+		using One = decltype(one);
+		static const Room room = room_of(any_row_kernel<Op, L, One>);
+		const size_t many = rows * ops.items;
+		const Launch b(MRLANG_WHO, { l.P, many, fwd, ops.coils }, PASS_INNER, l.P, 1, many, room, stream);
+		const unsigned T = b.lines;
+		const cplx* table = twiddles(l.P);
 
-	l.bare = tune().bare;
+		if ((0 == T) || (nullptr == table))
+			return false;
 
-	const unsigned grid = (unsigned)((rows + T - 1) / T) * ops.items;
-	any_row_kernel<Op, L><<<grid, b.threads, shared_of(l.P, T, b.threads), stream>>>(rows, plane, l, table, ops, fwd ? 1 : 0, centred, T);
-	return true;
+		l.bare = tune().bare;
+
+		const unsigned grid = (unsigned)((rows + T - 1) / T) * ops.items;
+		any_row_kernel<Op, L, One><<<grid, b.threads, shared_of(l.P, T, b.threads), stream>>>(rows, plane, l, table, ops, fwd ? 1 : 0, centred, T);
+		return true;
+	});
 }
 
 template <class Op, class L>
 bool launch_any_row_round(size_t rows, size_t plane, L l, const Many<Op>& ops, cudaStream_t stream, unsigned centred)
 {
-	static const Room room = room_of(any_row_round_kernel<Op, L>);
-	const size_t many = rows * ops.items;
-	const Launch b(MRLANG_WHO, { l.P, many, ops.coils }, PASS_INNER, l.P, 1, many, room, stream);
-	const unsigned T = b.lines;
-	const cplx* table = twiddles(l.P);
+	return by_coils<L>(ops.coils, [&](auto one) {
 
-	if ((0 == T) || (nullptr == table))
-		return false;
+		using One = decltype(one);
+		static const Room room = room_of(any_row_round_kernel<Op, L, One>);
+		const size_t many = rows * ops.items;
+		const Launch b(MRLANG_WHO, { l.P, many, ops.coils }, PASS_INNER, l.P, 1, many, room, stream);
+		const unsigned T = b.lines;
+		const cplx* table = twiddles(l.P);
 
-	l.bare = tune().bare;
+		if ((0 == T) || (nullptr == table))
+			return false;
 
-	const unsigned grid = (unsigned)((rows + T - 1) / T) * ops.items;
-	any_row_round_kernel<Op, L><<<grid, b.threads, shared_of(l.P, T, b.threads), stream>>>(rows, plane, l, table, ops, centred, T);
-	return true;
+		l.bare = tune().bare;
+
+		const unsigned grid = (unsigned)((rows + T - 1) / T) * ops.items;
+		any_row_round_kernel<Op, L, One><<<grid, b.threads, shared_of(l.P, T, b.threads), stream>>>(rows, plane, l, table, ops, centred, T);
+		return true;
+	});
 }
 
 template <class Op, class L>

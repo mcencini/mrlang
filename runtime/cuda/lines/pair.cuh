@@ -286,16 +286,10 @@ MRLANG_WITHIN void any_pair_block(size_t across, size_t plane, L l, const cplx* 
 	const Pairing& mid = op.mid;
 	cplx* const tile = staged(smem, table, l, tid, nthreads);
 
-	/* Neighbouring threads have neighbours in memory. */
-	const auto each = [&](auto what) {
-
-		for (unsigned k = tid; k < P * W; k += nthreads) {
-
-			const unsigned c = (2 == AX) ? k / P : k % W, j = (2 == AX) ? k % P : k / W;
-
-			what(j, c);
-		}
-	};
+	/* Neighbouring threads have neighbours in memory: the rows of a tile are its lines along the
+	 * last axis, else the places of all its lines. */
+	const unsigned many = (2 == AX) ? W : P, width = (2 == AX) ? P : W;
+	const auto spot = [&](unsigned v, unsigned a, unsigned b) { return (2 == AX) ? (size_t)b * Q + v * W + a : (size_t)a * Q + v * W + b; };
 	/* (line, row, col) of a load or a store. */
 	const auto placed = [&](unsigned j, unsigned c, const auto& what) {
 
@@ -320,10 +314,13 @@ MRLANG_WITHIN void any_pair_block(size_t across, size_t plane, L l, const cplx* 
 		one.item = v;
 		settled<true>(one, [&](const auto& line) {
 
-			each([&](unsigned j, unsigned c) {
+			ahead<ahead_of<decltype(line)>>(many, width, tid, nthreads, [&](unsigned r, unsigned k) {
 
-				tile[(size_t)j * Q + v * W + c] = (none || (c >= live)) ? czero() : placed(j, c, [&](unsigned a, unsigned b, unsigned d) { return line.load(0, a, b, d); });
-			});
+				const unsigned j = (2 == AX) ? k : r, c = (2 == AX) ? r : k;
+
+				return (none || (c >= live)) ? czero() : placed(j, c, [&](unsigned a, unsigned b, unsigned d) { return line.load(0, a, b, d); });
+
+			}, [&](unsigned r, unsigned k, cplx x) { tile[spot(v, r, k)] = x; });
 		});
 	}
 
@@ -357,11 +354,13 @@ MRLANG_WITHIN void any_pair_block(size_t across, size_t plane, L l, const cplx* 
 		one.item = v;
 		settled<false>(one, [&](const auto& line) {
 
-			each([&](unsigned j, unsigned c) {
+			for (Walk w(width, tid, nthreads); w.row < many; w.next()) {
+
+				const unsigned j = (2 == AX) ? w.col : w.row, c = (2 == AX) ? w.row : w.col;
 
 				if (c < live)
-					placed(j, c, [&](unsigned a, unsigned b, unsigned d) { line.store(0, tile[(size_t)j * Q + v * W + c], a, b, d); });
-			});
+					placed(j, c, [&](unsigned a, unsigned b, unsigned d) { line.store(0, tile[spot(v, w.row, w.col)], a, b, d); });
+			}
 		});
 	}
 
