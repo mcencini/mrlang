@@ -145,18 +145,28 @@ static void move(const Moving& m, unsigned a, unsigned b, unsigned c, const cplx
 		by *= -2. * M_PI;
 
 		double re = cos(at), im = sin(at);
-		const double cw = cos(by * W), sw = sin(by * W), c1 = cos(by), s1 = sin(by);
+		double cw = cos(by), sw = sin(by);	/* of 1, 2, 4 ... steps */
+		double d_re[W] = { 1. }, d_im[W] = { 0. };
 		alignas(64) float t_re[W], t_im[W];
 
-		for (double r = 1., i = 0., k = 0; k < W; k++) {
+		for (int have = 1; have < W; have *= 2) {
 
-			t_re[(int)k] = (float)r;
-			t_im[(int)k] = (float)i;
+			for (int k = 0; k < have; k++) {
 
-			const double next = r * c1 - i * s1;
+				d_re[have + k] = d_re[k] * cw - d_im[k] * sw;
+				d_im[have + k] = d_re[k] * sw + d_im[k] * cw;
+			}
 
-			i = r * s1 + i * c1;
-			r = next;
+			const double next = cw * cw - sw * sw;
+
+			sw = 2. * cw * sw;
+			cw = next;
+		}
+
+		for (int k = 0; k < W; k++) {
+
+			t_re[k] = (float)d_re[k];
+			t_im[k] = (float)d_im[k];
 		}
 
 		for (size_t k = begin; k < end; k += W) {
@@ -2601,7 +2611,7 @@ extern "C" void* mrlang_lines_any(const compose::Factor* factors, int64_t count,
 	if (!any)
 		return nullptr;
 
-	any->plan = compose::plan(factors, count, { MRLANG_ANY_MOST, MRLANG_LISTED, takes_length, takes_group, cut, MRLANG_ANY_TABLES });
+	any->plan = compose::plan(factors, count, { MRLANG_ANY_MOST, MRLANG_LISTED, takes_length, takes_group, cut, !MRLANG_ANY_TABLES, MRLANG_ANY_TABLES });
 	*why = any->plan.why;
 
 	if (!any->plan.good)
