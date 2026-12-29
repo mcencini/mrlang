@@ -108,3 +108,37 @@ the control pair to the target immediately after its predecessor.
 The warmup in each meter call remains part of this test. Any missing
 name or incorrect image stops the comparison. The ordering was tested
 on CPU with a simulated meter only. No new card readings enter this table.
+
+## Separating process usage from device-wide readings
+
+For a separate diagnostic repeat with `nvidia-ml-py` available, a single
+visible whole GPU and matching process IDs in Python and the driver:
+
+```python
+from bench.schedule_peak_pairs import replay
+from bench.schedule_process_meter import process_meter
+
+with process_meter() as meter:
+    readings = replay(event, runs, x, reference, meter=meter)
+```
+
+The device is selected by UUID. The snapshots retain aggregate bytes
+for the caller and for other compute processes. No PID list is recorded.
+The existing peak formula and the signed driver and allocator deltas
+are unchanged. When the driver supplies both snapshots, the signed
+remainder from #500 splits into three quantities.
+
+* `own_unexplained` is this process's memory change less its PyTorch
+  reservation, line scratch and native cache changes.
+* `other_compute_delta` is the net change among other compute processes.
+* `device_unexplained` is the driver change less both process totals.
+
+A missing caller PID or unavailable byte count leaves the corresponding
+quantity unknown. Driver query errors stop the diagnostic. Snapshot reads
+are sequential and may be stale. Changes between reads, graphics contexts,
+shared allocations and driver accounting can all affect the remainder.
+These are endpoint differences. A transient allocation can disappear
+before the second snapshot. An allocation trace is still needed for
+ownership of short-lived peaks. The process split was tested with
+simulated counters, including three distinct sources of the same apparent
+240 MiB increase. No historical reading was reclassified.

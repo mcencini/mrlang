@@ -31,7 +31,7 @@ def differences(before, after, torch_peak):
     )
 
 
-def measure(run, x):
+def measure(run, x, *, processes=None):
     """One diagnostic repeat on an isolated card, with the schedule_times warmup.
 
     Use a single visible device. Native counters include all loaded devices.
@@ -46,7 +46,9 @@ def measure(run, x):
 
     def snapshot():
         counts = _runtime.counters("cuda")
+        extra = {} if processes is None else {"processes": processes()}
         return dict(
+            **extra,
             line_bytes=counts["line_bytes"],
             cached_bytes=counts["cached_bytes"],
             reserved=cuda.memory_reserved(),
