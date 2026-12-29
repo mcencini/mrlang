@@ -401,6 +401,11 @@ in_planes(const compose::Plan &plan, const std::vector<compose::Planes> &all, co
     const auto of = [&](int64_t item, int64_t coil) -> const compose::Part & {
       return plan.parts[size_t(some.first + item * some.item + coil * some.coil)];
     };
+    // Weights that lie as the planes do are read and written once more where those are turned,
+    // an item after the other.
+    const auto times = [&](const compose::Weight &w) -> double {
+      return turned && w.s[2] == 1 && (w.s[0] || w.s[1]) ? 3 : 1;
+    };
     const double items = double(some.items), coils = double(some.coils);
     Seen seen;
     for (size_t k = 0; k < 3; ++k) {
@@ -410,22 +415,19 @@ in_planes(const compose::Plan &plan, const std::vector<compose::Planes> &all, co
       const auto lists = [&](const std::vector<compose::Weight> compose::Place::*at, bool load, const Triple &n) {
         const auto &w = (load ? p.load : p.store).*at;
         for (size_t j = 0; j < w.size(); ++j) {
-          // Read and written once more where they are turned.
-          const Triple &s = w[j].s;
-          const double times = turned && s[2] == 1 && (s[0] || s[1]) ? 3 : 1;
           const auto apart = [&](const compose::Pass *next) {
             return next && ((load ? next->load : next->store).*at)[j].data != w[j].data;
           };
-          c.moved += times * fresh(seen, w[j].data, double(compose::bytes_of(w[j].number)) * held(n, s)) *
-                     (apart(item) ? items : 1) * (apart(coil) ? coils : 1);
+          c.moved += times(w[j]) * fresh(seen, w[j].data, double(compose::bytes_of(w[j].number)) * held(n, w[j].s)) *
+                     (turned || apart(item) ? items : 1) * (apart(coil) ? coils : 1);
         }
       };
       lists(&compose::Place::weights, true, p.in);
       lists(&compose::Place::weights, false, p.out);
       for (size_t j = 0; j < p.middle.size(); ++j) {
         const compose::Weight &w = p.middle[j];
-        c.moved += fresh(seen, w.data, double(compose::bytes_of(w.number)) * reached(p).middle.of(w.s)) *
-                   (item && item->middle[j].data != p.middle[j].data ? items : 1) *
+        c.moved += times(w) * fresh(seen, w.data, double(compose::bytes_of(w.number)) * reached(p).middle.of(w.s)) *
+                   (turned || (item && item->middle[j].data != p.middle[j].data) ? items : 1) *
                    (coil && coil->middle[j].data != p.middle[j].data ? coils : 1);
       }
     }

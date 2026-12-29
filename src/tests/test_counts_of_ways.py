@@ -23,8 +23,9 @@ pytestmark = pytest.mark.skipif(
 )
 MOST, NAMED = 60_000, 32
 #: Products that were counted wrong once: weights between two matrices, a matrix that
-#: is there at the sampled places only, one number of a map beside the map.
-ONCE_WRONG = {"crowd": (1008, 1013, 4014), "around": (1013, 1016)}
+#: is there at the sampled places only, one number of a map beside the map, weights that
+#: are turned with their planes for each item.
+ONCE_WRONG = {"crowd": (1008, 1013, 4014), "around": (1013, 1016), "readout": (1, 7)}
 
 
 @pytest.fixture(scope="module")
@@ -46,7 +47,20 @@ def _tensors(held) -> list[torch.Tensor]:
     return found
 
 
-def touched(lib, way, x, y) -> tuple[int | None, int]:
+def _slab(lib, work: int, arrays: range) -> list[int]:
+    """Where planes are brought together: right before what they keep in the cache, 128
+    bytes a plane more than the two hold as work."""
+    more = [lib.count_bytes(a) + lib.count_bytes(a + 1) - work for a in arrays[:-1]]
+    found = [
+        a
+        for a, m in zip(arrays, more, strict=False)
+        if 0 < m <= 128 * 84 and m % 128 == 0
+    ]
+    assert len(found) == 1, more
+    return found
+
+
+def touched(lib, way, x, y, turned=False) -> tuple[int | None, int]:
     """Bytes that the launches of a way touch, without the transforms' own tables, and
     those of the working memory.  What planes keep in the cache is not counted."""
     lib.mrlang_lines_release()  # else it is not seen how much is allocated
@@ -63,6 +77,8 @@ def touched(lib, way, x, y) -> tuple[int | None, int]:
     assert len(arrays) < NAMED
     work = 0 if any(p.meanwhile for p in way.counted()) else way.work * 8
     mine = [a for a in arrays if a < len(known) or lib.count_bytes(a) == work > 0]
+    if turned:
+        mine += _slab(lib, way.work * 8, arrays[len(known) :])
     if len(mine) > len(known) + 1:  # a table of a transform is as large as the work
         return None, 0
     sides = [(k, a, w) for k in range(launches) for a in mine for w in (0, 1)]
@@ -84,9 +100,10 @@ def test_a_way_moves_and_holds_what_it_says(kind, library, monkeypatch):
             passes = None if isinstance(way, str) else way.counted()
             if not passes or len(_tensors(way._held)) > NAMED - 8:
                 continue
-            assert name.split(" / ")[-1].split()[0] in CARD
+            kind_of_way = name.split(" / ")[-1].split()[0]
+            assert kind_of_way in CARD
             y = torch.empty(op.oshape, dtype=torch.complex64)
-            seen, held = touched(library, way, x, y)
+            seen, held = touched(library, way, x, y, kind_of_way == "turned")
             if seen is None:
                 continue
             said = sum(p.moved for p in passes)
