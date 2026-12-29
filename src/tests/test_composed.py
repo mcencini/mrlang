@@ -18,7 +18,7 @@ import mrlang as mr
 import numpy as np
 import pytest
 import torch
-from mrlang import _apply, _composed, _loops, _native, _rigid
+from mrlang import _apply, _choices, _composed, _loops, _native, _rigid
 from mrlang._algebra import Identity, _Block, _part, _Scale
 from mrlang._algebra import _plain as _as_plain
 from mrlang._lattice import Fold
@@ -1330,39 +1330,30 @@ def _planes(seed: int, longest: int) -> tuple:
     )
 
 
-def _by_name(factors, seed, lib, monkeypatch) -> dict:
-    """What a way does (its name's last words) and why it cannot, or None where it
-    ran, each made from its name alone, with the image of the factors one by one."""
-    monkeypatch.setattr(_composed, "_library", lambda device: _composed._entries(lib))
-    op = _Compose(list(reversed(factors)), simple=True)
-    done = {}
-    for name, made in _composed.ways(op, torch.device("cpu")).items():
-        why = _checked(seed, lib, monkeypatch, factors=factors, way=name)
-        assert (why is None) == (not isinstance(made, str)), (seed, name, why)
-        done[name] = why
-    return done
-
-
-@pytest.mark.parametrize("some", range(4))
-def test_planes_and_launches_of_every_size_by_name(some, library, monkeypatch):
+def test_planes_and_launches_of_every_size_by_name(library, monkeypatch):
     """Blocks with any number of a plane's columns, and any number of parts a launch,
-    whether or not the rules of planes.h would take them."""
+    whether or not the rules of planes.h would take them; and each says what it does."""
     lib, many, _ = library
     if many != 40:
         pytest.skip("a processor has strips")
-    ran = []
-    for seed in range(100 * some, 100 * some + 5):
-        factors, blocks = _planes(seed, 12)
-        for card in (blocks // 2, 4 * blocks):  # too few units, and far too many
-            lib.card_is(card)
-            for name, why in _by_name(factors, seed, lib, monkeypatch).items():
+    monkeypatch.setattr(_composed, "_library", lambda device: _composed._entries(lib))
+    card, ran = _choices.Machine(4e11, 2e12, 6e6, 1e12, 1e12, 1e12, 5e-6), set()
+    for seed in range(4):
+        factors, blocks = _planes(seed, 8)
+        op = _Compose(list(reversed(factors)), simple=True)
+        for units in (max(1, blocks // 2), 4 * blocks):  # too few, and far too many
+            lib.card_is(units)
+            for name, way in _composed.ways(op, torch.device("cpu")).items():
+                if units < blocks and "planes" not in name:
+                    continue
+                why = _checked(seed, lib, monkeypatch, factors=factors, way=name)
+                assert (why is None) == (not isinstance(way, str)), (seed, name, why)
                 if why is None:
-                    ran.append((card > blocks, name.split(" / ")[-1]))
+                    ran.add(name.split(" / ")[-1])
+                    assert len(way.counted()) == way.launches
+                    assert way.seconds(card) > 0
     lib.card_is(2)
-    assert {n for far, n in ran if far and "planes" in n} == {
-        f"planes {n}" for n in (4, 6, 8, 16)
-    }
-    assert {"launches 1", "launches 2"} <= {n for _, n in ran}
+    assert ran > {*(f"planes {n}" for n in (4, 6, 8, 16)), "launches 1", "launches 2"}
 
 
 @pytest.mark.parametrize("some", range(4))

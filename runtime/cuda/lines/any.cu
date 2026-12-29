@@ -5,6 +5,7 @@
 #include <map>
 #include <memory>
 #include <new>
+#include <optional>
 
 using namespace mrlang_lines;
 
@@ -4113,6 +4114,34 @@ struct Any {
 		return all.empty() ? std::vector<int64_t>{ 0 } : all;
 	}
 
+	/* What its launches read, write and transform (score.h), none where the card does not tell
+	 * enough, and for a processor. */
+	std::optional<std::vector<mrlang::counts::Pass>> counted(void) const
+	{
+#ifdef MRLANG_LINES_LIBRARY
+		return {};
+#else
+		mrlang::score::Room room;
+		int device = 0, bytes = 0;
+
+		room.processors = (double)processors();
+		room.tile = [](int64_t P, int axis) { return (int64_t)((2 == axis) ? row_tile_of((unsigned)P) : tile_of((unsigned)P)); };
+
+		if ((cudaSuccess == cudaGetDevice(&device)) && (cudaSuccess == cudaDeviceGetAttribute(&bytes, cudaDevAttrReservedSharedMemoryPerBlock, device)))
+			room.reserved = (double)bytes;
+		else
+			cudaGetLastError();
+
+		if (PLANES != taken())
+			return mrlang::score::launches(plan, groups, room);
+
+		int64_t columns = 0;
+
+		flat_room(&columns);
+		return mrlang::score::in_planes(plan, planes, room, (size_t)columns);
+#endif
+	}
+
 	/* Entries of memory that a run takes beside its input and output. */
 	int64_t takes(void) const
 	{
@@ -4402,6 +4431,26 @@ extern "C" const char* mrlang_lines_any_way(const void* ways, int64_t k, int64_t
 extern "C" void* mrlang_lines_any_take(void* ways, int64_t k) { return (*static_cast<std::vector<AnyWay>*>(ways))[(size_t)k].any.release(); }
 
 extern "C" void mrlang_lines_any_ways_drop(void* ways) { delete static_cast<std::vector<AnyWay>*>(ways); }
+
+/* What the launches of `any` do, the fields of `counts::Pass` in their order, one row each: how
+ * many there are, of which `most` are written, or -1 if that is not known. */
+extern "C" int64_t mrlang_lines_any_counts(const void* any, double* rows, int64_t most)
+{
+	const auto all = static_cast<const Any*>(any)->counted();
+
+	if (!all)
+		return -1;
+
+	for (int64_t k = 0; k < std::min(most, (int64_t)all->size()); k++) {
+
+		const mrlang::counts::Pass& p = (*all)[(size_t)k];
+		const double row[] = { p.moved, p.work, p.flight, (double)p.calls, p.library ? 1. : 0., p.apart ? 1. : 0., p.points, p.folds, p.meanwhile ? 1. : 0., p.again, p.fill };
+
+		std::copy(std::begin(row), std::end(row), rows + k * (int64_t)std::size(row));
+	}
+
+	return (int64_t)all->size();
+}
 
 extern "C" int mrlang_lines_any_run(const void* any, const void* src, void* dst, int adds)
 {

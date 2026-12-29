@@ -172,7 +172,8 @@ inline std::vector<counts::Pass> launches(const compose::Plan &plan,
 }
 
 /// Planes of a plan as planes.h counts them; no items: not this way.
-inline planes::Slices slices(const compose::Plan &plan, const compose::Planes &some) {
+/// `columns`: those of a block, where they were asked for.
+inline planes::Slices slices(const compose::Plan &plan, const compose::Planes &some, size_t columns = 0) {
   const auto &passes = plan.parts[size_t(some.first)].passes;
   const compose::Pass &there = passes[0], &row = passes[1], &back = passes[2];
   const size_t beside = some.row == 2 ? 1 : planes::BESIDE;
@@ -181,19 +182,20 @@ inline planes::Slices slices(const compose::Plan &plan, const compose::Planes &s
     return {};
   return {size_t(std::max(there.from + there.in[size_t(there.axis)], back.to + back.out[size_t(there.axis)])),
           size_t(there.in[size_t(some.row)]) * beside, size_t(there.length), size_t(row.length), 1,
-          size_t(some.items) * (across / beside), beside};
+          size_t(some.items) * (across / beside), beside, columns};
 }
 
 /// The same with the three passes of a plane in one launch, or none: it is not known how many
 /// `processors` the card has, or the planes do not fit it.
 inline std::optional<std::vector<counts::Pass>>
-in_planes(const compose::Plan &plan, const std::vector<compose::Planes> &all, const Room &room) {
+in_planes(const compose::Plan &plan, const std::vector<compose::Planes> &all, const Room &room,
+          size_t columns = 0) {
   const double processors = room.processors;
   if (all.empty() || !(processors > 0))
     return {};
   std::vector<counts::Pass> found;
   for (const compose::Planes &some : all) {
-    const planes::Slices s = slices(plan, some);
+    const planes::Slices s = slices(plan, some, columns);
     const planes::Laid a = s.items ? planes::best(s, size_t(processors), [&](size_t bytes) {
       return std::min(int(double(counts::SHARED) / (double(bytes) + room.reserved)), int(planes::TOGETHER));
     }) : planes::Laid{};

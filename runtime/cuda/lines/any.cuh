@@ -16,6 +16,7 @@
 #include "lines.cuh"
 #include "cube.cuh"
 #include "../../common/compose.h"
+#include "../../common/score.h"
 
 namespace mrlang_lines MRLANG_LOCAL {
 
