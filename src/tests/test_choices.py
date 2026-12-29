@@ -359,8 +359,8 @@ def test_a_card_times_the_best_of_two_manners_and_the_way_by_the_rules():
 
 def test_many_ways_are_looked_at_once_and_the_near_ones_again(tmp_path, monkeypatch):
     """And a trial that takes longer than the formula said ends with what it has."""
-    import time
-
+    now = [0.0]  # a clock of its own: a busy machine must not decide
+    monkeypatch.setattr(_choices.time, "perf_counter", lambda: now[0])
     monkeypatch.setenv("MRLANG_WISDOM", str(tmp_path / "w.json"))
     monkeypatch.setattr(_wisdom, "_ON", None)
     monkeypatch.setattr(_wisdom, "_KNOWN", None)
@@ -369,7 +369,7 @@ def test_many_ways_are_looked_at_once_and_the_near_ones_again(tmp_path, monkeypa
 
     def way(n):
         ran[n] += 1
-        time.sleep(seconds[n])
+        now[0] += seconds[n]
 
     def pick(case):
         ran.clear()
