@@ -274,7 +274,9 @@ def test_draw_into_must_not_overlap_scale(device, kind):
 
 
 @pytest.mark.parametrize("kind", [torch.complex64, torch.float32])
-@pytest.mark.parametrize("mode", [torch.enable_grad, torch.no_grad, torch.inference_mode])
+@pytest.mark.parametrize(
+    "mode", [torch.enable_grad, torch.no_grad, torch.inference_mode]
+)
 def test_draw_into_rejects_forward_tangent(device, kind, mode):
     noise = Noisy(torch.zeros(4, dtype=kind, device=device))
     expected = noise.draw(1, 2, 3)
@@ -313,7 +315,9 @@ def test_draw_into_must_not_overlap_covariance_factor(device, kind):
         return storage[offset : offset + 4].view(2, 2)
 
     for offset in (0, 6):
-        with pytest.raises(ValueError, match="overlaps noise scale or covariance factor"):
+        with pytest.raises(
+            ValueError, match="overlaps noise scale or covariance factor"
+        ):
             noise.draw(1, 2, 3, target(offset))
         assert torch.equal(storage, before)
     into = target(8)

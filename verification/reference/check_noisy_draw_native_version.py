@@ -16,6 +16,7 @@ one-thread native draw into its scale produced different values from the same
 seed's separately allocated draw. This is not a full installed
 package test, GPU run, or cross-platform ABI test.
 """
+
 import ast
 import ctypes
 import sys
@@ -26,8 +27,12 @@ import torch
 
 def load(path, lib, threads):
     tree = ast.parse(Path(path).read_text())
-    desc = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "_Draw")
-    noisy = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Noisy")
+    desc = next(
+        n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "_Draw"
+    )
+    noisy = next(
+        n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Noisy"
+    )
     noisy.body = [
         n
         for n in noisy.body
@@ -46,7 +51,10 @@ def load(path, lib, threads):
         assert call(ctypes.byref(p), how, threads) == 0
 
     scope = dict(ctypes=ctypes, torch=torch, _launch=launch)
-    exec(compile(ast.Module(body=[desc, noisy], type_ignores=[]), str(path), "exec"), scope)
+    exec(
+        compile(ast.Module(body=[desc, noisy], type_ignores=[]), str(path), "exec"),
+        scope,
+    )
     return scope["Noisy"], launches
 
 

@@ -15,8 +15,12 @@ import torch
 
 def load(path):
     tree = ast.parse(Path(path).read_text())
-    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Noisy")
-    cls.body = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "draw"]
+    cls = next(
+        n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Noisy"
+    )
+    cls.body = [
+        n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "draw"
+    ]
     scope = {"torch": torch}
     exec(compile(ast.Module(body=[cls], type_ignores=[]), str(path), "exec"), scope)
     return scope["Noisy"]
@@ -33,9 +37,11 @@ def check(cls, corrected):
                 noise._scale = noise._factor = None
                 launches = []
 
-                def raw(into, *_):
+                def raw(into, *_, launches=launches):
                     launches.append(1)
-                    ctypes.memset(into.data_ptr(), 0, into.numel() * into.element_size())
+                    ctypes.memset(
+                        into.data_ptr(), 0, into.numel() * into.element_size()
+                    )
                     return into
 
                 noise._run = raw
@@ -75,4 +81,5 @@ def check(cls, corrected):
 if __name__ == "__main__":
     print(torch.__version__)
     print(f"OLD: {check(load(sys.argv[1]), False)} dual destinations accepted")
-    print(f"NEW: {check(load(sys.argv[2]), True)} refused before raw write; detached/fresh passed")
+    refused = check(load(sys.argv[2]), True)
+    print(f"NEW: {refused} refused before raw write; detached/fresh passed")
