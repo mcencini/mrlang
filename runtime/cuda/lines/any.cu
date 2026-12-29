@@ -1253,8 +1253,13 @@ static bool each(const AnyEach& op, const AnyEach& next, Beside beside, const si
  * where no array lies. */
 #define MRLANG_ANY_GIVEN 58
 
-static bool told(const std::vector<const char*>& given, const char** data)
+static bool told(const std::vector<const char*>& kept, const char** data)
 {
+#ifdef MRLANG_LINES_LIBRARY
+	const std::vector<const char*>& given = arrays_here() ? *arrays_here() : kept;
+#else
+	const std::vector<const char*>& given = kept;
+#endif
 	const uint64_t at = (uint64_t)*data, which = at >> MRLANG_ANY_GIVEN;
 
 	if (which > given.size())
@@ -2484,7 +2489,11 @@ struct Any {
 
 					const Twice<decltype(one)> ops(many(one, then, twice ? Beside{ (unsigned)group.times, (unsigned)group.items } : beside), there, twice);
 
-					return by_length(l, [&](auto l) { return launch_any_strided(m, l, ops, s, rows, p.forward, answer); });
+					/* What the coils of a block do one after the other: all to one image, or each to its own. */
+					const bool sums = (ops.coils > 1) && (other[1].p == side[1].p) && (0 != other[1].adds) && (0 == side[1].row.many)
+						&& (!twice || (far[1].adds == side[1].adds));
+
+					return by_length(l, [&](auto l) { return launch_any_strided(m, l, ops, s, rows, p.forward, answer, sums, side[1].adds); });
 				};
 				constexpr int AX = decltype(op)::axis;
 				const Gathered fall = gathered(p.load), rise = gathered(p.store, true, p.store.fills && !side[1].adds);
@@ -5058,6 +5067,33 @@ extern "C" int mrlang_lines_any_call(const void* src, const void*, int64_t any, 
 		return ABLE | ADDS;
 
 	return mrlang_lines_any_run((const void*)any, src, dst, keeps());
+}
+
+#define MRLANG_ANY_MOVES 6
+
+/* The same for a product in which every place along the first axis of the image is a problem of its
+ * own: the passes of all `places`, and those of one, whose arrays `w` are told with the run.  One
+ * that is null was gathered for this place: `gathered`, which begins like a memref. */
+extern "C" int mrlang_lines_any_places(const void* src, const void*, void* dst, void*, int64_t places, int64_t all, int64_t one,
+		const char* w0, const char* w1, const char* w2, const char* w3, const char* w4, const char* w5, const char* gathered)
+{
+	if (queried())
+		return ABLE | ADDS;
+
+	if (1 != places)
+		return mrlang_lines_any_run((const void*)all, src, dst, keeps());
+
+	static thread_local std::vector<const char*> here(MRLANG_ANY_MOVES);
+	const char* const told[MRLANG_ANY_MOVES] = { w0, w1, w2, w3, w4, w5 };
+
+	for (int k = 0; k < MRLANG_ANY_MOVES; k++)
+		here[k] = told[k] ? told[k] : gathered;
+
+	arrays_here() = &here;
+	const int bad = mrlang_lines_any_run((const void*)one, src, dst, keeps());
+	arrays_here() = nullptr;
+
+	return bad;
 }
 #endif
 
