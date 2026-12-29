@@ -318,7 +318,7 @@ parts (`kernels`):
   (`Composed.seconds`), on a processor the bytes that the passes move. Those know nothing of a
   cache, so the first way of each form is always looked at.
 - **Memory** comes first, for the trial as well: a way that works in more than what goes in and
-  comes out, or in more than both the way by the rules and the kernels (32 MiB more are allowed),
+  comes out, or in more than both the way by the rules and the kernels (1 % or 32 MiB more are allowed),
   is tried only where the product has no other. So launches side by side, 6 to 15 % faster on the
   A40 for 4 to 6 times the memory, do not win by that alone.
 - On a card only the way by the rules, the kernels and the best three by the score are timed.

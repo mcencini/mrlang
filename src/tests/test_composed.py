@@ -755,6 +755,7 @@ def test_the_trial_may_take_any_way(monkeypatch):
         return names[-1] if names and names[-1] in costs else next(iter(costs))
 
     monkeypatch.setattr(_choices, "pick", take)
+    monkeypatch.setattr(_choices, "remembered", lambda *case: None)
     op = normal()
     op(x)
     every = max(offered)[1]

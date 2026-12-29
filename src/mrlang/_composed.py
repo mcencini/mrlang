@@ -746,7 +746,8 @@ def _taken(
     ends = 8 * (math.prod(op.ishape) + math.prod(op.oshape))
     room = _stream.available(device)
     usual = max(8 * passes.work, 0 if parts is None else parts[1])
-    most = min(min(ends, usual) + _choices.SMALL, room // 4)
+    most = min(ends, usual)
+    most = min(most + max(_choices.SMALL, most // 100), room // 4)
     if parts is not None and parts[1] > most:
         parts = None
     elif parts is not None and device.type == "cuda":
