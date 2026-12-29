@@ -5,7 +5,7 @@ import itertools
 import random
 import unittest
 
-from bench.schedule_search import native_candidates, search
+from bench.schedule_search import native_candidates, retention, search
 
 
 class NativeCandidates(unittest.TestCase):
@@ -151,3 +151,56 @@ class ScheduleSearch(unittest.TestCase):
                 search(axes, lambda s: 0, legal=bool, **options)
         with self.assertRaises(ValueError):
             search(axes, lambda s: float("nan"), legal=bool)
+
+
+class NativeRetention(unittest.TestCase):
+    def test_workspace_neighbors_and_fallback(self):
+        rows = [
+            dict(name=str(i), state="eligible", work_bytes=w)
+            for i, w in enumerate([20, 2, 4, 8, 8, 15, None])
+        ]
+        rows[5]["state"] = "over_budget"
+
+        for policy in ("greedy", "exact"):
+            study = retention(
+                rows,
+                fallback="6",
+                width=4,
+                pressure={"work_bytes": [7]},
+                policy=policy,
+            )
+            self.assertEqual(study["retained"], ["6", "1", "2", "3"])
+            self.assertEqual(study["covered"], study["available"])
+        for bad in (dict(width=0), dict(width=2, pressure={"work_bytes": [-1]})):
+            with self.assertRaises(ValueError):
+                retention(rows, fallback="0", **bad)
+        with self.assertRaises(ValueError):
+            retention(rows, width=2, fallback="5")
+
+    def test_exact_cover_exposes_greedy_miss(self):
+
+        rows = [
+            dict(name=name, state="eligible", features=features)
+            for name, features in zip("abcd", ["", "1234", "125", "346"], strict=True)
+        ]
+        opts = dict(fallback="a", width=3, structure=lambda r: r["features"])
+        greedy = retention(rows, **opts)
+        exact = retention(rows, policy="exact", **opts)
+        self.assertEqual(greedy["retained"], ["a", "b", "c"])
+        self.assertEqual(greedy["covered"], 5)
+        self.assertEqual(exact["retained"], ["a", "c", "d"])
+        self.assertEqual(exact["covered"], 6)
+        self.assertEqual(exact["available"], 6)
+        self.assertEqual(exact["subsets"], 3)
+
+    def test_limit_and_incomplete_pressure(self):
+        rows = [dict(name=str(i), state="eligible") for i in range(24)]
+        opts = dict(fallback="5", width=12, pressure={"work_bytes": [0]})
+        study = retention(rows, **opts)
+        self.assertEqual(study["available"], 0)
+        self.assertEqual(study["retained"][1], "0")
+        with self.assertRaises(ValueError):
+            retention(rows, policy="exact", **opts)
+        rows[-1]["work_bytes"] = False
+        with self.assertRaises(ValueError):
+            retention(rows, **opts)

@@ -111,7 +111,7 @@ for memory decisions or skipped trials.
 for small offline comparisons with externally supplied legality and prefix
 scores. An oracle that knows its completions tests enumeration, not forecast
 accuracy. The native test needs a C++17 compiler and the repository headers.
-It probes the existing convolution table, not the new general-plan producer.
+One test probes the convolution table. Another probes general plans directly.
 
 ## Resource evidence and budgets
 
@@ -156,3 +156,48 @@ CPU, CUDA, HIP and Metal fixtures do not establish device support.
 - [Low rank](https://github.com/mcencini/mrlang/pull/378#issuecomment-8181015175)
   gives a counterexample to relying on equal occupancy and fewer registers.
   Preserve local trials for uncertain rankings.
+
+## Bounded coverage of general plans
+
+`schedule_search.retention` compares subsets of one native enumeration.
+Keep the eligible fallback in every subset. Rank other choices by a supplied
+score. The greedy policy instead takes the largest number of newly covered
+features at each step, using the score to break ties. Exact search checks
+all subsets of the same size containing the fallback, up to 100,000 subsets.
+Keep hard memory guards in the producer. A pressure threshold here only
+marks the closest available observations on either side for comparison.
+
+At 3e99c94c the C++17 probe in `test_schedule_native` got 261 eligible plans
+for 56 products of FFT, real weights and inverse FFT on an 8 × 12 × 10 grid.
+It varies the transformed axes and axes along which weights are broadcast
+under permissive synthetic limits. Each distinct axes count and pass
+kind/axis pair earns one point per product. The smallest scratch size and
+smallest strictly positive scratch size each count once if present, with
+duplicates counted once. Scratch is eight bytes per entry of the largest
+part, independent of how many parts run concurrently.
+
+| Slots including default | Products with more plans | Subsets checked | Ranked by moved bytes | Greedy | Exact | Available |
+|---:|---:|---:|---:|---:|---:|---:|
+| 2 | 48 | 197 | 224 | 295 | 295 | 351 |
+| 3 | 39 | 377 | 235 | 286 | 286 | 291 |
+| 4 | 24 | 488 | 162 | 191 | 191 | 191 |
+| 5 | 18 | 470 | 126 | 136 | 136 | 136 |
+
+At three slots the byte ranking missed maximum coverage in 28 of 39 products.
+Greedy matched exact coverage on this sample. The unit test also includes
+a synthetic counterexample where greedy misses. These are counts of features.
+The probe neither validates nor times kernel execution. It measures pruning
+after enumeration and says nothing about reducing native planning latency.
+
+To repeat from the repository root with a C++17 compiler available, run
+
+```python
+from bench.test_schedule_native import _products, _study
+
+cases = _products()
+for width in (2, 3, 4, 5):
+    rows = [_study(c, width) for c in cases.values() if len(c) > width]
+    print(width, len(rows), sum(s["exact"]["subsets"] for s in rows),
+          *(sum(s[p]["covered"] for s in rows) for p in ("rank", "greedy", "exact")),
+          sum(s["exact"]["available"] for s in rows))
+```
