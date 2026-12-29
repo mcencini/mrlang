@@ -291,11 +291,12 @@ MRLANG_WITHIN void any_pair_block(size_t across, size_t plane, L l, const cplx* 
 	const unsigned many = (2 == AX) ? W : P, width = (2 == AX) ? P : W;
 	const auto spot = [&](unsigned v, unsigned a, unsigned b) { return (2 == AX) ? (size_t)b * Q + v * W + a : (size_t)a * Q + v * W + b; };
 	/* (line, row, col) of a load or a store. */
+	const RowsAt rows(first, (2 == AX) ? plane : 1);
 	const auto placed = [&](unsigned j, unsigned c, const auto& what) {
 
 		if constexpr (2 == AX) {
 
-			const RowAt at(first + c, plane);
+			const RowAt at = rows(c);
 
 			return what(at.z, at.y, j);
 
@@ -334,7 +335,7 @@ MRLANG_WITHIN void any_pair_block(size_t across, size_t plane, L l, const cplx* 
 
 		if constexpr (2 == AX) {
 
-			const RowAt at(first + c, plane);
+			const RowAt at = rows(c);
 
 			a = at.z;
 			b = at.y;

@@ -914,6 +914,30 @@ struct RowAt {
 
 	MRLANG_DEVICE RowAt(size_t r, size_t plane)
 		: row(r), z((unsigned)r / (unsigned)plane), y((unsigned)r - z * (unsigned)plane) {}
+
+	MRLANG_DEVICE RowAt(size_t r, unsigned _z, unsigned _y) : row(r), z(_z), y(_y) {}
+};
+
+/* The rows of a block, which divides once: the place of row c is found from that of the first
+ * one without another division, which is some 20 instructions for every value of a loop. */
+struct RowsAt {
+
+	RowAt from;
+	unsigned plane, parts;	/* 2^32 parts of one by `plane`, rounded down */
+
+	MRLANG_DEVICE RowsAt(size_t first, size_t _plane)
+		: from(first, _plane), plane((unsigned)_plane), parts(0xffffffffu / (unsigned)_plane) {}
+
+	MRLANG_DEVICE RowAt operator()(unsigned c) const
+	{
+		const unsigned y = from.y + c;
+		/* The first is right while y times `plane` stays below 2^32, and never too large.  For
+		 * longer planes than that no block goes over more than one end of them. */
+		const unsigned many = (unsigned)(((unsigned long long)parts * (y + 1u)) >> 32), one = (y >= plane) ? 1 : 0;
+		const unsigned past = (many < one) ? one : many;
+
+		return RowAt(from.row + c, from.z + past, y - past * plane);
+	}
 };
 
 /* A transform alone along the innermost axis: T rows of P to a block,

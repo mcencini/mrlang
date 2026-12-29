@@ -1466,9 +1466,11 @@ template <class L>
 MRLANG_DEVICE void middle_rows(cplx* tile, Row Q, unsigned T, L l, Roots turns, unsigned filled, unsigned live, unsigned tid, unsigned nthreads,
 		size_t first, size_t plane, const Moving& mid)
 {
+	const RowsAt row(first, plane);
+
 	there_and_back(tile, Q, T, l, turns, filled, 0, live, tid, nthreads, [&](unsigned c) {
 
-		const RowAt at(first + c, plane);
+		const RowAt at = row(c);
 
 		return Moving::At{ mid.line(at.z, at.y, 0), 0 };
 	}, mid);
@@ -1478,9 +1480,10 @@ template <class L>
 MRLANG_DEVICE void middle_rows(cplx* tile, Row Q, unsigned T, L l, Roots turns, unsigned filled, unsigned live, unsigned tid, unsigned nthreads,
 		size_t first, size_t plane, const Weighing& mid)
 {
+	const RowsAt row(first, plane);
 	const auto start = [&](unsigned c) {
 
-		const RowAt at(first + c, plane);
+		const RowAt at = row(c);
 
 		return Frequency{ at.z, at.y, 0 };
 	};
@@ -1512,12 +1515,13 @@ MRLANG_WITHIN void any_row_round_block(size_t rows, size_t plane, L l, const cpl
 	const unsigned live = (rows - first < T) ? (unsigned)(rows - first) : T;
 	const unsigned to = op.line.in.from + op.line.in.n, back = op.line.out.from + op.line.out.n, filled = (to < back) ? back : to;
 	cplx* const tile = staged(smem, table, l, tid, nthreads);
+	const RowsAt row(first, plane);
 
 	settled<true>(op.line, [&](const auto& line) {
 
 		ahead<ahead_of<decltype(line)>>(T, filled, tid, nthreads, [&](unsigned c, unsigned j) {
 
-			const RowAt at(first + ((c < live) ? c : live - 1), plane);	/* past the last: nobody stores it */
+			const RowAt at = row((c < live) ? c : live - 1);	/* past the last: nobody stores it */
 
 			return signed_at(line.load(0, at.z, at.y, j), j, centred);
 
@@ -1531,7 +1535,7 @@ MRLANG_WITHIN void any_row_round_block(size_t rows, size_t plane, L l, const cpl
 
 		for (unsigned c = 0; c < live; c++) {
 
-			const RowAt at(first + c, plane);
+			const RowAt at = row(c);
 
 			for (unsigned j = tid; j < filled; j += nthreads)
 				line.store(0, signed_at(tile[(size_t)j * Q + c], j, centred), at.z, at.y, j);
