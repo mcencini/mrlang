@@ -593,6 +593,8 @@ struct KnownLine {
 	}
 };
 
+enum { MIXED = ~0u };
+
 /* `run` with the operation that knows; false where there are more weights. */
 template <class Make, class Run>
 MRLANG_DEVICE bool by_weight(const List& w, const Make& make, const Run& run)
@@ -706,7 +708,6 @@ MRLANG_DEVICE void settled(const AnyRows<AX>& op, const Run& run)
 /* The weights are read by the list, a kind asked for at every value.  Unrolled over samples or
  * items that is code of a MiB and more than 255 registers (ptxas -v, sm_86), so then one goes
  * after the other. */
-enum { MIXED = ~0u };
 
 /* The samples of each place of a short grid, which has some at all of them (compose::Place). */
 struct Gathered {
@@ -1375,6 +1376,7 @@ struct Weighing {
 
 /* The weights alone, for a kernel that puts every constant into what it stores last: it goes past
  * the transforms and the sum over the coils, and is multiplied once a place, not once a coil. */
+template <unsigned K = MIXED>
 struct Unscaled {
 
 	List w;
@@ -1427,11 +1429,15 @@ MRLANG_DEVICE bool known_round(cplx* tile, Row Q, unsigned T, L l, Roots turns, 
 	return known_weights(tile, Q, T, l, turns, filled, centred, live, tid, nthreads, start, op);
 }
 
-template <class L, class Start>
+template <class L, class Start, unsigned K>
 MRLANG_DEVICE bool known_round(cplx* tile, Row Q, unsigned T, L l, Roots turns, unsigned filled, unsigned centred, unsigned live,
-		unsigned tid, unsigned nthreads, const Start& start, const Unscaled& op)
+		unsigned tid, unsigned nthreads, const Start& start, const Unscaled<K>& op)
 {
-	return known_weights(tile, Q, T, l, turns, filled, centred, live, tid, nthreads, start, op);
+	if constexpr (MIXED == K)
+		return known_weights(tile, Q, T, l, turns, filled, centred, live, tid, nthreads, start, op);
+
+	there_and_back(tile, Q, T, l, turns, filled, centred, live, tid, nthreads, start, KnownWeighing<K, Unscaled<K>>{ op });
+	return true;
 }
 
 /* A place of a line along axis AX (`Frequency` for the last one). */
@@ -2280,7 +2286,7 @@ struct OwnWeight {
 
 /* `a`, `b`: the weights of the first two items; `at`: from the first plane's entries to those of
  * the one that a block is at, `from` lines before its first. */
-template <unsigned BESIDE, class Run>
+template <unsigned BESIDE, unsigned KNOWN, class Run>
 MRLANG_DEVICE void with_own(const List& a, const List& b, size_t item, unsigned coil, unsigned from, unsigned s, unsigned x, const Run& run)
 {
 	const auto make = [&](auto known) {
@@ -2293,7 +2299,9 @@ MRLANG_DEVICE void with_own(const List& a, const List& b, size_t item, unsigned 
 		return OwnWeight<K, BESIDE>{ { at, w.s0, w.s1, w.s2 } };
 	};
 
-	if (!by_weight(a, make, run))
+	if constexpr (MIXED != KNOWN)
+		run(make(std::integral_constant<unsigned, KNOWN>{}));
+	else if (!by_weight(a, make, run))
 		run(OwnWeight<MIXED, BESIDE>{});
 }
 
@@ -2304,7 +2312,7 @@ MRLANG_DEVICE void with_own(const List& a, const List& b, size_t item, unsigned 
  *
  * BESIDE: so many planes whose places lie beside each other in the memory go as one, a column
  * of each after the other, and a slice is that. */
-template <class L, unsigned BESIDE>
+template <class L, unsigned BESIDE, unsigned OWN = MIXED, unsigned MID = MIXED>
 __global__ __launch_bounds__(MRLANG_PLANE_THREADS, 2) void any_planes_kernel(Planes a, L l0, L l1, Many<AnyPlanes> ops, Answer answer)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
@@ -2405,7 +2413,7 @@ __global__ __launch_bounds__(MRLANG_PLANE_THREADS, 2) void any_planes_kernel(Pla
 					listed(ops.item(anew(item)).in.all, 0, in, s, Q0, [&](const Walk& w, unsigned, unsigned) { return image.from[image.at(w.row, w.col)]; }, tile);
 				}
 
-				with_own<BESIDE>(in.own, ops.b.in.own, anew(item), c, in.from, s, x0, [&](const auto& own) {
+				with_own<BESIDE, OWN>(in.own, ops.b.in.own, anew(item), c, in.from, s, x0, [&](const auto& own) {
 
 					constexpr unsigned K = std::decay_t<decltype(own)>::kind;
 					const auto place = [&](const Walk& w, const auto& image) {
@@ -2491,7 +2499,7 @@ __global__ __launch_bounds__(MRLANG_PLANE_THREADS, 2) void any_planes_kernel(Pla
 
 			for (unsigned t = b * a.turns; (t < (b + 1) * a.turns) && (t * T1 < l0.P * BESIDE); t++) {
 
-				Unscaled mid{ ops.a.mid, c };
+				Unscaled<MID> mid{ ops.a.mid, c };
 				const unsigned first = t * T1, rows = (l0.P * BESIDE - first < T1) ? l0.P * BESIDE - first : T1;
 
 				mid.w.go(ops.b.mid, anew(item));
@@ -2518,7 +2526,7 @@ __global__ __launch_bounds__(MRLANG_PLANE_THREADS, 2) void any_planes_kernel(Pla
 
 				const AnyPlanes::End& out = ops.a.out;
 
-				with_own<BESIDE>(out.own, ops.b.out.own, anew(item), c, out.from, s, x0, [&](const auto& own) {
+				with_own<BESIDE, (MIXED == OWN) ? OWN : OWN + 1>(out.own, ops.b.out.own, anew(item), c, out.from, s, x0, [&](const auto& own) {
 
 					constexpr unsigned K = std::decay_t<decltype(own)>::kind;
 
@@ -3007,10 +3015,10 @@ bool launch_any_mixed(cplx* B, ptrdiff_t next, size_t planes, const LinesAt& whe
 
 /* Whether the planes went this way (compose::Planes): not where they do not fit the cache, or
  * would leave a card half idle.  `a` lacks what `plane_laid` says. */
-template <class L, unsigned BESIDE>
+template <class L, unsigned BESIDE, unsigned OWN = MIXED, unsigned MID = MIXED>
 bool launch_any_planes(const Planes& a, const mrlang::planes::Slices& slices, L one, L two, bool keeps, const Many<AnyPlanes>& ops, cudaStream_t stream, const Answer& answer)
 {
-	const auto kernel = any_planes_kernel<L, BESIDE>;
+	const auto kernel = any_planes_kernel<L, BESIDE, OWN, MID>;
 
 	static_assert(sizeof(Planes) + 2 * sizeof(L) + sizeof(ops) + sizeof(answer) <= 4096, "more than the arguments of a launch may be");
 
@@ -3098,10 +3106,12 @@ bool launch_any_turn(const Cube& m, const Many<Weighing>& ops, cplx* grid, ptrdi
 #define MRLANG_KIND_any_round(OP, L) template bool mrlang_lines::launch_any_round<OP, mrlang_lines::L>(const mrlang_lines::Geom&, mrlang_lines::L, const mrlang_lines::Many<OP>&, cudaStream_t, size_t, const mrlang_lines::Answer&, unsigned, unsigned, bool);
 #define MRLANG_KIND_any_row_round(OP, L) template bool mrlang_lines::launch_any_row_round<OP, mrlang_lines::L>(size_t, size_t, mrlang_lines::L, const mrlang_lines::Many<OP>&, cudaStream_t, unsigned);
 #define MRLANG_KIND_any_inner(OP, L) template bool mrlang_lines::launch_any_inner<OP, mrlang_lines::L>(mrlang_lines::cplx*, ptrdiff_t, size_t, size_t, mrlang_lines::L, const mrlang_lines::Outer&, const mrlang_lines::Many<OP>&, cudaStream_t);
+#define MRLANG_KIND_any_planes_known(L, N) template bool mrlang_lines::launch_any_planes<mrlang_lines::L, N, mrlang::compose::COMPLEX, mrlang::compose::REALS>(const mrlang_lines::Planes&, const mrlang::planes::Slices&, mrlang_lines::L, mrlang_lines::L, bool, const mrlang_lines::Many<mrlang_lines::AnyPlanes>&, cudaStream_t, const mrlang_lines::Answer&);
 #define MRLANG_KIND_any_planes(L, N) template bool mrlang_lines::launch_any_planes<mrlang_lines::L, N>(const mrlang_lines::Planes&, const mrlang::planes::Slices&, mrlang_lines::L, mrlang_lines::L, bool, const mrlang_lines::Many<mrlang_lines::AnyPlanes>&, cudaStream_t, const mrlang_lines::Answer&);
 /* A length with other factors than these leaves too few registers for two transforms. */
 #define MRLANG_ANY_PLANES(L, HOW) \
 	HOW MRLANG_KIND_any_planes(L, 1) HOW MRLANG_KIND_any_planes_laid(L, 1) \
+	HOW MRLANG_KIND_any_planes_known(L, 1) \
 	HOW MRLANG_KIND_any_planes(L, mrlang::planes::BESIDE) HOW MRLANG_KIND_any_planes_laid(L, mrlang::planes::BESIDE)
 #define MRLANG_KIND_any_planes_laid(L, N) template mrlang::planes::Laid mrlang_lines::any_planes_laid<mrlang_lines::L, N>(const mrlang::planes::Slices&);
 #define MRLANG_KIND_any_mixed(OP, L) template bool mrlang_lines::launch_any_mixed<OP, mrlang_lines::L>(mrlang_lines::cplx*, ptrdiff_t, size_t, const mrlang_lines::LinesAt&, unsigned, size_t, mrlang_lines::L, const mrlang_lines::Outer&, const mrlang_lines::Many<OP>&, cudaStream_t);

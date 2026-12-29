@@ -3423,6 +3423,10 @@ struct Any {
 
 			using L = decltype(l);
 
+			if ((1 == laid.beside) && (1 == a.in.own.n) && (1 == a.out.own.n) && (compose::COMPLEX == a.in.own.f0.kind) && (compose::COMPLEX + 1 == a.out.own.f0.kind)
+					&& (1 == a.mid.n) && (compose::REALS == a.mid.f0.kind))
+				return launch_any_planes<L, 1, compose::COMPLEX, compose::REALS>(p, laid, L{ l0 }, L{ l1 }, keeps, ops, stream(), answer);
+
 			return (1 == laid.beside) ? launch_any_planes<L, 1>(p, laid, L{ l0 }, L{ l1 }, keeps, ops, stream(), answer)
 					: launch_any_planes<L, mrlang::planes::BESIDE>(p, laid, L{ l0 }, L{ l1 }, keeps, ops, stream(), answer);
 		});
