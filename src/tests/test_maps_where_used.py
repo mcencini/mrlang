@@ -101,7 +101,8 @@ def test_other_numbers_at_the_same_address(passes, monkeypatch):
     x = torch.randn(C.ishape, dtype=torch.complex64)
     first = op._apply_native(x)
     kernels.mul_(2)
-    assert torch.allclose(op._apply_native(x), 2 * first, rtol=1e-5)
+    # One row of the old maps would be 1e-2 off, whichever thread has which 1e-7.
+    assert float((op._apply_native(x) - 2 * first).norm() / first.norm()) < 1e-6
 
 
 def test_passes_cut_to_a_small_cache():
@@ -119,7 +120,8 @@ def test_passes_cut_to_a_small_cache():
 
 
 def test_listed_beside_the_other_ways(planner, monkeypatch):  # noqa: F811
-    """A processor has them; with a card's kernels the same plan lacks them by name."""
+    """A processor has them by its rules.  A card has them beside a transform along an
+    outer axis, for whoever asks by name, and what it lacks is said by name."""
     C, *rest, _ = _normal()
     made = mr.CoilKernels(torch.randn(C.oshape[0], 4, 5, 3) + 0j, C.ishape)
     factors = [made, *rest, made.H]
@@ -127,5 +129,11 @@ def test_listed_beside_the_other_ways(planner, monkeypatch):  # noqa: F811
     assert processor[0].state == ELIGIBLE and processor[0].chosen
     assert planner.asked(processor[0].name.encode()) == b""
     card = _plans(planner, monkeypatch, 1, factors)
-    assert card and not any(c.state == ELIGIBLE for c in card)
+    listed = [c for c in card if c.state == ELIGIBLE]
+    assert listed and not any(c.chosen for c in card)
+    assert planner.asked(listed[0].name.encode()) == b""
+    row = mr.CoilKernels(torch.randn(3, 5) + 0j, (16,))  # has no outer axis
+    F = mr.FFT(row.oshape, axes=(1,))
+    card = _plans(planner, monkeypatch, 1, [row, F, F.H, row.H])
+    assert not any(c.state == ELIGIBLE for c in card)
     assert NOT_MADE in {c.why for c in card if c.state == NOT_COMPILED}

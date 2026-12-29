@@ -897,15 +897,15 @@ def test_a_trial_reads_what_the_caller_gave(tmp_path, monkeypatch):
 
 def test_what_a_way_tries_for_itself_is_not_its_time(tmp_path, monkeypatch):
     """A first run may hold trials of its own, longer than the patience for all."""
-    import time
-
     monkeypatch.setenv("MRLANG_WISDOM", str(tmp_path / "w.json"))
     monkeypatch.setattr(_wisdom, "_ON", None)
     monkeypatch.setattr(_wisdom, "_KNOWN", None)
     monkeypatch.setattr(_choices, "PATIENCE", 0.2)
+    now = [0.0]
+    monkeypatch.setattr(_choices.time, "perf_counter", lambda: now[0])
 
     def waits(seconds):
-        return lambda: time.sleep(seconds)
+        return lambda: now.__setitem__(0, now[0] + seconds)
 
     def plans():
         inner = {"x": waits(0.06), "y": waits(0.05)}
@@ -913,7 +913,7 @@ def test_what_a_way_tries_for_itself_is_not_its_time(tmp_path, monkeypatch):
             _choices.pick("inner", (1,), dict(x=1e-3, y=1.1e-3), lambda: inner, HOST)
             == "y"
         )
-        time.sleep(4e-3)
+        waits(4e-3)()
 
     ways = {n: waits(3e-3) for n in "acde"} | {"b": plans, "f": waits(1e-3)}
     costs = {n: 1e-3 * (1 + k / 100) for k, n in enumerate("abcdef")}
@@ -941,7 +941,8 @@ def test_plans_that_move_twice_the_bytes_are_timed_too(monkeypatch):
     monkeypatch.setattr(_choices, "tries", lambda: True)
     monkeypatch.setattr(_choices, "pick", pick)
     N(torch.randn(*n, dtype=torch.complex64, generator=g))
-    costs = max(asked, key=len)
+    # Of the products that were asked for, the one whose plans lie furthest apart.
+    costs = max(asked, key=lambda c: max(c.values()) / next(iter(c.values())))
     first, plans = next(iter(costs.values())), {}
     for name, cost in costs.items():
         plans.setdefault(_choices.plan_of(name), []).append(cost / first)

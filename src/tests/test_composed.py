@@ -1341,6 +1341,40 @@ def test_weights_that_are_told_with_every_run(back, library, monkeypatch):
         assert (got - want).abs().max() < 2e-5 * want.abs().max()
 
 
+@pytest.mark.parametrize("mixed", [False, True])
+@pytest.mark.parametrize("sums, each", [(1, 3), (1, 4), (2, 2), (2, 3), (3, 2), (4, 1)])
+def test_weights_told_anew_may_lie_anywhere(sums, each, mixed, library, monkeypatch):
+    """Their numbers are evenly apart, the arrays need not be: no way through a product
+    may take the steps from one to the next for known."""
+    lib, _, _ = library
+    monkeypatch.setattr(_composed, "_library", lambda device: _composed._entries(lib))
+    g, host = torch.Generator().manual_seed(sums * 8 + each), torch.device("cpu")
+    w = lambda *n: torch.randn(*n, dtype=torch.complex64, generator=g)  # noqa: E731
+    many, n, m = sums * each, 6, 8
+    maps, matrix, x = w(2 * many + 1, n, m), w(2, sums), w(many, n, m)
+
+    def through(weights):
+        terms = [Multiply(v) @ FFT(v.shape, (1,), centred=False) for v in weights]
+        rows = [mr.hstack(terms[k : k + each]) for k in range(0, many, each)]
+        op = mr.block_diag(rows) if sums > 1 else rows[0]
+        return mr.Mix(matrix, op.oshape, 0) @ op if mixed else op
+
+    op = through([torch.empty_like(v, device="meta") for v in maps[:many].split(1)])
+    ways = _composed.ways(op, host, lacking=False)
+    assert ways or mixed, _composed.composed(op, host)
+    lines = torch.fft.fft(x.to(torch.complex128), dim=1, norm="ortho")
+    for name in ways:
+        made = _composed.composed(op, host, name)
+        for order in (torch.arange(many), torch.randperm(2 * many + 1, generator=g)):
+            weights = [maps[k : k + 1] for k in order[:many].tolist()]
+            want = (torch.cat(weights) * lines).reshape(sums, each, n, m).sum(1)
+            if mixed:
+                want = torch.einsum("ab,byx->ayx", matrix.to(want.dtype), want)
+            made.given(torch.empty(0, 3, dtype=torch.float64), weights)
+            got = made._apply_native(x)
+            assert (got - want).abs().max() < 2e-5 * want.abs().max(), (name, order)
+
+
 @pytest.mark.parametrize("seed", range(16))
 @pytest.mark.parametrize("what", range(4))
 def test_a_volume_or_two_through_shears(what, seed, library, monkeypatch):
@@ -2306,3 +2340,32 @@ def test_passes_are_a_line_kernel_to_a_processor():
     assert (out - 1 - want).norm() < 1e-5 * want.norm()
     program = Program(op, Pool([x, torch.empty_like(x)]))
     assert program.native and len(program.steps) == 1
+
+
+@pytest.mark.parametrize("frames, coefficients", [(20, 5), (12, 1), (6, 3)])
+def test_coils_add_in_turn_behind_a_basis_too(frames, coefficients):
+    """Samples of many frames to images of coefficients: the matrix is a pass of its
+    own, the planes of all coefficients go one way whole, no thread has its own sum."""
+    host, n = torch.device("cpu"), (24, 32)
+    g = torch.Generator().manual_seed(frames)
+    basis = torch.randn(coefficients, frames, dtype=torch.complex64, generator=g)
+    maps = torch.randn(6, *n, dtype=torch.complex64, generator=g)
+    mask = (torch.rand(frames, *n, generator=g) < 0.4).float()
+    back = mr.Sense(maps, mask=mask, basis=basis).H
+    y = torch.randn(back.ishape, dtype=torch.complex64, generator=g)
+    images = torch.fft.ifft2(
+        torch.fft.ifftshift(y * mask, (-2, -1)), norm="ortho", dim=(-2, -1)
+    )
+    images = (torch.fft.fftshift(images, (-2, -1)) * maps.conj()[:, None]).sum(0)
+    want = torch.einsum("cf,f...->c...", basis.conj(), images)
+    ways = _composed.ways(back, host, lacking=False)
+    held = {
+        name.rpartition(" / ")[2]: way.work
+        for name, way in ways.items()
+        if not isinstance(way, str)
+    }
+    assert held["coils"] < held["parts"]
+    for name, way in ways.items():
+        if not isinstance(way, str):
+            got = way._apply_native(y, None)
+            assert (got - want).norm() < 1e-5 * want.norm(), name

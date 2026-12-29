@@ -270,7 +270,7 @@ both ways and the faster one is remembered; the others go by the memory. `MRLANG
 turns it off. To those who call them, a processor's passes are a line kernel like any other
 (`mrlang_lines_any_call`): repeated calls and the solvers' loops start them without Python.
 
-It does not know samples off the grid (step d), nor on a card maps kept as k-space kernels. It refuses
+It does not know samples off the grid (step d). It refuses
 terms with different factors, and a roll of an image, or samples of a grid, of which only a part is there.
 
 `src/tests/test_composed.py` draws products of up to 24 factors and compares them with every
@@ -305,6 +305,14 @@ images), in turns with the kernels written for it (`made.cuh` and `mri.expand`),
 
 The memory moves by an image, 31 MiB, from run to run.
 
+A card takes them beside a transform along an outer axis only, on the side of the image
+(`finished.cuh`). There two axes of a coil's map are made beforehand, once a coil, and the block that
+loads or stores the image takes the last sum, eight places at once. With 24 samples of 256 that is an
+array of 24 x 256 x 256 in the working memory, 12 MiB a coil at work in place of 128. These passes are
+kernels of their own, so that the others keep their registers. The rules do not choose such a way:
+it is listed, for whoever asks for it by name, until a card has measured it against
+the kernels written for it (`made.cuh`, `half_made.cuh`).
+
 ## More than one way through a product
 
 `compose::plan` settles by rules what could go several ways: three trips through a volume or
@@ -327,7 +335,8 @@ Threads, or a card's blocks, can go through one plan in several ways too. `Any::
 any.cu makes what one of them needs or says why the plan has none:
 
 - on a processor `strips` (a thread takes some places through all passes), `coils` (a volume of
-  its own for each thread), `slabs` and `folds` (for samples in a regular pattern), `parts` (a
+  its own for each thread, which adds to the images when its turn comes; passes that leave them
+  alone, such as a basis, may go before), `slabs` and `folds` (for samples in a regular pattern), `parts` (a
   coil for each thread, a sum of its own) and `passes` (all threads in one pass after the other);
 - on a card `planes 16` (three passes in one launch, 16 columns of a plane to a block; also 8, 6
   and 4) and `launches 4` (a pass after the other, up to 4 parts at once; also 1, 2 and so on up
