@@ -201,3 +201,28 @@ for width in (2, 3, 4, 5):
           *(sum(s[p]["covered"] for s in rows) for p in ("rank", "greedy", "exact")),
           sum(s["exact"]["available"] for s in rows))
 ```
+
+## Measuring planner overhead
+
+```sh
+python -m bench.schedule_budget 347547b8 HEAD > default.json
+python -m bench.schedule_budget HEAD HEAD --enumerate > list.json
+```
+
+The first command compares the default planner across two commits. The
+second holds the revision fixed and varies only whether the probe calls
+`compose::plan` or `compose::plans`. It reuses the 56 descriptors above with
+default `Limits{}` on both sides. Use trusted commits, a direct compiler
+(`CXX` or `c++`) and a quiet host. Each pair builds both probes from
+scratch with no object reuse, alternating order across pairs. OS file
+caches remain warm. Build seconds include linking. Binary bytes refer to
+the unstripped probe executable. Neither metric covers a shipped library.
+
+Each executable warms each case once then measures ten planner calls in
+a batch. The per-round median and nearest-rank p95 describe the distribution
+of case means. Compare the median paired ratio and its range across rounds.
+A smoke test with two pairs on a busy Cloud host (GCC 14.2, 347547b8 versus
+3e99c94c) gave 141,968 and 150,464 executable bytes in both pairs. The
+planning p95 ratios ranged from 0.41 to 2.40. That run does not resolve a
+latency change or isolate the effect of #419. Repeat on an idle host before
+drawing conclusions. Library size and end-to-end cold build budgets remain open.

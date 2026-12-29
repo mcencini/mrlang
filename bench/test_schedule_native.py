@@ -12,6 +12,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from bench.schedule_budget import PRODUCTS
 from bench.schedule_search import retention, search
 
 SOURCE = r"""
@@ -110,58 +111,33 @@ class NativeSchedules(unittest.TestCase):
 
 # Enumerate small F^H W F products under permissive synthetic limits.
 # Axis bits describe transforms and zero weight strides respectively.
-PRODUCTS = r"""
-#include "compose.h"
-#include <iterator>
-#include <numeric>
-#include <iostream>
-using namespace mrlang::compose;
-
+ENUMERATE = (
+    PRODUCTS
+    + r"""
 int main() {
   Limits limits{64, 4, nullptr, nullptr, any_cut, true, true, true};
-  static float weights[8 * 12 * 10];
-  std::iota(std::begin(weights), std::end(weights), 1.0f);
-  for (int axes = 1; axes <= 7; ++axes) {
-    Factor f{};
-    f.in_rank = f.out_rank = 3;
-    Triple grid{8, 12, 10};
-    for (int k = 0; k < 3; ++k) {
-      f.in[k] = f.out[k] = grid[k];
-      f.axes[k] = (axes >> k) & 1;
+  products([&](int axes, int mask, const Factor *product) {
+    for (const auto& c : plans(product, 3, limits)) {
+      if (c.state != Candidate::ELIGIBLE)
+        continue;
+      const Plan& p = c.plan;
+      std::cout << axes << '-' << mask << '\t' << c.chosen << '\t'
+                << moved(p) << '\t' << p.work * 8 << '\t' << c.name
+                << "\taxes=" << p.axes;
+      for (const auto& part : p.parts)
+        for (const auto& pass : part.passes)
+          std::cout << ' ' << pass.kind << '/' << pass.axis;
+      std::cout << '\n';
     }
-    Factor w = f;
-    f.kind = Factor::TRANSFORM;
-    w.kind = Factor::WEIGHTS;
-    w.type = REALS;
-    w.data = reinterpret_cast<const char *>(weights);
-    Factor b = f;
-    b.adjoint = 1;
-    for (int mask = 0; mask < 8; ++mask) {
-      w.strides[0] = mask & 1 ? 0 : 120;
-      w.strides[1] = mask & 2 ? 0 : 10;
-      w.strides[2] = mask & 4 ? 0 : 1;
-      Factor product[] = {f, w, b};
-      for (const auto& c : plans(product, 3, limits)) {
-        if (c.state != Candidate::ELIGIBLE)
-          continue;
-        const Plan& p = c.plan;
-        std::cout << axes << '-' << mask << '\t' << c.chosen << '\t'
-                  << moved(p) << '\t' << p.work * 8 << '\t' << c.name
-                  << "\taxes=" << p.axes;
-        for (const auto& part : p.parts)
-          for (const auto& pass : part.passes)
-            std::cout << ' ' << pass.kind << '/' << pass.axis;
-        std::cout << '\n';
-      }
-    }
-  }
+  });
 }
 """
+)
 
 
 def _products():
     cases = {}
-    for line in _probe(PRODUCTS).splitlines():
+    for line in _probe(ENUMERATE).splitlines():
         case, chosen, moved, work, name, features = line.split("\t")
         cases.setdefault(case, []).append(
             dict(
