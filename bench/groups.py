@@ -20,9 +20,8 @@ import json
 import os
 import time
 
-import torch
-
 import mrlang as mr
+import torch
 from mrlang import _composed, _lattice
 
 
@@ -99,6 +98,19 @@ def lines(n, coils, on):
             at = _mask(z, n, seed=1, share=share).nonzero()
             A = mr.Sense(maps, positions=on(at))
             yield f"acquired lines, {name}, {share:.0%}", A, ways
+    # The lines of a shot of ShotSense, before the transform along the readout.
+    from mrlang import _rigid
+
+    for name, z, rows in (("a volume", n, 0), ("a slab of 32", 32, 30)):
+        C = mr.Coils(on(_cplx(coils, z, n, n)), (z, n, n))
+        across = on(_cplx(rows, z)) if rows else None
+        for share in (0.25, 0.03):
+            at = _mask(rows or z, n, seed=1, share=share).flatten().nonzero()[:, 0]
+            given = C, None, on(at.int()), on(_cplx(len(at))), across
+            A, passes = _rigid._line_product(*given), _rigid._line_passes(*given)
+            A.by_passes = {"A": passes, "AH": passes.H, "N": passes.H @ passes}
+            what = ", matrix" if rows else ""
+            yield f"a shot, {name}, {share:.0%}{what}", A, (*ways, "N")
 
 
 def made(n, coils, on):
@@ -178,6 +190,19 @@ class _Clock:
         return [sorted(t)[self.repeat // 2] for t in zip(*took, strict=True)]
 
 
+def _shot_by_hand(op):
+    """The kernel that ShotSense takes for a shot's lines (lined.cuh)."""
+    from mrlang import _rigid
+
+    def run(x):
+        out = torch.empty(op.oshape, dtype=x.dtype, device=x.device)
+        if not _rigid._written(op, x, out):
+            raise RuntimeError("no kernel by hand")
+        return out
+
+    return run
+
+
 def _by_hand(op):
     def run(x):
         os.environ["MRLANG_COMPOSED"] = "0"
@@ -244,6 +269,9 @@ def main() -> None:
                 try:
                     short = _lattice.stand_in(op, device)
                     forms = [op] if short is op else [short, op]
+                    if hasattr(A, "by_passes"):
+                        forms = [A.by_passes[way]]
+                        op.by_hand = _shot_by_hand(op)
                     row |= compared(op, forms, device, clock)
                 except Exception as e:  # the next case is worth a run
                     row["why"] = f"stopped: {type(e).__name__}: {e}"[:300]

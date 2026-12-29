@@ -506,7 +506,8 @@ def test_the_compilers_normal_of_a_shot(kind, more, device, monkeypatch):
 
 @pytest.mark.parametrize("more", ["", "kernels", "slices"])
 def test_lines_without_a_kernel_for_them(more, device, monkeypatch):
-    """Step by step, a coil at a time, the answers are the same."""
+    """By the general passes, and step by step, a coil at a time, the answers are the
+    same."""
     coils, given = maps(device), {"masks": masks("random")}
     if more == "kernels":
         coils = cplx(COILS, 4, 5, 6, seed=1).to(device)
@@ -520,6 +521,16 @@ def test_lines_without_a_kernel_for_them(more, device, monkeypatch):
     monkeypatch.setattr(_rigid._ShotLines, "_by_compiler", lambda *_: None)
     by_kernels = A(x), A.H(y), A.N(x)
     monkeypatch.setattr(_rigid, "_written", lambda *_: False)
+    taken, passed = [], _rigid._ShotLines._passed
+    monkeypatch.setattr(
+        _rigid._ShotLines,
+        "_passed",
+        lambda *given: taken.append(passed(*given)) or taken[-1],
+    )
+    for a, b in zip(by_kernels, (A(x), A.H(y), A.N(x)), strict=True):
+        assert rel(a, b) < 1e-6
+    assert taken and all(t == (more != "kernels") for t in taken)
+    monkeypatch.setattr(_rigid._ShotLines, "_passed", lambda *_: False)
     for a, b in zip(by_kernels, (A(x), A.H(y), A.N(x)), strict=True):
         assert rel(a, b) < 1e-6
 
