@@ -654,7 +654,7 @@ def _uncentred(lines, across, grid, weights, plain: bool) -> tuple:
 
 
 def _moved_to(device, name: str, v):
-    if name in ("group", "pattern", "uncentred"):  # read by the host
+    if name in ("pattern", "uncentred"):  # read by the host
         return v
     if isinstance(v, tuple):
         return tuple(_moved_to(device, "", t) for t in v)
