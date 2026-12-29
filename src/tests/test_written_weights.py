@@ -1,6 +1,8 @@
 """Weights written into in place: every operator goes on with the new ones."""
 
+import copy
 import gc
+import pickle
 import weakref
 
 import mrlang as mr
@@ -137,6 +139,118 @@ def test_the_next_run_has_the_new_weights(name, learned):
                     assert (run(A) - before).norm() > 1e-2 * before.norm()
                 close(H(y), new.H(y))  # held since before
                 close(G(x), new.N(x))
+
+
+MADE_FROM = "convolution", "segments", "weights beside a basis"
+COPIES = {
+    "copy": copy.copy,
+    "deepcopy": copy.deepcopy,
+    "pickle": lambda A: pickle.loads(pickle.dumps(A)),
+    "moved": lambda A: A.to("cpu", copy=True),
+}
+
+
+def own(A):
+    """The arrays that an operator is made of, or those that are learned."""
+    tensors, parts = _origin._held([A.__getstate__()])
+    for part in parts:
+        tensors += own(part)
+    return [t for t in tensors if t.requires_grad] or tensors
+
+
+@pytest.mark.parametrize("how", COPIES)
+@pytest.mark.parametrize("learned", [False, True])
+@pytest.mark.parametrize("name", CASES)
+def test_a_copy_notices_too(name, learned, how):
+    if how == "deepcopy" and learned and name in MADE_FROM:
+        pytest.skip("PyTorch copies no tensor that was worked out from a learned one")
+    make, weights = CASES[name]
+    w = weights(1).requires_grad_(learned)
+    A = make(w)
+    x, y = noise(*A.ishape, seed=10), noise(*A.oshape, seed=11)
+    runs = (lambda B: B(x), lambda B: B.H(y), lambda B: B.N(x))
+    with torch.no_grad():
+        first = [run(A) for run in runs]
+        B = COPIES[how](A)
+        for run, want in zip(runs, first, strict=True):
+            for _ in range(2):
+                close(run(B), want)
+        for _ in range(2):
+            seen = set()
+            for t in own(B):
+                if t.is_floating_point() or t.is_complex():
+                    if t.data_ptr() not in seen:
+                        t.mul_(1.25)
+                    seen.add(t.data_ptr())
+            C = B.to(
+                "cpu", copy=True
+            )  # what it holds now, and nothing worked out before
+            for run, before in zip(runs, first, strict=True):
+                close(run(B), run(C))
+                assert (run(B) - before).norm() > 1e-2 * before.norm()
+        if how != "copy":
+            for run, want in zip(runs, first, strict=True):
+                close(run(A), want)
+
+
+def test_a_copy_of_maps():
+    w = noise(3, *N, seed=1)
+    A, x = mr.Coils(w, N), noise(*N, seed=2)
+    want = A.N(x)
+    B = copy.deepcopy(A)
+    B(x), B.N(x)
+    B.weights.mul_(3)
+    close(B.N(x), 9 * want)
+    w.mul_(2)
+    close(B.N(x), 9 * want)
+    close(A.N(x), 4 * want)
+
+
+def test_a_copied_mask():
+    """Kept as it was given, a row for all columns, and written out: either counts."""
+    A, x = mr.Sampling(noise(N[0], 1, seed=1, real=True), N), noise(*N, seed=2)
+    want = A.N(x)
+    for part in ("given", "written out"):
+        B = copy.deepcopy(A)
+        close(B.N(x), want)
+        (B._spread.compact if part == "given" else B.weights).mul_(2)
+        close(B.N(x), 4 * want)
+        close(B.weights, 2 * A.weights)
+        close(A.N(x), want)
+
+
+def test_a_copied_model_is_trained():
+    """With its copied weights, and not those of the first one."""
+    w = torch.nn.Parameter(noise(3, *N, seed=1))
+    x = noise(*N, seed=2)
+    first = {"maps": w, "A": mr.Sense(w, mask=torch.ones(N))}
+    want = first["A"].N(x).detach()
+    second = copy.deepcopy(first)
+    v, B = second["maps"], second["A"]
+    B.N(x).abs().square().sum().backward()
+    assert v.grad is not None and w.grad is None
+    with torch.no_grad():
+        v -= 0.1 * v.grad / v.grad.abs().max()
+        again = mr.Sense(v.detach().clone(), mask=torch.ones(N))
+        close(B.N(x), again.N(x))
+        close(mr.cg(B.N, x, iters=3, tol=0), mr.cg(again.N, x, iters=3, tol=0))
+        close(first["A"].N(x), want)
+
+
+@pytest.mark.parametrize("how", COPIES)
+def test_a_copy_of_what_cannot_be_made_again(how):
+    """An error, and no image of the old numbers."""
+    turn = torch.tensor([0.1, 0.05, -0.1], requires_grad=True)
+    A, x = mr.RigidTransform((8, 8, 8), (1.0,) * 3, shift=turn), noise(8, 8, 8, seed=2)
+    if how == "deepcopy":  # PyTorch refuses it
+        return
+    B = COPIES[how](A)
+    with torch.no_grad():
+        close(B(x), A(x))
+        for t in own(B):
+            t.add_(0.1)
+        with pytest.raises(RuntimeError, match="make the operator anew"):
+            B(x)
 
 
 def test_a_solve_after_a_step_of_an_optimizer():

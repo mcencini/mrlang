@@ -294,6 +294,105 @@ def belongs(op, function, given: tuple, named: dict | None = None, held=True):
     return op
 
 
+def copied(kind: type, state: dict) -> None:
+    """Give ``state``, the description of a copied, moved or unpickled operator, an
+    origin: the recipe it was made by leads to what the first one was given, so the
+    copy is made again from what it holds itself."""
+    if _off():
+        return
+    for t, live in _learns(kind, state):
+        alike = t.shape == live.shape and t.dtype == live.dtype
+        if alike and t.data_ptr() != live.data_ptr() and torch.equal(t, live):
+            t.data = live.detach()  # one array again, as in the first one
+    spread = state.get("_spread")
+    if spread is not None and not spread.fleeting:
+        state["weights"] = spread.whole()  # now, to see what is written there too
+    tensors, parts = _held(list(state.values()))
+    counts: dict = {}
+    for t in tensors:
+        if type(t) in _KINDS and not t.is_inference():
+            count = counter(t)
+            counts[id(count)] = count, t._version
+    for part in parts:
+        if (origin := part.__dict__.get("_origin")) is not None:
+            counts.update(origin.counts)
+    if counts:
+        learned = any(map(_learned, (*tensors, *parts)))
+        full = state["weights"]._version if "weights" in state and spread else 0
+        recipe = _restated, (kind, dict(state), full), {}
+        state["_origin"] = Origin(recipe, counts, learned, True)
+
+
+def _held(values: list) -> tuple[list, list]:
+    """The tensors and the operators among ``values`` and in the lists there."""
+    tensors, parts = [], []
+    while values:
+        v = values.pop()
+        if isinstance(v, torch.Tensor):
+            tensors.append(v)
+        elif _is_operator(v):
+            parts.append(v)
+        elif isinstance(v, list | tuple):
+            values.extend(v)
+        elif isinstance(v, dict):
+            values.extend(v.values())
+        elif isinstance(getattr(v, "compact", None), torch.Tensor):  # ``Spread``
+            tensors.append(v.compact)
+    return tensors, parts
+
+
+def _restated(kind: type, state: dict, full: int):
+    """An operator of that description, without what was worked out from it.  ``full``:
+    the count of its weights written out, where they are kept as they were given too."""
+    from ._algebra import total
+    from ._linop import _Compose, _product
+
+    for part in _held(list(state.values()))[1]:
+        renew(part)
+    how, parts = state.get("_written", (None, ()))
+    if how in ("product", "sum"):
+        op = (_product if how == "product" else total)(list(parts))
+        # Simplified to one operator before, it may be a sum of several now.
+        op = op if type(op) is kind or kind is not _Compose else _Compose([op])
+        copied(type(op), op.__dict__)
+        return op
+    if how is not None:
+        raise _Lost
+    state = dict(state)
+    if (spread := state.get("_spread")) is not None:
+        if "weights" in state and state["weights"]._version != full:
+            del state["_spread"]
+        else:
+            state["_spread"] = type(spread)(spread.compact, spread.shape, spread.brief)
+            state.pop("weights", None)
+    op = object.__new__(kind)
+    op.__dict__.update(state)
+    learned = _learns(kind, state)
+    if not learned and _held([state.get("_live")])[0]:
+        raise _Lost
+    for t, live in learned:
+        now = torch.view_as_real(live) if state.get("pairs") else live
+        t.data = now.detach().to(t.dtype).expand(t.shape).contiguous()
+    op._restated()
+    state = op.__getstate__()
+    op = object.__new__(kind)
+    op.__dict__.update(state)
+    copied(kind, op.__dict__)
+    return op
+
+
+def _learns(kind: type, state: dict) -> list[tuple]:
+    """The tensors that kernels read in an operator of that description, each with what
+    is learned in its place."""
+    live = state.get("_live")
+    live = live if isinstance(live, tuple) else (live,)
+    pairs = zip(kind._learns or ("weights",), live, strict=False)
+    spread = state.get("_spread")
+    own = state if spread is None else {**state, "weights": spread.compact}
+    pairs = [(own.get(name), v) for name, v in pairs]
+    return [p for p in pairs if all(isinstance(v, torch.Tensor) for v in p)]
+
+
 def counters(op) -> tuple:
     """What a short call looks at."""
     origin = op.__dict__.get("_origin")

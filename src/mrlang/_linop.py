@@ -455,6 +455,13 @@ class LinearOperator:
         """``A.N``, under bartorch's name."""
         return self.N
 
+    #: What each tensor in ``_live`` is learned for, by its name, where ``_live`` is not
+    #: the weights alone.  None: a copy with several cannot be made again.
+    _learns: tuple[str, ...] | None = None
+
+    def _restated(self) -> None:
+        """Work out anew what is no tensor and follows from those that were written."""
+
     #: A normal operator whose kernels keep state on the card they run on.
     _stays = False
 
@@ -466,8 +473,17 @@ class LinearOperator:
                 f"{self._name()} belongs to the card it was made on: copy, "
                 "pickle or move the operator it is the normal of, and take .N there"
             )
+        self._renew()
         left = set(_DERIVED) - {"_written"}
         return {k: v for k, v in self.__dict__.items() if k not in left}
+
+    def __setstate__(self, state: dict) -> None:
+        self.__dict__.update(state)
+        _origin.copied(type(self), self.__dict__)
+
+    def __copy__(self) -> LinearOperator:
+        """The same arrays, in a description of its own down to its last part."""
+        return _moved(self, None)
 
     def to(
         self, device, non_blocking: bool = False, copy: bool = False
@@ -502,16 +518,19 @@ class LinearOperator:
         return f"{name}: {shapes}" if " " in name else f"{name}({shapes})"
 
 
-def _moved(op, device: torch.device, non_blocking: bool = False, copy: bool = False):
-    """``op`` with every tensor it is made of on ``device``.  Parts that several
-    operators share are moved once, and shared after."""
+def _moved(op, device, non_blocking: bool = False, copy: bool = False):
+    """``op`` with every tensor it is made of on ``device``, or for None made anew of
+    the same tensors.  Parts that several operators share are moved once, and shared
+    after."""
     done: dict[int, object] = {}
-    changed = False
+    changed = device is None
 
     def move(v):
         nonlocal changed
         if id(v) in done:
             return done[id(v)][1]
+        if device is None and isinstance(v, torch.Tensor | torch.device):
+            return v
         if isinstance(v, torch.Tensor):
             new = v.to(device, non_blocking=non_blocking, copy=copy)
             changed = changed or new is not v
@@ -521,6 +540,7 @@ def _moved(op, device: torch.device, non_blocking: bool = False, copy: bool = Fa
                 fresh: dict = {}
                 done[id(state)] = state, fresh
                 fresh.update({k: move(x) for k, x in v.__getstate__().items()})
+                _origin.copied(type(v), fresh)
             new = object.__new__(type(v))
             new.__dict__ = done[id(state)][1]
         elif hasattr(v, "_moved"):  # what keeps more than tensors
@@ -1596,6 +1616,8 @@ class Joint(LinearOperator):
     every image and its adjoint it is part of the generated kernel, which
     then holds the volumes of one image and one coil.
     """
+
+    _learns = "jac", "images", "maps"
 
     def __init__(
         self, jac: torch.Tensor, images: torch.Tensor, maps: torch.Tensor
