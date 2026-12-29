@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "Arithmetic.h"
+#include "mrlang/Dialect/MRI/LocalStencil.h"
 #include "mrlang/Dialect/MRI/MRIDialect.h"
 #include "mrlang/Dialect/MRI/MRIOps.h"
 #include "mrlang/Dialect/MRI/Passes.h"
@@ -1147,14 +1148,35 @@ Data emitGrad(OpBuilder &b, Location loc, GradOp op, Data x, bool adjoint) {
   refine(b, small, domain);
   large.push_back(b.getIndexAttr(axes.size()));
   large.append(small.begin(), small.end());
-  SmallVector<Value> extents;
-  for (OpFoldResult size : small)
-    extents.push_back(getValueOrCreateConstantIndexOp(b, loc, size));
+  // Project each stacked difference onto its periodic axis. Group repeated
+  // axes for index calculation only: each channel still contributes its own
+  // difference, in the original order. Dynamic sizes wrap in the loop.
+  auto direction = adjoint ? stencil::Direction::Adjoint
+                           : stencil::Direction::Forward;
+  SmallVector<SmallVector<unsigned>> channels(rank);
+  SmallVector<int64_t> steps(rank);
+  SmallVector<Value> extents(rank);
+  bool local = true;
+  for (unsigned k = 0; k < axes.size(); ++k) {
+    unsigned d = axes[k];
+    if (channels[d].empty()) {
+      int64_t n = domain.getDimSize(d);
+      // An empty grid executes no iterations. Never take a remainder by zero.
+      steps[d] = n > 0 ? stencil::periodicShift(1, n, direction)
+                       : (adjoint ? -1 : 1);
+      if (steps[d]) {
+        extents[d] = getValueOrCreateConstantIndexOp(b, loc, small[d]);
+        local = false;
+      }
+    }
+    channels[d].push_back(k);
+  }
 
   Value source = x.value;
-  // Indices of the neighbour: +1 (forward) or -1 (adjoint) along the axis
-  // the leading index selects, wrapping around.
-  auto neighbour = [&](OpBuilder &nb, Location l) {
+  auto neighbour = [&](OpBuilder &nb, Location l, Value centre) {
+    // Preserve centre - centre, including for non-finite values.
+    if (local)
+      return centre;
     Value a = nb.create<linalg::IndexOp>(l, 0);
     Value zero = nb.create<arith::ConstantIndexOp>(l, 0);
     Value one = nb.create<arith::ConstantIndexOp>(l, 1);
@@ -1163,28 +1185,36 @@ Data emitGrad(OpBuilder &b, Location loc, GradOp op, Data x, bool adjoint) {
       idx.push_back(a);
     for (unsigned d = 0; d < rank; ++d) {
       Value i = nb.create<linalg::IndexOp>(l, d + 1);
-      for (unsigned k = 0; k < axes.size(); ++k) {
-        if (axes[k] != static_cast<int64_t>(d))
-          continue;
-        Value here = nb.create<arith::CmpIOp>(
+      if (!steps[d]) {
+        idx.push_back(i);
+        continue;
+      }
+      Value moved;
+      if (steps[d] > 0) {
+        Value next = nb.create<arith::AddIOp>(l, i, one);
+        Value wrap = nb.create<arith::CmpIOp>(l, arith::CmpIPredicate::eq,
+                                              next, extents[d]);
+        moved = nb.create<arith::SelectOp>(l, wrap, zero, next);
+      } else {
+        Value first = nb.create<arith::CmpIOp>(l, arith::CmpIPredicate::eq,
+                                               i, zero);
+        Value last = nb.create<arith::SubIOp>(l, extents[d], one);
+        moved = nb.create<arith::SelectOp>(
+            l, first, last, nb.create<arith::SubIOp>(l, i, one));
+      }
+      if (channels[d].size() == axes.size()) {
+        idx.push_back(moved);
+        continue;
+      }
+      Value here;
+      for (unsigned k : channels[d]) {
+        Value match = nb.create<arith::CmpIOp>(
             l, arith::CmpIPredicate::eq, a,
             nb.create<arith::ConstantIndexOp>(l, k));
-        Value moved;
-        if (!adjoint) {
-          Value next = nb.create<arith::AddIOp>(l, i, one);
-          Value wrap = nb.create<arith::CmpIOp>(l, arith::CmpIPredicate::eq,
-                                                next, extents[d]);
-          moved = nb.create<arith::SelectOp>(l, wrap, zero, next);
-        } else {
-          Value first = nb.create<arith::CmpIOp>(l, arith::CmpIPredicate::eq,
-                                                 i, zero);
-          Value last = nb.create<arith::SubIOp>(l, extents[d], one);
-          moved = nb.create<arith::SelectOp>(
-              l, first, last, nb.create<arith::SubIOp>(l, i, one));
-        }
-        i = nb.create<arith::SelectOp>(l, here, moved, i);
+        here = here ? nb.create<arith::OrIOp>(l, here, match).getResult()
+                    : match;
       }
-      idx.push_back(i);
+      idx.push_back(nb.create<arith::SelectOp>(l, here, moved, i));
     }
     return nb.create<tensor::ExtractOp>(l, source, idx).getResult();
   };
@@ -1206,7 +1236,7 @@ Data emitGrad(OpBuilder &b, Location loc, GradOp op, Data x, bool adjoint) {
         ArrayRef<AffineMap>{smallMap, fullMap}, iterators,
         [&](OpBuilder &nb, Location l, ValueRange args) {
           nb.create<linalg::YieldOp>(
-              l, difference(nb, l, neighbour(nb, l), args[0]));
+              l, difference(nb, l, neighbour(nb, l, args[0]), args[0]));
         });
     return Data(generic.getResult(0), large);
   }
@@ -1217,7 +1247,7 @@ Data emitGrad(OpBuilder &b, Location loc, GradOp op, Data x, bool adjoint) {
       loc, TypeRange{init.getType()}, ValueRange{source}, ValueRange{init},
       ArrayRef<AffineMap>{fullMap, smallMap}, iterators,
       [&](OpBuilder &nb, Location l, ValueRange args) {
-        Value term = difference(nb, l, neighbour(nb, l), args[0]);
+        Value term = difference(nb, l, neighbour(nb, l, args[0]), args[0]);
         nb.create<linalg::YieldOp>(l, emitSum(nb, l, args[1], term, elem));
       });
   return Data(generic.getResult(0), small);

@@ -164,7 +164,21 @@ each contribution. Larger requests give per-term unions for halo planning.
 Feed each region separately into the preceding operation to compose reach.
 Actual masks, zero weights and cancellation may reduce this footprint.
 Invalid descriptions return `nullopt` separately from valid empty reads.
-This internal analysis has no MLIR lowering or runtime consumer yet.
+
+The existing `mri.grad` lowering in `LowerToLinalg.cpp` uses the same
+`periodicShift` calculation as the region analysis for each static
+positive axis. Duplicate channels share wrap arithmetic and keep their
+separate contributions in the original order. If every selected axis
+is statically singleton, the current scalar supplies both operands of
+the difference. Keeping the subtraction preserves the behavior of
+non-finite inputs. Dynamic extents still wrap inside the loop.
+
+With a built `mrlang-opt`, run
+`pytest compiler/test/test_lowering.py::test_periodic_gradient_channels`
+to check the generated Linalg and compare compiled CPU forward, adjoint
+and normal products to the independent denotation. This integration
+covers periodic unit differences only. Lowering an arbitrary `Stencil`
+or choosing a schedule from its full tile reach remains future work.
 
 Run `python compiler/test/test_local_stencil.py` with g++ and UBSan.
 The test expands small tiles and compares the resulting reads with the
