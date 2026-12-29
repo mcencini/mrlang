@@ -246,7 +246,8 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms, bool ahead = fals
       }
     act(Whole{static_cast<cx *>(w)});
   };
-  // act(the point of a derivative, that of its second part)
+  // act(the point of a derivative, that of its second part): the shrinkage's argument,
+  // or in halves its result, whose zeros say which entries it took all of
   auto points = [](const Op &o, auto act) {
     if (o.unit > 0) {
       auto halved = [](const void *p, double u) {
@@ -388,9 +389,10 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms, bool ahead = fals
         if (dual)
           v.combine(false, 1, dual, out, o.size);
         points(o, [&](auto p, auto q) {
-          v.tangent(z, p, o.t, 0, *o.layout, -1);
+          const double t = o.t, s = o.ratio * o.t;
+          v.tangent(z, p, t, o.unit > 0 ? t : 0, *o.layout, -1);
           if (o.second)
-            v.tangent(z + o.split, q, o.ratio * o.t, 0, *o.second, -1);
+            v.tangent(z + o.split, q, s, o.unit > 0 ? s : 0, *o.second, -1);
         });
         if (dual)
           v.combine(true, -1, out, dual, o.size);
@@ -484,9 +486,10 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms, bool ahead = fals
         most = std::max(most, o.t);
         points(o, [&](auto p, auto q) {
           held_in(o, buffers[o.in[0]], [&](auto w) {
-            v.leaning(w, p, o.t, *o.layout, Keep<cx>{f, o.part ? 0 : o.size});
+            v.leaning(w, p, o.t, o.unit > 0, *o.layout, Keep<cx>{f, o.part ? 0 : o.size});
             if (o.second)
-              v.leaning(w + o.split, q, o.ratio * o.t, *o.second, Keep<cx>{f + o.size, o.size});
+              v.leaning(w + o.split, q, o.ratio * o.t, o.unit > 0, *o.second,
+                        Keep<cx>{f + o.size, o.size});
           });
         });
         break;

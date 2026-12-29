@@ -852,10 +852,10 @@ def _fixed(prior) -> bool:
     return _library_prior(prior) and all(map(still, vars(prior).values()))
 
 
-def _linear_prox(prior, prox, point, light=False):
+def _linear_prox(prior, prox, point, step=None):
     """The derivative of a proximal step at ``point``, twice: what a solver
-    takes in its place for the gradient, and for forward mode.  ``light``: that of a
-    soft threshold keeps the point in halves."""
+    takes in its place for the gradient, and for forward mode.  ``step``: that of a
+    soft threshold, which is applied to ``point`` in place and kept in halves."""
     from . import priors as P
 
     if type(prior) in (P.L1, P.TotalVariation):
@@ -864,12 +864,15 @@ def _linear_prox(prior, prox, point, light=False):
             joint = prior._joint(point.dim())
         where = prior._on_device(point.device).where
         point = point.detach().contiguous()
-        native = P.Tangent(point, plain(prior.weight), joint, where, light)
+        if step is not None:
+            t = plain(prior.weight) * step
+            point = soft_threshold(point, t, joint, where)
+        native = P.Tangent(point, plain(prior.weight), joint, where, step)
         return native, native
     if type(prior) is P.TotalGeneralizedVariation:
         point = point.detach().contiguous()
         steps = [
-            (len(v), _linear_prox(p, None, v, light)[0])
+            (len(v), _linear_prox(p, None, v, step)[0])
             for v, p in prior._parts(point.shape)._each(point)
         ]
         native = P.Parts(*steps)
@@ -911,8 +914,8 @@ def _added(g, x, out):
 
 
 def _light(point) -> bool:
-    """Whether a derivative keeps this point of a split in halves, as the steps of a
-    tape do (``_tape._lighter``)."""
+    """Whether a derivative keeps what it needs of this split in halves, as the steps
+    of a tape do (``_tape._lighter``)."""
     known = point.dtype == torch.complex64 and _native.library(point) is not None
     return known and _native.halves()
 
@@ -1654,8 +1657,8 @@ def _admm_solution(x, u, rho, normal, b, priors, G, vectors, how):
     for g, (prior, at, point), v in zip(G, parts, p, strict=True):
         # Of the size of one array; no gradient of the step's weight reads it again.
         alone = v is None and type(g) in (Gradient, Strained)
-        light = large and alone and _light(point())
-        linear.append(_linear_prox(prior, at, point(), light))
+        step = 1.0 / rho if large and alone and _light(point()) else None
+        linear.append(_linear_prox(prior, at, point(), step))
     u.clear()  # the caller's list: a point in halves lets go of the whole one
     parts = [prior for prior, *_ in parts]
     real = None if any(g is None for g in G) else real_images(normal)

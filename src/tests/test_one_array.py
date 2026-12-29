@@ -288,9 +288,13 @@ def test_the_derivative_of_a_shrinkage(dtype, where, cards, monkeypatch):
             assert float((u[0] - w[0]).norm()) < 2 * bound * float(b.norm())
             if g is None or dtype == torch.complex128:
                 continue
-            # The same from a point in halves, which each operation reads as it lies.
-            half = P.Tangent(point, weight, joint, light=True)
-            assert half.kept.dtype == torch.float16 and rel(half.point, point) < 5e-4
+            # The same from what the shrinkage made of the point, in halves, which each
+            # operation reads as it lies.
+            z = _solvers.soft_threshold(point.clone(), weight * 2.0, joint)
+            half = P.Tangent(z, weight, joint, after=2.0)
+            assert half.kept.dtype == torch.float16
+            on = (z != 0).expand_as(point)
+            assert rel(half.point[on], point[on]) < 5e-4 and not half.point[~on].any()
             with monkeypatch.context() as m:
                 if where == "card":
                     m.setattr(_native, "solver_library", lambda _, w=False: cards[w])

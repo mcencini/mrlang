@@ -223,7 +223,7 @@ template <bool Pairs, class F, class W> __global__ void k_shrunk(F f, W w, real 
 
 /// See Cpu::leaning.
 template <class F, class W, class P>
-__global__ void k_leaning(F f, W w, P p, real t, Layout l) {
+__global__ void k_leaning(F f, W w, P p, real t, bool after, Layout l) {
   const int64_t n = l.kept[0] * l.kept[1];
   EACH(i, n) {
     const int64_t at = place(l, i);
@@ -233,8 +233,8 @@ __global__ void k_leaning(F f, W w, P p, real t, Layout l) {
       m += square<real>(a);
       d += dot<real>(a, w[at + o]);
     }
-    const real size = sqrt(m), own = t * l.factor(at);
-    const bool on = size > own;
+    const real length = sqrt(m), own = t * l.factor(at), size = after ? length + own : length;
+    const bool on = length > 0 && size > own;
     const cx c = {on ? 1 - own / size : real(0), on ? own / size * d / m : real(0)};
     JOINT(o, l) f(at + o, c);
   }
@@ -526,8 +526,9 @@ struct Cuda : Passes<Cuda> {
     k_shrunk<true, F, W>
         <<<blocks(l.kept[0] * l.kept[1]), WIDTH, 0, stream>>>(f, w, real(t), l);
   }
-  template <class W, class P, class F> void leaning(W w, P p, double t, const Layout &l, F f) {
-    k_leaning<<<blocks(l.kept[0] * l.kept[1]), WIDTH, 0, stream>>>(f, w, p, real(t), l);
+  template <class W, class P, class F>
+  void leaning(W w, P p, double t, bool after, const Layout &l, F f) {
+    k_leaning<<<blocks(l.kept[0] * l.kept[1]), WIDTH, 0, stream>>>(f, w, p, real(t), after, l);
   }
   template <class P> void near(P pass, const Grid &grid, int64_t n, int slot) {
     double *parts = P::Out ? at(slot) : nullptr;
