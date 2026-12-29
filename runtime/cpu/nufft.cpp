@@ -24,7 +24,6 @@
 // so the two share one pool.
 
 #include <algorithm>
-#include <cmath>
 #include <complex>
 #include <cstdint>
 #include <memory>
@@ -361,14 +360,14 @@ int transform(Handle *h, const MrlangTransform &how) {
 // caller's (called.cuh).
 int gathered(void *self, const void *weights, const void *row, int64_t, const void *grid,
              void *samples, int add, void *) {
-  if (weights || row || add)
+  if (weights || row || add || !static_cast<const Handle *>(self)->plan)
     return 1;
   return mrlang_steps::read(*static_cast<const Handle *>(self), grid, samples);
 }
 
 int spread(void *self, const void *weights, const void *row, int64_t, const void *samples,
            void *grid, void *) {
-  if (weights || row)
+  if (weights || row || !static_cast<const Handle *>(self)->plan)
     return 1;
   return mrlang_steps::spread(*static_cast<const Handle *>(self), samples, grid);
 }
@@ -440,22 +439,10 @@ void mrlang_cpu_nufft_destroy(void *handle) {
   delete h;
 }
 
-// Before the first transform: the samples on a grid whose middle is k = 0, that of a centred
-// FFT, which is what a product of passes has (`mrlang_cpu_nufft_samples`).
-MRLANG_EXPORT
-void mrlang_cpu_nufft_centre(void *handle) {
-  auto *h = static_cast<Handle *>(handle);
-  const double turn = 2 * M_PI;
-  for (std::vector<float> *at : {&h->x, &h->y, &h->z})
-    for (float &k : *at) {
-      const double by = double(k) + M_PI; // half a grid on, and back into it
-      k = float(by - turn * std::floor(by / turn + 0.5));
-    }
-}
-
 // What a product of passes is told of the samples: how they are read and spread, and the
-// grid.  `lines`, if any: the kernel's transform along each axis, z first, at 0 to n / 2 steps
-// from the middle, one axis after the other.
+// grid.  FINUFFT has k = 0 in its middle, where a centred transform has it; the signs that take
+// it there from a transform that is not are left out of `lines`, the kernel's transform along
+// each axis, z first, at 0 to n / 2 steps from the middle, one axis after the other.
 MRLANG_EXPORT
 int mrlang_cpu_nufft_samples(void *handle, MrlangSamples *to, float *lines) {
   auto *h = static_cast<Handle *>(handle);
@@ -466,7 +453,7 @@ int mrlang_cpu_nufft_samples(void *handle, MrlangSamples *to, float *lines) {
   *to = {h, gathered, spread, h->count, {steps.grid[2], steps.grid[1], steps.grid[0]}, nullptr, nullptr, nullptr};
   for (int d = h->dim - 1; lines && d >= 0; --d)
     for (int64_t i = 0; i <= h->modes[d] / 2; ++i)
-      *lines++ = 1.f / steps.inverse[d][h->modes[d] / 2 - i];
+      *lines++ = (i & 1 ? -1.f : 1.f) / steps.inverse[d][h->modes[d] / 2 - i];
   return 0;
 }
 

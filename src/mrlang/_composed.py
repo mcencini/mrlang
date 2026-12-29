@@ -329,10 +329,10 @@ def _folded(f, device, held: list, adjoint: bool) -> list[list[int]] | None:
 
 
 def _off_grid(f, device, held: list, adjoint: bool) -> list[list[int]] | None:
-    """Samples off the grid: the image over the kernel's transform, filled up with zeros to
-    a finer grid and transformed, an axis after the other, and only then what is no factor
-    of its own, reading the samples from there (``Factor::GATHER``, ``CALLED``).  Then a
-    basis as in ``_gathered``, and the weights of the samples."""
+    """Samples off the grid: the image over the kernel's transform, filled up with zeros
+    to a finer grid and transformed, an axis after the other, and only then what is no
+    other factor, reading the samples from there (``Factor::GATHER``, ``CALLED``).  Then
+    a basis as in ``_gathered``, and the weights of the samples."""
     from ._autograd import live
     from ._gridded import correction
 
@@ -369,13 +369,14 @@ def _off_grid(f, device, held: list, adjoint: bool) -> list[list[int]] | None:
         weights = _laid(held[-1], fine)
         out.append(_record(WEIGHTS, adjoint, fine, fine, weights=weights))
         along = [int(b == a) for b in range(len(fine))]
-        out.append(_record(TRANSFORM, adjoint, fine, fine, flags=CENTRED, axes=along))
-    held.append(points)
+        given = {"flags": CENTRED, "axes": along}
+        out.append(_record(TRANSFORM, adjoint, fine, fine, **given))
+    held += [f._points, points]
     given = {"flags": CALLED, "weights": (ctypes.addressof(points.told), axes, [])}
     shapes, shape = (fine, (*lead, *made)), (*f.batch, *made)
     out.append(_record(GATHER, adjoint, *shapes, **given, axis=front))
     if basis is not None:
-        each = basis.detach().conj().resolve_conj()
+        each = basis.detach().resolve_conj()
         if len(f.samples) <= 3:
             each = each.reshape(*some, *[1] * (axes - len(f.samples)), *each.shape[1:])
             each = each.reshape(*each.shape, *[1] * (axes + 1 - each.dim()))
@@ -391,8 +392,8 @@ def _off_grid(f, device, held: list, adjoint: bool) -> list[list[int]] | None:
 
 
 def _basis(out: list, held: list, adjoint: bool, batch: int, shape) -> None:
-    """The sum over coefficients, which lie behind ``batch`` axes, each times the last of
-    ``held``, its basis' conjugates with that axis in front of ``shape``."""
+    """The sum over coefficients, which lie behind ``batch`` axes, each times the last
+    of ``held``: its basis, with that axis in front of ``shape``."""
     some = held[-1].shape[:1]
     turned, images = (*some, *shape), (*shape[:batch], *some, *shape[batch:])
     first = (batch, *range(batch), *range(batch + 1, len(images)))
@@ -401,7 +402,9 @@ def _basis(out: list, held: list, adjoint: bool, batch: int, shape) -> None:
         out.append(_record(ORDER, False, turned, images, axes=order))
     else:
         out.append(_record(ORDER, False, images, turned, axes=first))
-    weights = _laid(held[-1], turned)
+    # The other way about the numbers would be conjugates: they are said to be, and are not.
+    at, number, strides = _laid(held[-1], turned)
+    weights = at, 1 if number == 0 else number, strides
     out.append(_record(WEIGHTS, not adjoint, shape, turned, weights=weights))
 
 
@@ -439,7 +442,7 @@ def _gathered(f, device, held: list, adjoint: bool) -> list[list[int]] | None:
     out = [_record(GATHER, adjoint, *shapes, weights=given, axis=front)]
     ones, shape = [1] * back, (*batch, *made)
     if basis is not None:
-        each = basis.T.conj().resolve_conj()
+        each = basis.T.resolve_conj()
         if axes == 1:
             each = each[:, :, None].expand(-1, -1, count // frames)
             each = each.reshape(*some, *[1] * len(batch), count, *ones)

@@ -267,7 +267,6 @@ def nufft_library(kind: str = "cpu") -> ctypes.CDLL:
             )
             sense = lib.mrlang_cpu_nufft_sense
             sense.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-            lib.mrlang_cpu_nufft_centre.argtypes = [ctypes.c_void_p]
             lib.mrlang_cpu_nufft_samples.argtypes = [ctypes.c_void_p] * 3
             lib.mrlang_cpu_nufft_set_memory(
                 ctypes.cast(shared.mrlang_take, ctypes.c_void_p),

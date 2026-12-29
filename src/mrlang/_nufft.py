@@ -293,8 +293,7 @@ class _Points:
         return self.framed or None
 
     def centred(self) -> _Centred:
-        """These samples for a product of passes, on a processor.  The plan is one more,
-        but only a plan that runs holds more than the coordinates."""
+        """These samples for a product of passes, on a processor."""
         if self.passes is None:
             self.passes = _Centred(self)
         return self.passes
@@ -386,18 +385,16 @@ class _Points:
 
 
 class _Centred:
-    """Samples on a fine grid whose middle is k = 0, that of a centred FFT: ``fine``, its
-    size, (z, y, x); ``kernel``, the transform of what spreads them, along each axis at 0,
-    1, ... steps from the middle; ``told``, how they are read and spread."""
+    """The fine grid of samples as a centred FFT has it, k = 0 in its middle: ``fine``,
+    its size, (z, y, x); ``kernel``, the transform of what spreads them, along each axis
+    at 0, 1, ... steps from the middle; ``told``, how they are read and spread, for as
+    long as ``points`` lives."""
 
     def __init__(self, points: _Points) -> None:
-        self.points = points = type(points)(*points.given)
-        lib, spatial = points.lib, points.given[1]
-        lib.mrlang_cpu_nufft_centre(points.handle)
-        self.told, sizes = SamplesOfGrid(), [n // 2 + 1 for n in spatial]
-        lines = torch.empty(sum(sizes))
-        told = ctypes.byref(self.told)
-        if lib.mrlang_cpu_nufft_samples(points.handle, told, lines.data_ptr()):
+        spatial, self.told = points.given[1], SamplesOfGrid()
+        sizes = [n // 2 + 1 for n in spatial]
+        lines, told = torch.empty(sum(sizes)), ctypes.byref(self.told)
+        if points.lib.mrlang_cpu_nufft_samples(points.handle, told, lines.data_ptr()):
             raise RuntimeError(points._error().decode())
         self.fine = tuple(self.told.size)[-len(spatial) :]
         self.kernel = lines.split(sizes)
