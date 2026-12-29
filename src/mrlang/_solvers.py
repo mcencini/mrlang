@@ -150,7 +150,7 @@ def cg(
     ``x0`` gets no gradient. With a positive real scalar ``lam``, second
     derivatives in ``b`` and ``lam`` are available for fixed linear operators.
     For complex images on the solve device, this also covers learned
-    full-precision Multiply, Diagonal, Coils and unpacked Mix weights in
+    full-precision Multiply, Diagonal, Coils, Matrices and unpacked Mix weights in
     recorded sums and products. Leading batch axes share the weights.
     Recording the gradient keeps intermediate factor images for every entry.
     These derivatives assume converged solves. Other trainable operators,
@@ -294,7 +294,7 @@ def _weighted_normal(normal):
     Autograd accumulates their partials onto shared tensors. Fixed factors
     keep using their ordinary operator calls.
     """
-    from ._linop import Coils, Diagonal, Mix, Multiply, _Adjoint
+    from ._linop import Coils, Diagonal, Matrices, Mix, Multiply, _Adjoint
 
     weights = []
 
@@ -325,7 +325,9 @@ def _weighted_normal(normal):
         if type(factor) is Mix:
             if factor.packed:
                 return None
-        elif type(factor) not in (Multiply, Diagonal, Coils) or factor.pairs:
+        elif type(factor) is not Matrices and (
+            type(factor) not in (Multiply, Diagonal, Coils) or factor.pairs
+        ):
             return None
         weight = factor.__dict__.get("_live")
         if (
