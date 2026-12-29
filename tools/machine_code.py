@@ -3,6 +3,8 @@ look, and arithmetic that went missing.
 
     PYTHONPATH=src NVCC=... python tools/machine_code.py FILE.cu ... [--against REF]
 
+    ... python tools/machine_code.py NEW/lines_cuda.so --against OLD/lines_cuda.so
+
 Each file, a unit that mri-emit-lines wrote (tools/build_lines.py --emit,
 bench/traffic.py --units) or one of runtime/cuda, is compiled to the text we ship, that
 for an A40, and read back with cuobjdump. It fails where the text holds instructions of
@@ -21,11 +23,19 @@ What the older one had too is no fault then. The shared memory of a block, which
 their number too, is asked for at a launch: the emulated card of the tests records it
 (src/tests/card_on_host/cuda_lines.h, ``card_launch``). The branch for more than
 8 coefficients, which seldom runs and takes the stack, is left out. Only instructions
-are counted, not how often they run: that is bench/traffic.py. cuobjdump and nvdisasm
-come with CUDA's toolkit or from conda (-c nvidia cuda-cuobjdump cuda-nvdisasm).
+are counted, not how often they run: that is bench/traffic.py.
+
+Of two builds of a library every kernel is compared whose text differs, also those that
+a change did not mean to touch: its registers, spill and stack, some 2 s a file of text
+and 6,600 of them for the line kernels; ``--every`` takes a part.
+
+cuobjdump and nvdisasm come with CUDA's toolkit or from conda (-c nvidia cuda-cuobjdump
+cuda-nvdisasm).
 """
 
 import argparse
+import concurrent.futures
+import hashlib
 import io
 import os
 import pathlib
@@ -119,6 +129,57 @@ def machine_code(
     return kernels
 
 
+def texts(library: pathlib.Path, out: pathlib.Path) -> dict[str, pathlib.Path]:
+    """The files of text that a library carries for cards, by their content."""
+    out.mkdir()
+    dump = pathlib.Path(os.environ.get("NVCC", "nvcc")).with_name("cuobjdump")
+    run = [dump if dump.exists() else "cuobjdump", "-xptx", "all", library.resolve()]
+    subprocess.run(run, check=True, cwd=out, stdout=subprocess.DEVNULL)
+    found = {}
+    for path in sorted(out.glob("*.ptx")):
+        text = re.sub(r"^//.*\n", "", path.read_text(), flags=re.M)
+        if ".entry" in text:
+            found[hashlib.sha256(text.encode()).hexdigest()] = path
+    return found
+
+
+def translated(text: pathlib.Path) -> dict[str, dict[str, int]]:
+    """What the driver's compiler would make of a file of text, on an A40."""
+    asm = pathlib.Path(os.environ.get("NVCC", "nvcc")).with_name("ptxas")
+    run = [asm if asm.exists() else "ptxas", "-arch=sm_86", "-v", text, "-o"]
+    done = subprocess.run([*run, os.devnull], capture_output=True, text=True)
+    if done.returncode:
+        sys.exit(f"{text.name}: {done.stderr}")
+    return reported(done.stderr + done.stdout)
+
+
+def libraries(new: pathlib.Path, old: pathlib.Path, every: int, work) -> int:
+    """Compare the kernels of two builds; how many became worse."""
+    now, before = texts(new, work / "now"), texts(old, work / "before")
+    changed = [p for made, p in now.items() if made not in before]
+    entry = re.compile(r"\.entry (\w+)")
+    names = {n for p in changed[::every] for n in entry.findall(p.read_text())}
+    # Where they lie there: files have other numbers, and some kernels lie in many.
+    others, wanted = [], set(names)
+    for path in before.values():
+        if here := wanted & {*entry.findall(path.read_text())}:
+            others.append(path)
+            wanted -= here
+    with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
+        has = [*pool.map(translated, changed[::every])]
+        had = {k: v for made in pool.map(translated, others) for k, v in made.items()}
+    print(f"{new.name}: {len(changed)} of {len(now)} files of text differ", end="")
+    print(f", {len(has)} looked at, {len(names - {*had})} kernels are new")
+    bad = 0
+    for name, what in sorted({k: v for made in has for k, v in made.items()}.items()):
+        none = dict.fromkeys(KINDS, 0)
+        said = faults(none | what, none | had[name]) if name in had else []
+        bad += len(said)
+        for one in said:
+            print(f"  {readable(name)}\n    FAULT: {one}")
+    return bad
+
+
 def sources(ref: str | None, out: pathlib.Path) -> pathlib.Path:
     """``runtime`` as it is, or was at a commit, without the branch for any rank."""
     if ref:
@@ -171,12 +232,18 @@ def faults(now: dict, before: dict | None) -> list[str]:
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__.partition("\n\n")[0])
     p.add_argument("unit", nargs="+", type=pathlib.Path)
-    p.add_argument("--against", metavar="REF", help="a commit whose headers to compare")
+    p.add_argument("--against", metavar="REF", help="a commit, or an older library")
+    p.add_argument(
+        "--every", type=int, default=1, help="of a library's files each N-th"
+    )
     p.add_argument("--all", action="store_true", help="kernels without a fault as well")
     p.add_argument("--part", type=int, help="only this part of units that have parts")
     a = p.parse_args()
     lines, bad = pathlib.Path("runtime", "cuda", "lines"), 0
     with tempfile.TemporaryDirectory() as work:
+        if a.unit[0].suffix == ".so":
+            old = pathlib.Path(a.against or p.error("--against: another library"))
+            return bool(libraries(a.unit[0], old, a.every, pathlib.Path(work)))
         new, old = pathlib.Path(work, "new"), pathlib.Path(work, "old")
         sources(None, new)
         if a.against:

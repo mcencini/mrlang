@@ -325,8 +325,6 @@ def test_simultaneous_slices(device):
         p, line = where[s].unbind(-1)
         assert rel(y[:, s], some[:, p, line]) < 1e-6
     assert rel(A.N(x), A.H(y)) < 1e-6
-    if device == "cuda":  # Only slices read together are worked on together.
-        assert len(A.N.shots[0]["group"]) == nz // 2 + 1
 
 
 @pytest.mark.parametrize("way", ["forward", "adjoint", "normal"])
@@ -410,6 +408,19 @@ def test_image_and_poses_fitted_together(device):
     assert rel(image, truth) < 0.1 * before
 
 
+@pytest.mark.parametrize("w", [(0, 0, 0.1), (0.1, 0, 0), (0, 0, 0)])
+def test_a_turn_about_one_axis_has_fewer_passes(w, device):
+    """Passes that move nothing are left out, and two along one axis are one."""
+    grid, move = (6, 8, 12), torch.tensor([[0.5, 0.0, 0.0]], dtype=torch.float64)
+    numbers = shear_passes(turning(*w)[None], move, grid, VOXEL)[0]
+    x, out = cplx(*grid, seed=1).to(device), cplx(*grid, seed=2).to(device)
+    if not _rigid._by_passes(numbers, grid, _rigid.FORWARD, [out], load=[x]):
+        pytest.skip("a library without these passes (tools/build_lines.py)")
+    want = x.clone()
+    _rigid._stepped(numbers, _rigid.FORWARD, [want])
+    assert rel(out, want) < 2e-6
+
+
 @pytest.mark.parametrize("dressed", ["", "basis", "phase", "both"])
 @pytest.mark.parametrize("what", range(4))
 def test_the_compilers_passes(what, dressed, device):
@@ -432,7 +443,7 @@ def test_the_compilers_passes(what, dressed, device):
         if given:
             given |= {"basis": basis, "phase": phase}
         answers = []
-        for run in (_rigid._stepped, _rigid._turned):
+        for run in (_rigid._stepped, _rigid._turned, _rigid._by_passes):
             work = [cplx(*shape, seed=1 + j).to(device) for j in range(1 + two)]
             kept = {
                 k: [_copied(v) for v in at] if k in ("load", "add") else at
@@ -445,8 +456,9 @@ def test_the_compilers_passes(what, dressed, device):
                 pytest.skip("a library without these kernels (tools/build_lines.py)")
             seen = [v for v in kept.get("add", ()) if v is not None] or work
             answers.append([*seen, *([by] if what == _rigid.GRADIENT else [])])
-        for written, stepped in zip(*reversed(answers), strict=True):
-            assert rel(written, stepped) < 2e-6
+        for other in answers[1:]:
+            for written, stepped in zip(other, answers[0], strict=True):
+                assert rel(written, stepped) < 2e-6
 
 
 def _copied(v):

@@ -647,7 +647,10 @@ struct odd {
 	{
 		const unsigned m = M ? M : factor, h = m / 2;
 		const cplx first = take(0);
-		cplx even[HALF], uneven[HALF], all = first;
+		/* Zeros first: what is left as it was, of a smaller factor, is kept by the compiler from
+		 * one round of every loop around this to the next, 60 registers of a kernel that goes
+		 * over coils.  Up to 368 bytes a thread were on its stack, and 24 are left (nvcc). */
+		cplx even[HALF] = {}, uneven[HALF] = {}, all = first;
 
 		MRLANG_UNROLL
 		for (unsigned t = 0; t < HALF; t++) {
