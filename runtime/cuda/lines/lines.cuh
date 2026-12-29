@@ -291,13 +291,22 @@ struct Last {
 	unsigned size[MRLANG_LAST_AXES] = {}, stride[MRLANG_LAST_AXES] = {};
 	float times[MRLANG_LAST_AXES] = {};	/* with rho */
 
-	/* The neighbours of entry g along axis K < `rank`.  No loop over the axes: an array in
-	 * a struct that is asked at a running place moves to the stack, with the struct. */
+	/* Where entry g is along axis K < `rank`.  No loop over the axes: an array in a struct
+	 * that is asked at a running place moves to the stack, with the struct. */
 	template <unsigned K>
-	MRLANG_DEVICE void beside(size_t g, cplx* ahead, cplx* behind) const
+	MRLANG_DEVICE unsigned place(size_t g) const
 	{
 		const unsigned k = K;
-		const unsigned n = size[k], c = (unsigned)(p + g - whole) / stride[k] % n;
+
+		return (unsigned)(p + g - whole) / stride[k] % size[k];
+	}
+
+	/* The neighbours along that axis of entry g, which is at place c of it. */
+	template <unsigned K>
+	MRLANG_DEVICE void beside(size_t g, unsigned c, cplx* ahead, cplx* behind) const
+	{
+		const unsigned k = K;
+		const unsigned n = size[k];
 		const int64_t by = stride[k];
 
 		*ahead = p[(int64_t)g + ((c + 1 < n) ? by : -(int64_t)(n - 1) * by)];
@@ -321,7 +330,7 @@ struct Last {
 
 		cplx ahead, behind;
 
-		beside<K>(g, &ahead, &behind);
+		beside<K>(g, place<K>(g), &ahead, &behind);
 		return bent<K>(a, ahead, behind, v);
 	}
 
