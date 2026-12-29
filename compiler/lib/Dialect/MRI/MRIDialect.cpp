@@ -336,6 +336,35 @@ LogicalResult DwtOp::verify() {
 }
 
 //===----------------------------------------------------------------------===//
+// mri.stencil
+//===----------------------------------------------------------------------===//
+
+LogicalResult StencilOp::verify() {
+  RankedTensorType grid = getType().getDomain();
+  if (grid != getType().getCodomain() || !grid.hasStaticShape() ||
+      !grid.getRank() || llvm::is_contained(grid.getShape(), 0))
+    return emitOpError("needs matching nonempty static grids");
+  Type elem = grid.getElementType();
+  auto complex = dyn_cast<ComplexType>(elem);
+  Type real = complex ? complex.getElementType() : elem;
+  if (!real.isF32() && !real.isF64())
+    return emitOpError("needs real or complex f32 or f64 data");
+  auto weights = cast<RankedTensorType>(getWeights().getType());
+  if (weights.getElementType() != elem && weights.getElementType() != real)
+    return emitOpError("weights must match the field or its real component");
+  size_t rank = grid.getRank();
+  if (getPeriodic().size() != rank)
+    return emitOpError("needs one periodic flag per grid axis");
+  if (getOffsets().empty() || getOffsets().size() % rank)
+    return emitOpError("needs complete nonempty offset vectors");
+  if (!weights.getRank() ||
+      weights.getDimSize(0) != static_cast<int64_t>(getOffsets().size() / rank) ||
+      (weights.getRank() != 1 && weights.getShape().drop_front() != grid.getShape()))
+    return emitOpError("weights must have shape (terms) or (terms, grid)");
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
 // mri.grad
 //===----------------------------------------------------------------------===//
 

@@ -550,7 +550,7 @@ def differences(cases, level: str, meant: str | None = None, build=None) -> dict
             n,
             [w.x, *w.values],
             tuple(w.onto),
-            np.complex128 if w.double else np.complex64,
+            w.x.dtype.type,  # input and output use the same scalar type
         )
         for n, w in zip(names, cases, strict=True)
     ]

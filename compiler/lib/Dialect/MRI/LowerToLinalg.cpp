@@ -1127,6 +1127,82 @@ Data emitDwt(OpBuilder &b, Location loc, DwtOp op, Data x, bool adjoint) {
   return Data(generic.getResult(0), sizes);
 }
 
+/// A translation or its partial inverse. Even when a zero-exterior term
+/// is absent, any speculative extract must use a valid coordinate.
+Value offsetIndex(OpBuilder &b, Location loc, Value i, int64_t n, int64_t d,
+                  bool periodic, Value &valid) {
+  if (!d)
+    return i;
+  auto index = [&](int64_t v) { return b.create<arith::ConstantIndexOp>(loc, v); };
+  Value inside = b.create<arith::CmpIOp>(
+      loc, d > 0 ? arith::CmpIPredicate::ult : arith::CmpIPredicate::uge, i,
+      index(d > 0 ? n - d : -d));
+  Value shifted = b.create<arith::AddIOp>(loc, i, index(d));
+  Value other;
+  if (periodic) {
+    other = b.create<arith::AddIOp>(loc, i, index(d > 0 ? d - n : d + n));
+  } else {
+    other = index(0);
+    valid = valid ? b.create<arith::AndIOp>(loc, valid, inside).getResult()
+                  : inside;
+  }
+  return b.create<arith::SelectOp>(loc, inside, shifted, other);
+}
+
+/// One parallel gather in either direction. Capture the source separately
+/// from the output so that a neighbouring read cannot be overwritten.
+Data emitStencil(OpBuilder &b, Location loc, StencilOp op, Data x, bool adjoint) {
+  x = settle(b, loc, x);
+  auto grid = op.getType().getDomain();
+  Type elem = grid.getElementType();
+  unsigned rank = grid.getRank();
+  auto direction = adjoint ? stencil::Direction::Adjoint
+                           : stencil::Direction::Forward;
+  bool varying = cast<RankedTensorType>(op.getWeights().getType()).getRank() > 1;
+  auto offsets = op.getOffsets();
+  auto periodic = op.getPeriodic();
+  refine(b, x.sizes, grid);
+  Value init = b.create<tensor::EmptyOp>(loc, x.sizes, elem);
+  SmallVector<utils::IteratorType> iterators(rank, utils::IteratorType::parallel);
+  auto generic = b.create<linalg::GenericOp>(
+      loc, TypeRange{init.getType()}, ValueRange{}, ValueRange{init},
+      ArrayRef<AffineMap>{b.getMultiDimIdentityMap(rank)}, iterators,
+      [&](OpBuilder &nb, Location l, ValueRange) {
+        SmallVector<Value> point;
+        for (unsigned a = 0; a < rank; ++a)
+          point.push_back(nb.create<linalg::IndexOp>(l, a));
+        Value sum = emitZero(nb, l, elem);
+        for (size_t t = 0; t < offsets.size() / rank; ++t) {
+          SmallVector<Value> from;
+          Value valid;
+          for (unsigned a = 0; a < rank; ++a) {
+            int64_t n = grid.getDimSize(a);
+            auto mode = periodic[a] ? stencil::Boundary::Periodic
+                                    : stencil::Boundary::Zero;
+            int64_t d = stencil::displacement(offsets[t * rank + a], n, mode,
+                                              direction);
+            if (d == n || d == -n)
+              break;
+            from.push_back(offsetIndex(nb, l, point[a], n, d, periodic[a], valid));
+          }
+          if (from.size() != rank)
+            continue;
+          SmallVector<Value> at{nb.create<arith::ConstantIndexOp>(l, t)};
+          if (varying)
+            llvm::append_range(at, adjoint ? from : point);
+          Value w = nb.create<tensor::ExtractOp>(l, op.getWeights(), at);
+          Value v = nb.create<tensor::ExtractOp>(l, x.value, from);
+          Value term = emitProduct(nb, l, w, v, elem, adjoint);
+          Value next = emitSum(nb, l, sum, term, elem);
+          // Skip the contribution itself, even if a dummy load read a NaN.
+          sum = valid ? nb.create<arith::SelectOp>(l, valid, next, sum).getResult()
+                      : next;
+        }
+        nb.create<linalg::YieldOp>(l, sum);
+      });
+  return Data(generic.getResult(0), x.sizes);
+}
+
 /// mri.grad.  Both directions read a neighbour along an axis that depends
 /// on the leading index, so the neighbour is fetched with tensor.extract
 /// inside the pass; the pass must not write into the buffer it reads.
@@ -1162,8 +1238,10 @@ Data emitGrad(OpBuilder &b, Location loc, GradOp op, Data x, bool adjoint) {
     if (channels[d].empty()) {
       int64_t n = domain.getDimSize(d);
       // An empty grid executes no iterations. Never take a remainder by zero.
-      steps[d] = n > 0 ? stencil::periodicShift(1, n, direction)
-                       : (adjoint ? -1 : 1);
+      steps[d] = n > 0
+                     ? stencil::displacement(1, n, stencil::Boundary::Periodic,
+                                             direction)
+                     : (adjoint ? -1 : 1);
       if (steps[d]) {
         extents[d] = getValueOrCreateConstantIndexOp(b, loc, small[d]);
         local = false;
@@ -1612,6 +1690,8 @@ Data emitApply(OpBuilder &b, Location loc, Value linop, Data x, bool adjoint,
     return emitPad(b, loc, op, x, adjoint);
   if (auto op = dyn_cast_or_null<FoldOp>(def))
     return emitFold(b, loc, op, x, adjoint);
+  if (auto op = dyn_cast_or_null<StencilOp>(def))
+    return emitStencil(b, loc, op, x, adjoint);
   if (auto op = dyn_cast_or_null<GradOp>(def))
     return emitGrad(b, loc, op, x, adjoint);
   if (auto op = dyn_cast_or_null<MixOp>(def))
