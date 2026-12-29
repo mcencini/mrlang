@@ -901,6 +901,31 @@ class Choice:
         return self.slabs == 1 and not self.host and not self.input_on_host
 
 
+class Passes:
+    """The passes of a product that could go in slabs.  They hold little by themselves,
+    so only what the user sets by hand is asked: entries of a slab, a budget, or
+    another device for the arithmetic."""
+
+    def __init__(self, split: Split, work: int) -> None:
+        most = max(math.prod(f.oshape) for f in split.core)
+        self.work, self.least = work, 8 * most // split.count  # a slab of one entry
+
+    def whole(self, device: torch.device) -> bool:
+        s = _SETTINGS.get()
+        if s.slab is not None:
+            return False
+        if s.device and _device(torch.device(s.device)) != _device(device):
+            return False
+        return s.budget is None or self.work <= max(s.budget, self.least)
+
+
+def whole(split: Split | Passes, device: torch.device) -> bool:
+    """Whether what ``split`` divides runs in one go now."""
+    if type(split) is Passes:
+        return split.whole(device)
+    return choose(split, device).whole
+
+
 def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choice:
     s = _SETTINGS.get()
     input_device = _device(input_device)

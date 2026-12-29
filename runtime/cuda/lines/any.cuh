@@ -519,6 +519,13 @@ struct AnyLine {
 		out.adds = (i > 0) ? b.out.adds : out.adds;
 	}
 
+	/* To where the `i`-th begins of those that `b` is the second of, with items of its own. */
+	MRLANG_DEVICE void move(const AnyLine& b, size_t i)
+	{
+		in.go(b.in, i);
+		out.go(b.out, i);
+	}
+
 	/* From the place alone. */
 	MRLANG_DEVICE cplx load(size_t g) const
 	{
@@ -753,6 +760,7 @@ struct AnyGathering {
 
 	void beside(const AnyGathering& b) { line.beside(b.line); }
 	MRLANG_DEVICE void go(const AnyGathering& b, size_t i) { line.go(b.line, i); }
+	MRLANG_DEVICE void move(const AnyGathering& b, size_t i) { line.move(b.line, i); }
 };
 
 template <int AX> using AnyFalling = AnyGathering<AX, true, false>;
@@ -1865,6 +1873,29 @@ struct Many {
 	}
 };
 
+/* `Many` of which each may be the first of `coils` that write to an image of its own, `far` the
+ * first of the second one's (compose::beside).  From one to the next of each the steps are equal. */
+template <class Op>
+struct Twice : Many<Op> {
+
+	Op far;
+	bool twice;
+
+	Twice(const Many<Op>& ops, const Op& far, bool twice) : Many<Op>(ops), far(far), twice(twice) {}
+
+	MRLANG_DEVICE Op item(unsigned i, unsigned coil) const
+	{
+		if (!twice)
+			return Many<Op>::item(i + (size_t)coil * this->items);
+
+		Op op = this->a;
+
+		op.move(far, i);
+		op.go(this->b, coil);
+		return op;
+	}
+};
+
 /* Which part of which item a block does.  Where all items load one image, blocks with the same
  * places of all follow each other in a launch, so that they run at the same time: the image
  * comes from the card's memory for the first and from its cache for the others.  Else an item
@@ -1954,7 +1985,7 @@ struct hungry<Mixed<R>> : std::integral_constant<bool, (0 == R) || (R > 4)> {};
 #endif
 
 template <class Op, class L, class End>
-__global__ MRLANG_ANY_REGISTERS(Op, L) void any_strided_kernel(Geom m, L l, const cplx* table, Many<Op> ops, int fwd, unsigned T, End end)
+__global__ MRLANG_ANY_REGISTERS(Op, L) void any_strided_kernel(Geom m, L l, const cplx* table, Twice<Op> ops, int fwd, unsigned T, End end)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
 	const Together mine(blockIdx.x, gridDim.x, ops);
@@ -1964,7 +1995,7 @@ __global__ MRLANG_ANY_REGISTERS(Op, L) void any_strided_kernel(Geom m, L l, cons
 		if (c > 0)
 			__syncthreads();
 
-		const Op op = ops.item(mine.item + (size_t)c * ops.items);
+		const Op op = ops.item(mine.item, c);
 
 		strided_block(m, l, table, end.in(op, c, ops.coils), 0 != fwd, T, reinterpret_cast<cplx*>(smem),
 				mine.x, blockIdx.y, threadIdx.x, blockDim.x);
@@ -2632,8 +2663,10 @@ inline unsigned shared_threads(size_t places)
 }
 
 template <class Op, class L>
-bool launch_any_strided(const Geom& m, L l, const Many<Op>& ops, cudaStream_t stream, size_t rows, bool fwd, const Answer& answer)
+bool launch_any_strided(const Geom& m, L l, const Twice<Op>& ops, cudaStream_t stream, size_t rows, bool fwd, const Answer& answer)
 {
+	static_assert(sizeof(Geom) + sizeof(L) + sizeof(ops) + sizeof(answer) + 32 <= 4096, "more than the arguments of a launch may be");
+
 	return by_answer<Op>(answer, [&](auto end) {
 
 		using End = decltype(end);
@@ -2890,7 +2923,7 @@ bool launch_any_turn(const Cube& m, const Many<Weighing>& ops, cplx* grid, ptrdi
 
 #endif
 
-#define MRLANG_KIND_any_strided(OP, L) template bool mrlang_lines::launch_any_strided<OP, mrlang_lines::L>(const mrlang_lines::Geom&, mrlang_lines::L, const mrlang_lines::Many<OP>&, cudaStream_t, size_t, bool, const mrlang_lines::Answer&);
+#define MRLANG_KIND_any_strided(OP, L) template bool mrlang_lines::launch_any_strided<OP, mrlang_lines::L>(const mrlang_lines::Geom&, mrlang_lines::L, const mrlang_lines::Twice<OP>&, cudaStream_t, size_t, bool, const mrlang_lines::Answer&);
 #define MRLANG_KIND_any_row(OP, L) template bool mrlang_lines::launch_any_row<OP, mrlang_lines::L>(size_t, size_t, mrlang_lines::L, const mrlang_lines::Many<OP>&, cudaStream_t, bool, unsigned);
 #define MRLANG_KIND_any_round(OP, L) template bool mrlang_lines::launch_any_round<OP, mrlang_lines::L>(const mrlang_lines::Geom&, mrlang_lines::L, const mrlang_lines::Many<OP>&, cudaStream_t, size_t, const mrlang_lines::Answer&, unsigned, unsigned, bool);
 #define MRLANG_KIND_any_row_round(OP, L) template bool mrlang_lines::launch_any_row_round<OP, mrlang_lines::L>(size_t, size_t, mrlang_lines::L, const mrlang_lines::Many<OP>&, cudaStream_t, unsigned);

@@ -27,7 +27,7 @@ def system(weights, kind, dense):
     return mr.Sense(weights, mask=mask).N
 
 
-@pytest.mark.parametrize("kind", ["sum", "shared", "maps"])
+@pytest.mark.parametrize("kind", ["sum", "shared", "maps", "batched_maps"])
 @pytest.mark.parametrize("linear", [True, False])
 def test_mixed_weight_curvature(kind, linear):
     w = cplx(3, 4, 4, seed=4)
@@ -35,12 +35,13 @@ def test_mixed_weight_curvature(kind, linear):
         w = w[0, :1].abs()
     elif kind == "shared":
         w = w[0]
-    b = cplx(4, 4, seed=9)
-    c = cplx(4, 4, seed=7)
+    batch = (2,) if kind == "batched_maps" else ()
+    b = cplx(*batch, 4, 4, seed=9)
+    c = cplx(*batch, 4, 4, seed=7)
     dw = cplx(*w.shape, seed=5)
     directions = (
         dw if w.is_complex() else dw.real,
-        cplx(4, 4, seed=2),
+        cplx(*batch, 4, 4, seed=2),
         torch.tensor(0.2),
     )
 
@@ -51,7 +52,9 @@ def test_mixed_weight_curvature(kind, linear):
         normal = system(weights, kind, dense)
         if dense:
             K = normal + lam * torch.eye(16, dtype=normal.dtype)
-            x = torch.linalg.solve(K.to(rhs.dtype), rhs.flatten()).reshape_as(rhs)
+            x = torch.linalg.solve(K.to(rhs.dtype), rhs.reshape(-1, 16).T).T.reshape_as(
+                rhs
+            )
         else:
             x = mr.cg(normal, rhs, lam=lam, iters=80, tol=1e-7, check=1)
         loss = (c.conj() * x).sum().real
@@ -111,3 +114,105 @@ def test_shared_diagonal_forward_tangent():
         tangent = fw.unpack_dual(x).tangent
     want = -2 * (weights.conj() * d).real * b / (1 + weights.abs().square()).square()
     torch.testing.assert_close(tangent, want, atol=2e-5, rtol=2e-5)
+
+
+@pytest.mark.parametrize("varying", [False, True])
+@pytest.mark.parametrize("real", [False, True])
+def test_batched_mix_shared_curvature(varying, real):
+    # Two leading axes precede an operator acting along its second axis.
+    # Each matrix is reused by both sides of the normal and all batch entries.
+    shape = (2, 3, 4)
+    trail = (4,) if varying else ()
+    w = cplx(5, 3, *trail, seed=70) / 3
+    dw = cplx(*w.shape, seed=71)
+    if real:
+        w, dw = w.real, dw.real
+    b = cplx(2, 2, *shape, seed=72).transpose(0, 1)
+    db = cplx(*b.shape, seed=73)
+
+    def products(matrix, rhs, shift, dense):
+        args = matrix, rhs, shift
+        for t in args:
+            t.requires_grad_()
+        if dense:
+            # One independent dense system per trailing position.
+            mats = matrix.movedim(-1, 0) if varying else matrix.expand(4, 5, 3)
+            K = mats.mH @ mats + shift * torch.eye(3, dtype=mats.dtype)
+            x = torch.linalg.solve(K.to(rhs.dtype), rhs.mT.unsqueeze(-1)).squeeze(-1).mT
+        else:
+            normal = mr.Mix(matrix, shape, axis=1).N
+            x = mr.cg(normal, rhs, lam=shift, iters=50, check=1, tol=1e-7)
+        # The loss couples the independent solves.
+        loss = (x[0] + 0.4j * x[1]).abs().square().mean()
+        g = torch.autograd.grad(loss, args, create_graph=True)
+        along = (
+            (g[0].conj() * dw).real.sum() + (g[1].conj() * db).real.sum() + 0.15 * g[2]
+        )
+        return x, *g, *torch.autograd.grad(along, args)
+
+    want = products(
+        w.double() if real else w.cdouble(),
+        b.cdouble(),
+        torch.tensor(0.8, dtype=torch.float64),
+        True,
+    )
+    got = products(w, b, torch.tensor(0.8), False)
+    for result, ref in zip(got, want, strict=True):
+        torch.testing.assert_close(result, ref.to(result), atol=2e-5, rtol=2e-4)
+
+
+@pytest.mark.parametrize("varying", [True, False])
+def test_matrices_mixed_curvature(varying):
+    from mrlang._linop import Matrices
+
+    shape = (2, 2, 3, 2, 4)
+    w = cplx(2, 5, 3, *((4,) if varying else ()), seed=24) / 3
+    b = cplx(*shape, seed=25)
+    dw = cplx(*w.shape, seed=26)
+
+    def products(matrix, rhs, dense):
+        matrix.requires_grad_()
+        rhs.requires_grad_()
+        if dense:
+            m = matrix.movedim(-1, 1) if varying else matrix[:, None]
+            K = m.mH @ m + 0.8 * torch.eye(3, dtype=m.dtype)
+            data = rhs.permute(0, 1, 4, 2, 3)
+            x = torch.linalg.solve(K, data).permute(0, 1, 3, 4, 2)
+        else:
+            A = Matrices(matrix, shape, axis=2, over=1)
+            x = mr.cg(A.N, rhs, lam=0.8, iters=50, check=1, tol=1e-7)
+        g = torch.autograd.grad(x.abs().square().mean(), matrix, create_graph=True)[0]
+        return x, g, *torch.autograd.grad((g.conj() * dw).real.sum(), (matrix, rhs))
+
+    want = products(w.cdouble(), b.cdouble(), True)
+    got = products(w, b, False)
+    for result, ref in zip(got, want, strict=True):
+        torch.testing.assert_close(result, ref.to(result), atol=2e-5, rtol=2e-4)
+
+
+def test_packed_symmetric_mixed_curvature():
+    # A packed matrix appears twice in the normal. Its off-diagonal entries
+    # occur twice more within each application.
+    p = cplx(6, 4, seed=80).real / 3
+    b = cplx(2, 3, 4, seed=81)
+    dp = cplx(6, 4, seed=82).real
+
+    def products(weights, rhs, dense):
+        weights.requires_grad_()
+        rhs.requires_grad_()
+        if dense:
+            matrix = weights[torch.tensor([[0, 1, 3], [1, 2, 4], [3, 4, 5]])].movedim(
+                -1, 0
+            )
+            K = matrix @ matrix + torch.eye(3, dtype=matrix.dtype)
+            x = torch.linalg.solve(K.to(rhs.dtype), rhs.mT.unsqueeze(-1)).squeeze(-1).mT
+        else:
+            A = mr.Mix(weights, rhs.shape, axis=1, packed=True)
+            x = mr.cg(A.N, rhs, lam=1.0, iters=50, check=1, tol=1e-7)
+        g = torch.autograd.grad(x.abs().square().mean(), weights, create_graph=True)[0]
+        return x, g, *torch.autograd.grad((g * dp).sum(), (weights, rhs))
+
+    want = products(p.double(), b.cdouble(), True)
+    got = products(p, b, False)
+    for result, ref in zip(got, want, strict=True):
+        torch.testing.assert_close(result, ref.to(result), atol=2e-5, rtol=2e-4)

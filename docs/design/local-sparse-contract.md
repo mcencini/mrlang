@@ -166,7 +166,7 @@ Actual masks, zero weights and cancellation may reduce this footprint.
 Invalid descriptions return `nullopt` separately from valid empty reads.
 
 The existing `mri.grad` lowering in `LowerToLinalg.cpp` uses the same
-`periodicShift` calculation as the region analysis for each static
+`displacement` calculation as the region analysis for each static
 positive axis. Duplicate channels share wrap arithmetic and keep their
 separate contributions in the original order. If every selected axis
 is statically singleton, the current scalar supplies both operands of
@@ -176,9 +176,7 @@ non-finite inputs. Dynamic extents still wrap inside the loop.
 With a built `mrlang-opt`, run
 `pytest compiler/test/test_lowering.py::test_periodic_gradient_channels`
 to check the generated Linalg and compare compiled CPU forward, adjoint
-and normal products to the independent denotation. This integration
-covers periodic unit differences only. Lowering an arbitrary `Stencil`
-or choosing a schedule from its full tile reach remains future work.
+and normal products to the independent denotation.
 
 Run `python compiler/test/test_local_stencil.py` with g++ and UBSan.
 The test expands small tiles and compares the resulting reads with the
@@ -187,3 +185,69 @@ complex coefficients and masked inputs against direct evaluation and
 the adjoint of the dense matrix obtained by probing each basis vector.
 The C++ checks also cover composition across a periodic seam and signed
 64-bit limits. Set `MRLANG_LOCAL_SEED` to vary coefficients and offsets.
+
+
+## Weighted finite offsets in the MRI dialect
+
+The internal `mri.stencil` linear operator maps one real or complex field
+on a fixed grid to another of the same type. This example sums two
+weighted neighbours, one row above and one column to the right. The first
+axis has zero exterior and the second wraps.
+
+```mlir
+%s = mri.stencil %w {offsets = array<i64: -1, 0, 0, 1>,
+                     periodic = array<i1: false, true>}
+    : tensor<2x3x5xcomplex<f32>>
+    as !mri.linop<tensor<3x5xcomplex<f32>> -> tensor<3x5xcomplex<f32>>>
+```
+
+At output point `p`, term `t` reads `x[p + offset[t]]` and multiplies it
+by `w[t,p]`. A rank-one weight tensor supplies `w[t]` everywhere. The
+adjoint gathers from `q = p - offset[t]` with the conjugate of `w[t,q]`.
+A term that crosses a zero boundary contributes nothing, even when a
+speculative in-bounds load would encounter a NaN. Ordered terms may repeat.
+
+The verifier requires positive static extents, complete signed 64-bit offset
+vectors, one explicit boundary flag per axis, and f32 or f64 components.
+Weights match either the field or its real component. Both directions use
+the same bounded displacement calculation as tile analysis. Each application
+generates one parallel Linalg gather with the term list expanded in its body.
+Code size therefore grows with the number of terms and axes. This lowering
+does not yet handle clamp preimages, channel mixing or dynamic shapes.
+
+Run `pytest compiler/test/test_stencil_lowering.py` with the compiler built.
+The CPU test compares generated forward, adjoint and normal products to
+direct summation and scatter under AddressSanitizer. Cases include repeated
+offsets, extreme shifts, mixed boundaries, spatial coefficients and empty
+support. The test also checks verifier diagnostics for malformed operators.
+
+## Derivatives by the stencil coefficients
+
+For a fixed field `%x`, the coefficient derivative is another linear
+operator. The `by_weights` flag switches which operand is fixed. Here
+the domain consists of two real weights shared over a complex grid.
+
+```mlir
+%j = mri.stencil %x {by_weights, offsets = array<i64: -1, 0, 0, 1>,
+                     periodic = array<i1: false, true>}
+    : tensor<3x5xcomplex<f32>>
+    as !mri.linop<tensor<2xf32> -> tensor<3x5xcomplex<f32>>>
+```
+
+Applying `%j` to weight perturbations uses the forward gather. Applying
+its `mri.adjoint` to an output cotangent `y` gives each coefficient's
+contribution `conj(x[p + offset[t]]) * y[p]`. Real weights retain only
+the real part under the real inner product. Zero-exterior terms outside
+the grid contribute zero. A spatial coefficient receives its own value
+at each point. A shared coefficient sums across all grid axes. Duplicate
+offsets still represent distinct parameters.
+
+The coefficient adjoint uses a Linalg loop over terms and grid points.
+Only shared weights require reduction. The implementation uses the same
+boundary mapping as the forward operator and does not construct a Jacobian.
+The independent CPU test probes every weight basis vector through the
+forward reference and pairs its result with the cotangent. It covers
+real and complex coefficient domains, including real weights on a complex
+field, both weight layouts, and compositions of the derivative with
+its adjoint. The flag is explicit in the dialect. There is no automatic
+differentiation pass or frontend change here.

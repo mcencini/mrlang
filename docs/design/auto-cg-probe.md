@@ -147,3 +147,53 @@ Reproduce from the root with the CPU build on the path.
 MRLANG_WISDOM=0 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 taskset -c 3 python src/tests/bench_cg_scale.py
 python -m pytest -q src/tests/test_auto_cg_probe.py
 ```
+
+## A guarded internal plan for one direct encoding
+
+[`_precond.cg_plan`](../../src/mrlang/_precond.py) separates a request
+to choose a preconditioner from the public solver. Supply an encoding
+A, the fixed right side b and the exact settings of the upcoming call.
+Here `top` is a Python number already available for this same A.N.
+Keep the encoding and its tensors fixed between planning and solving.
+
+```python
+from mrlang import _precond
+
+settings = dict(lam=lam, iters=iters)
+plan = _precond.cg_plan(A, b, precond="auto", top=top, **settings)
+print(plan.eligible, plan.reason)
+x = mr.cg(plan.normal, b, precond=plan.precond, tol=tol, **settings)
+```
+
+Only the internal helper accepts this request. A default, explicit
+`None` or supplied operator passes through unchanged. A spelling error
+raises. `eligible` records successful automatic setup. Declining an
+automatic request returns the same A.N and no preconditioner. The
+automatic circulant spends its spectrum on the inverse during binding,
+so this plan is for **one solve**. It delegates no choice of solver,
+shift, tolerance, initial state or iteration cap.
+
+The [normal facts](weighted-normal-facts.md) used here are narrow.
+Accept a direct forward NUFFT (`toeplitz=False`), optionally after
+coil multiplication, with no coefficient basis or extra batch axes.
+Verify the forward factors in A.N are the same handles as in A and
+that every reverse factor is its adjoint partner. For exact arithmetic
+the resulting quadratic form is ‖Ax‖² + λ‖x‖², strictly positive for
+nonzero x and positive λ. This argument needs no full-rank assumption.
+Stored Toeplitz normals, including float32 approximations, have no such
+factor check here. Neither a square operator nor a spectral estimate
+proves the sign. Numerical adjoint error, conditioning and convergence
+remain separate concerns.
+
+Automatic setup requires one fixed complex64 CPU image with finite
+nonzero norm, finite CPU factors at single precision, and shift and
+scale in the positive FP32 normal range. The supplied-scale screen
+above runs before circulant construction. Existing size, iteration and
+memory guards still apply. The plan checks the scalar spectrum and
+bounds both its floored denominator and its reciprocal in the normal
+FP32 range. It never silently lifts a shift or calculates a new scale.
+
+[CPU tests](../../src/tests/test_cg_plan.py) check the original residual
+using A.H(A(x)) on direct radial and six-coil radial data. The earlier
+timing tables used default normals. They do not measure performance
+of this restricted plan, which also scans inputs for finiteness.

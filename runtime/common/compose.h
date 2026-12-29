@@ -2152,6 +2152,8 @@ struct Candidate {
 /// goes on by as much as from the first to the second.
 struct Group {
   int64_t first = 0, items = 1;
+  int64_t times = 1; ///< so many of these one behind the other (`beside`)
+  int64_t all() const { return items * times; }
 };
 
 namespace detail {
@@ -2275,10 +2277,56 @@ inline std::vector<Group> groups(const Plan &plan, int64_t most) {
   return out;
 }
 
+namespace detail {
+
+/// A transform along an outer axis with an image in and one out, which a card may do for two
+/// kinds of neighbours at once (`beside`, `crossed`).
+inline bool strided(const Pass &p) {
+  return p.kind == Pass::LINE && p.axis != 2 && p.count == 1 && p.matrices.empty() && !p.load.row.many &&
+         !p.store.row.many;
+}
+
+} // namespace detail
+
+/// Groups whose parts all add to one image of the output wait for each other in a block, and a
+/// launch of one is as small as one part.  Those that go on from each other by as much, up to
+/// `most` parts, are one launch: blocks side by side for each image, and what adds up in it within
+/// a block.  Legal as each writes to an image of its own, with nothing kept between passes; so far
+/// for one transform along an outer axis (the slices of a shot that go to each coil's samples).
+inline std::vector<Group> beside(const Plan &plan, const std::vector<Group> &groups, int64_t most) {
+  std::vector<Group> out;
+  const auto pass = [&](int64_t part) -> const Pass & { return plan.parts[size_t(part)].passes[0]; };
+  const auto sums = [&](const Group &g) {
+    if (g.items < 2 || plan.parts[size_t(g.first)].passes.size() != 1)
+      return false;
+    const Pass &a = pass(g.first), &b = pass(g.first + 1);
+    return detail::strided(a) && a.store.array == Place::OUTPUT && a.store.image == b.store.image;
+  };
+  for (size_t at = 0; at < groups.size();) {
+    Group g = groups[at++];
+    const auto goes_on = [&](const Group &h) {
+      const int64_t second = g.first + g.items;
+      if (h.first != g.first + g.times * g.items || h.items != g.items || !sums(h) ||
+          pass(second).store.image == pass(g.first).store.image)
+        return false;
+      for (const int64_t j : {0, 1})
+        if (!detail::goes_on(pass(g.first + j), pass(second + j), pass(h.first + j), g.times) ||
+            pass(h.first + j).store.adds != pass(g.first + j).store.adds)
+          return false;
+      return true;
+    };
+    while (sums(g) && at < groups.size() && (g.times + 1) * g.items <= most && goes_on(groups[at]))
+      ++g.times, ++at;
+    out.push_back(g);
+  }
+  return out;
+}
+
 /// How many passes of a part from the `k`-th on, up to `most`, do the same to one image after the
 /// other: a card may do them in one launch, and is empty for most of a launch of one small image.
 /// From one to the next each image and each pointer goes on by as much.  None reads or writes what
-/// another one writes, but that all may add to one image: of the output, or any for a pick.
+/// another one writes, but that all may add to one image: of the output, or any for a pick or a
+/// transform along an outer axis.
 inline int64_t alongside(const Plan &plan, const Part &part, size_t k, int64_t most) {
   const Pass &a = part.passes[k];
   const int64_t left = std::min<int64_t>(most, int64_t(part.passes.size() - k));
@@ -2286,7 +2334,7 @@ inline int64_t alongside(const Plan &plan, const Part &part, size_t k, int64_t m
     return 1;
   const Pass &b = part.passes[k + 1];
   const bool one = a.store.image == b.store.image && a.store.array == b.store.array &&
-                   (a.store.array == Place::OUTPUT || detail::Maker::picks(a.kind));
+                   (a.store.array == Place::OUTPUT || detail::Maker::picks(a.kind) || detail::strided(a));
   // An array may lie in the output, or in the input.
   if ((one && (detail::Maker::inside(a.kind) || !b.store.adds)) ||
       (a.store.array == Place::OUTPUT && a.load.array >= 0 && a.load.array == plan.lodged) ||
@@ -2336,13 +2384,46 @@ inline int64_t alongside(const Plan &plan, const Part &part, size_t k, int64_t m
   return std::max<int64_t>(n, 1);
 }
 
+/// How one launch may do the `n` like passes from the `k`-th on (`alongside`) of all parts of a
+/// group: those of a PART add up in one image and the parts write to others, or the passes write to
+/// others and ACROSS the parts they add up.  What adds up waits within a block, the rest is side by
+/// side.  APART: neither, a launch for each part.
+enum class Crossed { APART, PART, ACROSS };
+inline Crossed crossed(const Plan &plan, const Group &g, size_t k, int64_t n) {
+  if (n < 2 || g.items < 2)
+    return Crossed::APART;
+  const Part &one = plan.parts[size_t(g.first)], &two = plan.parts[size_t(g.first) + 1];
+  const Pass &a = one.passes[k], &b = one.passes[k + 1], &c = two.passes[k], &d = two.passes[k + 1];
+  if (!detail::strided(a) || !detail::like(a, b) || !detail::like(a, c) || !detail::like(a, d) ||
+      alongside(plan, two, k, n) < n)
+    return Crossed::APART;
+  // The step from pass to pass is that of the first part in each.
+  std::array<std::vector<int64_t>, 4> at;
+  const Pass *const all[] = {&a, &b, &c, &d};
+  for (size_t i = 0; i < 4; ++i)
+    detail::places_of(*all[i], [&](int64_t place) { at[i].push_back(place); });
+  for (size_t j = 0; j < at[0].size(); ++j)
+    if (at[1][j] - at[0][j] != at[3][j] - at[2][j])
+      return Crossed::APART;
+  const bool output = a.store.array == Place::OUTPUT;
+  const bool passes = a.store.image == b.store.image, parts = output && a.store.image == c.store.image;
+  if (passes && !parts && b.store.adds && d.store.adds && a.store.adds == c.store.adds)
+    return Crossed::PART;
+  if (!passes && parts && c.store.adds && d.store.adds && a.store.adds == b.store.adds)
+    return Crossed::ACROSS;
+  return Crossed::APART;
+}
+
 /// The launches of a card for these groups, with like passes of a part in one or not.
 inline int64_t launches(const Plan &plan, const std::vector<Group> &groups, bool together = false) {
   int64_t all = 0;
   for (const Group &g : groups) {
     const Part &part = plan.parts[size_t(g.first)];
-    for (size_t k = 0; k < part.passes.size(); ++all)
-      k += size_t(together && g.items == 1 ? alongside(plan, part, k, 1 << 15) : 1);
+    for (size_t k = 0; k < part.passes.size();) {
+      const int64_t n = together ? alongside(plan, part, k, 1 << 15) : 1;
+      all += n > 1 && crossed(plan, g, k, n) == Crossed::APART ? g.items : 1;
+      k += size_t(n);
+    }
   }
   return all;
 }
@@ -2705,8 +2786,7 @@ inline bool fill(Plan *plan) {
 /// Every way through a product that the planner knows, each once, the one that `plan` takes
 /// first.  They differ in what `plan` settles by rules: three trips through a volume or five,
 /// transforms that cancel, passes joined, samples added up beside a transform, zeros between
-/// samples written with them (`fill`), and, where something is kept between passes, axes in
-/// front as places or as images.  All of them give the same image.  Those behind them, not
+/// samples written with them (`fill`), and axes in front as places or as images.  All of them give the same image.  Those behind them, not
 /// eligible, are as good but for one of the `limits`: they lack a kernel, and `plan.why` says
 /// which.  Where there is no way at all, one candidate with the reason.
 /// For looking at and for comparing, not for every plan that is made; `lacking` false leaves
@@ -2730,10 +2810,10 @@ inline std::vector<Candidate> plans(const Factor *factors, int64_t count, const 
     if (fill(&filled))
       once(std::move(filled), lacks);
   };
-  // Where the rules keep nothing between passes and took axes in front as places, the same with
-  // those as images is as many bytes in more launches: no candidate on a card (which takes
-  // tables).  A processor may share planes out among its threads, but not rows one by one:
-  // those are 65,536 parts of a slab.
+  // Axes in front that the rules took as places may be images too: a volume plane by plane, which
+  // keeps less memory between passes and lets threads share it out.  Not row by row: a plane is
+  // small already, and a slab has 65,536 rows, each a part to list.  On a card (which takes tables)
+  // not at all where nothing is kept: that is as many bytes in more launches.
   int least = 0;
   const auto ways = [&](const Limits &l, const char *lacks) {
     for (int axes = least; axes <= 3; ++axes)
@@ -2771,7 +2851,7 @@ inline std::vector<Candidate> plans(const Factor *factors, int64_t count, const 
   const bool good = first.good;
   const char *const why = first.why;
   if (good) {
-    least = first.work > 0 ? 0 : limits.tables ? first.axes : std::min(first.axes, 2);
+    least = limits.tables && first.work == 0 ? first.axes : std::min(first.axes, 2);
     add(std::move(first), nullptr);
     all[0].chosen = true;
     ways(limits, nullptr);
