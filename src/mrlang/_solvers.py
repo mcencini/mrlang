@@ -616,7 +616,10 @@ def soft_threshold(
         return x.mul_(1.0 - t / torch.maximum(size, t).clamp_(min=least))
     # max(|x| - t, 0) / |x|  =  1 - t / max(|x|, t), on one real temporary.
     scale = size.clamp_(min=t).reciprocal_().mul_(-t).add_(1.0)
-    return x.mul_(scale)
+    # t (1 / t) is one but for its rounding.  What is below t becomes zero all the same:
+    # a derivative that keeps the result alone knows it by that (``priors.Tangent``).
+    least = 2 * torch.finfo(scale.dtype).eps
+    return x.mul_(torch.nn.functional.threshold_(scale, least, 0.0))
 
 
 def _nothing_to_solve(b: torch.Tensor) -> bool:
