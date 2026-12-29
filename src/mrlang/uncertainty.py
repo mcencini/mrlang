@@ -659,6 +659,17 @@ def _again(program, sources, into, draw, by: float = 1.0) -> tuple[torch.Tensor,
         return _tuple(program(*given))
 
 
+def _kept(made, into) -> list[torch.Tensor]:
+    """The outputs, for longer than the arrays ``into`` which draws are made hold this
+    one: copies of what is a view of them, as where a program returns its data."""
+
+    def start(v: torch.Tensor) -> int:
+        return v.untyped_storage().data_ptr()
+
+    held = {start(v) for v in into if v is not None}
+    return [v.clone() if start(v) in held else v for v in made]
+
+
 def _linearity(
     program, sources, outputs, draw, into, along, maps, step: float = 1.0
 ) -> list[float]:
@@ -668,7 +679,7 @@ def _linearity(
     ends = []
     for by in (step, -step):
         made = _again(program, sources, into, draw, by)
-        ends.append(outputs.alike(made))
+        ends.append(outputs.alike(_kept(made, into)))
     up, down = ends
     out = []
     for i, at in enumerate(along):
@@ -689,8 +700,8 @@ def _of_another(names, linear, small) -> None:
         offs = ", ".join(f"{n}: {off:.2f}" for n, off in wrong.items())
         warnings.warn(
             "the derivative is not that of the program, however small the noise, and "
-            f"standard deviations may be off by up to this share: {offs}. A solver "
-            "that stops before its end does that (its derivative is that of the "
+            f"differs from it by this share of the noise, along one draw: {offs}. A "
+            "solver that stops before its end does that (its derivative is that of the "
             "solution), a Gauss-Newton fit that leaves much of the data unexplained, "
             "shifts at random, or a branch behind detach(). replicas needs none",
             stacklevel=4,
@@ -812,6 +823,7 @@ def covariance(
             if k < probes:
                 sums.add(made)
             else:
+                made = _kept(made, moved)
                 along = [outputs.view(made, i) for i in range(len(outputs.names))]
             del made
         maps = sums.maps()

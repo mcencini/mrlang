@@ -1015,6 +1015,22 @@ def test_a_branch_that_was_cut_shows_in_linearity(device):
     assert max(found.linearity) < 1e-5 and found.derivative is None
 
 
+@pytest.mark.parametrize("part", [lambda a: a, lambda a: a.view(4, 3), lambda a: a[1:]])
+def test_a_program_that_returns_its_data(device, part):
+    """The run with the draw taken away writes where the other one's data were."""
+    y = Noisy(torch.ones(3, 4, device=device), 0.1)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        found = covariance(part, y)
+    assert max(found.linearity) < 1e-5
+    with pytest.raises(ValueError, match="derivative is zero"):
+        covariance(lambda a: (a.sum(), part(a).detach()), y, space=0)
+    with pytest.warns(UserWarning, match="not that of the program"):
+        half = covariance(lambda a: part(a) + part(a).detach(), y, probes=100)
+    assert half.linearity[0] == pytest.approx(1, abs=0.6)
+    assert half.derivative[0] == pytest.approx(half.linearity[0], rel=1e-3)
+
+
 def test_a_solver_that_stops_early_is_told_from_noise_that_is_too_large():
     """Both are far from linear.  Eight times less noise repairs one of them."""
     A, y = smooth_scan()
