@@ -18,43 +18,43 @@ class Stencil(Form):
         self.mode = mode
         super().__init__(seed)
 
-    def tensor(self, shape, element=None, known=False):
-        if element is None:
-            element = "f32" if self.kind == "real" else "complex<f32>"
-        return super().tensor(shape, element, known)
-
-    def noise(self, shape, real=False):
-        return super().noise(shape, real or self.kind == "real")
+    by_weights = False
 
     def written(self):
         self.known = True
         self.double = self.varying
-        shape = self.shape
         terms = len(self.offsets)
-        size = (terms, *shape) if self.varying else (terms,)
-        real = self.kind != "complex"
-        kind = self.tensor(size, "f32" if real else "complex<f32>")
-        weights = self.noise(size, real)
-        if self.varying:
-            # Absent contributions must not propagate a dummy weight's NaN.
-            for t, delta in enumerate(self.offsets):
-                for a, d in enumerate(delta):
-                    if d and not self.periodic[a]:
-                        plane = 0 if d < 0 else -1
-                        weights[(t, *(slice(None),) * a, plane)] = np.nan
-        arg = self.argument(weights, kind)
+        size = (terms, *self.shape) if self.varying else (terms,)
+        kind = self.tensor(size, "complex<f32>" if self.kind == "complex" else "f32")
+        grid = self.tensor(self.shape, "f32" if self.kind == "real" else "complex<f32>")
+        if self.by_weights:
+            domain, given = kind, grid
+            fixed = self.noise(self.shape, self.kind == "real")
+        else:
+            domain, given = grid, kind
+            fixed = self.noise(size, self.kind != "complex")
+            if self.varying:
+                # A dummy load from an absent term must not propagate NaNs.
+                for t, delta in enumerate(self.offsets):
+                    for a, d in enumerate(delta):
+                        if d and not self.periodic[a]:
+                            plane = 0 if d < 0 else -1
+                            fixed[(t, *(slice(None),) * a, plane)] = np.nan
+        arg = self.argument(fixed, given)
+        by = "by_weights, " if self.by_weights else ""
         flags = ", ".join(str(p).lower() for p in self.periodic)
         shifts = ", ".join(str(d) for delta in self.offsets for d in delta)
         text = (
-            f"mri.stencil {arg} {{offsets = array<i64: {shifts}>, "
-            f"periodic = array<i1: {flags}>}} : {kind} as {self.linop(shape)}"
+            f"mri.stencil {arg} {{{by}offsets = array<i64: {shifts}>, "
+            f"periodic = array<i1: {flags}>}} : {given} as "
+            f"!mri.linop<{domain} -> {grid}>"
         )
-        op = self.emit(text), shape, shape
+        op = self.emit(text), size if self.by_weights else self.shape, self.shape
         if self.mode == "adjoint":
-            op = self.adjoint(op)
-        elif self.mode == "normal":
-            op = self.product(self.adjoint(op), op)
-        return self.kernel(op)
+            return self.kernel(self.adjoint(op), (grid, domain))
+        if self.mode == "normal":
+            return self.kernel(self.product(self.adjoint(op), op), (domain, domain))
+        return self.kernel(op, (domain, grid))
 
 
 def test_weighted_offsets():
@@ -88,14 +88,39 @@ def test_weighted_offsets():
         ("3xi32", "1xi32", "0", "true", "real or complex"),
     ],
 )
-def test_invalid_stencil(grid, weights, shifts, flags, reason):
+@pytest.mark.parametrize("by_weights", [False, True])
+def test_invalid_stencil(grid, weights, shifts, flags, reason, by_weights):
+    domain, given = (weights, grid) if by_weights else (grid, weights)
+    by = "by_weights, " if by_weights else ""
     text = f"""
-    func.func @check(%w: tensor<{weights}>) {{
-      %a = mri.stencil %w {{offsets = array<i64: {shifts}>,
+    func.func @check(%w: tensor<{given}>) {{
+      %a = mri.stencil %w {{{by}offsets = array<i64: {shifts}>,
                            periodic = array<i1: {flags}>}}
-        : tensor<{weights}> as !mri.linop<tensor<{grid}> -> tensor<{grid}>>
+        : tensor<{given}> as !mri.linop<tensor<{domain}> -> tensor<{grid}>>
       return
     }}
     """
     parsed = subprocess.run([OPT, "-"], input=text, capture_output=True, text=True)
     assert parsed.returncode != 0 and reason in parsed.stderr, parsed.stderr
+
+
+class ByWeights(Stencil):
+    """Treat the fixed field as the operand and the weights as variables."""
+
+    by_weights = True
+
+
+def test_coefficient_derivative():
+    cases = []
+    for shape, periodic, offsets, kind in (
+        ((2,), (True,), [(0,), (1,), (-1,), (1,)], "complex"),
+        ((3, 5), (False, True), [(1, -7), (0, 0), (-3, 0), (-2, 1)], "mixed"),
+        ((1, 3, 2), (True, False, False), [(3, -1, 1), (0, 1, -1)], "complex"),
+        ((4,), (False,), [(0,), (2**63 - 1,), (-(2**63),), (-1,)], "real"),
+    ):
+        for varying in (False, True):
+            for mode in ("forward", "adjoint", "normal"):
+                cases.append(
+                    ByWeights(len(cases), shape, periodic, offsets, varying, kind, mode)
+                )
+    assert not differences(cases, _levels()[-1])

@@ -412,10 +412,11 @@ class Form(Writer):
     def number(self) -> str:
         return "f64" if self.double else "f32"
 
-    def kernel(self, f) -> str:
+    def kernel(self, f, storage=None) -> str:
         name, into, self.onto = f
-        x, y = (self.tensor(s) for s in (into, self.onto))
-        self.x = stored_as(self.noise(into), x)
+        x, y = storage or (self.tensor(into), self.tensor(self.onto))
+        self.x = stored_as(self.noise(into, real="complex<" not in x), x)
+        self.output_kind = stored_as(0, y).dtype.type
         self.values = [
             stored_as(v, k) for v, (_, k) in zip(self.values, self.given, strict=True)
         ]
@@ -550,7 +551,7 @@ def differences(cases, level: str, meant: str | None = None, build=None) -> dict
             n,
             [w.x, *w.values],
             tuple(w.onto),
-            w.x.dtype.type,  # input and output use the same scalar type
+            w.output_kind,
         )
         for n, w in zip(names, cases, strict=True)
     ]

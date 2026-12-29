@@ -944,14 +944,14 @@ class Meaning:
             return self._by_unit(lambda: mix(w(), axis, packed))
         return mix(w, step.attrs["axis"], step.attrs.get("packed", False))
 
-    def _mri_stencil(self, step, weights):
+    def _mri_stencil(self, step, given):
         # Enumerate forward edges. The adjoint scatters those same edges
         # rather than deriving a second set of displacements.
         periodic = step.attrs["periodic"]
         offsets = step.attrs["offsets"]
         rank = len(periodic)
 
-        def apply(x, adjoint):
+        def apply(x, weights, adjoint):
             out = np.zeros_like(x)
             for p in np.ndindex(x.shape):
                 for t in range(len(weights)):
@@ -969,7 +969,26 @@ class Meaning:
                             out[p] += w * x[tuple(q)]
             return out
 
-        return Operator(lambda x: apply(x, False), lambda y: apply(y, True))
+        if not step.attrs.get("by_weights"):
+            return Operator(
+                lambda x: apply(x, given, False), lambda y: apply(y, given, True)
+            )
+
+        shape, _ = ends(step.types[0])
+        real = "complex<" not in step.types[0].split(" -> ")[0]
+
+        def back(y):
+            # Probe coefficient basis vectors through the forward sum.
+            result = np.empty(shape, dtype=float if real else complex)
+            basis = np.zeros_like(result)
+            for i in np.ndindex(*shape):
+                basis[i] = 1
+                value = np.vdot(apply(given, basis, False), y)
+                result[i] = value.real if real else value
+                basis[i] = 0
+            return result
+
+        return Operator(lambda w: apply(given, w, False), back)
 
     def _mri_grad(self, step):
         return differences(step.attrs["axes"])
