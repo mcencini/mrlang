@@ -35,7 +35,7 @@ from ._linop import (
 #: ``Factor::Kind`` of compose.h.
 WEIGHTS, MATRIX, TRANSFORM, RESIZE, REAL, VIEW = range(6)
 ORDER, SCALE, TERMS, END, ROLL, GATHER, RAMP = range(6, 13)
-CENTRED, CORNER, PACKED, BLENDED = 1, 2, 4, 8
+CENTRED, CORNER, PACKED, BLENDED, CHANGES, GATHERS = 1, 2, 4, 8, 16, 32
 #: ``Number`` of compose.h.
 NUMBERS = {torch.complex64: 0, torch.float32: 2, torch.bfloat16: 3}
 PAIRS = 4
@@ -174,12 +174,15 @@ def _records(f: LinearOperator, device, held: list) -> list[list[int]] | None:
         ]
         steps.insert(1, _record(TRANSFORM, adjoint, *shapes, axes=axes))
         return steps[::-1] if adjoint else steps
-    if type(f) is Ramp:
-        rows = sum(len(_rows(g)) for g in held if type(g) is Ramp)
+    if isinstance(f, Ramp):
+        rows = sum(len(_rows(g)) for g in held if isinstance(g, Ramp))
         held.append(f)  # what it moves by is told with every run
         step = [int(f.numbers.dim() == 2)]
-        ramp = _record(RAMP, adjoint, *shapes, weights=(0, rows, step), axis=f.axis)
-        return [ramp]
+        given = {"weights": (0, rows, step), "axis": f.axis}
+        if f.by is not None:  # the row of the change is the next, or that of the sums
+            given["flags"] = GATHERS if f.gathers else CHANGES
+            given["axes"] = [f.row if f.gathers else rows + 1]
+        return [_record(RAMP, adjoint, *shapes, **given)]
     if type(f) is Pad and not (f.wraps and not f.corner):
         return [_record(RESIZE, adjoint, *shapes, flags=CORNER if f.corner else 0)]
     if type(f) is RealPart:
@@ -212,7 +215,10 @@ def _records(f: LinearOperator, device, held: list) -> list[list[int]] | None:
 
 
 def _rows(ramp: Ramp) -> torch.Tensor:
-    return ramp.numbers.reshape(-1, 3)
+    rows = ramp.numbers.reshape(-1, 3)
+    if ramp.by is None or ramp.gathers:
+        return rows
+    return torch.cat([rows, ramp.by.reshape(-1, 3).to(rows)])
 
 
 def _kept(f, w, device, held: list) -> list[list[int]] | None:
@@ -429,6 +435,7 @@ def _entries(lib):
     given = [place, place, count, place, count, ctypes.c_int]
     lib.mrlang_lines_any_given.argtypes = given
     lib.mrlang_lines_any_given.restype = None
+    lib.mrlang_lines_any_images.argtypes = [*[place] * 4, count, place]
     lib.mrlang_lines_any_drop.restype = None
     return lib
 
@@ -453,7 +460,7 @@ class Composed(LinearOperator):
         self.op, self.ishape, self.oshape = bare(op), op.ishape, op.oshape
         self._passes, self._lib, self._held = _Passes(lib, passes[0]), lib, held
         self.parts, self.passes, self.work, self.launches, self.moved = passes[1:]
-        if ramps := [_rows(f) for f in held if type(f) is Ramp]:
+        if ramps := [_rows(f) for f in held if isinstance(f, Ramp)]:
             self.given(torch.cat([n.cpu() for n in ramps]))
 
     def given(self, numbers: torch.Tensor, weights=(), spends: bool = False) -> None:
@@ -464,6 +471,22 @@ class Composed(LinearOperator):
         at = (ctypes.c_void_p * len(weights))(*(w.data_ptr() for w in weights))
         given = numbers.data_ptr(), len(numbers), at, len(weights), int(spends)
         self._lib.mrlang_lines_any_given(self._passes.at, *given)
+
+    def between(self, load, add, work, found: torch.Tensor | None = None) -> bool:
+        """Where every image lies that the runs from now on read, write and keep between
+        their passes, for images that do not follow one another.  None: an image of
+        zeros, or one that nobody asked for.  ``found``: what pairs of images add their
+        sums to, three a row (``_DualRamp.row``).  False where the
+        passes keep something else.
+        """
+
+        def listed(images):
+            at = [None if v is None else v.data_ptr() for v in images]
+            return (ctypes.c_void_p * len(at))(*at)
+
+        sums = None if found is None else found.data_ptr()
+        given = listed(load), listed(add), listed(work), len(work), sums
+        return bool(self._lib.mrlang_lines_any_images(self._passes.at, *given))
 
     def _factors(self) -> list[LinearOperator]:
         return [self]

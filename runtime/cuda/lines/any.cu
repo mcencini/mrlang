@@ -1,5 +1,6 @@
 /* Any product as passes (any.cuh): the entries, and what a processor does with a run. */
 #include "any.cuh"
+#include "pair.cuh"
 
 #include <map>
 #include <memory>
@@ -29,6 +30,12 @@ MRLANG_KINDS(any_round, mrlang_lines::AnyShear<0>)
 MRLANG_KINDS(any_round, mrlang_lines::AnyShear<1>)
 MRLANG_KINDS(any_row_round, mrlang_lines::AnyRowRound<mrlang_lines::Weighing>)
 MRLANG_KINDS(any_row_round, mrlang_lines::AnyRowRound<mrlang_lines::Moving>)
+MRLANG_KINDS(any_pair, mrlang_lines::AnyChanged<0>)
+MRLANG_KINDS(any_pair, mrlang_lines::AnyChanged<1>)
+MRLANG_KINDS(any_pair, mrlang_lines::AnyChanged<2>)
+MRLANG_KINDS(any_pair, mrlang_lines::AnyGathered<0>)
+MRLANG_KINDS(any_pair, mrlang_lines::AnyGathered<1>)
+MRLANG_KINDS(any_pair, mrlang_lines::AnyGathered<2>)
 MRLANG_KINDS(any_inner, mrlang_lines::Crossing)
 MRLANG_KINDS(any_inner, mrlang_lines::Weighing)
 MRLANG_KINDS(any_mixed, mrlang_lines::Mixed<0>)
@@ -1282,6 +1289,149 @@ static bool round_trip(const AnyLine<AX>& op, const List& middle, const Geom& m,
 #endif
 
 #ifdef MRLANG_LINES_LIBRARY
+/* A pair of images there and back, a tile of each at a time (pair.cuh). */
+template <int AX, bool GATHERS>
+static bool pair_trip(const AnyLine<AX>& first, const Pairing& op, const Geom& m, unsigned P, size_t rows, size_t plane)
+{
+	/* Along the last axis `rows` lie one behind the other, else columns of a row do. */
+	const size_t some = std::max((size_t)1, (size_t)(MRLANG_ANY_ROWS / 2) / P);
+	const size_t T = (2 == AX) ? some : std::min(m.nx, std::max((size_t)16, (size_t)32768 / P / 8 * 8));
+	const size_t across = (2 == AX) ? 1 : (m.nx + T - 1) / T, units = (2 == AX) ? (rows + T - 1) / T : rows * across;
+	const size_t in = std::min((size_t)m.n_in, (size_t)P), out = std::min((size_t)m.n_out, (size_t)P);
+	const int64_t shape_of[2] = { (int64_t)P, (int64_t)T };
+	const bool real = 0.f == first.scale.y;
+	AnyLine<AX> line[2] = { first, first };
+
+	line[1].in.p += first.in.image;
+	line[1].out.p += first.out.image;
+
+	for (AnyLine<AX>& l : line) {
+
+		/* The weights of the second image. */
+		if (&l != line)
+			for (Listed* f : { &l.in.w.f0, &l.in.w.f1, &l.in.w.f2, &l.in.w.f3, &l.out.w.f0, &l.out.w.f1, &l.out.w.f2, &l.out.w.f3 })
+				if (compose::PHASES != f->kind)
+					f->w += f->step;
+
+		if (real)
+			l.scale = { 1.f, 0.f };
+	}
+
+	/* Planes that threads take one by one come here at the same time. */
+	static std::mutex adding;
+
+	over_threads(units, [&](size_t begin, size_t end) {
+
+		const Lent tiles(2 * T * P);
+		Sums sums = { 0., 0., 0. };
+
+		for (size_t u = begin; u < end; u++) {
+
+			const size_t by = u / across, x0 = (2 == AX) ? 0 : (u % across) * T, r0 = u * T;
+			const size_t wide = std::min(((2 == AX) ? rows - r0 : m.nx - x0), T);
+			const auto sign = [&](cplx* row, size_t j) {
+
+				if ((2 != AX) && m.centred && (0 != (j & 1)))
+					for (size_t c = 0; c < wide; c++)
+						row[c] = cscale(row[c], -1.f);
+
+				for (size_t c = 1; (2 == AX) && m.centred && (c < P); c += 2)
+					row[c] = cscale(row[c], -1.f);
+			};
+			const auto turned = [&](cplx* tile, bool forward) {
+
+				const double scale = (!forward && real) ? first.scale.x : 1.;
+
+				if (2 != AX)
+					return tile_transformed(tile, T, wide, P, forward, scale);
+
+				const int64_t shape[2] = { (int64_t)wide, shape_of[0] }, strides[2] = { (int64_t)P, 1 };
+
+				mrlang_cpu_fft_strided_f32(tile, 2, shape, strides, 2, forward ? 1 : 0, scale, 1);
+			};
+
+			for (unsigned v = 0; v < 2; v++) {
+
+				cplx* const tile = tiles.p + v * T * P;
+
+				if ((1 == v) && (0 != op.zero)) {
+
+					memset((void*)tile, 0, sizeof(cplx) * T * P);
+					continue;
+				}
+
+				if (2 == AX) {
+
+					for (size_t r = 0; r < wide; r++) {
+
+						line[v].load_many((r0 + r) * P, P, tile + r * P);
+						sign(tile + r * P, r);
+					}
+
+				} else {
+
+					for (size_t j = 0; j < in; j++) {
+
+						line[v].load_many(x0 + by * m.O_in + j * m.S_in, wide, tile + j * T);
+						sign(tile + j * T, j);
+					}
+
+					memset((void*)(tile + in * T), 0, sizeof(cplx) * (P - in) * T);
+				}
+
+				turned(tile, true);
+			}
+
+			for (size_t j = 0; j < ((2 == AX) ? wide : (size_t)P); j++) {
+
+				const unsigned a = (unsigned)((2 == AX) ? (r0 + j) / plane : (0 == AX) ? j : by), b = (unsigned)((2 == AX) ? (r0 + j) % plane : (0 == AX) ? by : j);
+				const size_t n = (2 == AX) ? P : wide;
+				cplx *const x = tiles.p + j * ((2 == AX) ? P : T), *const y = x + T * P;
+
+				paired<GATHERS>(op, a, b, (unsigned)x0, x, y, n, &sums);
+				move<false>(op.moves, a, b, (unsigned)x0, x, x, n, 1.f);
+				move<false>(op.moves, a, b, (unsigned)x0, y, y, n, 1.f);
+			}
+
+			for (unsigned v = (0 != op.alone) ? 1 : 0; v < 2; v++) {
+
+				cplx* const tile = tiles.p + v * T * P;
+
+				turned(tile, false);
+
+				if (2 == AX) {
+
+					for (size_t r = 0; r < wide; r++) {
+
+						sign(tile + r * P, r);
+						line[v].store_many((r0 + r) * P, P, tile + r * P);
+					}
+
+				} else {
+
+					for (size_t j = 0; j < out; j++) {
+
+						sign(tile + j * T, j);
+						line[v].store_many(x0 + by * m.O_out + j * m.S_out, wide, tile + j * T);
+					}
+				}
+			}
+		}
+
+		if (GATHERS) {
+
+			const std::lock_guard<std::mutex> lock(adding);
+			const double scale = 2. * M_PI / ((double)P * (double)P);
+
+			op.found[0] += scale * sums.lo;
+			op.found[1] += scale * sums.hi;
+			op.found[2] += scale * sums.all;
+		}
+	});
+
+	return true;
+}
+
 /* The same along the last axis, some rows at a time in a thread's cache, or where they are
  * written if nothing is left to be done with them there. */
 static bool row_trip(const AnyLine<2>& op, const List& middle, size_t rows, size_t plane, unsigned P, bool centred)
@@ -1353,6 +1503,17 @@ struct Any {
 	std::vector<const char*> given;	/* and the arrays of those that are told with it */
 	bool spends = false;	/* whether that run may write over its input */
 
+	/* Where each image lies that is read, written and kept between the passes, if they do not
+	 * follow one another; null: an image of zeros, or one that nobody asked for. */
+	std::vector<cplx*> from, onto, hold;
+	double* found = nullptr;	/* what a pair of images adds its sums to, three a row */
+
+	bool holds() const
+	{
+		return !hold.empty() && (1 == plan.parts.size()) && (1 == plan.parts[0].arrays.size())
+				&& (hold.size() == (size_t)plan.parts[0].arrays[0].images);
+	}
+
 	bool list(const std::vector<compose::Weight>& w, List* l) const { return listed(w, numbers, given, l); }
 
 	/* The array that lies in the output, which is written anew then, or in the input. */
@@ -1360,6 +1521,9 @@ struct Any {
 	int lent(bool keep) const { return (strip.any() || !spends || (lodged(keep) >= 0)) ? -1 : plan.lent; }
 	int64_t held(bool keep = false) const
 	{
+		if (holds())
+			return 0;
+
 		if ((lodged(keep) >= 0) || (lent(keep) >= 0))
 			return plan.beside;
 
@@ -1389,11 +1553,25 @@ struct Any {
 
 			const size_t size = (size_t)(box[0] * box[1] * box[2]);
 			cplx* const base = (own && (at.array == lodged(adds))) ? dst + plan.writes : (own && (at.array == lent(adds))) ? (cplx*)src + plan.reads : own ? work + strip.held(part.arrays[at.array].offset) : (0 == k) ? (cplx*)src + plan.reads : dst + plan.writes;
+			const std::vector<cplx*>& apart = own ? hold : (0 == k) ? from : onto;
+			const auto image = [&](int64_t i) {
+
+				if (apart.empty())
+					return base + (size_t)i * size;
+
+				cplx* const p = apart[(size_t)i];
+
+				return (nullptr == p) ? nullptr : p + (own ? 0 : (0 == k) ? plan.reads : plan.writes);
+			};
 
 			const compose::Triple& begin = (0 == k) ? p.first : p.then;
+			cplx *const one = image(at.image), *const next = (0 != at.step) ? image(at.image + at.step) : one;
+			const size_t in = (size_t)((begin[0] * box[1] + begin[1]) * box[2] + begin[2]);
 
-			side[k].p = base + (size_t)at.image * size + (size_t)((begin[0] * box[1] + begin[1]) * box[2] + begin[2]);
-			side[k].image = (size_t)at.step * size;
+			/* Of a pair one may be missing. */
+			side[k].p = (nullptr != one) ? one + in : (nullptr != next) ? next + in : nullptr;
+			side[k].image = ((nullptr != one) && (nullptr != next)) ? (size_t)(next - one) : 0;
+			side[k].lacks = (nullptr == one) ? 1u : (nullptr == next) ? 2u : 0u;
 			side[k].e1 = (unsigned)box[1];
 			side[k].e2 = (unsigned)box[2];
 			side[k].from = (unsigned)((0 == k) ? p.from : p.to);
@@ -1405,6 +1583,43 @@ struct Any {
 		}
 
 		return true;
+	}
+
+	/* What moves a pair of images, and by what that changes or where its sums go. */
+	bool paired_by(const compose::Phase& by, Pairing* op) const
+	{
+		const size_t row = 3 * (size_t)by.row, other = 3 * (size_t)by.other;
+
+		if ((row + 3 > numbers.size()) || (by.gathers ? (nullptr == found) : (other + 3 > numbers.size())))
+			return false;
+
+		op->moves = Moving(by, numbers.data() + row);
+		op->rate = by.gathers ? op->moves : Moving(by, numbers.data() + other);
+		op->found = by.gathers ? found + other : nullptr;
+		op->lo = (int)(by.from[by.lo()] - by.of[by.lo()] / 2);
+		op->hi = (int)(by.from[by.hi()] - by.of[by.hi()] / 2);
+		return true;
+	}
+
+	/* Zeros in what a pass writes, which may be a part of every plane. */
+	static bool cleared(const Side& to, const compose::Triple& box)
+	{
+		const bool near = box[1] == (int64_t)to.e1;	/* no rows are left out */
+		const int64_t planes = near ? 1 : box[0], rows = near ? box[0] * box[1] : box[1];
+		bool ok = true;
+
+		for (int64_t z = 0; ok && (z < planes); z++) {
+
+			cplx* const plane = to.p + (size_t)z * to.e1 * to.e2;
+#ifdef MRLANG_LINES_LIBRARY
+			for (int64_t y = 0; y < rows; y++)
+				memset((void*)(plane + (size_t)y * to.e2), 0, sizeof(cplx) * (size_t)box[2]);
+#else
+			ok = cudaSuccess == cudaMemset2DAsync(plane, sizeof(cplx) * to.e2, 0, sizeof(cplx) * (size_t)box[2], (size_t)rows, stream());
+#endif
+		}
+
+		return ok;
 	}
 
 	/* What lies in the middle of an innermost pass, or is all of one of its own. */
@@ -1681,6 +1896,19 @@ struct Any {
 					     : strided(AnyLine<1>{ side[0], side[1], d1, d2, scale, 0 }, d[0]);
 		}
 
+		if ((nullptr == side[0].p) || (nullptr == side[1].p)) {	/* zeros, or for nobody */
+
+			if (nullptr == side[1].p)
+				return true;
+
+			return (p.store.array >= 0) && (1 == ((1 == p.matrices.size()) ? p.rows : p.count)) && cleared(side[1], p.out);
+		}
+
+		const bool pair = (compose::Pass::ROUND == p.kind) && (1 == p.matrices.size());
+
+		if (!pair && ((0 != side[0].lacks) || (0 != side[1].lacks)))
+			return false;
+
 		if (compose::Pass::ROUND == p.kind) {
 
 			const unsigned P = (unsigned)p.length;
@@ -1696,6 +1924,46 @@ struct Any {
 			const unsigned d1 = (unsigned)d[1], d2 = (unsigned)d[2];
 			const size_t S = (0 == p.axis) ? d[1] * d[2] : d[2], O = (0 == p.axis) ? d[2] : (size_t)P * d[2];
 			const Geom m = { d[2], S, O, S, O, (unsigned)(p.from + p.in[p.axis]), (unsigned)(p.to + p.out[p.axis]), 0u, 0u, p.centred ? 1u : 0u };
+
+			if (pair) {
+
+				Pairing one;
+
+				if ((1 == side[0].lacks) || (2 == side[1].lacks) || !paired_by(p.matrices[0].phase, &one))
+					return false;
+
+				one.zero = (0 != side[0].lacks) ? 1 : 0;
+				one.alone = (0 != side[1].lacks) ? 1 : 0;
+
+				const auto go = [&](auto line, auto gathers, size_t rows) {
+
+					constexpr int AX = decltype(line)::axis;
+					constexpr bool GATHERS = decltype(gathers)::value;
+#ifdef MRLANG_LINES_LIBRARY
+					return pair_trip<AX, GATHERS>(line, one, m, P, rows, d[1]);
+#else
+					using Op = AnyPair<AX, GATHERS>;
+
+					Op then{ line, one };
+
+					then.line.in = other[0];
+					then.line.out = other[1];
+
+					const auto ops = many(Op{ line, one }, then, beside);
+
+					return by_length(l, [&](auto l) { return launch_any_pair((2 == AX) ? rows : d[2], (2 == AX) ? 1 : rows, d[1], l, ops, s, 2 != AX); });
+#endif
+				};
+				const auto along = [&](auto line, size_t rows) {
+
+					return p.matrices[0].phase.gathers ? go(line, std::true_type{}, rows) : go(line, std::false_type{}, rows);
+				};
+
+				return (0 == p.axis) ? along(AnyLine<0>{ side[0], side[1], d1, d2, scale, 0 }, d[1])
+					: (1 == p.axis) ? along(AnyLine<1>{ side[0], side[1], d1, d2, scale, 0 }, d[0])
+							: along(AnyLine<2>{ side[0], side[1], d1, d2, scale, 0 }, d[0] * d[1]);
+			}
+
 			const auto round = [&](auto line, size_t rows) {
 #ifdef MRLANG_LINES_LIBRARY
 				return round_trip(line, middle, m, P, rows);
@@ -2309,6 +2577,8 @@ struct Any {
 
 				compose::Strip mine = strip;
 
+				mine.whole = mine.whole || holds();
+
 				const compose::Triple at = { (int64_t)k / counts[2] / counts[1], (int64_t)k / counts[2] % counts[1], (int64_t)k % counts[2] };
 
 				for (int d = 0; d < 3; d++) {
@@ -2714,6 +2984,20 @@ extern "C" void mrlang_lines_any_given(void* any, const double* numbers, int64_t
 	a.numbers.assign(numbers, numbers + 3 * rows);
 	a.given.assign((const char* const*)arrays, (const char* const*)arrays + count);
 	a.spends = 0 != spends;
+}
+
+/* Likewise where the images lie that are read, written and kept (`Any::from`), one address each or
+ * none at all, and where the sums of pairs go.  0: the passes keep something else. */
+extern "C" int mrlang_lines_any_images(void* any, void* const* from, void* const* onto, void* const* hold, int64_t kept, double* found)
+{
+	Any& a = *static_cast<Any*>(any);
+	const auto all = [](void* const* at, int64_t n) { return (nullptr == at) ? std::vector<cplx*>() : std::vector<cplx*>((cplx* const*)at, (cplx* const*)at + n); };
+
+	a.from = all(from, a.plan.inputs);
+	a.onto = all(onto, a.plan.outputs);
+	a.hold = (!a.plan.parts.empty() && a.plan.parts[0].arrays.empty()) ? std::vector<cplx*>() : all(hold, kept);
+	a.found = found;
+	return a.hold.empty() || a.holds();
 }
 
 extern "C" void mrlang_lines_any_drop(void* any) { delete static_cast<Any*>(any); }

@@ -35,7 +35,7 @@ using Triple = std::array<int64_t, 3>;
 /// each closed by an END.  They have to be alike but for their weights.
 struct Factor {
   enum Kind : int64_t { WEIGHTS, MATRIX, TRANSFORM, RESIZE, REAL, VIEW, ORDER, SCALE, TERMS, END, ROLL, GATHER, RAMP };
-  enum Flag : int64_t { CENTRED = 1, CORNER = 2, PACKED = 4, BLENDED = 8 };
+  enum Flag : int64_t { CENTRED = 1, CORNER = 2, PACKED = 4, BLENDED = 8, CHANGES = 16, GATHERS = 32 };
 
   int64_t kind, adjoint, flags;
   int64_t type; ///< `Number` of the weights; how far a roll goes
@@ -66,6 +66,10 @@ struct Factor {
   // RAMP: on the spectrum of every line along `axis`, exp(-2 pi i f (moved + lo c_lo + hi c_hi) / n)
   // with the three numbers of row `type` of a table that each run is given (`Phase`), and
   // `strides[0]` rows on for the next image of the axis in front of the grid.
+  // With CHANGES that axis is a pair, an image and how it changes where the numbers do by row
+  // `axes[0]`: a matrix of two images that follows from the place.  With GATHERS the pair is
+  // two images whose real inner product is differentiated by the numbers: the sums are added
+  // to row `axes[0]` of another table.
 };
 static_assert(sizeof(Factor) == 44 * 8, "the caller counts 44 words to a factor");
 
@@ -87,8 +91,10 @@ struct Phase {
   int axis = 0;
   Triple of{}, from{}; ///< the whole grid, and where the first place is on it
   float sign = 1;
+  int64_t other = -1; ///< of a pair of images: the row of the change, or
+  bool gathers = false; ///< that of the sums
   bool operator==(const Phase &o) const {
-    return row == o.row && axis == o.axis && of == o.of && from == o.from && sign == o.sign;
+    return other == o.other && gathers == o.gathers && row == o.row && axis == o.axis && of == o.of && from == o.from && sign == o.sign;
   }
   /// The two axes that `lo` and `hi` count along.
   int lo() const { return axis == 2 ? 1 : 2; }
@@ -131,6 +137,12 @@ struct Matrix {
   const int32_t *kept = nullptr; ///< the entry of a place, below zero for none; `s` is of this
   int64_t line = 0, begin = 0;   ///< of a table of runs: a line's length, where the pass begins
   Blend blend;                   ///< `s` is of its weights
+  Phase phase;                   ///< of PHASES: that of a pair
+  /// So many places further on along an axis.
+  void on(int d, int64_t places) {
+    data += places * s[size_t(d)] * bytes_of(number);
+    phase.from[size_t(d)] += places;
+  }
 };
 
 /// The table of a `Factor::GATHER`, over axes `begin` to `end`.
@@ -442,6 +454,10 @@ struct Maker {
       if (j == tokens.size() || tokens[j].kind != Token::LINE || tokens[j].axis != d ||
           tokens[j].length != n || tokens[j].forward == tokens[k].forward ||
           tokens[j].centred != tokens[k].centred)
+        continue;
+      // A pair of images has its matrix between a transform and the one back, alone.
+      const auto pairs = [&](size_t i) { return tokens[i].kind == Token::MIX && tokens[i].number == PHASES; };
+      if ((k > 0 && pairs(k - 1)) || (j + 1 < tokens.size() && pairs(j + 1)))
         continue;
       if (tokens.size() == 2) { // nothing is left but the images as they are
         tokens[k].kind = Token::SCALE;
@@ -816,6 +832,17 @@ struct Maker {
           t.steps[size_t(lo - 1)] = g.strides[0];
         for (int d = 0; d < 3; ++d)
           t.s[d] = go[d] > 1;
+        if (g.flags & (Factor::CHANGES | Factor::GATHERS)) {
+          if (adjoint || lo < 1 || g.out[lo - 1] != 2)
+            return no("a pair of images the other way about");
+          t.kind = Token::MIX;
+          t.phase.other = g.axes[0];
+          t.phase.gathers = g.flags & Factor::GATHERS;
+          t.outer = t.before / 2;
+          t.from = t.to = 2;
+          t.lead.clear();
+          t.steps.clear();
+        }
         break;
       case Factor::REAL:
         t.kind = Token::REAL;
@@ -1054,11 +1081,11 @@ struct Maker {
   }
   /// Whether transform `to` takes back what transform `from` did, with nothing but a few
   /// weights between them.
-  bool turns_back(size_t from, size_t to) const {
+  bool turns_back(size_t from, size_t to, bool pair = false) const {
     const Token &a = tokens[from], &b = tokens[to];
     if (!join || a.kind != Token::LINE || b.kind != Token::LINE || a.axis != b.axis ||
         !a.forward || b.forward || a.centred != b.centred || a.length != b.length ||
-        !alone(from + 1, to) || weights(from + 1, to) > limits.weights)
+        !(pair || alone(from + 1, to)) || weights(from + 1, to) > limits.weights)
       return false;
     bool whole = true; // nothing is cropped or filled between them
     for (size_t k = from + 1; k <= to; ++k)
@@ -1130,7 +1157,8 @@ struct Maker {
         const Window &w = window[cores[i].begin], &v = window[cores[j].end];
         const int64_t images = matrix ? tokens[cores[i + 1].begin].from : 1;
         // The matrix of a place is made in a pass of its own, once for all coils.
-        const bool made = matrix && tokens[cores[i + 1].begin].blend.data;
+        const bool made = matrix && (tokens[cores[i + 1].begin].blend.data ||
+                                     tokens[cores[i + 1].begin].number == PHASES);
         const bool same = !made && a.axis == 2 && b.axis == 2 && a.forward && !b.forward &&
                           a.centred == b.centred && a.length == b.length && w.n == v.n &&
                           w.lo[2] == 0 && v.lo[2] == 0;
@@ -1158,6 +1186,16 @@ struct Maker {
         }
       }
       joined.push_back(cores[i]);
+    }
+    // A pair of images whose matrix follows from the place, only there.
+    for (size_t i = 0; i + 2 < joined.size(); ++i) {
+      const Core &a = joined[i], &m = joined[i + 1], &b = joined[i + 2];
+      if (a.kind == Pass::LINE && m.kind == Pass::MATRIX && b.kind == Pass::LINE &&
+          m.end == m.begin + 1 && tokens[m.begin].number == PHASES && a.end == m.begin &&
+          m.end == b.begin && turns_back(a.begin, b.begin, true)) {
+        joined[i] = {Pass::ROUND, a.begin, b.end};
+        joined.erase(joined.begin() + std::ptrdiff_t(i + 1), joined.begin() + std::ptrdiff_t(i + 3));
+      }
     }
     // The same along another axis, from any array to any.
     for (size_t i = 0; i + 1 < joined.size(); ++i)
@@ -1388,6 +1426,9 @@ struct Maker {
     m.s = t.s;
     m.number = t.number;
     m.packed = t.packed;
+    m.phase = t.phase;
+    for (int d = 0; d < 3; ++d)
+      m.phase.from[size_t(d)] += window[k].lo[d];
     return m;
   }
 
@@ -1404,6 +1445,9 @@ struct Maker {
     const auto none = [](const std::vector<Weight> &w) {
       return std::none_of(w.begin(), w.end(), [](const Weight &v) { return v.number == PHASES; });
     };
+    for (const Matrix &m : p.matrices)
+      if (m.number == PHASES && (p.kind != Pass::ROUND || p.axis != m.phase.axis || !p.middle.empty()))
+        return false;
     if (limits.phases)
       return true;
     const auto moves = [&](const Weight &v) { return v.number == PHASES && v.phase.axis == p.axis; };
@@ -1899,7 +1943,7 @@ inline bool like(const Pass &a, const Pass &c) {
          std::equal(a.matrices.begin(), a.matrices.end(), c.matrices.begin(), c.matrices.end(),
                     [](const Matrix &u, const Matrix &w) {
                       return u.s == w.s && u.row == w.row && u.column == w.column &&
-                             u.number == w.number && u.packed == w.packed && u.line == w.line &&
+                             u.number == w.number && u.phase == w.phase && u.packed == w.packed && u.line == w.line &&
                              u.begin == w.begin && u.blend.same(w.blend);
                     });
 }
@@ -2186,7 +2230,7 @@ inline void cut(Pass &p, int d, int64_t lo, int64_t n, bool whole) {
   on(p.middle);
   on(p.store.weights);
   for (Matrix &m : p.matrices)
-    m.data += lo * m.s[d] * bytes_of(m.number);
+    m.on(d, lo);
   p.in[d] = p.out[d] = n;
   p.first[d] = whole || p.load.array < 0 ? lo : 0;
   p.then[d] = whole || p.store.array < 0 ? lo : 0;

@@ -445,8 +445,7 @@ def test_the_compilers_passes(what, dressed, device):
         if given:
             given |= {"basis": basis, "phase": phase}
         answers = []
-        runs = [_rigid._stepped, _rigid._turned]
-        for run in runs if two else [*runs, _rigid._by_passes]:
+        for run in (_rigid._stepped, _rigid._turned, _rigid._by_passes):
             work = [cplx(*shape, seed=1 + j).to(device) for j in range(1 + two)]
             kept = {
                 k: [_copied(v) for v in at] if k in ("load", "add") else at

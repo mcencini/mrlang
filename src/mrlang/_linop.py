@@ -988,6 +988,8 @@ class Ramp(LinearOperator):
     axes, ``lo`` along the inner one.  The phases are worked out in the pass
     that uses them and are an array nowhere (``mri.ramp``)."""
 
+    by, gathers = None, False  # of a pair of images (``_rigid._DualRamp``)
+
     def __init__(self, shape, numbers: torch.Tensor, axis: int) -> None:
         self.ishape = self.oshape = tuple(int(n) for n in shape)
         self.axis = axis % len(self.ishape)

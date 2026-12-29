@@ -261,6 +261,7 @@ struct Side {
 	unsigned from, n;
 	unsigned adds;
 	List w;
+	unsigned lacks = 0;	/* of a pair: 1 the first image, 2 the second */
 
 	MRLANG_BOTH_MEMBER size_t at(unsigned a, unsigned b, unsigned c) const { return ((size_t)a * e1 + b) * e2 + c; }
 	void beside(const Side& b)

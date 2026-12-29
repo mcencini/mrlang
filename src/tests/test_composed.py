@@ -16,7 +16,7 @@ import mrlang as mr
 import numpy as np
 import pytest
 import torch
-from mrlang import _apply, _composed, _loops, _native
+from mrlang import _apply, _composed, _loops, _native, _rigid
 from mrlang._algebra import Identity, _Block, _part, _Scale
 from mrlang._algebra import _plain as _as_plain
 from mrlang._lattice import Fold
@@ -987,6 +987,54 @@ def test_weights_that_are_told_with_every_run(back, library, monkeypatch):
             assert (got - before - want).abs().max() < 2e-5 * want.abs().max()
         got = made._apply_native(x)
         assert (got - want).abs().max() < 2e-5 * want.abs().max()
+
+
+@pytest.mark.parametrize("seed", range(16))
+@pytest.mark.parametrize("what", range(4))
+def test_a_volume_or_two_through_shears(what, seed, library, monkeypatch):
+    """Moved, moved back, changed with the numbers and differentiated by them, against
+    the same step by step: read, written and kept in any places, one of two missing."""
+    lib, _, longest = library
+    monkeypatch.setattr(_composed, "_library", lambda device: _composed._entries(lib))
+    _rigid._planned.cache_clear()
+    r, g = random.Random(seed), torch.Generator().manual_seed(seed)
+    w = lambda *n: torch.randn(*n, dtype=torch.complex64, generator=g)  # noqa: E731
+    lengths = [1, 3, 4, 8, 12, 16] + [36, 100] * (longest > 12)
+    grid = tuple(r.choice(lengths) for _ in range(3))
+    grid = grid if max(grid) > 1 else (4, 1, 6)
+    kept = torch.rand(5, 1, generator=g) < 0.8  # a pass that moves nothing is none
+    kept[r.randrange(5)] = True
+    numbers, by = 0.1 * torch.randn(2, 5, 3, dtype=torch.float64, generator=g)
+    numbers, by = numbers * kept, by * kept if r.random() < 0.7 else by
+    two, back = what in (_rigid.TANGENT, _rigid.GRADIENT), what in (
+        _rigid.ADJOINT,
+        _rigid.GRADIENT,
+    )
+    K, phase = r.choice([None, 1, 3]), w(*grid) if r.random() < 0.5 else None
+    basis = None if K is None else w(K)
+    many = grid if K is None else (K, *grid)
+    volumes = [w(*grid) for _ in range(1 + two)]
+    images = [w(*many) for _ in range(1 + two)]
+    for lacks in (False, True) if two else (False,):
+        if lacks:
+            images[1 if what == _rigid.TANGENT else 0] = None
+        for ends in (False, True):
+            seen = []
+            for run in (_rigid._stepped, _rigid._by_passes):
+                work = [v.clone() for v in volumes]
+                more = {"by": by.clone()} if two else {}
+                if ends:
+                    kept = [None if v is None else v.clone() for v in images]
+                    more |= {"add" if back else "load": kept}
+                    more |= {"basis": basis, "phase": phase}
+                sizes = () if run is _rigid._stepped else (grid,)
+                assert run(numbers, *sizes, what, work, **more) is not False
+                seen.append([v for v in (kept if ends and back else work)])
+                seen[-1] += [more["by"]] if what == _rigid.GRADIENT else []
+            for want, got in zip(*seen, strict=True):
+                assert (want is None) == (got is None)
+                if want is not None:
+                    assert (got - want).abs().max() < 1e-5 * want.abs().max()
 
 
 @pytest.mark.parametrize("n", [16, 48, 128])

@@ -136,6 +136,16 @@ order of the images) and nothing about encodings.
   through the memory: along the last axis within the array between two other passes (`INNER`), along the
   others from any array to any (`ROUND`). A pattern that is alike along the last axis so takes three trips a
   coil in place of four, one that varies along a single axis one in place of two.
+- **Phases that follow from the place** (`Ramp`): a line moved by its own distance has a phase that is worked
+  out from three numbers where it is used, in the middle of a transform there and back. The numbers, and
+  arrays given on the device `meta`, are told with every run (`Composed.given`), so a rotation has its passes
+  put together once for all angles. A run may write over what it reads where it is told so, and then a volume
+  is turned in place.
+- **A pair of images has a matrix that follows from the place** in such a middle (`_DualRamp`, `pair.cuh`):
+  an image and its change with the numbers, or two images and the derivatives of their product by the numbers,
+  which are added up on the way. Both images of a line are in a block at the same time. The images may lie
+  anywhere (`Composed.between`), and what is missing is neither read nor written: an image of zeros, or
+  one that nobody asks for.
 - **A transform takes the fold beside it** on a card, along the first or second axis: it adds up the samples
   of a place as it loads, or takes its places back to them as it stores (`Place::table`). One way through a
   2 x 2 pattern is three passes in place of five; partial Fourier, there and back along one axis, is one in

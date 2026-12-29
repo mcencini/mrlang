@@ -22,6 +22,18 @@ SHAPES = {"slab": (32, 432, 496), "cube": (192, 192, 192), "small": (128, 128, 1
 CASES = {"there": (0, 0), "back": (0, 0), "back, added": (0, 0)}
 CASES |= {"there, basis of 5": (5, 0), "back, basis of 5": (5, 0)}
 CASES |= {"there, phase": (0, 1), "back, phase": (0, 1)}
+#: Two volumes at once: how one changes with the numbers, and the derivatives by them.
+PAIRS = {
+    f"{what}{more}": k
+    for what in ("change", "gradient")
+    for more, k in (
+        ("", (0, 0)),
+        (", one image", (0, 0)),
+        (", phase", (0, 1)),
+        (", basis of 5", (5, 0)),
+    )
+}
+CASES |= PAIRS
 
 
 def taken(device):
@@ -42,17 +54,32 @@ def one(case, shape, way, device, repeats):
     turns, shifts = poses(oblique=True)
     numbers = _rigid.shear_passes(turns, shifts, grid, VOXEL)[1]
     row, phase = (cplx(K) if K else None), (cplx(*grid) if phased else None)
-    images = cplx(*([K] if K else []), *grid)
-    back = case.startswith("back")
-    ends = {("add" if back else "load"): [images]} if case != "back" else {}
-    volume = cplx(*grid)
-    what = _rigid.ADJOINT if back else _rigid.FORWARD
+    back, two = case.startswith(("back", "gradient")), case in PAIRS
+    ends = {}
+    if "," in case or case == "there":
+        images = [cplx(*([K] if K else []), *grid)]
+        if two:  # the other is zero, or nobody asks for it
+            images.insert(0 if back else 1, None)
+        ends = {"add" if back else "load": images}
+    work = [cplx(*grid) for _ in range(1 + two)]
+    what = getattr(_rigid, ("ADJOINT" if back else "FORWARD"))
+    if two:
+        what = _rigid.GRADIENT if back else _rigid.TANGENT
+    by = 1e-3 * torch.randn(5, 3, dtype=torch.float64, generator=g)
     run = _rigid._by_passes if way == "passes" else _rigid._turned
-    where = "cpu" if way == "passes" else device
-    numbers = numbers.contiguous().to(where)
+
+    def at(way):
+        """The numbers, and their change or the sums, where each reads them."""
+        where = "cpu" if way == "passes" else device
+        told = {"by": by.to(device if back else where).clone()} if two else {}
+        return numbers.contiguous().to(where), told
+
+    given = at(way)
 
     def go():
-        assert run(numbers, grid, what, [volume], **ends, basis=row, phase=phase)
+        assert run(
+            *(given[0], grid, what, work), **ends, **given[1], basis=row, phase=phase
+        )
         if device == "cuda":
             torch.cuda.synchronize()
 
@@ -66,12 +93,16 @@ def one(case, shape, way, device, repeats):
     found = {"ms": [round(f(times), 2) for f in (min, statistics.median)]}
     found["MiB"] = round(more, 1)
     if way == "passes":
-        x, answers = cplx(*grid), []
-        for f, n in ((run, numbers), (_rigid._turned, numbers.to(device))):
-            work = [x.clone()]
-            kept = {k: [v[0].clone()] for k, v in ends.items()}
-            f(n, grid, what, work, **kept, basis=row, phase=phase)
-            answers.append(kept["add"][0] if "add" in kept else work[0])
+        x, answers = [cplx(*grid) for _ in work], []
+        for f, name in ((run, way), (_rigid._turned, "hand")):
+            mine, (n, told) = [v.clone() for v in x], at(name)
+            kept = {
+                k: [v if v is None else v.clone() for v in t] for k, t in ends.items()
+            }
+            f(n, grid, what, mine, **kept, **told, basis=row, phase=phase)
+            seen = [v for v in kept.get("add", mine) if v is not None]
+            seen += [told["by"]] if what == _rigid.GRADIENT else []
+            answers.append(torch.cat([v.ravel() for v in seen]))
         off = (answers[0] - answers[1]).norm() / answers[1].norm()
         found["off"] = f"{float(off):.1e}"
     print(json.dumps(found))
@@ -82,12 +113,13 @@ def main():
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--repeats", type=int, default=30)
     parser.add_argument("--shapes", nargs="+", default=["slab", "cube"])
+    parser.add_argument("--cases", nargs="+", default=list(CASES))
     parser.add_argument("--one", nargs=3)
     args = parser.parse_args()
     if args.one:
         return one(*args.one, args.device, args.repeats)
     for shape in args.shapes:
-        for case in CASES:
+        for case in args.cases:
             for way in ("hand", "passes"):
                 again = [sys.executable, __file__, "--one", case, shape, way]
                 again += ["--device", args.device, "--repeats", str(args.repeats)]
