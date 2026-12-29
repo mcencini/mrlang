@@ -387,7 +387,7 @@ def test_a_solve_that_records_a_gradient_keeps_the_maps(solver, monkeypatch):
     asked = []
     monkeypatch.setattr(_layout, "rounded", lambda N, *_: asked.append(1) or N)
     monkeypatch.setattr(_layout, "plan", lambda *_, **more: None)
-    monkeypatch.setattr(mr._places, "plan", lambda *_: None)
+    monkeypatch.setattr(mr._places, "plan", lambda *_, **more: None)
     prior = mr.priors.Wavelet((0, 1, 2), 0.1)
     solve = getattr(mr, solver)
     x = solve(N, b.clone().requires_grad_(), prior, iters=2)

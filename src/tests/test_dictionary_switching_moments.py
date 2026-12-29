@@ -30,10 +30,10 @@ def test_dictionary_switching_moments():
     import mrlang as mr
     import pytest
     import torch
-    from mrlang._runtime import dictionary_library, moments_library
+    from mrlang._runtime import formula_library, moments_library
     from mrlang.uncertainty import Noisy, covariance, replicas
 
-    if dictionary_library("cpu") is None or moments_library("cpu") is None:
+    if formula_library("cpu") is None or moments_library("cpu") is None:
         pytest.skip("needs native matching and moments modules")
 
     # Two near-boundary cases with opposite signs, one well inside atom 1.

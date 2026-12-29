@@ -215,7 +215,8 @@ took by itself with 8 GB.
 | CG for each echo, then the fit | 5.5 s, 4563 MiB | 115 s, 4901 MiB | 155 s, 5155 MiB |
 
 Straight to the samples at 3072 x 3072, 4 draws: 672 s and 6120 MiB with 8 GB, where a draw of
-all coils at once took 671 s and 10728 MiB (the program once: 191 s, 5616 MiB).
+all coils at once took 671 s and 10728 MiB (the program once: 191 s, 5616 MiB). 4 repeats: 763 s
+and 5904 MiB.
 
 A draw takes as long as a replica here. What probes have on top is the same for any number of
 draws: a gradient that finds out whether voxels are apart, and three runs' worth for
@@ -229,7 +230,9 @@ masks, and one gradient would then give the variances 1 and 4 for 2 and 1 (found
 to pass with sets of voxels of which one has the first and not the second voxel of every pair:
 19 gradients for 256 x 256 voxels, 27 for a volume of 256 (`_apart`, Sperner's theorem). Each
 has to be zero outside its set, exactly. Where that and the gradients for the result are more
-than the draws asked for, the draws are taken. With 256 x 256 voxels and 8 echoes on one core,
+than the draws asked for, the draws are taken. The weights are random numbers from `seed`: a
+program made for one seed, with two couplings that cancel for just its weights, passes (GPT on
+#335); one that does not know the seed does not. With 256 x 256 voxels and 8 echoes on one core,
 a Gauss-Newton fit takes 4.2 s with the check, and 50 draws of it 10 s.
 
 Every solver, 50 draws against 50 repeats, so equally exact, 8 coils, one core
@@ -248,10 +251,34 @@ Every solver, 50 draws against 50 repeats, so equally exact, 8 coils, one core
 | `gauss_newton` on the samples | 1.4 s | 75 s, 7 MiB | 13 s, 8 MiB | 0.98, 1.00 |
 | `irgnm` on the samples | 1.7 s | 88 s, 6 MiB | 11 s, 7 MiB | 0.99, 1.00 |
 
-So draws win where the program is not linear, by 3 to 8 times, and not for one image, where
-repeats are as good or up to twice as fast. Total variation with five times the weight, 1e-3
-with noise of 2e-3 in the data, makes much of the image flat: the draws are 29 % too low there
-(median), and `linearity`, 0.6 for 0.16 above, says so.
+The same on an A40, 1024 x 1024, and 256 x 256 for `irgnm`; what PyTorch hands out at the peak:
+
+| | once | repeats | draws | median ratio |
+| --- | --- | --- | --- | --- |
+| `fista`, L1 | 0.33 s | 9.9 s, 112 MiB | 10.9 s, 124 MiB | 1.00 |
+| `admm`, total variation | 0.46 s | 22.9 s, 128 MiB | 25.9 s, 144 MiB | 0.93 |
+| 10 steps of ADMM, `Unrolled` | 0.11 s | 5.4 s, 128 MiB | 11.4 s, 304 MiB | 0.93 |
+| `pridu`, total variation | 0.58 s | 21.5 s, 132 MiB | 34.8 s, 312 MiB | 0.93 |
+| `FixedPoint`, L1 | 0.05 s | 2.4 s, 112 MiB | 3.7 s, 144 MiB | 1.00 |
+| `varpro` | 0.05 s | 2.4 s, 240 MiB | 0.36 s, 244 MiB | 1.00 |
+| `irgnm` on the samples | 0.78 s | 38.9 s, 72 MiB | 4.8 s, 74 MiB | 0.99, 1.00 |
+
+So draws win where the program is not linear, by 3 to 8 times. For one image repeats are as good
+or up to twice as fast, and for `Unrolled` and `pridu` they take less than half the memory on a
+card: take `replicas` there. (`pridu` is from before #339, which keeps one state less.)
+
+The 7 % are what a first order leaves out, not a wrong derivative. The noise carries
+differences over the threshold of total variation, and with less noise they go away
+(`Unrolled`, 128 x 128, 100 draws and repeats around the same data):
+
+| noise of the data | 2e-3 | 1e-3 | 5e-4 | 2e-4 |
+| --- | --- | --- | --- | --- |
+| median ratio | 0.93 | 0.97 | 0.99 | 1.00 |
+| `linearity` | 0.16 | 0.09 | 0.05 | 0.02 |
+
+Five times the weight, 1e-3 with noise of 2e-3, makes much of the image flat: the draws are
+29 % too low there, and `linearity` is 0.6. The same `linearity` can come with a smaller error
+(`irgnm`: 0.18 and 1.4 %), because it is over the whole image and along one draw.
 
 `covariance` does not go over to replicas by itself. Probes were at worst level with them in
 time and in memory, and what the two find is not the same number where a program is not

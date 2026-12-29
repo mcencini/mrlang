@@ -1,18 +1,13 @@
 """Matching with a dictionary, against scoring every atom in PyTorch."""
 
-import ctypes
 import math
 
-import card_on_host
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _dictionary
-from mrlang._runtime import dictionary_library
+from equations_on_host import card  # noqa: F401
+from mrlang import _dictionary, _equation, _formula
 
-pytestmark = pytest.mark.skipif(
-    dictionary_library("cpu") is None, reason="the module is not built"
-)
 WHERE = ["cpu", "card on host", "card on host, searched"] + [
     "cuda"
 ] * torch.cuda.is_available()
@@ -25,29 +20,14 @@ KINDS = {  # of the image and of the atoms
 }
 
 
-@pytest.fixture(scope="module")
-def card(tmp_path_factory):
-    if card_on_host.COMPILER is None or not card_on_host.RUNTIME.is_dir():
-        pytest.skip("no g++, or no C++ sources")
-    run = card_on_host.build("dictionary", tmp_path_factory.mktemp("dictionary"))
-    run.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.c_void_p]
-    run.restype = ctypes.c_int64
-    return lambda problem, twice: run(problem, twice, None)
-
-
 @pytest.fixture(params=WHERE)
 def device(request, monkeypatch):
     if request.param.startswith("card on host"):
         run = request.getfixturevalue("card")
-        monkeypatch.setattr(_dictionary, "_entry", lambda device: run)
-        monkeypatch.setattr(_dictionary, "_by_atom", lambda device: True)
+        monkeypatch.setattr(_formula, "_start", lambda kind: run)
+        monkeypatch.setattr(_formula, "_by_input", lambda device: True)
         if "searched" in request.param:  # small dictionaries would not be
-            whole = mr.Dictionary._run
-            monkeypatch.setattr(
-                mr.Dictionary,
-                "_run",
-                lambda *given, **asked: whole(*given, **{"whole": -1, **asked}),
-            )
+            monkeypatch.setattr(_equation.Nearest, "whole", -1)
         return torch.device("cpu")
     return torch.device(request.param)
 
@@ -118,13 +98,58 @@ def test_the_best_of_all_atoms(kind, K, device):
 
 @pytest.mark.parametrize("noise", [0.0, 0.03, 0.5, 30.0])
 @pytest.mark.parametrize("numbers", [torch.float32, torch.complex64])
-def test_atoms_left_out_do_not_change_the_answer(numbers, noise, device):
+def test_atoms_left_out_do_not_change_the_answer(numbers, noise, device, monkeypatch):
     atoms = decays(20000, 6, numbers)
     x, *_ = image(atoms, (500,), torch.complex64, noise)
     d, x = mr.Dictionary(atoms), x.to(device)
-    index = torch.empty(500, dtype=torch.int32, device=device)
-    d._run(x, 0, index=index, whole=1)
-    assert torch.equal(d.match(x).index, index)
+    few = d.match(x).index
+    monkeypatch.setattr(_equation.Nearest, "whole", 1)
+    assert torch.equal(d.match(x).index, few)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_images_in_double_precision_are_scored_in_it(kind, device):
+    """Two scores that are the same in single precision."""
+    numbers = KINDS[kind][1]
+    images = torch.float64 if kind == "real" else torch.complex128
+    d = mr.Dictionary(torch.eye(2, dtype=numbers))
+    by = torch.tensor([1.0] if kind == "real" else [1, 1j], dtype=images)
+    for better in (0, 1):
+        x = torch.ones(2, 5, 1, dtype=images)
+        x[better] += 2.0**-30
+        x = (x * by).contiguous().to(device)
+        assert (d.match(x).index == better).all()
+        onto = d.project(x.clone())
+        assert torch.equal(onto[better], x[better]) and not onto[1 - better].any()
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_nothing_follows_pytorchs_default_precision(kind, device):
+    images, numbers = KINDS[kind]
+    atoms = decays(300, 5, numbers)
+    x, *_ = image(atoms, (40,), images)
+    t = image(atoms, (40,), images, seed=2)[0]
+
+    def all_of_it():
+        d = mr.Dictionary(atoms)
+        prior = mr.priors.InDictionary(d)
+        v, change = x.to(device).clone().requires_grad_(), t.to(device)
+        y = prior.prox(v, 1.0)
+        (back,) = torch.autograd.grad(y, v, change)
+        with torch.autograd.forward_ad.dual_level():
+            dual = torch.autograd.forward_ad.make_dual(x.to(device), change)
+            along = torch.autograd.forward_ad.unpack_dual(prior.prox(dual, 1.0)).tangent
+        found, onto = d.match(x.to(device)), d.project(x.to(device).clone())
+        return found.index, found.scale, onto, y.detach(), along.clone(), back
+
+    want, default = all_of_it(), torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(torch.float64)
+        got = all_of_it()
+    finally:
+        torch.set_default_dtype(default)
+    for a, b in zip(got, want, strict=True):
+        assert a.dtype == b.dtype and torch.equal(a, b)
 
 
 def test_atoms_in_no_groups(device):
@@ -253,6 +278,7 @@ def test_the_prior_takes_no_memory_the_size_of_the_image():
     atoms = decays(200, 5)
     x, *_ = image(atoms, (64, 64), torch.complex64)
     prior = mr.priors.InDictionary(mr.Dictionary(atoms))
+    prior.prox(x.clone(), 1.0)  # which makes the dictionary's tables
     with torch.profiler.profile(profile_memory=True) as seen:
         prior.prox(x, 1.0)
     taken = [e.cpu_memory_usage for e in seen.events()]
@@ -309,3 +335,20 @@ def test_a_reconstruction_with_the_prior():
     assert wrong(x) < 0.5 * wrong(start)
     assert (x - truth).norm() < 0.2 * (start - truth).norm()
     assert prior(x) == 0
+
+
+def test_images_in_double_precision_in_parts(monkeypatch):
+    atoms = decays(300, 4, torch.complex128)
+    d, x = mr.Dictionary(atoms), image(atoms, (6, 7, 5), torch.complex128)[0]
+    for axis in range(4):
+        v = x.movedim(0, axis).contiguous()
+        whole = d.match(v, axis), d.project(v.clone(), axis)
+        for some in (4, 11, 40):
+            with monkeypatch.context() as m:
+                m.setattr(_dictionary, "_VOXELS", some)
+                parts = d.match(v, axis), d.project(v.clone(), axis)
+            # PyTorch rounds the ends of rows in another way.
+            assert close(parts[0].scale, whole[0].scale, 1e-15)
+            assert close(parts[1], whole[1], 1e-15)
+    none = torch.empty(4, 0, 3, dtype=torch.complex128)
+    assert d.match(none).index.shape == (0, 3) and d.project(none).shape == none.shape
