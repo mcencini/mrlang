@@ -1631,6 +1631,38 @@ def _planes(seed: int, longest: int) -> tuple:
     )
 
 
+def test_planes_take_four_weights_at_each_end(library, monkeypatch):
+    """Split a full list between the image and the coils in every proportion
+    with at least one coil-dependent weight. Force the planes under test."""
+    lib, many, _ = library
+    if many != 40:
+        pytest.skip("a processor has strips")
+    monkeypatch.setattr(_composed, "_library", lambda device: _composed._entries(lib))
+    _card_is(lib, 64)
+    image = (2, 4, 8, 12)
+    lead = (3, *image)
+    g = torch.Generator().manual_seed(327)
+    rand = functools.partial(torch.randn, dtype=torch.complex64, generator=g)
+    for shared in range(4):
+        start = [mr.Diagonal(rand(image), image) for _ in range(shared)]
+        start.append(mr.Coils(rand(lead), image))
+        start.extend(mr.Diagonal(rand(lead), lead) for _ in range(3 - shared))
+        for axes in [(2, 3), (3, 4)]:
+            there = [*start, FFT(lead, axes, centered=True)]
+            mask = mr.Diagonal(rand(lead[2:]), lead)
+            factors = [*there, mask, *[x.H for x in reversed(there)]]
+            op = _Compose(list(reversed(factors)), simple=True)
+            ways = _composed.ways(op, torch.device("cpu"))
+            (name,) = (
+                w for w in ways if w.startswith("3d ") and w.endswith(" / planes 4")
+            )
+            for held in "01":
+                monkeypatch.setenv("MRLANG_PLANES_HELD", held)
+                why = _checked(shared, lib, monkeypatch, factors=factors, way=name)
+                assert why is None, (shared, axes, held, why)
+    _card_is(lib, 2)
+
+
 def test_planes_are_refused_with_their_reason(library, monkeypatch):
     lib, many, _ = library
     if many != 40:
