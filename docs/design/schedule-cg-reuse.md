@@ -113,3 +113,33 @@ export MRLANG_JIT=0 MRLANG_WISDOM=0 MRLANG_LINES_CPU=1
 taskset -c 3 python -m bench.schedule_cg_reuse
 MRLANG_CG_REUSE_CHECK=1 taskset -c 3 python -m unittest bench.test_schedule_cg_reuse
 ```
+
+## Short solves on planes
+
+In the one-step 32² profile on 0ffcbc56, each bound solve checked the
+write versions of operator weights twice while considering volume layouts.
+The CPU layout and product paths can reject images with fewer than three
+axes before those checks. The plane decomposition itself also checks rank
+after looking for an explicitly supplied decomposition. A volume still
+needs the version checks when its maps or sampling pattern change.
+
+Paired one-step savings in µs on the same Cloud CPU setup (core 1).
+Each cell gives the median of before minus after, with the middle half
+of the differences in brackets.
+
+| Grid | First run | Second run |
+| --- | ---: | ---: |
+| 32² | 112 [38, 159] | 161 [59, 405] |
+| 64² | 110 [21, 184] | 148 [-34, 467] |
+| 128² | 188 [45, 298] | 217 [46, 285] |
+
+For each grid and step count from the benchmark above, use the same
+operator and right-hand side for both versions. Alternate the old and new
+implementations of `_layout.plan`, `_layout._flat` and `_places._alone`
+in randomized order (seed 592), outside the timer. Measure five complete
+bound solves per arm and divide by five. Discard four warmup pairs and
+keep 31. Compare the last image of each batch against the independent
+same-step reference. Maximum relative error was 2.41e-7 across both
+runs. For eight and sixteen steps the middle half often spanned zero.
+These measurements support a setup saving on this host. They do not
+establish a change in per-iteration execution time.
