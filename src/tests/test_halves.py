@@ -404,3 +404,57 @@ def test_the_gradient_of_admm_with_a_threshold_that_rounds(monkeypatch):
         return g.grad
 
     assert rel(gradient(True), gradient(False)) < 2e-3
+
+
+DUALS = {
+    "tv": lambda w: P.TotalVariation(AXES, w),
+    "a direction alone": lambda w: P.TotalVariation(AXES, w, isotropic=False),
+    "tgv": lambda w: P.TotalGeneralizedVariation(AXES, w),
+    "no threshold": lambda w: P.TotalGeneralizedVariation(AXES, 0.0),
+}
+
+
+@pytest.mark.parametrize("card", [False, True], ids=["plain", "as on a card"])
+@pytest.mark.parametrize("name", DUALS)
+def test_the_transpose_of_a_primal_dual_solve_holds_its_duals_in_halves(
+    name, card, monkeypatch
+):
+    """From turn to turn, and into the step after the loop, which reads them so."""
+    if card:
+        monkeypatch.setattr(_tape, "_on_card", lambda device: True)
+    normal, b = problem((12, 9, 10))
+    seen, last = [], _tape.last
+
+    def noted(made, begin, total):
+        seen.append([isinstance(v, _native.Rough) for v in total])
+        made = last(made, begin, total)
+        assert not any(isinstance(v, _native.Rough) for v in made)
+        return made
+
+    monkeypatch.setattr(_tape, "last", noted)
+
+    def gradient(least):
+        monkeypatch.setattr(_tape, "_HALVED", least)
+        seen.clear()
+        # The point of the derivatives is kept as it is: this is about the duals.
+        monkeypatch.setattr(_tape, "_halved", lambda *_: 1 << 40)
+        g = b.clone().requires_grad_()
+        mr.pridu(normal, g, DUALS[name](0.05), iters=60).abs().square().sum().backward()
+        return g.grad, any(seen[0])
+
+    want, rough = gradient(1 << 40)
+    assert not rough
+    got, rough = gradient(0)
+    assert rough and rel(got, want) < 1e-4
+    assert torch.equal(got, want) == (name == "no threshold")  # its duals are zero
+
+
+def test_more_turns_or_a_tolerance_take_whole_duals(monkeypatch):
+    normal, b = problem((12, 9, 10))
+    monkeypatch.setattr(_tape, "_HALVED", 0)
+    seen, last = [], _tape.last
+    monkeypatch.setattr(_tape, "last", lambda *a: seen.extend(a[2]) or last(*a))
+    for how in ({"iters": _native.ROUGH + 1}, {"iters": 50, "tol": 1e-4}):
+        g = b.clone().requires_grad_()
+        mr.pridu(normal, g, DUALS["tv"](0.05), **how).abs().square().sum().backward()
+    assert seen and not any(isinstance(v, _native.Rough) for v in seen)

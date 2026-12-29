@@ -1588,6 +1588,22 @@ def halves() -> bool:
     return os.environ.get("MRLANG_HALVES", "") != "0"
 
 
+class Rough(NamedTuple):
+    """An array of this shape in halves of one unit (``Halved`` in halves.h)."""
+
+    tensor: torch.Tensor
+    unit: float
+    shape: tuple[int, ...]
+
+    def wide(self) -> torch.Tensor:
+        at = self.tensor
+        made = torch.empty(self.shape, dtype=at.dtype, device=at.device)
+        halves = torch.view_as_real(at).view(torch.float16).flatten()
+        numbers = torch.view_as_real(made).flatten()
+        numbers = numbers.copy_(halves[: numbers.numel()]).mul_(self.unit)
+        return torch.view_as_complex(numbers.view(*self.shape, 2))
+
+
 def halved(
     prior, g, balance, like: torch.Tensor, rough: bool, pairs: bool = False
 ) -> bool:
