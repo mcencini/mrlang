@@ -24,6 +24,7 @@ What a row does, in this order:
 """
 
 import argparse
+import ctypes
 import fcntl
 import faulthandler
 import gc
@@ -40,7 +41,7 @@ import tempfile
 import threading
 import time
 import types
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 WATCHDOG, COUNTS, MAKING = 300, 180, 300  # s: collection, protocol, before the first call
@@ -283,7 +284,7 @@ class Row:
         for _ in range(3):
             y = None
             y, most = self.st._peak(run, x, self.card)
-            seen.append(most)
+            seen.append(0 if most is None else most)
         self.routes[name] = dict(ms=[], peak_bytes=seen, errors=[], max_abs=0.0, worst=[])
         self.runs[name] = run
         return y
@@ -503,8 +504,9 @@ class Row:
             why = "the kernels of a shot are what runs by hand"
         elif _composed.PARTS not in states:
             why = "a part has no kernel of its own, or nothing moves"
+        elif (found := self._apart(_lattice.stand_in(b["op"], self.dev))) is None:
+            why = "a part goes by passes itself"
         else:
-            found = _composed._apart_from(_lattice.stand_in(b["op"], self.dev), self.dev)
             parts = found[0]
             try:
                 y = self.route("K", lambda v: _apply._run(parts, v), x)
@@ -515,6 +517,18 @@ class Row:
                 why = clean(f"{type(e).__name__}: {e}")
         if why:
             row["kernels_absent_reason"] = why
+
+    def _apart(self, op):
+        """The kernels of the parts as the choice asks for them (``_composed._taken``):
+        without the bound on memory a part may go by passes, and there are none."""
+        from mrlang import _composed
+
+        end = 8 * max(math.prod(op.ishape), math.prod(op.oshape))
+        made = _composed._forms(op, self.dev).values()
+        made = [_composed.composed(form, self.dev) for form in made]
+        work = next((8 * m.work for m in made if not isinstance(m, str)), 0)
+        most = 8 * math.prod(op.oshape) + max(work, end)
+        return _composed._apart_from(op, self.dev, most)
 
     def _retirement(self, make, x) -> dict:
         """The public call where no choice may fall on kernels by hand, chosen by an
@@ -639,109 +653,151 @@ def now(args) -> dict:
 # -- all rows ----------------------------------------------------------------------------
 
 
-class Watch:
-    """What the card says each second while a row runs: clocks, watts, and whether another
-    process computes on it.  Numbers alone, never the name of a program."""
+class Card:
+    """NVIDIA's management library, for what other processes do on the card and how the
+    card feels.  Numbers alone, never the name of a program."""
 
-    CARD = "clocks.sm,clocks.mem,temperature.gpu,power.draw,clocks_throttle_reasons.active"
+    def __init__(self) -> None:
+        self.nv = ctypes.CDLL("libnvidia-ml.so.1")
+        self.at = ctypes.c_void_p()
+        self.ok(self.nv.nvmlInit_v2())
+        first = os.environ.get("CUDA_VISIBLE_DEVICES", "0").split(",")[0] or "0"
+        get = self.nv.nvmlDeviceGetHandleByIndex_v2
+        self.ok(get(int(first), ctypes.byref(self.at)))
 
-    def __init__(self, on: bool) -> None:
-        self.on = on
+    @staticmethod
+    def ok(code: int) -> None:
+        if code:
+            raise RuntimeError(f"the driver answers {code}")
 
-    def __enter__(self):
-        self.files, self.asks = [], []
-        for what in (f"--query-gpu={self.CARD}", "--query-compute-apps=pid,used_memory"):
-            if self.on:
-                file = tempfile.TemporaryFile("w+")
-                ask = ["nvidia-smi", what, "--format=csv,noheader,nounits", "-l", "1"]
-                self.files.append(file)
-                self.asks.append(
-                    subprocess.Popen(ask, stdout=file, stderr=subprocess.DEVNULL)
-                )
-        return self
+    def processes(self) -> dict[int, int]:
+        """The bytes of each that computes, by its number; -1 where they are not told."""
 
-    def __exit__(self, *_):
-        for ask in self.asks:
-            ask.terminate()
-            ask.wait()
+        class Info(ctypes.Structure):
+            _fields_ = [
+                ("pid", ctypes.c_uint),
+                ("used", ctypes.c_ulonglong),
+                ("gpu", ctypes.c_uint),
+                ("compute", ctypes.c_uint),
+            ]
 
-    def told(self, own: int) -> dict:
-        if not self.on:
-            return {}
-        lines = []
-        for file in self.files:
-            file.seek(0)
-            lines.append([l.strip().split(", ") for l in file if l.strip()])
-            file.close()
-        card, apps = lines
-        number = lambda v: float(v) if re.fullmatch(r"[\d.]+", v) else None
+        some, many = (Info * 64)(), ctypes.c_uint(64)
+        ask = self.nv.nvmlDeviceGetComputeRunningProcesses_v3
+        self.ok(ask(self.at, ctypes.byref(many), some))
+        return {p.pid: -1 if p.used >= 2**63 else p.used for p in some[: many.value]}
+
+    def feels(self) -> dict:
+        """MHz of the processor and the memory, degrees, watts and why it holds back."""
+        nv, v, w = self.nv, ctypes.c_uint(), ctypes.c_ulonglong()
+        out = {}
+        for name, ask, *what in (
+            ("sm_mhz", nv.nvmlDeviceGetClockInfo, 1),
+            ("memory_mhz", nv.nvmlDeviceGetClockInfo, 2),
+            ("degrees", nv.nvmlDeviceGetTemperature, 0),
+            ("milliwatts", nv.nvmlDeviceGetPowerUsage),
+        ):
+            out[name] = None if ask(self.at, *what, ctypes.byref(v)) else v.value
+        ask = nv.nvmlDeviceGetCurrentClocksThrottleReasons
+        out["throttle"] = None if ask(self.at, ctypes.byref(w)) else w.value
+        return out
+
+
+class Watch(threading.Thread):
+    """Looks four times a second who else is on the card, once a second how it feels."""
+
+    #: Another process that is gone within SHORT seconds and took no more than LITTLE bytes
+    #: did not get to compute: a service of the system starts, fails and leaves like that.
+    SHORT, LITTLE = 2.0, 300 << 20
+
+    def __init__(self, card: Card, own: int) -> None:
+        super().__init__(daemon=True)
+        self.card, self.own, self.end = card, own, threading.Event()
+        self.seen, self.felt = {}, []
+
+    def run(self) -> None:
+        k = 0
+        while not self.end.wait(0.25):
+            now = time.time()
+            for pid, used in self.card.processes().items():
+                if pid != self.own:
+                    first, _, most = self.seen.get(pid, (now, now, 0))
+                    self.seen[pid] = first, now, max(most, used)
+            if k % 4 == 0:
+                self.felt.append(self.card.feels())
+            k += 1
+
+    def told(self) -> dict:
+        self.end.set()
+        self.join()
         spans = {}
-        for k, field in enumerate(self.CARD.split(",")[:4]):
-            seen = [n for r in card if len(r) == 5 and (n := number(r[k])) is not None]
-            spans[field] = [min(seen), statistics.median(seen), max(seen)] if seen else None
-        others = [r for r in apps if len(r) == 2 and r[0].isdigit() and int(r[0]) != own]
-        mib = [number(r[1]) for r in others]
-        return dict(
-            card=spans,
-            throttle=sorted({r[4] for r in card if len(r) == 5}),
-            others=dict(
-                processes=len({r[0] for r in others}),
-                readings=len(others),
-                most_mib=max((m for m in mib if m is not None), default=None),
-            ),
-        )
+        for name in ("sm_mhz", "memory_mhz", "degrees", "milliwatts"):
+            seen = [f[name] for f in self.felt if f[name] is not None]
+            spans[name] = [min(seen), statistics.median(seen), max(seen)] if seen else None
+        others = [
+            dict(at=a, seconds=b - a, bytes=used, short=b - a <= self.SHORT)
+            for a, b, used in self.seen.values()
+        ]
+        for o in others:
+            o["short"] = o["short"] and 0 <= o["bytes"] <= self.LITTLE
+        reasons = sorted({f["throttle"] for f in self.felt if f["throttle"] is not None})
+        return dict(card=spans, throttle=reasons, others=others)
 
 
-def busy() -> int:
-    """How many processes compute on the card."""
-    ask = ["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader"]
-    return len(subprocess.run(ask, capture_output=True, text=True).stdout.split())
-
-
-def one(args, given: dict) -> dict:
-    """A row in a process of its own, with the card locked meanwhile."""
-    lock = open(args.lock, "a") if args.lock else None
-    if lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-    card, waited = args.device == "cuda", time.time()
-    while card and busy():
+@contextmanager
+def held(lock: Path | None, card: Card | None):
+    """The card for one row: the lock, and nobody else on it.  Where there is somebody the
+    lock is given back while this waits."""
+    while True:
+        with open(lock or os.devnull, "a") as file:
+            if lock:
+                fcntl.flock(file, fcntl.LOCK_EX)
+            if card is None or not card.processes():
+                yield
+                return
         time.sleep(1)
-    waited = time.time() - waited
-    try:
-        with tempfile.TemporaryDirectory() as d:
-            files = {k: f"{d}/{k}" for k in ("given", "row", "begun", "wisdom")}
-            given = given | dict(row=files["row"], begun=files["begun"])
-            Path(files["given"]).write_text(json.dumps(given))
-            env = os.environ | dict(MRLANG_WISDOM=files["wisdom"])
-            ask = [sys.executable, "-u", str(HERE), files["given"], "--row"]
-            ask += ["--device", args.device]
-            a = time.time()
-            with Watch(card) as watch, open(f"{d}/log", "w+") as log:
-                p, late = subprocess.Popen(ask, env=env, stdout=log, stderr=log), None
-                begun = Path(files["begun"])
-                while p.poll() is None:
-                    since = begun.stat().st_mtime if begun.exists() else None
-                    if time.time() - (since or a) > (2 * WATCHDOG + 60 if since else MAKING):
-                        late = "after its first call" if since else "before its first call"
-                        p.kill()
-                    time.sleep(0.02)
-                log.seek(0)
-                last = clean(" ".join(log.read().split()[-60:]))
-                began = begun.stat().st_mtime if begun.exists() else None
-            if Path(files["row"]).exists():
-                row = json.loads(Path(files["row"]).read_text())
-            else:
-                over = began and time.time() - began >= COUNTS
-                why = f"no end {late}" if late else f"the process ended with {p.returncode}"
-                status = "timeout" if over else "crashed" if began else "lost"
-                row = dict(given["about"], status=status, reason=why, last=last)
-            row |= dict(process_s=time.time() - a, began_at=a, waited_s=waited)
-            row["watch"] = watch.told(p.pid)
-            others = row["watch"].get("others", {}).get("processes", 0)
-            return row | dict(contaminated=bool(others))
-    finally:
-        if lock:
-            lock.close()
+
+
+def one(args, given: dict, card: Card | None) -> dict:
+    """A row in a process of its own."""
+    asked = time.time()
+    with held(args.lock, card), tempfile.TemporaryDirectory() as d:
+        files = {k: f"{d}/{k}" for k in ("given", "row", "begun", "wisdom")}
+        given = given | dict(row=files["row"], begun=files["begun"])
+        Path(files["given"]).write_text(json.dumps(given))
+        env = os.environ | dict(MRLANG_WISDOM=files["wisdom"])
+        ask = [sys.executable, "-u", str(HERE), files["given"], "--row"]
+        ask += ["--device", args.device]
+        a = time.time()
+        with open(f"{d}/log", "w+") as log:
+            p, late = subprocess.Popen(ask, env=env, stdout=log, stderr=log), None
+            watch = Watch(card, p.pid) if card else None
+            if watch:
+                watch.start()
+            begun = Path(files["begun"])
+            while p.poll() is None:
+                since = begun.stat().st_mtime if begun.exists() else None
+                if time.time() - (since or a) > (2 * WATCHDOG + 60 if since else MAKING):
+                    late = "after its first call" if since else "before its first call"
+                    p.kill()
+                time.sleep(0.02)
+            process_s = time.time() - a
+            log.seek(0)
+            last = clean(" ".join(log.read().split()[-60:]))
+            began = begun.stat().st_mtime if begun.exists() else None
+        if Path(files["row"]).exists():
+            row = json.loads(Path(files["row"]).read_text())
+        else:
+            over = began and time.time() - began >= COUNTS
+            why = f"no end {late}" if late else f"the process ended with {p.returncode}"
+            status = "timeout" if over else "crashed" if began else "lost"
+            row = dict(given["about"], status=status, reason=why, last=last)
+        row |= dict(process_s=process_s, began_at=a, waited_s=a - asked)
+        row["watch"] = watch.told() if watch else {}
+        others = row["watch"].get("others", [])
+        for o in others:  # in which step of the row it came
+            steps = row.get("phases", {}).items()
+            o["step"] = max((t, n) for n, t in [("start", 0), *steps] if t <= o["at"])[1]
+        return row | dict(contaminated=any(not o["short"] for o in others))
 
 
 def said(row: dict) -> str:
@@ -818,6 +874,7 @@ def main() -> None:
     done = set()
     with suppress(FileNotFoundError):
         done = {(r["block"], r["id"]) for r in map(json.loads, args.out.open())}
+    card = Card() if args.device == "cuda" else None
     whole, limit = time.time(), json.loads(beside.read_text()).get("card_bytes", 2**62)
     for block in range(1, args.starts + 1):
         for place, name in enumerate(manifest["devices"][args.of][block - 1], 1):
@@ -830,7 +887,7 @@ def main() -> None:
             given = dict(manifest=manifest, about=told | dict(device_limit_bytes=limit))
             given["retirement"] = not args.no_retirement
             given["order_seed"] = manifest["order_seeds"][args.of][block - 1][name]
-            row = one(args, given)
+            row = one(args, given, card)
             with args.out.open("a") as f:
                 f.write(json.dumps(finite(row), allow_nan=False) + "\n")
             other = "  ANOTHER PROCESS" if row["contaminated"] else ""
