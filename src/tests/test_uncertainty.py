@@ -170,6 +170,49 @@ def test_a_draw_depends_on_nothing_else(device):
         assert not torch.equal(first, noise.draw(*other))
 
 
+@pytest.mark.parametrize("kind", [torch.complex64, torch.float32])
+def test_draw_into_matches_allocated_draw(device, kind):
+    noise = Noisy(
+        torch.zeros(3, 4, dtype=kind, device=device),
+        0.3,
+        positive(3, real=not kind.is_complex),
+    )
+    expected = noise.draw(1, 2, 3)
+    storage = torch.full((14,), 17, dtype=kind, device=device)
+    into = storage[1:-1].view(3, 4)
+    assert noise.draw(1, 2, 3, into) is into
+    assert torch.equal(into, expected)
+    assert storage[0] == 17 and storage[-1] == 17
+
+
+@pytest.mark.parametrize("kind", [torch.complex64, torch.float32])
+def test_draw_rejects_invalid_into_before_native_launch(monkeypatch, kind):
+    noise = Noisy(torch.zeros(3, 4, dtype=kind))
+
+    def fail(*args):
+        pytest.fail("invalid destination reached native draws")
+
+    monkeypatch.setattr(uncertainty, "_launch", fail)
+    with pytest.raises(ValueError, match="same shape, dtype and device"):
+        noise.draw(1, 2, 3, torch.empty(2, 6, dtype=kind))
+    with pytest.raises(ValueError, match="same shape, dtype and device"):
+        noise.draw(1, 2, 3, torch.empty(3, 4, dtype=torch.float16))
+    other = torch.float32 if kind.is_complex else torch.complex64
+    with pytest.raises(ValueError, match="same shape, dtype and device"):
+        noise.draw(1, 2, 3, torch.empty(3, 4, dtype=other))
+    with pytest.raises(ValueError, match="same shape, dtype and device"):
+        noise.draw(1, 2, 3, torch.empty(3, 4, dtype=kind, device="meta"))
+    with pytest.raises(ValueError, match="contiguous"):
+        noise.draw(1, 2, 3, torch.empty(4, 3, dtype=kind).T)
+    with pytest.raises(ValueError, match="contiguous"):
+        noise.draw(1, 2, 3, torch.empty(1, 4, dtype=kind).expand(3, 4))
+    with pytest.raises(ValueError, match="views resolved"):
+        noise.draw(1, 2, 3, torch._neg_view(torch.empty(3, 4, dtype=kind)))
+    if kind.is_complex:
+        with pytest.raises(ValueError, match="views resolved"):
+            noise.draw(1, 2, 3, torch.empty(3, 4, dtype=kind).conj())
+
+
 @pytest.mark.parametrize("axis", [0, 1, 2])
 @pytest.mark.parametrize("scaled", [None, "all", "coils", "places"])
 def test_the_factor_and_its_transpose(device, axis, scaled):
