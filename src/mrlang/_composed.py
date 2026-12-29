@@ -121,7 +121,19 @@ def _records(f: LinearOperator, device, held: list) -> list[list[int]] | None:
             return None
         held.append(_once(w))
         weights = _laid(w, f.oshape, f.pairs)
-        return [_record(WEIGHTS, adjoint, *shapes, weights=weights)]
+        steps = [_record(WEIGHTS, adjoint, *shapes, weights=weights)]
+        # A volume that multiplies every coil beside its map (`_layout._Placed`).
+        if (volume := getattr(f, "times", None)) is not None:
+            if volume.dtype not in NUMBERS or not _there(volume, device):
+                return None
+            held.append(volume)
+            image = f.ishape, f.ishape
+            weights = _laid(volume, f.ishape)
+            steps.insert(
+                len(steps) if adjoint else 0,
+                _record(WEIGHTS, adjoint, *image, weights=weights),
+            )
+        return steps
     if type(f) is Mix:
         w, first = as_given(f), 1 if f.packed else 2
         if not _there(w, device):
@@ -433,6 +445,11 @@ class Composed(LinearOperator):
     def _name(self) -> str:
         return self.op._name()
 
+    def native(self) -> tuple[ctypes.c_void_p, ctypes._Pointer]:
+        """What runs the passes, and them, for a loop in C++."""
+        run = ctypes.cast(self._lib.mrlang_lines_any_run, ctypes.c_void_p)
+        return run, ctypes.cast(self._passes.at, ctypes.POINTER(ctypes.c_int64))
+
     def _apply_native(
         self, x: torch.Tensor, out: torch.Tensor | None = None, add: bool = False
     ) -> torch.Tensor:
@@ -516,11 +533,10 @@ def _between(plan, device: torch.device) -> int:
 def _faster(op: LinearOperator, passes: Composed, device: torch.device) -> bool:
     """Whether ``passes`` run rather than the kernels of parts of ``op``.  No formula
     tells the two apart: slices excited together (2 x 128^3, 8 coils, samples picked
-    one by one, 4 threads) took 80 ms for 319, field map segments up to 1.3 times as
-    long as their kernels a coil at a time.  Small operators are timed once, the others
-    go by the memory: the passes never have the images of the coils.  On a card the
-    kernels stay where nothing was timed, all are there and the memory is enough.  A
-    part without one is a pass already, and joined with what lies beside it."""
+    one by one, 4 threads) took 80 ms for 319.  Small operators are timed once, the
+    others go by the memory: the passes never have the images of the coils.  On a card
+    the kernels stay where nothing was timed, all are there and the memory is enough.
+    A part without one is a pass already, and joined with what lies beside it."""
     from . import _apply, _choices, _stream
     from ._linop import _Compose
 
@@ -558,12 +574,16 @@ def _faster(op: LinearOperator, passes: Composed, device: torch.device) -> bool:
         # There the kernels win as a rule: the passes have to be seen to be faster
         # (`taken` lets a leaner way lose a twentieth).
         costs["passes"] *= 1.1
+    else:
+        # Here the passes do, and what a kernel of all of ``op`` works in is not known.
+        costs["parts"] *= 1.1
     return _choices.pick("passes", case, costs, runs, device, held=held) == "passes"
 
 
 def chosen(op: LinearOperator, device: torch.device, dtype) -> Composed | None:
-    """``op`` as passes where no kernel takes it and those of its parts would have the
-    images of all coils between them."""
+    """``op`` as passes: on a card where no kernel takes it and those of its parts would
+    have the images of all coils between them, on a processor wherever there are any
+    and no trial shows its kernels to be faster."""
     kept = op.__dict__
     if dtype != torch.complex64 or kept.get("_in_lines") or kept.get("_no_passes"):
         return None
@@ -572,11 +592,8 @@ def chosen(op: LinearOperator, device: torch.device, dtype) -> Composed | None:
     key = "composed", device
     if key not in op._kept:
         op._kept[key] = None
-        if _apart(op, device) or device.type == "cpu":
-            found = composed(op, device)
-        else:
-            found = None
-        if isinstance(found, Composed):
+        wanted = device.type == "cpu" or _apart(op, device)
+        if wanted and isinstance(found := composed(op, device), Composed):
             if _faster(op, found, device):
                 op._kept[key] = found
             else:

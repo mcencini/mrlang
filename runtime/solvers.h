@@ -36,7 +36,7 @@
 
 namespace mrlang_solvers {
 
-enum Kind : int32_t { KERNEL = 0, HOST = 1, SCALE = 2, ADD = 3, LINES = 4 };
+enum Kind : int32_t { KERNEL = 0, HOST = 1, SCALE = 2, ADD = 3, LINES = 4, PASSES = 5 };
 
 /// Buffers a step names: the operator's own input and output, or a number.
 enum : int32_t { INPUT = -1, OUTPUT = -2 };
@@ -57,8 +57,10 @@ struct Gather {
 
 /// One step.  Mirrors _native.Step in Python.
 struct Step {
-  void *fn;      // KERNEL: the function;  LINES: a card's generated kernel (Lines)
-  int64_t *args; // KERNEL, LINES: its arguments; the buffers' slots are filled in
+  void *fn;      // KERNEL: the function;  LINES: a card's generated kernel (Lines);
+                 // PASSES: a processor's mrlang_lines_any_run
+  int64_t *args; // KERNEL, LINES: its arguments; the buffers' slots are filled in;
+                 // PASSES: those of one product (compose.h)
   union {
     double factor; // SCALE: out = factor in;  ADD: out += factor in
     // KERNEL: null, or the settings of a line kernel's library (mrlang_lines_tune),
@@ -164,6 +166,12 @@ template <class V> int apply(V &v, const Program &A, int32_t x, int32_t y) {
         break;
       }
       if (int bad = s.gather ? v.spread(s, from, to) : launch(s, s.args))
+        return bad;
+      break;
+    }
+    case PASSES: {
+      using Run = int (*)(const void *passes, const void *src, void *dst, int adds);
+      if (int bad = reinterpret_cast<Run>(s.fn)(s.args, from, to, 0))
         return bad;
       break;
     }
