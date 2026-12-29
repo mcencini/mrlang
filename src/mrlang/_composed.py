@@ -716,10 +716,13 @@ def _taken(
         told.update(selected=PARTS, decision="only")
         return None
     # Memory comes before time, in the trial as well: a way that works in more than what
-    # goes in and comes out is only for a product that has no other.
+    # goes in and comes out is only for a product that has no other.  Nor is one timed
+    # that needs more than both the way by the rules and the kernels: launches side by
+    # side are 6 to 15 % faster for 4 to 6 times the memory.
     ends = 8 * (math.prod(op.ishape) + math.prod(op.oshape))
     room = _stream.available(device)
-    most = min(max(ends, _choices.SMALL), room // 4)
+    usual = max(8 * passes.work, 0 if parts is None else parts[1])
+    most = min(max(min(ends, usual), _choices.SMALL), room // 4)
     if parts is not None and parts[1] > most:
         parts = None
     elif parts is not None and device.type == "cuda":
@@ -748,10 +751,10 @@ def _taken(
     # What a kernel of all of ``op`` works in is not known, and on a card the kernels
     # win as a rule.
     first = told["rules_s"]
-    costs = {n: 1.1 * max(first, seconds(w)) for n, w in fits.items()}
+    costs = {n: max(first + 0.1 * (s := seconds(w)), 1.1 * s) for n, w in fits.items()}
     for form in _forms(op):  # each is looked at, however many bytes it moves
         leads = next((n for n in fits if n.startswith(form)), rules)
-        costs[leads] = 1.1 * first
+        costs[leads] = min(costs[leads], 1.1 * first)
     costs[rules] = first
     if parts is not None:
         kernels = first / 1.1 if device.type == "cuda" else 1.1 * first

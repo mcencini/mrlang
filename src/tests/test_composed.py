@@ -669,6 +669,29 @@ def test_a_pattern_written_out_in_full_is_alike_all_the_same(
     assert (_composed.composed(N, host)._apply_native(x) - y).norm() < 1e-5 * y.norm()
 
 
+def test_images_that_take_turns_group_the_rows_of_each_plane():
+    """Several images of a part add to one: a thread that takes the planes one by one
+    never waits for rows of a group that it only comes to in the next plane."""
+    grid, host = (6, 10, 16), torch.device("cpu")
+    if _composed._library(host) is None:
+        pytest.skip("no kernels")
+    g = torch.Generator().manual_seed(2)
+    mask = (torch.rand(1, 10, 1, generator=g) > 0.4).float()
+    maps, b, c, x = (
+        torch.randn(*shape, dtype=torch.complex64, generator=g)
+        for shape in ((3, *grid), (4, 16), (4, *grid), grid)
+    )
+    S = mr.Segmented(mr.Sense(maps, mask=mask), b, c)
+    want = S.H(S(x))
+    seen = 0
+    for name, op in _composed.ways(S.N, host).items():
+        if isinstance(op, str) or not name.endswith("coils"):
+            continue
+        seen += 1
+        assert (op._apply_native(x) - want).norm() < 1e-5 * want.norm(), name
+    assert seen
+
+
 def test_the_trial_may_take_any_way(monkeypatch):
     """An operator gives its image whichever way it is told to go, by the choice or by
     hand, and says what it had to choose from."""
