@@ -39,12 +39,14 @@ void mrlang_lines_any_drop(void *) {}
 const char *name(int k) { return found[size_t(k)].name.c_str(); }
 int many() { return int(found.size()); }
 double images(int k) { return double(compose::moved(found[size_t(k)].plan)); }
-// How many passes a plan has, with up to `items` parts a launch or planes in one.
+// How many passes a plan has, with up to `items` parts a launch or planes in one: 1, or
+// the columns of a block.
 int count(int k, int items, int in_planes, double processors) {
   const auto &plan = found[size_t(k)].plan;
   const score::Room room{processors, 1024, eight};
   if (in_planes) {
-    const auto all = score::in_planes(plan, compose::planes(plan), room);
+    const size_t columns = in_planes > 1 ? size_t(in_planes) : 0;
+    const auto all = score::in_planes(plan, compose::planes(plan), room, columns);
     if (!all)
       return -1;
     passes = *all;
@@ -144,6 +146,19 @@ def test_planes_in_one_launch_move_less(score, monkeypatch):
     assert n == 3
     assert score.count(k, 64, 1, 4) == 1
     assert score.total(MOVED) < 0.5 * launches
+
+
+def test_a_block_waits_alone_as_beside_another(score, monkeypatch):
+    """Sixteen columns of 192 leave a processor no shared memory for a second block, and
+    what it could do meanwhile is lost: the same slices at once take twice the work."""
+    assert _look(score, monkeypatch, _alike(8, (12, 192, 192)))
+    k = _whole(score)
+    work, seconds = {}, {}
+    for columns in (16, 8):
+        assert score.count(k, 1, columns, 84) == 1
+        work[columns], seconds[columns] = score.total(WORK), score.seconds()
+    assert work[16] == pytest.approx(2 * work[8], rel=0.1)
+    assert seconds[16] > 1.3 * seconds[8]
 
 
 def test_what_is_not_known_is_no_number(score, monkeypatch):
