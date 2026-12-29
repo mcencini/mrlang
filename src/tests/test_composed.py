@@ -1,6 +1,7 @@
 """Products put together from passes (compose.h, runtime/cuda/lines/any.cu)
 against every factor written out in double precision."""
 
+import collections
 import contextlib
 import ctypes
 import functools
@@ -588,6 +589,47 @@ def test_coils_that_fold_go_together_at_every_place(some, library, monkeypatch):
     assert refused.count(None) > len(refused) // 2
 
 
+@pytest.mark.parametrize("some", range(4))
+def test_every_way_through_a_product_gives_its_image(some, library, monkeypatch):
+    """Not only the one by the rules: each order of passes, and each way that threads
+    or blocks go through them.  Its name makes it again, and other names nothing."""
+    lib, most, longest = library
+    monkeypatch.setattr(_composed, "_library", lambda device: _composed._entries(lib))
+    host, seen = torch.device("cpu"), collections.Counter()
+    for seed in range(40_000 + some, 40_000 + most // 4, 4):
+        folds = seed % 8 < 4
+        factors = _coils_that_fold(seed, longest) if folds else drawn(seed, longest)
+        op = _Compose(list(reversed(factors)), simple=True)
+        listed = _composed.ways(op, host)
+        made = {n: way for n, way in listed.items() if not isinstance(way, str)}
+        assert set(_composed.ways(op, host, lacking=False)) == set(made)
+        if isinstance(ruled := _composed.composed(op, host), str):
+            assert not made
+            continue
+        first = made[next(iter(listed))]
+        told = ("parts", "passes", "work", "launches", "moved")
+        assert all(getattr(first, t) == getattr(ruled, t) for t in told)
+        g = torch.Generator().manual_seed(seed)
+        x = torch.randn(op.ishape, dtype=torch.complex64, generator=g)
+        want, single = x.to(torch.complex128), x
+        for f in reversed(op._factors()):
+            want = applied(f, want)
+            single = applied(f, single).to(torch.complex64)
+        rounding = 1e6 * float((single - want).abs().max())
+        size = max(rounding, float(want.abs().max()), 0.1 * float(x.abs().max()))
+        for name, way in made.items():
+            seen[name.split(" / ")[1]] += 1
+            got = way._apply_native(x)
+            assert (got - want).abs().max() / size < 2e-5, (seed, name, op)
+            again = _composed.composed(op, host, name)
+            assert torch.equal(again._apply_native(x), got), (seed, name)
+        for name, why in listed.items():
+            if name not in made:
+                assert why and isinstance(_composed.composed(op, host, name), str)
+        assert isinstance(_composed.composed(op, host, "3d [] / passes"), str)
+    assert len(seen) > (0 if most == 40 else 3), seen
+
+
 def test_coils_that_fold_there_and_back_take_no_work_space(library, monkeypatch):
     """One pass a coil and nothing stored between them, whatever stands in front."""
     lib, *_ = library
@@ -1027,8 +1069,11 @@ def test_phases_where_a_thread_has_some_places(axis, coils, library, monkeypatch
     F = FFT(shape, tuple(len(lead) + d for d in range(3)), centered=False)
     numbers = torch.tensor([0.03, 0.04, 1.3], dtype=torch.float64)
     ramp = Ramp(shape, numbers, len(lead) + axis)
+    # What a card's kernels cannot do they say.
+    beside = "phases that follow from the place, beside other weights"
+    may = (None,) if library[1] > 40 else (None, beside)
     for factors in ([F, ramp], [ramp, F.H], [F, ramp, F.H]):
-        assert _checked(1, library[0], monkeypatch, factors=factors) is None
+        assert _checked(1, library[0], monkeypatch, factors=factors) in may
 
 
 @pytest.mark.parametrize("back", [False, True])

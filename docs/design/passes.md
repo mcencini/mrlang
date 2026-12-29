@@ -279,7 +279,20 @@ then the passes of each part: `3d 8*[line0(1|0) line1 inner line1 line0(0|1)]` i
 one, with a weight as the first pass loads and one as the last stores. No size and no limit of
 a machine is in it, so for one product it means the same plan everywhere.
 
-The list is for comparing plans (issue 412). Making an operator does not ask for it.
+Threads, or a card's blocks, can go through one plan in several ways too. `Any::settle` in
+any.cu makes what one of them needs or says why the plan has none:
+
+- on a processor `strips` (a thread takes some places through all passes), `coils` (a volume of
+  its own for each thread), `slabs` and `folds` (for samples in a regular pattern), `parts` (a
+  coil for each thread, a sum of its own) and `passes` (all threads in one pass after the other);
+- on a card `planes` (three passes in one launch) and `launches`.
+
+`_composed.ways(op, device)` lists every plan with each of these, named by both: `3d ... /
+strips`. The way by the rules comes first, and `lacking=False` leaves out what cannot run.
+`_composed.composed(op, device, name)` makes one or says why not; nothing takes its place. A
+new way is a word in `Any::Way` and `way_names` and a case in `settle`.
+
+The list is for comparing (issue 412). Making an operator does not ask for it.
 
 `runtime/common/score.h` says how long a plan takes on a card, from what its passes do and the
 speeds measured on that card (`card.h`), without a size or a card's name in a rule. For each launch
