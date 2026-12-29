@@ -56,10 +56,66 @@ def test_sampling_preserves_cg_lock_and_refuses_unrecognized_products():
     pinned = _shifted.solve(a, b, method="cg", lam=0.5)
     assert direct.method == "fft_diagonal" and pinned.method == "cg"
     torch.testing.assert_close(direct.x, pinned.x, rtol=3e-6, atol=2e-6)
+    image = _shifted.solve(f @ mask, b, method="auto", lam=0.5)
+    assert image.method == "diagonal"
+    torch.testing.assert_close(image.x, b / (mask.weights.square() + 0.5))
     for unsupported in (
-        f @ mask,
         a @ mr.Diagonal(b),
         mr.Sampling(torch.ones(4, 8), shape, storage=torch.bfloat16) @ f,
     ):
         with pytest.raises((TypeError, ValueError)):
             _shifted.solve(unsupported, b, method="auto", lam=0.5)
+
+
+@pytest.mark.parametrize("inverse", [False, True])
+def test_fully_sampled_coils_against_dense(inverse):
+    shape = (2, 5)
+    gen = torch.Generator().manual_seed(259)
+    maps = torch.randn((3, 5), dtype=torch.complex64, generator=gen)
+    maps[:, 2] = 0
+    coils = mr.Coils(maps, shape)
+    f = mr.FFT(coils.oshape, axes=-1, centred=False)
+    a = (f.H if inverse else f) @ coils
+    b = torch.randn(shape, dtype=torch.complex64, generator=gen)
+    result = _shifted.solve(a, b, method="auto", lam=0.5)
+    assert result.method == "diagonal" and "output FFT" in result.reason
+    transform = torch.fft.ifft if inverse else torch.fft.fft
+    dense = transform(torch.diag_embed(maps.cdouble()), dim=1, norm="ortho").flatten(
+        0, 1
+    )
+    want = torch.linalg.solve(dense.mH @ dense + 0.5 * torch.eye(5), b.cdouble().mT).mT
+    torch.testing.assert_close(result.x, want.cfloat(), rtol=3e-6, atol=2e-6)
+    r = a.H(a(result.x)) + 0.5 * result.x - b
+    assert result.residual == pytest.approx(
+        float(r.cdouble().norm() / b.cdouble().norm())
+    )
+    pinned = _shifted.solve(a, b, method="auto", lam=0.5, precond=mr.Identity(shape))
+    assert pinned.method == "cg" and pinned.preconditioner == "Identity"
+    torch.testing.assert_close(pinned.x, result.x, rtol=1e-5, atol=1e-5)
+
+
+def test_output_fft_preserves_mix_blocks():
+    weights = torch.tensor([[1.0, 2.0, 3.0], [1.0, 0.0, -1.0]])
+    mix = mr.Mix(weights, (3,))
+    a = mr.FFT(mix.oshape, axes=0) @ mix
+    b = torch.tensor([2 + 1j, 1, -1])
+    result = _shifted.solve(a, b, method="direct", lam=1.0)
+    assert result.method == "mix" and "output FFT" in result.reason
+    system = weights.double().T @ weights.double() + torch.eye(3)
+    torch.testing.assert_close(
+        result.x, torch.linalg.solve(system.cdouble(), b.cdouble()).cfloat()
+    )
+
+
+def test_output_fft_never_cancels_through_sampling_or_bypasses_map_guards():
+    b = torch.ones(8, dtype=torch.complex64)
+    maps = torch.ones(2, 8, dtype=torch.complex64)
+    f = mr.FFT(maps.shape, axes=-1)
+    mask = mr.Sampling(torch.arange(8).float() % 2, maps.shape)
+    for a in (
+        mask @ f @ mr.Coils(maps, b.shape),
+        f @ mr.Coils(maps, b.shape, storage=torch.bfloat16),
+        f @ mr.Coils(maps.clone().requires_grad_(), b.shape),
+    ):
+        with pytest.raises(ValueError):
+            _shifted.solve(a, b, method="auto", lam=0.5)
