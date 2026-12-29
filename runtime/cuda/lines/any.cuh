@@ -1699,15 +1699,18 @@ struct answers<AnyLine<AX>> : std::integral_constant<bool, 2 != AX> {};
 template <int AX>
 struct answers<AnyRound<AX, AnyLine<AX>>> : std::true_type {};
 
-/* `go` with the kind of kernel. */
+/* `go` with the kind of kernel.  No, where a solver's sums are asked of one without them: left
+ * out in silence they would count as made (`Any::sums`). */
 template <class Op, class Go>
 bool by_answer(const Answer& answer, const Go& go)
 {
-	if constexpr (answers<Op>::value)
-		if (nullptr != answer.last.p)
-			return go(answer);
+	if (nullptr == answer.last.p)
+		return go(Unasked{});
 
-	return go(Unasked{});
+	if constexpr (answers<Op>::value)
+		return go(answer);
+
+	return false;
 }
 
 /* A matrix in the middle of a transform needs more registers than the transform, up to four images
@@ -2364,7 +2367,7 @@ bool launch_any_strided(const Geom& m, L l, const Many<Op>& given, cudaStream_t 
 		const Launch b(MRLANG_WHO, { l.P, m.nx, many, m.S_in, m.n_in, m.n_out, fwd, ops.coils, SHELVES ? 2 : SUMS ? 3 : answers<Op>::value && std::is_same<End, Answer>::value }, PASS_STRIDED, l.P, 1, m.nx * many, room, stream);
 		const cplx* table = twiddles(l.P);
 		unsigned T = b.lines, threads = b.threads;
-		size_t shared = shared_of(l.P, T);
+		size_t shared = shared_of(l.P, T, threads);
 
 		if ((0 == T) || (nullptr == table))
 			return false;
@@ -2435,7 +2438,7 @@ bool launch_any_round(const Geom& m, L l, const Many<Op>& ops, cudaStream_t stre
 		const Launch b(MRLANG_WHO, { l.P, m.nx, many, m.S_in, m.n_in, m.n_out, ops.coils, KEEPS ? 2 : answers<Op>::value && std::is_same<End, Answer>::value }, PASS_STRIDED, l.P, 1, m.nx * many, room, stream);
 		const cplx* table = twiddles(l.P);
 		unsigned T = b.lines, threads = b.threads;
-		size_t shared = shared_of(l.P, T);
+		size_t shared = shared_of(l.P, T, threads);
 
 		if ((0 == T) || (nullptr == table))
 			return false;
@@ -2515,7 +2518,7 @@ bool launch_any_row(size_t rows, size_t plane, L l, const Many<Op>& ops, cudaStr
 	l.bare = tune().bare;
 
 	const unsigned grid = (unsigned)((rows + T - 1) / T) * ops.items;
-	any_row_kernel<Op, L><<<grid, b.threads, shared_of(l.P, T), stream>>>(rows, plane, l, table, ops, fwd ? 1 : 0, centred, T);
+	any_row_kernel<Op, L><<<grid, b.threads, shared_of(l.P, T, b.threads), stream>>>(rows, plane, l, table, ops, fwd ? 1 : 0, centred, T);
 	return true;
 }
 
@@ -2534,7 +2537,7 @@ bool launch_any_inner(cplx* B, ptrdiff_t next, size_t rows, size_t nx, L l, cons
 	l.bare = tune().bare;
 
 	const dim3 grid((unsigned)((rows + T - 1) / T), ops.items);
-	any_inner_kernel<Op, L><<<grid, b.threads, shared_of(l.P, T), stream>>>(B, next, rows, nx, l, outer, table, ops, T);
+	any_inner_kernel<Op, L><<<grid, b.threads, shared_of(l.P, T, b.threads), stream>>>(B, next, rows, nx, l, outer, table, ops, T);
 	return true;
 }
 
@@ -2552,7 +2555,7 @@ bool launch_any_mixed(cplx* B, ptrdiff_t next, size_t rows, size_t nx, unsigned 
 	l.bare = tune().bare;
 
 	const dim3 grid((unsigned)rows, ops.items);
-	any_mixed_kernel<Op, L><<<grid, b.threads, shared_of(l.P, count), stream>>>(B, next, nx, count, apart, l, outer, table, ops);
+	any_mixed_kernel<Op, L><<<grid, b.threads, shared_of(l.P, count, b.threads), stream>>>(B, next, nx, count, apart, l, outer, table, ops);
 	return true;
 }
 

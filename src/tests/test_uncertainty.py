@@ -871,6 +871,26 @@ def test_two_scans_share_the_noise_of_their_coils():
     assert float(ratio.median()) == pytest.approx(1, abs=0.03)
 
 
+@pytest.mark.parametrize("fit", ["gauss_newton", "irgnm"])
+def test_noise_of_a_calibration_that_the_data_share(device, fit):
+    """``a x = y`` and ``x = 0`` with a pull of 2 to 1/2, at a = 2 and y = 3 with one
+    noise in both: 2/7 of it through the data and -1/7 through ``a``, which turns the
+    direction in which a misfit is left.  (Issue 151, the reference by GPT.)"""
+
+    def program(noise):
+        a = 2 + noise
+        model = mr.SignalModel(lambda x: torch.stack([a * x[..., 0], x[..., 0]], -1))
+        y = torch.stack([3 + noise, 0 * noise]).to(torch.complex64)
+        start = torch.full((*noise.shape, 1), 0.5, device=device)
+        if fit == "gauss_newton":
+            return mr.gauss_newton(model, y, start, lam=2.0)
+        return mr.irgnm(model, y, start, start, alpha=2.0, alpha_min=2.0)
+
+    noise = Noisy(torch.zeros(4, 4, device=device), 0.01)
+    found = covariance(program, noise, probes=200)
+    assert float(found.std(0).mean()) == pytest.approx(0.01 / 7, rel=0.05)
+
+
 # --- the derivative that is used again ------------------------------------------------
 
 

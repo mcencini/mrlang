@@ -426,7 +426,8 @@ bool plane_laid(Planes a, const mrlang::planes::Slices& slices, Kernel kernel, b
 
 	a.held = (a.n0 * a.T0 <= MRLANG_PLANE_HELD * MRLANG_PLANE_THREADS) && ((nullptr == holds) || ('0' != holds[0]));
 
-	const size_t room = way.room + mrlang::planes::maps(a.kept, way.T0);
+	/* No less than the sums of its threads take (`Last::total`). */
+	const size_t room = std::max(way.room + mrlang::planes::maps(a.kept, way.T0), sizeof(double) * MRLANG_PLANE_THREADS);
 
 	if (cudaSuccess != cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)room)) {
 
