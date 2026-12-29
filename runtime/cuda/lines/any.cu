@@ -1524,7 +1524,7 @@ struct Any {
 		const compose::Pass& p = part.passes.back();
 		const bool line = ((compose::Pass::LINE == p.kind) && (2 != p.axis)) || (compose::Pass::ROUND == p.kind);
 
-		return (1 == plan.outputs) && !plan.clears && (0 == plan.writes) && (p.out == plan.output) && (0 == p.store.table.many)
+		return (1 == plan.outputs) && !plan.clears && (0 == plan.writes) && (p.out == plan.output) && (0 == p.store.table.many) && (0 == p.load.table.many)
 			&& (compose::Place::OUTPUT == p.store.array) && (line || ((compose::Pass::SIDE == p.kind) && !p.forward));
 	}
 #endif
