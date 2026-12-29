@@ -21,7 +21,6 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Sequence
 
-import numpy as np
 import torch
 
 from ._equation import Unreadable
@@ -146,7 +145,13 @@ def _roots(part: dict) -> list[float]:
     line = [0.0] * (int(max(powers)) + 1)
     for p, c in zip(powers, part.values(), strict=True):
         line[int(p)] = c
-    found = np.roots(line[::-1])
+    while line and not line[-1]:
+        line.pop()
+    if len(line) < 2:
+        return []
+    matrix = torch.diag(torch.ones(len(line) - 2, dtype=torch.float64), -1)
+    matrix[0] = -torch.tensor(line[-2::-1], dtype=torch.float64) / line[-1]
+    found = torch.linalg.eigvals(matrix).tolist()
     return sorted(float(r.real) for r in found if r.real > 0 and abs(r.imag) < 1e-9 * abs(r))  # fmt: skip # noqa: E501
 
 
