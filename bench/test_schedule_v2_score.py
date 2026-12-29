@@ -1,5 +1,6 @@
 """All rows are synthetic. No operators or trial runs."""
 
+import random
 import unittest
 from copy import deepcopy
 
@@ -33,6 +34,10 @@ def fixture():
         freeze_sha256=SHA,
         cases=cases,
         devices={"A40": [all_ids] * 3, "RTX4060": [transfer] * 3},
+        order_seeds={
+            "A40": [dict.fromkeys(all_ids, 0)] * 3,
+            "RTX4060": [dict.fromkeys(transfer, 0)] * 3,
+        },
     )
 
 
@@ -42,6 +47,7 @@ def route(t):
 
 def ordinary():
     routes = {"C": route(105), "H": route(100), "G": route(102), "K": route(110)}
+    rng = random.Random(0)
     return dict(
         manifest_sha256=SHA,
         freeze_sha256=SHA,
@@ -59,7 +65,7 @@ def ordinary():
         generated=["G"],
         rules="G",
         routes=routes,
-        order=[list(routes)] * 9,
+        order=[rng.sample(sorted(routes), len(routes)) for _ in range(9)],
     )
 
 
@@ -72,6 +78,14 @@ def rows(manifest, device):
 
 
 class TestCampaign(unittest.TestCase):
+    def test_wrong_permutation(self):
+        m = fixture()
+        b = rows(m, "RTX4060")
+        b[0]["order"][1].reverse()
+        result = score(m, SHA, b, ("RTX4060",))["RTX4060"]
+        self.assertFalse(result["passed"])
+        self.assertIn("different round order", str(result["problems"]))
+
     def test_denominators(self):
         m = fixture()
         a = rows(m, "A40")

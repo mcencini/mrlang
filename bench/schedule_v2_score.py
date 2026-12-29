@@ -22,6 +22,7 @@ import gzip
 import hashlib
 import json
 import math
+import random
 import re
 from collections import defaultdict
 from pathlib import Path
@@ -90,8 +91,12 @@ def design(manifest):
     for device, expected in zip(DEVICES, (keys, transfer), strict=True):
         blocks = manifest["devices"][device]
         require(len(blocks) == 3, "expected three blocks")
-        for block in blocks:
+        orders = manifest["order_seeds"][device]
+        require(len(orders) == 3, "missing order seeds")
+        for block, seeds in zip(blocks, orders, strict=True):
             require(names(block) == expected, f"wrong membership for {device}")
+            require(seeds.keys() == expected, "wrong order seed membership")
+            require(all(integer(s) and s < 2**63 for s in seeds.values()), "bad seed")
     return {r["id"]: r for r in cases}
 
 
@@ -318,6 +323,11 @@ def device_score(manifest, sha, device, cases, records, hashes):
             require(row["manifest_sha256"] == sha, "wrong manifest")
             require(row["freeze_sha256"] == manifest["freeze_sha256"], "wrong freeze")
             result = start(row, cases[k])
+            if row["status"] == "ok":
+                rng = random.Random(manifest["order_seeds"][device][i - 1][k])
+                labels = sorted(row["routes"])
+                order = [rng.sample(labels, len(labels)) for _ in range(ROUNDS)]
+                require(row["order"] == order, "different round order")
             if "hashes" in row:
                 require(hashes.setdefault(k, row["hashes"]) == row["hashes"], "data")
             starts[i, k] = result

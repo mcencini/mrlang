@@ -15,8 +15,12 @@ import random
 import sys
 from pathlib import Path
 
-import schedule_v2_composition as composition
-import schedule_v2_core as core
+if __package__:
+    from . import schedule_v2_composition as composition
+    from . import schedule_v2_core as core
+else:
+    import schedule_v2_composition as composition
+    import schedule_v2_core as core
 
 USED = {120, 168, 192, 216, 240, 256}
 LAPTOP = set(
