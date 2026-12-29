@@ -164,6 +164,17 @@ struct Moving {
 	};
 	MRLANG_DEVICE cplx mid(At at, cplx v) const { return cmul(v, turn((float)frequency(at.f) * at.t)); }
 
+	/* Two moves along an axis, one after the other. */
+	Moving operator+(const Moving& b) const
+	{
+		Moving m = *this;
+
+		m.k0 += b.k0;
+		m.k1 += b.k1;
+		m.k2 += b.k2;
+		return m;
+	}
+
 	void beside(const Moving&) {}	/* the items of a group move alike */
 	MRLANG_DEVICE void go(const Moving&, size_t) {}
 };

@@ -13,6 +13,7 @@ import ctypes
 import functools
 import itertools
 import math
+import threading
 import time
 import weakref
 from collections.abc import Sequence
@@ -21,7 +22,7 @@ from contextlib import nullcontext
 import torch
 import torch.autograd.forward_ad as fwAD
 
-from . import _apply, _lattice, _runtime
+from . import _apply, _composed, _lattice, _runtime
 from ._autograd import constant, recorded, tracked
 from ._coils import (
     CoilKernels,
@@ -40,12 +41,14 @@ from ._linop import (
     Mix,
     Multiply,
     Ramp,
+    _Compose,
     _tensor_type,
     form,
 )
 from ._nlop import NonlinearOperator
 from ._nufft import NUFFT
 from ._sampled import Lines, Sampled
+from ._shape import Reshape
 from ._stream import available
 
 #: The axis of ``(x, y, z)`` each shear moves the grid along, in the order they
@@ -380,6 +383,57 @@ def _turned(
         return bool(run(*args, instead=False))
 
 
+@functools.lru_cache(maxsize=256)
+def _planned(grid, back: bool, K: int | None, phased: bool, moves, device):
+    """The passes ``moves`` of a turned volume, put together once for any numbers,
+    basis and phase (``_composed.Composed.given``); None where there are none.
+    ``back``: E.H T rather than T E, as in ``turning``."""
+    steps = []  # as they act
+    for j in moves:
+        along = 2 - SHEAR_AXES[j]
+        F = FFT(grid, axes=(along,), centred=False)
+        ramp = Ramp(grid, torch.zeros(3, dtype=torch.float64), along)
+        steps += [F, ramp, F.H]
+    ends = []
+    if K is not None:
+        row = torch.empty(K, 1, dtype=torch.complex64, device="meta")
+        ends += [Mix(row, (1, *grid)).H, Reshape(grid, (1, *grid))]
+    if phased:
+        phase = torch.empty(grid, dtype=torch.complex64, device="meta")
+        ends.append(Multiply(phase, grid))
+    steps = [*steps, *(f.H for f in reversed(ends))] if back else [*ends, *steps]
+    if not steps:
+        return None
+    found = _composed.composed(_Compose(steps[::-1], simple=True), device)
+    return None if isinstance(found, str) else (found, threading.Lock())
+
+
+def _by_passes(numbers, grid, what: int, work, load=(), add=(), basis=None, phase=None):
+    """``_turned`` for one volume by the general passes (runtime/common/compose.h)."""
+    back, numbers = what == ADJOINT, numbers.to("cpu", torch.float64)
+    ends = add if back else load
+    K = None if basis is None or not ends else basis.numel()
+    phase = phase if ends else None
+    # The most places that a line of each pass goes.
+    size = grid[::-1]
+    far = [[*(size[b] / 2 for b in range(3) if b != a), 1] for a in SHEAR_AXES]
+    most = (numbers.abs() * torch.tensor(far, dtype=torch.float64)).sum(-1)
+    moves = tuple((most > STILL).nonzero().ravel().tolist())
+    device = work[0].device
+    found = _planned(tuple(grid), back, K, phase is not None, moves, device)
+    if found is None:
+        return False
+    passes, alone = found
+    given = [] if K is None else [basis.conj().resolve_conj().contiguous()]
+    given += [] if phase is None else [phase.resolve_conj().contiguous()]
+    x, out = (work[0], (*add, *work)[0]) if back else ((*load, *work)[0], work[0])
+    with alone:
+        given = given[::-1] if back else given
+        passes.given(numbers[list(moves)], given, spends=back)
+        passes._apply_native(x, out, add=back and bool(ends))
+    return True
+
+
 def _backwards(passes: torch.Tensor) -> torch.Tensor:
     """The numbers of the inverse, whose passes act in the same order of axes."""
     return -passes.flip(-2)
@@ -388,6 +442,9 @@ def _backwards(passes: torch.Tensor) -> torch.Tensor:
 def _move(numbers: torch.Tensor, grid, what: int, work, **more) -> None:
     """``_turned``, or where no kernel takes the product (a length with a prime factor
     above 31 on a card) the same step by step, with arrays for every step."""
+    if what in (FORWARD, ADJOINT) and _by_passes(numbers, grid, what, work, **more):
+        return
+    numbers = numbers.contiguous().to(work[0].device)
     if not _turned(numbers, grid, what, work, **more):
         _stepped(numbers, what, work, **more)
 
@@ -497,7 +554,6 @@ class RigidTransform(LinearOperator):
         grid = self.ishape[-3:]
         flat = x.reshape(-1, *grid), out.reshape(-1, *grid)
         numbers = _backwards(self._passes) if self.adjoint else self._passes
-        numbers = numbers.contiguous().to(x.device)
         for a, b in zip(*flat, strict=True):
             _move(numbers, grid, FORWARD, [b], load=[a])
         return out
@@ -739,7 +795,11 @@ class _ShotLines(LinearOperator):
             for images in ("load", "add"):
                 given = more.get(images, ())
                 more[images] = [v if v is None else v[first:last] for v in given]
-        numbers = self._back if what in (ADJOINT, GRADIENT) else self._there
+        back = what in (ADJOINT, GRADIENT)
+        if what in (FORWARD, ADJOINT):  # as numbers of the host
+            numbers = _backwards(self._passes) if back else self._passes
+        else:
+            numbers = self._back if back else self._there
         dressed = {"basis": basis, "phase": self.phase}
         _move(numbers[s], self.grid, what, work, **dressed, **more)
 

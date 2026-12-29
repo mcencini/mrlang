@@ -204,6 +204,7 @@ struct Plan {
   std::vector<Part> parts;
   int64_t work = 0;             ///< entries of working memory, of the largest part
   int lodged = -1;              ///< an array that can lie in the output, unless that is added to,
+  int lent = -1;                ///< or in the input, if nobody needs that any more
   int64_t beside = 0;           ///< and the working memory that is left then
   Triple input{}, output{};     ///< the extents of an image
   int64_t reads = 0, writes = 0; ///< entries from where an image begins to what is used of it
@@ -220,7 +221,7 @@ struct Limits {
   std::array<int64_t, 2> (*cut)(const Triple &) = nullptr; ///< how the second axis of a volume
                                                            ///< is shared out, zeros: not at all
   bool phases = false; ///< weights that follow from their place anywhere, else only by
-                       ///< themselves between a transform and its adjoint
+                       ///< themselves between a transform and its adjoint, as many as there are
   bool tables = false; ///< whether a transform takes a table where it loads and stores
 };
 
@@ -770,9 +771,13 @@ struct Maker {
         t.kind = Token::LINE;
         t.forward = !adjoint;
         t.centred = g.flags & Factor::CENTRED;
+        bool turned = false;
         for (int a : axes) {
           t.axis = a;
           t.length = gi[a];
+          if (t.length == 1) // is what goes in
+            continue;
+          turned = true;
           if (t.centred && (t.length & 1))
             return no("a centred transform of odd length");
           if (limits.length && !limits.length(t.length, a))
@@ -780,7 +785,10 @@ struct Maker {
           tokens.push_back(t);
           grid.push_back(gi);
         }
-        continue;
+        if (turned)
+          continue;
+        t.kind = Token::MOVE;
+        break;
       }
       case Factor::RESIZE:
         t.kind = Token::SHIFT;
@@ -790,6 +798,9 @@ struct Maker {
         }
         break;
       case Factor::RAMP:
+        t.kind = Token::MOVE;
+        if (go[size_t(g.axis - li + 3 - dims)] == 1) // no frequency but zero
+          break;
         t.kind = Token::POINT;
         t.number = PHASES;
         t.phase = {g.type, int(g.axis - li) + 3 - dims, go, {}, adjoint ? -1.f : 1.f};
@@ -1121,7 +1132,10 @@ struct Maker {
         const bool apart = matrix ? alone(cores[i].end, cores[i + 1].begin) &&
                                         alone(cores[i + 1].end, cores[j].begin)
                                   : alone(cores[i].end, cores[j].begin);
-        const bool ends = !any(cores[i - 1].end, cores[i].begin, &Token::wider) &&
+        bool phased = false; // which only a ROUND has, if not all may
+        for (size_t k = cores[i].end; !limits.phases && k < cores[j].begin; ++k)
+          phased = phased || tokens[k].number == PHASES;
+        const bool ends = !phased && !any(cores[i - 1].end, cores[i].begin, &Token::wider) &&
                           !any(cores[j].end, cores[j + 1].begin, &Token::narrower);
         const size_t second = matrix ? cores[i + 1].end : cores[j].begin;
         const size_t middle = matrix ? cores[i + 1].begin : second;
@@ -1386,8 +1400,9 @@ struct Maker {
     };
     if (limits.phases)
       return true;
+    const auto moves = [&](const Weight &v) { return v.number == PHASES && v.phase.axis == p.axis; };
     return none(p.load.weights) && none(p.store.weights) &&
-           (none(p.middle) || (p.middle.size() == 1 && p.count == 1 && p.kind == Pass::ROUND));
+           (none(p.middle) || (std::all_of(p.middle.begin(), p.middle.end(), moves) && p.count == 1 && p.kind == Pass::ROUND));
   }
 
   /// The passes of a draft, each over one image or one group; `load.image` and
@@ -1684,11 +1699,22 @@ struct Maker {
             (p.kind == Pass::LINE || p.kind == Pass::ROUND || p.kind == Pass::MATRIX || p.kind == Pass::COPY))
           plan.lodged = index[steps - 2];
       }
+      // What the first pass writes where it reads it, in the input.
+      if (count == 1 && steps > 1 && all[0].size() == 1) {
+        const Pass &p = all[0][0];
+        const Array &a = arrays[size_t(index[0])];
+        if (images_at(0) == 1 && a.images == 1 && a.box == grid.front() && p.in == a.box && p.out == a.box &&
+            p.first == p.then && p.count == 1 && p.rows <= 1 && p.load.table.many == 0 && p.store.table.many == 0 &&
+            (p.kind == Pass::LINE || p.kind == Pass::ROUND || p.kind == Pass::MATRIX || p.kind == Pass::COPY) &&
+            (plan.lodged < 0 || plan.lodged == index[0]))
+          plan.lent = index[0];
+      }
+      const int away = std::max(plan.lodged, plan.lent);
       // Each at the first place that no array has which lives while it does, that one last.
       std::vector<size_t> laid(arrays.size());
       std::iota(laid.begin(), laid.end(), size_t(0));
-      if (plan.lodged >= 0)
-        std::rotate(laid.begin() + plan.lodged, laid.begin() + plan.lodged + 1, laid.end());
+      if (away >= 0)
+        std::rotate(laid.begin() + away, laid.begin() + away + 1, laid.end());
       for (size_t k = 0; k < laid.size(); ++k) {
         const size_t a = laid[k];
         int64_t at = 0;
@@ -1701,7 +1727,7 @@ struct Maker {
         }
         arrays[a].offset = at;
         plan.work = std::max(plan.work, at + arrays[a].size());
-        if (int(a) != plan.lodged)
+        if (int(a) != away)
           plan.beside = std::max(plan.beside, at + arrays[a].size());
       }
       bool adds = false; // what the first copy of an image does, the others do

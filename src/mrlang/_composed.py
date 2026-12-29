@@ -70,6 +70,14 @@ def _laid(w: torch.Tensor, shape, pairs: bool = False) -> tuple[int, int, list[i
     return w.data_ptr(), NUMBERS[w.dtype], strides
 
 
+def _told(w: torch.Tensor, shape, held: list) -> tuple[int, int, list[int]]:
+    """Weights on ``meta``, whose array is told with every run (``Composed.given``): in
+    place of an address their number (``MRLANG_ANY_GIVEN`` of any.cu)."""
+    held.append(w)
+    which = sum(isinstance(t, torch.Tensor) and t.is_meta for t in held)
+    return which << 58, *_laid(w, shape)[1:]
+
+
 def _there(w, device) -> bool:
     """Whether the weights lie in memory on ``device``: what a transform of
     ``torch.func`` follows has no address."""
@@ -116,6 +124,9 @@ def _records(f: LinearOperator, device, held: list) -> list[list[int]] | None:
     made = hasattr(f, "_inflate")  # anew for every slab
     if isinstance(f, Multiply) and not (f._each or f._rounded or made):
         w = as_given(f)
+        if w.is_meta:
+            told = _told(w, f.oshape, held)
+            return [_record(WEIGHTS, adjoint, *shapes, weights=told)]
         if not _there(w, device):
             return None
         if not f.pairs and w.dtype not in NUMBERS:
@@ -125,6 +136,10 @@ def _records(f: LinearOperator, device, held: list) -> list[list[int]] | None:
         return [_record(WEIGHTS, adjoint, *shapes, weights=weights)]
     if type(f) is Mix:
         w, first = as_given(f), 1 if f.packed else 2
+        if w.is_meta and w.dim() == 2 and w.dtype in NUMBERS:
+            told = _told(w, w.shape, held)
+            given = {"weights": told, "axis": f.axis}
+            return [_record(MATRIX, adjoint, *shapes, **given)]
         if not _there(w, device):
             return None
         if w.dtype not in NUMBERS:
@@ -410,9 +425,10 @@ def _entries(lib):
     lib.mrlang_lines_any.restype = ctypes.c_void_p
     lib.mrlang_lines_any_run.argtypes = [*[ctypes.c_void_p] * 3, ctypes.c_int]
     lib.mrlang_lines_any_drop.argtypes = [ctypes.c_void_p]
-    numbers = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64]
-    lib.mrlang_lines_any_numbers.argtypes = numbers
-    lib.mrlang_lines_any_numbers.restype = None
+    place, count = ctypes.c_void_p, ctypes.c_int64
+    given = [place, place, count, place, count, ctypes.c_int]
+    lib.mrlang_lines_any_given.argtypes = given
+    lib.mrlang_lines_any_given.restype = None
     lib.mrlang_lines_any_drop.restype = None
     return lib
 
@@ -438,13 +454,16 @@ class Composed(LinearOperator):
         self._passes, self._lib, self._held = _Passes(lib, passes[0]), lib, held
         self.parts, self.passes, self.work, self.launches, self.moved = passes[1:]
         if ramps := [_rows(f) for f in held if type(f) is Ramp]:
-            self.moves(torch.cat([n.cpu() for n in ramps]))
+            self.given(torch.cat([n.cpu() for n in ramps]))
 
-    def moves(self, numbers: torch.Tensor) -> None:
-        """The ``(ramps, 3)`` numbers of the ramps, in the order they are applied, for
-        the runs from now on: other poses need no new passes."""
-        given = numbers.to("cpu", torch.float64).contiguous()
-        self._lib.mrlang_lines_any_numbers(self._passes.at, given.data_ptr(), len(given))
+    def given(self, numbers: torch.Tensor, weights=(), spends: bool = False) -> None:
+        """For the runs from now on, without new passes: the ``(ramps, 3)`` numbers of
+        the ramps and the arrays that were on ``meta``, in the order they are applied.
+        ``spends``: the runs may write over their input."""
+        numbers = numbers.to("cpu", torch.float64).contiguous()
+        at = (ctypes.c_void_p * len(weights))(*(w.data_ptr() for w in weights))
+        given = numbers.data_ptr(), len(numbers), at, len(weights), int(spends)
+        self._lib.mrlang_lines_any_given(self._passes.at, *given)
 
     def _factors(self) -> list[LinearOperator]:
         return [self]

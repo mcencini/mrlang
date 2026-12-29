@@ -945,31 +945,58 @@ static bool each(const AnyEach& op, const AnyEach& next, Beside beside, const si
 
 #endif
 
+/* Weights that are told with every run: their number, from 1 on, in these bits of the address,
+ * where no array lies. */
+#define MRLANG_ANY_GIVEN 58
+
+static bool told(const std::vector<const char*>& given, const char** data)
+{
+	const uint64_t at = (uint64_t)*data, which = at >> MRLANG_ANY_GIVEN;
+
+	if (which > given.size())
+		return false;
+
+	if (which > 0)
+		*data = given[which - 1] + (at & (((uint64_t)1 << MRLANG_ANY_GIVEN) - 1));
+
+	return true;
+}
+
 /* `numbers`: three for each row of what `compose::Phase` names. */
-static bool listed(const std::vector<compose::Weight>& w, const std::vector<double>& numbers, List* l)
+static bool listed(const std::vector<compose::Weight>& w, const std::vector<double>& numbers, const std::vector<const char*>& given, List* l)
 {
 	*l = List{};
-	l->n = (unsigned)w.size();
 
 	if (w.size() > MRLANG_LISTED)
 		return false;
 
 	Listed* const all[] = { &l->f0, &l->f1, &l->f2, &l->f3 };
 
-	for (size_t k = 0; k < w.size(); k++) {
+	for (const compose::Weight& one : w) {
 
-		if (compose::PHASES != w[k].number) {
+		if (compose::PHASES != one.number) {
 
-			*all[k] = Listed{ w[k].data, (ptrdiff_t)w[k].step, (unsigned)w[k].s[0], (unsigned)w[k].s[1], (unsigned)w[k].s[2], w[k].number };
+			const char* data = one.data;
+
+			if (!told(given, &data))
+				return false;
+
+			*all[l->n++] = Listed{ data, (ptrdiff_t)one.step, (unsigned)one.s[0], (unsigned)one.s[1], (unsigned)one.s[2], one.number };
 			continue;
 		}
 
-		const size_t row = 3 * (size_t)w[k].phase.row;
+		const size_t row = 3 * (size_t)one.phase.row;
 
 		if (row + 3 > numbers.size())
 			return false;
 
-		*all[k] = Moving(w[k].phase, numbers.data() + row);
+		const Moving m(one.phase, numbers.data() + row);
+		Listed* const before = (l->n > 0) ? all[l->n - 1] : nullptr;
+
+		if ((nullptr != before) && (compose::PHASES == before->kind) && (m.axis == Moving(*before).axis))
+			*before = Moving(*before) + m;
+		else
+			*all[l->n++] = m;
 	}
 
 	return true;
@@ -1172,6 +1199,9 @@ static bool from_where_it_lies(const AnyLine<AX>& op, const Geom& m, unsigned P,
 #endif
 
 #ifdef MRLANG_LINES_LIBRARY
+/* Entries of the rows that go together. */
+#define MRLANG_ANY_ROWS 8192
+
 /* Lines along an outer axis, some columns of a row at a time, as they lie, in a thread's cache:
  * loaded, `between` with the tile and its place, stored.  A panel of lines one behind the other
  * (`pass`) is turned over twice for that. */
@@ -1216,11 +1246,11 @@ static bool by_tiles(const AnyLine<AX>& op, const Geom& m, unsigned P, size_t ro
 	return true;
 }
 
-static void tile_transformed(cplx* tile, size_t T, size_t wide, unsigned P, bool forward)
+static void tile_transformed(cplx* tile, size_t T, size_t wide, unsigned P, bool forward, double scale = 1.)
 {
 	const int64_t shape[2] = { (int64_t)P, (int64_t)wide }, strides[2] = { (int64_t)T, 1 };
 
-	mrlang_cpu_fft_strided_f32(tile, 2, shape, strides, 1, forward ? 1 : 0, 1., 1);
+	mrlang_cpu_fft_strided_f32(tile, 2, shape, strides, 1, forward ? 1 : 0, scale, 1);
 }
 
 template <int AX>
@@ -1233,33 +1263,49 @@ static bool one_way(const AnyLine<AX>& op, const Geom& m, unsigned P, size_t row
 template <int AX>
 static bool round_trip(const AnyLine<AX>& op, const List& middle, const Geom& m, unsigned P, size_t rows)
 {
-	return by_tiles(op, m, P, rows, [&](cplx* tile, size_t T, size_t wide, size_t by, size_t x0) {
+	AnyLine<AX> last = op;
+	const bool real = 0.f == op.scale.y;
+
+	if (real)
+		last.scale = { 1.f, 0.f };	/* with the transform back */
+
+	return by_tiles(last, m, P, rows, [&](cplx* tile, size_t T, size_t wide, size_t by, size_t x0) {
 
 		tile_transformed(tile, T, wide, P, true);
 
 		for (unsigned j = 0; j < P; j++)
 			weigh(middle, 0, (0 == AX) ? j : (unsigned)by, (0 == AX) ? (unsigned)by : j, (unsigned)x0, tile + j * T, wide);
 
-		tile_transformed(tile, T, wide, P, false);
+		tile_transformed(tile, T, wide, P, false, real ? op.scale.x : 1.);
 	});
 }
 #endif
 
 #ifdef MRLANG_LINES_LIBRARY
-/* The same along the last axis, some rows in a thread's cache. */
+/* The same along the last axis, some rows at a time in a thread's cache, or where they are
+ * written if nothing is left to be done with them there. */
 static bool row_trip(const AnyLine<2>& op, const List& middle, size_t rows, size_t plane, unsigned P, bool centred)
 {
-	const size_t T = std::max((size_t)1, (size_t)16384 / P);
+	const Side& out = op.out;
+	const bool there = (0 == out.adds) && (0 == out.w.n) && (0 == out.from) && (out.n == P) && (out.e2 == P);
+	/* Planes that are apart, a strip of each: no more than one of them at a time. */
+	const size_t whole = (there && (out.e1 != plane)) ? plane : rows;
+	const size_t T = std::min(whole, std::max((size_t)1, (size_t)MRLANG_ANY_ROWS / P)), each = (whole + T - 1) / T;
+	const cplx scale = op.scale;
+	AnyLine<2> last = op;
 
-	over_threads((rows + T - 1) / T, [&](size_t begin, size_t end) {
+	last.scale = (0.f == scale.y) ? cplx{ 1.f, 0.f } : scale;
 
-		const Lent tile(T * P);
+	over_threads(each * (rows / whole), [&](size_t begin, size_t end) {
+
+		const Lent tile(there ? 0 : T * P);
 		const int64_t strides[2] = { (int64_t)P, 1 };
 
 		for (size_t u = begin; u < end; u++) {
 
-			const size_t first = u * T, some = std::min(rows - first, T);
+			const size_t first = u / each * whole + u % each * T, some = std::min((u / each + 1) * whole - first, T);
 			const int64_t shape[2] = { (int64_t)some, (int64_t)P };
+			const auto place = [&](size_t r) { return there ? out.p + out.at((unsigned)((first + r) / plane), (unsigned)((first + r) % plane), 0) : tile.p + r * P; };
 			const auto sign = [&](cplx* row) {
 
 				for (unsigned j = 1; centred && (j < P); j += 2)
@@ -1268,21 +1314,25 @@ static bool row_trip(const AnyLine<2>& op, const List& middle, size_t rows, size
 
 			for (size_t r = 0; r < some; r++) {
 
-				op.load_many((first + r) * P, P, tile.p + r * P);
-				sign(tile.p + r * P);
+				op.load_many((first + r) * P, P, place(r));
+				sign(place(r));
 			}
 
-			mrlang_cpu_fft_strided_f32(tile.p, 2, shape, strides, 2, 1, 1., 1);
+			mrlang_cpu_fft_strided_f32(place(0), 2, shape, strides, 2, 1, 1., 1);
 
 			for (size_t r = 0; r < some; r++)
-				weigh(middle, 0, (unsigned)((first + r) / plane), (unsigned)((first + r) % plane), 0, tile.p + r * P, P);
+				weigh(middle, 0, (unsigned)((first + r) / plane), (unsigned)((first + r) % plane), 0, place(r), P);
 
-			mrlang_cpu_fft_strided_f32(tile.p, 2, shape, strides, 2, 0, 1., 1);
+			mrlang_cpu_fft_strided_f32(place(0), 2, shape, strides, 2, 0, (0.f == scale.y) ? scale.x : 1., 1);
 
 			for (size_t r = 0; r < some; r++) {
 
-				sign(tile.p + r * P);
-				op.store_many((first + r) * P, P, tile.p + r * P);
+				sign(place(r));
+
+				if (!there)
+					last.store_many((first + r) * P, P, place(r));
+				else if (0.f != scale.y)
+					write(place(r), place(r), scale, false, P);
 			}
 		}
 	});
@@ -1300,16 +1350,17 @@ struct Any {
 	std::vector<std::vector<int64_t>> own;	/* a processor's parts by the images they write to */
 	std::vector<compose::Planes> planes;	/* for a card, which may take them a plane at a time */
 	std::vector<double> numbers;	/* of the weights that follow from their place, of the next run */
+	std::vector<const char*> given;	/* and the arrays of those that are told with it */
+	bool spends = false;	/* whether that run may write over its input */
 
-	bool list(const std::vector<compose::Weight>& w, List* l) const { return listed(w, numbers, l); }
+	bool list(const std::vector<compose::Weight>& w, List* l) const { return listed(w, numbers, given, l); }
 
-	/* Whether an array lies in the output, which is written anew then. */
-	bool lodges(bool keep) const { return (plan.lodged >= 0) && !keep && !strip.any(); }
-
-	/* Entries of working memory. */
+	/* The array that lies in the output, which is written anew then, or in the input. */
+	int lodged(bool keep) const { return strip.any() ? -1 : ((plan.lodged >= 0) && !keep) ? plan.lodged : -1; }
+	int lent(bool keep) const { return (strip.any() || !spends || (lodged(keep) >= 0)) ? -1 : plan.lent; }
 	int64_t held(bool keep = false) const
 	{
-		if (lodges(keep))
+		if ((lodged(keep) >= 0) || (lent(keep) >= 0))
 			return plan.beside;
 
 		int64_t items = 1;
@@ -1337,8 +1388,7 @@ struct Any {
 					box[d] = strip.n[d];
 
 			const size_t size = (size_t)(box[0] * box[1] * box[2]);
-			const bool lodged = own && !adds && (at.array == plan.lodged) && lodges(adds) && (strip.whole || !strip.any());
-			cplx* const base = lodged ? dst + plan.writes : own ? work + strip.held(part.arrays[at.array].offset) : (0 == k) ? (cplx*)src + plan.reads : dst + plan.writes;
+			cplx* const base = (own && (at.array == lodged(adds))) ? dst + plan.writes : (own && (at.array == lent(adds))) ? (cplx*)src + plan.reads : own ? work + strip.held(part.arrays[at.array].offset) : (0 == k) ? (cplx*)src + plan.reads : dst + plan.writes;
 
 			const compose::Triple& begin = (0 == k) ? p.first : p.then;
 
@@ -1380,7 +1430,7 @@ struct Any {
 		if (op->matrices > 1)
 			table(p.matrices[1], &op->back);
 
-		return true;
+		return ((op->matrices < 1) || told(given, &op->there.p)) && ((op->matrices < 2) || told(given, &op->back.p));
 	}
 
 #ifndef MRLANG_LINES_LIBRARY
@@ -2606,7 +2656,7 @@ static constexpr std::array<int64_t, 2> (*cut)(const compose::Triple&) = nullptr
  * `why` why there are none. */
 extern "C" void* mrlang_lines_any(const compose::Factor* factors, int64_t count, int64_t* found, const char** why)
 {
-	std::unique_ptr<Any> any(new (std::nothrow) Any{ { factors, factors + count }, {}, {}, {}, {}, {}, {} });
+	std::unique_ptr<Any> any(new (std::nothrow) Any{ { factors, factors + count } });
 
 	if (!any)
 		return nullptr;
@@ -2655,10 +2705,15 @@ extern "C" int mrlang_lines_any_run(const void* any, const void* src, void* dst,
 	return static_cast<const Any*>(any)->run((const cplx*)src, (cplx*)dst, 0 != adds);
 }
 
-/* The numbers of `Factor::RAMP`, three a row, for the runs from now on. */
-extern "C" void mrlang_lines_any_numbers(void* any, const double* numbers, int64_t rows)
+/* For the runs from now on: the numbers of `Factor::RAMP`, three a row, the arrays that were
+ * numbered (`MRLANG_ANY_GIVEN`), and whether they may write over their input. */
+extern "C" void mrlang_lines_any_given(void* any, const double* numbers, int64_t rows, const void* const* arrays, int64_t count, int spends)
 {
-	static_cast<Any*>(any)->numbers.assign(numbers, numbers + 3 * rows);
+	Any& a = *static_cast<Any*>(any);
+
+	a.numbers.assign(numbers, numbers + 3 * rows);
+	a.given.assign((const char* const*)arrays, (const char* const*)arrays + count);
+	a.spends = 0 != spends;
 }
 
 extern "C" void mrlang_lines_any_drop(void* any) { delete static_cast<Any*>(any); }
