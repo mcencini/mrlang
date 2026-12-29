@@ -1,0 +1,149 @@
+23:07:03, load 0.86
+256 x 256 x 256, ms a launch: median of 9 rounds of 10
+Diverge halves, two sums
+    1.743  (1.736 to 1.747)  old
+    1.764  (1.755 to 1.771)  results last, card's conversions
+    1.792  (1.788 to 1.797)  results last, old conversions
+    1.765  (1.761 to 1.767)  old bodies, card's conversions
+    1.765  (1.759 to 1.770)  stored at once, card's conversions
+Diverge whole, two sums
+    2.310  (2.305 to 2.317)  old
+    2.305  (2.300 to 2.309)  results last, card's conversions
+    2.310  (2.300 to 2.317)  results last, old conversions
+    2.308  (2.300 to 2.316)  old bodies, card's conversions
+    2.311  (2.309 to 2.316)  stored at once, card's conversions
+Diverge whole, one result
+    1.373  (1.351 to 1.395)  old
+    1.349  (1.321 to 1.378)  results last, card's conversions
+    1.363  (1.336 to 1.378)  results last, old conversions
+    1.364  (1.316 to 1.389)  old bodies, card's conversions
+    1.350  (1.330 to 1.367)  stored at once, card's conversions
+the same on pairs
+    1.360  (1.340 to 1.367)  old
+    1.368  (1.342 to 1.391)  results last, card's conversions
+    1.361  (1.350 to 1.399)  results last, old conversions
+    1.359  (1.344 to 1.385)  old bodies, card's conversions
+    1.371  (1.356 to 1.393)  stored at once, card's conversions
+PullField halves, two sums
+    4.684  (4.674 to 4.695)  old
+    5.184  (5.178 to 5.190)  results last, card's conversions
+    5.557  (5.546 to 5.571)  results last, old conversions
+    5.221  (5.213 to 5.230)  old bodies, card's conversions
+    5.221  (5.210 to 5.223)  stored at once, card's conversions
+PullField halves, one result
+    3.049  (3.036 to 3.060)  old
+    2.736  (2.726 to 2.744)  results last, card's conversions
+    3.155  (3.146 to 3.202)  results last, old conversions
+    2.813  (2.800 to 2.831)  old bodies, card's conversions
+    2.817  (2.805 to 2.825)  stored at once, card's conversions
+Lift of TGV
+    5.962  (5.929 to 5.978)  old
+    5.195  (5.175 to 5.216)  results last, card's conversions
+    5.357  (5.333 to 5.387)  results last, old conversions
+    5.546  (5.524 to 5.569)  old bodies, card's conversions
+    5.542  (5.514 to 5.567)  stored at once, card's conversions
+Lift of TV
+    2.251  (2.242 to 2.260)  old
+    2.169  (2.164 to 2.171)  results last, card's conversions
+    2.166  (2.162 to 2.171)  results last, old conversions
+    2.244  (2.239 to 2.256)  old bodies, card's conversions
+    2.248  (2.244 to 2.257)  stored at once, card's conversions
+192 x 192 x 192, ms a launch: median of 9 rounds of 10
+Diverge halves, two sums
+    0.740  (0.738 to 0.743)  old
+    0.743  (0.741 to 0.744)  results last, card's conversions
+    0.740  (0.736 to 0.742)  results last, old conversions
+    0.743  (0.740 to 0.744)  old bodies, card's conversions
+    0.743  (0.742 to 0.746)  stored at once, card's conversions
+Diverge whole, two sums
+    0.858  (0.854 to 0.871)  old
+    0.859  (0.848 to 0.869)  results last, card's conversions
+    0.856  (0.852 to 0.877)  results last, old conversions
+    0.862  (0.854 to 0.867)  old bodies, card's conversions
+    0.861  (0.850 to 0.870)  stored at once, card's conversions
+Diverge whole, one result
+    0.433  (0.432 to 0.434)  old
+    0.432  (0.432 to 0.434)  results last, card's conversions
+    0.432  (0.432 to 0.433)  results last, old conversions
+    0.433  (0.432 to 0.433)  old bodies, card's conversions
+    0.432  (0.432 to 0.433)  stored at once, card's conversions
+the same on pairs
+    0.467  (0.459 to 0.471)  old
+    0.466  (0.462 to 0.468)  results last, card's conversions
+    0.464  (0.459 to 0.469)  results last, old conversions
+    0.467  (0.461 to 0.470)  old bodies, card's conversions
+    0.464  (0.460 to 0.467)  stored at once, card's conversions
+PullField halves, two sums
+    2.112  (2.108 to 2.118)  old
+    2.202  (2.199 to 2.208)  results last, card's conversions
+    2.393  (2.388 to 2.400)  results last, old conversions
+    2.248  (2.242 to 2.250)  old bodies, card's conversions
+    2.247  (2.241 to 2.255)  stored at once, card's conversions
+PullField halves, one result
+    1.336  (1.332 to 1.339)  old
+    1.137  (1.134 to 1.145)  results last, card's conversions
+    1.336  (1.327 to 1.343)  results last, old conversions
+    1.180  (1.174 to 1.192)  old bodies, card's conversions
+    1.183  (1.178 to 1.192)  stored at once, card's conversions
+Lift of TGV
+    2.500  (2.489 to 2.513)  old
+    2.072  (2.044 to 2.090)  results last, card's conversions
+    2.128  (2.108 to 2.154)  results last, old conversions
+    2.294  (2.264 to 2.320)  old bodies, card's conversions
+    2.302  (2.250 to 2.340)  stored at once, card's conversions
+Lift of TV
+    0.935  (0.931 to 0.937)  old
+    0.943  (0.941 to 0.946)  results last, card's conversions
+    0.945  (0.943 to 0.946)  results last, old conversions
+    0.935  (0.932 to 0.940)  old bodies, card's conversions
+    0.934  (0.931 to 0.935)  stored at once, card's conversions
+256 x 256 x 256, ms a launch: median of 9 rounds of 10
+Diverge halves, two sums
+    1.748  (1.742 to 1.945)  old
+    1.767  (1.761 to 1.966)  results last, card's conversions
+    1.798  (1.791 to 1.988)  results last, old conversions
+    1.769  (1.754 to 1.906)  old bodies, card's conversions
+    1.767  (1.759 to 1.792)  stored at once, card's conversions
+Diverge whole, two sums
+    2.312  (2.306 to 2.318)  old
+    2.314  (2.305 to 2.320)  results last, card's conversions
+    2.314  (2.309 to 2.319)  results last, old conversions
+    2.310  (2.304 to 2.323)  old bodies, card's conversions
+    2.312  (2.303 to 2.314)  stored at once, card's conversions
+Diverge whole, one result
+    1.359  (1.345 to 1.383)  old
+    1.357  (1.339 to 1.373)  results last, card's conversions
+    1.343  (1.321 to 1.375)  results last, old conversions
+    1.355  (1.334 to 1.373)  old bodies, card's conversions
+    1.356  (1.332 to 1.375)  stored at once, card's conversions
+the same on pairs
+    1.359  (1.347 to 1.381)  old
+    1.359  (1.327 to 1.381)  results last, card's conversions
+    1.364  (1.349 to 1.372)  results last, old conversions
+    1.362  (1.350 to 1.378)  old bodies, card's conversions
+    1.362  (1.349 to 1.376)  stored at once, card's conversions
+PullField halves, two sums
+    4.673  (4.668 to 4.681)  old
+    5.179  (5.177 to 5.184)  results last, card's conversions
+    5.543  (5.531 to 5.550)  results last, old conversions
+    5.203  (5.195 to 5.219)  old bodies, card's conversions
+    5.207  (5.200 to 5.213)  stored at once, card's conversions
+PullField halves, one result
+    3.034  (3.024 to 3.047)  old
+    2.729  (2.725 to 2.733)  results last, card's conversions
+    3.146  (3.133 to 3.163)  results last, old conversions
+    2.796  (2.786 to 2.803)  old bodies, card's conversions
+    2.804  (2.786 to 2.808)  stored at once, card's conversions
+Lift of TGV
+    5.973  (5.946 to 5.999)  old
+    5.200  (5.178 to 5.224)  results last, card's conversions
+    5.369  (5.355 to 5.383)  results last, old conversions
+    5.576  (5.556 to 5.594)  old bodies, card's conversions
+    5.562  (5.541 to 5.579)  stored at once, card's conversions
+Lift of TV
+    2.258  (2.253 to 2.536)  old
+    2.172  (2.169 to 2.413)  results last, card's conversions
+    2.170  (2.166 to 2.188)  results last, old conversions
+    2.257  (2.249 to 2.297)  old bodies, card's conversions
+    2.254  (2.248 to 2.561)  stored at once, card's conversions
+end 23:07:31, load 1.69
