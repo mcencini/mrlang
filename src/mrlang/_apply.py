@@ -100,7 +100,8 @@ def _step(op: LinearOperator, device: torch.device, dtype: torch.dtype) -> Step 
             return "lines"
 
         def runs():
-            x = _choices.example(op.ishape, dtype, device)
+            out = math.prod(op.oshape) * dtype.itemsize
+            x = _choices.example(op.ishape, dtype, device, out)
             if x is None:
                 return None
 
