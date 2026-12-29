@@ -11,7 +11,9 @@ TOL = 1e-5
 
 
 @torch.no_grad()
-def solve(full, low, b, shift, *, rounds=3, inner=20, limit=250):
+def solve(
+    full, low, b, shift, *, rounds=3, inner=20, limit=250, bound=False, early=False
+):
     """Only an original shifted FP32 residual can accept a candidate."""
     import mrlang as mr
     from mrlang import _runtime
@@ -33,17 +35,25 @@ def solve(full, low, b, shift, *, rounds=3, inner=20, limit=250):
             products += 1
             return op(p)
 
-        dx = mr.cg(counted, r, lam=shift, iters=steps, check=1, tol=tol)
+        start = perf_counter_ns()
+        dx = mr.cg(
+            op if bound else counted, r, lam=shift, iters=steps, check=1, tol=tol
+        )
+        stop = perf_counter_ns()
         y = dx if x is None else x + dx
         residual = b - full(y) - shift * y
         ratio = float(residual.cdouble().norm()) / norm
         trace.append(
             dict(
                 kind=kind,
-                products=products,
+                products=None if bound else products,
                 residual=ratio if math.isfinite(ratio) else None,
             )
         )
+        if bound:
+            trace[-1].update(
+                cg_us=(stop - start) / 1000, check_us=(perf_counter_ns() - stop) / 1000
+            )
         return y, residual, ratio
 
     reason = "control"
@@ -60,6 +70,11 @@ def solve(full, low, b, shift, *, rounds=3, inner=20, limit=250):
             if current >= 0.9 * prev:
                 reason = "stagnation"
                 break
+            # A second correction at the first round's contraction would
+            # miss the target. An optional cost heuristic, never acceptance.
+            if early and len(trace) == 1 and current > math.sqrt(TOL):
+                reason = "slow first round"
+                break
             prev = current
         del x, r
     # Always restart the control from zero. Never return an unchecked image.
@@ -69,7 +84,7 @@ def solve(full, low, b, shift, *, rounds=3, inner=20, limit=250):
     return x, reason, trace
 
 
-def problem(seed, rate, n=16):
+def problem(seed, rate, n=16, *, profile=False):
     import mrlang as mr
 
     gen = torch.Generator().manual_seed(seed)
@@ -77,7 +92,9 @@ def problem(seed, rate, n=16):
     maps /= maps.norm(dim=0)
     mask = torch.rand(n, n, generator=gen) < rate
     full = mr.Sense(maps, mask=mask, storage=torch.complex64)
+    start = perf_counter_ns()
     low = mr.Sense(maps, mask=mask, storage=torch.bfloat16)
+    setup = (perf_counter_ns() - start) / 1000
     for op, dtype in ((full, torch.complex64), (low, torch.bfloat16)):
         coils = next(f for f in op._factors() if isinstance(f, mr.Coils))
         if coils.weights.dtype != dtype:
@@ -97,7 +114,11 @@ def problem(seed, rate, n=16):
         rtol=2e-5,
         atol=2e-6,
     )
-    return full.N, low.N, b, a.mH @ a, maps.nbytes
+    base = full.N, low.N, b, a.mH @ a, maps.nbytes
+    if profile:
+        widened = torch.view_as_complex(torch.view_as_real(maps).bfloat16().float())
+        return (*base, mr.Sense(widened, mask=mask, storage=torch.complex64).N, setup)
+    return base
 
 
 def measure(seed, rate, shift):
