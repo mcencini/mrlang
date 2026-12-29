@@ -2250,10 +2250,6 @@ bool launch_any_round(const Geom& m, L l, const Many<Op>& ops, cudaStream_t stre
 
 		if constexpr (KEEPS) {
 
-			static const char* const lines = getenv("MRLANG_ROUND_LINES");	/* trial */
-
-			T = (nullptr != lines) ? std::min(T, (unsigned)atoi(lines)) : T;
-
 			while ((0 == (shared = keeps(T, (size_t)threads, &end))) && (T > 4))
 				T /= 2;
 
@@ -2284,10 +2280,7 @@ bool launch_any_round(const Geom& m, L l, const Many<Op>& ops, cudaStream_t stre
 		return true;
 	};
 
-	static const char* const wanted = getenv("MRLANG_ROUND_KEEPS");	/* trial: 0 nothing, 1 sums, 2 the image too */
-	const int what = std::min((nullptr != wanted) ? atoi(wanted) : 2, same ? 2 : 1);
-
-	if ((ops.coils > 1) && (what > 0)) {
+	if (ops.coils > 1) {
 
 		const size_t most = (m.n_in > m.n_out) ? m.n_in : m.n_out;
 		const auto keeps = [&](unsigned T, size_t threads, Keeping* k) {
@@ -2297,8 +2290,8 @@ bool launch_any_round(const Geom& m, L l, const Many<Op>& ops, cudaStream_t stre
 			const size_t size = sizeof(cplx) * threads * each, from = (shared_of(l.P, T) + 15) / 16 * 16;
 
 			k->sums = from;
-			k->image = (what > 1) ? from + size : 0;
-			return (from + ((what > 1) ? 2 : 1) * size <= MRLANG_LINES_SHARED) ? from + ((what > 1) ? 2 : 1) * size : 0;
+			k->image = same ? from + size : 0;
+			return (from + (same ? 2 : 1) * size <= MRLANG_LINES_SHARED) ? from + (same ? 2 : 1) * size : 0;
 		};
 
 		if (go(Keeping{ answer, 0, 0, before }, keeps))
