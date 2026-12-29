@@ -360,7 +360,10 @@ parts (`kernels`):
   (`Composed.seconds`), on a processor the bytes that the passes move. Those know nothing of a
   cache, so the first way of each form is always looked at.
 - **Memory** comes first, for the trial as well: a way that works in more than both the way by the
-  rules and the kernels (1 % or 32 MiB more are allowed) is not tried, nor taken out of wisdom. So
+  rules and the kernels is not tried, nor taken out of wisdom. The images between the kernels count
+  up to the larger of input and output; 1 % more is allowed, or 2 MiB on a card and 32 MiB on a
+  processor. The kernels' own transforms are not timed on more either: they would be on the images
+  of all coils (2.3 GiB in the first call for a kernel that keeps 0.4). So
   launches side by side, 6 to 15 % faster on the A40 for 4 to 6 times the memory, do not win by
   that alone.
 - On a card the kernels and three ways are timed: the one by the rules, the best by the score, and
