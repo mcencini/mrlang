@@ -1,0 +1,102 @@
+N 128 way=kernels ready=True short path taken=True
+   public            30.7 back    47.6 done
+   _attempt          27.2 back    44.3 done
+   launch.attempt    21.8 back    39.1 done
+   public            30.0 back    46.9 done
+   _attempt          26.9 back    43.9 done
+   launch.attempt    21.9 back    39.2 done
+   public, queued: 28.4 us back
+         300    0.007    0.000    0.008    0.000 {method 'attempt' of 'mrlang_call.Launch' objects}
+         300    0.001    0.000    0.012    0.000 _linop.py:460
+         300    0.001    0.000    0.002    0.000 _stream.py:92
+         300    0.001    0.000    0.010    0.000 _apply.py:935
+         600    0.000    0.000    0.000    0.000 _stream.py:16
+         300    0.000    0.000    0.002    0.000 _stream.py:92
+         300    0.000    0.000    0.011    0.000 _apply.py:105
+         300    0.000    0.000    0.001    0.000 _call.py:83(c
+         600    0.000    0.000    0.000    0.000 {method 'get' of 'dict' objects}
+A 128 way=kernels ready=True short path taken=True
+   public            24.2 back    35.3 done
+   _attempt          21.0 back    32.1 done
+   launch.attempt    16.2 back    27.4 done
+   public            24.1 back    35.1 done
+   _attempt          21.1 back    32.2 done
+   launch.attempt    16.0 back    27.4 done
+   public, queued: 22.4 us back
+         300    0.005    0.000    0.006    0.000 {method 'attempt' of 'mrlang_call.Launch' objects}
+         300    0.001    0.000    0.002    0.000 _stream.py:92
+         300    0.001    0.000    0.010    0.000 _linop.py:460
+         300    0.001    0.000    0.008    0.000 _apply.py:935
+         600    0.000    0.000    0.000    0.000 _stream.py:16
+         300    0.000    0.000    0.002    0.000 _stream.py:92
+         300    0.000    0.000    0.009    0.000 _apply.py:105
+         300    0.000    0.000    0.001    0.000 _call.py:83(c
+         600    0.000    0.000    0.000    0.000 {method 'get' of 'dict' objects}
+AH 128 way=kernels ready=True short path taken=True
+   public            24.4 back    36.0 done
+   _attempt          21.0 back    32.7 done
+   launch.attempt    15.9 back    28.0 done
+   public            23.9 back    35.6 done
+   _attempt          20.8 back    32.7 done
+   launch.attempt    16.1 back    28.1 done
+   public, queued: 22.3 us back
+         300    0.005    0.000    0.006    0.000 {method 'attempt' of 'mrlang_call.Launch' objects}
+         300    0.001    0.000    0.010    0.000 _linop.py:460
+         300    0.001    0.000    0.002    0.000 _stream.py:92
+         300    0.001    0.000    0.008    0.000 _apply.py:935
+         600    0.000    0.000    0.000    0.000 _stream.py:16
+         300    0.000    0.000    0.002    0.000 _stream.py:92
+         300    0.000    0.000    0.009    0.000 _apply.py:105
+         300    0.000    0.000    0.001    0.000 _call.py:83(c
+         600    0.000    0.000    0.000    0.000 {method 'get' of 'dict' objects}
+N 192 way=kernels ready=True short path taken=True
+   public            30.9 back    59.2 done
+   _attempt          27.6 back    56.1 done
+   launch.attempt    22.0 back    50.7 done
+   public            30.6 back    58.9 done
+   _attempt          27.3 back    55.8 done
+   launch.attempt    21.9 back    50.6 done
+   public, queued: 28.4 us back
+         300    0.007    0.000    0.008    0.000 {method 'attempt' of 'mrlang_call.Launch' objects}
+         300    0.001    0.000    0.012    0.000 _linop.py:460
+         300    0.001    0.000    0.002    0.000 _stream.py:92
+         300    0.001    0.000    0.010    0.000 _apply.py:935
+         600    0.000    0.000    0.000    0.000 _stream.py:16
+         300    0.000    0.000    0.002    0.000 _stream.py:92
+         300    0.000    0.000    0.011    0.000 _apply.py:105
+         300    0.000    0.000    0.001    0.000 _call.py:83(c
+         600    0.000    0.000    0.000    0.000 {method 'get' of 'dict' objects}
+A 192 way=kernels ready=True short path taken=True
+   public            24.2 back    41.5 done
+   _attempt          20.8 back    38.3 done
+   launch.attempt    15.6 back    33.2 done
+   public            23.9 back    41.3 done
+   _attempt          20.7 back    38.2 done
+   launch.attempt    15.6 back    33.1 done
+   public, queued: 22.1 us back
+         300    0.005    0.000    0.006    0.000 {method 'attempt' of 'mrlang_call.Launch' objects}
+         300    0.001    0.000    0.010    0.000 _linop.py:460
+         300    0.001    0.000    0.002    0.000 _stream.py:92
+         300    0.001    0.000    0.009    0.000 _apply.py:935
+         600    0.000    0.000    0.000    0.000 _stream.py:16
+         300    0.000    0.000    0.002    0.000 _stream.py:92
+         300    0.000    0.000    0.009    0.000 _apply.py:105
+         300    0.000    0.000    0.001    0.000 _call.py:83(c
+         600    0.000    0.000    0.000    0.000 {method 'get' of 'dict' objects}
+AH 192 way=kernels ready=True short path taken=True
+   public            24.2 back    48.3 done
+   _attempt          20.9 back    45.2 done
+   launch.attempt    15.6 back    40.1 done
+   public            24.2 back    48.3 done
+   _attempt          21.0 back    45.2 done
+   launch.attempt    15.7 back    40.2 done
+   public, queued: 22.2 us back
+         300    0.005    0.000    0.006    0.000 {method 'attempt' of 'mrlang_call.Launch' objects}
+         300    0.001    0.000    0.010    0.000 _linop.py:460
+         300    0.001    0.000    0.002    0.000 _stream.py:92
+         300    0.001    0.000    0.009    0.000 _apply.py:935
+         600    0.000    0.000    0.000    0.000 _stream.py:16
+         300    0.000    0.000    0.002    0.000 _stream.py:92
+         300    0.000    0.000    0.009    0.000 _apply.py:105
+         300    0.000    0.000    0.001    0.000 _call.py:83(c
+         600    0.000    0.000    0.000    0.000 {method 'get' of 'dict' objects}
