@@ -155,3 +155,47 @@ def test_cubic_mixed_forward_products():
     got = mixed(lambda a, b, c: face_diffusion(a, b, spacing=c, **options))
     want = mixed(lambda a, b, c: gather(a, b, c, **options))
     torch.testing.assert_close(got, want)
+
+
+@pytest.mark.usefixtures("compiler")
+def test_cubic_third_products():
+    gen = torch.Generator().manual_seed(294)
+    x = torch.randn(3, 4, dtype=torch.complex128, generator=gen)
+    w = torch.rand(2, 3, 4, dtype=torch.float64, generator=gen)
+    h = torch.tensor([1.5, 0.75], dtype=w.dtype)
+    args = (x, w, h)
+    options = dict(
+        axes=(0, 1), boundary=("periodic", "closed"), active=x.real > -0.6, cubic=True
+    )
+
+    def direction():
+        return tuple(torch.randn(v.shape, dtype=v.dtype, generator=gen) for v in args)
+
+    first, second = direction(), direction()
+
+    def loss(a, b, c):
+        out = face_diffusion(a, b, spacing=c, **options)
+        return (out.conj() * out).real.sum()
+
+    # Build the reference from the two-sided gather with three reverse
+    # passes. For complex fields all directions use the real inner product.
+    ref = tuple(v.clone().requires_grad_() for v in args)
+    value = gather(*ref, **options)
+    grad = torch.autograd.grad(
+        (value.conj() * value).real.sum(), ref, create_graph=True
+    )
+    hv = torch.autograd.grad(grad, ref, first, create_graph=True)
+    want = torch.autograd.grad(hv, ref, second)
+
+    def slope(*p):
+        return torch.func.jvp(loss, p, first)[1]
+
+    def curvature(*p):
+        return torch.func.jvp(slope, p, second)[1]
+
+    reverse_last = torch.func.grad(curvature, argnums=(0, 1, 2))(*args)
+    reverse_middle = torch.func.jvp(
+        torch.func.grad(slope, argnums=(0, 1, 2)), args, second
+    )[1]
+    torch.testing.assert_close(reverse_last, want)
+    torch.testing.assert_close(reverse_middle, want)
