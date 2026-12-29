@@ -23,7 +23,7 @@ static bool few(int64_t n, int64_t images) { return n * images <= 512; }
 extern "C" {
 // A processor's limits, a card's, or those of a machine with fewer kernels.
 void of(int which) {
-  if (which == 0) limits = {64, 4, short_ones, few, nullptr, true, true, false};
+  if (which == 0) limits = {64, 4, short_ones, few, nullptr, true, true, false, true};
   if (which == 1) limits = {64, 4, short_ones, few, any_cut, false, false, true};
   if (which == 2) limits = {4, 1, short_ones, nullptr, nullptr};
 }
