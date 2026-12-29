@@ -64,6 +64,7 @@ def applied(f, x):
     if isinstance(f, Multiply):
         w = f.weights.double() if f.pairs else f.weights
         w = torch.view_as_complex(w) if f.pairs else w.to(torch.complex128)
+        w = w if getattr(f, "times", None) is None else w * f.times
         if not adjoint:
             return w * x
         lead = tuple(range(len(f.oshape) - len(f.ishape)))
@@ -833,6 +834,74 @@ def test_a_basis_between_transforms_of_planes(some, library, monkeypatch):
         assert _checked(seed, lib, monkeypatch, factors=factors) is None
 
 
+@pytest.mark.parametrize("some", range(4))
+def test_transforms_with_nothing_between_them(some, library, monkeypatch):
+    """Volumes and planes by one call of a processor's library: there, back and both
+    ways, with weights or a real part between them, alike along some axes, for coils
+    that add to one image or have one of their own, with zeros around the image."""
+    lib, many, _ = library
+    for seed in range(100 * some, 100 * some + many // 10):
+        r, g = random.Random(seed), torch.Generator().manual_seed(seed)
+        cplx = functools.partial(torch.randn, dtype=torch.complex64, generator=g)
+        coils, n = r.randint(1, 9), [
+            r.choice([1, 2, 4, 6, 8, 9, 12, 16]) for _ in "zyx"
+        ]
+        grid = [m + r.choice([0, 0, 0, 2, m]) if m > 1 else m for m in n]
+        lead, full = (coils, *n), (coils, *grid)
+        axes = r.choice([(1, 2, 3), (1, 2, 3), (1, 2), (2, 3), (1, 3)])
+        A = [mr.Coils(cplx(*lead), tuple(n))] if r.random() < 0.8 else []
+        A += [Pad(lead, full)] if lead != full else []
+        A.append(FFT(full, axes, centered=r.random() < 0.5))
+        alike = [1 if r.random() < 0.4 else m for m in grid]
+        weight = mr.Diagonal(r.choice([cplx, torch.rand])(*alike), full)
+        between = r.choice([[weight], [RealPart(full, 1)], [weight, RealPart(full, 1)]])
+        way = r.choice(["there", "back", "both", "both"])
+        if way != "both":
+            between = [weight] if r.random() < 0.7 else []
+        there, back = [*A, *between], [*between, *(f.H for f in reversed(A))]
+        factors = {"there": there, "back": back}.get(way, [*A, *back])
+        if len(factors) > 1:
+            _checked(seed, lib, monkeypatch, factors=factors)
+
+
+@pytest.mark.parametrize("grid", [(48, 128, 128), (12, 256, 192), (20, 90, 300)])
+def test_large_volumes_alike_along_rows(grid, library, monkeypatch):
+    """Too large for a core's cache at once: some places of the rows at a time, each of
+    them a plane of its own that is turned to lie in one piece."""
+    if library[1] < 100:
+        pytest.skip("a card's threads one by one take minutes")
+    g = torch.Generator().manual_seed(sum(grid))
+    cplx = functools.partial(torch.randn, dtype=torch.complex64, generator=g)
+    lead = (3, *grid)
+    A = [mr.Coils(cplx(*lead), grid), FFT(lead, (1, 2))]
+    weight = mr.Diagonal(torch.rand(*grid[:2], 1, generator=g), lead)
+    factors = [*A, weight, *(f.H for f in reversed(A))]
+    assert _checked(1, library[0], monkeypatch, factors=factors) is None
+
+
+@pytest.mark.parametrize("way", ["there", "back", "normal", "partial"])
+@pytest.mark.parametrize("by", [(1, 4), (2, 2), (3, 2), (4, 1)])
+def test_coils_of_a_regular_pattern(by, way, library, monkeypatch):
+    """Coils that fold: each is taken whole by a thread and adds in its order, and with
+    weights on part of the lines all coils go through one place of an axis together."""
+    if library[1] < 100:
+        pytest.skip("a card's threads one by one take minutes")
+    g = torch.Generator().manual_seed(4 * by[0] + by[1])
+    cplx = functools.partial(torch.randn, dtype=torch.complex64, generator=g)
+    short = (24 // by[0], 48 // by[1])
+    grid, lead = (24, 48, 40), (5, 24, 48, 40)
+    there = [torch.arange(n) % m for n, m in zip(grid, short, strict=False)]
+    onto = torch.stack(torch.meshgrid(*there, indexing="ij"), -1)
+    fold = Fold(onto, cplx(*grid[:2]), short, lead, 1)
+    folded = (5, *short, 40)
+    A = [mr.Coils(cplx(*lead), grid), fold, FFT(folded, (1, 2))]
+    lines = (torch.arange(short[0]) < 3 * short[0] // 4).float().reshape(-1, 1, 1)
+    weight = [mr.Diagonal(lines, folded)] if way == "partial" else []
+    back = [f.H for f in reversed(A)]
+    factors = {"there": A, "back": back}.get(way, [*A, *weight, *back])
+    assert _checked(1, library[0], monkeypatch, factors=factors) is None
+
+
 @pytest.mark.parametrize("rank, frames", [(5, 70), (20, 33), (64, 100), (70, 90)])
 @pytest.mark.parametrize(
     "what", ["there", "back", "normal", "packed", "summed", "both"]
@@ -946,6 +1015,19 @@ def test_phases_that_follow_from_the_place(some, library, monkeypatch):
         factors = _sheared(seed, longest)
         refused = _checked(seed, lib, monkeypatch, factors=factors)
         assert refused in (None, "a length that the transform does not take"), seed
+
+
+@pytest.mark.parametrize("coils", [0, 1, 3])
+@pytest.mark.parametrize("axis", [0, 1, 2])
+def test_phases_where_a_thread_has_some_places(axis, coils, library, monkeypatch):
+    """Of the axis that they belong to as well: it begins at another frequency then."""
+    lead = (coils,) if coils else ()
+    shape = (*lead, 6, 8, 12) if library[1] > 40 else (*lead, 4, 6, 8)
+    F = FFT(shape, tuple(len(lead) + d for d in range(3)), centered=False)
+    numbers = torch.tensor([0.03, 0.04, 1.3], dtype=torch.float64)
+    ramp = Ramp(shape, numbers, len(lead) + axis)
+    for factors in ([F, ramp], [ramp, F.H], [F, ramp, F.H]):
+        assert _checked(1, library[0], monkeypatch, factors=factors) is None
 
 
 @pytest.mark.parametrize("back", [False, True])
@@ -1563,3 +1645,47 @@ def test_a_transform_of_length_1_is_nothing(place, centered, library, monkeypatc
     else:
         factors = [C, FFT(lead, (1,), centered=centered), mr.Diagonal(cplx(*lead))]
     assert _checked(1, lib, monkeypatch, factors=factors) is None
+
+
+@pytest.mark.parametrize("adjoint", [False, True])
+def test_a_volume_beside_the_maps_is_a_weight(adjoint, library, monkeypatch):
+    """A solver keeps a known phase beside the maps, not in every one of them."""
+    from mrlang._layout import _Placed
+
+    g = torch.Generator().manual_seed(3)
+    cplx = functools.partial(torch.randn, dtype=torch.complex64, generator=g)
+    n = (4, 6, 8)
+    C = _Placed(cplx(3, *n), n, False, times=cplx(*n))
+    F = FFT((3, *n), (1, 2, 3))
+    factors = [F.H, C.H] if adjoint else [C, F]
+    assert _checked(3, library[0], monkeypatch, factors=factors) is None
+
+
+def test_passes_are_a_line_kernel_to_a_processor():
+    """The short way of a second call, a sum it adds to, and a solve without Python."""
+    from mrlang import _apply, _runtime
+    from mrlang._native import Pool, Program
+
+    if _composed._library(torch.device("cpu")) is None:
+        pytest.skip("no line kernels for this processor")
+    g = torch.Generator().manual_seed(6)
+    cplx = functools.partial(torch.randn, dtype=torch.complex64, generator=g)
+    n = (6, 8, 10)
+    F = FFT((3, *n), (1, 2, 3))
+    C, D = mr.Coils(cplx(3, *n), n), mr.Diagonal(cplx(*n), (3, *n))
+    op, x = C.H @ F.H @ D @ F @ D @ F.H @ D.H @ F @ C, cplx(*n)
+    want = x
+    for f in reversed(op._factors()):
+        want = f(want)
+    before = _runtime.LINE_CALLS["fused"]
+    first = op(x)
+    assert isinstance(_composed.chosen(op, x.device, x.dtype), _composed.Composed)
+    launch, _ = op._kept["ready"]
+    assert torch.equal(op(x), first) and torch.equal(launch.attempt(x), first)
+    assert _runtime.LINE_CALLS["fused"] >= before + 3
+    assert (first - want).norm() < 1e-5 * want.norm()
+    out = torch.ones_like(x)
+    assert _apply._run(op, x, out, add=True) is out
+    assert (out - 1 - want).norm() < 1e-5 * want.norm()
+    program = Program(op, Pool([x, torch.empty_like(x)]))
+    assert program.native and len(program.steps) == 1

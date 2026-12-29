@@ -9,13 +9,14 @@ from __future__ import annotations
 import ctypes
 import math
 import os
+import types
 import weakref
 from itertools import pairwise
 
 import torch
 
 from . import _runtime
-from ._call import extension
+from ._call import extension, launch
 from ._linop import (
     FFT,
     Blend,
@@ -133,7 +134,19 @@ def _records(f: LinearOperator, device, held: list) -> list[list[int]] | None:
             return None
         held.append(_once(w))
         weights = _laid(w, f.oshape, f.pairs)
-        return [_record(WEIGHTS, adjoint, *shapes, weights=weights)]
+        steps = [_record(WEIGHTS, adjoint, *shapes, weights=weights)]
+        # A volume that multiplies every coil beside its map (`_layout._Placed`).
+        if (volume := getattr(f, "times", None)) is not None:
+            if volume.dtype not in NUMBERS or not _there(volume, device):
+                return None
+            held.append(volume)
+            image = f.ishape, f.ishape
+            weights = _laid(volume, f.ishape)
+            steps.insert(
+                len(steps) if adjoint else 0,
+                _record(WEIGHTS, adjoint, *image, weights=weights),
+            )
+        return steps
     if type(f) is Mix:
         w, first = as_given(f), 1 if f.packed else 2
         if w.is_meta and w.dim() == 2 and w.dtype in NUMBERS:
@@ -454,7 +467,6 @@ class Composed(LinearOperator):
     _native = True
     _into = True  # writes where it is told to
     _adds = True  # or adds to what is there
-    _label = "passes put together for it"
 
     def __init__(self, op: LinearOperator, passes, lib, held: list) -> None:
         self.op, self.ishape, self.oshape = bare(op), op.ishape, op.oshape
@@ -488,6 +500,13 @@ class Composed(LinearOperator):
         given = listed(load), listed(add), listed(work), len(work), sums
         return bool(self._lib.mrlang_lines_any_images(self._passes.at, *given))
 
+    @property
+    def _label(self) -> str:
+        between = self.work * 8 / 2**20
+        return (
+            f"{self.passes} passes put together for it, {between:.1f} MiB between them"
+        )
+
     def _factors(self) -> list[LinearOperator]:
         return [self]
 
@@ -496,6 +515,25 @@ class Composed(LinearOperator):
 
     def _name(self) -> str:
         return self.op._name()
+
+    @property
+    def called(self):
+        """On a processor the passes are a line kernel to their callers: a function, its
+        numbers with blanks for the arrays, and where the output's begin."""
+        call = getattr(self._lib, "mrlang_lines_any_call", None)
+        return None if call is None else (call, [0, 0, self._passes.at, 0, 0], 3)
+
+    def launch_of(self, device: torch.device):
+        """The passes as ``_call.launch`` packs kernels: a call without the planner."""
+        if self.called is None or extension() is None:
+            return None
+        if "launch" not in self._kept:
+            fn, words, slot = self.called
+            kernel = types.SimpleNamespace(line=fn, plain=None)
+            steps = [(kernel, words, slot, self.oshape)]
+            made = launch(steps, self.ishape, torch.complex64, device)
+            self._kept["launch"] = made
+        return self._kept["launch"]
 
     def _apply_native(
         self, x: torch.Tensor, out: torch.Tensor | None = None, add: bool = False
@@ -509,6 +547,8 @@ class Composed(LinearOperator):
             self._lib.mrlang_lines_stream(stream)
             if _runtime.passes_end(self._lib):
                 _runtime.LINE_CALLS["fused"] += 1  # the one kernel that runs
+        else:
+            _runtime.LINE_CALLS["fused"] += 1
         code = self._lib.mrlang_lines_any_run(*given)
         if code == NO_ROOM and x.is_cuda:  # what PyTorch and other kernels hold idle
             _runtime._give_back()
@@ -569,6 +609,8 @@ def _between(plan, device: torch.device) -> int:
     from . import _apply
 
     steps = [s for s in plan.steps if not _apply._view(s.op)]
+    if not steps:
+        return 0
     after = [8 * math.prod(s.op.oshape) for s in steps[:-1]]
     most = 0
     for s, ends in zip(steps, pairwise([0, *after, 0]), strict=True):
@@ -580,11 +622,10 @@ def _between(plan, device: torch.device) -> int:
 def _faster(op: LinearOperator, passes: Composed, device: torch.device) -> bool:
     """Whether ``passes`` run rather than the kernels of parts of ``op``.  No formula
     tells the two apart: slices excited together (2 x 128^3, 8 coils, samples picked
-    one by one, 4 threads) took 80 ms for 319, field map segments up to 1.3 times as
-    long as their kernels a coil at a time.  Small operators are timed once, the others
-    go by the memory: the passes never have the images of the coils.  On a card the
-    kernels stay where nothing was timed, all are there and the memory is enough.  A
-    part without one is a pass already, and joined with what lies beside it."""
+    one by one, 4 threads) took 80 ms for 319.  Small operators are timed once, the
+    others go by the memory: the passes never have the images of the coils.  On a card
+    the kernels stay where nothing was timed, all are there and the memory is enough.
+    A part without one is a pass already, and joined with what lies beside it."""
     from . import _apply, _choices, _stream
     from ._linop import _Compose
 
@@ -602,6 +643,8 @@ def _faster(op: LinearOperator, passes: Composed, device: torch.device) -> bool:
         plan = _apply._plan(parts, device)
     except _apply.MissingKernel:  # one of them has none
         return True
+    if all(_apply._view(s.op) for s in plan.steps):  # nothing moves
+        return False
     if device.type == "cuda" and any(isinstance(s.op, Composed) for s in plan.steps):
         return True
     held["parts"] = _between(plan, device)
@@ -622,12 +665,16 @@ def _faster(op: LinearOperator, passes: Composed, device: torch.device) -> bool:
         # There the kernels win as a rule: the passes have to be seen to be faster
         # (`taken` lets a leaner way lose a twentieth).
         costs["passes"] *= 1.1
+    else:
+        # Here the passes do, and what a kernel of all of ``op`` works in is not known.
+        costs["parts"] *= 1.1
     return _choices.pick("passes", case, costs, runs, device, held=held) == "passes"
 
 
 def chosen(op: LinearOperator, device: torch.device, dtype) -> Composed | None:
-    """``op`` as passes where no kernel takes it and those of its parts would have the
-    images of all coils between them."""
+    """``op`` as passes: on a card where no kernel takes it and those of its parts would
+    have the images of all coils between them, on a processor wherever there are any
+    and no trial shows its kernels to be faster."""
     kept = op.__dict__
     if dtype != torch.complex64 or kept.get("_in_lines") or kept.get("_no_passes"):
         return None
@@ -636,7 +683,8 @@ def chosen(op: LinearOperator, device: torch.device, dtype) -> Composed | None:
     key = "composed", device
     if key not in op._kept:
         op._kept[key] = None
-        if _apart(op, device) and isinstance(found := composed(op, device), Composed):
+        wanted = device.type == "cpu" or _apart(op, device)
+        if wanted and isinstance(found := composed(op, device), Composed):
             if _faster(op, found, device):
                 op._kept[key] = found
             else:
