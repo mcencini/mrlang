@@ -665,7 +665,7 @@ def formula_library(kind: str) -> ctypes.CDLL | None:
         write.restype = ctypes.c_void_p
         read.argtypes, read.restype = [ctypes.c_void_p] * 4, None
         cones, size = lib.mrlang_cpu_formula_cones, lib.mrlang_cpu_formula_cones_size
-        size.argtypes, size.restype = [ctypes.c_int64] * 3, ctypes.c_int64
+        size.argtypes, size.restype = [ctypes.c_int64] * 5, ctypes.c_int64
         cones.argtypes = [ctypes.c_void_p, *[ctypes.c_int64] * 5, ctypes.c_void_p]
         cones.restype = ctypes.c_int64
         lib.mrlang_cpu_formula_drop.argtypes = [ctypes.c_void_p]
