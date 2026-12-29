@@ -4210,6 +4210,14 @@ static void said(const Any& any, int64_t* found)
 	found[3] = 0;
 	found[4] = compose::moved(any.plan);
 
+#ifndef MRLANG_LINES_LIBRARY
+	if (Any::PLANES == any.taken()) {	/* all that lies between the passes stays in the cache */
+
+		found[3] = (int64_t)any.planes.size();
+		found[4] = compose::moved(any.plan, true);
+		return;
+	}
+#endif
 	for (const compose::Group& group : any.groups)
 		found[3] += (int64_t)any.plan.parts[(size_t)group.first].passes.size();
 }
