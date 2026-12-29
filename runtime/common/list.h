@@ -1143,6 +1143,7 @@ private:
       one.past = old.c;
       one.beside = old.v;
       steps.erase(steps.begin() + i + 1);
+      solve -= solve > int(i); // it is one place further ahead
     }
   }
 
