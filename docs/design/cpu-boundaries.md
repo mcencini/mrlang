@@ -132,3 +132,107 @@ and on a 66 by 128 grid. The second grid supports an exact fold by six.
 Inspect both orientations via _on_grid, then check the lowered fold pair
 and the actual backend call. Record a missed route separately from a slow
 route.
+
+## Native Linux observations
+
+The [main records](data/cpu-routes-main.jsonl) use [8a35ccca](data/cpu-main.json)
+and the [#404 records](data/cpu-routes-404.jsonl) use [64d2a379](data/cpu-404.json).
+Each manifest gives the source, symbol sets and loaded library sizes and SHA-256
+hashes. The two clean worktrees had identical compiler sources. Both builds
+used the same compiler executable. The runs used a virtualized Intel Xeon
+Platinum 8573C, Linux, x86-64-v4, PyTorch 2.16.0+cpu, oneMKL through PyTorch
+unless specified, and the attached OpenMP pool. Five virtual CPUs were visible
+under a four-CPU quota. CPU 0 reported 2048 KiB L2 shared by two logical CPUs.
+Thread placement was unconstrained. These are development cases only.
+
+One operation per fresh process, run serially. The seven-repeat batches
+forked a single-threaded Python process after imports, before loading MRLang
+libraries or planning anything. Routes were shuffled with seed 412. Two
+eleven-repeat checks used the CLI above with a new interpreter for each route.
+Each verified record passed the direct call, fold and reference checks. The
+largest relative error was below 5.1e-7. The driver accepts no time for a
+coverage miss. The volumes use the first two spatial axes for the mask.
+The folds in #423 at be936100 use the last two axes and keep 5/8 for partial
+Fourier, so that comparison needs a different test.
+
+### Explicit masks at four threads
+
+Median milliseconds from seven calls after a warmup. Columns show passes,
+listed lines, plain. A dash means no host line variant for this exact form.
+Both builds submitted all 21 forms to line emission. Six survived host
+filtering. For each missing line the matching plain symbol was among those
+submitted. Times exclude lowering and binding. Outliers are substantial.
+These single batches do not establish small differences or selector regret.
+
+| Operator | Main | #404 |
+| --- | ---: | ---: |
+| Normal pf48 | 4.49 / 3.71 / 3.86 | 4.26 / 3.10 / 4.69 |
+| Normal pf96 | 30.45 / 28.71 / 33.30 | 30.12 / 20.83 / 31.80 |
+| Normal 64×128×128, fold 2 | 19.75 / 10.16 / 17.83 | 10.81 / 11.37 / 18.99 |
+| Normal 66×128×128, fold 6 | 3.55 / 6.37 / 8.05 | 3.27 / 4.20 / 7.35 |
+| Adjoint 256² | 7.92 / — / 1.07 | 9.89 / — / 1.17 |
+| Adjoint 512² | 29.92 / — / 3.99 | 33.80 / — / 4.72 |
+| Forward regular48 | 7.23 / — / 7.35 | 7.46 / — / 7.05 |
+| Adjoint regular48 | 8.49 / — / 4.98 | 4.17 / — / 4.13 |
+
+**The mask changes the scheduling problem.** Both 64×128 masks lowered to
+one fold by two each way. They sampled 1408 explicit or 1366 shifted points.
+On 66×128 both sampled 1408. The explicit control folded by six on axes 2,1
+together. The shifted one split the folds into 3 then 2 and the reverse.
+On #404 the shifted normal took 105.88 / 9.41 / 18.14 ms. Repeating with
+the CLI gave 98.15 / 15.13 / 20.48 ms. In that repeat the process high-water
+mark rose by 18.9 / 15.3 / 91.6 MiB. Listed lines beat the passes on both
+measures. Plain traded extra memory for time. No automatic choice was timed.
+
+**Plane adjoints need separate coverage.** In the 256² CLI repeat passes
+and plain took 8.14 and 3.23 ms. With one thread they took 16.86 and 2.04 ms.
+With four threads and `MRLANG_FFT_LIBRARY=built-in` they took 10.40 and
+1.55 ms. Neither removing thread coordination nor switching FFT libraries
+closed this gap. One candidate for profiling is the per-place loop in
+`any.cu` at 64d2a379. In `folded`, covering the last axis sets its remaining
+extent to one. In `fold`, rows shorter than eight bypass the longer row loops.
+Stage timing would be needed to attribute the loss.
+
+### Working set and budget
+
+All twelve default boundary shapes used full-grid irregular masks on #404,
+with all three direct routes at four threads. `launches` is the plan's group
+count of pass launches for a card. It cannot identify a CPU strip, plane or
+volume path. The most useful observable here is planned working memory.
+At four threads the passes reported 31 / 32 / 8.25 MiB for first extents
+62 / 64 / 66 with a 128×128 tail. Setting `MRLANG_CORE_CACHE=4096` changed
+those to 31 / 32 / 33 MiB. At 66 the median fell from 52.30 to 29.75 ms and
+the peak growth rose from 29.0 to 51.6 MiB. At 64 the median also changed
+from 66.25 to 35.60 ms with unchanged work, so the first timing difference
+cannot be assigned to extra workspace alone. Eight threads were oversubscribed.
+For 78 / 80 / 82 by 64×128 they reported 39 / 40 / 5.125 MiB, showing the
+other boundary. Treat those runs as coverage checks. FFT factorization varies
+with grid size and the nominal caps do not measure hardware residency.
+
+### Reproducing the focused build
+
+Use a fresh Linux x86-64 worktree for each manifest, with AVX-512, GNU C++ 14,
+Clang and LLVM/MLIR 18.1.8, Ninja, CMake 3.31, Python 3.12, PyTorch 2.16.0+cpu
+and NumPy 2.3.5. Set `audit` to the absolute path of the checkout containing
+the benchmark. From the worktree root at the manifest's `source` commit, run
+the following, substituting `cpu-404.json` for the other revision.
+
+```sh
+export MRLANG_OBJECTS="$audit/build/schedule-objects"
+mkdir -p "$MRLANG_OBJECTS"
+cmake -G Ninja -S compiler -B build/compiler \
+  -DMLIR_DIR=/usr/lib/llvm-18/lib/cmake/mlir \
+  -DLLVM_DIR=/usr/lib/llvm-18/lib/cmake/llvm \
+  -DCMAKE_C_COMPILER=clang-18 -DCMAKE_CXX_COMPILER=clang++-18 \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS_RELEASE="-O1 -DNDEBUG"
+cmake --build build/compiler --parallel 4
+cp build/compiler/lib/Rewriter/rewrite_cpu.so src/mrlang/_kernels/
+python "$audit/bench/build_schedule_cpu.py" "$audit/docs/design/data/cpu-main.json"
+```
+
+The original run filtered the catalog by operator form before line emission.
+This replay uses the same symbols to filter the standard build scripts.
+It checks that the compiler saw all 21 forms and retained exactly six for CPU
+lines. These are counts for this input set only. Each manifest identifies the
+binaries measured. Build paths and toolchain differences may change hashes.
+Use the worktree's `src` first on `PYTHONPATH` in a fresh benchmark process.

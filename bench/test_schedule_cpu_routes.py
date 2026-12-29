@@ -1,7 +1,10 @@
 """Exercise the process and route guards without a compiled MRLang installation."""
 
+import json
+import math
 import unittest
 from importlib.util import find_spec
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -119,3 +122,59 @@ class CpuRoutes(unittest.TestCase):
         ]:
             with self.assertRaises(routes.Miss):
                 routes._check_calls(name, start, end)
+
+    def test_recorded_native_coverage(self):
+        # The two builds are deliberately small. A missing line variant
+        # only counts as a miss if its exact plain form was submitted.
+        data = Path(__file__).resolve().parents[1] / "docs/design/data"
+        for label in ("main", "404"):
+            manifest = json.loads((data / f"cpu-{label}.json").read_text())
+            groups = {}
+            rows = (data / f"cpu-routes-{label}.jsonl").read_text().splitlines()
+            self.assertTrue(rows)
+            for row in map(json.loads, rows):
+                key = tuple(
+                    row[k]
+                    for k in (
+                        "case",
+                        "operator",
+                        "pattern",
+                        "threads",
+                        "repeat",
+                        "fft_library",
+                        "core_cache_kib_override",
+                    )
+                )
+                group = groups.setdefault(key, {})
+                route = row["route"]
+                self.assertNotIn(route, group)
+                group[route] = row
+                self.assertEqual(row["cpu_level"], manifest["cpu"])
+                self.assertEqual(row["torch_version"], manifest["torch"])
+                self.assertTrue(row["threads_attached"])
+                fold = row.get("grid", {}).get("fold", 1)
+                self.assertEqual(math.prod(row["folds"]), fold)
+                self.assertEqual(math.prod(row["unfolds"]), fold)
+                if row["case"] == "3x2":
+                    self.assertTrue(row["effective"])
+                    self.assertEqual(fold, 2)
+                if row["status"] == "coverage_miss":
+                    self.assertEqual(route, "lines")
+                    self.assertNotIn("samples_ms", row)
+                    continue
+                self.assertEqual(row["status"], "verified")
+                self.assertLessEqual(row["relative_error"], 1e-4)
+                self.assertEqual(len(row["samples_ms"]), row["repeat"])
+                self.assertTrue(all(0 < t < math.inf for t in row["samples_ms"]))
+                if route == "passes":
+                    self.assertGreater(row["passes"], 0)
+                else:
+                    self.assertIn(row["symbol"], manifest[route])
+            for group in groups.values():
+                self.assertIn("passes", group)
+                if "lines" in group:
+                    symbol = group["plain"]["symbol"]
+                    self.assertEqual(
+                        group["lines"]["status"] == "verified",
+                        symbol in manifest["lines"],
+                    )
