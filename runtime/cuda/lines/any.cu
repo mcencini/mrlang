@@ -2069,8 +2069,11 @@ struct Any {
 			along[d] = (unsigned)at.samples[d];
 		}
 
-		/* With a sample for every place, and never two, the starts would only count. */
-		const int* const start = (nullptr != t.whole) ? t.whole : (stores && (1 == t.most)) ? nullptr : t.start;
+		/* The starts only count, start[i] = i, where all places of the grid are reached, none by two
+		 * samples, and so there are as many samples as places.  In which order the samples come is up
+		 * to `entries`; a strip asks by the place in the whole grid. */
+		const bool counts = (1 == t.most) && (t.many == (int64_t)behind) && (t.all == t.many);
+		const int* const start = (nullptr != t.whole) ? t.whole : (stores && counts) ? nullptr : t.start;
 
 		return { start, t.entries, step[0], step[1], step[2], Divisor(along[1]), Divisor(along[2]), (unsigned)t.most, t.others, fills ? (unsigned)t.each : 0 };
 	}
