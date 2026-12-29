@@ -1106,6 +1106,8 @@ def _shortened(
         core = some[
             isinstance(some[0], Reshape) : len(some) - isinstance(some[-1], Reshape)
         ]
+        if any(isinstance(f, Reshape) for f in core):  # weights behind the samples
+            return None
         plain, lines = _runtime.has_kernel(_Compose(core), device)
         if not (_runtime.jit_enabled() or plain):
             return None

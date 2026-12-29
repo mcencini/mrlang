@@ -277,3 +277,15 @@ def test_the_field_gets_a_gradient(device, kind):
     f, h = field.detach(), 0.02
     slope = (loss(f + h * way) - loss(f - h * way)) / (2 * h)
     assert abs((grad * way).sum() - slope) < 5e-3 * abs(slope)
+
+
+@pytest.mark.parametrize("terms", [1, FRAMES])
+def test_segments_with_a_weight_that_is_the_same_for_every_frame(terms):
+    """As many axes as the samples have, the first one that of the terms."""
+    basis, maps = of_decays(3, False), noise(4, *SIZE, seed=1)
+    E, x = encoding("lines", maps, basis), noise(3, *SIZE, seed=2)
+    b = noise(terms, *(1,) * (len(E.oshape) - 2), seed=3)
+    c = noise(terms, 1, *SIZE, seed=4)
+    A = mr.Segmented(E, b, c)
+    want = E((b.reshape(terms, 1, 1, 1) * c[:, 0, None]).sum(0) * x)
+    assert (A(x) - want).norm() < 1e-5 * want.norm()
