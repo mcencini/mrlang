@@ -26,3 +26,23 @@ component. For complex fields the cubic derivative is real-linear.
 composition and checks derivatives in the field, weights and spacing.
 This path materializes masks and face fields and makes no fusion or
 performance claim.
+
+## Two forward derivatives
+
+For the bilinear stencil B(x, w) and fixed directions (u, a) and (v, b),
+the mixed directional derivative is B(u, b) + B(v, a). A second
+`torch.func.jvp` previously returned zero for this product because
+saving the inner primals in the custom JVP lost the outer tangent.
+The CPU frontend now separates the inner primal and tangent before
+calling the generated stencil at two active JVP levels. The same
+product rule applies to the complex adjoint with real directions in
+complex coordinates. Three nested JVPs or two JVPs combined
+with an active `torch.func.grad` raise explicitly. A single JVP over
+reverse mode remains available for Hessian products.
+
+This matters even for fixed face weights. Varying spacing changes
+both the forward and adjoint difference coefficients. In
+`test_face_flux.py` a pair of nested JVPs jointly perturbs the
+complex field, weights and spacing of a masked cubic problem and
+checks the result against a separate two-sided gather. The check
+uses the prescribed discrete boundary rules and a fixed mask.

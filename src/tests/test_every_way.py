@@ -87,6 +87,16 @@ def kernels(d: Draw) -> list:
     return factors if coils else []
 
 
+def expanded(d: Draw) -> list:
+    """``volumes`` with such maps: beside a transform, where a card makes them too."""
+    factors, seed = volumes(d), d.r.randrange(1 << 40)
+    for axes in (3, 2, 1):
+        made, coils = from_kernels(factors, seed, axes)
+        if coils:
+            return made
+    return []
+
+
 def uneven(d: Draw) -> list:
     """Sums of transforms, their weights in one array but not evenly apart: groups that
     look alike and are not one launch."""
@@ -103,6 +113,23 @@ def uneven(d: Draw) -> list:
     return [B, *back[: r.randrange(2)]]
 
 
+def bases(d: Draw) -> list:
+    """Images of coefficients to samples of many frames, or back: a matrix at one end,
+    planes of several images one way, and coils that add to one image."""
+    r = d.r
+    grid = d.some((4, 6, 8, 16, 20), (8, 16, 20, 70))
+    few, many = r.choice([1, 2, 3, 5]), r.choice([2, 7, 8, 9, 20])
+    coils, planes = r.choice([1, 2, 3, 5]), r.choice([(), (), (1,), (3,)])
+    image = (few, *planes, *grid)
+    shape = (coils, *image)
+    axes = (len(shape) - 2, len(shape) - 1)
+    maps = mr.Coils(d.cplx(coils, 1, *planes, *grid), image)
+    frames = (coils, many, *planes, *grid)
+    ahead = [*d.weights(shape, 5, 1), *d.transform(shape, axes, r.random() < 0.5)]
+    A = [maps, *ahead, d.matrix(many, shape, 1), *d.weights(frames, 1, 2, 1)]
+    return A if r.random() < 0.3 else [f.H for f in reversed(A)]
+
+
 FAMILIES = {
     "small": lambda d: drawn(d.r.randrange(1 << 40), 24, odd=d.r.random() < 0.3),
     "folds": lambda d: _coils_that_fold(d.r.randrange(1 << 40), 24),
@@ -114,8 +141,10 @@ FAMILIES = {
     "shots": lambda d: _shot_of_a_slab(d.r.randrange(1 << 40), 12),
     "lattice": lattice,
     "uneven": uneven,
+    "bases": bases,
     **KINDS,
     "kernels": kernels,
+    "expanded": expanded,
 }
 ASKED = [f for f in os.environ.get("MRLANG_FAMILIES", "").split(",") if f]
 
@@ -144,7 +173,15 @@ def library(request, tmp_path_factory):
     yield lib, share, ran
     print("\nran:", dict(ran))
     if not ASKED and not NAMES and ran:
-        assert set(ran) == every, ran
+        assert set(ran) - {"apart"} == every, ran
+        assert bool(ran["apart"]) == (every is CARD), ran
+
+
+def _apart(shape) -> torch.Tensor:
+    """Images among others that nobody may touch or read."""
+    n = shape[1]
+    wide = torch.full((shape[0], n + 3, *shape[2:]), complex("nan+nanj"))
+    return wide.to(torch.complex64).narrow(1, 1, n)
 
 
 def checked(seed: int, factors: list, lib, ran: collections.Counter) -> str | None:
@@ -182,6 +219,12 @@ def checked(seed: int, factors: list, lib, ran: collections.Counter) -> str | No
             off = (got - want - (there if add else 0)).abs().max() / size
             assert off < 3e-5, (seed, name, "added" if add else "anew", float(off), op)
             assert torch.equal(x, kept), (seed, name, "wrote over its input")
+        if min(x.dim(), want.dim()) > 2:  # the images lie apart, as a shot's lines do
+            there_, onto = _apart(op.ishape), _apart(op.oshape)
+            if taken.runs_apart(there_.copy_(x), onto):
+                off = (onto - want).abs().max() / size
+                assert off < 3e-5, (seed, name, "apart", float(off), op)
+                ran["apart"] += 1
         ran[way] += 1
     return None
 

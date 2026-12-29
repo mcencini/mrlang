@@ -8,6 +8,7 @@ from collections.abc import Sequence
 from typing import NamedTuple
 
 import torch
+import torch.autograd.forward_ad as fw
 
 from . import _runtime
 from ._call import call
@@ -85,9 +86,41 @@ def stencil(
     spec = _Spec(
         shape, field.dtype, tuple(weights.shape), weights.dtype, shifts, flags, edges
     )
-    if adjoint:
-        return _Apply.apply(spec, None, weights, field)
-    return _Apply.apply(spec, field, weights, None)
+    slots = (None, weights, field) if adjoint else (field, weights, None)
+    if fw._current_level >= 0:
+        ft = torch._C._functorch
+        transforms = [t.key() for t in ft.get_interpreter_stack() or ()]
+        levels = transforms.count(ft.TransformType.Jvp)
+        if levels > 2:
+            raise NotImplementedError("stencil supports up to two nested JVPs")
+        if levels == 2:
+            if ft.TransformType.Grad in transforms:
+                raise NotImplementedError(
+                    "two stencil JVPs combined with torch.func.grad"
+                )
+            return _nested(spec, slots)
+    return _Apply.apply(spec, *slots)
+
+
+def _nested(spec, slots):
+    # Saving primals inside a custom Function's JVP strips the outer
+    # tangent. Split the inner dual first so each product still carries it.
+    pairs = [fw.unpack_dual(v) if v is not None else (None, None) for v in slots]
+    primals, tangents = zip(*pairs, strict=True)
+    value = _Apply.apply(spec, *primals)
+    tangent = _tangent(spec, primals, tangents)
+    return value if tangent is None else fw.make_dual(value, tangent)
+
+
+def _tangent(spec, slots, tangents):
+    result = None
+    for i, d in enumerate(tangents):
+        if d is not None:
+            args = list(slots)
+            args[i] = d
+            term = _Apply.apply(spec, *args)
+            result = term if result is None else result + term
+    return result
 
 
 def _type(shape, dtype):
@@ -187,14 +220,7 @@ class _Apply(torch.autograd.Function):
 
     @staticmethod
     def jvp(ctx, _, dx, dw, dy):
-        result = None
-        for i, d in enumerate((dx, dw, dy)):
-            if d is not None:
-                args = list(ctx.saved_tensors)
-                args[i] = d
-                term = _Apply.apply(ctx.spec, *args)
-                result = term if result is None else result + term
-        return result
+        return _tangent(ctx.spec, ctx.saved_tensors, (dx, dw, dy))
 
     @staticmethod
     def vmap(info, in_dims, spec, *slots):

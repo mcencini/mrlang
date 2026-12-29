@@ -208,6 +208,7 @@ class Train:
         self.leaves: list[torch.Tensor] = []
         self.shims: list[torch.Tensor] = []
         self.arrays: list[Waveforms] = []
+        self._cuts: dict[tuple[int, int], tuple] = {}
 
     def _leaf(self, value) -> int | None:
         if not (isinstance(value, torch.Tensor) and value.requires_grad):
@@ -236,6 +237,17 @@ class Train:
         self.shims.append(weights)
         return len(self.shims) - 1
 
+    def _pieces(self, shape: PulseShape, parts: int) -> list:
+        """``shape.pieces``, the same for every pulse of the train that plays them: each
+        has a table.  A shape makes them anew where PyTorch does not tell of a change.
+        """
+        w = torch.as_tensor(shape.waveform).detach()
+        _, values, pieces = self._cuts.get((id(shape), parts), (None, None, None))
+        if values is None or not torch.equal(values, w):
+            pieces = shape.pieces(parts)
+            self._cuts[id(shape), parts] = shape, w.clone(), pieces
+        return pieces
+
     def pulse(
         self,
         flip: float,
@@ -260,7 +272,7 @@ class Train:
         if parts > 1:
             if shape is None:
                 raise ValueError("only a pulse with a shape is played in parts")
-            for fraction, seconds, piece in shape.pieces(parts):
+            for fraction, seconds, piece in self._pieces(shape, parts):
                 self.wait(seconds / 2)
                 self.pulse(fraction * flip, phase, piece, shim)
                 self.wait(seconds / 2)

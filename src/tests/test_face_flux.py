@@ -128,3 +128,30 @@ def test_cubic_second_derivatives():
     )
     assert torch.autograd.gradcheck(apply, args)
     assert torch.autograd.gradgradcheck(apply, args)
+
+
+@pytest.mark.usefixtures("compiler")
+def test_cubic_mixed_forward_products():
+    gen = torch.Generator().manual_seed(294)
+    x = torch.randn(3, 4, dtype=torch.complex128, generator=gen)
+    w = torch.rand(2, dtype=torch.float64, generator=gen)
+    h = torch.tensor([1.5, 0.75], dtype=w.dtype)
+    args = (x, w, h)
+    options = dict(
+        axes=(0, 1), boundary=("periodic", "closed"), active=x.real > -0.6, cubic=True
+    )
+
+    def direction():
+        return tuple(torch.randn(v.shape, dtype=v.dtype, generator=gen) for v in args)
+
+    first, second = direction(), direction()
+
+    def mixed(fn):
+        def inner(*p):
+            return torch.func.jvp(fn, p, first)[1]
+
+        return torch.func.jvp(inner, args, second)[1]
+
+    got = mixed(lambda a, b, c: face_diffusion(a, b, spacing=c, **options))
+    want = mixed(lambda a, b, c: gather(a, b, c, **options))
+    torch.testing.assert_close(got, want)
