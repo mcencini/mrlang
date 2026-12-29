@@ -258,10 +258,13 @@ def processor() -> _host.Processor:
     return m
 
 
-def predicted(op, way: str, device: torch.device) -> float:
-    """The seconds an operator takes by one of its kernels (``kernel_of``)."""
+def predicted(op, way: str, device: torch.device, queued: bool = False) -> float:
+    """The seconds an operator takes by one of its kernels (``kernel_of``).
+    ``queued``: on a card that is still busy with the one before, which hides what its
+    launches cost."""
     if device.type != "cpu":
-        m = _numbers(machine(device))
+        m = machine(device)
+        m = _numbers(replace(m, launch=0.0) if queued else m)
         return _counts.counted(op).on_card(_counts.way(op, way), m)
     return _host.predicted(op, way, processor(), _known()["REACHED"]["cpu"])
 
