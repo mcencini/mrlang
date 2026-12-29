@@ -9,7 +9,7 @@ from time import perf_counter_ns
 import torch
 from torch.multiprocessing.reductions import StorageWeakRef
 
-from bench.cg_refinement import TOL, inputs, problem, solve
+from bench.cg_refinement import TOL, compact_sense, inputs, problem, solve
 from bench.dictionary_stream import fill
 
 
@@ -60,7 +60,7 @@ def prepare(seed, rate, file, budget):
     if maps.nbytes // 2 + maps[0].nbytes > budget:
         raise MemoryError("BF16 maps and one FP32 coil exceed map budget")
     b = mr.Sense(maps, mask=mask, storage=torch.complex64).H(data)
-    low = mr.Sense(maps, mask=mask, storage=torch.bfloat16)
+    low = compact_sense(maps, mask)
     payload = next(op for op in low._factors() if isinstance(op, mr.Coils)).weights
     size = payload.untyped_storage().nbytes()
     normal = StreamNormal(file, maps, mask, budget - size)
