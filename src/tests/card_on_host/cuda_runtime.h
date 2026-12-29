@@ -250,6 +250,11 @@ inline int atomicMax(int *to, int value) {
   return old;
 }
 
+/// The threads of the largest block so far, for a test to see which kernels ran.
+extern "C" {
+__attribute__((used)) inline int card_widest = 0;
+}
+
 #ifdef MRLANG_FIBERS
 /// Every lane until it waits, and again until all are done; `turn(i)` before lane i goes on.
 inline void take_turns(int width, const std::function<void()> &body,
@@ -291,6 +296,7 @@ inline void take_turns(int width, const std::function<void()> &body,
 }
 
 template <class F> void launch(dim3 blocks, int width, int, cudaStream_t, F kernel) {
+  card_widest = std::max(card_widest, width);
   for (unsigned block = 0; block < blocks.x * blocks.y * blocks.z; ++block) {
     Barrier all(width);
     std::deque<Barrier> meet;
@@ -315,6 +321,7 @@ template <class F> void launch(dim3 blocks, int width, int, cudaStream_t, F kern
 /// A thread for every lane, which goes through all blocks: one made for each block would be
 /// thousands a second, and macOS refuses one now and then.
 template <class F> void launch(dim3 blocks, int width, int, cudaStream_t, F kernel) {
+  card_widest = std::max(card_widest, width);
   Barrier all(width), over(width);
   std::deque<Barrier> meet;
   std::vector<double> shared(width);
