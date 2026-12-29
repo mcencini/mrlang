@@ -23,7 +23,14 @@ from ._algebra import Identity
 from ._autograd import Once, recorded, tracked
 from ._joint import FrameByFrame
 from ._linop import Diagonal, LinearOperator, Mix, RealPart
-from ._nlop import NonlinearOperator, _Chain, _Linear, as_nonlinear, derivative
+from ._nlop import (
+    NonlinearOperator,
+    _Chain,
+    _Linear,
+    _pulled_back,
+    as_nonlinear,
+    derivative,
+)
 from ._precond import Voxelwise, around
 from ._sequences import SequenceModel, jacobian_room
 from ._solvers import (
@@ -143,6 +150,14 @@ class SignalModel(NonlinearOperator):
         channels)`` to ``(contrasts, *spatial)``; its adjoint is ``Re(J^H v)``."""
         return self._evaluate_and_linearize(x)[1]
 
+    def _pulled(self, x: torch.Tensor, v: torch.Tensor) -> torch.Tensor | None:
+        own = any(hasattr(self.model, n) for n in ("jacobian", "A_jvp", "A_vjp"))
+        if self._learned() and not own:
+            found = _pulled_back(lambda x: self._frames_first(self.model(x)), x, v)
+            if found is not None:
+                return found
+        return super()._pulled(x, v)
+
     def _per_application(self, x: torch.Tensor, oshape: tuple) -> LinearOperator:
         model, jvp, vjp = self.model, None, None
         if hasattr(model, "A_jvp") and hasattr(model, "A_vjp"):
@@ -260,7 +275,9 @@ def gauss_newton(
     equation is differentiated, which takes one more linear solve on the same
     operator (``cg_iters`` steps of it, at least 30).  This assumes a converged
     solution, and leaves out the curvature of ``F``, which weighs in with the
-    misfit that remains.
+    misfit that remains: all second derivatives of a signal model, by the unknowns
+    and by what it is made of.  How an encoding, or a model that is linear in the
+    unknowns, changes with what it is made of is counted in full.
     """
     if len(data) == 3:
         E, y, x0 = data
@@ -285,7 +302,21 @@ def _fitted(y, x0, lam, F, settings) -> torch.Tensor:
         return _GaussNewton.apply(y, x0, lam, F, settings, None)
     with torch.no_grad():
         x = _GaussNewton.apply(y, x0, lam, F, settings, None)
-    return _GaussNewton.apply(_data_for(F, y, x), x0, lam, F, settings, x)
+    s = F(x)
+    turned = _turned(F, x, (y - s).detach())
+    y = y + (s.detach() - s)
+    return _GaussNewton.apply(y, x0, lam, F, settings, x, turned)
+
+
+def _turned(F: NonlinearOperator, x: torch.Tensor, r: torch.Tensor):
+    """Zeros, with the gradient of ``J^H r`` for a fixed remaining misfit ``r``: what
+    ``F`` is made of moves its derivative too, and with it the direction in which no
+    misfit may be left.  None where ``J`` stays or its change is not known."""
+    q = F._pulled(x.detach(), r)
+    if q is None:
+        return None
+    q = q if x.is_complex() or not q.is_complex() else q.real
+    return (q - q.detach()).to(x.dtype)
 
 
 def _data_for(F: NonlinearOperator, y: torch.Tensor, x: torch.Tensor):
@@ -314,10 +345,11 @@ def _asks(F: NonlinearOperator) -> bool:
 
 class _GaussNewton(Once):
     """``0 = J^H (F(x) - y) + lam (x - x0)`` at the solution, so ``(J^H J +
-    lam) dx = J^H dy + lam dx0 - dlam (x - x0)``."""
+    lam) dx = J^H dy + lam dx0 - dlam (x - x0) + (dJ)^H (y - F(x))``, the last for a
+    change of what ``F`` is made of (``_turned``)."""
 
     @staticmethod
-    def forward(ctx, y, x0, lam, F, settings, found):
+    def forward(ctx, y, x0, lam, F, settings, found, turned=None):
         if found is None:
             x = _gauss_newton(F, y.detach(), x0.detach(), float(lam), *settings)
         else:
@@ -354,9 +386,9 @@ class _GaussNewton(Once):
             ctx.J = ctx.held = F.linearize(x)
 
     @staticmethod
-    def jvp(ctx, dy, dx0, dlam, *_):
+    def jvp(ctx, dy, dx0, dlam, _F, _settings, _found, turned=None):
         x, x0 = (t.detach() for t in ctx.saved_tensors)
-        rhs = torch.zeros_like(x)
+        rhs = torch.zeros_like(x) if turned is None else turned.to(x.dtype)
         if dy is not None:
             _GaussNewton._linearize(ctx, x)
             rhs = rhs + ctx.J.H(dy).to(x.dtype)
@@ -379,7 +411,8 @@ class _GaussNewton(Once):
             gx = gx.real if ctx.real[1] and gx.is_complex() else gx
         if ctx.needs_input_grad[2]:
             gl = -_dot(w, x - x0).to("cpu")
-        return gy, gx, gl, None, None, None
+        rest = (w if asked else None for asked in ctx.needs_input_grad[3:])
+        return gy, gx, gl, *rest
 
 
 class _Reduced(NonlinearOperator):
@@ -537,7 +570,11 @@ class _Problem:
         if done is not None:
             return *done, None
         _, Ns, J = self.at(x)
-        gradient, normal = J.H(self.b - Ns), self.normal(J)
+        left = self.b - Ns
+        gradient, normal = J.H(left), self.normal(J)
+        if _asks(self.inner):  # the encoding's part is in ``left``
+            turned = _turned(self.inner, x, left.detach())
+            gradient = gradient if turned is None else gradient + turned
         return gradient.add_(normal(x)) if about else gradient, normal, J
 
     def at(self, x: torch.Tensor):

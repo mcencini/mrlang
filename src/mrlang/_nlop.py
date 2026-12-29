@@ -17,11 +17,12 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import types
 from collections.abc import Callable, Sequence
 
 import torch
 
-from ._autograd import Once, live, tracked
+from ._autograd import Once, linear_map, live, tracked
 from ._linop import LinearOperator, _moved
 from ._torchop import TorchOp
 
@@ -88,6 +89,14 @@ class NonlinearOperator:
     def _recorded(self, x: torch.Tensor) -> torch.Tensor:
         """The evaluation, recorded by PyTorch for those derivatives too."""
         return self._evaluate(x)
+
+    def _pulled(self, x: torch.Tensor, v: torch.Tensor) -> torch.Tensor | None:
+        """``J(x)^H v`` at a fixed ``x``, recorded for the gradients of ``v`` and of
+        what this is made of; None where it changes with neither.  A model that is not
+        linear in ``x`` counts as one whose ``J`` does not change: Gauss-Newton leaves
+        out all of its second derivatives, and one without the others would be worse
+        than none, as they cancel where a parameter only scales an unknown."""
+        return self.linearize(x).H(v) if tracked(v) else None
 
     def _check(self, x: torch.Tensor) -> None:
         if tuple(x.shape) != tuple(self.ishape):
@@ -174,13 +183,36 @@ def _is_learned(v) -> bool:
     if isinstance(v, dict):
         v = tuple(v.values())
     if callable(v):  # what a user's function reads, or the module it is one of
-        inside = [getattr(v, "__self__", None)]
+        inside = [getattr(v, "__self__", None), *_globals_of(v)]
         for cell in getattr(v, "__closure__", None) or ():
             with contextlib.suppress(ValueError):  # one that is not set yet
                 inside.append(cell.cell_contents)
         simple = torch.Tensor, torch.nn.Module, list, tuple, dict
         v = [c for c in inside if isinstance(c, simple)]
     return isinstance(v, list | tuple) and any(map(_is_learned, v))
+
+
+def _globals_of(f) -> list:
+    """The variables of its module, or of a notebook, that a function may read."""
+    f = getattr(f, "__func__", f)
+    around, codes = getattr(f, "__globals__", {}), [getattr(f, "__code__", None)]
+    found = []
+    for code in codes:  # and of functions inside it
+        if code is not None:
+            found += [around[n] for n in code.co_names if n in around]
+            codes += [c for c in code.co_consts if isinstance(c, types.CodeType)]
+    return found
+
+
+def _pulled_back(fn, x: torch.Tensor, v: torch.Tensor) -> torch.Tensor | None:
+    """``J^H v`` of a PyTorch function that is linear in ``x``, but for a constant,
+    recorded for what it closes over; None for any other (``_pulled``)."""
+    with torch.enable_grad():
+        p = x.detach().clone().requires_grad_()
+        out = fn(p)
+        v = v.to(out.dtype) if out.is_complex() else v.real.to(out.dtype)
+        (g,) = torch.autograd.grad(out, p, grad_outputs=v, create_graph=True)
+    return g if g.requires_grad and linear_map(g, p) else None
 
 
 class _Evaluate(Once):
@@ -232,6 +264,9 @@ class _Linear(NonlinearOperator):
 
     def linearize(self, x: torch.Tensor) -> LinearOperator:
         return self.op
+
+    def _pulled(self, x: torch.Tensor, v: torch.Tensor) -> torch.Tensor | None:
+        return self.op.H(v) if tracked(v) or self._learned() else None
 
     def _describe(self, device: str) -> list[str]:
         return self.op.plan(device).splitlines()
@@ -316,6 +351,22 @@ class _Chain(NonlinearOperator):
             J = D if J is None else D @ J
         return J
 
+    def _pulled(self, x: torch.Tensor, v: torch.Tensor) -> torch.Tensor | None:
+        # Every stage at the point it has now, which counts as fixed too.
+        points = [x]
+        with torch.no_grad():
+            for s in self.stages[:-1]:
+                points.append(s._evaluate(points[-1]))
+        for i in reversed(range(len(self.stages))):
+            s = self.stages[i]
+            new = s._pulled(points[i], v)
+            if new is None:
+                if not any(first._learned() for first in self.stages[:i]):
+                    return None
+                new = s.linearize(points[i]).H(v)
+            v = new
+        return v
+
     def _describe(self, device: str) -> list[str]:
         return [line for s in self.stages for line in s._describe(device)]
 
@@ -362,6 +413,11 @@ class _Sum(NonlinearOperator):
 
     def linearize(self, x: torch.Tensor) -> LinearOperator:
         return _sum_of_linear([(c, op.linearize(x)) for c, op in self.terms])
+
+    def _pulled(self, x: torch.Tensor, v: torch.Tensor) -> torch.Tensor | None:
+        parts = [(c.conjugate(), op._pulled(x, v)) for c, op in self.terms]
+        parts = [c * g for c, g in parts if g is not None]
+        return sum(parts) if parts else None
 
     def _describe(self, device: str) -> list[str]:
         return [line for _, op in self.terms for line in op._describe(device)]
@@ -430,6 +486,13 @@ class TorchFunction(NonlinearOperator):
         return derivative(
             self.fn, x, self.ishape, self.oshape, self._jvp, self._vjp, self.name
         )
+
+    def _pulled(self, x: torch.Tensor, v: torch.Tensor) -> torch.Tensor | None:
+        if self._learned() and self._vjp is None:
+            found = _pulled_back(self.fn, x, v)
+            if found is not None:
+                return found
+        return super()._pulled(x, v)
 
     def __repr__(self) -> str:
         return f"{self.name}({self.ishape} -> {self.oshape})"
