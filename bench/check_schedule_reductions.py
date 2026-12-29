@@ -113,6 +113,10 @@ def controls():
         bad[field] += 1 if field < 4 else -1
         if compare([*rows[:-1], tuple(bad)], 4, joined) != "wrong value":
             raise RuntimeError(f"undetected corruption in field {field}")
+    # Swap the final two addends. The sum agrees but the trace must fail.
+    swap = [(i, i, i, i // 3, int(i % 3 != 0)) for i in (0, 1, 2, 3, 5, 4)]
+    if compare(swap, 6, [(0, 3, 2)]) != "wrong trace":
+        raise RuntimeError("missed cancellation")
     for invalid in ([], [(0, 2, 1)], [(1, 2, 2)], [(0, 5, 1)]):
         try:
             decode(rows, 4, invalid)

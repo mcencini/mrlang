@@ -1,5 +1,6 @@
 // CPU differential check of the IMAGES address schedule, not a CUDA kernel run.
 // c++ -std=c++17 -O0 -I. bench/check_schedule_crossed.cpp -o check_crossed
+// Use --project-first-width to also test the fallback assumption in 0dafc3b5.
 #include "runtime/common/compose.h"
 #include <iostream>
 #include <stdexcept>
@@ -76,7 +77,7 @@ struct Counts {
   int cases = 0, part = 0, across = 0, apart = 0, joined_errors = 0, apart_errors = 0;
 };
 
-void check(const Case &c, Counts &counts) {
+void check(const Case &c, Counts &counts, bool project) {
   const Plan p = c.make();
   require(p.good, p.why);
   require(int(p.parts.size()) == c.parts && p.work == 64, "expected one scratch plane per part");
@@ -116,6 +117,8 @@ void check(const Case &c, Counts &counts) {
   counts.apart += apart;
   counts.across += how == Crossed::ACROSS;
   counts.part += how == Crossed::PART;
+  if (apart && !project)
+    return; // the header refused this join. Only the caller chooses how to split it.
 
   // Projection of any.cu Any::run at 0dafc3b5 (2321-2346, 2808-2813).
   // APART reuses the first part's n for every row. Twice::item uses the
@@ -144,7 +147,12 @@ void check(const Case &c, Counts &counts) {
 }
 } // namespace
 
-int main() {
+int main(int argc, char **argv) {
+  const bool project = argc == 2 && std::string(argv[1]) == "--project-first-width";
+  if (argc != 1 && !project) {
+    std::cerr << "usage: check_crossed [--project-first-width]\n";
+    return 2;
+  }
   Counts counts;
   for (bool across : {false, true})
     for (int parts : {2, 3})
@@ -152,7 +160,7 @@ int main() {
         for (int step : {1, 0, -1, 2})
           for (auto layout : {SAME, SKEW, BENT}) {
             try {
-              check({across, parts, width, step, layout}, counts);
+              check({across, parts, width, step, layout}, counts, project);
             } catch (const std::exception &e) {
               std::cerr << "invalid fixture across=" << across << " parts=" << parts << " width=" << width
                         << " step=" << step << " layout=" << layout << " " << e.what() << '\n';
@@ -161,6 +169,7 @@ int main() {
           }
   std::cout << "cases=" << counts.cases << " PART=" << counts.part << " ACROSS=" << counts.across
             << " APART=" << counts.apart << " joined_errors=" << counts.joined_errors
-            << " apart_projection_errors=" << counts.apart_errors << '\n';
+            << " apart_projection_errors=" << (project ? std::to_string(counts.apart_errors) : "not-run")
+            << " not_offered=" << counts.cases - counts.part - counts.across - counts.apart << '\n';
   return counts.joined_errors || counts.apart_errors ? 1 : 0;
 }
