@@ -742,7 +742,9 @@ class Multiply(_Weighted):
         return self._live
 
     def _apply_live(self, x: torch.Tensor, adjoint: bool) -> torch.Tensor:
-        w = self._live_weights()
+        return self._weighted(x, adjoint, self._live_weights())
+
+    def _weighted(self, x, adjoint, w):
         if not adjoint:
             return w * x
         lead = tuple(range(len(self.oshape) - len(self.ishape)))
