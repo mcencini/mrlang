@@ -5,6 +5,7 @@ import types
 
 import card_on_host
 import mrlang as mr
+import numpy as np
 import pytest
 import torch
 from mrlang import _infimal, _native, _tape
@@ -158,6 +159,26 @@ def test_the_gradient_of_a_primal_dual_solve(card, monkeypatch, prior, size, sto
     # two of them, its last bit in single precision says which it becomes.
     limit = 5e-5 if stored else 5e-6
     assert rel(card(solve), want) < limit and rel(want, 2 * b) > 0.1
+
+
+@pytest.mark.parametrize("axes", [(0, 1, 2), (1, 2), (0, 2)])
+@pytest.mark.parametrize("prior", ["TotalVariation", "TotalGeneralizedVariation"])
+def test_threads_that_take_several_voxels(card, monkeypatch, prior, axes):
+    """More voxels than a launch has threads: each finds its next one's neighbours by a
+    fixed step along every axis."""
+    size = (47, 45, 43)
+    assert np.prod(size) > 256 * 256
+    maps = cplx(1, *size, seed=1)
+    maps = maps / maps.abs()
+    N = mr.Sense(maps, mask=cplx(*size, seed=2).real > 0).N
+    b = N(cplx(*size, seed=3))
+
+    def solve():
+        return mr.pridu(N, b, getattr(P, prior)(axes, 0.05), step=0.9, iters=4)
+
+    want = solve()
+    monkeypatch.setattr(_tape, "_on_card", lambda device: True)
+    assert rel(card(solve), want) < 5e-6 and rel(want, b) > 0.1
 
 
 def test_two_sums_before_a_linear_solve(card, monkeypatch):

@@ -133,3 +133,60 @@ def test_compression_domain():
     for scale in (0.0, -0.5, float("nan")):
         with pytest.raises(ValueError, match="positive determinant"):
             compress(scale)
+
+
+@pytest.mark.usefixtures("compiler")
+@pytest.mark.parametrize("model", [stvk, neo_hookean])
+def test_mixed_products_at_distinct_deformations(model):
+    gen = torch.Generator().manual_seed(294)
+    h = torch.tensor([[0.75, 1.5], [1.25, 0.9]], dtype=torch.float64)
+    u = 0.05 * torch.randn(2, 2, 3, 4, generator=gen, dtype=h.dtype)
+    lam = torch.rand(2, 3, 4, generator=gen, dtype=h.dtype)
+    mu = torch.tensor([0.75, 1.25], dtype=h.dtype)
+    inputs = (u, lam, mu, h)
+    directions = tuple(
+        torch.randn(x.shape, generator=gen, dtype=h.dtype) for x in inputs
+    )
+
+    def grid(spacing):
+        return GridDifferences(
+            (1, 0), spacing=spacing, boundary=("clamp", "periodic"), scheme="forward"
+        )
+
+    def energy(x, first_lame, shear, spacing):
+        return model(grid(spacing), x, first_lame, shear)[0]
+
+    gradient = torch.func.grad(energy, argnums=(0, 1, 2, 3))
+
+    def product(args, vector):
+        return torch.func.jvp(gradient, args, vector)[1]
+
+    got = torch.vmap(product)(inputs, directions)
+    for i, vector in enumerate(zip(*directions, strict=True)):
+        args = tuple(a[i].requires_grad_() for a in inputs)
+        ref = energy_reference(grid(args[-1]), *args[:-1], model)
+        grad = torch.autograd.grad(ref, args, create_graph=True)
+        expected = torch.autograd.grad(grad, args, vector)
+        torch.testing.assert_close(tuple(g[i] for g in got), expected)
+
+
+@pytest.mark.usefixtures("compiler")
+def test_mapped_domain_checks_include_every_batch():
+    def energy(u, h):
+        grid = GridDifferences(
+            (0, 1), spacing=h, boundary=("clamp",) * 2, scheme="forward"
+        )
+        zero = u.new_zeros(())
+        return neo_hookean(grid, u, zero, zero)[0]
+
+    mapped = torch.vmap(torch.vmap(torch.func.grad(energy)))
+    u = torch.zeros(2, 2, 2, 2, 3)
+    h = torch.ones(2, 2, 2)
+    torch.testing.assert_close(mapped(u, h), u)
+    h[1, 0, 1] = 0
+    with pytest.raises(ValueError, match="positive finite spacing"):
+        mapped(u, h)
+    h.fill_(1)
+    u[0, 1, 1] = -torch.arange(3.0)
+    with pytest.raises(ValueError, match="positive determinant"):
+        mapped(u, h)

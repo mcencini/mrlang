@@ -318,6 +318,9 @@ def _alone(op: LinearOperator, device):
     """The ``_Alone`` of ``op``, or None: one at a time works in the arrays."""
     from ._algebra import _Block
 
+    if len(op.ishape) < 3:  # _made_alone needs a Flat or a sum of Flats.
+        yield None
+        return
     asked, factors = _asked(), op._factors()
     if type(op) is _Block and (op.iaxis, op.oaxis) == (None, None):  # a sum
         factors = [f for _, term in op.terms for f in term._factors()]

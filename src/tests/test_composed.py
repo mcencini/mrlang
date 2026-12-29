@@ -2340,3 +2340,32 @@ def test_passes_are_a_line_kernel_to_a_processor():
     assert (out - 1 - want).norm() < 1e-5 * want.norm()
     program = Program(op, Pool([x, torch.empty_like(x)]))
     assert program.native and len(program.steps) == 1
+
+
+@pytest.mark.parametrize("frames, coefficients", [(20, 5), (12, 1), (6, 3)])
+def test_coils_add_in_turn_behind_a_basis_too(frames, coefficients):
+    """Samples of many frames to images of coefficients: the matrix is a pass of its
+    own, the planes of all coefficients go one way whole, no thread has its own sum."""
+    host, n = torch.device("cpu"), (24, 32)
+    g = torch.Generator().manual_seed(frames)
+    basis = torch.randn(coefficients, frames, dtype=torch.complex64, generator=g)
+    maps = torch.randn(6, *n, dtype=torch.complex64, generator=g)
+    mask = (torch.rand(frames, *n, generator=g) < 0.4).float()
+    back = mr.Sense(maps, mask=mask, basis=basis).H
+    y = torch.randn(back.ishape, dtype=torch.complex64, generator=g)
+    images = torch.fft.ifft2(
+        torch.fft.ifftshift(y * mask, (-2, -1)), norm="ortho", dim=(-2, -1)
+    )
+    images = (torch.fft.fftshift(images, (-2, -1)) * maps.conj()[:, None]).sum(0)
+    want = torch.einsum("cf,f...->c...", basis.conj(), images)
+    ways = _composed.ways(back, host, lacking=False)
+    held = {
+        name.rpartition(" / ")[2]: way.work
+        for name, way in ways.items()
+        if not isinstance(way, str)
+    }
+    assert held["coils"] < held["parts"]
+    for name, way in ways.items():
+        if not isinstance(way, str):
+            got = way._apply_native(y, None)
+            assert (got - want).norm() < 1e-5 * want.norm(), name

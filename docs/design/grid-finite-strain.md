@@ -42,3 +42,27 @@ the determinant tends to zero from above.
 The two- and three-dimensional tests expand determinants by hand and
 differentiate the resulting energy independently. A uniaxial compression
 case checks rising energy and rejection of collapsed and inverted sites.
+
+## Mixed products at distinct deformations
+
+For either material, `torch.vmap` can pair each deformation with its own
+grid spacing, material parameters and tangent direction. In the following
+example `energy(u, lam, mu, h)` constructs the grid using h and returns the
+scalar energy. Both tuples have the same four entries, each with a leading
+sample axis.
+
+```python
+gradient = torch.func.grad(energy, argnums=(0, 1, 2, 3))
+
+def product(inputs, direction):
+    return torch.func.jvp(gradient, inputs, direction)[1]
+
+products = torch.vmap(product)(inputs, directions)
+```
+
+Only the boolean domain checks reduce across samples. All spacings must
+be positive and finite. For the neo-Hookean material, the determinant and
+log checks must pass at every site in every sample before inversion. A
+failure raises for the whole call, including with nested mapped axes.
+The products are independent derivatives within the admissible domain.
+See `test_finite_strain.py` for componentwise reference calculations.

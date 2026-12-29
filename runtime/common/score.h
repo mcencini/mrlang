@@ -148,10 +148,11 @@ inline double fresh(Seen &seen, const void *data, double bytes) {
 /// One side of a pass over the places `n` for `items` parts, or passes `inside` one, of which
 /// `next` is the second, and all that `times`, `far` the first of the second time.  Weights that the
 /// pass has `seen` are still in the cache or in the block.
-/// `images` that it has weights for: they may all be read from one, or added up into one.
+/// `images` that it has weights for: they may all be read from one, or added up into one.  `axis`: of
+/// the transform, along which weights that it finishes are samples of a kernel (`Weight::half`).
 inline Side side(const compose::Place &at, const compose::Place *next, const Reach &n, int64_t images,
-                 int64_t items, bool stores, bool inside, Seen &seen, const compose::Place *far = nullptr,
-                 bool within = false, int64_t times = 1) {
+                 int64_t items, bool stores, bool inside, int axis, Seen &seen,
+                 const compose::Place *far = nullptr, bool within = false, int64_t times = 1) {
   Side found;
   const double all = double(items), more = double(times);
   // Of the images of all items, those that are `apart`; and the same of the times.
@@ -174,9 +175,12 @@ inline Side side(const compose::Place &at, const compose::Place *next, const Rea
   }
   for (size_t k = 0; k < at.weights.size(); ++k) {
     const compose::Weight &w = at.weights[k];
-    const bool same = next && next->weights[k].data == w.data;
-    const double bytes = double(compose::bytes_of(w.number)) * n.of(w.s) * double(w.step ? images : 1);
-    take(fresh(seen, w.data, bytes), all, same ? 1 : all, far && far->weights[k].data == w.data); // there and back by the same numbers: once
+    const auto shares = [&](const compose::Place *o, bool part) { // a half is of its part
+      return o && o->weights[k].data == w.data && (w.half < 0 || part);
+    };
+    const double places = w.half < 0 ? n.of(w.s) : entries(compose::half_of(w.kernel, n.box, axis)),
+                 bytes = double(compose::bytes_of(w.number)) * double(w.step ? images : 1) * places;
+    take(fresh(seen, w.data, bytes), all, shares(next, inside) ? 1 : all, shares(far, within)); // there and back by the same numbers: once
   }
   return found;
 }
@@ -215,9 +219,9 @@ inline counts::Pass launch(const compose::Pass &p, const compose::Pass *next, in
   Seen seen;
   const auto add = [&](const Side &s) { c.moved += s.memory, c.again += s.again; };
   const Reached at = reached(p);
-  add(side(p.load, next ? &next->load : nullptr, at.load, p.count, many, false, inside, seen,
+  add(side(p.load, next ? &next->load : nullptr, at.load, p.count, many, false, inside, p.axis, seen,
            far ? &far->load : nullptr, within, times));
-  add(side(p.store, next ? &next->store : nullptr, at.store, made, many, true, inside, seen,
+  add(side(p.store, next ? &next->store : nullptr, at.store, made, many, true, inside, p.axis, seen,
            far ? &far->store : nullptr, within, times));
   if (p.table.many) {
     Side s;
@@ -348,6 +352,19 @@ inline std::vector<counts::Pass> rows(const compose::Pass &p, const Room &room) 
   return all;
 }
 
+/// What it takes to make such weights along the two other axes, before the first pass that needs them.
+inline counts::Pass laid(const compose::Pass &p) {
+  counts::Pass c;
+  for (const compose::Place *at : {&p.load, &p.store})
+    for (const compose::Weight &w : at->weights)
+      if (w.made() && w.lays) {
+        const Triple box = compose::half_of(w.kernel, at == &p.load ? p.in : p.out, p.axis);
+        c.moved = c.flight = 8 * (entries(box) + entries(w.kernel.m));
+        c.points = entries(box) * double(w.kernel.m[2]);
+      }
+  return c;
+}
+
 /// The passes of a plan, group by group; `together`: with like ones of a part in one launch
 /// (`compose::alongside`).
 inline std::vector<counts::Pass> launches(const compose::Plan &plan,
@@ -364,6 +381,9 @@ inline std::vector<counts::Pass> launches(const compose::Plan &plan,
       const compose::Part &part = plan.parts[size_t(g.first)];
       const int64_t n = together ? compose::alongside(plan, part, k, 1 << 15) : 1;
       const compose::Crossed how = compose::crossed(plan, g, k, n);
+      for (int64_t i = 0; i < n; ++i) // one for each part, whatever goes together
+        if (const counts::Pass first = laid(part.passes[k + size_t(i)]); first.moved > 0)
+          all.insert(all.end(), size_t(g.all()), first);
       if (n > 1 && how == compose::Crossed::APART) {
         compose::by_parts(plan, g, k, n, [&](const compose::Part &one, size_t first, int64_t many) {
           const compose::Pass &p = one.passes[first], *next = many > 1 ? &one.passes[first + 1] : nullptr;
@@ -479,7 +499,11 @@ in_planes(const compose::Plan &plan, const std::vector<compose::Planes> &all, co
                    (coil && coil->middle[j].data != p.middle[j].data ? coils : 1);
       }
     }
-    c.moved += (turned ? 3 : 1) * 8 * items * (entries(of(0, 0).passes[0].in) + entries(of(0, 0).passes[2].out));
+    const compose::Part &first = of(0, 0), *const second = some.items > 1 ? &of(1, 0) : nullptr;
+    const auto images = [&](const compose::Place &at, const compose::Place &next) { return alike(at, next, false) ? 1 : items; };
+    const double each = turned ? 3 * 8 : 8;
+    c.moved += each * (second ? images(first.passes[0].load, second->passes[0].load) : 1) * entries(first.passes[0].in);
+    c.moved += each * (second ? images(first.passes[2].store, second->passes[2].store) : 1) * entries(first.passes[2].out);
     c.calls = 2 * int64_t(a.rounds) * some.coils;
     // A block takes as long alone on its processor as beside another one: it waits for the other
     // blocks of its slice either way, and nobody uses that time.  So one block a processor counts

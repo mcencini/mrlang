@@ -5,7 +5,7 @@ import math
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _rigid
+from mrlang import _composed, _rigid
 from mrlang._rigid import _split, _turning, shear_passes
 from test_algebra import cplx, rel
 
@@ -533,6 +533,43 @@ def test_lines_without_a_kernel_for_them(more, device, monkeypatch):
     monkeypatch.setattr(_rigid._ShotLines, "_passed", lambda *_: False)
     for a, b in zip(by_kernels, (A(x), A.H(y), A.N(x)), strict=True):
         assert rel(a, b) < 1e-6
+
+
+@pytest.mark.parametrize("more", ["", "slices"])
+def test_shots_alike_go_one_way(more, device, monkeypatch):
+    """What a trial finds for the first shot holds for those like it, and the images are
+    those of the kernels."""
+    coils, given = maps(device), {"masks": masks("random")}
+    if more:
+        where = torch.tensor([[(g, s + 3 * g) for g in range(4)] for s in range(SHOTS)])
+        given = {"positions": where, "slice_phase": cplx(SHAPE[0], 4, seed=3)}
+    monkeypatch.setattr(_rigid._ShotLines, "_by_compiler", lambda *_: None)
+
+    def images():
+        E = mr.ShotSense(coils, voxel_size=VOXEL, **given)
+        A = E.posed(*poses())
+        x, y = (cplx(*s, seed=6).to(device) for s in (A.ishape, A.oshape))
+        return E._still.shots, (A(x), A.H(y), A.N(x))
+
+    _, by_kernels = images()
+    asked, chosen = [], _composed.chosen
+
+    def found(op, device, dtype):
+        if "_spends" not in op.__dict__:  # no shot
+            return chosen(op, device, dtype)
+        asked.append(op)
+        name, way = list(_composed.ways(op._given, device, lacking=False).items())[-1]
+        op._kept["choice", device] = {"selected": "given: " + name}
+        return way
+
+    monkeypatch.setattr(_composed, "chosen", found)
+    shots, by_passes = images()
+    for a, b in zip(by_kernels, by_passes, strict=True):
+        assert rel(a, b) < 1e-6
+    kinds = {t["row"].numel().bit_length() for t in shots}
+    assert len(asked) == 3 * len(kinds)
+    assert all(t["taken"][k] for t in shots for k in t["taken"])
+    assert all(len(t["taken"]) == 3 for t in shots)
 
 
 def test_priors_go_with_poses(device):
