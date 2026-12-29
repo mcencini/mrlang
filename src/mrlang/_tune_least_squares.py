@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import random
 from dataclasses import dataclass, field
-from statistics import median
+from statistics import median, quantiles
 from time import perf_counter_ns
 
 import torch
@@ -49,6 +49,7 @@ class LeastSquaresPlan:
     reason: str
     trials: tuple[Trial, ...]
     tuning_ns: int
+    baseline: Trial
     damp: float
     tol: float
     iters: int
@@ -60,6 +61,35 @@ class LeastSquaresPlan:
     _encoding: LinearOperator = field(repr=False)
     _versions: tuple = field(repr=False)
     _sources: tuple = field(repr=False, compare=False)
+
+    @property
+    def paired_savings_ns(self) -> tuple[int, ...]:
+        """Baseline minus selected solve per round, empty on baseline failure."""
+        if self.baseline.rejection is not None:
+            return ()
+        chosen = next(
+            t for t in self.trials if (t.method, t.check) == (self.method, self.check)
+        )
+        return tuple(
+            old - new
+            for old, new in zip(self.baseline.times_ns, chosen.times_ns, strict=True)
+        )
+
+    def break_even(self, *, conservative: bool = False) -> int | None:
+        """Estimated replays to recover tuning cost at median or lower-quartile savings.
+
+        None means no positive estimate or no converged baseline. These are
+        in-sample timing summaries, not bounds on future performance.
+        """
+        savings = self.paired_savings_ns
+        if not savings:
+            return None
+        gain = (
+            quantiles(savings, n=4, method="inclusive")[0]
+            if conservative
+            else median(savings)
+        )
+        return math.ceil(self.tuning_ns / gain) if gain > 0 else None
 
     def solve(self, b: torch.Tensor) -> LeastSquaresResult:
         """Use the selected method once. Refuse an unconverged result."""
@@ -262,11 +292,13 @@ def tune_least_squares(
     if _layout._written(a._factors()) != versions:
         raise RuntimeError("encoding weights changed during tuning")
     best, reason = _pick(valid, baseline, check)
+    structural = next(t for t in trials if t.method == baseline and t.check == check)
     return LeastSquaresPlan(
         best.method,
         reason,
         trials,
         perf_counter_ns() - start,
+        structural,
         damp,
         tol,
         iters,
