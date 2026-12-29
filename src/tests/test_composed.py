@@ -847,6 +847,21 @@ def test_transforms_with_nothing_between_them(some, library, monkeypatch):
             _checked(seed, lib, monkeypatch, factors=factors)
 
 
+@pytest.mark.parametrize("grid", [(48, 128, 128), (12, 256, 192), (20, 90, 300)])
+def test_large_volumes_alike_along_rows(grid, library, monkeypatch):
+    """Too large for a core's cache at once: some places of the rows at a time, each of
+    them a plane of its own that is turned to lie in one piece."""
+    if library[1] < 100:
+        pytest.skip("a card's threads one by one take minutes")
+    g = torch.Generator().manual_seed(sum(grid))
+    cplx = functools.partial(torch.randn, dtype=torch.complex64, generator=g)
+    lead = (3, *grid)
+    A = [mr.Coils(cplx(*lead), grid), FFT(lead, (1, 2))]
+    weight = mr.Diagonal(torch.rand(*grid[:2], 1, generator=g), lead)
+    factors = [*A, weight, *(f.H for f in reversed(A))]
+    assert _checked(1, library[0], monkeypatch, factors=factors) is None
+
+
 @pytest.mark.parametrize("rank, frames", [(5, 70), (20, 33), (64, 100), (70, 90)])
 @pytest.mark.parametrize(
     "what", ["there", "back", "normal", "packed", "summed", "both"]

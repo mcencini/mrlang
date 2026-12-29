@@ -177,7 +177,10 @@ order of the images) and nothing about encodings.
   takes parts, and the coils add to one image in their order, some rows at a time, without images of
   their own. Where the weights between the transforms are real or complex factors alike along the
   readout, the readout is transformed there and back as well: the two cancel, and the library is
-  faster over all axes than over all but one.
+  faster over all axes than over all but one. A volume alike along the readout that is too large for
+  that goes some places of the readout at a time, 64 or as few as their arrays fit a thread's share of
+  32 MiB. Each place is a plane of its own then, turned to lie in one piece: the library takes 1.1 ns a
+  point for planes of 128 x 256 so, 1.5 to 2.5 for some columns at a time.
 
   There and back with 8 coils, 4 threads, ms, beside the faster of the kernels written for it and
   generated for it:
@@ -188,6 +191,9 @@ order of the images) and nothing about encodings.
   | 64 x 128 x 128 | 21 | 11.7 | 18.6 |
   | 16 x 256 x 256 | 30 | 12.6 | 16.4 |
   | 1024 x 1024 | 33 | 13.4 | 21 |
+  | 16 x 512 x 512, alike along the readout | 135 | 80 | 93 |
+  | 128 x 256 x 256, alike along the readout | 320 | 225 | 215 |
+
   With a basis of 4 in place of one image: 43 ms (75 before, the written kernel 49); with a field map
   of 4 segments 91 (140; 184).
 

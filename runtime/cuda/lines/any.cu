@@ -2210,29 +2210,66 @@ struct Any {
 		 * 0.29 with 8 entries between them, 1024^2 2.4 and 1.7. */
 		const size_t R = P2 + ((!here && (P2 >= 128) && (0 == P2 % 64)) ? 8 : 0), S = rows * R;
 		const int64_t shape[3] = { P[0], P[1], P[2] }, strides[3] = { P[1] * (int64_t)R, (int64_t)R, 1 };
-		/* Where what lies between them only multiplies, alike along the rows, a transform along
-		 * these too cancels with its adjoint, and the library is faster with all three axes than
-		 * with the first two for each place of a row: 0.56 against 0.98 ms for 48 x 96 x 96, 0.79
-		 * against 1.15 for 16 x 192 x 192. */
-		size_t left = P2;
+		/* Where what lies between them only multiplies, alike along the rows, every place of a row
+		 * is a plane of its own.  The planes are turned to lie in one piece each: the library takes
+		 * 1.1 ns a point for 128 x 256 so and 1.5 to 2.5 for some columns at a time, and one row of
+		 * weights serves all of them. */
+		List turned;
+		const bool turns_over = whole && (nullptr != inner) && (1 == C) && (3 == axes) && (0 == op.matrices)
+			&& std::all_of(mid.middle.begin(), mid.middle.end(), [](const compose::Weight& w) { return (0 == w.s[2]) && (compose::REAL_PART != w.number); });
 
-		for (size_t f : { 2, 3, 5, 7 })
-			while (0 == left % f)
-				left /= f;
+		if (turns_over) {
 
-		const bool more = whole && (nullptr != inner) && (3 == axes) && (1 == left)
-			&& std::all_of(inner->middle.begin(), inner->middle.end(), [](const compose::Weight& w) { return (0 == w.s[2]) && (compose::REAL_PART != w.number); });
-		const int over = more ? 7 : axes;
+			std::vector<compose::Weight> some = mid.middle;
 
-		if (more)
-			made = cscale(made, 1.f / (float)P2);
+			for (compose::Weight& w : some)
+				std::swap(w.s[1], w.s[2]);
+
+			if (!list(some, &turned))
+				return 0;
+		}
+
+		/* A plane's rows, and from one plane to the next. */
+		const size_t R1 = (size_t)P[1] + (((P[1] >= 64) && (0 == P[1] % 64)) ? 8 : 0), S1 = (size_t)P[0] * R1 + 8;
+		constexpr size_t ROWS = 16;
+		const auto over_rows = [&](cplx* box, cplx* some, size_t a, size_t b, size_t n, bool there) {
+
+			for (size_t c0 = 0; c0 < P2; c0 += ROWS)
+				for (size_t j = 0; j < n; j++)
+					for (size_t c = c0; c < std::min(P2, c0 + ROWS); c++) {
+
+						cplx &row = some[j * P2 + c], &plane = box[c * S1 + a * R1 + b + j];
+
+						if (there)
+							plane = row;
+						else
+							row = plane;
+					}
+		};
 
 		const auto transform = [&](cplx* box, bool forward) {
 
 			if (whole)
-				mrlang_cpu_fft_strided_f32(box, 3, shape, strides, over, forward ? 1 : 0, 1., 1);
+				mrlang_cpu_fft_strided_f32(box, 3, shape, strides, axes, forward ? 1 : 0, 1., 1);
 			else
 				mrlang_cpu_fft_strided_f32(box, 2, shape + 1, strides + 1, axes >> 1, forward ? 1 : 0, 1., 1);
+		};
+		/* There, the weights, and back, for each plane by itself. */
+		const auto planes_through = [&](cplx* box) {
+
+			const int64_t size[2] = { P[0], P[1] }, apart[2] = { (int64_t)R1, 1 };
+
+			for (size_t c = 0; c < P2; c++) {
+
+				cplx* const plane = box + c * S1;
+
+				mrlang_cpu_fft_strided_f32(plane, 2, size, apart, 3, 1, 1., 1);
+
+				for (size_t a = 0; a < (size_t)P[0]; a++)
+					weigh(turned, 0, (unsigned)a, 0, 0, plane + a * R1, (size_t)P[1]);
+
+				mrlang_cpu_fft_strided_f32(plane, 2, size, apart, 3, 0, 1., 1);
+			}
 		};
 		/* A row of the box, its signs in turn. */
 		const auto sign = [](const End& e, cplx* row, size_t a, size_t b) {
@@ -2256,8 +2293,9 @@ struct Any {
 
 		over_threads(whole ? 1 : n0, [&](size_t begin, size_t end) {
 
-			const Lent own(here ? 0 : C * S);
+			const Lent own(turns_over ? P2 * S1 + ROWS * P2 : here ? 0 : C * S);
 			cplx* const room = here ? goes.line.out.p : own.p;
+			cplx* const some = room + P2 * S1;	/* rows on their way into the planes */
 
 			for (size_t z = begin; z < end; z++) {
 
@@ -2268,25 +2306,32 @@ struct Any {
 
 					for (size_t r = 0; r < rows; r++) {
 
-						cplx* const row = room + c * S + r * R;
 						const size_t a = r / (size_t)P[1], b = r % (size_t)P[1], i = a - (size_t)e.at[0], j = b - (size_t)e.at[1];
+						cplx* const row = turns_over ? some + (b % ROWS) * P2 : room + c * S + r * R;
 
 						if ((i >= (size_t)e.n[0]) || (j >= (size_t)e.n[1])) {
 
 							memset((void*)row, 0, sizeof(cplx) * P2);
-							continue;
+
+						} else {
+
+							memset((void*)row, 0, sizeof(cplx) * lo);
+							e.line.load_many((((whole ? 0 : z) + i) * (size_t)e.n[1] + j) * n, n, row + lo);
+							sign(e, row + lo, a, b);
+							memset((void*)(row + lo + n), 0, sizeof(cplx) * (P2 - lo - n));
 						}
 
-						memset((void*)row, 0, sizeof(cplx) * lo);
-						e.line.load_many((((whole ? 0 : z) + i) * (size_t)e.n[1] + j) * n, n, row + lo);
-						sign(e, row + lo, a, b);
-						memset((void*)(row + lo + n), 0, sizeof(cplx) * (P2 - lo - n));
+						if (turns_over && ((ROWS == b % ROWS + 1) || (b + 1 == (size_t)P[1])))
+							over_rows(room, some, a, b / ROWS * ROWS, b % ROWS + 1, true);
 					}
 
-					transform(room + c * S, (nullptr != inner) || part.passes[which].forward);
+					if (turns_over)
+						planes_through(room);
+					else
+						transform(room + c * S, (nullptr != inner) || part.passes[which].forward);
 				}
 
-				for (size_t r = 0; (nullptr != inner) && (r < rows); r++) {
+				for (size_t r = 0; (nullptr != inner) && !turns_over && (r < rows); r++) {
 
 					const size_t g = ((whole ? 0 : z * (size_t)P[1]) + r) * P2;
 
@@ -2313,7 +2358,9 @@ struct Any {
 					if (nullptr != inner) {
 
 						line.scale = cmul(cmul(line.scale, first[c].line.scale), made);
-						transform(room + c * S, false);
+
+						if (!turns_over)
+							transform(room + c * S, false);
 					}
 
 					const size_t from = whole ? 0 : z * (size_t)e.n[1], many = (size_t)(e.n[0] * e.n[1]), all = (whole ? 1 : n0) * many;
@@ -2331,7 +2378,11 @@ struct Any {
 					for (size_t r = 0; r < many; r++) {
 
 						const size_t a = r / (size_t)e.n[1] + (size_t)e.at[0], b = r % (size_t)e.n[1] + (size_t)e.at[1];
-						cplx* const row = room + c * S + (a * (size_t)P[1] + b) * R + lo;
+						const size_t in = (r % (size_t)e.n[1]) % ROWS;
+						cplx* const row = (turns_over ? some + in * P2 : room + c * S + (a * (size_t)P[1] + b) * R) + lo;
+
+						if (turns_over && (0 == in))
+							over_rows(room, some, a, b, std::min(ROWS, (size_t)(e.n[1] + e.at[1]) - b), false);
 
 						if ((nullptr != turns) && (0 == (from + r) % MRLANG_LINES_GROUP) && !turn.wait())
 							return;
@@ -2410,7 +2461,7 @@ struct Any {
 				}
 
 				for (const compose::Group& group : groups)
-					if (!run(group, src, dst, keep, work.p, mine))
+					if (!run(group, src, dst, keep, work.p, mine, {}, true))
 						ok = false;
 			}
 		});
@@ -2424,6 +2475,7 @@ struct Any {
 	void in_strips(void)
 	{
 		const int64_t threads = mrlang_max_threads(), fits = MRLANG_STRIP / (int64_t)sizeof(cplx);
+		const int64_t room = std::max((int64_t)MRLANG_FLAT, MRLANG_BOXES / threads) / (int64_t)sizeof(cplx);
 		const auto most = [](const std::vector<compose::Group>& groups) {
 
 			int64_t items = 1;
@@ -2458,7 +2510,11 @@ struct Any {
 
 		for (int d = 0; d < 3; d++) {
 
-			const int64_t of = compose::detail::unmixed(plan, d), least = (2 != d) ? 1 : (plan.work > 0) ? MRLANG_LINES_RUN : 16;
+			const int64_t of = compose::detail::unmixed(plan, d);
+			int64_t least = (2 != d) ? 1 : (plan.work > 0) ? MRLANG_LINES_RUN : 16;
+
+			while ((least > 16) && (of > 0) && (held / of * least > room))
+				least /= 2;
 
 			if ((of <= least) || ((((2 == d) ? 1 : part) * held <= fits) && (many >= wanted)))
 				continue;
@@ -2473,14 +2529,13 @@ struct Any {
 
 		const int64_t one = std::max(cut.held(kept), (int64_t)1);
 
-		/* Whole planes are held by those who transform them anyway. */
-		const bool planes = cut.has(0) && (1 == cut.n[0]) && ((size_t)one * sizeof(cplx) <= (size_t)MRLANG_FLAT);
-
-		if ((many < wanted) || ((one > fits) && !planes))
+		/* Where it cannot be less, as much as whole planes, which are held by who transforms them. */
+		if ((many < wanted) || (one > room))
 			return;
 
 		strip = cut;
 		groups = compose::groups(plan, folds ? fits / one : 1);
+		box = std::max(box, (size_t)one * sizeof(cplx));
 	}
 
 	/* A part whose passes mix all axes, in stages that do not: 3-D volumes, whose lines along the

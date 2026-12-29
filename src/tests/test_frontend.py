@@ -3467,9 +3467,9 @@ def test_non_cartesian_items_share_one_coil_loop(spatial, low_memory, monkeypatc
     plan = E.N.plan()
     assert "not in the kernel catalog" not in plan
     # A kernel for each set, or passes for them all.
-    for plan, count in ((plan, 2**n), (each.N.plan(), 4 * 2**n)):
-        whole = ": 1 fused kernel" in plan.split("\n")[0]
-        assert whole or plan.count("[1 fused kernel]") == count
+    for text, count in ((plan, 2**n), (each.N.plan(), 4 * 2**n)):
+        whole = ": 1 fused kernel" in text.split("\n")[0]
+        assert whole or text.count("[1 fused kernel]") == count
 
 
 @pytest.mark.parametrize("spatial", [(12, 16), (6, 8, 10)])
