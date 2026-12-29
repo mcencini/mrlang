@@ -87,7 +87,8 @@ def maps_at(C: CoilKernels, axis: int, first: int, out: torch.Tensor) -> None:
     kernels are transformed for these places alone, which leaves a small kernel
     a place and coil."""
     device, places = out.device, out.shape[1]
-    kernels = C.kernels.to(device).movedim(1 + axis, 1)
+    kernels = _crop_band(C.kernels, C.spatial, C.oversampling)
+    kernels = kernels.to(device).movedim(1 + axis, 1)
     m, n = kernels.shape[1], C.spatial[axis]
     T = _synthesis(m, n, kernels.dtype, device, C.oversampling)
     T = T.narrow(0, first, places)
@@ -115,7 +116,24 @@ def kernels_at(C: CoilKernels, back: int, place: int) -> CoilKernels | None:
     return CoilKernels(kernels @ T[place], image, C.oversampling, scale)
 
 
+def _crop_band(kernels, spatial, oversampling) -> torch.Tensor:
+    """Keep the frequencies represented on each centred synthesis grid.
+
+    The leading axes (coils, or coils and selected places) are unchanged.
+    A narrower grid has no weight for the discarded frequencies: remove them
+    before the separable contractions, rather than multiply by zero columns.
+    This is also the band taken by the fused expansion's weight descriptor.
+    """
+    lead = kernels.dim() - len(spatial)
+    for axis, n in enumerate(spatial, lead):
+        m, wide = kernels.shape[axis], max(n, round(oversampling * n))
+        if m > wide:
+            kernels = kernels.narrow(axis, m // 2 - wide // 2, wide)
+    return kernels
+
+
 def _expanded(kernels, spatial, out, oversampling) -> torch.Tensor:
+    kernels = _crop_band(kernels, spatial, oversampling)
     lead = kernels.dim() - len(spatial)
     cur = kernels
     shape = list(kernels.shape)
@@ -448,12 +466,7 @@ class Made(LinearOperator):
         self.ishape, self.oshape = C.ishape, C.oshape
         # Frequencies that the grid of a thin volume does not have are nothing in a map
         # (`_synthesis`), and a card's kernel takes its root from the first of a row.
-        kernels = C.kernels
-        for axis, n in enumerate(C.spatial, 1):
-            m, wide = kernels.shape[axis], max(n, round(C.oversampling * n))
-            if m > wide:
-                kernels = kernels.narrow(axis, m // 2 - wide // 2, wide)
-        kernels = kernels.contiguous()
+        kernels = _crop_band(C.kernels, C.spatial, C.oversampling).contiguous()
         # With coefficients in front of the volume, which see the same maps.
         self.kernels = kernels.view(kernels.shape[0], *C._tail[:-3], *kernels.shape[1:])
         # Views, so that axes of one length do not share an argument, which would be
