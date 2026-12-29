@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 
+import card_on_host
 import pytest
 import torch
 from mrlang import _rules
@@ -53,6 +54,7 @@ def exact_rules(tmp_path_factory):
             "-O2",
             "-shared",
             "-fPIC",
+            *card_on_host.LOADABLE,
             str(source),
             "-o",
             str(target),
