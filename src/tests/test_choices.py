@@ -953,6 +953,29 @@ def test_plans_that_move_twice_the_bytes_are_timed_too(monkeypatch):
     assert len(timed) < len(costs)
 
 
+@pytest.mark.parametrize("over", [False, True])
+def test_kernels_that_hold_too_much_to_run_do_not_widen_the_limit(over, monkeypatch):
+    A = mr.Sense(
+        torch.randn(8, 32, 32, 32, dtype=torch.complex64), mask=torch.ones(32, 32, 32)
+    )
+    N, shape = A.N, A.ishape
+    end = 8 * math.prod(shape)
+    parts = _composed._apart_from(N, HOST)[0]
+    between = 4 * end if over else end
+    monkeypatch.setattr(_composed, "_apart_from", lambda *of: (parts, between))
+    monkeypatch.setattr(_choices, "SMALL", 0)
+    monkeypatch.setattr(_choices, "tries", lambda: True)
+    monkeypatch.setattr(
+        _choices, "pick", lambda what, case, costs, *a, **k: [*costs][0]
+    )
+    monkeypatch.setattr(_stream, "available", lambda device: 1 << 40)
+    N(torch.randn(shape, dtype=torch.complex64))
+    told = N._kept["choice", HOST]
+    ways = {n: way["work_bytes"] for n, way in told["candidates"].items()}
+    assert told["rules"][2] == 0 and ways
+    assert (max(b for n, b in ways.items() if n != "kernels") == 0) == over
+
+
 def test_a_way_that_the_limit_holds_back_has_the_kernels_read():
     times, held = {"a": 3.0, "b": 2.0, "c": 1.0}, {"a": 10, "b": 50, "c": 90}
     held_back = functools.partial(_composed._held_back, times, held)

@@ -51,6 +51,7 @@ from ._grappa import Grappa, SliceGrappa
 from ._inr import INR
 from ._joint import JointCoils, LookLocker, LookLockerT1, SmoothMaps, SmoothUnknown
 from ._lbfgs import lbfgs
+from ._least_squares import least_squares, lsmr, lsqr
 from ._linop import (
     FFT,
     Coils,
@@ -164,6 +165,9 @@ __all__ = [
     "threads_attached",
     "cg",
     "cg_steps",
+    "least_squares",
+    "lsmr",
+    "lsqr",
     "admm",
     "adam",
     "compass",

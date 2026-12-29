@@ -33,6 +33,7 @@ from test_composed import (
     _coils_that_fold,
     _planes,
     _rounds,
+    _shot_of_a_slab,
     applied,
     drawn,
 )
@@ -97,7 +98,9 @@ def uneven(d: Draw) -> list:
     F = FFT(one, (1,), centred=False)
     terms = [Multiply(W[k : k + 1], one) @ F for k in at]
     rows = [mr.hstack(terms[k : k + each]) for k in range(0, len(terms), each)]
-    return [mr.block_diag(rows)]
+    B = mr.block_diag(rows)
+    back = [FFT(B.oshape, (len(B.oshape) - 1,), centred=False)]
+    return [B, *back[: r.randrange(2)]]
 
 
 FAMILIES = {
@@ -108,6 +111,7 @@ FAMILIES = {
     "flat": lambda d: _planes(d.r.randrange(1 << 40), 12)[0],
     "readout": lambda d: _along_the_readout(d.r.randrange(1 << 40))[0],
     "volumes": volumes,
+    "shots": lambda d: _shot_of_a_slab(d.r.randrange(1 << 40), 12),
     "lattice": lattice,
     "uneven": uneven,
     **KINDS,

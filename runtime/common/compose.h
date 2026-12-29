@@ -126,6 +126,12 @@ struct Kernel {
   bool operator==(const Kernel &o) const { return by == o.by && m == o.m && of == o.of && from == o.from; }
 };
 
+/// Weights that are told with every run have their number, from 1 on, in the bits of an address
+/// from this one on, where no array lies: where they are to each other nobody knows before.
+constexpr int TOLD = 58;
+inline int64_t told_as(int64_t at) { return at >> TOLD; }
+inline int64_t told_as(const void *at) { return told_as(int64_t(reinterpret_cast<intptr_t>(at))); }
+
 /// Weights of one image; those of the next of a group lie `step` bytes on.
 struct Weight {
   const char *data = nullptr;
@@ -235,6 +241,8 @@ struct Pass {
   Triple in{}, out{};             ///< the extents that are read and written
   Triple first{}, then{};         ///< of a copy: where they begin
   Table table;                    ///< of a pick or a fold; `forward`: its samples are read, else added
+  bool listed = false;            ///< of a pick that reads: sample by sample as they are listed, not
+                                  ///< place by place with the samples of each (`by_samples`)
   Triple grid{}, samples{};       ///< the extents of what its table is about
   bool more = false;              ///< the image it writes to is that of the pass before
   int64_t count = 1;              ///< images of a group
@@ -305,6 +313,7 @@ struct Limits {
   bool holes = false;  ///< also one that does not read every place of the grid: not by the rules
   bool made = false;   ///< weights that are made where they are used (`Kernel`)
   bool groups = false; ///< a group with its matrix there and back along an outer axis too: not by the rules
+  bool listed = false; ///< whether a pick can go sample by sample (`by_samples`): not by the rules
 };
 
 namespace detail {
@@ -1546,7 +1555,8 @@ struct Maker {
     for (size_t k = 0; k < out->size(); ++k)
       for (size_t c = 1; c < each.size(); ++c) {
         const int64_t step = each[c][k].data - each[c - 1][k].data;
-        if (each[c][k].number != each[0][k].number || !(each[c][k].phase == each[0][k].phase))
+        if (each[c][k].number != each[0][k].number || !(each[c][k].phase == each[0][k].phase) ||
+            told_as(each[c][k].data) != told_as(each[0][k].data))
           return false;
         if (c == 1)
           (*out)[k].step = step;
@@ -2107,7 +2117,7 @@ inline Plan plan(const Factor *factors, int64_t count, Limits limits) {
 /// each with its axis; `<` where samples are added up as it loads, `>` where they go back to
 /// their places as it stores, `>0` where it writes the zeros between them too, `+` where it
 /// loads a sum of images or adds to several, and `(1|2)` for that many weights before and behind it, `=`
-/// for a matrix that stores where it loads.  What repeats is counted.  Sizes, addresses and limits of a machine are not in it.
+/// for a matrix that stores where it loads; a pick is `read` where it goes sample by sample.  What repeats is counted.  Sizes, addresses and limits of a machine are not in it.
 inline std::string name_of(const Plan &plan) {
   static const char *const kinds[] = {"line", "inner", "matrix", "copy", "pick",
                                       "side", "turn",  "fold",   "round"};
@@ -2129,7 +2139,7 @@ inline std::string name_of(const Plan &plan) {
     for (const Pass &p : part.passes) {
       std::string one = p.load.table.many ? "<" : "";
       one += p.load.row.many ? "+" : "";
-      one += kinds[p.kind];
+      one += p.listed ? "read" : kinds[p.kind];
       if (p.kind == Pass::LINE || p.kind == Pass::ROUND)
         one += std::to_string(p.axis);
       if (p.kind == Pass::INNER && p.axis != 2)
@@ -2180,7 +2190,7 @@ inline bool like(const Place &a, const Place &c) {
 }
 
 inline bool like(const Pass &a, const Pass &c) {
-  return a.kind == c.kind && a.axis == c.axis && a.forward == c.forward && a.centred == c.centred &&
+  return a.kind == c.kind && a.listed == c.listed && a.axis == c.axis && a.forward == c.forward && a.centred == c.centred &&
          a.length == c.length && a.from == c.from && a.to == c.to && a.cut == c.cut &&
          a.table == c.table && a.grid == c.grid && a.samples == c.samples && a.in == c.in &&
          a.out == c.out && a.first == c.first && a.then == c.then && a.count == c.count &&
@@ -2208,6 +2218,24 @@ template <class What> void places_of(const Pass &p, const What &what) {
     bytes(m.data), bytes(m.blend.data), bytes(m.kept);
 }
 
+/// Whether so many times these places add up to nothing, wherever the arrays will lie that a run
+/// tells: each of those is there as often as it is taken away.
+struct Times {
+  int64_t n, place;
+};
+template <size_t N> bool balance(const std::array<Times, N> &all) {
+  int64_t sum = 0;
+  bool ok = true;
+  for (const Times &one : all) {
+    int64_t often = 0;
+    for (const Times &other : all)
+      often += told_as(other.place) == told_as(one.place) ? other.n : 0;
+    ok = ok && often == 0;
+    sum += one.n * (one.place & ((int64_t(1) << TOLD) - 1));
+  }
+  return ok && sum == 0;
+}
+
 /// Whether `c` is `a` but for that, and lies `i` times as far on as `b`.
 inline bool goes_on(const Pass &a, const Pass &b, const Pass &c, int64_t i) {
   if (!like(a, b) || !like(a, c))
@@ -2218,7 +2246,7 @@ inline bool goes_on(const Pass &a, const Pass &b, const Pass &c, int64_t i) {
     places_of(*all[k], [&](int64_t place) { at[k].push_back(place); });
   bool ok = true;
   for (size_t k = 0; ok && k < at[0].size(); ++k)
-    ok = at[2][k] - at[0][k] == i * (at[1][k] - at[0][k]);
+    ok = balance<3>({{{1, at[2][k]}, {-i, at[1][k]}, {i - 1, at[0][k]}}});
   return ok;
 }
 
@@ -2232,7 +2260,7 @@ inline bool even(const Pass &a, const Pass &b, const Pass &c, const Pass &d) {
     places_of(*all[i], [&](int64_t place) { at[i].push_back(place); });
   bool ok = true;
   for (size_t j = 0; ok && j < at[0].size(); ++j)
-    ok = at[1][j] - at[0][j] == at[3][j] - at[2][j];
+    ok = balance<4>({{{1, at[1][j]}, {-1, at[0][j]}, {-1, at[3][j]}, {1, at[2][j]}}});
   return ok;
 }
 
@@ -2311,40 +2339,72 @@ inline bool strided(const Pass &p) {
 
 } // namespace detail
 
-/// Groups whose parts all add to one image of the output wait for each other in a block, and a
-/// launch of one is as small as one part.  Those that go on from each other by as much, up to
-/// `most` parts, are one launch: blocks side by side for each image, and what adds up in it within
-/// a block.  Legal as each writes to an image of its own, with nothing kept between passes; so far
-/// for one transform along an outer axis (the slices of a shot that go to each coil's samples).
+namespace detail {
+
+/// Whether a pass of groups `beside` each other, or of parts and passes that all write to images
+/// of their own, is one launch; `next` is the same of the second part.  Other kernels know
+/// neighbours of one kind, as does the pass that writes zeros where no sample is taken.
+inline bool doubled(const Pass &p, const Pass &next) {
+  return strided(p) && (p.store.table.many == 0 || p.store.fills ||
+                        (p.store.array == Place::OUTPUT && p.store.image == next.store.image));
+}
+inline bool doubled(const Plan &plan, const Group &g, size_t k) {
+  return g.items > 1 && doubled(plan.parts[size_t(g.first)].passes[k], plan.parts[size_t(g.first) + 1].passes[k]);
+}
+
+} // namespace detail
+
+/// Groups that go on from each other by as much, up to `most` parts, are one: the transforms along
+/// an outer axis of all of them in one launch (`doubled`), and any other pass a group at a time.
+/// Where the parts of a group add up in one image, as the slices of a shot do for each coil, they
+/// wait for each other in a block, and a launch of one group is as small as one part.  Where each
+/// keeps its image, as before a pick, blocks of the coils that load one slice run at the same time
+/// and it comes from the card's memory once.  Legal as no two groups write to the same image, and
+/// each may go pass by pass alone.
 inline std::vector<Group> beside(const Plan &plan, const std::vector<Group> &groups, int64_t most) {
   std::vector<Group> out;
-  const auto pass = [&](int64_t part) -> const Pass & { return plan.parts[size_t(part)].passes[0]; };
-  const auto sums = [&](const Group &g) {
-    if (g.items < 2 || plan.parts[size_t(g.first)].passes.size() != 1)
-      return false;
-    const Pass &a = pass(g.first), &b = pass(g.first + 1);
-    return detail::strided(a) && a.store.array == Place::OUTPUT && a.store.image == b.store.image;
+  const auto part = [&](int64_t i) -> const Part & { return plan.parts[size_t(i)]; };
+  const auto gains = [&](const Group &g) {
+    bool some = false;
+    for (size_t k = 0; k < part(g.first).passes.size(); ++k)
+      some = some || detail::doubled(plan, g, k);
+    return some && plan.lodged < 0 && plan.lent < 0;
+  };
+  // Whether a group writes to images that `by` has not yet, which then has them.
+  const auto apart = [&](const Group &h, std::vector<char> &by) {
+    bool ok = true;
+    for (const bool looks : {true, false})
+      for (int64_t i = 0; ok && i < h.items; ++i)
+        for (const Pass &p : part(h.first + i).passes)
+          written_by(p, [&](int64_t image) {
+            if (looks)
+              ok = ok && !by[size_t(image)];
+            else
+              by[size_t(image)] = 1;
+          });
+    return ok;
   };
   for (size_t at = 0; at < groups.size();) {
     Group g = groups[at++];
     const auto goes_on = [&](const Group &h) {
       const int64_t second = g.first + g.items;
-      if (h.first != g.first + g.times * g.items || h.items != g.items || !sums(h) ||
-          pass(second).store.image == pass(g.first).store.image)
+      if (h.first != g.first + g.times * g.items || h.items != g.items)
         return false;
-      for (const int64_t j : {0, 1})
-        if (!detail::goes_on(pass(g.first + j), pass(second + j), pass(h.first + j), g.times) ||
-            pass(h.first + j).store.adds != pass(g.first + j).store.adds)
-          return false;
-      // The steps within a group are those of the first one in each, and no image is written twice.
-      if (!detail::even(pass(g.first), pass(g.first + 1), pass(h.first), pass(h.first + 1)))
+      const Part &a = part(g.first), &b = part(g.first + 1), &c = part(second), &d = part(h.first), &e = part(h.first + 1);
+      if (!detail::alike(a, d))
         return false;
-      for (int64_t t = 0; t < g.times; ++t)
-        if (pass(g.first + t * g.items).store.image == pass(h.first).store.image)
+      for (size_t k = 0; k < a.passes.size(); ++k) {
+        const Pass &one = a.passes[k], &two = b.passes[k];
+        if (!detail::goes_on(one, c.passes[k], d.passes[k], g.times) || !detail::even(one, two, d.passes[k], e.passes[k]) ||
+            d.passes[k].store.adds != one.store.adds || e.passes[k].store.adds != two.store.adds)
           return false;
+      }
       return true;
     };
-    while (sums(g) && at < groups.size() && (g.times + 1) * g.items <= most && goes_on(groups[at]))
+    std::vector<char> by(gains(g) ? size_t(plan.outputs) : 0, 0);
+    if (!by.empty())
+      apart(g, by);
+    while (!by.empty() && at < groups.size() && (g.times + 1) * g.items <= most && goes_on(groups[at]) && apart(groups[at], by))
       ++g.times, ++at;
     out.push_back(g);
   }
@@ -2416,8 +2476,8 @@ inline int64_t alongside(const Plan &plan, const Part &part, size_t k, int64_t m
 /// How one launch may do the `n` like passes from the `k`-th on (`alongside`) of all parts of a
 /// group: those of a PART add up in one image and the parts write to others, or the passes write to
 /// others and ACROSS the parts they add up.  What adds up waits within a block, the rest is side by
-/// side.  APART: neither, a launch for each part.
-enum class Crossed { APART, PART, ACROSS };
+/// side.  EACH: all write to images of their own.  APART: none of these, a launch for each part.
+enum class Crossed { APART, PART, ACROSS, EACH };
 inline Crossed crossed(const Plan &plan, const Group &g, size_t k, int64_t n) {
   if (n < 2 || g.items < 2)
     return Crossed::APART;
@@ -2431,7 +2491,27 @@ inline Crossed crossed(const Plan &plan, const Group &g, size_t k, int64_t n) {
     return Crossed::PART;
   if (!passes && parts && c.store.adds && d.store.adds && a.store.adds == b.store.adds)
     return Crossed::ACROSS;
-  return Crossed::APART;
+  if (passes || parts || !detail::doubled(a, b) || b.store.adds != a.store.adds || c.store.adds != a.store.adds ||
+      d.store.adds != a.store.adds)
+    return Crossed::APART;
+  std::vector<int64_t> images;
+  for (int64_t i = 0; output && i < g.items * n; ++i)
+    images.push_back(a.store.image + i / n * (c.store.image - a.store.image) + i % n * (b.store.image - a.store.image));
+  std::sort(images.begin(), images.end());
+  return std::adjacent_find(images.begin(), images.end()) == images.end() ? Crossed::EACH : Crossed::APART;
+}
+
+/// Launches for the passes `k` to `k + n` of each part of a group by itself (`Crossed::APART`), by
+/// `what(part, first, many)`: parts that are alike may go on evenly for less far.
+template <class What> void by_parts(const Plan &plan, const Group &g, size_t k, int64_t n, const What &what) {
+  for (int64_t i = 0; i < g.items; ++i) {
+    const Part &part = plan.parts[size_t(g.first + i)];
+    for (int64_t at = 0; at < n;) {
+      const int64_t many = alongside(plan, part, k + size_t(at), n - at);
+      what(part, k + size_t(at), many);
+      at += many;
+    }
+  }
 }
 
 /// The launches of a card for these groups, with like passes of a part in one or not.
@@ -2441,7 +2521,10 @@ inline int64_t launches(const Plan &plan, const std::vector<Group> &groups, bool
     const Part &part = plan.parts[size_t(g.first)];
     for (size_t k = 0; k < part.passes.size();) {
       const int64_t n = together ? alongside(plan, part, k, 1 << 15) : 1;
-      all += n > 1 && crossed(plan, g, k, n) == Crossed::APART ? g.items : 1;
+      if (n > 1 && crossed(plan, g, k, n) == Crossed::APART)
+        by_parts(plan, g, k, n, [&](const Part &, size_t, int64_t) { ++all; });
+      else
+        all += n > 1 || detail::doubled(plan, g, k) ? 1 : g.times;
       k += size_t(n);
     }
   }
@@ -2489,7 +2572,7 @@ inline bool even(const Plan &plan, const Planes &p) {
           return false;
       places(b, &at[3]);
       for (size_t k = 0; k < at[0].size(); ++k)
-        if (at[3][k] - at[0][k] != i * (at[1][k] - at[0][k]) + c * (at[2][k] - at[0][k]))
+        if (!balance<4>({{{1, at[3][k]}, {-i, at[1][k]}, {-c, at[2][k]}, {i + c - 1, at[0][k]}}}))
           return false;
     }
   return true;
@@ -2803,10 +2886,24 @@ inline bool fill(Plan *plan) {
   return some;
 }
 
+/// The picks that read go sample by sample: each looks up its place, sums up the images that
+/// add up in it, and is written once, zeros where it has no place.  The other order goes place by
+/// place with a list of the samples of each, which reads a place once for all its samples, but a
+/// place with many keeps its thread while others wait, and samples of no place need a launch of
+/// zeros.  Legal wherever the place of each sample is known: no two samples are one.
+inline bool by_samples(Plan *plan) {
+  bool some = false;
+  for (Part &part : plan->parts)
+    for (Pass &p : part.passes)
+      if (p.kind == Pass::PICK && p.forward && p.table.place && p.load.row.many == 0 && p.store.row.many == 0)
+        some = p.listed = true;
+  return some;
+}
+
 /// Every way through a product that the planner knows, each once, the one that `plan` takes
 /// first.  They differ in what `plan` settles by rules: three trips through a volume or five,
 /// transforms that cancel, passes joined, samples added up beside a transform, zeros between
-/// samples written with them (`fill`), and axes in front as places or as images.  All of them give the same image.  Those behind them, not
+/// samples written with them (`fill`), samples read as they are listed (`by_samples`), and axes in front as places or as images.  All of them give the same image.  Those behind them, not
 /// eligible, are as good but for one of the `limits`: they lack a kernel, and `plan.why` says
 /// which.  Where there is no way at all, one candidate with the reason.
 /// For looking at and for comparing, not for every plan that is made; `lacking` false leaves
@@ -2825,10 +2922,17 @@ inline std::vector<Candidate> plans(const Factor *factors, int64_t count, const 
     all.push_back(std::move(c));
   };
   const auto add = [&](Plan &&p, const char *lacks) {
-    Plan filled = p;
+    Plan filled = p, listed = p;
     once(std::move(p), lacks);
-    if (fill(&filled))
+    const bool fills = fill(&filled);
+    Plan both = filled;
+    if (fills)
       once(std::move(filled), lacks);
+    if (limits.listed && by_samples(&listed)) {
+      once(std::move(listed), lacks);
+      if (fills && by_samples(&both))
+        once(std::move(both), lacks);
+    }
   };
   // Axes in front that the rules took as places may be images too: a volume plane by plane, which
   // keeps less memory between passes and lets threads share it out.  Not row by row: a plane is
