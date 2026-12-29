@@ -718,11 +718,11 @@ def _taken(
     # Memory comes before time, in the trial as well: a way that works in more than what
     # goes in and comes out is only for a product that has no other.  Nor is one timed
     # that needs more than both the way by the rules and the kernels: launches side by
-    # side are 6 to 15 % faster for 4 to 6 times the memory.
+    # side are 6 to 15 % faster for 4 to 6 times the memory.  A little more is allowed.
     ends = 8 * (math.prod(op.ishape) + math.prod(op.oshape))
     room = _stream.available(device)
     usual = max(8 * passes.work, 0 if parts is None else parts[1])
-    most = min(max(min(ends, usual), _choices.SMALL), room // 4)
+    most = min(min(ends, usual) + _choices.SMALL, room // 4)
     if parts is not None and parts[1] > most:
         parts = None
     elif parts is not None and device.type == "cuda":
@@ -745,6 +745,11 @@ def _taken(
         return None
     fits = lean or {(n := min(held, key=held.get)): listed[n]}
     rules = next(iter(fits))
+    if card is not None:
+        fits = {
+            n: fits[n]
+            for n in _choices.leading({n: seconds(w) for n, w in fits.items()})
+        }
     # The formula tells what is not worth a trial, and no more: the bytes moved do not
     # know what stays in a cache.  So the way by the rules is only left for one that was
     # timed.

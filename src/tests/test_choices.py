@@ -349,6 +349,12 @@ def test_close_ways_are_tried_and_remembered(tmp_path, monkeypatch):
     assert pick({"a": 0.1, "b": 0.11}, never) == "a"
 
 
+def test_a_card_times_the_first_by_its_score_and_the_way_by_the_rules():
+    costs = {"rules": 9.0, "a": 4.0, "b": 8.0, "c": 3.0, "d": 5.0}
+    assert _choices.leading(costs) == ["rules", "a", "c", "d"]
+    assert _choices.leading({**costs, "rules": 1.0}) == ["rules", "a", "c"]
+
+
 def test_many_ways_are_looked_at_once_and_the_near_ones_again(tmp_path, monkeypatch):
     """And a trial that takes longer than the formula said ends with what it has."""
     import time

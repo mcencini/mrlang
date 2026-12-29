@@ -45,6 +45,10 @@ from ._call import extension
 TRIALS = 5
 #: How many ways are timed so well; of more the first look tells which.
 MANY = 4
+#: How many a card times beside the way by the rules: the best of the first three by the
+#: score of its launches was within a twentieth of the best of all in 44 and 42 of 45
+#: products on an A40 (256 and 192).
+LEAD = 3
 #: Seconds after which a trial ends with the ways timed so far, two at least: the
 #: formula that lets them in (``machines::PATIENCE``) may be wrong about the time.
 PATIENCE = 2.0
@@ -312,6 +316,13 @@ def near(costs: dict) -> list:
     where the others are too far behind or a trial would take too long."""
     names = list(costs)
     return [names[i] for i in extension().near(tuple(costs.values()), TRIALS)]
+
+
+def leading(costs: dict) -> list:
+    """The first of ``costs``, the way by the rules, and the ``LEAD`` fastest by the
+    formula, in the order they came in."""
+    lead = {next(iter(costs)), *sorted(costs, key=costs.get)[:LEAD]}
+    return [n for n in costs if n in lead]
 
 
 #: What the operator that is planned now is applied to.
