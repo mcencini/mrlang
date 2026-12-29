@@ -152,7 +152,20 @@ if __name__ == "__main__":
     parser.add_argument("file", type=Path)
     parser.add_argument("key", nargs="?", help="omit for a native decision")
     parser.add_argument("--evaluation", type=Path)
+    parser.add_argument(
+        "--jsonl",
+        action="store_true",
+        help="native rows with independent evaluation_ms",
+    )
     args = parser.parse_args()
+    if args.jsonl:
+        if args.key is not None or args.evaluation is not None:
+            parser.error("--jsonl expects self-contained native rows")
+        with args.file.open(encoding="utf-8") as stream:
+            for line in stream:
+                row = json.loads(line)
+                print(json.dumps(decision(row, row["evaluation_ms"]), allow_nan=False))
+        raise SystemExit(0)
     saved = json.loads(args.file.read_text(encoding="utf-8"))
     data = None
     if args.evaluation:
