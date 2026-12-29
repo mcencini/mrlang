@@ -2290,16 +2290,31 @@ inline void transformed(cplx* lines, size_t count, unsigned P, bool fwd)
 	mrlang_cpu_fft_strided_f32(lines, 2, shape, strides, 2, fwd ? 1 : 0, 1.0, 1);
 }
 
+/* The arrays of the run that a thread is in, in place of those that the passes keep: so several
+ * threads run the same passes, each on arrays of its own (`mrlang_lines_any_places`). */
+inline const std::vector<const char*>*& arrays_here(void)
+{
+	static thread_local const std::vector<const char*>* here = nullptr;
+	return here;
+}
+
 /* f(begin, end) for parts of the items, which threads take as they get
  * through them; `once`: one part for each thread. */
 template <class F>
 void over_threads(size_t count, F f, bool once = false)
 {
+	struct Run { F& f; const std::vector<const char*>* here; } run = { f, arrays_here() };
+
 	(once ? mrlang_parallel_for : mrlang_parallel_items)([](void* context, int64_t begin, int64_t end) {
 
-		(*static_cast<F*>(context))((size_t)begin, (size_t)end);
+		const Run& run = *static_cast<const Run*>(context);
+		const std::vector<const char*>* const before = arrays_here();
 
-	}, &f, (int64_t)count);
+		arrays_here() = run.here;
+		run.f((size_t)begin, (size_t)end);
+		arrays_here() = before;
+
+	}, &run, (int64_t)count);
 }
 
 extern "C" MRLANG_SHARED int mrlang_max_threads(void);

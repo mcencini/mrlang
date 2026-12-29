@@ -883,10 +883,9 @@ def has_kernel(op, device) -> tuple[bool, bool]:
     return plain, line_kernel(op, device)
 
 
-def line_kernel(op, device) -> bool:
-    """Whether ``op`` as a whole, up to a number, runs in lines: as a generated kernel,
-    or on a processor as passes, which are put together for any product."""
-    from . import _composed
+def compiled(op, device) -> bool:
+    """Whether ``op`` as a whole, up to a number, was compiled to a generated line
+    kernel."""
     from ._algebra import _unscaled
     from ._linop import form
 
@@ -894,10 +893,25 @@ def line_kernel(op, device) -> bool:
     if lib is None:
         return False
     _, op = _unscaled(op)  # a step of its own
-    text = form(op, device=device, defer_phases=True)[0]
-    if hasattr(lib, symbol(text, True)):
+    return hasattr(lib, symbol(form(op, device=device, defer_phases=True)[0], True))
+
+
+def line_kernel(op, device) -> bool:
+    """Whether ``op`` as a whole, up to a number, runs in lines: as a generated kernel,
+    or on a processor as passes, which are put together for any product with a
+    transform."""
+    from . import _composed
+    from ._algebra import _unscaled
+    from ._linop import FFT, _Adjoint
+
+    if compiled(op, device):
         return True
-    if device.type != "cpu" or "mri.fft" not in text:
+    if device.type != "cpu" or cpu_lines() is None:
+        return False
+    _, op = _unscaled(op)
+    if not any(
+        isinstance(f.op if isinstance(f, _Adjoint) else f, FFT) for f in op._factors()
+    ):
         return False
     return isinstance(_composed.composed(op, device), _composed.Composed)
 

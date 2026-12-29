@@ -89,12 +89,14 @@ def _alike(f: LinearOperator, w: torch.Tensor) -> torch.Tensor:
     return w
 
 
-def _told(w: torch.Tensor, shape, held: list) -> tuple[int, int, list[int]]:
+def _told(
+    w: torch.Tensor, shape, held: list, pairs: bool = False
+) -> tuple[int, int, list[int]]:
     """Weights on ``meta``, whose array is told with every run (``Composed.given``): in
     place of an address their number (``MRLANG_ANY_GIVEN`` of any.cu)."""
     held.append(w)
     which = sum(isinstance(t, torch.Tensor) and t.is_meta for t in held)
-    return which << 58, *_laid(w, shape)[1:]
+    return which << 58, *_laid(w, shape, pairs)[1:]
 
 
 def _there(w, device) -> bool:
@@ -145,8 +147,13 @@ def _records(f: LinearOperator, device, held: list) -> list[list[int]] | None:
     if isinstance(f, Multiply) and not (f._each or f._rounded or made):
         w = as_given(f)
         if w.is_meta:
-            told = _told(w, f.oshape, held)
-            return [_record(WEIGHTS, adjoint, *shapes, weights=told)]
+            told = _told(w, f.oshape, held, f.pairs)
+            steps = [_record(WEIGHTS, adjoint, *shapes, weights=told)]
+            if (volume := getattr(f, "times", None)) is not None:
+                image, told = (f.ishape, f.ishape), _told(volume, f.ishape, held)
+                beside = _record(WEIGHTS, adjoint, *image, weights=told)
+                steps.insert(len(steps) if adjoint else 0, beside)
+            return steps
         if not _there(w, device):
             return None
         if not f.pairs and w.dtype not in NUMBERS:
@@ -685,6 +692,15 @@ class Composed(LinearOperator):
         call = getattr(self._lib, "mrlang_lines_any_call", None)
         return None if call is None else (call, [0, 0, self._passes.at, 0, 0], 3)
 
+    def by_places(self):
+        """``called`` for a product in which every place along the first axis of the
+        image is a problem of its own, as along the readout: what one place more
+        changes in each number (``_native.Step.moves``), and the maps that lie in
+        another order, which the solver brings into this one.  None: not apart."""
+        if "places" not in self._kept:
+            self._kept["places"] = _by_places(self)
+        return self._kept["places"]
+
     def launch_of(self, device: torch.device):
         """The passes as ``_call.launch`` packs kernels: a call without the planner."""
         if self.called is None or _call.extension() is None:
@@ -719,6 +735,100 @@ class Composed(LinearOperator):
         if code:
             raise RuntimeError(f"the passes of {self.op!r} did not run ({code})")
         return out
+
+
+#: As many arrays may move with a place (``MRLANG_ANY_MOVES`` of any.cu).
+MOVES = 6
+
+
+def _by_places(passes: Composed):
+    from ._linop import Scattered, _Compose
+    from ._native import MAX_RANK, PLACES
+
+    entry = getattr(passes._lib, "mrlang_lines_any_places", None)
+    op = passes.op
+    rank, places = len(op.ishape), op.ishape[0]
+    if entry is None or op.oshape != op.ishape or places < 2:
+        return None
+    if not 2 <= rank <= MAX_RANK:
+        return None
+    one, moved, scattered = [], [], None
+    for f in op._factors():
+        g = f.op if isinstance(f, _Adjoint) else f
+        axis = len(g.oshape) - rank
+        if axis < 0 or len(g.ishape) < rank:
+            return None
+        if g.oshape[axis] != places or g.ishape[-rank] != places:
+            return None
+        few = object.__new__(type(g))  # the same for one place
+        few.__dict__ |= g.__dict__
+        few.__dict__.pop("_kept", None)
+        few.oshape = (*g.oshape[:axis], 1, *g.oshape[axis + 1 :])
+        few.ishape = (*g.ishape[:-rank], 1, *g.ishape[len(g.ishape) - rank + 1 :])
+        if type(g) is FFT:
+            if axis in g.axes or g._forward is not None:
+                return None
+        elif type(g) is Mix:
+            # Its matrix has the last axes of the image but the mixed one.
+            if not g.packed or g.places is not None or g.axis <= axis:
+                return None
+            if g.weights.dim() - 1 >= rank - 1:
+                return None
+        elif isinstance(g, Multiply) and not (
+            g._each or hasattr(g, "_inflate") or hasattr(g, "_inflated_bytes")
+        ):
+            w = g._argument()
+            apart = isinstance(w, Scattered)
+            w = w.view if apart else as_given(g)
+            at = w.dim() - bool(g.pairs) - rank
+            if at >= 0 and w.shape[at] != 1:
+                shape = (*w.shape[:at], 1, *w.shape[at + 1 :])
+                how = {"dtype": w.dtype, "device": "meta"}
+                if apart:
+                    alike = scattered is None or (
+                        scattered.view.data_ptr() == w.data_ptr()
+                        and (g.pairs or scattered.times is g.times)
+                    )
+                    if at != 1 or not alike:
+                        return None
+                    scattered, by = g._argument(), g.times
+                    few.times = None
+                    if g.pairs and by is not None:
+                        # Not into the maps as they are read: it would round them again.
+                        scattered = Scattered(w, None)
+                        few.times = torch.empty_strided(
+                            (1, *by.shape[1:]),
+                            by.stride(),
+                            dtype=by.dtype,
+                            device="meta",
+                        )
+                        moved.append((by.data_ptr(), by.stride(0) * by.element_size()))
+                    few.weights = torch.empty(shape, **how)
+                    moved.append((0, 0))
+                else:
+                    few.weights = torch.empty_strided(shape, w.stride(), **how)
+                    moved.append((w.data_ptr(), w.stride(at) * w.element_size()))
+            elif apart:
+                return None
+        else:
+            return None
+        one.append(few.H if isinstance(f, _Adjoint) else few)
+    if len(moved) > MOVES:
+        return None
+    single = composed(_Compose(one, simple=True), torch.device("cpu"))
+    if not isinstance(single, Composed):
+        return None
+    ends = [0] * 4
+    words = [*ends, places, passes._passes.at, single._passes.at]
+    each = 8 * math.prod(op.ishape[1:])
+    moves = [each] * 4 + [PLACES, 0, 0]
+    # They are applied from the last factor on.
+    for data, step in [*reversed(moved), *[(0, 0)] * (MOVES - len(moved))]:
+        words.append(data)
+        moves.append(step)
+    if scattered is None:
+        words, moves = [*words, 0], [*moves, 0]
+    return entry, words, 2, moves, scattered, single
 
 
 def _between(plan, device: torch.device) -> int:
@@ -781,13 +891,16 @@ def kernels_of(op: LinearOperator, device: torch.device) -> LinearOperator | Non
     return None if parts is None else parts[0]
 
 
-def _forms(op: LinearOperator) -> dict[str, LinearOperator]:
+def _forms(op: LinearOperator, device: torch.device) -> dict[str, LinearOperator]:
     """``op`` in each form it is written in, by what the names of its ways begin with:
     with short transforms where samples in a regular pattern allow them
     (``_lattice.stand_in``), and as it was given.  Lines whose places are listed have
-    kernels alone, and their ways are those of what was given."""
+    kernels alone, and their ways are those of what was given; so do axes that a solve
+    turned, where one was compiled."""
     given = op.__dict__.get("_given")
     if op.__dict__.get("_in_lines"):
+        if given is None and device.type == "cpu":
+            return {} if _runtime.compiled(op, device) else {"": op}
         return {} if given is None else {"given: ": given}
     return {"": op} if given is None else {"short: ": op, "given: ": given}
 
@@ -795,7 +908,7 @@ def _forms(op: LinearOperator) -> dict[str, LinearOperator]:
 def _every_way(op: LinearOperator, device: torch.device, lacking: bool) -> dict:
     """The ``ways`` of all forms."""
     out, seen = {}, set()
-    for form, written in _forms(op).items():
+    for form, written in _forms(op, device).items():
         for name, way in ways(written, device, lacking).items():
             same = name, *((way.moved, way.work) if isinstance(way, Composed) else ())
             if same not in seen:
@@ -806,7 +919,7 @@ def _every_way(op: LinearOperator, device: torch.device, lacking: bool) -> dict:
 
 def _way_of(op: LinearOperator, device: torch.device, name: str) -> Composed | str:
     """That of a name in ``_every_way``, or why not."""
-    for form, written in _forms(op).items():
+    for form, written in _forms(op, device).items():
         if name.startswith(form):
             return composed(written, device, name[len(form) :])
     return "no way of that name"
@@ -867,6 +980,15 @@ def _taken(
             told.update(selected=name, decision="wisdom")
             return found
 
+    ahead = device.type == "cuda" or (
+        op.__dict__.get("_in_lines") and _runtime.compiled(op, device)
+    )
+    if card is None and not (ahead and parts) and not _choices.tries():
+        # Without a trial the way by the rules is it: the others need no listing, which
+        # takes as long as a few iterations.
+        if 8 * passes.work <= most:
+            told.update(selected=None, decision="formula")  # `told` finds its name
+            return passes
     listed = _every_way(op, device, lacking=False)
     held = {n: 8 * w.work for n, w in listed.items() if isinstance(w, Composed)}
     lean = {n: listed[n] for n, bytes_ in held.items() if bytes_ <= most}
@@ -887,12 +1009,11 @@ def _taken(
     # win as a rule.
     first = told["rules_s"]
     costs = {n: max(first + 0.1 * (s := seconds(w)), 1.1 * s) for n, w in fits.items()}
-    for form in _forms(op):  # each is looked at, however many bytes it moves
+    for form in _forms(op, device):  # each is looked at, however many bytes it moves
         leads = next((n for n in fits if n.startswith(form)), rules)
         costs[leads] = min(costs[leads], 1.1 * first)
     costs[rules] = first
     if parts is not None:
-        ahead = device.type == "cuda" or op.__dict__.get("_in_lines")
         kernels = first / 1.1 if ahead else 1.1 * first
         others = list(costs.items())[1:]
         costs = {rules: first, PARTS: kernels, **dict(others)}
@@ -931,14 +1052,14 @@ def chosen(op: LinearOperator, device: torch.device, dtype) -> Composed | None:
     """``op`` as passes wherever there are any and a trial does not show its kernels to
     be faster (``_taken``)."""
     kept = op.__dict__
-    if dtype != torch.complex64 or kept.get("_no_passes") or not _forms(op):
+    if dtype != torch.complex64 or kept.get("_no_passes") or not _forms(op, device):
         return None
     if len(op._factors()) < 2 or os.environ.get("MRLANG_COMPOSED") == "0":
         return None
     key = "composed", device
     if key not in op._kept:
         op._kept[key] = None
-        for written in _forms(op).values():
+        for written in _forms(op, device).values():
             if isinstance(found := composed(written, device), Composed):
                 op._kept[key] = _taken(op, found, device)
                 break
@@ -988,13 +1109,16 @@ def told(op: LinearOperator, device: torch.device) -> dict:
     if (parts := _apart_from(op, device)) is not None:
         every[PARTS] = _known_of(None, parts[1], None)
     every.update(kept.get("candidates", {}))
+    selected = kept.get("selected")
+    if selected is None and kept.get("decision") == "formula":  # the first there is
+        selected = next(n for n, w in every.items() if w["state"] == "eligible")
     return {
         "level": "plan",
         "parent": "passes",
         "case": [[f._name(), list(f.ishape), list(f.oshape)] for f in op._factors()],
         "candidates": [{"name": n, **known} for n, known in every.items()],
         "trial_ms": kept.get("trial_ms", {}),
-        "selected": kept.get("selected"),
+        "selected": selected,
         "decision": kept.get("decision"),
     }
 
