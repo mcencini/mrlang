@@ -291,22 +291,51 @@ struct Last {
 	unsigned size[MRLANG_LAST_AXES] = {}, stride[MRLANG_LAST_AXES] = {};
 	float times[MRLANG_LAST_AXES] = {};	/* with rho */
 
-	/* v and an entry beside its neighbours along axis K, as `Laplacian` in
-	 * runtime/common/differences.h.  No loop over the axes: an array in a struct that is
-	 * asked at a running place moves to the stack, with the struct. */
+	/* The neighbours of entry g along axis K < `rank`.  No loop over the axes: an array in
+	 * a struct that is asked at a running place moves to the stack, with the struct. */
+	template <unsigned K>
+	MRLANG_DEVICE void beside(size_t g, cplx* ahead, cplx* behind) const
+	{
+		const unsigned k = K;
+		const unsigned n = size[k], c = (unsigned)(p + g - whole) / stride[k] % n;
+		const int64_t by = stride[k];
+
+		*ahead = p[(int64_t)g + ((c + 1 < n) ? by : -(int64_t)(n - 1) * by)];
+		*behind = p[(int64_t)g + ((0 != c) ? -by : (int64_t)(n - 1) * by)];
+	}
+
+	/* v and the entry a beside them, as `Laplacian` in runtime/common/differences.h. */
+	template <unsigned K>
+	MRLANG_DEVICE cplx bent(cplx a, cplx ahead, cplx behind, cplx v) const
+	{
+		const unsigned k = K;
+
+		return cadd(v, cscale(csub(cadd(a, a), cadd(ahead, behind)), times[k]));
+	}
+
 	template <unsigned K>
 	MRLANG_DEVICE cplx near(size_t g, cplx a, cplx v) const
 	{
 		if (K >= rank)
 			return v;
 
-		const unsigned k = K;
-		const unsigned n = size[k], c = (unsigned)(p + g - whole) / stride[k] % n;
-		const int64_t by = stride[k];
-		const cplx ahead = p[(int64_t)g + ((c + 1 < n) ? by : -(int64_t)(n - 1) * by)];
-		const cplx behind = p[(int64_t)g + ((0 != c) ? -by : (int64_t)(n - 1) * by)];
+		cplx ahead, behind;
 
-		return cadd(v, cscale(csub(cadd(a, a), cadd(ahead, behind)), times[k]));
+		beside<K>(g, &ahead, &behind);
+		return bent<K>(a, ahead, behind, v);
+	}
+
+	/* `run` for each of the axes that have differences, for a kernel that takes all of its
+	 * entries along one axis before the next. */
+	template <unsigned K = 0, class F>
+	MRLANG_DEVICE void each_axis(const F& run) const
+	{
+		if constexpr (K < MRLANG_LAST_AXES)
+			if (K < rank) {
+
+				run(std::integral_constant<unsigned, K>{});
+				each_axis<K + 1>(run);
+			}
 	}
 
 	MRLANG_DEVICE double operator()(size_t g, cplx& v) const

@@ -307,8 +307,31 @@ MRLANG_DEVICE void series_block(const Series& f, const Map& map, L l, const cplx
 		return;
 	}
 
-	if (Ends && (nullptr != f.last.p))
-		entries([&](unsigned i, unsigned r, size_t g, size_t) { total += f.last(g, sum[i][r]); });
+	if (Ends && (nullptr != f.last.p)) {
+
+		/* p is the image, whose places a thread still has.  A load beside the sum in double
+		 * precision made it wait for the memory once a place: 32 frames of 256^2, A40, 0.77 ms
+		 * in conjugate gradients and 0.45 with a gradient step, which reads as much. */
+		if (f.last.p != f.src)
+			entries([&](unsigned i, unsigned r, size_t g, size_t) { in[i][r] = f.last.p[g]; });
+
+		entries([&](unsigned i, unsigned r, size_t, size_t) { sum[i][r] = cadd(sum[i][r], cscale(in[i][r], f.last.lam)); });
+		f.last.each_axis([&](auto axis) {
+
+			constexpr unsigned K = decltype(axis)::value;
+			cplx ahead[N][R], behind[N][R];
+
+			entries([&](unsigned i, unsigned r, size_t g, size_t) { f.last.template beside<K>(g, &ahead[i][r], &behind[i][r]); });
+			entries([&](unsigned i, unsigned r, size_t, size_t) {
+
+				sum[i][r] = f.last.template bent<K>(in[i][r], ahead[i][r], behind[i][r], sum[i][r]);
+			});
+		});
+		entries([&](unsigned i, unsigned r, size_t, size_t) {
+
+			total += (double)(in[i][r].x * sum[i][r].x + in[i][r].y * sum[i][r].y);
+		});
+	}
 
 	if (f.adds)
 		entries([&](unsigned i, unsigned r, size_t, size_t to) { sum[i][r] = cadd(f.dst[to], sum[i][r]); });
