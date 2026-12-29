@@ -977,6 +977,41 @@ def test_kernels_that_hold_too_much_to_run_do_not_widen_the_limit(over, monkeypa
     assert (max(b for n, b in ways.items() if n != "kernels") == 0) == over
 
 
+@pytest.mark.parametrize("spends", [False, True])
+def test_a_remembered_way_is_held_to_the_memory_that_a_new_choice_is(
+    spends, monkeypatch
+):
+    maps = torch.randn(4, 32, 32, 32, dtype=torch.complex64)
+    mask = (torch.rand(32, 32, 32) < 0.4).float()
+    x = torch.randn(32, 32, 32, dtype=torch.complex64)
+    monkeypatch.setattr(_choices, "tries", lambda: True)
+    monkeypatch.setattr(
+        _choices, "pick", lambda what, case, costs, *a, **k: [*costs][0]
+    )
+
+    def told(room, name=None):
+        """The choice with ``room`` bytes, where ``name`` was the winner once."""
+        monkeypatch.setattr(_stream, "available", lambda device: room)
+        monkeypatch.setattr(_choices, "remembered", lambda *of: name)
+        N = mr.Sense(maps, mask=mask).N
+        N._whole, N._spends = True, spends
+        _composed.chosen(N, HOST, torch.complex64)
+        return N._kept["choice", HOST]
+
+    names = {n for n in told(1 << 40)["candidates"] if n != "kernels"}
+    end, refused = 8 * x.numel(), 0
+    for room in (4 * end - 4, 4 * end, 6 * end, 8 * end, 16 * end, 1 << 40):
+        new = told(room)
+        for name in names:
+            old = told(room, name)
+            if old.get("decision") == "wisdom":
+                assert name in new.get("candidates", ()), (name, room / end)
+            else:
+                refused += 1
+                assert old["selected"] == new["selected"]
+    assert refused
+
+
 def test_a_way_that_the_limit_holds_back_has_the_kernels_read():
     times, held = {"a": 3.0, "b": 2.0, "c": 1.0}, {"a": 10, "b": 50, "c": 90}
     held_back = functools.partial(_composed._held_back, times, held)

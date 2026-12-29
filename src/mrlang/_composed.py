@@ -1031,6 +1031,12 @@ def _taken(
         little = _choices.SMALL if card is None else 2 << 20
         return min(usual + max(little, usual // 100), room // 4)
 
+    def works_in(way: Composed) -> int:
+        """The bytes of a way beside its ends, for one that is listed and for one that
+        is remembered: the kernels may write over their input, and passes that do not
+        need an array more."""
+        return 8 * way.work + (end if op.__dict__.get("_spends") else 0)
+
     most = limit(0)
     if parts is not None and parts[1] > most:
         parts = None
@@ -1043,7 +1049,7 @@ def _taken(
     if (name := _choices.remembered("passes", case, among, device)) is not None:
         found = None if name == PARTS else _way_of(op, device, name)
         # There may be less room than when it was timed.
-        work = 8 * found.work if isinstance(found, Composed) else 0
+        work = works_in(found) if isinstance(found, Composed) else 0
         if parts is not None and card is not None and most < work <= room // 4:
             most = limit(_own_of(parts, op, device))
         fits = work <= most
@@ -1062,9 +1068,7 @@ def _taken(
             told.update(selected=None, decision="formula")  # `told` finds its name
             return passes
     listed = _every_way(op, device, lacking=False)
-    # What the kernels write over their input and passes do not is an array more.
-    more = end if op.__dict__.get("_spends") else 0
-    held = {n: 8 * w.work + more for n, w in listed.items() if isinstance(w, Composed)}
+    held = {n: works_in(w) for n, w in listed.items() if isinstance(w, Composed)}
     if card is not None and parts is not None and _choices.tries():
         times = {n: seconds(listed[n]) for n in held}
         if _held_back(times, held, most, room // 4):
