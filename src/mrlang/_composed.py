@@ -443,9 +443,12 @@ class Composed(LinearOperator):
         if x.is_cuda:
             stream = torch.cuda.current_stream(x.device).cuda_stream
             self._lib.mrlang_lines_stream(stream)
+            if _runtime.passes_end(self._lib):
+                _runtime.LINE_CALLS["fused"] += 1  # the one kernel that runs
         code = self._lib.mrlang_lines_any_run(*given)
         if code == NO_ROOM and x.is_cuda:  # what PyTorch and other kernels hold idle
             _runtime._give_back()
+            _runtime.passes_end(self._lib)
             code = self._lib.mrlang_lines_any_run(*given)
         if code:
             raise RuntimeError(f"the passes of {self.op!r} did not run ({code})")

@@ -1497,7 +1497,7 @@ bool launch_row(size_t rows, size_t plane, L l, Op op, cudaStream_t stream, bool
 		return false;
 
 	l.bare = tune().bare;
-	row_kernel<Op, L><<<(unsigned)((rows + T - 1) / T), b.threads, shared_of(l.P, T), stream>>>(rows, plane, l, table, op, fwd ? 1 : 0, centred, T);
+	row_kernel<Op, L><<<(unsigned)((rows + T - 1) / T), b.threads, shared_of(l.P, T, b.threads), stream>>>(rows, plane, l, table, op, fwd ? 1 : 0, centred, T);
 	return true;
 }
 #endif
@@ -1526,7 +1526,7 @@ bool pass_whole(size_t n, Length l, unsigned centred, Op op, cudaStream_t stream
 	l.bare = tune().bare;
 	return by_length(l, [&] (auto l) {
 
-		whole_kernel<Op, decltype(l)><<<1, threads_for(l.P), shared_of(l.P, 1), stream>>>(n, l, centred, table, op);
+		whole_kernel<Op, decltype(l)><<<1, threads_for(l.P), shared_of(l.P, 1, threads_for(l.P)), stream>>>(n, l, centred, table, op);
 		return true;
 	});
 #endif
@@ -2014,7 +2014,7 @@ bool launch_strided(const Geom& m, L l, Op op, cudaStream_t stream, size_t rows,
 	l.bare = tune().bare;
 
 	dim3 grid((unsigned)((m.nx + T - 1) / T), (unsigned)rows);
-	strided_kernel<Op, L><<<grid, b.threads, shared_of(l.P, T), stream>>>(m, l, table, op, fwd ? 1 : 0, T);
+	strided_kernel<Op, L><<<grid, b.threads, shared_of(l.P, T, b.threads), stream>>>(m, l, table, op, fwd ? 1 : 0, T);
 	return true;
 }
 
@@ -2036,7 +2036,7 @@ bool launch_inner(cplx* B, size_t rows, size_t nx, L l, const Outer& outer, Op o
 		return false;
 
 	l.bare = tune().bare;
-	inner_kernel<Op, L><<<(unsigned)((rows + T - 1) / T), b.threads, shared_of(l.P, T), stream>>>(B, rows, nx, l, outer, table, op, T);
+	inner_kernel<Op, L><<<(unsigned)((rows + T - 1) / T), b.threads, shared_of(l.P, T, b.threads), stream>>>(B, rows, nx, l, outer, table, op, T);
 	return true;
 }
 
@@ -2054,7 +2054,7 @@ bool launch_turned(const Geom& m, L l, typename Two::In in, typename Two::Out ou
 	l.bare = tune().bare;
 
 	dim3 grid((unsigned)((m.nx + T - 1) / T), (unsigned)rows);
-	turned_kernel<typename Two::In, typename Two::Out, L><<<grid, b.threads, shared_of(l.P, T), stream>>>(m, l, table, in, out, T);
+	turned_kernel<typename Two::In, typename Two::Out, L><<<grid, b.threads, shared_of(l.P, T, b.threads), stream>>>(m, l, table, in, out, T);
 	return true;
 }
 
@@ -2079,7 +2079,7 @@ bool launch_mixed(cplx* B, size_t rows, size_t nx, unsigned count, size_t apart,
 	const Launch b(MRLANG_WHO, { l.P, rows, nx, count }, PASS_MIXED, l.P, count, rows * count, room, stream);
 
 	l.bare = tune().bare;
-	mixed_kernel<Op, L><<<(unsigned)rows, b.threads, shared_of(l.P, count), stream>>>(B, nx, count, apart, l, outer, table, op);
+	mixed_kernel<Op, L><<<(unsigned)rows, b.threads, shared_of(l.P, count, b.threads), stream>>>(B, nx, count, apart, l, outer, table, op);
 	return true;
 }
 
@@ -2107,7 +2107,7 @@ bool launch_strided_many(const Geom& m, L l, Ops ops, cudaStream_t stream, Image
 	l.bare = tune().bare;
 
 	dim3 grid(all.count * all.coils, (unsigned)((m.nx + T - 1) / T), all.items);
-	strided_many_kernel<Ops, L><<<grid, b.threads, shared_of(l.P, T), stream>>>(m, l, table, ops, all, T);
+	strided_many_kernel<Ops, L><<<grid, b.threads, shared_of(l.P, T, b.threads), stream>>>(m, l, table, ops, all, T);
 	return true;
 }
 
@@ -2132,7 +2132,7 @@ bool launch_strided_added(const Geom& m, L l, Ops ops, cudaStream_t stream, Imag
 	l.bare = tune().bare;
 
 	dim3 grid(all.count, (unsigned)((m.nx + T - 1) / T), all.items);
-	strided_added_kernel<Ops, L><<<grid, b.threads, shared_of(l.P, T), stream>>>(m, l, table, ops, all, T);
+	strided_added_kernel<Ops, L><<<grid, b.threads, shared_of(l.P, T, b.threads), stream>>>(m, l, table, ops, all, T);
 	return true;
 }
 
@@ -2156,7 +2156,7 @@ bool launch_inner_many(size_t rows, size_t nx, L l, const Outer& outer, Ops ops,
 	l.bare = tune().bare;
 
 	dim3 grid((unsigned)many, (unsigned)((rows + T - 1) / T));
-	inner_many_kernel<Ops, L><<<grid, b.threads, shared_of(l.P, T), stream>>>(rows, nx, l, outer, table, ops, T);
+	inner_many_kernel<Ops, L><<<grid, b.threads, shared_of(l.P, T, b.threads), stream>>>(rows, nx, l, outer, table, ops, T);
 	return true;
 }
 
@@ -2176,7 +2176,7 @@ bool launch_mixed_many(size_t rows, size_t nx, unsigned count, size_t apart, L l
 
 	dim3 grid((unsigned)many, (unsigned)rows);
 	const Launch b(MRLANG_WHO, { l.P, rows, many, nx, count }, PASS_MIXED, l.P, count, rows * many * count, room, stream);
-	mixed_many_kernel<Ops, L><<<grid, b.threads, shared_of(l.P, count), stream>>>(nx, count, apart, l, outer, table, ops);
+	mixed_many_kernel<Ops, L><<<grid, b.threads, shared_of(l.P, count, b.threads), stream>>>(nx, count, apart, l, outer, table, ops);
 	return true;
 }
 
