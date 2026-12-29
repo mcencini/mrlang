@@ -80,9 +80,8 @@ def _off(got, want) -> float:
     return float((got.reshape(want.shape) - want).norm() / want.norm())
 
 
-def timed(op, forms: dict, case: dict, device, clock, rounds: int) -> dict:
+def timed(op, x, forms: dict, case: dict, device, clock, rounds: int) -> dict:
     """One case as a decision, with the time of every way and that by hand."""
-    x = groups._cplx(*op.ishape, seed=3).to(device)
     hand = groups._by_hand(getattr(op, "by_hand", op))
     ways, wrong, off = Ways(forms, device), {}, {}
     runs = {HAND: lambda: hand(x)}
@@ -238,7 +237,8 @@ def main() -> None:
                         if hasattr(A, "by_passes"):
                             forms = {"given": A.by_passes[way]}
                             op.by_hand = groups._shot_by_hand(op)
-                        row = timed(op, forms, case, device, clock, args.rounds)
+                        x = module._cplx(*op.ishape, seed=3).to(device)
+                        row = timed(op, x, forms, case, device, clock, args.rounds)
                         row["name"] = name
                         said = _said(row)
                         with args.out.open("a") as f:
