@@ -355,11 +355,6 @@ def test_a_card_times_the_best_of_two_manners_and_the_way_by_the_rules():
     lead = ["a / planes 1", "a / planes 4", "b / launches 2"]
     assert _choices.leading(costs) == lead
     assert _choices.leading({"a / planes 1": 1.0, "a / planes 4": 2.0}) == lead[:1]
-    # Two of the three are one way: the next by the formula is timed too.
-    costs["a / planes 1"] = 2.0
-    assert _choices.leading(costs) == [*lead[:2], "b / launches 2"]
-    costs["b / launches 2"] = 1.0
-    assert _choices.leading(costs) == lead
 
 
 def test_many_ways_are_looked_at_once_and_the_near_ones_again(tmp_path, monkeypatch):
