@@ -290,12 +290,14 @@ template <int KIND, int DOES, class Where> struct Steps {
 
   /// f(e, patch, joint entry, voxel) for every entry held.
   template <class F> __device__ __forceinline__ void entries(F f) const {
-    // A division takes some 15 instructions, a product of the sums that follow 9.
-    team.each(size(), [&](int e) {
-      const int row = K * s.deep == 1 ? 0 : e / s.wide, k = K == 1 ? 0 : row / s.deep;
-      f(e, k, row - k * s.deep, e - row * s.wide);
-    });
+    team.each(size(), [&](int e) { entry(e, f); });
   }
+  template <class F> __device__ __forceinline__ void entry(int e, F f) const {
+    // A division takes some 15 instructions, a product of the sums that follow 9.
+    const int row = K * s.deep == 1 ? 0 : e / s.wide, k = K == 1 ? 0 : row / s.deep;
+    f(e, k, row - k * s.deep, e - row * s.wide);
+  }
+  static constexpr int READS = 4;
   /// Whether voxel u of what is held from v on is one of patch k's, and its column.
   static constexpr int64_t NONE = INT64_MIN;
   __device__ __forceinline__ auto column(int k, int v, int u, bool &there) const {
@@ -317,21 +319,32 @@ template <int KIND, int DOES, class Where> struct Steps {
       });
       team.sync();
     }
-    entries([&](int e, int k, int i, int u) {
-      bool there;
-      const auto column = this->column(k, v, u, there);
-      cx a{0.f, 0.f}, b{0.f, 0.f};
-      if (there) {
-        if (x)
-          a = column.x(l + i);
-        if (along && d)
-          b = column.d(l + i);
+    // A thread asks for READS numbers before it waits for the first: the card's memory takes
+    // about a microsecond for one that is waited for, and most threads have several.
+    const int threads = blockDim.x;
+    for (int first = threadIdx.x; first < size(); first += READS * threads) {
+      cx a[READS], b[READS];
+      EVERY(h, 0, READS) {
+        const int e = first + h * threads;
+        a[h] = b[h] = cx{0.f, 0.f};
+        if (e >= size())
+          continue;
+        entry(e, [&](int, int k, int i, int u) {
+          bool there;
+          const auto column = this->column(k, v, u, there);
+          if (there && x)
+            a[h] = column.x(l + i);
+          if (there && along && d)
+            b[h] = column.d(l + i);
+        });
       }
-      if (x)
-        X()[e] = a;
-      if (along && d)
-        D()[e] = b;
-    });
+      EVERY(h, 0, READS) if (first + h * threads < size()) {
+        if (x)
+          X()[first + h * threads] = a[h];
+        if (along && d)
+          D()[first + h * threads] = b[h];
+      }
+    }
     team.sync();
   }
   template <class F> __device__ __forceinline__ void pieces(F f) const {
