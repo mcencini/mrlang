@@ -38,6 +38,22 @@ def crossover(before, after, alpha):
     return 1 - (after / before) ** alpha
 
 
+def reuse_bound(repeats, common_bytes, distinct_bytes):
+    """Upper bound on fractional logical savings from sharing one input.
+
+    Each use reads a common value and its own distinct operand. Charge one
+    common load instead of repeats. Ignoring all unchanged traffic (stores,
+    table reads, etc.) deliberately overstates the possible reduction.
+    """
+    if None in (repeats, common_bytes, distinct_bytes):
+        return None
+    if not all(integer(n) for n in (repeats, common_bytes, distinct_bytes)):
+        raise ValueError("expected integer reuse count and byte counts")
+    if repeats < 1 or common_bytes < 1 or distinct_bytes < 0:
+        raise ValueError("invalid reuse count or byte counts")
+    return (repeats - 1) * common_bytes / (repeats * (common_bytes + distinct_bytes))
+
+
 def _pairs(costs, times):
     counts = dict(agree=0, disagree=0, tied=0)
     for (x, t), (y, u) in combinations(zip(costs, times, strict=True), 2):
@@ -108,6 +124,12 @@ def witnesses():
         "371_unbatched": _pairs(off_on, [19.0, 9.99]),
         "375_forward_ms": [7.84, 9.81],
         "375_adjoint_ms": [6.25, 9.28],
+        # #375 at 1da93494, any.cuh: Shelf replaces the image read
+        # inside load_by. The weight remains outside the shelf. Compare
+        # two hypothetical map widths, without guessing the actual one.
+        "375_forward_max_saving_by_map_bytes": {
+            width: reuse_bound(8, 8, width) for width in (4, 8)
+        },
         "375_traffic_saving": None,
         "sweep": sweep,
     }
