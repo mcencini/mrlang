@@ -191,37 +191,10 @@ def _dominant(grid, load, stiffness):
 
 
 def _equilibrium(grid, load, material, stress, shift, iters, tol):
-    from ._autograd import outside_transforms, plain_tensor
-    from ._differences import _AllValid, _spacing
-    from ._func_cg import _Solve
+    from . import _grid_equilibrium
+    from ._differences import _AllValid
 
-    if (
-        load.device.type != "cpu"
-        or load.dtype != torch.complex64
-        or load.layout != torch.strided
-        or not load.numel()
-    ):
-        raise TypeError("expected a nonempty complex64 CPU load")
-    bounds = torch.finfo(torch.float32)
-    if isinstance(iters, bool) or not isinstance(iters, int) or iters < 1:
-        raise ValueError("need a positive iteration cap")
-    if not isinstance(tol, float) or not 32 * bounds.eps <= tol < 1:
-        raise ValueError("need a tolerance in [32 float32 eps, 1)")
-    if (
-        not isinstance(shift, torch.Tensor)
-        or shift.ndim
-        or shift.dtype != torch.float32
-        or shift.device.type != "cpu"
-    ):
-        raise TypeError("need a scalar float32 CPU shift")
-    ft = torch._C._functorch
-    if (
-        sum(t.key() == ft.TransformType.Jvp for t in ft.get_interpreter_stack() or ())
-        > 1
-    ):
-        raise NotImplementedError("equilibrium supports one forward level")
-    if not bool(_AllValid.apply(torch.isfinite(shift) & (shift >= bounds.tiny))):
-        raise ValueError("need a positive normal-range shift")
+    _grid_equilibrium.check(load, shift, iters, tol)
     grid._check(load, len(grid.axes))
     if stress is _isotropic_stress:
         _lame(load, *material)
@@ -232,24 +205,9 @@ def _equilibrium(grid, load, material, stress, shift, iters, tol):
             raise ValueError("need finite nonnegative shear and bulk moduli")
     else:
         _dominant(grid, load, *material)
-    h = _spacing(grid.spacing, len(grid.boundary), torch.float32)
-    axes, boundary, scheme = grid.axes, grid.boundary, grid.scheme
 
-    def evaluate(x, weights):
-        *coefficients, spacing = weights
-        geometry = GridDifferences(
-            axes, spacing=spacing, boundary=boundary, scheme=scheme
-        )
+    def action(geometry, x, *coefficients):
         _, sigma = stress(geometry, x, *coefficients)
         return geometry.symmetric_gradient(sigma, adjoint=True)
 
-    with outside_transforms():
-        fixed = tuple(plain_tensor(v).detach() for v in (*material, h))
-
-    def normal(x):
-        return evaluate(x, fixed)
-
-    normal.ishape = tuple(load.shape)
-    return _Solve.apply(
-        load, shift, normal, evaluate, (iters, tol, 1, None), *material, h
-    )
+    return _grid_equilibrium.solve(grid, load, material, action, shift, iters, tol)
