@@ -521,11 +521,13 @@ class Composed(LinearOperator):
         """What each launch on a card reads, writes and transforms, and how much of
         the card it keeps busy (runtime/common/score.h).  None: not known."""
         fields = len(_counts.Pass._fields)
-        rows = (ctypes.c_double * (fields * max(self.launches, 1)))()
         ask = _by_name(self._lib).mrlang_lines_any_counts
-        many = ask(self._passes.at, rows, max(self.launches, 1))
-        if many < 0 or many * fields > len(rows):
+        # More than its launches: a launch of zeros is counted by itself.
+        many = ask(self._passes.at, None, 0)
+        if many < 0:
             return None
+        rows = (ctypes.c_double * (fields * max(many, 1)))()
+        ask(self._passes.at, rows, many)
         some = [rows[k : k + fields] for k in range(0, many * fields, fields)]
         whole = {"calls": int, "library": bool, "apart": bool, "meanwhile": bool}
         kinds = [whole.get(name, float) for name in _counts.Pass._fields]

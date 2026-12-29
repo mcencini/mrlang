@@ -94,3 +94,63 @@ class NamedFolds(unittest.TestCase):
                     fits.append(name)
             self.assertEqual(len(fits), 1 if n == 1 else 2)
             self.assertTrue(all(name.endswith(" / strips") for name in fits))
+
+    def test_partial_and_regular_limits(self):
+        path = (
+            Path(__file__).resolve().parents[1]
+            / "docs/design/data/cpu-fold-limits.jsonl"
+        )
+        rows = list(map(json.loads, path.read_text().splitlines()))
+        self.assertCountEqual(
+            [
+                (r["case"]["workload"], r["case"]["threads"], r["case"]["order_seed"])
+                for r in rows
+            ],
+            [
+                (k, n, s)
+                for k in ("pf48", "together")
+                for n in (1, 4)
+                for s in (412, 913)
+            ],
+        )
+        self.assertEqual(
+            len({(r["case"]["runtime"], r["case"]["probe"]) for r in rows}), 1
+        )
+        for row in rows:
+            case = row["case"]
+            n = case["threads"]
+            pf = case["workload"] == "pf48"
+            self.assertEqual(case["pattern"], "explicit")
+            self.assertEqual(case["operator"], "normal")
+            self.assertEqual(case["shape"], [48, 96, 96] if pf else [66, 128, 128])
+            self.assertEqual(case["folds"], [4] if pf else [6])
+            self.assertEqual(case["unfolds"], case["folds"])
+            self.assertEqual(case["acquired"], 864 if pf else 1408)
+            control = row["automatic"]
+            self.assertEqual(control["work_bytes"], (288 * n if pf else 0) * 1024)
+            self.assertEqual(len(control["ms"]), 7)
+            self.assertTrue(all(x > 0 for x in control["ms"]))
+            self.assertLess(control["image_error"], 2e-5)
+            first = row["candidates"][0]
+            self.assertEqual(row["selected"], first["name"])
+            for key in ("parts", "passes", "launches", "moved_bytes", "work_bytes"):
+                self.assertEqual(control[key], first[key])
+            audit = decision(row, row["evaluation_ms"])
+            self.assertFalse(audit["wrong_results"])
+            self.assertFalse(audit["missing"])
+            self.assertEqual(len(row["candidates"]), 9 if pf else 5)
+            self.assertEqual(len(row["refused"]), 4 if pf else 7)
+            fits = []
+            for candidate in row["candidates"]:
+                name = candidate["name"]
+                self.assertNotIn(name, row["refused"])
+                self.assertLess(candidate["image_error"], 2e-5)
+                self.assertEqual(len(row["evaluation_ms"][name]), len(control["ms"]))
+                if candidate["work_bytes"] <= control["work_bytes"]:
+                    fits.append(name.split(" / ")[-1])
+            expected = ["passes"]
+            if pf:
+                expected = ["strips", "slabs", "strips"] + (
+                    ["passes"] * 2 if n == 4 else []
+                )
+            self.assertCountEqual(fits, expected)

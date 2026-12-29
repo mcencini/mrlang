@@ -115,19 +115,17 @@ inline double transforms(const compose::Pass &p) {
   }
 }
 
-/// Pass `k` of a group of parts, one launch.
-inline counts::Pass launch(const compose::Plan &plan, const compose::Group &g, size_t k,
+/// One launch: `many` passes that do the same, the first and the `next` of them, if there is one.
+inline counts::Pass launch(const compose::Pass &p, const compose::Pass *next, int64_t many,
                            const Room &room) {
   using compose::Pass;
-  const Pass &p = plan.parts[size_t(g.first)].passes[k];
-  const Pass *next = g.items > 1 ? &plan.parts[size_t(g.first) + 1].passes[k] : nullptr;
   const int64_t made = p.matrices.size() == 1 ? p.rows : p.count;
-  const double items = double(g.items);
+  const double items = double(many);
   counts::Pass c;
   std::vector<const void *> seen;
   const auto add = [&](const Side &s) { c.moved += s.memory, c.again += s.again; };
-  add(side(p.load, next ? &next->load : nullptr, p.in, p.count, g.items, false, &seen));
-  add(side(p.store, next ? &next->store : nullptr, p.out, p.store.step ? made : 1, g.items, true, &seen));
+  add(side(p.load, next ? &next->load : nullptr, p.in, p.count, many, false, &seen));
+  add(side(p.store, next ? &next->store : nullptr, p.out, p.store.step ? made : 1, many, true, &seen));
   // Where all coils read one image and write one, a block reads it once and adds them up itself.
   if (next && next->load.image == p.load.image && next->store.image == p.store.image &&
       p.load.array < 0 && p.store.array < 0)
@@ -177,9 +175,8 @@ inline counts::Pass launch(const compose::Plan &plan, const compose::Group &g, s
 
 /// The launch that writes zeros to all of an image before a table's samples or places are put in
 /// some of it, or no bytes (`unreached` and `folded` of any.cu).
-inline counts::Pass zeros(const compose::Plan &plan, const compose::Group &g, size_t k) {
+inline counts::Pass zeros(const compose::Pass &p, const compose::Pass *next, int64_t many) {
   using compose::Pass;
-  const Pass &p = plan.parts[size_t(g.first)].passes[k];
   const bool picks = p.kind == Pass::PICK || p.kind == Pass::FOLD;
   const compose::Table &t = picks ? p.table : p.store.table;
   counts::Pass c;
@@ -195,15 +192,16 @@ inline counts::Pass zeros(const compose::Plan &plan, const compose::Group &g, si
   }
   if (double(places ? t.many : t.all) >= whole)
     return c;
-  const bool one = g.items > 1 && plan.parts[size_t(g.first) + 1].passes[k].store.image == p.store.image;
-  c.moved = c.flight = 8 * entries(box) * (one ? 1.0 : double(g.items));
+  const bool one = next && next->store.image == p.store.image;
+  c.moved = c.flight = 8 * entries(box) * (one ? 1.0 : double(many));
   return c;
 }
 
-/// The passes of a plan, group by group.
+/// The passes of a plan, group by group; `together`: with like ones of a part in one launch
+/// (`compose::alongside`).
 inline std::vector<counts::Pass> launches(const compose::Plan &plan,
                                           const std::vector<compose::Group> &groups,
-                                          const Room &room) {
+                                          const Room &room, bool together = false) {
   std::vector<counts::Pass> all;
   if (plan.clears) { // a launch that only writes zeros
     counts::Pass zeros;
@@ -211,10 +209,17 @@ inline std::vector<counts::Pass> launches(const compose::Plan &plan,
     all.push_back(zeros);
   }
   for (const compose::Group &g : groups)
-    for (size_t k = 0; k < plan.parts[size_t(g.first)].passes.size(); ++k) {
-      if (const counts::Pass first = zeros(plan, g, k); first.moved > 0)
+    for (size_t k = 0; k < plan.parts[size_t(g.first)].passes.size();) {
+      const compose::Part &part = plan.parts[size_t(g.first)];
+      const int64_t n = together && g.items == 1 ? compose::alongside(plan, part, k, 1 << 15) : 1;
+      const compose::Pass *next = n > 1         ? &part.passes[k + 1]
+                                  : g.items > 1 ? &plan.parts[size_t(g.first) + 1].passes[k]
+                                                : nullptr;
+      const int64_t many = n > 1 ? n : g.items;
+      if (const counts::Pass first = zeros(part.passes[k], next, many); first.moved > 0)
         all.push_back(first);
-      all.push_back(launch(plan, g, k, room));
+      all.push_back(launch(part.passes[k], next, many, room));
+      k += size_t(n);
     }
   return all;
 }
@@ -283,7 +288,11 @@ in_planes(const compose::Plan &plan, const std::vector<compose::Planes> &all, co
     }
     c.moved += 8 * items * (entries(of(0, 0).passes[0].in) + entries(of(0, 0).passes[2].out));
     c.calls = 2 * int64_t(a.rounds) * some.coils;
-    c.work = double(a.rounds) * coils * a.each * processors / counts::IN_PLANES * (a.pairs ? 2 : 1);
+    // A block takes as long alone on its processor as beside another one: it waits for the other
+    // blocks of its slice either way, and nobody uses that time.  So one block a processor counts
+    // as two.  A40, 8 coils, ms with one and with two: 192 x 192^2 6.4 and 4.6, told 7.5 and 4.9;
+    // 256 x 256^2 15.2 and 9.8, told 17.6 and 10.9.
+    c.work = double(a.rounds) * coils * a.each * processors / counts::IN_PLANES * planes::TOGETHER;
     found.push_back(c);
   }
   return found;
