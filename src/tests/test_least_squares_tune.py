@@ -1,0 +1,112 @@
+"""A timed method must meet the same objective and constraints on every run."""
+
+import mrlang as mr
+import pytest
+import torch
+from mrlang import _tune_least_squares as tune
+from test_least_squares import problem
+
+
+def test_repeated_acquisition():
+    a, op, b = problem()
+    plan = mr.tune_least_squares(op, b, damp=0.5, rounds=3, allow_normal=True)
+    assert {t.method for t in plan.trials} == {"lsqr", "lsmr", "direct", "cg"}
+    assert all(
+        len(t.times_ns) == 3 and max(t.relative_residuals) <= plan.tol
+        for t in plan.trials
+    )
+    assert plan.method == tune._pick(plan.trials, "direct")[0].method
+    assert plan.tuning_ns >= sum(sum(t.times_ns) for t in plan.trials)
+    y = b.flip(0)
+    out = plan.solve(y)
+    assert out.method == plan.method and out.converged
+    a = a.cdouble()
+    ref = torch.linalg.solve(a.mH @ a + 0.25 * torch.eye(4), a.mH @ y.cdouble())
+    torch.testing.assert_close(out.x.cdouble(), ref, rtol=6e-5, atol=1e-5)
+
+
+def test_ineligible_never_run(monkeypatch):
+    _, op, b = problem(5, 4)
+    seen = []
+
+    def record(*args, **opts):
+        seen.append(opts["method"])
+        return mr.least_squares(*args, **opts)
+
+    monkeypatch.setattr(tune, "least_squares", record)
+    plan = mr.tune_least_squares(op, b, damp=0.5, max_state_bytes=208, rounds=3)
+    assert seen == ["lsqr"] * 4
+    assert all(t.rejection for t in plan.trials if t.method != "lsqr")
+    seen.clear()
+    plan = mr.tune_least_squares(
+        op, b, damp=0.5, max_state_bytes=168, rounds=3, allow_normal=True
+    )
+    assert seen == ["cg"] * 4
+    with pytest.raises(MemoryError):
+        mr.tune_least_squares(op, b, damp=0.5, max_state_bytes=167, allow_normal=True)
+
+
+def test_reject_one_late_miss_and_recheck_replay(monkeypatch):
+    _, op, b = problem()
+    counts = {"lsmr": 0, "lsqr": 0}
+
+    def sometimes(*args, **opts):
+        method = opts["method"]
+        counts[method] += 1
+        result = mr.least_squares(*args, **opts)
+        return result._replace(
+            converged=counts[method] < (3 if method == "lsmr" else 5)
+        )
+
+    monkeypatch.setattr(tune, "least_squares", sometimes)
+    plan = mr.tune_least_squares(op, b, damp=0.5, rounds=3)
+    assert counts == {"lsmr": 3, "lsqr": 4}
+    assert plan.method == "lsqr"
+    assert next(t for t in plan.trials if t.method == "lsmr").median_ns is None
+    with pytest.raises(RuntimeError, match="did not converge"):
+        plan.solve(b)
+
+
+def test_plan_guards():
+    a, op, b = problem()
+    with pytest.raises(RuntimeError, match="no converged"):
+        mr.tune_least_squares(op, b, iters=1)
+    with pytest.raises(ValueError, match="stationary"):
+        mr.tune_least_squares(op, b * 0)
+    with pytest.raises(ValueError, match="rounds"):
+        mr.tune_least_squares(op, b, rounds=1)
+    plan = mr.tune_least_squares(op, b, rounds=3)
+    with mr.memory(budget=1024**3):
+        with pytest.raises(RuntimeError, match="memory budget"):
+            plan.solve(b)
+    a.add_(1)
+    with pytest.raises(RuntimeError, match="weights"):
+        plan.solve(b)
+
+
+def test_noisy_and_repeatable_wins():
+    def trial(name, *times):
+        return tune.Trial(name, times, (), (), None)
+
+    base = trial("cg", 10, 10, 10, 10, 10)
+    noisy = trial("lsqr", 1, 1, 1, 20, 20)
+    steady = trial("lsmr", 5, 6, 7, 8, 11)
+    assert tune._pick([base, noisy], "cg")[0] is base
+    assert tune._pick([base, noisy, steady], "cg")[0] is steady
+    assert tune._pick([noisy, steady], "cg")[0] is noisy
+
+
+def test_radial_recursive_residual_margin():
+    from test_precond import disc, spokes
+
+    a = mr.NUFFT(spokes(32, 40), (32, 32), toeplitz=False)
+    b = a(disc(32))
+    g = torch.Generator().manual_seed(259)
+    # The second and fourteenth data sets stopped too early in an optimized
+    # CPU build when CG used the exact target on its recursive estimate.
+    for _ in range(15):
+        y = b + 0.01 * torch.randn(b.shape, generator=g, dtype=b.dtype)
+        out = mr.least_squares(a, y, method="cg", damp=0.5, tol=1e-5)
+        r = a.H(a(out.x) - y) + 0.25 * out.x
+        assert out.converged
+        assert r.cdouble().norm() <= 1e-5 * a.H(y).cdouble().norm()

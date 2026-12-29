@@ -86,6 +86,50 @@ def _validate(a, b, implicit):
     return weights
 
 
+def _settings(damp, tol, iters, check, max_state_bytes, allow_normal, implicit):
+    if not isinstance(allow_normal, bool):
+        raise TypeError("allow_normal must be a bool")
+    if type(damp) not in (int, float) or not (
+        damp == 0
+        or math.sqrt(torch.finfo(torch.float32).tiny)
+        <= damp
+        <= math.sqrt(torch.finfo(torch.float32).max)
+    ):
+        raise ValueError("need nonnegative damping with representable square")
+    if implicit and not damp:
+        raise ValueError("implicit derivatives require positive damping")
+    if type(tol) not in (int, float) or not 0 < tol < 1:
+        raise ValueError("need a tolerance between zero and one")
+    if any(
+        not isinstance(x, int) or isinstance(x, bool) or not 0 < x < 2**63 - 1
+        for x in (iters, check)
+    ):
+        raise ValueError("need positive iteration and check counts")
+    if max_state_bytes is not None and (
+        not isinstance(max_state_bytes, int)
+        or isinstance(max_state_bytes, bool)
+        or max_state_bytes < 0
+    ):
+        raise ValueError("need a nonnegative integer state budget")
+
+
+def _state_sizes(image, data):
+    return dict(
+        cg=4 * image + data, lsqr=4 * image + 2 * data, lsmr=5 * image + 2 * data
+    )
+
+
+def _iterative(image, data, sizes, use_normal, cap):
+    limit = math.inf if cap is None else cap
+    if use_normal and sizes["lsqr"] > limit:
+        return "cg", "CG fits the state budget with one data vector"
+    if use_normal and data >= 2 * image:
+        return "cg", "CG saves a data vector for a tall encoding"
+    if sizes["lsmr"] > limit:
+        return "lsqr", "LSQR saves one image under the state budget"
+    return "lsmr", "LSMR targets the normal residual"
+
+
 def least_squares(
     a,
     b,
@@ -119,30 +163,7 @@ def least_squares(
     weights = _validate(a, b, implicit)
     if method not in ("auto", "lsqr", "lsmr", "direct", "cg"):
         raise ValueError("expected auto, direct, cg, lsqr or lsmr")
-    if not isinstance(allow_normal, bool):
-        raise TypeError("allow_normal must be a bool")
-    if type(damp) not in (int, float) or not (
-        damp == 0
-        or math.sqrt(torch.finfo(torch.float32).tiny)
-        <= damp
-        <= math.sqrt(torch.finfo(torch.float32).max)
-    ):
-        raise ValueError("need nonnegative damping with representable square")
-    if implicit and not damp:
-        raise ValueError("implicit derivatives require positive damping")
-    if type(tol) not in (int, float) or not 0 < tol < 1:
-        raise ValueError("need a tolerance between zero and one")
-    if any(
-        not isinstance(x, int) or isinstance(x, bool) or not 0 < x < 2**63 - 1
-        for x in (iters, check)
-    ):
-        raise ValueError("need positive iteration and check counts")
-    if max_state_bytes is not None and (
-        not isinstance(max_state_bytes, int)
-        or isinstance(max_state_bytes, bool)
-        or max_state_bytes < 0
-    ):
-        raise ValueError("need a nonnegative integer state budget")
+    _settings(damp, tol, iters, check, max_state_bytes, allow_normal, implicit)
     n, m = math.prod(a.ishape), b.numel()
     if method in ("direct", "cg"):
         if implicit or not damp:
@@ -150,10 +171,8 @@ def least_squares(
                 "direct and cg require positive damping and implicit=False"
             )
     use_normal = method == "auto" and allow_normal and damp > 0 and not implicit
-    image, data = n * b.element_size(), m * b.element_size()
-    sizes = dict(
-        cg=4 * image + data, lsqr=4 * image + 2 * data, lsmr=5 * image + 2 * data
-    )
+    image, data = n * b.element_size(), b.nbytes
+    sizes = _state_sizes(image, data)
     reason = "explicit method"
     if method == "direct" and max_state_bytes is not None:
         raise ValueError("direct workspace is not bounded by max_state_bytes")
@@ -175,18 +194,7 @@ def least_squares(
         if method == "direct":
             raise ValueError("no verified direct reduction for this encoding")
     if method == "auto":
-        limit = math.inf if max_state_bytes is None else max_state_bytes
-        if use_normal and (data >= 2 * image or sizes["lsqr"] > limit):
-            method = "cg"
-            reason = (
-                "CG fits the state budget with one data vector"
-                if sizes["lsqr"] > limit
-                else "CG saves a data vector for a tall encoding"
-            )
-        elif sizes["lsmr"] > limit:
-            method, reason = "lsqr", "LSQR saves one image under the state budget"
-        else:
-            method, reason = "lsmr", "LSMR targets the normal residual"
+        method, reason = _iterative(image, data, sizes, use_normal, max_state_bytes)
     size = sizes[method]
     if max_state_bytes is not None and size > max_state_bytes:
         raise MemoryError(f"{method} needs {size} bytes of solver state")
@@ -326,7 +334,9 @@ def _cg(a, rhs, lam, tol, iters, check):
             iters,
             check,
             lam,
-            max(tol, torch.finfo(torch.float32).eps),
+            # Recursive residuals can underestimate the original equation.
+            # Leave rounding margin for the final check against the user tol.
+            max(0.5 * tol, torch.finfo(torch.float32).eps),
             torch.get_num_threads(),
         )
     )
