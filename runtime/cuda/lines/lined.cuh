@@ -207,47 +207,6 @@ struct Folding {
 /* LINED complex numbers with their real and imaginary parts apart, and side by side.  In
  * registers as wide as the processor's: GCC writes the loop over all of them with
  * narrower ones. */
-#if defined(__has_builtin)
-#if __has_builtin(__builtin_shufflevector)
-#define MRLANG_SHUFFLES
-#endif
-#endif
-
-#if defined(MRLANG_SHUFFLES) && defined(__AVX512F__)
-
-typedef Lanes<16> Register;
-
-inline Register::all evens(Register::all a, Register::all b)
-{
-	return __builtin_shufflevector(a, b, 0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
-}
-
-inline Register::all odds(Register::all a, Register::all b)
-{
-	return __builtin_shufflevector(a, b, 1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31);
-}
-
-inline Register::all first_pairs(Register::all a, Register::all b)
-{
-	return __builtin_shufflevector(a, b, 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23);
-}
-
-inline Register::all last_pairs(Register::all a, Register::all b)
-{
-	return __builtin_shufflevector(a, b, 8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31);
-}
-
-#elif defined(MRLANG_SHUFFLES)
-
-typedef Lanes<8> Register;
-
-inline Register::all evens(Register::all a, Register::all b) { return __builtin_shufflevector(a, b, 0, 2, 4, 6, 8, 10, 12, 14); }
-inline Register::all odds(Register::all a, Register::all b) { return __builtin_shufflevector(a, b, 1, 3, 5, 7, 9, 11, 13, 15); }
-inline Register::all first_pairs(Register::all a, Register::all b) { return __builtin_shufflevector(a, b, 0, 8, 1, 9, 2, 10, 3, 11); }
-inline Register::all last_pairs(Register::all a, Register::all b) { return __builtin_shufflevector(a, b, 4, 12, 5, 13, 6, 14, 7, 15); }
-
-#endif
-
 inline void apart(const cplx* __restrict from, float* __restrict to)
 {
 	const float* const __restrict v = (const float*)from;
