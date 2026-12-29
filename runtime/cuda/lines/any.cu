@@ -2172,9 +2172,9 @@ struct Any {
 						return 0;
 
 		const bool whole = 0 != (axes & 1);
-		const size_t S = (size_t)(P[0] * P[1] * P[2]), P2 = (size_t)P[2], rows = (size_t)(P[0] * P[1]);
+		const size_t P2 = (size_t)P[2], rows = (size_t)(P[0] * P[1]);
 
-		if ((sizeof(cplx) * C * S > (whole ? box : (size_t)MRLANG_FLAT)) || (((axes & 1) != 0) && ((which > 0) || (end < part.passes.size()))))
+		if ((sizeof(cplx) * C * rows * P2 > (whole ? box : (nullptr != turns) || (nullptr != asked) ? std::max(box, (size_t)MRLANG_FLAT) : (size_t)MRLANG_FLAT)) || (((axes & 1) != 0) && ((which > 0) || (end < part.passes.size()))))
 			return 0;
 
 		if (nullptr != asked) {
@@ -2201,8 +2201,15 @@ struct Any {
 			op.scale = { 1.f, 0.f };
 		}
 
-		const bool there_is = (whole || (nullptr != turns)) && (strip.held(plan.work) >= (int64_t)(C * S));
-		const int64_t shape[3] = { P[0], P[1], P[2] }, strides[3] = { P[1] * P[2], P[2], 1 };
+		/* An answer that is a box, and this one's alone or first, is made where it goes. */
+		const End& goes = last[0];
+		const bool here = whole && (nullptr == inner) && !goes.line.out.adds && ((nullptr == turns) || (!adds && (0 == in_turn[(size_t)part_of][0].rank)))
+			&& (goes.n == P) && (goes.line.out.e1 == (unsigned)P[1]) && (goes.line.out.e2 == (unsigned)P[2]) && (compose::Place::OUTPUT == part.passes[back[0].last].store.array);
+
+		/* Rows that begin a page's part apart fall on one another in a cache: 512^2 took 0.38 ms,
+		 * 0.29 with 8 entries between them, 1024^2 2.4 and 1.7. */
+		const size_t R = P2 + ((!here && (P2 >= 128) && (0 == P2 % 64)) ? 8 : 0), S = rows * R;
+		const int64_t shape[3] = { P[0], P[1], P[2] }, strides[3] = { P[1] * (int64_t)R, (int64_t)R, 1 };
 		/* Where what lies between them only multiplies, alike along the rows, a transform along
 		 * these too cancels with its adjoint, and the library is faster with all three axes than
 		 * with the first two for each place of a row: 0.56 against 0.98 ms for 48 x 96 x 96, 0.79
@@ -2249,12 +2256,8 @@ struct Any {
 
 		over_threads(whole ? 1 : n0, [&](size_t begin, size_t end) {
 
-			/* An answer that is a box, and this one's alone or first, is made where it goes. */
-			const bool here = whole && (nullptr == inner) && !last[0].line.out.adds && ((nullptr == turns) || (!adds && (0 == in_turn[(size_t)part_of][0].rank)))
-				&& (last[0].n == P) && (last[0].line.out.e1 == (unsigned)P[1]) && (last[0].line.out.e2 == (unsigned)P[2])
-				&& (compose::Place::OUTPUT == part.passes[back[0].last].store.array);
-			const Lent own((here || there_is) ? 0 : C * S);
-			cplx* const room = here ? last[0].line.out.p : there_is ? work : own.p;
+			const Lent own(here ? 0 : C * S);
+			cplx* const room = here ? goes.line.out.p : own.p;
 
 			for (size_t z = begin; z < end; z++) {
 
@@ -2265,7 +2268,7 @@ struct Any {
 
 					for (size_t r = 0; r < rows; r++) {
 
-						cplx* const row = room + c * S + r * P2;
+						cplx* const row = room + c * S + r * R;
 						const size_t a = r / (size_t)P[1], b = r % (size_t)P[1], i = a - (size_t)e.at[0], j = b - (size_t)e.at[1];
 
 						if ((i >= (size_t)e.n[0]) || (j >= (size_t)e.n[1])) {
@@ -2289,16 +2292,16 @@ struct Any {
 
 					if (0 != op.matrices) {
 
-						middle_run(op, room + r * P2, S, (unsigned)C, g + half, 0, (unsigned)P2 - half);
-						middle_run(op, room + r * P2, S, (unsigned)C, g, (unsigned)P2 - half, (unsigned)P2);
+						middle_run(op, room + r * R, S, (unsigned)C, g + half, 0, (unsigned)P2 - half);
+						middle_run(op, room + r * R, S, (unsigned)C, g, (unsigned)P2 - half, (unsigned)P2);
 						continue;
 					}
 
 					/* Weights alone: loops over all of the row. */
-					op.mix_run(g + half, room + r * P2, S, P2 - half);
+					op.mix_run(g + half, room + r * R, S, P2 - half);
 
 					if (0 != half)
-						op.mix_run(g, room + r * P2 + P2 - half, S, half);
+						op.mix_run(g, room + r * R + P2 - half, S, half);
 				}
 
 				for (size_t c = 0; c < C; c++) {
@@ -2328,7 +2331,7 @@ struct Any {
 					for (size_t r = 0; r < many; r++) {
 
 						const size_t a = r / (size_t)e.n[1] + (size_t)e.at[0], b = r % (size_t)e.n[1] + (size_t)e.at[1];
-						cplx* const row = room + c * S + (a * (size_t)P[1] + b) * P2 + lo;
+						cplx* const row = room + c * S + (a * (size_t)P[1] + b) * R + lo;
 
 						if ((nullptr != turns) && (0 == (from + r) % MRLANG_LINES_GROUP) && !turn.wait())
 							return;
@@ -2621,10 +2624,8 @@ struct Any {
 
 			over_threads(std::min(parts, (size_t)threads_of()), [&](size_t, size_t) {
 
-				const Lent work((size_t)plan.work);
-
 				for (size_t k; !turns.stop && ((k = turns.next++) < parts);)
-					if (0 == at_once(axes_of(plan.parts[k]), 0, plan.parts[k].passes.size(), (int64_t)k, src, dst, keep, work.p, {}, nullptr, &turns))
+					if (0 == at_once(axes_of(plan.parts[k]), 0, plan.parts[k].passes.size(), (int64_t)k, src, dst, keep, nullptr, {}, nullptr, &turns))
 						turns.stop = true;
 			});
 
