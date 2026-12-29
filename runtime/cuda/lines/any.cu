@@ -1,6 +1,7 @@
 /* Any product as passes (any.cuh): the entries, and what a processor does with a run. */
 #include "any.cuh"
 
+#include <cstdlib>
 #include <map>
 #include <memory>
 #include <new>
@@ -1712,6 +1713,56 @@ struct Any {
 	}
 #endif
 
+#ifndef MRLANG_LINES_LIBRARY
+	/* Where no pass mixes an axis, some places of it go through all passes before the next ones:
+	 * what lies between the passes is then in the card's cache, and takes no more memory than
+	 * these places. */
+	void in_strips(int64_t fits)
+	{
+		if (plan.work <= fits)
+			return;
+
+		for (const compose::Pass& p : plan.parts[0].passes)
+			if (compose::detail::Maker::picks(p.kind))
+				return;
+
+		for (int d = 0; (d < 3) && !strip.any(); d++) {
+
+			const int64_t of = compose::detail::unmixed(plan, d), least = (2 == d) ? 16 : 1;
+
+			if (of < 2 * least)
+				continue;
+
+			/* All coils if the fewest places of them fit, else as many as do. */
+			const int64_t place = plan.work / of;
+			const int64_t items = std::min((int64_t)plan.parts.size(), std::max((int64_t)1, fits / (least * place)));
+
+			strip.of[d] = of;
+			strip.n[d] = std::max(least, std::min(of, fits / (items * place) / least * least));
+			groups = compose::groups(plan, items);
+		}
+	}
+
+	bool strips(const cplx* src, cplx* dst, bool keep, cplx* work) const
+	{
+		const int d = strip.has(0) ? 0 : strip.has(1) ? 1 : 2;
+
+		for (int64_t lo = 0; lo < strip.of[d]; lo += strip.n[d]) {
+
+			compose::Strip mine = strip;
+
+			mine.lo[d] = lo;
+			mine.n[d] = std::min(strip.n[d], strip.of[d] - lo);
+
+			for (const compose::Group& group : groups)
+				if (!run(group, src, dst, keep, work, mine))
+					return false;
+		}
+
+		return true;
+	}
+#endif
+
 	/* `keep`: the answer is added to what the output holds. */
 	int run(const cplx* src, cplx* dst, bool keep) const
 	{
@@ -1771,6 +1822,11 @@ struct Any {
 
 		if (!keep && plan.clears && (cudaSuccess != cudaMemsetAsync(dst, 0, sizeof(cplx) * written(), stream())))
 			return 3;
+
+#ifndef MRLANG_LINES_LIBRARY
+		if (strip.any())
+			return ran(strips(src, dst, keep, work));
+#endif
 
 		for (const compose::Group& group : groups)
 			ok = ok && run(group, src, dst, keep, work);
@@ -1855,6 +1911,9 @@ extern "C" void* mrlang_lines_any(const compose::Factor* factors, int64_t count,
 #ifdef MRLANG_LINES_LIBRARY
 	any->in_strips();
 	any->own = any->together();
+#else
+	if (const char* asked = std::getenv("MRLANG_ANY_HELD"))	/* MiB */
+		any->in_strips((int64_t)(std::atof(asked) * (1 << 20) / sizeof(cplx)));
 #endif
 	found[2] = any->held() * (any->strip.any() ? threads_of() : 1);
 	found[3] = 0;
