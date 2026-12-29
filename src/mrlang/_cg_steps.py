@@ -3,6 +3,7 @@
 import math
 
 import torch
+from torch.utils.checkpoint import checkpoint
 
 from ._apply import _leading
 from ._autograd import live
@@ -17,6 +18,7 @@ def cg_steps(
     iters: int,
     lam: float | torch.Tensor = 0.0,
     x0: torch.Tensor | None = None,
+    checkpoint_every: int | None = None,
 ) -> torch.Tensor:
     """Take exactly ``iters`` unpreconditioned CG steps on ``normal + lam I``.
 
@@ -25,7 +27,11 @@ def cg_steps(
     finite recurrence, including the initial guess, shift and operator weights.
     Build a trainable operator with gradient recording enabled. The steps
     require the corresponding derivatives of the operator. Recording
-    retains intermediate images for each step. No convergence test is made.
+    retains intermediate images for each step. For reverse mode only,
+    ``checkpoint_every=k`` saves recurrence state at segment boundaries
+    and recomputes up to k steps at a time during backward. This requires
+    a deterministic operator unchanged until backward completes.
+    No convergence test is made.
     A zero residual before a requested step, nonpositive curvature or
     nonfinite arithmetic raises instead of changing the step count.
 
@@ -36,6 +42,15 @@ def cg_steps(
     square(normal)
     if isinstance(iters, bool) or not isinstance(iters, int) or iters < 1:
         raise ValueError("iters must be a positive integer")
+    if checkpoint_every is not None:
+        if (
+            isinstance(checkpoint_every, bool)
+            or not isinstance(checkpoint_every, int)
+            or checkpoint_every < 1
+        ):
+            raise ValueError("checkpoint_every must be a positive integer")
+        if torch.autograd.forward_ad._current_level >= 0:
+            raise NotImplementedError("CG checkpointing supports reverse mode only")
     if (
         b.device.type != "cpu"
         or b.dtype != torch.complex64
@@ -83,12 +98,8 @@ def cg_steps(
             return image + lam * p
         return normal(p) + lam * p
 
-    def solve(rhs, start):
-        x = torch.zeros_like(rhs) if start is None else start
-        r = rhs if start is None else rhs - apply(start)
-        p = r
-        rr = _dot(r, r)
-        for i in range(iters):
+    def segment(x, r, p, rr, begin, end):
+        for i in range(begin, end):
             if not 0 < float(rr.detach()) < math.inf:
                 raise ArithmeticError(f"zero or nonfinite residual before step {i + 1}")
             q = apply(p)
@@ -102,6 +113,24 @@ def cg_steps(
                 size = _dot(r, r)
                 p = r + (size / rr) * p
                 rr = size
+        return x, r, p, rr
+
+    def solve(rhs, start):
+        x = torch.zeros_like(rhs) if start is None else start
+        r = rhs if start is None else rhs - apply(start)
+        state = (x, r, r, _dot(r, r))
+        if checkpoint_every is None or not torch.is_grad_enabled():
+            state = segment(*state, 0, iters)
+        else:
+            for begin in range(0, iters, checkpoint_every):
+                state = checkpoint(
+                    segment,
+                    *state,
+                    begin,
+                    min(begin + checkpoint_every, iters),
+                    use_reentrant=False,
+                )
+        x = state[0]
         if not bool(torch.isfinite(x).all()):
             raise ArithmeticError("nonfinite CG iterate")
         return x

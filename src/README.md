@@ -157,7 +157,10 @@ For gradients of a finite iterate, use
 three unpreconditioned steps, including the dependence on `start`. It
 accepts complex64 CPU images and requires a Hermitian positive definite
 shifted system. Each batch entry has its own recurrence. Recording uses
-memory proportional to the step count. A zero residual before the last
+memory proportional to the step count by default. For reverse-mode
+gradients, set `checkpoint_every=4` to save the recurrence state every
+four steps and rerun each segment during backward. Keep the operator
+deterministic and unchanged until then. A zero residual before the last
 requested step causes an error. For derivatives of a converged solution
 use `mr.cg`, whose gradient ignores the starting guess.
 
