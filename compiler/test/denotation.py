@@ -944,6 +944,33 @@ class Meaning:
             return self._by_unit(lambda: mix(w(), axis, packed))
         return mix(w, step.attrs["axis"], step.attrs.get("packed", False))
 
+    def _mri_stencil(self, step, weights):
+        # Enumerate forward edges. The adjoint scatters those same edges
+        # rather than deriving a second set of displacements.
+        periodic = step.attrs["periodic"]
+        offsets = step.attrs["offsets"]
+        rank = len(periodic)
+
+        def apply(x, adjoint):
+            out = np.zeros_like(x)
+            for p in np.ndindex(x.shape):
+                for t in range(len(weights)):
+                    q = []
+                    for a, n in enumerate(x.shape):
+                        i = p[a] + offsets[t * rank + a]
+                        if not periodic[a] and not 0 <= i < n:
+                            break
+                        q.append(i % n)
+                    else:
+                        w = weights[t] if weights.ndim == 1 else weights[(t, *p)]
+                        if adjoint:
+                            out[tuple(q)] += w.conjugate() * x[p]
+                        else:
+                            out[p] += w * x[tuple(q)]
+            return out
+
+        return Operator(lambda x: apply(x, False), lambda y: apply(y, True))
+
     def _mri_grad(self, step):
         return differences(step.attrs["axes"])
 

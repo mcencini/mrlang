@@ -45,11 +45,15 @@ struct Read {
   Region source;
 };
 
-/// Signed displacement of one periodic term along an axis of positive
-/// extent. A zero result aliases the centre, including in the adjoint.
-/// Reduce before reversing so INT64_MIN is safe.
-inline int64_t periodicShift(int64_t delta, int64_t extent, Direction direction) {
-  int64_t step = delta % extent;
+/// Bounded displacement along an axis of positive extent. Reduce before
+/// reversing so INT64_MIN is safe. For zero exterior, a displacement of
+/// +/-extent makes the entire term empty. Clamp also needs its endpoint
+/// preimages in the adjoint, handled separately by shift.
+inline int64_t displacement(int64_t delta, int64_t extent, Boundary boundary,
+                            Direction direction) {
+  int64_t step = boundary == Boundary::Periodic
+                     ? delta % extent
+                     : std::clamp(delta, -extent, extent);
   return direction == Direction::Adjoint ? -step : step;
 }
 
@@ -68,11 +72,7 @@ inline int64_t clipped(int64_t x, int64_t d, int64_t last) {
 inline Axis shift(const Axis &axis, int64_t n, Boundary boundary, int64_t delta,
                   Direction direction) {
   bool adjoint = direction == Direction::Adjoint;
-  int64_t d = std::clamp(delta, -n, n);
-  if (boundary == Boundary::Periodic)
-    d = periodicShift(delta, n, direction);
-  else if (adjoint)
-    d = -d;
+  int64_t d = displacement(delta, n, boundary, direction);
   Axis pieces;
   for (auto [lo, hi] : axis) {
     if (boundary == Boundary::Periodic) {
