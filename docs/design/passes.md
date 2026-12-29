@@ -138,9 +138,11 @@ order of the images) and nothing about encodings.
   of a place as it loads, or takes its places back to them as it stores (`Place::table`). One way through a
   2 x 2 pattern is three passes in place of five; partial Fourier, there and back along one axis, is one in
   place of three. A processor keeps them apart, as what lies between them stays in its cache.
+  On the way back every coil then adds to the image by itself, where a pass over all of them writes their sum
+  once. So it is done only where that moves less: up to two places a sample one way, four there and back.
 - **Coils that load one image** run at the same time on a card: blocks with the same places of all coils
   follow each other in a launch, so the image comes from the card's memory for the first and from its cache
-  for the others.
+  for the others. Coils with arrays of their own go one after the other.
 - **A solver's sums are in the last store** on a card, as in the kernels of a list: conjugate gradients'
   `q = N p + lam p + rho G^H G p` and the parts of `<p, q>` are made where the last pass writes the image, so
   the solver goes over it once less. The last pass has to write each value whole: one image, the coils

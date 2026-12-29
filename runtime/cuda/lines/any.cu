@@ -710,16 +710,26 @@ static void in_order(List& w)
 struct Beside {
 
 	unsigned items, coils;
+	bool one = false;	/* image that all items load */
+	unsigned before = 0, samples = 1;
 };
 
 template <class Op>
-static Many<Op> many(const Op& a, const Op& b, Beside n) { return Many<Op>(a, b, n.items, n.coils); }
+static Many<Op> many(const Op& a, const Op& b, Beside n)
+{
+	Many<Op> all(a, b, n.items, n.coils);
+
+	all.one = n.one;
+	all.before = n.before;
+	all.samples = n.samples;
+	return all;
+}
 
 /* The same with a solver's sums in the store of the last coil (`Any::sums`). */
 template <class Op>
 static Many<Op> many(const Op& a, const Op& b, Beside n, const Last& last, cplx* q)
 {
-	Many<Op> all(a, b, n.items, n.coils);
+	Many<Op> all = many(a, b, n);
 
 	all.last = last;
 	all.q = q;
@@ -1244,7 +1254,8 @@ struct Any {
 
 #ifndef MRLANG_LINES_LIBRARY
 		const bool one = (compose::Place::OUTPUT == p.store.array) && (p.store.image == next.store.image);
-		const Beside beside = { one ? 1u : (unsigned)group.items, one ? (unsigned)group.items : 1u };
+		const Beside beside = { one ? 1u : (unsigned)group.items, one ? (unsigned)group.items : 1u,
+			!one && (side[0].p == other[0].p), side[1].adds, (unsigned)std::max(p.store.table.most, (int64_t)1) };
 #endif
 
 		const cplx scale = { p.scale[0], p.scale[1] };

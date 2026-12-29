@@ -198,6 +198,9 @@ struct Side {
 struct Nothing {
 
 	MRLANG_DEVICE double operator()(const cplx*, cplx&) const { return 0.; }
+	MRLANG_DEVICE bool full(cplx&) const { return true; }
+	MRLANG_DEVICE bool writes(void) const { return true; }
+	MRLANG_DEVICE unsigned adds(unsigned own) const { return own; }
 };
 
 /* The store that makes an answer whole: a solver's sums in it (`Ends`, lines.cuh).  `q`: where
@@ -207,6 +210,33 @@ struct Ending {
 	const Last& last;
 	cplx* q;
 	bool now;
+
+	/* The sums over the coils of a block, in its shared memory, so that an image is read and
+	 * written once and not for every coil: a thread stores the same places in the same order
+	 * for each.  Null: every coil adds to the image. */
+	cplx* sums = nullptr;
+	unsigned apart = 0, before = 0;	/* from a thread's sum to its next; whether the image counts */
+	bool first = false, whole = false;	/* coil */
+	mutable unsigned at = 0;
+
+	MRLANG_DEVICE bool writes(void) const { return (nullptr == sums) || whole; }
+
+	/* Takes a coil's value, and says whether it is now one for the image. */
+	MRLANG_DEVICE bool full(cplx& v) const
+	{
+		if (nullptr == sums)
+			return true;
+
+		cplx& sum = sums[apart * at++];
+
+		v = first ? v : cadd(sum, v);
+
+		if (!whole)
+			sum = v;
+
+		return whole;
+	}
+	MRLANG_DEVICE unsigned adds(unsigned own) const { return (nullptr != sums) ? before : own; }
 
 	MRLANG_DEVICE double operator()(const cplx* to, cplx& v) const { return now ? last((size_t)(to - q), v) : 0.; }
 	MRLANG_DEVICE void total(double sum, double* room, size_t block, unsigned tid, unsigned nthreads) const
@@ -288,9 +318,13 @@ struct AnyLine {
 			return 0.;
 
 		v = cmul(weigh(out.w, v, item, a, b, c), scale);
+
+		if (!end.full(v))
+			return 0.;
+
 		cplx* const to = out.p + out.at(a, b, c) + item * out.image;
 
-		v = out.adds ? cadd(*to, v) : v;
+		v = end.adds(out.adds) ? cadd(*to, v) : v;
 
 		const double sum = end(to, v);
 
@@ -521,12 +555,7 @@ struct Gathers {
 
 	/* No solver's sums here: with them the loop over the samples spills 1.6 KiB. */
 	template <class End>
-	MRLANG_DEVICE double store_then(cplx v, unsigned line, unsigned row, unsigned col, const End&) const
-	{
-		store(0, v, line, row, col);
-		return 0.;
-	}
-	MRLANG_DEVICE void store(size_t, cplx v, unsigned line, unsigned row, unsigned col) const
+	MRLANG_DEVICE double store_then(cplx v, unsigned line, unsigned row, unsigned col, const End& end) const
 	{
 		unsigned a = (1 == AX) ? row : line, b = (1 == AX) ? line : row, c = col;
 		unsigned& j = (0 == AX) ? a : b;
@@ -534,10 +563,11 @@ struct Gathers {
 		j -= f.out.from;
 
 		if (j >= f.out.n)
-			return;
+			return 0.;
 
 		const size_t which = t.which(a, b, c);
 		const int from = t.start[which], n = t.start[which + 1] - from;
+		const unsigned adds = end.adds(f.out.adds);
 
 		v = cmul(v, f.scale);
 
@@ -555,15 +585,18 @@ struct Gathers {
 				t.sample(from + (some ? done + (int)m : 0), x, y, z);
 				to[m] = f.out.p + f.out.at(x, y, z) + f.item * f.out.image;
 				u[m] = weigh(f.out.w, v, f.item, x, y, z);
-				was[m] = (0 != f.out.adds) ? *to[m] : czero();
+				was[m] = ((0 != adds) && end.writes()) ? *to[m] : czero();
 			}
 
 			MRLANG_UNROLL
 			for (unsigned m = 0; m < M; m++)
-				if (done + (int)m < n)
+				if ((done + (int)m < n) && end.full(u[m]))
 					*to[m] = cadd(was[m], u[m]);
 		}
+
+		return 0.;
 	}
+	MRLANG_DEVICE void store(size_t, cplx v, unsigned line, unsigned row, unsigned col) const { store_then(v, line, row, col, Nothing{}); }
 };
 
 /* A place of several samples is as many reads as a thread waits for at once. */
@@ -1417,7 +1450,30 @@ struct Many {
 	Last last;		/* what a solver wants of the store of the last coil, */
 	cplx* q = nullptr;	/* whose answer begins here */
 
-	MRLANG_DEVICE Ending end(unsigned coil) const { return { last, q, (nullptr != last.p) && (coil + 1 == coils) }; }
+	bool one = false;	/* whether all items load one image */
+	unsigned before = 0;	/* whether the answer is added to what the image holds */
+	unsigned samples = 1;	/* places of the image that a value goes to, at most */
+	size_t room = 0;	/* where a block's sums begin in its shared memory, 0: none */
+
+	MRLANG_DEVICE Ending end(unsigned coil, void* smem, unsigned tid, unsigned nthreads) const
+	{
+		const bool whole = coil + 1 == coils;
+		cplx* const sums = (0 != room) ? reinterpret_cast<cplx*>(static_cast<unsigned char*>(smem) + room) + tid : nullptr;
+
+		return { last, q, (nullptr != last.p) && whole, sums, nthreads, before, 0 == coil, whole };
+	}
+
+	/* The shared memory of a block of so many threads that takes `shared` for its pass and makes
+	 * so many values: with room for the sums over the coils, if they fit. */
+	size_t with_sums(size_t shared, size_t values, size_t threads)
+	{
+		const size_t from = (shared + 15) / 16 * 16, all = from + sizeof(cplx) * samples * ((values + threads - 1) / threads * threads);
+
+		static const char* const wanted = getenv("MRLANG_ANY_SUMS");	/* trial */
+
+		room = ((coils > 1) && ((nullptr == wanted) || ('0' != *wanted)) && (all <= MRLANG_LINES_SHARED)) ? from : 0;
+		return (0 != room) ? all : shared;
+	}
 
 	Many(Op first, Op second, unsigned items, unsigned coils) : a(first), b(second), items(items), coils(coils) { a.beside(b); }
 
@@ -1430,14 +1486,17 @@ struct Many {
 	}
 };
 
-/* Blocks with the same places of all items follow each other in a launch, so that they run at
- * the same time: an image that all coils load comes from the card's memory once and from its
- * cache for the others. */
+/* Which part of which item a block does.  Where all items load one image, blocks with the same
+ * places of all follow each other in a launch, so that they run at the same time: the image
+ * comes from the card's memory for the first and from its cache for the others.  Else an item
+ * follows the other: arrays of their own side by side cost 3 to 5 % (A40, 256^3). */
 struct Together {
 
 	unsigned item, x;	/* the block's item, and which one of its item's blocks along x it is */
 
-	MRLANG_DEVICE Together(unsigned block, unsigned items) : item(block % items), x(block / items) {}
+	template <class Op>
+	MRLANG_DEVICE Together(unsigned block, unsigned blocks, const Many<Op>& ops)
+		: item(ops.one ? block % ops.items : block / (blocks / ops.items)), x(ops.one ? block / ops.items : block % (blocks / ops.items)) {}
 };
 
 /* A matrix in the middle of a transform needs more registers than the transform, up to four images
@@ -1459,7 +1518,7 @@ template <class Op, class L>
 __global__ MRLANG_ANY_REGISTERS(Op, L) void any_strided_kernel(Geom m, L l, const cplx* table, Many<Op> ops, int fwd, unsigned T)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
-	const Together mine(blockIdx.x, ops.items);
+	const Together mine(blockIdx.x, gridDim.x, ops);
 
 	for (unsigned c = 0; c < ops.coils; c++) {
 
@@ -1468,7 +1527,7 @@ __global__ MRLANG_ANY_REGISTERS(Op, L) void any_strided_kernel(Geom m, L l, cons
 
 		const Op op = ops.item(mine.item + (size_t)c * ops.items);
 
-		strided_block(m, l, table, Finishing<Op>{ op, ops.end(c) }, 0 != fwd, T, reinterpret_cast<cplx*>(smem),
+		strided_block(m, l, table, Finishing<Op>{ op, ops.end(c, smem, threadIdx.x, blockDim.x) }, 0 != fwd, T, reinterpret_cast<cplx*>(smem),
 				mine.x, blockIdx.y, threadIdx.x, blockDim.x);
 	}
 }
@@ -1477,14 +1536,14 @@ template <class Op, class L>
 __global__ MRLANG_ANY_REGISTERS(Weighing, L) void any_round_kernel(Geom m, L l, const cplx* table, Many<Op> ops, unsigned T)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
-	const Together mine(blockIdx.x, ops.items);
+	const Together mine(blockIdx.x, gridDim.x, ops);
 
 	for (unsigned c = 0; c < ops.coils; c++) {
 
 		if (c > 0)
 			__syncthreads();
 
-		any_round_block(m, l, table, ops.item(mine.item + (size_t)c * ops.items), ops.end(c), T, reinterpret_cast<cplx*>(smem),
+		any_round_block(m, l, table, ops.item(mine.item + (size_t)c * ops.items), ops.end(c, smem, threadIdx.x, blockDim.x), T, reinterpret_cast<cplx*>(smem),
 				mine.x, blockIdx.y, threadIdx.x, blockDim.x);
 	}
 }
@@ -1493,7 +1552,7 @@ template <class Op, class L>
 __global__ MRLANG_ANY_REGISTERS(Op, L) void any_row_kernel(size_t rows, size_t plane, L l, const cplx* table, Many<Op> ops, int fwd, unsigned centred, unsigned T)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
-	const Together mine(blockIdx.x, ops.items);
+	const Together mine(blockIdx.x, gridDim.x, ops);
 
 	for (unsigned c = 0; c < ops.coils; c++) {
 
@@ -1642,7 +1701,7 @@ template <unsigned W, bool FORWARD>
 __global__ MRLANG_REGISTERS(Heavy) void any_side_kernel(Cube m, const cplx* table, const cplx* along, Many<AnySide> ops)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
-	const Together mine(blockIdx.x, ops.items);
+	const Together mine(blockIdx.x, gridDim.x, ops);
 
 	/* On the way in every item has a volume of its own. */
 	for (unsigned c = 0; c < (FORWARD ? 1 : ops.coils); c++) {
@@ -1652,7 +1711,7 @@ __global__ MRLANG_REGISTERS(Heavy) void any_side_kernel(Cube m, const cplx* tabl
 
 		const AnySide op = ops.item(mine.item + (size_t)c * ops.items);
 
-		cube_side<W, FORWARD>(m, table, along, Finishing<AnySide>{ op, ops.end(c) }, op.template between<FORWARD>(), reinterpret_cast<cplx*>(smem),
+		cube_side<W, FORWARD>(m, table, along, Finishing<AnySide>{ op, ops.end(c, smem, threadIdx.x, blockDim.x) }, op.template between<FORWARD>(), reinterpret_cast<cplx*>(smem),
 				mine.x, blockIdx.y, threadIdx.x, blockDim.x);
 	}
 }
@@ -1754,11 +1813,11 @@ __global__ void any_each_kernel(size_t places, Many<Op> ops)
 }
 
 template <class Op, class L>
-bool launch_any_strided(const Geom& m, L l, const Many<Op>& ops, cudaStream_t stream, size_t rows, bool fwd)
+bool launch_any_strided(const Geom& m, L l, const Many<Op>& given, cudaStream_t stream, size_t rows, bool fwd)
 {
 	static const Room room = room_of(any_strided_kernel<Op, L>);
-	const size_t many = rows * ops.items;
-	const Launch b(MRLANG_WHO, { l.P, m.nx, many, m.S_in, m.n_in, m.n_out, fwd, ops.coils }, PASS_STRIDED, l.P, 1, m.nx * many, room, stream);
+	const size_t many = rows * given.items;
+	const Launch b(MRLANG_WHO, { l.P, m.nx, many, m.S_in, m.n_in, m.n_out, fwd, given.coils }, PASS_STRIDED, l.P, 1, m.nx * many, room, stream);
 	const unsigned T = b.lines;
 	const cplx* table = twiddles(l.P);
 
@@ -1767,17 +1826,19 @@ bool launch_any_strided(const Geom& m, L l, const Many<Op>& ops, cudaStream_t st
 
 	l.bare = tune().bare;
 
-	const dim3 grid((unsigned)((m.nx + T - 1) / T) * ops.items, (unsigned)rows);
-	any_strided_kernel<Op, L><<<grid, b.threads, shared_of(l.P, T), stream>>>(m, l, table, ops, fwd ? 1 : 0, T);
+	Many<Op> ops = given;
+	const size_t shared = ops.with_sums(shared_of(l.P, T), (size_t)l.P * T, b.threads);
+	const dim3 grid((unsigned)((m.nx + T - 1) / T) * given.items, (unsigned)rows);
+	any_strided_kernel<Op, L><<<grid, b.threads, shared, stream>>>(m, l, table, ops, fwd ? 1 : 0, T);
 	return true;
 }
 
 template <class Op, class L>
-bool launch_any_round(const Geom& m, L l, const Many<Op>& ops, cudaStream_t stream, size_t rows)
+bool launch_any_round(const Geom& m, L l, const Many<Op>& given, cudaStream_t stream, size_t rows)
 {
 	static const Room room = room_of(any_round_kernel<Op, L>);
-	const size_t many = rows * ops.items;
-	const Launch b(MRLANG_WHO, { l.P, m.nx, many, m.S_in, m.n_in, m.n_out, ops.coils }, PASS_STRIDED, l.P, 1, m.nx * many, room, stream);
+	const size_t many = rows * given.items;
+	const Launch b(MRLANG_WHO, { l.P, m.nx, many, m.S_in, m.n_in, m.n_out, given.coils }, PASS_STRIDED, l.P, 1, m.nx * many, room, stream);
 	const unsigned T = b.lines;
 	const cplx* table = twiddles(l.P);
 
@@ -1786,8 +1847,10 @@ bool launch_any_round(const Geom& m, L l, const Many<Op>& ops, cudaStream_t stre
 
 	l.bare = tune().bare;
 
-	const dim3 grid((unsigned)((m.nx + T - 1) / T) * ops.items, (unsigned)rows);
-	any_round_kernel<Op, L><<<grid, b.threads, shared_of(l.P, T), stream>>>(m, l, table, ops, T);
+	Many<Op> ops = given;
+	const size_t shared = ops.with_sums(shared_of(l.P, T), (size_t)l.P * T, b.threads);
+	const dim3 grid((unsigned)((m.nx + T - 1) / T) * given.items, (unsigned)rows);
+	any_round_kernel<Op, L><<<grid, b.threads, shared, stream>>>(m, l, table, ops, T);
 	return true;
 }
 
@@ -1862,17 +1925,19 @@ bool pass_any_each(size_t places, const Many<Op>& ops, cudaStream_t stream)
 #ifdef MRLANG_LINES_CUBE
 
 template <unsigned W, bool FORWARD>
-bool launch_any_side(const Cube& m, const Many<AnySide>& ops, cudaStream_t stream)
+bool launch_any_side(const Cube& m, const Many<AnySide>& given, cudaStream_t stream)
 {
 	static const Room room = room_of(any_side_kernel<W, FORWARD>);
-	const size_t shared = shared_of(m.P[2], W);
+	Many<AnySide> ops = given;
+	const auto threads = cube_threads(m.P[2] * W, room);
+	const size_t shared = FORWARD ? shared_of(m.P[2], W) : ops.with_sums(shared_of(m.P[2], W), (size_t)m.P[2] * W, threads);
 	const cplx *table = twiddles(m.P[2]), *along = twiddles(m.P[1]);
 
 	if ((nullptr == table) || (nullptr == along)
 			|| (cudaSuccess != cudaFuncSetAttribute(any_side_kernel<W, FORWARD>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)shared)))
 		return false;
 
-	any_side_kernel<W, FORWARD><<<dim3(m.P[0] * ops.items, m.S), cube_threads(m.P[2] * W, room), shared, stream>>>(m, table, along, ops);
+	any_side_kernel<W, FORWARD><<<dim3(m.P[0] * ops.items, m.S), threads, shared, stream>>>(m, table, along, ops);
 	return true;
 }
 
