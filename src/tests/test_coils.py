@@ -88,6 +88,7 @@ def test_an_answer_in_slabs_is_added_to_what_is_there(coils, adds, monkeypatch):
     of its own where its kernel can add."""
     from mrlang import _apply, _stream
 
+    monkeypatch.setenv("MRLANG_COMPOSED", "0")  # passes go in no slabs
     g = torch.Generator().manual_seed(5)
     n = (8, 10, 12)
     maps = torch.randn(coils, *n, dtype=torch.complex64, generator=g)

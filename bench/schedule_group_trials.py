@@ -30,8 +30,17 @@ def portfolios(default, order):
     )
     forms = {n.partition(" / ")[0] for n in keep}
     alternate = next((n for n in order if n.partition(" / ")[0] not in forms), None)
+    # Protect the first two slots. Only diversify if all three are the
+    # same pass sequence, regardless of traversal width or grouping.
+    reserve = ranked.copy()
+    if len(ranked) == 3 and len({n.rsplit(" / ", 1)[0] for n in ranked}) == 1:
+        plan = default.rsplit(" / ", 1)[0]
+        reserve[2] = next(
+            (n for n in order if n.rsplit(" / ", 1)[0] != plan), ranked[2]
+        )
     return dict(
         ranked=ranked,
+        reserve=reserve,
         form=keep + [alternate] if alternate is not None else ranked,
         sequence=diverse(default, order, "sequence"),
         traversal=diverse(default, order, "traversal"),

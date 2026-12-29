@@ -3,7 +3,8 @@ name: tests
 on:
   pull_request:
     # A draft is built, and nvcc reads it; its tests run once it is marked as ready.
-    types: [opened, synchronize, reopened, ready_for_review]
+    # Closed: a run without jobs, which ends the one before it (`concurrency`).
+    types: [opened, synchronize, reopened, ready_for_review, closed]
     # What no test reads: the proofs have a workflow of their own.
     paths-ignore: [verification/**, docs/**, .github/workflows/formal-verification.yml]
   push:
@@ -15,7 +16,7 @@ permissions:
 
 # A push makes the run of the one before it needless; it leaves no files to anybody.
 concurrency:
-  group: tests-${{ github.ref }}
+  group: tests-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -24,6 +25,7 @@ jobs:
   # before is found by its content (`MRLANG_OBJECTS`: src/mrlang/_compile.py and
   # tools/objects.py), so a change compiles the kernels it changes and no others.
   libraries:
+    if: github.event.action != 'closed'
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -86,7 +88,7 @@ jobs:
   # we measure on: registers that leave room for fewer blocks, spill, stack.  A list to
   # read (issue 412, S3), no gate, as a change may trade one for another on purpose.
   machine-code:
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' && github.event.action != 'closed'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:

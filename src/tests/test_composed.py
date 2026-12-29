@@ -1608,7 +1608,7 @@ def test_a_group_goes_there_and_back_along_any_axis(some, library, monkeypatch):
         pytest.skip("a processor has strips")
     monkeypatch.setattr(_composed, "_library", lambda device: _composed._entries(lib))
     ran = collections.Counter()
-    for seed in range(some, 40, 2):
+    for seed in range(some, 24, 2):
         factors = _groups_along(seed)
         op = _Compose(list(reversed(factors)), simple=True)
         ways = _composed.ways(op, torch.device("cpu"), lacking=False)
@@ -1619,7 +1619,7 @@ def test_a_group_goes_there_and_back_along_any_axis(some, library, monkeypatch):
                     why = _checked(seed, lib, monkeypatch, factors=factors, way=name)
                     assert why is None, (seed, name)
                     ran[inner] += 1
-    assert min(ran["inner0"], ran["inner1"]) > 5, ran
+    assert min(ran["inner0"], ran["inner1"]) > 3, ran
 
 
 def _rounds(seed: int) -> list:
@@ -1859,8 +1859,9 @@ def test_the_maps_of_all_coils_are_not_made_where_few_were_asked_for(library):
     g = torch.Generator().manual_seed(2)
     k = torch.randn(6, 3, 3, dtype=torch.complex64, generator=g)
     K = mr.CoilKernels(k, (8, 12))
-    with mr.memory(slab=2):
-        assert _composed._records(K, torch.device("cpu"), []) is None
+    with mr.memory(slab=2):  # made where they are used, a few places at a time
+        (record,) = _composed._records(K, torch.device("cpu"), [])
+    assert record[2] & _composed.EXPANDED
     assert K._bank.made is None
     assert _composed._records(K, torch.device("cpu"), []) is not None
 

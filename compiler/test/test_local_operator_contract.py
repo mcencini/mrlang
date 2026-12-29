@@ -1,6 +1,6 @@
 """Small independent local/sparse operator oracle and current native comparison.
 
-Exact complex-integer examples avoid rounding ambiguity. The generic cases
+Exact dyadic complex examples avoid rounding ambiguity. The generic cases
 are a future #287/#288 semantic reference, not an implementation of new GPU
 passes. The periodic gradient/normal subset runs the actual existing C++
 Near/Laplacian helpers from runtime/common/differences.h.
@@ -151,6 +151,62 @@ def gradient_rows(shape, axes, scales):
     ]
 
 
+def face_gradient(shape, periodic, active, scales):
+    """One row per positive face. Omit flux if either endpoint is absent."""
+    modes = tuple(
+        "periodic" if axis in periodic else "zero" for axis in range(len(shape))
+    )
+    rows = []
+    for p, terms, _ in gradient_rows(shape, range(len(shape)), scales):
+        delta, _ = terms[0]
+        q = bound(tuple(i + d for i, d in zip(p, delta, strict=True)), shape, modes)
+        rows.append((p, terms, p in active and q in active))
+    return edges(shape, modes, rows, active)
+
+
+def flux_at(shape, periodic, active, scales, field, weights, cubic, owned):
+    """Independent two-sided gather with weight indexed by the positive face owner."""
+    result = {}
+    for p in owned:
+        total = 0j
+        if p in active:
+            for a, scale in enumerate(scales):
+                for sign in (-1, 1):
+                    coord = list(p)
+                    coord[a] += sign
+                    if a in periodic:
+                        coord[a] %= shape[a]
+                    q = tuple(coord)
+                    if q not in active:
+                        continue
+                    w = weights[a, p if sign > 0 else q]
+                    d = scale * (field[p] - field[q])
+                    if cubic:
+                        w += d.real**2 + d.imag**2
+                    total += scale * w * d
+        result[p] = total
+    return result
+
+
+def flux_jvp(entries, x, dx, weights, dw, cubic):
+    """Real directional derivative of D.H ((w + |Dx|^2) Dx) or D.H w Dx."""
+    d = apply_edges(entries, x, len(weights))
+    tangent = apply_edges(entries, dx, len(weights))
+    flux = []
+    for g, dg, w, step in zip(d, tangent, weights, dw, strict=True):
+        if cubic:
+            w += (g.conjugate() * g).real
+            step += 2 * (g.conjugate() * dg).real
+        flux.append(w * dg + step * g)
+    return adjoint_edges(entries, flux, len(x))
+
+
+def reach(entries, owned):
+    """One D.H D step, from requested output columns back to input columns."""
+    rows = {i for i, j, _ in entries if j in owned}
+    return {j for i, j, _ in entries if i in rows}
+
+
 NATIVE = r"""
 #include "runtime/common/differences.h"
 #include <iostream>
@@ -254,6 +310,129 @@ class LocalOperatorContract(unittest.TestCase):
         different = edges(shape, ("clamp", "clamp"), rows, allowed)
         self.assertEqual(different, [(0, 0, 2), (0, 1, -2)])
         self.assertEqual(apply_edges(different, [3j, 1j], 1), [4j])
+
+    def test_masked_flux_and_joint_linearization(self):
+        rng = random.Random(SEED)
+        for rank, cubic in itertools.product((2, 3), (False, True)):
+            for _ in range(32):
+                self.check_flux(rng, rank, cubic)
+
+    def check_flux(self, rng, rank, cubic):
+        shape = tuple(rng.randrange(1, 6) for _ in range(rank))
+        grid = points(shape)
+        periodic = {a for a in range(rank) if rng.randrange(2)}
+        scales = [rng.choice((0.5, 1, 2)) for _ in shape]
+        active = {p for p in grid if rng.randrange(4)}
+        entries = face_gradient(shape, periodic, active, scales)
+        faces = list(itertools.product(range(rank), grid))
+        w = [rng.randrange(4) for _ in faces]
+        dw = [rng.randrange(-2, 3) for _ in faces]
+        x, dx, y = ([small_complex(rng) for _ in grid] for _ in range(3))
+
+        def direct_flux(t):
+            field = {p: v + t * dv for p, v, dv in zip(grid, x, dx, strict=True)}
+            weights = {f: v + t * dv for f, v, dv in zip(faces, w, dw, strict=True)}
+            return list(
+                flux_at(
+                    shape, periodic, active, scales, field, weights, cubic, grid
+                ).values()
+            )
+
+        d = apply_edges(entries, x, len(w))
+        flux = [
+            (v + ((g.conjugate() * g).real if cubic else 0)) * g
+            for v, g in zip(w, d, strict=True)
+        ]
+        result = adjoint_edges(entries, flux, len(x))
+        self.assertEqual(result, direct_flux(0))
+        self.assertEqual(sum(result), 0)
+        self.assertGreaterEqual(inner(x, result).real, 0)
+        # The joint perturbation is at most cubic. The centered
+        # five-point derivative therefore has no truncation error.
+        tangent = flux_jvp(entries, x, dx, w, dw, cubic)
+        samples = [direct_flux(t) for t in (-2, -1, 1, 2)]
+        self.assertEqual(
+            tangent,
+            [
+                (a - 8 * b + 8 * c - d2) / 12
+                for a, b, c, d2 in zip(*samples, strict=True)
+            ],
+        )
+        # State derivative is self-adjoint over the reals. The
+        # coefficient cotangent must be real even for complex fields.
+        back = flux_jvp(entries, x, y, w, [0] * len(w), cubic)
+        dy = apply_edges(entries, y, len(w))
+        grad = [(g.conjugate() * h).real for g, h in zip(d, dy, strict=True)]
+        self.assertEqual(inner(y, tangent).real, inner(back, dx).real + inner(grad, dw))
+
+    def test_face_weights_are_not_a_pointwise_multiplier(self):
+        grid = points((1, 3))
+        active = set(grid)
+        entries = face_gradient((1, 3), set(), active, [1, 1])
+        x = [0, 1, 2]
+        d = apply_edges(entries, x, 6)
+        weights = [0, 0, 0, 1, 3, 7]
+        weighted = [a * b for a, b in zip(weights, d, strict=True)]
+        self.assertEqual(adjoint_edges(entries, weighted, 3), [-1, -2, 3])
+        # Every pointwise multiple of the unweighted normal is zero here.
+        self.assertEqual(adjoint_edges(entries, d, 3)[1], 0)
+        # Removing the middle voxel closes both faces. Zero-filling it
+        # while leaving those faces open would still penalize its neighbours.
+        masked = face_gradient((1, 3), set(), active - {grid[1]}, [1, 1])
+        self.assertEqual(masked, [])
+        # Two distinct periodic faces connect the same pair on a short axis.
+        tiny = face_gradient((2,), {0}, {(0,), (1,)}, [1])
+        self.assertEqual(apply_edges(tiny, [0, 1], 2), [1, -1])
+        self.assertEqual(adjoint_edges(tiny, [1, -3], 2), [-4, 4])
+        # A trainable zero still has a coefficient derivative.
+        self.assertEqual(
+            flux_jvp(tiny, [0, 1j], [0, 0], [0, 0], [1, 0], False), [-1j, 1j]
+        )
+
+    def test_two_step_halo_and_owner_accumulation(self):
+        shape = (5, 3)
+        grid = points(shape)
+        active = set(grid) - {(1, 1)}
+        periodic, scales = {0}, [2, 1]
+        entries = face_gradient(shape, periodic, active, scales)
+        weights = {(a, p): 1 + sum(p) + a for a in range(2) for p in grid}
+        field = {p: complex(i, i % 3) for i, p in enumerate(grid)}
+
+        def step(values, owned):
+            return flux_at(
+                shape, periodic, active, scales, values, weights, False, owned
+            )
+
+        one = step(field, grid)
+        two = step(one, grid)
+        tiled = {}
+        merged = [0j] * len(grid)
+        for axis_index in range(shape[0]):
+            owned = {i for i, p in enumerate(grid) if p[0] == axis_index}
+            middle = reach(entries, owned)
+            sources = reach(entries, middle)
+            if axis_index == 0:
+                self.assertIn(grid.index((4, 0)), middle)
+                self.assertIn(grid.index((3, 0)), sources - middle)
+                self.assertNotIn(grid.index((1, 1)), sources)
+                with self.assertRaises(KeyError):
+                    step(
+                        {grid[i]: field[grid[i]] for i in middle},
+                        [grid[i] for i in middle],
+                    )
+            # Only the gathered two-step input halo is available to this tile.
+            local = {grid[i]: field[grid[i]] for i in sources}
+            inside = step(local, [grid[i] for i in middle])
+            tiled.update(step(inside, [grid[i] for i in owned]))
+            # Partition D by positive-face owner and add both endpoint
+            # contributions, including remote columns of the transpose.
+            part = [e for e in entries if e[0] % len(grid) in owned]
+            diff = apply_edges(part, list(field.values()), len(weights))
+            flux = [w * d for w, d in zip(weights.values(), diff, strict=True)]
+            for j, v in enumerate(adjoint_edges(part, flux, len(grid))):
+                merged[j] += v
+        self.assertEqual(tiled, two)
+        self.assertEqual(merged, list(one.values()))
 
     @unittest.skipUnless(COMPILER and os.name == "posix", "requires POSIX g++")
     def test_existing_periodic_native_gradient_and_normal(self):

@@ -105,4 +105,16 @@ class BudgetReplay(unittest.TestCase):
         self.assertIn("| Reference | 1 | 3 |", text)
         self.assertIn("| Unrestricted | 1 | 4 |", text)
         self.assertIn("| 0 bytes | 0 |", text)
-        self.assertIn("| Rules | 0/1 (300.0%) | 0/1 (300.0%) | — | — |", text)
+        self.assertIn(
+            "| Rules | 0/1 (300.0%) | 0/1 (300.0%) | 0/1 (300.0%) | — | — |", text
+        )
+
+    def test_one_percent_uses_integer_bytes(self):
+        record = measured()
+        record["reference"]["peak_bytes"] = 199
+        record["candidates"][1]["peak_bytes"] = 200
+        record["candidates"][2]["peak_bytes"] = 201
+        case = report(SUITE, [record])["cases"][0]
+        self.assertEqual(case["reference_cap"]["count"], 2)
+        self.assertEqual(case["one_percent"]["cap_bytes"], 200)
+        self.assertEqual(case["one_percent"]["count"], 3)

@@ -19,12 +19,14 @@ static std::vector<Factor> given;
 static std::vector<Candidate> found;
 static Limits limits;
 static bool short_ones(int64_t n, int) { return n <= 64; }
-static bool few(int64_t n, int64_t images) { return n * images <= 512; }
+static bool few(int64_t n, int64_t images, int) { return n * images <= 512; }
 extern "C" {
 // A processor's limits, a card's, or those of a machine with fewer kernels.
 void of(int which) {
-  if (which == 0) limits = {64, 4, short_ones, few, nullptr, true, true, false};
+  if (which == 0) limits = {64, 4, short_ones, few, nullptr, true, true};
+  if (which == 0) limits.made = true;
   if (which == 1) limits = {64, 4, short_ones, few, any_cut, false, false, true};
+  if (which == 1) limits.groups = true;
   if (which == 2) limits = {4, 1, short_ones, nullptr, nullptr};
 }
 void *mrlang_lines_any(const Factor *f, int64_t count, int64_t *, const char **why) {
