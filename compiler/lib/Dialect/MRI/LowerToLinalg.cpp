@@ -19,6 +19,7 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Math/IR/Math.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Dialect/Utils/StructuredOpsUtils.h"
 #include "mlir/Pass/PassRegistry.h"
@@ -1127,35 +1128,70 @@ Data emitDwt(OpBuilder &b, Location loc, DwtOp op, Data x, bool adjoint) {
   return Data(generic.getResult(0), sizes);
 }
 
+stencil::Boundary stencilBoundary(StencilOp op, unsigned axis) {
+  if (op.getPeriodic()[axis])
+    return stencil::Boundary::Periodic;
+  auto clamp = op.getClamp();
+  return clamp && (*clamp)[axis] ? stencil::Boundary::Clamp
+                                 : stencil::Boundary::Zero;
+}
+
 /// Keep periodic steps in [0,n) and zero-exterior steps in [-n,n].
 int64_t stencilStep(StencilOp op, size_t term, unsigned axis,
                     stencil::Direction direction) {
   auto grid = op.getType().getCodomain();
   int64_t n = grid.getDimSize(axis);
-  bool wraps = op.getPeriodic()[axis];
-  auto mode = wraps ? stencil::Boundary::Periodic : stencil::Boundary::Zero;
+  auto mode = stencilBoundary(op, axis);
+  if (mode == stencil::Boundary::Clamp && n == 1)
+    return 0;
   int64_t delta = op.getOffsets()[term * grid.getRank() + axis];
   int64_t d = stencil::displacement(delta, n, mode, direction);
-  return wraps && d < 0 ? d + n : d;
+  return mode == stencil::Boundary::Periodic && d < 0 ? d + n : d;
 }
 
 /// Even for an absent term, speculative extracts need valid coordinates.
 Value offsetIndex(OpBuilder &b, Location loc, Value i, int64_t n, Value d,
-                  bool periodic, Value &valid) {
+                  stencil::Boundary mode, Value &valid) {
   Value extent = b.create<arith::ConstantIndexOp>(loc, n);
   Value shifted = b.create<arith::AddIOp>(loc, i, d);
   // A negative shift past zero also fails this unsigned comparison.
   Value inside = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ult,
                                          shifted, extent);
   Value other;
-  if (periodic) {
+  if (mode == stencil::Boundary::Periodic) {
     other = b.create<arith::SubIOp>(loc, shifted, extent);
+  } else if (mode == stencil::Boundary::Clamp) {
+    Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
+    Value last = b.create<arith::ConstantIndexOp>(loc, n - 1);
+    Value left = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, d, zero);
+    other = b.create<arith::SelectOp>(loc, left, zero, last);
   } else {
     other = b.create<arith::ConstantIndexOp>(loc, 0);
     valid = valid ? b.create<arith::AndIOp>(loc, valid, inside).getResult()
                   : inside;
   }
   return b.create<arith::SelectOp>(loc, inside, shifted, other);
+}
+
+/// Half-open preimage of a single clamped coordinate i. The reversed
+/// displacement d gives an ordinary singleton or empty interval. At the
+/// endpoint that was clamped, extend it to include every aliased source.
+std::pair<Value, Value> clampPreimage(OpBuilder &b, Location l, Value i,
+                                      int64_t n, int64_t d) {
+  auto index = [&](int64_t v) { return b.create<arith::ConstantIndexOp>(l, v); };
+  Value shifted = b.create<arith::AddIOp>(l, i, index(d));
+  Value inside = b.create<arith::CmpIOp>(l, arith::CmpIPredicate::ult,
+                                         shifted, index(n));
+  Value first = b.create<arith::SelectOp>(l, inside, shifted, index(d > 0 ? n : 0));
+  Value next = b.create<arith::AddIOp>(l, shifted, index(1));
+  Value end = b.create<arith::SelectOp>(l, inside, next, first);
+  Value edge = b.create<arith::CmpIOp>(l, arith::CmpIPredicate::eq, i,
+                                       index(d > 0 ? 0 : n - 1));
+  if (d > 0)
+    first = b.create<arith::SelectOp>(l, edge, index(0), first);
+  else
+    end = b.create<arith::SelectOp>(l, edge, index(n), end);
+  return {first, end};
 }
 
 /// Adjoint by the coefficients. Keep one parallel dimension per term,
@@ -1201,7 +1237,7 @@ Data emitStencilWeights(OpBuilder &b, Location loc, StencilOp op, Data y) {
           }
           Value i = nb.create<linalg::IndexOp>(l, a + 1);
           from.push_back(offsetIndex(nb, l, i, grid.getDimSize(a), step,
-                                     op.getPeriodic()[a], valid));
+                                     stencilBoundary(op, a), valid));
         }
         Value v = nb.create<tensor::ExtractOp>(l, op.getGiven(), from);
         Value term = emitProduct(nb, l, v, args[0], grid.getElementType(), true);
@@ -1232,7 +1268,6 @@ Data emitStencil(OpBuilder &b, Location loc, StencilOp op, Data x, bool adjoint)
                            : stencil::Direction::Forward;
   bool varying = cast<RankedTensorType>(weights.getType()).getRank() > 1;
   auto offsets = op.getOffsets();
-  auto periodic = op.getPeriodic();
   if (op.getByWeights())
     x.sizes = tensor::getMixedSizes(b, loc, field);
   refine(b, x.sizes, grid);
@@ -1247,31 +1282,51 @@ Data emitStencil(OpBuilder &b, Location loc, StencilOp op, Data x, bool adjoint)
           point.push_back(nb.create<linalg::IndexOp>(l, a));
         Value sum = emitZero(nb, l, elem);
         for (size_t t = 0; t < offsets.size() / rank; ++t) {
-          SmallVector<Value> from;
+          SmallVector<Value> from(point), lower, upper, steps;
+          SmallVector<unsigned> axes;
           Value valid;
+          bool empty = false;
           for (unsigned a = 0; a < rank; ++a) {
             int64_t n = grid.getDimSize(a);
             int64_t d = stencilStep(op, t, a, direction);
-            if (d == n || d == -n)
+            if (!d)
+              continue;
+            auto mode = stencilBoundary(op, a);
+            if (mode == stencil::Boundary::Zero && (d == n || d == -n)) {
+              empty = true;
               break;
-            Value i = point[a];
-            if (d)
-              i = offsetIndex(nb, l, i, n, nb.create<arith::ConstantIndexOp>(l, d),
-                              periodic[a], valid);
-            from.push_back(i);
+            }
+            if (adjoint && mode == stencil::Boundary::Clamp) {
+              auto bounds = clampPreimage(nb, l, point[a], n, d);
+              axes.push_back(a);
+              lower.push_back(bounds.first);
+              upper.push_back(bounds.second);
+              steps.push_back(nb.create<arith::ConstantIndexOp>(l, 1));
+            } else {
+              Value step = nb.create<arith::ConstantIndexOp>(l, d);
+              from[a] = offsetIndex(nb, l, point[a], n, step, mode, valid);
+            }
           }
-          if (from.size() != rank)
+          if (empty)
             continue;
-          SmallVector<Value> at{nb.create<arith::ConstantIndexOp>(l, t)};
-          if (varying)
-            llvm::append_range(at, adjoint ? from : point);
-          Value w = nb.create<tensor::ExtractOp>(l, weights, at);
-          Value v = nb.create<tensor::ExtractOp>(l, field, from);
-          Value term = emitProduct(nb, l, w, v, elem, adjoint);
-          Value next = emitSum(nb, l, sum, term, elem);
-          // Skip the contribution itself, even if a dummy load read a NaN.
-          sum = valid ? nb.create<arith::SelectOp>(l, valid, next, sum).getResult()
-                      : next;
+          // With no shifted clamp axes the body is emitted once, as before.
+          auto accumulate = [&](OpBuilder &body, Location where, ValueRange ivs,
+                                ValueRange acc) -> scf::ValueVector {
+            for (auto [axis, iv] : llvm::zip(axes, ivs))
+              from[axis] = iv;
+            SmallVector<Value> at{body.create<arith::ConstantIndexOp>(where, t)};
+            if (varying)
+              llvm::append_range(at, adjoint ? from : point);
+            Value w = body.create<tensor::ExtractOp>(where, weights, at);
+            Value v = body.create<tensor::ExtractOp>(where, field, from);
+            Value term = emitProduct(body, where, w, v, elem, adjoint);
+            Value next = emitSum(body, where, acc[0], term, elem);
+            if (valid)
+              next = body.create<arith::SelectOp>(where, valid, next, acc[0]);
+            return {next};
+          };
+          sum = scf::buildLoopNest(nb, l, lower, upper, steps, ValueRange{sum},
+                                   accumulate).results.front();
         }
         nb.create<linalg::YieldOp>(l, sum);
       });
@@ -1981,7 +2036,7 @@ struct LowerToLinalgPass
   void getDependentDialects(DialectRegistry &registry) const override {
     registry.insert<linalg::LinalgDialect, tensor::TensorDialect,
                     arith::ArithDialect, complex::ComplexDialect,
-                    math::MathDialect>();
+                    math::MathDialect, scf::SCFDialect>();
   }
 
   void runOnOperation() override {

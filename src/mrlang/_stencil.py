@@ -30,6 +30,7 @@ class _Spec(NamedTuple):
     weight_dtype: torch.dtype
     offsets: tuple[tuple[int, ...], ...]
     periodic: tuple[bool, ...]
+    clamp: tuple[bool, ...]
 
 
 def _offset(d):
@@ -47,12 +48,14 @@ def stencil(
     offsets: Sequence[Sequence[int]],
     periodic: Sequence[bool],
     *,
+    clamp: Sequence[bool] | None = None,
     adjoint: bool = False,
 ) -> torch.Tensor:
     """Sum weights[t,p] * field[p + offsets[t]], or apply the field adjoint.
 
-    A false axis flag means zero exterior. Give one weight per term, or
-    one per term and output point. Uses the CPU compiler with MRLANG_JIT=1.
+    Nonperiodic axes use zero exterior unless their clamp flag is true.
+    Give one weight per term, or one per term and output point.
+    Uses the CPU compiler with MRLANG_JIT=1.
     Both arguments support PyTorch derivatives.
     """
     for x in (field, weights):
@@ -71,10 +74,17 @@ def stencil(
         raise ValueError("give one or more full-rank offsets")
     if len(flags) != field.ndim or any(not isinstance(p, bool) for p in flags):
         raise ValueError("give one boolean periodic flag per grid axis")
+    edges = tuple(clamp) if clamp is not None else (False,) * field.ndim
+    if len(edges) != field.ndim or any(not isinstance(p, bool) for p in edges):
+        raise ValueError("give one boolean clamp flag per grid axis")
+    if any(wrap and edge for wrap, edge in zip(flags, edges, strict=True)):
+        raise ValueError("an axis cannot be both periodic and clamped")
     shape = tuple(field.shape)
     if weights.shape not in ((len(shifts),), (len(shifts), *shape)):
         raise ValueError("weights must have shape (terms,) or (terms, *grid)")
-    spec = _Spec(shape, field.dtype, tuple(weights.shape), weights.dtype, shifts, flags)
+    spec = _Spec(
+        shape, field.dtype, tuple(weights.shape), weights.dtype, shifts, flags, edges
+    )
     if adjoint:
         return _Apply.apply(spec, None, weights, field)
     return _Apply.apply(spec, field, weights, None)
@@ -92,6 +102,10 @@ def _form(spec, missing):
     by = "by_weights, " if missing == 1 else ""
     shifts = ", ".join(str(d) for row in spec.offsets for d in row)
     flags = ", ".join(str(p).lower() for p in spec.periodic)
+    clamp = ""
+    if any(spec.clamp):
+        edges = ", ".join(str(p).lower() for p in spec.clamp)
+        clamp = f", clamp = array<i1: {edges}>"
     op = f"!mri.linop<{domain} -> {grid}>"
     before, after = (domain, grid) if missing == 2 else (grid, domain)
     tin, given, out = (t.replace("tensor", "memref") for t in (before, fixed, after))
@@ -100,7 +114,7 @@ def _form(spec, missing):
         f"  %x = bufferization.to_tensor %a restrict : {tin}",
         f"  %v = bufferization.to_tensor %b restrict : {given}",
         f"  %s = mri.stencil %v {{{by}offsets = array<i64: {shifts}>, "
-        f"periodic = array<i1: {flags}>}} : {fixed} as {op}",
+        f"periodic = array<i1: {flags}>{clamp}}} : {fixed} as {op}",
     ]
     name = "%s"
     if missing != 2:

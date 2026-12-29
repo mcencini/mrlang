@@ -202,10 +202,21 @@ axis has zero exterior and the second wraps.
 ```
 
 At output point `p`, term `t` reads `x[p + offset[t]]` and multiplies it
-by `w[t,p]`. A rank-one weight tensor supplies `w[t]` everywhere. The
-adjoint gathers from `q = p - offset[t]` with the conjugate of `w[t,q]`.
-A term that crosses a zero boundary contributes nothing, even when a
-speculative in-bounds load would encounter a NaN. Ordered terms may repeat.
+by `w[t,p]`. A rank-one weight tensor supplies `w[t]` everywhere. On
+periodic and zero-exterior axes the adjoint gathers from
+`q = p - offset[t]` with the conjugate of `w[t,q]`. A term that crosses
+a zero boundary contributes nothing, even when a speculative in-bounds
+load would encounter a NaN. Ordered terms may repeat.
+
+The optional `clamp = array<i1: true, false>` in this example would
+extend the first and last row by their nearest endpoint. A clamped axis
+must have its periodic flag off. In the field adjoint a clamped endpoint
+can receive multiple contributions. For each shifted clamp axis the
+compiler finds the half-open interval of source coordinates mapping to
+the requested coordinate. Nested SCF loops sum over their Cartesian
+product, including the empty case, using the coefficient at each original
+point. This keeps the outer gather parallel and avoids scatter writes.
+A large offset can concentrate a whole axis of work at one endpoint.
 
 The verifier requires positive static extents, complete signed 64-bit offset
 vectors, one explicit boundary flag per axis, and f32 or f64 components.
@@ -213,7 +224,7 @@ Weights match either the field or its real component. Both directions use
 the same bounded displacement calculation as tile analysis. Each application
 generates one parallel Linalg gather with the term list expanded in its body.
 Code size therefore grows with the number of terms and axes. This lowering
-does not yet handle clamp preimages, channel mixing or dynamic shapes.
+does not yet handle channel mixing or dynamic shapes.
 
 Run `pytest compiler/test/test_stencil_lowering.py` with the compiler built.
 The CPU test compares generated forward, adjoint and normal products to
@@ -238,7 +249,8 @@ Applying `%j` to weight perturbations uses the forward gather. Applying
 its `mri.adjoint` to an output cotangent `y` gives each coefficient's
 contribution `conj(x[p + offset[t]]) * y[p]`. Real weights retain only
 the real part under the real inner product. Zero-exterior terms outside
-the grid contribute zero. A spatial coefficient receives its own value
+the grid contribute zero. Clamped axes use the forward clamped coordinate
+of the fixed field. A spatial coefficient receives its own value
 at each point. A shared coefficient sums across all grid axes. Duplicate
 offsets still represent distinct parameters.
 
@@ -271,6 +283,10 @@ y = stencil(x, w, offsets, periodic)
 dx, dw = torch.autograd.grad(y.abs().square().sum(), (x, w))
 back = stencil(y, w, offsets, periodic, adjoint=True)
 ```
+
+Pass `clamp=[True, False]` to both calls to repeat the nearest row
+instead of using zero exterior on the first axis. Omitting `clamp` keeps
+the original boundary behavior on all axes.
 
 Weights have shape `(terms,)` or `(terms, *x.shape)`. Grid and weight
 shapes, types, offsets and boundary flags specialize the compiled form.
