@@ -569,7 +569,11 @@ def chosen(op: LinearOperator, device: torch.device, dtype) -> Composed | None:
     key = "composed", device
     if key not in op._kept:
         op._kept[key] = None
-        if _apart(op, device) and isinstance(found := composed(op, device), Composed):
+        if _apart(op, device) or device.type == "cpu":
+            found = composed(op, device)
+        else:
+            found = None
+        if isinstance(found, Composed):
             if _faster(op, found, device):
                 op._kept[key] = found
             else:
