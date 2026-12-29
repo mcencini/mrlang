@@ -952,17 +952,42 @@ struct Cpu : Passes<Cpu> {
     });
   }
 
+  /// `count` entries, every `s`-th from `at` on: where they are, and how far apart.
+  static std::pair<const cx *, int64_t> row(const cx *p, int64_t at, int64_t, int64_t s, cx *) {
+    return {p + at, s};
+  }
+  static std::pair<const cx *, int64_t> row(const Packed &p, int64_t at, int64_t count, int64_t s,
+                                            cx *room) {
+    if (s != 1) {
+      for (int64_t i = 0; i < count; ++i)
+        room[i] = p[at + i * s];
+      return {room, 1};
+    }
+    const int64_t from = p.first + at, to = from + count;
+    for (int64_t i = from, end; i < to; i = end) { // of one unit each
+      end = std::min(to, (i / Stored::RUN + 1) * Stored::RUN);
+      const float unit = p.units[i / Stored::RUN];
+      const Half *const h = p.p;
+      cx *const into = room - from;
+#pragma omp simd
+      for (int64_t j = i; j < end; ++j)
+        into[j] = {real(unit * widen(h[j].x)), real(unit * widen(h[j].y))};
+    }
+    return {room, 1};
+  }
+
   /// z = the derivative of the shrinkage by t, applied to z:
   /// (1 - c) z + c p <p, z> / |p|^2 with c = t / |w| where |w| > t, and zero
   /// elsewhere.  p is the shrinkage's argument w, or, with `lift` = t, what it
   /// returned, which is as long as w less t.  To `slot`, unless negative, the
   /// derivative by t of Re <z, the shrunk w>, for z as given.  With `rest`, z less the
   /// derivative applied to it.
-  void tangent(void *z_, void *point_, double t, double lift, const Layout &l, int slot,
+  /// `point`: a pointer, or `Packed`.
+  template <class P>
+  void tangent(void *z_, P point, double t, double lift, const Layout &l, int slot,
                bool rest = false) {
     flush();
     auto *z = static_cast<real *>(z_);
-    auto *p = static_cast<const real *>(point_);
     const real tf = static_cast<real>(t), more = static_cast<real>(lift);
     const int64_t pieces = (l.kept[1] + RUN - 1) / RUN, all = l.kept[0] * pieces;
     double total = 0;
@@ -972,13 +997,19 @@ struct Cpu : Passes<Cpu> {
       const int64_t at = k / pieces * l.kept_stride[0] + from * s;
       const int64_t count = std::min(RUN, l.kept[1] - from);
       real m[RUN], d[RUN], sum = 0;
+      // What is unpacked for the sums stays for the result, of so many directions.
+      constexpr int KEPT = 6;
+      cx room[KEPT + 1][RUN];
+      int n = 0;
       std::fill_n(m, count, real(0));
       std::fill_n(d, count, real(0));
       joint(l, [&](int64_t o) {
+        const auto [q, by] = row(point, at + o, count, s, room[std::min(n++, KEPT)]);
+        const real *const p = reinterpret_cast<const real *>(q);
         for (int64_t i = 0; i < count; ++i) {
-          const int64_t j = 2 * (at + o + i * s);
-          m[i] += p[j] * p[j] + p[j + 1] * p[j + 1];
-          d[i] += p[j] * z[j] + p[j + 1] * z[j + 1];
+          const int64_t j = 2 * (at + o + i * s), k = 2 * i * by;
+          m[i] += p[k] * p[k] + p[k + 1] * p[k + 1];
+          d[i] += p[k] * z[j] + p[k + 1] * z[j + 1];
         }
       });
       real by[RUN];
@@ -996,11 +1027,17 @@ struct Cpu : Passes<Cpu> {
         m[i] = rest ? m[i] : 1 - m[i];
       }
       total -= sum;
+      n = 0;
       joint(l, [&](int64_t o) {
+        const bool there = std::is_same_v<P, Packed> && n < KEPT;
+        cx *const own = room[std::min(n++, KEPT)];
+        const auto [q, by] = there ? std::pair<const cx *, int64_t>{own, 1}
+                                   : row(point, at + o, count, s, own);
+        const real *const p = reinterpret_cast<const real *>(q);
         for (int64_t i = 0; i < count; ++i) {
-          const int64_t j = 2 * (at + o + i * s);
-          z[j] = m[i] * z[j] + d[i] * p[j];
-          z[j + 1] = m[i] * z[j + 1] + d[i] * p[j + 1];
+          const int64_t j = 2 * (at + o + i * s), k = 2 * i * by;
+          z[j] = m[i] * z[j] + d[i] * p[k];
+          z[j + 1] = m[i] * z[j + 1] + d[i] * p[k + 1];
         }
       });
     }

@@ -9,7 +9,7 @@ Needs ``pip install build wheel``.
 
 Where LIBDIR hold libraries for NVIDIA cards (``*_cuda.so``), they go into a
 second wheel, mrlang-cuda (src/cuda/), which ``mrlang[cuda]`` installs, and the
-generated line kernels into a third, mrlang-cuda-lines (src/cuda_lines/), which
+generated kernels into a third, mrlang-cuda-lines (src/cuda_lines/), which
 that brings: one wheel with everything is larger than PyPI takes.  A library of more
 than half that goes in packed (mrlang/_packed.py): its kernels repeat each other over
 longer distances than a wheel's own compression sees.
@@ -55,7 +55,7 @@ LARGE = 16 << 20
 #: The packages of the libraries for NVIDIA cards, in src/, and what those of the
 #: second are called.
 CARDS = "cuda", "cuda_lines"
-LINES = "lines_", "callbacks_"
+SECOND = "lines_", "callbacks_", "kernels_"
 
 
 def put(library: pathlib.Path, folder: pathlib.Path) -> None:
@@ -155,11 +155,11 @@ def main() -> None:
                 # Import libraries (.lib) only serve to link; they stay out.
                 packed = path.with_name(path.name + ".xz").is_file()
                 if path.name.endswith("_cuda.so") and not packed:
-                    folder = cards[path.name.startswith(LINES)]
+                    folder = cards[path.name.startswith(SECOND)]
                     put(path, folder)
                 elif path.name.endswith("_cuda.so.xz"):  # of a checkout
                     # Always the packed one: a library beside it may be older.
-                    shutil.copy(path, cards[path.name.startswith(LINES)] / path.name)
+                    shutil.copy(path, cards[path.name.startswith(SECOND)] / path.name)
                 elif path.suffix == suffix and not packed:
                     put(path, kernels)
                 elif path.name.startswith("LICENSE"):

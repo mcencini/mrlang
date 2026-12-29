@@ -326,10 +326,11 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms, bool ahead = fals
         summed(Counted(o), buffers, [&](auto s) { v.assign(s, dual ? dual : out, o.size); });
         if (dual)
           v.combine(false, 1, dual, out, o.size);
-        const void *points[] = {o.point, o.beyond};
-        v.tangent(z, const_cast<void *>(points[0]), o.t, 0, *o.layout, -1);
+        const cx *const points[] = {static_cast<const cx *>(o.point),
+                                    static_cast<const cx *>(o.beyond)};
+        v.tangent(z, points[0], o.t, 0, *o.layout, -1);
         if (o.second)
-          v.tangent(z + o.split, const_cast<void *>(points[1]), o.ratio * o.t, 0, *o.second, -1);
+          v.tangent(z + o.split, points[1], o.ratio * o.t, 0, *o.second, -1);
         if (dual)
           v.combine(true, -1, out, dual, o.size);
       } else if (o.t > 0) {
@@ -356,10 +357,17 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms, bool ahead = fals
       v.clamp(out, o.size);
       break;
     case TANGENT:
-      if (o.t > 0)
-        v.tangent(static_cast<cx *>(out) + o.split, static_cast<cx *>(buffers[o.in[0]]) + o.split,
-                  o.t, o.lift, *o.layout, slot(o.result), o.part);
-      else if (o.part) // the derivative of nothing taken off is all of it
+      if (o.t > 0) {
+        void *const point = buffers[o.in[0]];
+        auto at = [&](auto p) {
+          v.tangent(static_cast<cx *>(out) + o.split, p, o.t, o.lift, *o.layout, slot(o.result),
+                    o.part);
+        };
+        if (o.stored)
+          at(Packed(point, o.stored, o.split));
+        else
+          at(static_cast<const cx *>(point) + o.split);
+      } else if (o.part) // the derivative of nothing taken off is all of it
         v.zero(static_cast<cx *>(out) + o.split, o.size);
       if (o.t <= 0 && o.result)
         *o.result = 0;

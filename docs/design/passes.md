@@ -134,6 +134,15 @@ order of the images) and nothing about encodings.
   through the memory: along the last axis within the array between two other passes (`INNER`), along the
   others from any array to any (`ROUND`). A pattern that is alike along the last axis so takes three trips a
   coil in place of four, one that varies along a single axis one in place of two.
+- **A transform takes the fold beside it** on a card, along the first or second axis: it adds up the samples
+  of a place as it loads, or takes its places back to them as it stores (`Place::table`). One way through a
+  2 x 2 pattern is three passes in place of five; partial Fourier, there and back along one axis, is one in
+  place of three. A processor keeps them apart, as what lies between them stays in its cache.
+  On the way back every coil then adds to the image by itself, where a pass over all of them writes their sum
+  once. So it is done only where that moves less: up to two places a sample one way, four there and back.
+- **Coils that load one image** run at the same time on a card: blocks with the same places of all coils
+  follow each other in a launch, so the image comes from the card's memory for the first and from its cache
+  for the others. Coils with arrays of their own go one after the other.
 - **Strips.** Where no pass mixes an axis, all passes can do some places of it before the next ones.
   On a processor a thread does that with as many places as its cache holds the arrays of. The arrays
   are then as small as a strip: 3.8 MiB for 18.8 of a coil image of 96 x 160 x 160 transformed along
