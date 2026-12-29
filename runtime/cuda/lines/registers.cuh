@@ -20,7 +20,7 @@ struct Lanes {
 
 	typedef float all __attribute__((vector_size(4 * W)));
 
-	static all of(const float* p)
+	__attribute__((always_inline)) static all of(const float* p)
 	{
 		all v;
 
@@ -28,7 +28,7 @@ struct Lanes {
 		return v;
 	}
 
-	static void to(float* p, all v) { memcpy(p, &v, sizeof(v)); }
+	__attribute__((always_inline)) static void to(float* p, all v) { memcpy(p, &v, sizeof(v)); }
 };
 
 #if defined(__has_builtin)
