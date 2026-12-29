@@ -950,6 +950,7 @@ class Meaning:
         periodic = step.attrs["periodic"]
         offsets = step.attrs["offsets"]
         rank = len(periodic)
+        clamp = step.attrs.get("clamp", [False] * rank)
 
         def apply(x, weights, adjoint):
             out = np.zeros_like(x)
@@ -958,6 +959,8 @@ class Meaning:
                     q = []
                     for a, n in enumerate(x.shape):
                         i = p[a] + offsets[t * rank + a]
+                        if clamp[a]:
+                            i = max(0, min(i, n - 1))
                         if not periodic[a] and not 0 <= i < n:
                             break
                         q.append(i % n)
