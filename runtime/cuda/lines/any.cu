@@ -35,6 +35,15 @@ MRLANG_KINDS(any_mixed, mrlang_lines::Mixed<5>)
 MRLANG_KINDS(any_mixed, mrlang_lines::Mixed<6>)
 MRLANG_KINDS(any_mixed, mrlang_lines::Mixed<7>)
 MRLANG_KINDS(any_mixed, mrlang_lines::Mixed<8>)
+#ifdef MRLANG_PART
+#if 0 == MRLANG_PART
+MRLANG_ANY_PLANES(Light, extern) MRLANG_ANY_PLANES(Wide, extern)
+#elif 1 == MRLANG_PART
+MRLANG_ANY_PLANES(Light, )
+#elif 2 == MRLANG_PART
+MRLANG_ANY_PLANES(Wide, )
+#endif
+#endif
 #if defined(MRLANG_LINES_CUBE) && defined(MRLANG_PART)
 #if 0 == MRLANG_PART
 MRLANG_ANY_SIDES(16, extern) MRLANG_ANY_SIDES(24, extern) MRLANG_ANY_SIDES(32, extern) MRLANG_ANY_TURN(8, extern) MRLANG_ANY_TURN(10, extern)
@@ -1123,6 +1132,7 @@ struct Any {
 	std::vector<compose::Group> groups;	/* parts that go together */
 	compose::Strip strip;	/* the first of the strips that a thread takes through all passes */
 	std::vector<std::vector<int64_t>> own;	/* a processor's parts by the images they write to */
+	std::vector<compose::Planes> planes;	/* for a card, which may take them a plane at a time */
 
 	/* Entries of working memory. */
 	int64_t held(void) const
@@ -1314,7 +1324,7 @@ struct Any {
 
 	/* Pass `which` of a group of parts, each with `plan.work` places of its own.  On a
 	 * processor only passes that fold take more than one together. */
-	bool run(size_t which, const compose::Group& group, const cplx* src, cplx* dst, bool adds, cplx* work, const compose::Strip& strip = {}) const
+	bool run(size_t which, const compose::Group& group, const cplx* src, cplx* dst, bool adds, cplx* work, const compose::Strip& strip = {}, const Last& last = {}) const
 	{
 		const compose::Part& part = plan.parts[(size_t)group.first];
 		const compose::Pass mine = strip.any() ? compose::cut(part.passes[which], strip) : compose::Pass{};
@@ -1358,6 +1368,7 @@ struct Any {
 		const bool one = (compose::Place::OUTPUT == p.store.array) && (p.store.image == next.store.image);
 		const Beside beside = { one ? 1u : (unsigned)group.items, one ? (unsigned)group.items : 1u,
 			!one && (side[0].p == other[0].p) };
+		const Answer answer = { last, dst };
 #endif
 
 		const cplx scale = { p.scale[0], p.scale[1] };
@@ -1380,7 +1391,6 @@ struct Any {
 
 		if (compose::Pass::LINE == p.kind) {
 
-			const bool last = which + 1 == part.passes.size();	/* nobody reads what it loads any more */
 			const unsigned P = (unsigned)p.length;
 			size_t d[3] = { (size_t)p.in[0], (size_t)p.in[1], (size_t)p.in[2] };
 			Length l;
@@ -1418,7 +1428,7 @@ struct Any {
 						&& (side[0].e2 == side[1].e2) && (side[0].e1 == side[1].e1) && (0.f == scale.y))
 					return where_it_lies(op, m, P, rows, p.forward);
 
-				if (strip.any() && last && (0 <= p.load.array) && (p.in == p.out) && (P == (unsigned)p.in[p.axis]) && (0.f == scale.y))
+				if (strip.any() && (which + 1 == part.passes.size()) /* nobody reads what it loads any more */ && (0 <= p.load.array) && (p.in == p.out) && (P == (unsigned)p.in[p.axis]) && (0.f == scale.y))
 					return from_where_it_lies(op, m, P, rows, p.forward);
 
 				return one_way(op, m, P, rows, p.forward);
@@ -1431,7 +1441,7 @@ struct Any {
 
 					const auto ops = many(one, then, beside);
 
-					return by_length(l, [&](auto l) { return launch_any_strided(m, l, ops, s, rows, p.forward); });
+					return by_length(l, [&](auto l) { return launch_any_strided(m, l, ops, s, rows, p.forward, answer); });
 				};
 				constexpr int AX = decltype(op)::axis;
 				const Gathered fall = gathered(p.load), rise = gathered(p.store);
@@ -1478,7 +1488,7 @@ struct Any {
 
 					const auto ops = many(one, then, beside);
 
-					return by_length(l, [&](auto l) { return launch_any_round(m, l, ops, s, rows); });
+					return by_length(l, [&](auto l) { return launch_any_round(m, l, ops, s, rows, answer, falls ? (unsigned)std::max(p.load.table.most, p.store.table.most) : 1u, side[1].adds, side[0].p == other[0].p); });
 				};
 
 				return falls ? launch(AnyRoundBetween<AX>{ { line, gathered(p.load), gathered(p.store) }, weights })
@@ -1507,7 +1517,7 @@ struct Any {
 
 				return cube_rows(m.W, [&](auto w) {
 
-					return p.forward ? launch_any_side<decltype(w)::value, true>(m, ops, s) : launch_any_side<decltype(w)::value, false>(m, ops, s);
+					return p.forward ? launch_any_side<decltype(w)::value, true>(m, ops, s, answer) : launch_any_side<decltype(w)::value, false>(m, ops, s, answer);
 				});
 			}
 
@@ -1621,7 +1631,7 @@ struct Any {
 	}
 
 	/* Passes `from` to `to` of a group. */
-	bool run(size_t from, size_t to, const compose::Group& group, const cplx* src, cplx* dst, bool adds, cplx* work, const compose::Strip& strip) const
+	bool run(size_t from, size_t to, const compose::Group& group, const cplx* src, cplx* dst, bool adds, cplx* work, const compose::Strip& strip, const Last& last) const
 	{
 		for (size_t which = from; which < to; which++) {
 #ifdef MRLANG_LINES_LIBRARY
@@ -1631,19 +1641,183 @@ struct Any {
 				continue;
 			}
 #endif
-			if (!run(which, group, src, dst, adds, work, strip))
+			if (!run(which, group, src, dst, adds, work, strip, (which + 1 == plan.parts[(size_t)group.first].passes.size()) ? last : Last{}))
 				return false;
 		}
 
 		return true;
 	}
 
-	bool run(const compose::Group& group, const cplx* src, cplx* dst, bool adds, cplx* work, const compose::Strip& strip = {}) const
+	bool run(const compose::Group& group, const cplx* src, cplx* dst, bool adds, cplx* work, const compose::Strip& strip = {}, const Last& last = {}) const
 	{
-		return run(0, plan.parts[(size_t)group.first].passes.size(), group, src, dst, adds, work, strip);
+		return run(0, plan.parts[(size_t)group.first].passes.size(), group, src, dst, adds, work, strip, last);
 	}
 
-#ifdef MRLANG_LINES_LIBRARY
+#ifndef MRLANG_LINES_LIBRARY
+	/* One end of the planes, whose passes run along `axis`: that of the first part, with the steps
+	 * to the next coil in the lists. */
+	bool end_of(const compose::Place& at, const compose::Place& coil, const compose::Triple& box, const compose::Triple& n,
+			cplx* base, int axis, int64_t from, bool loads, AnyPlanes::End* to) const
+	{
+		const size_t e[3] = { (size_t)(box[1] * box[2]), (size_t)box[2], 1 };
+		List all, next;
+
+		if (!list(at.weights, &all) || !list(coil.weights, &next))
+			return false;
+
+		all.beside(next);
+		*to = AnyPlanes::End{ base + (size_t)at.image * e[0] * (size_t)box[0], e[axis], e[1 - axis], (unsigned)from, (unsigned)n[axis], {}, {} };
+		shared(all, true, loads, &to->all, &to->own);
+
+		if (0 == axis)
+			return true;
+
+		for (List* const l : { &to->all, &to->own })
+			by_lines(l);
+
+		return true;
+	}
+
+	/* The first of the outer axes and the second change places: lines before planes. */
+	static void by_lines(List* l)
+	{
+		for (Listed* const w : { &l->f0, &l->f1, &l->f2, &l->f3 })
+			std::swap(w->s0, w->s1);
+	}
+
+	/* All that an item of the planes is, from its first coil on. */
+	bool plane_of(const compose::Part& part, const compose::Part& coil, const cplx* src, cplx* dst, bool keep, AnyPlanes* to) const
+	{
+		const compose::Pass &there = part.passes[0], &row = part.passes[1], &back = part.passes[2];
+		const cplx a = { there.scale[0], there.scale[1] }, b = { back.scale[0], back.scale[1] };
+		List next;
+
+		if (   !end_of(there.load, coil.passes[0].load, plan.input, there.in, (cplx*)src + plan.reads, there.axis, there.from, true, &to->in)
+		    || !end_of(back.store, coil.passes[2].store, plan.output, back.out, dst + plan.writes, there.axis, back.to, false, &to->out))
+			return false;
+
+		/* All that stands between, as in `weighing`. */
+		std::vector<compose::Weight> middle, others;
+
+		for (const auto& [p, l] : { std::make_pair(&part, &middle), std::make_pair(&coil, &others) })
+			for (const auto* w : { &p->passes[0].store.weights, &p->passes[1].load.weights, &p->passes[1].middle, &p->passes[1].store.weights, &p->passes[2].load.weights })
+				l->insert(l->end(), w->begin(), w->end());
+
+		if (!list(middle, &to->mid) || !list(others, &next))
+			return false;
+
+		to->mid.beside(next);
+
+		if (1 == there.axis)
+			by_lines(&to->mid);
+
+		to->scale = { a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x };
+		to->scaled = { row.scale[0], row.scale[1] };
+		to->adds = keep ? 1 : 0;
+		to->planes = (unsigned)there.in[1 - there.axis];
+		return true;
+	}
+
+	/* The planes as plane.cuh has them, with the lengths of their two axes; none: another way. */
+	mrlang::planes::Slices flat(Length* l0, Length* l1) const
+	{
+		if (planes.empty() || !planes_wanted() || !launches_together() || (0 != tune().upto))
+			return {};
+
+		const compose::Pass &there = plan.parts[0].passes[0], &row = plan.parts[0].passes[1], &back = plan.parts[0].passes[2];
+		const size_t slices = (size_t)(planes[0].items * there.in[1 - there.axis]);
+
+		if (((int64_t)slices * planes[0].coils < 2) || (there.centred != row.centred) || !length_of((unsigned)there.length, l0) || !length_of((unsigned)row.length, l1) || !is_wide(*l0) || !is_wide(*l1))
+			return {};
+
+		return { (size_t)std::max(there.from + there.in[there.axis], back.to + back.out[there.axis]), (size_t)there.in[2], l0->P, l1->P, 1, slices };
+	}
+
+	/* `go` with the kind of kernel that has both lengths. */
+	template <class Go>
+	static auto by_lengths(const Length& l0, const Length& l1, const Go& go)
+	{
+		return (is_light(l0) && is_light(l1)) ? go(Light{}) : go(Wide{});
+	}
+
+	/* The working memory that planes take, 0: they do not go this way. */
+	int64_t flat_room(void) const
+	{
+		Length l0, l1;
+		const auto laid = flat(&l0, &l1);
+
+		return (0 == laid.items) ? 0 : (int64_t)by_lengths(l0, l1, [&](auto l) { return room_any_planes<decltype(l)>(laid); });
+	}
+
+	/* The three passes of planes in one launch, where they fit a card's cache.  Nothing of the
+	 * plan's own working memory is taken then.  1: done, 0: not this way, -1: a launch after the
+	 * first failed. */
+	int in_planes(const cplx* src, cplx* dst, bool keep, const Last& last) const
+	{
+		Length l0, l1;
+		const auto laid = flat(&l0, &l1);
+
+		if (0 == laid.items)
+			return 0;
+
+		for (const compose::Planes& some : planes)
+			if (!in_planes(some, laid, l0, l1, src, dst, keep, last))
+				return (&some == &planes[0]) ? 0 : -1;
+
+		return 1;
+	}
+
+	bool in_planes(const compose::Planes& planes, const mrlang::planes::Slices& laid, Length l0, Length l1, const cplx* src, cplx* dst, bool keep, const Last& last) const
+	{
+		const auto part = [&](int64_t item, int64_t coil) -> const compose::Part& {
+
+			return plan.parts[(size_t)(planes.first + std::min(item, planes.items - 1) * planes.item + std::min(coil, planes.coils - 1) * planes.coil)];
+		};
+		AnyPlanes a, b;
+		Planes p = {};
+
+		if (!plane_of(part(0, 0), part(0, 1), src, dst, keep, &a) || !plane_of(part(1, 0), part(1, 1), src, dst, keep, &b))
+			return false;
+
+		p.n0 = (unsigned)laid.n0;
+		p.n1 = (unsigned)laid.n1;
+		p.items = (unsigned)laid.items;
+		p.coils = (unsigned)planes.coils;
+		p.count = 1;
+		p.centred = part(0, 0).passes[0].centred ? 1 : 0;
+		p.t0 = twiddles(l0.P);
+		p.t1 = twiddles(l1.P);
+
+		if ((nullptr == p.t0) || (nullptr == p.t1))
+			return false;
+
+		l0.bare = l1.bare = tune().bare;
+
+		const auto ops = many(a, b, Beside{ (unsigned)planes.items, (unsigned)planes.coils });
+		const Answer answer = { last, dst };
+		const unsigned kind = a.in.own.f0.kind & ~1u;
+		const bool keeps = (1 == a.in.own.n) && conjugates(a.in.own, a.out.own) && ((compose::COMPLEX == kind) || (compose::PAIRS == kind));
+
+		return by_lengths(l0, l1, [&](auto l) {
+
+			using L = decltype(l);
+
+			return launch_any_planes(p, laid, L{ l0 }, L{ l1 }, keeps, ops, stream(), answer);
+		});
+	}
+
+	/* Whether the last pass of the last group makes each value of the one image that is written
+	 * whole, in a kernel that has a solver's sums in its stores (`Ending`). */
+	bool sums(void) const
+	{
+		const compose::Part& part = plan.parts[(size_t)groups.back().first];
+		const compose::Pass& p = part.passes.back();
+		const bool line = ((compose::Pass::LINE == p.kind) && (2 != p.axis)) || (compose::Pass::ROUND == p.kind);
+
+		return (1 == plan.outputs) && !plan.clears && (0 == plan.writes) && (p.out == plan.output) && (0 == p.store.table.many) && (0 == p.load.table.many)
+			&& (compose::Place::OUTPUT == p.store.array) && (line || ((compose::Pass::SIDE == p.kind) && !p.forward));
+	}
+#else
 	/* A transform along the second axis, one along the last with weights or a matrix across `count`
 	 * images and back, and the first one back, for each place of the first axis: planes that a
 	 * core's cache holds, by two calls of the library.  No line is gathered, and the library takes
@@ -1999,7 +2173,7 @@ struct Any {
 					mine.lo[(size_t)stage.axis] = (int64_t)at * n;
 					mine.n[(size_t)stage.axis] = std::min(n, stage.n - (int64_t)at * n);
 
-					if (!run(stage.begin, stage.end, { which, 1 }, src, dst, keep, work, mine))
+					if (!run(stage.begin, stage.end, { which, 1 }, src, dst, keep, work, mine, {}))
 						ok = false;
 				}
 			});
@@ -2127,14 +2301,30 @@ struct Any {
 
 			return ran(ok);
 		}
+
+		const Last last;
+#else
+		Ends* const ends = (!keep && sums()) ? ends_for(written()) : nullptr;
+		const Last last = last_of(ends, true, 0);
+
+		asked() = nullptr;	/* what was not taken is not for the next kernel either */
+#endif
+		if (!keep && plan.clears && (cudaSuccess != cudaMemsetAsync(dst, 0, sizeof(cplx) * written(), stream())))
+			return 3;
+
+#ifndef MRLANG_LINES_LIBRARY
+		if (const int went = in_planes(src, dst, keep, last)) {
+
+			if ((1 == went) && (nullptr != ends))
+				ends->done = 1;
+
+			return ran(1 == went);
+		}
 #endif
 		cplx* const work = (cplx*)scratch(0, sizeof(cplx) * (size_t)std::max(held(), (int64_t)1));
 
 		if (nullptr == work)
 			return 2;
-
-		if (!keep && plan.clears && (cudaSuccess != cudaMemsetAsync(dst, 0, sizeof(cplx) * written(), stream())))
-			return 3;
 
 #ifdef MRLANG_LINES_LIBRARY
 		if (groups.size() == parts) {
@@ -2146,8 +2336,12 @@ struct Any {
 		}
 #endif
 		for (const compose::Group& group : groups)
-			ok = ok && run(group, src, dst, keep, work);
+			ok = ok && run(group, src, dst, keep, work, {}, (&group == &groups.back()) ? last : Last{});
 
+#ifndef MRLANG_LINES_LIBRARY
+		if (ok && (nullptr != ends))
+			ends->done = 1;
+#endif
 		return ran(ok);
 	}
 };
@@ -2225,11 +2419,16 @@ extern "C" void* mrlang_lines_any(const compose::Factor* factors, int64_t count,
 	const int64_t together = std::max((int64_t)1, (int64_t)(MRLANG_LINES_TOGETHER / (size_t)std::max(any->plan.work, (int64_t)1)));
 #endif
 	any->groups = compose::groups(any->plan, std::min(together, (int64_t)(1 << 15)));
+	any->planes = compose::planes(any->plan);
 #ifdef MRLANG_LINES_LIBRARY
 	any->in_strips();
 	any->own = any->together();
 #endif
 	found[2] = any->held() * (any->strip.any() ? threads_of() : 1);
+#ifndef MRLANG_LINES_LIBRARY
+	if (const int64_t room = any->flat_room())
+		found[2] = room;
+#endif
 	found[3] = 0;
 	found[4] = compose::moved(any->plan);
 
