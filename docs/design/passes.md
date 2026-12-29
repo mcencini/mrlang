@@ -292,7 +292,32 @@ strips`. The way by the rules comes first, and `lacking=False` leaves out what c
 `_composed.composed(op, device, name)` makes one or says why not; nothing takes its place. A
 new way is a word in `Any::Way` and `way_names` and a case in `settle`.
 
-The list is for comparing (issue 412). Making an operator does not ask for it.
+## Which way runs
+
+The first call of a product chooses, and wisdom keeps the name (`_composed._taken`). The
+candidates are every way that can run of every form of the operator, and the kernels of its
+parts (`kernels`):
+
+- A **form** is how the product is written. For samples in a regular pattern `_lattice.stand_in`
+  makes one with short transforms. Its ways are named `short: ...` and those of the operator as
+  given `given: ...`. No rule says which is better.
+- The **formula** only says what is not worth a trial. For now it is the bytes that the passes
+  move, which know nothing of a cache, so the best way by the rules of each form is always
+  looked at. The score of issue 412 takes its place.
+- The **trial** runs each way once, then the best four in turns (`_choices.pick`), and ends
+  after two seconds with what it has. Of ways within a twentieth the leanest in memory wins.
+- Without a trial (wisdom off, a product that takes too long) the way by the rules runs, on a
+  card the kernels where all are there.
+- On a processor a normal operator can also go a few places at a time (`_places.alone`). That
+  is compared with the winner in the same manner.
+
+`_composed.told(op, device)` tells the candidates, what is known of each, the times, what was
+taken and why. `_composed.force(op, device, name)` takes one by hand; wisdom is neither asked
+nor told.
+
+A pattern written out in full that is the same along an axis counts as one that was given so:
+the transforms along that axis undo each other. The values are read once, when the passes are
+made.
 
 ## What could go wrong
 
