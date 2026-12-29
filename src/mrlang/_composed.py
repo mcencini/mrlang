@@ -15,8 +15,7 @@ from itertools import pairwise
 
 import torch
 
-from . import _counts, _runtime
-from ._call import extension, launch
+from . import _call, _counts, _runtime
 from ._linop import (
     FFT,
     Blend,
@@ -671,13 +670,13 @@ class Composed(LinearOperator):
 
     def launch_of(self, device: torch.device):
         """The passes as ``_call.launch`` packs kernels: a call without the planner."""
-        if self.called is None or extension() is None:
+        if self.called is None or _call.extension() is None:
             return None
         if "launch" not in self._kept:
             fn, words, slot = self.called
             kernel = types.SimpleNamespace(line=fn, plain=None)
             steps = [(kernel, words, slot, self.oshape)]
-            made = launch(steps, self.ishape, torch.complex64, device)
+            made = _call.launch(steps, self.ishape, torch.complex64, device)
             self._kept["launch"] = made
         return self._kept["launch"]
 
