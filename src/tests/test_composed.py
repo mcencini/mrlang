@@ -1037,6 +1037,20 @@ def test_a_volume_or_two_through_shears(what, seed, library, monkeypatch):
                     assert (got - want).abs().max() < 1e-5 * want.abs().max()
 
 
+@pytest.mark.parametrize("crop", ["in", "out", "both", "neither"])
+@pytest.mark.parametrize("n, N", [(62, 64), (40, 64), (61, 96)])
+@pytest.mark.parametrize("many", [(1, 14), (3, 14), (2, 5, 14)])
+def test_a_narrow_image_turned_in_place(many, n, N, crop, library, monkeypatch):
+    """The rows there and back, over the memory that they are read from."""
+    wide, axes = (*many, N), tuple(range(1, len(many) + 1))
+    g = torch.Generator().manual_seed(n)
+    F, pad = FFT(wide, axes), Pad((*many, n), wide)
+    W = mr.Diagonal(torch.randn(wide, dtype=torch.complex64, generator=g), wide)
+    factors = [pad] * (crop in ("in", "both")) + [F, W, F.H]
+    factors += [pad.H] * (crop in ("out", "both"))
+    assert _checked(n, library[0], monkeypatch, factors=factors) is None
+
+
 @pytest.mark.parametrize("n", [16, 48, 128])
 @pytest.mark.parametrize(
     "stored",
