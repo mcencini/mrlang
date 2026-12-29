@@ -193,7 +193,10 @@ warmups. A saving per acquisition must cover this cost over future uses.
 The plan pins the method and numerical settings. It retains the operator,
 with no cached images or factorization. It checks CPU thread count,
 explicit memory budget and PyTorch weight versions before each solve.
-Keep the operator fixed. Replacing tensors, modifying storage outside
+Replay and implicit backward also check source tensor identity. A new
+weight can have the same version counter as the original. Construct a
+fresh operator when replacing weights or a trajectory and retune any
+plan. Keep the operator fixed. Modifying storage outside
 PyTorch or changing system load can invalidate timings. Retune when the
 acquisition distribution changes. A replay that misses the target raises
 and never silently changes methods. Existing auto and pinned calls have
@@ -220,3 +223,38 @@ differences spanned zero in both runs, even when comparing the same
 method. These measurements do not establish an imaging speedup.
 All 240 solves passed an independent normal residual check at 1e-5,
 with a maximum relative residual below 5.12e-6.
+
+### Choosing when to check convergence
+
+Pass `check="auto"` to `mr.tune_least_squares` to time residual check
+intervals alongside methods. Integer intervals stay fixed, including
+the default of five. Each interval has its own warmup, paired samples
+and rejection status in `plan.trials`. Replay uses `plan.check` with
+the same tolerance and iteration limit.
+
+The five-step warmup supplies a rough iteration count. For LSQR and
+LSMR, a check costs another forward and adjoint. If the first check
+already passes, try checking every step to avoid unnecessary iterations.
+If the solve needs over ten iterations, try checking every ten steps
+to reduce those extra products. CG can test its recursive estimate
+cheaply, so it also tries every step. The final acceptance test still
+uses the original equation. Direct solves need no interval search.
+
+For a development comparison, run
+`PYTHONPATH=src python src/tests/bench_least_squares_tune.py --size 96 --auto-check`.
+Two one-thread processes on the same pinned CPU each used seven rounds
+and 15 paired noisy acquisitions per problem. Savings are relative to
+structural auto, including the cost of each replay but excluding tuning.
+
+| Imaging problem | Selection (method / interval) by run | Calibration (ms) | Median paired savings (ms) |
+| --- | --- | --- | --- |
+| Cartesian | LSQR / 1, LSMR / 1 | 161, 192 | 0.98, 1.00 |
+| Weighted | LSMR / 5, LSMR / 5 | 190, 180 | 0.65, 0.79 |
+| Radial | LSMR / 5, LSMR / 5 | 2844, 2980 | 2.15, 10.28 |
+
+The Cartesian problem reached tolerance after one step. The observed
+medians would cover calibration in roughly 165–192 acquisitions.
+The first weighted and radial runs had paired interquartile ranges
+spanning zero. Both retained interval five, so their results give no
+evidence of a benefit from changing the interval. All 180 imaging
+solutions passed the independent residual check at 1e-5.

@@ -85,3 +85,56 @@ class Evidence(unittest.TestCase):
             else:
                 self.assertEqual(mixed["status"], "refined")
                 self.assertLess(mixed["full_products"], base["full_products"])
+
+
+@unittest.skipIf(torch is None, "needs mrlang and torch")
+class EarlyRestart(unittest.TestCase):
+    def test_slow_first_correction_is_not_acceptance(self):
+        from bench.cg_refinement import solve
+
+        if _runtime.solver_library("cpu") is None:
+            self.skipTest("requires native CPU solver")
+        b = torch.ones(8, dtype=torch.complex64)
+
+        def full(x):
+            return x.clone()
+
+        def approx(x):
+            return 1.02 * x
+
+        old, status, _ = solve(full, approx, b, 1.0)
+        self.assertEqual(status, "refined")
+        new, status, trace = solve(full, approx, b, 1.0, early=True)
+        self.assertEqual(status, "slow first round")
+        self.assertEqual(len(trace), 2)
+        self.assertEqual(trace[-1]["kind"], "fp32")
+        torch.testing.assert_close(new, b / 2)
+        torch.testing.assert_close(old, new)
+
+
+class Profile(unittest.TestCase):
+    def test_replays(self):
+        path = Path(__file__).resolve().parents[1] / "docs/design/data/cg-cost.jsonl"
+        table = {
+            (r["seed"], r["rate"], r["shift"], r["name"]): r
+            for r in map(json.loads, path.read_text().splitlines())
+        }
+        self.assertEqual(len(table), 120)
+        for case in itertools.product(range(254, 260), (0.5, 0.2), (0.1, 0.001)):
+            base, wide, mixed, early, refined = (
+                table[(*case, k)]
+                for k in ("fp32", "widened", "bf16", "early", "refine32")
+            )
+            for row in (base, wide, mixed, early, refined):
+                self.assertLessEqual(row["residual"], 1e-5)
+                self.assertEqual(len(row["samples_us"]), 5)
+                self.assertGreater(min(row["samples_us"]), 0)
+            self.assertEqual(wide["rounds"], mixed["rounds"])
+            self.assertEqual(wide["products"], mixed["products"])
+            self.assertEqual(mixed["first_residual"], early["first_residual"])
+            if mixed["status"] == "round limit":
+                self.assertEqual(early["status"], "slow first round")
+                self.assertLess(early["products"], mixed["products"])
+                self.assertEqual(base["error"], early["error"])
+            else:
+                self.assertEqual(mixed["products"], early["products"])

@@ -8,6 +8,7 @@ import os
 import pathlib
 import subprocess
 import sys
+import types
 
 import mrlang as mr
 import pytest
@@ -351,6 +352,37 @@ def test_close_ways_are_tried_and_remembered(tmp_path, monkeypatch):
     assert pick({"a": 0.1, "b": 0.11}, never) == "a"
 
 
+def test_a_trial_on_a_card_counts_what_the_host_does_before_a_launch(monkeypatch):
+    """Milliseconds of a plane on an A40: the kernels keep the card busy for as long as
+    the passes, and the host for longer, which calls in a queue do not show."""
+    now = {"host": 0.0, "card": 0.0}
+
+    def way(host, card):
+        def run():
+            now["host"] += 1e-3 * host
+            now["card"] = max(now["card"], now["host"]) + 1e-3 * card
+
+        return run
+
+    def wait(device=None):
+        now["host"] = max(now.values())
+
+    clock = types.SimpleNamespace(perf_counter=lambda: now["host"])
+    monkeypatch.setattr(_choices, "time", clock)
+    monkeypatch.setattr(torch.cuda, "synchronize", wait)
+    monkeypatch.setattr(_choices, "_give_back", lambda device: 0)
+    ways = {"kernels": way(0.066, 0.198), "passes": way(0.039, 0.201)}
+    card, patience = torch.device("cuda", 0), lambda: 0.0
+    queued = {n: 1e3 * _choices._best(w, card, least=0.02) for n, w in ways.items()}
+    took, _ = _choices._in_turns(ways, list(ways), card, patience)
+    assert queued["kernels"] < queued["passes"]
+    assert took["passes"] < took["kernels"]
+    # One that keeps the card busy for less is still the faster one.
+    ways["kernels"] = way(0.066, 0.150)
+    took, _ = _choices._in_turns(ways, list(ways), card, patience)
+    assert took["kernels"] < took["passes"]
+
+
 def test_a_card_times_the_best_of_two_manners_and_the_way_by_the_rules():
     costs = {"a / planes 1": 9.0, "a / planes 4": 3.0, "b / planes 4": 4.0}
     costs |= {"b / launches 2": 6.0, "b / images": 7.0}
@@ -359,21 +391,40 @@ def test_a_card_times_the_best_of_two_manners_and_the_way_by_the_rules():
     assert _choices.leading({"a / planes 1": 1.0, "a / planes 4": 2.0}) == lead[:1]
 
 
-def test_a_card_times_a_plan_that_the_others_do_not_have():
-    # One plan has the four best places by the formula: the next plan is timed too,
-    # once.  The same passes of another form of the operator are no other plan.
+def test_a_card_times_two_plans_that_the_others_do_not_have():
+    # One plan has the four best places by the formula: the next two are timed too,
+    # once each.  The same passes of another form of the operator are no other plan.
     costs = {f"short: a / launches {n}": 1.0 + 0.1 * n for n in (1, 2, 4)}
     costs |= {
         "given: a / images": 1.5,
         "given: b / images": 1.6,
         "short: c / images": 2,
+        "short: d / images": 3,
     }
     lead = ["short: a / launches 1", "given: a / images", "given: b / images"]
+    lead.append("short: c / images")
     assert _choices.leading({**costs, "short: b / launches 1": 1.7}) == [
         lead[0],
         "short: a / launches 2",
         *lead[1:],
     ]
+
+
+def test_a_way_more_costs_no_faster_one_its_trial():
+    # GPT's example (issue 412), in milliseconds: four ways are cheap together, and a
+    # slow one more made them dear, so that only the nearest two were left.
+    few = {"a": 2e-3, "b": 2.38e-3, "c": 3.74e-3, "d": 3.85e-3}
+    assert _choices.near(few) == list(few)
+    assert _choices.near({**few, "e": 9e-3}) == list(few)
+    g = torch.Generator().manual_seed(7)
+    for _ in range(300):
+        size = 10.0 ** float(torch.rand((), generator=g) * 5 - 5)
+        many = torch.rand(int(torch.randint(1, 8, (), generator=g)), generator=g)
+        costs = {str(k): size * (0.2 + float(v)) for k, v in enumerate(many)}
+        slow = 10 * max(costs.values()) * float(torch.rand((), generator=g))
+        slow = max(slow, max(costs.values()))
+        alone, more = _choices.near(costs), _choices.near({**costs, "slow": slow})
+        assert more[: len(alone)] == alone
 
 
 def test_many_ways_are_looked_at_once_and_the_near_ones_again(tmp_path, monkeypatch):

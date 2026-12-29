@@ -1,4 +1,4 @@
-"""Small-strain isotropic elasticity on the internal CPU grid."""
+"""Small-strain elasticity on the internal CPU grid."""
 
 from __future__ import annotations
 
@@ -38,3 +38,41 @@ def elasticity(
     stress = torch.cat((shear[:n] + pressure, shear[n:]))
     energy = 0.5 * (strain.conj() * stress).real.sum()
     return energy, grid.symmetric_gradient(stress, adjoint=True)
+
+
+def anisotropic(
+    grid: GridDifferences, u: torch.Tensor, stiffness: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Summed strain energy and stiffness action for a symmetric material.
+
+    Supply the real upper triangle of the stiffness matrix in row order,
+    shared or per grid site. Both matrix axes follow the symmetric gradient
+    channels, including sqrt(2) shear scaling. No positivity is assumed.
+    """
+    grid._check(u, len(grid.axes))
+    n = len(grid.pairs)
+    count = n * (n + 1) // 2
+    if stiffness.shape not in ((count,), (count, *u.shape[1:])):
+        raise ValueError(f"expected {count} stiffness entries, shared or per site")
+    if (
+        stiffness.device != u.device
+        or stiffness.layout != torch.strided
+        or stiffness.dtype != _REAL.get(u.dtype, u.dtype)
+    ):
+        raise TypeError("stiffness must match the field's real dtype and device")
+
+    strain = grid.symmetric_gradient(u)
+    # Each off-diagonal entry contributes to both rows. Keep only the
+    # stress channels, without expanding a spatial matrix or global Hessian.
+    stress = [torch.zeros_like(s) for s in strain]
+    k = 0
+    for i in range(n):
+        for j in range(i, n):
+            c = stiffness[k]
+            stress[i] = stress[i] + c * strain[j]
+            if i != j:
+                stress[j] = stress[j] + c * strain[i]
+            k += 1
+    sigma = torch.stack(stress)
+    energy = 0.5 * (strain.conj() * sigma).real.sum()
+    return energy, grid.symmetric_gradient(sigma, adjoint=True)

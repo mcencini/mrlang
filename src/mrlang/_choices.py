@@ -150,20 +150,33 @@ def name(device: torch.device) -> str:
     return called
 
 
-def _best(run, device: torch.device, least: float = 2e-3, times: int = 3) -> float:
-    """Seconds of ``run``, the least of a few (FFTW: ``measure_execution_time``)."""
+def _best(
+    run,
+    device: torch.device,
+    least: float = 2e-3,
+    times: int = 3,
+    alone: bool = False,
+) -> float:
+    """Seconds of ``run``, the least of a few (FFTW: ``measure_execution_time``).
+    ``alone``: the mean of calls in a queue, as in a solver, and of calls that are each
+    waited for.  On a card the first hide what the host does before a launch, up to a
+    quarter of a call of 0.2 ms, and a product is used both ways."""
+    card = device.type == "cuda"
 
-    def once(count: int) -> float:
+    def once(count: int, each: bool = False) -> float:
         t0 = time.perf_counter()
-        for _ in range(count):
+        for i in range(count):
             run()
-        if device.type == "cuda":
-            torch.cuda.synchronize(device)
+            if card and (each or i == count - 1):
+                torch.cuda.synchronize(device)
         return time.perf_counter() - t0
 
     once(1)
     count = max(1, min(1000, int(least / max(once(1), 1e-7)) + 1))
-    return min(once(count) for _ in range(times)) / count
+    best = min(once(count) for _ in range(times))
+    if alone and card and count > 1:
+        best = (best + min(once(count, each=True) for _ in range(times))) / 2
+    return best / count
 
 
 def _probe_operator(n: int, device: torch.device):
@@ -330,18 +343,23 @@ def leading(costs: dict) -> list:
     fastest by the formula, and the fastest that goes through the volume in another
     manner (planes, launches, images), where the formula is off by other things.  Where
     two of the three are one way, the next by the formula is timed too.  And the fastest
-    with passes that none of these has: the formula orders ways through one plan well,
-    and different plans less so.  On an A40 these hold one within a twentieth of the
-    best in 223 of 225 products (issue 412, replayed from recorded times).  Where there
-    is one plan and all agree there is nothing to time."""
+    of each of two more plans, whose passes none of these has: the formula orders ways
+    through one plan well, and different plans less so.  With one more a slab of motion
+    shots never tried the plan that was fastest, the third by the formula.  On an A40
+    these hold one within a twentieth of the best in 314 of 315 products (issue 412,
+    replayed from recorded times).  Where there is one plan and all agree there is
+    nothing to time."""
     order = sorted(costs, key=costs.get)
     manner = {n: n.rpartition(" / ")[2].split()[0] for n in order}
     other = [n for n in order if manner[n] != manner[order[0]]]
     lead = {next(iter(costs)), order[0], *other[:1]}
     if len(lead) == 2:
         lead.update([n for n in order if n not in lead][:1])
-    plans = {plan_of(n) for n in lead}
-    lead.update([n for n in order if plan_of(n) not in plans][:1])
+    plans, more = {plan_of(n) for n in lead}, {}
+    for n in order:
+        if plan_of(n) not in plans:
+            more.setdefault(plan_of(n), n)
+    lead.update(list(more.values())[:2])
     return [n for n in costs if n in lead]
 
 
@@ -439,7 +457,7 @@ def _in_turns(ways: dict, close: list, device: torch.device, spent) -> tuple:
     timed: list = []
     for turn in range(3 if len(close) > 1 else 1):
         for n in close[: len(timed)] if turn else close:
-            again = 1e3 * _best(ways[n], device, least=5e-3, times=1)
+            again = 1e3 * _best(ways[n], device, least=5e-3, times=1, alone=True)
             took[n] = min(again, took[n]) if turn else again
             _give_back(device)
             if not turn:

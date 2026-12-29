@@ -565,7 +565,7 @@ static void row_times(const Table& m, unsigned i, unsigned count, size_t k, cons
 #ifdef MRLANG_SHUFFLES
 /* C images `S` apart times the Hermitian matrices of which one triangle is kept, `row` bytes from
  * an entry to the next: all rows in one trip.  Each image is read once and not C times, and an
- * entry once for the two places it has.  Twice as fast as a row at a time for 2, 3 and 4. */
+ * entry once for the two places it has.  1.5 to 2 times as fast as a row at a time for 2 to 8. */
 template <bool ADDS, size_t... C>
 static size_t square_times(const char* m, ptrdiff_t row, bool conj, const cplx* v, size_t S, cplx* to, size_t D, size_t n, std::index_sequence<C...> of)
 {
@@ -632,6 +632,10 @@ static void rows_times(const Table& m, unsigned rows, unsigned count, size_t k, 
 		case 2: done = all(std::make_index_sequence<2>{}); break;
 		case 3: done = all(std::make_index_sequence<3>{}); break;
 		case 4: done = all(std::make_index_sequence<4>{}); break;
+		case 5: done = all(std::make_index_sequence<5>{}); break;
+		case 6: done = all(std::make_index_sequence<6>{}); break;
+		case 7: done = all(std::make_index_sequence<7>{}); break;
+		case 8: done = all(std::make_index_sequence<8>{}); break;
 		default: break;
 		}
 	}
