@@ -33,6 +33,7 @@ from test_composed import (
     _coils_that_fold,
     _planes,
     _rounds,
+    _shot_of_a_slab,
     applied,
     drawn,
 )
@@ -94,6 +95,7 @@ FAMILIES = {
     "flat": lambda d: _planes(d.r.randrange(1 << 40), 12)[0],
     "readout": lambda d: _along_the_readout(d.r.randrange(1 << 40))[0],
     "volumes": volumes,
+    "shots": lambda d: _shot_of_a_slab(d.r.randrange(1 << 40), 12),
     "lattice": lattice,
     **KINDS,
     "kernels": kernels,

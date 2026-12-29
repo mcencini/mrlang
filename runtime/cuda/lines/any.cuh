@@ -3415,6 +3415,102 @@ __global__ void any_fold_kernel(size_t places, Divisor many, AnyFold f)
 	fold_at<M, WAY>(f, (many.n > 0) ? Fallen(f, fast, slow) : Fallen(f, slow, fast));
 }
 
+/* A pick that reads, sample by sample (`compose::by_samples`): a thread has one sample, or one
+ * place of a whole line that is one, looks up where it is read, and goes over the images.  Those
+ * that add up do so in a register and are written once.  K: the only weight of a sample as it is
+ * stored, or MIXED; a kernel each, so that one with few registers does not wait for the others. */
+template <unsigned K>
+MRLANG_DEVICE void read_sample(const AnyFold& f, const int* place, size_t sample, size_t beside)
+{
+	const auto by = [] {
+
+		if constexpr (MIXED == K)
+			return ByList{};
+		else
+			return ByKind<K>{};
+	}();
+	unsigned a, b, c, x, y, z, i, j, k;
+
+	f.rest.at(beside, a, b, c);
+	f.samples.at(sample, x, y, z);
+	x += a, y += b, z += c;
+
+	cplx* const to = f.out.p + f.out.at(x, y, z);
+	const int which = place[sample];
+	const bool one = (0 == f.out.image);
+
+	if (which < 0) {	/* only padding */
+
+		for (unsigned item = 0; item < (one ? 1 : f.items); item++)
+			if (!f.summed(item))
+				to[item * f.out.image] = czero();
+
+		return;
+	}
+
+	f.grid.at((size_t)which, i, j, k);
+	i += a, j += b, k += c;
+
+	const cplx* const from = f.in.p + f.in.at(i, j, k);
+	cplx sum = czero();
+
+	/* Some are asked for before the first of them is there. */
+	for (unsigned item = 0; item < f.items; item += MRLANG_AHEAD) {
+
+		cplx v[MRLANG_AHEAD];
+
+		MRLANG_UNROLL
+		for (unsigned t = 0; t < MRLANG_AHEAD; t++)
+			v[t] = from[((item + t < f.items) ? item + t : item) * f.in.image];
+
+		MRLANG_UNROLL
+		for (unsigned t = 0; t < MRLANG_AHEAD; t++)
+			if (item + t < f.items) {
+
+				const cplx u = by(f.back, f.middle(v[t], item + t, i, j, k), item + t, x, y, z);
+
+				if (one)
+					sum = cadd(sum, u);
+				else
+					put(to + (item + t) * f.out.image, cmul(by.shared(f.out.w, u, x, y, z), f.scale), f.summed(item + t));
+			}
+	}
+
+	if (one)
+		put(to, cmul(by.shared(f.out.w, sum, x, y, z), f.scale), 0 != f.out.adds);
+}
+
+template <unsigned K>
+__global__ void any_read_kernel(size_t places, Divisor many, AnyFold f, const int* place)
+{
+	const size_t g = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+
+	if (g >= places)
+		return;
+
+	unsigned fast;
+	const size_t slow = (many.n > 0) ? many(g, fast) : f.each(g, fast);
+
+	read_sample<K>(f, place, (many.n > 0) ? fast : slow, (many.n > 0) ? slow : fast);
+}
+
+/* `count`: samples of the table, padding included. */
+inline bool pass_read(const AnyFold& f, const int* place, size_t count, cudaStream_t stream)
+{
+	const size_t places = count * f.each.n;
+	const unsigned threads = threads_for(256), blocks = (unsigned)((places + threads - 1) / threads);
+	const Divisor many(f.rowed ? (unsigned)count : 0);
+
+	switch (f.kind) {
+	case compose::COMPLEX: any_read_kernel<compose::COMPLEX><<<blocks, threads, 0, stream>>>(places, many, f, place); break;
+	case compose::PAIRS: any_read_kernel<compose::PAIRS><<<blocks, threads, 0, stream>>>(places, many, f, place); break;
+	case compose::AS_IT_IS: any_read_kernel<compose::AS_IT_IS><<<blocks, threads, 0, stream>>>(places, many, f, place); break;
+	default: any_read_kernel<MIXED><<<blocks, threads, 0, stream>>>(places, many, f, place);
+	}
+
+	return true;
+}
+
 template <unsigned M>
 bool pass_fold(const AnyFold& f, size_t count, cudaStream_t stream)
 {

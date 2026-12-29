@@ -108,6 +108,13 @@ inline Reached reached(const compose::Pass &p) {
 /// Bytes of a table's lists: the entries, where those of each place begin and, for a pick or a
 /// fold, which place that is.  A transform goes over `places`, all there are.
 inline double listed(const compose::Table &t) { return 4 * double(t.all + 2 * t.many + 1); }
+/// Of a pick that goes sample by sample: the place of each.
+inline double places(const compose::Pass &p) {
+  double all = 1;
+  for (int d = p.table.begin; d < p.table.end; ++d)
+    all *= double(p.samples[size_t(d)]);
+  return 4 * all;
+}
 inline double listed(const compose::Table &t, const Triple &grid) {
   double places = 1;
   for (int d = t.begin; d < t.end; ++d)
@@ -192,8 +199,10 @@ inline counts::Pass launch(const compose::Pass &p, const compose::Pass *next, in
   add(side(p.store, next ? &next->store : nullptr, at.store, made, many, true, inside, &seen));
   if (p.table.many) {
     Side s;
-    s.take(listed(p.table), items, 1);
+    s.take(p.listed ? places(p) : listed(p.table), items, 1);
     add(s);
+    if (p.listed) // a place is read again for each sample more, soon after
+      c.again += 8 * std::max(0.0, at.store.of({1, 1, 1}) - at.load.of({1, 1, 1})) * double(p.count) * items;
   }
   // Where all coils read one image and write one, a block reads it once and adds them up itself.
   if (next && next->load.image == p.load.image && next->store.image == p.store.image &&
@@ -263,7 +272,7 @@ inline counts::Pass zeros(const compose::Pass &p, const compose::Pass *next, int
   const bool picks = p.kind == Pass::PICK || p.kind == Pass::FOLD;
   const compose::Table &t = picks ? p.table : p.store.table;
   counts::Pass c;
-  if (!t.many || p.store.adds || p.store.fills)
+  if (!t.many || p.store.adds || p.store.fills || p.listed)
     return c;
   Triple box = p.out;
   double whole = 1;

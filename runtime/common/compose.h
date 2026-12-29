@@ -234,6 +234,8 @@ struct Pass {
   Triple in{}, out{};             ///< the extents that are read and written
   Triple first{}, then{};         ///< of a copy: where they begin
   Table table;                    ///< of a pick or a fold; `forward`: its samples are read, else added
+  bool listed = false;            ///< of a pick that reads: sample by sample as they are listed, not
+                                  ///< place by place with the samples of each (`by_samples`)
   Triple grid{}, samples{};       ///< the extents of what its table is about
   bool more = false;              ///< the image it writes to is that of the pass before
   int64_t count = 1;              ///< images of a group
@@ -304,6 +306,7 @@ struct Limits {
   bool holes = false;  ///< also one that does not read every place of the grid: not by the rules
   bool made = false;   ///< weights that are made where they are used (`Kernel`)
   bool groups = false; ///< a group with its matrix there and back along an outer axis too: not by the rules
+  bool listed = false; ///< whether a pick can go sample by sample (`by_samples`): not by the rules
 };
 
 namespace detail {
@@ -2098,7 +2101,7 @@ inline Plan plan(const Factor *factors, int64_t count, Limits limits) {
 /// each with its axis; `<` where samples are added up as it loads, `>` where they go back to
 /// their places as it stores, `>0` where it writes the zeros between them too, `+` where it
 /// loads a sum of images or adds to several, and `(1|2)` for that many weights before and behind it, `=`
-/// for a matrix that stores where it loads.  What repeats is counted.  Sizes, addresses and limits of a machine are not in it.
+/// for a matrix that stores where it loads; a pick is `read` where it goes sample by sample.  What repeats is counted.  Sizes, addresses and limits of a machine are not in it.
 inline std::string name_of(const Plan &plan) {
   static const char *const kinds[] = {"line", "inner", "matrix", "copy", "pick",
                                       "side", "turn",  "fold",   "round"};
@@ -2120,7 +2123,7 @@ inline std::string name_of(const Plan &plan) {
     for (const Pass &p : part.passes) {
       std::string one = p.load.table.many ? "<" : "";
       one += p.load.row.many ? "+" : "";
-      one += kinds[p.kind];
+      one += p.listed ? "read" : kinds[p.kind];
       if (p.kind == Pass::LINE || p.kind == Pass::ROUND)
         one += std::to_string(p.axis);
       if (p.kind == Pass::INNER && p.axis != 2)
@@ -2171,7 +2174,7 @@ inline bool like(const Place &a, const Place &c) {
 }
 
 inline bool like(const Pass &a, const Pass &c) {
-  return a.kind == c.kind && a.axis == c.axis && a.forward == c.forward && a.centred == c.centred &&
+  return a.kind == c.kind && a.listed == c.listed && a.axis == c.axis && a.forward == c.forward && a.centred == c.centred &&
          a.length == c.length && a.from == c.from && a.to == c.to && a.cut == c.cut &&
          a.table == c.table && a.grid == c.grid && a.samples == c.samples && a.in == c.in &&
          a.out == c.out && a.first == c.first && a.then == c.then && a.count == c.count &&
@@ -2783,10 +2786,24 @@ inline bool fill(Plan *plan) {
   return some;
 }
 
+/// The picks that read go sample by sample: each looks up its place, sums up the images that
+/// add up in it, and is written once, zeros where it has no place.  The other order goes place by
+/// place with a list of the samples of each, which reads a place once for all its samples, but a
+/// place with many keeps its thread while others wait, and samples of no place need a launch of
+/// zeros.  Legal wherever the place of each sample is known: no two samples are one.
+inline bool by_samples(Plan *plan) {
+  bool some = false;
+  for (Part &part : plan->parts)
+    for (Pass &p : part.passes)
+      if (p.kind == Pass::PICK && p.forward && p.table.place && p.load.row.many == 0 && p.store.row.many == 0)
+        some = p.listed = true;
+  return some;
+}
+
 /// Every way through a product that the planner knows, each once, the one that `plan` takes
 /// first.  They differ in what `plan` settles by rules: three trips through a volume or five,
 /// transforms that cancel, passes joined, samples added up beside a transform, zeros between
-/// samples written with them (`fill`), and axes in front as places or as images.  All of them give the same image.  Those behind them, not
+/// samples written with them (`fill`), samples read as they are listed (`by_samples`), and axes in front as places or as images.  All of them give the same image.  Those behind them, not
 /// eligible, are as good but for one of the `limits`: they lack a kernel, and `plan.why` says
 /// which.  Where there is no way at all, one candidate with the reason.
 /// For looking at and for comparing, not for every plan that is made; `lacking` false leaves
@@ -2805,10 +2822,17 @@ inline std::vector<Candidate> plans(const Factor *factors, int64_t count, const 
     all.push_back(std::move(c));
   };
   const auto add = [&](Plan &&p, const char *lacks) {
-    Plan filled = p;
+    Plan filled = p, listed = p;
     once(std::move(p), lacks);
-    if (fill(&filled))
+    const bool fills = fill(&filled);
+    Plan both = filled;
+    if (fills)
       once(std::move(filled), lacks);
+    if (limits.listed && by_samples(&listed)) {
+      once(std::move(listed), lacks);
+      if (fills && by_samples(&both))
+        once(std::move(both), lacks);
+    }
   };
   // Axes in front that the rules took as places may be images too: a volume plane by plane, which
   // keeps less memory between passes and lets threads share it out.  Not row by row: a plane is

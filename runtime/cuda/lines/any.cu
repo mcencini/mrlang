@@ -2122,6 +2122,11 @@ struct Any {
 			f.kind = (FALL == f.way) ? known_kind(f.there, f.in.w, f.in.w) : known_kind(f.back, f.out.w, f.out.w);
 		}
 
+#ifndef MRLANG_LINES_LIBRARY
+		if (p.listed)
+			return pass_read(f, t.place, (size_t)(samples[0] * samples[1] * samples[2]), stream());
+#endif
+
 		/* Places that nothing reaches hold zeros. */
 		const compose::Triple& made = (FALL == f.way) ? grid : samples;
 		const bool part = strip.has(t.begin);
@@ -4572,7 +4577,7 @@ static compose::Limits limits_of(void)
 {
 	compose::Limits all = { MRLANG_ANY_MOST, MRLANG_LISTED, takes_length, takes_group, cut, !MRLANG_ANY_TABLES, !MRLANG_ANY_TABLES, MRLANG_ANY_TABLES, MRLANG_ANY_TABLES, !MRLANG_ANY_TABLES };
 
-	all.groups = MRLANG_ANY_TABLES;
+	all.groups = all.listed = MRLANG_ANY_TABLES;
 	return all;
 }
 
