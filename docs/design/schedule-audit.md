@@ -226,3 +226,27 @@ A smoke test with two pairs on a busy Cloud host (GCC 14.2, 347547b8 versus
 planning p95 ratios ranged from 0.41 to 2.40. That run does not resolve a
 latency change or isolate the effect of #419. Repeat on an idle host before
 drawing conclusions. Library size and end-to-end cold build budgets remain open.
+
+## A conditional bound on input reuse
+
+The [#375 forward pass](https://github.com/mcencini/mrlang/blob/1da93494/runtime/cuda/lines/any.cuh#L297-L330)
+reads the image through `Shelf`. The [weighting step](https://github.com/mcencini/mrlang/blob/1da93494/runtime/cuda/lines/any.cuh#L657-L684)
+still reads each coil's own map. Consider eight coils, one 8-byte image load
+per coil and one distinct map load of b bytes per coil. Sharing only the image
+can save at most 56 / (64 + 8b) of **that pass's logical bytes**. Counting
+unchanged stores or index tables would lower the bound. Effective DRAM traffic
+can differ due to caching, transaction sizes and padding.
+
+- With 8-byte maps the upper bound is 43.75%. At elasticity 0.5 the
+  [7 to 2 resident groups](https://github.com/mcencini/mrlang/pull/375#issuecomment-8174319611)
+  would require a 46.55% reduction to break even. In the illustrative model
+  this input reuse alone cannot pay. The same elasticity correctly orders all
+  three #372 retention options at 256 on the single-launch trace.
+- With 4-byte maps the bound rises to 58.33%, so this test is inconclusive.
+  The historical map width, actual per-pass byte counts and timings are
+  needed to validate a ranking. The adjoint also changes pass boundaries,
+  so this bound does not apply to it.
+
+The calculation in `python -m bench.schedule_features` uses neither
+whole-operator time nor whole-operator bytes to price an individual pass.
+It does not establish a fitted elasticity or justify removing a trial.
