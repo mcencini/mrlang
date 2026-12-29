@@ -909,6 +909,33 @@ def test_one_run_serves_every_probe(device):
     assert len(runs) == 4
 
 
+@pytest.fixture
+def double():
+    torch.set_default_dtype(torch.float64)
+    yield
+    torch.set_default_dtype(torch.float32)
+
+
+@pytest.mark.parametrize("way", ["gradients", "probes", "replicas"])
+def test_numbers_with_double_precision_as_pytorchs_default(device, double, way):
+    """The data stay in single precision, and so do the sums that C++ makes."""
+    a = torch.tensor([1.0, 2.0, 3.0], dtype=torch.float32, device=device)
+    y = Noisy(torch.ones(50, 3, dtype=torch.float32, device=device), 0.1)
+
+    def program(y):
+        return a * y, 2 * y
+
+    if way == "replicas":
+        found = replicas(program, y, count=100, joint=True, seed=1)
+    else:
+        found = covariance(program, y, joint=True, method=way, probes=100, seed=1)
+        assert max(found.linearity) < 1e-5
+    assert found.maps.dtype == torch.float32
+    std = found.std(0).mean(0).cpu() / 0.1
+    assert std.tolist() == pytest.approx([1, 2, 3], rel=0.05)
+    assert found.correlation(0, 1).cpu().numpy() == pytest.approx(1, abs=1e-3)
+
+
 @pytest.mark.parametrize("run", [covariance, replicas])
 def test_one_image_in_memory_at_a_time(device, monkeypatch, run):
     A, y = scan()
