@@ -9,7 +9,7 @@ runtime/cuda/attention.cuh, potential.cuh), simulations backwards
 (runtime/pulse.h), samples moved to the grid (runtime/igrog.h), images as small
 networks of the place (runtime/inr.h),
 series seen by unknown coils (runtime/series.h), trains that repeat
-(runtime/repeats.h), matching with a dictionary (runtime/dictionary.h),
+(runtime/repeats.h),
 low rank among similar patches (runtime/similar.h),
 draws of noise and covariances (runtime/moments.h),
 gradient design (runtime/design) and the calls from Python (runtime/python).
@@ -64,7 +64,6 @@ MODULES = (
     "sampled",
     "series",
     "repeats",
-    "dictionary",
     "similar",
     "moments",
     "trains",

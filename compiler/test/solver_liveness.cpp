@@ -22,7 +22,7 @@ using Arrays = std::vector<Array>;
 // Deliberately include different shapes of the same cardinality.
 const std::vector<Shape> shapes{{2}, {1, 2}, {2, 1}, {3, 2}, {2, 3}};
 struct Coverage {
-  int end_aliases = 0, reused = 0, shortened = 0, saved = 0;
+  int end_aliases = 0, reused = 0, shortened = 0, saved = 0, unread = 0;
 };
 
 void require(bool condition, const char *why) {
@@ -110,6 +110,15 @@ void one(std::mt19937_64 &rng, Coverage &coverage) {
   Flags lent(inputs);
   for (auto &flag : lent)
     flag = char(choose(rng, 2));
+  // Some outputs nobody reads: the step returns the others alone.
+  Flags reads(outputs.size());
+  std::vector<int> read;
+  for (std::size_t i = 0; i < outputs.size(); ++i)
+    if ((reads[i] = char(!i || choose(rng, 4))))
+      read.push_back(outputs[i]);
+    else
+      ++coverage.unread;
+  outputs = read;
   std::vector<Kept> saved;
   if (choose(rng, 2)) {
     const int v = choose(rng, int(step.shapes.size()));
@@ -117,7 +126,7 @@ void one(std::mt19937_64 &rng, Coverage &coverage) {
     outputs.push_back(v);
     ++coverage.saved;
   }
-  std::unique_ptr<Compiled> plan(step.forward(saved, lent));
+  std::unique_ptr<Compiled> plan(step.forward(saved, lent, reads));
   plan->set({});
   const auto &lower = plan->steps;
   const int end = int(lower.size()), values = int(plan->shapes.size());
@@ -269,9 +278,10 @@ int main(int argc, char **argv) {
     }
   }
   require(coverage.end_aliases > 0 && coverage.reused > 0 && coverage.shortened > 0 &&
-              coverage.saved > 0,
+              coverage.saved > 0 && coverage.unread > 0,
           "random sample missed important planner paths");
   std::cout << cases << " lists; " << coverage.end_aliases << " same-op handoffs; "
             << coverage.reused << " lists with reuse; " << coverage.shortened
-            << " lists with extra temporaries; " << coverage.saved << " with saved values\n";
+            << " lists with extra temporaries; " << coverage.saved << " with saved values; "
+            << coverage.unread << " outputs nobody reads\n";
 }

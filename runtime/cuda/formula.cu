@@ -6,10 +6,11 @@
 
 #include <cuda_runtime.h>
 
-#include "../formula.h"
+#include "../cuda/nearest.h"
 #include "../cuda/staged.h"
 
 #include <algorithm>
+#include <type_traits>
 #include <vector>
 
 using namespace mrlang_formula;
@@ -199,8 +200,8 @@ __device__ __forceinline__ void gather(const float (&by)[V][N], const float *row
 /// A step with a table, N rows at a time.  The T threads of the block first copy some rows
 /// to `stage`, in shared memory (as BlochSim's kernels do, src/blochsim/_perk_kernels.hpp):
 /// the registers of the voxels leave little of the cache, which is the same memory.
-/// `at(r, v)`: register r of voxel v of this thread.  `four`: the first value to keep.  OUT, MORE:
-/// see `Sums`.  STAGED: they fit there, always.
+/// `at(r, v)`: register r of voxel v of this thread.  `four`: the first value to keep.
+/// OUT, MORE: see `Sums`.  STAGED: they fit there, always.
 template <int SHAPE, int T, int V, int N, int OUT, int MORE, bool STAGED, class At>
 __device__ __forceinline__ void rows(const Table &q, int kind, int from, int to, int four,
                                      float *stage, At at) {
@@ -321,14 +322,37 @@ __device__ __forceinline__ void rows(const Table &q, int kind, int from, int to,
     rows<SHAPE, T, V, SOME, LATE, LATE, false>(q, kind, from, to, four, stage, at);
 }
 
-constexpr int NONE = -1, SEVERAL = -2;
+/// What a kernel is made for: the function of its tables, NONE or SEVERAL of them, or
+/// NEAREST for signals of K numbers, all of whose rows are scored or few (`of_signals`); with
+/// K 0 for those of any number, in double precision.
+constexpr int NONE = -1, SEVERAL = -2, SIGNALS = 16;
+
+constexpr int of_signals(int K, int shape, bool all) {
+  return SIGNALS + 6 * K + 2 * (narrow(shape) - NEAREST) + all;
+}
+
+/// A step with NEAREST for signals of K numbers, or any with K 0.
+/// `x(k, v)`: number k of voxel v's signal.
+template <int K, int SHAPE, int T, int V, class R, class X, class At>
+__device__ __forceinline__ void nearest(const Table &t, bool all, X x, int to, float *stage,
+                                        At at) {
+  constexpr int PARTS = SHAPE == NEAREST_COMPLEX ? 2 : 1;
+  constexpr bool PAIRED = SHAPE != NEAREST;
+  const Cones<R> c(t);
+  const auto into = [&](int v) -> float & { return at(to, v); };
+  if (all)
+    every<K, PARTS, PAIRED, V, T>(c, reinterpret_cast<R *>(stage),
+                                  STAGE / int(sizeof(R) / sizeof(float)), x, into);
+  else
+    search<K, PARTS, PAIRED, V>(c, x, into);
+}
 
 /// Where a voxel is, by its number.
-struct Voxel {
+struct Where {
   int64_t number;
   unsigned at[4]; // a division of 64 bits is a function, for which registers are cleared
-  __device__ __forceinline__ Voxel() {}
-  __device__ __forceinline__ Voxel(const Card &q, int64_t number) : number(number) {
+  __device__ __forceinline__ Where() {}
+  __device__ __forceinline__ Where(const Card &q, int64_t number) : number(number) {
     unsigned rest = unsigned(number);
 #pragma unroll
     for (int k = 3; k >= 0; --k) {
@@ -344,6 +368,38 @@ struct Voxel {
            at[3] * p.strides[3];
   }
 };
+
+/// What a step looks for the nearest row of, for the voxels of a thread: `(k, v)`.
+template <int V, class R, class At> struct Signal {
+  const Card &q;
+  const At &at;
+  const bool laid;
+  const int from;
+  Where voxel[V];
+  __device__ __forceinline__ Signal(const Card &q, const At &at, int64_t first, int apart,
+                                    bool laid, int from)
+      : q(q), at(at), laid(laid), from(from) {
+#pragma unroll
+    for (int v = 0; v < V; ++v)
+      voxel[v] = Where(q, first + v * apart);
+  }
+  __device__ __forceinline__ R operator()(int k, int v) const {
+    if (!laid)
+      return at(from + k, v);
+    return voxel[v].number < q.voxels
+               ? *reinterpret_cast<const R *>(voxel[v].in(q.places[from + k]))
+               : R(0);
+  }
+};
+
+/// Blocks that a processor is to have room for (`together`), of any kernel.
+constexpr int blocks_for(int V, int SHAPE, int ROOM) {
+  if (SHAPE >= SIGNALS) { // which has its voxels in registers, and forty more or some
+    const int kind = (SHAPE - SIGNALS) % 6, numbers = (SHAPE - SIGNALS) / 6 * (kind < 2 ? 1 : 2);
+    return numbers == 0 ? 4 : V == 1 ? 7 : 65536 / (128 * (4 * numbers + (kind < 4 ? 40 : 48)));
+  }
+  return V == 1 ? 1 : together(ROOM);
+}
 
 /// Up to N steps that need nothing of each other (`at_once`), `some` of them, from `w` on:
 /// all are asked for before the first is waited for, as is what they read.
@@ -407,7 +463,7 @@ __device__ __forceinline__ void arrays(const Card &q, int64_t first, int apart, 
 
 /// And of the others.
 template <int V, int N, class At>
-__device__ __forceinline__ void arrays(const Card &q, const Voxel (&mine)[V], const Words (&w)[N],
+__device__ __forceinline__ void arrays(const Card &q, const Where (&mine)[V], const Words (&w)[N],
                                        int some, bool writes, At held) {
   float now[N][V];
 #pragma unroll
@@ -431,16 +487,42 @@ __device__ __forceinline__ void arrays(const Card &q, const Voxel (&mine)[V], co
           *mine[v].in(q.places[w[i].a_b >> 16]) = now[i][v] + held(w[i].a_b & 0xffff, v);
 }
 
+/// TAKE.
+template <int V, int N, class At>
+__device__ __forceinline__ void numbers(const Card &q, const Words (&w)[N], int some, At held) {
+  float now[N][V];
+#pragma unroll
+  for (int i = 0; i < N; ++i) {
+    if (i >= some)
+      continue;
+    const Table &t = q.tables[w[i].a_b >> 16];
+#pragma unroll
+    for (int v = 0; v < V; ++v)
+      now[i][v] = t.turns[row_of(t, held(w[i].a_b & 0xffff, v)) * t.turns_row + (w[i].c & 0xffff)];
+  }
+#pragma unroll
+  for (int i = 0; i < N; ++i)
+    if (i < some)
+#pragma unroll
+      for (int v = 0; v < V; ++v)
+        held(w[i].op_to >> 16, v) = now[i][v];
+}
+
 /// T threads a block with V voxels each.  SHAPE: of the tables, NONE or SEVERAL of them.
 template <int T, int V, int SHAPE, int ROOM>
-__global__ void __launch_bounds__(T, V == 1 ? 1 : together(ROOM)) k_formula(Card q) {
+__global__ void __launch_bounds__(T, blocks_for(V, SHAPE, ROOM)) k_formula(Card q) {
   const int64_t first = int64_t(blockIdx.x) * V * T + threadIdx.x;
   if (SHAPE == NONE && first >= q.voxels)
     return; // with a table all threads copy
   static_assert(SHAPE != NONE || V == 1);
-  const Voxel only = SHAPE == NONE ? Voxel(q, first) : Voxel();
+  const Where only = SHAPE == NONE ? Where(q, first) : Where();
   const auto held = [mine = room + threadIdx.x](int r, int v) -> float & {
     return mine[(r * V + v) * T];
+  };
+  constexpr bool DOUBLE = SHAPE >= SIGNALS && SHAPE < SIGNALS + 6;
+  using R = std::conditional_t<DOUBLE, double, float>;
+  const auto signal = [&](int kind, int from) {
+    return Signal<V, R, decltype(held)>(q, held, first, T, kind & LAID, from);
   };
   Words next = q.steps[0]; // asked for while the step before is done
   for (int s = 0; s < q.count; ++s) {
@@ -454,7 +536,10 @@ __global__ void __launch_bounds__(T, V == 1 ? 1 : together(ROOM)) k_formula(Card
         float *const stage = room + q.registers * T * V;
         const int kind = int(ic), from = int(ia), into = int(to);
         const int four = int(w.k & 0xfffc); // of a `Range`
-        if constexpr (SHAPE >= 0)
+        if constexpr (SHAPE >= SIGNALS)
+          nearest<(SHAPE - SIGNALS) / 6, NEAREST + (SHAPE - SIGNALS) % 6 / 2, T, V, R>(
+              t, (SHAPE - SIGNALS) % 2, signal(kind, from), into, stage, held);
+        else if constexpr (SHAPE >= 0)
           rows<SHAPE, T, V, ROOM>(t, kind, from, into, four, stage, held);
         else if (t.shape == COSINE)
           rows<COSINE, T, V, ROOM>(t, kind, from, into, four, stage, held);
@@ -462,6 +547,15 @@ __global__ void __launch_bounds__(T, V == 1 ? 1 : together(ROOM)) k_formula(Card
           rows<HYPERBOLIC, T, V, ROOM>(t, kind, from, into, four, stage, held);
         else if (t.shape == EXPONENTIAL)
           rows<EXPONENTIAL, T, V, ROOM>(t, kind, from, into, four, stage, held);
+        else if (t.shape == NEAREST)
+          nearest<0, NEAREST, T, V, R>(
+              t, all_of_them(t, Cones<R>(t)), signal(kind, from), into, stage, held);
+        else if (t.shape == NEAREST_PAIRED)
+          nearest<0, NEAREST_PAIRED, T, V, R>(
+              t, all_of_them(t, Cones<R>(t)), signal(kind, from), into, stage, held);
+        else if (t.shape == NEAREST_COMPLEX)
+          nearest<0, NEAREST_COMPLEX, T, V, R>(
+              t, all_of_them(t, Cones<R>(t)), signal(kind, from), into, stage, held);
         else
           rows<POSITIVE, T, V, ROOM>(t, kind, from, into, four, stage, held);
         if (s + 1 < q.count)
@@ -472,30 +566,35 @@ __global__ void __launch_bounds__(T, V == 1 ? 1 : together(ROOM)) k_formula(Card
     const Words *const here = q.steps + s;
     if ((s += some - 1) + 1 < q.count)
       next = q.steps[s + 1];
-    if (w.op_to & PRODUCT) {
-      if (some == 1) {
-        const Words one[1] = {w};
+    // Four voxels of a thread overlap each other's waits, and leave few registers.
+    constexpr int N = V > 2 ? 1 : AT_ONCE;
+    if (w.op_to & PRODUCT && (some == 1 || N == 1)) {
+      for (int i = 0; i < some; ++i) {
+        const Words one[1] = {i ? here[i] : w};
         products<V>(one, 1, held);
-      } else {
-        Words all[GROUP] = {w};
-        words(here, some, all);
-        products<V>(all, some, held);
       }
       continue;
     }
-    if (op == LOAD || op == STORE) {
-      // Beside many rows this is nothing, and would else take registers during them.
-      Words all[GROUP] = {w};
-      words(here, some, all);
-      if (w.op_to & LAID_OUT) {
-        arrays<V>(q, first, T, all, some, op == STORE, held);
-        continue;
-      }
-      Voxel mine[V];
+    if (w.op_to & PRODUCT || op == LOAD || op == STORE || op == TAKE) {
+      for (int i = 0; i < some; i += N) {
+        Words all[N] = {i ? here[i] : w};
+        const int count = some - i;
+        words(here + i, count, all);
+        if (w.op_to & PRODUCT) {
+          products<V>(all, count, held);
+        } else if (op == TAKE) {
+          numbers<V>(q, all, count, held);
+        } else if (w.op_to & LAID_OUT) {
+          arrays<V>(q, first, T, all, count, op == STORE, held);
+        } else {
+          // Beside many rows this is nothing, and would else take registers during them.
+          Where mine[V];
 #pragma unroll
-      for (int v = 0; v < V; ++v)
-        mine[v] = SHAPE == NONE ? only : Voxel(q, first + v * T);
-      arrays<V>(q, mine, all, some, op == STORE, held);
+          for (int v = 0; v < V; ++v)
+            mine[v] = SHAPE == NONE ? only : Where(q, first + v * T);
+          arrays<V>(q, mine, all, count, op == STORE, held);
+        }
+      }
       continue;
     }
 #pragma unroll
@@ -597,12 +696,62 @@ bool launched(const Card &q, [[maybe_unused]] int room, int stage, cudaStream_t 
   return fit >= 32;
 }
 
+/// The kernels for signals of K numbers or more; false where K has none.
+template <int K> bool launched_signals(const Card &q, const Table &t, cudaStream_t stream) {
+  if constexpr (K > WRITTEN) {
+    return false;
+  } else {
+    const Cones<float> c(t);
+    if (c.K != K)
+      return launched_signals<K + 1>(q, t, stream);
+    const int fit = (TILE / 4 - BLOCK) / q.registers; // the search needs no BLOCK, and has it here
+    const auto run = [&](auto shape) {
+      constexpr int SHAPE = decltype(shape)::value;
+      if (all_of_them(t, c)) { // which more voxels of a thread share
+        if (fit >= 512)
+          launch_with<128, 4, of_signals(K, SHAPE, true), ANY>(q, BLOCK, stream);
+        else if (fit >= 256)
+          launch_with<64, 4, of_signals(K, SHAPE, true), ANY>(q, BLOCK, stream);
+        else if (fit >= 128)
+          launch_with<64, 2, of_signals(K, SHAPE, true), ANY>(q, BLOCK, stream);
+        return fit >= 128;
+      }
+      if (fit >= 128)
+        launch_with<128, 1, of_signals(K, SHAPE, false), ANY>(q, 0, stream);
+      return fit >= 128;
+    };
+    return t.shape == NEAREST          ? run(std::integral_constant<int, NEAREST>())
+           : t.shape == NEAREST_PAIRED ? run(std::integral_constant<int, NEAREST_PAIRED>())
+                                       : run(std::integral_constant<int, NEAREST_COMPLEX>());
+  }
+}
+
+/// The kernels for images in double precision.
+bool launched_doubles(const Card &q, const Table &t, cudaStream_t stream) {
+  if ((TILE / 4 - BLOCK) / q.registers < 128)
+    return false;
+  const auto run = [&](auto shape) {
+    constexpr int SHAPE = decltype(shape)::value;
+    if (all_of_them(t, Cones<double>(t)))
+      launch_with<128, 1, of_signals(0, SHAPE, true), ANY>(q, BLOCK, stream);
+    else
+      launch_with<128, 1, of_signals(0, SHAPE, false), ANY>(q, 0, stream);
+    return true;
+  };
+  const int shape = narrow(t.shape);
+  return shape == NEAREST          ? run(std::integral_constant<int, NEAREST>())
+         : shape == NEAREST_PAIRED ? run(std::integral_constant<int, NEAREST_PAIRED>())
+                                   : run(std::integral_constant<int, NEAREST_COMPLEX>());
+}
+
 } // namespace
 
 extern "C" {
 
-/// Registers of the longest program that a card takes.
-__attribute__((visibility("default"))) int64_t mrlang_cuda_formula_most() { return TILE / 4 / 32; }
+/// Registers of the longest program that a card takes, with a table or without.
+__attribute__((visibility("default"))) int64_t mrlang_cuda_formula_most(int64_t tables) {
+  return tables ? (TILE / 4 - BLOCK) / 8 : TILE / 4 / 32;
+}
 
 /// Runs `sizes[0]` steps with `sizes[1]` ports, `sizes[2]` registers and `sizes[3]` tables;
 /// `held` is memory of the card for the steps (16
@@ -650,12 +799,23 @@ mrlang_cuda_formula(const void *steps, const void *ports, const int64_t *sizes, 
   // Memory of the host that is not pinned is read before the copy returns.
   cudaMemcpyAsync(held, table.data(), all, cudaMemcpyHostToDevice, stream);
   bool fits = false;
-  int shape = sizes[3] ? t.tables[0].shape : NONE;
-  for (int64_t i = 1; i < sizes[3]; ++i)
-    shape = t.tables[i].shape == shape ? shape : SEVERAL;
+  int shape = NONE; // of tables whose rows are summed or looked at
+  const Table *signals = nullptr;
+  for (int64_t i = 0; i < sizes[3]; ++i) {
+    const int one = t.tables[i].shape;
+    if (one == TAKEN)
+      continue;
+    signals = one >= NEAREST && shape == NONE ? &t.tables[i] : nullptr;
+    shape = shape == NONE || (shape == one && one < NEAREST) ? one : SEVERAL;
+  }
+  if (signals && signals->shape >= WIDE)
+    return launched_doubles(q, *signals, stream) && cudaGetLastError() == cudaSuccess ? 0 : 1;
+  if (signals && launched_signals<1>(q, *signals, stream))
+    return cudaGetLastError() == cudaSuccess ? 0 : 2;
+  shape = shape >= TAKEN ? int(SEVERAL) : shape;
   int room = FEW, stage = 0; // for the step that needs the most
   for (int64_t i = 0; i < sizes[0]; ++i)
-    if (const Step &s = step[i]; s.op == ROWS)
+    if (const Step &s = step[i]; s.op == ROWS && t.tables[s.b].shape < TAKEN)
       room = std::max(room, int(room_for(t.tables[s.b].inputs, t.tables[s.b].outputs, s, stage)));
   if (shape == SEVERAL || room == ANY)
     room = ANY, stage = BLOCK;
@@ -667,6 +827,8 @@ mrlang_cuda_formula(const void *steps, const void *ports, const int64_t *sizes, 
   case EXPONENTIAL: fits = launched<EXPONENTIAL>(q, room, stage, stream); break;
   default: fits = launched<POSITIVE>(q, room, stage, stream);
   }
+  if (!fits && shape == NONE && sizes[3]) // a long program, for the kernels with fewer threads
+    fits = launched<SEVERAL>(q, ANY, BLOCK, stream);
   if (!fits)
     return 1;
   return cudaGetLastError() == cudaSuccess ? 0 : 2;

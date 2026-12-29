@@ -2,7 +2,8 @@
 // so that finding out what a step is costs nothing beside doing it, and the registers
 // stay in a core's first cache.
 
-#include "../common/numbers.h"
+#include "../cones_maker.h"
+#include "nearest.h"
 #include "../formula_writer.h"
 
 #include <algorithm>
@@ -75,7 +76,10 @@ MRLANG_HD Lanes logarithm(Lanes x) {
   const Lanes ef = __builtin_convertvector(e, Lanes);
   const Lanes made = z + (y * z * zz - 2.12194440e-4f * ef - .5f * zz) + .693359375f * ef;
   const float inf = std::numeric_limits<float>::infinity();
-  return x == inf ? x : x > 0.f ? made : x == 0.f ? all(-inf) : all(std::numeric_limits<float>::quiet_NaN());
+  return x == inf   ? x
+         : x > 0.f  ? made
+         : x == 0.f ? all(-inf)
+                    : all(std::numeric_limits<float>::quiet_NaN());
 }
 
 template <class F> MRLANG_HD Lanes each(Lanes a, Lanes b, F f) {
@@ -122,7 +126,13 @@ MRLANG_HD void shaped(Lanes x, Lanes &value, Lanes &slope) {
 }
 
 /// Lanes that sums over a table keep for `side` registers of voxels.
-int64_t held_by(const Table &q) { return 4 * 2 * int64_t(q.inputs + q.outputs); }
+int64_t held_by(const Table &q) {
+  if (q.shape >= WIDE)
+    return (2 * room_of(Cones<double>(q)) + LANES - 1) / LANES;
+  if (q.shape >= NEAREST)
+    return (room_of(Cones<float>(q)) + LANES - 1) / LANES;
+  return 4 * 2 * int64_t(q.inputs + q.outputs);
+}
 
 /// A step with a table for S registers of voxels, row after row (`Kind`): `x` and what
 /// lies behind it, `apart` between numbers, to `to`.
@@ -225,6 +235,19 @@ struct Run {
       return a.data + port.item * a.item + port.part * a.part + at[0] * a.strides[0] +
              at[1] * a.strides[1] + at[2] * a.strides[2] + at[3] * a.strides[3];
     };
+    const auto load = [&](int port, auto *into) {
+      using T = std::remove_pointer_t<decltype(into)>;
+      int64_t by;
+      const T *const from = reinterpret_cast<const T *>(place(p.ports[port], by));
+      by /= sizeof(T) / sizeof(float);
+      if (by == 1)
+        std::memcpy(into, from, sizeof(T) * count);
+      else
+        for (int i = 0; i < count; ++i)
+          into[i] = from[i * by];
+      for (int i = count; i < side * LANES; ++i)
+        into[i] = into[count - 1];
+    };
 #define EACH(expression)                                                                         \
   for (int i = 0; i < side; ++i)                                                                 \
     to[i] = (expression);                                                                        \
@@ -236,19 +259,7 @@ struct Run {
       switch (s.op) {
       case CONST:
         EACH(all(k));
-      case LOAD: {
-        int64_t by;
-        const float *const from = place(p.ports[s.a], by);
-        float *const into = reinterpret_cast<float *>(to);
-        if (by == 1)
-          std::memcpy(into, from, sizeof(float) * count);
-        else
-          for (int i = 0; i < count; ++i)
-            into[i] = from[i * by];
-        for (int i = count; i < side * LANES; ++i)
-          into[i] = into[count - 1];
-        break;
-      }
+      case LOAD: load(s.a, reinterpret_cast<float *>(to)); break;
       case STORE: {
         const Port &port = p.ports[s.b];
         int64_t by;
@@ -308,12 +319,42 @@ struct Run {
       }
       case ROWS: {
         const Table &q = t.tables[s.b];
+        const auto look = [&](auto number) {
+          using T = decltype(number);
+          const T *x = reinterpret_cast<const T *>(a);
+          float *const into = reinterpret_cast<float *>(to);
+          T *const some = reinterpret_cast<T *>(held);
+          if (s.c & LAID) {
+            T *const mine = reinterpret_cast<T *>(held + held_by(q));
+            for (int i = 0; i < q.inputs; ++i)
+              load(s.a + i, mine + i * width);
+            x = mine;
+          }
+          const Cones<T> c(q);
+          const bool all = q.turns_row > 0;
+          const int shape = narrow(q.shape);
+          shape == NEAREST          ? nearest<false, false>(c, all, x, into, count, width, some)
+          : shape == NEAREST_PAIRED ? nearest<false, true>(c, all, x, into, count, width, some)
+                                    : nearest<true, true>(c, all, x, into, count, width, some);
+        };
+        if (q.shape >= NEAREST) {
+          q.shape >= WIDE ? look(double()) : look(float());
+          break;
+        }
         switch (q.shape) {
         case COSINE: rows<COSINE>(q, s, a, to, side, apart, held); break;
         case HYPERBOLIC: rows<HYPERBOLIC>(q, s, a, to, side, apart, held); break;
         case EXPONENTIAL: rows<EXPONENTIAL>(q, s, a, to, side, apart, held); break;
         default: rows<POSITIVE>(q, s, a, to, side, apart, held);
         }
+        break;
+      }
+      case TAKE: {
+        const Table &q = t.tables[s.b];
+        const float *const x = reinterpret_cast<const float *>(a), *const from = q.turns + s.c;
+        float *const into = reinterpret_cast<float *>(to);
+        for (int i = 0; i < side * LANES; ++i)
+          into[i] = from[row_of(q, x[i]) * q.turns_row];
         break;
       }
       case FLOOR: EACH(each(a[i], a[i], [](float x, float) { return std::floor(x); }));
@@ -329,16 +370,22 @@ struct Run {
   void all_of_them() const {
     const int64_t rows = n[0] * n[1] * n[2], parts = (n[3] + width - 1) / width;
     int64_t more = 0;
+    // As many for each thread, or a few at a time where some voxels take longer: those
+    // that are far from every row of a table.
+    int64_t some = rows * parts / omp_get_max_threads() + 1;
     for (const Step &s : p.steps)
-      if (s.op == ROWS)
-        more = std::max(more, held_by(t.tables[s.b]) * LANES);
+      if (s.op == ROWS) {
+        more = std::max(more, held_by(t.tables[s.b]) * LANES +
+                                  (s.c & LAID ? 2 * t.tables[s.b].inputs * width : 0));
+        some = t.tables[s.b].shape >= NEAREST ? 4 : some;
+      }
 #pragma omp parallel if (rows * parts > 1)
     {
       const size_t all = (size_t(p.registers) + 1) * width;
       std::vector<float> held(all + more + LANES);
       const size_t off = reinterpret_cast<uintptr_t>(held.data()) / 4 % LANES;
       Lanes *const room = reinterpret_cast<Lanes *>(held.data() + (off ? LANES - off : 0));
-#pragma omp for schedule(static)
+#pragma omp for schedule(dynamic, some)
       for (int64_t i = 0; i < rows * parts; ++i) {
         const int64_t row = i / parts, x = i % parts * width;
         const int64_t at[4] = {row / (n[1] * n[2]), row / n[2] % n[1], row % n[2], x};
@@ -379,6 +426,23 @@ MRLANG_EXPORT void mrlang_cpu_formula_read(const void *program, int64_t *sizes, 
     std::memcpy(steps, p.steps.data(), sizeof(Step) * p.steps.size());
   if (ports)
     std::memcpy(ports, p.ports.data(), sizeof(Port) * p.ports.size());
+}
+
+/// Numbers that a NEAREST table of `count` rows of `n` numbers holds, whose real parts come
+/// first where `parts` is 2.
+MRLANG_EXPORT int64_t mrlang_cpu_formula_cones_size(int64_t count, int64_t n, int64_t parts) {
+  return Cones<float>(nullptr, count, int(n), int(parts)).size();
+}
+
+/// Makes them; `together`: for a card.  Returns whether rows may be left out.
+MRLANG_EXPORT int64_t mrlang_cpu_formula_cones(const void *rows, int64_t count, int64_t n,
+                                               int64_t parts, int64_t together, int64_t twice,
+                                               void *to) {
+  const auto make = [&](auto number) {
+    const Cones made(static_cast<const decltype(number) *>(to), count, int(n), int(parts));
+    return enclosed(static_cast<const double *>(rows), count, made, together);
+  };
+  return twice ? make(double()) : make(float());
 }
 
 MRLANG_EXPORT int64_t mrlang_cpu_formula(const void *program, const void *task) {
