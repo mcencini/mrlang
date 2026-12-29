@@ -14,6 +14,7 @@ from ._linop import (
     FFT,
     Coils,
     Diagonal,
+    LinearOperator,
     Mix,
     Multiply,
     Sampling,
@@ -230,6 +231,10 @@ def solve(
     settings = pinned or any(t is not None for t in (iters, check, x0))
     if method == "direct" and settings:
         raise ValueError("explicit CG settings conflict with a direct solve")
+    # Comparing Fourier gains and cancelling axes must see the same
+    # source revision as the original-equation check at the end.
+    if isinstance(encoding, LinearOperator):
+        encoding._renew()
     local, transform, gain = _coordinates(encoding)
     kind = _structure(local)
     if live(encoding):
