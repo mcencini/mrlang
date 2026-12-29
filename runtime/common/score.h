@@ -114,7 +114,9 @@ inline double places(const compose::Pass &p) {
   double all = 1;
   for (int d = p.table.begin; d < p.table.end; ++d)
     all *= double(p.samples[size_t(d)]);
-  return 4 * all;
+  // And their order, by which those of one place follow each other (`pass_read`).
+  const bool ordered = p.table.most > 1 && double(p.table.all) == all && p.table.end < 3;
+  return 4 * all * (ordered ? 2 : 1);
 }
 inline double listed(const compose::Table &t, const Triple &grid) {
   double places = 1;
