@@ -40,6 +40,27 @@ control. At four workers the faster traversal stayed the same in just 6 of
 change. FFT factorization varies with extent, the nominal size describes
 one array, and NumPy does not execute the MRLang planner.
 
+## Archived MRLang measurements
+
+Run `python -m bench.schedule_threads` with timings-cpu.jsonl.gz at Git blob
+bea12b807b386bb46149c67fc68f7cac4b459fcc. Among explicitly marked fit rows,
+651 distinct draws on five CPU models have times for both plain and lines
+at one, two and four threads at the same slab and all other recorded input
+fields. Compare the winner at one or two threads with the winner at four.
+Fractional loss is the time of the transferred choice on four threads divided
+by the faster recorded four-thread time, minus one.
+
+| Source to target | Winner changes | Mean loss | p95 loss |
+| --- | ---: | ---: | ---: |
+| 1 to 4 | 223/651 | 6.23% | 43.22% |
+| 2 to 4 | 143/651 | 1.79% | 11.47% |
+
+Even restricting both endpoints to gaps above 5%, 149 of 473 change from
+one to four threads. For subspace problems 74 of 118 change before filtering.
+This tests the cost of ignoring thread count. Existing wisdom already
+includes the thread count. The comparison ignores memory preferences,
+does not identify the cause of the change and does not measure new plans.
+
 ## Native comparison
 
 For a reusable Linux CPU environment use the toolchain and compiler build in
