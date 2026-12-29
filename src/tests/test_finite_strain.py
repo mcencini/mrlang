@@ -190,3 +190,37 @@ def test_mapped_domain_checks_include_every_batch():
     u[0, 1, 1] = -torch.arange(3.0)
     with pytest.raises(ValueError, match="positive determinant"):
         mapped(u, h)
+
+
+@pytest.mark.usefixtures("compiler")
+@pytest.mark.parametrize("model", [stvk, neo_hookean])
+def test_gradient_of_directional_stiffness(model):
+    gen = torch.Generator().manual_seed(294)
+    h = torch.tensor([1.5, 0.75], dtype=torch.float64)
+    u = 0.05 * torch.randn(2, 3, 4, generator=gen, dtype=h.dtype)
+    lam = torch.rand(3, 4, generator=gen, dtype=h.dtype)
+    mu = torch.tensor(0.75, dtype=h.dtype)
+    args = (u, lam, mu, h)
+    v, w = (torch.randn(u.shape, generator=gen, dtype=h.dtype) for _ in range(2))
+
+    def grid(spacing):
+        return GridDifferences(
+            (1, 0), spacing=spacing, boundary=("clamp", "periodic"), scheme="forward"
+        )
+
+    def stiffness(x, a, b, spacing):
+        def energy(z):
+            return model(grid(spacing), z, a, b)[0]
+
+        def slope(z):
+            return torch.func.jvp(energy, (z,), (v,))[1]
+
+        return torch.func.jvp(slope, (x,), (w,))[1]
+
+    got = torch.func.grad(stiffness, argnums=(0, 1, 2, 3))(*args)
+    ref = tuple(t.clone().requires_grad_() for t in args)
+    value = energy_reference(grid(ref[-1]), *ref[:-1], model)
+    grad = torch.autograd.grad(value, ref[0], create_graph=True)[0]
+    hv = torch.autograd.grad(grad, ref[0], v, create_graph=True)[0]
+    want = torch.autograd.grad(hv, ref, w)
+    torch.testing.assert_close(got, want)

@@ -36,9 +36,8 @@ saving the inner primals in the custom JVP lost the outer tangent.
 The CPU frontend now separates the inner primal and tangent before
 calling the generated stencil at two active JVP levels. The same
 product rule applies to the complex adjoint with real directions in
-complex coordinates. Three nested JVPs or two JVPs combined
-with an active `torch.func.grad` raise explicitly. A single JVP over
-reverse mode remains available for Hessian products.
+complex coordinates. Three nested JVPs raise explicitly. A single
+JVP over reverse mode remains available for Hessian products.
 
 This matters even for fixed face weights. Varying spacing changes
 both the forward and adjoint difference coefficients. In
@@ -46,3 +45,18 @@ both the forward and adjoint difference coefficients. In
 complex field, weights and spacing of a masked cubic problem and
 checks the result against a separate two-sided gather. The check
 uses the prescribed discrete boundary rules and a fixed mask.
+
+## Differentiating directional curvature
+
+Two JVPs can be combined with one `torch.func.grad` if a JVP is the
+innermost transform at the stencil. For a real loss L, let Dᵥ denote a
+JVP in a fixed direction v. The two supported orders are ∇(Dᵥ Dᵤ L)
+and Dᵥ ∇(Dᵤ L). Both compute a third derivative contracted against u
+and v for smooth L. The test compares them with three reverse passes
+through an independent gather for the squared norm of the masked cubic
+flux, including the field, spatial weights and grid spacing.
+
+Dᵥ Dᵤ (∇L) still raises. With the reverse transform innermost, the
+custom function cannot read the inner dual, and an unguarded call can
+return a spurious zero. Combining two JVPs with multiple active reverse
+transforms also raises. These checks use the PyTorch transform stack.
