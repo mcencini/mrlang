@@ -597,14 +597,11 @@ MRLANG_DEVICE bool by_weight(const List& w, const Make& make, const Run& run)
 	switch ((0 == w.n) ? (unsigned)compose::AS_IT_IS : (1 == w.n) ? w.f0.kind : ~0u) {
 	case compose::COMPLEX: run(make(std::integral_constant<unsigned, compose::COMPLEX>{})); return true;
 	case compose::COMPLEX + 1: run(make(std::integral_constant<unsigned, compose::COMPLEX + 1>{})); return true;
-	case compose::REALS: run(make(std::integral_constant<unsigned, compose::REALS>{})); return true;
-	case compose::BF16: run(make(std::integral_constant<unsigned, compose::BF16>{})); return true;
-	case compose::PAIRS: run(make(std::integral_constant<unsigned, compose::PAIRS>{})); return true;
-	case compose::PAIRS + 1: run(make(std::integral_constant<unsigned, compose::PAIRS + 1>{})); return true;
-	case compose::AS_IT_IS: run(make(std::integral_constant<unsigned, compose::AS_IT_IS>{})); return true;
-	case compose::SQUARES: run(make(std::integral_constant<unsigned, compose::SQUARES>{})); return true;
-	case compose::BF16_SQUARES: run(make(std::integral_constant<unsigned, compose::BF16_SQUARES>{})); return true;
-	default: return false;
+	default:	/* for a measurement only: whatever else is stored stops the launch */
+#ifdef __CUDA_ARCH__
+		__trap();
+#endif
+		return false;
 	}
 }
 
@@ -1413,8 +1410,12 @@ template <class W, class L, class Start>
 MRLANG_DEVICE bool known_weights(cplx* tile, Row Q, unsigned T, L l, Roots turns, unsigned filled, unsigned centred, unsigned live,
 		unsigned tid, unsigned nthreads, const Start& start, const W& op)
 {
-	return by_weight(op.w, [&](auto known) { return KnownWeighing<decltype(known)::value, W>{ op }; },
-		[&](const auto& op) { there_and_back(tile, Q, T, l, turns, filled, centred, live, tid, nthreads, start, op); });
+#ifdef __CUDA_ARCH__
+	if ((1 != op.w.n) || (compose::SQUARES != op.w.f0.kind))
+		__trap();
+#endif
+	there_and_back(tile, Q, T, l, turns, filled, centred, live, tid, nthreads, start, KnownWeighing<compose::SQUARES, W>{ op });
+	return true;
 }
 
 template <class L, class Start>
@@ -2248,8 +2249,7 @@ struct OwnWeight {
 template <class Run>
 MRLANG_DEVICE void with_own(const List& w, unsigned coil, const Run& run)
 {
-	if (!by_weight(w, [&](auto known) { return OwnWeight<decltype(known)::value>{ w, coil }; }, run))
-		run(OwnWeight<MIXED>{ w, coil });
+	by_weight(w, [&](auto known) { return OwnWeight<decltype(known)::value>{ w, coil }; }, run);
 }
 
 /* `plane_kernel` of plane.cuh for weights that a list names: all blocks of a launch run at the
@@ -2293,6 +2293,11 @@ __global__ __launch_bounds__(MRLANG_PLANE_THREADS, 2) void any_planes_kernel(Pla
 	const auto of = [](unsigned s, unsigned x) { return (1 == BESIDE) ? s : s * BESIDE + x % BESIDE; };
 	const auto in_row = [](unsigned x) { return (1 == BESIDE) ? x : x / BESIDE; };
 
+#ifdef __CUDA_ARCH__
+	if ((0 != ops.a.in.all.n) || (0 != ops.a.out.all.n))
+		__trap();
+#endif
+
 	for (unsigned f = slot; f < a.items; f += slots) {
 
 		const unsigned s = f % ops.a.planes, item = f / ops.a.planes;
@@ -2307,7 +2312,7 @@ __global__ __launch_bounds__(MRLANG_PLANE_THREADS, 2) void any_planes_kernel(Pla
 
 				const bool there = (w.row < a.n0) && (w.col < live) && op.in.has(w.row);
 
-				held[i] = there ? op.in.all(*op.in.template at<BESIDE>(w.row - op.in.from, of(s, x0 + w.col), in_row(x0 + w.col)), 0, w.row - op.in.from, of(s, x0 + w.col), in_row(x0 + w.col)) : czero();
+				held[i] = there ? *op.in.template at<BESIDE>(w.row - op.in.from, of(s, x0 + w.col), in_row(x0 + w.col)) : czero();
 				w.next();
 			}
 		}
@@ -2384,7 +2389,7 @@ __global__ __launch_bounds__(MRLANG_PLANE_THREADS, 2) void any_planes_kernel(Pla
 					} else {
 
 						while (w.row < a.n0)
-							some(w, [&](unsigned, unsigned j, unsigned x) { return op.in.all(*op.in.template at<BESIDE>(j, of(s, x), in_row(x)), 0, j, of(s, x), in_row(x)); });
+							some(w, [&](unsigned, unsigned j, unsigned x) { return *op.in.template at<BESIDE>(j, of(s, x), in_row(x)); });
 					}
 				});
 
@@ -2460,7 +2465,7 @@ __global__ __launch_bounds__(MRLANG_PLANE_THREADS, 2) void any_planes_kernel(Pla
 
 			const unsigned j = w.row - op.out.from, x = x0 + w.col;
 			cplx* const to = op.out.template at<BESIDE>(j, of(s, x), in_row(x));
-			cplx v = cmul(op.out.all(sum[w.row * T0 + w.col], 0, j, of(s, x), in_row(x)), op.scale);
+			cplx v = cmul(sum[w.row * T0 + w.col], op.scale);
 
 			v = (0 != op.adds) ? cadd(*to, v) : v;
 			total += end(to, v);
