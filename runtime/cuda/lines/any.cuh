@@ -94,6 +94,18 @@ struct Divisor {
 		rest = (unsigned)(g - q * n);
 		return q;
 	}
+
+	/* The same for a number known to have 32 bits: no division is even compiled. */
+	MRLANG_DEVICE unsigned few(unsigned g, unsigned& rest) const
+	{
+#ifdef __CUDACC__
+		const unsigned q = (n <= 1) ? g : (unsigned)__umul64hi(up, g);
+#else
+		const unsigned q = (n <= 1) ? g : (unsigned)mrlang_upper_half(up, g);
+#endif
+		rest = g - q * n;
+		return q;
+	}
 };
 
 struct Listed {
@@ -687,23 +699,37 @@ enum { MIXED = ~0u };
 /* The samples of each place of a short grid, which has some at all of them (compose::Place). */
 struct Gathered {
 
-	const int *start, *entries;
+	const int *start, *entries;	/* no start, where it stores: one sample a place, in their order */
 	unsigned t0, t1, t2;	/* the place in the table: a step along each axis */
-	unsigned r1, r2;	/* extents of the samples along the axes of the table, 1 along others */
+	Divisor r1, r2;		/* extents of the samples along the axes of the table, 1 along others */
 	unsigned most;		/* samples of a place */
 	const int* others;	/* samples that no place goes to, `each` for a place, which get zeros */
 	unsigned each;		/* 0: nobody writes those here */
 
 	MRLANG_DEVICE size_t which(unsigned a, unsigned b, unsigned c) const { return ((size_t)a * t0 + (size_t)b * t1) + (size_t)c * t2; }
+	/* Its samples where it stores: how many, and the first of them. */
+	MRLANG_DEVICE int samples(size_t which, int& from) const
+	{
+		if (nullptr == start) {
+
+			from = (int)which;
+			return 1;
+		}
+
+		from = start[which];
+		return start[which + 1] - from;
+	}
 	/* Sample number `entry` of a place, which is given and goes to that of the sample. */
 	MRLANG_DEVICE void sample(int entry, unsigned& a, unsigned& b, unsigned& c) const { at(entries[entry], a, b, c); }
 	MRLANG_DEVICE void at(int sample, unsigned& a, unsigned& b, unsigned& c) const
 	{
-		const unsigned k = (unsigned)sample, plane = k / r2;
+		/* Some samples a value, so no division: one is some twenty instructions. */
+		unsigned x, y;
+		const unsigned first = r1.few(r2.few((unsigned)sample, x), y);
 
-		c = (0 != t2) ? k % r2 : c;
-		b = (0 != t1) ? plane % r1 : b;
-		a = (0 != t0) ? plane / r1 : a;
+		c = (0 != t2) ? x : c;
+		b = (0 != t1) ? y : b;
+		a = (0 != t0) ? first : a;
 	}
 };
 
@@ -820,7 +846,8 @@ struct Gathers {
 			return 0.;
 
 		const size_t which = t.which(a, b, c);
-		const int from = t.start[which], n = t.start[which + 1] - from;
+		int from;
+		const int n = t.samples(which, from);
 
 		const bool adds = 0 != end.adds(f.out.adds);
 
