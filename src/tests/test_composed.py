@@ -612,7 +612,7 @@ def test_a_transform_takes_the_fold_beside_it(way, library, monkeypatch):
 
 @pytest.mark.parametrize("coils", [1, 3])
 @pytest.mark.parametrize(
-    "last", ["lines", "round", "volume", "short lines", "short round"]
+    "last", ["lines", "round", "volume", "short lines", "short round", "short volume"]
 )
 def test_the_last_store_has_a_solvers_sums(last, coils, library, monkeypatch):
     """``q = N p + lam p + rho G^H G p`` and the parts of ``<p, q>`` in one go on a
@@ -625,7 +625,8 @@ def test_the_last_store_has_a_solvers_sums(last, coils, library, monkeypatch):
     g = torch.Generator().manual_seed(coils)
     cplx = lambda *n: torch.randn(n, dtype=torch.complex64, generator=g)  # noqa: E731
     short, last = "short" in last, last.split()[-1]
-    grid = (12, 128, 18) if last == "volume" else (4, 4, 10) if short else (6, 8, 10)
+    whole = (12, 128, 6) if short else (12, 128, 18)
+    grid = whole if last == "volume" else (4, 4, 10) if short else (6, 8, 10)
     axes = {"lines": (1, 3), "round": (2,), "volume": (1, 2, 3)}[last]
     maps = mr.Coils(cplx(coils, *grid), grid)
     F, W = FFT((coils, *grid), axes), Multiply(cplx(*grid), (coils, *grid))
