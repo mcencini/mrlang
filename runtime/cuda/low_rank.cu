@@ -9,20 +9,13 @@
 
 #include "../low_rank_everywhere.h"
 #include "fitted.h"
-#include "matrices.h"
+#include "on_blocks.h"
 
 #include <algorithm>
 
 using namespace mrlang_low_rank;
 
 namespace {
-
-/// A loop up to a number known here is written out: an array that a loop's count asks
-/// for lies on the thread's stack, in the card's memory.
-#define EVERY(i, from, to) _Pragma("unroll") for (int i = from; i < to; ++i)
-
-/// Few joint entries: every thread sums the products of its own voxels.
-constexpr int FEW = 8;
 
 /// Up to this many a thread takes a whole matrix by itself (`k_shrink`), and holds its
 /// arrays on the stack from 5 on; more are shared out in a block (`k_shrink_together`).
@@ -32,274 +25,26 @@ constexpr int FEW = 8;
 
 } // namespace
 
-/// The columns of a block of many joint entries (or voxels) that are in shared memory at
-/// once, in the place of V, while that is free: the block, and for a derivative beside
-/// it the gradient, zero where the block does not give the result.
-struct Columns {
-  const Problem &p;
-  const Corner &from;
-  const int64_t *rows;
-  const cx *base, *along;
-  cx *held;
-  int k, n, wide;
-  __device__ __forceinline__ Columns(const Problem &p, const Corner &from, const int64_t *rows,
-                                     const Work<float> &w)
-      : p(p), from(from), rows(rows), base(p.data + from.at),
-        along(p.along ? p.along + from.at : nullptr), held(w.V), k(p.k), n((p.k + 1) & ~1),
-        wide(p.along ? n / 2 : n) {}
-
-  __device__ __forceinline__ const cx *x(int i) const { return held + i * n; }
-  __device__ __forceinline__ const cx *d(int i) const { return held + i * n + wide; }
-  __device__ __forceinline__ bool given(int i, int v) const {
-    return inside(p, from, p.by_joint ? v : i);
-  }
-  __device__ __forceinline__ void load(const Threads &team, int v, int count) const {
-    team.each(k, count, [&](int i, int c) {
-      const int64_t o = far(p, from, v + c) + rows[i];
-      held[i * n + c] = base[o];
-      if (along)
-        held[i * n + wide + c] = given(i, v + c) ? along[o] : cx{0.f, 0.f};
-    });
-    team.sync();
-  }
-};
-
-/// The Gram matrix with one entry and its mirror per item; with `Q`, also D M^H + M D^H.
-/// Each entry of the block is read once.
-__device__ __forceinline__ void gram_by_entries(const Threads &team, const Columns &M, int l, cx *G,
-                                                cx *Q) {
-  const int k = M.k, n = M.n;
-  for (int v = 0; v < l; v += M.wide) {
-    const int count = l - v < M.wide ? l - v : M.wide;
-    M.load(team, v, count);
-    team.each(k * (k + 1) / 2, [&](int e) {
-      const int i = (int(sqrtf(8.f * e + 1.f)) - 1) / 2, j = e - i * (i + 1) / 2;
-      const cx *a = M.x(i), *c = M.x(j), *d = M.d(i), *f = M.d(j);
-      cx sum{0.f, 0.f}, cross{0.f, 0.f};
-      for (int m = 0; m < count; ++m) {
-        sum = sum + a[m] * conj(c[m]);
-        if (Q)
-          cross = cross + d[m] * conj(c[m]) + a[m] * conj(f[m]);
-      }
-      const auto add = [&](cx *to, cx part) {
-        if (v)
-          part = part + to[i * n + j];
-        to[i * n + j] = part;
-        to[j * n + i] = conj(part);
-      };
-      add(G, sum);
-      if (Q)
-        add(Q, cross);
-    });
-    team.sync();
-  }
-}
-
-/// The result: S M, or for a derivative S D + Q M.
-__device__ __forceinline__ void apply(const Threads &team, const Columns &M, int l, const cx *S,
-                                      const cx *Q) {
-  const Problem &p = M.p;
-  const int k = M.k, n = M.n;
-  const bool adds = Q && p.extended && M.from.around;
-  // `others`: what a derivative adds to entries that other blocks give, or this one
-  // elsewhere, once those have their own result.
-  const auto deliver_all = [&](int v, int count, bool others) {
-    team.each(k, count, [&](int i, int c) {
-      if (M.given(i, v + c) == others)
-        return;
-      cx sum{0.f, 0.f};
-      for (int j = 0; j < k; ++j) {
-        const cx x = M.held[j * n + c];
-        sum = sum +
-              (Q ? S[i * n + j] * M.held[j * n + M.wide + c] + Q[i * n + j] * x : S[i * n + j] * x);
-      }
-      const int64_t at = M.base - p.data + far(p, M.from, v + c) + M.rows[i];
-      if (others) {
-        atomicAdd(&p.along[at].x, sum.x);
-        atomicAdd(&p.along[at].y, sum.y);
-      } else
-        deliver(p, p.data + at, sum);
-    });
-    team.sync();
-  };
-  for (int others = 0; others <= int(adds && p.by_joint); ++others)
-    for (int v = 0; v < l; v += M.wide) {
-      const int count = l - v < M.wide ? l - v : M.wide;
-      M.load(team, v, count);
-      deliver_all(v, count, others);
-      if (adds && !p.by_joint)
-        deliver_all(v, count, true);
-    }
-}
-
-/// The same with the voxels shared among the threads: each entry is read once.
-/// The threads' sums are added within a warp, and then those of the warps.  With
-/// `along`, also Q = D M^H + M D^H.
-template <int K, bool ALONG = false>
-__device__ __forceinline__ void
-gram_by_voxels(const Threads &team, const Problem &p, const Corner &from, const int64_t *rows,
-               const cx *base, const cx *along, int l, const Work<float> &w) {
-  constexpr int N = (K + 1) & ~1, WARPS = ALONG ? 2 : 4, FIELDS = ALONG ? 2 : 1;
-  constexpr int ENTRIES = FIELDS * K * K;
-  float sums[ENTRIES] = {};
-  const auto count = [&](int field, int i, int j, cx a) {
-    float *const to = sums + field * K * K;
-    to[i * K + j] += a.x;
-    if (j > i)
-      to[j * K + i] += a.y;
-  };
-  team.each(l, [&](int v) {
-    const int64_t o = far(p, from, v);
-    cx x[K], d[K];
-    const bool given = !ALONG || inside(p, from, v);
-    EVERY(i, 0, K) {
-      x[i] = base[o + rows[i]];
-      if (ALONG)
-        d[i] = given ? along[o + rows[i]] : cx{0.f, 0.f};
-    }
-    EVERY(i, 0, K)
-      EVERY(j, i, K) {
-        count(0, i, j, x[i] * conj(x[j]));
-        if (ALONG)
-          count(1, i, j, d[i] * conj(x[j]) + x[i] * conj(d[j]));
-      }
-  });
-  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-  for (int apart = 16; apart; apart /= 2)
-    EVERY(e, 0, ENTRIES)
-      sums[e] += __shfl_xor_sync(~0u, sums[e], apart);
-  // Until G and V are there, the warps' sums lie in their place.
-  float *const all = reinterpret_cast<float *>(w.G);
-  static_assert(WARPS * ENTRIES <= 4 * N * N, "two matrices hold the sums of all warps");
-  EVERY(e, 0, ENTRIES)
-    if (e % 32 == lane)
-      all[warp * ENTRIES + e] = sums[e];
-  team.sync();
-  if (team.first()) {
-    EVERY(e, 0, ENTRIES) {
-      float sum = 0.f;
-      for (int q = 0; q < WARPS; ++q)
-        sum += all[q * ENTRIES + e];
-      sums[e] = sum;
-    }
-    for (int field = 0; field < FIELDS; ++field) {
-      const auto at = [&](int e) { return sums[field * K * K + e]; };
-      cx *const to = field ? third(w) : w.G;
-      EVERY(i, 0, K)
-        EVERY(j, 0, K)
-          to[i * N + j] = hermitian<float>(at, K, i, j);
-    }
-  }
-  team.sync();
-}
-
-/// The derivative along p.along for one image block (`derivative` in low_rank.h).
-template <int K>
-__device__ __forceinline__ double derive_block(const Problem &p, int64_t b, int64_t *rows,
-                                               const Work<float> &w) {
-  const Threads team;
-  const int k = K ? K : p.k, n = (k + 1) & ~1, l = int(p.by_joint ? p.voxels : p.joint);
-  const Corner from = corner(p, b);
-  cx *const base = p.data + from.at, *const along = p.along + from.at, *const Q = third(w);
-  double slope = 0.;
-  team.each(k, [&](int i) { rows[i] = near(p, from, i); });
-  team.sync();
-  if constexpr (K > 0)
-    gram_by_voxels<K, true>(team, p, from, rows, base, along, l, w);
-  else
-    gram_by_entries(team, Columns(p, from, rows, w), l, w.G, Q);
-  derivative(team, k, p.t, w, Q, [&](int, float part) { slope += part; });
-  if constexpr (K == 0) {
-    apply(team, Columns(p, from, rows, w), l, w.G, Q);
-    return slope;
-  }
-  // K joint entries, columns of voxels.
-  team.each(l, [&](int v) {
-    const int64_t o = far(p, from, v);
-    if (!inside(p, from, v))
-      return;
-    cx x[K + 1], d[K + 1];
-    EVERY(i, 0, K) {
-      x[i] = base[o + rows[i]];
-      d[i] = along[o + rows[i]];
-    }
-    EVERY(i, 0, K) {
-      cx sum{0.f, 0.f};
-      EVERY(j, 0, K)
-        sum = sum + w.G[i * n + j] * d[j] + Q[i * n + j] * x[j];
-      deliver(p, base + o + rows[i], sum);
-    }
-  });
-  if (p.extended && from.around) { // added to voxels that other blocks give
-    team.sync();
-    team.each(l, [&](int v) {
-      if (inside(p, from, v))
-        return;
-      const int64_t o = far(p, from, v);
-      EVERY(i, 0, K) {
-        cx sum{0.f, 0.f};
-        EVERY(j, 0, K)
-          sum = sum + Q[i * n + j] * base[o + rows[j]];
-        atomicAdd(&along[o + rows[i]].x, sum.x);
-        atomicAdd(&along[o + rows[i]].y, sum.y);
-      }
-    });
-  }
-  return slope;
-}
-
-template <int K> __global__ void k_derivative(Problem p, double *total) {
-  double slope = 0.;
-  for (int64_t b = blockIdx.x; b < p.blocks; b += gridDim.x) {
-    slope += derive_block<K>(p, b, scratch, work((p.k + 1) & ~1));
-    __syncthreads();
-  }
-  if (total)
-    collect(total, slope * (p.sum ? p.part : 1.f));
-}
-
-/// K: the joint entries if they are few and the shorter side; else 0.
-template <int K>
-__device__ __forceinline__ void shrink_block(const Problem &p, int64_t b, int64_t *rows,
-                                             const Work<float> &w) {
-  const Threads team;
-  const int k = K ? K : p.k, n = (k + 1) & ~1;
-  const int l = int(p.by_joint ? p.voxels : p.joint);
-  const Corner from = corner(p, b);
-  cx *const base = p.data + from.at;
-
-  team.each(k, [&](int i) { rows[i] = near(p, from, i); });
-  team.sync();
-  if constexpr (K > 0)
-    gram_by_voxels<K>(team, p, from, rows, base, nullptr, l, w);
-  else
-    gram_by_entries(team, Columns(p, from, rows, w), l, w.G, nullptr);
-  shrinkage(team, k, p.t, w);
-  if constexpr (K == 0)
-    return apply(team, Columns(p, from, rows, w), l, w.G, nullptr);
-  team.each(l, [&](int v) {
-    if (!inside(p, from, v))
-      return;
-    cx *const column = base + far(p, from, v);
-    cx x[K + 1];
-    EVERY(i, 0, K)
-      x[i] = column[rows[i]];
-    EVERY(i, 0, K) {
-      cx sum{0.f, 0.f};
-      EVERY(j, 0, K)
-        sum = sum + w.G[i * n + j] * x[j];
-      deliver(p, column + rows[i], sum);
-    }
-  });
-}
-
-template <int K> __global__ void k_low_rank(Problem p) {
-  const int n = (p.k + 1) & ~1;
+/// R: the joint entries if they are few and the shorter side; else 0.
+template <int R, int KIND>
+__global__ void k_blocks(Problem p, List a, Shared s, double *total) {
+  double slope[List::SLOPES] = {};
+  using Where = Blocks<(R > 0), !R>; // few columns at a time, but for few rows
+  Where blocks(p, s.wide < a.V);
+  const Steps<KIND, LOWER, Where> steps(a, s, blocks, slope);
+  if (!R)
+    SHARE_STEPS(a, s);
   // More image blocks than one launch takes: each thread block does several.
   for (int64_t b = blockIdx.x; b < p.blocks; b += gridDim.x) {
-    shrink_block<K>(p, b, scratch, work(n));
+    blocks.take(b);
+    if constexpr (R > 0)
+      steps.template run_few<R>(p.t);
+    else
+      steps.run();
     __syncthreads();
   }
+  if (KIND != STEP && total)
+    collect(total, slope[0] * (p.sum ? p.part : 1.f));
 }
 
 // --- the steps of low_rank_everywhere.h ----------------------------------------------------
@@ -389,7 +134,9 @@ template <int E> struct Sliding {
   const int threads, me, side;
   float before[E];
   int j = 0;
-  static constexpr size_t bytes(int side, int threads) { return sizeof(float) * E * side * threads; }
+  static constexpr size_t bytes(int side, int threads) {
+    return sizeof(float) * E * side * threads;
+  }
   __device__ __forceinline__ Sliding(float *held, int side)
       : held(held), threads(blockDim.x), me(threadIdx.x), side(side) {
     EVERY(c, 0, E) before[c] = 0.f;
@@ -1041,15 +788,29 @@ struct Card {
   }
 };
 
+/// The one step on every block.
+List steps(const Problem &p) {
+  List a(1, p.k, int(p.by_joint ? p.voxels : p.joint));
+  a.lower(true, p.t);
+  return a;
+}
+
 void every_block(const Problem &p, double *slope, cudaStream_t stream) {
-  const int matrices = p.along ? 3 : 2;
-  const size_t bytes = scratch_bytes(p.k, matrices);
+  List a = steps(p);
   with_joint(p.by_joint ? p.k : 0, [&](auto K) {
     constexpr int k = decltype(K)::value;
+    const auto run = [&](auto kind, int few) {
+      constexpr int KIND = decltype(kind)::value;
+      const int many = k ? few : threads(p.k);
+      using Here = Blocks<(k > 0), !k>;
+      const Shared s = k ? Steps<KIND, LOWER, Here>::few(k)
+                         : Shared(a, KIND, Here::own(p.k), many, 0, SIZE_MAX, 0, Here::TABLED);
+      k_blocks<k, KIND><<<blocks(p.blocks), many, s.bytes, stream>>>(p, a, s, slope);
+    };
     if (p.along)
-      k_derivative<k><<<blocks(p.blocks), k ? 64 : threads(p.k), bytes, stream>>>(p, slope);
+      run(std::integral_constant<int, ALONG>{}, 64);
     else
-      k_low_rank<k><<<blocks(p.blocks), k ? 128 : threads(p.k), bytes, stream>>>(p);
+      run(std::integral_constant<int, STEP>{}, 128);
   });
 }
 

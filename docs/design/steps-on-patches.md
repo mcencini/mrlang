@@ -1,7 +1,7 @@
 # Steps on patches: one rule
 
 Status: a design, of which the steps on a group are built on the processor
-(`runtime/cpu/patches.h`). It is to replace, and delete:
+(`runtime/cpu/patches.h`) and on a card (`runtime/cuda/patches.h`). It is to replace, and delete:
 
 | today | what it does | lines |
 | --- | --- | --- |
@@ -91,10 +91,17 @@ says only where its groups lie. One thread, milliseconds, by hand / now, the sho
 | the same, 8 patches of 4 | 10.0 / 10.5 | 21.3 / 21.3 |
 | the same, 6 patches of 3 | 28.8 / 31.6 | 62.8 / 63.2 |
 
+**On a card** a thread block takes a group. It reads the group's voxels some at a time into
+shared memory, once for each step and once for the result; a single step has them where its
+eigenvectors are at other times. A single step along up to 8 joint entries needs no voxel in
+shared memory at all: that is chosen by the list and its sizes, not by the prior. Its derivative
+takes up to 10 more registers a thread than the kernel by hand did (116 against 106 for 5
+contrasts), the other kernels about as many or fewer. Times on the A40 are to come.
+
 What made blocks faster is the order of reading: a group is asked for while the one beside it is
-read. Windows and the gradient on a shifted
-grid are still 5 to 15 % slower. A thread holds 17 arrays of a
-group, 0.4 MiB for 5 contrasts and blocks of 8, where low rank held some columns before; similar
+read. Windows and the gradient on a shifted grid are still 5 to 15 % slower. A thread holds 17
+arrays of a group, 0.4 MiB for 5 contrasts and blocks of 8, where low rank held some columns
+before; similar
 patches hold half of what they did.
 
 **Transforms of blocks are a list too** on the processor: turns by a matrix along each axis,
@@ -121,6 +128,16 @@ blocks GCC runs out of registers (20 % with AVX2). The arrays took 0.5 MiB a thr
 Registers that begin where a line of the cache does, and loads that are no function calls,
 made similar patches faster as well: step 53.3 / 43.5, 10.2 / 8.6, 28.6 / 26.7, gradient
 134.6 / 105.8, 21.5 / 17.7, 63.7 / 54.7 for the last three rows of the first table.
+
+On a card transforms of blocks are the same list, too. The array stays in shared memory from step
+to step where it fits (47 KiB), and else one joint entry does at a time. A matrix is applied in
+place: each thread has one number of a line in a register while the line is replaced, so nothing
+holds a second array. The list lies in shared memory as well, because steps are asked for by
+number, which an argument of a kernel allows only by way of the stack.
+
+Loops over products go on from address to address by fixed steps. With addresses worked out for
+every number, nvcc made 163 instructions for eight products of a turn (100 now, 86 to 100 by hand)
+and 57 for four of a sum (40 now, 34 by hand).
 
 ## Order
 
