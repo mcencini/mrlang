@@ -167,7 +167,8 @@ def test_kernels_of_one_name_in_several_files_are_told_apart():
     assert bad == 2
     assert machine_code.compared(now, {}) == ([], 0)
 
-    text = ".visible .entry k(\n)\n{{\n$L__BB{}_2:\n{}\n}}\n.weak .entry other(\n)\n{{\n}}\n"
+    text = ".visible .entry k(\n)\n{{\n$L__BB{}_2:\n{}\n}}\n"
+    text += ".weak .entry other(\n)\n{{\n}}\n"
     first = machine_code.variants(text.format(1, "add"))
     assert set(first) == {"k", "other"}
     assert machine_code.variants(text.format(7, "add")) == first
