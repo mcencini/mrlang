@@ -293,6 +293,50 @@ MRLANG_DEVICE void settled(const Finishing<Op>& op, const Run& run)
 	settled<LOADS>(op.f, [&](const auto& f) { run(Finishing<std::decay_t<decltype(f)>>{ f, op.end }); });
 }
 
+/* A place of the image that all coils read, in the block's shared memory from the first on. */
+struct Shelf {
+
+	cplx* at;
+	bool first;
+	mutable unsigned m;
+
+	MRLANG_DEVICE cplx operator()(const cplx* from) const
+	{
+		cplx& kept = at[m++];
+
+		if (first)
+			kept = *from;
+
+		return kept;
+	}
+};
+
+/* A pass whose loads go by such shelves, `samples` for each place of a tile of T lines. */
+template <class Op>
+struct Shelved {
+
+	const Op& f;
+	cplx* shelves;
+	size_t x0;
+	unsigned T, samples;
+	bool first;
+
+	MRLANG_DEVICE cplx load(size_t, unsigned line, unsigned row, unsigned col) const
+	{
+		return f.load_by(line, row, col, Shelf{ shelves + ((size_t)line * T + (col - x0)) * samples, first, 0 });
+	}
+	MRLANG_DEVICE void store(size_t g, cplx v, unsigned line, unsigned row, unsigned col) const { f.store(g, v, line, row, col); }
+};
+
+template <class Op>
+struct asks<Shelved<Op>> : asks<Op> {};
+
+template <bool LOADS, class Op, class Run>
+MRLANG_DEVICE void settled(const Shelved<Op>& op, const Run& run)
+{
+	settled<LOADS>(op.f, [&](const auto& f) { run(Shelved<std::decay_t<decltype(f)>>{ f, op.shelves, op.x0, op.T, op.samples, op.first }); });
+}
+
 /* A transform along axis AX of an image.  Places are counted over lines of the transform's
  * length, whatever part of them is kept. */
 template <int AX>
@@ -1551,6 +1595,29 @@ MRLANG_DEVICE Keeper end_of(const Keeping& k, unsigned coil, unsigned coils, uns
 		nthreads, k.before, 0 == coil, coil + 1 == coils, 0, 0 };
 }
 
+/* Where a block has the image that all its coils read, in bytes. */
+struct Shelving {
+
+	size_t shelves;
+	unsigned samples;	/* read of a place at most */
+};
+
+template <class End, class Op>
+MRLANG_DEVICE decltype(auto) in_of(const End& end, const Op& op, unsigned coil, unsigned coils, unsigned char*, size_t, unsigned) { return end.in(op, coil, coils); }
+template <class Op>
+MRLANG_DEVICE Shelved<Op> in_of(const Shelving& s, const Op& op, unsigned coil, unsigned, unsigned char* smem, size_t x0, unsigned T)
+{
+	return { op, reinterpret_cast<cplx*>(smem + s.shelves), x0, T, s.samples, 0 == coil };
+}
+
+/* The passes that may read so. */
+template <class Op>
+struct shelves : std::false_type {};
+template <int AX>
+struct shelves<AnyLine<AX>> : std::true_type {};
+template <int AX, bool RISES>
+struct shelves<AnyGathering<AX, true, RISES>> : std::true_type {};
+
 /* The passes that may be asked for it (`Any::sums`). */
 template <class Op>
 struct answers : std::false_type {};
@@ -1585,8 +1652,16 @@ struct hungry<Mixed<R>> : std::integral_constant<bool, (0 == R) || (R > 4)> {};
 #define MRLANG_ANY_REGISTERS(OP, L)
 #endif
 
+/* No more blocks than two share a processor where each keeps values from coil to coil: their
+ * threads may as well have all of its registers. */
+#ifdef __maxnreg__
+#define MRLANG_STRIDED_REGISTERS(OP, L, END) __maxnreg__((std::is_same<END, Shelving>::value ? 128 : std::is_same<L, Heavy>::value ? 128 : hungry<OP>::value ? 96 : std::is_same<OP, Weighing>::value ? 80 : 64))
+#else
+#define MRLANG_STRIDED_REGISTERS(OP, L, END)
+#endif
+
 template <class Op, class L, class End>
-__global__ MRLANG_ANY_REGISTERS(Op, L) void any_strided_kernel(Geom m, L l, const cplx* table, Many<Op> ops, int fwd, unsigned T, End end)
+__global__ MRLANG_STRIDED_REGISTERS(Op, L, End) void any_strided_kernel(Geom m, L l, const cplx* table, Many<Op> ops, int fwd, unsigned T, End end)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
 	const Together mine(blockIdx.x, gridDim.x, ops);
@@ -1598,7 +1673,7 @@ __global__ MRLANG_ANY_REGISTERS(Op, L) void any_strided_kernel(Geom m, L l, cons
 
 		const Op op = ops.item(mine.item + (size_t)c * ops.items);
 
-		strided_block(m, l, table, end.in(op, c, ops.coils), 0 != fwd, T, reinterpret_cast<cplx*>(smem),
+		strided_block(m, l, table, in_of(end, op, c, ops.coils, smem, (size_t)mine.x * T, T), 0 != fwd, T, reinterpret_cast<cplx*>(smem),
 				mine.x, blockIdx.y, threadIdx.x, blockDim.x);
 	}
 }
@@ -2194,26 +2269,67 @@ __global__ void any_each_kernel(size_t places, Many<Op> ops)
 }
 
 template <class Op, class L>
-bool launch_any_strided(const Geom& m, L l, const Many<Op>& ops, cudaStream_t stream, size_t rows, bool fwd, const Answer& answer)
+bool launch_any_strided(const Geom& m, L l, const Many<Op>& given, cudaStream_t stream, size_t rows, bool fwd, const Answer& answer, unsigned samples)
 {
-	return by_answer<Op>(answer, [&](auto end) {
+	const auto go = [&](const Many<Op>& ops, auto end) {
 
 		using End = decltype(end);
+		constexpr bool SHELVES = std::is_same<End, Shelving>::value;
 		static const Room room = room_of(any_strided_kernel<Op, L, End>);
 		const size_t many = rows * ops.items;
-		const Launch b(MRLANG_WHO, { l.P, m.nx, many, m.S_in, m.n_in, m.n_out, fwd, ops.coils, answers<Op>::value && std::is_same<End, Answer>::value }, PASS_STRIDED, l.P, 1, m.nx * many, room, stream);
-		const unsigned T = b.lines;
+		const Launch b(MRLANG_WHO, { l.P, m.nx, many, m.S_in, m.n_in, m.n_out, fwd, ops.coils, SHELVES ? 2 : answers<Op>::value && std::is_same<End, Answer>::value }, PASS_STRIDED, l.P, 1, m.nx * many, room, stream);
 		const cplx* table = twiddles(l.P);
+		unsigned T = b.lines, threads = b.threads;
+		size_t shared = shared_of(l.P, T);
 
 		if ((0 == T) || (nullptr == table))
 			return false;
 
+		if constexpr (SHELVES) {
+
+			const auto whole = [&]() {
+
+				end.shelves = (shared_of(l.P, T) + 15) / 16 * 16;
+				return end.shelves + sizeof(cplx) * m.n_in * T * end.samples;
+			};
+
+			while (((shared = whole()) > MRLANG_LINES_SHARED) && (T > 4))
+				T /= 2;
+
+			if (shared > MRLANG_LINES_SHARED)
+				return false;
+
+			/* Two such blocks have a processor to themselves. */
+			threads = (shared > MRLANG_LINES_SHARED / 2) ? std::max(threads, 256u) : threads;
+		}
+
 		l.bare = tune().bare;
 
 		const dim3 grid((unsigned)((m.nx + T - 1) / T) * ops.items, (unsigned)rows);
-		any_strided_kernel<Op, L, End><<<grid, b.threads, shared_of(l.P, T), stream>>>(m, l, table, ops, fwd ? 1 : 0, T, end);
+		any_strided_kernel<Op, L, End><<<grid, threads, shared, stream>>>(m, l, table, ops, fwd ? 1 : 0, T, end);
 		return true;
-	});
+	};
+
+	/* An image that all items load is read once if one block has them all. */
+	if constexpr (shelves<Op>::value) {
+
+		static const char* const wanted = getenv("MRLANG_SHELVES");	/* trial */
+
+		if (given.one && (given.items > 1) && ((nullptr == wanted) || (0 != atoi(wanted)))) {
+
+			Many<Op> ops = given;
+
+			ops.coils = given.items;
+			ops.items = 1;
+			ops.one = false;
+
+			/* Samples are read in fours (`Gathers`). */
+			if (go(ops, Shelving{ 0, (samples > 1) ? (samples + 3) / 4 * 4 : 1 }))
+				return true;
+		}
+	}
+
+	return by_answer<Op>(answer, [&](auto end) { return go(given, end); });
 }
 
 template <class Op, class L>
@@ -2437,7 +2553,7 @@ bool launch_any_turn(const Cube& m, const Many<Weighing>& ops, cplx* grid, ptrdi
 
 #endif
 
-#define MRLANG_KIND_any_strided(OP, L) template bool mrlang_lines::launch_any_strided<OP, mrlang_lines::L>(const mrlang_lines::Geom&, mrlang_lines::L, const mrlang_lines::Many<OP>&, cudaStream_t, size_t, bool, const mrlang_lines::Answer&);
+#define MRLANG_KIND_any_strided(OP, L) template bool mrlang_lines::launch_any_strided<OP, mrlang_lines::L>(const mrlang_lines::Geom&, mrlang_lines::L, const mrlang_lines::Many<OP>&, cudaStream_t, size_t, bool, const mrlang_lines::Answer&, unsigned);
 #define MRLANG_KIND_any_row(OP, L) template bool mrlang_lines::launch_any_row<OP, mrlang_lines::L>(size_t, size_t, mrlang_lines::L, const mrlang_lines::Many<OP>&, cudaStream_t, bool, unsigned);
 #define MRLANG_KIND_any_round(OP, L) template bool mrlang_lines::launch_any_round<OP, mrlang_lines::L>(const mrlang_lines::Geom&, mrlang_lines::L, const mrlang_lines::Many<OP>&, cudaStream_t, size_t, const mrlang_lines::Answer&, unsigned, unsigned, bool);
 #define MRLANG_KIND_any_inner(OP, L) template bool mrlang_lines::launch_any_inner<OP, mrlang_lines::L>(mrlang_lines::cplx*, ptrdiff_t, size_t, size_t, mrlang_lines::L, const mrlang_lines::Outer&, const mrlang_lines::Many<OP>&, cudaStream_t);

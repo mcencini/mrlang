@@ -995,13 +995,16 @@ def _rounds(seed: int) -> list:
     return [*A, Multiply(cplx(*lead[1:]), lead), *[f.H for f in reversed(A)]]
 
 
+@pytest.mark.parametrize("way", ["there", "there and back"])
 @pytest.mark.parametrize("some", range(4))
-def test_a_block_sums_its_coils_before_it_writes(some, library, monkeypatch):
+def test_a_block_takes_the_image_once_for_its_coils(some, way, library, monkeypatch):
     lib, _, _ = library
-    ran = [
-        _checked(seed, lib, monkeypatch, factors=_rounds(seed))
-        for seed in range(100 * some, 100 * some + 12)
-    ]
+    ran = []
+    for seed in range(100 * some, 100 * some + 12):
+        factors = _rounds(seed)
+        if way == "there":
+            factors = factors[: len(factors) // 2]
+        ran.append(_checked(seed, lib, monkeypatch, factors=factors))
     assert ran.count(None) > 6
 
 

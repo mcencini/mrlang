@@ -1325,7 +1325,7 @@ struct Any {
 
 					const auto ops = many(one, then, beside);
 
-					return by_length(l, [&](auto l) { return launch_any_strided(m, l, ops, s, rows, p.forward, answer); });
+					return by_length(l, [&](auto l) { return launch_any_strided(m, l, ops, s, rows, p.forward, answer, falls ? (unsigned)p.load.table.most : 1u); });
 				};
 				constexpr int AX = decltype(op)::axis;
 				const Gathered fall = gathered(p.load), rise = gathered(p.store);
