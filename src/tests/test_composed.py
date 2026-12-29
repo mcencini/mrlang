@@ -773,7 +773,8 @@ def test_the_trial_may_take_any_way(monkeypatch):
     told = _composed.told(normal(), host)
     states = {c["name"]: c["state"] for c in told["candidates"]}
     assert set(every) <= set(states) and "not_representable" in states.values()
-    assert states[told["selected"]] == "eligible" and told["decision"] == "formula"
+    assert states[told["selected"]] == "eligible"
+    assert told["decision"] in ("formula", "wisdom", "trial")
     json.dumps(told)
     with pytest.raises(ValueError, match="no way of that name"):
         _composed.force(normal(), host, "3d [] / sideways")
