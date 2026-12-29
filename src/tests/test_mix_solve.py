@@ -101,3 +101,17 @@ def test_failed_numerics_never_change_the_shift_or_return_a_partial_answer():
     # This shift rounds away even in double precision for the rank-one Gram.
     with pytest.raises(FloatingPointError, match="Cholesky"):
         shifted(mr.Mix(torch.ones(1, 2), b.shape), b, lam=1e-25)
+
+
+def test_zero_stride_spatial_axis_matches_materialized_operator():
+    # The middle spatial coordinate is shared, but adjacent columns differ.
+    gen = torch.Generator().manual_seed(259)
+    w = torch.randn(6, 3, 1, 7, generator=gen, dtype=torch.complex64).expand(6, 3, 5, 7)
+    b = torch.randn(4, 3, 5, 7, generator=gen, dtype=torch.complex64)
+    shared = mr.Mix(w, b.shape, axis=1)
+    full = mr.Mix(w.contiguous(), b.shape, axis=1)
+    x = shifted(shared, b, lam=1.0, tile=8)
+    assert w.stride(2) == 0 and shared._spread._full is None
+    torch.testing.assert_close(x, shifted(full, b, lam=1.0, tile=11))
+    for a in (shared, full):
+        assert (a.H(a(x)) + x - b).norm() <= 1e-5 * b.norm()

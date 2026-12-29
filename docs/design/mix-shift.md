@@ -74,3 +74,41 @@ claim follows from this bound.
 ```sh
 python -m pytest -q src/tests/test_mix_solve.py src/tests/test_diagonal_shift.py
 ```
+
+## Two small CPU comparisons
+
+The [probe](../../src/tests/bench_mix_shift.py) uses seeded complex64
+weights and right sides. One 8 × 4 matrix serves 48 × 48 positions in
+the first case. In the second, each of 32 × 32 positions has its own
+6 × 3 matrix shared by four images. The shift is one. Compute the
+condition number of the full shifted normal outside the timer using
+the largest and smallest singular values across all blocks.
+
+Warm each method once. Alternate order for six measured pairs.
+Include fresh Mix construction and all normal construction or local
+factorization in each call. Direct includes its complex128 per-vector
+check, with T = 1024. CG uses its regular precision, no preconditioner,
+up to 100 iterations and tolerance 1e-5. After every call, check the
+same global relative residual ‖Aᴴ(Ax) + x − b‖ / ‖b‖ with the original
+native encoding, outside the timer. Fail the comparison above 1e-5.
+
+| Case | Condition | CG median ms | Direct median ms | Worst CG residual | Worst direct residual |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Shared | 2.23 | 7.54 | 4.42 | 9.25e-8 | 5.73e-8 |
+| Spatial | 4.67 | 21.74 | 10.42 | 2.62e-7 | 5.26e-8 |
+
+[Raw samples](data/mix-shift.jsonl) used 73530d7f plus this probe and
+the Cloud CPU modules, one worker pinned to CPU 3. The last spatial
+pair took 199 and 125 ms and is retained. These short timings on a
+shared host cover two well-conditioned examples. They establish no
+general crossover rule or peak-memory result.
+
+A separate test expands a 6 × 3 × 1 × 7 weight tensor across five
+rows with a zero stride. It checks that the direct call keeps the
+operator's expanded array unmaterialized, agrees with a contiguous
+copy at a different tile size, and satisfies both native residuals.
+
+```sh
+MRLANG_WISDOM=0 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 taskset -c 3 python src/tests/bench_mix_shift.py
+python -m pytest -q src/tests/test_mix_solve.py
+```
