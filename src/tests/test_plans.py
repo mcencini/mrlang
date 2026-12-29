@@ -23,9 +23,9 @@ static bool few(int64_t n, int64_t images) { return n * images <= 512; }
 extern "C" {
 // A processor's limits, a card's, or those of a machine with fewer kernels.
 void of(int which) {
-  if (which == 0) limits = {64, 4, short_ones, few, nullptr, false};
-  if (which == 1) limits = {64, 4, short_ones, few, any_cut, true};
-  if (which == 2) limits = {4, 1, short_ones, nullptr, nullptr, false};
+  if (which == 0) limits = {64, 4, short_ones, few, nullptr, true, true, false};
+  if (which == 1) limits = {64, 4, short_ones, few, any_cut, false, false, true};
+  if (which == 2) limits = {4, 1, short_ones, nullptr, nullptr};
 }
 void *mrlang_lines_any(const Factor *f, int64_t count, int64_t *, const char **why) {
   given.assign(f, f + count);
@@ -34,6 +34,8 @@ void *mrlang_lines_any(const Factor *f, int64_t count, int64_t *, const char **w
   return nullptr;
 }
 int mrlang_lines_any_run() { return 1; }
+void mrlang_lines_any_given() {}
+void mrlang_lines_any_images() {}
 void mrlang_lines_any_drop(void *) {}
 int many() { return int(found.size()); }
 int state(int k) { return found[size_t(k)].state; }

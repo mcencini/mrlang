@@ -1853,10 +1853,12 @@ struct Maker {
         int64_t at = 0;
         for (bool again = true; again;) {
           again = false;
-          for (const size_t b : std::vector<size_t>(laid.begin(), laid.begin() + std::ptrdiff_t(k)))
+          for (size_t before = 0; before < k; ++before) {
+            const size_t b = laid[before];
             if (lives[b][1] >= lives[a][0] && lives[b][0] <= lives[a][1] &&
                 at < arrays[b].offset + arrays[b].size() && arrays[b].offset < at + arrays[a].size())
               at = arrays[b].offset + arrays[b].size(), again = true;
+          }
         }
         arrays[a].offset = at;
         plan.work = std::max(plan.work, at + arrays[a].size());
@@ -1903,7 +1905,8 @@ struct Maker {
               p.store.adds = adds = plan.clears || there;
             else if (p.store.step != 0 || p.store.row.many > 0)
               same = same && p.store.adds == (plan.clears || there);
-            begun = there = 1;
+            begun = true;
+            there = 1;
           });
           if (!same)
             return no("sums and copies of images in turns");
@@ -2017,7 +2020,8 @@ inline Plan plan(const Factor *factors, int64_t count, const Limits &limits) {
 
 /// What a plan is called: how many axes are places, then the passes of its parts in order,
 /// each with its axis; `<` where samples are added up as it loads, `>` where they go back to
-/// their places as it stores, and `(1|2)` for that many weights before and behind it, `=`
+/// their places as it stores, `+` where it
+/// loads a sum of images or adds to several, and `(1|2)` for that many weights before and behind it, `=`
 /// for a matrix that stores where it loads.  What repeats is counted.  Sizes, addresses and limits of a machine are not in it.
 inline std::string name_of(const Plan &plan) {
   static const char *const kinds[] = {"line", "inner", "matrix", "copy", "pick",
@@ -2039,11 +2043,13 @@ inline std::string name_of(const Plan &plan) {
     std::vector<std::string> passes;
     for (const Pass &p : part.passes) {
       std::string one = p.load.table.many ? "<" : "";
+      one += p.load.row.many ? "+" : "";
       one += kinds[p.kind];
       if (p.kind == Pass::LINE || p.kind == Pass::ROUND)
         one += std::to_string(p.axis);
       if (p.kind == Pass::MATRIX && p.load.array >= 0 && p.load.array == p.store.array)
         one += "=";
+      one += p.store.row.many ? "+" : "";
       one += p.store.table.many ? ">" : "";
       if (const size_t load = p.load.weights.size(), store = p.store.weights.size(); load + store > 0)
         one += "(" + std::to_string(load) + "|" + std::to_string(store) + ")";
@@ -2514,8 +2520,8 @@ inline std::vector<Candidate> plans(const Factor *factors, int64_t count, const 
   std::vector<Candidate> all;
   const auto add = [&](Plan &&p, const char *lacks) {
     for (const Candidate &c : all)
-      if (detail::same(c.plan, p))
-        return;
+      if (detail::same(c.plan, p) || (lacks && c.name == name_of(p))) // how an axis is cut
+        return;                                                      // is no other way
     Candidate c;
     c.state = lacks ? Candidate::NOT_COMPILED : Candidate::ELIGIBLE;
     c.name = name_of(p);
@@ -2550,7 +2556,7 @@ inline std::vector<Candidate> plans(const Factor *factors, int64_t count, const 
     ways(limits, nullptr);
   }
   const int64_t many = int64_t(1) << 40;
-  const Limits none{many, many, nullptr, nullptr, any_cut, true};
+  const Limits none{many, many, nullptr, nullptr, any_cut, true, true, true};
   Limits l = limits;
   l.most = none.most;
   ways(l, "a matrix across too many images");
@@ -2562,6 +2568,10 @@ inline std::vector<Candidate> plans(const Factor *factors, int64_t count, const 
   ways(l, "a matrix too large for an innermost pass");
   l = limits, l.cut = none.cut;
   ways(l, "three trips through a volume");
+  l = limits, l.phases = none.phases;
+  ways(l, "phases that follow from the place, beside other weights");
+  l = limits, l.rows = none.rows;
+  ways(l, "a row of a matrix beside a transform");
   l = limits, l.tables = none.tables;
   ways(l, "samples added up beside a transform");
   if (all.empty())
