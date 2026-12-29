@@ -149,9 +149,10 @@ def cg(
     iterates, and is as accurate as the two solves have converged.
     ``x0`` gets no gradient. With a positive real scalar ``lam``, second
     derivatives in ``b`` and ``lam`` are available for fixed linear operators.
-    For one complex image on the solve device, this also covers learned
-    full-precision Multiply, Diagonal and Coils weights in recorded sums
-    and products. Recording the gradient keeps intermediate factor images.
+    For complex images on the solve device, this also covers learned
+    full-precision Multiply, Diagonal, Coils and unpacked Mix weights in
+    recorded sums and products. Leading batch axes share the weights.
+    Recording the gradient keeps intermediate factor images for every entry.
     These derivatives assume converged solves. Other trainable operators,
     callable normals and unshifted systems support first derivatives only.
     """
@@ -198,7 +199,7 @@ def cg(
         and isinstance(normal, LinearOperator)
         and 0 < given < math.inf
         and b.is_complex()
-        and tuple(b.shape) == normal.ishape
+        and (tuple(b.shape) == normal.ishape or _leading(normal, b) is not None)
         and (device is None or torch.device(device) == b.device)
         and (
             not isinstance(lam, torch.Tensor)
@@ -293,7 +294,7 @@ def _weighted_normal(normal):
     Autograd accumulates their partials onto shared tensors. Fixed factors
     keep using their ordinary operator calls.
     """
-    from ._linop import Coils, Diagonal, Multiply, _Adjoint
+    from ._linop import Coils, Diagonal, Mix, Multiply, _Adjoint
 
     weights = []
 
@@ -321,7 +322,10 @@ def _weighted_normal(normal):
             return None
         adjoint = isinstance(op, _Adjoint)
         factor = op.op if adjoint else op
-        if type(factor) not in (Multiply, Diagonal, Coils) or factor.pairs:
+        if type(factor) is Mix:
+            if factor.packed:
+                return None
+        elif type(factor) not in (Multiply, Diagonal, Coils) or factor.pairs:
             return None
         weight = factor.__dict__.get("_live")
         if (
@@ -335,7 +339,18 @@ def _weighted_normal(normal):
         return lambda x, values: factor._weighted(x, adjoint, values[index])
 
     apply = visit(normal)
-    return apply, weights
+    if apply is None:
+        return None, ()
+
+    def evaluate(x, values):
+        if tuple(x.shape) == normal.ishape:
+            return apply(x, values)
+        # Keep the factor axes local to each image, especially for matrices
+        # and adjoint coil sums. Each entry contributes to the same partial.
+        flat = x.reshape(-1, *normal.ishape)
+        return torch.stack([apply(v, values) for v in flat]).reshape_as(x)
+
+    return evaluate, weights
 
 
 def _source(normal, b, x, moves: bool, device=None) -> torch.Tensor:

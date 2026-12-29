@@ -1273,7 +1273,10 @@ class Mix(_Weighted):
     def _apply_live(self, x: torch.Tensor, adjoint: bool) -> torch.Tensor:
         if self.packed:
             raise NotImplementedError("a packed matrix is not differentiated")
-        w = self._live.to(torch.complex64)
+        return self._weighted(x, adjoint, self._live)
+
+    def _weighted(self, x, adjoint, w):
+        w = w.to(torch.complex64)
         if adjoint:
             w = w.transpose(0, 1).conj()
         x = x.movedim(self.axis, 0)
