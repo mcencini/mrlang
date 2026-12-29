@@ -87,6 +87,16 @@ def kernels(d: Draw) -> list:
     return factors if coils else []
 
 
+def expanded(d: Draw) -> list:
+    """``volumes`` with such maps: beside a transform, where a card makes them too."""
+    factors, seed = volumes(d), d.r.randrange(1 << 40)
+    for axes in (3, 2, 1):
+        made, coils = from_kernels(factors, seed, axes)
+        if coils:
+            return made
+    return []
+
+
 def uneven(d: Draw) -> list:
     """Sums of transforms, their weights in one array but not evenly apart: groups that
     look alike and are not one launch."""
@@ -134,6 +144,7 @@ FAMILIES = {
     "bases": bases,
     **KINDS,
     "kernels": kernels,
+    "expanded": expanded,
 }
 ASKED = [f for f in os.environ.get("MRLANG_FAMILIES", "").split(",") if f]
 

@@ -270,7 +270,7 @@ both ways and the faster one is remembered; the others go by the memory. `MRLANG
 turns it off. To those who call them, a processor's passes are a line kernel like any other
 (`mrlang_lines_any_call`): repeated calls and the solvers' loops start them without Python.
 
-It does not know samples off the grid (step d), nor on a card maps kept as k-space kernels. It refuses
+It does not know samples off the grid (step d). It refuses
 terms with different factors, and a roll of an image, or samples of a grid, of which only a part is there.
 
 `src/tests/test_composed.py` draws products of up to 24 factors and compares them with every
@@ -304,6 +304,14 @@ images), in turns with the kernels written for it (`made.cuh` and `mri.expand`),
 | half of the points | 113 (149) | 149 (364) | 302 (171) | 314 (170) |
 
 The memory moves by an image, 31 MiB, from run to run.
+
+A card takes them beside a transform along an outer axis only, on the side of the image
+(`finished.cuh`). There two axes of a coil's map are made beforehand, once a coil, and the block that
+loads or stores the image takes the last sum, eight places at once. With 24 samples of 256 that is an
+array of 24 x 256 x 256 in the working memory, 12 MiB a coil at work in place of 128. These passes are
+kernels of their own, so that the others keep their registers. The rules do not choose such a way:
+it is listed, for whoever asks for it by name, until a card has measured it against
+the kernels written for it (`made.cuh`, `half_made.cuh`).
 
 ## More than one way through a product
 
