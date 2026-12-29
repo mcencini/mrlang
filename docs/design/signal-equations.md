@@ -62,7 +62,7 @@ times voxels exists.
 
 A thread gets the registers of its kernel's largest branch, used or not, and they decide how
 many blocks a processor of the card runs. So there is a kernel for up to 4, 8, 16 and 24 sums
-and one for any number (`Room` in `runtime/cuda/formula.cu`), each told how many blocks are to
+and one for any number (`Room` in `runtime/formula.h`), each told how many blocks are to
 fit. Images are read where they are needed, often again, and a voxel's place is worked out
 each time. So axes that follow each other in every array are made one (`brief`): dividing a
 voxel's number by the sizes of an image took as long as 1000 rows.
@@ -73,9 +73,17 @@ worked out first: a long sum then adds up as it goes, and its terms do not wait 
 And what was read may be read again, so it takes no register during a table's rows. That tells
 how few registers there may be (`read_again`). With that number the steps are laid out once more,
 and what was read stays as long as there is room: what is needed last goes first (`keep`, Belady's
-rule), and up to four readings follow each other, for which a card waits once (`together`). The
-regression with 10 complex contrasts needs 28 registers a voxel, and 42 with its gradient, where
-all that is read would take 20 alone.
+rule), as long as as many voxels fit on a card (`blocks_of`). The regression with 10 complex
+contrasts needs 22 registers a voxel, and 43 with its gradient, where all that is read would take
+20 alone.
+
+Outside a table's rows most of a card's time is waiting: for a step, for the registers it reads,
+for an image. So up to four steps that need nothing of each other are done at once (`at_once`).
+Sums and products of any kind go together, as each is `+-x y + z`; so do readings, and writings. The
+writer moves steps up to make such groups where registers allow it (`together`). And where
+voxels have one axis the address of an image is in the step itself, so that nothing has to be read
+to find it.
+
 What a step gives may lie where its inputs were (`LATE`). Beside very many rows even the other
 steps cost little: where it saves enough registers (`cost`), what is needed later is worked out
 again after them.

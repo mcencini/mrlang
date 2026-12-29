@@ -950,23 +950,27 @@ private:
   /// threads has.  `read_again` tells how few there may be, and `keep` reads as
   /// seldom as they allow.
   bool placed(Program &out) {
-    if (blocks.empty())
-      return registers(out);
     const Draft all = draft(out);
-    read_again(out);
+    if (!blocks.empty())
+      read_again(out);
     if (!registers(out))
       return false;
     const int least = out.registers;
     Program best = std::move(out);
     out.ports = best.ports;
-    for (int most = least + 2; most > least - 8; --most)
+    double paid = cost(best);
+    const int more = blocks.empty() ? 0 : 8;
+    for (int most = least + more; most > least - 8; --most)
       for (int some : {0, most, most - 1, most - 2}) {
         take(all, out);
-        keep(most, out);
+        if (!blocks.empty())
+          keep(most, out);
         if (some)
           together(some, out);
-        if (registers(out) && out.registers <= least && effort(out) < effort(best))
-          best = out;
+        if (!registers(out) || out.registers > least + more)
+          continue;
+        if (const double now = cost(out); now < paid)
+          best = out, paid = now;
       }
     out = std::move(best);
     return true;
@@ -976,35 +980,51 @@ private:
   /// registers, beside some of the table.  A step takes as long as some products.
   double cost(const Program &p) const {
     double rows = 0.;
+    int room = FEW, stage = 0;
     for (const Step &q : p.steps)
       if (q.op == ROWS) {
         const int32_t *const t = sizes + 4 * q.b;
         rows += double(t[3]) * (t[0] + t[1] + 10);
+        room = std::max(room, int(room_for(t[0], t[1], q, stage)));
       }
-    return (p.registers + 8) * (rows + 16. * double(effort(p)));
+    if (blocks.empty())
+      return double(effort(p)) * (p.registers + 8);
+    return (rows + 4. * double(effort(p))) / blocks_of(p.registers, stage, room);
   }
 
-  /// What the steps cost: a wait for an array is as long as some steps, and readings that
-  /// follow each other wait once.
+  /// What the steps cost: most of a step is waiting, which those done at once share, and a
+  /// wait for an array is as long as some steps.
   static int64_t effort(const Program &p) {
-    int64_t waits = 0;
-    int row = 0;
-    for (const Step &q : p.steps) {
-      row = q.op == LOAD ? row + 1 : 0;
-      waits += row % 4 == 1;
+    int64_t all = 0;
+    const int64_t count = int64_t(p.steps.size());
+    for (int64_t s = 0; s < count;) {
+      const int n = at_once(&p.steps[s], count - s);
+      all += 3 + n + (p.steps[s].op == LOAD ? 16 : 0);
+      s += n;
     }
-    return int64_t(p.steps.size()) + 4 * waits;
+    return all;
   }
 
-  /// Up to four of the next readings of arrays follow each other, where `most` registers
-  /// allow it: a card then waits once for them.
+  /// Steps of a kind that need nothing of each other follow each other, where `most`
+  /// registers allow it: a card does them at once (`at_once`).
   void together(int most, Program &out) {
-    constexpr int NEAR = 24; // steps
+    constexpr int NEAR = 48; // steps
     const Lives l = lives(out);
     std::vector<int> need = l.need([&](int name) { return l.last[name]; });
     const Draft all = draft(out);
     const int count = int(all.steps.size());
     std::vector<char> done(count, 0);
+    std::vector<int> made(all.next, -1); // in which step
+    std::vector<std::array<int, 3>> reads(count, {-1, -1, -1});
+    for (int s = 0; s < count; ++s) {
+      for (int k = 1; k < 4; ++k)
+        if (read(out, s, k))
+          reads[s][k - 1] = names[k][s];
+      if (const int op = all.steps[s].op; op != STORE && op != ROWS)
+        made[names[0][s]] = s;
+      if (all.steps[s].op == SINCOS)
+        made[names[3][s]] = s;
+    }
     out.steps.clear();
     for (auto &n : names)
       n.clear();
@@ -1016,18 +1036,29 @@ private:
     for (int s = 0; s < count; ++s) {
       if (done[s])
         continue;
-      write(s);
-      int some = all.steps[s].op == LOAD;
-      for (int i = s + 1, high = need[s]; some && some < 4 && i < count && i < s + NEAR; ++i) {
+      const Alike kind = alike(all.steps[s].op);
+      std::array<int, GROUP> group{s};
+      int some = 1;
+      bool reading = false; // passed over: the signal may be stored where this one reads
+      for (int i = s + 1, high = need[s];
+           kind != ALONE && some < GROUP && i < count && i < s + NEAR; ++i) {
         if (all.steps[i].op == ROWS || high >= most)
           break;
-        if (all.steps[i].op == LOAD && !done[i]) {
-          for (int j = s; j < i; ++j)
+        bool ready = !done[i] && alike(all.steps[i].op) == kind &&
+                     !(reading && kind == WRITINGS &&
+                       out.ports[all.names[2][i]].array == SIGNAL);
+        for (int name : reads[i])
+          ready = ready && (name < 0 || made[name] < 0 || done[made[name]]);
+        if (ready) {
+          for (int j = s; j < i && kind != WRITINGS; ++j)
             high = std::max(high, ++need[j]);
-          write(i), ++some;
+          group[some++] = i;
         }
+        reading |= !done[i] && all.steps[i].op == LOAD;
         high = std::max(high, need[i]);
       }
+      for (int i = 0; i < some; ++i)
+        write(group[i]);
     }
   }
 
@@ -1036,7 +1067,7 @@ private:
 
   /// From which step to which a name is needed.
   struct Lives {
-    std::vector<int> from, begin; // begin: a block's registers are all taken with the first
+    std::vector<int> from;
     std::vector<int> last, until; // until: in a block
     std::vector<std::vector<int>> uses; // the first one last
     std::vector<int> more;              // registers of a step alone
@@ -1047,7 +1078,7 @@ private:
       const int count = int(more.size());
       std::vector<int> before(count + 1, 0), after(count + 1, 0), all(count);
       for (int name = 0; name < int(from.size()); ++name)
-        if (const int one = begin[name], to = end(name); one >= 0 && to > one)
+        if (const int one = from[name], to = end(name); one >= 0 && to > one)
           ++before[one + 1], --before[to + 1], ++after[one], --after[to];
       for (int s = 0; s < count; ++s) {
         if (s)
@@ -1062,7 +1093,7 @@ private:
     const int count = int(out.steps.size());
     const std::vector<int> none(next, -1);
     Lives l{
-        none, none, none, none, std::vector<std::vector<int>>(next), std::vector<int>(count + 1),
+        none, none, none, std::vector<std::vector<int>>(next), std::vector<int>(count + 1),
         count};
     for (int s = count; s-- > 0;) {
       const int op = out.steps[s].op;
@@ -1091,16 +1122,6 @@ private:
         if (read(out, s, k))
           l.last[names[k][s]] = std::max(l.last[names[k][s]], l.last[names[0][s]]);
     }
-    l.begin = l.from;
-    for (int s = 0; s < count; ++s)
-      if (out.steps[s].op == ROWS) {
-        const std::vector<int> &in = blocks[names[1][s]];
-        int first = s;
-        for (int name : in)
-          first = std::min(first, l.from[name]);
-        for (int name : in)
-          l.begin[name] = first;
-      }
     return l;
   }
 
@@ -1211,7 +1232,8 @@ private:
       begins[b] = place;
       held.resize(std::max(held.size(), place + all.size()));
       for (int k = 0; k < int(all.size()); ++k) {
-        held[place + k].push_back({from, all[k] < 0 ? from : std::max(from, last[all[k]])});
+        const int own = all[k] < 0 ? from : std::max(from, begin[all[k]]);
+        held[place + k].push_back({own, all[k] < 0 ? own : std::max(own, last[all[k]])});
         if (all[k] >= 0)
           at[all[k]] = place + k;
       }
