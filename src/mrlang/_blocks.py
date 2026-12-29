@@ -47,8 +47,8 @@ from ._solvers import (
     _one_prior,
     _steps,
     kept,
-    max_eig,
     square,
+    top,
 )
 from ._solvers import _fixed as _fixed_prior
 from ._tape import LinearSolve
@@ -450,7 +450,7 @@ class ISTBlock(ProximalBlock):
     def largest(self, normal, b: torch.Tensor) -> float:
         """The eigenvalue that divides the step."""
         key = "image", tuple(b.shape), b.dtype, b.device
-        return kept(normal, key, lambda: max_eig(normal, b))
+        return kept(normal, key, lambda: top(normal, b))
 
     def _measures(self, b) -> tuple | None:
         """What ``largest`` depends on beside the operator, where that can be told."""

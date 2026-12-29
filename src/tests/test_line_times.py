@@ -96,7 +96,7 @@ def test_a_gradient_reaches_the_image():
 
 
 @pytest.mark.parametrize("known", [False, True])
-@pytest.mark.parametrize("kind", ["lattice", "together"])
+@pytest.mark.parametrize("kind", ["lattice", "one slice", "together"])
 def test_a_solve_goes_a_few_places_at_a_time(kind, known, monkeypatch):
     E, f, times = case(kind)
     monkeypatch.setitem(_line_times.TOGETHER, "cpu", 1)
@@ -119,6 +119,12 @@ def test_a_solve_goes_a_few_places_at_a_time(kind, known, monkeypatch):
     got = mr.fista(A.N, b, prior, step=step, iters=10)
     want = mr.fista(lambda v: A.H(A(v)), b, prior, step=step, iters=10)
     assert off(got, want) < 1e-5
+    exact = {"rho": 5.0, "cg_iters": 60, "cg_tol": 1e-6}
+    for solve, how in ((mr.admm, exact), (mr.pridu, {})):
+        got = solve(A.N, b, prior, iters=5, **how)
+        monkeypatch.setenv("MRLANG_PLACES", "0")
+        assert off(got, solve(A.N, b, prior, iters=5, **how)) < 1e-3
+        monkeypatch.delenv("MRLANG_PLACES")
 
 
 @pytest.mark.parametrize("along", ["lines", "samples"])
