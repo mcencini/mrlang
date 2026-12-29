@@ -318,7 +318,9 @@ void pass(const Similar &p, char *memory, double *slopes, cudaStream_t stream) {
   if (p.looks_only())
     return;
   const int64_t plane = p.n[1] * p.n[2];
-  const auto over = [&](int64_t planes) { return blocks((planes * plane + THREADS - 1) / THREADS); };
+  const auto over = [&](int64_t planes) {
+    return blocks((planes * plane + THREADS - 1) / THREADS);
+  };
   const auto leave = [&](int64_t from, int64_t to) {
     if (to > from && !p.back)
       k_leave<<<over(to - from), THREADS, 0, stream>>>(p, room, from, to);

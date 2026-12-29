@@ -58,7 +58,8 @@ def main() -> None:
                     torch.cuda.synchronize()
                     peak = (torch.cuda.max_memory_allocated() - held) / 2**20
                 times.append(1e3 * (time.perf_counter() - start))
-            line.append(f"{name} {statistics.median(times[1:]):.1f} ms {peak:.0f} MiB")
+            beside = f" {peak:.0f} MiB" if cuda else ""
+            line.append(f"{name} {statistics.median(times[1:]):.1f} ms{beside}")
         case = f"{joint} x {a.size}^3, {K} patches of {side}, {t}:"
         print(case, ", ".join(line), flush=True)
 

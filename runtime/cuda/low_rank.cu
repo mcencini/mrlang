@@ -182,7 +182,9 @@ template <int E> struct Sliding {
   const int threads, me, side;
   float before[E];
   int j = 0;
-  static constexpr size_t bytes(int side, int threads) { return sizeof(float) * E * side * threads; }
+  static constexpr size_t bytes(int side, int threads) {
+    return sizeof(float) * E * side * threads;
+  }
   __device__ __forceinline__ Sliding(float *held, int side)
       : held(held), threads(blockDim.x), me(threadIdx.x), side(side) {
     EVERY(c, 0, E) before[c] = 0.f;

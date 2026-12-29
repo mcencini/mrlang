@@ -48,7 +48,9 @@ struct List {
   bool along_L[MOST] = {};
   float t[MOST] = {};
   MRLANG_HD constexpr List(int K, int L, int V) : K(K), L(L), V(V) {}
-  MRLANG_HD constexpr void lower(bool over_L, float by) { along_L[count] = over_L, t[count++] = by; }
+  MRLANG_HD constexpr void lower(bool over_L, float by) {
+    along_L[count] = over_L, t[count++] = by;
+  }
   MRLANG_HD constexpr int rows(int a) const { return one_of(along_L, a) ? L : K; }
   MRLANG_HD constexpr int even(int a) const { return (rows(a) + 1) & ~1; }
 };
@@ -61,7 +63,8 @@ struct Shared {
   int S[List::MOST] = {}, B[List::MOST] = {}; // -1: in the matrices under way
   size_t parts = 0, line = 0, G = 0, vectors = 0, held = 0, bytes = 0;
 
-  MRLANG_HD constexpr Shared(const List &a, int kind, int own_bytes, int threads, size_t enough, size_t most) {
+  MRLANG_HD constexpr Shared(const List &a, int kind, int own_bytes, int threads, size_t enough,
+                             size_t most) {
     const bool along = kind != STEP;
     size_t at = (size_t(own_bytes) + 7) & ~size_t(7);
     const auto take = [&](size_t size) {
