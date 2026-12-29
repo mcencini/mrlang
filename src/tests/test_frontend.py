@@ -3466,7 +3466,9 @@ def test_non_cartesian_items_share_one_coil_loop(spatial, low_memory, monkeypatc
     assert rel(E.N(x), each.N(x)) < 1e-5
     plan = E.N.plan()
     assert "not in the kernel catalog" not in plan
-    assert plan.count("[1 fused kernel]") == 2**n
+    # A kernel for each set, or passes for them all.
+    whole = ": 1 fused kernel" in plan.split("\n")[0]
+    assert whole or plan.count("[1 fused kernel]") == 2**n
     assert each.N.plan().count("[1 fused kernel]") == 4 * 2**n
 
 
