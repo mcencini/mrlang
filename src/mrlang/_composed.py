@@ -322,7 +322,7 @@ def _expanded(f, device, held: list, adjoint: bool) -> list[list[int]] | None:
     ``CoilKernels`` and a matrix along each axis, and their scale as weights."""
     from ._coils import CoilKernels, Made
 
-    if type(f) is not CoilKernels or len(f.spatial) > 3 or device.type != "cpu":
+    if type(f) is not CoilKernels or len(f.spatial) > 3:
         return None
     made, back = Made(f), len(f.spatial)
     kernels = made.kernels

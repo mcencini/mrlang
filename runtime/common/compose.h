@@ -134,6 +134,8 @@ struct Weight {
   unsigned number = COMPLEX;
   Phase phase;   ///< of PHASES, whose steps only say that every place has its own
   Kernel kernel; ///< of MADE, whose steps say the same
+  int half = -1; ///< of MADE: the array of the part where it lies made along two axes (`Limits::halves`)
+  bool lays = false; ///< and its pass is the first of the part that needs it
   bool made() const { return number / 2 * 2 == MADE; }
   /// So many places further on along an axis.
   void on(int d, int64_t places) {
@@ -254,12 +256,13 @@ template <class What> void written_by(const Pass &p, const What &what) {
         what(p.store.image + c * p.store.step + k * p.store.row.step);
 }
 
-/// Whether a pass has weights that are made where they are used.
+/// Whether weights are made where they are used: some of these, of a side, or of a pass.
+inline bool makes(const std::vector<Weight> &w) {
+  return std::any_of(w.begin(), w.end(), [](const Weight &v) { return v.made(); });
+}
+inline bool makes(const Place &at) { return makes(at.weights); }
 inline bool makes(const Pass &p) {
-  const auto some = [](const std::vector<Weight> &w) {
-    return std::any_of(w.begin(), w.end(), [](const Weight &v) { return v.made(); });
-  };
-  return some(p.load.weights) || some(p.middle) || some(p.store.weights);
+  return makes(p.load) || makes(p.middle) || makes(p.store);
 }
 
 struct Array {
@@ -304,6 +307,9 @@ struct Limits {
   bool tables = false; ///< whether a transform takes a table where it loads and stores
   bool holes = false;  ///< also one that does not read every place of the grid: not by the rules
   bool made = false;   ///< weights that are made where they are used (`Kernel`)
+  bool halves = false; ///< those only beside a transform along an outer axis, on one side and one of
+                       ///< them, made along the two other axes beforehand into an array of the part:
+                       ///< that is samples of the kernel in place of the length.  Not by the rules
   bool groups = false; ///< a group with its matrix there and back along an outer axis too: not by the rules
 };
 
@@ -1622,6 +1628,21 @@ struct Maker {
            (none(p.middle) || (std::all_of(p.middle.begin(), p.middle.end(), moves) && p.count == 1 && p.kind == Pass::ROUND));
   }
 
+  /// Whether weights that are made stand where a pass can finish them (`Limits::halves`).
+  bool finishes(const Pass &p) const {
+    if (!limits.halves || !makes(p))
+      return true;
+    const auto many = [](const std::vector<Weight> &w) {
+      return std::count_if(w.begin(), w.end(), [](const Weight &v) { return v.made(); });
+    };
+    // The image has its places in their order, so it is what a transform reads or its adjoint writes.
+    const Place &at = p.forward ? p.load : p.store;
+    return dims > 1 && makes(at) && p.kind == Pass::LINE && p.axis != 2 && many(p.load.weights) + many(p.store.weights) == 1 &&
+           none_of(p.load) && none_of(p.store) &&
+           std::none_of(at.weights.begin(), at.weights.end(), [](const Weight &v) { return v.number == REAL_PART; });
+  }
+  static bool none_of(const Place &at) { return at.table.many == 0 && at.row.many == 0; }
+
   /// The passes of a draft, each over one image or one group; `load.image` and
   /// `store.image` count over all images.
   bool passes(const Draft &d, std::vector<Pass> *all) const {
@@ -1783,6 +1804,9 @@ struct Maker {
     for (const std::vector<Pass> &step : all)
       if (!std::all_of(step.begin(), step.end(), [&](const Pass &p) { return placed(p); }))
         return no("phases that follow from the place, beside other weights");
+    for (const std::vector<Pass> &step : all)
+      if (!std::all_of(step.begin(), step.end(), [&](const Pass &p) { return finishes(p); }))
+        return no("weights that are made where they are used");
     for (std::vector<Pass> &step : all)
       for (Pass &p : step)
         for (std::vector<Weight> *w : {&p.load.weights, &p.middle, &p.store.weights})
@@ -1907,6 +1931,8 @@ struct Maker {
           if (n[1] != box[1] || n[2] != box[2])
             return no("an innermost pass over rows that are apart");
         }
+      if (limits.halves)
+        halved(part, all, &arrays, &lives);
       // What the last pass reads where it writes it lies in the output, if that holds it.
       if (count == 1 && steps > 1 && all[steps - 1].size() == 1) {
         const Pass &p = all[steps - 1][0];
@@ -1998,6 +2024,43 @@ struct Maker {
     return true;
   }
   std::vector<int64_t> owner;
+
+  /// An array for every kernel that the passes of a part finish along one axis.  It lives from the
+  /// first to the last of them, as an image between the passes does.
+  void halved(size_t part, std::vector<std::vector<Pass>> &all, std::vector<Array> *arrays,
+              std::vector<std::array<int64_t, 2>> *lives) const {
+    struct Half {
+      const char *data;
+      Kernel kernel;
+      int axis;
+      Triple n;
+      int array;
+    };
+    std::vector<Half> known;
+    size_t which = 0;
+    for (size_t s = 0; s < all.size(); ++s)
+      for (Pass &p : all[s])
+        if (owner[which++] == int64_t(part))
+          for (Place *at : {&p.load, &p.store})
+            for (Weight &w : at->weights) {
+              if (!w.made())
+                continue;
+              const Triple &n = at == &p.load ? p.in : p.out;
+              auto h = std::find_if(known.begin(), known.end(), [&](const Half &k) {
+                return k.data == w.data && k.kernel == w.kernel && k.axis == p.axis && k.n == n;
+              });
+              if (h == known.end()) {
+                Triple box = n;
+                box[size_t(p.axis)] = w.kernel.m[size_t(p.axis)];
+                h = known.insert(h, {w.data, w.kernel, p.axis, n, int(arrays->size())});
+                arrays->push_back({box, 1, 0});
+                lives->push_back({int64_t(s), 0});
+                w.lays = true;
+              }
+              w.half = h->array;
+              (*lives)[size_t(h->array)][1] = int64_t(s);
+            }
+  }
 };
 
 } // namespace detail
@@ -2094,6 +2157,7 @@ inline Plan planned(const Factor *factors, int64_t count, const Limits &limits, 
 /// go through alike are places too: one pass over a volume, not one for every plane.
 inline Plan plan(const Factor *factors, int64_t count, Limits limits) {
   limits.holes = limits.groups = false;
+  limits.made = limits.made && !limits.halves;
   Plan p = detail::planned(factors, count, limits, 0);
   for (int axes = p.axes + 1; p.good && p.work == 0 && p.parts.size() > 1 && axes <= 3; ++axes) {
     Plan more = detail::planned(factors, count, limits, axes);
@@ -2170,7 +2234,7 @@ namespace detail {
 /// Whether two passes do the same, wherever they read and write.
 inline bool like(const std::vector<Weight> &a, const std::vector<Weight> &c) {
   return std::equal(a.begin(), a.end(), c.begin(), c.end(), [](const Weight &u, const Weight &w) {
-    return u.s == w.s && u.step == w.step && u.number == w.number && u.phase == w.phase && u.kernel == w.kernel;
+    return u.s == w.s && u.step == w.step && u.number == w.number && u.phase == w.phase && u.kernel == w.kernel && u.half == w.half;
   });
 }
 
@@ -2502,7 +2566,7 @@ inline std::vector<Planes> planes(const Plan &plan) {
       to.centred != from.centred || row.count != 1 || !row.matrices.empty() ||
       to.load.array != Place::INPUT || from.store.array != Place::OUTPUT ||
       to.load.table.many != 0 || from.store.table.many != 0 || to.load.row.many != 0 ||
-      from.store.row.many != 0)
+      from.store.row.many != 0 || makes(to) || makes(from))
     return {};
   // All of k-space lies between them, and a plane begins and ends with the same rows.
   const int s = 3 - a - r;
@@ -2863,12 +2927,13 @@ inline std::vector<Candidate> plans(const Factor *factors, int64_t count, const 
     least = limits.tables && first.work == 0 ? first.axes : std::min(first.axes, 2);
     add(std::move(first), nullptr);
     all[0].chosen = true;
-    ways(limits, nullptr);
   }
+  if (good || limits.halves) // which the rules do not take
+    ways(limits, nullptr);
   if (!lacking)
     return all;
   const int64_t many = int64_t(1) << 40;
-  const Limits none{many, many, nullptr, nullptr, any_cut, true, true, true, true, true, true};
+  const Limits none{many, many, nullptr, nullptr, any_cut, true, true, true, true, true};
   Limits l = limits;
   l.most = none.most;
   ways(l, "a matrix across too many images");
@@ -2882,7 +2947,7 @@ inline std::vector<Candidate> plans(const Factor *factors, int64_t count, const 
   ways(l, "three trips through a volume");
   l = limits, l.phases = none.phases;
   ways(l, "phases that follow from the place, beside other weights");
-  l = limits, l.made = none.made;
+  l = limits, l.made = none.made, l.halves = false;
   ways(l, "weights that are made where they are used");
   l = limits, l.rows = none.rows;
   ways(l, "a row of a matrix beside a transform");
