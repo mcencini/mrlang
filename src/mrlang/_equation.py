@@ -1384,7 +1384,8 @@ def read(model, x: torch.Tensor) -> tuple[_Nodes, torch.Tensor]:
         for part in (0, 1)
     )
     given = _Named(nodes, re, im, x.shape, voxels, x.dtype, x.device)
-    with torch.no_grad():
+    # So that arrays made from learned ones on the way are seen to be (`_constant`).
+    with torch.enable_grad():
         y = model(given)
     if isinstance(y, tuple):  # contrasts of several arrays, one after the other
         return nodes, torch.cat([_contrasts(v, x, voxels) for v in y])
