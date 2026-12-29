@@ -816,6 +816,36 @@ def test_a_basis_between_transforms_of_planes(some, library, monkeypatch):
         assert _checked(seed, lib, monkeypatch, factors=factors) is None
 
 
+@pytest.mark.parametrize("some", range(4))
+def test_transforms_with_nothing_between_them(some, library, monkeypatch):
+    """Volumes and planes by one call of a processor's library: there, back and both
+    ways, with weights or a real part between them, alike along some axes, for coils
+    that add to one image or have one of their own, with zeros around the image."""
+    lib, many, _ = library
+    for seed in range(100 * some, 100 * some + many // 10):
+        r, g = random.Random(seed), torch.Generator().manual_seed(seed)
+        cplx = functools.partial(torch.randn, dtype=torch.complex64, generator=g)
+        coils, n = r.randint(1, 9), [
+            r.choice([1, 2, 4, 6, 8, 9, 12, 16]) for _ in "zyx"
+        ]
+        grid = [m + r.choice([0, 0, 0, 2, m]) if m > 1 else m for m in n]
+        lead, full = (coils, *n), (coils, *grid)
+        axes = r.choice([(1, 2, 3), (1, 2, 3), (1, 2), (2, 3), (1, 3)])
+        A = [mr.Coils(cplx(*lead), tuple(n))] if r.random() < 0.8 else []
+        A += [Pad(lead, full)] if lead != full else []
+        A.append(FFT(full, axes, centered=r.random() < 0.5))
+        alike = [1 if r.random() < 0.4 else m for m in grid]
+        weight = mr.Diagonal(r.choice([cplx, torch.rand])(*alike), full)
+        between = r.choice([[weight], [RealPart(full, 1)], [weight, RealPart(full, 1)]])
+        way = r.choice(["there", "back", "both", "both"])
+        if way != "both":
+            between = [weight] if r.random() < 0.7 else []
+        there, back = [*A, *between], [*between, *(f.H for f in reversed(A))]
+        factors = {"there": there, "back": back}.get(way, [*A, *back])
+        if len(factors) > 1:
+            _checked(seed, lib, monkeypatch, factors=factors)
+
+
 @pytest.mark.parametrize("rank, frames", [(5, 70), (20, 33), (64, 100), (70, 90)])
 @pytest.mark.parametrize(
     "what", ["there", "back", "normal", "packed", "summed", "both"]
