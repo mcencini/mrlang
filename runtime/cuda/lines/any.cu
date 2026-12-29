@@ -722,17 +722,6 @@ static Many<Op> many(const Op& a, const Op& b, Beside n)
 	return all;
 }
 
-/* The same with a solver's sums in the store of the last coil (`Any::sums`). */
-template <class Op>
-static Many<Op> many(const Op& a, const Op& b, Beside n, const Last& last, cplx* q)
-{
-	Many<Op> all = many(a, b, n);
-
-	all.last = last;
-	all.q = q;
-	return all;
-}
-
 static bool each(const AnyEach& op, const AnyEach& next, Beside beside, const size_t* n)
 {
 	const size_t places = n[0] * n[1] * n[2];
@@ -1253,6 +1242,7 @@ struct Any {
 		const bool one = (compose::Place::OUTPUT == p.store.array) && (p.store.image == next.store.image);
 		const Beside beside = { one ? 1u : (unsigned)group.items, one ? (unsigned)group.items : 1u,
 			!one && (side[0].p == other[0].p) };
+		const Answer answer = { last, dst };
 #endif
 
 		const cplx scale = { p.scale[0], p.scale[1] };
@@ -1323,9 +1313,9 @@ struct Any {
 
 					line_of(then) = decltype(op){ other[0], other[1], d1, d2, scale, 0 };
 
-					const auto ops = many(one, then, beside, last, dst);
+					const auto ops = many(one, then, beside);
 
-					return by_length(l, [&](auto l) { return launch_any_strided(m, l, ops, s, rows, p.forward); });
+					return by_length(l, [&](auto l) { return launch_any_strided(m, l, ops, s, rows, p.forward, answer); });
 				};
 				constexpr int AX = decltype(op)::axis;
 				const Gathered fall = gathered(p.load), rise = gathered(p.store);
@@ -1370,9 +1360,9 @@ struct Any {
 					line_of(then.line) = decltype(line){ other[0], other[1], d1, d2, scale, 0 };
 					then.mid = others;
 
-					const auto ops = many(one, then, beside, last, dst);
+					const auto ops = many(one, then, beside);
 
-					return by_length(l, [&](auto l) { return launch_any_round(m, l, ops, s, rows); });
+					return by_length(l, [&](auto l) { return launch_any_round(m, l, ops, s, rows, answer); });
 				};
 
 				return falls ? launch(AnyRoundBetween<AX>{ { line, gathered(p.load), gathered(p.store) }, weights })
@@ -1397,11 +1387,11 @@ struct Any {
 
 			if (compose::Pass::SIDE == p.kind) {
 
-				const auto ops = many(AnySide{ { side[0], side[1], m.P[1], m.P[2], scale, 0 } }, AnySide{ { other[0], other[1], m.P[1], m.P[2], scale, 0 } }, beside, last, dst);
+				const auto ops = many(AnySide{ { side[0], side[1], m.P[1], m.P[2], scale, 0 } }, AnySide{ { other[0], other[1], m.P[1], m.P[2], scale, 0 } }, beside);
 
 				return cube_rows(m.W, [&](auto w) {
 
-					return p.forward ? launch_any_side<decltype(w)::value, true>(m, ops, s) : launch_any_side<decltype(w)::value, false>(m, ops, s);
+					return p.forward ? launch_any_side<decltype(w)::value, true>(m, ops, s, answer) : launch_any_side<decltype(w)::value, false>(m, ops, s, answer);
 				});
 			}
 
