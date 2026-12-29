@@ -309,6 +309,39 @@ def _sharing():
     return sharing()
 
 
+class ShiftedSolution(torch.autograd.Function):
+    """Implicit derivatives of a fixed Hermitian normal plus a positive shift.
+
+    Save the returned solution, not its detached input, so that differentiating
+    -Re<w,x> reaches both x and the adjoint solution w. Neither solve is unrolled.
+    """
+
+    @staticmethod
+    def forward(ctx, b, shift, x, solve):
+        ctx.solve = solve
+        out = x.view_as(x)
+        ctx.save_for_backward(out if ctx.needs_input_grad[1] else None, shift)
+        ctx.save_for_forward(out, shift)
+        return out
+
+    @staticmethod
+    def backward(ctx, g):
+        x, shift = ctx.saved_tensors
+        with _sharing():
+            w = ctx.solve(_contiguous(g), shift)
+        slope = None
+        if x is not None:
+            slope = -(w.conj() * x).real.sum().to(shift)
+        return w, slope, None, None
+
+    @staticmethod
+    def jvp(ctx, db, ds, *_):
+        x, shift = ctx.saved_tensors
+        rhs = db if ds is None else db - ds * x
+        with _sharing():
+            return ctx.solve(_contiguous(rhs), shift)
+
+
 class Solution(Once):
     """``x``, the solution of ``K x = b`` found already, as a function of the
     residual ``source``, whose derivatives are those of ``b - K x`` at fixed
