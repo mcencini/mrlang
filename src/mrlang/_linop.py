@@ -5,11 +5,13 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import math
+import sys
 import weakref
 from collections.abc import Hashable, Sequence
 
 import torch
 
+from . import _origin
 from ._autograd import (
     _has_tangent,
     by_field,
@@ -165,6 +167,7 @@ _DERIVED = (
     "_with_kernels",
     "_wide",
     "_alone",
+    "_origin",
 )
 
 
@@ -184,6 +187,14 @@ def bare(op: LinearOperator) -> LinearOperator:
 def same(a: LinearOperator, b: LinearOperator) -> bool:
     """Whether these are one operator, by whichever handle."""
     return a is b or a.__dict__ is b.__dict__
+
+
+def _adjoint_of(op: LinearOperator) -> LinearOperator:
+    return op.H
+
+
+def _normal_of(op: LinearOperator) -> LinearOperator:
+    return op.N
 
 
 def adjoint_pair(a: LinearOperator, b: LinearOperator) -> bool:
@@ -212,8 +223,9 @@ class LinearOperator:
     ``A / c`` and ``A ** n`` are operators too.  Applications are differentiable,
     backward and forward, with respect to the input and to the tensors the
     operator was made from (coil maps, weights, a basis, a trajectory) that
-    require a gradient; an operator made from those is made again when they
-    change, inside the training loop.
+    require a gradient.  Where one of these is written into in place, by an
+    optimizer for example, the operator notices at its next run and is made
+    again from the new values.
     """
 
     #: What the operator keeps, outside ``__dict__``: its adjoint ("H") and its
@@ -224,9 +236,16 @@ class LinearOperator:
     ishape: tuple[int, ...]
     oshape: tuple[int, ...]
 
-    def __new__(cls, *_args, **_keywords):
+    def __new__(cls, *args, **keywords):
         self = object.__new__(cls)
-        self._handle = Handle(self)
+        # What mrlang makes for itself holds arrays of its own: ``_origin.noted`` is for
+        # the functions of it that make an operator from what the user gave.
+        if not torch.compiler.is_compiling():
+            asks = sys._getframe(1).f_globals.get("__name__", "")
+            if not asks.startswith("mrlang."):
+                if (origin := _origin.of(cls, args, keywords)) is not None:
+                    self.__dict__["_origin"] = origin
+        self._handle = Handle(self)  # last: ``torch.compile`` breaks its graph here
         return self
 
     @property
@@ -276,6 +295,7 @@ class LinearOperator:
     def H(self) -> LinearOperator:
         if torch.compiler.is_compiling():
             return part(self, "H")
+        self._renew()
         if "_hermitian" in self.__dict__:
             return self
         # Kept: the compiled kernel hangs on the operator object.
@@ -289,6 +309,7 @@ class LinearOperator:
         if up is not None:
             return up
         new = remember_adjoint(None, self) if by_field(self) else self._reversed()
+        new = _origin.belongs(new, _adjoint_of, (self,), held=False)
         kept["H"] = new
         new._kept["up"] = weakref.ref(self)
         new.__dict__["_pair"] = self.__dict__.setdefault("_pair", object())
@@ -298,6 +319,7 @@ class LinearOperator:
     def N(self) -> LinearOperator:
         if torch.compiler.is_compiling():
             return part(self, "N")
+        self._renew()
         kept = self._kept
         if "N" not in kept:
             make = self.__dict__.get("_make_normal")
@@ -311,11 +333,17 @@ class LinearOperator:
                 own = own and not by_field(self)
                 if not live(made) or not own and (make is not None or by_field(self)):
                     made = remember(made, "product", [bare(self.H), bare(self)])
-                kept["N"] = made
+                kept["N"] = _origin.belongs(made, _normal_of, (self,), held=False)
             # Its own adjoint, so that a gradient through it and (A^H A)^H (A^H A)
             # run the kernels it has.
             kept["N"].__dict__["_hermitian"] = True
         return kept["N"]
+
+    def _renew(self) -> None:
+        """Notice weights that were written into, unless they are recorded: a step for
+        a gradient reads them as they are."""
+        if "_origin" in self.__dict__ and not (torch.is_grad_enabled() and live(self)):
+            _origin.renew(self)
 
     #: Whether this is a product or a sum, whose adjoint would be another one of the
     #: same factors.
@@ -1825,6 +1853,7 @@ class _Compose(LinearOperator):
 SKIP_CONSTANT_AXES = False
 
 
+@_origin.noted
 def _product(factors: list[LinearOperator]) -> LinearOperator:
     return remember(_simplest(factors), "product", list(factors))
 
