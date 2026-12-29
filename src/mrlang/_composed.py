@@ -935,6 +935,10 @@ def chosen(op: LinearOperator, device: torch.device, dtype) -> Composed | None:
     kept = op.__dict__
     if dtype != torch.complex64 or kept.get("_no_passes") or not _forms(op):
         return None
+    from . import _apply
+
+    if _apply.at_waists(op, device, dtype) is not None:
+        return None  # each part as passes
     if len(op._factors()) < 2 or os.environ.get("MRLANG_COMPOSED") == "0":
         return None
     key = "composed", device
