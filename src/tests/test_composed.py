@@ -1434,7 +1434,7 @@ def test_a_transform_takes_samples_at_some_places_only(library, monkeypatch):
     monkeypatch.setattr(_composed, "_library", lambda device: _composed._entries(lib))
     monkeypatch.setattr(_composed, "BESIDE", {"cpu"})
     monkeypatch.setattr(_composed, "BEHIND", 1)
-    writes = loads = 0
+    writes = loads = lists = 0
     for seed in range(60):
         factors = _some_places(seed, 12)
         op = _Compose(list(reversed(factors)), simple=True)
@@ -1446,7 +1446,13 @@ def test_a_transform_takes_samples_at_some_places_only(library, monkeypatch):
             assert why is None, (seed, name)
             writes += ">" in name
             loads += "<" in name
-    assert min(writes, loads) > 20
+        # The list has a number for every place of the sampled axes, not of the readout.
+        for f in factors:
+            f = getattr(f, "op", f)
+            for begins in f.__dict__.get("_begins", {}).values():
+                assert begins.numel() == math.prod(f.spatial[: f.d]) + 1, seed
+                lists += 1
+    assert min(writes, loads, lists) > 20
 
 
 @pytest.mark.parametrize("some", range(4))

@@ -420,7 +420,7 @@ def _gathered(f, device, held: list, adjoint: bool) -> list[list[int]] | None:
         return None
     held += table
     shapes = (*batch, *some, *spatial), (*batch, *some, *made)
-    size = math.prod(f.spatial), math.prod(f.rest)
+    size = math.prod(f.spatial[: f.d]), math.prod(f.rest)
     given = place.data_ptr(), axes, _reads(table, f, device, held, *size)
     out = [_record(GATHER, adjoint, *shapes, weights=given, axis=front)]
     ones, shape = [1] * back, (*batch, *made)
