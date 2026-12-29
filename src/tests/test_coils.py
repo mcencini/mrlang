@@ -273,6 +273,93 @@ def test_kernels_on_a_finer_spectrum_and_with_a_scale():
         mr.CoilKernels(k, n, scale=maps[0])
 
 
+def _dense_band(kernels, spatial, oversampling):
+    wide = tuple(max(n, round(oversampling * n)) for n in spatial)
+    lead = kernels.dim() - len(spatial)
+    spectrum = kernels.new_zeros((*kernels.shape[:lead], *wide))
+    src, dst = [slice(None)] * lead, [slice(None)] * lead
+    for m, n in zip(kernels.shape[lead:], wide, strict=True):
+        lo = max(-(m // 2), -(n // 2))
+        hi = min(m - m // 2, n - n // 2)
+        src.append(slice(lo + m // 2, hi + m // 2))
+        dst.append(slice(lo + n // 2, hi + n // 2))
+    spectrum[tuple(dst)] = kernels[tuple(src)]
+    axes = tuple(range(lead, spectrum.dim()))
+    maps = torch.fft.fftshift(
+        torch.fft.ifftn(
+            torch.fft.ifftshift(spectrum, dim=axes), dim=axes, norm="ortho"
+        ),
+        dim=axes,
+    )
+    middle = [slice(None)] * lead
+    middle += [
+        slice(m // 2 - n // 2, m // 2 - n // 2 + n)
+        for m, n in zip(wide, spatial, strict=True)
+    ]
+    return maps[tuple(middle)]
+
+
+@pytest.mark.parametrize(
+    "spatial, size, over",
+    [
+        ((1, 5, 6), (9, 8, 3), 1.0),
+        ((4, 3, 5), (9, 8, 9), 1.5),
+        ((4, 7), (7, 9), 1.0),
+        ((2, 5), (7, 6), 2.0),
+    ],
+)
+def test_synthesis_crops_the_unrepresented_band(spatial, size, over, monkeypatch):
+    """The general separable contraction and its transpose use the same band as the FFT."""
+    from mrlang import _coils
+
+    took, synthesis = [], _coils._synthesis
+
+    def band(m, n, *how):
+        took.append(m)
+        return synthesis(m, n, *how)
+
+    monkeypatch.setattr(_coils, "_synthesis", band)
+    g = torch.Generator().manual_seed(7)
+    kernels = torch.randn(3, 2, *size, dtype=torch.complex128, generator=g)
+    kernels = kernels.transpose(0, 1).requires_grad_()
+    got = mr.kernels_to_maps(kernels, spatial, oversampling=over)
+    assert took == [
+        min(m, max(n, round(n * over)))
+        for m, n in zip(size, spatial, strict=True)
+    ]
+    want = _dense_band(kernels, spatial, over)
+    torch.testing.assert_close(got, want, rtol=1e-10, atol=1e-11)
+    cotangent = torch.randn(got.shape, dtype=got.dtype, generator=g)
+    DG, DW = [torch.autograd.grad(x, kernels, cotangent)[0] for x in (got, want)]
+    torch.testing.assert_close(DG, DW, rtol=1e-10, atol=1e-11)
+    out = torch.empty_like(got)
+    assert (
+        mr.kernels_to_maps(kernels.detach(), spatial, out, oversampling=over) is out
+    )
+    torch.testing.assert_close(out, want.detach(), rtol=1e-10, atol=1e-11)
+
+
+@pytest.mark.parametrize("over", [1.0, 1.5, 2.0])
+def test_a_band_is_cropped_before_a_map_slab_is_made(over):
+    from mrlang._coils import maps_at
+
+    g = torch.Generator().manual_seed(9)
+    spatial = (3, 6, 5)
+    kernels = torch.randn(3, 9, 4, 13, dtype=torch.complex64, generator=g)
+    scale = torch.rand(spatial, generator=g)
+    C = mr.CoilKernels(kernels, (2, *spatial), over, scale)
+    want = (_dense_band(kernels.to(torch.complex128), spatial, over) * scale).to(
+        kernels.dtype
+    )
+    for axis, n in enumerate(spatial):
+        shape = (3, n - 1, *(m for a, m in enumerate(spatial) if a != axis))
+        out = torch.empty(shape, dtype=kernels.dtype)
+        maps_at(C, axis, 1, out)
+        torch.testing.assert_close(
+            out, want.movedim(axis + 1, 1)[:, 1:], rtol=1e-5, atol=1e-6
+        )
+
+
 def test_a_cpu_takes_a_few_coils_at_a_time(monkeypatch):
     """With room for all of them: as fast, and without every coil's images.
     Not where those are the answer anyway."""
