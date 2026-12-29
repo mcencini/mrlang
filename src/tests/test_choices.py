@@ -8,6 +8,7 @@ import os
 import pathlib
 import subprocess
 import sys
+import types
 
 import mrlang as mr
 import pytest
@@ -349,6 +350,37 @@ def test_close_ways_are_tried_and_remembered(tmp_path, monkeypatch):
     # Off: nothing is read, tried or written.
     _wisdom.use(False)
     assert pick({"a": 0.1, "b": 0.11}, never) == "a"
+
+
+def test_a_trial_on_a_card_counts_what_the_host_does_before_a_launch(monkeypatch):
+    """Milliseconds of a plane on an A40: the kernels keep the card busy for as long as
+    the passes, and the host for longer, which calls in a queue do not show."""
+    now = {"host": 0.0, "card": 0.0}
+
+    def way(host, card):
+        def run():
+            now["host"] += 1e-3 * host
+            now["card"] = max(now["card"], now["host"]) + 1e-3 * card
+
+        return run
+
+    def wait(device=None):
+        now["host"] = max(now.values())
+
+    clock = types.SimpleNamespace(perf_counter=lambda: now["host"])
+    monkeypatch.setattr(_choices, "time", clock)
+    monkeypatch.setattr(torch.cuda, "synchronize", wait)
+    monkeypatch.setattr(_choices, "_give_back", lambda device: 0)
+    ways = {"kernels": way(0.066, 0.198), "passes": way(0.039, 0.201)}
+    card, patience = torch.device("cuda", 0), lambda: 0.0
+    queued = {n: 1e3 * _choices._best(w, card, least=0.02) for n, w in ways.items()}
+    took, _ = _choices._in_turns(ways, list(ways), card, patience)
+    assert queued["kernels"] < queued["passes"]
+    assert took["passes"] < took["kernels"]
+    # One that keeps the card busy for less is still the faster one.
+    ways["kernels"] = way(0.066, 0.150)
+    took, _ = _choices._in_turns(ways, list(ways), card, patience)
+    assert took["kernels"] < took["passes"]
 
 
 def test_a_card_times_the_best_of_two_manners_and_the_way_by_the_rules():
