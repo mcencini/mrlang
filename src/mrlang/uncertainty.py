@@ -52,6 +52,7 @@ SMALLER = 1 / 8  # than the noise: the step that tells a derivative from a bend
 #: `Covariance.linearity` up to which nothing more is looked at, and what is left of it
 #: with the smaller step from which on the derivative counts as another program's.
 NEAR, WRONG = 0.05, 0.1
+ROUNDING = 1e-5  # of an output: less is no change of one that has no derivative
 REPLICAS = 1 << 32  # added to a source's number, so that replicas are other draws
 
 
@@ -675,11 +676,14 @@ def _kept(made, into) -> list[torch.Tensor]:
 
 
 def _linearity(
-    program, sources, outputs, draw, into, along, maps, step: float = 1.0
+    program, sources, outputs, draw, into, along, maps, value=None, step: float = 1.0
 ) -> list[float]:
     """Half the difference of the program with a draw of the noise added and taken
     away, against its derivative ``along`` it, relative to the noise in ``maps``.  Both
-    data are made ``into`` the same arrays.  ``step``: of so much of the noise."""
+    data are made ``into`` the same arrays.  ``step``: of so much of the noise.
+
+    With ``value``, what the program makes of the data as they are, also how far the
+    middle of the two is from it: ``x^2`` at 0 has no difference, but noise."""
     ends = []
     for by in (step, -step):
         made = _again(program, sources, into, draw, by)
@@ -690,6 +694,14 @@ def _linearity(
         half = (outputs.view(up, i) - outputs.view(down, i)) / (2 * step)
         size = math.sqrt(max(float(maps[outputs.pairs.index((i, i))].sum()), 0))
         off = norm(half - at)
+        del half
+        if value is not None:
+            nominal = outputs.view(value, i)
+            middle = (outputs.view(up, i) + outputs.view(down, i)) / 2
+            bent = norm(middle.sub_(nominal))
+            # Without any noise to compare with, rounding is none.
+            if size or bent > ROUNDING * norm(nominal):
+                off = math.hypot(off, bent)
         out.append(off / size if size else (math.inf if off else 0.0))
     return out
 
@@ -838,7 +850,7 @@ def covariance(
     if check:
         moved = moved or _places(sources)
         against = program, sources, outputs, draw, moved, along, maps
-        linear = _linearity(*against)
+        linear = _linearity(*against, value)
     for name, off in zip(outputs.names, linear or (), strict=False):
         if math.isinf(off):
             raise ValueError(
@@ -846,7 +858,7 @@ def covariance(
                 "that of a dictionary's best atom: use replicas"
             )
     if check and max(linear, default=0.0) > NEAR:
-        small = _linearity(*against, SMALLER)
+        small = _linearity(*against, step=SMALLER)
         _of_another(outputs.names, linear, small)
     off = 1 / math.sqrt(2 * probes) if probes else 0.0
     return Covariance(

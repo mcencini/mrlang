@@ -1370,6 +1370,11 @@ def iterated(made, begin, source, term, total, iters: int, tol: float, mixing=No
     return total, found[1]
 
 
+def _on_card(device) -> bool:
+    """Whether a list runs where every pass reads its arrays from memory again."""
+    return device.type != "cpu"
+
+
 class Plan:
     """A step's list in C++ and its transposes: ``whats`` are the operators,
     layouts and systems by number, ``outputs`` the arrays it returns, of ``shapes``."""
@@ -1385,7 +1390,8 @@ class Plan:
         self.halved = _halved(normal, whats)
         self.shapes = shapes
         self._grids = [self._describe(i, w) for i, w in enumerate(whats)]
-        self.none = (False,) * len(step.finish(outputs, learned, constant))
+        inputs = step.finish(outputs, learned, constant, _on_card(self.device))
+        self.none = (False,) * len(inputs)
         self._forward: dict = {}
         self._backward: dict = {}
         self._tangent: dict = {}
