@@ -39,7 +39,59 @@ def check(load, shift, iters, tol):
         raise ValueError("need a positive normal-range shift")
 
 
-def solve(grid, load, material, action, shift, iters, tol):
+def solve(
+    grid,
+    load,
+    material,
+    action,
+    shift,
+    iters,
+    tol,
+    *,
+    prescribed=None,
+    values=None,
+    active=None,
+):
+    """Lift any prescribed degrees of freedom before implicit differentiation."""
+    if prescribed is not None or values is not None:
+        if (
+            not isinstance(prescribed, torch.Tensor)
+            or prescribed.dtype != torch.bool
+            or prescribed.device != load.device
+            or prescribed.layout != torch.strided
+            or prescribed.shape != load.shape
+        ):
+            raise ValueError("prescribed must be a boolean mask matching the load")
+        if active is not None and not bool(_AllValid.apply(~prescribed | active)):
+            raise ValueError("prescribed must be a subset of active sites")
+        if (
+            not isinstance(values, torch.Tensor)
+            or values.dtype != load.dtype
+            or values.device != load.device
+            or values.layout != torch.strided
+            or values.shape != load.shape
+        ):
+            raise TypeError("Dirichlet values must match the load")
+        lift = torch.where(prescribed, values, 0)
+        if not bool(_AllValid.apply(torch.isfinite(lift))):
+            raise ValueError("need finite values at prescribed sites")
+        free = ~prescribed if active is None else active & ~prescribed
+        rhs = torch.where(free, load - action(grid, lift, *material), 0)
+
+        def restricted(geometry, x, projection, *coefficients):
+            # Both projections are necessary for the symmetric CG rule.
+            return projection * action(geometry, projection * x, *coefficients)
+
+        correction = _solve(
+            grid, rhs, (free.float(), *material), restricted, shift, iters, tol
+        )
+        return torch.where(free, correction, lift)
+
+    rhs = load if active is None else torch.where(active, load, 0)
+    return _solve(grid, rhs, material, action, shift, iters, tol)
+
+
+def _solve(grid, load, material, action, shift, iters, tol):
     """After check(), bind coefficients and spacing to the implicit CG rule."""
     h = _spacing(grid.spacing, len(grid.boundary), torch.float32)
     axes, boundary, scheme = grid.axes, grid.boundary, grid.scheme

@@ -143,13 +143,19 @@ def anisotropic_equilibrium(
     shift: torch.Tensor,
     iters: int,
     tol: float,
+    prescribed: torch.Tensor | None = None,
+    values: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Implicit shifted equilibrium for one complex64 CPU load.
 
     Require positive, strictly dominant material diagonals and a
-    positive shift. Check the original residual on every implicit solve.
+    positive shift. Check the free-system residual on every implicit solve.
+    Prescribe individual displacement components via a fixed boolean mask
+    and a trainable values tensor, both matching the load shape.
     """
-    return _equilibrium(grid, load, (stiffness,), _stress, shift, iters, tol)
+    return _equilibrium(
+        grid, load, (stiffness,), _stress, shift, iters, tol, prescribed, values
+    )
 
 
 def isotropic_equilibrium(
@@ -161,13 +167,18 @@ def isotropic_equilibrium(
     shift: torch.Tensor,
     iters: int,
     tol: float,
+    prescribed: torch.Tensor | None = None,
+    values: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Implicit shifted solve with scalar or spatial isotropic Lamé moduli.
 
     Check shear and volumetric eigenvalues directly in the material basis.
     This includes semidefinite materials because the shift is positive.
+    Prescribed components follow the same convention as anisotropic_equilibrium.
     """
-    return _equilibrium(grid, load, (lam, mu), _isotropic_stress, shift, iters, tol)
+    return _equilibrium(
+        grid, load, (lam, mu), _isotropic_stress, shift, iters, tol, prescribed, values
+    )
 
 
 def _dominant(grid, load, stiffness):
@@ -190,7 +201,7 @@ def _dominant(grid, load, stiffness):
             raise ValueError("need positive, strictly dominant stiffness diagonals")
 
 
-def _equilibrium(grid, load, material, stress, shift, iters, tol):
+def _equilibrium(grid, load, material, stress, shift, iters, tol, prescribed, values):
     from . import _grid_equilibrium
     from ._differences import _AllValid
 
@@ -210,4 +221,14 @@ def _equilibrium(grid, load, material, stress, shift, iters, tol):
         _, sigma = stress(geometry, x, *coefficients)
         return geometry.symmetric_gradient(sigma, adjoint=True)
 
-    return _grid_equilibrium.solve(grid, load, material, action, shift, iters, tol)
+    return _grid_equilibrium.solve(
+        grid,
+        load,
+        material,
+        action,
+        shift,
+        iters,
+        tol,
+        prescribed=prescribed,
+        values=values,
+    )
