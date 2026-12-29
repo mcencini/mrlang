@@ -1217,6 +1217,31 @@ def test_axes_of_one_entry_may_cross_the_grid(shape, order, library, monkeypatch
     assert _checked(2, library[0], monkeypatch, factors=factors) is None
 
 
+@pytest.mark.parametrize("rank", [2, 3, 4, 5])
+def test_packed_rows_across_register_boundaries(rank, library, monkeypatch):
+    """Eight complex places fit an AVX-512 register. Cross that boundary on
+    unaligned runs, then compare the same product with zeros in the gaps."""
+    lib, many, _ = library
+    if many == 40:
+        pytest.skip("processor register widths")
+    g = torch.Generator().manual_seed(rank)
+    shape = (rank, 8, 24)
+    w = torch.randn(
+        rank * (rank + 1) // 2, *shape[1:], dtype=torch.complex64, generator=g
+    )
+    for i in range(rank):
+        w[i + i * (i + 1) // 2].imag.zero_()
+    first = torch.tensor([1, 0, 3, 1, 5, 2, 1, 19])
+    lengths = torch.tensor([0, 7, 8, 9, 15, 16, 17, 13])
+    places = run_places(first, lengths)
+    kept = mr.Mix(keep_runs(w, places), shape, packed=True, places=places, runs=True)
+    mask = (torch.arange(shape[-1]) - first[:, None]) % shape[-1] < lengths[:, None]
+    full = mr.Mix(w * mask, shape, packed=True)
+    fft = FFT(shape, (1,))
+    for matrix in (kept, full):
+        assert _checked(rank, lib, monkeypatch, factors=[fft, matrix, fft.H]) is None
+
+
 def test_a_matrix_long_on_both_sides_is_not_in_place(library, monkeypatch):
     """Its rows go a part at a time, each from all images."""
     g, lead = torch.Generator().manual_seed(1), (70, 6, 8)
