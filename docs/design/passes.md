@@ -345,8 +345,14 @@ A40. Where images to add up in lie beside each other, a launch takes both: block
 each image, one after the other in a block what adds up in it. `launches N` does so for parts
 (`compose::beside`, all coils while the slices of each add up) and `images N` for the passes of a
 part and the parts (`compose::crossed`, on the way back all slices while the coils of each add
-up). Legal where the steps from one to the next are even both ways and each writes to images of
-its own; so far for one transform along an outer axis.
+up). Legal where the steps from one to the next are even both ways and no two that go side by
+side write to one image; so far for transforms along an outer axis.
+
+Two kinds of neighbours that all keep an image of their own go in one launch too: before a pick,
+the slices and the coils of a shot. The blocks of the coils that load one slice then follow each
+other, so that it comes from the card's memory once and from its cache for the others. The other
+passes of such parts go a coil at a time as before. It takes the working memory of all these parts,
+so a trial has it only where the memory allows.
 
 `_composed.ways(op, device)` lists every plan with each of these, named by both: `3d ... /
 strips`. The way by the rules comes first, and `lacking=False` leaves out what cannot run.

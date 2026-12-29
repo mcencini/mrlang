@@ -370,7 +370,10 @@ inline std::vector<counts::Pass> launches(const compose::Plan &plan,
                                                 : nullptr;
       const int64_t many = passes ? n : g.items;
       const bool split = n > 1 && how == compose::Crossed::APART;
-      const int64_t times = n < 2 ? g.times : split ? 1 : how == compose::Crossed::PART ? g.items : n;
+      // Groups one behind the other of which each has a launch of its own here.
+      const bool alone = n < 2 && g.times > 1 && !compose::detail::doubled(plan, g, k);
+      const int64_t times = n < 2 ? (alone ? 1 : g.times) : split ? 1 : how == compose::Crossed::ACROSS ? n : g.items;
+      const int64_t again = split ? g.items : alone ? g.times : 1;
       // The first of the second time: of the next part, or the next pass where parts add up.
       const compose::Pass *far = times < 2 ? nullptr
                                  : how == compose::Crossed::ACROSS ? &part.passes[k + 1]
@@ -378,7 +381,7 @@ inline std::vector<counts::Pass> launches(const compose::Plan &plan,
       const auto add = [&](counts::Pass c, int64_t times) {
         for (double *const what : {&c.moved, &c.again, &c.points, &c.gathered, &c.work, &c.flight})
           *what *= double(times);
-        for (int64_t i = 0; i < (split ? g.items : 1); ++i)
+        for (int64_t i = 0; i < again; ++i)
           all.push_back(c);
       };
       if (const counts::Pass first = zeros(part.passes[k], next, many, passes); first.moved > 0)

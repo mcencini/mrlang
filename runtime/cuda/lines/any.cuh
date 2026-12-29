@@ -1833,7 +1833,7 @@ struct Many {
 
 	Op a, b;	/* the first two */
 	unsigned items, coils;	/* `coils` write to one image, one after the other in a block */
-	bool one = false;	/* whether all items load one image */
+	unsigned share = 1;	/* items one after the other that load one image */
 
 	Many(Op first, Op second, unsigned items, unsigned coils) : a(first), b(second), items(items), coils(coils) { a.beside(b); }
 
@@ -1847,14 +1847,16 @@ struct Many {
 };
 
 /* `Many` of which each may be the first of `coils` that write to an image of its own, `far` the
- * first of the second one's (compose::beside).  From one to the next of each the steps are equal. */
+ * first of the second one's (compose::beside).  From one to the next of each the steps are equal.
+ * Or, with `each`, items of so many of these, and then of the next of the others, one a block. */
 template <class Op>
 struct Twice : Many<Op> {
 
 	Op far;
 	bool twice;
+	unsigned each;
 
-	Twice(const Many<Op>& ops, const Op& far, bool twice) : Many<Op>(ops), far(far), twice(twice) {}
+	Twice(const Many<Op>& ops, const Op& far, bool twice, unsigned each) : Many<Op>(ops), far(far), twice(twice), each(each) {}
 
 	MRLANG_DEVICE Op item(unsigned i, unsigned coil) const
 	{
@@ -1863,23 +1865,28 @@ struct Twice : Many<Op> {
 
 		Op op = this->a;
 
-		op.move(far, i);
-		op.go(this->b, coil);
+		op.move(far, (0 != each) ? i % each : i);
+		op.go(this->b, (0 != each) ? i / each : coil);
 		return op;
 	}
 };
 
-/* Which part of which item a block does.  Where all items load one image, blocks with the same
- * places of all follow each other in a launch, so that they run at the same time: the image
- * comes from the card's memory for the first and from its cache for the others.  Else an item
- * follows the other: arrays of their own side by side cost 3 to 5 % (A40, 256^3). */
+/* Which part of which item a block does.  Where items one after the other load one image, blocks
+ * with the same places of these follow each other in a launch, so that they run at the same time:
+ * the image comes from the card's memory for the first and from its cache for the others.  Else an
+ * item follows the other: arrays of their own side by side cost 3 to 5 % (A40, 256^3). */
 struct Together {
 
 	unsigned item, x;	/* the block's item, and which one of its item's blocks along x it is */
 
 	template <class Op>
 	MRLANG_DEVICE Together(unsigned block, unsigned blocks, const Many<Op>& ops)
-		: item(ops.one ? block % ops.items : block / (blocks / ops.items)), x(ops.one ? block / ops.items : block % (blocks / ops.items)) {}
+	{
+		const unsigned across = blocks / ops.items, at = block / ops.share;
+
+		item = at / across * ops.share + block % ops.share;
+		x = at % across;
+	}
 };
 
 /* What a kernel does with the values that its last coil makes whole: nothing, or a solver's sums.

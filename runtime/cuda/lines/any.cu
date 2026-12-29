@@ -1217,6 +1217,7 @@ struct Beside {
 
 	unsigned items, coils;
 	bool one = false;	/* image that all items load */
+	unsigned each = 0;	/* `Twice` */
 };
 
 template <class Op>
@@ -1224,7 +1225,7 @@ static Many<Op> many(const Op& a, const Op& b, Beside n)
 {
 	Many<Op> all(a, b, n.items, n.coils);
 
-	all.one = n.one;
+	all.share = n.one ? ((0 != n.each) ? n.each : n.items) : 1;
 	return all;
 }
 
@@ -2321,6 +2322,16 @@ struct Any {
 	{
 		/* Or, of one part, so many passes from this one on (`compose::alongside`). */
 		bool inside = alongside > 1;
+#ifndef MRLANG_LINES_LIBRARY
+		if (!inside && (given.times > 1) && !compose::detail::doubled(plan, given, which)) {
+
+			for (int64_t t = 0; t < given.times; t++)
+				if (!run(which, { given.first + t * given.items, given.items }, src, dst, adds, work + t * given.items * plan.work, strip, (t + 1 == given.times) ? last : Last{}))
+					return false;
+
+			return true;
+		}
+#endif
 		compose::Group group = { given.first, inside ? alongside : given.items, given.times };
 		size_t second = 0, away = 0;	/* the pass and the part of the first of `times` */
 #ifndef MRLANG_LINES_LIBRARY
@@ -2328,6 +2339,7 @@ struct Any {
 
 			switch (compose::crossed(plan, given, which, alongside)) {
 			case compose::Crossed::PART:
+			case compose::Crossed::EACH:
 				group.times = given.items;
 				away = 1;
 				break;
@@ -2399,7 +2411,7 @@ struct Any {
 
 #ifndef MRLANG_LINES_LIBRARY
 		const bool one = (inside || (compose::Place::OUTPUT == p.store.array)) && (p.store.image == next.store.image);
-		const Beside beside = { one ? 1u : (unsigned)group.items, one ? (unsigned)group.items : 1u,
+		Beside beside = { one ? 1u : (unsigned)group.items, one ? (unsigned)group.items : 1u,
 			!one && (side[0].p == other[0].p) };
 		const Answer answer = { last, dst };
 
@@ -2408,8 +2420,24 @@ struct Any {
 		const compose::Part& more = plan.parts[(size_t)group.first + (twice ? away : 0)];
 		Side far[2];
 
-		if (!sides(more.passes[which + (twice ? second : 0)], more, src, dst, adds, work + ((twice && (alongside > 1) && (0 != away)) ? held : 0), strip, far))
+		if (!sides(more.passes[which + (twice ? second : 0)], more, src, dst, adds, work + (twice ? (int64_t)away * held : 0), strip, far))
 			return false;
+
+		/* Items that load one image follow each other. */
+		if (twice && !one) {
+
+			const bool shared = !beside.one && (side[0].p == far[0].p);
+			unsigned inner = (unsigned)group.times;
+
+			if (beside.one) {
+
+				std::swap(other[0], far[0]);
+				std::swap(other[1], far[1]);
+				inner = (unsigned)group.items;
+			}
+
+			beside = { (unsigned)(group.items * group.times), 1u, beside.one || shared, inner };
+		}
 #endif
 
 		const cplx scale = { p.scale[0], p.scale[1] };
@@ -2481,7 +2509,7 @@ struct Any {
 					line_of(then) = decltype(op){ other[0], other[1], d1, d2, scale, 0 };
 					line_of(there) = decltype(op){ far[0], far[1], d1, d2, scale, 0 };
 
-					const Twice<decltype(one)> ops(many(one, then, twice ? Beside{ (unsigned)group.times, (unsigned)group.items } : beside), there, twice);
+					const Twice<decltype(one)> ops(many(one, then, (twice && (0 == beside.each)) ? Beside{ (unsigned)group.times, (unsigned)group.items } : beside), there, twice, beside.each);
 
 					return by_length(l, [&](auto l) { return launch_any_strided(m, l, ops, s, rows, p.forward, answer); });
 				};
