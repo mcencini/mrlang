@@ -42,7 +42,7 @@ from test_random_products import KINDS, Draw, _at_an_edge
 FIRST, LAST = map(int, os.environ.get("MRLANG_WAYS", "0:10").split(":"))
 NAMES = [n for n in os.environ.get("MRLANG_NAMES", "").split(",") if n]
 PROCESSOR = {"strips", "thin", "coils", "slabs", "folds", "parts", "passes"}
-CARD = {"planes", "launches", "images"}
+CARD = {"planes", "turned", "launches", "images"}
 
 pytestmark = pytest.mark.skipif(card_on_host.COMPILER is None, reason="no g++")
 
