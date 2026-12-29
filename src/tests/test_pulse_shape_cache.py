@@ -174,3 +174,56 @@ def test_a_train_plays_the_same_pieces_in_all_its_pulses(held):
         given[:8] = 0.5
     train.pulse(0.5, shape=shape, parts=4)
     assert tables() == 8
+
+
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, torch.float64, torch.complex64, torch.complex128]
+)
+@pytest.mark.parametrize("count", [2, 3, 4])
+@pytest.mark.parametrize("edit", ["source", "result", "inference"])
+def test_train_pieces_do_not_reuse_forward_tangents(dtype, count, edit):
+    from torch.autograd.forward_ad import dual_level, make_dual, unpack_dual
+
+    with dual_level():
+        primal = torch.arange(1.0, 9.0).to(dtype)
+        tangent = torch.ones_like(primal)
+        shape = mr.PulseShape(make_dual(primal, tangent), 1e-4)
+        train = mr.Train()
+        old = train._pieces(shape, count)
+        if edit == "source":
+            tangent.mul_(3)
+        elif edit == "result":
+            unpack_dual(old[0][2].waveform).tangent.add_(1)
+        if edit == "inference":
+            with torch.inference_mode():
+                got = train._pieces(shape, count)
+                want = shape._cut(count)
+        else:
+            got = train._pieces(shape, count)
+            want = shape._cut(count)
+        _check_pieces(got, want)
+        for (_, _, a), (_, _, b) in zip(got, want, strict=True):
+            actual, expected = unpack_dual(a.waveform), unpack_dual(b.waveform)
+            if expected.tangent is None:
+                assert actual.tangent is None
+            else:
+                torch.testing.assert_close(actual.tangent, expected.tangent)
+
+
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, torch.float64, torch.complex64, torch.complex128]
+)
+@pytest.mark.parametrize("count", [2, 3, 4])
+@pytest.mark.parametrize("first", [True, False])
+def test_train_pieces_follow_reverse_ad_mode(dtype, count, first):
+    w = torch.arange(1.0, 9.0).to(dtype).requires_grad_()
+    shape = mr.PulseShape(w, 1e-4)
+    train = mr.Train()
+    with torch.set_grad_enabled(first):
+        train._pieces(shape, count)
+    with torch.set_grad_enabled(not first):
+        got = train._pieces(shape, count)
+        want = shape._cut(count)
+    _check_pieces(got, want)
+    for (_, _, a), (_, _, b) in zip(got, want, strict=True):
+        assert a.waveform.requires_grad == b.waveform.requires_grad
