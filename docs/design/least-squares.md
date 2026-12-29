@@ -317,3 +317,36 @@ saved a median 0.94 ms, suggesting about 200 replays. Radial CG gave
 2.64 s calibration implied about 2,330. Weighted CG retained its original
 interval and reported no payback. These diagnostics leave selection and
 explicit solver choices unchanged.
+
+### Calibrating across acquisitions
+
+A single right-hand side may exercise only one singular direction. For
+example, with diagonal entries 1 and 2 and positive damping, an iterative
+method can converge in one step on (1, 0) but fail the same one-step
+limit on (1, 1). Give the tuner a list or tuple of representative data
+to reject methods that miss the target on any example.
+
+```python
+plan = mr.tune_least_squares(A, [quiet, typical, noisy], damp=0.5,
+                             rounds=6, check="auto", allow_normal=True)
+print(plan.sample_indices)  # (0, 1, 2, 0, 1, 2)
+```
+
+The first acquisition supplies the warmup and interval proposals.
+Each timed round uses the same acquisition across all remaining methods.
+The sequence must be nonempty and no longer than the round count.
+Choose a multiple of its length for equal representation. A shared
+cotangent or one per example can be supplied in implicit mode with
+normal equations disabled. A failed trial identifies the direction
+and zero-based sample index. The plan stores indices and diagnostics,
+leaving calibration tensors with the caller. Future data still need
+the replay convergence check.
+
+Run `PYTHONPATH=src python src/tests/bench_least_squares_tune.py --varied --auto-check --size 64`
+to test three noise levels in six rounds. In one pinned CPU run, all
+120 new-data solves passed the independent residual check, with worst
+relative residual below 6.68e-6. Cartesian LSQR checked every step and
+saved a median 442 µs per acquisition against structural auto before
+83 ms of calibration. The weighted and radial paired interquartile
+ranges both crossed zero. This compares tuned and structural choices,
+without isolating the effect of using more calibration examples.

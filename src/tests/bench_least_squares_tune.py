@@ -21,7 +21,7 @@ def problems(n=32):
     yield "radial", mr.NUFFT(spokes(n, n + 8), (n, n), toeplitz=False)
 
 
-def measure(name, a, check=5):
+def measure(name, a, check=5, varied=False):
     rng = random.Random(259)
     g = torch.Generator().manual_seed(259)
     x = (
@@ -33,7 +33,16 @@ def measure(name, a, check=5):
     args = dict(damp=0.5, tol=1e-5, allow_normal=True)
     # Both policies see a warm encoding.
     original = mr.least_squares(a, b, method="auto", **args).method
-    plan = mr.tune_least_squares(a, b, rounds=7, check=check, **args)
+    calibration = b
+    if varied:
+        training = torch.Generator().manual_seed(144)
+        calibration = [
+            b + noise * torch.randn(b.shape, generator=training, dtype=b.dtype)
+            for noise in (0.0, 0.01, 0.02)
+        ]
+    plan = mr.tune_least_squares(
+        a, calibration, rounds=6 if varied else 7, check=check, **args
+    )
     times = {"auto": [], "plan": []}
     worst = 0.0
     for i in range(15):
@@ -58,6 +67,7 @@ def measure(name, a, check=5):
         problem=name,
         structural=original,
         selected=plan.method,
+        sample_indices=plan.sample_indices,
         check=plan.check,
         calibration_us=plan.tuning_ns / 1000,
         estimated_replays=plan.break_even(),
@@ -80,12 +90,14 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--size", type=int, default=32)
     parser.add_argument("--auto-check", action="store_true")
+    parser.add_argument("--varied", action="store_true")
     args = parser.parse_args()
     torch.set_num_threads(1)
     for name, a in problems(args.size):
         print(
             json.dumps(
-                measure(name, a, "auto" if args.auto_check else 5), allow_nan=False
+                measure(name, a, "auto" if args.auto_check else 5, args.varied),
+                allow_nan=False,
             ),
             flush=True,
         )
