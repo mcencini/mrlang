@@ -4142,9 +4142,63 @@ extern "C" void* mrlang_lines_any(const compose::Factor* factors, int64_t count,
 	return any.release();
 }
 
+/* The way `way` through a plan, or null: `why` it has none. */
+static std::unique_ptr<Any> way_through(const compose::Factor* factors, int64_t count, const compose::Plan& plan, Any::Way way, const char** why)
+{
+	std::unique_ptr<Any> any(new Any{ { factors, factors + count } });
+
+	any->plan = plan;
+	*why = any->settle(way);
+
+	if (nullptr != *why)
+		any.reset();
+
+	return any;
+}
+
+/* The way of a name that `mrlang_lines_any_ways` lists, as `mrlang_lines_any` gives one, or null:
+ * nothing takes its place. */
+extern "C" void* mrlang_lines_any_named(const compose::Factor* factors, int64_t count, const char* name, int64_t* found, const char** why)
+{
+	const std::string all = name;
+	const size_t at = all.rfind(" / ");
+
+	*why = "no way of that name";
+
+	for (int k = 1; (std::string::npos != at) && (k < Any::WAYS); k++) {
+
+		if (all.substr(at + 3) != way_names[k])
+			continue;
+
+		/* That by the rules is there at once. */
+		compose::Plan plan = compose::plan(factors, count, limits_of());
+
+		if (!plan.good || (compose::name_of(plan) != all.substr(0, at))) {
+
+			size_t alike = 0;
+
+			for (compose::Candidate& c : compose::plans(factors, count, limits_of(), false))
+				if ((c.name == all.substr(0, at)) && (1 == ++alike))
+					plan = std::move(c.plan);
+
+			if (1 != alike)
+				return nullptr;
+		}
+
+		std::unique_ptr<Any> any = way_through(factors, count, plan, (Any::Way)k, why);
+
+		if (any)
+			said(*any, found);
+
+		return any.release();
+	}
+
+	return nullptr;
+}
+
 /* Every way through a product: the plans of compose.h, each with the ways that threads or blocks
- * can go through it, the one by the rules first.  The rest are those there is no kernel for or
- * that a plan does not have, with the reason. */
+ * can go through it, the one by the rules first.  The rest, without `lacking` not listed, are
+ * those there is no kernel for or that a plan does not have, with the reason. */
 struct AnyWay {
 
 	std::string name;
@@ -4153,16 +4207,30 @@ struct AnyWay {
 	std::unique_ptr<Any> any;
 };
 
-extern "C" void* mrlang_lines_any_ways(const compose::Factor* factors, int64_t count, int64_t* many)
+extern "C" void* mrlang_lines_any_ways(const compose::Factor* factors, int64_t count, int lacking, int64_t* many)
 {
 	auto* const all = new std::vector<AnyWay>();
-	const std::vector<compose::Factor> kept(factors, factors + count);
+	std::vector<compose::Candidate> plans = compose::plans(factors, count, limits_of(), 0 != lacking);
 
-	for (compose::Candidate& c : compose::plans(factors, count, limits_of())) {
+	/* Of two that a name does not tell apart it means the one by the rules, or neither. */
+	std::map<std::string, size_t> named;
+
+	for (const compose::Candidate& c : plans)
+		named[c.name] += (compose::Candidate::ELIGIBLE == c.state) ? 1 : 0;
+
+	for (compose::Candidate& c : plans) {
+
+		if ((compose::Candidate::ELIGIBLE == c.state) && !c.chosen && (named[c.name] > 1)) {
+
+			c.state = compose::Candidate::NOT_REPRESENTABLE;
+			c.plan.why = "a name that two plans have";
+		}
 
 		if (compose::Candidate::ELIGIBLE != c.state) {
 
-			all->push_back({ c.name, c.plan.why, {}, nullptr });
+			if (0 != lacking)
+				all->push_back({ c.name, c.plan.why, {}, nullptr });
+
 			continue;
 		}
 
@@ -4170,11 +4238,9 @@ extern "C" void* mrlang_lines_any_ways(const compose::Factor* factors, int64_t c
 
 		if (c.chosen) {
 
-			Any rules{ kept };
+			const char* why;
 
-			rules.plan = c.plan;
-			rules.settle(Any::RULES);
-			first = rules.taken();
+			first = way_through(factors, count, c.plan, Any::RULES, &why)->taken();
 		}
 
 		for (int k = 0; k < Any::WAYS; k++) {
@@ -4191,17 +4257,15 @@ extern "C" void* mrlang_lines_any_ways(const compose::Factor* factors, int64_t c
 			if ((Any::PLANES != way) && (Any::LAUNCHES != way))
 				continue;
 #endif
-			AnyWay one = { c.name + " / " + way_names[way], nullptr, {}, std::unique_ptr<Any>(new Any{ kept }) };
+			AnyWay one = { c.name + " / " + way_names[way], nullptr, {}, nullptr };
 
-			one.any->plan = c.plan;
-			one.why = one.any->settle(way);
+			one.any = way_through(factors, count, c.plan, way, &one.why);
 
-			if (nullptr == one.why)
+			if (one.any)
 				said(*one.any, one.found);
-			else
-				one.any.reset();
 
-			all->push_back(std::move(one));
+			if (one.any || (0 != lacking))
+				all->push_back(std::move(one));
 		}
 	}
 

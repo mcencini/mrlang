@@ -2515,8 +2515,9 @@ inline std::array<int64_t, 2> any_cut(const Triple &n) {
 /// front as places or as images.  All of them give the same image.  Those behind them, not
 /// eligible, are as good but for one of the `limits`: they lack a kernel, and `plan.why` says
 /// which.  Where there is no way at all, one candidate with the reason.
-/// For looking at and for comparing, not for every plan that is made.
-inline std::vector<Candidate> plans(const Factor *factors, int64_t count, const Limits &limits) {
+/// For looking at and for comparing, not for every plan that is made; `lacking` false leaves
+/// out those that have no kernel, which takes a tenth of the time.
+inline std::vector<Candidate> plans(const Factor *factors, int64_t count, const Limits &limits, bool lacking = true) {
   std::vector<Candidate> all;
   const auto add = [&](Plan &&p, const char *lacks) {
     for (const Candidate &c : all)
@@ -2555,6 +2556,8 @@ inline std::vector<Candidate> plans(const Factor *factors, int64_t count, const 
     all[0].chosen = true;
     ways(limits, nullptr);
   }
+  if (!lacking)
+    return all;
   const int64_t many = int64_t(1) << 40;
   const Limits none{many, many, nullptr, nullptr, any_cut, true, true, true};
   Limits l = limits;
