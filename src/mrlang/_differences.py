@@ -50,6 +50,24 @@ def _terms(axes, rank, scheme):
     return axes, offsets, [scale, -scale, -scale, scale]
 
 
+class _AllValid(torch.autograd.Function):
+    """Reduce a boolean domain check over sites and any mapped batches."""
+
+    @staticmethod
+    def forward(valid):
+        return valid.all()
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        ctx.mark_non_differentiable(output)
+
+    @staticmethod
+    def vmap(info, in_dims, valid):
+        # Fold the current physical batch into the reduction. Re-entry
+        # handles nested batches before the caller reads the scalar.
+        return _AllValid.apply(valid), None
+
+
 def _spacing(spacing, rank, dtype):
     if isinstance(spacing, torch.Tensor):
         if (
@@ -65,7 +83,7 @@ def _spacing(spacing, rank, dtype):
                 "give real numbers or a single differentiable spacing tensor"
             )
         h = torch.tensor(spacing, dtype=dtype, device="cpu")
-    if h.shape != (rank,) or not bool((torch.isfinite(h) & (h > 0)).all()):
+    if h.shape != (rank,) or not bool(_AllValid.apply(torch.isfinite(h) & (h > 0))):
         raise ValueError("give one positive finite spacing per field axis")
     return h
 
