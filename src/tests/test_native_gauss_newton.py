@@ -554,7 +554,12 @@ def test_gradient_by_what_a_fit_is_made_of_with_a_misfit_left(fit, learned):
     times = torch.arange(1.0, 6.0)
     given = {"maps": random(3, n, n), "field": random(n, n).real / 3}
     given["data"] = 2 * given["maps"][:, None] + random(3, 5, n, n) / 4
-    along, seen = {k: torch.randn_like(v) for k, v in given.items()}, random(n, n, 2)
+    # Of the same draws each time: some directions have next to no derivative, and
+    # differences in single precision do not find it.
+    along = {
+        k: torch.randn(v.shape, generator=rng, dtype=v.dtype) for k, v in given.items()
+    }
+    seen = random(n, n, 2)
 
     def solved(step):
         held = {k: v + step * along[k] * (k == learned) for k, v in given.items()}

@@ -53,6 +53,24 @@ def test_the_processors_libraries_are_unpacked_too(folder):
     assert _runtime._file("some", "cpu").read_bytes() == b"for a processor"
 
 
+@pytest.mark.parametrize("kind", ["cuda", "cpu"])
+def test_another_build_is_another_identity(folder, kind):
+    """What was timed with a library is not taken for one built since (``_choices``)."""
+    identity = _runtime.identity.__wrapped__
+    path = folder / _runtime._file("some", kind).name
+    seen = []
+    for made in b"first", b"other", b"first and longer", b"first":
+        path.write_bytes(made)
+        seen.append(identity(kind))
+    assert seen[0] == seen[3] and len(set(seen)) == 3
+    # Packed it is the same library, and one for other devices does not count.
+    path.with_name(f"{path.name}.xz").write_bytes(lzma.compress(b"first"))
+    path.unlink()
+    (folder / {"cuda": "some_cpu.so.txt", "cpu": NAME}[kind]).write_bytes(b"else")
+    _packed._FOUND.clear()
+    assert identity(kind) == seen[0]
+
+
 def test_an_old_library_with_a_newer_time_is_not_used(folder, monkeypatch):
     """A folder copied with ``cp -r`` before the packed library was."""
     pack(folder, b"first")
@@ -188,3 +206,19 @@ def test_who_has_a_generated_kernel(monkeypatch, tmp_path):
     made = kernel('#include "made.cuh"\nMade maps;')
     kept = [kernel(f'#include "{n}.cuh"\nMade maps;') for n in ("columns", "lined")]
     assert build_lines.for_cards([made, *kept, kernel("fold_planes(")]) == kept
+
+
+@pytest.mark.skipif(shutil.which("nm") is None, reason="needs nm")
+def test_a_process_shares_nothing_of_our_c_plus_plus_library():
+    """A symbol marked unique is one for a whole process, however a library is opened:
+    NVIDIA's cuDNN took those of ours and crashed."""
+    folder = pathlib.Path(_runtime._KERNEL_DIR)
+    libraries = sorted(folder.glob("*_cpu*.so"))
+    if not libraries:
+        pytest.skip("no libraries of ELF here")
+    for path in libraries:
+        read = ["nm", "-D", "--defined-only", str(path)]
+        done = subprocess.run(read, capture_output=True, text=True, check=True)
+        names = [line.split() for line in done.stdout.splitlines()]
+        shared = [name for _, kind, name in names if kind == "u"]
+        assert not [name for name in shared if "mrlang" not in name], path.name

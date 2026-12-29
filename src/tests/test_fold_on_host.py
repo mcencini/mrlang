@@ -279,7 +279,7 @@ def test_the_choice_asks_the_kernels_what_they_take(passes, tmp_path, monkeypatc
     given = ["-fPIC", f"-I{LINES}", str(rest), str(passes)]
     run = [cxx, *link, "-pthread", *given, "-o", str(built)]
     subprocess.run(run, check=True)
-    card = ctypes.CDLL(str(built), mode=ctypes.RTLD_LOCAL | os.RTLD_LAZY)
+    card = ctypes.CDLL(str(built), mode=ctypes.RTLD_LOCAL | getattr(os, "RTLD_LAZY", 0))
     monkeypatch.setattr(_runtime, "lines", lambda: card)
     assert _runtime.folds(1, 8, 62, True)
     assert _runtime.folds(3, 2, 64, True)

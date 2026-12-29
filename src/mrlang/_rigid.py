@@ -491,15 +491,21 @@ def _backwards(passes: torch.Tensor) -> torch.Tensor:
 
 
 def _move(numbers: torch.Tensor, grid, what: int, work, **more) -> None:
-    """``_turned``, or where no kernel takes the product (a length with a prime factor
-    above 31 on a card) the same step by step, with arrays for every step."""
-    if _by_passes(numbers, grid, what, work, **more):
+    """``_by_passes``, or where no kernel takes the product (a length with a prime
+    factor above 31 on a card) the same step by step, with arrays for every step.
+
+    On a card two images at once go by ``_turned`` first: there the passes took 3 to
+    16 % longer (A40, before a division a value was saved; not timed since)."""
+    by_hand = work[0].is_cuda and what in (TANGENT, GRADIENT)
+    if not by_hand and _by_passes(numbers, grid, what, work, **more):
         return
-    numbers = numbers.contiguous().to(work[0].device)
+    there, given = numbers.contiguous().to(work[0].device), dict(more)
     if what == TANGENT:
-        more["by"] = more["by"].contiguous().to(numbers.device)
-    if not _turned(numbers, grid, what, work, **more):
-        _stepped(numbers, what, work, **more)
+        given["by"] = more["by"].contiguous().to(there.device)
+    if _turned(there, grid, what, work, **given):
+        return
+    if not (by_hand and _by_passes(numbers, grid, what, work, **more)):
+        _stepped(there, what, work, **given)
 
 
 def _stepped(

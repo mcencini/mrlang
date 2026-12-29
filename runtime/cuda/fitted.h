@@ -2,11 +2,11 @@
  *
  * A processor of a card keeps many threads under way and turns to another
  * warp (32 threads) whenever one waits.  How many it can hold follows from its
- * registers (65536 on every card so far, given out by eights to a thread), from
- * the registers a kernel takes, which the driver's compiler decides for each
- * card, and from what the card's generation can keep track of.  Threads come in
- * whole blocks: a kernel of 176 registers has room for 11 warps, of which two
- * blocks of 128 threads use 8, five of 64 use 10.
+ * registers (65536 on every card so far, in four parts, given out by eights to a
+ * thread; those of a warp lie in one part), from the registers a kernel takes, which
+ * the driver's compiler decides for each card, and from what the card's generation
+ * can keep track of.  Threads come in whole blocks: a kernel of 176 registers has
+ * room for two warps in each part, a block of 256 threads or two of 128.
  *
  * C, for driver.c; C++ with nvcc has `Fitted` as well, for the kernels written
  * by hand.  The limits are those of the CUDA programming guide, "Compute
@@ -16,7 +16,7 @@
 
 #include <stdint.h>
 
-enum { MRLANG_WARP = 32, MRLANG_FILE_REGISTERS = 65536 };
+enum { MRLANG_WARP = 32, MRLANG_FILE_REGISTERS = 65536, MRLANG_FILE_PARTS = 4 };
 
 /* What a processor of a card can hold at once. */
 typedef struct {
@@ -46,10 +46,16 @@ static inline mrlang_limits mrlang_limits_of(int major, int minor) {
   return l;
 }
 
+/* Warps a processor has registers for. */
+static inline int mrlang_warps_fit(int registers) {
+  const int warp = MRLANG_WARP * ((registers + 7) / 8 * 8);
+  return MRLANG_FILE_PARTS * (MRLANG_FILE_REGISTERS / MRLANG_FILE_PARTS / warp);
+}
+
 /* Warps a processor holds in whole blocks of `threads` with `shared` bytes. */
 static inline int mrlang_warps_held(mrlang_limits l, int registers, int threads,
                                     int64_t shared) {
-  int held = MRLANG_FILE_REGISTERS / (MRLANG_WARP * ((registers + 7) / 8 * 8));
+  int held = mrlang_warps_fit(registers);
   held = held < l.warps ? held : l.warps;
   int64_t blocks = held / (threads / MRLANG_WARP);
   blocks = blocks < l.blocks ? blocks : l.blocks;

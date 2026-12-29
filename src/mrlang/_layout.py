@@ -79,22 +79,38 @@ class Order:
     def back_split(self, v: torch.Tensor, G, there) -> torch.Tensor:
         """A split of ADMM, ``G x`` for the caller's transform and ``there`` for
         the same one here: finite differences lie in the order of their axes."""
-        v = self.back(v)
         if G is None:
-            return v
+            return self.back(v)
         if type(G) is Strained:
-            return v[G.order(there, self.order)]
-        at = [there.axes.index(self.order.index(a)) for a in G.axes]
-        return v[at]
+            at = G.order(there, self.order)
+        else:
+            at = [there.axes.index(self.order.index(a)) for a in G.axes]
+        # In the memory of ``v``, which nobody else reads: an image at a time.
+        v = v.contiguous()
+        out = v.view(len(at), *(v.shape[1:][a] for a in self._back))
+        left = set(range(len(at)))
+        while left:
+            first = to = min(left)
+            held = self._turn(v[to], self._back, copy=True)
+            while True:
+                left.remove(to)
+                if at[to] == first:
+                    out[to] = held
+                    break
+                out[to] = self._turn(v[at[to]], self._back)
+                to = at[to]
+        return out
 
     def watch(self, monitor: Callable | None) -> Callable | None:
         """``monitor`` as the solver calls it."""
         return monitor and (lambda i, x: monitor(i, self.back(x)))
 
     @staticmethod
-    def _turn(x: torch.Tensor, order: Sequence[int]) -> torch.Tensor:
+    def _turn(x: torch.Tensor, order: Sequence[int], copy=False) -> torch.Tensor:
         lead = x.dim() - len(order)
-        return contiguous(x.permute(*range(lead), *(lead + a for a in order)))
+        turned = x.permute(*range(lead), *(lead + a for a in order))
+        out = contiguous(turned)
+        return out.clone() if copy and out.data_ptr() == x.data_ptr() else out
 
 
 def contiguous(x: torch.Tensor) -> torch.Tensor:

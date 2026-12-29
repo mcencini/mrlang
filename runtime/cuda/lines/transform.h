@@ -614,14 +614,13 @@ MRLANG_DEVICE Passes passes_of(unsigned log2)
 {
 	Passes p;
 
+	/* None for an odd length, whose stages are all.  A branch for it here cost the kernel of
+	 * planes 2.3 KB of spilled registers (A40: a product took 18 to 41 % longer). */
+	const unsigned some = (0 == log2) ? 1 : (log2 + 3) / 4;
+
 	p.count = (log2 + 3) / 4;
-	p.least = p.longer = 0;
-
-	if (0 == p.count)	/* an odd length: its stages are all */
-		return p;
-
-	p.least = log2 / p.count;
-	p.longer = log2 % p.count;
+	p.least = log2 / some;
+	p.longer = log2 % some;
 	return p;
 }
 

@@ -260,6 +260,37 @@ def test_axes_of_one_length_that_change_places(axis, monkeypatch):
     close(solve("2"), solve("0"), 1e-5)
 
 
+@pytest.mark.parametrize("sets, kept", [(2, 2), (3, 2), (2, 3)])
+@pytest.mark.parametrize("prior", ["l1", "along the frames"])
+@pytest.mark.parametrize("together", ["1", "2", "4"])
+def test_linear_solves_of_frames_with_sets_and_coefficients(
+    sets, kept, prior, together, monkeypatch
+):
+    """Those inside ADMM go frame by frame beside any prior, and a frame alone has the
+    sets of maps before the coefficients."""
+    basis = torch.linalg.qr(rand(4, 4))[0][:kept]
+    mask = (rand(4, 6, 12, 1) < 0.6).float()
+    maps, taken, own = cplx(sets, 4, 12, 16), [], _items.plan
+    monkeypatch.setattr(
+        _items, "plan", lambda *a, **k: taken.append(own(*a, **k)) or taken[-1]
+    )
+
+    def solve(places):
+        monkeypatch.setenv("MRLANG_PLACES", places)
+        A = mr.Sense(maps, sets=True, basis=(basis, None), mask=mask)
+        assert A.ishape == (kept, 6, sets, 12, 16)
+        torch.manual_seed(3)
+        b = A.N(cplx(*A.ishape))
+        some = {"l1": priors.L1(2.0, (0, 2)), "along the frames": priors.L1(2.0, (1,))}
+        exact = {"cg_iters": 60, "cg_tol": 1e-7}
+        return mr.admm(A.N, b, some[prior], rho=1.0, iters=3, **exact)
+
+    want = solve("0")
+    taken.clear()
+    close(solve(together), want, 1e-5)
+    assert together == "1" or any(taken)
+
+
 class _Always:
     """The rules of ``runtime/common/cost.h``, but every series an image at a time."""
 

@@ -1440,7 +1440,7 @@ mrlang_limits limits(void);
 inline unsigned filling(int registers, size_t shared)
 {
 	const mrlang_limits l = limits();
-	int warps = MRLANG_FILE_REGISTERS / (MRLANG_WARP * ((registers + 7) / 8 * 8));
+	int warps = mrlang_warps_fit(registers);
 	int blocks = l.shared / (int)shared;
 
 	warps = (warps < l.warps) ? warps : l.warps;
