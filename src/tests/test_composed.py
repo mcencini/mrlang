@@ -577,6 +577,23 @@ def _some_places(seed, longest):
     return there if way < 0.4 else back if way < 0.8 else there + back
 
 
+def _shot_of_a_slab(seed, longest):
+    """The lines of a shot, of partitions that a matrix makes from the slices: these add
+    up in each coil's samples, and come from them."""
+    r, g = random.Random(seed), torch.Generator().manual_seed(seed)
+    cplx = functools.partial(torch.randn, dtype=torch.complex64, generator=g)
+    coils, slices = r.choice([1, 2, 3, 5]), r.choice([1, 2, 3, 5, 8])
+    rows = r.randint(1, 5)
+    lengths = [n for n in (2, 4, 6, 8, 12) if n <= longest]
+    y, x = r.choice(lengths), r.choice(lengths)
+    at = torch.randperm(rows * y, generator=g)[: r.randint(1, max(1, rows * y // 2))]
+    C = mr.Coils(cplx(coils, slices, y, x), (slices, y, x))
+    A = _rigid._line_passes(C, None, at.int(), cplx(len(at)), cplx(rows, slices))
+    way = r.random()
+    op = A if way < 0.4 else A.H if way < 0.6 else A.H @ A
+    return list(reversed(op._factors()))
+
+
 def _rows(place, shape, k, w):
     """Samples of whole planes (``k`` 1) or lines (2) of a grid."""
     at = [place] if k == 1 else [place.div(shape[2], rounding_mode="floor"), place]
@@ -1507,6 +1524,32 @@ def test_like_images_of_a_part_in_one_launch_by_name(library, monkeypatch):
                 assert why is None, (seed, name)
                 ran += 1
     assert ran > 10
+
+
+def test_what_adds_up_waits_in_a_block_beside_the_others(library, monkeypatch):
+    """The slices that add up in the samples of a coil go one after the other, all coils
+    side by side; and on the way back the coils that add up in a slice, all slices."""
+    lib, many, _ = library
+    if many != 40:
+        pytest.skip("a processor has no launches")
+    monkeypatch.setattr(_composed, "_library", lambda device: _composed._entries(lib))
+    monkeypatch.setattr(_composed, "BESIDE", {"cpu"})
+    monkeypatch.setattr(_composed, "BEHIND", 1)
+    once = both = 0
+    for seed in range(60):
+        factors = _shot_of_a_slab(seed, 12)
+        op = _Compose(list(reversed(factors)), simple=True)
+        ways = _composed.ways(op, torch.device("cpu"))
+        for name, way in ways.items():
+            if isinstance(way, str) or not (">" in name or "<" in name):
+                continue
+            why = _checked(seed, lib, monkeypatch, factors=factors, way=name)
+            assert why is None, (seed, name)
+            slices, coils = factors[0].oshape[1], factors[0].oshape[0]
+            if min(slices, coils) > 1:
+                once += "*[line1>(1|1)]" in name and way.launches <= 2 < way.passes
+                both += " / images " in name and way.launches <= 3 < way.passes
+    assert min(once, both) > 3, (once, both)
 
 
 def test_a_transform_takes_samples_at_some_places_only(library, monkeypatch):

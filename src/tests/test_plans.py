@@ -161,6 +161,10 @@ def test_no_plan_has_a_part_for_every_row(planner, monkeypatch):
         assert any(name.startswith(most) for name in found)
         assert not any(name.startswith("1d") for name in found)
     assert not any(name.startswith("2d") for name in found)
+    # Where a sum over slices is kept between the passes, planes may be parts too.
+    w = Multiply(torch.ones(3, 1, 6, 1, dtype=torch.complex64), (2, 6, 4))
+    found = [c.name for c in _plans(planner, monkeypatch, 1, [w.H, w]) if c.name]
+    assert found and not any(name.startswith("1d") for name in found)
 
 
 def test_a_length_without_a_kernel_is_told_from_a_product_without_a_plan(

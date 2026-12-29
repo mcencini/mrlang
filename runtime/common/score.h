@@ -60,9 +60,10 @@ struct Side {
 };
 
 /// One side of a pass over the box `n` for `items` parts, of which `next` is the second.  Weights
-/// that the pass has `seen` are still in the cache or in the block.
+/// that the pass has `seen` are still in the cache or in the block.  `inside`: it is of the same
+/// part, whose arrays they share.
 inline Side side(const compose::Place &at, const compose::Place *next, Triple n, int64_t images,
-                 int64_t items, bool stores, std::vector<const void *> *seen) {
+                 int64_t items, bool stores, std::vector<const void *> *seen, bool inside) {
   Side found;
   Triple box = n;
   for (int d = at.table.begin; d < at.table.end; ++d)
@@ -76,7 +77,7 @@ inline Side side(const compose::Place &at, const compose::Place *next, Triple n,
     part = std::min(1.0, double(at.table.all) / grid);
   }
   const double all = double(items);
-  const bool one = next && next->image == at.image && at.array < 0;
+  const bool one = next && next->image == at.image && (at.array < 0 || inside);
   found.take(8 * part * entries(box) * double(images * std::max<int64_t>(at.row.many, 1)) *
                  (stores && at.adds ? 2 : 1),
              all, one ? 1 : all);
@@ -119,17 +120,18 @@ inline double transforms(const compose::Pass &p) {
   }
 }
 
-/// One launch: `many` passes that do the same, the first and the `next` of them, if there is one.
+/// One launch: `many` passes that do the same, the first and the `next` of them, if there is one,
+/// and all that `times` (`compose::Group`).
 inline counts::Pass launch(const compose::Pass &p, const compose::Pass *next, int64_t many,
-                           const Room &room) {
+                           const Room &room, int64_t times = 1, bool inside = false) {
   using compose::Pass;
   const int64_t made = p.matrices.size() == 1 ? p.rows : p.count;
   const double items = double(many);
   counts::Pass c;
   std::vector<const void *> seen;
   const auto add = [&](const Side &s) { c.moved += s.memory, c.again += s.again; };
-  add(side(p.load, next ? &next->load : nullptr, p.in, p.count, many, false, &seen));
-  add(side(p.store, next ? &next->store : nullptr, p.out, p.store.step ? made : 1, many, true, &seen));
+  add(side(p.load, next ? &next->load : nullptr, p.in, p.count, many, false, &seen, inside));
+  add(side(p.store, next ? &next->store : nullptr, p.out, p.store.step ? made : 1, many, true, &seen, inside));
   // Where all coils read one image and write one, a block reads it once and adds them up itself.
   if (next && next->load.image == p.load.image && next->store.image == p.store.image &&
       p.load.array < 0 && p.store.array < 0)
@@ -163,6 +165,9 @@ inline counts::Pass launch(const compose::Pass &p, const compose::Pass *next, in
     }
   c.work = transforms(p) * double(p.count) * items;
   c.flight = c.moved;
+  // Those that add to one image wait for each other in a block: a launch has the blocks of one.
+  const bool waits = next && next->store.adds && next->store.image == p.store.image &&
+                     (p.store.array < 0 || inside);
   if (c.work > 0 && room.tile) {
     const bool side = p.kind == Pass::SIDE, turn = p.kind == Pass::TURN;
     const int axis = side ? 2 : turn ? 0 : p.axis;
@@ -172,7 +177,7 @@ inline counts::Pass launch(const compose::Pass &p, const compose::Pass *next, in
                          : side ? double(p.cut[0]) : turn ? double(p.cut[1] * int64_t(planes::CUT_COLUMNS))
                                                         : double(room.tile(length, axis));
     if (lines > 0)
-      c.fill = filled(points / double(std::max(p.in[size_t(axis)], p.out[size_t(axis)])) / lines,
+      c.fill = filled(double(times) * points / (waits ? items : 1) / double(std::max(p.in[size_t(axis)], p.out[size_t(axis)])) / lines,
                       8 * double(planes::shared_values(size_t(length), size_t(lines))), room);
   }
   return c;
@@ -180,7 +185,7 @@ inline counts::Pass launch(const compose::Pass &p, const compose::Pass *next, in
 
 /// The launch that writes zeros to all of an image before a table's samples or places are put in
 /// some of it, or no bytes (`unreached` and `folded` of any.cu).
-inline counts::Pass zeros(const compose::Pass &p, const compose::Pass *next, int64_t many) {
+inline counts::Pass zeros(const compose::Pass &p, const compose::Pass *next, int64_t many, bool inside) {
   using compose::Pass;
   const bool picks = p.kind == Pass::PICK || p.kind == Pass::FOLD;
   const compose::Table &t = picks ? p.table : p.store.table;
@@ -197,7 +202,7 @@ inline counts::Pass zeros(const compose::Pass &p, const compose::Pass *next, int
   }
   if (double(places ? t.many : t.all) >= whole)
     return c;
-  const bool one = next && next->store.image == p.store.image;
+  const bool one = next && next->store.image == p.store.image && (p.store.array < 0 || inside);
   c.moved = c.flight = 8 * entries(box) * (one ? 1.0 : double(many));
   return c;
 }
@@ -216,14 +221,24 @@ inline std::vector<counts::Pass> launches(const compose::Plan &plan,
   for (const compose::Group &g : groups)
     for (size_t k = 0; k < plan.parts[size_t(g.first)].passes.size();) {
       const compose::Part &part = plan.parts[size_t(g.first)];
-      const int64_t n = together && g.items == 1 ? compose::alongside(plan, part, k, 1 << 15) : 1;
-      const compose::Pass *next = n > 1         ? &part.passes[k + 1]
+      const int64_t n = together ? compose::alongside(plan, part, k, 1 << 15) : 1;
+      const compose::Crossed how = compose::crossed(plan, g, k, n);
+      const bool passes = n > 1 && how != compose::Crossed::ACROSS;
+      const compose::Pass *next = passes        ? &part.passes[k + 1]
                                   : g.items > 1 ? &plan.parts[size_t(g.first) + 1].passes[k]
                                                 : nullptr;
-      const int64_t many = n > 1 ? n : g.items;
-      if (const counts::Pass first = zeros(part.passes[k], next, many); first.moved > 0)
-        all.push_back(first);
-      all.push_back(launch(part.passes[k], next, many, room));
+      const int64_t many = passes ? n : g.items;
+      const bool apart = n > 1 && how == compose::Crossed::APART;
+      const int64_t times = n < 2 ? g.times : apart ? 1 : how == compose::Crossed::PART ? g.items : n;
+      const auto add = [&](counts::Pass c) {
+        for (double *const what : {&c.moved, &c.again, &c.points, &c.gathered, &c.work, &c.flight})
+          *what *= double(times);
+        for (int64_t i = 0; i < (apart ? g.items : 1); ++i)
+          all.push_back(c);
+      };
+      if (const counts::Pass first = zeros(part.passes[k], next, many, passes); first.moved > 0)
+        add(first);
+      add(launch(part.passes[k], next, many, room, times, passes));
       k += size_t(n);
     }
   return all;
