@@ -317,13 +317,16 @@ def near(costs: dict) -> list:
 def leading(costs: dict) -> list:
     """What a card times of ``costs``: the first of them, the way by the rules, the
     fastest by the formula, and the fastest that goes through the volume in another
-    manner (planes, launches, images), where the formula is off by other things.  On
-    an A40 those hold one within a twentieth of the best in 120 of 122 products (issue
-    412), the first three by the formula in fewer."""
+    manner (planes, launches, images), where the formula is off by other things.  Where
+    two of the three are one way, the next by the formula is timed too.  On an A40 these
+    hold one within a twentieth of the best in 120 of 122 products (issue 412, replayed
+    from recorded times).  Where all agree there is nothing to time."""
     order = sorted(costs, key=costs.get)
     manner = {n: n.rpartition(" / ")[2].split()[0] for n in order}
     other = [n for n in order if manner[n] != manner[order[0]]]
     lead = {next(iter(costs)), order[0], *other[:1]}
+    if len(lead) == 2:
+        lead.update([n for n in order if n not in lead][:1])
     return [n for n in costs if n in lead]
 
 
