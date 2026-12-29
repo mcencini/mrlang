@@ -38,6 +38,17 @@ class _Task(ctypes.Structure):
         ("n", ctypes.c_int64 * 4),
         ("arrays", _Array * _equation.KNOWN),
         ("known", ctypes.POINTER(_Array)),
+        ("apart", ctypes.POINTER(_Array)),
+        ("tables", ctypes.c_void_p),
+    ]
+
+
+class _Table(ctypes.Structure):
+    _fields_ = [
+        *((n, ctypes.c_void_p) for n in "turns shift weight".split()),
+        *((n, ctypes.c_int64) for n in ("turns_row", "turns_input")),
+        *((n, ctypes.c_int64) for n in ("weight_row", "weight_output")),
+        *((n, ctypes.c_int32) for n in "rows inputs outputs shape".split()),
     ]
 
 
@@ -73,24 +84,24 @@ _PROGRAMS: dict = {}
 class _Program:
     """Steps that ``runtime/formula_writer.h`` wrote, on the host, and on a card."""
 
-    def __init__(
-        self, table, outputs, unknowns: int, what: int, first: int, count: int
-    ):
-        lib = formula_library("cpu")
+    def __init__(self, of: Formula, what: int, first: int, count: int) -> None:
+        lib, table, outputs = formula_library("cpu"), of.table, of.outputs
         self.at = lib.mrlang_cpu_formula_write(
             *(table.data_ptr(), len(table), outputs.data_ptr(), len(outputs)),
-            *(unknowns, what, first, count),
+            *(of.unknowns, what, first, count, of.parts),
+            *(of.table_sizes.data_ptr(), of.lists.data_ptr()),
         )
         if not self.at:
             raise MemoryError("a signal equation too long for its registers")
         weakref.finalize(self, lib.mrlang_cpu_formula_drop, self.at)
-        self.sizes = (ctypes.c_int64 * 3)()
+        self.sizes = (ctypes.c_int64 * 4)()
+        self.sizes[3] = len(of.tables)
         lib.mrlang_cpu_formula_read(self.at, self.sizes, None, None)
 
     @functools.cached_property
     def tables(self) -> tuple[torch.Tensor, torch.Tensor]:
         """The steps and the ports, for a card."""
-        steps, ports, _ = self.sizes
+        steps, ports, *_ = self.sizes
         held = torch.empty(steps, 4, dtype=torch.int32), torch.empty(ports, 3).int()
         read = formula_library("cpu").mrlang_cpu_formula_read
         read(self.at, self.sizes, *(t.data_ptr() for t in held))
@@ -101,11 +112,23 @@ class Formula:
     """A signal equation of one voxel, for all of them.  It holds its operations."""
 
     def __init__(
-        self, nodes: _equation._Nodes, outputs: torch.Tensor, unknowns: int
+        self,
+        nodes: _equation._Nodes,
+        outputs: torch.Tensor,
+        unknowns: int,
+        parts: int = 1,
     ) -> None:
         self.table, self.outputs, self.maps = nodes.table(), outputs, nodes.maps
-        self.unknowns, self.contrasts = unknowns, len(outputs)
-        self._key = self.table.numpy().tobytes(), outputs.numpy().tobytes(), unknowns
+        self.unknowns, self.contrasts, self.parts = unknowns, len(outputs), parts
+        self.tables, self.lists = nodes.tables, torch.tensor(nodes.lists).int()
+        self.table_sizes = torch.tensor(
+            [
+                (*t.sizes()[1:], _equation.SHAPES.index(t.shape), t.sizes()[0])
+                for t in self.tables
+            ]
+        ).int()
+        held = self.table, outputs, self.lists, self.table_sizes
+        self._key = (*(t.numpy().tobytes() for t in held), unknowns, parts)
 
     def narrowed(self, axis: int, at: int) -> Formula:
         """This for the voxels from ``at`` on along ``axis``."""
@@ -119,20 +142,30 @@ class Formula:
         if held is None or held[0] != self._key:
             if len(_PROGRAMS) >= 256:
                 _PROGRAMS.clear()
-            made = _Program(self.table, self.outputs, self.unknowns, what, first, count)
+            made = _Program(self, what, first, count)
             held = _PROGRAMS[key] = self._key, made
         return held[1]
 
     def _run(self, what: int, first: int, count: int, voxels, adds=False, **arrays):
         task = _Task()
         task.n[:] = (1,) * (4 - len(voxels)) + tuple(voxels)
-        names = "x", "d", "v", "y", "g", "J"
+        names, device = ("x", "d", "v", "y", "g", "J"), arrays["x"].device
         for name, t in arrays.items():
+            if isinstance(t, tuple | list):  # an array of its own for every contrast
+                apart = task.apart = (_Array * len(t))()
+                for to, one in zip(apart, t, strict=True):
+                    c = one.is_complex()
+                    one = torch.view_as_real(one) if c else one
+                    to.data, to.part = one.data_ptr(), int(c)
+                    strides = one.stride()[: len(voxels)]
+                    to.strides[:] = (0,) * (4 - len(voxels)) + tuple(strides)
+                continue
             to, c = task.arrays[names.index(name)], t.is_complex()
             t = torch.view_as_real(t) if c else t
             to.data, to.part = t.data_ptr(), int(c)
             if name in "xdg":
-                to.item, strides = t.stride(-1), t.stride()[:-1]
+                strides = t.stride()[: len(voxels)]
+                to.item = t.stride(len(voxels))
             elif name == "J":  # contrasts, unknowns, voxels
                 to.item, strides = t.stride(1), t.stride()[2 : 2 + len(voxels)]
             else:
@@ -144,7 +177,11 @@ class Formula:
             to.data = t.data_ptr() + 4 * offset
             to.strides[:] = (0,) * (4 - len(voxels)) + tuple(strides[: len(voxels)])
         task.known = known
-        device = next(iter(arrays.values())).device
+        if self.tables:
+            tables = (_Table * len(self.tables))(
+                *(_told(t, device) for t in self.tables)
+            )
+            task.tables = ctypes.cast(tables, ctypes.c_void_p)
         _start(device.type)(self.program(what, first, count), task, device)
 
     def signal(self, x, first: int = 0, count: int | None = None) -> torch.Tensor:
@@ -337,6 +374,31 @@ class Normal(LinearOperator):
         return f"Normal({self.J!r}, {self.encoding!r})"
 
 
+def _by_input(device: torch.device) -> bool:
+    """Whether kernels want some rows of a table for an input together."""
+    return device.type == "cuda"
+
+
+def _told(table: _equation.Table, device: torch.device) -> _Table:
+    by_input = _by_input(device)
+    of = table.on(device, by_input)
+    _, inputs, outputs = table.sizes()
+    apart = [(1, len(of[1])) if by_input else (n, 1) for n in (inputs, outputs)]
+    return _Table(
+        *(t.data_ptr() for t in of),
+        *apart[0],
+        *apart[1],
+        *table.sizes(),
+        _equation.SHAPES.index(table.shape),
+    )
+
+
+def room(program: _Program) -> int:
+    """Bytes that a card's kernel needs for its steps, ports and tables."""
+    steps, ports, _, tables = program.sizes
+    return 16 * steps + 48 * ports + ctypes.sizeof(_Table) * tables
+
+
 @functools.cache
 def _start(kind: str):
     """``call(program, task, device)`` by the kernels for ``kind``."""
@@ -347,8 +409,7 @@ def _start(kind: str):
 
     def on_card(program: _Program, task: _Task, device: torch.device) -> None:
         steps, ports = program.tables
-        room = 16 * len(steps) + 48 * len(ports)
-        held = torch.empty(room, dtype=torch.uint8, device=device)
+        held = torch.empty(room(program), dtype=torch.uint8, device=device)
         given = steps.data_ptr(), ports.data_ptr(), program.sizes, ctypes.byref(task)
         with torch.cuda.device(device):
             stream = torch.cuda.current_stream(device).cuda_stream

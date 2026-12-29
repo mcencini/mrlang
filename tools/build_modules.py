@@ -11,7 +11,6 @@ networks of the place (runtime/inr.h),
 series seen by unknown coils (runtime/series.h), trains that repeat
 (runtime/repeats.h), matching with a dictionary (runtime/dictionary.h),
 low rank among similar patches (runtime/similar.h),
-regression with kernels (runtime/perk.h),
 draws of noise and covariances (runtime/moments.h),
 gradient design (runtime/design) and the calls from Python (runtime/python).
 Each is one small library per CPU instruction level and, with NVCC set to
@@ -67,7 +66,6 @@ MODULES = (
     "repeats",
     "dictionary",
     "similar",
-    "perk",
     "moments",
     "trains",
     "rules",

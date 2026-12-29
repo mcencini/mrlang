@@ -33,6 +33,63 @@ every product.  Nothing of the size of the derivative exists.
 
 Nothing is compiled on the user's machine.
 
+## Products with a large matrix
+
+A regression with a thousand features, a small network in every voxel or a distribution of
+many rates is a product with a large matrix, a function of each result, and a product with
+another matrix:
+
+    y = shape(x @ turns.T + shift) @ weight
+
+One by one these would be tens of thousands of steps. The reader keeps such a product as it
+is, from 32 columns on (`_Rows` in `_equation.py`), while the function only shifts and
+scales it and takes a cosine, sine, `tanh`, `exp` or `relu` of it. A second matrix makes one
+step of it, with the numbers in a table that all voxels share (`Table` in
+`runtime/formula.h`). Anything else done with the product writes it out as before.
+
+The step has three forms: the sums, their change with a change of `x`, and the way back. The
+writer takes them where it takes the slope of other operations, so all programs have them.
+Where the sums and their derivative are needed for the same `x`, and the derivative does not
+wait for the sums, they are one step, as the angles are the same.
+
+A processor takes the rows one after another for four registers of voxels, whose sums stay
+in the first cache. A card's thread takes 16 or 32 rows at a time for one or two voxels, in
+registers; a block first copies the next 1000 numbers of the table to its shared memory, so
+that its threads read the global memory once between them. The angles want a table's numbers
+input after input, and the sums want them row after row: a card has them both ways, and a
+thread keeps its sums in registers until the last row. Nothing that has the size of rows
+times voxels exists.
+
+A thread gets the registers of its kernel's largest branch, used or not, and they decide how
+many blocks a processor of the card runs. So there is a kernel for up to 4, 8, 16 and 24 sums
+and one for any number (`Room` in `runtime/formula.h`), each told how many blocks are to
+fit. Images are read where they are needed, often again, and a voxel's place is worked out
+each time. So axes that follow each other in every array are made one (`brief`): dividing a
+voxel's number by the sizes of an image took as long as 1000 rows.
+
+The fewer registers a program needs, the more voxels are on a card at a time. Two rules keep
+them few. Of the numbers a step needs, the one that takes the most steps to come to is
+worked out first: a long sum then adds up as it goes, and its terms do not wait for each other.
+And what was read may be read again, so it takes no register during a table's rows. That tells
+how few registers there may be (`read_again`). With that number the steps are laid out once more,
+and what was read stays as long as there is room: what is needed last goes first (`keep`, Belady's
+rule), as long as as many voxels fit on a card (`blocks_of`). The regression with 10 complex
+contrasts needs 22 registers a voxel, and 43 with its gradient, where all that is read would take
+20 alone.
+
+Outside a table's rows most of a card's time is waiting: for a step, for the registers it reads,
+for an image. So up to four steps that need nothing of each other are done at once (`at_once`).
+Sums and products of any kind go together, as each is `+-x y + z`; so do readings, and writings. The
+writer moves steps up to make such groups where registers allow it (`together`). And where
+voxels have one axis the address of an image is in the step itself, so that nothing has to be read
+to find it.
+
+What a step gives may lie where its inputs were (`LATE`). Beside very many rows even the other
+steps cost little: where it saves enough registers (`cost`), what is needed later is worked out
+again after them.
+
+`tools.PERK` is written this way ([perk.md](perk.md)).
+
 ## The normal operator of a fit
 
 `J^H E^H E J` is worked through some contrasts at a time where the encoding leaves them apart:
