@@ -52,20 +52,31 @@ LIMIT = 100_000_000
 #: a third to a tenth of what the wheel's own packing leaves.
 LARGE = 16 << 20
 
+#: The kernels repeat each other's code, but tens of megabytes apart: xz looks back 128
+#: MiB in place of its usual 8.  Unpacking holds as much for a moment.
+FAR = [{"id": lzma.FILTER_LZMA2, "preset": 6, "dict_size": 128 << 20}]
+
 #: The packages of the libraries for NVIDIA cards, in src/, and what those of the
 #: second are called.
 CARDS = "cuda", "cuda_lines"
 SECOND = "lines_", "callbacks_", "kernels_"
 
 
+def pack(library: pathlib.Path, folder: pathlib.Path) -> pathlib.Path:
+    """``library`` as ``.xz`` in ``folder``."""
+    packed = folder / f"{library.name}.xz"
+    opened = library.open("rb"), lzma.open(packed, "wb", filters=FAR)
+    with opened[0] as source, opened[1] as target:
+        shutil.copyfileobj(source, target, 1 << 20)
+    return packed
+
+
 def put(library: pathlib.Path, folder: pathlib.Path) -> None:
     """``library`` into ``folder``, packed where it is large."""
     if library.stat().st_size <= LARGE:
         shutil.copy(library, folder / library.name)
-        return
-    packed = folder / f"{library.name}.xz"
-    with library.open("rb") as source, lzma.open(packed, "wb") as target:
-        shutil.copyfileobj(source, target)
+    else:
+        pack(library, folder)
 
 
 def version(project: pathlib.Path) -> str:
