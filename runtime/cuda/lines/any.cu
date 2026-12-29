@@ -1817,7 +1817,7 @@ struct Any {
 	std::vector<compose::Group> groups;	/* parts that go together */
 	/* How threads or blocks go through the passes, none of which changes the answer: by the rules
 	 * below, or one of them that was asked for by its name (`way_of`). */
-	enum Way { RULES, STRIPS, THIN, COILS, SLABS, FOLDS, PARTS, PASSES, PLANES, LAUNCHES, IMAGES, WAYS };
+	enum Way { RULES, STRIPS, THIN, COILS, SLABS, FOLDS, PARTS, PASSES, PLANES, LAUNCHES, IMAGES, TURNED, WAYS };
 
 	Way way = RULES;
 	/* Of a card's way: the parts of a launch, or the columns of a plane that a block has.  0: as
@@ -2898,20 +2898,28 @@ struct Any {
 	}
 
 	/* The planes of an item, or as many of them as go as one (`mrlang::planes::BESIDE`). */
-	static size_t slabs(const compose::Planes& planes, const compose::Pass& there)
+	size_t slabs(const compose::Planes& planes, const compose::Pass& there) const
 	{
 		return (size_t)there.in[(size_t)planes.across(there.axis)] / together(planes);
 	}
-	static size_t together(const compose::Planes& planes) { return (2 == planes.row) ? 1 : mrlang::planes::BESIDE; }
+	size_t together(const compose::Planes& planes) const { return ((2 == planes.row) || (TURNED == way)) ? 1 : mrlang::planes::BESIDE; }
+
+	/* The planes were asked for by the name of their way. */
+	bool flatly(void) const { return (PLANES == way) || (TURNED == way); }
 
 	/* The planes as plane.cuh has them, with the lengths of their two axes; none: another way. */
 	mrlang::planes::Slices flat(Length* l0, Length* l1) const
 	{
-		if (planes.empty() || ((PLANES != way) && !planes_wanted()) || !launches_together() || (0 != tune().upto))
+		if (planes.empty() || (!flatly() && !planes_wanted()) || !launches_together() || (0 != tune().upto))
 			return {};
 
 		const compose::Pass &there = plan.parts[0].passes[0], &row = plan.parts[0].passes[1], &back = plan.parts[0].passes[2];
-		const size_t beside = together(planes[0]), slices = (size_t)planes[0].items * slabs(planes[0], there);
+
+		/* Planes along the last axis alone lie in pieces, and a launch has those of one image. */
+		if ((TURNED == way) && (2 != planes[0].across(there.axis)))
+			return {};
+
+		const size_t beside = together(planes[0]), slices = (size_t)((TURNED == way) ? 1 : planes[0].items) * slabs(planes[0], there);
 
 		/* Planes that go several as one are a way that has to be asked for: nothing tells yet
 		 * when it is the faster one. */
@@ -2922,7 +2930,7 @@ struct Any {
 			return {};
 
 		return { (size_t)std::max(there.from + there.in[there.axis], back.to + back.out[there.axis]), (size_t)there.in[(size_t)planes[0].row] * beside, l0->P, l1->P, 1, slices, beside,
-			(PLANES == way) ? (size_t)sized : 0 };
+			flatly() ? (size_t)sized : 0 };
 	}
 
 	/* `go` with the kind of kernel that has both lengths. */
@@ -2946,7 +2954,232 @@ struct Any {
 		if ((nullptr != columns) && laid)
 			*columns = (int64_t)laid.T0;
 
-		return (int64_t)(laid.slices * slices.P0 * slices.n1);
+		const int64_t room = (int64_t)(laid.slices * slices.P0 * slices.n1);
+		Slab slab;
+
+		return ((TURNED != way) || (0 == room)) ? room : (nullptr == slabbed(planes[0], 0, nullptr, nullptr, false, laid.slices, &slab)) ? room + (int64_t)(slab.bytes / sizeof(cplx)) : 0;
+	}
+
+	/* An array that is turned with the planes, so that those of a slab lie one behind the other. */
+	struct Laying {
+
+		Listed from;
+		unsigned bytes;	/* of an entry */
+		int64_t rows, columns, coils;	/* as many as differ */
+		size_t to;	/* bytes from the slab's beginning */
+	};
+
+	/* Some planes along the last axis, brought together: the image, the answer, and the weights
+	 * that differ from plane to plane and lie as they do.  Legal wherever a weight's planes lie
+	 * beside each other; any other weight stays where it is. */
+	struct Slab {
+
+		AnyPlanes op;
+		size_t planes = 0, bytes = 0;
+		int64_t in[2], out[2];	/* lines and columns of the image and of the answer */
+		std::vector<Laying> laid;
+	};
+
+	template <class Run>
+	static void each_listed(AnyPlanes* op, const Slab& s, int64_t P0, int64_t P1, const Run& run)
+	{
+		const auto all = [&](List* l, int64_t rows, int64_t columns) {
+
+			Listed* const w[MRLANG_LISTED] = { &l->f0, &l->f1, &l->f2, &l->f3 };
+
+			for (unsigned k = 0; k < std::min(l->n, (unsigned)MRLANG_LISTED); k++)
+				run(w[k], rows, columns);
+		};
+
+		all(&op->in.all, s.in[0], s.in[1]);
+		all(&op->in.own, s.in[0], s.in[1]);
+		all(&op->mid, P0, P1);
+		all(&op->out.all, s.out[0], s.out[1]);
+		all(&op->out.own, s.out[0], s.out[1]);
+	}
+	static bool goes_along(const Listed& w) { return (1 == w.s1) && ((0 != w.s0) || (0 != w.s2)); }
+
+	/* The slabs of an item of the planes, of which `slices` are under way at a time; null, or why
+	 * there are none. */
+	const char* slabbed(const compose::Planes& planes, int64_t item, const cplx* src, cplx* dst, bool keep, size_t slices, Slab* to) const
+	{
+		const compose::Part& part = plan.parts[(size_t)(planes.first + item * planes.item)];
+		const compose::Part& coil = plan.parts[(size_t)(planes.first + item * planes.item + std::min((int64_t)1, planes.coils - 1) * planes.coil)];
+		const compose::Pass &there = part.passes[0], &row = part.passes[1], &back = part.passes[2];
+		const size_t axis = (size_t)there.axis, along = (size_t)planes.row, all = (size_t)there.in[2];
+		const char* why = nullptr;
+		size_t each = 0;	/* bytes of a plane */
+
+		if (!plane_of(planes, part, coil, src, dst, keep, &to->op))
+			return "weights that no list has";
+
+		to->in[0] = there.in[axis];
+		to->in[1] = there.in[along];
+		to->out[0] = back.out[axis];
+		to->out[1] = back.out[along];
+
+		std::vector<size_t> planar;
+
+		each_listed(&to->op, *to, there.length, row.length, [&](Listed* w, int64_t rows, int64_t columns) {
+
+			if (!goes_along(*w))
+				return;
+
+			if (0 == compose::bytes_of(w->kind)) {
+
+				why = "weights that lie nowhere";
+				return;
+			}
+
+			const Laying one = { *w, (unsigned)compose::bytes_of(w->kind), (0 != w->s0) ? rows : 1, (0 != w->s2) ? columns : 1, (0 != w->step) ? planes.coils : 1, 0 };
+
+			if ((0 != w->step % (ptrdiff_t)one.bytes) || (one.rows * one.coils > 65535))
+				why = "weights too many or too far apart to turn";
+
+			for (const Laying& k : to->laid)
+				if ((k.from.w == w->w) && (k.from.step == w->step) && (k.from.s0 == w->s0) && (k.from.s2 == w->s2) && (k.rows == one.rows) && (k.columns == one.columns))
+					return;
+
+			to->laid.push_back(one);
+			planar.push_back((size_t)one.bytes * (size_t)(one.rows * one.columns * one.coils));
+			each += planar.back();
+		});
+
+		if (nullptr != why)
+			return why;
+
+		const size_t images = sizeof(cplx) * (size_t)(to->in[0] * to->in[1] + to->out[0] * to->out[1]);
+
+		to->planes = mrlang::planes::ahead(all, std::max(slices, (size_t)1), std::max((size_t)1, (each + images) / (size_t)(there.length * row.length)));
+		to->bytes = to->planes * images;
+
+		for (size_t k = 0; k < planar.size(); k++) {
+
+			to->laid[k].to = to->bytes;
+			to->bytes += (to->planes * planar[k] + 15) / 16 * 16;
+		}
+
+		return nullptr;
+	}
+
+	/* An array's planes from x on, one behind the other. */
+	bool lay(const Laying& w, size_t x, size_t planes, unsigned char* slab) const
+	{
+		const int64_t from[4] = { w.from.step / (ptrdiff_t)w.bytes, 1, w.from.s0, w.from.s2 };
+		const int64_t into[4] = { (int64_t)planes * w.rows * w.columns, w.rows * w.columns, w.columns, 1 };
+		const int64_t shape[4] = { w.coils, (int64_t)planes, w.rows, w.columns };
+		const auto go = [&](auto entry) {
+
+			using T = decltype(entry);
+
+			return mrlang_turned::turned((const T*)w.from.w + x, from, (T*)(slab + w.to), into, shape, stream());
+		};
+
+		return (8 == w.bytes) ? go(cplx{}) : (4 == w.bytes) ? go(uint32_t{}) : go(uint16_t{});
+	}
+
+	/* The planes of an item, a slab after the other: brought together, through the card's cache in
+	 * one launch, and back.  Read where they lie, 32 bytes at a time, they cost an A40 twice the
+	 * time (256^3, 8 coils: 18.4 ms, and 9.8 where they lie together). */
+	bool in_slabs_of(const compose::Planes& planes, int64_t item, mrlang::planes::Slices slices, const Planes& p, Length l0, Length l1, const cplx* src, cplx* dst, bool keep, const Last& last) const
+	{
+		const auto way = by_lengths(l0, l1, [&](auto l) { return any_planes_laid<decltype(l), 1>(slices); });
+		Slab slab;
+
+		if (!way || (nullptr != slabbed(planes, item, src, dst, keep, way.slices, &slab)))
+			return false;
+
+		const compose::Part& part = plan.parts[(size_t)(planes.first + item * planes.item)];
+		unsigned char* const room = (unsigned char*)scratch(1, slab.bytes);
+
+		if (nullptr == room)
+			return false;
+
+		const size_t all = slices.items, n = slab.planes;
+		const int64_t P0 = part.passes[0].length, P1 = part.passes[1].length;
+		cplx *const image = (cplx*)room, *const answer = image + n * (size_t)(slab.in[0] * slab.in[1]);
+
+		slices.items = n;
+
+		for (size_t start = 0; start < all; start += n) {
+
+			const size_t x = std::min(start, all - n), known = start - x;	/* the last ones begin earlier */
+			AnyPlanes op = slab.op;
+			const auto end = [&](AnyPlanes::End* e, cplx* at, const int64_t* box) {
+
+				const int64_t from[4] = { 1, 1, (int64_t)e->line, (int64_t)e->row }, into[4] = { 1, box[0] * box[1], box[1], 1 };
+				const int64_t shape[4] = { 1, (int64_t)n, box[0], box[1] }, fresh[4] = { 1, (int64_t)(n - known), box[0], box[1] };
+				cplx* const there = e->p + x;
+
+				e->p = at;
+				e->line = (size_t)box[1];
+				e->plane = (size_t)(box[0] * box[1]);
+				e->row = 1;
+
+				return (at == image) ? mrlang_turned::turned((const cplx*)there, from, at, into, shape, stream())
+					: mrlang_turned::turned((const cplx*)at + known * e->plane, into, there + known, from, fresh, stream(), mrlang_turned::Same{},
+							Returned{ { last, dst }, slab.op.adds });
+			};
+
+			for (const Laying& w : slab.laid)
+				if (!lay(w, x, n, room))
+					return false;
+
+			each_listed(&op, slab, P0, P1, [&](Listed* w, int64_t, int64_t) {
+
+				if (!goes_along(*w)) {
+
+					w->w += (size_t)compose::bytes_of(w->kind) * w->s1 * x;
+					return;
+				}
+
+				for (const Laying& k : slab.laid)
+					if ((k.from.w == w->w) && (k.from.step == w->step) && (k.from.s0 == w->s0) && (k.from.s2 == w->s2)
+							&& ((1 == k.rows) == (0 == w->s0)) && ((1 == k.columns) == (0 == w->s2))) {
+
+						const unsigned plane = (unsigned)(k.rows * k.columns);
+
+						*w = { (const char*)room + k.to, (0 != w->step) ? (ptrdiff_t)(n * plane * k.bytes) : 0, (0 != w->s0) ? (unsigned)k.columns : 0, plane, (0 != w->s2) ? 1u : 0, w->kind };
+						return;
+					}
+			});
+
+			op.planes = (unsigned)n;
+			op.adds = 0;
+
+			AnyPlanes::End out = op.out;
+
+			if (!end(&op.in, image, slab.in))
+				return false;
+
+			op.out.p = answer;
+			op.out.line = (size_t)slab.out[1];
+			op.out.plane = (size_t)(slab.out[0] * slab.out[1]);
+			op.out.row = 1;
+
+			if (!planes_go(p, slices, l0, l1, op, op, Beside{ 1, (unsigned)planes.coils }, Answer{ Last{}, answer }) || !end(&out, answer, slab.out))
+				return false;
+		}
+
+		return true;
+	}
+
+	/* The launch of planes that lie one behind the other, or several beside each other. */
+	bool planes_go(Planes p, const mrlang::planes::Slices& laid, Length l0, Length l1, const AnyPlanes& a, const AnyPlanes& b, const Beside& beside, const Answer& answer) const
+	{
+		const auto ops = many(a, b, beside);
+		const unsigned kind = a.in.own.f0.kind & ~1u;
+		const bool keeps = (1 == a.in.own.n) && conjugates(a.in.own, a.out.own) && ((compose::COMPLEX == kind) || (compose::PAIRS == kind));
+
+		p.items = (unsigned)laid.items;
+
+		return by_lengths(l0, l1, [&](auto l) {
+
+			using L = decltype(l);
+
+			return (1 == laid.beside) ? launch_any_planes<L, 1>(p, laid, L{ l0 }, L{ l1 }, keeps, ops, stream(), answer)
+					: launch_any_planes<L, mrlang::planes::BESIDE>(p, laid, L{ l0 }, L{ l1 }, keeps, ops, stream(), answer);
+		});
 	}
 
 	/* Why planes in blocks of `sized` columns do not go in one launch. */
@@ -2958,11 +3191,22 @@ struct Any {
 		if (planes.empty())
 			return "passes that are not three over planes";
 
+		if ((TURNED == way) && (2 != planes[0].across(plan.parts[0].passes[0].axis)))
+			return "planes that lie together as they are";
+
 		if (0 == slices.items)
 			return "planes too few, or of lengths, that no such launch takes";
 
 		if (0 == sized)
 			return "planes that fit a card in blocks of no width";
+
+		if ((TURNED == way) && (0 != sized)) {
+
+			Slab slab;
+
+			if (const char* const why = slabbed(planes[0], 0, nullptr, nullptr, false, 1, &slab))
+				return why;
+		}
 
 		if (0 != sized % (int64_t)slices.beside)
 			return "columns that planes which go as one do not share evenly";
@@ -3011,12 +3255,11 @@ struct Any {
 		AnyPlanes a, b;
 		Planes p = {};
 
-		if (!plane_of(planes, part(0, 0), part(0, 1), src, dst, keep, &a) || !plane_of(planes, part(1, 0), part(1, 1), src, dst, keep, &b))
+		if ((TURNED != way) && (!plane_of(planes, part(0, 0), part(0, 1), src, dst, keep, &a) || !plane_of(planes, part(1, 0), part(1, 1), src, dst, keep, &b)))
 			return false;
 
 		p.n0 = (unsigned)laid.n0;
 		p.n1 = (unsigned)laid.n1;
-		p.items = (unsigned)laid.items;
 		p.coils = (unsigned)planes.coils;
 		p.count = 1;
 		p.centred = part(0, 0).passes[0].centred ? 1 : 0;
@@ -3028,18 +3271,16 @@ struct Any {
 
 		l0.bare = l1.bare = tune().bare;
 
-		const auto ops = many(a, b, Beside{ (unsigned)planes.items, (unsigned)planes.coils });
-		const Answer answer = { last, dst };
-		const unsigned kind = a.in.own.f0.kind & ~1u;
-		const bool keeps = (1 == a.in.own.n) && conjugates(a.in.own, a.out.own) && ((compose::COMPLEX == kind) || (compose::PAIRS == kind));
+		if (TURNED == way) {
 
-		return by_lengths(l0, l1, [&](auto l) {
+			for (int64_t item = 0; item < planes.items; item++)
+				if (!in_slabs_of(planes, item, laid, p, l0, l1, src, dst, keep, last))
+					return false;
 
-			using L = decltype(l);
+			return true;
+		}
 
-			return (1 == laid.beside) ? launch_any_planes<L, 1>(p, laid, L{ l0 }, L{ l1 }, keeps, ops, stream(), answer)
-					: launch_any_planes<L, mrlang::planes::BESIDE>(p, laid, L{ l0 }, L{ l1 }, keeps, ops, stream(), answer);
-		});
+		return planes_go(p, laid, l0, l1, a, b, Beside{ (unsigned)planes.items, (unsigned)planes.coils }, { last, dst });
 	}
 
 	/* Whether the last pass of the last group makes each value of the one image that is written
@@ -4303,7 +4544,7 @@ struct Any {
 			return 3;
 
 #ifndef MRLANG_LINES_LIBRARY
-		if (const int went = may(PLANES) ? in_planes(src, dst, keep, last) : 0) {
+		if (const int went = (may(PLANES) || flatly()) ? in_planes(src, dst, keep, last) : 0) {
 
 			if ((1 == went) && (nullptr != ends))
 				ends->done = 1;
@@ -4311,7 +4552,7 @@ struct Any {
 			return ran(1 == went);
 		}
 
-		if (PLANES == way)	/* asked for by its name: nothing takes its place */
+		if (flatly())	/* asked for by its name: nothing takes its place */
 			return ran(false);
 #endif
 		cplx* const work = (cplx*)scratch(0, sizeof(cplx) * (size_t)std::max(held(keep), (int64_t)1));
@@ -4388,7 +4629,7 @@ struct Any {
 		default: return "a card's way";
 		}
 #else
-		if (may(PLANES))
+		if (may(PLANES) || flatly())
 			planes = compose::planes(plan);
 
 		switch (way) {
@@ -4403,7 +4644,7 @@ struct Any {
 		/* Each part by itself or so many side by side, the like passes of their images in one launch
 		 * (`compose::alongside`). */
 		case IMAGES: return (largest() != std::max(sized, (int64_t)1)) ? "parts of which not so many go side by side" : (compose::launches(plan, groups, true) < compose::launches(plan, groups)) ? nullptr : "no like passes in a part that leave each other's images alone";
-		case PLANES: return (0 != flat_room(&sized)) ? nullptr : unfit();
+		case PLANES: case TURNED: return (0 != flat_room(&sized)) ? nullptr : unfit();
 		default: return "a processor's way";
 		}
 #endif
@@ -4454,7 +4695,7 @@ struct Any {
 				all.push_back(parts);
 		}
 
-		if ((PLANES == way) && !compose::planes(plan).empty())
+		if (((PLANES == way) || (TURNED == way)) && !compose::planes(plan).empty())
 			for (const size_t columns : mrlang::planes::COLUMNS)
 				all.push_back((int64_t)columns);
 #endif
@@ -4481,13 +4722,13 @@ struct Any {
 		else
 			cudaGetLastError();
 
-		if (PLANES != taken())
+		if ((PLANES != taken()) && !flatly())
 			return mrlang::score::launches(plan, groups, room, IMAGES == way);
 
 		int64_t columns = 0;
 
 		flat_room(&columns);
-		return mrlang::score::in_planes(plan, planes, room, (size_t)columns);
+		return mrlang::score::in_planes(plan, planes, room, (size_t)columns, TURNED == way);
 #endif
 	}
 
@@ -4505,14 +4746,14 @@ struct Any {
 		default: return held();
 		}
 #else
-		const int64_t room = may(PLANES) ? flat_room() : 0;
+		const int64_t room = (may(PLANES) || flatly()) ? flat_room() : 0;
 
 		return (0 != room) ? room : held();
 #endif
 	}
 };
 
-static const char* const way_names[Any::WAYS] = { "", "strips", "thin strips", "coils", "slabs", "folds", "parts", "passes", "planes", "launches", "images" };
+static const char* const way_names[Any::WAYS] = { "", "strips", "thin strips", "coils", "slabs", "folds", "parts", "passes", "planes", "launches", "images", "turned" };
 
 static std::string way_name(Any::Way way, int64_t many) { return way_names[way] + ((0 != many) ? " " + std::to_string(many) : std::string()); }
 
@@ -4521,7 +4762,7 @@ std::string Any::named(void) const
 	const Way w = taken();
 	int64_t n = 0;
 #ifndef MRLANG_LINES_LIBRARY
-	if (PLANES == w)
+	if ((PLANES == w) || (TURNED == w))
 		flat_room(&n);
 	else if (LAUNCHES == w)
 		n = largest();

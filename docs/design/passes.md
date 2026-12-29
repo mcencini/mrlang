@@ -184,8 +184,9 @@ order of the images) and nothing about encodings.
   the planes under way, a few MiB, and not the images of all coils. The layout is that of `plane.cuh`.
   Where the pattern is alike along the readout, the last axis, a plane's places lie apart from each other
   in memory. A block then takes four neighbouring planes together (`planes::BESIDE`), so that each read of
-  32 bytes is used whole. That is one more way through the product, not yet timed: it is taken only with
-  `MRLANG_PLANES=1`.
+  32 bytes is used whole. That takes twice the time of planes that lie together (A40, 256 cubed, 8 coils:
+  18.4 ms and 9.8), so it is taken only by its name or with `MRLANG_PLANES=1`; `turned` below brings some
+  planes together first.
 - **A solver's sums are in the last store** on a card, as in the kernels of a list: conjugate gradients'
   `q = N p + lam p + rho G^H G p` and the parts of `<p, q>` are made where the last pass writes the image, so
   the solver goes over it once less. The last pass has to write each value whole: one image, the coils
@@ -331,7 +332,14 @@ any.cu makes what one of them needs or says why the plan has none:
   where they follow one another evenly and none reads or writes what another one writes; adding
   up in one image is no obstacle for what adds with atomic additions (`compose::alongside`). It
   takes no memory more than `launches 1`, and fills a card that one flat image leaves idle.
-  `images 8` does it for up to 8 parts at once.
+  `images 8` does it for up to 8 parts at once;
+- on a card also `turned 8`, where the planes lie apart, along the last axis: some of them are
+  brought together with the image and turned back with the answer, and `planes 8` goes over what
+  lies between. A weight that differs from plane to plane is turned with them, once for all coils
+  that share it; any other weight stays where it is. That is legal where a weight's planes lie
+  beside each other in memory. As many planes go together as one coil's volume has room for
+  (`planes::ahead`). It reads and writes the image and such weights once more, in pieces of 256
+  bytes in place of 32.
 
 What adds up in one image waits for its turn within a block, so a launch of nothing else is as
 small as one image: the slices of a shot that add up in a coil's samples ran as 64 blocks of an
