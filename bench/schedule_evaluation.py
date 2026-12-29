@@ -76,6 +76,10 @@ def evaluate(row):
     wrong = row.get("wrong_results")
     missing = trace["missing"]
     problems = []
+    if "no_reference" in row:
+        problems.append("missing independent image check")
+    if row.get("enumeration_complete", True) is not True:
+        problems.append("incomplete enumeration")
     if selected is None:
         problems.append("no selection")
     if wrong is None:

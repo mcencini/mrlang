@@ -63,6 +63,8 @@ class Evaluation(unittest.TestCase):
         self.assertFalse(missing["point4"])
         for change in (
             dict(wrong_results={"y": "wrong output"}),
+            dict(no_reference="selected result compared to itself"),
+            dict(enumeration_complete=False),
             dict(evaluation_ms={"x": [1, 2]}),
             dict(evaluation_ms={"x": [1, 2, 3], "y": [2, 3]}),
             dict(
