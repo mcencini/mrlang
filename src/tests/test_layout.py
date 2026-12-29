@@ -289,7 +289,8 @@ def test_what_a_kernel_says_of_its_places(rank):
     if not _runtime.line_kernel(flat, CPU):
         pytest.skip("not built")
     found = moves(flat)
-    assert found.count(PLACES) == 3
+    # A kernel is told the shape of all three, passes how many places there are.
+    assert found.count(PLACES) in (1, 3)
     assert max(found) == 8 * b.numel() // flat.ishape[0]
     assert moves(E.N) is None  # transformed along every axis
 
@@ -347,13 +348,18 @@ def test_maps_and_phase_in_the_loop_are_those_of_a_copy(storage, rank):
     copied = flat.around(room, flat.between)
     turned = _layout.Order(flat.order, made).there(b)
     program = Program(made, Pool([turned, turned.clone()]))
-    assert program.steps[0].gather and program.steps[0].gather.contents.times
+    step = program.steps[0]
+    assert step.gather
+    # Passes read a phase beside maps in half precision, which are not rounded again.
+    apart = storage is not None and not _runtime.compiled(made, CPU)
+    assert apart or step.gather.contents.times
     with torch.no_grad():
         here = mr.cg(made, turned, lam=0.1, iters=8)
         there = mr.cg(copied, turned, lam=0.1, iters=8)
-        _close(copied(turned), made(turned), 1e-6)
+        # The copy was rounded once more where they are apart.
+        _close(copied(turned), made(turned), 5e-3 if apart else 1e-6)
     # A product halfway between two bfloat16 may go to either: one in 10^4 does.
-    _close(there, here, 1e-6 if storage is None else 5e-4)
+    _close(there, here, 1e-6 if storage is None else 1e-2 if apart else 5e-4)
 
 
 def test_the_axes_along_which_a_prior_looks():
@@ -611,3 +617,37 @@ def test_a_second_solve_plans_nothing_again(phased, monkeypatch):
     monkeypatch.setattr(_layout, "ORDERED", False)
     _close(after, mr.cg(N, b, lam=0.1, iters=4))
     assert (after - before).norm() > 1e-2 * after.norm()
+
+
+@pytest.mark.parametrize("storage", [None, torch.bfloat16])
+@pytest.mark.parametrize("kind", ["maps", "phase", "basis", "basis and phase"])
+def test_passes_run_a_place_at_a_time_in_a_solve(storage, kind, monkeypatch):
+    """Those of one place, on the arrays of any, by several threads at once: as all
+    places together, and as a kernel that was compiled for the product."""
+    from mrlang import _composed
+
+    E, b = _problem(3 if "basis" in kind else 0, 1, storage)
+    flat = _layout._flat(E.N)
+    g = torch.Generator().manual_seed(7)
+    phase = torch.exp(1j * torch.rand(b.shape[-3:], generator=g))
+    turned = _layout.Order(flat.order, None).there(b)
+
+    def solved():
+        made = flat.lies(phase if "phase" in kind else None)
+        if not _runtime.line_kernel(made, CPU):
+            pytest.skip("no CPU line kernels")
+        with torch.no_grad():
+            priors = P.Wavelet((-2, -1), 0.05)
+            return made, mr.fista(made, turned, priors, iters=5, step=0.1)
+
+    monkeypatch.setattr(_runtime, "compiled", lambda op, device: False)
+    made, one = solved()
+    passes = _composed.chosen(made, CPU, torch.complex64)
+    assert passes is not None and passes.by_places() is not None
+    program = Program(made, Pool([turned, turned.clone()]))
+    assert program.steps[0].moves and not program.calls
+    monkeypatch.setattr(_composed, "_by_places", lambda passes: None)
+    limit = 1e-5 if storage is None else 2e-2
+    _close(one, solved()[1], limit)
+    monkeypatch.undo()
+    _close(one, solved()[1], limit)

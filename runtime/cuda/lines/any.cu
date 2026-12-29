@@ -1253,8 +1253,13 @@ static bool each(const AnyEach& op, const AnyEach& next, Beside beside, const si
  * where no array lies. */
 #define MRLANG_ANY_GIVEN 58
 
-static bool told(const std::vector<const char*>& given, const char** data)
+static bool told(const std::vector<const char*>& kept, const char** data)
 {
+#ifdef MRLANG_LINES_LIBRARY
+	const std::vector<const char*>& given = arrays_here() ? *arrays_here() : kept;
+#else
+	const std::vector<const char*>& given = kept;
+#endif
 	const uint64_t at = (uint64_t)*data, which = at >> MRLANG_ANY_GIVEN;
 
 	if (which > given.size())
@@ -4810,6 +4815,33 @@ extern "C" int mrlang_lines_any_call(const void* src, const void*, int64_t any, 
 		return ABLE | ADDS;
 
 	return mrlang_lines_any_run((const void*)any, src, dst, keeps());
+}
+
+#define MRLANG_ANY_MOVES 6
+
+/* The same for a product in which every place along the first axis of the image is a problem of its
+ * own: the passes of all `places`, and those of one, whose arrays `w` are told with the run.  One
+ * that is null was gathered for this place: `gathered`, which begins like a memref. */
+extern "C" int mrlang_lines_any_places(const void* src, const void*, void* dst, void*, int64_t places, int64_t all, int64_t one,
+		const char* w0, const char* w1, const char* w2, const char* w3, const char* w4, const char* w5, const char* gathered)
+{
+	if (queried())
+		return ABLE | ADDS;
+
+	if (1 != places)
+		return mrlang_lines_any_run((const void*)all, src, dst, keeps());
+
+	static thread_local std::vector<const char*> here(MRLANG_ANY_MOVES);
+	const char* const told[MRLANG_ANY_MOVES] = { w0, w1, w2, w3, w4, w5 };
+
+	for (int k = 0; k < MRLANG_ANY_MOVES; k++)
+		here[k] = told[k] ? told[k] : gathered;
+
+	arrays_here() = &here;
+	const int bad = mrlang_lines_any_run((const void*)one, src, dst, keeps());
+	arrays_here() = nullptr;
+
+	return bad;
 }
 #endif
 

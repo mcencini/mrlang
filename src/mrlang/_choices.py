@@ -307,6 +307,11 @@ def _several() -> bool:
     return ready and group.get_world_size() > 1
 
 
+def tries() -> bool:
+    """Whether ways are timed at all."""
+    return _wisdom.on() and not _several()
+
+
 def near(costs: dict) -> list:
     """The ways worth a trial, the one predicted fastest first; that one alone
     where the others are too far behind or a trial would take too long."""
@@ -477,7 +482,7 @@ def pick(
         told["decision"] = "wisdom"
         return known["pick"]
     close = near(costs)
-    if len(close) == 1 or not _wisdom.on() or runs is None or _several():
+    if len(close) == 1 or not tries() or runs is None:
         return first
     ways = runs()
     if ways is None:
