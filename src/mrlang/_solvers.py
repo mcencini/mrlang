@@ -41,6 +41,7 @@ from ._apply import _leading
 from ._autograd import (
     Linearized,
     ProximalSolution,
+    ShiftedSolution,
     Solution,
     apart,
     live,
@@ -146,7 +147,9 @@ def cg(
     iterations: it takes one more solve with the same settings, stores no
     iterates, and is as accurate as the two solves have converged.
     ``x0`` gets no gradient, and there are
-    no second derivatives.
+    second derivatives in b and a positive scalar lam for fixed linear
+    operators. These too assume converged solves. Operator parameters,
+    callable normals and unshifted systems support first derivatives only.
     """
     given = plain(lam)
     tol = _above_rounding(tol, b, 1.0 if given else _NOISE)
@@ -163,6 +166,16 @@ def cg(
         x = _cg(normal, b, given, x0, **settings, noise=noise)
     if not torch.is_grad_enabled():
         return x
+    if not moves and 0 < given < math.inf and (tracked(b) or tracked(lam)):
+        shift = lam if isinstance(lam, torch.Tensor) else None
+        if shift is None or (shift.ndim == 0 and shift.is_floating_point()):
+
+            def shifted(g, value):
+                how = settings | {"tol": max(tol, WITHIN.get())}
+                return cg(normal, g, lam=given if value is None else value, **how)
+
+            return ShiftedSolution.apply(b, shift, x, shifted)
+
     # dx = (N + lam)^-1 (db - dN x - dlam x): the residual at the solution
     # carries every dependence, and the solve is applied to its derivative.
     source = _source(normal, b, x, moves, device)

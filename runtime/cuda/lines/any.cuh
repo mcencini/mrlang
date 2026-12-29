@@ -2369,37 +2369,65 @@ __global__ __launch_bounds__(MRLANG_PLANE_THREADS, 2) void any_planes_kernel(Pla
 	end.total(total, reinterpret_cast<double*>(all), blockIdx.x, tid, n);
 }
 
-/* One row of `count` images, `apart` from one another (`mixed_tile` of lines.cuh). */
+/* Where the lines of an innermost pass lie.  Those along the last axis are taken one by one.  Of
+ * those along another one a block takes `beside` whose places follow each other in the memory, so
+ * that what it reads and writes at once is used whole. */
+struct LinesAt {
+
+	size_t along, plane;	/* entries from one place of a line to the next, and to the next plane */
+	unsigned filled;	/* places of a line */
+	unsigned columns, beside;	/* lines that lie beside each other in a plane, and in a block */
+
+	MRLANG_BOTH_MEMBER unsigned blocks(void) const { return (columns + beside - 1) / beside; }	/* of a plane */
+};
+
+/* `beside` lines of `count` images, `apart` from one another (`mixed_tile` of lines.cuh). */
 template <class Op, class L>
-MRLANG_WITHIN void any_mixed_block(cplx* B, size_t nx, unsigned count, size_t apart, L l, unsigned centred, const cplx* table, const Op& op,
-		cplx* smem, size_t row, unsigned tid, unsigned nthreads)
+MRLANG_WITHIN void any_mixed_block(cplx* B, const LinesAt& where, unsigned count, size_t apart, L l, unsigned centred, const cplx* table, const Op& op,
+		cplx* smem, unsigned block, unsigned tid, unsigned nthreads)
 {
+	const unsigned plane = block / where.blocks(), first = (block % where.blocks()) * where.beside;
+	const unsigned live = (where.columns - first < where.beside) ? where.columns - first : where.beside, lines = where.beside * count;
 	cplx* const tile = staged(smem, table, l, tid, nthreads);
 	const Roots turns{ smem };
-	const Row Q = row_along(l.P, count);
-	const unsigned filled = (nx < l.P) ? (unsigned)nx : l.P;
+	const Row Q = row_along(l.P, lines);
+	const unsigned filled = (where.filled < l.P) ? where.filled : l.P;
 
-	for (unsigned c = 0; c < count; c++)
+	B += plane * where.plane + first;
+
+	for (unsigned c = 0; c < lines; c++) {
+
+		const unsigned w = c / count;
+		const cplx* const from = B + (c % count) * apart + ((w < live) ? w : 0);
+
 		for (unsigned j = tid; j < filled; j += nthreads)
-			tile[(size_t)j * Q + c] = B[c * apart + j];
+			tile[(size_t)j * Q + c] = from[j * where.along];
+	}
 
 	MRLANG_SYNC();
-	forward(tile, Q, count, l, turns, filled, tid, nthreads);
-	op.middle(tile, Q, l, centred, row, tid, nthreads);
-	MRLANG_SYNC();
-	inverse(tile, Q, count, l, turns, filled, tid, nthreads);
+	forward(tile, Q, lines, l, turns, filled, tid, nthreads);
 
-	for (unsigned c = 0; c < count; c++)
+	for (unsigned w = 0; w < live; w++)
+		op.middle(tile + w * count, Q, l, centred, (size_t)plane * where.columns + first + w, tid, nthreads);
+
+	MRLANG_SYNC();
+	inverse(tile, Q, lines, l, turns, filled, tid, nthreads);
+
+	for (unsigned c = 0; c < live * count; c++) {
+
+		cplx* const to = B + (c % count) * apart + c / count;
+
 		for (unsigned j = tid; j < filled; j += nthreads)
-			B[c * apart + j] = tile[(size_t)j * Q + c];
+			to[j * where.along] = tile[(size_t)j * Q + c];
+	}
 }
 
 template <class Op, class L>
-__global__ MRLANG_ANY_REGISTERS(Op, L) void any_mixed_kernel(cplx* B, ptrdiff_t next, size_t nx, unsigned count, size_t apart, L l, Outer outer, const cplx* table, Many<Op> ops)
+__global__ MRLANG_ANY_REGISTERS(Op, L) void any_mixed_kernel(cplx* B, ptrdiff_t next, LinesAt where, unsigned count, size_t apart, L l, Outer outer, const cplx* table, Many<Op> ops)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
 
-	any_mixed_block(B + (ptrdiff_t)blockIdx.y * next + (size_t)blockIdx.x * nx, nx, count, apart, l, outer.centred, table, ops.item(blockIdx.y),
+	any_mixed_block(B + (ptrdiff_t)blockIdx.y * next, where, count, apart, l, outer.centred, table, ops.item(blockIdx.y),
 			reinterpret_cast<cplx*>(smem), blockIdx.x, threadIdx.x, blockDim.x);
 }
 
@@ -2723,12 +2751,13 @@ bool launch_any_inner(cplx* B, ptrdiff_t next, size_t rows, size_t nx, L l, cons
 }
 
 template <class Op, class L>
-bool launch_any_mixed(cplx* B, ptrdiff_t next, size_t rows, size_t nx, unsigned count, size_t apart, L l, const Outer& outer, const Many<Op>& ops, cudaStream_t stream)
+bool launch_any_mixed(cplx* B, ptrdiff_t next, size_t planes, const LinesAt& where, unsigned count, size_t apart, L l, const Outer& outer, const Many<Op>& ops, cudaStream_t stream)
 {
 	static const Room room = room_of(any_mixed_kernel<Op, L>);
 	const cplx* table = twiddles(l.P);
-	const size_t many = rows * ops.items;
-	const Launch b(MRLANG_WHO, { l.P, many, nx, count }, PASS_MIXED, l.P, count, many * count, room, stream);
+	const size_t rows = planes * where.blocks(), many = rows * ops.items;
+	const unsigned lines = where.beside * count;
+	const Launch b(MRLANG_WHO, { l.P, many, where.filled, lines }, PASS_MIXED, l.P, lines, many * lines, room, stream);
 
 	if (nullptr == table)
 		return false;
@@ -2736,7 +2765,7 @@ bool launch_any_mixed(cplx* B, ptrdiff_t next, size_t rows, size_t nx, unsigned 
 	l.bare = tune().bare;
 
 	const dim3 grid((unsigned)rows, ops.items);
-	any_mixed_kernel<Op, L><<<grid, b.threads, shared_of(l.P, count, b.threads), stream>>>(B, next, nx, count, apart, l, outer, table, ops);
+	any_mixed_kernel<Op, L><<<grid, b.threads, shared_of(l.P, lines, b.threads), stream>>>(B, next, where, count, apart, l, outer, table, ops);
 	return true;
 }
 
@@ -2839,7 +2868,7 @@ bool launch_any_turn(const Cube& m, const Many<Weighing>& ops, cplx* grid, ptrdi
 	HOW MRLANG_KIND_any_planes(L, 1) HOW MRLANG_KIND_any_planes_laid(L, 1) \
 	HOW MRLANG_KIND_any_planes(L, mrlang::planes::BESIDE) HOW MRLANG_KIND_any_planes_laid(L, mrlang::planes::BESIDE)
 #define MRLANG_KIND_any_planes_laid(L, N) template mrlang::planes::Laid mrlang_lines::any_planes_laid<mrlang_lines::L, N>(const mrlang::planes::Slices&);
-#define MRLANG_KIND_any_mixed(OP, L) template bool mrlang_lines::launch_any_mixed<OP, mrlang_lines::L>(mrlang_lines::cplx*, ptrdiff_t, size_t, size_t, unsigned, size_t, mrlang_lines::L, const mrlang_lines::Outer&, const mrlang_lines::Many<OP>&, cudaStream_t);
+#define MRLANG_KIND_any_mixed(OP, L) template bool mrlang_lines::launch_any_mixed<OP, mrlang_lines::L>(mrlang_lines::cplx*, ptrdiff_t, size_t, const mrlang_lines::LinesAt&, unsigned, size_t, mrlang_lines::L, const mrlang_lines::Outer&, const mrlang_lines::Many<OP>&, cudaStream_t);
 
 #endif
 

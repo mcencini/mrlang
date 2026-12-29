@@ -293,7 +293,7 @@ struct Limits {
   int64_t most = 16;   ///< images that a matrix holds at once: those it reads or those it makes
   int64_t weights = 4; ///< beside a transform or a matrix, on each side
   bool (*length)(int64_t length, int axis) = nullptr;
-  bool (*mixes)(int64_t length, int64_t count) = nullptr; ///< a group in an innermost pass
+  bool (*mixes)(int64_t length, int64_t count, int axis) = nullptr; ///< a group in an innermost pass
   std::array<int64_t, 2> (*cut)(const Triple &) = nullptr; ///< how the second axis of a volume
                                                            ///< is shared out, zeros: not at all
   bool phases = false; ///< weights that follow from their place anywhere, else only by
@@ -303,6 +303,7 @@ struct Limits {
   bool tables = false; ///< whether a transform takes a table where it loads and stores
   bool holes = false;  ///< also one that does not read every place of the grid: not by the rules
   bool made = false;   ///< weights that are made where they are used (`Kernel`)
+  bool groups = false; ///< a group with its matrix there and back along an outer axis too: not by the rules
 };
 
 namespace detail {
@@ -1250,9 +1251,14 @@ struct Maker {
         // The matrix of a place is made in a pass of its own, once for all coils.
         const bool made = matrix && (tokens[cores[i + 1].begin].blend.data ||
                                      tokens[cores[i + 1].begin].number == PHASES);
-        const bool same = !made && a.axis == 2 && b.axis == 2 && a.forward && !b.forward &&
+        // Along an outer axis a group with a matrix, in place as well: one alone is a ROUND.
+        const auto plain = [&](size_t k) { return tokens[k].kind != Token::MIX || !tokens[k].kept; };
+        const bool outer = limits.groups && images > 1 && a.axis == b.axis && plain(cores[i + 1].begin) &&
+                           plain(cores[i + 1].end - 1);
+        const size_t along = size_t(a.axis);
+        const bool same = !made && ((a.axis == 2 && b.axis == 2) || outer) && a.forward && !b.forward &&
                           a.centred == b.centred && a.length == b.length && w.n == v.n &&
-                          w.lo[2] == 0 && v.lo[2] == 0;
+                          w.lo[along] == 0 && v.lo[along] == 0;
         const bool kept = !matrix || tokens[cores[i + 1].end - 1].to == images;
         const bool apart = matrix ? alone(cores[i].end, cores[i + 1].begin) &&
                                         alone(cores[i + 1].end, cores[j].begin)
@@ -1268,9 +1274,9 @@ struct Maker {
                          weights(second, cores[j].begin) <= limits.weights;
         bool whole = true; // nothing is cropped or filled where the transform is
         for (size_t k = cores[i].end; k <= cores[j].begin; ++k)
-          whole = whole && window[k].n[2] == a.length;
+          whole = whole && window[k].n[along] == a.length;
         if (same && kept && apart && ends && few && whole &&
-            (images == 1 || !limits.mixes || limits.mixes(a.length, images))) {
+            (images == 1 || !limits.mixes || limits.mixes(a.length, images, a.axis))) {
           joined.push_back({Pass::INNER, cores[i].begin, cores[j].end});
           i = j;
           continue;
@@ -2073,7 +2079,7 @@ inline Plan planned(const Factor *factors, int64_t count, const Limits &limits, 
 /// The passes of a product.  Where they keep nothing between them, axes in front that all
 /// go through alike are places too: one pass over a volume, not one for every plane.
 inline Plan plan(const Factor *factors, int64_t count, Limits limits) {
-  limits.holes = false;
+  limits.holes = limits.groups = false;
   Plan p = detail::planned(factors, count, limits, 0);
   for (int axes = p.axes + 1; p.good && p.work == 0 && p.parts.size() > 1 && axes <= 3; ++axes) {
     Plan more = detail::planned(factors, count, limits, axes);
@@ -2111,6 +2117,8 @@ inline std::string name_of(const Plan &plan) {
       one += p.load.row.many ? "+" : "";
       one += kinds[p.kind];
       if (p.kind == Pass::LINE || p.kind == Pass::ROUND)
+        one += std::to_string(p.axis);
+      if (p.kind == Pass::INNER && p.axis != 2)
         one += std::to_string(p.axis);
       if (p.kind == Pass::MATRIX && p.load.array >= 0 && p.load.array == p.store.array)
         one += "=";
@@ -2731,6 +2739,9 @@ inline std::vector<Candidate> plans(const Factor *factors, int64_t count, const 
         const bool some = l.tables && l.holes && std::any_of(m.tokens.begin(), m.tokens.end(), [](const detail::Token &t) {
           return t.table.whole || std::any_of(t.terms.begin(), t.terms.end(), [](const detail::Token &u) { return u.table.whole; });
         });
+        const bool mixed = std::any_of(m.tokens.begin(), m.tokens.end(), [](const detail::Token &t) {
+          return t.kind == detail::Token::MIX && t.from > 1;
+        });
         // Tables beside a transform, those with a sample at every place, or none.
         for (const int tables : {2, 1, 0})
           for (const bool join : {true, false})
@@ -2740,8 +2751,14 @@ inline std::vector<Candidate> plans(const Factor *factors, int64_t count, const 
               detail::Maker one = m;
               one.limits.tables = tables > 0 && l.tables;
               one.limits.holes = tables == 2;
-              if (Plan p = detail::finished(detail::made(std::move(one), trips, join)); p.good)
-                add(std::move(p), lacks);
+              for (const bool groups : {false, true}) {
+                if (groups && (!l.groups || !join || !mixed))
+                  continue;
+                detail::Maker way = one;
+                way.limits.groups = groups;
+                if (Plan p = detail::finished(detail::made(std::move(way), trips, join)); p.good)
+                  add(std::move(p), lacks);
+              }
             }
       }
   };
@@ -2757,7 +2774,7 @@ inline std::vector<Candidate> plans(const Factor *factors, int64_t count, const 
   if (!lacking)
     return all;
   const int64_t many = int64_t(1) << 40;
-  const Limits none{many, many, nullptr, nullptr, any_cut, true, true, true, true, true};
+  const Limits none{many, many, nullptr, nullptr, any_cut, true, true, true, true, true, true};
   Limits l = limits;
   l.most = none.most;
   ways(l, "a matrix across too many images");

@@ -2,7 +2,7 @@
 
 import pytest
 import torch
-from bench_auto_cg import measure, proposal
+from bench_auto_cg import measure, proposal, screened
 from test_precond import problem
 
 
@@ -32,3 +32,13 @@ def test_shifted_radial_probe_checks_original_residual():
     short = measure(encoding, b, top * 1e-3, iters=1, repeats=1)
     assert not short["reached"]
     assert short["speedup"] is None
+
+
+def test_spread_screen_and_shift_guards():
+    encoding, b, top = problem("radial", "cpu", 64)
+    normal = encoding.N
+    assert screened(normal, b, top * 1e-4, 300)[0] is not None
+    assert screened(normal, b, top, 300)[0] is None
+    assert screened(normal, b, top * 1e-4, 2)[0] is None
+    assert screened(normal, b * 0, top, 300)[0] is None
+    assert screened(normal, b, 0, 300)[0] is None

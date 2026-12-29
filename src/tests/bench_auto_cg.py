@@ -22,12 +22,29 @@ def proposal(normal, b, lam, iters):
     return chosen, "shifted normal with circulant"
 
 
-def measure(encoding, b, lam, iters=300, tol=1e-5, repeats=3):
+def screened(normal, b, lam, iters):
+    """Estimate spectral spread along b before spending setup on a circulant."""
+    bounds = torch.finfo(torch.float32)
+    if not bounds.tiny <= lam <= bounds.max:
+        return None, "no finite positive normal-range shift"
+    if iters < _precond._LEAST or not _precond.held(normal, b):
+        return None, "structure or iteration guard"
+    flat = b.flatten()
+    energy = torch.vdot(flat, flat).real
+    if not energy > 0:
+        return None, "no signal"
+    scale = float(torch.vdot(flat, normal(b).flatten()).real / energy)
+    if not math.isfinite(scale) or 1 + scale / lam < _precond._LEAST**2:
+        return None, "small or unknown sampled spread"
+    return proposal(normal, b, lam, iters)
+
+
+def measure(encoding, b, lam, iters=300, tol=1e-5, repeats=3, policy=proposal):
     normal = encoding.N
 
     def run(auto):
         start = time.perf_counter()
-        pre, reason = proposal(normal, b, lam, iters) if auto else (None, "plain")
+        pre, reason = policy(normal, b, lam, iters) if auto else (None, "plain")
         built = time.perf_counter()
         x = mr.cg(normal, b, lam=lam, iters=iters, tol=tol, precond=pre)
         end = time.perf_counter()

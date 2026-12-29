@@ -1997,7 +1997,9 @@ struct Any {
 		op->rows = (unsigned)p.rows;
 		op->matrices = (unsigned)p.matrices.size();
 		op->scale = cplx{ p.scale[0], p.scale[1] };
-		op->d1 = Divisor((unsigned)p.in[1]);
+		const bool outer = (compose::Pass::INNER == p.kind) && (2 != p.axis);
+
+		op->d1 = Divisor((unsigned)p.in[outer ? 2 : 1]);
 		op->d2 = Divisor((unsigned)p.length);
 
 		if (op->matrices > 0)
@@ -2005,6 +2007,26 @@ struct Any {
 
 		if (op->matrices > 1)
 			table(p.matrices[1], &op->back);
+
+		/* The kernels count a frequency along the last axis, its line by the other two. */
+		if (outer) {
+
+			const auto turned = [&](auto& f) {
+
+				const unsigned s[3] = { f.s0, f.s1, f.s2 };
+
+				f.s0 = s[1 - p.axis];
+				f.s1 = s[2];
+				f.s2 = s[p.axis];
+			};
+
+			for (List* const l : { &op->before, &op->middle, &op->behind })
+				for (Listed* const f : { &l->f0, &l->f1, &l->f2, &l->f3 })
+					turned(*f);
+
+			turned(op->there);
+			turned(op->back);
+		}
 
 		return ((op->matrices < 1) || told(given, &op->there.p)) && ((op->matrices < 2) || told(given, &op->back.p));
 	}
@@ -2684,13 +2706,18 @@ struct Any {
 			if (1 == p.count)
 				return inner(many(Crossing{ op }, Crossing{ then }, beside));
 
+			const size_t row = (size_t)p.in[2], plane = (size_t)p.in[1] * row;
+			const LinesAt where = (2 == p.axis) ? LinesAt{ 1, row, (unsigned)row, 1, 1 }
+					: LinesAt{ (0 == p.axis) ? plane : row, (0 == p.axis) ? row : plane, (unsigned)p.in[p.axis], (unsigned)row, (unsigned)mrlang::planes::BESIDE };
+			const size_t planes = (2 == p.axis) ? rows : (size_t)p.in[1 - p.axis];
+
 			const auto mixed = [&](auto known) {
 
 				using Op = Mixed<decltype(known)::value>;
 
 				const auto ops = many(Op{ op }, Op{ then }, beside);
 
-				return by_length(l, [&](auto l) { return launch_any_mixed(side[0].p, step, rows, (size_t)p.in[2], op.count, side[0].image, l, outer, ops, s); });
+				return by_length(l, [&](auto l) { return launch_any_mixed(side[0].p, step, planes, where, op.count, side[0].image, l, outer, ops, s); });
 			};
 
 			switch (Mixed<0>::storable(op) ? op.count : 0) {
@@ -4435,9 +4462,11 @@ static bool takes_length(int64_t P, int axis)
 	return (P < (1 << 15)) && length_of((unsigned)P, &l, 0) && ((2 == axis) ? (0 != row_tile_of((unsigned)P)) : (0 != tile_of((unsigned)P)));
 }
 
-static bool takes_group(int64_t P, int64_t count)
+static bool takes_group(int64_t P, int64_t count, int axis)
 {
-	return (count <= MRLANG_LINES_MOST) && (shared_of((unsigned)P, (unsigned)count) <= MRLANG_LINES_SHARED);
+	const unsigned lines = (unsigned)count * ((2 == axis) ? 1 : mrlang::planes::BESIDE);
+
+	return (count <= MRLANG_LINES_MOST) && (shared_of((unsigned)P, lines) <= MRLANG_LINES_SHARED);
 }
 
 #ifdef MRLANG_LINES_CUBE
@@ -4476,7 +4505,10 @@ static constexpr std::array<int64_t, 2> (*cut)(const compose::Triple&) = nullptr
 
 static compose::Limits limits_of(void)
 {
-	return { MRLANG_ANY_MOST, MRLANG_LISTED, takes_length, takes_group, cut, !MRLANG_ANY_TABLES, !MRLANG_ANY_TABLES, MRLANG_ANY_TABLES, MRLANG_ANY_TABLES, !MRLANG_ANY_TABLES };
+	compose::Limits all = { MRLANG_ANY_MOST, MRLANG_LISTED, takes_length, takes_group, cut, !MRLANG_ANY_TABLES, !MRLANG_ANY_TABLES, MRLANG_ANY_TABLES, MRLANG_ANY_TABLES, !MRLANG_ANY_TABLES };
+
+	all.groups = MRLANG_ANY_TABLES;
+	return all;
 }
 
 static void said(const Any& any, int64_t* found)

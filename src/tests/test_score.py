@@ -17,7 +17,7 @@ UNIT = """
 using namespace mrlang;
 static std::vector<compose::Candidate> found;
 static bool any_length(int64_t n, int) { return n < 4096; }
-static bool any_group(int64_t, int64_t) { return true; }
+static bool any_group(int64_t, int64_t, int) { return true; }
 static int64_t eight(int64_t, int) { return 8; }
 static std::vector<counts::Pass> passes;
 extern "C" {

@@ -168,7 +168,8 @@ inline counts::Pass launch(const compose::Pass &p, const compose::Pass *next, in
     const int axis = side ? 2 : turn ? 0 : p.axis;
     const int64_t length = side || turn ? std::max(p.in[size_t(axis)], p.out[size_t(axis)]) : p.length;
     // A volume's three trips have as many lines as the cut of the second axis (cube.cuh).
-    const double lines = side ? double(p.cut[0]) : turn ? double(p.cut[1] * int64_t(planes::CUT_COLUMNS))
+    const double lines = p.kind == Pass::INNER && p.count > 1 && axis != 2 ? double(p.count * int64_t(planes::BESIDE))
+                         : side ? double(p.cut[0]) : turn ? double(p.cut[1] * int64_t(planes::CUT_COLUMNS))
                                                         : double(room.tile(length, axis));
     if (lines > 0)
       c.fill = filled(points / double(std::max(p.in[size_t(axis)], p.out[size_t(axis)])) / lines,
