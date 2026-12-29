@@ -17,7 +17,8 @@ def projected(w, b, start, lam, steps):
 
 
 @pytest.mark.parametrize("steps", [1, 2, 3])
-def test_krylov_curvature(steps):
+@pytest.mark.parametrize("every", [None, 1, 2, 5])
+def test_krylov_curvature(steps, every):
     w = cplx(8, 6, seed=10) / 3
     b = cplx(2, 6, seed=11)
     start = cplx(2, 6, seed=12) / 4
@@ -41,7 +42,9 @@ def test_krylov_curvature(steps):
             )
         else:
             A = mr.Mix(matrix, (6,))
-            x = mr.cg_steps(A.N, rhs, lam=shift, x0=x0, iters=steps)
+            x = mr.cg_steps(
+                A.N, rhs, lam=shift, x0=x0, iters=steps, checkpoint_every=every
+            )
         loss = (x[0] + 0.3j * x[1]).abs().square().mean()
         g = torch.autograd.grad(loss, args, create_graph=True)
         along = sum(
@@ -138,3 +141,39 @@ def test_scalar_normal_double_shift(shape):
     torch.testing.assert_close(x, b / 1.1)
     (g,) = torch.autograd.grad(x.real.sum(), shift)
     torch.testing.assert_close(g, -b.numel() / (1 + shift) ** 2, rtol=1e-6, atol=1e-7)
+
+
+def test_checkpoint_only_weights_and_saved_storage():
+    w = torch.linspace(0.1, 2.0, 256).requires_grad_()
+    b = cplx(256, seed=30)
+
+    def run(every):
+        saved = {}
+
+        def keep(t):
+            storage = t.untyped_storage()
+            saved[storage.data_ptr()] = storage.nbytes()
+            return t.detach()
+
+        normal = mr.Diagonal(w).N
+        with torch.autograd.graph.saved_tensors_hooks(keep, lambda t: t):
+            x = mr.cg_steps(normal, b, iters=8, lam=0.1, checkpoint_every=every)
+        (g,) = torch.autograd.grad(x.abs().square().mean(), w)
+        return x, g, sum(saved.values())
+
+    x, g, total = run(None)
+    y, h, kept = run(4)
+    torch.testing.assert_close(y, x)
+    torch.testing.assert_close(h, g)
+    assert kept < total
+
+
+def test_checkpoint_rejects_bad_interval_and_forward_mode():
+    n = mr.Identity((4,))
+    b = cplx(4, seed=31)
+    for k in (0, -1, True, 0.5):
+        with pytest.raises(ValueError, match="checkpoint_every"):
+            mr.cg_steps(n, b, iters=1, checkpoint_every=k)
+    with torch.autograd.forward_ad.dual_level():
+        with pytest.raises(NotImplementedError, match="reverse mode"):
+            mr.cg_steps(n, b, iters=1, checkpoint_every=1)
