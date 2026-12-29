@@ -1429,10 +1429,10 @@ MRLANG_DEVICE bool known_round(cplx* tile, Row Q, unsigned T, L l, Roots turns, 
 		unsigned tid, unsigned nthreads, const Start& start, const Unscaled& op)
 {
 #ifdef __CUDA_ARCH__
-	if ((1 != op.w.n) || (compose::SQUARES != op.w.f0.kind))
+	if ((1 != op.w.n) || (compose::REALS != op.w.f0.kind))
 		__trap();	/* for a measurement only: the planes of whatever else is stored stop the launch */
 #endif
-	there_and_back(tile, Q, T, l, turns, filled, centred, live, tid, nthreads, start, KnownWeighing<compose::SQUARES, Unscaled>{ op });
+	there_and_back(tile, Q, T, l, turns, filled, centred, live, tid, nthreads, start, KnownWeighing<compose::REALS, Unscaled>{ op });
 	return true;
 }
 
