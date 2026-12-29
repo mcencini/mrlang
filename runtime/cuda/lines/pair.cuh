@@ -311,7 +311,7 @@ MRLANG_WITHIN void any_pair_block(size_t across, size_t plane, L l, const cplx* 
 		}
 	};
 
-	AnyLine<AX> one = op.line;
+	AnyRows<AX> one{ op.line };
 
 	for (unsigned v = 0; v < 2; v++) {
 

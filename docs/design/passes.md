@@ -146,6 +146,11 @@ order of the images) and nothing about encodings.
   which are added up on the way. Both images of a line are in a block at the same time. The images may lie
   anywhere (`Composed.between`), and what is missing is neither read nor written: an image of zeros, or
   one that nobody asks for.
+- **A basis at one shot goes with the transform beside it**: a matrix with a single row in front of all else
+  is read as a sum by the pass of the next transform, and one with a single column behind all else is written
+  by the one before (`Place::row`). That is a trip through the memory less each way: a rotation of 5
+  coefficients is five passes and not six. A card does this only beside phases that follow from the place, in
+  kernels of their own: as one more way of loading it gave the kernels of all others a stack.
 - **A transform takes the fold beside it** on a card, along the first or second axis: it adds up the samples
   of a place as it loads, or takes its places back to them as it stores (`Place::table`). One way through a
   2 x 2 pattern is three passes in place of five; partial Fourier, there and back along one axis, is one in

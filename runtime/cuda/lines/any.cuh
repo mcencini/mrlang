@@ -251,6 +251,16 @@ struct List {
 	}
 };
 
+/* An image that is the sum of `many` as it is loaded, each times a number, or goes to that many
+ * (compose::Row). */
+struct Rowed {
+
+	const char* w;
+	ptrdiff_t next;		/* bytes to the next number */
+	ptrdiff_t each;		/* to the next image */
+	unsigned kind, many;	/* none: 0 */
+};
+
 /* An image of an array, or a group of them, and the weights it is read or written with.
  * Along the axis of a transform it begins at `from` of the line. */
 struct Side {
@@ -262,6 +272,7 @@ struct Side {
 	unsigned adds;
 	List w;
 	unsigned lacks = 0;	/* of a pair: 1 the first image, 2 the second */
+	Rowed row = { nullptr, 0, 0, 0, 0 };
 
 	MRLANG_BOTH_MEMBER size_t at(unsigned a, unsigned b, unsigned c) const { return ((size_t)a * e1 + b) * e2 + c; }
 	void beside(const Side& b)
@@ -553,6 +564,89 @@ MRLANG_DEVICE void settled(const AnyLine<AX>& op, const Run& run)
 {
 	if (!by_weight(LOADS ? op.in.w : op.out.w, [&](auto known) { return KnownLine<AX, decltype(known)::value>{ op }; }, run))
 		run(op);
+}
+
+/* `AnyLine` whose image is a sum of several, or goes to several. */
+template <int AX>
+struct RowedLine {
+
+	const AnyLine<AX>& f;
+
+	MRLANG_DEVICE cplx load(size_t, unsigned line, unsigned row, unsigned col) const { return load_by(line, row, col, Direct{}); }
+	/* Such an image is not kept from coil to coil: the coils of one have it made before. */
+	template <class Read>
+	MRLANG_DEVICE cplx load_by(unsigned line, unsigned row, unsigned col, const Read&) const
+	{
+		unsigned a = (1 == AX) ? row : line, b = (1 == AX) ? line : row, c = col;
+		unsigned& j = (0 == AX) ? a : (1 == AX) ? b : c;
+
+		j -= f.in.from;
+
+		if (j >= f.in.n)
+			return czero();
+
+		const cplx* const from = f.in.p + f.in.at(a, b, c) + f.item * f.in.image;
+		const Rowed& r = f.in.row;
+		cplx sum = czero();
+
+		of_kind(r.kind, [&](auto known) {
+
+			for (unsigned k = 0; k < r.many; k++)
+				sum = cadd(sum, weighed(from[(ptrdiff_t)k * r.each], r.w + (ptrdiff_t)k * r.next, 0, decltype(known)::value));
+		});
+
+		return f.in.w(sum, f.item, a, b, c);
+	}
+	MRLANG_DEVICE void store(size_t, cplx v, unsigned line, unsigned row, unsigned col) const
+	{
+		unsigned a = (1 == AX) ? row : line, b = (1 == AX) ? line : row, c = col;
+		unsigned& j = (0 == AX) ? a : (1 == AX) ? b : c;
+
+		j -= f.out.from;
+
+		if (j >= f.out.n)
+			return;
+
+		cplx* const to = f.out.p + f.out.at(a, b, c) + f.item * f.out.image;
+		const Rowed& r = f.out.row;
+
+		v = cmul(f.out.w(v, f.item, a, b, c), f.scale);
+
+		of_kind(r.kind, [&](auto known) {
+
+			for (unsigned k = 0; k < r.many; k++) {
+
+				cplx* const at = to + (ptrdiff_t)k * r.each;
+				const cplx w = weighed(v, r.w + (ptrdiff_t)k * r.next, 0, decltype(known)::value);
+
+				*at = (0 != f.out.adds) ? cadd(*at, w) : w;
+			}
+		});
+	}
+	/* No sums: nobody asks for them where there are several images. */
+	template <class End>
+	MRLANG_DEVICE double store_then(cplx v, unsigned line, unsigned row, unsigned col, const End&) const
+	{
+		store(0, v, line, row, col);
+		return 0.;
+	}
+};
+
+/* A line with a row where it loads, stores, or both.  A type of its own: as one more way of an
+ * `AnyLine` it gave the kernels of all others 120 to 900 bytes of a stack. */
+template <int AX>
+struct AnyRows : AnyLine<AX> {};
+
+template <int AX>
+struct asks<AnyRows<AX>> : std::true_type {};
+
+template <bool LOADS, int AX, class Run>
+MRLANG_DEVICE void settled(const AnyRows<AX>& op, const Run& run)
+{
+	if (0 != (LOADS ? op.in : op.out).row.many)
+		run(RowedLine<AX>{ op });
+	else
+		run(static_cast<const AnyLine<AX>&>(op));
 }
 
 /* The weights are read by the list, a kind asked for at every value.  Unrolled over samples or
@@ -1248,6 +1342,7 @@ struct AnyRound {
 };
 template <int AX> using AnyRoundBetween = AnyRound<AX, AnyBetween<AX>>;
 template <int AX> using AnyShear = AnyRound<AX, AnyLine<AX>, Moving>;
+template <int AX> using AnyShearOfRows = AnyRound<AX, AnyRows<AX>, Moving>;
 
 /* The weights of a line along an outer axis, stored as K says: one place and a step.  With the
  * three places of each frequency the block had 512 bytes to read back from the stack. */
@@ -1353,15 +1448,17 @@ MRLANG_WITHIN void any_round_block(const Geom& m, L l, const cplx* table, const 
 }
 
 /* The same along the last axis: T rows of a plane, or of the next. */
-template <class Mid>
+template <class Mid, class Line = AnyLine<2>>
 struct AnyRowRound {
 
-	AnyLine<2> line;
+	Line line;
 	Mid mid;
 
 	void beside(const AnyRowRound& b) { line.beside(b.line); mid.beside(b.mid); }
 	MRLANG_DEVICE void go(const AnyRowRound& b, size_t i) { line.go(b.line, i); mid.go(b.mid, i); }
 };
+
+using AnyShearOfRowsAlong = AnyRowRound<Moving, AnyRows<2>>;
 
 template <class L>
 MRLANG_DEVICE void middle_rows(cplx* tile, Row Q, unsigned T, L l, Roots turns, unsigned filled, unsigned live, unsigned tid, unsigned nthreads,
@@ -1403,8 +1500,8 @@ MRLANG_DEVICE void middle_rows(cplx* tile, Row Q, unsigned T, L l, Roots turns, 
 	inverse(tile, Q, T, l, turns, filled, tid, nthreads);
 }
 
-template <class Mid, class L>
-MRLANG_WITHIN void any_row_round_block(size_t rows, size_t plane, L l, const cplx* table, const AnyRowRound<Mid>& op, unsigned centred, unsigned T, cplx* smem,
+template <class Mid, class Line, class L>
+MRLANG_WITHIN void any_row_round_block(size_t rows, size_t plane, L l, const cplx* table, const AnyRowRound<Mid, Line>& op, unsigned centred, unsigned T, cplx* smem,
 		size_t bx, unsigned tid, unsigned nthreads)
 {
 	const Row Q = row_along(l.P, T);

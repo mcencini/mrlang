@@ -1335,6 +1335,37 @@ def test_a_matrix_by_itself_is_a_pass(way, spatial, library, monkeypatch):
     assert _checked(1, library[0], monkeypatch, factors=factors) is None
 
 
+@pytest.mark.parametrize("axis", [2, 3, 4])
+@pytest.mark.parametrize("K", [1, 2, 5])
+@pytest.mark.parametrize("stored", ["complex", "real"])
+@pytest.mark.parametrize("way", ["there", "back", "both", "there and back"])
+def test_a_basis_at_one_shot_goes_with_the_transform(
+    way, stored, K, axis, library, monkeypatch
+):
+    """Images are read as their sum, or their sum is added to each, by the pass of the
+    transform next to that."""
+    lib, _, longest = library
+    lead, grid = (2, 3), (4, 12 if longest > 12 else 6, 8)
+    g = torch.Generator().manual_seed(K + axis)
+    w = lambda *n: torch.randn(*n, dtype=torch.complex64, generator=g)  # noqa: E731
+    basis = w(1, K) if stored == "complex" else w(1, K).real
+    M = mr.Mix(basis, (lead[0], K, lead[1], *grid), axis=1)
+    one = (lead[0], 1, lead[1], *grid)
+    D, F = mr.Diagonal(w(*grid), one), FFT(one, (axis + 1,))
+    turns, E = mr.Diagonal(w(grid[axis - 2], *[1] * (4 - axis)), one), w(*grid)
+    factors = {
+        "there": [M, D, F],
+        "back": [F.H, D, M.H],
+        "both": [M, D, F, turns, F.H, D.H, M.H],
+        "there and back": [M, F, mr.Diagonal(E, one), F.H, M.H],
+    }[way]
+    assert _checked(3, lib, monkeypatch, factors=factors) is None
+    if longest > 12:  # a card has such kernels where phases follow from the place
+        op = _Compose(list(reversed(factors)), simple=True)
+        made = _composed.composed(op, torch.device("cpu"))
+        assert made.passes == made.parts
+
+
 @pytest.mark.parametrize("K, J, count", [(1, 3, 4), (5, 17, 9), (20, 33, 5)])
 @pytest.mark.parametrize("stored", ["field", "complex", "real"])
 @pytest.mark.parametrize("way", ["A", "A.H", "A.H W A"])

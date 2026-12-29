@@ -30,6 +30,9 @@ MRLANG_KINDS(any_round, mrlang_lines::AnyShear<0>)
 MRLANG_KINDS(any_round, mrlang_lines::AnyShear<1>)
 MRLANG_KINDS(any_row_round, mrlang_lines::AnyRowRound<mrlang_lines::Weighing>)
 MRLANG_KINDS(any_row_round, mrlang_lines::AnyRowRound<mrlang_lines::Moving>)
+MRLANG_KINDS(any_round, mrlang_lines::AnyShearOfRows<0>)
+MRLANG_KINDS(any_round, mrlang_lines::AnyShearOfRows<1>)
+MRLANG_KINDS(any_row_round, mrlang_lines::AnyShearOfRowsAlong)
 MRLANG_KINDS(any_pair, mrlang_lines::AnyChanged<0>)
 MRLANG_KINDS(any_pair, mrlang_lines::AnyChanged<1>)
 MRLANG_KINDS(any_pair, mrlang_lines::AnyChanged<2>)
@@ -298,6 +301,8 @@ static Kept kept(const Side& s, unsigned d1, unsigned d2, size_t g, size_t n)
 	return k;
 }
 
+static void rowed_sum(const Rowed& row, const cplx* from, cplx* to, size_t n);
+
 template <int AX>
 void AnyLine<AX>::load_many(size_t g, size_t n, cplx* v) const
 {
@@ -309,7 +314,15 @@ void AnyLine<AX>::load_many(size_t g, size_t n, cplx* v) const
 	if (0 == k.n)
 		return;
 
-	weigh(in.w, 0, k.a, k.b, k.c, in.p + in.at(k.a, k.b, k.c), v + k.before, k.n);
+	const cplx* from = in.p + in.at(k.a, k.b, k.c);
+
+	if (0 != in.row.many) {
+
+		rowed_sum(in.row, from, v + k.before, k.n);
+		from = v + k.before;
+	}
+
+	weigh(in.w, 0, k.a, k.b, k.c, from, v + k.before, k.n);
 }
 
 template <int AX>
@@ -317,6 +330,23 @@ void AnyLine<AX>::store_many(size_t g, size_t n, const cplx* v) const
 {
 	const Kept k = kept<AX>(out, d1, d2, g, n);
 	cplx t[MRLANG_LINES_RUN];
+
+	if (0 != out.row.many) {
+
+		for (size_t at = 0; at < k.n; at += MRLANG_LINES_RUN) {
+
+			const size_t some = std::min(k.n - at, (size_t)MRLANG_LINES_RUN);
+
+			write(t, v + k.before + at, scale, false, some);
+			weigh(out.w, 0, k.a, k.b, (unsigned)(k.c + at), t, some);
+
+			for (unsigned j = 0; j < out.row.many; j++)
+				(0 != out.adds ? times<true> : times<false>)(t, out.row.w + (ptrdiff_t)j * out.row.next, 0, out.row.kind,
+						out.p + out.at(k.a, k.b, (unsigned)(k.c + at)) + (ptrdiff_t)j * out.row.each, some, 1.f);
+		}
+
+		return;
+	}
 
 	/* One weight, the scale and what is there in one trip. */
 	if ((1 == out.w.n) && (compose::AS_IT_IS != out.w.f0.kind) && (0.f == scale.y) && (k.n > 0)) {
@@ -437,6 +467,17 @@ static void row_times(const Table& m, unsigned i, unsigned count, size_t k, cons
 				adding(std::integral_constant<unsigned, 2>{});
 		});
 	}
+}
+
+/* The images of a row, that times each, as one. */
+static void rowed_sum(const Rowed& row, const cplx* from, cplx* to, size_t n)
+{
+	Table m = {};
+
+	m.p = row.w;
+	m.column = row.next;
+	m.kind = row.kind;
+	row_times(m, 0, row.many, 0, from, (size_t)row.each, to, n);
 }
 
 /* How many of `n` neighbours, whose first has the matrix `k`, have theirs one after the other,
@@ -1437,7 +1478,7 @@ static bool pair_trip(const AnyLine<AX>& first, const Pairing& op, const Geom& m
 static bool row_trip(const AnyLine<2>& op, const List& middle, size_t rows, size_t plane, unsigned P, bool centred)
 {
 	const Side& out = op.out;
-	const bool there = (0 == out.adds) && (0 == out.w.n) && (0 == out.from) && (out.n == P) && (out.e2 == P);
+	const bool there = (0 == out.adds) && (0 == out.w.n) && (0 == out.row.many) && (0 == out.from) && (out.n == P) && (out.e2 == P);
 	/* Planes that are apart, a strip of each: no more than one of them at a time. */
 	const size_t whole = (there && (out.e1 != plane)) ? plane : rows;
 	const size_t T = std::min(whole, std::max((size_t)1, (size_t)MRLANG_ANY_ROWS / P)), each = (whole + T - 1) / T;
@@ -1578,11 +1619,33 @@ struct Any {
 			side[k].n = (unsigned)((0 == k) ? p.in : p.out)[p.axis];
 			side[k].adds = at.adds || (adds && !own);
 
-			if (!list(at.weights, &side[k].w))
+			if (!list(at.weights, &side[k].w) || !rowed(at, image, &side[k].row))
 				return false;
 		}
 
 		return true;
+	}
+
+	/* The row that a side is loaded or stored with, whose images lie at equal distances. */
+	template <class Image>
+	bool rowed(const compose::Place& at, const Image& image, Rowed* to) const
+	{
+		const compose::Row& row = at.row;
+
+		if (0 == row.many)
+			return true;
+
+		const int64_t first = (nullptr != image(at.image)) ? at.image : at.image + at.step;
+		const auto each = [&](int64_t j) { return (uintptr_t)image(first + j * row.step); };
+
+		*to = Rowed{ row.data, (ptrdiff_t)row.next, (row.many > 1) ? (ptrdiff_t)(each(1) - each(0)) / (ptrdiff_t)sizeof(cplx) : 0, row.number, (unsigned)row.many };
+
+		for (const int64_t k : { at.image, at.image + at.step })
+			for (int64_t j = 0; j < row.many; j++)
+				if ((nullptr == image(k)) ? (nullptr != image(k + j * row.step)) : (image(k + j * row.step) != image(k) + j * to->each))
+					return false;
+
+		return told(given, &to->w);
 	}
 
 	/* What moves a pair of images, and by what that changes or where its sums go. */
@@ -1865,11 +1928,11 @@ struct Any {
 
 			const auto strided = [&](auto op, size_t rows) {
 #ifdef MRLANG_LINES_LIBRARY
-				if (strip.any() && (0 <= p.store.array) && !side[1].adds && (p.in == p.out) && (P == (unsigned)p.in[p.axis])
+				if (strip.any() && (0 <= p.store.array) && (0 == side[0].row.many) && !side[1].adds && (p.in == p.out) && (P == (unsigned)p.in[p.axis])
 						&& (side[0].e2 == side[1].e2) && (side[0].e1 == side[1].e1) && (0.f == scale.y))
 					return where_it_lies(op, m, P, rows, p.forward);
 
-				if (strip.any() && (which + 1 == part.passes.size()) /* nobody reads what it loads any more */ && (0 <= p.load.array) && (p.in == p.out) && (P == (unsigned)p.in[p.axis]) && (0.f == scale.y))
+				if (strip.any() && (which + 1 == part.passes.size()) /* nobody reads what it loads any more */ && (0 <= p.load.array) && (0 == side[1].row.many) && (p.in == p.out) && (P == (unsigned)p.in[p.axis]) && (0.f == scale.y))
 					return from_where_it_lies(op, m, P, rows, p.forward);
 
 				return one_way(op, m, P, rows, p.forward);
@@ -1964,18 +2027,31 @@ struct Any {
 							: along(AnyLine<2>{ side[0], side[1], d1, d2, scale, 0 }, d[0] * d[1]);
 			}
 
+#ifndef MRLANG_LINES_LIBRARY
+			const bool of_rows = (0 != side[0].row.many) || (0 != side[1].row.many);
+
+			if (of_rows && !((1 == middle.n) && (compose::PHASES == middle.f0.kind)))
+				return false;	/* `Limits::rows` */
+#endif
 			const auto round = [&](auto line, size_t rows) {
 #ifdef MRLANG_LINES_LIBRARY
 				return round_trip(line, middle, m, P, rows);
 #else
 				if ((1 == middle.n) && (compose::PHASES == middle.f0.kind)) {
 
-					using Shear = AnyShear<decltype(line)::axis>;
-
+					constexpr int AX = decltype(line)::axis;
 					const Moving moves(middle.f0);
-					const auto ops = many(Shear{ line, moves }, Shear{ { other[0], other[1], d1, d2, scale, 0 }, moves }, beside);
+					const auto sheared = [&](auto one, auto then) {
 
-					return by_length(l, [&](auto l) { return launch_any_round(m, l, ops, s, rows, answer, 1u, side[1].adds, side[0].p == other[0].p); });
+						using Shear = AnyRound<AX, decltype(one), Moving>;
+
+						const auto ops = many(Shear{ one, moves }, Shear{ then, moves }, beside);
+
+						return by_length(l, [&](auto l) { return launch_any_round(m, l, ops, s, rows, answer, 1u, side[1].adds, side[0].p == other[0].p); });
+					};
+					const AnyLine<AX> then{ other[0], other[1], d1, d2, scale, 0 };
+
+					return of_rows ? sheared(AnyRows<AX>{ line }, AnyRows<AX>{ then }) : sheared(line, then);
 				}
 
 				constexpr int AX = decltype(line)::axis;
@@ -2007,19 +2083,23 @@ struct Any {
 				return row_trip(line, middle, d[0] * d[1], d[1], P, p.centred);
 #else
 				const AnyLine<2> then{ other[0], other[1], d1, d2, scale, 0 };
-				const auto rows = [&](auto mid, auto beyond) {
+				const auto rows = [&](auto line, auto then, auto mid, auto beyond) {
 
-					using Op = AnyRowRound<decltype(mid)>;
+					using Op = AnyRowRound<decltype(mid), decltype(line)>;
 
 					const auto ops = many(Op{ line, mid }, Op{ then, beyond }, beside);
 
 					return by_length(l, [&](auto l) { return launch_any_row_round(d[0] * d[1], d[1], l, ops, s, p.centred ? 1u : 0u); });
 				};
 
-				if ((1 == middle.n) && (compose::PHASES == middle.f0.kind))
-					return rows(Moving(middle.f0), Moving(middle.f0));
+				if ((1 == middle.n) && (compose::PHASES == middle.f0.kind)) {
 
-				return rows(Weighing{ middle, Divisor(), { 1.f, 0.f }, 0 }, Weighing{ beyond, Divisor(), { 1.f, 0.f }, 0 });
+					const Moving moves(middle.f0);
+
+					return of_rows ? rows(AnyRows<2>{ line }, AnyRows<2>{ then }, moves, moves) : rows(line, then, moves, moves);
+				}
+
+				return rows(line, then, Weighing{ middle, Divisor(), { 1.f, 0.f }, 0 }, Weighing{ beyond, Divisor(), { 1.f, 0.f }, 0 });
 #endif
 			}
 
@@ -2341,7 +2421,7 @@ struct Any {
 		const compose::Pass& p = part.passes.back();
 		const bool line = ((compose::Pass::LINE == p.kind) && (2 != p.axis)) || ((compose::Pass::ROUND == p.kind) && (2 != p.axis));
 
-		return (1 == plan.outputs) && !plan.clears && (0 == plan.writes) && (p.out == plan.output) && (0 == p.store.table.many) && (0 == p.load.table.many)
+		return (1 == plan.outputs) && !plan.clears && (0 == plan.writes) && (p.out == plan.output) && (0 == p.store.table.many) && (0 == p.load.table.many) && (0 == p.store.row.many)
 			&& (compose::Place::OUTPUT == p.store.array) && (line || ((compose::Pass::SIDE == p.kind) && !p.forward));
 	}
 #else
@@ -2733,14 +2813,13 @@ struct Any {
 
 		for (size_t k = 0; k < up.size(); k++)
 			for (const compose::Pass& p : plan.parts[k].passes)
-				for (int64_t c = 0; (compose::Place::OUTPUT == p.store.array) && (c < ((1 == p.matrices.size()) ? p.rows : p.count)); c++) {
+				compose::written_by(p, [&](int64_t image) {
 
-					const int64_t to = by.emplace(p.store.image + c * p.store.step, (int64_t)k).first->second;
-
+					const int64_t to = by.emplace(image, (int64_t)k).first->second;
 					const int64_t a = top(to), b = top((int64_t)k);
 
 					up[(size_t)std::max(a, b)] = std::min(a, b);
-				}
+				});
 
 		std::vector<std::vector<int64_t>> out;
 		std::map<int64_t, size_t> at;
@@ -2762,20 +2841,19 @@ struct Any {
 	bool meets(void) const
 	{
 		std::vector<int64_t> by((size_t)plan.outputs, -1);
+		bool some = false;
 
 		for (size_t k = 0; k < plan.parts.size(); k++)
 			for (const compose::Pass& p : plan.parts[k].passes)
-				for (int64_t c = 0; (compose::Place::OUTPUT == p.store.array) && (c < ((1 == p.matrices.size()) ? p.rows : p.count)); c++) {
+				compose::written_by(p, [&](int64_t image) {
 
-					int64_t& was = by[(size_t)(p.store.image + c * p.store.step)];
+					int64_t& was = by[(size_t)image];
 
-					if ((was >= 0) && (was != (int64_t)k))
-						return true;
-
+					some = some || ((was >= 0) && (was != (int64_t)k));
 					was = (int64_t)k;
-				}
+				});
 
-		return false;
+		return some;
 	}
 #endif
 
@@ -2931,7 +3009,7 @@ extern "C" void* mrlang_lines_any(const compose::Factor* factors, int64_t count,
 	if (!any)
 		return nullptr;
 
-	any->plan = compose::plan(factors, count, { MRLANG_ANY_MOST, MRLANG_LISTED, takes_length, takes_group, cut, !MRLANG_ANY_TABLES, MRLANG_ANY_TABLES });
+	any->plan = compose::plan(factors, count, { MRLANG_ANY_MOST, MRLANG_LISTED, takes_length, takes_group, cut, !MRLANG_ANY_TABLES, !MRLANG_ANY_TABLES, MRLANG_ANY_TABLES });
 	*why = any->plan.why;
 
 	if (!any->plan.good)

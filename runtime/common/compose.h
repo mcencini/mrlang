@@ -157,6 +157,19 @@ struct Table {
   }
 };
 
+/// A row of a matrix that is the same at every place, such as a basis at one shot: an image is
+/// loaded as the sum of `many`, `step` apart from `Place::image` on, or added to that many as it
+/// is stored.
+struct Row {
+  const char *data = nullptr;
+  int64_t many = 0, step = 0; ///< none: 0
+  int64_t next = 0;           ///< bytes from one entry to the next
+  unsigned number = COMPLEX;
+  bool operator==(const Row &o) const {
+    return data == o.data && many == o.many && step == o.step && next == o.next && number == o.number;
+  }
+};
+
 /// Where a pass reads or writes: `image` of an array, the next of a group `step` on.
 struct Place {
   enum { INPUT = -1, OUTPUT = -2 };
@@ -164,6 +177,7 @@ struct Place {
   int64_t image = 0, step = 0;
   bool adds = false;
   std::vector<Weight> weights; ///< in the order they are applied
+  Row row;                     ///< of the input or the output, beyond the weights
   /// Of a transform that adds up the samples of its places as it loads, or takes them back to
   /// the samples as it stores: the extents of what the table is about, and that.
   Table table;
@@ -196,6 +210,14 @@ struct Pass {
   std::vector<Matrix> matrices;
   float scale[2] = {1, 0};
 };
+
+/// The images of the output that a pass writes.
+template <class What> void written_by(const Pass &p, const What &what) {
+  if (p.store.array == Place::OUTPUT)
+    for (int64_t c = 0; c < (p.matrices.size() == 1 && p.kind == Pass::MATRIX ? p.rows : p.count); ++c)
+      for (int64_t k = 0; k < std::max<int64_t>(p.store.row.many, 1); ++k)
+        what(p.store.image + c * p.store.step + k * p.store.row.step);
+}
 
 struct Array {
   Triple box{};
@@ -234,6 +256,8 @@ struct Limits {
                                                            ///< is shared out, zeros: not at all
   bool phases = false; ///< weights that follow from their place anywhere, else only by
                        ///< themselves between a transform and its adjoint, as many as there are
+  bool rows = false; ///< whether any transform has a row where it loads and stores, else only
+                     ///< those between which are phases that follow from their place
   bool tables = false; ///< whether a transform takes a table where it loads and stores
 };
 
@@ -1151,7 +1175,10 @@ struct Maker {
       const bool matrix = i + 2 < cores.size() && cores[i + 1].kind == Pass::MATRIX;
       const size_t j = i + 1 + matrix;
       const auto &a = tokens[cores[i].begin];
-      if (join && i > 0 && j + 1 < cores.size() && cores[i].kind == Pass::LINE &&
+      // Not in place, but from where a matrix reads, or to where one writes: `rowed`.
+      const bool beside = limits.rows && !matrix && ((i == 1 && in_front(cores[0].begin, cores[0].end)) ||
+                                      (j + 2 == cores.size() && behind(cores[j + 1].begin, cores[j + 1].end)));
+      if (join && !beside && i > 0 && j + 1 < cores.size() && cores[i].kind == Pass::LINE &&
           cores[j].kind == Pass::LINE) {
         const auto &b = tokens[cores[j].begin];
         const Window &w = window[cores[i].begin], &v = window[cores[j].end];
@@ -1288,7 +1315,54 @@ struct Maker {
         p = at;
       }
     }
+    rowed();
     return true;
+  }
+  /// Whether a matrix is the same at every place, from or to so few images that a pass holds them.
+  bool constant(size_t k) const {
+    const Token &t = tokens[k];
+    return t.kind == Token::MIX && t.terms.empty() && !t.packed && !t.kept && !t.line && !t.blend.data &&
+           t.number != PHASES && t.s == Triple{} && std::max(t.from, t.to) <= limits.most &&
+           std::all_of(t.steps.begin(), t.steps.end(), [](int64_t s) { return s == 0; });
+  }
+  /// Whether tokens `begin` to `end` are a matrix with one row, the first of all.
+  bool in_front(size_t begin, size_t end) const {
+    return begin == 0 && end == 1 && constant(0) && tokens[0].to == 1;
+  }
+  /// Whether they are one with a single column, the last of all.
+  bool behind(size_t begin, size_t end) const {
+    return end == tokens.size() && begin + 1 == end && constant(begin) && tokens[begin].from == 1;
+  }
+  /// A matrix with one row in front of all else is read by the transform after it, and one with
+  /// one column behind all else is written by the one before: a trip through the memory less.
+  void rowed() {
+    const auto takes = [&](const Draft &d) {
+      bool phased = false, others = false;
+      for (size_t k = d.core + 1; k + 1 < d.end; ++k)
+        if (weighs(k) || tokens[k].kind == Token::MIX)
+          (tokens[k].kind != Token::REAL && tokens[k].number == PHASES ? phased : others) = true;
+      phased = phased && !others;
+      return (d.kind == Pass::LINE || d.kind == Pass::ROUND) && !d.falls && !d.rises &&
+             (limits.rows || phased);
+    };
+    if (drafts.size() > 1) {
+      const Draft m = drafts[0];
+      Draft &d = drafts[1];
+      if (in_front(m.core, m.end) && m.load == m.core && takes(d) && !any(m.end, d.core, &Token::wider) &&
+          weights(m.end, d.core) <= limits.weights) {
+        d.load = m.load;
+        drafts.erase(drafts.begin());
+      }
+    }
+    if (drafts.size() > 1) {
+      const Draft m = drafts.back();
+      Draft &d = drafts[drafts.size() - 2];
+      if (behind(m.core, m.end) && m.end == m.store && takes(d) && !any(d.end, m.core, &Token::narrower) &&
+          weights(d.end, m.core) <= limits.weights) {
+        d.store = m.store;
+        drafts.pop_back();
+      }
+    }
   }
   /// Whether a transform had better take samples back to their places itself, between tokens
   /// `begin` and `end`, with the next pass from `next` on.  It saves writing and reading them
@@ -1361,21 +1435,28 @@ struct Maker {
     return tokens[k].kind == Token::POINT || tokens[k].kind == Token::REAL;
   }
 
+  /// Of the `many` images that a row of a matrix makes image `j` of, or a column takes it to,
+  /// the first one.
+  static int64_t first(const Token &t, int64_t many, int64_t j, Row *row) {
+    *row = {t.data, many, t.inner, many == t.from ? t.column : t.row, t.number};
+    return j / t.inner * many * t.inner + j % t.inner;
+  }
+
   /// What image `j` of the array before token `to` is loaded with from that before `from`.
-  int64_t loads(size_t from, size_t to, int64_t j, std::vector<Weight> *w) const {
+  int64_t loads(size_t from, size_t to, int64_t j, std::vector<Weight> *w, Row *row = nullptr) const {
     for (size_t k = to; k-- > from;) {
       if (weighs(k))
         w->push_back(weight(k, j));
-      j = back(tokens[k], j);
+      j = tokens[k].kind == Token::MIX ? first(tokens[k], tokens[k].from, j, row) : back(tokens[k], j);
     }
     std::reverse(w->begin(), w->end());
     return j;
   }
-  int64_t stores(size_t from, size_t to, int64_t j, std::vector<Weight> *w) const {
+  int64_t stores(size_t from, size_t to, int64_t j, std::vector<Weight> *w, Row *row = nullptr) const {
     for (size_t k = from; k < to; ++k) {
       if (weighs(k))
         w->push_back(weight(k, j));
-      j = on(tokens[k], j);
+      j = tokens[k].kind == Token::MIX ? first(tokens[k], tokens[k].to, j, row) : on(tokens[k], j);
     }
     return j;
   }
@@ -1517,7 +1598,7 @@ struct Maker {
       for (int64_t j = 0; j < n; ++j) {
         Pass q = p;
         const size_t from = d.core - d.falls, to = d.end + d.rises;
-        q.load.image = loads(d.load, from, j, &q.load.weights);
+        q.load.image = loads(d.load, from, j, &q.load.weights, &q.load.row);
         if (d.falls)
           gathers(from, j, &q.load);
         if (d.rises)
@@ -1532,7 +1613,7 @@ struct Maker {
           q.grid = t.forward ? grid[d.core] : grid[d.core + 1];
           q.samples = t.forward ? grid[d.end] : grid[d.core];
         }
-        q.store.image = stores(to, d.store, j, &q.store.weights);
+        q.store.image = stores(to, d.store, j, &q.store.weights, &q.store.row);
         all->push_back(std::move(q));
       }
       return true;
@@ -1557,7 +1638,7 @@ struct Maker {
         for (int64_t k = 0; k < a.from; ++k) {
           before.emplace_back();
           // An innermost pass reads in place: these lie behind its transform.
-          images.push_back(loads(d.load, mix, at(k, a.from), &before.back()));
+          images.push_back(loads(d.load, mix, at(k, a.from), &before.back(), &q.load.row));
         }
         if (!grouped(images, &q.load) || !grouped(before, &q.load.weights))
           return false;
@@ -1574,7 +1655,7 @@ struct Maker {
         for (int64_t k = 0; k < many; ++k) {
           behind.emplace_back();
           const int64_t j = stores(ends, end, at(k, many), &behind.back());
-          images.push_back(d.kind == Pass::INNER ? j : stores(d.end, d.store, j, &behind.back()));
+          images.push_back(d.kind == Pass::INNER ? j : stores(d.end, d.store, j, &behind.back(), &q.store.row));
         }
         if (!grouped(images, &q.store) || !grouped(behind, &q.store.weights))
           return false;
@@ -1812,15 +1893,19 @@ struct Maker {
       for (Pass &p : part.passes)
         if (p.store.array == Place::OUTPUT && p.more)
           p.store.adds = adds;
-        else if (p.store.array == Place::OUTPUT)
-          for (int64_t c = 0; c < many_out(p); ++c) {
-            char &there = written[p.store.image + c * p.store.step];
-            if (c == 0)
+        else if (p.store.array == Place::OUTPUT) {
+          bool begun = false, same = true;
+          written_by(p, [&](int64_t image) {
+            char &there = written[size_t(image)];
+            if (!begun)
               p.store.adds = adds = plan.clears || there;
-            else if (p.store.step != 0 && p.store.adds != (plan.clears || there))
-              return no("sums and copies of images in turns");
-            there = 1;
-          }
+            else if (p.store.step != 0 || p.store.row.many > 0)
+              same = same && p.store.adds == (plan.clears || there);
+            begun = there = 1;
+          });
+          if (!same)
+            return no("sums and copies of images in turns");
+        }
     return true;
   }
   std::vector<int64_t> owner;
@@ -1929,7 +2014,7 @@ inline bool like(const std::vector<Weight> &a, const std::vector<Weight> &c) {
 }
 
 inline bool like(const Place &a, const Place &c) {
-  return a.array == c.array && a.step == c.step && a.table == c.table && a.grid == c.grid &&
+  return a.array == c.array && a.step == c.step && a.row == c.row && a.table == c.table && a.grid == c.grid &&
          a.samples == c.samples && like(a.weights, c.weights);
 }
 
@@ -1983,13 +2068,6 @@ inline bool alike(const Part &a, const Part &b) {
     ok = a.arrays[k].box == b.arrays[k].box && a.arrays[k].images == b.arrays[k].images &&
          a.arrays[k].offset == b.arrays[k].offset;
   return ok;
-}
-
-/// The images of the output that a pass writes.
-template <class What> void written_by(const Pass &p, const What &what) {
-  if (p.store.array == Place::OUTPUT)
-    for (int64_t c = 0; c < (p.matrices.size() == 1 ? p.rows : p.count); ++c)
-      what(p.store.image + c * p.store.step);
 }
 
 /// Whether `n` parts can go pass by pass.  In a launch they write to images of their own or
@@ -2105,7 +2183,8 @@ inline std::vector<Planes> planes(const Plan &plan) {
       from.axis != a || !to.forward || from.forward || to.length != from.length ||
       to.centred != from.centred || row.count != 1 || !row.matrices.empty() ||
       to.load.array != Place::INPUT || from.store.array != Place::OUTPUT ||
-      to.load.table.many != 0 || from.store.table.many != 0)
+      to.load.table.many != 0 || from.store.table.many != 0 || to.load.row.many != 0 ||
+      from.store.row.many != 0)
     return {};
   // All of k-space lies between them, and a plane begins and ends with the same rows.
   if (to.to != 0 || from.from != 0 || to.out != row.in || row.in != from.in ||
@@ -2319,8 +2398,9 @@ inline int64_t moved(const Plan &plan) {
   for (const Part &part : plan.parts)
     for (const Pass &p : part.passes) {
       const int64_t made = p.matrices.size() == 1 ? p.rows : p.count;
-      values += p.count * through(p.load, p.in) +
-                (p.store.adds ? 2 : 1) * (p.store.step ? made : 1) * through(p.store, p.out);
+      const auto images = [](const Place &side) { return std::max<int64_t>(side.row.many, 1); };
+      values += p.count * images(p.load) * through(p.load, p.in) +
+                (p.store.adds ? 2 : 1) * (p.store.step ? made : 1) * images(p.store) * through(p.store, p.out);
     }
   return 8 * values;
 }
