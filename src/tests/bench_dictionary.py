@@ -19,6 +19,7 @@ import time
 
 import mrlang as mr
 import torch
+from mrlang import _equation
 
 kind = sys.argv[1] if len(sys.argv) > 1 else "cpu"
 side = int(sys.argv[2]) if len(sys.argv) > 2 else 256
@@ -143,10 +144,11 @@ for name, (K, turning, step) in CASES.items():
     if only and only != name:
         continue
     atoms, values = atoms_of(K, turning, step)
-    began = time.perf_counter()
     d = mr.Dictionary(atoms, values)
-    grouped = time.perf_counter() - began
     x = volume(atoms).to(kind)
+    began = time.perf_counter()
+    d.match(x[:, :1, :1, :1])  # which puts the atoms into groups
+    grouped = time.perf_counter() - began
     where = torch.cuda.get_device_name() if cuda else mr.cpu_level()
     numbers = "complex" if turning else "real"
     print(
@@ -158,17 +160,19 @@ for name, (K, turning, step) in CASES.items():
     prior = mr.priors.InDictionary(d)
     share = 1 if cuda else max(1, side * len(d) // 2**21)
 
-    def index_only(x, **how):
-        index = torch.empty(x.shape[1:], dtype=torch.int32, device=x.device)
-        d._run(x, 0, index=index, **how)
-        return index
+    def looking(whole):
+        def run(x):
+            _equation.Nearest.whole = whole
+            index = d.match(x).index
+            _equation.Nearest.whole = 0
+            return index
+
+        return run
 
     found = timed("match", lambda x: d.match(x).index, x)
     if cuda:  # which of the two `match` takes is the kernel's choice
-        timed("search", lambda x: index_only(x, whole=-1), x)
-    every = timed(
-        "every atom", lambda x: index_only(x, whole=1), x, share, 3 if cuda else 1
-    )
+        timed("search", looking(-1), x)
+    every = timed("every atom", looking(1), x, share, 3 if cuda else 1)
     same = found[: every.shape[0]] == every
     print(f"  the same atom in {100 * float(same.float().mean()):.4f} % of voxels")
     timed("PyTorch", in_pytorch(atoms.to(kind)), x, 8 * share, 1)

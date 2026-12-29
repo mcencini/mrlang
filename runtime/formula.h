@@ -58,6 +58,7 @@ enum Op : int32_t {
   FMAK,   // a k + c
   SINCOS, // to = sin a, c = cos a
   FNMA,   // c - a b
+  TAKE,   // number c of the row of table b that a names
 };
 
 struct Node {
@@ -96,7 +97,37 @@ struct Table {
 };
 static_assert(sizeof(Table) == 72);
 
-enum Shape : int32_t { COSINE, HYPERBOLIC, EXPONENTIAL, POSITIVE }; // COSINE: of turns
+enum Shape : int32_t {
+  COSINE, // of turns
+  HYPERBOLIC,
+  EXPONENTIAL,
+  POSITIVE,
+  // And no sums, with nothing but VALUES, which jump: they have no derivative.
+  TAKEN, // the numbers of row x[0], `turns`
+  // Which row d of `turns` has the largest |<d, x>|, the first of equal ones, and 0 where x is
+  // zero or no number (cones.h).  `turns_row`: 1: every row is looked at, -1: only those that
+  // may win, 0: whichever is faster.
+  NEAREST,         // of real numbers
+  NEAREST_PAIRED,  // real rows, and x the real parts and then the imaginary ones
+  NEAREST_COMPLEX, // rows of such parts, too
+  // The same for images in double precision, which the step reads where they lie, and with
+  // `turns` of such numbers.
+  WIDE,
+};
+
+/// One of NEAREST without its precision.
+MRLANG_BOTH constexpr int narrow(int shape) {
+  return shape < WIDE ? shape : shape - WIDE + NEAREST;
+}
+
+/// The row of a table that a register names, from the end where that is below 0.
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+inline int32_t row_of(const Table &q, float x) {
+  x = x < 0.f ? x + float(q.rows) : x;
+  return x > 0.f ? int32_t(x < float(q.rows - 1) ? x : float(q.rows - 1)) : 0;
+}
 
 /// What a step with a table computes, from registers that follow each other to such.
 enum Kind : int32_t {
@@ -104,11 +135,15 @@ enum Kind : int32_t {
   FORTH = 1,  // x, dx -> dy
   BACK = 2,   // x, and what y is weighted with -> what x is
   ALSO = 4,   // and y behind these: the angles are the same
+  LAID = 8,   // VALUES of what the ports from the first input's on have
 };
 
 /// Results of a step with a table up to this many are written after all has been read, so
 /// they may be put where what it takes was.
 constexpr int LATE = 32;
+
+/// Numbers a signal may have for a card's kernel of its own that looks for its row.
+constexpr int WRITTEN = 12;
 
 /// With a table, `few` of what comes first are needed, and of the values behind them those
 /// from the lower half of k's bits to the upper one.
@@ -117,10 +152,10 @@ struct Step {
   float k;
 };
 
-/// Steps of a card done at once: as many as GROUP that follow each other, of one of these
+/// Steps of a card done at once: as many as AT_ONCE that follow each other, of one of these
 /// kinds, where none reads what another one gives.
-constexpr int GROUP = 4;
-enum Alike : int32_t { ALONE, PRODUCTS, READINGS, WRITINGS };
+constexpr int AT_ONCE = 4;
+enum Alike : int32_t { ALONE, PRODUCTS, READINGS, WRITINGS, TAKINGS };
 inline Alike alike(int op) {
   switch (op) {
   case ADD: case SUB: case MUL: case FMA: case FNMA:
@@ -128,6 +163,7 @@ inline Alike alike(int op) {
     return PRODUCTS; // +-x y + z, all of them
   case LOAD: return READINGS;
   case STORE: return WRITINGS;
+  case TAKE: return TAKINGS;
   default: return ALONE;
   }
 }
@@ -136,9 +172,10 @@ inline Alike alike(int op) {
 inline int at_once(const Step *q, int64_t left) {
   const Alike kind = alike(q->op);
   int n = 1;
-  for (; kind != ALONE && n < GROUP && n < left && alike(q[n].op) == kind; ++n) {
+  for (; kind != ALONE && n < AT_ONCE && n < left && alike(q[n].op) == kind; ++n) {
     const Step &one = q[n];
-    const bool b = one.op != MULK && one.op != ADDK && one.op != KSUB && one.op != FMAK,
+    const bool b = one.op != MULK && one.op != ADDK && one.op != KSUB && one.op != FMAK &&
+                       one.op != TAKE,
                c = one.op == FMA || one.op == FMAK || one.op == FNMA;
     bool free = true;
     for (int i = 0; i < n && kind != WRITINGS; ++i) {
@@ -208,7 +245,7 @@ struct Port {
   int32_t array, item, part;
 };
 
-/// Where the numbers of an array lie; distances in floats.
+/// Where the numbers of an array lie; distances in floats, of double numbers too.
 struct Array {
   float *data;
   int64_t item, part, strides[4];

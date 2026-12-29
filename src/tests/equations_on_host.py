@@ -21,4 +21,6 @@ def card(tmp_path_factory):
         given = steps.data_ptr(), ports.data_ptr(), program.sizes, ctypes.byref(task)
         assert not lib.mrlang_cuda_formula(*given, room.data_ptr(), None)
 
+    lib.mrlang_cuda_formula_most.argtypes = [ctypes.c_int64]
+    call.most = lib.mrlang_cuda_formula_most
     return call
