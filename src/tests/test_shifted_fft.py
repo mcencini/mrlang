@@ -119,3 +119,50 @@ def test_output_fft_never_cancels_through_sampling_or_bypasses_map_guards():
     ):
         with pytest.raises(ValueError):
             _shifted.solve(a, b, method="auto", lam=0.5)
+
+
+@pytest.mark.parametrize("inverse", [False, True])
+def test_constant_fourier_magnitude_can_vary_per_coil_and_frame(inverse):
+    shape = (2, 4)
+    gen = torch.Generator().manual_seed(259)
+    maps = torch.randn((3, 4), dtype=torch.complex64, generator=gen)
+    coils = mr.Coils(maps, shape)
+    f = mr.FFT(coils.oshape, axes=-1, centred=False, inverse=inverse)
+    gains = torch.tensor([[2.0, 0.0], [1.0, 0.0], [0.5, 0.0]])
+    weights = gains[..., None] * torch.tensor([1.0, -1.0, -1.0, 1.0])
+    a = mr.Diagonal(weights) @ f @ coils
+    b = torch.randn(shape, dtype=torch.complex64, generator=gen)
+    result = _shifted.solve(a, b, method="auto", lam=0.5)
+    assert result.method == "diagonal" and "constant-magnitude" in result.reason
+    transform = torch.fft.ifft if inverse else torch.fft.fft
+    dense = transform(torch.diag_embed(maps.cdouble()), dim=1, norm="ortho")
+    for frame in range(2):
+        matrix = (weights[:, frame, :, None] * dense).flatten(0, 1)
+        want = torch.linalg.solve(
+            matrix.mH @ matrix + 0.5 * torch.eye(4), b[frame].cdouble()
+        )
+        torch.testing.assert_close(result.x[frame], want.cfloat(), rtol=3e-6, atol=2e-6)
+    pinned = _shifted.solve(a, b, method="auto", lam=0.5, iters=30)
+    assert pinned.method == "cg"
+    torch.testing.assert_close(pinned.x, result.x, rtol=1e-5, atol=1e-5)
+
+
+def test_weighted_coil_guards_check_every_fft_axis_exactly():
+    b = torch.ones(2, 4, dtype=torch.complex64)
+    coils = mr.Coils(torch.ones(2, 2, 4), b.shape)
+    f = mr.FFT(coils.oshape, axes=(-2, -1))
+    w = torch.ones(b.shape)
+    for pos in [(0, 1), (1, 0)]:
+        near = w.clone()
+        near[pos] += torch.finfo(w.dtype).eps
+        a = mr.Sampling(near, coils.oshape) @ f @ coils
+        with pytest.raises(ValueError, match="varying magnitude"):
+            _shifted.solve(a, b, method="auto", lam=0.5)
+    for mask in (
+        mr.Diagonal(w.cfloat(), coils.oshape),
+        mr.Sampling(w.clone().requires_grad_(), coils.oshape),
+        mr.Sampling(w, coils.oshape, storage=torch.bfloat16),
+        mr.Diagonal(w * torch.inf, coils.oshape),
+    ):
+        with pytest.raises(ValueError):
+            _shifted.solve(mask @ f @ coils, b, method="direct", lam=0.5)

@@ -19,6 +19,7 @@ from ._linop import (
     Sampling,
     _Adjoint,
     _Compose,
+    _once,
     as_given,
 )
 from ._nufft import NUFFT
@@ -40,18 +41,45 @@ def _unitary_fft(transform):
     return type(forward) is FFT and transform._unitary()[2:] == (True, True)
 
 
+def _coil_gain(mask, transform):
+    """Prove D* D is constant along every transformed axis, exactly."""
+    _structure(mask)
+    w = _once(as_given(mask).expand(mask.oshape))
+    if w.is_complex() or not bool(torch.isfinite(w).all()):
+        raise ValueError("need finite real Fourier weights")
+    axes = transform.op.axes if type(transform) is _Adjoint else transform.axes
+    gain = w.abs()
+    for axis in axes:
+        if gain.size(axis) > 1:
+            first = gain.narrow(axis, 0, 1)
+            if not torch.equal(gain, first.expand_as(gain)):
+                raise ValueError("varying magnitude along an FFT axis")
+            gain = first
+    if gain.numel() < w.numel():
+        gain = gain.clone()
+    return gain.expand(mask.oshape[0], *gain.shape[1:])
+
+
 def _coordinates(a):
-    """Return the local encoding and any required input coordinate change."""
+    """Return local encoding, input coordinate change and optional coil gain."""
     if type(a) is _Compose:
         factors = a._factors()
         if len(factors) == 2:
             left, right = factors
             if type(left) in _LOCAL and _unitary_fft(right):
-                return left, right
+                return left, right, None
             # A = F B. The output transform cancels in A* A = B* F* F B.
             if type(right) in _LOCAL and _unitary_fft(left):
-                return right, None
-    return a, None
+                return right, None, None
+        if len(factors) == 3:
+            mask, transform, coils = factors
+            if (
+                type(mask) in (Diagonal, Sampling)
+                and type(coils) is Coils
+                and _unitary_fft(transform)
+            ):
+                return coils, None, _coil_gain(mask, transform)
+    return a, None, None
 
 
 def _structure(a):
@@ -154,7 +182,7 @@ def solve(
     settings = pinned or any(t is not None for t in (iters, check, x0))
     if method == "direct" and settings:
         raise ValueError("explicit CG settings conflict with a direct solve")
-    local, transform = _coordinates(encoding)
+    local, transform, gain = _coordinates(encoding)
     kind = _structure(local)
     if live(encoding):
         raise ValueError("need a fixed encoding")
@@ -208,10 +236,12 @@ def solve(
             x = _mix_solve.shifted(local, rhs, lam=lam, tol=tol)
         else:
             chosen, reason = "diagonal", "pointwise normal"
-            x = _diagonal.shifted(local, rhs, lam=lam)
+            x = _diagonal.shifted(local, rhs, lam=lam, gain=gain)
         if transform is not None:
             chosen, reason = "fft_" + chosen, reason + " in Fourier coordinates"
             x = transform.H(x)
+        elif gain is not None:
+            reason += " with constant-magnitude weights along FFT axes"
         elif local is not encoding:
             reason += " after cancelling unitary output FFT"
 
