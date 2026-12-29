@@ -340,6 +340,22 @@ template <int N> struct Both {
   }
 };
 
+/// The derivative of a shrinkage by `own`, of a group whose point has the size `length` and
+/// is `size` before it was shrunk, applied to b:  b[o] -> m b[o] + d a[o], where `square` is
+/// |a|^2 and `along` is <a, b>.  With `rest` b less that.
+struct Bend {
+  real m, d;
+  bool on;
+  MRLANG_HD Bend(real square, real along, real length, real size, real own, bool rest) {
+    on = length > 0 && size > own;
+    d = on ? own / size * along / square : real(0);
+    m = on ? own / size : real(1);
+    d = rest ? -d : d;
+    m = rest ? m : 1 - m;
+  }
+  MRLANG_HD cx operator()(cx b, cx a) const { return {m * b.x + d * a.x, m * b.y + d * a.y}; }
+};
+
 /// The parts of z stay where those of p are above zero: the derivative of Clamp,
 /// from what that returned.
 struct Mask {
@@ -431,6 +447,10 @@ template <class Backend> class Passes {
   static cx *c(void *p) { return static_cast<cx *>(p); }
 
 public:
+  /// Whether every pass reads its arrays from memory again: then it is worth more to join
+  /// two of them than where they share their trips through a cache (cpu/sweep.h).
+  static constexpr bool Fetches = false;
+
   /// out = f in, or out += f in
   void combine(bool add, double f, void *in, void *out, int64_t n) {
     if (add)
