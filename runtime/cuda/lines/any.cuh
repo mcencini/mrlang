@@ -1368,13 +1368,31 @@ struct Weighing {
 	MRLANG_DEVICE void go(const Weighing&, size_t i) { item = (unsigned)i; }
 };
 
-/* `Weighing` with one weight at most, stored as K says. */
-template <unsigned K>
+/* The weights alone, for a kernel that puts every constant into what it stores last: it goes past
+ * the transforms and the sum over the coils, and is multiplied once a place, not once a coil. */
+struct Unscaled {
+
+	List w;
+	unsigned item;
+
+	MRLANG_DEVICE cplx mid(Frequency k, cplx v) const { return w(v, item, k.a, k.b, k.f); }
+};
+
+/* `Weighing` or `Unscaled` with one weight at most, stored as K says. */
+template <unsigned K, class W>
 struct KnownWeighing {
 
-	const Weighing& f;
+	const W& f;
 
-	MRLANG_DEVICE cplx mid(Frequency k, cplx v) const { return cmul(KnownLine<2, K>::once(f.w, v, f.item, k.a, k.b, k.f), f.scale); }
+	MRLANG_DEVICE cplx mid(Frequency k, cplx v) const
+	{
+		v = KnownLine<2, K>::once(f.w, v, f.item, k.a, k.b, k.f);
+
+		if constexpr (std::is_same_v<Weighing, W>)
+			v = cmul(v, f.scale);
+
+		return v;
+	}
 };
 
 /* The lines of a tile there and back with one weight between, in the last butterflies: eight or
@@ -1389,12 +1407,26 @@ MRLANG_DEVICE bool known_round(cplx*, Row, unsigned, L, Roots, unsigned, unsigne
 	return false;
 }
 
+template <class W, class L, class Start>
+MRLANG_DEVICE bool known_weights(cplx* tile, Row Q, unsigned T, L l, Roots turns, unsigned filled, unsigned centred, unsigned live,
+		unsigned tid, unsigned nthreads, const Start& start, const W& op)
+{
+	return by_weight(op.w, [&](auto known) { return KnownWeighing<decltype(known)::value, W>{ op }; },
+		[&](const auto& op) { there_and_back(tile, Q, T, l, turns, filled, centred, live, tid, nthreads, start, op); });
+}
+
 template <class L, class Start>
 MRLANG_DEVICE bool known_round(cplx* tile, Row Q, unsigned T, L l, Roots turns, unsigned filled, unsigned centred, unsigned live,
 		unsigned tid, unsigned nthreads, const Start& start, const Weighing& op)
 {
-	return by_weight(op.w, [&](auto known) { return KnownWeighing<decltype(known)::value>{ op }; },
-		[&](const auto& op) { there_and_back(tile, Q, T, l, turns, filled, centred, live, tid, nthreads, start, op); });
+	return known_weights(tile, Q, T, l, turns, filled, centred, live, tid, nthreads, start, op);
+}
+
+template <class L, class Start>
+MRLANG_DEVICE bool known_round(cplx* tile, Row Q, unsigned T, L l, Roots turns, unsigned filled, unsigned centred, unsigned live,
+		unsigned tid, unsigned nthreads, const Start& start, const Unscaled& op)
+{
+	return known_weights(tile, Q, T, l, turns, filled, centred, live, tid, nthreads, start, op);
 }
 
 /* A place of a line along axis AX (`Frequency` for the last one). */
@@ -2150,7 +2182,7 @@ struct AnyPlanes {
 
 	End in, out;
 	List mid;
-	cplx scale, scaled;	/* of what is written, and in the middle */
+	cplx scale;		/* of all three passes, put on what is written */
 	unsigned adds;		/* to what the output holds */
 	unsigned planes;	/* of an item */
 
@@ -2348,20 +2380,23 @@ __global__ __launch_bounds__(MRLANG_PLANE_THREADS, 2) void any_planes_kernel(Pla
 				MRLANG_SYNC();
 				forward(tile, Q0, T0, l0, r0, a.n0, tid, n);
 
+				/* A plane between its passes keeps the rows in the order that the transform leaves
+				 * them.  Their natural order takes two or three divisions a value, there and back;
+				 * this way the weights ask for the frequency of a row, once a line. */
 				for (Walk w(T0, tid, n); w.row < l0.P; w.next())
 					if (w.col < live)
-						W[(size_t)w.row * a.n1 + x0 + w.col] = tile[(size_t)spot_of(l0, w.row, 0) * Q0 + w.col];
+						W[(size_t)w.row * a.n1 + x0 + w.col] = tile[(size_t)w.row * Q0 + w.col];
 			}
 
 			meet(met, a.K);
 
 			for (unsigned t = b * a.turns; (t < (b + 1) * a.turns) && (t * T1 < l0.P * BESIDE); t++) {
 
-				const Weighing mid{ ops.item(anew(item)).mid, {}, ops.a.scaled, c };
+				const Unscaled mid{ ops.item(anew(item)).mid, c };
 				const unsigned first = t * T1, rows = (l0.P * BESIDE - first < T1) ? l0.P * BESIDE - first : T1;
 
 				any_inner_tile<BESIDE>(W, a.n1, first, rows, l1, a.centred, r1, tile, Q1, T1, mid, tid, n,
-					[&](unsigned c) { return Frequency{ (first + c) / BESIDE, of(s, first + c), 0 }; });
+					[&](unsigned c) { return Frequency{ order(l0, (first + c) / BESIDE), of(s, first + c), 0 }; });
 				MRLANG_SYNC();
 			}
 
@@ -2371,7 +2406,7 @@ __global__ __launch_bounds__(MRLANG_PLANE_THREADS, 2) void any_planes_kernel(Pla
 
 				ahead(l0.P, T0, tid, n,
 					[&](unsigned j, unsigned c) { return (c < live) ? W[(size_t)j * a.n1 + x0 + c] : czero(); },
-					[&](unsigned j, unsigned c, cplx v) { tile[(size_t)spot_of(l0, j, 0) * Q0 + c] = v; });
+					[&](unsigned j, unsigned c, cplx v) { tile[(size_t)j * Q0 + c] = v; });
 
 				MRLANG_SYNC();
 				inverse(tile, Q0, T0, l0, r0, a.n0, tid, n);

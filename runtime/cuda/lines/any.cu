@@ -2882,8 +2882,7 @@ struct Any {
 
 		by_lines(&to->mid, there.axis, planes);
 
-		to->scale = { a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x };
-		to->scaled = { row.scale[0], row.scale[1] };
+		to->scale = cmul(cmul(a, b), cplx{ row.scale[0], row.scale[1] });
 		to->adds = keep ? 1 : 0;
 		to->planes = (unsigned)slabs(planes, there);
 		return true;
