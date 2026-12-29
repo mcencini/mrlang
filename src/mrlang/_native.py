@@ -1280,13 +1280,15 @@ def parts_of(places, pool: Pool, turn: Callable | None = None) -> Parts:
     """How the image, and the coil maps if there are any, lie apart; ``turn``: what
     else to do when the places from ``first`` on have their turn."""
     flat, room, c = places.flat, places.maps, Parts()
-    stride = torch.empty(flat.shape, device="meta").stride()
     c.count, c.size = places.count, places.size
-    ones = 4 - len(flat.order)
+    ones = 4 - len(flat.image)
     size = (places.size, *flat.image[1:])
     # The places first, then ones, then what is left of the image.
     c.shape[:] = (size[0], *(1,) * ones, *size[1:])
-    far = [stride[a] for a in flat.order]
+    far = getattr(flat, "far", None)
+    if far is None:
+        stride = torch.empty(flat.shape, device="meta").stride()
+        far = [stride[a] for a in flat.order]
     c.stride[:] = (far[0], *(0,) * ones, *far[1:])
     near = getattr(flat, "near", None) or torch.empty(size, device="meta").stride()
     c.near[:] = (near[0], *(0,) * ones, *near[1:])
