@@ -3724,7 +3724,7 @@ struct Any {
 		const int64_t one = std::max(cut.held(kept), (int64_t)1);
 
 		/* Where it cannot be less, as much as whole planes, which are held by who transforms them. */
-		if ((many < wanted) || (one > room))
+		if (!cut.any() || (many < wanted) || (one > room))
 			return;
 
 		strip = cut;
