@@ -8,7 +8,7 @@
 /// The groups of patches.h that are blocks of the image: one patch each, whose array has the
 /// shorter side of a block's matrix as its joint entries, and the longer one as its voxels.
 /// `few`: the shorter side is known to be the joint entries.
-template <bool few> struct Blocks {
+template <bool few, bool tabled = false> struct Blocks {
   const Problem &p;
   int64_t *const rows;
   Corner from;
@@ -56,7 +56,14 @@ template <bool few> struct Blocks {
         deliver(w.p, w.base + at + w.rows[i], y);
     }
   };
-  __device__ __forceinline__ Column column(int, int v) const {
-    return {*this, far(p, from, v), p.by_joint ? inside(p, from, v) : true};
+  /// Where a column lies, twice, and one more if the block gives its result.  That takes some
+  /// divisions for every axis of the block, most of the instructions for a small piece.
+  static constexpr bool TABLED = tabled;
+  __device__ __forceinline__ int64_t place(int, int v) const {
+    return 2 * far(p, from, v) + (p.by_joint ? inside(p, from, v) : true);
   }
+  __device__ __forceinline__ Column column(int64_t place) const {
+    return {*this, place >> 1, bool(place & 1)};
+  }
+  __device__ __forceinline__ Column column(int k, int v) const { return column(place(k, v)); }
 };

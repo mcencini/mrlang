@@ -29,8 +29,9 @@ namespace {
 template <int R, int KIND>
 __global__ void k_blocks(Problem p, List a, Shared s, double *total) {
   double slope[List::SLOPES] = {};
-  Blocks<(R > 0)> blocks(p, s.wide < a.V);
-  const Steps<KIND, LOWER, Blocks<(R > 0)>> steps(a, s, blocks, slope);
+  using Where = Blocks<(R > 0), !R>; // few columns at a time, but for few rows
+  Where blocks(p, s.wide < a.V);
+  const Steps<KIND, LOWER, Where> steps(a, s, blocks, slope);
   if (!R)
     SHARE_STEPS(a, s);
   // More image blocks than one launch takes: each thread block does several.
@@ -801,9 +802,9 @@ void every_block(const Problem &p, double *slope, cudaStream_t stream) {
     const auto run = [&](auto kind, int few) {
       constexpr int KIND = decltype(kind)::value;
       const int many = k ? few : threads(p.k);
-      using Here = Blocks<(k > 0)>;
+      using Here = Blocks<(k > 0), !k>;
       const Shared s = k ? Steps<KIND, LOWER, Here>::few(k)
-                         : Shared(a, KIND, Here::own(p.k), many, 0, SIZE_MAX);
+                         : Shared(a, KIND, Here::own(p.k), many, 0, SIZE_MAX, 0, Here::TABLED);
       k_blocks<k, KIND><<<blocks(p.blocks), many, s.bytes, stream>>>(p, a, s, slope);
     };
     if (p.along)

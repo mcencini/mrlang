@@ -16,6 +16,8 @@
 //   others       when that is done: NEVER, or once each voxel held has its own result, or once
 //                all have
 //   own(rows)    bytes of shared memory, from its beginning on
+//   TABLED       whether a column is found once for all entries of it that are held: then
+//                place(k, v) gives a number of 64 bits, and column(place) the column
 
 #pragma once
 
@@ -94,12 +96,22 @@ struct Shared {
   int wide = 0, deep = 0; // voxels of a patch and joint entries at a time; 0: not even one fits
   bool whole = false;     // the array stays there from step to step
   size_t steps = 0, matrices = 0, parts = 0, line = 0, G = 0, vectors = 0, sums = 0, held = 0;
+  size_t places = 0; // of the columns that are held, where the groups are `TABLED`
   size_t bytes = 0;
 
   /// `enough`: that leaves room for other thread blocks; `most`: that there is.  Says in `a`
   /// where the matrices are kept.  `numbers`: of the matrices that turn.
+  /// `tabled`: with places, which pay where a column is asked for by several threads.
   MRLANG_HD constexpr Shared(List &a, int kind, int own, int threads, size_t enough, size_t most,
-                             int numbers = 0) {
+                             int numbers = 0, bool tabled = false) {
+    fit(a, kind, own, threads, enough, most, numbers);
+    if (tabled)
+      places = bytes, bytes += size_t(a.K) * wide * sizeof(int64_t);
+    if (bytes > most)
+      wide = 0;
+  }
+  MRLANG_HD constexpr void fit(List &a, int kind, int own, int threads, size_t enough, size_t most,
+                               int numbers) {
     const bool turned = a.many(TURN | SOFTEN);
     if (turned || a.many(LOWER) > 1) {
       whole = true, wide = a.V, deep = a.L;
@@ -231,7 +243,7 @@ __device__ __forceinline__ void pair(int e, int &i, int &j) {
 #define SHARE_STEPS(a, s)                                                                          \
   do {                                                                                             \
     for (int i = threadIdx.x; i < (a).count; i += blockDim.x)                                      \
-      Shared::there<Step>((s).steps)[i] = (a).step[i];                           \
+      Shared::there<Step>((s).steps)[i] = (a).step[i];                                             \
     __syncthreads();                                                                               \
   } while (0)
 
@@ -289,17 +301,36 @@ template <int KIND, int DOES, class Where> struct Steps {
   template <class F> __device__ __forceinline__ void entries(F f) const {
     // A division takes some 15 instructions, a product of the sums that follow 9.
     team.each(size(), [&](int e) {
-      const int row = e / s.wide, k = K == 1 ? 0 : row / s.deep;
+      const int row = K * s.deep == 1 ? 0 : e / s.wide, k = K == 1 ? 0 : row / s.deep;
       f(e, k, row - k * s.deep, e - row * s.wide);
     });
   }
+  /// Whether voxel u of what is held from v on is one of patch k's, and its column.
+  static constexpr int64_t NONE = INT64_MIN;
+  __device__ __forceinline__ auto column(int k, int v, int u, bool &there) const {
+    if constexpr (Where::TABLED) {
+      const int64_t at = Shared::there<const int64_t>(s.places)[k * s.wide + u];
+      there = at != NONE;
+      return where.column(at);
+    } else {
+      there = v + u < V;
+      return where.column(k, v + u);
+    }
+  }
   /// Joint entries from l on, voxels from v on.
   __device__ __forceinline__ void load(int l, int v, bool x, bool d) const {
+    if constexpr (Where::TABLED) {
+      team.each(K, s.wide, [&](int k, int u) {
+        const int64_t at = v + u < V ? where.place(k, v + u) : NONE;
+        Shared::there<int64_t>(s.places)[k * s.wide + u] = at;
+      });
+      team.sync();
+    }
     entries([&](int e, int k, int i, int u) {
-      const bool there = v + u < V;
+      bool there;
+      const auto column = this->column(k, v, u, there);
       cx a{0.f, 0.f}, b{0.f, 0.f};
       if (there) {
-        const auto column = where.column(k, v + u);
         if (x)
           a = column.x(l + i);
         if (along && d)
@@ -578,10 +609,9 @@ template <int KIND, int DOES, class Where> struct Steps {
     const int k = u.rows(), n = (k + 1) & ~1;
     const cx *const S_ = i < 0 ? nullptr : S(i, n), *const B_ = i < 0 ? nullptr : B(i, n);
     entries([&](int e, int p, int j, int w) {
-      if (v + w >= V)
-        return;
-      const auto column = where.column(p, v + w);
-      if (!column.takes(l + j, others))
+      bool there;
+      const auto column = this->column(p, v, w, there);
+      if (!there || !column.takes(l + j, others))
         return;
       cx sum{0.f, 0.f};
       if (i < 0) {
