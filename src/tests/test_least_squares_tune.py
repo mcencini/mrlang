@@ -110,3 +110,49 @@ def test_radial_recursive_residual_margin():
         r = a.H(a(out.x) - y) + 0.25 * out.x
         assert out.converged
         assert r.cdouble().norm() <= 1e-5 * a.H(y).cdouble().norm()
+
+
+def test_cartesian_check_selection(monkeypatch):
+    from test_precond import disc, smooth_maps
+
+    c = mr.Coils(smooth_maps(4, 16, 16), (16, 16))
+    a = mr.FFT(c.oshape, (1, 2)) @ c
+    b = a(disc(16))
+    clock = 0
+    calls = []
+
+    def timed(*args, **opts):
+        nonlocal clock
+        key = opts["method"], opts["check"]
+        calls.append(key)
+        clock += 1 if key == ("lsqr", 1) else 10
+        return mr.least_squares(*args, **opts)
+
+    monkeypatch.setattr(tune, "least_squares", timed)
+    monkeypatch.setattr(tune, "perf_counter_ns", lambda: clock)
+    plan = mr.tune_least_squares(
+        a, b, damp=0.5, check="auto", rounds=3, allow_normal=True
+    )
+    assert (plan.method, plan.check) == ("lsqr", 1)
+    assert all(calls.count((t.method, t.check)) == 4 for t in plan.trials)
+    assert calls.count(("direct", 5)) == 4 and ("direct", 1) not in calls
+    assert plan.solve(b * 2).iterations == 1
+    assert calls[-1] == ("lsqr", 1)
+    calls.clear()
+    fixed = mr.tune_least_squares(a, b, damp=0.5, check=3, rounds=3)
+    assert fixed.check == 3 and all(k == 3 for _, k in calls)
+    with pytest.raises(ValueError, match="check"):
+        mr.tune_least_squares(a, b, check="other")
+
+
+def test_long_radial_check_selection():
+    from test_precond import disc, spokes
+
+    a = mr.NUFFT(spokes(32, 40), (32, 32), toeplitz=False)
+    b = a(disc(32))
+    plan = mr.tune_least_squares(a, b, damp=0.5, check="auto", rounds=3)
+    assert {(t.method, t.check) for t in plan.trials if not t.rejection} == {
+        (m, k) for m in ("lsqr", "lsmr") for k in (5, 10)
+    }
+    out = plan.solve(b)
+    assert out.normal_residual <= plan.tol * out.initial_normal_residual

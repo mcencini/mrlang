@@ -30,6 +30,7 @@ class Trial:
     iterations: tuple[int, ...]
     relative_residuals: tuple[float, ...]
     rejection: str | None
+    check: int = 5
 
     @property
     def median_ns(self):
@@ -102,8 +103,10 @@ def _exclude(a, b, damp, iters, cap, allow_normal):
     return rejected, baseline
 
 
-def _pick(valid, baseline):
-    base = next((t for t in valid if t.method == baseline), None)
+def _pick(valid, baseline, baseline_check=5):
+    base = next(
+        (t for t in valid if t.method == baseline and t.check == baseline_check), None
+    )
     if base is None:
         return (
             min(valid, key=lambda t: t.median_ns),
@@ -139,7 +142,9 @@ def tune_least_squares(
     """Time complete solves once for repeated fixed-encoding CPU acquisitions.
 
     One warmup then 3 to 31 shuffled rounds. Every solve must converge
-    on the representative data. Normal equations require allow_normal=True
+    on the representative data. With check="auto", also time alternative
+    residual check intervals based on the warmup iteration count.
+    Normal equations require allow_normal=True
     and positive damping. No gradients or automatic global cache. Keep A
     fixed and use plan.solve(new_data) under the same thread and memory
     settings. The cap covers solver vectors, excluding operator workspace.
@@ -148,17 +153,23 @@ def tune_least_squares(
         raise ValueError("need 3 to 31 timing rounds")
     start = perf_counter_ns()
     _validate(a, b, False)
+    adaptive = isinstance(check, str) and check == "auto"
+    if adaptive:
+        check = 5
     _settings(damp, tol, iters, check, max_state_bytes, allow_normal, False)
     versions = _layout._written(a._factors())
     if versions is None:
         raise ValueError("tuning requires fixed weights with version counters")
     rejected, baseline = _exclude(a, b, damp, iters, max_state_bytes, allow_normal)
     methods = ("lsmr", "lsqr", "cg", "direct")
-    samples = {name: [] for name in methods}
+    samples = {(name, check): [] for name in methods}
+    rejected = {(name, check): reason for name, reason in rejected.items()}
     rng = random.Random(259)
     for turn in range(rounds + 1):
-        for method in rng.sample(methods, len(methods)):
-            if method in rejected:
+        pending = rng.sample(list(samples), len(samples))
+        for key in pending:
+            method, interval = key
+            if key in rejected:
                 continue
             before = perf_counter_ns()
             try:
@@ -169,22 +180,33 @@ def tune_least_squares(
                     damp=damp,
                     tol=tol,
                     iters=iters,
-                    check=check,
+                    check=interval,
                     max_state_bytes=max_state_bytes,
                 )
             except FloatingPointError as error:
-                rejected[method] = str(error)
+                rejected[key] = str(error)
                 continue
             elapsed = perf_counter_ns() - before
             if not result.initial_normal_residual:
                 raise ValueError("stationary data cannot calibrate a solve")
             relative = result.normal_residual / result.initial_normal_residual
             if not result.converged or not math.isfinite(relative) or relative > tol:
-                rejected[method] = (
-                    f"relative normal residual {relative:g} exceeds {tol:g}"
-                )
+                rejected[key] = f"relative normal residual {relative:g} exceeds {tol:g}"
             elif turn:
-                samples[method].append((elapsed, result.iterations, relative))
+                samples[key].append((elapsed, result.iterations, relative))
+            elif adaptive and interval == check and method != "direct":
+                # CG checks its cheap recursive estimate. Each LSQR/LSMR
+                # check costs another forward and adjoint, so try fewer
+                # checks for long solves and earlier ones for short solves.
+                alternative = None
+                if method == "cg" or result.iterations <= check:
+                    alternative = 1
+                elif result.iterations > 2 * check:
+                    alternative = 2 * check
+                if alternative is not None:
+                    extra = (method, alternative)
+                    samples[extra] = []
+                    pending.append(extra)  # warm up before timed rounds
             del result  # release the image before allocating the next candidate
     trials = tuple(
         Trial(
@@ -192,16 +214,17 @@ def tune_least_squares(
             tuple(t for t, _, _ in rows),
             tuple(i for _, i, _ in rows),
             tuple(r for _, _, r in rows),
-            rejected.get(name),
+            rejected.get((name, interval)),
+            interval,
         )
-        for name, rows in samples.items()
+        for (name, interval), rows in samples.items()
     )
     valid = [t for t in trials if t.rejection is None]
     if not valid:
         raise RuntimeError(f"no converged least-squares method: {rejected}")
     if _layout._written(a._factors()) != versions:
         raise RuntimeError("encoding weights changed during tuning")
-    best, reason = _pick(valid, baseline)
+    best, reason = _pick(valid, baseline, check)
     return LeastSquaresPlan(
         best.method,
         reason,
@@ -210,7 +233,7 @@ def tune_least_squares(
         damp,
         tol,
         iters,
-        check,
+        best.check,
         max_state_bytes,
         torch.get_num_threads(),
         _stream.given_budget(),
