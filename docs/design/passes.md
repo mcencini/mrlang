@@ -157,6 +157,10 @@ order of the images) and nothing about encodings.
   place of three. A processor keeps them apart, as what lies between them stays in its cache.
   On the way back every coil then adds to the image by itself, where a pass over all of them writes their sum
   once. So it is done only where that moves less: up to two places a sample one way, four there and back.
+  Samples that no place goes to hold zeros, written by a launch before the samples. One more way, by its
+  name (`>0`) and not by the rules, has the transform write them with its samples (`compose::fill`, a list of
+  them for each place). It is legal where every place of the table has a sample and no other pass writes to
+  that image. The memory gets each entry once and no launch only waits for it.
   Where some places of the grid have no sample, an undersampled scan, the transform needs a list that says of
   every place where its samples begin (`Table::whole`, 4 bytes a place, so only for 16 values or more behind
   each). It then writes the acquired lines alone, and on the way back reads those alone: no launch that
