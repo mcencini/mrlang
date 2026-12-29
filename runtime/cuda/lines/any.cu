@@ -1869,7 +1869,7 @@ struct Any {
 		int64_t items = 1;
 
 		for (const compose::Group& group : groups)
-			items = std::max(items, group.items);
+			items = std::max(items, group.all());
 
 		return items * strip.held(plan.work);
 	}
@@ -2315,8 +2315,34 @@ struct Any {
 	bool run(size_t which, const compose::Group& given, const cplx* src, cplx* dst, bool adds, cplx* work, const compose::Strip& strip = {}, const Last& last = {}, int64_t alongside = 1, const Few& few = {}) const
 	{
 		/* Or, of one part, so many passes from this one on (`compose::alongside`). */
-		const bool inside = alongside > 1;
-		const compose::Group group = { given.first, inside ? alongside : given.items };
+		bool inside = alongside > 1;
+		compose::Group group = { given.first, inside ? alongside : given.items, given.times };
+		size_t second = 0, away = 0;	/* the pass and the part of the first of `times` */
+#ifndef MRLANG_LINES_LIBRARY
+		if (inside && (given.items > 1)) {
+
+			switch (compose::crossed(plan, given, which, alongside)) {
+			case compose::Crossed::PART:
+				group.times = given.items;
+				away = 1;
+				break;
+			case compose::Crossed::ACROSS:
+				inside = false;
+				group = { given.first, given.items, alongside };
+				second = 1;
+				break;
+			default:
+				for (int64_t i = 0; i < given.items; i++)
+					if (!run(which, { given.first + i, 1 }, src, dst, adds, work + i * plan.work, strip, (i + 1 == given.items) ? last : Last{}, alongside))
+						return false;
+
+				return true;
+			}
+		} else {
+
+			away = (size_t)group.items;
+		}
+#endif
 		const compose::Part& part = plan.parts[(size_t)group.first];
 		const compose::Pass mine = strip.any() ? compose::cut(part.passes[which], strip) : compose::Pass{};
 		const compose::Pass& p = strip.any() ? mine : part.passes[which];
@@ -2330,9 +2356,9 @@ struct Any {
 			return 1 == went;
 #endif
 		const compose::Part& after = plan.parts[(size_t)(group.first + (((group.items > 1) && !inside) ? 1 : 0))];
-		const size_t second = which + (inside ? 1 : 0);
-		const compose::Pass others = (strip.any() && (group.items > 1)) ? compose::cut(after.passes[second], strip) : compose::Pass{};
-		const compose::Pass& next = (group.items <= 1) ? p : strip.any() ? others : after.passes[second];
+		const size_t following = which + (inside ? 1 : 0);
+		const compose::Pass others = (strip.any() && (group.items > 1)) ? compose::cut(after.passes[following], strip) : compose::Pass{};
+		const compose::Pass& next = (group.items <= 1) ? p : strip.any() ? others : after.passes[following];
 
 #ifdef MRLANG_LINES_LIBRARY
 		if ((group.items > 1) && compose::detail::Maker::picks(p.kind) && compose::makes(p) && !beside(p, next, (size_t)group.items))
@@ -2367,10 +2393,18 @@ struct Any {
 			return folded(p, next, side, other, (unsigned)group.items, strip, nullptr, true, few);
 
 #ifndef MRLANG_LINES_LIBRARY
-		const bool one = (compose::Place::OUTPUT == p.store.array) && (p.store.image == next.store.image);
+		const bool one = (inside || (compose::Place::OUTPUT == p.store.array)) && (p.store.image == next.store.image);
 		const Beside beside = { one ? 1u : (unsigned)group.items, one ? (unsigned)group.items : 1u,
 			!one && (side[0].p == other[0].p) };
 		const Answer answer = { last, dst };
+
+		/* The first that goes to the second image in which some add up (`compose::beside`, `crossed`). */
+		const bool twice = group.times > 1;
+		const compose::Part& more = plan.parts[(size_t)group.first + (twice ? away : 0)];
+		Side far[2];
+
+		if (!sides(more.passes[which + (twice ? second : 0)], more, src, dst, adds, work + ((twice && (alongside > 1) && (0 != away)) ? held : 0), strip, far))
+			return false;
 #endif
 
 		const cplx scale = { p.scale[0], p.scale[1] };
@@ -2378,7 +2412,7 @@ struct Any {
 #ifndef MRLANG_LINES_LIBRARY
 		const bool falls = p.load.table.many > 0, rises = p.store.table.many > 0;
 
-		for (Side* const ends : { side, other }) {
+		for (Side* const ends : { side, other, far }) {
 
 			if (falls)
 				in_order(ends[0].w);
@@ -2388,7 +2422,7 @@ struct Any {
 		}
 
 		if (rises && !p.store.fills)
-			unreached(p.store, p.out, side[1], other[1], (unsigned)group.items);
+			unreached(p.store, p.out, side[1], twice ? far[1] : other[1], (unsigned)(twice ? group.times : group.items));
 #endif
 
 		if (compose::Pass::LINE == p.kind) {
@@ -2437,11 +2471,12 @@ struct Any {
 #else
 				const auto launch = [&](auto one) {
 
-					auto then = one;
+					auto then = one, there = one;
 
 					line_of(then) = decltype(op){ other[0], other[1], d1, d2, scale, 0 };
+					line_of(there) = decltype(op){ far[0], far[1], d1, d2, scale, 0 };
 
-					const auto ops = many(one, then, beside);
+					const Twice<decltype(one)> ops(many(one, then, twice ? Beside{ (unsigned)group.times, (unsigned)group.items } : beside), there, twice);
 
 					return by_length(l, [&](auto l) { return launch_any_strided(m, l, ops, s, rows, p.forward, answer); });
 				};
@@ -2933,7 +2968,7 @@ struct Any {
 		int64_t most = 1;
 
 		for (const compose::Group& group : groups)
-			most = std::max(most, group.items);
+			most = std::max(most, group.all());
 
 		return most;
 	}
@@ -4303,7 +4338,13 @@ struct Any {
 		const int64_t fills = std::max((int64_t)1, (int64_t)(MRLANG_LINES_TOGETHER / (size_t)std::max(plan.work, (int64_t)1)));
 		const int64_t together = ((LAUNCHES == way) && (0 != sized)) ? sized : fills;
 #endif
-		groups = compose::groups(plan, (IMAGES == way) ? 1 : std::min(together, (int64_t)(1 << 15)));
+		const int64_t some = (IMAGES == way) ? std::max(sized, (int64_t)1) : std::min(together, (int64_t)(1 << 15));
+
+		groups = compose::groups(plan, some);
+#ifndef MRLANG_LINES_LIBRARY
+		if (IMAGES != way)
+			groups = compose::beside(plan, groups, some);
+#endif
 #ifdef MRLANG_LINES_LIBRARY
 		if (may(STRIPS))
 			in_strips();
@@ -4341,8 +4382,9 @@ struct Any {
 			sized = largest();
 			return all ? nullptr : "parts of which not so many go side by side";
 		}
-		/* Each part by itself, the like passes of its images in one launch (`compose::alongside`). */
-		case IMAGES: return (compose::launches(plan, groups, true) < compose::launches(plan, groups)) ? nullptr : "no like passes in a part that leave each other's images alone";
+		/* Each part by itself or so many side by side, the like passes of their images in one launch
+		 * (`compose::alongside`). */
+		case IMAGES: return (largest() != std::max(sized, (int64_t)1)) ? "parts of which not so many go side by side" : (compose::launches(plan, groups, true) < compose::launches(plan, groups)) ? nullptr : "no like passes in a part that leave each other's images alone";
 		case PLANES: return (0 != flat_room(&sized)) ? nullptr : unfit();
 		default: return "a processor's way";
 		}
@@ -4381,6 +4423,17 @@ struct Any {
 				all.push_back(n);
 
 			all.push_back(parts);
+		}
+
+		if (IMAGES == way) {
+
+			all.push_back(0);
+
+			for (int64_t n = 2; n < parts; n *= 2)
+				all.push_back(n);
+
+			if (parts > 1)
+				all.push_back(parts);
 		}
 
 		if ((PLANES == way) && !compose::planes(plan).empty())
@@ -4451,6 +4504,8 @@ std::string Any::named(void) const
 	if (PLANES == w)
 		flat_room(&n);
 	else if (LAUNCHES == w)
+		n = largest();
+	else if ((IMAGES == w) && (largest() > 1))
 		n = largest();
 #endif
 	return way_name(w, n);

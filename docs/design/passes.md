@@ -331,6 +331,16 @@ any.cu makes what one of them needs or says why the plan has none:
   where they follow one another evenly and none reads or writes what another one writes; adding
   up in one image is no obstacle for what adds with atomic additions (`compose::alongside`). It
   takes no memory more than `launches 1`, and fills a card that one flat image leaves idle.
+  `images 8` does it for up to 8 parts at once.
+
+What adds up in one image waits for its turn within a block, so a launch of nothing else is as
+small as one image: the slices of a shot that add up in a coil's samples ran as 64 blocks of an
+A40. Where images to add up in lie beside each other, a launch takes both: blocks side by side for
+each image, one after the other in a block what adds up in it. `launches N` does so for parts
+(`compose::beside`, all coils while the slices of each add up) and `images N` for the passes of a
+part and the parts (`compose::crossed`, on the way back all slices while the coils of each add
+up). Legal where the steps from one to the next are even both ways and each writes to images of
+its own; so far for one transform along an outer axis.
 
 `_composed.ways(op, device)` lists every plan with each of these, named by both: `3d ... /
 strips`. The way by the rules comes first, and `lacking=False` leaves out what cannot run.
