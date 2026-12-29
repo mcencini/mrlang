@@ -57,6 +57,11 @@ with its shifts, and they count.
 | `"probes"` | one `J v` for each draw | to first order, up to the error of the draws |
 | `replicas` | one run of the program for each draw | up to the error of the draws, with no derivative and no linearity |
 
+`error` is that of the draws, `1 / sqrt(2 K)`, for normally distributed outputs. Probes always
+are. Of `replicas` it is a reference only: a threshold that one draw in a hundred passes shows no
+noise at all in 37 % of runs of 100, and the standard deviation is off by 0.63 of itself, not 0.07
+(exact reference by GPT, bd8b3560). No number of draws tells of what they did not meet.
+
 `"auto"` takes gradients where they are exact and no more than the probes. Whether a voxel
 depends on its own data only is not asked but found out: then `J^T (s w) = s J^T w` for signs
 `s` that differ from voxel to voxel. It takes two gradients, with random signs and weights.

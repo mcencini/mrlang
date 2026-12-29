@@ -272,7 +272,11 @@ class Covariance:
     method: str  #: "gradients", "probes" or "replicas"
     draws: int  #: Of noise; 0 for gradients, which need none.
     #: How far the standard deviations are off for the number of draws, relative and as
-    #: one standard deviation, of one voxel.  It says nothing about linearity.
+    #: one standard deviation, of one voxel, where an output is normally distributed.
+    #: Probes always are.  Replicas need not be: of a threshold that one draw in a
+    #: hundred passes, 100 runs show no noise at all in a third of the cases, and this
+    #: says 0.07.
+    #: It says nothing about linearity.
     error: float
     #: For every output, how far the program is from its derivative over noise of this
     #: size, relative to the noise that it makes; None if it was not measured.
@@ -367,10 +371,11 @@ class _Moments:
 
     def __init__(self, outputs: _Outputs, device: torch.device, centred: bool) -> None:
         self.outputs, self.count = outputs, 0
-        self.sum = torch.zeros(len(outputs.pairs), outputs.voxels, device=device)
+        single = {"dtype": torch.float32, "device": device}  # as in `_Sums`
+        self.sum = torch.zeros(len(outputs.pairs), outputs.voxels, **single)
         self.mean = None
         if centred:
-            self.mean = torch.zeros(len(outputs.names), outputs.voxels, device=device)
+            self.mean = torch.zeros(len(outputs.names), outputs.voxels, **single)
         # Only variances: as many calls as the outputs need.
         n = len(outputs.names)
         self.groups = []
@@ -431,7 +436,7 @@ class _Along(torch.autograd.Function):
     @staticmethod
     def forward(ctx, along, *g):
         ctx.along = along
-        return torch.zeros((), device=g[0].device)
+        return g[0].new_zeros((), dtype=torch.float32)
 
     @staticmethod
     def backward(ctx, _):
@@ -541,9 +546,8 @@ def _by_gradients(
     out = torch.zeros(len(outputs.pairs), outputs.voxels, dtype=torch.float32)
     out = out.to(device)
     waits: dict[int, list[torch.Tensor]] = {}  # until its last pair is done
-    along = [
-        torch.zeros(outputs.voxels, device=device) for _ in range(n if test else 0)
-    ]
+    single = {"dtype": torch.float32, "device": device}
+    along = [torch.zeros(outputs.voxels, **single) for _ in range(n if test else 0)]
 
     def summed(into, a, b) -> None:
         """Their products over what belongs to a voxel."""
@@ -608,8 +612,8 @@ def _local(J: _Sensitivity, sources, outputs: _Outputs, seed: int, most: int) ->
     def stays(some) -> bool:
         w = [torch.zeros(s, dtype=d, device=device) for s, d in outputs.like]
         for i in range(n):
-            by = torch.randn(outputs.space, generator=host).to(device)
-            outputs.view(w, i).copy_((by * some).flatten())
+            by = torch.randn(outputs.space, generator=host, dtype=torch.float32)
+            outputs.view(w, i).copy_((by.to(device) * some).flatten())
         return not any(bool((g * ~some).any()) for g in J.back(w))
 
     with within(0.1):
@@ -866,6 +870,9 @@ def replicas(
     What else is random in the program counts as well: a prior that shifts its blocks at
     random goes on with its shifts from run to run if it was made outside the program,
     and starts anew if it is made inside.
+
+    ``Covariance.error`` holds for outputs that are normally distributed.  Where a
+    threshold, a mask or a best atom changes in few of the runs only, take many more.
 
     No run is left out: a voxel that is not finite in one of them has no covariance
     (nan), and a warning says how many there are."""
