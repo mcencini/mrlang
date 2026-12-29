@@ -211,8 +211,29 @@ class Noisy:
         self, seed: int, source: int, number: int, into: torch.Tensor | None = None
     ) -> torch.Tensor:
         """Draw ``number`` of the noise alone.  The same three numbers give the same
-        noise, on every device."""
-        into = torch.empty_like(self.data) if into is None else into
+        noise, on every device.  An optional ``into`` must be a contiguous tensor
+        of the same shape, dtype and device as the data, without unresolved
+        conjugate or negative views. It must not require gradients: use a
+        detached destination to reuse storage. Its PyTorch mutation counter is
+        notified before the native write."""
+        if into is None:
+            into = torch.empty_like(self.data)
+        elif (
+            into.shape != self.data.shape
+            or into.dtype != self.data.dtype
+            or into.device != self.data.device
+        ):
+            raise ValueError("into: same shape, dtype and device as the data")
+        elif not into.is_contiguous() or into.is_conj() or into.is_neg():
+            raise ValueError(
+                "into: contiguous, with conjugate and negative views resolved"
+            )
+        else:
+            if into.requires_grad:
+                raise ValueError("into: use a destination without gradients")
+            if into.is_inference() and not torch.is_inference_mode_enabled():
+                raise ValueError("into: inference tensor outside inference mode")
+            torch.autograd.graph.increment_version(into)
         return self._run(into, seed, source, number, False)
 
     def _back(self, g: torch.Tensor, at: int = 0) -> torch.Tensor:
