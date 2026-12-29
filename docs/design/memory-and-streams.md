@@ -225,6 +225,11 @@ The solvers (`runtime/solvers.h`, see [solvers.md](solvers.md)), compared with B
   4 cores 64 slabs of one 64 x 64 coil take 2.1 ms for 3.3; on an A40 2.55 for 9.1, and 32 slabs of
   256 x 256 2.2 for 6.5, with the same memory. `src/tests/test_walk.py` gives it a driver
   that puts off all work and does it in random order within what the events allow.
+- The smaller, unsliced weights moved to a different device for the slabs
+  obey the same mutation contract. After a PyTorch write their copies, every
+  slab operator on that device, and its saved native launches are rebound;
+  the staging buffers for sliced weights remain. Without a version counter
+  (inference tensors), the moved copy is rebound at each application.
 - Bounce buffers for pageable host memory and prefaulting of host results
   (both in bartorch, see the table above).
 - A staged slab of weights is reused only while PyTorch's version counter
