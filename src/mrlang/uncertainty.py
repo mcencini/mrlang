@@ -214,7 +214,8 @@ class Noisy:
         noise, on every device.  An optional ``into`` must be a contiguous tensor
         of the same shape, dtype and device as the data, without unresolved
         conjugate or negative views. It must not require gradients: use a
-        detached destination to reuse storage. Its PyTorch mutation counter is
+        detached destination to reuse storage. It must not overlap the stored
+        noise scale or covariance factor. Its PyTorch mutation counter is
         notified before the native write."""
         if into is None:
             into = torch.empty_like(self.data)
@@ -233,6 +234,18 @@ class Noisy:
                 raise ValueError("into: use a destination without gradients")
             if into.is_inference() and not torch.is_inference_mode_enabled():
                 raise ValueError("into: inference tensor outside inference mode")
+            if into.numel() and (self._scale is not None or self._factor is not None):
+                first = into.data_ptr()
+                last = first + into.numel() * into.element_size()
+                for read in (self._scale, self._factor):
+                    if read is None or not read.numel():
+                        continue
+                    start = read.data_ptr()
+                    end = start + read.numel() * read.element_size()
+                    if first < end and start < last:
+                        raise ValueError(
+                            "into: overlaps noise scale or covariance factor"
+                        )
             torch.autograd.graph.increment_version(into)
         return self._run(into, seed, source, number, False)
 

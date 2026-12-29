@@ -250,6 +250,29 @@ def test_draw_into_inference_mode_and_gradient_guards(device, kind):
     assert torch.count_nonzero(leaf).item() == 0
 
 
+@pytest.mark.parametrize("kind", [torch.complex64, torch.float32])
+def test_draw_into_must_not_overlap_scale(device, kind):
+    storage = torch.arange(1, 17, dtype=torch.float32, device=device)
+    noise = Noisy(torch.zeros(4, dtype=kind, device=device), storage[:4])
+    before = storage.clone()
+    expected = noise.draw(1, 2, 3)
+
+    def target(offset):
+        if kind.is_complex:
+            return torch.view_as_complex(storage[offset : offset + 8].view(4, 2))
+        return storage[offset : offset + 4]
+
+    for offset in (0, 2):
+        with pytest.raises(ValueError, match="overlaps noise scale"):
+            noise.draw(1, 2, 3, target(offset))
+        assert torch.equal(storage, before)
+    # Disjoint regions of the same allocation are fine.
+    into = target(4)
+    assert noise.draw(1, 2, 3, into) is into
+    assert torch.equal(into, expected)
+    assert torch.equal(storage[:4], before[:4])
+
+
 @pytest.mark.parametrize("axis", [0, 1, 2])
 @pytest.mark.parametrize("scaled", [None, "all", "coils", "places"])
 def test_the_factor_and_its_transpose(device, axis, scaled):

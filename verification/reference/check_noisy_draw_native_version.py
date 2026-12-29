@@ -10,7 +10,10 @@ launch; no invalid native pointers are deliberately executed.
 All four source blobs (moments.cpp, moments.h, lanes.h, complex.h) verified
 against main 2758b61d. PyTorch 2.10.0+cpu. Selected Python definitions
 transcribed from the verified source and candidate method; 128 valid native
-cases and 34 pre-launch rejection checks passed. This is not a full installed
+cases and 34 pre-launch rejection checks passed, plus 12 full/partial/disjoint
+shared-allocation checks for scale aliases. Before the alias guard, an actual
+one-thread native draw into its scale produced different values from the same
+seed's separately allocated draw. This is not a full installed
 package test, GPU run, or cross-platform ABI test.
 """
 import ast
@@ -114,10 +117,38 @@ def check_invalid(noise, dtype, launches):
     return len(invalid)
 
 
+def check_scale_alias(cls, dtype, launches):
+    for offset in (0, 2, 4):
+        storage = torch.arange(1, 17, dtype=torch.float32)
+        noise = instance(cls, dtype)
+        noise._scale, noise._step = storage[:4], (4, 4, 1)
+        if dtype.is_complex:
+            into = torch.view_as_complex(storage[offset : offset + 8].view(4, 2))
+        else:
+            into = storage[offset : offset + 4]
+        before = storage.clone()
+        expected = noise.draw(1, 2, 3)
+        n = len(launches)
+        if offset < 4:
+            try:
+                noise.draw(1, 2, 3, into)
+            except ValueError as err:
+                assert "overlaps noise scale" in str(err)
+            else:
+                raise AssertionError("accepted aliased scale")
+            assert len(launches) == n
+            assert torch.equal(storage, before)
+        else:
+            assert noise.draw(1, 2, 3, into) is into
+            assert torch.equal(into, expected)
+            assert torch.equal(storage[:4], before[:4])
+    return 3
+
+
 def main():
     print(torch.__version__)
     lib = ctypes.CDLL(sys.argv[1])
-    valid = invalid = 0
+    valid = invalid = aliases = 0
     for threads in [1, 4]:
         cls, launches = load(sys.argv[2], lib, threads)
         for dtype in [torch.float32, torch.complex64]:
@@ -126,10 +157,11 @@ def main():
                 check(noise, dtype, seed)
                 valid += 1
             invalid += check_invalid(noise, dtype, launches)
+            aliases += check_scale_alias(cls, dtype, launches)
     print(
         f"PASS: {valid} valid native cases with checked stale backward, "
         f"normal/offset/inference reuse; {invalid} invalid destinations refused "
-        "before launch"
+        f"before launch; {aliases} shared-allocation cases"
     )
 
 
