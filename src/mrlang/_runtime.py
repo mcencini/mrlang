@@ -128,9 +128,8 @@ def card_libraries() -> list[pathlib.Path]:
 @functools.cache
 def identity(kind: str) -> str:
     """What the libraries for a kind of device are, in a few letters: another build has
-    others, and what was timed with it is not looked at again (``_choices``).  Read from
-    their sizes and both ends, as the exact lengths of the code and of the kernels of a
-    card (packed in there) stand at one of them: all of it would be a gigabyte."""
+    others, and what was timed with it is not looked at again (``_choices``).  By all
+    their bytes, once a process: a third of a second for the libraries of a card."""
     if kind == "cuda":
         found = card_libraries()
         if "MRLANG_LINES_LIBRARY" in os.environ:
@@ -141,11 +140,7 @@ def identity(kind: str) -> str:
         found = [_packed.unpacked(_KERNEL_DIR / n) for n in here if n.endswith(end)]
     made = hashlib.sha256()
     for path in sorted(found):
-        with path.open("rb") as file:
-            made.update(f"{path.name} {path.stat().st_size} ".encode())
-            made.update(file.read(4096))
-            file.seek(max(0, path.stat().st_size - 4096))
-            made.update(file.read())
+        made.update(f"{path.name} {_packed.content(path)} ".encode())
     return made.hexdigest()[:16]
 
 

@@ -58,11 +58,11 @@ def test_another_build_is_another_identity(folder, kind):
     """What was timed with a library is not taken for one built since (``_choices``)."""
     identity = _runtime.identity.__wrapped__
     path = folder / _runtime._file("some", kind).name
-    seen = []
-    for made in b"first", b"other", b"first and longer", b"first":
+    seen, page = [], bytes(4096)
+    for made in b"first", b"other", page + b"a" + page, page + b"b" + page, b"first":
         path.write_bytes(made)
         seen.append(identity(kind))
-    assert seen[0] == seen[3] and len(set(seen)) == 3
+    assert seen[0] == seen[4] and len(set(seen)) == 4
     # Packed it is the same library, and one for other devices does not count.
     path.with_name(f"{path.name}.xz").write_bytes(lzma.compress(b"first"))
     path.unlink()
