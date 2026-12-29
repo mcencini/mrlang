@@ -2289,8 +2289,13 @@ struct Any {
 		}
 
 #ifndef MRLANG_LINES_LIBRARY
-		if (p.listed)
-			return pass_read(f, t.place, (size_t)(samples[0] * samples[1] * samples[2]), stream());
+		if (p.listed) {
+
+			const int64_t count = samples[0] * samples[1] * samples[2];
+			const bool ordered = (t.most > 1) && (t.all == count) && !f.rowed;
+
+			return pass_read(f, t.place, (size_t)count, ordered ? t.entries : nullptr, stream());
+		}
 #endif
 
 		/* Places that nothing reaches hold zeros. */
@@ -5397,6 +5402,23 @@ extern "C" void mrlang_lines_any_given(void* any, const double* numbers, int64_t
 	a.numbers.assign(numbers, numbers + 3 * rows);
 	a.given.assign((const char* const*)arrays, (const char* const*)arrays + count);
 	a.spends = 0 != spends;
+}
+
+/* How many images `any` reads and writes, and whether each may lie at an address of its own
+ * (`mrlang_lines_any_images`) in every way that a run may go: nothing is cleared or kept in the
+ * output as a whole, and no plane is found by a distance from the first.  On a processor threads
+ * add up in outputs of their own, and most ways want the images together. */
+extern "C" int mrlang_lines_any_apart(const void* any, int64_t* images)
+{
+	const Any& a = *static_cast<const Any*>(any);
+
+	images[0] = a.plan.inputs;
+	images[1] = a.plan.outputs;
+#ifdef MRLANG_LINES_LIBRARY
+	return 0;
+#else
+	return !a.plan.clears && (a.plan.lodged < 0) && a.planes.empty() && !a.strip.any();
+#endif
 }
 
 /* Likewise where the images lie that are read, written and kept (`Any::from`), one address each or

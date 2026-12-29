@@ -157,10 +157,15 @@ template <bool Last> struct Turn {
     b = ratio(in[4], in[0]);
   }
   template <class S> MRLANG_HD void operator()(int64_t i, S *) const {
-    const cx d = p[i];
-    x[i] = x[i] + a * d;
-    if (!Last)
-      p[i] = r[i] + b * d;
+    // All reads first: a card moves none over a store, and would wait again for each.
+    const cx d = p[i], e = x[i] + a * d;
+    if (Last) {
+      x[i] = e;
+      return;
+    }
+    const cx f = r[i] + b * d;
+    x[i] = e;
+    p[i] = f;
   }
 };
 

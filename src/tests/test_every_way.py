@@ -173,7 +173,15 @@ def library(request, tmp_path_factory):
     yield lib, share, ran
     print("\nran:", dict(ran))
     if not ASKED and not NAMES and ran:
-        assert set(ran) == every, ran
+        assert set(ran) - {"apart"} == every, ran
+        assert bool(ran["apart"]) == (every is CARD), ran
+
+
+def _apart(shape) -> torch.Tensor:
+    """Images among others that nobody may touch or read."""
+    n = shape[1]
+    wide = torch.full((shape[0], n + 3, *shape[2:]), complex("nan+nanj"))
+    return wide.to(torch.complex64).narrow(1, 1, n)
 
 
 def checked(seed: int, factors: list, lib, ran: collections.Counter) -> str | None:
@@ -211,6 +219,12 @@ def checked(seed: int, factors: list, lib, ran: collections.Counter) -> str | No
             off = (got - want - (there if add else 0)).abs().max() / size
             assert off < 3e-5, (seed, name, "added" if add else "anew", float(off), op)
             assert torch.equal(x, kept), (seed, name, "wrote over its input")
+        if min(x.dim(), want.dim()) > 2:  # the images lie apart, as a shot's lines do
+            there_, onto = _apart(op.ishape), _apart(op.oshape)
+            if taken.runs_apart(there_.copy_(x), onto):
+                off = (onto - want).abs().max() / size
+                assert off < 3e-5, (seed, name, "apart", float(off), op)
+                ran["apart"] += 1
         ran[way] += 1
     return None
 

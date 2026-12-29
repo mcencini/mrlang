@@ -392,6 +392,8 @@ def plan(
         return None
     if not isinstance(normal, LinearOperator) or normal.ishape != tuple(b.shape):
         return None
+    if b.ndim < 3:  # Both Flat and a sum of Flats need a volume.
+        return None
     inner, real, weight = about_image(normal)
     if any(_lattice.stand_in(op, device) is not op for op in (normal, inner)):
         return None  # short transforms: the maps are read as they lie
@@ -1219,6 +1221,10 @@ def _flat(normal: LinearOperator, axes: Sequence[int] = (2, 1, 0)):
     found = normal.__dict__.get("_apart")
     if found is not None:  # made in this form (_encodings._stacked)
         return found if found.order[0] - found.lead in axes else None
+    # VolumeIntoPlanes requires at least three input axes. Reject a plane
+    # before walking its weights, even on a hit in the layout cache.
+    if len(normal.ishape) < 3:
+        return None
     factors, key = normal._factors(), ("flat", *axes)
     seen = _written(factors)
     kept = None if seen is None else normal._kept.get(key)

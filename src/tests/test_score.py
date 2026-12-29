@@ -35,6 +35,7 @@ void *mrlang_lines_any(const compose::Factor *f, int64_t n, int64_t *,
 int mrlang_lines_any_run() { return 1; }
 void mrlang_lines_any_given() {}
 void mrlang_lines_any_images() {}
+void mrlang_lines_any_apart() {}
 void mrlang_lines_any_drop(void *) {}
 const char *name(int k) { return found[size_t(k)].name.c_str(); }
 int many() { return int(found.size()); }

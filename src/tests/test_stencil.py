@@ -201,3 +201,59 @@ def test_complex_batched_stencil_adjoint(compiler):
     torch.testing.assert_close(result, (w.sum(1).conj() * y.T).roll(1, 1))
     with pytest.raises(ValueError, match="nonempty mapped"):
         torch.vmap(apply, in_dims=(1, None))(y[:, :0], w[0])
+
+
+@pytest.mark.parametrize("adjoint", [False, True])
+def test_nested_jvp_keeps_both_cross_terms(compiler, adjoint):
+    gen = torch.Generator().manual_seed(294)
+
+    def pair():
+        return (
+            torch.randn(3, 4, dtype=torch.complex128, generator=gen),
+            torch.randn(2, 3, 4, dtype=torch.complex128, generator=gen),
+        )
+
+    args, first, second = pair(), pair(), pair()
+
+    def apply(x, w):
+        return stencil(
+            x,
+            w,
+            [(1, -2), (-2, 1)],
+            [False, True],
+            clamp=[True, False],
+            adjoint=adjoint,
+        )
+
+    def inner(*p):
+        return torch.func.jvp(apply, p, first)[1]
+
+    result = torch.func.jvp(inner, args, second)[1]
+    want = apply(first[0], second[1]) + apply(second[0], first[1])
+    torch.testing.assert_close(result, want)
+
+
+def test_nested_jacobian_and_depth_limit(compiler):
+    x = torch.tensor([1.0, 2.0, -3.0], dtype=torch.float64)
+    w = torch.tensor([0.25, 1.0], dtype=x.dtype)
+
+    def apply(a, b):
+        return stencil(a, b, [(1,), (-1,)], [True])
+
+    def ref(a, b):
+        return b[0] * a.roll(-1) + b[1] * a.roll(1)
+
+    def cross(fn):
+        return torch.func.jacfwd(torch.func.jacfwd(fn, argnums=0), argnums=1)(x, w)
+
+    torch.testing.assert_close(cross(apply), cross(ref))
+
+    def directional(fn):
+        return lambda a: torch.func.jvp(fn, (a,), (x,))[1]
+
+    with pytest.raises(NotImplementedError, match="two nested"):
+        directional(directional(directional(lambda a: apply(a, w))))(x)
+
+    grad = torch.func.grad(lambda a: apply(a, w).sin().sum())
+    with pytest.raises(NotImplementedError, match="combined"):
+        directional(directional(grad))(x)

@@ -172,6 +172,9 @@ order of the images) and nothing about encodings.
   the place of its sample, sums up the images that add up in it, such as the slices of a slab, and writes once,
   zeros where there is no place. It is legal wherever the place of each sample is listed. One more way by its
   name, not one that the rules take.
+  Where several samples read one place, those follow each other in the launch, by the table's list of
+  the samples of each place: the place then comes from the memory once and from the cache for the
+  others. Not where the samples go along the last axis, or where some have no place.
 - **A group goes there and back in one pass along any axis** on a card: the coefficients of a basis are
   transformed, meet their matrix and are transformed back while a block holds them. Along the last axis the
   rules do that; along an outer one, where a pattern is alike along the readout, it is one more way by its
@@ -370,6 +373,14 @@ the slices and the coils of a shot. The blocks of the coils that load one slice 
 other, so that it comes from the card's memory once and from its cache for the others. The other
 passes of such parts go a coil at a time as before. It takes the working memory of all these parts,
 so a trial has it only where the memory allows.
+
+The shots of a motion encoding choose among these ways too (`_rigid._ShotLines._taken`). The first
+shot of a kind is timed, the kernel by hand among the ways, and the name of the fastest holds for
+all shots with as many coils and planes and as many lines up to a factor of two. The normal of a
+shot is written over its image. A kernel does that in place and passes do not, so their second image
+counts as memory they work in. On a card the lines of a shot are read and written where they lie
+among those of all shots, with no copy (`Composed.runs_apart`): legal where nothing is cleared or
+kept in the output as a whole. On a processor, passes take such lines only where they lie together.
 
 `_composed.ways(op, device)` lists every plan with each of these, named by both: `3d ... /
 strips`. The way by the rules comes first, and `lacking=False` leaves out what cannot run.

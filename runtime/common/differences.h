@@ -16,6 +16,7 @@
 #include "passes.h"
 
 #include <type_traits>
+#include <utility>
 
 namespace mrlang_solvers {
 
@@ -36,12 +37,22 @@ template <int D, bool Pairs = false> struct Near {
   int along; // the axis of the pairs, or -1
 
   MRLANG_HD Near() : along(-1) {}
+  /// Entry i lies `within` a run of size * stride entries along axis k.
+  MRLANG_HD void lies(int k, int64_t within, const Grid &grid) {
+    const int64_t stride = grid.stride[k], run = grid.size[k] * stride;
+    ahead[k] = within + stride < run ? stride : stride - run;
+    behind[k] = within >= stride ? -stride : run - stride;
+    mark(k, grid);
+  }
   MRLANG_HD void set(int k, int64_t at, const Grid &grid) {
     const int64_t size = grid.size[k], stride = grid.stride[k];
     ahead[k] = at + 1 < size ? stride : -at * stride;
     behind[k] = at ? -stride : (size - 1) * stride;
+    mark(k, grid);
+  }
+  MRLANG_HD void mark(int k, const Grid &grid) {
     scale[k] = real(grid.scale[k]);
-    if (Pairs && stride == 1)
+    if (Pairs && grid.stride[k] == 1)
       along = k;
   }
   /// The neighbours of entry i of x along axis k, of an array or what is read like one
@@ -190,15 +201,62 @@ template <class W, class P> struct Leaning {
 /// arrays that would read it next, which then need not wait for it.
 MRLANG_HD void put(cx *out, int64_t i, cx s) { out[i] = s; }
 struct Into {
+  struct Held {
+    cx out, dual;
+  };
   const cx *in[2];
   real c[2], d[2], of_c, of_d; // of the others and of the result, in either sum
   cx *out, *dual;
 };
-MRLANG_HD void put(const Into &to, int64_t i, cx s) {
+MRLANG_HD Into::Held held(const Into &to, int64_t i, cx s) {
   const cx a = to.in[0][i], b = to.in[1][i];
-  to.out[i] = to.of_c * s + to.c[0] * a + to.c[1] * b;
-  to.dual[i] = to.of_d * s + to.d[0] * a + to.d[1] * b;
+  return {to.of_c * s + to.c[0] * a + to.c[1] * b, to.of_d * s + to.d[0] * a + to.d[1] * b};
 }
+MRLANG_HD void keep(const Into &to, int64_t i, const Into::Held &a) {
+  to.out[i] = a.out;
+  to.dual[i] = a.dual;
+}
+MRLANG_HD void put(const Into &to, int64_t i, cx s) { keep(to, i, held(to, i, s)); }
+
+// The same for `cx *` and for what is held as halves.h says.
+MRLANG_HD cx held(cx *, int64_t, cx s) { return s; }
+MRLANG_HD void keep(cx *out, int64_t i, cx a) { out[i] = a; }
+template <class W> MRLANG_HD typename W::Held held(const W &out, int64_t, cx s) {
+  return out.held(s);
+}
+template <class W> MRLANG_HD void keep(const W &out, int64_t i, typename W::Held a) {
+  out.keep(i, a);
+}
+
+#if defined(__CUDACC__) || defined(MRLANG_CARD_ON_HOST) // the tests'
+#define MRLANG_LATER
+#endif
+/// The N results of an entry, result k at i + k n.  A card stores them behind the last one:
+/// its compiler moves no load over a store that may be to the same place, so each result
+/// stored at once would make a thread wait for memory once more.  A processor stores them
+/// at once, in vector code.
+template <int N, class To> struct Results {
+  const To &to;
+  int64_t i, n;
+#ifdef MRLANG_LATER
+  decltype(held(std::declval<const To &>(), 0, cx())) kept[N];
+#endif
+  MRLANG_HD Results(const To &to, int64_t i, int64_t n) : to(to), i(i), n(n) {}
+  MRLANG_HD void operator()(int k, cx s) {
+#ifdef MRLANG_LATER
+    kept[k] = held(to, i + k * n, s);
+#else
+    keep(to, i + k * n, held(to, i + k * n, s));
+#endif
+  }
+  MRLANG_HD void done() const {
+#ifdef MRLANG_LATER
+    MRLANG_UNROLL
+    for (int k = 0; k < N; ++k)
+      keep(to, i + k * n, kept[k]);
+#endif
+  }
+};
 /// run(where to), in one kernel for both: a card's `Into` without a `dual` is an array.  Both
 /// are written out, for a condition beside each store takes up to 85 registers more.
 template <class Run> MRLANG_HD void written(cx *out, const Run &run) { run(out); }
@@ -332,6 +390,7 @@ template <class Z> struct Together {
 template <int D, bool X, bool V, class More, class W, bool Second = true> struct Lift {
   static constexpr int Rank = D, Out = 0;
   static constexpr bool Paired = !Second, Strains = Second;
+  static constexpr int ALL = D + (Second ? D * (D + 1) / 2 : 0);
   const cx *x, *v;
   real a, b;
   More more;
@@ -339,7 +398,9 @@ template <int D, bool X, bool V, class More, class W, bool Second = true> struct
   int64_t n;
   template <class S, bool Pairs>
   MRLANG_HD void operator()(int64_t i, const Near<D, Pairs> &near, S *) const {
-    made(i, near, [&](int k, cx s) { out.put(i + k * n, s); });
+    Results<ALL, W> results(out, i, n);
+    made(i, near, [&](int k, cx s) { results(k, s); });
+    results.done();
   }
   /// put(k, the entry of direction or strain k)
   template <bool Pairs, class F>
@@ -375,12 +436,17 @@ template <class P> struct Tangent {
   bool rest, apart;
   int64_t n;
 
-  template <int N> MRLANG_HD void group(int64_t i, cx *b) const {
-    cx a[N];
+  /// The point's N numbers of a place.
+  template <int N> MRLANG_HD void read(int64_t i, cx *a) const {
+    MRLANG_UNROLL
+    for (int k = 0; k < N; ++k)
+      a[k] = point[i + k * n];
+  }
+  /// b, where the point is a.
+  template <int N> MRLANG_HD void group(int64_t i, const cx *a, cx *b) const {
     real m = 0, d = 0;
     MRLANG_UNROLL
     for (int k = 0; k < N; ++k) {
-      a[k] = point[i + k * n];
       m += a[k].x * a[k].x + a[k].y * a[k].y;
       d += a[k].x * b[k].x + a[k].y * b[k].y;
     }
@@ -390,7 +456,7 @@ template <class P> struct Tangent {
     for (int k = 0; k < N; ++k)
       b[k] = bend(b[k], a[k]);
   }
-  template <int N> MRLANG_HD void apply(int64_t i, cx *b) const {
+  template <int N> MRLANG_HD void apply(int64_t i, const cx *a, cx *b) const {
     if (t <= 0) { // the derivative of nothing taken off is all of it
       MRLANG_UNROLL
       for (int k = 0; rest && k < N; ++k)
@@ -398,10 +464,10 @@ template <class P> struct Tangent {
       return;
     }
     if (!apart)
-      return group<N>(i, b);
+      return group<N>(i, a, b);
     MRLANG_UNROLL
     for (int k = 0; k < N; ++k)
-      group<1>(i + k * n, b + k);
+      group<1>(i + k * n, a + k, b + k);
   }
   /// Whether it is one of `count` numbers a place, each `n` entries from the next.
   static bool fits(const Layout &l, int64_t n, int count) {
@@ -424,15 +490,18 @@ template <class P> struct Tangent {
 /// A Lift and the derivatives applied to it, in one pass: nobody else sees it before.
 template <class L, class P> struct Derived {
   static constexpr int Rank = L::Rank, Out = 0;
-  static constexpr int STRAINS = Rank * (Rank + 1) / 2, ALL = Rank + (L::Strains ? STRAINS : 0);
+  static constexpr int ALL = L::ALL, STRAINS = ALL - Rank;
   L lift;
   Tangent<P> one, two;
   template <class S> MRLANG_HD void operator()(int64_t i, const Near<Rank> &near, S *) const {
-    cx b[ALL];
-    lift.made(i, near, [&](int k, cx s) { b[k] = s; });
-    one.template apply<Rank>(i, b);
+    cx a[ALL], b[ALL]; // the points beside the neighbours: one wait for both
+    one.template read<Rank>(i, a);
     if constexpr (L::Strains)
-      two.template apply<STRAINS>(i, b + Rank);
+      two.template read<STRAINS>(i, a + Rank);
+    lift.made(i, near, [&](int k, cx s) { b[k] = s; });
+    one.template apply<Rank>(i, a, b);
+    if constexpr (L::Strains)
+      two.template apply<STRAINS>(i, a + Rank, b + Rank);
     MRLANG_UNROLL
     for (int k = 0; k < ALL; ++k)
       lift.out.put(i + k * lift.n, b[k]);
@@ -455,14 +524,16 @@ template <int D, bool Field, class W = Whole, class To = cx *> struct Drop {
   MRLANG_HD void operator()(int64_t i, const Near<D, Pairs> &near, S *) const {
     written(out, [&](const auto &to) {
       if constexpr (Field) {
+        Results<D, std::decay_t<decltype(to)>> results(to, i, n);
         MRLANG_UNROLL
         for (int l = 0; l < D; ++l) {
           cx s = w[i + l * n];
           MRLANG_UNROLL
           for (int k = 0; k < D; ++k)
             s = s + (k == l ? real(1) : HALF_ROOT) * back(i, near, D + pair_at(D, k, l), k);
-          put(to, i + l * n, s);
+          results(l, s);
         }
+        results.done();
       } else {
         cx s = {0, 0};
         MRLANG_UNROLL
@@ -481,6 +552,7 @@ template <int D, class Z, class To = cx *> struct PullField {
   To out;
   template <class S> MRLANG_HD void operator()(int64_t i, const Near<D> &near, S *) const {
     written(out, [&](const auto &to) {
+      Results<D, std::decay_t<decltype(to)>> results(to, i, z1.n);
       MRLANG_UNROLL
       for (int l = 0; l < D; ++l) {
         cx s = z1(i, l);
@@ -490,8 +562,9 @@ template <int D, class Z, class To = cx *> struct PullField {
           s = s + (k == l ? real(1) : HALF_ROOT) * near.scale[k] *
                       (z2(i + near.behind[k], at) - z2(i, at));
         }
-        put(to, i + l * z1.n, s);
+        results(l, s);
       }
+      results.done();
     });
   }
 };
