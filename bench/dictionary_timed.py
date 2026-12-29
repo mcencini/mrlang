@@ -18,7 +18,7 @@ from bench.dictionary_tiles import signals
 def build(folder):
     f = compile_cpu(folder, __file__).adaptive
     p = ctypes.c_void_p
-    f.argtypes = [p] * 4 + [ctypes.c_int] * 7 + [ctypes.c_double] * 2 + [p] * 2
+    f.argtypes = [p] * 4 + [ctypes.c_int] * 8 + [ctypes.c_double] * 2 + [p] * 3
     f.restype = ctypes.c_int
     return f
 
@@ -39,7 +39,7 @@ def ms(start):
     return (perf_counter_ns() - start) * 1e-6
 
 
-def match(f, d, table, x, cap, batch, *, fixed=False):
+def match(f, d, table, x, cap, batch, *, fixed=False, refine=False, audit=None):
     start = perf_counter_ns()
     rows, norms, unit, limits = table
     components = 64 if x.is_complex() else 32
@@ -65,6 +65,7 @@ def match(f, d, table, x, cap, batch, *, fixed=False):
         raise ValueError("unexpected timed fixture")
     index = torch.empty(x.shape[1], dtype=torch.int32)
     width = torch.empty_like(index)
+    counts = (ctypes.c_int64 * 2)() if audit is not None else None
     inputs = split(x.mT)
     for i in range(0, len(index), batch):
         part = inputs[i : i + batch]
@@ -80,11 +81,15 @@ def match(f, d, table, x, cap, batch, *, fixed=False):
             2 if three else rows.dtype == torch.bfloat16,
             cap,
             fixed,
+            refine,
             *limits,
             index[i:].data_ptr(),
             width[i:].data_ptr(),
+            counts,
         ):
             raise ValueError("unsupported fixture")
+    if audit is not None:
+        audit.update(extra_scans=counts[0], survivor_groups=counts[1])
     fallback = index < 0
     before = perf_counter_ns()
     if fallback.any():
