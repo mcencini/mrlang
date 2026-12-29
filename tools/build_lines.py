@@ -272,7 +272,7 @@ def host(
         for level in target.levels:
             flags = ["-O3", "-std=c++17", "-DMRLANG_LINES_LIBRARY"]
             flags += ["-ffp-contract=fast", "-fno-math-errno", "-Wno-psabi"]
-            flags += ["-fopenmp-simd"]  # loops over lanes (turns.cuh)
+            flags += ["-fopenmp-simd"]  # loops over lanes
             flags += ["-I", str(lines)]
             flags += _level_flags(level, zig=target.name == "macos-arm64")
             if target.suffix == ".dll":
@@ -478,7 +478,6 @@ def main() -> None:
         if args.callbacks or args.dx:  # of our own transform as well
             own = (
                 '"grid.cuh"',
-                '"turns.cuh"',
                 '"columns.cuh"',
                 '"wavelet.cuh"',
                 ACQUIRED,

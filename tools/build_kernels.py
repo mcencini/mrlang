@@ -840,7 +840,6 @@ def catalog() -> list[mr.LinearOperator]:
                 image = (n,) * ndim
                 C = mr.Coils(c(2, *image), (*lead, *image), storage=storage)
                 ops += _lattice.forms(C, ndim)
-    ops.append(_turned((2, 2, 2)))
     for storage in (None, torch.bfloat16):
         ops += [_series(storage, own, m) for own in (False, True) for m in (None, r, c)]
         ops += [_series(storage, True, m, True) for m in (r, c)]
@@ -985,20 +984,6 @@ def _lined(storage=None, kernels=False, scaled=False, across=False) -> list:
     return [A, A.H, A.H @ A]
 
 
-def _turned(shape) -> mr.LinearOperator:
-    """A volume moved and turned (runtime/cuda/lines/turns.cuh): one form for every
-    pose, and for the way back, which is a ramp too."""
-    from mrlang._linop import Ramp
-    from mrlang._rigid import SHEAR_AXES
-
-    moves, T = torch.zeros(5, 3, dtype=torch.float64), None
-    for numbers, axis in zip(moves, SHEAR_AXES, strict=True):
-        F = mr.FFT(shape, axes=(2 - axis,), centred=False)
-        leg = F.H @ Ramp(shape, numbers, 2 - axis) @ F
-        T = leg if T is None else leg @ T
-    return T
-
-
 def grid_catalog() -> list[mr.LinearOperator]:
     """Volumes with samples off the grid (``_gridded``): forward, adjoint and normal, of
     maps, given in full or as k-space kernels, of images of their own, with a temporal
@@ -1098,13 +1083,7 @@ def boundary_catalog(ops) -> list[mr.LinearOperator]:
 
 def line_catalog() -> list[mr.LinearOperator]:
     """Products that are line kernels alone: nothing else stands in for them."""
-    from mrlang import _rigid
-
-    # A volume in its pose from images with a phase and a basis, and back onto them;
-    # and what both change by, or give against a second one, by the pose.
-    pairs = (_rigid.TANGENT, _rigid.GRADIENT)
-    ops = [_rigid.turning(way, True) for way in (_rigid.FORWARD, _rigid.ADJOINT)]
-    ops += [_rigid.turning(way, on) for way in pairs for on in (False, True)]
+    ops = []
     # The lines a scan acquired, of maps and transforms taken along the others alone.
     for across in (False, True):
         for storage in (None, torch.bfloat16):

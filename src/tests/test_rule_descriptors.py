@@ -33,7 +33,7 @@ from mrlang._linop import (
     _simplest,
     form,
 )
-from mrlang._rigid import FORWARD, GRADIENT, turning
+from mrlang._rigid import _DualRamp
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 
@@ -171,8 +171,13 @@ def examples():
         transform((3,), spatial, fine, [torch.ones(n) for n in spatial], 6)
     )
     yield "grid", gridded, False, True  # separate Gridded rule
-    yield "turn", turning(FORWARD, False), False, True  # separate Legs rule
-    yield "dual", turning(GRADIENT, False), False, True
+    numbers, shear = torch.zeros(3, dtype=torch.float64), FFT(spatial, 2, centred=False)
+    turn = shear.H @ Ramp(spatial, numbers, 2) @ shear
+    yield "turn", turn, False, False  # for the general passes (compose.h)
+    pair = (2, *spatial)
+    shear = FFT(pair, 3, centred=False)
+    dual = shear.H @ _DualRamp(pair, numbers, numbers, 3, True) @ shear
+    yield "dual", dual, False, False
     yield "rank4", FFT((2, 4, 6, 8), (0, 1, 2, 3)), True, False
     yield "inverse", FFT(spatial, 1, inverse=True), True, True
 

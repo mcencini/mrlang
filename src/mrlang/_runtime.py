@@ -1137,20 +1137,16 @@ def _adders(device) -> list:
 
 
 @contextlib.contextmanager
-def adding(device, spend: bool = False):
-    """Kernels in here that can add their answer to what the output holds.
-    ``spend``: they may write over their input as well, which saves the passes of a
-    turned volume one of their own."""
+def adding(device):
+    """Kernels in here that can add their answer to what the output holds."""
     libs = _adders(device)
     for lib in libs:
         lib.mrlang_lines_tune(6, 1)
-        lib.mrlang_lines_tune(8, int(spend))
     try:
         yield
     finally:
         for lib in libs:
             lib.mrlang_lines_tune(6, 0)
-            lib.mrlang_lines_tune(8, 0)
 
 
 def can_add(device) -> bool:
@@ -1525,8 +1521,7 @@ def _line_kernel(text: str, plain, libraries=None, prepare=None):
     run.keeps = plain  # what `lines` points at
     # The others do not know the question, and would run.
     knows = all(lib.mrlang_lines_tune(9, 0) >= 0 for lib, _ in found)
-    answers = "mri.ramp" in text or "mri.fold" in text  # turns.cuh, fold.cu
-    run.in_place = in_place if answers and knows else None
+    run.in_place = in_place if "mri.fold" in text and knows else None  # fold.cu
     return run
 
 

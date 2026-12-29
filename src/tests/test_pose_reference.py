@@ -2,7 +2,7 @@
 
 Run ``python test_pose_reference.py`` to check the reference without MRLang,
 Torch, an FFT library or a compiler. The native integration test additionally
-needs the project's normal card-on-host line-kernel setup.
+needs a lines library with the general passes.
 """
 
 import cmath
@@ -188,24 +188,11 @@ def test_reference_adjoint_and_gradient():
         assert any(abs(value) > 1e-4 for value in g[1])
 
 
-def test_card_pose_gradient_against_spatial_matrix(tmp_path, monkeypatch):
+def test_pose_gradient_against_spatial_matrix():
     import pytest
     import torch
     from mrlang import _rigid as rigid
-    from test_frontend import _host_line_kernel
 
-    op = rigid.turning(rigid.GRADIENT, False)
-    made = _host_line_kernel(op, tmp_path)
-    if made is None:
-        pytest.skip("needs the compiler (build/compiler/mrlang-opt) and c++")
-    fn, weights = made
-    named = rigid._named(op, weights)
-
-    def run(*args, instead):
-        assert not instead
-        return fn(*args) == 0
-
-    monkeypatch.setattr(rigid, "_kernel", lambda *_: (run, named))
     # Seed locally rather than depend on the suite's global Torch RNG state.
     for seed in (385, 92817):
         p, moved, v = inputs(GRID, seed)
@@ -217,7 +204,9 @@ def test_card_pose_gradient_against_spatial_matrix(tmp_path, monkeypatch):
         want, sums = from_moved(moved64, v64, GRID, params.tolist())
         expected_moved = pose(moved64, GRID, p, adjoint=True)
         found = torch.zeros(5, 3, dtype=torch.float64)
-        assert rigid._turned(-params.flip(0), GRID, rigid.GRADIENT, work, by=found)
+        at = -params.flip(0), GRID, rigid.GRADIENT, work
+        if not rigid._by_passes(*at, by=found):
+            pytest.skip("a library without these passes (tools/build_lines.py)")
         errors = (
             relative(work[0].flatten().tolist(), expected_moved),
             relative(work[1].flatten().tolist(), want),

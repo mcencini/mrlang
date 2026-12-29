@@ -3,8 +3,8 @@
 Ported from bartorch: the five Fourier shears of ``linop/_rigid.py``, the
 encodings with coils that stay (``tools/_motion/_shots.py``, ``ShotSense``) and
 with coils that move with the object (``rigid_encoding``), and their
-conventions.  The passes are kernels that the compiler writes (``turning``), and so is
-what reads the lines of a shot (``_line_product``).
+conventions.  The passes are the general ones (runtime/common/compose.h); what reads the
+lines of a shot is a kernel that the compiler writes (``_line_product``).
 """
 
 from __future__ import annotations
@@ -17,7 +17,6 @@ import threading
 import time
 import weakref
 from collections.abc import Sequence
-from contextlib import nullcontext
 
 import torch
 import torch.autograd.forward_ad as fwAD
@@ -231,12 +230,16 @@ def _written(A: LinearOperator, x: torch.Tensor, out: torch.Tensor) -> bool:
     return bool(run(*(ctypes.c_int64(v) for v in args), instead=False))
 
 
+def _placed(at: int, shape, strides) -> list[int]:
+    """An array as a kernel is handed it."""
+    return [at, at, 0, *shape, *strides]
+
+
 class _DualRamp(Ramp):
     """``Ramp`` for pairs ``(2, z, y, x)``, an image and its change where the numbers
     change by ``by``; or with ``gathers`` for two images whose product is
-    differentiated by the numbers, the derivatives added to ``by`` (``mri.dual_ramp``),
-    or by the general passes to row ``row`` of what they are told
-    (``_composed.Composed.between``).
+    differentiated by the numbers, the derivatives added to ``by`` (``mri.dual_ramp``):
+    row ``row`` of what the passes are told (``_composed.Composed.between``).
     """
 
     def __init__(self, shape, numbers, by, axis: int, gathers: bool, row=0) -> None:
@@ -253,143 +256,11 @@ class _DualRamp(Ramp):
         )
 
 
-class _Row(Multiply):
-    """A number for each of several images."""
-
-    def __init__(self, weights: torch.Tensor, ishape) -> None:
-        self._shared = tuple(range(1, weights.dim()))
-        super().__init__(weights, ishape)
-
-
-def turning(what: int, images: bool) -> LinearOperator:
-    """The passes as one product, for its kernel: any numbers, any sizes, any poses.
-    ``images``: with a row of a basis and a phase between the volume and the images
-    ``([K,] [2,] z, y, x)``, in front of it, or behind it on the way back."""
-    grid = (2, 2, 2) if what in (FORWARD, ADJOINT) else (2, 2, 2, 2)
-    T, lead = None, len(grid) - 3
-    for axis in SHEAR_AXES:
-        numbers, along = torch.zeros(3, dtype=torch.float64), lead + 2 - axis
-        ramp = Ramp(grid, numbers, along)
-        if lead:
-            by = torch.zeros(3, dtype=torch.float64)
-            ramp = _DualRamp(grid, numbers, by, along, what == GRADIENT)
-        F = FFT(grid, axes=(along,), centred=False)
-        leg = F.H @ ramp @ F
-        T = leg if T is None else leg @ T
-    if not images:
-        return T
-    phase = Multiply(torch.ones(2, 2, 2, dtype=torch.complex64), grid)
-    row = torch.ones(2, *[1] * len(grid), dtype=torch.complex64)
-    E = phase @ _Row(row, grid).H
-    return E.H @ T if what in (ADJOINT, GRADIENT) else T @ E
-
-
-def _named(op: LinearOperator, weights: list) -> list:
-    """What each of a kernel's weights stands for: the numbers of a pass or their
-    change, the phase, the row of the basis."""
-    ramps = [f for f in reversed(op._factors()) if isinstance(f, Ramp)]  # as they act
-    order = {id(f.numbers): ("numbers", j) for j, f in enumerate(ramps)}
-    order |= {id(f.by): ("by", j) for j, f in enumerate(ramps) if hasattr(f, "by")}
-    return [order.get(id(w), ("row" if w.dim() > 3 else "phase", 0)) for w in weights]
-
-
-@functools.cache
-def _kernel(what: int, images: bool, kind: str):
-    """The kernel that the compiler writes for them (runtime/cuda/lines/turns.cuh), and
-    where among its arguments the numbers, their change, the phase and the row are;
-    None where there is none."""
-    op = turning(what, images)
-    text, weights = form(op, device=kind)
-    make = _runtime._line_kernel if kind == "cuda" else _runtime._panel_kernel
-    run = make(text, None)
-    return None if run is None else (run, _named(op, weights))
-
-
-def _placed(at: int | None, shape, strides) -> list[int]:
-    """An array as a kernel is handed it."""
-    return [at or 0, at or 0, 0, *shape, *strides]
-
-
-def _stacked(at, grid, K: int | None, pair: tuple | None = None) -> list[int]:
-    """Volumes ``([K,] [2,] z, y, x)`` that lie one after the other; the two of a pair
-    anywhere (``pair``: the address of the second, or None where only one is)."""
-    nz, ny, nx = grid
-    shape, strides = [nz, ny, nx], [ny * nx, nx, 1]
-    if pair is not None:
-        there = pair[0] is not None
-        shape.insert(0, 1 + there)
-        strides.insert(0, (pair[0] - at) // 8 if there else 0)
-    if K is not None:
-        shape.insert(0, K)
-        strides.insert(0, nz * ny * nx)
-    return _placed(at, shape, strides)
-
-
-def _turned(
-    numbers: torch.Tensor,  # (5, 3) in the order the passes act, where the images are
-    grid,
-    what: int,
-    work: Sequence[torch.Tensor],
-    load: Sequence[torch.Tensor | None] = (),
-    add: Sequence[torch.Tensor | None] = (),
-    basis: torch.Tensor | None = None,
-    phase: torch.Tensor | None = None,
-    by: torch.Tensor | None = None,
-) -> bool:
-    """The passes over one volume, or over two, by the compiler's kernel; False where
-    there is none, or it does not take a length, and nothing was done.
-
-    ``work``: the volumes, moved in place.  ``load``: images they start from;
-    ``add``: images that the result is added to instead.  Of two, ``load`` may lack the
-    second, which is zero, and ``add`` the first, which is then lost.  ``basis``
-    ``(K)`` and ``phase`` lie between these images and the volumes.  ``by``: how the
-    numbers change, or where the derivatives by them are added, ``(5, 3)`` both."""
-    device, two = work[0].device, len(work) == 2
-    ends = load if what in (FORWARD, TANGENT) else add
-    images = any(v is not None for v in ends)
-    dressed = images and (basis is not None or phase is not None)
-    found = _kernel(what, dressed, device.type)
-    if found is None:
-        return False
-    run, named = found
-    at = [v.data_ptr() for v in work]
-    far = [None if v is None else v.data_ptr() for v in ends]
-    volume = _stacked(at[0], grid, None, (at[1],) if two else None)
-    other = volume
-    if images:
-        K = (1 if basis is None else basis.numel()) if dressed else None
-        if not two:
-            other = _stacked(far[0], grid, K)
-        elif what == TANGENT:
-            other = _stacked(far[0], grid, K, (far[1],))
-        else:
-            other = _stacked(far[1], grid, K, (None,))
-    weights = []
-    one = torch.ones(1, dtype=torch.complex64, device=device)
-    row = one if basis is None else basis.conj().resolve_conj()
-    for name, j in named:
-        if name in ("numbers", "by"):
-            t = numbers if name == "numbers" else by
-            weights += _placed(t.data_ptr() + 24 * j, [3], [1])
-        elif name == "phase":
-            at = None if phase is None else phase.data_ptr()
-            weights += _placed(at, grid, [grid[1] * grid[2], grid[2], 1])
-        else:
-            ones = [1] * (3 + two)
-            weights += _placed(row.data_ptr(), [row.numel(), *ones], [1, *ones])
-    back = what in (ADJOINT, GRADIENT)
-    args = [*volume, *weights, *other] if back else [*other, *weights, *volume]
-    args = [ctypes.c_int64(v) for v in args]
-    adds = _runtime.adding(device, spend=True) if back and images else nullcontext()
-    with adds:
-        return bool(run(*args, instead=False))
-
-
 @functools.lru_cache(maxsize=256)
 def _planned(grid, what: int, K: int | None, phased: bool, moves, device):
     """The passes ``moves`` of a turned volume, or of two, put together once for any
     numbers, basis and phase (``_composed.Composed.given``); None where there are none.
-    On the way back E.H T rather than T E, as in ``turning``."""
+    On the way back E.H T rather than T E."""
     pair, back = what in (TANGENT, GRADIENT), what in (ADJOINT, GRADIENT)
     lead = (2,) if pair else ()
     steps, whole = [], (*lead, *grid)  # as they act
@@ -417,9 +288,25 @@ def _planned(grid, what: int, K: int | None, phased: bool, moves, device):
 
 
 def _by_passes(
-    numbers, grid, what: int, work, load=(), add=(), basis=None, phase=None, by=None
-):
-    """``_turned`` by the general passes (runtime/common/compose.h)."""
+    numbers: torch.Tensor,  # (5, 3) in the order the passes act, where the images are
+    grid,
+    what: int,
+    work: Sequence[torch.Tensor],
+    load: Sequence[torch.Tensor | None] = (),
+    add: Sequence[torch.Tensor | None] = (),
+    basis: torch.Tensor | None = None,
+    phase: torch.Tensor | None = None,
+    by: torch.Tensor | None = None,
+) -> bool:
+    """The passes over one volume, or over two, by the general ones
+    (runtime/common/compose.h); False where these do not take a length, and nothing was
+    done.
+
+    ``work``: the volumes, moved in place.  ``load``: images they start from;
+    ``add``: images that the result is added to instead.  Of two, ``load`` may lack the
+    second, which is zero, and ``add`` the first, which is then lost.  ``basis``
+    ``(K)`` and ``phase`` lie between these images and the volumes.  ``by``: how the
+    numbers change, or where the derivatives by them are added, ``(5, 3)`` both."""
     back, numbers = what in (ADJOINT, GRADIENT), numbers.to("cpu", torch.float64)
     ends = add if back else load
     ends = ends if any(v is not None for v in ends) else ()
@@ -491,15 +378,14 @@ def _backwards(passes: torch.Tensor) -> torch.Tensor:
 
 
 def _move(numbers: torch.Tensor, grid, what: int, work, **more) -> None:
-    """``_turned``, or where no kernel takes the product (a length with a prime factor
-    above 31 on a card) the same step by step, with arrays for every step."""
+    """``_by_passes``, or where these do not take the product (a length with a prime
+    factor above 31 on a card) the same step by step, with arrays for every step."""
     if _by_passes(numbers, grid, what, work, **more):
         return
     numbers = numbers.contiguous().to(work[0].device)
     if what == TANGENT:
         more["by"] = more["by"].contiguous().to(numbers.device)
-    if not _turned(numbers, grid, what, work, **more):
-        _stepped(numbers, what, work, **more)
+    _stepped(numbers, what, work, **more)
 
 
 def _stepped(

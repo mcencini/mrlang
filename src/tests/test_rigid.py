@@ -423,8 +423,8 @@ def test_a_turn_about_one_axis_has_fewer_passes(w, device):
 
 @pytest.mark.parametrize("dressed", ["", "basis", "phase", "both"])
 @pytest.mark.parametrize("what", range(4))
-def test_the_compilers_passes(what, dressed, device):
-    """The kernels that the compiler writes, against the same step by step."""
+def test_the_passes_of_a_pose(what, dressed, device):
+    """The general passes, against the same step by step."""
     shape = SHAPE if device == "cpu" else (12, 24, 36)
     turns, shifts = poses()
     numbers = shear_passes(turns[1], shifts[1], shape, VOXEL).to(device)
@@ -443,7 +443,7 @@ def test_the_compilers_passes(what, dressed, device):
         if given:
             given |= {"basis": basis, "phase": phase}
         answers = []
-        for run in (_rigid._stepped, _rigid._turned, _rigid._by_passes):
+        for run in (_rigid._stepped, _rigid._by_passes):
             work = [cplx(*shape, seed=1 + j).to(device) for j in range(1 + two)]
             kept = {
                 k: [_copied(v) for v in at] if k in ("load", "add") else at
@@ -453,12 +453,11 @@ def test_the_compilers_passes(what, dressed, device):
             at = (numbers, what) if run is _rigid._stepped else (numbers, shape, what)
             done = run(*at, work, **kept, **({"by": by} if two else {}))
             if done is False:
-                pytest.skip("a library without these kernels (tools/build_lines.py)")
+                pytest.skip("a library without these passes (tools/build_lines.py)")
             seen = [v for v in kept.get("add", ()) if v is not None] or work
             answers.append([*seen, *([by] if what == _rigid.GRADIENT else [])])
-        for other in answers[1:]:
-            for written, stepped in zip(other, answers[0], strict=True):
-                assert rel(written, stepped) < 2e-6
+        for written, stepped in zip(*answers, strict=True):
+            assert rel(written, stepped) < 2e-6
 
 
 def _copied(v):
