@@ -932,7 +932,7 @@ static bool from_where_it_lies(const AnyLine<AX>& op, const Geom& m, unsigned P,
 template <int AX>
 static bool round_trip(const AnyLine<AX>& op, const List& middle, const Geom& m, unsigned P, size_t rows)
 {
-	const size_t T = shared_panel(P, m.nx, rows), across = (m.nx + T - 1) / T;
+	const size_t T = std::min(m.nx, std::max((size_t)16, (size_t)65536 / P / 8 * 8)), across = (m.nx + T - 1) / T;
 
 	over_threads(rows * across, [&](size_t begin, size_t end) {
 
@@ -1491,9 +1491,6 @@ struct Any {
 			return items;
 		};
 
-		if (0 == plan.work)
-			return;
-
 		/* Only passes that fold gain from more items at once.  Else a strip is as wide as the
 		 * cache allows, so that more of what lies in a row is read in a row. */
 		bool folds = false;
@@ -1501,19 +1498,29 @@ struct Any {
 		for (const compose::Pass& p : plan.parts[0].passes)
 			folds = folds || compose::detail::Maker::picks(p.kind);
 
+		/* Passes that keep nothing between them read and write what the others do: coils of
+		 * an image that a cache then holds. */
+		const auto size = [](const compose::Triple& n) { return n[0] * n[1] * n[2]; };
+		const int64_t kept = (plan.work > 0) ? plan.work : (folds || (plan.parts.size() < 2)) ? 0 : size(plan.input) + size(plan.output);
+
+		if (0 == kept)
+			return;
+
 		const int64_t together = folds ? most(compose::groups(plan, (int64_t)plan.parts.size())) : 1;
 		const int64_t part = folds ? 4 : 1;
-		int64_t held = together * plan.work, many = 1;
+		/* Of such passes all threads end together. */
+		const int64_t wanted = ((plan.work > 0) ? 2 : 1) * threads;
+		int64_t held = together * kept, many = 1;
 		compose::Strip cut;
 
 		for (int d = 0; d < 3; d++) {
 
-			const int64_t of = compose::detail::unmixed(plan, d), least = (2 == d) ? MRLANG_LINES_RUN : 1;
+			const int64_t of = compose::detail::unmixed(plan, d), least = (2 != d) ? 1 : (plan.work > 0) ? MRLANG_LINES_RUN : 16;
 
-			if ((of <= least) || ((((2 == d) ? 1 : part) * held <= fits) && (many >= 2 * threads)))
+			if ((of <= least) || ((((2 == d) ? 1 : part) * held <= fits) && (many >= wanted)))
 				continue;
 
-			const int64_t n = std::max(least, std::min(of * fits / part / held, of * many / (2 * threads)) / least * least);
+			const int64_t n = std::max(least, std::min(of * fits / part / held, of * many / wanted) / least * least);
 
 			cut.of[d] = of;
 			cut.n[d] = n;
@@ -1521,9 +1528,9 @@ struct Any {
 			held = held / of * n;
 		}
 
-		const int64_t one = std::max(cut.held(plan.work), (int64_t)1);
+		const int64_t one = std::max(cut.held(kept), (int64_t)1);
 
-		if ((many < 2 * threads) || (one > fits))
+		if ((many < wanted) || (one > fits))
 			return;
 
 		strip = cut;

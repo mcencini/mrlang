@@ -816,6 +816,30 @@ struct AnyRound {
 	MRLANG_DEVICE void go(const AnyRound& b, size_t i) { line.go(b.line, i); mid.go(b.mid, i); }
 };
 
+/* The weights of a line along an outer axis, stored as K says: one place and a step.  With the
+ * three places of each frequency the block had 512 bytes to read back from the stack. */
+struct Stepping {
+
+	size_t g;
+	unsigned s;
+
+	MRLANG_DEVICE size_t operator+(unsigned k) const { return g + (size_t)k * s; }
+};
+
+template <unsigned K>
+struct KnownStepping {
+
+	const char* w;
+
+	MRLANG_DEVICE cplx mid(size_t g, cplx v) const
+	{
+		if constexpr (compose::AS_IT_IS == K)
+			return v;
+		else
+			return weighed(v, w, g, K);
+	}
+};
+
 /* `turned_block` of lines.cuh with the ways that weights are stored asked outside the loops. */
 template <int AX, class L>
 MRLANG_DEVICE void any_round_block(const Geom& m, L l, const cplx* table, const AnyRound<AX>& op, unsigned T, cplx* smem,
@@ -841,7 +865,18 @@ MRLANG_DEVICE void any_round_block(const Geom& m, L l, const cplx* table, const 
 
 	/* The places are those of the frequencies in their natural order, which a centred
 	 * transform has with a sign that the one back takes away. */
-	if (!known_round(tile, Q, T, l, turns, filled, 0, live, tid, nthreads, start, op.mid)) {
+	const List& w = op.mid.w;
+
+	if (!by_weight(w, [&](auto known) { return KnownStepping<decltype(known)::value>{ w.f0.w + (ptrdiff_t)op.mid.item * w.f0.step }; },
+			[&](const auto& known) {
+
+				const auto along = [&](unsigned c) {
+
+					return Stepping{ (size_t)row * ((0 == AX) ? w.f0.s1 : w.f0.s0) + (size_t)(x0 + c) * w.f0.s2, (0 == AX) ? w.f0.s0 : w.f0.s1 };
+				};
+
+				there_and_back(tile, Q, T, l, turns, filled, 0, live, tid, nthreads, along, known);
+			})) {
 
 		forward(tile, Q, T, l, turns, filled, tid, nthreads);
 

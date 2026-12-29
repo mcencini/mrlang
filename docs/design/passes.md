@@ -130,10 +130,16 @@ order of the images) and nothing about encodings.
   readout is one of the first axes, strips of it. A card keeps the whole transform where three trips
   through a volume take the place of four (`planned`). That weights are alike along an axis is known
   from how they were given, before and after they were written out for a kernel (`Spread`, `_linop.py`).
+- **There and back is one pass** along any axis. A transform, a few weights and its adjoint take one trip
+  through the memory: along the last axis within the array between two other passes (`INNER`), along the
+  others from any array to any (`ROUND`). A pattern that is alike along the last axis so takes three trips a
+  coil in place of four, one that varies along a single axis one in place of two.
 - **Strips.** Where no pass mixes an axis, all passes can do some places of it before the next ones.
   On a processor a thread does that with as many places as its cache holds the arrays of. The arrays
   are then as small as a strip: 3.8 MiB for 18.8 of a coil image of 96 x 160 x 160 transformed along
   two axes.
+
+  Passes that keep no array between them go strip by strip too, for all coils of one image.
 
   The normal operator of a regular pattern, 8 coils, 96 x 160 x 160, 4 threads, ms, beside the kernel
   written for it (`fold.cuh`), and the passes before these rules:

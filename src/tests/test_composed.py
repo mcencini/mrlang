@@ -787,8 +787,7 @@ def test_transforms_with_nothing_between_that_differs(some, library, monkeypatch
 
 @pytest.mark.parametrize("readout", range(3))
 def test_a_pattern_alike_along_the_readout(readout, library, monkeypatch):
-    """Its transform is left out, before and after a kernel had the weights written out,
-    unless three trips do the whole volume and four would be needed without it."""
+    """Its transform is left out, before and after a kernel had the weights written out."""
     g = torch.Generator().manual_seed(readout)
     grid = (16, 128, 20)
     maps = torch.randn(2, *grid, dtype=torch.complex64, generator=g)
@@ -800,8 +799,7 @@ def test_a_pattern_alike_along_the_readout(readout, library, monkeypatch):
         assert _checked(5, library[0], monkeypatch, factors=factors) is None
         op = _Compose(list(reversed(factors)), simple=True)
         made = _composed.composed(op, torch.device("cpu"))
-        card = library[1] == 40
-        assert made.passes == 2 * (4 if readout == 2 and not card else 3)
+        assert made.passes == 2 * 3
         assert mask.weights.stride(readout)  # written out now
 
 
