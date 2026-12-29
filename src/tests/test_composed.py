@@ -1323,6 +1323,25 @@ def _planes(seed: int, longest: int) -> tuple:
     )
 
 
+def test_planes_are_refused_with_their_reason(library, monkeypatch):
+    lib, many, _ = library
+    if many != 40:
+        pytest.skip("a processor has strips")
+    monkeypatch.setattr(_composed, "_library", lambda device: _composed._entries(lib))
+
+    def refused(factors):
+        op = _Compose(list(reversed(factors)), simple=True)
+        listed = _composed.ways(op, torch.device("cpu")).items()
+        return {n.split(" / ")[-1]: w for n, w in listed if isinstance(w, str)}
+
+    _card_is(lib, 1)
+    assert "than the card holds" in refused(_planes(0, 8)[0])["planes 4"]
+    _card_is(lib, 1000)
+    # Four planes beside each other go as one: a block has a multiple of four columns.
+    assert "share evenly" in refused(_along_the_readout(0)[0])["planes 6"]
+    _card_is(lib, 2)
+
+
 def test_planes_and_launches_of_every_size_by_name(library, monkeypatch):
     """Blocks with any number of a plane's columns, and any number of parts a launch,
     whether or not the rules of planes.h would take them; and each says what it does."""

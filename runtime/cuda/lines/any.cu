@@ -2869,10 +2869,34 @@ struct Any {
 
 		const auto laid = by_lengths(l0, l1, [&](auto l) { return (1 == slices.beside) ? any_planes_laid<decltype(l), 1>(slices) : any_planes_laid<decltype(l), mrlang::planes::BESIDE>(slices); });
 
-		if (nullptr != columns)
+		if ((nullptr != columns) && laid)
 			*columns = (int64_t)laid.T0;
 
 		return (int64_t)(laid.slices * slices.P0 * slices.n1);
+	}
+
+	/* Why planes in blocks of `sized` columns do not go in one launch. */
+	const char* unfit(void) const
+	{
+		Length l0, l1;
+		const auto slices = flat(&l0, &l1);
+
+		if (planes.empty())
+			return "passes that are not three over planes";
+
+		if (0 == slices.items)
+			return "planes too few, or of lengths, that no such launch takes";
+
+		if (0 == sized)
+			return "planes that fit a card in blocks of no width";
+
+		if (0 != sized % (int64_t)slices.beside)
+			return "columns that planes which go as one do not share evenly";
+
+		const auto laid = mrlang::planes::laid(slices, (size_t)sized);
+
+		return (!laid || (laid.room > mrlang::planes::OPT_IN)) ? "planes that take more shared memory than a block may have"
+			: "a plane of more blocks, which wait for each other, than the card holds at once";
 	}
 
 	/* The parts of the largest launch. */
@@ -4283,7 +4307,7 @@ struct Any {
 		}
 		/* Each part by itself, the like passes of its images in one launch (`compose::alongside`). */
 		case IMAGES: return (compose::launches(plan, groups, true) < compose::launches(plan, groups)) ? nullptr : "no like passes in a part that leave each other's images alone";
-		case PLANES: return (0 != flat_room(&sized)) ? nullptr : planes.empty() ? "passes that are not three over planes" : "planes that do not fit the shared memory";
+		case PLANES: return (0 != flat_room(&sized)) ? nullptr : unfit();
 		default: return "a processor's way";
 		}
 #endif
