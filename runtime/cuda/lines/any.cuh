@@ -2422,14 +2422,24 @@ MRLANG_WITHIN void any_mixed_block(cplx* B, const LinesAt& where, unsigned count
 
 	B += plane * where.plane + first;
 
-	for (unsigned c = 0; c < lines; c++) {
+	/* Threads that follow each other take the lines beside each other, so that what a warp reads
+	 * and writes at once are whole pieces of the memory; and some images are asked for before the
+	 * first of them is there. */
+	for (Walk at(where.beside, tid, nthreads); at.row < filled; at.next())
+		for (unsigned c = 0; c < count; c += MRLANG_AHEAD) {
 
-		const unsigned w = c / count;
-		const cplx* const from = B + (c % count) * apart + ((w < live) ? w : 0);
+			const cplx* const from = B + at.row * where.along + ((at.col < live) ? at.col : 0);
+			cplx v[MRLANG_AHEAD];
 
-		for (unsigned j = tid; j < filled; j += nthreads)
-			tile[(size_t)j * Q + c] = from[j * where.along];
-	}
+			MRLANG_UNROLL
+			for (unsigned k = 0; k < MRLANG_AHEAD; k++)
+				v[k] = from[((c + k < count) ? c + k : c) * apart];
+
+			MRLANG_UNROLL
+			for (unsigned k = 0; k < MRLANG_AHEAD; k++)
+				if (c + k < count)
+					tile[(size_t)at.row * Q + at.col * count + c + k] = v[k];
+		}
 
 	MRLANG_SYNC();
 	forward(tile, Q, lines, l, turns, filled, tid, nthreads);
@@ -2440,13 +2450,9 @@ MRLANG_WITHIN void any_mixed_block(cplx* B, const LinesAt& where, unsigned count
 	MRLANG_SYNC();
 	inverse(tile, Q, lines, l, turns, filled, tid, nthreads);
 
-	for (unsigned c = 0; c < live * count; c++) {
-
-		cplx* const to = B + (c % count) * apart + c / count;
-
-		for (unsigned j = tid; j < filled; j += nthreads)
-			to[j * where.along] = tile[(size_t)j * Q + c];
-	}
+	for (Walk at(where.beside, tid, nthreads); at.row < filled; at.next())
+		for (unsigned c = 0; (at.col < live) && (c < count); c++)
+			B[at.row * where.along + at.col + c * apart] = tile[(size_t)at.row * Q + at.col * count + c];
 }
 
 template <class Op, class L>
