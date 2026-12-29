@@ -103,6 +103,15 @@ FAMILIES = {
 ASKED = [f for f in os.environ.get("MRLANG_FAMILIES", "").split(",") if f]
 
 
+@pytest.fixture(scope="module", autouse=True)
+def few_threads():
+    """With more of them these small products give no slabs."""
+    before = torch.get_num_threads()
+    torch.set_num_threads(min(before, 4))
+    yield
+    torch.set_num_threads(before)
+
+
 @pytest.fixture(scope="module", params=["processor", "card"])
 def library(request, tmp_path_factory):
     out = tmp_path_factory.mktemp("ways")

@@ -2058,7 +2058,7 @@ struct Any {
 	}
 
 	/* `fills`: who stores by it writes the zeros of `unreached` too, where nothing is added. */
-	static Gathered gathered(const compose::Place& at, bool fills = false)
+	static Gathered gathered(const compose::Place& at, bool stores = false, bool fills = false)
 	{
 		const compose::Table& t = at.table;
 		unsigned step[3] = { 0, 0, 0 }, along[3] = { 1, 1, 1 }, behind = 1;
@@ -2070,7 +2070,13 @@ struct Any {
 			along[d] = (unsigned)at.samples[d];
 		}
 
-		return { (nullptr != t.whole) ? t.whole : t.start, t.entries, step[0], step[1], step[2], along[1], along[2], (unsigned)t.most, t.others, fills ? (unsigned)t.each : 0 };
+		/* The starts only count, start[i] = i, where all places of the grid are reached, none by two
+		 * samples, and so there are as many samples as places.  In which order the samples come is up
+		 * to `entries`; a strip asks by the place in the whole grid. */
+		const bool counts = (1 == t.most) && (t.many == (int64_t)behind) && (t.all == t.many);
+		const int* const start = (nullptr != t.whole) ? t.whole : (stores && counts) ? nullptr : t.start;
+
+		return { start, t.entries, step[0], step[1], step[2], Divisor(along[1]), Divisor(along[2]), (unsigned)t.most, t.others, fills ? (unsigned)t.each : 0 };
 	}
 #endif
 
@@ -2514,7 +2520,7 @@ struct Any {
 					return by_length(l, [&](auto l) { return launch_any_strided(m, l, ops, s, rows, p.forward, answer); });
 				};
 				constexpr int AX = decltype(op)::axis;
-				const Gathered fall = gathered(p.load), rise = gathered(p.store, p.store.fills && !side[1].adds);
+				const Gathered fall = gathered(p.load), rise = gathered(p.store, true, p.store.fills && !side[1].adds);
 
 				return falls ? launch(AnyFalling<AX>{ op, fall, rise })
 						: rises ? launch(AnyRising<AX>{ op, fall, rise }) : launch(op);
@@ -2912,8 +2918,9 @@ struct Any {
 
 		by_lines(&to->mid, there.axis, planes);
 
-		to->scale = { a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x };
-		to->scaled = { row.scale[0], row.scale[1] };
+		const auto times = [](cplx x, cplx y) { return cplx{ x.x * y.x - x.y * y.y, x.x * y.y + x.y * y.x }; };
+
+		to->scale = times(times(a, b), { row.scale[0], row.scale[1] });
 		to->adds = keep ? 1 : 0;
 		to->planes = (unsigned)slabs(planes, there);
 		return true;
