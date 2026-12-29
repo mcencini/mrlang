@@ -4584,6 +4584,7 @@ def test_units_are_summed_whatever_kernel_runs(kernel, monkeypatch):
 
     from mrlang import _apply, _runtime, _stream
 
+    monkeypatch.setenv("MRLANG_COMPOSED", "0")  # passes go in no slabs
     g = torch.Generator().manual_seed(5)
     n, rank = 12, 2
     traj = (torch.rand(4, 300, 3, generator=g) - 0.5) * n
