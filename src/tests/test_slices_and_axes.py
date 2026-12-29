@@ -425,6 +425,12 @@ def test_slices_with_two_bases_stay_in_the_line_kernel(tmp_path):
     fn, weights = made
     x, y = cplx(27, 12, 16), torch.empty(27, 12, 16, dtype=torch.complex64)
     given = [a for v in weights for a in _memref(resolved(v))]
-    assert fn(*_memref(x), *given, *_memref(y)) == 0
+    before = torch.get_num_threads()
+    # With more threads than twice the coils it leaves them to the plain kernel.
+    torch.set_num_threads(min(before, 2 * COILS))
+    try:
+        assert fn(*_memref(x), *given, *_memref(y)) == 0
+    finally:
+        torch.set_num_threads(before)
     want = A.H(A(x.view(A.ishape))).reshape(y.shape)
     assert rel(y, want) < 1e-6
