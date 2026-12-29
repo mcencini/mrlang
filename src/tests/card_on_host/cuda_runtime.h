@@ -6,6 +6,7 @@
 // is the card's own arithmetic, memory order and speed.
 #pragma once
 #define MRLANG_CARD_ON_HOST
+#define _USE_MATH_DEFINES // MinGW has M_PI only then
 #include <algorithm>
 #include <atomic>
 #include <barrier>
@@ -38,7 +39,7 @@
 using std::min;
 struct dim3 {
   unsigned x, y, z;
-  dim3(unsigned x = 1, unsigned y = 1, unsigned z = 1) : x(x), y(y), z(z) {}
+  constexpr dim3(unsigned x = 1, unsigned y = 1, unsigned z = 1) : x(x), y(y), z(z) {}
 };
 struct float2 {
   float x, y;
@@ -175,7 +176,7 @@ private:
 using Barrier = std::barrier<>;
 #endif
 
-inline thread_local dim3 blockIdx, threadIdx, gridDim, blockDim;
+constinit inline thread_local dim3 blockIdx, threadIdx, gridDim, blockDim;
 inline thread_local Barrier *card_warp, *card_block;
 inline thread_local double *lanes;
 
