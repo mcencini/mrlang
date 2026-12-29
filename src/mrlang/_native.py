@@ -49,7 +49,7 @@ from ._runtime import (
     wavelet_library,
 )
 
-KERNEL, HOST, SCALE, ADD, LINES, PASSES = range(6)
+KERNEL, HOST, SCALE, ADD, LINES = range(5)
 SPENDS, KEEPS = 1, 2  # how a kernel runs: `How` in runtime/solvers.h
 APART = 2  # a start in host memory, as in runtime/solvers.h
 INPUT, OUTPUT = -1, -2
@@ -445,6 +445,12 @@ class Program:
             self._combine(SCALE, op.value, x, y, op.ishape)
         elif _apply._native(op):
             _apply._check_precision(op, self.pool.dtype)
+            if (called := getattr(op, "called", None)) is not None:
+                fn, words, slot = called  # passes on a processor
+                self.call(ctypes.cast(fn, ctypes.c_void_p), words, slot, x, y, keep=op)
+                tune = self._tune and ctypes.cast(self._tune, ctypes.c_void_p)
+                self.steps[-1].tune = tune
+                return
             if getattr(op, "_into", False):  # writes where the loop wants it
                 self.direct.add(len(self.steps))
             alone = (x, y) == (INPUT, OUTPUT) and self.pool.dtype == torch.complex64
@@ -454,9 +460,6 @@ class Program:
                 and isinstance(op, _composed.Composed)
             ):
                 self.ends = Ends()  # the last pass may have a solver's sums
-            if self.device.type == "cpu" and isinstance(op, _composed.Composed):
-                self._passes(op, x, y)
-                return
             self._host(op._apply_native, x, y, repr(op), op)
         else:
             self._kernel(step, x, y)
@@ -642,12 +645,6 @@ class Program:
         no array of its own, and no copy."""
         self.direct.add(len(self.steps))
         self._host(lambda v, out: _apply._run(op, v, out), x, y, f"{op!r} {why}", op)
-
-    def _passes(self, op: _composed.Composed, x: int, y: int) -> None:
-        """The passes of a processor, as their library runs them."""
-        run, made = op.native()
-        self._kept += [op]
-        self.steps.append(Step(run, made, (0.0,), 0, PASSES, 0, 0, x, y, 0))
 
     def _host(self, call: Callable, x: int, y: int, why: str, op=None) -> None:
         self.why.append(why)

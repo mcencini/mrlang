@@ -9,13 +9,14 @@ from __future__ import annotations
 import ctypes
 import math
 import os
+import types
 import weakref
 from itertools import pairwise
 
 import torch
 
 from . import _runtime
-from ._call import extension
+from ._call import extension, launch
 from ._linop import (
     FFT,
     Blend,
@@ -429,12 +430,16 @@ class Composed(LinearOperator):
     _native = True
     _into = True  # writes where it is told to
     _adds = True  # or adds to what is there
-    _label = "passes put together for it"
 
     def __init__(self, op: LinearOperator, passes, lib, held: list) -> None:
         self.op, self.ishape, self.oshape = bare(op), op.ishape, op.oshape
         self._passes, self._lib, self._held = _Passes(lib, passes[0]), lib, held
         self.parts, self.passes, self.work, self.launches, self.moved = passes[1:]
+
+    @property
+    def _label(self) -> str:
+        between = self.work * 8 / 2**20
+        return f"{self.passes} passes put together for it, {between:.1f} MiB between them"
 
     def _factors(self) -> list[LinearOperator]:
         return [self]
@@ -445,10 +450,24 @@ class Composed(LinearOperator):
     def _name(self) -> str:
         return self.op._name()
 
-    def native(self) -> tuple[ctypes.c_void_p, ctypes._Pointer]:
-        """What runs the passes, and them, for a loop in C++."""
-        run = ctypes.cast(self._lib.mrlang_lines_any_run, ctypes.c_void_p)
-        return run, ctypes.cast(self._passes.at, ctypes.POINTER(ctypes.c_int64))
+    @property
+    def called(self):
+        """On a processor the passes are a line kernel to whoever calls them: a function,
+        its numbers, the arrays' blank, and where the output's begin."""
+        call = getattr(self._lib, "mrlang_lines_any_call", None)
+        return None if call is None else (call, [0, 0, self._passes.at, 0, 0], 3)
+
+    def launch_of(self, device: torch.device):
+        """The passes as ``_call.launch`` packs kernels, for a call without the planner."""
+        if self.called is None or extension() is None:
+            return None
+        if "launch" not in self._kept:
+            fn, words, slot = self.called
+            kernel = types.SimpleNamespace(line=fn, plain=None)
+            steps = [(kernel, words, slot, self.oshape)]
+            made = launch(steps, self.ishape, torch.complex64, device)
+            self._kept["launch"] = made
+        return self._kept["launch"]
 
     def _apply_native(
         self, x: torch.Tensor, out: torch.Tensor | None = None, add: bool = False
@@ -462,6 +481,8 @@ class Composed(LinearOperator):
             self._lib.mrlang_lines_stream(stream)
             if _runtime.passes_end(self._lib):
                 _runtime.LINE_CALLS["fused"] += 1  # the one kernel that runs
+        else:
+            _runtime.LINE_CALLS["fused"] += 1
         code = self._lib.mrlang_lines_any_run(*given)
         if code == NO_ROOM and x.is_cuda:  # what PyTorch and other kernels hold idle
             _runtime._give_back()
@@ -522,6 +543,8 @@ def _between(plan, device: torch.device) -> int:
     from . import _apply
 
     steps = [s for s in plan.steps if not _apply._view(s.op)]
+    if not steps:
+        return 0
     after = [8 * math.prod(s.op.oshape) for s in steps[:-1]]
     most = 0
     for s, ends in zip(steps, pairwise([0, *after, 0]), strict=True):
@@ -554,6 +577,8 @@ def _faster(op: LinearOperator, passes: Composed, device: torch.device) -> bool:
         plan = _apply._plan(parts, device)
     except _apply.MissingKernel:  # one of them has none
         return True
+    if all(_apply._view(s.op) for s in plan.steps):  # nothing moves
+        return False
     if device.type == "cuda" and any(isinstance(s.op, Composed) for s in plan.steps):
         return True
     held["parts"] = _between(plan, device)

@@ -139,7 +139,7 @@ def test_other_compositions(device):
     assert rel(op.H.H(x), expected) < 2e-6
 
 
-def test_the_plan_is_stated_and_is_what_runs():
+def test_the_plan_is_stated_and_is_what_runs(monkeypatch):
     x, _, maps, mask = problem((4, 64, 48), "cpu")
     A = sense(maps, mask)
     assert "1 fused kernel" in A.N.plan()
@@ -158,6 +158,7 @@ def test_the_plan_is_stated_and_is_what_runs():
         after["fft_unfolded"] == before["fft_unfolded"]
     )  # even sizes: centering folded
 
+    monkeypatch.setenv("MRLANG_COMPOSED", "0")  # the kernel of the catalog
     x, _, maps, mask = problem((3, 15, 20), "cpu")
     A = sense(maps, mask)
     assert "odd FFT size" in A.N.plan() and "1 fused kernel" in A.N.plan()
@@ -170,7 +171,10 @@ def test_the_plan_is_stated_and_is_what_runs():
     )  # odd sizes: still nothing left to the FFT kernel
 
 
-def test_a_composition_outside_the_catalog_runs_unfused_and_says_so():
+@pytest.mark.parametrize("passes", [True, False])
+def test_a_composition_outside_the_catalog_says_what_it_runs(passes, monkeypatch):
+    if not passes:
+        monkeypatch.setenv("MRLANG_COMPOSED", "0")
     before = mr.jit_compile_count()  # other tests of the process may ask for it
     g = torch.Generator().manual_seed(11)
     a = torch.randn(6, 10, dtype=torch.complex64, generator=g)
@@ -178,7 +182,12 @@ def test_a_composition_outside_the_catalog_runs_unfused_and_says_so():
     F = mr.FFT((6, 10), axes=(1,), centred=False)
     op = F @ mr.Diagonal(a) @ F.H @ mr.Diagonal(a) @ F
     plan = op.plan()
-    assert "5 kernels in sequence" in plan and "without fusion" in plan
+    from mrlang import _runtime
+
+    passes = passes and _runtime.cpu_lines() is not None
+    fused = "1 fused kernel" in plan and "passes put together" in plan
+    apart = "5 kernels in sequence" in plan and "without fusion" in plan
+    assert (fused, apart) == (passes, not passes)
     f = lambda v: torch.fft.fft(v, dim=1, norm="ortho")  # noqa: E731
     fi = lambda v: torch.fft.ifft(v, dim=1, norm="ortho")  # noqa: E731
     assert rel(op(x), f(a * fi(a * f(x)))) < 2e-6

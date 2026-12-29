@@ -300,9 +300,6 @@ def _plan(
         cache[device] = Plan(
             [Step(passes, None, [])],
             fused=True,
-            note="no kernel takes this composition as a whole, so it runs as "
-            f"{passes.passes} passes put together for it, with "
-            f"{passes.work * 8 / 2**20:.1f} MiB between them",
         )
         return cache[device]
     if parts := _parts(op, device, dtype):
@@ -649,6 +646,9 @@ def _run(
     if (passes := _composed.chosen(op, x.device, dtype)) is not None:
         to = out if out is not None and out.dtype == dtype else None
         to = to if to is not None and to.device == x.device else None
+        if (launch := passes.launch_of(x.device)) is not None:
+            asked._kept["again"] = launch, None, x.device
+            return launch.run(x.to(dtype).contiguous(), to, False, add and to is not None)
         return passes._apply_native(x.to(dtype), to, add and to is not None)
     if _parts(op, x.device, dtype) is None:  # else each in slabs of its own
         onto, into = (out, None) if add else (None, out)
@@ -886,6 +886,10 @@ def _attempt(op: LinearOperator, x: torch.Tensor) -> torch.Tensor | None:
 def _keep_ready(op: LinearOperator, device: torch.device) -> None:
     """After a run by the long way: what the short one needs, where there is one."""
     ran = _lattice.stand_in(op, device)
+    if (passes := ran._kept.get(("composed", device))) is not None:
+        if (launch := passes.launch_of(device)) is not None:
+            op._kept["ready"] = launch, ()
+        return
     plan = ran._kept.get("plans", {}).get(torch.complex64, {}).get(device)
     if plan is None:
         return

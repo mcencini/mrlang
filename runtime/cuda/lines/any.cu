@@ -2791,8 +2791,13 @@ extern "C" void* mrlang_lines_any(const compose::Factor* factors, int64_t count,
 	any->in_boxes();
 	any->own = any->together();
 #endif
-	found[2] = any->held() * ((any->strip.any() || (!any->in_turn.empty() && side_by_side((size_t)any->plan.parts.size(), 0, 1, true))) ? threads_of() : 1);
-#ifndef MRLANG_LINES_LIBRARY
+#ifdef MRLANG_LINES_LIBRARY
+	const bool threads = any->strip.any() || (!any->in_turn.empty() && side_by_side((size_t)any->plan.parts.size(), 0, 1, true));
+
+	found[2] = any->held() * (threads ? threads_of() : 1);
+#else
+	found[2] = any->held() * (any->strip.any() ? threads_of() : 1);
+
 	if (const int64_t room = any->flat_room())
 		found[2] = room;
 #endif
@@ -2812,6 +2817,18 @@ extern "C" int mrlang_lines_any_run(const void* any, const void* src, void* dst,
 {
 	return static_cast<const Any*>(any)->run((const cplx*)src, (cplx*)dst, 0 != adds);
 }
+
+#ifdef MRLANG_LINES_LIBRARY
+/* The same, called as a line kernel is, with the settings of one: the passes are its only
+ * number between the two arrays. */
+extern "C" int mrlang_lines_any_call(const void* src, const void*, int64_t any, void* dst, void*)
+{
+	if (queried())
+		return ABLE | ADDS;
+
+	return mrlang_lines_any_run((const void*)any, src, dst, keeps());
+}
+#endif
 
 extern "C" void mrlang_lines_any_drop(void* any) { delete static_cast<Any*>(any); }
 
