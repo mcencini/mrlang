@@ -220,6 +220,111 @@ int64_t derived(V &v, const Layer &f, int64_t i, void **buffers, const Due &due,
   return last;
 }
 
+/// Factors that the last pass of a turn has made already for the next one, which begins
+/// with them: from these arrays, for this threshold.
+struct Foreseen {
+  const void *factors = nullptr, *from = nullptr;
+  double t = 0;
+};
+
+/// The passes of a primal-dual turn behind its product, from the operation `i` on, in one
+/// sweep through memory (`Swept`), with the factors that the next turn begins with.  The last
+/// operation of these, or `i` if they are others.  `z`: how the first of them reads the
+/// duals w and their shrinkage.
+template <class V, class W, class Due>
+int64_t swept(V &v, const Layer &f, int64_t i, const Shared<W> &z, const Due &due,
+              Foreseen &foreseen) {
+  void **buffers = f.buffers;
+  const Op &down = f.ops[i];
+  const Grid &grid = *down.grid;
+  const int64_t n = down.size;
+  if (down.part || down.point || down.in[0] >= 0 || down.split || grid.rank != 3 || grid.pairs ||
+      f.mixing || (down.half && f.unit <= 0) || !V::sweeps(grid, n))
+    return i;
+  auto next = [&](int64_t k) { // that runs
+    do
+      ++k;
+    while (k < f.count && !due(f.ops[k]));
+    return k;
+  };
+  auto alike = [&](const Op &o) {
+    return o.factors == down.factors && o.half == down.half && !o.split && !o.point;
+  };
+  auto join = [&](auto with) -> int64_t {
+    constexpr bool Field = with;
+    using S = Swept<W, Field>;
+    S pass = {};
+    pass.w = z.w, pass.c = const_cast<real *>(z.c), pass.n = n, pass.second = (n + 1) / 2 * 2;
+    auto weighs = [&](int which, const double *by) { // see `shared` below
+      pass.both[which] = real(by[0] + by[1]), pass.of_z[which] = real(by[0]);
+    };
+    weighs(S::DOWN, down.c);
+    int64_t k = next(i);
+    if (k >= f.count || !summed_into(down, f.ops[k], n, buffers, pass.image))
+      return i;
+    const int32_t image = f.ops[k].dual;
+    int32_t field = -1;
+    int64_t sum = -1;
+    k = next(k);
+    if constexpr (Field) {
+      const Op &pull = f.ops[k];
+      sum = next(k);
+      if (!pull.part || !alike(pull) || pull.in[1] != down.in[1] || sum >= f.count ||
+          !summed_into(pull, f.ops[sum], n * 3, buffers, pass.field))
+        return i;
+      weighs(S::PULL, pull.c);
+      field = f.ops[sum].dual;
+      k = next(sum);
+    }
+    if (k >= f.count)
+      return i;
+    const Op &lift = f.ops[k];
+    if (lift.kind != LIFT || !alike(lift) || lift.in[0] != image || lift.in[1] != field ||
+        bool(lift.part) == Field || lift.in[2] != down.in[1] || lift.out != down.in[1])
+      return i;
+    weighs(S::UP, lift.c + 2);
+    pass.a = real(lift.c[0]), pass.b = real(lift.c[1]);
+    // Nobody else may write where the factors wait for the next turn, or read the field's
+    // extrapolation, which is no array then.
+    const Op *factors = nullptr;
+    for (int64_t j = 0; j < f.count; ++j) {
+      const Op &o = f.ops[j];
+      if (o.kind == FACTORS && o.out == down.factors && !factors)
+        factors = &o;
+      else if (o.out == down.factors || o.dual == down.factors ||
+               (o.lies && down.factors >= o.over && down.factors < o.over + o.lies))
+        return i;
+      for (int m = 0; Field && j != k && j != sum && m < TERMS; ++m)
+        if (o.in[m] == field)
+          return i;
+    }
+    for (int64_t j = 0; Field && j < f.moved_count; ++j)
+      if (f.moved[j].now == field || f.moved[j].before == field)
+        return i;
+    auto together = [&](const Layout *l, int count) {
+      return l && l->joint[0] * l->joint[1] == count && Tangent<cx *>::fits(*l, n, count);
+    };
+    if (!factors || factors->point || factors->part || factors->t <= 0 ||
+        factors->in[0] != down.in[1] || !together(factors->layout, 3) ||
+        Field != bool(factors->second) ||
+        (Field && (factors->split != 3 * n || factors->ratio <= 0 || !together(factors->second, 6))))
+      return i;
+    pass.layout[0] = *factors->layout;
+    pass.t[0] = real(factors->t);
+    if (Field) {
+      pass.layout[1] = *factors->second;
+      pass.t[1] = real(factors->ratio * factors->t);
+    }
+    v.sweep(pass, grid, n);
+    foreseen = {pass.c, buffers[lift.out], factors->t};
+    return k;
+  };
+  const int64_t behind = next(next(i));
+  if (behind < f.count && f.ops[behind].kind == DIVERGE)
+    return join(std::true_type{});
+  return join(std::false_type{});
+}
+
 /// Keeps apart what was put off and proximal steps in the same memory: a place of a
 /// transform on a shifted grid is not that of the image.
 class Rooms {
@@ -230,6 +335,7 @@ class Rooms {
   }
 
 public:
+  Foreseen foreseen;
   /// Whether what was put off has to run before `o`.
   bool meets(const Op &o, void *const *buffers) {
     const bool back = o.kind == BACK, step = o.kind == STEP || back;
@@ -565,6 +671,9 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms, bool ahead = fals
     }
     case FACTORS: {
       auto *c = static_cast<real *>(out);
+      const Foreseen made = std::exchange(rooms.foreseen, {});
+      if (made.factors == out && made.from == buffers[o.in[0]] && made.t == o.t && !o.point)
+        break;
       const int64_t each = (o.size + 1) / 2 * 2;
       const int64_t all = o.part ? o.terms * o.size : o.second ? 2 * each : o.size;
       if (o.point) {
@@ -609,6 +718,11 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms, bool ahead = fals
       shared(o, o.c, buffers[o.in[1]], [&](auto z, auto z2) {
         void *field = o.in[0] < 0 ? nullptr : buffers[o.in[0]];
         const Differences<V> of{v, *o.grid, o.size};
+        if constexpr (V::Sweeps && std::is_same_v<decltype(z), Shared<typename decltype(z)::Array>>)
+            if (const int64_t last = swept(v, f, i, z, due, rooms.foreseen); last > i) {
+              i = last;
+              return;
+            }
         into(o, i, [&](auto to) {
           if constexpr (!decltype(z)::Paired)
             if (o.part)

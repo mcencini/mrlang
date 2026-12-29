@@ -22,6 +22,7 @@
 #include "../varpro.h"
 #include "../common/symbol.h"
 #include "lines/turned.cuh"
+#include "swept.cuh"
 
 using namespace mrlang_solvers;
 
@@ -401,6 +402,12 @@ struct Cuda : Passes<Cuda> {
   Nothing alone() const { return {}; }
   Nothing trips(const Program &) const { return {}; }
   static constexpr bool Fetches = true;
+  // A window of double precision is larger than the memory that a block's threads share.
+  static constexpr bool Sweeps = sizeof(real) == 4;
+  static bool sweeps(const Grid &grid, int64_t n) { return mrlang_swept::fits(grid, n); }
+  template <class P> void sweep(const P &pass, const Grid &grid, int64_t n) {
+    mrlang_swept::run(pass, grid, n, stream);
+  }
   static constexpr bool joins(const Program &, int32_t, int32_t) { return false; }
   int spread(const Step &, const void *, void *) { return 1; } // the CPU's
   void *queue() const { return stream; }
