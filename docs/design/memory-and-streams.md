@@ -233,8 +233,9 @@ The solvers (`runtime/solvers.h`, see [solvers.md](solvers.md)), compared with B
 - Bounce buffers for pageable host memory and prefaulting of host results
   (both in bartorch, see the table above).
 - A staged slab of weights is reused only while PyTorch's version counter
-  of the host array is unchanged; after a write PyTorch cannot see (through
-  NumPy), call `mr.release(op)`.
+  of the host array is unchanged. An inference tensor has no such counter,
+  so its slabs cross again at every application. After a write PyTorch
+  cannot see (through NumPy), call `mr.release(op)`.
 - Several splittable axes (frames and coils), and choosing between them.
 - A second device stream for arithmetic, and more than one card.
 

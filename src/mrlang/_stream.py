@@ -37,6 +37,7 @@ import sys
 import time
 import warnings
 import weakref
+from collections.abc import Sequence
 
 import torch
 
@@ -1348,6 +1349,15 @@ def _takes(acc: torch.Tensor | None) -> bool:
     return acc is not None and acc.dtype == torch.complex64 and acc.is_contiguous()
 
 
+def _stage_mark(kept: dict, weights: Sequence[torch.Tensor]) -> int:
+    """Generation of staged weights for Walk.  An unversioned tensor must
+    cross again, since we cannot establish that it has not changed."""
+    versions = [None if w.is_inference() else w._version for w in weights]
+    if None in versions or versions != kept["versions"]:
+        kept["versions"], kept["mark"] = versions, kept["mark"] + 1
+    return kept["mark"]
+
+
 def run(op: LinearOperator, x: torch.Tensor, run_whole, into=None, onto=None):
     """Apply ``op`` in slabs if the plan says so; None if it runs whole.
     ``run_whole(op, x, out=None)`` applies an operator without splitting it.
@@ -1504,9 +1514,7 @@ def run(op: LinearOperator, x: torch.Tensor, run_whole, into=None, onto=None):
     # The weights of a slab are there already, unless they have been written to
     # since (PyTorch counts its own in-place writes; after a write it cannot see,
     # through NumPy for one, call mr.release).
-    versions = [w._version for w in c.host]
-    if versions != kept["versions"]:
-        kept["versions"], kept["mark"] = versions, kept["mark"] + 1
+    mark = _stage_mark(kept, c.host)
     places = tuple(
         (*w, *(stage_x[i : i + 1] if stage_x else ())) for i, w in enumerate(stage_w)
     )
@@ -1521,7 +1529,7 @@ def run(op: LinearOperator, x: torch.Tensor, run_whole, into=None, onto=None):
             places,
             launches,
             slab,
-            kept["mark"],
+            mark,
             torch.cuda.current_stream(device).cuda_stream if cuda else None,
         )
     result = made if split.summed else out
