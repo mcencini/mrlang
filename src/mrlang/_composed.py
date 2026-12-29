@@ -31,6 +31,7 @@ from ._linop import (
     _once,
     as_given,
     bare,
+    refilled,
 )
 
 #: ``Factor::Kind`` of compose.h.
@@ -78,7 +79,7 @@ def _alike(f: LinearOperator, w: torch.Tensor) -> torch.Tensor:
     """A pattern or another real function with one entry along every axis where all are
     the same: the transforms there and back along it undo each other.  Not one that is
     written into between runs."""
-    if w.is_complex() or w.requires_grad or getattr(f, "_refilled", False):
+    if w.is_complex() or w.requires_grad or refilled(f):
         return w
     from ._choices import _level
 
