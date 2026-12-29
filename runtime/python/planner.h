@@ -102,10 +102,11 @@ PyObject *arrange_turned(int64_t applications, int64_t copy, int64_t points, int
       arrange::turned_on_card(applications, copy, points, spare, copies, lend, asked)));
 }
 PyObject *arrange_apart(arrange::Product product, arrange::Solve solve, double whole, double few,
-                        int64_t size, int64_t maps, int64_t terms, double memory) {
+                        int64_t size, int64_t maps, int64_t terms, double memory, bool turns) {
   if (PyErr_Occurred())
     return nullptr;
-  return object(arrange::apart_on_card(product, solve, {whole, few}, size, maps, terms, memory));
+  return object(arrange::apart_on_card(product, solve, {whole, few}, size, maps, terms, memory,
+                                       turns));
 }
 PyObject *arrange_ordered(arrange::Product product, arrange::Solve solve, int order) {
   if (PyErr_Occurred())

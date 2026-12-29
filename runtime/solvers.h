@@ -379,8 +379,12 @@ inline double largest(const std::vector<double> &d, const std::vector<double> &e
 /// matrix.  12 products come closer to it than 30 of BART's `power`, which
 /// looks at the last vector alone (at most 1.4 % below against 3.7 over six
 /// encodings).  The buffers are those of `cg`, but x is not used; r is the start.
+/// `most`: no eigenvalue is above it.  It is returned, and no further product made, as
+/// soon as one is known to be within `CLOSE` of it.  Zero: nothing is known.
 /// Negative: a host step failed.
-template <class V> double lanczos(V &v, const Program &A, int64_t n, int64_t iters) {
+constexpr double CLOSE = 1.05;
+template <class V>
+double lanczos(V &v, const Program &A, int64_t n, int64_t iters, double most = 0) {
   void **buffers = A.buffers;
   void *r = buffers[CG_R], *p = buffers[CG_P], *q = buffers[CG_Q];
   const auto trips = v.trips(A);
@@ -408,6 +412,8 @@ template <class V> double lanczos(V &v, const Program &A, int64_t n, int64_t ite
     first = d.empty() ? old : first;
     const double beta = fresh / old, over = pq / old; // 1 / alpha
     d.push_back(over + kept);
+    if (most > 0 && CLOSE * largest(d, e) >= most)
+      return most;
     e.push_back(std::sqrt(beta) * over);
     kept = beta * over;
     if (fresh < 1e-10 * first) // solved: what follows is rounding
@@ -733,10 +739,12 @@ template <class V> int64_t each(V &v, Each &f) {
       v.zero(own[CG_X], cut.few());
       v.combine(false, 1.0, f.b, own[CG_R], cut.few());
       v.clear(0, SLOTS);
-      const double found = lanczos(v, *system->normal, cut.few(), f.iters);
+      const double found = lanczos(v, *system->normal, cut.few(), f.iters, f.most);
       if (!(found >= 0) || v.failed)
         return -1;
       f.tol = std::max(f.tol, found);
+      if (f.most > 0 && found >= f.most) // no part has more
+        break;
     }
     return 0;
   }

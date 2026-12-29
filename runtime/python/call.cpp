@@ -559,7 +559,7 @@ PyMethodDef functions[] = {
     python<arrange_places>("places", "places(products, priors, terms, solve, asked, order): which of "
                                      "the products, and so many places at a time; 0 for all"),
     python<arrange_apart>("apart_on_card", "apart_on_card(product, solve, whole, few, size, maps, "
-                                           "terms, memory): whether a card solves for so many "
+                                           "terms, memory, turns): whether a card solves for so many "
                                            "places at a time, by the seconds of a product"),
     python<arrange_ordered>("ordered", "ordered(product, solve, order): whether a solve on a "
                                        "processor has its axes in the order of the product"),

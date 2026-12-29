@@ -125,7 +125,7 @@ def joint_series(
         with _Turned(image, scratch) as b, _Turned(image, scratch) as x:
             like = _bring(y, prepare, b, reader, flat.order, shape)
             if step is None and not transformed:
-                step = 0.95 / _solvers.max_eig(normal, like)
+                step = 0.95 / _solvers.top(normal, like)
             if low:
                 allowed = {"continuation": 1.0, "hogwild": False}
                 pqr = how.pop("pqr", (1.0, 1.0, 4.0))

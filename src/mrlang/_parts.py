@@ -25,6 +25,7 @@ from . import _items, _layout, _places, _stream, _turns
 from ._autograd import Once, constant, live, transposing
 from ._blocks import ADMMBlock, FISTABlock, ISTBlock, _inside
 from ._linop import LinearOperator
+from ._norms import above
 from ._pridu import PRIDUBlock
 from ._solvers import kept
 
@@ -73,6 +74,8 @@ def solved(module, blocks, normal, b, x0, iterations: int, tol=0.0):
                 (one,) = others(blocks[:1], parts.priors, None)
 
                 def make():
+                    if isinstance(parts, _places.Places):
+                        parts.normal._above = above(normal)
                     with _stream.reserve(parts.like, vectors):
                         return parts.largest(one.largest)
 
