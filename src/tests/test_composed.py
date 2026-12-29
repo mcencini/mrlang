@@ -1257,6 +1257,19 @@ def test_matrices_across_many_images(what, rank, frames, library, monkeypatch):
     assert _checked(rank, library[0], monkeypatch, factors=factors) == refused
 
 
+@pytest.mark.parametrize("rank", range(2, 10))
+@pytest.mark.parametrize("n", [(4, 10, 14), (3, 6, 9)])
+def test_a_hermitian_matrix_at_every_frequency(n, rank, library, monkeypatch):
+    """A few images in one trip, more a row at a time; rows no register divides."""
+    g = torch.Generator().manual_seed(rank)
+    cplx = functools.partial(torch.randn, dtype=torch.complex64, generator=g)
+    lead = (3, rank, *n)
+    A = [mr.Coils(cplx(3, 1, *n), (rank, *n)), FFT(lead, (3, 4))]
+    M = mr.Mix(cplx(rank * (rank + 1) // 2, *n), lead, 1, packed=True)
+    factors = [*A, M, *(f.H for f in reversed(A))]
+    assert _checked(rank, library[0], monkeypatch, factors=factors) is None
+
+
 @pytest.mark.parametrize(
     "shape, order",
     [((1, 5, 1, 6, 8), (1, 2, 0, 3, 4)), ((4, 1, 1, 6, 8), (1, 2, 0, 3, 4))]
