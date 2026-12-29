@@ -1280,12 +1280,50 @@ def test_one_coupling_among_voxels_is_seen(device, n):
         covariance(program, y, method="gradients")
 
 
+@pytest.mark.parametrize("names", [[(0,), (1,)], [(0, "re"), (0, "im")]])
+def test_correlation_keeps_undefined_voxels(names):
+    finite = [
+        (1.0, 4.0, 2.0),
+        (1.0, 4.0, -2.0),
+        (1.0, 4.0, 0.),
+        (1.0, 4.0, 1.0),
+        (0.0, 4.0, 0.),
+        (1.0, 0.0, 0.),
+        (0.0, 0.0, 0.),
+    ]
+    nonfinite = [math.nan, math.inf, -math.inf]
+    invalid = [
+        (va, vb, c)
+        for va in [0.0, 1.0, *nonfinite]
+        for vb in [0.0, 4.0, *nonfinite]
+        for c in [0.0, 1.0, *nonfinite]
+        if not all(map(math.isfinite, (va, vb, c)))
+    ]
+    va, vb, cross = torch.tensor(finite + invalid, dtype=torch.float32).T
+    found = uncertainty.Covariance(
+        (),
+        names,
+        [(0, 0), (0, 1), (1, 1)],
+        torch.stack((va, cross, vb)),
+        "replicas",
+        20,
+        0.1,
+    )
+    expected = torch.tensor(
+        [1.0, -1.0, 0.0, 0.5, 0.0, 0.0, 0.0] + [math.nan] * len(invalid),
+        dtype=torch.float32,
+    )
+    for a, b in [names, names[::-1]]:
+        torch.testing.assert_close(found.correlation(a, b), expected, equal_nan=True)
+
+
 def test_a_run_that_fails_is_said(device):
     """In its voxels alone, and none is left out."""
     y = Noisy(torch.tensor([[1.0, 0.0], [1.0, 1.0]]), 0.1)
     with pytest.warns(UserWarning, match="1 of 4 voxels"):
         found = replicas(lambda a: a.sqrt(), y, count=20)
     assert found.std(0).isfinite().tolist() == [[True, False], [True, True]]
+    assert found.correlation(0, 0).isfinite().tolist() == [[True, False], [True, True]]
     with pytest.warns(UserWarning, match="1 of 4 voxels"):
         covariance(lambda a: a.sqrt(), y, check=False)
 
