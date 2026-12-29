@@ -128,9 +128,8 @@ def _split(rotation: torch.Tensor) -> torch.Tensor:
                 for m in shears[shear + 1 :]:
                     after = m @ after
                 axis = SHEAR_AXES[shear]
-                one = (
-                    after.expand_as(rotation)[..., :, axis, None]
-                    * (before.expand_as(rotation)[..., column, None, :])
+                one = after.expand_as(rotation)[..., :, axis, None] * (
+                    before.expand_as(rotation)[..., column, None, :]
                 )
                 columns.append(one.flatten(-2))
             back = torch.linalg.pinv(torch.stack(columns, -1))
