@@ -188,3 +188,31 @@ def test_matrices_mixed_curvature(varying):
     got = products(w, b, False)
     for result, ref in zip(got, want, strict=True):
         torch.testing.assert_close(result, ref.to(result), atol=2e-5, rtol=2e-4)
+
+
+def test_packed_symmetric_mixed_curvature():
+    # A packed matrix appears twice in the normal. Its off-diagonal entries
+    # occur twice more within each application.
+    p = cplx(6, 4, seed=80).real / 3
+    b = cplx(2, 3, 4, seed=81)
+    dp = cplx(6, 4, seed=82).real
+
+    def products(weights, rhs, dense):
+        weights.requires_grad_()
+        rhs.requires_grad_()
+        if dense:
+            matrix = weights[torch.tensor([[0, 1, 3], [1, 2, 4], [3, 4, 5]])].movedim(
+                -1, 0
+            )
+            K = matrix @ matrix + torch.eye(3, dtype=matrix.dtype)
+            x = torch.linalg.solve(K.to(rhs.dtype), rhs.mT.unsqueeze(-1)).squeeze(-1).mT
+        else:
+            A = mr.Mix(weights, rhs.shape, axis=1, packed=True)
+            x = mr.cg(A.N, rhs, lam=1.0, iters=50, check=1, tol=1e-7)
+        g = torch.autograd.grad(x.abs().square().mean(), weights, create_graph=True)[0]
+        return x, g, *torch.autograd.grad((g * dp).sum(), (weights, rhs))
+
+    want = products(p.double(), b.cdouble(), True)
+    got = products(p, b, False)
+    for result, ref in zip(got, want, strict=True):
+        torch.testing.assert_close(result, ref.to(result), atol=2e-5, rtol=2e-4)
