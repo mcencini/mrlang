@@ -596,11 +596,11 @@ class Items:
 
 
 def _lying(found: Separate, size: int) -> dict | None:
-    """For the loop in C++ over parts of ``size`` items: the items, then what lies beside
-    them in as few axes as it can be written, with the strides of these in the whole
-    image (``far``) and in a part (``near``).  An operator may have them in another order
-    than the image: slices excited together before the coefficients of each.  None: they
-    are too many."""
+    """For the loop in C++ over parts of ``size`` items: the items, then what lies
+    beside them in as few axes as it can be written, with the strides of these in the
+    whole image (``far``) and in a part (``near``). An operator may have them in another
+    order than the image: slices excited together before the coefficients of each. None:
+    they are too many."""
     inner, at = found.inner, found.at
     part = (*inner[:at], size, *inner[at:])
     near = list(torch.empty(part, device="meta").stride())
