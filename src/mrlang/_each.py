@@ -95,7 +95,10 @@ def _called(prior, shape, device) -> bool:
         if _native.solver_library(device.type) is None:
             return True
         return any(_called(p, shape, device) for p in prior.priors)
-    if type(prior) not in (priors.LocallyLowRank, priors.LocallySparse):
+    prior = priors.in_cpp(prior, tuple(shape))
+    if type(prior) is priors.Blockwise:
+        return True
+    if type(prior) not in priors.STEPS or type(prior) is priors.Wavelet:
         return False
     return prior._table(tuple(shape), device.type) is None
 

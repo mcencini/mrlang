@@ -3,7 +3,7 @@
 // so that the result can replace the image.
 //
 // What is done to a block is another file's: low_rank.h shrinks its singular values,
-// block_transform.h the coefficients of a transform of it.  Both take the same table
+// block_steps.h the coefficients of a transform of it.  Both take the same table
 // of axes, shifts, sides and windows, on the CPU and on a card.
 //
 // From BART, src/lowrank/lrthresh.c: blocks that go on at the image's beginning

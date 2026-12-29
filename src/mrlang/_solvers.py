@@ -835,9 +835,8 @@ def _library_prior(prior) -> bool:
 
     known = type(prior).__module__ == Prior.__module__
     several = getattr(prior, "priors", ())
-    return (
-        known and not hasattr(prior, "denoiser") and all(map(_library_prior, several))
-    )
+    own = hasattr(prior, "denoiser") or hasattr(prior, "function")  # a user's
+    return known and not own and all(map(_library_prior, several))
 
 
 def _fixed(prior) -> bool:
@@ -857,6 +856,7 @@ def _linear_prox(prior, prox, point, joint_axes=None):
     takes in its place for the gradient, and for forward mode."""
     from . import priors as P
 
+    prior = P.in_cpp(prior, point.shape)
     if type(prior) in (P.L1, P.TotalVariation):
         joint = prior.joint_axes
         if type(prior) is P.TotalVariation:

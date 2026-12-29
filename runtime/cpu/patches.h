@@ -9,7 +9,7 @@
 
 #pragma once
 
-#include "../block_transform.h"
+#include "../block_steps.h"
 #include "matrices.h"
 
 #include <algorithm>
@@ -337,32 +337,35 @@ private:
   }
 };
 
-/// Lowers the size of the numbers by t, that of all joint entries of a voxel together.
+/// Lowers the size of the numbers by t: that of all joint entries of a voxel together, or of
+/// every number alone.
 struct Softening {
   Sizes s;
   float t;
+  bool together;
   double slope = 0.;
   std::vector<float> keep, bend;
-  Softening(const Sizes &s, float t) : s(s), t(t), keep(s.used), bend(s.used) {}
+  Softening(const Sizes &s, float t, bool together)
+      : s(s), t(t), together(together), keep(s.used), bend(s.used) {}
 
   /// In place; or for a derivative at x, of d in place.
   void operator()(float *x, float *d) {
-    for (int k = 0; k < s.K; ++k) {
+    for (int one = 0; one < (together ? s.K : s.K * s.L); ++one) {
       Wide sum{};
       for (int v = 0; v < s.used; v += LANES) {
         Wide size{}, cross{};
-        each_row(k, [&](int64_t r) {
+        each_row(one, [&](int64_t r) {
           const Wide a = get(x + r + v);
           size += a * a;
           if (d)
             cross += a * get(d + r + v);
         });
         Wide a, b;
-        sum += mrlang_block_transform::weights(size, cross, t, a, b);
+        sum += mrlang_block_steps::weights(size, cross, t, a, b);
         put(&keep[v], a), put(&bend[v], b);
       }
       slope += ::sum(sum);
-      each_row(k, [&](int64_t r) {
+      each_row(one, [&](int64_t r) {
         for (int v = 0; v < s.used; v += LANES)
           if (d)
             put(d + r + v, get(&keep[v]) * get(d + r + v) + get(&bend[v]) * get(x + r + v));
@@ -373,9 +376,11 @@ struct Softening {
   }
 
 private:
-  template <class F> void each_row(int k, const F &f) const {
-    for (int l = 0; l < 2 * s.L; ++l) // real parts, then imaginary ones
-      f((int64_t(l) * s.K + k) * s.wide);
+  /// The rows whose size is one: of a patch, or a single one.
+  template <class F> void each_row(int one, const F &f) const {
+    const int step = together ? s.K : s.L * s.K;
+    for (int r = one; r < 2 * s.L * s.K; r += step) // real parts, then imaginary ones
+      f(int64_t(r) * s.wide);
   }
 };
 
@@ -387,24 +392,24 @@ struct Steps {
     Kind kind;
     int number; // among those of its kind
     bool back;  // the transpose of a matrix
+    float per;  // the derivative of its threshold for t
   };
   std::vector<Step> all;
 
   explicit Steps(const Sizes &s) : s(s) {}
-  void lower(bool along_L, float t) {
-    all.push_back({LOWER, int(lowerings.size()), false});
-    lowerings.emplace_back(s, along_L, t);
+  /// Thresholds are t times `per`.
+  void lower(bool along_L, float t, float per = 1.f) {
+    all.push_back({LOWER, int(lowerings.size()), false, per});
+    lowerings.emplace_back(s, along_L, t * per);
   }
-  /// Returns the number of the matrix, for `turn_back`.
-  int turn(const float *M, int side, int stride) {
+  /// By a matrix, or with `back` by its transpose.
+  void turn(const float *M, int side, int stride, bool back) {
+    all.push_back({TURN, int(turnings.size()), back, 0.f});
     turnings.emplace_back(s, M, side, stride);
-    all.push_back({TURN, int(turnings.size()) - 1, false});
-    return all.back().number;
   }
-  void turn_back(int number) { all.push_back({TURN, number, true}); }
-  void soften(float t) {
-    all.push_back({SOFTEN, int(softenings.size()), false});
-    softenings.emplace_back(s, t);
+  void soften(float t, float per, bool together) {
+    all.push_back({SOFTEN, int(softenings.size()), false, per});
+    softenings.emplace_back(s, t * per, together);
   }
 
   /// Groups that are done together: small matrices are diagonalised side by side.  Without
@@ -413,12 +418,12 @@ struct Steps {
 
   /// What was made of the array of a lane.
   const float *made(int g) const { return x.of(g); }
-  /// The derivative for the threshold of a step, times what it was taken along.
+  /// The derivative of a step for t, times what it was taken along.
   double slope(int a) const {
     const Step &q = all[a];
-    return q.kind == LOWER    ? lowerings[q.number].m.slope
-           : q.kind == SOFTEN ? softenings[q.number].slope
-                              : 0.;
+    return q.per * (q.kind == LOWER    ? lowerings[q.number].m.slope
+                    : q.kind == SOFTEN ? softenings[q.number].slope
+                                       : 0.);
   }
 
   /// `load(g, count, to)` gives the array of a lane, or of so many that lie side by side, and
@@ -519,9 +524,10 @@ private:
       if (held.empty()) {
         together = s.apart > 1, lanes = together ? 1 : many;
         const int all = together ? 1 : lanes + 1; // side by side every step is in place
-        held.resize(all * s.floats() / LANES + 1); // a row is written past its end
+        const int64_t apart = s.floats() + LANES; // a row is written past its end
+        held.resize(all * apart / LANES);
         for (int g = 0; g < all; ++g)
-          at[g] = reinterpret_cast<float *>(held.data()) + g * s.floats();
+          at[g] = reinterpret_cast<float *>(held.data()) + g * apart;
       }
     }
     int many(int groups) const { return together ? 1 : groups; }
