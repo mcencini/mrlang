@@ -1038,6 +1038,29 @@ def test_a_block_takes_the_image_once_for_its_coils(some, way, library, monkeypa
     assert ran.count(None) > 6
 
 
+@pytest.mark.parametrize("what", ["coils read their own", "weights along the rows"])
+def test_planes_that_do_not_go_in_one_launch(what, library, monkeypatch):
+    """Coils of an image read one image, and what lies between the transforms of a plane
+    is put on where its rows are frequencies."""
+    lib, many, _ = library
+    if many != 40:
+        pytest.skip("a processor has strips")
+    g, grid, coils = torch.Generator().manual_seed(7), (6, 12, 10), 2
+    cplx = lambda *n: torch.randn(n, dtype=torch.complex64, generator=g)  # noqa: E731
+    lead = (coils, *grid)
+    maps, w = mr.Coils(cplx(*lead), grid), Multiply(cplx(*grid), lead)
+    if what == "coils read their own":
+        F = FFT(lead, (2, 3))
+        factors = [F, w, F.H, maps.H]
+    else:
+        F0, F2 = FFT(lead, (2,)), FFT(lead, (3,))
+        B = mr.Diagonal(cplx(12, 10), lead)
+        factors = [maps, F0, B, F2, w, F2.H, F0.H, maps.H]
+    lib.card_is(4)
+    assert _checked(1, lib, monkeypatch, factors=factors) is None
+    lib.card_is(2)
+
+
 @pytest.mark.parametrize(
     "grid, centred, coils",
     [
