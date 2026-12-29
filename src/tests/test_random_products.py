@@ -509,7 +509,7 @@ def library(request, tmp_path_factory):
     if sys.platform != "linux":
         pytest.skip("a block's threads take turns on Linux only")
     unit = card_on_host.RUNTIME / "cuda" / "lines" / "any.cu"
-    how = {"define": ("MRLANG_CUBE_LEAST=1",), "fibers": True, "guarded": True}
+    how = {"define": ("MRLANG_CUBE_LEAST=1",), "guarded": True}
     return card_on_host.lines(out, unit, **how)
 
 
