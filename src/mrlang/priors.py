@@ -1239,16 +1239,25 @@ class Tangent(_Placed, Prior):
         weight: float | torch.Tensor,
         joint_axes=(),
         where: torch.Tensor | None = None,
+        light: bool = False,
     ) -> None:
-        self.point, self.weight, self.joint_axes = point, float(weight), joint_axes
-        self.where = where
+        """``light``: the point is kept in half precision."""
+        self.shape, self.light = tuple(point.shape), light
+        #: The point as it is kept: whole, or as ``_native.in_halves`` leaves it.
+        self.kept, self.unit = _native.in_halves(point) if light else (point, 0.0)
+        self.weight, self.joint_axes, self.where = float(weight), joint_axes, where
+
+    @property
+    def point(self) -> torch.Tensor:
+        return _native.from_halves(self.kept, self.unit) if self.light else self.kept
 
     def moved(self, order):
         joint = tuple(order.index(a % len(order)) for a in self.joint_axes)
         # Of a split behind a transform, or with factors of its own order.
-        if self.point.dim() != len(order) or self.where is not None:
+        if len(self.shape) != len(order) or self.where is not None:
             return None
-        return Tangent(self.point.permute(order).contiguous(), self.weight, joint)
+        point = self.point.permute(order).contiguous()
+        return Tangent(point, self.weight, joint, light=self.light)
 
     def prox(self, v, step):
         """(1 - c) v + c p <p, v> / |p|^2 where |p| exceeds the threshold t,

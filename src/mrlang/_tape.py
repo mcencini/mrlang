@@ -87,11 +87,13 @@ class Slanted:
     def __init__(self, parts: Sequence, shapes: Sequence) -> None:
         layouts = [_native.layout_of(p, s) for p, s in zip(parts, shapes, strict=True)]
         self.first, self.second = (*layouts, None)[:2]
-        self.points = [p.point for p in parts]
+        self.points = [p.kept for p in parts]
         self.known = None not in layouts and all(
-            tuple(p.shape) == tuple(s) and p.is_contiguous()
-            for p, s in zip(self.points, shapes, strict=True)
+            p.shape == tuple(s) and p.kept.is_contiguous()
+            for p, s in zip(parts, shapes, strict=True)
         )
+        #: Of what the entries of each are multiples if it is in halves, or 0.
+        self.units = [p.unit for p in parts]
         self.split = math.prod(shapes[0]) if len(parts) > 1 else 0
         #: A weight of zero has no ratio to it.
         self.weight = max(parts[0].weight, 1e-30)
@@ -100,7 +102,7 @@ class Slanted:
     def __bytes__(self) -> bytes:
         places = [(p.data_ptr(), self.ratio) for p in self.points]
         layouts = [bytes(x) for x in (self.first, self.second) if x is not None]
-        return b"".join(layouts) + repr(places).encode()
+        return b"".join(layouts) + repr((places, self.units)).encode()
 
 
 def compiled(prior, shape, pairs: bool = False) -> tuple[int, object] | None:
@@ -1418,15 +1420,18 @@ class Plan:
                 self.whats.append(real)
         elif isinstance(what, Halves):
             first, second = map(ctypes.addressof, (what.first, what.second))
-            rest = what.split, what.ratio, None, None
+            rest = what.split, what.ratio, None, None, 0.0, 0.0
             self.step.shrinkage(at, first, second, *rest)
         elif isinstance(what, Slanted):
             second = None if what.second is None else ctypes.addressof(what.second)
             points = (*(p.data_ptr() for p in what.points), None)[:2]
-            rest = second, what.split, what.ratio, *points
+            units = (*what.units, 0.0)[:2]
+            rest = second, what.split, what.ratio, *points, *units
             self.step.shrinkage(at, ctypes.addressof(what.first), *rest)
         elif isinstance(what, _native.Layout):
-            self.step.shrinkage(at, ctypes.addressof(what), None, 0, 0.0, None, None)
+            self.step.shrinkage(
+                at, ctypes.addressof(what), None, 0, 0.0, *(None, None, 0.0, 0.0)
+            )
         elif isinstance(what, Stepped):
             self.step.proximal(at, what.room, what.behind(self.device) or ())
         elif _differs(what):

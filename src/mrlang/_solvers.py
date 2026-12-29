@@ -50,7 +50,7 @@ from ._autograd import (
 )
 from ._carried import WITHIN
 from ._field import Strained
-from ._linop import LinearOperator, real_images
+from ._linop import Gradient, LinearOperator, real_images
 from ._norms import above
 from ._real import Pairs, halved, in_complex, is_real, norm
 from ._rewrite import _plain
@@ -852,9 +852,10 @@ def _fixed(prior) -> bool:
     return _library_prior(prior) and all(map(still, vars(prior).values()))
 
 
-def _linear_prox(prior, prox, point, joint_axes=None):
+def _linear_prox(prior, prox, point, light=False):
     """The derivative of a proximal step at ``point``, twice: what a solver
-    takes in its place for the gradient, and for forward mode."""
+    takes in its place for the gradient, and for forward mode.  ``light``: that of a
+    soft threshold keeps the point in halves."""
     from . import priors as P
 
     if type(prior) in (P.L1, P.TotalVariation):
@@ -863,12 +864,12 @@ def _linear_prox(prior, prox, point, joint_axes=None):
             joint = prior._joint(point.dim())
         where = prior._on_device(point.device).where
         point = point.detach().contiguous()
-        native = P.Tangent(point, plain(prior.weight), joint, where)
+        native = P.Tangent(point, plain(prior.weight), joint, where, light)
         return native, native
     if type(prior) is P.TotalGeneralizedVariation:
         point = point.detach().contiguous()
         steps = [
-            (len(v), _linear_prox(p, None, v)[0])
+            (len(v), _linear_prox(p, None, v, light)[0])
             for v, p in prior._parts(point.shape)._each(point)
         ]
         native = P.Parts(*steps)
@@ -897,6 +898,26 @@ def _linear_prox(prior, prox, point, joint_axes=None):
         ), lambda v, _=None: found().tangent(v)
     once = found()
     return once.adjoint, once.tangent
+
+
+def _added(g, x, out):
+    """``out + g(x)`` for finite differences or another transform, in place."""
+    if not isinstance(g, Gradient | Strained):
+        return out.add_(g(x))
+    # A direction at a time: for all of them there would be a second split.
+    for y, a, s in zip(out, g.axes, g.scales, strict=False):
+        y.add_(torch.roll(x, -1, a), alpha=s).sub_(x, alpha=s)
+    return out
+
+
+def _light(point) -> bool:
+    """Whether a derivative keeps this point of a split in halves, as the steps of a
+    tape do (``_tape._lighter``)."""
+    from . import _tape
+
+    large = point.numel() * point.element_size() >= _tape._HALVED
+    known = point.dtype == torch.complex64 and _native.library(point) is not None
+    return large and known and _native.halves()
 
 
 def _applied(prox) -> Callable:
@@ -1620,7 +1641,7 @@ def _admm_solution(x, u, rho, normal, b, priors, G, vectors, how):
             if not made:
                 with torch.no_grad():
                     # Of a field the solver has added its part.
-                    made.append(dual.add_(x if g is None else g(x)))
+                    made.append(dual.add_(x) if g is None else _added(g, x, dual))
             return made[0]
 
         p.append(_parameters(prior, at, point))
@@ -1628,7 +1649,13 @@ def _admm_solution(x, u, rho, normal, b, priors, G, vectors, how):
     given = [i for i, v in enumerate(p) if v is not None]
     if not given and not tracked(source):
         return x
-    linear = [_linear_prox(prior, at, point()) for prior, at, point in parts]
+    linear = []
+    for g, (prior, at, point), v in zip(G, parts, p, strict=True):
+        # Of the size of one array; no gradient of the step's weight reads it again.
+        light = v is None and type(g) in (Gradient, Strained) and _light(point())
+        linear.append(_linear_prox(prior, at, point(), light))
+    u.clear()  # the caller's list: a point in halves lets go of the whole one
+    parts = [prior for prior, *_ in parts]
     real = None if any(g is None for g in G) else real_images(normal)
 
     def checked(b, w, duals, size):
@@ -1637,7 +1664,7 @@ def _admm_solution(x, u, rho, normal, b, priors, G, vectors, how):
         for g, u in zip(G, duals, strict=True):
             off.add_(u if g is None else g.H(u), alpha=rho)
         off = norm(off)
-        drawn = any(_draws(prior) for prior, *_ in parts)
+        drawn = any(map(_draws, parts))
         _solved([lambda: w], lambda _: off / size if size > 0 else 0.0, drawn)
 
     @torch.no_grad()
