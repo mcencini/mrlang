@@ -105,8 +105,15 @@ inline Reached reached(const compose::Pass &p) {
   return r;
 }
 
-/// Bytes of a table's lists: the entries, and for each place where they begin and which it is.
+/// Bytes of a table's lists: the entries, where those of each place begin and, for a pick or a
+/// fold, which place that is.  A transform goes over `places`, all there are.
 inline double listed(const compose::Table &t) { return 4 * double(t.all + 2 * t.many + 1); }
+inline double listed(const compose::Table &t, const Triple &grid) {
+  double places = 1;
+  for (int d = t.begin; d < t.end; ++d)
+    places *= double(grid[size_t(d)]);
+  return 4 * (double(t.all) + places + 1);
+}
 
 /// Whether two passes of a launch read or write the same image: of the input, of the output or, if
 /// they are of one part, of the working memory.
@@ -130,7 +137,7 @@ inline Side side(const compose::Place &at, const compose::Place *next, const Rea
   if (stores && next && next->adds)
     found.take(image, all - 1, one ? 0 : all - 1);
   if (at.table.many && std::find(seen->begin(), seen->end(), at.table.entries) == seen->end()) {
-    found.take(listed(at.table), all, 1);
+    found.take(listed(at.table, at.grid), all, 1);
     seen->push_back(at.table.entries);
   }
   if (at.fills) { // and the zeros between them
