@@ -171,7 +171,12 @@ def audit(lib, seed, factors, context, repeats, reference=None):
 
     out = torch.empty_like(before)
     return evaluate_native(
-        row, prepare, check=check, synchronize=lambda: None, repeats=repeats, seed=seed
+        row,
+        prepare,
+        check=check,
+        synchronize=lambda: None,
+        repeats=repeats,
+        seed=context.get("order_seed", seed),
     )
 
 
@@ -215,6 +220,12 @@ def sense(lib, context, repeats):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--seeds", type=int, nargs="+", help="explicit development draws"
+    )
+    parser.add_argument(
+        "--order-offset", type=int, default=0, help="change timing order only"
+    )
     parser.add_argument("--count", type=int, default=100)
     parser.add_argument("--start", type=int, default=41200)
     parser.add_argument("--repeats", type=int, default=0, help="paired timing rounds")
@@ -223,6 +234,15 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.threads < 1 or args.count < 1 or args.repeats < 0 or args.repeats == 1:
         parser.error("need products and either zero or at least two rounds")
+    if args.sense and (args.seeds or args.order_offset):
+        parser.error("seed options apply only to development draws")
+    seeds = args.seeds or range(args.start, args.start + args.count)
+
+    def metadata(seed):
+        if args.order_offset:
+            return dict(context, order_seed=seed + args.order_offset)
+        return context
+
     torch.set_num_threads(args.threads)
     with tempfile.TemporaryDirectory() as tmp:
         lib = library(Path(tmp))
@@ -241,8 +261,8 @@ if __name__ == "__main__":
                 sense(lib, context, args.repeats)
                 if args.sense
                 else (
-                    audit(lib, seed, product(seed), context, args.repeats)
-                    for seed in range(args.start, args.start + args.count)
+                    audit(lib, seed, product(seed), metadata(seed), args.repeats)
+                    for seed in seeds
                 )
             )
             for row in rows:
