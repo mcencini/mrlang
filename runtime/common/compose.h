@@ -2222,6 +2222,20 @@ inline bool goes_on(const Pass &a, const Pass &b, const Pass &c, int64_t i) {
   return ok;
 }
 
+/// Whether `d` lies as far on from `c` as `b` from `a`, all alike.
+inline bool even(const Pass &a, const Pass &b, const Pass &c, const Pass &d) {
+  if (!like(a, b) || !like(a, c) || !like(a, d))
+    return false;
+  std::array<std::vector<int64_t>, 4> at;
+  const Pass *const all[] = {&a, &b, &c, &d};
+  for (size_t i = 0; i < 4; ++i)
+    places_of(*all[i], [&](int64_t place) { at[i].push_back(place); });
+  bool ok = true;
+  for (size_t j = 0; ok && j < at[0].size(); ++j)
+    ok = at[1][j] - at[0][j] == at[3][j] - at[2][j];
+  return ok;
+}
+
 /// Whether a part's arrays are those of another one.
 inline bool alike(const Part &a, const Part &b) {
   bool ok = a.passes.size() == b.passes.size() && a.arrays.size() == b.arrays.size();
@@ -2322,6 +2336,12 @@ inline std::vector<Group> beside(const Plan &plan, const std::vector<Group> &gro
         if (!detail::goes_on(pass(g.first + j), pass(second + j), pass(h.first + j), g.times) ||
             pass(h.first + j).store.adds != pass(g.first + j).store.adds)
           return false;
+      // The steps within a group are those of the first one in each, and no image is written twice.
+      if (!detail::even(pass(g.first), pass(g.first + 1), pass(h.first), pass(h.first + 1)))
+        return false;
+      for (int64_t t = 0; t < g.times; ++t)
+        if (pass(g.first + t * g.items).store.image == pass(h.first).store.image)
+          return false;
       return true;
     };
     while (sums(g) && at < groups.size() && (g.times + 1) * g.items <= most && goes_on(groups[at]))
@@ -2403,17 +2423,8 @@ inline Crossed crossed(const Plan &plan, const Group &g, size_t k, int64_t n) {
     return Crossed::APART;
   const Part &one = plan.parts[size_t(g.first)], &two = plan.parts[size_t(g.first) + 1];
   const Pass &a = one.passes[k], &b = one.passes[k + 1], &c = two.passes[k], &d = two.passes[k + 1];
-  if (!detail::strided(a) || !detail::like(a, b) || !detail::like(a, c) || !detail::like(a, d) ||
-      alongside(plan, two, k, n) < n)
+  if (!detail::strided(a) || !detail::even(a, b, c, d) || alongside(plan, two, k, n) < n)
     return Crossed::APART;
-  // The step from pass to pass is that of the first part in each.
-  std::array<std::vector<int64_t>, 4> at;
-  const Pass *const all[] = {&a, &b, &c, &d};
-  for (size_t i = 0; i < 4; ++i)
-    detail::places_of(*all[i], [&](int64_t place) { at[i].push_back(place); });
-  for (size_t j = 0; j < at[0].size(); ++j)
-    if (at[1][j] - at[0][j] != at[3][j] - at[2][j])
-      return Crossed::APART;
   const bool output = a.store.array == Place::OUTPUT;
   const bool passes = a.store.image == b.store.image, parts = output && a.store.image == c.store.image;
   if (passes && !parts && b.store.adds && d.store.adds && a.store.adds == c.store.adds)
