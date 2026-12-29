@@ -165,7 +165,11 @@ def cg(
     torch.func.jvp support the positive-shift systems above with default
     x0 and device, optionally with a fixed linear preconditioner.
     vmap supports independent right hand sides and scalar shifts sharing
-    a single operator and preconditioner.
+    a single operator and preconditioner. Each transformed primal or
+    sensitivity solve uses an extra normal application per image to check
+    its relative residual against the larger of the solve tolerance and
+    32 single-precision epsilons. Failure raises RuntimeError. Use cg_steps
+    to differentiate a prescribed number of iterations.
     """
     if torch._C._are_functorch_transforms_active():
         from ._func_cg import transformed
