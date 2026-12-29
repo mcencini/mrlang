@@ -1,0 +1,108 @@
+N 128 way=kernels ready=True short path taken=True
+   written since: [False, False]
+   public            31.2 back    47.9 done
+   _attempt          27.3 back    44.4 done
+   launch.attempt    21.9 back    39.2 done
+   public            30.6 back    47.5 done
+   _attempt          27.1 back    44.1 done
+   launch.attempt    22.1 back    39.3 done
+   public, queued: 28.7 us back
+         300    0.007    0.000    0.008    0.000 {method 'attempt' of 'mrlang_call.Launch' objects}
+         300    0.001    0.000    0.012    0.000 _linop.py:504
+         300    0.001    0.000    0.011    0.000 _apply.py:935
+         300    0.001    0.000    0.002    0.000 _stream.py:92
+         600    0.000    0.000    0.000    0.000 _stream.py:16
+         300    0.000    0.000    0.002    0.000 _stream.py:92
+         300    0.000    0.000    0.011    0.000 _apply.py:105
+         300    0.000    0.000    0.001    0.000 _call.py:83(c
+         600    0.000    0.000    0.000    0.000 {method 'get' of 'dict' objects}
+A 128 way=kernels ready=True short path taken=True
+   written since: [False, False]
+   public            24.6 back    35.6 done
+   _attempt          21.3 back    32.4 done
+   launch.attempt    16.1 back    27.3 done
+   public            24.1 back    35.1 done
+   _attempt          21.3 back    32.3 done
+   launch.attempt    16.2 back    27.4 done
+   public, queued: 22.5 us back
+         300    0.005    0.000    0.006    0.000 {method 'attempt' of 'mrlang_call.Launch' objects}
+         300    0.001    0.000    0.010    0.000 _linop.py:504
+         300    0.001    0.000    0.008    0.000 _apply.py:935
+         300    0.001    0.000    0.002    0.000 _stream.py:92
+         600    0.000    0.000    0.000    0.000 _stream.py:16
+         300    0.000    0.000    0.002    0.000 _stream.py:92
+         300    0.000    0.000    0.009    0.000 _apply.py:105
+         300    0.000    0.000    0.001    0.000 _call.py:83(c
+         600    0.000    0.000    0.000    0.000 {method 'get' of 'dict' objects}
+AH 128 way=kernels ready=True short path taken=True
+   written since: [False, False]
+   public            24.5 back    36.1 done
+   _attempt          20.8 back    32.7 done
+   launch.attempt    16.0 back    27.7 done
+   public            24.5 back    36.0 done
+   _attempt          20.8 back    32.5 done
+   launch.attempt    16.0 back    27.8 done
+   public, queued: 22.2 us back
+         300    0.005    0.000    0.006    0.000 {method 'attempt' of 'mrlang_call.Launch' objects}
+         300    0.001    0.000    0.010    0.000 _linop.py:504
+         300    0.001    0.000    0.009    0.000 _apply.py:935
+         300    0.001    0.000    0.002    0.000 _stream.py:92
+         600    0.000    0.000    0.000    0.000 _stream.py:16
+         300    0.000    0.000    0.002    0.000 _stream.py:92
+         300    0.000    0.000    0.009    0.000 _apply.py:105
+         300    0.000    0.000    0.001    0.000 _call.py:83(c
+         600    0.000    0.000    0.000    0.000 {method 'get' of 'dict' objects}
+N 192 way=kernels ready=True short path taken=True
+   written since: [False, False]
+   public            31.2 back    59.5 done
+   _attempt          27.6 back    56.0 done
+   launch.attempt    22.8 back    51.1 done
+   public            31.2 back    59.4 done
+   _attempt          27.6 back    56.1 done
+   launch.attempt    22.2 back    50.8 done
+   public, queued: 28.6 us back
+         300    0.007    0.000    0.008    0.000 {method 'attempt' of 'mrlang_call.Launch' objects}
+         300    0.001    0.000    0.011    0.000 _apply.py:935
+         300    0.001    0.000    0.012    0.000 _linop.py:504
+         300    0.001    0.000    0.002    0.000 _stream.py:92
+         600    0.000    0.000    0.000    0.000 _stream.py:16
+         300    0.000    0.000    0.002    0.000 _stream.py:92
+         300    0.000    0.000    0.011    0.000 _apply.py:105
+         300    0.000    0.000    0.001    0.000 _call.py:83(c
+         600    0.000    0.000    0.000    0.000 {method 'get' of 'dict' objects}
+A 192 way=kernels ready=True short path taken=True
+   written since: [False, False]
+   public            24.2 back    41.3 done
+   _attempt          21.0 back    38.3 done
+   launch.attempt    15.7 back    33.1 done
+   public            24.4 back    41.7 done
+   _attempt          20.8 back    38.2 done
+   launch.attempt    15.7 back    33.2 done
+   public, queued: 22.5 us back
+         300    0.005    0.000    0.006    0.000 {method 'attempt' of 'mrlang_call.Launch' objects}
+         300    0.001    0.000    0.009    0.000 _apply.py:935
+         300    0.001    0.000    0.010    0.000 _linop.py:504
+         300    0.001    0.000    0.002    0.000 _stream.py:92
+         600    0.000    0.000    0.000    0.000 _stream.py:16
+         300    0.000    0.000    0.002    0.000 _stream.py:92
+         300    0.000    0.000    0.009    0.000 _apply.py:105
+         300    0.000    0.000    0.001    0.000 _call.py:83(c
+         600    0.000    0.000    0.000    0.000 {method 'get' of 'dict' objects}
+AH 192 way=kernels ready=True short path taken=True
+   written since: [False, False]
+   public            24.5 back    48.5 done
+   _attempt          20.8 back    45.0 done
+   launch.attempt    15.8 back    40.2 done
+   public            24.3 back    48.5 done
+   _attempt          20.8 back    45.0 done
+   launch.attempt    15.9 back    40.3 done
+   public, queued: 22.7 us back
+         300    0.005    0.000    0.006    0.000 {method 'attempt' of 'mrlang_call.Launch' objects}
+         300    0.001    0.000    0.009    0.000 _apply.py:935
+         300    0.001    0.000    0.010    0.000 _linop.py:504
+         300    0.001    0.000    0.002    0.000 _stream.py:92
+         600    0.000    0.000    0.000    0.000 _stream.py:16
+         300    0.000    0.000    0.002    0.000 _stream.py:92
+         300    0.000    0.000    0.009    0.000 _apply.py:105
+         300    0.000    0.000    0.001    0.000 _call.py:83(c
+         600    0.000    0.000    0.000    0.000 {method 'get' of 'dict' objects}
