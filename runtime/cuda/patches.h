@@ -89,6 +89,7 @@ struct Shared {
   size_t steps = 0, matrices = 0, parts = 0, line = 0, G = 0, vectors = 0, sums = 0, held = 0;
   size_t places = 0; // of the columns that are held, where the groups are `TABLED`
   size_t solving = 0; // bytes from `line` on
+  size_t after = 0;   // the eigenvectors: their end
   size_t bytes = 0;
 
   /// `enough`: that leaves room for other thread blocks; `most`: that there is.  Says in `a`
@@ -97,9 +98,7 @@ struct Shared {
   MRLANG_HD constexpr Shared(List &a, int kind, int own, int threads, size_t enough, size_t most,
                              int numbers = 0, bool tabled = false) {
     fit(a, kind, own, threads, enough, most, numbers);
-    // They may lie where the numbers of a solve go, which are free while pieces come and go.  A
-    // few bytes count: with 288 more than by hand 32 images took 12 % longer (A40), where 104 KiB
-    // given out by 256 bytes hold 5 thread blocks and not 6.
+    // They may lie where the numbers of a solve go, which are free while pieces come and go.
     const size_t table = size_t(a.K) * wide * sizeof(int64_t);
     if (tabled && !whole && table <= solving)
       places = line;
@@ -130,9 +129,10 @@ struct Shared {
     // A single step has the voxels where its eigenvectors are at other times, unless that
     // leaves threads without a number to read and there is room elsewhere.
     const size_t fields = kind == STEP ? 1 : 2, voxel = fields * a.K * a.L * sizeof(cx);
-    const bool all = (bytes - vectors) / sizeof(cx) >= fields * threads;
+    const size_t room = after - vectors;
+    const bool all = room / sizeof(cx) >= fields * threads;
     if (a.count == 1 && (all || bytes + voxel > enough))
-      wide = evenly(a.V, (bytes - vectors) / voxel);
+      wide = evenly(a.V, room / voxel);
     if (wide) {
       held = vectors;
       return;
@@ -140,9 +140,10 @@ struct Shared {
     if (bytes + voxel > most)
       return;
     wide = evenly(a.V, bytes + voxel > enough ? 1 : (enough - bytes) / voxel);
-    bytes += wide * voxel;
+    held = bytes, bytes += wide * voxel;
   }
 
+  static constexpr size_t LINE = 128;
   MRLANG_HD static constexpr size_t whole_16(size_t n) { return (n + 15) & ~size_t(15); }
 
   /// As many of V voxels at a time as fit, but no more than the same number of pieces needs:
@@ -162,10 +163,11 @@ struct Shared {
       at += whole_16(size);
       return here;
     };
+    // The matrices come before all that is short, so that rows of 16 or 32 numbers begin where
+    // lines of 128 bytes do, and a warp that reads one asks for no line more than it fills.
     take(own);
-    // Of the few kernels that have no list there, all numbers are known when compiled.
-    steps = take(threads ? a.count * sizeof(Step) : 0);
-    matrices = take(numbers * sizeof(float));
+    if (a.many(LOWER))
+      at = (at + LINE - 1) / LINE * LINE;
     int n = 0, before = 0;
     const int lowers = a.many(LOWER);
     bool share = false; // the columns of an entry
@@ -182,11 +184,15 @@ struct Shared {
       n = even > n ? even : n;
       share |= threads >= rows * (rows + 1);
     }
+    G = take(fields * n * n * sizeof(cx));
+    vectors = take(size_t(n) * n * sizeof(cx));
+    after = at;
     parts = take(share ? fields * threads * sizeof(cx) : 0);
     solving = n ? (6 * n + 4) * sizeof(float) : 0;
     line = take(solving);
-    G = take(fields * n * n * sizeof(cx));
-    vectors = take(size_t(n) * n * sizeof(cx));
+    // Of the few kernels that have no list there, all numbers are known when compiled.
+    steps = take(threads ? a.count * sizeof(Step) : 0);
+    matrices = take(numbers * sizeof(float));
     sums = take(a.many(SOFTEN) && deep < a.L ? fields * a.K * a.V * sizeof(float) : 0);
     held = take(fields * a.K * deep * wide * sizeof(cx));
     bytes = at;
