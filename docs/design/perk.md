@@ -91,17 +91,20 @@ dictionary has more atoms by a factor for each.
 
 ## Card
 
-A40, the same volumes and memory as above, with the kernels written by hand (BlochSim's,
-`src/blochsim/_perk_kernels.hpp`):
+A40, the same volumes as above; seconds, by the kernels written by hand (BlochSim's,
+`src/blochsim/_perk_kernels.hpp`), which are gone, and by the equation (22eadade), and MiB at the
+peak of both:
 
-| | maps | gradient | dictionary | PyTorch |
+| | maps, by hand | equation | gradient, by hand | equation |
 |---|---|---|---|---|
-| K 5 real, 1000 features | 0.086 s, 256 MiB | 0.20 s, 640 MiB | 0.26 s, 321 MiB | 1.06 s |
-| K 5 complex, 1000 | 0.100 s, 256 MiB | 0.22 s, 640 MiB | 1.57 s, 322 MiB | 1.05 s |
-| K 10 complex, 1000 | 0.133 s, 256 MiB | 0.26 s, 1280 MiB | 2.89 s, 324 MiB | 1.07 s |
-| K 5 real, 300 | 0.028 s, 256 MiB | 0.07 s, 640 MiB | 0.26 s, 321 MiB | 0.37 s |
+| K 5 real, 1000 features | 0.087 | 0.054 | 0.202 | 0.149 |
+| K 5 complex, 1000 | 0.100 | 0.067 | 0.221 | 0.186 |
+| K 10 complex, 1000 | 0.132 | 0.106 | 0.263 | 0.274 |
+| K 5 real, 300 | 0.028 | 0.020 | 0.071 | 0.059 |
+| peak | 256 | 256 | 640, K 10 1280 | 640, K 10 1280 |
 
-The errors of T1 and T2 are those of the processor.
+The dictionary took 0.26, 1.57, 2.89 and 0.26 s with 321 to 324 MiB, PyTorch 1.06, 1.05, 1.07 and
+0.37 s. The errors of T1 and T2 are those of the processor.
 
 ## The equation against the kernels written by hand
 
