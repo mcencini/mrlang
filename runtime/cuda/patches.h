@@ -15,6 +15,7 @@
 
 #pragma once
 
+#include "../low_rank_everywhere.h"
 #include "matrices.h"
 
 #include <type_traits>
