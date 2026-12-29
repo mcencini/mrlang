@@ -43,13 +43,24 @@ class TestReplicaContract(unittest.TestCase):
         _, _, d = variance_moments(n, p)
         zero = sum(w for w, v in d if v == 0)
         mean_sd = sum(float(w) * math.sqrt(float(v)) for w, v in d)
-        rmse = math.sqrt(sum(float(w) * (math.sqrt(float(v)) - sigma) ** 2 for w, v in d))
-        relative_sd = math.sqrt(sum(float(w) * (math.sqrt(float(v)) - mean_sd) ** 2 for w, v in d)) / sigma
+        rmse = math.sqrt(
+            sum(float(w) * (math.sqrt(float(v)) - sigma) ** 2 for w, v in d)
+        )
+        relative_sd = (
+            math.sqrt(
+                sum(float(w) * (math.sqrt(float(v)) - mean_sd) ** 2 for w, v in d)
+            )
+            / sigma
+        )
         gaussian_error = 1 / math.sqrt(2 * (n - 1))
         self.assertEqual(zero, p**n + (1 - p) ** n)
         self.assertGreater(float(zero), 0.36)
         self.assertGreater(relative_sd, 5 * gaussian_error)
-        print(f"p={float(p)}, n={n}: P(zero SD)={float(zero):.6f}, relative SD={relative_sd:.6f}, relative RMSE={rmse / sigma:.6f}, Gaussian asymptotic={gaussian_error:.6f}")
+        print(
+            f"p={float(p)}, n={n}: P(zero SD)={float(zero):.6f}, "
+            f"relative SD={relative_sd:.6f}, relative RMSE={rmse / sigma:.6f}, "
+            f"Gaussian asymptotic={gaussian_error:.6f}"
+        )
 
 
 if __name__ == "__main__":

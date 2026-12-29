@@ -34,22 +34,23 @@ class TestLinearity(unittest.TestCase):
     def test_odd_and_even_are_distinct(self):
         rng = random.Random(230294)
         for _ in range(500):
-            a, b, c, x, v = [Q(rng.randrange(-20, 21), 7) for _ in range(5)]
+            a, b, c, x, v = (Q(rng.randrange(-20, 21), 7) for _ in range(5))
             step = Q(rng.randrange(1, 9), 8)
-            f = lambda z: a * z * z + b * z + c
+
+            def f(z, a=a, b=b, c=c):
+                return a * z * z + b * z + c
+
             odd, even = components(f, x, v, step)
             self.assertEqual(odd, (2 * a * x + b) * v)
             self.assertEqual(even, a * (step * v) ** 2)
-            self.assertEqual(
-                f(x + step * v) - f(x) - step * odd, even
-            )
-            self.assertEqual(
-                f(x - step * v) - f(x) + step * odd, even
-            )
+            self.assertEqual(f(x + step * v) - f(x) - step * odd, even)
+            self.assertEqual(f(x - step * v) - f(x) + step * odd, even)
 
     def test_single_direction_not_certificate(self):
         # A perturbation confined to one coordinate misses an orthogonal term.
-        f = lambda x, y: y * y
+        def f(x, y):
+            return y * y
+
         self.assertEqual(f(1, 0), f(-1, 0))
         self.assertEqual(f(1, 0), f(0, 0))
         self.assertNotEqual(f(0, 1), f(0, 0))

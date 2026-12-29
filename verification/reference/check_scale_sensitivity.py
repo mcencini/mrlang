@@ -14,9 +14,9 @@ It checks exact rational stationary points with nonzero residual and
 positive curvature, not any MRLang implementation or Lean theorem.
 """
 
-from fractions import Fraction as Q
 import itertools
 import unittest
+from fractions import Fraction as Q
 
 
 def stationary(z, r):
