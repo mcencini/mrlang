@@ -1175,6 +1175,11 @@ class _Packed(NamedTuple):
     shape: tuple[int, ...]
 
 
+#: Bytes from which on an array waits for its gradient in half precision: there is one
+#: of every step.  10 steps of 1024 x 1024: as fast as with whole ones.
+_HALVED = 1 << 20
+
+
 def _lighter(saved, others):
     """What a step keeps for its gradient, and the shape of what is in half precision
     of that, or None: large arrays that nobody else holds, as ``others`` are held.
@@ -1182,7 +1187,8 @@ def _lighter(saved, others):
     held = {t.untyped_storage().data_ptr() for t in others}
     out, shapes = [], []
     for t in saved:
-        light = t.dtype == torch.complex64 and _stream.large(t) and _native.halves()
+        light = t.numel() * t.element_size() >= _HALVED and _native.halves()
+        light = light and t.dtype == torch.complex64
         light = light and t.untyped_storage().data_ptr() not in held
         out.append(_native.halve(t) if light else t)
         shapes.append(t.shape if light else None)

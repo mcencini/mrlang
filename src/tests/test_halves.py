@@ -6,7 +6,7 @@ import math
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _native, _stream, _tape
+from mrlang import _native, _tape
 from test_generalized_variation import problem
 from test_one_array import cards  # noqa: F401
 
@@ -122,7 +122,7 @@ BLOCKS = {
 def gradients(name, monkeypatch, halves, learns, device):
     """Those of six steps, and the images that are kept for them."""
     monkeypatch.setenv("MRLANG_HALVES", str(int(halves)))
-    monkeypatch.setattr(_stream, "_LARGE", 0)
+    monkeypatch.setattr(_tape, "_HALVED", 0)
     maps = [problem((12, 9, 10))[1].to(device).roll(k, 0) for k in range(4)]
     A = mr.Sense(torch.stack(maps[1:]) / maps[0].abs().max())
     normal, b = A.N, A.N(maps[0])
@@ -173,7 +173,7 @@ def test_the_gradient_of_a_fixed_point_from_halves(device, monkeypatch):
         x.abs().square().sum().backward()
         return b.grad
 
-    monkeypatch.setattr(_stream, "_LARGE", 0)
+    monkeypatch.setattr(_tape, "_HALVED", 0)
     assert 0 < rel(gradient(True), gradient(False)) < 3e-3
 
 
@@ -236,7 +236,7 @@ def test_long_loops_hold_no_halves(monkeypatch):
 def test_a_derivative_reads_halves_where_they_lie(name, fixed, device, monkeypatch):
     """What only the derivatives of shrinkages read is not unpacked: to the bit the same
     gradient, which holds a half in place of the whole array."""
-    monkeypatch.setattr(_stream, "_LARGE", 0)
+    monkeypatch.setattr(_tape, "_HALVED", 0)
     blocks = BLOCKS | {
         "tgv by pridu": lambda: mr.PRIDUBlock(P.TotalGeneralizedVariation(AXES, 0.1))
     }
