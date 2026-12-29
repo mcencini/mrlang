@@ -126,6 +126,12 @@ struct Kernel {
   bool operator==(const Kernel &o) const { return by == o.by && m == o.m && of == o.of && from == o.from; }
 };
 
+/// Weights that are told with every run have their number, from 1 on, in the bits of an address
+/// from this one on, where no array lies: where they are to each other nobody knows before.
+constexpr int TOLD = 58;
+inline int64_t told_as(int64_t at) { return at >> TOLD; }
+inline int64_t told_as(const void *at) { return told_as(int64_t(reinterpret_cast<intptr_t>(at))); }
+
 /// Weights of one image; those of the next of a group lie `step` bytes on.
 struct Weight {
   const char *data = nullptr;
@@ -1549,7 +1555,8 @@ struct Maker {
     for (size_t k = 0; k < out->size(); ++k)
       for (size_t c = 1; c < each.size(); ++c) {
         const int64_t step = each[c][k].data - each[c - 1][k].data;
-        if (each[c][k].number != each[0][k].number || !(each[c][k].phase == each[0][k].phase))
+        if (each[c][k].number != each[0][k].number || !(each[c][k].phase == each[0][k].phase) ||
+            told_as(each[c][k].data) != told_as(each[0][k].data))
           return false;
         if (c == 1)
           (*out)[k].step = step;
@@ -2211,6 +2218,24 @@ template <class What> void places_of(const Pass &p, const What &what) {
     bytes(m.data), bytes(m.blend.data), bytes(m.kept);
 }
 
+/// Whether so many times these places add up to nothing, wherever the arrays will lie that a run
+/// tells: each of those is there as often as it is taken away.
+struct Times {
+  int64_t n, place;
+};
+template <size_t N> bool balance(const std::array<Times, N> &all) {
+  int64_t sum = 0;
+  bool ok = true;
+  for (const Times &one : all) {
+    int64_t often = 0;
+    for (const Times &other : all)
+      often += told_as(other.place) == told_as(one.place) ? other.n : 0;
+    ok = ok && often == 0;
+    sum += one.n * (one.place & ((int64_t(1) << TOLD) - 1));
+  }
+  return ok && sum == 0;
+}
+
 /// Whether `c` is `a` but for that, and lies `i` times as far on as `b`.
 inline bool goes_on(const Pass &a, const Pass &b, const Pass &c, int64_t i) {
   if (!like(a, b) || !like(a, c))
@@ -2221,7 +2246,7 @@ inline bool goes_on(const Pass &a, const Pass &b, const Pass &c, int64_t i) {
     places_of(*all[k], [&](int64_t place) { at[k].push_back(place); });
   bool ok = true;
   for (size_t k = 0; ok && k < at[0].size(); ++k)
-    ok = at[2][k] - at[0][k] == i * (at[1][k] - at[0][k]);
+    ok = balance<3>({{{1, at[2][k]}, {-i, at[1][k]}, {i - 1, at[0][k]}}});
   return ok;
 }
 
@@ -2235,7 +2260,7 @@ inline bool even(const Pass &a, const Pass &b, const Pass &c, const Pass &d) {
     places_of(*all[i], [&](int64_t place) { at[i].push_back(place); });
   bool ok = true;
   for (size_t j = 0; ok && j < at[0].size(); ++j)
-    ok = at[1][j] - at[0][j] == at[3][j] - at[2][j];
+    ok = balance<4>({{{1, at[1][j]}, {-1, at[0][j]}, {-1, at[3][j]}, {1, at[2][j]}}});
   return ok;
 }
 
@@ -2547,7 +2572,7 @@ inline bool even(const Plan &plan, const Planes &p) {
           return false;
       places(b, &at[3]);
       for (size_t k = 0; k < at[0].size(); ++k)
-        if (at[3][k] - at[0][k] != i * (at[1][k] - at[0][k]) + c * (at[2][k] - at[0][k]))
+        if (!balance<4>({{{1, at[3][k]}, {-i, at[1][k]}, {-c, at[2][k]}, {i + c - 1, at[0][k]}}}))
           return false;
     }
   return true;

@@ -1341,6 +1341,40 @@ def test_weights_that_are_told_with_every_run(back, library, monkeypatch):
         assert (got - want).abs().max() < 2e-5 * want.abs().max()
 
 
+@pytest.mark.parametrize("mixed", [False, True])
+@pytest.mark.parametrize("sums, each", [(1, 3), (1, 4), (2, 2), (2, 3), (3, 2), (4, 1)])
+def test_weights_told_anew_may_lie_anywhere(sums, each, mixed, library, monkeypatch):
+    """Their numbers are evenly apart, the arrays need not be: no way through a product
+    may take the steps from one to the next for known."""
+    lib, _, _ = library
+    monkeypatch.setattr(_composed, "_library", lambda device: _composed._entries(lib))
+    g, host = torch.Generator().manual_seed(sums * 8 + each), torch.device("cpu")
+    w = lambda *n: torch.randn(*n, dtype=torch.complex64, generator=g)  # noqa: E731
+    many, n, m = sums * each, 6, 8
+    maps, matrix, x = w(2 * many + 1, n, m), w(2, sums), w(many, n, m)
+
+    def through(weights):
+        terms = [Multiply(v) @ FFT(v.shape, (1,), centred=False) for v in weights]
+        rows = [mr.hstack(terms[k : k + each]) for k in range(0, many, each)]
+        op = mr.block_diag(rows) if sums > 1 else rows[0]
+        return mr.Mix(matrix, op.oshape, 0) @ op if mixed else op
+
+    op = through([torch.empty_like(v, device="meta") for v in maps[:many].split(1)])
+    ways = _composed.ways(op, host, lacking=False)
+    assert ways or mixed, _composed.composed(op, host)
+    lines = torch.fft.fft(x.to(torch.complex128), dim=1, norm="ortho")
+    for name in ways:
+        made = _composed.composed(op, host, name)
+        for order in (torch.arange(many), torch.randperm(2 * many + 1, generator=g)):
+            weights = [maps[k : k + 1] for k in order[:many].tolist()]
+            want = (torch.cat(weights) * lines).reshape(sums, each, n, m).sum(1)
+            if mixed:
+                want = torch.einsum("ab,byx->ayx", matrix.to(want.dtype), want)
+            made.given(torch.empty(0, 3, dtype=torch.float64), weights)
+            got = made._apply_native(x)
+            assert (got - want).abs().max() < 2e-5 * want.abs().max(), (name, order)
+
+
 @pytest.mark.parametrize("seed", range(16))
 @pytest.mark.parametrize("what", range(4))
 def test_a_volume_or_two_through_shears(what, seed, library, monkeypatch):
