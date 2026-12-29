@@ -689,7 +689,7 @@ def fista(
     one, count, start = _places.first(stack, b, x0)
     times, parts = iters * count + (0 if step is not None else EIG_ITERS), None
     if monitor is None:
-        parts = _places.plan(normal, [prior], one, _where(b), times, 4)
+        parts = _places.plan(normal, [prior], one, _where(b), times, 4, turns=True)
     # x, z, the gradient and the prox's temporary
     like = parts.like if parts else one
     vectors = 4 + _stream.to_come(like, normal)
@@ -1266,7 +1266,7 @@ def admm(
             times = count * iters * solve["iters"]
             at = _where(b) if device == b.device else device
             held = 4 + 2 * len(priors)
-            parts = _places.plan(normal, priors, one, at, times, held)
+            parts = _places.plan(normal, priors, one, at, times, held, turns=True)
         if parts is not None:
 
             from . import _splits  # made on top of the solvers

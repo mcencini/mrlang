@@ -130,7 +130,10 @@ passes of their own. Which is faster is asked of the planner for the kernels the
 (`apart_on_card` in `runtime/common/arrange.h`): the seconds of a product either way, those
 of bringing the maps once a solve, and for a phase in front of the encoding a pass over the
 image on either side of every product, which places have in their maps. Within a twentieth
-the leaner way is taken. Only the first places are charged the wait for their launches: the
+the leaner way is taken. An image that lies in the order of the passes stays whole, and so
+does one that the solver turns into it (`_layout.Lending`): the passes are the same then, and
+the copies and launches of places cost 7 to 18 % on an A40 (seven volumes, 4 to 24 coils,
+pull request 342). Only the first places are charged the wait for their launches: the
 card is busy with them when the next are launched. What does not fit whole goes by places
 whatever the seconds say. Before, a card always took places, but never with a phase, a real
 image or a sum of shots around the encoding.

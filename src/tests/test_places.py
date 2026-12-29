@@ -47,8 +47,8 @@ def both(monkeypatch):
     def compared(run, size):
         made, plan = [], _places.plan
 
-        def seen(*args):
-            made.append(plan(*args))
+        def seen(*args, **how):
+            made.append(plan(*args, **how))
             return made[-1]
 
         monkeypatch.setattr(_places, "plan", seen)
@@ -616,8 +616,8 @@ def test_a_weight_of_the_image_goes_into_the_maps_of_a_solve(
     known = mr.Sense(maps * weight * (1 if real else phase), mask=mask, **within)
     b, made, plan = behind.N(cplx(*shape)), [], _places.plan
 
-    def seen(*args):
-        made.append(plan(*args))
+    def seen(*args, **how):
+        made.append(plan(*args, **how))
         return made[-1]
 
     def solve(normal):
@@ -666,8 +666,8 @@ def test_shots_with_a_phase_each_are_solved_a_few_places_at_a_time(
             return mr.cg(A.N, b, lam=0.1, iters=60)
         return mr.admm(A.N, b, P.TotalVariation((-3, -2), 0.01), iters=100, rho=0.05)
 
-    def seen(*args):
-        made.append(plan(*args))
+    def seen(*args, **how):
+        made.append(plan(*args, **how))
         return made[-1]
 
     monkeypatch.setenv("MRLANG_PLACES", "0")
@@ -709,32 +709,46 @@ def in_parts(flat, size, card):
     return seconds(one, card) + (parts - 1) * seconds(one, card, True)
 
 
-@pytest.mark.parametrize(
-    "n, size, told, whole, apart",
-    [(192, 48, 5.003, 2.519, 2.161), (256, 32, 11.030, 5.645, 4.891)],
-)
-def test_a_card_does_not_wait_for_the_launches_of_later_places(
-    n, size, told, whole, apart
-):
-    """An A40, 8 coils, random lines, readout first: ``told`` are the ms the planner has
-    for the product of the whole, then ms an iteration of twenty of conjugate gradients
-    (pull request 217).  Told alone, the places take longer."""
+#: ms an iteration of twenty on an A40, whole and by places, which of the axes is alike,
+#: and whether the whole is turned where it lies (pull request 342).
+AGAIN = [
+    ("cg", (192, 192, 192), 8, 0, 4.04, 4.35),
+    ("cg", (320, 320, 320), 6, 0, 20.35, 21.87),
+    ("cg", (64, 256, 256), 24, 0, 3.66, 4.09),
+    ("cg", (192, 192, 192), 8, 2, 6.00, 4.33),
+    ("cg", (256, 256, 256), 8, 2, 13.99, 9.93),
+    ("cg", (320, 320, 320), 6, 2, 28.28, 22.19),
+    ("cg", (160, 224, 224), 4, 2, 6.54, 4.64),
+    ("cg", (64, 256, 256), 24, 2, 6.92, 5.00),
+    ("fista", (256, 256, 256), 8, 0, 12.08, 13.28),
+    ("fista", (256, 256, 256), 8, 2, 12.54, 13.34),
+    ("fista", (240, 256, 320), 12, 2, 22.74, 24.28),
+]
+
+
+@pytest.mark.parametrize("solver, shape, coils, alike, whole, apart", AGAIN)
+def test_the_way_a_card_was_faster_by(solver, shape, coils, alike, whole, apart):
+    """An image that lies in the order of the passes stays whole, and one that is turned
+    into it.  Any other goes by places, which wait for their launches only once."""
     a40 = _choices._reached(_choices._known()["MACHINES"]["NVIDIA A40"], "cuda")
-    maps = torch.zeros((), dtype=torch.complex64).expand(8, n, n, n)
-    mask = (torch.rand(1, n, n) < 0.5).float()
-    flat = _layout._flat(mr.Sense(maps, mask=mask).N)
+    maps = torch.zeros((), dtype=torch.complex64).expand(coils, *shape)
+    some = [1 if a == alike else n for a, n in enumerate(shape)]
+    mask = (torch.arange(math.prod(some)) % 7 < 3).float().view(some)
+    N = mr.Sense(maps, mask=mask).N
+    flat = _layout._flat(N)
+    assert flat.order[0] == alike
     solve = True, 1, 20, 4.0, 30 << 30
-    assert extension().places((flat.said(False),), (), (), solve, -1, -1) == (0, size)
-    one = flat.around(flat.room(size, "meta"), flat.between)
-    assert n // size * seconds(one, a40) > told * 1e-3 and apart < whole
-    how = flat.said(False), solve, told * 1e-3, in_parts(flat, size, a40), size
-    assert extension().apart_on_card(*how, 64 * n**3, 1, a40.memory)
+    _, size = extension().places((flat.said(False),), (), (), solve, -1, -1)
+    lines = seconds(_lattice.stand_in(N, torch.device("cuda")), a40)
+    how = flat.said(False), solve, lines, in_parts(flat, size, a40), size
+    how = *how, 8 * math.prod(maps.shape), 1, a40.memory, solver == "fista"
+    assert extension().apart_on_card(*how) == (apart < whole)
 
 
 def test_what_does_not_fit_on_a_card_goes_by_places():
     """Whatever the products take."""
     said = (0, 1, 2), (256, 256, 256), 8, 1, 0, 0, False, False, False
-    how = 1e-2, 3e-2, 32, 0, 1, 5e11
+    how = 1e-2, 3e-2, 32, 0, 1, 5e11, False
     for budget, few in ((2 << 30, False), (512 << 20, True)):
         solve = True, 1, 8, 10.0, budget
         assert extension().apart_on_card(said, solve, *how) == few
@@ -765,6 +779,7 @@ def test_a_card_takes_places_apart_where_that_is_faster(kind, shape, whole, few)
         bytes_,
         1,
         a40.memory,
+        False,
     )
     assert found == (few < whole)
 
