@@ -80,3 +80,40 @@ projection onto the initial residual and its image under the shifted
 system checks the two-step iterate, gradients and mixed Hessian products
 in load, stiffness, spacing, start and shift. The reference residual
 remains nonzero so a converged solve would change the target.
+
+## Differentiating a shifted equilibrium
+
+For a converged response, call the separate private helper
+
+```python
+from mrlang._elasticity import anisotropic_equilibrium
+
+u = anisotropic_equilibrium(
+    grid, load, stiffness, shift=shift, iters=60, tol=5e-6
+)
+```
+
+With K = Eᴴ C E + sI, the target is K u = b. Its tangent solves
+K du = db − (dK)u, including changes in grid spacing, spatial
+coefficients and shift. The implementation uses the existing implicit
+CG rule, supplying the material and spacing as explicit differentiable
+inputs. The primal and sensitivity solves use the same matrix-free
+stencil action. The iteration cap is a budget. For derivatives of
+a fixed number of steps use `anisotropic_steps`.
+
+Supply one complex64 CPU load, float32 coefficients and a positive
+normal-range float32 scalar shift tensor. At every site, each diagonal
+of the real symmetric material must exceed the sum of absolute
+off-diagonal entries in its row. The check allows for rounding in the
+float64 sum. This sufficient condition can reject valid materials.
+A positive shift removes grid null modes. Conditioning still affects
+solution and derivative accuracy.
+
+CG checks the residual every step and recomputes the original-system
+residual after each primal, adjoint and tangent solve. Failure raises.
+Supply a relative tolerance of at least 32 float32 epsilons and less
+than one. The existing CG sensitivity tolerance context also applies.
+Two simultaneous forward levels are unsupported. The tested mixed
+products use reverse-over-reverse and forward-over-reverse.
+`test_elastic_equilibrium.py` compares them to a direct complex128 solve
+of the independently differentiated full strain energy.
