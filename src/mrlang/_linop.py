@@ -591,6 +591,13 @@ class Spread(Later):
         return self.of(move(self.compact))
 
 
+def refilled(f) -> bool:
+    """Whether the weights of ``f`` are written into between runs: what they hold while a
+    run is planned, maybe nothing yet, says nothing of what they will hold in it."""
+    given = f.__dict__
+    return given.get("_rewritten", False) or given.get("_refilled", False)
+
+
 def as_given(op) -> torch.Tensor:
     """The weights of ``op`` in full shape, but not written out where they were
     given alike along an axis: for all that is no kernel."""

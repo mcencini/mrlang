@@ -33,6 +33,7 @@ from ._linop import (
     _gram,
     _once,
     as_given,
+    refilled,
 )
 from ._runtime import rewrite_library
 
@@ -242,7 +243,7 @@ def _varies(f: LinearOperator) -> int | None:
     g, _ = _plain(f)
     if not isinstance(g, Multiply) or g.ishape != g.oshape or g.pairs or live(g):
         return None
-    if getattr(g, "_rewritten", False) or getattr(g, "_refilled", False):
+    if refilled(g):
         return None
     if as_given(g).dtype in (torch.float64, torch.complex128):
         return None
