@@ -4106,6 +4106,12 @@ struct Any {
 
 		made->good = join(plan.parts[part], axes, which, to, only, made.get());
 
+		if (!made->good) {	/* nobody reads them */
+
+			made->there = std::vector<Chain>();
+			made->back = std::vector<Chain>();
+		}
+
 		if ((nullptr != slot) && (nullptr == kept) && slot->found.compare_exchange_strong(kept, made.get(), std::memory_order_acq_rel))
 			return made.release();
 
