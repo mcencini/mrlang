@@ -76,7 +76,7 @@ and always requires an explicit request.
 
 ## Implicit derivatives in the acquisition data (#290, #294)
 
-For a fixed Cartesian or local encoding and positive damping, pass
+For a fixed Cartesian, local or direct NUFFT encoding and positive damping, pass
 `implicit=True` to differentiate the converged solution. For example,
 
 ```python
@@ -99,8 +99,14 @@ sizes, so it can exceed a cap that admits the primal. Nonconvergence
 raises even for the primal in implicit mode. Statistics describe only
 the original solve. Keep the encoding fixed through all derivatives.
 
+For radial data use a single unbatched direct NUFFT with
+`toeplitz=False`. Fixed sample weights are supported. The backward
+solve uses the paired adjoint and the same damping. Replacing or writing
+the trajectory or internal sample weights invalidates a tuned plan and
+any outstanding backward pass.
+
 Supported interfaces are PyTorch autograd and forward AD. Trainable
-weights, NUFFT derivatives, torch.func transforms and derivatives of
+weights, trajectory derivatives, torch.func transforms and derivatives of
 truncated LSQR or LSMR iterations remain outside this contract.
 
 ## Opting into direct reductions and CG (#259)
@@ -272,8 +278,8 @@ loss(x).backward()
 ```
 
 This opts into implicit data derivatives on replay. The encoding must be
-fixed, local or Cartesian. Positive damping is required. Only LSQR and
-LSMR support this mode. Neither calibration input is retained by the plan.
+fixed and local, Cartesian or direct NUFFT. Positive damping is required.
+Only LSQR and LSMR support this mode. Neither calibration input is retained by the plan.
 Each sample times one solve with A and one with A.H on the example
 cotangent. This measures the numerical work without building a gradient
 graph or timing the loss. Both solves must pass the original residual

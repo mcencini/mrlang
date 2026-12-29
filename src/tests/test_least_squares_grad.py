@@ -112,3 +112,69 @@ def test_refuse_derived_coil_weight_change(action):
             torch.autograd.grad(x.real.sum(), b)
         else:
             plan.solve(b)
+
+
+@pytest.mark.parametrize("method", ["lsqr", "lsmr", "tune"])
+@pytest.mark.parametrize("weighted", [False, True])
+def test_radial_data_derivatives(method, weighted):
+    from test_precond import spokes
+
+    traj = spokes(4, 3)
+    w = torch.linspace(0.5, 1, 8) * (1 + 0.2j) if weighted else None
+    op = mr.NUFFT(traj, (4, 4), weights=w, toeplitz=False)
+    g = torch.Generator().manual_seed(259)
+    b = torch.randn(op.oshape, generator=g, dtype=torch.complex64)
+    db = b.flip(0).conj()
+    opts = dict(damp=0.8, check=1, tol=5e-6)
+    if method == "tune":
+        plan = mr.tune_least_squares(
+            op, b, cotangent=torch.ones(op.ishape, dtype=b.dtype), rounds=3, **opts
+        )
+        assert plan.method in ("lsqr", "lsmr") and plan.implicit
+        solve = plan.solve
+    else:
+
+        def solve(data):
+            return mr.least_squares(op, data, method=method, implicit=True, **opts)
+
+    # Form the tiny matrix from forward products only, then differentiate
+    # the dense minimizer independently of the paired native adjoint.
+    eye = torch.eye(16, dtype=b.dtype)
+    a = torch.stack([op(e.view(4, 4)).flatten() for e in eye], 1).cdouble()
+    j = torch.linalg.solve(a.mH @ a + 0.64 * eye.cdouble(), a.mH)
+    with torch.no_grad(), forward_ad.dual_level():
+        _, dx = forward_ad.unpack_dual(solve(forward_ad.make_dual(b, db)).x)
+    x = solve(b.requires_grad_()).x
+    grad = torch.autograd.grad(x.abs().square().sum(), b, create_graph=True)[0]
+    hv = torch.autograd.grad(grad, b, db)[0]
+    for actual, ref in [
+        (x, j @ b.flatten().cdouble()),
+        (dx, j @ db.flatten().cdouble()),
+        (grad, 2 * j.mH @ j @ b.flatten().cdouble()),
+        (hv, 2 * j.mH @ j @ db.flatten().cdouble()),
+    ]:
+        torch.testing.assert_close(
+            actual.flatten().cdouble(), ref, rtol=8e-5, atol=2e-5
+        )
+
+
+@pytest.mark.parametrize("name", ["traj", "weights"])
+@pytest.mark.parametrize("replace", [False, True])
+def test_radial_inputs_fixed_through_replay_and_backward(name, replace):
+    from test_precond import spokes
+
+    op = mr.NUFFT(spokes(4, 3), (4, 4), weights=torch.ones(8), toeplitz=False)
+    b = torch.ones(op.oshape, dtype=torch.complex64)
+    plan = mr.tune_least_squares(
+        op, b, cotangent=torch.ones(op.ishape, dtype=b.dtype), rounds=3, damp=1.0
+    )
+    x = plan.solve(b.requires_grad_()).x
+    source = getattr(op, name)
+    if replace:
+        setattr(op, name, source.clone())
+    else:
+        source.mul_(0.75)
+    with pytest.raises(RuntimeError, match="retune|tensor replaced"):
+        plan.solve(b)
+    with pytest.raises(RuntimeError, match="modified|tensor replaced"):
+        x.real.sum().backward()

@@ -39,6 +39,8 @@ def _sources(a):
             continue
         if type(op) is NUFFT:
             yield op.traj
+            if op.weights is not None:
+                yield op.weights
             continue
         spread = vars(op).get("_spread")
         w = vars(op).get("weights")
@@ -113,12 +115,20 @@ def _validate(a, b, implicit):
         op = factor.op if type(factor) is _Adjoint else factor
         if type(op) is FFT:
             continue
-        if type(op) is NUFFT and tracked(op.traj):
-            raise ValueError("need fixed trajectories")
-        if implicit and type(op) is NUFFT:
-            raise ValueError(
-                "implicit least squares needs a Cartesian or local encoding"
-            )
+        if type(op) is NUFFT:
+            # Backward solves with A.H. Verify the same direct pair in
+            # either orientation and save both inputs used by the samples.
+            if tracked(op.traj) or (op.weights is not None and tracked(op.weights)):
+                raise ValueError("need fixed trajectories and sample weights")
+            forward = op.H if op.adjoint else op
+            if op.traj is not forward.traj or op.weights is not forward.weights:
+                raise ValueError("need matching NUFFT inputs")
+            _shifted._structure(forward)
+            if implicit:
+                weights.append(op.traj)
+                if op.weights is not None:
+                    weights.append(op.weights)
+            continue
         _shifted._structure(op)
         if implicit:
             weights.append(as_given(op))
@@ -195,8 +205,8 @@ def least_squares(
     weight. The returned residual is ||A x - b||. Convergence requires
     ||A.H(A x - b) + damp² x|| <= tol ||A.H b||. Inspect result.converged
     before using a truncated solve. With implicit=True and positive damping,
-    differentiate the converged solution in the data for fixed Cartesian
-    or local operators. Each solve must converge, including in backward.
+    differentiate the converged solution in the data for fixed Cartesian,
+    local or direct NUFFT operators. Each solve must converge, including in backward.
     The method and state limit apply to each derivative solve too.
     """
     weights = _validate(a, b, implicit)
