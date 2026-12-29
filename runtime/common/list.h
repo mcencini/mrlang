@@ -192,6 +192,8 @@ struct What {
   double ratio = 0;               //
   const void *point = nullptr;    // ... or the derivative at this array, and for those
   const void *beyond = nullptr;   // from `split` on at the other
+  double unit = 0;                // They are `Halved`, of this unit, or 0,
+  double further = 0;             // and of that
   /// How many factors have room in an entry of an array.
   int64_t numbers() const { return point || first->pairs ? 1 : 2; }
   int identities = 0;             // SOLVE: the G that are the identity, and
@@ -1480,6 +1482,8 @@ private:
           from != NONE) {
         o.point = whats[from].point;
         o.beyond = whats[from].beyond;
+        o.unit = whats[from].unit;
+        o.further = whats[from].further;
       }
       if (s.kind == SETTLE || s.kind == DIVERGE) {
         o.in[0] = at(s.beside);

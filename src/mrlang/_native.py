@@ -919,7 +919,8 @@ class ProxStep:
             self._soft(PROX_SOFT, layout_of(prior._on_device(pool.device), self.shape))
         elif kind is P.Tangent:
             self._soft(PROX_TANGENT, layout_of(prior, self.shape))
-            c.point = prior.point.data_ptr()
+            self.point = prior.point
+            c.point = self.point.data_ptr()
         elif kind is P.Slope:
             self._slope(pool, turns, skip, coefficients)
             return
@@ -2275,6 +2276,23 @@ def unhalve(half: torch.Tensor, shape) -> torch.Tensor:
     x = torch.empty(shape, dtype=torch.complex64, device=half.device)
     _converted("unhalve", half, x, x.numel())
     return x
+
+
+def in_halves(x: torch.Tensor) -> tuple[torch.Tensor, float]:
+    """``x`` with pairs of halves, and the unit they are multiples of: for ``Halved``
+    in runtime/common/halves.h.  With one unit for all, small entries keep their digits
+    down to 1e-9 of the largest."""
+    parts = torch.view_as_real(x)
+    low, high = parts.aminmax()
+    unit = float(torch.maximum(-low, high)) / 65504 or 1.0
+    out = torch.empty(parts.shape, dtype=torch.float16, device=x.device)
+    for a, b in zip(parts, out, strict=True):  # not a second array of singles
+        b.copy_(a / unit)
+    return out, unit
+
+
+def from_halves(half: torch.Tensor, unit: float) -> torch.Tensor:
+    return torch.view_as_complex(half.float().mul_(unit))
 
 
 def _converted(name: str, given: torch.Tensor, out: torch.Tensor, n: int) -> None:

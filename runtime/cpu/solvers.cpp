@@ -956,6 +956,13 @@ struct Cpu : Passes<Cpu> {
   static std::pair<const cx *, int64_t> row(const cx *p, int64_t at, int64_t, int64_t s, cx *) {
     return {p + at, s};
   }
+  static std::pair<const cx *, int64_t> row(const Halved &p, int64_t at, int64_t count, int64_t s,
+                                            cx *room) {
+#pragma omp simd
+    for (int64_t i = 0; i < count; ++i)
+      room[i] = p[at + i * s];
+    return {room, 1};
+  }
   static std::pair<const cx *, int64_t> row(const Packed &p, int64_t at, int64_t count, int64_t s,
                                             cx *room) {
     if (s != 1) {
@@ -1029,7 +1036,7 @@ struct Cpu : Passes<Cpu> {
       total -= sum;
       n = 0;
       joint(l, [&](int64_t o) {
-        const bool there = std::is_same_v<P, Packed> && n < KEPT;
+        const bool there = !std::is_pointer_v<P> && n < KEPT;
         cx *const own = room[std::min(n++, KEPT)];
         const auto [q, by] = there ? std::pair<const cx *, int64_t>{own, 1}
                                    : row(point, at + o, count, s, own);
@@ -1090,8 +1097,10 @@ struct Cpu : Passes<Cpu> {
   }
 
   /// f(entry, {m, e}) for the derivative m w + e p of the shrinkage by t at p,
-  /// applied to w: that of `tangent` with nothing written.
-  template <class W, class F> void leaning(W w, const cx *p, double t, const Layout &l, F f) {
+  /// applied to w: that of `tangent` with nothing written.  `after`: p is what the
+  /// shrinkage returned.
+  template <class W, class P, class F>
+  void leaning(W w, P p, double t, bool after, const Layout &l, F f) {
     flush();
     const real tf = static_cast<real>(t);
     strided(l, [=, &l](int64_t at, int64_t count, auto stride) {
@@ -1111,8 +1120,8 @@ struct Cpu : Passes<Cpu> {
         std::fill_n(own, count, tf);
 #pragma omp simd
       for (int64_t i = 0; i < count; ++i) {
-        const real size = std::sqrt(m[i]);
-        const bool on = size > own[i];
+        const real length = std::sqrt(m[i]), size = after ? length + own[i] : length;
+        const bool on = length > 0 && size > own[i];
         d[i] = on ? own[i] / size * d[i] / m[i] : real(0);
         m[i] = on ? 1 - own[i] / size : real(0);
       }
