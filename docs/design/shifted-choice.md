@@ -42,6 +42,26 @@ for the suitability of a supplied inverse. Unknown requests raise.
 - [Dense Mix](mix-shift.md) gives independent shifted blocks. The
   direct calculation uses local complex128 Cholesky solves with a
   complex64 result and per-vector accuracy checks.
+- For A = B F, where B is one of those local encodings and F is a
+  two-sided unitary FFT or its adjoint, solve (BᴴB + λI)y = F b and
+  return x = Fᴴy. This includes weighted Cartesian sampling with zeros.
+  The reported method is `fft_diagonal` or `fft_mix`. B need not
+  commute with F.
+- For A = F B, the unitary output transform cancels in AᴴA = BᴴB.
+  Use the original right side and report `diagonal` or `mix` with
+  the cancellation in the reason. For example, fully sampled coil
+  imaging gives x = b / (Σᵢ |cᵢ|² + λ) pointwise, including at a
+  zero of every sensitivity map.
+- For A = D F C with coil maps C, accept a real FP32 `Diagonal` or
+  `Sampling` D if its magnitude is exactly constant along each FFT
+  axis. Then DᴴD commutes with F. The normal is diagonal with entries
+  Σᵢ |gᵢ cᵢ|² where gᵢ is the magnitude for coil i. Signs may vary
+  freely and gains may differ across coils or frames outside the FFT.
+  The check scans the stored weights, skipping broadcast copies. The
+  solve scales one coil at a time. Complex D and any magnitude change
+  within a transformed grid, including a partial sampling mask, are
+  refused. All Fourier rules preserve CG settings and check the full
+  original equation.
 - A [verified direct NUFFT pair](auto-cg-probe.md), optionally with
   coil maps, uses CG. Its automatic preconditioner needs a scale
   `top` already available for this same normal. Without the estimate
@@ -65,6 +85,6 @@ A small residual alone does not bound solution error without a
 conditioning estimate.
 
 ```sh
-python -m pytest -q src/tests/test_shifted.py src/tests/test_cg_plan.py \
+python -m pytest -q src/tests/test_shifted.py src/tests/test_shifted_fft.py src/tests/test_cg_plan.py \
     src/tests/test_diagonal_shift.py src/tests/test_mix_solve.py src/tests/test_auto_cg_probe.py
 ```

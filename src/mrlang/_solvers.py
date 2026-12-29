@@ -92,8 +92,11 @@ def _in_turns(solver):
     def run(normal, b, *args, **how):
         priors = args[0] if args else how.get("priors", how.get("prior", ()))
         priors = priors if isinstance(priors, list | tuple) else [priors]
-        recorded = torch.is_grad_enabled() and (
-            _moves(normal) or any(map(tracked, (b, *args, *how.values())))
+        # Batched duals cannot be unpacked to inspect tangent presence.
+        # Conservatively share during transforms, including forward-only AD.
+        recorded = torch._C._are_functorch_transforms_active() or (
+            torch.is_grad_enabled()
+            and (_moves(normal) or any(map(tracked, (b, *args, *how.values()))))
         )
         with _stream.sharing(recorded or not all(map(_library_prior, priors))):
             return solver(normal, b, *args, **how)
@@ -158,18 +161,20 @@ def cg(
     These derivatives assume converged solves. Other trainable operators,
     callable normals and unshifted systems support first derivatives only.
 
-    For complex64 CPU inputs, torch.func.grad and torch.func.jvp support
-    the positive-shift systems above with default x0, device and precond.
-    Use leading batch axes directly. There is no vmap rule.
+    For float32 or complex64 CPU right hand sides, torch.func.grad and
+    torch.func.jvp support the positive-shift systems above with default
+    x0 and device, optionally with a fixed linear preconditioner.
+    vmap supports independent right hand sides and scalar shifts sharing
+    a single operator and preconditioner.
     """
     if torch._C._are_functorch_transforms_active():
         from ._func_cg import transformed
 
-        if x0 is not None or precond is not None or device is not None:
-            raise NotImplementedError(
-                "torch.func CG requires default start, preconditioner and device"
-            )
-        return transformed(normal, b, lam, iters=iters, tol=tol, check=check)
+        if x0 is not None or device is not None:
+            raise NotImplementedError("torch.func CG requires default start and device")
+        return transformed(
+            normal, b, lam, iters=iters, tol=tol, check=check, precond=precond
+        )
     # no_grad does not disable forward AD. Use the same implicit tangent
     # rule, dropping any reverse graph before returning to the caller.
     fw = torch.autograd.forward_ad
