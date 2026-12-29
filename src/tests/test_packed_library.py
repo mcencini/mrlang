@@ -57,7 +57,7 @@ def test_the_processors_libraries_are_unpacked_too(folder):
 def test_another_build_is_another_identity(folder, kind):
     """What was timed with a library is not taken for one built since (``_choices``)."""
     identity = _runtime.identity.__wrapped__
-    path = folder / _runtime._file("some", kind).name
+    path = folder / (NAME if kind == "cuda" else _runtime._file("some", kind).name)
     seen, page = [], bytes(4096)
     for made in b"first", b"other", page + b"a" + page, page + b"b" + page, b"first":
         path.write_bytes(made)
