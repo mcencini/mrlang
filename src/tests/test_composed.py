@@ -553,6 +553,39 @@ def _checked(seed, lib, monkeypatch, longest=24, factors=None, place=None, way=N
     return None
 
 
+def _some_places(seed, longest):
+    """Coil images, a transform along some axes, and samples at some places of the first
+    axis or two, a few of them several times: there, back, or there and back."""
+    r, g = random.Random(seed), torch.Generator().manual_seed(seed)
+    cplx = functools.partial(torch.randn, dtype=torch.complex64, generator=g)
+    lengths = [n for n in (2, 3, 4, 6, 8, 12) if n <= longest]
+    grid, k = [r.choice(lengths) for _ in "zyx"], r.randint(1, 2)
+    shape, size = (r.choice([1, 2, 5]), *grid), math.prod(grid[:k])
+    many = r.randint(max(1, size // 8), size)
+    place = torch.randperm(size, generator=g)[:many]
+    if r.random() < 0.4:
+        place = torch.randint(size, (many,), generator=g)
+    place = torch.where(torch.rand(many, generator=g) < 0.1, -1, place)  # padding
+    w = cplx(*place.shape) if r.random() < 0.5 else None
+    axes = r.choice([(1,), (2,), (1, 2), (1, 2, 3)])
+    there = [
+        mr.Coils(cplx(*shape), tuple(grid)),
+        FFT(shape, axes, centered=r.random() < 0.5),
+        _rows(place, shape, k, w),
+    ]
+    back = [f.H for f in reversed(there)]
+    way = r.random()
+    return there if way < 0.4 else back if way < 0.8 else there + back
+
+
+def _rows(place, shape, k, w):
+    """Samples of whole planes (``k`` 1) or lines (2) of a grid."""
+    at = [place] if k == 1 else [place.div(shape[2], rounding_mode="floor"), place]
+    if k == 2:
+        at[1] = torch.where(place < 0, -1, place % shape[2])
+    return Sampled(torch.stack(at, -1), shape, 3, w)
+
+
 def _coils_that_fold(seed, longest):
     """Coil images whose places fall on each other, with a transform and weights between
     that and the way back, or one way alone."""
@@ -1498,6 +1531,36 @@ def test_like_images_of_a_part_in_one_launch_by_name(library, monkeypatch):
                 assert why is None, (seed, name)
                 ran += 1
     assert ran > 10
+
+
+def test_a_transform_takes_samples_at_some_places_only(library, monkeypatch):
+    """Where not every place of the grid has a sample, a transform may still write to
+    the samples itself and add them up as it loads; the other places are zero."""
+    lib, many, _ = library
+    if many != 40:
+        pytest.skip("a processor keeps tables apart")
+    monkeypatch.setattr(_composed, "_library", lambda device: _composed._entries(lib))
+    monkeypatch.setattr(_composed, "BESIDE", {"cpu"})
+    monkeypatch.setattr(_composed, "BEHIND", 1)
+    writes = loads = lists = 0
+    for seed in range(60):
+        factors = _some_places(seed, 12)
+        op = _Compose(list(reversed(factors)), simple=True)
+        ways = _composed.ways(op, torch.device("cpu"))
+        for name, way in ways.items():
+            if isinstance(way, str) or not (">" in name or "<" in name):
+                continue
+            why = _checked(seed, lib, monkeypatch, factors=factors, way=name)
+            assert why is None, (seed, name)
+            writes += ">" in name
+            loads += "<" in name
+        # The list has a number for every place of the sampled axes, not of the readout.
+        for f in factors:
+            f = getattr(f, "op", f)
+            for begins in f.__dict__.get("_begins", {}).values():
+                assert begins.numel() == math.prod(f.spatial[: f.d]) + 1, seed
+                lists += 1
+    assert min(writes, loads, lists) > 20
 
 
 @pytest.mark.parametrize("some", range(4))
