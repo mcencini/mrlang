@@ -9,6 +9,7 @@ compiler where LLVM 18 is, nvcc where the oldest glibc is.
 
     python tools/build_lines.py --emit DIR          # the kernels' CUDA C++
     python tools/build_lines.py --units DIR [out]   # compiled into the library
+    python tools/build_lines.py --units DIR --share 2/6   # a sixth of it, to MRLANG_OBJECTS
 
 With --host they build the CPU libraries in its place (--emit DIR --host
 writes only the forms those take).
@@ -427,7 +428,20 @@ def main() -> None:
     parser.add_argument(
         "--having", default="", help="with --dx: only forms with these texts (commas)"
     )
+    parser.add_argument(
+        "--share",
+        type=lambda v: tuple(int(n) for n in v.split("/")),
+        help="I/N, from 1: only compile the I-th of N shares of the card's units into "
+        "MRLANG_OBJECTS, for who links them; several machines at once",
+    )
     args = parser.parse_args()
+    if args.share:
+        if args.host or args.callbacks or args.dx or args.fast or args.emit:
+            parser.error("--share is for lines_cuda.so alone")
+        if not 1 <= args.share[0] <= args.share[1]:
+            parser.error("--share: I/N, with I from 1 to N")
+        if not os.environ.get("MRLANG_OBJECTS"):
+            parser.error("--share needs a folder in MRLANG_OBJECTS")
     if args.emit:
         args.emit.mkdir(parents=True, exist_ok=True)
         found = (host_units if args.host else emitted)(args.emit.resolve())
@@ -517,10 +531,14 @@ def main() -> None:
             compiled(run, unit, obj, given=lines)
             return obj
 
+        todo = [p for u in units for p in parts(u, args.dx)]
+        if args.share:
+            todo = todo[args.share[0] - 1 :: args.share[1]]
         with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
-            objs = list(
-                pool.map(compile_, [p for u in units for p in parts(u, args.dx)])
-            )
+            objs = list(pool.map(compile_, todo))
+        if args.share:
+            print(f"{len(todo)} objects in {os.environ['MRLANG_OBJECTS']}")
+            return
         dst = out / (f"lines_dx{max(args.dx)}_cuda.so" if args.dx else "lines_cuda.so")
         if args.fast:
             dst = out / "lines_fast_cuda.so"
