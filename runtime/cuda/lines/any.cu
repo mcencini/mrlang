@@ -1801,6 +1801,9 @@ struct Any {
 	enum Way { RULES, STRIPS, COILS, SLABS, FOLDS, PARTS, PASSES, PLANES, LAUNCHES, WAYS };
 
 	Way way = RULES;
+	/* Of a card's way: the parts of a launch, or the columns of a plane that a block has.  0: as
+	 * many as the rules say.  Such a number is a part of the name. */
+	int64_t sized = 0;
 	bool may(Way w) const { return (RULES == way) || (w == way); }
 
 	compose::Strip strip;	/* the first of the strips that a thread takes through all passes */
@@ -2610,7 +2613,7 @@ struct Any {
 	/* The planes as plane.cuh has them, with the lengths of their two axes; none: another way. */
 	mrlang::planes::Slices flat(Length* l0, Length* l1) const
 	{
-		if (planes.empty() || !planes_wanted() || !launches_together() || (0 != tune().upto))
+		if (planes.empty() || ((PLANES != way) && !planes_wanted()) || !launches_together() || (0 != tune().upto))
 			return {};
 
 		const compose::Pass &there = plan.parts[0].passes[0], &row = plan.parts[0].passes[1], &back = plan.parts[0].passes[2];
@@ -2619,7 +2622,8 @@ struct Any {
 		if (((int64_t)slices * planes[0].coils < 2) || (there.centred != row.centred) || !length_of((unsigned)there.length, l0) || !length_of((unsigned)row.length, l1) || !is_wide(*l0) || !is_wide(*l1))
 			return {};
 
-		return { (size_t)std::max(there.from + there.in[there.axis], back.to + back.out[there.axis]), (size_t)there.in[2], l0->P, l1->P, 1, slices };
+		return { (size_t)std::max(there.from + there.in[there.axis], back.to + back.out[there.axis]), (size_t)there.in[2], l0->P, l1->P, 1, slices,
+			(PLANES == way) ? (size_t)sized : 0 };
 	}
 
 	/* `go` with the kind of kernel that has both lengths. */
@@ -2629,13 +2633,32 @@ struct Any {
 		return (is_light(l0) && is_light(l1)) ? go(Light{}) : go(Wide{});
 	}
 
-	/* The working memory that planes take, 0: they do not go this way. */
-	int64_t flat_room(void) const
+	/* The working memory that planes take, 0: they do not go this way.  `columns`: those of a block. */
+	int64_t flat_room(int64_t* columns = nullptr) const
 	{
 		Length l0, l1;
-		const auto laid = flat(&l0, &l1);
+		const auto slices = flat(&l0, &l1);
 
-		return (0 == laid.items) ? 0 : (int64_t)by_lengths(l0, l1, [&](auto l) { return room_any_planes<decltype(l)>(laid); });
+		if (0 == slices.items)
+			return 0;
+
+		const auto laid = by_lengths(l0, l1, [&](auto l) { return any_planes_laid<decltype(l)>(slices); });
+
+		if (nullptr != columns)
+			*columns = (int64_t)laid.T0;
+
+		return (int64_t)(laid.slices * slices.P0 * slices.n1);
+	}
+
+	/* The parts of the largest launch. */
+	int64_t largest(void) const
+	{
+		int64_t most = 1;
+
+		for (const compose::Group& group : groups)
+			most = std::max(most, group.items);
+
+		return most;
 	}
 
 	/* The three passes of planes in one launch, where they fit a card's cache.  Nothing of the
@@ -3945,6 +3968,9 @@ struct Any {
 
 			return ran(1 == went);
 		}
+
+		if (PLANES == way)	/* asked for by its name: nothing takes its place */
+			return ran(false);
 #endif
 		cplx* const work = (cplx*)scratch(0, sizeof(cplx) * (size_t)std::max(held(keep), (int64_t)1));
 
@@ -3971,16 +3997,18 @@ struct Any {
 	}
 
 	/* What its passes need beside them, for one way or for the rules.  Null, or why it has none. */
-	const char* settle(Way asked)
+	const char* settle(Way asked, int64_t count = 0)
 	{
 		way = asked;
+		sized = count;
 
 #ifdef MRLANG_LINES_LIBRARY
 		/* Coils that fold one after the other at each place, where that takes no memory. */
 		const int64_t together = (0 == plan.work) ? (int64_t)plan.parts.size() : 1;
 #else
 		/* As many as fill a launch, as for a stack of flat images. */
-		const int64_t together = std::max((int64_t)1, (int64_t)(MRLANG_LINES_TOGETHER / (size_t)std::max(plan.work, (int64_t)1)));
+		const int64_t fills = std::max((int64_t)1, (int64_t)(MRLANG_LINES_TOGETHER / (size_t)std::max(plan.work, (int64_t)1)));
+		const int64_t together = ((LAUNCHES == way) && (0 != sized)) ? sized : fills;
 #endif
 		groups = compose::groups(plan, std::min(together, (int64_t)(1 << 15)));
 #ifdef MRLANG_LINES_LIBRARY
@@ -4012,8 +4040,15 @@ struct Any {
 			planes = compose::planes(plan);
 
 		switch (way) {
-		case RULES: case LAUNCHES: return nullptr;
-		case PLANES: return (0 != flat_room()) ? nullptr : "passes that are not three over planes that fit the shared memory";
+		case RULES: return nullptr;
+		case LAUNCHES: {
+
+			const bool all = (0 == sized) || (largest() == sized);
+
+			sized = largest();
+			return all ? nullptr : "parts of which not so many go side by side";
+		}
+		case PLANES: return (0 != flat_room(&sized)) ? nullptr : planes.empty() ? "passes that are not three over planes" : "planes that do not fit the shared memory";
 		default: return "a processor's way";
 		}
 #endif
@@ -4033,6 +4068,31 @@ struct Any {
 #else
 		return (0 != flat_room()) ? PLANES : LAUNCHES;
 #endif
+	}
+
+	/* What it is called. */
+	std::string named(void) const;
+
+	/* The numbers that `sized` may be of a way: any launch from one part to all of them. */
+	static std::vector<int64_t> numbers_of(Way way, const compose::Plan& plan)
+	{
+		std::vector<int64_t> all;
+#ifndef MRLANG_LINES_LIBRARY
+		const int64_t parts = (int64_t)plan.parts.size();
+
+		if (LAUNCHES == way) {
+
+			for (int64_t n = 1; n < parts; n *= 2)
+				all.push_back(n);
+
+			all.push_back(parts);
+		}
+
+		if ((PLANES == way) && !compose::planes(plan).empty())
+			for (const size_t columns : mrlang::planes::COLUMNS)
+				all.push_back((int64_t)columns);
+#endif
+		return all.empty() ? std::vector<int64_t>{ 0 } : all;
 	}
 
 	/* Entries of memory that a run takes beside its input and output. */
@@ -4057,6 +4117,21 @@ struct Any {
 };
 
 static const char* const way_names[Any::WAYS] = { "", "strips", "coils", "slabs", "folds", "parts", "passes", "planes", "launches" };
+
+static std::string way_name(Any::Way way, int64_t many) { return way_names[way] + ((0 != many) ? " " + std::to_string(many) : std::string()); }
+
+std::string Any::named(void) const
+{
+	const Way w = taken();
+	int64_t n = 0;
+#ifndef MRLANG_LINES_LIBRARY
+	if (PLANES == w)
+		flat_room(&n);
+	else
+		n = largest();
+#endif
+	return way_name(w, n);
+}
 
 static bool takes_length(int64_t P, int axis)
 {
@@ -4143,12 +4218,12 @@ extern "C" void* mrlang_lines_any(const compose::Factor* factors, int64_t count,
 }
 
 /* The way `way` through a plan, or null: `why` it has none. */
-static std::unique_ptr<Any> way_through(const compose::Factor* factors, int64_t count, const compose::Plan& plan, Any::Way way, const char** why)
+static std::unique_ptr<Any> way_through(const compose::Factor* factors, int64_t count, const compose::Plan& plan, Any::Way way, int64_t many, const char** why)
 {
 	std::unique_ptr<Any> any(new Any{ { factors, factors + count } });
 
 	any->plan = plan;
-	*why = any->settle(way);
+	*why = any->settle(way, many);
 
 	if (nullptr != *why)
 		any.reset();
@@ -4167,8 +4242,20 @@ extern "C" void* mrlang_lines_any_named(const compose::Factor* factors, int64_t 
 
 	for (int k = 1; (std::string::npos != at) && (k < Any::WAYS); k++) {
 
-		if (all.substr(at + 3) != way_names[k])
+		/* A number behind it, if any (`Any::sized`). */
+		const std::string said_way = all.substr(at + 3), word = way_names[k];
+		int64_t many = 0;
+
+		if (0 != said_way.compare(0, word.size(), word))
 			continue;
+
+		if (said_way != word) {
+
+			many = strtoll(said_way.c_str() + word.size(), nullptr, 10);
+
+			if ((many < 1) || (way_name((Any::Way)k, many) != said_way))
+				continue;
+		}
 
 		/* That by the rules is there at once. */
 		compose::Plan plan = compose::plan(factors, count, limits_of());
@@ -4185,7 +4272,7 @@ extern "C" void* mrlang_lines_any_named(const compose::Factor* factors, int64_t 
 				return nullptr;
 		}
 
-		std::unique_ptr<Any> any = way_through(factors, count, plan, (Any::Way)k, why);
+		std::unique_ptr<Any> any = way_through(factors, count, plan, (Any::Way)k, many, why);
 
 		if (any)
 			said(*any, found);
@@ -4234,22 +4321,34 @@ extern "C" void* mrlang_lines_any_ways(const compose::Factor* factors, int64_t c
 			continue;
 		}
 
-		Any::Way first = Any::RULES;
+		const auto add = [&](Any::Way way, int64_t n) {
 
+			AnyWay one = { std::string(), nullptr, {}, nullptr };
+
+			one.any = way_through(factors, count, c.plan, way, n, &one.why);
+			one.name = c.name + " / " + (one.any ? one.any->named() : way_name(way, n));
+
+			if (one.any)
+				said(*one.any, one.found);
+
+			if ((one.any || (0 != lacking)) && std::none_of(all->begin(), all->end(), [&](const AnyWay& other) { return other.name == one.name; }))
+				all->push_back(std::move(one));
+		};
+
+		/* The way that the rules take, by its own name, then the others. */
 		if (c.chosen) {
 
 			const char* why;
+			const auto rules = way_through(factors, count, c.plan, Any::RULES, 0, &why);
+			const std::string name = rules->named();
+			const size_t at = name.find(' ');
 
-			first = way_through(factors, count, c.plan, Any::RULES, &why)->taken();
+			add(rules->taken(), (std::string::npos == at) ? 0 : strtoll(name.c_str() + at, nullptr, 10));
 		}
 
-		for (int k = 0; k < Any::WAYS; k++) {
+		for (int k = 1; k < Any::WAYS; k++) {
 
-			/* The way that the rules take, then the others. */
-			const Any::Way way = (0 == k) ? first : (Any::Way)k;
-
-			if ((Any::RULES == way) || ((k > 0) && (way == first)))
-				continue;
+			const Any::Way way = (Any::Way)k;
 #ifdef MRLANG_LINES_LIBRARY
 			if ((Any::PLANES == way) || (Any::LAUNCHES == way))
 				continue;
@@ -4257,15 +4356,8 @@ extern "C" void* mrlang_lines_any_ways(const compose::Factor* factors, int64_t c
 			if ((Any::PLANES != way) && (Any::LAUNCHES != way))
 				continue;
 #endif
-			AnyWay one = { c.name + " / " + way_names[way], nullptr, {}, nullptr };
-
-			one.any = way_through(factors, count, c.plan, way, &one.why);
-
-			if (one.any)
-				said(*one.any, one.found);
-
-			if (one.any || (0 != lacking))
-				all->push_back(std::move(one));
+			for (const int64_t n : Any::numbers_of(way, c.plan))
+				add(way, n);
 		}
 	}
 

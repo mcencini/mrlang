@@ -516,12 +516,13 @@ def library(request, tmp_path_factory):
     return card_on_host.for_processor(out, "any"), 400, 24
 
 
-def _checked(seed, lib, monkeypatch, longest=24, factors=None, place=None):
-    """None, or why the product has no passes.  ``place``: where its input lies."""
+def _checked(seed, lib, monkeypatch, longest=24, factors=None, place=None, way=None):
+    """None, or why the product has no passes.  ``place``: where its input lies.
+    ``way``: one of its ways (``_composed.ways``) in place of that by the rules."""
     factors = factors or drawn(seed, longest)
     monkeypatch.setattr(_composed, "_library", lambda device: _composed._entries(lib))
     op = _Compose(list(reversed(factors)), simple=True)
-    made = _composed.composed(op, torch.device("cpu"))
+    made = _composed.composed(op, torch.device("cpu"), way)
     if isinstance(made, str):
         return made
     g = torch.Generator().manual_seed(seed)
@@ -1280,6 +1281,51 @@ def _planes(seed: int, longest: int) -> tuple:
     return [*A, *middle, *[f.H for f in reversed(B)]], _blocks(
         at_once * image[4 - axis], full[axis], image[3]
     )
+
+
+def _by_name(factors, seed, lib, monkeypatch) -> dict:
+    """What a way does (its name's last words) and why it cannot, or None where it
+    ran, each made from its name alone, with the image of the factors one by one."""
+    monkeypatch.setattr(_composed, "_library", lambda device: _composed._entries(lib))
+    op = _Compose(list(reversed(factors)), simple=True)
+    done = {}
+    for name, made in _composed.ways(op, torch.device("cpu")).items():
+        why = _checked(seed, lib, monkeypatch, factors=factors, way=name)
+        assert (why is None) == (not isinstance(made, str)), (seed, name, why)
+        done[name] = why
+    return done
+
+
+@pytest.mark.parametrize("some", range(4))
+def test_every_way_by_its_name_gives_the_same_image(some, library, monkeypatch):
+    lib, many, longest = library
+    ran = set()
+    for seed in range(100 * some, 100 * some + many // 4):
+        done = _by_name(drawn(seed, longest), seed, lib, monkeypatch)
+        ran |= {name.split(" / ")[-1] for name, why in done.items() if why is None}
+    assert len(ran) > 1
+
+
+@pytest.mark.parametrize("some", range(4))
+def test_planes_and_launches_of_every_size_by_name(some, library, monkeypatch):
+    """Blocks with any number of a plane's columns, and any number of parts a launch,
+    whether or not the rules of planes.h would take them."""
+    lib, many, _ = library
+    if many != 40:
+        pytest.skip("a processor has strips")
+    ran = []
+    for seed in range(100 * some, 100 * some + 8):
+        factors, blocks = _planes(seed, 12)
+        for card in (blocks // 2, 4 * blocks):  # too few units, and far too many
+            lib.card_is(card)
+            for name, why in _by_name(factors, seed, lib, monkeypatch).items():
+                if why is None:
+                    ran.append((card > blocks, name.split(" / ")[-1]))
+    lib.card_is(2)
+    assert {n for far, n in ran if far and "planes" in n} == {
+        f"planes {n}" for n in (4, 6, 8, 16)
+    }
+    assert {"launches 1", "launches 2"} <= {n for _, n in ran}
 
 
 @pytest.mark.parametrize("some", range(4))
