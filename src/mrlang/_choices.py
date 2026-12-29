@@ -333,14 +333,33 @@ _LENT: contextvars.ContextVar[torch.Tensor | None] = contextvars.ContextVar(
 )
 
 
+#: The bytes that the input of a trial may take, where there is a limit.
+_WITHIN: contextvars.ContextVar[int | None] = contextvars.ContextVar(
+    "_WITHIN", default=None
+)
+
+
+@contextlib.contextmanager
+def within(bytes_: int | None):
+    """No trial in here makes a larger input than this; the formula decides there."""
+    before = _WITHIN.set(bytes_)
+    try:
+        yield
+    finally:
+        _WITHIN.reset(before)
+
+
 def example(shape, dtype: torch.dtype, device: torch.device) -> torch.Tensor | None:
     """An input to try ways on: the caller's own where it fits, so that a trial holds no
     more than the call itself.  The images of all coils a second time would be most of
-    what it takes.  None: a card has no room for one."""
+    what it takes.  None: a card has no room for one, or it is not to be made
+    (``within``)."""
     x = _LENT.get()
     if x is not None and x.shape == torch.Size(shape):
         if x.dtype == dtype and x.device == device:
             return x.detach().contiguous()
+    if (most := _WITHIN.get()) is not None and math.prod(shape) * dtype.itemsize > most:
+        return None
     if device.type == "cuda":
         if math.prod(shape) * dtype.itemsize > _stream.available(device):
             return None

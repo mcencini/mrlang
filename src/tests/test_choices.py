@@ -13,7 +13,9 @@ import mrlang as mr
 import pytest
 import torch
 from mrlang import (
+    _apply,
     _choices,
+    _composed,
     _cost,
     _counts,
     _host,
@@ -764,6 +766,27 @@ def test_a_regular_pattern_on_a_card_takes_its_kernel(monkeypatch, places, one_p
     monkeypatch.setattr(_choices, "name", lambda _: "a card")
     way = _choices.kernel_of(op, "form", None, torch.device("cuda"))
     assert way == ("lines" if one_pass else "plain")
+
+
+def test_the_kernels_of_parts_are_not_timed_on_more_than_the_passes_hold(monkeypatch):
+    """Nor is anything of that size made to compare them with the passes."""
+    with _choices.within(8 * 4 - 1):
+        assert _choices.example((1, 4), torch.complex64, HOST) is None
+    assert _choices.example((1, 4), torch.complex64, HOST).shape == (1, 4)
+    limits, plan = [], _apply._plan
+
+    def seen(*of):
+        limits.append(_choices._WITHIN.get())
+        return plan(*of)
+
+    monkeypatch.setattr(_apply, "_plan", seen)
+    op = mr.Sense(
+        torch.randn(8, 32, 48, dtype=torch.complex64), mask=torch.ones(32, 48)
+    )
+    op(torch.randn(op.ishape, dtype=torch.complex64))
+    work = _composed.composed(op, HOST).work
+    assert 8 * max(work, math.prod(op.oshape)) in limits
+    assert _choices._WITHIN.get() is None
 
 
 def test_a_trial_reads_what_the_caller_gave(tmp_path, monkeypatch):

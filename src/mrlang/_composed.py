@@ -737,10 +737,11 @@ def _between(plan, device: torch.device) -> int:
     return most
 
 
-def _apart_from(op: LinearOperator, device: torch.device):
+def _apart_from(op: LinearOperator, device: torch.device, within: int | None = None):
     """``op`` by the kernels of its parts, and the bytes between them, -1 where nothing
-    is to be done.  None where one is missing or a part is passes already."""
-    from . import _apply
+    is to be done.  None where one is missing or a part is passes already.  ``within``:
+    a part that is applied to more bytes is not timed for it."""
+    from . import _apply, _choices
     from ._linop import _Compose
 
     parts = _Compose(op._factors(), simple=True)
@@ -753,7 +754,8 @@ def _apart_from(op: LinearOperator, device: torch.device):
         parts._kept["plans"] = dict(op._kept.get("plans", {}))
     parts._kept.update({("gridded", device): None, ("short", device): None})
     try:
-        plan = _apply._plan(parts, device)
+        with _choices.within(within):
+            plan = _apply._plan(parts, device)
     except _apply.MissingKernel:
         return None
     if device.type == "cuda" and any(isinstance(s.op, Composed) for s in plan.steps):
@@ -838,18 +840,20 @@ def _taken(
     plan = passes.parts, passes.passes, passes.work, passes.launches, passes.moved
     told: dict = {"candidates": {}, "rules": plan, "rules_s": seconds(passes)}
     op._kept["choice", device] = told
-    parts = _apart_from(op, device)
+    # Memory comes before time, in the trial as well: none is timed that works in more
+    # than both the way by the rules and the kernels, whose images in between count as
+    # far as the larger of what goes in and comes out: launches side by side are 6 to
+    # 15 % faster for 4 to 6 times the memory.  A little more is allowed: on a card what
+    # PyTorch rounds to, on a processor what its threads work in.
+    end = 8 * max(math.prod(op.ishape), math.prod(op.oshape))
+    parts = _apart_from(op, device, max(8 * passes.work, end))
     if parts is not None and parts[1] < 0:
         told.update(selected=PARTS, decision="only")
         return None
-    # Memory comes before time, in the trial as well: none is timed that needs more than
-    # both the way by the rules and the kernels, whose images in between count as far as
-    # what goes in and comes out: launches side by side are 6 to 15 % faster for 4 to 6
-    # times the memory.  A little more is allowed.
-    ends = 8 * (math.prod(op.ishape) + math.prod(op.oshape))
     room = _stream.available(device)
-    usual = max(8 * passes.work, 0 if parts is None else min(ends, parts[1]))
-    most = min(usual + max(_choices.SMALL, usual // 100), room // 4)
+    usual = max(8 * passes.work, 0 if parts is None else min(end, parts[1]))
+    little = _choices.SMALL if card is None else 2 << 20
+    most = min(usual + max(little, usual // 100), room // 4)
     if parts is not None and parts[1] > most:
         parts = None
     elif parts is not None and device.type == "cuda":
