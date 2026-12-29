@@ -55,3 +55,19 @@ Emit one JSON object per line per automatic choice, with no header.
   larger than `peak_bytes` under the same measurement scope, and a median
   paired time ratio at most one plus its median absolute deviation. These
   fields belong to `reference`. Unknown evidence cannot pass.
+
+## Separately timed controls
+
+The producer in #436 interleaves `unforced` (the general passes without
+a requested name) and `called` (a plain operator call) with the named
+executions. The CPU development files in #433 call the first of these
+`automatic`. Neither control competes in the named set. Each successful
+control has a median time. On complete cases, `vs_best_named` divides
+that median by the fastest named median and subtracts one.
+`paired_vs_selected` instead divides by the selected name within each
+round, then takes the median and subtracts one. `scatter_mad` gives
+the median absolute deviation of those ratios. Negative differences
+mean the control was faster. Failed controls retain their reason.
+A partial enumeration or missing independent image check prevents
+reporting these gaps. Replays of hypothetical choices exclude the
+original controls and reference peaks.

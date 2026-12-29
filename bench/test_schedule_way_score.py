@@ -23,6 +23,7 @@ def trace(seed):
     ]
     return dict(
         level="plan",
+        automatic=dict(ms=[3, 4, 5]),
         case=dict(seed=seed, input=shape, output=shape, threads=1),
         parent="cpu",
         candidates=candidates,
