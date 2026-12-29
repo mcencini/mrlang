@@ -1,34 +1,22 @@
 """PERK: tissue parameters by regression with kernels, for :mod:`mrlang.tools`.
 
 The method, its random features and their training are BlochSim's
-(src/blochsim/estimators/_perk.py).  Mapping is in runtime/perk.h.
+(src/blochsim/estimators/_perk.py).  Mapping is an equation of one voxel in PyTorch
+(:meth:`PERK._equation`), which the runtime's programs work out (``_formula.py``), with
+its gradient: the features, too many for single steps, are a table's rows there.
 """
 
 from __future__ import annotations
 
-import ctypes
 import math
 from typing import NamedTuple
 
 import torch
 
-from ._runtime import card_hint, perk_library
+from . import _formula
+from ._runtime import card_hint, formula_library
 
 BATCH = 4096  # training signals whose features are held together
-
-
-class _Problem(ctypes.Structure):
-    """Mirrors ``Problem`` in runtime/perk.h."""
-
-    _fields_ = [
-        *((n, ctypes.c_void_p) for n in "image known values density back".split()),
-        *((n, ctypes.c_void_p) for n in "mean turns shift weight centre".split()),
-        *((n, ctypes.c_int64) for n in ("outer", "inner")),
-        *(
-            (n, ctypes.c_int32)
-            for n in "K parts signals extra features parameters".split()
-        ),
-    ]
 
 
 class Estimate(NamedTuple):
@@ -36,22 +24,6 @@ class Estimate(NamedTuple):
 
     values: torch.Tensor  #: ``(n_values, *space)``
     scale: torch.Tensor  #: what a signal of the training is multiplied by: the density
-
-
-def _launch(device: torch.device):
-    lib = perk_library(device.type)
-    if lib is None:
-        hint = card_hint(device.type)
-        raise NotImplementedError(f"PERK has no module for {device.type}{hint}")
-    run = getattr(lib, f"mrlang_{device.type}_perk")
-    if device.type == "cpu":
-        return lambda problem: run(problem, torch.get_num_threads())
-
-    def queued(problem):
-        with torch.cuda.device(device):
-            return run(problem, torch.cuda.current_stream().cuda_stream)
-
-    return queued
 
 
 class PERK:
@@ -182,50 +154,44 @@ class PERK:
         weight = torch.linalg.solve(second, cross / (count - 1))
         # The features' mean belongs to the centre, and their height to the weights.
         centre = centre - first @ weight
-        main = torch.view_as_real(main) if self.complex else main
-        paired = main if self.complex else torch.stack([main, 0 * main], 1)
         self._made = {
-            torch.device(device): {
-                "mean": main.to(torch.float32).contiguous(),
-                "paired": paired.to(torch.float32).contiguous(),
-                "turns": turns.to(torch.float32),
-                "shift": shift.to(torch.float32),
-                "weight": (height * weight).to(torch.float32).contiguous(),
-                "centre": centre.to(torch.float32),
-            }
+            "main": main.to(torch.complex128 if self.complex else torch.float64),
+            "turns": turns,
+            "shift": shift,
+            "weight": height * weight,
+            "centre": centre,
         }
+        self._made = {n: t.cpu() for n, t in self._made.items()}
+        self._along = _formula.Along(self._equation)
 
     def __repr__(self) -> str:
         return f"PERK({self.values} values from {self.K} numbers)"
 
-    def _on(self, device: torch.device) -> dict[str, torch.Tensor]:
-        if device not in self._made:
-            here = next(iter(self._made.values()))
-            self._made[device] = {n: t.to(device) for n, t in here.items()}
-        return self._made[device]
+    def _equation(self, s: torch.Tensor, known=None) -> tuple[torch.Tensor, ...]:
+        """Values and density of signals ``(..., K)`` with ``known`` ``(..., n)``."""
+        made = self._made
 
-    def _problem(self, x: torch.Tensor, axis: int, known, values, density) -> _Problem:
-        made = self._on(x.device)
-        if x.is_complex() and not self.complex:
-            made = {**made, "mean": made["paired"]}
-        p = _Problem(
-            image=x.data_ptr(),
-            values=values.data_ptr(),
-            density=density.data_ptr(),
-            outer=math.prod(x.shape[:axis]),
-            inner=math.prod(x.shape[axis + 1 :]),
-            K=self.K,
-            parts=1 + x.is_complex(),
-            signals=self.K * (1 + self.complex),
-            extra=self.known,
-            features=len(made["shift"]),
-            parameters=self.values,
+        def squared(v):
+            return v.real**2 + v.imag**2 if v.is_complex() else v * v
+
+        square = squared(s).sum(-1, keepdim=True)
+        none = square == 0  # air
+        n = torch.sqrt(torch.where(none, 1.0, square))
+        with_main = (s * made["main"].conj().to(s.device)).sum(-1, keepdim=True)
+        size = squared(with_main)
+        nought = size == 0
+        p = torch.where(
+            nought, 1.0, with_main / torch.sqrt(torch.where(nought, 1.0, size))
         )
-        if known is not None:
-            p.known = known.data_ptr()
-        for name in "mean turns shift weight centre".split():
-            setattr(p, name, made[name].data_ptr())
-        return p
+        x = s * (torch.where(none, 0.0, 1 / n) * p.conj())
+        if self.complex:
+            x = torch.cat([x.real, x.imag], -1)
+        elif x.is_complex():
+            x = x.real
+        z = x if known is None else torch.cat([x, known], -1)
+        angle = 2 * math.pi * (z @ made["turns"].to(z).mT + made["shift"].to(z))
+        y = torch.cos(angle) @ made["weight"].to(z) + made["centre"].to(z)
+        return y[..., :-1], torch.where(none, 0.0, n) * p * y[..., -1:]
 
     def __call__(
         self, x: torch.Tensor, axis: int = 0, known: torch.Tensor | None = None
@@ -248,6 +214,9 @@ class PERK:
             known = known.detach().to(x.device, torch.float32)
             known = known.expand(self.known, *space).contiguous()
         x = x.to(torch.complex64 if x.is_complex() else torch.float32)
+        if formula_library(x.device.type) is None:
+            hint = card_hint(x.device.type)
+            raise NotImplementedError(f"PERK has no module for {x.device.type}{hint}")
         return Estimate(
             *_Mapped.apply(x.resolve_conj().contiguous(), self, axis, known)
         )
@@ -258,26 +227,19 @@ class _Mapped(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x, perk, axis, known):
+        ctx.how = perk, axis
+        ctx.save_for_backward(x, known)
         space = (*x.shape[:axis], *x.shape[axis + 1 :])
         values = torch.empty((perk.values, *space), device=x.device)
         density = torch.empty(space, dtype=x.dtype, device=x.device)
-        if density.numel():
-            p = perk._problem(x, axis, known, values, density)
-            if _launch(x.device)(ctypes.byref(p)):
-                raise RuntimeError("the mapping failed")
-        ctx.how = perk, axis
-        ctx.save_for_backward(x, known)
+        perk._along.run(_formula.SIGNAL, x, axis, known, y=(values, density))
         return values, density
 
     @staticmethod
     @torch.autograd.function.once_differentiable
     def backward(ctx, values, density):
-        x, known = ctx.saved_tensors
+        (x, known), (perk, axis) = ctx.saved_tensors, ctx.how
         out = torch.empty_like(x)
-        if x.numel():
-            values, density = values.contiguous(), density.resolve_conj().contiguous()
-            p = ctx.how[0]._problem(x, ctx.how[1], known, values, density)
-            p.back = out.data_ptr()
-            if _launch(x.device)(ctypes.byref(p)):
-                raise RuntimeError("the mapping's gradient failed")
+        given = values.contiguous(), density.resolve_conj().contiguous()
+        perk._along.run(_formula.ADJOINT, x, axis, known, v=given, g=out)
         return out, None, None, None

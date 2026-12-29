@@ -3,9 +3,19 @@
 `mr.Dictionary(atoms, values).match(x)` gives every voxel the atom that fits it best, its
 complex scale and what the atom stands for; `mr.priors.InDictionary` is the same match as
 a prior, which leaves of each voxel only its atom times its scale. Code:
-`runtime/dictionary.h`, `runtime/cpu/dictionary.cpp`, `runtime/cuda/dictionary.cu`,
 `src/mrlang/_dictionary.py`. Tests: `src/tests/test_dictionary.py`, which also runs the
 card's kernels on the host.
+
+There is no kernel for it. A match is an equation of one voxel in PyTorch, and the
+runtime works it out ([signal-equations.md](signal-equations.md)):
+
+    index = (s @ atoms.mH).abs().argmax(-1)
+    d = atoms[index]
+    scale = (d.conj() * s).sum(-1)
+
+The best row of a table and the row that an index names are steps that any equation may
+have. The search below is that of the first one (`runtime/cones.h`, `cones_maker.h`,
+`cpu/nearest.h`, `cuda/nearest.h`). Until 2026-12-28 matching had two kernels of its own.
 
 ## What is computed
 
@@ -50,10 +60,20 @@ the rest, leaves as many out on a fingerprinting dictionary of 79,506 atoms, but
 - The prior works in the memory of the image and allocates nothing. `match` allocates what
   it returns.
 - The image is read as `(outer, K, inner)`, so no axis has to be moved.
-- A dictionary keeps its atoms once as given, on the host, and once for each device and
-  precision that it was used in, with 1/64 of that for the middles.
+- A dictionary keeps its atoms once as given, on the host, and once for each device that
+  it was used on, with 1/64 of that for the middles, and once more in the order given,
+  where the best one is read.
 - For a gradient only the number of every voxel's atom is kept: with the atom as it is, the
   projection is linear and its own adjoint.
+
+## Precision
+
+Programs are in single precision. Images in double precision are scored in it, against atoms
+in it: the step that looks for the best row reads the images itself, so it takes numbers of
+either length (`WIDE` in `formula.h`). It gives the number of the atom; the scale and the
+projection are then worked out in double precision by PyTorch (`_of_atoms`), some voxels at a time. An equation
+that asks for anything else of such images is refused. A dictionary of more than 2^24 atoms is refused,
+as the index is a float on the way.
 
 ## Processor
 
@@ -77,30 +97,63 @@ compared.
 The 320 MiB are the results: the index, the scale, T1 and T2. The peaks marked with * are
 those of a slab.
 
+The equation against the kernel that matching had, 48 x 160 x 160 voxels like these, best of
+four runs, ms, and MiB at the peak beyond the image (the match returns 24):
+
+| `K`, atoms | match, kernel | match, equation | the prior's step, kernel | equation |
+| --- | --- | --- | --- | --- |
+| 5, 5,075 | 265, 23 | 246, 24 | 248, 0 | 227, 0 |
+| 5, 36,881 | 461, 24 | 443, 24 | 468, 0 | 474, 3 |
+| 10, 36,881 | 926, 24 | 880, 30 | 914, 0 | 872, 6 |
+| 5, 36,881 complex | 631, 24 | 630, 28 | 638, 0 | 604, 7 |
+| 5, 298,106 | 1200, 26 | 1176, 41 | 1138, 0 | 1195, 24 |
+
+The atoms are the same in all voxels and the scales within 7e-8. What the equation takes more is
+for reading it, the first time for each kind of image, and grows with the dictionary, not with the
+image.
+
 ## Card
 
-`k_search` has a thread for a voxel. One turn of its loop scores the 64 signals of one
+`search` has a thread for a voxel. One turn of its loop scores the 64 signals of one
 node of the tree, middles or atoms, so that threads at different places of the tree still
 do the same thing. The numbers of an atom are together there, and are read through the
-card's caches. `k_every` is BlochSim's kernel (`_match.cu`), which scores all atoms from
-shared memory, four voxels a thread.
+card's caches. `every` is BlochSim's kernel (`_match.cu`), which scores all atoms from
+shared memory, four voxels a thread. Both are compiled for each number of coefficients up
+to 12, which then lie in the threads' registers; for more of them they are read from the
+program's, and slower.
 
-An A40, the same volume; seconds, and MiB at the peak beyond the volume (2d2dd7c2). Both find
-the same atom in all voxels.
+An A40, the same volume; seconds, by the kernels that matching had of its own and by the
+equation (12fdce0a), each with all results, whose 320 to 330 MiB are the peak of both:
 
-| `K`, atoms | search | every atom | BlochSim | BlochSim, 100 groups |
-| --- | --- | --- | --- | --- |
-| 5, 5,075 | 0.381, 320 | 0.129, 64 | 0.306*, 213 | 1.21*, 973 |
-| 5, 36,881 | 0.935, 321 | 0.915, 64 | 2.20*, 213 | 1.93*, 971 |
-| 10, 36,881 | 2.67, 322 | 1.58, 64 | 2.54*, 357 | 1.90*, 1060 |
-| 5, 36,881 complex | 1.77, 322 | 1.48, 64 | 44.1*, 12462 | 1.74*, 1499 |
-| 5, 298,106 | 2.27, 331 | 7.54, 64 | 17.6*, 213 | 9.12*, 2956 |
+| `K`, atoms | search, kernel | equation | every atom, kernel | equation | the prior's step, kernel | equation |
+| --- | --- | --- | --- | --- | --- | --- |
+| 5, 5,075 | 0.384 | 0.383 | 0.133 | 0.133 | 0.129 | 0.138 |
+| 5, 36,881 | 0.931 | 0.939 | 0.922 | 0.833 | 0.922 | 0.841 |
+| 10, 36,881 | 2.66 | 2.63 | 1.60 | 1.43 | 1.60 | 1.45 |
+| 5, 36,881 complex | 1.77 | 1.76 | 1.50 | 1.48 | 1.50 | 1.50 |
+| 5, 298,106 | 2.27 | 2.34 | 7.55 | 6.41 | 2.27 | 2.39 |
 
-The search returned all results here, 320 MiB, the others the index alone, 64 MiB. A search
-hops through the card's memory, scoring all atoms reads them in order from the cache: a voxel
-and atom cost 1.5e-12 s with `K` = 5, 2.6e-12 with 10 and 2.4e-12 complex, whatever the
+All find the same atom in all voxels. The prior's step has nothing beside the image. The first
+match of a process took 0.7 s longer.
+
+BlochSim, seconds and MiB, with a part of the volume and its time multiplied:
+
+| `K`, atoms | every atom | 100 groups |
+| --- | --- | --- |
+| 5, 5,075 | 0.306, 213 | 1.21, 973 |
+| 5, 36,881 | 2.20, 213 | 1.93, 971 |
+| 10, 36,881 | 2.54, 357 | 1.90, 1060 |
+| 5, 36,881 complex | 44.1, 12462 | 1.74, 1499 |
+| 5, 298,106 | 17.6, 213 | 9.12, 2956 |
+
+What decides the time of `every` is how few instructions a row takes, about 65 for four voxels
+of five numbers: hardly any row is the best so far, so one branch passes it over for all of
+them, and images are read where they lie, so that a voxel needs four to seven registers.
+
+A search hops through the card's memory, scoring all atoms reads them in order from the cache:
+a voxel and atom cost 1.3e-12 s with `K` = 5, 2.3e-12 with 10 and 2.4e-12 complex, whatever the
 number of atoms, and the time of a search grows as that number to the power 0.43. So
-`all_of_them` takes every atom up to 7500 `K` real ones or 10000 `K` complex ones, and the
+`all_of_them` takes every atom up to 9000 `K` real ones or 10000 `K` complex ones, and the
 search beyond. On a processor the search is always faster.
 
 ## As a prior

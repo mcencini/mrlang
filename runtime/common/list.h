@@ -124,6 +124,7 @@ struct Node {
   Coefficient t = {};   // the threshold, or a solve's rho
   int point = NONE;     // TANGENT, MASK, BACK: the array where, and
   bool lifted = false;  // whether that is the shrinkage's result
+  bool rest = false;    // TANGENT: what that is applied to less its result
   int learned = NONE;   // DOT, TANGENT, BACK: the scalar whose gradient has
   double by = 0;        // the operation's number times this
   int start = NONE;     // SOLVE.  STEP: an array near the result, for who can use one
@@ -568,14 +569,20 @@ inline Nodes thinned(Nodes nodes, const std::vector<int> &kept, std::vector<Shap
 
 // --- a list that runs ---------------------------------------------------------------
 
+using Flags = std::vector<char>;
+
 /// A list of operations as the loops have them, in which every array it makes
 /// has a place in memory for as long as somebody reads it.
 class Compiled {
 public:
+  /// Of an input: it is in halves, and its memory is this list's once it is unpacked.
+  static constexpr char HALVED = 2;
   Nodes steps;
   std::vector<Shape> shapes; // of the arrays
   std::vector<int> inputs, outputs;
   std::vector<char> spent;      // by array: an input whose memory is this list's
+  std::vector<char> ours;       // ... or would be, but that it is in halves and only read
+  std::vector<int> light;       // the inputs that may be `Stored` in halves, by number
   std::vector<int> first, last; // by array: the steps that make and last read it
   std::vector<Shape> cells;     // the places
   std::vector<int> cell;        // by array: its place
@@ -606,6 +613,12 @@ public:
       back[v] = 0;
     for (Node &n : nodes)
       lower(n, whats, many);
+    readable();
+    ours = back;
+    ours.resize(shapes.size());
+    for (std::size_t i = 0; i < inputs.size(); ++i)
+      if (char &own = back[inputs[i]]; own == HALVED)
+        own = std::find(light.begin(), light.end(), int(i)) == light.end();
     spent = std::move(back);
     spent.resize(shapes.size());
     for (int i = 0; i < int(steps.size()); ++i)
@@ -627,6 +640,14 @@ public:
     write(whats);
   }
   Compiled(const Compiled &) = delete; // `ops` has addresses of `numbers`
+
+  /// For the next runs: which of the inputs are `Stored`, of those that are `light`.
+  void pack(const Flags &which) {
+    for (int i : light)
+      for (std::size_t k = 0; k < steps.size(); ++k)
+        if (steps[k].point == inputs[i])
+          ops[k].stored = which[i] ? entries(shapes[inputs[i]]) : 0;
+  }
 
   /// Memory beside the inputs, in arrays as large as the first.
   double vectors() const {
@@ -880,6 +901,20 @@ private:
   /// smaller as they should.
   static double enough(double tol, double term, double whole) {
     return term > 0 ? std::min(0.1 * tol * std::sqrt(whole / term), 0.01) : 0;
+  }
+
+  /// The inputs that nothing reads but the derivatives of shrinkages taken there.
+  void readable() {
+    std::vector<int> others(shapes.size()), points(shapes.size());
+    for (const Node &n : steps) {
+      n.reads([&](int v) { ++others[v]; });
+      if (n.kind == TANGENT)
+        ++points[n.point];
+    }
+    for (std::size_t i = 0; i < inputs.size(); ++i)
+      if (const int v = inputs[i]; points[v] && points[v] == others[v] &&
+                                   std::find(outputs.begin(), outputs.end(), v) == outputs.end())
+        light.push_back(int(i));
   }
 
   /// The one array of a split goes from turn to turn in half precision where only
@@ -1265,7 +1300,7 @@ private:
       steps[i].reads([&](int v) { later[v] = 1; });
     steps[solve].reads([&](int v) { later[v] = 0; });
     for (int v : inputs)
-      if (spent[v] && later[v])
+      if (ours[v] && later[v])
         idle.push_back(v);
   }
 
@@ -1334,6 +1369,10 @@ private:
         const bool second = s.kind == TANGENT && s.part;
         o.layout = second ? w.second : w.first;
         o.split = second || (s.kind == SHRINK && w.second) ? w.split : 0;
+        if (s.kind == TANGENT) { // its own entries
+          o.part = s.rest;
+          o.size = second ? o.size - w.split : w.second ? w.split : o.size;
+        }
         if (s.kind == SHRINK && w.second) {
           o.second = w.second;
           o.ratio = w.ratio;
@@ -1399,7 +1438,6 @@ struct Kept {
   bool operator==(const Kept &o) const { return v == o.v && terms == o.terms; }
   int like() const { return v == NONE ? terms[0].second : v; }
 };
-using Flags = std::vector<char>;
 
 /// The operations of a step, on arrays by number: those that none of them makes
 /// come from outside.
@@ -1457,12 +1495,15 @@ public:
         inputs.push_back(v);
   }
 
-  /// The step itself.  It also returns what it keeps, `saved`; the inputs that
-  /// are `lent` lose their values.
-  Compiled *forward(const std::vector<Kept> &saved, const Flags &lent) const {
+  /// The step itself, of whose outputs somebody `reads` these.  It also returns what it
+  /// keeps, `saved`; the inputs that are `lent` lose their values.
+  Compiled *forward(const std::vector<Kept> &saved, const Flags &lent, const Flags &reads) const {
     Nodes all = nodes;
     std::vector<Shape> sizes = shapes;
-    std::vector<int> made = outputs;
+    std::vector<int> made;
+    for (std::size_t i = 0; i < outputs.size(); ++i)
+      if (reads.at(i))
+        made.push_back(outputs[i]);
     for (const Kept &k : saved) {
       int v = k.v;
       if (v == NONE) {
@@ -1540,8 +1581,11 @@ public:
   /// The list that turns the gradients of the outputs, where `given`, into those
   /// of the inputs that `needs` them and of the learned scalars.  Its inputs are
   /// what it wants of the step, of which with `fresh` it may use the memory,
-  /// and those gradients, of which `lent` lose their values.
-  Backward backward(const Flags &needs, const Flags &given, const Flags &lent, bool fresh);
+  /// and those gradients, of which `lent` lose their values.  `packed`, by array of
+  /// `saved(needs)`: those that are there in halves (`Stored`).  Where only passes that
+  /// read them so have them, they stay so if that takes less memory: see `light`.
+  Backward backward(const Flags &needs, const Flags &given, const Flags &lent, bool fresh,
+                    const Flags &packed);
 
   /// The transpose again and again, for a step that is at its fixed point: the sum of
   /// (J^T)^k d.  A turn takes d to J^T d and adds that, so d gets smaller, and a
@@ -1616,8 +1660,9 @@ protected:
   }
 
   /// The derivative of a shrinkage or a clamping, its own transpose, applied to a sum.
-  /// `learned(back)` is told of what may have the threshold's gradient.
-  template <class F> int shrunk(const Node &n, Terms pull, F learned) {
+  /// `learned(back)` is told of what may have the threshold's gradient.  With `rest`
+  /// the sum less that, which needs no array beside the sum's.
+  template <class F> int shrunk(const Node &n, Terms pull, F learned, bool rest = false) {
     const int w = n.source[0].v;
     // An input is kept anyway; otherwise the result is, not another array.
     const bool lifted = std::find(step.inputs.begin(), step.inputs.end(), w) == step.inputs.end();
@@ -1627,6 +1672,7 @@ protected:
       const int out = back.out;
       back.part = part;
       back.lifted = lifted;
+      back.rest = rest;
       if (n.kind == SHRINK) {
         back.t = Coefficient{part ? step.whats[n.what].ratio : 1, {}} * n.t;
         learned(back);
@@ -1930,17 +1976,31 @@ inline void Transpose::operation(const Node &n, Terms terms, const Terms &duals)
 
 inline void Transpose::shrinkage(const Node &n, Terms pull, const Terms &duals) {
   const int w = n.source[0].v;
-  for (const Term &t : duals) // the dual is w less the result
-    pull.push_back({Coefficient{-1, {}} * t.c, t.v});
-  const int out = shrunk(n, joint(pull), [&](Node &back) {
+  const Coefficient minus{-1, {}};
+  append(pull, minus * duals); // the dual is w less the result
+  add(w, duals);
+  // Of u = (w less the result) the gradient is that of w less its derivative: one array.
+  Terms rest = to[w];
+  const bool dual = n.kind == SHRINK && std::all_of(pull.begin(), pull.end(), [&](const Term &t) {
+    const auto at = std::find_if(rest.begin(), rest.end(), [&](const Term &r) {
+      return r.v == t.v && r.c.factor == -t.c.factor && r.c.scalars == t.c.scalars;
+    });
+    if (at != rest.end())
+      rest.erase(at);
+    else
+      return false;
+    return true;
+  });
+  const auto learned = [&](Node &back) {
     if (moves(n.t)) {
-      back.by = back.t.factor;
+      back.by = dual ? -back.t.factor : back.t.factor;
       back.learned = step.learned[n.t.scalars[0]];
     }
-  });
-  pull = {{{}, out}};
-  append(pull, duals);
-  add(w, pull);
+  };
+  if (dual)
+    to[w] = std::move(rest);
+  const int out = shrunk(n, joint(dual ? minus * pull : pull), learned, dual);
+  add(w, {{{}, out}});
 }
 
 inline void Transpose::solve(const Node &n, const Terms &terms) {
@@ -2141,16 +2201,31 @@ inline std::vector<int> Step::wanted(const Flags &needs, const std::vector<Kept>
 }
 
 inline Step::Backward Step::backward(const Flags &needs, const Flags &given, const Flags &lent,
-                                     bool fresh) {
+                                     bool fresh, const Flags &packed) {
   saved(needs); // first, as it decides which sums are kept
   Transpose t(*this, needs, given);
   Backward out{nullptr, wanted(needs, t.held), t.places};
   std::vector<int> from = t.at;
   from.insert(from.end(), t.incoming.begin(), t.incoming.end());
-  Flags own(t.held.size(), fresh);
-  own.insert(own.end(), lent.begin(), lent.end());
-  out.list = new Compiled(std::move(t.nodes), std::move(t.shapes), std::move(from),
-                          std::move(t.outputs), own, whats, count);
+  auto made = [&](bool open) {
+    Flags own(t.held.size(), fresh);
+    for (std::size_t i = 0; i < own.size(); ++i)
+      if (fresh && !open && packed[out.wants[i]])
+        own[i] = Compiled::HALVED;
+    own.insert(own.end(), lent.begin(), lent.end());
+    return std::make_unique<Compiled>(t.nodes, t.shapes, from, t.outputs, own, whats, count);
+  };
+  auto list = made(false);
+  double halves = 0; // what they take less than the arrays, in images
+  for (int i : list->light)
+    if (i < int(out.wants.size()) && packed[out.wants[i]])
+      halves += 0.5 * double(entries(t.shapes[from[i]])) / double(entries(t.shapes[0]));
+  if (fresh && halves > 0)
+    if (auto other = made(true); other->vectors() + halves < list->vectors()) {
+      other->light.clear();
+      list = std::move(other);
+    }
+  out.list = list.release();
   return out;
 }
 

@@ -174,9 +174,13 @@ jobs:
           retention-days: 7
 
   # The line-transform kernels: the compiler writes them (above), NVIDIA's
-  # compiler builds them where the glibc is old.
-  lines-linux:
+  # compiler builds them where the glibc is old.  On one machine that takes two
+  # hours, so several take a share each.
+  lines-linux-shares:
     needs: kernels
+    strategy:
+      matrix:
+        share: [1, 2, 3, 4, 5, 6]
     runs-on: ubuntu-24.04
     container:
       image: quay.io/pypa/manylinux_2_28_x86_64
@@ -194,13 +198,51 @@ jobs:
         with:
           name: lines-source
           path: build/lines
-      # Units that read no changed file are not compiled again (tools/objects.py);
-      # what a stopped run has compiled is kept as well.
+      # Units that read no changed file are not compiled again (tools/objects.py).
       - uses: actions/cache/restore@v4
         with:
           path: build/objects
-          key: lines-linux-${{ github.run_id }}-${{ github.run_attempt }}
+          key: lines-linux-share-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: lines-linux-
+      - name: Compile a share of the units
+        run: |
+          export MRLANG_OBJECTS="$GITHUB_WORKSPACE/build/objects"
+          mkdir -p $MRLANG_OBJECTS && touch build/started
+          export PATH="/opt/python/cp312-cp312/bin:$PATH"
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python tools/build_lines.py --units build/lines --share ${{ matrix.share }}/6
+          find build/objects -type f ! -newer build/started -delete
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lines-linux-objects-${{ matrix.share }}
+          path: build/objects
+          retention-days: 1
+
+  # Finds every unit compiled and links them.
+  lines-linux:
+    needs: [kernels, lines-linux-shares]
+    runs-on: ubuntu-24.04
+    container:
+      image: quay.io/pypa/manylinux_2_28_x86_64
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the CUDA toolkit
+        run: |
+          dnf install -y --disablerepo=epel dnf-plugins-core
+          dnf config-manager --add-repo \
+            https://developer.download.nvidia.com/compute/cuda/repos/rhel8/x86_64/cuda-rhel8.repo
+          dnf install -y --nogpgcheck --disablerepo=epel cuda-nvcc-12-6 cuda-cudart-devel-12-6 gcc-toolset-13-gcc-c++
+          echo "NVCC=/usr/local/cuda-12.6/bin/nvcc" >> "$GITHUB_ENV"
+          echo "CXX=/opt/rh/gcc-toolset-13/root/usr/bin/g++" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@v4
+        with:
+          name: lines-source
+          path: build/lines
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: lines-linux-objects-*
+          merge-multiple: true
+          path: build/objects
       - name: Build lines_cuda.so
         run: |
           export MRLANG_OBJECTS="$GITHUB_WORKSPACE/build/objects"
@@ -414,7 +456,8 @@ jobs:
   # sources are not on the path: the tests are copied aside first.
   test:
     needs: [platforms, wheel]
-    if: ${{ !failure() && !cancelled() && needs.wheel.result == 'success' }}
+    # Also where the wheel of another system failed: its own tests stop at once.
+    if: ${{ !cancelled() && contains(fromJSON('["success", "failure"]'), needs.wheel.result) }}
     strategy:
       fail-fast: false
       matrix:

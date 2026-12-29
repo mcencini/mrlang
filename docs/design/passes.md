@@ -143,6 +143,12 @@ order of the images) and nothing about encodings.
 - **Coils that load one image** run at the same time on a card: blocks with the same places of all coils
   follow each other in a launch, so the image comes from the card's memory for the first and from its cache
   for the others. Coils with arrays of their own go one after the other.
+- **A plane goes through its three passes at once** on a card, where a plane fits its cache
+  (`compose::planes`, `any_planes_kernel`): a transform along an outer axis, the innermost one there and
+  back, and the way out. Some blocks share a plane and wait for each other twice a coil; each has a few
+  columns, whose image it reads once and whose sum over the coils it writes once. Slices, frames, and
+  volumes whose pattern is alike along one of the first two axes go this way. The working memory is that of
+  the planes under way, a few MiB, and not the images of all coils. The layout is that of `plane.cuh`.
 - **A solver's sums are in the last store** on a card, as in the kernels of a list: conjugate gradients'
   `q = N p + lam p + rho G^H G p` and the parts of `<p, q>` are made where the last pass writes the image, so
   the solver goes over it once less. The last pass has to write each value whole: one image, the coils
