@@ -330,6 +330,10 @@ class CoilKernels(Coils):
     maps are made once and kept.
 
     ``oversampling`` and ``scale`` are those of :func:`kernels_to_maps`.
+
+    ``C.kernels`` and ``C.scale`` may be written into by PyTorch, as in ``zero_()``:
+    the next call has the new maps, also that of a normal operator or a sum made
+    before.  Moved to other memory they need an operator made again.
     """
 
     def __init__(
