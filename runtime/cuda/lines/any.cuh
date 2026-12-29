@@ -16,6 +16,7 @@
 #include "lines.cuh"
 #include "cube.cuh"
 #include "../../common/compose.h"
+#include "../../common/score.h"
 
 namespace mrlang_lines MRLANG_LOCAL {
 
@@ -2730,12 +2731,9 @@ bool launch_any_planes(const Planes& a, const mrlang::planes::Slices& slices, L 
 	});
 }
 
-/* The places of working memory that takes, 0: they do not go this way. */
+/* How they are laid out, none: they do not go this way. */
 template <class L, unsigned BESIDE>
-size_t room_any_planes(const mrlang::planes::Slices& slices)
-{
-	return plane_layout(slices, any_planes_kernel<L, BESIDE>).slices * slices.P0 * slices.n1;
-}
+mrlang::planes::Laid any_planes_laid(const mrlang::planes::Slices& slices) { return plane_layout(slices, any_planes_kernel<L, BESIDE>); }
 
 template <class Op>
 bool pass_any_each(size_t places, const Many<Op>& ops, cudaStream_t stream)
@@ -2814,9 +2812,9 @@ bool launch_any_turn(const Cube& m, const Many<Weighing>& ops, cplx* grid, ptrdi
 #define MRLANG_KIND_any_planes(L, N) template bool mrlang_lines::launch_any_planes<mrlang_lines::L, N>(const mrlang_lines::Planes&, const mrlang::planes::Slices&, mrlang_lines::L, mrlang_lines::L, bool, const mrlang_lines::Many<mrlang_lines::AnyPlanes>&, cudaStream_t, const mrlang_lines::Answer&);
 /* A length with other factors than these leaves too few registers for two transforms. */
 #define MRLANG_ANY_PLANES(L, HOW) \
-	HOW MRLANG_KIND_any_planes(L, 1) HOW MRLANG_KIND_any_planes_room(L, 1) \
-	HOW MRLANG_KIND_any_planes(L, mrlang::planes::BESIDE) HOW MRLANG_KIND_any_planes_room(L, mrlang::planes::BESIDE)
-#define MRLANG_KIND_any_planes_room(L, N) template size_t mrlang_lines::room_any_planes<mrlang_lines::L, N>(const mrlang::planes::Slices&);
+	HOW MRLANG_KIND_any_planes(L, 1) HOW MRLANG_KIND_any_planes_laid(L, 1) \
+	HOW MRLANG_KIND_any_planes(L, mrlang::planes::BESIDE) HOW MRLANG_KIND_any_planes_laid(L, mrlang::planes::BESIDE)
+#define MRLANG_KIND_any_planes_laid(L, N) template mrlang::planes::Laid mrlang_lines::any_planes_laid<mrlang_lines::L, N>(const mrlang::planes::Slices&);
 #define MRLANG_KIND_any_mixed(OP, L) template bool mrlang_lines::launch_any_mixed<OP, mrlang_lines::L>(mrlang_lines::cplx*, ptrdiff_t, size_t, size_t, unsigned, size_t, mrlang_lines::L, const mrlang_lines::Outer&, const mrlang_lines::Many<OP>&, cudaStream_t);
 
 #endif

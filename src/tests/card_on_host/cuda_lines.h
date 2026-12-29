@@ -75,11 +75,13 @@ inline cudaError_t cudaEventElapsedTime(float *ms, cudaEvent_t a, cudaEvent_t b)
   return *ms = float(1e-3 * (*b - *a)), cudaSuccess;
 }
 enum { cudaDevAttrMultiProcessorCount, cudaDevAttrMaxSharedMemoryPerBlockOptin, cudaDevAttrComputeCapabilityMajor,
-       cudaDevAttrComputeCapabilityMinor, cudaEventDisableTiming, cudaMemcpyHostToDevice };
+       cudaDevAttrComputeCapabilityMinor, cudaDevAttrReservedSharedMemoryPerBlock,
+       cudaEventDisableTiming, cudaMemcpyHostToDevice };
 inline cudaError_t cudaGetDevice(int *device) { return *device = 0, cudaSuccess; }
 inline cudaError_t cudaDeviceGetAttribute(int *value, int what, int) {  // 8.6, as an A40
   *value = what == cudaDevAttrMultiProcessorCount ? card_processors
            : what == cudaDevAttrMaxSharedMemoryPerBlockOptin ? 101376
+           : what == cudaDevAttrReservedSharedMemoryPerBlock ? 1024
            : what == cudaDevAttrComputeCapabilityMajor ? 8 : 6;
   return cudaSuccess;
 }

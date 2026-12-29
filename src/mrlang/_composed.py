@@ -16,7 +16,7 @@ from itertools import pairwise
 
 import torch
 
-from . import _runtime
+from . import _counts, _runtime
 from ._call import extension, launch
 from ._linop import (
     FFT,
@@ -517,6 +517,30 @@ class Composed(LinearOperator):
         given = listed(load), listed(add), listed(work), len(work), sums
         return bool(self._lib.mrlang_lines_any_images(self._passes.at, *given))
 
+    def counted(self) -> list[_counts.Pass] | None:
+        """What each launch on a card reads, writes and transforms, and how much of
+        the card it keeps busy (runtime/common/score.h).  None: not known."""
+        fields = len(_counts.Pass._fields)
+        rows = (ctypes.c_double * (fields * max(self.launches, 1)))()
+        ask = _by_name(self._lib).mrlang_lines_any_counts
+        many = ask(self._passes.at, rows, max(self.launches, 1))
+        if many < 0 or many * fields > len(rows):
+            return None
+        some = [rows[k : k + fields] for k in range(0, many * fields, fields)]
+        whole = {"calls": int, "library": bool, "apart": bool, "meanwhile": bool}
+        kinds = [whole.get(name, float) for name in _counts.Pass._fields]
+        return [
+            _counts.Pass(*(kind(v) for kind, v in zip(kinds, row, strict=True)))
+            for row in some
+        ]
+
+    def seconds(self, machine) -> float | None:
+        """The time that takes on ``machine`` (_choices.py), or None: not known."""
+        from . import _choices
+
+        passes = self.counted()
+        return None if passes is None else _choices.seconds(passes, machine)
+
     @property
     def _label(self) -> str:
         between = self.work * 8 / 2**20
@@ -860,6 +884,8 @@ def _by_name(lib):
     lib.mrlang_lines_any_take.restype = place
     lib.mrlang_lines_any_ways_drop.argtypes = [place]
     lib.mrlang_lines_any_ways_drop.restype = None
+    lib.mrlang_lines_any_counts.argtypes = [place, place, count]
+    lib.mrlang_lines_any_counts.restype = count
     return lib
 
 

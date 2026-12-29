@@ -29,6 +29,8 @@ class Pass(NamedTuple):
     points: float = 0.0  # products between the transforms: maps, function, matrix
     folds: float = 0.0  # points a fold's kernel takes the time of at the least
     meanwhile: bool = False  # read and written while the transforms are at work
+    again: float = 0.0  # bytes another block of the launch has brought into the cache
+    fill: float = 1.0  # the part of the card that the launch's blocks keep busy
 
 
 def _inner(f):

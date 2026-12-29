@@ -285,7 +285,10 @@ any.cu makes what one of them needs or says why the plan has none:
 - on a processor `strips` (a thread takes some places through all passes), `coils` (a volume of
   its own for each thread), `slabs` and `folds` (for samples in a regular pattern), `parts` (a
   coil for each thread, a sum of its own) and `passes` (all threads in one pass after the other);
-- on a card `planes` (three passes in one launch) and `launches`.
+- on a card `planes 16` (three passes in one launch, 16 columns of a plane to a block; also 8, 6
+  and 4) and `launches 4` (a pass after the other, up to 4 parts at once; also 1, 2 and so on up
+  to all of them). Without a number it is the one by the rules of planes.h. By name only what
+  fits the card counts, not whether planes.h finds it worth while.
 
 `_composed.ways(op, device)` lists every plan with each of these, named by both: `3d ... /
 strips`. The way by the rules comes first, and `lacking=False` leaves out what cannot run.
