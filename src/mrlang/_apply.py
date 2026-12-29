@@ -17,7 +17,7 @@ import types
 import torch
 
 from . import _call, _choices, _composed, _items, _lattice, _stream
-from ._autograd import apply_live, live, outside_transforms, transposed
+from ._autograd import apply_live, constant, live, outside_transforms, transposed
 from ._call import extension
 from ._drawn import Drawn, by_entries
 from ._linop import (
@@ -463,9 +463,9 @@ def _plan(
 
 def _fewer_axes(op: LinearOperator) -> LinearOperator | None:
     """A diagonal over more axes than there are kernels for (coils, phases,
-    contrasts and a volume), with those in front of the volume as one; a matrix of its
-    own along the last axes (``_flat``); maps that serve several images each without a
-    kernel; None for anything else.  Nothing is moved.
+    contrasts and a volume), with those in front of the volume as one; a matrix along
+    an axis that no kernel has it on (``_flat``); maps that serve several images each
+    without a kernel; None for anything else.  Nothing is moved.
     """
     adjoint = isinstance(op, _Adjoint)
     f = op.op if adjoint else op
@@ -493,23 +493,21 @@ def _fewer_axes(op: LinearOperator) -> LinearOperator | None:
 
 
 def _flat(f: Mix) -> LinearOperator | None:
-    """A matrix for every place along the last axes, with these as one axis, those
-    between them and the matrix as another and those in front of it as a third: the
-    places are the same in memory."""
+    """A matrix with the axes in front of it as one and those behind it as another, of
+    length 1 where there are none; one for every place along the last axes with these
+    apart: the places are the same in memory."""
     from ._shape import Reshape
 
-    w = as_given(f)
+    w = constant(as_given(f))  # for a kernel: derivatives go by what was recorded
     own = w.dim() - 2
-    if own < 1 or live(f):
-        return None
     shape, axis = f.ishape, f.axis
     ahead, behind = shape[:axis], shape[axis + 1 :]
     cut = len(behind) - own
-    places = math.prod(behind[:cut]), math.prod(behind[cut:])
+    places = (math.prod(behind[:cut]), math.prod(behind[cut:]))[: 2 if own else 1]
     lay = Reshape((math.prod(ahead), shape[axis], *places), shape)
-    M = Mix(w.flatten(2), lay.oshape, axis=1)
-    if M.ishape == f.ishape and w.dim() == 3:
+    if lay.oshape == shape:
         return None  # as it was
+    M = Mix(w.flatten(2) if own else w, lay.oshape, axis=1)
     return _simplest([Reshape(f.oshape, M.oshape), M, lay], simple=True)
 
 

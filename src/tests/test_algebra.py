@@ -289,3 +289,37 @@ def test_a_card_takes_small_series_in_a_pass_of_their_own(monkeypatch):
     assert worth(6, 192, 192, 192)
     monkeypatch.setattr(_stream, "available", lambda _: 200 << 20)
     assert worth(40, 192, 192)  # the memory is short
+
+
+@pytest.mark.parametrize("live", [False, True])
+@pytest.mark.parametrize("trail", [0, 1, 2])
+@pytest.mark.parametrize("shape, axis", [
+    ((4,), 0), ((3, 4), 1), ((1, 4), 1), ((2, 3, 4), 2), ((4, 2, 3), 0),
+    ((2, 1, 3, 4), 3), ((2, 3, 4, 2, 1, 5), 2), ((2, 1, 3, 2, 2, 4), 5),
+])  # fmt: skip
+def test_a_matrix_along_any_axis(shape, axis, trail, live):
+    behind = len(shape) - axis - 1
+    if trail > behind:
+        pytest.skip("no such axes behind the matrix")
+    own = shape[len(shape) - trail :]
+    w = cplx(5, 4, *own, seed=3).requires_grad_(live)
+    A = mr.Mix(w, shape, axis=axis)
+    full = w.detach().clone().reshape(5, 4, *(1,) * (behind - trail), *own)
+    full = full.expand(5, 4, *shape[axis + 1 :])
+    x, y = cplx(*A.ishape, seed=4), cplx(*A.oshape, seed=5)
+
+    def by(m, v):
+        out = torch.einsum("kj...,aj...->ak...", m, v.reshape(-1, *v.shape[axis:]))
+        return out.reshape(*v.shape[:axis], *out.shape[1:])
+
+    ahead = by(full, x)
+    back = by(full.transpose(0, 1).conj(), y)
+    with torch.no_grad():
+        for _ in range(2):
+            assert (A(x) - ahead).norm() < 1e-5 * ahead.norm()
+            assert (A.H(y) - back).norm() < 1e-5 * back.norm()
+            both = by(full.transpose(0, 1).conj(), ahead)
+            assert (A.N(x) - both).norm() < 1e-5 * both.norm()
+            w.data.mul_(2)  # the values are read where they are
+            ahead, back = 2 * ahead, 2 * back
+            full = 2 * full

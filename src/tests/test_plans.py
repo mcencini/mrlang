@@ -112,6 +112,9 @@ def planner(tmp_path_factory):
         ((0, 1, 2, 3, 5, 6), (0,) * 6, (0, 0, 1, 1, 2, 2), [202, 201]),
         ((0, 1, 2, 3), (0, 1, 2, 3), (0, 0, 0, 0), [401]),
         ((0, 1, 2, 3), (0, 1, 2, 3), (0, 1, 2, 3), [401]),
+        # All with images of their own, and one of two groups.
+        ((0, 1, 0, 1), (0, 1, 2, 3), (0, 1, 2, 3), [202]),
+        ((0, 1, 0, 1), (0, 1, 2, 3), (0, 1, 1, 2), [201, 201]),
     ],
 )
 def test_groups_are_one_launch_where_all_steps_are_even(

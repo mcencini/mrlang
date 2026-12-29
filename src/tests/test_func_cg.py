@@ -1,7 +1,5 @@
 """torch.func derivatives of the solution map against dense complex128 systems."""
 
-import shutil
-
 import mrlang as mr
 import pytest
 import torch
@@ -11,12 +9,7 @@ from test_cg_weights import system
 
 @pytest.mark.parametrize("real", [False, True])
 @pytest.mark.parametrize("kind", ["shared", "maps", "mix"])
-def test_func_cg(kind, real, monkeypatch, tmp_path):
-    if kind == "mix":  # over the whole image: its kernel is in no library
-        if not shutil.which("mlir-translate-18"):
-            pytest.skip("needs the compiler (LLVM 18)")
-        monkeypatch.setenv("MRLANG_JIT", "1")
-        monkeypatch.setenv("MRLANG_CACHE", str(tmp_path))
+def test_func_cg(kind, real):
     shape = (6,) if kind == "mix" else (4, 4)
     w = cplx(*{"shared": shape, "maps": (3, 4, 4), "mix": (8, 6)}[kind], seed=12) / 3
     b = cplx(*shape, seed=13)

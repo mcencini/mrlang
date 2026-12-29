@@ -55,9 +55,10 @@ MRLANG_HD real ratio(double a, double b) {
 constexpr double ROUNDING = 4.0 * std::numeric_limits<real>::epsilon();
 
 /// The step rs / pq, and none where the squared residual `left` is `noise` times the
-/// size of the right-hand side, or less.
+/// size of the right-hand side, or less.  Nobody may have written those two where `noise`
+/// is below zero.
 MRLANG_HD real stride(double rs, double pq, double left, double size, double noise) {
-  return left > noise * size ? ratio(rs, pq) : real(0);
+  return noise < 0 || left > noise * size ? ratio(rs, pq) : real(0);
 }
 
 struct Copy {

@@ -101,7 +101,8 @@ def test_other_numbers_at_the_same_address(passes, monkeypatch):
     x = torch.randn(C.ishape, dtype=torch.complex64)
     first = op._apply_native(x)
     kernels.mul_(2)
-    assert torch.allclose(op._apply_native(x), 2 * first, rtol=1e-5)
+    # One row of the old maps would be 1e-2 off, whichever thread has which 1e-7.
+    assert float((op._apply_native(x) - 2 * first).norm() / first.norm()) < 1e-6
 
 
 def test_passes_cut_to_a_small_cache():

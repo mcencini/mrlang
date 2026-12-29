@@ -12,6 +12,7 @@
 #include "../adam.h"
 #include "../common/symbol.h"
 #include "../layers.h"
+#include "../least_squares.h"
 #include "../lbfgs.h"
 #include "../smooth.h"
 #include "../varpro.h"
@@ -1649,4 +1650,11 @@ EXPORT int64_t mrlang_cpu_symbol(const cx *in, const cx *, cx *out, cx *, const 
 EXPORT void mrlang_cpu_solves(int64_t *out) {
   linear.take(out);
   smooth.take(out + 4);
+}
+
+EXPORT int64_t mrlang_cpu_least_squares(const Program *a, const Program *ah, int64_t n, int64_t m,
+                                         int64_t limit, int64_t check, double damp, double tol,
+                                         int mr, double *stats, int threads) {
+  Cpu v{threads};
+  return v.done(least_squares(v, *a, *ah, n, m, limit, check, damp, tol, mr, stats));
 }

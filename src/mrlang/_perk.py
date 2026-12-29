@@ -235,7 +235,9 @@ class _Mapped(torch.autograd.Function):
         ctx.how = perk, axis
         ctx.save_for_backward(x, known)
         space = (*x.shape[:axis], *x.shape[axis + 1 :])
-        values = torch.empty((perk.values, *space), device=x.device)
+        values = torch.empty(
+            (perk.values, *space), dtype=torch.float32, device=x.device
+        )
         density = torch.empty(space, dtype=x.dtype, device=x.device)
         perk._along.run(_formula.SIGNAL, x, axis, known, y=(values, density))
         return values, density

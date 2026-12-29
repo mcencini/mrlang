@@ -1222,6 +1222,7 @@ struct Beside {
 
 	unsigned items, coils;
 	bool one = false;	/* image that all items load */
+	unsigned each = 0;	/* `Twice` */
 };
 
 template <class Op>
@@ -1229,7 +1230,7 @@ static Many<Op> many(const Op& a, const Op& b, Beside n)
 {
 	Many<Op> all(a, b, n.items, n.coils);
 
-	all.one = n.one;
+	all.share = n.one ? ((0 != n.each) ? n.each : n.items) : 1;
 	return all;
 }
 
@@ -1254,10 +1255,7 @@ static bool each(const AnyEach& op, const AnyEach& next, Beside beside, const si
 
 #endif
 
-/* Weights that are told with every run: their number, from 1 on, in these bits of the address,
- * where no array lies. */
-#define MRLANG_ANY_GIVEN 58
-
+/* Weights that are told with every run (`compose::TOLD`). */
 static bool told(const std::vector<const char*>& kept, const char** data)
 {
 #ifdef MRLANG_LINES_LIBRARY
@@ -1265,13 +1263,13 @@ static bool told(const std::vector<const char*>& kept, const char** data)
 #else
 	const std::vector<const char*>& given = kept;
 #endif
-	const uint64_t at = (uint64_t)*data, which = at >> MRLANG_ANY_GIVEN;
+	const uint64_t at = (uint64_t)*data, which = at >> compose::TOLD;
 
 	if (which > given.size())
 		return false;
 
 	if (which > 0)
-		*data = given[which - 1] + (at & (((uint64_t)1 << MRLANG_ANY_GIVEN) - 1));
+		*data = given[which - 1] + (at & (((uint64_t)1 << compose::TOLD) - 1));
 
 	return true;
 }
@@ -2207,6 +2205,11 @@ struct Any {
 			f.kind = (FALL == f.way) ? known_kind(f.there, f.in.w, f.in.w) : known_kind(f.back, f.out.w, f.out.w);
 		}
 
+#ifndef MRLANG_LINES_LIBRARY
+		if (p.listed)
+			return pass_read(f, t.place, (size_t)(samples[0] * samples[1] * samples[2]), stream());
+#endif
+
 		/* Places that nothing reaches hold zeros. */
 		const compose::Triple& made = (FALL == f.way) ? grid : samples;
 		const bool part = strip.has(t.begin);
@@ -2401,6 +2404,16 @@ struct Any {
 	{
 		/* Or, of one part, so many passes from this one on (`compose::alongside`). */
 		bool inside = alongside > 1;
+#ifndef MRLANG_LINES_LIBRARY
+		if (!inside && (given.times > 1) && !compose::detail::doubled(plan, given, which)) {
+
+			for (int64_t t = 0; t < given.times; t++)
+				if (!run(which, { given.first + t * given.items, given.items }, src, dst, adds, work + t * given.items * plan.work, strip, (t + 1 == given.times) ? last : Last{}))
+					return false;
+
+			return true;
+		}
+#endif
 		compose::Group group = { given.first, inside ? alongside : given.items, given.times };
 		size_t second = 0, away = 0;	/* the pass and the part of the first of `times` */
 #ifndef MRLANG_LINES_LIBRARY
@@ -2408,6 +2421,7 @@ struct Any {
 
 			switch (compose::crossed(plan, given, which, alongside)) {
 			case compose::Crossed::PART:
+			case compose::Crossed::EACH:
 				group.times = given.items;
 				away = 1;
 				break;
@@ -2417,9 +2431,22 @@ struct Any {
 				second = 1;
 				break;
 			default:
-				for (int64_t i = 0; i < given.items; i++)
-					if (!run(which, { given.first + i, 1 }, src, dst, adds, work + i * plan.work, strip, (i + 1 == given.items) ? last : Last{}, alongside))
-						return false;
+				/* The passes of each part that go on evenly, which need not be those of the first. */
+				for (int64_t i = 0; i < given.items; i++) {
+
+					const compose::Group one = { given.first + i, 1 };
+					const size_t end = which + (size_t)alongside;
+
+					for (size_t k = which; k < end;) {
+
+						const int64_t n = compose::alongside(plan, plan.parts[(size_t)one.first], k, (int64_t)(end - k));
+
+						if (!run(k, one, src, dst, adds, work + i * plan.work, strip, ((i + 1 == given.items) && (k + (size_t)n == end)) ? last : Last{}, n))
+							return false;
+
+						k += (size_t)n;
+					}
+				}
 
 				return true;
 			}
@@ -2479,18 +2506,36 @@ struct Any {
 
 #ifndef MRLANG_LINES_LIBRARY
 		const bool one = (inside || (compose::Place::OUTPUT == p.store.array)) && (p.store.image == next.store.image);
-		const Beside beside = { one ? 1u : (unsigned)group.items, one ? (unsigned)group.items : 1u,
+		Beside beside = { one ? 1u : (unsigned)group.items, one ? (unsigned)group.items : 1u,
 			!one && (side[0].p == other[0].p) };
 		const Answer answer = { last, dst };
 
 		/* The first that goes to the second image in which some add up (`compose::beside`, `crossed`). */
 		const bool twice = group.times > 1;
 		const compose::Part& more = plan.parts[(size_t)group.first + (twice ? away : 0)];
-		const int64_t further = !twice ? 0 : (alongside > 1) ? ((0 != away) ? held : 0) : group.items * held;
+		const int64_t further = twice ? (int64_t)away * held : 0;
+		bool swapped = false;	/* `other` and `far`, below */
 		Side far[2];
 
 		if (!sides(more.passes[which + (twice ? second : 0)], more, src, dst, adds, work + further, strip, far))
 			return false;
+
+		/* Items that load one image follow each other. */
+		if (twice && !one) {
+
+			const bool shared = !beside.one && (side[0].p == far[0].p);
+			unsigned inner = (unsigned)group.times;
+
+			if (beside.one) {
+
+				swapped = true;
+				std::swap(other[0], far[0]);
+				std::swap(other[1], far[1]);
+				inner = (unsigned)group.items;
+			}
+
+			beside = { (unsigned)(group.items * group.times), 1u, beside.one || shared, inner };
+		}
 #endif
 
 		const cplx scale = { p.scale[0], p.scale[1] };
@@ -2554,8 +2599,10 @@ struct Any {
 					return Op{ AnyLine<AX>{ ends[0], ends[1], d1, d2, scale, 0 }, halved<AX>(p, part, work + from), 0 };
 				};
 				const int64_t behind = ((group.items > 1) && !inside) ? held : 0;
-				const Twice<Op> ops(many(of(side, p, part, 0), of(other, next, after, behind), twice ? Beside{ (unsigned)group.times, (unsigned)group.items } : beside),
-					of(far, more.passes[which + (twice ? second : 0)], more, further), twice);
+				const auto item = [&](const Side* ends) { return of(ends, next, after, behind); };
+				const auto time = [&](const Side* ends) { return of(ends, more.passes[which + (twice ? second : 0)], more, further); };
+				const Twice<Op> ops(many(of(side, p, part, 0), swapped ? time(other) : item(other), (twice && (0 == beside.each)) ? Beside{ (unsigned)group.times, (unsigned)group.items } : beside),
+					swapped ? item(far) : time(far), twice, beside.each);
 
 				return by_length(l, [&](auto l) { return launch_finished(m, l, ops, s, rows, p.forward, answer); });
 			};
@@ -2590,7 +2637,7 @@ struct Any {
 					line_of(then) = decltype(op){ other[0], other[1], d1, d2, scale, 0 };
 					line_of(there) = decltype(op){ far[0], far[1], d1, d2, scale, 0 };
 
-					const Twice<decltype(one)> ops(many(one, then, twice ? Beside{ (unsigned)group.times, (unsigned)group.items } : beside), there, twice);
+					const Twice<decltype(one)> ops(many(one, then, (twice && (0 == beside.each)) ? Beside{ (unsigned)group.times, (unsigned)group.items } : beside), there, twice, beside.each);
 
 					/* What the coils of a block do one after the other: all to one image, or each to its own. */
 					const bool sums = (ops.coils > 1) && (other[1].p == side[1].p) && (0 != other[1].adds) && (0 == side[1].row.many)
@@ -4935,8 +4982,7 @@ static compose::Limits limits_of(void)
 {
 	compose::Limits all = { MRLANG_ANY_MOST, MRLANG_LISTED, takes_length, takes_group, cut, !MRLANG_ANY_TABLES, !MRLANG_ANY_TABLES, MRLANG_ANY_TABLES, MRLANG_ANY_TABLES, true };
 
-	all.groups = MRLANG_ANY_TABLES;
-	all.halves = MRLANG_ANY_TABLES;
+	all.groups = all.listed = all.halves = MRLANG_ANY_TABLES;
 	return all;
 }
 
@@ -5205,7 +5251,7 @@ extern "C" int mrlang_lines_any_places(const void* src, const void*, void* dst, 
 #endif
 
 /* For the runs from now on: the numbers of `Factor::RAMP`, three a row, the arrays that were
- * numbered (`MRLANG_ANY_GIVEN`), and whether they may write over their input. */
+ * numbered (`compose::TOLD`), and whether they may write over their input. */
 extern "C" void mrlang_lines_any_given(void* any, const double* numbers, int64_t rows, const void* const* arrays, int64_t count, int spends)
 {
 	Any& a = *static_cast<Any*>(any);
