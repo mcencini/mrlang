@@ -65,12 +65,23 @@ def _prepare(plans, cut, x):
     return result, invoke, outputs[-1]
 
 
-def measure(n, mode, repeat):
+def _order(cuts, i, counterbalance):
+    cycle, start = divmod(i, len(cuts))
+    order = cuts[start:] + cuts[:start]
+    return order[::-1] if counterbalance and cycle % 2 else order
+
+
+def measure(n, mode, repeat, *, threads=1, counterbalance=False):
     import torch
     from mrlang import _runtime
 
-    if _runtime.jit_enabled() or torch.get_num_threads() != 1:
-        raise RuntimeError("requires AOT and one CPU worker")
+    attached = _runtime.threads_attached()
+    if (
+        _runtime.jit_enabled()
+        or torch.get_num_threads() != threads
+        or (threads > 1 and not attached)
+    ):
+        raise RuntimeError("requires AOT and the requested CPU thread pool")
     cuts = CUTS if mode == "paired" else (mode,)
     mask = routes._mask("explicit", (n, n), 2)
     g = torch.Generator().manual_seed(404)
@@ -80,7 +91,9 @@ def measure(n, mode, repeat):
         size=n,
         mode=mode,
         library=_runtime.identity("cpu"),
-        threads=1,
+        threads=threads,
+        threads_attached=attached,
+        counterbalance=counterbalance,
         peak_before_bind_bytes=routes._peak_bytes(),
         cuts={},
     )
@@ -89,7 +102,7 @@ def measure(n, mode, repeat):
         report["cuts"][cut], runs[cut], outputs[cut] = _prepare(plans, cut, x)
         runs[cut]()
     for i in range(repeat):
-        order = cuts[i % len(cuts) :] + cuts[: i % len(cuts)]
+        order = _order(cuts, i, counterbalance)
         for cut in order:
             report["cuts"][cut]["samples_ms"].append(runs[cut]())
     report["peak_through_run_bytes"] = routes._peak_bytes()
@@ -103,14 +116,31 @@ def measure(n, mode, repeat):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("size", type=int, choices=[256, 512])
+    parser.add_argument("size", type=int, choices=[192, 256, 384, 512])
     parser.add_argument("mode", choices=(*CUTS, "paired"))
     parser.add_argument("--repeat", type=int, default=8)
+    parser.add_argument("--threads", type=int, default=1)
+    parser.add_argument(
+        "--counterbalance",
+        action="store_true",
+        help="reverse every second cycle of rotations",
+    )
     args = parser.parse_args()
-    if args.repeat < 1:
-        parser.error("repeat must be positive")
-    os.environ.update(routes._environment("passes", 1))
-    print(json.dumps(measure(args.size, args.mode, args.repeat), allow_nan=False))
+    if min(args.repeat, args.threads) < 1:
+        parser.error("repeat and threads must be positive")
+    os.environ.update(routes._environment("passes", args.threads))
+    print(
+        json.dumps(
+            measure(
+                args.size,
+                args.mode,
+                args.repeat,
+                threads=args.threads,
+                counterbalance=args.counterbalance,
+            ),
+            allow_nan=False,
+        )
+    )
 
 
 if __name__ == "__main__":

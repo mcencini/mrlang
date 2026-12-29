@@ -15,12 +15,11 @@ from itertools import pairwise
 
 import torch
 
-from . import _runtime
+from . import _counts, _runtime
 from ._call import extension, launch
 from ._linop import (
     FFT,
     Blend,
-    Diagonal,
     LinearOperator,
     Mix,
     Multiply,
@@ -530,6 +529,30 @@ class Composed(LinearOperator):
         given = listed(load), listed(add), listed(work), len(work), sums
         return bool(self._lib.mrlang_lines_any_images(self._passes.at, *given))
 
+    def counted(self) -> list[_counts.Pass] | None:
+        """What each launch on a card reads, writes and transforms, and how much of
+        the card it keeps busy (runtime/common/score.h).  None: not known."""
+        fields = len(_counts.Pass._fields)
+        rows = (ctypes.c_double * (fields * max(self.launches, 1)))()
+        ask = _by_name(self._lib).mrlang_lines_any_counts
+        many = ask(self._passes.at, rows, max(self.launches, 1))
+        if many < 0 or many * fields > len(rows):
+            return None
+        some = [rows[k : k + fields] for k in range(0, many * fields, fields)]
+        whole = {"calls": int, "library": bool, "apart": bool, "meanwhile": bool}
+        kinds = [whole.get(name, float) for name in _counts.Pass._fields]
+        return [
+            _counts.Pass(*(kind(v) for kind, v in zip(kinds, row, strict=True)))
+            for row in some
+        ]
+
+    def seconds(self, machine) -> float | None:
+        """The time that takes on ``machine`` (_choices.py), or None: not known."""
+        from . import _choices
+
+        passes = self.counted()
+        return None if passes is None else _choices.seconds(passes, machine)
+
     @property
     def _label(self) -> str:
         between = self.work * 8 / 2**20
@@ -589,49 +612,6 @@ class Composed(LinearOperator):
         return out
 
 
-def _pointwise(f: LinearOperator) -> bool:
-    """Whether ``f`` multiplies the entries where they are, or renames axes."""
-    f = f.op if isinstance(f, _Adjoint) else f
-    return isinstance(f, Diagonal) or getattr(f, "_view", False)
-
-
-def _apart(op: LinearOperator, device: torch.device) -> bool:
-    """Whether the kernels there are would leave more than an image or the data between
-    two of them: the images of all coils, as a rule.  As much as the data counts too
-    where more than weights lies on both sides: a whole pass more over all coils."""
-    from . import _apply
-
-    order = list(reversed(op._factors()))
-    least, ends = sorted((math.prod(op.ishape), math.prod(op.oshape)))
-    at, runs = 0, [[]]
-    for f in order:
-        if _apply._native(f):
-            runs += [[f], []]
-        else:
-            runs[-1].append(f)
-    dtype = torch.complex64
-    for run in runs:
-        held = [math.prod(f.oshape) for f in run]
-        at += len(run)
-        if len(run) > 1 and max(held[:-1]) >= (ends if ends > least else ends + 1):
-            if not _apply._there(_apply._product(run), device, dtype):
-                kernels = _apply._runs(run, device, dtype)
-                cuts = extension().cuts(tuple(held[:-1]), kernels)
-                if not cuts or max(held[c - 1] for c in cuts) > ends:
-                    return True
-                parts = [run[a:b] for a, b in pairwise([0, *cuts, len(run)])]
-                more = [not all(map(_pointwise, p)) for p in parts]
-                for c, both in zip(cuts, pairwise(more), strict=True):
-                    if held[c - 1] == ends > least and all(both):
-                        return True
-        # Coil images that a kernel writes and one of another sort reads: all of them,
-        # where the passes have one.
-        if run and held[-1] > least:
-            if not any(all(map(_pointwise, p)) for p in (order[:at], order[at:])):
-                return True
-    return False
-
-
 def _between(plan, device: torch.device) -> int:
     """The most bytes that lie between the kernels of ``plan`` at a time, the operator's
     ends not counted.  One that takes several factors at once has none of the images
@@ -678,18 +658,24 @@ def _faster(op: LinearOperator, passes: Composed, device: torch.device) -> bool:
     if device.type == "cuda" and any(isinstance(s.op, Composed) for s in plan.steps):
         return True
     held["parts"] = _between(plan, device)
+    if device.type == "cuda":  # where the passes have no room, the kernels go in slabs
+        if held["passes"] + 8 * math.prod(op.oshape) > _stream.available(device):
+            return False
     if held["parts"] > _stream.available(device) // 4:
         return True
 
     def runs():
-        x = torch.ones(op.ishape, dtype=torch.complex64, device=device)
-        out = torch.empty(op.oshape, dtype=torch.complex64, device=device)
+        x = _choices.example(op.ishape, torch.complex64, device)
+        if x is None:
+            return None
         return {
-            "passes": lambda: passes._apply_native(x, out),
+            "passes": lambda: passes._apply_native(x),
             "parts": lambda: _apply._run(parts, x),
         }
 
-    case = tuple((f._name(), f.ishape, f.oshape) for f in op._factors())
+    # The plan stands for what the factors' names do not tell: which lines were sampled.
+    plan = passes.parts, passes.passes, passes.work, passes.launches, passes.moved
+    case = *((f._name(), f.ishape, f.oshape) for f in op._factors()), plan
     costs = dict.fromkeys(held, moved / rate)
     if device.type == "cuda":
         # There the kernels win as a rule: the passes have to be seen to be faster
@@ -702,9 +688,8 @@ def _faster(op: LinearOperator, passes: Composed, device: torch.device) -> bool:
 
 
 def chosen(op: LinearOperator, device: torch.device, dtype) -> Composed | None:
-    """``op`` as passes: on a card where no kernel takes it and those of its parts would
-    have the images of all coils between them, on a processor wherever there are any
-    and no trial shows its kernels to be faster."""
+    """``op`` as passes wherever there are any and no trial shows its kernels to be
+    faster (``_faster``)."""
     kept = op.__dict__
     if dtype != torch.complex64 or kept.get("_in_lines") or kept.get("_no_passes"):
         return None
@@ -713,8 +698,7 @@ def chosen(op: LinearOperator, device: torch.device, dtype) -> Composed | None:
     key = "composed", device
     if key not in op._kept:
         op._kept[key] = None
-        wanted = device.type == "cpu" or _apart(op, device)
-        if wanted and isinstance(found := composed(op, device), Composed):
+        if isinstance(found := composed(op, device), Composed):
             if _faster(op, found, device):
                 op._kept[key] = found
             else:
@@ -768,6 +752,8 @@ def _by_name(lib):
     lib.mrlang_lines_any_take.restype = place
     lib.mrlang_lines_any_ways_drop.argtypes = [place]
     lib.mrlang_lines_any_ways_drop.restype = None
+    lib.mrlang_lines_any_counts.argtypes = [place, place, count]
+    lib.mrlang_lines_any_counts.restype = count
     return lib
 
 
