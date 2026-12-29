@@ -329,11 +329,7 @@ def _weighted_normal(normal):
         ):
             return None
         weight = factor.__dict__.get("_live")
-        if (
-            weight is None
-            or not weight.requires_grad
-            or factor.weights.dtype == torch.bfloat16
-        ):
+        if weight is None or factor.weights.dtype == torch.bfloat16:
             return None
         index = len(weights)
         weights.append(weight)

@@ -300,3 +300,51 @@ def test_trainable_empty_location_table():
     table = torch.full((4,), -1, dtype=torch.int32)
     with pytest.raises(ValueError, match="stored column"):
         mr.Mix(w, (2, 4), packed=True, places=table)
+
+
+@pytest.mark.parametrize("kind", ["shared", "maps"])
+@pytest.mark.parametrize("mode", ["learned", "tangent", "fixed"])
+@pytest.mark.parametrize("record", [False, True])
+def test_nested_tangent_and_reverse(kind, mode, record):
+    fw = torch.autograd.forward_ad
+    w = cplx(3, 4, 4, seed=43)
+    if kind == "shared":
+        w = w[0]
+    b = cplx(4, 4, seed=44)
+    dw = cplx(*w.shape, seed=45)
+    db = cplx(4, 4, seed=46)
+
+    # Reference uses reverse mode twice, independent of forward AD.
+    m = w.cdouble().requires_grad_()
+    r = b.cdouble().requires_grad_()
+    shift = torch.tensor(0.9, dtype=torch.float64, requires_grad=True)
+    K = system(m, kind, True) + shift * torch.eye(16, dtype=torch.float64)
+    x = torch.linalg.solve(K.to(r.dtype), r.flatten())
+    gm, gr, gs = torch.autograd.grad(
+        x.abs().square().mean(), (m, r, shift), create_graph=True
+    )
+    along = (gr.conj() * db).real.sum() + 0.25 * gs
+    if mode != "fixed":
+        along = along + (gm.conj() * dw).real.sum()
+    want = torch.autograd.grad(
+        along, (m, r, shift) if mode == "learned" else (r, shift)
+    )
+
+    w.requires_grad_(mode == "learned")
+    b.requires_grad_()
+    lam = torch.tensor(0.9, requires_grad=True)
+    args = (w, b, lam) if mode == "learned" else (b, lam)
+    with fw.dual_level():
+        weights = fw.make_dual(w, dw) if mode != "fixed" else w
+        rhs = fw.make_dual(b, db)
+        shift = fw.make_dual(lam, lam.new_tensor(0.25))
+        normal = system(weights, kind, False)
+        x = mr.cg(normal, rhs, lam=shift, iters=80, check=1, tol=1e-7)
+        loss = x.abs().square().mean()
+        t = fw.unpack_dual(loss).tangent
+        reverse = torch.autograd.grad(t, args, retain_graph=True)
+        gradients = torch.autograd.grad(loss, args, create_graph=record)
+        forward = [fw.unpack_dual(g).tangent for g in gradients]
+    torch.testing.assert_close(t, along.to(t), atol=5e-5, rtol=3e-4)
+    for result, ref in zip((*reverse, *forward), want * 2, strict=True):
+        torch.testing.assert_close(result, ref.to(result), atol=5e-5, rtol=3e-4)
