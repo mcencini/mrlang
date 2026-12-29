@@ -414,16 +414,36 @@ def plan(
         G = p.transform(tuple(shape))
         if G is not None and type(G) not in (Gradient, Strained, Pair):
             return None
-    laid = Order(order, None)
-    made = found.lies(weight)
-    one = made.terms[0][1] if type(found) is Several else made
-    one = weighted(one)[0]
-    if not _runtime.line_kernel(one, device):
+    made = _laid(normal, found, real, weight, device)
+    if made is None:
         return None
-    if real is not None:
-        made = real_around(made, device)
+    laid = Order(order, None)
     laid.normal = made
     return laid, priors
+
+
+def _laid(normal, found, real, weight, device) -> LinearOperator | None:
+    """The operator that ``plan`` puts in the place of ``normal`` on a processor, or
+    None where no kernel takes it.  Kept with ``normal`` until a weight is written into:
+    what is planned for it stays with it, and planning takes as long as several
+    iterations on a small volume."""
+    # Not with a large phase, of which it has a copy.
+    small = weight is None or weight.numel() * weight.element_size() <= SMALL
+    plain = type(found) is Flat and small
+    seen = _written(normal._factors()) if plain else None
+    key = "laid", device
+    kept = None if seen is None else normal._kept.get(key)
+    if kept is not None and kept[0] == seen:
+        return kept[1]
+    made = found.lies(weight)
+    one = made.terms[0][1] if type(found) is Several else made
+    if not _runtime.line_kernel(weighted(one)[0], device):
+        made = None
+    elif real is not None:
+        made = real_around(made, device)
+    if seen is not None:
+        normal._kept[key] = seen, made
+    return made
 
 
 def _on_card(normal, priors, b: torch.Tensor, applications: int, lend=None):
@@ -1166,7 +1186,7 @@ def _alike(f: LinearOperator, axis: int) -> tuple[int, ...]:
     return (at,) if known or _same(w, at) else ()
 
 
-#: Bytes that may stay on a card between two solves.
+#: Bytes that may stay on a device between two solves.
 SMALL = 1 << 20
 
 
