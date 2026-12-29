@@ -347,6 +347,16 @@ strips`. The way by the rules comes first, and `lacking=False` leaves out what c
 `_composed.composed(op, device, name)` makes one or says why not; nothing takes its place. A
 new way is a word in `Any::Way` and `way_names` and a case in `settle`.
 
+## Where a product is cut before that
+
+Two encodings one after the other, `A @ B`, meet in an image. As one set of passes they would hold
+the images of all coils of the first one there: 9 images for 1 with 8 coils. So a product is cut at
+its **waists** (`pieces::waists`): the narrowest place between any two that hold more than its input
+or output does, if passes through all of it work in more than lies there, and no single kernel
+takes it (`_apply.at_waists`). It is legal for every product, as the parts are the same
+factors. Each part then is a product of its own with ways of its own, and a solver holds one array
+between any number of them.
+
 ## Which way runs
 
 The first call of a product chooses, and wisdom keeps the name (`_composed._taken`). The
@@ -360,7 +370,14 @@ parts (`kernels`):
   (`Composed.seconds`), on a processor the bytes that the passes move. Those know nothing of a
   cache, so the first way of each form is always looked at.
 - **Memory** comes first, for the trial as well: a way that works in more than both the way by the
-  rules and the kernels (1 % or 32 MiB more are allowed) is not tried, nor taken out of wisdom. So
+  rules and the kernels is not tried, nor taken out of wisdom. The images between the kernels count
+  up to the larger of input and output; 1 % more is allowed, or 2 MiB on a card and 32 MiB on a
+  processor. The kernels' own transforms are timed only where the arrays of that trial, a new
+  input or a copy of one with gaps, the output and what is known of the work between, are no more
+  than the output of the call and that limit: they would be on the images of all coils (2.3 GiB in
+  the first call for a kernel that keeps 0.4). What a kernel works in by itself is not known and not
+  counted, so this is no bound on the peak. Where no way is within the limit, the one that works in
+  the least runs, and `told` says `memory`. So
   launches side by side, 6 to 15 % faster on the A40 for 4 to 6 times the memory, do not win by
   that alone.
 - On a card the kernels and three ways are timed: the one by the rules, the best by the score, and
