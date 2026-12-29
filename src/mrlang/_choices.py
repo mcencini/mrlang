@@ -330,18 +330,23 @@ def leading(costs: dict) -> list:
     fastest by the formula, and the fastest that goes through the volume in another
     manner (planes, launches, images), where the formula is off by other things.  Where
     two of the three are one way, the next by the formula is timed too.  And the fastest
-    with passes that none of these has: the formula orders ways through one plan well,
-    and different plans less so.  On an A40 these hold one within a twentieth of the
-    best in 223 of 225 products (issue 412, replayed from recorded times).  Where there
-    is one plan and all agree there is nothing to time."""
+    of each of two more plans, whose passes none of these has: the formula orders ways
+    through one plan well, and different plans less so.  With one more a slab of motion
+    shots never tried the plan that was fastest, the third by the formula.  On an A40
+    these hold one within a twentieth of the best in 314 of 315 products (issue 412,
+    replayed from recorded times).  Where there is one plan and all agree there is
+    nothing to time."""
     order = sorted(costs, key=costs.get)
     manner = {n: n.rpartition(" / ")[2].split()[0] for n in order}
     other = [n for n in order if manner[n] != manner[order[0]]]
     lead = {next(iter(costs)), order[0], *other[:1]}
     if len(lead) == 2:
         lead.update([n for n in order if n not in lead][:1])
-    plans = {plan_of(n) for n in lead}
-    lead.update([n for n in order if plan_of(n) not in plans][:1])
+    plans, more = {plan_of(n) for n in lead}, {}
+    for n in order:
+        if plan_of(n) not in plans:
+            more.setdefault(plan_of(n), n)
+    lead.update(list(more.values())[:2])
     return [n for n in costs if n in lead]
 
 

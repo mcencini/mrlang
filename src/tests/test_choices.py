@@ -359,16 +359,18 @@ def test_a_card_times_the_best_of_two_manners_and_the_way_by_the_rules():
     assert _choices.leading({"a / planes 1": 1.0, "a / planes 4": 2.0}) == lead[:1]
 
 
-def test_a_card_times_a_plan_that_the_others_do_not_have():
-    # One plan has the four best places by the formula: the next plan is timed too,
-    # once.  The same passes of another form of the operator are no other plan.
+def test_a_card_times_two_plans_that_the_others_do_not_have():
+    # One plan has the four best places by the formula: the next two are timed too,
+    # once each.  The same passes of another form of the operator are no other plan.
     costs = {f"short: a / launches {n}": 1.0 + 0.1 * n for n in (1, 2, 4)}
     costs |= {
         "given: a / images": 1.5,
         "given: b / images": 1.6,
         "short: c / images": 2,
+        "short: d / images": 3,
     }
     lead = ["short: a / launches 1", "given: a / images", "given: b / images"]
+    lead.append("short: c / images")
     assert _choices.leading({**costs, "short: b / launches 1": 1.7}) == [
         lead[0],
         "short: a / launches 2",
