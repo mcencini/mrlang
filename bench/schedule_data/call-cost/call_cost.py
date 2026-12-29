@@ -41,7 +41,7 @@ for n in (128, 192):
         print(f"{name} {n} way={(_composed.told(op, dev) or {}).get('selected')} "
               f"ready={'ready' in op._kept} short path taken={short}")
         ready = op._kept.get("ready")
-        if ready and ready[2]:
+        if ready and len(ready) > 2 and ready[2]:
             print("   written since:", [k._version != v for k, v in ready[2]])
         runs = {"public": op, "_attempt": lambda x: _apply._attempt(op, x)}
         if ready:
