@@ -7,6 +7,8 @@ An absent transformation cannot be recovered by increasing the beam width.
 
 import math
 
+from bench.schedule_resources import integer
+
 NATIVE_STATES = (
     "eligible",
     "illegal",
@@ -24,7 +26,7 @@ def native_candidates(candidates, *, force=None, score=None, limit=None):
     and unknown scores (None) come last. The optional limit caps the result.
     Force resolves a single eligible name without invoking the score callback.
     """
-    if limit is not None and (type(limit) is not int or limit < 1):
+    if limit is not None and (not integer(limit) or limit < 1):
         raise ValueError("limit must be a positive integer or None")
     eligible = {}
     for row in candidates:
@@ -107,7 +109,7 @@ def search(axes, score, *, legal, width=None, family=None, canonical=None, cliff
     """
     if not axes:
         raise ValueError("declare at least one decision")
-    if width is not None and (type(width) is not int or width < 1):
+    if width is not None and (not integer(width) or width < 1):
         raise ValueError("width must be a positive integer or None")
     limits = {name: tuple(values) for name, values in (cliffs or {}).items()}
     if not limits.keys() <= axes.keys():

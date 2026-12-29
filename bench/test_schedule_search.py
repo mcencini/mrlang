@@ -1,5 +1,6 @@
 """Offline search tests. PR measurements are fixed witnesses, never dispatch rules."""
 
+import functools
 import itertools
 import random
 import unittest
@@ -71,7 +72,7 @@ class ScheduleSearch(unittest.TestCase):
         # Prefix costs are synthetic and intentionally favor global storage.
         axes = {"tile": [1, 2, 4], "place": ["global", "sum", "both"], "unroll": [1, 2]}
 
-        def score(s):
+        def score(s, times):
             i = axes["place"].index(s.get("place", "global"))
             if "unroll" not in s:
                 return 10 * i + s["tile"]
@@ -81,10 +82,11 @@ class ScheduleSearch(unittest.TestCase):
             ([4.46, 3.32, 3.74], "sum"),
             ([10.75, 8.11, 7.19], "both"),
         ]:
-            oracle = search(axes, score, legal=lambda s: True)
-            greedy = search(axes, score, legal=bool, width=3)
+            cost = functools.partial(score, times=times)
+            oracle = search(axes, cost, legal=lambda s: True)
+            greedy = search(axes, cost, legal=bool, width=3)
             diverse = search(
-                axes, score, legal=bool, width=3, family=lambda s: s.get("place")
+                axes, cost, legal=bool, width=3, family=lambda s: s.get("place")
             )
             self.assertEqual(oracle[0]["place"], expected)
             self.assertEqual(diverse[0], oracle[0])

@@ -8,6 +8,11 @@ for this device, pipeline and launch configuration, never a generic GPU.
 from dataclasses import dataclass
 
 
+def integer(value):
+    """Integer counts exclude booleans."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 @dataclass(frozen=True)
 class Fact:
     value: int | None
@@ -15,7 +20,7 @@ class Fact:
     origin: str
 
     def __post_init__(self):
-        if self.value is not None and (type(self.value) is not int or self.value < 0):
+        if self.value is not None and (not integer(self.value) or self.value < 0):
             raise ValueError("expected a nonnegative integer or None")
         if not self.source.strip() or self.origin not in {
             "compiled",
@@ -148,7 +153,7 @@ def evidence_key(
         variant,
         calibration,
     )
-    if backend not in _LIMITS or not isinstance(flags, (list, tuple)):
+    if backend not in _LIMITS or not isinstance(flags, list | tuple):
         raise ValueError("invalid backend or argument vector")
     if any(not isinstance(x, str) or not x.strip() for x in (*fields, *flags)):
         raise ValueError("incomplete evidence identity")

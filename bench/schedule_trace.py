@@ -13,6 +13,7 @@ import math
 from pathlib import Path
 
 from bench.schedule_regret import _median, audit
+from bench.schedule_resources import integer
 from bench.schedule_search import native_candidates
 
 
@@ -33,7 +34,7 @@ def decision(row, evaluation_ms=None):
             raise ValueError("a refusal needs its cause")
         for field in ("moved_bytes", "work_bytes", "peak_bytes", "launches"):
             value = candidate.get(field)
-            if value is not None and (type(value) is not int or value < 0):
+            if value is not None and (not integer(value) or value < 0):
                 raise ValueError(f"invalid {field}")
         value = candidate.get("predicted_s")
         if value is not None and (
@@ -83,9 +84,11 @@ def decision(row, evaluation_ms=None):
         "evaluation_ms": times,
         "median_ms": medians,
         "time_gap": gap(picked, eligible),
-        "ranking_loss": gap(shortlist, eligible) if why == "trial" else None,
-        "trial_coverage_loss": gap(trials, shortlist) if why == "trial" else None,
-        "selection_loss": gap(picked, trials) if why == "trial" else None,
+        "ranking_loss": gap(shortlist, eligible),
+        "trial_coverage_loss": gap(trials, shortlist),
+        "selection_loss": (
+            gap(picked, trials) if why == "trial" and not row.get("retained") else None
+        ),
     }
 
 

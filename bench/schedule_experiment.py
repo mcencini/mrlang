@@ -10,29 +10,38 @@ import statistics
 import time
 
 from bench.schedule_regret import audit
+from bench.schedule_resources import integer
 from bench.schedule_trace import decision
 
 
 def evaluate_native(row, prepare, **timing):
-    """Prepare each forced variant once, checking the planner's returned trace.
+    """Reassert the forced plan before every run, outside the timer.
 
     prepare(name) returns (forced_decision, zero_argument_callable). The
     caller owns compilation, device synchronization and numerical checks.
     """
     decision(row)
-    runs = {}
-    for candidate in row["candidates"]:
-        if candidate["state"] != "eligible":
-            continue
-        name = candidate["name"]
+    names = [c["name"] for c in row["candidates"] if c["state"] == "eligible"]
+
+    def activate(name):
         forced, run = prepare(name)
         decision(forced)
         if any(forced[k] != row[k] for k in ("case", "level", "parent")):
             raise ValueError("forcing changed the decision context")
         if forced["decision"] != "forced" or forced["selected"] != name:
             raise ValueError("the planner did not select the requested schedule")
-        runs[name] = run
-    return decision(row, measure(runs, **timing))
+        return run
+
+    samples = measure(names, activate=activate, **timing)
+    result = decision(row, samples)
+    if row["selected"] is not None:
+        baseline = samples[row["selected"]]
+        paired = {}
+        for name, values in samples.items():
+            ratios = [v / b for v, b in zip(values, baseline, strict=True)]
+            paired[name] = {"median": statistics.median(ratios), "mad": _mad(ratios)}
+        result["paired_ratio_to_selected"] = paired
+    return result
 
 
 def measure(
@@ -44,11 +53,12 @@ def measure(
     warmup=2,
     seed=412,
     clock=time.perf_counter_ns,
+    activate=None,
 ):
     """Call check(name, output) once per variant. It must raise on disagreement."""
-    if not runs or type(repeats) is not int or repeats < 2:
+    if not runs or not integer(repeats) or repeats < 2:
         raise ValueError("need variants and at least two rounds")
-    if type(warmup) is not int or warmup < 1:
+    if not integer(warmup) or warmup < 1:
         raise ValueError("need a warmup round")
     rng = random.Random(seed)
     names = sorted(runs)
@@ -56,7 +66,7 @@ def measure(
     for step in range(-warmup, repeats):
         rng.shuffle(names)
         for name in names:
-            run = runs[name]
+            run = runs[name] if activate is None else activate(name)
             synchronize()
             start = clock()
             output = run()
@@ -68,7 +78,7 @@ def measure(
                 if elapsed <= 0:
                     raise ValueError("increase work per run for this timer")
                 samples[name].append(elapsed / 1e6)
-            del output
+            del output, run
     return samples
 
 

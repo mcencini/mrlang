@@ -50,7 +50,7 @@ class NativeTrace(unittest.TestCase):
                 trial_ms={},
                 skip_reason="force",
             )
-            return forced, lambda: name
+            return forced, lambda: asked[-1]
 
         ticks = iter(range(100))
         result = evaluate_native(
@@ -60,10 +60,18 @@ class NativeTrace(unittest.TestCase):
             synchronize=lambda: None,
             clock=lambda: next(ticks),
         )
-        self.assertEqual(asked, ["a", "b"])
+        self.assertEqual(len(asked), 22)
+        for offset in range(0, len(asked), 2):
+            self.assertCountEqual(asked[offset : offset + 2], ["a", "b"])
+        self.assertEqual(result["paired_ratio_to_selected"]["b"]["median"], 1)
         self.assertEqual(result["missing"], [])
         with self.assertRaises(ValueError):
-            evaluate_native(self.row, lambda name: prepare("a"))
+            evaluate_native(
+                self.row,
+                lambda name: prepare("a"),
+                check=self.assertEqual,
+                synchronize=lambda: None,
+            )
 
     def test_invalid_decisions(self):
         for change in (

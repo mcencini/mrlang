@@ -7,6 +7,8 @@ No measured time enters a score. The sweep is not a fitted machine model.
 import json
 from itertools import combinations
 
+from bench.schedule_resources import integer
+
 
 def unbatched_lines(kinds, planes):
     """Count LINE stages outside plane batching in a single pass group.
@@ -31,7 +33,7 @@ def crossover(before, after, alpha):
         raise ValueError("expected an elasticity between zero and one")
     if before is None or after is None:
         return None
-    if any(type(n) is not int or n <= 0 for n in (before, after)):
+    if any(not integer(n) or n <= 0 for n in (before, after)):
         raise ValueError("expected positive group counts")
     return 1 - (after / before) ** alpha
 

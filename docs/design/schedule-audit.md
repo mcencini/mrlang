@@ -90,9 +90,11 @@ independent measurements.
 
 Use `schedule_experiment.evaluate_native` with a prepare(name) callback that
 returns the forced decision and a callable bound to that plan. It rejects
-fallbacks and changes of context. Keep all closures live only where the
-combined setup fits the budget. Otherwise measure isolated processes and
-import matched evaluation records. Collect peaks separately per candidate.
+fallbacks and changes of context. The callback reasserts the forced schedule
+before every run outside the timer. Collect peaks separately per candidate.
+Set retained to true for an incumbent kept by a switching threshold.
+Paired ratios use only fresh aligned rounds and divide by the selected time
+within each round. They are separate from the ratios of medians.
 Provide check(name, output) that raises on failure and synchronize() for
 the actual device streams. Use fixed representative nonzero inputs, warmup
 and seeded shuffled rounds. Save raw times. Measure first use separately.

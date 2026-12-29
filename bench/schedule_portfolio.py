@@ -10,6 +10,8 @@ row, including variants too expensive to ship. Missing data can hide winners.
 import math
 from itertools import combinations
 
+from bench.schedule_resources import integer
+
 
 def _number(value):
     return type(value) in (float, int) and math.isfinite(value) and value >= 0
@@ -78,7 +80,7 @@ def select(
     accounting tables give unknown totals and cannot enforce a corresponding cap.
     """
     names, rows = _prepare(costs)
-    if type(max_variants) is not int or max_variants < 1 or not _number(tail):
+    if not integer(max_variants) or max_variants < 1 or not _number(tail):
         raise ValueError("need a positive integer variant limit and nonnegative tail")
     if any(fallback not in row for row in rows.values()):
         raise ValueError("fallback must be known and feasible for every profile")
@@ -87,7 +89,7 @@ def select(
             raise ValueError("need a resource table and a nonnegative budget")
         if table is not None and any(not _number(table.get(key)) for key in names):
             raise ValueError("resource costs must be complete, finite and nonnegative")
-    if sizes is not None and any(type(sizes[key]) is not int for key in names):
+    if sizes is not None and any(not integer(sizes[key]) for key in names):
         raise ValueError("sizes must be integer bytes")
 
     oracle = {profile: min(row.values()) for profile, row in rows.items()}
