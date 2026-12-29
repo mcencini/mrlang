@@ -156,6 +156,19 @@ number of atoms, and the time of a search grows as that number to the power 0.43
 `all_of_them` takes every atom up to 9000 `K` real ones or 10000 `K` complex ones, and the
 search beyond. On a processor the search is always faster.
 
+A card has 32 to 64 times fewer units for doubles, so images in double precision are scored
+in single precision there as well (`doubles` in `runtime/cuda/nearest.h`). Where no other atom
+is within what rounding may do of the best one, that is the answer; where some are, a second
+walk scores only those in double precision. The table holds its rows in both. On the A40, 128³
+voxels, K 5, real atoms, the match in `complex128`, with the search:
+
+| | scored in doubles | by hand | now | peak |
+| --- | --- | --- | --- | --- |
+| 5,075 atoms | 1423 ms | 581 ms | 120 ms | 56 MiB |
+| 36,881 atoms | 10,173 ms | | 405 ms | 56 MiB |
+
+It searches from 400 `K` atoms on.
+
 ## As a prior
 
 The set of atoms times numbers is not convex. The step is the projection of BLIP (Davies

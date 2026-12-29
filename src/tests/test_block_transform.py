@@ -39,6 +39,7 @@ CASES = [
     ((2, 5, 8, 9, 12), (1, 2, 3, 4), 0, dict(block=(5, 4, 3, 4))),
     ((16, 24, 7), (1, 0), 2, dict(block=(6, 4))),  # axes in another order
     ((40, 16, 16), S, 0, dict(block=8)),  # one joint entry at a time
+    ((20, 8, 12), S, 0, dict(block=4)),  # more joint entries than voxels
     ((3, 14, 11), S, 0, dict(block=(5, 4))),  # sizes the block does not divide
     ((2, 9, 11, 7), (1, 2, 3), 0, dict(block=(4, 3, 2))),
     ((5, 13, 6), (0, 1, 2), (), dict(block=(5, 4, 8))),

@@ -913,11 +913,8 @@ def _added(g, x, out):
 def _light(point) -> bool:
     """Whether a derivative keeps this point of a split in halves, as the steps of a
     tape do (``_tape._lighter``)."""
-    from . import _tape
-
-    large = point.numel() * point.element_size() >= _tape._HALVED
     known = point.dtype == torch.complex64 and _native.library(point) is not None
-    return large and known and _native.halves()
+    return known and _native.halves()
 
 
 def _applied(prox) -> Callable:
@@ -1622,6 +1619,8 @@ def _inner(cg_iters: int | None, cg_tol: float | None, cg_drop: float, precond):
 
 def _admm_solution(x, u, rho, normal, b, priors, G, vectors, how):
     """``x`` with the derivatives of ADMM's fixed point (``_autograd``)."""
+    from . import _tape
+
     moves = _moves(normal)
     source = _source(normal, b, x, moves)
     x = x.detach()
@@ -1649,10 +1648,13 @@ def _admm_solution(x, u, rho, normal, b, priors, G, vectors, how):
     given = [i for i, v in enumerate(p) if v is not None]
     if not given and not tracked(source):
         return x
+    # Below it halves save nothing that counts, and cost digits of the derivative.
+    large = x.numel() * x.element_size() >= _tape._HALVED
     linear = []
     for g, (prior, at, point), v in zip(G, parts, p, strict=True):
         # Of the size of one array; no gradient of the step's weight reads it again.
-        light = v is None and type(g) in (Gradient, Strained) and _light(point())
+        alone = v is None and type(g) in (Gradient, Strained)
+        light = large and alone and _light(point())
         linear.append(_linear_prox(prior, at, point(), light))
     u.clear()  # the caller's list: a point in halves lets go of the whole one
     parts = [prior for prior, *_ in parts]
@@ -1674,7 +1676,7 @@ def _admm_solution(x, u, rho, normal, b, priors, G, vectors, how):
         with _stream.reserve(g, vectors):
             back = [pair[0] for pair in linear]
             # Nobody reads the duals then: the loop may hold them in halves.
-            only = {"image_only": not (watched or given)}
+            only = {"image_only": large and not (watched or given)}
             w, duals, _ = _run_admm(normal, g, back, G, [rho], **how, **only)
             if watched:
                 checked(g, w, duals, norm(g))
@@ -1696,7 +1698,7 @@ def _admm_solution(x, u, rho, normal, b, priors, G, vectors, how):
         db = torch.zeros_like(x) if db is None else db.contiguous()
         with _stream.reserve(x, vectors):
             steps = [ahead(i) for i in range(len(G))]
-            only = {"image_only": not watched}
+            only = {"image_only": large and not watched}
             w, duals, _ = _run_admm(normal, db, steps, G, [rho], **how, **only)
             if watched:
                 size = norm(db)

@@ -212,6 +212,30 @@ inline bool enclosed(const double *given, int64_t count, const Cones<T> &c, bool
   return one;
 }
 
+/// The same for a card and images in double precision.
+inline bool enclosed(const double *given, int64_t count, const Twice &c) {
+  const int n = c.cones.n;
+  double most = 0; // norms, but for those that are none
+#pragma omp parallel for schedule(static) reduction(max : most)
+  for (int64_t i = 0; i < count; ++i) {
+    double s = 0;
+    for (int k = 0; k < n; ++k)
+      s = std::hypot(s, given[i * n + k]);
+    if (s > most && s <= DBL_MAX)
+      most = s;
+  }
+  std::vector<double> scaled;
+  if (most > 0 && std::fabs(most - 1) > 1e-6) {
+    scaled.resize(count * n);
+    for (int64_t i = 0; i < count * n; ++i)
+      scaled[i] = given[i] / most;
+  }
+  const bool one = enclosed(scaled.empty() ? given : scaled.data(), count, c.cones, true);
+  for (int64_t i = 0; i < c.cones.groups * GROUP; ++i)
+    std::copy_n(given + c.cones.order[i] * int64_t(n), n, const_cast<double *>(c.rows) + i * n);
+  return one && scaled.empty();
+}
+
 } // namespace mrlang_formula
 
 #endif

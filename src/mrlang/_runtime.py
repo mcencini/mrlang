@@ -665,7 +665,7 @@ def formula_library(kind: str) -> ctypes.CDLL | None:
         write.restype = ctypes.c_void_p
         read.argtypes, read.restype = [ctypes.c_void_p] * 4, None
         cones, size = lib.mrlang_cpu_formula_cones, lib.mrlang_cpu_formula_cones_size
-        size.argtypes, size.restype = [ctypes.c_int64] * 3, ctypes.c_int64
+        size.argtypes, size.restype = [ctypes.c_int64] * 5, ctypes.c_int64
         cones.argtypes = [ctypes.c_void_p, *[ctypes.c_int64] * 5, ctypes.c_void_p]
         cones.restype = ctypes.c_int64
         lib.mrlang_cpu_formula_drop.argtypes = [ctypes.c_void_p]
@@ -1383,6 +1383,14 @@ def lines_ends(ends):
         _ENDS_ASKED = None
     if ends.done and LINE_CALLS["fused"] != ran + 1:
         raise RuntimeError("more than one kernel ran where a solver's sum was taken")
+
+
+def passes_end(lib) -> bool:
+    """Tells passes put together (``_composed.Composed``) what ``lines_ends`` asks for,
+    if it does."""
+    if _ENDS_ASKED is not None:
+        lib.mrlang_lines_ends(ctypes.byref(_ENDS_ASKED))
+    return _ENDS_ASKED is not None
 
 
 class _Way(ctypes.Structure):

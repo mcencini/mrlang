@@ -269,7 +269,7 @@ def test_the_choice_asks_the_kernels_what_they_take(passes, tmp_path, monkeypatc
     built = tmp_path / "folds.so"
     cxx = shutil.which("c++") or shutil.which("g++")
     link = ["-shared", "-Wl,-undefined,dynamic_lookup"]
-    link = link if sys.platform == "darwin" else ["-shared"]
+    link = link if sys.platform == "darwin" else ["-shared", *card_on_host.LOADABLE]
     # What another unit of the library has: its tables, which nothing asks for here.
     rest = tmp_path / "rest.cpp"
     rest.write_text(
