@@ -59,9 +59,10 @@ const char *asked(const char *name) {
   p = plan(given.data(), int64_t(given.size()), limits, std::string(name));
   return p.good ? "" : p.why;
 }
-// Transforms by themselves, each from one image to one of the output, that others may have
-// written to: 100 for each part of a group and 1 for each time (`beside`).
-void joined(const int64_t *from, const int64_t *to, int count, int *sizes) {
+// Transforms by themselves, each from one image to one of the output, that others may
+// have written to: 100 for each part of a group and 1 for each time (`beside`).
+void joined(const int64_t *from, const int64_t *by, const int64_t *to, int count,
+            int *sizes) {
   Plan some;
   some.outputs = count;
   for (int i = 0; i < count; ++i) {
@@ -69,6 +70,8 @@ void joined(const int64_t *from, const int64_t *to, int count, int *sizes) {
     p.kind = Pass::LINE, p.axis = 1, p.length = 4;
     p.load.array = Place::INPUT, p.store.array = Place::OUTPUT;
     p.load.image = from[i], p.store.image = to[i];
+    const auto *at = reinterpret_cast<const char *>(8 * (by[i] + 1));
+    p.load.weights.push_back({at, {0, 0, 1}});
     p.store.adds = std::count(to, to + i, to[i]) > 0;
     some.parts.emplace_back();
     some.parts.back().passes = {p};
@@ -99,24 +102,28 @@ def planner(tmp_path_factory):
 
 
 @pytest.mark.parametrize(
-    "read, written, sizes",
+    "read, weights, written, sizes",
     [
-        ((0, 1, 2, 3), (0, 0, 1, 1), [202]),
-        ((0, 1, 0, 1), (0, 0, 1, 1), [202]),
-        ((0, 1, 2, 4), (0, 0, 1, 1), [201, 201]),  # other steps within a group
-        ((0, 1, 2, 3, 5, 6), (0, 0, 1, 1, 2, 2), [202, 201]),  # and between them
-        ((0, 1, 2, 3), (0, 0, 0, 0), [401]),
-        ((0, 1, 2, 3), (0, 1, 2, 3), [401]),
-        ((0, 1, 0, 1), (0, 1, 2, 3), [202]),  # both with images of their own
-        ((0, 1, 0, 1), (0, 1, 1, 2), [201, 201]),  # an image of two groups
+        ((0, 1, 2, 3), (0, 1, 2, 3), (0, 0, 1, 1), [202]),
+        ((0, 1, 0, 1), (0, 1, 2, 3), (0, 0, 1, 1), [202]),
+        # Other steps within the second group, of the images and of the weights.
+        ((0, 1, 2, 4), (0, 1, 2, 3), (0, 0, 1, 1), [201, 201]),
+        ((0, 1, 2, 3), (0, 1, 2, 4), (0, 0, 1, 1), [201, 201]),
+        ((0, 1, 2, 3, 5, 6), (0,) * 6, (0, 0, 1, 1, 2, 2), [202, 201]),
+        ((0, 1, 2, 3), (0, 1, 2, 3), (0, 0, 0, 0), [401]),
+        ((0, 1, 2, 3), (0, 1, 2, 3), (0, 1, 2, 3), [401]),
+        # All with images of their own, and one of two groups.
+        ((0, 1, 0, 1), (0, 1, 2, 3), (0, 1, 2, 3), [202]),
+        ((0, 1, 0, 1), (0, 1, 2, 3), (0, 1, 1, 2), [201, 201]),
     ],
 )
-def test_groups_are_one_launch_where_all_steps_are_even(planner, read, written, sizes):
+def test_groups_are_one_launch_where_all_steps_are_even(
+    planner, read, weights, written, sizes
+):
     many = len(read)
     got = (ctypes.c_int * many)()
-    planner.joined(
-        (ctypes.c_int64 * many)(*read), (ctypes.c_int64 * many)(*written), many, got
-    )
+    given = ((ctypes.c_int64 * many)(*v) for v in (read, weights, written))
+    planner.joined(*given, many, got)
     assert [n for n in got if n] == sizes
 
 
