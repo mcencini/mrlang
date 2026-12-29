@@ -59,14 +59,37 @@ void evaluate(const Node &n, const std::vector<Shape> &sizes, Arrays &values) {
         out[j] += t.c.value(scalars) * a[j];
     }
   }
-  // A sum with a second result: t out + past (one of its terms), of the old arrays.
+  // A sum with a second result, of the old arrays.
   if (n.kind == SUM && n.dual != NONE) {
     Array ahead(out.size());
-    for (int j = 0; j < int(out.size()); ++j)
-      ahead[j] = n.t.value(scalars) * out[j] + n.past.value(scalars) * values[n.beside][j];
+    for (auto &t : n.second)
+      for (int j = 0; j < int(out.size()); ++j)
+        ahead[j] += t.c.value(scalars) * values[t.v][j];
     values[n.dual] = std::move(ahead);
   }
   values[n.out] = std::move(out);
+}
+
+// Every term that a node reads, for either result.
+Terms read_by(const Node &n) {
+  Terms all = n.source;
+  all.insert(all.end(), n.second.begin(), n.second.end());
+  return all;
+}
+
+// The factor of cell k in a sum, whose terms may name an array several times.
+double factor(const Terms &terms, const std::vector<int> &cell, int k) {
+  double c = 0;
+  for (auto &t : terms)
+    c += cell[t.v] == k ? t.c.value(scalars) : 0;
+  return c;
+}
+
+int64_t room(const Compiled &plan) {
+  int64_t n = 0;
+  for (auto &s : plan.cells)
+    n += entries(s);
+  return n;
 }
 
 std::vector<int> results(const Node &n) {
@@ -125,6 +148,7 @@ void one(std::mt19937_64 &rng, Coverage &coverage) {
   const int other_outputs = choose(rng, 5);
   for (int i = 0; i < other_outputs; ++i)
     outputs.push_back(choose(rng, int(step.shapes.size())));
+  const std::vector<int> outputs_before = outputs;
   step.finish(outputs, {}, NONE, true);
   require(int(step.inputs.size()) == inputs, "test graph input count");
   Flags lent(inputs);
@@ -148,6 +172,10 @@ void one(std::mt19937_64 &rng, Coverage &coverage) {
   }
   std::unique_ptr<Compiled> plan(step.forward(saved, lent, reads));
   plan->set(scalars);
+  // Two results of one pass take no more memory than two passes.
+  step.finish(outputs_before, {}, NONE, false);
+  const std::unique_ptr<Compiled> apart(step.forward(saved, lent, reads));
+  require(room(*plan) <= room(*apart), "sums made together take more memory");
   const auto &lower = plan->steps;
   const int end = int(lower.size()), values = int(plan->shapes.size());
   require(plan->outputs == outputs, "unexpected output remapping");
@@ -166,14 +194,11 @@ void one(std::mt19937_64 &rng, Coverage &coverage) {
   for (int i = 0; i < end; ++i) {
     const Node &n = lower[i];
     require(n.kind == SUM || n.kind == RUN, "unexpected lowered node kind");
-    for (auto &t : n.source) {
+    for (auto &t : read_by(n)) {
       require(t.v >= 0 && t.v < values && seen[t.v], "read before definition");
       death[t.v] = i;
     }
     if (n.kind == SUM && n.dual != NONE) {
-      require(std::any_of(n.source.begin(), n.source.end(),
-                          [&](const Term &t) { return t.v == n.beside; }),
-              "a second result of an array that the sum does not read");
       ++coverage.pairs;
     }
     for (int v : results(n)) {
@@ -230,7 +255,8 @@ void one(std::mt19937_64 &rng, Coverage &coverage) {
       if (v == NONE)
         continue;
       require(n.kind == SUM && death[v] == i, "overwrite of still-live value");
-      require(std::any_of(n.source.begin(), n.source.end(),
+      const Terms all = read_by(n);
+      require(std::any_of(all.begin(), all.end(),
                           [&](const Term &t) { return t.v == v; }),
               "illegal same-operation handoff");
       ++coverage.end_aliases;
@@ -263,15 +289,20 @@ void one(std::mt19937_64 &rng, Coverage &coverage) {
     const Node &n = lower[i];
     const auto &op = plan->ops[i];
     require(op.kind == n.kind && op.out == plan->cell[n.out], "emitted output slot");
-    require(op.terms == int(n.source.size()), "emitted term count");
+    std::vector<int> cells_read;
+    for (auto &t : read_by(n))
+      if (std::count(cells_read.begin(), cells_read.end(), plan->cell[t.v]) == 0)
+        cells_read.push_back(plan->cell[t.v]);
+    require(op.terms == int(cells_read.size()) && op.terms <= TERMS, "emitted term count");
     for (int k = 0; k < op.terms; ++k)
-      require(op.in[k] == plan->cell[n.source[k].v] && op.c[k] == n.source[k].c.value(scalars),
+      require(op.in[k] == cells_read[k] &&
+                  op.c[k] == (n.kind == SUM ? factor(n.source, plan->cell, cells_read[k]) : 1),
               "emitted input slot or coefficient");
     const bool two = op.kind == SUM && n.dual != NONE;
     if (two)
-      require(op.dual == plan->cell[n.dual] && op.split == plan->cell[n.beside] &&
-                  op.dual != op.out && op.t == n.t.value(scalars) && op.ratio == n.past.value(scalars),
-              "emitted second result");
+      require(op.dual == plan->cell[n.dual] && op.dual != op.out, "emitted second result");
+    for (int k = 0; k < op.terms; ++k)
+      require(op.d[k] == factor(n.second, plan->cell, op.in[k]), "emitted second factors");
     Array &out = physical[op.out];
     require(op.size == int64_t(out.size()), "emitted cardinality");
     for (int j = 0; j < int(out.size()); ++j) {
@@ -279,13 +310,14 @@ void one(std::mt19937_64 &rng, Coverage &coverage) {
         require(op.in[0] != op.out, "opaque RUN got aliased buffers");
         out[j] = mock(physical[op.in[0]], n.what, j);
       } else {
-        double y = 0;
-        for (int k = 0; k < op.terms; ++k)
+        double y = 0, z = 0;
+        for (int k = 0; k < op.terms; ++k) {
           y += op.c[k] * physical[op.in[k]][j];
-        const double old = two ? physical[op.split][j] : 0;
+          z += op.d[k] * physical[op.in[k]][j];
+        }
         out[j] = y;
         if (two)
-          physical[op.dual][j] = op.t * y + op.ratio * old;
+          physical[op.dual][j] = z;
       }
     }
     evaluate(n, plan->shapes, lowered);

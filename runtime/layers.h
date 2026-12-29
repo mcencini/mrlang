@@ -27,12 +27,13 @@ namespace mrlang_solvers {
 /// The terms of a sum that count.  Nobody may have filled the array of one with zero.
 struct Counted {
   int32_t in[TERMS], terms = 0;
-  double c[TERMS];
+  double c[TERMS], d[TERMS]; // d: of the second result, if any
 
   explicit Counted(const Op &o) {
     for (int k = 0; k < o.terms; ++k)
-      if (o.c[k] != 0 || (terms == 0 && k + 1 == o.terms)) {
+      if (o.c[k] != 0 || o.d[k] != 0 || (terms == 0 && k + 1 == o.terms)) {
         in[terms] = o.in[k];
+        d[terms] = o.d[k];
         c[terms++] = o.c[k];
       }
   }
@@ -318,9 +319,8 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms, bool ahead = fals
       if (o.terms == 0)
         v.combine(false, 0, out, out, o.size);
       else if (dual)
-        summed(Counted(o), buffers, [&](auto s) {
-          v.further(s, out, buffers[o.split], dual, o.t, o.ratio, o.size);
-        });
+        summed(Counted(o), buffers,
+               [&, s = Counted(o)](auto w) { v.both(w, s.d, out, dual, o.size); });
       else if (const Counted s(o); s.terms > 1 || s.c[0] != 1 || s.in[0] != o.out)
         summed(s, buffers, [&](auto s) { v.assign(s, out, o.size); });
       break;

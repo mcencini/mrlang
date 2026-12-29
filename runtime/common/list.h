@@ -110,6 +110,14 @@ inline Terms operator*(const Coefficient &c, const Terms &terms) {
 
 inline void append(Terms &to, const Terms &more) { to.insert(to.end(), more.begin(), more.end()); }
 
+/// The arrays of a sum, each once: a pass reads it once, whatever its factors.
+inline std::vector<int> arrays(const Terms &terms, std::vector<int> met = {}) {
+  for (const Term &t : terms)
+    if (std::find(met.begin(), met.end(), t.v) == met.end())
+      met.push_back(t.v);
+  return met;
+}
+
 /// What a solve starts from: nothing it knows, a residual that is formed, or
 /// one with e = b - K x0 in the place of b (`Node::e`, `Node::b`).
 enum class Known : int32_t { Nothing, Residual, Both };
@@ -127,7 +135,7 @@ struct Node {
   bool rest = false;    // TANGENT: what that is applied to less its result
   int learned = NONE;   // DOT, TANGENT, BACK: the scalar whose gradient has
   double by = 0;        // the operation's number times this
-  Coefficient past = {}; // SUM with a `dual`: that is t out + past `beside`
+  Terms second = {};    // SUM with a `dual`: what that is the sum of
   int start = NONE;     // SOLVE.  STEP: an array near the result, for who can use one
   bool started = false; // the same once its start is copied
   Known known = Known::Nothing;
@@ -145,15 +153,15 @@ struct Node {
   int factors = NONE;
   int64_t each = 0;  // ... which are so far apart from one direction to the next
   int shrunk = NONE; // ... and the `what` of the shrinkage
-  int beside = NONE; // SETTLE: the image.  DIVERGE: the field.  SUM with a `dual`:
-                     // one of its terms
+  int beside = NONE; // SETTLE: the image.  DIVERGE: the field
   // In which turns it runs, see `When`.  One that is AHEAD of them may write into an
   // input, which then has its value.
   int when = ALWAYS;
 
   template <class F> void reads(F f) const {
-    for (const Term &t : source)
-      f(t.v);
+    for (const Terms *terms : {&source, &second})
+      for (const Term &t : *terms)
+        f(t.v);
     for (int v : {point, start, e, b, factors, beside})
       if (v != NONE)
         f(v);
@@ -305,12 +313,18 @@ class Simplified {
           kind != PROX && kind != SWEEP && kind != STEP && kind != BACK)
         continue;
       const Terms &source = nodes[i].source;
-      for (int k = 0; k < int(source.size()); ++k)
-        if (inner(source[k].v) &&
-            source.size() + nodes[maker[source[k].v]].source.size() - 1 <= std::size_t(TERMS)) {
+      for (int k = 0; k < int(source.size()); ++k) {
+        if (!inner(source[k].v))
+          continue;
+        const Terms &own = nodes[maker[source[k].v]].source;
+        Terms others = source;
+        others.erase(others.begin() + k);
+        if (source.size() + own.size() - 1 <= std::size_t(TERMS) ||
+            (kind == SUM && arrays(own, arrays(others)).size() <= std::size_t(TERMS))) {
           join(i, k);
           return true;
         }
+      }
     }
     return false;
   }
@@ -683,6 +697,17 @@ public:
     for (std::size_t i = 0; i < steps.size(); ++i) {
       const Node &s = steps[i];
       Op &o = ops[i];
+      if (s.kind == SUM) {
+        const std::vector<int> all = arrays(s.second, arrays(s.source));
+        auto summed = [&](const Terms &terms, double *c) {
+          std::fill_n(c, TERMS, 0.0);
+          for (const Term &t : terms)
+            c[std::find(all.begin(), all.end(), t.v) - all.begin()] += t.c.value(values);
+        };
+        summed(s.source, o.c);
+        summed(s.second, o.d);
+        continue;
+      }
       for (std::size_t k = 0; k < s.source.size(); ++k)
         o.c[slot(s, int(k))] = s.source[k].c.value(values);
       if (s.kind == SHRINK || s.kind == TANGENT || s.kind == FACTORS || s.kind == LEAP ||
@@ -693,9 +718,6 @@ public:
         rho = s.t.value(values);
         o.c[0] = rho;
         o.c[1] = rho * identities;
-      } else if (s.kind == SUM && s.dual != NONE) {
-        o.t = s.t.value(values);
-        o.ratio = s.past.value(values);
       }
     }
     return rho;
@@ -959,8 +981,14 @@ private:
 
   /// The first terms of a sum that is too long go into one of their own.
   void shorten(Node &n, int like) {
-    while (n.source.size() > std::size_t(TERMS)) {
-      const auto end = n.source.begin() + TERMS;
+    for (;;) {
+      std::vector<int> some = arrays(n.source);
+      if (some.size() <= std::size_t(TERMS))
+        return;
+      some.resize(TERMS);
+      const auto end = std::stable_partition(n.source.begin(), n.source.end(), [&](const Term &t) {
+        return std::count(some.begin(), some.end(), t.v) > 0;
+      });
       steps.push_back(sum(extra(like), Terms(n.source.begin(), end)));
       n.source.erase(n.source.begin() + 1, end);
       n.source[0] = {{}, steps.back().out};
@@ -1119,31 +1147,69 @@ private:
     }
   }
 
-  /// A sum and the next one, of its result and one of the arrays it is made of, are one
-  /// pass: an image and the extrapolation from the last one, say.  Not where a product
-  /// takes the first into its last store (`passing`), and for a card alone: a processor's
-  /// passes share their trips through the cache already (runtime/cpu/sweep.h).
+  /// Two sums over the same arrays, or one of them and the result of the first, are one
+  /// pass with two results: an image and the extrapolation from the last one, say.  Not
+  /// where a product takes the first into its last store (`passing`), and for a card alone:
+  /// a processor's passes share their trips through the cache already (runtime/cpu/sweep.h).
   void pairs() {
-    for (std::size_t i = 0; i + 1 < steps.size(); ++i) {
-      Node &one = steps[i];
-      const Node &next = steps[i + 1];
-      if (one.kind != SUM || next.kind != SUM || one.dual != NONE || next.dual != NONE ||
-          (one.when != ALWAYS && one.when != next.when) ||
-          (next.when != ALWAYS && next.when != LATER) || next.source.size() != 2 || one.source.empty() || shapes[one.out] != shapes[next.out] ||
-          takes(i))
+    for (std::size_t i = 0; i < steps.size(); ++i) {
+      if (!plain(steps[i]) || takes(i))
         continue;
-      const int at = next.source[0].v == one.out ? 0 : 1;
-      const Term &own = next.source[at], &old = next.source[1 - at];
-      const bool known = std::any_of(one.source.begin(), one.source.end(),
-                                     [&](const Term &t) { return t.v == old.v; });
-      if (own.v != one.out || !known)
-        continue;
-      one.dual = next.out;
-      one.t = own.c;
-      one.past = old.c;
-      one.beside = old.v;
-      steps.erase(steps.begin() + i + 1);
+      for (std::size_t j = i + 1; j < steps.size(); ++j)
+        if (plain(steps[j]) && joins(i, j)) {
+          Node &one = steps[i];
+          one.second = through(one, steps[j].source);
+          one.dual = steps[j].out;
+          steps.erase(steps.begin() + j);
+          break;
+        }
     }
+  }
+  static bool plain(const Node &n) {
+    return n.kind == SUM && n.dual == NONE && arrays(n.source).size() > 1 &&
+           (n.when == ALWAYS || n.when == LATER);
+  }
+  /// A sum behind `one`, of what that is made of instead of its result.
+  static Terms through(const Node &one, const Terms &next) {
+    Terms all;
+    for (const Term &t : next)
+      append(all, t.v == one.out ? t.c * one.source : Terms{t});
+    return all;
+  }
+  /// Whether the sum j may be made with the sum i, in no more memory.
+  bool joins(std::size_t i, std::size_t j) const {
+    const Node &one = steps[i], &two = steps[j];
+    if (shapes[one.out] != shapes[two.out] || (one.when != ALWAYS && one.when != two.when))
+      return false;
+    const std::vector<int> first = arrays(one.source), second = arrays(through(one, two.source));
+    const bool shared = std::any_of(second.begin(), second.end(), [&](int v) {
+      return std::count(first.begin(), first.end(), v) > 0;
+    });
+    if (!shared || arrays(two.source, first).size() > std::size_t(TERMS) + (reads(two, one.out)))
+      return false;
+    // What lies between them neither changes what it reads nor knows its result.
+    std::vector<int> free = arrays(two.source); // what nobody reads but it, from there on
+    auto drop = [&](int v) { free.erase(std::remove(free.begin(), free.end(), v), free.end()); };
+    bool fits = true;
+    for (std::size_t k = i + 1; k < steps.size(); ++k) {
+      if (k == j)
+        continue;
+      if (k < j) {
+        steps[k].writes([&](int v) { fits = fits && v != two.out && !reads(two, v); });
+        steps[k].reads([&](int v) { fits = fits && v != two.out; });
+      }
+      steps[k].reads(drop);
+    }
+    for (int v : outputs)
+      drop(v);
+    for (int v : inputs)
+      if (!spent[v])
+        drop(v);
+    // The first result alone may not be one that only the second was made of.
+    return fits && !std::count(free.begin(), free.end(), one.out) && (j == i + 1 || !free.empty());
+  }
+  static bool reads(const Node &n, int v) {
+    return std::any_of(n.source.begin(), n.source.end(), [&](const Term &t) { return t.v == v; });
   }
 
   /// Whether the sum i has a term that a product makes for it alone.
@@ -1392,7 +1458,13 @@ private:
         o.terms -= bool(s.part & IMAGE) + bool(s.part & FIELD);
         o.in[0] = o.in[1] = NONE;
       }
-      for (std::size_t k = 0; k < s.source.size(); ++k)
+      if (s.kind == SUM) {
+        const std::vector<int> all = arrays(s.second, arrays(s.source));
+        o.terms = int32_t(all.size());
+        for (std::size_t k = 0; k < all.size(); ++k)
+          o.in[k] = cell[all[k]];
+      }
+      for (std::size_t k = 0; k < (s.kind == SUM ? 0 : s.source.size()); ++k)
         o.in[slot(s, int(k))] = cell[s.source[k].v];
       if (s.point != NONE)
         o.in[0] = cell[s.point];
@@ -1408,8 +1480,6 @@ private:
         o.point = whats[from].point;
         o.beyond = whats[from].beyond;
       }
-      if (s.kind == SUM && s.dual != NONE)
-        o.split = cell[s.beside];
       if (s.kind == SETTLE || s.kind == DIVERGE) {
         o.in[0] = at(s.beside);
         o.in[1] = cell[s.source[0].v];
@@ -2266,7 +2336,8 @@ inline Step::Backward Step::backward(const Flags &needs, const Flags &given, con
       if (fresh && !open && packed[out.wants[i]])
         own[i] = Compiled::HALVED;
     own.insert(own.end(), lent.begin(), lent.end());
-    return std::make_unique<Compiled>(t.nodes, t.shapes, from, t.outputs, own, whats, count);
+    return std::make_unique<Compiled>(t.nodes, t.shapes, from, t.outputs, own, whats, count,
+                                      std::vector<int>{}, false, false, card);
   };
   auto list = made(false);
   double halves = 0; // what they take less than the arrays, in images
@@ -2290,7 +2361,7 @@ inline Step::Backward Step::tangent(const Flags &needs, const Flags &moved, cons
   Flags own(t.held.size()); // read again for the next change
   own.insert(own.end(), lent.begin(), lent.end());
   out.list = new Compiled(std::move(t.nodes), std::move(t.shapes), std::move(from),
-                          std::move(t.outputs), own, whats, 0);
+                          std::move(t.outputs), own, whats, 0, {}, false, false, card);
   return out;
 }
 
@@ -2346,7 +2417,7 @@ inline Step::Backward Step::adjoint(const Flags &needs, const Flags &some,
   }
   const Flags compared(state.size(), mixed);
   out.list = repeated(std::move(t.nodes), std::move(t.shapes), std::move(from), std::move(made),
-                      state, compared, whats, terms ? 2 : 0);
+                      state, compared, whats, terms ? 2 : 0, false, false, card);
   out.list->series = terms || mixed;
   return out;
 }

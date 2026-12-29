@@ -322,19 +322,21 @@ template <class W> struct Assign {
   template <class S> MRLANG_HD void operator()(int64_t i, S *) const { out[i] = w(i); }
 };
 
-/// The same, and at once what moves on from there: ahead = a out + b old, where `old`
-/// may be the memory of either.
-template <class W> struct Further {
+/// Two sums of the same arrays, into the memory of any of them
+template <int N> struct Both {
   static constexpr int In = 0, Out = 0;
-  W w;
-  cx *out;
-  const cx *old;
-  cx *ahead;
-  real a, b;
+  Sum<N> w;
+  real d[N];
+  cx *out, *dual;
   template <class S> MRLANG_HD void operator()(int64_t i, S *) const {
-    const cx made = w(i), before = old[i];
-    out[i] = made;
-    ahead[i] = a * made + b * before;
+    cx a = w.c[0] * w.in[0][i], b = d[0] * w.in[0][i];
+    for (int k = 1; k < N; ++k) {
+      const cx v = w.in[k][i];
+      a = a + w.c[k] * v;
+      b = b + d[k] * v;
+    }
+    out[i] = a;
+    dual[i] = b;
   }
 };
 
@@ -572,9 +574,10 @@ public:
   }
   void mask(void *z, void *p, int64_t n) { run(Mask{c(z), c(p)}, n); }
   template <class W> void assign(W w, void *out, int64_t n) { run(Assign<W>{w, c(out)}, n); }
-  template <class W>
-  void further(W w, void *out, const void *old, void *ahead, double a, double b, int64_t n) {
-    run(Further<W>{w, c(out), static_cast<const cx *>(old), c(ahead), real(a), real(b)}, n);
+  template <int N> void both(const Sum<N> &w, const double *d, void *out, void *dual, int64_t n) {
+    Both<N> p{w, {}, c(out), c(dual)};
+    std::copy_n(d, N, p.d);
+    run(p, n);
   }
 };
 
