@@ -461,33 +461,34 @@ class Tables:
     def on(self, device: torch.device, basis: torch.Tensor | None):
         """The kernel's table arguments on a device; ``basis`` (samples,
         coefficients) makes it project on it."""
-        version = 0 if basis is None or basis.is_inference() else basis._version
-        key = (str(device), None if basis is None else id(basis), version)
-        if key not in self._on:
-            f, ints = self.factors, self.sample_ints
-            if basis is not None:
-                B = basis.detach().cpu().to(torch.complex128).conj()
-                f = f[:, None] * B.repeat(self.parts, 1)
-                ints, each = ints.clone(), basis.shape[0]
-                # The pulse before which each part ends, in place of the rows.
-                ends = torch.arange(1, self.parts + 1, dtype=ints.dtype) * each
-                upto = self.pulse_ints[:, 2].contiguous()
-                ints[: self.parts, 2] = (torch.searchsorted(upto, ends) + 1).to(ints)
-            else:
-                f = f[:, None]
-            f = torch.view_as_real(f.to(torch.complex64).contiguous())
+        # Inference tensors have no version counter. Identity does not establish
+        # that their values are unchanged: rebuild their numerical projection.
+        key = None
+        if basis is None or not basis.is_inference():
+            version = 0 if basis is None else basis._version
+            key = (str(device), None if basis is None else id(basis), version)
+            if key in self._on:
+                return self._on[key]
+        f, ints = self.factors, self.sample_ints
+        if basis is not None:
+            B = basis.detach().cpu().to(torch.complex128).conj()
+            f = f[:, None] * B.repeat(self.parts, 1)
+            ints, each = ints.clone(), basis.shape[0]
+            # The pulse before which each part ends, in place of the rows.
+            ends = torch.arange(1, self.parts + 1, dtype=ints.dtype) * each
+            upto = self.pulse_ints[:, 2].contiguous()
+            ints[: self.parts, 2] = (torch.searchsorted(upto, ends) + 1).to(ints)
+        else:
+            f = f[:, None]
+        f = torch.view_as_real(f.to(torch.complex64).contiguous())
+        given = tuple(
+            t.to(device)
+            for t in (self.pulse_ints, self.pulse_values, ints, self.sample_times, f)
+        )
+        if key is not None:
             self._kept.append(basis)  # its id stays its own
-            self._on[key] = tuple(
-                t.to(device)
-                for t in (
-                    self.pulse_ints,
-                    self.pulse_values,
-                    ints,
-                    self.sample_times,
-                    f,
-                )
-            )
-        return self._on[key]
+            self._on[key] = given
+        return given
 
 
 NOT_ANALYTIC = (
