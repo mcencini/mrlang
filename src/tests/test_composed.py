@@ -1718,6 +1718,49 @@ def test_a_transform_takes_samples_at_some_places_only(library, monkeypatch):
     assert min(writes, loads, lists) > 20
 
 
+@pytest.mark.parametrize("k", [1, 2])
+def test_a_place_of_the_grid_finds_its_samples(k, library, monkeypatch):
+    """A store by the grid's places counts instead of reading a list where every place
+    has one sample, in whatever order: not where one has two, or none, though there are
+    as many samples as places, or never two at one."""
+    lib, _, _ = library
+    monkeypatch.setattr(_composed, "_library", lambda device: _composed._entries(lib))
+    g = torch.Generator().manual_seed(k)
+    cplx = functools.partial(torch.randn, dtype=torch.complex64, generator=g)
+    for shape in ((2, 6, 4, 5), (1, 4, 12, 3)):
+        size = math.prod(shape[1 : 1 + k])
+        mixed = torch.randperm(size, generator=g)
+        twice = torch.cat([mixed, mixed[:1]])
+        instead = torch.cat([mixed[:-1], mixed[:1]])
+        padded = torch.where(torch.arange(size) == 1, -1, mixed)
+        kinds = {
+            "in order": torch.arange(size),
+            "mixed": mixed,
+            "one twice": twice,
+            "one twice, one never": instead,
+            "one never": mixed[:-1],
+            "padded": padded,
+            "padded beside all": torch.cat([mixed, torch.tensor([-1])]),
+        }
+        for kind, place in kinds.items():
+            for axes in ((1,), (1, 2)):
+                factors = [
+                    mr.Coils(cplx(*shape), shape[1:]),
+                    FFT(shape, axes, centered=k == 1),
+                    _rows(place, shape, k, None),
+                ]
+                op = _Compose(list(reversed(factors)), simple=True)
+                ways = _composed.ways(op, torch.device("cpu"))
+                ran = 0
+                for name, way in ways.items():
+                    if isinstance(way, str):
+                        continue
+                    why = _checked(3, lib, monkeypatch, factors=factors, way=name)
+                    assert why is None, (kind, name)
+                    ran += 1
+                assert ran, (kind, axes)
+
+
 @pytest.mark.parametrize("some", range(4))
 def test_all_coils_of_a_plane_go_in_one_launch(some, library, monkeypatch):
     """What lies between the passes of a plane stays in a card's cache.  A readout

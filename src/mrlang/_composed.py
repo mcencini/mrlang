@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ctypes
 import functools
+import itertools
 import math
 import os
 import types
@@ -880,6 +881,31 @@ def _apart_from(op: LinearOperator, device: torch.device, within: int | None = N
     return parts, between
 
 
+def _held_back(times: dict, held: dict, most: int, widest: int) -> bool:
+    """Whether a way that works in more than ``most`` bytes, and no more than
+    ``widest``, is faster by the score than all that work in less: then it is worth a
+    run to read what the kernels hold (``_own_of``)."""
+    order = sorted(held, key=times.get)
+    ahead = itertools.takewhile(lambda n: held[n] > most, order)
+    return any(held[n] <= widest for n in ahead)
+
+
+def _own_of(parts: tuple, op: LinearOperator, device: torch.device) -> int:
+    """The bytes that the kernels of ``parts`` (``_apart_from``) work in beside the
+    arrays between them, read from what they keep after a run; 0 where there is no room
+    to try.  They take it from the driver, so no count of arrays knows of it."""
+    from . import _apply, _choices
+
+    beside = 8 * math.prod(op.oshape) + parts[1]
+    x = _choices.example(op.ishape, torch.complex64, device, beside)
+    if x is None:
+        return 0
+    _apply._run(parts[0], x)  # which may try ways through a part
+    _choices._give_back(device)
+    _apply._run(parts[0], x)
+    return _choices._give_back(device)
+
+
 def case_of(op: LinearOperator) -> tuple:
     """What tells ``op`` from others in wisdom, as far as names do."""
 
@@ -970,9 +996,15 @@ def _taken(
         told.update(selected=PARTS, decision="only")
         return None
     room = _stream.available(device)
-    usual = max(8 * passes.work, 0 if parts is None else min(end, parts[1]))
-    little = _choices.SMALL if card is None else 2 << 20
-    most = min(usual + max(little, usual // 100), room // 4)
+
+    def limit(own: int) -> int:
+        """The most a way may work in; ``own``: what the kernels hold themselves."""
+        by_parts = 0 if parts is None else min(end, parts[1]) + own
+        usual = max(8 * passes.work, by_parts)
+        little = _choices.SMALL if card is None else 2 << 20
+        return min(usual + max(little, usual // 100), room // 4)
+
+    most = limit(0)
     if parts is not None and parts[1] > most:
         parts = None
     elif parts is not None and device.type == "cuda":
@@ -984,7 +1016,10 @@ def _taken(
     if (name := _choices.remembered("passes", case, among, device)) is not None:
         found = None if name == PARTS else _way_of(op, device, name)
         # There may be less room than when it was timed.
-        fits = found is None or isinstance(found, str) or 8 * found.work <= most
+        work = 8 * found.work if isinstance(found, Composed) else 0
+        if parts is not None and card is not None and most < work <= room // 4:
+            most = limit(_own_of(parts, op, device))
+        fits = work <= most
         if fits and not isinstance(found, str) and (found or parts) is not None:
             told.update(selected=name, decision="wisdom")
             return found
@@ -1001,6 +1036,11 @@ def _taken(
             return passes
     listed = _every_way(op, device, lacking=False)
     held = {n: 8 * w.work for n, w in listed.items() if isinstance(w, Composed)}
+    if card is not None and parts is not None and _choices.tries():
+        times = {n: seconds(listed[n]) for n in held}
+        if _held_back(times, held, most, room // 4):
+            own = _own_of(parts, op, device)
+            most, parts = limit(own), (parts[0], parts[1] + own)
     lean = {n: listed[n] for n, bytes_ in held.items() if bytes_ <= most}
     if not lean and parts is not None:
         told.update(selected=PARTS, decision="memory")
@@ -1014,11 +1054,16 @@ def _taken(
         }
     # The formula tells what is not worth a trial, and no more: the bytes moved do not
     # know what stays in a cache.  So the way by the rules is only left for one that was
-    # timed.
-    # What a kernel of all of ``op`` works in is not known, and on a card the kernels
-    # win as a rule.
-    first = told["rules_s"]
-    costs = {n: max(first + 0.1 * (s := seconds(w)), 1.1 * s) for n, w in fits.items()}
+    # timed.  What a kernel of all of ``op`` works in is not known, and on a card the
+    # kernels win as a rule.
+    # It orders the ways through one plan well, and different plans less so: the first
+    # way of each plan is looked at before the others, whatever the formula says.
+    first, plans, costs = told["rules_s"], {_choices.plan_of(rules)}, {}
+    for n in sorted(fits, key=lambda n: seconds(fits[n])):
+        s, plan = seconds(fits[n]), _choices.plan_of(n)
+        costs[n] = max(first + 0.1 * s, 1.1 * s if plan in plans else 0.0)
+        plans.add(plan)
+    costs = {n: costs[n] for n in fits}
     for form in _forms(op, device):  # each is looked at, however many bytes it moves
         leads = next((n for n in fits if n.startswith(form)), rules)
         costs[leads] = min(costs[leads], 1.1 * first)

@@ -94,6 +94,18 @@ struct Divisor {
 		rest = (unsigned)(g - q * n);
 		return q;
 	}
+
+	/* The same for a number known to have 32 bits: no division is even compiled. */
+	MRLANG_DEVICE unsigned few(unsigned g, unsigned& rest) const
+	{
+#ifdef __CUDACC__
+		const unsigned q = (n <= 1) ? g : (unsigned)__umul64hi(up, g);
+#else
+		const unsigned q = (n <= 1) ? g : (unsigned)mrlang_upper_half(up, g);
+#endif
+		rest = g - q * n;
+		return q;
+	}
 };
 
 struct Listed {
@@ -694,23 +706,37 @@ enum { MIXED = ~0u };
 /* The samples of each place of a short grid, which has some at all of them (compose::Place). */
 struct Gathered {
 
-	const int *start, *entries;
+	const int *start, *entries;	/* no start, where it stores: one sample a place, in their order */
 	unsigned t0, t1, t2;	/* the place in the table: a step along each axis */
-	unsigned r1, r2;	/* extents of the samples along the axes of the table, 1 along others */
+	Divisor r1, r2;		/* extents of the samples along the axes of the table, 1 along others */
 	unsigned most;		/* samples of a place */
 	const int* others;	/* samples that no place goes to, `each` for a place, which get zeros */
 	unsigned each;		/* 0: nobody writes those here */
 
 	MRLANG_DEVICE size_t which(unsigned a, unsigned b, unsigned c) const { return ((size_t)a * t0 + (size_t)b * t1) + (size_t)c * t2; }
+	/* Its samples where it stores: how many, and the first of them. */
+	MRLANG_DEVICE int samples(size_t which, int& from) const
+	{
+		if (nullptr == start) {
+
+			from = (int)which;
+			return 1;
+		}
+
+		from = start[which];
+		return start[which + 1] - from;
+	}
 	/* Sample number `entry` of a place, which is given and goes to that of the sample. */
 	MRLANG_DEVICE void sample(int entry, unsigned& a, unsigned& b, unsigned& c) const { at(entries[entry], a, b, c); }
 	MRLANG_DEVICE void at(int sample, unsigned& a, unsigned& b, unsigned& c) const
 	{
-		const unsigned k = (unsigned)sample, plane = k / r2;
+		/* Some samples a value, so no division: one is some twenty instructions. */
+		unsigned x, y;
+		const unsigned first = r1.few(r2.few((unsigned)sample, x), y);
 
-		c = (0 != t2) ? k % r2 : c;
-		b = (0 != t1) ? plane % r1 : b;
-		a = (0 != t0) ? plane / r1 : a;
+		c = (0 != t2) ? x : c;
+		b = (0 != t1) ? y : b;
+		a = (0 != t0) ? first : a;
 	}
 };
 
@@ -828,7 +854,8 @@ struct Gathers {
 			return 0.;
 
 		const size_t which = t.which(a, b, c);
-		const int from = t.start[which], n = t.start[which + 1] - from;
+		int from;
+		const int n = t.samples(which, from);
 
 		const bool adds = 0 != end.adds(f.out.adds);
 
@@ -1341,13 +1368,31 @@ struct Weighing {
 	MRLANG_DEVICE void go(const Weighing&, size_t i) { item = (unsigned)i; }
 };
 
-/* `Weighing` with one weight at most, stored as K says. */
-template <unsigned K>
+/* The weights alone, for a kernel that puts every constant into what it stores last: it goes past
+ * the transforms and the sum over the coils, and is multiplied once a place, not once a coil. */
+struct Unscaled {
+
+	List w;
+	unsigned item;
+
+	MRLANG_DEVICE cplx mid(Frequency k, cplx v) const { return w(v, item, k.a, k.b, k.f); }
+};
+
+/* `Weighing` or `Unscaled` with one weight at most, stored as K says. */
+template <unsigned K, class W>
 struct KnownWeighing {
 
-	const Weighing& f;
+	const W& f;
 
-	MRLANG_DEVICE cplx mid(Frequency k, cplx v) const { return cmul(KnownLine<2, K>::once(f.w, v, f.item, k.a, k.b, k.f), f.scale); }
+	MRLANG_DEVICE cplx mid(Frequency k, cplx v) const
+	{
+		v = KnownLine<2, K>::once(f.w, v, f.item, k.a, k.b, k.f);
+
+		if constexpr (std::is_same_v<Weighing, W>)
+			v = cmul(v, f.scale);
+
+		return v;
+	}
 };
 
 /* The lines of a tile there and back with one weight between, in the last butterflies: eight or
@@ -1362,12 +1407,26 @@ MRLANG_DEVICE bool known_round(cplx*, Row, unsigned, L, Roots, unsigned, unsigne
 	return false;
 }
 
+template <class W, class L, class Start>
+MRLANG_DEVICE bool known_weights(cplx* tile, Row Q, unsigned T, L l, Roots turns, unsigned filled, unsigned centred, unsigned live,
+		unsigned tid, unsigned nthreads, const Start& start, const W& op)
+{
+	return by_weight(op.w, [&](auto known) { return KnownWeighing<decltype(known)::value, W>{ op }; },
+		[&](const auto& op) { there_and_back(tile, Q, T, l, turns, filled, centred, live, tid, nthreads, start, op); });
+}
+
 template <class L, class Start>
 MRLANG_DEVICE bool known_round(cplx* tile, Row Q, unsigned T, L l, Roots turns, unsigned filled, unsigned centred, unsigned live,
 		unsigned tid, unsigned nthreads, const Start& start, const Weighing& op)
 {
-	return by_weight(op.w, [&](auto known) { return KnownWeighing<decltype(known)::value>{ op }; },
-		[&](const auto& op) { there_and_back(tile, Q, T, l, turns, filled, centred, live, tid, nthreads, start, op); });
+	return known_weights(tile, Q, T, l, turns, filled, centred, live, tid, nthreads, start, op);
+}
+
+template <class L, class Start>
+MRLANG_DEVICE bool known_round(cplx* tile, Row Q, unsigned T, L l, Roots turns, unsigned filled, unsigned centred, unsigned live,
+		unsigned tid, unsigned nthreads, const Start& start, const Unscaled& op)
+{
+	return known_weights(tile, Q, T, l, turns, filled, centred, live, tid, nthreads, start, op);
 }
 
 /* A place of a line along axis AX (`Frequency` for the last one). */
@@ -2123,7 +2182,7 @@ struct AnyPlanes {
 
 	End in, out;
 	List mid;
-	cplx scale, scaled;	/* of what is written, and in the middle */
+	cplx scale;		/* of all three passes, put on what is written */
 	unsigned adds;		/* to what the output holds */
 	unsigned planes;	/* of an item */
 
@@ -2321,20 +2380,23 @@ __global__ __launch_bounds__(MRLANG_PLANE_THREADS, 2) void any_planes_kernel(Pla
 				MRLANG_SYNC();
 				forward(tile, Q0, T0, l0, r0, a.n0, tid, n);
 
+				/* A plane between its passes keeps the rows in the order that the transform leaves
+				 * them.  Their natural order takes two or three divisions a value, there and back;
+				 * this way the weights ask for the frequency of a row, once a line. */
 				for (Walk w(T0, tid, n); w.row < l0.P; w.next())
 					if (w.col < live)
-						W[(size_t)w.row * a.n1 + x0 + w.col] = tile[(size_t)spot_of(l0, w.row, 0) * Q0 + w.col];
+						W[(size_t)w.row * a.n1 + x0 + w.col] = tile[(size_t)w.row * Q0 + w.col];
 			}
 
 			meet(met, a.K);
 
 			for (unsigned t = b * a.turns; (t < (b + 1) * a.turns) && (t * T1 < l0.P * BESIDE); t++) {
 
-				const Weighing mid{ ops.item(anew(item)).mid, {}, ops.a.scaled, c };
+				const Unscaled mid{ ops.item(anew(item)).mid, c };
 				const unsigned first = t * T1, rows = (l0.P * BESIDE - first < T1) ? l0.P * BESIDE - first : T1;
 
 				any_inner_tile<BESIDE>(W, a.n1, first, rows, l1, a.centred, r1, tile, Q1, T1, mid, tid, n,
-					[&](unsigned c) { return Frequency{ (first + c) / BESIDE, of(s, first + c), 0 }; });
+					[&](unsigned c) { return Frequency{ order(l0, (first + c) / BESIDE), of(s, first + c), 0 }; });
 				MRLANG_SYNC();
 			}
 
@@ -2344,7 +2406,7 @@ __global__ __launch_bounds__(MRLANG_PLANE_THREADS, 2) void any_planes_kernel(Pla
 
 				ahead(l0.P, T0, tid, n,
 					[&](unsigned j, unsigned c) { return (c < live) ? W[(size_t)j * a.n1 + x0 + c] : czero(); },
-					[&](unsigned j, unsigned c, cplx v) { tile[(size_t)spot_of(l0, j, 0) * Q0 + c] = v; });
+					[&](unsigned j, unsigned c, cplx v) { tile[(size_t)j * Q0 + c] = v; });
 
 				MRLANG_SYNC();
 				inverse(tile, Q0, T0, l0, r0, a.n0, tid, n);
@@ -2426,14 +2488,24 @@ MRLANG_WITHIN void any_mixed_block(cplx* B, const LinesAt& where, unsigned count
 
 	B += plane * where.plane + first;
 
-	for (unsigned c = 0; c < lines; c++) {
+	/* Threads that follow each other take the lines beside each other, so that what a warp reads
+	 * and writes at once are whole pieces of the memory; and some images are asked for before the
+	 * first of them is there. */
+	for (Walk at(where.beside, tid, nthreads); at.row < filled; at.next())
+		for (unsigned c = 0; c < count; c += MRLANG_AHEAD) {
 
-		const unsigned w = c / count;
-		const cplx* const from = B + (c % count) * apart + ((w < live) ? w : 0);
+			const cplx* const from = B + at.row * where.along + ((at.col < live) ? at.col : 0);
+			cplx v[MRLANG_AHEAD];
 
-		for (unsigned j = tid; j < filled; j += nthreads)
-			tile[(size_t)j * Q + c] = from[j * where.along];
-	}
+			MRLANG_UNROLL
+			for (unsigned k = 0; k < MRLANG_AHEAD; k++)
+				v[k] = from[((c + k < count) ? c + k : c) * apart];
+
+			MRLANG_UNROLL
+			for (unsigned k = 0; k < MRLANG_AHEAD; k++)
+				if (c + k < count)
+					tile[(size_t)at.row * Q + at.col * count + c + k] = v[k];
+		}
 
 	MRLANG_SYNC();
 	forward(tile, Q, lines, l, turns, filled, tid, nthreads);
@@ -2444,13 +2516,9 @@ MRLANG_WITHIN void any_mixed_block(cplx* B, const LinesAt& where, unsigned count
 	MRLANG_SYNC();
 	inverse(tile, Q, lines, l, turns, filled, tid, nthreads);
 
-	for (unsigned c = 0; c < live * count; c++) {
-
-		cplx* const to = B + (c % count) * apart + c / count;
-
-		for (unsigned j = tid; j < filled; j += nthreads)
-			to[j * where.along] = tile[(size_t)j * Q + c];
-	}
+	for (Walk at(where.beside, tid, nthreads); at.row < filled; at.next())
+		for (unsigned c = 0; (at.col < live) && (c < count); c++)
+			B[at.row * where.along + at.col + c * apart] = tile[(size_t)at.row * Q + at.col * count + c];
 }
 
 template <class Op, class L>
