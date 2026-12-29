@@ -1,0 +1,129 @@
+"""The fixed-grid CPU frontend against differentiable pointwise sums."""
+
+import itertools
+import os
+import shutil
+
+import pytest
+import torch
+from mrlang import _compile, _runtime
+from mrlang._stencil import stencil
+
+
+@pytest.fixture
+def compiler(monkeypatch, tmp_path):
+    opt = _compile._ROOT / "build" / "compiler" / "mrlang-opt"
+    if not shutil.which(os.environ.get("MRLANG_OPT", str(opt))):
+        pytest.skip("needs mrlang-opt")
+    monkeypatch.setenv("MRLANG_JIT", "1")
+    monkeypatch.setenv("MRLANG_CACHE", str(tmp_path))
+
+
+def direct(x, w, offsets, periodic):
+    values = []
+    for p in itertools.product(*(range(n) for n in x.shape)):
+        value = x.new_zeros(())
+        for t, delta in enumerate(offsets):
+            index = []
+            for a, n in enumerate(x.shape):
+                q = p[a] + delta[a]
+                if not periodic[a] and not 0 <= q < n:
+                    break
+                index.append(q % n)
+            else:
+                value = value + x[tuple(index)] * (w[t] if w.ndim == 1 else w[(t, *p)])
+        values.append(value)
+    return torch.stack(values).reshape_as(x)
+
+
+@pytest.mark.parametrize(
+    "dtype, weights, shared",
+    [
+        (torch.complex128, torch.float64, True),
+        (torch.complex64, torch.complex64, False),
+        (torch.float32, torch.float32, True),
+        (torch.complex128, torch.complex128, True),
+        (torch.float64, torch.float64, False),
+    ],
+)
+def test_stencil(compiler, dtype, weights, shared):
+    gen = torch.Generator().manual_seed(287)
+    offsets = [(0, 0), (1, -7), (1, -7), (-1, 2**63 - 1), (-(2**63), 0)]
+    periodic = [False, True]
+
+    def rand(*shape, kind=dtype):
+        return torch.randn(*shape, generator=gen, dtype=kind)
+
+    x = rand(5, 3).T.conj().requires_grad_()
+    y = rand(5, 3).T.conj().requires_grad_()
+    size = (len(offsets),) if shared else (len(offsets), 5, 3)
+    w = rand(*size, kind=weights).requires_grad_()
+    if not shared:
+        w = w.transpose(1, 2).conj()
+    expected = direct(x, w, offsets, periodic)
+    got = stencil(x, w, offsets, periodic)
+    torch.testing.assert_close(got, expected)
+    dx, dw = torch.autograd.grad(expected, (x, w), y)
+    torch.testing.assert_close(torch.autograd.grad(got, (x, w), y), (dx, dw))
+    back = stencil(y, w, offsets, periodic, adjoint=True)
+    torch.testing.assert_close(back, dx)
+    torch.testing.assert_close(torch.autograd.grad(back, (y, w), x), (expected, dw))
+
+    def apply(a, b):
+        return stencil(a, b, offsets, periodic)
+
+    u, v = rand(*x.shape), rand(*w.shape, kind=weights)
+    _, tangent = torch.func.jvp(apply, (x, w), (u, v))
+    want = direct(u, w, offsets, periodic) + direct(x, v, offsets, periodic)
+    torch.testing.assert_close(tangent, want)
+
+
+def test_second_derivative_and_alias(compiler):
+    x = torch.linspace(1, 2, 3, dtype=torch.float64, requires_grad=True)
+    offsets, flags = [(0,), (1,), (-1,)], [True]
+    torch.testing.assert_close(
+        stencil(x, x, offsets, flags), direct(x, x, offsets, flags)
+    )
+
+    def apply(a, b):
+        return stencil(a, b, offsets, flags, adjoint=True)
+
+    w = x.detach().clone().requires_grad_()
+    assert torch.autograd.gradcheck(apply, (x, w), check_forward_ad=True)
+    assert torch.autograd.gradgradcheck(apply, (x, w))
+
+
+def test_dynamic_weights_reuse_the_same_form(compiler):
+    x = torch.linspace(1, 2, 4)
+    w = torch.tensor([2.0, -3.0], requires_grad=True)
+    offsets, flags = [(0,), (1,)], [False]
+    value = stencil(x, w, offsets, flags)
+    count = _runtime.jit_compile_count()
+    torch.testing.assert_close(stencil(x, -w, offsets, flags), -value)
+    assert _runtime.jit_compile_count() == count
+    (gradient,) = torch.autograd.grad(value.sum(), w)
+    torch.testing.assert_close(gradient, torch.stack((x.sum(), x[1:].sum())))
+
+
+def test_validation_and_missing_kernel(monkeypatch):
+    x = torch.ones(3)
+    w = torch.ones(1)
+    for offsets, flags in (
+        ([], [True]),
+        ([(0, 0)], [True]),
+        ([(0,)], [0]),
+        ([(2**63,)], [True]),
+    ):
+        with pytest.raises(ValueError):
+            stencil(x, w, offsets, flags)
+    with pytest.raises(TypeError):
+        stencil(x, w, [(1.0,)], [True])
+    with pytest.raises(TypeError, match="weights"):
+        stencil(x, w.double(), [(0,)], [True])
+    with pytest.raises(ValueError, match="shape"):
+        stencil(x, w, [(0,), (1,)], [False])
+    with pytest.raises(ValueError, match="nonempty"):
+        stencil(x[:0], w, [(0,)], [False])
+    monkeypatch.setattr(_runtime, "kernel", lambda *args: None)
+    with pytest.raises(RuntimeError, match="MRLANG_JIT=1"):
+        stencil(x, w, [(0,)], [False])

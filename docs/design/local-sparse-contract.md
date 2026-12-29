@@ -249,5 +249,37 @@ The independent CPU test probes every weight basis vector through the
 forward reference and pairs its result with the cotangent. It covers
 real and complex coefficient domains, including real weights on a complex
 field, both weight layouts, and compositions of the derivative with
-its adjoint. The flag is explicit in the dialect. There is no automatic
-differentiation pass or frontend change here.
+its adjoint. The flag is explicit in the dialect.
+
+## Internal Python frontend
+
+In a development checkout with the CPU runtime, LLVM 18 and
+`mrlang-opt` built, enable `MRLANG_JIT=1`. The internal module accepts
+PyTorch CPU tensors and uses the existing runtime compiler and cache.
+For example, the following sum uses zero exterior vertically and wraps
+horizontally.
+
+```python
+import torch
+from mrlang._stencil import stencil
+
+x = torch.randn(3, 5, dtype=torch.complex64, requires_grad=True)
+w = torch.tensor([1.0, -0.5], requires_grad=True)
+offsets = [(-1, 0), (0, 1)]
+periodic = [False, True]
+y = stencil(x, w, offsets, periodic)
+dx, dw = torch.autograd.grad(y.abs().square().sum(), (x, w))
+back = stencil(y, w, offsets, periodic, adjoint=True)
+```
+
+Weights have shape `(terms,)` or `(terms, *x.shape)`. Grid and weight
+shapes, types, offsets and boundary flags specialize the compiled form.
+Changing tensor values reuses that form. The three maps come from the
+real pairing `Re <y, A(w)x>`. Taking a derivative by the field applies the
+adjoint, and taking one by the weights emits the adjoint of `by_weights`.
+Forward-mode tangents sum the two bilinear terms. The module stays
+outside the public namespace and the solver planner.
+
+Run `pytest src/tests/test_stencil.py` with the compiler available. The
+tests enable JIT in an isolated cache, compare the emitted CPU loops to
+differentiable pointwise sums, and check first and second derivatives.
