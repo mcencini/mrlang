@@ -713,13 +713,17 @@ def _taken(
     if parts is not None and parts[1] < 0:
         told.update(selected=PARTS, decision="only")
         return None
+    # Memory comes before time, in the trial as well: a way that works in more than what
+    # goes in and comes out is only for a product that has no other.
+    ends = 8 * (math.prod(op.ishape) + math.prod(op.oshape))
     room = _stream.available(device)
-    if parts is not None and device.type == "cuda":
+    most = min(max(ends, _choices.SMALL), room // 4)
+    if parts is not None and parts[1] > most:
+        parts = None
+    elif parts is not None and device.type == "cuda":
         if 8 * (passes.work + math.prod(op.oshape)) > room:
             told.update(selected=PARTS, decision="memory")  # they can go in slabs
             return None
-    if parts is not None and parts[1] > room // 4:
-        parts = None
 
     case, among = (case_of(op), plan), ("ways", parts is not None)
     if (name := _choices.remembered("passes", case, among, device)) is not None:
@@ -729,12 +733,13 @@ def _taken(
             return found
 
     listed = _every_way(op, device, lacking=False)
-    rules = next(iter(listed), "")
-    fits = {
-        n: w
-        for n, w in listed.items()
-        if isinstance(w, Composed) and (n == rules or 8 * w.work <= room // 4)
-    }
+    held = {n: 8 * w.work for n, w in listed.items() if isinstance(w, Composed)}
+    lean = {n: listed[n] for n, bytes_ in held.items() if bytes_ <= most}
+    if not lean and parts is not None:
+        told.update(selected=PARTS, decision="memory")
+        return None
+    fits = lean or {(n := min(held, key=held.get)): listed[n]}
+    rules = next(iter(fits))
     # The formula tells what is not worth a trial, and no more: the bytes moved do not
     # know what stays in a cache.  So the way by the rules is only left for one that was
     # timed.
@@ -745,13 +750,13 @@ def _taken(
     for form in _forms(op):  # each is looked at, however many bytes it moves
         leads = next((n for n in fits if n.startswith(form)), rules)
         costs[leads] = 1.1 * first
-    held = {n: 8 * w.work for n, w in fits.items()}
     costs[rules] = first
     if parts is not None:
         kernels = first / 1.1 if device.type == "cuda" else 1.1 * first
         others = list(costs.items())[1:]
         costs = {rules: first, PARTS: kernels, **dict(others)}
         held[PARTS] = parts[1]
+    held = {n: held[n] for n in costs}
 
     def runs():
         x = _choices.example(op.ishape, torch.complex64, device)

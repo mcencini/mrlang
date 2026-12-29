@@ -48,6 +48,8 @@ MANY = 4
 #: Seconds after which a trial ends with the ways timed so far, two at least: the
 #: formula that lets them in (``machines::PATIENCE``) may be wrong about the time.
 PATIENCE = 2.0
+#: So many bytes are not worth a thought (``machines::SMALL``).
+SMALL = 32 << 20
 
 
 @dataclass(frozen=True)

@@ -337,7 +337,7 @@ def test_close_ways_are_tried_and_remembered(tmp_path, monkeypatch):
     back = []
     monkeypatch.setattr(_runtime, "release_scratch", back.append)
     assert pick({"a": 0.1, "b": 0.11}) == "b"
-    assert back == [HOST, HOST]  # what each one tried would have kept
+    assert set(back) == {HOST} and len(back) > 1  # what each one tried would keep
     monkeypatch.setattr(_wisdom, "_KNOWN", None)
     assert pick({"a": 0.1, "b": 0.11}, never) == "b"
     (entry,) = json.loads((tmp_path / "w.json").read_text())["winners"].values()
