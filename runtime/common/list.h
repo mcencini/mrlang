@@ -1161,6 +1161,7 @@ private:
           one.second = through(one, steps[j].source);
           one.dual = steps[j].out;
           steps.erase(steps.begin() + j);
+          solve -= solve > int(j); // it is one place further ahead
           break;
         }
     }
