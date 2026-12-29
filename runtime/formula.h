@@ -110,7 +110,15 @@ enum Shape : int32_t {
   NEAREST,         // of real numbers
   NEAREST_PAIRED,  // real rows, and x the real parts and then the imaginary ones
   NEAREST_COMPLEX, // rows of such parts, too
+  // The same for images in double precision, which the step reads where they lie, and with
+  // `turns` of such numbers.
+  WIDE,
 };
+
+/// One of NEAREST without its precision.
+MRLANG_BOTH constexpr int narrow(int shape) {
+  return shape < WIDE ? shape : shape - WIDE + NEAREST;
+}
 
 /// The row of a table that a register names, from the end where that is below 0.
 #ifdef __CUDACC__
@@ -237,7 +245,7 @@ struct Port {
   int32_t array, item, part;
 };
 
-/// Where the numbers of an array lie; distances in floats.
+/// Where the numbers of an array lie; distances in floats, of double numbers too.
 struct Array {
   float *data;
   int64_t item, part, strides[4];

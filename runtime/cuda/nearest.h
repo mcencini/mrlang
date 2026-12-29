@@ -12,36 +12,39 @@
 #include "../cones.h"
 #include "../cuda/staged.h"
 
+#include <utility>
+
 namespace mrlang_formula {
 
 /// A voxel brought near one: K numbers in registers, or with K 0 read again each time from
 /// `at(k)`.
 template <int K, bool PAIRED, class At> struct Voxel {
   static constexpr int HELD = K ? K : 1;
-  float re[HELD], im[PAIRED ? HELD : 1];
+  using T = decltype(std::declval<At>()(0));
+  T re[HELD], im[PAIRED ? HELD : 1];
   const At at;
   const int numbers;
-  float by, norm2;
+  T by, norm2;
   bool live; // neither zero nor without a number
 
   /// Written out where K is known when this is compiled: an entry asked for by a number
   /// that is not keeps the arrays on the thread's stack, in the card's memory.
   __device__ __forceinline__ int count() const { return K ? K : numbers; }
-  __device__ __forceinline__ float x(int k) const { return K ? re[k] : by * at(k); }
-  __device__ __forceinline__ float y(int k) const { return K ? im[k] : by * at(numbers + k); }
+  __device__ __forceinline__ T x(int k) const { return K ? re[k] : by * at(k); }
+  __device__ __forceinline__ T y(int k) const { return K ? im[k] : by * at(numbers + k); }
 
   __device__ __forceinline__ Voxel(const At &at, int numbers) : at(at), numbers(numbers) {
-    float size = 0;
+    T size = 0;
 #pragma unroll
     for (int k = 0; k < (PAIRED ? 2 : 1) * count(); ++k) {
-      const float v = fabsf(at(k));
+      const T v = std::fabs(at(k));
       size = v > size ? v : size;
     }
     by = near_one(size);
     norm2 = 0;
 #pragma unroll
     for (int k = 0; k < count(); ++k) {
-      const float a = by * at(k), b = PAIRED ? by * at(count() + k) : 0.f;
+      const T a = by * at(k), b = PAIRED ? by * at(count() + k) : T(0);
       norm2 += a * a + b * b;
       if (K) {
         re[k] = a;
@@ -53,16 +56,16 @@ template <int K, bool PAIRED, class At> struct Voxel {
   }
 
   /// |<d, s>|^2
-  template <int PARTS> __device__ __forceinline__ float score(const float *d) const {
-    float a = 0, b = 0;
+  template <int PARTS> __device__ __forceinline__ T score(const T *d) const {
+    T a = 0, b = 0;
 #pragma unroll
     for (int k = 0; k < count(); ++k) {
-      const float u = d[k];
+      const T u = d[k];
       a += u * x(k);
       if (PAIRED)
         b += u * y(k);
       if (PARTS == 2) {
-        const float v = d[count() + k];
+        const T v = d[count() + k];
         a += v * y(k);
         b -= v * x(k);
       }
@@ -72,22 +75,23 @@ template <int K, bool PAIRED, class At> struct Voxel {
 };
 
 template <int PARTS, class V> struct Search {
-  const Cones &c;
+  using T = typename V::T;
+  const Cones<T> &c;
   const V &s;
   const int n;
-  const float error;
-  float best = -1;
+  const T error;
+  T best = -1;
   int32_t place = 0;
 
-  __device__ __forceinline__ Search(const Cones &c, const V &s)
-      : c(c), s(s), n(s.count() * PARTS), error(slack(n)) {}
+  __device__ __forceinline__ Search(const Cones<T> &c, const V &s)
+      : c(c), s(s), n(s.count() * PARTS), error(slack<T>(n)) {}
 
   /// The signal of `count` from `d` on that is nearest.
-  __device__ __forceinline__ int64_t nearest(const float *d, int64_t count) const {
-    float most = -1;
+  __device__ __forceinline__ int64_t nearest(const T *d, int64_t count) const {
+    T most = -1;
     int64_t at = 0;
     for (int64_t a = 0; a < count; ++a, d += n) {
-      const float v = s.template score<PARTS>(d);
+      const T v = s.template score<PARTS>(d);
       if (v > most)
         most = v, at = a;
     }
@@ -96,20 +100,20 @@ template <int PARTS, class V> struct Search {
 
   /// Node `node`: rows, whose best is kept, or the middles of cones, of which those
   /// whose rows may win are bits of what is returned.
-  __device__ __forceinline__ uint64_t look(bool rows, const float *d, const float *cosine,
-                                           const float *sine, int64_t node, int count) {
-    const Needed needed(best > 0.f ? sqrtf(best) : 0.f, s.norm2, error);
+  __device__ __forceinline__ uint64_t look(bool rows, const T *d, const T *cosine,
+                                           const T *sine, int64_t node, int count) {
+    const Needed<T> needed(best > T(0) ? std::sqrt(best) : T(0), s.norm2, error);
     uint64_t in = 0;
     d += node * GROUP * n;
     const int64_t from = node * GROUP;
     for (int a = 0; a < count; ++a, d += n) {
-      const float v = s.template score<PARTS>(d);
+      const T v = s.template score<PARTS>(d);
       if (rows) {
         if (v > best || (v == best && c.order[from + a] < c.order[place]))
           best = v, place = int32_t(from + a);
       } else {
-        const float least = needed(cosine[from + a], sine[from + a]);
-        in |= uint64_t(least <= 0.f || v >= least * least) << a;
+        const T least = needed(cosine[from + a], sine[from + a]);
+        in |= uint64_t(least <= T(0) || v >= least * least) << a;
       }
     }
     return in;
@@ -155,7 +159,8 @@ template <int PARTS, class V> struct Search {
 /// waits for the card's memory.  A40, 256^3: level at 37,000 real rows of 5 numbers, by
 /// 1.7 times faster at 10 numbers and 1.2 at complex ones, whose searches grow as the
 /// number of rows to the power 0.43.
-inline __host__ __device__ bool all_of_them(const Table &t, const Cones &c) {
+template <class T>
+inline __host__ __device__ bool all_of_them(const Table &t, const Cones<T> &c) {
   if (t.turns_row)
     return t.turns_row > 0;
   return c.groups * GROUP <= int64_t(c.parts == 2 ? 10000 : 9000) * c.K;
@@ -163,30 +168,33 @@ inline __host__ __device__ bool all_of_them(const Table &t, const Cones &c) {
 
 /// The rows for the voxels of a thread, of a block of T: `x(k, v)` is a number of voxel v, and
 /// `to(v)` gets the row's.  `stage`: shared memory for `room` numbers, or none of it.
-template <int K, int PARTS, bool PAIRED, int V, int T, class X, class To>
-__device__ __forceinline__ void every(const Cones &c, float *stage, int room, X x, To to) {
+template <int K, int PARTS, bool PAIRED, int V, int T, class R, class X, class To>
+__device__ __forceinline__ void every(const Cones<R> &c, R *stage, int room, X x, To to) {
   const auto read = [&](int v) { return [&x, v](int k) { return x(k, v); }; };
   using One = Voxel<K, PAIRED, decltype(read(0))>;
-  float best[V];
+  R best[V];
   int32_t place[V];
 #pragma unroll
   for (int v = 0; v < V; ++v)
     best[v] = -1, place[v] = 0;
   const int n = (K ? K : c.K) * PARTS, tile = room / n / 4 * 4; // whole float4 on both sides
+  constexpr int EACH = sizeof(R) / sizeof(float);
   const int64_t count = c.groups * GROUP;
   const auto scored = [&](const One (&s)[V]) {
     for (int64_t start = 0; start < count; start += tile ? tile : GROUP) {
       const int most = tile ? tile : GROUP;
       const int here = int(count - start < most ? count - start : most);
-      const float *d = c.rows + start * n;
+      const R *d = c.rows + start * n;
       if (tile) {
         __syncthreads();
-        staged<T>(stage, here * n, [d](int i, int &place) { return d + (place = 4 * i); });
+        staged<T>(reinterpret_cast<float *>(stage), EACH * here * n, [d](int i, int &place) {
+          return reinterpret_cast<const float *>(d) + (place = 4 * i);
+        });
         __syncthreads();
         d = stage;
       }
       for (int a = 0; a < here; ++a, d += n) {
-        float value[V];
+        R value[V];
         bool found = false; // of hardly any row: one branch for all voxels passes it over
 #pragma unroll
         for (int v = 0; v < V; ++v)
@@ -212,8 +220,8 @@ __device__ __forceinline__ void every(const Cones &c, float *stage, int room, X 
     scored({One(read(0), c.K), One(read(1), c.K), One(read(2), c.K), One(read(3), c.K)});
 }
 
-template <int K, int PARTS, bool PAIRED, int V, class X, class To>
-__device__ __forceinline__ void search(const Cones &c, X x, To to) {
+template <int K, int PARTS, bool PAIRED, int V, class R, class X, class To>
+__device__ __forceinline__ void search(const Cones<R> &c, X x, To to) {
 #pragma unroll
   for (int v = 0; v < V; ++v) {
     const auto read = [&x, v](int k) { return x(k, v); };

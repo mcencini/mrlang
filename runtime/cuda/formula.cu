@@ -323,24 +323,26 @@ __device__ __forceinline__ void rows(const Table &q, int kind, int from, int to,
 }
 
 /// What a kernel is made for: the function of its tables, NONE or SEVERAL of them, or
-/// NEAREST for signals of K numbers, all of whose rows are scored or few (`of_signals`).
+/// NEAREST for signals of K numbers, all of whose rows are scored or few (`of_signals`); with
+/// K 0 for those of any number, in double precision.
 constexpr int NONE = -1, SEVERAL = -2, SIGNALS = 16;
 
 constexpr int of_signals(int K, int shape, bool all) {
-  return SIGNALS + 6 * K + 2 * (shape - NEAREST) + all;
+  return SIGNALS + 6 * K + 2 * (narrow(shape) - NEAREST) + all;
 }
 
 /// A step with NEAREST for signals of K numbers, or any with K 0.
 /// `x(k, v)`: number k of voxel v's signal.
-template <int K, int SHAPE, int T, int V, class X, class At>
+template <int K, int SHAPE, int T, int V, class R, class X, class At>
 __device__ __forceinline__ void nearest(const Table &t, bool all, X x, int to, float *stage,
                                         At at) {
   constexpr int PARTS = SHAPE == NEAREST_COMPLEX ? 2 : 1;
   constexpr bool PAIRED = SHAPE != NEAREST;
-  const Cones c(t);
+  const Cones<R> c(t);
   const auto into = [&](int v) -> float & { return at(to, v); };
   if (all)
-    every<K, PARTS, PAIRED, V, T>(c, stage, STAGE, x, into);
+    every<K, PARTS, PAIRED, V, T>(c, reinterpret_cast<R *>(stage),
+                                  STAGE / int(sizeof(R) / sizeof(float)), x, into);
   else
     search<K, PARTS, PAIRED, V>(c, x, into);
 }
@@ -368,7 +370,7 @@ struct Where {
 };
 
 /// What a step looks for the nearest row of, for the voxels of a thread: `(k, v)`.
-template <int V, class At> struct Signal {
+template <int V, class R, class At> struct Signal {
   const Card &q;
   const At &at;
   const bool laid;
@@ -381,10 +383,12 @@ template <int V, class At> struct Signal {
     for (int v = 0; v < V; ++v)
       voxel[v] = Where(q, first + v * apart);
   }
-  __device__ __forceinline__ float operator()(int k, int v) const {
+  __device__ __forceinline__ R operator()(int k, int v) const {
     if (!laid)
       return at(from + k, v);
-    return voxel[v].number < q.voxels ? *voxel[v].in(q.places[from + k]) : 0.f;
+    return voxel[v].number < q.voxels
+               ? *reinterpret_cast<const R *>(voxel[v].in(q.places[from + k]))
+               : R(0);
   }
 };
 
@@ -392,7 +396,7 @@ template <int V, class At> struct Signal {
 constexpr int blocks_for(int V, int SHAPE, int ROOM) {
   if (SHAPE >= SIGNALS) { // which has its voxels in registers, and forty more or some
     const int kind = (SHAPE - SIGNALS) % 6, numbers = (SHAPE - SIGNALS) / 6 * (kind < 2 ? 1 : 2);
-    return V == 1 ? 7 : 65536 / (128 * (4 * numbers + (kind < 4 ? 40 : 48)));
+    return numbers == 0 ? 4 : V == 1 ? 7 : 65536 / (128 * (4 * numbers + (kind < 4 ? 40 : 48)));
   }
   return V == 1 ? 1 : together(ROOM);
 }
@@ -515,8 +519,10 @@ __global__ void __launch_bounds__(T, blocks_for(V, SHAPE, ROOM)) k_formula(Card 
   const auto held = [mine = room + threadIdx.x](int r, int v) -> float & {
     return mine[(r * V + v) * T];
   };
+  constexpr bool DOUBLE = SHAPE >= SIGNALS && SHAPE < SIGNALS + 6;
+  using R = std::conditional_t<DOUBLE, double, float>;
   const auto signal = [&](int kind, int from) {
-    return Signal<V, decltype(held)>(q, held, first, T, kind & LAID, from);
+    return Signal<V, R, decltype(held)>(q, held, first, T, kind & LAID, from);
   };
   Words next = q.steps[0]; // asked for while the step before is done
   for (int s = 0; s < q.count; ++s) {
@@ -531,7 +537,7 @@ __global__ void __launch_bounds__(T, blocks_for(V, SHAPE, ROOM)) k_formula(Card 
         const int kind = int(ic), from = int(ia), into = int(to);
         const int four = int(w.k & 0xfffc); // of a `Range`
         if constexpr (SHAPE >= SIGNALS)
-          nearest<(SHAPE - SIGNALS) / 6, NEAREST + (SHAPE - SIGNALS) % 6 / 2, T, V>(
+          nearest<(SHAPE - SIGNALS) / 6, NEAREST + (SHAPE - SIGNALS) % 6 / 2, T, V, R>(
               t, (SHAPE - SIGNALS) % 2, signal(kind, from), into, stage, held);
         else if constexpr (SHAPE >= 0)
           rows<SHAPE, T, V, ROOM>(t, kind, from, into, four, stage, held);
@@ -542,14 +548,14 @@ __global__ void __launch_bounds__(T, blocks_for(V, SHAPE, ROOM)) k_formula(Card 
         else if (t.shape == EXPONENTIAL)
           rows<EXPONENTIAL, T, V, ROOM>(t, kind, from, into, four, stage, held);
         else if (t.shape == NEAREST)
-          nearest<0, NEAREST, T, V>(t, all_of_them(t, Cones(t)), signal(kind, from), into, stage,
-                                    held);
+          nearest<0, NEAREST, T, V, R>(
+              t, all_of_them(t, Cones<R>(t)), signal(kind, from), into, stage, held);
         else if (t.shape == NEAREST_PAIRED)
-          nearest<0, NEAREST_PAIRED, T, V>(
-              t, all_of_them(t, Cones(t)), signal(kind, from), into, stage, held);
+          nearest<0, NEAREST_PAIRED, T, V, R>(
+              t, all_of_them(t, Cones<R>(t)), signal(kind, from), into, stage, held);
         else if (t.shape == NEAREST_COMPLEX)
-          nearest<0, NEAREST_COMPLEX, T, V>(
-              t, all_of_them(t, Cones(t)), signal(kind, from), into, stage, held);
+          nearest<0, NEAREST_COMPLEX, T, V, R>(
+              t, all_of_them(t, Cones<R>(t)), signal(kind, from), into, stage, held);
         else
           rows<POSITIVE, T, V, ROOM>(t, kind, from, into, four, stage, held);
         if (s + 1 < q.count)
@@ -695,7 +701,7 @@ template <int K> bool launched_signals(const Card &q, const Table &t, cudaStream
   if constexpr (K > WRITTEN) {
     return false;
   } else {
-    const Cones c(t);
+    const Cones<float> c(t);
     if (c.K != K)
       return launched_signals<K + 1>(q, t, stream);
     const int fit = (TILE / 4 - BLOCK) / q.registers; // the search needs no BLOCK, and has it here
@@ -718,6 +724,24 @@ template <int K> bool launched_signals(const Card &q, const Table &t, cudaStream
            : t.shape == NEAREST_PAIRED ? run(std::integral_constant<int, NEAREST_PAIRED>())
                                        : run(std::integral_constant<int, NEAREST_COMPLEX>());
   }
+}
+
+/// The kernels for images in double precision.
+bool launched_doubles(const Card &q, const Table &t, cudaStream_t stream) {
+  if ((TILE / 4 - BLOCK) / q.registers < 128)
+    return false;
+  const auto run = [&](auto shape) {
+    constexpr int SHAPE = decltype(shape)::value;
+    if (all_of_them(t, Cones<double>(t)))
+      launch_with<128, 1, of_signals(0, SHAPE, true), ANY>(q, BLOCK, stream);
+    else
+      launch_with<128, 1, of_signals(0, SHAPE, false), ANY>(q, 0, stream);
+    return true;
+  };
+  const int shape = narrow(t.shape);
+  return shape == NEAREST          ? run(std::integral_constant<int, NEAREST>())
+         : shape == NEAREST_PAIRED ? run(std::integral_constant<int, NEAREST_PAIRED>())
+                                   : run(std::integral_constant<int, NEAREST_COMPLEX>());
 }
 
 } // namespace
@@ -784,6 +808,8 @@ mrlang_cuda_formula(const void *steps, const void *ports, const int64_t *sizes, 
     signals = one >= NEAREST && shape == NONE ? &t.tables[i] : nullptr;
     shape = shape == NONE || (shape == one && one < NEAREST) ? one : SEVERAL;
   }
+  if (signals && signals->shape >= WIDE)
+    return launched_doubles(q, *signals, stream) && cudaGetLastError() == cudaSuccess ? 0 : 1;
   if (signals && launched_signals<1>(q, *signals, stream))
     return cudaGetLastError() == cudaSuccess ? 0 : 2;
   shape = shape >= TAKEN ? int(SEVERAL) : shape;

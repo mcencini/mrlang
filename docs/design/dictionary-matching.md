@@ -68,9 +68,11 @@ the rest, leaves as many out on a fingerprinting dictionary of 79,506 atoms, but
 
 ## Precision
 
-Programs are in single precision, and so are the scores, also of images in double precision.
-What is made of the atom found, the scale and the projection, is then worked out in
-double precision by PyTorch (`_along_atoms`). A dictionary of more than 2^24 atoms is refused,
+Programs are in single precision. Images in double precision are scored in it, against atoms
+in it: the step that looks for the best row reads the images itself, so it takes numbers of
+either length (`WIDE` in `formula.h`). It gives the number of the atom; the scale and the
+projection are then worked out in double precision by PyTorch (`_of_atoms`), some voxels at a time. An equation
+that asks for anything else of such images is refused. A dictionary of more than 2^24 atoms is refused,
 as the index is a float on the way.
 
 ## Processor

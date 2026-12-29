@@ -3,6 +3,7 @@ whose best row of a table is a step of the runtime (runtime/formula.h, cones.h).
 
 from __future__ import annotations
 
+import math
 from typing import NamedTuple
 
 import torch
@@ -10,7 +11,9 @@ import torch
 from . import _formula
 from ._runtime import card_hint, formula_library
 
-_SINGLE = {torch.float64: torch.float32, torch.complex128: torch.complex64}
+_DOUBLE = torch.float64, torch.complex128
+#: Voxels of such images worked on at once.
+_VOXELS = 1 << 16
 
 
 class Match(NamedTuple):
@@ -27,8 +30,7 @@ class Dictionary:
 
     Each voxel ``s`` gets the atom ``d`` with the largest ``|<d, s>| / ||d||``, whatever
     its size and phase, and of equal ones the first.  Every atom counts: those that are
-    not looked at cannot win, by a bound.  The scores are in single precision, for
-    images in double precision too.
+    not looked at cannot win, by a bound.  Images in double precision are scored in it.
 
     Parameters
     ----------
@@ -60,6 +62,7 @@ class Dictionary:
         if bad.any():
             raise ValueError(f"atom {int(bad.nonzero()[0, 0])} is zero or not finite")
         self._unit, self._over = unit / size, 1 / size
+        self._found = _formula.Along(lambda s: self._best(s)[..., None])
         self._matched = _formula.Along(self._match)
         self._projected = _formula.Along(self._project)
         self._projected_by = _formula.Along(self._project_by)
@@ -100,7 +103,7 @@ class Dictionary:
     # --- on images --------------------------------------------------------------------
 
     def _run(self, along: _formula.Along, x: torch.Tensor, axis: int, **asked) -> None:
-        """What is ``asked`` for of a contiguous image ``x`` in single precision."""
+        """What is ``asked`` for of a contiguous image ``x``."""
         if formula_library(x.device.type) is None:
             hint = card_hint(x.device.type)
             raise NotImplementedError(f"matching has no module for {x.device}{hint}")
@@ -120,39 +123,51 @@ class Dictionary:
             raise ValueError("a real image takes a dictionary of real atoms")
         return x.resolve_conj().contiguous(), axis
 
-    def _places(self, x: torch.Tensor, axis: int, scale=None) -> torch.Tensor:
-        """Which atom every voxel gets, as floats, and the ``scale`` where asked for."""
+    def _room(self, x: torch.Tensor, axis: int) -> torch.Tensor:
+        """For which atom every voxel gets, as floats whatever PyTorch's default is."""
         space = (*x.shape[:axis], *x.shape[axis + 1 :])
-        place = torch.empty(space, device=x.device)
-        if scale is None:
-            scale = torch.empty(space, dtype=x.dtype, device=x.device)
-        self._run(self._matched, x, axis, y=(place, scale))
-        return place
+        return torch.empty(space, dtype=torch.float32, device=x.device)
 
-    def _along_atoms(self, x: torch.Tensor, axis: int, index: torch.Tensor):
-        """``<d, s>`` for the atoms ``index`` in double precision."""
-        out = torch.zeros(index.shape, dtype=x.dtype, device=x.device)
-        for d, s in zip(self._unit.mT.to(x.device), x.unbind(axis), strict=True):
-            out += d.conj()[index] * s
-        return out
+    def _of_atoms(self, x, axis: int, place, scale=None, onto=None) -> None:
+        """What images in double precision make of the atoms at ``place``: the ``scale``
+        of each, or the atom times it in ``onto``.  Some voxels at a time, so that next
+        to nothing is held."""
+        K, shape = x.shape[axis], x.shape
+        outer, inner = math.prod(shape[:axis]), math.prod(shape[axis + 1 :])
+        atoms, over = self._unit.mT.to(x.device), self._over[:, 0].to(x.device)
+        x, place = x.view(outer, K, inner), place.view(outer, inner)
+        rows = max(1, _VOXELS // max(1, inner))
+        for a in range(0, outer, rows):
+            for b in range(0, inner, _VOXELS):
+                here = slice(a, a + rows), slice(b, b + _VOXELS)
+                s, index = x[here[0], :, here[1]], place[here].long()
+                by = torch.zeros(index.shape, dtype=x.dtype, device=x.device)
+                for d, one in zip(atoms, s.unbind(1), strict=True):
+                    by += d[index].conj() * one
+                if scale is not None:
+                    scale.view(place.shape)[here] = by * over[index]
+                if onto is not None:
+                    to = onto.view(x.shape)[here[0], :, here[1]]
+                    for d, one in zip(atoms, to.unbind(1), strict=True):
+                        torch.mul(d[index], by, out=one)
 
     @torch.no_grad()
     def match(self, x: torch.Tensor, axis: int = 0) -> Match:
         """The best atom of every voxel of ``x``, whose axis ``axis`` has its ``K``
         numbers.  A voxel of zeros gets atom 0 and scale 0."""
         x, axis = self._taken(x, axis)
-        space = (*x.shape[:axis], *x.shape[axis + 1 :])
-        scale = torch.empty(space, dtype=x.dtype, device=x.device)
-        if x.dtype in _SINGLE:
-            index = _whole(self._places(x.to(_SINGLE[x.dtype]), axis))
-            scale = self._along_atoms(x, axis, index)
-            scale *= self._over[:, 0].to(x.device)[index]
+        place = self._room(x, axis)
+        scale = torch.empty(place.shape, dtype=x.dtype, device=x.device)
+        if x.dtype in _DOUBLE:
+            self._run(self._found, x, axis, y=(place,))
+            self._of_atoms(x, axis, place, scale=scale)
         else:
-            index = _whole(self._places(x, axis, scale))
+            self._run(self._matched, x, axis, y=(place, scale))
+        index = _whole(place)
         values = self.values
         if values is not None:
             values = values.to(x.device).mT.index_select(1, index.view(-1))
-            values = values.view(-1, *space)
+            values = values.view(-1, *place.shape)
         return Match(index, scale, values)
 
     def project(self, v: torch.Tensor, axis: int = 0) -> torch.Tensor:
@@ -165,19 +180,16 @@ class Dictionary:
     def _onto(self, x, axis: int, out, place=None, told=True) -> torch.Tensor | None:
         """Projects ``x`` into ``out``, which may be ``x``; returns which atoms where
         that is ``told``, or takes those of ``place``, as floats."""
-        if x.dtype in _SINGLE:
+        if x.dtype in _DOUBLE:
             if place is None:
-                place = self._places(x.to(_SINGLE[x.dtype]), axis)
-            index = place.long()
-            by = self._along_atoms(x, axis, index)
-            for d, to in zip(self._unit.mT.to(x.device), out.unbind(axis), strict=True):
-                torch.mul(d[index], by, out=to)
+                place = self._room(x, axis)
+                self._run(self._found, x, axis, y=(place,))
+            self._of_atoms(x, axis, place, onto=out)
             return place
         if place is not None or not told:
             self._run(self._projected_by, x, axis, known=place, onto=out)
             return place
-        space = (*x.shape[:axis], *x.shape[axis + 1 :])
-        place = torch.empty(space, device=x.device)
+        place = self._room(x, axis)
         self._run(self._projected, x, axis, onto=out, y=(place,))
         return place
 

@@ -6,7 +6,7 @@ import mrlang as mr
 import pytest
 import torch
 from equations_on_host import card  # noqa: F401
-from mrlang import _equation, _formula
+from mrlang import _dictionary, _equation, _formula
 
 WHERE = ["cpu", "card on host", "card on host, searched"] + [
     "cuda"
@@ -85,13 +85,13 @@ def close(a, b, within):
 @pytest.mark.parametrize("kind", KINDS)
 def test_the_best_of_all_atoms(kind, K, device):
     images, numbers = KINDS[kind]
-    step, single = torch.finfo(images).eps, torch.finfo(torch.float32).eps
+    step = torch.finfo(images).eps
     for count, voxels in ((1, 3), (63, 131), (3000, 257)):
         atoms = decays(count, K, numbers)
         x, *_ = image(atoms, (voxels,), images)
         found = mr.Dictionary(atoms).match(x.to(device))
         assert found.index.dtype == torch.int32 and found.values is None
-        assert off(x, atoms, found) <= 8 * (K + 4) * single
+        assert off(x, atoms, found) <= 8 * (K + 4) * step
         want = scale_of(x, atoms, found.index.cpu())
         assert close(found.scale.cpu(), want, 1e2 * step)
 
@@ -105,6 +105,51 @@ def test_atoms_left_out_do_not_change_the_answer(numbers, noise, device, monkeyp
     few = d.match(x).index
     monkeypatch.setattr(_equation.Nearest, "whole", 1)
     assert torch.equal(d.match(x).index, few)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_images_in_double_precision_are_scored_in_it(kind, device):
+    """Two scores that are the same in single precision."""
+    numbers = KINDS[kind][1]
+    images = torch.float64 if kind == "real" else torch.complex128
+    d = mr.Dictionary(torch.eye(2, dtype=numbers))
+    by = torch.tensor([1.0] if kind == "real" else [1, 1j], dtype=images)
+    for better in (0, 1):
+        x = torch.ones(2, 5, 1, dtype=images)
+        x[better] += 2.0**-30
+        x = (x * by).contiguous().to(device)
+        assert (d.match(x).index == better).all()
+        onto = d.project(x.clone())
+        assert torch.equal(onto[better], x[better]) and not onto[1 - better].any()
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_nothing_follows_pytorchs_default_precision(kind, device):
+    images, numbers = KINDS[kind]
+    atoms = decays(300, 5, numbers)
+    x, *_ = image(atoms, (40,), images)
+    t = image(atoms, (40,), images, seed=2)[0]
+
+    def all_of_it():
+        d = mr.Dictionary(atoms)
+        prior = mr.priors.InDictionary(d)
+        v, change = x.to(device).clone().requires_grad_(), t.to(device)
+        y = prior.prox(v, 1.0)
+        (back,) = torch.autograd.grad(y, v, change)
+        with torch.autograd.forward_ad.dual_level():
+            dual = torch.autograd.forward_ad.make_dual(x.to(device), change)
+            along = torch.autograd.forward_ad.unpack_dual(prior.prox(dual, 1.0)).tangent
+        found, onto = d.match(x.to(device)), d.project(x.to(device).clone())
+        return found.index, found.scale, onto, y.detach(), along.clone(), back
+
+    want, default = all_of_it(), torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(torch.float64)
+        got = all_of_it()
+    finally:
+        torch.set_default_dtype(default)
+    for a, b in zip(got, want, strict=True):
+        assert a.dtype == b.dtype and torch.equal(a, b)
 
 
 def test_atoms_in_no_groups(device):
@@ -290,3 +335,20 @@ def test_a_reconstruction_with_the_prior():
     assert wrong(x) < 0.5 * wrong(start)
     assert (x - truth).norm() < 0.2 * (start - truth).norm()
     assert prior(x) == 0
+
+
+def test_images_in_double_precision_in_parts(monkeypatch):
+    atoms = decays(300, 4, torch.complex128)
+    d, x = mr.Dictionary(atoms), image(atoms, (6, 7, 5), torch.complex128)[0]
+    for axis in range(4):
+        v = x.movedim(0, axis).contiguous()
+        whole = d.match(v, axis), d.project(v.clone(), axis)
+        for some in (4, 11, 40):
+            with monkeypatch.context() as m:
+                m.setattr(_dictionary, "_VOXELS", some)
+                parts = d.match(v, axis), d.project(v.clone(), axis)
+            # PyTorch rounds the ends of rows in another way.
+            assert close(parts[0].scale, whole[0].scale, 1e-15)
+            assert close(parts[1], whole[1], 1e-15)
+    none = torch.empty(4, 0, 3, dtype=torch.complex128)
+    assert d.match(none).index.shape == (0, 3) and d.project(none).shape == none.shape

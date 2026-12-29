@@ -41,20 +41,20 @@ namespace mrlang_formula {
 constexpr int GROUP = 64; // rows of a group, and groups looked at together
 
 /// What `Table::turns` holds of a NEAREST table, one after another.  A signal is `n`
-/// numbers: K real parts, and with `parts` 2 the imaginary ones.  GROUP signals are
+/// numbers T: K real parts, and with `parts` 2 the imaginary ones.  GROUP signals are
 /// (n, GROUP) on the host, and (GROUP, n) on a card, so that a thread reads a signal from
 /// one place.
-struct Cones {
+template <class T> struct Cones {
   int64_t groups, panels, wide; // multiples of GROUP: rows, groups and panels
   int32_t K, parts, n;
-  const float *rows;    // (groups, GROUP signals)
-  const float *centres; // (panels, GROUP signals): one for each group
-  const float *tops;    // (wide, GROUP signals): one for each panel
-  const float *reach;   // (2, panels * GROUP): cos r, below; sin r, above
-  const float *spans;   // as `reach`, of the panels
+  const T *rows;    // (groups, GROUP signals)
+  const T *centres; // (panels, GROUP signals): one for each group
+  const T *tops;    // (wide, GROUP signals): one for each panel
+  const T *reach;   // (2, panels * GROUP): cos r, below; sin r, above
+  const T *spans;   // as `reach`, of the panels
   const int32_t *order; // (groups, GROUP): which row it is; the last one fills up
 
-  MRLANG_HD Cones(const float *from, int64_t count, int32_t n, int32_t parts)
+  MRLANG_HD Cones(const T *from, int64_t count, int32_t n, int32_t parts)
       : groups((count + GROUP - 1) / GROUP), panels((groups + GROUP - 1) / GROUP),
         wide((panels + GROUP - 1) / GROUP), K(n / parts), parts(parts), n(n), rows(from),
         centres(rows + groups * GROUP * n), tops(centres + panels * GROUP * n),
@@ -62,8 +62,9 @@ struct Cones {
         order(reinterpret_cast<const int32_t *>(spans + 2 * wide * GROUP)) {}
 
   MRLANG_HD explicit Cones(const Table &t)
-      : Cones(t.turns, t.rows, t.shape == NEAREST_PAIRED ? t.inputs / 2 : t.inputs,
-              t.shape == NEAREST_COMPLEX ? 2 : 1) {}
+      : Cones(reinterpret_cast<const T *>(t.turns), t.rows,
+              narrow(t.shape) == NEAREST_PAIRED ? t.inputs / 2 : t.inputs,
+              narrow(t.shape) == NEAREST_COMPLEX ? 2 : 1) {}
 
   /// Numbers of all of them.
   MRLANG_HD int64_t size() const {
@@ -71,37 +72,48 @@ struct Cones {
   }
 };
 
+template <class T> struct Limits { // a card has no std::numeric_limits
+  static constexpr T STEP = FLT_EPSILON, MOST = FLT_MAX;
+  static constexpr int POWER = FLT_MAX_EXP - 2;
+};
+template <> struct Limits<double> {
+  static constexpr double STEP = DBL_EPSILON, MOST = DBL_MAX;
+  static constexpr int POWER = DBL_MAX_EXP - 2;
+};
+
 /// What rounding may do to a score, over the voxel's norm: a sum of n products is off
 /// by n units of it at most, and so is that of the row it is compared with.
-MRLANG_HD float slack(int numbers) { return float(numbers + 4) * FLT_EPSILON; }
+template <class T> MRLANG_HD T slack(int numbers) { return T(numbers + 4) * Limits<T>::STEP; }
 
 /// The scores that the groups have to reach, for a voxel whose best score is `best`.
-struct Needed {
-  float along, across, less;
+template <class T> struct Needed {
+  T along, across, less;
 
-  MRLANG_HD Needed(float best, float norm2, float error) {
-    const float rest = norm2 - best * best;
+  MRLANG_HD Needed(T best, T norm2, T error) {
+    const T rest = norm2 - best * best;
     along = best;
-    across = std::sqrt((rest > 0.f ? rest : 0.f) + 8.f * error * norm2);
-    less = 4.f * error * std::sqrt(norm2);
+    across = std::sqrt((rest > T(0) ? rest : T(0)) + T(8) * error * norm2);
+    less = T(4) * error * std::sqrt(norm2);
   }
-  MRLANG_HD float operator()(float cosine, float sine) const {
+  MRLANG_HD T operator()(T cosine, T sine) const {
     return along * cosine - across * sine - less;
   }
 };
 
 /// A power of two that brings a number near one: scores are squares, and those of a
 /// small image are none in single precision.
-MRLANG_HD float near_one(float largest) {
-  constexpr int MOST = FLT_MAX_EXP - 2;
-  if (!(largest > 0.f && largest <= FLT_MAX))
-    return 1.f;
+template <class T> MRLANG_HD T near_one(T largest) {
+  constexpr int MOST = Limits<T>::POWER;
+  if (!(largest > T(0) && largest <= Limits<T>::MOST))
+    return T(1);
   const int e = -std::ilogb(largest); // std::frexp would write to a card's stack
-  return std::ldexp(1.f, e < MOST ? e : MOST);
+  return std::ldexp(T(1), e < MOST ? e : MOST);
 }
 
 /// Whether the square of a norm is of something, and a number.
-MRLANG_HD bool something(float norm2) { return norm2 > 0.f && norm2 <= FLT_MAX; }
+template <class T> MRLANG_HD bool something(T norm2) {
+  return norm2 > T(0) && norm2 <= Limits<T>::MOST;
+}
 
 } // namespace mrlang_formula
 

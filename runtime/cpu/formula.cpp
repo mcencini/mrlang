@@ -76,7 +76,10 @@ MRLANG_HD Lanes logarithm(Lanes x) {
   const Lanes ef = __builtin_convertvector(e, Lanes);
   const Lanes made = z + (y * z * zz - 2.12194440e-4f * ef - .5f * zz) + .693359375f * ef;
   const float inf = std::numeric_limits<float>::infinity();
-  return x == inf ? x : x > 0.f ? made : x == 0.f ? all(-inf) : all(std::numeric_limits<float>::quiet_NaN());
+  return x == inf   ? x
+         : x > 0.f  ? made
+         : x == 0.f ? all(-inf)
+                    : all(std::numeric_limits<float>::quiet_NaN());
 }
 
 template <class F> MRLANG_HD Lanes each(Lanes a, Lanes b, F f) {
@@ -124,8 +127,10 @@ MRLANG_HD void shaped(Lanes x, Lanes &value, Lanes &slope) {
 
 /// Lanes that sums over a table keep for `side` registers of voxels.
 int64_t held_by(const Table &q) {
+  if (q.shape >= WIDE)
+    return (2 * room_of(Cones<double>(q)) + LANES - 1) / LANES;
   if (q.shape >= NEAREST)
-    return (room_of(Cones(q)) + LANES - 1) / LANES;
+    return (room_of(Cones<float>(q)) + LANES - 1) / LANES;
   return 4 * 2 * int64_t(q.inputs + q.outputs);
 }
 
@@ -230,11 +235,13 @@ struct Run {
       return a.data + port.item * a.item + port.part * a.part + at[0] * a.strides[0] +
              at[1] * a.strides[1] + at[2] * a.strides[2] + at[3] * a.strides[3];
     };
-    const auto load = [&](int port, float *into) {
+    const auto load = [&](int port, auto *into) {
+      using T = std::remove_pointer_t<decltype(into)>;
       int64_t by;
-      const float *const from = place(p.ports[port], by);
+      const T *const from = reinterpret_cast<const T *>(place(p.ports[port], by));
+      by /= sizeof(T) / sizeof(float);
       if (by == 1)
-        std::memcpy(into, from, sizeof(float) * count);
+        std::memcpy(into, from, sizeof(T) * count);
       else
         for (int i = 0; i < count; ++i)
           into[i] = from[i * by];
@@ -312,18 +319,29 @@ struct Run {
       }
       case ROWS: {
         const Table &q = t.tables[s.b];
-        const float *x = reinterpret_cast<const float *>(a);
-        float *const into = reinterpret_cast<float *>(to), *const some = reinterpret_cast<float *>(held);
-        if (s.c & LAID) {
-          float *const mine = some + held_by(q) * LANES;
-          for (int i = 0; i < q.inputs; ++i)
-            load(s.a + i, mine + i * width);
-          x = mine;
+        const auto look = [&](auto number) {
+          using T = decltype(number);
+          const T *x = reinterpret_cast<const T *>(a);
+          float *const into = reinterpret_cast<float *>(to);
+          T *const some = reinterpret_cast<T *>(held);
+          if (s.c & LAID) {
+            T *const mine = reinterpret_cast<T *>(held + held_by(q));
+            for (int i = 0; i < q.inputs; ++i)
+              load(s.a + i, mine + i * width);
+            x = mine;
+          }
+          const Cones<T> c(q);
+          const bool all = q.turns_row > 0;
+          const int shape = narrow(q.shape);
+          shape == NEAREST          ? nearest<false, false>(c, all, x, into, count, width, some)
+          : shape == NEAREST_PAIRED ? nearest<false, true>(c, all, x, into, count, width, some)
+                                    : nearest<true, true>(c, all, x, into, count, width, some);
+        };
+        if (q.shape >= NEAREST) {
+          q.shape >= WIDE ? look(double()) : look(float());
+          break;
         }
         switch (q.shape) {
-        case NEAREST: nearest<false, false>(Cones(q), q.turns_row > 0, x, into, count, width, some); break;
-        case NEAREST_PAIRED: nearest<false, true>(Cones(q), q.turns_row > 0, x, into, count, width, some); break;
-        case NEAREST_COMPLEX: nearest<true, true>(Cones(q), q.turns_row > 0, x, into, count, width, some); break;
         case COSINE: rows<COSINE>(q, s, a, to, side, apart, held); break;
         case HYPERBOLIC: rows<HYPERBOLIC>(q, s, a, to, side, apart, held); break;
         case EXPONENTIAL: rows<EXPONENTIAL>(q, s, a, to, side, apart, held); break;
@@ -358,7 +376,7 @@ struct Run {
     for (const Step &s : p.steps)
       if (s.op == ROWS) {
         more = std::max(more, held_by(t.tables[s.b]) * LANES +
-                                  (s.c & LAID ? t.tables[s.b].inputs * width : 0));
+                                  (s.c & LAID ? 2 * t.tables[s.b].inputs * width : 0));
         some = t.tables[s.b].shape >= NEAREST ? 4 : some;
       }
 #pragma omp parallel if (rows * parts > 1)
@@ -413,14 +431,18 @@ MRLANG_EXPORT void mrlang_cpu_formula_read(const void *program, int64_t *sizes, 
 /// Numbers that a NEAREST table of `count` rows of `n` numbers holds, whose real parts come
 /// first where `parts` is 2.
 MRLANG_EXPORT int64_t mrlang_cpu_formula_cones_size(int64_t count, int64_t n, int64_t parts) {
-  return Cones(nullptr, count, int(n), int(parts)).size();
+  return Cones<float>(nullptr, count, int(n), int(parts)).size();
 }
 
 /// Makes them; `together`: for a card.  Returns whether rows may be left out.
 MRLANG_EXPORT int64_t mrlang_cpu_formula_cones(const void *rows, int64_t count, int64_t n,
-                                               int64_t parts, int64_t together, void *to) {
-  const Cones made(static_cast<const float *>(to), count, int(n), int(parts));
-  return enclosed(static_cast<const double *>(rows), count, made, together);
+                                               int64_t parts, int64_t together, int64_t twice,
+                                               void *to) {
+  const auto make = [&](auto number) {
+    const Cones made(static_cast<const decltype(number) *>(to), count, int(n), int(parts));
+    return enclosed(static_cast<const double *>(rows), count, made, together);
+  };
+  return twice ? make(double()) : make(float());
 }
 
 MRLANG_EXPORT int64_t mrlang_cpu_formula(const void *program, const void *task) {

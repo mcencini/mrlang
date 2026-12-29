@@ -128,6 +128,8 @@ class Formula:
             ]
         ).int()
         held = self.table, outputs, self.lists, self.table_sizes
+        #: Whether the images are, which only a table's step reads (`WIDE`).
+        self.double = any(getattr(t, "double", False) for t in self.tables)
         self._key = (*(t.numpy().tobytes() for t in held), unknowns, parts)
 
     def narrowed(self, axis: int, at: int) -> Formula:
@@ -154,6 +156,7 @@ class Formula:
             if isinstance(t, tuple | list):  # an array of its own for every contrast
                 apart = task.apart = (_Array * len(t))()
                 for to, one in zip(apart, t, strict=True):
+                    _single(one)
                     c = one.is_complex()
                     one = torch.view_as_real(one) if c else one
                     to.data, to.part = one.data_ptr(), int(c)
@@ -162,7 +165,10 @@ class Formula:
                 continue
             to, c = task.arrays[names.index(name)], t.is_complex()
             t = torch.view_as_real(t) if c else t
-            to.data, to.part = t.data_ptr(), int(c)
+            by = 2 if name == "x" and self.double else 1  # floats of a number
+            if by == 1:
+                _single(t)
+            to.data, to.part = t.data_ptr(), by * int(c)
             if name in "xdg":
                 strides = t.stride()[: len(voxels)]
                 to.item = t.stride(len(voxels))
@@ -170,7 +176,8 @@ class Formula:
                 to.item, strides = t.stride(1), t.stride()[2 : 2 + len(voxels)]
             else:
                 to.item, strides = t.stride(0), t.stride()[1 : 1 + len(voxels)]
-            to.strides[:] = (0,) * (4 - len(voxels)) + tuple(strides)
+            to.item *= by
+            to.strides[:] = (0,) * (4 - len(voxels)) + tuple(by * n for n in strides)
             to.adds = adds and name == "g"
         known = (_Array * max(1, len(self.maps)))()
         for to, (t, offset, strides) in zip(known, self.maps, strict=False):
@@ -227,6 +234,25 @@ class Formula:
         return J
 
 
+def _single(t: torch.Tensor) -> None:
+    if t.dtype not in (torch.float32, torch.complex64):
+        raise TypeError(f"the kernels take single precision, not {t.dtype}")
+
+
+def _only_near(of: Formula) -> bool:
+    """Whether all there is to give is the nearest row of a table to numbers as they
+    lie, which a step reads itself."""
+    ops = of.table.view(torch.int32)[:, 0]
+    load, part = (_equation.OPERATIONS.index(name) for name in ("load", "part"))
+    return (
+        [getattr(t, "double", False) for t in of.tables] == [True]
+        and len(of.outputs) == 1
+        and int(of.outputs[0, 1]) < 0
+        and int(ops[of.outputs[0, 0]]) == part
+        and bool((ops[of.lists.long()] == load).all())
+    )
+
+
 class Along:
     """An equation of the numbers that lie along one axis of an image, which takes them
     last, as a function of images: ``equation(s)``, or ``equation(s, known)`` with
@@ -242,6 +268,10 @@ class Along:
         more = () if known is None else (known,)
         nodes, outputs = _equation.read(lambda s: self.equation(s, *more), x)
         made = Formula(nodes, outputs, x.shape[-1], 1 + x.is_complex())
+        if nodes.double and not _only_near(made):
+            raise NotImplementedError(
+                "of images in double precision an equation gives which row is nearest"
+            )
         self._tables = made.tables  # kept with what was made of them for a device
         if known is None:  # which is taken where it lies
             self._read[key] = made

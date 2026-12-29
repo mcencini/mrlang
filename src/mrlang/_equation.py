@@ -36,7 +36,8 @@ LONG = 32
 #: The functions of a table's sums, and what else there is with a table (`Shape` in
 #: runtime/formula.h).
 SUMS = "cos tanh exp relu".split()
-SHAPES = [*SUMS, "taken", "nearest", "nearest paired", "nearest complex"]
+NEAR = "nearest", "nearest paired", "nearest complex"
+SHAPES = [*SUMS, "taken", *NEAR, *(f"{shape}, double" for shape in NEAR)]
 #: Rows that a register can name.
 ROWS = 1 << 24
 
@@ -48,8 +49,9 @@ class Unreadable(Exception):
 class _Nodes:
     """The operations of an equation as they come, whole arrays of them at a time."""
 
-    def __init__(self, sizes: tuple[int, ...]) -> None:
+    def __init__(self, sizes: tuple[int, ...], double: bool = False) -> None:
         self.sizes, self.count, self.rows, self.maps = sizes, 0, [], []
+        self.double = double  # whether the images are
         self.places: dict = {}  # of the known maps, by where they lie
         self.tables: list[Table] = []
         self.lists: list[int] = []  # what each table's sums are of, one after another
@@ -187,21 +189,19 @@ class Taken:
 
 class Nearest:
     """``i = argmax(|x @ rows.mH|)``: NEAREST in runtime/formula.h, for real ``x`` or
-    ``paired``, a complex one."""
+    ``paired``, a complex one.  ``double``: scored so, of numbers of the images."""
 
     #: 1: every row is looked at, -1: only those that may win, 0: whichever is faster.
     whole = 0
 
-    def __init__(self, rows: torch.Tensor, paired: bool) -> None:
+    def __init__(self, rows: torch.Tensor, paired: bool, double: bool) -> None:
         if len(rows) > ROWS:
             raise Unreadable("more rows than a float can name")
         self.complex, self.paired = rows.is_complex(), paired
         self.rows = torch.cat([rows.real, rows.imag], 1) if self.complex else rows
-        self.shape = (
-            "nearest complex"
-            if self.complex
-            else ("nearest paired" if paired else "nearest")
-        )
+        self.double = double
+        self.shape = NEAR[2 if self.complex else int(paired)]
+        self.shape += ", double" * double
         self._held: dict = {}
 
     def of(self) -> tuple[torch.Tensor, ...]:
@@ -218,8 +218,9 @@ class Nearest:
         if key not in self._held:
             lib = formula_library("cpu")
             rows, how = self.rows.contiguous(), (*self.rows.shape, 1 + self.complex)
-            made = torch.empty(lib.mrlang_cpu_formula_cones_size(*how))
-            given = rows.data_ptr(), *how, together, made.data_ptr()
+            dtype = torch.float64 if self.double else torch.float32
+            made = torch.empty(lib.mrlang_cpu_formula_cones_size(*how), dtype=dtype)
+            given = rows.data_ptr(), *how, together, self.double, made.data_ptr()
             cones = lib.mrlang_cpu_formula_cones(*given)
             self._held[key] = made.to(device), cones
         made, cones = self._held[key]
@@ -407,7 +408,7 @@ def _with_table(a, b) -> _Named | None:
         made = made.reshape((1,) * (a.dim() - 1) + (-1,))
         return a.like(made, None, shape, a.voxels, dtype)
     one = not a.voxels[-1] and a.re.numel() == a.shape[-1]
-    if not one or m.shape[1] < LONG:
+    if not one or m.shape[1] < (1 if a.nodes.double else LONG):
         return None
     if a.im is not None or m.is_complex():
         im = None if a.im is None else a.im.expand(a.re.shape)
@@ -1062,10 +1063,10 @@ def _(func, a, dim=None, keepdim=False):
         re, im = r.x
         x, rows = re.reshape(-1), r.rows
         im = n.add("const", value=torch.zeros(len(x))) if im is None else im
-        x, table = torch.cat([x, im.reshape(-1)]), Nearest(rows, True)
+        x, table = torch.cat([x, im.reshape(-1)]), Nearest(rows, True, n.double)
     elif isinstance(r, _Rows) and r.shape == "abs" and not r.shift.any():
         rows = r.turns if r.by is None else r.turns * r.by.reshape(-1, 1)
-        x, table = r.x, Nearest(rows, False)
+        x, table = r.x, Nearest(rows, False, n.double)
     if table is not None:
         made = n.summed(table, x).reshape(size)
     else:
@@ -1371,7 +1372,7 @@ def read(model, x: torch.Tensor) -> tuple[_Nodes, torch.Tensor]:
     ``(*voxels, contrasts)``, and the names of every contrast's real and imaginary
     part, -1 for none."""
     voxels = [(i,) for i in range(x.dim() - 1)] + [()]
-    nodes = _Nodes(tuple(x.shape[:-1]))
+    nodes = _Nodes(tuple(x.shape[:-1]), x.real.dtype == torch.float64)
     re, im = (
         (
             nodes.add("load", 0, torch.arange(x.shape[-1]), part).reshape(

@@ -124,12 +124,13 @@ inline void halve(const Signals &all, int32_t *which, int64_t count, int64_t hal
 /// halves, which takes N log N steps.  BlochSim's grouping takes the rows nearest to one and
 /// goes on with the rest, N^2 steps, and leaves out as many.  Returns whether cones hold: they
 /// are of rows of norm one.
-inline bool enclosed(const double *given, int64_t count, const Cones &c, bool together) {
+template <class T>
+inline bool enclosed(const double *given, int64_t count, const Cones<T> &c, bool together) {
   const int n = c.n;
-  const auto to = [](const float *p) { return const_cast<float *>(p); };
-  const auto put = [&](const float *of, int64_t i, int k, double v) {
-    to(of)[i / GROUP * GROUP * n + (together ? i % GROUP * n + k : int64_t(k) * GROUP + i % GROUP)] =
-        float(v);
+  const auto to = [](const T *p) { return const_cast<T *>(p); };
+  const auto put = [&](const T *of, int64_t i, int k, double v) {
+    to(of)[i / GROUP * GROUP * n +
+           (together ? i % GROUP * n + k : int64_t(k) * GROUP + i % GROUP)] = T(v);
   };
   std::vector<double> all(given, given + count * n);
   bool one = true;
@@ -178,11 +179,11 @@ inline bool enclosed(const double *given, int64_t count, const Cones &c, bool to
   }
 
   // Cone `i` of `cones` has `each` rows, but for the last one.
-  const auto enclose = [&](int64_t cones, int64_t each, const float *middles, float *reach) {
+  const auto enclose = [&](int64_t cones, int64_t each, const T *middles, T *reach) {
     const int64_t room = (cones + GROUP - 1) / GROUP * GROUP;
-    std::fill(to(middles), to(middles) + room * n, 0.f);
-    std::fill(reach, reach + room, 1.f);
-    std::fill(reach + room, reach + 2 * room, 0.f);
+    std::fill(to(middles), to(middles) + room * n, T(0));
+    std::fill(reach, reach + room, T(1));
+    std::fill(reach + room, reach + 2 * room, T(0));
 #pragma omp parallel for schedule(dynamic)
     for (int64_t i = 0; i < (one ? cones : 0); ++i) {
       const int64_t from = i * each, held = std::min(each, count - from);
@@ -190,20 +191,20 @@ inline bool enclosed(const double *given, int64_t count, const Cones &c, bool to
       middle(signals, &which[from], held, m.data());
       // Between what is kept, in the precision that it is kept in.
       for (int k = 0; k < n; ++k)
-        put(middles, i, k, m[k]), m[k] = float(m[k]);
+        put(middles, i, k, m[k]), m[k] = T(m[k]);
       double least = unit(m.data(), n);
       for (int64_t j = from; j < from + held; ++j) {
         for (int k = 0; k < n; ++k)
-          d[k] = float(signals[which[j]][k]);
+          d[k] = T(signals[which[j]][k]);
         double re, im;
         unit(d.data(), n);
         signals.inner(m.data(), d.data(), re, im);
         least = std::min(least, std::hypot(re, im));
       }
-      const double e = FLT_EPSILON;
+      const double e = Limits<T>::STEP;
       const double cosine = std::max(0.0, least * (1 - 2 * e));
-      reach[i] = float(cosine);
-      reach[room + i] = float(std::sqrt(1 - cosine * cosine) * (1 + 2 * e));
+      reach[i] = T(cosine);
+      reach[room + i] = T(std::sqrt(1 - cosine * cosine) * (1 + 2 * e));
     }
   };
   enclose(c.groups, GROUP, c.centres, to(c.reach));

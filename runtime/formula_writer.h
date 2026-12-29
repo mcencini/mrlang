@@ -621,7 +621,7 @@ private:
   /// a row, which starts with a copy of them, and nothing is written yet.
   bool lies(const Node &n) const {
     const int shape = sizes[4 * n.a + 2];
-    if (shape < NEAREST || inputs(n) > (shape == NEAREST ? 1 : 2) * WRITTEN)
+    if (shape < NEAREST || (shape < WIDE && inputs(n) > (shape == NEAREST ? 1 : 2) * WRITTEN))
       return false;
     const std::vector<int> &of = g.lists[n.b];
     return alone && !written &&
