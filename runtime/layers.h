@@ -358,8 +358,10 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms, bool ahead = fals
     case TANGENT:
       if (o.t > 0)
         v.tangent(static_cast<cx *>(out) + o.split, static_cast<cx *>(buffers[o.in[0]]) + o.split,
-                  o.t, o.lift, *o.layout, slot(o.result));
-      else if (o.result)
+                  o.t, o.lift, *o.layout, slot(o.result), o.part);
+      else if (o.part) // the derivative of nothing taken off is all of it
+        v.zero(static_cast<cx *>(out) + o.split, o.size);
+      if (o.t <= 0 && o.result)
         *o.result = 0;
       break;
     case MASK:

@@ -267,12 +267,15 @@ class ProximalBlock(nn.Module):
         native = isinstance(self._tape(state, normal), _tape.Native)
         return self.measures and native and self._spends()
 
-    def _advance(self, state, normal, last: bool, theirs=None, far=None, zeros=None):
+    def _advance(
+        self, state, normal, last: bool, theirs=None, far=None, zeros=None, reads=None
+    ):
         """``theirs``: given by who has all the steps and shows nobody a state
         between them, so its memory is the next step's, but for these arrays: what
         the caller gave to ``start``.  ``far``: a list of two numbers the tape adds
         to, see its ``moved``.  ``zeros``: the arrays of ``state`` that are zero, of
-        which those of the new one are left."""
+        which those of the new one are left.  ``reads``: the fields of the new state
+        whose values somebody reads, if not all."""
         t = self._tape(state, normal)
         t.far = far
         if zeros:
@@ -287,7 +290,7 @@ class ProximalBlock(nn.Module):
             lasting = [getattr(state, name) for name in self._lasting]
             kept = {id(v) for v in (*lasting, *theirs)}
             t.spent = {id(v) for v in arrays} - kept
-        made = t.finish((self.finish if last else self.iterate)(t, state))
+        made = t.finish((self.finish if last else self.iterate)(t, state), reads)
         if "k" not in made and hasattr(state, "k"):
             made["k"] = state.k + 1
         state = dataclasses.replace(state, **made)

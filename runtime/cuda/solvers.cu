@@ -254,7 +254,8 @@ template <class P, bool Pairs> __global__ void k_near(P pass, Grid grid, int64_t
 }
 
 /// See Cpu::tangent.  `parts`: the scalar's, or null.
-__global__ void k_tangent(cx *z, const cx *p, real t, real lift, Layout l, double *parts) {
+__global__ void k_tangent(cx *z, const cx *p, real t, real lift, Layout l, bool rest,
+                          double *parts) {
   __shared__ double shared[WIDTH];
   const int64_t n = l.kept[0] * l.kept[1];
   double sum = 0;
@@ -270,7 +271,9 @@ __global__ void k_tangent(cx *z, const cx *p, real t, real lift, Layout l, doubl
     const bool on = length > 0 && size > own;
     sum -= on ? by * d / length : real(0);
     d = on ? own / size * d / m : real(0);
-    m = on ? 1 - own / size : real(0);
+    m = on ? own / size : real(1);
+    d = rest ? -d : d;
+    m = rest ? m : 1 - m;
     JOINT(o, l) {
       cx a = p[at + o], b = z[at + o];
       z[at + o] = {m * b.x + d * a.x, m * b.y + d * a.y};
@@ -539,11 +542,12 @@ struct Cuda : Passes<Cuda> {
       }
     k_near<P, false><<<blocks(n), WIDTH, 0, stream>>>(pass, grid, n, parts);
   }
-  void tangent(void *z, void *point, double t, double lift, const Layout &l, int slot) {
+  void tangent(void *z, void *point, double t, double lift, const Layout &l, int slot,
+               bool rest = false) {
     if (slot >= 0) // a sum over another size may have filled more parts
       clear(slot, 1);
     k_tangent<<<blocks(l.kept[0] * l.kept[1]), WIDTH, 0, stream>>>(
-        c(z), c(point), real(t), real(lift), l, slot < 0 ? nullptr : at(slot));
+        c(z), c(point), real(t), real(lift), l, rest, slot < 0 ? nullptr : at(slot));
   }
   int low_rank(void *f, void *z, int rank, const int64_t *table, double t, void *room) {
     using Fn = const char *(*)(void *, int, const int64_t *, float, void *, void *);

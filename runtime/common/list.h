@@ -124,6 +124,7 @@ struct Node {
   Coefficient t = {};   // the threshold, or a solve's rho
   int point = NONE;     // TANGENT, MASK, BACK: the array where, and
   bool lifted = false;  // whether that is the shrinkage's result
+  bool rest = false;    // TANGENT: what that is applied to less its result
   int learned = NONE;   // DOT, TANGENT, BACK: the scalar whose gradient has
   double by = 0;        // the operation's number times this
   int start = NONE;     // SOLVE.  STEP: an array near the result, for who can use one
@@ -1334,6 +1335,10 @@ private:
         const bool second = s.kind == TANGENT && s.part;
         o.layout = second ? w.second : w.first;
         o.split = second || (s.kind == SHRINK && w.second) ? w.split : 0;
+        if (s.kind == TANGENT) { // its own entries
+          o.part = s.rest;
+          o.size = second ? o.size - w.split : w.second ? w.split : o.size;
+        }
         if (s.kind == SHRINK && w.second) {
           o.second = w.second;
           o.ratio = w.ratio;
@@ -1457,12 +1462,15 @@ public:
         inputs.push_back(v);
   }
 
-  /// The step itself.  It also returns what it keeps, `saved`; the inputs that
-  /// are `lent` lose their values.
-  Compiled *forward(const std::vector<Kept> &saved, const Flags &lent) const {
+  /// The step itself, of whose outputs somebody `reads` these.  It also returns what it
+  /// keeps, `saved`; the inputs that are `lent` lose their values.
+  Compiled *forward(const std::vector<Kept> &saved, const Flags &lent, const Flags &reads) const {
     Nodes all = nodes;
     std::vector<Shape> sizes = shapes;
-    std::vector<int> made = outputs;
+    std::vector<int> made;
+    for (std::size_t i = 0; i < outputs.size(); ++i)
+      if (reads.at(i))
+        made.push_back(outputs[i]);
     for (const Kept &k : saved) {
       int v = k.v;
       if (v == NONE) {
@@ -1616,8 +1624,9 @@ protected:
   }
 
   /// The derivative of a shrinkage or a clamping, its own transpose, applied to a sum.
-  /// `learned(back)` is told of what may have the threshold's gradient.
-  template <class F> int shrunk(const Node &n, Terms pull, F learned) {
+  /// `learned(back)` is told of what may have the threshold's gradient.  With `rest`
+  /// the sum less that, which needs no array beside the sum's.
+  template <class F> int shrunk(const Node &n, Terms pull, F learned, bool rest = false) {
     const int w = n.source[0].v;
     // An input is kept anyway; otherwise the result is, not another array.
     const bool lifted = std::find(step.inputs.begin(), step.inputs.end(), w) == step.inputs.end();
@@ -1627,6 +1636,7 @@ protected:
       const int out = back.out;
       back.part = part;
       back.lifted = lifted;
+      back.rest = rest;
       if (n.kind == SHRINK) {
         back.t = Coefficient{part ? step.whats[n.what].ratio : 1, {}} * n.t;
         learned(back);
@@ -1930,17 +1940,31 @@ inline void Transpose::operation(const Node &n, Terms terms, const Terms &duals)
 
 inline void Transpose::shrinkage(const Node &n, Terms pull, const Terms &duals) {
   const int w = n.source[0].v;
-  for (const Term &t : duals) // the dual is w less the result
-    pull.push_back({Coefficient{-1, {}} * t.c, t.v});
-  const int out = shrunk(n, joint(pull), [&](Node &back) {
+  const Coefficient minus{-1, {}};
+  append(pull, minus * duals); // the dual is w less the result
+  add(w, duals);
+  // Of u = (w less the result) the gradient is that of w less its derivative: one array.
+  Terms rest = to[w];
+  const bool dual = n.kind == SHRINK && std::all_of(pull.begin(), pull.end(), [&](const Term &t) {
+    const auto at = std::find_if(rest.begin(), rest.end(), [&](const Term &r) {
+      return r.v == t.v && r.c.factor == -t.c.factor && r.c.scalars == t.c.scalars;
+    });
+    if (at != rest.end())
+      rest.erase(at);
+    else
+      return false;
+    return true;
+  });
+  const auto learned = [&](Node &back) {
     if (moves(n.t)) {
-      back.by = back.t.factor;
+      back.by = dual ? -back.t.factor : back.t.factor;
       back.learned = step.learned[n.t.scalars[0]];
     }
-  });
-  pull = {{{}, out}};
-  append(pull, duals);
-  add(w, pull);
+  };
+  if (dual)
+    to[w] = std::move(rest);
+  const int out = shrunk(n, joint(dual ? minus * pull : pull), learned, dual);
+  add(w, {{{}, out}});
 }
 
 inline void Transpose::solve(const Node &n, const Terms &terms) {
