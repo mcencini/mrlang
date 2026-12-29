@@ -66,6 +66,34 @@ def _reference(samples, ref):
     return result
 
 
+def _controls(row, result, samples):
+    """Compare separately timed calls without entering them in the named set."""
+    controls = dict(row.get("controls", {}))
+    if "automatic" in row:
+        if "unforced" in controls:
+            raise ValueError("duplicate unforced control")
+        controls["unforced"] = row["automatic"]
+    output = {}
+    for name, control in controls.items():
+        if "reason" in control:
+            output[name] = {"reason": control["reason"]}
+            continue
+        times = control["ms"]
+        center = _median(times)
+        if len(times) < 2 or any(len(v) != len(times) for v in samples.values()):
+            raise ValueError("unmatched control rounds")
+        entry = dict(median_ms=center, vs_best_named=None)
+        if not result["problems"]:
+            entry["vs_best_named"] = center / result["best_ms"] - 1
+            ratios = [
+                a / b for a, b in zip(times, samples[result["selected"]], strict=True)
+            ]
+            entry["paired_vs_selected"] = statistics.median(ratios) - 1
+            entry["scatter_mad"] = _mad(ratios)
+        output[name] = entry
+    return output
+
+
 def evaluate(row):
     """Recompute all timing gaps from samples, ignoring any saved summaries."""
     if row["level"] != "plan" or row["decision"] == "forced":
@@ -115,6 +143,8 @@ def evaluate(row):
             picked_ms=trace["median_ms"][selected],
             picked_vs_best=trace["time_gap"],
         )
+    if "controls" in row or "automatic" in row:
+        result["controls"] = _controls(row, result, samples)
     if "reference" in row:
         result["handwritten"] = _reference(
             (
