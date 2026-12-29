@@ -50,6 +50,27 @@ inline std::vector<int64_t> cuts(const std::vector<int64_t> &between,
   return found;
 }
 
+/// Where a product is cut whatever kernels there are, so that no more than its `ends` lies
+/// in between: at the narrowest place between any two that hold more than that.  As one,
+/// two encodings one after the other would hold the images of all coils of the first.
+inline std::vector<int64_t> waists(const std::vector<int64_t> &between, int64_t ends) {
+  std::vector<int64_t> found;
+  std::size_t at = between.size(); // the narrowest since the last wide place
+  bool wide = false;
+  for (std::size_t i = 0; i < between.size(); ++i) {
+    if (between[i] <= ends) {
+      if (wide && (at == between.size() || between[i] < between[at]))
+        at = i;
+      continue;
+    }
+    if (at != between.size())
+      found.push_back(int64_t(at) + 1);
+    at = between.size();
+    wide = true;
+  }
+  return found;
+}
+
 } // namespace mrlang::pieces
 
 #endif

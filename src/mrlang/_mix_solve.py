@@ -1,0 +1,87 @@
+"""A private pointwise solve for one fixed dense Mix encoding on the CPU."""
+
+from __future__ import annotations
+
+import math
+
+import torch
+
+from ._autograd import live, tracked
+from ._linop import Mix, as_given
+
+
+def _tiles(shape, width):
+    """Coordinates of at most width positions, even for an expanded view."""
+    count = math.prod(shape)
+    for start in range(0, count, width):
+        at = torch.arange(start, min(start + width, count), device="cpu")
+        yield torch.unravel_index(at, shape)
+
+
+def shifted(
+    encoding: Mix, b: torch.Tensor, *, lam: float, tol: float = 1e-5, tile: int = 1024
+) -> torch.Tensor:
+    """Solve (A* A + lam I) x = b by small Cholesky solves in complex128.
+
+    At most tile vectors at once. Check each complex64 answer against the
+    original local equation at relative tolerance tol. No iterative fallback.
+    """
+    if type(encoding) is not Mix:  # noqa: E721
+        raise TypeError("expected a Mix encoding")
+    if (
+        encoding.packed
+        or encoding.places is not None
+        or encoding.runs
+        or encoding.mirrored
+        or getattr(encoding, "_rewritten", False)
+    ):
+        raise ValueError("need a fixed dense uncompressed Mix")
+    bounds = torch.finfo(torch.float32)
+    if type(lam) not in (int, float) or not bounds.tiny <= lam <= bounds.max:
+        raise ValueError("need a positive normal-range FP32 shift")
+    if type(tol) not in (int, float) or not 0 < tol < 1:
+        raise ValueError("relative tolerance must be between zero and one")
+    if isinstance(tile, bool) or not isinstance(tile, int) or tile < 1:
+        raise ValueError("need a positive integer tile")
+    w = as_given(encoding)
+    if tuple(b.shape) != encoding.ishape or not b.numel() or not w.numel():
+        raise ValueError("need a nonempty right side matching the input shape")
+    if live(encoding) or tracked(w) or tracked(b):
+        raise ValueError("need fixed inputs")
+    if (
+        w.dtype not in (torch.float32, torch.complex64)
+        or b.dtype != torch.complex64
+        or any(t.device.type != "cpu" or t.layout != torch.strided for t in (w, b))
+    ):
+        raise ValueError("need CPU FP32 weights and a complex64 right side")
+
+    # Trailing weight axes index matrices. All other image axes except the
+    # contraction index independent right sides sharing each factorization.
+    # The singleton axes keep both sets of coordinates nonempty.
+    matrices = w.movedim((0, 1), (-2, -1)).unsqueeze(-3)
+    places = matrices.shape[:-2]
+    rhs = b.movedim(encoding.axis, -1).unsqueeze(0).unsqueeze(-2)
+    shared = rhs.shape[: -len(places) - 1]
+    result = torch.empty_like(b, memory_format=torch.contiguous_format)
+    out = result.movedim(encoding.axis, -1).unsqueeze(0).unsqueeze(-2)
+    for pos in _tiles(places, tile):
+        a = matrices[pos].cdouble()
+        if not bool(torch.isfinite(a).all()):
+            raise FloatingPointError("nonfinite Mix matrix")
+        gram = a.mH @ a
+        gram.diagonal(dim1=-2, dim2=-1).add_(lam)
+        factor, info = torch.linalg.cholesky_ex(gram)
+        if bool(info.any()):
+            raise FloatingPointError("shifted Mix block failed Cholesky")
+        for group in _tiles(shared, tile // len(a)):
+            index = (*[i[:, None] for i in group], *pos)
+            target = rhs[index].permute(1, 2, 0).cdouble()
+            if not bool(torch.isfinite(target).all()):
+                raise FloatingPointError("nonfinite Mix right side")
+            solution = torch.cholesky_solve(target, factor).cfloat()
+            x = solution.cdouble()
+            residual = a.mH @ (a @ x) + lam * x - target
+            if not bool((residual.norm(dim=1) <= tol * target.norm(dim=1)).all()):
+                raise FloatingPointError("Mix block failed the original residual check")
+            out[index] = solution.permute(2, 0, 1)
+    return result

@@ -151,12 +151,47 @@ def cg(
     derivatives in ``b`` and ``lam`` are available for fixed linear operators.
     For complex images on the solve device, this also covers learned
     full-precision Multiply, Diagonal, Coils, Matrices and Mix weights in
-    recorded sums and products. Packed Mix requires a dense real triangle
-    and expands it for differentiation. Leading batch axes share the weights.
+    recorded sums and products. Packed Mix requires a real diagonal and
+    expands stored locations and triangles for differentiation. Leading
+    batch axes share the weights.
     Recording the gradient keeps intermediate factor images for every entry.
     These derivatives assume converged solves. Other trainable operators,
     callable normals and unshifted systems support first derivatives only.
+
+    For complex64 CPU inputs, torch.func.grad and torch.func.jvp support
+    the positive-shift systems above with default x0, device and precond.
+    Use leading batch axes directly. There is no vmap rule.
     """
+    if torch._C._are_functorch_transforms_active():
+        from ._func_cg import transformed
+
+        if x0 is not None or precond is not None or device is not None:
+            raise NotImplementedError(
+                "torch.func CG requires default start, preconditioner and device"
+            )
+        return transformed(normal, b, lam, iters=iters, tol=tol, check=check)
+    # no_grad does not disable forward AD. Use the same implicit tangent
+    # rule, dropping any reverse graph before returning to the caller.
+    fw = torch.autograd.forward_ad
+    if (
+        not torch.is_grad_enabled()
+        and fw._current_level >= 0
+        and fw._is_fwd_grad_enabled()
+        and isinstance(normal, LinearOperator)
+    ):
+        with torch.enable_grad():
+            result = cg(
+                normal,
+                b,
+                lam=lam,
+                x0=x0,
+                iters=iters,
+                tol=tol,
+                check=check,
+                precond=precond,
+                device=device,
+            )
+        return result.clone()
     given = plain(lam)
     tol = _above_rounding(tol, b, 1.0 if given else _NOISE)
     moves = torch.is_grad_enabled() and _moves(normal)
@@ -323,21 +358,12 @@ def _weighted_normal(normal):
             return None
         adjoint = isinstance(op, _Adjoint)
         factor = op.op if adjoint else op
-        if type(factor) is Mix:
-            if factor.packed and (
-                factor.places is not None or factor.weights.is_complex()
-            ):
-                return None
-        elif type(factor) is not Matrices and (
+        if type(factor) not in (Matrices, Mix) and (
             type(factor) not in (Multiply, Diagonal, Coils) or factor.pairs
         ):
             return None
         weight = factor.__dict__.get("_live")
-        if (
-            weight is None
-            or not weight.requires_grad
-            or factor.weights.dtype == torch.bfloat16
-        ):
+        if weight is None or factor.weights.dtype == torch.bfloat16:
             return None
         index = len(weights)
         weights.append(weight)

@@ -202,10 +202,21 @@ axis has zero exterior and the second wraps.
 ```
 
 At output point `p`, term `t` reads `x[p + offset[t]]` and multiplies it
-by `w[t,p]`. A rank-one weight tensor supplies `w[t]` everywhere. The
-adjoint gathers from `q = p - offset[t]` with the conjugate of `w[t,q]`.
-A term that crosses a zero boundary contributes nothing, even when a
-speculative in-bounds load would encounter a NaN. Ordered terms may repeat.
+by `w[t,p]`. A rank-one weight tensor supplies `w[t]` everywhere. On
+periodic and zero-exterior axes the adjoint gathers from
+`q = p - offset[t]` with the conjugate of `w[t,q]`. A term that crosses
+a zero boundary contributes nothing, even when a speculative in-bounds
+load would encounter a NaN. Ordered terms may repeat.
+
+The optional `clamp = array<i1: true, false>` in this example would
+extend the first and last row by their nearest endpoint. A clamped axis
+must have its periodic flag off. In the field adjoint a clamped endpoint
+can receive multiple contributions. For each shifted clamp axis the
+compiler finds the half-open interval of source coordinates mapping to
+the requested coordinate. Nested SCF loops sum over their Cartesian
+product, including the empty case, using the coefficient at each original
+point. This keeps the outer gather parallel and avoids scatter writes.
+A large offset can concentrate a whole axis of work at one endpoint.
 
 The verifier requires positive static extents, complete signed 64-bit offset
 vectors, one explicit boundary flag per axis, and f32 or f64 components.
@@ -213,7 +224,7 @@ Weights match either the field or its real component. Both directions use
 the same bounded displacement calculation as tile analysis. Each application
 generates one parallel Linalg gather with the term list expanded in its body.
 Code size therefore grows with the number of terms and axes. This lowering
-does not yet handle clamp preimages, channel mixing or dynamic shapes.
+does not yet handle channel mixing or dynamic shapes.
 
 Run `pytest compiler/test/test_stencil_lowering.py` with the compiler built.
 The CPU test compares generated forward, adjoint and normal products to
@@ -238,7 +249,8 @@ Applying `%j` to weight perturbations uses the forward gather. Applying
 its `mri.adjoint` to an output cotangent `y` gives each coefficient's
 contribution `conj(x[p + offset[t]]) * y[p]`. Real weights retain only
 the real part under the real inner product. Zero-exterior terms outside
-the grid contribute zero. A spatial coefficient receives its own value
+the grid contribute zero. Clamped axes use the forward clamped coordinate
+of the fixed field. A spatial coefficient receives its own value
 at each point. A shared coefficient sums across all grid axes. Duplicate
 offsets still represent distinct parameters.
 
@@ -249,5 +261,89 @@ The independent CPU test probes every weight basis vector through the
 forward reference and pairs its result with the cotangent. It covers
 real and complex coefficient domains, including real weights on a complex
 field, both weight layouts, and compositions of the derivative with
-its adjoint. The flag is explicit in the dialect. There is no automatic
-differentiation pass or frontend change here.
+its adjoint. The flag is explicit in the dialect.
+
+## Internal Python frontend
+
+In a development checkout with the CPU runtime, LLVM 18 and
+`mrlang-opt` built, enable `MRLANG_JIT=1`. The internal module accepts
+PyTorch CPU tensors and uses the existing runtime compiler and cache.
+For example, the following sum uses zero exterior vertically and wraps
+horizontally.
+
+```python
+import torch
+from mrlang._stencil import stencil
+
+x = torch.randn(3, 5, dtype=torch.complex64, requires_grad=True)
+w = torch.tensor([1.0, -0.5], requires_grad=True)
+offsets = [(-1, 0), (0, 1)]
+periodic = [False, True]
+y = stencil(x, w, offsets, periodic)
+dx, dw = torch.autograd.grad(y.abs().square().sum(), (x, w))
+back = stencil(y, w, offsets, periodic, adjoint=True)
+```
+
+Pass `clamp=[True, False]` to both calls to repeat the nearest row
+instead of using zero exterior on the first axis. Omitting `clamp` keeps
+the original boundary behavior on all axes.
+
+Weights have shape `(terms,)` or `(terms, *x.shape)`. Grid and weight
+shapes, types, offsets and boundary flags specialize the compiled form.
+Changing tensor values reuses that form. The three maps come from the
+real pairing `Re <y, A(w)x>`. Taking a derivative by the field applies the
+adjoint, and taking one by the weights emits the adjoint of `by_weights`.
+Forward-mode tangents sum the two bilinear terms. The module stays
+outside the public namespace and the solver planner.
+
+Run `pytest src/tests/test_stencil.py` with the compiler available. The
+tests enable JIT in an isolated cache, compare the emitted CPU loops to
+differentiable pointwise sums, and check first and second derivatives.
+
+## Differentiable finite differences
+
+The internal CPU helper `mrlang._differences.difference` uses one
+`mri.stencil` application per derivative. Supply the scheme, one positive
+finite spacing per grid axis and a boundary per axis (`periodic`, `zero`
+or `clamp`). Spacing may differ between axes and is constant along each
+axis. Negative axes follow Python indexing.
+
+| Axes | Scheme | Samples and weights before spacing |
+| --- | --- | --- |
+| `a` | `forward`, `backward` | Subtract adjacent samples at offsets (0, 1) or (−1, 0), higher minus lower. |
+| `a` | `central` | Subtract offset −1 from +1 and divide by two. |
+| `(a, a)` | `forward`, `backward`, `central` | Use (1, −2, 1) at consecutive offsets starting at 0, −2 or −1 respectively. |
+| `(a, b)` with distinct axes | Any of the three | Take the four products of the first derivative weights along a and b. |
+
+Divide by the spacing for every listed axis, including repeated axes.
+All offsets use the original field's exterior extension. This matters for
+one-sided second derivatives near a boundary, where extending an intermediate
+first derivative can produce a different result.
+
+```python
+import torch
+from mrlang._differences import difference
+
+x = torch.randn(4, 6, dtype=torch.complex64, requires_grad=True)
+h = torch.tensor([0.75, 2.0], requires_grad=True)
+c = torch.ones(x.shape, requires_grad=True)
+grid = dict(spacing=h, boundary=("clamp", "periodic"))
+mixed = difference(x, (0, 1), scheme="central", coefficient=c, **grid)
+dx, dh, dc = torch.autograd.grad(mixed.abs().square().sum(), (x, h, c))
+
+g = difference(x, 0, scheme="forward", **grid)
+flux = difference(g, 0, scheme="forward", **grid, coefficient=c, adjoint=True)
+```
+
+A scalar tensor or field-shaped coefficient multiplies the derivative
+at the output point. Its adjoint multiplies by the conjugate before
+applying the stencil adjoint. The example computes `D.H (c D x)` with a
+real face coefficient and zero flux at the last row. The coefficient
+multiplication is a separate PyTorch operation to avoid duplicating a
+whole field for each stencil term. Changing spacing changes the weight
+values of the same compiled form.
+
+Run `pytest src/tests/test_differences.py` with the CPU compiler and
+runtime available. Checks include physical polynomial derivatives, joint
+field, spacing and coefficient gradients, and comparison of periodic
+forward differences with `Gradient` and isotropic `TotalVariation`.

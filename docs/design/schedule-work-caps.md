@@ -26,3 +26,119 @@ In alike readout last N, two 128 MiB plans peaked at 258 and 498 MiB
 (hand 260 MiB). A workspace threshold alone cannot separate either
 pair. Record actual peaks separately from the estimate. The common
 240 MiB difference does not identify which allocation caused it.
+
+## What the 240 MiB difference measures
+
+Run `python -m bench.schedule_peak_parts` on each of the same three
+compressed exports. In each usable row compare an eligible plan with the
+lowest peak at **the same declared work**. Ignore singletons. Three plans
+exceeded their peers by more than 32 MiB. The neighboring columns use
+each neighbor's own equal-work peers. Units are MiB, in eligible export
+order, which need not be the order of timed rounds.
+
+| Export and normal | Previous excess | Excess | Next excess |
+|---|---:|---:|---:|
+| #440 256 alike, last, basis of 4 | 14.3125 | 252.0625 | 0 |
+| #448 256 partial slices, basis of 4 | 14.3125 | 240 | 0 |
+| #448 256 partial alike, readout last | 14.3125 | 240 | 0 |
+
+The previous plans used launches 4, 8 and 8 respectively. The affected
+plans used launches 8, images and launches 1. In readout last the same
+printed sequence of passes with launches 1 had peaks of 498 and 258 MiB
+in the short and given forms. The preceding 14.3125 MiB also occurred
+without a large spike in readout first. These observations motivate
+varying the preceding plan in a repeat. They do not prove carryover.
+
+The archive has no source commit in the run record or per-allocator
+measurements. For comparison, at 12dc1d1c the named non-plane paths in
+`runtime/cuda/lines/any.cu` request scratch from slot zero using
+`held(keep)`. For ordinary calls without accumulation, this corresponds
+to the non-plane estimate in `takes()`. The support library also allocates
+transform tables, which the scratch counter excludes. The inspected
+source cannot be identified as the exact historical binary.
+
+In `bench/schedule_times.py`, the reported peak is the incremental PyTorch
+high-water mark plus the positive part of the drop in **device-wide** free
+memory after subtracting the change in PyTorch reservations. A driver or
+another process can change the second term. Conversely, scratch released
+before the end snapshot can be invisible. Neither plan attribution nor
+the simultaneous peak of all allocations can be recovered from this sum.
+
+For a separate diagnostic on one isolated development card, call
+`y, reading = bench.schedule_peak_parts.measure(made._apply_native, x)`
+on each member of a pair and verify each output. Repeat in both orders
+and with the preceding plan omitted. Retain all readings. Compare
+`torch_peak`, `line_delta`, and `cached_delta` first. The signed
+`unexplained` remainder includes untracked library and device activity.
+If only that term jumps, a process-level allocation trace is needed to
+identify its owner. The diagnostic has CPU simulation tests only. It
+does not adjust any historical peak, runner or admission decision.
+
+## Comparing matching names on two builds
+
+Run `python -m bench.schedule_peak_pairs first.gz second.gz` with the
+#440 256 and #448 partial 256 archives from a7a5eec6, respectively.
+Match the case, label, run metadata except build, exact plan name and
+declared work. As above, omit invalid and uncertain rows. A common name
+does not establish that the generated binary or the card state was identical.
+
+Of 304 matches, 292 have identical peaks. Only two absolute differences
+exceed 32 MiB. Both have the same eligible predecessor name across builds.
+
+| Normal | Work MiB | #440 peak MiB | #448 peak MiB |
+|---|---:|---:|---:|
+| Alike readout last, short, launches 1 | 128 | 258 | 498 |
+| Alike last with basis 4, given, launches 8 | 4096 | 4862.0625 | 4610 |
+
+The 240 MiB change and the 252.0625 MiB change go in opposite directions.
+The other 240 MiB event (slices, images) has no exact match in #440.
+This evidence rules out an invariant surcharge for the two matched
+printed names across these runs. It cannot establish which allocation
+changed. The first-call planning issue in #504 concerns a separate path.
+These records were for named ways after a warmup.
+
+For a separate development experiment on a single isolated card, use
+`replay(event, runs, x, reference)` from the same module. Pass one
+reported event, a mapping from its two exact names to prepared
+`_apply_native` methods, the input and the handwritten output from that
+case. The three pairs are predecessor then target, target then predecessor,
+and target twice. Their positions rotate over three rounds. Keep the
+per-call readings and build identifier. Compare the second target of
+the control pair to the target immediately after its predecessor.
+The warmup in each meter call remains part of this test. Any missing
+name or incorrect image stops the comparison. The ordering was tested
+on CPU with a simulated meter only. No new card readings enter this table.
+
+## Separating process usage from device-wide readings
+
+For a separate diagnostic repeat with `nvidia-ml-py` available, a single
+visible whole GPU and matching process IDs in Python and the driver:
+
+```python
+from bench.schedule_peak_pairs import replay
+from bench.schedule_process_meter import process_meter
+
+with process_meter() as meter:
+    readings = replay(event, runs, x, reference, meter=meter)
+```
+
+The device is selected by UUID. The snapshots retain aggregate bytes
+for the caller and for other compute processes. No PID list is recorded.
+The existing peak formula and the signed driver and allocator deltas
+are unchanged. When the driver supplies both snapshots, the signed
+remainder from #500 splits into three quantities.
+
+* `own_unexplained` is this process's memory change less its PyTorch
+  reservation, line scratch and native cache changes.
+* `other_compute_delta` is the net change among other compute processes.
+* `device_unexplained` is the driver change less both process totals.
+
+A missing caller PID or unavailable byte count leaves the corresponding
+quantity unknown. Driver query errors stop the diagnostic. Snapshot reads
+are sequential and may be stale. Changes between reads, graphics contexts,
+shared allocations and driver accounting can all affect the remainder.
+These are endpoint differences. A transient allocation can disappear
+before the second snapshot. An allocation trace is still needed for
+ownership of short-lived peaks. The process split was tested with
+simulated counters, including three distinct sources of the same apparent
+240 MiB increase. No historical reading was reclassified.
