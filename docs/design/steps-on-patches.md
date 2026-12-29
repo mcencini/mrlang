@@ -81,8 +81,10 @@ says only where its groups lie. One thread, milliseconds, by hand / now, the sho
 | | step | gradient |
 | --- | --- | --- |
 | low rank, 5 x 64 x 160 x 160, blocks of 8 | 39.0 / 30.1 | |
-| the same, blocks of 4 | 50.3 / 34.3 | |
-| 10 contrasts, blocks of 8 | 110.6 / 92.6 | |
+| the same with 32 planes | | 49.8 / 41.1 |
+| the same, the grid shifted | | 43.2 / 49.7 |
+| the same, blocks of 4 | 50.3 / 34.3 | with 32 planes 50.2 / 43.3 |
+| 10 contrasts, blocks of 8 | 110.6 / 92.6 | with 32 planes 144.5 / 145.2 |
 | 100 frames x 192 x 192, blocks of 6 | 105.7 / 103.4 | |
 | 5 x 32 x 160 x 160, blocks of 5 with windows of 3 | 115.9 / 126.0 | |
 | similar, 5 x 16 x 48 x 48, 10 patches of 5, places known | 56.3 / 51.2 | 130.3 / 121.7 |
@@ -90,7 +92,8 @@ says only where its groups lie. One thread, milliseconds, by hand / now, the sho
 | the same, 6 patches of 3 | 28.8 / 31.6 | 62.8 / 63.2 |
 
 What made blocks faster is the order of reading: a group is asked for while the one beside it is
-read. Windows and very small patches are still 5 to 10 % slower. A thread holds 17 arrays of a
+read. Windows, very small patches and the
+gradient on a shifted grid are still 5 to 15 % slower. A thread holds 17 arrays of a
 group, 0.4 MiB for 5 contrasts and blocks of 8, where low rank held some columns before; similar
 patches hold half of what they did.
 
