@@ -2,6 +2,7 @@
 #include "any.cuh"
 #include "pair.cuh"
 #include "expand.cuh"
+#include "finished.cuh"
 
 #include <map>
 #include <memory>
@@ -26,6 +27,10 @@ MRLANG_KINDS(any_strided, mrlang_lines::AnyFalling<0>)
 MRLANG_KINDS(any_strided, mrlang_lines::AnyFalling<1>)
 MRLANG_KINDS(any_strided, mrlang_lines::AnyRising<0>)
 MRLANG_KINDS(any_strided, mrlang_lines::AnyRising<1>)
+MRLANG_KINDS(finished, mrlang_lines::AnyFinishing<0>)
+MRLANG_KINDS(finished, mrlang_lines::AnyFinishing<1>)
+MRLANG_KINDS(finished, mrlang_lines::AnyFinished<0>)
+MRLANG_KINDS(finished, mrlang_lines::AnyFinished<1>)
 MRLANG_KINDS(any_round, mrlang_lines::AnyRoundBetween<0>)
 MRLANG_KINDS(any_round, mrlang_lines::AnyRoundBetween<1>)
 MRLANG_KINDS(any_round, mrlang_lines::AnyShear<0>)
@@ -1287,7 +1292,10 @@ static bool listed(const std::vector<compose::Weight>& w, const compose::Triple&
 			*all[l->n++] = expanded(one, box, (size_t)images);
 			continue;
 #else
-			return false;
+			if (one.half < 0)
+				return false;
+
+			continue;	/* `Any::halved` */
 #endif
 		}
 
@@ -1949,6 +1957,72 @@ struct Any {
 		return told(given, &to->w);
 	}
 
+#ifndef MRLANG_LINES_LIBRARY
+	/* The one weight of a pass that is made where it is used, or null. */
+	static const compose::Weight* made_for(const compose::Pass& p)
+	{
+		for (const auto* all : { &p.load.weights, &p.store.weights })
+			for (const compose::Weight& w : *all)
+				if (w.made())
+					return &w;
+
+		return nullptr;
+	}
+
+	/* Its kernel and the matrices from the first place of the image `n` on. */
+	static Expansion expansion(const compose::Weight& w, const compose::Triple& n)
+	{
+		Expansion e = { (const cplx*)w.data, {}, {}, {} };
+
+		for (size_t d = 0; d < 3; d++) {
+
+			e.m[d] = (unsigned)w.kernel.m[d];
+			e.n[d] = ((nullptr == w.kernel.by[d]) && (d < 2)) ? 1 : (unsigned)n[d]; /* `half_of` */
+			e.by[d] = (nullptr == w.kernel.by[d]) ? nullptr : (const cplx*)w.kernel.by[d] + w.kernel.from[d] * w.kernel.m[d];
+		}
+
+		return e;
+	}
+
+	/* What a pass along AX multiplies the image by, which lies in the array of its part. */
+	template <int AX>
+	static Halved<AX> halved(const compose::Pass& p, const compose::Part& part, const cplx* work)
+	{
+		const compose::Weight& w = *made_for(p);
+		const compose::Triple& n = compose::holds_made(p.load) ? p.in : p.out;
+		const Expansion e = expansion(w, n);
+
+		return { work + part.arrays[(size_t)w.half].offset, e.by[AX], e.m[AX], (unsigned)n[AX], e.n[1 - AX], e.n[2], (w.number & 1u) };
+	}
+
+	/* The weights of passes `which` to `which + n` of a group along the axes that are not theirs. */
+	bool lay_halves(size_t which, size_t n, const compose::Group& group, cplx* work) const
+	{
+		bool ok = true;
+
+		for (int64_t i = 0; i < group.all(); i++) {
+
+			const compose::Part& part = plan.parts[(size_t)(group.first + i)];
+
+			for (size_t k = which; ok && (k < which + n); k++) {
+
+				const compose::Pass& p = part.passes[k];
+				const compose::Weight* const w = made_for(p);
+
+				if ((nullptr == w) || !w->lays)
+					continue;
+
+				const Expansion e = expansion(*w, compose::holds_made(p.load) ? p.in : p.out);
+				cplx* const to = work + i * plan.work + part.arrays[(size_t)w->half].offset;
+
+				ok = (0 == p.axis) ? lay_half<0>(e, to, stream()) : lay_half<1>(e, to, stream());
+			}
+		}
+
+		return ok;
+	}
+#endif
+
 	/* What moves a pair of images, and by what that changes or where its sums go. */
 	bool paired_by(const compose::Phase& by, Pairing* op) const
 	{
@@ -2439,9 +2513,11 @@ struct Any {
 		/* The first that goes to the second image in which some add up (`compose::beside`, `crossed`). */
 		const bool twice = group.times > 1;
 		const compose::Part& more = plan.parts[(size_t)group.first + (twice ? away : 0)];
+		const int64_t further = twice ? (int64_t)away * held : 0;
+		bool swapped = false;	/* `other` and `far`, below */
 		Side far[2];
 
-		if (!sides(more.passes[which + (twice ? second : 0)], more, src, dst, adds, work + (twice ? (int64_t)away * held : 0), strip, far))
+		if (!sides(more.passes[which + (twice ? second : 0)], more, src, dst, adds, work + further, strip, far))
 			return false;
 
 		/* Items that load one image follow each other. */
@@ -2452,6 +2528,7 @@ struct Any {
 
 			if (beside.one) {
 
+				swapped = true;
 				std::swap(other[0], far[0]);
 				std::swap(other[1], far[1]);
 				inner = (unsigned)group.items;
@@ -2511,6 +2588,36 @@ struct Any {
 			const size_t S = (0 == p.axis) ? d[1] * d[2] : d[2];
 			const size_t O = (0 == p.axis) ? d[2] : (size_t)P * d[2];
 			const Geom m = { d[2], S, O, S, O, in, out, p.forward ? 0u : 1u, p.forward ? 1u : 0u, p.centred ? 1u : 0u };
+
+#ifndef MRLANG_LINES_LIBRARY
+			/* The image meets weights that are made there. */
+			const auto finished = [&](auto axis, auto loads, size_t rows) {
+
+				constexpr int AX = decltype(axis)::value;
+				using Op = Finished<AX, decltype(loads)::value>;
+				const auto of = [&](const Side* ends, const compose::Pass& p, const compose::Part& part, int64_t from) {
+					return Op{ AnyLine<AX>{ ends[0], ends[1], d1, d2, scale, 0 }, halved<AX>(p, part, work + from), 0 };
+				};
+				const int64_t behind = ((group.items > 1) && !inside) ? held : 0;
+				const auto item = [&](const Side* ends) { return of(ends, next, after, behind); };
+				const auto time = [&](const Side* ends) { return of(ends, more.passes[which + (twice ? second : 0)], more, further); };
+				const Twice<Op> ops(many(of(side, p, part, 0), swapped ? time(other) : item(other), (twice && (0 == beside.each)) ? Beside{ (unsigned)group.times, (unsigned)group.items } : beside),
+					swapped ? item(far) : time(far), twice, beside.each);
+
+				return by_length(l, [&](auto l) { return launch_finished(m, l, ops, s, rows, p.forward, answer); });
+			};
+
+			if (compose::makes(p)) {
+
+				const std::integral_constant<int, 0> z;
+				const std::integral_constant<int, 1> y;
+
+				if (compose::holds_made(p.load))
+					return (0 == p.axis) ? finished(z, std::true_type{}, d[1]) : finished(y, std::true_type{}, d[0]);
+
+				return (0 == p.axis) ? finished(z, std::false_type{}, d[1]) : finished(y, std::false_type{}, d[0]);
+			}
+#endif
 
 			const auto strided = [&](auto op, size_t rows) {
 #ifdef MRLANG_LINES_LIBRARY
@@ -2858,6 +2965,9 @@ struct Any {
 			const int64_t n = 1;
 #else
 			const int64_t n = (IMAGES == way) ? compose::alongside(plan, plan.parts[(size_t)group.first], which, 1 << 15) : 1;
+
+			if (!lay_halves(which, (size_t)n, group, work))
+				return false;
 #endif
 			if (!run(which, group, src, dst, adds, work, strip, (which + (size_t)n == plan.parts[(size_t)group.first].passes.size()) ? last : Last{}, n))
 				return false;
@@ -4870,9 +4980,9 @@ static constexpr std::array<int64_t, 2> (*cut)(const compose::Triple&) = nullptr
 
 static compose::Limits limits_of(void)
 {
-	compose::Limits all = { MRLANG_ANY_MOST, MRLANG_LISTED, takes_length, takes_group, cut, !MRLANG_ANY_TABLES, !MRLANG_ANY_TABLES, MRLANG_ANY_TABLES, MRLANG_ANY_TABLES, !MRLANG_ANY_TABLES };
+	compose::Limits all = { MRLANG_ANY_MOST, MRLANG_LISTED, takes_length, takes_group, cut, !MRLANG_ANY_TABLES, !MRLANG_ANY_TABLES, MRLANG_ANY_TABLES, MRLANG_ANY_TABLES, true };
 
-	all.groups = all.listed = MRLANG_ANY_TABLES;
+	all.groups = all.listed = all.halves = MRLANG_ANY_TABLES;
 	return all;
 }
 
