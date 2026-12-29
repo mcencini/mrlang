@@ -581,12 +581,8 @@ def test_a_transform_takes_the_fold_beside_it(way, library, monkeypatch):
     lib, *_ = library
     card = lib._name.endswith("lines_on_host.so")
     coils, planes, short, long = 2, 6, (4, 2), (8, 6)
-    onto = torch.stack(
-        torch.meshgrid(
-            *(torch.arange(n) % k for n, k in zip(long, short)), indexing="ij"
-        ),
-        -1,
-    )
+    places = [torch.arange(n) % k for n, k in zip(long, short, strict=True)]
+    onto = torch.stack(torch.meshgrid(*places, indexing="ij"), -1)
     phases = torch.randn(*long, dtype=torch.complex64)
     maps = mr.Coils(
         torch.randn(coils, planes, *long, dtype=torch.complex64), (planes, *long)
