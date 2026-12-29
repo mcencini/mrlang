@@ -668,7 +668,7 @@ def _blockwise(function, x, t, block, axes, joint_axes) -> torch.Tensor:
     order = [d for d in range(len(cut)) if d not in inside] + inside
     parts = x.reshape(cut).permute(order)
     whole, first = parts.shape, len(cut) - len(inside)
-    # PyTorch takes a number of the processor for a card's array in most functions, not all.
+    # Most functions take a number of the processor for an array of a card, not all.
     t = t.to(x.device) if isinstance(t, torch.Tensor) else x.real.new_tensor(t)
     run = torch.vmap(lambda one: function(one, t), chunk_size=_BLOCKS_AT_ONCE)
     out = run(parts.flatten(0, first - 1)).reshape(whole)
