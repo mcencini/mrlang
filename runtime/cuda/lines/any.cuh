@@ -597,11 +597,14 @@ MRLANG_DEVICE bool by_weight(const List& w, const Make& make, const Run& run)
 	switch ((0 == w.n) ? (unsigned)compose::AS_IT_IS : (1 == w.n) ? w.f0.kind : ~0u) {
 	case compose::COMPLEX: run(make(std::integral_constant<unsigned, compose::COMPLEX>{})); return true;
 	case compose::COMPLEX + 1: run(make(std::integral_constant<unsigned, compose::COMPLEX + 1>{})); return true;
-	default:	/* for a measurement only: whatever else is stored stops the launch */
-#ifdef __CUDA_ARCH__
-		__trap();
-#endif
-		return false;
+	case compose::REALS: run(make(std::integral_constant<unsigned, compose::REALS>{})); return true;
+	case compose::BF16: run(make(std::integral_constant<unsigned, compose::BF16>{})); return true;
+	case compose::PAIRS: run(make(std::integral_constant<unsigned, compose::PAIRS>{})); return true;
+	case compose::PAIRS + 1: run(make(std::integral_constant<unsigned, compose::PAIRS + 1>{})); return true;
+	case compose::AS_IT_IS: run(make(std::integral_constant<unsigned, compose::AS_IT_IS>{})); return true;
+	case compose::SQUARES: run(make(std::integral_constant<unsigned, compose::SQUARES>{})); return true;
+	case compose::BF16_SQUARES: run(make(std::integral_constant<unsigned, compose::BF16_SQUARES>{})); return true;
+	default: return false;
 	}
 }
 
@@ -1410,12 +1413,8 @@ template <class W, class L, class Start>
 MRLANG_DEVICE bool known_weights(cplx* tile, Row Q, unsigned T, L l, Roots turns, unsigned filled, unsigned centred, unsigned live,
 		unsigned tid, unsigned nthreads, const Start& start, const W& op)
 {
-#ifdef __CUDA_ARCH__
-	if ((1 != op.w.n) || (compose::SQUARES != op.w.f0.kind))
-		__trap();
-#endif
-	there_and_back(tile, Q, T, l, turns, filled, centred, live, tid, nthreads, start, KnownWeighing<compose::SQUARES, W>{ op });
-	return true;
+	return by_weight(op.w, [&](auto known) { return KnownWeighing<decltype(known)::value, W>{ op }; },
+		[&](const auto& op) { there_and_back(tile, Q, T, l, turns, filled, centred, live, tid, nthreads, start, op); });
 }
 
 template <class L, class Start>
@@ -1429,7 +1428,12 @@ template <class L, class Start>
 MRLANG_DEVICE bool known_round(cplx* tile, Row Q, unsigned T, L l, Roots turns, unsigned filled, unsigned centred, unsigned live,
 		unsigned tid, unsigned nthreads, const Start& start, const Unscaled& op)
 {
-	return known_weights(tile, Q, T, l, turns, filled, centred, live, tid, nthreads, start, op);
+#ifdef __CUDA_ARCH__
+	if ((1 != op.w.n) || (compose::SQUARES != op.w.f0.kind))
+		__trap();	/* for a measurement only: the planes of whatever else is stored stop the launch */
+#endif
+	there_and_back(tile, Q, T, l, turns, filled, centred, live, tid, nthreads, start, KnownWeighing<compose::SQUARES, Unscaled>{ op });
+	return true;
 }
 
 /* A place of a line along axis AX (`Frequency` for the last one). */
@@ -2249,7 +2253,15 @@ struct OwnWeight {
 template <class Run>
 MRLANG_DEVICE void with_own(const List& w, unsigned coil, const Run& run)
 {
-	by_weight(w, [&](auto known) { return OwnWeight<decltype(known)::value>{ w, coil }; }, run);
+	switch ((1 == w.n) ? w.f0.kind : ~0u) {
+	case compose::COMPLEX: run(OwnWeight<compose::COMPLEX>{ w, coil }); return;
+	case compose::COMPLEX + 1: run(OwnWeight<compose::COMPLEX + 1>{ w, coil }); return;
+	default:
+#ifdef __CUDA_ARCH__
+		__trap();
+#endif
+		return;
+	}
 }
 
 /* `plane_kernel` of plane.cuh for weights that a list names: all blocks of a launch run at the
