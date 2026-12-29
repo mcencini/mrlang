@@ -70,11 +70,15 @@ voxel's number by the sizes of an image took as long as 1000 rows.
 The fewer registers a program needs, the more voxels are on a card at a time. Two rules keep
 them few. Of the numbers a step needs, the one that takes the most steps to come to is
 worked out first: a long sum then adds up as it goes, and its terms do not wait for each other.
-And beside a table's rows it costs nothing to read an image again, so what was read is not
-kept for long (`read_again`). The regression with 10 complex contrasts needs
-24 registers a voxel, and 42 with its gradient, where all that is read would take 20 alone.
+And what was read may be read again, so it takes no register during a table's rows. That tells
+how few registers there may be (`read_again`). With that number the steps are laid out once more,
+and what was read stays as long as there is room: what is needed last goes first (`keep`, Belady's
+rule), and up to four readings follow each other, for which a card waits once (`together`). The
+regression with 10 complex contrasts needs 28 registers a voxel, and 42 with its gradient, where
+all that is read would take 20 alone.
 What a step gives may lie where its inputs were (`LATE`). Beside very many rows even the other
-steps cost nothing: where it saves registers, what is needed later is worked out again after them.
+steps cost little: where it saves enough registers (`cost`), what is needed later is worked out
+again after them.
 
 `tools.PERK` is written this way ([perk.md](perk.md)).
 

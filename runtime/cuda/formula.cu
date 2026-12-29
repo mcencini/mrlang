@@ -162,8 +162,8 @@ __device__ __forceinline__ void gather(const float (&by)[V][N], const float *row
 /// A step with a table, N rows at a time.  The T threads of the block first copy some rows
 /// to `stage`, in shared memory (as BlochSim's kernels do, src/blochsim/_perk_kernels.hpp):
 /// the registers of the voxels leave little of the cache, which is the same memory.
-/// `at(r, v)`: register r of voxel v of this thread.  `four`: the first value to keep.  OUT, MORE: see `Sums`.  STAGED: they
-/// fit there, always.
+/// `at(r, v)`: register r of voxel v of this thread.  `four`: the first value to keep.  OUT, MORE:
+/// see `Sums`.  STAGED: they fit there, always.
 template <int SHAPE, int T, int V, int N, int OUT, int MORE, bool STAGED, class At>
 __device__ __forceinline__ void rows(const Table &q, int kind, int from, int to, int four,
                                      float *stage, At at) {
@@ -175,7 +175,8 @@ __device__ __forceinline__ void rows(const Table &q, int kind, int from, int to,
   kind = N > SOME ? int(VALUES) : kind & 3; // told apart when this is compiled
   const int first = kind == BACK ? D : P;
   // Behind the numbers of one input or output after another are those of one row after another.
-  const float *const turns = q.turns + D * q.turns_input, *const weight = q.weight + P * q.weight_output;
+  const float *const turns = q.turns + D * q.turns_input, *const weight =
+                                                              q.weight + P * q.weight_output;
   const Rows all{q.turns,       q.shift,         q.weight,
                  kind == BACK ? turns : weight,  weight + behind,
                  q.turns_input, q.weight_output, kind == BACK ? high : wide, wide};
@@ -215,7 +216,8 @@ __device__ __forceinline__ void rows(const Table &q, int kind, int from, int to,
           shaped<SHAPE>(angle[v][j], angle[v][j], slope);
           by[v][j] = kind == VALUES ? angle[v][j] : by[v][j] * slope;
         }
-      const float *const one = some.first + f * some.wide, *const two = some.values + f * some.values_wide;
+      const float *const one = some.first + f * some.wide, *const two =
+                                                               some.values + f * some.values_wide;
       if constexpr (OUT != 0) {
         gather(sums.first, by, one, some.wide);
         if (MORE && also)
@@ -241,21 +243,22 @@ __device__ __forceinline__ void rows(const Table &q, int kind, int from, int to,
       const int count = all_rows - f < held ? all_rows - f : held, each = count / 4;
       const int one = columns * each, two = one + all.wide * each;
       __syncthreads(); // nobody reads the last ones any more
-      staged<T>(stage, 4 * (two + (also && kind == BACK ? late * each : 0)), [&](int i, int &place) {
-        if (i >= one) {
-          const bool value = i >= two;
-          const int j = 4 * (i - (value ? two : one)), w = value ? wide : all.wide;
-          place = (value ? ends : columns) * held + j;
-          const float *const row = (value ? all.values : all.first) + int64_t(f) * w;
-          return value && MORE == 4 ? row + j / 4 * int64_t(wide) : row + j;
-        }
-        const int c = i / each, j = 4 * (i - c * each);
-        place = c * held + j;
-        return (c == 0   ? q.shift
-                : c <= D ? q.turns + (c - 1) * q.turns_input
-                         : q.weight + (c - 1 - D) * q.weight_output) +
-               f + j;
-      });
+      staged<T>(stage, 4 * (two + (also && kind == BACK ? late * each : 0)),
+                [&](int i, int &place) {
+                  if (i >= one) {
+                    const bool value = i >= two;
+                    const int j = 4 * (i - (value ? two : one)), w = value ? wide : all.wide;
+                    place = (value ? ends : columns) * held + j;
+                    const float *const row = (value ? all.values : all.first) + int64_t(f) * w;
+                    return value && MORE == 4 ? row + j / 4 * int64_t(wide) : row + j;
+                  }
+                  const int c = i / each, j = 4 * (i - c * each);
+                  place = c * held + j;
+                  return (c == 0   ? q.shift
+                          : c <= D ? q.turns + (c - 1) * q.turns_input
+                                   : q.weight + (c - 1 - D) * q.weight_output) +
+                         f + j;
+                });
       __syncthreads();
       add_rows(some, count);
     }
@@ -344,8 +347,9 @@ __global__ void __launch_bounds__(T, together(V, ROOM)) k_formula(Card q) {
   const auto held = [mine = room + threadIdx.x](int r, int v) -> float & {
     return mine[(r * V + v) * T];
   };
+  Words next = q.steps[0]; // asked for while the step before is done
   for (int s = 0; s < q.count; ++s) {
-    const Words w = q.steps[s];
+    const Words w = next;
     const unsigned to = w.op_to >> 16, ia = w.a_b & 0xffff, ib = w.a_b >> 16, ic = w.c & 0xffff;
     const float k = as_float(w.k);
     const unsigned op = w.op_to & 0xffff;
@@ -365,24 +369,52 @@ __global__ void __launch_bounds__(T, together(V, ROOM)) k_formula(Card q) {
           rows<EXPONENTIAL, T, V, ROOM>(t, kind, from, into, four, stage, held);
         else
           rows<POSITIVE, T, V, ROOM>(t, kind, from, into, four, stage, held);
+        if (s + 1 < q.count)
+          next = q.steps[s + 1]; // which takes no registers during the rows
         continue;
       }
+    if (s + 1 < q.count)
+      next = q.steps[s + 1];
     if (op == LOAD || op == STORE) {
-      const Place &p = q.places[op == LOAD ? ia : ib];
-      float *there[V], now[V]; // all are asked for before the first is waited for
-#pragma unroll
-      for (int v = 0; v < V; ++v) {
-        // Beside many rows this is nothing, and would else take registers during them.
-        const Voxel mine = SHAPE == NONE ? only : Voxel(q, first + v * T);
-        there[v] = mine.number < q.voxels ? mine.in(p) : nullptr;
-        now[v] = there[v] && (op == LOAD || p.adds) ? *there[v] : 0.f;
-      }
+      // Beside many rows this is nothing, and would else take registers during them.
+      Voxel mine[V];
 #pragma unroll
       for (int v = 0; v < V; ++v)
-        if (op == LOAD)
-          held(to, v) = now[v];
-        else if (there[v])
-          *there[v] = now[v] + held(ia, v);
+        mine[v] = SHAPE == NONE ? only : Voxel(q, first + v * T);
+      if (op == STORE) {
+        const Place &p = q.places[ib];
+#pragma unroll
+        for (int v = 0; v < V; ++v)
+          if (mine[v].number < q.voxels) {
+            float *const there = mine[v].in(p);
+            *there = p.adds ? *there + held(ia, v) : held(ia, v);
+          }
+        continue;
+      }
+      // Of readings that follow each other all are asked for before the first is waited for.
+      constexpr int SOME = SHAPE == NONE ? 1 : 4;
+      unsigned into[SOME];
+      float now[SOME][V];
+      int some = 0;
+      Words one = w;
+#pragma unroll
+      for (int i = 0; i < SOME; ++i)
+        if (some == i &&
+            (i == 0 || (s + i < q.count && ((one = q.steps[s + i]).op_to & 0xffff) == LOAD))) {
+          const Place &p = q.places[one.a_b & 0xffff];
+          into[i] = one.op_to >> 16, ++some;
+#pragma unroll
+          for (int v = 0; v < V; ++v)
+            now[i][v] = mine[v].number < q.voxels ? *mine[v].in(p) : 0.f;
+        }
+#pragma unroll
+      for (int i = 0; i < SOME; ++i)
+        if (i < some)
+#pragma unroll
+          for (int v = 0; v < V; ++v)
+            held(into[i], v) = now[i][v];
+      if (some > 1 && (s += some - 1) + 1 < q.count)
+        next = q.steps[s + 1];
       continue;
     }
 #pragma unroll
@@ -431,9 +463,11 @@ __global__ void __launch_bounds__(T, together(V, ROOM)) k_formula(Card q) {
   }
 }
 
-template <int T, int V, int SHAPE, int ROOM> void launch_with(const Card &q, int stage, cudaStream_t stream) {
+template <int T, int V, int SHAPE, int ROOM>
+void launch_with(const Card &q, int stage, cudaStream_t stream) {
   const unsigned blocks = unsigned((q.voxels + T * V - 1) / (T * V));
-  k_formula<T, V, SHAPE, ROOM><<<blocks, T, sizeof(float) * (T * V * q.registers + stage), stream>>>(q);
+  k_formula<T, V, SHAPE, ROOM>
+      <<<blocks, T, sizeof(float) * (T * V * q.registers + stage), stream>>>(q);
 }
 
 /// Axes whose voxels follow each other in every array become one.
@@ -460,7 +494,8 @@ void brief(Card &q, const Place *places, int64_t count) {
 /// As many threads as have room beside the `stage` numbers of a table; false where not even
 /// 32 have, or 8 with a table, whose rows take the most time and are read by all threads at
 /// once.
-template <int SHAPE> bool launched(const Card &q, [[maybe_unused]] int room, int stage, cudaStream_t stream) {
+template <int SHAPE>
+bool launched(const Card &q, [[maybe_unused]] int room, int stage, cudaStream_t stream) {
   if (SHAPE != NONE && (TILE / 4 - stage) / q.registers < 128)
     stage = BLOCK;
   const int fit = (TILE / 4 - stage) / q.registers;
