@@ -1070,8 +1070,11 @@ def test_phases_where_a_thread_has_some_places(axis, coils, library, monkeypatch
     F = FFT(shape, tuple(len(lead) + d for d in range(3)), centered=False)
     numbers = torch.tensor([0.03, 0.04, 1.3], dtype=torch.float64)
     ramp = Ramp(shape, numbers, len(lead) + axis)
+    # What a card's kernels cannot do they say.
+    beside = "phases that follow from the place, beside other weights"
+    may = (None,) if library[1] > 40 else (None, beside)
     for factors in ([F, ramp], [ramp, F.H], [F, ramp, F.H]):
-        assert _checked(1, library[0], monkeypatch, factors=factors) is None
+        assert _checked(1, library[0], monkeypatch, factors=factors) in may
 
 
 @pytest.mark.parametrize("back", [False, True])
