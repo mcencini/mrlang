@@ -129,6 +129,27 @@ def test_slow_loads_and_lost_arithmetic_are_faults():
     assert len(machine_code.faults(now, now | {"float": 2})) == 1
 
 
+PTXAS = """
+ptxas info    : Compiling entry function 'pass_kernel' for 'sm_86'
+ptxas info    : Function properties for pass_kernel
+    344 bytes stack frame, 16 bytes spill stores, 24 bytes spill loads
+ptxas info    : Used 62 registers, used 1 barriers, 440 bytes cmem[0]
+"""
+
+
+def test_registers_that_spill_or_leave_room_for_fewer_blocks_are_faults():
+    import machine_code
+
+    found = machine_code.reported(PTXAS)
+    assert found == {"pass_kernel": {"registers": 62, "spill": 16}}
+    now = dict.fromkeys(machine_code.KINDS, 0) | found["pass_kernel"]
+    assert len(machine_code.faults(now, None)) == 1
+    assert not machine_code.faults(now, now)
+    assert not machine_code.faults(now, now | {"registers": 57})  # of eight, as many
+    assert len(machine_code.faults(now, now | {"registers": 32})) == 1
+    assert len(machine_code.faults(now, now | {"registers": 32, "spill": 8})) == 2
+
+
 def test_a_volume_short_of_lines_along_one_axis_only_is_slices():
     """Every place of the first axis is an image of its own then, as it lies: no
     transform along that axis, and no turning of the maps."""
