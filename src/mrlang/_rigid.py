@@ -128,8 +128,9 @@ def _split(rotation: torch.Tensor) -> torch.Tensor:
                 for m in shears[shear + 1 :]:
                     after = m @ after
                 axis = SHEAR_AXES[shear]
-                one = after.expand_as(rotation)[..., :, axis, None] * (
-                    before.expand_as(rotation)[..., column, None, :]
+                one = (
+                    after.expand_as(rotation)[..., :, axis, None]
+                    * (before.expand_as(rotation)[..., column, None, :])
                 )
                 columns.append(one.flatten(-2))
             back = torch.linalg.pinv(torch.stack(columns, -1))
@@ -810,6 +811,7 @@ class _ShotLines(LinearOperator):
     def __init__(self, maps, shots, grid, basis, weights, still) -> None:
         self.maps, self.shots = maps, shots
         self._factor: list = []  # the maps in the shots' products, made once
+        self._ways: dict = {}  # which way shots alike go (`_taken`)
         self.grid, self.basis, self.weights = grid, basis, weights
         self.still = still  # the phase that moves with the object, out of the maps
         self.count = sum(s["row"].numel() for s in shots)
@@ -949,7 +951,10 @@ class _ShotLines(LinearOperator):
         if way != SPREAD and self.still is not None:
             image.mul_(self.still.conj())
         A = self._products(s)[way]
-        if way == READ:
+        ends = {READ: (image, lines), SPREAD: (lines, image)}.get(way, (image, image))
+        if (passes := self._taken(s, way)) is not None and self._ran(passes, *ends):
+            pass
+        elif way == READ:
             if not (_written(A, image, lines) or self._passed(s, way, image, lines)):
                 self._plainly(s, image, lines)
         elif way == SPREAD:
@@ -963,13 +968,56 @@ class _ShotLines(LinearOperator):
         if way != READ and self.still is not None:
             image.mul_(self.still)
 
+    def _by_passes(self, s: int, way: int) -> LinearOperator:
+        """``_products`` in factors that the general passes take."""
+        A = _line_passes(*self._factor[0], *self.shots[s]["uncentred"])
+        return (A, A.H, A.H @ A)[way]
+
+    def _taken(self, s: int, way: int) -> _composed.Composed | None:
+        """The way through shot ``s`` that a trial found faster than its kernel
+        (``_composed.chosen``), or None.  The first shot of a kind is timed for all:
+        as many coils and planes, and as many lines up to a factor of two."""
+        t, device = self.shots[s], self.maps.device
+        taken = t.setdefault("taken", {})
+        if (way, device) in taken:
+            return taken[way, device]
+        taken[way, device] = found = None
+        across = t["uncentred"][2]
+        planes = None if across is None else len(across)
+        kind = way, device, planes, t["row"].numel().bit_length()
+        name = self._ways.get(kind)
+        if name is None:
+            op = self._products(s)[way]
+            op._given, op._in_lines, op._whole = self._by_passes(s, way), True, True
+            op._spends = way == NORMAL
+            found = _composed.chosen(op, device, torch.complex64)
+            told = op._kept.get(("choice", device), {})
+            name = _composed.PARTS if found is None else told.get("selected") or ""
+            self._ways[kind] = name
+        elif name != _composed.PARTS:
+            given = self._by_passes(s, way)
+            made = name.removeprefix("given: ") or None
+            found = _composed.composed(given, device, made)
+        taken[way, device] = found if isinstance(found, _composed.Composed) else None
+        return taken[way, device]
+
+    @staticmethod
+    def _ran(passes: _composed.Composed, x: torch.Tensor, out: torch.Tensor) -> bool:
+        """``out`` from ``x`` by passes, or False where the lines of a shot would have
+        to be copied out of all lines for them."""
+        if x.data_ptr() == out.data_ptr():
+            out.copy_(passes._apply_native(x).view(out.shape))
+        elif x.is_contiguous() and out.is_contiguous():
+            passes._apply_native(x, out)
+        else:
+            return x.is_cuda and passes.runs_apart(x, out)
+        return True
+
     def _passed(self, s: int, way: int, x: torch.Tensor, out: torch.Tensor) -> bool:
         """The same by the general passes, for sizes that no kernel takes."""
         held = self.shots[s].setdefault("passes", {})
         if (way, x.device) not in held:
-            A = _line_passes(*self._factor[0], *self.shots[s]["uncentred"])
-            A = (A, A.H, A.H @ A)[way]
-            held[way, x.device] = _composed.composed(A, x.device)
+            held[way, x.device] = _composed.composed(self._by_passes(s, way), x.device)
         found = held[way, x.device]
         if isinstance(found, str):
             return False

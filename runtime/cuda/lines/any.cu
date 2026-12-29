@@ -5154,6 +5154,23 @@ extern "C" void mrlang_lines_any_given(void* any, const double* numbers, int64_t
 	a.spends = 0 != spends;
 }
 
+/* How many images `any` reads and writes, and whether each may lie at an address of its own
+ * (`mrlang_lines_any_images`) in every way that a run may go: nothing is cleared or kept in the
+ * output as a whole, and no plane is found by a distance from the first.  On a processor threads
+ * add up in outputs of their own, and most ways want the images together. */
+extern "C" int mrlang_lines_any_apart(const void* any, int64_t* images)
+{
+	const Any& a = *static_cast<const Any*>(any);
+
+	images[0] = a.plan.inputs;
+	images[1] = a.plan.outputs;
+#ifdef MRLANG_LINES_LIBRARY
+	return 0;
+#else
+	return !a.plan.clears && (a.plan.lodged < 0) && a.planes.empty() && !a.strip.any();
+#endif
+}
+
 /* Likewise where the images lie that are read, written and kept (`Any::from`), one address each or
  * none at all, and where the sums of pairs go.  0: the passes keep something else. */
 extern "C" int mrlang_lines_any_images(void* any, void* const* from, void* const* onto, void* const* hold, int64_t kept, double* found)

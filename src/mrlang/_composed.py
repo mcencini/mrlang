@@ -594,6 +594,7 @@ def _entries(lib):
     lib.mrlang_lines_any_given.restype = None
     lib.mrlang_lines_any_images.argtypes = [*[place] * 4, count, place]
     lib.mrlang_lines_any_drop.restype = None
+    lib.mrlang_lines_any_apart.argtypes = [place, place]
     return lib
 
 
@@ -637,12 +638,36 @@ class Composed(LinearOperator):
         """
 
         def listed(images):
+            if images is None:  # one after the other again
+                return None
             at = [None if v is None else v.data_ptr() for v in images]
             return (ctypes.c_void_p * len(at))(*at)
 
         sums = None if found is None else found.data_ptr()
         given = listed(load), listed(add), listed(work), len(work), sums
         return bool(self._lib.mrlang_lines_any_images(self._passes.at, *given))
+
+    def runs_apart(self, x: torch.Tensor, out: torch.Tensor) -> bool:
+        """``out`` from ``x``, of which either may be images that lie apart, such as the
+        lines of one shot in every coil's among those of all shots: nothing is copied.
+        False, and nothing done, where these passes want them together."""
+        many = (ctypes.c_int64 * 2)()
+        if not self._lib.mrlang_lines_any_apart(self._passes.at, many):
+            return False
+        ends = []
+        for t, n in zip((x, out), many, strict=True):
+            if t.is_contiguous():
+                ends.append([t.view(-1)[k * (t.numel() // n) :] for k in range(n)])
+            elif t.shape[0] == n and t[0].is_contiguous():
+                ends.append(list(t))
+            else:
+                return False
+        self.between(*ends, ())
+        try:
+            self._apply_native(ends[0][0], ends[1][0])
+        finally:
+            self.between(None, None, ())
+        return True
 
     def counted(self) -> list[_counts.Pass] | None:
         """What each launch on a card reads, writes and transforms, and how much of
@@ -1035,7 +1060,9 @@ def _taken(
             told.update(selected=None, decision="formula")  # `told` finds its name
             return passes
     listed = _every_way(op, device, lacking=False)
-    held = {n: 8 * w.work for n, w in listed.items() if isinstance(w, Composed)}
+    # What the kernels write over their input and passes do not is an array more.
+    more = end if op.__dict__.get("_spends") else 0
+    held = {n: 8 * w.work + more for n, w in listed.items() if isinstance(w, Composed)}
     if card is not None and parts is not None and _choices.tries():
         times = {n: seconds(listed[n]) for n in held}
         if _held_back(times, held, most, room // 4):
