@@ -6,7 +6,7 @@ import math
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _native, _stream, _tape
+from mrlang import _native, _solvers, _stream, _tape
 from test_generalized_variation import problem
 from test_one_array import cards  # noqa: F401
 
@@ -177,6 +177,31 @@ def test_the_gradient_of_a_fixed_point_from_halves(device, monkeypatch):
     monkeypatch.setattr(_tape, "_HALVED", 0)
     monkeypatch.setattr(_stream, "_LARGE", 0)
     assert 0 < rel(gradient(True), gradient(False)) < 3e-3
+
+
+@pytest.mark.parametrize("name", ["tv", "tgv"])
+def test_the_gradient_of_admm_solves_in_halves(name, monkeypatch):
+    """The linear solve behind it wants the image alone, unless a weight learns."""
+    seen, own = [], _solvers._run_admm
+
+    def run(*args, **how):
+        seen.append(how.get("image_only", False))
+        return own(*args, **how)
+
+    monkeypatch.setattr(_solvers, "_run_admm", run)
+    normal, b = problem((18, 12, 14))
+
+    def gradient(halves, learns=False):
+        monkeypatch.setenv("MRLANG_HALVES", str(int(halves)))
+        g, w = b.clone().requires_grad_(), torch.tensor(1.0, requires_grad=learns)
+        x = mr.admm(normal, g, PRIORS[name](w), iters=60, cg_drop=0)
+        seen.clear()
+        x.abs().square().sum().backward()
+        return g.grad
+
+    want = gradient(False)
+    assert 0 < rel(gradient(True), want) < 3e-3 and seen == [True]
+    assert rel(gradient(True, True), want) < 3e-3 and seen == [False]
 
 
 def test_a_card_makes_the_same_halves(cards, monkeypatch):  # noqa: F811
