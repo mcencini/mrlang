@@ -185,14 +185,20 @@ __device__ __forceinline__ void every(const Cones &c, float *stage, int room, X 
         __syncthreads();
         d = stage;
       }
-      for (int a = 0; a < here; ++a, d += n)
+      for (int a = 0; a < here; ++a, d += n) {
+        float value[V];
+        bool found = false; // of hardly any row: one branch for all voxels passes it over
 #pragma unroll
-        for (int v = 0; v < V; ++v) {
-          const float value = s[v].template score<PARTS>(d);
-          const int32_t at = int32_t(start + a);
-          if (value > best[v] || (value == best[v] && c.order[at] < c.order[place[v]]))
-            best[v] = value, place[v] = at;
-        }
+        for (int v = 0; v < V; ++v)
+          value[v] = s[v].template score<PARTS>(d), found |= value[v] >= best[v];
+        if (!found)
+          continue;
+        const int32_t at = int32_t(start + a);
+#pragma unroll
+        for (int v = 0; v < V; ++v)
+          if (value[v] > best[v] || (value[v] == best[v] && c.order[at] < c.order[place[v]]))
+            best[v] = value[v], place[v] = at;
+      }
     }
 #pragma unroll
     for (int v = 0; v < V; ++v)
