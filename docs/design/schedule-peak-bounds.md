@@ -18,6 +18,11 @@ At equality either outcome is possible, except that the rules always
 fit. Enumerate every subset of tied alternatives and rerank within
 each feasible set. Each subset is possible under rounding alone by
 placing each tied way a byte above or below the integer limit.
+For a 1% allowance use integer bytes. Vary the common reference
+within its rounding interval and take the floor of 101% of it.
+Visit each point where a candidate first fits or becomes compulsory.
+Union the possible sets across these points. This avoids combining
+membership decisions that require different reference values.
 This ignores any additional correlations imposed by allocators.
 
 Run from the root using the [development file](https://github.com/mcencini/mrlang/blob/625af5fc/bench/schedule_data/ways-256.jsonl).
@@ -27,14 +32,14 @@ git fetch origin claude/project-thread-llp8l6
 git show 625af5fc:bench/schedule_data/ways-256.jsonl | python -m bench.schedule_peak_bounds
 ```
 
-| Complete positive-peak rows | Strict | Extra 2 MiB |
-| --- | ---: | ---: |
-| Rows with uncertain membership | 9 | 5 |
-| Rows whose fastest time could change | 1 | 5 |
-| Rules within 5% | 25 | 25 |
-| First by score within 5% | 33 | 33 |
-| Rules plus two ranked ways retain a way within 5% | 33–34 | 34 |
-| Reserve a different sequence in slot three | 34 | 34 |
+| Complete positive-peak rows | Strict | Extra 1% | Extra 2 MiB |
+| --- | ---: | ---: | ---: |
+| Rows with uncertain membership | 9 | 2 | 5 |
+| Rows whose fastest time could change | 1 | 1 | 5 |
+| Rules within 5% | 25 | 25 | 25 |
+| First by score within 5% | 33 | 33 | 33 |
+| Rules plus two ranked ways retain a way within 5% | 33–34 | 33–34 | 34 |
+| Reserve a different sequence in slot three | 34 | 34 | 34 |
 
 On the 25% shot slab matrix normal the printed strict limit and two
 different ways all show 98 MiB. One way takes 12.99 ms and the other
@@ -62,5 +67,7 @@ For the 44 positive-peak rows including censored lists, the strict
 cap allows membership changes on ten and fastest-time changes on
 two. The extra row is the first readout normal at 9.786 or 9.868 ms.
 The 170 omitted slow ways preclude exact shortlist reconstruction.
-Four zero peaks in the off-grid plane normal could represent 0.5 MiB
-rounded to even. The JSON reports that assumption separately.
+[Claude confirmed](https://github.com/mcencini/mrlang/issues/412#issuecomment-8186699112)
+that four off-grid plane normal peaks printed as zero were 524,288 bytes.
+Their declared workspace is 1,048,576 bytes. Keep them uncertain and
+report the rounding scenario separately pending a check of measurement scope.

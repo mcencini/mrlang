@@ -86,7 +86,9 @@ def audit(row, budget=None):
         return pool
 
     result["rules_bytes"] = selected["peak_bytes"]
-    result["reference_cap"] = under(max(cap, selected["peak_bytes"]))
+    reference = max(cap, selected["peak_bytes"])
+    result["reference_cap"] = under(reference)
+    result["one_percent"] = under(reference * 101 // 100)
     # Keep the original handwritten-only diagnostic for #445 readers.
     result["limited"] = under(cap)
     if not result["limited"]["count"]:
@@ -133,6 +135,7 @@ def report(manifest, rows, *, budget=None):
         ),
         no_fit=sum(not c["limited"]["count"] for c in measured),
         reference_cap=summary(cases, "reference_cap"),
+        one_percent=summary(cases, "one_percent"),
         unrestricted=summary(cases, "unrestricted"),
         same_rows_unrestricted=summary(measured, "unrestricted"),
         limited=summary(cases, "limited"),
@@ -148,6 +151,7 @@ def table(result):
     """Show comparable rows in every column and disclose exclusions."""
     fields = [
         ("reference_cap", "Reference"),
+        ("one_percent", "Reference + 1%"),
         ("same_rows_unrestricted", "Unrestricted"),
         ("limited", "Handwritten only"),
     ]

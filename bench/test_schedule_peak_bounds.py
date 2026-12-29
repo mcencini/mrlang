@@ -1,7 +1,7 @@
 import unittest
 
 from bench.schedule_group_trials import portfolios
-from bench.schedule_peak_bounds import audit, feasible, summarize
+from bench.schedule_peak_bounds import MIB, audit, feasible, interval, summarize
 from bench.test_schedule_compact import fixture
 
 
@@ -16,6 +16,15 @@ class PeakBounds(unittest.TestCase):
         result = audit(row, 0)
         self.assertEqual(result["best_ms"], [2, 4])
         self.assertEqual(summarize([result])["rules_loss"], [0, 1])
+
+    def test_percent_uses_one_common_reference(self):
+        self.assertEqual(interval(0), (0, MIB // 2))
+        self.assertEqual(interval(1), (MIB // 2 + 1, 3 * MIB // 2 - 1))
+        row = fixture()
+        for way, peak in zip(row["ways"], [100, 100, 102], strict=True):
+            way["peak_mib"] = peak
+        pools = list(feasible(row, "one_percent"))
+        self.assertEqual([[w["n"] for w in p] for p in pools], [[1], [1, 2], [1, 2, 3]])
 
     def test_allowance_moves_boundary(self):
         row = fixture()

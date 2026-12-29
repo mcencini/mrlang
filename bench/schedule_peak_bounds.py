@@ -11,25 +11,58 @@ from bench.schedule_compact import pool_stats
 from bench.schedule_compact import report as compact
 
 
-def feasible(row, extra):
-    """Enumerate possible memberships, assuming nearest MiB with ties to even."""
-    if extra not in (0, 2):
-        raise ValueError("use the strict cap or the archived two MiB allowance")
-    plans = row["ways"]
-    cap = max(row["hand_peak_mib"], plans[row["rules"]]["peak_mib"]) + extra
-    if not all(
-        float(p).is_integer()
-        for p in [row["hand_peak_mib"], *(p["peak_mib"] for p in plans)]
-    ):
+MIB = 1 << 20
+
+
+def interval(printed):
+    """Integer byte endpoints for a nonnegative MiB reading rounded to even."""
+    if not float(printed).is_integer() or printed < 0:
         raise ValueError("expected peaks rounded to whole MiB")
-    fixed, boundary = [], []
-    for i, p in enumerate(plans):
-        if i == row["rules"] or p["peak_mib"] < cap:
-            fixed.append(p)
-        elif p["peak_mib"] == cap:
-            boundary.append(p)
-    for flags in product((False, True), repeat=len(boundary)):
-        yield fixed + [p for p, keep in zip(boundary, flags, strict=True) if keep]
+    value = int(printed)
+    width = MIB // 2 - value % 2
+    return max(0, value * MIB - width), value * MIB + width
+
+
+def feasible(row, extra):
+    """Enumerate possible memberships for all common reference values."""
+    if extra not in (0, 2, "one_percent"):
+        raise ValueError("unsupported allowance")
+    plans = row["ways"]
+    spans = [interval(p["peak_mib"]) for p in plans]
+    lo, hi = map(
+        max, zip(interval(row["hand_peak_mib"]), spans[row["rules"]], strict=True)
+    )
+
+    def cap(x):
+        return x * 101 // 100 if extra == "one_percent" else x + extra * MIB
+
+    # A way first becomes possible at its lower byte limit, and becomes
+    # compulsory at its upper one. Visit only the breakpoints of these sets.
+    points = {lo}
+    for span in spans:
+        for edge in span:
+            start = (
+                (100 * edge + 100) // 101
+                if extra == "one_percent"
+                else edge - extra * MIB
+            )
+            if lo < start <= hi:
+                points.add(start)
+    seen = set()
+    for ref in sorted(points):
+        limit = cap(ref)
+        fixed = {i for i, (_, high) in enumerate(spans) if high <= limit}
+        fixed.add(row["rules"])
+        optional = [
+            i for i, (low, _) in enumerate(spans) if i not in fixed and low <= limit
+        ]
+        for flags in product((False, True), repeat=len(optional)):
+            indices = frozenset(
+                fixed.union(i for i, keep in zip(optional, flags, strict=True) if keep)
+            )
+            if indices not in seen:
+                seen.add(indices)
+                yield [plans[i] for i in sorted(indices)]
 
 
 def audit(row, extra):
@@ -68,7 +101,11 @@ def report(header, rows):
     rows = list(rows)
     checked = compact(header, rows)
     output = {}
-    for label, extra in (("strict", 0), ("plus_two", 2)):
+    for label, extra in (
+        ("strict", 0),
+        ("one_percent", "one_percent"),
+        ("plus_two", 2),
+    ):
         all_rows = [audit(r, extra) for r in rows]
         valid = [
             x
