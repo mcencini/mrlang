@@ -3620,7 +3620,7 @@ MRLANG_DEVICE void read_sample(const AnyFold& f, const int* place, size_t sample
 }
 
 template <unsigned K>
-__global__ void any_read_kernel(size_t places, Divisor many, AnyFold f, const int* place)
+__global__ void any_read_kernel(size_t places, Divisor many, AnyFold f, const int* place, const int* order)
 {
 	const size_t g = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
 
@@ -3630,21 +3630,26 @@ __global__ void any_read_kernel(size_t places, Divisor many, AnyFold f, const in
 	unsigned fast;
 	const size_t slow = (many.n > 0) ? many(g, fast) : f.each(g, fast);
 
-	read_sample<K>(f, place, (many.n > 0) ? fast : slow, (many.n > 0) ? slow : fast);
+	if (nullptr != order)
+		read_sample<K>(f, place, (size_t)order[slow], fast);
+	else
+		read_sample<K>(f, place, (many.n > 0) ? fast : slow, (many.n > 0) ? slow : fast);
 }
 
-/* `count`: samples of the table, padding included. */
-inline bool pass_read(const AnyFold& f, const int* place, size_t count, cudaStream_t stream)
+/* `count`: samples of the table, padding included.  `order`: all of them once, those of one
+ * place one after the other, or none.  Then what several of them read comes from the memory once
+ * and from the card's cache for the others, however large the image is. */
+inline bool pass_read(const AnyFold& f, const int* place, size_t count, const int* order, cudaStream_t stream)
 {
 	const size_t places = count * f.each.n;
 	const unsigned threads = threads_for(256), blocks = (unsigned)((places + threads - 1) / threads);
 	const Divisor many(f.rowed ? (unsigned)count : 0);
 
 	switch (f.kind) {
-	case compose::COMPLEX: any_read_kernel<compose::COMPLEX><<<blocks, threads, 0, stream>>>(places, many, f, place); break;
-	case compose::PAIRS: any_read_kernel<compose::PAIRS><<<blocks, threads, 0, stream>>>(places, many, f, place); break;
-	case compose::AS_IT_IS: any_read_kernel<compose::AS_IT_IS><<<blocks, threads, 0, stream>>>(places, many, f, place); break;
-	default: any_read_kernel<MIXED><<<blocks, threads, 0, stream>>>(places, many, f, place);
+	case compose::COMPLEX: any_read_kernel<compose::COMPLEX><<<blocks, threads, 0, stream>>>(places, many, f, place, order); break;
+	case compose::PAIRS: any_read_kernel<compose::PAIRS><<<blocks, threads, 0, stream>>>(places, many, f, place, order); break;
+	case compose::AS_IT_IS: any_read_kernel<compose::AS_IT_IS><<<blocks, threads, 0, stream>>>(places, many, f, place, order); break;
+	default: any_read_kernel<MIXED><<<blocks, threads, 0, stream>>>(places, many, f, place, order);
 	}
 
 	return true;

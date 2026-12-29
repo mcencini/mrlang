@@ -2316,8 +2316,13 @@ struct Any {
 		}
 
 #ifndef MRLANG_LINES_LIBRARY
-		if (p.listed)
-			return pass_read(f, t.place, (size_t)(samples[0] * samples[1] * samples[2]), stream());
+		if (p.listed) {
+
+			const int64_t count = samples[0] * samples[1] * samples[2];
+			const bool ordered = (t.most > 1) && (t.all == count) && !f.rowed;
+
+			return pass_read(f, t.place, (size_t)count, ordered ? t.entries : nullptr, stream());
+		}
 #endif
 
 		/* Places that nothing reaches hold zeros. */
