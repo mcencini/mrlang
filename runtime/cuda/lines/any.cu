@@ -707,7 +707,9 @@ static void in_order(List& w)
 }
 
 /* So many blocks to an item keep a card busy: twelve for each of the 84 processors of an A40. */
+#ifndef MRLANG_ANY_SHARES
 #define MRLANG_ANY_SHARES 1024
+#endif
 
 /* Items as `Many` has them. */
 struct Beside {
@@ -1077,6 +1079,7 @@ struct Any {
 		return true;
 	}
 
+#ifndef MRLANG_LINES_LIBRARY
 	/* Zeros where the samples of a table that lie at none of its places go, before its other ones
 	 * are written; `next` of the items after the first. */
 	static void unreached(const compose::Place& at, const compose::Triple& out, const Side& first, const Side& next, unsigned items)
@@ -1103,7 +1106,6 @@ struct Any {
 		}
 	}
 
-#ifndef MRLANG_LINES_LIBRARY
 	static Gathered gathered(const compose::Place& at)
 	{
 		const compose::Table& t = at.table;
@@ -1231,8 +1233,6 @@ struct Any {
 		if (!sides(next, after, src, dst, adds, work + (group.items > 1 ? held : 0), strip, other))
 			return false;
 
-		const bool falls = p.load.table.many > 0, rises = p.store.table.many > 0;
-
 		if (compose::detail::Maker::picks(p.kind))
 			return folded(p, next, side, other, (unsigned)group.items, strip);
 
@@ -1248,6 +1248,9 @@ struct Any {
 
 		const cplx scale = { p.scale[0], p.scale[1] };
 
+#ifndef MRLANG_LINES_LIBRARY
+		const bool falls = p.load.table.many > 0, rises = p.store.table.many > 0;
+
 		for (Side* const ends : { side, other }) {
 
 			if (falls)
@@ -1259,6 +1262,7 @@ struct Any {
 
 		if (rises)
 			unreached(p.store, p.out, side[1], other[1], (unsigned)group.items);
+#endif
 
 		if (compose::Pass::LINE == p.kind) {
 

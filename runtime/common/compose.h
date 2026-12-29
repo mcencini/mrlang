@@ -383,6 +383,8 @@ struct Maker {
     factor = all.factor;
     cancel = cancel && cancelled();
     sampled();
+    if (limits.tables)
+      outer_first();
     return true;
   }
 
@@ -436,6 +438,25 @@ struct Maker {
         grid[k + 1] = between;
         again = true;
       }
+    }
+  }
+
+  /// Of transforms in a row beside a pick, one along an outer axis comes next to it: there it
+  /// can have the pick in its own pass.
+  void outer_first() {
+    const auto line = [&](size_t k, bool last) {
+      return k < tokens.size() && tokens[k].kind == Token::LINE && (tokens[k].axis == 2) == last;
+    };
+    const auto pick = [&](size_t k, bool forward) {
+      return k < tokens.size() && tokens[k].kind == Token::PICK && tokens[k].forward == forward;
+    };
+    for (size_t k = 0; k + 2 < tokens.size(); ++k) {
+      if (pick(k, false) && line(k + 1, true) && line(k + 2, false) && !pick(k + 3, true) &&
+          tokens[k + 1].even(tokens[k + 2].axis, grid[k + 1][size_t(tokens[k + 2].axis)]))
+        std::swap(tokens[k + 1], tokens[k + 2]);
+      if (pick(k + 2, true) && line(k + 1, true) && line(k, false) && !(k > 0 && pick(k - 1, false)) &&
+          tokens[k + 1].even(tokens[k].axis, grid[k + 1][size_t(tokens[k].axis)]))
+        std::swap(tokens[k], tokens[k + 1]);
     }
   }
 
