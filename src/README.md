@@ -169,6 +169,8 @@ and CG for fixed problems without implicit differentiation. Inspect
 
 For repeated acquisitions with fixed A, time complete CPU solves once
 with `plan = mr.tune_least_squares(A, y, damp=0.1, allow_normal=True)`.
+Pass a list of representative data tensors instead of `y` to cycle through
+acquisitions. Each candidate must converge on every example.
 Add `check="auto"` to time alternative residual check intervals too.
 Inspect `plan.check` for the interval pinned alongside the method.
 For implicit data gradients, supply `cotangent=g` with an example output
