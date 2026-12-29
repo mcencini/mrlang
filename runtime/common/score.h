@@ -442,7 +442,10 @@ in_planes(const compose::Plan &plan, const std::vector<compose::Planes> &all, co
                    (coil && coil->middle[j].data != p.middle[j].data ? coils : 1);
       }
     }
-    c.moved += 8 * items * (entries(of(0, 0).passes[0].in) + entries(of(0, 0).passes[2].out));
+    const compose::Part &first = of(0, 0), *const second = some.items > 1 ? &of(1, 0) : nullptr;
+    const auto images = [&](const compose::Place &at, const compose::Place &next) { return alike(at, next, false) ? 1 : items; };
+    c.moved += 8 * (second ? images(first.passes[0].load, second->passes[0].load) : 1) * entries(first.passes[0].in);
+    c.moved += 8 * (second ? images(first.passes[2].store, second->passes[2].store) : 1) * entries(first.passes[2].out);
     c.calls = 2 * int64_t(a.rounds) * some.coils;
     // A block takes as long alone on its processor as beside another one: it waits for the other
     // blocks of its slice either way, and nobody uses that time.  So one block a processor counts

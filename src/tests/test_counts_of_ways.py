@@ -25,8 +25,13 @@ pytestmark = pytest.mark.skipif(
 )
 MOST, NAMED = 60_000, 32
 #: Products that were counted wrong once: weights between two matrices, a matrix that
-#: is there at the sampled places only, one number of a map beside the map.
-ONCE_WRONG = {"crowd": (1008, 1013, 4014), "around": (1013, 1016)}
+#: is there at the sampled places only, one number of a map beside the map, planes of
+#: several images made of one.
+ONCE_WRONG = {
+    "crowd": (1008, 1013, 4014),
+    "around": (1013, 1016),
+    "volumes": (12, 25),
+}
 
 
 @pytest.fixture(scope="module")
