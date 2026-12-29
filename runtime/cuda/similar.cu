@@ -191,6 +191,9 @@ struct Found {
   int *const corners;
   static constexpr Others others = NEVER;
   static constexpr bool TABLED = false;
+  /// Groups are small, and registers decide how many a processor has at a time: with 4 it is 72
+  /// for 56 a thread, 96 for 72 on the way back, and patches of 3 took 15 to 25 % longer (A40).
+  static constexpr int reads(int kind) { return kind == ALONG ? 1 : 2; }
   static constexpr int own(int K) { return 3 * K * int(sizeof(int)); }
   __device__ __forceinline__ Found(const Similar &p, const Room &room)
       : p(p), room(room), corners(reinterpret_cast<int *>(scratch)) {}
