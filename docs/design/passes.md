@@ -166,6 +166,10 @@ order of the images) and nothing about encodings.
   columns, whose image it reads once and whose sum over the coils it writes once. Slices, frames, and
   volumes whose pattern is alike along one of the first two axes go this way. The working memory is that of
   the planes under way, a few MiB, and not the images of all coils. The layout is that of `plane.cuh`.
+  Where the pattern is alike along the readout, the last axis, a plane's places lie apart from each other
+  in memory. A block then takes four neighbouring planes together (`planes::BESIDE`), so that each read of
+  32 bytes is used whole. That is one more way through the product, not yet timed: it is taken only with
+  `MRLANG_PLANES=1`.
 - **A solver's sums are in the last store** on a card, as in the kernels of a list: conjugate gradients'
   `q = N p + lam p + rho G^H G p` and the parts of `<p, q>` are made where the last pass writes the image, so
   the solver goes over it once less. The last pass has to write each value whole: one image, the coils

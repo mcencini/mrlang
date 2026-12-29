@@ -22,6 +22,10 @@ constexpr size_t MOST = size_t(1) << 19;
 /// 3.39 and 3.29.  2^22 took 2 to 4 % longer than 2^23, with slices ahead of coils.
 constexpr size_t LAUNCH = size_t(1) << 23;
 
+/// Planes across the rows of the memory that go as one: a sector of the cache, which holds a
+/// place of each.  By itself a plane would have the card read four times what it takes.
+constexpr size_t BESIDE = 4;
+
 /// The coils and the items (slices or frames) of a launch.
 struct Batch {
   size_t coils, items;
@@ -149,6 +153,7 @@ inline double steps(int64_t n) {
 /// coefficients that a matrix mixes.
 struct Slices {
   size_t n0, n1, P0, P1, count, items;
+  size_t beside = 1; ///< planes that lie beside each other in the memory and go as one, n1 of all
   size_t columns = 0; // of a block, where somebody asked for so many; 0: as `best` has it
 };
 
@@ -180,7 +185,7 @@ inline Laid laid(const Slices &s, size_t T) {
   Laid a;
   a.T0 = unsigned(T);
   const size_t K = (s.n1 + T - 1) / T * s.count;
-  size_t rows = (s.P0 + K - 1) / K;
+  size_t rows = (s.P0 * s.beside + K - 1) / K;
   a.turns = 1;
   // As many lines at a time as of the other axis, or one row's.
   while (rows > 1 && rows * s.count > 8) {
@@ -250,6 +255,8 @@ template <class Held> Laid best(const Slices &s, size_t processors, Held held) {
         break;
     return a;
   };
+  if (s.columns % s.beside != 0)
+    return {};
   if (s.columns != 0) { // two blocks or one as the rules have it, or else whatever fits
     for (const bool idles : {false, true})
       for (const int blocks : {TOGETHER, 1})
@@ -258,7 +265,7 @@ template <class Held> Laid best(const Slices &s, size_t processors, Held held) {
     return {};
   }
   for (const size_t T : COLUMNS)
-    if (T < 16 || (s.P0 & (s.P0 - 1)) == 0) // slower with a factor of 3 (96^2)
+    if (T % s.beside == 0 && (T < 16 || (s.P0 & (s.P0 - 1)) == 0)) // slower with a factor of 3 (96^2)
       if (const Laid a = on(T, TOGETHER))
         return a;
   return on(8, 1);
