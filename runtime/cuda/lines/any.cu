@@ -2473,7 +2473,10 @@ struct Any {
 
 		const int64_t one = std::max(cut.held(kept), (int64_t)1);
 
-		if ((many < wanted) || (one > fits))
+		/* Whole planes are held by those who transform them anyway. */
+		const bool planes = cut.has(0) && (1 == cut.n[0]) && ((size_t)one * sizeof(cplx) <= (size_t)MRLANG_FLAT);
+
+		if ((many < wanted) || ((one > fits) && !planes))
 			return;
 
 		strip = cut;
