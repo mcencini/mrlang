@@ -312,26 +312,30 @@ template <class F> void launch(dim3 blocks, int width, int, cudaStream_t, F kern
   }
 }
 #else
+/// A thread for every lane, which goes through all blocks: one made for each block would be
+/// thousands a second, and macOS refuses one now and then.
 template <class F> void launch(dim3 blocks, int width, int, cudaStream_t, F kernel) {
-  for (unsigned block = 0; block < blocks.x * blocks.y * blocks.z; ++block) {
-    Barrier all(width);
-    std::deque<Barrier> meet;
-    std::vector<double> shared(width);
-    std::vector<int> where(2 * width);
-    std::vector<std::thread> threads;
-    for (int first = 0; first < width; first += 32)
-      meet.emplace_back(32);
-    for (int i = 0; i < width; ++i)
-      threads.emplace_back([&, i] {
-        blockIdx = dim3(block % blocks.x, block / blocks.x % blocks.y, block / blocks.x / blocks.y);
-        threadIdx = dim3(i, 0, 0), gridDim = blocks;
-        blockDim = dim3(width, 1, 1);
-        card_block = &all, card_warp = &meet[i / 32], lanes = &shared[i / 32 * 32];
-        places = where.data(), met = 0;
-        kernel();
-      });
-    for (auto &t : threads)
-      t.join();
-  }
+  Barrier all(width), over(width);
+  std::deque<Barrier> meet;
+  std::vector<double> shared(width);
+  std::vector<int> where(2 * width);
+  std::vector<std::thread> threads;
+  for (int first = 0; first < width; first += 32)
+    meet.emplace_back(32);
+  const auto lane = [&](int i) {
+    card_block = &all, card_warp = &meet[i / 32], lanes = &shared[i / 32 * 32];
+    places = where.data();
+    for (unsigned block = 0; block < blocks.x * blocks.y * blocks.z; ++block) {
+      blockIdx = dim3(block % blocks.x, block / blocks.x % blocks.y, block / blocks.x / blocks.y);
+      threadIdx = dim3(i, 0, 0), gridDim = blocks, blockDim = dim3(width, 1, 1);
+      met = 0;
+      kernel();
+      over.arrive_and_wait();
+    }
+  };
+  for (int i = 0; i < width; ++i)
+    threads.emplace_back(lane, i);
+  for (auto &t : threads)
+    t.join();
 }
 #endif
