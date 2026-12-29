@@ -48,6 +48,10 @@ __all__ = ["Covariance", "Noisy", "covariance", "replicas"]
 
 OUTPUTS = 32  # as in runtime/moments.h
 PRODUCTS, CENTRED, MERGE = range(3)  # Way, in the same place
+SMALLER = 1 / 8  # than the noise: the step that tells a derivative from a bend
+#: `Covariance.linearity` up to which nothing more is looked at, and what is left of it
+#: with the smaller step from which on the derivative counts as another program's.
+NEAR, WRONG = 0.05, 0.1
 REPLICAS = 1 << 32  # added to a source's number, so that replicas are other draws
 
 
@@ -273,6 +277,9 @@ class Covariance:
     #: For every output, how far the program is from its derivative over noise of this
     #: size, relative to the noise that it makes; None if it was not measured.
     linearity: list[float] | None = None
+    #: The same for noise an eighth of this size, where ``linearity`` is above 0.05.
+    #: What a smaller noise does not take away is a derivative of another program.
+    derivative: list[float] | None = None
 
     def _at(self, name) -> int:
         name = name if isinstance(name, tuple) else (name,)
@@ -652,22 +659,53 @@ def _again(program, sources, into, draw, by: float = 1.0) -> tuple[torch.Tensor,
         return _tuple(program(*given))
 
 
-def _linearity(program, sources, outputs, draw, into, along, maps) -> list[float]:
+def _kept(made, into) -> list[torch.Tensor]:
+    """The outputs, for longer than the arrays ``into`` which draws are made hold this
+    one: copies of what is a view of them, as where a program returns its data."""
+
+    def start(v: torch.Tensor) -> int:
+        return v.untyped_storage().data_ptr()
+
+    held = {start(v) for v in into if v is not None}
+    return [v.clone() if start(v) in held else v for v in made]
+
+
+def _linearity(
+    program, sources, outputs, draw, into, along, maps, step: float = 1.0
+) -> list[float]:
     """Half the difference of the program with a draw of the noise added and taken
     away, against its derivative ``along`` it, relative to the noise in ``maps``.  Both
-    data are made ``into`` the same arrays."""
+    data are made ``into`` the same arrays.  ``step``: of so much of the noise."""
     ends = []
-    for by in (1, -1):
+    for by in (step, -step):
         made = _again(program, sources, into, draw, by)
-        ends.append(outputs.alike(made))
+        ends.append(outputs.alike(_kept(made, into)))
     up, down = ends
     out = []
     for i, at in enumerate(along):
-        half = (outputs.view(up, i) - outputs.view(down, i)) / 2
+        half = (outputs.view(up, i) - outputs.view(down, i)) / (2 * step)
         size = math.sqrt(max(float(maps[outputs.pairs.index((i, i))].sum()), 0))
         off = norm(half - at)
         out.append(off / size if size else (math.inf if off else 0.0))
     return out
+
+
+def _of_another(names, linear, small) -> None:
+    """Says which outputs have a derivative that is not the program's.  The program's
+    bends shrink with the step and its rounding grows, so neither is in the smaller of
+    the two numbers."""
+    wrong = {n: min(a, b) for n, a, b in zip(names, linear, small, strict=True)}
+    wrong = {n: off for n, off in wrong.items() if off > WRONG}
+    if wrong:
+        offs = ", ".join(f"{n}: {off:.2f}" for n, off in wrong.items())
+        warnings.warn(
+            "the derivative is not that of the program, however small the noise, and "
+            f"differs from it by this share of the noise, along one draw: {offs}. A "
+            "solver that stops before its end does that (its derivative is that of the "
+            "solution), a Gauss-Newton fit that leaves much of the data unexplained, "
+            "shifts at random, or a branch behind detach(). replicas needs none",
+            stacklevel=4,
+        )
 
 
 def _failed(maps: torch.Tensor, what: str) -> None:
@@ -739,7 +777,9 @@ def covariance(
         The same one gives the same draws, on every device.
     check : bool
         Run the program twice more, to measure ``Covariance.linearity``, and refuse
-        an output that the noise changes though it has no derivative.
+        an output that the noise changes though it has no derivative.  Where it is above
+        0.05, two more runs tell noise that is too large for first order from a
+        derivative that is not the program's, of which a warning tells.
     """
     sources = _sources(data)
     if method not in ("auto", "gradients", "probes"):
@@ -783,25 +823,30 @@ def covariance(
             if k < probes:
                 sums.add(made)
             else:
+                made = _kept(made, moved)
                 along = [outputs.view(made, i) for i in range(len(outputs.names))]
             del made
         maps = sums.maps()
     _failed(maps, "derivative")
     value = tuple(t.detach() for t in J.made)
     del J  # what was recorded, before the program runs again
-    linear = None
+    linear = small = None
     if check:
         moved = moved or _places(sources)
-        linear = _linearity(program, sources, outputs, draw, moved, along, maps)
+        against = program, sources, outputs, draw, moved, along, maps
+        linear = _linearity(*against)
     for name, off in zip(outputs.names, linear or (), strict=False):
         if math.isinf(off):
             raise ValueError(
                 f"output {name} changes with the noise, but its derivative is zero, as "
                 "that of a dictionary's best atom: use replicas"
             )
+    if check and max(linear, default=0.0) > NEAR:
+        small = _linearity(*against, SMALLER)
+        _of_another(outputs.names, linear, small)
     off = 1 / math.sqrt(2 * probes) if probes else 0.0
     return Covariance(
-        value, outputs.names, outputs.pairs, maps, method, probes, off, linear
+        value, outputs.names, outputs.pairs, maps, method, probes, off, linear, small
     )
 
 
