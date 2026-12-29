@@ -5,6 +5,7 @@ import itertools
 import math
 import pathlib
 import random
+import subprocess
 import sys
 
 import card_on_host
@@ -636,6 +637,14 @@ def test_random_products_are_their_factors_written_out(some, library, monkeypatc
     assert len(refused) < 0.3 * most / 4 + 3, refused
 
 
+@pytest.mark.parametrize("seed, longest", [(17, 24), (101201, 24), (200188, 60)])
+def test_passes_that_a_thread_takes_together(seed, longest, library, monkeypatch):
+    """Arrays that share memory, one after the other, and rows with others between."""
+    if library[1] == 40:
+        pytest.skip("a card takes a pass after the other")
+    assert _checked(seed, library[0], monkeypatch, longest) is None
+
+
 def test_a_pass_more_over_all_coils_is_a_cut_too(monkeypatch):
     """The transforms of all coils hold no more than the data here, and still they are
     written and read once more between two kernels.  Weights alone are no such pass."""
@@ -993,6 +1002,62 @@ def test_the_maps_of_all_coils_are_not_made_where_few_were_asked_for(library):
         assert _composed._records(K, torch.device("cpu"), []) is None
     assert K._bank.made is None
     assert _composed._records(K, torch.device("cpu"), []) is not None
+
+
+STAGES = """
+#include "common/compose.h"
+#include <cstdio>
+using namespace mrlang::compose;
+static Pass pass(Pass::Kind kind, int axis) {
+  Pass p;
+  p.kind = kind, p.axis = axis;
+  p.in = p.out = {64, 32, 48};
+  p.load.array = p.store.array = 0;
+  return p;
+}
+static void show(const Part &part, int64_t least) {
+  const auto along = [&](int, int64_t n) { return n >= least; };
+  for (const Stage &s : stages(part, along))
+    std::printf("%d-%d:%d ", int(s.begin), int(s.end),
+                s.end - s.begin > 1 ? s.axis : -1);
+  std::puts("");
+}
+int main() {
+  Part part;
+  part.arrays.push_back({{64, 32, 48}, 1, 0});
+  const Pass first = pass(Pass::LINE, 0), second = pass(Pass::LINE, 1);
+  part.passes = {first, second, pass(Pass::INNER, 2), second, first};
+  show(part, 1);                       // a volume there and back
+  show(part, 65);                      // no axis is long enough
+  part.passes[2] = pass(Pass::MATRIX, 0);
+  part.passes[2].matrices.resize(1);
+  part.passes[2].matrices[0].line = 1;
+  show(part, 1);                       // a pass that no axis goes through by itself
+  part.passes = {first, second, second, first};
+  show(part, 1);                       // the last axis takes all of them at once
+  part.arrays.push_back({{64, 32, 48}, 1, 1000});
+  part.passes[1].store.array = part.passes[2].load.array = 1;
+  show(part, 1);                       // two arrays that share memory
+}
+"""
+
+
+def test_passes_that_share_an_axis_are_one_trip(tmp_path):
+    """A thread takes some places of an axis through all passes that leave it alone."""
+    (tmp_path / "stages.cpp").write_text(STAGES)
+    out = tmp_path / "stages"
+    how = ["-O1", "-std=c++17", f"-I{card_on_host.RUNTIME}"]
+    subprocess.run(
+        [card_on_host.COMPILER, *how, tmp_path / "stages.cpp", "-o", out], check=True
+    )
+    ran = subprocess.run([out], check=True, capture_output=True, text=True).stdout
+    assert [line.split() for line in ran.splitlines()] == [
+        ["0-1:-1", "1-4:0", "4-5:-1"],
+        ["0-1:-1", "1-2:-1", "2-3:-1", "3-4:-1", "4-5:-1"],
+        ["0-2:2", "2-3:-1", "3-5:2"],
+        ["0-4:2"],
+        ["0-1:-1", "1-2:-1", "2-3:-1", "3-4:-1"],
+    ]
 
 
 def test_a_header_of_line_kernels_can_be_in_several_units():
