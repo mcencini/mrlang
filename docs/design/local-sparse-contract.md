@@ -142,3 +142,34 @@ wrapped dependency. A separate face partition adds remote transpose
 contributions. These tests establish small reference examples only.
 They do not measure communication, implement general lowering or
 establish continuum accuracy.
+
+## Compiler analysis for finite offsets
+
+`compiler/include/mrlang/Dialect/MRI/LocalStencil.h` implements structural
+read regions for a fixed grid with input and output channels. Each term
+identifies two channels, a signed offset per axis and a coefficient slot.
+Multiple terms may share a slot. The coefficient is evaluated at the
+original output location, including when conjugated in the adjoint.
+
+`reads` maps a requested tile to one source region per contributing term.
+Each region is a Cartesian product of interval unions, so a wrap along
+several axes needs no enumeration of points or combinations of boxes.
+Zero exterior discards missing reads. Clamp in the adjoint takes the full
+preimage of a requested endpoint. For example, on five points with offset
++2, input 4 receives contributions from outputs 2, 3 and 4. Merely clamping
+the negated offset would lose two of them.
+
+For singleton requests the term index and source coordinates preserve
+each contribution. Larger requests give per-term unions for halo planning.
+Feed each region separately into the preceding operation to compose reach.
+Actual masks, zero weights and cancellation may reduce this footprint.
+Invalid descriptions return `nullopt` separately from valid empty reads.
+This internal analysis has no MLIR lowering or runtime consumer yet.
+
+Run `python compiler/test/test_local_stencil.py` with g++ and UBSan.
+The test expands small tiles and compares the resulting reads with the
+boundary oracle. It checks the singleton graph with spatially varying
+complex coefficients and masked inputs against direct evaluation and
+the adjoint of the dense matrix obtained by probing each basis vector.
+The C++ checks also cover composition across a periodic seam and signed
+64-bit limits. Set `MRLANG_LOCAL_SEED` to vary coefficients and offsets.
