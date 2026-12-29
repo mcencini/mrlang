@@ -123,6 +123,34 @@ def test_images_in_double_precision_are_scored_in_it(kind, device):
         assert torch.equal(onto[better], x[better]) and not onto[1 - better].any()
 
 
+@pytest.mark.parametrize("whole", [1, 0])
+@pytest.mark.parametrize("norms", ["one", "any"])
+@pytest.mark.parametrize("numbers", [torch.float64, torch.complex128])
+def test_atoms_that_single_precision_cannot_tell_apart(
+    numbers, norms, whole, device, monkeypatch
+):
+    """Many within 1e-9 to 1e-6 of one another, of voxels of any size."""
+    if whole:
+        monkeypatch.setattr(_equation.Nearest, "whole", 1)
+    g = torch.Generator().manual_seed(5)
+    atoms = decays(40, 5, numbers).repeat_interleave(50, 0)
+    near = 10 ** (-9 + 3 * torch.rand(len(atoms), 1, dtype=torch.float64, generator=g))
+    atoms = atoms + near * torch.randn(atoms.shape, dtype=numbers, generator=g)
+    x, *_ = image(atoms, (150,), torch.complex128, noise=1e-7)
+    x = x * 10 ** (torch.linspace(-60, 60, 150, dtype=torch.float64))
+    d = mr.Dictionary(atoms)
+    if norms == "any":  # no dictionary has such rows, but an equation may
+        d._unit = d._unit * (torch.rand(len(atoms), 1, generator=g) * 1e-30)
+    each = (x.mT.to(torch.complex128) @ d._unit.mH.to(torch.complex128)).abs()
+    best = each.amax(1)
+    got = each.gather(1, d.match(x.to(device)).index.cpu().long()[:, None])[:, 0]
+    assert ((best - got) <= 1e-14 * best).all()
+    # And which single precision says is another one, mostly.
+    single = d.match((x / x.abs().amax(0)).to(torch.complex64).to(device)).index.cpu()
+    lost = best - each.gather(1, single.long()[:, None])[:, 0]
+    assert norms == "any" or (lost > 1e-14 * best).float().mean() > 0.2
+
+
 @pytest.mark.parametrize("kind", KINDS)
 def test_nothing_follows_pytorchs_default_precision(kind, device):
     images, numbers = KINDS[kind]
