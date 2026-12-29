@@ -2388,7 +2388,7 @@ def test_passes_are_a_line_kernel_to_a_processor():
     before = _runtime.LINE_CALLS["fused"]
     first = op(x)
     assert isinstance(_composed.chosen(op, x.device, x.dtype), _composed.Composed)
-    launch, _ = op._kept["ready"]
+    launch, *_ = op._kept["ready"]
     assert torch.equal(op(x), first) and torch.equal(launch.attempt(x), first)
     assert _runtime.LINE_CALLS["fused"] >= before + 3
     assert (first - want).norm() < 1e-5 * want.norm()

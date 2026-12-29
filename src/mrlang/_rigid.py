@@ -47,6 +47,7 @@ from ._linop import (
 )
 from ._nlop import NonlinearOperator
 from ._nufft import NUFFT
+from ._origin import Noted, noted
 from ._sampled import Lines, Sampled
 from ._shape import Permute, Reshape
 from ._stream import available
@@ -1401,7 +1402,7 @@ class _Posed(torch.autograd.Function):
 # --- the encoding -----------------------------------------------------------------
 
 
-class ShotSense:
+class ShotSense(Noted):
     r"""SENSE of a segmented 3-D scan whose every shot has a pose of its own.
 
     ``ShotSense(maps, masks, voxel_size).posed(rotations, shifts)`` is a
@@ -1638,6 +1639,7 @@ class ShotSense:
         lead = () if self._basis is None else (self._basis.shape[0],)
         return (*lead, *self.grid)
 
+    @noted
     def posed(self, rotations=None, shifts=None, phase=None) -> LinearOperator:
         """The encoding with these poses.
 

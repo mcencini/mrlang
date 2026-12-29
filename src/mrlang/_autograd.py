@@ -535,6 +535,10 @@ def live(op) -> bool:
     return False
 
 
+#: Of one operator alone, not of another with the same description.
+_OWN = "_pair", "_origin"
+
+
 def remember(op, kind: str, parts: list):
     """Keep with ``op`` the ``"product"`` or ``"sum"`` it was written as,
     where that has live parts.  Kernels run on what it was simplified to
@@ -544,7 +548,7 @@ def remember(op, kind: str, parts: list):
         # Simplified, it may be what one of the parts keeps (its normal operator),
         # which must not lead back to them: a description of its own.
         new = object.__new__(type(op))
-        new.__dict__.update({k: v for k, v in op.__dict__.items() if k != "_pair"})
+        new.__dict__.update({k: v for k, v in op.__dict__.items() if k not in _OWN})
         new._written = kind, parts
         return new
     return op
@@ -569,7 +573,7 @@ def _with_field(still, given: list):
     """``still``, an encoding off resonance or its adjoint, as a function of the field
     map: its kernels, with ``_ByField`` after them."""
     new = object.__new__(type(still))
-    new.__dict__.update({k: v for k, v in still.__dict__.items() if k != "_pair"})
+    new.__dict__.update({k: v for k, v in still.__dict__.items() if k not in _OWN})
     new._written = "field", [still, *given]
     return new
 

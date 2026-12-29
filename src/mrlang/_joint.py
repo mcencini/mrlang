@@ -30,6 +30,7 @@ from ._between import Between
 from ._linop import FFT, Coils, Joint, LinearOperator, Mix, RealPart
 from ._nlop import NonlinearOperator, narrowed
 from ._nufft import NUFFT
+from ._origin import noted
 from ._precond import Voxelwise, WithinVoxels, _Within
 from ._runtime import lines
 from ._samples import Factors, FewSamples, FewSamplesNormal
@@ -335,6 +336,7 @@ class LookLockerT1(LookLocker):
         return f"LookLockerT1({len(self.times)} times)"
 
 
+@noted
 def SmoothMaps(  # noqa: N802
     coils: int,
     spatial: Sequence[int],
@@ -430,6 +432,7 @@ def SmoothMaps(  # noqa: N802
     return W
 
 
+@noted
 def SmoothUnknown(
     shape: Sequence[int],
     at: int,
