@@ -142,6 +142,10 @@ class _Held(_Names):
         if not isinstance(g, Multiply) or f._unitary() is not None:
             return super().__call__(f)
         w = as_given(g)
+        # Transform wrappers may have no storage and two views of a primal
+        # can carry different tangents. Use operator identity in that case.
+        if torch._C._functorch.is_functorch_wrapped_tensor(w):
+            return super().__call__(f)
         like = w.shape, w.dtype, w.device, g.ishape, g.oshape, g.pairs
         # Of two copies one may be learned, or written into later.
         apart = live(g) or getattr(g, "_rewritten", False)

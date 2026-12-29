@@ -154,7 +154,7 @@ def cg(
     derivatives in ``b`` and ``lam`` are available for fixed linear operators.
     For complex images on the solve device, this also covers learned
     full-precision Multiply, Diagonal, Coils, Matrices and Mix weights in
-    recorded sums and products. Packed Mix requires a real diagonal and
+    recorded sums, products and blocks. Packed Mix requires a real diagonal and
     expands stored locations and triangles for differentiation. Leading
     batch axes share the weights.
     Recording the gradient keeps intermediate factor images for every entry.
@@ -339,6 +339,7 @@ def _weighted_normal(normal):
     Autograd accumulates their partials onto shared tensors. Fixed factors
     keep using their ordinary operator calls.
     """
+    from ._algebra import _Block, _part
     from ._linop import Coils, Diagonal, Matrices, Mix, Multiply, _Adjoint
 
     weights = []
@@ -365,6 +366,24 @@ def _weighted_normal(normal):
             return product
         if kind is not None:
             return None
+        if type(op) is _Block:
+            terms = [(a, visit(t)) for a, t in op.terms]
+            if any(f is None for _, f in terms):
+                return None
+
+            def block(x, values):
+                # Native blocks write into views. Assemble differentiable
+                # outputs functionally so nested transforms can batch them.
+                ys = [
+                    a * f(_part(x, op.iaxis, op.inew, part), values)
+                    for (a, f), part in zip(terms, op._iparts, strict=True)
+                ]
+                if op.oaxis is None:
+                    return sum(ys)
+                join = torch.stack if op.onew else torch.cat
+                return join(ys, dim=op.oaxis)
+
+            return block
         adjoint = isinstance(op, _Adjoint)
         factor = op.op if adjoint else op
         if type(factor) not in (Matrices, Mix) and (
