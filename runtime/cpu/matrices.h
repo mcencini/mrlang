@@ -28,10 +28,10 @@ struct Matrices {
   /// Work's G becomes S, and with `along` Q becomes B.
   /// Out of line: inlined, it uses up what GCC allows a function to grow by, and the sums
   /// over a block around it are no longer inlined (up to 40 % slower).
-  __attribute__((noinline)) void solve(int k, float t, bool along) {
+  template <class Gain> __attribute__((noinline)) void solve(int k, const Gain &f, bool along) {
     if (!along)
-      return shrinkage(Alone{}, k, t, work(k));
-    derivative(Alone{}, k, t, work(k), Q(k), [&](int, Wide part) {
+      return shrinkage(Alone{}, k, f, work(k));
+    derivative(Alone{}, k, f, work(k), Q(k), [&](int, Wide part) {
       for (int w = 0; w < LANES; ++w)
         slope += part[w];
     });

@@ -1,13 +1,13 @@
 # Steps on patches: one rule
 
 Status: a design, of which the steps on a group are built on the processor
-(`runtime/cpu/patches.h`). It is to replace, and delete:
+(`runtime/cpu/patches.h`) and on a card (`runtime/cuda/patches.h`). It is to replace, and delete:
 
 | today | what it does | lines |
 | --- | --- | --- |
 | `low_rank.h`, `low_rank_everywhere.h`, `{cpu,cuda}/low_rank.*` | locally low rank | 2,281 |
 | `similar.h`, `{cpu,cuda}/similar.*` | low rank among similar patches | 1,265 |
-| `block_transform.h`, `{cpu,cuda}/block_transform.*` | sparse coefficients of blocks | 585 |
+| `block_transform.h`, `{cpu,cuda}/block_transform.*` (now `block_steps`) | sparse coefficients of blocks | 585 |
 
 ## The three are one
 
@@ -91,10 +91,17 @@ says only where its groups lie. One thread, milliseconds, by hand / now, the sho
 | the same, 8 patches of 4 | 10.0 / 10.5 | 21.3 / 21.3 |
 | the same, 6 patches of 3 | 28.8 / 31.6 | 62.8 / 63.2 |
 
+**On a card** a thread block takes a group. It reads the group's voxels some at a time into
+shared memory, once for each step and once for the result; a single step has them where its
+eigenvectors are at other times. A single step along up to 8 joint entries needs no voxel in
+shared memory at all: that is chosen by the list and its sizes, not by the prior. Its derivative
+takes up to 10 more registers a thread than the kernel by hand did (116 against 106 for 5
+contrasts), the other kernels about as many or fewer. Times on the A40 are to come.
+
 What made blocks faster is the order of reading: a group is asked for while the one beside it is
-read. Windows and the gradient on a shifted
-grid are still 5 to 15 % slower. A thread holds 17 arrays of a
-group, 0.4 MiB for 5 contrasts and blocks of 8, where low rank held some columns before; similar
+read. Windows and the gradient on a shifted grid are still 5 to 15 % slower. A thread holds 17
+arrays of a group, 0.4 MiB for 5 contrasts and blocks of 8, where low rank held some columns
+before; similar
 patches hold half of what they did.
 
 **Transforms of blocks are a list too** on the processor: turns by a matrix along each axis,
@@ -121,6 +128,59 @@ blocks GCC runs out of registers (20 % with AVX2). The arrays took 0.5 MiB a thr
 Registers that begin where a line of the cache does, and loads that are no function calls,
 made similar patches faster as well: step 53.3 / 43.5, 10.2 / 8.6, 28.6 / 26.7, gradient
 134.6 / 105.8, 21.5 / 17.7, 63.7 / 54.7 for the last three rows of the first table.
+
+On a card transforms of blocks are the same list, too. The array stays in shared memory from step
+to step where it fits (47 KiB), and else one joint entry does at a time. A matrix is applied in
+place: each thread has one number of a line in a register while the line is replaced, so nothing
+holds a second array. The list lies in shared memory as well, because steps are asked for by
+number, which an argument of a kernel allows only by way of the stack.
+
+Loops over products go on from address to address by fixed steps. With addresses worked out for
+every number, nvcc made 163 instructions for eight products of a turn (100 now, 86 to 100 by hand)
+and 57 for four of a sum (40 now, 34 by hand).
+
+## A step written in PyTorch
+
+`priors.Blockwise(function, axes, weight, joint_axes)` takes the function of one block.
+`src/mrlang/_steps.py` runs it once on stand-ins and gives the list, which
+`runtime/block_steps.h` describes to both devices behind the table of the blocks. The
+transforms of blocks (`LocallySparse`) are such a list too, so there is one module for all.
+
+What is read is not how the function is written:
+
+- an array is known by which entry of the block lies at each of its places, so any change of
+  shape or order is only another table of numbers, and a real matrix along one axis is found
+  wherever that axis lies;
+- a function of a size (of an entry, of a voxel's joint entries, of a singular value) is known
+  exactly, as sums of powers of the size between the few places where it bends. Comparisons,
+  `clamp` and `where` move those places; a sum over them is another such function. So
+  `x * (1 - t / n).clamp(min=0)`, `x - x * (t / n).clamp(max=1)` and `where(n > t, ...)` are one;
+- a function whose thresholds are multiples of t is read once for every t, and solvers call it
+  from C++. Any other, with a guard such as `n.clamp(min=1e-12)`, is read for each t.
+
+On the devices a function is `max(1 - t / s, 0)`, which has code of its own, or `a + b (t / s) +
+c (t / s)^2` in parts (`Shaped` in `runtime/low_rank.h`): hard and firm thresholds, the garrote, a
+largest size. The derivative of a matrix needs (f(a) - f(b)) / (a^2 - b^2), which within a part has
+a formula without a difference of close numbers. The adjoint takes the steps in the opposite order;
+on a card this is left out for one threshold between turns and the turns back.
+
+What is not read runs in PyTorch, 256 blocks at a time: complex matrices, matrices along joint
+axes or over two axes at once, thresholds that differ from entry to entry, other functions of a
+size, sums of different steps. Lists hold up to 17 steps, sides 32 entries, and 48 joint entries
+where singular values are taken; on a card the block has to fit in 47 KiB where they are.
+
+One thread, AVX-512, 5 x 48 x 128 x 128, blocks of 8, step / gradient in ms, and the memory of a
+step beside the image of 30 MiB:
+
+| | ready-made prior | the same in PyTorch, read | not read | memory, read / not read |
+| --- | --- | --- | --- | --- |
+| cosine transform, joint threshold | 14.5 / 29.5 | 18.5 / 29.9 | 829 / 3866 | under 1 / 107 MiB |
+| low rank | 27.2 / 79.8 | 22.2 / 56.5 | 220 / 169 | under 1 / 120 MiB |
+| hard threshold of singular values | none | 20.0 / 52.8 | | |
+| the first, then the second | none | 54.7 / 115.7 | | |
+
+Low rank is the same code in both columns: its difference is that of two runs. Reading takes
+4 ms for the first row, at every call of `prox`, but once in a solve.
 
 ## Order
 

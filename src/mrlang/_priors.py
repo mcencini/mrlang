@@ -8,14 +8,17 @@ large ones.
 from __future__ import annotations
 
 import ctypes
+import itertools
 import math
+import struct
 from collections.abc import Callable, Sequence
+from typing import NamedTuple
 
 import torch
 
 from ._autograd import LINEAR, Once, recorded
 from ._linop import Dwt, _Compose
-from ._runtime import block_transform_library, low_rank_library
+from ._runtime import block_steps_library, low_rank_library
 from ._torchop import TorchOp
 
 # Orthogonal scaling filters (Daubechies), low-pass analysis coefficients.
@@ -513,49 +516,98 @@ class _LowRankStep(Once):
         return *_StepOnBlocks.back(ctx, g), None, None
 
 
-def _block_transform_table(
-    shape,
-    kind,
-    block,
-    axes,
-    joint_axes,
-    matrices,
-    strides=None,
-    shifts=None,
-    mean=False,
+#: Steps on a block, as runtime/block_steps.h numbers them.
+TURN, SOFTEN, LOWER = range(3)
+
+
+class BlockStep(NamedTuple):
+    """One step on a block (runtime/block_steps.h): ``TURN`` by a real ``matrix`` along
+    ``axis``, one of the blocked axes, or with ``back`` by its transpose; ``SOFTEN`` the
+    size of the numbers by ``per`` times the threshold, that of all joint entries of a
+    voxel ``together`` or of each alone; or ``LOWER`` the singular values by that.
+    With ``shape`` they are not lowered but multiplied by
+    ``a + b (t / s) + c (t / s)^2`` of their size: rows of the size over t
+    up to which one holds, a, b and c."""
+
+    what: int
+    axis: int = 0
+    matrix: torch.Tensor | None = None
+    back: bool = False
+    together: bool = True
+    per: float = 1.0
+    shape: tuple[tuple[float, ...], ...] | None = None
+
+
+def mirrored(steps: Sequence[BlockStep]) -> bool:
+    """Whether the derivative of the steps is its own adjoint for sure: one threshold in
+    the middle of turns, each along another axis, and the same turns back."""
+    middle = [i for i, s in enumerate(steps) if s.what != TURN]
+    if len(middle) != 1:
+        return False
+
+    def turns(some, other: bool):
+        # A matrix that is its own transpose turns back as it turns.
+        found = {
+            s.axis: (
+                id(s.matrix),
+                s.back != other or torch.equal(s.matrix, s.matrix.mT),
+            )
+            for s in some
+        }
+        return found if len(found) == len(some) else None
+
+    before, behind = steps[: middle[0]], steps[middle[0] + 1 :]
+    found = turns(before, False)
+    return found is not None and found == turns(behind, True)
+
+
+def _block_steps_table(
+    shape, kind, block, axes, joint_axes, steps, strides=None, shifts=None, mean=False
 ) -> ctypes.Array | None:
-    """``_rows`` for the module that shrinks a transform of blocks, and behind them
-    the matrix of every blocked axis in single precision.  ``mean``: over every grid.
-    None where that module does not apply."""
-    lib = block_transform_library(kind)
+    """``_rows`` for the module that takes a list of steps, and behind them the list and
+    its matrices.  ``mean``: over every grid.  None where that module does not apply."""
+    lib = block_steps_library(kind)
     if lib is None or not math.prod(shape):
         return None
     rows = _rows(shape, block, axes, joint_axes, strides, shifts, 0 if mean else None)
+    # The module has the blocked axes in the order of the image.
     order = sorted(range(len(axes)), key=lambda d: axes[d] % len(shape))
-    numbers = [v for d in order for v in matrices[d].flatten().tolist()]
-    table = (ctypes.c_int64 * (len(rows) + (len(numbers) + 1) // 2))(*rows)
-    behind = ctypes.addressof(table) + 8 * len(rows)
-    (ctypes.c_float * len(numbers)).from_address(behind)[:] = numbers
-    room = getattr(lib, f"mrlang_{kind}_block_transform_room")
+    numbers, at, listed = [], {}, b""
+    for s in steps:
+        if s.what == TURN and id(s.matrix) not in at:
+            at[id(s.matrix)] = len(numbers)
+            numbers += s.matrix.flatten().tolist()
+        first = at[id(s.matrix)] if s.what == TURN else 0
+        curve = -1
+        if s.shape is not None:
+            curve = len(numbers)
+            numbers += [len(s.shape), *itertools.chain(*s.shape)]
+        axis = order.index(s.axis) if s.what == TURN else 0
+        ints = s.what, axis, s.back, first, s.together, curve
+        listed += struct.pack("6if", *map(int, ints), s.per)
+    behind = struct.pack("3q", len(steps), len(numbers), mirrored(steps)) + listed
+    behind += struct.pack(f"{len(numbers)}f", *numbers)
+    behind += bytes(-len(behind) % 8)
+    table = (ctypes.c_int64 * (len(rows) + len(behind) // 8))(*rows)
+    ctypes.memmove(ctypes.addressof(table) + 8 * len(rows), behind, len(behind))
+    room = getattr(lib, f"mrlang_{kind}_block_steps_room")
     return table if room(len(shape), table, 0) >= 0 else None
 
 
-class _BlockTransformStep(Once):
-    """The compiled shrinkage of transformed blocks with its derivative.  ``room``: the
+class _BlockListStep(Once):
+    """A compiled list of steps on blocks with its derivative.  ``room``: the
     numbers that it works in, for a mean over every grid."""
 
     @staticmethod
     def covers(kind: str, rank: int, table: ctypes.Array) -> bool:
         """Whether a block and its gradient fit: on a card they need twice the room."""
-        lib = block_transform_library(kind)
-        return getattr(lib, f"mrlang_{kind}_block_transform_room")(rank, table, 1) >= 0
+        lib = block_steps_library(kind)
+        return getattr(lib, f"mrlang_{kind}_block_steps_room")(rank, table, 1) >= 0
 
     @staticmethod
     def forward(ctx, x, t, table, room):
-        lib = block_transform_library(x.device.type)
-        return _StepOnBlocks.step(
-            ctx, "block_transform", lib, x, t, table, *(room, room)
-        )
+        lib = block_steps_library(x.device.type)
+        return _StepOnBlocks.step(ctx, "block_steps", lib, x, t, table, *(room, room))
 
     @staticmethod
     def backward(ctx, g):
@@ -600,6 +652,27 @@ def block_threshold(
 
     joint = tuple(a % rank + sum(b < a % rank for b in axes) for a in joint_axes)
     return turn(shrink(turn(c, False), t, joint), True).reshape(x.shape)
+
+
+def _blockwise(function, x, t, block, axes, joint_axes) -> torch.Tensor:
+    """``function(one, t)`` for every block of ``x``, whose sizes they divide, with the
+    joint axes first and then those of the block."""
+    rank = x.dim()
+    axes = [a % rank for a in axes]
+    joint = _joint(rank, axes, joint_axes)
+    cut, where = [], []
+    for a, n in enumerate(x.shape):
+        where.append(len(cut) + (a in axes))
+        cut += [n // (b := block[axes.index(a)]), b] if a in axes else [n]
+    inside = [where[a] for a in (*joint, *axes)]
+    order = [d for d in range(len(cut)) if d not in inside] + inside
+    parts = x.reshape(cut).permute(order)
+    whole, first = parts.shape, len(cut) - len(inside)
+    # Most functions take a number of the processor for an array of a card, not all.
+    t = t.to(x.device) if isinstance(t, torch.Tensor) else x.real.new_tensor(t)
+    run = torch.vmap(lambda one: function(one, t), chunk_size=_BLOCKS_AT_ONCE)
+    out = run(parts.flatten(0, first - 1)).reshape(whole)
+    return out.permute([order.index(d) for d in range(len(order))]).reshape(x.shape)
 
 
 def low_rank_threshold(
