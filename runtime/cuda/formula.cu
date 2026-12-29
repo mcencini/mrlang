@@ -37,8 +37,52 @@ struct Card {
   int count, registers, first; // the first axis with more than one voxel
 };
 
-/// Bytes of shared memory a block may ask for.
-constexpr int TILE = 48 << 10;
+/// What a card's kernel has in `Step::op`: how many steps are done at once, less one, in
+/// the bits from COUNT on; and sums and products as one step, +-x y + z, where x is
+/// register a, y register b and z register c if nothing else is said.
+enum Form : unsigned {
+  PRODUCT = 1 << 6,
+  LESS_X = 1 << 7,
+  Y_ONE = 1 << 8,
+  Y_K = 1 << 9,
+  Z_NONE = 1 << 10,
+  Z_K = 1 << 11,
+  COUNT = 12,
+  // And readings and writings, where voxels have one axis (`brief`): the address of the
+  // first voxel's number is in the step (c and k), and the distance (a and b), so that
+  // nothing has to be read before it.  `to` is the register, of a writing, too.
+  LAID_OUT = 1 << 7,
+  ADDS = 1 << 8,
+  OF_OP = (1 << 6) - 1
+};
+
+Step for_card(Step s, const Place *places, bool one_axis) {
+  if (s.op == LOAD || s.op == STORE) {
+    const Place &p = places[s.op == LOAD ? s.a : s.b];
+    const int32_t apart = int32_t(p.strides[3]);
+    if (!one_axis)
+      return s;
+    s.to = s.op == LOAD ? s.to : s.a;
+    s.op = uint16_t(s.op | LAID_OUT | (p.adds ? ADDS : 0));
+    std::memcpy(&s.a, &apart, sizeof apart);
+    std::memcpy(&s.c, &p.data, sizeof p.data);
+    return s;
+  }
+  const auto with = [&](unsigned form) { s.op = uint16_t(PRODUCT | form); };
+  switch (s.op) {
+  case ADD: s.c = s.b, s.b = 0, with(Y_ONE); break;
+  case SUB: s.c = s.a, s.a = s.b, s.b = 0, with(LESS_X | Y_ONE); break;
+  case MUL: with(Z_NONE); break;
+  case MULK: with(Y_K | Z_NONE); break;
+  case ADDK: with(Y_ONE | Z_K); break;
+  case KSUB: with(LESS_X | Y_ONE | Z_K); break;
+  case FMA: with(0); break;
+  case FMAK: with(Y_K); break;
+  case FNMA: with(LESS_X); break;
+  default: break;
+  }
+  return s;
+}
 
 float __device__ __forceinline__ as_float(unsigned bits) {
   float k;
@@ -51,13 +95,6 @@ static float room[TILE / 4];
 #else
 extern __shared__ __align__(16) float room[];
 #endif
-
-constexpr int SOME = 16;    // rows of a table at a time
-constexpr int BLOCK = 1024; // numbers of a table in shared memory
-constexpr int STAGE = BLOCK - LATE; // without what is read behind the last row, and not used
-
-/// Numbers of a row, which are read four at a time.
-__host__ __device__ __forceinline__ int padded(int count) { return (count + 3) / 4 * 4; }
 
 /// The function of a table (`Shape`) and its derivative.
 template <int SHAPE> __device__ __forceinline__ void shaped(float x, float &value, float &slope) {
@@ -271,27 +308,6 @@ __device__ __forceinline__ void rows(const Table &q, int kind, int from, int to,
   }
 }
 
-/// How many sums a kernel keeps in a thread's registers.  Each is a kernel of its own: a
-/// thread has the registers of a kernel's largest branch, and they decide how many
-/// threads are on a processor of the card.  A program takes the first that serves its steps.
-enum Room { FEW, EIGHT, SIXTEEN, MANY, ANY };
-
-/// `stage` becomes the numbers of the table that a block then holds, at least.
-inline Room room_for(const Table &q, const Step &s, int &stage) {
-  const int kind = s.c & 3, D = q.inputs, P = q.outputs, first = kind == BACK ? D : P;
-  Range values;
-  std::memcpy(&values, &s.k, sizeof values);
-  const bool also = s.c & ALSO, more = also && values.from / 4 != (values.to - 1) / 4;
-  const int columns = 1 + D + padded(first) + (kind == BACK ? P + (also ? 4 : 0) : 0);
-  const bool few = s.c == VALUES && first <= 4 && 2 * SOME * columns <= STAGE;
-  if (more || first > 24 || SOME * columns > STAGE)
-    return stage = BLOCK, ANY;
-  stage = std::max(stage, STAGE / columns / SOME * SOME * columns + LATE);
-  if (few)
-    return FEW;
-  return first <= 8 ? EIGHT : first <= 16 ? SIXTEEN : MANY;
-}
-
 template <int SHAPE, int T, int V, int ROOM, class At>
 __device__ __forceinline__ void rows(const Table &q, int kind, int from, int to, int four,
                                      float *stage, At at) {
@@ -332,16 +348,16 @@ __device__ __forceinline__ void nearest(const Table &t, bool all, X x, int to, f
 /// Where a voxel is, by its number.
 struct Where {
   int64_t number;
-  int64_t at[4];
+  unsigned at[4]; // a division of 64 bits is a function, for which registers are cleared
   __device__ __forceinline__ Where() {}
   __device__ __forceinline__ Where(const Card &q, int64_t number) : number(number) {
-    int64_t rest = number;
+    unsigned rest = unsigned(number);
 #pragma unroll
     for (int k = 3; k >= 0; --k) {
       at[k] = 0;
-      if (q.n[k] > 1) { // most have one axis (`brief`), and dividing is slow
-        const int64_t next = q.first == k ? 0 : rest / q.n[k];
-        at[k] = rest - next * q.n[k], rest = next;
+      if (q.n[k] > 1) { // some have fewer axes (`brief`), and dividing is slow
+        const unsigned next = q.first == k ? 0 : rest / unsigned(q.n[k]);
+        at[k] = rest - next * unsigned(q.n[k]), rest = next;
       }
     }
   }
@@ -372,20 +388,125 @@ template <int V, class At> struct Signal {
   }
 };
 
-/// Blocks that a processor of the card is to have room for, of a kernel with a table: its
-/// threads get no more registers than leave it.  Each is as many as spill nothing in the
-/// loops over the rows, or as the shared memory allows.
-constexpr int together(int V, int SHAPE, int ROOM) {
+/// Blocks that a processor is to have room for (`together`), of any kernel.
+constexpr int blocks_for(int V, int SHAPE, int ROOM) {
   if (SHAPE >= SIGNALS) { // which has its voxels in registers, and forty more or some
     const int kind = (SHAPE - SIGNALS) % 6, numbers = (SHAPE - SIGNALS) / 6 * (kind < 2 ? 1 : 2);
     return V == 1 ? 7 : 65536 / (128 * (4 * numbers + (kind < 4 ? 40 : 48)));
   }
-  return V == 1 ? 1 : ROOM == FEW ? 8 : ROOM == EIGHT || ROOM == SIXTEEN ? 6 : 4;
+  return V == 1 ? 1 : together(ROOM);
+}
+
+/// Up to N steps that need nothing of each other (`at_once`), `some` of them, from `w` on:
+/// all are asked for before the first is waited for, as is what they read.
+template <int N>
+__device__ __forceinline__ void words(const Words *steps, int some, Words (&w)[N]) {
+#pragma unroll
+  for (int i = 1; i < N; ++i)
+    w[i] = i < some ? steps[i] : Words{};
+}
+
+template <int V, int N, class At>
+__device__ __forceinline__ void products(const Words (&w)[N], int some, At held) {
+  float to[N][V];
+#pragma unroll
+  for (int i = 0; i < N; ++i) {
+    const unsigned form = w[i].op_to;
+    const float k = as_float(w[i].k);
+#pragma unroll
+    for (int v = 0; v < V; ++v) {
+      const float x = held(w[i].a_b & 0xffff, v), b = held(w[i].a_b >> 16, v),
+                  c = held(w[i].c & 0xffff, v);
+      const float y = form & Y_ONE ? 1.f : form & Y_K ? k : b;
+      const float z = form & Z_NONE ? -0.f : form & Z_K ? k : c;
+      to[i][v] = fmaf(form & LESS_X ? -x : x, y, z);
+    }
+  }
+#pragma unroll
+  for (int i = 0; i < N; ++i)
+    if (i < some)
+#pragma unroll
+      for (int v = 0; v < V; ++v)
+        held(w[i].op_to >> 16, v) = to[i][v];
+}
+
+/// Readings and writings of arrays that are LAID_OUT.
+template <int V, int N, class At>
+__device__ __forceinline__ void arrays(const Card &q, int64_t first, int apart, const Words (&w)[N],
+                                       int some, bool writes, At held) {
+  const auto there = [&](int i, int v) {
+    return reinterpret_cast<float *>(uint64_t(w[i].k) << 32 | w[i].c) +
+           (first + v * apart) * int(w[i].a_b);
+  };
+  float now[N][V];
+#pragma unroll
+  for (int i = 0; i < N; ++i)
+#pragma unroll
+    for (int v = 0; v < V; ++v)
+      now[i][v] = i < some && first + v * apart < q.voxels && (!writes || w[i].op_to & ADDS)
+                      ? *there(i, v)
+                      : -0.f;
+#pragma unroll
+  for (int i = 0; i < N; ++i)
+    if (i < some)
+#pragma unroll
+      for (int v = 0; v < V; ++v)
+        if (float &one = held(w[i].op_to >> 16, v); !writes)
+          one = now[i][v];
+        else if (first + v * apart < q.voxels)
+          *there(i, v) = now[i][v] + one;
+}
+
+/// And of the others.
+template <int V, int N, class At>
+__device__ __forceinline__ void arrays(const Card &q, const Where (&mine)[V], const Words (&w)[N],
+                                       int some, bool writes, At held) {
+  float now[N][V];
+#pragma unroll
+  for (int i = 0; i < N; ++i) {
+    if (i >= some)
+      continue;
+    const Place &p = q.places[writes ? w[i].a_b >> 16 : w[i].a_b & 0xffff];
+    const bool reads = !writes || p.adds;
+#pragma unroll
+    for (int v = 0; v < V; ++v)
+      now[i][v] = reads && mine[v].number < q.voxels ? *mine[v].in(p) : -0.f;
+  }
+#pragma unroll
+  for (int i = 0; i < N; ++i)
+    if (i < some)
+#pragma unroll
+      for (int v = 0; v < V; ++v)
+        if (!writes)
+          held(w[i].op_to >> 16, v) = now[i][v];
+        else if (mine[v].number < q.voxels)
+          *mine[v].in(q.places[w[i].a_b >> 16]) = now[i][v] + held(w[i].a_b & 0xffff, v);
+}
+
+/// TAKE.
+template <int V, int N, class At>
+__device__ __forceinline__ void numbers(const Card &q, const Words (&w)[N], int some, At held) {
+  float now[N][V];
+#pragma unroll
+  for (int i = 0; i < N; ++i) {
+    if (i >= some)
+      continue;
+    const Table &t = q.tables[w[i].a_b >> 16];
+#pragma unroll
+    for (int v = 0; v < V; ++v)
+      now[i][v] = t.turns[row_of(t, held(w[i].a_b & 0xffff, v)) * t.turns_row + (w[i].c & 0xffff)];
+  }
+#pragma unroll
+  for (int i = 0; i < N; ++i)
+    if (i < some)
+#pragma unroll
+      for (int v = 0; v < V; ++v)
+        held(w[i].op_to >> 16, v) = now[i][v];
 }
 
 /// T threads a block with V voxels each.  SHAPE: of the tables, NONE or SEVERAL of them.
 template <int T, int V, int SHAPE, int ROOM>
-__global__ void __launch_bounds__(T, together(V, SHAPE, ROOM)) k_formula(Card q) {
+__global__ void __launch_bounds__(T, blocks_for(V, SHAPE, ROOM)) k_formula(Card q) {
   const int64_t first = int64_t(blockIdx.x) * V * T + threadIdx.x;
   if (SHAPE == NONE && first >= q.voxels)
     return; // with a table all threads copy
@@ -402,7 +523,7 @@ __global__ void __launch_bounds__(T, together(V, SHAPE, ROOM)) k_formula(Card q)
     const Words w = next;
     const unsigned to = w.op_to >> 16, ia = w.a_b & 0xffff, ib = w.a_b >> 16, ic = w.c & 0xffff;
     const float k = as_float(w.k);
-    const unsigned op = w.op_to & 0xffff;
+    const unsigned op = w.op_to & OF_OP;
     if constexpr (SHAPE != NONE)
       if (op == ROWS) {
         const Table t = q.tables[ib];
@@ -435,59 +556,39 @@ __global__ void __launch_bounds__(T, together(V, SHAPE, ROOM)) k_formula(Card q)
           next = q.steps[s + 1]; // which takes no registers during the rows
         continue;
       }
-    if (s + 1 < q.count)
+    const int some = 1 + int(w.op_to >> COUNT & 3);
+    const Words *const here = q.steps + s;
+    if ((s += some - 1) + 1 < q.count)
       next = q.steps[s + 1];
-    if (op == LOAD || op == STORE) {
-      // Beside many rows this is nothing, and would else take registers during them.
-      Where mine[V];
-#pragma unroll
-      for (int v = 0; v < V; ++v)
-        mine[v] = SHAPE == NONE ? only : Where(q, first + v * T);
-      if (op == STORE) {
-        const Place &p = q.places[ib];
-#pragma unroll
-        for (int v = 0; v < V; ++v)
-          if (mine[v].number < q.voxels) {
-            float *const there = mine[v].in(p);
-            *there = p.adds ? *there + held(ia, v) : held(ia, v);
-          }
-        continue;
+    // Four voxels of a thread overlap each other's waits, and leave few registers.
+    constexpr int N = V > 2 ? 1 : AT_ONCE;
+    if (w.op_to & PRODUCT && (some == 1 || N == 1)) {
+      for (int i = 0; i < some; ++i) {
+        const Words one[1] = {i ? here[i] : w};
+        products<V>(one, 1, held);
       }
-      // Of readings that follow each other all are asked for before the first is waited for.
-      constexpr int SOME = SHAPE == NONE ? 1 : 4;
-      unsigned into[SOME];
-      float now[SOME][V];
-      int some = 0;
-      Words one = w;
-#pragma unroll
-      for (int i = 0; i < SOME; ++i)
-        if (some == i &&
-            (i == 0 || (s + i < q.count && ((one = q.steps[s + i]).op_to & 0xffff) == LOAD))) {
-          const Place &p = q.places[one.a_b & 0xffff];
-          into[i] = one.op_to >> 16, ++some;
-#pragma unroll
-          for (int v = 0; v < V; ++v)
-            now[i][v] = mine[v].number < q.voxels ? *mine[v].in(p) : 0.f;
-        }
-#pragma unroll
-      for (int i = 0; i < SOME; ++i)
-        if (i < some)
-#pragma unroll
-          for (int v = 0; v < V; ++v)
-            held(into[i], v) = now[i][v];
-      if (some > 1 && (s += some - 1) + 1 < q.count)
-        next = q.steps[s + 1];
       continue;
     }
-    if (op == TAKE) {
-      const Table &t = q.tables[ib];
-      float now[V];
+    if (w.op_to & PRODUCT || op == LOAD || op == STORE || op == TAKE) {
+      for (int i = 0; i < some; i += N) {
+        Words all[N] = {i ? here[i] : w};
+        const int count = some - i;
+        words(here + i, count, all);
+        if (w.op_to & PRODUCT) {
+          products<V>(all, count, held);
+        } else if (op == TAKE) {
+          numbers<V>(q, all, count, held);
+        } else if (w.op_to & LAID_OUT) {
+          arrays<V>(q, first, T, all, count, op == STORE, held);
+        } else {
+          // Beside many rows this is nothing, and would else take registers during them.
+          Where mine[V];
 #pragma unroll
-      for (int v = 0; v < V; ++v)
-        now[v] = t.turns[row_of(t, held(ia, v)) * t.turns_row + ic];
-#pragma unroll
-      for (int v = 0; v < V; ++v)
-        held(to, v) = now[v];
+          for (int v = 0; v < V; ++v)
+            mine[v] = SHAPE == NONE ? only : Where(q, first + v * T);
+          arrays<V>(q, mine, all, count, op == STORE, held);
+        }
+      }
       continue;
     }
 #pragma unroll
@@ -497,22 +598,13 @@ __global__ void __launch_bounds__(T, together(V, SHAPE, ROOM)) k_formula(Card q)
       float r;
       switch (op) {
       case CONST: r = k; break;
-      case ADD: r = a + b; break;
-      case SUB: r = a - b; break;
-      case MUL: r = a * b; break;
       case DIV: r = a / b; break;
       case MAX: r = a > b ? a : b; break;
       case MIN: r = a < b ? a : b; break;
       case LESS: r = a < b; break;
       case EQUAL: r = a == b; break;
       case SELECT: r = c != 0.f ? a : b; break;
-      case MULK: r = a * k; break;
-      case ADDK: r = a + k; break;
-      case KSUB: r = k - a; break;
       case KDIV: r = k / a; break;
-      case FMA: r = fmaf(a, b, c); break;
-      case FMAK: r = fmaf(a, k, c); break;
-      case FNMA: r = fmaf(-a, b, c); break;
       case EXP: r = expf(a); break;
       case LOG: r = logf(a); break;
       case SQRT: r = sqrtf(a); break;
@@ -648,9 +740,8 @@ mrlang_cuda_formula(const void *steps, const void *ports, const int64_t *sizes, 
   const auto stream = static_cast<cudaStream_t>(queue);
   const size_t first = sizeof(Step) * sizes[0], last = first + sizeof(Place) * sizes[1];
   const size_t all = last + sizeof(Table) * sizes[3];
-  // Memory of the host that is not pinned is read before the copy returns.
   std::vector<char> table(all);
-  std::memcpy(table.data(), steps, first);
+  const Step *const step = static_cast<const Step *>(steps);
   Place *const places = reinterpret_cast<Place *>(table.data() + first);
   for (int64_t i = 0; i < sizes[1]; ++i) {
     const Array &a = t.of(port[i]);
@@ -662,7 +753,6 @@ mrlang_cuda_formula(const void *steps, const void *ports, const int64_t *sizes, 
   }
   if (sizes[3])
     std::memcpy(table.data() + last, t.tables, sizeof(Table) * sizes[3]);
-  cudaMemcpyAsync(held, table.data(), all, cudaMemcpyHostToDevice, stream);
   Card q;
   q.steps = static_cast<const Words *>(held);
   q.places = reinterpret_cast<const Place *>(static_cast<const char *>(held) + first);
@@ -672,6 +762,18 @@ mrlang_cuda_formula(const void *steps, const void *ports, const int64_t *sizes, 
   for (int k = 0; k < 4; ++k)
     q.voxels *= q.n[k] = t.n[k];
   brief(q, places, sizes[1]);
+  const bool one_axis =
+      q.first == 3 && std::all_of(places, places + sizes[1], [](const Place &p) {
+        return p.strides[3] == int32_t(p.strides[3]);
+      });
+  for (int64_t i = 0; i < sizes[0];)
+    for (int some = at_once(step + i, sizes[0] - i), k = 0; k < some; ++k, ++i) {
+      Step one = for_card(step[i], places, one_axis);
+      one.op = uint16_t(one.op | (k ? 0 : some - 1) << COUNT);
+      std::memcpy(table.data() + i * sizeof one, &one, sizeof one);
+    }
+  // Memory of the host that is not pinned is read before the copy returns.
+  cudaMemcpyAsync(held, table.data(), all, cudaMemcpyHostToDevice, stream);
   bool fits = false;
   int shape = NONE; // of tables whose rows are summed or looked at
   const Table *signals = nullptr;
@@ -687,9 +789,8 @@ mrlang_cuda_formula(const void *steps, const void *ports, const int64_t *sizes, 
   shape = shape >= TAKEN ? int(SEVERAL) : shape;
   int room = FEW, stage = 0; // for the step that needs the most
   for (int64_t i = 0; i < sizes[0]; ++i)
-    if (const Step &s = static_cast<const Step *>(steps)[i];
-        s.op == ROWS && t.tables[s.b].shape < TAKEN)
-      room = std::max(room, int(room_for(t.tables[s.b], s, stage)));
+    if (const Step &s = step[i]; s.op == ROWS && t.tables[s.b].shape < TAKEN)
+      room = std::max(room, int(room_for(t.tables[s.b].inputs, t.tables[s.b].outputs, s, stage)));
   if (shape == SEVERAL || room == ANY)
     room = ANY, stage = BLOCK;
   switch (shape) {
