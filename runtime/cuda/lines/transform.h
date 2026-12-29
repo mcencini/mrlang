@@ -650,7 +650,7 @@ struct odd {
 		const cplx first = take(0);
 		/* Zeros first: what is left as it was, of a smaller factor, is kept by the compiler from
 		 * one round of every loop around this to the next, 60 registers of a kernel that goes
-		 * over coils.  Half the values were on its stack (A40, rows of 496 of one volume: 0.77 ms, 0.51 without). */
+		 * over coils.  Up to 368 bytes a thread were on its stack, and 24 are left (nvcc). */
 		cplx even[HALF] = {}, uneven[HALF] = {}, all = first;
 
 		MRLANG_UNROLL
