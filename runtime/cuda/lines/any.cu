@@ -743,12 +743,19 @@ static bool each(const AnyEachOf<M>& op, const size_t* n)
 	return true;
 }
 
-static void zero(const AnyZero& op, const size_t* n)
+/* Zeros in `items` images, `out.image` apart. */
+static void zero(const AnyZero& op, const size_t* n, size_t items)
 {
-	over_threads(n[0] * n[1], [&](size_t begin, size_t end) {
+	const size_t rows = n[0] * n[1];
 
-		for (size_t r = begin; r < end; r++)
-			memset((void*)(op.out.p + op.out.at((unsigned)(r / n[1]), (unsigned)(r % n[1]), 0)), 0, sizeof(cplx) * n[2]);
+	over_threads(rows * items, [&](size_t begin, size_t end) {
+
+		for (size_t k = begin; k < end; k++) {
+
+			const size_t r = k % rows;
+
+			memset((void*)(op.out.p + op.out.at((unsigned)(r / n[1]), (unsigned)(r % n[1]), 0) + k / rows * op.out.image), 0, sizeof(cplx) * n[2]);
+		}
 	});
 }
 
@@ -1169,7 +1176,7 @@ static bool fold(const AnyFold& f, size_t count, size_t most)
 
 #else
 
-static void zero(const AnyZero& op, const size_t* n) { pass_each(n[0] * n[1] * n[2], op, stream()); }
+static void zero(const AnyZero& op, const size_t* n, size_t items) { pass_each(n[0] * n[1] * n[2] * items, op, stream()); }
 static bool fold(const AnyFold& f, size_t count, size_t most)
 {
 	if (MIXED == f.kind)
@@ -1997,15 +2004,13 @@ struct Any {
 			return;
 
 		const size_t places[3] = { (size_t)n[0], (size_t)n[1], (size_t)n[2] };
-		AnyZero op = { first, Divisor((unsigned)n[1]), Divisor((unsigned)n[2]) };
+		AnyZero op = { first, Divisor((unsigned)n[0]), Divisor((unsigned)n[1]), Divisor((unsigned)n[2]) };
 
-		for (unsigned item = 0; item < ((next.p == first.p) ? 1 : items); item++) {
+		/* All in one launch: they are small where there are many. */
+		op.out.image = (size_t)(next.p - first.p);
 
-			if (0 == ((0 == item) ? first.adds : next.adds))
-				zero(op, places);
-
-			op.out.p += next.p - first.p;
-		}
+		if (0 == first.adds)
+			zero(op, places, ((next.p == first.p) || (0 != next.adds)) ? 1 : items);
 	}
 
 	static Gathered gathered(const compose::Place& at)
@@ -2078,19 +2083,14 @@ struct Any {
 		if (zeros && (reached < made[0] * made[1] * made[2]) && !(part && (RISE == f.way))) {
 
 			const size_t n[3] = { (size_t)p.out[0], (size_t)p.out[1], (size_t)p.out[2] };
-			AnyZero op = { f.out, Divisor((unsigned)n[1]), Divisor((unsigned)n[2]) };
+			AnyZero op = { f.out, Divisor((unsigned)n[0]), Divisor((unsigned)n[1]), Divisor((unsigned)n[2]) };
 
 			if (part)	/* counted from the whole grid's first place */
 				op.out.p += f.out.at((0 == t.begin) ? (unsigned)strip.lo[0] : 0, (1 == t.begin) ? (unsigned)strip.lo[1] : 0,
 						(2 == t.begin) ? (unsigned)strip.lo[2] : 0);
 
-			for (unsigned item = 0; item < ((0 == f.out.image) ? 1 : items); item++) {
-
-				if (!f.summed(item))
-					zero(op, n);
-
-				op.out.p += f.out.image;
-			}
+			if (!f.summed(0))
+				zero(op, n, ((0 == f.out.image) || f.summed(1)) ? 1 : items);
 		}
 
 		if (nullptr != only) {	/* the caller goes over the places */
