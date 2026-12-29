@@ -710,10 +710,17 @@ static void in_order(List& w)
 struct Beside {
 
 	unsigned items, coils;
+	bool one = false;	/* image that all items load */
 };
 
 template <class Op>
-static Many<Op> many(const Op& a, const Op& b, Beside n) { return Many<Op>(a, b, n.items, n.coils); }
+static Many<Op> many(const Op& a, const Op& b, Beside n)
+{
+	Many<Op> all(a, b, n.items, n.coils);
+
+	all.one = n.one;
+	return all;
+}
 
 static bool each(const AnyEach& op, const AnyEach& next, Beside beside, const size_t* n)
 {
@@ -1233,7 +1240,8 @@ struct Any {
 
 #ifndef MRLANG_LINES_LIBRARY
 		const bool one = (compose::Place::OUTPUT == p.store.array) && (p.store.image == next.store.image);
-		const Beside beside = { one ? 1u : (unsigned)group.items, one ? (unsigned)group.items : 1u };
+		const Beside beside = { one ? 1u : (unsigned)group.items, one ? (unsigned)group.items : 1u,
+			!one && (side[0].p == other[0].p) };
 #endif
 
 		const cplx scale = { p.scale[0], p.scale[1] };

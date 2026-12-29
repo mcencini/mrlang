@@ -1146,6 +1146,11 @@ struct Maker {
         falls = rises = falls && rises;
       rises = rises && (joined[i].kind == Pass::ROUND || !falls);
       if (rises) {
+        const size_t next = i + 2 < joined.size() ? joined[i + 2].begin : n;
+        rises = pays(joined[i + 1].begin, joined[i + 1].end, next, falls ? 2 : 1);
+        falls = falls && rises;
+      }
+      if (rises) {
         joined[i].end = joined[i + 1].end;
         joined[i].rises = true;
         joined.erase(joined.begin() + std::ptrdiff_t(i + 1));
@@ -1183,6 +1188,21 @@ struct Maker {
       }
     }
     return true;
+  }
+  /// Whether a transform had better take samples back to their places itself, between tokens
+  /// `begin` and `end`, with the next pass from `next` on.  It saves writing and reading them
+  /// for each image, twice (`folds`) where it also adds them up as it loads.  But then every
+  /// image is added to the sum by itself, where a pass over all of them writes it once: read
+  /// and written once more for each.  Such a sum is in the card's cache, so it counts half
+  /// (A40, 8 coils: two places a sample pay, four are level or up to 23 % slower, 24 take
+  /// twice the time).  Loading one image for many costs nothing: their blocks run together.
+  bool pays(size_t begin, size_t end, size_t next, int64_t folds) const {
+    const int64_t images = images_at(end);
+    int64_t sums = images;
+    for (size_t k = end; k <= next; ++k)
+      sums = std::min(sums, images_at(k));
+    return (images - sums) * product(&grid[end][0], 3) <=
+           2 * folds * images * product(&grid[begin][0], 3);
   }
   /// Whether a pick has samples at every place of its grid, for all images.
   bool every(size_t k) const {

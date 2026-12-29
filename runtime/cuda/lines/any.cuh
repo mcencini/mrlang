@@ -1341,6 +1341,7 @@ struct Many {
 
 	Op a, b;	/* the first two */
 	unsigned items, coils;	/* `coils` write to one image, one after the other in a block */
+	bool one = false;	/* whether all items load one image */
 
 	Many(Op first, Op second, unsigned items, unsigned coils) : a(first), b(second), items(items), coils(coils) { a.beside(b); }
 
@@ -1353,14 +1354,17 @@ struct Many {
 	}
 };
 
-/* Blocks with the same places of all items follow each other in a launch, so that they run at
- * the same time: an image that all coils load comes from the card's memory once and from its
- * cache for the others. */
+/* Which part of which item a block does.  Where all items load one image, blocks with the same
+ * places of all follow each other in a launch, so that they run at the same time: the image
+ * comes from the card's memory for the first and from its cache for the others.  Else an item
+ * follows the other: arrays of their own side by side cost 3 to 5 % (A40, 256^3). */
 struct Together {
 
 	unsigned item, x;	/* the block's item, and which one of its item's blocks along x it is */
 
-	MRLANG_DEVICE Together(unsigned block, unsigned items) : item(block % items), x(block / items) {}
+	template <class Op>
+	MRLANG_DEVICE Together(unsigned block, unsigned blocks, const Many<Op>& ops)
+		: item(ops.one ? block % ops.items : block / (blocks / ops.items)), x(ops.one ? block / ops.items : block % (blocks / ops.items)) {}
 };
 
 /* A matrix in the middle of a transform needs more registers than the transform, up to four images
@@ -1382,7 +1386,7 @@ template <class Op, class L>
 __global__ MRLANG_ANY_REGISTERS(Op, L) void any_strided_kernel(Geom m, L l, const cplx* table, Many<Op> ops, int fwd, unsigned T)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
-	const Together mine(blockIdx.x, ops.items);
+	const Together mine(blockIdx.x, gridDim.x, ops);
 
 	for (unsigned c = 0; c < ops.coils; c++) {
 
@@ -1398,7 +1402,7 @@ template <class Op, class L>
 __global__ MRLANG_ANY_REGISTERS(Weighing, L) void any_round_kernel(Geom m, L l, const cplx* table, Many<Op> ops, unsigned T)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
-	const Together mine(blockIdx.x, ops.items);
+	const Together mine(blockIdx.x, gridDim.x, ops);
 
 	for (unsigned c = 0; c < ops.coils; c++) {
 
@@ -1414,7 +1418,7 @@ template <class Op, class L>
 __global__ MRLANG_ANY_REGISTERS(Op, L) void any_row_kernel(size_t rows, size_t plane, L l, const cplx* table, Many<Op> ops, int fwd, unsigned centred, unsigned T)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
-	const Together mine(blockIdx.x, ops.items);
+	const Together mine(blockIdx.x, gridDim.x, ops);
 
 	for (unsigned c = 0; c < ops.coils; c++) {
 
@@ -1559,7 +1563,7 @@ template <unsigned W, bool FORWARD>
 __global__ MRLANG_REGISTERS(Heavy) void any_side_kernel(Cube m, const cplx* table, const cplx* along, Many<AnySide> ops)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
-	const Together mine(blockIdx.x, ops.items);
+	const Together mine(blockIdx.x, gridDim.x, ops);
 
 	/* On the way in every item has a volume of its own. */
 	for (unsigned c = 0; c < (FORWARD ? 1 : ops.coils); c++) {
