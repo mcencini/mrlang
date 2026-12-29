@@ -222,10 +222,17 @@ MRLANG_DEVICE unsigned order(Length l, unsigned e)
 	/* Part r of the odd factor's m holds the frequencies m q + r, q
 	 * bit-reversed; with two stages, part r of the first's holds a r' + r,
 	 * r' the part of the second's, and so on with three. */
-	const unsigned part = e / N, inner = l.odd / l.outer, at = part % inner;
+	const unsigned part = e >> l.log2;
+
+	/* One stage, as for 192, 320 or 448: no division, which every value of a pass would take
+	 * that writes the natural order or reads it. */
+	if (l.outer == l.odd)
+		return l.odd * reversed(e & (N - 1), l.log2) + part;
+
+	const unsigned inner = l.odd / l.outer, at = part % inner;
 	const unsigned later = (inner == l.second) ? at : at / (inner / l.second) + l.second * (at % (inner / l.second));
 
-	return l.odd * reversed(e % N, l.log2) + l.outer * later + part / inner;
+	return l.odd * reversed(e & (N - 1), l.log2) + l.outer * later + part / inner;
 #endif
 }
 
