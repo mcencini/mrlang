@@ -370,6 +370,14 @@ other, so that it comes from the card's memory once and from its cache for the o
 passes of such parts go a coil at a time as before. It takes the working memory of all these parts,
 so a trial has it only where the memory allows.
 
+The shots of a motion encoding choose among these ways too (`_rigid._ShotLines._taken`). The first
+shot of a kind is timed, the kernel by hand among the ways, and the name of the fastest holds for
+all shots with as many coils and planes and as many lines up to a factor of two. The normal of a
+shot is written over its image. A kernel does that in place and passes do not, so their second image
+counts as memory they work in. On a card the lines of a shot are read and written where they lie
+among those of all shots, with no copy (`Composed.runs_apart`): legal where nothing is cleared or
+kept in the output as a whole. On a processor, passes take such lines only where they lie together.
+
 `_composed.ways(op, device)` lists every plan with each of these, named by both: `3d ... /
 strips`. The way by the rules comes first, and `lacking=False` leaves out what cannot run.
 `_composed.composed(op, device, name)` makes one or says why not; nothing takes its place. A
