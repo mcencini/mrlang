@@ -569,14 +569,20 @@ inline Nodes thinned(Nodes nodes, const std::vector<int> &kept, std::vector<Shap
 
 // --- a list that runs ---------------------------------------------------------------
 
+using Flags = std::vector<char>;
+
 /// A list of operations as the loops have them, in which every array it makes
 /// has a place in memory for as long as somebody reads it.
 class Compiled {
 public:
+  /// Of an input: it is in halves, and its memory is this list's once it is unpacked.
+  static constexpr char HALVED = 2;
   Nodes steps;
   std::vector<Shape> shapes; // of the arrays
   std::vector<int> inputs, outputs;
   std::vector<char> spent;      // by array: an input whose memory is this list's
+  std::vector<char> ours;       // ... or would be, but that it is in halves and only read
+  std::vector<int> light;       // the inputs that may be `Stored` in halves, by number
   std::vector<int> first, last; // by array: the steps that make and last read it
   std::vector<Shape> cells;     // the places
   std::vector<int> cell;        // by array: its place
@@ -607,6 +613,12 @@ public:
       back[v] = 0;
     for (Node &n : nodes)
       lower(n, whats, many);
+    readable();
+    ours = back;
+    ours.resize(shapes.size());
+    for (std::size_t i = 0; i < inputs.size(); ++i)
+      if (char &own = back[inputs[i]]; own == HALVED)
+        own = std::find(light.begin(), light.end(), int(i)) == light.end();
     spent = std::move(back);
     spent.resize(shapes.size());
     for (int i = 0; i < int(steps.size()); ++i)
@@ -628,6 +640,14 @@ public:
     write(whats);
   }
   Compiled(const Compiled &) = delete; // `ops` has addresses of `numbers`
+
+  /// For the next runs: which of the inputs are `Stored`, of those that are `light`.
+  void pack(const Flags &which) {
+    for (int i : light)
+      for (std::size_t k = 0; k < steps.size(); ++k)
+        if (steps[k].point == inputs[i])
+          ops[k].stored = which[i] ? entries(shapes[inputs[i]]) : 0;
+  }
 
   /// Memory beside the inputs, in arrays as large as the first.
   double vectors() const {
@@ -881,6 +901,20 @@ private:
   /// smaller as they should.
   static double enough(double tol, double term, double whole) {
     return term > 0 ? std::min(0.1 * tol * std::sqrt(whole / term), 0.01) : 0;
+  }
+
+  /// The inputs that nothing reads but the derivatives of shrinkages taken there.
+  void readable() {
+    std::vector<int> others(shapes.size()), points(shapes.size());
+    for (const Node &n : steps) {
+      n.reads([&](int v) { ++others[v]; });
+      if (n.kind == TANGENT)
+        ++points[n.point];
+    }
+    for (std::size_t i = 0; i < inputs.size(); ++i)
+      if (const int v = inputs[i]; points[v] && points[v] == others[v] &&
+                                   std::find(outputs.begin(), outputs.end(), v) == outputs.end())
+        light.push_back(int(i));
   }
 
   /// The one array of a split goes from turn to turn in half precision where only
@@ -1266,7 +1300,7 @@ private:
       steps[i].reads([&](int v) { later[v] = 1; });
     steps[solve].reads([&](int v) { later[v] = 0; });
     for (int v : inputs)
-      if (spent[v] && later[v])
+      if (ours[v] && later[v])
         idle.push_back(v);
   }
 
@@ -1404,7 +1438,6 @@ struct Kept {
   bool operator==(const Kept &o) const { return v == o.v && terms == o.terms; }
   int like() const { return v == NONE ? terms[0].second : v; }
 };
-using Flags = std::vector<char>;
 
 /// The operations of a step, on arrays by number: those that none of them makes
 /// come from outside.
@@ -1548,8 +1581,11 @@ public:
   /// The list that turns the gradients of the outputs, where `given`, into those
   /// of the inputs that `needs` them and of the learned scalars.  Its inputs are
   /// what it wants of the step, of which with `fresh` it may use the memory,
-  /// and those gradients, of which `lent` lose their values.
-  Backward backward(const Flags &needs, const Flags &given, const Flags &lent, bool fresh);
+  /// and those gradients, of which `lent` lose their values.  `packed`, by array of
+  /// `saved(needs)`: those that are there in halves (`Stored`).  Where only passes that
+  /// read them so have them, they stay so if that takes less memory: see `light`.
+  Backward backward(const Flags &needs, const Flags &given, const Flags &lent, bool fresh,
+                    const Flags &packed);
 
   /// The transpose again and again, for a step that is at its fixed point: the sum of
   /// (J^T)^k d.  A turn takes d to J^T d and adds that, so d gets smaller, and a
@@ -2165,16 +2201,31 @@ inline std::vector<int> Step::wanted(const Flags &needs, const std::vector<Kept>
 }
 
 inline Step::Backward Step::backward(const Flags &needs, const Flags &given, const Flags &lent,
-                                     bool fresh) {
+                                     bool fresh, const Flags &packed) {
   saved(needs); // first, as it decides which sums are kept
   Transpose t(*this, needs, given);
   Backward out{nullptr, wanted(needs, t.held), t.places};
   std::vector<int> from = t.at;
   from.insert(from.end(), t.incoming.begin(), t.incoming.end());
-  Flags own(t.held.size(), fresh);
-  own.insert(own.end(), lent.begin(), lent.end());
-  out.list = new Compiled(std::move(t.nodes), std::move(t.shapes), std::move(from),
-                          std::move(t.outputs), own, whats, count);
+  auto made = [&](bool open) {
+    Flags own(t.held.size(), fresh);
+    for (std::size_t i = 0; i < own.size(); ++i)
+      if (fresh && !open && packed[out.wants[i]])
+        own[i] = Compiled::HALVED;
+    own.insert(own.end(), lent.begin(), lent.end());
+    return std::make_unique<Compiled>(t.nodes, t.shapes, from, t.outputs, own, whats, count);
+  };
+  auto list = made(false);
+  double halves = 0; // what they take less than the arrays, in images
+  for (int i : list->light)
+    if (i < int(out.wants.size()) && packed[out.wants[i]])
+      halves += 0.5 * double(entries(t.shapes[from[i]])) / double(entries(t.shapes[0]));
+  if (fresh && halves > 0)
+    if (auto other = made(true); other->vectors() + halves < list->vectors()) {
+      other->light.clear();
+      list = std::move(other);
+    }
+  out.list = list.release();
   return out;
 }
 

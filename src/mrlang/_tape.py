@@ -30,6 +30,7 @@ import time
 import types
 import weakref
 from collections.abc import Sequence
+from typing import NamedTuple
 
 import torch
 from torch.autograd import forward_ad as fwAD
@@ -1161,10 +1162,17 @@ def _back(node, again: bool = False) -> list[torch.Tensor]:
     ]
     if not again and any(shape is not None for shape in node.shapes):
         node.maybe_clear_saved_tensors()  # unless the graph is used once more
-    for i, shape in enumerate(node.shapes):
-        if shape is not None:
-            saved[i] = _native.unhalve(saved[i], shape)
-    return saved
+    return [
+        t if shape is None else _Packed(t, shape)
+        for t, shape in zip(saved, node.shapes, strict=True)
+    ]
+
+
+class _Packed(NamedTuple):
+    """An array in half precision (``_native.halve``)."""
+
+    tensor: torch.Tensor
+    shape: tuple[int, ...]
 
 
 def _lighter(saved, others):
@@ -1474,12 +1482,15 @@ class Plan:
     ):
         """The gradients of the learned scalars and of the inputs.  ``fresh``:
         ``saved`` are copies that nobody else reads."""
-        key = needs, given, spent if any(spent) else (), fresh
+        packed = tuple(isinstance(t, _Packed) for t in saved)
+        key = needs, given, spent if any(spent) else (), fresh, packed
         if key not in self._backward:
             made, *where = self.step.backward(*key)
             self._backward[key] = Compiled(self, made), *where
         run, wants, places = self._backward[key]
-        made = run.run(values, [*(saved[i] for i in wants), *grads], drawn)
+        inputs = [*(saved[i] for i in wants), *grads]
+        saved.clear()  # what is unpacked goes
+        made = run.run(values, inputs, drawn)
         return run.list.gradients(), [None if i < 0 else made[i] for i in places]
 
     def tangent(self, needs, some, values, saved, moved, spent=(), drawn=None):
@@ -1545,7 +1556,7 @@ class Compiled:
         self.cells, self.inputs, self.outputs, self.idle, self.spent, over = (
             made.places()
         )
-        self.halves = made.halves()
+        self.halves, self._light = made.halves(), frozenset(made.light())
         self._vectors, self._to_come, self._asked = made.vectors(), 0.0, -math.inf
         self._programs, self._views = {}, {}
         #: The places that its solve has at a time, if not all.
@@ -1644,11 +1655,24 @@ class Compiled:
             system.grid = ctypes.pointer(self._grid)
         return system
 
+    def _open(self, inputs: list) -> None:
+        """Of the ``_Packed`` ones among the inputs, those stay as they are that every
+        pass can read so."""
+        packed = [isinstance(t, _Packed) for t in inputs]
+        for i, (t, on) in enumerate(zip(inputs, packed, strict=True)):
+            if on and i in self._light:
+                inputs[i] = t.tensor
+            elif on:
+                packed[i], inputs[i] = False, _native.unhalve(*t)
+        if self._light:
+            self.list.pack(tuple(packed))
+
     def run(self, values, inputs, drawn: dict | None = None) -> list[torch.Tensor]:
         """The outputs' arrays.  ``drawn``: the random shifts by proximal step, which
         a list with their derivatives reads and another one writes."""
         with self._one:
-            return self._run(values, list(inputs), drawn)
+            inputs = inputs if isinstance(inputs, list) else list(inputs)
+            return self._run(values, inputs, drawn)
 
     def _shuffle(self, turns: int, drawn: dict | None) -> None:
         for at, s in zip(self._which, self._steps, strict=True):
@@ -1705,6 +1729,8 @@ class Compiled:
         if sizes and _stream.apart(self.like, self.vectors, self.device, sizes):
             return None
         with self._one:
+            inputs = list(inputs)
+            self._open(inputs)
             self._set(values[0])
             within, mix = WITHIN.get(), None if mixing is None else mixing.address
             self.list.turns(tuple(values), count, still, within, beside, mix)
@@ -1822,15 +1848,18 @@ class Compiled:
             self.list.calls(None)
 
     def _run(self, values, inputs, drawn):
+        self._open(inputs)
         self._set(values)
         pool, waited = self.pool, set()
         if self.idle:
-            sizes = [math.prod(self.cells[self.inputs[k]]) for k in self.idle]
-            sizes = [size / max(self.like.numel(), 1) for size in sizes]
+            sizes = [inputs[k].numel() * inputs[k].element_size() for k in self.idle]
+            size = max(self.like.numel() * self.like.element_size(), 1)
+            sizes = [n / size for n in sizes]
             count = _stream.apart(self.like, self.vectors, self.device, sizes)
             waited = set(self.idle[:count])
         for k in waited:
-            host = _native._room(self.like, self.device, inputs[k].shape, apart=True)
+            t = inputs[k]
+            host = _native._room(t, self.device, t.shape, apart=True)
             host.copy_(inputs[k], non_blocking=True)
             inputs[k].untyped_storage().resize_(0)
             inputs[k] = host
