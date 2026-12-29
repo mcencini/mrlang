@@ -2692,7 +2692,8 @@ inline bool fill(Plan *plan) {
 /// Every way through a product that the planner knows, each once, the one that `plan` takes
 /// first.  They differ in what `plan` settles by rules: three trips through a volume or five,
 /// transforms that cancel, passes joined, samples added up beside a transform, zeros between
-/// samples written with them (`fill`), and axes in front as places or as images.  All of them give the same image.  Those behind them, not
+/// samples written with them (`fill`), and, where something is kept between passes, axes in
+/// front as places or as images.  All of them give the same image.  Those behind them, not
 /// eligible, are as good but for one of the `limits`: they lack a kernel, and `plan.why` says
 /// which.  Where there is no way at all, one candidate with the reason.
 /// For looking at and for comparing, not for every plan that is made; `lacking` false leaves
@@ -2716,8 +2717,13 @@ inline std::vector<Candidate> plans(const Factor *factors, int64_t count, const 
     if (fill(&filled))
       once(std::move(filled), lacks);
   };
+  // Where the rules keep nothing between passes and took axes in front as places, the same with
+  // those as images is as many bytes in more launches: no candidate on a card (which takes
+  // tables).  A processor may share planes out among its threads, but not rows one by one:
+  // those are 65,536 parts of a slab.
+  int least = 0;
   const auto ways = [&](const Limits &l, const char *lacks) {
-    for (int axes = 0; axes <= 3; ++axes)
+    for (int axes = least; axes <= 3; ++axes)
       for (const bool cancel : {true, false}) {
         detail::Maker m(l);
         if (!detail::read(m, factors, count, axes, cancel))
@@ -2743,6 +2749,7 @@ inline std::vector<Candidate> plans(const Factor *factors, int64_t count, const 
   const bool good = first.good;
   const char *const why = first.why;
   if (good) {
+    least = first.work > 0 ? 0 : limits.tables ? first.axes : std::min(first.axes, 2);
     add(std::move(first), nullptr);
     all[0].chosen = true;
     ways(limits, nullptr);
