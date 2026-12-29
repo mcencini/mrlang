@@ -290,21 +290,7 @@ MRLANG_WITHIN void any_pair_block(size_t across, size_t plane, L l, const cplx* 
 	 * last axis, else the places of all its lines. */
 	const unsigned many = (2 == AX) ? W : P, width = (2 == AX) ? P : W;
 	const auto spot = [&](unsigned v, unsigned a, unsigned b) { return (2 == AX) ? (size_t)b * Q + v * W + a : (size_t)a * Q + v * W + b; };
-	/* (line, row, col) of a load or a store. */
 	const RowsAt rows(first, (2 == AX) ? plane : 1);
-	const auto placed = [&](unsigned j, unsigned c, const auto& what) {
-
-		if constexpr (2 == AX) {
-
-			const RowAt at = rows(c);
-
-			return what(at.z, at.y, j);
-
-		} else {
-
-			return what(j, row, (unsigned)first + c);
-		}
-	};
 
 	AnyRows<AX> one{ op.line };
 
@@ -313,16 +299,18 @@ MRLANG_WITHIN void any_pair_block(size_t across, size_t plane, L l, const cplx* 
 		const bool none = (1 == v) && (0 != mid.zero);
 
 		one.item = v;
-		settled<true>(one, [&](const auto& line) {
 
-			ahead<ahead_of<decltype(line)>>(many, width, tid, nthreads, [&](unsigned r, unsigned k) {
+		const auto filled = [&](const auto& line, const auto& get) {
 
-				const unsigned j = (2 == AX) ? k : r, c = (2 == AX) ? r : k;
+			ahead<ahead_of<decltype(line)>>(many, width, tid, nthreads,
+				[&](unsigned r, unsigned k) { return (none || (((2 == AX) ? r : k) >= live)) ? czero() : get(r, k); },
+				[&](unsigned r, unsigned k, cplx x) { tile[spot(v, r, k)] = x; });
+		};
 
-				return (none || (c >= live)) ? czero() : placed(j, c, [&](unsigned a, unsigned b, unsigned d) { return line.load(0, a, b, d); });
-
-			}, [&](unsigned r, unsigned k, cplx x) { tile[spot(v, r, k)] = x; });
-		});
+		if constexpr (2 == AX)
+			settled_rows<true>(one, rows, live, [&](const auto& line) { filled(line, [&](unsigned c, unsigned j) { return line.load(c, j); }); });
+		else
+			settled<true>(one, [&](const auto& line) { filled(line, [&](unsigned j, unsigned c) { return line.load(0, j, row, (unsigned)first + c); }); });
 	}
 
 	MRLANG_SYNC();
@@ -353,16 +341,18 @@ MRLANG_WITHIN void any_pair_block(size_t across, size_t plane, L l, const cplx* 
 	for (unsigned v = (0 != mid.alone) ? 1 : 0; v < 2; v++) {
 
 		one.item = v;
-		settled<false>(one, [&](const auto& line) {
 
-			for (Walk w(width, tid, nthreads); w.row < many; w.next()) {
+		const auto emptied = [&](const auto& put) {
 
-				const unsigned j = (2 == AX) ? w.col : w.row, c = (2 == AX) ? w.row : w.col;
+			for (Walk w(width, tid, nthreads); w.row < many; w.next())
+				if (((2 == AX) ? w.row : w.col) < live)
+					put(w.row, w.col, tile[spot(v, w.row, w.col)]);
+		};
 
-				if (c < live)
-					placed(j, c, [&](unsigned a, unsigned b, unsigned d) { line.store(0, tile[spot(v, w.row, w.col)], a, b, d); });
-			}
-		});
+		if constexpr (2 == AX)
+			settled_rows<false>(one, rows, live, [&](const auto& line) { emptied([&](unsigned c, unsigned j, cplx x) { line.store(x, c, j); }); });
+		else
+			settled<false>(one, [&](const auto& line) { emptied([&](unsigned j, unsigned c, cplx x) { line.store(0, x, j, row, (unsigned)first + c); }); });
 	}
 
 	if (GATHERS)
