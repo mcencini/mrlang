@@ -1045,7 +1045,7 @@ struct KnownStepping {
 
 /* `turned_block` of lines.cuh with the ways that weights are stored asked outside the loops. */
 template <int AX, class Line, class L>
-MRLANG_DEVICE void any_round_block(const Geom& m, L l, const cplx* table, const AnyRound<AX, Line>& op, unsigned T, cplx* smem,
+MRLANG_WITHIN void any_round_block(const Geom& m, L l, const cplx* table, const AnyRound<AX, Line>& op, unsigned T, cplx* smem,
 		size_t bx, size_t by, unsigned tid, unsigned nthreads)
 {
 	const Row Q = row_across(T);
@@ -1433,7 +1433,7 @@ __global__ MRLANG_ANY_REGISTERS(Op, L) void any_row_kernel(size_t rows, size_t p
 /* `inner_block` of lines.cuh for lines in their natural order.  What the weights of a line
  * have in common is found once and kept behind the tile, or in the column that pads it. */
 template <class Op, class L>
-MRLANG_DEVICE void any_inner_block(cplx* B, size_t rows, size_t nx, L l, unsigned centred, const cplx* table, const Op& op,
+MRLANG_WITHIN void any_inner_block(cplx* B, size_t rows, size_t nx, L l, unsigned centred, const cplx* table, const Op& op,
 		unsigned T, cplx* smem, size_t bx, unsigned tid, unsigned nthreads)
 {
 	cplx* const tile = staged(smem, table, l, tid, nthreads);
@@ -1489,7 +1489,7 @@ __global__ MRLANG_ANY_REGISTERS(Op, L) void any_inner_kernel(cplx* B, ptrdiff_t 
 
 /* One row of `count` images, `apart` from one another (`mixed_tile` of lines.cuh). */
 template <class Op, class L>
-MRLANG_DEVICE void any_mixed_block(cplx* B, size_t nx, unsigned count, size_t apart, L l, unsigned centred, const cplx* table, const Op& op,
+MRLANG_WITHIN void any_mixed_block(cplx* B, size_t nx, unsigned count, size_t apart, L l, unsigned centred, const cplx* table, const Op& op,
 		cplx* smem, size_t row, unsigned tid, unsigned nthreads)
 {
 	cplx* const tile = staged(smem, table, l, tid, nthreads);
@@ -1580,7 +1580,7 @@ __global__ MRLANG_REGISTERS(Heavy) void any_side_kernel(Cube m, const cplx* tabl
 
 /* The trip between them (compose::Pass::TURN): `cube_turn` of cube.cuh for T places of a row and S rows. */
 template <unsigned S, unsigned T>
-MRLANG_DEVICE void any_turn(const Cube& m, const cplx* table, const Weighing& op, cplx* grid, cplx* smem,
+MRLANG_WITHIN void any_turn(const Cube& m, const cplx* table, const Weighing& op, cplx* grid, cplx* smem,
 		unsigned bx, unsigned part, unsigned tid, unsigned nthreads)
 {
 	constexpr unsigned all = S * T;
