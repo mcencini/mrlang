@@ -2322,6 +2322,19 @@ __global__ __launch_bounds__(MRLANG_PLANE_THREADS, 2) void any_planes_kernel(Pla
 	/* The plane and the place in it of a column. */
 	const auto of = [](unsigned s, unsigned x) { return (1 == BESIDE) ? s : s * BESIDE + x % BESIDE; };
 	const auto in_row = [](unsigned x) { return (1 == BESIDE) ? x : x / BESIDE; };
+	/* Any list of weights, a value after the other.  Unrolled with the loads, for each way that a
+	 * coil's own weight is stored, they were four fifths of the kernel, which was 15 to 20 % slower
+	 * for them where there are none (A40). */
+	const auto listed = [&](const List& w, unsigned item, const AnyPlanes::End& e, unsigned s, Row Q, const auto& from, cplx* to) {
+
+		for (Walk k(T0, tid, n); k.row < a.n0; k.next())
+			if ((k.col < live) && e.has(k.row)) {
+
+				const unsigned j = k.row - e.from, x = x0 + k.col;
+
+				to[(size_t)k.row * Q + k.col] = w(from(k, j, x), item, j, of(s, x), in_row(x));
+			}
+	};
 
 	for (unsigned f = slot; f < a.items; f += slots) {
 
@@ -2330,16 +2343,23 @@ __global__ __launch_bounds__(MRLANG_PLANE_THREADS, 2) void any_planes_kernel(Pla
 		if (a.held) {
 
 			const AnyPlanes op = ops.item(anew(item));
+			const bool weighs = op.in.all.n > 0;
 			Walk w(T0, tid, n);
+
+			if (weighs)
+				listed(op.in.all, 0, op.in, s, Row(T0), [&](const Walk&, unsigned j, unsigned x) { return *op.in.template at<BESIDE>(j, of(s, x), in_row(x)); }, sum);
 
 			MRLANG_UNROLL
 			for (unsigned i = 0; i < MRLANG_PLANE_HELD; i++) {
 
 				const bool there = (w.row < a.n0) && (w.col < live) && op.in.has(w.row);
 
-				held[i] = there ? op.in.all(*op.in.template at<BESIDE>(w.row - op.in.from, of(s, x0 + w.col), in_row(x0 + w.col)), 0, w.row - op.in.from, of(s, x0 + w.col), in_row(x0 + w.col)) : czero();
+				held[i] = !there ? czero() : weighs ? sum[w.row * T0 + w.col] : *op.in.template at<BESIDE>(w.row - op.in.from, of(s, x0 + w.col), in_row(x0 + w.col));
 				w.next();
 			}
+
+			if (weighs)
+				MRLANG_SYNC();
 		}
 
 		for (unsigned k = tid; k < a.n0 * T0; k += n)
@@ -2352,6 +2372,10 @@ __global__ __launch_bounds__(MRLANG_PLANE_THREADS, 2) void any_planes_kernel(Pla
 			if (live > 0) {
 
 				const AnyPlanes op = ops.item(anew(item));
+				const bool weighs = !a.held && (op.in.all.n > 0);
+
+				if (weighs)
+					listed(op.in.all, 0, op.in, s, Q0, [&](const Walk&, unsigned j, unsigned x) { return *op.in.template at<BESIDE>(j, of(s, x), in_row(x)); }, tile);
 
 				with_own(op.in.own, c, [&](const auto& own) {
 
@@ -2363,7 +2387,10 @@ __global__ __launch_bounds__(MRLANG_PLANE_THREADS, 2) void any_planes_kernel(Pla
 						if ((w.row >= a.n0) || (w.col >= live) || !op.in.has(w.row))
 							return czero();
 
-						const cplx v = image(j, x);
+						const cplx v = image(w, j, x);
+
+						if constexpr (MIXED == K)
+							return v;
 
 						if constexpr (KEEPS<K>)
 							if (w.row < a.kept) {
@@ -2390,7 +2417,7 @@ __global__ __launch_bounds__(MRLANG_PLANE_THREADS, 2) void any_planes_kernel(Pla
 						MRLANG_UNROLL
 						for (unsigned k = 0; k < MRLANG_AHEAD; k++) {
 
-							v[k] = place(w, [&](unsigned j, unsigned x) { return image(k, j, x); });
+							v[k] = place(w, [&](const Walk& w, unsigned j, unsigned x) { return image(k, w, j, x); });
 							w.next();
 						}
 
@@ -2409,13 +2436,16 @@ __global__ __launch_bounds__(MRLANG_PLANE_THREADS, 2) void any_planes_kernel(Pla
 
 						MRLANG_UNROLL
 						for (unsigned i = 0; i < MRLANG_PLANE_HELD; i += MRLANG_AHEAD)
-							some(w, [&](unsigned k, unsigned, unsigned) { return held[i + k]; });
+							some(w, [&](unsigned k, const Walk&, unsigned, unsigned) { return held[i + k]; });
 
 					} else {
 
 						while (w.row < a.n0)
-							some(w, [&](unsigned, unsigned j, unsigned x) { return op.in.all(*op.in.template at<BESIDE>(j, of(s, x), in_row(x)), 0, j, of(s, x), in_row(x)); });
+							some(w, [&](unsigned, const Walk& w, unsigned j, unsigned x) { return weighs ? tile[(size_t)w.row * Q0 + w.col] : *op.in.template at<BESIDE>(j, of(s, x), in_row(x)); });
 					}
+
+					if constexpr (MIXED == K)
+						listed(op.in.own, c, op.in, s, Q0, [&](const Walk& w, unsigned, unsigned) { return tile[(size_t)w.row * Q0 + w.col]; }, tile);
 				});
 
 				MRLANG_SYNC();
