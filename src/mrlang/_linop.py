@@ -592,8 +592,8 @@ class Spread(Later):
 
 
 def refilled(f) -> bool:
-    """Whether the weights of ``f`` are written into between runs: what they hold while a
-    run is planned, maybe nothing yet, says nothing of what they will hold in it."""
+    """Whether the weights of ``f`` are written into between runs: what they hold while
+    a run is planned, maybe nothing yet, says nothing of what they will hold in it."""
     given = f.__dict__
     return given.get("_rewritten", False) or given.get("_refilled", False)
 
