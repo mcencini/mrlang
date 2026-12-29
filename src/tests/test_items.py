@@ -242,6 +242,24 @@ def test_sets_of_maps_go_with_an_entry_of_other_axes_each(how):
     close(A.N(x), A.H(A(x)), 5e-3)
 
 
+@pytest.mark.parametrize("axis", [-5, -3])
+def test_axes_of_one_length_that_change_places(axis, monkeypatch):
+    """A frame alone has the three sets of maps before the three coefficients, and the
+    prior looks along one of the two."""
+    basis = torch.linalg.qr(rand(4, 4))[0][:3]
+    mask = (rand(4, 6, 12, 1) < 0.6).float()
+
+    def solve(places):
+        monkeypatch.setenv("MRLANG_PLACES", places)
+        A = mr.Sense(cplx(3, 4, 12, 16), sets=True, basis=(basis, None), mask=mask)
+        assert A.ishape == (3, 6, 3, 12, 16)
+        prior = priors.Wavelet((axis,), 3.0, edges="mirror", family="haar")
+        b = A.N(cplx(*A.ishape))
+        return mr.fista(A.N, b, prior, step=0.2, iters=6)
+
+    close(solve("2"), solve("0"), 1e-5)
+
+
 class _Always:
     """The rules of ``runtime/common/cost.h``, but every series an image at a time."""
 
