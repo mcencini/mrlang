@@ -1,6 +1,7 @@
 """Common one-coil CPU decode for compact SENSE accuracy experiments."""
 
 import json
+import math
 from functools import partial
 
 import torch
@@ -16,6 +17,23 @@ FORMATS = {
     "int8": torch.int8,
     "int8x16": torch.int8,
 }
+
+
+def layout(shape, storage):
+    """Retained map bytes and the reusable one-coil decode buffer."""
+    coils, h, w = shape
+    if min(shape) < 1:
+        raise ValueError("empty grid")
+    sites = h * w
+    if storage == "fp32":
+        return 8 * coils * sites, 0
+    width = 16 if storage == "int8x16" else 2 * sites
+    if 2 * sites % width:
+        raise ValueError("incomplete scale block")
+    dtype = FORMATS[storage]
+    components = 2 * math.prod(shape)
+    scales = components // width * 4 if dtype == torch.int8 else 0
+    return components * dtype.itemsize + scales + sites + 4 * 8, 8 * sites
 
 
 class Packed:
@@ -38,11 +56,8 @@ class Packed:
         pairs = torch.view_as_real(maps)
         dtype = FORMATS[storage]
         width = 16 if storage == "int8x16" else pairs[0].numel()
-        scale_bytes = pairs.numel() // width * 4 if dtype == torch.int8 else 0
-        self.payload = (
-            pairs.numel() * dtype.itemsize + scale_bytes + mask.numel() + 4 * 8
-        )
-        if self.payload + pairs[0].nbytes > budget:
+        self.payload, decode = layout(maps.shape, storage)
+        if self.payload + decode > budget:
             raise MemoryError("map, metadata and decode budget exceeded")
         self.scales = None
         if dtype == torch.int8:
@@ -98,9 +113,12 @@ class Packed:
 
 
 def prepare(seed, rate, budget, *, storage):
+    return from_inputs(*inputs(seed, rate), budget, storage)
+
+
+def from_inputs(maps, mask, data, budget, storage):
     import mrlang as mr
 
-    maps, mask, data = inputs(seed, rate)
     source = StorageWeakRef(maps.untyped_storage())
     op = Packed(maps, mask, storage, budget)
     b = mr.Sense(maps, mask=mask, storage=torch.complex64).H(data)

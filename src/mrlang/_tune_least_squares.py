@@ -203,8 +203,8 @@ def tune_least_squares(
     With check="auto", also time alternative
     residual check intervals based on the warmup iteration count.
     Supply a representative image cotangent to measure both solves for
-    implicit data gradients. This requires positive damping, a local or
-    Cartesian encoding and allow_normal=False. Calibration inputs must be
+    implicit data gradients. This requires positive damping, a local,
+    Cartesian or direct NUFFT encoding and allow_normal=False. Inputs must be
     untracked. Replay accepts tracked data only with this option. Keep A
     fixed and use plan.solve(new_data) under the same thread and memory
     settings. The cap covers solver vectors, excluding operator workspace.

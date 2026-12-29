@@ -97,13 +97,16 @@ def face_equilibrium(
     shift: torch.Tensor,
     iters: int,
     tol: float,
+    prescribed: torch.Tensor | None = None,
+    values: torch.Tensor | None = None,
     active: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Solve (D.H W D + shift I)u = masked load with zero inactive response.
 
     The mask is fixed. Conductivities on enabled faces must be finite and
     nonnegative. Derivatives target the linear equilibrium, with convergence
-    checked on the primal, tangent and adjoint solves.
+    checked on the primal, tangent and adjoint solves. Optional prescribed
+    sites remain connected but take fixed Dirichlet data from values.
     """
     from . import _grid_equilibrium
     from ._differences import _AllValid
@@ -112,7 +115,15 @@ def face_equilibrium(
     grid, active, _, w = _faces(load, weights, axes, spacing, boundary, active)
     if not bool(_AllValid.apply(torch.isfinite(w) & (w >= 0))):
         raise ValueError("need finite nonnegative conductivities on active faces")
-    # Keep the shift on inactive sites. Their incident faces have zero
-    # weight and their right side vanishes, so the full system stays SPD.
-    rhs = torch.where(active, load, 0)
-    return _grid_equilibrium.solve(grid, rhs, (w,), _diffusion, shift, iters, tol)
+    return _grid_equilibrium.solve(
+        grid,
+        load,
+        (w,),
+        _diffusion,
+        shift,
+        iters,
+        tol,
+        prescribed=prescribed,
+        values=values,
+        active=active,
+    )

@@ -456,6 +456,8 @@ public:
   /// Whether every pass reads its arrays from memory again: then it is worth more to join
   /// two of them than where they share their trips through a cache (cpu/sweep.h).
   static constexpr bool Fetches = false;
+  /// Whether several passes can share one way through memory, see `swept` in layers.h.
+  static constexpr bool Sweeps = false;
 
   /// out = f in, or out += f in
   void combine(bool add, double f, void *in, void *out, int64_t n) {
