@@ -1,0 +1,135 @@
+"""Common one-coil CPU decode for compact SENSE accuracy experiments."""
+
+import json
+from functools import partial
+
+import torch
+from torch.multiprocessing.reductions import StorageWeakRef
+
+from bench.cg_map_budget import envelope, measure
+from bench.cg_refinement import inputs
+from bench.toeplitz_int8 import pack
+
+FORMATS = {
+    "fp16": torch.float16,
+    "bf16": torch.bfloat16,
+    "int8": torch.int8,
+    "int8x16": torch.int8,
+}
+
+
+class Packed:
+    """Immutable maps, binary mask and a single reusable real/imag pair buffer."""
+
+    def __init__(self, maps, mask, storage, budget):
+        if (
+            maps.ndim != 3
+            or maps.dtype != torch.complex64
+            or mask.dtype != torch.bool
+            or mask.shape != maps.shape[1:]
+            or maps.device.type != "cpu"
+            or mask.device.type != "cpu"
+            or maps.requires_grad
+            or not maps.is_contiguous()
+            or not maps.numel()
+        ):
+            raise ValueError("need fixed complex64 CPU coils and a binary grid")
+        self.mask = mask
+        pairs = torch.view_as_real(maps)
+        dtype = FORMATS[storage]
+        width = 16 if storage == "int8x16" else pairs[0].numel()
+        scale_bytes = pairs.numel() // width * 4 if dtype == torch.int8 else 0
+        self.payload = (
+            pairs.numel() * dtype.itemsize + scale_bytes + mask.numel() + 4 * 8
+        )
+        if self.payload + pairs[0].nbytes > budget:
+            raise MemoryError("map, metadata and decode budget exceeded")
+        self.scales = None
+        if dtype == torch.int8:
+            codes, scales = pack(pairs, width)
+            self.codes = codes.view_as(pairs)
+            self.scales = scales
+        else:
+            self.codes = pairs.to(dtype)
+        if not torch.isfinite(self.codes).all():
+            raise ValueError("unrepresentable map")
+        self.buffer = torch.empty_like(pairs[0])
+        if self.buffer.untyped_storage().nbytes() != pairs[0].nbytes:
+            raise AssertionError("unexpected coil buffer")
+
+    def coil(self, i):
+        self.buffer.copy_(self.codes[i])
+        if self.scales is not None:
+            self.buffer.view(self.scales.shape[1], -1).mul_(self.scales[i])
+        return torch.view_as_complex(self.buffer)
+
+    def metadata(self, maps):
+        # Full temporary allowed only at pack time. Check actual retained storage.
+        decoded = self.codes.float()
+        if self.scales is not None:
+            decoded.view(*self.scales.shape[:2], -1).mul_(self.scales)
+        meta = envelope(maps, decoded)
+        kept = [self.codes, meta[0]]
+        if self.scales is not None:
+            kept.append(self.scales)
+        if sum(t.untyped_storage().nbytes() for t in kept) + 32 != self.payload:
+            raise AssertionError("unexpected retained storage")
+        return meta
+
+    def __call__(self, x):
+        axes = (-2, -1)
+        images = x.new_empty((len(self.codes), *x.shape))
+        for i, out in enumerate(images):
+            torch.mul(x, self.coil(i), out=out)
+        data = torch.fft.fft2(torch.fft.ifftshift(images, dim=axes), norm="ortho")
+        return torch.fft.fftshift(data, dim=axes).mul_(self.mask)
+
+    def H(self, data):
+        axes = (-2, -1)
+        y = torch.fft.ifftshift(data * self.mask, dim=axes)
+        images = torch.fft.fftshift(torch.fft.ifft2(y, norm="ortho"), dim=axes)
+        x = torch.zeros_like(images[0])
+        for i, image in enumerate(images):
+            x.addcmul_(self.coil(i).conj_physical_(), image)
+        return x
+
+    def N(self, x):
+        return self.H(self(x))
+
+
+def prepare(seed, rate, budget, *, storage):
+    import mrlang as mr
+
+    maps, mask, data = inputs(seed, rate)
+    source = StorageWeakRef(maps.untyped_storage())
+    op = Packed(maps, mask, storage, budget)
+    b = mr.Sense(maps, mask=mask, storage=torch.complex64).H(data)
+    return op, b, op.metadata(maps), op.payload, source
+
+
+def study(seed, rate, shift):
+    for storage in FORMATS:
+        row = measure(
+            seed,
+            rate,
+            shift,
+            image=True,
+            budget=6432,
+            prepare_operator=partial(prepare, storage=storage),
+        )
+        row.update(storage=storage, decode_bytes=row["original_bytes"] // 4)
+        yield row
+
+
+def main():
+    torch.set_num_threads(1)
+    prepare(254, 0.5, 6432, storage="fp16")
+    for seed in range(254, 260):
+        for rate in (0.2, 0.5):
+            for shift in (0.001, 0.1):
+                for record in study(seed, rate, shift):
+                    print(json.dumps(record, allow_nan=False), flush=True)
+
+
+if __name__ == "__main__":
+    main()

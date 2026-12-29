@@ -21,7 +21,7 @@ def envelope(maps, stored):
     a = float(exact.norm(dim=0).max())
     q = float(decoded.cdouble().norm(dim=0).max())
     if not all(map(math.isfinite, (delta, a, q))):
-        raise ValueError("nonfinite maps or BF16 overflow")
+        raise ValueError("nonfinite maps or storage overflow")
     scale = math.nextafter(delta / 255, math.inf) if delta else 0.0
     codes = (
         (err / scale).ceil().byte()
@@ -109,14 +109,14 @@ def image_estimates(meta, x, b, qx, r, shift, local):
 
 
 @torch.no_grad()
-def measure(seed, rate, shift, *, image=False):
+def measure(seed, rate, shift, *, image=False, prepare_operator=prepare, budget=4384):
     import mrlang as mr
     from mrlang import _runtime
 
     if _runtime.solver_library("cpu") is None:
         raise RuntimeError("native CPU CG required")
     start = perf_counter_ns()
-    op, b, meta, payload, source = prepare(seed, rate, 4384)
+    op, b, meta, payload, source = prepare_operator(seed, rate, budget)
     setup = (perf_counter_ns() - start) / 1e6
     if not source.expired():
         raise AssertionError("FP32 maps still live")
