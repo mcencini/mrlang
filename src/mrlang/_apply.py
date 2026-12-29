@@ -941,7 +941,9 @@ def _attempt(op: LinearOperator, x: torch.Tensor) -> torch.Tensor | None:
     ready = op._kept.get("ready")
     if ready is None:
         return None
-    launch, splits, counts = ready
+    launch, splits, counts, at_once = ready
+    if at_once is not None:  # all of the below in the extension
+        return at_once(x)
     for counter, then in counts:
         if counter._version != then:  # something was written into the weights
             return None
@@ -958,6 +960,16 @@ def _split_of(part: LinearOperator, device: torch.device):
     return None if part.__dict__.get("_whole") else _stream.find_split(part)
 
 
+def _asked(launch, splits: tuple, op: LinearOperator, device: torch.device) -> tuple:
+    """What ``_attempt`` keeps: the kernels, what is asked before each run, and the one
+    function that does it all, where only the settings and the weights are asked for."""
+    counts, at_once = _origin.counters(op), None
+    if all(type(split) is _stream.Passes for split in splits):
+        whole = (lambda: all(s.whole(device) for s in splits)) if splits else None
+        at_once = _call.ready(launch, counts, whole, _stream._SETTINGS)
+    return launch, splits, counts, at_once
+
+
 def _keep_ready(op: LinearOperator, device: torch.device) -> None:
     """After a run by the long way: what the short one needs, where there is one."""
     ran = _lattice.stand_in(op, device)
@@ -971,7 +983,7 @@ def _keep_ready(op: LinearOperator, device: torch.device) -> None:
         if (launch := passes.launch_of(device)) is not None:
             split = _composed.allowed(ran, passes, device)
             splits = () if split is None else (split,)
-            op._kept["ready"] = launch, splits, _origin.counters(op)
+            op._kept["ready"] = _asked(launch, splits, op, device)
         return
     plan = ran._kept.get("plans", {}).get(torch.complex64, {}).get(device)
     if plan is None:
@@ -990,7 +1002,7 @@ def _keep_ready(op: LinearOperator, device: torch.device) -> None:
     if plan.launch is not None:
         found = [_split_of(part, device) for part in parts or [ran]]
         splits = tuple(split for split in found if split is not None)
-        op._kept["ready"] = plan.launch, splits, _origin.counters(op)
+        op._kept["ready"] = _asked(plan.launch, splits, op, device)
         if len(parts) == 1:  # inside solvers too
             op._kept.setdefault("again", (plan.launch, found[0], device))
 

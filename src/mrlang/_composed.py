@@ -733,8 +733,9 @@ class Composed(LinearOperator):
         Without it a call took 50 to 80 us more on an A40's machine (issue 412)."""
         if _call.extension() is None:
             return None
-        if self.called is None:  # a card's, which may ask for idle memory and run again
-            return _call.Itself(self, self._lib.mrlang_lines_any_run, device)
+        if "launch" not in self._kept and self.called is None:  # a card's
+            given = self._lib, self._passes, self.ishape, self.oshape, device
+            self._kept["launch"] = _call.passes_launch(*given)
         if "launch" not in self._kept:
             fn, words, slot = self.called
             kernel = types.SimpleNamespace(line=fn, plain=None)

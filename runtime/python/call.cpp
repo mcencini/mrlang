@@ -15,6 +15,7 @@
 #include "arguments.h"
 
 #include <algorithm>
+#include <memory>
 
 #include "list.h"
 #include "planner.h"
@@ -32,7 +33,7 @@ namespace {
 struct Names {
   PyObject *is_contiguous, *is_conj, *is_neg, *get_device, *requires_grad, *dtype, *shape, *stride,
       *level, *plain, *fused, *nbytes, *narrow, *contiguous, *resolve_conj, *resolve_neg, *copy_,
-      *add_;
+      *add_, *version;
 } names;
 
 /// Objects of PyTorch, handed over by `setup`.
@@ -43,6 +44,8 @@ struct Torch {
   PyObject *transforms = nullptr;   // the innermost torch.func transform, or None
   PyObject *forward = nullptr;      // torch.autograd.forward_ad: its level
   PyObject *counts = nullptr;       // _runtime.LINE_CALLS, a dict
+  const int64_t *ends = nullptr;    // _runtime._ENDS_AT: what the next line kernel does
+                                    // beside the product, an address, or 0
 } torch;
 
 /// Whether `object.name()` is true; negative for an error.
@@ -138,8 +141,62 @@ struct Stage {
   enum { ABLE = 16, IN_PLACE = 1, ADDS = 2 }; // answers
 };
 
+/// Passes put together for a product (src/mrlang/_composed.py): one kernel, and no plain
+/// function of its arrays.  On a card it is told the stream, and asks for idle memory.
+struct Passes {
+  int (*start)(const void *, const void *, void *, int) = nullptr; // mrlang_lines_any_run
+  const void *at = nullptr;                                        // the passes
+  void (*stream)(void *) = nullptr;                                // a card's, or null
+  void (*ends)(const void *) = nullptr;
+  Ref owner;   // of `at`
+  Ref current; // PyTorch's stream now: a tuple that begins with 0 for its own
+  Ref other;   // where that is not its own: the address of the stream
+  Ref room;    // gives back what is held idle on the card
+
+  enum { NO_ROOM = 2 };
+
+  bool to_stream() const {
+    Ref now(PyObject_CallNoArgs(current.get()));
+    PyObject *number = now ? PyTuple_GetItem(now.get(), 0) : nullptr;
+    const int64_t which = number ? PyLong_AsLongLong(number) : 0;
+    if (PyErr_Occurred())
+      return false;
+    void *address = nullptr;
+    if (which) {
+      Ref found(PyObject_CallNoArgs(other.get()));
+      address = found ? PyLong_AsVoidPtr(found.get()) : nullptr;
+      if (PyErr_Occurred())
+        return false;
+    }
+    stream(address);
+    return true;
+  }
+
+  /// `counted`: whether it is one more product in _runtime.LINE_CALLS, where on a card
+  /// only those with a request of a solver are.  Negative for an exception.
+  int operator()(int64_t from, int64_t to, bool add, bool &counted) const {
+    if (stream && !to_stream())
+      return -1;
+    const void *asked = stream && torch.ends ? reinterpret_cast<const void *>(*torch.ends) : nullptr;
+    counted = !stream || asked;
+    for (bool again = false;; again = true) {
+      if (asked)
+        ends(asked);
+      int answer;
+      Py_BEGIN_ALLOW_THREADS;
+      answer = start(at, reinterpret_cast<const void *>(from), reinterpret_cast<void *>(to), add);
+      Py_END_ALLOW_THREADS;
+      if (answer != NO_ROOM || again || !stream)
+        return answer;
+      if (Ref given(PyObject_CallNoArgs(room.get())); !given)
+        return -1;
+    }
+  }
+};
+
 struct Plan {
   std::vector<Stage> stages;
+  std::unique_ptr<Passes> passes; // or null: then the one stage only says the shapes
   Ref shape, dtype, options; // of the input; and what torch.empty is given
   long device = -1;          // the card's number, or -1
   void (*clear)() = nullptr; // a card's error state
@@ -175,6 +232,8 @@ struct Plan {
     int64_t from = address(x, failed);
     if (failed)
       return nullptr;
+    if (passes)
+      return together(from, out, add);
     if (clear)
       clear();
     for (const Stage &s : stages) {
@@ -196,14 +255,7 @@ struct Plan {
         from = to;
         continue;
       }
-      Ref y;
-      if (there) {
-        y = Ref::borrowed(there);
-      } else {
-        Ref args(PyTuple_Pack(1, s.shape.get()));
-        if (args)
-          y = Ref(PyObject_Call(torch.empty, args.get(), options.get()));
-      }
+      Ref y = there ? Ref::borrowed(there) : blank(s);
       const int64_t to = y ? address(y.get(), failed) : 0;
       if (!y || failed)
         return nullptr;
@@ -224,6 +276,26 @@ struct Plan {
       }
     }
     return at.release();
+  }
+
+  PyObject *together(int64_t from, PyObject *out, bool add) const {
+    Ref y = out ? Ref::borrowed(out) : blank(stages.back());
+    bool failed = false, counted;
+    const int64_t to = y ? address(y.get(), failed) : 0;
+    if (!y || failed)
+      return nullptr;
+    const int answer = (*passes)(from, to, out && add, counted);
+    if (answer < 0 && PyErr_Occurred())
+      return nullptr;
+    if (answer)
+      return PyErr_Format(PyExc_RuntimeError, "the passes of a product did not run (%d)", answer);
+    return counted && !count(0, false) ? nullptr : y.release();
+  }
+
+  /// A new array for what a kernel makes.
+  Ref blank(const Stage &s) const {
+    Ref args(PyTuple_Pack(1, s.shape.get()));
+    return Ref(args ? PyObject_Call(torch.empty, args.get(), options.get()) : nullptr);
   }
 
   /// Whether `x` is what the kernels read, as it is, and nothing is to be
@@ -447,8 +519,42 @@ bool add_stage(Plan &plan, Tuple item) {
   return true;
 }
 
+/// (mrlang_lines_any_run, the passes, who owns them), and for a card
+/// (mrlang_lines_stream, mrlang_lines_ends, its stream now, the address of another
+/// stream, what gives idle memory back)
+bool add_passes(Plan &plan, Tuple item) {
+  if (PyErr_Occurred())
+    return false;
+  auto p = std::make_unique<Passes>();
+  p->start = reinterpret_cast<decltype(p->start)>(item.at<Address>(0).at);
+  if (PyErr_Occurred())
+    return false;
+  p->at = item.at<Address>(1).at;
+  if (PyErr_Occurred())
+    return false;
+  const auto object = [&](Py_ssize_t i) {
+    PyObject *o = PyErr_Occurred() ? nullptr : PyTuple_GetItem(item.items, i);
+    return Ref::borrowed(o);
+  };
+  p->owner = object(2);
+  if (item.size() > 3) {
+    p->stream = reinterpret_cast<void (*)(void *)>(item.at<Address>(3).at);
+    if (PyErr_Occurred())
+      return false;
+    p->ends = reinterpret_cast<void (*)(const void *)>(item.at<Address>(4).at);
+    p->current = object(5);
+    p->other = object(6);
+    p->room = object(7);
+  }
+  if (PyErr_Occurred())
+    return false;
+  plan.passes = std::move(p);
+  return true;
+}
+
 PyObject *make(PyObject *of, Tuple stages, Tuple shape, PyObject *dtype, int device,
-               PyObject *options, Address clear, Address error, PyObject *current) {
+               PyObject *options, Address clear, Address error, PyObject *current,
+               PyObject *passes) {
   if (PyErr_Occurred())
     return nullptr;
   if (!torch.empty) {
@@ -477,6 +583,8 @@ PyObject *make(PyObject *of, Tuple stages, Tuple shape, PyObject *dtype, int dev
     PyErr_SetString(PyExc_ValueError, "a plan without kernels");
     return nullptr;
   }
+  if (passes != Py_None && !add_passes(*plan, From<Tuple>::get(passes)))
+    return nullptr;
   return self.release();
 }
 
@@ -509,6 +617,99 @@ PyType_Slot launch_slots[] = {
 PyType_Spec launch_spec = {"mrlang_call.Launch", sizeof(Holder<Plan>), 0, Py_TPFLAGS_DEFAULT,
                            launch_slots};
 
+// --- an operator that has run before -------------------------------------------------
+
+/// What is asked before each short run of an operator beside what `attempt` asks of its
+/// input: whether something was written into the weights, and whether the memory settings
+/// still let it run whole.
+struct Ready {
+  Ref launch;
+  std::vector<std::pair<Ref, int64_t>> counts; // tensors and their `_version` when planned
+  Ref whole;                                   // asks the settings; or null: whatever they are
+  Ref has, get, key;                           // PyTorch's settings of this thread
+  Ref standard;                                // the settings where it has none under `key`
+  Ref approved;                                // those that `whole` last said yes to
+
+  /// 1, 0, or negative for an error.
+  int stands() {
+    for (const auto &[counter, then] : counts) {
+      Ref now(PyObject_GetAttr(counter.get(), names.version));
+      const int64_t n = now ? PyLong_AsLongLong(now.get()) : -1;
+      if (PyErr_Occurred())
+        return -1;
+      if (n != then)
+        return 0;
+    }
+    if (!whole)
+      return 1;
+    Ref known(PyObject_CallFunctionObjArgs(has.get(), key.get(), nullptr));
+    const int own = known ? PyObject_IsTrue(known.get()) : -1;
+    if (own < 0)
+      return -1;
+    Ref now = own ? Ref(PyObject_CallFunctionObjArgs(get.get(), key.get(), nullptr))
+                  : Ref::borrowed(standard.get());
+    if (!now)
+      return -1;
+    if (now.get() == approved.get())
+      return 1;
+    Ref said(PyObject_CallNoArgs(whole.get()));
+    const int yes = said ? PyObject_IsTrue(said.get()) : -1;
+    if (yes > 0)
+      approved = std::move(now); // the settings are never changed, only replaced
+    return yes;
+  }
+};
+
+PyObject *ready_attempt(Ready &ready, PyObject *x) {
+  const int yes = ready.stands();
+  if (yes < 0)
+    return nullptr;
+  return yes ? attempt(*reinterpret_cast<Holder<Plan> *>(ready.launch.get())->held, x) : none();
+}
+
+/// (a Launch, ((counter, version), ...), whole or None, has, get, key, standard)
+PyObject *ready_make(PyObject *of, PyObject *launch, Tuple counts, PyObject *whole, PyObject *has,
+                     PyObject *get, PyObject *key, PyObject *standard) {
+  if (PyErr_Occurred())
+    return nullptr;
+  if (Py_TYPE(launch) != launch_type) {
+    PyErr_SetString(PyExc_TypeError, "a Launch is wanted");
+    return nullptr;
+  }
+  auto ready = std::make_unique<Ready>();
+  ready->launch = Ref::borrowed(launch);
+  for (Py_ssize_t i = 0; i < counts.size(); ++i) {
+    const auto pair = counts.at<Tuple>(i);
+    PyObject *counter = PyErr_Occurred() ? nullptr : PyTuple_GetItem(pair.items, 0);
+    const int64_t then = counter ? pair.at<int64_t>(1) : 0;
+    if (PyErr_Occurred())
+      return nullptr;
+    ready->counts.emplace_back(Ref::borrowed(counter), then);
+  }
+  if (whole != Py_None)
+    ready->whole = Ref::borrowed(whole);
+  ready->has = Ref::borrowed(has);
+  ready->get = Ref::borrowed(get);
+  ready->key = Ref::borrowed(key);
+  ready->standard = Ref::borrowed(standard);
+  return holder(reinterpret_cast<PyTypeObject *>(of), ready.release()).release();
+}
+
+PyMethodDef ready_methods[] = {
+    python<ready_attempt>("attempt", "attempt(x): that of the Launch, or None where something "
+                                     "was written into the weights or the settings forbid it"),
+    {nullptr, nullptr, 0, nullptr}};
+
+PyType_Slot ready_slots[] = {
+    {Py_tp_doc, const_cast<char *>("An operator that has run before, with what lets it run again.")},
+    {Py_tp_new, reinterpret_cast<void *>(made<ready_make>)},
+    {Py_tp_dealloc, reinterpret_cast<void *>(dealloc<Ready>)},
+    {Py_tp_methods, ready_methods},
+    {0, nullptr}};
+
+PyType_Spec ready_spec = {"mrlang_call.Ready", sizeof(Holder<Ready>), 0, Py_TPFLAGS_DEFAULT,
+                          ready_slots};
+
 } // namespace
 
 #include "walk.h"
@@ -516,7 +717,10 @@ PyType_Spec launch_spec = {"mrlang_call.Launch", sizeof(Holder<Plan>), 0, Py_TPF
 namespace {
 
 PyObject *setup(PyObject *tensor, PyObject *empty, PyObject *grad_enabled, PyObject *transforms,
-                PyObject *forward, PyObject *counts) {
+                PyObject *forward, PyObject *counts, Address ends) {
+  if (PyErr_Occurred())
+    return nullptr;
+  torch.ends = static_cast<const int64_t *>(ends.at);
   const std::pair<PyObject **, PyObject *> all[] = {{&torch.tensor, tensor},
                                                     {&torch.empty, empty},
                                                     {&torch.grad_enabled, grad_enabled},
@@ -529,7 +733,8 @@ PyObject *setup(PyObject *tensor, PyObject *empty, PyObject *grad_enabled, PyObj
 }
 
 PyMethodDef functions[] = {
-    python<setup>("setup", "setup(Tensor, empty, is_grad_enabled, transform, forward_ad, counts)"),
+    python<setup>("setup", "setup(Tensor, empty, is_grad_enabled, transform, forward_ad, counts, "
+                           "the address of _ENDS_AT)"),
     python<function>("function", "function(name, address): a function of a loaded library"),
     {"kernel", method(kernel), METH_FASTCALL,
      "kernel(address, clear, error, ...): a compiled kernel with these tensors and integers"},
@@ -667,7 +872,7 @@ MRLANG_EXPORT PyObject *PyInit_mrlang_call(void) {
       {&names.nbytes, "nbytes"},         {&names.narrow, "narrow"},
       {&names.contiguous, "contiguous"}, {&names.resolve_conj, "resolve_conj"},
       {&names.resolve_neg, "resolve_neg"}, {&names.copy_, "copy_"},
-      {&names.add_, "add_"}};
+      {&names.add_, "add_"},             {&names.version, "_version"}};
   for (const auto &[to, name] : all)
     if (!(*to = PyUnicode_InternFromString(name)))
       return nullptr;
@@ -676,6 +881,7 @@ MRLANG_EXPORT PyObject *PyInit_mrlang_call(void) {
     return nullptr;
   const std::pair<const char *, PyType_Spec *> types[] = {
       {"Launch", &launch_spec},
+      {"Ready", &ready_spec},
       {"Walk", &walk_spec},
       {"Step", &step_spec},
       {"Compiled", &compiled_spec},

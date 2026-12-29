@@ -1406,6 +1406,8 @@ def tune_lines(**settings: int) -> dict[str, int]:
 
 #: What the next line kernel does beside the product, or None.
 _ENDS_ASKED = None
+#: Its address, or 0: what the extension reads (runtime/python/call.cpp).
+_ENDS_AT = ctypes.c_int64(0)
 
 
 @contextlib.contextmanager
@@ -1419,10 +1421,12 @@ def lines_ends(ends):
         yield
         return
     ran, _ENDS_ASKED = LINE_CALLS["fused"], ends
+    _ENDS_AT.value = ctypes.addressof(ends)
     try:
         yield
     finally:
         _ENDS_ASKED = None
+        _ENDS_AT.value = 0
     if ends.done and LINE_CALLS["fused"] != ran + 1:
         raise RuntimeError("more than one kernel ran where a solver's sum was taken")
 

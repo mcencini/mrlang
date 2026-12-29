@@ -2,6 +2,7 @@
 same calls through ctypes, and when the short way must not be taken."""
 
 import copy
+import ctypes
 import pathlib
 import pickle
 import re
@@ -12,7 +13,7 @@ import mrlang as mr
 import pytest
 import torch
 import torch.autograd.forward_ad as fwAD
-from mrlang import _apply, _call, _composed
+from mrlang import _apply, _call, _composed, _runtime, _stream
 from test_algebra import DEVICES, cplx
 
 
@@ -70,15 +71,16 @@ def test_the_same_bits_as_through_ctypes(name, passes, device, monkeypatch):
         assert torch.equal(y, want) and y.dtype == want.dtype
 
 
+@pytest.mark.parametrize("at_once", [False, True])
 @pytest.mark.parametrize("card", [False, True])
-def test_only_plain_tensors_go_the_short_way(device, card, monkeypatch):
+def test_only_plain_tensors_go_the_short_way(device, card, at_once, monkeypatch):
     if card:  # whose passes are no plain function
         monkeypatch.setattr(_composed.Composed, "called", None)
     op = operators(device)["normal"]
     x = cplx(*op.ishape, seed=3).to(device)
     launch = launch_of(op, x)
-    assert isinstance(launch, _call.Itself) or not card
-    attempt = launch.attempt
+    assert op._kept["ready"][3] is not None  # all of it in the extension
+    attempt = op._kept["ready"][3] if at_once else launch.attempt
     want = op(x)
     assert torch.equal(attempt(x), want)
     recorded = x.clone().requires_grad_()
@@ -283,10 +285,91 @@ def test_a_function_of_a_library_by_its_signature():
         _call.extension().function("no such", 0)
 
 
+@pytest.mark.parametrize("own", [False, True])
+@pytest.mark.parametrize("answers", [[0], [2, 0], [2, 2], [3]])
+def test_passes_of_a_card_are_told_all_they_need(answers, own, monkeypatch):
+    """The stream, what a solver asks for beside the product, and a second try once
+    idle memory was given back: with functions that only write down what they are told.
+    """
+    told, left = [], list(answers)
+    pointer, number = ctypes.c_void_p, ctypes.c_int
+
+    def start(at, src, dst, adds):
+        told.append(("run", at, src, dst, adds))
+        return left.pop(0)
+
+    kept = [
+        ctypes.CFUNCTYPE(number, pointer, pointer, pointer, number)(start),
+        ctypes.CFUNCTYPE(None, pointer)(lambda at: told.append(("stream", at))),
+        ctypes.CFUNCTYPE(None, pointer)(lambda at: told.append(("ends", at))),
+    ]
+    run, stream, ends = (ctypes.cast(f, pointer).value for f in kept)
+    x, out = torch.ones(4, dtype=torch.complex64), torch.zeros(4, dtype=torch.complex64)
+    given = (
+        *(run, 77, object(), stream, ends),
+        lambda: (0 if own else 5, 0, 1),
+        lambda: 1234,
+        lambda: told.append("room"),
+    )
+    step = (run, (0, 0, 0, 0), 2, (4,), 0, False, 0)
+    launch = _call.extension().Launch(
+        (step,), (4,), x.dtype, -1, {"dtype": x.dtype}, 0, 0, None, given
+    )
+    for asked in (None, 4321):
+        told.clear()
+        left[:] = answers
+        monkeypatch.setattr(_runtime._ENDS_AT, "value", asked or 0)
+        before = _runtime.LINE_CALLS["fused"]
+        one = [("ends", asked)] * bool(asked)
+        one += [("run", 77, x.data_ptr(), out.data_ptr(), 1)]
+        want = [("stream", None if own else 1234), *one]
+        want += ["room", *one] * (len(answers) - 1)
+        if answers[-1]:
+            with pytest.raises(RuntimeError, match=rf"did not run \({answers[-1]}\)"):
+                launch.run(x, out, False, True)
+        else:
+            assert launch.run(x, out, False, True) is out
+        assert told == want
+        ran = bool(asked) and not answers[-1]
+        assert _runtime.LINE_CALLS["fused"] == before + ran
+    left[:] = [0]
+    monkeypatch.setattr(_runtime._ENDS_AT, "value", 0)
+    y = launch.attempt(x)  # into an array of its own
+    assert y.shape == (4,) and told[-1] == ("run", 77, x.data_ptr(), y.data_ptr(), 0)
+
+
+def test_settings_are_asked_once_and_heeded():
+    maps = cplx(3, 12, 10, seed=1)
+    op = mr.Sense(maps, mask=cplx(12, 10, seed=2).real > -0.3).N
+    x = cplx(12, 10, seed=3)
+    want = op(x)
+    op(x)
+    launch, splits, counts, _ = op._kept["ready"]
+    asked = []
+
+    def whole():
+        asked.append(1)
+        return all(s.whole(x.device) for s in splits)
+
+    attempt = _call.ready(launch, counts, whole, _stream._SETTINGS)
+    for _ in range(3):
+        assert torch.equal(attempt(x), want)
+    assert splits and len(asked) == 1
+    with mr.memory(slab=1):
+        assert attempt(x) is None and attempt(x) is None
+        assert torch.allclose(op(x), want)
+    with mr.memory(headroom=0.3):  # others that let it run
+        assert torch.equal(attempt(x), want)
+    assert torch.equal(attempt(x), want)
+    maps.mul_(2)
+    assert attempt(x) is None
+    assert torch.allclose(op(x), 4 * want)
+
+
 def test_a_launch_is_made_of_what_it_can_use():
     make = _call.extension().Launch
     words, dtype = (0, 0, 0, 4, 1) * 2, torch.complex64
-    rest = ((4,), dtype, -1, {}, 0, 0, None)
+    rest = ((4,), dtype, -1, {}, 0, 0, None, None)
     make(((0, words, 5, (4,), 0, False, 0),), *rest)
     for stages, error in (
         ((), ValueError),
