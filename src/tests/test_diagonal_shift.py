@@ -69,3 +69,53 @@ def test_invalid_shifts_and_numerical_range():
     ]:
         with pytest.raises(FloatingPointError):
             shifted(mr.Diagonal(w + d), w + b, lam=lam)
+
+
+@pytest.mark.parametrize(
+    "maps_shape", [(1, 3, 4), (3, 3, 4), (3, 2, 3, 4), (3, 2, 1, 4)]
+)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.complex64])
+def test_direct_coils_against_stacked_matrix_and_operators(maps_shape, dtype):
+    gen = torch.Generator().manual_seed(289)
+    shape = (2, 3, 4)
+    w = torch.randn(maps_shape, generator=gen, dtype=dtype)
+    w[..., 0] = 0
+    a = mr.Coils(w, shape)
+    b = torch.randn(shape, generator=gen, dtype=torch.complex64)
+    lam = 0.25
+    x = shifted(a, b, lam=lam)
+    # Stack the individual coil matrices, including shared maps over frames.
+    dense = torch.cat([torch.diag(m.expand(shape).flatten()) for m in w]).to(
+        torch.complex128
+    )
+    exact = torch.linalg.solve(
+        dense.mH @ dense + lam * torch.eye(b.numel()), b.flatten().to(dense)
+    )
+    torch.testing.assert_close(x.flatten(), exact.to(b), rtol=2e-6, atol=1e-7)
+    torch.testing.assert_close(x[..., 0], b[..., 0] / lam)
+    for result in (a.H(a(x)), a.N(x)):
+        assert (result + lam * x - b).norm() <= 2e-6 * b.norm()
+
+
+def test_coil_reduction_keeps_shared_axes_compact_and_counts_identical_coils():
+    w = torch.tensor([[[1.0, 2.0]]]).expand(3, 1, 2)
+    a = mr.Coils(w, (4, 5, 2))
+    b = torch.ones(a.ishape)
+    x = shifted(a, b, lam=1.0)
+    torch.testing.assert_close(x, b / torch.tensor([4.0, 13.0]))
+    assert a._spread._full is None
+
+
+def test_coil_reduction_rejects_live_rounded_and_invalid_maps():
+    maps = torch.ones(3, 4, 4, dtype=torch.complex64)
+    b = maps[0]
+    for a in (
+        mr.Coils(maps.clone().requires_grad_(), b.shape),
+        mr.Coils(maps, b.shape, storage=torch.bfloat16),
+        mr.Coils(maps[:0], b.shape),
+    ):
+        with pytest.raises(ValueError):
+            shifted(a, b, lam=0.25)
+    for value in (1.2e19, float("nan")):
+        with pytest.raises(FloatingPointError):
+            shifted(mr.Coils(maps * value, b.shape), b, lam=0.25)
