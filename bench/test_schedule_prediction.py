@@ -96,6 +96,16 @@ class Prediction(unittest.TestCase):
         with self.assertRaises(ValueError):
             report(SUITE, [record])
 
+    def test_diagnostic_keeps_incomplete_and_missing(self):
+        suite = dict(SUITE, cases=["one", "two", "three"])
+        bad = dict(row(), case="two", wrong_results={"b": "wrong"})
+        result = report(suite, [row(), bad], diagnostic=True)
+        self.assertEqual((result["expected"], result["complete"]), (3, 1))
+        self.assertEqual(result["cases"][1]["problems"], ["wrong results"])
+        self.assertEqual(result["cases"][2]["problems"], ["missing case"])
+        self.assertEqual(result["all"]["predicted_loss"]["evaluated"], 1)
+        self.assertIsNone(result["all"]["predicted_loss"]["max_loss"])
+
     def test_bad_prediction(self):
         for bad in (-1, True, float("nan"), float("inf")):
             record = row()

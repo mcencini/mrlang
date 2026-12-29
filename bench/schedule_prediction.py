@@ -88,15 +88,18 @@ def summarize(cases, split=False):
     return output
 
 
-def report(manifest, rows):
+def report(manifest, rows, *, diagnostic=False):
     rows = list(rows)
     checked = validate(manifest, rows)
-    if checked["expected"] != checked["complete"]:
+    if not diagnostic and checked["expected"] != checked["complete"]:
         raise ValueError(
             "need a complete manifest, numerical checks and all forced times"
         )
     cases = []
-    for row in rows:
+    for row, check in zip(rows, checked["cases"], strict=True):
+        if diagnostic and check["problems"]:
+            cases.append(dict(case=row["case"], problems=check["problems"]))
+            continue
         if (
             row.get("enumeration_complete") is not True
             or row["decision"] not in ("only", "formula")
@@ -111,9 +114,12 @@ def report(manifest, rows):
         if case["all"]["rounds"] >= 5:
             case["split"] = losses(row, rank, split=True)
         cases.append(case)
+    for missing in checked["missing_cases"]:
+        cases.append(dict(case=missing, problems=["missing case"]))
     return dict(
         expected=checked["expected"],
-        abstentions=sum(bool(c["unknown"]) for c in cases),
+        complete=checked["complete"],
+        abstentions=sum(bool(c.get("unknown")) for c in cases),
         all=summarize(cases),
         split=summarize(cases, split=True),
         cases=cases,
@@ -123,10 +129,17 @@ def report(manifest, rows):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("manifest", type=Path)
+    parser.add_argument(
+        "--diagnostic",
+        action="store_true",
+        help="list incomplete cases without ranking them or dropping them from totals",
+    )
     args = parser.parse_args()
     manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
     print(
         json.dumps(
-            report(manifest, map(json.loads, sys.stdin)), allow_nan=False, indent=2
+            report(manifest, map(json.loads, sys.stdin), diagnostic=args.diagnostic),
+            allow_nan=False,
+            indent=2,
         )
     )
