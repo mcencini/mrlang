@@ -1798,7 +1798,7 @@ struct Any {
 	std::vector<compose::Group> groups;	/* parts that go together */
 	/* How threads or blocks go through the passes, none of which changes the answer: by the rules
 	 * below, or one of them that was asked for by its name (`way_of`). */
-	enum Way { RULES, STRIPS, COILS, SLABS, FOLDS, PARTS, PASSES, PLANES, LAUNCHES, WAYS };
+	enum Way { RULES, STRIPS, THIN, COILS, SLABS, FOLDS, PARTS, PASSES, PLANES, LAUNCHES, WAYS };
 
 	Way way = RULES;
 	bool may(Way w) const { return (RULES == way) || (w == way); }
@@ -3666,7 +3666,7 @@ struct Any {
 	/* Strips whose arrays a core's cache holds for all items, as far as they can be cut; and as
 	 * many items as it does hold.  Rows stay whole where another axis can be cut: 48 x 80 x 160
 	 * for 8 coils took 15 ms, in pieces of 64 of a row 19 (4 cores). */
-	void in_strips(void)
+	void in_strips(const int64_t run = MRLANG_LINES_RUN, const int64_t turns = 2)
 	{
 		const int64_t threads = mrlang_max_threads(), fits = strip_bytes() / (int64_t)sizeof(cplx);
 		const int64_t room = std::max(flat_bytes(), (int64_t)MRLANG_BOXES / threads) / (int64_t)sizeof(cplx);
@@ -3698,14 +3698,14 @@ struct Any {
 		const int64_t together = folds ? most(compose::groups(plan, (int64_t)plan.parts.size())) : 1;
 		const int64_t part = folds ? 4 : 1;
 		/* Of such passes all threads end together. */
-		const int64_t wanted = ((plan.work > 0) ? 2 : 1) * threads;
+		const int64_t wanted = ((plan.work > 0) ? turns : 1) * threads;
 		int64_t held = together * kept, many = 1;
 		compose::Strip cut;
 
 		for (int d = 0; d < 3; d++) {
 
 			const int64_t of = compose::detail::unmixed(plan, d);
-			int64_t least = (2 != d) ? 1 : (plan.work > 0) ? MRLANG_LINES_RUN : 16;
+			int64_t least = (2 != d) ? 1 : (plan.work > 0) ? run : 16;
 
 			while ((least > 16) && (of > 0) && (held / of * least > room))
 				least /= 2;
@@ -3987,6 +3987,10 @@ struct Any {
 		if (may(STRIPS))
 			in_strips();
 
+		/* As thin as pays for its trips to the memory, and one for each thread at least. */
+		if (THIN == way)
+			in_strips(16, 1);
+
 		if (may(COILS))
 			in_boxes();
 
@@ -4000,7 +4004,7 @@ struct Any {
 
 		switch (way) {
 		case RULES: case PASSES: return nullptr;
-		case STRIPS: return strip.any() ? nullptr : "no axis that all passes leave alone, with a strip for every thread's cache";
+		case STRIPS: case THIN: return strip.any() ? nullptr : "no axis that all passes leave alone, with a strip for every thread's cache";
 		case COILS: return !in_turn.empty() ? nullptr : "parts that are not one transform there and back in a thread's memory";
 		case SLABS: return in_slabs ? nullptr : "parts that are not a fold, one axis there and back, and a fold";
 		case FOLDS: return !in_folds.empty() ? nullptr : "parts that do not end with a fold onto one image in a thread's memory";
@@ -4042,7 +4046,7 @@ struct Any {
 		const int64_t threads = std::min((int64_t)threads_of(), std::max((int64_t)plan.parts.size(), (int64_t)1));
 
 		switch (taken()) {
-		case STRIPS: return held() * (int64_t)threads_of();
+		case STRIPS: case THIN: return held() * (int64_t)threads_of();
 		case SLABS: return (int64_t)slab() * (int64_t)threads_of();
 		case COILS: case FOLDS: return held() * threads;
 		case PARTS: return (held() + (meets() ? (int64_t)written() : 0)) * threads;
@@ -4056,7 +4060,7 @@ struct Any {
 	}
 };
 
-static const char* const way_names[Any::WAYS] = { "", "strips", "coils", "slabs", "folds", "parts", "passes", "planes", "launches" };
+static const char* const way_names[Any::WAYS] = { "", "strips", "thin strips", "coils", "slabs", "folds", "parts", "passes", "planes", "launches" };
 
 static bool takes_length(int64_t P, int axis)
 {

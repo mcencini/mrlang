@@ -1,5 +1,7 @@
 """The choice between ways to run an operator: counted, measured, remembered."""
 
+import collections
+import functools
 import json
 import math
 import os
@@ -345,6 +347,36 @@ def test_close_ways_are_tried_and_remembered(tmp_path, monkeypatch):
     # Off: nothing is read, tried or written.
     _wisdom.use(False)
     assert pick({"a": 0.1, "b": 0.11}, never) == "a"
+
+
+def test_many_ways_are_looked_at_once_and_the_near_ones_again(tmp_path, monkeypatch):
+    """And a trial that takes longer than the formula said ends with what it has."""
+    import time
+
+    monkeypatch.setenv("MRLANG_WISDOM", str(tmp_path / "w.json"))
+    monkeypatch.setattr(_wisdom, "_ON", None)
+    monkeypatch.setattr(_wisdom, "_KNOWN", None)
+    seconds = {n: 1e-3 * (12 - k) for k, n in enumerate("abcdefghij")}
+    ran = collections.Counter()
+
+    def way(n):
+        ran[n] += 1
+        time.sleep(seconds[n])
+
+    def pick(case):
+        ran.clear()
+        costs, told = dict.fromkeys(seconds, 1e-4), {}
+        runs = {n: functools.partial(way, n) for n in seconds}
+        found = _choices.pick("many", case, costs, lambda: runs, HOST, told=told)
+        return found, told
+
+    found, told = pick(1)
+    assert found == "j" and told["decision"] == "trial"
+    assert len(told["trial_ms"]) == 10 and ran["j"] > ran["a"]
+    assert pick(1) == ("j", {"decision": "wisdom"}) and not ran
+    monkeypatch.setattr(_choices, "PATIENCE", 1e-3)
+    found, told = pick(2)
+    assert found == "b" and set(ran) == {"a", "b"}
 
 
 def test_a_leaner_way_is_worth_a_little_time(monkeypatch):

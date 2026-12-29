@@ -21,7 +21,6 @@ from ._call import extension, launch
 from ._linop import (
     FFT,
     Blend,
-    Diagonal,
     LinearOperator,
     Mix,
     Multiply,
@@ -560,49 +559,6 @@ class Composed(LinearOperator):
         return out
 
 
-def _pointwise(f: LinearOperator) -> bool:
-    """Whether ``f`` multiplies the entries where they are, or renames axes."""
-    f = f.op if isinstance(f, _Adjoint) else f
-    return isinstance(f, Diagonal) or getattr(f, "_view", False)
-
-
-def _apart(op: LinearOperator, device: torch.device) -> bool:
-    """Whether the kernels there are would leave more than an image or the data between
-    two of them: the images of all coils, as a rule.  As much as the data counts too
-    where more than weights lies on both sides: a whole pass more over all coils."""
-    from . import _apply
-
-    order = list(reversed(op._factors()))
-    least, ends = sorted((math.prod(op.ishape), math.prod(op.oshape)))
-    at, runs = 0, [[]]
-    for f in order:
-        if _apply._native(f):
-            runs += [[f], []]
-        else:
-            runs[-1].append(f)
-    dtype = torch.complex64
-    for run in runs:
-        held = [math.prod(f.oshape) for f in run]
-        at += len(run)
-        if len(run) > 1 and max(held[:-1]) >= (ends if ends > least else ends + 1):
-            if not _apply._there(_apply._product(run), device, dtype):
-                kernels = _apply._runs(run, device, dtype)
-                cuts = extension().cuts(tuple(held[:-1]), kernels)
-                if not cuts or max(held[c - 1] for c in cuts) > ends:
-                    return True
-                parts = [run[a:b] for a, b in pairwise([0, *cuts, len(run)])]
-                more = [not all(map(_pointwise, p)) for p in parts]
-                for c, both in zip(cuts, pairwise(more), strict=True):
-                    if held[c - 1] == ends > least and all(both):
-                        return True
-        # Coil images that a kernel writes and one of another sort reads: all of them,
-        # where the passes have one.
-        if run and held[-1] > least:
-            if not any(all(map(_pointwise, p)) for p in (order[:at], order[at:])):
-                return True
-    return False
-
-
 def _between(plan, device: torch.device) -> int:
     """The most bytes that lie between the kernels of ``plan`` at a time, the operator's
     ends not counted.  One that takes several factors at once has none of the images
@@ -622,9 +578,8 @@ def _between(plan, device: torch.device) -> int:
 
 def _apart_from(op: LinearOperator, device: torch.device):
     """``op`` by the kernels of its parts, and the bytes between them, -1 where nothing
-    is to be done.  None where they are not to be chosen: one is missing, a part is
-    passes already or the memory is short."""
-    from . import _apply, _stream
+    is to be done.  None where one is missing or a part is passes already."""
+    from . import _apply
     from ._linop import _Compose
 
     parts = _Compose(op._factors(), simple=True)
@@ -638,8 +593,7 @@ def _apart_from(op: LinearOperator, device: torch.device):
         return None
     if all(_apply._view(s.op) for s in plan.steps):  # nothing moves
         return parts, -1
-    held = _between(plan, device)
-    return None if held > _stream.available(device) // 4 else (parts, held)
+    return parts, _between(plan, device)
 
 
 def case_of(op: LinearOperator) -> tuple:
@@ -661,8 +615,8 @@ PARTS = "kernels"
 def _taken(
     op: LinearOperator, passes: Composed, device: torch.device
 ) -> Composed | None:
-    """The way through ``op``, one of ``ways``, or None for the kernels of its parts.  No
-    formula tells them apart well enough: slices excited together (2 x 128^3, 8 coils,
+    """The way through ``op``, one of ``ways``, or None for the kernels of its parts.
+    No formula tells them apart well: slices excited together (2 x 128^3, 8 coils,
     samples picked one by one, 4 threads) took 80 ms for 319.  So they are timed once as
     far as there is patience for it.  Where there is none ``passes``, the way by the
     rules, runs, and on a card the kernels if all are there and the memory is enough."""
@@ -681,6 +635,13 @@ def _taken(
     if parts is not None and parts[1] < 0:
         told.update(selected=PARTS, decision="only")
         return None
+    room = _stream.available(device)
+    if parts is not None and device.type == "cuda":
+        if 8 * (passes.work + math.prod(op.oshape)) > room:
+            told.update(selected=PARTS, decision="memory")  # they can go in slabs
+            return None
+    if parts is not None and parts[1] > room // 4:
+        parts = None
 
     case, among = (case_of(op), plan), ("ways", parts is not None)
     if (name := _choices.remembered("passes", case, among, device)) is not None:
@@ -689,13 +650,12 @@ def _taken(
             told.update(selected=name, decision="wisdom")
             return found
 
-    room = _stream.available(device) // 4
     listed = ways(op, device, lacking=False)
     rules = next(iter(listed), "")
     fits = {
         n: w
         for n, w in listed.items()
-        if isinstance(w, Composed) and (n == rules or 8 * w.work <= room)
+        if isinstance(w, Composed) and (n == rules or 8 * w.work <= room // 4)
     }
     # The bytes moved tell what is not worth a trial, and no more: they do not know what
     # stays in a cache.  So the way by the rules is only left for one that was timed.
@@ -739,9 +699,8 @@ def _known_of(way: Composed | None, held: int, seconds: float | None) -> dict:
 
 
 def chosen(op: LinearOperator, device: torch.device, dtype) -> Composed | None:
-    """``op`` as passes: on a card where no kernel takes it and those of its parts would
-    have the images of all coils between them, on a processor wherever there are any
-    and no trial shows its kernels to be faster."""
+    """``op`` as passes wherever there are any and a trial does not show its kernels to
+    be faster (``_taken``)."""
     kept = op.__dict__
     if dtype != torch.complex64 or kept.get("_in_lines") or kept.get("_no_passes"):
         return None
@@ -750,8 +709,7 @@ def chosen(op: LinearOperator, device: torch.device, dtype) -> Composed | None:
     key = "composed", device
     if key not in op._kept:
         op._kept[key] = None
-        wanted = device.type == "cpu" or _apart(op, device)
-        if wanted and isinstance(found := composed(op, device), Composed):
+        if isinstance(found := composed(op, device), Composed):
             op._kept[key] = _taken(op, found, device)
     return op._kept[key]
 

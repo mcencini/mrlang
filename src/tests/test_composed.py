@@ -6,6 +6,7 @@ import contextlib
 import ctypes
 import functools
 import itertools
+import json
 import math
 import pathlib
 import random
@@ -629,6 +630,59 @@ def test_every_way_through_a_product_gives_its_image(some, library, monkeypatch)
     assert len(seen) > (0 if most == 40 else 3), seen
 
 
+def test_the_trial_may_take_any_way(monkeypatch):
+    """An operator gives its image whichever way it is told to go, by the choice or by
+    hand, and says what it had to choose from."""
+    from mrlang import _choices
+
+    grid, host = (12, 10, 16), torch.device("cpu")
+    if _composed._library(host) is None:
+        pytest.skip("no kernels")
+    g = torch.Generator().manual_seed(1)
+    maps = torch.randn(3, *grid, dtype=torch.complex64, generator=g)
+    mask = (torch.rand(12, 10, 1, generator=g) > 0.4).float()
+    phase = torch.randn(*grid, dtype=torch.complex64, generator=g)
+    x = torch.randn(*grid, dtype=torch.complex64, generator=g)
+    monkeypatch.setenv("MRLANG_PLACES", "0")
+
+    def normal():
+        S = mr.Sense(maps, mask=mask.expand(grid).contiguous())
+        return (S @ mr.Diagonal(phase, grid)).N
+
+    want, names = normal()(x), []
+    offered, pick = [], _choices.pick
+
+    def take(what, case, costs, *how, told=None, **more):
+        if what != "passes":
+            return pick(what, case, costs, *how, told=told, **more)
+        offered.append((len(case[0][0]), list(costs)))  # the factors, and the ways
+        told["decision"] = "trial"
+        return names[-1] if names and names[-1] in costs else next(iter(costs))
+
+    monkeypatch.setattr(_choices, "pick", take)
+    op = normal()
+    op(x)
+    every = max(offered)[1]
+    assert _composed.PARTS in every and len(every) > 4
+    for name in every:
+        names.append(name)
+        op = normal()
+        assert (op(x) - want).norm() < 1e-5 * want.norm(), name
+        choice = next(c for k, c in op._kept.items() if k[0] == "choice")
+        assert choice["selected"] == name
+        _composed.force(by_hand := normal(), host, name)
+        assert (by_hand(x) - want).norm() < 1e-5 * want.norm(), name
+        assert (by_hand(x) - want).norm() < 1e-5 * want.norm(), name
+    monkeypatch.setattr(_choices, "pick", pick)
+    told = _composed.told(normal(), host)
+    states = {c["name"]: c["state"] for c in told["candidates"]}
+    assert set(every) <= set(states) and "not_representable" in states.values()
+    assert states[told["selected"]] == "eligible" and told["decision"] == "formula"
+    json.dumps(told)
+    with pytest.raises(ValueError, match="no way of that name"):
+        _composed.force(normal(), host, "3d [] / sideways")
+
+
 def test_coils_that_fold_there_and_back_take_no_work_space(library, monkeypatch):
     """One pass a coil and nothing stored between them, whatever stands in front."""
     lib, *_ = library
@@ -832,22 +886,6 @@ def test_a_transform_of_odd_length(axis, n, library, monkeypatch):
         W = Multiply(torch.randn(*grid, dtype=torch.complex64, generator=g), shape)
         for factors in ([F], [F.H], [F, W, F.H], [W, F, W]):
             assert _checked(n, lib, monkeypatch, factors=factors) is None
-
-
-def test_a_pass_more_over_all_coils_is_a_cut_too(monkeypatch):
-    """The transforms of all coils hold no more than the data here, and still they are
-    written and read once more between two kernels.  Weights alone are no such pass."""
-    n, g = (6, 5, 4), torch.Generator().manual_seed(1)
-    cplx = lambda *s: torch.randn(s, dtype=torch.complex64, generator=g)  # noqa: E731
-    frames, coils = mr.Mix(cplx(2, 2), (4, 2, *n), axis=1), (4, 2, *n)
-    A = frames @ FFT(coils, (2, 3, 4)) @ mr.Coils(cplx(4, 1, *n), (2, *n))
-    weighted = mr.Diagonal(cplx(*n), coils) @ FFT(coils, (2, 3, 4))
-    kernels = [(0, 2), (2, 3)]
-    monkeypatch.setattr(_apply, "_runs", lambda *_: tuple(kernels))
-    monkeypatch.setattr(_apply, "_there", lambda *_: False)
-    assert _composed._apart(A, torch.device("cpu"))
-    small = weighted @ mr.Coils(cplx(4, 1, *n), (2, *n))
-    assert not _composed._apart(small, torch.device("cpu"))  # weights alone
 
 
 @pytest.mark.parametrize("some", range(4))
