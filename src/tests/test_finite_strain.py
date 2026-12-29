@@ -3,18 +3,29 @@
 import pytest
 import torch
 from mrlang._elasticity import elasticity
-from mrlang._finite_strain import stvk
+from mrlang._finite_strain import neo_hookean, stvk
 from mrlang._vector_differences import GridDifferences
 from test_differences import direct
 from test_stencil import compiler  # noqa: F401
 
 
-def energy_reference(grid, u, lam, mu):
+def energy_reference(grid, u, lam, mu, model):
     n = len(grid.axes)
     g = [
         [direct(v, (a,), grid.spacing, grid.boundary, grid.scheme) for a in grid.axes]
         for v in u
     ]
+    if model is neo_hookean:
+        f = [[g[i][j] + int(i == j) for j in range(n)] for i in range(n)]
+        if n == 2:
+            det = f[0][0] * f[1][1] - f[0][1] * f[1][0]
+        else:
+            det = sum(
+                f[0][i] * (f[1][j] * f[2][k] - f[1][k] * f[2][j])
+                for i, j, k in ((0, 1, 2), (1, 2, 0), (2, 0, 1))
+            )
+        norm = sum(v.square() for row in f for v in row)
+        return (mu * ((norm - n) / 2 - det.log()) + lam * det.log().square() / 2).sum()
     trace = norm = 0
     for i in range(n):
         for j in range(n):
@@ -28,7 +39,8 @@ def energy_reference(grid, u, lam, mu):
 
 @pytest.mark.usefixtures("compiler")
 @pytest.mark.parametrize("axes", [(-1, 0), (1, 2, 0)])
-def test_residual_and_tangent(axes):
+@pytest.mark.parametrize("model", [stvk, neo_hookean])
+def test_residual_and_tangent(axes, model):
     gen = torch.Generator().manual_seed(287)
     shape = (3, 4, 3)
     h = torch.tensor([0.75, 1.5, 1.1], dtype=torch.float64, requires_grad=True)
@@ -45,8 +57,8 @@ def test_residual_and_tangent(axes):
         for size in ((shape, ()) if len(axes) == 2 else ((), shape))
     )
     args = (u, lam, mu, h)
-    energy, r, kv = stvk(grid, u, lam, mu, direction=v)
-    ref = energy_reference(grid, u, lam, mu)
+    energy, r, kv = model(grid, u, lam, mu, direction=v)
+    ref = energy_reference(grid, u, lam, mu, model)
     torch.testing.assert_close(energy, ref)
     want = torch.autograd.grad(ref, args, create_graph=True)
     torch.testing.assert_close(
@@ -61,11 +73,11 @@ def test_residual_and_tangent(axes):
     torch.testing.assert_close(
         torch.autograd.grad(kv, args, w), torch.autograd.grad(deriv[0], args, w)
     )
-    _, _, kw = stvk(grid, u, lam, mu, direction=w)
+    _, _, kw = model(grid, u, lam, mu, direction=w)
     torch.testing.assert_close((kv * w).sum(), (kw * v).sum())
     # At zero strain the tangent recovers linear elasticity.
     zero = torch.zeros_like(u)
-    _, r0, k0 = stvk(grid, zero, lam, mu, direction=v)
+    _, r0, k0 = model(grid, zero, lam, mu, direction=v)
     torch.testing.assert_close(r0, zero)
     torch.testing.assert_close(k0, elasticity(grid, v, lam, mu)[1])
 
@@ -98,3 +110,26 @@ def test_invalid_displacement():
         stvk(grid, u, c, c, direction=u[0])
     with pytest.raises(ValueError, match="grid-shaped"):
         stvk(grid, u, torch.ones(3, 1), c)
+
+
+@pytest.mark.usefixtures("compiler")
+def test_compression_domain():
+    grid = GridDifferences(
+        (0, 1), spacing=(1, 1), boundary=("clamp",) * 2, scheme="forward"
+    )
+    x = torch.arange(3.0).expand(4, 3)
+    c = torch.ones(())
+
+    def compress(scale):
+        return neo_hookean(
+            grid, torch.stack((torch.zeros_like(x), (scale - 1) * x)), c, c
+        )
+
+    # Last column has identity gradient. Other sites have determinant scale.
+    energy, residual, tangent = compress(0.5)
+    assert tangent is None
+    assert torch.isfinite(residual).all()
+    assert compress(0.01)[0] > energy > 0
+    for scale in (0.0, -0.5, float("nan")):
+        with pytest.raises(ValueError, match="positive determinant"):
+            compress(scale)
