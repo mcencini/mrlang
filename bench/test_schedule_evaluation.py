@@ -28,6 +28,32 @@ def suite(*cases, hand=False):
 
 
 class Evaluation(unittest.TestCase):
+    def test_controls_are_outside_the_named_set(self):
+        record = row(picked=110)
+        record["controls"] = dict(
+            unforced=dict(ms=[90, 88, 92]), called=dict(reason="missing", ms=None)
+        )
+        result = evaluate(record)
+        self.assertAlmostEqual(result["picked_vs_best"], 0.1)
+        control = result["controls"]["unforced"]
+        self.assertAlmostEqual(control["vs_best_named"], -0.1)
+        self.assertAlmostEqual(control["paired_vs_selected"], 90 / 110 - 1)
+        self.assertAlmostEqual(control["scatter_mad"], 2 / 110)
+        self.assertEqual(result["controls"]["called"], {"reason": "missing"})
+        record["enumeration_complete"] = False
+        self.assertIsNone(evaluate(record)["controls"]["unforced"]["vs_best_named"])
+        record["controls"]["unforced"]["ms"].pop()
+        with self.assertRaises(ValueError):
+            evaluate(record)
+
+    def test_automatic_control_alias(self):
+        record = dict(row(), automatic=dict(ms=[105] * 3))
+        self.assertAlmostEqual(
+            evaluate(record)["controls"]["unforced"]["vs_best_named"], 0.05
+        )
+        with self.assertRaises(ValueError):
+            evaluate(dict(record, controls={"unforced": record["automatic"]}))
+
     def test_inclusive_target_and_worst_case(self):
         cases = [f"c{i}" for i in range(20)]
         inputs = [row(c, 105) for c in cases]
@@ -63,6 +89,8 @@ class Evaluation(unittest.TestCase):
         self.assertFalse(missing["point4"])
         for change in (
             dict(wrong_results={"y": "wrong output"}),
+            dict(no_reference="selected result compared to itself"),
+            dict(enumeration_complete=False),
             dict(evaluation_ms={"x": [1, 2]}),
             dict(evaluation_ms={"x": [1, 2, 3], "y": [2, 3]}),
             dict(
