@@ -1,6 +1,10 @@
-"""Audit one schedule search per JSON line. Run python bench/schedule_regret.py < runs.jsonl
+"""Audit one schedule search per JSON line.
 
-{"case":"example","generated":["a","b"],"shipped":["a","b"],"shortlist":["b"],"selected":"b","evaluation_ms":{"a":[4,4],"b":[5,5]},"reference_ms":[6,6]}
+Run python bench/schedule_regret.py < runs.jsonl
+Example (join onto a single line):
+{"case":"example","generated":["a","b"],"shipped":["a","b"],
+"shortlist":["b"],"selected":"b","evaluation_ms":{"a":[4,4],"b":[5,5]},
+"reference_ms":[6,6]}
 
 The producer must fix workload, target, toolchain, precision and memory budget
 per record and list *all* eligible generated candidates, including untimed ones.
@@ -47,7 +51,7 @@ def audit(record):
     """Return fractional losses and missing schedule IDs for one declared search."""
     stages = [_members(record[name]) for name in ("generated", "shipped", "shortlist")]
     stages.append(_members([record["selected"]]))
-    if any(not later <= earlier for earlier, later in zip(stages, stages[1:])):
+    if any(not b <= a for a, b in zip(stages[:-1], stages[1:], strict=True)):
         raise ValueError("schedule sets must be nested through selection")
     times = record["evaluation_ms"]
     if not isinstance(times, dict) or not times.keys() <= stages[0]:

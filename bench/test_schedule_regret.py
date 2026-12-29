@@ -21,8 +21,14 @@ class ScheduleAudit(unittest.TestCase):
         result = audit(self.run_data)
         ratio = 1
         for key, expected in zip(
-            ("generation_vs_reference", "portfolio_loss", "ranking_loss", "selection_loss"),
+            (
+                "generation_vs_reference",
+                "portfolio_loss",
+                "ranking_loss",
+                "selection_loss",
+            ),
             (-0.2, 0.25, 0.2, 0.25),
+            strict=True,
         ):
             self.assertAlmostEqual(result[key], expected)
             ratio *= 1 + result[key]
@@ -46,9 +52,13 @@ class ScheduleAudit(unittest.TestCase):
         self.assertEqual(result["selection_loss"], 0)
 
     def test_invalid_stages(self):
-        for change in ({"selected": "a"}, {"shortlist": ["a"]}, {"shipped": []},
-                       {"generated": ["a", "b", "c", "d", "d"]},
-                       {"evaluation_ms": {"excluded": [1]}}):
+        for change in (
+            {"selected": "a"},
+            {"shortlist": ["a"]},
+            {"shipped": []},
+            {"generated": ["a", "b", "c", "d", "d"]},
+            {"evaluation_ms": {"excluded": [1]}},
+        ):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 audit({**self.run_data, **change})
 
