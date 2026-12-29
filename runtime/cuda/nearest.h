@@ -158,7 +158,7 @@ template <int PARTS, class V> struct Search {
 inline __host__ __device__ bool all_of_them(const Table &t, const Cones &c) {
   if (t.turns_row)
     return t.turns_row > 0;
-  return c.groups * GROUP <= int64_t(c.parts == 2 ? 10000 : 7500) * c.K;
+  return c.groups * GROUP <= int64_t(c.parts == 2 ? 10000 : 9000) * c.K;
 }
 
 /// The rows for the voxels of a thread, of a block of T: `x(k, v)` is a number of voxel v, and
