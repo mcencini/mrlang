@@ -87,11 +87,6 @@ def _diffusion(grid, x, weights):
     return grid.gradient(weights * grid.gradient(x), adjoint=True)
 
 
-def _restricted_diffusion(grid, x, weights, free):
-    # Project both sides to preserve self-adjointness.
-    return free * _diffusion(grid, free * x, weights)
-
-
 def face_equilibrium(
     load: torch.Tensor,
     weights: torch.Tensor,
@@ -120,35 +115,15 @@ def face_equilibrium(
     grid, active, _, w = _faces(load, weights, axes, spacing, boundary, active)
     if not bool(_AllValid.apply(torch.isfinite(w) & (w >= 0))):
         raise ValueError("need finite nonnegative conductivities on active faces")
-    if prescribed is not None or values is not None:
-        if (
-            not isinstance(prescribed, torch.Tensor)
-            or prescribed.dtype != torch.bool
-            or prescribed.device != load.device
-            or prescribed.layout != torch.strided
-            or prescribed.shape != load.shape
-            or not bool(_AllValid.apply(~prescribed | active))
-        ):
-            raise ValueError("prescribed must be a boolean subset of active sites")
-        if (
-            not isinstance(values, torch.Tensor)
-            or values.dtype != load.dtype
-            or values.device != load.device
-            or values.layout != torch.strided
-            or values.shape != load.shape
-        ):
-            raise TypeError("Dirichlet values must match the load")
-        lift = torch.where(prescribed, values, 0)
-        if not bool(_AllValid.apply(torch.isfinite(lift))):
-            raise ValueError("need finite values at prescribed sites")
-        free = active & ~prescribed
-        rhs = torch.where(free, load - _diffusion(grid, lift, w), 0)
-        correction = _grid_equilibrium.solve(
-            grid, rhs, (w, free.float()), _restricted_diffusion, shift, iters, tol
-        )
-        return torch.where(free, correction, lift)
-
-    # Keep the shift on inactive sites. Their incident faces have zero
-    # weight and their right side vanishes, so the full system stays SPD.
-    rhs = torch.where(active, load, 0)
-    return _grid_equilibrium.solve(grid, rhs, (w,), _diffusion, shift, iters, tol)
+    return _grid_equilibrium.solve(
+        grid,
+        load,
+        (w,),
+        _diffusion,
+        shift,
+        iters,
+        tol,
+        prescribed=prescribed,
+        values=values,
+        active=active,
+    )

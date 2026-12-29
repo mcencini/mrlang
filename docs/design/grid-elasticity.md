@@ -137,3 +137,39 @@ three-dimensional elasticity. Each normal-strain row has diagonal
 `test_isotropic_equilibrium.py` compares the solution and joint
 derivatives in load, both moduli, spacing and shift with a dense
 complex128 solve from the full strain energy.
+
+## Prescribed displacement components
+
+Both implicit equilibrium functions accept `prescribed` and `values`.
+Use a fixed boolean mask with one entry per displacement component
+and site, with channels in `grid.axes` order. For example, to constrain
+only the first displacement component along the first row of a 2D grid,
+
+```python
+fixed = torch.zeros_like(load, dtype=torch.bool)
+fixed[0, 0, :] = True
+u = isotropic_equilibrium(grid, load, lam, mu, prescribed=fixed,
+                          values=displacement, shift=s, iters=60, tol=5e-6)
+```
+
+The complex64 displacement data must match the load shape. Only data
+on fixed components and loads on free components enter the solution.
+A grid-only mask cannot silently constrain every channel. The stencil
+boundary rules stay in force.
+
+Write K for the stiffness, d for the prescribed field extended by zero,
+and P for the free-component projection. The same lifting used for
+[face diffusion](face-flux.md) solves
+
+    (P K P + s I) z = P (load − K d),    u = d + P z.
+
+The residual check applies to this projected system. It allows support
+reactions on prescribed components. The shift must still be positive.
+The data d are differentiable through the applied stiffness and through
+the returned displacement. The mask is fixed.
+
+`test_prescribed_displacement.py` obtains K from the Hessian of an
+independent strain energy and imposes the component constraints with
+Lagrange multipliers. It compares displacements, joint gradients and
+Hessian-vector products against that complex128 saddle-point solve
+for both constitutive laws.
