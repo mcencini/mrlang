@@ -35,6 +35,7 @@ from ._algebra import (
 from ._apply import MissingKernel
 from ._batch import Batch
 from ._blocks import ADMMBlock, FISTABlock, ISTBlock, LinearSolve, ProximalBlock
+from ._cg_steps import cg_steps
 from ._coils import CoilKernels, coil_kernels, kernels_to_maps
 from ._compass import compass
 from ._compile import CompileError
@@ -162,6 +163,7 @@ __all__ = [
     "jit_compile_count",
     "threads_attached",
     "cg",
+    "cg_steps",
     "admm",
     "adam",
     "compass",
