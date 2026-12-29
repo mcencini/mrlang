@@ -355,7 +355,8 @@ def _pays(op: LinearOperator, made: _Alone, device) -> bool:
         return True
 
     def runs():
-        x = _choices.example(op.ishape, torch.complex64, device)
+        ends = 8 * math.prod(op.oshape)
+        x = _choices.example(op.ishape, torch.complex64, device, ends)
         if x is None:
             return None
         out = torch.empty(op.oshape, dtype=torch.complex64)

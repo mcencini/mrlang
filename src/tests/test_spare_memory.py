@@ -5,7 +5,7 @@ kernel takes whole is cut where the least lies between its parts."""
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _apply, _call
+from mrlang import _apply, _call, _composed
 from mrlang._native import KEEPS, KERNEL, Pool, Program
 from mrlang._runtime import host_settings
 
@@ -50,6 +50,16 @@ def test_a_product_is_cut_where_the_least_lies_between():
         cuts([1], [(0, 3)])
 
 
+def test_a_product_is_cut_at_its_waists_whatever_kernels_there_are():
+    def waists(*between):
+        return list(_call.extension().waists(between, 1))
+
+    assert waists(8, 8, 1, 8, 8) == [3]
+    assert waists(8, 1, 0, 1, 8, 2, 1, 8) == [3, 7]
+    # A weight of the image before an encoding goes with it.
+    assert waists(1, 8, 8, 1, 1) == [] == waists() == waists(1, 1) == waists(8, 2, 8)
+
+
 @pytest.mark.parametrize("regular", [True, False])
 def test_encodings_one_after_the_other_meet_in_an_image(regular):
     A, B, D = (normal(s, regular) for s in range(3))
@@ -68,7 +78,9 @@ def test_encodings_one_after_the_other_meet_in_an_image(regular):
 
 
 @told
-def test_a_kernel_writes_over_what_nobody_reads_again():
+def test_a_kernel_writes_over_what_nobody_reads_again(monkeypatch):
+    # Passes take one coil after the other: each reads the image again.
+    monkeypatch.setenv("MRLANG_COMPOSED", "0")
     A, B = normal(0), normal(1)
     x = cplx(*SHAPE, seed=7)
     want = A(x)
@@ -79,6 +91,25 @@ def test_a_kernel_writes_over_what_nobody_reads_again():
     given = x.clone()
     y = _apply._run(A @ B, given, spend=True)
     assert y.data_ptr() == given.data_ptr() and far(y, A(B(x))) < 1e-6
+
+
+def test_encodings_one_after_the_other_never_hold_all_coils():
+    """Whether as passes through all of it or in parts: no more than an image lies
+    between two, however many there are, and a solver holds one such array."""
+    A, B, D = (normal(s, False) for s in range(3))
+    image = SHAPE[0] * SHAPE[1] * SHAPE[2]
+    for op in (A @ B, A @ B @ D, A @ B @ A @ D):
+        assert _apply.at_waists(op, CPU, torch.complex64) is not None
+        assert _composed.chosen(op, CPU, torch.complex64) is None
+        x = cplx(*SHAPE, seed=7)
+        got = op(x)
+        parts = _apply._parts(op, CPU, torch.complex64)
+        for part in parts:
+            x = part(x)
+        assert far(got, x) < 1e-6
+        pool = Pool([x.clone() for _ in range(4)])
+        Program(op, pool)
+        assert sum(t.numel() for t in pool.buffers[4:]) <= image
 
 
 @told

@@ -150,8 +150,9 @@ case(
 )
 
 
-def hermitian(p):  # of rank 2: (0, 0), (0, 1), (1, 1)
-    return torch.stack([torch.stack([p[0], p[1]]), torch.stack([p[1].conj(), p[2]])])
+def hermitian(p):  # of rank 2: (0, 0), (0, 1), (1, 1), real on the diagonal
+    a, b, d = p[0].real + 0j, p[1], p[2].real + 0j
+    return torch.stack([torch.stack([a, b]), torch.stack([b.conj(), d])])
 
 
 PACKED = cplx(3, *S)
@@ -161,7 +162,6 @@ case(
     {"p": PACKED},
     lambda p: mr.Mix(p, (K, *S), packed=True),
     lambda x, p: torch.einsum("tkyx,kyx->tyx", hermitian(p), x),
-    fixed=("p",),
 )
 case(
     "RealPart",

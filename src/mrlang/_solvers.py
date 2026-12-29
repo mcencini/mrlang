@@ -92,8 +92,11 @@ def _in_turns(solver):
     def run(normal, b, *args, **how):
         priors = args[0] if args else how.get("priors", how.get("prior", ()))
         priors = priors if isinstance(priors, list | tuple) else [priors]
-        recorded = torch.is_grad_enabled() and (
-            _moves(normal) or any(map(tracked, (b, *args, *how.values())))
+        # Batched duals cannot be unpacked to inspect tangent presence.
+        # Conservatively share during transforms, including forward-only AD.
+        recorded = torch._C._are_functorch_transforms_active() or (
+            torch.is_grad_enabled()
+            and (_moves(normal) or any(map(tracked, (b, *args, *how.values()))))
         )
         with _stream.sharing(recorded or not all(map(_library_prior, priors))):
             return solver(normal, b, *args, **how)
@@ -151,13 +154,53 @@ def cg(
     derivatives in ``b`` and ``lam`` are available for fixed linear operators.
     For complex images on the solve device, this also covers learned
     full-precision Multiply, Diagonal, Coils, Matrices and Mix weights in
-    recorded sums and products. Packed Mix requires a dense triangle with
-    a real diagonal and expands it for differentiation. Leading batch axes
-    share the weights.
+    recorded sums and products. Packed Mix requires a real diagonal and
+    expands stored locations and triangles for differentiation. Leading
+    batch axes share the weights.
     Recording the gradient keeps intermediate factor images for every entry.
     These derivatives assume converged solves. Other trainable operators,
     callable normals and unshifted systems support first derivatives only.
+
+    For float32 or complex64 CPU right hand sides, torch.func.grad and
+    torch.func.jvp support the positive-shift systems above with default
+    x0 and device, optionally with a fixed linear preconditioner.
+    vmap supports independent right hand sides and scalar shifts sharing
+    a single operator and preconditioner. Each transformed primal or
+    sensitivity solve uses an extra normal application per image to check
+    its relative residual against the larger of the solve tolerance and
+    32 single-precision epsilons. Failure raises RuntimeError. Use cg_steps
+    to differentiate a prescribed number of iterations.
     """
+    if torch._C._are_functorch_transforms_active():
+        from ._func_cg import transformed
+
+        if x0 is not None or device is not None:
+            raise NotImplementedError("torch.func CG requires default start and device")
+        return transformed(
+            normal, b, lam, iters=iters, tol=tol, check=check, precond=precond
+        )
+    # no_grad does not disable forward AD. Use the same implicit tangent
+    # rule, dropping any reverse graph before returning to the caller.
+    fw = torch.autograd.forward_ad
+    if (
+        not torch.is_grad_enabled()
+        and fw._current_level >= 0
+        and fw._is_fwd_grad_enabled()
+        and isinstance(normal, LinearOperator)
+    ):
+        with torch.enable_grad():
+            result = cg(
+                normal,
+                b,
+                lam=lam,
+                x0=x0,
+                iters=iters,
+                tol=tol,
+                check=check,
+                precond=precond,
+                device=device,
+            )
+        return result.clone()
     given = plain(lam)
     tol = _above_rounding(tol, b, 1.0 if given else _NOISE)
     moves = torch.is_grad_enabled() and _moves(normal)
@@ -324,19 +367,12 @@ def _weighted_normal(normal):
             return None
         adjoint = isinstance(op, _Adjoint)
         factor = op.op if adjoint else op
-        if type(factor) is Mix:
-            if factor.places is not None:
-                return None
-        elif type(factor) is not Matrices and (
+        if type(factor) not in (Matrices, Mix) and (
             type(factor) not in (Multiply, Diagonal, Coils) or factor.pairs
         ):
             return None
         weight = factor.__dict__.get("_live")
-        if (
-            weight is None
-            or not weight.requires_grad
-            or factor.weights.dtype == torch.bfloat16
-        ):
+        if weight is None or factor.weights.dtype == torch.bfloat16:
             return None
         index = len(weights)
         weights.append(weight)
