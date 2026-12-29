@@ -1227,7 +1227,7 @@ struct Any {
 
 	/* Pass `which` of a group of parts, each with `plan.work` places of its own.  On a
 	 * processor only passes that fold take more than one together. */
-	bool run(size_t which, const compose::Group& group, const cplx* src, cplx* dst, bool adds, cplx* work, const compose::Strip& strip = {}) const
+	bool run(size_t which, const compose::Group& group, const cplx* src, cplx* dst, bool adds, cplx* work, const compose::Strip& strip = {}, const Last& last = {}) const
 	{
 		const compose::Part& part = plan.parts[(size_t)group.first];
 		const compose::Pass mine = strip.any() ? compose::cut(part.passes[which], strip) : compose::Pass{};
@@ -1271,6 +1271,7 @@ struct Any {
 		const bool one = (compose::Place::OUTPUT == p.store.array) && (p.store.image == next.store.image);
 		const Beside beside = { one ? 1u : (unsigned)group.items, one ? (unsigned)group.items : 1u,
 			!one && (side[0].p == other[0].p) };
+		const Answer answer = { last, dst };
 #endif
 
 		const cplx scale = { p.scale[0], p.scale[1] };
@@ -1293,7 +1294,6 @@ struct Any {
 
 		if (compose::Pass::LINE == p.kind) {
 
-			const bool last = which + 1 == part.passes.size();	/* nobody reads what it loads any more */
 			const unsigned P = (unsigned)p.length;
 			size_t d[3] = { (size_t)p.in[0], (size_t)p.in[1], (size_t)p.in[2] };
 			Length l;
@@ -1331,7 +1331,7 @@ struct Any {
 						&& (side[0].e2 == side[1].e2) && (side[0].e1 == side[1].e1) && (0.f == scale.y))
 					return where_it_lies(op, m, P, rows, p.forward);
 
-				if (strip.any() && last && (0 <= p.load.array) && (p.in == p.out) && (P == (unsigned)p.in[p.axis]) && (0.f == scale.y))
+				if (strip.any() && (which + 1 == part.passes.size()) /* nobody reads what it loads any more */ && (0 <= p.load.array) && (p.in == p.out) && (P == (unsigned)p.in[p.axis]) && (0.f == scale.y))
 					return from_where_it_lies(op, m, P, rows, p.forward);
 
 				return one_way(op, m, P, rows, p.forward);
@@ -1344,7 +1344,7 @@ struct Any {
 
 					const auto ops = many(one, then, beside);
 
-					return by_length(l, [&](auto l) { return launch_any_strided(m, l, ops, s, rows, p.forward); });
+					return by_length(l, [&](auto l) { return launch_any_strided(m, l, ops, s, rows, p.forward, answer); });
 				};
 				constexpr int AX = decltype(op)::axis;
 				const Gathered fall = gathered(p.load), rise = gathered(p.store);
@@ -1391,7 +1391,7 @@ struct Any {
 
 					const auto ops = many(one, then, beside);
 
-					return by_length(l, [&](auto l) { return launch_any_round(m, l, ops, s, rows); });
+					return by_length(l, [&](auto l) { return launch_any_round(m, l, ops, s, rows, answer); });
 				};
 
 				return falls ? launch(AnyRoundBetween<AX>{ { line, gathered(p.load), gathered(p.store) }, weights })
@@ -1420,7 +1420,7 @@ struct Any {
 
 				return cube_rows(m.W, [&](auto w) {
 
-					return p.forward ? launch_any_side<decltype(w)::value, true>(m, ops, s) : launch_any_side<decltype(w)::value, false>(m, ops, s);
+					return p.forward ? launch_any_side<decltype(w)::value, true>(m, ops, s, answer) : launch_any_side<decltype(w)::value, false>(m, ops, s, answer);
 				});
 			}
 
@@ -1534,7 +1534,7 @@ struct Any {
 	}
 
 	/* Passes `from` to `to` of a group. */
-	bool run(size_t from, size_t to, const compose::Group& group, const cplx* src, cplx* dst, bool adds, cplx* work, const compose::Strip& strip) const
+	bool run(size_t from, size_t to, const compose::Group& group, const cplx* src, cplx* dst, bool adds, cplx* work, const compose::Strip& strip, const Last& last) const
 	{
 		for (size_t which = from; which < to; which++) {
 #ifdef MRLANG_LINES_LIBRARY
@@ -1544,19 +1544,31 @@ struct Any {
 				continue;
 			}
 #endif
-			if (!run(which, group, src, dst, adds, work, strip))
+			if (!run(which, group, src, dst, adds, work, strip, (which + 1 == plan.parts[(size_t)group.first].passes.size()) ? last : Last{}))
 				return false;
 		}
 
 		return true;
 	}
 
-	bool run(const compose::Group& group, const cplx* src, cplx* dst, bool adds, cplx* work, const compose::Strip& strip = {}) const
+	bool run(const compose::Group& group, const cplx* src, cplx* dst, bool adds, cplx* work, const compose::Strip& strip = {}, const Last& last = {}) const
 	{
-		return run(0, plan.parts[(size_t)group.first].passes.size(), group, src, dst, adds, work, strip);
+		return run(0, plan.parts[(size_t)group.first].passes.size(), group, src, dst, adds, work, strip, last);
 	}
 
-#ifdef MRLANG_LINES_LIBRARY
+#ifndef MRLANG_LINES_LIBRARY
+	/* Whether the last pass of the last group makes each value of the one image that is written
+	 * whole, in a kernel that has a solver's sums in its stores (`Ending`). */
+	bool sums(void) const
+	{
+		const compose::Part& part = plan.parts[(size_t)groups.back().first];
+		const compose::Pass& p = part.passes.back();
+		const bool line = ((compose::Pass::LINE == p.kind) && (2 != p.axis)) || (compose::Pass::ROUND == p.kind);
+
+		return (1 == plan.outputs) && !plan.clears && (0 == plan.writes) && (p.out == plan.output) && (0 == p.store.table.many) && (0 == p.load.table.many)
+			&& (compose::Place::OUTPUT == p.store.array) && (line || ((compose::Pass::SIDE == p.kind) && !p.forward));
+	}
+#else
 	/* A transform along the second axis, one along the last with weights and back, and the first
 	 * one back, for each place of the first axis: a plane that a core's cache holds, by two calls
 	 * of the library.  No line is gathered, and the library takes both axes of 128^2 in the time
@@ -1838,7 +1850,7 @@ struct Any {
 					mine.lo[(size_t)stage.axis] = (int64_t)at * n;
 					mine.n[(size_t)stage.axis] = std::min(n, stage.n - (int64_t)at * n);
 
-					if (!run(stage.begin, stage.end, { which, 1 }, src, dst, keep, work, mine))
+					if (!run(stage.begin, stage.end, { which, 1 }, src, dst, keep, work, mine, {}))
 						ok = false;
 				}
 			});
@@ -1966,6 +1978,13 @@ struct Any {
 
 			return ran(ok);
 		}
+
+		const Last last;
+#else
+		Ends* const ends = (!keep && sums()) ? ends_for(written()) : nullptr;
+		const Last last = last_of(ends, true, 0);
+
+		asked() = nullptr;	/* what was not taken is not for the next kernel either */
 #endif
 		cplx* const work = (cplx*)scratch(0, sizeof(cplx) * (size_t)std::max(held(), (int64_t)1));
 
@@ -1985,8 +2004,12 @@ struct Any {
 		}
 #endif
 		for (const compose::Group& group : groups)
-			ok = ok && run(group, src, dst, keep, work);
+			ok = ok && run(group, src, dst, keep, work, {}, (&group == &groups.back()) ? last : Last{});
 
+#ifndef MRLANG_LINES_LIBRARY
+		if (ok && (nullptr != ends))
+			ends->done = 1;
+#endif
 		return ran(ok);
 	}
 };

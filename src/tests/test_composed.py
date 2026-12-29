@@ -1,6 +1,8 @@
 """Products put together from passes (compose.h, runtime/cuda/lines/any.cu)
 against every factor written out in double precision."""
 
+import contextlib
+import ctypes
 import itertools
 import math
 import pathlib
@@ -13,7 +15,7 @@ import mrlang as mr
 import numpy as np
 import pytest
 import torch
-from mrlang import _apply, _composed
+from mrlang import _apply, _composed, _loops, _native
 from mrlang._algebra import Identity, _Block, _part, _Scale
 from mrlang._algebra import _plain as _as_plain
 from mrlang._lattice import Fold
@@ -491,7 +493,7 @@ def library(request, tmp_path_factory):
         unit = card_on_host.RUNTIME / "cuda" / "lines" / "any.cu"
         # Three trips through volumes that a thread for a thread takes in seconds.
         least = ("MRLANG_CUBE_LEAST=1",)
-        return card_on_host.lines(out, unit, define=least), 40, 10
+        return card_on_host.lines(out, unit, define=least, guarded=True), 40, 10
     return card_on_host.for_processor(out, "any"), 400, 24
 
 
@@ -610,6 +612,101 @@ def test_a_transform_takes_the_fold_beside_it(way, library, monkeypatch):
     assert _checked(0, lib, monkeypatch, factors=factors) is None
     made = _composed.composed(op, torch.device("cpu"))
     assert made.passes == coils * passes[0 if card else 1]
+
+
+@pytest.mark.parametrize("coils", [1, 3])
+@pytest.mark.parametrize(
+    "last", ["lines", "round", "volume", "short lines", "short round", "short volume"]
+)
+def test_the_last_store_has_a_solvers_sums(last, coils, library, monkeypatch):
+    """``q = N p + lam p + rho G^H G p`` and the parts of ``<p, q>`` in one go on a
+    card, and nothing of it where the answer is added to an array.  Lines of 4 hold
+    fewer entries than their block has threads, each with a sum."""
+    lib, *_ = library
+    if not lib._name.endswith("lines_on_host.so"):
+        pytest.skip("a processor's solvers have loops of their own")
+    monkeypatch.setattr(_composed, "_library", lambda device: _composed._entries(lib))
+    g = torch.Generator().manual_seed(coils)
+    cplx = lambda *n: torch.randn(n, dtype=torch.complex64, generator=g)  # noqa: E731
+    short, last = "short" in last, last.split()[-1]
+    whole = (12, 128, 6) if short else (12, 128, 18)
+    grid = whole if last == "volume" else (4, 4, 10) if short else (6, 8, 10)
+    axes = {"lines": (1, 3), "round": (2,), "volume": (1, 2, 3)}[last]
+    maps = mr.Coils(cplx(coils, *grid), grid)
+    F, W = FFT((coils, *grid), axes), Multiply(cplx(*grid), (coils, *grid))
+    op = _Compose([maps.H, F.H, W, F, maps], simple=True)
+    made = _composed.composed(op, torch.device("cpu"))
+    assert made.passes == coils * {"lines": 3, "round": 1, "volume": 3}[last]
+    p, lam, rho, times = cplx(*grid), 0.3, 0.7, (1.0, 0.5, 2.0)
+    want = made._apply_native(p) + lam * p
+    for d, t in enumerate(times):
+        want += rho * t * (2 * p - p.roll(1, d) - p.roll(-1, d))
+    near = _native.Grid(3, grid, (grid[1] * grid[2], grid[2], 1), times)
+    parts = torch.zeros(7, dtype=torch.float64)
+    ends = _native.Ends(p=p.data_ptr(), parts=parts.data_ptr(), lam=lam)
+    ends.size, ends.count, ends.rho = p.numel(), len(parts), rho
+    ends.grid = ctypes.addressof(near)
+    lib.mrlang_lines_ends(ctypes.byref(ends))
+    q = made._apply_native(p)
+    assert ends.done == 1 and ends.knows == 1
+    assert (q - want).abs().max() < 1e-5 * want.abs().max()
+    sums = torch.vdot(p.flatten(), want.flatten()).real
+    assert float(parts.sum()) == pytest.approx(float(sums), rel=1e-5)
+    ends.done = 0
+    lib.mrlang_lines_ends(ctypes.byref(ends))
+    made._apply_native(p, q, add=True)
+    assert ends.done == 0
+
+
+def test_a_last_pass_that_folds_leaves_the_sums_to_the_solver(library, monkeypatch):
+    """Its kernel has none, and says so."""
+    lib, *_ = library
+    if not lib._name.endswith("lines_on_host.so"):
+        pytest.skip("a processor's solvers have loops of their own")
+    monkeypatch.setattr(_composed, "_library", lambda device: _composed._entries(lib))
+    g, shape = torch.Generator().manual_seed(3), (2, 12, 9)
+    onto = torch.randperm(12, generator=g)[:, None]
+    p, w = torch.randn(2, *shape, dtype=torch.complex64, generator=g)
+    phases = torch.randn(12, dtype=torch.complex64, generator=g)
+    F = [Fold(onto, phases, (12,), shape, 1), FFT(shape, (1,)), Multiply(w, shape)]
+    op = _Compose(list(reversed(F)), simple=True)
+    made = _composed.composed(op, torch.device("cpu"))
+    assert made.passes == 1
+    want, parts = made._apply_native(p), torch.zeros(7, dtype=torch.float64)
+    ends = _native.Ends(p=p.data_ptr(), parts=parts.data_ptr(), lam=0.3)
+    ends.size, ends.count = p.numel(), len(parts)
+    lib.mrlang_lines_ends(ctypes.byref(ends))
+    assert torch.equal(made._apply_native(p), want)
+    assert ends.done == 0 and not parts.any()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a card")
+@pytest.mark.parametrize("n", [64, 192])
+def test_conjugate_gradients_leave_their_sums_to_the_passes(n, monkeypatch):
+    g, grid = torch.Generator("cuda").manual_seed(n), (n, n, n)
+    cplx = lambda *n: torch.randn(  # noqa: E731
+        n, dtype=torch.complex64, generator=g, device="cuda"
+    )
+    maps, shape = mr.Coils(cplx(4, *grid), grid), (4, *grid)
+    F = FFT(shape, (1, 2, 3))
+    W = Multiply(torch.rand(grid, generator=g, device="cuda"), shape)
+    op = _Compose([maps.H, F.H, W, F, maps], simple=True)
+    normal, b = _composed.composed(op, torch.device("cuda", 0)), cplx(*grid)
+    assert isinstance(normal, _composed.Composed)
+    done, asked = [], _native.lines_ends
+
+    @contextlib.contextmanager
+    def seen(ends):
+        with asked(ends):
+            yield
+        done.append(ends is not None and bool(ends.done))
+
+    monkeypatch.setattr(_native, "lines_ends", seen)
+    got = _loops.cg(normal, b, 0.1, None, 6, 0.0, 1)
+    assert sum(done) == 6
+    monkeypatch.setattr(_native, "lines_ends", lambda ends: asked(None))
+    want = _loops.cg(normal, b, 0.1, None, 6, 0.0, 1)
+    assert (got - want).norm() < 1e-5 * want.norm()
 
 
 #: Why a product may have no passes.

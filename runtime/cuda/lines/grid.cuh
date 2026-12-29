@@ -410,17 +410,18 @@ bool launch_grid_trip(const Grid& a, Op op, cplx* grid, cudaStream_t stream)
 	constexpr int axis = Z ? 0 : 2;
 	constexpr unsigned T = Z ? (unsigned)FEW : 1;
 	static const Room room = room_of(grid_trip_kernel<V, T, Z, FORWARD, Op>);
-	const size_t shared = shared_of(a.N[axis], V * T);
+
+	/* Short rows of the way there that leave most of their writes out gain nothing from 512
+	 * (A40: 24 rows of 240 0.36 ms for 0.43, 36 of 320 1.37 for 0.98). */
+	const bool few = FORWARD && !Z && (nullptr != a.touched) && (a.N[2] * V < 8192);
+	const unsigned threads = std::min((0 != tune().threads) ? tune().threads : few ? 256u : 512u, room.most);
+	const size_t shared = shared_of(a.N[axis], V * T, threads);
 	const cplx *table = twiddles(a.N[axis]), *along = twiddles(a.N[1]);
 
 	if ((nullptr == table) || (nullptr == along)
 			|| (cudaSuccess != cudaFuncSetAttribute(grid_trip_kernel<V, T, Z, FORWARD, Op>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)shared)))
 		return false;
 
-	/* Short rows of the way there that leave most of their writes out gain nothing from 512
-	 * (A40: 24 rows of 240 0.36 ms for 0.43, 36 of 320 1.37 for 0.98). */
-	const bool few = FORWARD && !Z && (nullptr != a.touched) && (a.N[2] * V < 8192);
-	const unsigned threads = std::min((0 != tune().threads) ? tune().threads : few ? 256u : 512u, room.most);
 	const unsigned wide = (Z == FORWARD) ? a.n[2 - axis] : a.N[2 - axis];
 
 	grid_trip_kernel<V, T, Z, FORWARD, Op><<<dim3((wide + T - 1) / T, a.N[1] / V), threads, shared, stream>>>(a, table, along, op, grid);
@@ -442,7 +443,9 @@ bool launch_grid_lines(const Grid& a, Op op, cplx* grid, cudaStream_t stream)
 	if ((0 == T) || (nullptr == table))
 		return false;
 
-	grid_lines_kernel<AXIS, FORWARD, Op><<<dim3((unsigned)((across + T - 1) / T), down), (0 != tune().threads) ? tune().threads : 256, shared_of(N, T), stream>>>(a, table, op, grid, T);
+	const unsigned threads = (0 != tune().threads) ? tune().threads : 256;
+
+	grid_lines_kernel<AXIS, FORWARD, Op><<<dim3((unsigned)((across + T - 1) / T), down), threads, shared_of(N, T, threads), stream>>>(a, table, op, grid, T);
 	return true;
 }
 
