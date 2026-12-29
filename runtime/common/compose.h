@@ -135,7 +135,8 @@ struct Pass {
   /// along the first, the other part of the second, what lies in the middle, and both back.
   /// FOLD is a pick that adds up and the one back by the same table: the sum of a place
   /// need not be stored.
-  enum Kind { LINE, INNER, MATRIX, COPY, PICK, SIDE, TURN, FOLD };
+  /// ROUND is a transform along one of the first two axes, a few weights and its adjoint.
+  enum Kind { LINE, INNER, MATRIX, COPY, PICK, SIDE, TURN, FOLD, ROUND };
   Kind kind = COPY;
   int axis = 0;
   bool forward = true, centred = false;
@@ -963,9 +964,22 @@ struct Maker {
     }
     return ok;
   }
+  /// Whether transform `to` takes back what transform `from` did, with nothing but a few
+  /// weights between them.
+  bool turns_back(size_t from, size_t to) const {
+    const Token &a = tokens[from], &b = tokens[to];
+    if (!join || a.kind != Token::LINE || b.kind != Token::LINE || a.axis == 2 || a.axis != b.axis ||
+        !a.forward || b.forward || a.centred != b.centred || a.length != b.length ||
+        !alone(from + 1, to) || weights(from + 1, to) > limits.weights)
+      return false;
+    bool whole = true; // nothing is cropped or filled between them
+    for (size_t k = from + 1; k <= to; ++k)
+      whole = whole && window[k].lo == window[from + 1].lo && window[k].n == window[from + 1].n;
+    return whole && window[from + 1].n[a.axis] == a.length;
+  }
   /// Whether a pass takes weights where it loads and stores.
   static bool holds(Pass::Kind k) {
-    return k == Pass::LINE || k == Pass::MATRIX || picks(k) || k == Pass::SIDE;
+    return k == Pass::LINE || k == Pass::MATRIX || picks(k) || k == Pass::SIDE || k == Pass::ROUND;
   }
   bool plain(size_t k) const {
     return tokens[k].kind != Token::MIX && tokens[k].kind != Token::LINE &&
@@ -1053,6 +1067,13 @@ struct Maker {
       }
       joined.push_back(cores[i]);
     }
+    // The same along another axis, from any array to any.
+    for (size_t i = 0; i + 1 < joined.size(); ++i)
+      if (joined[i].kind == Pass::LINE && joined[i + 1].kind == Pass::LINE &&
+          turns_back(joined[i].begin, joined[i + 1].begin)) {
+        joined[i] = {Pass::ROUND, joined[i].begin, joined[i + 1].end};
+        joined.erase(joined.begin() + std::ptrdiff_t(i + 1));
+      }
     // The second axis needs no trips of its own where its length has two factors that go
     // beside the others: an innermost transform between two whole ones on either side.
     for (size_t i = 2; trips && limits.cut && i + 2 < joined.size(); ++i) {
@@ -1230,7 +1251,7 @@ struct Maker {
       p.forward = tokens[d.core].forward;
       p.centred = tokens[d.core].centred;
       p.length = d.kind == Pass::SIDE ? n[1] * n[2] : n[0];
-    } else if (d.kind == Pass::LINE || d.kind == Pass::INNER) {
+    } else if (d.kind == Pass::LINE || d.kind == Pass::INNER || d.kind == Pass::ROUND) {
       const Token &t = tokens[d.core];
       p.axis = t.axis;
       p.forward = t.forward;
@@ -1277,7 +1298,7 @@ struct Maker {
       for (int64_t j = 0; j < n; ++j) {
         Pass q = p;
         q.load.image = loads(d.load, d.core, j, &q.load.weights);
-        if (inside(d.kind) || d.kind == Pass::FOLD)
+        if (inside(d.kind) || d.kind == Pass::FOLD || d.kind == Pass::ROUND)
           stores(d.core + 1, d.end - 1, j, &q.middle);
         if (picks(d.kind)) {
           int64_t image = j;
@@ -1610,7 +1631,7 @@ inline Plan planned(const Factor *factors, int64_t count, const Limits &limits, 
           pass.scale[0] = -pass.scale[0];
       } else if (pass.kind == Pass::SIDE) { // the signs of the centred ones cancel
         pass.scale[0] = 1.f / std::sqrt(float(pass.length));
-      } else if (detail::Maker::inside(pass.kind)) {
+      } else if (detail::Maker::inside(pass.kind) || pass.kind == Pass::ROUND) {
         pass.scale[0] = 1.f / float(pass.length);
       }
       if (pass.store.array == Place::OUTPUT) {
@@ -1782,7 +1803,7 @@ inline int64_t unmixed(const Plan &plan, int axis) {
         continue;
       }
       ok = ok && p.kind != Pass::SIDE && p.kind != Pass::TURN && p.first[axis] == 0 && p.then[axis] == 0 &&
-           (p.kind != Pass::LINE || p.axis != axis) && (p.kind != Pass::INNER || axis != 2);
+           ((p.kind != Pass::LINE && p.kind != Pass::ROUND) || p.axis != axis) && (p.kind != Pass::INNER || axis != 2);
       for (const Matrix &m : p.matrices)
         ok = ok && !m.kept && !m.line && !m.blend.data;
       is(p.in[axis]);
