@@ -285,6 +285,11 @@ PyObject *step_proximal(Step &step, int what, mrlang::list::Shape room,
   return none();
 }
 
+PyObject *step_results(Step &step) {
+  step.results = true;
+  return none();
+}
+
 /// The inputs' numbers.
 PyObject *step_finish(Step &step, std::vector<int> outputs, Flags learned, int constant,
                       bool card) {
@@ -424,6 +429,8 @@ PyMethodDef step_methods[] = {
                                       "derivative's"),
     python<step_mixes>("mixes", "mixes(what, across): a bit for each axis of the image, the "
                                 "first the lowest, along which entries depend on others"),
+    python<step_results>("results", "results(): an input that a shrinkage reads is kept as "
+                                    "what that makes of it"),
     python<step_finish>("finish", "finish(outputs, learned, constant, card): the inputs"),
     python<step_saved>("saved", "saved(needs): what the step keeps for its gradient"),
     python<step_forward>("forward", "forward(needs, lent, reads): the step's list, which makes those outputs "

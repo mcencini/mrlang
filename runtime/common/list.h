@@ -1676,6 +1676,7 @@ public:
   int count = 0;            // of the learned scalars
   int measured = 0;         // of the numbers it returns, see `measure`
   bool card = false;        // its lists run on one, see `Compiled::pairs`
+  bool results = false;     // see `result`
 
   int array(Shape shape) {
     entries(shape); // validate before the descriptor enters the list
@@ -1721,6 +1722,25 @@ public:
         inputs.push_back(v);
   }
 
+  /// The shrinkage whose result is kept in the place of the input v that it reads, or null.
+  /// An input is there anyway and nothing has to be made for it, but in halves its result
+  /// is far closer to the derivative: rounding v moves entries over the threshold, and the
+  /// zeros of a result are exact.  With `results`, for a step whose gradient is taken many
+  /// times: that is one more pass.
+  const Node *result(int v) const {
+    if (!results || count || std::find(inputs.begin(), inputs.end(), v) == inputs.end())
+      return nullptr;
+    const Node *found = nullptr;
+    for (const Node &n : nodes) {
+      if (n.source.empty() || n.source[0].v != v || (n.kind != SHRINK && n.kind != CLAMP && !proximal(n)))
+        continue;
+      if (found || n.kind != SHRINK || n.what == NONE || whats[n.what].point)
+        return nullptr;
+      found = &n;
+    }
+    return found;
+  }
+
   /// The step itself, of whose outputs somebody `reads` these.  It also returns what it
   /// keeps, `saved`; the inputs that are `lent` lose their values.
   Compiled *forward(const std::vector<Kept> &saved, const Flags &lent, const Flags &reads) const {
@@ -1744,6 +1764,13 @@ public:
               at = i + 1;
         }
         all.insert(all.begin() + at, sum(v, std::move(terms)));
+      } else if (const Node *n = result(v)) { // last, over v where nobody has that
+        Node last = *n;
+        v = int(sizes.size());
+        sizes.push_back(Shape(sizes[k.v]));
+        last.out = v;
+        last.dual = NONE;
+        all.push_back(std::move(last));
       }
       made.push_back(v);
     }
@@ -1895,7 +1922,8 @@ protected:
   template <class F> int shrunk(const Node &n, Terms pull, F learned, bool rest = false) {
     const int w = n.source[0].v;
     // An input is kept anyway; otherwise the result is, not another array.
-    const bool lifted = std::find(step.inputs.begin(), step.inputs.end(), w) == step.inputs.end();
+    const bool given = std::find(step.inputs.begin(), step.inputs.end(), w) != step.inputs.end();
+    const bool lifted = !given || step.result(w);
     const int parts = n.kind == SHRINK && step.whats[n.what].second ? 2 : 1;
     for (int part = 0; part < parts; ++part) { // one after the other in its array
       Node &back = apply(n, n.kind == SHRINK ? TANGENT : MASK, n.out, std::move(pull));
@@ -1907,7 +1935,7 @@ protected:
         back.t = Coefficient{part ? step.whats[n.what].ratio : 1, {}} * n.t;
         learned(back);
       }
-      const int point = old({lifted ? n.out : w});
+      const int point = old({given ? w : n.out});
       nodes.back().point = point;
       pull = {{{}, out}};
     }

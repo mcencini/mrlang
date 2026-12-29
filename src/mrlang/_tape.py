@@ -754,10 +754,12 @@ class Native:
         normal, plans = self._normal, self.plans
         if self.shared is not None and all(_lasting(w, normal) for w in self.whats):
             normal, plans = self.shared
+        # The gradient of a whole solve reads what this one step keeps in every turn.
+        results = _stream._ONE_STEP.get() and _native.halves()
         key = (
             (id(normal), self.like.dtype, self.like.device, _stream._SETTINGS.get()),
             _places._asked(),
-            (constant, self.pairs),
+            (constant, self.pairs, results),
             self.step.key(),
             tuple(self.marks),
             tuple(outputs),
@@ -766,7 +768,14 @@ class Native:
         plan = plans.get(key)
         if plan is None:
             whats = [normal if w is self._normal else w for w in self.whats]
-            how = tuple(outputs), tuple(learned), constant, self.like, self.pairs
+            how = (
+                tuple(outputs),
+                tuple(learned),
+                constant,
+                self.like,
+                self.pairs,
+                results,
+            )
             plan = Plan(normal, self.step, whats, shapes, *how)
             while len(plans) >= PLANS:
                 plans.pop(next(iter(plans)))
@@ -1417,7 +1426,17 @@ class Plan:
     layouts and systems by number, ``outputs`` the arrays it returns, of ``shapes``."""
 
     def __init__(
-        self, normal, step, whats, shapes, outputs, learned, constant, like, pairs=False
+        self,
+        normal,
+        step,
+        whats,
+        shapes,
+        outputs,
+        learned,
+        constant,
+        like,
+        pairs=False,
+        results=False,
     ) -> None:
         self.pairs = pairs  # see ``Native.pairs``
         self.normal, self.step, self.whats = normal, step, list(whats)
@@ -1427,6 +1446,8 @@ class Plan:
         self.halved = _halved(normal, whats)
         self.shapes = shapes
         self._grids = [self._describe(i, w) for i, w in enumerate(whats)]
+        if results:  # see ``Step::result`` (runtime/common/list.h)
+            step.results()
         inputs = step.finish(outputs, learned, constant, _on_card(self.device))
         self.none = (False,) * len(inputs)
         self._forward: dict = {}
