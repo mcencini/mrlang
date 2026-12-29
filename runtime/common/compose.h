@@ -64,7 +64,9 @@ struct Factor {
   // came from a place, so the table is given the other way about too.  `data`: the
   // places; `strides`: the addresses of the places that are read, of where the entries
   // of each begin in a list, and of that list, how many places those are, the most
-  // entries of one, and the length of the list.
+  // entries of one, and the length of the list.  Then, or 0: the address of a list of the
+  // entries that no place is read for, so many (the number behind it) for each place, -1 for
+  // none.
   // RAMP: on the spectrum of every line along `axis`, exp(-2 pi i f (moved + lo c_lo + hi c_hi) / n)
   // with the three numbers of row `type` of a table that each run is given (`Phase`), and
   // `strides[0]` rows on for the next image of the axis in front of the grid.
@@ -152,6 +154,8 @@ struct Table {
   const int32_t *place = nullptr, *reached = nullptr, *start = nullptr, *entries = nullptr;
   int64_t many = 0; ///< places that are read
   int64_t most = 0, all = 0; ///< entries of one place, and of all
+  const int32_t *others = nullptr; ///< entries that no place is read for, shared out among the
+  int64_t each = 0;                ///< places, so many for each; -1: none
   int begin = 0, end = 0;
   bool operator==(const Table &o) const {
     return place == o.place && reached == o.reached && start == o.start && entries == o.entries &&
@@ -184,6 +188,7 @@ struct Place {
   /// the samples as it stores: the extents of what the table is about, and that.
   Table table;
   Triple grid{}, samples{};
+  bool fills = false; ///< as it stores: and zeros to the samples that no place goes to
 };
 
 struct Pass {
@@ -884,7 +889,8 @@ struct Maker {
         };
         const int first = int(g.axis - li) + 3 - dims;
         t.table = {reinterpret_cast<const int32_t *>(g.data), at(g.strides[0]), at(g.strides[1]),
-                   at(g.strides[2]), g.strides[3], g.strides[4], g.strides[5], first, first + int(g.type)};
+                   at(g.strides[2]), g.strides[3], g.strides[4], g.strides[5], at(g.strides[6]), g.strides[7],
+                   first, first + int(g.type)};
         break;
       }
       case Factor::ROLL: {
@@ -2020,7 +2026,7 @@ inline Plan plan(const Factor *factors, int64_t count, const Limits &limits) {
 
 /// What a plan is called: how many axes are places, then the passes of its parts in order,
 /// each with its axis; `<` where samples are added up as it loads, `>` where they go back to
-/// their places as it stores, `+` where it
+/// their places as it stores, `>0` where it writes the zeros between them too, `+` where it
 /// loads a sum of images or adds to several, and `(1|2)` for that many weights before and behind it, `=`
 /// for a matrix that stores where it loads.  What repeats is counted.  Sizes, addresses and limits of a machine are not in it.
 inline std::string name_of(const Plan &plan) {
@@ -2050,7 +2056,7 @@ inline std::string name_of(const Plan &plan) {
       if (p.kind == Pass::MATRIX && p.load.array >= 0 && p.load.array == p.store.array)
         one += "=";
       one += p.store.row.many ? "+" : "";
-      one += p.store.table.many ? ">" : "";
+      one += p.store.table.many ? p.store.fills ? ">0" : ">" : "";
       if (const size_t load = p.load.weights.size(), store = p.store.weights.size(); load + store > 0)
         one += "(" + std::to_string(load) + "|" + std::to_string(store) + ")";
       passes.push_back(std::move(one));
@@ -2087,7 +2093,7 @@ inline bool like(const std::vector<Weight> &a, const std::vector<Weight> &c) {
 
 inline bool like(const Place &a, const Place &c) {
   return a.array == c.array && a.step == c.step && a.row == c.row && a.table == c.table && a.grid == c.grid &&
-         a.samples == c.samples && like(a.weights, c.weights);
+         a.samples == c.samples && a.fills == c.fills && like(a.weights, c.weights);
 }
 
 inline bool like(const Pass &a, const Pass &c) {
@@ -2594,17 +2600,46 @@ inline std::array<int64_t, 2> any_cut(const Triple &n) {
   return least > 1 ? std::array<int64_t, 2>{n[1] / least, least} : std::array<int64_t, 2>{};
 }
 
+/// Whether the transforms that take their places back to samples of the output may write the
+/// zeros between those too, which are a launch before each of them else; they do so then.
+/// Legal where all places of the table have a sample, so that each zero has a place that
+/// writes it, and where nobody else writes to that image.
+inline bool fill(Plan *plan) {
+  std::vector<int64_t> writes(size_t(plan->outputs), 0);
+  for (const Part &part : plan->parts)
+    for (const Pass &p : part.passes)
+      written_by(p, [&](int64_t image) { ++writes[size_t(image)]; });
+  bool some = false;
+  for (Part &part : plan->parts)
+    for (Pass &p : part.passes) {
+      const Table &t = p.store.table;
+      if (p.kind != Pass::LINE || p.store.array != Place::OUTPUT || !t.others || t.each < 1 ||
+          p.store.adds || p.store.row.many > 0)
+        continue;
+      int64_t places = 1;
+      bool all = p.to == 0;
+      for (int d = t.begin; d < t.end; ++d) {
+        places *= p.store.grid[size_t(d)];
+        all = all && p.out[size_t(d)] == p.store.grid[size_t(d)];
+      }
+      written_by(p, [&](int64_t image) { all = all && writes[size_t(image)] == 1; });
+      p.store.fills = all && t.many == places;
+      some = some || p.store.fills;
+    }
+  return some;
+}
+
 /// Every way through a product that the planner knows, each once, the one that `plan` takes
 /// first.  They differ in what `plan` settles by rules: three trips through a volume or five,
-/// transforms that cancel, passes joined, samples added up beside a transform, and axes in
-/// front as places or as images.  All of them give the same image.  Those behind them, not
+/// transforms that cancel, passes joined, samples added up beside a transform, zeros between
+/// samples written with them (`fill`), and axes in front as places or as images.  All of them give the same image.  Those behind them, not
 /// eligible, are as good but for one of the `limits`: they lack a kernel, and `plan.why` says
 /// which.  Where there is no way at all, one candidate with the reason.
 /// For looking at and for comparing, not for every plan that is made; `lacking` false leaves
 /// out those that have no kernel, which takes a tenth of the time.
 inline std::vector<Candidate> plans(const Factor *factors, int64_t count, const Limits &limits, bool lacking = true) {
   std::vector<Candidate> all;
-  const auto add = [&](Plan &&p, const char *lacks) {
+  const auto once = [&](Plan &&p, const char *lacks) {
     for (const Candidate &c : all)
       if (detail::same(c.plan, p) || (lacks && c.name == name_of(p))) // how an axis is cut
         return;                                                      // is no other way
@@ -2614,6 +2649,12 @@ inline std::vector<Candidate> plans(const Factor *factors, int64_t count, const 
     c.plan = std::move(p);
     c.plan.why = lacks ? lacks : "";
     all.push_back(std::move(c));
+  };
+  const auto add = [&](Plan &&p, const char *lacks) {
+    Plan filled = p;
+    once(std::move(p), lacks);
+    if (fill(&filled))
+      once(std::move(filled), lacks);
   };
   const auto ways = [&](const Limits &l, const char *lacks) {
     for (int axes = 0; axes <= 3; ++axes)

@@ -82,6 +82,10 @@ inline Side side(const compose::Place &at, const compose::Place *next, Triple n,
              all, one ? 1 : all);
   if (at.table.many)
     found.take(4 * double(at.table.all), all, 1);
+  if (at.fills) { // and the zeros between them
+    found.take(8 * (1 - part) * entries(box) * double(images), all, all);
+    found.take(4 * double(at.table.many * at.table.each), all, 1);
+  }
   for (size_t k = 0; k < at.weights.size(); ++k) {
     const compose::Weight &w = at.weights[k];
     const bool same = next && next->weights[k].data == w.data;
@@ -180,7 +184,7 @@ inline counts::Pass zeros(const compose::Pass &p, const compose::Pass *next, int
   const bool picks = p.kind == Pass::PICK || p.kind == Pass::FOLD;
   const compose::Table &t = picks ? p.table : p.store.table;
   counts::Pass c;
-  if (!t.many || p.store.adds)
+  if (!t.many || p.store.adds || p.store.fills)
     return c;
   Triple box = p.out;
   double whole = 1;

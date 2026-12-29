@@ -157,6 +157,10 @@ order of the images) and nothing about encodings.
   place of three. A processor keeps them apart, as what lies between them stays in its cache.
   On the way back every coil then adds to the image by itself, where a pass over all of them writes their sum
   once. So it is done only where that moves less: up to two places a sample one way, four there and back.
+  Samples that no place goes to hold zeros, written by a launch before the samples. One more way, by its
+  name (`>0`) and not by the rules, has the transform write them with its samples (`compose::fill`, a list of
+  them for each place). It is legal where every place of the table has a sample and no other pass writes to
+  that image. The memory gets each entry once and no launch only waits for it.
 - **Coils that load one image** run at the same time on a card: blocks with the same places of all coils
   follow each other in a launch, so the image comes from the card's memory for the first and from its cache
   for the others. Coils with arrays of their own go one after the other.

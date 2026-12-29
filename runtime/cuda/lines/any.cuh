@@ -683,12 +683,15 @@ struct Gathered {
 	unsigned t0, t1, t2;	/* the place in the table: a step along each axis */
 	unsigned r1, r2;	/* extents of the samples along the axes of the table, 1 along others */
 	unsigned most;		/* samples of a place */
+	const int* others;	/* samples that no place goes to, `each` for a place, which get zeros */
+	unsigned each;		/* 0: nobody writes those here */
 
 	MRLANG_DEVICE size_t which(unsigned a, unsigned b, unsigned c) const { return ((size_t)a * t0 + (size_t)b * t1) + (size_t)c * t2; }
 	/* Sample number `entry` of a place, which is given and goes to that of the sample. */
-	MRLANG_DEVICE void sample(int entry, unsigned& a, unsigned& b, unsigned& c) const
+	MRLANG_DEVICE void sample(int entry, unsigned& a, unsigned& b, unsigned& c) const { at(entries[entry], a, b, c); }
+	MRLANG_DEVICE void at(int sample, unsigned& a, unsigned& b, unsigned& c) const
 	{
-		const unsigned k = (unsigned)entries[entry], plane = k / r2;
+		const unsigned k = (unsigned)sample, plane = k / r2;
 
 		c = (0 != t2) ? k % r2 : c;
 		b = (0 != t1) ? plane % r1 : b;
@@ -836,6 +839,19 @@ struct Gathers {
 			for (unsigned m = 0; m < M; m++)
 				if ((done + (int)m < n) && end.full(u[m]))
 					*to[m] = cadd(was[m], u[m]);
+		}
+
+		for (unsigned m = 0; m < t.each; m++) {
+
+			const int entry = t.others[which * t.each + m];
+
+			if (entry < 0)
+				break;
+
+			unsigned x = a, y = b, z = c;
+
+			t.at(entry, x, y, z);
+			f.out.p[f.out.at(x, y, z) + f.item * f.out.image] = czero();
 		}
 
 		return 0.;
