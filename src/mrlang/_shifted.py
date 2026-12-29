@@ -1,0 +1,183 @@
+"""Opt-in CPU solution of a fixed shifted normal equation."""
+
+from __future__ import annotations
+
+import math
+from typing import NamedTuple
+
+import torch
+
+from . import _diagonal, _mix_solve, _precond, _solvers
+from ._algebra import Identity
+from ._autograd import live, tracked
+from ._linop import Coils, Diagonal, Mix, Multiply, Sampling, _Compose, as_given
+from ._nufft import NUFFT
+
+
+class Result(NamedTuple):
+    x: torch.Tensor
+    method: str
+    preconditioner: str
+    reason: str
+    residual: float
+
+
+def _structure(a):
+    """Recognize the encoding itself, before asking for a normal."""
+    kind = type(a)
+    if kind in (NUFFT, _Compose):
+        factors = a._factors()
+        if (
+            tuple(map(type, factors)) not in ((NUFFT,), (NUFFT, Coils))
+            or factors[0].traj.device.type != "cpu"
+            or factors[0].toeplitz
+            or not _precond._direct_encoding(a, a.N)
+        ):
+            raise ValueError("need a direct NUFFT with a verified paired adjoint")
+        return "nufft"
+    if kind not in (Diagonal, Sampling, Multiply, Coils, Mix):
+        raise TypeError("expected a pointwise, dense Mix or direct NUFFT encoding")
+    if kind is Mix:
+        if a.packed or a.mirrored or a.places is not None or a.runs:
+            raise ValueError("need a dense uncompressed Mix")
+    elif a.pairs or a._rounded or (kind is Multiply and a.ishape != a.oshape):
+        raise ValueError("need full-precision diagonal or coil maps")
+    w = as_given(a)
+    if (
+        w.device.type != "cpu"
+        or w.dtype not in (torch.float32, torch.complex64)
+        or not w.numel()
+        or tracked(w)
+        or getattr(a, "_rewritten", False)
+    ):
+        raise ValueError("need fixed single-precision CPU weights")
+    return "mix" if kind is Mix else "diagonal"
+
+
+def _image(x, shape):
+    if (
+        tuple(x.shape) != shape
+        or x.device.type != "cpu"
+        or x.layout != torch.strided
+        or x.dtype != torch.complex64
+        or tracked(x)
+        or not bool(torch.isfinite(x).all())
+    ):
+        raise ValueError("need a finite fixed complex64 CPU image of the input shape")
+
+
+def _pinned(precond):
+    if isinstance(precond, str):
+        if precond != "auto":
+            raise ValueError("unknown preconditioner request")
+        return False
+    if precond is None:
+        return False
+    if type(precond) is Diagonal:
+        w = as_given(precond)
+        if (
+            w.device.type != "cpu"
+            or w.dtype != torch.float32
+            or live(precond)
+            or tracked(w)
+            or getattr(precond, "_rewritten", False)
+            or not bool((torch.isfinite(w) & (w > 0)).all())
+        ):
+            raise ValueError("need a fixed positive real CPU diagonal")
+    elif isinstance(precond, _precond.Circulant):
+        if precond.spectrum.device.type != "cpu":
+            raise ValueError("need a CPU circulant")
+    elif not isinstance(precond, Identity):
+        raise TypeError("unsupported fixed preconditioner")
+    return True
+
+
+def solve(
+    encoding,
+    b,
+    *,
+    lam,
+    method,
+    precond=None,
+    tol=1e-5,
+    iters=None,
+    check=None,
+    x0=None,
+    top=None,
+):
+    """Return a checked solution of (A* A + lam I) x = b.
+
+    Request direct, cg or auto. A supplied CG setting or concrete
+    preconditioner requires CG. Only precond="auto" delegates its choice.
+    The original equation must meet tol, even if CG itself stopped earlier.
+    """
+    if method not in ("auto", "direct", "cg"):
+        raise ValueError("method must be auto, direct or cg")
+    bounds = torch.finfo(torch.float32)
+    if type(lam) not in (int, float) or not bounds.tiny <= lam <= bounds.max:
+        raise ValueError("need a positive normal-range FP32 shift")
+    if type(tol) not in (int, float) or not 0 < tol < 1:
+        raise ValueError("need a relative tolerance between zero and one")
+    pinned = _pinned(precond)
+    settings = pinned or any(t is not None for t in (iters, check, x0))
+    if method == "direct" and settings:
+        raise ValueError("explicit CG settings conflict with a direct solve")
+    kind = _structure(encoding)
+    if live(encoding):
+        raise ValueError("need a fixed encoding")
+    _image(b, encoding.ishape)
+    norm = float(torch.linalg.vector_norm(b, dtype=torch.complex128))
+    if not norm:
+        raise ValueError("relative residual needs a nonzero right side")
+    if method == "direct" and kind == "nufft":
+        raise ValueError("no verified direct reduction for this encoding")
+
+    label = "none"
+    if method == "cg" or settings or kind == "nufft":
+        iters = 30 if iters is None else iters
+        check = 5 if check is None else check
+        if any(
+            isinstance(i, bool) or not isinstance(i, int) or i <= 0
+            for i in (iters, check)
+        ):
+            raise ValueError("need positive CG iteration and check counts")
+        if x0 is not None:
+            _image(x0, encoding.ishape)
+        plan = _precond.cg_plan(
+            encoding, b, lam=lam, iters=iters, precond=precond, top=top
+        )
+        if live(plan.normal):
+            raise ValueError("need a fixed normal")
+        if plan.precond is not None:
+            label = type(plan.precond).__name__
+        chosen = "cg"
+        why = "direct NUFFT pair"
+        if method == "cg":
+            why = "requested CG"
+        elif settings:
+            why = "explicit CG settings"
+        reason = f"{why}, {plan.reason}"
+        x = _solvers.cg(
+            plan.normal,
+            b,
+            lam=lam,
+            tol=tol,
+            iters=iters,
+            check=check,
+            x0=x0,
+            precond=plan.precond,
+        )
+    elif kind == "mix":
+        chosen, reason = "mix", "independent dense Mix blocks"
+        x = _mix_solve.shifted(encoding, b, lam=lam, tol=tol)
+    else:
+        chosen, reason = "diagonal", "pointwise normal"
+        x = _diagonal.shifted(encoding, b, lam=lam)
+
+    r = encoding.H(encoding(x)) + lam * x - b
+    error = float(torch.linalg.vector_norm(r, dtype=torch.complex128)) / norm
+    if not math.isfinite(error) or error > tol:
+        raise FloatingPointError(
+            f"{chosen} ({reason}) missed original residual {error} > {tol}"
+        )
+    return Result(x, chosen, label, reason, error)

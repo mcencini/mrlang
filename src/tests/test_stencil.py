@@ -105,6 +105,47 @@ def test_dynamic_weights_reuse_the_same_form(compiler):
     torch.testing.assert_close(gradient, torch.stack((x.sum(), x[1:].sum())))
 
 
+def test_clamped_corner(compiler):
+    x = torch.ones(3, 4)
+    back = stencil(
+        x, torch.ones(1), [(1, -2)], [False, False], clamp=[True, True], adjoint=True
+    )
+    torch.testing.assert_close(
+        back, x.new_tensor([[0, 0, 0, 0], [3, 1, 0, 0], [6, 2, 0, 0]])
+    )
+
+
+@pytest.mark.parametrize("shared", [True, False])
+def test_clamped_weights(compiler, shared):
+    gen = torch.Generator().manual_seed(287)
+    x = torch.randn(3, 4, dtype=torch.complex128, generator=gen, requires_grad=True)
+    y = torch.randn(3, 4, dtype=x.dtype, generator=gen, requires_grad=True)
+    w = torch.randn(
+        2 if shared else (2, 3, 4),
+        dtype=torch.float64,
+        generator=gen,
+        requires_grad=True,
+    )
+    offsets = [(2, 1), (-(2**63), -1)]
+    periodic, clamp = [False, True], [True, False]
+    expected = w[0] * x[[2, 2, 2]].roll(-1, 1) + w[1] * x[[0, 0, 0]].roll(1, 1)
+    value = stencil(x, w, offsets, periodic, clamp=clamp)
+    torch.testing.assert_close(value, expected)
+    want = torch.autograd.grad(expected, (x, w), y)
+    torch.testing.assert_close(torch.autograd.grad(value, (x, w), y), want)
+    back = stencil(y, w, offsets, periodic, clamp=clamp, adjoint=True)
+    torch.testing.assert_close(back, want[0])
+    torch.testing.assert_close(
+        torch.autograd.grad(back, (y, w), x), (expected, want[1])
+    )
+
+    def apply(a, b):
+        return stencil(a, b, offsets, periodic, clamp=clamp)
+
+    _, tangent = torch.func.jvp(apply, (x, w), (x, w))
+    torch.testing.assert_close(tangent, 2 * expected)
+
+
 def test_validation_and_missing_kernel(monkeypatch):
     x = torch.ones(3)
     w = torch.ones(1)
@@ -124,6 +165,9 @@ def test_validation_and_missing_kernel(monkeypatch):
         stencil(x, w, [(0,), (1,)], [False])
     with pytest.raises(ValueError, match="nonempty"):
         stencil(x[:0], w, [(0,)], [False])
+    for clamp in ([True], [False, False], [1]):
+        with pytest.raises(ValueError, match="clamp"):
+            stencil(x, w, [(1,)], [True], clamp=clamp)
     monkeypatch.setattr(_runtime, "kernel", lambda *args: None)
     with pytest.raises(RuntimeError, match="MRLANG_JIT=1"):
         stencil(x, w, [(0,)], [False])

@@ -11,6 +11,7 @@ from collections.abc import Hashable, Sequence
 import torch
 
 from ._autograd import (
+    _has_tangent,
     by_field,
     constant,
     live,
@@ -35,6 +36,14 @@ _ELEM = {
 _COMPUTE: contextvars.ContextVar[torch.dtype] = contextvars.ContextVar(
     "mrlang_compute", default=torch.complex64
 )
+
+
+def _weight_derivative(weights):
+    # no_grad disables reverse recording only. Preserve an explicit dual
+    # even if this operator is being constructed inside that context.
+    return recorded(weights) or (
+        torch.autograd.forward_ad._current_level >= 0 and _has_tangent(weights)
+    )
 
 
 def _tensor_type(rank: int, dtype: torch.dtype | None = None) -> str:
@@ -234,8 +243,8 @@ class LinearOperator:
     def _keep_live(self, weights: torch.Tensor) -> None:
         """Keep ``weights`` as they were recorded, where a derivative with
         respect to them is asked for, and only their values for the kernels."""
-        if recorded(weights):
-            self._live = weights
+        if _weight_derivative(weights):
+            self._live = weights if torch.is_grad_enabled() else weights.clone()
             self.weights = constant(self.weights)
 
     def _factors(self) -> list[LinearOperator]:
@@ -611,7 +620,7 @@ class _Weighted(LinearOperator):
     """An operator with ``weights``, which may be a ``Spread`` at first."""
 
     def _keep_weights(self, weights: torch.Tensor, shape: Sequence[int]) -> None:
-        if tuple(weights.shape) == tuple(shape) or recorded(weights):
+        if tuple(weights.shape) == tuple(shape) or _weight_derivative(weights):
             self.weights = weights.expand(shape).contiguous()
         else:
             self._spread = Spread(weights.contiguous(), shape)
@@ -1214,7 +1223,7 @@ class Mix(_Weighted):
             )
             if int(last.max()) >= weights.shape[1]:
                 raise ValueError("a place lies past the entries that are kept")
-            if recorded(weights) and not weights.shape[1]:
+            if _weight_derivative(weights) and not weights.shape[1]:
                 raise ValueError("a trainable packed matrix needs a stored column")
             self.places = places.contiguous()
         self.runs = bool(runs)
@@ -1259,7 +1268,7 @@ class Mix(_Weighted):
                 storage
                 or (torch.complex64 if weights.dtype.is_complex else torch.float32)
             )
-        if self.packed and weights.is_complex() and recorded(weights):
+        if self.packed and weights.is_complex() and _weight_derivative(weights):
             i = torch.arange(n, device=weights.device)
             diagonal = weights[i + i * (i + 1) // 2]
             primal, tangent = torch.autograd.forward_ad.unpack_dual(diagonal)
