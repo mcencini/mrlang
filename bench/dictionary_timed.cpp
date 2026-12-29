@@ -14,9 +14,10 @@ struct Candidate {
 // Fixture inputs are finite and nonzero. A negative index requests full fallback.
 extern "C" int adaptive(const void *table, const double *norm,
                         const float *original, const float *x,
-                        int count, int voxels, int K, int paired, int bf, int cap,
+                        int count, int voxels, int K, int paired, int format, int cap, int fixed,
                         double chord, double slack, int *index, int *width) {
-  if ((cap != 0 && cap != 16 && cap != 63) || count < GROUP || count % GROUP || K != 32 ||
+  if ((fixed ? (cap < 1 || cap > 63) : (cap != 0 && cap != 16 && cap != 63)) ||
+      count < GROUP || count % GROUP || K != 32 ||
       voxels <= 0 || voxels > 256)
     return 0;
   const int components = K * (1 + paired);
@@ -52,9 +53,14 @@ extern "C" int adaptive(const void *table, const double *norm,
       }
       continue;
     }
-    const auto *packed = static_cast<const uint16_t *>(table);
-    (bf ? decode<true> : decode<false>)(packed + base * components, norm + base,
-                                       data.data(), components);
+    if (format == 2) {
+      const auto *packed = static_cast<const uint8_t *>(table) + 3LL * base * components;
+      decode24(packed, norm + base, data.data(), components);
+    } else {
+      const auto *packed = static_cast<const uint16_t *>(table);
+      (format ? decode<true> : decode<false>)(packed + base * components, norm + base,
+                                             data.data(), components);
+    }
     for (int i = 0; i < voxels; ++i) {
       evaluate(data.data(), signals.data() + i * components, K, paired, out);
       Candidate *best = top.data() + i * keep;
@@ -85,6 +91,10 @@ extern "C" int adaptive(const void *table, const double *norm,
     int seen = 0;
     Candidate winner{-1.f, -1};
     for (int end : {1, 2, 4, 8, 16, 32, 63}) {
+      if (fixed && end < cap)
+        continue;
+      if (fixed)
+        end = cap;
       if (end > cap)
         break;
       // Other lanes contain prior data and never enter the reduction.
@@ -96,6 +106,11 @@ extern "C" int adaptive(const void *table, const double *norm,
         if (out[k] > winner.score || (out[k] == winner.score && best[k].row < winner.row))
           winner = {out[k], best[k].row};
       seen = end;
+      if (fixed) {
+        index[i] = winner.row;
+        width[i] = end;
+        break;
+      }
       const double c = std::sqrt(double(best[end].score)) / norms[i] + slack;
       const double ceiling = c >= cosine ? 1 : c * cosine + std::sqrt(1 - c * c) * sine;
       if (std::sqrt(double(winner.score)) / norms[i] > ceiling + slack) {

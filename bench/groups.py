@@ -6,7 +6,8 @@ passes (compose.h, any.cu), in one run.
 ``by hand``: what mrlang takes without the passes (``MRLANG_COMPOSED=0``).
 ``passes``: the same product put together from them, as it is given or in the form that
 mrlang gives it for a kernel (short transforms, acquired lines), whichever is faster.
-Where they take neither, the reason is printed: that group lacks a pass, not speed.
+Where the rules refuse both, all ways that are listed are tried and the fastest is
+named; without any, the reason is printed: that group lacks a pass, not speed.
 Time of one application, the median of ``--repeat``, both ways in turns, and the memory
 at the highest beside image, maps and data (a card's; 0 on a processor: not measured).
 Images are compared with those by hand.
@@ -224,13 +225,16 @@ def compared(op, given, device, clock) -> dict:
         made = _composed.composed(form, device)
         if isinstance(made, str):
             why.append(made)
+            # The rules do not take what no card has measured yet, but it is listed.
+            listed = _composed.ways(form, device, lacking=False)
+            found += [(n, w) for n, w in listed.items() if not isinstance(w, str)]
         else:
-            found.append(made)
+            found.append(("", made))
     if not found:
         out["hand_ms"] = clock.turns(lambda: clock.once(hand, x))[0]
         return out | {"hand_mib": held, "why": " / ".join(dict.fromkeys(why))}
-    best = None
-    for made in found:
+    best, each = None, {}
+    for name, made in found:
         got, work = clock.peak(made._apply_native, x)
         off = float((got.reshape(want.shape) - want).norm() / want.norm())
         del got
@@ -239,10 +243,11 @@ def compared(op, given, device, clock) -> dict:
             lambda made=made: clock.once(made._apply_native, x),
         )
         this = {"hand_ms": a, "hand_mib": held, "ms": b, "mib": work}
-        this |= {"passes": made.passes, "off": off}
+        this |= {"passes": made.passes, "off": off, "name": name}
+        each[name] = b, work
         if best is None or b / a < best["ms"] / best["hand_ms"]:
             best = this
-    return out | best
+    return out | best | ({"ways": each} if len(each) > 1 else {})
 
 
 def main() -> None:
@@ -283,6 +288,7 @@ def main() -> None:
                     more = 100 * (row["ms"] / row["hand_ms"] - 1)
                     text += f"passes {row['ms']:8.2f} ms {row['mib']:6.0f} MiB "
                     text += f"({row['passes']}, {more:+.0f} %)  {row['off']:.0e} apart"
+                    text += f"  {row['name']}" if row["name"] else ""
                 else:
                     text += f"no passes: {row['why']}"
                 print(text, flush=True)

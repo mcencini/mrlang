@@ -229,7 +229,9 @@ class Formula:
             self._run(MATRIX, *at, x=x, J=J)
             return J
         # A column at a time, whose program is one that `_read` has looked at.
-        for k, one in enumerate(torch.eye(self.unknowns, device=x.device)):
+        for k, one in enumerate(
+            torch.eye(self.unknowns, dtype=torch.float32, device=x.device)
+        ):
             self._run(PRODUCT, *at, x=x, d=one.expand(x.shape), y=J[:, k])
         return J
 

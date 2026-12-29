@@ -94,7 +94,7 @@ def _told(
     w: torch.Tensor, shape, held: list, pairs: bool = False
 ) -> tuple[int, int, list[int]]:
     """Weights on ``meta``, whose array is told with every run (``Composed.given``): in
-    place of an address their number (``MRLANG_ANY_GIVEN`` of any.cu)."""
+    place of an address their number (``TOLD`` of compose.h)."""
     held.append(w)
     which = sum(isinstance(t, torch.Tensor) and t.is_meta for t in held)
     return which << 58, *_laid(w, shape, pairs)[1:]
@@ -331,7 +331,7 @@ def _expanded(f, device, held: list, adjoint: bool) -> list[list[int]] | None:
     ``CoilKernels`` and a matrix along each axis, and their scale as weights."""
     from ._coils import CoilKernels, Made
 
-    if type(f) is not CoilKernels or len(f.spatial) > 3 or device.type != "cpu":
+    if type(f) is not CoilKernels or len(f.spatial) > 3:
         return None
     made, back = Made(f), len(f.spatial)
     kernels = made.kernels
@@ -1010,10 +1010,11 @@ def _taken(
     told: dict = {"candidates": {}, "rules": plan, "rules_s": seconds(passes)}
     op._kept["choice", device] = told
     # Memory comes before time, in the trial as well: none is timed that works in more
-    # than both the way by the rules and the kernels, whose images in between count as
-    # far as the larger of what goes in and comes out: launches side by side are 6 to
-    # 15 % faster for 4 to 6 times the memory.  A little more is allowed: on a card what
-    # PyTorch rounds to, on a processor what its threads work in.
+    # than both the way by the rules and the kernels: launches side by side are 6 to
+    # 15 % faster for 4 to 6 times the memory.  Kernels with more between them than the
+    # larger of what goes in and comes out do not count, as they do not run either: they
+    # go in slabs, or one fused by hand works in less.  A little more is allowed: on a
+    # card what PyTorch rounds to, on a processor what its threads work in.
     end = 8 * max(math.prod(op.ishape), math.prod(op.oshape))
     out = 8 * math.prod(op.oshape)
     parts = _apart_from(op, device, out + max(8 * passes.work, end))
@@ -1024,7 +1025,7 @@ def _taken(
 
     def limit(own: int) -> int:
         """The most a way may work in; ``own``: what the kernels hold themselves."""
-        by_parts = 0 if parts is None else min(end, parts[1]) + own
+        by_parts = 0 if parts is None or parts[1] > end else parts[1] + own
         usual = max(8 * passes.work, by_parts)
         little = _choices.SMALL if card is None else 2 << 20
         return min(usual + max(little, usual // 100), room // 4)

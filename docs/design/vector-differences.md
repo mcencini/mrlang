@@ -50,8 +50,8 @@ index selects a separate field, weight tensor or cotangent. Unmapped
 inputs are shared. The batch axis is kept outside the grid so offsets
 and boundary conditions never cross between directions. This rule
 stacks individual generated calls and makes no batched kernel speedup
-claim. Higher-level input validation still applies. In particular, keep
-the positive spacing primal fixed when mapping over tangent directions.
+claim. The grid spacing can also be mapped. Every sample needs one
+positive finite spacing per grid axis.
 
 For a real scalar objective `energy(u, lam, mu, h)` built from these
 differences, the following computes one mixed Hessian product per

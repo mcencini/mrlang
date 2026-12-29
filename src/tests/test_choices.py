@@ -897,15 +897,15 @@ def test_a_trial_reads_what_the_caller_gave(tmp_path, monkeypatch):
 
 def test_what_a_way_tries_for_itself_is_not_its_time(tmp_path, monkeypatch):
     """A first run may hold trials of its own, longer than the patience for all."""
-    import time
-
     monkeypatch.setenv("MRLANG_WISDOM", str(tmp_path / "w.json"))
     monkeypatch.setattr(_wisdom, "_ON", None)
     monkeypatch.setattr(_wisdom, "_KNOWN", None)
     monkeypatch.setattr(_choices, "PATIENCE", 0.2)
+    now = [0.0]
+    monkeypatch.setattr(_choices.time, "perf_counter", lambda: now[0])
 
     def waits(seconds):
-        return lambda: time.sleep(seconds)
+        return lambda: now.__setitem__(0, now[0] + seconds)
 
     def plans():
         inner = {"x": waits(0.06), "y": waits(0.05)}
@@ -913,7 +913,7 @@ def test_what_a_way_tries_for_itself_is_not_its_time(tmp_path, monkeypatch):
             _choices.pick("inner", (1,), dict(x=1e-3, y=1.1e-3), lambda: inner, HOST)
             == "y"
         )
-        time.sleep(4e-3)
+        waits(4e-3)()
 
     ways = {n: waits(3e-3) for n in "acde"} | {"b": plans, "f": waits(1e-3)}
     costs = {n: 1e-3 * (1 + k / 100) for k, n in enumerate("abcdef")}
@@ -951,6 +951,29 @@ def test_plans_that_move_twice_the_bytes_are_timed_too(monkeypatch):
     timed = _choices.near({n: unit * cost for n, cost in costs.items()})
     assert {_choices.plan_of(n) for n in timed} == set(plans)
     assert len(timed) < len(costs)
+
+
+@pytest.mark.parametrize("over", [False, True])
+def test_kernels_that_hold_too_much_to_run_do_not_widen_the_limit(over, monkeypatch):
+    A = mr.Sense(
+        torch.randn(8, 32, 32, 32, dtype=torch.complex64), mask=torch.ones(32, 32, 32)
+    )
+    N, shape = A.N, A.ishape
+    end = 8 * math.prod(shape)
+    parts = _composed._apart_from(N, HOST)[0]
+    between = 4 * end if over else end
+    monkeypatch.setattr(_composed, "_apart_from", lambda *of: (parts, between))
+    monkeypatch.setattr(_choices, "SMALL", 0)
+    monkeypatch.setattr(_choices, "tries", lambda: True)
+    monkeypatch.setattr(
+        _choices, "pick", lambda what, case, costs, *a, **k: [*costs][0]
+    )
+    monkeypatch.setattr(_stream, "available", lambda device: 1 << 40)
+    N(torch.randn(shape, dtype=torch.complex64))
+    told = N._kept["choice", HOST]
+    ways = {n: way["work_bytes"] for n, way in told["candidates"].items()}
+    assert told["rules"][2] == 0 and ways
+    assert (max(b for n, b in ways.items() if n != "kernels") == 0) == over
 
 
 def test_a_way_that_the_limit_holds_back_has_the_kernels_read():

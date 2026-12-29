@@ -21,6 +21,9 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#ifndef NOGDI // of drawing: PLANES is a number there, and a name here
+#define NOGDI
+#endif
 #include <windows.h>
 #undef near // of 16-bit days, and names here
 #undef far
