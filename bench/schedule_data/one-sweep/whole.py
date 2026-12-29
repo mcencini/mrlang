@@ -1,11 +1,14 @@
 """Whole primal-dual solves with (generalized) total variation on a card, for two builds.
-python whole.py OUT.pt [OTHER.pt]    (made inputs, some three minutes)
+python whole.py OUT.pt [OTHER.pt] [--back]    (made inputs, some three minutes)
 
+--back: solves with their implicit gradient by b, whose loop has as many turns.
 ms an iteration (solves of 45 and 5 iterations, median of 5), peak above what was there in
 images, and with the other build's file the largest difference of the images."""
 import statistics, sys, time
 import mrlang as mr, torch
 
+back = "--back" in sys.argv
+if back: sys.argv.remove("--back")
 print(mr.__file__)
 P, c, dev, kept = mr.priors, torch.complex64, "cuda" if torch.cuda.is_available() else "cpu", {}
 other = torch.load(sys.argv[2]) if len(sys.argv) > 2 else {}
@@ -24,7 +27,11 @@ for size in SIZES:
         def solve(iters):
             if dev == "cuda": torch.cuda.synchronize()
             t = time.perf_counter()
-            out = mr.pridu(A.N, b, prior, iters=iters, step=0.9)
+            given = b.clone().requires_grad_(back)
+            out = mr.pridu(A.N, given, prior, iters=iters, step=0.9)
+            if back:
+                (out.conj() * x).real.sum().backward()
+                out = given.grad
             if dev == "cuda": torch.cuda.synchronize()
             return time.perf_counter() - t, out
         solve(5), solve(45)
