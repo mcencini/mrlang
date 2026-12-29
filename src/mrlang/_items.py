@@ -634,7 +634,9 @@ def plan(
     if priors or terms:  # they know the image's axes, and those it has left
         shape = tuple(b.shape)
         rest = tuple(n for a, n in enumerate(shape) if a not in found.axes)
-        if rest != found.inner:
+        # In their order too: two of one length may have changed places.
+        near = [s for s, n in zip(found.stride[1:], found.inner, strict=True) if n > 1]
+        if rest != found.inner or near != sorted(near, reverse=True):
             return None
     priors = [without(p, found) for p in priors]
     if any(p is None for p in priors):

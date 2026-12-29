@@ -283,7 +283,8 @@ PyObject *step_proximal(Step &step, int what, mrlang::list::Shape room,
 }
 
 /// The inputs' numbers.
-PyObject *step_finish(Step &step, std::vector<int> outputs, Flags learned, int constant) {
+PyObject *step_finish(Step &step, std::vector<int> outputs, Flags learned, int constant,
+                      bool card) {
   if (!known(step, outputs))
     return nullptr;
   int whats = 0;
@@ -291,7 +292,7 @@ PyObject *step_finish(Step &step, std::vector<int> outputs, Flags learned, int c
     whats = std::max(whats, n.what + 1);
   if (whats)
     described(step, whats - 1);
-  step.finish(std::move(outputs), learned, constant);
+  step.finish(std::move(outputs), learned, constant, card);
   return object(step.inputs);
 }
 
@@ -411,7 +412,7 @@ PyMethodDef step_methods[] = {
                                       "derivative's"),
     python<step_mixes>("mixes", "mixes(what, across): a bit for each axis of the image, the "
                                 "first the lowest, along which entries depend on others"),
-    python<step_finish>("finish", "finish(outputs, learned, constant): the inputs"),
+    python<step_finish>("finish", "finish(outputs, learned, constant, card): the inputs"),
     python<step_saved>("saved", "saved(needs): what the step keeps for its gradient"),
     python<step_forward>("forward", "forward(needs, lent, reads): the step's list, which makes those outputs "
                                     "that somebody reads"),
