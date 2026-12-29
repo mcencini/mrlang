@@ -154,23 +154,27 @@ def measure(atoms, x, family, tile=1024, batch=128, cap=8, width=8):
     return out
 
 
+def signals(dtype):
+    from test_dictionary import decays, image
+
+    for family in ("random", "decays", "cluster"):
+        g = torch.Generator().manual_seed(7)
+        atoms = torch.randn(16384, 32, dtype=dtype, generator=g)
+        if family == "cluster":
+            atoms = atoms[:1024].repeat_interleave(16, 0) + 1e-4 * atoms
+        if family == "decays":
+            atoms = decays(16384, 32, dtype)
+        x = image(atoms, (256,), dtype, noise=0 if family == "cluster" else 0.1)[0]
+        yield family, atoms, x
+
+
 def main():
     from mrlang import _equation
-    from test_dictionary import decays, image
 
     torch.set_num_threads(1)
     with patch.object(_equation.Nearest, "whole", 1):
         for dtype in (torch.float32, torch.complex64):
-            for family in ("random", "decays", "cluster"):
-                g = torch.Generator().manual_seed(7)
-                atoms = torch.randn(16384, 32, dtype=dtype, generator=g)
-                if family == "cluster":
-                    atoms = atoms[:1024].repeat_interleave(16, 0) + 1e-4 * atoms
-                if family == "decays":
-                    atoms = decays(16384, 32, dtype)
-                x = image(
-                    atoms, (256,), dtype, noise=0 if family == "cluster" else 0.1
-                )[0]
+            for family, atoms, x in signals(dtype):
                 for batch in (128, 32):
                     print(
                         json.dumps(
