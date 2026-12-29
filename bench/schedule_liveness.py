@@ -71,6 +71,44 @@ def peak(allocations, *, budget=None):
     )
 
 
+def compare(*, output, rules_work, rules_peak, parts_work, hand_peak, work, measured):
+    """Contrast the frozen workspace filter with paired warm observations.
+
+    All values in bytes. Use only where the separate kernels are the handmade
+    route. The proxy ceiling ignores free-memory and endpoint clamps, so
+    exceeding it suffices to prove rejection. Subtract the same new output
+    from both peaks. The residual includes padding and everything untraced,
+    not just simultaneously live scratch. No causal inference from a delta.
+    """
+    sizes = (output, rules_work, rules_peak, parts_work, hand_peak, work, measured)
+    if not all(integer(x) and x >= 0 for x in sizes):
+        raise ValueError("need known byte counts")
+    if min(hand_peak, measured, rules_peak) < output:
+        raise ValueError("expected a fresh output in every measured peak")
+    usual = max(rules_work, parts_work)
+    ceiling = usual + max(32 * 2**20, usual // 100)
+
+    def account(scratch, observed):
+        # Model only the overlap of a fresh output and the stated workspace.
+        model = peak(
+            [Allocation("output", 0, 0, output), Allocation("work", 0, 0, scratch)]
+        )
+        return dict(
+            work=scratch,
+            peak=observed,
+            above_output=observed - output,
+            residual=observed - model["peak_bytes"],
+        )
+
+    return dict(
+        hand=account(parts_work, hand_peak),
+        generated=account(work, measured),
+        proxy_ceiling=ceiling,
+        excluded_by_work=work > ceiling,
+        fits_measured=measured <= max(rules_peak, hand_peak),
+    )
+
+
 def chain(sizes, *, offsets=None, alignment=1):
     """Compare first-fit and optimal layouts for distinct adjacent temporaries.
 
@@ -85,9 +123,8 @@ def chain(sizes, *, offsets=None, alignment=1):
     if any(not integer(n) or n <= 0 for n in sizes):
         raise ValueError("positive byte counts required")
     spans = [((n + alignment - 1) // alignment) * alignment for n in sizes]
-    live = peak(
-        Allocation(str(i), i, i + 1, n) for i, n in enumerate(spans)
-    )["peak_bytes"]
+    arrays = [Allocation(str(i), i, i + 1, n) for i, n in enumerate(spans)]
+    live = peak(arrays)["peak_bytes"]
 
     def extent(starts):
         starts = tuple(starts)

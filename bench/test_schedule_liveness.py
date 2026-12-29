@@ -3,10 +3,57 @@
 import itertools
 import unittest
 
-from bench.schedule_liveness import Allocation, chain, peak
+from bench.schedule_liveness import Allocation, chain, compare, peak
 
 
 class LifetimeTests(unittest.TestCase):
+    def test_workspace_rejects_three_peak_ties(self):
+        # Archived scalars only, 271c05ef bench/schedule_data/frozen/out2.jsonl.gz.
+        # ID, output elements, rules work/peak, kernels work, generated work,
+        # handmade peak, generated peak. No operator creation or timing.
+        for case in (
+            (10, 6 * 216**3, 60466176, 545259520, 0, 120932352, 606076928, 606076928),
+            (19, 6 * 216**3, 60466176, 545259520, 0, 120932352, 606076928, 606076928),
+            (
+                25,
+                6 * 11658 * 216,
+                100766592,
+                224395264,
+                120870144,
+                201533184,
+                325058560,
+                325058560,
+            ),
+        ):
+            row, elements, rules, peak_bytes, parts, work, hand, measured = case
+            with self.subTest(row=row):
+                result = compare(
+                    output=8 * elements,
+                    rules_work=rules,
+                    rules_peak=peak_bytes,
+                    parts_work=parts,
+                    hand_peak=hand,
+                    work=work,
+                    measured=measured,
+                )
+                self.assertTrue(result["excluded_by_work"])
+                self.assertTrue(result["fits_measured"])
+                self.assertEqual(
+                    result["hand"]["above_output"], result["generated"]["above_output"]
+                )
+                self.assertEqual(
+                    result["hand"]["residual"] - result["generated"]["residual"],
+                    work - parts,
+                )
+
+    def test_proxy_admission_does_not_guarantee_fit(self):
+        case = dict(output=8, rules_work=8, rules_peak=16, parts_work=0, hand_peak=8)
+        result = compare(**case, work=8, measured=17)
+        self.assertFalse(result["excluded_by_work"])
+        self.assertFalse(result["fits_measured"])
+        with self.assertRaises(ValueError):
+            compare(**case, work=None, measured=17)
+
     def test_consumption_overlaps_next_write_and_counts_the_output(self):
         parts = [
             Allocation("source copy", 0, 1, 24),

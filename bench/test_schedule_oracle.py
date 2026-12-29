@@ -7,6 +7,18 @@ from bench.schedule_oracle import Group, Reduction, coverage, partitions
 
 
 class ReductionOracle(unittest.TestCase):
+    def test_longest_prefix_cannot_enumerate_every_legal_cut(self):
+        # Model only the while loop in compose::beside. With three uniform
+        # pairs and room for two, it always joins the first two. Sweeping
+        # the capacity cannot produce the mirror cut at the same launch count.
+        rows = [Reduction(i, (2 * i, 2 * i + 1)) for i in range(3)]
+        greedy = ((0, 2, 2), (4, 2, 1))
+        mirror = ((0, 2, 1), (2, 2, 2))
+        serial = ((0, 2, 1), (2, 2, 1), (4, 2, 1))
+        report = coverage(rows, 4, [greedy, serial])
+        self.assertEqual(report["missing"], [mirror])
+        self.assertFalse(report["unexpected"])
+
     def test_all_cuts_and_exact_capacity(self):
         rows = [Reduction(3 + 2 * i, (6 * i, 6 * i + 2)) for i in range(4)]
         for cap, count in [(2, 1), (3, 1), (4, 5), (6, 7), (8, 8)]:
