@@ -199,3 +199,22 @@ def test_echo_planar_lines_with_a_field_map_run_as_they_are(monkeypatch):
     x = cplx(*SHAPE)
     want = A.H(A(x))
     assert (A.N(x) - want).norm() < 1e-5 * want.norm()
+
+
+@pytest.mark.parametrize("steps", [1, 8])
+def test_plane_solve_skips_volume_weight_checks(monkeypatch, steps):
+    from mrlang import _layout
+
+    monkeypatch.setenv("MRLANG_PLACES", "1")
+    shape = (12, 14)
+    op = mr.Sense(cplx(3, *shape), mask=rand(*shape) > 0.4).N
+    b = cplx(*shape)
+    expected = mr.cg(lambda x: op(x), b, lam=0.1, iters=steps)
+
+    def unexpected(*args):
+        pytest.fail("a plane cannot be split into planes")
+
+    monkeypatch.setattr(_layout, "_written", unexpected)
+    assert _layout._flat(op) is None
+    assert not _places.alone_in_solves(op, b.device)
+    torch.testing.assert_close(mr.cg(op, b, lam=0.1, iters=steps), expected)
