@@ -1991,7 +1991,7 @@ struct Any {
 	static Halved<AX> halved(const compose::Pass& p, const compose::Part& part, const cplx* work)
 	{
 		const compose::Weight& w = *made_for(p);
-		const compose::Triple& n = compose::makes(p.load) ? p.in : p.out;
+		const compose::Triple& n = compose::holds_made(p.load) ? p.in : p.out;
 		const Expansion e = expansion(w, n);
 
 		return { work + part.arrays[(size_t)w.half].offset, e.by[AX], e.m[AX], (unsigned)n[AX], e.n[1 - AX], e.n[2], (w.number & 1u) };
@@ -2014,7 +2014,7 @@ struct Any {
 				if ((nullptr == w) || !w->lays)
 					continue;
 
-				const Expansion e = expansion(*w, compose::makes(p.load) ? p.in : p.out);
+				const Expansion e = expansion(*w, compose::holds_made(p.load) ? p.in : p.out);
 				cplx* const to = work + i * plan.work + part.arrays[(size_t)w->half].offset;
 
 				ok = (0 == p.axis) ? lay_half<0>(e, to, stream()) : lay_half<1>(e, to, stream());
@@ -2565,7 +2565,7 @@ struct Any {
 				const std::integral_constant<int, 0> z;
 				const std::integral_constant<int, 1> y;
 
-				if (compose::makes(p.load))
+				if (compose::holds_made(p.load))
 					return (0 == p.axis) ? finished(z, std::true_type{}, d[1]) : finished(y, std::true_type{}, d[0]);
 
 				return (0 == p.axis) ? finished(z, std::false_type{}, d[1]) : finished(y, std::false_type{}, d[0]);

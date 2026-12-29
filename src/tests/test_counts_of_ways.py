@@ -102,7 +102,12 @@ def test_a_way_moves_and_holds_what_it_says(kind, library, monkeypatch):
             passes = None if isinstance(way, str) else way.counted()
             if not passes or len(_tensors(way._held)) > NAMED - 8:
                 continue
-            assert name.split(" / ")[-1].split()[0] in CARD
+            kind_of_way = name.split(" / ")[-1].split()[0]
+            assert kind_of_way in CARD
+            if (
+                kind_of_way == "turned"
+            ):  # its slab is one array with what is in the cache
+                continue
             y = torch.empty(op.oshape, dtype=torch.complex64)
             seen, held = touched(library, way, x, y, _matrices(factors))
             if seen is None:

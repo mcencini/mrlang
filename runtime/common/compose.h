@@ -265,12 +265,12 @@ inline Triple half_of(const Kernel &kernel, Triple n, int axis) {
 }
 
 /// Whether weights are made where they are used: some of these, of a side, or of a pass.
-inline bool makes(const std::vector<Weight> &w) {
+inline bool holds_made(const std::vector<Weight> &w) {
   return std::any_of(w.begin(), w.end(), [](const Weight &v) { return v.made(); });
 }
-inline bool makes(const Place &at) { return makes(at.weights); }
+inline bool holds_made(const Place &at) { return holds_made(at.weights); }
 inline bool makes(const Pass &p) {
-  return makes(p.load) || makes(p.middle) || makes(p.store);
+  return holds_made(p.load) || holds_made(p.middle) || holds_made(p.store);
 }
 
 struct Array {
@@ -1645,7 +1645,7 @@ struct Maker {
     };
     // The image has its places in their order, so it is what a transform reads or its adjoint writes.
     const Place &at = p.forward ? p.load : p.store;
-    return dims > 1 && makes(at) && p.kind == Pass::LINE && p.axis != 2 && many(p.load.weights) + many(p.store.weights) == 1 &&
+    return dims > 1 && holds_made(at) && p.kind == Pass::LINE && p.axis != 2 && many(p.load.weights) + many(p.store.weights) == 1 &&
            none_of(p.load) && none_of(p.store) &&
            std::none_of(at.weights.begin(), at.weights.end(), [](const Weight &v) { return v.number == REAL_PART; });
   }
