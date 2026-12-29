@@ -6,7 +6,7 @@ import math
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _native, _tape
+from mrlang import _native, _stream, _tape
 from test_generalized_variation import problem
 from test_one_array import cards  # noqa: F401
 
@@ -123,6 +123,7 @@ def gradients(name, monkeypatch, halves, learns, device):
     """Those of six steps, and the images that are kept for them."""
     monkeypatch.setenv("MRLANG_HALVES", str(int(halves)))
     monkeypatch.setattr(_tape, "_HALVED", 0)
+    monkeypatch.setattr(_stream, "_LARGE", 0)
     maps = [problem((12, 9, 10))[1].to(device).roll(k, 0) for k in range(4)]
     A = mr.Sense(torch.stack(maps[1:]) / maps[0].abs().max())
     normal, b = A.N, A.N(maps[0])
@@ -174,6 +175,7 @@ def test_the_gradient_of_a_fixed_point_from_halves(device, monkeypatch):
         return b.grad
 
     monkeypatch.setattr(_tape, "_HALVED", 0)
+    monkeypatch.setattr(_stream, "_LARGE", 0)
     assert 0 < rel(gradient(True), gradient(False)) < 3e-3
 
 
@@ -237,6 +239,7 @@ def test_a_derivative_reads_halves_where_they_lie(name, fixed, device, monkeypat
     """What only the derivatives of shrinkages read is not unpacked: to the bit the same
     gradient, which holds a half in place of the whole array."""
     monkeypatch.setattr(_tape, "_HALVED", 0)
+    monkeypatch.setattr(_stream, "_LARGE", 0)
     blocks = BLOCKS | {
         "tgv by pridu": lambda: mr.PRIDUBlock(P.TotalGeneralizedVariation(AXES, 0.1))
     }
@@ -269,3 +272,22 @@ def test_a_derivative_reads_halves_where_they_lie(name, fixed, device, monkeypat
 
     monkeypatch.setattr(_tape.Compiled, "_open", opened)
     assert torch.equal(got, gradient())
+
+
+def test_thresholded_coefficients_stay_whole_longer(monkeypatch):
+    """Rounding takes some of them over the threshold."""
+    kept, own = [], _tape._lighter
+
+    def lighter(*args):
+        made = own(*args)
+        kept.append(any(shape is not None for shape in made[1]))
+        return made
+
+    monkeypatch.setattr(_tape, "_lighter", lighter)
+    monkeypatch.setattr(_tape, "_HALVED", 0)
+    normal, b = problem((18, 12, 14))
+    for prior, want in ((PRIORS["tv"](1), True), (P.Wavelet((0, 1), 0.1), False)):
+        kept.clear()
+        for block in (mr.PRIDUBlock([prior]), mr.ADMMBlock([prior], rho=0.3)):
+            mr.Unrolled(block, 3)(normal, b.clone().requires_grad_())
+        assert kept and any(kept) == want

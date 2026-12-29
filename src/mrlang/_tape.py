@@ -1085,7 +1085,7 @@ class _Step(Once):
         made, saved, _ = plan.forward(needs, values, inputs, *how)
         others = [t for t, gone in zip(inputs, spent, strict=True) if not gone]
         sizes = [t.numel() * t.element_size() for t in saved]
-        saved, ctx.shapes = _lighter(saved, [*made, *others])
+        saved, ctx.shapes = _lighter(saved, [*made, *others], plan.halved)
         ctx.aside = list(map(_stream.aside, saved, sizes))
         ctx.early = None
         stay = zip(saved, ctx.aside, strict=True)
@@ -1180,14 +1180,32 @@ class _Packed(NamedTuple):
 _HALVED = 1 << 20
 
 
-def _lighter(saved, others):
+def _differs(what) -> bool:
+    return type(what) in (Gradient, Strained, _Divergence) or (
+        type(what) is _Adjoint and type(what.op) is Gradient
+    )
+
+
+def _halved(normal, whats) -> float:
+    """From how many bytes on a step of ``whats`` keeps an array in halves.
+
+    Later where coefficients are shrunk one by one, as those of wavelets: rounding
+    takes the closest ones over the threshold, where the derivative jumps, and that
+    is 2 to 5 % of a slice's gradient (0.5 % with finite differences)."""
+    plain = _native.Layout, Halves, Slanted, LinearSolve
+    others = [w for w in whats if w is not normal and not isinstance(w, plain)]
+    small = others and all(map(_differs, others))
+    return _HALVED if small else max(_HALVED, _stream._LARGE)
+
+
+def _lighter(saved, others, least):
     """What a step keeps for its gradient, and the shape of what is in half precision
     of that, or None: large arrays that nobody else holds, as ``others`` are held.
     A gradient is no more exact than the image it is taken at."""
     held = {t.untyped_storage().data_ptr() for t in others}
     out, shapes = [], []
     for t in saved:
-        light = t.numel() * t.element_size() >= _HALVED and _native.halves()
+        light = t.numel() * t.element_size() >= least and _native.halves()
         light = light and t.dtype == torch.complex64
         light = light and t.untyped_storage().data_ptr() not in held
         out.append(_native.halve(t) if light else t)
@@ -1364,6 +1382,7 @@ class Plan:
         self.dtype, self.device = like.dtype, like.device
         self.like = like.new_empty(()).expand(like.shape)
         self.few = None
+        self.halved = _halved(normal, whats)
         self.shapes = shapes
         self._grids = [self._describe(i, w) for i, w in enumerate(whats)]
         self.none = (False,) * len(step.finish(outputs, learned, constant))
@@ -1404,11 +1423,7 @@ class Plan:
             self.step.shrinkage(at, ctypes.addressof(what), None, 0, 0.0, None, None)
         elif isinstance(what, Stepped):
             self.step.proximal(at, what.room, what.behind(self.device) or ())
-        elif (
-            type(what) in (Gradient, Strained)
-            or type(what) is _Divergence
-            or (type(what) is _Adjoint and type(what.op) is Gradient)
-        ):
+        elif _differs(what):
             back = type(what) in (_Divergence, _Adjoint)
             what = what.H if back else what
             grid = _native.grid(what.ishape, what, pairs=self.pairs)
