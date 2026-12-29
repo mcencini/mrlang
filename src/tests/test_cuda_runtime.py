@@ -189,14 +189,15 @@ grid, block, registers = (
     ctypes.c_int.in_dll(driver, n) for n in ("grid", "block", "registers")
 )
 module = rt.mgpuModuleLoadJIT(image, 0)
-rt.mrlang_cuda_launch_tiled(module, 9999, 1, 1, 128, 1, 1, 0, *[None] * 3, 0)
-assert (grid.value, block.value) == (9999, 128)
-registers.value = 170  # known for that kernel already: another one is asked
-rt.mrlang_cuda_launch_tiled(module, 9999, 1, 1, 128, 1, 1, 0, *[None] * 3, 0)
-assert (grid.value, block.value) == (9999, 128)
+rt.mrlang_cuda_launch_tiled(module, 9999, 1, 1, 256, 1, 1, 0, *[None] * 3, 0)
+assert (grid.value, block.value) == (9999, 256)
+registers.value = 88  # known for that kernel already: another one is asked
+rt.mrlang_cuda_launch_tiled(module, 9999, 1, 1, 256, 1, 1, 0, *[None] * 3, 0)
+assert (grid.value, block.value) == (9999, 256)
 module = rt.mgpuModuleLoadJIT(b"another", 0)
-rt.mrlang_cuda_launch_tiled(module, 9999, 1, 1, 128, 1, 1, 0, *[None] * 3, 0)
-assert (grid.value, block.value) == (2 * 9999, 64)
+rt.mrlang_cuda_launch_tiled(module, 9999, 1, 1, 256, 1, 1, 0, *[None] * 3, 0)
+# Five warps fit each quarter of a processor: two blocks of 256 threads, five of 128.
+assert (grid.value, block.value) == (2 * 9999, 128)
 rt.mrlang_cuda_launch_tiled(module, 9999, 1, 1, 48, 1, 1, 0, *[None] * 3, 0)
 assert (grid.value, block.value) == (9999, 48)  # not whole warps: left alone
 rt.mgpuLaunchKernel(module, 9999, 1, 1, 128, 1, 1, 0, *[None] * 3, 0)
@@ -218,7 +219,8 @@ CARDS = {  # warps and blocks a processor holds, from the CUDA programming guide
 
 
 def held(registers, threads, most_warps, most_blocks):
-    warps = min(most_warps, 65536 // (32 * (-(-registers // 8) * 8)))
+    # Its registers lie in four parts, and those of a warp in one of them.
+    warps = min(most_warps, 4 * (16384 // (32 * (-(-registers // 8) * 8))))
     return min(most_blocks, warps // (threads // 32)) * (threads // 32)
 
 
@@ -280,6 +282,31 @@ def test_transform_plans_are_replaced_not_piled_up(tmp_path):
     script.write_text(SCRIPT)
     environment = {**os.environ, "LD_LIBRARY_PATH": str(tmp_path)}
     subprocess.run([sys.executable, script, runtime], check=True, env=environment)
+
+
+HELD = r"""
+#include "fitted.h"
+int main() {
+  const mrlang_limits l = mrlang_limits_of(8, 6);
+  /* Four parts of 16384 registers, and a warp's lie in one of them: with 80 of
+     them 768 threads fit a processor, with 88 it is 640 and not 736. */
+  if (mrlang_warps_fit(80) != 24 || mrlang_warps_fit(88) != 20) return 1;
+  if (mrlang_warps_fit(256) != 8 || mrlang_warps_fit(1) != 256) return 2;
+  if (mrlang_warps_held(l, 88, 64, 0) != 20) return 3;
+  return mrlang_warps_held(l, 88, 256, 0) == 16 ? 0 : 4;
+}
+"""
+
+
+@pytest.mark.skipif(shutil.which("gcc") is None, reason="needs gcc")
+def test_threads_a_processor_holds(tmp_path):
+    cuda = ROOT / "runtime" / "cuda"
+    if not cuda.is_dir():
+        pytest.skip("no C++ sources")
+    (tmp_path / "held.c").write_text(HELD)
+    build = ["gcc", "-Wall", "-Werror", f"-I{cuda}", "held.c", "-o", "held"]
+    subprocess.run(build, check=True, cwd=tmp_path)
+    assert subprocess.run([tmp_path / "held"]).returncode == 0
 
 
 CARDS = r"""

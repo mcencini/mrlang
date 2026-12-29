@@ -37,14 +37,11 @@ from dataclasses import asdict, dataclass, fields, replace
 
 import torch
 
-from . import _counts, _host, _stream, _wisdom
+from . import _counts, _host, _runtime, _stream, _wisdom
 from ._call import extension
 
 #: How often an operator runs for its time to be known (``_best``).
 TRIALS = 5
-#: Counts with every change that makes kernels of the same form faster or
-#: slower: what was timed before it is not looked at again.
-KERNELS = 17
 
 
 @dataclass(frozen=True)
@@ -335,7 +332,6 @@ def pick(
     where the times are close.  ``stay``: the one predicted fastest is kept
     unless another takes less than its time by this part.  ``held``: the bytes
     each works in, where a leaner one is worth some time (``machines::taken``)."""
-    from ._compile import PIPELINE_VERSION
 
     def fastest(times: dict) -> str:
         if held is None:
@@ -349,7 +345,7 @@ def pick(
     if len(costs) == 1:
         return first
     machine_name = name(device)
-    version = f"{PIPELINE_VERSION}.{KERNELS}"
+    version = _runtime.identity(torch.device(device).type)
     key = _wisdom.key(machine_name, version, what, case, sorted(costs))
     known = _wisdom.get("winners", key)
     if known is not None and known.get("pick") in costs:
@@ -680,11 +676,9 @@ def hear(lib, device: torch.device, said: int, launch: int, what, us) -> None:
     dozens of them, and nothing is run besides.
     What it finds is remembered here as the other choices are, and given to it when
     it meets the launch in another process."""
-    from ._compile import PIPELINE_VERSION
-
     kind, length, count, lines, *found = what
     machine_name = name(device)
-    version = f"{PIPELINE_VERSION}.{KERNELS}"
+    version = _runtime.identity(torch.device(device).type)
     key = _wisdom.key(machine_name, version, "blocks", launch)
     if said == 2:
         pick, rule = ("{}x{}".format(*w) for w in (found[:2], found[2:]))
