@@ -14,7 +14,7 @@ bool length_ok(int64_t length, int axis) {
   mrlang_lines::Length l;
   return length < (1 << 15) && mrlang_lines::length_of(length, &l, 0) && tile(length, axis);
 }
-bool group_ok(int64_t length, int64_t count) {
+bool group_ok(int64_t length, int64_t count, int) {
   return count <= MRLANG_LINES_MOST &&
          mrlang_lines::shared_of(length, count) <= MRLANG_LINES_SHARED;
 }
