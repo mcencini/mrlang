@@ -127,6 +127,7 @@ inline const char *describe(Problem &p, void *data, int rank, const int64_t *axe
     return "blocks with a window are not transformed";
   if (everywhere(p) && p.extended)
     return "one grid after another needs an image that the blocks divide";
+  p.by_joint = true, p.k = int(p.joint); // however few voxels a block has
   const float *next = reinterpret_cast<const float *>(axes + rank * COLUMNS_OF_TABLE);
   for (int d = 0; d < p.image.count; ++d) {
     if (p.side[d] > MAX_SIDE)

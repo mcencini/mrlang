@@ -130,6 +130,8 @@ order of the images) and nothing about encodings.
   readout is one of the first axes, strips of it. A card keeps the whole transform where three trips
   through a volume take the place of four (`planned`). That weights are alike along an axis is known
   from how they were given, before and after they were written out for a kernel (`Spread`, `_linop.py`).
+- **Lengths** may be odd on a card too, up to three factors of at most 31 (`length_of`): the stages of the
+  odd factors are then all there is.
 - **There and back is one pass** along any axis. A transform, a few weights and its adjoint take one trip
   through the memory: along the last axis within the array between two other passes (`INNER`), along the
   others from any array to any (`ROUND`). A pattern that is alike along the last axis so takes three trips a
