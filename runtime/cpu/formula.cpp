@@ -429,12 +429,15 @@ MRLANG_EXPORT void mrlang_cpu_formula_read(const void *program, int64_t *sizes, 
 }
 
 /// Numbers that a NEAREST table of `count` rows of `n` numbers holds, whose real parts come
-/// first where `parts` is 2.
-MRLANG_EXPORT int64_t mrlang_cpu_formula_cones_size(int64_t count, int64_t n, int64_t parts) {
+/// first where `parts` is 2; `together`, `twice`: as below.
+MRLANG_EXPORT int64_t mrlang_cpu_formula_cones_size(int64_t count, int64_t n, int64_t parts,
+                                                    int64_t together, int64_t twice) {
+  if (together && twice)
+    return Twice(nullptr, count, int(n), int(parts)).size();
   return Cones<float>(nullptr, count, int(n), int(parts)).size();
 }
 
-/// Makes them; `together`: for a card.  Returns whether rows may be left out.
+/// Makes them; `together`: for a card, `twice`: in double precision.  Returns whether rows may be left out.
 MRLANG_EXPORT int64_t mrlang_cpu_formula_cones(const void *rows, int64_t count, int64_t n,
                                                int64_t parts, int64_t together, int64_t twice,
                                                void *to) {
@@ -442,6 +445,9 @@ MRLANG_EXPORT int64_t mrlang_cpu_formula_cones(const void *rows, int64_t count, 
     const Cones made(static_cast<const decltype(number) *>(to), count, int(n), int(parts));
     return enclosed(static_cast<const double *>(rows), count, made, together);
   };
+  if (together && twice)
+    return enclosed(static_cast<const double *>(rows), count,
+                    Twice(static_cast<const double *>(to), count, int(n), int(parts)));
   return twice ? make(double()) : make(float());
 }
 

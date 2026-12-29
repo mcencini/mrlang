@@ -72,6 +72,28 @@ template <class T> struct Cones {
   }
 };
 
+/// What a card holds of a table for images in double precision, in which it computes 32 to 64
+/// times slower: the rows, one after another in the order of `cones`, and those cones in
+/// single precision, of rows of which the longest has norm one.
+struct Twice {
+  const double *rows;
+  Cones<float> cones;
+
+  MRLANG_HD Twice(const double *from, int64_t count, int32_t n, int32_t parts)
+      : rows(from),
+        cones(reinterpret_cast<const float *>(from + (count + GROUP - 1) / GROUP * GROUP * n),
+              count, n, parts) {}
+  MRLANG_HD explicit Twice(const Table &t)
+      : Twice(reinterpret_cast<const double *>(t.turns), t.rows,
+              narrow(t.shape) == NEAREST_PAIRED ? t.inputs / 2 : t.inputs,
+              narrow(t.shape) == NEAREST_COMPLEX ? 2 : 1) {}
+
+  /// Doubles for all of it.
+  MRLANG_HD int64_t size() const {
+    return cones.groups * GROUP * cones.n + (cones.size() + 1) / 2;
+  }
+};
+
 template <class T> struct Limits { // a card has no std::numeric_limits
   static constexpr T STEP = FLT_EPSILON, MOST = FLT_MAX;
   static constexpr int POWER = FLT_MAX_EXP - 2;
