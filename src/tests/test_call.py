@@ -12,7 +12,7 @@ import mrlang as mr
 import pytest
 import torch
 import torch.autograd.forward_ad as fwAD
-from mrlang import _apply, _call
+from mrlang import _apply, _call, _composed
 from test_algebra import DEVICES, cplx
 
 
@@ -70,10 +70,15 @@ def test_the_same_bits_as_through_ctypes(name, passes, device, monkeypatch):
         assert torch.equal(y, want) and y.dtype == want.dtype
 
 
-def test_only_plain_tensors_go_the_short_way(device):
+@pytest.mark.parametrize("card", [False, True])
+def test_only_plain_tensors_go_the_short_way(device, card, monkeypatch):
+    if card:  # whose passes are no plain function
+        monkeypatch.setattr(_composed.Composed, "called", None)
     op = operators(device)["normal"]
     x = cplx(*op.ishape, seed=3).to(device)
-    attempt = launch_of(op, x).attempt
+    launch = launch_of(op, x)
+    assert isinstance(launch, _call.Itself) or not card
+    attempt = launch.attempt
     want = op(x)
     assert torch.equal(attempt(x), want)
     recorded = x.clone().requires_grad_()
