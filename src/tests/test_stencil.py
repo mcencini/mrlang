@@ -171,3 +171,33 @@ def test_validation_and_missing_kernel(monkeypatch):
     monkeypatch.setattr(_runtime, "kernel", lambda *args: None)
     with pytest.raises(RuntimeError, match="MRLANG_JIT=1"):
         stencil(x, w, [(0,)], [False])
+
+
+def test_mixed_stencil_hessian(compiler):
+    x = torch.tensor([1.0, -2.0, 3.0], dtype=torch.float64)
+    w = torch.tensor([-0.5, 1.5], dtype=x.dtype)
+
+    def loss(a, b):
+        out = stencil(a, b, [(1,), (-1,)], [False], clamp=[True])
+        return out.sin().sum()
+
+    def reference(a, b):
+        return (b[0] * a[[1, 2, 2]] + b[1] * a[[0, 0, 1]]).sin().sum()
+
+    got = torch.func.hessian(loss, argnums=(0, 1))(x, w)
+    expected = torch.autograd.functional.hessian(reference, (x, w))
+    torch.testing.assert_close(got, expected)
+
+
+def test_complex_batched_stencil_adjoint(compiler):
+    gen = torch.Generator().manual_seed(294)
+    y = torch.randn(4, 3, generator=gen, dtype=torch.complex128)
+    w = torch.randn(3, 2, 4, generator=gen, dtype=y.dtype)
+
+    def apply(a, b):
+        return stencil(a, b, [(1,), (1,)], [True], adjoint=True)
+
+    result = torch.vmap(apply, in_dims=(1, 0))(y, w)
+    torch.testing.assert_close(result, (w.sum(1).conj() * y.T).roll(1, 1))
+    with pytest.raises(ValueError, match="nonempty mapped"):
+        torch.vmap(apply, in_dims=(1, None))(y[:, :0], w[0])

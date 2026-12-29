@@ -42,3 +42,30 @@ assumption about how a continuum coefficient is interpolated onto faces.
 Channel arithmetic runs in PyTorch around separate generated scalar stencil
 calls. Run `pytest src/tests/test_vector_differences.py` for comparisons
 against full derivative matrices, TGV, and the flux inner product.
+
+## Batched derivative directions
+
+The CPU stencil supports nonempty `torch.vmap` batches. Each mapped
+index selects a separate field, weight tensor or cotangent. Unmapped
+inputs are shared. The batch axis is kept outside the grid so offsets
+and boundary conditions never cross between directions. This rule
+stacks individual generated calls and makes no batched kernel speedup
+claim. Higher-level input validation still applies. In particular, keep
+the positive spacing primal fixed when mapping over tangent directions.
+
+For a real scalar objective `energy(u, lam, mu, h)` built from these
+differences, the following computes one mixed Hessian product per
+direction without forming a Hessian. Each direction tensor has an
+extra leading dimension, with the same batch size for all four inputs.
+
+```python
+grad = torch.func.grad(energy, argnums=(0, 1, 2, 3))
+
+def product(*direction):
+    return torch.func.jvp(grad, (u, lam, mu, h), direction)[1]
+
+products = torch.vmap(product)(du, dlam, dmu, dh)
+```
+
+See `test_elasticity.py` for the complex displacement case compared
+with reverse-over-reverse differentiation of full matrix strains.

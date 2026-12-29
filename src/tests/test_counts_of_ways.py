@@ -25,11 +25,12 @@ pytestmark = pytest.mark.skipif(
 )
 MOST, NAMED = 60_000, 32
 #: Products that were counted wrong once: weights between two matrices, a matrix that
-#: is there at the sampled places only, one number of a map beside the map, planes of
-#: several images made of one.
+#: is there at the sampled places only, one number of a map beside the map, weights that
+#: are turned with their planes for each item, planes of several images made of one.
 ONCE_WRONG = {
     "crowd": (1008, 1013, 4014),
     "around": (1013, 1016),
+    "readout": (1, 7),
     "volumes": (12, 25),
 }
 
@@ -60,7 +61,20 @@ def _matrices(factors: list) -> set[int]:
     return {m.data_ptr() for f in kernels for m in Made(f).by}
 
 
-def touched(lib, way, x, y, tables: set[int]) -> tuple[int | None, int]:
+def _slab(lib, work: int, arrays: range) -> list[int]:
+    """Where planes are brought together: right before what they keep in the cache, 128
+    bytes a plane more than the two hold as work."""
+    more = [lib.count_bytes(a) + lib.count_bytes(a + 1) - work for a in arrays[:-1]]
+    found = [
+        a
+        for a, m in zip(arrays, more, strict=False)
+        if 0 < m <= 128 * 84 and m % 128 == 0
+    ]
+    assert len(found) == 1, more
+    return found
+
+
+def touched(lib, way, x, y, turned=False, tables=frozenset()) -> tuple[int | None, int]:
     """Bytes that the launches of a way touch, without the transforms' own ``tables``,
     and those of the working memory.  What planes keep in the cache is not counted."""
     lib.mrlang_lines_release()  # else it is not seen how much is allocated
@@ -80,6 +94,8 @@ def touched(lib, way, x, y, tables: set[int]) -> tuple[int | None, int]:
     assert len(arrays) < NAMED
     work = 0 if any(p.meanwhile for p in way.counted()) else way.work * 8
     mine = [a for a in arrays if a < len(known) or lib.count_bytes(a) == work > 0]
+    if turned:
+        mine += _slab(lib, way.work * 8, arrays[len(known) :])
     if len(mine) > len(known) + 1:  # a table of a transform is as large as the work
         return None, 0
     mine = [a for a in mine if a not in skipped]
@@ -104,12 +120,9 @@ def test_a_way_moves_and_holds_what_it_says(kind, library, monkeypatch):
                 continue
             kind_of_way = name.split(" / ")[-1].split()[0]
             assert kind_of_way in CARD
-            if (
-                kind_of_way == "turned"
-            ):  # its slab is one array with what is in the cache
-                continue
             y = torch.empty(op.oshape, dtype=torch.complex64)
-            seen, held = touched(library, way, x, y, _matrices(factors))
+            how = {"turned": kind_of_way == "turned", "tables": _matrices(factors)}
+            seen, held = touched(library, way, x, y, **how)
             if seen is None:
                 continue
             said = sum(p.moved for p in passes)

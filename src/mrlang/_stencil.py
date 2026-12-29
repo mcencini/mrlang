@@ -195,3 +195,18 @@ class _Apply(torch.autograd.Function):
                 term = _Apply.apply(ctx.spec, *args)
                 result = term if result is None else result + term
         return result
+
+    @staticmethod
+    def vmap(info, in_dims, spec, *slots):
+        # A mapped axis indexes independent calls, never stencil neighbours.
+        # Re-enter the same three-slot rule so outer transforms see each call.
+        if not info.batch_size:
+            raise ValueError("stencil needs a nonempty mapped batch")
+        results = []
+        for i in range(info.batch_size):
+            args = [
+                value if axis is None else value.select(axis, i)
+                for value, axis in zip(slots, in_dims[1:], strict=True)
+            ]
+            results.append(_Apply.apply(spec, *args))
+        return torch.stack(results), 0
