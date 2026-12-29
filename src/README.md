@@ -171,9 +171,13 @@ For repeated acquisitions with fixed A, time complete CPU solves once
 with `plan = mr.tune_least_squares(A, y, damp=0.1, allow_normal=True)`.
 Add `check="auto"` to time alternative residual check intervals too.
 Inspect `plan.check` for the interval pinned alongside the method.
+For implicit data gradients, supply `cotangent=g` with an example output
+gradient and omit `allow_normal=True`. This times both solver directions.
 The call `plan.solve(next_y)` reuses the selected method and checks
 convergence. Inspect `plan.trials` and `plan.tuning_ns` to decide whether
 the upfront measurements pay off for your workload.
+Use `plan.break_even()` for an estimated replay count and
+`plan.break_even(conservative=True)` for the lower-quartile savings case.
 
 For gradients of a finite iterate, use
 `mr.cg_steps(A.N, b, iters=3, lam=lam, x0=start)`. This records exactly

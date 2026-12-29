@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import torch
 
+from ._cg_steps import cg_steps
+from ._linop import LinearOperator
 from ._stencil import _REAL
 from ._vector_differences import GridDifferences
 
@@ -49,6 +51,12 @@ def anisotropic(
     shared or per grid site. Both matrix axes follow the symmetric gradient
     channels, including sqrt(2) shear scaling. No positivity is assumed.
     """
+    strain, sigma = _stress(grid, u, stiffness)
+    energy = 0.5 * (strain.conj() * sigma).real.sum()
+    return energy, grid.symmetric_gradient(sigma, adjoint=True)
+
+
+def _material(grid, u, stiffness):
     grid._check(u, len(grid.axes))
     n = len(grid.pairs)
     count = n * (n + 1) // 2
@@ -60,7 +68,11 @@ def anisotropic(
         or stiffness.dtype != _REAL.get(u.dtype, u.dtype)
     ):
         raise TypeError("stiffness must match the field's real dtype and device")
+    return n
 
+
+def _stress(grid, u, stiffness):
+    n = _material(grid, u, stiffness)
     strain = grid.symmetric_gradient(u)
     # Each off-diagonal entry contributes to both rows. Keep only the
     # stress channels, without expanding a spatial matrix or global Hessian.
@@ -73,6 +85,126 @@ def anisotropic(
             if i != j:
                 stress[j] = stress[j] + c * strain[i]
             k += 1
-    sigma = torch.stack(stress)
-    energy = 0.5 * (strain.conj() * sigma).real.sum()
-    return energy, grid.symmetric_gradient(sigma, adjoint=True)
+    return strain, torch.stack(stress)
+
+
+class _Stiffness(LinearOperator):
+    """Private adapter for cg_steps, which calls the action directly."""
+
+    def __init__(self, grid, shape, stiffness):
+        self.ishape = self.oshape = tuple(shape)
+        self.grid = grid
+        self.stiffness = stiffness
+
+    def __call__(self, u):
+        _, sigma = _stress(self.grid, u, self.stiffness)
+        return self.grid.symmetric_gradient(sigma, adjoint=True)
+
+
+def anisotropic_steps(
+    grid: GridDifferences,
+    load: torch.Tensor,
+    stiffness: torch.Tensor,
+    *,
+    shift: float | torch.Tensor,
+    iters: int,
+    x0: torch.Tensor | None = None,
+    checkpoint_every: int | None = None,
+) -> torch.Tensor:
+    """Differentiate exactly iters CG steps for (E.H C E + shift I)u = load.
+
+    Supply a positive definite shifted system and one complex64 CPU load.
+    The finite iterate includes dependence on the start and shift. The grid
+    and coefficients must stay unchanged through checkpoint recomputation.
+    """
+    grid._check(load, len(grid.axes))
+    return cg_steps(
+        _Stiffness(grid, load.shape, stiffness),
+        load,
+        lam=shift,
+        iters=iters,
+        x0=x0,
+        checkpoint_every=checkpoint_every,
+    )
+
+
+def anisotropic_equilibrium(
+    grid: GridDifferences,
+    load: torch.Tensor,
+    stiffness: torch.Tensor,
+    *,
+    shift: torch.Tensor,
+    iters: int,
+    tol: float,
+) -> torch.Tensor:
+    """Implicit shifted equilibrium for one complex64 CPU load.
+
+    Require positive, strictly dominant material diagonals and a
+    positive shift. Check the original residual on every implicit solve.
+    """
+    from ._autograd import outside_transforms, plain_tensor
+    from ._differences import _AllValid, _spacing
+    from ._func_cg import _Solve
+
+    if (
+        load.device.type != "cpu"
+        or load.dtype != torch.complex64
+        or load.layout != torch.strided
+        or not load.numel()
+    ):
+        raise TypeError("expected a nonempty complex64 CPU load")
+    bounds = torch.finfo(torch.float32)
+    if isinstance(iters, bool) or not isinstance(iters, int) or iters < 1:
+        raise ValueError("need a positive iteration cap")
+    if not isinstance(tol, float) or not 32 * bounds.eps <= tol < 1:
+        raise ValueError("need a tolerance in [32 float32 eps, 1)")
+    if (
+        not isinstance(shift, torch.Tensor)
+        or shift.ndim
+        or shift.dtype != torch.float32
+        or shift.device.type != "cpu"
+    ):
+        raise TypeError("need a scalar float32 CPU shift")
+    ft = torch._C._functorch
+    if (
+        sum(t.key() == ft.TransformType.Jvp for t in ft.get_interpreter_stack() or ())
+        > 1
+    ):
+        raise NotImplementedError("equilibrium supports one forward level")
+    n = _material(grid, load, stiffness)
+    if not bool(_AllValid.apply(torch.isfinite(shift) & (shift >= bounds.tiny))):
+        raise ValueError("need a positive normal-range shift")
+    # Gershgorin test on each packed symmetric material matrix. Accumulate
+    # one off-diagonal row at a time and leave room for rounding the sum.
+    c = stiffness.detach()
+    for i in range(n):
+        diag = i * (2 * n - i + 1) // 2
+        radius = torch.zeros_like(c[0], dtype=torch.float64)
+        for j in range(n):
+            if i != j:
+                row, col = sorted((i, j))
+                index = row * (2 * n - row + 1) // 2 + col - row
+                radius = radius + c[index].abs()
+        bound = radius * (1 + 2 * n * torch.finfo(torch.float64).eps)
+        if not bool(_AllValid.apply(torch.isfinite(c[diag]) & (c[diag] > bound))):
+            raise ValueError("need positive, strictly dominant stiffness diagonals")
+    h = _spacing(grid.spacing, len(grid.boundary), torch.float32)
+    axes, boundary, scheme = grid.axes, grid.boundary, grid.scheme
+
+    def evaluate(x, weights):
+        c, spacing = weights
+        geometry = GridDifferences(
+            axes, spacing=spacing, boundary=boundary, scheme=scheme
+        )
+        return _Stiffness(geometry, x.shape, c)(x)
+
+    with outside_transforms():
+        fixed = tuple(plain_tensor(v).detach() for v in (stiffness, h))
+
+    def normal(x):
+        return evaluate(x, fixed)
+
+    normal.ishape = tuple(load.shape)
+    return _Solve.apply(
+        load, shift, normal, evaluate, (iters, tol, 1, None), stiffness, h
+    )

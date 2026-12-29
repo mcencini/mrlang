@@ -299,6 +299,7 @@ class CoilKernels(Coils):
     @weights.setter
     def weights(self, value: torch.Tensor) -> None:
         self._bank.made = value
+        self.__dict__.pop("_origin", None)  # made of these from now on
 
     def _live_weights(self) -> torch.Tensor:
         kernels, scale = self._live

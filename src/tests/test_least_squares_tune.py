@@ -36,6 +36,7 @@ def test_ineligible_never_run(monkeypatch):
     monkeypatch.setattr(tune, "least_squares", record)
     plan = mr.tune_least_squares(op, b, damp=0.5, max_state_bytes=208, rounds=3)
     assert seen == ["lsqr"] * 4
+    assert plan.break_even() is None and plan.paired_savings_ns == (0, 0, 0)
     assert all(t.rejection for t in plan.trials if t.method != "lsqr")
     seen.clear()
     plan = mr.tune_least_squares(
@@ -61,6 +62,7 @@ def test_reject_one_late_miss_and_recheck_replay(monkeypatch):
     monkeypatch.setattr(tune, "least_squares", sometimes)
     plan = mr.tune_least_squares(op, b, damp=0.5, rounds=3)
     assert counts == {"lsmr": 3, "lsqr": 4}
+    assert plan.break_even() is None and plan.paired_savings_ns == ()
     assert plan.method == "lsqr"
     assert next(t for t in plan.trials if t.method == "lsmr").median_ns is None
     with pytest.raises(RuntimeError, match="did not converge"):
@@ -181,3 +183,86 @@ def test_replaced_trajectory():
     a.traj = a.traj.clone()
     with pytest.raises(RuntimeError, match="tensor replaced"):
         plan.solve(b)
+
+
+def test_tune_implicit_reverse_budget():
+    a, op, b = problem()
+    g = b[:4].clone()
+    opts = dict(damp=0.5, check=1, cotangent=g, rounds=3)
+    # LSQR needs 272 bytes for the primal and 352 for its adjoint.
+    with pytest.raises(MemoryError):
+        mr.tune_least_squares(op, b, max_state_bytes=351, **opts)
+    plan = mr.tune_least_squares(op, b, max_state_bytes=352, **opts)
+    assert plan.implicit and plan.method == "lsqr"
+    (trial,) = (t for t in plan.trials if not t.rejection)
+    assert len(trial.adjoint_iterations) == 3
+    assert max(trial.adjoint_relative_residuals) <= plan.tol
+    y = b.flip(0).requires_grad_()
+    x = plan.solve(y).x
+    grad = torch.autograd.grad(x.abs().square().sum(), y, create_graph=True)[0]
+    hvp = torch.autograd.grad(grad, y, b)[0]
+    a = a.cdouble()
+    j = torch.linalg.solve(a.mH @ a + 0.25 * torch.eye(4), a.mH)
+    torch.testing.assert_close(
+        hvp.cdouble(), 2 * j.mH @ j @ b.cdouble(), rtol=6e-5, atol=1e-5
+    )
+
+
+def test_tune_implicit_uses_both_times(monkeypatch):
+    _, op, b = problem()
+    clock = 0
+
+    def timed(a, data, **opts):
+        nonlocal clock
+        forward = data is b
+        clock += (1 if forward else 20) if opts["method"] == "lsmr" else 4
+        return mr.least_squares(a, data, **opts)
+
+    monkeypatch.setattr(tune, "perf_counter_ns", lambda: clock)
+    monkeypatch.setattr(tune, "least_squares", timed)
+    plan = mr.tune_least_squares(op, b, damp=0.5, rounds=3, cotangent=b[:4])
+    assert plan.method == "lsqr"
+    assert {t.method: t.median_ns for t in plan.trials if not t.rejection} == {
+        "lsmr": 21,
+        "lsqr": 8,
+    }
+
+
+def test_tune_implicit_invalid_or_failed_reverse():
+    _, op, b = problem()
+    for bad in (b, b[:4].requires_grad_(), b[:4] * 0):
+        with pytest.raises(ValueError):
+            mr.tune_least_squares(op, b, damp=0.5, cotangent=bad)
+    with pytest.raises(ValueError, match="positive damping"):
+        mr.tune_least_squares(op, b, cotangent=b[:4])
+    with pytest.raises(ValueError, match="allow_normal"):
+        mr.tune_least_squares(op, b, cotangent=b[:4], damp=0.5, allow_normal=True)
+    # One singular direction in the data, two in the cotangent.
+    a = mr.Diagonal(torch.tensor([1.0, 2.0]))
+    y = torch.tensor([1.0, 0.0], dtype=torch.complex64)
+    with pytest.raises(RuntimeError, match="adjoint"):
+        mr.tune_least_squares(a, y, cotangent=torch.ones_like(y), damp=0.5, iters=1)
+
+
+def test_break_even_uses_paired_savings_and_full_cost(monkeypatch):
+    _, op, b = problem()
+    clock = 0
+    # Include the warmup. Four of five timed pairs favor LSQR.
+    costs = {
+        "lsmr": iter([200, 100, 100, 100, 100, 100]),
+        "lsqr": iter([100, 110, 99, 90, 88, 85]),
+    }
+
+    def timed(*args, **opts):
+        nonlocal clock
+        clock += next(costs[opts["method"]])
+        return mr.least_squares(*args, **opts)
+
+    monkeypatch.setattr(tune, "perf_counter_ns", lambda: clock)
+    monkeypatch.setattr(tune, "least_squares", timed)
+    plan = mr.tune_least_squares(op, b, damp=0.5)
+    assert plan.baseline.method == "lsmr" and plan.method == "lsqr"
+    assert plan.paired_savings_ns == (-10, 1, 10, 12, 15)
+    assert plan.tuning_ns == 1272
+    assert plan.break_even() == 128
+    assert plan.break_even(conservative=True) == 1272

@@ -9,9 +9,36 @@ of Python that are kept beside them, as ``torch.compile`` does with its own.
 from __future__ import annotations
 
 import contextlib
+import ctypes
+import sys
 from typing import Any
 
 import torch
+
+_own_once_more = ctypes.pythonapi.Py_IncRef
+_own_once_more.argtypes, _own_once_more.restype = [ctypes.py_object], None
+
+
+def _loses() -> bool:
+    """Whether PyTorch keeps an object without counting itself among its owners, as
+    2.10 does: each one it lets go of is then freed once too often, under whoever still
+    has it."""
+    probe = object()
+    before = sys.getrefcount(probe)
+    torch._C._stash_obj_in_tls("mrlang.probe", probe)
+    loses = sys.getrefcount(probe) == before
+    if loses:
+        _own_once_more(probe)
+    return loses
+
+
+_LOSES = _loses()
+
+
+def _stash(name: str, value: Any) -> None:
+    if _LOSES:
+        _own_once_more(value)
+    torch._C._stash_obj_in_tls(name, value)
 
 
 class Carried:
@@ -29,11 +56,11 @@ class Carried:
     def set(self, value: Any) -> Any:
         """Returns what it was, for ``reset``."""
         old = self.get()
-        torch._C._stash_obj_in_tls(self.name, value)
+        _stash(self.name, value)
         return old
 
     def reset(self, old: Any) -> None:
-        torch._C._stash_obj_in_tls(self.name, old)
+        _stash(self.name, old)
 
 
 WITHIN = Carried("solves_within", default=0.0)

@@ -84,13 +84,18 @@ def solve(
     return x, reason, trace
 
 
-def problem(seed, rate, n=16, *, profile=False):
-    import mrlang as mr
-
+def inputs(seed, rate, n=16):
     gen = torch.Generator().manual_seed(seed)
     maps = torch.randn(4, n, n, dtype=torch.complex64, generator=gen)
     maps /= maps.norm(dim=0)
     mask = torch.rand(n, n, generator=gen) < rate
+    return maps, mask, torch.randn(4, n, n, dtype=torch.complex64, generator=gen)
+
+
+def problem(seed, rate, n=16, *, profile=False):
+    import mrlang as mr
+
+    maps, mask, data = inputs(seed, rate, n)
     full = mr.Sense(maps, mask=mask, storage=torch.complex64)
     start = perf_counter_ns()
     low = mr.Sense(maps, mask=mask, storage=torch.bfloat16)
@@ -99,7 +104,6 @@ def problem(seed, rate, n=16, *, profile=False):
         coils = next(f for f in op._factors() if isinstance(f, mr.Coils))
         if coils.weights.dtype != dtype:
             raise AssertionError("unexpected coil storage")
-    data = torch.randn(4, n, n, dtype=torch.complex64, generator=gen)
     b = full.H(data)
     # Independent centered unitary Fourier matrix and original sensitivities.
     axes = (-2, -1)
