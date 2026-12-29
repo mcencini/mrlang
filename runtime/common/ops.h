@@ -70,7 +70,8 @@ enum OpKind : int32_t {
   SUM = 1,     // out = sum_i c_i in_i
   SHRINK = 2,  // w = sum_i c_i in_i;  out = w shrunk by t;  dual = w - out
   CLAMP = 3,   // out = the parts of in that are above zero
-  TANGENT = 4, // out = the derivative of a shrinkage by t applied to out
+  TANGENT = 4, // out = the derivative of a shrinkage by t applied to out, or with `part`
+               // out less that
   MASK = 5,    // out = out where a clamped array is above zero
   DOT = 6,     // Re <in_0, in_1>
   SOLVE = 7,   // (N + rho K + lam) x = r, in the buffers of `cg`
@@ -134,6 +135,7 @@ struct Op {
   // `split` numbers apart.  LIFT then has z and w for its other terms.
   int32_t factors;
   int32_t half;         // with FACTORS: w, and what LIFT makes of it, are in halves
+  int64_t stored;       // TANGENT: in[0] is `Stored`, of so many entries, or 0
   int32_t rank;         // SHRINK: of the array, or 0 where it is not known, and
   const int64_t *shape; // its axes, by which a backend may cut it
   Prox *prox;           // STEP and BACK, which have the array `dual` to work in, or -1

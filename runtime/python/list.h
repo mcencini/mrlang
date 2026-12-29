@@ -306,15 +306,15 @@ PyObject *step_saved(Step &step, Flags needs) {
       .release();
 }
 
-PyObject *step_forward(Step &step, PyObject *needs, Flags lent) {
+PyObject *step_forward(Step &step, PyObject *needs, Flags lent, Flags reads) {
   const bool any = needs != Py_None;
   const Flags wants = any ? From<Flags>::get(needs) : Flags(step.inputs.size());
   if (!sized("inputs", wants.size(), step.inputs.size()) ||
-      !sized("inputs", lent.size(), step.inputs.size()))
+      !sized("inputs", lent.size(), step.inputs.size()) ||
+      !sized("outputs", reads.size(), step.outputs.size()))
     return nullptr;
-  return holder(compiled_type,
-                step.forward(any ? step.saved(wants) : std::vector<mrlang::list::Kept>{}, lent))
-      .release();
+  const auto saved = any ? step.saved(wants) : std::vector<mrlang::list::Kept>{};
+  return holder(compiled_type, step.forward(saved, lent, reads)).release();
 }
 
 /// The step repeated: output i is input `state[i]` of the next one.
@@ -328,11 +328,13 @@ PyObject *step_repeated(Step &step, std::vector<int> state, bool tested, Flags m
 
 /// (the list, which of `saved(needs)` it reads, by input that needs a gradient
 /// which output that is or -1)
-PyObject *step_backward(Step &step, Flags needs, Flags given, Flags lent, bool fresh) {
+PyObject *step_backward(Step &step, Flags needs, Flags given, Flags lent, bool fresh,
+                        Flags packed) {
   if (!sized("inputs", needs.size(), step.inputs.size()) ||
-      !sized("outputs", given.size(), step.outputs.size()))
+      !sized("outputs", given.size(), step.outputs.size()) ||
+      !sized("arrays", packed.size(), step.saved(needs).size()))
     return nullptr;
-  auto made = step.backward(needs, given, lent, fresh);
+  auto made = step.backward(needs, given, lent, fresh, packed);
   Ref list = holder(compiled_type, made.list);
   return list ? tuple(std::move(list), made.wants, made.places).release() : nullptr;
 }
@@ -411,11 +413,12 @@ PyMethodDef step_methods[] = {
                                 "first the lowest, along which entries depend on others"),
     python<step_finish>("finish", "finish(outputs, learned, constant): the inputs"),
     python<step_saved>("saved", "saved(needs): what the step keeps for its gradient"),
-    python<step_forward>("forward", "forward(needs, lent): the step's list"),
+    python<step_forward>("forward", "forward(needs, lent, reads): the step's list, which makes those outputs "
+                                    "that somebody reads"),
     python<step_repeated>("repeated",
                           "repeated(state, tested, mixed, rough, image): the step again and again, "
                           "whose outputs are these inputs of the next"),
-    python<step_backward>("backward", "backward(needs, given, lent, fresh): its transpose, what "
+    python<step_backward>("backward", "backward(needs, given, lent, fresh, packed): its transpose, what "
                                       "that reads, and where the gradients are"),
     python<step_tangent>("tangent", "tangent(needs, moved, lent): its derivative, what that "
                                     "reads, and where the outputs' changes are"),
@@ -502,6 +505,14 @@ PyObject *compiled_halves(const Compiled &list) {
     if (list.halves[list.inputs[i]])
       found.push_back(i);
   return object(found);
+}
+/// The inputs that it reads in halves if they are so, by place among them
+PyObject *compiled_light(const Compiled &list) { return object(list.light); }
+PyObject *compiled_pack(Compiled &list, Flags which) {
+  if (!sized("inputs", which.size(), list.inputs.size()))
+    return nullptr;
+  list.pack(which);
+  return none();
 }
 PyObject *compiled_shape(const Compiled &list) { return object(list.shapes[0]); }
 PyObject *compiled_vectors(const Compiled &list) { return object(list.vectors()); }
@@ -630,6 +641,9 @@ PyMethodDef compiled_methods[] = {
     python<compiled_calls>("calls", "calls(function): who takes the steps that are not C++"),
     python<compiled_system>("system", "system(): the linear system it solves, or -1"),
     python<compiled_halves>("halves", "halves(): its inputs in half precision"),
+    python<compiled_light>("light", "light(): the inputs that may be packed"),
+    python<compiled_pack>("pack", "pack(which): of the next runs, those that are in halves with "
+                                  "units of their own (halves.h)"),
     python<compiled_shape>("shape", "shape(): of an image"),
     python<compiled_vectors>("vectors", "vectors(): the memory it needs, in images"),
     python<compiled_bind>("bind",

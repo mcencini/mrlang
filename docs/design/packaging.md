@@ -60,9 +60,9 @@ python tools/check_wheel.py                                     # where installe
 ## Three wheels on Linux x86-64
 
 The libraries for NVIDIA cards (`*_cuda.so`) are a wheel of their own,
-`mrlang-cuda` (src/cuda/, 52 MB), which `pip install mrlang[cuda]` installs, and
-which brings the generated line kernels and callbacks as a third,
-`mrlang-cuda-lines` (src/cuda_lines/): together they pass PyPI's 100 MB a
+`mrlang-cuda` (src/cuda/, some 87 MB), which `pip install mrlang[cuda]` installs, and
+which brings the generated kernels and callbacks as a third,
+`mrlang-cuda-lines` (src/cuda_lines/, some 80 MB): together they pass PyPI's 100 MB a
 file.  It is
 bartorch's arrangement (src/cuda/ there), with one package where bartorch has
 one per CUDA major: none of the libraries names a CUDA library to the linker,
@@ -78,8 +78,9 @@ A hand-written C++ module with OpenMP (`runtime/cpu/<name>.cpp`, and
 and to the file stems `build_wheel.py` requires; every platform then builds it.
 
 `lines_cuda.so` (tools/build_lines.py) is built in two stages: the job that
-has LLVM 18 writes the kernels' CUDA C++ (`--emit`), and `lines-linux`
-compiles it in the manylinux image (`--units`).  With each kernel in two kinds (64 and
+has LLVM 18 writes the kernels' CUDA C++ (`--emit`), and in the manylinux
+image `lines-linux-shares` compiles it on six machines (`--units`, `--share`),
+some two hours on one, and `lines-linux` links what they made.  With each kernel in two kinds (64 and
 96 registers a thread) it has 159 MB (2026-12-25), and a wheel with it 109 MB, more than
 PyPI takes. So the wheel holds `lines_cuda.so.xz` (tools/pack_library.py, 7 MB); it is
 unpacked at first use, once, in 0.7 s, beside itself or in the user's cache folder.  `lines_cuda.so.from` beside it says which

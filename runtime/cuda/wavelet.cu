@@ -137,7 +137,7 @@ mrlang_cuda_wavelet_levels(void *image, void *coefficients, int rank, const int6
                            const int64_t *whole, const int64_t *shift, const Step *steps,
                            int64_t count, const float *filters, int taps, const int *modes,
                            float t, int there, int again, void *room, void *queue) {
-  if (again && modes[1] & MIRROR) // no code for what folds back at the edges
+  if (there && again && modes[1] & MIRROR) // nobody's step
     return 2;
   if (rank > MAX_RANK || taps > MAX_TAPS || count < 2)
     return 2;
