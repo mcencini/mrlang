@@ -827,7 +827,8 @@ def test_a_kernel_started_from_python_writes_into_the_loops_array(direct):
 
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(_apply, "_run", watched)
-        if not direct:
+        if not direct:  # nor are they the passes of a processor
+            patch.setenv("MRLANG_COMPOSED", "0")
             patch.setattr(
                 _native.Program,
                 "_kernel",

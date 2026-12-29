@@ -320,6 +320,11 @@ _LARGE = 32 << 20
 #: card computes, which holds it on the card for a while longer.
 _ROOMY = 16
 
+#: Whether what waits for its gradient is of one step alone, see ``one_step``.
+_ONE_STEP: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_ONE_STEP", default=False
+)
+
 #: By device: the stream of those copies.
 _COPIES: dict = {}
 #: By address: when the image there has left the card.
@@ -359,9 +364,12 @@ def aside(t: torch.Tensor, size: int | None = None) -> torch.Tensor | None:
     ``size``: the bytes of the image, where ``t`` is a smaller form of it.
 
     Where the card has room the copy is made beside the computing; PyTorch then gives
-    the memory on once it is done, and ``leaving`` says if it still is not."""
+    the memory on once it is done, and ``leaving`` says if it still is not.  Within
+    ``one_step`` it stays then."""
     size = t.numel() * t.element_size() if size is None else size
     if not t.is_cuda or size < _LARGE:
+        return None
+    if _ONE_STEP.get() and _roomy(t, t.device):
         return None
     try:
         held = torch.empty(t.shape, dtype=t.dtype, pin_memory=True)
@@ -377,6 +385,18 @@ def aside(t: torch.Tensor, size: int | None = None) -> torch.Tensor | None:
     t.record_stream(copies)
     _LEAVING[t.data_ptr()] = copies.record_event()
     return held
+
+
+@contextlib.contextmanager
+def one_step():
+    """Within, one step is recorded for a whole solve.  Its gradient reads what it
+    keeps from the first turn on, so the most that the solve holds is the same if that
+    waits in host memory, and both copies are time on top."""
+    token = _ONE_STEP.set(True)
+    try:
+        yield
+    finally:
+        _ONE_STEP.reset(token)
 
 
 def beside(t: torch.Tensor) -> torch.Tensor:

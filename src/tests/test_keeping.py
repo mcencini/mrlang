@@ -416,6 +416,50 @@ def test_what_a_step_keeps_for_the_gradient_may_wait_elsewhere(block, monkeypatc
     assert moved and all(torch.isfinite(t.abs()).all() for t in moved)
 
 
+def test_what_one_recorded_step_keeps_stays_where_there_is_room(monkeypatch):
+    """For a fixed point's gradient, which reads it in every turn: a copy in host
+    memory and back would only take time.  What many steps keep leaves the card."""
+
+    class OnCard:  # as much of a tensor as ``aside`` asks for before it copies
+        is_cuda, device = True, torch.device("cuda")
+        shape, dtype = (_stream._LARGE,), torch.uint8
+        numel, element_size = (lambda s: s.shape[0]), (lambda s: 1)
+
+    class Copied(Exception):
+        pass
+
+    def pinned(*_, **how):
+        assert how["pin_memory"]
+        raise Copied
+
+    def leaves(room):
+        monkeypatch.setattr(_stream, "_roomy", lambda t, device: room)
+        try:
+            with monkeypatch.context() as m:
+                m.setattr(torch, "empty", pinned)
+                assert _stream.aside(OnCard()) is None
+        except Copied:
+            return True
+        return False
+
+    seen = []
+    real = _stream.aside
+    monkeypatch.setattr(
+        _stream, "aside", lambda *a: seen.append(_stream._ONE_STEP.get()) or real(*a)
+    )
+    A, b = encoding("cpu"), cplx(N, N, N, seed=4).requires_grad_()
+    mr.pridu(A.N, b, mr.priors.TotalVariation((0, 1, 2), 0.01), iters=4)
+    assert seen and all(seen)
+    seen.clear()
+    unrolled("pridu", "cpu")
+    assert seen and not any(seen)
+
+    monkeypatch.setattr(_stream, "aside", real)
+    assert leaves(True) and leaves(False)
+    with _stream.one_step():
+        assert not leaves(True) and leaves(False)
+
+
 def unrolled(name, device):
     """Eight steps with nothing in between, the image and its gradients."""
     P = mr.priors

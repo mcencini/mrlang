@@ -186,9 +186,39 @@ order of the images) and nothing about encodings.
   matrix between them, as a basis or a field map in segments has, the planes of all its images are
   taken together. The matrix is applied along the row, four entries at a time.
 
-  A volume of 64 x 128 x 128 with 8 coils there and back, 4 threads: 21 ms, before 33; the kernel
-  written for it takes 18.6 and the generated one that gives every thread a volume 15 to 16, with four
-  times the working memory.
+  Transforms with nothing between them are one call of the library, over planes or over a small volume,
+  there, back, or both with what lies between: a small volume in a thread's own memory, more
+  while all of them together stay within 32 MiB. Where parts are enough for the threads, each thread
+  takes parts, and the coils add to one image in their order, some rows at a time, without images of
+  their own. Where the weights between the transforms are real or complex factors alike along the
+  readout, the readout is transformed there and back as well: the two cancel, and the library is
+  faster over all axes than over all but one. A volume alike along the readout that is too large for
+  that goes some places of the readout at a time, 64 or as few as their arrays fit a thread's share of
+  32 MiB. Each place is a plane of its own then, turned to lie in one piece: the library takes 1.1 ns a
+  point for planes of 128 x 256 so, 1.5 to 2.5 for some columns at a time.
+
+  Coils that fold onto a short grid (a regular pattern) go the same way: a thread takes a coil whole
+  and the coils add to the image in their order, 64 pieces at a time, so that a thread waits for a piece
+  and not for a coil. The sum is the same for any number of threads. Where one outer axis alone is
+  transformed between two folds, all coils go through one place of the other axis together instead.
+  Both are legal because no array but the image is shared, and a place of it is written in one order.
+
+  What fits is asked of the processor and not fixed: a strip is half of a core's own cache, a plane in
+  one piece twice and a volume in one piece two and a half times that cache (`core_cache`,
+  `runtime/common/caches.h`; `MRLANG_CORE_CACHE` in KiB tries another).
+
+  There and back with 8 coils, 4 threads, ms, beside the faster of the kernels written for it and
+  generated for it:
+
+  | | before | passes | kernel |
+  |---|---|---|---|
+  | 48 x 96 x 96 | 9.1 | 5.2 | 5.1 |
+  | 64 x 128 x 128 | 21 | 11.7 | 18.6 |
+  | 16 x 256 x 256 | 30 | 12.6 | 16.4 |
+  | 1024 x 1024 | 33 | 13.4 | 21 |
+  | 16 x 512 x 512, alike along the readout | 135 | 80 | 93 |
+  | 128 x 256 x 256, alike along the readout | 320 | 225 | 215 |
+
   With a basis of 4 in place of one image: 43 ms (75 before, the written kernel 49); with a field map
   of 4 segments 91 (140; 184).
 
@@ -206,11 +236,12 @@ order of the images) and nothing about encodings.
   | 2, one plane of 256 x 256 | 0.9 | 0.6 | 0.2 |
 
 `runtime/cuda/lines/any.cu` runs the passes. It is compiled once for all products, so the kind
-of each weight is chosen at run time. That is slower than a kernel compiled for its product,
-which is why `_composed.py` asks for it only where the images of all coils would be held
-between two kernels otherwise. Small operators are timed once
+of each weight is chosen at run time. On a card that can be slower than a kernel compiled for its
+product, so `_composed.py` asks for passes only where the images of all coils would be held between two
+kernels otherwise. On a processor it asks wherever there are passes. Small operators are timed once
 both ways and the faster one is remembered; the others go by the memory. `MRLANG_COMPOSED=0`
-turns it off.
+turns it off. To those who call them, a processor's passes are a line kernel like any other
+(`mrlang_lines_any_call`): repeated calls and the solvers' loops start them without Python.
 
 It does not know samples off the grid (step d) or maps kept as k-space kernels. It refuses terms with
 different factors, and a roll of an image, or samples of a grid, of which only a part is there.
