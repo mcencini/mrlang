@@ -147,7 +147,9 @@ struct View {
   __device__ __forceinline__ int from(int column) const {
     return along_L ? column / wide * (L - 1) * wide + column : column;
   }
-  __device__ __forceinline__ int at(int row, int column) const { return row * step() + from(column); }
+  __device__ __forceinline__ int at(int row, int column) const {
+    return row * step() + from(column);
+  }
 };
 
 /// The pair (i, j), j <= i, that has the number e.
