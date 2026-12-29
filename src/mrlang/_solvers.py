@@ -27,6 +27,7 @@ from collections.abc import Callable, Sequence
 import torch
 
 from . import (
+    _apply,
     _call,
     _each,
     _items,
@@ -644,6 +645,7 @@ def kept(normal, key: tuple, make: Callable[[], float]) -> float:
     with it: another ``b``, weight or prior, or the solve of a gradient."""
     if not isinstance(normal, LinearOperator) or live(normal):
         return make()
+    _apply.fresh(normal)
     held = [vars(_plain(f)[0]) for f in normal._factors()]
     if any(f.get("_refilled", False) for f in held):
         return make()  # its weights are those of another part by then
@@ -655,6 +657,8 @@ def kept(normal, key: tuple, make: Callable[[], float]) -> float:
         for name, v in f.items()
         if isinstance(v, torch.Tensor)
     }
+    # Coil kernels wherever they are, also in the terms of a sum.
+    now |= {(i, "bank"): b.written() for i, b in enumerate(normal._kept["banks"])}
     found = normal._kept.setdefault("eigenvalues", {})
     value, then = found.get(key, (None, {}))
     if value is None or not then.items() <= now.items():

@@ -6,7 +6,7 @@ import contextlib
 import contextvars
 import math
 import weakref
-from collections.abc import Hashable, Sequence
+from collections.abc import Hashable, Iterable, Sequence
 
 import torch
 
@@ -165,6 +165,7 @@ _DERIVED = (
     "_with_kernels",
     "_wide",
     "_alone",
+    "_follows",
 )
 
 
@@ -589,6 +590,53 @@ class Spread(Later):
 
     def _moved(self, move) -> Spread:
         return self.of(move(self.compact))
+
+
+def rewrite(into: torch.Tensor, w: torch.Tensor) -> None:
+    """``w`` in place of what ``into`` holds, where it lies."""
+    with torch.no_grad(), torch.inference_mode(into.is_inference()):
+        into.copy_(w)
+
+
+class Followed:
+    """What the weights of an operator were worked out from, where that is coil maps
+    kept as k-space kernels (``banks``, of ``_coils``), which may be written into:
+    ``again()`` are the weights as they are then."""
+
+    def __init__(self, op, banks: list, again) -> None:
+        given = op.__dict__
+        self.spread, self.weights = given.get("_spread"), given.get("weights")
+        self.banks, self._again = banks, again
+        me = weakref.ref(self)
+        for bank in banks:
+            bank.follow(self, lambda: me().refresh())
+
+    def refresh(self) -> None:
+        w, spread = _once(self._again()), self.spread
+        into = self.weights if spread is None else spread.compact
+        try:
+            rewrite(into, w)
+        except RuntimeError as error:
+            raise RuntimeError(
+                "with the new coil kernels, weights made of them vary along an axis "
+                "they were alike along: make the operator again"
+            ) from error
+        if spread is not None and spread._full is not None:
+            rewrite(spread._full, spread.view())
+
+
+def following(op, sources: Iterable, again):
+    """``op``, whose weights ``again()`` were worked out from those of ``sources``."""
+    banks: dict = {}
+    for f in sources:
+        known = f.__dict__
+        if (bank := known.get("_bank")) is not None:
+            banks[id(bank)] = bank
+        elif (of := known.get("_follows")) is not None:
+            banks |= {id(b): b for b in of.banks}
+    if banks:
+        op._follows = Followed(op, list(banks.values()), again)
+    return op
 
 
 def refilled(f) -> bool:
@@ -1904,18 +1952,25 @@ def _coil_energy(op: Multiply) -> Diagonal:
     """``C^H C`` of coil maps: multiplication by the sum of their squared
     magnitudes, computed once.  No coil image is formed."""
     if "_energy" not in op.__dict__:
-        lead = len(op.oshape) - len(op.ishape)
-        energy: torch.Tensor | None = None
-        for coil in op.weights.flatten(0, lead - 1):  # one at a time: no copy of all
-            if op.pairs:
-                part = coil.to(torch.float32).square().sum(-1)
-            elif coil.is_complex():
-                part = coil.real.square() + coil.imag.square()
-            else:
-                part = coil.to(torch.float32).square()
-            energy = part if energy is None else energy.add_(part)
-        op._energy = Diagonal(energy, op.ishape)
+        lead, bank = len(op.oshape) - len(op.ishape), op.__dict__.get("_bank")
+        op._energy = Diagonal(_energy_of(op.weights, lead, op.pairs), op.ishape)
+        if bank is not None:
+            bank = weakref.ref(bank)  # it has the operator's maps, and this
+            following(op._energy, [op], lambda: _energy_of(bank().make(), lead, False))
     return op._energy
+
+
+def _energy_of(maps: torch.Tensor, lead: int, pairs: bool) -> torch.Tensor:
+    energy: torch.Tensor | None = None
+    for coil in maps.flatten(0, lead - 1):  # one at a time: no copy of all
+        if pairs:
+            part = coil.to(torch.float32).square().sum(-1)
+        elif coil.is_complex():
+            part = coil.real.square() + coil.imag.square()
+        else:
+            part = coil.to(torch.float32).square()
+        energy = part if energy is None else energy.add_(part)
+    return energy
 
 
 def _over_grid(flat: list[LinearOperator]) -> list[LinearOperator]:

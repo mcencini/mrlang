@@ -10,12 +10,21 @@ coils in use: riesling's way, and bartorch's ``kernels=True``
 from __future__ import annotations
 
 import math
+import weakref
 from collections.abc import Sequence
 
 import torch
 
 from ._autograd import constant, recorded
-from ._linop import Coils, Later, LinearOperator, Multiply, _tensor_type
+from ._linop import (
+    Coils,
+    Followed,
+    Later,
+    LinearOperator,
+    Multiply,
+    _tensor_type,
+    rewrite,
+)
 
 
 def _resize_centre(x: torch.Tensor, dim: int, size: int) -> torch.Tensor:
@@ -108,11 +117,14 @@ def kernels_at(C: CoilKernels, back: int, place: int) -> CoilKernels | None:
     axis = len(C.spatial) - back
     kernels = C.kernels.movedim(1 + axis, -1)
     how = kernels.shape[-1], C.spatial[axis], kernels.dtype, kernels.device
-    T = _synthesis(*how, C.oversampling)
+    T = _synthesis(*how, C.oversampling)[place]
     scale = None if C.scale is None else C.scale.select(axis, place)
     at = len(C.ishape) - back
     image = (*C.ishape[:at], *C.ishape[at + 1 :])
-    return CoilKernels(kernels @ T[place], image, C.oversampling, scale)
+    one = CoilKernels(kernels @ T, image, C.oversampling, scale)
+    if scale is not None:
+        C._bank.copied(scale, one.scale)
+    return C._bank.leads(one, lambda: kernels @ T)
 
 
 def _expanded(kernels, spatial, out, oversampling) -> torch.Tensor:
@@ -165,14 +177,29 @@ def _synthesis(
     return _SYNTHESIS[key]
 
 
+def _stamp(t: torch.Tensor | None) -> tuple:
+    """Where a tensor lies and how often it was written into, as PyTorch counts it: not
+    through NumPy or ``.data``, nor for a tensor of inference mode."""
+    return () if t is None else (t.data_ptr(), -1 if t.is_inference() else t._version)
+
+
 class _Bank(Later):
     """The maps of all the coils as a kernel's argument, made on first use and
-    kept.  It has the kernels, not the operator, which keeps it."""
+    kept.  It has the kernels, not the operator, which keeps it.
+
+    Kernels and scale may be written into between two calls, as a joint fit does.
+    Compiled calls hold addresses: ``fresh``, asked before each, writes what was made
+    of them once more where it lies."""
 
     def __init__(self, kernels, spatial, tail, oversampling=1.0, scale=None) -> None:
         self.kernels, self.spatial, self.tail = kernels, spatial, tail
         self.oversampling, self.scale = oversampling, scale
         self.made: torch.Tensor | None = None
+        self._given = False  # maps set from outside, which are not of the kernels
+        self._stamps = _stamp(kernels), _stamp(scale)
+        self._copies: list = []
+        self._source: _Bank | None = None  # what these kernels were made of
+        self._cropped: torch.Tensor | None = None
 
     def _moved(self, move) -> _Bank:
         scale = None if self.scale is None else move(self.scale)
@@ -180,13 +207,103 @@ class _Bank(Later):
             move(self.kernels), self.spatial, self.tail, self.oversampling, scale
         )
 
-    def make(self) -> torch.Tensor:
-        if self.made is None:
-            maps = kernels_to_maps(
-                self.kernels, self.spatial, None, self.oversampling, self.scale
+    def follow(self, made, again) -> None:
+        """``again()`` once the kernels or the scale are others, for as long as
+        ``made``, which was computed from them, lives."""
+        self._copies = [c for c in self._copies if c[0]() is not None]
+        self._copies.append((weakref.ref(made), again))
+
+    def copied(self, source: torch.Tensor, to: torch.Tensor) -> torch.Tensor:
+        """``to``, a copy of ``source``, kept equal to it."""
+        if to.data_ptr() != source.data_ptr():
+            into = weakref.ref(to)
+            self.follow(to, lambda: rewrite(into(), source))
+        return to
+
+    def leads(self, C: CoilKernels, again=None) -> CoilKernels:
+        """``C``, whose kernels are ``again()``, made of these, or these themselves."""
+        of = weakref.ref(C._bank)
+
+        def anew() -> None:
+            if again is not None:
+                rewrite(of().kernels, again())
+            of().fresh()
+
+        C._bank._source = self
+        self.follow(C._bank, anew)
+        return C
+
+    def fresh(self) -> None:
+        if self._source is not None:
+            self._source.fresh()
+        now = _stamp(self.kernels), _stamp(self.scale)
+        if now == self._stamps:
+            return
+        if any(a[:1] != b[:1] for a, b in zip(now, self._stamps, strict=True)):
+            raise RuntimeError(
+                "the coil kernels or their scale lie in other memory than when the "
+                "operator was made: write into them, or make the operator again"
             )
+        self._stamps = now
+        if self.made is not None and not self._given:
+            with torch.no_grad(), torch.inference_mode(self.made.is_inference()):
+                self._maps(self.made.view(-1, *self.spatial))
+        for made, again in list(self._copies):
+            if made() is not None:
+                again()
+
+    def written(self) -> tuple:
+        """What tells the kernels and the scale of now from those of another call."""
+        return self._stamps
+
+    def _maps(self, out=None) -> torch.Tensor:
+        of = self.spatial, out, self.oversampling, self.scale
+        return kernels_to_maps(self.kernels, *of)
+
+    def make(self) -> torch.Tensor:
+        self.fresh()
+        if self.made is None:
+            maps = self._maps()
             self.made = maps.reshape(maps.shape[0], *self.tail)
         return self.made
+
+    def cropped(self) -> torch.Tensor:
+        """The kernels without the frequencies that the grid of a thin volume does not
+        have, which are nothing in a map (`_synthesis`): a card's kernel takes its root
+        from the first of a row."""
+        self.fresh()
+        if self._cropped is None:
+            few = self.kernels
+            for axis, n in enumerate(self.spatial, 1):
+                m, wide = few.shape[axis], max(n, round(self.oversampling * n))
+                if m > wide:
+                    few = few.narrow(axis, m // 2 - wide // 2, wide)
+            self._cropped = self.copied(few, few.contiguous())
+        return self._cropped
+
+
+def banks(op) -> tuple[_Bank, ...]:
+    """Every bank of kernels that ``op`` is made of, wherever it has it."""
+    found: dict[int, _Bank] = {}
+    seen, left = set(), [op]
+    while left:
+        v = left.pop()
+        if isinstance(v, torch.Tensor) or id(v) in seen:
+            continue
+        seen.add(id(v))
+        if isinstance(v, _Bank):
+            found[id(v)] = v
+        elif isinstance(v, Followed):
+            left += v.banks
+        elif isinstance(v, KernelMaps):
+            left.append(v._bank)
+        elif isinstance(v, list | tuple):
+            left += v
+        elif isinstance(v, dict):
+            left += v.values()
+        elif isinstance(v, LinearOperator | Reshaped) or hasattr(v, "_moved"):
+            left.append(vars(v))
+    return tuple(found.values())
 
 
 class Reshaped(Later):
@@ -277,13 +394,16 @@ class CoilKernels(Coils):
             return self.scale
         key = ("scale", device)
         if key not in self._scratch:
-            self._scratch[key] = self.scale.to(device)
+            self._scratch[key] = self._bank.copied(self.scale, self.scale.to(device))
         return self._scratch[key]
 
     def on(self, device: torch.device) -> CoilKernels:
         """The same with what it keeps on ``device``."""
         kernels, scale = self.kernels.to(device), self._scale_on(device)
-        return CoilKernels(kernels, self.ishape, self.oversampling, scale)
+        on = CoilKernels(kernels, self.ishape, self.oversampling, scale)
+        copied = kernels.data_ptr() != self.kernels.data_ptr()
+        given = self.kernels
+        return self._bank.leads(on, (lambda: given) if copied else None)
 
     #: What the memory planner adds per coil of a slab: its maps.
     @property
@@ -298,7 +418,7 @@ class CoilKernels(Coils):
 
     @weights.setter
     def weights(self, value: torch.Tensor) -> None:
-        self._bank.made = value
+        self._bank.made, self._bank._given = value, True
 
     def _live_weights(self) -> torch.Tensor:
         kernels, scale = self._live
@@ -322,7 +442,9 @@ class CoilKernels(Coils):
             if getattr(take, "probe", False):  # the planner asking what is sliced
                 return self  # not applied; its adjoint may be taken
             if hasattr(take, "device"):  # a part of its own (_distributed)
-                return CoilKernels(kernels, self.ishape, self.oversampling, self.scale)
+                of = self.ishape, self.oversampling, self.scale
+                given = self.kernels
+                return self._bank.leads(CoilKernels(kernels, *of), lambda: take(given))
             return _Slab(self, n, kernels)
 
         return True, build
@@ -446,14 +568,8 @@ class Made(LinearOperator):
 
     def __init__(self, C: CoilKernels) -> None:
         self.ishape, self.oshape = C.ishape, C.oshape
-        # Frequencies that the grid of a thin volume does not have are nothing in a map
-        # (`_synthesis`), and a card's kernel takes its root from the first of a row.
-        kernels = C.kernels
-        for axis, n in enumerate(C.spatial, 1):
-            m, wide = kernels.shape[axis], max(n, round(C.oversampling * n))
-            if m > wide:
-                kernels = kernels.narrow(axis, m // 2 - wide // 2, wide)
-        kernels = kernels.contiguous()
+        self._bank = C._bank
+        kernels = C._bank.cropped()
         # With coefficients in front of the volume, which see the same maps.
         self.kernels = kernels.view(
             kernels.shape[0], *C._tail[: -len(C.spatial)], *kernels.shape[1:]
@@ -500,6 +616,8 @@ class KernelMaps:
         self.kernels, self.oversampling, self.scale = kernels, oversampling, scale
         self.shape = torch.Size((kernels.shape[0], *spatial))
         self.device = kernels.device
+        #: What the operators made of these follow, whenever they are made.
+        self._bank = _Bank(kernels, tuple(spatial), tuple(spatial), oversampling, scale)
 
     def dim(self) -> int:
         return len(self.shape)
@@ -551,7 +669,10 @@ def coils_of(
         return Coils(maps, image_shape, storage=storage, _spatial_ndim=spatial_ndim)
     if storage is not None:
         raise ValueError("maps kept as kernels have no storage of their own")
-    return CoilKernels(maps.kernels, image_shape, maps.oversampling, maps.scale)
+    given = maps.kernels
+    C = CoilKernels(given, image_shape, maps.oversampling, maps.scale)
+    copied = C.kernels.data_ptr() != given.data_ptr()
+    return maps._bank.leads(C, (lambda: given) if copied else None)
 
 
 def maps_of(C: Coils) -> torch.Tensor | KernelMaps:

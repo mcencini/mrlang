@@ -35,7 +35,7 @@ from typing import NamedTuple
 import torch
 from torch.autograd import forward_ad as fwAD
 
-from . import _call, _native, _places, _stream
+from . import _apply, _call, _native, _places, _stream
 from ._autograd import Once, live, recorded, unseen
 from ._carried import WITHIN
 from ._field import Strained
@@ -453,6 +453,8 @@ class Native:
     def __init__(self, normal, like: torch.Tensor, plans: dict) -> None:
         self._normal, self.like, self.plans = normal, like, plans
         # Within a prior that a list calls those plans may be running.
+        if isinstance(normal, LinearOperator):
+            _apply.fresh(normal)
         self.shared = None if _CALLING.get() else _shared(normal, like)
         #: Arrays nobody reads after this step, by identity: the list that reads
         #: one writes into it, and ``gone`` has it then.

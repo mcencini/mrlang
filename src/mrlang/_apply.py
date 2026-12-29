@@ -16,7 +16,7 @@ import types
 
 import torch
 
-from . import _call, _choices, _composed, _items, _lattice, _stream
+from . import _call, _choices, _coils, _composed, _items, _lattice, _stream
 from ._autograd import apply_live, constant, live, outside_transforms, transposed
 from ._call import extension
 from ._drawn import Drawn, by_entries
@@ -655,6 +655,7 @@ def _run(
     ``out`` where the last kernel can do that; otherwise it comes back as an
     array of its own and ``out`` is as it was."""
     kind = x.device.type
+    fresh(op)
     if (again := op._kept.get("again")) is not None:
         y = _repeated(*again, x, out, spend, add)
         if y is not None:
@@ -932,6 +933,15 @@ class _Followed(torch.autograd.Function):
         return torch.stack([_Followed.apply(v, op) for v in x.unbind(axes[0])]), 0
 
 
+def fresh(op: LinearOperator) -> None:
+    """Before kernels run by the addresses they have: coil maps made once more where
+    the k-space kernels they came from were written into."""
+    if (banks := op._kept.get("banks")) is None:
+        banks = op._kept["banks"] = _coils.banks(op)
+    for bank in banks:
+        bank.fresh()
+
+
 def _attempt(op: LinearOperator, x: torch.Tensor) -> torch.Tensor | None:
     """``op(x)`` by the short way, for an operator that has run before and has
     no weights to differentiate: whether it still runs whole is asked here,
@@ -942,6 +952,7 @@ def _attempt(op: LinearOperator, x: torch.Tensor) -> torch.Tensor | None:
     if ready is None:
         return None
     launch, splits = ready
+    fresh(op)
     for split in splits:
         if not _stream.whole(split, x.device):
             return None

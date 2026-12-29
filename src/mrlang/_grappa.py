@@ -211,14 +211,16 @@ def _combined_kernels(C: CoilKernels, W: torch.Tensor) -> CoilKernels | None:
         wide = W.new_zeros(*W.shape[:2], *((n - 1) * step + 1 for n in W.shape[2:]))
         wide[(..., *(slice(None, None, step),) * d)] = W
         W = wide
-    K = C.kernels.to(W.device)
-    size = [m + w - 1 for m, w in zip(K.shape[1:], W.shape[2:], strict=True)]
+    given, back = C.kernels, C.kernels.device
+    size = [m + w - 1 for m, w in zip(given.shape[1:], W.shape[2:], strict=True)]
     axes = tuple(range(-d, 0))
-    a, b = torch.fft.fftn(K, size, axes), torch.fft.fftn(W, size, axes)
-    made = torch.fft.ifftn((a[:, None] * b).sum(0), size, axes)
-    return CoilKernels(
-        made.to(C.kernels.device), C.ishape, oversampling=fine, scale=C.scale
-    )
+
+    def convolved() -> torch.Tensor:
+        a, b = (torch.fft.fftn(k, size, axes) for k in (given.to(W.device), W))
+        return torch.fft.ifftn((a[:, None] * b).sum(0), size, axes).to(back)
+
+    made = CoilKernels(convolved(), C.ishape, oversampling=fine, scale=C.scale)
+    return C._bank.leads(made, convolved)
 
 
 # In k-space ----------------------------------------------------------------

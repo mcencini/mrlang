@@ -33,6 +33,7 @@ from ._linop import (
     _gram,
     _once,
     as_given,
+    following,
     refilled,
 )
 from ._runtime import rewrite_library
@@ -274,7 +275,13 @@ def _even(w: torch.Tensor) -> torch.Tensor:
 def _times(parts: Sequence[tuple[Multiply, int]]) -> Diagonal:
     """The product of weights side by side, those at the ends one operator and its
     adjoint, and so may be the next ones."""
-    shape, parts, out = parts[0][0].oshape, list(parts), None
+    shape = parts[0][0].oshape
+    of = Diagonal(_weights_times(parts, shape), shape)
+    return following(of, [g for g, _ in parts], lambda: _weights_times(parts, shape))
+
+
+def _weights_times(parts: Sequence[tuple[Multiply, int]], shape) -> torch.Tensor:
+    parts, out = list(parts), None
 
     def given(g: Multiply) -> torch.Tensor:
         w = as_given(g)
@@ -292,7 +299,7 @@ def _times(parts: Sequence[tuple[Multiply, int]]) -> Diagonal:
         elif turned and w.is_complex():
             w = w.conj()
         out = w if out is None else out * w
-    return Diagonal(out, shape)
+    return out
 
 
 def _factor(
@@ -599,6 +606,24 @@ def _joined(
         for a, op, (at, count) in terms
     ]
     like = next(_plain(run[0])[0] for _, run in each if run)
+    total, narrow = _weights_joined(each, like)
+    storage = torch.bfloat16 if narrow else None
+    if isinstance(like, Mix):
+        shape = as_given(like).shape
+        middle = Mix(
+            total.expand(shape), like.ishape, like.axis, storage=storage, packed=True
+        )
+    else:
+        middle = Diagonal(total, like.ishape, storage=storage)
+    parts = [_plain(f)[0] for _, run in each for f in run]
+    following(middle, parts, lambda: _weights_joined(each, like)[0])
+    _, op, (at, count) = terms[0]
+    factors = _unscaled(op)[1]._factors()
+    return _linop._simplest([*factors[:at], middle, *factors[at + count :]])
+
+
+def _weights_joined(each: Sequence, like) -> tuple[torch.Tensor, bool]:
+    """The sum, and whether all of it is in half precision."""
     total, narrow = None, True
     for a, run in each:
         one = None
@@ -610,17 +635,7 @@ def _joined(
         if one is None:
             one = torch.ones((), device=as_given(like).device)
         total = a * one if total is None else total + a * one
-    storage = torch.bfloat16 if narrow else None
-    if isinstance(like, Mix):
-        shape = as_given(like).shape
-        middle = Mix(
-            total.expand(shape), like.ishape, like.axis, storage=storage, packed=True
-        )
-    else:
-        middle = Diagonal(total, like.ishape, storage=storage)
-    _, op, (at, count) = terms[0]
-    factors = _unscaled(op)[1]._factors()
-    return _linop._simplest([*factors[:at], middle, *factors[at + count :]])
+    return total, narrow
 
 
 def folded(factors: Sequence, alike: Callable | None = None) -> list | None:

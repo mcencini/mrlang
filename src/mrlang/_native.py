@@ -388,6 +388,7 @@ class Program:
         self._closed = False  # whether steps read arrays that only they know of
         first = len(pool.buffers)
         if isinstance(op, LinearOperator):
+            _apply.fresh(op)
             self._add(op, INPUT, OUTPUT)
             self._spare(first)
         else:
