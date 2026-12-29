@@ -486,8 +486,7 @@ def library(request, tmp_path_factory):
     if request.param == "card":
         unit = card_on_host.RUNTIME / "cuda" / "lines" / "any.cu"
         # Three trips through volumes that a thread for a thread takes in seconds.
-        # So do the coils of one image, one after the other in a block.
-        least = ("MRLANG_CUBE_LEAST=1", "MRLANG_ANY_SHARES=1")
+        least = ("MRLANG_CUBE_LEAST=1",)
         return card_on_host.lines(out, unit, define=least), 40, 10
     return card_on_host.for_processor(out, "any"), 400, 24
 
