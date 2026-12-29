@@ -269,17 +269,18 @@ code of its own for it. Where samples fold onto a short grid, a thread makes onl
 at its places. Columns to the left and right of the middle one are each other's conjugate, and so are
 rows, so a quarter of the products is left. A strip is as large as half of a core's own cache.
 
-There and back, 6 coils with 24 x 24 x 24 samples, 160 x 160 x 160, ms (MiB beside the images), against the
-kernels written for it (`made.cuh` and `mri.expand`), on a shared machine whose times scatter by a fifth:
+There and back, 6 coils with 24 x 24 x 24 samples, 160 x 160 x 160, ms (MiB of the process beside the
+images), in turns with the kernels written for it (`made.cuh` and `mri.expand`), the better of two:
 
 | samples | 4 threads | by hand | 1 thread | by hand |
 |---|---|---|---|---|
-| every 2nd along two axes | 33 (110) | 43 (128) | 107 (117) | 126 (107) |
-| the same, shifted from row to row | 37 (102) | 45 (128) | 99 (85) | 124 (107) |
-| every 3rd along one axis | 53 (97) | 96 (125) | 191 (143) | 214 (112) |
-| 30 % of the lines | 64 (125) | 84 (125) | 205 (111) | 220 (111) |
+| every 2nd along two axes | 32 (137) | 45 (129) | 107 (85) | 123 (108) |
+| the same, shifted from row to row | 35 (97) | 43 (128) | 109 (84) | 124 (107) |
+| every 3rd along one axis | 59 (126) | 74 (139) | 193 (144) | 190 (117) |
+| 30 % of the lines | 63 (97) | 60 (139) | 201 (112) | 187 (117) |
+| half of the points | 113 (149) | 149 (364) | 302 (171) | 314 (170) |
 
-The memory is that of the process and moves by an image, 31 MiB, from run to run.
+The memory moves by an image, 31 MiB, from run to run.
 
 ## More than one way through a product
 

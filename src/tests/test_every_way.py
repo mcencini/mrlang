@@ -111,7 +111,7 @@ def library(request, tmp_path_factory):
             pytest.skip("a block's threads take turns on Linux only")
         unit = card_on_host.RUNTIME / "cuda" / "lines" / "any.cu"
         how = {"define": ("MRLANG_CUBE_LEAST=1",), "fibers": True, "guarded": True}
-        lib, every, share = card_on_host.lines(out, unit, **how), CARD, 3
+        lib, every, share = card_on_host.lines(out, unit, **how), CARD, 5
     ran = collections.Counter()
     yield lib, share, ran
     print("\nran:", dict(ran))
@@ -142,7 +142,7 @@ def checked(seed: int, factors: list, lib, ran: collections.Counter) -> str | No
     there = torch.randn(op.oshape, dtype=torch.complex64, generator=g) * size
     nothing = torch.full(op.oshape, complex("nan+nanj"), dtype=torch.complex64)
     for name in made:
-        way = name.split(" / ")[-1]
+        way = name.split(" / ")[-1].split()[0]  # launches 4: of four coils
         if NAMES and way not in NAMES:
             continue
         # Made from its name, as what picks a way makes it.
