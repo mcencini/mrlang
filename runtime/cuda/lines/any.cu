@@ -715,6 +715,17 @@ struct Beside {
 template <class Op>
 static Many<Op> many(const Op& a, const Op& b, Beside n) { return Many<Op>(a, b, n.items, n.coils); }
 
+/* The same with a solver's sums in the store of the last coil (`Any::sums`). */
+template <class Op>
+static Many<Op> many(const Op& a, const Op& b, Beside n, const Last& last, cplx* q)
+{
+	Many<Op> all(a, b, n.items, n.coils);
+
+	all.last = last;
+	all.q = q;
+	return all;
+}
+
 static bool each(const AnyEach& op, const AnyEach& next, Beside beside, const size_t* n)
 {
 	const size_t places = n[0] * n[1] * n[2];
@@ -1191,7 +1202,7 @@ struct Any {
 
 	/* Pass `which` of a group of parts, each with `plan.work` places of its own.  On a
 	 * processor only passes that fold take more than one together. */
-	bool run(size_t which, const compose::Group& group, const cplx* src, cplx* dst, bool adds, cplx* work, const compose::Strip& strip = {}) const
+	bool run(size_t which, const compose::Group& group, const cplx* src, cplx* dst, bool adds, cplx* work, const compose::Strip& strip = {}, const Last& last = {}) const
 	{
 		const compose::Part& part = plan.parts[(size_t)group.first];
 		const compose::Pass mine = strip.any() ? compose::cut(part.passes[which], strip) : compose::Pass{};
@@ -1256,7 +1267,6 @@ struct Any {
 
 		if (compose::Pass::LINE == p.kind) {
 
-			const bool last = which + 1 == part.passes.size();	/* nobody reads what it loads any more */
 			const unsigned P = (unsigned)p.length;
 			size_t d[3] = { (size_t)p.in[0], (size_t)p.in[1], (size_t)p.in[2] };
 			Length l;
@@ -1294,7 +1304,7 @@ struct Any {
 						&& (side[0].e2 == side[1].e2) && (side[0].e1 == side[1].e1) && (0.f == scale.y))
 					return where_it_lies(op, m, P, rows, p.forward);
 
-				if (strip.any() && last && (0 <= p.load.array) && (p.in == p.out) && (P == (unsigned)p.in[p.axis]) && (0.f == scale.y))
+				if (strip.any() && (which + 1 == part.passes.size()) /* nobody reads what it loads any more */ && (0 <= p.load.array) && (p.in == p.out) && (P == (unsigned)p.in[p.axis]) && (0.f == scale.y))
 					return from_where_it_lies(op, m, P, rows, p.forward);
 
 				return pass(m, l, op, s, rows, p.forward);
@@ -1305,7 +1315,7 @@ struct Any {
 
 					line_of(then) = decltype(op){ other[0], other[1], d1, d2, scale, 0 };
 
-					const auto ops = many(one, then, beside);
+					const auto ops = many(one, then, beside, last, dst);
 
 					return by_length(l, [&](auto l) { return launch_any_strided(m, l, ops, s, rows, p.forward); });
 				};
@@ -1352,7 +1362,7 @@ struct Any {
 					line_of(then.line) = decltype(line){ other[0], other[1], d1, d2, scale, 0 };
 					then.mid = others;
 
-					const auto ops = many(one, then, beside);
+					const auto ops = many(one, then, beside, last, dst);
 
 					return by_length(l, [&](auto l) { return launch_any_round(m, l, ops, s, rows); });
 				};
@@ -1379,7 +1389,7 @@ struct Any {
 
 			if (compose::Pass::SIDE == p.kind) {
 
-				const auto ops = many(AnySide{ { side[0], side[1], m.P[1], m.P[2], scale, 0 } }, AnySide{ { other[0], other[1], m.P[1], m.P[2], scale, 0 } }, beside);
+				const auto ops = many(AnySide{ { side[0], side[1], m.P[1], m.P[2], scale, 0 } }, AnySide{ { other[0], other[1], m.P[1], m.P[2], scale, 0 } }, beside, last, dst);
 
 				return cube_rows(m.W, [&](auto w) {
 
@@ -1496,16 +1506,30 @@ struct Any {
 #endif
 	}
 
-	bool run(const compose::Group& group, const cplx* src, cplx* dst, bool adds, cplx* work, const compose::Strip& strip = {}) const
+	bool run(const compose::Group& group, const cplx* src, cplx* dst, bool adds, cplx* work, const compose::Strip& strip = {}, const Last& last = {}) const
 	{
 		const size_t passes = plan.parts[(size_t)group.first].passes.size();
 
 		for (size_t which = 0; which < passes; which++)
-			if (!run(which, group, src, dst, adds, work, strip))
+			if (!run(which, group, src, dst, adds, work, strip, (which + 1 == passes) ? last : Last{}))
 				return false;
 
 		return true;
 	}
+
+#ifndef MRLANG_LINES_LIBRARY
+	/* Whether the last pass of the last group makes each value of the one image that is written
+	 * whole, in a kernel that has a solver's sums in its stores (`Ending`). */
+	bool sums(void) const
+	{
+		const compose::Part& part = plan.parts[(size_t)groups.back().first];
+		const compose::Pass& p = part.passes.back();
+		const bool line = ((compose::Pass::LINE == p.kind) && (2 != p.axis)) || (compose::Pass::ROUND == p.kind);
+
+		return (1 == plan.outputs) && !plan.clears && (0 == plan.writes) && (p.out == plan.output) && (0 == p.store.table.many)
+			&& (compose::Place::OUTPUT == p.store.array) && (line || ((compose::Pass::SIDE == p.kind) && !p.forward));
+	}
+#endif
 
 	size_t written(void) const { return (size_t)(plan.outputs * plan.output[0] * plan.output[1] * plan.output[2]); }
 
@@ -1753,6 +1777,13 @@ struct Any {
 
 			return ran(ok);
 		}
+
+		const Last last;
+#else
+		Ends* const ends = (!keep && sums()) ? ends_for(written()) : nullptr;
+		const Last last = last_of(ends, true, 0);
+
+		asked() = nullptr;	/* what was not taken is not for the next kernel either */
 #endif
 		cplx* const work = (cplx*)scratch(0, sizeof(cplx) * (size_t)std::max(held(), (int64_t)1));
 
@@ -1763,8 +1794,12 @@ struct Any {
 			return 3;
 
 		for (const compose::Group& group : groups)
-			ok = ok && run(group, src, dst, keep, work);
+			ok = ok && run(group, src, dst, keep, work, {}, (&group == &groups.back()) ? last : Last{});
 
+#ifndef MRLANG_LINES_LIBRARY
+		if (ok && (nullptr != ends))
+			ends->done = 1;
+#endif
 		return ran(ok);
 	}
 };

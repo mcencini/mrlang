@@ -1,6 +1,7 @@
 """Products put together from passes (compose.h, runtime/cuda/lines/any.cu)
 against every factor written out in double precision."""
 
+import ctypes
 import itertools
 import math
 import pathlib
@@ -12,7 +13,7 @@ import mrlang as mr
 import numpy as np
 import pytest
 import torch
-from mrlang import _apply, _composed
+from mrlang import _apply, _composed, _native
 from mrlang._algebra import Identity, _Block, _part, _Scale
 from mrlang._algebra import _plain as _as_plain
 from mrlang._lattice import Fold
@@ -581,12 +582,8 @@ def test_a_transform_takes_the_fold_beside_it(way, library, monkeypatch):
     lib, *_ = library
     card = lib._name.endswith("lines_on_host.so")
     coils, planes, short, long = 2, 6, (4, 2), (8, 6)
-    onto = torch.stack(
-        torch.meshgrid(
-            *(torch.arange(n) % k for n, k in zip(long, short)), indexing="ij"
-        ),
-        -1,
-    )
+    places = [torch.arange(n) % k for n, k in zip(long, short, strict=True)]
+    onto = torch.stack(torch.meshgrid(*places, indexing="ij"), -1)
     phases = torch.randn(*long, dtype=torch.complex64)
     maps = mr.Coils(
         torch.randn(coils, planes, *long, dtype=torch.complex64), (planes, *long)
@@ -606,6 +603,45 @@ def test_a_transform_takes_the_fold_beside_it(way, library, monkeypatch):
     assert _checked(0, lib, monkeypatch, factors=factors) is None
     made = _composed.composed(op, torch.device("cpu"))
     assert made.passes == coils * passes[0 if card else 1]
+
+
+@pytest.mark.parametrize("coils", [1, 3])
+@pytest.mark.parametrize("last", ["lines", "round", "volume"])
+def test_the_last_store_has_a_solvers_sums(last, coils, library, monkeypatch):
+    """``q = N p + lam p + rho G^H G p`` and the parts of ``<p, q>`` in one go on a card,
+    and nothing of it where the answer is added to an array."""
+    lib, *_ = library
+    if not lib._name.endswith("lines_on_host.so"):
+        pytest.skip("a processor's solvers have loops of their own")
+    monkeypatch.setattr(_composed, "_library", lambda device: _composed._entries(lib))
+    g = torch.Generator().manual_seed(coils)
+    cplx = lambda *n: torch.randn(n, dtype=torch.complex64, generator=g)  # noqa: E731
+    grid = (12, 128, 18) if last == "volume" else (6, 8, 10)
+    axes = {"lines": (1, 3), "round": (2,), "volume": (1, 2, 3)}[last]
+    maps = mr.Coils(cplx(coils, *grid), grid)
+    F, W = FFT((coils, *grid), axes), Multiply(cplx(*grid), (coils, *grid))
+    op = _Compose([maps.H, F.H, W, F, maps], simple=True)
+    made = _composed.composed(op, torch.device("cpu"))
+    assert made.passes == coils * {"lines": 3, "round": 1, "volume": 3}[last]
+    p, lam, rho, times = cplx(*grid), 0.3, 0.7, (1.0, 0.5, 2.0)
+    want = made._apply_native(p) + lam * p
+    for d, t in enumerate(times):
+        want += rho * t * (2 * p - p.roll(1, d) - p.roll(-1, d))
+    near = _native.Grid(3, grid, (grid[1] * grid[2], grid[2], 1), times)
+    parts = torch.zeros(7, dtype=torch.float64)
+    ends = _native.Ends(p=p.data_ptr(), parts=parts.data_ptr(), lam=lam)
+    ends.size, ends.count, ends.rho = p.numel(), len(parts), rho
+    ends.grid = ctypes.addressof(near)
+    lib.mrlang_lines_ends(ctypes.byref(ends))
+    q = made._apply_native(p)
+    assert ends.done == 1 and ends.knows == 1
+    assert (q - want).abs().max() < 1e-5 * want.abs().max()
+    sums = torch.vdot(p.flatten(), want.flatten()).real
+    assert float(parts.sum()) == pytest.approx(float(sums), rel=1e-5)
+    ends.done = 0
+    lib.mrlang_lines_ends(ctypes.byref(ends))
+    made._apply_native(p, q, add=True)
+    assert ends.done == 0
 
 
 #: Why a product may have no passes.

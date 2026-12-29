@@ -141,6 +141,10 @@ order of the images) and nothing about encodings.
 - **Coils that load one image** run at the same time on a card: blocks with the same places of all coils
   follow each other in a launch, so the image comes from the card's memory for the first and from its cache
   for the others.
+- **A solver's sums are in the last store** on a card, as in the kernels of a list: conjugate gradients'
+  `q = N p + lam p + rho G^H G p` and the parts of `<p, q>` are made where the last pass writes the image, so
+  the solver goes over it once less. The last pass has to write each value whole: one image, the coils
+  together, no samples that go back to their places there.
 - **Strips.** Where no pass mixes an axis, all passes can do some places of it before the next ones.
   On a processor a thread does that with as many places as its cache holds the arrays of. The arrays
   are then as small as a strip: 3.8 MiB for 18.8 of a coil image of 96 x 160 x 160 transformed along

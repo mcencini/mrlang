@@ -194,6 +194,49 @@ struct Side {
 	}
 };
 
+/* A store that is not the last at its place, or whose answer nobody asked a sum of. */
+struct Nothing {
+
+	MRLANG_DEVICE double operator()(const cplx*, cplx&) const { return 0.; }
+};
+
+/* The store that makes an answer whole: a solver's sums in it (`Ends`, lines.cuh).  `q`: where
+ * the answer begins. */
+struct Ending {
+
+	const Last& last;
+	cplx* q;
+	bool now;
+
+	MRLANG_DEVICE double operator()(const cplx* to, cplx& v) const { return now ? last((size_t)(to - q), v) : 0.; }
+	MRLANG_DEVICE void total(double sum, double* room, size_t block, unsigned tid, unsigned nthreads) const
+	{
+		if (now)
+			last.total(sum, room, block, tid, nthreads);
+	}
+};
+
+/* A pass whose stores end like that. */
+template <class Op>
+struct Finishing {
+
+	const Op& f;
+	Ending end;
+
+	MRLANG_DEVICE cplx load(size_t g, unsigned line, unsigned row, unsigned col) const { return f.load(g, line, row, col); }
+	MRLANG_DEVICE double store(size_t, cplx v, unsigned line, unsigned row, unsigned col) const { return f.store_then(v, line, row, col, end); }
+	MRLANG_DEVICE const Ending& last(void) const { return end; }
+};
+
+template <class Op>
+struct asks<Finishing<Op>> : asks<Op> {};
+
+template <bool LOADS, class Op, class Run>
+MRLANG_DEVICE void settled(const Finishing<Op>& op, const Run& run)
+{
+	settled<LOADS>(op.f, [&](const auto& f) { run(Finishing<std::decay_t<decltype(f)>>{ f, op.end }); });
+}
+
 /* A transform along axis AX of an image.  Places are counted over lines of the transform's
  * length, whatever part of them is kept. */
 template <int AX>
@@ -232,24 +275,36 @@ struct AnyLine {
 		return in.w(in.p[in.at(a, b, c) + item * in.image], item, a, b, c);
 	}
 
-	/* `weigh(list, value, item, place)`: how the weights are put on. */
-	template <class Weigh>
-	MRLANG_DEVICE void given(cplx v, unsigned a, unsigned b, unsigned c, const Weigh& weigh) const
+	/* `weigh(list, value, item, place)`: how the weights are put on; `end`: what is done with
+	 * what is written, and gives a part of a sum (`Ending`). */
+	template <class Weigh, class End>
+	MRLANG_DEVICE double given(cplx v, unsigned a, unsigned b, unsigned c, const Weigh& weigh, const End& end) const
 	{
 		unsigned& j = (0 == AX) ? a : (1 == AX) ? b : c;
 
 		j -= out.from;
 
 		if (j >= out.n)
-			return;
+			return 0.;
 
 		v = cmul(weigh(out.w, v, item, a, b, c), scale);
 		cplx* const to = out.p + out.at(a, b, c) + item * out.image;
-		*to = out.adds ? cadd(*to, v) : v;
+
+		v = out.adds ? cadd(*to, v) : v;
+
+		const double sum = end(to, v);
+
+		*to = v;
+		return sum;
 	}
 
 	static MRLANG_DEVICE cplx any(const List& w, cplx v, unsigned item, unsigned a, unsigned b, unsigned c) { return w(v, item, a, b, c); }
-	MRLANG_DEVICE void put(cplx v, unsigned a, unsigned b, unsigned c) const { given(v, a, b, c, any); }
+	MRLANG_DEVICE void put(cplx v, unsigned a, unsigned b, unsigned c) const { given(v, a, b, c, any, Nothing{}); }
+	template <class End>
+	MRLANG_DEVICE double store_then(cplx v, unsigned line, unsigned row, unsigned col, const End& end) const
+	{
+		return given(v, (1 == AX) ? row : line, (1 == AX) ? line : row, col, any, end);
+	}
 
 	/* A pass has one image, so the steps to the next of a group are those to the next item:
 	 * where it lies is found from its number, and takes no register for every pointer. */
@@ -311,7 +366,12 @@ struct KnownLine {
 	}
 	MRLANG_DEVICE void store(size_t, cplx v, unsigned line, unsigned row, unsigned col) const
 	{
-		f.given(v, (1 == AX) ? row : line, (1 == AX) ? line : row, col, once);
+		store_then(v, line, row, col, Nothing{});
+	}
+	template <class End>
+	MRLANG_DEVICE double store_then(cplx v, unsigned line, unsigned row, unsigned col, const End& end) const
+	{
+		return f.given(v, (1 == AX) ? row : line, (1 == AX) ? line : row, col, once, end);
 	}
 };
 
@@ -378,6 +438,8 @@ struct AnyGathering {
 
 	MRLANG_DEVICE cplx load(size_t g, unsigned j, unsigned row, unsigned col) const { return line.load(g, j, row, col); }
 	MRLANG_DEVICE void store(size_t g, cplx v, unsigned j, unsigned row, unsigned col) const { line.store(g, v, j, row, col); }
+	template <class End>
+	MRLANG_DEVICE double store_then(cplx v, unsigned j, unsigned row, unsigned col, const End& end) const { return line.store_then(v, j, row, col, end); }
 
 	void beside(const AnyGathering& b) { line.beside(b.line); }
 	MRLANG_DEVICE void go(const AnyGathering& b, size_t i) { line.go(b.line, i); }
@@ -457,6 +519,13 @@ struct Gathers {
 		return { there ? sum.x : 0.f, there ? sum.y : 0.f };
 	}
 
+	/* No solver's sums here: with them the loop over the samples spills 1.6 KiB. */
+	template <class End>
+	MRLANG_DEVICE double store_then(cplx v, unsigned line, unsigned row, unsigned col, const End&) const
+	{
+		store(0, v, line, row, col);
+		return 0.;
+	}
 	MRLANG_DEVICE void store(size_t, cplx v, unsigned line, unsigned row, unsigned col) const
 	{
 		unsigned a = (1 == AX) ? row : line, b = (1 == AX) ? line : row, c = col;
@@ -1045,7 +1114,7 @@ struct KnownStepping {
 
 /* `turned_block` of lines.cuh with the ways that weights are stored asked outside the loops. */
 template <int AX, class Line, class L>
-MRLANG_DEVICE void any_round_block(const Geom& m, L l, const cplx* table, const AnyRound<AX, Line>& op, unsigned T, cplx* smem,
+MRLANG_DEVICE void any_round_block(const Geom& m, L l, const cplx* table, const AnyRound<AX, Line>& op, const Ending& end, unsigned T, cplx* smem,
 		size_t bx, size_t by, unsigned tid, unsigned nthreads)
 {
 	const Row Q = row_across(T);
@@ -1095,12 +1164,16 @@ MRLANG_DEVICE void any_round_block(const Geom& m, L l, const cplx* table, const 
 		inverse(tile, Q, T, l, turns, filled, tid, nthreads);
 	}
 
+	double sum = 0.;
+
 	settled<false>(op.line, [&](const auto& line) {
 
 		for (Walk w(T, tid, nthreads); w.row < m.n_out; w.next())
 			if (w.col < live)
-				line.store(0, signed_at(tile[(size_t)w.row * Q + w.col], w.row, m.centred), w.row, row, x0 + w.col);
+				sum += line.store_then(signed_at(tile[(size_t)w.row * Q + w.col], w.row, m.centred), w.row, row, x0 + w.col, end);
 	});
+
+	end.total(sum, reinterpret_cast<double*>(smem), bx + by * ((m.nx + T - 1) / T), tid, nthreads);
 }
 
 /* `Across` for R images in the innermost pass, or any number (0).
@@ -1341,6 +1414,10 @@ struct Many {
 
 	Op a, b;	/* the first two */
 	unsigned items, coils;	/* `coils` write to one image, one after the other in a block */
+	Last last;		/* what a solver wants of the store of the last coil, */
+	cplx* q = nullptr;	/* whose answer begins here */
+
+	MRLANG_DEVICE Ending end(unsigned coil) const { return { last, q, (nullptr != last.p) && (coil + 1 == coils) }; }
 
 	Many(Op first, Op second, unsigned items, unsigned coils) : a(first), b(second), items(items), coils(coils) { a.beside(b); }
 
@@ -1389,7 +1466,9 @@ __global__ MRLANG_ANY_REGISTERS(Op, L) void any_strided_kernel(Geom m, L l, cons
 		if (c > 0)
 			__syncthreads();
 
-		strided_block(m, l, table, ops.item(mine.item + (size_t)c * ops.items), 0 != fwd, T, reinterpret_cast<cplx*>(smem),
+		const Op op = ops.item(mine.item + (size_t)c * ops.items);
+
+		strided_block(m, l, table, Finishing<Op>{ op, ops.end(c) }, 0 != fwd, T, reinterpret_cast<cplx*>(smem),
 				mine.x, blockIdx.y, threadIdx.x, blockDim.x);
 	}
 }
@@ -1405,7 +1484,7 @@ __global__ MRLANG_ANY_REGISTERS(Weighing, L) void any_round_kernel(Geom m, L l, 
 		if (c > 0)
 			__syncthreads();
 
-		any_round_block(m, l, table, ops.item(mine.item + (size_t)c * ops.items), T, reinterpret_cast<cplx*>(smem),
+		any_round_block(m, l, table, ops.item(mine.item + (size_t)c * ops.items), ops.end(c), T, reinterpret_cast<cplx*>(smem),
 				mine.x, blockIdx.y, threadIdx.x, blockDim.x);
 	}
 }
@@ -1527,6 +1606,8 @@ struct AnySide {
 
 	MRLANG_DEVICE cplx load(size_t, unsigned plane, unsigned row, unsigned x) const { return cmul(line.take(plane, row, x), line.scale); }
 	MRLANG_DEVICE void store(size_t, cplx v, unsigned plane, unsigned row, unsigned x) const { line.put(v, plane, row, x); }
+	template <class End>
+	MRLANG_DEVICE double store_then(cplx v, unsigned plane, unsigned row, unsigned x, const End& end) const { return line.store_then(v, plane, row, x, end); }
 
 	/* The volume between the trips. */
 	template <bool FORWARD>
@@ -1546,6 +1627,8 @@ struct KnownSide {
 
 	MRLANG_DEVICE cplx load(size_t g, unsigned plane, unsigned row, unsigned x) const { return cmul(line.load(g, plane, row, x), line.f.scale); }
 	MRLANG_DEVICE void store(size_t g, cplx v, unsigned plane, unsigned row, unsigned x) const { line.store(g, v, plane, row, x); }
+	template <class End>
+	MRLANG_DEVICE double store_then(cplx v, unsigned plane, unsigned row, unsigned x, const End& end) const { return line.store_then(v, plane, row, x, end); }
 };
 
 template <bool LOADS, class Run>
@@ -1569,7 +1652,7 @@ __global__ MRLANG_REGISTERS(Heavy) void any_side_kernel(Cube m, const cplx* tabl
 
 		const AnySide op = ops.item(mine.item + (size_t)c * ops.items);
 
-		cube_side<W, FORWARD>(m, table, along, op, op.template between<FORWARD>(), reinterpret_cast<cplx*>(smem),
+		cube_side<W, FORWARD>(m, table, along, Finishing<AnySide>{ op, ops.end(c) }, op.template between<FORWARD>(), reinterpret_cast<cplx*>(smem),
 				mine.x, blockIdx.y, threadIdx.x, blockDim.x);
 	}
 }

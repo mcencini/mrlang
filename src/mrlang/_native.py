@@ -22,7 +22,7 @@ from typing import NamedTuple
 
 import torch
 
-from . import _apply, _call, _items, _lattice, _priors, _runtime, _stream
+from . import _apply, _call, _composed, _items, _lattice, _priors, _runtime, _stream
 from ._algebra import Identity, Zero, _Block, _Scale
 from ._autograd import plain
 from ._field import Strained
@@ -447,6 +447,13 @@ class Program:
             _apply._check_precision(op, self.pool.dtype)
             if getattr(op, "_into", False):  # writes where the loop wants it
                 self.direct.add(len(self.steps))
+            alone = (x, y) == (INPUT, OUTPUT) and self.pool.dtype == torch.complex64
+            if (
+                alone
+                and self.device.type == "cuda"
+                and isinstance(op, _composed.Composed)
+            ):
+                self.ends = Ends()  # the last pass may have a solver's sums
             self._host(op._apply_native, x, y, repr(op), op)
         else:
             self._kernel(step, x, y)

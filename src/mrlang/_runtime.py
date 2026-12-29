@@ -1394,6 +1394,14 @@ def lines_ends(ends):
         raise RuntimeError("more than one kernel ran where a solver's sum was taken")
 
 
+def passes_end(lib) -> bool:
+    """Tells passes put together (``_composed.Composed``) what ``lines_ends`` asks for,
+    if it does."""
+    if _ENDS_ASKED is not None:
+        lib.mrlang_lines_ends(ctypes.byref(_ENDS_ASKED))
+    return _ENDS_ASKED is not None
+
+
 class _Way(ctypes.Structure):
     """A form in one library.  Mirrors ``Way`` in runtime/common/lines.h."""
 
