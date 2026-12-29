@@ -92,9 +92,9 @@ template <class T, bool SURE> struct Best {
     return best > T(0) ? std::sqrt(best) : T(0);
   }
   __device__ __forceinline__ bool may(T v) const { return v >= best; }
-  __device__ __forceinline__ void take(T v, int64_t at, const int32_t *order) {
+  __device__ __forceinline__ void take(T v, int32_t at, const int32_t *order) {
     if (v > best || (v == best && order[at] < order[place]))
-      best = v, place = int32_t(at);
+      best = v, place = at;
   }
 };
 
@@ -109,9 +109,9 @@ template <class T> struct Best<T, false> {
     return best > T(0) ? std::sqrt(best) : T(0);
   }
   __device__ __forceinline__ bool may(T v) const { return v >= least; }
-  __device__ __forceinline__ void take(T v, int64_t at, const int32_t *) {
+  __device__ __forceinline__ void take(T v, int32_t at, const int32_t *) {
     if (v > best) {
-      other = best, best = v, place = int32_t(at);
+      other = best, best = v, place = at;
       const T r = root() - margin;
       least = r > T(0) ? r * r : T(0);
     } else if (v > other) {
@@ -133,10 +133,10 @@ template <class T, class Score> struct Among {
       : found(found), score(score), place(found.place) {}
   __device__ __forceinline__ T root() const { return found.root(); }
   __device__ __forceinline__ bool may(T v) const { return v >= found.least; }
-  __device__ __forceinline__ void take(T, int64_t at, const int32_t *order) {
+  __device__ __forceinline__ void take(T, int32_t at, const int32_t *order) {
     const auto v = score(at);
     if (v > best || (v == best && order[at] < order[place]))
-      best = v, place = int32_t(at);
+      best = v, place = at;
   }
 };
 
@@ -177,7 +177,7 @@ template <int PARTS, class V, class B> struct Search {
       const T v = s.template score<PARTS>(d);
       if (rows) {
         if (b.may(v))
-          b.take(v, from + a, c.order);
+          b.take(v, int32_t(from + a), c.order);
       } else {
         const T least = needed(cosine[from + a], sine[from + a]);
         in |= uint64_t(least <= T(0) || v >= least * least) << a;
@@ -232,6 +232,14 @@ inline __host__ __device__ bool all_of_them(const Table &t, const Cones<T> &c) {
     return t.turns_row > 0;
   return c.groups * GROUP <= int64_t(c.parts == 2 ? 10000 : 9000) * c.K;
 }
+/// The same for images in double precision, of which one voxel a thread is
+/// looked at: by the search 1.3 times faster at 5,000 real rows of 5 numbers
+/// and 2.5 times at 37,000.  That makes them level at 2,000.
+inline __host__ __device__ bool all_of_them(const Table &t, const Twice &c) {
+  if (t.turns_row)
+    return t.turns_row > 0;
+  return c.cones.groups * GROUP <= int64_t(400) * c.cones.K;
+}
 
 /// Scores all rows for the voxels `s` of a thread, of a block of T.  `stage`:
 /// shared memory for `room` numbers, or none of it.
@@ -264,9 +272,10 @@ __device__ __forceinline__ void every(const Cones<R> &c, R *stage, int room,
         value[v] = s[v].template score<PARTS>(d), found |= b[v].may(value[v]);
       if (!found)
         continue;
+      const int32_t at = int32_t(start + a);
 #pragma unroll
       for (int v = 0; v < V; ++v)
-        b[v].take(value[v], start + a, c.order);
+        b[v].take(value[v], at, c.order);
     }
   }
 }
@@ -356,7 +365,7 @@ __device__ __forceinline__ float doubles(const Twice &t, bool all, bool cones,
     const float *d = c.rows;
     for (int64_t at = 0; at < c.groups * GROUP; ++at, d += c.n)
       if (best.may(s[0].template score<PARTS>(d)))
-        best.take(0, at, c.order);
+        best.take(0, int32_t(at), c.order);
   }
   return float(c.order[best.place]);
 }

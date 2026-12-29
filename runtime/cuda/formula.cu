@@ -751,7 +751,7 @@ bool launched_doubles(const Card &q, const Table &t, cudaStream_t stream) {
   const int room = BLOCK + (holds_voxels(t, q.registers) ? DOUBLES * t.inputs : 0);
   const auto run = [&](auto shape) {
     constexpr int SHAPE = decltype(shape)::value;
-    if (all_of_them(t, Twice(t).cones))
+    if (all_of_them(t, Twice(t)))
       launch_with<DOUBLES, 1, of_signals(0, SHAPE, true), ANY>(q, room, stream);
     else
       launch_with<DOUBLES, 1, of_signals(0, SHAPE, false), ANY>(q, room, stream);
