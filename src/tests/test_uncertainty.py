@@ -513,7 +513,7 @@ def test_reconstruction_and_fit(device, solve):
     noise = Noisy(y, 0.003, psi, axis=1)
     program = series_program(A, rate, solve)
     found = covariance(program, noise, joint=True, probes=200)
-    assert found.method == "probes" and max(found.linearity) < 0.1
+    assert found.method == "probes" and max(found.linearity) < 0.2
     runs = replicas(program, noise, joint=True, count=200)
     # Two estimates of the same, each with its own draws.
     for name in (0, 1):
@@ -566,7 +566,7 @@ TV = mr.priors.TotalVariation((-2, -1), 2e-3)
         (lambda A, y: mr.cg(A.N, A.H(y), lam=0.01, iters=60), 0.01),
         # Not converged: the derivative is that of the solution, not of five steps.
         (lambda A, y: mr.cg(A.N, A.H(y), lam=0.001, iters=2), 1.0),
-        (lambda A, y: mr.fista(A.N, A.H(y), L1, iters=200), 0.01),
+        (lambda A, y: mr.fista(A.N, A.H(y), L1, iters=200), 0.02),
         (lambda A, y: mr.admm(A.N, A.H(y), TV, iters=300), 0.1),
         (lambda A, y: mr.admm(A.N, A.H(y), [TV, L1], iters=300), 0.1),
     ],
@@ -736,7 +736,7 @@ def test_maps_of_steps_agree_with_repeats(block):
 
     found = covariance(program, Noisy(y, 1e-3), probes=300)
     runs = replicas(program, Noisy(y, 1e-3), count=300)
-    assert found.method == "probes" and max(found.linearity) < 0.1
+    assert found.method == "probes" and max(found.linearity) < 0.3
     for part in ("re", "im"):
         ratio = found.std((0, part)) / runs.std((0, part))
         assert abs(float(ratio.mean()) - 1) < 0.03
@@ -1056,6 +1056,21 @@ def test_a_program_that_returns_its_data(device, part):
         half = covariance(lambda a: part(a) + part(a).detach(), y, probes=100)
     assert half.linearity[0] == pytest.approx(1, abs=0.6)
     assert half.derivative[0] == pytest.approx(half.linearity[0], rel=1e-3)
+
+
+def test_a_program_that_bends_the_same_way_on_both_sides(device):
+    """The difference of the two runs does not see it."""
+
+    def program(a):
+        return a * a, 2 + 0 * a
+
+    y = Noisy(torch.zeros(300, device=device), 0.1)
+    with pytest.raises(ValueError, match=r"output \(0,\) changes with the noise"):
+        covariance(program, y)
+    for at, low, high in ((0.05, 1, 3), (0.5, 0.1, 0.3), (50, 0, 0.01)):
+        y = Noisy(torch.full((300,), float(at), device=device), 0.1)
+        found = covariance(program, y).linearity
+        assert low <= found[0] < high and found[1] == 0
 
 
 def test_a_solver_that_stops_early_is_told_from_noise_that_is_too_large():

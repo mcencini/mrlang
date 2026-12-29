@@ -1317,6 +1317,7 @@ int main() {
 """
 
 
+@pytest.mark.skipif(card_on_host.COMPILER is None, reason="no g++")
 def test_passes_that_share_an_axis_are_one_trip(tmp_path):
     """A thread takes some places of an axis through all passes that leave it alone."""
     (tmp_path / "stages.cpp").write_text(STAGES)
