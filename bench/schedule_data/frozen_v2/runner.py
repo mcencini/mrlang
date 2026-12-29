@@ -280,12 +280,14 @@ class Row:
 
     def route(self, name: str, run, x):
         """Three readings of its peak, and its image."""
-        seen = []
+        seen, at = [], []
         for _ in range(3):
-            y = None
+            y, a = None, time.time()
             y, most = self.st._peak(run, x, self.card)
+            at.append([a, time.time()])
             seen.append(0 if most is None else most)
         self.routes[name] = dict(ms=[], peak_bytes=seen, errors=[], max_abs=0.0, worst=[])
+        self.routes[name] |= dict(ms_at=[], peak_at=at)  # when, to hold against others
         self.runs[name] = run
         return y
 
@@ -297,12 +299,13 @@ class Row:
             for name in turn:
                 run = self.runs[name]
                 self.sync()
-                a = time.perf_counter_ns()
+                at, a = time.time(), time.perf_counter_ns()
                 y = run(x)
                 self.sync()
                 ms = (time.perf_counter_ns() - a) / 1e6
                 if k >= WARM:
                     self.routes[name]["ms"].append(ms)
+                    self.routes[name]["ms_at"].append(at)
                     self.note(name, y)
                 del y
 
@@ -686,6 +689,12 @@ class Card:
         self.ok(ask(self.at, ctypes.byref(many), some))
         return {p.pid: -1 if p.used >= 2**63 else p.used for p in some[: many.value]}
 
+    def name(self, pid: int) -> str:
+        text = ctypes.create_string_buffer(256)
+        if self.nv.nvmlSystemGetProcessName(pid, text, 256):
+            return ""
+        return Path(text.value.decode(errors="replace")).name
+
     def feels(self) -> dict:
         """MHz of the processor and the memory, degrees, watts and why it holds back."""
         nv, v, w = self.nv, ctypes.c_uint(), ctypes.c_ulonglong()
@@ -705,42 +714,60 @@ class Card:
 class Watch(threading.Thread):
     """Looks four times a second who else is on the card, once a second how it feels."""
 
-    #: Another process that is gone within SHORT seconds and took no more than LITTLE bytes
-    #: did not get to compute: a service of the system starts, fails and leaves like that.
-    SHORT, LITTLE = 2.0, 300 << 20
-
-    def __init__(self, card: Card, own: int) -> None:
+    def __init__(self, card: Card, own: int, service: str | None) -> None:
         super().__init__(daemon=True)
         self.card, self.own, self.end = card, own, threading.Event()
-        self.seen, self.felt = {}, []
+        self.service, self.seen, self.felt = service, {}, []
 
     def run(self) -> None:
-        k = 0
+        k, before = 0, time.time()
         while not self.end.wait(0.25):
-            now = time.time()
-            for pid, used in self.card.processes().items():
+            now, there = time.time(), self.card.processes()
+            for pid, used in there.items():
                 if pid != self.own:
-                    first, _, most = self.seen.get(pid, (now, now, 0))
-                    self.seen[pid] = first, now, max(most, used)
+                    if pid not in self.seen:
+                        known = self.service and self.service == self.card.name(pid)
+                        new = dict(since=before, until=None, readings=0, bytes=0)
+                        self.seen[pid] = new | dict(service=bool(known))
+                    o = self.seen[pid]
+                    o.update(readings=o["readings"] + 1, bytes=max(o["bytes"], used))
+                    o["until"] = None
+            for pid, o in self.seen.items():
+                if pid not in there and o["until"] is None:
+                    o["until"] = now
             if k % 4 == 0:
                 self.felt.append(self.card.feels())
-            k += 1
+            k, before = k + 1, now
 
     def told(self) -> dict:
+        """``others``: each that was seen, from the last look before it to the first one
+        after it; ``service``: whether it is the one that was named beforehand."""
         self.end.set()
         self.join()
         spans = {}
         for name in ("sm_mhz", "memory_mhz", "degrees", "milliwatts"):
             seen = [f[name] for f in self.felt if f[name] is not None]
             spans[name] = [min(seen), statistics.median(seen), max(seen)] if seen else None
-        others = [
-            dict(at=a, seconds=b - a, bytes=used, short=b - a <= self.SHORT)
-            for a, b, used in self.seen.values()
-        ]
-        for o in others:
-            o["short"] = o["short"] and 0 <= o["bytes"] <= self.LITTLE
         reasons = sorted({f["throttle"] for f in self.felt if f["throttle"] is not None})
-        return dict(card=spans, throttle=reasons, others=others)
+        return dict(card=spans, throttle=reasons, others=list(self.seen.values()))
+
+
+def overlaps(row: dict) -> dict:
+    """How many of a route's nine times and three peaks another process may have touched,
+    and whether the ordinary call's first run and trials."""
+    others = row["watch"].get("others", [])
+    spans = [(o["since"], o["until"] or math.inf) for o in others]
+    met = lambda a, b: any(a <= t and s <= b for s, t in spans)  # noqa: E731
+    out = {}
+    for name, r in row.get("routes", {}).items():
+        times = zip(r["ms_at"], r["ms"], strict=False)
+        ms = [k for k, (a, t) in enumerate(times) if met(a, a + t / 1e3)]
+        peaks = [k for k, at in enumerate(r["peak_at"]) if met(*at)]
+        if ms or peaks:
+            out[name] = dict(ms=ms, peaks=peaks)
+    p = row.get("phases", {})
+    chose = "first call" in p and "warm call" in p
+    return dict(routes=out, choice=chose and met(p["first call"], p["warm call"]))
 
 
 @contextmanager
@@ -770,7 +797,7 @@ def one(args, given: dict, card: Card | None) -> dict:
         a = time.time()
         with open(f"{d}/log", "w+") as log:
             p, late = subprocess.Popen(ask, env=env, stdout=log, stderr=log), None
-            watch = Watch(card, p.pid) if card else None
+            watch = Watch(card, p.pid, args.service) if card else None
             if watch:
                 watch.start()
             begun = Path(files["begun"])
@@ -794,10 +821,8 @@ def one(args, given: dict, card: Card | None) -> dict:
         row |= dict(process_s=process_s, began_at=a, waited_s=a - asked)
         row["watch"] = watch.told() if watch else {}
         others = row["watch"].get("others", [])
-        for o in others:  # in which step of the row it came
-            steps = row.get("phases", {}).items()
-            o["step"] = max((t, n) for n, t in [("start", 0), *steps] if t <= o["at"])[1]
-        return row | dict(contaminated=any(not o["short"] for o in others))
+        row["touched"] = overlaps(row)
+        return row | dict(contaminated=bool(others))
 
 
 def said(row: dict) -> str:
@@ -837,6 +862,7 @@ def main() -> None:
     p.add_argument("--device", default="cuda", choices=("cuda", "cpu"))
     p.add_argument("--of", default="A40", help="whose blocks of the manifest")
     p.add_argument("--lock", type=Path, help="held for each row")
+    p.add_argument("--service", help="a program of the system that comes and goes")
     p.add_argument("--no-retirement", action="store_true")
     args = p.parse_args()
     if args.row:
@@ -890,7 +916,7 @@ def main() -> None:
             row = one(args, given, card)
             with args.out.open("a") as f:
                 f.write(json.dumps(finite(row), allow_nan=False) + "\n")
-            other = "  ANOTHER PROCESS" if row["contaminated"] else ""
+            other = f"  ANOTHER: {row['touched']}" if row["contaminated"] else ""
             print(f"{said(row)}{other}  [{row['process_s']:.0f} s]", flush=True)
     print(f"{time.time() - whole:.0f} s")
 
