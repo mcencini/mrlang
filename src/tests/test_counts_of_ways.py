@@ -14,6 +14,8 @@ import card_on_host
 import pytest
 import torch
 from mrlang import _composed
+from mrlang._coils import CoilKernels as Kernels
+from mrlang._coils import Made
 from mrlang._linop import _Compose
 from test_every_way import ASKED, CARD, FAMILIES, FIRST, LAST, Draw
 
@@ -46,17 +48,27 @@ def _tensors(held) -> list[torch.Tensor]:
     return found
 
 
-def touched(lib, way, x, y) -> tuple[int | None, int]:
-    """Bytes that the launches of a way touch, without the transforms' own tables, and
-    those of the working memory.  What planes keep in the cache is not counted."""
+def _matrices(factors: list) -> set[int]:
+    """Where those lie that turn a coil's k-space kernel into its map: a few KiB for all
+    coils, tables of a transform like its own."""
+    kernels = [f for f in (getattr(f, "op", f) for f in factors) if type(f) is Kernels]
+    return {m.data_ptr() for f in kernels for m in Made(f).by}
+
+
+def touched(lib, way, x, y, tables: set[int]) -> tuple[int | None, int]:
+    """Bytes that the launches of a way touch, without the transforms' own ``tables``,
+    and those of the working memory.  What planes keep in the cache is not counted."""
     lib.mrlang_lines_release()  # else it is not seen how much is allocated
     lib.count_forget()
     known = {}
     for t in [x, y, *_tensors(way._held)]:
         s = t.untyped_storage()
         known.setdefault(s.data_ptr(), s.nbytes())
+    skipped = set()
     for at, size in known.items():
-        assert lib.count_array(ctypes.c_void_p(at), ctypes.c_size_t(size)) >= 0
+        array = lib.count_array(ctypes.c_void_p(at), ctypes.c_size_t(size))
+        assert array >= 0
+        skipped |= {array} if at in tables else set()
     way._apply_native(x, y)
     launches = min(lib.card_ran((ctypes.c_int * 3)()), 4095) + 1
     arrays = range(lib.count_arrays())
@@ -65,6 +77,7 @@ def touched(lib, way, x, y) -> tuple[int | None, int]:
     mine = [a for a in arrays if a < len(known) or lib.count_bytes(a) == work > 0]
     if len(mine) > len(known) + 1:  # a table of a transform is as large as the work
         return None, 0
+    mine = [a for a in mine if a not in skipped]
     sides = [(k, a, w) for k in range(launches) for a in mine for w in (0, 1)]
     return sum(lib.count_touched(*s) for s in sides), lib.mrlang_lines_held_bytes()
 
@@ -86,7 +99,7 @@ def test_a_way_moves_and_holds_what_it_says(kind, library, monkeypatch):
                 continue
             assert name.split(" / ")[-1].split()[0] in CARD
             y = torch.empty(op.oshape, dtype=torch.complex64)
-            seen, held = touched(library, way, x, y)
+            seen, held = touched(library, way, x, y, _matrices(factors))
             if seen is None:
                 continue
             said = sum(p.moved for p in passes)

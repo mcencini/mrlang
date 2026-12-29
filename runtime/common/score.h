@@ -162,9 +162,9 @@ inline Side side(const compose::Place &at, const compose::Place *next, const Rea
   }
   for (size_t k = 0; k < at.weights.size(); ++k) {
     const compose::Weight &w = at.weights[k];
-    const bool same = next && next->weights[k].data == w.data;
-    const double bytes = double(compose::bytes_of(w.number)) * double(w.step ? images : 1) *
-                         (w.half < 0 ? n.of(w.s) : n.of(w.s) / double(w.kernel.of[size_t(axis)]) * double(w.kernel.m[size_t(axis)]));
+    const bool same = next && next->weights[k].data == w.data && (w.half < 0 || inside); // each part its own
+    const double places = w.half < 0 ? n.of(w.s) : entries(compose::half_of(w.kernel, n.box, axis)),
+                 bytes = double(compose::bytes_of(w.number)) * double(w.step ? images : 1) * places;
     found.take(fresh(seen, w.data, bytes), all, same ? 1 : all); // there and back by the same numbers: once
   }
   return found;
@@ -329,8 +329,7 @@ inline counts::Pass laid(const compose::Pass &p) {
   for (const compose::Place *at : {&p.load, &p.store})
     for (const compose::Weight &w : at->weights)
       if (w.made() && w.lays) {
-        Triple box = at == &p.load ? p.in : p.out;
-        box[size_t(p.axis)] = w.kernel.m[size_t(p.axis)];
+        const Triple box = compose::half_of(w.kernel, at == &p.load ? p.in : p.out, p.axis);
         c.moved = c.flight = 8 * (entries(box) + entries(w.kernel.m));
         c.points = entries(box) * double(w.kernel.m[2]);
       }

@@ -256,6 +256,14 @@ template <class What> void written_by(const Pass &p, const What &what) {
         what(p.store.image + c * p.store.step + k * p.store.row.step);
 }
 
+/// Of a kernel for the places `n` that is taken along all axes but `axis`: its samples there, and
+/// one place along those that it does not vary with.
+inline Triple half_of(const Kernel &kernel, Triple n, int axis) {
+  for (size_t d = 0; d < 2; ++d)
+    n[d] = int(d) == axis ? kernel.m[d] : kernel.by[d] ? n[d] : 1;
+  return n;
+}
+
 /// Whether weights are made where they are used: some of these, of a side, or of a pass.
 inline bool makes(const std::vector<Weight> &w) {
   return std::any_of(w.begin(), w.end(), [](const Weight &v) { return v.made(); });
@@ -2050,10 +2058,8 @@ struct Maker {
                 return k.data == w.data && k.kernel == w.kernel && k.axis == p.axis && k.n == n;
               });
               if (h == known.end()) {
-                Triple box = n;
-                box[size_t(p.axis)] = w.kernel.m[size_t(p.axis)];
                 h = known.insert(h, {w.data, w.kernel, p.axis, n, int(arrays->size())});
-                arrays->push_back({box, 1, 0});
+                arrays->push_back({half_of(w.kernel, n, p.axis), 1, 0});
                 lives->push_back({int64_t(s), 0});
                 w.lays = true;
               }

@@ -1974,7 +1974,7 @@ struct Any {
 		for (size_t d = 0; d < 3; d++) {
 
 			e.m[d] = (unsigned)w.kernel.m[d];
-			e.n[d] = (unsigned)n[d];
+			e.n[d] = ((nullptr == w.kernel.by[d]) && (d < 2)) ? 1 : (unsigned)n[d]; /* `half_of` */
 			e.by[d] = (nullptr == w.kernel.by[d]) ? nullptr : (const cplx*)w.kernel.by[d] + w.kernel.from[d] * w.kernel.m[d];
 		}
 
@@ -1989,7 +1989,7 @@ struct Any {
 		const compose::Triple& n = compose::makes(p.load) ? p.in : p.out;
 		const Expansion e = expansion(w, n);
 
-		return { work + part.arrays[(size_t)w.half].offset, e.by[AX], e.m[AX], e.n[AX], e.n[1 - AX], e.n[2], (w.number & 1u) };
+		return { work + part.arrays[(size_t)w.half].offset, e.by[AX], e.m[AX], (unsigned)n[AX], e.n[1 - AX], e.n[2], (w.number & 1u) };
 	}
 
 	/* The weights of passes `which` to `which + n` of a group along the axes that are not theirs. */

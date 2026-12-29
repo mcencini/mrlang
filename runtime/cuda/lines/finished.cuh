@@ -118,13 +118,15 @@ struct Halved {
 	const cplx* half;
 	const cplx* by;		/* the matrix of the pass' axis: rows for the places of the image that it has */
 	unsigned m, n;		/* samples and places along it */
-	unsigned rows, columns;	/* places along the other outer axis, and along x */
+	unsigned rows, columns;	/* places along the other outer axis, one if all are the same, and along x */
 	unsigned conj;
 
 	/* Row b of the other axis, column c, sample k. */
 	MRLANG_DEVICE cplx operator()(unsigned b, unsigned c, unsigned k) const
 	{
-		return half[((0 == AX) ? (size_t)k * rows + b : (size_t)b * m + k) * columns + c];
+		const size_t row = (rows > 1) ? b : 0;
+
+		return half[((0 == AX) ? k * rows + row : row * m + k) * columns + c];
 	}
 	MRLANG_DEVICE cplx way(cplx w) const { return { w.x, (0 != conj) ? -w.y : w.y }; }
 
