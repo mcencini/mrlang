@@ -348,3 +348,32 @@ def test_nested_tangent_and_reverse(kind, mode, record):
     torch.testing.assert_close(t, along.to(t), atol=5e-5, rtol=3e-4)
     for result, ref in zip((*reverse, *forward), want * 2, strict=True):
         torch.testing.assert_close(result, ref.to(result), atol=5e-5, rtol=3e-4)
+
+
+@pytest.mark.parametrize("shifted", [True, False])
+def test_curvature_with_a_real_right_hand_side(shifted):
+    """A complex operator makes the solution complex, and the gradient of a real right
+    hand side stays real, once and twice, with a shift that is a tensor or a number."""
+    maps = cplx(3, 4, 4, seed=4)
+    b, c, v = cplx(4, 4, seed=9).real, cplx(4, 4, seed=7), cplx(4, 4, seed=3).real
+    lam = torch.tensor(0.7) if shifted else 0.7
+    normal = system(maps, "maps", False)
+
+    def found(solve):
+        rhs = b.clone().requires_grad_()
+        x = solve(rhs)
+        loss = (c.conj() * x).real.sum().square() + x.abs().square().sum()
+        (g,) = torch.autograd.grad(loss, rhs, create_graph=True)
+        (h,) = torch.autograd.grad((g * v).sum(), rhs)
+        return g.detach(), h
+
+    if shifted:
+        lam.requires_grad_()
+    got = found(lambda y: mr.cg(normal, y, lam=lam, iters=80, tol=1e-7, check=1))
+    dense = system(maps, "maps", True) + 0.7 * torch.eye(16)
+    want = found(
+        lambda y: torch.linalg.solve(dense, y.flatten().to(dense.dtype)).view(4, 4)
+    )
+    for g, w in zip(got, want, strict=True):
+        assert not g.is_complex()
+        torch.testing.assert_close(g, w, rtol=2e-4, atol=2e-4)
