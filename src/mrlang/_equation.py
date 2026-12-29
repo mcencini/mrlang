@@ -218,9 +218,10 @@ class Nearest:
         if key not in self._held:
             lib = formula_library("cpu")
             rows, how = self.rows.contiguous(), (*self.rows.shape, 1 + self.complex)
+            how += together, self.double
             dtype = torch.float64 if self.double else torch.float32
             made = torch.empty(lib.mrlang_cpu_formula_cones_size(*how), dtype=dtype)
-            given = rows.data_ptr(), *how, together, self.double, made.data_ptr()
+            given = rows.data_ptr(), *how, made.data_ptr()
             cones = lib.mrlang_cpu_formula_cones(*given)
             self._held[key] = made.to(device), cones
         made, cones = self._held[key]

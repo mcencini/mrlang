@@ -90,7 +90,10 @@ def test_what_the_loops_in_python_give(name, shape, dtype, device, monkeypatch):
     bound = 1e-4 if dtype == torch.float32 else 1e-9
     if name == "eigenvalue":  # from other random starts
         bound = 1e-2
-    else:
+    elif "residuals" in name and dtype == torch.float32:
+        # It stops a step sooner or later: a rounding of the data moves it by 4.6e-4.
+        bound = 1e-3
+    if name != "eigenvalue":
         assert got.dtype == b.dtype and got.shape == b.shape
     assert rel(got, want) < bound and torch.equal(b, kept)
 
