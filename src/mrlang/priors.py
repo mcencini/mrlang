@@ -1239,16 +1239,40 @@ class Tangent(_Placed, Prior):
         weight: float | torch.Tensor,
         joint_axes=(),
         where: torch.Tensor | None = None,
+        after: float | None = None,
     ) -> None:
-        self.point, self.weight, self.joint_axes = point, float(weight), joint_axes
-        self.where = where
+        """``after``: ``point`` is what a step of that size returned instead, and is
+        kept in half precision.  Its zeros are the entries below the threshold, which
+        no rounding changes; those of a rounded argument could cross it."""
+        self.shape, self.after = tuple(point.shape), after
+        #: What is kept: the point, or its halves and their unit.
+        self.kept, self.unit = point, 0.0
+        if after is not None:
+            self.kept, self.unit = _native.in_halves(point)
+        self.weight, self.joint_axes, self.where = float(weight), joint_axes, where
+
+    @property
+    def point(self) -> torch.Tensor:
+        if self.after is None:
+            return self.kept
+        z = _native.from_halves(self.kept, self.unit)
+        size, t = z.abs(), self.weight * self.after
+        if self.joint_axes:
+            size = torch.linalg.vector_norm(z, dim=self.joint_axes, keepdim=True)
+        if self.where is not None:
+            t = t * self.where.to(z.device, z.real.dtype)
+        return z.mul_(1 + torch.where(size > 0, t / size, 0.0))
 
     def moved(self, order):
         joint = tuple(order.index(a % len(order)) for a in self.joint_axes)
         # Of a split behind a transform, or with factors of its own order.
-        if self.point.dim() != len(order) or self.where is not None:
+        if len(self.shape) != len(order) or self.where is not None:
             return None
-        return Tangent(self.point.permute(order).contiguous(), self.weight, joint)
+        point = self.kept
+        if self.after is not None:
+            point = _native.from_halves(point, self.unit)
+        point = point.permute(order).contiguous()
+        return Tangent(point, self.weight, joint, after=self.after)
 
     def prox(self, v, step):
         """(1 - c) v + c p <p, v> / |p|^2 where |p| exceeds the threshold t,

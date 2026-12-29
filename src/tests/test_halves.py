@@ -6,7 +6,7 @@ import math
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _native, _solvers, _stream, _tape
+from mrlang import _native, _solvers, _splits, _stream, _tape
 from test_generalized_variation import problem
 from test_one_array import cards  # noqa: F401
 
@@ -323,3 +323,84 @@ def test_thresholded_coefficients_stay_whole_longer(monkeypatch):
         for block in (mr.PRIDUBlock([prior]), mr.ADMMBlock([prior], rho=0.3)):
             mr.Unrolled(block, 3)(normal, b.clone().requires_grad_())
         assert kept and any(kept) == want
+
+
+@pytest.mark.parametrize("name", ["tv", "a direction alone", "tgv"])
+def test_the_gradient_of_admm_keeps_its_point_in_halves(name, monkeypatch):
+    """What the solve behind the gradient linearizes at: read where it lies."""
+    kept, own = [], P.Tangent.__init__
+
+    def init(self, *args, **how):
+        own(self, *args, **how)
+        kept.append(self.kept.dtype)
+
+    monkeypatch.setattr(P.Tangent, "__init__", init)
+    monkeypatch.setattr(_tape, "_HALVED", 0)
+    normal, b = problem((18, 12, 14))
+
+    def gradient(halves, learns=False):
+        monkeypatch.setenv("MRLANG_HALVES", str(int(halves)))
+        kept.clear()
+        g, w = b.clone().requires_grad_(), torch.tensor(1.0, requires_grad=learns)
+        x = mr.admm(normal, g, PRIORS[name](w), iters=60, cg_drop=0)
+        x.abs().square().sum().backward()
+        assert kept
+        return g.grad, set(kept)
+
+    want, seen = gradient(False)
+    assert torch.float16 not in seen
+    got, seen = gradient(True)
+    assert 0 < rel(got, want) < 3e-3 and torch.float16 in seen
+    got, seen = gradient(True, True)
+    assert rel(got, want) < 3e-3 and torch.float16 not in seen
+
+
+@pytest.mark.parametrize("name", ["tv", "a direction alone", "tgv"])
+def test_the_duals_are_made_some_places_at_a_time(name, monkeypatch):
+    """In the memory of the split, and they are those of the whole array."""
+    normal, b = problem((18, 12, 14))
+    seen, own = [], _splits._along
+    monkeypatch.setattr(_splits, "_along", lambda *a: seen.append(own(*a)) or seen[-1])
+    prior = PRIORS[name](1.0)
+
+    def gradient():
+        seen.clear()
+        g = b.clone().requires_grad_()
+        mr.admm(normal, g, prior, iters=30, cg_drop=0).abs().square().sum().backward()
+        return g.grad
+
+    monkeypatch.setenv("MRLANG_HALVES", "0")
+    want = gradient()
+    assert set(seen) == {None}
+    monkeypatch.setattr(_tape, "_HALVED", 0)
+    assert rel(gradient(), want) < 1e-6 and 1 in seen
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("dtype", [torch.complex64, torch.complex128])
+def test_what_is_below_the_threshold_becomes_zero(device, dtype, monkeypatch):
+    """Exactly, in the way of a card too: ``t (1 / t)`` is not one for each ``t``."""
+    monkeypatch.setattr(_native, "shrink", lambda *_: False)
+    random = torch.Generator().manual_seed(1)
+    x = torch.randn(2000, dtype=dtype, generator=random).to(device)
+    for t in torch.rand(100, generator=random).tolist():
+        z = _solvers.soft_threshold(x.clone(), t)
+        assert torch.equal(z == 0, x.abs() <= t)
+
+
+def test_the_gradient_of_admm_with_a_threshold_that_rounds(monkeypatch):
+    """As on a card.  Nearly zero in place of zero read as above the threshold, and this
+    gradient was wrong by nine tenths."""
+    monkeypatch.setattr(_native, "shrink", lambda *_: False)
+    monkeypatch.setattr(_tape, "_HALVED", 0)
+    normal, b = problem((14, 16, 6))
+    prior = P.TotalGeneralizedVariation((0,), 0.1)
+
+    def gradient(halves):
+        monkeypatch.setenv("MRLANG_HALVES", str(int(halves)))
+        g = b.clone().requires_grad_()
+        x = mr.admm(normal, g, prior, rho=0.1, iters=60, alpha=1.6, cg_iters=10)
+        x.abs().square().sum().backward()
+        return g.grad
+
+    assert rel(gradient(True), gradient(False)) < 2e-3

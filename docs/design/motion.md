@@ -156,9 +156,9 @@ in the table below are from before.
 
 ## On a card
 
-The five shears are one kernel that the compiler writes (`runtime/cuda/lines/turns.cuh`),
-also with a basis or a phase, and for the change with a pose or the gradient by it
-(`mri.dual_ramp`). A shear reads and writes the volume once: transform, phase and transform
+The five shears are the general passes ([passes.md](passes.md)), also with a basis or a phase,
+and for the change with a pose or the gradient by it (`runtime/cuda/lines/pair.cuh`). Until
+December 2026 a kernel of their own ran them (`turns.cuh`), whose times stand below. A shear reads and writes the volume once: transform, phase and transform
 back are together. The first reads the image and the last adds to the result.
 
 Those with a basis, a phase or a derivative were by hand before (`rigid.cu`). NVIDIA A40, 12

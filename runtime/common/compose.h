@@ -817,13 +817,16 @@ struct Maker {
         t.kind = Token::LINE;
         t.forward = !adjoint;
         t.centred = g.flags & Factor::CENTRED;
-        bool turned = false;
+        // Over axes of length 1 alone nothing happens, but a product may be only that.
+        if (std::all_of(axes.begin(), axes.end(), [&](int a) { return gi[a] == 1; })) {
+          t.kind = Token::MOVE;
+          break;
+        }
         for (int a : axes) {
           t.axis = a;
           t.length = gi[a];
-          if (t.length == 1) // is what goes in
+          if (t.length == 1) // the identity, a single slice's
             continue;
-          turned = true;
           if (t.centred && (t.length & 1))
             return no("a centred transform of odd length");
           if (limits.length && !limits.length(t.length, a))
@@ -831,10 +834,7 @@ struct Maker {
           tokens.push_back(t);
           grid.push_back(gi);
         }
-        if (turned)
-          continue;
-        t.kind = Token::MOVE;
-        break;
+        continue;
       }
       case Factor::RESIZE:
         t.kind = Token::SHIFT;

@@ -287,9 +287,9 @@ With several coefficients the pairs had lost before that: 111.5 ms / 2044 MiB ag
 A rotation is five shears, a shear is a transform along one axis, phases that follow
 from the place, and the transform back (docs/design/motion.md). `mri.ramp` is
 those phases: three numbers a pass, worked out where they are used, an array nowhere. The
-rule `Legs` (`runtime/common/rules.h`) takes any number of such passes one after
-another as one kernel, with maps and phases before the first and after the last; the
-loops are `runtime/cuda/lines/turns.cuh`. A shift is a ramp too and joins its passes, and
+general passes take them ([passes.md](passes.md)). Until December 2026 a rule of their own
+(`Legs`, with the loops in `turns.cuh`) took such passes as one kernel, with maps and phases
+before the first and after the last; the times here are from it. A shift is a ramp too and joins its passes, and
 a batch has its own numbers for every volume.
 
 Four cores (AVX-512), 32 x 432 x 496, ms / MiB in use at the peak, answer included; times
@@ -353,7 +353,7 @@ coils are part of its last pass. What the generated way still lacks, in the orde
 5. **Derivatives by the pose.** Done. `mri.dual_ramp` takes a volume and its change through
    a pass together, `(a, b)` to `(w a, w b + dw a)`, or on the way back adds the derivative by
    the pass's three numbers to an array, a sum over the same loops. The product around it is
-   that of the volume alone, with one axis more, so `Legs` and `turns.cuh` serve both, with
+   that of the volume alone, with one axis more, so the same rule served both, with
    a basis and a phase on either end.
 6. **A card's times.** `turns.cuh` has a pass for a card, after `k_shear` in `rigid.cu` then; since
    2026-12-25 every case is ahead of the handmade one on an A40:

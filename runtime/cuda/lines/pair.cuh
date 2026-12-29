@@ -4,9 +4,7 @@
  *	an image and how it changes with the numbers that move it: both are moved, and what the
  *	change of the numbers makes of the first is added to the second;
  *	two images whose real inner product is differentiated by the numbers: both are moved, and
- *	the sums over all frequencies are added up on the way.
- *
- * After the pair of turns.cuh. */
+ *	the sums over all frequencies are added up on the way. */
 #ifndef MRLANG_LINES_PAIR_CUH
 #define MRLANG_LINES_PAIR_CUH
 

@@ -1624,3 +1624,23 @@ def test_an_encoding_is_no_normal_operator(solve):
     with pytest.raises(ValueError, match=r"images of|not \(5, 9\)"):
         solve(A.N, A.H(y)[:5])
     solve(A.N, A.H(y))
+
+
+def test_the_last_transposed_step_makes_only_what_is_read(monkeypatch):
+    """After the loop over the transpose one step gives the gradient of what the solve
+    was given.  Nobody reads those of its duals, nine images for TGV.  In the loop
+    sums of the same arrays are made together, or they need three images more."""
+    A, b = problem("cpu", (16, 12, 10))
+    prior = mr.priors.TotalGeneralizedVariation((-3, -2, -1), 0.03)
+    at = b.clone().requires_grad_()
+    out = mr.pridu(A.N, at, prior, iters=20)
+    held, make = [], mr._tape.Compiled.__init__
+
+    def made(self, *args):
+        make(self, *args)
+        held.append(self.vectors)
+
+    monkeypatch.setattr(mr._tape.Compiled, "__init__", made)
+    out.abs().square().sum().backward()
+    turn, last = held
+    assert turn <= 6 and last <= 1
