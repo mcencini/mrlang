@@ -28,6 +28,7 @@ comes before time: what does not fit the budget is not a candidate.
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import ctypes
 import functools
 import math
@@ -309,6 +310,26 @@ def near(costs: dict) -> list:
     where the others are too far behind or a trial would take too long."""
     names = list(costs)
     return [names[i] for i in extension().near(tuple(costs.values()), TRIALS)]
+
+
+#: What the operator that is planned now is applied to.
+_LENT: contextvars.ContextVar[torch.Tensor | None] = contextvars.ContextVar(
+    "_LENT", default=None
+)
+
+
+def example(shape, dtype: torch.dtype, device: torch.device) -> torch.Tensor | None:
+    """An input to try ways on: the caller's own where it fits, so that a trial holds no
+    more than the call itself.  The images of all coils a second time would be most of
+    what it takes.  None: a card has no room for one."""
+    x = _LENT.get()
+    if x is not None and x.shape == torch.Size(shape):
+        if x.dtype == dtype and x.device == device:
+            return x.detach().contiguous()
+    if device.type == "cuda":
+        if math.prod(shape) * dtype.itemsize > _stream.available(device):
+            return None
+    return torch.ones(tuple(shape), dtype=dtype, device=device)
 
 
 def _give_back(device: torch.device) -> None:

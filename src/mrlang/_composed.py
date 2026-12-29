@@ -754,9 +754,10 @@ def _taken(
         held[PARTS] = parts[1]
 
     def runs():
-        x = torch.ones(op.ishape, dtype=torch.complex64, device=device)
-        out = torch.empty(op.oshape, dtype=torch.complex64, device=device)
-        given = {n: functools.partial(w._apply_native, x, out) for n, w in fits.items()}
+        x = _choices.example(op.ishape, torch.complex64, device)
+        if x is None:
+            return None
+        given = {n: functools.partial(w._apply_native, x) for n, w in fits.items()}
         if parts is not None:
             given[PARTS] = lambda: _apply._run(parts[0], x)
         return given

@@ -355,7 +355,9 @@ def _pays(op: LinearOperator, made: _Alone, device) -> bool:
         return True
 
     def runs():
-        x = torch.ones(op.ishape, dtype=torch.complex64)
+        x = _choices.example(op.ishape, torch.complex64, device)
+        if x is None:
+            return None
         out = torch.empty(op.oshape, dtype=torch.complex64)
         if whole is None:
             other = functools.partial(_apply._run, parts, x)
