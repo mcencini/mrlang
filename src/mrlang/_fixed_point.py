@@ -195,7 +195,8 @@ class FixedPoint(nn.Module):
             # Of the last state only the image is read, and a graph needs no more.
             image = type(block).output is ProximalBlock.output
             how = {"reads": ("x",) if image else None}
-            made = block._advance(state, normal, False, (b, x0), **how)
+            with _stream.one_step():
+                made = block._advance(state, normal, False, (b, x0), **how)
         else:
             made = block(state, normal)
         made = _tensors(made, names)
