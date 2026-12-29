@@ -213,11 +213,41 @@ Weights match either the field or its real component. Both directions use
 the same bounded displacement calculation as tile analysis. Each application
 generates one parallel Linalg gather with the term list expanded in its body.
 Code size therefore grows with the number of terms and axes. This lowering
-does not yet handle clamp preimages, channel mixing, dynamic shapes, or
-derivatives with respect to the weights.
+does not yet handle clamp preimages, channel mixing or dynamic shapes.
 
 Run `pytest compiler/test/test_stencil_lowering.py` with the compiler built.
 The CPU test compares generated forward, adjoint and normal products to
 direct summation and scatter under AddressSanitizer. Cases include repeated
 offsets, extreme shifts, mixed boundaries, spatial coefficients and empty
 support. The test also checks verifier diagnostics for malformed operators.
+
+## Derivatives by the stencil coefficients
+
+For a fixed field `%x`, the coefficient derivative is another linear
+operator. The `by_weights` flag switches which operand is fixed. Here
+the domain consists of two real weights shared over a complex grid.
+
+```mlir
+%j = mri.stencil %x {by_weights, offsets = array<i64: -1, 0, 0, 1>,
+                     periodic = array<i1: false, true>}
+    : tensor<3x5xcomplex<f32>>
+    as !mri.linop<tensor<2xf32> -> tensor<3x5xcomplex<f32>>>
+```
+
+Applying `%j` to weight perturbations uses the forward gather. Applying
+its `mri.adjoint` to an output cotangent `y` gives each coefficient's
+contribution `conj(x[p + offset[t]]) * y[p]`. Real weights retain only
+the real part under the real inner product. Zero-exterior terms outside
+the grid contribute zero. A spatial coefficient receives its own value
+at each point. A shared coefficient sums across all grid axes. Duplicate
+offsets still represent distinct parameters.
+
+The coefficient adjoint uses a Linalg loop over terms and grid points.
+Only shared weights require reduction. The implementation uses the same
+boundary mapping as the forward operator and does not construct a Jacobian.
+The independent CPU test probes every weight basis vector through the
+forward reference and pairs its result with the cotangent. It covers
+real and complex coefficient domains, including real weights on a complex
+field, both weight layouts, and compositions of the derivative with
+its adjoint. The flag is explicit in the dialect. There is no automatic
+differentiation pass or frontend change here.
