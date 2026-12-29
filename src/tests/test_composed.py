@@ -1,6 +1,7 @@
 """Products put together from passes (compose.h, runtime/cuda/lines/any.cu)
 against every factor written out in double precision."""
 
+import collections
 import contextlib
 import ctypes
 import functools
@@ -8,6 +9,7 @@ import itertools
 import math
 import pathlib
 import random
+import shutil
 import subprocess
 import sys
 
@@ -587,6 +589,47 @@ def test_coils_that_fold_go_together_at_every_place(some, library, monkeypatch):
     assert refused.count(None) > len(refused) // 2
 
 
+@pytest.mark.parametrize("some", range(4))
+def test_every_way_through_a_product_gives_its_image(some, library, monkeypatch):
+    """Not only the one by the rules: each order of passes, and each way that threads
+    or blocks go through them.  Its name makes it again, and other names nothing."""
+    lib, most, longest = library
+    monkeypatch.setattr(_composed, "_library", lambda device: _composed._entries(lib))
+    host, seen = torch.device("cpu"), collections.Counter()
+    for seed in range(40_000 + some, 40_000 + most // 4, 4):
+        folds = seed % 8 < 4
+        factors = _coils_that_fold(seed, longest) if folds else drawn(seed, longest)
+        op = _Compose(list(reversed(factors)), simple=True)
+        listed = _composed.ways(op, host)
+        made = {n: way for n, way in listed.items() if not isinstance(way, str)}
+        assert set(_composed.ways(op, host, lacking=False)) == set(made)
+        if isinstance(ruled := _composed.composed(op, host), str):
+            assert not made
+            continue
+        first = made[next(iter(listed))]
+        told = ("parts", "passes", "work", "launches", "moved")
+        assert all(getattr(first, t) == getattr(ruled, t) for t in told)
+        g = torch.Generator().manual_seed(seed)
+        x = torch.randn(op.ishape, dtype=torch.complex64, generator=g)
+        want, single = x.to(torch.complex128), x
+        for f in reversed(op._factors()):
+            want = applied(f, want)
+            single = applied(f, single).to(torch.complex64)
+        rounding = 1e6 * float((single - want).abs().max())
+        size = max(rounding, float(want.abs().max()), 0.1 * float(x.abs().max()))
+        for name, way in made.items():
+            seen[name.split(" / ")[1]] += 1
+            got = way._apply_native(x)
+            assert (got - want).abs().max() / size < 2e-5, (seed, name, op)
+            again = _composed.composed(op, host, name)
+            assert torch.equal(again._apply_native(x), got), (seed, name)
+        for name, why in listed.items():
+            if name not in made:
+                assert why and isinstance(_composed.composed(op, host, name), str)
+        assert isinstance(_composed.composed(op, host, "3d [] / passes"), str)
+    assert len(seen) > (0 if most == 40 else 3), seen
+
+
 def test_coils_that_fold_there_and_back_take_no_work_space(library, monkeypatch):
     """One pass a coil and nothing stored between them, whatever stands in front."""
     lib, *_ = library
@@ -1026,8 +1069,11 @@ def test_phases_where_a_thread_has_some_places(axis, coils, library, monkeypatch
     F = FFT(shape, tuple(len(lead) + d for d in range(3)), centered=False)
     numbers = torch.tensor([0.03, 0.04, 1.3], dtype=torch.float64)
     ramp = Ramp(shape, numbers, len(lead) + axis)
+    # What a card's kernels cannot do they say.
+    beside = "phases that follow from the place, beside other weights"
+    may = (None,) if library[1] > 40 else (None, beside)
     for factors in ([F, ramp], [ramp, F.H], [F, ramp, F.H]):
-        assert _checked(1, library[0], monkeypatch, factors=factors) is None
+        assert _checked(1, library[0], monkeypatch, factors=factors) in may
 
 
 @pytest.mark.parametrize("back", [False, True])
@@ -1088,9 +1134,13 @@ def test_a_volume_or_two_through_shears(what, seed, library, monkeypatch):
     kept[r.randrange(5)] = True
     numbers, by = 0.1 * torch.randn(2, 5, 3, dtype=torch.float64, generator=g)
     numbers, by = numbers * kept, by * kept if r.random() < 0.7 else by
-    two, back = what in (_rigid.TANGENT, _rigid.GRADIENT), what in (
-        _rigid.ADJOINT,
-        _rigid.GRADIENT,
+    two, back = (
+        what in (_rigid.TANGENT, _rigid.GRADIENT),
+        what
+        in (
+            _rigid.ADJOINT,
+            _rigid.GRADIENT,
+        ),
     )
     K, phase = r.choice([None, 1, 3]), w(*grid) if r.random() < 0.5 else None
     basis = None if K is None else w(K)
@@ -1298,6 +1348,62 @@ def test_all_coils_of_a_plane_go_in_one_launch(some, library, monkeypatch):
         together += lib.card_ran_together() > before
     lib.card_is(2)
     assert together > 2
+
+
+def _along_the_readout(seed: int) -> tuple:
+    """Coils there and back along the first two axes, at every place of a readout that
+    no transform goes along: four planes at a time, beside each other in memory."""
+    r, g = random.Random(seed), torch.Generator().manual_seed(seed)
+    cplx = lambda *s: torch.randn(s, dtype=torch.complex64, generator=g)  # noqa: E731
+    coils, items = r.randint(1, 3), r.choice([1, 1, 2])
+    image = (
+        items,
+        r.choice([4, 6, 8, 12]),
+        r.choice([4, 6, 8, 12]),
+        4 * r.randint(1, 4),
+    )
+    lead, wide = (
+        (coils, *image),
+        (coils, items, image[1] + r.choice([0, 0, 4]), *image[2:]),
+    )
+    storage = lambda: r.choice([None, torch.bfloat16])  # noqa: E731
+    some = lambda s: tuple(1 if r.random() < 0.3 else n for n in s)  # noqa: E731
+    A = [mr.Diagonal(cplx(*some(image)), image, storage())] if r.random() < 0.4 else []
+    own = (1, *image[1:]) if r.random() < 0.5 else image
+    A.append(mr.Coils(cplx(coils, *own), image, storage()))
+    if r.random() < 0.3:
+        A.append(mr.Diagonal(torch.rand(*some(lead), generator=g), lead))
+    if lead != wide:
+        A.append(Pad(lead, wide))
+    A.append(FFT(wide, (2, 3), centered=r.random() < 0.5))
+    mask = cplx(*wide[2:4], r.choice([1, wide[4]]))  # alike along no transform
+    middle = mr.Diagonal(mask, wide, storage())
+    width = 8 if wide[2] & (wide[2] - 1) else 16
+    blocks = items * image[3] // 4 * -(-4 * image[2] // width)
+    return [*A, middle, *[f.H for f in reversed(A)]], blocks
+
+
+def test_planes_along_the_readout_go_in_one_launch(library, monkeypatch, tmp_path):
+    """Four beside each other as one, where that is asked for (MRLANG_PLANES)."""
+    lib, many, _ = library
+    if many != 40:
+        pytest.skip("a processor has strips")
+    factors, blocks = _along_the_readout(0)
+    lib.card_is((blocks + 1) // 2)
+    before = lib.card_ran_together()
+    assert _checked(0, lib, monkeypatch, factors=factors) is None
+    assert lib.card_ran_together() == before  # not by itself
+    lib.card_is(2)
+    monkeypatch.setenv("MRLANG_PLANES", "1")  # a library asks once
+    lib = ctypes.CDLL(str(shutil.copy(lib._name, tmp_path / "asked.so")))
+    together = 0
+    for seed in range(24):
+        factors, blocks = _along_the_readout(seed)
+        lib.card_is((blocks + 1) // 2)
+        before = lib.card_ran_together()
+        assert _checked(seed, lib, monkeypatch, factors=factors) is None, seed
+        together += lib.card_ran_together() > before
+    assert together > 12
 
 
 def _rounds(seed: int) -> list:
@@ -1537,9 +1643,10 @@ def test_the_maps_of_all_coils_are_not_made_where_few_were_asked_for(library):
     g = torch.Generator().manual_seed(2)
     k = torch.randn(6, 3, 3, dtype=torch.complex64, generator=g)
     K = mr.CoilKernels(k, (8, 12))
-    with mr.memory(slab=2):  # what makes them where they are used, a few places at a time
+    with mr.memory(slab=2):  # made where they are used, a few places at a time
         (record,) = _composed._records(K, torch.device("cpu"), [])
-    assert record[2] & _composed.EXPANDED and K._bank.made is None
+    assert record[2] & _composed.EXPANDED
+    assert K._bank.made is None
     assert _composed._records(K, torch.device("cpu"), []) is not None
 
 

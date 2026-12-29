@@ -736,8 +736,9 @@ def missing(f: LinearOperator, why: str) -> Exception:
     return MissingKernel(f"no passes for {f!r}: {why}")
 
 
-def composed(op: LinearOperator, device: torch.device) -> Composed | str:
-    """``op`` as passes on ``device``, or why there are none."""
+def _told_of(op: LinearOperator, device: torch.device):
+    """The library, the factors of ``op`` as compose.h reads them, how many, and what
+    has to live as long as its passes; or why there are none."""
     lib = _library(device)
     if lib is None:
         return "no library of passes"
@@ -750,12 +751,77 @@ def composed(op: LinearOperator, device: torch.device) -> Composed | str:
         for record in found:
             words += record
     given = (ctypes.c_int64 * len(words))(*words)
+    return lib, given, ctypes.c_int64(len(words) // WORDS), held
+
+
+def _by_name(lib):
+    """``lib`` with what lists the ways through a product and makes one."""
+    place, count = ctypes.c_void_p, ctypes.c_int64
+    named = [place, count, ctypes.c_char_p, place, place]
+    lib.mrlang_lines_any_named.argtypes = named
+    lib.mrlang_lines_any_named.restype = place
+    lib.mrlang_lines_any_ways.argtypes = [place, count, ctypes.c_int, place]
+    lib.mrlang_lines_any_ways.restype = place
+    lib.mrlang_lines_any_way.argtypes = [place, count, place, place]
+    lib.mrlang_lines_any_way.restype = ctypes.c_char_p
+    lib.mrlang_lines_any_take.argtypes = [place, count]
+    lib.mrlang_lines_any_take.restype = place
+    lib.mrlang_lines_any_ways_drop.argtypes = [place]
+    lib.mrlang_lines_any_ways_drop.restype = None
+    return lib
+
+
+def composed(
+    op: LinearOperator, device: torch.device, way: str | None = None
+) -> Composed | str:
+    """``op`` as passes on ``device``, or why there are none.  ``way``: one of ``ways``,
+    or why not; nothing takes its place."""
+    told = _told_of(op, device)
+    if isinstance(told, str):
+        return told
+    lib, given, count, held = told
     found, why = (ctypes.c_int64 * 5)(), ctypes.c_char_p()
-    count = ctypes.c_int64(len(words) // WORDS)
-    made = lib.mrlang_lines_any(given, count, found, ctypes.byref(why))
+    if way is None:
+        made = lib.mrlang_lines_any(given, count, found, ctypes.byref(why))
+    else:
+        name = way.encode()
+        made = _by_name(lib).mrlang_lines_any_named(
+            given, count, name, found, ctypes.byref(why)
+        )
     if not made:
         return (why.value or b"no memory").decode()
     if math.prod(op.ishape) == 0 or math.prod(op.oshape) == 0:
         lib.mrlang_lines_any_drop(made)
         return "an empty array"
     return Composed(op, (made, *found), lib, held)
+
+
+def ways(
+    op: LinearOperator, device: torch.device, lacking: bool = True
+) -> dict[str, Composed | str]:
+    """Every way through ``op`` by its name, all with the same answer: the order of its
+    passes, and how threads or a card's blocks go through them.  The one that
+    ``composed`` gives comes first; for one that cannot run, why, if ``lacking``."""
+    told = _told_of(op, device)
+    if isinstance(told, str) or math.prod(op.ishape) * math.prod(op.oshape) == 0:
+        return {}
+    lib, given, count, held = told
+    many = ctypes.c_int64()
+    listed = _by_name(lib).mrlang_lines_any_ways(
+        given, count, lacking, ctypes.byref(many)
+    )
+    out: dict[str, Composed | str] = {}
+    try:
+        for k in range(many.value):
+            found, why = (ctypes.c_int64 * 5)(), ctypes.c_char_p()
+            name = lib.mrlang_lines_any_way(listed, k, found, ctypes.byref(why))
+            name = name.decode()
+            if why.value is not None:
+                out.setdefault(name, why.value.decode())
+                continue
+            made = lib.mrlang_lines_any_take(listed, k)
+            out[name] = Composed(op, (made, *found), lib, held)
+            out[name].way = name
+    finally:
+        lib.mrlang_lines_any_ways_drop(listed)
+    return out

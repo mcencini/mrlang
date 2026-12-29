@@ -2254,11 +2254,15 @@ inline std::vector<Group> groups(const Plan &plan, int64_t most) {
 /// Parts that take flat images through a transform along an outer axis, the innermost one with
 /// its adjoint and the way back: all of `items` images times `coils` that add up in each.  A
 /// card may then do the three passes of a plane in one launch, and keep what lies between them
-/// in its cache (runtime/cuda/lines/plane.cuh).
+/// in its cache (runtime/cuda/lines/plane.cuh).  Legal for any two axes, whichever is the third:
+/// its places are the planes.  Where that is the last one, the inner transform is a ROUND.
 struct Planes {
   int64_t items = 0, coils = 0;
   int64_t item = 0, coil = 0; ///< from a part to that of the next image, and of the next coil
   int64_t first = 0;
+  int row = 2;               ///< the axis of the inner transform
+  /// The one that no transform goes along, and whose places are the planes.
+  int across(int outer) const { return 3 - outer - row; }
 };
 
 namespace detail {
@@ -2304,8 +2308,10 @@ inline std::vector<Planes> planes(const Plan &plan) {
   if (all < 1 || parts[0].passes.size() != 3)
     return {};
   const Pass &to = parts[0].passes[0], &row = parts[0].passes[1], &from = parts[0].passes[2];
-  const int a = to.axis;
-  if (to.kind != Pass::LINE || from.kind != Pass::LINE || row.kind != Pass::INNER || a == 2 ||
+  const int a = to.axis, r = row.axis;
+  const bool inner = row.kind == Pass::INNER || (row.kind == Pass::ROUND && r != 2 && r != a &&
+                                                 row.load.row.many == 0 && row.store.row.many == 0);
+  if (to.kind != Pass::LINE || from.kind != Pass::LINE || !inner || a == 2 ||
       from.axis != a || !to.forward || from.forward || to.length != from.length ||
       to.centred != from.centred || row.count != 1 || !row.matrices.empty() ||
       to.load.array != Place::INPUT || from.store.array != Place::OUTPUT ||
@@ -2313,8 +2319,9 @@ inline std::vector<Planes> planes(const Plan &plan) {
       from.store.row.many != 0)
     return {};
   // All of k-space lies between them, and a plane begins and ends with the same rows.
-  if (to.to != 0 || from.from != 0 || to.out != row.in || row.in != from.in ||
-      row.in[a] != to.length || to.in[1 - a] != from.out[1 - a] || to.in[2] != from.out[2])
+  const int s = 3 - a - r;
+  if (to.to != 0 || from.from != 0 || to.out != row.in || row.in != from.in || row.in[a] != to.length ||
+      to.in[s] != from.out[s] || to.in[r] != from.out[r] || row.in != row.out || row.from != 0 || row.to != 0)
     return {};
   // What lies between the transforms is put on in the k-space of the rows: so it is the same
   // along them where a row is still, or again, an image.
@@ -2323,8 +2330,10 @@ inline std::vector<Planes> planes(const Plan &plan) {
       for (const auto *some : {&part.passes[0].store.weights, &part.passes[1].load.weights,
                                &part.passes[1].store.weights, &part.passes[2].load.weights})
         for (const Weight &w : *some)
-          if (w.s[2] != 0)
+          if (w.s[r] != 0)
             return {};
+  if (std::any_of(row.middle.begin(), row.middle.end(), [](const Weight &w) { return w.number == PHASES; }))
+    return {}; // a kernel of their own has these
   const auto image = [&](int64_t k) {
     const auto &passes = parts[size_t(k)].passes;
     return passes.size() == 3 ? passes[2].store.image : -1;
@@ -2337,6 +2346,7 @@ inline std::vector<Planes> planes(const Plan &plan) {
   if (all % run != 0)
     return {};
   Planes p = coils_first ? Planes{all / run, run, run, 1} : Planes{run, all / run, 1, run};
+  p.row = r;
   const int64_t items = p.items;
   // The coils of an image read one and write one, and none of another one writes that.
   for (int64_t i = 0; i < items; ++i)
@@ -2570,8 +2580,9 @@ inline std::array<int64_t, 2> any_cut(const Triple &n) {
 /// front as places or as images.  All of them give the same image.  Those behind them, not
 /// eligible, are as good but for one of the `limits`: they lack a kernel, and `plan.why` says
 /// which.  Where there is no way at all, one candidate with the reason.
-/// For looking at and for comparing, not for every plan that is made.
-inline std::vector<Candidate> plans(const Factor *factors, int64_t count, const Limits &limits) {
+/// For looking at and for comparing, not for every plan that is made; `lacking` false leaves
+/// out those that have no kernel, which takes a tenth of the time.
+inline std::vector<Candidate> plans(const Factor *factors, int64_t count, const Limits &limits, bool lacking = true) {
   std::vector<Candidate> all;
   const auto add = [&](Plan &&p, const char *lacks) {
     for (const Candidate &c : all)
@@ -2610,6 +2621,8 @@ inline std::vector<Candidate> plans(const Factor *factors, int64_t count, const 
     all[0].chosen = true;
     ways(limits, nullptr);
   }
+  if (!lacking)
+    return all;
   const int64_t many = int64_t(1) << 40;
   const Limits none{many, many, nullptr, nullptr, any_cut, true, true, true, true};
   Limits l = limits;
@@ -2646,7 +2659,11 @@ inline std::vector<Candidate> plans(const Factor *factors, int64_t count, const 
 inline Plan plan(const Factor *factors, int64_t count, const Limits &limits, const std::string &name) {
   Plan one;
   one.why = "no plan of that name";
-  for (Candidate &c : plans(factors, count, limits)) {
+  std::vector<Candidate> all = plans(factors, count, limits, false);
+  // The rest takes most of the time, and only says why a name has no kernel.
+  if (std::none_of(all.begin(), all.end(), [&](const Candidate &c) { return c.name == name; }))
+    all = plans(factors, count, limits);
+  for (Candidate &c : all) {
     if (c.name != name || c.state == Candidate::NOT_REPRESENTABLE)
       continue;
     if (c.state == Candidate::NOT_COMPILED) {

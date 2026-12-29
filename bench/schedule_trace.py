@@ -70,17 +70,34 @@ def decision(row, evaluation_ms=None):
     times = {} if evaluation_ms is None else evaluation_ms
     if not times.keys() <= eligible.keys():
         raise ValueError("evaluation outside eligible set")
+    # Legality at planning time and correctness at execution are distinct.
+    # Preserve the original decision and trials, even for a wrong winner.
+    wrong = row.get("wrong_results", {})
+    if (
+        not isinstance(wrong, dict)
+        or not wrong.keys() <= eligible.keys()
+        or any(
+            not isinstance(reason, str) or not reason.strip()
+            for reason in wrong.values()
+        )
+    ):
+        raise ValueError("expected failure reasons for eligible plans")
+    valid = eligible.keys() - wrong.keys()
+    times = {name: samples for name, samples in times.items() if name in valid}
     medians = {name: _median(samples) for name, samples in times.items()}
 
     def gap(subset, baseline):
-        if not subset or not baseline or not set(baseline) <= medians.keys():
+        subset = valid.intersection(subset or ())
+        baseline = valid.intersection(baseline or ())
+        if not subset or not baseline or not (subset | baseline) <= medians.keys():
             return None
         return min(medians[n] for n in subset) / min(medians[n] for n in baseline) - 1
 
     picked = [selected] if selected in medians else []
     return {
         **row,
-        "missing": sorted(eligible.keys() - medians.keys()),
+        "selected_wrong": selected in wrong,
+        "missing": sorted(valid - medians.keys()),
         "evaluation_ms": times,
         "median_ms": medians,
         "time_gap": gap(picked, eligible),
@@ -135,7 +152,20 @@ if __name__ == "__main__":
     parser.add_argument("file", type=Path)
     parser.add_argument("key", nargs="?", help="omit for a native decision")
     parser.add_argument("--evaluation", type=Path)
+    parser.add_argument(
+        "--jsonl",
+        action="store_true",
+        help="native rows with independent evaluation_ms",
+    )
     args = parser.parse_args()
+    if args.jsonl:
+        if args.key is not None or args.evaluation is not None:
+            parser.error("--jsonl expects self-contained native rows")
+        with args.file.open(encoding="utf-8") as stream:
+            for line in stream:
+                row = json.loads(line)
+                print(json.dumps(decision(row, row["evaluation_ms"]), allow_nan=False))
+        raise SystemExit(0)
     saved = json.loads(args.file.read_text(encoding="utf-8"))
     data = None
     if args.evaluation:

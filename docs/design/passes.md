@@ -166,6 +166,10 @@ order of the images) and nothing about encodings.
   columns, whose image it reads once and whose sum over the coils it writes once. Slices, frames, and
   volumes whose pattern is alike along one of the first two axes go this way. The working memory is that of
   the planes under way, a few MiB, and not the images of all coils. The layout is that of `plane.cuh`.
+  Where the pattern is alike along the readout, the last axis, a plane's places lie apart from each other
+  in memory. A block then takes four neighbouring planes together (`planes::BESIDE`), so that each read of
+  32 bytes is used whole. That is one more way through the product, not yet timed: it is taken only with
+  `MRLANG_PLANES=1`.
 - **A solver's sums are in the last store** on a card, as in the kernels of a list: conjugate gradients'
   `q = N p + lam p + rho G^H G p` and the parts of `<p, q>` are made where the last pass writes the image, so
   the solver goes over it once less. The last pass has to write each value whole: one image, the coils
@@ -275,7 +279,42 @@ then the passes of each part: `3d 8*[line0(1|0) line1 inner line1 line0(0|1)]` i
 one, with a weight as the first pass loads and one as the last stores. No size and no limit of
 a machine is in it, so for one product it means the same plan everywhere.
 
-The list is for comparing plans (issue 412). Making an operator does not ask for it.
+Threads, or a card's blocks, can go through one plan in several ways too. `Any::settle` in
+any.cu makes what one of them needs or says why the plan has none:
+
+- on a processor `strips` (a thread takes some places through all passes), `coils` (a volume of
+  its own for each thread), `slabs` and `folds` (for samples in a regular pattern), `parts` (a
+  coil for each thread, a sum of its own) and `passes` (all threads in one pass after the other);
+- on a card `planes` (three passes in one launch) and `launches`.
+
+`_composed.ways(op, device)` lists every plan with each of these, named by both: `3d ... /
+strips`. The way by the rules comes first, and `lacking=False` leaves out what cannot run.
+`_composed.composed(op, device, name)` makes one or says why not; nothing takes its place. A
+new way is a word in `Any::Way` and `way_names` and a case in `settle`.
+
+The list is for comparing (issue 412). Making an operator does not ask for it.
+
+`runtime/common/score.h` says how long a plan takes on a card, from what its passes do and the
+speeds measured on that card (`card.h`), without a size or a card's name in a rule. For each launch
+it counts
+
+- the bytes that come from the memory, and those another block has just brought into the cache: an
+  image that all coils read, the sum they add to; a block that turns there and back adds its coils
+  up itself, and maps used twice in a pass are read once;
+- launches that only write zeros, before the samples of a pattern are put among them;
+- samples that a transform finds by a table, at the speed of `Machine::folds`: that runs while the
+  memory works, so the longer of the two counts;
+- the steps of the transforms, with their odd factors;
+- how full the card is: blocks of the launch against the blocks it holds at once by shared memory,
+  the driver's reserve for each included;
+- for planes in one launch, the layout of `planes.h`.
+
+A number that a card does not tell is not taken as zero: without the count of processors a launch is
+taken to be full, and planes have no score. Registers are not counted yet.
+Against 88 times of plans that the rules chose on an A40 (issue 412, 192 and 256 cubed, 8 coils),
+with no number fitted to them, the score is off by a factor of 1.12 in the median, 1.20 for four of
+five, 1.47 at worst. What it counts was chosen by looking at them, so new cases may be further off.
+It does not choose anything yet.
 
 ## What could go wrong
 
