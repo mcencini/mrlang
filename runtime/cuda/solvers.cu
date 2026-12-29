@@ -629,10 +629,10 @@ EXPORT void mrlang_cuda_adam(void *x, void *m, void *v, const void *g, const voi
     go(float(0));
 }
 
-EXPORT double mrlang_cuda_lanczos(const Program *A, int64_t n, int64_t iters, void *scalars,
-                                  void *stream) {
+EXPORT double mrlang_cuda_lanczos(const Program *A, int64_t n, int64_t iters, double most,
+                                  void *scalars, void *stream) {
   Cuda v(scalars, stream);
-  return checked(lanczos(v, *A, n, iters));
+  return checked(lanczos(v, *A, n, iters, most));
 }
 
 // out = in for arrays of four axes, with entries of so many bytes, where the fastest axis
