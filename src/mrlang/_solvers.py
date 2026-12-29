@@ -1601,6 +1601,8 @@ def _inner(cg_iters: int | None, cg_tol: float | None, cg_drop: float, precond):
 
 def _admm_solution(x, u, rho, normal, b, priors, G, vectors, how):
     """``x`` with the derivatives of ADMM's fixed point (``_autograd``)."""
+    from . import _tape
+
     moves = _moves(normal)
     source = _source(normal, b, x, moves)
     x = x.detach()
@@ -1628,6 +1630,8 @@ def _admm_solution(x, u, rho, normal, b, priors, G, vectors, how):
     given = [i for i, v in enumerate(p) if v is not None]
     if not given and not tracked(source):
         return x
+    # Below it halves save nothing that counts, and cost digits of the derivative.
+    large = x.numel() * x.element_size() >= _tape._HALVED
     linear = [_linear_prox(prior, at, point()) for prior, at, point in parts]
     real = None if any(g is None for g in G) else real_images(normal)
 
@@ -1647,7 +1651,7 @@ def _admm_solution(x, u, rho, normal, b, priors, G, vectors, how):
         with _stream.reserve(g, vectors):
             back = [pair[0] for pair in linear]
             # Nobody reads the duals then: the loop may hold them in halves.
-            only = {"image_only": not (watched or given)}
+            only = {"image_only": large and not (watched or given)}
             w, duals, _ = _run_admm(normal, g, back, G, [rho], **how, **only)
             if watched:
                 checked(g, w, duals, norm(g))
@@ -1669,7 +1673,7 @@ def _admm_solution(x, u, rho, normal, b, priors, G, vectors, how):
         db = torch.zeros_like(x) if db is None else db.contiguous()
         with _stream.reserve(x, vectors):
             steps = [ahead(i) for i in range(len(G))]
-            only = {"image_only": not watched}
+            only = {"image_only": large and not watched}
             w, duals, _ = _run_admm(normal, db, steps, G, [rho], **how, **only)
             if watched:
                 size = norm(db)
