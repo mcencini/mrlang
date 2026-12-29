@@ -21,7 +21,6 @@ The exit code is 1 if anything failed.  ``--device cpu`` tries the cases on smal
 import argparse
 import collections
 import ctypes
-import fcntl
 import os
 import pathlib
 import random
@@ -296,6 +295,8 @@ class Turn:
 
     def take(self):
         if self.lock and self.file is None:
+            import fcntl  # not on Windows
+
             self.file = open(os.path.expanduser(self.lock), "a")
             fcntl.flock(self.file, fcntl.LOCK_EX)
             self.since = time.time()
