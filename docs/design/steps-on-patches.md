@@ -92,10 +92,35 @@ says only where its groups lie. One thread, milliseconds, by hand / now, the sho
 | the same, 6 patches of 3 | 28.8 / 31.6 | 62.8 / 63.2 |
 
 What made blocks faster is the order of reading: a group is asked for while the one beside it is
-read. Windows, very small patches and the
-gradient on a shifted grid are still 5 to 15 % slower. A thread holds 17 arrays of a
+read. Windows and the gradient on a shifted
+grid are still 5 to 15 % slower. A thread holds 17 arrays of a
 group, 0.4 MiB for 5 contrasts and blocks of 8, where low rank held some columns before; similar
 patches hold half of what they did.
+
+**Transforms of blocks are a list too** on the processor: turns by a matrix along each axis,
+`SOFTEN` (the size of a voxel's joint entries lowered by t, the first `POINT`), and the turns
+back. Lines of 4 to 8 voxels do not fill a register, so where a list lowers no singular values
+and the arrays take at most 2 MiB a thread, 4 to 16 blocks lie side by side in one array, each
+number beside those of the other blocks; every step is then done in place. One thread,
+AVX-512 but for the last two columns, 0.5 as the threshold, milliseconds, by hand / now:
+
+| | step | gradient | step, AVX2 | gradient, AVX2 |
+| --- | --- | --- | --- | --- |
+| 4 x 48 x 128 x 128, blocks of 8, joint | 21.0 / 12.3 | 43.4 / 28.2 | 15.3 / 15.4 | 34.6 / 33.1 |
+| the same, 1 contrast | 5.4 / 3.2 | 10.5 / 6.0 | 4.0 / 4.1 | 7.7 / 7.4 |
+| the same, blocks of 4 | 11.0 / 8.7 | 27.5 / 22.3 | 12.1 / 11.5 | 26.9 / 26.5 |
+| 8 x 256 x 256, blocks of 8 | 2.0 / 1.7 | 3.7 / 3.6 | 2.3 / 2.0 | 4.5 / 4.2 |
+| 32 x 48 x 64 x 64, blocks of 8 | 65.3 / 31.7 | 151.5 / 161.3 | 48.3 / 35.8 | 119.2 / 93.1 |
+| 8 x 256 x 256, first axis turned too | 3.7 / 2.2 | 6.8 / 4.2 | 2.8 / 2.7 | 5.2 / 4.8 |
+| 5 x 48 x 120 x 120, blocks of 6 x 6 x 5 | 17.4 / 14.5 | 39.3 / 32.8 | 21.5 / 16.5 | 45.5 / 38.1 |
+
+Three things made blocks of 4 as fast as by hand: a quarter of a register of a block's voxels is
+read and written at once and turned by registers; matrices turn as many rows at a time as the
+first cache holds; and these three are functions of their own, because within the loop over
+blocks GCC runs out of registers (20 % with AVX2). The arrays took 0.5 MiB a thread at most before.
+Registers that begin where a line of the cache does, and loads that are no function calls,
+made similar patches faster as well: step 53.3 / 43.5, 10.2 / 8.6, 28.6 / 26.7, gradient
+134.6 / 105.8, 21.5 / 17.7, 63.7 / 54.7 for the last three rows of the first table.
 
 ## Order
 

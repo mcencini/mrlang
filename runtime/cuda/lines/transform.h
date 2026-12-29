@@ -112,8 +112,9 @@ struct Length {
 	unsigned bare;	/* timing only: the passes without their transforms */
 };
 
-/* Whether a length is one the transform takes, and its parts. */
-MRLANG_BOTH bool length_of(unsigned P, Length* l)
+/* Whether a length is one the transform takes, and its parts.  `least`: the factors of two
+ * it has to have; 0 where an odd length goes too, all of it in the stages of its factors. */
+MRLANG_BOTH bool length_of(unsigned P, Length* l, unsigned least = 1)
 {
 #ifdef MRLANG_LINES_LIBRARY
 	/* The host with a library's transform: any length. */
@@ -134,7 +135,7 @@ MRLANG_BOTH bool length_of(unsigned P, Length* l)
 		log2++;
 	}
 
-	if (log2 < 1)
+	if ((P < 2) || (log2 < least))
 		return false;
 
 	unsigned outer = (rest <= MRLANG_LINES_ONCE) ? rest : 0, second = 1;
@@ -614,6 +615,11 @@ MRLANG_DEVICE Passes passes_of(unsigned log2)
 	Passes p;
 
 	p.count = (log2 + 3) / 4;
+	p.least = p.longer = 0;
+
+	if (0 == p.count)	/* an odd length: its stages are all */
+		return p;
+
 	p.least = log2 / p.count;
 	p.longer = log2 % p.count;
 	return p;

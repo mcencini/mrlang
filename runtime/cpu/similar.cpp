@@ -348,9 +348,9 @@ struct Cpu {
         if (!with[t])
           with[t] = std::make_unique<Shrinkage>(p, s);
         const auto of = [&](const Ring &from) {
-          return [&, a](int v, float *to) { load(from, z, a + v, found, to); };
+          return [&, a](int v, int, float *to) { load(from, z, a + v, found, to); };
         };
-        const auto keep = [](int, const float *) {}; // where `made` finds them
+        const auto keep = [](int, int, const float *) {}; // where `made` finds them
         if (p.along)
           with[t]->derivative(lanes, p.back, of(x), of(g), keep);
         else
@@ -380,7 +380,7 @@ struct Cpu {
       leave(left);
     for (const auto &w : with)
       for (size_t a = 0; w && a < w->all.size(); ++a)
-        slopes[w->slopes[a]] += w->all[a].m.slope;
+        slopes[w->slopes[a]] += w->slope(a);
   }
 };
 
