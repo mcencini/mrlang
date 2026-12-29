@@ -16,9 +16,11 @@ using mrlang_similar::Similar;
 namespace {
 
 #ifdef MRLANG_CARD_ON_HOST // each thread is one of the processor's
-constexpr int THREADS = 32, WIDEST = 32;
+constexpr int THREADS = 32, WIDEST = 32, COVERED = 800;
 #else
-constexpr int THREADS = 128, WIDEST = 1024;
+// Voxels that a block of `k_look` covers, a thread each: with its 80 registers a processor's
+// 65,536 are enough for 819 threads, and a card refuses larger blocks.
+constexpr int THREADS = 128, WIDEST = 800, COVERED = WIDEST;
 #endif
 constexpr int SHARED = 48 << 10, ENOUGH = 24 << 10; // bytes
 constexpr int TILE = 8; // references along an axis whose places are found together
@@ -228,8 +230,8 @@ struct Found {
         atomicAdd(&w.room.counts[w.room.counted(p, z, y, x_)], 1.f);
     }
   };
-  __device__ __forceinline__ Column column(int c) const {
-    const int voxels = p.voxels(), u = c % voxels, *const at = corners + 3 * (c / voxels);
+  __device__ __forceinline__ Column column(int k, int u) const {
+    const int *const at = corners + 3 * k;
     return {*this, at[0] + u / p.side[2] / p.side[1], at[1] + u / p.side[2] % p.side[1],
             at[2] + u % p.side[2]};
   }
@@ -260,7 +262,7 @@ Tiles tiles(const Similar &p) {
   Tiles t;
   int side = TILE;
   const auto cover = [&](int d) { return (side - 1) * p.step + p.side[d]; };
-  while (side > 1 && cover(1) * cover(2) > 1024)
+  while (side > 1 && cover(1) * cover(2) > COVERED)
     --side;
   for (int d = 0; d < 2; ++d) {
     t.tile[d] = int(std::min<int64_t>(side, p.references(d + 1)));

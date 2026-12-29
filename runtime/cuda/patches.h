@@ -7,7 +7,7 @@
 //
 // Where the groups lie, and how they go back, is said by a type `Where`:
 //
-//   column(c)    voxel c % V of patch c / V, which has
+//   column(k, v)    voxel v of patch k, which has
 //     x(i), d(i)       joint entry i, and that of what a derivative is along
 //     takes(i, others) whether joint entry i goes back by put(i, y, others)
 //     put(i, y, others)  takes the result, or with `others` what goes to entries that are
@@ -107,22 +107,29 @@ struct Shared {
     }
     if (bytes > most)
       return;
-    // A single step has the voxels where its eigenvectors are at other times.
-    const size_t voxel = size_t(kind == STEP ? 1 : 2) * a.K * a.L * sizeof(cx);
-    if (a.count == 1)
-      wide = least(a.V, (bytes - vectors) / voxel);
+    // A single step has the voxels where its eigenvectors are at other times, unless that
+    // leaves threads without a number to read and there is room elsewhere.
+    const size_t fields = kind == STEP ? 1 : 2, voxel = fields * a.K * a.L * sizeof(cx);
+    const bool all = (bytes - vectors) / sizeof(cx) >= fields * threads;
+    if (a.count == 1 && (all || bytes + voxel > enough))
+      wide = evenly(a.V, (bytes - vectors) / voxel);
     if (wide) {
       held = vectors;
       return;
     }
     if (bytes + voxel > most)
       return;
-    wide = least(a.V, bytes + voxel > enough ? 1 : (enough - bytes) / voxel);
+    wide = evenly(a.V, bytes + voxel > enough ? 1 : (enough - bytes) / voxel);
     bytes += wide * voxel;
   }
 
-  MRLANG_HD static constexpr int least(int most, size_t fit) {
-    return fit < size_t(most) ? int(fit) : most;
+  /// As many of V voxels at a time as fit, but no more than the same number of pieces needs:
+  /// what a last piece has too much is worked on as well.
+  MRLANG_HD static constexpr int evenly(int V, size_t fit) {
+    if (!fit || fit >= size_t(V))
+      return fit ? V : 0;
+    const int pieces = (V + int(fit) - 1) / int(fit);
+    return (V + pieces - 1) / pieces;
   }
 
   MRLANG_HD constexpr void lay_out(List &a, int kind, int own, int threads, int numbers) {
@@ -188,9 +195,15 @@ struct View {
   bool along_L;
   __device__ __forceinline__ int rows() const { return along_L ? L : K; }
   __device__ __forceinline__ int columns() const { return (along_L ? K : L) * wide; }
+  /// The numbers of a row lie one after the other, `run` at a time, and those of the next
+  /// row `step` further.  Loops over them take no division: the compiler then reads two at once.
+  __device__ __forceinline__ int run() const { return along_L ? wide : L * wide; }
+  __device__ __forceinline__ int step() const { return along_L ? wide : L * wide; }
+  __device__ __forceinline__ int from(int column) const {
+    return along_L ? column / wide * (L - 1) * wide + column : column;
+  }
   __device__ __forceinline__ int at(int row, int column) const {
-    const int c = column / wide, v = column % wide;
-    return (along_L ? c * L + row : row * L + c) * wide + v;
+    return row * step() + from(column);
   }
 };
 
@@ -268,7 +281,7 @@ template <int KIND, int DOES, class Where> struct Steps {
       const bool there = v + u < V;
       cx a{0.f, 0.f}, b{0.f, 0.f};
       if (there) {
-        const auto column = where.column(k * V + v + u);
+        const auto column = where.column(k, v + u);
         if (x)
           a = column.x(l + i);
         if (along && d)
@@ -285,6 +298,21 @@ template <int KIND, int DOES, class Where> struct Steps {
     for (int l = 0; l < L; l += s.deep)
       for (int v = 0; v < V; v += s.wide)
         f(l, v);
+  }
+
+  /// The sum of k products of the numbers in `row`, `next` apart, and those in x, `step`
+  /// apart; with `more` also of its numbers and those in z.  Addresses that only go on by steps
+  /// take half the instructions of those that are worked out for every number.
+  template <class T>
+  __device__ __forceinline__ static cx product(int k, const T *row, int next, const cx *x, int step,
+                                               const T *more = nullptr, const cx *z = nullptr) {
+    cx sum{0.f, 0.f};
+    for (int j = 0; j < k; ++j) {
+      sum = sum + row[j * next] * x[j * step];
+      if (more)
+        sum = sum + more[j * next] * z[j * step];
+    }
+    return sum;
   }
 
   /// Entry i of every line along an axis becomes make(i, entry 0, y, z): y in the array where
@@ -319,26 +347,22 @@ template <int KIND, int DOES, class Where> struct Steps {
       const int side = q.side, stride = q.stride;
       const bool across = q.back != back;
       lines(side, stride, x, d, [&](int r, int at, cx &y, cx &z) {
-        for (int j = 0; j < side; ++j) {
-          const float m = M[across ? j * side + r : r * side + j];
-          if (x)
-            y = y + m * X()[at + j * stride];
-          if (along && d)
-            z = z + m * D()[at + j * stride];
-        }
+        const float *const row = across ? M + r : M + r * side;
+        const int next = across ? side : 1;
+        if (x)
+          y = product(side, row, next, X() + at, stride);
+        if (along && d)
+          z = product(side, row, next, D() + at, stride);
       });
     } else if (is(i, LOWER)) {
       const int k = q.along_L ? L : K, n = (k + 1) & ~1;
       const int stride = q.along_L ? s.wide : s.deep * s.wide;
       const cx *const S_ = S(i, n), *const B_ = B(i, n);
       lines(k, stride, x, d, [&](int r, int at, cx &y, cx &z) {
-        for (int j = 0; j < k; ++j) {
-          const cx a = X()[at + j * stride], m = S_[r * n + j];
-          if (x)
-            y = y + m * a;
-          if (along && d)
-            z = z + m * D()[at + j * stride] + B_[r * n + j] * a;
-        }
+        if (x)
+          y = product(k, S_ + r * n, 1, X() + at, stride);
+        if (along && d)
+          z = product(k, S_ + r * n, 1, D() + at, stride, B_ + r * n, X() + at);
       });
     } else if (softens) {
       soften(i, x, d, first);
@@ -418,12 +442,18 @@ template <int KIND, int DOES, class Where> struct Steps {
       int i, j;
       pair(e, i, j);
       cx sum{0.f, 0.f}, cross{0.f, 0.f};
-      for (int c = one % parts; c < columns; c += parts) {
-        const int p = u.at(i, c), q = u.at(j, c);
-        const cx y = x[p], z = conj(x[q]);
-        sum = sum + y * z;
-        if (along && d)
-          cross = cross + d[p] * z + y * conj(d[q]);
+      const int share = (columns + parts - 1) / parts, first = one % parts * share;
+      const int end = first + share < columns ? first + share : columns, run = u.run();
+      for (int c = first; c < end;) {
+        const int ahead = u.along_L ? c % run : c, left = run - ahead;
+        const int many = left < end - c ? left : end - c, p = u.at(i, c), q = u.at(j, c);
+        const cx *const y = x + p, *const z = x + q, *const dy = d + p, *const dz = d + q;
+        for (int m = 0; m < many; ++m) {
+          sum = sum + y[m] * conj(z[m]);
+          if (along && d)
+            cross = cross + dy[m] * conj(z[m]) + y[m] * conj(dz[m]);
+        }
+        c += many;
       }
       if (parts == 1)
         return put(e, sum, cross);
@@ -487,20 +517,19 @@ template <int KIND, int DOES, class Where> struct Steps {
     entries([&](int e, int p, int j, int w) {
       if (v + w >= V)
         return;
-      const auto column = where.column(p * V + v + w);
+      const auto column = where.column(p, v + w);
       if (!column.takes(l + j, others))
         return;
       cx sum{0.f, 0.f};
       if (i < 0) {
         sum = (along ? D() : X())[e];
       } else {
-        const int row = u.along_L ? j : p, c = (u.along_L ? p : j) * s.wide + w;
-        for (int m = 0; m < k; ++m) {
-          const int at = u.at(m, c);
-          sum = sum + S_[row * n + m] * (along ? D() : X())[at];
-          if (along)
-            sum = sum + B_[row * n + m] * X()[at];
-        }
+        const int row = u.along_L ? j : p, step = u.step(), from = e - row * step;
+        const cx *const x = X() + from;
+        if (along)
+          sum = product(k, S_ + row * n, 1, D() + from, step, B_ + row * n, x);
+        else
+          sum = product(k, S_ + row * n, 1, x, step);
       }
       column.put(l + j, sum, others);
     });
@@ -595,6 +624,11 @@ template <int KIND, int DOES, class Where> struct Steps {
     return Shared(a, KIND, Where::own(rows), 0, 0, SIZE_MAX);
   }
 
+  __device__ __forceinline__ auto column_of(int c) const {
+    const int k = K > 1 ? c / V : 0;
+    return where.column(k, c - k * V);
+  }
+
   /// A single step along few joint entries, with no voxel in shared memory: every thread
   /// has columns of its own, and each entry is read once for the matrix.  The threads' sums
   /// are added within a warp, and then those of the warps.
@@ -615,7 +649,7 @@ template <int KIND, int DOES, class Where> struct Steps {
         to[j * R + i] += one.y;
     };
     team.each(columns, [&](int c) {
-      const auto column = where.column(c);
+      const auto column = column_of(c);
       cx x[R], d[R];
       EVERY(i, 0, R) {
         x[i] = column.x(i);
@@ -663,7 +697,7 @@ template <int KIND, int DOES, class Where> struct Steps {
     const auto give = [&](auto elsewhere) {
       constexpr bool others = decltype(elsewhere)::value; // where d is zero
       team.each(columns, [&](int c) {
-        const auto column = where.column(c);
+        const auto column = column_of(c);
         if (column.given() == others)
           return;
         cx x[R + 1], d[R + 1];

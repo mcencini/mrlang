@@ -129,6 +129,16 @@ Registers that begin where a line of the cache does, and loads that are no funct
 made similar patches faster as well: step 53.3 / 43.5, 10.2 / 8.6, 28.6 / 26.7, gradient
 134.6 / 105.8, 21.5 / 17.7, 63.7 / 54.7 for the last three rows of the first table.
 
+On a card transforms of blocks are the same list, too. The array stays in shared memory from step
+to step where it fits (47 KiB), and else one joint entry does at a time. A matrix is applied in
+place: each thread has one number of a line in a register while the line is replaced, so nothing
+holds a second array. The list lies in shared memory as well, because steps are asked for by
+number, which an argument of a kernel allows only by way of the stack.
+
+Loops over products go on from address to address by fixed steps. With addresses worked out for
+every number, nvcc made 163 instructions for eight products of a turn (100 now, 86 to 100 by hand)
+and 57 for four of a sum (40 now, 34 by hand).
+
 ## Order
 
 1. Processor: where, what and back as above, with `SPECTRAL` alone. Similar patches and locally
