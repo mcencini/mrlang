@@ -1,5 +1,6 @@
 """One fixed shifted diagonal problem per size, one CPU worker, warm kernels."""
 
+import argparse
 import json
 import statistics
 import time
@@ -9,17 +10,23 @@ import torch
 from mrlang._diagonal import shifted
 
 
-def compare(n, repeats=6):
+def compare(n, repeats=6, *, coils=False):
     gen = torch.Generator().manual_seed(259)
-    w = torch.rand(n, 1, generator=gen) * (1 + 1j)
-    b = torch.randn(n, n, generator=gen, dtype=torch.complex64)
+    if coils:
+        w = torch.randn(8, n, n, generator=gen, dtype=torch.complex64) / 8**0.5
+        b = torch.randn(4, n, n, generator=gen, dtype=torch.complex64)
+        encoding = mr.Coils
+    else:
+        w = torch.rand(n, 1, generator=gen) * (1 + 1j)
+        b = torch.randn(n, n, generator=gen, dtype=torch.complex64)
+        encoding = mr.Diagonal
     lam, tol = 0.125, 1e-5
     times = {"cg": [], "direct": []}
     worst = 0
     for i in range(repeats + 1):
         for method in reversed(times) if i % 2 else times:
             start = time.perf_counter()
-            a = mr.Diagonal(w, b.shape)
+            a = encoding(w, b.shape)
             if method == "direct":
                 x = shifted(a, b, lam=lam)
             else:
@@ -40,6 +47,9 @@ def compare(n, repeats=6):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--coils", action="store_true")
+    args = parser.parse_args()
     torch.set_num_threads(1)
     for size in (128, 256, 512):
-        print(json.dumps(compare(size), allow_nan=False), flush=True)
+        print(json.dumps(compare(size, coils=args.coils), allow_nan=False), flush=True)

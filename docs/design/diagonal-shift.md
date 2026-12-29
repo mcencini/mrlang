@@ -2,7 +2,7 @@
 
 [`_diagonal.shifted`](../../src/mrlang/_diagonal.py) is a private,
 explicit reduction for one fixed CPU system. Call
-`shifted(A, b, lam=lam)` with a diagonal **encoding** A and right side
+`shifted(A, b, lam=lam)` with a pointwise **encoding** A and right side
 b of the normal equation. There is no dispatch from CG. A request
 for a finite sequence of iterations would have a different contract.
 
@@ -20,10 +20,11 @@ diagonal d would square the wrong quantity. No diagonal inference is
 made across transforms, finite differences or an operator of unknown
 structure. See the [normal facts](weighted-normal-facts.md).
 
-The guard admits exactly Diagonal, Sampling and shape-preserving
-Multiply. It requires fixed real or complex single-precision CPU
-tensors, the exact image shape and a positive Python numeric shift in
-the FP32 normal range. It rejects live, reduced-storage or mutable
+The guard admits Diagonal, Sampling, shape-preserving Multiply
+and Coils with exactly one extra output axis. It requires fixed real or
+complex single-precision CPU tensors, the exact image shape and a
+positive Python numeric shift in the FP32 normal range.
+It rejects live, reduced-storage or mutable
 rewritten weights. An unsupported request raises. There is no floor,
 new shift or fallback. Nonfinite denominators and nonfinite solutions
 raise, as does a nonzero right-side component divided down to zero.
@@ -31,7 +32,7 @@ The reduction is exact in algebra. The single-precision calculation can
 round differently from two multiplications or an iterative solve.
 
 The implementation reuses the operator's compact broadcast view. The
-real denominator takes 4 bytes per distinct stored position, with
+real denominator takes 4 bytes per compact image position, with
 no dense matrix. Complex inputs use real componentwise division.
 Output, temporary validity masks and resolving a conjugate view can
 still take image-sized storage. Peak allocation was not measured.
@@ -61,3 +62,43 @@ a tiny dense complex128 system and check both Aᴴ(Ax) and A.N(x).
 MRLANG_WISDOM=0 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 taskset -c 3 python src/tests/bench_diagonal_shift.py
 python -m pytest -q src/tests/test_diagonal_shift.py src/tests/test_cg_plan.py
 ```
+
+## Stacked coil maps
+
+For `A = mr.Coils(maps, b.shape)`, entry i gives one sample per coil
+c, `maps[c, i] * x[i]`. The adjoint multiplies by the conjugate of each sensitivity
+and sums over c. Thus
+
+```text
+x[i] = b[i] / (λ + sum_c |maps[c, i]|²).
+```
+
+Even identical maps contribute once per coil. A zero across all coils
+again gives bᵢ/λ. An FFT, undersampling or another operation after
+the maps falls outside this check. In particular a SENSE normal can
+couple several voxels.
+
+The reduction shares the [operator norm code](../../src/mrlang/_norms.py)
+for summing squared components into one real image, coil by coil.
+It keeps shared frame and spatial axes compact while retaining the
+whole coil axis. With C maps of size n × n shared across T frames,
+the denominator uses 4n² bytes regardless of C and T. Neither C × T
+coil images nor a dense normal are formed in the direct solve. As
+above, this storage count excludes the inputs, result and validity
+checks. Overflow of the sum fails the solve.
+
+Tests include real and complex maps, one or several coils, maps
+varying by frame, shared axes and absent signal. They compare with a
+dense complex128 solve for a stack of individual diagonal matrices
+and check the residual using both operator paths.
+
+The [coil measurements](data/coil-shift.jsonl) use the same timing
+procedure, with eight random complex maps shared by four frames, on
+6f5092b7 plus this change. Reproduce with the command above and
+`--coils`.
+
+| n | CG median ms | Direct median ms | Denominator KiB | Worst relative residual, either method |
+| ---: | ---: | ---: | ---: | ---: |
+| 128 | 10.42 | 3.58 | 64 | 1.70e-6 |
+| 256 | 38.99 | 14.79 | 256 | 7.11e-6 |
+| 512 | 162.33 | 36.20 | 1024 | 8.72e-6 |
