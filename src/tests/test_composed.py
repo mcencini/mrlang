@@ -873,7 +873,7 @@ def test_coils_of_a_regular_pattern(by, way, library, monkeypatch):
     cplx = functools.partial(torch.randn, dtype=torch.complex64, generator=g)
     short = (24 // by[0], 48 // by[1])
     grid, lead = (24, 48, 40), (5, 24, 48, 40)
-    there = [torch.arange(n) % m for n, m in zip(grid, short)]
+    there = [torch.arange(n) % m for n, m in zip(grid, short, strict=False)]
     onto = torch.stack(torch.meshgrid(*there, indexing="ij"), -1)
     fold = Fold(onto, cplx(*grid[:2]), short, lead, 1)
     folded = (5, *short, 40)
