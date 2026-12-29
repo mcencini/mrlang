@@ -97,6 +97,19 @@ def test_values_density_and_gradient_are_those_of_the_sums(
     assert (back - exact.grad).norm() < 3e-4 * exact.grad.norm()
 
 
+@pytest.mark.parametrize("output", ["values", "scale"])
+def test_second_derivative_cannot_drop_the_mapping(output):
+    s, wanted, _ = draws(500, 5, False)
+    train = tools.PERK(s, wanted, features=70, noise=0.01, ridge=1e-3)
+    x = s[:11].float().requires_grad_()
+    y = getattr(train(x, axis=1), output)
+    # The direct path through x can hide a missing derivative of the map.
+    loss = (x.square().sum() + y.square().sum()) / 2
+    (g,) = torch.autograd.grad(loss, x, create_graph=True)
+    with pytest.raises(RuntimeError, match="first derivative only"):
+        torch.autograd.grad(g.sum(), x)
+
+
 def test_scaling_and_turning_an_image_leaves_its_values(device):
     s, wanted, _ = draws(3000, 8, True)
     train = tools.PERK(s, wanted, noise=0.005)

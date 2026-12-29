@@ -14,6 +14,7 @@ from typing import NamedTuple
 import torch
 
 from . import _formula
+from ._autograd import Once
 from ._runtime import card_hint, formula_library
 
 BATCH = 4096  # training signals whose features are held together
@@ -222,7 +223,7 @@ class PERK:
         )
 
 
-class _Mapped(torch.autograd.Function):
+class _Mapped(Once):
     """The mapping, which keeps only the image and what is known of it."""
 
     @staticmethod
@@ -236,7 +237,6 @@ class _Mapped(torch.autograd.Function):
         return values, density
 
     @staticmethod
-    @torch.autograd.function.once_differentiable
     def backward(ctx, values, density):
         (x, known), (perk, axis) = ctx.saved_tensors, ctx.how
         out = torch.empty_like(x)
