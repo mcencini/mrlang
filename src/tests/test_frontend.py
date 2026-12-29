@@ -228,6 +228,32 @@ def test_jit_is_an_explicit_opt_in(monkeypatch, tmp_path):
     assert len(list(tmp_path.glob("mrlang_k_*.so"))) == 1
 
 
+def test_jit_leaves_what_is_no_single_kernel_to_the_other_ways(monkeypatch, tmp_path):
+    import shutil
+
+    if not shutil.which("mlir-translate-18"):
+        pytest.skip("needs the compiler (LLVM 18), which an installation does not have")
+    monkeypatch.setenv("MRLANG_CACHE", str(tmp_path))
+    g = torch.Generator().manual_seed(13)
+    maps, x = (
+        torch.randn(s, dtype=torch.complex64, generator=g)
+        for s in ((2, 8, 8, 8), (8,) * 3)
+    )
+    masks = (torch.arange(8) % 2 == torch.arange(2)[:, None]).float()[..., None]
+    masks = masks.expand(2, 8, 8)
+    turns = torch.linalg.matrix_exp(
+        torch.tensor([[0.0, -0.08, 0.05], [0.08, 0.0, -0.1], [-0.05, 0.1, 0.0]])
+        * torch.arange(2)[:, None, None]
+    )
+    shifts = torch.tensor([[0.0, 0.0, 0.0], [0.3, -0.2, 0.1]])
+    A = mr.ShotSense(maps, masks, (1.0, 1.0, 1.0)).posed(turns, shifts)
+    monkeypatch.delenv("MRLANG_JIT", raising=False)
+    expected = A(x)
+    monkeypatch.setenv("MRLANG_JIT", "1")
+    again = mr.ShotSense(maps, masks, (1.0, 1.0, 1.0)).posed(turns, shifts)
+    assert rel(again(x), expected) < 2e-6
+
+
 def test_errors_are_raised_when_the_operator_is_written():
     maps = torch.zeros(4, 16, 16, dtype=torch.complex64)
     C = mr.Coils(maps, (16, 16))
