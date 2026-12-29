@@ -707,11 +707,6 @@ static void in_order(List& w)
 		std::swap(w.f0, w.f1);
 }
 
-/* So many blocks to an item keep a card busy: twelve for each of the 84 processors of an A40. */
-#ifndef MRLANG_ANY_SHARES
-#define MRLANG_ANY_SHARES 1024
-#endif
-
 /* Items as `Many` has them. */
 struct Beside {
 
@@ -1240,11 +1235,6 @@ struct Any {
 #ifndef MRLANG_LINES_LIBRARY
 		const bool one = (compose::Place::OUTPUT == p.store.array) && (p.store.image == next.store.image);
 		const Beside beside = { one ? 1u : (unsigned)group.items, one ? (unsigned)group.items : 1u };
-		/* An image that all items load is still in the card's cache for the next one where a block
-		 * goes over them; with few blocks the card would stand idle. */
-		const size_t blocks = (size_t)(p.in[0] * p.in[1] * p.in[2] / std::max<int64_t>(1, p.in[p.axis])) / 8;
-		const bool shares = one || ((side[0].p == other[0].p) && (blocks >= MRLANG_ANY_SHARES));
-		const Beside loading = { shares ? 1u : (unsigned)group.items, shares ? (unsigned)group.items : 1u };
 #endif
 
 		const cplx scale = { p.scale[0], p.scale[1] };
@@ -1285,7 +1275,7 @@ struct Any {
 #ifdef MRLANG_LINES_LIBRARY
 				return pass_row(d[0] * d[1], d[1], l, op, s, p.forward, p.centred);
 #else
-				const auto ops = many(op, AnyLine<2>{ other[0], other[1], d1, d2, scale, 0 }, loading);
+				const auto ops = many(op, AnyLine<2>{ other[0], other[1], d1, d2, scale, 0 }, beside);
 
 				return by_length(l, [&](auto l) { return launch_any_row(d[0] * d[1], d[1], l, ops, s, p.forward, p.centred ? 1u : 0u); });
 #endif
@@ -1316,7 +1306,7 @@ struct Any {
 
 					line_of(then) = decltype(op){ other[0], other[1], d1, d2, scale, 0 };
 
-					const auto ops = many(one, then, loading);
+					const auto ops = many(one, then, beside);
 
 					return by_length(l, [&](auto l) { return launch_any_strided(m, l, ops, s, rows, p.forward); });
 				};
@@ -1363,7 +1353,7 @@ struct Any {
 					line_of(then.line) = decltype(line){ other[0], other[1], d1, d2, scale, 0 };
 					then.mid = others;
 
-					const auto ops = many(one, then, loading);
+					const auto ops = many(one, then, beside);
 
 					return by_length(l, [&](auto l) { return launch_any_round(m, l, ops, s, rows); });
 				};

@@ -1353,6 +1353,16 @@ struct Many {
 	}
 };
 
+/* Blocks with the same places of all items follow each other in a launch, so that they run at
+ * the same time: an image that all coils load comes from the card's memory once and from its
+ * cache for the others. */
+struct Together {
+
+	unsigned item, x;	/* the block's item, and which one of its item's blocks along x it is */
+
+	MRLANG_DEVICE Together(unsigned block, unsigned items) : item(block % items), x(block / items) {}
+};
+
 /* A matrix in the middle of a transform needs more registers than the transform, up to four images
  * excepted: with 64 the coefficients went to slow memory and back at every place (ptxas -v,
  * sm_86, a matrix of eight: 1.0 KiB written and 1.4 KiB read; of four 60 bytes).  With 96 half as many threads
@@ -1372,14 +1382,15 @@ template <class Op, class L>
 __global__ MRLANG_ANY_REGISTERS(Op, L) void any_strided_kernel(Geom m, L l, const cplx* table, Many<Op> ops, int fwd, unsigned T)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
+	const Together mine(blockIdx.x, ops.items);
 
 	for (unsigned c = 0; c < ops.coils; c++) {
 
 		if (c > 0)
 			__syncthreads();
 
-		strided_block(m, l, table, ops.item(blockIdx.z + (size_t)c * ops.items), 0 != fwd, T, reinterpret_cast<cplx*>(smem),
-				blockIdx.x, blockIdx.y, threadIdx.x, blockDim.x);
+		strided_block(m, l, table, ops.item(mine.item + (size_t)c * ops.items), 0 != fwd, T, reinterpret_cast<cplx*>(smem),
+				mine.x, blockIdx.y, threadIdx.x, blockDim.x);
 	}
 }
 
@@ -1387,14 +1398,15 @@ template <class Op, class L>
 __global__ MRLANG_ANY_REGISTERS(Weighing, L) void any_round_kernel(Geom m, L l, const cplx* table, Many<Op> ops, unsigned T)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
+	const Together mine(blockIdx.x, ops.items);
 
 	for (unsigned c = 0; c < ops.coils; c++) {
 
 		if (c > 0)
 			__syncthreads();
 
-		any_round_block(m, l, table, ops.item(blockIdx.z + (size_t)c * ops.items), T, reinterpret_cast<cplx*>(smem),
-				blockIdx.x, blockIdx.y, threadIdx.x, blockDim.x);
+		any_round_block(m, l, table, ops.item(mine.item + (size_t)c * ops.items), T, reinterpret_cast<cplx*>(smem),
+				mine.x, blockIdx.y, threadIdx.x, blockDim.x);
 	}
 }
 
@@ -1402,14 +1414,15 @@ template <class Op, class L>
 __global__ MRLANG_ANY_REGISTERS(Op, L) void any_row_kernel(size_t rows, size_t plane, L l, const cplx* table, Many<Op> ops, int fwd, unsigned centred, unsigned T)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
+	const Together mine(blockIdx.x, ops.items);
 
 	for (unsigned c = 0; c < ops.coils; c++) {
 
 		if (c > 0)
 			__syncthreads();
 
-		row_block(rows, plane, l, table, ops.item(blockIdx.y + (size_t)c * ops.items), 0 != fwd, centred, T, reinterpret_cast<cplx*>(smem),
-				blockIdx.x, threadIdx.x, blockDim.x);
+		row_block(rows, plane, l, table, ops.item(mine.item + (size_t)c * ops.items), 0 != fwd, centred, T, reinterpret_cast<cplx*>(smem),
+				mine.x, threadIdx.x, blockDim.x);
 	}
 }
 
@@ -1546,6 +1559,7 @@ template <unsigned W, bool FORWARD>
 __global__ MRLANG_REGISTERS(Heavy) void any_side_kernel(Cube m, const cplx* table, const cplx* along, Many<AnySide> ops)
 {
 	extern __shared__ __align__(16) unsigned char smem[];
+	const Together mine(blockIdx.x, ops.items);
 
 	/* On the way in every item has a volume of its own. */
 	for (unsigned c = 0; c < (FORWARD ? 1 : ops.coils); c++) {
@@ -1553,10 +1567,10 @@ __global__ MRLANG_REGISTERS(Heavy) void any_side_kernel(Cube m, const cplx* tabl
 		if (c > 0)
 			__syncthreads();
 
-		const AnySide op = ops.item(blockIdx.z + (size_t)c * ops.items);
+		const AnySide op = ops.item(mine.item + (size_t)c * ops.items);
 
 		cube_side<W, FORWARD>(m, table, along, op, op.template between<FORWARD>(), reinterpret_cast<cplx*>(smem),
-				blockIdx.x, blockIdx.y, threadIdx.x, blockDim.x);
+				mine.x, blockIdx.y, threadIdx.x, blockDim.x);
 	}
 }
 
@@ -1670,7 +1684,7 @@ bool launch_any_strided(const Geom& m, L l, const Many<Op>& ops, cudaStream_t st
 
 	l.bare = tune().bare;
 
-	const dim3 grid((unsigned)((m.nx + T - 1) / T), (unsigned)rows, ops.items);
+	const dim3 grid((unsigned)((m.nx + T - 1) / T) * ops.items, (unsigned)rows);
 	any_strided_kernel<Op, L><<<grid, b.threads, shared_of(l.P, T), stream>>>(m, l, table, ops, fwd ? 1 : 0, T);
 	return true;
 }
@@ -1689,7 +1703,7 @@ bool launch_any_round(const Geom& m, L l, const Many<Op>& ops, cudaStream_t stre
 
 	l.bare = tune().bare;
 
-	const dim3 grid((unsigned)((m.nx + T - 1) / T), (unsigned)rows, ops.items);
+	const dim3 grid((unsigned)((m.nx + T - 1) / T) * ops.items, (unsigned)rows);
 	any_round_kernel<Op, L><<<grid, b.threads, shared_of(l.P, T), stream>>>(m, l, table, ops, T);
 	return true;
 }
@@ -1708,7 +1722,7 @@ bool launch_any_row(size_t rows, size_t plane, L l, const Many<Op>& ops, cudaStr
 
 	l.bare = tune().bare;
 
-	const dim3 grid((unsigned)((rows + T - 1) / T), ops.items);
+	const unsigned grid = (unsigned)((rows + T - 1) / T) * ops.items;
 	any_row_kernel<Op, L><<<grid, b.threads, shared_of(l.P, T), stream>>>(rows, plane, l, table, ops, fwd ? 1 : 0, centred, T);
 	return true;
 }
@@ -1775,7 +1789,7 @@ bool launch_any_side(const Cube& m, const Many<AnySide>& ops, cudaStream_t strea
 			|| (cudaSuccess != cudaFuncSetAttribute(any_side_kernel<W, FORWARD>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)shared)))
 		return false;
 
-	any_side_kernel<W, FORWARD><<<dim3(m.P[0], m.S, ops.items), cube_threads(m.P[2] * W, room), shared, stream>>>(m, table, along, ops);
+	any_side_kernel<W, FORWARD><<<dim3(m.P[0] * ops.items, m.S), cube_threads(m.P[2] * W, room), shared, stream>>>(m, table, along, ops);
 	return true;
 }
 
