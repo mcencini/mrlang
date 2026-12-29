@@ -81,10 +81,12 @@ def blocks(A, learned, device):
         "admm, several": lambda: mr.ADMMBlock(several, rho=[0.5, 0.7, 0.9], **solve),
         "ist, low rank": lambda: mr.ISTBlock(low_rank(w(0.05)), step=0.2),
         "admm, low rank": lambda: mr.ADMMBlock(low_rank(w(0.05)), **solve),
-        # So good a preconditioner is done after a few of the 30 steps, and what the
-        # others do is rounding: 1.7e-5 between the two loops, 2e-7 where they stop.
         "admm, circulant": lambda: mr.ADMMBlock(
-            several[:2], precond=mr.Circulant(A), **{**solve, "cg_tol": 1e-7}
+            several[:2], precond=mr.Circulant(A), **solve
+        ),
+        # Before it has converged, a step that is lost shows.
+        "admm, a few steps": lambda: mr.ADMMBlock(
+            several[:2], precond=mr.Circulant(A), cg_iters=4, cg_tol=0.0
         ),
         "pridu": lambda: mr.PRIDUBlock(P.TotalVariation(tv, w(0.1))),
         "pridu, several": lambda: mr.PRIDUBlock(several),
