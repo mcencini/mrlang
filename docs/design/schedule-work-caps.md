@@ -142,3 +142,68 @@ before the second snapshot. An allocation trace is still needed for
 ownership of short-lived peaks. The process split was tested with
 simulated counters, including three distinct sources of the same apparent
 240 MiB increase. No historical reading was reclassified.
+
+## Preparing the matched 240 MiB pair
+
+From the repository root, extract the two development exports and check the
+event on CPU. This reads the pinned archives without preparing any operator.
+
+```sh
+git show a7a5eec6:bench/schedule_data/schedules-256.jsonl.gz > first.gz
+git show a7a5eec6:bench/schedule_data/schedules-256-chosen.jsonl.gz > second.gz
+python -m bench.schedule_peak_run first.gz second.gz
+```
+
+For the separate isolated A40 measurement only, add `--measure` in a fresh
+process with wisdom disabled and one visible A40. Save standard output as
+JSON. The runner constructs the original development group, checks its
+ordinal, label, two plan names and target workspace, and compares against
+the handwritten result. A renamed or missing plan stops the run. The report
+contains the current native build identifier, all 18 observations, and
+three paired differences. These are measurements of the current build.
+Even unchanged plan names and workspace sizes cannot identify a historical
+allocation without its original counters.
+
+## Can a workspace limit also retain fast feasible plans?
+
+Run `python -m bench.schedule_headroom < export.jsonl.gz` for each of the
+three pinned development exports above. Exclude the same uncertain and
+invalid rows. Use the larger measured peak of hand and rules as cap.
+The time of each generated plan is its median of nine recorded rounds.
+
+Each cell gives **misses / over-budget admissions** in rows. A miss means
+the workspace screen excludes *every* feasible generated plan within 5%
+of the fastest feasible generated plan. An admission means at least one
+plan with measured peak above cap passes the screen. A plan admitted to
+a pool need not win. The exports overlap and are reported separately.
+
+| Export | Rows | W | W + card padding | W + old padding | W + measured spare |
+|---|---:|---:|---:|---:|---:|
+| #448 192 | 44 | 3 / 0 | 3 / 1 | 3 / 7 | 0 / 0 |
+| #440 256 | 44 | 7 / 0 | 7 / 0 | 5 / 8 | 0 / 0 |
+| #448 256 partial | 32 | 1 / 2 | 1 / 2 | 1 / 9 | 0 / 2 |
+
+W is declared workspace of the rules plan. Padding is the greater of
+floor(W/100) and 2 MiB for the card at ef9d347e or 32 MiB for the older
+screen. This isolates the rules term. The exports do not tell us the
+separate-kernel workspace estimate or available device memory, so these
+counts cannot be read as actual runtime exclusions.
+
+Measured spare is cap minus the observed rules peak. This retrospective
+comparison assumes each additional byte of work costs one byte of peak.
+It recovers coverage here, without the broad admissions of the old pad.
+For acquired lines at 25%, forward, #440 256, the rules plan declares
+167,555,072 bytes. Near-best coverage needs 335,110,144. The historical
+spare gives a limit of 400,699,392, below the first over-budget plan at
+670,220,288. Compare a same-call estimate of the separate kernels' live
+buffers with these intervals before changing the planner.
+
+The two remaining admissions are exactly the two 240 MiB anomalies.
+For slices with basis 4 the minimum near-best work and minimum unsafe
+work both equal 64 MiB (peaks 130 and 370 MiB). **No single workspace
+threshold can meet both objectives on this row.** For alike readout last,
+2 MiB suffices for near-best coverage, but keeping the rules plan requires
+128 MiB. At 128 MiB the two observed peaks include 258 and 498 MiB against
+a 260 MiB cap. Keeping the rules plan makes a threshold insufficient here
+too. These observations identify where to measure individual plan peaks.
+They do not identify the allocation responsible for either spike.
