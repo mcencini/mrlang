@@ -1,0 +1,258 @@
+"""Every way through every case of bench/groups.py, timed in one process (#412).
+
+    PYTHONPATH=src python -m bench.schedule_times --device cuda --size 256 \\
+        --out times.jsonl [--manifest cases.json] [--only lines]
+    python -m bench.schedule_evaluation cases.json < times.jsonl
+
+For each case: the way that the compiler takes by itself, every way that it can name,
+each made by its name, and what mrlang takes without the passes (the kernels written by
+hand), all on one input and in shuffled rounds.  One line of JSON a case, a decision
+that ``schedule_trace`` and ``schedule_evaluation`` read, with the numbers a score may
+use.  Images are compared with those by hand, and peak memory is measured on a card,
+both before anything is timed.  A way that fails is named with its reason, not left out.
+
+``--held-out RUN.json`` takes the cases that were fixed before any score was fitted
+(``schedule_holdout``) instead of ``--size`` and ``--coils``.  Only for a frozen score:
+RUN.json names it.
+"""
+
+import argparse
+import gc
+import json
+import os
+import platform
+import statistics
+import subprocess
+import sys
+import time
+import types
+from pathlib import Path
+
+import torch
+from mrlang import _apply, _composed, _lattice, _packed
+
+from bench import groups, schedule_holdout
+from bench.schedule_experiment import _mad, measure
+from bench.schedule_trace import decision
+
+HAND = "by hand"
+#: Further from the image by hand than this, relative, a way is wrong.
+CLOSE = 2e-6
+#: What no library says of a way yet.
+UNKNOWN = dict.fromkeys(
+    ("launches", "threads", "blocks", "shared_bytes", "predicted_s")
+)
+
+
+class Ways:
+    """The ways of one operator, in each form that mrlang has for it."""
+
+    def __init__(self, forms: dict, device) -> None:
+        self.made, self.candidates, self.why, self.selected = {}, [], [], None
+        for form, op in forms.items():
+            taken = _composed.composed(op, device)
+            if isinstance(taken, str):
+                self.why.append(f"{form}: {taken}")
+                continue
+            # The first is the one taken.  An older library cannot name them.
+            named = {"by the rules": taken}
+            if hasattr(_composed, "ways"):
+                named = _composed.ways(op, device)
+            for k, (way, made) in enumerate(named.items()):
+                name = f"{form} / {way}"
+                if isinstance(made, str):
+                    refused = {"name": name, "state": "not_compiled", "reason": made}
+                    self.candidates.append(refused)
+                    continue
+                if k == 0 and self.selected is None:
+                    self.selected = name
+                self.made[name] = made
+                counted = {"work_bytes": 8 * made.work, "moved_bytes": made.moved}
+                self.candidates.append(
+                    {"name": name, "state": "eligible", "reason": ""}
+                    | UNKNOWN
+                    | {"passes": made.passes}
+                    | counted
+                )
+
+
+def _off(got, want) -> float:
+    return float((got.reshape(want.shape) - want).norm() / want.norm())
+
+
+def timed(op, forms: dict, case: dict, device, clock, rounds: int) -> dict:
+    """One case as a decision, with the time of every way and that by hand."""
+    x = groups._cplx(*op.ishape, seed=3).to(device)
+    hand = groups._by_hand(getattr(op, "by_hand", op))
+    ways, wrong, off = Ways(forms, device), {}, {}
+    runs = {HAND: lambda: hand(x)}
+    try:
+        want, hand_peak = clock.peak(hand, x)
+    except (RuntimeError, _apply.MissingKernel) as e:
+        if ways.selected is None:
+            raise
+        # Nothing by hand to compare with: the images are those of the way taken.
+        want, hand_peak, runs = ways.made[ways.selected]._apply_native(x), 0, {}
+        lacks = f"{type(e).__name__}: {e}"[:300]
+    row = {"case": case, "level": "plan", "parent": "passes", "trial_ms": {}}
+    row |= {"candidates": ways.candidates, "selected": ways.selected}
+    row |= {"decision": "formula" if ways.selected else "none"}
+    row["skip_reason"] = " / ".join(ways.why) or "the plan by the rules"
+    for way in ways.candidates:
+        if way["state"] != "eligible":
+            continue
+        name = way["name"]
+        try:
+            made = ways.made[name]
+            got, peak = clock.peak(made._apply_native, x)
+            off[name] = _off(got, want)
+            del got
+            if clock.card:
+                way["peak_bytes"] = round(peak * 2**20)
+            if not off[name] < CLOSE:
+                wrong[name] = f"{off[name]:.1e} from the image by hand"
+            else:
+                runs[name] = lambda made=made: made._apply_native(x)
+        except Exception as e:  # the next way is worth a run
+            wrong[name] = f"{type(e).__name__}: {e}"[:300]
+    row["wrong_results"], row["off"] = wrong, off
+    synchronize = torch.cuda.synchronize if clock.card else lambda: None
+    ms = measure(runs, check=lambda *_: None, synchronize=synchronize, repeats=rounds)
+    if HAND not in runs:
+        return decision(row, ms) | {"no_reference": lacks}
+    by_hand = ms.pop(HAND)
+    picked = next((w for w in ways.candidates if w["name"] == ways.selected), {})
+    row["reference"] = {
+        "paired": True,
+        "ms": by_hand,
+        "image_ok": ways.selected in off and ways.selected not in wrong,
+        "peak_measured": clock.card,
+        "peak_bytes": round(hand_peak * 2**20) if clock.card else None,
+        "picked_peak_bytes": picked.get("peak_bytes"),
+    }
+    made = decision(row, ms)
+    made["reference"]["ms_mad"] = _mad(by_hand)
+    return made
+
+
+def _said(row: dict) -> str:
+    text, median = f"none by hand: {row.get('no_reference')}", row["median_ms"]
+    if "reference" in row:
+        text = f"by hand {statistics.median(row['reference']['ms']):8.2f} ms"
+    if row["selected"] in median:
+        text += f"   picked {median[row['selected']]:8.2f}"
+    if median:
+        best = min(median, key=median.get)
+        text += f"   best of {len(median)} {median[best]:8.2f}  {best}"
+    else:
+        text += f"   no passes: {row['skip_reason']}"
+    return text + "".join(
+        f"\n      WRONG {n}: {w}" for n, w in row["wrong_results"].items()
+    )
+
+
+def cases_of(module, run, size, coils, seed, only) -> list[dict]:
+    """What is timed, named before anything of it is made."""
+    if module is not groups:
+        cases = schedule_holdout.manifest(run)["cases"]
+        cases = [c for c in cases if c["size"] == size]
+    else:
+        cases = [
+            {"run": run, "generator": "bench/groups.py", "size": size, "coils": coils}
+            | {"seed": seed, "group": group, "ordinal": j, "way": way}
+            for group, encodings in schedule_holdout.GROUPS.items()
+            for j, directions in enumerate(encodings)
+            for way in directions.split()
+        ]
+    return [c for c in cases if c["group"] in only]
+
+
+def _held_out(index: int):
+    """bench/groups.py with the seeds of the cases kept out."""
+    source = Path(groups.__file__).read_bytes()
+    module = types.ModuleType("groups_held_out")
+    exec(schedule_holdout.seeded_source(source, index), module.__dict__)
+    return module
+
+
+def _machine(device) -> dict:
+    """Which machine, commit and library, where the caller does not say."""
+    card = device.type == "cuda"
+    lib = _composed._library(device)
+    commit = ["git", "-C", str(Path(__file__).parent), "rev-parse", "HEAD"]
+    found = subprocess.run(commit, capture_output=True, text=True, check=False)
+    return {
+        "target": device.type,
+        "device": torch.cuda.get_device_name() if card else platform.processor(),
+        "threads": None if card else torch.get_num_threads(),
+        "build": None if lib is None else _packed.content(Path(lib._name)),
+        "commit": found.stdout.strip() or None,
+        "torch": torch.__version__,
+        "precision": "complex64",
+    }
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("--device", default="cpu")
+    p.add_argument("--size", type=int, default=128)
+    p.add_argument("--coils", type=int, default=8)
+    p.add_argument("--rounds", type=int, default=9)
+    p.add_argument("--only", default=",".join(groups.GROUPS))
+    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--manifest", type=Path, help="a file that gets the list of cases")
+    p.add_argument("--held-out", type=Path, metavar="RUN.json")
+    args = p.parse_args()
+    card = args.device == "cuda"
+    device = torch.device("cuda", torch.cuda.current_device()) if card else "cpu"
+    device, clock = torch.device(device), groups._Clock(card, args.rounds)
+    todo = [(groups, args.size, args.coils, "as written")]
+    run = _machine(device)
+    if args.held_out:
+        run = json.loads(args.held_out.read_text())
+        todo = [
+            (_held_out(i), *pair, schedule_holdout.seed(i))
+            for i, pair in enumerate(schedule_holdout.PAIRS)
+        ]
+    only = args.only.split(",")
+    suites = [(t[0], *t[1:3], cases_of(t[0], run, *t[1:], only)) for t in todo]
+    if args.manifest:
+        cases = [c for *_, some in suites for c in some]
+        args.manifest.write_text(json.dumps({"cases": cases, "handwritten": cases}))
+    args.out.write_text("")
+    start = time.perf_counter()
+    for module, size, coils, cases in suites:
+        named = {(c["group"], c["ordinal"], c["way"]): c for c in cases}
+        for group in only:
+            made = module.GROUPS[group](size, coils, lambda t: t.to(device))
+            for j, (name, A, directions) in enumerate(made):
+                for way in directions:
+                    case = named[group, j, way]
+                    op = {"N": lambda A=A: A.N, "A": lambda A=A: A}.get(
+                        way, lambda A=A: A.H
+                    )()
+                    try:
+                        short = _lattice.stand_in(op, device)
+                        forms = {"given": op} if short is op else {"short": short}
+                        forms.setdefault("given", op)
+                        if hasattr(A, "by_passes"):
+                            forms = {"given": A.by_passes[way]}
+                            op.by_hand = groups._shot_by_hand(op)
+                        row = timed(op, forms, case, device, clock, args.rounds)
+                        row["name"] = name
+                        said = _said(row)
+                        with args.out.open("a") as f:
+                            f.write(json.dumps(row, allow_nan=False) + "\n")
+                    except Exception as e:  # the next case is worth a run
+                        said = f"STOPPED {type(e).__name__}: {e}"[:300]
+                    print(f"{size} {group:8} {name:34} {way:2} {said}", flush=True)
+                    del op
+                gc.collect()
+                if card:
+                    torch.cuda.empty_cache()
+    print(f"{time.perf_counter() - start:.0f} s", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    os.environ.setdefault("MRLANG_WISDOM", "off")
+    main()
