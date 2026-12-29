@@ -1478,7 +1478,12 @@ static bool pair_trip(const AnyLine<AX>& first, const Pairing& op, const Geom& m
 static bool row_trip(const AnyLine<2>& op, const List& middle, size_t rows, size_t plane, unsigned P, bool centred)
 {
 	const Side& out = op.out;
-	const bool there = (0 == out.adds) && (0 == out.w.n) && (0 == out.row.many) && (0 == out.from) && (out.n == P) && (out.e2 == P);
+	/* Where a row is written over the one that is read, it can only be made there if every value
+	 * is read before it is written: a row that is narrower, or a sum of several, is not. */
+	const Side& in = op.in;
+	const bool alike = (0 == in.from) && (in.n == P) && (0 == in.row.many) && (in.e1 == out.e1) && (in.e2 == out.e2);
+	const bool there = ((in.p != out.p) || alike) && (0 == out.adds) && (0 == out.w.n) && (0 == out.row.many)
+			&& (0 == out.from) && (out.n == P) && (out.e2 == P);
 	/* Planes that are apart, a strip of each: no more than one of them at a time. */
 	const size_t whole = (there && (out.e1 != plane)) ? plane : rows;
 	const size_t T = std::min(whole, std::max((size_t)1, (size_t)MRLANG_ANY_ROWS / P)), each = (whole + T - 1) / T;
