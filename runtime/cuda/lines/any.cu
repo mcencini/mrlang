@@ -1,6 +1,7 @@
 /* Any product as passes (any.cuh): the entries, and what a processor does with a run. */
 #include "any.cuh"
 #include "pair.cuh"
+#include "expand.cuh"
 
 #include <map>
 #include <memory>
@@ -1010,8 +1011,9 @@ static bool told(const std::vector<const char*>& given, const char** data)
 	return true;
 }
 
-/* `numbers`: three for each row of what `compose::Phase` names. */
-static bool listed(const std::vector<compose::Weight>& w, const std::vector<double>& numbers, const std::vector<const char*>& given, List* l)
+/* `numbers`: three for each row of what `compose::Phase` names; `box`: the places and the images of
+ * a group that weights are asked for. */
+static bool listed(const std::vector<compose::Weight>& w, const compose::Triple& box, int64_t images, const std::vector<double>& numbers, const std::vector<const char*>& given, List* l)
 {
 	*l = List{};
 
@@ -1021,6 +1023,15 @@ static bool listed(const std::vector<compose::Weight>& w, const std::vector<doub
 	Listed* const all[] = { &l->f0, &l->f1, &l->f2, &l->f3 };
 
 	for (const compose::Weight& one : w) {
+
+		if (one.made()) {
+#ifdef MRLANG_LINES_LIBRARY
+			*all[l->n++] = expanded(one, box, (size_t)images);
+			continue;
+#else
+			return false;
+#endif
+		}
 
 		if (compose::PHASES != one.number) {
 
@@ -1555,7 +1566,17 @@ struct Any {
 				&& (hold.size() == (size_t)plan.parts[0].arrays[0].images);
 	}
 
-	bool list(const std::vector<compose::Weight>& w, List* l) const { return listed(w, numbers, given, l); }
+	bool list(const std::vector<compose::Weight>& w, const compose::Triple& box, int64_t images, List* l) const { return listed(w, box, images, numbers, given, l); }
+	/* What lies in the middle of a pass: whole lines of the transform. */
+	bool middle(const compose::Pass& p, List* l) const
+	{
+		compose::Triple box = p.in;
+
+		if ((compose::Pass::INNER == p.kind) || (compose::Pass::ROUND == p.kind))
+			box[(size_t)p.axis] = p.length;
+
+		return list(p.middle, box, (p.matrices.size() > 1) ? p.rows : p.count, l);
+	}
 
 	/* The array that lies in the output, which is written anew then, or in the input. */
 	int lodged(bool keep) const { return strip.any() ? -1 : ((plan.lodged >= 0) && !keep) ? plan.lodged : -1; }
@@ -1619,7 +1640,7 @@ struct Any {
 			side[k].n = (unsigned)((0 == k) ? p.in : p.out)[p.axis];
 			side[k].adds = at.adds || (adds && !own);
 
-			if (!list(at.weights, &side[k].w) || !rowed(at, image, &side[k].row))
+			if (!list(at.weights, (0 == k) ? p.in : p.out, ((1 == k) && (1 == p.matrices.size())) ? p.rows : p.count, &side[k].w) || !rowed(at, image, &side[k].row))
 				return false;
 		}
 
@@ -1692,7 +1713,7 @@ struct Any {
 		op->before = side[0].w;
 		op->behind = side[1].w;
 
-		if (!list(p.middle, &op->middle))
+		if (!middle(p, &op->middle))
 			return false;
 
 		op->count = (unsigned)p.count;
@@ -1788,7 +1809,7 @@ struct Any {
 
 			List beside;
 
-			if (!list(p.middle, &f.middle) || !list(next.middle, &beside))
+			if (!middle(p, &f.middle) || !middle(next, &beside))
 				return false;
 
 			f.middle.beside(beside);
@@ -1828,6 +1849,58 @@ struct Any {
 
 	/* Pass `which` of a group of parts, each with `plan.work` places of its own.  On a
 	 * processor only passes that fold take more than one together. */
+#ifdef MRLANG_LINES_LIBRARY
+	/* A pass by itself with weights that are made for it: each thread takes some places of an axis
+	 * the pass does not mix, as many as its cache holds the weights of.  1: done, 0: they are few
+	 * or all axes are mixed, below: it went wrong. */
+	int in_boxes(size_t which, const compose::Group& group, const cplx* src, cplx* dst, bool adds, cplx* work) const
+	{
+		const compose::Pass& p = plan.parts[(size_t)group.first].passes[which];
+		bool made = false;
+
+		for (const std::vector<compose::Weight>* w : { &p.load.weights, &p.middle, &p.store.weights })
+			for (const compose::Weight& one : *w)
+				made = made || one.made();
+
+		const int64_t held = p.in[0] * p.in[1] * p.in[2], fits = MRLANG_STRIP / 2 / (int64_t)sizeof(cplx);
+
+		if (!made || (held <= fits))
+			return 0;
+
+		for (int axis = 0; axis < 3; axis++) {
+
+			const int64_t of = p.in[(size_t)axis], least = (2 == axis) ? MRLANG_LINES_RUN : 1;
+			const int64_t n = std::max(least, of * fits / held / least * least);
+
+			if ((of <= n) || !compose::detail::unmixed(p, axis, [&](int64_t m) { return m == of; }))
+				continue;
+
+			std::atomic<bool> ok{ true };
+
+			over_threads((size_t)((of + n - 1) / n), [&](size_t begin, size_t end) {
+
+				for (size_t at = begin; ok && (at < end); at++) {
+
+					compose::Strip mine;
+
+					mine.whole = true;
+					mine.of[(size_t)axis] = of;
+					mine.lo[(size_t)axis] = (int64_t)at * n;
+					mine.n[(size_t)axis] = std::min(n, of - (int64_t)at * n);
+					Expanding::mine().begin();
+
+					if (!run(which, group, src, dst, adds, work, mine))
+						ok = false;
+				}
+			});
+
+			return ok ? 1 : -1;
+		}
+
+		return 0;
+	}
+#endif
+
 	bool run(size_t which, const compose::Group& group, const cplx* src, cplx* dst, bool adds, cplx* work, const compose::Strip& strip = {}, const Last& last = {}) const
 	{
 		const compose::Part& part = plan.parts[(size_t)group.first];
@@ -1838,6 +1911,10 @@ struct Any {
 		cudaStream_t s = stream();
 		Side side[2];
 
+#ifdef MRLANG_LINES_LIBRARY
+		if (const int went = strip.any() ? 0 : in_boxes(which, group, src, dst, adds, work))
+			return 1 == went;
+#endif
 		if (!sides(p, part, src, dst, adds, work, strip, side))
 			return false;
 
@@ -1981,7 +2058,7 @@ struct Any {
 
 			d[p.axis] = P;
 
-			if (!length_of(P, &l, 0) || !list(p.middle, &middle) || !list(next.middle, &beyond))
+			if (!length_of(P, &l, 0) || !this->middle(p, &middle) || !this->middle(next, &beyond))
 				return false;
 
 			const unsigned d1 = (unsigned)d[1], d2 = (unsigned)d[2];
@@ -2240,6 +2317,9 @@ struct Any {
 	/* Passes `from` to `to` of a group. */
 	bool run(size_t from, size_t to, const compose::Group& group, const cplx* src, cplx* dst, bool adds, cplx* work, const compose::Strip& strip, const Last& last) const
 	{
+#ifdef MRLANG_LINES_LIBRARY
+		Expanding::mine().begin();
+#endif
 		for (size_t which = from; which < to; which++) {
 #ifdef MRLANG_LINES_LIBRARY
 			if (const size_t went = (1 == group.items) ? in_flat_trips(which, to, group.first, src, dst, adds, work, strip) : 0) {
@@ -2269,7 +2349,7 @@ struct Any {
 		const size_t e[3] = { (size_t)(box[1] * box[2]), (size_t)box[2], 1 };
 		List all, next;
 
-		if (!list(at.weights, &all) || !list(coil.weights, &next))
+		if (!list(at.weights, n, 1, &all) || !list(coil.weights, n, 1, &next))
 			return false;
 
 		all.beside(next);
@@ -2310,7 +2390,7 @@ struct Any {
 			for (const auto* w : { &p->passes[0].store.weights, &p->passes[1].load.weights, &p->passes[1].middle, &p->passes[1].store.weights, &p->passes[2].load.weights })
 				l->insert(l->end(), w->begin(), w->end());
 
-		if (!list(middle, &to->mid) || !list(others, &next))
+		if (!list(middle, there.out, 1, &to->mid) || !list(others, there.out, 1, &next))
 			return false;
 
 		to->mid.beside(next);
@@ -2762,6 +2842,8 @@ struct Any {
 
 			if (stage.end - stage.begin < 2) {
 
+				Expanding::mine().begin();
+
 				if (!run(stage.begin, { which, 1 }, src, dst, keep, work))
 					return false;
 
@@ -2864,6 +2946,8 @@ struct Any {
 
 #ifdef MRLANG_LINES_LIBRARY
 		const size_t parts = plan.parts.size();
+
+		Expanding::runs()++;
 
 		if (strip.any()) {
 
@@ -3009,7 +3093,7 @@ extern "C" void* mrlang_lines_any(const compose::Factor* factors, int64_t count,
 	if (!any)
 		return nullptr;
 
-	any->plan = compose::plan(factors, count, { MRLANG_ANY_MOST, MRLANG_LISTED, takes_length, takes_group, cut, !MRLANG_ANY_TABLES, !MRLANG_ANY_TABLES, MRLANG_ANY_TABLES });
+	any->plan = compose::plan(factors, count, { MRLANG_ANY_MOST, MRLANG_LISTED, takes_length, takes_group, cut, !MRLANG_ANY_TABLES, !MRLANG_ANY_TABLES, MRLANG_ANY_TABLES, !MRLANG_ANY_TABLES });
 	*why = any->plan.why;
 
 	if (!any->plan.good)

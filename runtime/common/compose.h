@@ -37,7 +37,7 @@ using Triple = std::array<int64_t, 3>;
 /// each closed by an END.  They have to be alike but for their weights.
 struct Factor {
   enum Kind : int64_t { WEIGHTS, MATRIX, TRANSFORM, RESIZE, REAL, VIEW, ORDER, SCALE, TERMS, END, ROLL, GATHER, RAMP };
-  enum Flag : int64_t { CENTRED = 1, CORNER = 2, PACKED = 4, BLENDED = 8, CHANGES = 16, GATHERS = 32 };
+  enum Flag : int64_t { CENTRED = 1, CORNER = 2, PACKED = 4, BLENDED = 8, CHANGES = 16, GATHERS = 32, EXPANDED = 64 };
 
   int64_t kind, adjoint, flags;
   int64_t type; ///< `Number` of the weights; how far a roll goes
@@ -53,6 +53,11 @@ struct Factor {
                        ///< table of int32, whose strides are then those behind the matrix,
                        ///< and the length of a line for a table of runs, else 0 (`Mix`)
   double value[2];     ///< of a scale
+  // EXPANDED: weights that are made where they are used, from a few complex numbers `data` for
+  // each entry of the axes in front of the places: those times a matrix along each of the last
+  // three axes, such as a coil's map from the centre of its spectrum.  `axes`: the addresses of
+  // the matrices, 0 for an axis along which all places are alike, then their columns; `strides`
+  // in front of the places as ever, along the places not zero where there is a matrix (`Kernel`).
   // BLENDED: the matrix of a place is a sum over some that are given, times weights of the
   // place, and is made where it is used.  `axes`: the address of the weights, 0, how many
   // matrices, entries from one to the next, entries from the weights of one to those of
@@ -78,12 +83,16 @@ static_assert(sizeof(Factor) == 44 * 8, "the caller counts 44 words to a factor"
 /// How weights are stored and read; a conjugate is one more.  Squares are of real numbers
 /// as they are stored.
 enum Number : unsigned {
-  COMPLEX = 0, REALS = 2, BF16 = 3, PAIRS = 4, REAL_PART = 6, AS_IT_IS = 7, SQUARES = 8, BF16_SQUARES = 9, PHASES = 10
+  COMPLEX = 0, REALS = 2, BF16 = 3, PAIRS = 4, REAL_PART = 6, AS_IT_IS = 7, SQUARES = 8, BF16_SQUARES = 9, PHASES = 10,
+  MADE = 12 ///< complex, from a `Kernel`
 };
 inline int64_t bytes_of(unsigned number) {
-  return number == PHASES ? 0 : number / 2 * 2 == COMPLEX ? 8 : number == BF16 || number == BF16_SQUARES ? 2 : 4;
+  return number == PHASES ? 0 : number / 2 * 2 == COMPLEX || number / 2 * 2 == MADE ? 8 : number == BF16 || number == BF16_SQUARES ? 2 : 4;
 }
-inline unsigned conjugate(unsigned n) { return n < 2 || n == 4 || n == 5 ? n ^ 1u : n; }
+inline unsigned conjugate(unsigned n) {
+  const unsigned kind = n / 2 * 2;
+  return kind == COMPLEX || kind == PAIRS || kind == MADE ? n ^ 1u : n;
+}
 
 /// Weights that follow from their place and are kept nowhere (`Factor::RAMP`): what moves a
 /// line by a number of places that is its own.  A shear, five of which turn a volume, is a
@@ -103,16 +112,31 @@ struct Phase {
   int hi() const { return axis == 0 ? 1 : 0; }
 };
 
+/// What makes weights (`Factor::EXPANDED`): that of place (z, y, x) is the sum over (k, j, i) of
+/// by[0](z, k) by[1](y, j) by[2](x, i) data(k, j, i), all complex, rows and entries one behind
+/// the other.
+struct Kernel {
+  std::array<const char *, 3> by{}; ///< null: one entry, the same at all places
+  Triple m{1, 1, 1};                ///< entries along each axis
+  Triple from{};                    ///< the first place
+  bool operator==(const Kernel &o) const { return by == o.by && m == o.m && from == o.from; }
+};
+
 /// Weights of one image; those of the next of a group lie `step` bytes on.
 struct Weight {
   const char *data = nullptr;
   Triple s{};
   int64_t step = 0;
   unsigned number = COMPLEX;
-  Phase phase; ///< of PHASES, whose steps only say that every place has its own
+  Phase phase;   ///< of PHASES, whose steps only say that every place has its own
+  Kernel kernel; ///< of MADE, whose steps say the same
+  bool made() const { return number / 2 * 2 == MADE; }
   /// So many places further on along an axis.
   void on(int d, int64_t places) {
-    data += places * s[size_t(d)] * bytes_of(number);
+    if (made())
+      kernel.from[size_t(d)] += s[size_t(d)] ? places : 0;
+    else
+      data += places * s[size_t(d)] * bytes_of(number);
     phase.from[size_t(d)] += places;
   }
 };
@@ -261,6 +285,7 @@ struct Limits {
   bool rows = false; ///< whether any transform has a row where it loads and stores, else only
                      ///< those between which are phases that follow from their place
   bool tables = false; ///< whether a transform takes a table where it loads and stores
+  bool made = false;   ///< weights that are made where they are used (`Kernel`)
 };
 
 namespace detail {
@@ -287,6 +312,7 @@ struct Token {
   int64_t reals = 0; ///< the images that become real, the first ones
   Table table;
   Phase phase;
+  Kernel kernel;
   Triple rolled{};   ///< how far every place goes round
   bool forward = true, centred = false;
   /// Of terms beside each other: each its own, for as many images, one after the other.
@@ -299,7 +325,7 @@ struct Token {
            row == o.row && column == o.column && packed == o.packed && line == o.line &&
            (nullptr == kept) == (nullptr == o.kept) && blend.same(o.blend) && axis == o.axis &&
            length == o.length && forward == o.forward && centred == o.centred &&
-           table.begin == o.table.begin && table.end == o.table.end;
+           table.begin == o.table.begin && table.end == o.table.end && kernel == o.kernel;
   }
   /// Whether places go elsewhere along an axis, for any term.
   bool turns(int d) const {
@@ -768,6 +794,19 @@ struct Maker {
         for (int d = 0; d < 3; ++d)
           if (go[d] == 1)
             t.s[d] = 0;
+        if (g.flags & Factor::EXPANDED) {
+          if (!limits.made)
+            return no("weights that are made where they are used");
+          t.number = adjoint ? MADE + 1 : MADE;
+          for (int d = 0; d < 3; ++d) {
+            t.kernel.by[size_t(d)] = reinterpret_cast<const char *>(g.axes[d]);
+            t.kernel.m[size_t(d)] = g.axes[3 + d];
+            // A matrix has a row for each place of the axis it was given for.
+            if (g.axes[d] && (f->out_rank < 3 - d || f->out[f->out_rank - 3 + d] != go[d]))
+              return no("the spatial axes are taken apart");
+            t.s[size_t(d)] = g.axes[d] != 0;
+          }
+        }
         break;
       case Factor::MATRIX: {
         if (g.axis >= li)
@@ -1427,6 +1466,7 @@ struct Maker {
     w.data = t.data + at * bytes_of(t.number);
     w.s = t.s;
     w.phase = t.phase;
+    w.kernel = t.kernel;
     if (t.number == PHASES)
       w.phase.row += at;
     for (int d = 0; d < 3; ++d)
@@ -1531,6 +1571,11 @@ struct Maker {
     for (const Matrix &m : p.matrices)
       if (m.number == PHASES && (p.kind != Pass::ROUND || p.axis != m.phase.axis || !p.middle.empty()))
         return false;
+    // Samples that fold are taken by several items at once, whose weights lie at equal distances.
+    if (picks(p.kind) || p.load.table.many || p.store.table.many)
+      for (const std::vector<Weight> *w : {&p.load.weights, &p.middle, &p.store.weights})
+        if (std::any_of(w->begin(), w->end(), [](const Weight &v) { return v.made(); }))
+          return false;
     if (limits.phases)
       return true;
     const auto moves = [&](const Weight &v) { return v.number == PHASES && v.phase.axis == p.axis; };
@@ -1698,7 +1743,7 @@ struct Maker {
         return no("images that do not lie at equal distances");
     for (const std::vector<Pass> &step : all)
       if (!std::all_of(step.begin(), step.end(), [&](const Pass &p) { return placed(p); }))
-        return no("phases that follow from the place, beside other weights");
+        return no("weights that follow from the place, beside others or where samples fold");
     for (std::vector<Pass> &step : all)
       for (Pass &p : step)
         for (std::vector<Weight> *w : {&p.load.weights, &p.middle, &p.store.weights})
@@ -2081,7 +2126,7 @@ namespace detail {
 /// Whether two passes do the same, wherever they read and write.
 inline bool like(const std::vector<Weight> &a, const std::vector<Weight> &c) {
   return std::equal(a.begin(), a.end(), c.begin(), c.end(), [](const Weight &u, const Weight &w) {
-    return u.s == w.s && u.step == w.step && u.number == w.number && u.phase == w.phase;
+    return u.s == w.s && u.step == w.step && u.number == w.number && u.phase == w.phase && u.kernel == w.kernel;
   });
 }
 
@@ -2556,7 +2601,7 @@ inline std::vector<Candidate> plans(const Factor *factors, int64_t count, const 
     ways(limits, nullptr);
   }
   const int64_t many = int64_t(1) << 40;
-  const Limits none{many, many, nullptr, nullptr, any_cut, true, true, true};
+  const Limits none{many, many, nullptr, nullptr, any_cut, true, true, true, true};
   Limits l = limits;
   l.most = none.most;
   ways(l, "a matrix across too many images");
@@ -2570,6 +2615,8 @@ inline std::vector<Candidate> plans(const Factor *factors, int64_t count, const 
   ways(l, "three trips through a volume");
   l = limits, l.phases = none.phases;
   ways(l, "phases that follow from the place, beside other weights");
+  l = limits, l.made = none.made;
+  ways(l, "weights that are made where they are used");
   l = limits, l.rows = none.rows;
   ways(l, "a row of a matrix beside a transform");
   l = limits, l.tables = none.tables;

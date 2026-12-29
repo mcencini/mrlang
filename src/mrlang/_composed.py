@@ -35,7 +35,7 @@ from ._linop import (
 #: ``Factor::Kind`` of compose.h.
 WEIGHTS, MATRIX, TRANSFORM, RESIZE, REAL, VIEW = range(6)
 ORDER, SCALE, TERMS, END, ROLL, GATHER, RAMP = range(6, 13)
-CENTRED, CORNER, PACKED, BLENDED, CHANGES, GATHERS = 1, 2, 4, 8, 16, 32
+CENTRED, CORNER, PACKED, BLENDED, CHANGES, GATHERS, EXPANDED = 1, 2, 4, 8, 16, 32, 64
 #: ``Number`` of compose.h.
 NUMBERS = {torch.complex64: 0, torch.float32: 2, torch.bfloat16: 3}
 PAIRS = 4
@@ -120,7 +120,7 @@ def _records(f: LinearOperator, device, held: list) -> list[list[int]] | None:
     if (one := getattr(f, "_inflated_bytes", 0)) and not _whole(
         f.oshape[0], one, device
     ):
-        return None
+        return _expanded(f, device, held, adjoint)
     made = hasattr(f, "_inflate")  # anew for every slab
     if isinstance(f, Multiply) and not (f._each or f._rounded or made):
         w = as_given(f)
@@ -285,6 +285,36 @@ def _whole(coils: int, one: int, device) -> bool:
     if slab is not None and slab < coils:
         return False
     return coils * one <= min(WHOLE_MAPS, _stream.available(device) // 8)
+
+
+def _expanded(f, device, held: list, adjoint: bool) -> list[list[int]] | None:
+    """Maps that the passes make where they read or write the image, of the kernels of
+    ``CoilKernels`` and a matrix along each axis, and their scale as weights."""
+    from ._coils import CoilKernels, Made
+
+    if type(f) is not CoilKernels or len(f.spatial) > 3 or device.type != "cpu":
+        return None
+    made, back = Made(f), len(f.spatial)
+    kernels = made.kernels
+    if not _there(kernels, device):
+        return None
+    held += [kernels, *made.by]
+    by = [0] * (3 - back) + [m.data_ptr() for m in made.by]
+    sizes = [1] * (3 - back) + list(kernels.shape[-back:])
+    # A step along the places says that all are different.
+    each, places = math.prod(kernels.shape[-back:]), [0] * back
+    step = 1
+    for a in reversed(range(back)):
+        places[a], step = step, step * f.spatial[a]
+    strides = [each, *[0] * (len(f.oshape) - 1 - back), *places]
+    given = {"flags": EXPANDED, "weights": (kernels.data_ptr(), 0, strides)}
+    out = [_record(WEIGHTS, adjoint, f.ishape, f.oshape, **given, axes=[*by, *sizes])]
+    if f.scale is not None:
+        scale = f._scale_on(device)
+        held.append(scale)
+        weights = _laid(scale, f.ishape)
+        out.append(_record(WEIGHTS, adjoint, f.ishape, f.ishape, weights=weights))
+    return out if adjoint else out[::-1]
 
 
 def _reads(table) -> list[int]:
