@@ -921,3 +921,28 @@ def test_what_a_way_tries_for_itself_is_not_its_time(tmp_path, monkeypatch):
     assert _choices.pick("outer", (1,), costs, lambda: ways, HOST, told=told) == "f"
     assert set(told["trial_ms"]) == set(costs)
     assert _choices._INNER.get() is None
+
+
+def test_every_plan_is_looked_at_once_whatever_the_formula_says(monkeypatch):
+    # Bytes moved do not know what stays in a cache: the plan with the most of them may
+    # be the fastest, so one way of each is near enough to be timed.
+    g = torch.Generator().manual_seed(4)
+    n = (64, 128, 128)
+    maps = torch.randn(2, *n, dtype=torch.complex64, generator=g)
+    lines = (torch.rand(*n[:2], 1, generator=g) < 0.4).float()
+    N = mr.Sense(maps, mask=lines.expand(n).contiguous()).N
+    asked = []
+
+    def pick(what, case, costs, *rest, **more):
+        if what == "passes":
+            asked.append(costs)
+        return next(iter(costs))
+
+    monkeypatch.setattr(_choices, "pick", pick)
+    N(torch.randn(*n, dtype=torch.complex64, generator=g))
+    costs = max(asked, key=len)
+    first, plans = next(iter(costs.values())), {}
+    for name, cost in costs.items():
+        plans.setdefault(_choices.plan_of(name), []).append(cost / first)
+    assert len(plans) > 3 and max(max(p) for p in plans.values()) > 1.6
+    assert max(min(p) for p in plans.values()) < 1.6  # ``CLOSE``, machines.h

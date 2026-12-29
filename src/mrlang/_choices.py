@@ -314,6 +314,12 @@ def near(costs: dict) -> list:
     return [names[i] for i in extension().near(tuple(costs.values()), TRIALS)]
 
 
+def plan_of(name: str) -> str:
+    """The passes in the name of a way, without the form of the operator in front and
+    without how they are launched behind."""
+    return name.rpartition(" / ")[0].split(": ", 1)[-1]
+
+
 def leading(costs: dict) -> list:
     """What a card times of ``costs``: the first of them, the way by the rules, the
     fastest by the formula, and the fastest that goes through the volume in another
@@ -323,18 +329,14 @@ def leading(costs: dict) -> list:
     and different plans less so.  On an A40 these hold one within a twentieth of the
     best in 223 of 225 products (issue 412, replayed from recorded times).  Where there
     is one plan and all agree there is nothing to time."""
-
-    def plan(name: str) -> str:  # without the form in front and how it is launched
-        return name.rpartition(" / ")[0].split(": ", 1)[-1]
-
     order = sorted(costs, key=costs.get)
     manner = {n: n.rpartition(" / ")[2].split()[0] for n in order}
     other = [n for n in order if manner[n] != manner[order[0]]]
     lead = {next(iter(costs)), order[0], *other[:1]}
     if len(lead) == 2:
         lead.update([n for n in order if n not in lead][:1])
-    plans = {plan(n) for n in lead}
-    lead.update([n for n in order if plan(n) not in plans][:1])
+    plans = {plan_of(n) for n in lead}
+    lead.update([n for n in order if plan_of(n) not in plans][:1])
     return [n for n in costs if n in lead]
 
 

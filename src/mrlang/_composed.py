@@ -890,11 +890,16 @@ def _taken(
         }
     # The formula tells what is not worth a trial, and no more: the bytes moved do not
     # know what stays in a cache.  So the way by the rules is only left for one that was
-    # timed.
-    # What a kernel of all of ``op`` works in is not known, and on a card the kernels
-    # win as a rule.
-    first = told["rules_s"]
-    costs = {n: max(first + 0.1 * (s := seconds(w)), 1.1 * s) for n, w in fits.items()}
+    # timed.  What a kernel of all of ``op`` works in is not known, and on a card the
+    # kernels win as a rule.
+    # It orders the ways through one plan well, and different plans less so: the first
+    # way of each plan is looked at before the others, whatever the formula says.
+    first, plans, costs = told["rules_s"], {_choices.plan_of(rules)}, {}
+    for n in sorted(fits, key=lambda n: seconds(fits[n])):
+        s, plan = seconds(fits[n]), _choices.plan_of(n)
+        costs[n] = max(first + 0.1 * s, 1.1 * s if plan in plans else 0.0)
+        plans.add(plan)
+    costs = {n: costs[n] for n in fits}
     for form in _forms(op):  # each is looked at, however many bytes it moves
         leads = next((n for n in fits if n.startswith(form)), rules)
         costs[leads] = min(costs[leads], 1.1 * first)
