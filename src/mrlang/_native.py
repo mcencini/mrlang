@@ -925,7 +925,8 @@ class ProxStep:
             self._soft(PROX_SOFT, layout_of(prior._on_device(pool.device), self.shape))
         elif kind is P.Tangent:
             self._soft(PROX_TANGENT, layout_of(prior, self.shape))
-            c.point = prior.point.data_ptr()
+            self.point = prior.point
+            c.point = self.point.data_ptr()
         elif kind is P.Slope:
             self._slope(pool, turns, skip, coefficients)
             return
@@ -1286,13 +1287,15 @@ def parts_of(places, pool: Pool, turn: Callable | None = None) -> Parts:
     """How the image, and the coil maps if there are any, lie apart; ``turn``: what
     else to do when the places from ``first`` on have their turn."""
     flat, room, c = places.flat, places.maps, Parts()
-    stride = torch.empty(flat.shape, device="meta").stride()
     c.count, c.size = places.count, places.size
-    ones = 4 - len(flat.order)
+    ones = 4 - len(flat.image)
     size = (places.size, *flat.image[1:])
     # The places first, then ones, then what is left of the image.
     c.shape[:] = (size[0], *(1,) * ones, *size[1:])
-    far = [stride[a] for a in flat.order]
+    far = getattr(flat, "far", None)
+    if far is None:
+        stride = torch.empty(flat.shape, device="meta").stride()
+        far = [stride[a] for a in flat.order]
     c.stride[:] = (far[0], *(0,) * ones, *far[1:])
     near = getattr(flat, "near", None) or torch.empty(size, device="meta").stride()
     c.near[:] = (near[0], *(0,) * ones, *near[1:])
@@ -2279,6 +2282,23 @@ def unhalve(half: torch.Tensor, shape) -> torch.Tensor:
     x = torch.empty(shape, dtype=torch.complex64, device=half.device)
     _converted("unhalve", half, x, x.numel())
     return x
+
+
+def in_halves(x: torch.Tensor) -> tuple[torch.Tensor, float]:
+    """``x`` with pairs of halves, and the unit they are multiples of: for ``Halved``
+    in runtime/common/halves.h.  With one unit for all, small entries keep their digits
+    down to 1e-9 of the largest."""
+    parts = torch.view_as_real(x)
+    low, high = parts.aminmax()
+    unit = float(torch.maximum(-low, high)) / 65504 or 1.0
+    out = torch.empty(parts.shape, dtype=torch.float16, device=x.device)
+    for a, b in zip(parts, out, strict=True):  # not a second array of singles
+        b.copy_(a / unit)
+    return out, unit
+
+
+def from_halves(half: torch.Tensor, unit: float) -> torch.Tensor:
+    return torch.view_as_complex(half.float().mul_(unit))
 
 
 def _converted(name: str, given: torch.Tensor, out: torch.Tensor, n: int) -> None:

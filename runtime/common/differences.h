@@ -171,15 +171,15 @@ template <class W, class C = real> struct Shared {
 };
 
 /// The same for the derivative z = m w + e p of a shrinkage at p, applied to w: see
-/// `tangent` of the backends.
-template <class W> struct Leaning {
+/// `tangent` of the backends.  P: how p is read.
+template <class W, class P> struct Leaning {
   static constexpr bool Paired = false;
   using Array = W;
   W w;
   const cx *c; // m and e
   int64_t n, each;
   real both, less;
-  const cx *p;
+  P p;
   MRLANG_HD cx operator()(int64_t i, int k) const {
     const cx f = c[i + k * each];
     return (both - less * (1 - f.x)) * w[i + k * n] + (less * f.y) * p[i + k * n];

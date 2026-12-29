@@ -192,6 +192,8 @@ struct What {
   double ratio = 0;               //
   const void *point = nullptr;    // ... or the derivative at this array, and for those
   const void *beyond = nullptr;   // from `split` on at the other
+  double unit = 0;                // They are `Halved`, of this unit, or 0,
+  double further = 0;             // and of that
   /// How many factors have room in an entry of an array.
   int64_t numbers() const { return point || first->pairs ? 1 : 2; }
   int identities = 0;             // SOLVE: the G that are the identity, and
@@ -652,8 +654,9 @@ public:
     whole = shapes;
     halves.assign(shapes.size(), 0);
     rough(state);
+    pairs(false); // first, as another one may take a sum from these
     if (card)
-      pairs();
+      pairs(true);
     place();
     wait();
     write(whats);
@@ -1149,14 +1152,15 @@ private:
 
   /// Two sums over the same arrays, or one of them and the result of the first, are one
   /// pass with two results: an image and the extrapolation from the last one, say.  Not
-  /// where a product takes the first into its last store (`passing`), and for a card alone:
-  /// a processor's passes share their trips through the cache already (runtime/cpu/sweep.h).
-  void pairs() {
+  /// where a product takes the first into its last store (`passing`).  Without `always` only
+  /// where one after the other they need an array more: that is all a processor gains, whose
+  /// passes share their trips through the cache already (runtime/cpu/sweep.h).
+  void pairs(bool always) {
     for (std::size_t i = 0; i < steps.size(); ++i) {
       if (!plain(steps[i]) || takes(i))
         continue;
       for (std::size_t j = i + 1; j < steps.size(); ++j)
-        if (plain(steps[j]) && joins(i, j)) {
+        if (plain(steps[j]) && joins(i, j, always)) {
           Node &one = steps[i];
           one.second = through(one, steps[j].source);
           one.dual = steps[j].out;
@@ -1177,8 +1181,9 @@ private:
       append(all, t.v == one.out ? t.c * one.source : Terms{t});
     return all;
   }
-  /// Whether the sum j may be made with the sum i, in no more memory.
-  bool joins(std::size_t i, std::size_t j) const {
+  /// Whether the sum j may be made with the sum i, in no more memory; or, unless `always`,
+  /// in less: j reads all that i does, and nobody reads two of these after it.
+  bool joins(std::size_t i, std::size_t j, bool always) const {
     const Node &one = steps[i], &two = steps[j];
     if (shapes[one.out] != shapes[two.out] || (one.when != ALWAYS && one.when != two.when))
       return false;
@@ -1206,6 +1211,9 @@ private:
     for (int v : inputs)
       if (!spent[v])
         drop(v);
+    const auto stays = [&](int v) { return !std::count(second.begin(), second.end(), v); };
+    if (!always && (std::any_of(first.begin(), first.end(), stays) || free.size() < 2))
+      return false;
     // The first result alone may not be one that only the second was made of.
     return fits && !std::count(free.begin(), free.end(), one.out) && (j == i + 1 || !free.empty());
   }
@@ -1480,6 +1488,8 @@ private:
           from != NONE) {
         o.point = whats[from].point;
         o.beyond = whats[from].beyond;
+        o.unit = whats[from].unit;
+        o.further = whats[from].further;
       }
       if (s.kind == SETTLE || s.kind == DIVERGE) {
         o.in[0] = at(s.beside);
@@ -1708,8 +1718,10 @@ public:
   /// and those gradients, of which `lent` lose their values.  `packed`, by array of
   /// `saved(needs)`: those that are there in halves (`Stored`).  Where only passes that
   /// read them so have them, they stay so if that takes less memory: see `light`.
-  Backward backward(const Flags &needs, const Flags &given, const Flags &lent, bool fresh,
-                    const Flags &packed);
+  /// `some`: the inputs whose gradients anybody reads, all that need one or fewer; those
+  /// of the learned scalars are not made then.
+  Backward backward(const Flags &needs, const Flags &some, const Flags &given, const Flags &lent,
+                    bool fresh, const Flags &packed);
 
   /// The transpose again and again, for a step that is at its fixed point: the sum of
   /// (J^T)^k d.  A turn takes d to J^T d and adds that, so d gets smaller, and a
@@ -2324,10 +2336,10 @@ inline std::vector<int> Step::wanted(const Flags &needs, const std::vector<Kept>
   return out;
 }
 
-inline Step::Backward Step::backward(const Flags &needs, const Flags &given, const Flags &lent,
-                                     bool fresh, const Flags &packed) {
+inline Step::Backward Step::backward(const Flags &needs, const Flags &some, const Flags &given,
+                                     const Flags &lent, bool fresh, const Flags &packed) {
   saved(needs); // first, as it decides which sums are kept
-  Transpose t(*this, needs, given);
+  Transpose t(*this, some, given, some == needs);
   Backward out{nullptr, wanted(needs, t.held), t.places};
   std::vector<int> from = t.at;
   from.insert(from.end(), t.incoming.begin(), t.incoming.end());

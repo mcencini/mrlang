@@ -232,7 +232,8 @@ PyObject *step_near(Step &step, int what, mrlang::list::Shape image, mrlang::lis
   return none();
 }
 PyObject *step_shrinkage(Step &step, int what, Address first, Address second, int64_t split,
-                         double ratio, Address point, Address beyond) {
+                         double ratio, Address point, Address beyond, double unit,
+                         double further) {
   if (PyErr_Occurred())
     return nullptr;
   auto &w = described(step, what);
@@ -242,6 +243,8 @@ PyObject *step_shrinkage(Step &step, int what, Address first, Address second, in
   w.ratio = ratio;
   w.point = point.at;
   w.beyond = beyond.at;
+  w.unit = unit;
+  w.further = further;
   return none();
 }
 PyObject *step_system(Step &step, int what, int identities, std::vector<int> terms, double tol,
@@ -329,13 +332,14 @@ PyObject *step_repeated(Step &step, std::vector<int> state, bool tested, Flags m
 
 /// (the list, which of `saved(needs)` it reads, by input that needs a gradient
 /// which output that is or -1)
-PyObject *step_backward(Step &step, Flags needs, Flags given, Flags lent, bool fresh,
+PyObject *step_backward(Step &step, Flags needs, Flags some, Flags given, Flags lent, bool fresh,
                         Flags packed) {
   if (!sized("inputs", needs.size(), step.inputs.size()) ||
+      !sized("inputs", some.size(), step.inputs.size()) ||
       !sized("outputs", given.size(), step.outputs.size()) ||
       !sized("arrays", packed.size(), step.saved(needs).size()))
     return nullptr;
-  auto made = step.backward(needs, given, lent, fresh, packed);
+  auto made = step.backward(needs, some, given, lent, fresh, packed);
   Ref list = holder(compiled_type, made.list);
   return list ? tuple(std::move(list), made.wants, made.places).release() : nullptr;
 }
@@ -401,7 +405,7 @@ PyMethodDef step_methods[] = {
     python<step_near>("near", "near(what, image, result, axes, plain, back, grid): a pass over "
                               "neighbours"),
     python<step_shrinkage>("shrinkage",
-                           "shrinkage(what, first, second, split, ratio, point, beyond): "
+                           "shrinkage(what, first, second, split, ratio, point, beyond, unit, further): "
                            "its layouts, and where it is the derivative of one"),
     python<step_system>("system", "system(what, identities, terms, tol, drop, iters, apart): "
                                   "of a solve"),
@@ -419,8 +423,8 @@ PyMethodDef step_methods[] = {
     python<step_repeated>("repeated",
                           "repeated(state, tested, mixed, rough, image): the step again and again, "
                           "whose outputs are these inputs of the next"),
-    python<step_backward>("backward", "backward(needs, given, lent, fresh, packed): its transpose, what "
-                                      "that reads, and where the gradients are"),
+    python<step_backward>("backward", "backward(needs, some, given, lent, fresh, packed): its transpose, "
+                                      "what that reads, and where the gradients are"),
     python<step_tangent>("tangent", "tangent(needs, moved, lent): its derivative, what that "
                                     "reads, and where the outputs' changes are"),
     python<step_adjoint>("adjoint",

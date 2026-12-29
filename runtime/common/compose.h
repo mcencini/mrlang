@@ -738,6 +738,11 @@ struct Maker {
         t.kind = Token::LINE;
         t.forward = !adjoint;
         t.centred = g.flags & Factor::CENTRED;
+        // Over axes of length 1 alone nothing happens, but a product may be only that.
+        if (std::all_of(axes.begin(), axes.end(), [&](int a) { return gi[a] == 1; })) {
+          t.kind = Token::MOVE;
+          break;
+        }
         for (int a : axes) {
           t.axis = a;
           t.length = gi[a];

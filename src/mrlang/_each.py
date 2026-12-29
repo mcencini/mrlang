@@ -66,7 +66,7 @@ def largest(parts, iters: int, noise: Callable, most: float = 0.0) -> float | No
             parts.turn(first)
             found.append(largest(parts.places, iters, noise, most))
         return max(found)
-    if len(parts.flat.order) > 4 or not _fits(parts, "fista"):
+    if len(parts.flat.image) > 4 or not _fits(parts, "fista"):
         return None
     normal = _Turning(parts) if items else parts.normal
 
