@@ -171,31 +171,63 @@ def translated(text: pathlib.Path) -> dict[str, dict[str, int]]:
     return reported(done.stderr + done.stdout)
 
 
+def variants(text: str) -> dict[str, str]:
+    """The kernels in a file of text: name, and what tells one from another of that name
+    in another file, where labels have other numbers."""
+    found = {}
+    for part in re.split(r"(?=^(?:\.\w+ )*\.entry )", text, flags=re.M)[1:]:
+        name = re.search(r"\.entry (\w+)", part)[1]
+        body = re.sub(
+            r"BB\d+_|^\s*\.loc.*\n", "", part.partition("\n}")[0], flags=re.M
+        )
+        found[name] = hashlib.sha256(body.encode()).hexdigest()
+    return found
+
+
 def libraries(new: pathlib.Path, old: pathlib.Path, every: int, work) -> int:
-    """Compare the kernels of two builds; how many became worse."""
+    """Compare the kernels of two builds; how many became worse.  Files share names of
+    kernels, not always their text: one is worse if it is worse than all that the older
+    build has under its name, and unclear if only than some."""
     now, before = texts(new, work / "now"), texts(old, work / "before")
     changed = [p for made, p in now.items() if made not in before]
-    entry = re.compile(r"\.entry (\w+)")
-    names = {n for p in changed[::every] for n in entry.findall(p.read_text())}
-    # Where they lie there: files have other numbers, and some kernels lie in many.
-    others, wanted = [], set(names)
+    names = {n for p in changed[::every] for n in variants(p.read_text())}
+    # Where they lie there, each text once: files have other numbers.
+    others, seen = [], set()
     for path in before.values():
-        if here := wanted & {*entry.findall(path.read_text())}:
-            others.append(path)
-            wanted -= here
+        here = {kv for kv in variants(path.read_text()).items() if kv[0] in names}
+        if here - seen:
+            others.append((path, here - seen))
+            seen |= here
     with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
         has = [*pool.map(translated, changed[::every])]
-        had = {k: v for made in pool.map(translated, others) for k, v in made.items()}
+        made = [*pool.map(translated, [path for path, _ in others])]
+    had: dict = {}
+    for (_, here), said in zip(others, made, strict=True):
+        for name, _ in here:
+            had.setdefault(name, []).append(said[name])
     print(f"{new.name}: {len(changed)} of {len(now)} files of text differ", end="")
     print(f", {len(has)} looked at, {len(names - {*had})} kernels are new")
-    bad = 0
-    for name, what in sorted({k: v for made in has for k, v in made.items()}.items()):
-        none = dict.fromkeys(KINDS, 0)
-        said = faults(none | what, none | had[name]) if name in had else []
-        bad += len(said)
-        for one in said:
-            print(f"  {readable(name)}\n    FAULT: {one}")
+    lines, bad = compared([kv for one in has for kv in one.items()], had)
+    print("\n".join(lines), end="\n" if lines else "")
     return bad
+
+
+def compared(now: list[tuple[str, dict]], had: dict[str, list]) -> tuple[list, int]:
+    """What to say of kernels against all those of their name before, and the faults."""
+    none, lines, bad = dict.fromkeys(KINDS, 0), [], 0
+    for name, what in sorted(
+        {(k, *v.items()): (k, v) for k, v in now}.values(), key=str
+    ):
+        said = [faults(none | what, none | one) for one in had.get(name, [])]
+        if not any(said):
+            continue
+        worse = all(said)
+        bad += worse
+        lines.append(f"  {readable(name)}")
+        for one in min(filter(None, said), key=len):
+            how = "FAULT" if worse else f"unclear, {len(said)} of this name before"
+            lines.append(f"    {how}: {one}")
+    return lines, bad
 
 
 def sources(ref: str | None, out: pathlib.Path) -> pathlib.Path:
