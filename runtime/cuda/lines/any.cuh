@@ -2378,7 +2378,7 @@ bool launch_any_strided(const Geom& m, L l, const Many<Op>& given, cudaStream_t 
 			const size_t high = SUMS ? (m.scatter ? l.P : m.n_out) : m.gather ? l.P : m.n_in;
 			const auto whole = [&]() {
 
-				end.shelves = (shared_of(l.P, T) + 15) / 16 * 16;
+				end.shelves = (shared_of(l.P, T, threads) + 15) / 16 * 16;
 				return end.shelves + sizeof(cplx) * high * T * end.samples;
 			};
 
