@@ -71,6 +71,22 @@ def _laid(w: torch.Tensor, shape, pairs: bool = False) -> tuple[int, int, list[i
     return w.data_ptr(), NUMBERS[w.dtype], strides
 
 
+def _alike(f: LinearOperator, w: torch.Tensor) -> torch.Tensor:
+    """A pattern or another real function with one entry along every axis where all are
+    the same: the transforms there and back along it undo each other.  Not one that is
+    written into between runs."""
+    if w.is_complex() or w.requires_grad or getattr(f, "_refilled", False):
+        return w
+    from ._choices import _level
+
+    for axis, n in enumerate(w.shape):
+        first = w.narrow(axis, 0, 1)
+        if n > 1 and torch.equal(w.narrow(axis, n - 1, 1), first):
+            lines = w.movedim(axis, -1)
+            w = first if _level(lines if w.dim() > 1 else lines[None]) else w
+    return w
+
+
 def _told(w: torch.Tensor, shape, held: list) -> tuple[int, int, list[int]]:
     """Weights on ``meta``, whose array is told with every run (``Composed.given``): in
     place of an address their number (``MRLANG_ANY_GIVEN`` of any.cu)."""
@@ -133,6 +149,7 @@ def _records(f: LinearOperator, device, held: list) -> list[list[int]] | None:
         if not f.pairs and w.dtype not in NUMBERS:
             return None
         held.append(_once(w))
+        w = w if f.pairs else _alike(f, w)
         weights = _laid(w, f.oshape, f.pairs)
         steps = [_record(WEIGHTS, adjoint, *shapes, weights=weights)]
         # A volume that multiplies every coil beside its map (`_layout._Placed`).
@@ -598,14 +615,47 @@ def _apart_from(op: LinearOperator, device: torch.device):
 
 def case_of(op: LinearOperator) -> tuple:
     """What tells ``op`` from others in wisdom, as far as names do."""
-    factors = tuple((f._name(), f.ishape, f.oshape) for f in op._factors())
-    return factors, os.environ.get("MRLANG_CORE_CACHE", "")
+
+    def kinds(f) -> tuple:  # of the numbers that its weights are stored in
+        held = (f.op if isinstance(f, _Adjoint) else f).__dict__.values()
+        return tuple(str(w.dtype) for w in held if isinstance(w, torch.Tensor))
+
+    told = [(f._name(), f.ishape, f.oshape, kinds(f)) for f in op._factors()]
+    return tuple(told), os.environ.get("MRLANG_CORE_CACHE", "")
 
 
 def kernels_of(op: LinearOperator, device: torch.device) -> LinearOperator | None:
     """``op`` by the kernels of its parts where all are there."""
     parts = _apart_from(op, device)
     return None if parts is None else parts[0]
+
+
+def _forms(op: LinearOperator) -> dict[str, LinearOperator]:
+    """``op`` in each form it is written in, by what the names of its ways begin with:
+    with short transforms where samples in a regular pattern allow them
+    (``_lattice.stand_in``), and as it was given."""
+    given = op.__dict__.get("_given")
+    return {"": op} if given is None else {"short: ": op, "given: ": given}
+
+
+def _every_way(op: LinearOperator, device: torch.device, lacking: bool) -> dict:
+    """The ``ways`` of all forms."""
+    out, seen = {}, set()
+    for form, written in _forms(op).items():
+        for name, way in ways(written, device, lacking).items():
+            same = name, *((way.moved, way.work) if isinstance(way, Composed) else ())
+            if same not in seen:
+                out[form + name] = way
+            seen.add(same)
+    return out
+
+
+def _way_of(op: LinearOperator, device: torch.device, name: str) -> Composed | str:
+    """That of a name in ``_every_way``, or why not."""
+    for form, written in _forms(op).items():
+        if name.startswith(form):
+            return composed(written, device, name[len(form) :])
+    return "no way of that name"
 
 
 #: The kernels of the parts of a product, beside the names of its passes.
@@ -645,12 +695,12 @@ def _taken(
 
     case, among = (case_of(op), plan), ("ways", parts is not None)
     if (name := _choices.remembered("passes", case, among, device)) is not None:
-        found = None if name == PARTS else composed(op, device, name)
+        found = None if name == PARTS else _way_of(op, device, name)
         if not isinstance(found, str) and (found is not None or parts is not None):
             told.update(selected=name, decision="wisdom")
             return found
 
-    listed = ways(op, device, lacking=False)
+    listed = _every_way(op, device, lacking=False)
     rules = next(iter(listed), "")
     fits = {
         n: w
@@ -663,6 +713,9 @@ def _taken(
     # win as a rule.
     first = told["rules_s"]
     costs = {n: 1.1 * max(first, w.moved / rate) for n, w in fits.items()}
+    for form in _forms(op):  # each is looked at, however many bytes it moves
+        leads = next((n for n in fits if n.startswith(form)), rules)
+        costs[leads] = 1.1 * first
     held = {n: 8 * w.work for n, w in fits.items()}
     costs[rules] = first
     if parts is not None:
@@ -709,20 +762,25 @@ def chosen(op: LinearOperator, device: torch.device, dtype) -> Composed | None:
     key = "composed", device
     if key not in op._kept:
         op._kept[key] = None
-        if isinstance(found := composed(op, device), Composed):
-            op._kept[key] = _taken(op, found, device)
+        for written in _forms(op).values():
+            if isinstance(found := composed(written, device), Composed):
+                op._kept[key] = _taken(op, found, device)
+                break
     return op._kept[key]
 
 
 def force(op: LinearOperator, device: torch.device, way: str) -> None:
     """From now on ``op`` goes the way of this name, one of ``ways`` or ``PARTS``, the
     kernels of its parts.  An error where it cannot; wisdom neither asked nor told."""
+    from . import _lattice
+
+    op._kept.clear()  # what would call the way taken before
+    op = _lattice.stand_in(op, device)
     found = None
-    if way != PARTS and isinstance(found := composed(op, device, way), str):
+    if way != PARTS and isinstance(found := _way_of(op, device, way), str):
         raise ValueError(f"no way {way!r} through {op!r}: {found}")
     if way == PARTS and _apart_from(op, device) is None:
         raise ValueError(f"no kernels of the parts of {op!r}")
-    op._kept.clear()  # what would call the way taken before
     op._kept["composed", device] = found
     op._kept["choice", device] = {"selected": way, "decision": "forced"}
 
@@ -730,17 +788,21 @@ def force(op: LinearOperator, device: torch.device, way: str) -> None:
 def told(op: LinearOperator, device: torch.device) -> dict:
     """What there was to choose from for ``op`` and what was taken, why and by which
     numbers, as docs/design/schedule-audit.md asks for it.  None: not known."""
+    from . import _lattice
+
+    op = _lattice.stand_in(op, device)
     chosen(op, device, torch.complex64)
     kept = op._kept.get(("choice", device), {})
     unknown = dict.fromkeys(("moved_bytes", "work_bytes", "launches", "predicted_s"))
     every = {}
-    for name, way in ways(op, device).items():
+    for name, way in _every_way(op, device, True).items():
         if isinstance(way, str):
             every[name] = {"state": "not_representable", "reason": way, **unknown}
         else:
             every[name] = _known_of(way, 8 * way.work, None)
-    for name, known in kept.get("candidates", {}).items():
-        every[name] = known
+    if (parts := _apart_from(op, device)) is not None:
+        every[PARTS] = _known_of(None, parts[1], None)
+    every.update(kept.get("candidates", {}))
     return {
         "level": "plan",
         "parent": "passes",

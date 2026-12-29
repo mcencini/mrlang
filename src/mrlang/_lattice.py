@@ -52,6 +52,7 @@ from ._linop import (
     _tensor_type,
     adjoint_pair,
     as_given,
+    bare,
     same,
 )
 from ._rewrite import folded
@@ -637,6 +638,10 @@ def stand_in(op: LinearOperator, device: torch.device, dtype=torch.complex64):
             from . import _items
 
             made = _items.without_ones(op, device, dtype)
+        if made is not None and not same(
+            made, op
+        ):  # the trial compares both (``_composed._forms``)
+            made.__dict__["_given"] = bare(op)
         op._kept[key] = made
     return op._kept[key] or op
 

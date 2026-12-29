@@ -631,6 +631,37 @@ def test_every_way_through_a_product_gives_its_image(some, library, monkeypatch)
     assert len(seen) > (0 if most == 40 else 3), seen
 
 
+@pytest.mark.parametrize("alike", [(0,), (1,), (2,), (0, 1), (0, 2), (1, 2), (0, 1, 2)])
+def test_a_pattern_written_out_in_full_is_alike_all_the_same(
+    alike, library, monkeypatch
+):
+    """Transforms along an axis on which the pattern does not depend undo each other,
+    whether it was given so or as an array of all samples."""
+    monkeypatch.setattr(
+        _composed, "_library", lambda device: _composed._entries(library[0])
+    )
+    grid, host = (6, 4, 8), torch.device("cpu")
+    g = torch.Generator().manual_seed(5)
+    few = [1 if d in alike else n for d, n in enumerate(grid)]
+    mask = torch.rand(*few, generator=g) > 0.5
+    maps = torch.randn(2, *grid, dtype=torch.complex64, generator=g)
+    x = torch.randn(*grid, dtype=torch.complex64, generator=g)
+    made = []
+    for given in (mask, mask.expand(grid).contiguous()):
+        N = mr.Sense(maps, mask=given.float()).N
+        made.append(_composed.composed(_Compose(N._factors(), simple=True), host))
+    assert made[0].passes == made[1].passes and made[0].moved == made[1].moved
+    got, want = made[1]._apply_native(x), made[0]._apply_native(x)
+    assert (got - want).norm() <= 1e-6 * want.norm()
+    mask = mask.expand(grid).clone()  # one sample is not alike
+    mask[0, 0, 0] = ~mask[0, 0, 0]
+    N = _Compose(mr.Sense(maps, mask=mask.float()).N._factors(), simple=True)
+    y = x.to(torch.complex128)
+    for f in reversed(N._factors()):
+        y = applied(f, y)
+    assert (_composed.composed(N, host)._apply_native(x) - y).norm() < 1e-5 * y.norm()
+
+
 def test_the_trial_may_take_any_way(monkeypatch):
     """An operator gives its image whichever way it is told to go, by the choice or by
     hand, and says what it had to choose from."""
