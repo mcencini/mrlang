@@ -416,8 +416,8 @@ int main() {
     }
   if (mrlang_lines_held_bytes() != 300) return 5;
   device = 0;
-  mrlang_lines_release();  /* the other card keeps what it is using */
-  if (mrlang_lines_held_bytes() != 200 || where.size() != 2) return 6;
+  mrlang_lines_release();  /* the other card keeps what it is using, both their tables */
+  if (mrlang_lines_held_bytes() != 200 || where.size() != 3 || !where.count((void*)table[0])) return 6;
   return strays ? 7 : 0;
 }
 """
