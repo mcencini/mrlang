@@ -2484,7 +2484,11 @@ struct Any {
 
 					const Twice<decltype(one)> ops(many(one, then, twice ? Beside{ (unsigned)group.times, (unsigned)group.items } : beside), there, twice);
 
-					return by_length(l, [&](auto l) { return launch_any_strided(m, l, ops, s, rows, p.forward, answer); });
+					/* What the coils of a block do one after the other: all to one image, or each to its own. */
+					const bool sums = (ops.coils > 1) && (other[1].p == side[1].p) && (0 != other[1].adds) && (0 == side[1].row.many)
+						&& (!twice || (far[1].adds == side[1].adds));
+
+					return by_length(l, [&](auto l) { return launch_any_strided(m, l, ops, s, rows, p.forward, answer, sums, side[1].adds); });
 				};
 				constexpr int AX = decltype(op)::axis;
 				const Gathered fall = gathered(p.load), rise = gathered(p.store, true, p.store.fills && !side[1].adds);
