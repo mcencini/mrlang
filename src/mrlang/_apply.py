@@ -650,11 +650,12 @@ def _run(
         passes = _composed.chosen(op, x.device, dtype)
     finally:
         _choices._LENT.reset(token)
-    if passes is not None:
+    split = None if passes is None else _composed.allowed(op, passes, x.device)
+    if passes is not None and (split is None or split.whole(x.device)):
         to = out if out is not None and out.dtype == dtype else None
         to = to if to is not None and to.device == x.device else None
         if (launch := passes.launch_of(x.device)) is not None:
-            asked._kept["again"] = launch, None, x.device
+            asked._kept["again"] = launch, split, x.device
             return launch.run(
                 x.to(dtype).contiguous(), to, False, add and to is not None
             )
@@ -754,7 +755,7 @@ def _repeats(launch, split, device, x) -> bool:
         or not x.is_contiguous()
         or x.is_conj()
         or x.is_neg()
-        or (split is not None and not _stream.choose(split, device).whole)
+        or (split is not None and not _stream.whole(split, device))
     )
 
 
@@ -786,7 +787,10 @@ def _adding_plan(op: LinearOperator, x: torch.Tensor) -> Plan | None:
         return None
     op = _lattice.stand_in(op, x.device, torch.complex64)
     plan = _plan(op, x.device, torch.complex64)
-    return plan if getattr(plan.steps[-1].op, "_adds", False) else None
+    last = plan.steps[-1].op
+    if len(plan.steps) == 1 and isinstance(last, _composed.Composed):
+        return None  # ``_run`` adds with them, and keeps how they are called
+    return plan if getattr(last, "_adds", False) else None
 
 
 def last_adds(op: LinearOperator, x: torch.Tensor) -> bool:
@@ -891,7 +895,7 @@ def _attempt(op: LinearOperator, x: torch.Tensor) -> torch.Tensor | None:
         return None
     launch, splits = ready
     for split in splits:
-        if not _stream.choose(split, x.device).whole:
+        if not _stream.whole(split, x.device):
             return None
     return launch.attempt(x)
 
@@ -901,7 +905,8 @@ def _keep_ready(op: LinearOperator, device: torch.device) -> None:
     ran = _lattice.stand_in(op, device)
     if (passes := ran._kept.get(("composed", device))) is not None:
         if (launch := passes.launch_of(device)) is not None:
-            op._kept["ready"] = launch, ()
+            split = _composed.allowed(ran, passes, device)
+            op._kept["ready"] = launch, () if split is None else (split,)
         return
     plan = ran._kept.get("plans", {}).get(torch.complex64, {}).get(device)
     if plan is None:

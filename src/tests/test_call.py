@@ -50,8 +50,10 @@ def launch_of(op, x):
     return op._kept["ready"][0]
 
 
+@pytest.mark.parametrize("passes", ["0", "1"])
 @pytest.mark.parametrize("name", NAMES)
-def test_the_same_bits_as_through_ctypes(name, device, monkeypatch):
+def test_the_same_bits_as_through_ctypes(name, passes, device, monkeypatch):
+    monkeypatch.setenv("MRLANG_COMPOSED", passes)
     x = cplx(*operators("cpu")[name].ishape, seed=3).to(device)
     op = operators(device)[name]
     launch = launch_of(op, x)
@@ -62,7 +64,8 @@ def test_the_same_bits_as_through_ctypes(name, device, monkeypatch):
     monkeypatch.setattr(_call, "extension", lambda: None)
     other = operators(device)[name]
     want = other(x)
-    assert type(launch_of(other, x)) is _call.Launch
+    if passes == "0":  # which run by themselves without the extension
+        assert type(launch_of(other, x)) is _call.Launch
     for y in (*got, out):
         assert torch.equal(y, want) and y.dtype == want.dtype
 
@@ -150,6 +153,32 @@ def test_streaming_is_still_asked_for():
         finally:
             _apply._run = kept
     assert calls and torch.allclose(got, want)
+
+
+def test_slabs_and_a_budget_by_hand_hold_for_passes_too():
+    """A product that goes as passes goes in slabs where the user asks for them, and
+    with a budget that its passes do not keep to."""
+    from mrlang import _stream
+
+    op = operators("cpu")["normal"]
+    x = cplx(*op.ishape, seed=3)
+    want = op(x)
+    (kept,) = op._kept["ready"][1]
+    if type(kept) is not _stream.Passes:
+        pytest.skip("no passes")
+    cpu = x.device
+    assert kept.whole(cpu)
+    with mr.memory(slab=1):
+        assert not kept.whole(cpu)
+        for _ in range(2):
+            assert torch.allclose(op(x), want)
+    kept.work, kept.least = 1000, 10
+    with mr.memory(budget=999):
+        assert not kept.whole(cpu)
+    with mr.memory(budget=1000):
+        assert kept.whole(cpu)
+    with mr.memory(device="meta"):
+        assert not kept.whole(cpu)
 
 
 def test_weights_with_a_gradient_never_take_it():

@@ -16,8 +16,8 @@ from itertools import pairwise
 
 import torch
 
-from . import _counts, _runtime
-from ._call import extension, launch
+from . import _call, _counts, _runtime, _stream
+from ._call import launch
 from ._linop import (
     FFT,
     Blend,
@@ -312,8 +312,6 @@ def _blended(f, adjoint: bool, device, held: list) -> list[list[int]] | None:
 def _whole(coils: int, one: int, device) -> bool:
     """Whether maps kept as kernels, of ``one`` bytes a coil, may be made for all
     coils at once: few bytes, and nobody asked for fewer coils at a time."""
-    from . import _stream
-
     slab = _stream._SETTINGS.get().slab
     if slab is not None and slab < coils:
         return False
@@ -622,7 +620,7 @@ class Composed(LinearOperator):
 
     def launch_of(self, device: torch.device):
         """The passes as ``_call.launch`` packs kernels: a call without the planner."""
-        if self.called is None or extension() is None:
+        if self.called is None or _call.extension() is None:
             return None
         if "launch" not in self._kept:
             fn, words, slot = self.called
@@ -750,7 +748,7 @@ def _taken(
     samples picked one by one, 4 threads) took 80 ms for 319.  So they are timed once as
     far as there is patience for it.  Where there is none ``passes``, the way by the
     rules, runs, and on a card the kernels if all are there and the memory is enough."""
-    from . import _apply, _choices, _stream
+    from . import _apply, _choices
 
     card = _choices.machine(device) if device.type == "cuda" else None
     rate = card.memory if card else _choices.processor().moving[-1][1]
@@ -867,6 +865,15 @@ def chosen(op: LinearOperator, device: torch.device, dtype) -> Composed | None:
                 op._kept[key] = _taken(op, found, device)
                 break
     return op._kept[key]
+
+
+def allowed(op: LinearOperator, passes: Composed, device: torch.device):
+    """What says before each run whether ``passes`` may take ``op`` whole, or None where
+    nothing else could: with slabs or a budget set by hand it goes in slabs instead,
+    unless the passes hold no more than that (``_stream.Passes``)."""
+    forced = op._kept.get(("choice", device), {}).get("decision") == "forced"
+    split = None if forced or op.__dict__.get("_whole") else _stream.find_split(op)
+    return None if split is None else _stream.Passes(split, 8 * passes.work)
 
 
 def force(op: LinearOperator, device: torch.device, way: str) -> None:
