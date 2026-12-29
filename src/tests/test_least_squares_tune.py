@@ -156,3 +156,28 @@ def test_long_radial_check_selection():
     }
     out = plan.solve(b)
     assert out.normal_residual <= plan.tol * out.initial_normal_residual
+
+
+def test_replaced_weight_with_same_version():
+    _, op, b = problem()
+    plan = mr.tune_least_squares(op, b, damp=0.5, rounds=3)
+    y = b.clone().requires_grad_()
+    x = mr.least_squares(op, y, method="lsqr", implicit=True, damp=0.5).x
+    changed = torch.zeros_like(op.weights)
+    assert changed._version == op.weights._version
+    op.weights = changed
+    with pytest.raises(RuntimeError, match="tensor replaced"):
+        plan.solve(b)
+    with pytest.raises(RuntimeError, match="tensor replaced"):
+        torch.autograd.grad(x.real.sum(), y)
+
+
+def test_replaced_trajectory():
+    from test_precond import disc, spokes
+
+    a = mr.NUFFT(spokes(32, 40), (32, 32), toeplitz=False)
+    b = a(disc(32))
+    plan = mr.tune_least_squares(a, b, damp=0.5, rounds=3)
+    a.traj = a.traj.clone()
+    with pytest.raises(RuntimeError, match="tensor replaced"):
+        plan.solve(b)

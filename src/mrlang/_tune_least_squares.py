@@ -13,6 +13,8 @@ import torch
 from . import _layout, _stream
 from ._least_squares import (
     LeastSquaresResult,
+    _bindings,
+    _check_bindings,
     _iterative,
     _reduction,
     _settings,
@@ -54,6 +56,7 @@ class LeastSquaresPlan:
     budget: int | None
     _encoding: LinearOperator = field(repr=False)
     _versions: tuple = field(repr=False)
+    _sources: tuple = field(repr=False, compare=False)
 
     def solve(self, b: torch.Tensor) -> LeastSquaresResult:
         """Use the selected method once. Refuse an unconverged result."""
@@ -62,6 +65,7 @@ class LeastSquaresPlan:
             or self.budget != _stream.given_budget()
         ):
             raise RuntimeError("retune after changing CPU threads or the memory budget")
+        _check_bindings(self._encoding, self._sources)
         if _layout._written(self._encoding._factors()) != self._versions:
             raise RuntimeError("retune after changing the encoding weights")
         result = least_squares(
@@ -157,6 +161,7 @@ def tune_least_squares(
     if adaptive:
         check = 5
     _settings(damp, tol, iters, check, max_state_bytes, allow_normal, False)
+    bindings = _bindings(a)
     versions = _layout._written(a._factors())
     if versions is None:
         raise ValueError("tuning requires fixed weights with version counters")
@@ -222,6 +227,7 @@ def tune_least_squares(
     valid = [t for t in trials if t.rejection is None]
     if not valid:
         raise RuntimeError(f"no converged least-squares method: {rejected}")
+    _check_bindings(a, bindings)
     if _layout._written(a._factors()) != versions:
         raise RuntimeError("encoding weights changed during tuning")
     best, reason = _pick(valid, baseline, check)
@@ -239,4 +245,5 @@ def tune_least_squares(
         _stream.given_budget(),
         a,
         versions,
+        bindings,
     )
