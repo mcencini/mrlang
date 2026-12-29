@@ -38,10 +38,15 @@ class EveryWay(unittest.TestCase):
         for row in rows:
             self.assertEqual(row["wrong_results"], {}, row["name"])
             self.assertEqual(row["missing"], [])
+            for control in row["controls"].values():
+                self.assertNotIn("reason", control)
+                self.assertEqual(len(control["ms"]), 3)
         self.assertGreater(sum(bool(r["evaluation_ms"]) for r in rows), 40)
         result = report(suite, rows)
         self.assertEqual(result["missing_cases"], [])
-        self.assertEqual(result["complete"], sum(bool(r["selected"]) for r in rows))
+        # What cannot name every way, or has nothing by hand beside it, does not count.
+        whole = [r for r in rows if r["enumeration_complete"] and "reference" in r]
+        self.assertEqual(result["complete"], sum(bool(r["selected"]) for r in whole))
         # A processor's memory is not measured, and unknown is not good enough.
         self.assertFalse(result["point4"])
 

@@ -19,6 +19,7 @@ RUN.json names it.
 import argparse
 import gc
 import json
+import math
 import os
 import platform
 import statistics
@@ -29,13 +30,15 @@ import types
 from pathlib import Path
 
 import torch
-from mrlang import _apply, _composed, _lattice, _packed
+from mrlang import _apply, _composed, _lattice, _packed, _runtime
 
 from bench import groups, schedule_holdout
 from bench.schedule_experiment import _mad, measure
 from bench.schedule_trace import decision
 
 HAND = "by hand"
+#: The passes as they come without a name, and a plain call, which may take kernels.
+UNFORCED, CALLED = "unforced", "called"
 #: Further from the image by hand than this, relative, a way is wrong.
 CLOSE = 2e-6
 #: What no library says of a way yet.
@@ -49,22 +52,28 @@ class Ways:
 
     def __init__(self, forms: dict, device) -> None:
         self.made, self.candidates, self.why, self.selected = {}, [], [], None
+        self.unforced, self.complete = None, True
         for form, op in forms.items():
             taken = _composed.composed(op, device)
             if isinstance(taken, str):
                 self.why.append(f"{form}: {taken}")
                 continue
+            first = self.unforced is None
+            if first:
+                self.unforced = taken  # a control of its own, whatever the list says
             # The first is the one taken.  An older library cannot name them.
             named = {"by the rules": taken}
             if hasattr(_composed, "ways"):
                 named = _composed.ways(op, device)
+            else:
+                self.complete = False
             for k, (way, made) in enumerate(named.items()):
                 name = f"{form} / {way}"
                 if isinstance(made, str):
                     refused = {"name": name, "state": "not_compiled", "reason": made}
                     self.candidates.append(refused)
                     continue
-                if k == 0 and self.selected is None:
+                if k == 0 and first:
                     self.selected = name
                 self.made[name] = made
                 counted = {"work_bytes": 8 * made.work, "moved_bytes": made.moved}
@@ -80,18 +89,38 @@ def _off(got, want) -> float:
     return float((got.reshape(want.shape) - want).norm() / want.norm())
 
 
+def _peak(run, x, card: bool):
+    """The output, and the bytes at the highest beside what was held: those of PyTorch,
+    and those that the libraries take from the card by themselves and keep between runs
+    (volumes, plans of transforms), which the driver tells.  None on a processor."""
+    run(x)  # a kernel is loaded with its first run
+    if not card:
+        return run(x), None
+    gc.collect()
+    torch.cuda.synchronize()
+    _runtime._give_back()
+    held, free = torch.cuda.memory_reserved(), torch.cuda.mem_get_info()[0]
+    before = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    y = run(x)
+    torch.cuda.synchronize()
+    most = torch.cuda.max_memory_allocated() - before
+    taken = free - torch.cuda.mem_get_info()[0]
+    return y, most + max(0, taken - (torch.cuda.memory_reserved() - held))
+
+
 def timed(op, x, forms: dict, case: dict, device, clock, rounds: int) -> dict:
     """One case as a decision, with the time of every way and that by hand."""
     hand = groups._by_hand(getattr(op, "by_hand", op))
     ways, wrong, off = Ways(forms, device), {}, {}
     runs = {HAND: lambda: hand(x)}
     try:
-        want, hand_peak = clock.peak(hand, x)
+        want, hand_peak = _peak(hand, x, clock.card)
     except (RuntimeError, _apply.MissingKernel) as e:
         if ways.selected is None:
             raise
         # Nothing by hand to compare with: the images are those of the way taken.
-        want, hand_peak, runs = ways.made[ways.selected]._apply_native(x), 0, {}
+        want, hand_peak, runs = ways.made[ways.selected]._apply_native(x), None, {}
         lacks = f"{type(e).__name__}: {e}"[:300]
     row = {"case": case, "level": "plan", "parent": "passes", "trial_ms": {}}
     row |= {"candidates": ways.candidates, "selected": ways.selected}
@@ -103,20 +132,38 @@ def timed(op, x, forms: dict, case: dict, device, clock, rounds: int) -> dict:
         name = way["name"]
         try:
             made = ways.made[name]
-            got, peak = clock.peak(made._apply_native, x)
+            got, way["peak_bytes"] = _peak(made._apply_native, x, clock.card)
             off[name] = _off(got, want)
             del got
-            if clock.card:
-                way["peak_bytes"] = round(peak * 2**20)
-            if not off[name] < CLOSE:
+            if not math.isfinite(off[name]):
+                wrong[name], off[name] = f"{off[name]}: an image without numbers", None
+            elif not off[name] < CLOSE:
                 wrong[name] = f"{off[name]:.1e} from the image by hand"
             else:
                 runs[name] = lambda made=made: made._apply_native(x)
         except Exception as e:  # the next way is worth a run
             wrong[name] = f"{type(e).__name__}: {e}"[:300]
     row["wrong_results"], row["off"] = wrong, off
+    row["enumeration_complete"] = ways.complete
+    row["controls"] = {}
+    for name, run in ((UNFORCED, ways.unforced), (CALLED, op)):
+        if run is None or (name == CALLED and hasattr(op, "by_hand")):
+            continue  # ShotSense calls the kernel of a shot itself
+        run = run._apply_native if name == UNFORCED else run
+        try:
+            got, peak = _peak(run, x, clock.card)
+            apart = _off(got, want)
+            del got
+            if not apart < CLOSE:
+                raise ArithmeticError(f"{apart:.1e} from the image by hand")
+            row["controls"][name] = {"peak_bytes": peak, "off": apart}
+            runs[name] = lambda run=run: run(x)
+        except Exception as e:
+            row["controls"][name] = {"reason": f"{type(e).__name__}: {e}"[:300]}
     synchronize = torch.cuda.synchronize if clock.card else lambda: None
     ms = measure(runs, check=lambda *_: None, synchronize=synchronize, repeats=rounds)
+    for name, control in row["controls"].items():
+        control["ms"] = ms.pop(name, None)
     if HAND not in runs:
         return decision(row, ms) | {"no_reference": lacks}
     by_hand = ms.pop(HAND)
@@ -126,7 +173,8 @@ def timed(op, x, forms: dict, case: dict, device, clock, rounds: int) -> dict:
         "ms": by_hand,
         "image_ok": ways.selected in off and ways.selected not in wrong,
         "peak_measured": clock.card,
-        "peak_bytes": round(hand_peak * 2**20) if clock.card else None,
+        "peak_bytes": hand_peak,
+        "peak_scope": "PyTorch's peak and what the libraries hold after the run",
         "picked_peak_bytes": picked.get("peak_bytes"),
     }
     made = decision(row, ms)
