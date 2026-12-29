@@ -96,7 +96,7 @@ struct Shared {
                              int numbers = 0, bool tabled = false) {
     fit(a, kind, own, threads, enough, most, numbers);
     if (tabled)
-      places = bytes, bytes += size_t(a.K) * wide * sizeof(int64_t);
+      places = whole_16(bytes), bytes = places + size_t(a.K) * wide * sizeof(int64_t);
     if (bytes > most)
       wide = 0;
   }
@@ -135,6 +135,8 @@ struct Shared {
     bytes += wide * voxel;
   }
 
+  MRLANG_HD static constexpr size_t whole_16(size_t n) { return (n + 15) & ~size_t(15); }
+
   /// As many of V voxels at a time as fit, but no more than the same number of pieces needs:
   /// what a last piece has too much is worked on as well.
   MRLANG_HD static constexpr int evenly(int V, size_t fit) {
@@ -149,7 +151,7 @@ struct Shared {
     size_t at = 0;
     const auto take = [&](size_t size) {
       const size_t here = at;
-      at += (size + 7) & ~size_t(7);
+      at += whole_16(size);
       return here;
     };
     take(own);
@@ -181,10 +183,10 @@ struct Shared {
     bytes = at;
   }
 
-  /// What lies there from byte `at` on.  Every part begins at a whole number of 8 bytes, and only
-  /// where nvcc sees that does it read a complex number at once.
+  /// What lies there from byte `at` on.  Every part begins at a whole number of 16 bytes, and only
+  /// where nvcc sees that does it read two complex numbers at once.
   template <class T> __device__ __forceinline__ static T *there(size_t at) {
-    return reinterpret_cast<T *>(scratch + at / sizeof(int64_t));
+    return reinterpret_cast<T *>(scratch + at / 16 * 2);
   }
   /// For matrices with rows of n: the third is behind the first.
   __device__ __forceinline__ Work<float> work(int n) const { return work(n, G, vectors, line); }
@@ -192,9 +194,9 @@ struct Shared {
     Work<float> w;
     w.G = Shared::there<cx>(G);
     w.V = Shared::there<cx>(vectors);
-    w.line = Shared::there<float>(line);
-    w.sums = w.line + 5 * n;
-    w.bound = w.sums + n;
+    w.sums = Shared::there<float>(line); // read with the rows of V, four at once
+    w.line = w.sums + n;
+    w.bound = w.line + 5 * n;
     w.more = reinterpret_cast<int *>(w.bound + 2);
     return w;
   }
