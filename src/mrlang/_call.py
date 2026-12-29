@@ -139,6 +139,26 @@ def launch(steps, ishape, dtype: torch.dtype, device: torch.device):
     )
 
 
+class Itself:
+    """An operator that is one kernel but no plain function, passes on a card, called
+    like a ``launch``: what is asked of ``x`` is asked in the extension, and
+    ``_apply_native`` does the rest."""
+
+    def __init__(self, op, start, device: torch.device) -> None:
+        """``start``: any C function, which is not called."""
+        blanks = [0, 0, 0, 0]
+        asks = launch(
+            [(start, blanks, 2, op.oshape)], op.ishape, torch.complex64, device
+        )
+        self.op, self.takes = op, asks.takes
+
+    def run(self, x, out, spend: bool = False, add: bool = False) -> torch.Tensor:
+        return self.op._apply_native(x, out, add)
+
+    def attempt(self, x: torch.Tensor) -> torch.Tensor | None:
+        return self.op._apply_native(x) if self.takes(x) else None
+
+
 IN_PLACE, ADDS = 1, 2  # what a line kernel says it can (`Able`, lines.cuh)
 
 

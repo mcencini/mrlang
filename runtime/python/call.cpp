@@ -390,6 +390,12 @@ PyObject *attempt(const Plan &plan, PyObject *x) {
   return plan.run(x, nullptr, false, false);
 }
 
+/// Whether `attempt` would run the kernels.
+PyObject *takes(const Plan &plan, PyObject *x) {
+  const int yes = plan.plain(x);
+  return yes < 0 ? nullptr : PyBool_FromLong(yes);
+}
+
 /// (function, arguments, where the output's begin, the output's shape, the
 /// function that stands in for a line kernel or 0, whether it is one, the settings of
 /// the line kernel's library or 0)
@@ -490,6 +496,7 @@ PyMethodDef launch_methods[] = {
                        "to it with add, or another array comes back"),
     python<attempt>("attempt", "attempt(x): the same with every condition checked; None if one is "
                                "not met"),
+    python<takes>("takes", "takes(x): whether every condition of attempt is met"),
     {nullptr, nullptr, 0, nullptr}};
 
 PyType_Slot launch_slots[] = {

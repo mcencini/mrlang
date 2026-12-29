@@ -685,9 +685,12 @@ class Composed(LinearOperator):
         return None if call is None else (call, [0, 0, self._passes.at, 0, 0], 3)
 
     def launch_of(self, device: torch.device):
-        """The passes as ``_call.launch`` packs kernels: a call without the planner."""
-        if self.called is None or _call.extension() is None:
+        """The passes as ``_call.launch`` packs kernels: a call without the planner.
+        Without it a call took 50 to 80 us more on an A40's machine (issue 412)."""
+        if _call.extension() is None:
             return None
+        if self.called is None:  # a card's, which may ask for idle memory and run again
+            return _call.Itself(self, self._lib.mrlang_lines_any_run, device)
         if "launch" not in self._kept:
             fn, words, slot = self.called
             kernel = types.SimpleNamespace(line=fn, plain=None)
