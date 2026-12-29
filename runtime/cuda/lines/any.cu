@@ -2264,7 +2264,7 @@ struct Any {
 	/* One end of the planes, whose passes run along `axis`: that of the first part, with the steps
 	 * to the next coil in the lists. */
 	bool end_of(const compose::Place& at, const compose::Place& coil, const compose::Triple& box, const compose::Triple& n,
-			cplx* base, int axis, int64_t from, bool loads, AnyPlanes::End* to) const
+			cplx* base, int axis, const compose::Planes& planes, int64_t from, bool loads, AnyPlanes::End* to) const
 	{
 		const size_t e[3] = { (size_t)(box[1] * box[2]), (size_t)box[2], 1 };
 		List all, next;
@@ -2273,34 +2273,40 @@ struct Any {
 			return false;
 
 		all.beside(next);
-		*to = AnyPlanes::End{ base + (size_t)at.image * e[0] * (size_t)box[0], e[axis], e[1 - axis], (unsigned)from, (unsigned)n[axis], {}, {} };
+		*to = AnyPlanes::End{ base + (size_t)at.image * e[0] * (size_t)box[0], e[axis], e[planes.across(axis)], e[planes.row], (unsigned)from, (unsigned)n[axis], {}, {} };
 		shared(all, true, loads, &to->all, &to->own);
 
-		if (0 == axis)
-			return true;
-
 		for (List* const l : { &to->all, &to->own })
-			by_lines(l);
+			by_lines(l, axis, planes);
 
 		return true;
 	}
 
-	/* The first of the outer axes and the second change places: lines before planes. */
-	static void by_lines(List* l)
+	/* The axes as a plane has them: its lines, the planes, a row. */
+	static void by_lines(List* l, int axis, const compose::Planes& planes)
 	{
-		for (Listed* const w : { &l->f0, &l->f1, &l->f2, &l->f3 })
-			std::swap(w->s0, w->s1);
+		for (Listed* const w : { &l->f0, &l->f1, &l->f2, &l->f3 }) {
+
+			const auto s0 = w->s0;
+			const auto s1 = w->s1;
+			const auto s2 = w->s2;
+			const auto of = [&](int d) { return (0 == d) ? s0 : (1 == d) ? s1 : s2; };
+
+			w->s0 = of(axis);
+			w->s1 = of(planes.across(axis));
+			w->s2 = of(planes.row);
+		}
 	}
 
 	/* All that an item of the planes is, from its first coil on. */
-	bool plane_of(const compose::Part& part, const compose::Part& coil, const cplx* src, cplx* dst, bool keep, AnyPlanes* to) const
+	bool plane_of(const compose::Planes& planes, const compose::Part& part, const compose::Part& coil, const cplx* src, cplx* dst, bool keep, AnyPlanes* to) const
 	{
 		const compose::Pass &there = part.passes[0], &row = part.passes[1], &back = part.passes[2];
 		const cplx a = { there.scale[0], there.scale[1] }, b = { back.scale[0], back.scale[1] };
 		List next;
 
-		if (   !end_of(there.load, coil.passes[0].load, plan.input, there.in, (cplx*)src + plan.reads, there.axis, there.from, true, &to->in)
-		    || !end_of(back.store, coil.passes[2].store, plan.output, back.out, dst + plan.writes, there.axis, back.to, false, &to->out))
+		if (   !end_of(there.load, coil.passes[0].load, plan.input, there.in, (cplx*)src + plan.reads, there.axis, planes, there.from, true, &to->in)
+		    || !end_of(back.store, coil.passes[2].store, plan.output, back.out, dst + plan.writes, there.axis, planes, back.to, false, &to->out))
 			return false;
 
 		/* All that stands between, as in `weighing`. */
@@ -2315,15 +2321,21 @@ struct Any {
 
 		to->mid.beside(next);
 
-		if (1 == there.axis)
-			by_lines(&to->mid);
+		by_lines(&to->mid, there.axis, planes);
 
 		to->scale = { a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x };
 		to->scaled = { row.scale[0], row.scale[1] };
 		to->adds = keep ? 1 : 0;
-		to->planes = (unsigned)there.in[1 - there.axis];
+		to->planes = (unsigned)slabs(planes, there);
 		return true;
 	}
+
+	/* The planes of an item, or as many of them as go as one (`mrlang::planes::BESIDE`). */
+	static size_t slabs(const compose::Planes& planes, const compose::Pass& there)
+	{
+		return (size_t)there.in[(size_t)planes.across(there.axis)] / together(planes);
+	}
+	static size_t together(const compose::Planes& planes) { return (2 == planes.row) ? 1 : mrlang::planes::BESIDE; }
 
 	/* The planes as plane.cuh has them, with the lengths of their two axes; none: another way. */
 	mrlang::planes::Slices flat(Length* l0, Length* l1) const
@@ -2332,12 +2344,17 @@ struct Any {
 			return {};
 
 		const compose::Pass &there = plan.parts[0].passes[0], &row = plan.parts[0].passes[1], &back = plan.parts[0].passes[2];
-		const size_t slices = (size_t)(planes[0].items * there.in[1 - there.axis]);
+		const size_t beside = together(planes[0]), slices = (size_t)planes[0].items * slabs(planes[0], there);
+
+		/* Planes that go several as one are a way that has to be asked for: nothing tells yet
+		 * when it is the faster one. */
+		if ((1 != beside) && (!planes_asked() || (0 != there.in[(size_t)planes[0].across(there.axis)] % beside)))
+			return {};
 
 		if (((int64_t)slices * planes[0].coils < 2) || (there.centred != row.centred) || !length_of((unsigned)there.length, l0) || !length_of((unsigned)row.length, l1) || !is_wide(*l0) || !is_wide(*l1))
 			return {};
 
-		return { (size_t)std::max(there.from + there.in[there.axis], back.to + back.out[there.axis]), (size_t)there.in[2], l0->P, l1->P, 1, slices };
+		return { (size_t)std::max(there.from + there.in[there.axis], back.to + back.out[there.axis]), (size_t)there.in[(size_t)planes[0].row] * beside, l0->P, l1->P, 1, slices, beside };
 	}
 
 	/* `go` with the kind of kernel that has both lengths. */
@@ -2353,7 +2370,7 @@ struct Any {
 		Length l0, l1;
 		const auto laid = flat(&l0, &l1);
 
-		return (0 == laid.items) ? 0 : (int64_t)by_lengths(l0, l1, [&](auto l) { return room_any_planes<decltype(l)>(laid); });
+		return (0 == laid.items) ? 0 : (int64_t)by_lengths(l0, l1, [&](auto l) { return (1 == laid.beside) ? room_any_planes<decltype(l), 1>(laid) : room_any_planes<decltype(l), mrlang::planes::BESIDE>(laid); });
 	}
 
 	/* The three passes of planes in one launch, where they fit a card's cache.  Nothing of the
@@ -2383,7 +2400,7 @@ struct Any {
 		AnyPlanes a, b;
 		Planes p = {};
 
-		if (!plane_of(part(0, 0), part(0, 1), src, dst, keep, &a) || !plane_of(part(1, 0), part(1, 1), src, dst, keep, &b))
+		if (!plane_of(planes, part(0, 0), part(0, 1), src, dst, keep, &a) || !plane_of(planes, part(1, 0), part(1, 1), src, dst, keep, &b))
 			return false;
 
 		p.n0 = (unsigned)laid.n0;
@@ -2409,7 +2426,8 @@ struct Any {
 
 			using L = decltype(l);
 
-			return launch_any_planes(p, laid, L{ l0 }, L{ l1 }, keeps, ops, stream(), answer);
+			return (1 == laid.beside) ? launch_any_planes<L, 1>(p, laid, L{ l0 }, L{ l1 }, keeps, ops, stream(), answer)
+					: launch_any_planes<L, mrlang::planes::BESIDE>(p, laid, L{ l0 }, L{ l1 }, keeps, ops, stream(), answer);
 		});
 	}
 
