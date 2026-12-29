@@ -22,6 +22,9 @@ pytestmark = pytest.mark.skipif(
     reason="clang counts, and a block's threads take turns on Linux only",
 )
 MOST, NAMED = 60_000, 32
+#: Products that were counted wrong once: weights between two matrices, a matrix that
+#: is there at the sampled places only, one number of a map beside the map.
+ONCE_WRONG = {"crowd": (1008, 1013, 4014), "around": (1013, 1016)}
 
 
 @pytest.fixture(scope="module")
@@ -71,7 +74,7 @@ def test_a_way_moves_and_holds_what_it_says(kind, library, monkeypatch):
     monkeypatch.setattr(_composed, "_library", lambda d: _composed._entries(library))
     monkeypatch.setattr(_composed, "WHOLE_MAPS", 0)
     host = torch.device("cpu")
-    for seed in range(FIRST, LAST, 5):
+    for seed in (*range(FIRST, LAST, 5), *ONCE_WRONG.get(kind, ())):
         factors = FAMILIES[kind](Draw(seed))
         if not factors or max(math.prod(f.oshape) for f in factors) > MOST:
             continue
