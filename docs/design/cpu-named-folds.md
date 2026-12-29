@@ -1,7 +1,7 @@
 # CPU ways through six folded Sense products
 
 For the shifted 66×128×128 normal, the fastest named plan took **141.17 ms**
-against the native choice's **291.30 ms**. Its declared workspace rose
+against the first listed plan's **291.30 ms**. Its declared workspace rose
 from 2,112 to 14,080 KiB. A third way used 5,632 KiB for 141.79 ms.
 These are development measurements with one CPU worker.
 
@@ -39,7 +39,25 @@ Both PF products selected `round1 / strips`. PF48 kept `round1` and
 used `slabs` for its lowest median. PF96 instead kept `strips` and
 separated the transforms into two line passes. On the planes all three
 runnable ways use the same pass sequence. At 256² the paired difference
-was smaller than its scatter. At 512² the default had the lowest median.
+was smaller than its scatter. At 512² the first name had the lowest median.
+
+## Repeat with a different order
+
+A [second process](data/cpu-named-folds-repeat.jsonl) with shuffle seed
+913 confirmed the large gap on the shifted normal. The first listed
+way took 267.62 ms. The lowest median was again for `parts`, this time
+with the combined middle, at 142.31 ms (88.1% gap, paired ratio 0.567,
+MAD 0.035). The initial winner took 155.87 ms and the two-pick version
+with `passes` took 150.48 ms. These observations support testing a
+different traversal before settling on a middle pass sequence.
+
+For all six products and the repeat, the unnamed native plan matched the
+first runnable name on parts, passes, estimated launches, moved bytes and
+workspace. These fields uniquely distinguish the first plan among the
+listed ways on the four normals. On both planes, `folds` and `passes`
+share them. Selected here always means the first runnable name. The
+unnamed handle was not timed, so agreement of these fields alone cannot
+verify identical internal grouping or timing.
 
 ## Reproduction and limits
 
@@ -52,6 +70,7 @@ export MKL_NUM_THREADS=1 OMP_NUM_THREADS=1 MRLANG_JIT=0 MRLANG_WISDOM=0 MRLANG_S
 for key in plane256 split pf48 pf96 together plane512; do
   python -m bench.schedule_named_folds "$key" --library "$LIB"
 done
+python -m bench.schedule_named_folds split --library "$LIB" --order-seed 913
 python -m unittest bench.test_schedule_named_folds
 ```
 

@@ -19,7 +19,14 @@ class NamedFolds(unittest.TestCase):
         self.assertEqual(
             len({(r["case"]["runtime"], r["case"]["probe"]) for r in rows}), 1
         )
-        for row in rows:
+        repeat = json.loads(path.with_name("cpu-named-folds-repeat.jsonl").read_text())
+        first = next(row for row in rows if row["case"]["workload"] == "split")
+        self.assertEqual(repeat["case"], dict(first["case"], order_seed=913))
+        self.assertEqual(first["case"]["order_seed"], 412)
+        self.assertEqual(first["selected"], repeat["selected"])
+        self.assertEqual(first["evaluation_ms"].keys(), repeat["evaluation_ms"].keys())
+        for row in [*rows, repeat]:
+            self.assertEqual(row["selected"], row["candidates"][0]["name"])
             case = row["case"]
             name = case["workload"]
             _, pattern, acquired = CASES[name]
