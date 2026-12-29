@@ -10,7 +10,17 @@ import torch
 from . import _diagonal, _mix_solve, _precond, _solvers
 from ._algebra import Identity
 from ._autograd import live, tracked
-from ._linop import Coils, Diagonal, Mix, Multiply, Sampling, _Compose, as_given
+from ._linop import (
+    FFT,
+    Coils,
+    Diagonal,
+    Mix,
+    Multiply,
+    Sampling,
+    _Adjoint,
+    _Compose,
+    as_given,
+)
 from ._nufft import NUFFT
 
 
@@ -20,6 +30,21 @@ class Result(NamedTuple):
     preconditioner: str
     reason: str
     residual: float
+
+
+_LOCAL = (Diagonal, Sampling, Multiply, Coils, Mix)
+
+
+def _coordinates(a):
+    """Peel a unitary FFT acting first, only before an available local solve."""
+    if type(a) is _Compose:
+        factors = a._factors()
+        if len(factors) == 2 and type(factors[0]) in _LOCAL:
+            local, transform = factors
+            forward = transform.op if type(transform) is _Adjoint else transform
+            if type(forward) is FFT and transform._unitary()[2:] == (True, True):
+                return local, transform
+    return a, None
 
 
 def _structure(a):
@@ -35,7 +60,7 @@ def _structure(a):
         ):
             raise ValueError("need a direct NUFFT with a verified paired adjoint")
         return "nufft"
-    if kind not in (Diagonal, Sampling, Multiply, Coils, Mix):
+    if kind not in _LOCAL:
         raise TypeError("expected a pointwise, dense Mix or direct NUFFT encoding")
     if kind is Mix:
         if a.packed or a.mirrored or a.places is not None or a.runs:
@@ -122,7 +147,8 @@ def solve(
     settings = pinned or any(t is not None for t in (iters, check, x0))
     if method == "direct" and settings:
         raise ValueError("explicit CG settings conflict with a direct solve")
-    kind = _structure(encoding)
+    local, transform = _coordinates(encoding)
+    kind = _structure(local)
     if live(encoding):
         raise ValueError("need a fixed encoding")
     _image(b, encoding.ishape)
@@ -167,12 +193,18 @@ def solve(
             x0=x0,
             precond=plan.precond,
         )
-    elif kind == "mix":
-        chosen, reason = "mix", "independent dense Mix blocks"
-        x = _mix_solve.shifted(encoding, b, lam=lam, tol=tol)
     else:
-        chosen, reason = "diagonal", "pointwise normal"
-        x = _diagonal.shifted(encoding, b, lam=lam)
+        # A = B F. In coordinates y = F x, solve (B* B + lam I) y = F b.
+        rhs = b if transform is None else transform(b)
+        if kind == "mix":
+            chosen, reason = "mix", "independent dense Mix blocks"
+            x = _mix_solve.shifted(local, rhs, lam=lam, tol=tol)
+        else:
+            chosen, reason = "diagonal", "pointwise normal"
+            x = _diagonal.shifted(local, rhs, lam=lam)
+        if transform is not None:
+            chosen, reason = "fft_" + chosen, reason + " in Fourier coordinates"
+            x = transform.H(x)
 
     r = encoding.H(encoding(x)) + lam * x - b
     error = float(torch.linalg.vector_norm(r, dtype=torch.complex128)) / norm
