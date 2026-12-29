@@ -99,7 +99,7 @@ def compare(data, weights):
     return output
 
 
-def study(first, second):
+def study(first, second, trials=0):
     data = prepare(first)
     weights = cross_fit(data)
     repeat = prepare(second)
@@ -109,7 +109,7 @@ def study(first, second):
         for s, p in data.items()
     ):
         raise ValueError("changed products or enumeration")
-    return dict(
+    result = dict(
         products=len(data),
         groups=len({p.group for p in data.values()}),
         ways=Counter(n.rsplit(" / ", 1)[1] for p in data.values() for n in p.vectors),
@@ -118,15 +118,31 @@ def study(first, second):
         grouped=compare(data, weights),
         repeat=compare(repeat, weights),
     )
+    if trials:
+        result.update(
+            grouped_split=replay(data, weights, trials),
+            repeat_split=replay(repeat, weights, trials),
+        )
+    return result
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("first", type=Path)
     parser.add_argument("second", type=Path)
+    parser.add_argument(
+        "--trials",
+        type=int,
+        default=0,
+        help="reserve this many initial rounds for a separate trial replay",
+    )
     args = parser.parse_args()
     with (
         args.first.open(encoding="utf-8") as a,
         args.second.open(encoding="utf-8") as b,
     ):
-        print(json.dumps(study(map(json.loads, a), map(json.loads, b)), indent=2))
+        print(
+            json.dumps(
+                study(map(json.loads, a), map(json.loads, b), args.trials), indent=2
+            )
+        )

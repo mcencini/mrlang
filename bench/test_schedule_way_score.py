@@ -45,7 +45,10 @@ class Named(unittest.TestCase):
         repeat = copy.deepcopy(data)
         for row in repeat:
             row["case"]["order_seed"] = 1000 + row["case"]["seed"]
-        output = study(data, repeat)
+        output = study(data, repeat, trials=1)
+        self.assertEqual(output["repeat_split"]["bytes_trial"]["max_loss"], 1)
+        with self.assertRaises(ValueError):
+            study(data, repeat, trials=2)
         self.assertEqual(output["retained"], 18)
         self.assertEqual(output["pruned_products"], 6)
         for side in ("grouped", "repeat"):
