@@ -25,7 +25,7 @@ import pytest
 import torch
 from mrlang import _composed
 from mrlang._lattice import Fold
-from mrlang._linop import _Compose
+from mrlang._linop import FFT, Multiply, _Compose
 from test_composed import (
     REFUSED,
     _alike_along,
@@ -87,6 +87,20 @@ def kernels(d: Draw) -> list:
     return factors if coils else []
 
 
+def uneven(d: Draw) -> list:
+    """Sums of transforms, their weights in one array but not evenly apart: groups that
+    look alike and are not one launch."""
+    r = d.r
+    sums, each = r.choice([2, 3, 4]), r.choice([2, 3])
+    one = (1, r.choice([4, 6, 8]), r.choice([4, 8, 12]))
+    at = [k * r.choice([1, 1, 2]) + r.choice([0, 0, 0, 1]) for k in range(sums * each)]
+    W = d.cplx(max(at) + 1, *one[1:])
+    F = FFT(one, (1,), centred=False)
+    terms = [Multiply(W[k : k + 1], one) @ F for k in at]
+    rows = [mr.hstack(terms[k : k + each]) for k in range(0, len(terms), each)]
+    return [mr.block_diag(rows)]
+
+
 FAMILIES = {
     "small": lambda d: drawn(d.r.randrange(1 << 40), 24, odd=d.r.random() < 0.3),
     "folds": lambda d: _coils_that_fold(d.r.randrange(1 << 40), 24),
@@ -97,6 +111,7 @@ FAMILIES = {
     "volumes": volumes,
     "shots": lambda d: _shot_of_a_slab(d.r.randrange(1 << 40), 12),
     "lattice": lattice,
+    "uneven": uneven,
     **KINDS,
     "kernels": kernels,
 }
