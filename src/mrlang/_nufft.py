@@ -124,6 +124,7 @@ class _Points:
             *(max_batch, low_memory, span),
         )
         self.device = traj.device
+        self.passes: _Centred | None = None
         self.kind = kind = traj.device.type
         self.lib = lib = nufft_library(kind)
         ndim = len(spatial)
@@ -291,6 +292,13 @@ class _Points:
                 self.framed = tuple(size), lines
         return self.framed or None
 
+    def centred(self) -> _Centred:
+        """These samples for a product of passes, on a processor.  The plan is one more,
+        but only a plan that runs holds more than the coordinates."""
+        if self.passes is None:
+            self.passes = _Centred(self)
+        return self.passes
+
     def between(self, both: bool):
         """What a kernel of the compiler's is told of these samples, sorted and with a
         fine grid, and the arrays that must live until it is launched.  ``both``: there
@@ -375,6 +383,24 @@ class _Points:
                     self.radians, other.radians = room if kept else None, None
                 return int(taken)
         return int(take(self.handle, other.handle))
+
+
+class _Centred:
+    """Samples on a fine grid whose middle is k = 0, that of a centred FFT: ``fine``, its
+    size, (z, y, x); ``kernel``, the transform of what spreads them, along each axis at 0,
+    1, ... steps from the middle; ``told``, how they are read and spread."""
+
+    def __init__(self, points: _Points) -> None:
+        self.points = points = type(points)(*points.given)
+        lib, spatial = points.lib, points.given[1]
+        lib.mrlang_cpu_nufft_centre(points.handle)
+        self.told, sizes = SamplesOfGrid(), [n // 2 + 1 for n in spatial]
+        lines = torch.empty(sum(sizes))
+        told = ctypes.byref(self.told)
+        if lib.mrlang_cpu_nufft_samples(points.handle, told, lines.data_ptr()):
+            raise RuntimeError(points._error().decode())
+        self.fine = tuple(self.told.size)[-len(spatial) :]
+        self.kernel = lines.split(sizes)
 
 
 def _basis_is_real(basis: torch.Tensor) -> bool:

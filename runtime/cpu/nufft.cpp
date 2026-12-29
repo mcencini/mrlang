@@ -24,6 +24,7 @@
 // so the two share one pool.
 
 #include <algorithm>
+#include <cmath>
 #include <complex>
 #include <cstdint>
 #include <memory>
@@ -34,6 +35,7 @@
 #include <finufft.h>
 #include <finufft/plan.hpp>
 
+#include "../cuda/lines/samples.h"
 #include "../cuda/nufft_call.h"
 #include "finufft_fft.h"
 
@@ -183,6 +185,16 @@ struct mrlang_steps {
     }
   }
 
+  // Only the spreading.  FINUFFT takes arrays that it does not write to as others.
+  static int read(const Handle &h, const void *fine, void *samples) {
+    return reinterpret_cast<const Plan *>(h.plan)->interpSorted(
+        static_cast<float *>(const_cast<void *>(fine)), static_cast<float *>(samples));
+  }
+  static int spread(const Handle &h, const void *samples, void *fine) {
+    return reinterpret_cast<const Plan *>(h.plan)->spreadSorted(
+        static_cast<float *>(fine), static_cast<float *>(const_cast<void *>(samples)));
+  }
+
   // The place in the image of a place on the grid along an axis, or -1.
   int64_t place(int d, int64_t g) const {
     const int64_t half = n[d] / 2;
@@ -305,12 +317,8 @@ struct mrlang_steps {
 
 namespace {
 
-// The handle's lock is held.
-int transform(Handle *h, const MrlangTransform &how) {
-  if (!take) {
-    last_error = "no memory was handed over (mrlang_cpu_nufft_set_memory)";
-    return 1;
-  }
+// The plan of a handle whose lock is held, made on first use.
+int planned(Handle *h) {
   if (!h->plan) {
     finufft_opts opts;
     finufftf_default_opts(&opts);
@@ -335,7 +343,34 @@ int transform(Handle *h, const MrlangTransform &how) {
       return ret;
     }
   }
-  return mrlang_steps(*h).run(how);
+  return 0;
+}
+
+// The handle's lock is held.
+int transform(Handle *h, const MrlangTransform &how) {
+  if (!take) {
+    last_error = "no memory was handed over (mrlang_cpu_nufft_set_memory)";
+    return 1;
+  }
+  const int failed = planned(h);
+  return failed ? failed : mrlang_steps(*h).run(how);
+}
+
+// The samples' side of a product (samples.h): the spreading alone, of one image.  The plan is
+// only read, so several threads may each have an image.  Weights, sums and all else are the
+// caller's (called.cuh).
+int gathered(void *self, const void *weights, const void *row, int64_t, const void *grid,
+             void *samples, int add, void *) {
+  if (weights || row || add)
+    return 1;
+  return mrlang_steps::read(*static_cast<const Handle *>(self), grid, samples);
+}
+
+int spread(void *self, const void *weights, const void *row, int64_t, const void *samples,
+           void *grid, void *) {
+  if (weights || row)
+    return 1;
+  return mrlang_steps::spread(*static_cast<const Handle *>(self), samples, grid);
 }
 
 } // namespace
@@ -403,6 +438,36 @@ void mrlang_cpu_nufft_destroy(void *handle) {
   if (h->plan)
     finufftf_destroy(h->plan);
   delete h;
+}
+
+// Before the first transform: the samples on a grid whose middle is k = 0, that of a centred
+// FFT, which is what a product of passes has (`mrlang_cpu_nufft_samples`).
+MRLANG_EXPORT
+void mrlang_cpu_nufft_centre(void *handle) {
+  auto *h = static_cast<Handle *>(handle);
+  const double turn = 2 * M_PI;
+  for (std::vector<float> *at : {&h->x, &h->y, &h->z})
+    for (float &k : *at) {
+      const double by = double(k) + M_PI; // half a grid on, and back into it
+      k = float(by - turn * std::floor(by / turn + 0.5));
+    }
+}
+
+// What a product of passes is told of the samples: how they are read and spread, and the
+// grid.  `lines`, if any: the kernel's transform along each axis, z first, at 0 to n / 2 steps
+// from the middle, one axis after the other.
+MRLANG_EXPORT
+int mrlang_cpu_nufft_samples(void *handle, MrlangSamples *to, float *lines) {
+  auto *h = static_cast<Handle *>(handle);
+  std::lock_guard<std::mutex> guard(h->lock);
+  if (const int failed = planned(h))
+    return failed;
+  const mrlang_steps steps(*h);
+  *to = {h, gathered, spread, h->count, {steps.grid[2], steps.grid[1], steps.grid[0]}, nullptr, nullptr, nullptr};
+  for (int d = h->dim - 1; lines && d >= 0; --d)
+    for (int64_t i = 0; i <= h->modes[d] / 2; ++i)
+      *lines++ = 1.f / steps.inverse[d][h->modes[d] / 2 - i];
+  return 0;
 }
 
 // The plan of `from`, pointed at the samples of `to` and handed to it.

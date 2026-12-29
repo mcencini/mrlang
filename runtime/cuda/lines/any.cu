@@ -1,6 +1,9 @@
 /* Any product as passes (any.cuh): the entries, and what a processor does with a run. */
 #include "any.cuh"
 #include "pair.cuh"
+#ifdef MRLANG_LINES_LIBRARY
+#include "called.cuh"
+#endif
 
 #include <map>
 #include <memory>
@@ -1716,6 +1719,50 @@ struct Any {
 		return ((op->matrices < 1) || told(given, &op->there.p)) && ((op->matrices < 2) || told(given, &op->back.p));
 	}
 
+#ifdef MRLANG_LINES_LIBRARY
+	/* Samples that a function reads or spreads, for one place of the axes in front of its grid
+	 * after the other. */
+	bool called(const compose::Pass& p, const compose::Part& part, const cplx* src, cplx* dst, bool adds, cplx* work) const
+	{
+		for (int d = 0; d < p.table.begin; d++)
+			if (p.in[d] > 1) {
+
+				bool ok = true;
+
+				for (int64_t k = 0; ok && (k < p.in[d]); k++) {
+
+					compose::Strip one;
+
+					one.whole = true;
+					one.of[(size_t)d] = p.in[d];
+					one.lo[(size_t)d] = k;
+					one.n[(size_t)d] = 1;
+					ok = called(compose::cut(p, one), part, src, dst, adds, work);
+				}
+
+				return ok;
+			}
+
+		Side side[2];
+
+		return sides(p, part, src, dst, adds, work, {}, side) && call(p, side, [&](const Side& in, const Side& out, const compose::Triple& n, bool whole) {
+
+			compose::Pass one;
+			const Side ends[2] = { in, out };
+			Across op{};
+			const size_t places[3] = { (size_t)n[0], (size_t)n[1], (size_t)n[2] };
+
+			one.in = one.out = n;
+			one.length = n[2];
+
+			if (whole)
+				std::copy(p.scale, p.scale + 2, one.scale);
+
+			return across(one, ends, &op) && each(AnyEach{ in, out, op, Divisor((unsigned)n[1]), Divisor((unsigned)n[2]) }, places);
+		});
+	}
+#endif
+
 #ifndef MRLANG_LINES_LIBRARY
 	/* Zeros where the samples of a table that lie at none of its places go, before its other ones
 	 * are written; `next` of the items after the first. */
@@ -1839,6 +1886,21 @@ struct Any {
 		const compose::Pass mine = strip.any() ? compose::cut(part.passes[which], strip) : compose::Pass{};
 		const compose::Pass& p = strip.any() ? mine : part.passes[which];
 		const int64_t held = strip.held(plan.work);
+#ifdef MRLANG_LINES_LIBRARY
+		if (compose::Pass::CALL == p.kind) {
+
+			bool ok = !strip.any();
+
+			for (int64_t i = 0; ok && (i < group.items); i++) {
+
+				const compose::Part& one = plan.parts[(size_t)(group.first + i)];
+
+				ok = called(one.passes[which], one, src, dst, adds, work + i * held);
+			}
+
+			return ok;
+		}
+#endif
 		const bool blended = !p.matrices.empty() && (nullptr != p.matrices[0].blend.data);
 		cudaStream_t s = stream();
 		Side side[2];
@@ -3000,8 +3062,10 @@ static constexpr std::array<int64_t, 2> (*cut)(const compose::Triple&) = nullptr
  * thread's cache, and what lies between them stays there. */
 #ifdef MRLANG_LINES_LIBRARY
 #define MRLANG_ANY_TABLES false
+#define MRLANG_ANY_CALLS true
 #else
 #define MRLANG_ANY_TABLES true
+#define MRLANG_ANY_CALLS false	/* not yet */
 #endif
 
 /* The passes of a product of `count` factors (compose.h), or null: `found` says how many
@@ -3014,7 +3078,7 @@ extern "C" void* mrlang_lines_any(const compose::Factor* factors, int64_t count,
 	if (!any)
 		return nullptr;
 
-	any->plan = compose::plan(factors, count, { MRLANG_ANY_MOST, MRLANG_LISTED, takes_length, takes_group, cut, !MRLANG_ANY_TABLES, !MRLANG_ANY_TABLES, MRLANG_ANY_TABLES });
+	any->plan = compose::plan(factors, count, { MRLANG_ANY_MOST, MRLANG_LISTED, takes_length, takes_group, cut, !MRLANG_ANY_TABLES, !MRLANG_ANY_TABLES, MRLANG_ANY_TABLES, MRLANG_ANY_CALLS });
 	*why = any->plan.why;
 
 	if (!any->plan.good)

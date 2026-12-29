@@ -37,7 +37,7 @@ using Triple = std::array<int64_t, 3>;
 /// each closed by an END.  They have to be alike but for their weights.
 struct Factor {
   enum Kind : int64_t { WEIGHTS, MATRIX, TRANSFORM, RESIZE, REAL, VIEW, ORDER, SCALE, TERMS, END, ROLL, GATHER, RAMP };
-  enum Flag : int64_t { CENTRED = 1, CORNER = 2, PACKED = 4, BLENDED = 8, CHANGES = 16, GATHERS = 32 };
+  enum Flag : int64_t { CENTRED = 1, CORNER = 2, PACKED = 4, BLENDED = 8, CHANGES = 16, GATHERS = 32, CALLED = 64 };
 
   int64_t kind, adjoint, flags;
   int64_t type; ///< `Number` of the weights; how far a roll goes
@@ -65,6 +65,9 @@ struct Factor {
   // places; `strides`: the addresses of the places that are read, of where the entries
   // of each begin in a list, and of that list, how many places those are, the most
   // entries of one, and the length of the list.
+  // With CALLED no table says so but a function, which reads samples between the places and
+  // spreads them: `data` is what it is asked with (`MrlangSamples`).  The axes are all from
+  // `axis` on, and the samples a list along the last one.
   // RAMP: on the spectrum of every line along `axis`, exp(-2 pi i f (moved + lo c_lo + hi c_hi) / n)
   // with the three numbers of row `type` of a table that each run is given (`Phase`), and
   // `strides[0]` rows on for the next image of the axis in front of the grid.
@@ -153,8 +156,9 @@ struct Table {
   int64_t many = 0; ///< places that are read
   int64_t most = 0, all = 0; ///< entries of one place, and of all
   int begin = 0, end = 0;
+  const char *called = nullptr; ///< in place of all others: what reads and spreads
   bool operator==(const Table &o) const {
-    return place == o.place && reached == o.reached && start == o.start && entries == o.entries &&
+    return called == o.called && place == o.place && reached == o.reached && start == o.start && entries == o.entries &&
            many == o.many && begin == o.begin && end == o.end;
   }
 };
@@ -193,7 +197,8 @@ struct Pass {
   /// FOLD is a pick that adds up and the one back by the same table: the sum of a place
   /// need not be stored.
   /// ROUND is a transform, a few weights and its adjoint, from any array to any.
-  enum Kind { LINE, INNER, MATRIX, COPY, PICK, SIDE, TURN, FOLD, ROUND };
+  /// CALL has a function read samples off the grid of `table.called`, or spread them.
+  enum Kind { LINE, INNER, MATRIX, COPY, PICK, SIDE, TURN, FOLD, ROUND, CALL };
   Kind kind = COPY;
   int axis = 0;
   bool forward = true, centred = false;
@@ -261,6 +266,7 @@ struct Limits {
   bool rows = false; ///< whether any transform has a row where it loads and stores, else only
                      ///< those between which are phases that follow from their place
   bool tables = false; ///< whether a transform takes a table where it loads and stores
+  bool calls = false;  ///< whether samples are read and spread by a function
 };
 
 namespace detail {
@@ -304,6 +310,10 @@ struct Token {
   /// Whether places go elsewhere along an axis, for any term.
   bool turns(int d) const {
     return rolled[d] != 0 || (kind == PICK && table.begin <= d && d < table.end) || std::any_of(terms.begin(), terms.end(), [&](const Token &t) { return t.turns(d); });
+  }
+  /// Whether a function takes its samples.
+  bool called() const {
+    return table.called || std::any_of(terms.begin(), terms.end(), [](const Token &t) { return t.called(); });
   }
   /// Whether a transform along an axis of `n` places can go before it as well as behind it:
   /// it does the same at every place, mixes none and leaves the numbers complex.
@@ -883,6 +893,14 @@ struct Maker {
           return reinterpret_cast<const int32_t *>(uintptr_t(address));
         };
         const int first = int(g.axis - li) + 3 - dims;
+        if (g.flags & Factor::CALLED) {
+          if (!limits.calls)
+            return no("samples off the grid");
+          t.table.begin = first;
+          t.table.end = 3;
+          t.table.called = g.data;
+          break;
+        }
         t.table = {reinterpret_cast<const int32_t *>(g.data), at(g.strides[0]), at(g.strides[1]),
                    at(g.strides[2]), g.strides[3], g.strides[4], g.strides[5], first, first + int(g.type)};
         break;
@@ -1093,6 +1111,7 @@ struct Maker {
   bool folds(size_t from, size_t to) const {
     const Token &a = tokens[from], &b = tokens[to];
     if (!join || a.kind != Token::PICK || b.kind != Token::PICK || a.forward || !b.forward ||
+        a.called() || b.called() ||
         !alone(from + 1, to) || weights(from + 1, to) > limits.weights)
       return false;
     const auto same = [](const Window &v, const Window &w) { return v.lo == w.lo && v.n == w.n; };
@@ -1118,9 +1137,11 @@ struct Maker {
       whole = whole && window[k].lo == window[from + 1].lo && window[k].n == window[from + 1].n;
     return whole && window[from + 1].n[a.axis] == a.length;
   }
-  /// Whether a pass takes weights where it loads and stores.
-  static bool holds(Pass::Kind k) {
-    return k == Pass::LINE || k == Pass::MATRIX || picks(k) || k == Pass::SIDE || k == Pass::ROUND;
+  /// Whether a pass that begins with token `core` takes weights where it loads, or where it
+  /// `stores`.  Those of a function lie at its samples.
+  bool holds(Pass::Kind k, size_t core, bool stores) const {
+    return k == Pass::LINE || k == Pass::MATRIX || picks(k) || k == Pass::SIDE || k == Pass::ROUND ||
+           (k == Pass::CALL && tokens[core].forward == stores);
   }
   bool plain(size_t k) const {
     return tokens[k].kind != Token::MIX && tokens[k].kind != Token::LINE &&
@@ -1152,7 +1173,7 @@ struct Maker {
         const size_t other = next_core(end);
         const bool back = other < n && folds(k, other);
         end = back ? other + 1 : end;
-        cores.push_back({back ? Pass::FOLD : Pass::PICK, k, end});
+        cores.push_back({back ? Pass::FOLD : t.called() ? Pass::CALL : Pass::PICK, k, end});
       } else {
         // A matrix, then what lies along its rows, then one back.
         const size_t other = next_core(end);
@@ -1299,9 +1320,9 @@ struct Maker {
       const bool before = i > 0, after = i < joined.size();
       const size_t from = before ? joined[i - 1].end : 0, to = after ? joined[i].begin : n;
       size_t p = from, q = to; // up to p the one before may, from q on the one after
-      if (before && holds(joined[i - 1].kind))
+      if (before && holds(joined[i - 1].kind, joined[i - 1].begin, true))
         p = reach(from, to, &Token::wider);
-      while (after && holds(joined[i].kind) && q > from && !tokens[q - 1].narrower &&
+      while (after && holds(joined[i].kind, joined[i].begin, false) && q > from && !tokens[q - 1].narrower &&
              weights(q - 1, to) <= limits.weights)
         --q;
       p = std::min(p, q);
@@ -1607,7 +1628,7 @@ struct Maker {
           gathers(d.end, j, &q.store);
         if (inside(d.kind) || d.kind == Pass::FOLD || d.kind == Pass::ROUND)
           stores(d.core + 1, d.end - 1, j, &q.middle);
-        if (picks(d.kind)) {
+        if (picks(d.kind) || d.kind == Pass::CALL) {
           int64_t image = j;
           const Token &t = tokens[d.core].term(image, tokens[d.core].before);
           q.table = t.table;
@@ -1770,7 +1791,7 @@ struct Maker {
       for (Pass &p : all[s]) {
         const int64_t part = owner[which++];
         bool same = s > 0 && s + 1 < steps && p.load.step == p.store.step && p.count == many_out(p) &&
-                    p.first == p.then && !picks(p.kind) && p.kind != Pass::SIDE &&
+                    p.first == p.then && !picks(p.kind) && p.kind != Pass::SIDE && p.kind != Pass::CALL &&
                     p.load.table == p.store.table && p.load.table.many == 0;
         // Long on both sides: a part of the rows is written, then all is read once more.
         if (p.matrices.size() == 1 && std::min(p.count, p.rows) > limits.most)
@@ -2025,7 +2046,7 @@ inline Plan plan(const Factor *factors, int64_t count, const Limits &limits) {
 /// for a matrix that stores where it loads.  What repeats is counted.  Sizes, addresses and limits of a machine are not in it.
 inline std::string name_of(const Plan &plan) {
   static const char *const kinds[] = {"line", "inner", "matrix", "copy", "pick",
-                                      "side", "turn",  "fold",   "round"};
+                                      "side", "turn",  "fold",   "round", "call"};
   // The same one after the other, counted.
   const auto listed = [](const std::vector<std::string> &all, const char *between) {
     std::string to;
@@ -2327,7 +2348,7 @@ template <class Is> bool unmixed(const Pass &p, int axis, const Is &is) {
     // Along the first axis of its table a part of the short grid is a part of the list.
     return p.kind == Pass::PICK && p.table.begin == axis && is((p.forward ? p.in : p.out)[axis]) &&
            (p.forward ? p.store.array == Place::OUTPUT : p.load.array == Place::INPUT);
-  bool ok = p.kind != Pass::SIDE && p.kind != Pass::TURN && p.first[axis] == 0 && p.then[axis] == 0 &&
+  bool ok = p.kind != Pass::SIDE && p.kind != Pass::TURN && p.kind != Pass::CALL && p.first[axis] == 0 && p.then[axis] == 0 &&
             ((p.kind != Pass::LINE && p.kind != Pass::ROUND) || p.axis != axis) && (p.kind != Pass::INNER || axis != 2);
   for (const Place *side : {&p.load, &p.store})
     ok = ok && (side->table.many == 0 || axis < side->table.begin || side->table.end <= axis);
@@ -2556,7 +2577,7 @@ inline std::vector<Candidate> plans(const Factor *factors, int64_t count, const 
     ways(limits, nullptr);
   }
   const int64_t many = int64_t(1) << 40;
-  const Limits none{many, many, nullptr, nullptr, any_cut, true, true, true};
+  const Limits none{many, many, nullptr, nullptr, any_cut, true, true, true, true};
   Limits l = limits;
   l.most = none.most;
   ways(l, "a matrix across too many images");
@@ -2574,6 +2595,8 @@ inline std::vector<Candidate> plans(const Factor *factors, int64_t count, const 
   ways(l, "a row of a matrix beside a transform");
   l = limits, l.tables = none.tables;
   ways(l, "samples added up beside a transform");
+  l = limits, l.calls = none.calls;
+  ways(l, "samples off the grid");
   if (all.empty())
     ways(none, "several kernels");
   if (all.empty()) {
