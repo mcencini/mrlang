@@ -8,6 +8,8 @@ spike or a missing NVML sample must remain visible alongside the median.
 
 from statistics import median
 
+from bench.schedule_peak_pairs import predecessor
+
 FIELDS = (
     "peak_bytes",
     "torch_peak",
@@ -27,9 +29,7 @@ def report(event, rows):
     if (case["size"], case["coils"], case["way"]) != (256, 8, "N"):
         raise ValueError("expected 256 development normal")
     t = event["name"]
-    p = event["first"]["previous"]
-    if not p or p == t or p != event["second"]["previous"]:
-        raise ValueError("need a common preceding plan")
+    p = predecessor(event)
     pairs = ((p, t), (t, p), (t, t))
     seen = {}
     for row in rows:
@@ -57,7 +57,7 @@ def report(event, rows):
             values[field] = None if x is None or y is None else x - y
         return values
 
-    baseline = event["first"]["peak"]
+    baseline = event["peer" if "peer" in event else "first"]["peak"]
     rounds = []
     for i in range(n):
         after, repeat = seen[i, (p, t), 1], seen[i, (t, t), 1]
