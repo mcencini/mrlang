@@ -166,9 +166,18 @@ template <class W, class C = real> struct Shared {
   const C *c;
   int64_t n, each;
   real both, of_z; // a + b and a
-  MRLANG_HD cx operator()(int64_t i, int k) const {
-    return each_by(less(both, of_z, c[i + k * each]), w[i + k * n]);
-  }
+  MRLANG_HD cx operator()(int64_t i, int k) const { return of(w[i + k * n], c[i + k * each]); }
+  MRLANG_HD cx of(cx a, C by) const { return each_by(less(both, of_z, by), a); }
+};
+
+/// c w, read as `Shared` is
+template <class W> struct Alone {
+  static constexpr bool Paired = false;
+  W w;
+  int64_t n;
+  real c;
+  MRLANG_HD cx operator()(int64_t i, int k) const { return of(w[i + k * n], 1); }
+  MRLANG_HD cx of(cx a, real) const { return c * a; }
 };
 
 /// The same for the derivative z = m w + e p of a shrinkage at p, applied to w: see
@@ -631,7 +640,7 @@ template <class Z> struct Hand {
   Z z;
   const cx *w;
   real c;
-  MRLANG_HD cx entry(int k) const { return each_by(less(z.both, z.of_z, c), w[k]); }
+  MRLANG_HD cx entry(int k) const { return z.of(w[k], c); }
   MRLANG_HD cx operator()(int64_t, int k) const { return entry(k); }
 };
 /// ... and its neighbours: a plane before from `under`, the others from memory
@@ -658,47 +667,44 @@ template <int D> struct Between {
   MRLANG_HD cx step(const Planes &x, int64_t i, int k) const { return scale[k] * raw(x, i, k); }
 };
 
-/// What a turn's passes behind its product do at an entry: the image and, with `Field`, the
-/// field of a generalized variation, less G^H of what a shrinkage left of the duals w, in two
-/// sums each; G of the second ones, lifted into w; and the factors of the next shrinkage of w.
-template <class W, bool Field> struct Swept {
+/// What a turn's passes beside its product do at an entry: two updates, of an image by G^H of
+/// what `End` makes of the duals w, and with `Field` of a field, in two sums each; and G of one
+/// sum of either, lifted into w as `End` says.
+///
+/// That sum is `Into::dual`.  Between the blocks of a sweep it is read from its array; further
+/// in it is written only if `Kept`, for whoever reads the image's after the lift.
+template <class End, bool Field, bool Kept> struct Swept {
   static constexpr int D = 3, DUALS = Field ? 9 : 3, GROUPS = Field ? 2 : 1;
   static constexpr int MADE = Field ? 4 : 1; // the image and the field's directions
-  enum { DOWN, PULL, UP };
-  using Z = Shared<W>;
+  using W = typename End::Array;
+  using Z = typename End::Z;
   /// What an entry has before the turn.
   struct Duals {
     cx w[DUALS];
     real c[GROUPS];
   };
 
-  W w;
-  real *c;
-  int64_t n, second; // where the strains' factors begin
-  real both[3], of_z[3], a, b;
+  End end;
+  real a, b; // of the image's and the field's part in the lift
   Into image, field;
-  Layout layout[2];
-  real t[2];
 
-  MRLANG_HD Z z(int which, int group) const {
-    return {w + group * D * n, c + group * second, n, 0, both[which], of_z[which]};
-  }
   MRLANG_HD Beside<Z> beside(int which, int g, const Duals &here, const Duals &under) const {
-    return {{z(which, g), here.w + g * D, here.c[g]}, {z(which, g), under.w + g * D, under.c[g]}};
+    const Z z = end.z(which, g);
+    return {{z, here.w + g * D, here.c[g]}, {z, under.w + g * D, under.c[g]}};
   }
   MRLANG_HD void read(int64_t i, Duals &to) const {
     MRLANG_UNROLL
     for (int k = 0; k < DUALS; ++k)
-      to.w[k] = w[i + k * n];
+      to.w[k] = end.w[i + k * end.n];
     MRLANG_UNROLL
     for (int g = 0; g < GROUPS; ++g)
-      to.c[g] = c[i + g * second];
+      to.c[g] = end.factor(i, g);
   }
   /// The two updates from memory alone, as passes of their own
   template <bool Pairs> MRLANG_HD void edge(int64_t i, const Near<D, Pairs> &near) const {
-    const cx x = Diverge<D, Z, false, Into>{z(DOWN, 0), nullptr, image}.made(i, near);
+    const cx x = Diverge<D, Z, false, Into>{end.z(DOWN, 0), nullptr, image}.made(i, near);
     store(i, x, [&](auto put) {
-      PullField<D, Z, Into>{z(PULL, 0), z(PULL, Field), field}.made(i, near, put);
+      PullField<D, Z, Into>{end.z(PULL, 0), end.z(PULL, Field), field}.made(i, near, put);
     });
   }
   /// ... and between planes, with what the lift reads of them
@@ -720,24 +726,71 @@ template <class W, bool Field> struct Swept {
     made[0] = image.dual[i];
     MRLANG_UNROLL
     for (int k = 1; k < MADE; ++k)
-      made[k] = field.dual[i + (k - 1) * n];
+      made[k] = field.dual[i + (k - 1) * end.n];
   }
   /// The lift from `planes`, whose arrays are `pitch` entries apart, at their entry `at`
   MRLANG_HD void lift(int64_t i, const Between<D> &near, const Planes &planes, int64_t at,
                       int64_t pitch, const Duals &here) const {
     using H = Hand<Z>;
-    const Together<H> both{{z(UP, 0), here.w, here.c[0]},
-                           {z(UP, Field), here.w + Field * D, here.c[Field]}};
+    const Together<H> both{{end.z(UP, 0), here.w, here.c[0]},
+                           {end.z(UP, Field), here.w + Field * D, here.c[Field]}};
     const Lift<D, true, Field, Together<H>, W, Field, Planes> up{
-        planes, planes + pitch, a, b, both, w, pitch};
+        planes, planes + pitch, a, b, both, end.w, pitch};
+    end.template finish<Field>(i, [&](auto put) { up.made(at, near, put); });
+  }
+  enum { DOWN, PULL, UP };
+
+private:
+  /// Stores behind the last load.
+  template <class F> MRLANG_HD void store(int64_t i, cx x, F pull, cx *made = nullptr) const {
+    const Into::Held first = held(image, i, x);
+    Into::Held rest[D];
+    if constexpr (Field)
+      pull([&](int k, cx s) { rest[k] = held(field, i + k * end.n, s); });
+    image.out[i] = first.out;
+    if (Kept || !made)
+      image.dual[i] = first.dual;
+    if (made)
+      made[0] = first.dual;
+    if constexpr (Field)
+      MRLANG_UNROLL
+    for (int k = 0; k < D; ++k) {
+      field.out[i + k * end.n] = rest[k].out;
+      if (made)
+        made[1 + k] = rest[k].dual;
+      else
+        field.dual[i + k * end.n] = rest[k].dual;
+    }
+  }
+};
+
+/// The `End` of a turn that shrinks w: with the factors for it (`Shared`), and those of the next
+/// turn made of the w that it leaves.
+template <class W> struct Shrinking {
+  using Array = W;
+  using Z = Shared<W>;
+  W w;
+  int64_t n;
+  real *c;
+  int64_t second; // where the strains' factors begin
+  real both[3], of_z[3];
+  Layout layout[2];
+  real t[2];
+
+  MRLANG_HD Z z(int which, int g) const {
+    return {w + g * 3 * n, c + g * second, n, 0, both[which], of_z[which]};
+  }
+  MRLANG_HD real factor(int64_t i, int g) const { return c[i + g * second]; }
+  template <bool Field, class Made> MRLANG_HD void finish(int64_t i, Made made) const {
+    constexpr int DUALS = Field ? 9 : 3, GROUPS = Field ? 2 : 1;
     typename W::Held held[DUALS];
-    up.made(at, near, [&](int k, cx s) { held[k] = w.held(s); });
+    made([&](int k, cx s) { held[k] = w.held(s); });
     real by[GROUPS];
     MRLANG_UNROLL
     for (int g = 0; g < GROUPS; ++g) {
       real m = 0;
       MRLANG_UNROLL
-      for (int k = g * D; k < (g ? DUALS : D); ++k)
+      for (int k = g * 3; k < (g ? DUALS : 3); ++k)
         m += square<real>(w.read(held[k])); // as whoever reads w
       const real most = t[g] * layout[g].factor(i), size = std::sqrt(m);
       by[g] = most > 0 ? most / (size > most ? size : most) : real(0);
@@ -749,26 +802,33 @@ template <class W, bool Field> struct Swept {
     for (int g = 0; g < GROUPS; ++g)
       c[i + g * second] = by[g];
   }
+};
 
-private:
-  /// Stores behind the last load.  The field's extrapolation is an array only at the edges.
-  template <class F> MRLANG_HD void store(int64_t i, cx x, F pull, cx *made = nullptr) const {
-    const Into::Held first = held(image, i, x);
-    Into::Held rest[D];
+/// That of a turn of its transpose, which applies the derivatives of shrinkages to what is
+/// lifted, as `Derived` does.
+template <class W, class P> struct Bending {
+  using Array = W;
+  using Z = Alone<W>;
+  W w;
+  int64_t n;
+  real by[3];
+  Tangent<P> one, two;
+
+  MRLANG_HD Z z(int which, int g) const { return {w + g * 3 * n, n, by[which]}; }
+  MRLANG_HD real factor(int64_t, int) const { return 1; }
+  template <bool Field, class Made> MRLANG_HD void finish(int64_t i, Made made) const {
+    constexpr int DUALS = Field ? 9 : 3;
+    cx a[DUALS], s[DUALS];
+    one.template read<3>(i, a);
     if constexpr (Field)
-      pull([&](int k, cx s) { rest[k] = held(field, i + k * n, s); });
-    keep(image, i, first);
-    if (made)
-      made[0] = first.dual;
+      two.template read<6>(i, a + 3);
+    made([&](int k, cx b) { s[k] = b; });
+    one.template apply<3>(i, a, s);
     if constexpr (Field)
-      MRLANG_UNROLL
-    for (int k = 0; k < D; ++k) {
-      field.out[i + k * n] = rest[k].out;
-      if (made)
-        made[1 + k] = rest[k].dual;
-      else
-        field.dual[i + k * n] = rest[k].dual;
-    }
+      two.template apply<6>(i, a + 3, s + 3);
+    MRLANG_UNROLL
+    for (int k = 0; k < DUALS; ++k)
+      w.put(i + k * n, s[k]);
   }
 };
 

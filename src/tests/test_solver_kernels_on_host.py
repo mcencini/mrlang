@@ -148,6 +148,30 @@ def test_a_turn_in_one_sweep(card, library, monkeypatch, size, held, prior):
     assert widest.value == 512  # threads of a block, which other passes do not have
 
 
+@pytest.mark.parametrize("prior", ["TotalVariation", "TotalGeneralizedVariation"])
+def test_a_gradients_turn_in_one_sweep(card, library, monkeypatch, prior):
+    size, turns = (35, 17, 70), []
+    b, y = cplx(*size, seed=4), cplx(*size, seed=6)
+    weights = cplx(*size, seed=5).real.abs() + 0.5
+    widest = card_on_host.ctypes.c_int.in_dll(library, "card_widest")
+
+    def solve():
+        near = getattr(P, prior)((-3, -2, -1), 0.05)
+        given = b.clone().requires_grad_()
+        with torch.enable_grad():
+            x = mr.pridu(mr.Diagonal(weights), given, near, step=0.5, iters=5)
+            widest.value = 0
+            (x.conj() * y).real.sum().backward()
+        turns.append(widest.value)
+        return given.grad
+
+    monkeypatch.setattr(_tape, "_HALVED", 0)
+    want = solve()
+    monkeypatch.setattr(_tape, "_on_card", lambda device: True)
+    assert rel(card(solve), want) < 1e-4 and rel(want, y) > 0.05
+    assert turns == [0, 512]
+
+
 def smooth(prior, size):
     axes = tuple(range(-len(size), 0))
     if prior == "each direction":
