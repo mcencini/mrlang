@@ -455,7 +455,9 @@ class Made(LinearOperator):
                 kernels = kernels.narrow(axis, m // 2 - wide // 2, wide)
         kernels = kernels.contiguous()
         # With coefficients in front of the volume, which see the same maps.
-        self.kernels = kernels.view(kernels.shape[0], *C._tail[: -len(C.spatial)], *kernels.shape[1:])
+        self.kernels = kernels.view(
+            kernels.shape[0], *C._tail[: -len(C.spatial)], *kernels.shape[1:]
+        )
         # Views, so that axes of one length do not share an argument, which would be
         # a kernel of its own.
         given = self.kernels.dtype, self.kernels.device, C.oversampling

@@ -455,17 +455,25 @@ public:
 			lines.erase(lines.begin());
 	}
 
-	/* From now on only those places of the first two axes, of `n` each, whose number `each` gives
-	 * to what it is handed. */
+	/* From now on only some places of axes `begin` up to `end`, within the first two, of `n` each:
+	 * those whose numbers `each` gives to what it is handed. */
 	template <class Each>
-	void only(const compose::Triple& n, const Each& each)
+	void only(const compose::Triple& n, int begin, int end, const Each& each)
 	{
 		static std::atomic<uint64_t> number{ 0 };
+		const auto within = [&](int d) { return (begin <= d) && (d < end); };
 
-		for (size_t d = 0; d < 2; d++)
-			place[d].assign((size_t)n[d], 0);
+		for (int d = 0; d < 2; d++)
+			place[d].assign((size_t)n[(size_t)d], within(d) ? 0 : 1);
 
-		each([&](size_t a, size_t b) { place[0][a] = place[1][b] = 1; });
+		each([&](size_t a, size_t b) {
+
+			if (within(0))
+				place[0][a] = 1;
+
+			if (within(1))
+				place[1][b] = 1;
+		});
 
 		for (size_t d = 0; d < 2; d++) {
 

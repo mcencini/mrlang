@@ -2166,12 +2166,12 @@ struct Any {
 	{
 		const compose::Pass& p = plan.parts[(size_t)group.first].passes[which];
 		const compose::Table& t = p.table;
-		const int64_t samples = p.samples[0] * p.samples[1] * p.samples[2], row = p.in[0] * p.in[1] * p.in[2] / samples;
+		const auto beside_it = [&](int d) { return ((t.begin <= d) && (d < t.end)) ? 1 : p.in[(size_t)d]; };
+		const int64_t samples = p.samples[0] * p.samples[1] * p.samples[2], row = beside_it(0) * beside_it(1) * beside_it(2);
 		/* Whole rows of the short grid, as they share the samples of its first axis. */
-		const int64_t beside = (0 == t.begin) ? p.grid[1] : 1;
+		const int64_t beside = (t.end - t.begin > 1) ? p.grid[1] : 1;
 		const int64_t each = std::max((int64_t)1, t.many * fits / (samples * row) / beside) * beside;
 		const int64_t some = std::max((int64_t)1, fits / std::max((int64_t)1, samples * row * each / std::max(t.many, (int64_t)1)));
-		const Divisor by((unsigned)p.samples[1]);
 		std::atomic<bool> ok{ true };
 
 		/* Zeros where nothing falls, once for all. */
@@ -2200,16 +2200,16 @@ struct Any {
 
 				mine.begin();
 				mine.turns((size_t)group.items);
-				mine.only({ (0 == t.begin) ? p.samples[0] : p.in[0], (2 == t.end) ? p.samples[1] : p.in[1], 1 }, [&](const auto& has) {
+				mine.only({ (0 == t.begin) ? p.samples[0] : p.in[0], ((t.begin <= 1) && (t.end > 1)) ? p.samples[1] : p.in[1], 1 }, t.begin, t.end, [&](const auto& has) {
 
 					for (int64_t k = t.start[from]; k < t.start[to]; k++) {
 
 						const size_t s = (size_t)t.entries[k];
 
-						if (0 == t.begin)
-							has((2 == t.end) ? s / (size_t)p.samples[1] : s, (2 == t.end) ? s % (size_t)p.samples[1] : 0);
+						if (t.end - t.begin > 1)
+							has(s / (size_t)p.samples[1], s % (size_t)p.samples[1]);
 						else
-							has(0, s);
+							has(s, s);
 					}
 				});
 
@@ -2232,7 +2232,7 @@ struct Any {
 	int by_boxes(size_t which, const compose::Group& group, const cplx* src, cplx* dst, bool adds, cplx* work) const
 	{
 		const compose::Pass& p = plan.parts[(size_t)group.first].passes[which];
-		const int64_t held = p.in[0] * p.in[1] * p.in[2], fits = strip_bytes() / (int64_t)sizeof(cplx);
+		const int64_t held = std::max(p.in[0] * p.in[1] * p.in[2], p.out[0] * p.out[1] * p.out[2]), fits = strip_bytes() / (int64_t)sizeof(cplx);
 
 		if (!compose::makes(p) || (held <= fits))
 			return 0;
@@ -2297,7 +2297,7 @@ struct Any {
 		const compose::Pass& next = (group.items <= 1) ? p : strip.any() ? others : after.passes[which];
 
 #ifdef MRLANG_LINES_LIBRARY
-		if ((group.items > 1) && compose::makes(p) && !beside(p, next, (size_t)group.items))
+		if ((group.items > 1) && compose::detail::Maker::picks(p.kind) && compose::makes(p) && !beside(p, next, (size_t)group.items))
 			return false;
 #endif
 		if (!sides(p, part, src, dst, adds, work, strip, side))

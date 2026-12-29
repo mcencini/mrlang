@@ -473,6 +473,10 @@ struct Maker {
         up(f[k].in_rank - f[k].axis);
       if (f[k].kind == Factor::RAMP) // its numbers are about three axes
         up(3);
+      if (f[k].kind == Factor::WEIGHTS && (f[k].flags & Factor::EXPANDED)) // its matrices are along them
+        for (int d = 0; d < 3; ++d)
+          if (f[k].axes[d])
+            up(3 - d);
     }
     if (dims == 0)
       dims = int(std::min<int64_t>(3, least));
