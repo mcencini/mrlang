@@ -36,6 +36,7 @@ def test_ineligible_never_run(monkeypatch):
     monkeypatch.setattr(tune, "least_squares", record)
     plan = mr.tune_least_squares(op, b, damp=0.5, max_state_bytes=208, rounds=3)
     assert seen == ["lsqr"] * 4
+    assert plan.break_even() is None and plan.paired_savings_ns == (0, 0, 0)
     assert all(t.rejection for t in plan.trials if t.method != "lsqr")
     seen.clear()
     plan = mr.tune_least_squares(
@@ -61,6 +62,7 @@ def test_reject_one_late_miss_and_recheck_replay(monkeypatch):
     monkeypatch.setattr(tune, "least_squares", sometimes)
     plan = mr.tune_least_squares(op, b, damp=0.5, rounds=3)
     assert counts == {"lsmr": 3, "lsqr": 4}
+    assert plan.break_even() is None and plan.paired_savings_ns == ()
     assert plan.method == "lsqr"
     assert next(t for t in plan.trials if t.method == "lsmr").median_ns is None
     with pytest.raises(RuntimeError, match="did not converge"):
@@ -240,3 +242,27 @@ def test_tune_implicit_invalid_or_failed_reverse():
     y = torch.tensor([1.0, 0.0], dtype=torch.complex64)
     with pytest.raises(RuntimeError, match="adjoint"):
         mr.tune_least_squares(a, y, cotangent=torch.ones_like(y), damp=0.5, iters=1)
+
+
+def test_break_even_uses_paired_savings_and_full_cost(monkeypatch):
+    _, op, b = problem()
+    clock = 0
+    # Include the warmup. Four of five timed pairs favor LSQR.
+    costs = {
+        "lsmr": iter([200, 100, 100, 100, 100, 100]),
+        "lsqr": iter([100, 110, 99, 90, 88, 85]),
+    }
+
+    def timed(*args, **opts):
+        nonlocal clock
+        clock += next(costs[opts["method"]])
+        return mr.least_squares(*args, **opts)
+
+    monkeypatch.setattr(tune, "perf_counter_ns", lambda: clock)
+    monkeypatch.setattr(tune, "least_squares", timed)
+    plan = mr.tune_least_squares(op, b, damp=0.5)
+    assert plan.baseline.method == "lsmr" and plan.method == "lsqr"
+    assert plan.paired_savings_ns == (-10, 1, 10, 12, 15)
+    assert plan.tuning_ns == 1272
+    assert plan.break_even() == 128
+    assert plan.break_even(conservative=True) == 1272

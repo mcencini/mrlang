@@ -60,6 +60,8 @@ def measure(name, a, check=5):
         selected=plan.method,
         check=plan.check,
         calibration_us=plan.tuning_ns / 1000,
+        estimated_replays=plan.break_even(),
+        lower_quartile_replays=plan.break_even(conservative=True),
         median_us={k: median(t) for k, t in times.items()},
         paired_savings_us=[gaps[i] for i in (3, 7, 11)],
         worst_relative_normal=worst,

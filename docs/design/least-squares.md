@@ -292,3 +292,28 @@ saved a median 1.46 ms per pair after 68 ms calibration. Weighted LSMR
 kept the default interval of five and cost an extra 0.28 ms per pair
 after 57 ms calibration. All 96 recomputed relative normal residuals
 were below 2.30e-6. Timings depend on load and the chosen cotangent.
+
+### Estimating the number of replays needed
+
+After calibration, `plan.baseline` identifies the structural method
+and interval. `plan.paired_savings_ns` subtracts the selected time from
+the baseline time within each shuffled round. Both calls pin their
+respective methods. An implicit trial counts a solve and its adjoint
+together. These timings exclude the external replay wrapper.
+
+`plan.break_even()` divides total calibration time, including warmups
+and rejected trials, by the median paired saving and rounds up.
+`plan.break_even(conservative=True)` uses the inclusive lower quartile
+of the savings instead. Either returns `None` if its saving is nonpositive
+or the baseline did not converge. Keeping the baseline gives zero paired
+savings. The estimate uses the same samples as selection and can be
+optimistic. Measure fresh data before planning a long run.
+
+One development run with `--size 96 --auto-check` illustrates the
+uncertainty. The Cartesian estimate was 215 replays at the median or
+264 at the lower quartile. Calibration took 188 ms and 15 fresh pairs
+saved a median 0.94 ms, suggesting about 200 replays. Radial CG gave
+840 versus 9,243 estimated replays. Its fresh median of 1.13 ms against
+2.64 s calibration implied about 2,330. Weighted CG retained its original
+interval and reported no payback. These diagnostics leave selection and
+explicit solver choices unchanged.
