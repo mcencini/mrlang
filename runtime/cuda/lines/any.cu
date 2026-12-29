@@ -2034,8 +2034,11 @@ struct Any {
 	}
 #endif
 
+	/* Some places alone of those that a table reads; none: all. */
+	struct Few { size_t from, n; };
+
 	/* A pass that picks samples or folds, `side` of the first item and `other` of the second. */
-	bool folded(const compose::Pass& p, const compose::Pass& next, const Side* side, const Side* other, unsigned items, const compose::Strip& strip, AnyFold* only = nullptr, bool zeros = true) const
+	bool folded(const compose::Pass& p, const compose::Pass& next, const Side* side, const Side* other, unsigned items, const compose::Strip& strip, AnyFold* only = nullptr, bool zeros = true, const Few& few = {}) const
 	{
 		const compose::Table& t = p.table;
 		compose::Triple grid = p.grid, samples = p.samples, rest = p.in;
@@ -2085,7 +2088,7 @@ struct Any {
 		const bool part = strip.has(t.begin);
 		const int64_t reached = (FALL != f.way) ? t.all : part ? 0 : t.many;
 
-		if (zeros && (reached < made[0] * made[1] * made[2]) && !(part && (RISE == f.way))) {
+		if (zeros && (0 == few.n) && (reached < made[0] * made[1] * made[2]) && !(part && (RISE == f.way))) {
 
 			const size_t n[3] = { (size_t)p.out[0], (size_t)p.out[1], (size_t)p.out[2] };
 			AnyZero op = { f.out, Divisor((unsigned)n[1]), Divisor((unsigned)n[2]) };
@@ -2103,6 +2106,15 @@ struct Any {
 			}
 		}
 
+#ifdef MRLANG_LINES_LIBRARY
+		if (few.n > 0) {
+
+			f.reached += few.from;
+			f.start += few.from;
+			return fold(f, few.n, (size_t)t.most);
+		}
+#endif
+
 		if (nullptr != only) {	/* the caller goes over the places */
 
 			*only = f;
@@ -2115,22 +2127,122 @@ struct Any {
 	/* Pass `which` of a group of parts, each with `plan.work` places of its own.  On a
 	 * processor only passes that fold take more than one together. */
 #ifdef MRLANG_LINES_LIBRARY
+	/* Weights that are made for items which go together, one item's behind the other's: they are
+	 * found there when they are asked for. */
+	static bool beside(const compose::Pass& p, const compose::Pass& next, size_t items)
+	{
+		const compose::Place *const here[] = { &p.load, &p.store }, *const there[] = { &next.load, &next.store };
+
+		for (size_t k = 0; k < 2; k++)
+			for (size_t i = 0; i < here[k]->weights.size(); i++) {
+
+				compose::Weight w = here[k]->weights[i];
+
+				if (!w.made())
+					continue;
+
+				if (0 != w.step)
+					return false;
+
+				w.step = there[k]->weights[i].data - w.data;
+				expanded(w, (0 == k) ? p.in : p.out, items);
+			}
+
+		return true;
+	}
+
+	/* Whether all weights that are made are of a table's samples, none of the short grid. */
+	static bool at_samples(const compose::Pass& p)
+	{
+		const auto none = [](const std::vector<compose::Weight>& w) { return std::none_of(w.begin(), w.end(), [](const compose::Weight& v) { return v.made(); }); };
+
+		return none(p.middle) && ((compose::Pass::FOLD == p.kind) || none(p.forward ? p.load.weights : p.store.weights));
+	}
+
+	/* A pass whose samples fold: a thread takes some places of the short grid, and makes the
+	 * weights of the rows that fall there alone, for one item after the other: what they share
+	 * stays in its cache. */
+	bool folds_boxed(size_t which, const compose::Group& group, const cplx* src, cplx* dst, bool adds, cplx* work, int64_t fits) const
+	{
+		const compose::Pass& p = plan.parts[(size_t)group.first].passes[which];
+		const compose::Table& t = p.table;
+		const int64_t samples = p.samples[0] * p.samples[1] * p.samples[2], row = p.in[0] * p.in[1] * p.in[2] / samples;
+		/* Whole rows of the short grid, as they share the samples of its first axis. */
+		const int64_t beside = (0 == t.begin) ? p.grid[1] : 1;
+		const int64_t each = std::max((int64_t)1, t.many * fits / (samples * row) / beside) * beside;
+		const int64_t some = std::max((int64_t)1, fits / std::max((int64_t)1, samples * row * each / std::max(t.many, (int64_t)1)));
+		const Divisor by((unsigned)p.samples[1]);
+		std::atomic<bool> ok{ true };
+
+		/* Zeros where nothing falls, once for all. */
+		Expanding::mine().begin(true);
+
+		for (int64_t i = 0; i < group.items; i++) {
+
+			const compose::Part& part = plan.parts[(size_t)(group.first + i)];
+			Side side[2];
+			AnyFold f;
+
+			if (!sides(part.passes[which], part, src, dst, adds, work + i * plan.work, {}, side) || ((0 == i) && side[1].adds))
+				break;
+
+			if (!folded(part.passes[which], part.passes[which], side, side, 1, {}, &f, 0 == side[1].adds))
+				ok = false;
+		}
+
+		over_threads((size_t)((t.many + each - 1) / each), [&](size_t begin, size_t end) {
+
+			Expanding& mine = Expanding::mine();
+
+			for (size_t at = begin; ok && (at < end); at++) {
+
+				const int64_t from = (int64_t)at * each, to = std::min(from + each, t.many);
+
+				mine.begin();
+				mine.turns((size_t)group.items);
+				mine.only({ (0 == t.begin) ? p.samples[0] : p.in[0], (2 == t.end) ? p.samples[1] : p.in[1], 1 }, [&](const auto& has) {
+
+					for (int64_t k = t.start[from]; k < t.start[to]; k++) {
+
+						const size_t s = (size_t)t.entries[k];
+
+						if (0 == t.begin)
+							has((2 == t.end) ? s / (size_t)p.samples[1] : s, (2 == t.end) ? s % (size_t)p.samples[1] : 0);
+						else
+							has(0, s);
+					}
+				});
+
+				for (int64_t i = 0; ok && (i < group.items); i += some)
+					if (!run(which, { group.first + i, std::min(some, group.items - i) }, src, dst, adds, work + i * plan.work, {}, {}, { (size_t)from, (size_t)(to - from) }))
+						ok = false;
+
+				mine.all();
+			}
+
+			Expanding::mine().turns(1);
+		});
+
+		return ok;
+	}
+
 	/* A pass by itself with weights that are made for it: each thread takes some places of an axis
 	 * the pass does not mix, as many as its cache holds the weights of.  1: done, 0: they are few
 	 * or all axes are mixed, below: it went wrong. */
-	int in_boxes(size_t which, const compose::Group& group, const cplx* src, cplx* dst, bool adds, cplx* work) const
+	int by_boxes(size_t which, const compose::Group& group, const cplx* src, cplx* dst, bool adds, cplx* work) const
 	{
 		const compose::Pass& p = plan.parts[(size_t)group.first].passes[which];
-		bool made = false;
+		const int64_t held = p.in[0] * p.in[1] * p.in[2], fits = strip_bytes() / (int64_t)sizeof(cplx);
 
-		for (const std::vector<compose::Weight>* w : { &p.load.weights, &p.middle, &p.store.weights })
-			for (const compose::Weight& one : *w)
-				made = made || one.made();
-
-		const int64_t held = p.in[0] * p.in[1] * p.in[2], fits = MRLANG_STRIP / 2 / (int64_t)sizeof(cplx);
-
-		if (!made || (held <= fits))
+		if (!compose::makes(p) || (held <= fits))
 			return 0;
+
+		/* Coils that wait for each other do so once for a pass. */
+		if (nullptr != my_turn.turns)
+			return 0;
+
+		if (compose::detail::Maker::picks(p.kind) && (p.table.end <= 2) && at_samples(p))
+			return folds_boxed(which, group, src, dst, adds, work, fits) ? 1 : -1;
 
 		for (int axis = 0; axis < 3; axis++) {
 
@@ -2166,7 +2278,7 @@ struct Any {
 	}
 #endif
 
-	bool run(size_t which, const compose::Group& group, const cplx* src, cplx* dst, bool adds, cplx* work, const compose::Strip& strip = {}, const Last& last = {}) const
+	bool run(size_t which, const compose::Group& group, const cplx* src, cplx* dst, bool adds, cplx* work, const compose::Strip& strip = {}, const Last& last = {}, const Few& few = {}) const
 	{
 		const compose::Part& part = plan.parts[(size_t)group.first];
 		const compose::Pass mine = strip.any() ? compose::cut(part.passes[which], strip) : compose::Pass{};
@@ -2177,15 +2289,19 @@ struct Any {
 		Side side[2];
 
 #ifdef MRLANG_LINES_LIBRARY
-		if (const int went = strip.any() ? 0 : in_boxes(which, group, src, dst, adds, work))
+		if (const int went = (strip.any() || (few.n > 0)) ? 0 : by_boxes(which, group, src, dst, adds, work))
 			return 1 == went;
 #endif
-		if (!sides(p, part, src, dst, adds, work, strip, side))
-			return false;
-
 		const compose::Part& after = plan.parts[(size_t)(group.first + (group.items > 1 ? 1 : 0))];
 		const compose::Pass others = (strip.any() && (group.items > 1)) ? compose::cut(after.passes[which], strip) : compose::Pass{};
 		const compose::Pass& next = (group.items <= 1) ? p : strip.any() ? others : after.passes[which];
+
+#ifdef MRLANG_LINES_LIBRARY
+		if ((group.items > 1) && compose::makes(p) && !beside(p, next, (size_t)group.items))
+			return false;
+#endif
+		if (!sides(p, part, src, dst, adds, work, strip, side))
+			return false;
 #ifdef MRLANG_LINES_LIBRARY
 		const bool alone = !compose::detail::Maker::picks(p.kind);
 #else
@@ -2208,7 +2324,7 @@ struct Any {
 			return false;
 
 		if (compose::detail::Maker::picks(p.kind))
-			return folded(p, next, side, other, (unsigned)group.items, strip);
+			return folded(p, next, side, other, (unsigned)group.items, strip, nullptr, true, few);
 
 #ifndef MRLANG_LINES_LIBRARY
 		const bool one = (compose::Place::OUTPUT == p.store.array) && (p.store.image == next.store.image);
@@ -2941,7 +3057,8 @@ struct Any {
 
 		for (const compose::Part& part : plan.parts) {
 
-			if (3 != part.passes.size())
+			/* Those of all coils would be made for the whole volume. */
+			if ((3 != part.passes.size()) || std::any_of(part.passes.begin(), part.passes.end(), compose::makes))
 				return;
 
 			const compose::Pass &there = part.passes[0], &mid = part.passes[1], &back = part.passes[2];
@@ -3030,7 +3147,7 @@ struct Any {
 			/* Places that no sample falls on are set to zero here, once for all. */
 			if (   !folded(part.passes[0], next.passes[0], side[0], other[0], items, {}, &all[k].there, false)
 			    || !folded(part.passes[2], next.passes[2], side[2], other[2], items, {}, &all[k].back)
-			    || !list(part.passes[1].middle, &all[k].middle) || !list(next.passes[1].middle, &beside))
+			    || !middle(part.passes[1], &all[k].middle) || !middle(next.passes[1], &beside))
 				return false;
 
 			all[k].middle.beside(beside);
@@ -3196,6 +3313,8 @@ struct Any {
 			src = &nowhere;
 			dst = work = &nowhere;
 		}
+
+		Expanding::mine().begin(nullptr != asked);
 
 		const auto is = [&](size_t k, compose::Pass::Kind kind) { return (k < to) && (kind == part.passes[k].kind); };
 		std::vector<Chain> there, back;
@@ -3459,7 +3578,7 @@ struct Any {
 		 * weights serves all of them. */
 		List turned;
 		const bool turns_over = whole && (nullptr != inner) && (1 == C) && (3 == axes) && (0 == op.matrices)
-			&& std::all_of(mid.middle.begin(), mid.middle.end(), [](const compose::Weight& w) { return (0 == w.s[2]) && (compose::REAL_PART != w.number) && (compose::PHASES != w.number); });
+			&& std::all_of(mid.middle.begin(), mid.middle.end(), [](const compose::Weight& w) { return (0 == w.s[2]) && (compose::REAL_PART != w.number) && (compose::PHASES != w.number) && !w.made(); });
 
 		if (turns_over) {
 
@@ -3468,7 +3587,7 @@ struct Any {
 			for (compose::Weight& w : some)
 				std::swap(w.s[1], w.s[2]);
 
-			if (!list(some, &turned))
+			if (!list(some, mid.in, 1, &turned))
 				return 0;
 		}
 

@@ -28,6 +28,7 @@
 #include <cmath>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 namespace mrlang_lines MRLANG_LOCAL {
@@ -41,11 +42,13 @@ struct Terms {
 	std::vector<float> re, im;	/* (n, count) */
 	std::vector<ptrdiff_t> mirror;	/* the row that is the conjugate of this, or -1 */
 
-	Terms(const cplx* by, size_t from, size_t n_, size_t m_) : n(n_), m(m_)
+	/* `only`: which rows, from `from` on, or null for the first `n_`. */
+	Terms(const cplx* by, size_t from, size_t n_, size_t m_, size_t rows, const std::vector<unsigned>* only = nullptr) : n(n_), m(m_)
 	{
 		const cplx one = { 1.f, 0.f };
 		const size_t c = m / 2;
-		const auto at = [&](size_t row, size_t k) { return (nullptr == by) ? one : by[(from + row) * m + k]; };
+		const auto which = [&](size_t row) { return (nullptr == only) ? row : (size_t)(*only)[row]; };
+		const auto at = [&](size_t row, size_t k) { return (nullptr == by) ? one : by[(from + which(row)) * m + k]; };
 		float most = 0.f;
 
 		for (size_t i = 0; i < n; i++)
@@ -85,31 +88,31 @@ struct Terms {
 		if (nullptr == by)
 			return;
 
-		/* The row where nothing turns, if it is one of these. */
-		size_t centre = n;
+		/* Rows as far before the middle one, where nothing turns, as behind it.  They go up. */
+		for (size_t i = 0, j = n; i < n; i++) {
 
-		for (size_t i = 0; (n == centre) && (i < n); i++) {
+			const size_t a = from + which(i);
 
-			bool still = true;
+			if (a >= rows / 2)
+				break;
 
-			for (size_t k = 0; still && (k < m); k++)
-				still = std::fabs(at(i, k).y) <= close;
+			const size_t b = 2 * (rows / 2) - a;
 
-			if (still && ((m < 2) || (at(i, c).x * at(i, c - 1).x >= 0.f)))
-				centre = i;
-		}
+			while ((j > 0) && (from + which(j - 1) > b))
+				j--;
 
-		for (size_t p = 1; (centre < n) && (p <= centre) && (centre + p < n); p++) {
+			if ((0 == j) || (from + which(j - 1) != b))
+				continue;
 
 			bool all = true;
 
 			for (size_t k = 0; all && (k < m); k++)
-				all = conjugates(at(centre + p, k), at(centre - p, k));
+				all = conjugates(at(i, k), at(j - 1, k));
 
 			if (all) {
 
-				mirror[centre + p] = (ptrdiff_t)(centre - p);
-				mirror[centre - p] = (ptrdiff_t)(centre + p);
+				mirror[i] = (ptrdiff_t)(j - 1);
+				mirror[j - 1] = (ptrdiff_t)i;
 			}
 		}
 	}
@@ -247,57 +250,131 @@ struct Boxed {
 	const char* data = nullptr;
 	compose::Kernel kernel;
 	compose::Triple n{};
+	uint64_t only = 0;	/* some places alone (`Expanding::only`), which ones */
 
-	bool operator==(const Boxed& o) const { return (data == o.data) && (kernel == o.kernel) && (n == o.n); }
+	bool operator==(const Boxed& o) const { return (data == o.data) && (kernel == o.kernel) && (n == o.n) && (only == o.only); }
 	size_t size(void) const { return (size_t)(n[0] * n[1] * n[2]); }
 };
 
-/* What a thread has made: the boxes of the pass it is at, and of the ones before as long as there
- * is room.  The numbers along the last axis are kept too, which all strips of a coil share. */
-class Expanding {
+/* The numbers of one image along the last axis, as the terms of outer axis `first` take them, in
+ * pieces of a row whose terms lie in the first cache.  All boxes of an image need them, whatever
+ * thread makes them, and they are few: 1 MiB for 24^3 numbers and rows of 256. */
+struct Lines {
 
-	struct Box { Boxed what; std::vector<cplx> to; bool used; };
+	enum { PIECE = 128 };
 
-	std::vector<std::unique_ptr<Box>> boxes;
-	Boxed lines_of;
-	uint64_t run = 0;
-	std::vector<cplx> lines, planes;
-	std::vector<float> s, d, sums, differences;
-	int termed = -1;	/* the outer axis whose terms the last two are */
-	size_t pairs = 0;
-	enum { PIECE = 128 };	/* of a row, whose terms lie in the first cache */
+	Boxed what;
+	int first;
+	size_t pairs;
+	std::once_flag once;
+	std::vector<float> sums, differences;
 
-	/* (m0, m1, n2) from (m0, m1, m2). */
-	void along_rows(const Boxed& b)
+	Lines(const Boxed& b, int first_, size_t pairs_) : what(b), first(first_), pairs(pairs_) {}
+
+	bool is(const Boxed& b, int axis, size_t with) const { return (what == b) && (first == axis) && (pairs == with); }
+
+	void make(const Terms& t)
 	{
-		Boxed mine = b;
-
-		mine.n[0] = mine.n[1] = 0;
-		mine.kernel.from[0] = mine.kernel.from[1] = 0;
-
-		if (mine == lines_of)
-			return;
-
-		const size_t W = (size_t)(b.kernel.m[0] * b.kernel.m[1]), n = (size_t)b.n[2], m = (size_t)b.kernel.m[2];
-		const Terms t(( const cplx*)b.kernel.by[2], (size_t)b.kernel.from[2], n, m);
-		const cplx* const core = (const cplx*)b.data;
-		std::vector<cplx> turned(m * W), out(n * W);
+		const size_t m1 = (size_t)what.kernel.m[1], others = (size_t)what.kernel.m[1 - first], X = (size_t)what.n[2];
+		const size_t W = (size_t)what.kernel.m[0] * m1, m = (size_t)what.kernel.m[2];
+		const Terms by((const cplx*)what.kernel.by[2], (size_t)what.kernel.from[2], X, m, (size_t)what.kernel.of[2]);
+		const cplx* const core = (const cplx*)what.data;
+		std::vector<cplx> turned(std::max(m, X) * W), rows(X * W);
+		std::vector<float> s(2 * by.count * W), d(2 * by.count * W);
 
 		for (size_t w = 0; w < W; w++)
 			for (size_t k = 0; k < m; k++)
 				turned[k * W + w] = core[w * m + k];
 
-		room(t.count * W);
-		t.take([&](size_t k) { return turned.data() + k * W; }, W, s.data(), d.data());
-		t.put(s.data(), d.data(), W, [&](size_t x) { return out.data() + x * W; });
-		lines.resize(n * W);
+		by.take([&](size_t k) { return turned.data() + k * W; }, W, s.data(), d.data());
+		by.put(s.data(), d.data(), W, [&](size_t x) { return turned.data() + x * W; });
 
-		for (size_t x = 0; x < n; x++)
+		for (size_t x = 0; x < X; x++)
 			for (size_t w = 0; w < W; w++)
-				lines[w * n + x] = out[x * W + w];
+				rows[w * X + x] = turned[x * W + w];
 
-		lines_of = mine;
-		termed = -1;
+		sums.resize(2 * others * t.count * X);
+		differences.resize(sums.size());
+
+		for (size_t o = 0; o < others; o++)
+			for (size_t x = 0; x < X; x += PIECE) {
+
+				const size_t at = 2 * t.count * (o * X + x);
+
+				t.take([&](size_t k) { return rows.data() + ((0 == first) ? k * m1 + o : o * m1 + k) * X + x; },
+						std::min((size_t)PIECE, X - x), sums.data() + at, differences.data() + at);
+			}
+	}
+};
+
+/* What a thread has made: the boxes of the pass it is at, and of the ones before as long as there
+ * is room. */
+class Expanding {
+
+	/* Those of `images` images, whose numbers lie `step` bytes apart. */
+	struct Box { Boxed what; size_t images; ptrdiff_t step; std::vector<cplx> to; bool used; };
+
+	std::vector<std::unique_ptr<Box>> boxes;
+	std::vector<std::shared_ptr<Lines>> lines;	/* of the images it was at last */
+	size_t items = 1;	/* so many */
+	uint64_t run = 0;
+	bool asked = false;	/* only what there would be: nothing is made */
+	std::vector<cplx> planes;
+	std::vector<float> s, d;
+
+	/* Some places alone: which ones, going up, and which of them each place is. */
+	std::vector<unsigned> some[2], place[2];
+	uint64_t which = 0;	/* a number of their own; 0: all places */
+
+	/* Those of a box, which other threads may have made. */
+	const Lines& along_rows(const Boxed& b, const Terms& t, int first)
+	{
+		Boxed mine = b;
+
+		mine.n[0] = mine.n[1] = 0;
+		mine.kernel.from[0] = mine.kernel.from[1] = 0;
+		mine.only = 0;
+
+		const auto same = [&](const std::shared_ptr<Lines>& l) { return l && l->is(mine, first, t.pairs); };
+		const auto own = std::find_if(lines.begin(), lines.end(), same);
+
+		if (lines.end() != own)
+			return **own;
+
+		static std::mutex lock;
+		static std::vector<std::weak_ptr<Lines>> all;
+		std::shared_ptr<Lines> found;
+
+		while (lines.size() >= items)
+			lines.erase(lines.begin());
+
+		{
+			const std::lock_guard<std::mutex> held(lock);
+
+			for (size_t k = 0; k < all.size();) {
+
+				const std::shared_ptr<Lines> l = all[k].lock();
+
+				if (!l) {
+
+					all[k] = all.back();
+					all.pop_back();
+					continue;
+				}
+
+				if (same(l))
+					found = l;
+
+				k++;
+			}
+
+			if (!found)
+				all.push_back(found = std::make_shared<Lines>(mine, first, t.pairs));
+		}
+
+		std::call_once(found->once, [&] { found->make(t); });
+		lines.push_back(found);
+		return *found;
 	}
 
 	void room(size_t many)
@@ -309,40 +386,17 @@ class Expanding {
 		}
 	}
 
-	/* `lines` as the terms of outer axis `axis` take them, in pieces of a row, for all strips. */
-	void along_terms(const Terms& t, int axis, const Boxed& b)
-	{
-		const size_t X = (size_t)b.n[2], m1 = (size_t)b.kernel.m[1], others = (size_t)b.kernel.m[1 - axis];
-
-		if ((axis == termed) && (pairs == t.pairs))
-			return;
-
-		sums.resize(2 * others * t.count * X);
-		differences.resize(sums.size());
-
-		for (size_t o = 0; o < others; o++)
-			for (size_t x = 0; x < X; x += PIECE) {
-
-				const size_t at = 2 * t.count * (o * X + x);
-
-				t.take([&](size_t k) { return lines.data() + ((0 == axis) ? k * m1 + o : o * m1 + k) * X + x; },
-						std::min((size_t)PIECE, X - x), sums.data() + at, differences.data() + at);
-			}
-
-		termed = axis;
-		pairs = t.pairs;
-	}
-
 	void make(const Boxed& b, cplx* out)
 	{
 		const size_t n[2] = { (size_t)b.n[0], (size_t)b.n[1] }, m[2] = { (size_t)b.kernel.m[0], (size_t)b.kernel.m[1] }, X = (size_t)b.n[2];
-		const Terms by[2] = { { (const cplx*)b.kernel.by[0], (size_t)b.kernel.from[0], n[0], m[0] },
-			{ (const cplx*)b.kernel.by[1], (size_t)b.kernel.from[1], n[1], m[1] } };
+		const Terms by[2] = { { (const cplx*)b.kernel.by[0], (size_t)b.kernel.from[0], n[0], m[0], (size_t)b.kernel.of[0], (0 != b.only) && !some[0].empty() ? &some[0] : nullptr },
+			{ (const cplx*)b.kernel.by[1], (size_t)b.kernel.from[1], n[1], m[1], (size_t)b.kernel.of[1], (0 != b.only) && !some[1].empty() ? &some[1] : nullptr } };
+		constexpr size_t PIECE = Lines::PIECE;
 		/* The outer axis whose places take fewer products when it goes first. */
 		const int first = (m[0] * n[1] * m[1] + n[0] * n[1] * m[0] < m[1] * n[0] * m[0] + n[0] * n[1] * m[1]) ? 1 : 0, last = 1 - first;
 
-		along_rows(b);
-		along_terms(by[first], first, b);
+		const Lines& rows = along_rows(b, by[first], first);
+
 		planes.resize(m[last] * n[first] * X);
 		room(by[last].count * PIECE);
 
@@ -351,14 +405,14 @@ class Expanding {
 
 				const size_t at = 2 * by[first].count * (k * X + x);
 
-				by[first].put(sums.data() + at, differences.data() + at, std::min((size_t)PIECE, X - x),
+				by[first].put(rows.sums.data() + at, rows.differences.data() + at, std::min(PIECE, X - x),
 						[&](size_t i) { return planes.data() + (i * m[last] + k) * X + x; });
 			}
 
 		for (size_t i = 0; i < n[first]; i++)
 			for (size_t x = 0; x < X; x += PIECE) {
 
-				const size_t W = std::min((size_t)PIECE, X - x);
+				const size_t W = std::min(PIECE, X - x);
 
 				by[last].take([&](size_t k) { return planes.data() + (i * m[last] + k) * X + x; }, W, s.data(), d.data());
 				by[last].put(s.data(), d.data(), W, [&](size_t j) { return out + ((0 == first) ? i * n[1] + j : j * n[1] + i) * X + x; });
@@ -375,14 +429,16 @@ public:
 	}
 
 	/* A thread goes on with other passes: none of what it has made is being read. */
-	void begin(void)
+	void begin(bool only = false)
 	{
+		asked = only;
+
 		if (const uint64_t now = runs(); now != run) {
 
 			for (auto& box : boxes)
 				box->what = Boxed{};
 
-			lines_of = Boxed{};
+			lines.clear();
 			run = now;
 		}
 
@@ -390,19 +446,78 @@ public:
 			box->used = false;
 	}
 
+	/* So many images are taken in turns. */
+	void turns(size_t images)
+	{
+		items = std::max(images, (size_t)1);
+
+		while (lines.size() > items)
+			lines.erase(lines.begin());
+	}
+
+	/* From now on only those places of the first two axes, of `n` each, whose number `each` gives
+	 * to what it is handed. */
+	template <class Each>
+	void only(const compose::Triple& n, const Each& each)
+	{
+		static std::atomic<uint64_t> number{ 0 };
+
+		for (size_t d = 0; d < 2; d++)
+			place[d].assign((size_t)n[d], 0);
+
+		each([&](size_t a, size_t b) { place[0][a] = place[1][b] = 1; });
+
+		for (size_t d = 0; d < 2; d++) {
+
+			some[d].clear();
+
+			for (size_t i = 0; i < place[d].size(); i++)
+				if (0 != place[d][i]) {
+
+					place[d][i] = (unsigned)some[d].size();
+					some[d].push_back((unsigned)i);
+				}
+		}
+
+		which = ++number;
+	}
+	void all(void) { which = 0; }
+
+	/* The box of places `n`: of those that are asked for along the axes with a matrix. */
+	Boxed box(const compose::Weight& w, const compose::Triple& n) const
+	{
+		Boxed b{ w.data, w.kernel, n, which };
+
+		for (size_t d = 0; d < 3; d++)
+			if (0 == w.s[d])
+				b.n[d] = 1;
+			else if ((0 != which) && (d < 2))
+				b.n[d] = (int64_t)some[d].size();
+
+		return b;
+	}
+	const unsigned* places(const compose::Weight& w, size_t d) const { return ((0 != which) && (0 != w.s[d])) ? place[d].data() : nullptr; }
+
 	/* `images` of them, `step` bytes apart as they are given, one behind the other. */
 	const cplx* get(const Boxed& b, size_t images, ptrdiff_t step)
 	{
-		Boxed all = b;
+		if (asked)
+			return nullptr;
 
-		all.n[0] *= (int64_t)images;	/* what the box is told from: with its images */
+		for (auto& box : boxes) {
 
-		for (auto& box : boxes)
-			if (box->what == all) {
+			const ptrdiff_t on = b.data - box->what.data;
+			const ptrdiff_t at = (0 != box->step) ? on / box->step : 0;
 
-				box->used = true;
-				return box->to.data();
-			}
+			if (!(box->what.kernel == b.kernel) || (box->what.n != b.n) || (box->what.only != b.only) || (nullptr == box->what.data) || (at * box->step != on))
+				continue;
+
+			if ((at < 0) || ((size_t)at + images > box->images) || ((images > 1) && (step != box->step)))
+				continue;
+
+			box->used = true;
+			return box->to.data() + (size_t)at * b.size();
+		}
 
 		auto free = std::find_if(boxes.begin(), boxes.end(), [](const auto& box) { return !box->used; });
 
@@ -417,7 +532,9 @@ public:
 		std::rotate(free, free + 1, boxes.end());	/* the one that was asked for longest ago comes first */
 		to.used = true;
 		to.what = Boxed{};
-		to.to.resize(all.size());
+		to.to.resize(images * b.size());
+		to.images = images;
+		to.step = (images > 1) ? step : 0;
 
 		for (size_t i = 0; i < images; i++) {
 
@@ -427,7 +544,7 @@ public:
 			make(one, to.to.data() + i * b.size());
 		}
 
-		to.what = all;
+		to.what = b;
 		return to.to.data();
 	}
 
@@ -441,17 +558,13 @@ public:
 /* The weights `w` for the box `n` that a pass reads, made: complex ones like any others. */
 inline Listed expanded(const compose::Weight& w, const compose::Triple& n, size_t images)
 {
-	Boxed b{ w.data, w.kernel, n };
-
-	for (int d = 0; d < 3; d++)
-		if (0 == w.s[(size_t)d])
-			b.n[(size_t)d] = 1;
-
+	Expanding& mine = Expanding::mine();
+	const Boxed b = mine.box(w, n);
 	const size_t many = (0 != w.step) ? images : 1;
-	const cplx* const made = Expanding::mine().get(b, many, (ptrdiff_t)w.step);
+	const cplx* const made = mine.get(b, many, (ptrdiff_t)w.step);
 
 	return Listed{ (const char*)made, (many > 1) ? (ptrdiff_t)(sizeof(cplx) * b.size()) : 0, (0 != w.s[0]) ? (unsigned)(b.n[1] * b.n[2]) : 0u,
-		(0 != w.s[1]) ? (unsigned)b.n[2] : 0u, (0 != w.s[2]) ? 1u : 0u, compose::COMPLEX + (w.number & 1u) };
+		(0 != w.s[1]) ? (unsigned)b.n[2] : 0u, (0 != w.s[2]) ? 1u : 0u, compose::COMPLEX + (w.number & 1u), { mine.places(w, 0), mine.places(w, 1) } };
 }
 
 } // namespace mrlang_lines

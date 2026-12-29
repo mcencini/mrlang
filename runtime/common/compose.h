@@ -118,8 +118,9 @@ struct Phase {
 struct Kernel {
   std::array<const char *, 3> by{}; ///< null: one entry, the same at all places
   Triple m{1, 1, 1};                ///< entries along each axis
-  Triple from{};                    ///< the first place
-  bool operator==(const Kernel &o) const { return by == o.by && m == o.m && from == o.from; }
+  Triple of{};                      ///< places along each axis
+  Triple from{};                    ///< the first one
+  bool operator==(const Kernel &o) const { return by == o.by && m == o.m && of == o.of && from == o.from; }
 };
 
 /// Weights of one image; those of the next of a group lie `step` bytes on.
@@ -243,6 +244,14 @@ template <class What> void written_by(const Pass &p, const What &what) {
     for (int64_t c = 0; c < (p.matrices.size() == 1 && p.kind == Pass::MATRIX ? p.rows : p.count); ++c)
       for (int64_t k = 0; k < std::max<int64_t>(p.store.row.many, 1); ++k)
         what(p.store.image + c * p.store.step + k * p.store.row.step);
+}
+
+/// Whether a pass has weights that are made where they are used.
+inline bool makes(const Pass &p) {
+  const auto some = [](const std::vector<Weight> &w) {
+    return std::any_of(w.begin(), w.end(), [](const Weight &v) { return v.made(); });
+  };
+  return some(p.load.weights) || some(p.middle) || some(p.store.weights);
 }
 
 struct Array {
@@ -801,6 +810,7 @@ struct Maker {
           for (int d = 0; d < 3; ++d) {
             t.kernel.by[size_t(d)] = reinterpret_cast<const char *>(g.axes[d]);
             t.kernel.m[size_t(d)] = g.axes[3 + d];
+            t.kernel.of[size_t(d)] = go[d];
             // A matrix has a row for each place of the axis it was given for.
             if (g.axes[d] && (f->out_rank < 3 - d || f->out[f->out_rank - 3 + d] != go[d]))
               return no("the spatial axes are taken apart");
@@ -1571,11 +1581,6 @@ struct Maker {
     for (const Matrix &m : p.matrices)
       if (m.number == PHASES && (p.kind != Pass::ROUND || p.axis != m.phase.axis || !p.middle.empty()))
         return false;
-    // Samples that fold are taken by several items at once, whose weights lie at equal distances.
-    if (picks(p.kind) || p.load.table.many || p.store.table.many)
-      for (const std::vector<Weight> *w : {&p.load.weights, &p.middle, &p.store.weights})
-        if (std::any_of(w->begin(), w->end(), [](const Weight &v) { return v.made(); }))
-          return false;
     if (limits.phases)
       return true;
     const auto moves = [&](const Weight &v) { return v.number == PHASES && v.phase.axis == p.axis; };
@@ -1743,7 +1748,7 @@ struct Maker {
         return no("images that do not lie at equal distances");
     for (const std::vector<Pass> &step : all)
       if (!std::all_of(step.begin(), step.end(), [&](const Pass &p) { return placed(p); }))
-        return no("weights that follow from the place, beside others or where samples fold");
+        return no("phases that follow from the place, beside other weights");
     for (std::vector<Pass> &step : all)
       for (Pass &p : step)
         for (std::vector<Weight> *w : {&p.load.weights, &p.middle, &p.store.weights})
@@ -2369,8 +2374,9 @@ namespace detail {
 /// Whether a pass takes each place of `axis` by itself, as many as `is` allows.
 template <class Is> bool unmixed(const Pass &p, int axis, const Is &is) {
   if (Maker::picks(p.kind) && p.table.begin <= axis && axis < p.table.end)
-    // Along the first axis of its table a part of the short grid is a part of the list.
-    return p.kind == Pass::PICK && p.table.begin == axis && is((p.forward ? p.in : p.out)[axis]) &&
+    // Along the first axis of its table a part of the short grid is a part of the list, whose
+    // samples lie all over the long one: weights would be made there for each part.
+    return p.kind == Pass::PICK && !makes(p) && p.table.begin == axis && is((p.forward ? p.in : p.out)[axis]) &&
            (p.forward ? p.store.array == Place::OUTPUT : p.load.array == Place::INPUT);
   bool ok = p.kind != Pass::SIDE && p.kind != Pass::TURN && p.first[axis] == 0 && p.then[axis] == 0 &&
             ((p.kind != Pass::LINE && p.kind != Pass::ROUND) || p.axis != axis) && (p.kind != Pass::INNER || axis != 2);
