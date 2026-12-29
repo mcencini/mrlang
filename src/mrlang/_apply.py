@@ -715,19 +715,37 @@ def _one_by_one(found, x: torch.Tensor, out: torch.Tensor | None, add: bool, sha
     return out
 
 
+def again(op: LinearOperator, x: torch.Tensor):
+    """``op(x)`` by the kernels that ran whole for it before, as a function of where the
+    result goes; None where it was never run so, or now goes in slabs."""
+    kept = op._kept.get("again")
+    if kept is None or not _repeats(*kept, x):
+        return None
+    launch, _, device = kept
+    return lambda out: _launched(launch, device, x, out, False, False)
+
+
 def _repeated(launch, split, device, x, out, spend, add) -> torch.Tensor | None:
     """What ``_run`` does for an operator whose kernels ran whole before, a term of a
     sum or an image of a series: without looking for them again, which took a frame of
     50 longer than its kernels.  None: the long way."""
-    if (
+    if not _repeats(launch, split, device, x):
+        return None
+    return _launched(launch, device, x, out, spend, add)
+
+
+def _repeats(launch, split, device, x) -> bool:
+    return not (
         x.dtype != torch.complex64
         or x.device != device
         or not x.is_contiguous()
         or x.is_conj()
         or x.is_neg()
         or (split is not None and not _stream.choose(split, device).whole)
-    ):
-        return None
+    )
+
+
+def _launched(launch, device, x, out, spend, add) -> torch.Tensor:
     if out is not None and (out.dtype != x.dtype or out.device != device):
         out = None
     if device.type != "cuda" or _call.current_card() == device.index:
