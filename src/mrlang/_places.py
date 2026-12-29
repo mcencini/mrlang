@@ -151,11 +151,13 @@ def plan(
     vectors: float,
     terms: Sequence[Gradient] = (),
     items: bool = True,
+    turns: bool = False,
 ) -> Places | _items.Items | None:
     """How to solve for a few places at a time on ``device``, with ``vectors``
     arrays like the image held by the solver; None to solve for all at once.
     ``terms``: what a linear solve has beside ``normal`` (``within``).  ``items``:
-    or for a few frames, each with an operator of its own (``_items.py``)."""
+    or for a few frames, each with an operator of its own (``_items.py``).  ``turns``:
+    a solve of all at once may turn the arrays where they lie (``_layout.Lending``)."""
     asked = _asked()
     if b.dtype != torch.complex64 or not extension().may_part(applications, asked):
         return None
@@ -194,7 +196,8 @@ def plan(
     if found is None:
         return None
     here = here and asked < 0
-    if here and not _faster(normal, flat, solve, size, weight is not None, device):
+    how = weight is not None, device, turns
+    if here and not _faster(normal, flat, solve, size, *how):
         return None
     priors = [_weighed(p, flat.image) for p in found]
     terms = [_turned(g, flat.order, b.shape) for g in terms]
@@ -204,7 +207,9 @@ def plan(
     return few
 
 
-def _faster(normal, flat, solve, size: int, phased: bool, device) -> bool:
+def _faster(
+    normal, flat, solve, size: int, phased: bool, device, turns: bool = False
+) -> bool:
     """Whether a card takes less time, or less memory in about the same, for ``size``
     places after others than for the whole image as it lies: by the seconds that a
     product takes either way (runtime/common/arrange.h)."""
@@ -221,16 +226,17 @@ def _faster(normal, flat, solve, size: int, phased: bool, device) -> bool:
         whole = [_layout.weighted(t)[0] for t in terms]
         whole = [_lattice.stand_in(t, device) for t in whole]
         kept[key] = [
-            sum(_choices.predicted(op, "lines", device) for op in ops)
-            for ops in (whole, few)
+            sum(_choices.predicted(op, "lines", device, queued) for op in ops)
+            for ops, queued in ((whole, False), (few, False), (few, True))
         ]
-    whole, few = kept[key]
-    parts = -(-flat.image[0] // size)
+    whole, few, queued = kept[key]
+    few += (-(-flat.image[0] // size) - 1) * queued
     return extension().apart_on_card(
         flat.said(phased),
         solve,
-        *(whole, parts * few, size, one.maps.numel() * one.maps.element_size()),
+        *(whole, few, size, one.maps.numel() * one.maps.element_size()),
         *(len(flat.terms) if several else 1, _choices.machine(device).memory),
+        turns,
     )
 
 

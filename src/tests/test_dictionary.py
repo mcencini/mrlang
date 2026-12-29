@@ -240,6 +240,22 @@ def test_the_prior_takes_no_memory_the_size_of_the_image():
     assert max(taken, default=0) < 64 * 64
 
 
+def test_a_projection_is_in_the_set_where_atoms_are_equal_but_for_rounding():
+    g = torch.Generator().manual_seed(3)
+    a, by = torch.randn(2, 200, 4, dtype=torch.float64, generator=g)
+    a /= a.norm(dim=1, keepdim=True)
+    near = a + 2e-4 * by / by.norm(dim=1, keepdim=True)
+    prior = mr.priors.InDictionary(mr.Dictionary(torch.cat([a, near]).float()))
+    x = prior.prox(torch.randn(4, 50, 40, dtype=torch.complex64, generator=g), 1.0)
+    assert prior(x) == 0
+    off = torch.randn_like(x)
+    assert prior(x + 0.02 * x.norm() / off.norm() * off) == torch.inf
+    # What another choice among such atoms gives is in the set as well.
+    other = mr.Dictionary(near.float()).project(x.clone())
+    assert (other - x).norm() > 1e-4 * x.norm()
+    assert prior(other) == 0
+
+
 def test_a_reconstruction_with_the_prior():
     """Fingerprinting in small: an undersampled image series through a basis, whose
     images and maps come out better with the prior."""

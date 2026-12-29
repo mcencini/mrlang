@@ -61,14 +61,18 @@ struct Factor {
   // each entry of the same axes of the output, -1 for none.  Its adjoint adds up what
   // came from a place, so the table is given the other way about too.  `data`: the
   // places; `strides`: the addresses of the places that are read, of where the entries
-  // of each begin in a list, and of that list, and how many places those are.
+  // of each begin in a list, and of that list, how many places those are, the most
+  // entries of one, and the length of the list.
 };
 static_assert(sizeof(Factor) == 44 * 8, "the caller counts 44 words to a factor");
 
-/// How weights are stored and read; a conjugate is one more.
-enum Number : unsigned { COMPLEX = 0, REALS = 2, BF16 = 3, PAIRS = 4, REAL_PART = 6, AS_IT_IS = 7 };
+/// How weights are stored and read; a conjugate is one more.  Squares are of real numbers
+/// as they are stored.
+enum Number : unsigned {
+  COMPLEX = 0, REALS = 2, BF16 = 3, PAIRS = 4, REAL_PART = 6, AS_IT_IS = 7, SQUARES = 8, BF16_SQUARES = 9
+};
 inline int64_t bytes_of(unsigned number) {
-  return number / 2 * 2 == COMPLEX ? 8 : number == BF16 ? 2 : 4;
+  return number / 2 * 2 == COMPLEX ? 8 : number == BF16 || number == BF16_SQUARES ? 2 : 4;
 }
 inline unsigned conjugate(unsigned n) { return n < 2 || n == 4 || n == 5 ? n ^ 1u : n; }
 
@@ -108,7 +112,12 @@ struct Matrix {
 struct Table {
   const int32_t *place = nullptr, *reached = nullptr, *start = nullptr, *entries = nullptr;
   int64_t many = 0; ///< places that are read
+  int64_t most = 0, all = 0; ///< entries of one place, and of all
   int begin = 0, end = 0;
+  bool operator==(const Table &o) const {
+    return place == o.place && reached == o.reached && start == o.start && entries == o.entries &&
+           many == o.many && begin == o.begin && end == o.end;
+  }
 };
 
 /// Where a pass reads or writes: `image` of an array, the next of a group `step` on.
@@ -124,7 +133,10 @@ struct Pass {
   /// SIDE and TURN take a volume there and back in three trips through the memory: SIDE has
   /// the transform along the last axis and a part of that along the second, TURN the one
   /// along the first, the other part of the second, what lies in the middle, and both back.
-  enum Kind { LINE, INNER, MATRIX, COPY, PICK, SIDE, TURN };
+  /// FOLD is a pick that adds up and the one back by the same table: the sum of a place
+  /// need not be stored.
+  /// ROUND is a transform along one of the first two axes, a few weights and its adjoint.
+  enum Kind { LINE, INNER, MATRIX, COPY, PICK, SIDE, TURN, FOLD, ROUND };
   Kind kind = COPY;
   int axis = 0;
   bool forward = true, centred = false;
@@ -132,7 +144,7 @@ struct Pass {
   int64_t from = 0, to = 0;       ///< where the input begins along the axis, and the output
   Triple in{}, out{};             ///< the extents that are read and written
   Triple first{}, then{};         ///< of a copy: where they begin
-  Table table;                    ///< of a pick; `forward`: its samples are read, else added
+  Table table;                    ///< of a pick or a fold; `forward`: its samples are read, else added
   Triple grid{}, samples{};       ///< the extents of what its table is about
   bool more = false;              ///< the image it writes to is that of the pass before
   int64_t count = 1;              ///< images of a group
@@ -159,6 +171,7 @@ struct Part {
 struct Plan {
   bool good = false;
   const char *why = "";
+  int axes = 0;                 ///< how many of the last axes are places
   std::vector<Part> parts;
   int64_t work = 0;             ///< entries of working memory, of the largest part
   Triple input{}, output{};     ///< the extents of an image
@@ -217,6 +230,15 @@ struct Token {
   /// Whether places go elsewhere along an axis, for any term.
   bool turns(int d) const {
     return rolled[d] != 0 || (kind == PICK && table.begin <= d && d < table.end) || std::any_of(terms.begin(), terms.end(), [&](const Token &t) { return t.turns(d); });
+  }
+  /// Whether a transform along an axis of `n` places can go before it as well as behind it:
+  /// it does the same at every place, mixes none and leaves the numbers complex.
+  bool even(int d, int64_t n) const {
+    if (kind == REAL || shift[d] != 0 || turns(d) || (kind == LINE && (axis == d || !terms.empty())))
+      return false;
+    if (n > 1 && (kind == POINT || kind == MIX) && (s[d] != 0 || (line != 0 && d == 2)))
+      return false;
+    return std::all_of(terms.begin(), terms.end(), [&](const Token &t) { return t.even(d, n); });
   }
   /// The term that has the `k`-th of `count` things, and which of its own that is.
   const Token &term(int64_t &k, int64_t count) const {
@@ -309,6 +331,7 @@ struct Maker {
   std::vector<Draft> drafts;
   int dims = 0;
   bool trips = true; ///< three through a volume where they can be
+  bool cancel = true; ///< a transform and its adjoint that nothing keeps apart
   bool join = true; ///< the innermost transform and its adjoint in one pass
 
   explicit Maker(const Limits &l) : limits(l) {}
@@ -351,8 +374,40 @@ struct Maker {
     tokens = std::move(all.tokens);
     grid = std::move(all.grid);
     factor = all.factor;
+    cancel = cancel && cancelled();
     sampled();
     return true;
+  }
+
+  /// A transform and its adjoint with nothing between them that differs along their axis,
+  /// such as a pattern that is alike along the readout, are nothing.
+  bool cancelled() {
+    const size_t before = tokens.size();
+    for (size_t k = 0; k < tokens.size(); ++k) {
+      if (tokens[k].kind != Token::LINE)
+        continue;
+      const int d = tokens[k].axis;
+      const int64_t n = tokens[k].length;
+      size_t j = k + 1;
+      while (j < tokens.size() && tokens[j].even(d, n) && grid[j + 1][d] == n)
+        ++j;
+      if (j == tokens.size() || tokens[j].kind != Token::LINE || tokens[j].axis != d ||
+          tokens[j].length != n || tokens[j].forward == tokens[k].forward ||
+          tokens[j].centred != tokens[k].centred)
+        continue;
+      if (tokens.size() == 2) { // nothing is left but the images as they are
+        tokens[k].kind = Token::SCALE;
+        tokens.pop_back();
+        grid.pop_back();
+        break;
+      }
+      for (const size_t gone : {j, k}) {
+        tokens.erase(tokens.begin() + std::ptrdiff_t(gone));
+        grid.erase(grid.begin() + std::ptrdiff_t(gone));
+      }
+      k = size_t(-1); // what was around them may be a pair now
+    }
+    return tokens.size() < before;
   }
 
   /// Transforms along an axis that samples are not picked from, on the side of the samples
@@ -447,9 +502,12 @@ struct Maker {
       return apart(g->out, &g->out_rank, nullptr, grid, g->axis) &&
              apart(g->in, &g->in_rank, g->strides + 1 - g->axis, grid, g->axis);
     case Factor::REAL:
-    case Factor::SCALE:
+    case Factor::SCALE: {
+      const int64_t first = g->in[0];
+      const bool some = g->kind == Factor::REAL && g->axis != first; // counted along it
       return apart(g->out, &g->out_rank, nullptr, grid, -1) &&
-             apart(g->in, &g->in_rank, nullptr, grid, -1);
+             apart(g->in, &g->in_rank, nullptr, grid, -1) && !(some && g->in[0] != first);
+    }
     case Factor::TERMS:
       return apart(g->in, &g->in_rank, nullptr, grid, g->axis); // `terms` does the other side
     default:
@@ -685,7 +743,7 @@ struct Maker {
         };
         const int first = int(g.axis - li) + 3 - dims;
         t.table = {reinterpret_cast<const int32_t *>(g.data), at(g.strides[0]), at(g.strides[1]),
-                   at(g.strides[2]), g.strides[3], first, first + int(g.type)};
+                   at(g.strides[2]), g.strides[3], g.strides[4], g.strides[5], first, first + int(g.type)};
         break;
       }
       case Factor::ROLL: {
@@ -888,9 +946,40 @@ struct Maker {
   }
   /// Whether a pass has transforms on both sides of what it does, in place.
   static bool inside(Pass::Kind k) { return k == Pass::INNER || k == Pass::TURN; }
+  static bool picks(Pass::Kind k) { return k == Pass::PICK || k == Pass::FOLD; }
+  /// Whether token `to` takes samples back to where token `from` added them up, with
+  /// nothing but a few weights between them.
+  bool folds(size_t from, size_t to) const {
+    const Token &a = tokens[from], &b = tokens[to];
+    if (!join || a.kind != Token::PICK || b.kind != Token::PICK || a.forward || !b.forward ||
+        !alone(from + 1, to) || weights(from + 1, to) > limits.weights)
+      return false;
+    const auto same = [](const Window &v, const Window &w) { return v.lo == w.lo && v.n == w.n; };
+    bool ok = grid[from] == grid[to + 1] && same(window[from], window[to + 1]);
+    for (size_t k = from + 1; ok && k < to; ++k)
+      ok = same(window[k], window[k + 1]) && grid[k] == grid[k + 1];
+    for (int64_t j = 0; ok && j < images_at(from); ++j) {
+      int64_t u = j, v = j;
+      ok = a.term(u, a.before).table == b.term(v, b.before).table;
+    }
+    return ok;
+  }
+  /// Whether transform `to` takes back what transform `from` did, with nothing but a few
+  /// weights between them.
+  bool turns_back(size_t from, size_t to) const {
+    const Token &a = tokens[from], &b = tokens[to];
+    if (!join || a.kind != Token::LINE || b.kind != Token::LINE || a.axis == 2 || a.axis != b.axis ||
+        !a.forward || b.forward || a.centred != b.centred || a.length != b.length ||
+        !alone(from + 1, to) || weights(from + 1, to) > limits.weights)
+      return false;
+    bool whole = true; // nothing is cropped or filled between them
+    for (size_t k = from + 1; k <= to; ++k)
+      whole = whole && window[k].lo == window[from + 1].lo && window[k].n == window[from + 1].n;
+    return whole && window[from + 1].n[a.axis] == a.length;
+  }
   /// Whether a pass takes weights where it loads and stores.
   static bool holds(Pass::Kind k) {
-    return k == Pass::LINE || k == Pass::MATRIX || k == Pass::PICK || k == Pass::SIDE;
+    return k == Pass::LINE || k == Pass::MATRIX || picks(k) || k == Pass::SIDE || k == Pass::ROUND;
   }
   bool plain(size_t k) const {
     return tokens[k].kind != Token::MIX && tokens[k].kind != Token::LINE &&
@@ -918,7 +1007,10 @@ struct Maker {
       } else if (t.kind == Token::ROLL) {
         cores.push_back({Pass::COPY, k, end});
       } else if (t.kind == Token::PICK) {
-        cores.push_back({Pass::PICK, k, end});
+        const size_t other = next_core(end);
+        const bool back = other < n && folds(k, other);
+        end = back ? other + 1 : end;
+        cores.push_back({back ? Pass::FOLD : Pass::PICK, k, end});
       } else {
         // A matrix, then what lies along its rows, then one back.
         const size_t other = next_core(end);
@@ -975,6 +1067,13 @@ struct Maker {
       }
       joined.push_back(cores[i]);
     }
+    // The same along another axis, from any array to any.
+    for (size_t i = 0; i + 1 < joined.size(); ++i)
+      if (joined[i].kind == Pass::LINE && joined[i + 1].kind == Pass::LINE &&
+          turns_back(joined[i].begin, joined[i + 1].begin)) {
+        joined[i] = {Pass::ROUND, joined[i].begin, joined[i + 1].end};
+        joined.erase(joined.begin() + std::ptrdiff_t(i + 1));
+      }
     // The second axis needs no trips of its own where its length has two factors that go
     // beside the others: an innermost transform between two whole ones on either side.
     for (size_t i = 2; trips && limits.cut && i + 2 < joined.size(); ++i) {
@@ -1152,7 +1251,7 @@ struct Maker {
       p.forward = tokens[d.core].forward;
       p.centred = tokens[d.core].centred;
       p.length = d.kind == Pass::SIDE ? n[1] * n[2] : n[0];
-    } else if (d.kind == Pass::LINE || d.kind == Pass::INNER) {
+    } else if (d.kind == Pass::LINE || d.kind == Pass::INNER || d.kind == Pass::ROUND) {
       const Token &t = tokens[d.core];
       p.axis = t.axis;
       p.forward = t.forward;
@@ -1199,14 +1298,14 @@ struct Maker {
       for (int64_t j = 0; j < n; ++j) {
         Pass q = p;
         q.load.image = loads(d.load, d.core, j, &q.load.weights);
-        if (inside(d.kind))
+        if (inside(d.kind) || d.kind == Pass::FOLD || d.kind == Pass::ROUND)
           stores(d.core + 1, d.end - 1, j, &q.middle);
-        if (d.kind == Pass::PICK) {
+        if (picks(d.kind)) {
           int64_t image = j;
           const Token &t = tokens[d.core].term(image, tokens[d.core].before);
           q.table = t.table;
           q.forward = t.forward;
-          q.grid = t.forward ? grid[d.core] : grid[d.end];
+          q.grid = t.forward ? grid[d.core] : grid[d.core + 1];
           q.samples = t.forward ? grid[d.end] : grid[d.core];
         }
         q.store.image = stores(d.end, d.store, j, &q.store.weights);
@@ -1263,6 +1362,21 @@ struct Maker {
     return true;
   }
 
+  /// The same real weight twice, as an operator and its adjoint bring it, is read once.
+  static void squared(std::vector<Weight> *all) {
+    for (size_t k = 0; k < all->size(); ++k)
+      for (size_t j = k + 1; j < all->size(); ++j) {
+        Weight &a = (*all)[k];
+        const Weight &b = (*all)[j];
+        if ((a.number != REALS && a.number != BF16) || a.number != b.number || a.data != b.data ||
+            a.s != b.s || a.step != b.step)
+          continue;
+        a.number = a.number == REALS ? SQUARES : BF16_SQUARES;
+        all->erase(all->begin() + std::ptrdiff_t(j));
+        break;
+      }
+  }
+
   static int64_t top(std::vector<int64_t> &up, int64_t k) {
     while (up[k] != k)
       k = up[k] = up[up[k]];
@@ -1275,6 +1389,10 @@ struct Maker {
     for (size_t s = 0; s < steps; ++s)
       if (!passes(drafts[s], &all[s]))
         return no("images that do not lie at equal distances");
+    for (std::vector<Pass> &step : all)
+      for (Pass &p : step)
+        for (std::vector<Weight> *w : {&p.load.weights, &p.middle, &p.store.weights})
+          squared(w);
     // The images between the passes, numbered: those of array s begin at first[s].
     std::vector<int64_t> first(steps, 0);
     int64_t nodes = 0;
@@ -1342,7 +1460,7 @@ struct Maker {
       for (Pass &p : all[s]) {
         const int64_t part = owner[which++];
         bool same = s > 0 && s + 1 < steps && p.load.step == p.store.step && p.count == many_out(p) &&
-                    p.first == p.then && p.kind != Pass::PICK && p.kind != Pass::SIDE;
+                    p.first == p.then && !picks(p.kind) && p.kind != Pass::SIDE;
         // Long on both sides: a part of the rows is written, then all is read once more.
         if (p.matrices.size() == 1 && std::min(p.count, p.rows) > limits.most)
           same = false;
@@ -1455,8 +1573,14 @@ struct Maker {
 
 } // namespace detail
 
-inline Plan plan(const Factor *factors, int64_t count, const Limits &limits) {
+namespace detail {
+
+/// `axes`: at least so many of the last axes are places, the others images.
+inline Plan planned(const Factor *factors, int64_t count, const Limits &limits, int axes,
+                    bool cancel = true) {
   detail::Maker m(limits);
+  m.cancel = cancel;
+  m.dims = axes;
   if (!m.read(factors, count) || !m.windows())
     return m.plan;
   const detail::Maker read = m;
@@ -1474,8 +1598,21 @@ inline Plan plan(const Factor *factors, int64_t count, const Limits &limits) {
     if (!m.draft() || !m.parts())
       return m.plan.parts.clear(), m.plan;
   }
+  // Three trips through a whole volume beat four without the transforms that cancel.
+  if (m.cancel && limits.cut) {
+    Plan whole = planned(factors, count, limits, axes, false);
+    const auto trips = [](const Plan &p) {
+      size_t n = 0;
+      for (const Part &part : p.parts)
+        n += part.passes.size();
+      return n;
+    };
+    if (whole.good && whole.work <= m.plan.work && trips(whole) < trips(m.plan))
+      return whole;
+  }
   Plan &p = m.plan;
   p.good = true;
+  p.axes = m.dims;
   p.input = m.grid.front();
   p.output = m.grid.back();
   const auto at = [](const detail::Window &w, const Triple &n) {
@@ -1494,7 +1631,7 @@ inline Plan plan(const Factor *factors, int64_t count, const Limits &limits) {
           pass.scale[0] = -pass.scale[0];
       } else if (pass.kind == Pass::SIDE) { // the signs of the centred ones cancel
         pass.scale[0] = 1.f / std::sqrt(float(pass.length));
-      } else if (detail::Maker::inside(pass.kind)) {
+      } else if (detail::Maker::inside(pass.kind) || pass.kind == Pass::ROUND) {
         pass.scale[0] = 1.f / float(pass.length);
       }
       if (pass.store.array == Place::OUTPUT) {
@@ -1503,6 +1640,20 @@ inline Plan plan(const Factor *factors, int64_t count, const Limits &limits) {
         pass.scale[1] = re * m.factor[1];
       }
     }
+  return p;
+}
+
+} // namespace detail
+
+/// The passes of a product.  Where they keep nothing between them, axes in front that all
+/// go through alike are places too: one pass over a volume, not one for every plane.
+inline Plan plan(const Factor *factors, int64_t count, const Limits &limits) {
+  Plan p = detail::planned(factors, count, limits, 0);
+  for (int axes = p.axes + 1; p.good && p.work == 0 && p.parts.size() > 1 && axes <= 3; ++axes) {
+    Plan more = detail::planned(factors, count, limits, axes);
+    if (more.good && more.work == 0 && more.parts.size() < p.parts.size())
+      p = std::move(more);
+  }
   return p;
 }
 
@@ -1533,7 +1684,7 @@ inline bool goes_on(const Place &a, const Place &b, const Place &c, int64_t i) {
 inline bool goes_on(const Pass &a, const Pass &b, const Pass &c, int64_t i) {
   bool ok = a.kind == c.kind && a.axis == c.axis && a.forward == c.forward &&
             a.centred == c.centred && a.length == c.length && a.from == c.from && a.to == c.to &&
-            a.cut == c.cut && a.in == c.in && a.out == c.out && a.first == c.first && a.then == c.then &&
+            a.cut == c.cut && a.table == c.table && a.grid == c.grid && a.samples == c.samples && a.in == c.in && a.out == c.out && a.first == c.first && a.then == c.then &&
             a.count == c.count && a.rows == c.rows && a.scale[0] == c.scale[0] &&
             a.scale[1] == c.scale[1] && goes_on(a.middle, b.middle, c.middle, i) &&
             goes_on(a.load, b.load, c.load, i) && goes_on(a.store, b.store, c.store, i) &&
@@ -1617,6 +1768,96 @@ inline std::vector<Group> groups(const Plan &plan, int64_t most) {
     first += n;
   }
   return out;
+}
+
+/// Some places of axes that no pass mixes: all passes can do these before the next, in
+/// arrays that hold no more than them.
+struct Strip {
+  Triple lo{}, n{}, of{}; ///< the first, how many, and of how many; none: all places
+  bool has(int d) const { return n[size_t(d)] > 0; }
+  bool any() const { return has(0) || has(1) || has(2); }
+  /// Of so many entries of the arrays, those that a strip holds.
+  int64_t held(int64_t entries) const {
+    for (int d = 0; d < 3; ++d)
+      entries = has(d) ? entries / of[size_t(d)] * n[size_t(d)] : entries;
+    return entries;
+  }
+};
+
+namespace detail {
+
+/// How far `axis` goes in the arrays between the passes, 0 where some pass mixes it.
+inline int64_t unmixed(const Plan &plan, int axis) {
+  int64_t n = 0;
+  bool ok = true;
+  const auto is = [&](int64_t m) { ok = ok && (n = n ? n : m) == m; };
+  for (const Part &part : plan.parts) {
+    for (const Array &a : part.arrays)
+      is(a.box[axis]);
+    for (const Pass &p : part.passes) {
+      if (Maker::picks(p.kind) && p.table.begin <= axis && axis < p.table.end) {
+        // Along the first axis of its table a part of the short grid is a part of the list.
+        ok = ok && p.kind == Pass::PICK && p.table.begin == axis;
+        is((p.forward ? p.in : p.out)[axis]);
+        ok = ok && (p.forward ? p.store.array == Place::OUTPUT : p.load.array == Place::INPUT);
+        continue;
+      }
+      ok = ok && p.kind != Pass::SIDE && p.kind != Pass::TURN && p.first[axis] == 0 && p.then[axis] == 0 &&
+           ((p.kind != Pass::LINE && p.kind != Pass::ROUND) || p.axis != axis) && (p.kind != Pass::INNER || axis != 2);
+      for (const Matrix &m : p.matrices)
+        ok = ok && !m.kept && !m.line && !m.blend.data;
+      is(p.in[axis]);
+      is(p.out[axis]);
+    }
+  }
+  return ok ? n : 0;
+}
+
+} // namespace detail
+
+namespace detail {
+
+/// A pass over `n` places of axis `d` from `lo` on.
+inline void cut(Pass &p, int d, int64_t lo, int64_t n) {
+  if (Maker::picks(p.kind) && p.table.begin <= d && d < p.table.end) {
+    Table &t = p.table;
+    int64_t behind = 1;
+    for (int k = d + 1; k < t.end; ++k)
+      behind *= p.grid[k];
+    const int32_t *const end = t.reached + t.many;
+    const int32_t *const from = std::lower_bound(t.reached, end, lo * behind);
+    const int32_t *const to = std::lower_bound(from, end, (lo + n) * behind);
+    t.start += from - t.reached;
+    t.reached = from;
+    t.many = to - from;
+    // Its places are those of the whole grid, whose first ones an array does not have.
+    (p.forward ? p.in : p.out)[d] = n;
+    (p.forward ? p.first : p.then)[d] = (p.forward ? p.load : p.store).array >= 0 ? -lo : 0;
+    return;
+  }
+  const auto on = [&](std::vector<Weight> &weights) {
+    for (Weight &w : weights)
+      if (w.data)
+        w.data += lo * w.s[d] * bytes_of(w.number);
+  };
+  on(p.load.weights);
+  on(p.middle);
+  on(p.store.weights);
+  for (Matrix &m : p.matrices)
+    m.data += lo * m.s[d] * bytes_of(m.number);
+  p.in[d] = p.out[d] = n;
+  p.first[d] = p.load.array < 0 ? lo : 0;
+  p.then[d] = p.store.array < 0 ? lo : 0;
+}
+
+} // namespace detail
+
+/// A pass over the places of a strip.
+inline Pass cut(Pass p, const Strip &strip) {
+  for (int d = 0; d < 3; ++d)
+    if (strip.has(d))
+      detail::cut(p, d, strip.lo[d], strip.n[d]);
+  return p;
 }
 
 /// Bytes of images that the passes read and write; what is added to is read as well.

@@ -113,6 +113,47 @@ order of the images) and nothing about encodings.
   sampled goes to the side of the samples, where fewer lines are left. The frames of a basis take an axis of the grid
   where one is left, and the coefficients become images that add up into the samples.
 
+- **Folds** (regular undersampling: places that fall on each other and add up) are picked samples too:
+  the sum over the places is the way back of a table of places. Three rules make that fast, none of
+  which knows of coils or of undersampling:
+  - *There and back by one table is one pass* (`FOLD`), with a few weights between. The sum of a place
+    is not stored.
+  - *Items go together at every place.* A pass that picks takes all items of its group, one after the
+    other, at each place of the short grid: an image that all coils read is read once, and one that
+    they add up to is written once. What the coils share, the phases, goes to the image.
+  - *Axes in front are places too* where nothing is kept between passes: one pass over a volume, not
+    one for each plane.
+- **Transforms that cancel.** A transform along an axis goes past everything that is alike along that
+  axis: weights and matrices with one value for all its places, transforms along others, images that
+  move. Where it so meets its adjoint, both are nothing (`Maker::cancelled`). The normal operator of a
+  pattern that is alike along the readout has transforms along the phase encodes only, and where the
+  readout is one of the first axes, strips of it. A card keeps the whole transform where three trips
+  through a volume take the place of four (`planned`). That weights are alike along an axis is known
+  from how they were given, before and after they were written out for a kernel (`Spread`, `_linop.py`).
+- **There and back is one pass** along any axis. A transform, a few weights and its adjoint take one trip
+  through the memory: along the last axis within the array between two other passes (`INNER`), along the
+  others from any array to any (`ROUND`). A pattern that is alike along the last axis so takes three trips a
+  coil in place of four, one that varies along a single axis one in place of two.
+- **Strips.** Where no pass mixes an axis, all passes can do some places of it before the next ones.
+  On a processor a thread does that with as many places as its cache holds the arrays of. The arrays
+  are then as small as a strip: 3.8 MiB for 18.8 of a coil image of 96 x 160 x 160 transformed along
+  two axes.
+
+  Passes that keep no array between them go strip by strip too, for all coils of one image.
+
+  The normal operator of a regular pattern, 8 coils, 96 x 160 x 160, 4 threads, ms, beside the kernel
+  written for it (`fold.cuh`), and the passes before these rules:
+
+  | | written | before | passes |
+  |---|---|---|---|
+  | 2 x 2 | 9.1 | 18.5 | 5.8 |
+  | 4, one axis | 7.7 | 21.5 | 5.9 |
+  | 2 x 2, shifted | 9.4 | 18.6 | 5.8 |
+  | 3 x 2, 96 x 162 x 160 | 9.6 | 18.5 | 6.6 |
+  | 2 x 2, partial Fourier | 12.6 | 26.6 | 13.4 |
+  | 12 x 2, 96 x 192 x 160 | 11.5 | 32.4 | 12.0 |
+  | 2, one plane of 256 x 256 | 0.9 | 0.6 | 0.2 |
+
 `runtime/cuda/lines/any.cu` runs the passes. It is compiled once for all products, so the kind
 of each weight is chosen at run time. That is slower than a kernel compiled for its product,
 which is why `_composed.py` asks for it only where the images of all coils would be held
@@ -120,8 +161,8 @@ between two kernels otherwise. Small operators are timed once
 both ways and the faster one is remembered; the others go by the memory. `MRLANG_COMPOSED=0`
 turns it off.
 
-It does not know samples off the grid (step d), maps kept as k-space kernels, or folds. It refuses terms with different factors, and a roll of an image, or
-samples of a grid, of which only a part is there.
+It does not know samples off the grid (step d) or maps kept as k-space kernels. It refuses terms with
+different factors, and a roll of an image, or samples of a grid, of which only a part is there.
 
 `src/tests/test_composed.py` draws products of up to 24 factors and compares them with every
 factor written out in double precision, for the processor's code and for the card's.

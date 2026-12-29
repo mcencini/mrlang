@@ -981,16 +981,17 @@ class _Few(LinearOperator):
 
     _native = True
 
-    def __init__(self, own: Lines, maps: torch.Tensor, matrices: torch.Tensor) -> None:
+    def __init__(self, own: Lines, maps, matrices, image) -> None:
         self.own, self.maps, self.matrices = own, maps, matrices
-        self.ishape = self.oshape = (len(self.maps), own.nz, own.ny)
+        self.ishape = self.oshape = (len(self.maps), *image)
 
     def _reversed(self) -> LinearOperator:
         return self
 
     def _apply_native(self, x: torch.Tensor, out=None) -> torch.Tensor:
-        v = self.own.there_and_back(_to_lines(self.maps, self.matrices, x))
-        got = _from_lines(self.maps, self.matrices, v)
+        some = x.reshape(len(x), self.own.nz, self.own.ny)
+        v = self.own.there_and_back(_to_lines(self.maps, self.matrices, some))
+        got = _from_lines(self.maps, self.matrices, v).view(self.oshape)
         return got if out is None else out.copy_(got)
 
     def _name(self) -> str:
@@ -1080,7 +1081,7 @@ class Apart:
 
     def around(self, room: tuple, _) -> LinearOperator:
         if self.train is None:
-            return _Few(self.own, *room)
+            return _Few(self.own, *room, self.shape[:-1])
         maps, field = room
         if self.series is None:
             normal = self.train.on(maps, field)

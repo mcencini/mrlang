@@ -257,10 +257,12 @@ def test_no_image_of_the_last_iteration_stays_beside_a_network(training, monkeyp
     monkeypatch.setattr(_native, "LENT", 0)
     normal, b, alive = mr.Diagonal(torch.rand(9, 8, 7)), cplx(9, 8, 7), []
     run = _smooth._descend
+    # Those another library kept from ``torch.func``'s transforms have no memory.
+    traced = torch._C._functorch.is_functorch_wrapped_tensor
 
     def counted(*given):
         size = b.numel() * 8
-        there = [t for t in gc.get_objects() if isinstance(t, torch.Tensor) and not t.is_meta and t.untyped_storage().nbytes() == size]  # fmt: skip # noqa: E501
+        there = [t for t in gc.get_objects() if isinstance(t, torch.Tensor) and not t.is_meta and not traced(t) and t.untyped_storage().nbytes() == size]  # fmt: skip # noqa: E501
         alive.append(len({t.data_ptr() for t in there}))
         copies = {t.data_ptr() for t in there if t.shape == b.shape and torch.equal(t, given[1])}  # fmt: skip # noqa: E501
         assert len(copies) == 1  # the step reads the only one
@@ -1076,6 +1078,26 @@ def test_what_a_step_of_total_generalized_variation_holds():
         out.abs().square().sum().backward()
     assert sum(kept.values()) <= 9 * 3 + 1  # and the loss's image
     assert max(own) <= 40
+
+
+@pytest.mark.parametrize("name, images", [("admm", 7), ("pridu", 7)])
+def test_the_transpose_of_total_variation_stores_no_differences(
+    name, images, monkeypatch
+):
+    """Who reads those of an image forms them, in the pass over what it adds to them."""
+    A, b = problem("cpu", (16, 12, 10))
+    prior = mr.priors.TotalVariation((-3, -2, -1), 0.03)
+    block = mr.ADMMBlock(prior, cg_iters=5) if name == "admm" else mr.PRIDUBlock(prior)
+    held, make = [], mr._tape.Compiled.__init__
+
+    def made(self, *args):
+        make(self, *args)
+        held.append(self.vectors)
+
+    out = mr.Unrolled(block, 4)(A.N, b.clone().requires_grad_())
+    monkeypatch.setattr(mr._tape.Compiled, "__init__", made)
+    out.abs().square().sum().backward()
+    assert held and max(held) <= images
 
 
 def test_blocks_with_another_prior_each():

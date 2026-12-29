@@ -24,7 +24,9 @@ from torch import nn
 from . import _native, _parts, _stream, _tape, _turns
 from ._autograd import Once, apart, images_only, live, tracked, transposing
 from ._blocks import ProximalBlock, _learns
+from ._carried import within
 from ._linop import LinearOperator
+from ._real import norm
 from ._unrolled import _each, _fields, _scans, _tensors, _with
 
 __all__ = ["FixedPoint"]
@@ -326,7 +328,11 @@ class _Implicit(Once):
             return _mixed(pull, d, total, *how) if found is None and mixing else found
 
         iters, tol = owner.backward_iters, owner.backward_tol
-        total, count = _summed(pull, grads, ours, iters, tol, rest)
+        found = None
+        if iters > 0 and not mixing:
+            how = ctx.recorded, begin, ctx.source, grads, iters, tol
+            found = _tape.settled(*how)
+        total, count = found or _summed(pull, grads, ours, iters, tol, rest)
         owner.backward_iterations = max(owner.backward_iterations, count)
         return (None, None, None, None, *total)
 
@@ -407,7 +413,7 @@ def _summed(pull, grads, ours, iters: int, tol: float, rest):
         # A tenth of what is still allowed for ``v``, and no solve so loose that the
         # steps would not get smaller as they should.
         digits = min(0.1 * tol * whole / size, 0.01) if size > 0 else 0.0
-        with _tape.within(digits), images_only():
+        with within(digits), images_only():
             now = [d is not None for d in new]
             if rest is not None and now == taking:
                 found, rest = rest(new, total, iters - count + 1, tol), None
@@ -494,7 +500,7 @@ def _leading(block, state, names) -> list[int]:
 
 
 def _norm(values) -> float:
-    return math.sqrt(sum(float(torch.linalg.vector_norm(v)) ** 2 for v in values))
+    return math.sqrt(sum(norm(v) ** 2 for v in values))
 
 
 def _moved(new, old) -> float:
@@ -533,7 +539,7 @@ def _anderson(step, x, iters: int, tol: float, mixing, of=None, loose=False):
     for count in range(1, iters + 1):  # noqa: B007
         for i, t in zip(of, before, strict=True):
             x[i] = t.back()
-        with _tape.within(digits):
+        with within(digits):
             x = list(step(x))
         if mixed([x[i] for i in of], [t.there for t in before], tol):
             break

@@ -5,10 +5,14 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <map>
+#include <mutex>
 #include <string>
 #include <type_traits>
+#include <utility>
 
 #define MRLANG_LINES_ON_HOST
 #include "cuda_runtime.h"
@@ -107,6 +111,29 @@ template <class F> cudaError_t cudaFuncGetAttributes(cudaFuncAttributes *can, F)
   return can->maxThreadsPerBlock = 384, can->numRegs = 96, cudaSuccess;
 }
 
+#ifdef MRLANG_GUARDED
+// What the blocks of a launch share is nan when it begins, and no byte behind what the
+// launch asked for may have changed when it ends.
+#define CARD_ROOM (1 << 18)
+inline std::mutex card_guard;
+inline unsigned char *card_room = nullptr;
+inline void card_begins(unsigned char *room) {
+  std::lock_guard<std::mutex> hold(card_guard);
+  if (card_room != room)
+    std::memset(card_room = room, 0xff, CARD_ROOM);
+}
+inline void card_ends(size_t shared) {
+  const auto *room = std::exchange(card_room, nullptr);
+  const auto fine = [](unsigned char c) { return c == 0xff; };
+  if (room && (shared > 101376 || !std::all_of(room + shared, room + CARD_ROOM, fine))) {
+    std::fprintf(stderr, "a block wrote past its %zu bytes, or asked for too many\n", shared);
+    std::abort();
+  }
+}
+#else
+inline void card_ends(size_t) {}
+#endif
+
 // A grid of blocks in three dimensions, with shared memory of a size.
 template <class F> void launch_grid(dim3 blocks, int width, size_t shared, cudaStream_t s, F kernel) {
   if (card_refused)
@@ -121,6 +148,7 @@ template <class F> void launch_grid(dim3 blocks, int width, size_t shared, cudaS
       gridDim = blocks;
       kernel();
     });
+  card_ends(shared);
 }
 
 // A cooperative launch: all blocks at once, each with shared memory of its own.  Few

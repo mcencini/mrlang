@@ -209,7 +209,9 @@ def test_gradients_copies_and_batches(device):
         A = mr.FieldCorrected(encoding("lines", m, basis), f, times)
         return float((A(x.detach()) - data).abs().square().sum().double())
 
-    slope = (value(maps + 1e-2 * step) - value(maps - 1e-2 * step)) / 2e-2
+    # Quadratic in the maps: exact for a step of any length, and a long one is far
+    # above what single precision rounds.
+    slope = (value(maps + step) - value(maps - step)) / 2
     assert abs(product(recorded.grad, step).real - slope) < 1e-2 * abs(slope)
 
 

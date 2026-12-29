@@ -9,6 +9,10 @@ import MriVerification.Uncertainty
 import MriVerification.Sensitivities
 import MriVerification.FixedPointError
 import MriVerification.Passes
+import MriVerification.LocalEdges
+import MriVerification.SolverLastUse
+import MriVerification.ScratchBounds
+import MriVerification.DictionaryRerank
 
 -- Review trusted axioms explicitly in CI. The guarded commands also reject
 -- a changed assumption set (e.g. sorryAx); do not just grep for "sorry".

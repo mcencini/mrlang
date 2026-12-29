@@ -1,0 +1,101 @@
+# Local and indexed operator denotation and boundary contracts
+
+Groundwork for #287, #288, #289 and #173 under #297. This is a semantic test
+reference, not the design of a new runtime, public API or requirement to
+materialize sparse matrices. Audit snapshot: `c0448d44ea57f4e493e6bdd811c87a8af1bfcb83`. Implementation
+of new operators follows the stable #151 compiler; this note and independent
+tests do not interfere with that work.
+
+## Existing periodic case
+
+- `src/mrlang/_linop.py::Gradient` defines periodic forward differences,
+  one output channel per sorted axis; scales are real multipliers. Its
+  `_Divergence` is the negative periodic divergence (Euclidean adjoint).
+- `compiler/include/mrlang/Dialect/MRI/MRIOps.td::MRI_GradOp` explicitly
+  specifies wraparound. It is not a general boundary-stencil operation.
+- `runtime/common/differences.h::Near` implements periodic neighbours
+  using size and stride. `Laplacian` computes the positive semidefinite
+  normal, with `Grid.times` of `runtime/common/ops.h` equal to the sum
+  of squared scales for the participating transforms. A zero scale or
+  size-one periodic axis contributes zero. Size two may map both neighbours
+  to one voxel; both contributions are required.
+- Existing indexed sampling (`src/mrlang/_sampled.py`, `runtime/sampled.h`)
+  uses a reached-place grouping and scatter accumulation, rather than
+  interpreting repeated sample indices as unique. Preserve its normalization,
+  basis and weights when generalizing. Reuse these existing structural
+  facts/learning contracts; do not make a per-stencil kernel catalogue.
+
+## One denotation, multiple possible representations
+
+For fixed coefficients, index the domain and codomain separately. An
+operator may be *denoted* by a finite multiset of contributions `(i,j,w)`:
+each contributes `w*x[j]` to output `i`. The output is the sum, including
+duplicate contributions. The Euclidean complex adjoint contributes
+`conj(w)*y[i]` to input `j`. A stencil corresponds to a generative source
+for these contributions; a sparse COO or CSR table enumerates them;
+a dense matrix adds all contributions at the same pair; a factored or
+matrix-free representation need not create the table. These are denotations,
+not a new lower-level storage interface. Explicit finite precision/reduction
+constraints still govern actual evaluation and representation switching.
+
+Boundary mapping is part of the mathematical operator, not a planner default.
+For each source term write the logical offset and the exterior extension:
+periodic modulo, explicit zero exterior, clamp to nearest edge, or another
+specified map. They are different discrete problems. A clamp rule is *not*
+a general assertion of a Neumann PDE boundary condition. Nonzero fixed
+exterior or prescribed boundary values can introduce an affine term, whose
+linear derivative/adjoint is distinct from the constant. Respect spatial
+spacing, coordinate and inner-product convention. For weighted quadrature
+inner products the Euclidean transpose alone is not the appropriate adjoint.
+Input mask (which source values may be read) and output mask (which equations
+are present) are independent; masked interfaces or conservative flux
+discretizations must specify the actual coefficients.
+
+Duplicate offsets, reflected or clamped neighbours, periodic degeneracies
+and repeated indices must not be deduplicated as if they were identical
+arithmetic contributions. Cancellation after summing exact weights is
+different from treating a small measured value as structural zero. If
+coefficients are trainable or patterns change, cached structure/weights
+require separate dependence and invalidation rules; an index is discrete.
+For a row partition, forward evaluation can own disjoint output rows; its
+adjoint can send contributions to shared input columns, which must be
+accumulated, not overwritten. A tile is not an independent solve unless
+cross-tile dependencies really vanish. The union of the exact source
+dependencies is a conservative halo; radius addition is only appropriate
+for the specified local coordinate/boundary convention.
+
+For nonnegative real weights `W`, the identity
+`<x,A.H W A x> = sum_i W_i |(A x)_i|^2 >= 0` is exact. This certifies
+PSD, not invertibility, coercivity or PD: a masked or zero weight, cancellation,
+or a periodic-gradient constant nullspace can make the normal singular.
+
+## Executable reference
+
+`compiler/test/test_local_operator_contract.py` contains a bounded written-out
+gather and an independent dense adjoint built by evaluating the gather on
+each coordinate basis vector. Compare it to explicit contribution-table
+application and conjugate scatter, including spatially varying complex
+coefficients, repeated offsets, distinct masks, unequal domain/codomain
+cardinalities, odd/tiny grids, explicit zeros and mixed boundary extensions.
+Test weighted energy and partitioned adjoint accumulation. The examples use
+small integer complex components so these operations are exact in binary64.
+No performance or native support for new boundary modes is implied.
+
+Separately compile the **actual current** `Near` and `Laplacian` helpers
+as C++17 under UBSan. Compare complex contiguous-grid gradient and normal
+with the written-out gather/dense-adjoint oracle for random 1–4-D arrays,
+axis subsets, sizes one/two and beyond, and signed/zero scales. This covers
+the current periodic scalar helper, not real-pair handling, the full
+solver/MLIR path, actual card arithmetic or concurrency. A seed is pinned
+for reproducible tests; `MRLANG_LOCAL_SEED` permits fresh runs.
+
+```sh
+MRLANG_LOCAL_SEED=827916183 python compiler/test/test_local_operator_contract.py -v
+```
+
+As #287/#288 implementations land, adapt the same independent oracle to
+exercise actual lowering and every supported boundary/adjoint contract.
+Do not infer that a checked reference equals a compiled implementation
+without a correspondence test. Keep user-specified discretization, precision,
+algorithm and numerical contract binding; changing storage/scheduling is
+allowed only within that contract.

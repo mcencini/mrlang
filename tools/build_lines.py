@@ -193,6 +193,23 @@ def host_units(work: pathlib.Path) -> list[pathlib.Path]:
     return units
 
 
+ACQUIRED = '"lined.cuh"'  # acquired lines
+
+
+def for_cards(units: list[pathlib.Path]) -> list[pathlib.Path]:
+    """Those of the generated kernels that a card has.  The planes of places along the
+    readout are a processor's (fold.cuh); maps made in columns and acquired lines have
+    card kernels too."""
+
+    def theirs(text: str) -> bool:
+        made = (
+            "Made maps" in text and '"columns.cuh"' not in text and ACQUIRED not in text
+        )
+        return made or "fold_planes(" in text
+
+    return [u for u in units if not theirs(u.read_text())]
+
+
 def for_processors(unit: pathlib.Path) -> bool:
     form = unit.with_suffix(".mlir").read_text()
     if "{rounded}" in form:  # processors round nothing
@@ -204,23 +221,20 @@ def for_processors(unit: pathlib.Path) -> bool:
     return any(other in text for other in others)
 
 
-#: What the CPU line kernels call in the runtime library.
-RUNTIME_CALLS = (
-    "mrlang_cpu_fft_strided_f32",
-    "mrlang_parallel_for",
-    "mrlang_parallel_items",
-    "mrlang_take",
-    "mrlang_give",
-)
+def runtime_calls() -> list[str]:
+    """What the CPU line kernels call in the runtime library: all that lines.cuh
+    declares as shared."""
+    text = (ROOT / "runtime" / "cuda" / "lines" / "lines.cuh").read_text()
+    return re.findall(r'^extern "C" MRLANG_SHARED [^(]*?(\w+)\(', text, re.M)
 
 
 def runtime_implib(work: pathlib.Path, level: str) -> pathlib.Path:
-    """An import library of runtime_cpu_<level>.dll naming RUNTIME_CALLS
+    """An import library of runtime_cpu_<level>.dll naming ``runtime_calls``
     alone: the one the runtime is built with also exports its C runtime,
     which clashes with the one linked into a C++ library."""
     name = f"runtime_cpu_{level}.dll"
     listed = work / f"runtime.{level}.def"
-    calls = "".join(f"  {call}\n" for call in RUNTIME_CALLS)
+    calls = "".join(f"  {call}\n" for call in runtime_calls())
     listed.write_text(f"LIBRARY {name}\nEXPORTS\n{calls}")
     lib = work / f"runtime.{level}.lib"
     dlltool = os.environ.get("DLLTOOL", "llvm-dlltool")
@@ -446,21 +460,15 @@ def main() -> None:
         for text in filter(None, args.having.split(",")):
             units = [u for u in units if text in u.read_text()]
 
-        # The planes of places along the readout are a processor's (fold.cuh), and
-        # Maps made in columns and acquired lines have card kernels too.
-        lined = '"lined.cuh"'
-
-        def theirs(text):
-            made = (
-                "Made maps" in text
-                and '"columns.cuh"' not in text
-                and lined not in text
-            )
-            return made or "fold_planes(" in text
-
-        units = [u for u in units if not theirs(u.read_text())]
+        units = for_cards(units)
         if args.callbacks or args.dx:  # of our own transform as well
-            own = '"grid.cuh"', '"turns.cuh"', '"columns.cuh"', '"wavelet.cuh"', lined
+            own = (
+                '"grid.cuh"',
+                '"turns.cuh"',
+                '"columns.cuh"',
+                '"wavelet.cuh"',
+                ACQUIRED,
+            )
             own += ('"spokes.cuh"',)
             units = [u for u in units if not any(t in u.read_text() for t in own)]
         if args.callbacks:

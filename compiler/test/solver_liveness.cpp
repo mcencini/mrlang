@@ -1,0 +1,277 @@
+// A test of the actual native list planner, not of its CUDA/CPU kernels.
+// SUM and opaque RUN nodes form acyclic, shape-checked lists. The references
+// below keep logical arrays in separate memory, then exercise the emitted
+// slot numbers with in-place sums and mock (non-aliasing) RUN operations.
+#include "runtime/common/list.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <iostream>
+#include <limits>
+#include <memory>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+using namespace mrlang::list;
+using Array = std::vector<double>;
+using Arrays = std::vector<Array>;
+
+// Deliberately include different shapes of the same cardinality.
+const std::vector<Shape> shapes{{2}, {1, 2}, {2, 1}, {3, 2}, {2, 3}};
+struct Coverage {
+  int end_aliases = 0, reused = 0, shortened = 0, saved = 0;
+};
+
+void require(bool condition, const char *why) {
+  if (!condition)
+    throw std::runtime_error(why);
+}
+
+int choose(std::mt19937_64 &rng, int count) {
+  return int(rng() % uint64_t(count));
+}
+
+// An opaque operator's explicit test semantics, chosen to depend on several
+// elements when dimensions change. It may read across an array; it is not an
+// in-place operation. It is not a replacement for a real RUN implementation.
+double mock(const Array &a, int what, int j) {
+  const auto k = (std::size_t(j) + std::size_t(what)) % a.size();
+  return (j + what) % 2 ? a[k] : -a[k];
+}
+
+// Independent reference evaluation by logical identifiers, no cell reuse.
+void evaluate(const Node &n, const std::vector<Shape> &sizes, Arrays &values) {
+  Array out(entries(sizes[n.out]));
+  if (n.kind == RUN) {
+    for (int j = 0; j < int(out.size()); ++j)
+      out[j] = mock(values[n.source[0].v], n.what, j);
+  } else {
+    require(n.kind == SUM, "unexpected node kind in reference");
+    for (auto &t : n.source) {
+      const Array &a = values[t.v];
+      require(a.size() == out.size(), "reference source shape");
+      for (int j = 0; j < int(out.size()); ++j)
+        out[j] += t.c.factor * a[j];
+    }
+  }
+  values[n.out] = std::move(out);
+}
+
+void one(std::mt19937_64 &rng, Coverage &coverage) {
+  Step step;
+  const int inputs = 2 + choose(rng, 6);
+  for (int i = 0; i < inputs; ++i)
+    step.array(shapes[choose(rng, int(shapes.size()))]);
+  // Coefficients and list lengths keep all test values exactly representable.
+  const int count = 5 + choose(rng, 11);
+  for (int i = 0; i < count; ++i) {
+    const int v = choose(rng, int(step.shapes.size()));
+    const bool run = choose(rng, 4) == 0;
+    const int out = step.array(run ? shapes[choose(rng, int(shapes.size()))]
+                             : Shape(step.shapes[v]));
+    if (run) {
+      Node n;
+      n.kind = RUN;
+      n.out = out;
+      n.source = {{{}, v}};
+      n.what = int(step.whats.size());
+      What w;
+      w.image = step.shapes[v];
+      w.result = step.shapes[out];
+      step.whats.push_back(std::move(w));
+      step.nodes.push_back(std::move(n));
+    } else {
+      std::vector<int> same;
+      for (int j = 0; j < out; ++j)
+        if (step.shapes[j] == step.shapes[out])
+          same.push_back(j);
+      Terms terms;
+      // Longer sums force the actual compiler to introduce temporaries.
+      const int terms_count = choose(rng, 9);
+      for (int j = 0; j < terms_count; ++j) {
+        double factor = choose(rng, 2) ? 1 : -1;
+        terms.push_back({{factor, {}}, same[choose(rng, int(same.size()))]});
+      }
+      step.nodes.push_back(sum(out, std::move(terms)));
+    }
+  }
+
+  // Keep the final result plus arbitrary intermediates (including inputs).
+  std::vector<int> outputs;
+  outputs.push_back(int(step.shapes.size()) - 1);
+  const int other_outputs = choose(rng, 5);
+  for (int i = 0; i < other_outputs; ++i)
+    outputs.push_back(choose(rng, int(step.shapes.size())));
+  step.finish(outputs, {}, NONE);
+  require(int(step.inputs.size()) == inputs, "test graph input count");
+  Flags lent(inputs);
+  for (auto &flag : lent)
+    flag = char(choose(rng, 2));
+  std::vector<Kept> saved;
+  if (choose(rng, 2)) {
+    const int v = choose(rng, int(step.shapes.size()));
+    saved.push_back({v, {}});
+    outputs.push_back(v);
+    ++coverage.saved;
+  }
+  std::unique_ptr<Compiled> plan(step.forward(saved, lent));
+  plan->set({});
+  const auto &lower = plan->steps;
+  const int end = int(lower.size()), values = int(plan->shapes.size());
+  require(plan->outputs == outputs, "unexpected output remapping");
+  require(plan->solve == NONE, "unexpected solver in acyclic test");
+  for (const auto &over : plan->over)
+    require(!over.count, "unexpected physical overlay");
+  if (plan->shapes.size() > step.shapes.size())
+    ++coverage.shortened;
+
+  // Independently derive birth and last demand from the final logical nodes.
+  // This deliberately does not call Node::reads/writes or use plan first/last.
+  std::vector<int> birth(values, NONE), death(values, NONE);
+  std::vector<char> seen(values), keeps(values);
+  for (int v : step.inputs)
+    seen[v] = 1;
+  for (int i = 0; i < end; ++i) {
+    const Node &n = lower[i];
+    require(n.kind == SUM || n.kind == RUN, "unexpected lowered node kind");
+    require(n.out >= 0 && n.out < values && !seen[n.out], "non-SSA result");
+    for (auto &t : n.source) {
+      require(t.v >= 0 && t.v < values && seen[t.v], "read before definition");
+      death[t.v] = i;
+    }
+    seen[n.out] = 1;
+    birth[n.out] = death[n.out] = i;
+  }
+  for (int v : outputs) {
+    require(seen[v], "undefined output");
+    keeps[v] = 1;
+  }
+  for (int i = 0; i < inputs; ++i)
+    if (!lent[i])
+      keeps[step.inputs[i]] = 1;
+  for (int v = 0; v < values; ++v)
+    if (keeps[v])
+      death[v] = end;
+  require(plan->first == birth && plan->last == death, "first/last-use mismatch");
+
+  const int cells = int(plan->cells.size());
+  for (int v = 0; v < values; ++v) {
+    const int cell = plan->cell[v];
+    if (!seen[v]) {
+      require(cell == NONE, "elided array has a cell");
+      continue;
+    }
+    require(cell >= 0 && cell < cells, "missing cell for live value");
+    require(plan->cells[cell] == plan->shapes[v], "cell shape mismatch");
+    require(!plan->spent[v] || !keeps[v], "kept input was lent");
+  }
+
+  // Every boundary has one owner per live cell. A handoff at a node's own
+  // execution is permitted only for an elementwise sum consuming the old
+  // value for the last time. Verified against independently computed demands.
+  for (int i = 0; i < end; ++i) {
+    const Node &n = lower[i];
+    std::vector<int> before(cells, NONE), after(cells, NONE);
+    for (int v = 0; v < values; ++v) {
+      if (!seen[v])
+        continue;
+      const int cell = plan->cell[v];
+      if (birth[v] < i && death[v] >= i) {
+        require(before[cell] == NONE, "live cell aliases before operation");
+        before[cell] = v;
+      }
+      if (birth[v] <= i && death[v] > i) {
+        require(after[cell] == NONE, "live cell aliases after operation");
+        after[cell] = v;
+      }
+    }
+    const int out = plan->cell[n.out];
+    if (const int v = before[out]; v != NONE) {
+      require(n.kind == SUM && death[v] == i, "overwrite of still-live value");
+      require(std::any_of(n.source.begin(), n.source.end(),
+                          [&](const Term &t) { return t.v == v; }),
+              "illegal same-operation handoff");
+      ++coverage.end_aliases;
+    }
+    for (int cell : plan->unused(i)) {
+      require(cell >= 0 && cell < cells, "invalid unused cell");
+      require(before[cell] == NONE && after[cell] == NONE && cell != out,
+              "planner offered a live cell as unused scratch");
+    }
+  }
+  if (std::count(seen.begin(), seen.end(), 1) > cells)
+    ++coverage.reused;
+
+  // Simulate the emitted slot numbers without invoking any production kernels.
+  // The actual sum contract is pointwise and permits output/input aliasing.
+  Arrays original(step.shapes.size()), lowered(values), physical(cells);
+  for (int c = 0; c < cells; ++c)
+    physical[c].assign(entries(plan->cells[c]), std::numeric_limits<double>::quiet_NaN());
+  for (int v : step.inputs) {
+    original[v].resize(entries(step.shapes[v]));
+    for (int j = 0; j < int(original[v].size()); ++j)
+      original[v][j] = v * 3 + j + 1;
+    lowered[v] = physical[plan->cell[v]] = original[v];
+  }
+  for (const Node &n : step.nodes)
+    evaluate(n, step.shapes, original);
+  for (int i = 0; i < end; ++i) {
+    const Node &n = lower[i];
+    const auto &op = plan->ops[i];
+    require(op.kind == n.kind && op.out == plan->cell[n.out], "emitted output slot");
+    require(op.terms == int(n.source.size()), "emitted term count");
+    for (int k = 0; k < op.terms; ++k)
+      require(op.in[k] == plan->cell[n.source[k].v] && op.c[k] == n.source[k].c.factor,
+              "emitted input slot or coefficient");
+    Array &out = physical[op.out];
+    require(op.size == int64_t(out.size()), "emitted cardinality");
+    for (int j = 0; j < int(out.size()); ++j) {
+      if (op.kind == RUN) {
+        require(op.in[0] != op.out, "opaque RUN got aliased buffers");
+        out[j] = mock(physical[op.in[0]], n.what, j);
+      } else {
+        double y = 0;
+        for (int k = 0; k < op.terms; ++k)
+          y += op.c[k] * physical[op.in[k]][j];
+        out[j] = y;
+      }
+    }
+    evaluate(n, plan->shapes, lowered);
+    require(out == lowered[n.out], "allocated evaluation differs from separate arrays");
+    for (int v = 0; v < values; ++v)
+      if (seen[v] && birth[v] <= i && death[v] > i)
+        require(physical[plan->cell[v]] == lowered[v], "live value changed during handoff");
+  }
+  for (int v : outputs)
+    require(physical[plan->cell[v]] == original[v], "output differs from original list");
+  for (int v : step.inputs)
+    if (keeps[v])
+      require(physical[plan->cell[v]] == original[v], "retained input changed");
+}
+} // namespace
+
+int main(int argc, char **argv) {
+  if (argc != 3)
+    return 2;
+  const uint64_t seed = std::stoull(argv[1]);
+  const int cases = std::stoi(argv[2]);
+  std::mt19937_64 rng(seed);
+  Coverage coverage;
+  for (int i = 0; i < cases; ++i) {
+    try {
+      one(rng, coverage);
+    } catch (const std::exception &e) {
+      std::cerr << "seed " << seed << ", case " << i << ": " << e.what() << '\n';
+      return 1;
+    }
+  }
+  require(coverage.end_aliases > 0 && coverage.reused > 0 && coverage.shortened > 0 &&
+              coverage.saved > 0,
+          "random sample missed important planner paths");
+  std::cout << cases << " lists; " << coverage.end_aliases << " same-op handoffs; "
+            << coverage.reused << " lists with reuse; " << coverage.shortened
+            << " lists with extra temporaries; " << coverage.saved << " with saved values\n";
+}

@@ -1383,8 +1383,12 @@ class InDictionary(Prior):
     def __call__(self, x):
         with torch.no_grad():
             off = self.dictionary.project(x.clone(), self.axes[0]).sub_(x)
-            near = 1e2 * torch.finfo(x.dtype).eps * torch.linalg.vector_norm(x)
-            inside = torch.linalg.vector_norm(off) <= near
+            # Of atoms whose scores are equal but for rounding any may be found: as
+            # squares they are that far apart, and as vectors by its root.
+            numbers = x.shape[self.axes[0]] * (2 if x.is_complex() else 1)
+            near = 4 * (numbers + 4) * torch.finfo(x.dtype).eps
+            size, off = (torch.linalg.vector_norm(a) for a in (x, off))
+            inside = off <= near**0.5 * size
         return torch.where(inside, 0.0, torch.inf)
 
     def _cost(self, x):

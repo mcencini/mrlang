@@ -48,9 +48,11 @@ from ._autograd import (
     recorded,
     tracked,
 )
+from ._carried import WITHIN
 from ._field import Strained
 from ._linop import LinearOperator, real_images
-from ._real import Pairs, halved, in_complex, is_real
+from ._norms import above
+from ._real import Pairs, halved, in_complex, is_real, norm
 from ._rewrite import _plain
 from ._runtime import solver_library
 
@@ -171,7 +173,8 @@ def cg(
     real = None if given else real_images(normal)
 
     def solve(g):
-        return cg(normal, g if real is None else real(g), lam=given, **settings)
+        how = settings | {"tol": max(tol, WITHIN.get())}
+        return cg(normal, g if real is None else real(g), lam=given, **how)
 
     return Solution.apply(source, x, solve)
 
@@ -481,12 +484,18 @@ def kept(normal, key: tuple, make: Callable[[], float]) -> float:
     if any(f.get("_refilled", False) for f in held):
         return make()  # its weights are those of another part by then
     # PyTorch counts what was written into a tensor: these are weights as they were.
-    weights = [v for f in held for v in f.values() if isinstance(v, torch.Tensor)]
-    key = *key, tuple(0 if v.is_inference() else v._version for v in weights)
+    # A product may add some that it made of them: only those from before count.
+    now = {
+        (i, name): 0 if v.is_inference() else v._version
+        for i, f in enumerate(held)
+        for name, v in f.items()
+        if isinstance(v, torch.Tensor)
+    }
     found = normal._kept.setdefault("eigenvalues", {})
-    if key not in found:
-        found[key] = make()
-    return found[key]
+    value, then = found.get(key, (None, {}))
+    if value is None or not then.items() <= now.items():
+        value, _ = found[key] = make(), now
+    return value
 
 
 def max_eig(
@@ -499,18 +508,40 @@ def max_eig(
     ``estimate_maxeigenval``) it stays below, but 12 products come closer
     than 30 of that (at most 1.4 % below against 3.7 % over Cartesian, radial
     and subspace encodings)."""
+    return _top(normal, like, iters, seed)
+
+
+def top(normal: Operator, like: torch.Tensor) -> float:
+    """What a step size is one over: ``max_eig``, or, if the weights of ``normal`` tell
+    one, a number that is not below the largest eigenvalue and at most ``CLOSE`` times
+    it.  Then two or three products mostly do in place of a dozen."""
+    return _top(normal, like, most=above(normal))
+
+
+#: As in runtime/solvers.h.
+CLOSE = 1.05
+
+
+def _start(like: torch.Tensor, seed: int = 0, most: float = 0.0) -> torch.Tensor:
+    """What the search begins with: noise, and with a bound the smooth image too that
+    comes close to it wherever the centre was sampled."""
+    r = _native.noise(like, seed)
+    return r.mul_(0.3).add_(1.0) if most > 0 else r
+
+
+def _top(normal, like, iters: int = EIG_ITERS, seed: int = 0, most: float = 0.0):
     if is_real(like) and isinstance(normal, LinearOperator):
         like = like + 0j  # what it makes of a real image may be complex
-    r = _native.noise(like, seed)
+    r = _start(like, seed, most)
     normal = _fitted(normal, like)
     with _stream.reserve(like, 3), torch.no_grad():
         if is_real(like):
             pairs = Pairs(like)
             few = pairs.join(r)
             if _native.library(few) is not None:
-                return _native.lanczos(pairs.function(normal), few, iters)
+                return _native.lanczos(pairs.function(normal), few, iters, most)
         if _native.library(like) is not None:
-            return _native.lanczos(normal, r, iters)
+            return _native.lanczos(normal, r, iters, most)
         r = normal(r).contiguous()  # nothing that the operator takes to zero
         p, old, kept = r.clone(), float(_dot(r, r)), 0.0
         diagonal, beside, first = [], [], old
@@ -523,23 +554,32 @@ def max_eig(
             fresh = float(_dot(r, r))
             beta, over = fresh / old, pq / old
             diagonal.append(over + kept)
+            if most > 0 and CLOSE * _tridiagonal(diagonal, beside) >= most:
+                return most
             beside.append(math.sqrt(beta) * over)
             kept, old = beta * over, fresh
             if fresh < 1e-10 * first:  # solved: what follows is rounding
                 break
             p.mul_(beta).add_(r)
-    if not diagonal:
-        return 0.0
+    return _tridiagonal(diagonal, beside[:-1]) if diagonal else 0.0
+
+
+def _tridiagonal(diagonal: list[float], beside: list[float]) -> float:
+    """The largest eigenvalue of a small matrix."""
     T = torch.diag(torch.tensor(diagonal, dtype=torch.float64))
-    e = torch.tensor(beside[:-1], dtype=torch.float64)
+    e = torch.tensor(beside, dtype=torch.float64)
     T += torch.diag(e, 1) + torch.diag(e, -1)
     return float(torch.linalg.eigvalsh(T)[-1])
 
 
-def _largest(parts) -> float:
-    """``max_eig`` of a solve taken apart: the largest over its parts."""
-    found = _each.largest(parts, EIG_ITERS, _native.noise)
-    return parts.largest(max_eig) if found is None else found
+def _largest(parts, normal) -> float:
+    """``top`` of a solve with ``normal`` taken apart: the largest over its parts."""
+    most = above(normal)
+    start = functools.partial(_start, most=most)
+    found = _each.largest(parts, EIG_ITERS, start, most)
+    if found is None:
+        found = parts.largest(functools.partial(_top, most=most))
+    return found
 
 
 def soft_threshold(
@@ -582,7 +622,7 @@ def soft_threshold(
 def _nothing_to_solve(b: torch.Tensor) -> bool:
     """BART's ``checkeps``: True for data that is zero, where the start is
     returned as it is; an error for data that is not finite."""
-    size = float(torch.linalg.vector_norm(b.detach()))
+    size = norm(b.detach())
     if not math.isfinite(size):
         raise ValueError("the right-hand side has infinite or undefined values")
     return size == 0.0
@@ -689,7 +729,7 @@ def fista(
     one, count, start = _places.first(stack, b, x0)
     times, parts = iters * count + (0 if step is not None else EIG_ITERS), None
     if monitor is None:
-        parts = _places.plan(normal, [prior], one, _where(b), times, 4)
+        parts = _places.plan(normal, [prior], one, _where(b), times, 4, turns=True)
     # x, z, the gradient and the prox's temporary
     like = parts.like if parts else one
     vectors = 4 + _stream.to_come(like, normal)
@@ -711,7 +751,11 @@ def fista(
             size = None if parts is None else (type(parts).__name__, parts.size)
             key = "fista", size, tuple(c.shape), c.dtype, c.device, laid is None
             step = 0.95 / kept(
-                known, key, lambda: _largest(parts) if parts else max_eig(N, c)
+                known,
+                key,
+                lambda: (
+                    _largest(parts, normal) if parts else _top(N, c, most=above(normal))
+                ),
             )
         steps = _steps(step, iters, continuation, hogwild)
         how = {"check": check, "pqr": pqr, "monitor": watch}
@@ -765,7 +809,7 @@ def _run_fista(
         return _loops.fista(*given, restart=restart)[0]
     prox = getattr(prior, "prox", prior)
     x = torch.zeros_like(b) if x0 is None else x0.clone()
-    stop = tol * float(torch.linalg.vector_norm(b)) if tol > 0 else None
+    stop = tol * norm(b) if tol > 0 else None
     if steps and x0 is not None:  # BART's first prox; a zero start stays zero
         x = prox(x, steps[0][1])
     return _fista(normal, b, prox, x, steps, stop, check, pqr, monitor, restart)
@@ -957,11 +1001,11 @@ def _fista_solution(x, normal, b, prior, step, shrink, iters, pqr):
             return _run_fista(normal, b, linear, None, steps, pqr=pqr, restart=restart)
 
         at = _applied(linear)
-        size = float(torch.linalg.vector_norm(at(step * b, shrink)))
+        size = norm(at(step * b, shrink))
 
         def left(y):
             v = normal(y).sub_(b).mul_(-step).add_(y)
-            off = float(torch.linalg.vector_norm(at(v, shrink) - y))
+            off = norm(at(v, shrink) - y)
             return off / size if size > 0 else 0.0 if off == 0 else math.inf
 
         return _solved([lambda: run(pqr), lambda: run(slow)], left, _draws(prior))
@@ -1024,7 +1068,7 @@ def _pogm(normal, b, prox, x, steps, stop, check, monitor):
         w = normal(x)
         w.sub_(b)
         close = stop is not None and i % check == 0
-        close = close and float(torch.linalg.vector_norm(w)) < stop
+        close = close and norm(w) < stop
         w.mul_(-step).add_(x)
         of_new, of_x, of_old, stretch = leaps[i]
         x.mul_(-of_x - of_old).add_(u).add_(w, alpha=1 + of_new + of_x)
@@ -1060,7 +1104,7 @@ def _fista(normal, b, prox, x, steps, stop, check, pqr, monitor, restart=0):
         # The prox that follows belongs to the next iteration, if there is one.
         shrink = steps[min(i + 1, len(steps) - 1)][1]
         close = stop is not None and i % check == 0
-        close = close and float(torch.linalg.vector_norm(residual)) < stop
+        close = close and norm(residual) < stop
         z.sub_(residual, alpha=step)
         del residual
         new = prox(z, shrink)  # z's storage, updated in place or replaced
@@ -1069,7 +1113,7 @@ def _fista(normal, b, prox, x, steps, stop, check, pqr, monitor, restart=0):
         if close:
             return new
         if restart:
-            moved.append(float(torch.linalg.vector_norm(new - x)))
+            moved.append(norm(new - x))
             before, now = moved[-2 * restart : -restart], moved[-restart:]
             if len(before) == restart and sum(now) < sum(before):
                 t, moved = 1.0, []
@@ -1266,7 +1310,7 @@ def admm(
             times = count * iters * solve["iters"]
             at = _where(b) if device == b.device else device
             held = 4 + 2 * len(priors)
-            parts = _places.plan(normal, priors, one, at, times, held)
+            parts = _places.plan(normal, priors, one, at, times, held, turns=True)
         if parts is not None:
 
             from . import _splits  # made on top of the solvers
@@ -1592,7 +1636,7 @@ def _admm_solution(x, u, rho, normal, b, priors, G, vectors, how):
         off = normal(w).sub_(b)
         for g, u in zip(G, duals, strict=True):
             off.add_(u if g is None else g.H(u), alpha=rho)
-        off = float(torch.linalg.vector_norm(off))
+        off = norm(off)
         drawn = any(_draws(prior) for prior, *_ in parts)
         _solved([lambda: w], lambda _: off / size if size > 0 else 0.0, drawn)
 
@@ -1604,7 +1648,7 @@ def _admm_solution(x, u, rho, normal, b, priors, G, vectors, how):
             back = [pair[0] for pair in linear]
             w, duals, _ = _run_admm(normal, g, back, G, [rho], **how)
             if watched:
-                checked(g, w, duals, float(torch.linalg.vector_norm(g)))
+                checked(g, w, duals, norm(g))
         # The gradient of prox j's value is rho (G_j w + u_j), its argument.
         return w, [
             (duals[i] + (w if G[i] is None else G[i](w))).mul_(rho) for i in given
@@ -1626,11 +1670,11 @@ def _admm_solution(x, u, rho, normal, b, priors, G, vectors, how):
             only = {"image_only": not watched}
             w, duals, _ = _run_admm(normal, db, steps, G, [rho], **how, **only)
             if watched:
-                size = float(torch.linalg.vector_norm(db))
+                size = norm(db)
                 for i, v in moved.items():
                     if v is not None:
                         v = v if G[i] is None else G[i].H(v)
-                        size += rho * float(torch.linalg.vector_norm(v))
+                        size += rho * norm(v)
                 checked(db, w, duals, size)
             return w
 
