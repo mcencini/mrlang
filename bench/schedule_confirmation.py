@@ -63,5 +63,19 @@ if __name__ == "__main__":
             return prepare(map(json.loads, file))
 
     training = read("cpu-plan-trials-1.jsonl")
+    groups = {p.group for p in training.values()}
     for run in (1, 2):
-        print(json.dumps(compare(training, read(f"cpu-confirm-{run}.jsonl")), indent=2))
+        data = read(f"cpu-confirm-{run}.jsonl")
+        fresh = {s: p for s, p in data.items() if p.group not in groups}
+        print(
+            json.dumps(
+                dict(
+                    run=run,
+                    products=len(data),
+                    new_grids=len(fresh),
+                    all_draws=compare(training, data),
+                    new_grid_draws=compare(training, fresh),
+                ),
+                indent=2,
+            )
+        )

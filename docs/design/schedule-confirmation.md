@@ -40,6 +40,12 @@ short trials. The replay excludes trial cost. Workspace estimates
 are recorded for each candidate. There is no measured peak or
 handwritten comparison here.
 
+The apparent coverage gain disappears when excluding spatial grids
+seen in training, grouping all axis permutations together. On the 69
+remaining products from 51 groups, both methods reach 59 then 64 within
+5%. Just one decision changed, on 43290. Both of its original losses
+were already below 5%.
+
 ## Different timing orders
 
 Four defaults lost over 5% twice, all to LINE schedules. Recheck

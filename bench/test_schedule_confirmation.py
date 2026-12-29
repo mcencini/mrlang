@@ -8,6 +8,15 @@ from bench.test_schedule_rank import row
 
 
 class Confirmation(unittest.TestCase):
+    def test_order_offset_is_part_of_context(self):
+        rows = [row(i, [4, 4, 4]) for i in range(2)]
+        for i, record in enumerate(rows):
+            record["case"]["order_seed"] = i + 1000
+        self.assertEqual(len(prepare(rows)), 2)
+        rows[1]["case"]["order_seed"] += 1
+        with self.assertRaises(ValueError):
+            prepare(rows)
+
     def test_require_consistent_improvement(self):
         times = {"a": [1, 100, 2], "b": [0.5, 50, 3], "c": [0.8, 80, 1.6]}
         self.assertEqual(choices(times, "a"), {"paired": "b", "consistent": "c"})

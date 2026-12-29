@@ -54,8 +54,12 @@ def observations(rows):
         audited = decision(row, row["evaluation_ms"])
         case = row["case"]
         current = {
-            k: v for k, v in case.items() if k not in ("seed", "input", "output")
+            k: v
+            for k, v in case.items()
+            if k not in ("seed", "input", "output", "order_seed")
         }
+        if "order_seed" in case:
+            current["order_offset"] = case["order_seed"] - case["seed"]
         if context is not None and current != context:
             raise ValueError("mixed calibration contexts")
         context = current
