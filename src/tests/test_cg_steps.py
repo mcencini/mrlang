@@ -128,3 +128,13 @@ def test_weight_tangent_inside_no_grad():
         tangent = fw.unpack_dual(got).tangent
         assert tangent is not None
         torch.testing.assert_close(tangent, fw.unpack_dual(expected).tangent)
+
+
+@pytest.mark.parametrize("shape", [(), (2, 3)])
+def test_scalar_normal_double_shift(shape):
+    b = torch.full(shape, 1 + 2j, dtype=torch.complex64)
+    shift = torch.tensor(0.1, dtype=torch.float64, requires_grad=True)
+    x = mr.cg_steps(mr.Identity(()), b, iters=1, lam=shift)
+    torch.testing.assert_close(x, b / 1.1)
+    (g,) = torch.autograd.grad(x.real.sum(), shift)
+    torch.testing.assert_close(g, -b.numel() / (1 + shift) ** 2, rtol=1e-6, atol=1e-7)

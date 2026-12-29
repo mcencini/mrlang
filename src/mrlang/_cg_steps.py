@@ -57,8 +57,12 @@ def cg_steps(
         value = float(lam)
     else:
         raise TypeError("expected a real shift")
-    if not math.isfinite(value) or value < 0:
-        raise ValueError("lam must be finite and nonnegative")
+    if not 0 <= value <= torch.finfo(torch.float32).max:
+        raise ValueError("lam must be finite, nonnegative and fit in float32")
+    # Two scalar tensors promote differently from an image and a scalar.
+    # Keep the recurrence in image precision even for a rank-zero image.
+    if isinstance(lam, torch.Tensor):
+        lam = lam.float()
     if not b.numel() or (
         tuple(b.shape) != normal.ishape and _leading(normal, b) is None
     ):
