@@ -17,13 +17,25 @@ A direction counts only when the observed time ranges are strictly disjoint.
 This conservative check survives any reordering of the turns. Three turns
 cannot establish statistical significance. Missing passes have no ratio.
 
+## Memory scope
+
+These peaks measure incremental allocations seen by PyTorch after
+warmup. They exclude the library scratch retained by `scratch()` in
+`runtime/cuda/lines/support.cu`. The [subsequent A40 measurements](https://github.com/mcencini/mrlang/issues/412#issuecomment-8184503117)
+show why this matters. On the 256 plane adjoint both routes report
+2 MiB through PyTorch. The hand route holds another 2 MiB of scratch,
+the passes another 16 MiB. The comparison changes from a tie to a
+14 MiB disadvantage for the passes. Count shared scratch once across
+a solve. Do not mark the original table's peaks as full memory evidence
+for point 4.
+
 ## A40 observations
 
 The tables record script 3dddc787, libraries 8a35ccca plus #422 at cb0e8b53,
 driver 580.196.07 and eight coils. All comparisons describe passes relative
 to hand.
 
-| Size | Slower | Faster | Overlap | Missing | Lower peak | Same peak | Higher peak |
+| Size | Slower | Faster | Overlap | Missing | Lower Torch peak | Same Torch peak | Higher Torch peak |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 192 | 31 | 11 | 3 | 11 | 14 | 31 | 0 |
 | 256 | 29 | 15 | 1 | 11 | 13 | 32 | 0 |

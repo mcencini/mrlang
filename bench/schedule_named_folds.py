@@ -1,6 +1,7 @@
 """Measure named native CPU plans on six development Sense products.
 
-Use one fresh process per workload with OMP_NUM_THREADS=MKL_NUM_THREADS=1.
+Use one fresh process per workload with OMP_NUM_THREADS and MKL_NUM_THREADS
+set to match --threads. Use --automatic to interleave an unnamed control.
 See docs/design/cpu-named-folds.md for the library and reference checks.
 """
 
@@ -73,12 +74,21 @@ def main():
     parser.add_argument("--library", required=True)
     parser.add_argument("--repeats", type=int, default=7)
     parser.add_argument("--order-seed", type=int, default=412)
+    parser.add_argument("--threads", type=int, default=1)
+    parser.add_argument("--automatic", action="store_true")
     args = parser.parse_args()
-    torch.set_num_threads(1)
+    if args.threads < 1:
+        parser.error("need at least one CPU worker")
+    torch.set_num_threads(args.threads)
     _runtime.runtime("cpu")
     with library(args.library) as context:
         context["order_seed"] = args.order_seed
-        row = measure(*product(args.workload, context), args.repeats, args.order_seed)
+        row = measure(
+            *product(args.workload, context),
+            args.repeats,
+            args.order_seed,
+            automatic=args.automatic,
+        )
         print(json.dumps(row, allow_nan=False))
 
 
