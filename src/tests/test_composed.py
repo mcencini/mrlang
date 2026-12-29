@@ -1,6 +1,7 @@
 """Products put together from passes (compose.h, runtime/cuda/lines/any.cu)
 against every factor written out in double precision."""
 
+import contextlib
 import ctypes
 import itertools
 import math
@@ -13,7 +14,7 @@ import mrlang as mr
 import numpy as np
 import pytest
 import torch
-from mrlang import _apply, _composed, _native
+from mrlang import _apply, _composed, _loops, _native
 from mrlang._algebra import Identity, _Block, _part, _Scale
 from mrlang._algebra import _plain as _as_plain
 from mrlang._lattice import Fold
@@ -646,6 +647,35 @@ def test_the_last_store_has_a_solvers_sums(last, coils, library, monkeypatch):
     lib.mrlang_lines_ends(ctypes.byref(ends))
     made._apply_native(p, q, add=True)
     assert ends.done == 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a card")
+@pytest.mark.parametrize("n", [64, 192])
+def test_conjugate_gradients_leave_their_sums_to_the_passes(n, monkeypatch):
+    g, grid = torch.Generator("cuda").manual_seed(n), (n, n, n)
+    cplx = lambda *n: torch.randn(  # noqa: E731
+        n, dtype=torch.complex64, generator=g, device="cuda"
+    )
+    maps, shape = mr.Coils(cplx(4, *grid), grid), (4, *grid)
+    F = FFT(shape, (1, 2, 3))
+    W = Multiply(torch.rand(grid, generator=g, device="cuda"), shape)
+    op = _Compose([maps.H, F.H, W, F, maps], simple=True)
+    normal, b = _composed.composed(op, torch.device("cuda", 0)), cplx(*grid)
+    assert isinstance(normal, _composed.Composed)
+    done, asked = [], _native.lines_ends
+
+    @contextlib.contextmanager
+    def seen(ends):
+        with asked(ends):
+            yield
+        done.append(ends is not None and bool(ends.done))
+
+    monkeypatch.setattr(_native, "lines_ends", seen)
+    got = _loops.cg(normal, b, 0.1, None, 6, 0.0, 1)
+    assert sum(done) == 6
+    monkeypatch.setattr(_native, "lines_ends", lambda ends: asked(None))
+    want = _loops.cg(normal, b, 0.1, None, 6, 0.0, 1)
+    assert (got - want).norm() < 1e-5 * want.norm()
 
 
 #: Why a product may have no passes.
