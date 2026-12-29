@@ -7,8 +7,8 @@
   change of shape or order is one of these numbers;
 - ``_Sizes``, functions of a size: the absolute value of an entry, the norm of a voxel's
   joint entries, or a singular value.  As the threshold is known, each is a sum of
-  powers of the size between a few places where it bends (``_Curve``), which comparisons,
-  ``clamp`` and ``where`` keep;
+  powers of the size between a few places where it bends (``_Curve``), which
+  comparisons, ``clamp`` and ``where`` keep;
 - ``_Factor``, one of the two matrices of singular vectors.
 
 An array times a function of its own sizes is a step, and so is one that is put together

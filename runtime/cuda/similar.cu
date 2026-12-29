@@ -18,9 +18,9 @@ namespace {
 #ifdef MRLANG_CARD_ON_HOST // each thread is one of the processor's
 constexpr int THREADS = 32, WIDEST = 32, COVERED = 800;
 #else
-// Voxels that a block of `k_look` covers, a thread each: with its 80 registers a processor's
-// 65,536 are enough for 819 threads, and a card refuses larger blocks.
-constexpr int THREADS = 128, WIDEST = 800, COVERED = WIDEST;
+// Voxels that a block of `k_look` covers, a thread each.  A processor has four times 16,384
+// registers, and with 80 a thread six warps fit each quarter: a card refuses larger blocks.
+constexpr int THREADS = 128, WIDEST = 768, COVERED = WIDEST;
 #endif
 constexpr int SHARED = 48 << 10, ENOUGH = 24 << 10; // bytes
 constexpr int TILE = 8; // references along an axis whose places are found together
