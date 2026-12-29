@@ -2843,7 +2843,10 @@ struct Any {
 	std::vector<std::vector<Turn>> in_turn;
 	size_t box = box_bytes();	/* bytes of a volume that a thread may hold */
 
-	size_t rows_apart(void) const { return (size_t)(plan.output[0] * plan.output[1] + MRLANG_LINES_GROUP - 1) / MRLANG_LINES_GROUP; }
+	/* The groups of rows that take turns.  None goes on from one plane into the next: a thread
+	 * that takes the planes one by one, and in each the coils one after the other, would wait for
+	 * the rest of a group that it only comes to later. */
+	size_t rows_apart(void) const { return (size_t)(plan.output[0] * ((plan.output[1] + MRLANG_LINES_GROUP - 1) / MRLANG_LINES_GROUP)); }
 
 	/* The axes that the passes of a part mix. */
 	static int axes_of(const compose::Part& part)
@@ -3590,7 +3593,7 @@ struct Any {
 							transform(room + c * S, false);
 					}
 
-					const size_t from = whole ? 0 : z * (size_t)e.n[1], many = (size_t)(e.n[0] * e.n[1]), all = (whole ? 1 : n0) * many;
+					const size_t from = whole ? 0 : z * (size_t)e.n[1], many = (size_t)(e.n[0] * e.n[1]);
 					MyTurn turn;
 
 					if (nullptr != turns) {
@@ -3598,20 +3601,20 @@ struct Any {
 						const Turn& mine = in_turn[(size_t)part_of][c];
 
 						turn = MyTurn{ turns, mine.rank, (size_t)mine.image * rows_apart() };
-						turn.group += from / MRLANG_LINES_GROUP;
+						turn.group += (whole ? 0 : z) * (((size_t)e.n[1] + MRLANG_LINES_GROUP - 1) / MRLANG_LINES_GROUP);
 						line.out.adds = adds || (mine.rank > 0);
 					}
 
 					for (size_t r = 0; r < many; r++) {
 
 						const size_t a = r / (size_t)e.n[1] + (size_t)e.at[0], b = r % (size_t)e.n[1] + (size_t)e.at[1];
-						const size_t in = (r % (size_t)e.n[1]) % ROWS;
+						const size_t of = r % (size_t)e.n[1], in = of % ROWS;
 						cplx* const row = (turns_over ? some + in * P2 : room + c * S + (a * (size_t)P[1] + b) * R) + lo;
 
 						if (turns_over && (0 == in))
 							over_rows(room, some, a, b, std::min(ROWS, (size_t)(e.n[1] + e.at[1]) - b), false);
 
-						if ((nullptr != turns) && (0 == (from + r) % MRLANG_LINES_GROUP) && !turn.wait())
+						if ((nullptr != turns) && (0 == of % MRLANG_LINES_GROUP) && !turn.wait())
 							return;
 
 						if (here && (0 == line.out.w.n) && (0.f == line.scale.y)) {
@@ -3624,7 +3627,7 @@ struct Any {
 							line.store_many((from + r) * n, n, row);
 						}
 
-						if ((nullptr != turns) && ((0 == (from + r + 1) % MRLANG_LINES_GROUP) || (from + r + 1 == all)))
+						if ((nullptr != turns) && ((0 == (of + 1) % MRLANG_LINES_GROUP) || (of + 1 == (size_t)e.n[1])))
 							turn.done();
 					}
 				}
