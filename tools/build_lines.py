@@ -193,6 +193,21 @@ def host_units(work: pathlib.Path) -> list[pathlib.Path]:
     return units
 
 
+LINED = '"lined.cuh"'
+
+
+def for_cards(units: list[pathlib.Path]) -> list[pathlib.Path]:
+    """Those of the generated kernels that a card has.  The planes of places along the
+    readout are a processor's (fold.cuh); maps made in columns and acquired lines have
+    card kernels too."""
+
+    def theirs(text: str) -> bool:
+        made = "Made maps" in text and '"columns.cuh"' not in text and LINED not in text
+        return made or "fold_planes(" in text
+
+    return [u for u in units if not theirs(u.read_text())]
+
+
 def for_processors(unit: pathlib.Path) -> bool:
     form = unit.with_suffix(".mlir").read_text()
     if "{rounded}" in form:  # processors round nothing
@@ -443,21 +458,9 @@ def main() -> None:
         for text in filter(None, args.having.split(",")):
             units = [u for u in units if text in u.read_text()]
 
-        # The planes of places along the readout are a processor's (fold.cuh), and
-        # Maps made in columns and acquired lines have card kernels too.
-        lined = '"lined.cuh"'
-
-        def theirs(text):
-            made = (
-                "Made maps" in text
-                and '"columns.cuh"' not in text
-                and lined not in text
-            )
-            return made or "fold_planes(" in text
-
-        units = [u for u in units if not theirs(u.read_text())]
+        units = for_cards(units)
         if args.callbacks or args.dx:  # of our own transform as well
-            own = '"grid.cuh"', '"turns.cuh"', '"columns.cuh"', '"wavelet.cuh"', lined
+            own = '"grid.cuh"', '"turns.cuh"', '"columns.cuh"', '"wavelet.cuh"', LINED
             own += ('"spokes.cuh"',)
             units = [u for u in units if not any(t in u.read_text() for t in own)]
         if args.callbacks:
