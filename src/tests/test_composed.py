@@ -3,6 +3,7 @@ against every factor written out in double precision."""
 
 import contextlib
 import ctypes
+import functools
 import itertools
 import math
 import pathlib
@@ -789,6 +790,32 @@ def test_a_pass_more_over_all_coils_is_a_cut_too(monkeypatch):
     assert not _composed._apart(small, torch.device("cpu"))  # weights alone
 
 
+@pytest.mark.parametrize("some", range(4))
+def test_a_basis_between_transforms_of_planes(some, library, monkeypatch):
+    """The planes of all coefficients at once on a processor, with a matrix at each
+    frequency: packed, shared by some, or a basis there and back."""
+    lib, many, _ = library
+    for seed in range(100 * some, 100 * some + many // 10):
+        r, g = random.Random(seed), torch.Generator().manual_seed(seed)
+        cplx = functools.partial(torch.randn, dtype=torch.complex64, generator=g)
+        rank, coils = r.randint(1, 6), r.choice([1, 2, 3])
+        image = (r.choice([1, 3, 8]), *(r.choice([4, 6, 8, 12]) for _ in "yx"))
+        lead = (coils, rank, *image)
+        A = [mr.Coils(cplx(coils, 1, *image), (rank, *image))]
+        A.append(FFT(lead, r.choice([(3, 4), (2, 3, 4)]), centered=r.random() < 0.5))
+        back = [f.H for f in reversed(A)]
+        if r.random() < 0.6:
+            at = r.choice([image, image[1:]])
+            w = cplx(rank * (rank + 1) // 2, *at)
+            w = r.choice([w, w.real.contiguous(), w.real.to(torch.bfloat16)])
+            factors = [*A, mr.Mix(w, lead, 1, packed=True), *back]
+        else:
+            w = cplx(r.randint(1, 7), rank)
+            M = mr.Mix(r.choice([w, w.real.contiguous()]), lead, 1)
+            factors = [*A, M, mr.Diagonal(cplx(*image), M.oshape), M.H, *back]
+        assert _checked(seed, lib, monkeypatch, factors=factors) is None
+
+
 @pytest.mark.parametrize("rank, frames", [(5, 70), (20, 33), (64, 100), (70, 90)])
 @pytest.mark.parametrize(
     "what", ["there", "back", "normal", "packed", "summed", "both"]
@@ -1325,3 +1352,23 @@ def test_a_header_of_line_kernels_can_be_in_several_units():
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
+
+
+@pytest.mark.parametrize("place", ["alone", "between", "nothing_else"])
+@pytest.mark.parametrize("centered", [True, False])
+def test_a_transform_of_length_1_is_nothing(place, centered, library, monkeypatch):
+    """A single slice given with three axes, which no length of a transform excludes."""
+    lib = library[0]
+    g = torch.Generator().manual_seed(1)
+    cplx = functools.partial(torch.randn, dtype=torch.complex64, generator=g)
+    image = (1, 8, 12)
+    lead = (3, *image)
+    C, axes = mr.Coils(cplx(*lead), image), (1, 2, 3)
+    if place == "alone":
+        factors = [C, FFT(lead, axes, centered=centered)]
+    elif place == "between":
+        F = FFT(lead, axes, centered=centered)
+        factors = [C, F, mr.Diagonal(cplx(*image), lead), F.H, C.H]
+    else:
+        factors = [C, FFT(lead, (1,), centered=centered), mr.Diagonal(cplx(*lead))]
+    assert _checked(1, lib, monkeypatch, factors=factors) is None

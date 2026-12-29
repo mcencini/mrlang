@@ -2231,6 +2231,17 @@ extern "C" MRLANG_SHARED void mrlang_parallel_items(void (*body)(void*, int64_t,
 extern "C" MRLANG_SHARED void* mrlang_take(uint64_t bytes);
 extern "C" MRLANG_SHARED void mrlang_give(void* data);
 
+/* Working memory of a thread, of the kind that is kept from call to call: what is taken anew
+ * costs a fault for each of its pages. */
+struct Lent {
+
+	cplx* const p;
+
+	explicit Lent(size_t n, bool zero = false) : p((cplx*)mrlang_take(sizeof(cplx) * n)) { if (nullptr == p) throw std::bad_alloc(); if (zero) memset((void*)p, 0, sizeof(cplx) * n); }
+	~Lent() { mrlang_give(p); }
+	Lent(const Lent&) = delete;
+};
+
 /* What a panel may take of the cache. */
 #ifndef MRLANG_LINES_PANEL
 #define MRLANG_LINES_PANEL (256 * 1024)
@@ -2317,28 +2328,27 @@ inline bool side_by_side(size_t count, size_t held, size_t many, bool flat)
 template <class F>
 bool planes_apart(size_t count, size_t held, cplx* dst, size_t out, bool sum, F f)
 {
-	std::map<size_t, std::vector<cplx>> parts;
+	std::map<size_t, std::unique_ptr<Lent>> parts;
 	std::mutex guard;
 	std::atomic<bool> ok{ true };
 
 	over_threads(count, [&](size_t begin, size_t end) {
 
-		std::vector<cplx> first(held);
+		const Lent first(held);
 		cplx* to = dst;
 
 		if (sum && (0 != begin)) {
 
-			std::vector<cplx>* mine;
-			{
-				std::lock_guard<std::mutex> lock(guard);
-				mine = &parts[begin];
-			}
-			mine->assign(out, czero());
-			to = mine->data();
+			std::unique_ptr<Lent> mine(new Lent(out, true));
+
+			to = mine->p;
+
+			std::lock_guard<std::mutex> lock(guard);
+			parts[begin] = std::move(mine);
 		}
 
 		for (size_t i = begin; ok && (i < end); i++)
-			if (!f(i, to, first.data()))
+			if (!f(i, to, first.p))
 				ok = false;
 	}, sum);
 
@@ -2347,7 +2357,7 @@ bool planes_apart(size_t count, size_t held, cplx* dst, size_t out, bool sum, F 
 
 			for (const auto& part : parts)
 				for (size_t g = begin; g < end; g++)
-					dst[g] = cadd(dst[g], part.second[g]);
+					dst[g] = cadd(dst[g], part.second->p[g]);
 		});
 
 	return ok;

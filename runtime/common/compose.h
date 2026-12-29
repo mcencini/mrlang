@@ -741,6 +741,8 @@ struct Maker {
         for (int a : axes) {
           t.axis = a;
           t.length = gi[a];
+          if (t.length == 1) // the identity, a single slice's
+            continue;
           if (t.centred && (t.length & 1))
             return no("a centred transform of odd length");
           if (limits.length && !limits.length(t.length, a))
