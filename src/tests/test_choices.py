@@ -876,3 +876,31 @@ def test_a_trial_reads_what_the_caller_gave(tmp_path, monkeypatch):
     assert read and all(x.data_ptr() == y.data_ptr() for x in read)
     assert _choices._LENT.get() is None
     _wisdom.use(False)
+
+
+def test_what_a_way_tries_for_itself_is_not_its_time(tmp_path, monkeypatch):
+    """A first run may hold trials of its own, longer than the patience for all."""
+    import time
+
+    monkeypatch.setenv("MRLANG_WISDOM", str(tmp_path / "w.json"))
+    monkeypatch.setattr(_wisdom, "_ON", None)
+    monkeypatch.setattr(_wisdom, "_KNOWN", None)
+    monkeypatch.setattr(_choices, "PATIENCE", 0.2)
+
+    def waits(seconds):
+        return lambda: time.sleep(seconds)
+
+    def plans():
+        inner = {"x": waits(0.06), "y": waits(0.05)}
+        assert (
+            _choices.pick("inner", (1,), dict(x=1e-3, y=1.1e-3), lambda: inner, HOST)
+            == "y"
+        )
+        time.sleep(4e-3)
+
+    ways = {n: waits(3e-3) for n in "acde"} | {"b": plans, "f": waits(1e-3)}
+    costs = {n: 1e-3 * (1 + k / 100) for k, n in enumerate("abcdef")}
+    told = {}
+    assert _choices.pick("outer", (1,), costs, lambda: ways, HOST, told=told) == "f"
+    assert set(told["trial_ms"]) == set(costs)
+    assert _choices._INNER.get() is None

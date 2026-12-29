@@ -317,13 +317,16 @@ def near(costs: dict) -> list:
 def leading(costs: dict) -> list:
     """What a card times of ``costs``: the first of them, the way by the rules, the
     fastest by the formula, and the fastest that goes through the volume in another
-    manner (planes, launches, images), where the formula is off by other things.  On
-    an A40 those hold one within a twentieth of the best in 120 of 122 products (issue
-    412), the first three by the formula in fewer."""
+    manner (planes, launches, images), where the formula is off by other things.  Where
+    two of the three are one way, the next by the formula is timed too.  On an A40 these
+    hold one within a twentieth of the best in 120 of 122 products (issue 412, replayed
+    from recorded times).  Where all agree there is nothing to time."""
     order = sorted(costs, key=costs.get)
     manner = {n: n.rpartition(" / ")[2].split()[0] for n in order}
     other = [n for n in order if manner[n] != manner[order[0]]]
     lead = {next(iter(costs)), order[0], *other[:1]}
+    if len(lead) == 2:
+        lead.update([n for n in order if n not in lead][:1])
     return [n for n in costs if n in lead]
 
 
@@ -398,6 +401,41 @@ def remembered(what: str, case: tuple, among, device: torch.device) -> str | Non
     return None if known is None else known.get("pick")
 
 
+#: The seconds that the trials within a trial have taken so far.
+_INNER: contextvars.ContextVar[list | None] = contextvars.ContextVar(
+    "_INNER", default=None
+)
+
+
+def _in_turns(ways: dict, close: list, device: torch.device, spent) -> tuple:
+    """Milliseconds of each way in ``close`` that ran, and those that ran in turns, for
+    as long as ``spent()`` leaves patience."""
+    took = {}
+    if len(close) > MANY:  # one short look at each, and only those near the best again
+        for n in close:
+            took[n] = 1e3 * _best(ways[n], device, least=0.0, times=1)
+            _give_back(device)
+            if len(took) > 1 and spent() > PATIENCE / 2:
+                break
+        close = near({n: 1e-3 * took[n] for n in sorted(took, key=took.get)[:MANY]})
+    # In turns, so that a machine that is busy for a while is so for all of them; what
+    # takes less than a millisecond several times a turn, or its noise decides.
+    timed: list = []
+    for turn in range(3 if len(close) > 1 else 1):
+        for n in close[: len(timed)] if turn else close:
+            again = 1e3 * _best(ways[n], device, least=5e-3, times=1)
+            took[n] = min(again, took[n]) if turn else again
+            _give_back(device)
+            if not turn:
+                timed.append(n)
+            if len(timed) > 1 and spent() > PATIENCE:
+                break
+        else:
+            continue
+        break
+    return took, timed
+
+
 def pick(
     what: str,
     case: tuple,
@@ -441,31 +479,20 @@ def pick(
     close = near(costs)
     if len(close) == 1 or not _wisdom.on() or runs is None or _several():
         return first
-    begun, ways = time.perf_counter(), runs()
+    ways = runs()
     if ways is None:
         return first
-    took = {}
-    if len(close) > MANY:  # one short look at each, and only those near the best again
-        for n in close:
-            took[n] = 1e3 * _best(ways[n], device, least=0.0, times=1)
-            _give_back(device)
-            if len(took) > 1 and time.perf_counter() - begun > PATIENCE / 2:
-                break
-        close = near({n: 1e-3 * took[n] for n in sorted(took, key=took.get)[:MANY]})
-    # In turns, so that a machine that is busy for a while is so for all of them.
-    timed: list = []
-    for turn in range(3 if len(close) > 1 else 1):
-        for n in close[: len(timed)] if turn else close:
-            again = 1e3 * _best(ways[n], device, least=1e-3, times=1)
-            took[n] = min(again, took[n]) if turn else again
-            _give_back(device)
-            if not turn:
-                timed.append(n)
-            if len(timed) > 1 and time.perf_counter() - begun > PATIENCE:
-                break
-        else:
-            continue
-        break
+    before, begun = _INNER.set(inner := [0.0]), time.perf_counter()
+
+    def spent() -> float:  # what a way tries for itself, once, is not its own time
+        return time.perf_counter() - begun - inner[0]
+
+    try:
+        took, timed = _in_turns(ways, close, device, spent)
+    finally:
+        _INNER.reset(before)
+        if (outer := _INNER.get()) is not None:
+            outer[0] += time.perf_counter() - begun
     best = fastest({n: took[n] for n in timed})
     told.update(decision="trial", trial_ms=took)
     if held is not None and best != min(timed, key=took.get):
