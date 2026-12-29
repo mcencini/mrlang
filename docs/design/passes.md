@@ -387,8 +387,14 @@ parts (`kernels`):
   after two seconds with what it has. Of ways within a twentieth the leanest in memory wins.
 - Without a trial (wisdom off, a product that takes too long) the way by the rules runs, on a
   card the kernels where all are there.
+  The other ways are then not listed: 0.1 s for a 3-D product with turned axes.
 - On a processor a normal operator can also go a few places at a time (`_places.alone`). That
   is compared with the winner in the same manner.
+- **A solver on a processor** runs the passes a few places at a time too, with its own sums on the
+  same places while they are in the cache. `Composed.by_places` writes the product down for one
+  place, and says which arrays move with the place and which stay (`mrlang_lines_any_places`).
+  It is legal where no pass changes the places. A product whose axes were turned for a solve and that
+  has no compiled kernel runs this way, not coil slab by coil slab through whole images.
 
 `_composed.told(op, device)` tells the candidates, what is known of each, the times, what was
 taken and why. `_composed.force(op, device, name)` takes one by hand; wisdom is neither asked
