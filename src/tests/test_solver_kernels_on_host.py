@@ -42,14 +42,12 @@ def card(library, monkeypatch):
 
         return call
 
-    solvers = {
-        "mrlang_cpu_layer": on_card("layer"),
-        "mrlang_cpu_lanczos": solver_library("cpu").mrlang_cpu_lanczos,
-    }
+    there = types.SimpleNamespace(**vars(solver_library("cpu")))
+    there.mrlang_cpu_layer = on_card("layer")
+    there.mrlang_cpu_lanczos = solver_library("cpu").mrlang_cpu_lanczos
 
     def run(solve):
         with monkeypatch.context() as patch, torch.no_grad():
-            there = types.SimpleNamespace(**solvers)
             patch.setattr(_native, "solver_library", lambda kind, wide=False: there)
             out = solve()
         assert calls
@@ -123,6 +121,40 @@ def test_sums_with_a_second_result(card, monkeypatch, prior):
     want = solve()
     monkeypatch.setattr(_tape, "_on_card", lambda device: True)
     assert rel(card(solve), want) < 2e-6 and rel(want, b) > 0.1
+
+
+def smooth(prior, size):
+    axes = tuple(range(-len(size), 0))
+    if prior == "each direction":
+        return P.TotalVariation(axes, 0.05, isotropic=False)
+    if prior == "by place":
+        where = torch.rand(size, generator=torch.Generator().manual_seed(4))
+        return P.TotalVariation(axes, 0.05, where=where)
+    return getattr(P, prior)(axes, 0.05)
+
+
+@pytest.mark.parametrize("stored", [False, True])
+@pytest.mark.parametrize("size", [(12, 10), (6, 9, 8)])
+@pytest.mark.parametrize(
+    "prior",
+    ["TotalVariation", "TotalGeneralizedVariation", "each direction", "by place"],
+)
+def test_the_gradient_of_a_primal_dual_solve(card, monkeypatch, prior, size, stored):
+    """Whose derivatives of shrinkages are taken in the pass that makes what they are
+    applied to, at a point in halves (``stored``) or not."""
+    maps, mask = cplx(3, *size, seed=1), cplx(*size, seed=2).real > 0
+    b = mr.Sense(maps, mask=mask).N(cplx(*size, seed=3))
+    monkeypatch.setattr(_tape, "_HALVED", 0 if stored else 1 << 40)
+
+    def solve():
+        N, at = mr.Sense(maps, mask=mask).N, b.clone().requires_grad_()
+        with torch.enable_grad():
+            x = mr.pridu(N, at, smooth(prior, size), step=0.9, iters=9)
+            return torch.autograd.grad(x.abs().square().sum(), at)[0]
+
+    want = solve()
+    monkeypatch.setattr(_tape, "_on_card", lambda device: True)
+    assert rel(card(solve), want) < 5e-6 and rel(want, 2 * b) > 0.1
 
 
 def test_a_series_of_different_operators(card):

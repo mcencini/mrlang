@@ -268,17 +268,10 @@ __global__ void k_tangent(cx *z, P p, real t, real lift, Layout l, bool rest,
       m += a.x * a.x + a.y * a.y;
       d += a.x * b.x + a.y * b.y;
     }
-    const real by = l.factor(at), length = sqrt(m), size = length + by * lift, own = by * t;
-    const bool on = length > 0 && size > own;
-    sum -= on ? by * d / length : real(0);
-    d = on ? own / size * d / m : real(0);
-    m = on ? own / size : real(1);
-    d = rest ? -d : d;
-    m = rest ? m : 1 - m;
-    JOINT(o, l) {
-      cx a = p[at + o], b = z[at + o];
-      z[at + o] = {m * b.x + d * a.x, m * b.y + d * a.y};
-    }
+    const real by = l.factor(at), length = sqrt(m);
+    const Bend bend(m, d, length, length + by * lift, by * t, rest);
+    sum -= bend.on ? by * d / length : real(0);
+    JOINT(o, l) z[at + o] = bend(z[at + o], p[at + o]);
   }
   if (parts)
     keep(parts, shared, sum);
@@ -406,6 +399,7 @@ struct Cuda : Passes<Cuda> {
   };
   Nothing alone() const { return {}; }
   Nothing trips(const Program &) const { return {}; }
+  static constexpr bool Fetches = true;
   static constexpr bool joins(const Program &, int32_t, int32_t) { return false; }
   int spread(const Step &, const void *, void *) { return 1; } // the CPU's
   void *queue() const { return stream; }
