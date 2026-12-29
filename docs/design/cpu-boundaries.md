@@ -8,6 +8,13 @@ four workers** and **5 MiB at eight**. Clears, strip eligibility, the
 asked/turns path and grouping can change which guard applies. Check the
 executed path before attributing a timing to any of these thresholds.
 
+At #404 revision 64d2a379, strip, plane and volume budgets are 1/2, 2 and
+5/2 times `core_cache()` in runtime/common/caches.h. The aggregate cap
+remains 32 MiB. On Linux the helper reads CPU 0's L2. It assumes at most two
+sharers are siblings and divides by all sharers if there are more. Test the
+budget separately from the hardware by setting `MRLANG_CORE_CACHE` in KiB
+on the same input. A 2048 KiB budget reproduces the earlier cut sizes.
+
 ## Independent traversal control
 
 Run from the root using NumPy 2.3.5. The commands below use the same case
@@ -81,13 +88,39 @@ Rebuild when native sources change. No CUDA check or device is needed here.
 export PYTHONPATH="$PWD/src"
 python -m unittest bench.test_schedule_boundaries bench.test_schedule_cpu_routes
 for pattern in explicit shifted; do
-  for case in pf48 pf96 3x2 3x2-control; do
-    python -m bench.schedule_cpu_routes "$case" --pattern "$pattern" --repeat 7
+  for op in forward adjoint normal; do
+    for case in pf48 pf96 regular48 3x2 3x2-control plane256 plane512; do
+      python -m bench.schedule_cpu_routes "$case" --pattern "$pattern" --operator "$op" --repeat 7
+    done
+    python -m bench.schedule_cpu_routes 3x2 --effective --pattern "$pattern" --operator "$op" --repeat 7
+  done
+done
+# Same inputs across worker counts, full-grid binary masks drawn with seed 404.
+for case in $(python -c 'from bench.schedule_cpu_routes import BOUNDARIES; print(*BOUNDARIES)'); do
+  for n in 4 8; do
+    python -m bench.schedule_cpu_routes "$case" --threads "$n" --repeat 7
   done
 done
 ```
 
-Each route uses a fresh process. Only compare verified records with matching
+Each route uses a fresh process. For partial Fourier the explicit mask keeps
+the first three quarters of axis 2 and the shifted mask the last three
+quarters. The planes and regular48 use 2×2 without this cut. Forward and
+adjoint outputs are compared with centered unitary FFTs one coil at a time.
+The normal reference applies both operations. The two directions of folding
+must each match the effective acceleration, even if split into multiple
+folds. The nominal 3x2 run records a coverage miss when only a fold of 2
+exists. Only `--effective` accepts this particular control as a fold of 2.
+
+The process peak includes Python, input and prefaulted output storage. The
+first reading precedes lowering, the second includes binding, warmup and
+timed runs, before the independent reference. Their difference describes
+growth in the high-water mark. Allocators may reuse earlier storage. The
+passes' `work` is a plan estimate in complex64 elements. Neither measure on
+its own identifies a memory preference. `runtime_counts` includes the
+warmup and records plans that fell back to the built-in FFT library.
+
+Only compare verified records with matching
 inputs, runtime, precision and thread count. The direct bound calls exclude
 the automatic selector and slab policy. The explicit masks and the shifted
 patterns from tools/patterns.py are candidate reproductions. The exact mask
@@ -98,4 +131,4 @@ a factor of three. An unshifted mask samples 22 by 64 places both there
 and on a 66 by 128 grid. The second grid supports an exact fold by six.
 Inspect both orientations via _on_grid, then check the lowered fold pair
 and the actual backend call. Record a missed route separately from a slow
-route. No native times are included in this report.
+route.

@@ -18,20 +18,54 @@ class CpuRoutes(unittest.TestCase):
         for pattern in ("explicit", "shifted"):
             for name, (shape, stride) in routes.CASES.items():
                 with self.subTest(pattern=pattern, name=name):
-                    mask = routes._mask(pattern, shape, stride)
-                    if name == "3x2":
-                        with self.assertRaises(routes.Miss):
-                            routes._grid(_lattice, mask, shape, stride, {})
-                    else:
-                        fold = routes._grid(_lattice, mask, shape, stride, {})
-                        self.assertEqual(fold, 2 * stride)
+                    mask = routes._mask(
+                        pattern, shape, stride, partial=name.startswith("pf")
+                    )
+                    fold = routes._grid(_lattice, mask, shape, {})
+                    self.assertEqual(fold, 2 if name == "3x2" else 2 * stride)
+
+    @unittest.skipUnless(find_spec("torch"), "requires torch")
+    def test_centered_reference(self):
+        import torch
+
+        g = torch.Generator().manual_seed(412)
+
+        def values(*shape):
+            return torch.randn(*shape, generator=g, dtype=torch.complex64)
+
+        maps, x, y = values(2, 5, 6), values(5, 6), values(2, 5, 6)
+        mask = torch.rand(5, 6, generator=g).round()
+        forward = routes._reference("forward", maps, mask, x)
+        adjoint = routes._reference("adjoint", maps, mask, y)
+        normal = routes._reference("normal", maps, mask, x)
+        torch.testing.assert_close(
+            (forward.conj() * y).sum(), (x.conj() * adjoint).sum()
+        )
+        torch.testing.assert_close(
+            normal, routes._reference("adjoint", maps, mask, forward)
+        )
+
+    def test_split_fold_and_wrong_direction(self):
+        class Fold:
+            def __init__(self, ratio):
+                self.ishape, self.oshape = (8, ratio), (8, 1)
+
+        module = SimpleNamespace(Fold=Fold, _plainly=lambda f: getattr(f, "op", f))
+        op = Mock()
+        op._factors.return_value = [Fold(2), Fold(3), SimpleNamespace(op=Fold(6))]
+        record = {}
+        routes._check_folds(module, op, 6, record)
+        self.assertEqual(record, {"folds": [2, 3], "unfolds": [6]})
+        op._factors.return_value = [Fold(2), Fold(3), Fold(6)]
+        with self.assertRaises(routes.Miss):
+            routes._check_folds(module, op, 6, {})
 
     def test_shifted_source_parameters(self):
         source = Mock()
         with patch.dict("sys.modules", {"tools.patterns": source}):
             for name, fraction in (("pf48", 0.75), ("3x2", 1.0)):
                 shape, stride = routes.CASES[name]
-                routes._mask("shifted", shape, stride)
+                routes._mask("shifted", shape, stride, partial=name.startswith("pf"))
                 source.lattice.assert_called_with(shape, ry=2, rz=stride, pf=fraction)
 
     def test_transposed_grid_and_missed_fold(self):
@@ -41,14 +75,12 @@ class CpuRoutes(unittest.TestCase):
         module._on_grid.return_value = SimpleNamespace(
             found=found, axes=(2, 1), together=True
         )
-        self.assertEqual(routes._grid(module, mask, shape, stride, record), 4)
+        self.assertEqual(routes._grid(module, mask, shape, record), 4)
         module._on_grid.assert_called_once_with(mask, (1, 2), (8, *shape))
         self.assertEqual(record["grid"]["axes"], (2, 1))
-        with self.assertRaises(routes.Miss):
-            routes._grid(module, mask, shape, 3, record)
         module._on_grid.return_value = None
         with self.assertRaises(routes.Miss):
-            routes._grid(module, mask, shape, 2, record)
+            routes._grid(module, mask, shape, record)
 
     def test_isolated_workers(self):
         with (
@@ -73,6 +105,10 @@ class CpuRoutes(unittest.TestCase):
         fallback = dict(fused=7, plain=3)
         routes._check_calls("lines", start, ran)
         routes._check_calls("passes", start, start)
+        routes._check_calls("passes", start, ran, counted_passes=True)
+        for end in (start, fallback):
+            with self.assertRaises(routes.Miss):
+                routes._check_calls("passes", start, end, counted_passes=True)
         routes._check_calls("plain", start, start)
         for name, end in [
             ("lines", fallback),
