@@ -374,3 +374,33 @@ def test_the_duals_are_made_some_places_at_a_time(name, monkeypatch):
     assert set(seen) == {None}
     monkeypatch.setattr(_tape, "_HALVED", 0)
     assert rel(gradient(), want) < 1e-6 and 1 in seen
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("dtype", [torch.complex64, torch.complex128])
+def test_what_is_below_the_threshold_becomes_zero(device, dtype, monkeypatch):
+    """Exactly, in the way of a card too: ``t (1 / t)`` is not one for each ``t``."""
+    monkeypatch.setattr(_native, "shrink", lambda *_: False)
+    random = torch.Generator().manual_seed(1)
+    x = torch.randn(2000, dtype=dtype, generator=random).to(device)
+    for t in torch.rand(100, generator=random).tolist():
+        z = _solvers.soft_threshold(x.clone(), t)
+        assert torch.equal(z == 0, x.abs() <= t)
+
+
+def test_the_gradient_of_admm_with_a_threshold_that_rounds(monkeypatch):
+    """As on a card.  Nearly zero in place of zero read as above the threshold, and this
+    gradient was wrong by nine tenths."""
+    monkeypatch.setattr(_native, "shrink", lambda *_: False)
+    monkeypatch.setattr(_tape, "_HALVED", 0)
+    normal, b = problem((14, 16, 6))
+    prior = P.TotalGeneralizedVariation((0,), 0.1)
+
+    def gradient(halves):
+        monkeypatch.setenv("MRLANG_HALVES", str(int(halves)))
+        g = b.clone().requires_grad_()
+        x = mr.admm(normal, g, prior, rho=0.1, iters=60, alpha=1.6, cg_iters=10)
+        x.abs().square().sum().backward()
+        return g.grad
+
+    assert rel(gradient(True), gradient(False)) < 2e-3
