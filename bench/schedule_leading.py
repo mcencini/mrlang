@@ -15,7 +15,7 @@ from bench.schedule_group_trials import portfolios
 from bench.schedule_search import native_candidates
 
 
-def pools(row, cap):
+def feasible_costs(row, cap):
     eligible = native_candidates(row["candidates"])
     costs = {
         c["name"]: c.get("predicted_s") for c in eligible if c["peak_bytes"] <= cap
@@ -23,6 +23,12 @@ def pools(row, cap):
     default = row["selected"]
     if not costs or default != next(iter(costs)) or None in costs.values():
         raise ValueError("need a first feasible rules choice and complete predictions")
+    return costs
+
+
+def pools(row, cap):
+    costs = feasible_costs(row, cap)
+    default = row["selected"]
     order = sorted(costs, key=costs.get)
     # #457 _choices.leading uses a union, hence up to four names.
     lead = {default, *order[:3]}
@@ -39,7 +45,11 @@ def pools(row, cap):
 
 def replay(row, cap):
     feasible, sets = pools(row, cap)
-    samples = row["evaluation_ms"]
+    return evaluate(feasible, sets, row["evaluation_ms"])
+
+
+def evaluate(feasible, sets, samples):
+    """Score native-order shortlists on the same disjoint timing rounds."""
     later = {n: median(samples[n][3:]) for n in feasible}
     best = min(later.values())
     result = {}
