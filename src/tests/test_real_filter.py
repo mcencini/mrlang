@@ -148,6 +148,33 @@ def test_an_ordinary_call_takes_the_filter(shape, device):
         assert not took(other)  # not their own adjoints
 
 
+@pytest.mark.parametrize("centred", [False, True])
+def test_reused_pairs_leave_and_return_to_two_filters(centred):
+    """The first filter can leave an imaginary part needed by the second.
+    Changing the spectrum must undo that shortcut, even on a warm call."""
+    shape, dims = (8, 12), (0, 1)
+    F, R = mr.FFT(shape, dims, centred=centred), RealPairs(shape)
+    h = spectrum(shape, dims, False, centred)
+    w, x = numbers(*shape, seed=3), numbers(*shape, seed=5)
+    H, W = mr.Diagonal(h), mr.Diagonal(w)
+    op = R.H @ F.H @ H @ F @ W @ F.H @ H @ F @ R
+    pairs = torch.view_as_complex(x.view(shape[0], -1, 2))
+    original = h.clone()
+    for even, value in [
+        (True, original),
+        (False, numbers(*shape, seed=6)),
+        (True, original),
+    ]:
+        h.copy_(value)
+        middle = w * plain(h, x.double(), dims, centred)
+        want = plain(h, middle, dims, centred).real
+        for _ in range(2):
+            got = torch.view_as_real(op(pairs)).reshape(shape)
+            assert (got - want).norm() < 2e-6 * want.norm()
+        plan = _lattice.stand_in(op, pairs.device)
+        assert isinstance(plan, _real_filter.RealFilter) == even
+
+
 def test_what_does_not_keep_an_image_real_is_left_alone():
     cpu, shape = torch.device("cpu"), (6, 8, 10)
     F, R = mr.FFT(shape, (0, 1, 2)), mr.RealImage(None, shape)
