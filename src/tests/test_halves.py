@@ -319,10 +319,10 @@ def test_thresholded_coefficients_stay_whole_longer(monkeypatch):
     monkeypatch.setattr(_tape, "_HALVED", 0)
     normal, b = problem((18, 12, 14))
     for prior, want in ((PRIORS["tv"](1), True), (P.Wavelet((0, 1), 0.1), False)):
+        kept.clear()
         for block in (mr.PRIDUBlock([prior]), mr.ADMMBlock([prior], rho=0.3)):
             mr.Unrolled(block, 3)(normal, b.clone().requires_grad_())
         assert kept and any(kept) == want
-        kept.clear()
 
 
 @pytest.mark.parametrize("name", ["tv", "a direction alone", "tgv"])
