@@ -696,14 +696,18 @@ def _taken(
     rules, runs, and on a card the kernels if all are there and the memory is enough."""
     from . import _apply, _choices, _stream
 
-    if device.type == "cuda":
-        rate = _choices.machine(device).memory
-    else:
-        rate = _choices.processor().moving[-1][1]
+    card = _choices.machine(device) if device.type == "cuda" else None
+    rate = card.memory if card else _choices.processor().moving[-1][1]
+
+    def seconds(way: Composed) -> float:
+        """By the score of a card's launches; for a processor there is none yet."""
+        known = way.seconds(card) if card else None
+        return way.moved / rate if known is None else known
+
     # The plan by the rules stands for what the factors' names do not tell, such as
     # which lines were sampled.
     plan = passes.parts, passes.passes, passes.work, passes.launches, passes.moved
-    told: dict = {"candidates": {}, "rules": plan, "rules_s": passes.moved / rate}
+    told: dict = {"candidates": {}, "rules": plan, "rules_s": seconds(passes)}
     op._kept["choice", device] = told
     parts = _apart_from(op, device)
     if parts is not None and parts[1] < 0:
@@ -731,12 +735,13 @@ def _taken(
         for n, w in listed.items()
         if isinstance(w, Composed) and (n == rules or 8 * w.work <= room // 4)
     }
-    # The bytes moved tell what is not worth a trial, and no more: they do not know what
-    # stays in a cache.  So the way by the rules is only left for one that was timed.
+    # The formula tells what is not worth a trial, and no more: the bytes moved do not
+    # know what stays in a cache.  So the way by the rules is only left for one that was
+    # timed.
     # What a kernel of all of ``op`` works in is not known, and on a card the kernels
     # win as a rule.
     first = told["rules_s"]
-    costs = {n: 1.1 * max(first, w.moved / rate) for n, w in fits.items()}
+    costs = {n: 1.1 * max(first, seconds(w)) for n, w in fits.items()}
     for form in _forms(op):  # each is looked at, however many bytes it moves
         leads = next((n for n in fits if n.startswith(form)), rules)
         costs[leads] = 1.1 * first
