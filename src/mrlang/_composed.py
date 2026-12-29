@@ -94,7 +94,7 @@ def _told(
     w: torch.Tensor, shape, held: list, pairs: bool = False
 ) -> tuple[int, int, list[int]]:
     """Weights on ``meta``, whose array is told with every run (``Composed.given``): in
-    place of an address their number (``MRLANG_ANY_GIVEN`` of any.cu)."""
+    place of an address their number (``TOLD`` of compose.h)."""
     held.append(w)
     which = sum(isinstance(t, torch.Tensor) and t.is_meta for t in held)
     return which << 58, *_laid(w, shape, pairs)[1:]

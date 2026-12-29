@@ -1249,10 +1249,7 @@ static bool each(const AnyEach& op, const AnyEach& next, Beside beside, const si
 
 #endif
 
-/* Weights that are told with every run: their number, from 1 on, in these bits of the address,
- * where no array lies. */
-#define MRLANG_ANY_GIVEN 58
-
+/* Weights that are told with every run (`compose::TOLD`). */
 static bool told(const std::vector<const char*>& kept, const char** data)
 {
 #ifdef MRLANG_LINES_LIBRARY
@@ -1260,13 +1257,13 @@ static bool told(const std::vector<const char*>& kept, const char** data)
 #else
 	const std::vector<const char*>& given = kept;
 #endif
-	const uint64_t at = (uint64_t)*data, which = at >> MRLANG_ANY_GIVEN;
+	const uint64_t at = (uint64_t)*data, which = at >> compose::TOLD;
 
 	if (which > given.size())
 		return false;
 
 	if (which > 0)
-		*data = given[which - 1] + (at & (((uint64_t)1 << MRLANG_ANY_GIVEN) - 1));
+		*data = given[which - 1] + (at & (((uint64_t)1 << compose::TOLD) - 1));
 
 	return true;
 }
@@ -5098,7 +5095,7 @@ extern "C" int mrlang_lines_any_places(const void* src, const void*, void* dst, 
 #endif
 
 /* For the runs from now on: the numbers of `Factor::RAMP`, three a row, the arrays that were
- * numbered (`MRLANG_ANY_GIVEN`), and whether they may write over their input. */
+ * numbered (`compose::TOLD`), and whether they may write over their input. */
 extern "C" void mrlang_lines_any_given(void* any, const double* numbers, int64_t rows, const void* const* arrays, int64_t count, int spends)
 {
 	Any& a = *static_cast<Any*>(any);
