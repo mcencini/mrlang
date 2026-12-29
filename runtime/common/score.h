@@ -67,9 +67,17 @@ inline Side side(const compose::Place &at, const compose::Place *next, Triple n,
   Triple box = n;
   for (int d = at.table.begin; d < at.table.end; ++d)
     box[size_t(d)] = at.samples[size_t(d)];
+  // Of a table's places, the samples that it names and no others.
+  double part = 1;
+  if (at.table.many) {
+    double grid = 1;
+    for (int d = at.table.begin; d < at.table.end; ++d)
+      grid *= double(box[size_t(d)]);
+    part = std::min(1.0, double(at.table.all) / grid);
+  }
   const double all = double(items);
   const bool one = next && next->image == at.image && at.array < 0;
-  found.take(8 * entries(box) * double(images * std::max<int64_t>(at.row.many, 1)) *
+  found.take(8 * part * entries(box) * double(images * std::max<int64_t>(at.row.many, 1)) *
                  (stores && at.adds ? 2 : 1),
              all, one ? 1 : all);
   if (at.table.many)
@@ -78,7 +86,7 @@ inline Side side(const compose::Place &at, const compose::Place *next, Triple n,
     const compose::Weight &w = at.weights[k];
     const bool same = next && next->weights[k].data == w.data;
     if (std::find(seen->begin(), seen->end(), w.data) == seen->end())
-      found.take(double(compose::bytes_of(w.number)) * held(box, w.s) * double(w.step ? images : 1),
+      found.take(double(compose::bytes_of(w.number)) * part * held(box, w.s) * double(w.step ? images : 1),
                  all, same ? 1 : all);
     seen->push_back(w.data);
   }
@@ -144,6 +152,13 @@ inline counts::Pass launch(const compose::Plan &plan, const compose::Group &g, s
   }
   const double points = std::max(entries(p.in), entries(p.out)) * double(p.count) * items;
   c.points = lists * points;
+  for (const compose::Place *at : {&p.load, &p.store})
+    if (at->table.many) {
+      double rest = 1;
+      for (int d = 0; d < 3; ++d)
+        rest *= at->table.begin <= d && d < at->table.end ? 1.0 : double(p.in[size_t(d)]);
+      c.gathered += double(at->table.all) * rest * double(p.count) * items;
+    }
   c.work = transforms(p) * double(p.count) * items;
   c.flight = c.moved;
   if (c.work > 0 && room.tile) {
@@ -160,14 +175,47 @@ inline counts::Pass launch(const compose::Plan &plan, const compose::Group &g, s
   return c;
 }
 
+/// The launch that writes zeros to all of an image before a table's samples or places are put in
+/// some of it, or no bytes (`unreached` and `folded` of any.cu).
+inline counts::Pass zeros(const compose::Plan &plan, const compose::Group &g, size_t k) {
+  using compose::Pass;
+  const Pass &p = plan.parts[size_t(g.first)].passes[k];
+  const bool picks = p.kind == Pass::PICK || p.kind == Pass::FOLD;
+  const compose::Table &t = picks ? p.table : p.store.table;
+  counts::Pass c;
+  if (!t.many || p.store.adds)
+    return c;
+  Triple box = p.out;
+  double whole = 1;
+  const bool places = p.kind == Pass::PICK && !p.forward;
+  const Triple &made = !picks ? p.store.samples : places ? p.grid : p.samples;
+  for (int d = t.begin; d < t.end; ++d) {
+    box[size_t(d)] = made[size_t(d)];
+    whole *= double(made[size_t(d)]);
+  }
+  if (double(places ? t.many : t.all) >= whole)
+    return c;
+  const bool one = g.items > 1 && plan.parts[size_t(g.first) + 1].passes[k].store.image == p.store.image;
+  c.moved = c.flight = 8 * entries(box) * (one ? 1.0 : double(g.items));
+  return c;
+}
+
 /// The passes of a plan, group by group.
 inline std::vector<counts::Pass> launches(const compose::Plan &plan,
                                           const std::vector<compose::Group> &groups,
                                           const Room &room) {
   std::vector<counts::Pass> all;
+  if (plan.clears) { // a launch that only writes zeros
+    counts::Pass zeros;
+    zeros.moved = zeros.flight = 8 * double(plan.outputs) * entries(plan.output);
+    all.push_back(zeros);
+  }
   for (const compose::Group &g : groups)
-    for (size_t k = 0; k < plan.parts[size_t(g.first)].passes.size(); ++k)
+    for (size_t k = 0; k < plan.parts[size_t(g.first)].passes.size(); ++k) {
+      if (const counts::Pass first = zeros(plan, g, k); first.moved > 0)
+        all.push_back(first);
       all.push_back(launch(plan, g, k, room));
+    }
   return all;
 }
 
