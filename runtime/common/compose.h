@@ -2197,6 +2197,78 @@ inline std::vector<Group> groups(const Plan &plan, int64_t most) {
   return out;
 }
 
+/// How many passes of a part from the `k`-th on, up to `most`, do the same to one image after the
+/// other: a card may do them in one launch, and is empty for most of a launch of one small image.
+/// From one to the next each image and each pointer goes on by as much.  None reads or writes what
+/// another one writes, but that all may add to one image: of the output, or any for a pick.
+inline int64_t alongside(const Plan &plan, const Part &part, size_t k, int64_t most) {
+  const Pass &a = part.passes[k];
+  const int64_t left = std::min<int64_t>(most, int64_t(part.passes.size() - k));
+  if (left < 2)
+    return 1;
+  const Pass &b = part.passes[k + 1];
+  const bool one = a.store.image == b.store.image && a.store.array == b.store.array &&
+                   (a.store.array == Place::OUTPUT || detail::Maker::picks(a.kind));
+  // An array may lie in the output, or in the input.
+  if ((one && (detail::Maker::inside(a.kind) || !b.store.adds)) ||
+      (a.store.array == Place::OUTPUT && a.load.array >= 0 && a.load.array == plan.lodged) ||
+      (a.load.array == Place::INPUT && a.store.array >= 0 && a.store.array == plan.lent))
+    return 1;
+  // Which entries of the working memory an image is, the input before and the output behind them.
+  const auto images = [&](const Place &at, int64_t count, const auto &what) {
+    for (int64_t c = 0; c < (at.step ? count : 1); ++c)
+      for (int64_t r = 0; r < std::max<int64_t>(at.row.many, 1); ++r) {
+        const int64_t image = at.image + c * at.step + r * at.row.step;
+        if (at.array < 0) {
+          what(at.array, image, image + 1);
+          continue;
+        }
+        const Array &all = part.arrays[size_t(at.array)];
+        const int64_t size = all.box[0] * all.box[1] * all.box[2];
+        what(0, all.offset + image * size, all.offset + (image + 1) * size);
+      }
+  };
+  struct Piece {
+    int where;
+    int64_t begin, end;
+    bool meets(const Piece &o) const { return where == o.where && begin < o.end && o.begin < end; }
+  };
+  std::vector<Piece> read, written;
+  int64_t n = 0;
+  for (; n < left; ++n) {
+    const Pass &p = part.passes[k + size_t(n)];
+    if (n > 0 && (!detail::goes_on(a, b, p, n) || p.store.adds != b.store.adds))
+      break;
+    std::vector<Piece> in, out;
+    const int64_t made = p.matrices.size() == 1 ? p.rows : p.count;
+    images(p.load, p.count, [&](int where, int64_t begin, int64_t end) { in.push_back({where, begin, end}); });
+    images(p.store, made, [&](int where, int64_t begin, int64_t end) { out.push_back({where, begin, end}); });
+    const auto met = [](const std::vector<Piece> &some, const std::vector<Piece> &others) {
+      for (const Piece &u : some)
+        for (const Piece &v : others)
+          if (u.meets(v))
+            return true;
+      return false;
+    };
+    if (met(in, written) || met(out, read) || (!one && met(out, written)))
+      break;
+    read.insert(read.end(), in.begin(), in.end());
+    written.insert(written.end(), out.begin(), out.end());
+  }
+  return std::max<int64_t>(n, 1);
+}
+
+/// The launches of a card for these groups, with like passes of a part in one or not.
+inline int64_t launches(const Plan &plan, const std::vector<Group> &groups, bool together = false) {
+  int64_t all = 0;
+  for (const Group &g : groups) {
+    const Part &part = plan.parts[size_t(g.first)];
+    for (size_t k = 0; k < part.passes.size(); ++all)
+      k += size_t(together && g.items == 1 ? alongside(plan, part, k, 1 << 15) : 1);
+  }
+  return all;
+}
+
 /// Parts that take flat images through a transform along an outer axis, the innermost one with
 /// its adjoint and the way back: all of `items` images times `coils` that add up in each.  A
 /// card may then do the three passes of a plane in one launch, and keep what lies between them

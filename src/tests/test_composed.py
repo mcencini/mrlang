@@ -1349,6 +1349,30 @@ def test_planes_and_launches_of_every_size_by_name(library, monkeypatch):
     assert ran > {*(f"planes {n}" for n in (4, 6, 8, 16)), "launches 1", "launches 2"}
 
 
+def test_like_images_of_a_part_in_one_launch_by_name(library, monkeypatch):
+    """The images of a basis or the partitions of a slab, each with passes of its own
+    that do the same: fewer launches, the same images; a pass that needs what another
+    one writes stays behind it."""
+    lib, many, _ = library
+    if many != 40:
+        pytest.skip("a processor has no launches")
+    monkeypatch.setattr(_composed, "_library", lambda device: _composed._entries(lib))
+    ran = 0
+    for seed in range(48):
+        factors = drawn(seed, 12)
+        op = _Compose(list(reversed(factors)), simple=True)
+        ways = _composed.ways(op, torch.device("cpu"))
+        for name, way in ways.items():
+            plan, _, how = name.rpartition(" / ")
+            if how == "images" and not isinstance(way, str):
+                assert way.launches < way.passes, (seed, name)
+                assert len(way.counted()) >= way.launches
+                why = _checked(seed, lib, monkeypatch, factors=factors, way=name)
+                assert why is None, (seed, name)
+                ran += 1
+    assert ran > 10
+
+
 @pytest.mark.parametrize("some", range(4))
 def test_all_coils_of_a_plane_go_in_one_launch(some, library, monkeypatch):
     """What lies between the passes of a plane stays in a card's cache.  A readout
