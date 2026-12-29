@@ -70,7 +70,7 @@ def read(model, x: torch.Tensor) -> Formula | None:
 def _read(model, x: torch.Tensor) -> Formula:
     nodes, outputs = _equation.read(model, x)
     made = Formula(nodes, outputs, x.shape[-1])
-    most = _most(x.device.type)
+    most = _most(x.device.type, len(made.tables))
     for what in (PRODUCT, NORMAL) if most < math.inf else ():
         if made.program(what, 0, made.contrasts).sizes[2] > most:
             raise _equation.Unreadable("more registers than a card's kernel has")
@@ -128,6 +128,8 @@ class Formula:
             ]
         ).int()
         held = self.table, outputs, self.lists, self.table_sizes
+        #: Whether the images are, which only a table's step reads (`WIDE`).
+        self.double = any(getattr(t, "double", False) for t in self.tables)
         self._key = (*(t.numpy().tobytes() for t in held), unknowns, parts)
 
     def narrowed(self, axis: int, at: int) -> Formula:
@@ -154,6 +156,7 @@ class Formula:
             if isinstance(t, tuple | list):  # an array of its own for every contrast
                 apart = task.apart = (_Array * len(t))()
                 for to, one in zip(apart, t, strict=True):
+                    _single(one)
                     c = one.is_complex()
                     one = torch.view_as_real(one) if c else one
                     to.data, to.part = one.data_ptr(), int(c)
@@ -162,7 +165,10 @@ class Formula:
                 continue
             to, c = task.arrays[names.index(name)], t.is_complex()
             t = torch.view_as_real(t) if c else t
-            to.data, to.part = t.data_ptr(), int(c)
+            by = 2 if name == "x" and self.double else 1  # floats of a number
+            if by == 1:
+                _single(t)
+            to.data, to.part = t.data_ptr(), by * int(c)
             if name in "xdg":
                 strides = t.stride()[: len(voxels)]
                 to.item = t.stride(len(voxels))
@@ -170,7 +176,8 @@ class Formula:
                 to.item, strides = t.stride(1), t.stride()[2 : 2 + len(voxels)]
             else:
                 to.item, strides = t.stride(0), t.stride()[1 : 1 + len(voxels)]
-            to.strides[:] = (0,) * (4 - len(voxels)) + tuple(strides)
+            to.item *= by
+            to.strides[:] = (0,) * (4 - len(voxels)) + tuple(by * n for n in strides)
             to.adds = adds and name == "g"
         known = (_Array * max(1, len(self.maps)))()
         for to, (t, offset, strides) in zip(known, self.maps, strict=False):
@@ -216,8 +223,93 @@ class Formula:
         J = torch.empty(shape, dtype=torch.complex64, device=x.device)
         if bool((self.outputs[:, 1] < 0).any()):
             J.zero_()
-        self._run(MATRIX, 0, self.contrasts, x.shape[:-1], x=x, J=J)
+        at = 0, self.contrasts, x.shape[:-1]
+        registers = self.program(MATRIX, *at[:2]).sizes[2]
+        if registers <= _most(x.device.type, len(self.tables)):
+            self._run(MATRIX, *at, x=x, J=J)
+            return J
+        # A column at a time, whose program is one that `_read` has looked at.
+        for k, one in enumerate(torch.eye(self.unknowns, device=x.device)):
+            self._run(PRODUCT, *at, x=x, d=one.expand(x.shape), y=J[:, k])
         return J
+
+
+def _single(t: torch.Tensor) -> None:
+    if t.dtype not in (torch.float32, torch.complex64):
+        raise TypeError(f"the kernels take single precision, not {t.dtype}")
+
+
+def _only_near(of: Formula) -> bool:
+    """Whether all there is to give is the nearest row of a table to numbers as they
+    lie, which a step reads itself."""
+    ops = of.table.view(torch.int32)[:, 0]
+    load, part = (_equation.OPERATIONS.index(name) for name in ("load", "part"))
+    return (
+        [getattr(t, "double", False) for t in of.tables] == [True]
+        and len(of.outputs) == 1
+        and int(of.outputs[0, 1]) < 0
+        and int(ops[of.outputs[0, 0]]) == part
+        and bool((ops[of.lists.long()] == load).all())
+    )
+
+
+class Along:
+    """An equation of the numbers that lie along one axis of an image, which takes them
+    last, as a function of images: ``equation(s)``, or ``equation(s, known)`` with
+    ``known`` of the same voxels.  It is read once for every kind of image."""
+
+    def __init__(self, equation) -> None:
+        self.equation, self._read, self._tables = equation, {}, []
+
+    def _formula(self, x: torch.Tensor, known: torch.Tensor | None) -> Formula:
+        key = x.shape, x.dtype, x.device
+        if known is None and key in self._read:
+            return self._read[key]
+        more = () if known is None else (known,)
+        nodes, outputs = _equation.read(lambda s: self.equation(s, *more), x)
+        made = Formula(nodes, outputs, x.shape[-1], 1 + x.is_complex())
+        if nodes.double and not _only_near(made):
+            raise NotImplementedError(
+                "of images in double precision an equation gives which row is nearest"
+            )
+        self._tables = made.tables  # kept with what was made of them for a device
+        if known is None:  # which is taken where it lies
+            self._read[key] = made
+        return made
+
+    def run(
+        self, what: int, x, axis: int, known=None, g=None, onto=None, **images
+    ) -> None:
+        """``x``, ``g`` and ``onto``: contiguous, with the numbers along ``axis``.
+        ``images``: lists of what the outputs are, one after another, each ``(*voxels)``
+        or some of them ahead of the voxels; of a signal those of ``onto`` come first.
+        ``known``: ``(n, *voxels)``."""
+        if not x.numel():
+            return
+        outer, inner = math.prod(x.shape[:axis]), math.prod(x.shape[axis + 1 :])
+        K = x.shape[axis]
+
+        def last(t):  # (outer, K, inner) with K last
+            return t.view(outer, K, inner).movedim(1, -1)
+
+        if known is not None:
+            known = known.view(-1, outer, inner).movedim(0, -1)
+        arrays = {
+            name: [one for t in of for one in t.view(-1, outer, inner)]
+            for name, of in images.items()
+        }
+        if onto is not None:
+            first = onto.view(outer, K, inner).unbind(1)
+            arrays["y"] = [*first, *arrays.get("y", ())]
+        arrays |= {} if g is None else {"g": last(g)}
+        x = last(x)
+        made = self._formula(x, known)
+        registers = made.program(what, 0, made.contrasts).sizes[2]
+        if registers > _most(x.device.type, len(made.tables)):
+            raise NotImplementedError(
+                f"{K} numbers of every voxel are too many for a card: use a basis"
+            )
+        made._run(what, 0, made.contrasts, (outer, inner), x=x, **arrays)
 
 
 class Derivative(LinearOperator):
@@ -379,8 +471,18 @@ def _by_input(device: torch.device) -> bool:
     return device.type == "cuda"
 
 
-def _told(table: _equation.Table, device: torch.device) -> _Table:
+def _told(table, device: torch.device) -> _Table:
     by_input = _by_input(device)
+    if not isinstance(table, _equation.Table):
+        made = _Table(turns_row=0)
+        if isinstance(table, _equation.Taken):
+            of = table.on(device)
+            made.turns_row = of.stride(0)
+        else:
+            of, made.turns_row = table.on(device, by_input)
+        made.turns, made.shape = of.data_ptr(), _equation.SHAPES.index(table.shape)
+        made.rows, made.inputs, made.outputs = table.sizes()
+        return made
     of = table.on(device, by_input)
     _, inputs, outputs = table.sizes()
     apart = [(1, len(of[1])) if by_input else (n, 1) for n in (inputs, outputs)]
@@ -421,8 +523,8 @@ def _start(kind: str):
 
 
 @functools.cache
-def _most(kind: str) -> float:
+def _most(kind: str, tables: int) -> float:
     """Registers of the longest program there are kernels for."""
-    return (
-        math.inf if kind == "cpu" else formula_library(kind).mrlang_cuda_formula_most()
-    )
+    if kind == "cpu":
+        return math.inf
+    return formula_library(kind).mrlang_cuda_formula_most(tables)

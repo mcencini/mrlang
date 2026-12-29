@@ -8,6 +8,11 @@ tolerances. The proof candidate and exact oracle are not an FP32 certificate.
 
 ## Source correspondence (main 163e9e53ccd65f4efde2c223f72a44cd77ca1079)
 
+Since #329 matching is an equation (`_dictionary.py::Dictionary`), and the paths below name code of
+before it: groups are made in `runtime/cones_maker.h`, scaling and bounds are in `runtime/cones.h`,
+the search and the scoring of all atoms in `runtime/cpu/nearest.h` and `runtime/cuda/nearest.h`.
+Images in double precision are scored in it, by the same step.
+
 - `src/mrlang/_dictionary.py::Dictionary` accepts nonempty real/complex
   atoms and optionally their parameter values; image dtype selects single
   or double precision, not a new low-precision public dtype. `_grouped`

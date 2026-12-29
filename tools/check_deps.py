@@ -37,6 +37,7 @@ ALLOWED = {
     ],
     "win": [
         "KERNEL32.dll",
+        "ADVAPI32.dll",  # part of Windows as well; LLVM asks it for random numbers
         "api-ms-win-crt-*.dll",  # the Universal C Runtime, part of Windows
         "libiomp5md.dll",  # torch
         # The Visual C++ runtime, which torch's own libraries need.

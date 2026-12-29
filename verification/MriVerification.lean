@@ -13,6 +13,7 @@ import MriVerification.LocalEdges
 import MriVerification.SolverLastUse
 import MriVerification.ScratchBounds
 import MriVerification.DictionaryRerank
+import MriVerification.LocalityMasks
 
 -- Review trusted axioms explicitly in CI. The guarded commands also reject
 -- a changed assumption set (e.g. sorryAx); do not just grep for "sorry".

@@ -144,10 +144,27 @@ def test_single_transforms(step, shape, axes, edges, monkeypatch):
         return done
 
     assert through(W, x) and through(W.inverse, c) and through(W.inverse.H, x)
-    # The transpose of mirrored edges stays with the steps along one axis.
-    assert through(W.H, c) == (edges == "periodic")
+    assert through(W.H, c)
     assert not any(ran)
     assert torch.equal(x, kept[0]) and torch.equal(c, kept[1])
+
+
+@pytest.mark.parametrize("family", ["haar", "dau2", "db4", "cdf44"])
+@pytest.mark.parametrize("seed", range(6))
+def test_the_transpose_of_mirrored_edges(step, family, seed, monkeypatch):
+    """Of any size: what falls outside a line goes to entries near its ends, which
+    may belong to other blocks."""
+    g = torch.Generator().manual_seed(seed)
+    axes = (1, 2, 3) if seed % 2 else (0, 2)
+    lines = torch.randint(18, 48, (4,), generator=g).tolist()
+    shape = [n if a in axes else 2 for a, n in enumerate(lines[: max(axes) + 1])]
+    W = AnyWavelet(shape, axes, 1 + seed % 3, family, edges="mirror").H
+    c = torch.randn(W.ishape, dtype=torch.complex64, generator=g)
+    want, image = W(c), torch.full(W.oshape, float("nan"), dtype=torch.complex64)
+    with monkeypatch.context() as m:
+        on_a_card(m, mrlang_cuda_wavelet_levels=lambda *a: step(*a[:-1], None))
+        assert W._levels(image, c.clone(), True)
+    assert rel(image, want) < 1e-6
 
 
 OPT = pathlib.Path(

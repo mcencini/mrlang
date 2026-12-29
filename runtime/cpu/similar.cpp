@@ -7,7 +7,7 @@
 // own: no two write to one place, and the sums do not depend on who was first.
 
 #include "../similar.h"
-#include "matrices.h"
+#include "patches.h"
 
 #include <algorithm>
 #include <cstring>
@@ -28,13 +28,6 @@ using mrlang_similar::Similar;
 namespace {
 
 constexpr int64_t ROWS = 8; // of references whose places a thread looks for together
-
-Wide get(const float *from) {
-  Wide a;
-  std::memcpy(&a, from, sizeof a);
-  return a;
-}
-void put(float *to, Wide a) { std::memcpy(to, &a, sizeof a); }
 
 /// d[i] = the sum over rows e and channels, `next` floats apart, of (u[e][i] - w[e][i])^2.
 void squares(const float *const *u, const float *const *w, int rows, int64_t next, int channels,
@@ -88,193 +81,14 @@ struct Ring {
   }
 };
 
-/// The array of one reference: L joint entries of K patches, whose voxels follow one
-/// another in `wide` floats; real parts, then imaginary ones.
-struct Sizes {
-  int L, K, V, wide;
-  explicit Sizes(const Similar &p)
-      : L(p.joint), K(p.K), V(p.voxels()), wide((V + LANES - 1) / LANES * LANES) {}
-  int64_t floats() const { return 2 * half(); }
-  int64_t half() const { return int64_t(L) * K * wide; }
-};
-
-/// The array as a matrix: row i has `parts` pieces of `wide` floats.
-struct Unfolded {
-  int rows, parts;
-  int64_t row, part, half;
-  int wide;
-  Unfolded(const Sizes &s, bool joint)
-      : rows(joint ? s.L : s.K), parts(joint ? s.K : s.L), row(joint ? s.K * s.wide : s.wide),
-        part(joint ? s.wide : s.K * s.wide), half(s.half()), wide(s.wide) {}
-  int even() const { return (rows + 1) & ~1; }
-
-  /// Lane g of G[i, j .. j + J) = row i of A times the conjugate of rows j .. of B.
-  template <int J> void products(const float *A, const float *B, int i, int j, Z *G, int g) const {
-    Wide re[J] = {}, im[J] = {};
-    for (int s = 0; s < parts; ++s) {
-      const float *a = A + i * row + s * part, *b = B + j * row + s * part;
-      for (int v = 0; v < wide; v += LANES) {
-        const Wide x = get(a + v), y = get(a + half + v);
-        for (int r = 0; r < J; ++r) {
-          const Wide u = get(b + r * row + v), w = get(b + r * row + half + v);
-          re[r] += x * u;
-          re[r] += y * w;
-          im[r] += y * u;
-          im[r] -= x * w;
-        }
-      }
-    }
-    for (int r = 0; r < J; ++r) {
-      Z &to = G[i * even() + j + r];
-      for (int v = 0; v < LANES; ++v)
-        to.x[g] += re[r][v], to.y[g] += im[r][v];
-    }
-  }
-
-  /// Lane g of G += A B^H, on and below the diagonal.
-  void products(const float *A, const float *B, Z *G, int g) const {
-    for (int i = 0; i < rows; ++i) {
-      int j = 0;
-      for (; j + 4 <= i + 1; j += 4)
-        products<4>(A, B, i, j, G, g);
-      for (; j <= i; ++j)
-        products<1>(A, B, i, j, G, g);
-    }
-  }
-
-  /// Rows i .. i + I of `to` (+)= lane g of S times `from`.
-  template <int I>
-  void times(const Z *S, int g, const float *from, float *to, int i, bool more) const {
-    float x[I][MAX_K], y[I][MAX_K];
-    for (int r = 0; r < I; ++r)
-      for (int j = 0; j < rows; ++j)
-        x[r][j] = S[(i + r) * even() + j].x[g], y[r][j] = S[(i + r) * even() + j].y[g];
-    for (int s = 0; s < parts; ++s)
-      for (int v = 0; v < wide; v += LANES) {
-        Wide re[I] = {}, im[I] = {};
-        for (int j = 0; j < rows; ++j) {
-          const float *f = from + j * row + s * part + v;
-          const Wide a = get(f), b = get(f + half);
-          for (int r = 0; r < I; ++r) {
-            re[r] += x[r][j] * a;
-            re[r] -= y[r][j] * b;
-            im[r] += x[r][j] * b;
-            im[r] += y[r][j] * a;
-          }
-        }
-        for (int r = 0; r < I; ++r) {
-          float *t = to + (i + r) * row + s * part + v;
-          put(t, more ? get(t) + re[r] : re[r]);
-          put(t + half, more ? get(t + half) + im[r] : im[r]);
-        }
-      }
-  }
-  void times(const Z *S, int g, const float *from, float *to, bool more = false) const {
-    int i = 0;
-    for (; i + 4 <= rows; i += 4)
-      times<4>(S, g, from, to, i, more);
-    for (; i < rows; ++i)
-      times<1>(S, g, from, to, i, more);
-  }
-
-  void mirror(Z *G) const {
-    for (int i = 0; i < rows; ++i)
-      for (int j = 0; j < i; ++j)
-        G[j * even() + i] = conj(G[i * even() + j]);
-  }
-};
-
-/// The two shrinkages of the arrays of up to LANES references.
-struct Shrinkage {
-  const Sizes s;
-  const Unfolded similar, joint;
-  const float t_similar, t_joint;
-  Matrices m[2];
-  std::vector<float> between, second, third;
-
-  Shrinkage(const Similar &p, const Sizes &s)
-      : s(s), similar(s, false), joint(s, true), t_similar(s.K > 1 ? p.t_similar : 0.f),
-        t_joint(s.L > 1 ? p.t_joint : 0.f), m{Matrices(s.K), Matrices(s.L)},
-        between(LANES * s.floats()) {
-    if (p.along)
-      second.resize(LANES * s.floats()), third.resize(s.floats());
-  }
-
-  Z *G(int a) { return m[a].held.data(); }
-  Z *B(int a, const Unfolded &u) { return m[a].Q(u.rows); }
-
-  /// The array of each lane at `x` is replaced.
-  void operator()(float *x, int lanes) {
-    float *from = x, *to = between.data();
-    int a = 0;
-    for (const Unfolded *u : {&similar, &joint}) {
-      const float t = a ? t_joint : t_similar;
-      if (t > 0.f) {
-        std::fill_n(G(a), u->even() * u->even(), Z{});
-        for (int g = 0; g < lanes; ++g)
-          u->products(from + g * s.floats(), from + g * s.floats(), G(a), g);
-        u->mirror(G(a));
-        m[a].solve(u->rows, t, false);
-        for (int g = 0; g < lanes; ++g)
-          u->times(G(a), g, from + g * s.floats(), to + g * s.floats());
-        std::swap(from, to);
-      }
-      ++a;
-    }
-    if (from != x)
-      std::copy_n(from, lanes * s.floats(), x);
-  }
-
-  /// Q = D M^H + M D^H for one unfolding, and from it S D + B M in place of D.
-  void along(int a, const Unfolded &u, float t, const float *M, float *D, int lanes) {
-    std::fill_n(G(a), u.even() * u.even(), Z{});
-    Z *const Q = B(a, u);
-    std::fill_n(Q, u.even() * u.even(), Z{});
-    for (int g = 0; g < lanes; ++g) {
-      const float *const x = M + g * s.floats(), *const d = D + g * s.floats();
-      u.products(x, x, G(a), g);
-      u.products(d, x, Q, g);
-      u.products(x, d, Q, g);
-    }
-    u.mirror(G(a));
-    u.mirror(Q);
-    m[a].solve(u.rows, t, true);
-    for (int g = 0; g < lanes; ++g) {
-      float *const d = D + g * s.floats();
-      u.times(G(a), g, d, third.data());
-      u.times(Q, g, M + g * s.floats(), third.data(), true);
-      std::copy_n(third.data(), s.floats(), d);
-    }
-  }
-
-  /// The derivative at the arrays x along d, which is replaced, or its adjoint.
-  void derivative(const float *x, float *d, int lanes, bool back) {
-    const float *shrunk = x;
-    const auto first = [&](bool only) { // S(M), where the second is taken
-      if (t_similar <= 0.f)
-        return;
-      if (!only)
-        return along(0, similar, t_similar, x, d, lanes);
-      std::fill_n(G(0), similar.even() * similar.even(), Z{});
-      for (int g = 0; g < lanes; ++g)
-        similar.products(x + g * s.floats(), x + g * s.floats(), G(0), g);
-      similar.mirror(G(0));
-      m[0].solve(similar.rows, t_similar, false);
-    };
-    const auto shrink = [&] {
-      if (t_similar <= 0.f)
-        return;
-      for (int g = 0; g < lanes; ++g)
-        similar.times(G(0), g, x + g * s.floats(), between.data() + g * s.floats());
-      shrunk = between.data();
-    };
-    first(back);
-    if (t_joint > 0.f) {
-      shrink(); // S is still in G
-      along(1, joint, t_joint, shrunk, d, lanes);
-    }
-    if (back)
-      first(false);
+/// What is done to the array of a reference: `slopes` has the numbers of these thresholds.
+struct Shrinkage : Steps {
+  std::vector<int> slopes;
+  Shrinkage(const Similar &p, const Sizes &s) : Steps(s) {
+    const float t[2] = {s.K > 1 ? p.t_similar : 0.f, s.L > 1 ? p.t_joint : 0.f};
+    for (int a : {0, 1})
+      if (t[a] > 0.f)
+        lower(a, t[a]), slopes.push_back(a);
   }
 };
 
@@ -286,12 +100,11 @@ struct Cpu {
   Ring x, g, count;
   std::vector<uint16_t> places;
   std::vector<int32_t> rank; // of a displacement: how many are nearer
-  std::vector<float> arrays, points;
   double slopes[2] = {0., 0.};
 
   Cpu(const Similar &p, int threads)
-      : p(p), threads(threads), s(p), nz(p.n[0]), ny(p.n[1]), nx(p.n[2]), ry(p.references(1)),
-        rx(p.references(2)) {
+      : p(p), threads(threads), s(p.joint, p.K, p.voxels()), nz(p.n[0]), ny(p.n[1]), nx(p.n[2]),
+        ry(p.references(1)), rx(p.references(2)) {
     if (!(p.looks_only() && p.like))
       x.make(p.planes(), ny, 2 * p.joint, nx);
     if (p.along)
@@ -305,9 +118,6 @@ struct Cpu {
       for (int o = 0; o < p.displacements(); ++o)
         rank[p.order[o]] = o;
     }
-    arrays.resize(threads * LANES * s.floats());
-    if (p.along)
-      points.resize(threads * LANES * s.floats());
   }
 
   float *counted(int64_t z, int64_t y) {
@@ -533,26 +343,23 @@ struct Cpu {
       for (int t = 0; t < threads; ++t) {
         const int64_t a = from + t * int64_t(LANES);
         const int lanes = static_cast<int>(std::max<int64_t>(0, std::min<int64_t>(LANES, to - a)));
-        float *const arr = arrays.data() + t * LANES * s.floats();
         if (!lanes)
           continue;
         if (!with[t])
           with[t] = std::make_unique<Shrinkage>(p, s);
-        for (int v = 0; v < lanes; ++v)
-          load(p.along ? g : x, z, a + v, found, arr + v * s.floats());
-        if (!p.along) {
-          (*with[t])(arr, lanes);
-          continue;
-        }
-        float *const point = points.data() + t * LANES * s.floats();
-        for (int v = 0; v < lanes; ++v)
-          load(x, z, a + v, found, point + v * s.floats());
-        with[t]->derivative(point, arr, lanes, p.back);
+        const auto of = [&](const Ring &from) {
+          return [&, a](int v, float *to) { load(from, z, a + v, found, to); };
+        };
+        const auto keep = [](int, const float *) {}; // where `made` finds them
+        if (p.along)
+          with[t]->derivative(lanes, p.back, of(x), of(g), keep);
+        else
+          with[t]->run(lanes, of(x), keep);
       }
 #pragma omp for schedule(static, 1)
       for (int t = 0; t < threads; ++t)
         for (int64_t r = from; r < to; ++r)
-          add(arrays.data() + (r - from) * s.floats(), z, r, found, t);
+          add(with[(r - from) / LANES]->made((r - from) % LANES), z, r, found, t);
     }
   }
 
@@ -572,8 +379,8 @@ struct Cpu {
     for (; left < nz; ++left)
       leave(left);
     for (const auto &w : with)
-      for (int a = 0; w && a < 2; ++a)
-        slopes[a] += w->m[a].slope;
+      for (size_t a = 0; w && a < w->all.size(); ++a)
+        slopes[w->slopes[a]] += w->all[a].m.slope;
   }
 };
 
@@ -599,10 +406,10 @@ extern "C" MRLANG_EXPORT const char *mrlang_cpu_similar_refused(const Similar *p
 
 // Bytes of working memory.
 extern "C" MRLANG_EXPORT int64_t mrlang_cpu_similar_room(const Similar *p, int32_t threads) {
-  const Sizes s(*p);
+  const Sizes s(p->joint, p->K, p->voxels());
   const int fields = p->along ? 2 : 1;
   const int64_t plane = p->n[1] * p->n[2];
   return 4 * p->planes() * plane * (fields * 2 * p->joint + !p->counts) +
-         4 * threads * int64_t(LANES) * s.floats() * (p->along ? 4 : 2) +
+         4 * threads * int64_t(LANES + 1) * s.floats() * (p->along ? 3 : 1) +
          (p->places ? 0 : 2 * p->references(1) * p->references(2) * p->K);
 }
