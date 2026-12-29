@@ -348,3 +348,56 @@ def test_nested_tangent_and_reverse(kind, mode, record):
     torch.testing.assert_close(t, along.to(t), atol=5e-5, rtol=3e-4)
     for result, ref in zip((*reverse, *forward), want * 2, strict=True):
         torch.testing.assert_close(result, ref.to(result), atol=5e-5, rtol=3e-4)
+
+
+@pytest.mark.parametrize("build_grad", [True, False])
+@pytest.mark.parametrize("solve_grad", [True, False])
+@pytest.mark.parametrize("vary_weights", [True, False])
+def test_forward_shifted_solve_no_grad(build_grad, solve_grad, vary_weights):
+    # no_grad can surround the operator construction, solve, or both.
+    fw = torch.autograd.forward_ad
+    w = cplx(4, 4, seed=91).requires_grad_()
+    dw = cplx(4, 4, seed=92)
+    b = cplx(2, 4, 4, seed=93).requires_grad_()
+    db = cplx(2, 4, 4, seed=94)
+    denom = w.abs().square() + 0.8
+    change = 2 * (w.conj() * dw).real if vary_weights else 0
+    expected = db / denom - b * (change + 0.15) / denom.square()
+    with fw.dual_level():
+        weights = fw.make_dual(w, dw) if vary_weights else w.detach()
+        with torch.set_grad_enabled(build_grad):
+            normal = mr.Diagonal(weights).N
+        rhs = fw.make_dual(b, db)
+        shift = fw.make_dual(torch.tensor(0.8), torch.tensor(0.15))
+        with torch.set_grad_enabled(solve_grad):
+            x = mr.cg(normal, rhs, lam=shift, iters=60, check=1, tol=1e-7)
+        primal, tangent = fw.unpack_dual(x)
+        assert primal.requires_grad == solve_grad
+        if not solve_grad:
+            assert not tangent.requires_grad
+        torch.testing.assert_close(primal, b / denom, atol=2e-5, rtol=2e-5)
+        torch.testing.assert_close(tangent, expected, atol=4e-5, rtol=4e-5)
+
+
+def test_packed_tangent_checks_under_no_grad():
+    fw = torch.autograd.forward_ad
+    with fw.dual_level(), torch.no_grad():
+        w = torch.tensor([1, 2 + 1j, 3])
+        dual = fw.make_dual(w, torch.tensor([1j, 0, 0]))
+        with pytest.raises(ValueError, match="real diagonal"):
+            mr.Mix(dual, (2,), packed=True)
+
+
+def test_finite_weight_tangent_constructed_inside_no_grad():
+    fw = torch.autograd.forward_ad
+    w = torch.arange(1.0, 7.0, requires_grad=True)
+    b = cplx(6, seed=83)
+    with fw.dual_level():
+        dual = fw.make_dual(w, torch.ones_like(w))
+        expected = mr.cg_steps(mr.Diagonal(dual), b, iters=2)
+        with torch.no_grad():
+            x = mr.cg_steps(mr.Diagonal(dual), b, iters=2)
+        assert not x.requires_grad
+        torch.testing.assert_close(
+            fw.unpack_dual(x).tangent, fw.unpack_dual(expected).tangent
+        )

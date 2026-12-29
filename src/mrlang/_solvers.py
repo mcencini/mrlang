@@ -158,6 +158,28 @@ def cg(
     These derivatives assume converged solves. Other trainable operators,
     callable normals and unshifted systems support first derivatives only.
     """
+    # no_grad does not disable forward AD. Use the same implicit tangent
+    # rule, dropping any reverse graph before returning to the caller.
+    fw = torch.autograd.forward_ad
+    if (
+        not torch.is_grad_enabled()
+        and fw._current_level >= 0
+        and fw._is_fwd_grad_enabled()
+        and isinstance(normal, LinearOperator)
+    ):
+        with torch.enable_grad():
+            result = cg(
+                normal,
+                b,
+                lam=lam,
+                x0=x0,
+                iters=iters,
+                tol=tol,
+                check=check,
+                precond=precond,
+                device=device,
+            )
+        return result.clone()
     given = plain(lam)
     tol = _above_rounding(tol, b, 1.0 if given else _NOISE)
     moves = torch.is_grad_enabled() and _moves(normal)
