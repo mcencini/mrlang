@@ -4466,6 +4466,8 @@ struct Any {
 
 		room.processors = (double)processors();
 		room.tile = [](int64_t P, int axis) { return (int64_t)((2 == axis) ? row_tile_of((unsigned)P) : tile_of((unsigned)P)); };
+		room.most = MRLANG_LINES_MOST;
+		room.rows = MRLANG_ANY_MOST;
 
 		if ((cudaSuccess == cudaGetDevice(&device)) && (cudaSuccess == cudaDeviceGetAttribute(&bytes, cudaDevAttrReservedSharedMemoryPerBlock, device)))
 			room.reserved = (double)bytes;

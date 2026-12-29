@@ -502,7 +502,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/repo/src"
           cp -r src/tests "$RUNNER_TEMP/repo/src/tests"
           cp -r runtime third_party tools "$RUNNER_TEMP/repo/"
-          cd "$RUNNER_TEMP/repo/src/tests" && python -m pytest -q -rs -p no:cacheprovider \
+          cd "$RUNNER_TEMP/repo/src/tests" && python -m pytest -q -rs --durations=20 -p no:cacheprovider \
             $(ls test_*.py | awk 'NR % 4 == ${{ matrix.part }}')
 
   # The same wheel in a bare container: no compiler, no system OpenMP.
@@ -536,7 +536,7 @@ jobs:
           pip install "$(ls dist/mrlang-*.whl)[cuda]" dist/mrlang_cuda*.whl
           cd /tmp && python check_wheel.py
           pip install numpy pytest
-          cd /tmp/repo/src/tests && python -m pytest -q -rs -p no:cacheprovider \
+          cd /tmp/repo/src/tests && python -m pytest -q -rs --durations=20 -p no:cacheprovider \
             $(ls test_*.py | awk 'NR % 4 == ${{ matrix.part }}')
 
   # macOS (Apple silicon): the whole wheel is cross-built on x86-64 Linux, then
@@ -630,5 +630,5 @@ jobs:
           mkdir -p "$RUNNER_TEMP/repo/src"
           cp -r src/tests "$RUNNER_TEMP/repo/src/tests"
           cp -r runtime third_party tools "$RUNNER_TEMP/repo/"
-          cd "$RUNNER_TEMP/repo/src/tests" && python -u -m pytest -v -rs --tb=short -p no:cacheprovider -o faulthandler_timeout=900 \
+          cd "$RUNNER_TEMP/repo/src/tests" && python -u -m pytest -v -rs --durations=20 --tb=short -p no:cacheprovider -o faulthandler_timeout=900 \
             $(ls test_*.py | awk 'NR % 6 == ${{ matrix.part }}')
