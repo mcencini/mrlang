@@ -12,9 +12,29 @@ from statistics import mean, median
 from bench.schedule_evaluation import report
 from bench.schedule_experiment import _mad
 from bench.schedule_rank import Product, cross_fit
+from bench.schedule_regret import _median
 from bench.schedule_reliable import picks
 from bench.schedule_score import DATA
 from bench.schedule_way_score import identity, prepare
+
+
+def trial_vectors(trials):
+    """Three paired timings per name. The first entry is the baseline."""
+    if not 1 <= len(trials) <= 3 or any(len(v) != 3 for v in trials.values()):
+        raise ValueError("need up to three names with three paired trials")
+    centers = {k: _median(list(v)) for k, v in trials.items()}
+    default = next(iter(trials))
+    base = trials[default]
+    vectors = {}
+    for name, v in trials.items():
+        ratios = [math.log(t / b) for t, b in zip(v, base, strict=True)]
+        vectors[name] = dict(
+            raw=math.log(centers[name] / centers[default]),
+            paired=median(ratios),
+            scatter=_mad(ratios),
+            floor=math.log(min(v) / min(base)),
+        )
+    return vectors
 
 
 def example(product, start, structure=True):
@@ -25,17 +45,9 @@ def example(product, start, structure=True):
     later = {k: values[k][:start] + values[k][start + 3 :] for k in keep}
     if any(len(v) < 2 for v in later.values()):
         raise ValueError("need independent calibration rounds")
-    base = trials[keep[0]]
-    vectors = {}
-    for name, v in trials.items():
-        ratios = [math.log(t / b) for t, b in zip(v, base, strict=True)]
-        vectors[name] = dict(
-            raw=math.log(median(v) / median(base)),
-            paired=median(ratios),
-            scatter=_mad(ratios),
-            floor=math.log(min(v) / min(base)),
-        )
-        if structure:
+    vectors = trial_vectors(trials)
+    if structure:
+        for name in keep:
             vectors[name].update(product.vectors[name])
     return Product(dict(evaluation_ms=later), product.group, vectors)
 

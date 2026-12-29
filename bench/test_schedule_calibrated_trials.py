@@ -21,6 +21,18 @@ def synthetic(offset=0):
 
 
 class Calibrated(unittest.TestCase):
+    def test_trial_vectors_use_first_name(self):
+        trials = {"z": [2, 4, 8], "a": [1, 2, 4]}
+        vectors = experiment.trial_vectors(trials)
+        self.assertEqual(set(vectors["z"].values()), {0})
+        self.assertEqual(vectors["a"]["scatter"], 0)
+        for k in ("raw", "paired", "floor"):
+            self.assertAlmostEqual(vectors["a"][k], -0.69314718056)
+        with self.assertRaises(ValueError):
+            experiment.trial_vectors({"x": [1, 0, 1]})
+        with self.assertRaises(ValueError):
+            experiment.trial_vectors({"x": [1, 2]})
+
     def test_features_use_only_selected_window(self):
         p = synthetic()[0]
         default = p.row["selected"]
