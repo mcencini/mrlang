@@ -1326,10 +1326,28 @@ class Matrices(_Weighted):
                 f"{self.ishape} and over the {over} before it"
             )
         self._keep_weights(weights.contiguous(), weights.shape)
+        self._keep_live(weights)
         self.oshape = (
             *self.ishape[:axis],
             weights.shape[over],
             *self.ishape[axis + 1 :],
+        )
+
+    def _apply_live(self, x, adjoint):
+        return self._weighted(x, adjoint, self._live)
+
+    def _weighted(self, x, adjoint, w):
+        if adjoint:
+            w = w.transpose(self.over, self.over + 1).conj()
+        # The matrix shares axes immediately before the contraction and
+        # at the very end. All remaining image axes broadcast independently.
+        axes = list(range(x.ndim))
+        out = x.ndim
+        a = self.axis
+        before = axes[a - self.over : a]
+        after = axes[x.ndim - (w.ndim - self.over - 2) :]
+        return torch.einsum(
+            w, [*before, out, a, *after], x, axes, [*axes[:a], out, *axes[a + 1 :]]
         )
 
     def _emit(self, e: Emitter) -> str:

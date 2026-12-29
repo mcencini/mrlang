@@ -159,3 +159,32 @@ def test_batched_mix_shared_curvature(varying, real):
     got = products(w, b, torch.tensor(0.8), False)
     for result, ref in zip(got, want, strict=True):
         torch.testing.assert_close(result, ref.to(result), atol=2e-5, rtol=2e-4)
+
+
+@pytest.mark.parametrize("varying", [True, False])
+def test_matrices_mixed_curvature(varying):
+    from mrlang._linop import Matrices
+
+    shape = (2, 2, 3, 2, 4)
+    w = cplx(2, 5, 3, *((4,) if varying else ()), seed=24) / 3
+    b = cplx(*shape, seed=25)
+    dw = cplx(*w.shape, seed=26)
+
+    def products(matrix, rhs, dense):
+        matrix.requires_grad_()
+        rhs.requires_grad_()
+        if dense:
+            m = matrix.movedim(-1, 1) if varying else matrix[:, None]
+            K = m.mH @ m + 0.8 * torch.eye(3, dtype=m.dtype)
+            data = rhs.permute(0, 1, 4, 2, 3)
+            x = torch.linalg.solve(K, data).permute(0, 1, 3, 4, 2)
+        else:
+            A = Matrices(matrix, shape, axis=2, over=1)
+            x = mr.cg(A.N, rhs, lam=0.8, iters=50, check=1, tol=1e-7)
+        g = torch.autograd.grad(x.abs().square().mean(), matrix, create_graph=True)[0]
+        return x, g, *torch.autograd.grad((g.conj() * dw).real.sum(), (matrix, rhs))
+
+    want = products(w.cdouble(), b.cdouble(), True)
+    got = products(w, b, False)
+    for result, ref in zip(got, want, strict=True):
+        torch.testing.assert_close(result, ref.to(result), atol=2e-5, rtol=2e-4)
