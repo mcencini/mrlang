@@ -322,6 +322,22 @@ template <class W> struct Assign {
   template <class S> MRLANG_HD void operator()(int64_t i, S *) const { out[i] = w(i); }
 };
 
+/// The same, and at once what moves on from there: ahead = a out + b old, where `old`
+/// may be the memory of either.
+template <class W> struct Further {
+  static constexpr int In = 0, Out = 0;
+  W w;
+  cx *out;
+  const cx *old;
+  cx *ahead;
+  real a, b;
+  template <class S> MRLANG_HD void operator()(int64_t i, S *) const {
+    const cx made = w(i), before = old[i];
+    out[i] = made;
+    ahead[i] = a * made + b * before;
+  }
+};
+
 /// The parts of z stay where those of p are above zero: the derivative of Clamp,
 /// from what that returned.
 struct Mask {
@@ -556,6 +572,10 @@ public:
   }
   void mask(void *z, void *p, int64_t n) { run(Mask{c(z), c(p)}, n); }
   template <class W> void assign(W w, void *out, int64_t n) { run(Assign<W>{w, c(out)}, n); }
+  template <class W>
+  void further(W w, void *out, const void *old, void *ahead, double a, double b, int64_t n) {
+    run(Further<W>{w, c(out), static_cast<const cx *>(old), c(ahead), real(a), real(b)}, n);
+  }
 };
 
 } // namespace mrlang_solvers

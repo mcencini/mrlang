@@ -7,7 +7,7 @@ import card_on_host
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _infimal, _native
+from mrlang import _infimal, _native, _tape
 from mrlang._runtime import solver_library
 from test_algebra import cplx, rel
 from test_infimal import pairs
@@ -42,7 +42,10 @@ def card(library, monkeypatch):
 
         return call
 
-    solvers = {"mrlang_cpu_layer": on_card("layer")}
+    solvers = {
+        "mrlang_cpu_layer": on_card("layer"),
+        "mrlang_cpu_lanczos": solver_library("cpu").mrlang_cpu_lanczos,
+    }
 
     def run(solve):
         with monkeypatch.context() as patch, torch.no_grad():
@@ -104,6 +107,22 @@ def test_bounds(card, solver, which):
 
     got, want = card(solve), solve()
     assert rel(got, want) < 1e-6 and rel(want, b) > 0.1
+
+
+@pytest.mark.parametrize("prior", ["TotalVariation", "TotalGeneralizedVariation"])
+def test_sums_with_a_second_result(card, monkeypatch, prior):
+    """An image and its extrapolation from the last one, made in one pass."""
+    size = 9, 14, 12
+    maps, mask = cplx(3, *size, seed=1), cplx(*size, seed=2).real > 0
+    b = mr.Sense(maps, mask=mask).N(cplx(*size, seed=3))
+
+    def solve():  # with a plan of its own
+        N = mr.Sense(maps, mask=mask).N
+        return mr.pridu(N, b, getattr(P, prior)((-3, -2, -1), 0.05), step=0.9, iters=7)
+
+    want = solve()
+    monkeypatch.setattr(_tape, "_on_card", lambda device: True)
+    assert rel(card(solve), want) < 2e-6 and rel(want, b) > 0.1
 
 
 def test_a_series_of_different_operators(card):

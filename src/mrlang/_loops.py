@@ -144,7 +144,7 @@ def cg(
     made = step.add(SOLVE, (given[-1],), 0, (1.0, 0), 0, shape, False)
     if started:
         step.start(given[0][-1])
-    inputs = step.finish((made,), (), -1)
+    inputs = step.finish((made,), (), -1, False)
     run = step.forward(
         None, (True,) * len(inputs), (True,)
     )  # b and x0 are r and x already
@@ -203,7 +203,7 @@ def gradient_steps(
         made = add(STEP, ((1.0, -1, w),), 0, (1.0, shrink)), x
         if restart:
             step.square(((1.0, -1, made[0]), (-1.0, -1, x)), 2, LATER)
-    step.finish(made, (), -1)
+    step.finish(made, (), -1, False)
     run = step.repeated((x, z), False, (), False, False)
     lengths, shrinks = (tuple(float(s[k]) for s in steps) for k in (0, 1))
     momentum = () if leaps else tuple(map(float, pqr))
@@ -253,7 +253,9 @@ def applied(prior, v: torch.Tensor, step: float) -> torch.Tensor | None:
     one = _call.extension().Step()
     x = one.array(shape)
     one.proximal(0, whole or (), ())
-    one.finish((one.add(STEP, ((1.0, -1, x),), 0, (1.0, 0), 0, shape, False),), (), -1)
+    one.finish(
+        (one.add(STEP, ((1.0, -1, x),), 0, (1.0, 0), 0, shape, False),), (), -1, False
+    )
     run = one.forward(None, (True,), (True,))
     run.set((float(step),), 1.0)
     launched("prox", pool, Loop(pool, run, _native._Program(), prox))

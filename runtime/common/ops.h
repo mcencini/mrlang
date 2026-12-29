@@ -67,7 +67,7 @@ constexpr int64_t REFRESH = 10;
 
 enum OpKind : int32_t {
   RUN = 0,     // out = A in
-  SUM = 1,     // out = sum_i c_i in_i
+  SUM = 1,     // out = sum_i c_i in_i, and with `dual` that = t out + ratio (buffer `split`)
   SHRINK = 2,  // w = sum_i c_i in_i;  out = w shrunk by t;  dual = w - out
   CLAMP = 3,   // out = the parts of in that are above zero
   TANGENT = 4, // out = the derivative of a shrinkage by t applied to out, or with `part`
