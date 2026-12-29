@@ -140,11 +140,14 @@ struct Shared {
     if (bytes + voxel > most)
       return;
     wide = evenly(a.V, bytes + voxel > enough ? 1 : (enough - bytes) / voxel);
-    held = bytes, bytes += wide * voxel;
+    held = round_up<LINE>(bytes), bytes = held + wide * voxel;
   }
 
   static constexpr size_t LINE = 128;
-  MRLANG_HD static constexpr size_t whole_16(size_t n) { return (n + 15) & ~size_t(15); }
+  template <size_t N> MRLANG_HD static constexpr size_t round_up(size_t n) {
+    return (n + N - 1) / N * N;
+  }
+  MRLANG_HD static constexpr size_t whole_16(size_t n) { return round_up<16>(n); }
 
   /// As many of V voxels at a time as fit, but no more than the same number of pieces needs:
   /// what a last piece has too much is worked on as well.
@@ -163,11 +166,10 @@ struct Shared {
       at += whole_16(size);
       return here;
     };
-    // The matrices come before all that is short, so that rows of 16 or 32 numbers begin where
+    // The arrays come before all that is short, so that rows of 16 or 32 numbers begin where
     // lines of 128 bytes do, and a warp that reads one asks for no line more than it fills.
     take(own);
-    if (a.many(LOWER))
-      at = (at + LINE - 1) / LINE * LINE;
+    at = round_up<LINE>(at);
     int n = 0, before = 0;
     const int lowers = a.many(LOWER);
     bool share = false; // the columns of an entry
@@ -187,6 +189,7 @@ struct Shared {
     G = take(fields * n * n * sizeof(cx));
     vectors = take(size_t(n) * n * sizeof(cx));
     after = at;
+    held = take(fields * a.K * deep * wide * sizeof(cx));
     parts = take(share ? fields * threads * sizeof(cx) : 0);
     solving = n ? (6 * n + 4) * sizeof(float) : 0;
     line = take(solving);
@@ -194,7 +197,6 @@ struct Shared {
     steps = take(threads ? a.count * sizeof(Step) : 0);
     matrices = take(numbers * sizeof(float));
     sums = take(a.many(SOFTEN) && deep < a.L ? fields * a.K * a.V * sizeof(float) : 0);
-    held = take(fields * a.K * deep * wide * sizeof(cx));
     bytes = at;
   }
 
@@ -422,15 +424,23 @@ template <int KIND, int DOES, class Where> struct Steps {
     if (is(i, TURN)) {
       const float *const M = Shared::there<const float>(s.matrices) + q.matrix;
       const int side = q.side, stride = q.stride;
-      const bool across = q.back != back;
-      lines<4>(side, stride, x, d, [&](int r, int at, cx &y, cx &z) {
-        const float *const row = across ? M + r : M + r * side;
-        const int next = across ? side : 1;
-        if (x)
-          y = product(side, row, next, X() + at, stride);
-        if (along && d)
-          z = product(side, row, next, D() + at, stride);
-      });
+      // A loop of its own where the numbers of a row lie one after the other: a step that is not
+      // known when compiled is one addition more for every product.
+      const auto turned = [&](auto across) {
+        constexpr bool ACROSS = decltype(across)::value;
+        const int next = ACROSS ? side : 1;
+        lines<4>(side, stride, x, d, [&](int r, int at, cx &y, cx &z) {
+          const float *const row = ACROSS ? M + r : M + r * side;
+          if (x)
+            y = product(side, row, next, X() + at, stride);
+          if (along && d)
+            z = product(side, row, next, D() + at, stride);
+        });
+      };
+      if (q.back != back)
+        turned(std::true_type{});
+      else
+        turned(std::false_type{});
     } else if (is(i, LOWER)) {
       const int k = q.along_L ? L : K, n = (k + 1) & ~1;
       const int stride = q.along_L ? s.wide : s.deep * s.wide;
