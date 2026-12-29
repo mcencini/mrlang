@@ -1,20 +1,25 @@
 // What is done to groups of patches of an image (docs/design/steps-on-patches.md), on cards:
 // ../cpu/patches.h.  A thread block takes a group.  Its array, L entries of K patches of V
-// voxels, is read some voxels at a time, once for each step and once for the result, so that
-// shared memory holds the small matrices and those voxels only.
+// voxels, is in shared memory with the small matrices, where it fits.  Else it is read in
+// pieces, once for each step that asks for sums over all of it and once for the result: some
+// voxels at a time where no step turns the patches, and one joint entry at a time where none
+// lowers singular values along them.
 //
 // Where the groups lie, and how they go back, is said by a type `Where`:
 //
 //   column(c)    voxel c % V of patch c / V, which has
 //     x(i), d(i)       joint entry i, and that of what a derivative is along
+//     takes(i, others) whether joint entry i goes back by put(i, y, others)
 //     put(i, y, others)  takes the result, or with `others` what goes to entries that are
 //                      given elsewhere
-//     given()          whether put takes anything without `others`
+//     given()          `takes(i, false)`, where it is the same for all i
 //   others       when that is done: NEVER, or once each voxel held has its own result, or once
 //                all have
+//   own(rows)    bytes of shared memory, from its beginning on
 
 #pragma once
 
+#include "../block_transform.h"
 #include "../low_rank_everywhere.h"
 #include "matrices.h"
 
@@ -33,77 +38,128 @@ enum Others { NEVER, WITH_EACH, AFTER_ALL };
 /// Few rows: every thread sums the products of its own columns.
 constexpr int FEW = 8;
 
-/// a[i] of an array of a kernel's own copy: asked for by a number that is not known here, all
-/// of the array would lie on the thread's stack, in the card's memory.
-template <class T, int N> MRLANG_HD constexpr T one_of(const T (&a)[N], int i) {
-  T value = a[0];
-  EVERY(q, 1, N)
-    value = i == q ? a[q] : value;
-  return value;
-}
+/// LOWER: the singular values, by t, of the array unfolded along the patches or the joint
+/// entries.  TURN: by a real matrix along an axis of the patches, or by its transpose.
+/// SOFTEN: the size of the numbers, that of all joint entries of a voxel together, by t.
+enum What { LOWER = 1, TURN = 2, SOFTEN = 4 };
 
-/// The steps, each of which lowers the singular values for one way to unfold the array.
-struct List {
-  static constexpr int MOST = 2;
-  int K, L, V, count = 0;
-  bool along_L[MOST] = {};
-  float t[MOST] = {};
-  MRLANG_HD constexpr List(int K, int L, int V) : K(K), L(L), V(V) {}
-  MRLANG_HD constexpr void lower(bool over_L, float by) {
-    along_L[count] = over_L, t[count++] = by;
-  }
-  MRLANG_HD constexpr int rows(int a) const { return one_of(along_L, a) ? L : K; }
-  MRLANG_HD constexpr int even(int a) const { return (rows(a) + 1) & ~1; }
+struct Step {
+  int what = 0;
+  bool along_L = false;     // LOWER
+  float t = 0.f;            // LOWER, SOFTEN
+  int slope = 0;            // and the number of its derivative for t
+  int side = 0, stride = 0; // TURN: the axis, in voxels
+  int matrix = 0;           // where its numbers begin
+  bool back = false;
+  int S = -1, B = -1; // LOWER: where its matrices are kept; -1: where they are worked on
 };
 
-/// What a thread block holds in shared memory: what is the caller's own, partial sums, the
-/// matrices of steps that are done, those of the one under way, and voxels of the array.
-/// A single step has the voxels where its eigenvectors are at other times.
-struct Shared {
-  int wide = 0; // voxels of a patch at a time; 0: not even one fits
-  int S[List::MOST] = {}, B[List::MOST] = {}; // -1: in the matrices under way
-  size_t parts = 0, line = 0, G = 0, vectors = 0, held = 0, bytes = 0;
+struct List {
+  static constexpr int MOST = 2 * MAX_AXES + 1, SLOPES = 2;
+  int K, L, V, count = 0;
+  Step step[MOST] = {};
+  MRLANG_HD constexpr List(int K, int L, int V) : K(K), L(L), V(V) {}
+  MRLANG_HD constexpr void lower(bool along_L, float t, int slope = 0) {
+    Step &a = step[count++];
+    a.what = LOWER, a.along_L = along_L, a.t = t, a.slope = slope;
+  }
+  MRLANG_HD constexpr void turn(int side, int stride, int matrix, bool back) {
+    Step &a = step[count++];
+    a.what = TURN, a.side = side, a.stride = stride, a.matrix = matrix, a.back = back;
+  }
+  MRLANG_HD constexpr void soften(float t) { step[count].what = SOFTEN, step[count++].t = t; }
+  MRLANG_HD constexpr int rows(int a) const { return step[a].along_L ? L : K; }
+  MRLANG_HD constexpr int many(int what) const {
+    int n = 0;
+    for (int i = 0; i < count; ++i)
+      n += (step[i].what & what) != 0;
+    return n;
+  }
+};
 
-  MRLANG_HD constexpr Shared(const List &a, int kind, int own_bytes, int threads, size_t enough,
-                             size_t most) {
-    const bool along = kind != STEP;
-    size_t at = (size_t(own_bytes) + 7) & ~size_t(7);
-    const auto take = [&](size_t size) {
-      const size_t here = at;
-      at += size;
-      return here;
-    };
-    int n = 2;
-    bool share = false; // the columns of an entry
-    for (int i = 0; i < a.count; ++i) {
-      const bool later = i + 1 < a.count, earlier = i > 0;
-      const size_t size = size_t(a.even(i)) * a.even(i) * sizeof(cx);
-      S[i] = later || (kind == BACK && earlier) ? int(take(size)) : -1;
-      B[i] = (kind == ALONG && later) || (kind == BACK && earlier) ? int(take(size)) : -1;
-      n = a.even(i) > n ? a.even(i) : n;
-      share |= threads >= a.rows(i) * (a.rows(i) + 1);
+/// What a thread block holds in shared memory: what is the caller's own, the steps with the
+/// numbers of their matrices, partial sums, the matrices of steps that are done, those of the
+/// one under way, sums over joint entries, and the array or a piece of it.
+struct Shared {
+  int wide = 0, deep = 0; // voxels of a patch and joint entries at a time; 0: not even one fits
+  bool whole = false;     // the array stays there from step to step
+  size_t steps = 0, matrices = 0, parts = 0, line = 0, G = 0, vectors = 0, sums = 0, held = 0;
+  size_t bytes = 0;
+
+  /// `enough`: that leaves room for other thread blocks; `most`: that there is.  Says in `a`
+  /// where the matrices are kept.  `numbers`: of the matrices that turn.
+  MRLANG_HD constexpr Shared(List &a, int kind, int own, int threads, size_t enough, size_t most,
+                             int numbers = 0) {
+    const bool turned = a.many(TURN | SOFTEN);
+    if (turned || a.many(LOWER) > 1) {
+      whole = true, wide = a.V, deep = a.L;
+      lay_out(a, kind, own, threads, numbers);
+      if (bytes <= (turned ? most : enough))
+        return;
+      whole = false;
     }
-    parts = take(share ? (along ? 2 : 1) * threads * sizeof(cx) : 0);
-    line = take((6 * n + 4) * sizeof(float));
-    G = take((along ? 2 : 1) * size_t(n) * n * sizeof(cx));
-    vectors = held = take(size_t(n) * n * sizeof(cx));
-    bytes = at;
-    if (at > most)
+    wide = turned ? a.V : 0, deep = turned ? 1 : a.L;
+    lay_out(a, kind, own, threads, numbers);
+    if (turned) {
+      if (bytes > most || a.many(LOWER))
+        wide = 0;
       return;
-    const size_t voxel = (along ? 2 : 1) * size_t(a.count > 1 ? 2 : 1) * a.K * a.L * sizeof(cx);
+    }
+    if (bytes > most)
+      return;
+    // A single step has the voxels where its eigenvectors are at other times.
+    const size_t voxel = size_t(kind == STEP ? 1 : 2) * a.K * a.L * sizeof(cx);
     if (a.count == 1)
-      wide = least(a.V, (at - held) / voxel);
-    if (wide)
+      wide = least(a.V, (bytes - vectors) / voxel);
+    if (wide) {
+      held = vectors;
       return;
-    held = at;
-    if (at + voxel > most)
+    }
+    if (bytes + voxel > most)
       return;
-    wide = least(a.V, at + voxel > enough ? 1 : (enough - at) / voxel);
-    bytes = at + wide * voxel;
+    wide = least(a.V, bytes + voxel > enough ? 1 : (enough - bytes) / voxel);
+    bytes += wide * voxel;
   }
 
   MRLANG_HD static constexpr int least(int most, size_t fit) {
     return fit < size_t(most) ? int(fit) : most;
+  }
+
+  MRLANG_HD constexpr void lay_out(List &a, int kind, int own, int threads, int numbers) {
+    const size_t fields = kind == STEP ? 1 : 2;
+    size_t at = 0;
+    const auto take = [&](size_t size) {
+      const size_t here = at;
+      at += (size + 7) & ~size_t(7);
+      return here;
+    };
+    take(own);
+    // Of the few kernels that have no list there, all numbers are known when compiled.
+    steps = take(threads ? a.count * sizeof(Step) : 0);
+    matrices = take(numbers * sizeof(float));
+    int n = 0, before = 0;
+    const int lowers = a.many(LOWER);
+    bool share = false; // the columns of an entry
+    for (int i = 0; i < a.count; ++i) {
+      Step &q = a.step[i];
+      if (q.what != LOWER)
+        continue;
+      const int rows = a.rows(i), even = (rows + 1) & ~1;
+      const size_t size = size_t(even) * even * sizeof(cx);
+      const bool earlier = before++ > 0, later = before < lowers;
+      const bool keep = kind == BACK ? lowers > 1 : later && !whole;
+      q.S = keep ? int(take(size)) : -1;
+      q.B = keep && (kind == ALONG || (kind == BACK && earlier)) ? int(take(size)) : -1;
+      n = even > n ? even : n;
+      share |= threads >= rows * (rows + 1);
+    }
+    parts = take(share ? fields * threads * sizeof(cx) : 0);
+    line = take(n ? (6 * n + 4) * sizeof(float) : 0);
+    G = take(fields * n * n * sizeof(cx));
+    vectors = take(size_t(n) * n * sizeof(cx));
+    sums = take(a.many(SOFTEN) && deep < a.L ? fields * a.K * a.V * sizeof(float) : 0);
+    held = take(fields * a.K * deep * wide * sizeof(cx));
+    bytes = at;
   }
 
   __device__ __forceinline__ static char *base() { return reinterpret_cast<char *>(scratch); }
@@ -126,7 +182,7 @@ struct Shared {
 
 } // namespace
 
-/// Some voxels of the array as a matrix, a row for each patch or for each joint entry.
+/// The piece that is held as a matrix, a row for each patch or for each joint entry.
 struct View {
   int K, L, wide;
   bool along_L;
@@ -143,77 +199,194 @@ __device__ __forceinline__ void pair(int e, int &i, int &j) {
   i = (int(sqrtf(8.f * e + 1.f)) - 1) / 2, j = e - i * (i + 1) / 2;
 }
 
-template <int KIND, class Where> struct Steps {
-  const List &a;
+/// The list goes into shared memory: a kernel's own copy, asked for by a number that is not
+/// known when compiled, would lie on the stack.
+#define SHARE_STEPS(a, s)                                                                          \
+  do {                                                                                             \
+    for (int i = threadIdx.x; i < (a).count; i += blockDim.x)                                      \
+      reinterpret_cast<Step *>((s).base() + (s).steps)[i] = (a).step[i];                           \
+    __syncthreads();                                                                               \
+  } while (0)
+
+/// `DOES`: what the steps do, which decides what the kernel has code for.
+template <int KIND, int DOES, class Where> struct Steps {
+  const int K, L, V, count;
   const Shared &s;
   const Where &where;
-  double *const slope;
+  double *const slope; // List::SLOPES of them
   const Threads team;
-  static constexpr bool along = KIND != STEP;
+  const Step *const step;
+  static constexpr bool along = KIND != STEP, lowers = DOES & LOWER, turns = DOES & TURN;
+  static constexpr bool softens = DOES & SOFTEN;
 
   __device__ __forceinline__ Steps(const List &a, const Shared &s, const Where &where,
                                    double *slope)
-      : a(a), s(s), where(where), slope(slope), team() {}
+      : K(a.K), L(a.L), V(a.V), count(a.count), s(s), where(where), slope(slope), team(),
+        step(reinterpret_cast<const Step *>(s.base() + s.steps)) {}
 
+  /// The piece of the array, and that of what a derivative is along.
+  __device__ __forceinline__ cx *X() const { return reinterpret_cast<cx *>(s.base() + s.held); }
+  __device__ __forceinline__ cx *D() const { return X() + size(); }
+  __device__ __forceinline__ int size() const { return K * s.deep * s.wide; }
+  /// Sums over the joint entries where they come one at a time; then the weights.
+  __device__ __forceinline__ float *sums(int field) const {
+    return reinterpret_cast<float *>(s.base() + s.sums) + field * K * V;
+  }
   __device__ __forceinline__ View view(int i) const {
-    return View{a.K, a.L, s.wide, i < 0 || one_of(a.along_L, i)};
+    return View{K, s.deep, s.wide, i < 0 || step[i].along_L};
   }
-  __device__ __forceinline__ cx *held(int field) const {
-    return reinterpret_cast<cx *>(s.base() + s.held) + field * a.K * a.L * s.wide;
+  __device__ __forceinline__ bool is(int i, int what) const {
+    return (DOES & what) && (DOES == what || step[i].what == what);
   }
-  __device__ __forceinline__ cx *kept(int at) const {
-    return reinterpret_cast<cx *>(s.base() + at);
+  /// Whether it asks for sums over all pieces.
+  __device__ __forceinline__ bool sums_up(int i) const {
+    return is(i, LOWER) || (is(i, SOFTEN) && s.deep < L);
   }
-  // Voxels of the array, and of what a derivative is along; and what the first of two
-  // steps makes of them.
-  __device__ __forceinline__ cx *M() const { return held(0); }
-  __device__ __forceinline__ cx *D() const { return held(1); }
-  __device__ __forceinline__ cx *N() const { return held(along ? 2 : 1); }
-  __device__ __forceinline__ cx *E() const { return held(3); }
+  __device__ __forceinline__ const cx *matrix(int at, const cx *under_way) const {
+    return at < 0 ? under_way : reinterpret_cast<const cx *>(s.base() + at);
+  }
+  __device__ __forceinline__ const cx *S(int i, int n) const {
+    return matrix(step[i].S, s.work(n).G);
+  }
+  __device__ __forceinline__ const cx *B(int i, int n) const {
+    return matrix(step[i].B, s.second(n));
+  }
+  __device__ __forceinline__ void add_slope(int i, double part) const {
+    const int which = step[i].slope;
+    EVERY(q, 0, List::SLOPES)
+      slope[q] += q == which ? part : 0.;
+  }
 
-  /// f(e, patch, joint entry, voxel) for every entry held, voxels from v on.
+  /// f(e, patch, joint entry, voxel) for every entry held.
   template <class F> __device__ __forceinline__ void entries(F f) const {
-    team.each(a.K * a.L * s.wide,
-              [&](int e) { f(e, e / (a.L * s.wide), e / s.wide % a.L, e % s.wide); });
+    team.each(size(),
+              [&](int e) { f(e, e / (s.deep * s.wide), e / s.wide % s.deep, e % s.wide); });
   }
-  __device__ __forceinline__ void load(int v) const {
-    entries([&](int e, int k, int l, int u) {
-      const bool there = v + u < a.V;
-      cx x{0.f, 0.f}, d{0.f, 0.f};
+  /// Joint entries from l on, voxels from v on.
+  __device__ __forceinline__ void load(int l, int v, bool x, bool d) const {
+    entries([&](int e, int k, int i, int u) {
+      const bool there = v + u < V;
+      cx a{0.f, 0.f}, b{0.f, 0.f};
       if (there) {
-        const auto column = where.column(k * a.V + v + u);
-        x = column.x(l);
-        if (along)
-          d = column.d(l);
+        const auto column = where.column(k * V + v + u);
+        if (x)
+          a = column.x(l + i);
+        if (along && d)
+          b = column.d(l + i);
       }
-      M()[e] = x;
-      if (along)
-        D()[e] = d;
+      if (x)
+        X()[e] = a;
+      if (along && d)
+        D()[e] = b;
     });
     team.sync();
   }
   template <class F> __device__ __forceinline__ void pieces(F f) const {
-    for (int v = 0; v < a.V; v += s.wide)
-      load(v), f(v);
+    for (int l = 0; l < L; l += s.deep)
+      for (int v = 0; v < V; v += s.wide)
+        f(l, v);
   }
 
-  /// Row i, column c of S d, and with B of S d + B x.
-  __device__ __forceinline__ cx entry(const View &u, int row, int column, const cx *S, const cx *d,
-                                      const cx *B, const cx *x) const {
-    const int k = u.rows(), n = (k + 1) & ~1;
-    cx sum{0.f, 0.f};
-    for (int j = 0; j < k; ++j) {
-      const int at = u.at(j, column);
-      sum = sum + S[row * n + j] * d[at];
-      if (B)
-        sum = sum + B[row * n + j] * x[at];
+  /// Entry i of every line along an axis becomes make(i, entry 0, y, z): y in the array where
+  /// `x`, z in that of a derivative where `d`.  Every thread has one in registers while the
+  /// line is replaced.
+  template <class F>
+  __device__ __forceinline__ void lines(int side, int stride, bool x, bool d, F make) const {
+    const int all = size() / side, at_once = blockDim.x / side;
+    const int mine = threadIdx.x / side, i = threadIdx.x % side;
+    for (int first = 0; first < all; first += at_once) {
+      const int l = first + mine;
+      const bool works = mine < at_once && l < all;
+      const int at = l / stride * stride * side + l % stride;
+      cx y{0.f, 0.f}, z{0.f, 0.f};
+      if (works)
+        make(i, at, y, z);
+      team.sync();
+      if (works && x)
+        X()[at + i * stride] = y;
+      if (works && along && d)
+        D()[at + i * stride] = z;
+      team.sync();
     }
-    return sum;
   }
-  __device__ __forceinline__ void times(const View &u, const cx *S, const cx *d, const cx *B,
-                                        const cx *x, cx *to) const {
-    team.each(u.rows(), u.columns(),
-              [&](int i, int c) { to[u.at(i, c)] = entry(u, i, c, S, d, B, x); });
+
+  /// Step i on what is held: on the array where `x`, and its derivative there where `d`,
+  /// or the adjoint of that with `back`.  `first`: its slope has not been added yet.
+  __device__ __forceinline__ void apply(int i, bool x, bool d, bool back, bool first) const {
+    const Step &q = step[i];
+    if (is(i, TURN)) {
+      const float *const M = reinterpret_cast<const float *>(s.base() + s.matrices) + q.matrix;
+      const int side = q.side, stride = q.stride;
+      const bool across = q.back != back;
+      lines(side, stride, x, d, [&](int r, int at, cx &y, cx &z) {
+        for (int j = 0; j < side; ++j) {
+          const float m = M[across ? j * side + r : r * side + j];
+          if (x)
+            y = y + m * X()[at + j * stride];
+          if (along && d)
+            z = z + m * D()[at + j * stride];
+        }
+      });
+    } else if (is(i, LOWER)) {
+      const int k = q.along_L ? L : K, n = (k + 1) & ~1;
+      const int stride = q.along_L ? s.wide : s.deep * s.wide;
+      const cx *const S_ = S(i, n), *const B_ = B(i, n);
+      lines(k, stride, x, d, [&](int r, int at, cx &y, cx &z) {
+        for (int j = 0; j < k; ++j) {
+          const cx a = X()[at + j * stride], m = S_[r * n + j];
+          if (x)
+            y = y + m * a;
+          if (along && d)
+            z = z + m * D()[at + j * stride] + B_[r * n + j] * a;
+        }
+      });
+    } else if (softens) {
+      soften(i, x, d, first);
+    }
+  }
+
+  __device__ __forceinline__ void soften(int i, bool x, bool d, bool first) const {
+    using mrlang_block_transform::weights;
+    const auto change = [&](int e, float keep, float bend) {
+      if (along && d)
+        D()[e] = keep * D()[e] + bend * X()[e];
+      if (x)
+        X()[e] = keep * X()[e];
+    };
+    if (s.deep < L) {
+      const float *const keep = sums(0), *const bend = sums(1);
+      team.each(size(), [&](int e) { change(e, keep[e], along ? bend[e] : 0.f); });
+    } else {
+      team.each(K, s.wide, [&](int k, int u) {
+        const int at = k * L * s.wide + u;
+        float sum = 0.f, cross = 0.f, keep, bend;
+        for (int l = 0; l < L; ++l) {
+          const int e = at + l * s.wide;
+          sum += square<float>(X()[e]);
+          if (along && d)
+            cross += dot<float>(X()[e], D()[e]);
+        }
+        const float part = weights(sum, cross, step[i].t, keep, bend);
+        if (along && d && first)
+          add_slope(i, part);
+        for (int l = 0; l < L; ++l)
+          change(at + l * s.wide, keep, bend);
+      });
+    }
+    team.sync();
+  }
+
+  /// The sums that step i asks for, plus those of the piece that is held; with d also those
+  /// of its derivative.
+  __device__ __forceinline__ void sum_up(int i, bool d, bool more) const {
+    if (is(i, LOWER))
+      return products(view(i), X(), along && d ? D() : nullptr, more);
+    float *const size_ = sums(0), *const cross = sums(1);
+    team.each(size(), [&](int e) {
+      size_[e] = (more ? size_[e] : 0.f) + square<float>(X()[e]);
+      if (along && d)
+        cross[e] = (more ? cross[e] : 0.f) + dot<float>(X()[e], D()[e]);
+    });
     team.sync();
   }
 
@@ -273,92 +446,146 @@ template <int KIND, class Where> struct Steps {
     team.sync();
   }
 
-  /// From the products S, and for a derivative B; kept where they are asked for later.
-  __device__ __forceinline__ void solve(int i, bool both) const {
-    const int k = a.rows(i), n = a.even(i);
+  /// From the sums the matrices of the step, or the weights; with d those of its derivative.
+  __device__ __forceinline__ void solve(int i, bool d) const {
+    if (!is(i, LOWER)) {
+      float *const keep = sums(0), *const bend = sums(1);
+      team.each(K * V, [&](int e) {
+        float a, b;
+        const float part = mrlang_block_transform::weights(keep[e], along && d ? bend[e] : 0.f,
+                                                           step[i].t, a, b);
+        keep[e] = a;
+        if (along && d)
+          bend[e] = b, add_slope(i, part);
+      });
+      return team.sync();
+    }
+    const int k = step[i].along_L ? L : K, n = (k + 1) & ~1;
     const Work<float> w = s.work(n);
-    if (along && both)
-      derivative(team, k, one_of(a.t, i), w, s.second(n),
-                 [&](int, float part) { EVERY(q, 0, List::MOST) slope[q] += q == i ? part : 0.f; });
+    if (along && d)
+      derivative(team, k, step[i].t, w, s.second(n), [&](int, float part) { add_slope(i, part); });
     else
-      shrinkage(team, k, one_of(a.t, i), w);
+      shrinkage(team, k, step[i].t, w);
     const auto keep = [&](int at, const cx *from) {
       if (at < 0)
         return;
-      cx *const to = kept(at);
+      cx *const to = reinterpret_cast<cx *>(s.base() + at);
       team.each(n * n, [&](int e) { to[e] = from[e]; });
       team.sync();
     };
-    keep(one_of(s.S, i), w.G);
-    if (along && both)
-      keep(one_of(s.B, i), s.second(n));
+    keep(step[i].S, w.G);
+    if (along && d)
+      keep(step[i].B, s.second(n));
   }
 
-  /// What step i gets of the array: that of the image, or what the step before makes of it.
-  __device__ __forceinline__ const cx *point(int i) const {
-    if (i <= 0)
-      return M();
-    times(view(0), kept(s.S[0]), M(), nullptr, nullptr, N());
-    return N();
-  }
-  /// The same for what a derivative is along.  Called after `point` of the later step.
-  __device__ __forceinline__ const cx *direction(int i) const {
-    if (!along)
-      return nullptr;
-    if (KIND == ALONG ? i <= 0 : i == a.count - 1)
-      return D();
-    if (KIND == ALONG)
-      times(view(0), kept(s.S[0]), D(), kept(s.B[0]), M(), E());
-    else
-      times(view(1), kept(s.S[1]), D(), kept(s.B[1]), point(1), E());
-    return E();
-  }
-
-  /// S d + B x, or S x, goes back.
-  __device__ __forceinline__ void give(int i, int v, const cx *x, const cx *d, bool others) const {
+  /// What is held goes back; `i`: after this last step, a matrix whose result is not put
+  /// down before.
+  __device__ __forceinline__ void give(int i, int l, int v, bool others) const {
     const View u = view(i);
-    const int n = (u.rows() + 1) & ~1;
-    const cx *const S = i < 0 ? nullptr : s.work(n).G, *const B = s.second(n);
-    entries([&](int e, int k, int l, int w) {
-      if (v + w >= a.V)
+    const int k = u.rows(), n = (k + 1) & ~1;
+    const cx *const S_ = i < 0 ? nullptr : S(i, n), *const B_ = i < 0 ? nullptr : B(i, n);
+    entries([&](int e, int p, int j, int w) {
+      if (v + w >= V)
         return;
-      const auto column = where.column(k * a.V + v + w);
-      if (!column.takes(l, others))
+      const auto column = where.column(p * V + v + w);
+      if (!column.takes(l + j, others))
         return;
-      const int row = u.along_L ? l : k, c = (u.along_L ? k : l) * s.wide + w;
-      column.put(l,
-                 !S      ? (along ? d : x)[e]
-                 : along ? entry(u, row, c, S, d, B, x)
-                         : entry(u, row, c, S, x, nullptr, nullptr),
-                 others);
+      cx sum{0.f, 0.f};
+      if (i < 0) {
+        sum = (along ? D() : X())[e];
+      } else {
+        const int row = u.along_L ? j : p, c = (u.along_L ? p : j) * s.wide + w;
+        for (int m = 0; m < k; ++m) {
+          const int at = u.at(m, c);
+          sum = sum + S_[row * n + m] * (along ? D() : X())[at];
+          if (along)
+            sum = sum + B_[row * n + m] * X()[at];
+        }
+      }
+      column.put(l + j, sum, others);
     });
     team.sync();
   }
+  /// For every piece `make` makes the array before step i, or before the end where i < 0.
+  template <class F> __device__ __forceinline__ void finish(int i, F make) const {
+    for (int others = 0; others <= (along && where.others == AFTER_ALL); ++others)
+      pieces([&](int l, int v) {
+        make(l, v, !others);
+        give(i, l, v, others);
+        if (along && where.others == WITH_EACH)
+          give(i, l, v, true);
+      });
+  }
 
   __device__ __forceinline__ void run() const {
-    const int last = a.count - 1;
-    for (int i = 0; i < a.count - (KIND == BACK); ++i) {
-      pieces([&](int v) {
-        const cx *const x = point(i);
-        products(view(i), x, KIND == ALONG ? direction(i) : nullptr, v > 0);
+    int last = count - 1; // where the array itself is asked for
+    while (last >= 0 && is(last, TURN))
+      --last;
+    if (KIND == BACK)
+      return run_back(last);
+    bool here = false; // the array is held as it is before step `at`
+    int at = 0;
+    const auto bring = [&](int l, int v, int to, bool first) {
+      if (!here)
+        load(l, v, true, along), at = 0;
+      for (; at < to; ++at)
+        apply(at, !along || at < last, along, false, first);
+      here = s.whole;
+    };
+    for (int i = 0; i < count; ++i) {
+      if (!sums_up(i))
+        continue;
+      pieces([&](int l, int v) {
+        bring(l, v, i, s.whole);
+        sum_up(i, along, l || v);
       });
-      solve(i, KIND == ALONG);
+      solve(i, along);
     }
-    for (int i = last; i >= 0 && KIND == BACK; --i) {
-      pieces([&](int v) {
-        const cx *const d = direction(i);
-        products(view(i), i == last && i ? point(i) : M(), d, v > 0);
+    const bool lower = count && is(count - 1, LOWER);
+    finish(lower ? count - 1 : -1,
+           [&](int l, int v, bool first) { bring(l, v, count - lower, first); });
+  }
+
+  /// The adjoint of the derivative: its steps in the opposite order, each at the array that
+  /// it has got, which is made again from the image.
+  __device__ __forceinline__ void run_back(int last) const {
+    for (int i = 0; i < last; ++i) {
+      if (!sums_up(i))
+        continue;
+      pieces([&](int l, int v) {
+        load(l, v, true, false);
+        for (int j = 0; j < i; ++j)
+          apply(j, true, false, false, false);
+        sum_up(i, false, l || v);
+      });
+      solve(i, false);
+    }
+    // What it is along after the steps behind i, and the array before step i.
+    const auto bring = [&](int l, int v, int i, bool first) {
+      load(l, v, true, true);
+      int at = 0;
+      for (int j = count - 1; j >= i && j >= 0; --j) {
+        if (!is(j, TURN)) {
+          if (at > j)
+            load(l, v, true, false), at = 0;
+          for (; at < j; ++at)
+            apply(at, true, false, false, false);
+        }
+        if (j > i)
+          apply(j, false, true, true, first);
+      }
+    };
+    for (int i = last; i >= 0; --i) {
+      if (!sums_up(i))
+        continue;
+      pieces([&](int l, int v) {
+        bring(l, v, i, false);
+        sum_up(i, true, l || v);
       });
       solve(i, true);
     }
-    const int end = KIND == BACK && a.count ? 0 : last;
-    for (int others = 0; others <= (along && where.others == AFTER_ALL); ++others)
-      pieces([&](int v) {
-        const cx *const x = point(end), *const d = direction(end);
-        give(end, v, x, d, others);
-        if (along && where.others == WITH_EACH)
-          give(end, v, x, d, true);
-      });
+    const bool lower = count && is(0, LOWER);
+    finish(lower ? 0 : -1, [&](int l, int v, bool first) { bring(l, v, lower ? 0 : -1, first); });
   }
 
   /// What `run_few` shares.
@@ -371,7 +598,7 @@ template <int KIND, class Where> struct Steps {
   /// A single step along few joint entries, with no voxel in shared memory: every thread
   /// has columns of its own, and each entry is read once for the matrix.  The threads' sums
   /// are added within a warp, and then those of the warps.
-  template <int R> __device__ __forceinline__ void run_few() const {
+  template <int R> __device__ __forceinline__ void run_few(float t) const {
     constexpr int N = (R + 1) & ~1, WARPS = along ? 2 : 4, FIELDS = along ? 2 : 1;
     constexpr int ENTRIES = FIELDS * R * R;
     // The places in shared memory are numbers known here, as `few` has them: in registers
@@ -379,7 +606,7 @@ template <int KIND, class Where> struct Steps {
     constexpr size_t MATRICES = few(R).G, VECTORS = few(R).vectors, LINE = few(R).line;
     const Work<float> w = Shared::work(N, MATRICES, VECTORS, LINE);
     cx *const G = w.G, *const Q = G + N * N;
-    const int columns = a.K * a.V;
+    const int columns = K * V;
     float sums[ENTRIES] = {};
     const auto add = [&](int field, int i, int j, cx one) {
       float *const to = sums + field * R * R;
@@ -430,9 +657,9 @@ template <int KIND, class Where> struct Steps {
     }
     team.sync();
     if constexpr (along)
-      derivative(team, R, a.t[0], w, Q, [&](int, float part) { slope[0] += part; });
+      derivative(team, R, t, w, Q, [&](int, float part) { slope[0] += part; });
     else
-      shrinkage(team, R, a.t[0], w);
+      shrinkage(team, R, t, w);
     const auto give = [&](auto elsewhere) {
       constexpr bool others = decltype(elsewhere)::value; // where d is zero
       team.each(columns, [&](int c) {

@@ -1,19 +1,14 @@
 // Soft thresholding of transformed image blocks on NVIDIA cards: see
-// ../block_transform.h.
-//
-// One thread block per image block, which is in shared memory: nothing is allocated on
-// the card.  The launch goes to the caller's stream, in the CUDA context of the calling
-// thread (PyTorch's).
+// ../block_transform.h.  The launch goes to the caller's stream, in the CUDA context of the
+// calling thread (PyTorch's).
 
 #include <cuda_runtime.h>
 
-#include "../block_transform.h"
+#include "on_blocks.h"
 
 #include <algorithm>
 
 using namespace mrlang_block_transform;
-
-extern __shared__ int64_t scratch[];
 
 namespace {
 
@@ -33,120 +28,66 @@ int numbers(const Problem &p) {
   return count;
 }
 
-size_t bytes(const Problem &p, int64_t held) {
-  const size_t n = p.voxels, fields = p.along ? 2 : 1;
-  const size_t sums = p.joint > 1 ? fields * n : 0;
-  return held * fields * n * sizeof(cx) + (sums + numbers(p)) * sizeof(float);
+/// The turns along all axes, the threshold, and the turns back.
+List steps(const Problem &p) {
+  List a(1, int(p.joint), int(p.voxels));
+  for (int back = 0; back < 2; ++back) {
+    int stride = int(p.voxels), matrix = 0;
+    for (int d = 0; d < p.image.count; ++d) {
+      stride /= p.side[d];
+      a.turn(p.side[d], stride, matrix, back);
+      matrix += p.side[d] * p.side[d];
+    }
+    if (!back)
+      a.soften(p.t);
+  }
+  return a;
 }
 
-/// Joint entries that a thread block holds: all, one, or 0 where not one fits.
-int held_at_once(const Problem &p) {
-  return bytes(p, p.joint) <= SHARED ? int(p.joint) : bytes(p, 1) <= SHARED ? 1 : 0;
+Shared shared(const Problem &p, List &a) {
+  const int own = Blocks<true>::own(int(p.joint));
+  return Shared(a, p.along ? ALONG : STEP, own, THREADS, SHARED, SHARED, numbers(p));
 }
-
-unsigned blocks(int64_t n) { return unsigned(std::min<int64_t>(n, 65535)); }
 
 } // namespace
 
-struct Block {
-  using T = float;
-  const Problem &p;
-  cx *C;
-  float *norm, *cross, *matrices;
-  const Corner &from;
-
-  __device__ __forceinline__ void take(const Threads &team, int field, int j, cx *to) const {
-    const cx *const entries = (field ? p.along : p.data) + from.at + place(p.joints, j);
-    team.each(int(p.voxels), [&](int v) {
-      to[v] = field && !inside(p, from, v) ? cx{0.f, 0.f} : entries[voxel(p, from, v)];
-    });
-    team.sync();
-  }
-
-  /// Every thread has one entry of a line in a register while the line is replaced.
-  __device__ __forceinline__ void turn(const Threads &team, cx *A, int axis, bool back) const {
-    const float *M = matrices;
-    for (int d = 0; d < axis; ++d)
-      M += p.side[d] * p.side[d];
-    int stride = 1;
-    for (int d = p.image.count - 1; d > axis; --d)
-      stride *= p.side[d];
-    const int side = p.side[axis], lines = int(p.voxels) / side, at_once = blockDim.x / side;
-    const int mine = threadIdx.x / side, i = threadIdx.x % side;
-    for (int first = 0; first < lines; first += at_once) {
-      const int l = first + mine;
-      const bool works = mine < at_once && l < lines;
-      cx *const line = A + l / stride * stride * side + l % stride;
-      cx sum{0.f, 0.f};
-      if (works)
-        for (int j = 0; j < side; ++j)
-          sum = sum + M[back ? j * side + i : i * side + j] * line[j * stride];
-      team.sync();
-      if (works)
-        line[i * stride] = sum;
-      team.sync();
-    }
-  }
-
-  __device__ __forceinline__ void give(const Threads &team, int j, const cx *A) const {
-    const int64_t apart = from.at + place(p.joints, j);
-    team.each(int(p.voxels), [&](int v) {
-      if (inside(p, from, v))
-        deliver(p, p.data + apart + voxel(p, from, v), A[v]);
-    });
-    team.sync();
-    if (!p.along || !p.extended || !from.around)
-      return;
-    // What the derivative adds to entries that other blocks give, which ran before.
-    team.each(int(p.voxels), [&](int v) {
-      if (inside(p, from, v))
-        return;
-      cx &to = p.along[apart + voxel(p, from, v)];
-      atomicAdd(&to.x, A[v].x);
-      atomicAdd(&to.y, A[v].y);
-    });
-    team.sync();
-  }
-};
-
-__global__ void k_block_transform(Problem p, Bases bases, int count, int held, double *total) {
+template <int KIND>
+__global__ void k_block_transform(Problem p, List a, Shared s, Bases bases, int count,
+                                  double *total) {
   const Threads team;
-  const int n = int(p.voxels), fields = p.along ? 2 : 1;
-  cx *const C = reinterpret_cast<cx *>(scratch);
-  float *const norm = reinterpret_cast<float *>(C + int64_t(held) * fields * n);
-  float *const cross = norm + (p.along ? n : 0);
-  float *const matrices = p.joint > 1 ? cross + n : norm;
+  double slope[List::SLOPES] = {};
+  Blocks<true> blocks(p, false);
+  const Steps<KIND, TURN | SOFTEN, Blocks<true>> steps(a, s, blocks, slope);
+  float *const matrices = reinterpret_cast<float *>(s.base() + s.matrices);
   team.each(count, [&](int i) { matrices[i] = bases.f[i]; });
-  team.sync();
-  double slope = 0.;
+  SHARE_STEPS(a, s);
   for (int64_t b = blockIdx.x; b < p.blocks; b += gridDim.x) {
-    const Corner from = corner(p, b);
-    Block block{p, C, norm, cross, matrices, from};
-    shrink(team, p, block, held, [&](float part) { slope += part; });
+    blocks.take(b);
+    steps.run();
   }
-  if (total) { // null where the weight is not learned
-    slope *= p.sum ? p.part : 1.f;
-    for (int apart = 16; apart; apart /= 2)
-      slope += __shfl_xor_sync(~0u, slope, apart);
-    if (threadIdx.x % 32 == 0 && slope != 0.)
-      atomicAdd(total, slope);
-  }
+  if (KIND != STEP && total) // null where the weight is not learned
+    collect(total, slope[0] * (p.sum ? p.part : 1.f));
 }
 
 namespace {
 
 const char *step(const Problem &p, const float *matrices, void *room, double *slope,
                  cudaStream_t stream) {
-  const int count = numbers(p), held = held_at_once(p);
-  if (count > NUMBERS || !held)
+  const int count = numbers(p);
+  List a = steps(p);
+  const Shared s = shared(p, a);
+  if (count > NUMBERS || !s.wide)
     return "the blocks are too large for a card's shared memory";
   if (!p.blocks)
     return nullptr;
   Bases bases{};
   std::copy_n(matrices, count, bases.f);
   const auto run = [&](const Problem &q) {
-    k_block_transform<<<blocks(q.blocks), THREADS, bytes(q, held), stream>>>(q, bases, count, held,
-                                                                             slope);
+    const unsigned many = blocks(q.blocks);
+    if (q.along)
+      k_block_transform<ALONG><<<many, THREADS, s.bytes, stream>>>(q, a, s, bases, count, slope);
+    else
+      k_block_transform<STEP><<<many, THREADS, s.bytes, stream>>>(q, a, s, bases, count, slope);
   };
   if (everywhere(p)) {
     const size_t size = entries(p) * sizeof(cx);
@@ -170,7 +111,8 @@ mrlang_cuda_block_transform_room(int rank, const int64_t *axes, int derivative) 
     return -1;
   cx some;
   p.along = derivative ? &some : nullptr;
-  if (numbers(p) > NUMBERS || !held_at_once(p))
+  List a = steps(p);
+  if (numbers(p) > NUMBERS || !shared(p, a).wide)
     return -1;
   return everywhere(p) ? entries(p) : 0;
 }

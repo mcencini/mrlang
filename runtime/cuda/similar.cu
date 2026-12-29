@@ -188,6 +188,7 @@ struct Found {
   const Room &room;
   int *const corners;
   static constexpr Others others = NEVER;
+  static constexpr int own(int K) { return 3 * K * int(sizeof(int)); }
   __device__ __forceinline__ Found(const Similar &p, const Room &room)
       : p(p), room(room), corners(reinterpret_cast<int *>(scratch)) {}
 
@@ -236,19 +237,18 @@ struct Found {
 
 template <int KIND>
 __global__ void k_arrays(Similar p, Room room, List a, Shared s, int64_t plane, double *slopes) {
-  double slope[List::MOST] = {};
+  double slope[List::SLOPES] = {};
   const Found groups(p, room);
-  const Steps<KIND, Found> steps(a, s, groups, slope);
+  const Steps<KIND, LOWER, Found> steps(a, s, groups, slope);
   const int64_t all = p.references(1) * p.references(2);
+  SHARE_STEPS(a, s);
   for (int64_t r = blockIdx.x; r < all; r += gridDim.x) {
     groups.take(plane, r);
     steps.run();
   }
   if (KIND != STEP && slopes) {
-    // Two numbers: of the step along the patches, and of that along the joint entries.
-    EVERY(i, 0, List::MOST)
-      if (i < a.count)
-        collect(slopes + (one_of(a.along_L, i) ? 1 : 0), slope[i]);
+    collect(slopes, slope[0]);
+    collect(slopes + 1, slope[1]);
   }
 }
 
@@ -280,13 +280,13 @@ List steps(const Similar &p) {
   if (p.K > 1 && p.t_similar > 0.f)
     a.lower(false, p.t_similar);
   if (p.joint > 1 && p.t_joint > 0.f)
-    a.lower(true, p.t_joint);
+    a.lower(true, p.t_joint, 1);
   return a;
 }
 
 /// As many voxels at a time as leave room for other thread blocks.
-Shared shared(const Similar &p) {
-  return Shared(steps(p), kind(p), 3 * p.K * int(sizeof(int)), THREADS, ENOUGH, SHARED);
+Shared shared(const Similar &p, List &a) {
+  return Shared(a, kind(p), Found::own(p.K), THREADS, ENOUGH, SHARED);
 }
 
 /// Bytes of the parts of a pass's working memory: planes of x, those of g, counts, places.
@@ -325,8 +325,8 @@ void pass(const Similar &p, char *memory, double *slopes, cudaStream_t stream) {
     if (to > from && !p.back)
       k_leave<<<over(to - from), THREADS, 0, stream>>>(p, room, from, to);
   };
-  const List a = steps(p);
-  const Shared s = shared(p);
+  List a = steps(p);
+  const Shared s = shared(p, a);
   const unsigned many = blocks(p.references(1) * p.references(2));
   int64_t entered = 0, left = 0;
   for (int64_t i = 0; i < p.references(0); ++i) {
@@ -354,7 +354,8 @@ extern "C" __attribute__((visibility("default"))) int64_t
 mrlang_cuda_similar_room(const Similar *p) {
   int64_t bytes[4];
   parts(*p, bytes);
-  const bool fits = shared(*p).wide && tiles(*p).bytes <= size_t(SHARED);
+  List a = steps(*p);
+  const bool fits = shared(*p, a).wide && tiles(*p).bytes <= size_t(SHARED);
   return fits ? bytes[0] + bytes[1] + bytes[2] + bytes[3] : -1;
 }
 

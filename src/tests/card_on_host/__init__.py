@@ -56,7 +56,7 @@ def library(name: str, out: pathlib.Path, *flags: str) -> ctypes.CDLL:
     text = file.read_text()
     # They launch too, or say what the threads of a block share.
     headers = "levels.cuh", "lines/turned.cuh", "lines/spokes.cuh"
-    headers += "patches.h", "matrices.h"
+    headers += "on_blocks.h", "patches.h", "matrices.h"
     for shared in headers:
         header = (RUNTIME / "cuda" / shared).read_text()
         text = text.replace(f'#include "{shared}"', header, 1)

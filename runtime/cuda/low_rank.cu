@@ -9,7 +9,7 @@
 
 #include "../low_rank_everywhere.h"
 #include "fitted.h"
-#include "patches.h"
+#include "on_blocks.h"
 
 #include <algorithm>
 
@@ -25,68 +25,19 @@ namespace {
 
 } // namespace
 
-/// The groups of patches.h that are blocks of the image: one patch each, whose array has the
-/// shorter side of a block's matrix as its joint entries, and the longer one as its voxels.
-/// `few`: the shorter side is known to be the joint entries.
-template <bool few> struct Blocks {
-  const Problem &p;
-  int64_t *const rows;
-  Corner from;
-  cx *base, *along;
-  Others others;
-  /// Bytes of shared memory.
-  MRLANG_HD static constexpr int own(int rows) { return rows * int(sizeof(int64_t)); }
-
-  __device__ __forceinline__ Blocks(const Problem &p)
-      : p(p), rows(scratch), base(nullptr), along(nullptr), others(NEVER) {}
-  __device__ __forceinline__ void take(int64_t b) {
-    from = corner(p, b);
-    base = p.data + from.at, along = p.along ? p.along + from.at : nullptr;
-    // A derivative adds to entries that other blocks give, or this one elsewhere.
-    others = !p.along || !p.extended || !from.around ? NEVER : p.by_joint ? AFTER_ALL : WITH_EACH;
-    const Threads team;
-    team.each(p.k, [&](int i) { rows[i] = near(p, from, i); });
-    team.sync();
-  }
-
-  struct Column {
-    const Blocks &w;
-    int64_t at;
-    bool in;
-    __device__ __forceinline__ bool given() const { return in; }
-    __device__ __forceinline__ bool given(int i) const {
-      return few || w.p.by_joint ? in : inside(w.p, w.from, i);
-    }
-    __device__ __forceinline__ bool takes(int i, bool others) const { return given(i) != others; }
-    __device__ __forceinline__ cx x(int i) const { return w.base[at + w.rows[i]]; }
-    /// Zero where the block does not give the result.
-    __device__ __forceinline__ cx d(int i) const {
-      return given(i) ? w.along[at + w.rows[i]] : cx{0.f, 0.f};
-    }
-    __device__ __forceinline__ void put(int i, cx y, bool others) const {
-      if (others) {
-        atomicAdd(&w.along[at + w.rows[i]].x, y.x);
-        atomicAdd(&w.along[at + w.rows[i]].y, y.y);
-      } else
-        deliver(w.p, w.base + at + w.rows[i], y);
-    }
-  };
-  __device__ __forceinline__ Column column(int c) const {
-    return {*this, far(p, from, c), p.by_joint ? inside(p, from, c) : true};
-  }
-};
-
 /// R: the joint entries if they are few and the shorter side; else 0.
 template <int R, int KIND>
 __global__ void k_blocks(Problem p, List a, Shared s, double *total) {
-  double slope[List::MOST] = {};
-  Blocks<(R > 0)> blocks(p);
-  const Steps<KIND, Blocks<(R > 0)>> steps(a, s, blocks, slope);
+  double slope[List::SLOPES] = {};
+  Blocks<(R > 0)> blocks(p, s.wide < a.V);
+  const Steps<KIND, LOWER, Blocks<(R > 0)>> steps(a, s, blocks, slope);
+  if (!R)
+    SHARE_STEPS(a, s);
   // More image blocks than one launch takes: each thread block does several.
   for (int64_t b = blockIdx.x; b < p.blocks; b += gridDim.x) {
     blocks.take(b);
     if constexpr (R > 0)
-      steps.template run_few<R>();
+      steps.template run_few<R>(p.t);
     else
       steps.run();
     __syncthreads();
@@ -844,14 +795,14 @@ List steps(const Problem &p) {
 }
 
 void every_block(const Problem &p, double *slope, cudaStream_t stream) {
-  const List a = steps(p);
+  List a = steps(p);
   with_joint(p.by_joint ? p.k : 0, [&](auto K) {
     constexpr int k = decltype(K)::value;
     const auto run = [&](auto kind, int few) {
       constexpr int KIND = decltype(kind)::value;
       const int many = k ? few : threads(p.k);
       using Here = Blocks<(k > 0)>;
-      const Shared s = k ? Steps<KIND, Here>::few(k)
+      const Shared s = k ? Steps<KIND, LOWER, Here>::few(k)
                          : Shared(a, KIND, Here::own(p.k), many, 0, SIZE_MAX);
       k_blocks<k, KIND><<<blocks(p.blocks), many, s.bytes, stream>>>(p, a, s, slope);
     };
