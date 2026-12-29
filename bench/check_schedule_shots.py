@@ -137,6 +137,42 @@ def run_case(label, coils, grid, slab, counts):
     return failures
 
 
+def public_motion():
+    """CPU public dispatch with integer shifts and unequal repeated shot lines."""
+    grid = (4, 8, 8)
+    maps = sample((2, *grid), 41)
+    weights = sample((3, 6), 42)
+    where = torch.full((3, 6, 2), -1)
+    for i, count in enumerate((4, 5, 6)):
+        for j in range(count):
+            where[i, j] = torch.tensor([j % 3, (i + j % 3) % 8])
+    shifts = torch.eye(3, dtype=torch.float64)
+    model = mr.ShotSense(maps, None, (1, 1, 1), positions=where, weights=weights)
+    a = model.posed(shifts=shifts)
+    x = sample(grid, 43)
+    y = sample(a.oshape, 44)
+    z = x.cdouble().requires_grad_()
+    ref = torch.zeros(a.oshape, dtype=z.dtype)
+    axes = (-3, -2, -1)
+    for i, count in enumerate((4, 5, 6)):
+        moved = torch.roll(z, 1, dims=2 - i)
+        data = torch.fft.ifftshift(maps * moved, dim=axes)
+        freq = torch.fft.fftn(data, dim=axes, norm="ortho")
+        full = torch.fft.fftshift(freq, dim=axes)
+        p, line = where[i, :count].unbind(-1)
+        ref[:, i, :count] = full[:, p, line] * weights[i, :count, None]
+    (back,) = torch.autograd.grad(ref, z, y.cdouble(), retain_graph=True)
+    (normal,) = torch.autograd.grad(ref, z, ref.detach())
+    for _ in range(2):
+        x.requires_grad_()
+        out = a(x)
+        (vjp,) = torch.autograd.grad(out, x, y)
+        checks = ((out, ref), (vjp, back), (a.H(y), back), (a.N(x.detach()), normal))
+        for got, want in checks:
+            torch.testing.assert_close(got.cdouble(), want, rtol=5e-5, atol=5e-5)
+    print("public shots: forward, adjoint, normal and input VJP passed twice")
+
+
 def check(emulate):
     counts = Counter()
     failures = 0
@@ -160,7 +196,9 @@ def main():
     if not args.emulate:
         if _composed._library(CPU) is None:
             raise RuntimeError("build the CPU library of passes first")
-        return check(False)
+        status = check(False)
+        public_motion()
+        return status
 
     import card_on_host
 

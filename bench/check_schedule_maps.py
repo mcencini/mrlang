@@ -149,6 +149,36 @@ def exercise(label, fixture, counts):
                     counts["fail"] += 1
 
 
+def public_bank():
+    """Distinguish a stale public call from a stale low-level plan."""
+    shape = (8, 8)
+    k = random((3, 3, 4), 10)
+    x = random(shape, 12)
+    scale = torch.ones(shape)
+    op = mr.CoilKernels(k, shape, scale=scale)
+    first = op(x).clone()
+    torch.testing.assert_close(
+        first.cdouble(), maps(k, scale, 1) * x, atol=5e-5, rtol=5e-5
+    )
+    stale = []
+    for field in ("kernels", "scale"):
+        weight = getattr(op, field)
+        old = weight.clone()
+        weight.zero_()
+        try:
+            reused = op(x).clone()
+            fresh = mr.CoilKernels(op.kernels, shape, scale=op.scale)(x)
+            print("public", field, float(reused.abs().max()), float(fresh.abs().max()))
+            torch.testing.assert_close(fresh, torch.zeros_like(fresh), atol=0, rtol=0)
+            if not torch.equal(reused, fresh):
+                stale.append(field)
+        finally:
+            weight.copy_(old)
+        torch.testing.assert_close(op(x), first, atol=5e-5, rtol=5e-5)
+    if stale:
+        raise AssertionError(f"public and fresh results differ for {stale}")
+
+
 def run():
     counts = Counter()
     exercise("bind", rebound(), counts)
@@ -193,7 +223,10 @@ def main():
             stack.enter_context(
                 patch.object(_composed, "_library", return_value=target)
             )
-        return run()
+        status = run()
+        if not args.emulate:
+            public_bank()
+        return status
 
 
 if __name__ == "__main__":
