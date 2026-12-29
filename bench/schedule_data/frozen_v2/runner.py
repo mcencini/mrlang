@@ -1,23 +1,27 @@
 """The A40 runner of protocol v2 (issue 412): one clean process a direction and start.
 
-    runner.py OUT.jsonl --manifest M.json --frozen RUN.json     the drawn cases, once
-    runner.py OUT.jsonl --develop 192x8,256x8 [--starts 1]      bench/groups.py, to try it
-    runner.py OUT.jsonl --develop 64x3 --device cpu --only ID   without a card
+    runner.py OUT.jsonl --manifest M.json --frozen RUN.json          the drawn cases, once
+    runner.py OUT.jsonl --manifest dev.json --starts 1 --only c11-0  to try it
 
-Each start is a shuffled block of all rows, and each row a process of its own with an empty
-wisdom file.  Started again, it goes on behind the rows that OUT has.  A row whose process
-dies, or does not end within WATCHDOG seconds of its first call, is written as such.  The
-first line of OUT is about the run, each other one about a row (or a restart, or the end).
+M.json and the cases come from ``bench/schedule_v2.py``, the scorer is
+``bench/schedule_v2_score.py``, and a line of OUT is what that one reads, with more beside it.
+The blocks, their order and the order of the rounds are the manifest's.  Each row is a process
+of its own with an empty wisdom file.  Started again, it goes on behind the rows that OUT has.
+What is said of the run lies beside it, in OUT.run.json.
 
-The cases come from ``bench/schedule_v2.py`` (``cases(manifest)``, ``make(manifest, id, on)``,
-interface: issue 412, comment 8198172445) or, with --develop, from ``Develop`` below.
-
-What a row holds, in the order it is done: ``first``, the ordinary call before anything else;
-``peaks`` of the ordinary call and of by hand (three warm readings each, the middle counts);
-``told``, all that the compiler had to choose from; every way by its name, for its image and
-peak; nine shuffled rounds of ordinary call, by hand, the kernels of the parts and every way;
-the launches by a profiler; and last ``retired``: a third encoding that chooses anew with the
-kernels by hand out of the choice, in turns with by hand.  ``elapsed_s`` ends before that."""
+What a row does, in this order:
+1. Two encodings of the same tensors, a and b.  The ordinary call of a, before anything else.
+2. Its warm peaks, those of by hand on b: three readings each, of which the middle counts.
+3. The references: the independent one of the case, or by hand on the same encoding (on a
+   with what it holds put aside, as an operator keeps its last launch and would take it).
+4. All that the compiler had to choose from, and what it tried.
+5. Every way by its name on b, for its image and three peaks.
+6. Two warm-up rounds, then nine, of ordinary call (C), by hand (H), the kernels of the parts
+   (K) and every way; each round's image is checked behind the clock.  ``elapsed_s`` ends.
+7. The launches of each by a profiler.
+8. ``retirement``: a third encoding chooses anew with the kernels by hand out of the choice
+   (R), in rounds of its own with by hand.
+"""
 
 import argparse
 import fcntl
@@ -36,11 +40,11 @@ import tempfile
 import threading
 import time
 import types
+from contextlib import suppress
 from pathlib import Path
 
 WATCHDOG, COUNTS, MAKING = 300, 180, 300  # s: collection, protocol, before the first call
 ROUNDS, WARM = 9, 2
-CALL, RETIRED = "ordinary", "without by hand"
 HERE = Path(__file__).resolve()
 
 
@@ -70,88 +74,14 @@ def commit() -> str:
     return subprocess.run(ask, capture_output=True, text=True).stdout.strip()
 
 
-# -- the cases ------------------------------------------------------------------------
-
-
-class Develop:
-    """bench/groups.py in the shape of ``bench/schedule_v2.py``, on sizes that are spent
-    or were never kept back."""
-
-    SIZES = 64, 96, 128, 192, 256
-
-    @staticmethod
-    def manifest(cells: str) -> dict:
-        cells = [[int(v) for v in c.split("x")] for c in cells.split(",")]
-        if any(size not in Develop.SIZES for size, _ in cells):
-            sys.exit(f"development sizes are {Develop.SIZES}")
-        return {"development": True, "cells": cells, "order_seed": 412}
-
-    @staticmethod
-    def cases(manifest: dict) -> list[dict]:
-        from bench import schedule_holdout
-
-        return [
-            dict(id=f"{size}x{coils}/{group}/{j}/{way}", suite="core", cell=k)
-            | dict(group=group, ordinal=j, way=way, size=size, coils=coils)
-            for k, (size, coils) in enumerate(manifest["cells"])
-            for group, encodings in schedule_holdout.GROUPS.items()
-            for j, ways in enumerate(encodings)
-            for way in ways.split()
-        ]
-
-    @staticmethod
-    def make(manifest: dict, name: str, on) -> dict:
-        from bench import groups
-
-        cell, group, j, way = name.split("/")
-        size, coils = (int(v) for v in cell.split("x"))
-        hashes = {}
-
-        def moved(t):
-            data = t.contiguous().view(-1).numpy().tobytes()
-            hashes[f"stream {len(hashes)}"] = hashlib.sha256(data).hexdigest()
-            return on(t)
-
-        for k, (_, A, _) in enumerate(groups.GROUPS[group](size, coils, moved)):
-            if k == int(j):
-                break
-            hashes.clear()
-        op = {"N": lambda: A.N, "A": lambda: A, "AH": lambda: A.H}[way]()
-        x = moved(groups._cplx(*op.ishape, seed=3))
-        hashes["input"] = hashes.popitem()[1]
-        made = dict(op=op, product=op, reference=None, x=x, hashes=hashes)
-        if hasattr(A, "by_passes"):
-            hand = groups._by_hand(groups._shot_by_hand(op))
-            passes = A.by_passes[way]
-            return made | dict(
-                op=passes, product=passes, by_hand=hand, by_hand_is="monolithic"
-            )
-        hand = groups._by_hand(getattr(op, "by_hand", op))
-        return made | dict(by_hand=hand, by_hand_is="monolithic")
-
-
-def source(manifest: dict):
-    if manifest.get("development"):
-        return Develop
-    from bench import schedule_v2
-
-    return schedule_v2
-
-
 # -- a whole ShotSense: the ways are those of its shots ----------------------------------
 
 
 class _ShotWay:
-    """All shots of a ``ShotSense`` by one way, as ``bench/schedule_times.py`` wants it."""
+    """All shots of a ``ShotSense`` by one way."""
 
     def __init__(self, shots, name: str, each: list) -> None:
         self.shots, self.way, self.each = shots, name, each
-        some = [w for w in each if hasattr(w, "passes")]
-        self._lib = None  # so that no launches are asked for: they are those of a shot
-        self.passes = some[0].passes if some else 0
-        self.work = max((w.work for w in some), default=0)
-        self.moved = sum(w.moved for w in some)
-        self.launches = sum(w.launches for w in some)
 
     def _apply_native(self, x):
         self.shots.go(self.each)
@@ -159,7 +89,10 @@ class _ShotWay:
 
 
 class Shots:
-    """The ways of the shots inside a public call.  ``None`` if it has no shots."""
+    """The ways of the shots inside a public call.  Each shot goes by the lines that it has,
+    or, for the normal operator of a volume, by whole transforms with their pattern."""
+
+    asked: list = []  # the products that the shots were chosen for, by any encoding
 
     def __init__(self, op, lines) -> None:
         from mrlang import _rigid
@@ -168,100 +101,138 @@ class Shots:
         read, spread, both = _rigid.READ, _rigid.SPREAD, _rigid.NORMAL
         self.way = both if lines.normal else spread if lines.adjoint else read
         self.some = [s for s, t in enumerate(lines.shots) if t["row"].numel()]
-        #: Whole transforms with the pattern of the lines, where the call takes those.
-        self.patterns = self.way == both and lines._by_compiler(self.some[0])
+        self.pattern = self.way == both and lines._by_compiler(self.some[0]) is not None
+        # What each shot goes by now.  With a pattern it is what its operator keeps, put
+        # aside when another way has its turn, so that none plans anew in its rounds.
+        self.hand = [types.SimpleNamespace(kept={}) for _ in self.some]
+        self.on = None
 
     @staticmethod
     def of(op):
+        """``None`` where the call has no shots."""
         from mrlang import _rigid
 
-        seen, todo = set(), [op]
-        while todo:
-            f = todo.pop()
-            if id(f) in seen:
-                continue
-            seen.add(id(f))
-            if isinstance(f, _rigid._ShotLines):
-                return Shots(op, f)
-            todo += [g for g in f._factors() if g is not f]
-            todo += [v for v in (getattr(f, "op", None),) if v is not None]
+        if not hasattr(Shots, "plain"):
+            Shots.plain = plain = _rigid._ShotLines._on_trial
+
+            def on_trial(self, s, way):
+                Shots.asked.append(plain(self, s, way))
+                return Shots.asked[-1]
+
+            _rigid._ShotLines._on_trial = on_trial
+        for f in (op, *op._factors()):
+            for g in (f, getattr(f, "op", None)):
+                if isinstance(g, _rigid._ShotLines):
+                    return Shots(op, g)
+        if "Shot" in repr(op):
+            raise ValueError("shots that are not found")
         return None
 
     def product(self, s: int):
-        if self.patterns:
-            return self.lines._by_compiler(s)
+        from mrlang import _lattice
+
+        if self.pattern:
+            return _lattice.stand_in(self.lines._by_compiler(s), self.device)
         return self.lines._by_passes(s, self.way)
 
     def go(self, each) -> None:
         """From now on every shot goes this way; None: by the kernels by hand."""
-        for s, way in zip(self.some, each or [None] * len(self.some), strict=True):
-            if self.patterns:
-                op = self.lines._by_compiler(s)
-                op._kept.clear()
-                if each:
-                    op._kept.update(way.kept)
+        each = each or self.hand
+        if each is self.on:
+            return
+        for k, s in enumerate(self.some):
+            if self.pattern:
+                kept = self.lines._by_compiler(s)._kept
+                if self.on is not None:
+                    self.on[k].kept = dict(kept)
+                kept.clear()
+                kept.update(each[k].kept)
             else:
+                way = None if each is self.hand else each[k]
                 self.lines.shots[s].setdefault("taken", {})[self.way, self.device] = way
+        self.on = each
 
     def told(self) -> dict:
-        """What the ordinary call decided for each shot, to be read before ``go``."""
-        from mrlang import _composed, _lattice
+        """What the ordinary call decided."""
+        from mrlang import _composed
 
-        if self.patterns:
+        if self.pattern:
             return _composed.told(self.lines._by_compiler(self.some[0]), self.device)
-        kept = {str(k): v for k, v in self.lines._ways.items()}
+        if not self.asked:
+            return dict(selected=None, decision=None, trial_ms={}, candidates=[])
         taken = [self.lines.shots[s].get("taken", {}) for s in self.some]
-        taken = [t.get((self.way, self.device)) for t in taken]
-        op = _lattice.stand_in(self.product(self.some[0]), self.device)
-        every = _composed.told(op, self.device)["candidates"]
-        name = next((v[0][0] for v in self.lines._ways.values() if v), None)
-        return dict(selected=name, decision="of the shots", trial_ms={}) | dict(
-            of_shots=kept, by_passes=[w is not None for w in taken], candidates=every
-        )
+        taken = [t.get((self.way, self.device)) is not None for t in taken]
+        each = [_composed.told(op, self.device) for op in self.asked]
+        kinds = {str(k[2:]): v for k, v in self.lines._ways.items()}
+        return each[0] | dict(by_passes=taken, kinds=kinds, asked_again=each[1:])
 
     def ways(self):
-        """In the shape of ``schedule_times.Ways``."""
+        """Those of the first shot, each for all shots, in the shape of
+        ``schedule_times.Ways``.  One that a later shot refuses is refused."""
         from mrlang import _composed
 
-        first = _composed.ways(self.product(self.some[0]), self.device)
-        out = types.SimpleNamespace(
-            made={}, candidates=[], why=[], selected=None, unforced=None, complete=True
-        )
-        blank = dict.fromkeys(("launches", "predicted_s", "counts", "ran"))
-        for name, made in first.items():
-            full = f"given / {name}"
-            each = [made]
-            for s in self.some[1:] if not isinstance(made, str) else ():
-                each.append(_composed.composed(self.product(s), self.device, name))
-            refused = next((w for w in each if isinstance(w, str)), None)
-            if refused is not None:
-                state = dict(name=full, state="not_compiled", reason=clean(refused))
-                out.candidates.append(state)
+        out = types.SimpleNamespace(made={}, candidates=[], why=[], selected=None)
+        first = self.product(self.some[0])
+        if self.pattern:
+            self.go(None)
+            listed = _composed._every_way(first, self.device, True)
+        else:
+            listed = _composed.ways(first, self.device)
+        if not listed:
+            out.why.append(clean(_composed.composed(first, self.device)))
+        for name, made in listed.items():
+            each, why = [], made if isinstance(made, str) else None
+            for s in self.some if why is None else ():
+                found = self._by_name(s, name)
+                if isinstance(found, str):
+                    why = f"shot {s}: {found}"
+                    break
+                each.append(found)
+            if why is not None:
+                out.candidates.append(dict(name=name, state="refused", reason=clean(why)))
                 continue
-            if self.patterns:
-                each = [self._kept(s, name) for s in self.some]
-            way = _ShotWay(self, name, each)
-            way.work, way.moved = made.work, made.moved * len(self.some)
-            way.passes, way.launches = made.passes, made.launches
-            out.selected = out.selected or full
-            out.made[full] = way
-            told = dict(passes=way.passes, launches=way.launches)
-            told |= dict(work_bytes=8 * way.work, moved_bytes=way.moved)
-            state = dict(name=full, state="eligible", reason="") | blank | told
-            out.candidates.append(state)
+            out.selected = out.selected or name
+            out.made[name] = _ShotWay(self, name, each)
+            told = dict(passes=made.passes, launches=made.launches)
+            told |= dict(work_bytes=8 * made.work, moved_bytes=made.moved)
+            out.candidates.append(dict(name=name, state="eligible", reason="", **told))
         return out
 
-    def _kept(self, s: int, name: str):
+    def _by_name(self, s: int, name: str):
         from mrlang import _composed
 
+        if not self.pattern:
+            return _composed.composed(self.product(s), self.device, name)
         op = self.lines._by_compiler(s)
-        _composed.force(op, self.device, name)
-        kept = dict(op._kept)
-        op._kept.clear()
-        return types.SimpleNamespace(kept=kept)
+        left = dict(op._kept)
+        try:
+            _composed.force(op, self.device, name)
+            return types.SimpleNamespace(kept=dict(op._kept))
+        except ValueError as e:
+            return str(e)
+        finally:
+            op._kept.clear()
+            op._kept.update(left)
 
 
 # -- one row ---------------------------------------------------------------------------
+
+
+def cases_module():
+    """``bench/schedule_v2.py``, which here draws and hashes a tensor once a process."""
+    from bench import schedule_v2
+
+    drawn, plain = {}, schedule_v2.Data.randn
+
+    def randn(self, key, shape, dtype=None):
+        kind = self.row["id"], key, tuple(shape), dtype
+        if kind not in drawn:
+            drawn[kind] = plain(self, key, shape, dtype), self.hashes[key]
+        value, self.hashes[key] = drawn[kind]
+        return value
+
+    schedule_v2.Data.randn = randn
+    return schedule_v2
 
 
 class Row:
@@ -269,83 +240,70 @@ class Row:
 
     def __init__(self, given: dict, device: str) -> None:
         import torch
-        from mrlang import _runtime
-        from mrlang import _wisdom
+        from mrlang import _runtime, _wisdom
 
-        from bench import groups
-        from bench import schedule_times as st
-        from bench.schedule_experiment import measure
+        from bench import schedule_times
 
-        self.given, self.st, self.timing = given, st, measure
+        self.given, self.st = given, schedule_times
         self.card = device == "cuda"
         self.dev = torch.device("cuda", 0) if self.card else torch.device("cpu")
         self.sync = torch.cuda.synchronize if self.card else lambda: None
-        self.clock = groups._Clock(self.card, ROUNDS)
         self.torch, self.runtime, self.wisdom = torch, _runtime, _wisdom
-        self.errors, self.readings, self.order = [], [], []
-        self.extra, self.saved = {}, {}
-        self.reference = None  # the independent result, once there is one
-        self.once, self.off = st._peak, st._off
-        self.asked_by_hand = False
-        st._peak, st._off, st.measure = self.peak, self.distance, self.rounds
-        self.row = dict(given["case"], start=given["start"], place=given["place"])
-        self.row |= dict(attempt=given["attempt"], unresolved=False, step="made")
-        self.row["phases"] = {}
+        self.routes, self.runs, self.wants, self.refused = {}, {}, {}, {}
+        self.row = dict(given["about"], status="ok", step="made", phases={})
 
     def step(self, name: str) -> None:
         self.row["step"] = name
         self.row["phases"][name] = time.time()
 
-    # What is put in the place of three functions of bench/schedule_times.py.
+    def distance(self, got, want) -> tuple:
+        """Relative, in the 2-norm; the largest error of a number, and where."""
+        off = got.reshape(want.shape) - want
+        size, apart = float(want.norm()), float(off.norm())
+        relative = apart / size if size else (0.0 if apart == 0 else math.inf)
+        at = int(off.abs().argmax())
+        most, place = float(off.view(-1)[at].abs()), []
+        for n in reversed(want.shape):
+            at, k = divmod(at, n)
+            place.insert(0, k)
+        return relative, most, place
 
-    def peak(self, run, x, card):
-        """The middle of three, all kept: what the libraries take is told by the driver,
-        now and then wrongly.  The image of by hand is held against the reference, and
-        gives way to it."""
+    def note(self, name: str, got) -> float:
+        """The error of a route's image beside those it had."""
+        off, most, place = self.distance(got, self.wants[name])
+        r = self.routes[name]
+        r["errors"].append(off)
+        if not most <= r["max_abs"]:
+            r["max_abs"], r["worst"] = most, place
+        return off
+
+    def route(self, name: str, run, x):
+        """Three readings of its peak, and its image."""
         seen = []
         for _ in range(3):
             y = None
-            y, most = self.once(run, x, card)
+            y, most = self.st._peak(run, x, self.card)
             seen.append(most)
-        who = getattr(getattr(run, "__self__", None), "way", None)
-        self.readings.append({"way": who, "bytes": seen})
-        if self.asked_by_hand:
-            self.asked_by_hand = False
-            if self.reference is not None:
-                y = self.reference
-        return y, None if None in seen else sorted(seen)[1]
+        self.routes[name] = dict(ms=[], peak_bytes=seen, errors=[], max_abs=0.0, worst=[])
+        self.runs[name] = run
+        return y
 
-    def distance(self, got, want) -> float:
-        """Relative, in the 2-norm; also the largest error of a number, and where."""
-        got = got.reshape(want.shape)
-        off = got - want
-        size = float(want.norm())
-        apart = float(off.norm())
-        apart = apart / size if size else (0.0 if apart == 0 else math.inf)
-        at = int(off.abs().argmax())
-        most = float(off.view(-1)[at].abs())
-        place = [int(v) for v in self.torch.unravel_index(self.torch.tensor(at), want.shape)]
-        self.errors.append({"off": apart, "max_abs": most, "at": place})
-        return apart
-
-    def rounds(self, runs, **how):
-        """The rounds of ``schedule_times.timed`` with the ordinary call and the kernels
-        of the parts among them, and the order they went in."""
-        runs = {n: r for n, r in runs.items() if n != self.st.CALLED} | self.extra
-        names = sorted(runs)
-        at, seen = {n: i for i, n in enumerate(names)}, []
-
-        def noted(n, run):
-            return lambda: (seen.append(at[n]), run())[1]
-
-        how |= dict(repeats=ROUNDS, warmup=WARM, seed=self.given["round_seed"])
-        ms = self.timing({n: noted(n, r) for n, r in runs.items()}, **how)
-        k = len(names)
-        turns = [seen[i : i + k] for i in range(0, len(seen), k)][-ROUNDS:]
-        self.order.append(dict(names=names, rounds=turns))
-        self.saved.update({n: ms.pop(n) for n in self.extra})
-        self.saved[self.st.HAND] = ms.get(self.st.HAND)
-        return ms
+    def rounds(self, names, x, order: list) -> None:
+        """The runs of these in the order given, two rounds of it before the clock runs."""
+        for k, turn in enumerate(order[-WARM:] + order):
+            if sorted(turn) != sorted(names):
+                raise ValueError("a round has other names")
+            for name in turn:
+                run = self.runs[name]
+                self.sync()
+                a = time.perf_counter_ns()
+                y = run(x)
+                self.sync()
+                ms = (time.perf_counter_ns() - a) / 1e6
+                if k >= WARM:
+                    self.routes[name]["ms"].append(ms)
+                    self.note(name, y)
+                del y
 
     def first(self, run, x):
         """One call that nothing went before: output, ms, bytes at the highest as the
@@ -356,7 +314,7 @@ class Row:
         if not self.card:
             a = time.perf_counter()
             y = run(x)
-            return y, dict(ms=1e3 * (time.perf_counter() - a))
+            return y, dict(ms=1e3 * (time.perf_counter() - a), driver_peak_bytes=0)
         self.runtime._give_back()
         cuda = torch.cuda
         free, before = cuda.mem_get_info()[0], cuda.memory_allocated()
@@ -385,37 +343,46 @@ class Row:
         self.runtime._give_back()
         stays = free - cuda.mem_get_info()[0] - (cuda.memory_reserved() - held)
         told = dict(ms=ms, torch_peak_bytes=peak, beside_torch_bytes=beside[0])
-        return y, told | dict(driver_peak_bytes=most[0], stays_bytes=stays)
+        return y, told | dict(driver_peak_bytes=max(most[0], peak), stays_bytes=stays)
 
     def run(self) -> dict:
         row = self.row
-        began = [time.perf_counter()]
         try:
-            self._run(began)
+            self._run()
         except Exception as e:
-            row["stopped"] = clean(f"{type(e).__name__}: {e}")
-            row["stopped_at"] = row["step"]
-            row["unresolved"] |= "by_hand_peak_bytes" not in row
-        if "elapsed_s" not in row:
-            row["elapsed_s"] = time.perf_counter() - began[0]
-        row["over_limit"] = row["elapsed_s"] > COUNTS
-        row["readings"], row["errors"] = self.readings, self.errors
-        if "stopped" not in row:
-            row.pop("step")
+            why, at = clean(f"{type(e).__name__}: {e}"), row["step"]
+            refused = type(e).__name__ in ("MissingKernel", "NotImplementedError")
+            # Only what the ordinary call does is its miss: the rest is lost evidence.
+            its = at in ("first call", "warm call")
+            row["status"] = ("refused" if refused else "crashed") if its else "lost"
+            row |= dict(reason=why, stopped_at=at)
+        row["routes"] = self.routes
+        row["phases"]["end"] = time.time()
         return row
 
-    def _run(self, began: list) -> None:
-        from mrlang import _apply, _composed, _lattice
+    def _run(self) -> None:
+        from mrlang import _composed, _lattice
 
-        row, st, dev, CLOSE = self.row, self.st, self.dev, self.st.CLOSE
-        manifest, name = self.given["manifest"], row["id"]
-        cases = source(manifest)
-        make = lambda: cases.make(manifest, name, lambda t: t.to(dev))
+        torch, row, st, dev = self.torch, self.row, self.st, self.dev
+        manifest, cases = self.given["manifest"], cases_module()
+
+        def make():
+            threads = torch.get_num_threads()
+            torch.set_num_threads(1)  # as the hashes were made
+            try:
+                return cases.make(manifest, row["id"], lambda t: t.to(dev))
+            finally:
+                torch.set_num_threads(threads)
+
         self.step("made")
         a, b = make(), make()
-        row["hashes"], row["by_hand_is"] = a["hashes"], b["by_hand_is"]
-        row["alike"] = a["hashes"] == b["hashes"]
-        op, x, hand = a["op"], a["x"], b["by_hand"]
+        op, x = a["op"], a["x"]
+        b["x"] = None
+        ours, theirs = Shots.of(op), Shots.of(b["op"])
+        row["hashes"], row["realized"] = a["hashes"], a.get("realized")
+        if a["hashes"] != b["hashes"]:
+            raise ValueError("two encodings of other tensors")
+        row["by_hand_is"] = b["by_hand_is"]
         row["wisdom_was_empty"] = not self.wisdom.path().exists() and not (
             self.wisdom._known()["winners"]
         )
@@ -425,208 +392,182 @@ class Row:
         self.step("first call")
         Path(self.given["begun"]).touch()
         faulthandler.dump_traceback_later(WATCHDOG, exit=True)
-        began[0] = time.perf_counter()
+        began = time.perf_counter()
         early, row["first"] = self.first(op, x)
+        row["first_s"] = row["first"]["ms"] / 1e3
+        row["cold_peak_bytes"] = row["first"]["driver_peak_bytes"]
         self.step("warm call")
-        got, row["peak_bytes"] = st._peak(op, x, self.card)
+        got = self.route("C", op, x)
 
         self.step("by hand")
-        want = None
-        try:
-            want, row["by_hand_peak_bytes"] = st._peak(hand, x, self.card)
-        except Exception as e:
-            row["unresolved"] = True
-            row["no_by_hand"] = clean(f"{type(e).__name__}: {e}")
-        if want is not None:  # sums in no fixed order
-            row["by_hand_twice_off"] = max(st._off(hand(x), want) for _ in range(3))
+
+        def by_hand(v):
+            if theirs is not None:
+                theirs.go(None)
+            return b["by_hand"](v)
+
+        image = self.route("H", by_hand, x)
+        self.step("reference")
+        told_first = ours.told() if ours is not None else None  # before a runs by hand
         if a["reference"] is not None:
-            self.step("reference")
-            self.reference = a["reference"](x)
-            if want is not None:
-                row["by_hand_off_reference"] = st._off(want, self.reference)
-            want = self.reference
-        if want is not None:
-            row["first"]["off"], row["off"] = st._off(early, want), st._off(got, want)
-            if not row["off"] < CLOSE and self.reference is None:
-                # Off the grid two encodings made alike add in another order.
-                kept = getattr(a["product"], "_kept", None)
-                left = dict(kept) if kept is not None else {}
-                if kept is not None:
-                    kept.clear()  # or by hand would take the launch of the call again
-                row["off_same_encoding"] = st._off(got, a["by_hand"](x))
-                if kept is not None:
-                    kept.clear()
-                    kept.update(left)
-        del got, early, want
+            self.wants["C"] = want = a["reference"](x)
+        else:
+            want = image
+            kept = op._kept
+            left = dict(kept)
+            kept.clear()
+            self.wants["C"] = a["by_hand"](x).clone()
+            kept.clear()
+            kept.update(left)
+            row["copy_error"] = self.distance(self.wants["C"], want)[0]
+        self.wants["H"] = self.wants["K"] = want
+        row["by_hand_warm_error"] = self.distance(image, want)[0]
+        row["by_hand_twice_apart"] = self.distance(by_hand(x), image)[0]
+        first, most, place = self.distance(early, self.wants["C"])
+        row |= dict(first_error=first, first_max_abs=most, first_worst=place)
+        row["warm_error"] = self.distance(got, self.wants["C"])[0]
+        del early, got, image
 
         self.step("told")
         t = time.perf_counter()
-        shots, theirs = Shots.of(op), Shots.of(b["op"])
-        asked = {}
-        if shots is not None:
-            told = shots.told()
-        else:
-            told = _composed.told(a["product"], dev)
-            asked = _lattice.stand_in(a["product"], dev)._kept.get(("choice", dev), {})
+        told, asked = told_first, {}
+        if told is None:
+            told = _composed.told(op, dev)
+            asked = _lattice.stand_in(op, dev)._kept.get(("choice", dev), {})
         row["told_s"], row["told"] = time.perf_counter() - t, told
         row |= {k: told[k] for k in ("selected", "decision", "trial_ms")}
         row["shortlist"] = list(asked.get("candidates", {}))
         row["memory_limit_of_the_choice"] = asked.get("most")
-        PARTS, picked = _composed.PARTS, row["selected"]
-        states = {c["name"]: c["state"] for c in told["candidates"]}
-        row["kernels_are_a_choice"] = states.get(PARTS) == "eligible"
-        form, _, bare = (picked or "").partition(": ")
-        row["chosen_name"] = (
-            None
-            if picked is None
-            else picked
-            if picked == PARTS
-            else f"{form} / {bare}"
-            if form in ("short", "given")
-            else f"given / {picked}"
-        )
-        no_kernel_of_the_call = a["op"] is not a["product"] or "lines/" in name
+
+        self.step("kernels of the parts")
+        self._parts(b, theirs, told, x)
 
         self.step("every way")
-        self.extra[CALL] = lambda: op(x)
         by = b["product"]
-        if row["kernels_are_a_choice"] and shots is None:
-            self._parts(_composed, _apply, by, x, hand)
-        else:
-            row["by_hand_is_the_kernels"] = shots is not None
-        if row["chosen_name"] is None and row["by_hand_is_the_kernels"]:
-            row["chosen_name"] = PARTS
-        if row["chosen_name"] is None and not no_kernel_of_the_call:
-            row["chosen_name"] = st.HAND  # no choice was made: no passes, so the kernels
-        whole = st.Ways
         if theirs is not None:
-            forms = {}
-            st.Ways = lambda *_: theirs.ways()
-            by_hand = lambda v: (theirs.go(None), hand(v))[1]
+            ways = theirs.ways()
         else:
             short = _lattice.stand_in(by, dev)
             forms = {"given": by} if short is by else {"short": short, "given": by}
-            by_hand = hand
-        self.asked_by_hand = True
-        shim = types.SimpleNamespace(by_hand=by_hand)
-        case = row["id"]
-        fixed, st.decision = st.decision, lambda row, ms: self._decided(row, ms)
-        try:
-            every = st.timed(shim, x, forms, case, dev, self.clock, ROUNDS)
-        finally:
-            st.Ways, st.decision = whole, fixed
-        every["wrong_results"] = {k: clean(v) for k, v in every["wrong_results"].items()}
-        for c in every["candidates"]:
-            c.pop("counts", None)
-        row["every_way"] = every
-        row["rules_way"] = every["selected"]
-        row["no_ways"] = None if every["candidates"] else every["skip_reason"]
-        row["rules_peak_bytes"] = (every.get("reference") or {}).get("picked_peak_bytes")
-        row["timing_order"] = self.order[-1]
-        row["rounds_ms"] = {k: v for k, v in self.saved.items() if v}
-        row["ms"] = {k: statistics.median(v) for k, v in row["rounds_ms"].items()}
-        row["ms"] |= every["median_ms"]
-        row["wrong_images"] = self._wrong(every, CLOSE)
-        same = (every["controls"].get(st.UNFORCED) or {}).get("ms")
-        named = row["ms"].get(row["rules_way"])
-        row["same_way_twice_ms"] = [statistics.median(same), named] if same and named else None
-        row["peaks_apart"] = [r for r in self.readings if len(set(r["bytes"])) > 1]
-        self.sync()
-        row["elapsed_s"] = time.perf_counter() - began[0]
-        if self.given["retired"]:
-            self.step("without by hand")
-            faulthandler.cancel_dump_traceback_later()
-            faulthandler.dump_traceback_later(WATCHDOG, exit=True)
+            ways = st.Ways(forms, dev)
+        for way in ways.candidates:
+            way.pop("counts", None)
+            if way["state"] != "eligible":
+                self.refused[way["name"]] = clean(way["reason"])
+                continue
+            name = way["name"]
+            self.wants[name] = want
             try:
-                row["retired"] = self._retired(make, hand, x)
-            except Exception as e:
-                row["retired"] = {"none": clean(f"{type(e).__name__}: {e}")}
+                y = self.route(name, ways.made[name]._apply_native, x)
+                way["warm_error"] = self.distance(y, want)[0]
+                del y
+            except Exception as e:  # the others are worth a run
+                self.routes.pop(name, None)
+                self.runs.pop(name, None)
+                self.refused[name] = clean(f"{type(e).__name__}: {e}")
+        row["ways"], row["refused"] = ways.candidates, self.refused
+        row["generated"] = [n for n in self.runs if n not in ("C", "H", "K")]
+        row["listed"] = list(self.runs)
+        row["rules"] = ways.selected if ways.selected in self.runs else None
+        if row["rules"] is None:
+            why = self.refused.get(ways.selected) or " / ".join(ways.why)
+            row["rules_absent_reason"] = clean(why or "no way is listed")
+
+        self.step("rounds")
+        rng, names = random.Random(self.given["order_seed"]), sorted(self.runs)
+        row["order"] = [rng.sample(names, len(names)) for _ in range(ROUNDS)]
+        self.rounds(names, x, row["order"])
+        row["elapsed_s"] = time.perf_counter() - began
         faulthandler.cancel_dump_traceback_later()
 
-    @staticmethod
-    def _decided(row: dict, ms: dict) -> dict:
-        """The times beside the row, without the checks of ``schedule_trace``, which want
-        the case of the first protocol."""
-        return row | dict(
-            ms=ms, median_ms={k: statistics.median(v) for k, v in ms.items()}
-        )
-
-    def _parts(self, _composed, _apply, by, x, hand) -> None:
-        """The kernels of the parts, which the call may choose, and whether those are
-        what runs by hand."""
-        from mrlang import _lattice
-
-        row, st, PARTS = self.row, self.st, _composed.PARTS
-        parts = _composed._apart_from(_lattice.stand_in(by, self.dev), self.dev)[0]
-        run = lambda v: _apply._run(parts, v)
-        want = hand(x) if self.reference is None else self.reference
-        y, most = st._peak(run, x, self.card)
-        row["kernels"] = dict(peak_bytes=most, off=st._off(y, want))
-        del y, want
-        if row["kernels"]["off"] < st.CLOSE:
-            self.extra[PARTS] = lambda: run(x)
-        row["by_hand_is_the_kernels"] = False
+        self.step("launches")
         if self.card:
-            ran = [
-                [(e["kernel"], e["blocks"]) for e in st._ran(f, x)] for f in (hand, run)
-            ]
-            row["by_hand_is_the_kernels"] = ran[0] == ran[1]
-            by_hand, launches = ([k[:90] for k, _ in r] for r in ran)
-            row["kernels"] |= dict(launches=launches, launches_by_hand=by_hand)
+            row["ran"] = {n: st._ran(run, x) for n, run in self.runs.items()}
+        if self.given["retirement"]:
+            self.step("retirement")
+            faulthandler.dump_traceback_later(WATCHDOG, exit=True)
+            try:
+                row["retirement"] = self._retirement(make, x)
+            except Exception as e:
+                row["retirement_absent_reason"] = clean(f"{type(e).__name__}: {e}")
+            faulthandler.cancel_dump_traceback_later()
+        self.step("written")
 
-    def _wrong(self, every: dict, close: float) -> list[str]:
-        row, out = self.row, []
-        if not row.get("off_same_encoding", 1) < close:
-            out += ["first"] * (not row["first"].get("off", 0) < close)
-            out += ["warm"] * (not row.get("off", 0) < close)
-        out += ["by hand"] * (not row.get("by_hand_off_reference", 0) < close)
-        out += ["kernels"] * (not row.get("kernels", {}).get("off", 0) < close)
-        return out + list(every["wrong_results"])
+    def _parts(self, b, theirs, told, x) -> None:
+        """The kernels of the parts, where the call may choose them."""
+        from mrlang import _apply, _composed, _lattice
 
-    def _retired(self, make, hand, x) -> dict:
+        row, why = self.row, None
+        states = {c["name"]: c["state"] for c in told["candidates"]}
+        if theirs is not None:
+            why = "the kernels of a shot are what runs by hand"
+        elif _composed.PARTS not in states:
+            why = "a part has no kernel of its own, or nothing moves"
+        else:
+            found = _composed._apart_from(_lattice.stand_in(b["op"], self.dev), self.dev)
+            parts = found[0]
+            try:
+                y = self.route("K", lambda v: _apply._run(parts, v), x)
+                row["kernels_warm_error"] = self.distance(y, self.wants["K"])[0]
+            except Exception as e:
+                self.routes.pop("K", None)
+                self.runs.pop("K", None)
+                why = clean(f"{type(e).__name__}: {e}")
+        if why:
+            row["kernels_absent_reason"] = why
+
+    def _retirement(self, make, x) -> dict:
         """The public call where no choice may fall on kernels by hand, chosen by an
         encoding of its own with empty wisdom, in turns with by hand."""
         from mrlang import _composed, _lattice
 
         self.wisdom.forget()
         self.wisdom.path().unlink(missing_ok=True)
-        gc.collect()
-        if self.card:
-            self.runtime._give_back()
-            self.torch.cuda.empty_cache()
+        began, hand = time.perf_counter(), self.runs["H"]
+        Shots.asked.clear()
         c, kept = make(), _composed._apart_from
+        c["x"], op = None, c["op"]
         _composed._apart_from = lambda *_, **__: None
         try:
-            y, first = self.first(c["op"], x)
+            y, first = self.first(op, x)
+            shots = Shots.of(op)
+            if shots is not None:
+                told = shots.told()
+                passes = all(told.get("by_passes", [True]))
+            else:
+                mine = _lattice.stand_in(op, self.dev)
+                told = mine._kept.get(("choice", self.dev), {})
+                passes = mine._kept.get(("composed", self.dev)) is not None
+            if not passes:
+                raise RuntimeError("the call has no generated way of its own choice")
+            want = self.wants["H"]
+            if c["reference"] is None:
+                left = dict(op._kept)
+                op._kept.clear()
+                want = c["by_hand"](x).clone()
+                op._kept.clear()
+                op._kept.update(left)
+            outer, self.routes = self.routes, {}
+            try:
+                self.wants |= dict(R=want)
+                error = self.distance(y, want)[0]
+                del y
+                self.route("R", op, x)
+                self.route("H", hand, x)
+                rng = random.Random(self.given["order_seed"] ^ 1)
+                order = [rng.sample("HR", 2) for _ in range(ROUNDS)]
+                self.rounds("HR", x, order)
+                found = self.routes
+            finally:
+                self.routes = outer
         finally:
             _composed._apart_from = kept
-        want = hand(x) if self.reference is None else self.reference
-        out = dict(first=first, off=self.st._off(y, want))
-        del y, want
-        shots = Shots.of(c["op"])
-        if shots is not None:
-            told = shots.told()
-            out |= dict(selected=told["selected"], by_passes=told["by_passes"]) if (
-                "by_passes" in told
-            ) else dict(selected=told["selected"], by_passes=True)
-        else:
-            op = _lattice.stand_in(c["product"], self.dev)
-            asked = op._kept.get(("choice", self.dev), {})
-            out |= dict(selected=asked.get("selected"), decision=asked.get("decision"))
-            out["by_passes"] = op._kept.get(("composed", self.dev)) is not None
-        _, out["peak_bytes"] = self.st._peak(c["op"], x, self.card)
-        runs = {self.st.HAND: lambda: hand(x), RETIRED: lambda: c["op"](x)}
-        how = dict(repeats=ROUNDS, warmup=WARM, seed=self.given["round_seed"] + 1)
-        ms = self.timing(
-            runs, check=lambda *_: None, synchronize=self.sync, **how
-        )
-        ratios = [
-            r / h for r, h in zip(ms[RETIRED], ms[self.st.HAND], strict=True)
-        ]
-        return out | dict(rounds_ms=ms, ratios=ratios, second_largest=sorted(ratios)[-2])
+        return dict(found, order=order, first_error=error, selected=told.get("selected")) | (
+            dict(elapsed_s=time.perf_counter() - began, first=first)
+        ) | dict(cold_peak_bytes=first["driver_peak_bytes"])
 
 
-def about(args, manifest: dict, cases: list[dict]) -> dict:
+def about(args, manifest: dict) -> dict:
     """What there is to say of the run, from a process of its own."""
     import dataclasses
 
@@ -637,25 +578,17 @@ def about(args, manifest: dict, cases: list[dict]) -> dict:
 
     card = args.device == "cuda"
     dev = torch.device("cuda", 0) if card else torch.device("cpu")
-    libraries = {f.name: sha(f) for f in sorted(Path("src").rglob("*.so"))}
+    files = sorted(Path("src").rglob("*.so"))
     out = dict(
-        about="run",
+        now(args),
         protocol=2,
-        commit=commit(),
-        manifest_sha256=hashlib.sha256(
-            json.dumps(manifest, sort_keys=True).encode()
-        ).hexdigest(),
-        runner_sha256=sha(HERE),
-        generator_sha256=sha(sys.modules[source(manifest).__module__].__file__)
-        if manifest.get("development")
-        else sha(source(manifest).__file__),
-        rows=len(cases),
+        mode=manifest["mode"],
         starts=args.starts,
         torch=torch.__version__,
         python=sys.version.split()[0],
         threads=torch.get_num_threads(),
-        libraries_sha256=libraries,
-        library_bytes=sum(f.stat().st_size for f in Path("src").rglob("*.so")),
+        libraries_sha256={f.name: sha(f) for f in files},
+        library_bytes=sum(f.stat().st_size for f in files),
         tolerance=st.CLOSE,
         rounds=ROUNDS,
         warm_up_rounds=WARM,
@@ -671,15 +604,14 @@ def about(args, manifest: dict, cases: list[dict]) -> dict:
     if card:
         raw = _choices.raw(dev)
         shipped = _choices._known()["MACHINES"].get(torch.cuda.get_device_name())
-        used = {
-            "card": _runtime.card_libraries(),
-            "lines": [_composed._library(dev)._name],
-        }
+        used = {"card": _runtime.card_libraries()}
+        used["lines"] = [_composed._library(dev)._name]
         ask = ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"]
+        ran = subprocess.run(ask, capture_output=True, text=True)
         out |= dict(
             card=torch.cuda.get_device_name(),
             card_bytes=torch.cuda.get_device_properties(0).total_memory,
-            driver=subprocess.run(ask, capture_output=True, text=True).stdout.split()[0],
+            driver=ran.stdout.split()[0],
             cuda=torch.version.cuda,
             identity=_runtime.identity("cuda"),
             libraries_used={k: sorted(Path(f).name for f in v) for k, v in used.items()},
@@ -691,6 +623,17 @@ def about(args, manifest: dict, cases: list[dict]) -> dict:
             ),
         )
     return out
+
+
+def now(args) -> dict:
+    """What a freeze names, as it is here."""
+    names = "schedule_v2", "schedule_v2_core", "schedule_v2_composition", "schedule_v2_score"
+    return dict(
+        commit=commit(),
+        manifest_sha256=sha(args.manifest),
+        runner_sha256=sha(HERE),
+        generator_sha256={n: sha(f"bench/{n}.py") for n in names},
+    )
 
 
 # -- all rows ----------------------------------------------------------------------------
@@ -749,46 +692,81 @@ class Watch:
         )
 
 
+def busy() -> int:
+    """How many processes compute on the card."""
+    ask = ["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader"]
+    return len(subprocess.run(ask, capture_output=True, text=True).stdout.split())
+
+
 def one(args, given: dict) -> dict:
     """A row in a process of its own, with the card locked meanwhile."""
     lock = open(args.lock, "a") if args.lock else None
     if lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+    card, waited = args.device == "cuda", time.time()
+    while card and busy():
+        time.sleep(1)
+    waited = time.time() - waited
     try:
         with tempfile.TemporaryDirectory() as d:
             files = {k: f"{d}/{k}" for k in ("given", "row", "begun", "wisdom")}
-            given |= dict(row=files["row"], begun=files["begun"])
+            given = given | dict(row=files["row"], begun=files["begun"])
             Path(files["given"]).write_text(json.dumps(given))
             env = os.environ | dict(MRLANG_WISDOM=files["wisdom"])
             ask = [sys.executable, "-u", str(HERE), files["given"], "--row"]
             ask += ["--device", args.device]
             a = time.time()
-            with Watch(args.device == "cuda") as watch, open(f"{d}/log", "w+") as log:
-                p = subprocess.Popen(ask, env=env, stdout=log, stderr=log)
-                late = None
+            with Watch(card) as watch, open(f"{d}/log", "w+") as log:
+                p, late = subprocess.Popen(ask, env=env, stdout=log, stderr=log), None
+                begun = Path(files["begun"])
                 while p.poll() is None:
-                    begun = Path(files["begun"])
                     since = begun.stat().st_mtime if begun.exists() else None
-                    limit = 2 * WATCHDOG + 60 if since else MAKING
-                    if time.time() - (since or a) > limit:
+                    if time.time() - (since or a) > (2 * WATCHDOG + 60 if since else MAKING):
                         late = "after its first call" if since else "before its first call"
                         p.kill()
-                    time.sleep(0.05)
+                    time.sleep(0.02)
                 log.seek(0)
-                last = clean(" ".join(log.read().split()[-40:]))
-                begun = Path(files["begun"]).exists()
+                last = clean(" ".join(log.read().split()[-60:]))
+                began = begun.stat().st_mtime if begun.exists() else None
             if Path(files["row"]).exists():
                 row = json.loads(Path(files["row"]).read_text())
             else:
+                over = began and time.time() - began >= COUNTS
                 why = f"no end {late}" if late else f"the process ended with {p.returncode}"
-                row = dict(given["case"], stopped=why, stopped_at="unknown", last=last)
-                row |= {k: given[k] for k in ("start", "place", "attempt")}
-                row |= dict(began=begun, time_limit=begun, unresolved=True)
-            row["process_s"] = time.time() - a
-            return row | dict(began_at=a, watch=watch.told(p.pid))
+                status = "timeout" if over else "crashed" if began else "lost"
+                row = dict(given["about"], status=status, reason=why, last=last)
+            row |= dict(process_s=time.time() - a, began_at=a, waited_s=waited)
+            row["watch"] = watch.told(p.pid)
+            others = row["watch"].get("others", {}).get("processes", 0)
+            return row | dict(contaminated=bool(others))
     finally:
         if lock:
             lock.close()
+
+
+def said(row: dict) -> str:
+    text = f"{row['block']} {row['place']:3} {row['id']} {row['size']}x{row['coils']} "
+    text += f"{row['name']} {row['way']}: "
+    if row["status"] != "ok":
+        return text + f"{row['status'].upper()} at {row.get('stopped_at')}: {row['reason']}"
+    ms = {k: statistics.median(r["ms"]) for k, r in row["routes"].items()}
+    middle = {k: sorted(r["peak_bytes"])[1] or 0 for k, r in row["routes"].items()}
+    cap = max(middle["H"], middle.get(row["rules"], 0))
+    best = min((k for k in ms if middle[k] <= cap), key=ms.get)
+    text += f"C {ms['C']:.3f} H {ms['H']:.3f} B {ms[best]:.3f} {best}, C/B "
+    text += f"{ms['C'] / ms[best]:.3f}, {len(ms)} routes; {row['decision']} {row['selected']}"
+    text += f"; first {1e3 * row['first_s']:.0f} ms"
+    if "retirement" in row:
+        r = row["retirement"]
+        pairs = zip(r["R"]["ms"], r["H"]["ms"], strict=True)
+        text += f"; R/H {sorted(a / b for a, b in pairs)[-2]:.3f}"
+    elif "retirement_absent_reason" in row:
+        text += f"; no R: {row['retirement_absent_reason']}"
+    wrong = {k: max(r["errors"]) for k, r in row["routes"].items()} | dict(
+        first=row["first_error"]
+    )
+    wrong = {k: v for k, v in wrong.items() if not v < 2e-6}
+    return text + (f"  WRONG {wrong}" if wrong else "")
 
 
 def main() -> None:
@@ -798,13 +776,12 @@ def main() -> None:
     p.add_argument("--about", type=Path, help="the same")
     p.add_argument("--manifest", type=Path)
     p.add_argument("--frozen", type=Path, help="commit and hashes, or nothing is run")
-    p.add_argument("--develop", help="SIZExCOILS, with commas")
     p.add_argument("--starts", type=int, default=3)
-    p.add_argument("--only", help="ids that hold one of these texts, with commas")
-    p.add_argument("--device", default="cuda")
+    p.add_argument("--only", help="ids that begin with one of these, with commas")
+    p.add_argument("--device", default="cuda", choices=("cuda", "cpu"))
+    p.add_argument("--of", default="A40", help="whose blocks of the manifest")
     p.add_argument("--lock", type=Path, help="held for each row")
-    p.add_argument("--no-retired", action="store_true")
-    p.add_argument("--repeat-disturbed", action="store_true")
+    p.add_argument("--no-retirement", action="store_true")
     args = p.parse_args()
     if args.row:
         given = json.loads(args.out.read_text())
@@ -815,80 +792,50 @@ def main() -> None:
         sys.stdout.flush()
         os._exit(0)  # the row is written: nothing that ends late may change it
 
-    if bool(args.develop) == bool(args.manifest):
-        p.error("--develop, or --manifest with --frozen")
-    if args.develop:
-        manifest = Develop.manifest(args.develop)
-    else:
-        manifest = json.loads(args.manifest.read_text())
-        frozen = json.loads(args.frozen.read_text()) if args.frozen else p.error("frozen?")
-        from bench import schedule_v2
-
-        now = dict(commit=commit(), manifest_sha256=sha(args.manifest))
-        now |= dict(runner_sha256=sha(HERE), generator_sha256=sha(schedule_v2.__file__))
-        if apart := [k for k, v in now.items() if frozen.get(k) != v]:
+    manifest = json.loads(args.manifest.read_text())
+    if args.about:
+        args.about.write_text(json.dumps(finite(about(args, manifest)), indent=1))
+        return
+    if manifest["mode"] == "final":
+        frozen = json.loads(args.frozen.read_text()) if args.frozen else {}
+        here = now(args)
+        here.pop("manifest_sha256")  # drawn behind the freeze, which it names
+        apart = [k for k, v in here.items() if frozen.get(k) != v]
+        if not args.frozen or manifest["freeze_sha256"] != sha(args.frozen):
+            apart.append("the freeze record")
+        if apart:
             sys.exit(f"not what was frozen: {', '.join(apart)}")
         if args.only or args.starts != 3:
             sys.exit("the drawn cases run whole, three times")
-    cases = source(manifest).cases(manifest)
-    if args.about:
-        args.about.write_text(json.dumps(finite(about(args, manifest, cases))))
-        return
-    if args.only:
-        cases = [c for c in cases if any(t in c["id"] for t in args.only.split(","))]
-
-    def write(row: dict) -> None:
-        with args.out.open("a") as f:
-            f.write(json.dumps(finite(row), allow_nan=False) + "\n")
-
-    if args.out.exists():
-        write(dict(about="started again", at=time.time()))
-    else:
+    cases = {c["id"]: c for c in manifest["cases"]}
+    env = dict(manifest_sha256=sha(args.manifest), freeze_sha256=manifest["freeze_sha256"])
+    beside = Path(f"{args.out}.run.json")
+    if not beside.exists():
         with tempfile.TemporaryDirectory() as d:
-            env = os.environ | dict(MRLANG_WISDOM=f"{d}/wisdom")
-            ask = [sys.executable, str(HERE), *sys.argv[1:], "--about", f"{d}/about"]
-            subprocess.run(ask, check=True, env=env)
-            write(json.loads(Path(f"{d}/about").read_text()))
-    rows = [json.loads(line) for line in args.out.open()]
-    done = {(r["start"], r["id"], r["attempt"]): r for r in rows if "id" in r}
-    seed, whole = manifest["order_seed"], time.time()
-    for start in range(args.starts):
-        block = sorted(cases, key=lambda c: c["id"])
-        random.Random(f"{seed} {start}").shuffle(block)
-        todo = [(c, k, 0) for k, c in enumerate(block)]
-        while todo:
-            case, place, attempt = todo.pop(0)
-            row = done.get((start, case["id"], attempt))
-            if row is None:
-                about_row = dict(manifest=manifest, case=case, start=start, place=place)
-                about_row |= dict(attempt=attempt, retired=not args.no_retired)
-                about_row["round_seed"] = random.Random(
-                    f"{seed} {start} {case['id']}"
-                ).getrandbits(31)
-                row = one(args, about_row)
-                write(row)
-                ms, first = row.get("ms", {}), row.get("first", {})
-                said = f"{start} {place:3} {case['id']}: "
-                if "stopped" in row:
-                    said += f"STOPPED at {row['stopped_at']}: {row['stopped']}"
-                else:
-                    ways = row["every_way"]["median_ms"]
-                    best = min(ways, key=ways.get) if ways else "none"
-                    r = row.get("retired", {})
-                    said += (
-                        f"call {ms[CALL]:.3f} hand {ms.get('by hand', 0):.3f} best "
-                        f"{ways.get(best, 0):.3f} {best} of {len(ways)}; {row['decision']} "
-                        f"{row['selected']}; first {first.get('ms', 0):.0f} ms; without by "
-                        f"hand {r.get('second_largest') or 0:.3f} {r.get('none', '')}"
-                    )
-                    said += f"  WRONG {row['wrong_images']}" if row["wrong_images"] else ""
-                others = row["watch"].get("others", {}).get("processes")
-                said += f"  ANOTHER PROCESS ({others})" if others else ""
-                print(f"{said}  [{row['process_s']:.0f} s]", flush=True)
-            others = row.get("watch", {}).get("others", {}).get("processes")
-            if others and not attempt and args.repeat_disturbed:
-                todo.append((case, place, 1))  # behind its block, both are kept
-    write(dict(about="end", at=time.time(), seconds=time.time() - whole))
+            ask = [sys.executable, str(HERE), *sys.argv[1:], "--about", str(beside)]
+            wisdom = os.environ | dict(MRLANG_WISDOM=f"{d}/wisdom")
+            subprocess.run(ask, check=True, env=wisdom)
+    done = set()
+    with suppress(FileNotFoundError):
+        done = {(r["block"], r["id"]) for r in map(json.loads, args.out.open())}
+    whole, limit = time.time(), json.loads(beside.read_text()).get("card_bytes", 2**62)
+    for block in range(1, args.starts + 1):
+        for place, name in enumerate(manifest["devices"][args.of][block - 1], 1):
+            if (block, name) in done:
+                continue
+            if args.only and not name.startswith(tuple(args.only.split(","))):
+                continue
+            told = {k: v for k, v in cases[name].items() if k != "index"}
+            told |= dict(env, device=args.of, block=block, place=place)
+            given = dict(manifest=manifest, about=told | dict(device_limit_bytes=limit))
+            given["retirement"] = not args.no_retirement
+            given["order_seed"] = manifest["order_seeds"][args.of][block - 1][name]
+            row = one(args, given)
+            with args.out.open("a") as f:
+                f.write(json.dumps(finite(row), allow_nan=False) + "\n")
+            other = "  ANOTHER PROCESS" if row["contaminated"] else ""
+            print(f"{said(row)}{other}  [{row['process_s']:.0f} s]", flush=True)
+    print(f"{time.time() - whole:.0f} s")
 
 
 if __name__ == "__main__":
