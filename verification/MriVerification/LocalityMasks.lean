@@ -17,7 +17,7 @@ set_option warningAsError true
 
 namespace MriVerification.LocalityMasks
 
-variable {V K I O : Type*} [DecidableEq K]
+variable {V K I O : Type*}
 
 /-- Every ordered pair of distinct voxels is separated by some mask. -/
 def Separates (code : V → Finset K) : Prop :=
@@ -60,16 +60,16 @@ theorem local_iff_zero_outside [Fintype O] (code : V → Finset K)
     Local src dst J ↔ ZeroOutside code src dst J := by
   classical
   constructor
-  · intro local k w supported i outside
+  · intro hlocal k w supported i outside
     apply Finset.sum_eq_zero
     intro o _
     by_cases inside : k ∈ code (dst o)
     · have different : dst o ≠ src i := by
         intro same
         exact outside (same ▸ inside)
-      rw [local o i different, zero_mul]
+      rw [hlocal o i different, zero_mul]
     · rw [supported o inside, mul_zero]
-  · intro zero o i different
+  · intro hzero o i different
     obtain ⟨k, inside, outside⟩ := sep (dst o) (src i) different
     let w : O → ℝ := fun q => if q = o then 1 else 0
     have supported : ∀ q, k ∉ code (dst q) → w q = 0 := by
@@ -79,7 +79,7 @@ theorem local_iff_zero_outside [Fintype O] (code : V → Finset K)
         subst q
         exact absent inside
       simp [w, neq]
-    have h := zero k w supported i outside
+    have h := hzero k w supported i outside
     simpa [w, mul_ite] using h
 
 end MriVerification.LocalityMasks
