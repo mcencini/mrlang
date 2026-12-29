@@ -324,7 +324,7 @@ __global__ MRLANG_FINISHED_REGISTERS(L) void finished_kernel(Geom m, L l, const 
 		if (c > 0)
 			__syncthreads();
 
-		const Op op = ops.item(mine.item, c);
+		const Op op = ops.item(mine.item, blockIdx.z + c);
 
 		finished_block<Op::loads>(m, l, table, end.in(op.f, c, ops.coils), Op::loads ? op.f.in : op.f.out, op.w, 0 != fwd, T, reinterpret_cast<cplx*>(smem),
 				mine.x, blockIdx.y, threadIdx.x, blockDim.x);
@@ -340,7 +340,7 @@ bool launch_finished(const Geom& m, L l, const Twice<Op>& ops, cudaStream_t stre
 
 		using End = decltype(end);
 		static const Room room = room_of(finished_kernel<Op, L, End>);
-		const size_t many = rows * ops.items;
+		const size_t many = rows * ops.items * ops.sets;
 		const Launch b(MRLANG_WHO, { l.P, m.nx, many, m.S_in, m.n_in, m.n_out, fwd, ops.coils, std::is_same<End, Answer>::value }, PASS_STRIDED, l.P, 1, m.nx * many, room, stream);
 		const unsigned T = b.lines;
 		const cplx* table = twiddles(l.P);
@@ -350,7 +350,7 @@ bool launch_finished(const Geom& m, L l, const Twice<Op>& ops, cudaStream_t stre
 
 		l.bare = tune().bare;
 
-		const dim3 grid((unsigned)((m.nx + T - 1) / T) * ops.items, (unsigned)rows);
+		const dim3 grid((unsigned)((m.nx + T - 1) / T) * ops.items, (unsigned)rows, ops.sets);
 		finished_kernel<Op, L, End><<<grid, b.threads, shared_of(l.P, T, b.threads), stream>>>(m, l, table, ops, fwd ? 1 : 0, T, end);
 		return true;
 	});

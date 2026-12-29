@@ -5,7 +5,8 @@ import math
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _composed, _rigid
+from mrlang import _choices, _composed, _rigid, _stream
+from mrlang._coils import KernelMaps
 from mrlang._rigid import _split, _turning, shear_passes
 from test_algebra import cplx, rel
 
@@ -560,6 +561,7 @@ def test_shots_alike_go_one_way(more, device, monkeypatch):
         asked.append(op)
         name, way = list(_composed.ways(op._given, device, lacking=False).items())[-1]
         op._kept["choice", device] = {"selected": "given: " + name}
+        op._kept["choice", device]["most"] = 1 << 40
         return way
 
     monkeypatch.setattr(_composed, "chosen", found)
@@ -570,6 +572,75 @@ def test_shots_alike_go_one_way(more, device, monkeypatch):
     assert len(asked) == 3 * len(kinds)
     assert all(t["taken"][k] for t in shots for k in t["taken"])
     assert all(len(t["taken"]) == 3 for t in shots)
+
+
+@pytest.mark.parametrize("kernels", [False, True], ids=["maps", "kernels"])
+@pytest.mark.parametrize("more", [False, True], ids=["volume", "slab"])
+def test_a_trial_of_a_shot_has_all_it_reads_on_the_device(
+    more, kernels, device, monkeypatch
+):
+    """A shot keeps its lines on the host for its own kernel.  A trial runs that kernel
+    as any other product, whose weights have to lie where the image does."""
+    given = {"masks": masks("random")}
+    if more:
+        where = torch.tensor([[(g, s + 3 * g) for g in range(4)] for s in range(SHOTS)])
+        given = {"positions": where, "slice_phase": cplx(SHAPE[0], 4, seed=3)}
+    coils = cplx(COILS, 6, 6, 6, seed=1) if kernels else maps("cpu")
+    if kernels:
+        given.update(kernels=True, image_shape=SHAPE)
+    still = mr.ShotSense(coils, voxel_size=VOXEL, **given)._still
+    # A device without values stands in for a card.
+    maps_there = coils.to("meta")
+    still.maps = KernelMaps(maps_there, SHAPE) if kernels else maps_there
+
+    made = []
+
+    def product(C, scale, *given):
+        held = [v for v in vars(C).values() if isinstance(v, torch.Tensor)]
+        held += [*getattr(C, "by", ()), *given, scale]
+        made.append({w.device.type for w in held if w is not None})
+        return mr.FFT(SHAPE, (0, 1))
+
+    monkeypatch.setattr(_rigid, "_line_product", product)
+    monkeypatch.setattr(_rigid, "_line_passes", product)
+    for way in range(3):
+        op = still._on_trial(0, way)
+        assert op._given is not None and op._spends == (way == _rigid.NORMAL)
+    assert len(made) == 6 and all(kinds == {"meta"} for kinds in made)
+    kept = still.shots[0]["uncentred"]
+    assert all(w is None or w.device.type == "cpu" for w in kept)
+
+
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)], ids=["fewer first", "more first"])
+@pytest.mark.parametrize("room", [4, 6, 1000])
+def test_a_later_shot_is_held_to_its_own_memory(order, room, device, monkeypatch):
+    """The way of the first shot is a hint: the second takes it only where a choice of
+    its own might, and is asked itself where it may not."""
+    where = torch.zeros(2, *SHAPE[:2], dtype=torch.bool)
+    for s, count in enumerate((4, 7)):  # as many up to a factor of two
+        where[s, range(count), [3 * z % 7 + 7 * s for z in range(count)]] = True
+    coils, end = maps(device), 8 * math.prod(SHAPE)
+    monkeypatch.setattr(_rigid._ShotLines, "_by_compiler", lambda *_: None)
+    monkeypatch.setattr(_stream, "available", lambda device: 1 << 40)
+    monkeypatch.setattr(_choices, "remembered", lambda *_: None)
+    monkeypatch.setattr(_choices, "tries", lambda: True)
+    monkeypatch.setattr(
+        _choices,
+        "pick",
+        lambda what, case, costs, *a, **k: next(n for n in costs if n != "kernels"),
+    )
+    asked, trial = [], _rigid._ShotLines._on_trial
+    monkeypatch.setattr(
+        _rigid._ShotLines, "_on_trial", lambda *of: asked.append(of) or trial(*of)
+    )
+    still = mr.ShotSense(coils, where, VOXEL)._still
+    first, second = order
+    assert still._taken(first, _rigid.NORMAL) is not None and len(asked) == 1
+    monkeypatch.setattr(_stream, "available", lambda device: room * end)
+    way = still._taken(second, _rigid.NORMAL)
+    if way is not None:
+        assert 8 * way.work + end <= room * end // 4
+    assert (way is not None) == (len(asked) == 1) == (room == 1000)
 
 
 def test_priors_go_with_poses(device):

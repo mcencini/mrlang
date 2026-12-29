@@ -155,6 +155,19 @@ def test_a_step_in_cpp_is_the_step_in_pytorch(name, learned, device):
                 assert not a.any()
 
 
+@pytest.mark.parametrize("held", [0.0, 1.0])
+def test_a_preconditioner_is_planned_before_it_has_numbers(held, monkeypatch):
+    """New memory often holds the same number everywhere, a large array always: that is
+    no reason to leave out the transforms around weights still to come."""
+    monkeypatch.setattr(
+        torch, "empty_like", lambda t, **k: torch.full_like(t, held, **k)
+    )
+    A, b = problem("cpu", (16, 12))
+    block = blocks(A, False, "cpu")["admm, a few steps"]()
+    want = unrolled(block, A, b, native=False)[0]
+    assert rel(unrolled(block, A, b)[0], want) < 2e-5
+
+
 @pytest.mark.parametrize("name", ["ist", "fista", "ist, positive"])
 def test_a_step_in_double_precision(name):
     A, b = problem("cpu", (16, 12))

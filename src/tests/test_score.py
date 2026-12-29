@@ -80,6 +80,7 @@ def score(tmp_path_factory):
     out = tmp_path_factory.mktemp("score")
     (out / "score.cpp").write_text(UNIT)
     how = ["-O1", "-std=c++17", "-fPIC", "-shared", f"-I{card_on_host.RUNTIME}"]
+    how += card_on_host.LOADABLE
     built = out / "score.so"
     subprocess.run(
         [card_on_host.COMPILER, *how, out / "score.cpp", "-o", built], check=True

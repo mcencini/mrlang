@@ -102,3 +102,121 @@ the original solve. Keep the encoding fixed through all derivatives.
 Supported interfaces are PyTorch autograd and forward AD. Trainable
 weights, NUFFT derivatives, torch.func transforms and derivatives of
 truncated LSQR or LSMR iterations remain outside this contract.
+
+## Opting into direct reductions and CG (#259)
+
+For a fixed, positively damped CPU problem, authorize normal equations
+when choosing a solver with
+
+```python
+fit = mr.least_squares(A, b, method="auto", damp=0.5, allow_normal=True)
+print(fit.method, fit.reason, fit.converged, fit.state_bytes)
+```
+
+The existing default keeps selection between LSQR and LSMR. A request
+for any of `"direct"`, `"cg"`, `"lsqr"` or `"lsmr"` pins that algorithm.
+The first two require positive damping and `implicit=False`. Auto keeps
+the original pair for undamped or implicit solves. No shift is added
+to obtain eligibility.
+
+The selector uses structure and vector storage. It makes no wall-time
+prediction. With n image entries and m acquisition entries it applies
+these rules in order.
+
+1. With no state cap, prefer a verified direct reduction from the
+   [shifted solver](shifted-choice.md). These include pointwise coil
+   power, unitary Fourier coordinate changes and independent dense Mix
+   blocks. Automatic Cholesky requires at most as many columns as rows
+   and as the iteration limit. Forming the local Gram alone takes work
+   proportional to one matrix application per column.
+2. Consider CG for m ≥ 2n, where keeping one fewer acquisition vector
+   saves at least a quarter of LSQR state. Also use CG if LSQR exceeds
+   the cap and CG fits. Bind A and Aᴴ once as successive programs. The
+   original right side Aᴴb becomes the initial residual, giving 8(4n+m)
+   bytes of vector state including the intermediate data vector.
+3. Otherwise prefer LSMR and then LSQR as described above. If no eligible
+   solver fits, raise before allocating the solver vectors.
+
+Direct reports the solution, image residual and data residual sizes
+together. Local factors, coordinate changes and operator workspace are
+extra. With a state cap, auto excludes direct and a pinned direct request
+raises. A solver-state cap does not bound process peak memory.
+
+Direct and CG solve (AᴴA + d²I)x = Aᴴb. Both count right-side formation
+and a final forward and adjoint check of the original residual. Direct
+reports zero iterations. CG tests its recursive residual periodically,
+targeting half the requested tolerance with a single-precision epsilon
+floor to allow for rounding drift. Only the recomputed
+normal residual at the user's tolerance determines `converged`. No
+algorithm is substituted after a failed solve.
+
+The test `test_budget_boundaries_and_pins` uses the same complex 5 × 4
+Mix and data at d = 0.5. Uncapped auto selected direct. Caps of 240,
+208 and 168 bytes selected LSMR, LSQR and CG respectively. All four
+agreed within the tested tolerance. A cap of 167 bytes was rejected.
+
+## Timing repeated CPU solves
+
+When the same fixed encoding will serve many similar acquisitions, measure
+the eligible methods on representative data once. Tuning is explicit.
+
+```python
+plan = mr.tune_least_squares(A, representative, damp=0.5, allow_normal=True)
+print(plan.method, plan.reason, plan.tuning_ns)
+for trial in plan.trials:
+    print(trial.method, trial.median_ns, trial.iterations, trial.rejection)
+fit = plan.solve(next_acquisition)
+```
+
+The structural policy above supplies the baseline. Its eligibility rules
+also govern timing, including the opt-in for normal equations, positive
+damping for CG and direct, and the solver-state cap. Tuning is restricted
+to fixed, untracked complex64 CPU data. A stationary zero start has no
+representative iteration cost and is rejected.
+
+Each method gets a warmup and then five rounds by default (3 to 31
+configurable). A private seeded shuffle changes order each round. Each
+sample includes a complete call, with setup, any local factorization,
+iterations and the original residual check. Every warmup and timed
+solution must converge to qualify. A numerical failure removes that
+method. The plan retains timings, iteration counts and relative normal
+residuals for successful timing samples. A rejection takes precedence
+over any earlier samples. Unexpected implementation errors propagate.
+
+To displace a converged baseline, a candidate needs both a lower median
+and wins in at least three quarters of paired rounds. This is a noise
+guard. It offers no statistical guarantee. The lowest median among those
+challengers wins. If the baseline failed, use the lowest converged median.
+If none converge, raise. Calibration cost includes rejected trials and
+warmups. A saving per acquisition must cover this cost over future uses.
+
+The plan pins the method and numerical settings. It retains the operator,
+with no cached images or factorization. It checks CPU thread count,
+explicit memory budget and PyTorch weight versions before each solve.
+Keep the operator fixed. Replacing tensors, modifying storage outside
+PyTorch or changing system load can invalidate timings. Retune when the
+acquisition distribution changes. A replay that misses the target raises
+and never silently changes methods. Existing auto and pinned calls have
+no tuning overhead.
+
+### CPU timing check
+
+Run `PYTHONPATH=src python src/tests/bench_least_squares_tune.py` with
+optimized native kernels. Two fresh processes pinned to one CPU used
+seven calibration rounds and 15 paired noisy acquisitions per problem.
+The table reports each run in order. Positive median savings mean the
+plan was faster than structural auto, before paying for calibration.
+
+| Problem | Auto | Tuned | Calibration (ms) | Median paired savings (µs) |
+| --- | --- | --- | --- | --- |
+| 12 × 6 Mix | direct | LSQR / LSMR | 30 / 44 | 569 / 630 |
+| 32² Cartesian | direct | LSQR / direct | 41 / 31 | 151 / −324 |
+| 32² weighted | CG | CG / LSMR | 42 / 34 | 429 / 441 |
+| 32² radial | CG | CG / CG | 262 / 340 | −174 / 1009 |
+
+Mix would repay calibration after roughly 53 and 71 similar solves at
+these medians. On every imaging problem the middle half of paired
+differences spanned zero in both runs, even when comparing the same
+method. These measurements do not establish an imaging speedup.
+All 240 solves passed an independent normal residual check at 1e-5,
+with a maximum relative residual below 5.12e-6.

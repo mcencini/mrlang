@@ -92,6 +92,7 @@ def planner(tmp_path_factory):
     out = tmp_path_factory.mktemp("plans")
     (out / "plans.cpp").write_text(UNIT)
     how = ["-O1", "-std=c++17", "-fPIC", "-shared", f"-I{card_on_host.RUNTIME}"]
+    how += card_on_host.LOADABLE
     built = out / "plans.so"
     subprocess.run(
         [card_on_host.COMPILER, *how, out / "plans.cpp", "-o", built], check=True

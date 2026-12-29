@@ -52,6 +52,7 @@ from ._linop import (
     _real_parts,
     adjoint_pair,
     as_given,
+    refilled,
     weighed,
 )
 from ._rewrite import _plain, planes
@@ -1178,14 +1179,16 @@ def _volume(space) -> tuple[int, ...]:
 
 def _alike(f: LinearOperator, axis: int) -> tuple[int, ...]:
     """The axis of the weights of ``f`` that is ``axis`` of the volume, where
-    they are alike along it.  Read off the values where nothing else says so."""
+    they are alike along it.  Read off the values where nothing else says so and
+    they are there to stay."""
     w, matrix = as_given(f), type(f) is Mix
     at = w.dim() - 3 + axis
     if at < int(matrix):  # not given at all
         return ()
     known = w.shape[at] == 1 != f.oshape[axis - 3]
     known = known or (not matrix and len(f.oshape) - 3 + axis in f._constant)
-    return (at,) if known or _same(w, at) else ()
+    lasts = not refilled(_plain(f)[0])
+    return (at,) if known or (lasts and _same(w, at)) else ()
 
 
 #: Bytes that may stay on a device between two solves.

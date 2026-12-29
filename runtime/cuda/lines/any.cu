@@ -3,6 +3,7 @@
 #include "pair.cuh"
 #include "expand.cuh"
 #include "finished.cuh"
+#include "registers.cuh"
 
 #include <map>
 #include <memory>
@@ -561,6 +562,84 @@ static void row_times(const Table& m, unsigned i, unsigned count, size_t k, cons
 	}
 }
 
+#ifdef MRLANG_SHUFFLES
+/* C images `S` apart times the Hermitian matrices of which one triangle is kept, `row` bytes from
+ * an entry to the next: all rows in one trip.  Each image is read once and not C times, and an
+ * entry once for the two places it has.  Twice as fast as a row at a time for 2, 3 and 4. */
+template <bool ADDS, size_t... C>
+static size_t square_times(const char* m, ptrdiff_t row, bool conj, const cplx* v, size_t S, cplx* to, size_t D, size_t n, std::index_sequence<C...> of)
+{
+	constexpr size_t W = Turned::W;
+	constexpr std::make_index_sequence<W> lanes{};
+	const Register::all signs = Turned::signs(lanes) * (conj ? -1.f : 1.f);
+	size_t i = 0;
+
+	for (; i + W / 2 <= n; i += W / 2) {
+
+		const Register::all x[] = { Register::of((const float*)(v + C * S + i))... };
+		const Register::all turned[] = { Turned::swap(x[C], lanes)... };
+		Register::all re[] = { (void(C), Register::all{})... }, im[] = { (void(C), Register::all{})... };
+
+		const auto entry = [&](auto lo, auto hi) __attribute__((always_inline)) {
+
+			constexpr size_t L = decltype(lo)::value, H = decltype(hi)::value;
+
+			if constexpr (L <= H) {
+
+				const Register::all e = Register::of((const float*)(m + (ptrdiff_t)(L + H * (H + 1) / 2) * row) + 2 * i);
+				const Register::all a = Turned::real(e, lanes), b = Turned::imag(e, lanes);
+
+				re[L] += a * x[H];
+				im[L] += b * turned[H];
+
+				if constexpr (L < H) {
+
+					re[H] += a * x[L];
+					im[H] -= b * turned[L];
+				}
+			}
+		};
+		const auto column = [&](auto hi) __attribute__((always_inline)) { (entry(std::integral_constant<size_t, C>{}, hi), ...); };
+		const auto store = [&](size_t c) __attribute__((always_inline)) {
+
+			float* const y = (float*)(to + c * D + i);
+			const Register::all sum = re[c] + im[c] * signs;
+
+			Register::to(y, ADDS ? Register::of(y) + sum : sum);
+		};
+
+		(column(std::integral_constant<size_t, C>{}), ...);
+		(store(C), ...);
+	}
+
+	(void)of;
+	return i;
+}
+#endif
+
+/* All rows of the matrices of a run of places times the images, `S` apart, into `to`, `D` apart.  */
+static void rows_times(const Table& m, unsigned rows, unsigned count, size_t k, const cplx* v, size_t S, cplx* to, size_t D, size_t n)
+{
+	size_t done = 0;
+
+#ifdef MRLANG_SHUFFLES
+	if ((Table::NOWHERE != k) && (0 != m.packed) && (rows == count) && (1 == m.along()) && (compose::COMPLEX == m.kind / 2 * 2)) {
+
+		const char* const from = m.p + (ptrdiff_t)k * (ptrdiff_t)compose::bytes_of(m.kind);
+		const auto all = [&](auto of) { return square_times<false>(from, m.row, 0 != m.kind % 2, v, S, to, D, n, of); };
+
+		switch (count) {
+		case 2: done = all(std::make_index_sequence<2>{}); break;
+		case 3: done = all(std::make_index_sequence<3>{}); break;
+		case 4: done = all(std::make_index_sequence<4>{}); break;
+		default: break;
+		}
+	}
+#endif
+	for (unsigned i = 0; (done < n) && (i < rows); i++)
+		row_times(m, i, count, (Table::NOWHERE == k) ? k : k + done, v + done, S, to + i * D + done, n - done);
+}
+
 /* The images of a row, that times each, as one. */
 static void rowed_sum(const Rowed& row, const cplx* from, cplx* to, size_t n)
 {
@@ -643,8 +722,7 @@ void AcrossOf<Table>::run(const cplx* from, size_t F, cplx* room, size_t S, cplx
 
 			some = together(there, k, a, b, (unsigned)(c + from), n - from);
 
-			for (unsigned i = 0; i < rows; i++)
-				row_times(there, i, count, k, v + from, S, made + i * MRLANG_LINES_RUN + from, some);
+			rows_times(there, rows, count, k, v + from, S, made + from, MRLANG_LINES_RUN, some);
 		}
 
 	} else {
@@ -1332,7 +1410,7 @@ struct Beside {
 
 	unsigned items, coils;
 	bool one = false;	/* image that all items load */
-	unsigned each = 0;	/* `Twice` */
+	unsigned sets = 1;	/* `Twice` */
 };
 
 template <class Op>
@@ -1340,7 +1418,7 @@ static Many<Op> many(const Op& a, const Op& b, Beside n)
 {
 	Many<Op> all(a, b, n.items, n.coils);
 
-	all.share = n.one ? ((0 != n.each) ? n.each : n.items) : 1;
+	all.one = n.one;
 	return all;
 }
 
@@ -2635,21 +2713,23 @@ struct Any {
 		if (!sides(more.passes[which + (twice ? second : 0)], more, src, dst, adds, work + further, strip, far))
 			return false;
 
-		/* Items that load one image follow each other. */
-		if (twice && !one) {
+		/* Each writes an image of its own, or part of one (`Twice::sets`).  Those that load one image follow each other. */
+		const bool apart = twice && !one;
+
+		if (apart) {
 
 			const bool shared = !beside.one && (side[0].p == far[0].p);
-			unsigned inner = (unsigned)group.times;
+			unsigned inner = (unsigned)group.times, outer = (unsigned)group.items;
 
 			if (beside.one) {
 
 				swapped = true;
 				std::swap(other[0], far[0]);
 				std::swap(other[1], far[1]);
-				inner = (unsigned)group.items;
+				std::swap(inner, outer);
 			}
 
-			beside = { (unsigned)(group.items * group.times), 1u, beside.one || shared, inner };
+			beside = { inner, 1u, beside.one || shared, outer };
 		}
 #endif
 
@@ -2716,8 +2796,8 @@ struct Any {
 				const int64_t behind = ((group.items > 1) && !inside) ? held : 0;
 				const auto item = [&](const Side* ends) { return of(ends, next, after, behind); };
 				const auto time = [&](const Side* ends) { return of(ends, more.passes[which + (twice ? second : 0)], more, further); };
-				const Twice<Op> ops(many(of(side, p, part, 0), swapped ? time(other) : item(other), (twice && (0 == beside.each)) ? Beside{ (unsigned)group.times, (unsigned)group.items } : beside),
-					swapped ? item(far) : time(far), twice, beside.each);
+				const Twice<Op> ops(many(of(side, p, part, 0), swapped ? time(other) : item(other), (twice && !apart) ? Beside{ (unsigned)group.times, (unsigned)group.items } : beside),
+					swapped ? item(far) : time(far), twice, beside.sets);
 
 				return by_length(l, [&](auto l) { return launch_finished(m, l, ops, s, rows, p.forward, answer); });
 			};
@@ -2752,7 +2832,7 @@ struct Any {
 					line_of(then) = decltype(op){ other[0], other[1], d1, d2, scale, 0 };
 					line_of(there) = decltype(op){ far[0], far[1], d1, d2, scale, 0 };
 
-					const Twice<decltype(one)> ops(many(one, then, (twice && (0 == beside.each)) ? Beside{ (unsigned)group.times, (unsigned)group.items } : beside), there, twice, beside.each);
+					const Twice<decltype(one)> ops(many(one, then, (twice && !apart) ? Beside{ (unsigned)group.times, (unsigned)group.items } : beside), there, twice, beside.sets);
 
 					/* What the coils of a block do one after the other: all to one image, or each to its own. */
 					const bool sums = (ops.coils > 1) && (other[1].p == side[1].p) && (0 != other[1].adds) && (0 == side[1].row.many)

@@ -276,23 +276,7 @@ def solve(
             precond=plan.precond,
         )
     else:
-        # A = B F. In coordinates y = F x, solve (B* B + lam I) y = F b.
-        rhs = b if transform is None else transform(b)
-        if kind == "mix":
-            chosen, reason = "mix", "independent dense Mix blocks"
-            x = _mix_solve.shifted(local, rhs, lam=lam, tol=tol)
-        else:
-            chosen, reason = "diagonal", "pointwise normal"
-            x = _diagonal.shifted(local, rhs, lam=lam, gain=gain)
-        if transform is not None:
-            chosen, reason = "fft_" + chosen, reason + " in Fourier coordinates"
-            if gain is not None:
-                reason += " with constant coil maps on retained FFT axes"
-            x = transform.H(x)
-        elif gain is not None:
-            reason += " with constant-magnitude weights along FFT axes"
-        elif local is not encoding:
-            reason += " after cancelling unitary output FFT"
+        x, chosen, reason = _direct(encoding, b, lam, tol, local, transform, gain, kind)
 
     r = encoding.H(encoding(x)) + lam * x - b
     error = float(torch.linalg.vector_norm(r, dtype=torch.complex128)) / norm
@@ -301,3 +285,25 @@ def solve(
             f"{chosen} ({reason}) missed original residual {error} > {tol}"
         )
     return Result(x, chosen, label, reason, error)
+
+
+def _direct(encoding, b, lam, tol, local, transform, gain, kind):
+    """Apply a verified local reduction before the caller checks its residual."""
+    # A = B F. In coordinates y = F x, solve (B* B + lam I) y = F b.
+    rhs = b if transform is None else transform(b)
+    if kind == "mix":
+        chosen, reason = "mix", "independent dense Mix blocks"
+        x = _mix_solve.shifted(local, rhs, lam=lam, tol=tol)
+    else:
+        chosen, reason = "diagonal", "pointwise normal"
+        x = _diagonal.shifted(local, rhs, lam=lam, gain=gain)
+    if transform is not None:
+        chosen, reason = "fft_" + chosen, reason + " in Fourier coordinates"
+        if gain is not None:
+            reason += " with constant coil maps on retained FFT axes"
+        x = transform.H(x)
+    elif gain is not None:
+        reason += " with constant-magnitude weights along FFT axes"
+    elif local is not encoding:
+        reason += " after cancelling unitary output FFT"
+    return x, chosen, reason

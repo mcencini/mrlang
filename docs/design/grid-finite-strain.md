@@ -66,3 +66,12 @@ log checks must pass at every site in every sample before inversion. A
 failure raises for the whole call, including with nested mapped axes.
 The products are independent derivatives within the admissible domain.
 See `test_finite_strain.py` for componentwise reference calculations.
+
+For fixed displacement directions v and w, two successive JVPs of
+the scalar energy evaluate the directional stiffness wᵀ Hᵤᵤ v.
+An outer `torch.func.grad` can differentiate this scalar with respect
+to displacement, material fields and spacing without assembling Hᵤᵤ.
+Both finite-strain models are checked against three reverse passes
+through componentwise energies in `test_finite_strain.py`. See the
+[stencil transform limits](face-flux.md#differentiating-directional-curvature)
+for the supported orders.

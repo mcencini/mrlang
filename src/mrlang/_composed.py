@@ -31,6 +31,7 @@ from ._linop import (
     _once,
     as_given,
     bare,
+    refilled,
 )
 
 #: ``Factor::Kind`` of compose.h.
@@ -78,7 +79,7 @@ def _alike(f: LinearOperator, w: torch.Tensor) -> torch.Tensor:
     """A pattern or another real function with one entry along every axis where all are
     the same: the transforms there and back along it undo each other.  Not one that is
     written into between runs."""
-    if w.is_complex() or w.requires_grad or getattr(f, "_refilled", False):
+    if w.is_complex() or w.requires_grad or refilled(f):
         return w
     from ._choices import _level
 
@@ -986,6 +987,25 @@ def _way_of(op: LinearOperator, device: torch.device, name: str) -> Composed | s
 PARTS = "kernels"
 
 
+def _works_in(way: Composed, end: int, spends: bool) -> int:
+    """The bytes of a way beside its ends, for one that is listed and one that is
+    remembered: the kernels may write over their input (``spends``), and passes that do
+    not need an array more, of ``end``."""
+    return 8 * way.work + (end if spends else 0)
+
+
+def fits(
+    way, op: LinearOperator, device: torch.device, most: int, spends: bool
+) -> bool:
+    """Whether ``way`` through ``op`` may be taken without a look at others: one that
+    was chosen for an operator like it, where it might work in ``most`` bytes."""
+    if not isinstance(way, Composed):
+        return False
+    end = 8 * max(math.prod(op.ishape), math.prod(op.oshape))
+    room = _stream.available(device) // 4
+    return _works_in(way, end, spends) <= min(most, room)
+
+
 def _taken(
     op: LinearOperator, passes: Composed, device: torch.device
 ) -> Composed | None:
@@ -1030,6 +1050,7 @@ def _taken(
         little = _choices.SMALL if card is None else 2 << 20
         return min(usual + max(little, usual // 100), room // 4)
 
+    works_in = functools.partial(_works_in, end=end, spends=op.__dict__.get("_spends"))
     most = limit(0)
     if parts is not None and parts[1] > most:
         parts = None
@@ -1042,12 +1063,12 @@ def _taken(
     if (name := _choices.remembered("passes", case, among, device)) is not None:
         found = None if name == PARTS else _way_of(op, device, name)
         # There may be less room than when it was timed.
-        work = 8 * found.work if isinstance(found, Composed) else 0
+        work = works_in(found) if isinstance(found, Composed) else 0
         if parts is not None and card is not None and most < work <= room // 4:
             most = limit(_own_of(parts, op, device))
         fits = work <= most
         if fits and not isinstance(found, str) and (found or parts) is not None:
-            told.update(selected=name, decision="wisdom")
+            told.update(selected=name, decision="wisdom", most=most)
             return found
 
     lined = op.__dict__.get("_in_lines")  # by places that are listed, or turned
@@ -1059,11 +1080,10 @@ def _taken(
         # takes as long as a few iterations.
         if 8 * passes.work <= most:
             told.update(selected=None, decision="formula")  # `told` finds its name
+            told["most"] = max(most, works_in(passes))
             return passes
     listed = _every_way(op, device, lacking=False)
-    # What the kernels write over their input and passes do not is an array more.
-    more = end if op.__dict__.get("_spends") else 0
-    held = {n: 8 * w.work + more for n, w in listed.items() if isinstance(w, Composed)}
+    held = {n: works_in(w) for n, w in listed.items() if isinstance(w, Composed)}
     if card is not None and parts is not None and _choices.tries():
         times = {n: seconds(listed[n]) for n in held}
         if _held_back(times, held, most, room // 4):
@@ -1073,6 +1093,7 @@ def _taken(
     if not lean and parts is not None:
         told.update(selected=PARTS, decision="memory")
         return None
+    refused = dict.fromkeys(held.keys() - lean.keys(), "over the limit of memory")
     fits = lean or {(n := min(held, key=held.get)): listed[n]}
     rules = next(iter(fits))
     if card is not None:
@@ -1080,6 +1101,13 @@ def _taken(
             n: fits[n]
             for n in _choices.leading({n: seconds(w) for n, w in fits.items()})
         }
+        refused.update(dict.fromkeys(lean.keys() - fits.keys(), "not among the first"))
+    told["refused"] = {
+        n: _known_of(listed[n], held[n], seconds(listed[n]))
+        | {"state": "refused", "reason": why}
+        for n, why in refused.items()
+        if n not in fits
+    }
     # The formula tells what is not worth a trial, and no more: the bytes moved do not
     # know what stays in a cache.  So the way by the rules is only left for one that was
     # timed.  What a kernel of all of ``op`` works in is not known, and on a card the
@@ -1118,6 +1146,7 @@ def _taken(
     name = _choices.pick("passes", case, costs, runs, device, **how)
     known = {n: _known_of(fits.get(n), held[n], costs[n]) for n in costs}
     told.update(selected=name, candidates=known)
+    told["most"] = max(most, held[name])
     if not lean:  # none is within the limit: the one that works in the least
         told["decision"] = "memory"
     return None if name == PARTS else fits[name]
@@ -1199,7 +1228,7 @@ def told(op: LinearOperator, device: torch.device) -> dict:
             every[name] = _known_of(way, 8 * way.work, None)
     if (parts := _apart_from(op, device)) is not None:
         every[PARTS] = _known_of(None, parts[1], None)
-    every.update(kept.get("candidates", {}))
+    every.update(kept.get("refused", {}) | kept.get("candidates", {}))
     selected = kept.get("selected")
     if selected is None and kept.get("decision") == "formula":  # the first there is
         selected = next(n for n, w in every.items() if w["state"] == "eligible")
