@@ -1,0 +1,88 @@
+23:38:55, load 1.67
+== 
+c00-25 a first given: 3d 4*[line0(1|0) line1> line2] / launches 1 x at 0
+  named a             2.554 ms  image apart 0.0e+00
+  public a            2.565 ms  image apart 0.0e+00
+  named b             2.457 ms  image apart 0.0e+00
+  public b            2.468 ms  image apart 0.0e+00
+  public a again      2.565 ms  image apart 0.0e+00
+  a: Sampled._table 176640, Sampled._table 265728, Sampled._table 310272, Sampled._table 221184, Sampled._begins 680960, Coils.weights 0
+  b: Sampled._table 354816, Sampled._table 443904, Sampled._table 488448, Sampled._table 399360, Sampled._begins 1110016, Coils.weights 0
+c00-26 a first given: 3d 4*[line2 <line1 line0(0|1)] / launches 1 x at 0
+  named a             2.891 ms  image apart 0.0e+00
+  public a            2.902 ms  image apart 0.0e+00
+  named b             3.079 ms  image apart 0.0e+00
+  public b            3.089 ms  image apart 0.0e+00
+  public a again      2.903 ms  image apart 0.0e+00
+  a: Coils.weights 0, Sampled._table 176640, Sampled._table 265728, Sampled._table 310272, Sampled._table 221184, Sampled._begins 680960
+  b: Coils.weights 0, Sampled._table 354816, Sampled._table 443904, Sampled._table 488448, Sampled._table 399360, Sampled._begins 1110016
+x-01 a first 3d 4*[line0(1|0) line1>(0|1)] / launches 1 x at 0
+  public a           11.013 ms  image apart 0.0e+00
+  public b           10.581 ms  image apart 0.0e+00
+  a: Sampled._table 354816, Sampled._table 443904, Sampled._table 488448, Sampled._table 399360, _ShotLines.maps 0, _ShotLines.shots.pattern 1476224, _ShotLines.shots.pattern 1240320, _ShotLines.shots.pattern 323200, _ShotLines.weights 89088
+  b: Sampled._table 887808, Sampled._table 976896, Sampled._table 1021440, Sampled._table 932352, _ShotLines.maps 0, _ShotLines.shots.pattern 1766592, _ShotLines.shots.pattern 1471552, _ShotLines.shots.pattern 259392, _ShotLines.weights 622080
+x-02 a first 3d 4*[<line1(1|0) line0(0|1)] / launches 1 x at 0
+  public a           11.672 ms  image apart 0.0e+00
+  public b           12.511 ms  image apart 0.0e+00
+  a: _ShotLines.maps 0, _ShotLines.shots.pattern 1444096, _ShotLines.shots.pattern 1886720, _ShotLines.shots.pattern 1680512, _ShotLines.weights 89088, Sampled._table 354816, Sampled._table 443904, Sampled._table 488448, Sampled._table 399360
+  b: _ShotLines.maps 0, _ShotLines.shots.pattern 758976, _ShotLines.shots.pattern 1201472, _ShotLines.shots.pattern 1643968, _ShotLines.weights 622080
+c00-05 a first 3d 4*[line0(1|0) line1 line2(0|1)] / launches 1 x at 0
+  named a             3.491 ms  image apart 0.0e+00
+  public a            3.500 ms  image apart 0.0e+00
+  named b             3.729 ms  image apart 0.0e+00
+  public b            3.738 ms  image apart 0.0e+00
+  public a again      3.499 ms  image apart 0.0e+00
+  a: Sampling.weights 0, Coils.weights 0
+  b: Sampling.weights 0, Coils.weights 0
+c10-25 a first given: 3d 4*[line0(1|0) line1> line2] / launches 1 x at 0
+  named a             5.222 ms  image apart 0.0e+00
+  public a            5.233 ms  image apart 0.0e+00
+  named b             5.225 ms  image apart 0.0e+00
+  public b            5.236 ms  image apart 0.0e+00
+  public a again      5.231 ms  image apart 0.0e+00
+  a: Sampled._table 314880, Sampled._table 472576, Sampled._table 551424, Sampled._table 393728, Sampled._begins 1208320, Coils.weights 0
+  b: Sampled._table 630272, Sampled._table 787968, Sampled._table 866816, Sampled._table 709120, Sampled._begins 0, Coils.weights 0
+== --reversed
+c00-25 b first given: 3d 4*[line0(1|0) line1> line2] / launches 1 x at 0
+  named a             2.457 ms  image apart 0.0e+00
+  public a            2.468 ms  image apart 0.0e+00
+  named b             2.560 ms  image apart 0.0e+00
+  public b            2.571 ms  image apart 0.0e+00
+  public a again      2.468 ms  image apart 0.0e+00
+  a: Sampled._table 354816, Sampled._table 443904, Sampled._table 488448, Sampled._table 399360, Sampled._begins 680960, Coils.weights 0
+  b: Sampled._table 176640, Sampled._table 265728, Sampled._table 310272, Sampled._table 221184, Sampled._begins 1110016, Coils.weights 0
+c00-26 b first given: 3d 4*[line2 <line1 line0(0|1)] / launches 1 x at 0
+  named a             2.886 ms  image apart 0.0e+00
+  public a            2.897 ms  image apart 0.0e+00
+  named b             2.900 ms  image apart 0.0e+00
+  public b            2.910 ms  image apart 0.0e+00
+  public a again      2.897 ms  image apart 0.0e+00
+  a: Coils.weights 0, Sampled._table 354816, Sampled._table 443904, Sampled._table 488448, Sampled._table 399360, Sampled._begins 680960
+  b: Coils.weights 0, Sampled._table 176640, Sampled._table 265728, Sampled._table 310272, Sampled._table 221184, Sampled._begins 1110016
+x-01 b first 3d 4*[line0(1|0) line1>(0|1)] / launches 1 x at 0
+  public a           10.585 ms  image apart 0.0e+00
+  public b           10.978 ms  image apart 0.0e+00
+  a: Sampled._table 887808, Sampled._table 976896, Sampled._table 1021440, Sampled._table 932352, _ShotLines.maps 0, _ShotLines.shots.pattern 168320, _ShotLines.shots.pattern 1380352, _ShotLines.shots.pattern 463232, _ShotLines.weights 622080
+  b: Sampled._table 354816, Sampled._table 443904, Sampled._table 488448, Sampled._table 399360, _ShotLines.maps 0, _ShotLines.shots.pattern 267072, _ShotLines.shots.pattern 709696, _ShotLines.shots.pattern 533184, _ShotLines.weights 89088
+x-02 b first 3d 4*[<line1(1|0) line0(0|1)] / launches 1 x at 0
+  public a           12.046 ms  image apart 0.0e+00
+  public b           12.420 ms  image apart 0.0e+00
+  a: _ShotLines.maps 0, _ShotLines.shots.pattern 828928, _ShotLines.shots.pattern 1271424, _ShotLines.shots.pattern 1035584, _ShotLines.weights 622080, Sampled._table 887808, Sampled._table 976896, Sampled._table 1021440, Sampled._table 932352
+  b: _ShotLines.maps 0, _ShotLines.shots.pattern 1394816, _ShotLines.shots.pattern 1837440, _ShotLines.shots.pattern 893568, _ShotLines.weights 89088
+c00-05 b first 3d 4*[line0(1|0) line1 line2(0|1)] / launches 1 x at 0
+  named a             3.467 ms  image apart 0.0e+00
+  public a            3.477 ms  image apart 0.0e+00
+  named b             3.344 ms  image apart 0.0e+00
+  public b            3.356 ms  image apart 0.0e+00
+  public a again      3.474 ms  image apart 0.0e+00
+  a: Sampling.weights 0, Coils.weights 0
+  b: Sampling.weights 0, Coils.weights 0
+c10-25 b first given: 3d 4*[line0(1|0) line1> line2] / launches 1 x at 0
+  named a             5.225 ms  image apart 0.0e+00
+  public a            5.237 ms  image apart 0.0e+00
+  named b             5.225 ms  image apart 0.0e+00
+  public b            5.236 ms  image apart 0.0e+00
+  public a again      5.236 ms  image apart 0.0e+00
+  a: Sampled._table 630272, Sampled._table 787968, Sampled._table 866816, Sampled._table 709120, Sampled._begins 1208320, Coils.weights 0
+  b: Sampled._table 314880, Sampled._table 472576, Sampled._table 551424, Sampled._table 393728, Sampled._begins 0, Coils.weights 0
+end 23:40:17
