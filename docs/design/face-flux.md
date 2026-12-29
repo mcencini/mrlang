@@ -83,3 +83,28 @@ above requires a separate nonlinear solver.
 Hessian-vector product with a complex128 dense solve built by applying
 an independent gather to basis vectors. It covers shared and spatial
 weights, a mixed periodic and closed boundary, and inactive sites.
+
+### Prescribed grid values
+
+For Dirichlet data, pass `prescribed` (a boolean subset of `active`) and
+`values` (a complex64 field matching the load). These are grid-site
+constraints, with no extrapolation to ghost points. An inactive site
+closes its incident faces. A prescribed site stays connected, so its
+value can drive a flux into adjacent free sites. Only values on prescribed
+sites and loads on free sites are used. Both masks are fixed.
+
+Let K = Dᴴ W D, P project onto free sites, and d contain the prescribed
+values with zeros elsewhere. The solver returns d + Pz where
+
+    (P K P + shift I) z = P (load − K d).
+
+Both projections preserve symmetry and the shift keeps the full system
+positive definite. The right side needs no shift correction because
+P d = 0. The relative residual check applies to this lifted system.
+Derivatives include the dependence of K d on conductivity, spacing and
+data, and the direct dependence on d in the returned field.
+
+The CPU test independently assembles the free rows, eliminates prescribed
+columns and compares a complex128 dense solve and joint first and second
+derivatives. It also checks a fully prescribed domain and rejects
+prescribed sites outside the active mask.

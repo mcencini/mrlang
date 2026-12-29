@@ -77,3 +77,90 @@ def test_face_equilibrium_guards():
         solve(b, -h, h, s)
     with pytest.raises(RuntimeError, match="residual"):
         solve(b, h, h, s, iters=1)
+
+
+@pytest.mark.usefixtures("compiler")
+def test_dirichlet_products():
+    opts = problem()
+    fixed = torch.tensor([[False, True, False], [False, False, True]])
+    free = opts["active"] & ~fixed
+    gen = torch.Generator().manual_seed(655)
+    b = torch.randn(2, 3, dtype=torch.complex64, generator=gen)
+    b[~free] = float("nan")
+    d = torch.randn(2, 3, dtype=torch.complex64, generator=gen)
+    d[~fixed] = float("nan")
+    w = torch.rand((2, 2, 3), generator=gen)
+    args = b, w, torch.tensor([1.2, 0.8]), torch.tensor(0.7), d
+    directions = tuple(torch.randn(a.shape, dtype=a.dtype, generator=gen) for a in args)
+    ref = tuple(
+        a.to(torch.complex128 if a.is_complex() else torch.float64).requires_grad_()
+        for a in args
+    )
+
+    def constrained(b, w, h, s, d):
+        return face_equilibrium(
+            b,
+            w,
+            spacing=h,
+            shift=s,
+            iters=50,
+            tol=5e-6,
+            prescribed=fixed,
+            values=d,
+            **opts,
+        )
+
+    def loss(x):
+        return (x[free] + 0.3j * x[fixed]).abs().square().sum()
+
+    # Assemble only the free rows, then eliminate the prescribed columns.
+    load, weights, h, shift, data = ref
+    eye = torch.eye(b.numel(), dtype=load.dtype)
+    rows = torch.stack(
+        [gather(e.view_as(b), weights, h, cubic=False, **opts)[free] for e in eye], -1
+    )
+    k = rows[:, free.flatten()] + shift * torch.eye(int(free.sum()))
+    rhs = load[free] - rows[:, fixed.flatten()] @ data[fixed]
+    y = torch.where(fixed, data, 0).masked_scatter(free, torch.linalg.solve(k, rhs))
+    want = torch.autograd.grad(loss(y), ref, create_graph=True)
+    curvature = torch.autograd.grad(
+        want, ref, tuple(v.to(a) for a, v in zip(ref, directions, strict=True))
+    )
+    grad = torch.func.grad(lambda *v: loss(constrained(*v)), argnums=tuple(range(5)))
+    g, hv = torch.func.jvp(grad, args, directions)
+    x = constrained(*args)
+    assert torch.equal(x[fixed], d[fixed])
+    assert not g[0][~free].any()
+    assert not g[-1][~fixed].any()
+    for result, expected in zip((x, *g, *hv), (y, *want, *curvature), strict=True):
+        torch.testing.assert_close(result, expected.to(result), rtol=4e-4, atol=3e-5)
+
+
+@pytest.mark.usefixtures("compiler")
+def test_prescribed_sites():
+    opts = problem()
+    b = torch.zeros(2, 3, dtype=torch.complex64)
+    w = torch.ones(2)
+    d = torch.ones_like(b)
+
+    def call(mask, data):
+        return face_equilibrium(
+            b,
+            w,
+            spacing=(1.0, 1.0),
+            shift=torch.tensor(1.0),
+            iters=10,
+            tol=5e-6,
+            prescribed=mask,
+            values=data,
+            **opts,
+        )
+
+    active = opts["active"]
+    assert torch.equal(call(active, d), active.to(d))
+    with pytest.raises(ValueError, match="subset"):
+        call(~active, d)
+    with pytest.raises(TypeError, match="values"):
+        call(active, None)
+    with pytest.raises(ValueError, match="finite"):
+        call(active, d * float("nan"))
