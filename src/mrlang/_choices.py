@@ -307,6 +307,11 @@ def _several() -> bool:
     return ready and group.get_world_size() > 1
 
 
+def tries() -> bool:
+    """Whether ways are timed at all."""
+    return _wisdom.on() and not _several()
+
+
 def near(costs: dict) -> list:
     """The ways worth a trial, the one predicted fastest first; that one alone
     where the others are too far behind or a trial would take too long."""
@@ -387,14 +392,15 @@ def example(
     return torch.ones(tuple(shape), dtype=dtype, device=device)
 
 
-def _give_back(device: torch.device) -> None:
+def _give_back(device: torch.device) -> int:
     """What a trial leaves behind, kept by the kernels tried for a next call that
-    those not chosen never get."""
+    those not chosen never get.  The bytes that the kernels kept."""
     from . import _runtime
 
-    _runtime.release_scratch(device)
+    freed = _runtime.release_scratch(device)
     if device.type == "cuda":
         torch.cuda.empty_cache()
+    return freed
 
 
 def _case(what: str, case: tuple, among, device: torch.device) -> tuple[str, str]:
@@ -487,7 +493,7 @@ def pick(
         told["decision"] = "wisdom"
         return known["pick"]
     close = near(costs)
-    if len(close) == 1 or not _wisdom.on() or runs is None or _several():
+    if len(close) == 1 or not tries() or runs is None:
         return first
     ways = runs()
     if ways is None:

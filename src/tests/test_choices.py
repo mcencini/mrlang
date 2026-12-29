@@ -938,6 +938,7 @@ def test_every_plan_is_looked_at_once_whatever_the_formula_says(monkeypatch):
             asked.append(costs)
         return next(iter(costs))
 
+    monkeypatch.setattr(_choices, "tries", lambda: True)
     monkeypatch.setattr(_choices, "pick", pick)
     N(torch.randn(*n, dtype=torch.complex64, generator=g))
     costs = max(asked, key=len)
@@ -946,3 +947,24 @@ def test_every_plan_is_looked_at_once_whatever_the_formula_says(monkeypatch):
         plans.setdefault(_choices.plan_of(name), []).append(cost / first)
     assert len(plans) > 3 and max(max(p) for p in plans.values()) > 1.6
     assert max(min(p) for p in plans.values()) < 1.6  # ``CLOSE``, machines.h
+
+
+def test_a_way_that_the_limit_holds_back_has_the_kernels_read():
+    times, held = {"a": 3.0, "b": 2.0, "c": 1.0}, {"a": 10, "b": 50, "c": 90}
+    held_back = functools.partial(_composed._held_back, times, held)
+    assert held_back(20, 100) and held_back(20, 60)  # b or c would be let in
+    assert not held_back(20, 40)  # there is no room for either
+    assert not held_back(50, 60)  # b is within the limit, c is not let in
+    assert not held_back(90, 100)
+
+
+def test_what_kernels_work_in_by_themselves_is_read_after_a_run(monkeypatch):
+    A = mr.Sense(torch.randn(2, 16, 24, dtype=torch.complex64), mask=torch.ones(16, 24))
+    parts = _composed._apart_from(A, HOST)
+    kept, ran = [70, 40], []  # the first run may try ways that are not taken
+    given = _apply._run
+    monkeypatch.setattr(_apply, "_run", lambda *of: ran.append(of) or given(*of))
+    monkeypatch.setattr(_choices, "_give_back", lambda device: kept.pop(0))
+    assert _composed._own_of(parts, A, HOST) == 40 and len(ran) == 2
+    monkeypatch.setattr(_choices, "example", lambda *of: None)  # no room for a trial
+    assert _composed._own_of(parts, A, HOST) == 0

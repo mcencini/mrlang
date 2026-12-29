@@ -376,8 +376,9 @@ parts (`kernels`):
   processor. The kernels' own transforms are timed only where the arrays of that trial, a new
   input or a copy of one with gaps, the output and what is known of the work between, are no more
   than the output of the call and that limit: they would be on the images of all coils (2.3 GiB in
-  the first call for a kernel that keeps 0.4). What a kernel works in by itself is not known and not
-  counted, so this is no bound on the peak. Where no way is within the limit, the one that works in
+  the first call for a kernel that keeps 0.4). What a kernel works in by itself is not in these
+  counts. On a card it is read after a run, and counted, where that lets in a way that the score has
+  in front of all others; elsewhere it stays unknown, so this is no bound on the peak. Where no way is within the limit, the one that works in
   the least runs, and `told` says `memory`. So
   launches side by side, 6 to 15 % faster on the A40 for 4 to 6 times the memory, do not win by
   that alone.
@@ -389,8 +390,14 @@ parts (`kernels`):
   after two seconds with what it has. Of ways within a twentieth the leanest in memory wins.
 - Without a trial (wisdom off, a product that takes too long) the way by the rules runs, on a
   card the kernels where all are there.
+  The other ways are then not listed: 0.1 s for a 3-D product with turned axes.
 - On a processor a normal operator can also go a few places at a time (`_places.alone`). That
   is compared with the winner in the same manner.
+- **A solver on a processor** runs the passes a few places at a time too, with its own sums on the
+  same places while they are in the cache. `Composed.by_places` writes the product down for one
+  place, and says which arrays move with the place and which stay (`mrlang_lines_any_places`).
+  It is legal where no pass changes the places. A product whose axes were turned for a solve and that
+  has no compiled kernel runs this way, not coil slab by coil slab through whole images.
 
 `_composed.told(op, device)` tells the candidates, what is known of each, the times, what was
 taken and why. `_composed.force(op, device, name)` takes one by hand; wisdom is neither asked
