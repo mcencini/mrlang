@@ -49,12 +49,17 @@ extern "C" int compact(const void *packed, const double *norm, const float *x,
   return 1;
 }
 
-// Strided across contiguous (K, voxels) inputs, no auxiliary tensor allocations.
+// A streamed (voxels, K) batch may reuse x as projection. All scoring
+// finishes before projection, and a fit consumes the entire voxel first.
 extern "C" int tiled(const void *packed, const double *norm, const float *x,
                      int rows, int voxels, int paired, int format,
-                     int *index, float *scale, float *projection, float *room, int floats) {
+                     int *index, float *scale, float *projection, float *room, int floats,
+                     int voxel_major) {
   constexpr int K = 32;
   const int parts = paired + 1, components = K * parts;
+  const auto offset = [&](int j, int64_t i) {
+    return (voxel_major ? i * K + j : j * int64_t(voxels) + i) * parts;
+  };
   const int tile = floats / (components + 1) - GROUP;
   if (tile < 1 || rows < 1 || rows > (1 << 24) || voxels < 1)
     return 0;
@@ -67,7 +72,7 @@ extern "C" int tiled(const void *packed, const double *norm, const float *x,
       float peak = 0;
       float *s = signals + i * components;
       for (int j = 0; j < components; ++j) {
-        s[j] = x[((j % K) * int64_t(voxels) + start + i) * parts + j / K];
+        s[j] = x[offset(j % K, start + i) + j / K];
         if (!std::isfinite(s[j]))
           return 0;
         peak = std::max(peak, std::abs(s[j]));
@@ -91,7 +96,7 @@ extern "C" int tiled(const void *packed, const double *norm, const float *x,
       }
       float re = 0, im = 0;
       for (int j = 0; j < K; ++j) {
-        const float *v = x + (j * int64_t(voxels) + i) * parts;
+        const float *v = x + offset(j, i);
         re += data[j] * v[0];
         if (paired) {
           re += data[K+j] * v[1];
@@ -103,7 +108,7 @@ extern "C" int tiled(const void *packed, const double *norm, const float *x,
       if (paired)
         scale[i * parts + 1] = im * inv;
       for (int j = 0; j < K; ++j) {
-        float *y = projection + (j * int64_t(voxels) + i) * parts;
+        float *y = projection + offset(j, i);
         y[0] = re * data[j];
         if (paired) {
           y[0] -= im * data[K+j];
