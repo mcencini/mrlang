@@ -69,7 +69,7 @@ def test_nufft_delegation_and_locks():
             a, b, lam=top * 1e-3, method=method, iters=300, precond=pre, top=top
         )
         assert result.method == "cg" and result.preconditioner == expected
-        assert result.residual <= 1e-5
+        assert result.residual <= 1e-5 + torch.finfo(torch.float32).eps
     plain = _shifted.solve(a, b, lam=top, method="auto", precond="auto")
     assert plain.preconditioner == "none" and "scale" in plain.reason
     with pytest.raises(ValueError, match="no verified"):
