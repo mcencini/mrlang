@@ -50,6 +50,12 @@ def as_calls(row: dict) -> dict:
     if "public" not in row:
         return row
     routes, touched = row["public"]["routes"], row.get("touched", {})
+    if "in_place" in row:  # N of a shot, as a whole ShotSense runs it
+        there = row["in_place"]
+        routes = {
+            n: r | dict(peak_bytes=there[n]["peak_bytes"]) if there.get(n) else r
+            for n, r in routes.items()
+        }
     return row | dict(
         routes=routes,
         generated=[n for n in row["generated"] if n in routes],

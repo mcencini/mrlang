@@ -10,7 +10,8 @@ of its own with an empty wisdom file.  Started again, it goes on behind the rows
 What is said of the run lies beside it, in OUT.run.json.
 
 What a row does, in this order:
-1. Two encodings of the same tensors, a and b.  The ordinary call of a, before anything else.
+1. Two encodings of the same tensors, a and b: the maps, masks and samples of both lie in
+   the same place of the card, whose addresses alone moved a pass by 7 %.  The ordinary call of a, before anything else.
 2. Its warm peaks, those of by hand on b: three readings each, of which the middle counts.
 3. The references: the independent one of the case, or by hand on the same encoding (on a
    with what it holds put aside, as an operator keeps its last launch and would take it).
@@ -22,6 +23,8 @@ What a row does, in this order:
 8. ``public``: C, H, and K and every way once more, each now as an ordinary call too, of an
    operator of its own that ``_composed.force`` made go that way, in rounds of their own.
    A way by its name asks nothing of the array, the memory and the weights; a call does.
+   Beside them which plan each kept to the end, and the launches that it ran.  ``in_place``
+   are the peaks of N of a shot as ``ShotSense`` runs it, the image written over.
 9. ``retirement``: a third encoding chooses anew with the kernels by hand out of the choice
    (R), in rounds of its own with by hand.
 """
@@ -240,6 +243,54 @@ def cases_module():
     return schedule_v2
 
 
+class Once:
+    """Moves the tensors of a case to the device once, however often the case is made."""
+
+    def __init__(self, dev) -> None:
+        self.dev, self.there, self.at, self.apart = dev, [], 0, 0
+
+    def __call__(self, t):
+        import torch
+
+        self.at += 1
+        if self.at <= len(self.there):
+            plain, moved = self.there[self.at - 1]
+            alike = plain.shape == t.shape and plain.dtype == t.dtype
+            if plain is t or (alike and torch.equal(plain, t)):
+                return moved
+            self.apart += 1
+            return t.to(self.dev)
+        self.there.append((t, t.to(self.dev)))
+        return self.there[-1][1]
+
+
+def lying(op) -> list[dict]:
+    """Where the tensors that an operator is made of lie, the large ones."""
+    import torch
+
+    found, seen = {}, set()
+
+    def look(v, name, deep=0) -> None:
+        if id(v) in seen or deep > 8:
+            return
+        seen.add(id(v))
+        if isinstance(v, torch.Tensor):
+            if v.numel() >= 1 << 12:
+                told = dict(name=name, shape=list(v.shape), at=v.data_ptr())
+                found.setdefault(v.data_ptr(), told | dict(stride=list(v.stride())))
+        elif isinstance(v, (list, tuple)):
+            for w in v:
+                look(w, name, deep + 1)
+        elif isinstance(v, dict):
+            for k, w in v.items():
+                look(w, f"{name}.{k}" if isinstance(k, str) else name, deep + 1)
+        elif type(v).__module__.startswith("mrlang") and hasattr(v, "__dict__"):
+            look(dict(v.__dict__), type(v).__name__, deep + 1)
+
+    look(op, "")
+    return list(found.values())
+
+
 class Row:
     """One direction in this process."""
 
@@ -375,11 +426,14 @@ class Row:
         torch, row, st, dev = self.torch, self.row, self.st, self.dev
         manifest, cases = self.given["manifest"], cases_module()
 
+        once = Once(dev)
+
         def make():
+            once.at = 0
             threads = torch.get_num_threads()
             torch.set_num_threads(1)  # as the hashes were made
             try:
-                return cases.make(manifest, row["id"], lambda t: t.to(dev))
+                return cases.make(manifest, row["id"], once)
             finally:
                 torch.set_num_threads(threads)
 
@@ -391,6 +445,7 @@ class Row:
         row["hashes"], row["realized"] = a["hashes"], a.get("realized")
         if a["hashes"] != b["hashes"]:
             raise ValueError("two encodings of other tensors")
+        row["tensors_apart"] = once.apart
         row["by_hand_is"] = b["by_hand_is"]
         row["wisdom_was_empty"] = not self.wisdom.path().exists() and not (
             self.wisdom._known()["winners"]
@@ -500,6 +555,10 @@ class Row:
             except Exception as e:
                 row["public_absent_reason"] = clean(f"{type(e).__name__}: {e}")
             faulthandler.cancel_dump_traceback_later()
+        row["lie_at"] = dict(C=lying(op), ways=lying(b["op"]))
+        if op.__dict__.get("_spends"):
+            self.step("in place")
+            row["in_place"] = self._in_place(b["op"], x, ways.made)
         if self.given["retirement"]:
             self.step("retirement")
             faulthandler.dump_traceback_later(WATCHDOG, exit=True)
@@ -556,16 +615,18 @@ class Row:
         raise ValueError(why)
 
     def _public(self, op, shots, x) -> dict:
-        """All routes as ordinary calls.  The ways of the shots of a whole ``ShotSense``
+        """All routes as ordinary calls, each with the plan that it kept to the end.  The ways of the shots of a whole ``ShotSense``
         are that already: their shots go by them inside its call."""
-        outer, runs, refused = self.routes, self.runs, {}
+        from mrlang import _lattice
+
+        outer, runs, refused, went, forced = self.routes, self.runs, {}, {}, {}
         self.routes, self.runs = {}, {}
         began = time.perf_counter()
         try:
             for name, run in runs.items():
                 try:
                     if name not in ("C", "H") and shots is None:
-                        run = self._forced(op, name)
+                        run = forced[name] = self._forced(op, name)
                     y = self.route(name, run, x)
                     self.routes[name]["errors"].append(self.distance(y, self.wants[name])[0])
                     del y
@@ -577,10 +638,46 @@ class Row:
             order = [rng.sample(names, len(names)) for _ in range(ROUNDS)]
             self.rounds(names, x, order)
             found = self.routes
+            for name, c in forced.items():
+                kept = _lattice.stand_in(c, self.dev)._kept.get(("choice", self.dev), {})
+                went[name] = kept.get("selected") if kept.get("decision") == "forced" else None
+            ran = {n: self.st._ran(run, x) for n, run in self.runs.items()} if self.card else {}
         finally:
             self.routes, self.runs = outer, runs
         took = time.perf_counter() - began
-        return dict(routes=found, refused=refused, order=order, elapsed_s=took)
+        told = dict(routes=found, refused=refused, order=order, elapsed_s=took)
+        launches = lambda some: [(k["kernel"], k["blocks"], k["threads"]) for k in some]
+        named = self.row.get("ran", {})
+        other = [n for n in ran if launches(ran[n]) != launches(named.get(n, []))]
+        return told | dict(went=went, ran=ran, other_launches_than_named=other)
+
+    def _in_place(self, op, x, ways: dict) -> dict:
+        """The peaks of one shot's normal where ``ShotSense`` calls it: the image goes in
+        and the result comes out in one place, and passes that cannot do so copy."""
+        from mrlang import _rigid
+
+        def by_kernel(v):
+            if not _rigid._written(op, v, v):
+                raise RuntimeError("no kernel in place")
+
+        out = {}
+        for name in ("H", *(n for n in self.runs if n in ways)):
+            run = by_kernel
+            if name != "H":
+                run = lambda v, w=ways[name]: _rigid._ShotLines._ran(w, v, v)
+            v = x.clone()
+            run(v)
+            off = self.distance(v, self.wants["H"])[0]
+            seen = [self.st._peak(run, v.copy_(x), self.card)[1] or 0 for _ in range(3)]
+            out[name] = dict(peak_bytes=seen, errors=[off])
+        out["K"] = out["H"]
+        took = self.row["selected"]
+        if self.row["decision"] is None or took == "kernels":
+            out["C"] = out["H"]
+        else:
+            form, _, way = took.partition(": ")
+            out["C"] = out.get(f"{form} / {way}" if way else f"given / {took}")
+        return out
 
     def _apart(self, op):
         """The kernels of the parts as the choice asks for them (``_composed._taken``):
