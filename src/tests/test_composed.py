@@ -8,6 +8,7 @@ import itertools
 import math
 import pathlib
 import random
+import shutil
 import subprocess
 import sys
 
@@ -1088,9 +1089,13 @@ def test_a_volume_or_two_through_shears(what, seed, library, monkeypatch):
     kept[r.randrange(5)] = True
     numbers, by = 0.1 * torch.randn(2, 5, 3, dtype=torch.float64, generator=g)
     numbers, by = numbers * kept, by * kept if r.random() < 0.7 else by
-    two, back = what in (_rigid.TANGENT, _rigid.GRADIENT), what in (
-        _rigid.ADJOINT,
-        _rigid.GRADIENT,
+    two, back = (
+        what in (_rigid.TANGENT, _rigid.GRADIENT),
+        what
+        in (
+            _rigid.ADJOINT,
+            _rigid.GRADIENT,
+        ),
     )
     K, phase = r.choice([None, 1, 3]), w(*grid) if r.random() < 0.5 else None
     basis = None if K is None else w(K)
@@ -1298,6 +1303,62 @@ def test_all_coils_of_a_plane_go_in_one_launch(some, library, monkeypatch):
         together += lib.card_ran_together() > before
     lib.card_is(2)
     assert together > 2
+
+
+def _along_the_readout(seed: int) -> tuple:
+    """Coils there and back along the first two axes, at every place of a readout that
+    no transform goes along: four planes at a time, beside each other in memory."""
+    r, g = random.Random(seed), torch.Generator().manual_seed(seed)
+    cplx = lambda *s: torch.randn(s, dtype=torch.complex64, generator=g)  # noqa: E731
+    coils, items = r.randint(1, 3), r.choice([1, 1, 2])
+    image = (
+        items,
+        r.choice([4, 6, 8, 12]),
+        r.choice([4, 6, 8, 12]),
+        4 * r.randint(1, 4),
+    )
+    lead, wide = (
+        (coils, *image),
+        (coils, items, image[1] + r.choice([0, 0, 4]), *image[2:]),
+    )
+    storage = lambda: r.choice([None, torch.bfloat16])  # noqa: E731
+    some = lambda s: tuple(1 if r.random() < 0.3 else n for n in s)  # noqa: E731
+    A = [mr.Diagonal(cplx(*some(image)), image, storage())] if r.random() < 0.4 else []
+    own = (1, *image[1:]) if r.random() < 0.5 else image
+    A.append(mr.Coils(cplx(coils, *own), image, storage()))
+    if r.random() < 0.3:
+        A.append(mr.Diagonal(torch.rand(*some(lead), generator=g), lead))
+    if lead != wide:
+        A.append(Pad(lead, wide))
+    A.append(FFT(wide, (2, 3), centered=r.random() < 0.5))
+    mask = cplx(*wide[2:4], r.choice([1, wide[4]]))  # alike along no transform
+    middle = mr.Diagonal(mask, wide, storage())
+    width = 8 if wide[2] & (wide[2] - 1) else 16
+    blocks = items * image[3] // 4 * -(-4 * image[2] // width)
+    return [*A, middle, *[f.H for f in reversed(A)]], blocks
+
+
+def test_planes_along_the_readout_go_in_one_launch(library, monkeypatch, tmp_path):
+    """Four beside each other as one, where that is asked for (MRLANG_PLANES)."""
+    lib, many, _ = library
+    if many != 40:
+        pytest.skip("a processor has strips")
+    factors, blocks = _along_the_readout(0)
+    lib.card_is((blocks + 1) // 2)
+    before = lib.card_ran_together()
+    assert _checked(0, lib, monkeypatch, factors=factors) is None
+    assert lib.card_ran_together() == before  # not by itself
+    lib.card_is(2)
+    monkeypatch.setenv("MRLANG_PLANES", "1")  # a library asks once
+    lib = ctypes.CDLL(str(shutil.copy(lib._name, tmp_path / "asked.so")))
+    together = 0
+    for seed in range(24):
+        factors, blocks = _along_the_readout(seed)
+        lib.card_is((blocks + 1) // 2)
+        before = lib.card_ran_together()
+        assert _checked(seed, lib, monkeypatch, factors=factors) is None, seed
+        together += lib.card_ran_together() > before
+    assert together > 12
 
 
 def _rounds(seed: int) -> list:
