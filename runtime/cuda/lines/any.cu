@@ -3,6 +3,7 @@
 #include "pair.cuh"
 #include "expand.cuh"
 #include "finished.cuh"
+#include "registers.cuh"
 
 #include <map>
 #include <memory>
@@ -534,6 +535,84 @@ static void row_times(const Table& m, unsigned i, unsigned count, size_t k, cons
 	}
 }
 
+#ifdef MRLANG_SHUFFLES
+/* C images `S` apart times the Hermitian matrices of which one triangle is kept, `row` bytes from
+ * an entry to the next: all rows in one trip.  Each image is read once and not C times, and an
+ * entry once for the two places it has.  Twice as fast as a row at a time for 2, 3 and 4. */
+template <bool ADDS, size_t... C>
+static size_t square_times(const char* m, ptrdiff_t row, bool conj, const cplx* v, size_t S, cplx* to, size_t D, size_t n, std::index_sequence<C...> of)
+{
+	constexpr size_t W = Turned::W;
+	constexpr std::make_index_sequence<W> lanes{};
+	const Register::all signs = Turned::signs(lanes) * (conj ? -1.f : 1.f);
+	size_t i = 0;
+
+	for (; i + W / 2 <= n; i += W / 2) {
+
+		const Register::all x[] = { Register::of((const float*)(v + C * S + i))... };
+		const Register::all turned[] = { Turned::swap(x[C], lanes)... };
+		Register::all re[] = { (void(C), Register::all{})... }, im[] = { (void(C), Register::all{})... };
+
+		const auto entry = [&](auto lo, auto hi) __attribute__((always_inline)) {
+
+			constexpr size_t L = decltype(lo)::value, H = decltype(hi)::value;
+
+			if constexpr (L <= H) {
+
+				const Register::all e = Register::of((const float*)(m + (ptrdiff_t)(L + H * (H + 1) / 2) * row) + 2 * i);
+				const Register::all a = Turned::real(e, lanes), b = Turned::imag(e, lanes);
+
+				re[L] += a * x[H];
+				im[L] += b * turned[H];
+
+				if constexpr (L < H) {
+
+					re[H] += a * x[L];
+					im[H] -= b * turned[L];
+				}
+			}
+		};
+		const auto column = [&](auto hi) __attribute__((always_inline)) { (entry(std::integral_constant<size_t, C>{}, hi), ...); };
+		const auto store = [&](size_t c) __attribute__((always_inline)) {
+
+			float* const y = (float*)(to + c * D + i);
+			const Register::all sum = re[c] + im[c] * signs;
+
+			Register::to(y, ADDS ? Register::of(y) + sum : sum);
+		};
+
+		(column(std::integral_constant<size_t, C>{}), ...);
+		(store(C), ...);
+	}
+
+	(void)of;
+	return i;
+}
+#endif
+
+/* All rows of the matrices of a run of places times the images, `S` apart, into `to`, `D` apart.  */
+static void rows_times(const Table& m, unsigned rows, unsigned count, size_t k, const cplx* v, size_t S, cplx* to, size_t D, size_t n)
+{
+	size_t done = 0;
+
+#ifdef MRLANG_SHUFFLES
+	if ((Table::NOWHERE != k) && (0 != m.packed) && (rows == count) && (1 == m.along()) && (compose::COMPLEX == m.kind / 2 * 2)) {
+
+		const char* const from = m.p + (ptrdiff_t)k * (ptrdiff_t)compose::bytes_of(m.kind);
+		const auto all = [&](auto of) { return square_times<false>(from, m.row, 0 != m.kind % 2, v, S, to, D, n, of); };
+
+		switch (count) {
+		case 2: done = all(std::make_index_sequence<2>{}); break;
+		case 3: done = all(std::make_index_sequence<3>{}); break;
+		case 4: done = all(std::make_index_sequence<4>{}); break;
+		default: break;
+		}
+	}
+#endif
+	for (unsigned i = 0; (done < n) && (i < rows); i++)
+		row_times(m, i, count, (Table::NOWHERE == k) ? k : k + done, v + done, S, to + i * D + done, n - done);
+}
+
 /* The images of a row, that times each, as one. */
 static void rowed_sum(const Rowed& row, const cplx* from, cplx* to, size_t n)
 {
@@ -616,8 +695,7 @@ void AcrossOf<Table>::run(const cplx* from, size_t F, cplx* room, size_t S, cplx
 
 			some = together(there, k, a, b, (unsigned)(c + from), n - from);
 
-			for (unsigned i = 0; i < rows; i++)
-				row_times(there, i, count, k, v + from, S, made + i * MRLANG_LINES_RUN + from, some);
+			rows_times(there, rows, count, k, v + from, S, made + from, MRLANG_LINES_RUN, some);
 		}
 
 	} else {
