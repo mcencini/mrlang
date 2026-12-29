@@ -925,8 +925,11 @@ class ProxStep:
             self._soft(PROX_SOFT, layout_of(prior._on_device(pool.device), self.shape))
         elif kind is P.Tangent:
             self._soft(PROX_TANGENT, layout_of(prior, self.shape))
-            self.point = prior.point
+            # What the shrinkage returned is read as it is, its halves are not.
+            result = prior.after is not None and not prior.unit
+            self.point = prior.kept if result else prior.point
             c.point = self.point.data_ptr()
+            c.high = prior.weight * prior.after if result else 0.0
         elif kind is P.Slope:
             self._slope(pool, turns, skip, coefficients)
             return
@@ -1592,6 +1595,22 @@ ROUGH = 200
 def halves() -> bool:
     """MRLANG_HALVES=0: nothing in half precision, to compare."""
     return os.environ.get("MRLANG_HALVES", "") != "0"
+
+
+class Rough(NamedTuple):
+    """An array of this shape in halves of one unit (``Halved`` in halves.h)."""
+
+    tensor: torch.Tensor
+    unit: float
+    shape: tuple[int, ...]
+
+    def wide(self) -> torch.Tensor:
+        at = self.tensor
+        made = torch.empty(self.shape, dtype=at.dtype, device=at.device)
+        halves = torch.view_as_real(at).view(torch.float16).flatten()
+        numbers = torch.view_as_real(made).flatten()
+        numbers = numbers.copy_(halves[: numbers.numel()]).mul_(self.unit)
+        return torch.view_as_complex(numbers.view(*self.shape, 2))
 
 
 def halved(

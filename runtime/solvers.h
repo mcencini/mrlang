@@ -473,7 +473,8 @@ struct Prox {
   void *levels;          // PROX_WAVELET: mrlang_cuda_wavelet_levels, or null
   void *derivative;      // PROX_LOW_RANK: mrlang_*_low_rank_derivative, or null
   int64_t ahead;         // PROX_WAVELET at a point: the derivative, not its transpose
-  double high;           // PROX_BOX
+  double high;           // PROX_BOX; PROX_TANGENT: what the shrinkage took off, where the
+                         // point is what it returned, else 0
 };
 
 using Monitor = int (*)(void *context, int64_t iteration, int32_t buffer);
@@ -592,8 +593,11 @@ template <class V> int prox(V &v, void **buffers, Prox &g, int32_t z, double ste
     v.boxed(a, g.weight, g.high, g.size);
     return 0;
   case PROX_TANGENT:
-    if (t > 0)
-      v.tangent(a, static_cast<const cx *>(g.point), t, 0, g.layout, -1);
+    if (t > 0) {
+      if (g.rank <= MAX_RANK && g.shape[0] > 0)
+        v.shaped(g.rank, g.shape);
+      v.tangent(a, static_cast<const cx *>(g.point), t, g.high, g.layout, -1);
+    }
     return 0;
   case PROX_LOW_RANK:
     if (t > 0) {

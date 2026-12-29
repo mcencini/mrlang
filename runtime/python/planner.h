@@ -209,12 +209,13 @@ template <> struct From<counts::Pass> {
     if (PyErr_Occurred())
       return {};
     return {p.at<double>(0), p.at<double>(1), p.at<double>(2), p.at<int64_t>(3), p.at<bool>(4),
-            p.at<bool>(5),   p.at<double>(6), p.at<double>(7), p.at<bool>(8)};
+            p.at<bool>(5),   p.at<double>(6), p.at<double>(7), p.at<bool>(8),    p.at<double>(9),
+            p.at<double>(10)};
   }
 };
 Ref made(const counts::Pass &p) {
   return tuple(p.moved, p.work, p.flight, p.calls, p.library, p.apart, p.points, p.folds,
-               p.meanwhile);
+               p.meanwhile, p.again, p.fill);
 }
 
 /// The fields of _choices.Machine, in order.

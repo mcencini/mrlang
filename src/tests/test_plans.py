@@ -19,12 +19,14 @@ static std::vector<Factor> given;
 static std::vector<Candidate> found;
 static Limits limits;
 static bool short_ones(int64_t n, int) { return n <= 64; }
-static bool few(int64_t n, int64_t images) { return n * images <= 512; }
+static bool few(int64_t n, int64_t images, int) { return n * images <= 512; }
 extern "C" {
 // A processor's limits, a card's, or those of a machine with fewer kernels.
 void of(int which) {
-  if (which == 0) limits = {64, 4, short_ones, few, nullptr, true, true, false};
+  if (which == 0) limits = {64, 4, short_ones, few, nullptr, true, true};
+  if (which == 0) limits.made = true;
   if (which == 1) limits = {64, 4, short_ones, few, any_cut, false, false, true};
+  if (which == 1) limits.groups = true;
   if (which == 2) limits = {4, 1, short_ones, nullptr, nullptr};
 }
 void *mrlang_lines_any(const Factor *f, int64_t count, int64_t *, const char **why) {
@@ -148,6 +150,21 @@ def test_ways_through_a_volume_of_coils(planner, monkeypatch):
     assert (lacks.state, lacks.why) == (NOT_COMPILED, "three trips through a volume")
     assert planner.asked(three.name.encode()) == b"three trips through a volume"
     assert planner.asked(five.name.encode()) == b""
+
+
+def test_no_plan_has_a_part_for_every_row(planner, monkeypatch):
+    """Maps alone keep nothing between passes: more parts are only more launches."""
+    maps = [mr.Coils(torch.ones(2, 6, 8, 4, dtype=torch.complex64), (6, 8, 4))]
+    for which, most in (0, "2d 12*["), (1, "3d 2*["):
+        found = [c.name for c in _plans(planner, monkeypatch, which, maps) if c.name]
+        assert found[0].startswith("3d 2*[")
+        assert any(name.startswith(most) for name in found)
+        assert not any(name.startswith("1d") for name in found)
+    assert not any(name.startswith("2d") for name in found)
+    # Where a sum over slices is kept between the passes, planes may be parts too.
+    w = Multiply(torch.ones(3, 1, 6, 1, dtype=torch.complex64), (2, 6, 4))
+    found = [c.name for c in _plans(planner, monkeypatch, 1, [w.H, w]) if c.name]
+    assert found and not any(name.startswith("1d") for name in found)
 
 
 def test_a_length_without_a_kernel_is_told_from_a_product_without_a_plan(

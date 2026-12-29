@@ -309,6 +309,76 @@ def _sharing():
     return sharing()
 
 
+class ShiftedSolution(torch.autograd.Function):
+    """Implicit derivatives of a fixed Hermitian normal plus a positive shift.
+
+    Save the returned solution, not its detached input, so that differentiating
+    -Re<w,x> reaches both x and the adjoint solution w. Neither solve is unrolled.
+    """
+
+    @staticmethod
+    def forward(ctx, b, shift, x, solve):
+        ctx.solve = solve
+        out = x.view_as(x)
+        ctx.save_for_backward(out if ctx.needs_input_grad[1] else None, shift)
+        ctx.save_for_forward(out, shift)
+        return out
+
+    @staticmethod
+    def backward(ctx, g):
+        x, shift = ctx.saved_tensors
+        with _sharing():
+            w = ctx.solve(_contiguous(g), shift)
+        slope = None
+        if x is not None:
+            slope = -(w.conj() * x).real.sum().to(shift)
+        return w, slope, None, None
+
+    @staticmethod
+    def jvp(ctx, db, ds, *_):
+        x, shift = ctx.saved_tensors
+        rhs = db if ds is None else db - ds * x
+        with _sharing():
+            return ctx.solve(_contiguous(rhs), shift)
+
+
+class WeightedSolution(torch.autograd.Function):
+    """A shifted solve whose normal depends on trainable multipliers.
+
+    Ordinary backward and JVP use the original residual at fixed x. When
+    recording backward, take partials with respect to independent views
+    of the weights. This holds x fixed for the first partial while leaving
+    both x and the adjoint solution w attached for the next derivative.
+    """
+
+    @staticmethod
+    def forward(ctx, source, b, shift, x, solve, apply, *weights):
+        ctx.solve, ctx.evaluate = solve, apply
+        out = x.view_as(x)
+        ctx.save_for_backward(out, shift, *weights)
+        return out
+
+    @staticmethod
+    def backward(ctx, g):
+        x, shift, *weights = ctx.saved_tensors
+        with _sharing():
+            w = ctx.solve(_contiguous(g))
+            if not torch.is_grad_enabled():
+                return (w,) + (None,) * (5 + len(weights))
+            values = [v.view_as(v) for v in weights]
+            image = ctx.evaluate(x, values)
+            partials = torch.autograd.grad(image, values, -w, create_graph=True)
+        slope = None
+        if ctx.needs_input_grad[2]:
+            slope = -(w.conj() * x).real.sum().to(shift)
+        return None, w, slope, None, None, None, *partials
+
+    @staticmethod
+    def jvp(ctx, source, *_):
+        with _sharing():
+            return ctx.solve(_contiguous(source))
+
+
 class Solution(Once):
     """``x``, the solution of ``K x = b`` found already, as a function of the
     residual ``source``, whose derivatives are those of ``b - K x`` at fixed

@@ -193,6 +193,28 @@ def MRI_FoldOp : MRI_Op<"fold", [Pure]> {
   let hasVerifier = 1;
 }
 
+def MRI_StencilOp : MRI_Op<"stencil", [Pure]> {
+  let summary = "Weighted finite offsets on a fixed grid.";
+  let description = [{
+    A single field on a static grid. Each successive rank-sized slice of
+    offsets is one signed displacement d[t]. The periodic flags choose
+    wrap (true) or zero exterior (false) independently on each axis.
+    Sum w[t,p] x[p + d[t]] at p in term order, including repeated offsets.
+    The weight tensor has shape (terms) or (terms, grid). The adjoint
+    gathers from p - d[t] with the conjugated weight at that source.
+
+    With by_weights the given operand is the fixed field x. The domain
+    is now the weight tensor. The forward map is the same sum applied
+    to weight tangents. Its adjoint sums conj(x[p + d[t]]) y[p] over
+    uses of each weight, taking the real part for real weights.
+  }];
+  let arguments = (ins AnyRankedTensor:$given, DenseI64ArrayAttr:$offsets,
+                       DenseBoolArrayAttr:$periodic, UnitAttr:$by_weights);
+  let results = (outs MRI_LinopType:$result);
+  let assemblyFormat = "$given attr-dict `:` type($given) `as` type($result)";
+  let hasVerifier = 1;
+}
+
 def MRI_GradOp : MRI_Op<"grad", [Pure]> {
   let summary = "Periodic forward differences along the given axes, stacked.";
   let description = [{

@@ -48,7 +48,7 @@ from ._linop import (
 from ._nlop import NonlinearOperator
 from ._nufft import NUFFT
 from ._sampled import Lines, Sampled
-from ._shape import Reshape
+from ._shape import Permute, Reshape
 from ._stream import available
 
 #: The axis of ``(x, y, z)`` each shear moves the grid along, in the order they
@@ -209,6 +209,25 @@ def _line_product(C, scale, at, weights, across):
     F = FFT(C.oshape, axes=(1, 2) if across is None else (2,), centred=False)
     kept = F if across is None else Mix(across, F.oshape, axis=1) @ F
     A = Lines(at, weights, kept.oshape) @ kept @ C
+    return A if scale is None else A @ Diagonal(scale, C.ishape)
+
+
+def _line_passes(C, scale, at, weights, across) -> LinearOperator:
+    """The same product in factors that the general passes take: ``Sampled`` in place
+    of ``Lines``.  With ``across`` a line is a sum over the partitions, each weighted by
+    the row that the line has in the matrix, so no other row is ever made."""
+    coils, _, ny, nx = C.oshape
+    row, y = at.long() // ny, at.long() % ny
+    if across is None:
+        F = FFT(C.oshape, axes=(1, 2), centred=False)
+        places = torch.stack([row, y], -1)
+        A = Sampled(places, C.oshape, ndim=3, weights=weights) @ F @ C
+    else:
+        F = FFT(C.oshape, axes=(2,), centred=False)
+        S = Sampled(y[:, None], C.oshape, ndim=2)
+        each = (across[row] * weights[:, None]).mH.resolve_conj().contiguous()
+        total = Multiply(each[:, None, :, None], (coils, len(y), nx)).H
+        A = total @ Permute(S.oshape, (1, 0, 2, 3)) @ S @ F @ C
     return A if scale is None else A @ Diagonal(scale, C.ishape)
 
 
@@ -931,16 +950,36 @@ class _ShotLines(LinearOperator):
             image.mul_(self.still.conj())
         A = self._products(s)[way]
         if way == READ:
-            _written(A, image, lines) or self._plainly(s, image, lines)
+            if not (_written(A, image, lines) or self._passed(s, way, image, lines)):
+                self._plainly(s, image, lines)
         elif way == SPREAD:
-            _written(A, lines, image) or self._plainly(s, None, lines, image)
-        elif not _written(A, image, image):
+            if not (_written(A, lines, image) or self._passed(s, way, lines, image)):
+                self._plainly(s, None, lines, image)
+        elif not (_written(A, image, image) or self._passed(s, way, image, image)):
             lines = self.maps.shape[0], t["row"].numel(), self.grid[2]
             held = image.new_empty(lines)
             self._plainly(s, image, held)
             self._plainly(s, None, held, image)
         if way != READ and self.still is not None:
             image.mul_(self.still)
+
+    def _passed(self, s: int, way: int, x: torch.Tensor, out: torch.Tensor) -> bool:
+        """The same by the general passes, for sizes that no kernel takes."""
+        held = self.shots[s].setdefault("passes", {})
+        if (way, x.device) not in held:
+            A = _line_passes(*self._factor[0], *self.shots[s]["uncentred"])
+            A = (A, A.H, A.H @ A)[way]
+            held[way, x.device] = _composed.composed(A, x.device)
+        found = held[way, x.device]
+        if isinstance(found, str):
+            return False
+        # Passes read what they have not written yet only where the two lie apart.
+        apart = None if x.data_ptr() == out.data_ptr() else out
+        if apart is None or not out.is_contiguous():
+            out.copy_(found._apply_native(x.contiguous()).view(out.shape))
+        else:
+            found._apply_native(x.contiguous(), out)
+        return True
 
     def _products(self, s: int) -> tuple[LinearOperator, ...]:
         """Shot ``s``, its adjoint and both (READ, SPREAD, NORMAL) as products that the
@@ -960,7 +999,7 @@ class _ShotLines(LinearOperator):
 
     def _plainly(self, s: int, image, lines, out=None) -> None:
         """The lines of an image, or with ``out`` the image of lines, step by step,
-        where there is no kernel: a coil's image at a time."""
+        where there is no kernel and no pass: a coil's image at a time."""
         at, w, across = (
             v if v is None else v.to(lines.device) for v in self.shots[s]["uncentred"]
         )

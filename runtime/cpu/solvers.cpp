@@ -718,7 +718,7 @@ struct Cpu : Passes<Cpu> {
       runs(l, f);
   }
 
-  /// f(first entry, count) for places [lo, hi) along `axis` of the grid of a
+  /// f(first entry, count, stride) for places [lo, hi) along `axis` of the grid of a
   /// piece, or what its corner leaves of them, on this thread.  Axes that `l`
   /// joins are walked by f.
   template <class F>
@@ -735,7 +735,9 @@ struct Cpu : Passes<Cpu> {
           return true;
       return false;
     };
-    const int last = rank - 1;
+    int run = rank - 1; // the last axis that is not joined
+    while (run >= 0 && joined(run))
+      --run;
     int64_t from[MAX_RANK] = {}, to[MAX_RANK];
     std::copy_n(q.shape.begin(), rank, to);
     from[axis] = lo, to[axis] = hi;
@@ -744,21 +746,18 @@ struct Cpu : Passes<Cpu> {
       for (int k = 0; k < rank; ++k)
         if (from[k] >= to[k])
           return;
-      const bool across = joined(last);
       int64_t at[MAX_RANK];
       std::copy_n(from, rank, at);
-      const int64_t step = across ? 1 : RUN;
       for (;;) {
         int64_t first = 0;
         for (int k = 0; k < rank; ++k)
           first += at[k] * stride[k];
-        const int64_t count = across ? 1 : std::min(RUN, to[last] - at[last]);
-        f(first, count);
-        int k = last;
+        f(first, run < 0 ? 1 : std::min(RUN, to[run] - at[run]), run < 0 ? 1 : stride[run]);
+        int k = run;
         for (; k >= 0; --k) {
           if (joined(k))
             continue;
-          at[k] += k == last ? step : 1;
+          at[k] += k == run ? RUN : 1;
           if (at[k] < to[k])
             break;
           at[k] = from[k];
@@ -812,15 +811,19 @@ struct Cpu : Passes<Cpu> {
 
   /// f(first entry, count, stride, layout) on all runs of kept indices: put
   /// off where that is possible, else now.  `ahead`: it touches the entries of
-  /// one array alone, in place.
-  template <class F> void walk(const Layout &l, bool ahead, F f) {
+  /// one array alone, in place.  `more`: so many times the bytes of two arrays.
+  template <class F> void walk(const Layout &l, bool ahead, F f, double more = 1) {
     mrlang_sweep::Piece q;
     if (placed(l, q) && collecting) {
       q.pointwise = ahead;
+      q.bytes = int64_t(more * double(q.bytes));
       const Layout mine = l;
       q.part = [=](const mrlang_sweep::Piece &q, int axis, int64_t lo, int64_t hi, double *) {
-        part_of(mine, q, axis, lo, hi, [&](int64_t at, int64_t count) {
-          f(at, count, std::integral_constant<int64_t, 1>{}, mine);
+        part_of(mine, q, axis, lo, hi, [&](int64_t at, int64_t count, int64_t stride) {
+          if (stride == 1)
+            f(at, count, ONE, mine);
+          else
+            f(at, count, stride, mine);
         });
       };
       sweep.add(std::move(q));
@@ -993,63 +996,95 @@ struct Cpu : Passes<Cpu> {
   template <class P>
   void tangent(void *z_, P point, double t, double lift, const Layout &l, int slot,
                bool rest = false) {
-    flush();
-    auto *z = static_cast<real *>(z_);
+    auto *const z = static_cast<cx *>(z_);
     const real tf = static_cast<real>(t), more = static_cast<real>(lift);
-    const int64_t pieces = (l.kept[1] + RUN - 1) / RUN, all = l.kept[0] * pieces;
+    if (slot < 0)
+      return walk(
+          l, true,
+          [=](int64_t at, int64_t count, auto stride, const Layout &l) {
+            lean(z, point, tf, more, l, false, rest, at, count, stride);
+          },
+          sizeof(P) == sizeof(cx *) ? 1.5 : 1.25);
+    flush();
     double total = 0;
+    const int64_t pieces = (l.kept[1] + RUN - 1) / RUN, all = l.kept[0] * pieces;
 #pragma omp parallel for num_threads(threads) schedule(static) reduction(- : total) if (all > 1)
     for (int64_t k = 0; k < all; ++k) {
       const int64_t from = k % pieces * RUN, s = l.kept_stride[1];
       const int64_t at = k / pieces * l.kept_stride[0] + from * s;
       const int64_t count = std::min(RUN, l.kept[1] - from);
-      real m[RUN], d[RUN], sum = 0;
-      // What is unpacked for the sums stays for the result, of so many directions.
-      constexpr int KEPT = 6;
-      cx room[KEPT + 1][RUN];
-      int n = 0;
-      std::fill_n(m, count, real(0));
-      std::fill_n(d, count, real(0));
-      joint(l, [&](int64_t o) {
-        const auto [q, by] = row(point, at + o, count, s, room[std::min(n++, KEPT)]);
-        const real *const p = reinterpret_cast<const real *>(q);
-        for (int64_t i = 0; i < count; ++i) {
-          const int64_t j = 2 * (at + o + i * s), k = 2 * i * by;
-          m[i] += p[k] * p[k] + p[k + 1] * p[k + 1];
-          d[i] += p[k] * z[j] + p[k + 1] * z[j + 1];
-        }
-      });
-      real by[RUN];
-      if (l.where)
-        thresholds(by, 1, count, l, at, s);
+      if (s == 1)
+        total -= lean(z, point, tf, more, l, true, rest, at, count, ONE);
       else
-        std::fill_n(by, count, real(1));
-      for (int64_t i = 0; i < count; ++i) {
-        const real length = std::sqrt(m[i]), size = length + by[i] * more, own = by[i] * tf;
-        const bool on = length > 0 && size > own;
-        sum += on ? by[i] * d[i] / length : real(0);
-        d[i] = on ? own / size * d[i] / m[i] : real(0);
-        m[i] = on ? own / size : real(1);
-        d[i] = rest ? -d[i] : d[i];
-        m[i] = rest ? m[i] : 1 - m[i];
-      }
-      total -= sum;
-      n = 0;
-      joint(l, [&](int64_t o) {
-        const bool there = !std::is_pointer_v<P> && n < KEPT;
-        cx *const own = room[std::min(n++, KEPT)];
-        const auto [q, by] = there ? std::pair<const cx *, int64_t>{own, 1}
-                                   : row(point, at + o, count, s, own);
-        const real *const p = reinterpret_cast<const real *>(q);
+        total -= lean(z, point, tf, more, l, true, rest, at, count, s);
+    }
+    slots[slot] = total;
+  }
+  static constexpr std::integral_constant<int64_t, 1> ONE{};
+
+  /// ... for `count` places from `at` on, every `s`-th; returns, if `summing`, the sum.
+  template <class P, class S>
+  static real lean(cx *z, P point, real t, real lift, const Layout &l, bool summing, bool rest,
+                   int64_t at, int64_t count, S s) {
+    const real whole = rest ? 0 : 1, sign = rest ? 1 : -1;
+    real m[RUN] = {}, d[RUN] = {}, own[RUN], sum = 0;
+    // What is unpacked for the sums stays for the result, of so many directions.
+    constexpr int KEPT = 6;
+    cx room[KEPT + 1][RUN];
+    int n = 0;
+    joint(l, [&](int64_t o) {
+      const cx *const q = row(point, at + o, count, s, room[std::min(n++, KEPT)]).first;
+      along<P>(s, [&](auto by) {
+        const cx *const w = z + at + o;
+#pragma omp simd
         for (int64_t i = 0; i < count; ++i) {
-          const int64_t j = 2 * (at + o + i * s), k = 2 * i * by;
-          z[j] = m[i] * z[j] + d[i] * p[k];
-          z[j + 1] = m[i] * z[j + 1] + d[i] * p[k + 1];
+          const cx a = q[i * by], b = w[i * s];
+          m[i] += a.x * a.x + a.y * a.y;
+          d[i] += a.x * b.x + a.y * b.y;
         }
       });
+    });
+    if (l.where)
+      thresholds(own, 1, count, l, at, s);
+    else
+      std::fill_n(own, count, real(1));
+    if (summing)
+#pragma omp simd reduction(+ : sum)
+      for (int64_t i = 0; i < count; ++i) {
+        const real length = std::sqrt(m[i]);
+        const bool on = length > 0 && length + own[i] * lift > own[i] * t;
+        sum += on ? own[i] * d[i] / length : real(0);
+      }
+#pragma omp simd
+    for (int64_t i = 0; i < count; ++i) {
+      const real length = std::sqrt(m[i]), size = length + own[i] * lift, off = own[i] * t;
+      const bool on = length > 0 && size > off;
+      const real c = on ? off / size : real(1);
+      d[i] = on ? -sign * c * d[i] / m[i] : real(0);
+      m[i] = whole + sign * c;
     }
-    if (slot >= 0)
-      slots[slot] = total;
+    n = 0;
+    joint(l, [&](int64_t o) {
+      const bool there = !std::is_pointer_v<P> && n < KEPT;
+      cx *const mine = room[std::min(n++, KEPT)];
+      const cx *const q = there ? mine : row(point, at + o, count, s, mine).first;
+      along<P>(s, [&](auto by) {
+        cx *const w = z + at + o;
+#pragma omp simd
+        for (int64_t i = 0; i < count; ++i) {
+          const cx a = q[i * by], b = w[i * s];
+          w[i * s] = {m[i] * b.x + d[i] * a.x, m[i] * b.y + d[i] * a.y};
+        }
+      });
+    });
+    return sum;
+  }
+  /// f(how far apart the entries of a `row` of `point` are)
+  template <class P, class S, class F> static void along(S s, F f) {
+    if constexpr (std::is_pointer_v<P>)
+      f(s);
+    else
+      f(std::integral_constant<int64_t, 1>{});
   }
 
   /// f(entry, c) for the shrinkage (1 - c) w of w by t.
@@ -1138,6 +1173,70 @@ struct Cpu : Passes<Cpu> {
   /// calling thread; returns their sum.  Along a row of the innermost
   /// differentiated axis the neighbours stay at the same distance, but for the
   /// first and the last entry of that axis.
+  /// A lift and the derivatives behind it, a run of entries after the other for each number.
+  template <class L, class P>
+  static void lifted(const Derived<L, P> &pass, const Near<L::Rank> &near, int64_t from,
+                     int64_t count) {
+    constexpr int D = L::Rank, ALL = Derived<L, P>::ALL;
+    cx b[ALL][EXACT];
+    const L lift = pass.lift;
+    entries<0>(0, count, nullptr, [&](int64_t j, real *) {
+      lift.made(from + j, near, [&](int k, cx s) { b[k][j] = s; });
+    });
+    leant(pass.one, from, count, b, D);
+    if constexpr (L::Strains)
+      leant(pass.two, from, count, b + D, ALL - D);
+    for (int k = 0; k < ALL; ++k)
+      entries<0>(0, count, nullptr, [&, out = lift.out + (from + k * lift.n)](int64_t j, real *) {
+        out.put(j, b[k][j]);
+      });
+  }
+  /// See `Differences`' Tangent: of `many` numbers a place, together or apart.
+  template <class P>
+  static void leant(const Tangent<P> &t, int64_t from, int64_t count, cx (*b)[EXACT], int many) {
+    if (t.t <= 0) {
+      for (int k = 0; t.rest && k < many; ++k)
+        std::fill_n(b[k], count, cx{0, 0});
+      return;
+    }
+    if (t.apart && many > 1) {
+      for (int k = 0; k < many; ++k)
+        leant(t, from + k * t.n, count, b + k, 1);
+      return;
+    }
+    cx room[10][EXACT];
+    const cx *p[10];
+    real m[EXACT] = {}, d[EXACT] = {}, by[EXACT];
+    for (int k = 0; k < many; ++k) {
+      p[k] = row(t.point, from + k * t.n, count, 1, room[k]).first;
+#pragma omp simd
+      for (int64_t i = 0; i < count; ++i) {
+        m[i] += p[k][i].x * p[k][i].x + p[k][i].y * p[k][i].y;
+        d[i] += p[k][i].x * b[k][i].x + p[k][i].y * b[k][i].y;
+      }
+    }
+    if (t.l.where)
+      thresholds(by, 1, count, t.l, from, int64_t(1));
+    else
+      std::fill_n(by, count, real(1));
+#pragma omp simd
+    for (int64_t i = 0; i < count; ++i) {
+      const real length = std::sqrt(m[i]), size = length + by[i] * t.lift, own = by[i] * t.t;
+      const bool on = length > 0 && size > own;
+      d[i] = on ? own / size * d[i] / m[i] : real(0);
+      m[i] = on ? own / size : real(1);
+      d[i] = t.rest ? -d[i] : d[i];
+      m[i] = t.rest ? m[i] : 1 - m[i];
+    }
+    for (int k = 0; k < many; ++k)
+#pragma omp simd
+      for (int64_t i = 0; i < count; ++i)
+        b[k][i] = {m[i] * b[k][i].x + d[i] * p[k][i].x, m[i] * b[k][i].y + d[i] * p[k][i].y};
+  }
+
+  template <class P> struct Lifts : std::false_type {};
+  template <class L, class P> struct Lifts<Derived<L, P>> : std::true_type {};
+
   template <bool Pairs, class P>
   static double stretch(const P &pass, const Grid &grid, int64_t lo, int64_t hi) {
     constexpr int D = P::Rank;
@@ -1152,7 +1251,10 @@ struct Cpu : Passes<Cpu> {
         beside.set(k, i / grid.stride[k] % grid.size[k], grid);
       const P mine = pass;
       const Near<D, Pairs> known = beside; // unlike `beside`, never passed on by address
-      entries<P::Out>(i, end, &total, [&](int64_t j, real *s) { mine(j, known, s); });
+      if constexpr (Lifts<P>::value)
+        lifted(mine, known, i, end - i);
+      else
+        entries<P::Out>(i, end, &total, [&](int64_t j, real *s) { mine(j, known, s); });
     }
     return total;
   }
