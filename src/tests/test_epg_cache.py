@@ -4,7 +4,6 @@ import gc
 import weakref
 
 import torch
-
 from mrlang._epg import Tables
 from mrlang._repeats import outputs
 
