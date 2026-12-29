@@ -1167,6 +1167,8 @@ class Mix(_Weighted):
     ``weights`` is ``(n (n + 1) / 2, *trailing)``, entry ``(i, j)`` with
     ``i <= j`` at ``i + j (j + 1) / 2`` (BART's ``upper_triag_idx``), and the
     lower triangle is read as the conjugate.  :func:`pack_upper` makes one.
+    Trainable dense triangles require a real diagonal. Its gradient is real,
+    and each upper entry also receives the conjugated lower contribution.
 
     ``places``, with a packed matrix, keeps it only where it is not zero:
     an ``int32`` table over the trailing dimensions giving each place its
@@ -1255,6 +1257,17 @@ class Mix(_Weighted):
                 storage
                 or (torch.complex64 if weights.dtype.is_complex else torch.float32)
             )
+        if (
+            self.packed
+            and self.places is None
+            and weights.is_complex()
+            and recorded(weights)
+        ):
+            i = torch.arange(n, device=weights.device)
+            diagonal = weights[i + i * (i + 1) // 2]
+            primal, tangent = torch.autograd.forward_ad.unpack_dual(diagonal)
+            if any(bool(t.imag.any()) for t in (primal, tangent) if t is not None):
+                raise ValueError("a trainable Hermitian matrix needs a real diagonal")
         self._keep_weights(_once(weights, 1 if self.packed else 2), weights.shape)
         self._keep_live(weights)
         self.oshape = (
@@ -1271,10 +1284,8 @@ class Mix(_Weighted):
         return self.packed
 
     def _apply_live(self, x: torch.Tensor, adjoint: bool) -> torch.Tensor:
-        if self.packed and (self.places is not None or self._live.is_complex()):
-            raise NotImplementedError(
-                "only dense real packed matrices are differentiated"
-            )
+        if self.places is not None:
+            raise NotImplementedError("only dense packed matrices are differentiated")
         return self._weighted(x, adjoint, self._live)
 
     def _weighted(self, x, adjoint, w):
@@ -1284,6 +1295,10 @@ class Mix(_Weighted):
             i = torch.arange(self.ishape[self.axis], device=w.device)
             j = torch.maximum(i[:, None], i)
             w = w[torch.minimum(i[:, None], i) + j * (j + 1) // 2]
+            if w.is_complex():
+                shape = (len(i), len(i)) + (1,) * (w.ndim - 2)
+                sign = (i - i[:, None]).sign().reshape(shape)
+                w = torch.complex(w.real, w.imag * sign)
         w = w.to(torch.complex64)
         if adjoint:
             w = w.transpose(0, 1).conj()

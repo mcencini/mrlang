@@ -190,19 +190,30 @@ def test_matrices_mixed_curvature(varying):
         torch.testing.assert_close(result, ref.to(result), atol=2e-5, rtol=2e-4)
 
 
-def test_packed_symmetric_mixed_curvature():
+@pytest.mark.parametrize("real", [True, False])
+def test_packed_symmetric_mixed_curvature(real):
     # A packed matrix appears twice in the normal. Its off-diagonal entries
     # occur twice more within each application.
-    p = cplx(6, 4, seed=80).real / 3
+    p = cplx(6, 4, seed=80) / 3
     b = cplx(2, 3, 4, seed=81)
-    dp = cplx(6, 4, seed=82).real
+    dp = cplx(6, 4, seed=82)
+    if real:
+        p, dp = p.real, dp.real
+    else:
+        p.imag[[0, 2, 5]] = 0
+        dp.imag[[0, 2, 5]] = 0
 
     def products(weights, rhs, dense):
         weights.requires_grad_()
         rhs.requires_grad_()
         if dense:
-            matrix = weights[torch.tensor([[0, 1, 3], [1, 2, 4], [3, 4, 5]])].movedim(
-                -1, 0
+            a, u, d, v, z, f = weights
+            matrix = (
+                torch.stack(
+                    (a.real, u, v, u.conj(), d.real, z, v.conj(), z.conj(), f.real)
+                )
+                .reshape(3, 3, 4)
+                .movedim(-1, 0)
             )
             K = matrix @ matrix + torch.eye(3, dtype=matrix.dtype)
             x = torch.linalg.solve(K.to(rhs.dtype), rhs.mT.unsqueeze(-1)).squeeze(-1).mT
@@ -210,9 +221,26 @@ def test_packed_symmetric_mixed_curvature():
             A = mr.Mix(weights, rhs.shape, axis=1, packed=True)
             x = mr.cg(A.N, rhs, lam=1.0, iters=50, check=1, tol=1e-7)
         g = torch.autograd.grad(x.abs().square().mean(), weights, create_graph=True)[0]
-        return x, g, *torch.autograd.grad((g * dp).sum(), (weights, rhs))
+        return x, g, *torch.autograd.grad((g.conj() * dp).real.sum(), (weights, rhs))
 
-    want = products(p.double(), b.cdouble(), True)
+    want = products(p.double() if real else p.cdouble(), b.cdouble(), True)
     got = products(p, b, False)
     for result, ref in zip(got, want, strict=True):
         torch.testing.assert_close(result, ref.to(result), atol=2e-5, rtol=2e-4)
+
+
+def test_packed_hermitian_diagonal_contract():
+    fw = torch.autograd.forward_ad
+    w = torch.tensor([1, 2 + 3j, 4])
+    d = torch.tensor([2, -1 + 2j, 3])
+    x = cplx(2, seed=12)
+    with fw.dual_level():
+        matrix = mr.Mix(fw.make_dual(w, d), (2,), packed=True)
+        tangent = fw.unpack_dual(matrix(x)).tangent
+        torch.testing.assert_close(
+            tangent, torch.tensor([[2, -1 + 2j], [-1 - 2j, 3]]) @ x
+        )
+        with pytest.raises(ValueError, match="real diagonal"):
+            mr.Mix(fw.make_dual(w, d + 1j), (2,), packed=True)
+    with pytest.raises(ValueError, match="real diagonal"):
+        mr.Mix((w + 1j).requires_grad_(), (2,), packed=True)
