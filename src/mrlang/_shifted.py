@@ -35,15 +35,22 @@ class Result(NamedTuple):
 _LOCAL = (Diagonal, Sampling, Multiply, Coils, Mix)
 
 
+def _unitary_fft(transform):
+    forward = transform.op if type(transform) is _Adjoint else transform
+    return type(forward) is FFT and transform._unitary()[2:] == (True, True)
+
+
 def _coordinates(a):
-    """Peel a unitary FFT acting first, only before an available local solve."""
+    """Return the local encoding and any required input coordinate change."""
     if type(a) is _Compose:
         factors = a._factors()
-        if len(factors) == 2 and type(factors[0]) in _LOCAL:
-            local, transform = factors
-            forward = transform.op if type(transform) is _Adjoint else transform
-            if type(forward) is FFT and transform._unitary()[2:] == (True, True):
-                return local, transform
+        if len(factors) == 2:
+            left, right = factors
+            if type(left) in _LOCAL and _unitary_fft(right):
+                return left, right
+            # A = F B. The output transform cancels in A* A = B* F* F B.
+            if type(right) in _LOCAL and _unitary_fft(left):
+                return right, None
     return a, None
 
 
@@ -205,6 +212,8 @@ def solve(
         if transform is not None:
             chosen, reason = "fft_" + chosen, reason + " in Fourier coordinates"
             x = transform.H(x)
+        elif local is not encoding:
+            reason += " after cancelling unitary output FFT"
 
     r = encoding.H(encoding(x)) + lam * x - b
     error = float(torch.linalg.vector_norm(r, dtype=torch.complex128)) / norm

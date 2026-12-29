@@ -46,9 +46,15 @@ for the suitability of a supplied inverse. Unknown requests raise.
   two-sided unitary FFT or its adjoint, solve (BᴴB + λI)y = F b and
   return x = Fᴴy. This includes weighted Cartesian sampling with zeros.
   The reported method is `fft_diagonal` or `fft_mix`. B need not
-  commute with F. Only this two-factor order is recognized, so an
-  additional image-space coil map before F is outside this reduction.
-  CG locks and the final residual check still use the full encoding.
+  commute with F.
+- For A = F B, the unitary output transform cancels in AᴴA = BᴴB.
+  Use the original right side and report `diagonal` or `mix` with
+  the cancellation in the reason. For example, fully sampled coil
+  imaging gives x = b / (Σᵢ |cᵢ|² + λ) pointwise, including at a
+  zero of every sensitivity map. A sampling mask after the FFT in
+  a coil encoding adds a third factor and prevents this reduction.
+  Both Fourier rules require exactly two factors. Explicit CG settings
+  and the final residual check still use the full encoding.
 - A [verified direct NUFFT pair](auto-cg-probe.md), optionally with
   coil maps, uses CG. Its automatic preconditioner needs a scale
   `top` already available for this same normal. Without the estimate
