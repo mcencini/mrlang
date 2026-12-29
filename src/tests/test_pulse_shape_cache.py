@@ -227,3 +227,45 @@ def test_train_pieces_follow_reverse_ad_mode(dtype, count, first):
     _check_pieces(got, want)
     for (_, _, a), (_, _, b) in zip(got, want, strict=True):
         assert a.waveform.requires_grad == b.waveform.requires_grad
+
+
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, torch.float64, torch.complex64, torch.complex128]
+)
+@pytest.mark.parametrize("count", [2, 3, 4])
+@pytest.mark.parametrize(
+    "held", ["plain", "live", "inference_input", "inference_output", "numpy"]
+)
+def test_train_pieces_recheck_exposed_events(dtype, count, held):
+    w = torch.arange(1.0, 9.0).to(dtype)
+    if held == "live":
+        w.requires_grad_()
+    elif held == "inference_input":
+        with torch.inference_mode():
+            w = w.clone()
+    elif held == "numpy":
+        w = w.numpy()
+
+    def pulses(train):
+        return [e[3] for e in train.events if e[0] == "pulse"]
+
+    with torch.inference_mode(held == "inference_output"):
+        shape, train = mr.PulseShape(w, 1e-4), mr.Train()
+        train.pulse(1.0, shape=shape, parts=count)
+        old = pulses(train)
+        train.pulse(1.0, shape=shape, parts=count)
+        assert all(
+            a is b for a, b in zip(old, pulses(train)[count:], strict=True)
+        )
+        with torch.no_grad():
+            old[0].waveform.add_(1)
+        train.pulse(1.0, shape=shape, parts=count)
+        new = pulses(train)[2 * count :]
+        want = shape._cut(count)
+        assert new[0] is not old[0]
+        for got, (_, _, expected) in zip(new, want, strict=True):
+            torch.testing.assert_close(got.waveform, expected.waveform)
+
+        # A caller rearranging a returned list must not damage the store.
+        train._pieces(shape, count).clear()
+        assert len(train._pieces(shape, count)) == count
