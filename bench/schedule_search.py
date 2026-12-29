@@ -34,6 +34,8 @@ def native_candidates(candidates, *, force=None, score=None, limit=None):
         if not isinstance(row, dict) or row.get("state") not in NATIVE_STATES:
             raise ValueError("invalid native candidate state")
         name = row.get("name")
+        if name == "" and row["state"] == "not_representable" and row.get("reason"):
+            continue  # compose::plans has no name when no plan can be made
         if not isinstance(name, str) or not name.strip():
             raise ValueError("missing native candidate name")
         if row["state"] == "eligible":

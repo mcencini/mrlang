@@ -236,3 +236,52 @@ It checks that the compiler saw all 21 forms and retained exactly six for CPU
 lines. These are counts for this input set only. Each manifest identifies the
 binaries measured. Build paths and toolchain differences may change hashes.
 Use the worktree's `src` first on `PYTHONPATH` in a fresh benchmark process.
+
+### Isolating two guards
+
+[Partial Fourier sweep](data/cpu-pf-cache.jsonl) on 64d2a379, four workers,
+normal, explicit mask, passes only. In fresh processes set
+`MRLANG_CORE_CACHE` in KiB to 1599, 1600, 1600, 1599. For each value run
+pf96 and then pf48, seven repeats each. The half-cache budget reaches
+8 × 80 × 160 × 8 bytes at 1600 KiB. At pf96 planned workspace follows
+1.25, 3.125, 3.125, 1.25 MiB, and median times are 32.35, 23.72, 22.07,
+28.93 ms. At pf48 workspace stays at 1.125 MiB and medians range from
+3.19 to 3.87 ms. The same inputs and physical cache expose a change
+in the schedule. The override changes the planner's cache assumption.
+
+[Plane adjoint traces](data/cpu-plane-folds.jsonl) use a separate GCC
+-O2 test build on 64d2a379. Run `python -m bench.schedule_fold_trace
+plane256 --threads 1` with the target src and src/tests on PYTHONPATH.
+Repeat for plane512 and four threads. Match OMP_NUM_THREADS and
+MKL_NUM_THREADS to each run. After warmup, each call entered the CPU
+fold routine 16 times. Every row length was one, taking the per-place
+branch. At one thread the union of those intervals accounted for
+97.46–97.90% of the call across both sizes and all six observations.
+This identifies where to profile the passes. It does not measure the
+speedup of a replacement. Worker intervals can overlap and include
+waiting. Four-thread timings also overlapped a separate experiment
+and should be used only for route coverage.
+
+### Did the local trial find the faster route?
+
+The [selector trace](data/cpu-selector.json) records the first and second
+calls to `_composed.chosen` on 4b62956a, reusing the matching #404 native
+inputs. For each case, start a separate process with four threads, a fresh
+temporary MRLANG_WISDOM path, MRLANG_SHORT=1 and MRLANG_JIT=0. Leave
+MRLANG_LINES and MRLANG_COMPOSED unset. Construct the same seeded Sense
+inputs as the route benchmark, call `_lattice.stand_in`, then ask for the
+complex64 choice. Recreate the operator and repeat in the same process.
+Observe the costs, held bytes and calls to the trial factory at
+`_choices.pick`, and read the recorded winner. Zero held bytes for parts
+means no estimated intermediate allocation, not zero process memory.
+
+| Case | Passes trial, ms | Parts trial, ms | Pick |
+| --- | ---: | ---: | --- |
+| 256² explicit adjoint | 8.2983 | 1.2228 | parts |
+| pf48 explicit normal | 3.4736 | 2.9491 | parts |
+| 66×128×128 shifted normal | 82.9236 | 11.8867 | parts |
+
+The formula favored passes in all three. The actual trial switched to
+parts every time. Each second call reused the choice without invoking
+the trial factory or incrementing the line counters. These are selection
+samples. They must stay separate from independent evaluations.

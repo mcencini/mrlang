@@ -250,3 +250,99 @@ can differ due to caching, transaction sizes and padding.
 The calculation in `python -m bench.schedule_features` uses neither
 whole-operator time nor whole-operator bytes to price an individual pass.
 It does not establish a fitted elasticity or justify removing a trial.
+
+## Forcing CPU plans during development
+
+At 8a35ccca the planner supports forcing by name but the operator binding
+still asks only for the default. The optional Linux diagnostic in
+`bench/schedule_forced.py` compiles a temporary copy of the processor test
+library with just that call redirected to the named overload. It uses
+the original limits, workspace setup and execution. Remove this test hook
+once the native binding exposes the list and the requested name. Run from
+the audit tree with a matching CPU build and its test helpers.
+
+```sh
+export PYTHONPATH="$target/src:$target/src/tests"
+export MRLANG_JIT=0 MRLANG_WISDOM=0 OMP_NUM_THREADS=1
+python -m bench.schedule_forced --count 1000 > checks.jsonl
+python -m bench.schedule_forced --count 128 --repeats 11 > plans.jsonl
+python -m bench.schedule_trials --width 2 --trials 3 < plans.jsonl
+```
+
+Seeds 41200–42199 are development cases. Odd seeds use the existing phase
+generator. Even seeds combine a random complex matrix row with one to
+three axes of Fourier transforms and spatially varying phases, forward,
+adjoint or normal. Check every eligible name on the same input against
+the factor-by-factor complex128 reference for overwrite and accumulation.
+On the Cloud CPU, 2,649 eligible plans across 1,000 products passed both
+checks. Two additional candidates were unavailable in this build. The
+narrow-row example from #420 also passed all four eligible names in a
+separate run (uncentred FFT, complex weights).
+
+A trace may include `wrong_results`, a map from eligible names to numerical
+failure reasons. Keep the planner decision and historical trials intact.
+Exclude those names from evaluation, all stage minima and future timings.
+A wrong winner sets `selected_wrong` and has no timing gap or paired ratios.
+A refusal with no representable plan can have an empty name and a reason.
+
+For paired timing, bind the exact named plan before every execution.
+Setup and correctness checks are outside the timer. Use a single Python
+thread. Output includes the processor runtime and test library digests,
+FFT backend and raw shuffled rounds. The replay simulates an equal trial
+budget. It preserves the default, fills remaining slots by byte ranking
+or by diversity of pass kinds, axes and scratch, and breaks ties by byte
+count then native order. The exact policy maximizes feature coverage.
+The first three rounds pick a winner by median, the other eight evaluate
+every plan independently of that choice. Pruning compares the fastest
+retained median to the fastest eligible median. Selection compares the
+chosen median to the fastest retained median. All gaps are fractional.
+
+### What the trial budget bought
+
+[Run 1](data/cpu-plan-trials-1.jsonl) and [run 2](data/cpu-plan-trials-2.jsonl)
+cover the same 128 products and 352 eligible plans apiece at 8a35ccca. Each
+uses one thread, the processor test build (GCC 14.2, -O2), and the CPU
+runtime in [this manifest](data/cpu-main.json). These are two repeated
+development runs on the same Cloud host. Restrict both to the same 49
+products with exactly four eligible plans, so a two-plan budget always
+prunes two. Entries below are means of per-case gaps in percent.
+
+| Policy | Pruning, runs 1 / 2 | Selection, runs 1 / 2 | Total, runs 1 / 2 |
+| --- | ---: | ---: | ---: |
+| Default alone | 2.92 / 5.58 | 0 / 0 | 2.92 / 5.58 |
+| Default and next by bytes | 0.81 / 1.60 | 4.73 / 6.82 | 5.58 / 8.77 |
+| Default and greedy coverage | 0.44 / 0.12 | 3.76 / 7.49 | 4.20 / 7.66 |
+| All four | 0 / 0 | 5.66 / 7.66 | 5.66 / 7.66 |
+
+The diversity rule lost less to pruning in both runs. Three timing rounds
+still selected poorly enough to lose to keeping the default, even with
+all four plans. The trial and evaluation rounds are disjoint, but short
+calls can be noisy and the best observed median itself favors noise.
+No change to the runtime's trial policy follows from this experiment.
+
+### After the CPU passes merged
+
+At 4b62956a, another 1,000 products (`--start 42200 --count 1000`) gave
+2,682 eligible plans, all correct, and two unavailable candidates. The
+native inputs matched 64d2a379, so the [#404 libraries](data/cpu-404.json)
+were reused with the merged Python sources. The
+[seven fixed products](data/cpu-sense-plans.jsonl) use `--sense --threads 4
+--repeats 7` with MRLANG_SHORT=1 and four OpenMP and MKL threads. They
+check the lattice, both lowered fold directions and the full-grid complex128
+reference before measuring. All twelve eligible plans passed. Only one
+was available for each plane adjoint. Both partial Fourier sizes offered
+a round or two lines, and the shifted fold-six case offered two different
+inner fold sequences. The test binary uses different build flags from
+the [direct CPU routes](cpu-boundaries.md). Compare alternatives within
+each test build only.
+
+### Residency evidence
+
+Replaying the [eight A40 observations](https://github.com/mcencini/mrlang/issues/412#issuecomment-8183606501)
+through the existing `fitted.h` on CPU yields one discrepancy. The block
+using 12,288 bytes and 64 registers per thread gets eight blocks per SM
+in the estimate and seven in the profile. A hypothetical additional
+1,024 bytes per block fits all eight rows. So would any whole-byte charge
+from 513 to 1,792. The test checks the endpoints and their neighbors.
+Keep the charge unknown pending a driver query, and keep measured
+residency distinct from the estimate. No new device measurement was made.
