@@ -368,8 +368,9 @@ parts (`kernels`):
   given `given: ...`. No rule says which is better.
 - The **formula** only says what is not worth a trial: on a card the score of its launches
   (`Composed.seconds`), on a processor the bytes that the passes move. Those know nothing of a
-  cache, so the first way of each form is always looked at, and the first of each plan before the
-  other ways through it: one that moves twice the bytes can be the fastest.
+  cache, so the first way of each form is always looked at, and the first of each plan is
+  brought near the others: one that moves twice the bytes can be the fastest. One that moves six times
+  as many, or comes after the end of the patience, is still not timed.
 - **Memory** comes first, for the trial as well: a way that works in more than both the way by the
   rules and the kernels is not tried, nor taken out of wisdom. The images between the kernels count
   up to the larger of input and output; 1 % more is allowed, or 2 MiB on a card and 32 MiB on a

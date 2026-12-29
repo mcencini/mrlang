@@ -1057,7 +1057,8 @@ def _taken(
     # timed.  What a kernel of all of ``op`` works in is not known, and on a card the
     # kernels win as a rule.
     # It orders the ways through one plan well, and different plans less so: the first
-    # way of each plan is looked at before the others, whatever the formula says.
+    # way of each plan is brought near.  A preference, no promise: one that is far off
+    # by the formula, or behind the end of the patience, is still left out.
     first, plans, costs = told["rules_s"], {_choices.plan_of(rules)}, {}
     for n in sorted(fits, key=lambda n: seconds(fits[n])):
         s, plan = seconds(fits[n]), _choices.plan_of(n)
