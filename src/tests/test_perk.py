@@ -129,7 +129,8 @@ def test_air_and_what_is_not_contiguous(device):
     whole = train(x.contiguous(), axis=-1)
     assert bool(torch.isfinite(whole.values).all()) and not bool(whole.scale[2].any())
     split = train(x.mT.conj().resolve_conj().conj(), axis=1)
-    assert torch.equal(whole.values, split.values)
+    # Not to the bit: PyTorch's AVX2 code sums the two layouts in another order.
+    assert (whole.values - split.values).abs().max() < 1e-5 * whole.values.abs().max()
     y = x.clone().requires_grad_()
     train(y, axis=-1).values.sum().backward()
     assert bool(torch.isfinite(torch.view_as_real(y.grad)).all())
