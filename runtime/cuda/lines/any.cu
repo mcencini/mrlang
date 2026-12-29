@@ -1401,7 +1401,7 @@ struct Any {
 
 					const auto ops = many(one, then, beside);
 
-					return by_length(l, [&](auto l) { return launch_any_round(m, l, ops, s, rows, answer); });
+					return by_length(l, [&](auto l) { return launch_any_round(m, l, ops, s, rows, answer, falls ? (unsigned)std::max(p.load.table.most, p.store.table.most) : 1u, side[1].adds, side[0].p == other[0].p); });
 				};
 
 				return falls ? launch(AnyRoundBetween<AX>{ { line, gathered(p.load), gathered(p.store) }, weights })

@@ -1040,6 +1040,37 @@ def test_all_coils_of_a_plane_go_in_one_launch(some, library, monkeypatch):
     assert together > 2
 
 
+def _rounds(seed: int) -> list:
+    """Coils with weights between a transform along one axis and its adjoint, with or
+    without a fold around them: a regular pattern, part of its lines left out."""
+    r, g = random.Random(seed), torch.Generator().manual_seed(seed)
+    cplx = lambda *s: torch.randn(s, dtype=torch.complex64, generator=g)  # noqa: E731
+    coils, long = r.randint(2, 4), (r.choice([4, 8, 12]), r.choice([6, 8, 16, 20]))
+    image = (r.choice([3, 6, 8]), *long)
+    storage = lambda: r.choice([None, torch.bfloat16])  # noqa: E731
+    A = [mr.Diagonal(cplx(*image), image, storage())] if r.random() < 0.3 else []
+    A.append(mr.Coils(cplx(coils, *image), image, storage()))
+    lead = (coils, *image)
+    if r.random() < 0.6:
+        short = tuple(max(2, n // r.choice([1, 2])) for n in long)
+        places = [torch.arange(n) % k for n, k in zip(long, short, strict=True)]
+        onto = torch.stack(torch.meshgrid(*places, indexing="ij"), -1)
+        A.append(Fold(onto, cplx(*long), short, lead, 2))
+        lead = (coils, image[0], *short)
+    A.append(FFT(lead, (r.choice([1, 2]),), centered=r.random() < 0.5))
+    return [*A, Multiply(cplx(*lead[1:]), lead), *[f.H for f in reversed(A)]]
+
+
+@pytest.mark.parametrize("some", range(4))
+def test_a_block_sums_its_coils_before_it_writes(some, library, monkeypatch):
+    lib, _, _ = library
+    ran = [
+        _checked(seed, lib, monkeypatch, factors=_rounds(seed))
+        for seed in range(100 * some, 100 * some + 12)
+    ]
+    assert ran.count(None) > 6
+
+
 @pytest.mark.parametrize("what", ["coils read their own", "weights along the rows"])
 def test_planes_that_do_not_go_in_one_launch(what, library, monkeypatch):
     """Coils of an image read one image, and what lies between the transforms of a plane
