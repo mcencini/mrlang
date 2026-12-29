@@ -166,6 +166,7 @@ struct Matrix {
   bool packed = false;
   const int32_t *kept = nullptr; ///< the entry of a place, below zero for none; `s` is of this
   int64_t line = 0, begin = 0;   ///< of a table of runs: a line's length, where the pass begins
+  double share = 1;              ///< of the places of the whole grid, those that have an entry
   Blend blend;                   ///< `s` is of its weights
   Phase phase;                   ///< of PHASES: that of a pair
   /// So many places further on along an axis.
@@ -1582,6 +1583,14 @@ struct Maker {
     m.kept = t.kept ? t.kept + at : nullptr;
     m.line = t.line;
     m.begin = t.line ? window[k].lo[2] : 0;
+    if (t.kept) { // a packed one's rows lie as far apart as there are entries
+      double places = t.line ? double(t.line) : 1;
+      for (size_t a = 0; a < t.lead.size(); ++a)
+        places *= t.steps[a] ? double(t.lead[a]) : 1;
+      for (int d = 0; d < 3; ++d)
+        places *= t.s[size_t(d)] ? double(grid[k][size_t(d)]) : 1;
+      m.share = std::min(1.0, double(std::abs(t.row)) / bytes_of(t.number) / places);
+    }
     m.row = t.row;
     m.column = t.column;
     m.s = t.s;

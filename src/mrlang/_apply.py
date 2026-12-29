@@ -12,6 +12,7 @@ import ctypes
 import dataclasses
 import math
 import os
+import types
 
 import torch
 
@@ -99,7 +100,8 @@ def _step(op: LinearOperator, device: torch.device, dtype: torch.dtype) -> Step 
             return "lines"
 
         def runs():
-            x = _choices.example(op.ishape, dtype, device)
+            out = math.prod(op.oshape) * dtype.itemsize
+            x = _choices.example(op.ishape, dtype, device, out)
             if x is None:
                 return None
 
@@ -252,6 +254,46 @@ def _sets_apart(factors: list, device: torch.device) -> list | None:
     return [factors[-1], _compose(factors[1:-1]), factors[0]]
 
 
+def _in_order(op: LinearOperator) -> tuple[list, list, list[int], int]:
+    """The factors in order of application, a number behind them apart, what lies
+    between them, and the larger of the ends."""
+    order = [bare(f) if f is op else f for f in reversed(op._factors())]
+    after = [order.pop()] if type(order[-1]).__name__ == "_Scale" else []
+    between = [math.prod(f.oshape) for f in order[:-1]]
+    return order, after, between, max(math.prod(op.ishape), math.prod(op.oshape))
+
+
+def at_waists(op: LinearOperator, device: torch.device, dtype) -> list | None:
+    """The parts of ``op`` where it is cut at its waists: where passes through all of it
+    would hold more than lies between the parts, whatever kernels there are."""
+    key = "waists", device, dtype
+    if key in op._kept:
+        return op._kept[key]
+    op._kept[key] = None
+    if op.__dict__.get("_whole") or op.__dict__.get("_in_lines"):
+        return None
+    order, after, between, ends = _in_order(op)
+    cuts = extension().waists(tuple(between), ends)
+    if not cuts or any(_native(f) for f in order):
+        return None
+    if _there(_product(order), device, dtype):  # slices excited together, told apart
+        return None
+
+    def passes(part: LinearOperator):
+        found = None
+        if dtype == torch.complex64 and os.environ.get("MRLANG_COMPOSED") != "0":
+            found = _composed.composed(part, device)
+        return found if isinstance(found, _composed.Composed) else None
+
+    whole = passes(op)
+    if whole is not None and whole.work <= max(between[c - 1] for c in cuts):
+        return None
+    parts = [_product(run) for run in _between(order, cuts)]
+    if all(passes(part) or _there(part, device, dtype) for part in parts):
+        op._kept[key] = parts + after
+    return op._kept[key]
+
+
 def _parts(
     op: LinearOperator, device: torch.device, dtype: torch.dtype
 ) -> list[LinearOperator] | None:
@@ -264,10 +306,7 @@ def _parts(
     if (device, dtype) in kept:
         return kept[device, dtype]
     kept[device, dtype] = None
-    order = [bare(f) if f is op else f for f in reversed(op._factors())]
-    after = [order.pop()] if type(order[-1]).__name__ == "_Scale" else []
-    between = [math.prod(f.oshape) for f in order[:-1]]
-    ends = max(math.prod(op.ishape), math.prod(op.oshape))
+    order, after, between, ends = _in_order(op)
     if (
         op.__dict__.get("_whole")
         or any(_native(f) for f in order)
@@ -276,6 +315,9 @@ def _parts(
     ):
         return None
 
+    if (parts := at_waists(op, device, dtype)) is not None:
+        kept[device, dtype] = parts
+        return parts
     if _there(_product(order), device, dtype):
         return None
     runs = _runs(order, device, dtype)
@@ -809,6 +851,13 @@ def add_last(op: LinearOperator, x: torch.Tensor, acc: torch.Tensor) -> None:
     plan.steps[-1].op._apply_native(x, acc, add=True)
 
 
+def _starts(step: Step):
+    """The kernel of a step as ``_call.launch`` takes it, passes on a processor too."""
+    if step.fn is None and (called := getattr(step.op, "called", None)) is not None:
+        return types.SimpleNamespace(line=called[0], plain=None)
+    return step.fn
+
+
 def _launch(
     plan: Plan, device: torch.device, dtype: torch.dtype, held: list, shapes=None
 ):
@@ -818,7 +867,8 @@ def _launch(
     into, out = shapes or (plan.steps[0].op.ishape, plan.steps[-1].op.oshape)
     onto = [s.op.oshape for s in plan.steps[:-1]] + [out]
     steps = [
-        (s.fn, *s.words(device, held), o) for s, o in zip(plan.steps, onto, strict=True)
+        (_starts(s), *(s.op.called[1:] if s.fn is None else s.words(device, held)), o)
+        for s, o in zip(plan.steps, onto, strict=True)
     ]
     return _call.launch(steps, into, dtype, device)
 
@@ -900,6 +950,13 @@ def _attempt(op: LinearOperator, x: torch.Tensor) -> torch.Tensor | None:
     return launch.attempt(x)
 
 
+def _split_of(part: LinearOperator, device: torch.device):
+    """What says before each run whether ``part`` still runs whole."""
+    if (passes := part._kept.get(("composed", device))) is not None:
+        return _composed.allowed(part, passes, device)
+    return None if part.__dict__.get("_whole") else _stream.find_split(part)
+
+
 def _keep_ready(op: LinearOperator, device: torch.device) -> None:
     """After a run by the long way: what the short one needs, where there is one."""
     ran = _lattice.stand_in(op, device)
@@ -917,16 +974,13 @@ def _keep_ready(op: LinearOperator, device: torch.device) -> None:
     if parts and len(parts) == len(inside):
         plans = [_plan(part, device) for part in parts]
         steps = [s for p in plans for s in p.steps]
-        if all(s.fn is not None for s in steps):
+        if all(_starts(s) is not None for s in steps):
             held: list = []
             shapes = ran.ishape, ran.oshape
             launch = _launch(Plan(steps, False), device, torch.complex64, held, shapes)
             plan.launch = None if held else launch  # weights for one call alone
     if plan.launch is not None:
-        found = [
-            None if part.__dict__.get("_whole") else _stream.find_split(part)
-            for part in parts or [ran]
-        ]
+        found = [_split_of(part, device) for part in parts or [ran]]
         splits = tuple(split for split in found if split is not None)
         op._kept["ready"] = plan.launch, splits
         if len(parts) == 1:  # inside solvers too
