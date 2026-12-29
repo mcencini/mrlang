@@ -123,6 +123,47 @@ template <class V> bool fused(V &v, const Op &o, const Op &next, void **buffers)
   }
 }
 
+/// Where the pass `o` puts its result, of `size` entries, if the operation behind it, `next`,
+/// makes two sums with it and one of them takes its array: into these.  False: it may not.
+inline bool summed_into(const Op &o, const Op &next, int64_t size, void **buffers, Into &to) {
+  if (next.kind != SUM || next.dual < 0 || next.size != size ||
+      (next.out != o.out && next.dual != o.out))
+    return false;
+  int own = 0, others = 0;
+  int32_t in[2] = {};
+  for (int32_t k = 0; k < next.terms; ++k)
+    if (next.c[k] == 0 && next.d[k] == 0) { // as in `Counted`: it may never have been filled
+      continue;
+    } else if (next.in[k] == o.out) {
+      to.of_c = real(next.c[k]), to.of_d = real(next.d[k]);
+      ++own;
+    } else {
+      if (others == 2)
+        return false;
+      in[others] = next.in[k];
+      to.c[others] = real(next.c[k]), to.d[others++] = real(next.d[k]);
+    }
+  if (own != 1 || !others)
+    return false;
+  if (others == 1) { // counts twice, half of it each time
+    in[1] = in[0];
+    to.c[1] = to.c[0] /= 2, to.d[1] = to.d[0] /= 2;
+  }
+  // What the pass reads beside its own place stays as it is.
+  for (const void *read : {o.point, o.beyond})
+    if (read && (read == buffers[next.out] || read == buffers[next.dual]))
+      return false;
+  for (const int32_t read : {o.in[0], o.kind == DIVERGE ? o.in[1] : -1,
+                             o.kind == DIVERGE ? o.factors : -1})
+    if (read >= 0 && (buffers[read] == buffers[next.out] || buffers[read] == buffers[next.dual]))
+      return false;
+  for (int k = 0; k < 2; ++k)
+    to.in[k] = static_cast<const cx *>(buffers[in[k]]);
+  to.out = static_cast<cx *>(buffers[next.out]);
+  to.dual = static_cast<cx *>(buffers[next.dual]);
+  return true;
+}
+
 /// The operation `i`, a lift, and the derivatives of shrinkages applied to it where it lies,
 /// as one pass: the last operation that this did, or `i` for none.  `held(act)` calls act
 /// with the array that the lift writes, which may be the one term beside the differences.
@@ -350,6 +391,23 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms, bool ahead = fals
       return now % o.when == 0 && !still;
     }
   };
+  // act(where the pass `i` writes), with the sums behind it where they can be in it
+  auto into = [&](const Op &o, int64_t &i, auto act) {
+    Into to = {};
+    if (i + 1 < f.count && due(f.ops[i + 1]) &&
+        summed_into(o, f.ops[i + 1], o.size * (o.part ? o.grid->rank : 1), buffers, to)) {
+      if (rooms.meets(f.ops[++i], buffers))
+        v.flush();
+      return act(to);
+    }
+    auto *out = static_cast<cx *>(buffers[o.out]);
+    if constexpr (V::Fetches) {
+      to = {};
+      to.out = out;
+      act(to);
+    } else
+      act(out);
+  };
   Op spare;             // an operation with fewer terms than the list has
   int64_t altered = -1; // which one
   auto solves = [](int32_t kind) { return kind == SOLVE || kind == SETTLE; };
@@ -551,10 +609,12 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms, bool ahead = fals
       shared(o, o.c, buffers[o.in[1]], [&](auto z, auto z2) {
         void *field = o.in[0] < 0 ? nullptr : buffers[o.in[0]];
         const Differences<V> of{v, *o.grid, o.size};
-        if constexpr (!decltype(z)::Paired)
-          if (o.part)
-            return of.pull(z, z2, out);
-        of.diverge(z, field, out);
+        into(o, i, [&](auto to) {
+          if constexpr (!decltype(z)::Paired)
+            if (o.part)
+              return of.pull(z, z2, to);
+          of.diverge(z, field, to);
+        });
       });
       break;
     case LIFT: {
@@ -609,7 +669,11 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms, bool ahead = fals
     }
     case DROP:
       held_in(o, buffers[o.in[0]],
-              [&](auto w) { Differences<V>{v, *o.grid, o.size}.drop(w, out, o.part); });
+              [&](auto w) {
+                into(o, i, [&](auto to) {
+                  Differences<V>{v, *o.grid, o.size}.drop(w, to, o.part);
+                });
+              });
       break;
     case SWEEP:
       if (ahead) { // the field stays where it is

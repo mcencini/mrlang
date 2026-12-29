@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdint>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include "../cuda/lines/planes.h"
@@ -121,11 +122,27 @@ inline bool alike(const compose::Place &a, const compose::Place &b, bool inside)
   return a.image == b.image && a.array == b.array && (inside || a.array < 0);
 }
 
+/// The arrays that a pass has read, each from an address on: how many bytes of it.
+using Seen = std::vector<std::pair<const void *, double>>;
+
+/// Those of `bytes` from `data` on that were not read yet.  Weights may begin at one address and
+/// step differently, such as one number of a map beside the map.
+inline double fresh(Seen &seen, const void *data, double bytes) {
+  for (auto &[at, had] : seen)
+    if (at == data) {
+      const double more = std::max(0.0, bytes - had);
+      had += more;
+      return more;
+    }
+  seen.emplace_back(data, bytes);
+  return bytes;
+}
+
 /// One side of a pass over the places `n` for `items` parts, or passes `inside` one, of which
 /// `next` is the second.  Weights that the pass has `seen` are still in the cache or in the block.
 /// `images` that it has weights for: they may all be read from one, or added up into one.
 inline Side side(const compose::Place &at, const compose::Place *next, const Reach &n, int64_t images,
-                 int64_t items, bool stores, bool inside, std::vector<const void *> *seen) {
+                 int64_t items, bool stores, bool inside, Seen &seen) {
   Side found;
   const double all = double(items);
   const bool one = next && alike(at, *next, inside);
@@ -136,10 +153,8 @@ inline Side side(const compose::Place &at, const compose::Place *next, const Rea
     found.take(image, 1, 1);
   if (stores && next && next->adds)
     found.take(image, all - 1, one ? 0 : all - 1);
-  if (at.table.many && std::find(seen->begin(), seen->end(), at.table.entries) == seen->end()) {
-    found.take(listed(at.table, at.grid), all, 1);
-    seen->push_back(at.table.entries);
-  }
+  if (at.table.many)
+    found.take(fresh(seen, at.table.entries, listed(at.table, at.grid)), all, 1);
   if (at.fills) { // and the zeros between them
     found.take(8 * (entries(n.box) - n.of({1, 1, 1})) * double(apart), all, all);
     found.take(4 * double(at.table.many * at.table.each), all, 1);
@@ -147,10 +162,8 @@ inline Side side(const compose::Place &at, const compose::Place *next, const Rea
   for (size_t k = 0; k < at.weights.size(); ++k) {
     const compose::Weight &w = at.weights[k];
     const bool same = next && next->weights[k].data == w.data;
-    if (std::find(seen->begin(), seen->end(), w.data) == seen->end())
-      found.take(double(compose::bytes_of(w.number)) * n.of(w.s) * double(w.step ? images : 1), all,
-                 same ? 1 : all);
-    seen->push_back(w.data);
+    const double bytes = double(compose::bytes_of(w.number)) * n.of(w.s) * double(w.step ? images : 1);
+    found.take(fresh(seen, w.data, bytes), all, same ? 1 : all); // there and back by the same numbers: once
   }
   return found;
 }
@@ -185,11 +198,11 @@ inline counts::Pass launch(const compose::Pass &p, const compose::Pass *next, in
   const int64_t made = p.matrices.size() == 1 ? p.rows : p.count;
   const double items = double(many);
   counts::Pass c;
-  std::vector<const void *> seen;
+  Seen seen;
   const auto add = [&](const Side &s) { c.moved += s.memory, c.again += s.again; };
   const Reached at = reached(p);
-  add(side(p.load, next ? &next->load : nullptr, at.load, p.count, many, false, inside, &seen));
-  add(side(p.store, next ? &next->store : nullptr, at.store, made, many, true, inside, &seen));
+  add(side(p.load, next ? &next->load : nullptr, at.load, p.count, many, false, inside, seen));
+  add(side(p.store, next ? &next->store : nullptr, at.store, made, many, true, inside, seen));
   if (p.table.many) {
     Side s;
     s.take(listed(p.table), items, 1);
@@ -199,15 +212,14 @@ inline counts::Pass launch(const compose::Pass &p, const compose::Pass *next, in
   if (next && next->load.image == p.load.image && next->store.image == p.store.image &&
       p.load.array < 0 && p.store.array < 0)
     c.again = 0;
+  // Between two matrices lie as many images as the first one makes.
+  const int64_t between = p.matrices.size() > 1 ? p.rows : p.count;
   double lists = double(p.load.weights.size() + p.store.weights.size() + p.middle.size());
   for (size_t j = 0; j < p.middle.size(); ++j) {
     Side s;
     const compose::Weight &w = p.middle[j];
-    if (std::find(seen.begin(), seen.end(), w.data) != seen.end())
-      continue; // there and back by the same numbers
-    seen.push_back(w.data);
-    s.take(double(compose::bytes_of(w.number)) * at.middle.of(w.s) * double(w.step ? p.count : 1), items,
-           next && next->middle[j].data == w.data ? 1 : items);
+    const double bytes = double(compose::bytes_of(w.number)) * at.middle.of(w.s) * double(w.step ? between : 1);
+    s.take(fresh(seen, w.data, bytes), items, next && next->middle[j].data == w.data ? 1 : items);
     add(s);
   }
   for (size_t j = 0; j < p.matrices.size(); ++j) {
@@ -216,15 +228,22 @@ inline counts::Pass launch(const compose::Pass &p, const compose::Pass *next, in
     const double of = double(p.rows ? p.rows : p.count) * double(p.count);
     const double kept = m.packed ? double(p.count) * double(p.count + 1) / 2 : of;
     lists += of / double(std::max<int64_t>(p.count, 1));
-    if (j > 0 && m.data == p.matrices[0].data && m.blend.data == p.matrices[0].blend.data)
-      continue; // there and back by the same numbers
-    const bool same = next && next->matrices[j].data == m.data;
+    // What is used there and back is there already.
+    const bool again = j > 0 && m.data == p.matrices[0].data;
+    const double entries = double(compose::bytes_of(m.number)) * kept;
+    const double across = next && next->matrices[j].data == m.data && next->matrices[j].kept == m.kept ? 1 : items;
     if (const compose::Blend &b = m.blend; b.data) { // a few matrices, and their weights at a place
-      s.take(double(compose::bytes_of(m.number)) * kept * double(b.count), items, same ? 1 : items);
-      s.take(double(compose::bytes_of(b.number)) * at.middle.of(m.s) * double(b.next ? b.count : 1), items,
-             next && next->matrices[j].blend.data == b.data ? 1 : items);
-    } else {
-      s.take(double(compose::bytes_of(m.number)) * kept * at.middle.of(m.s), items, same ? 1 : items);
+      if (!again)
+        s.take(entries * double(b.count), items, across);
+      if (j == 0 || b.data != p.matrices[0].blend.data)
+        s.take(double(compose::bytes_of(b.number)) * at.middle.of(m.s) * double(b.next ? b.count : 1), items,
+               next && next->matrices[j].blend.data == b.data ? 1 : items);
+    } else if (!again && m.kept) { // at some of the places, and where: two numbers for a line
+      const double places = at.middle.of(m.s);
+      s.take(entries * m.share * places * (m.line ? double(p.in[2]) : 1), items, across);
+      s.take(4 * (m.line ? 2 : 1) * places, items, next && next->matrices[j].kept == m.kept ? 1 : items);
+    } else if (!again) {
+      s.take(entries * at.middle.of(m.s), items, across);
     }
     add(s);
   }
@@ -381,7 +400,7 @@ in_planes(const compose::Plan &plan, const std::vector<compose::Planes> &all, co
       return plan.parts[size_t(some.first + item * some.item + coil * some.coil)];
     };
     const double items = double(some.items), coils = double(some.coils);
-    std::vector<const void *> seen;
+    Seen seen;
     for (size_t k = 0; k < 3; ++k) {
       const compose::Pass &p = of(0, 0).passes[k];
       const compose::Pass *item = some.items > 1 ? &of(1, 0).passes[k] : nullptr;
@@ -389,23 +408,18 @@ in_planes(const compose::Plan &plan, const std::vector<compose::Planes> &all, co
       const auto lists = [&](const std::vector<compose::Weight> compose::Place::*at, bool load, const Triple &n) {
         const auto &w = (load ? p.load : p.store).*at;
         for (size_t j = 0; j < w.size(); ++j) {
-          if (std::find(seen.begin(), seen.end(), w[j].data) != seen.end())
-            continue;
-          seen.push_back(w[j].data);
           const auto apart = [&](const compose::Pass *next) {
             return next && ((load ? next->load : next->store).*at)[j].data != w[j].data;
           };
-          c.moved += double(compose::bytes_of(w[j].number)) * held(n, w[j].s) *
+          c.moved += fresh(seen, w[j].data, double(compose::bytes_of(w[j].number)) * held(n, w[j].s)) *
                      (apart(item) ? items : 1) * (apart(coil) ? coils : 1);
         }
       };
       lists(&compose::Place::weights, true, p.in);
       lists(&compose::Place::weights, false, p.out);
       for (size_t j = 0; j < p.middle.size(); ++j) {
-        if (std::find(seen.begin(), seen.end(), p.middle[j].data) != seen.end())
-          continue;
-        seen.push_back(p.middle[j].data);
-        c.moved += double(compose::bytes_of(p.middle[j].number)) * reached(p).middle.of(p.middle[j].s) *
+        const compose::Weight &w = p.middle[j];
+        c.moved += fresh(seen, w.data, double(compose::bytes_of(w.number)) * reached(p).middle.of(w.s)) *
                    (item && item->middle[j].data != p.middle[j].data ? items : 1) *
                    (coil && coil->middle[j].data != p.middle[j].data ? coils : 1);
       }

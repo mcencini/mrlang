@@ -73,3 +73,72 @@ and with the preceding plan omitted. Retain all readings. Compare
 If only that term jumps, a process-level allocation trace is needed to
 identify its owner. The diagnostic has CPU simulation tests only. It
 does not adjust any historical peak, runner or admission decision.
+
+## Comparing matching names on two builds
+
+Run `python -m bench.schedule_peak_pairs first.gz second.gz` with the
+#440 256 and #448 partial 256 archives from a7a5eec6, respectively.
+Match the case, label, run metadata except build, exact plan name and
+declared work. As above, omit invalid and uncertain rows. A common name
+does not establish that the generated binary or the card state was identical.
+
+Of 304 matches, 292 have identical peaks. Only two absolute differences
+exceed 32 MiB. Both have the same eligible predecessor name across builds.
+
+| Normal | Work MiB | #440 peak MiB | #448 peak MiB |
+|---|---:|---:|---:|
+| Alike readout last, short, launches 1 | 128 | 258 | 498 |
+| Alike last with basis 4, given, launches 8 | 4096 | 4862.0625 | 4610 |
+
+The 240 MiB change and the 252.0625 MiB change go in opposite directions.
+The other 240 MiB event (slices, images) has no exact match in #440.
+This evidence rules out an invariant surcharge for the two matched
+printed names across these runs. It cannot establish which allocation
+changed. The first-call planning issue in #504 concerns a separate path.
+These records were for named ways after a warmup.
+
+For a separate development experiment on a single isolated card, use
+`replay(event, runs, x, reference)` from the same module. Pass one
+reported event, a mapping from its two exact names to prepared
+`_apply_native` methods, the input and the handwritten output from that
+case. The three pairs are predecessor then target, target then predecessor,
+and target twice. Their positions rotate over three rounds. Keep the
+per-call readings and build identifier. Compare the second target of
+the control pair to the target immediately after its predecessor.
+The warmup in each meter call remains part of this test. Any missing
+name or incorrect image stops the comparison. The ordering was tested
+on CPU with a simulated meter only. No new card readings enter this table.
+
+## Separating process usage from device-wide readings
+
+For a separate diagnostic repeat with `nvidia-ml-py` available, a single
+visible whole GPU and matching process IDs in Python and the driver:
+
+```python
+from bench.schedule_peak_pairs import replay
+from bench.schedule_process_meter import process_meter
+
+with process_meter() as meter:
+    readings = replay(event, runs, x, reference, meter=meter)
+```
+
+The device is selected by UUID. The snapshots retain aggregate bytes
+for the caller and for other compute processes. No PID list is recorded.
+The existing peak formula and the signed driver and allocator deltas
+are unchanged. When the driver supplies both snapshots, the signed
+remainder from #500 splits into three quantities.
+
+* `own_unexplained` is this process's memory change less its PyTorch
+  reservation, line scratch and native cache changes.
+* `other_compute_delta` is the net change among other compute processes.
+* `device_unexplained` is the driver change less both process totals.
+
+A missing caller PID or unavailable byte count leaves the corresponding
+quantity unknown. Driver query errors stop the diagnostic. Snapshot reads
+are sequential and may be stale. Changes between reads, graphics contexts,
+shared allocations and driver accounting can all affect the remainder.
+These are endpoint differences. A transient allocation can disappear
+before the second snapshot. An allocation trace is still needed for
+ownership of short-lived peaks. The process split was tested with
+simulated counters, including three distinct sources of the same apparent
+240 MiB increase. No historical reading was reclassified.

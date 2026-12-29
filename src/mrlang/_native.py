@@ -434,15 +434,20 @@ class Program:
         if not steps:
             self._combine(SCALE, 1.0, x, y, op.oshape)
         last, at = len(steps) - 1, x
+        # Of the arrays between them every other one is ``y``, where it is as large: so
+        # there is one beside it at a time, however many steps there are.
+        size = math.prod(op.oshape)
         for i, step in enumerate(steps):
-            to = y if i == last else self.pool.temporary(step.op.oshape)
+            alike = x != y and math.prod(step.op.oshape) == size
+            every_other = (last - i) % 2 == 0 and alike
+            to = y if i == last or every_other else self.pool.temporary(step.op.oshape)
             if same(step.op, op) or not (
                 _apply._is_part(step) or isinstance(step.op, _Block)
             ):
                 self._one(step, at, to)
             else:
                 self._add(step.op, at, to)
-            if at >= 0 and i:
+            if at >= 0 and i and at != y:
                 self.pool.free.append(at)
             at = to
 

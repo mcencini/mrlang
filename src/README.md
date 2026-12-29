@@ -154,10 +154,15 @@ differences from BART are listed in `docs/design/memory-and-streams.md`.
 
 For gradients of a finite iterate, use
 `mr.cg_steps(A.N, b, iters=3, lam=lam, x0=start)`. This records exactly
-three unpreconditioned steps, including the dependence on `start`. It
-accepts complex64 CPU images and requires a Hermitian positive definite
+three steps, including the dependence on `start`. An optional
+`precond=mr.Diagonal(scale)` with positive real `scale` applies a learned
+inverse approximation to each residual. Its gradients follow the finite
+iteration too. This interface accepts complex64 CPU images and requires a Hermitian positive definite
 shifted system. Each batch entry has its own recurrence. Recording uses
-memory proportional to the step count. A zero residual before the last
+memory proportional to the step count by default. For reverse-mode
+gradients, set `checkpoint_every=4` to save the recurrence state every
+four steps and rerun each segment during backward. Keep the operator
+deterministic and unchanged until then. A zero residual before the last
 requested step causes an error. For derivatives of a converged solution
 use `mr.cg`, whose gradient ignores the starting guess.
 
