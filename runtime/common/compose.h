@@ -22,6 +22,8 @@
 #include <cstdint>
 #include <cstring>
 #include <numeric>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace mrlang {
@@ -1851,10 +1853,12 @@ struct Maker {
         int64_t at = 0;
         for (bool again = true; again;) {
           again = false;
-          for (const size_t b : std::vector<size_t>(laid.begin(), laid.begin() + std::ptrdiff_t(k)))
+          for (size_t before = 0; before < k; ++before) {
+            const size_t b = laid[before];
             if (lives[b][1] >= lives[a][0] && lives[b][0] <= lives[a][1] &&
                 at < arrays[b].offset + arrays[b].size() && arrays[b].offset < at + arrays[a].size())
               at = arrays[b].offset + arrays[b].size(), again = true;
+          }
         }
         arrays[a].offset = at;
         plan.work = std::max(plan.work, at + arrays[a].size());
@@ -1901,7 +1905,8 @@ struct Maker {
               p.store.adds = adds = plan.clears || there;
             else if (p.store.step != 0 || p.store.row.many > 0)
               same = same && p.store.adds == (plan.clears || there);
-            begun = there = 1;
+            begun = true;
+            there = 1;
           });
           if (!same)
             return no("sums and copies of images in turns");
@@ -1915,47 +1920,32 @@ struct Maker {
 
 namespace detail {
 
-/// `axes`: at least so many of the last axes are places, the others images.
-inline Plan planned(const Factor *factors, int64_t count, const Limits &limits, int axes,
-                    bool cancel = true) {
-  detail::Maker m(limits);
+/// The factors read, `axes` at least of the last axes places, the others images.
+inline bool read(Maker &m, const Factor *factors, int64_t count, int axes, bool cancel) {
   m.cancel = cancel;
   m.dims = axes;
-  if (!m.read(factors, count) || !m.windows())
-    return m.plan;
-  const detail::Maker read = m;
-  bool made = m.draft() && m.parts();
-  const auto trips = [](const detail::Draft &d) { return d.kind == Pass::SIDE; };
-  if (std::any_of(m.drafts.begin(), m.drafts.end(), trips)) { // never for more memory
-    detail::Maker five = read;
-    five.trips = false;
-    if (five.draft() && five.parts() && (!made || five.plan.work < m.plan.work))
-      m = five, made = true;
-  }
-  if (!made) {
-    m = read;
-    m.join = false;
-    if (!m.draft() || !m.parts())
-      return m.plan.parts.clear(), m.plan;
-  }
-  // Three trips through a whole volume beat four without the transforms that cancel.
-  if (m.cancel && limits.cut) {
-    Plan whole = planned(factors, count, limits, axes, false);
-    const auto trips = [](const Plan &p) {
-      size_t n = 0;
-      for (const Part &part : p.parts)
-        n += part.passes.size();
-      return n;
-    };
-    if (whole.good && whole.work <= m.plan.work && trips(whole) < trips(m.plan))
-      return whole;
-  }
+  return m.read(factors, count) && m.windows();
+}
+
+/// The passes of factors that were read, with nothing left to choose.
+inline Maker made(Maker m, bool trips, bool join) {
+  m.trips = trips;
+  m.join = join;
+  m.plan.good = m.draft() && m.parts();
+  if (!m.plan.good)
+    m.plan.parts.clear();
+  return m;
+}
+
+/// What a plan says beside its passes.
+inline Plan finished(Maker &&m) {
   Plan &p = m.plan;
-  p.good = true;
+  if (!p.good)
+    return std::move(p);
   p.axes = m.dims;
   p.input = m.grid.front();
   p.output = m.grid.back();
-  const auto at = [](const detail::Window &w, const Triple &n) {
+  const auto at = [](const Window &w, const Triple &n) {
     return (w.lo[0] * n[1] + w.lo[1]) * n[2] + w.lo[2];
   };
   p.reads = at(m.window.front(), p.input);
@@ -1971,7 +1961,7 @@ inline Plan planned(const Factor *factors, int64_t count, const Limits &limits, 
           pass.scale[0] = -pass.scale[0];
       } else if (pass.kind == Pass::SIDE) { // the signs of the centred ones cancel
         pass.scale[0] = 1.f / std::sqrt(float(pass.length));
-      } else if (detail::Maker::inside(pass.kind) || pass.kind == Pass::ROUND) {
+      } else if (Maker::inside(pass.kind) || pass.kind == Pass::ROUND) {
         pass.scale[0] = 1.f / float(pass.length);
       }
       if (pass.store.array == Place::OUTPUT) {
@@ -1980,7 +1970,38 @@ inline Plan planned(const Factor *factors, int64_t count, const Limits &limits, 
         pass.scale[1] = re * m.factor[1];
       }
     }
-  return p;
+  return std::move(p);
+}
+
+inline size_t passes_of(const Plan &p) {
+  size_t n = 0;
+  for (const Part &part : p.parts)
+    n += part.passes.size();
+  return n;
+}
+
+/// The plan by the rules, of those that `plans` lists.  `axes`: as `read` has them.
+inline Plan planned(const Factor *factors, int64_t count, const Limits &limits, int axes,
+                    bool cancel = true) {
+  Maker first(limits);
+  if (!read(first, factors, count, axes, cancel))
+    return first.plan;
+  Maker m = made(first, true, true);
+  const auto trips = [](const Draft &d) { return d.kind == Pass::SIDE; };
+  if (std::any_of(m.drafts.begin(), m.drafts.end(), trips)) { // never for more memory
+    Maker five = made(first, false, true);
+    if (five.plan.good && (!m.plan.good || five.plan.work < m.plan.work))
+      m = std::move(five);
+  }
+  if (!m.plan.good)
+    m = made(first, true, false);
+  // Three trips through a whole volume beat four without the transforms that cancel.
+  if (m.plan.good && cancel && limits.cut) {
+    Plan whole = planned(factors, count, limits, axes, false);
+    if (whole.good && whole.work <= m.plan.work && passes_of(whole) < passes_of(m.plan))
+      return whole;
+  }
+  return finished(std::move(m));
 }
 
 } // namespace detail
@@ -1996,6 +2017,57 @@ inline Plan plan(const Factor *factors, int64_t count, const Limits &limits) {
   }
   return p;
 }
+
+/// What a plan is called: how many axes are places, then the passes of its parts in order,
+/// each with its axis; `<` where samples are added up as it loads, `>` where they go back to
+/// their places as it stores, `+` where it
+/// loads a sum of images or adds to several, and `(1|2)` for that many weights before and behind it, `=`
+/// for a matrix that stores where it loads.  What repeats is counted.  Sizes, addresses and limits of a machine are not in it.
+inline std::string name_of(const Plan &plan) {
+  static const char *const kinds[] = {"line", "inner", "matrix", "copy", "pick",
+                                      "side", "turn",  "fold",   "round"};
+  // The same one after the other, counted.
+  const auto listed = [](const std::vector<std::string> &all, const char *between) {
+    std::string to;
+    for (size_t k = 0, next = 0; k < all.size(); k = next) {
+      while (next < all.size() && all[next] == all[k])
+        ++next;
+      to += k > 0 ? between : "";
+      to += next - k > 1 ? std::to_string(next - k) + "*" : "";
+      to += all[k];
+    }
+    return to;
+  };
+  std::vector<std::string> parts;
+  for (const Part &part : plan.parts) {
+    std::vector<std::string> passes;
+    for (const Pass &p : part.passes) {
+      std::string one = p.load.table.many ? "<" : "";
+      one += p.load.row.many ? "+" : "";
+      one += kinds[p.kind];
+      if (p.kind == Pass::LINE || p.kind == Pass::ROUND)
+        one += std::to_string(p.axis);
+      if (p.kind == Pass::MATRIX && p.load.array >= 0 && p.load.array == p.store.array)
+        one += "=";
+      one += p.store.row.many ? "+" : "";
+      one += p.store.table.many ? ">" : "";
+      if (const size_t load = p.load.weights.size(), store = p.store.weights.size(); load + store > 0)
+        one += "(" + std::to_string(load) + "|" + std::to_string(store) + ")";
+      passes.push_back(std::move(one));
+    }
+    parts.push_back("[" + listed(passes, " ") + "]");
+  }
+  return std::to_string(plan.axes) + "d " + listed(parts, " ");
+}
+
+/// One of the ways through a product.
+struct Candidate {
+  enum State { ELIGIBLE, NOT_REPRESENTABLE, NOT_COMPILED };
+  State state = ELIGIBLE;
+  std::string name; ///< none where there is no plan: `plan.why` says why
+  bool chosen = false; ///< by the rules of `plan`
+  Plan plan;
+};
 
 /// Parts `first` to `first + items` that a card can do side by side: every pass of all of
 /// them in one launch, then the next pass.  From one to the next each image and each pointer
@@ -2403,6 +2475,134 @@ inline int64_t moved(const Plan &plan) {
                 (p.store.adds ? 2 : 1) * (p.store.step ? made : 1) * images(p.store) * through(p.store, p.out);
     }
   return 8 * values;
+}
+
+namespace detail {
+
+/// Whether two plans of one product do the same.
+inline bool same(const Plan &a, const Plan &b) {
+  bool ok = a.good == b.good && a.parts.size() == b.parts.size() && a.work == b.work &&
+            a.clears == b.clears && a.axes == b.axes;
+  std::vector<int64_t> at[2];
+  for (size_t k = 0; ok && k < a.parts.size(); ++k) {
+    const Part &u = a.parts[k], &v = b.parts[k];
+    ok = alike(u, v);
+    for (size_t i = 0; ok && i < u.passes.size(); ++i) {
+      const Pass &p = u.passes[i], &q = v.passes[i];
+      at[0].clear(), at[1].clear();
+      places_of(p, [&](int64_t place) { at[0].push_back(place); });
+      places_of(q, [&](int64_t place) { at[1].push_back(place); });
+      ok = like(p, q) && p.store.adds == q.store.adds && p.more == q.more && at[0] == at[1];
+    }
+  }
+  return ok;
+}
+
+} // namespace detail
+
+/// Two factors for the second axis of a volume, as near to each other as they come: what
+/// `Limits::cut` may say where kernels are no question.
+inline std::array<int64_t, 2> any_cut(const Triple &n) {
+  int64_t least = 1;
+  for (int64_t k = 2; k * k <= n[1]; ++k)
+    least = n[1] % k == 0 ? k : least;
+  return least > 1 ? std::array<int64_t, 2>{n[1] / least, least} : std::array<int64_t, 2>{};
+}
+
+/// Every way through a product that the planner knows, each once, the one that `plan` takes
+/// first.  They differ in what `plan` settles by rules: three trips through a volume or five,
+/// transforms that cancel, passes joined, samples added up beside a transform, and axes in
+/// front as places or as images.  All of them give the same image.  Those behind them, not
+/// eligible, are as good but for one of the `limits`: they lack a kernel, and `plan.why` says
+/// which.  Where there is no way at all, one candidate with the reason.
+/// For looking at and for comparing, not for every plan that is made.
+inline std::vector<Candidate> plans(const Factor *factors, int64_t count, const Limits &limits) {
+  std::vector<Candidate> all;
+  const auto add = [&](Plan &&p, const char *lacks) {
+    for (const Candidate &c : all)
+      if (detail::same(c.plan, p) || (lacks && c.name == name_of(p))) // how an axis is cut
+        return;                                                      // is no other way
+    Candidate c;
+    c.state = lacks ? Candidate::NOT_COMPILED : Candidate::ELIGIBLE;
+    c.name = name_of(p);
+    c.plan = std::move(p);
+    c.plan.why = lacks ? lacks : "";
+    all.push_back(std::move(c));
+  };
+  const auto ways = [&](const Limits &l, const char *lacks) {
+    for (int axes = 0; axes <= 3; ++axes)
+      for (const bool cancel : {true, false}) {
+        detail::Maker m(l);
+        if (!detail::read(m, factors, count, axes, cancel))
+          continue;
+        for (const bool tables : {true, false})
+          for (const bool join : {true, false})
+            for (const bool trips : {true, false}) {
+              if ((!tables && !l.tables) || (!trips && !l.cut))
+                continue;
+              detail::Maker one = m;
+              one.limits.tables = tables && l.tables;
+              if (Plan p = detail::finished(detail::made(std::move(one), trips, join)); p.good)
+                add(std::move(p), lacks);
+            }
+      }
+  };
+  Plan first = plan(factors, count, limits);
+  const bool good = first.good;
+  const char *const why = first.why;
+  if (good) {
+    add(std::move(first), nullptr);
+    all[0].chosen = true;
+    ways(limits, nullptr);
+  }
+  const int64_t many = int64_t(1) << 40;
+  const Limits none{many, many, nullptr, nullptr, any_cut, true, true, true};
+  Limits l = limits;
+  l.most = none.most;
+  ways(l, "a matrix across too many images");
+  l = limits, l.weights = none.weights;
+  ways(l, "too many weights beside a transform or a matrix");
+  l = limits, l.length = none.length;
+  ways(l, "a length that the transform does not take");
+  l = limits, l.mixes = none.mixes;
+  ways(l, "a matrix too large for an innermost pass");
+  l = limits, l.cut = none.cut;
+  ways(l, "three trips through a volume");
+  l = limits, l.phases = none.phases;
+  ways(l, "phases that follow from the place, beside other weights");
+  l = limits, l.rows = none.rows;
+  ways(l, "a row of a matrix beside a transform");
+  l = limits, l.tables = none.tables;
+  ways(l, "samples added up beside a transform");
+  if (all.empty())
+    ways(none, "several kernels");
+  if (all.empty()) {
+    all.emplace_back();
+    all[0].state = Candidate::NOT_REPRESENTABLE;
+    all[0].plan.why = why;
+  }
+  return all;
+}
+
+/// The way of that name, not good where the product has none that can run, or two.  Nothing
+/// takes its place.
+inline Plan plan(const Factor *factors, int64_t count, const Limits &limits, const std::string &name) {
+  Plan one;
+  one.why = "no plan of that name";
+  for (Candidate &c : plans(factors, count, limits)) {
+    if (c.name != name || c.state == Candidate::NOT_REPRESENTABLE)
+      continue;
+    if (c.state == Candidate::NOT_COMPILED) {
+      one.why = one.good ? one.why : c.plan.why;
+    } else if (one.good) {
+      one = {};
+      one.why = "several plans of that name";
+      break;
+    } else {
+      one = std::move(c.plan);
+    }
+  }
+  return one;
 }
 
 } // namespace compose

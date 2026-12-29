@@ -257,6 +257,26 @@ there / back, beside a loop written for it (`runtime/voxel_basis.h`): 64 x 160 x
 images 32.1 / 27.8 and 30.9 / 29.2; 3 to 8 images 16.2 / 18.0 and 22.7 / 18.8. No working memory
 in either.
 
+## More than one way through a product
+
+`compose::plan` settles by rules what could go several ways: three trips through a volume or
+five passes, transforms that cancel, passes joined, samples added up beside a transform, axes
+in front as places or as images. `compose::plans` lists all of them, the one by the rules first,
+each with a name and one of three states:
+
+- **eligible**: it can run, and gives the same image.
+- **not compiled**: it is as good, but one of the machine's limits forbids it; `why` says which
+  kernel it lacks.
+- **not representable**: the product has no passes at all, whatever is compiled; `why` as well.
+
+`compose::plan(factors, count, limits, name)` makes one of them by its name. Where that plan
+cannot run it says why, and nothing takes its place. A name says how many axes are places and
+then the passes of each part: `3d 8*[line0(1|0) line1 inner line1 line0(0|1)]` is coils one by
+one, with a weight as the first pass loads and one as the last stores. No size and no limit of
+a machine is in it, so for one product it means the same plan everywhere.
+
+The list is for comparing plans (issue 412). Making an operator does not ask for it.
+
 ## What could go wrong
 
 - **Launches.** One more function call on the host for a pass, some nanoseconds.

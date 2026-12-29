@@ -1,0 +1,168 @@
+"""Every way through a product that runtime/common/compose.h knows: names,
+reasons, and one of them taken by its name."""
+
+import ctypes
+import subprocess
+import types
+
+import card_on_host
+import mrlang as mr
+import pytest
+import torch
+from mrlang._linop import FFT, Multiply, Pad
+from test_composed import _checked, drawn
+
+UNIT = """
+#include "common/compose.h"
+using namespace mrlang::compose;
+static std::vector<Factor> given;
+static std::vector<Candidate> found;
+static Limits limits;
+static bool short_ones(int64_t n, int) { return n <= 64; }
+static bool few(int64_t n, int64_t images) { return n * images <= 512; }
+extern "C" {
+// A processor's limits, a card's, or those of a machine with fewer kernels.
+void of(int which) {
+  if (which == 0) limits = {64, 4, short_ones, few, nullptr, true, true, false};
+  if (which == 1) limits = {64, 4, short_ones, few, any_cut, false, false, true};
+  if (which == 2) limits = {4, 1, short_ones, nullptr, nullptr};
+}
+void *mrlang_lines_any(const Factor *f, int64_t count, int64_t *, const char **why) {
+  given.assign(f, f + count);
+  found = plans(f, count, limits);
+  *why = "looked at";
+  return nullptr;
+}
+int mrlang_lines_any_run() { return 1; }
+void mrlang_lines_any_given() {}
+void mrlang_lines_any_images() {}
+void mrlang_lines_any_drop(void *) {}
+int many() { return int(found.size()); }
+int state(int k) { return found[size_t(k)].state; }
+int chosen(int k) { return found[size_t(k)].chosen; }
+const char *name(int k) { return found[size_t(k)].name.c_str(); }
+const char *reason(int k) { return found[size_t(k)].plan.why; }
+int64_t bytes(int k) { return moved(found[size_t(k)].plan); }
+// 1: the k-th is the plan made by the rules, 2: it is the one its name gives.
+int which(int k) {
+  const Candidate &c = found[size_t(k)];
+  const int64_t count = int64_t(given.size());
+  const Plan a = plan(given.data(), count, limits),
+             b = plan(given.data(), count, limits, c.name);
+  return (a.good && detail::same(c.plan, a) ? 1 : 0) +
+         (b.good && detail::same(c.plan, b) ? 2 : 0);
+}
+const char *asked(const char *name) {
+  static Plan p;
+  p = plan(given.data(), int64_t(given.size()), limits, std::string(name));
+  return p.good ? "" : p.why;
+}
+}
+"""
+ELIGIBLE, NOT_REPRESENTABLE, NOT_COMPILED = range(3)
+
+pytestmark = pytest.mark.skipif(card_on_host.COMPILER is None, reason="no g++")
+
+
+@pytest.fixture(scope="module")
+def planner(tmp_path_factory):
+    out = tmp_path_factory.mktemp("plans")
+    (out / "plans.cpp").write_text(UNIT)
+    how = ["-O1", "-std=c++17", "-fPIC", "-shared", f"-I{card_on_host.RUNTIME}"]
+    built = out / "plans.so"
+    subprocess.run(
+        [card_on_host.COMPILER, *how, out / "plans.cpp", "-o", built], check=True
+    )
+    lib = ctypes.CDLL(str(built))
+    lib.name.restype = lib.reason.restype = lib.asked.restype = ctypes.c_char_p
+    lib.bytes.restype = ctypes.c_int64
+    return lib
+
+
+def _plans(lib, monkeypatch, which, factors=None, seed=0):
+    """What is listed for a product, by ``of``'s limits."""
+    lib.of(which)
+    why = _checked(seed, lib, monkeypatch, factors=factors)
+    if why != "looked at":
+        return []
+    return [
+        types.SimpleNamespace(
+            at=k,
+            state=lib.state(k),
+            chosen=bool(lib.chosen(k)),
+            name=lib.name(k).decode(),
+            why=lib.reason(k).decode(),
+            bytes=lib.bytes(k),
+        )
+        for k in range(lib.many())
+    ]
+
+
+def _normal(coils=2, n=(8, 12, 10)):
+    """C^H F^H M F C, in the order of application."""
+    whole = (coils, *n)
+    C = mr.Coils(torch.randn(whole, dtype=torch.complex64), n)
+    F = FFT(whole, (1, 2, 3))
+    M = Multiply(torch.rand(*n).to(torch.complex64), whole)
+    return [C, F, M, F.H, C.H]
+
+
+@pytest.mark.parametrize("which", [0, 1, 2])
+def test_the_plan_by_the_rules_leads_the_list_and_every_name_gives_its_plan(
+    planner, monkeypatch, which
+):
+    several = 0
+    for seed in range(120):
+        found = _plans(planner, monkeypatch, which, drawn(seed, 12), seed)
+        if not found:
+            continue
+        run = [c for c in found if c.state == ELIGIBLE]
+        chosen = [c.at for c in found if c.chosen]
+        assert chosen == ([0] if run else []), seed
+        assert not run or planner.which(0) == 3, seed
+        assert len({c.name for c in run}) == len(run), (seed, run)
+        for c in run:
+            assert planner.asked(c.name.encode()) == b"", (seed, c)
+            assert planner.which(c.at) & 2, (seed, c)
+            assert not c.why
+        taken = {c.name for c in run}
+        for c in found:
+            if c.state != ELIGIBLE:
+                assert c.why and c.name not in taken, (seed, c)
+            assert bool(c.name) == (c.state != NOT_REPRESENTABLE)
+        several += len(run) > 1
+    assert several > 20
+
+
+def test_ways_through_a_volume_of_coils(planner, monkeypatch):
+    """Three trips, or five passes: with a card's kernels both can run, and a
+    processor is told that the three trips lack a kernel, by the same name."""
+    card = _plans(planner, monkeypatch, 1, _normal())
+    three = next(c for c in card if "turn" in c.name)
+    five = next(c for c in card if "inner" in c.name)
+    assert three.chosen and three.state == five.state == ELIGIBLE
+    assert three.bytes < five.bytes
+    processor = _plans(planner, monkeypatch, 0, _normal())
+    assert "inner" in processor[0].name
+    lacks = next(c for c in processor if c.name == three.name)
+    assert (lacks.state, lacks.why) == (NOT_COMPILED, "three trips through a volume")
+    assert planner.asked(three.name.encode()) == b"three trips through a volume"
+    assert planner.asked(five.name.encode()) == b""
+
+
+def test_a_length_without_a_kernel_is_told_from_a_product_without_a_plan(
+    planner, monkeypatch
+):
+    found = _plans(planner, monkeypatch, 0, _normal(n=(8, 12, 80)))
+    assert found
+    assert {c.state for c in found} == {NOT_COMPILED}
+    assert {c.why for c in found} == {"a length that the transform does not take"}
+    assert not any(c.chosen for c in found)
+    # No kernel would help zeros around an image that then goes round.
+    fill = Pad((2, 6, 4), (2, 8, 4))
+    (none,) = _plans(planner, monkeypatch, 0, [fill, mr.Roll((2, 8, 4), 1, 1)])
+    assert (none.state, none.why) == (
+        NOT_REPRESENTABLE,
+        "a part of an image that goes round",
+    )
+    assert planner.asked(b"1d [line2]") == b"no plan of that name"
