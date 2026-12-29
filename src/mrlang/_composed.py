@@ -989,8 +989,9 @@ def _taken(
             told.update(selected=name, decision="wisdom")
             return found
 
+    lined = op.__dict__.get("_in_lines")  # by places that are listed, or turned
     ahead = device.type == "cuda" or (
-        op.__dict__.get("_in_lines") and _runtime.compiled(op, device)
+        lined and ("_given" in op.__dict__ or _runtime.compiled(op, device))
     )
     if card is None and not (ahead and parts) and not _choices.tries():
         # Without a trial the way by the rules is it: the others need no listing, which
