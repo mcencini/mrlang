@@ -160,6 +160,35 @@ def test_forward_mode_is_still_refused():
             train(x)
 
 
+@pytest.mark.parametrize("kind", [torch.float32, torch.complex64])
+def test_mapping_precision_does_not_follow_pytorchs_default(device, kind):
+    s, wanted, b = draws(300, 5, kind.is_complex)
+    # Keep the trained model fixed, not the dtype of the training draws.
+    train = tools.PERK(s, wanted, b, features=20, noise=0.01)
+    image = s[:30].mT.to(device, kind)
+    known = b[:30].to(device, torch.float32)
+
+    def mapped():
+        x = image.clone().requires_grad_()
+        found = train(x, known=known)
+        loss = found.values.square().sum() + found.scale.abs().square().sum()
+        (back,) = torch.autograd.grad(loss, x)
+        return found.values, found.scale, back
+
+    want = mapped()
+    default = torch.get_default_dtype()
+    try:
+        for dtype in (torch.float32, torch.float64, torch.float16):
+            torch.set_default_dtype(dtype)
+            got = mapped()
+            assert got[0].dtype == torch.float32
+            assert got[1].dtype == got[2].dtype == kind
+            for x, y in zip(got, want, strict=True):
+                assert torch.equal(x, y)
+    finally:
+        torch.set_default_dtype(default)
+
+
 def test_scaling_and_turning_an_image_leaves_its_values(device):
     s, wanted, _ = draws(3000, 8, True)
     train = tools.PERK(s, wanted, noise=0.005)

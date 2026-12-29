@@ -2,6 +2,15 @@
 #include "dictionary_score.h"
 #include "dictionary_decode.h"
 
+// Three retained bytes of a rounded FP32 component, most significant first.
+static float unpack24(const void *packed, int index) {
+  const auto *p = static_cast<const uint8_t *>(packed) + 3LL * index;
+  const uint32_t bits = uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8;
+  float value;
+  std::memcpy(&value, &bits, sizeof(value));
+  return value;
+}
+
 static void scan(const void *packed, const double *norm, int count, int voxels,
                  int K, int paired, int format, int *index, const float *signals,
                  float *data, float *best, float *out) {
@@ -12,6 +21,12 @@ static void scan(const void *packed, const double *norm, int count, int voxels,
       for (int j = 0; j < components; ++j)
         for (int k = 0; k < GROUP; ++k)
           data[j * GROUP + k] = float(double(raw[j * GROUP + k]) / norm[base + k]);
+    } else if (format == 3) {
+      for (int j = 0; j < components; ++j)
+        for (int k = 0; k < GROUP; ++k) {
+          const int at = j * GROUP + k;
+          data[at] = float(double(unpack24(packed, base * components + at)) / norm[base + k]);
+        }
     } else {
       const auto *raw = static_cast<const uint16_t *>(packed) + base * components;
       (format == 2 ? decode<true> : decode<false>)(raw, norm + base, data, components);
@@ -91,6 +106,7 @@ extern "C" int tiled(const void *packed, const double *norm, const float *x,
         const int at = (row / GROUP * components + j) * GROUP + row % GROUP;
         const auto *p = static_cast<const uint16_t *>(packed);
         const float raw = !format ? static_cast<const float *>(packed)[at]
+                                  : format == 3 ? unpack24(packed, at)
                                   : format == 2 ? component<true>(p + at) : component<false>(p + at);
         data[j] = float(double(raw) / norm[row]);
       }

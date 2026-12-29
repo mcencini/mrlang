@@ -99,3 +99,5 @@ conditioning estimate.
 python -m pytest -q src/tests/test_shifted.py src/tests/test_shifted_fft.py src/tests/test_cg_plan.py \
     src/tests/test_diagonal_shift.py src/tests/test_mix_solve.py src/tests/test_auto_cg_probe.py
 ```
+
+For rectangular MRI data see [matrix-free LSQR and LSMR](least-squares.md).

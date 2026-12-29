@@ -253,12 +253,20 @@ def test_signal_and_derivative_are_those_of_pytorch(model, device):
 
 def test_a_matrix_too_long_for_a_card_comes_by_columns(device, monkeypatch):
     for model in (two_sodium_pools, regression):
-        x = numbers(*VOXELS, EQUATIONS[model]).to(device)
+        x = numbers(*VOXELS, EQUATIONS[model]).to(device, torch.float32)
         f = _formula.read(model, x)
         J = f.matrix(x)
         with monkeypatch.context() as few:
             few.setattr(_formula, "_most", lambda kind, tables: 0)
-            assert rel(f.matrix(x), J) < 1e-6
+            default = torch.get_default_dtype()
+            try:
+                for dtype in (torch.float32, torch.float64, torch.float16):
+                    torch.set_default_dtype(dtype)
+                    found = f.matrix(x)
+                    assert found.dtype == torch.complex64
+                    assert rel(found, J) < 1e-6
+            finally:
+                torch.set_default_dtype(default)
 
 
 def test_one_unknown_may_be_taken_as_the_first_or_the_last():

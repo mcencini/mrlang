@@ -86,3 +86,38 @@ def test_material_validation():
         elasticity(grid, u, torch.ones(3, 1), torch.ones(()))
     with pytest.raises(TypeError, match="real dtype"):
         elasticity(grid, u, torch.ones(()), torch.ones((), dtype=torch.complex64))
+
+
+@pytest.mark.usefixtures("compiler")
+def test_batched_mixed_elasticity_products():
+    gen = torch.Generator().manual_seed(294)
+    h = torch.tensor([1.5, 0.75], dtype=torch.float64)
+    u = torch.randn(2, 2, 3, generator=gen, dtype=torch.complex128)
+    lam = torch.rand(2, 3, generator=gen, dtype=h.dtype)
+    mu = torch.tensor(0.7, dtype=h.dtype)
+    args = (u, lam, mu, h)
+    directions = tuple(
+        torch.randn(3, *a.shape, generator=gen, dtype=a.dtype) for a in args
+    )
+
+    def grid(spacing):
+        return GridDifferences(
+            (0, 1), spacing=spacing, boundary=("clamp", "periodic"), scheme="forward"
+        )
+
+    def energy(x, lmb, shear, spacing):
+        return elasticity(grid(spacing), x, lmb, shear)[0]
+
+    gradient = torch.func.grad(energy, argnums=(0, 1, 2, 3))
+
+    def product(*direction):
+        return torch.func.jvp(gradient, args, direction)[1]
+
+    got = torch.vmap(product)(*directions)
+    # Independent full-matrix strain and reverse-over-reverse products.
+    primals = tuple(a.detach().requires_grad_() for a in args)
+    value = full_energy(grid(primals[-1]), *primals[:-1])
+    grad = torch.autograd.grad(value, primals, create_graph=True)
+    for i, vector in enumerate(zip(*directions, strict=True)):
+        expected = torch.autograd.grad(grad, primals, vector, retain_graph=True)
+        torch.testing.assert_close(tuple(g[i] for g in got), expected)
