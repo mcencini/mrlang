@@ -1557,6 +1557,8 @@ private:
       if (s.kind == LIFT) {
         o.terms -= bool(s.part & IMAGE) + bool(s.part & FIELD);
         o.in[0] = o.in[1] = NONE;
+        for (int k = 0; k < bool(s.part & IMAGE) + bool(s.part & FIELD); ++k)
+          o.last |= (last[s.source[k].v] == int(i)) << slot(s, k);
       }
       if (s.kind == SUM) {
         const std::vector<int> all = arrays(s.second, arrays(s.source));
