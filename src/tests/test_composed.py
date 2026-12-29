@@ -577,8 +577,8 @@ def test_coils_that_fold_there_and_back_take_no_work_space(library, monkeypatch)
 @pytest.mark.parametrize("way", ["there", "back", "back, few places", "both"])
 def test_a_transform_takes_the_fold_beside_it(way, library, monkeypatch):
     """Three passes a coil for a volume one way, one for a single axis and back.  On the
-    way back many places for a sample are left to a pass that writes the sum of all coils
-    once.  A processor keeps the folds, there and back a plane at a time."""
+    way back many places for a sample are left to a pass that writes the sum of all
+    coils once.  A processor keeps the folds, there and back a plane at a time."""
     lib, *_ = library
     card = lib._name.endswith("lines_on_host.so")
     coils, planes, short, long = 2, 6, (4, 2), (8, 6)
