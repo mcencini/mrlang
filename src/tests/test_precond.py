@@ -90,6 +90,13 @@ ENCODINGS = {
     "slices": lambda: mr.Sense(
         random(3, 4, 6, 5), traj=points(3), slice_phase=turned(3, 3, 20), sets=True
     ),
+    "slices, basis": lambda: mr.Sense(
+        random(3, 4, 6, 5),
+        traj=points(4),
+        slice_phase=turned(3, 4, 20),
+        sets=True,
+        basis=B2,
+    ),
     "slices, one coil": lambda: mr.Sense(
         random(3, 1, 6, 5), traj=points(3), slice_phase=turned(3, 3, 20), sets=True
     ),
@@ -529,6 +536,7 @@ CHOSEN = [
     "items basis",
     "two bases",
     "slices",
+    "slices, basis",
     "slices, one coil",
 ]
 

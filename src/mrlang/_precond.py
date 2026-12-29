@@ -22,7 +22,7 @@ from . import _apply, _stream
 from ._algebra import _Block, _Scale
 from ._algebra import total as added
 from ._autograd import live, outside_transforms
-from ._coils import CoilKernels, kernels_to_maps
+from ._coils import CoilKernels, Served, kernels_to_maps
 from ._formula import Derivative
 from ._linop import (
     FFT,
@@ -1047,6 +1047,8 @@ def _device(N, maps) -> torch.device:
 
 def _lead(maps, ndim: int) -> int:
     """How many images in front of the spatial axes have maps of their own."""
+    if type(maps) is Served:  # several neighbours share one: `_each_map` repeats it
+        return math.prod(maps.ishape[:-ndim]) if maps.weights.shape[1] > 1 else 1
     if type(maps) is not Coils:
         return 1
     return math.prod(maps.weights.shape[1 : -ndim - bool(maps.pairs)])
