@@ -1959,10 +1959,20 @@ inline std::vector<Planes> planes(const Plan &plan) {
   if (to.to != 0 || from.from != 0 || to.out != row.in || row.in != from.in ||
       row.in[a] != to.length || to.in[1 - a] != from.out[1 - a] || to.in[2] != from.out[2])
     return {};
+  // What lies between the transforms is put on in the k-space of the rows: so it is the same
+  // along them where a row is still, or again, an image.
+  for (const Part &part : parts)
+    if (part.passes.size() == 3)
+      for (const auto *some : {&part.passes[0].store.weights, &part.passes[1].load.weights,
+                               &part.passes[1].store.weights, &part.passes[2].load.weights})
+        for (const Weight &w : *some)
+          if (w.s[2] != 0)
+            return {};
   const auto image = [&](int64_t k) {
     const auto &passes = parts[size_t(k)].passes;
     return passes.size() == 3 ? passes[2].store.image : -1;
   };
+  const auto source = [&](int64_t k) { return parts[size_t(k)].passes[0].load.image; };
   const bool coils_first = all > 1 && image(1) == image(0);
   int64_t run = 1;
   while (run < all && (image(run) == image(0)) == coils_first)
@@ -1971,10 +1981,11 @@ inline std::vector<Planes> planes(const Plan &plan) {
     return {};
   Planes p = coils_first ? Planes{all / run, run, run, 1} : Planes{run, all / run, 1, run};
   const int64_t items = p.items;
-  // The coils of an image write to it, and none of another one does.
+  // The coils of an image read one and write one, and none of another one writes that.
   for (int64_t i = 0; i < items; ++i)
     for (int64_t c = 0; c < p.coils; ++c)
       if (image(i * p.item + c * p.coil) != image(i * p.item) ||
+          source(i * p.item + c * p.coil) != source(i * p.item) ||
           (i > 0 && image(i * p.item) <= image((i - 1) * p.item)))
         return {};
   while (p.items > 1 && !detail::even(plan, p))
