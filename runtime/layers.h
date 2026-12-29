@@ -124,9 +124,11 @@ template <class V> bool fused(V &v, const Op &o, const Op &next, void **buffers)
 }
 
 /// The operation `i`, a lift, and the derivatives of shrinkages applied to it where it lies,
-/// as one pass: the last operation that this did, or `i` for none.
-template <class V, class Due>
-int64_t derived(V &v, const Layer &f, int64_t i, void **buffers, const Due &due) {
+/// as one pass: the last operation that this did, or `i` for none.  `held(act)` calls act
+/// with the array that the lift writes, which may be the one term beside the differences.
+template <class V, class Due, class Held>
+int64_t derived(V &v, const Layer &f, int64_t i, void **buffers, const Due &due,
+                const Held &held) {
   const Op &o = f.ops[i];
   const bool field = o.in[1] >= 0;
   if (o.factors >= 0 || o.in[0] < 0 || field == bool(o.part) || o.grid->pairs || o.terms < 1)
@@ -143,7 +145,7 @@ int64_t derived(V &v, const Layer &f, int64_t i, void **buffers, const Due &due)
     if (same)
       continue;
     const int64_t size = o.size * (k ? rank * (rank + 1) / 2 : rank);
-    if (next.kind != TANGENT || next.out != o.out || !due(next) || next.t <= 0 || next.result ||
+    if (next.kind != TANGENT || next.out != o.out || !due(next) || next.result ||
         next.split != k * o.size * rank || next.size != size ||
         !Tangent<cx *>::fits(*next.layout, o.size, int(size / o.size)))
       return i;
@@ -158,9 +160,17 @@ int64_t derived(V &v, const Layer &f, int64_t i, void **buffers, const Due &due)
       const bool apart = l.joint[0] * l.joint[1] == 1;
       return Tangent<P>{point(t), l, real(t.t), real(t.lift), t.part != 0, apart, o.size};
     };
-    Differences<V>{v, *o.grid, o.size}.derived(at(0), at(1), o.c[0], o.c[1], o.terms, in, o.c + 2,
-                                            buffers[o.out], one(*found[0]),
-                                            one(*found[count - 1]));
+    const Differences<V> of{v, *o.grid, o.size};
+    auto run = [&](auto more, auto out) {
+      of.derived(at(0), at(1), o.c[0], o.c[1], more, out, one(*found[0]), one(*found[count - 1]));
+    };
+    held([&](auto w) {
+      using W = decltype(w);
+      if constexpr (std::is_same_v<W, Whole>)
+        run(of.others(o.terms, in, o.c + 2), w);
+      else
+        run(Scaled<W>{w, real(o.c[2]), o.size}, w);
+    });
   };
   if (found[0]->stored)
     run([&](const Op &t) { return Packed(buffers[t.in[0]], t.stored, t.split); });
@@ -284,6 +294,24 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms, bool ahead = fals
           Shared<W>{all + o.grid->rank * o.size, c + (o.size + 1) / 2 * 2, o.size, o.split, both,
                     less});
     });
+  };
+  // The same of a gradient: the first change of the array, which grows from there on.
+  auto start = [&](const Op &o) {
+    if (!o.half || f.unit > 0)
+      return;
+    flush();
+    double size = 0;
+    for (int k = 0; k < 2; ++k)
+      if (o.in[k] >= 0) {
+        double part = 0;
+        const int64_t n = o.size * (k ? o.grid->rank : 1);
+        v.norm(buffers[o.in[k]], S0, n);
+        v.read(S0, 1, &part);
+        v.clear(S0, 1);
+        size += o.c[k] * o.c[k] * part / double(n);
+      }
+    if (size > 1e-60 && size < 1e60) // or all of it is zero still
+      f.unit = std::sqrt(size);
   };
   // The first image says what a half is a multiple of.
   auto measure = [&](const Op &o) {
@@ -541,11 +569,16 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms, bool ahead = fals
         });
         break;
       }
-      if constexpr (V::Fetches)
-        if (const int64_t last = derived(v, f, i, buffers, due); last > i) {
+      if (V::Fetches || o.half) {
+        start(o);
+        auto held = [&](auto act) { held_in(o, out, act); };
+        if (const int64_t last = derived(v, f, i, buffers, due, held); last > i) {
           i = last;
           break;
         }
+        if (o.half) // see `Compiled::rough`
+          return -1;
+      }
       Differences<V>{v, *o.grid, o.size}.lift(at(0), at(1), o.c[0], o.c[1], o.terms, in, o.c + 2,
                                               out, o.part);
       break;
@@ -575,7 +608,8 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms, bool ahead = fals
       break;
     }
     case DROP:
-      Differences<V>{v, *o.grid, o.size}.drop(buffers[o.in[0]], out, o.part);
+      held_in(o, buffers[o.in[0]],
+              [&](auto w) { Differences<V>{v, *o.grid, o.size}.drop(w, out, o.part); });
       break;
     case SWEEP:
       if (ahead) { // the field stays where it is

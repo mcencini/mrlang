@@ -1138,6 +1138,70 @@ struct Cpu : Passes<Cpu> {
   /// calling thread; returns their sum.  Along a row of the innermost
   /// differentiated axis the neighbours stay at the same distance, but for the
   /// first and the last entry of that axis.
+  /// A lift and the derivatives behind it, a run of entries after the other for each number.
+  template <class L, class P>
+  static void lifted(const Derived<L, P> &pass, const Near<L::Rank> &near, int64_t from,
+                     int64_t count) {
+    constexpr int D = L::Rank, ALL = Derived<L, P>::ALL;
+    cx b[ALL][EXACT];
+    const L lift = pass.lift;
+    entries<0>(0, count, nullptr, [&](int64_t j, real *) {
+      lift.made(from + j, near, [&](int k, cx s) { b[k][j] = s; });
+    });
+    leant(pass.one, from, count, b, D);
+    if constexpr (L::Strains)
+      leant(pass.two, from, count, b + D, ALL - D);
+    for (int k = 0; k < ALL; ++k)
+      entries<0>(0, count, nullptr, [&, out = lift.out + (from + k * lift.n)](int64_t j, real *) {
+        out.put(j, b[k][j]);
+      });
+  }
+  /// See `Differences`' Tangent: of `many` numbers a place, together or apart.
+  template <class P>
+  static void leant(const Tangent<P> &t, int64_t from, int64_t count, cx (*b)[EXACT], int many) {
+    if (t.t <= 0) {
+      for (int k = 0; t.rest && k < many; ++k)
+        std::fill_n(b[k], count, cx{0, 0});
+      return;
+    }
+    if (t.apart && many > 1) {
+      for (int k = 0; k < many; ++k)
+        leant(t, from + k * t.n, count, b + k, 1);
+      return;
+    }
+    cx room[10][EXACT];
+    const cx *p[10];
+    real m[EXACT] = {}, d[EXACT] = {}, by[EXACT];
+    for (int k = 0; k < many; ++k) {
+      p[k] = row(t.point, from + k * t.n, count, 1, room[k]).first;
+#pragma omp simd
+      for (int64_t i = 0; i < count; ++i) {
+        m[i] += p[k][i].x * p[k][i].x + p[k][i].y * p[k][i].y;
+        d[i] += p[k][i].x * b[k][i].x + p[k][i].y * b[k][i].y;
+      }
+    }
+    if (t.l.where)
+      thresholds(by, 1, count, t.l, from, int64_t(1));
+    else
+      std::fill_n(by, count, real(1));
+#pragma omp simd
+    for (int64_t i = 0; i < count; ++i) {
+      const real length = std::sqrt(m[i]), size = length + by[i] * t.lift, own = by[i] * t.t;
+      const bool on = length > 0 && size > own;
+      d[i] = on ? own / size * d[i] / m[i] : real(0);
+      m[i] = on ? own / size : real(1);
+      d[i] = t.rest ? -d[i] : d[i];
+      m[i] = t.rest ? m[i] : 1 - m[i];
+    }
+    for (int k = 0; k < many; ++k)
+#pragma omp simd
+      for (int64_t i = 0; i < count; ++i)
+        b[k][i] = {m[i] * b[k][i].x + d[i] * p[k][i].x, m[i] * b[k][i].y + d[i] * p[k][i].y};
+  }
+
+  template <class P> struct Lifts : std::false_type {};
+  template <class L, class P> struct Lifts<Derived<L, P>> : std::true_type {};
+
   template <bool Pairs, class P>
   static double stretch(const P &pass, const Grid &grid, int64_t lo, int64_t hi) {
     constexpr int D = P::Rank;
@@ -1152,7 +1216,10 @@ struct Cpu : Passes<Cpu> {
         beside.set(k, i / grid.stride[k] % grid.size[k], grid);
       const P mine = pass;
       const Near<D, Pairs> known = beside; // unlike `beside`, never passed on by address
-      entries<P::Out>(i, end, &total, [&](int64_t j, real *s) { mine(j, known, s); });
+      if constexpr (Lifts<P>::value)
+        lifted(mine, known, i, end - i);
+      else
+        entries<P::Out>(i, end, &total, [&](int64_t j, real *s) { mine(j, known, s); });
     }
     return total;
   }
