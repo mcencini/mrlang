@@ -2268,6 +2268,16 @@ __global__ void any_each_kernel(size_t places, Many<Op> ops)
 			ops.item(blockIdx.y + (size_t)c * ops.items).store(g, 0);
 }
 
+/* The threads of a block that has much of a processor's shared memory, so that no more than two or
+ * three are there at once: as many as go over its places in as few rounds as 256 would, and no
+ * more, or half of them wait in the last (384 places: 192). */
+inline unsigned shared_threads(size_t places)
+{
+	const size_t rounds = (places + 255) / 256;
+
+	return (unsigned)std::max((size_t)64, ((places + rounds - 1) / rounds + 31) / 32 * 32);
+}
+
 template <class Op, class L>
 bool launch_any_strided(const Geom& m, L l, const Many<Op>& given, cudaStream_t stream, size_t rows, bool fwd, const Answer& answer, unsigned samples)
 {
@@ -2360,20 +2370,24 @@ bool launch_any_round(const Geom& m, L l, const Many<Op>& ops, cudaStream_t stre
 			while ((0 == (shared = keeps(T, (size_t)threads, &end))) && (T > 4))
 				T /= 2;
 
-			/* Two such blocks have a processor to themselves. */
-			if ((shared > (MRLANG_LINES_SHARED / 2)) && (threads < 256))
-				if (const size_t all = keeps(T, 256, &end)) {
+			if (0 == shared)
+				return false;
 
-					threads = 256;
+			if (shared > MRLANG_LINES_SHARED / 2) {
+
+				const unsigned few = shared_threads((size_t)l.P * T);
+				const size_t all = keeps(T, (size_t)few, &end);
+
+				if (0 != all) {
+
+					threads = few;
 					shared = all;
 
 				} else {
 
 					keeps(T, (size_t)threads, &end);
 				}
-
-			if (0 == shared)
-				return false;
+			}
 		}
 
 		l.bare = tune().bare;
@@ -2384,7 +2398,7 @@ bool launch_any_round(const Geom& m, L l, const Many<Op>& ops, cudaStream_t stre
 	};
 
 	static const char* const wanted = getenv("MRLANG_ROUND_KEEPS");	/* trial: 0 nothing, 1 sums, 2 the image too */
-	const int what = std::min((nullptr != wanted) ? atoi(wanted) : 1, same ? 2 : 1);
+	const int what = std::min((nullptr != wanted) ? atoi(wanted) : 2, same ? 2 : 1);
 
 	if ((ops.coils > 1) && (what > 0)) {
 
