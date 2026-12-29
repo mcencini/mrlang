@@ -247,8 +247,8 @@ both ways and the faster one is remembered; the others go by the memory. `MRLANG
 turns it off. To those who call them, a processor's passes are a line kernel like any other
 (`mrlang_lines_any_call`): repeated calls and the solvers' loops start them without Python.
 
-It does not know samples off the grid (step d) or maps kept as k-space kernels. It refuses terms with
-different factors, and a roll of an image, or samples of a grid, of which only a part is there.
+It does not know samples off the grid (step d), nor on a card maps kept as k-space kernels. It refuses
+terms with different factors, and a roll of an image, or samples of a grid, of which only a part is there.
 
 `src/tests/test_composed.py` draws products of up to 24 factors and compares them with every
 factor written out in double precision, for the processor's code and for the card's.
@@ -260,6 +260,26 @@ entry is made where it is used, in a pass of its own once for all coils. Four th
 there / back, beside a loop written for it (`runtime/voxel_basis.h`): 64 x 160 x 160, 4 to 16
 images 32.1 / 27.8 and 30.9 / 29.2; 3 to 8 images 16.2 / 18.0 and 22.7 / 18.8. No working memory
 in either.
+
+Coil maps kept as k-space kernels (`CoilKernels`) are weights that are made where they are used
+(`Factor::EXPANDED`, `expand.cuh`), on a processor. A map is the sum over a few samples of a coil's
+spectrum times a matrix along each axis. A thread makes the box of a map that its strip reads, and
+from there it is a weight like any other: the load and the store of a coil share it, and no pass has
+code of its own for it. Where samples fold onto a short grid, a thread makes only the rows that meet
+at its places. Columns to the left and right of the middle one are each other's conjugate, and so are
+rows, so a quarter of the products is left. A strip is as large as half of a core's own cache.
+
+There and back, 6 coils with 24 x 24 x 24 samples, 160 x 160 x 160, ms (MiB beside the images), against the
+kernels written for it (`made.cuh` and `mri.expand`), on a shared machine whose times scatter by a fifth:
+
+| samples | 4 threads | by hand | 1 thread | by hand |
+|---|---|---|---|---|
+| every 2nd along two axes | 33 (110) | 43 (128) | 107 (117) | 126 (107) |
+| the same, shifted from row to row | 37 (102) | 45 (128) | 99 (85) | 124 (107) |
+| every 3rd along one axis | 53 (97) | 96 (125) | 191 (143) | 214 (112) |
+| 30 % of the lines | 64 (125) | 84 (125) | 205 (111) | 220 (111) |
+
+The memory is that of the process and moves by an image, 31 MiB, from run to run.
 
 ## More than one way through a product
 
