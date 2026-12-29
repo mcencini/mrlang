@@ -161,6 +161,11 @@ order of the images) and nothing about encodings.
   name (`>0`) and not by the rules, has the transform write them with its samples (`compose::fill`, a list of
   them for each place). It is legal where every place of the table has a sample and no other pass writes to
   that image. The memory gets each entry once and no launch only waits for it.
+  Where some places of the grid have no sample, an undersampled scan, the transform needs a list that says of
+  every place where its samples begin (`Table::whole`, 4 bytes a place, so only for 16 values or more behind
+  each). It then writes the acquired lines alone, and on the way back reads those alone: no launch that
+  clears the grid, none that scatters. That is one more way by its name (`line1>`, `<line1`), not one that
+  the rules take (`Limits::holes`).
 - **Coils that load one image** run at the same time on a card: blocks with the same places of all coils
   follow each other in a launch, so the image comes from the card's memory for the first and from its cache
   for the others. Coils with arrays of their own go one after the other.

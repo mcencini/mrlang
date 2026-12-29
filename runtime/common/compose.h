@@ -64,9 +64,10 @@ struct Factor {
   // came from a place, so the table is given the other way about too.  `data`: the
   // places; `strides`: the addresses of the places that are read, of where the entries
   // of each begin in a list, and of that list, how many places those are, the most
-  // entries of one, and the length of the list.  Then, or 0: the address of a list of the
-  // entries that no place is read for, so many (the number behind it) for each place, -1 for
-  // none.
+  // entries of one, and the length of the list, and, 0 where it was not made, that of where
+  // the entries of each place of the grid begin, with none at those that are not read.
+  // Then, or 0: the address of a list of the entries that no place is read for, so many (the
+  // number behind it) for each place, -1 for none.
   // RAMP: on the spectrum of every line along `axis`, exp(-2 pi i f (moved + lo c_lo + hi c_hi) / n)
   // with the three numbers of row `type` of a table that each run is given (`Phase`), and
   // `strides[0]` rows on for the next image of the axis in front of the grid.
@@ -154,9 +155,10 @@ struct Table {
   const int32_t *place = nullptr, *reached = nullptr, *start = nullptr, *entries = nullptr;
   int64_t many = 0; ///< places that are read
   int64_t most = 0, all = 0; ///< entries of one place, and of all
+  int begin = 0, end = 0;
+  const int32_t *whole = nullptr; ///< like `start`, of every place of the grid; null: not made
   const int32_t *others = nullptr; ///< entries that no place is read for, shared out among the
   int64_t each = 0;                ///< places, so many for each; -1: none
-  int begin = 0, end = 0;
   bool operator==(const Table &o) const {
     return place == o.place && reached == o.reached && start == o.start && entries == o.entries &&
            many == o.many && begin == o.begin && end == o.end;
@@ -266,6 +268,7 @@ struct Limits {
   bool rows = false; ///< whether any transform has a row where it loads and stores, else only
                      ///< those between which are phases that follow from their place
   bool tables = false; ///< whether a transform takes a table where it loads and stores
+  bool holes = false;  ///< also one that does not read every place of the grid: not by the rules
 };
 
 namespace detail {
@@ -889,8 +892,8 @@ struct Maker {
         };
         const int first = int(g.axis - li) + 3 - dims;
         t.table = {reinterpret_cast<const int32_t *>(g.data), at(g.strides[0]), at(g.strides[1]),
-                   at(g.strides[2]), g.strides[3], g.strides[4], g.strides[5], at(g.strides[6]), g.strides[7],
-                   first, first + int(g.type)};
+                   at(g.strides[2]), g.strides[3], g.strides[4], g.strides[5], first, first + int(g.type),
+                   at(g.strides[6]), at(g.strides[7]), g.strides[8]};
         break;
       }
       case Factor::ROLL: {
@@ -1387,14 +1390,15 @@ struct Maker {
     return (images - sums) * product(&grid[end][0], 3) <=
            2 * folds * images * product(&grid[begin][0], 3);
   }
-  /// Whether a pick has samples at every place of its grid, for all images.
+  /// Whether a pick has samples at every place of its grid, for all images, or tells of every
+  /// place whether it has.
   bool every(size_t k) const {
     const Triple &places = tokens[k].forward ? grid[k] : grid[k + 1];
     bool ok = true;
     for (int64_t j = 0; ok && j < images_at(k); ++j) {
       int64_t image = j;
       const Table &t = tokens[k].term(image, tokens[k].before).table;
-      ok = t.many == product(&places[size_t(t.begin)], t.end - t.begin);
+      ok = t.many == product(&places[size_t(t.begin)], t.end - t.begin) || (limits.holes && t.whole);
     }
     return ok;
   }
@@ -2014,7 +2018,8 @@ inline Plan planned(const Factor *factors, int64_t count, const Limits &limits, 
 
 /// The passes of a product.  Where they keep nothing between them, axes in front that all
 /// go through alike are places too: one pass over a volume, not one for every plane.
-inline Plan plan(const Factor *factors, int64_t count, const Limits &limits) {
+inline Plan plan(const Factor *factors, int64_t count, Limits limits) {
+  limits.holes = false;
   Plan p = detail::planned(factors, count, limits, 0);
   for (int axes = p.axes + 1; p.good && p.work == 0 && p.parts.size() > 1 && axes <= 3; ++axes) {
     Plan more = detail::planned(factors, count, limits, axes);
@@ -2662,13 +2667,18 @@ inline std::vector<Candidate> plans(const Factor *factors, int64_t count, const 
         detail::Maker m(l);
         if (!detail::read(m, factors, count, axes, cancel))
           continue;
-        for (const bool tables : {true, false})
+        const bool some = l.tables && l.holes && std::any_of(m.tokens.begin(), m.tokens.end(), [](const detail::Token &t) {
+          return t.table.whole || std::any_of(t.terms.begin(), t.terms.end(), [](const detail::Token &u) { return u.table.whole; });
+        });
+        // Tables beside a transform, those with a sample at every place, or none.
+        for (const int tables : {2, 1, 0})
           for (const bool join : {true, false})
             for (const bool trips : {true, false}) {
-              if ((!tables && !l.tables) || (!trips && !l.cut))
+              if ((tables == 2 && !some) || (!tables && !l.tables) || (!trips && !l.cut))
                 continue;
               detail::Maker one = m;
-              one.limits.tables = tables && l.tables;
+              one.limits.tables = tables > 0 && l.tables;
+              one.limits.holes = tables == 2;
               if (Plan p = detail::finished(detail::made(std::move(one), trips, join)); p.good)
                 add(std::move(p), lacks);
             }
@@ -2685,7 +2695,7 @@ inline std::vector<Candidate> plans(const Factor *factors, int64_t count, const 
   if (!lacking)
     return all;
   const int64_t many = int64_t(1) << 40;
-  const Limits none{many, many, nullptr, nullptr, any_cut, true, true, true};
+  const Limits none{many, many, nullptr, nullptr, any_cut, true, true, true, true};
   Limits l = limits;
   l.most = none.most;
   ways(l, "a matrix across too many images");

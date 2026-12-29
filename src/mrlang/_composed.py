@@ -42,6 +42,9 @@ PAIRS = 4
 WORDS = 44  # of a factor
 #: Maps kept as k-space kernels are made whole for passes up to this many bytes.
 WHOLE_MAPS = 32 * 2**20
+#: Where transforms take tables, and only of places with so many values each: the list
+#: has 4 bytes a place, which is then at most a 32nd of an image.
+BESIDE, BEHIND = {"cuda"}, 16
 
 
 def _eight(n) -> list[int]:
@@ -299,26 +302,45 @@ def _whole(coils: int, one: int, device) -> bool:
     return coils * one <= min(WHOLE_MAPS, _stream.available(device) // 8)
 
 
-def _reads(table) -> list[int]:
-    """The words of a table of places about those that are read (`Factor::GATHER`)."""
+def _reads(table, f, device, held: list, places: int, behind: int) -> list[int]:
+    """The words of a table of places about those that are read (`Factor::GATHER`), of
+    ``places`` with ``behind`` values each."""
     _, reached, start, entries = table
     most = int((start[1:] - start[:-1]).max()) if len(reached) else 0
     at = [t.data_ptr() for t in (reached, start, entries)]
-    return [*at, len(reached), most, len(entries)]
+    return [
+        *(*at, len(reached), most, len(entries)),
+        _begins(reached, start, f, device, held, places, behind),
+    ]
+
+
+def _begins(reached, start, f, device, held: list, places: int, behind: int) -> int:
+    """Where the entries of every place begin, for a transform on a card that stores or
+    loads them itself where not all places have some.  0: all have, or that is not for
+    this device or this table."""
+    if device.type not in BESIDE or behind < BEHIND or len(reached) in (0, places):
+        return 0
+    made = f.__dict__.setdefault("_begins", {})
+    if device not in made:
+        many = reached.new_zeros(places + 1)
+        many[reached.long() + 1] = start[1:] - start[:-1]
+        made[device] = many.cumsum(0, dtype=torch.int32)
+    held.append(made[device])
+    return made[device].data_ptr()
 
 
 #: Of the bytes of the samples, this part at most goes to a list of their zeros.
 ZEROS_LISTED = 1 / 16
 
 
-def _others(f, table, line: int, samples: int, held: list) -> list[int]:
+def _others(f, table, device, line: int, samples: int, held: list) -> list[int]:
     """Two more such words: the samples that no place goes to, shared out among the
     places, for who writes the zeros with the samples; none where every sample has a
     place, and where the list is long beside all ``samples`` of all images.  ``line``:
     of the table's samples, so many follow each other in the memory."""
     place, reached, start, entries = table
     left, many = place.numel() - len(entries), len(reached)
-    if not left or not many:
+    if device.type not in BESIDE or not left or not many:
         return [0, 0]
     kept = f.__dict__.setdefault("_zeros", {})
     if place.device not in kept:
@@ -382,9 +404,10 @@ def _folded(f, device, held: list, adjoint: bool) -> list[list[int]] | None:
         return None
     k, table = f.onto.shape[-1], tables[device]
     held += [*table, f.phases]
+    size = math.prod(f.oshape[f.axis :][:k]), math.prod(f.oshape[f.axis + k :])
     words = [
-        *_reads(table),
-        *_others(f, table, f.onto.shape[k - 1], math.prod(f.ishape), held),
+        *_reads(table, f, device, held, *size),
+        *_others(f, table, device, f.onto.shape[k - 1], math.prod(f.ishape), held),
     ]
     given = table[0].data_ptr(), k, words
     behind = [1] * (len(f.ishape) - f.axis - k)
@@ -427,10 +450,14 @@ def _gathered(f, device, held: list, adjoint: bool) -> list[list[int]] | None:
         return None
     held += table
     shapes = (*batch, *some, *spatial), (*batch, *some, *made)
+    size = math.prod(f.spatial[: f.d]), math.prod(f.rest)
     given = (
         place.data_ptr(),
         axes,
-        [*_reads(table), *_others(f, table, laid[-1], math.prod(shapes[1]), held)],
+        [
+            *_reads(table, f, device, held, *size),
+            *_others(f, table, device, laid[-1], math.prod(shapes[1]), held),
+        ],
     )
     out = [_record(GATHER, adjoint, *shapes, weights=given, axis=front)]
     ones, shape = [1] * back, (*batch, *made)

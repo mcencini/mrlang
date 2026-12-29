@@ -1,6 +1,6 @@
 import unittest
 
-from bench.schedule_budget_replay import report
+from bench.schedule_budget_replay import report, table
 from bench.test_schedule_prediction import SUITE, row
 
 
@@ -69,3 +69,40 @@ class BudgetReplay(unittest.TestCase):
         self.assertEqual(result["expected"], 2)
         self.assertEqual(result["unrestricted"]["pools"], 0)
         self.assertEqual(len(result["cases"]), 2)
+
+    def test_primary_uses_larger_peak_and_recomputes_order(self):
+        record = measured()
+        record["evaluation_ms"]["a"] = [0.5] * 5
+        result = report(SUITE, [record], budget=22)
+        case = result["cases"][0]
+        self.assertEqual(case["reference_cap"]["cap_bytes"], 21)
+        self.assertEqual(case["reference_cap"]["best"], "a")
+        self.assertEqual(case["reference_cap"]["top"], ["c", "d", "a"])
+        self.assertEqual(case["limited"]["count"], 2)
+        self.assertEqual(case["user_cap"]["count"], 4)
+        self.assertEqual(result["reference_cap"]["near_best"], 1)
+        self.assertEqual(result["limited"]["near_best"], 0)
+        record["reference"]["peak_bytes"] = 22
+        result = report(SUITE, [record], budget=0)
+        self.assertEqual(result["cases"][0]["reference_cap"]["count"], 4)
+        self.assertEqual(result["user_cap"]["pools"], 0)
+        self.assertEqual(result["user_cap"]["cap_bytes"], 0)
+
+    def test_unknown_does_not_change_paired_denominator(self):
+        other = dict(measured(), case="other")
+        other["candidates"][2]["peak_bytes"] = None
+        result = report(dict(SUITE, cases=["one", "other"]), [measured(), other])
+        self.assertEqual(result["unrestricted"]["pools"], 2)
+        self.assertEqual(result["reference_cap"]["pools"], 1)
+        self.assertEqual(result["same_rows_unrestricted"]["pools"], 1)
+        for budget in (True, -1, 1.5):
+            with self.assertRaises(ValueError):
+                report(SUITE, [measured()], budget=budget)
+
+    def test_paired_table(self):
+        record = measured()
+        text = table(report(SUITE, [record], budget=0))
+        self.assertIn("| Reference | 1 | 3 |", text)
+        self.assertIn("| Unrestricted | 1 | 4 |", text)
+        self.assertIn("| 0 bytes | 0 |", text)
+        self.assertIn("| Rules | 0/1 (300.0%) | 0/1 (300.0%) | — | — |", text)

@@ -2021,7 +2021,7 @@ struct Any {
 			along[d] = (unsigned)at.samples[d];
 		}
 
-		return { t.start, t.entries, step[0], step[1], step[2], along[1], along[2], (unsigned)t.most, t.others, fills ? (unsigned)t.each : 0 };
+		return { (nullptr != t.whole) ? t.whole : t.start, t.entries, step[0], step[1], step[2], along[1], along[2], (unsigned)t.most, t.others, fills ? (unsigned)t.each : 0 };
 	}
 #endif
 
@@ -4265,7 +4265,7 @@ static constexpr std::array<int64_t, 2> (*cut)(const compose::Triple&) = nullptr
 
 static compose::Limits limits_of(void)
 {
-	return { MRLANG_ANY_MOST, MRLANG_LISTED, takes_length, takes_group, cut, !MRLANG_ANY_TABLES, !MRLANG_ANY_TABLES, MRLANG_ANY_TABLES };
+	return { MRLANG_ANY_MOST, MRLANG_LISTED, takes_length, takes_group, cut, !MRLANG_ANY_TABLES, !MRLANG_ANY_TABLES, MRLANG_ANY_TABLES, MRLANG_ANY_TABLES };
 }
 
 static void said(const Any& any, int64_t* found)
