@@ -172,6 +172,9 @@ order of the images) and nothing about encodings.
   the place of its sample, sums up the images that add up in it, such as the slices of a slab, and writes once,
   zeros where there is no place. It is legal wherever the place of each sample is listed. One more way by its
   name, not one that the rules take.
+  Where several samples read one place, those follow each other in the launch, by the table's list of
+  the samples of each place: the place then comes from the memory once and from the cache for the
+  others. Not where the samples go along the last axis, or where some have no place.
 - **A group goes there and back in one pass along any axis** on a card: the coefficients of a basis are
   transformed, meet their matrix and are transformed back while a block holds them. Along the last axis the
   rules do that; along an outer one, where a pattern is alike along the readout, it is one more way by its
