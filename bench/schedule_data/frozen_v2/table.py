@@ -1,4 +1,6 @@
-"""The misses of a file of runner.py, and why:  table.py RAW.jsonl[.xz|.gz] ...
+"""The misses of a file of runner.py, and why:  table.py [--public] RAW.jsonl[.xz|.gz] ...
+
+``--public``: by the rounds in which every way was an ordinary call as well.
 
 A row's C/B is the ordinary call over the fastest route within the limit of memory, the
 larger peak of by hand and the rules' way.  Of the fastest way: whether the choice refused
@@ -41,6 +43,18 @@ def bounds(values: list, touched: list, middle: int) -> tuple:
     if k >= middle:
         return None, None
     return rest[middle - k - 1], rest[middle - 1]
+
+
+def as_calls(row: dict) -> dict:
+    """The same row with the routes of ``public``; those refused there leave the list."""
+    if "public" not in row:
+        return row
+    routes, touched = row["public"]["routes"], row.get("touched", {})
+    return row | dict(
+        routes=routes,
+        generated=[n for n in row["generated"] if n in routes],
+        touched=touched | dict(routes=touched.get("public", {})),
+    )
 
 
 def judged(row: dict) -> dict:
@@ -90,7 +104,9 @@ def why(row: dict, j: dict) -> str:
 
 
 def main() -> None:
-    rows = read(sys.argv[1:])
+    rows = read([a for a in sys.argv[1:] if a != "--public"])
+    if "--public" in sys.argv:
+        rows = [as_calls(row) for row in rows]
     mib = lambda v: f"{v / 2**20:.1f}"
     cells, misses = collections.defaultdict(lambda: [0, 0, 0, 0]), []
     for row in rows:

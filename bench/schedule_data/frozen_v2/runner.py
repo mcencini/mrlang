@@ -19,11 +19,15 @@ What a row does, in this order:
 6. Two warm-up rounds, then nine, of ordinary call (C), by hand (H), the kernels of the parts
    (K) and every way; each round's image is checked behind the clock.  ``elapsed_s`` ends.
 7. The launches of each by a profiler.
-8. ``retirement``: a third encoding chooses anew with the kernels by hand out of the choice
+8. ``public``: C, H, and K and every way once more, each now as an ordinary call too, of an
+   operator of its own that ``_composed.force`` made go that way, in rounds of their own.
+   A way by its name asks nothing of the array, the memory and the weights; a call does.
+9. ``retirement``: a third encoding chooses anew with the kernels by hand out of the choice
    (R), in rounds of its own with by hand.
 """
 
 import argparse
+import copy
 import ctypes
 import fcntl
 import faulthandler
@@ -287,7 +291,7 @@ class Row:
             at.append([a, time.time()])
             seen.append(0 if most is None else most)
         self.routes[name] = dict(ms=[], peak_bytes=seen, errors=[], max_abs=0.0, worst=[])
-        self.routes[name] |= dict(ms_at=[], peak_at=at)  # when, to hold against others
+        self.routes[name] |= dict(ms_at=[], peak_at=at, out_at=[])  # when, to hold against others
         self.runs[name] = run
         return y
 
@@ -306,6 +310,7 @@ class Row:
                 if k >= WARM:
                     self.routes[name]["ms"].append(ms)
                     self.routes[name]["ms_at"].append(at)
+                    self.routes[name]["out_at"].append(y.data_ptr())
                     self.note(name, y)
                 del y
 
@@ -471,7 +476,7 @@ class Row:
                 self.refused[name] = clean(f"{type(e).__name__}: {e}")
         row["ways"], row["refused"] = ways.candidates, self.refused
         row["generated"] = [n for n in self.runs if n not in ("C", "H", "K")]
-        row["listed"] = list(self.runs)
+        row["listed"], row["x_at"] = list(self.runs), x.data_ptr()
         row["rules"] = ways.selected if ways.selected in self.runs else None
         if row["rules"] is None:
             why = self.refused.get(ways.selected) or " / ".join(ways.why)
@@ -487,6 +492,14 @@ class Row:
         self.step("launches")
         if self.card:
             row["ran"] = {n: st._ran(run, x) for n, run in self.runs.items()}
+        if self.given["public"]:
+            self.step("public")
+            faulthandler.dump_traceback_later(WATCHDOG, exit=True)
+            try:
+                row["public"] = self._public(b["op"], theirs, x)
+            except Exception as e:
+                row["public_absent_reason"] = clean(f"{type(e).__name__}: {e}")
+            faulthandler.cancel_dump_traceback_later()
         if self.given["retirement"]:
             self.step("retirement")
             faulthandler.dump_traceback_later(WATCHDOG, exit=True)
@@ -520,6 +533,54 @@ class Row:
                 why = clean(f"{type(e).__name__}: {e}")
         if why:
             row["kernels_absent_reason"] = why
+
+    def _forced(self, op, name: str):
+        """``op`` over again, on the same arrays, as one that goes this way when called."""
+        from mrlang import _composed
+
+        names = [_composed.PARTS]
+        if name != "K":
+            form, way = name.split(" / ", 1)
+            names = [f"{form}: {way}"] + ([way] if form == "given" else [])
+        why = ""
+        for asked in names:
+            c = copy.copy(op)
+            for k in ("_given", "_in_lines", "_whole", "_spends"):  # one shot's lines
+                if k in op.__dict__:
+                    c.__dict__[k] = op.__dict__[k]
+            try:
+                _composed.force(c, self.dev, asked)
+                return c
+            except ValueError as e:
+                why = clean(e)
+        raise ValueError(why)
+
+    def _public(self, op, shots, x) -> dict:
+        """All routes as ordinary calls.  The ways of the shots of a whole ``ShotSense``
+        are that already: their shots go by them inside its call."""
+        outer, runs, refused = self.routes, self.runs, {}
+        self.routes, self.runs = {}, {}
+        began = time.perf_counter()
+        try:
+            for name, run in runs.items():
+                try:
+                    if name not in ("C", "H") and shots is None:
+                        run = self._forced(op, name)
+                    y = self.route(name, run, x)
+                    self.routes[name]["errors"].append(self.distance(y, self.wants[name])[0])
+                    del y
+                except Exception as e:
+                    self.routes.pop(name, None)
+                    self.runs.pop(name, None)
+                    refused[name] = clean(f"{type(e).__name__}: {e}")
+            rng, names = random.Random(self.given["order_seed"] ^ 2), sorted(self.runs)
+            order = [rng.sample(names, len(names)) for _ in range(ROUNDS)]
+            self.rounds(names, x, order)
+            found = self.routes
+        finally:
+            self.routes, self.runs = outer, runs
+        took = time.perf_counter() - began
+        return dict(routes=found, refused=refused, order=order, elapsed_s=took)
 
     def _apart(self, op):
         """The kernels of the parts as the choice asks for them (``_composed._taken``):
@@ -758,16 +819,23 @@ def overlaps(row: dict) -> dict:
     others = row["watch"].get("others", [])
     spans = [(o["since"], o["until"] or math.inf) for o in others]
     met = lambda a, b: any(a <= t and s <= b for s, t in spans)  # noqa: E731
-    out = {}
-    for name, r in row.get("routes", {}).items():
-        times = zip(r["ms_at"], r["ms"], strict=False)
-        ms = [k for k, (a, t) in enumerate(times) if met(a, a + t / 1e3)]
-        peaks = [k for k, at in enumerate(r["peak_at"]) if met(*at)]
-        if ms or peaks:
-            out[name] = dict(ms=ms, peaks=peaks)
+
+    def of(routes: dict) -> dict:
+        out = {}
+        for name, r in routes.items():
+            times = zip(r["ms_at"], r["ms"], strict=False)
+            ms = [k for k, (a, t) in enumerate(times) if met(a, a + t / 1e3)]
+            peaks = [k for k, at in enumerate(r["peak_at"]) if met(*at)]
+            if ms or peaks:
+                out[name] = dict(ms=ms, peaks=peaks)
+        return out
+
     p = row.get("phases", {})
     chose = "first call" in p and "warm call" in p
-    return dict(routes=out, choice=chose and met(p["first call"], p["warm call"]))
+    out = dict(routes=of(row.get("routes", {})))
+    if "public" in row:
+        out["public"] = of(row["public"]["routes"])
+    return out | dict(choice=chose and met(p["first call"], p["warm call"]))
 
 
 @contextmanager
@@ -803,7 +871,7 @@ def one(args, given: dict, card: Card | None) -> dict:
             begun = Path(files["begun"])
             while p.poll() is None:
                 since = begun.stat().st_mtime if begun.exists() else None
-                if time.time() - (since or a) > (2 * WATCHDOG + 60 if since else MAKING):
+                if time.time() - (since or a) > (3 * WATCHDOG + 60 if since else MAKING):
                     late = "after its first call" if since else "before its first call"
                     p.kill()
                 time.sleep(0.02)
@@ -864,6 +932,7 @@ def main() -> None:
     p.add_argument("--lock", type=Path, help="held for each row")
     p.add_argument("--service", help="a program of the system that comes and goes")
     p.add_argument("--no-retirement", action="store_true")
+    p.add_argument("--public", action="store_true", help="every way as a call too")
     args = p.parse_args()
     if args.row:
         given = json.loads(args.out.read_text())
@@ -912,6 +981,7 @@ def main() -> None:
             told |= dict(env, device=args.of, block=block, place=place)
             given = dict(manifest=manifest, about=told | dict(device_limit_bytes=limit))
             given["retirement"] = not args.no_retirement
+            given["public"] = args.public
             given["order_seed"] = manifest["order_seeds"][args.of][block - 1][name]
             row = one(args, given, card)
             with args.out.open("a") as f:
