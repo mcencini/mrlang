@@ -207,3 +207,43 @@ threshold can meet both objectives on this row.** For alike readout last,
 a 260 MiB cap. Keeping the rules plan makes a threshold insufficient here
 too. These observations identify where to measure individual plan peaks.
 They do not identify the allocation responsible for either spike.
+
+## When to read kernel scratch
+
+Run `python -m bench.schedule_probe_gate < export.jsonl.gz` for one pinned
+development export. This isolates the score condition proposed in #555.
+Assume a separate implementation is available and enough free device
+memory. Start at the rules work with the card pad from the previous
+section. Trigger if the first scored candidate is outside that limit.
+The alternative triggers if any of the top three names is outside, or
+if either of the best two distinct pass sequences has its highest ranked
+width outside. Group by the printed name before the final slash.
+Ties keep archive order.
+
+On a trigger only, allow the larger of the initial limit and W plus
+measured spare. This uses historical reference and rules peaks as a
+proxy. The archives do not include the separate-kernel liveness estimate,
+the bytes actually returned by release_scratch or the current scores.
+
+Cells give **probes / missed rows / rows admitting an over-budget plan**.
+Misses and admissions have the definitions above. Counts concern pool
+coverage, before a shortlist or timing trial.
+
+| Export | Rows | First | Top three names | Two sequences | Any excluded |
+|---|---:|---:|---:|---:|---:|
+| #448 192 | 44 | 29 / 1 / 1 | 31 / 1 / 1 | 35 / 0 / 1 | 38 / 0 / 1 |
+| #440 256 | 44 | 28 / 0 / 0 | 31 / 0 / 0 | 37 / 0 / 0 | 39 / 0 / 0 |
+| #448 256 partial | 32 | 18 / 0 / 2 | 24 / 0 / 2 | 24 / 0 / 2 | 27 / 0 / 2 |
+
+At 192, regular 2 × 2 partial Fourier N, four widths of a zero-work plan
+lead the score. Its fastest recorded time is 3.571 ms. The next sequence
+has an eight-launch way at 2.834 ms over the cap and a four-launch way
+at 3.254 ms under it. The latter is recovered by the second sequence
+trigger. That costs six extra probes across this export. The extra probes
+buy no additional coverage in the two 256 exports. Measure first-call
+cost before broadening the trigger.
+
+Both 240 MiB anomalies are already admitted before a probe. The first
+score triggers for slices with basis 4 and skips alike readout last.
+Neither probe outcome can separate equal work with different peaks.
+Keep individual peak checks separate from the decision to read scratch.
