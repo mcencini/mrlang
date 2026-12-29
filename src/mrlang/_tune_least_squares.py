@@ -33,6 +33,8 @@ class Trial:
     relative_residuals: tuple[float, ...]
     rejection: str | None
     check: int = 5
+    adjoint_iterations: tuple[int, ...] = ()
+    adjoint_relative_residuals: tuple[float, ...] = ()
 
     @property
     def median_ns(self):
@@ -52,6 +54,7 @@ class LeastSquaresPlan:
     iters: int
     check: int
     max_state_bytes: int | None
+    implicit: bool
     threads: int
     budget: int | None
     _encoding: LinearOperator = field(repr=False)
@@ -72,6 +75,7 @@ class LeastSquaresPlan:
             self._encoding,
             b,
             method=self.method,
+            implicit=self.implicit,
             damp=self.damp,
             tol=self.tol,
             iters=self.iters,
@@ -83,7 +87,7 @@ class LeastSquaresPlan:
         return result._replace(reason=self.reason)
 
 
-def _exclude(a, b, damp, iters, cap, allow_normal):
+def _exclude(a, b, damp, iters, cap, allow_normal, implicit):
     rejected = {}
     if not allow_normal or not damp:
         rejected["direct"] = rejected["cg"] = (
@@ -95,6 +99,10 @@ def _exclude(a, b, damp, iters, cap, allow_normal):
         rejected["direct"] = "no eligible local reduction"
     image = math.prod(a.ishape) * b.element_size()
     sizes = _state_sizes(image, b.nbytes)
+    if implicit:
+        # The implicit VJP solves the adjoint problem with the same method.
+        reverse = _state_sizes(b.nbytes, image)
+        sizes = {k: max(size, reverse[k]) for k, size in sizes.items()}
     if cap is not None:
         for method, size in sizes.items():
             if size > cap:
@@ -131,6 +139,16 @@ def _pick(valid, baseline, baseline_check=5):
     )
 
 
+def _sample(a, b, options):
+    result = least_squares(a, b, **options)
+    if not result.initial_normal_residual:
+        raise ValueError("stationary data cannot calibrate a solve")
+    relative = result.normal_residual / result.initial_normal_residual
+    if not result.converged or not math.isfinite(relative) or relative > options["tol"]:
+        raise FloatingPointError(f"relative normal residual {relative:g} failed")
+    return result.iterations, relative
+
+
 def tune_least_squares(
     a,
     b,
@@ -142,14 +160,17 @@ def tune_least_squares(
     allow_normal=False,
     max_state_bytes=None,
     rounds=5,
+    cotangent=None,
 ):
     """Time complete solves once for repeated fixed-encoding CPU acquisitions.
 
     One warmup then 3 to 31 shuffled rounds. Every solve must converge
     on the representative data. With check="auto", also time alternative
     residual check intervals based on the warmup iteration count.
-    Normal equations require allow_normal=True
-    and positive damping. No gradients or automatic global cache. Keep A
+    Supply a representative image cotangent to measure both solves for
+    implicit data gradients. This requires positive damping, a local or
+    Cartesian encoding and allow_normal=False. Calibration inputs must be
+    untracked. Replay accepts tracked data only with this option. Keep A
     fixed and use plan.solve(new_data) under the same thread and memory
     settings. The cap covers solver vectors, excluding operator workspace.
     """
@@ -160,12 +181,20 @@ def tune_least_squares(
     adaptive = isinstance(check, str) and check == "auto"
     if adaptive:
         check = 5
-    _settings(damp, tol, iters, check, max_state_bytes, allow_normal, False)
+    implicit = cotangent is not None
+    _settings(damp, tol, iters, check, max_state_bytes, allow_normal, implicit)
+    if implicit:
+        if allow_normal:
+            raise ValueError("cotangent requires allow_normal=False")
+        _validate(a, b, True)
+        _validate(a.H, cotangent, False)
     bindings = _bindings(a)
     versions = _layout._written(a._factors())
     if versions is None:
         raise ValueError("tuning requires fixed weights with version counters")
-    rejected, baseline = _exclude(a, b, damp, iters, max_state_bytes, allow_normal)
+    rejected, baseline = _exclude(
+        a, b, damp, iters, max_state_bytes, allow_normal, implicit
+    )
     methods = ("lsmr", "lsqr", "cg", "direct")
     samples = {(name, check): [] for name in methods}
     rejected = {(name, check): reason for name, reason in rejected.items()}
@@ -176,51 +205,53 @@ def tune_least_squares(
             method, interval = key
             if key in rejected:
                 continue
+            options = dict(
+                method=method,
+                damp=damp,
+                tol=tol,
+                iters=iters,
+                check=interval,
+                max_state_bytes=max_state_bytes,
+            )
+            phase = "primal"
             before = perf_counter_ns()
             try:
-                result = least_squares(
-                    a,
-                    b,
-                    method=method,
-                    damp=damp,
-                    tol=tol,
-                    iters=iters,
-                    check=interval,
-                    max_state_bytes=max_state_bytes,
-                )
+                steps, relative = _sample(a, b, options)
+                reverse = None
+                if implicit:
+                    phase = "adjoint"
+                    reverse = _sample(a.H, cotangent, options)
             except FloatingPointError as error:
-                rejected[key] = str(error)
+                rejected[key] = f"{phase}: {error}"
                 continue
             elapsed = perf_counter_ns() - before
-            if not result.initial_normal_residual:
-                raise ValueError("stationary data cannot calibrate a solve")
-            relative = result.normal_residual / result.initial_normal_residual
-            if not result.converged or not math.isfinite(relative) or relative > tol:
-                rejected[key] = f"relative normal residual {relative:g} exceeds {tol:g}"
-            elif turn:
-                samples[key].append((elapsed, result.iterations, relative))
+            if turn:
+                samples[key].append((elapsed, steps, relative, reverse))
             elif adaptive and interval == check and method != "direct":
                 # CG checks its cheap recursive estimate. Each LSQR/LSMR
                 # check costs another forward and adjoint, so try fewer
                 # checks for long solves and earlier ones for short solves.
+                if reverse is not None:
+                    steps = max(steps, reverse[0])
                 alternative = None
-                if method == "cg" or result.iterations <= check:
+                if method == "cg" or steps <= check:
                     alternative = 1
-                elif result.iterations > 2 * check:
+                elif steps > 2 * check:
                     alternative = 2 * check
                 if alternative is not None:
                     extra = (method, alternative)
                     samples[extra] = []
                     pending.append(extra)  # warm up before timed rounds
-            del result  # release the image before allocating the next candidate
     trials = tuple(
         Trial(
             name,
-            tuple(t for t, _, _ in rows),
-            tuple(i for _, i, _ in rows),
-            tuple(r for _, _, r in rows),
+            tuple(row[0] for row in rows),
+            tuple(row[1] for row in rows),
+            tuple(row[2] for row in rows),
             rejected.get((name, interval)),
             interval,
+            tuple(adj[0] for *_, adj in rows if adj is not None),
+            tuple(adj[1] for *_, adj in rows if adj is not None),
         )
         for (name, interval), rows in samples.items()
     )
@@ -241,6 +272,7 @@ def tune_least_squares(
         iters,
         best.check,
         max_state_bytes,
+        implicit,
         torch.get_num_threads(),
         _stream.given_budget(),
         a,
