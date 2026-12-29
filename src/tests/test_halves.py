@@ -189,6 +189,7 @@ def test_the_gradient_of_admm_solves_in_halves(name, monkeypatch):
         return own(*args, **how)
 
     monkeypatch.setattr(_solvers, "_run_admm", run)
+    monkeypatch.setattr(_tape, "_HALVED", 0)
     normal, b = problem((18, 12, 14))
 
     def gradient(halves, learns=False):
@@ -202,6 +203,8 @@ def test_the_gradient_of_admm_solves_in_halves(name, monkeypatch):
     want = gradient(False)
     assert 0 < rel(gradient(True), want) < 3e-3 and seen == [True]
     assert rel(gradient(True, True), want) < 3e-3 and seen == [False]
+    monkeypatch.setattr(_tape, "_HALVED", 1 << 20)  # not for images as small as this
+    assert rel(gradient(True), want) < 1e-6 and seen == [False]
 
 
 def test_a_card_makes_the_same_halves(cards, monkeypatch):  # noqa: F811
