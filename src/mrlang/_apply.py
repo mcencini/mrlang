@@ -960,6 +960,12 @@ def _split_of(part: LinearOperator, device: torch.device):
 def _keep_ready(op: LinearOperator, device: torch.device) -> None:
     """After a run by the long way: what the short one needs, where there is one."""
     ran = _lattice.stand_in(op, device)
+    if device.type == "cpu":
+        from . import _places  # made on top of this
+
+        with _places._alone(ran, device) as made:
+            if made is not None:  # a few places at a time: not one launch
+                return
     if (passes := ran._kept.get(("composed", device))) is not None:
         if (launch := passes.launch_of(device)) is not None:
             split = _composed.allowed(ran, passes, device)
