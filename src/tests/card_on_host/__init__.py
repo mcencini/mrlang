@@ -85,6 +85,8 @@ def _compile(command: list, built: pathlib.Path) -> None:
     """The solvers take a minute and a dozen test files want them, so what was compiled
     in the last day is kept, by all that the compiler reads after its preprocessor.
     The source comes last."""
+    if command[0] is None:
+        pytest.skip("no C++ compiler")
     read = subprocess.run([*command, "-E", "-P"], check=True, stdout=subprocess.PIPE)
     how = [str(c) for c in command[:-1] if not str(c).startswith("-I")]
     how = repr(how).encode() + _version(command[0])
