@@ -793,7 +793,7 @@ class _SetWalk(LinearOperator):
         )
 
     def _apply_native(self, x: torch.Tensor, into=None) -> torch.Tensor:
-        from ._apply import _run, one_kernel
+        from ._apply import _run, again, one_kernel
 
         terms = self.terms
         if x.device != self.device:
@@ -806,12 +806,19 @@ class _SetWalk(LinearOperator):
         out = None
         # Where a unit is one generated line kernel, the units after the
         # first add into its answer (bartorch ZOut::store, paired.cu): no
-        # volume of a unit's own, and no pass to add it.
+        # volume of a unit's own, and no pass to add it.  Each unit must also run as it
+        # did before (``again``): what was seen of one says nothing of a unit that now
+        # goes in slabs, as in a solve that keeps a part of the budget for itself.
         sure = self.state.get(self._adds)
+        spoilt = False
         crossing = _Crossing(self.host, self.device, self.state)
         for i, _, wait, done in crossing.turns():
+            if spoilt:  # the crossing ends in order, and all is done once more
+                wait()
+                done()
+                continue
             before = (calls["fused"], calls["plain"])
-            if out is not None and sure:
+            if out is not None and sure and (unit := again(terms[i][1], x)):
                 # The kernel waits for the unit before its first middle
                 # pass and marks its last: the unit crosses under the passes
                 # before, the next one under the passes after (bartorch
@@ -820,7 +827,7 @@ class _SetWalk(LinearOperator):
                 _runtime.lines_mark()
                 _runtime.tune_lines(keep=1)
                 try:
-                    y = _run(terms[i][1], x, out=out)
+                    y = unit(out)
                 finally:
                     _runtime.tune_lines(keep=0)
                 ran = (calls["fused"], calls["plain"]) == (before[0] + 1, before[1])
@@ -828,12 +835,15 @@ class _SetWalk(LinearOperator):
                     done(marked=_runtime.lines_marked)
                     continue
                 _runtime.lines_marked()  # clears what was asked
-                if y is out:
-                    raise RuntimeError("a unit did not add into the answer")
-                # The answer was made elsewhere (a plan in slabs): it is
-                # untouched, and the unit is taken again the plain way.
-                del y
                 sure = self.state[self._adds] = False
+                if y is out:  # by another kernel, over the units before
+                    spoilt, out = True, None
+                    del y
+                    done()
+                    continue
+                # The answer was made elsewhere: it is untouched, and the unit is taken
+                # again the plain way.
+                del y
                 before = (calls["fused"], calls["plain"])
             wait()
             if out is None:
@@ -854,6 +864,8 @@ class _SetWalk(LinearOperator):
             elif y is not out:
                 out.add_(y)
             del y
+        if spoilt:
+            return self._apply_native(x, into)  # adds them up itself from now on
         return out
 
 

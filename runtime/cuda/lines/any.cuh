@@ -199,6 +199,8 @@ struct Side {
 template <int AX>
 struct AnyLine {
 
+	static constexpr int axis = AX;
+
 	Side in, out;
 	unsigned d1, d2;	/* of the image as the pass counts it */
 	cplx scale;
@@ -789,6 +791,115 @@ MRLANG_DEVICE bool known_round(cplx* tile, Row Q, unsigned T, L l, Roots turns, 
 		[&](const auto& op) { there_and_back(tile, Q, T, l, turns, filled, centred, live, tid, nthreads, start, op); });
 }
 
+/* A place of a line along axis AX (`Frequency` for the last one). */
+template <int AX>
+struct Across1 {
+
+	unsigned a, b, f;
+
+	MRLANG_DEVICE Across1 operator+(unsigned k) const
+	{
+		return { (0 == AX) ? a + k : a, (1 == AX) ? b + k : b, f };
+	}
+	MRLANG_DEVICE operator Frequency() const { return { a, b, f }; }
+};
+
+/* A transform along one of the first two axes and the one back (compose::Pass::ROUND): the
+ * ends are those of a transform alone, and the weights between go with the last butterflies. */
+template <int AX>
+struct AnyRound {
+
+	AnyLine<AX> line;
+	Weighing mid;
+
+	void beside(const AnyRound& b) { line.beside(b.line); mid.beside(b.mid); }
+	MRLANG_DEVICE void go(const AnyRound& b, size_t i) { line.go(b.line, i); mid.go(b.mid, i); }
+};
+
+/* The weights of a line along an outer axis, stored as K says: one place and a step.  With the
+ * three places of each frequency the block had 512 bytes to read back from the stack. */
+struct Stepping {
+
+	size_t g;
+	unsigned s;
+
+	MRLANG_DEVICE size_t operator+(unsigned k) const { return g + (size_t)k * s; }
+};
+
+template <unsigned K>
+struct KnownStepping {
+
+	const char* w;
+
+	MRLANG_DEVICE cplx mid(size_t g, cplx v) const
+	{
+		if constexpr (compose::AS_IT_IS == K)
+			return v;
+		else
+			return weighed(v, w, g, K);
+	}
+};
+
+/* `turned_block` of lines.cuh with the ways that weights are stored asked outside the loops. */
+template <int AX, class L>
+MRLANG_DEVICE void any_round_block(const Geom& m, L l, const cplx* table, const AnyRound<AX>& op, unsigned T, cplx* smem,
+		size_t bx, size_t by, unsigned tid, unsigned nthreads)
+{
+	const Row Q = row_across(T);
+	const unsigned P = l.P, x0 = (unsigned)(bx * T), row = (unsigned)by;
+	const unsigned live = (m.nx - x0 < T) ? (unsigned)m.nx - x0 : T, most = live - 1;
+	const unsigned some = (m.n_in < m.n_out) ? m.n_out : m.n_in, filled = (some < P) ? some : P;	/* either way */
+	cplx* const tile = staged(smem, table, l, tid, nthreads);
+	const Roots turns{ smem };
+
+	settled<true>(op.line, [&](const auto& line) {
+
+		ahead(filled, T, tid, nthreads,
+			[&](unsigned j, unsigned c) { return signed_at(line.load(0, j, row, x0 + ((c < most) ? c : most)), j, m.centred); },
+			[&](unsigned j, unsigned c, cplx v) { tile[(size_t)j * Q + c] = v; });
+	});
+
+	const auto start = [&](unsigned c) { return Across1<AX>{ (0 == AX) ? 0 : row, (0 == AX) ? row : 0, x0 + c }; };
+
+	MRLANG_SYNC();
+
+	/* The places are those of the frequencies in their natural order, which a centred
+	 * transform has with a sign that the one back takes away. */
+	const List& w = op.mid.w;
+
+	if (!by_weight(w, [&](auto known) { return KnownStepping<decltype(known)::value>{ w.f0.w + (ptrdiff_t)op.mid.item * w.f0.step }; },
+			[&](const auto& known) {
+
+				const auto along = [&](unsigned c) {
+
+					return Stepping{ (size_t)row * ((0 == AX) ? w.f0.s1 : w.f0.s0) + (size_t)(x0 + c) * w.f0.s2, (0 == AX) ? w.f0.s0 : w.f0.s1 };
+				};
+
+				there_and_back(tile, Q, T, l, turns, filled, 0, live, tid, nthreads, along, known);
+			})) {
+
+		forward(tile, Q, T, l, turns, filled, tid, nthreads);
+
+		for (Walk w(T, tid, nthreads); w.row < P; w.next()) {
+
+			cplx* const at = tile + (size_t)spot_of(l, w.row, 0) * Q + w.col;
+
+			if (w.col < live)
+				*at = op.mid.mid(start(w.col) + w.row, *at);
+		}
+
+		MRLANG_SYNC();
+		inverse(tile, Q, T, l, turns, filled, tid, nthreads);
+	}
+
+	settled<false>(op.line, [&](const auto& line) {
+
+		for (Walk w(T, tid, nthreads); w.row < m.n_out; w.next())
+			if (w.col < live)
+				line.store(0, signed_at(tile[(size_t)w.row * Q + w.col], w.row, m.centred), w.row, row, x0 + w.col);
+	});
+}
+
 /* `Across` for R images in the innermost pass, or any number (0).
  *
  * What is asked at run time, the way each number is stored, is asked outside the loops over the frequencies, and
@@ -1065,6 +1176,21 @@ __global__ MRLANG_ANY_REGISTERS(Op, L) void any_strided_kernel(Geom m, L l, cons
 			__syncthreads();
 
 		strided_block(m, l, table, ops.item(blockIdx.z + (size_t)c * ops.items), 0 != fwd, T, reinterpret_cast<cplx*>(smem),
+				blockIdx.x, blockIdx.y, threadIdx.x, blockDim.x);
+	}
+}
+
+template <class Op, class L>
+__global__ MRLANG_ANY_REGISTERS(Weighing, L) void any_round_kernel(Geom m, L l, const cplx* table, Many<Op> ops, unsigned T)
+{
+	extern __shared__ __align__(16) unsigned char smem[];
+
+	for (unsigned c = 0; c < ops.coils; c++) {
+
+		if (c > 0)
+			__syncthreads();
+
+		any_round_block(m, l, table, ops.item(blockIdx.z + (size_t)c * ops.items), T, reinterpret_cast<cplx*>(smem),
 				blockIdx.x, blockIdx.y, threadIdx.x, blockDim.x);
 	}
 }
@@ -1347,6 +1473,25 @@ bool launch_any_strided(const Geom& m, L l, const Many<Op>& ops, cudaStream_t st
 }
 
 template <class Op, class L>
+bool launch_any_round(const Geom& m, L l, const Many<Op>& ops, cudaStream_t stream, size_t rows)
+{
+	static const Room room = room_of(any_round_kernel<Op, L>);
+	const size_t many = rows * ops.items;
+	const Launch b(MRLANG_WHO, { l.P, m.nx, many, m.S_in, m.n_in, m.n_out, ops.coils }, PASS_STRIDED, l.P, 1, m.nx * many, room, stream);
+	const unsigned T = b.lines;
+	const cplx* table = twiddles(l.P);
+
+	if ((0 == T) || (nullptr == table))
+		return false;
+
+	l.bare = tune().bare;
+
+	const dim3 grid((unsigned)((m.nx + T - 1) / T), (unsigned)rows, ops.items);
+	any_round_kernel<Op, L><<<grid, b.threads, shared_of(l.P, T), stream>>>(m, l, table, ops, T);
+	return true;
+}
+
+template <class Op, class L>
 bool launch_any_row(size_t rows, size_t plane, L l, const Many<Op>& ops, cudaStream_t stream, bool fwd, unsigned centred)
 {
 	static const Room room = room_of(any_row_kernel<Op, L>);
@@ -1458,6 +1603,7 @@ bool launch_any_turn(const Cube& m, const Many<Weighing>& ops, cplx* grid, ptrdi
 
 #define MRLANG_KIND_any_strided(OP, L) template bool mrlang_lines::launch_any_strided<OP, mrlang_lines::L>(const mrlang_lines::Geom&, mrlang_lines::L, const mrlang_lines::Many<OP>&, cudaStream_t, size_t, bool);
 #define MRLANG_KIND_any_row(OP, L) template bool mrlang_lines::launch_any_row<OP, mrlang_lines::L>(size_t, size_t, mrlang_lines::L, const mrlang_lines::Many<OP>&, cudaStream_t, bool, unsigned);
+#define MRLANG_KIND_any_round(OP, L) template bool mrlang_lines::launch_any_round<OP, mrlang_lines::L>(const mrlang_lines::Geom&, mrlang_lines::L, const mrlang_lines::Many<OP>&, cudaStream_t, size_t);
 #define MRLANG_KIND_any_inner(OP, L) template bool mrlang_lines::launch_any_inner<OP, mrlang_lines::L>(mrlang_lines::cplx*, ptrdiff_t, size_t, size_t, mrlang_lines::L, const mrlang_lines::Outer&, const mrlang_lines::Many<OP>&, cudaStream_t);
 #define MRLANG_KIND_any_mixed(OP, L) template bool mrlang_lines::launch_any_mixed<OP, mrlang_lines::L>(mrlang_lines::cplx*, ptrdiff_t, size_t, size_t, unsigned, size_t, mrlang_lines::L, const mrlang_lines::Outer&, const mrlang_lines::Many<OP>&, cudaStream_t);
 

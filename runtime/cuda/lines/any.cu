@@ -17,6 +17,8 @@ MRLANG_KINDS(mixed, mrlang_lines::Across)
 MRLANG_KINDS(any_strided, mrlang_lines::AnyLine<0>)
 MRLANG_KINDS(any_strided, mrlang_lines::AnyLine<1>)
 MRLANG_KINDS(any_row, mrlang_lines::AnyLine<2>)
+MRLANG_KINDS(any_round, mrlang_lines::AnyRound<0>)
+MRLANG_KINDS(any_round, mrlang_lines::AnyRound<1>)
 MRLANG_KINDS(any_inner, mrlang_lines::Crossing)
 MRLANG_KINDS(any_inner, mrlang_lines::Weighing)
 MRLANG_KINDS(any_mixed, mrlang_lines::Mixed<0>)
@@ -924,6 +926,54 @@ static bool from_where_it_lies(const AnyLine<AX>& op, const Geom& m, unsigned P,
 }
 #endif
 
+#ifdef MRLANG_LINES_LIBRARY
+/* A transform along an outer axis, weights, and the one back: some columns of a row at a time, as
+ * they lie, in a thread's cache. */
+template <int AX>
+static bool round_trip(const AnyLine<AX>& op, const List& middle, const Geom& m, unsigned P, size_t rows)
+{
+	const size_t T = std::min(m.nx, std::max((size_t)16, (size_t)65536 / P / 8 * 8)), across = (m.nx + T - 1) / T;
+
+	over_threads(rows * across, [&](size_t begin, size_t end) {
+
+		std::vector<cplx> tile(T * P);
+
+		for (size_t u = begin; u < end; u++) {
+
+			const size_t by = u / across, x0 = (u % across) * T, wide = std::min(m.nx - x0, T), first = x0 + by * m.O_in;
+			const int64_t shape[2] = { (int64_t)P, (int64_t)wide }, strides[2] = { (int64_t)T, 1 };
+			const auto sign = [&](cplx* row, unsigned j) {
+
+				if (m.centred && (0 != (j & 1)))
+					for (size_t c = 0; c < wide; c++)
+						row[c] = cscale(row[c], -1.f);
+			};
+
+			for (unsigned j = 0; j < P; j++) {
+
+				op.load_many(first + j * m.S_in, wide, tile.data() + j * T);
+				sign(tile.data() + j * T, j);
+			}
+
+			mrlang_cpu_fft_strided_f32(tile.data(), 2, shape, strides, 1, 1, 1., 1);
+
+			for (unsigned j = 0; j < P; j++)
+				weigh(middle, 0, (0 == AX) ? j : (unsigned)by, (0 == AX) ? (unsigned)by : j, (unsigned)x0, tile.data() + j * T, wide);
+
+			mrlang_cpu_fft_strided_f32(tile.data(), 2, shape, strides, 1, 0, 1., 1);
+
+			for (unsigned j = 0; j < P; j++) {
+
+				sign(tile.data() + j * T, j);
+				op.store_many(first + j * m.S_in, wide, tile.data() + j * T);
+			}
+		}
+	});
+
+	return true;
+}
+#endif
+
 struct Any {
 
 	std::vector<compose::Factor> factors;
@@ -1181,6 +1231,41 @@ struct Any {
 					     : strided(AnyLine<1>{ side[0], side[1], d1, d2, scale, 0 }, d[0]);
 		}
 
+		if (compose::Pass::ROUND == p.kind) {
+
+			const unsigned P = (unsigned)p.length;
+			size_t d[3] = { (size_t)p.in[0], (size_t)p.in[1], (size_t)p.in[2] };
+			Length l;
+			List middle, beyond;
+
+			d[p.axis] = P;
+
+			if (!length_of(P, &l) || !list(p.middle, &middle) || !list(next.middle, &beyond))
+				return false;
+
+			const unsigned d1 = (unsigned)d[1], d2 = (unsigned)d[2];
+			const size_t S = (0 == p.axis) ? d[1] * d[2] : d[2], O = (0 == p.axis) ? d[2] : (size_t)P * d[2];
+			const Geom m = { d[2], S, O, S, O, (unsigned)(p.from + p.in[p.axis]), (unsigned)(p.to + p.out[p.axis]), 0u, 0u, p.centred ? 1u : 0u };
+			const auto round = [&](auto line, size_t rows) {
+#ifdef MRLANG_LINES_LIBRARY
+				return round_trip(line, middle, m, P, rows);
+#else
+				using Op = AnyRound<decltype(line)::axis>;
+
+				Weighing weights{ middle, {}, { 1.f, 0.f }, 0 }, others = weights;	/* the scale is the store's */
+
+				others.w = beyond;
+
+				const auto ops = many(Op{ line, weights }, Op{ { other[0], other[1], d1, d2, scale, 0 }, others }, beside);
+
+				return by_length(l, [&](auto l) { return launch_any_round(m, l, ops, s, rows); });
+#endif
+			};
+
+			return (0 == p.axis) ? round(AnyLine<0>{ side[0], side[1], d1, d2, scale, 0 }, d[1])
+					     : round(AnyLine<1>{ side[0], side[1], d1, d2, scale, 0 }, d[0]);
+		}
+
 #ifdef MRLANG_LINES_CUBE
 		if ((compose::Pass::SIDE == p.kind) || (compose::Pass::TURN == p.kind)) {
 
@@ -1406,9 +1491,6 @@ struct Any {
 			return items;
 		};
 
-		if (0 == plan.work)
-			return;
-
 		/* Only passes that fold gain from more items at once.  Else a strip is as wide as the
 		 * cache allows, so that more of what lies in a row is read in a row. */
 		bool folds = false;
@@ -1416,19 +1498,29 @@ struct Any {
 		for (const compose::Pass& p : plan.parts[0].passes)
 			folds = folds || compose::detail::Maker::picks(p.kind);
 
+		/* Passes that keep nothing between them read and write what the others do: coils of
+		 * an image that a cache then holds. */
+		const auto size = [](const compose::Triple& n) { return n[0] * n[1] * n[2]; };
+		const int64_t kept = (plan.work > 0) ? plan.work : (folds || (plan.parts.size() < 2)) ? 0 : size(plan.input) + size(plan.output);
+
+		if (0 == kept)
+			return;
+
 		const int64_t together = folds ? most(compose::groups(plan, (int64_t)plan.parts.size())) : 1;
 		const int64_t part = folds ? 4 : 1;
-		int64_t held = together * plan.work, many = 1;
+		/* Of such passes all threads end together. */
+		const int64_t wanted = ((plan.work > 0) ? 2 : 1) * threads;
+		int64_t held = together * kept, many = 1;
 		compose::Strip cut;
 
 		for (int d = 0; d < 3; d++) {
 
-			const int64_t of = compose::detail::unmixed(plan, d), least = (2 == d) ? MRLANG_LINES_RUN : 1;
+			const int64_t of = compose::detail::unmixed(plan, d), least = (2 != d) ? 1 : (plan.work > 0) ? MRLANG_LINES_RUN : 16;
 
-			if ((of <= least) || ((((2 == d) ? 1 : part) * held <= fits) && (many >= 2 * threads)))
+			if ((of <= least) || ((((2 == d) ? 1 : part) * held <= fits) && (many >= wanted)))
 				continue;
 
-			const int64_t n = std::max(least, std::min(of * fits / part / held, of * many / (2 * threads)) / least * least);
+			const int64_t n = std::max(least, std::min(of * fits / part / held, of * many / wanted) / least * least);
 
 			cut.of[d] = of;
 			cut.n[d] = n;
@@ -1436,9 +1528,9 @@ struct Any {
 			held = held / of * n;
 		}
 
-		const int64_t one = std::max(cut.held(plan.work), (int64_t)1);
+		const int64_t one = std::max(cut.held(kept), (int64_t)1);
 
-		if ((many < 2 * threads) || (one > fits))
+		if ((many < wanted) || (one > fits))
 			return;
 
 		strip = cut;

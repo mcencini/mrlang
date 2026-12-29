@@ -1,35 +1,26 @@
 """Regression with kernels (PERK), against its sums written in PyTorch."""
 
-import ctypes
 import math
 
-import card_on_host
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _perk, tools
-from mrlang._runtime import perk_library
+from equations_on_host import card  # noqa: F401
+from mrlang import _formula, tools
+from mrlang._runtime import formula_library
 
 pytestmark = pytest.mark.skipif(
-    perk_library("cpu") is None, reason="the module is not built"
+    formula_library("cpu") is None, reason="the module is not built"
 )
 WHERE = ["cpu", "card on host"] + ["cuda"] * torch.cuda.is_available()
-
-
-@pytest.fixture(scope="module")
-def card(tmp_path_factory):
-    if card_on_host.COMPILER is None or not card_on_host.RUNTIME.is_dir():
-        pytest.skip("no g++, or no C++ sources")
-    run = card_on_host.build("perk", tmp_path_factory.mktemp("perk"))
-    run.argtypes, run.restype = [ctypes.c_void_p] * 2, ctypes.c_int64
-    return lambda problem: run(problem, None)
 
 
 @pytest.fixture(params=WHERE)
 def device(request, monkeypatch):
     if request.param == "card on host":
         run = request.getfixturevalue("card")
-        monkeypatch.setattr(_perk, "_launch", lambda device: run)
+        monkeypatch.setattr(_formula, "_start", lambda kind: run)
+        monkeypatch.setattr(_formula, "_by_input", lambda device: True)
         return torch.device("cpu")
     return torch.device(request.param)
 
@@ -50,9 +41,8 @@ def draws(count, K, turning, seed=0):
 
 def plain(train, s, known):
     """The same for ``(voxels, K)``, in double precision."""
-    made = {n: a.double().cpu() for n, a in next(iter(train._made.values())).items()}
-    main = made["mean"]
-    main = torch.view_as_complex(main) if train.complex else main
+    made = train._made
+    main = made["main"]
     n = torch.linalg.vector_norm(s, dim=1)
     c = s @ main.conj().to(s)
     p = c / c.abs()

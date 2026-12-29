@@ -85,10 +85,129 @@ template <class F> MRLANG_HD Lanes each(Lanes a, Lanes b, F f) {
   return to;
 }
 
+/// sin(2 pi u) for |u| <= 1/4, by its series.
+MRLANG_HD Lanes of_quarter(Lanes u) {
+  const Lanes z = 6.283185307179586f * u, w = z * z;
+  Lanes s = -2.5052108e-08f + 1.6059044e-10f * w;
+  s = 2.7557319e-06f + s * w;
+  s = -1.9841270e-04f + s * w;
+  s = 8.3333333e-03f + s * w;
+  s = -1.6666667e-01f + s * w;
+  return z + z * w * s;
+}
+
+MRLANG_HD Lanes size_of(Lanes x) { return x < 0.f ? -x : x; }
+
+/// The function of a table (`Shape`) in `value`, and in `slope` its derivative.
+template <int SHAPE, bool VALUE, bool SLOPE>
+MRLANG_HD void shaped(Lanes x, Lanes &value, Lanes &slope) {
+  if constexpr (SHAPE == COSINE) {
+    // Without the whole turns, from -1/2 to 1/2: exact, as the angle is in turns.
+    const Lanes near = x + (x > 0.f ? all(.5f) : all(-.5f));
+    const Lanes t = x - __builtin_convertvector(__builtin_convertvector(near, Ints), Lanes);
+    if constexpr (VALUE)
+      value = of_quarter(.25f - size_of(t));
+    if constexpr (SLOPE) {
+      const Lanes a = .25f - size_of(size_of(t) - .25f);
+      slope = 6.283185307179586f * of_quarter(t < 0.f ? a : -a);
+    }
+  } else if constexpr (SHAPE == HYPERBOLIC) {
+    value = 1.f - 2.f / (exponential(2.f * x) + 1.f);
+    slope = 1.f - value * value;
+  } else if constexpr (SHAPE == EXPONENTIAL) {
+    value = slope = exponential(x);
+  } else {
+    value = x > 0.f ? x : all(0.f), slope = x > 0.f ? all(1.f) : all(0.f);
+  }
+}
+
+/// Lanes that sums over a table keep for `side` registers of voxels.
+int64_t held_by(const Table &q) { return 4 * 2 * int64_t(q.inputs + q.outputs); }
+
+/// A step with a table for S registers of voxels, row after row (`Kind`): `x` and what
+/// lies behind it, `apart` between numbers, to `to`.
+template <int SHAPE, int KIND, bool ALSO_VALUES, int S>
+void rows(const Table &q, const Step &step, const Lanes *x, Lanes *to, int apart, Lanes *held) {
+  constexpr bool VALUE = KIND == VALUES || ALSO_VALUES;
+  const int D = q.inputs, P = q.outputs, more = KIND == FORTH ? D : KIND == BACK ? P : 0;
+  const int first = KIND == BACK ? D : P, out = first + (ALSO_VALUES ? P : 0);
+  Lanes *const in = held, *const other = in + D * S, *const sum = other + more * S;
+  Lanes *const y = KIND == VALUES ? sum : sum + first * S;
+  const int few = step.few;
+  Range wanted{0, step.few};
+  if constexpr (ALSO_VALUES)
+    std::memcpy(&wanted, &step.k, sizeof wanted);
+  for (int d = 0; d < D + more; ++d)
+    for (int s = 0; s < S; ++s)
+      in[d * S + s] = x[int64_t(d) * apart + s];
+  for (int i = 0; i < out * S; ++i)
+    sum[i] = Lanes{};
+  for (int64_t f = 0; f < q.rows; ++f) {
+    const float *const t = q.turns + f * q.turns_row, *const w = q.weight + f * q.weight_row;
+    Lanes angle[S], by[S] = {};
+    for (int s = 0; s < S; ++s)
+      angle[s] = all(q.shift[f]);
+    for (int64_t d = 0; d < D; ++d)
+      for (int s = 0; s < S; ++s)
+        angle[s] += t[d * q.turns_input] * in[d * S + s];
+    for (int64_t d = 0; KIND == FORTH && d < D; ++d)
+      for (int s = 0; s < S; ++s)
+        by[s] += t[d * q.turns_input] * other[d * S + s];
+    for (int64_t p = 0; KIND == BACK && p < P; ++p)
+      for (int s = 0; s < S; ++s)
+        by[s] += w[p * q.weight_output] * other[p * S + s];
+    for (int s = 0; s < S; ++s) {
+      Lanes slope;
+      shaped<SHAPE, VALUE, KIND != VALUES>(angle[s], angle[s], slope);
+      if constexpr (KIND != VALUES)
+        by[s] *= slope;
+    }
+    for (int64_t p = wanted.from; VALUE && p < wanted.to; ++p)
+      for (int s = 0; s < S; ++s)
+        y[p * S + s] += w[p * q.weight_output] * angle[s];
+    for (int64_t p = 0; KIND == FORTH && p < few; ++p)
+      for (int s = 0; s < S; ++s)
+        sum[p * S + s] += w[p * q.weight_output] * by[s];
+    for (int64_t d = 0; KIND == BACK && d < few; ++d)
+      for (int s = 0; s < S; ++s)
+        sum[d * S + s] += t[d * q.turns_input] * by[s];
+  }
+  for (int p = 0; p < out; ++p)
+    for (int s = 0; s < S; ++s)
+      to[int64_t(p) * apart + s] = sum[p * S + s];
+}
+
+template <int SHAPE, int KIND, bool ALSO_VALUES>
+void rows(const Table &q, const Step &step, const Lanes *x, Lanes *to, int side, int apart,
+          Lanes *held) {
+  int i = 0;
+  for (; i + 4 <= side; i += 4)
+    rows<SHAPE, KIND, ALSO_VALUES, 4>(q, step, x + i, to + i, apart, held);
+  for (; i + 2 <= side; i += 2)
+    rows<SHAPE, KIND, ALSO_VALUES, 2>(q, step, x + i, to + i, apart, held);
+  if (i < side)
+    rows<SHAPE, KIND, ALSO_VALUES, 1>(q, step, x + i, to + i, apart, held);
+}
+
+template <int SHAPE>
+void rows(const Table &q, const Step &step, const Lanes *x, Lanes *to, int side, int apart,
+          Lanes *held) {
+  switch (step.c) {
+  case VALUES: return rows<SHAPE, VALUES, false>(q, step, x, to, side, apart, held);
+  case FORTH: return rows<SHAPE, FORTH, false>(q, step, x, to, side, apart, held);
+  case BACK: return rows<SHAPE, BACK, false>(q, step, x, to, side, apart, held);
+  case FORTH | ALSO: return rows<SHAPE, FORTH, true>(q, step, x, to, side, apart, held);
+  default: return rows<SHAPE, BACK, true>(q, step, x, to, side, apart, held);
+  }
+}
+
 /// Voxels that a program works on at a time.
 int voxels(const Program &p) {
   const int n = CACHE / (4 * std::max(p.registers, 1)) / LEAST * LEAST;
-  return std::min(MOST, std::max(LEAST, n));
+  // The rows of a table want four registers of voxels, and take most of the time.
+  const bool rows = std::any_of(p.steps.begin(), p.steps.end(),
+                                [](const Step &s) { return s.op == ROWS; });
+  return std::min(MOST, std::max(rows ? std::max(LEAST, 4 * LANES) : LEAST, n));
 }
 
 struct Run {
@@ -96,16 +215,12 @@ struct Run {
   const Task &t;
   const int64_t n[4], width; // voxels, and those between two registers
 
-  const Array &of(const Port &port) const {
-    return port.array < KNOWN ? t.arrays[port.array] : t.known[port.array - KNOWN];
-  }
-
   /// `count` voxels of the last axis, the first of them at `at`.
-  void block(const int64_t (&at)[4], int count, Lanes *room) const {
+  void block(const int64_t (&at)[4], int count, Lanes *room, Lanes *held) const {
     const int side = (count + LANES - 1) / LANES, apart = int(width / LANES);
     const auto r = [&](int i) { return room + size_t(i) * apart; };
     const auto place = [&](const Port &port, int64_t &stride) {
-      const Array &a = of(port);
+      const Array &a = t.of(port);
       stride = a.strides[3];
       return a.data + port.item * a.item + port.part * a.part + at[0] * a.strides[0] +
              at[1] * a.strides[1] + at[2] * a.strides[2] + at[3] * a.strides[3];
@@ -139,7 +254,7 @@ struct Run {
         int64_t by;
         float *const into = place(port, by);
         const float *const from = reinterpret_cast<const float *>(a);
-        if (of(port).adds)
+        if (t.of(port).adds)
           for (int i = 0; i < count; ++i)
             into[i * by] += from[i];
         else
@@ -162,6 +277,7 @@ struct Run {
       case KDIV: EACH(k / a[i]);
       case FMA: EACH(a[i] * b[i] + c[i]);
       case FMAK: EACH(a[i] * k + c[i]);
+      case FNMA: EACH(c[i] - a[i] * b[i]);
       case EXP: EACH(exponential(a[i]));
       case LOG: EACH(logarithm(a[i]));
       case ABS: EACH(a[i] < 0.f ? -a[i] : a[i]);
@@ -190,6 +306,16 @@ struct Run {
           into[i] = std::sqrt(from[i]);
         break;
       }
+      case ROWS: {
+        const Table &q = t.tables[s.b];
+        switch (q.shape) {
+        case COSINE: rows<COSINE>(q, s, a, to, side, apart, held); break;
+        case HYPERBOLIC: rows<HYPERBOLIC>(q, s, a, to, side, apart, held); break;
+        case EXPONENTIAL: rows<EXPONENTIAL>(q, s, a, to, side, apart, held); break;
+        default: rows<POSITIVE>(q, s, a, to, side, apart, held);
+        }
+        break;
+      }
       case FLOOR: EACH(each(a[i], a[i], [](float x, float) { return std::floor(x); }));
       case TANH: EACH(each(a[i], a[i], [](float x, float) { return std::tanh(x); }));
       case ERF: EACH(each(a[i], a[i], [](float x, float) { return std::erf(x); }));
@@ -202,16 +328,21 @@ struct Run {
 
   void all_of_them() const {
     const int64_t rows = n[0] * n[1] * n[2], parts = (n[3] + width - 1) / width;
+    int64_t more = 0;
+    for (const Step &s : p.steps)
+      if (s.op == ROWS)
+        more = std::max(more, held_by(t.tables[s.b]) * LANES);
 #pragma omp parallel if (rows * parts > 1)
     {
-      std::vector<float> held((size_t(p.registers) + 1) * width + LANES);
+      const size_t all = (size_t(p.registers) + 1) * width;
+      std::vector<float> held(all + more + LANES);
       const size_t off = reinterpret_cast<uintptr_t>(held.data()) / 4 % LANES;
       Lanes *const room = reinterpret_cast<Lanes *>(held.data() + (off ? LANES - off : 0));
 #pragma omp for schedule(static)
       for (int64_t i = 0; i < rows * parts; ++i) {
         const int64_t row = i / parts, x = i % parts * width;
         const int64_t at[4] = {row / (n[1] * n[2]), row / n[2] % n[1], row % n[2], x};
-        block(at, int(std::min(width, n[3] - x)), room);
+        block(at, int(std::min(width, n[3] - x)), room, room + all / LANES);
       }
     }
   }
@@ -221,15 +352,16 @@ struct Run {
 
 extern "C" {
 
-/// A program for the contrasts [first, first + images) of an equation, or null.  Given back
-/// by `mrlang_cpu_formula_drop`.
+/// A program for the contrasts [first, first + images) of an equation, or null.  `parts`,
+/// `sizes` and `lists` are the Writer's.  Given back by `mrlang_cpu_formula_drop`.
 MRLANG_EXPORT void *mrlang_cpu_formula_write(const void *nodes, int64_t count,
                                              const int32_t *outputs, int64_t contrasts,
                                              int64_t unknowns, int64_t what, int64_t first,
-                                             int64_t images) {
+                                             int64_t images, int64_t parts,
+                                             const int32_t *sizes, const int32_t *lists) {
   auto made = std::make_unique<Program>();
   Writer writer(static_cast<const Node *>(nodes), int(count), outputs, int(contrasts),
-                int(unknowns));
+                int(unknowns), int(parts), sizes, lists);
   return writer.write(int(what), int(first), int(images), *made) ? made.release() : nullptr;
 }
 
