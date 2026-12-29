@@ -58,7 +58,7 @@ __global__ void k_block_transform(Problem p, List a, Shared s, Bases bases, int 
   double slope[List::SLOPES] = {};
   Blocks<true> blocks(p, false);
   const Steps<KIND, TURN | SOFTEN, Blocks<true>> steps(a, s, blocks, slope);
-  float *const matrices = reinterpret_cast<float *>(s.base() + s.matrices);
+  float *const matrices = Shared::there<float>(s.matrices);
   team.each(count, [&](int i) { matrices[i] = bases.f[i]; });
   SHARE_STEPS(a, s);
   for (int64_t b = blockIdx.x; b < p.blocks; b += gridDim.x) {

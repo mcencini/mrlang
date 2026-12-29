@@ -169,21 +169,25 @@ struct Shared {
     bytes = at;
   }
 
-  __device__ __forceinline__ static char *base() { return reinterpret_cast<char *>(scratch); }
+  /// What lies there from byte `at` on.  Every part begins at a whole number of 8 bytes, and only
+  /// where nvcc sees that does it read a complex number at once.
+  template <class T> __device__ __forceinline__ static T *there(size_t at) {
+    return reinterpret_cast<T *>(scratch + at / sizeof(int64_t));
+  }
   /// For matrices with rows of n: the third is behind the first.
   __device__ __forceinline__ Work<float> work(int n) const { return work(n, G, vectors, line); }
   __device__ __forceinline__ static Work<float> work(int n, size_t G, size_t vectors, size_t line) {
     Work<float> w;
-    w.G = reinterpret_cast<cx *>(base() + G);
-    w.V = reinterpret_cast<cx *>(base() + vectors);
-    w.line = reinterpret_cast<float *>(base() + line);
+    w.G = Shared::there<cx>(G);
+    w.V = Shared::there<cx>(vectors);
+    w.line = Shared::there<float>(line);
     w.sums = w.line + 5 * n;
     w.bound = w.sums + n;
     w.more = reinterpret_cast<int *>(w.bound + 2);
     return w;
   }
   __device__ __forceinline__ cx *second(int n) const {
-    return reinterpret_cast<cx *>(base() + G) + n * n;
+    return Shared::there<cx>(G) + n * n;
   }
 };
 
@@ -217,7 +221,7 @@ __device__ __forceinline__ void pair(int e, int &i, int &j) {
 #define SHARE_STEPS(a, s)                                                                          \
   do {                                                                                             \
     for (int i = threadIdx.x; i < (a).count; i += blockDim.x)                                      \
-      reinterpret_cast<Step *>((s).base() + (s).steps)[i] = (a).step[i];                           \
+      Shared::there<Step>((s).steps)[i] = (a).step[i];                           \
     __syncthreads();                                                                               \
   } while (0)
 
@@ -235,15 +239,15 @@ template <int KIND, int DOES, class Where> struct Steps {
   __device__ __forceinline__ Steps(const List &a, const Shared &s, const Where &where,
                                    double *slope)
       : K(a.K), L(a.L), V(a.V), count(a.count), s(s), where(where), slope(slope), team(),
-        step(reinterpret_cast<const Step *>(s.base() + s.steps)) {}
+        step(Shared::there<const Step>(s.steps)) {}
 
   /// The piece of the array, and that of what a derivative is along.
-  __device__ __forceinline__ cx *X() const { return reinterpret_cast<cx *>(s.base() + s.held); }
+  __device__ __forceinline__ cx *X() const { return Shared::there<cx>(s.held); }
   __device__ __forceinline__ cx *D() const { return X() + size(); }
   __device__ __forceinline__ int size() const { return K * s.deep * s.wide; }
   /// Sums over the joint entries where they come one at a time; then the weights.
   __device__ __forceinline__ float *sums(int field) const {
-    return reinterpret_cast<float *>(s.base() + s.sums) + field * K * V;
+    return Shared::there<float>(s.sums) + field * K * V;
   }
   __device__ __forceinline__ View view(int i) const {
     return View{K, s.deep, s.wide, i < 0 || step[i].along_L};
@@ -256,7 +260,7 @@ template <int KIND, int DOES, class Where> struct Steps {
     return is(i, LOWER) || (is(i, SOFTEN) && s.deep < L);
   }
   __device__ __forceinline__ const cx *matrix(int at, const cx *under_way) const {
-    return at < 0 ? under_way : reinterpret_cast<const cx *>(s.base() + at);
+    return at < 0 ? under_way : Shared::there<const cx>(at);
   }
   __device__ __forceinline__ const cx *S(int i, int n) const {
     return matrix(step[i].S, s.work(n).G);
@@ -272,8 +276,11 @@ template <int KIND, int DOES, class Where> struct Steps {
 
   /// f(e, patch, joint entry, voxel) for every entry held.
   template <class F> __device__ __forceinline__ void entries(F f) const {
-    team.each(size(),
-              [&](int e) { f(e, e / (s.deep * s.wide), e / s.wide % s.deep, e % s.wide); });
+    // A division takes some 15 instructions, a product of the sums that follow 9.
+    team.each(size(), [&](int e) {
+      const int row = e / s.wide, k = K == 1 ? 0 : row / s.deep;
+      f(e, k, row - k * s.deep, e - row * s.wide);
+    });
   }
   /// Joint entries from l on, voxels from v on.
   __device__ __forceinline__ void load(int l, int v, bool x, bool d) const {
@@ -316,24 +323,33 @@ template <int KIND, int DOES, class Where> struct Steps {
   }
 
   /// Entry i of every line along an axis becomes make(i, entry 0, y, z): y in the array where
-  /// `x`, z in that of a derivative where `d`.  Every thread has one in registers while the
-  /// line is replaced.
-  template <class F>
+  /// `x`, z in that of a derivative where `d`.  Every thread has those of HELD lines in registers
+  /// while these are replaced: where lines are short, waiting for one another after each takes
+  /// longer than their products.
+  template <int HELD, class F>
   __device__ __forceinline__ void lines(int side, int stride, bool x, bool d, F make) const {
     const int all = size() / side, at_once = blockDim.x / side;
-    const int mine = threadIdx.x / side, i = threadIdx.x % side;
-    for (int first = 0; first < all; first += at_once) {
-      const int l = first + mine;
-      const bool works = mine < at_once && l < all;
-      const int at = l / stride * stride * side + l % stride;
-      cx y{0.f, 0.f}, z{0.f, 0.f};
-      if (works)
-        make(i, at, y, z);
+    const int mine = threadIdx.x / side, i = threadIdx.x - mine * side;
+    const auto entry = [&](int l) {
+      const int row = l / stride;
+      return row * stride * (side - 1) + l;
+    };
+    for (int first = 0; first < all; first += HELD * at_once) {
+      cx y[HELD], z[HELD];
+      int at[HELD];
+      EVERY(h, 0, HELD) {
+        const int l = first + h * at_once + mine;
+        at[h] = mine < at_once && l < all ? entry(l) : -1;
+        if (at[h] >= 0)
+          make(i, at[h], y[h], z[h]);
+      }
       team.sync();
-      if (works && x)
-        X()[at + i * stride] = y;
-      if (works && along && d)
-        D()[at + i * stride] = z;
+      EVERY(h, 0, HELD) if (at[h] >= 0) {
+        if (x)
+          X()[at[h] + i * stride] = y[h];
+        if (along && d)
+          D()[at[h] + i * stride] = z[h];
+      }
       team.sync();
     }
   }
@@ -343,10 +359,10 @@ template <int KIND, int DOES, class Where> struct Steps {
   __device__ __forceinline__ void apply(int i, bool x, bool d, bool back, bool first) const {
     const Step &q = step[i];
     if (is(i, TURN)) {
-      const float *const M = reinterpret_cast<const float *>(s.base() + s.matrices) + q.matrix;
+      const float *const M = Shared::there<const float>(s.matrices) + q.matrix;
       const int side = q.side, stride = q.stride;
       const bool across = q.back != back;
-      lines(side, stride, x, d, [&](int r, int at, cx &y, cx &z) {
+      lines<4>(side, stride, x, d, [&](int r, int at, cx &y, cx &z) {
         const float *const row = across ? M + r : M + r * side;
         const int next = across ? side : 1;
         if (x)
@@ -358,7 +374,7 @@ template <int KIND, int DOES, class Where> struct Steps {
       const int k = q.along_L ? L : K, n = (k + 1) & ~1;
       const int stride = q.along_L ? s.wide : s.deep * s.wide;
       const cx *const S_ = S(i, n), *const B_ = B(i, n);
-      lines(k, stride, x, d, [&](int r, int at, cx &y, cx &z) {
+      lines<1>(k, stride, x, d, [&](int r, int at, cx &y, cx &z) {
         if (x)
           y = product(k, S_ + r * n, 1, X() + at, stride);
         if (along && d)
@@ -420,10 +436,11 @@ template <int KIND, int DOES, class Where> struct Steps {
                                            bool more) const {
     const int k = u.rows(), n = (k + 1) & ~1, pairs = k * (k + 1) / 2, columns = u.columns();
     const int threads = blockDim.x;
-    int parts = threads / pairs;
-    parts = parts < 1 ? 1 : parts > columns ? columns : parts;
+    // Divisions are left out where they can be: a piece of 16 x 16 has as few products.
+    int parts = threads < 2 * pairs ? 1 : threads / pairs;
+    parts = parts > columns ? columns : parts;
     cx *const G = s.work(n).G, *const Q = s.second(n);
-    cx *const some = reinterpret_cast<cx *>(s.base() + s.parts);
+    cx *const some = Shared::there<cx>(s.parts);
     const auto put = [&](int e, cx sum, cx cross) {
       int i, j;
       pair(e, i, j);
@@ -437,23 +454,28 @@ template <int KIND, int DOES, class Where> struct Steps {
       if (along && d)
         add(Q, cross);
     };
+    const int share = parts == 1 ? columns : (columns + parts - 1) / parts, run = u.run();
+    const int apart = u.step() * k - run; // from the end of a run to the next
     team.each(pairs * parts, [&](int one) {
-      const int e = one / parts;
+      const int e = parts == 1 ? one : one / parts;
       int i, j;
       pair(e, i, j);
       cx sum{0.f, 0.f}, cross{0.f, 0.f};
-      const int share = (columns + parts - 1) / parts, first = one % parts * share;
-      const int end = first + share < columns ? first + share : columns, run = u.run();
-      for (int c = first; c < end;) {
-        const int ahead = u.along_L ? c % run : c, left = run - ahead;
-        const int many = left < end - c ? left : end - c, p = u.at(i, c), q = u.at(j, c);
-        const cx *const y = x + p, *const z = x + q, *const dy = d + p, *const dz = d + q;
+      const int first = parts == 1 ? 0 : (one - e * parts) * share;
+      const int runs = first && u.along_L ? first / run : 0;
+      int left = (first < columns ? columns - first : 0), many = run - (first - runs * run);
+      left = left < share ? left : share;
+      const cx *y = x + i * u.step() + first + runs * apart;
+      const int64_t to_z = (j - i) * u.step();
+      for (; left > 0; many = run) {
+        many = many < left ? many : left;
+        const cx *const z = y + to_z, *const dy = y + (d - x), *const dz = dy + to_z;
         for (int m = 0; m < many; ++m) {
           sum = sum + y[m] * conj(z[m]);
           if (along && d)
             cross = cross + dy[m] * conj(z[m]) + y[m] * conj(dz[m]);
         }
-        c += many;
+        left -= many, y += many + apart;
       }
       if (parts == 1)
         return put(e, sum, cross);
@@ -499,7 +521,7 @@ template <int KIND, int DOES, class Where> struct Steps {
     const auto keep = [&](int at, const cx *from) {
       if (at < 0)
         return;
-      cx *const to = reinterpret_cast<cx *>(s.base() + at);
+      cx *const to = Shared::there<cx>(at);
       team.each(n * n, [&](int e) { to[e] = from[e]; });
       team.sync();
     };
