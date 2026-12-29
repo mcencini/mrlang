@@ -68,11 +68,35 @@ def transfer(pairs, source=1, target=4):
     }
 
 
+def cross_model(pairs, threads):
+    """Compare equal recorded configurations. Draws can have different data."""
+    groups = defaultdict(lambda: defaultdict(list))
+    for fields, times in pairs:
+        key = fields.copy()
+        model = key.pop("device")
+        key.pop("draw")
+        groups[json.dumps(key, sort_keys=True)][model].append(times[threads])
+    repeated = [
+        [statistics.median(samples) for samples in models.values()]
+        for models in groups.values()
+        if len(models) > 1
+    ]
+    return {
+        "configurations": len(repeated),
+        "opposite": sum(min(v) < 1 < max(v) for v in repeated),
+        "opposite_over_5pct": sum(
+            min(v) < 1 / 1.05 and max(v) > 1.05 for v in repeated
+        ),
+    }
+
+
 if __name__ == "__main__":
     path = Path(__file__).with_name("timings-cpu.jsonl.gz")
     with gzip.open(path, "rt", encoding="utf-8") as file:
         data = list(matched(map(json.loads, file)))
     print("1 to 4", transfer(data))
     print("2 to 4", transfer(data, 2))
+    for threads in THREADS:
+        print("across models", threads, cross_model(data, threads))
     for label in sorted({record["case"] for record, _ in data}):
         print(label, transfer(pair for pair in data if pair[0]["case"] == label))

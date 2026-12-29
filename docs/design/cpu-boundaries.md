@@ -61,6 +61,13 @@ This tests the cost of ignoring thread count. Existing wisdom already
 includes the thread count. The comparison ignores memory preferences,
 does not identify the cause of the change and does not measure new plans.
 
+Only 20 configurations appear on multiple models after dropping draw and
+device IDs. At four threads, 9 of 20 have opposite winners on different
+models, 7 with gaps above 5% on both sides. Each CPU contributes its
+median lines/plain ratio per configuration. Matching dimensions and other
+recorded parameters cannot guarantee matching data, builds or libraries.
+Use these as follow-up cases rather than a portability estimate.
+
 ## Native comparison
 
 For a reusable Linux CPU environment use the toolchain and compiler build in
