@@ -115,7 +115,15 @@ def summary(rows, key):
         best_vs_hand=within("vs_hand"),
         worst_rules_loss=max((p["rules_loss"] for p in pools), default=None),
     )
-    for method in ("shared_loss", "ranked", "form", "sequence", "traversal", "spill"):
+    for method in (
+        "shared_loss",
+        "ranked",
+        "reserve",
+        "form",
+        "sequence",
+        "traversal",
+        "spill",
+    ):
         result[method] = within(method)
     for name in ("top1", "top3"):
         result[name] = [sum(p[name][i] <= 0.05 + 1e-14 for p in pools) for i in (1, 0)]

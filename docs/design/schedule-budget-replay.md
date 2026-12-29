@@ -59,7 +59,8 @@ The rules can be unavailable in the handwritten-only or user column.
 “Near-best fits” counts rows with a feasible plan within 5% of the
 unrestricted best. Remove `--table` for JSON. The primary pool is
 `reference_cap`, with `same_rows_unrestricted` for paired comparison.
-The JSON retains all other complete timings under `unrestricted`.
+The `one_percent` column allows 1% above the same reference, rounded
+down to whole bytes. The JSON retains all other complete timings under `unrestricted`.
 The original `limited`, `cap_bytes`, `near_best_fits` and `no_fit` fields
 continue to describe the stricter handwritten-only test.
 
