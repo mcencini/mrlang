@@ -2882,7 +2882,9 @@ struct Any {
 
 		by_lines(&to->mid, there.axis, planes);
 
-		to->scale = cmul(cmul(a, b), cplx{ row.scale[0], row.scale[1] });
+		const auto times = [](cplx x, cplx y) { return cplx{ x.x * y.x - x.y * y.y, x.x * y.y + x.y * y.x }; };
+
+		to->scale = times(times(a, b), { row.scale[0], row.scale[1] });
 		to->adds = keep ? 1 : 0;
 		to->planes = (unsigned)slabs(planes, there);
 		return true;
