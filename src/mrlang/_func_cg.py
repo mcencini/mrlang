@@ -15,10 +15,10 @@ def transformed(normal, b, lam, *, iters, tol, check):
     if (
         not isinstance(normal, LinearOperator)
         or b.device.type != "cpu"
-        or b.dtype != torch.complex64
+        or b.dtype not in (torch.float32, torch.complex64)
     ):
         raise NotImplementedError(
-            "torch.func CG requires a complex64 CPU linear system"
+            "torch.func CG requires a float32 or complex64 CPU right hand side and linear operator"
         )
     if isinstance(lam, torch.Tensor):
         if lam.ndim or not lam.is_floating_point() or lam.device != b.device:
@@ -60,7 +60,8 @@ class _Solve(torch.autograd.Function):
 
     @staticmethod
     def setup_context(ctx, inputs, output):
-        _, shift, ctx.normal, ctx.evaluate, ctx.settings, *weights = inputs
+        b, shift, ctx.normal, ctx.evaluate, ctx.settings, *weights = inputs
+        ctx.real_rhs = not b.is_complex()
         ctx.save_for_forward(output, shift, *weights)
         ctx.save_for_backward(output, shift, *weights)
 
@@ -72,7 +73,14 @@ class _Solve(torch.autograd.Function):
         if weights:
             _, pull = torch.func.vjp(lambda *v: ctx.evaluate(x, v), *weights)
             partials = pull(-w)
-        return w, -(w.conj() * x).real.sum().to(shift), None, None, None, *partials
+        return (
+            w.real if ctx.real_rhs else w,
+            -(w.conj() * x).real.sum().to(shift),
+            None,
+            None,
+            None,
+            *partials,
+        )
 
     @staticmethod
     def jvp(ctx, db, ds, _normal, _evaluate, _settings, *dw):
