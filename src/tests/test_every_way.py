@@ -42,7 +42,7 @@ from test_random_products import KINDS, Draw, _at_an_edge
 FIRST, LAST = map(int, os.environ.get("MRLANG_WAYS", "0:10").split(":"))
 NAMES = [n for n in os.environ.get("MRLANG_NAMES", "").split(",") if n]
 PROCESSOR = {"strips", "thin", "coils", "slabs", "folds", "parts", "passes"}
-CARD = {"planes", "launches", "images"}
+CARD = {"planes", "turned", "launches", "images"}
 
 pytestmark = pytest.mark.skipif(card_on_host.COMPILER is None, reason="no g++")
 
@@ -99,6 +99,15 @@ FAMILIES = {
     "kernels": kernels,
 }
 ASKED = [f for f in os.environ.get("MRLANG_FAMILIES", "").split(",") if f]
+
+
+@pytest.fixture(scope="module", autouse=True)
+def few_threads():
+    """With more of them these small products give no slabs."""
+    before = torch.get_num_threads()
+    torch.set_num_threads(min(before, 4))
+    yield
+    torch.set_num_threads(before)
 
 
 @pytest.fixture(scope="module", params=["processor", "card"])

@@ -915,7 +915,7 @@ def test_the_last_transform_writes_the_zeros_too(seed, axis, d, library, monkeyp
 @pytest.mark.parametrize(
     "last",
     [
-        *("lines", "planes", "round", "volume"),
+        *("lines", "planes", "round", "volume", "turned"),
         *(f"short {n}" for n in ("lines", "round", "volume")),
     ],
 )
@@ -932,11 +932,15 @@ def test_the_last_store_has_a_solvers_sums(last, coils, library, monkeypatch):
     short, last = "short" in last, last.split()[-1]
     whole = (12, 128, 6) if short else (12, 128, 18)
     grid = whole if last == "volume" else (4, 4, 10) if short else (6, 8, 10)
-    axes = {"round": (2,), "volume": (1, 2, 3)}.get(last, (1, 3))
+    axes = {"round": (2,), "volume": (1, 2, 3), "turned": (1, 2)}.get(last, (1, 3))
     maps = mr.Coils(cplx(coils, *grid), grid)
     F, W = FFT((coils, *grid), axes), Multiply(cplx(*grid), (coils, *grid))
     op = _Compose([maps.H, F.H, W, F, maps], simple=True)
-    made = _composed.composed(op, torch.device("cpu"))
+    way = None
+    if last == "turned":  # a plane's sums go with the way back to where it belongs
+        ways = _composed.ways(op, torch.device("cpu"), lacking=False)
+        way = next(n for n in ways if n.endswith("turned 8"))
+    made = _composed.composed(op, torch.device("cpu"), way)
     assert made.passes == coils * (1 if last == "round" else 3)
     _card_is(lib, 4 if last == "planes" else 2)  # half full, or too few blocks for it
     p, lam, rho, times = cplx(*grid), 0.3, 0.7, (1.0, 0.5, 2.0)
@@ -1717,6 +1721,49 @@ def test_a_transform_takes_samples_at_some_places_only(library, monkeypatch):
     assert min(writes, loads, lists) > 20
 
 
+@pytest.mark.parametrize("k", [1, 2])
+def test_a_place_of_the_grid_finds_its_samples(k, library, monkeypatch):
+    """A store by the grid's places counts instead of reading a list where every place
+    has one sample, in whatever order: not where one has two, or none, though there are
+    as many samples as places, or never two at one."""
+    lib, _, _ = library
+    monkeypatch.setattr(_composed, "_library", lambda device: _composed._entries(lib))
+    g = torch.Generator().manual_seed(k)
+    cplx = functools.partial(torch.randn, dtype=torch.complex64, generator=g)
+    for shape in ((2, 6, 4, 5), (1, 4, 12, 3)):
+        size = math.prod(shape[1 : 1 + k])
+        mixed = torch.randperm(size, generator=g)
+        twice = torch.cat([mixed, mixed[:1]])
+        instead = torch.cat([mixed[:-1], mixed[:1]])
+        padded = torch.where(torch.arange(size) == 1, -1, mixed)
+        kinds = {
+            "in order": torch.arange(size),
+            "mixed": mixed,
+            "one twice": twice,
+            "one twice, one never": instead,
+            "one never": mixed[:-1],
+            "padded": padded,
+            "padded beside all": torch.cat([mixed, torch.tensor([-1])]),
+        }
+        for kind, place in kinds.items():
+            for axes in ((1,), (1, 2)):
+                factors = [
+                    mr.Coils(cplx(*shape), shape[1:]),
+                    FFT(shape, axes, centered=k == 1),
+                    _rows(place, shape, k, None),
+                ]
+                op = _Compose(list(reversed(factors)), simple=True)
+                ways = _composed.ways(op, torch.device("cpu"))
+                ran = 0
+                for name, way in ways.items():
+                    if isinstance(way, str):
+                        continue
+                    why = _checked(3, lib, monkeypatch, factors=factors, way=name)
+                    assert why is None, (kind, name)
+                    ran += 1
+                assert ran, (kind, axes)
+
+
 @pytest.mark.parametrize("some", range(4))
 def test_all_coils_of_a_plane_go_in_one_launch(some, library, monkeypatch):
     """What lies between the passes of a plane stays in a card's cache.  A readout
@@ -1789,6 +1836,33 @@ def test_planes_along_the_readout_go_in_one_launch(library, monkeypatch, tmp_pat
         assert _checked(seed, lib, monkeypatch, factors=factors) is None, seed
         together += lib.card_ran_together() > before
     assert together > 12
+
+
+@pytest.mark.parametrize("some", range(2))
+def test_planes_along_the_readout_are_brought_together(some, library, monkeypatch):
+    """Some planes at a time with their weights, one behind the other, and the answer
+    back to where it belongs, added to what is there or not."""
+    lib, many, _ = library
+    if many != 40:
+        pytest.skip("a processor has strips")
+    monkeypatch.setattr(_composed, "_library", lambda device: _composed._entries(lib))
+    card = _choices.Machine(4e11, 2e12, 6e6, 1e12, 1e12, 1e12, 5e-6)
+    ran = collections.Counter()
+    for seed in range(some, 12, 2):
+        factors, _ = _along_the_readout(seed)
+        op = _Compose(list(reversed(factors)), simple=True)
+        _card_is(lib, 6 if seed % 3 == 0 else 2)  # all planes in one slab, or several
+        for name, way in _composed.ways(op, torch.device("cpu"), lacking=False).items():
+            if " / turned" in name:
+                why = _checked(seed, lib, monkeypatch, factors=factors, way=name)
+                assert why is None, (seed, name, why)
+                assert way.seconds(card) > 0
+                ran[name.split(" / ")[-1]] += 1
+    _card_is(lib, 2)
+    assert len(ran) == 4, ran
+    together = _Compose(list(reversed(_planes(0, 8)[0])), simple=True)
+    listed = _composed.ways(together, torch.device("cpu"))
+    assert all(isinstance(w, str) for n, w in listed.items() if "turned" in n)
 
 
 def _groups_along(seed: int) -> list:

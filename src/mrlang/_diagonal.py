@@ -9,11 +9,14 @@ from ._linop import Coils, Diagonal, Multiply, Sampling, _once, as_given
 from ._norms import _squares
 
 
-def shifted(encoding: Multiply, b: torch.Tensor, *, lam: float) -> torch.Tensor:
+def shifted(
+    encoding: Multiply, b: torch.Tensor, *, lam: float, gain: torch.Tensor | None = None
+) -> torch.Tensor:
     """Solve (A* A + lam I) x = b for a pointwise encoding A.
 
     The diagonal of A* A is the squared modulus of each weight,
-    summed over the output coil axis when present. A positive shift
+    summed over the output coil axis when present. Optional real gains
+    multiply the coil maps before squaring. A positive shift
     gives a unique solution even on unsampled entries.
     The inputs are fixed and there is no iterative fallback.
     """
@@ -44,7 +47,24 @@ def shifted(encoding: Multiply, b: torch.Tensor, *, lam: float) -> torch.Tensor:
     ):
         raise ValueError("expected CPU float32 or complex64 inputs")
     components = torch.view_as_real(w) if w.is_complex() else w[..., None]
-    denominator = _squares(components if coils else [components])
+    if gain is None:
+        denominator = _squares(components if coils else [components])
+    else:
+        if (
+            not coils
+            or gain.dtype != torch.float32
+            or gain.device.type != "cpu"
+            or tracked(gain)
+            or gain.ndim != len(encoding.oshape)
+            or gain.shape[0] != encoding.oshape[0]
+            or torch.broadcast_shapes(gain.shape, encoding.oshape) != encoding.oshape
+        ):
+            raise ValueError("need fixed real gains matching coil output")
+        # Scale one coil at a time. Shared maps and gains can vary along
+        # different axes, so their full product could be much larger.
+        denominator = _squares(
+            coil * g[..., None] for coil, g in zip(components, gain, strict=True)
+        )
     if denominator is None:
         raise ValueError("empty diagonal")
     denominator.add_(lam)

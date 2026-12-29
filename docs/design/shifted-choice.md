@@ -42,6 +42,32 @@ for the suitability of a supplied inverse. Unknown requests raise.
 - [Dense Mix](mix-shift.md) gives independent shifted blocks. The
   direct calculation uses local complex128 Cholesky solves with a
   complex64 result and per-vector accuracy checks.
+- For A = B F, where B is one of those local encodings and F is a
+  two-sided unitary FFT or its adjoint, solve (BᴴB + λI)y = F b and
+  return x = Fᴴy. This includes weighted Cartesian sampling with zeros.
+  The reported method is `fft_diagonal` or `fft_mix`. B need not
+  commute with F.
+- For A = F B, the unitary output transform cancels in AᴴA = BᴴB.
+  Use the original right side and report `diagonal` or `mix` with
+  the cancellation in the reason. For example, fully sampled coil
+  imaging gives x = b / (Σᵢ |cᵢ|² + λ) pointwise, including at a
+  zero of every sensitivity map.
+- For A = D F C with coil maps C and a real FP32 `Diagonal` or
+  `Sampling` D, check each FFT axis separately. Where |D| is constant,
+  DᴴD commutes with that transform and it cancels. Where |D| varies,
+  require C to be constant along that axis, including its phase. Move
+  those remaining transforms through C onto the input image, calling
+  their product T. The normal is Tᴴ diag(Σᵢ |dᵢ cᵢ|²) T. Apply T to
+  the right side, solve the shifted diagonal system and apply Tᴴ.
+  Report `diagonal` if every axis cancels and `fft_diagonal` otherwise.
+
+  For example, a partial Cartesian mask varying only along the phase
+  direction allows maps varying only along readout. A masked FFT along
+  the coil axis cannot move onto the input, which has no coil axis.
+  All constancy checks use exact equality and skip broadcast copies.
+  The solve scales one coil at a time. Complex D or simultaneous
+  variation of |D| and C on any FFT axis is outside this rule. All
+  Fourier rules preserve CG settings and check the full original equation.
 - A [verified direct NUFFT pair](auto-cg-probe.md), optionally with
   coil maps, uses CG. Its automatic preconditioner needs a scale
   `top` already available for this same normal. Without the estimate
@@ -65,6 +91,6 @@ A small residual alone does not bound solution error without a
 conditioning estimate.
 
 ```sh
-python -m pytest -q src/tests/test_shifted.py src/tests/test_cg_plan.py \
+python -m pytest -q src/tests/test_shifted.py src/tests/test_shifted_fft.py src/tests/test_cg_plan.py \
     src/tests/test_diagonal_shift.py src/tests/test_mix_solve.py src/tests/test_auto_cg_probe.py
 ```

@@ -1,6 +1,7 @@
 // Decode one group, score the whole batch against it, then fetch original rows
 // only for the successive prefixes needed by each signal.
 #include "dictionary_score.h"
+#include "dictionary_decode.h"
 
 namespace {
 struct Candidate {
@@ -8,23 +9,6 @@ struct Candidate {
   int row;
 };
 
-template <bool BF>
-void decode(const uint16_t *packed, const double *norm, float *rows, int components) {
-  for (int j = 0; j < components; ++j)
-    for (int k = 0; k < GROUP; ++k) {
-      const int i = j * GROUP + k;
-      float value;
-      if constexpr (BF) {
-        const uint32_t bits = uint32_t(packed[i]) << 16;
-        std::memcpy(&value, &bits, sizeof(value));
-      } else {
-        _Float16 half;
-        std::memcpy(&half, packed + i, sizeof(half));
-        value = float(half);
-      }
-      rows[i] = float(double(value) / norm[k]);
-    }
-}
 } // namespace
 
 // Fixture inputs are finite and nonzero. A negative index requests full fallback.
