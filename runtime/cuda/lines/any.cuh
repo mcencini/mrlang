@@ -544,6 +544,9 @@ struct AnyLine {
 #ifdef MRLANG_LINES_LIBRARY
 	void load_many(size_t g, size_t n, cplx* v) const;
 	void store_many(size_t g, size_t n, const cplx* v) const;
+	/* From a place on, times a number `h` on the way. */
+	void load_at(unsigned a, unsigned b, unsigned c, size_t n, cplx* v, float h) const;
+	void store_at(unsigned a, unsigned b, unsigned c, size_t n, const cplx* v, float h) const;
 #endif
 };
 
