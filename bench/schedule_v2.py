@@ -85,9 +85,7 @@ def _rows(rng, sizes, coils, excluded):
         for v in range(2):
             n, c = sizes[v], coils[v]
             choices = [
-                p
-                for p in graph_options(family, v, n, c)
-                if p["graph"] not in excluded
+                p for p in graph_options(family, v, n, c) if p["graph"] not in excluded
             ]
             if not choices:
                 raise ValueError(f"empty graph stratum {family} {v}")
@@ -144,8 +142,7 @@ def manifest(freeze=None, seed=None):
     paired = [
         r
         for r in rows
-        if r["cell"] == "c00"
-        and (r["suite"] == "composition" or r["index"] in LAPTOP)
+        if r["cell"] == "c00" and (r["suite"] == "composition" or r["index"] in LAPTOP)
     ]
     devices, orders = {}, {}
     for device, subset in (("A40", rows), ("RTX4060", paired)):

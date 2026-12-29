@@ -48,7 +48,7 @@ def number(x):
 
 
 def integer(x):
-    return type(x) is int and x >= 0
+    return isinstance(x, int) and not isinstance(x, bool) and x >= 0
 
 
 def names(xs):
