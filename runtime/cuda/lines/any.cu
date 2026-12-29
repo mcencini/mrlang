@@ -1332,7 +1332,7 @@ struct Beside {
 
 	unsigned items, coils;
 	bool one = false;	/* image that all items load */
-	unsigned each = 0;	/* `Twice` */
+	unsigned sets = 1;	/* `Twice` */
 };
 
 template <class Op>
@@ -1340,7 +1340,7 @@ static Many<Op> many(const Op& a, const Op& b, Beside n)
 {
 	Many<Op> all(a, b, n.items, n.coils);
 
-	all.share = n.one ? ((0 != n.each) ? n.each : n.items) : 1;
+	all.one = n.one;
 	return all;
 }
 
@@ -2635,21 +2635,23 @@ struct Any {
 		if (!sides(more.passes[which + (twice ? second : 0)], more, src, dst, adds, work + further, strip, far))
 			return false;
 
-		/* Items that load one image follow each other. */
-		if (twice && !one) {
+		/* Each writes an image of its own, or part of one (`Twice::sets`).  Those that load one image follow each other. */
+		const bool apart = twice && !one;
+
+		if (apart) {
 
 			const bool shared = !beside.one && (side[0].p == far[0].p);
-			unsigned inner = (unsigned)group.times;
+			unsigned inner = (unsigned)group.times, outer = (unsigned)group.items;
 
 			if (beside.one) {
 
 				swapped = true;
 				std::swap(other[0], far[0]);
 				std::swap(other[1], far[1]);
-				inner = (unsigned)group.items;
+				std::swap(inner, outer);
 			}
 
-			beside = { (unsigned)(group.items * group.times), 1u, beside.one || shared, inner };
+			beside = { inner, 1u, beside.one || shared, outer };
 		}
 #endif
 
@@ -2716,8 +2718,8 @@ struct Any {
 				const int64_t behind = ((group.items > 1) && !inside) ? held : 0;
 				const auto item = [&](const Side* ends) { return of(ends, next, after, behind); };
 				const auto time = [&](const Side* ends) { return of(ends, more.passes[which + (twice ? second : 0)], more, further); };
-				const Twice<Op> ops(many(of(side, p, part, 0), swapped ? time(other) : item(other), (twice && (0 == beside.each)) ? Beside{ (unsigned)group.times, (unsigned)group.items } : beside),
-					swapped ? item(far) : time(far), twice, beside.each);
+				const Twice<Op> ops(many(of(side, p, part, 0), swapped ? time(other) : item(other), (twice && !apart) ? Beside{ (unsigned)group.times, (unsigned)group.items } : beside),
+					swapped ? item(far) : time(far), twice, beside.sets);
 
 				return by_length(l, [&](auto l) { return launch_finished(m, l, ops, s, rows, p.forward, answer); });
 			};
@@ -2752,7 +2754,7 @@ struct Any {
 					line_of(then) = decltype(op){ other[0], other[1], d1, d2, scale, 0 };
 					line_of(there) = decltype(op){ far[0], far[1], d1, d2, scale, 0 };
 
-					const Twice<decltype(one)> ops(many(one, then, (twice && (0 == beside.each)) ? Beside{ (unsigned)group.times, (unsigned)group.items } : beside), there, twice, beside.each);
+					const Twice<decltype(one)> ops(many(one, then, (twice && !apart) ? Beside{ (unsigned)group.times, (unsigned)group.items } : beside), there, twice, beside.sets);
 
 					/* What the coils of a block do one after the other: all to one image, or each to its own. */
 					const bool sums = (ops.coils > 1) && (other[1].p == side[1].p) && (0 != other[1].adds) && (0 == side[1].row.many)
