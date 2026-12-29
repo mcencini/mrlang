@@ -1,0 +1,57 @@
+{"tool": "bench/groups.py", "script": "3dddc787", "libraries": "8a35ccca + #422 at cb0e8b53", "card": "A40", "driver": "580.196.07", "coils": 8, "size": 192, "turns": 3, "units": "ms, MiB", "mib": ["hand", "passes"]}
+{"case": "acquired lines, a volume, 25%", "way": "A", "size": 192, "hand_ms": [5.607, 5.629, 5.66], "passes_ms": [6.168, 6.167, 6.172], "mib": [216.1, 108.1]}
+{"case": "acquired lines, a volume, 25%", "way": "AH", "size": 192, "hand_ms": [6.595, 6.58, 6.578], "passes_ms": [7.934, 7.933, 7.935], "mib": [162.1, 54.0]}
+{"case": "acquired lines, a volume, 5%", "way": "A", "size": 192, "hand_ms": [4.356, 4.375, 4.364], "passes_ms": [5.375, 5.378, 5.373], "mib": [44.0, 22.0]}
+{"case": "acquired lines, a volume, 5%", "way": "AH", "size": 192, "hand_ms": [5.239, 5.244, 5.235], "passes_ms": [7.403, 7.383, 7.372], "mib": [76.0, 54.0]}
+{"case": "acquired lines, a slab of 32, 25%", "way": "A", "size": 192, "hand_ms": [1.815, 1.809, 1.81], "passes_ms": [0.9368, 0.9332, 0.9321], "mib": [29.58, 18.29]}
+{"case": "acquired lines, a slab of 32, 25%", "way": "AH", "size": 192, "hand_ms": [2.288, 2.282, 2.278], "passes_ms": [1.16, 1.163, 1.162], "mib": [27.0, 9.0]}
+{"case": "acquired lines, a slab of 32, 5%", "way": "A", "size": 192, "hand_ms": [0.5809, 0.5801, 0.5777], "passes_ms": [0.8445, 0.8447, 0.8453], "mib": [7.383, 3.691]}
+{"case": "acquired lines, a slab of 32, 5%", "way": "AH", "size": 192, "hand_ms": [0.7881, 0.7874, 0.7926], "passes_ms": [1.035, 1.036, 1.035], "mib": [12.69, 9.0]}
+{"case": "a shot, a volume, 25%", "way": "A", "size": 192, "hand_ms": [4.497, 4.486, 4.489], "passes_ms": [5.785, 6.061, 6.054], "mib": [108.1, 108.1]}
+{"case": "a shot, a volume, 25%", "way": "AH", "size": 192, "hand_ms": [5.493, 5.466, 5.466], "passes_ms": [7.109, 7.494, 7.49], "mib": [54.0, 54.0]}
+{"case": "a shot, a volume, 25%", "way": "N", "size": 192, "hand_ms": [8.588, 8.553, 8.55], "passes_ms": [10.42, 9.792, 9.795], "mib": [54.0, 54.0]}
+{"case": "a shot, a volume, 3%", "way": "A", "size": 192, "hand_ms": [4.1, 4.098, 4.1], "passes_ms": [5.968, 5.155, 5.156], "mib": [13.0, 13.0]}
+{"case": "a shot, a volume, 3%", "way": "AH", "size": 192, "hand_ms": [5.01, 5.018, 5.006], "passes_ms": [6.703, 7.013, 7.008], "mib": [54.0, 54.0]}
+{"case": "a shot, a volume, 3%", "way": "N", "size": 192, "hand_ms": [8.355, 8.354, 8.372], "passes_ms": [10.41, 9.769, 9.776], "mib": [54.0, 54.0]}
+{"case": "a shot, a slab of 32, 25%, matrix", "way": "A", "size": 192, "hand_ms": [0.772, 0.7687, 0.7684], "passes_ms": [1.466, 1.465, 1.464], "mib": [17.3, 17.3]}
+{"case": "a shot, a slab of 32, 25%, matrix", "way": "AH", "size": 192, "hand_ms": [1.104, 1.102, 1.107], "passes_ms": [1.368, 1.371, 1.372], "mib": [9.0, 9.0]}
+{"case": "a shot, a slab of 32, 25%, matrix", "way": "N", "size": 192, "hand_ms": [1.723, 1.727, 1.737], "passes_ms": [15.75, 15.73, 15.72], "mib": [9.0, 9.0]}
+{"case": "a shot, a slab of 32, 3%, matrix", "way": "A", "size": 192, "hand_ms": [0.5013, 0.4956, 0.4951], "passes_ms": [0.7179, 0.7131, 0.7126], "mib": [2.121, 2.121]}
+{"case": "a shot, a slab of 32, 3%, matrix", "way": "AH", "size": 192, "hand_ms": [0.7467, 0.7438, 0.7436], "passes_ms": [1.366, 1.408, 1.402], "mib": [9.0, 9.0]}
+{"case": "a shot, a slab of 32, 3%, matrix", "way": "N", "size": 192, "hand_ms": [1.135, 1.126, 1.135], "passes_ms": [4.985, 4.986, 4.979], "mib": [9.0, 9.0]}
+{"case": "a plane", "way": "N", "size": 192, "hand_ms": [0.2718, 0.2703, 0.2762], "passes_ms": [0.2653, 0.2645, 0.2655], "mib": [1.125, 1.125]}
+{"case": "a plane", "way": "A", "size": 192, "hand_ms": [0.1824, 0.1829, 0.1842], "passes_ms": [0.1382, 0.1387, 0.139], "mib": [9.875, 9.0]}
+{"case": "a plane", "way": "AH", "size": 192, "hand_ms": [0.1827, 0.1782, 0.1804], "passes_ms": [0.2028, 0.2015, 0.2015], "mib": [2.0, 1.125]}
+{"case": "a volume", "way": "N", "size": 192, "hand_ms": [9.006, 8.99, 9.009], "passes_ms": [8.984, 9.032, 9.049], "mib": [54.0, 54.0]}
+{"case": "a volume", "way": "A", "size": 192, "hand_ms": [6.557, 6.821, 6.831], "passes_ms": [7.183, 7.435, 7.439], "mib": [432.0, 432.0]}
+{"case": "a volume", "way": "AH", "size": 192, "hand_ms": [7.78, 7.772, 8.079], "passes_ms": [8.39, 8.389, 8.39], "mib": [54.0, 54.0]}
+{"case": "a volume, field map", "way": "N", "size": 192, "hand_ms": [59.61, 59.58, 54.03], "passes_ms": [64.25, 64.24, 59.18], "mib": [54.0, 54.0]}
+{"case": "slices, basis of 4", "way": "N", "size": 192, "hand_ms": [12.54, 12.58, 12.56], "passes_ms": [4.313, 4.312, 4.314], "mib": [27.0, 27.0]}
+{"case": "regular 2 x 2", "way": "N", "size": 192, "hand_ms": [5.924, 5.916, 5.916], "passes_ms": [1.097, 1.097, 1.097], "mib": [108.0, 54.0]}
+{"case": "regular 2 x 2", "way": "A", "size": 192, "hand_ms": [3.535, 3.535, 3.531], "passes_ms": [4.208, 4.199, 4.199], "mib": [432.0, 432.0]}
+{"case": "regular 2 x 2", "way": "AH", "size": 192, "hand_ms": [3.003, 3.002, 3.004], "passes_ms": [3.258, 3.26, 3.26], "mib": [54.0, 54.0]}
+{"case": "regular 2 x 2 shifted", "way": "N", "size": 192, "hand_ms": [5.902, 5.894, 5.897], "passes_ms": [1.11, 1.109, 1.109], "mib": [108.0, 54.0]}
+{"case": "regular 2 x 2 shifted", "way": "A", "size": 192, "hand_ms": [5.487, 5.565, 5.486], "passes_ms": [5.843, 5.855, 5.845], "mib": [432.0, 432.0]}
+{"case": "regular 2 x 2 shifted", "way": "AH", "size": 192, "hand_ms": [7.322, 7.321, 7.686], "passes_ms": [5.135, 5.139, 5.139], "mib": [108.0, 54.0]}
+{"case": "regular 3 x 2", "way": "N", "size": 192, "hand_ms": [5.944, 5.95, 5.946], "passes_ms": [1.108, 1.109, 1.111], "mib": [108.0, 54.0]}
+{"case": "regular 3 x 2", "way": "A", "size": 192, "hand_ms": [2.971, 2.974, 2.972], "passes_ms": [3.719, 3.725, 3.72], "mib": [432.0, 432.0]}
+{"case": "regular 3 x 2", "way": "AH", "size": 192, "hand_ms": [2.454, 2.453, 2.454], "passes_ms": [2.566, 2.564, 2.567], "mib": [54.0, 54.0]}
+{"case": "regular 2 x 2, partial Fourier", "way": "N", "size": 192, "hand_ms": [3.673, 3.674, 3.675], "passes_ms": [3.556, 3.557, 3.556], "mib": [54.0, 54.0]}
+{"case": "regular 2 x 2, partial Fourier", "way": "A", "size": 192, "hand_ms": [3.531, 3.53, 3.534], "passes_ms": [4.212, 4.21, 4.214], "mib": [432.0, 432.0]}
+{"case": "regular 2 x 2, partial Fourier", "way": "AH", "size": 192, "hand_ms": [3.001, 3.004, 3.002], "passes_ms": [3.261, 3.256, 3.26], "mib": [54.0, 54.0]}
+{"case": "alike, readout first", "way": "N", "size": 192, "hand_ms": [4.229, 4.25, 4.247], "passes_ms": [4.904, 4.926, 4.904], "mib": [54.0, 54.0]}
+{"case": "alike, readout middle", "way": "N", "size": 192, "hand_ms": [8.975, 8.972, 8.976], "passes_ms": [5.267, 5.259, 5.29], "mib": [54.0, 54.0]}
+{"case": "alike, readout last", "way": "N", "size": 192, "hand_ms": [6.845, 6.849, 6.844], "passes_ms": [9.797, 9.79, 9.771], "mib": [54.0, 54.0]}
+{"case": "alike, last, basis of 4", "way": "N", "size": 192, "hand_ms": [28.09, 28.1, 28.06], "passes_ms": [52.28, 52.36, 52.33], "mib": [216.0, 216.0]}
+{"case": "maps from kernels", "way": "N", "size": 192, "hand_ms": [10.49, 10.54, 10.55], "passes_ms": null, "mib": [61.59, null]}
+{"case": "maps from kernels", "way": "A", "size": 192, "hand_ms": [8.334, 8.495, 8.5], "passes_ms": null, "mib": [439.6, null]}
+{"case": "maps from kernels", "way": "AH", "size": 192, "hand_ms": [9.291, 9.31, 9.301], "passes_ms": null, "mib": [61.59, null]}
+{"case": "maps from kernels, alike, last", "way": "N", "size": 192, "hand_ms": [11.26, 11.3, 11.22], "passes_ms": null, "mib": [54.0, null]}
+{"case": "maps from kernels, basis of 4", "way": "N", "size": 192, "hand_ms": [52.92, 53.67, 53.74], "passes_ms": null, "mib": [216.0, null]}
+{"case": "off the grid, a plane", "way": "A", "size": 192, "hand_ms": [0.1961, 0.1845, 0.1883], "passes_ms": null, "mib": [6.258, null]}
+{"case": "off the grid, a plane", "way": "AH", "size": 192, "hand_ms": [0.2312, 0.227, 0.2298], "passes_ms": null, "mib": [2.039, null]}
+{"case": "off the grid, a plane", "way": "N", "size": 192, "hand_ms": [0.1846, 0.1832, 0.1924], "passes_ms": [0.1839, 0.1832, 0.1859], "mib": [0.2812, 0.2812]}
+{"case": "off the grid, a volume", "way": "A", "size": 192, "hand_ms": [11.4, 11.43, 11.47], "passes_ms": null, "mib": [178.0, null]}
+{"case": "off the grid, a volume", "way": "AH", "size": 192, "hand_ms": [15.53, 15.5, 15.55], "passes_ms": null, "mib": [160.0, null]}
+{"case": "off the grid, a volume", "way": "N", "size": 192, "hand_ms": [26.82, 26.79, 26.8], "passes_ms": null, "mib": [169.9, null]}
+{"case": "a filter of a real volume", "way": "A", "size": 192, "hand_ms": [0.9176, 0.9156, 0.9186], "passes_ms": null, "mib": [28.0, null]}
