@@ -1981,6 +1981,7 @@ struct Stage {
 /// Arrays that share memory, one after the other, are not in one stage: the places of a thread
 /// may be done with the first while others still need it.
 template <class Along> std::vector<Stage> stages(const Part &part, const Along &along) {
+  constexpr size_t longest = 256; // a product of thousands of passes is not compared all with all
   const size_t passes = part.passes.size();
   std::vector<Stage> best(passes + 1);                 // the one that ends there
   std::vector<double> trips(passes + 1, double(passes) + 1);
@@ -2004,10 +2005,11 @@ template <class Along> std::vector<Stage> stages(const Part &part, const Along &
           if (other != array && a.offset < b.offset + b.size() && b.offset < a.offset + a.size())
             return false;
         }
-        used.push_back(array);
+        if (std::find(used.begin(), used.end(), array) == used.end())
+          used.push_back(array);
         return true;
       };
-      for (size_t k = at; k < passes; ++k) {
+      for (size_t k = at; k < std::min(passes, at + longest); ++k) {
         const Pass &p = part.passes[k];
         // An innermost pass goes over rows that lie one behind the other.
         bool ok = !detail::Maker::picks(p.kind) && (p.kind != Pass::INNER || axis == 0) && detail::unmixed(p, axis, is);
