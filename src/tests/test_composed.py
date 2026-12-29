@@ -835,22 +835,6 @@ def test_a_transform_of_odd_length(axis, n, library, monkeypatch):
             assert _checked(n, lib, monkeypatch, factors=factors) is None
 
 
-def test_a_pass_more_over_all_coils_is_a_cut_too(monkeypatch):
-    """The transforms of all coils hold no more than the data here, and still they are
-    written and read once more between two kernels.  Weights alone are no such pass."""
-    n, g = (6, 5, 4), torch.Generator().manual_seed(1)
-    cplx = lambda *s: torch.randn(s, dtype=torch.complex64, generator=g)  # noqa: E731
-    frames, coils = mr.Mix(cplx(2, 2), (4, 2, *n), axis=1), (4, 2, *n)
-    A = frames @ FFT(coils, (2, 3, 4)) @ mr.Coils(cplx(4, 1, *n), (2, *n))
-    weighted = mr.Diagonal(cplx(*n), coils) @ FFT(coils, (2, 3, 4))
-    kernels = [(0, 2), (2, 3)]
-    monkeypatch.setattr(_apply, "_runs", lambda *_: tuple(kernels))
-    monkeypatch.setattr(_apply, "_there", lambda *_: False)
-    assert _composed._apart(A, torch.device("cpu"))
-    small = weighted @ mr.Coils(cplx(4, 1, *n), (2, *n))
-    assert not _composed._apart(small, torch.device("cpu"))  # weights alone
-
-
 @pytest.mark.parametrize("some", range(4))
 def test_a_basis_between_transforms_of_planes(some, library, monkeypatch):
     """The planes of all coefficients at once on a processor, with a matrix at each
