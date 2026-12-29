@@ -261,8 +261,8 @@ def test_long_loops_hold_no_halves(monkeypatch):
 @pytest.mark.parametrize("fixed", [True, False], ids=["fixed point", "unrolled"])
 @pytest.mark.parametrize("name", ["ista", "tv", "tv by pridu", "tgv by pridu"])
 def test_a_derivative_reads_halves_where_they_lie(name, fixed, device, monkeypatch):
-    """What only the derivatives of shrinkages read is not unpacked: to the bit the same
-    gradient, which holds a half in place of the whole array."""
+    """What only the derivatives of shrinkages read is not unpacked.  The gradient
+    stays the same, to the bit on a processor, and holds a half for the whole array."""
     monkeypatch.setattr(_tape, "_HALVED", 0)
     monkeypatch.setattr(_stream, "_LARGE", 0)
     blocks = BLOCKS | {
@@ -296,7 +296,11 @@ def test_a_derivative_reads_halves_where_they_lie(name, fixed, device, monkeypat
         open_(self, inputs)
 
     monkeypatch.setattr(_tape.Compiled, "_open", opened)
-    assert torch.equal(got, gradient())
+    want = gradient()
+    if got.is_cuda:  # rounds once where the other way rounds twice
+        assert (got - want).norm() < 1e-6 * want.norm()
+    else:
+        assert torch.equal(got, want)
 
 
 def test_thresholded_coefficients_stay_whole_longer(monkeypatch):
