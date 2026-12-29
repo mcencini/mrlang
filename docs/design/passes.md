@@ -171,9 +171,23 @@ order of the images) and nothing about encodings.
   matrix between them, as a basis or a field map in segments has, the planes of all its images are
   taken together. The matrix is applied along the row, four entries at a time.
 
-  A volume of 64 x 128 x 128 with 8 coils there and back, 4 threads: 21 ms, before 33; the kernel
-  written for it takes 18.6 and the generated one that gives every thread a volume 15 to 16, with four
-  times the working memory.
+  Transforms with nothing between them are one call of the library, over planes or over a small volume,
+  there, back, or both with what lies between: a volume of up to 5 MiB in a thread's own memory, more
+  while all of them together stay within 32 MiB. Where parts are enough for the threads, each thread
+  takes parts, and the coils add to one image in their order, some rows at a time, without images of
+  their own. Where the weights between the transforms are real or complex factors alike along the
+  readout, the readout is transformed there and back as well: the two cancel, and the library is
+  faster over all axes than over all but one.
+
+  There and back with 8 coils, 4 threads, ms, beside the faster of the kernels written for it and
+  generated for it:
+
+  | | before | passes | kernel |
+  |---|---|---|---|
+  | 48 x 96 x 96 | 9.1 | 5.2 | 5.1 |
+  | 64 x 128 x 128 | 21 | 11.7 | 18.6 |
+  | 16 x 256 x 256 | 30 | 12.6 | 16.4 |
+  | 1024 x 1024 | 33 | 13.4 | 21 |
   With a basis of 4 in place of one image: 43 ms (75 before, the written kernel 49); with a field map
   of 4 segments 91 (140; 184).
 
@@ -191,11 +205,12 @@ order of the images) and nothing about encodings.
   | 2, one plane of 256 x 256 | 0.9 | 0.6 | 0.2 |
 
 `runtime/cuda/lines/any.cu` runs the passes. It is compiled once for all products, so the kind
-of each weight is chosen at run time. That is slower than a kernel compiled for its product,
-which is why `_composed.py` asks for it only where the images of all coils would be held
-between two kernels otherwise. Small operators are timed once
+of each weight is chosen at run time. On a card that can be slower than a kernel compiled for its
+product, so `_composed.py` asks for passes only where the images of all coils would be held between two
+kernels otherwise. On a processor it asks wherever there are passes. Small operators are timed once
 both ways and the faster one is remembered; the others go by the memory. `MRLANG_COMPOSED=0`
-turns it off.
+turns it off. To those who call them, a processor's passes are a line kernel like any other
+(`mrlang_lines_any_call`): repeated calls and the solvers' loops start them without Python.
 
 It does not know samples off the grid (step d) or maps kept as k-space kernels. It refuses terms with
 different factors, and a roll of an image, or samples of a grid, of which only a part is there.

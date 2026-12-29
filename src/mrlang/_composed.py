@@ -439,7 +439,9 @@ class Composed(LinearOperator):
     @property
     def _label(self) -> str:
         between = self.work * 8 / 2**20
-        return f"{self.passes} passes put together for it, {between:.1f} MiB between them"
+        return (
+            f"{self.passes} passes put together for it, {between:.1f} MiB between them"
+        )
 
     def _factors(self) -> list[LinearOperator]:
         return [self]
@@ -452,13 +454,13 @@ class Composed(LinearOperator):
 
     @property
     def called(self):
-        """On a processor the passes are a line kernel to whoever calls them: a function,
-        its numbers, the arrays' blank, and where the output's begin."""
+        """On a processor the passes are a line kernel to their callers: a function, its
+        numbers with blanks for the arrays, and where the output's begin."""
         call = getattr(self._lib, "mrlang_lines_any_call", None)
         return None if call is None else (call, [0, 0, self._passes.at, 0, 0], 3)
 
     def launch_of(self, device: torch.device):
-        """The passes as ``_call.launch`` packs kernels, for a call without the planner."""
+        """The passes as ``_call.launch`` packs kernels: a call without the planner."""
         if self.called is None or extension() is None:
             return None
         if "launch" not in self._kept:

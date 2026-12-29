@@ -63,6 +63,7 @@ def applied(f, x):
     if isinstance(f, Multiply):
         w = f.weights.double() if f.pairs else f.weights
         w = torch.view_as_complex(w) if f.pairs else w.to(torch.complex128)
+        w = w if getattr(f, "times", None) is None else w * f.times
         if not adjoint:
             return w * x
         lead = tuple(range(len(f.oshape) - len(f.ishape)))
@@ -1402,3 +1403,47 @@ def test_a_transform_of_length_1_is_nothing(place, centered, library, monkeypatc
     else:
         factors = [C, FFT(lead, (1,), centered=centered), mr.Diagonal(cplx(*lead))]
     assert _checked(1, lib, monkeypatch, factors=factors) is None
+
+
+@pytest.mark.parametrize("adjoint", [False, True])
+def test_a_volume_beside_the_maps_is_a_weight(adjoint, library, monkeypatch):
+    """A solver keeps a known phase beside the maps, not in every one of them."""
+    from mrlang._layout import _Placed
+
+    g = torch.Generator().manual_seed(3)
+    cplx = functools.partial(torch.randn, dtype=torch.complex64, generator=g)
+    n = (4, 6, 8)
+    C = _Placed(cplx(3, *n), n, False, times=cplx(*n))
+    F = FFT((3, *n), (1, 2, 3))
+    factors = [F.H, C.H] if adjoint else [C, F]
+    assert _checked(3, library[0], monkeypatch, factors=factors) is None
+
+
+def test_passes_are_a_line_kernel_to_a_processor():
+    """The short way of a second call, a sum it adds to, and a solve without Python."""
+    from mrlang import _apply, _runtime
+    from mrlang._native import Pool, Program
+
+    if _composed._library(torch.device("cpu")) is None:
+        pytest.skip("no line kernels for this processor")
+    g = torch.Generator().manual_seed(6)
+    cplx = functools.partial(torch.randn, dtype=torch.complex64, generator=g)
+    n = (6, 8, 10)
+    F = FFT((3, *n), (1, 2, 3))
+    C, D = mr.Coils(cplx(3, *n), n), mr.Diagonal(cplx(*n), (3, *n))
+    op, x = C.H @ F.H @ D @ F @ D @ F.H @ D.H @ F @ C, cplx(*n)
+    want = x
+    for f in reversed(op._factors()):
+        want = f(want)
+    before = _runtime.LINE_CALLS["fused"]
+    first = op(x)
+    assert isinstance(_composed.chosen(op, x.device, x.dtype), _composed.Composed)
+    launch, _ = op._kept["ready"]
+    assert torch.equal(op(x), first) and torch.equal(launch.attempt(x), first)
+    assert _runtime.LINE_CALLS["fused"] >= before + 3
+    assert (first - want).norm() < 1e-5 * want.norm()
+    out = torch.ones_like(x)
+    assert _apply._run(op, x, out, add=True) is out
+    assert (out - 1 - want).norm() < 1e-5 * want.norm()
+    program = Program(op, Pool([x, torch.empty_like(x)]))
+    assert program.native and len(program.steps) == 1

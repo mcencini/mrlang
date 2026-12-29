@@ -648,7 +648,9 @@ def _run(
         to = to if to is not None and to.device == x.device else None
         if (launch := passes.launch_of(x.device)) is not None:
             asked._kept["again"] = launch, None, x.device
-            return launch.run(x.to(dtype).contiguous(), to, False, add and to is not None)
+            return launch.run(
+                x.to(dtype).contiguous(), to, False, add and to is not None
+            )
         return passes._apply_native(x.to(dtype), to, add and to is not None)
     if _parts(op, x.device, dtype) is None:  # else each in slabs of its own
         onto, into = (out, None) if add else (None, out)
