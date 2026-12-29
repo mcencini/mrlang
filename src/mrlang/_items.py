@@ -495,14 +495,7 @@ class Items:
         self._replay = replay(priors)
         self._own: list | None = None
         self.lock = threading.Lock()  # one solve at a time has the vectors
-        # For the loop in C++: the image as (what is in front, items, the rest).
-        first, last = found.axes[0], found.axes[-1]
-        shape = tuple(b.shape)
-        ahead, behind = math.prod(shape[:first]), math.prod(shape[last + 1 :])
-        flat = {"order": (1, 0, 2), "shape": (ahead, self.count, behind)}
-        flat["image"] = self.count, ahead, behind
-        if self.axis:
-            flat = _amid(ahead, self.count, behind, size, math.prod(inner[: self.axis]))
+        flat = _lying(found, size)
         self.flat = types.SimpleNamespace(**flat, fill=lambda *_: None)
 
     def vectors(self) -> list[torch.Tensor]:
@@ -602,18 +595,30 @@ class Items:
         return out[0] if stack is None else out
 
 
-def _amid(ahead: int, count: int, behind: int, size: int, before: int) -> dict:
-    """For the loop in C++ over parts of ``size`` items: an image ``(ahead, count,
-    behind)`` and parts with the items behind the first ``before`` entries of the rest
-    (frames of slices excited together lie between the slices and the plane)."""
-    cuts = [1, *sorted({ahead, before} - {1}), ahead * behind]
-    rest = [b // a for a, b in zip(cuts, cuts[1:], strict=False)]
-    whole, few = cuts.index(ahead), cuts.index(before)
-    shape = *rest[:whole], count, *rest[whole:]
-    order = whole, *(a for a in range(len(shape)) if a != whole)
-    stride = torch.empty((*rest[:few], size, *rest[few:]), device="meta").stride()
-    near = stride[few], *stride[:few], *stride[few + 1 :]
-    return {"order": order, "shape": shape, "image": (count, *rest), "near": near}
+def _lying(found: Separate, size: int) -> dict | None:
+    """For the loop in C++ over parts of ``size`` items: the items, then what lies beside
+    them in as few axes as it can be written, with the strides of these in the whole
+    image (``far``) and in a part (``near``).  An operator may have them in another order
+    than the image: slices excited together before the coefficients of each.  None: they
+    are too many."""
+    inner, at = found.inner, found.at
+    part = (*inner[:at], size, *inner[at:])
+    near = list(torch.empty(part, device="meta").stride())
+    own, beside = near.pop(at), []
+    for n, whole, few in zip(inner, found.stride[1:], near, strict=True):
+        if n == 1:
+            continue
+        if beside and beside[-1][1:] == (n * whole, n * few):
+            n *= beside.pop()[0]
+        beside.append((n, whole, few))
+    if len(beside) > 3:
+        return None
+    if len(beside) < 2:  # the second axis is one where an item is in one piece
+        one = beside[0] if beside else (1, 1, 1)
+        beside = [(1, 0, 0), one] if one[1] == 1 else [one, (1, 0, 0)]
+    image, far, near = zip(*beside, strict=True)
+    far, near = (found.stride[0], *far), (own, *near)
+    return {"image": (found.count, *image), "far": far, "near": near}
 
 
 def plan(
@@ -632,8 +637,7 @@ def plan(
     if found is None:
         return None
     if priors or terms:  # they know the image's axes, and those it has left
-        shape = tuple(b.shape)
-        rest = tuple(n for a, n in enumerate(shape) if a not in found.axes)
+        rest = tuple(n for a, n in enumerate(b.shape) if a not in found.axes)
         # In their order too: two of one length may have changed places.
         near = [s for s, n in zip(found.stride[1:], found.inner, strict=True) if n > 1]
         if rest != found.inner or near != sorted(near, reverse=True):
@@ -649,7 +653,7 @@ def plan(
         *(found.count, math.prod(found.inner), found.whole),
         *((*solve, float(vectors), 0), _places._asked()),
     )
-    if not size:
+    if not size or _lying(found, size) is None:
         return None
     if size > 1:
         priors = [_beside(p, found.at) for p in priors]
