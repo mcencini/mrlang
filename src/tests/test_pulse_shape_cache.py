@@ -254,9 +254,7 @@ def test_train_pieces_recheck_exposed_events(dtype, count, held):
         train.pulse(1.0, shape=shape, parts=count)
         old = pulses(train)
         train.pulse(1.0, shape=shape, parts=count)
-        assert all(
-            a is b for a, b in zip(old, pulses(train)[count:], strict=True)
-        )
+        assert all(a is b for a, b in zip(old, pulses(train)[count:], strict=True))
         with torch.no_grad():
             old[0].waveform.add_(1)
         train.pulse(1.0, shape=shape, parts=count)
