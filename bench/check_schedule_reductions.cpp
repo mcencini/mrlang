@@ -5,9 +5,9 @@
 
 namespace {
 using namespace mrlang::compose;
-constexpr int planes = 32;
+constexpr int fixture_planes = 32;
 constexpr int bytes = 8 * 8 * 8;
-alignas(8) char before[planes * bytes]{}, after[planes * bytes]{};
+alignas(8) char before[fixture_planes * bytes]{}, after[fixture_planes * bytes]{};
 
 void emit(const std::vector<Group> &groups) {
   for (const auto &g : groups)
@@ -20,17 +20,17 @@ int main() {
   std::cin.tie(nullptr);
   int axis, cap, count;
   while (std::cin >> axis >> cap >> count) {
-    if (axis < 0 || axis > 1 || cap <= 0 || count <= 0 || count > planes)
+    if (axis < 0 || axis > 1 || cap <= 0 || count <= 0 || count > fixture_planes)
       return 2;
     Plan p;
     p.good = true;
     p.axes = 3 - axis;
     p.input = p.output = axis ? Triple{1, 8, 8} : Triple{8, 1, 8};
-    p.inputs = p.outputs = planes;
+    p.inputs = p.outputs = fixture_planes;
     for (int j = 0; j < count; ++j) {
       int x, u, v, y, adds;
       if (!(std::cin >> x >> u >> v >> y >> adds) ||
-          std::min({x, u, v, y}) < 0 || std::max({x, u, v, y}) >= planes ||
+          std::min({x, u, v, y}) < 0 || std::max({x, u, v, y}) >= fixture_planes ||
           (adds != 0 && adds != 1))
         return 2;
       Pass a;
