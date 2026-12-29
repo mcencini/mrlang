@@ -3,6 +3,7 @@
 PYTHONPATH=src python bench/check_schedule_maps.py
 PYTHONPATH=src:src/tests python bench/check_schedule_maps.py --emulate
 
+Private forced handles require fresh(op) before use after writes (#626).
 The expanded cases isolate the same path as test_maps_where_used. The bank
 control leaves the map policy alone. Gradients use the public live operator,
 separately from forcing the native forward, adjoint and normal schedules.
@@ -17,7 +18,7 @@ from unittest.mock import patch
 
 import mrlang as mr
 import torch
-from mrlang import _composed
+from mrlang import _apply, _composed
 
 CPU = torch.device("cpu")
 
@@ -140,6 +141,7 @@ def exercise(label, fixture, counts):
             for add in (False, True):
                 counts["calls"] += 1
                 arg = x.clone()
+                _apply.fresh(op)
                 got = made._apply_native(arg, start.clone(), add=add)
                 want = expected + start.cdouble() if add else expected
                 peak = max(1.0, float(want.abs().max()))

@@ -2,6 +2,10 @@
 
 PYTHONPATH=src python bench/check_schedule_basis.py
 PYTHONPATH=src:src/tests python bench/check_schedule_basis.py --emulate
+
+Public CPU calls run first on independent operators. For private forced handles
+the caller must run fresh(operator) after writes before using saved addresses.
+Emulation covers forced handles only. Use with the refresh API from #626.
 """
 
 import argparse
@@ -12,7 +16,7 @@ from unittest.mock import patch
 
 import mrlang as mr
 import torch
-from mrlang import _composed
+from mrlang import _apply, _composed
 
 CPU = torch.device("cpu")
 
@@ -49,7 +53,7 @@ def check_gradients(args, y):
         )
 
 
-def case(frames, shape, counts):
+def case(frames, shape, counts, *, public=False):
     rank, coils, depth = 3, 2, 2
     x = sample((rank, depth, *shape), 1)
     maps = sample((coils, 1, depth, *shape), 2)
@@ -59,7 +63,10 @@ def case(frames, shape, counts):
     y = sample(op.oshape, 5)
     label = frames, shape
     plans = []
-    for mode, operator in (("A", op), ("AH", op.H), ("N", op.H @ op)):
+    operators = {"A": op, "AH": op.H, "N": op.H @ op}
+    for mode, operator in operators.items():
+        if public:
+            continue
         names = _composed.ways(operator, CPU, lacking=False)
         if not names:
             print("UNAVAILABLE", label, mode, _composed.composed(operator, CPU))
@@ -89,12 +96,26 @@ def case(frames, shape, counts):
         (ah,) = torch.autograd.grad(f, z, y.cdouble(), retain_graph=True)
         (normal,) = torch.autograd.grad(f, z, f.detach())
         expected = {"A": (x, f.detach()), "AH": (y, ah), "N": (x, normal)}
+        if public:
+            for mode, operator in operators.items():
+                src, want = expected[mode]
+                arg = src.clone()
+                result = operator(arg)
+                error = float((result - want).abs().max()) / max(
+                    1, float(want.abs().max())
+                )
+                counts["public"] += 1
+                if not error <= 4e-5 or not torch.equal(arg, src):
+                    counts["public_failed"] += 1
+                    print("PUBLIC FAIL", label, stage, mode, error, flush=True)
+            continue
         for mode, name, plan in plans:
             src, want = expected[mode]
             for add in (False, True):
                 counts["calls"] += 1
                 before = sample(want.shape, 17)
                 arg = src.clone()
+                _apply.fresh(operators[mode])
                 result = plan._apply_native(arg, before.clone(), add=add)
                 ref = want + before if add else want
                 peak = max(1, float(ref.abs().max()))
@@ -102,6 +123,8 @@ def case(frames, shape, counts):
                 if not error <= 4e-5 or not torch.equal(arg, src):
                     counts["failed"] += 1
                     print("FAIL", label, stage, mode, name, add, error, flush=True)
+    if public:
+        return
     try:
         check_gradients((x, maps, basis, weight), y)
         counts["gradient_sets"] += 1
@@ -111,11 +134,13 @@ def case(frames, shape, counts):
     print(label, dict(counts), flush=True)
 
 
-def check():
+def check(*, include_public=False):
     counts = Counter()
     for frames, shape in ((7, (7, 9)), (8, (8, 8)), (9, (9, 8)), (9, (16, 32))):
+        if include_public:
+            case(frames, shape, counts, public=True)
         case(frames, shape, counts)
-    return int(bool(counts["failed"] or not counts["ways"]))
+    return int(bool(counts["failed"] or counts["public_failed"] or not counts["ways"]))
 
 
 def main():
@@ -124,7 +149,7 @@ def main():
     args = parser.parse_args()
     torch.set_num_threads(1)
     if not args.emulate:
-        return check()
+        return check(include_public=True)
     import card_on_host
 
     unit = card_on_host.RUNTIME / "cuda" / "lines" / "any.cu"
