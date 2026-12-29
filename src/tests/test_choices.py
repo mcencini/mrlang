@@ -941,7 +941,8 @@ def test_plans_that_move_twice_the_bytes_are_timed_too(monkeypatch):
     monkeypatch.setattr(_choices, "tries", lambda: True)
     monkeypatch.setattr(_choices, "pick", pick)
     N(torch.randn(*n, dtype=torch.complex64, generator=g))
-    costs = max(asked, key=len)
+    # Of the products that were asked for, the one whose plans lie furthest apart.
+    costs = max(asked, key=lambda c: max(c.values()) / next(iter(c.values())))
     first, plans = next(iter(costs.values())), {}
     for name, cost in costs.items():
         plans.setdefault(_choices.plan_of(name), []).append(cost / first)

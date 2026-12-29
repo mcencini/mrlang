@@ -103,6 +103,23 @@ def uneven(d: Draw) -> list:
     return [B, *back[: r.randrange(2)]]
 
 
+def bases(d: Draw) -> list:
+    """Images of coefficients to samples of many frames, or back: a matrix at one end,
+    planes of several images one way, and coils that add to one image."""
+    r = d.r
+    grid = d.some((4, 6, 8, 16, 20), (8, 16, 20, 70))
+    few, many = r.choice([1, 2, 3, 5]), r.choice([2, 7, 8, 9, 20])
+    coils, planes = r.choice([1, 2, 3, 5]), r.choice([(), (), (1,), (3,)])
+    image = (few, *planes, *grid)
+    shape = (coils, *image)
+    axes = (len(shape) - 2, len(shape) - 1)
+    maps = mr.Coils(d.cplx(coils, 1, *planes, *grid), image)
+    frames = (coils, many, *planes, *grid)
+    ahead = [*d.weights(shape, 5, 1), *d.transform(shape, axes, r.random() < 0.5)]
+    A = [maps, *ahead, d.matrix(many, shape, 1), *d.weights(frames, 1, 2, 1)]
+    return A if r.random() < 0.3 else [f.H for f in reversed(A)]
+
+
 FAMILIES = {
     "small": lambda d: drawn(d.r.randrange(1 << 40), 24, odd=d.r.random() < 0.3),
     "folds": lambda d: _coils_that_fold(d.r.randrange(1 << 40), 24),
@@ -114,6 +131,7 @@ FAMILIES = {
     "shots": lambda d: _shot_of_a_slab(d.r.randrange(1 << 40), 12),
     "lattice": lattice,
     "uneven": uneven,
+    "bases": bases,
     **KINDS,
     "kernels": kernels,
 }

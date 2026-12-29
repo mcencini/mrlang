@@ -416,6 +416,53 @@ void sum_of(const char* const* m, const float* turn, size_t s, const cplx* v, si
 	}
 }
 
+/* The images `S` apart times a number each, alike for a run of places, into `to`: the products with
+ * their real and with their imaginary parts are sums of real numbers, and the two come together
+ * once at the end.  A complex product for each image shuffled the parts of every value. */
+static void alike_times(const std::vector<cplx>& by, const cplx* v, size_t S, cplx* to, size_t n)
+{
+	constexpr size_t R = 2 * MRLANG_LINES_RUN;
+	const bool turns = std::any_of(by.begin(), by.end(), [](cplx e) { return 0.f != e.y; });
+
+	for (size_t at = 0; at < n; at += R / 2) {
+
+		const size_t some = 2 * std::min(n - at, R / 2);
+		float re[R], im[R];
+
+		memset(re, 0, sizeof(re));
+		memset(im, 0, sizeof(im));
+
+		for (size_t j = 0; j < by.size(); j += 4) {
+
+			const size_t last = by.size() - 1;
+			const auto image = [&](size_t c) { return reinterpret_cast<const float*>(v + std::min(j + c, last) * S + at); };
+			const auto entry = [&](size_t c) { return (j + c <= last) ? by[j + c] : czero(); };
+			const float *const x0 = image(0), *const x1 = image(1), *const x2 = image(2), *const x3 = image(3);
+			const cplx e0 = entry(0), e1 = entry(1), e2 = entry(2), e3 = entry(3);
+
+			MRLANG_APART
+			for (size_t i = 0; i < some; i++)
+				re[i] += e0.x * x0[i] + e1.x * x1[i] + e2.x * x2[i] + e3.x * x3[i];
+
+			if (!turns)
+				continue;
+
+			MRLANG_APART
+			for (size_t i = 0; i < some; i++)
+				im[i] += e0.y * x0[i] + e1.y * x1[i] + e2.y * x2[i] + e3.y * x3[i];
+		}
+
+		float* const y = reinterpret_cast<float*>(to + at);
+
+		MRLANG_APART
+		for (size_t i = 0; i < some; i += 2) {
+
+			y[i] = re[i] - im[i + 1];
+			y[i + 1] = re[i + 1] + im[i];
+		}
+	}
+}
+
 /* A row of a matrix times a run of the images, `S` apart, into `to`. */
 static void row_times(const Table& m, unsigned i, unsigned count, size_t k, const cplx* v, size_t S, cplx* to, size_t n)
 {
@@ -427,6 +474,17 @@ static void row_times(const Table& m, unsigned i, unsigned count, size_t k, cons
 
 	const char* const from = m.p + (ptrdiff_t)k * (ptrdiff_t)compose::bytes_of(m.kind);
 	const size_t s = m.along();
+
+	if ((0 == s) && (0 == m.packed)) {
+
+		std::vector<cplx> by(count);
+
+		for (unsigned j = 0; j < count; j++)
+			by[j] = weighed(cplx{ 1.f, 0.f }, from + (ptrdiff_t)i * m.row + (ptrdiff_t)j * m.column, 0, m.kind);
+
+		alike_times(by, v, S, to, n);
+		return;
+	}
 
 	for (unsigned j = 0; j < count; j += 4) {
 
@@ -494,20 +552,43 @@ static size_t together(const Table& m, size_t k, unsigned a, unsigned b, unsigne
 	return some;
 }
 
-/* Up to MRLANG_LINES_RUN neighbours: the images `S` apart in `v`, which is written over, and
- * `D` apart in `to`. */
-template <>
-void AcrossOf<Table>::run(cplx* v, size_t S, cplx* to, size_t D, unsigned a, unsigned b, unsigned c, size_t n) const
+/* So many images may begin at the same place of a page, as those of 192^2 do, and stay in the
+ * first cache together: it has 8 ways or more. */
+#define MRLANG_LINES_WAYS 8
+
+/* The images `F` apart in `from` with the weights ahead of a matrix, in one trip into `v`, `S`
+ * apart, which may be `from`.  A few without weights are read where they lie: `v` and `S`
+ * become theirs. */
+template <class M>
+static const cplx* ahead_of_matrix(const AcrossOf<M>& op, const cplx* from, size_t F, cplx* v, size_t* S, unsigned a, unsigned b, unsigned c, size_t n)
 {
-	for (unsigned j = 0; j < count; j++)
-		weigh(before, j, a, b, c, v + j * S, n);
+	const Listed* const all[] = { &op.before.f0, &op.before.f1, &op.before.f2, &op.before.f3 };
+
+	if ((op.matrices > 0) && (op.count < MRLANG_LINES_WAYS) && std::all_of(all, all + op.before.n, [](const Listed* f) { return compose::AS_IT_IS == f->kind; })) {
+
+		*S = F;
+		return from;
+	}
+
+	for (unsigned j = 0; j < op.count; j++)
+		weigh(op.before, j, a, b, c, from + j * F, v + j * *S, n);
+
+	return v;
+}
+
+/* Up to MRLANG_LINES_RUN neighbours: the images `F` apart in `from`, `S` apart in `room`, which
+ * is written over and may be `from`, and `D` apart in `to`. */
+template <>
+void AcrossOf<Table>::run(const cplx* from, size_t F, cplx* room, size_t S, cplx* to, size_t D, unsigned a, unsigned b, unsigned c, size_t n) const
+{
+	const cplx* const v = ahead_of_matrix(*this, from, F, room, &S, a, b, c, n);
 
 	if (0 == matrices) {
 
 		for (unsigned j = 0; j < count; j++) {
 
-			weigh(middle, j, a, b, c, v + j * S, n);
-			weigh(behind, j, a, b, c, v + j * S, n);
+			weigh(middle, j, a, b, c, room + j * S, n);
+			weigh(behind, j, a, b, c, room + j * S, n);
 
 			if (to + j * D != v + j * S)
 				memmove((void*)(to + j * D), v + j * S, sizeof(cplx) * n);
@@ -671,15 +752,14 @@ static void blended_times(const Blended& m, unsigned out, unsigned in, size_t k,
 }
 
 template <>
-void AcrossOf<Blended>::run(cplx* v, size_t S, cplx* to, size_t D, unsigned a, unsigned b, unsigned c, size_t n) const
+void AcrossOf<Blended>::run(const cplx* from, size_t F, cplx* room, size_t S, cplx* to, size_t D, unsigned a, unsigned b, unsigned c, size_t n) const
 {
 	const size_t R = MRLANG_LINES_RUN;
 	const bool pair = 2 == matrices;
 	const unsigned many = pair ? count : rows;
 	std::vector<cplx> some(pair ? rows * R : 0);
 
-	for (unsigned j = 0; j < count; j++)
-		weigh(before, j, a, b, c, v + j * S, n);
+	const cplx* const v = ahead_of_matrix(*this, from, F, room, &S, a, b, c, n);
 
 	blended_times(there, rows, count, there.at(a, b, c), v, S, pair ? some.data() : to, pair ? R : D, n);
 
@@ -701,7 +781,7 @@ void AcrossOf<M>::mix_run(size_t g, cplx* row, size_t S, size_t n) const
 	unsigned b, c;
 	const unsigned a = place(g, b, c);
 
-	run(row, S, row, S, a, b, c, n);
+	run(row, S, row, S, row, S, a, b, c, n);
 
 	if ((1.f == scale.x) && (0.f == scale.y))
 		return;
@@ -713,6 +793,14 @@ void AcrossOf<M>::mix_run(size_t g, cplx* row, size_t S, size_t n) const
 
 template <class M>
 void AcrossOf<M>::mix(size_t g, cplx* v) const { mix_run(g, v, 1, 1); }
+
+__attribute__((always_inline)) inline void ask(const void* from, size_t bytes)
+{
+	const uintptr_t end = (uintptr_t)from + bytes;
+
+	for (uintptr_t at = (uintptr_t)from / 64 * 64; at < end; at += 64)
+		__builtin_prefetch((const void*)at, 0, 3);
+}
 
 template <class M>
 static bool each(const AnyEachOf<M>& op, const size_t* n)
@@ -731,10 +819,13 @@ static bool each(const AnyEachOf<M>& op, const size_t* n)
 				const cplx* const from = op.in.p + op.in.at(a, b, (unsigned)c);
 				cplx* const to = op.out.p + op.out.at(a, b, (unsigned)c);
 
-				for (unsigned j = 0; j < op.op.count; j++)
-					memcpy(v.data() + j * R, from + j * op.in.image, sizeof(cplx) * some);
+				/* Many images, a little of each: a processor does not read ahead for so many by
+				 * itself.  The next run of each is asked for in time. */
+				if (op.op.count >= MRLANG_LINES_WAYS)
+					for (unsigned j = 0; j < op.op.count; j++)
+						ask(from + j * op.in.image + R, sizeof(cplx) * R);
 
-				op.op.run(v.data(), R, w.data(), R, a, b, (unsigned)c, some);
+				op.op.run(from, op.in.image, v.data(), R, w.data(), R, a, b, (unsigned)c, some);
 
 				for (unsigned j = 0; j < made; j++)
 					write(to + j * op.out.image, w.data() + j * R, op.op.scale, (0 != op.out.adds) || ((0 == op.out.image) && (j > 0)), some);
@@ -771,14 +862,6 @@ static void zero(const AnyZero& op, const size_t* n, size_t items)
 
 /* Pieces of an image that coils which fold add to one after the other (`folds_in_turn`). */
 #define MRLANG_FOLD_TURNS 64
-
-__attribute__((always_inline)) inline void ask(const void* from, size_t bytes)
-{
-	const uintptr_t end = (uintptr_t)from + bytes;
-
-	for (uintptr_t at = (uintptr_t)from / 64 * 64; at < end; at += 64)
-		__builtin_prefetch((const void*)at, 0, 3);
-}
 
 __attribute__((always_inline)) inline void ask(const List& l, unsigned item, unsigned a, unsigned b, unsigned c, size_t n)
 {
@@ -3435,9 +3518,13 @@ struct Any {
 
 	/* Parts that are one call of `at_once` each, whose coils add to an image one after the other:
 	 * so none needs a sum of its own, and the answer is that of one thread.  For each part the
-	 * images it stores, and how many do so before it. */
+	 * images it stores, and how many do so before it.  Passes may come before that call
+	 * (`alone`), such as a basis, where they leave the answer alone. */
 	struct Turn { int64_t image; size_t rank; };
 	std::vector<std::vector<Turn>> in_turn;
+	std::vector<size_t> alone;
+	/* Entries that a thread holds for them. */
+	size_t before_turns(void) const { return std::any_of(alone.begin(), alone.end(), [](size_t n) { return n > 0; }) ? (size_t)plan.work : 0; }
 	size_t box = box_bytes();	/* bytes of a volume that a thread may hold */
 
 	/* The groups of rows that take turns.  None goes on from one plane into the next: a thread
@@ -3446,12 +3533,12 @@ struct Any {
 	size_t rows_apart(void) const { return (size_t)(plan.output[0] * ((plan.output[1] + MRLANG_LINES_GROUP - 1) / MRLANG_LINES_GROUP)); }
 
 	/* The axes that the passes of a part mix. */
-	static int axes_of(const compose::Part& part)
+	static int axes_of(const compose::Part& part, size_t from = 0)
 	{
 		int axes = 0;
 
-		for (const compose::Pass& p : part.passes)
-			axes |= 1 << ((compose::Pass::INNER == p.kind) ? 2 : p.axis);
+		for (size_t k = from; k < part.passes.size(); k++)
+			axes |= 1 << ((compose::Pass::INNER == part.passes[k].kind) ? 2 : part.passes[k].axis);
 
 		return axes;
 	}
@@ -3470,12 +3557,23 @@ struct Any {
 			const compose::Part& part = plan.parts[k];
 			std::vector<int64_t> images;
 
-			if (part.passes.size() != at_once(axes_of(part), 0, part.passes.size(), (int64_t)k, nullptr, nullptr, false, nullptr, {}, &images)) {
+			const size_t passes = part.passes.size();
+			size_t from = 0;
+
+			while ((from < passes) && (passes - from != at_once(axes_of(part, from), from, passes, (int64_t)k, nullptr, nullptr, false, nullptr, {}, &images))) {
+
+				images.clear();
+				from = (compose::Place::OUTPUT == part.passes[from].store.array) ? passes : from + 1;
+			}
+
+			if (from >= passes) {
 
 				in_turn.clear();
+				alone.clear();
 				return;
 			}
 
+			alone.push_back(from);
 			in_turn.emplace_back();
 
 			for (int64_t image : images)
@@ -3755,8 +3853,9 @@ struct Any {
 	 * core) and a volume of 48 x 96 x 96 in that of its first axis (0.56 ms).  A
 	 * volume lies in what there is for the arrays between its passes.  `asked`: nothing is done, and these are the
 	 * images it would store, in that order; `turns`: others add to them too (`in_boxes`).  The
-	 * answer: how many passes that were, 0: others. */
-	size_t at_once(int axes, size_t which, size_t to, int64_t part_of, const cplx* src, cplx* dst, bool adds, cplx* work, const compose::Strip& strip, std::vector<int64_t>* asked = nullptr, Turns* turns = nullptr) const
+	 * answer: how many passes that were, 0: others.  Several images that go one way only are
+	 * taken one after the other (`only`), once each of them is known to go so (`dry`). */
+	size_t at_once(int axes, size_t which, size_t to, int64_t part_of, const cplx* src, cplx* dst, bool adds, cplx* work, const compose::Strip& strip, std::vector<int64_t>* asked = nullptr, Turns* turns = nullptr, int64_t only = -1, bool dry = false) const
 	{
 		const compose::Part& part = plan.parts[(size_t)part_of];
 		static cplx nowhere;	/* what is only asked has no arrays */
@@ -3831,12 +3930,22 @@ struct Any {
 
 		} else {
 
-			const size_t n = chains(part, which, to, axes, true, &there);
+			size_t n = chains(part, which, to, axes, true, &there);
 
-			if ((n < 2) || (1 != there.size()))
+			if (0 == n) {
+
+				there.clear();
+				n = chains(part, which, to, axes, false, &there);
+			}
+
+			if ((0 == n) || (n < 2 * there.size()))	/* the library gains with two axes and more */
 				return 0;
 
 			end = which + n;
+
+			if (only >= 0)
+				there = { there[(size_t)only] };
+
 			back = there;
 		}
 
@@ -3878,6 +3987,20 @@ struct Any {
 				if ((x.offset < y.offset + y.size()) && (y.offset < x.offset + x.size()))
 					return 0;
 			}
+
+		if ((nullptr == inner) && (there.size() > 1)) {
+
+			const auto each = [&](bool dry) {
+
+				for (size_t c = 0; c < there.size(); c++)
+					if (0 == at_once(axes, which, to, part_of, src, dst, adds, work, strip, asked, turns, (int64_t)c, dry))
+						return false;
+
+				return true;
+			};
+
+			return (((nullptr != asked) || each(true)) && each(false)) ? end - which : 0;
+		}
 
 		/* What of the box is read and written, and the signs of the centred ones. */
 		struct End { AnyLine<1> line; compose::Triple at, n; bool sign[3]; };
@@ -4013,6 +4136,9 @@ struct Any {
 			return end - which;
 		}
 
+		if (dry)
+			return end - which;
+
 		/* All that is one number goes with the last trip. */
 		cplx made = { 1.f, 0.f };
 
@@ -4026,7 +4152,7 @@ struct Any {
 		const End& goes = last[0];
 		const compose::Place &from = part.passes[there[0].first].load, &onto = part.passes[back[0].last].store;
 		const bool same = (from.array >= 0) && (from.array == onto.array) && (from.image == onto.image);
-		const bool here = (whole || same) && (nullptr == inner) && !goes.line.out.adds && (0 == goes.line.out.row.many) && ((nullptr == turns) || (!adds && (0 == in_turn[(size_t)part_of][0].rank)))
+		const bool here = (whole || same) && (nullptr == inner) && !goes.line.out.adds && (0 == goes.line.out.row.many) && ((nullptr == turns) || (!adds && (0 == in_turn[(size_t)part_of][(size_t)std::max(only, (int64_t)0)].rank)))
 			&& (whole ? (goes.n == P) : ((goes.n[1] == P[1]) && (goes.n[2] == P[2]))) && (goes.line.out.e1 == (unsigned)P[1]) && (goes.line.out.e2 == (unsigned)P[2]) && ((compose::Place::OUTPUT == onto.array) || (same && (first[0].n == goes.n)));
 
 		/* Rows that begin a page's part apart fall on one another in a cache: 512^2 took 0.38 ms,
@@ -4206,7 +4332,7 @@ struct Any {
 
 					if (nullptr != turns) {
 
-						const Turn& mine = in_turn[(size_t)part_of][c];
+						const Turn& mine = in_turn[(size_t)part_of][c + (size_t)std::max(only, (int64_t)0)];
 
 						turn = MyTurn{ turns, mine.rank, (size_t)mine.image * rows_apart() };
 						turn.group += (whole ? 0 : z) * (((size_t)e.n[1] + MRLANG_LINES_GROUP - 1) / MRLANG_LINES_GROUP);
@@ -4528,15 +4654,27 @@ struct Any {
 		const bool apart = !from.empty() || !onto.empty() || !hold.empty();
 
 		/* Coils that a thread's own cache holds. */
-		if (!apart && !in_turn.empty() && ((COILS == way) || side_by_side(parts, 0, 1, true))) {
+		if (!apart && !in_turn.empty() && ((COILS == way) || side_by_side(parts, before_turns(), 1, true))) {
 
 			Turns turns((size_t)plan.outputs * rows_apart());
+			const size_t held = before_turns();
+			const bool adds = keep || (held > 0);	/* no array of a part lies in the output */
+
+			if (!keep && adds)
+				memset((void*)dst, 0, sizeof(cplx) * written());
 
 			over_threads(std::min(parts, (size_t)threads_of()), [&](size_t, size_t) {
 
-				for (size_t k; !turns.stop && ((k = turns.next++) < parts);)
-					if (0 == at_once(axes_of(plan.parts[k]), 0, plan.parts[k].passes.size(), (int64_t)k, src, dst, keep, nullptr, {}, nullptr, &turns))
+				const Lent own(held);
+
+				for (size_t k; !turns.stop && ((k = turns.next++) < parts);) {
+
+					const size_t from = alone[k];
+
+					if (((from > 0) && !run(0, from, { (int64_t)k, 1 }, src, dst, adds, own.p, {}, {}, true))
+							|| (0 == at_once(axes_of(plan.parts[k], from), from, plan.parts[k].passes.size(), (int64_t)k, src, dst, adds, own.p, {}, nullptr, &turns)))
 						turns.stop = true;
+				}
 			});
 
 			return ran(!turns.stop);
@@ -4673,7 +4811,7 @@ struct Any {
 		switch (way) {
 		case RULES: case PASSES: return nullptr;
 		case STRIPS: case THIN: return strip.any() ? nullptr : "no axis that all passes leave alone, with a strip for every thread's cache";
-		case COILS: return !in_turn.empty() ? nullptr : "parts that are not one transform there and back in a thread's memory";
+		case COILS: return !in_turn.empty() ? nullptr : "parts that do not end with one transform in a thread's memory";
 		case SLABS: return in_slabs ? nullptr : "parts that are not a fold, one axis there and back, and a fold";
 		case FOLDS: return !in_folds.empty() ? nullptr : "parts that do not end with a fold onto one image in a thread's memory";
 		case PARTS: return ((plan.parts.size() > 1) && (groups.size() == plan.parts.size())) ? nullptr : "one part, or parts that go together";
@@ -4710,7 +4848,7 @@ struct Any {
 		const size_t parts = plan.parts.size();
 		const bool each = side_by_side(parts, 0, 1, true);
 
-		return strip.any() ? STRIPS : (!in_turn.empty() && each) ? COILS : in_slabs ? SLABS : (!in_folds.empty() && each) ? FOLDS
+		return strip.any() ? STRIPS : (!in_turn.empty() && side_by_side(parts, before_turns(), 1, true)) ? COILS : in_slabs ? SLABS : (!in_folds.empty() && each) ? FOLDS
 			: ((parts > 1) && (groups.size() == parts) && side_by_side(parts, (size_t)plan.work, 1, true)) ? PARTS : PASSES;
 #else
 		return (0 != flat_room()) ? PLANES : LAUNCHES;

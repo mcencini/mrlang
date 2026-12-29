@@ -1316,7 +1316,7 @@ struct AcrossOf {
 	}
 
 #ifdef MRLANG_LINES_LIBRARY
-	void run(cplx* v, size_t S, cplx* to, size_t D, unsigned a, unsigned b, unsigned c, size_t n) const;
+	void run(const cplx* from, size_t F, cplx* room, size_t S, cplx* to, size_t D, unsigned a, unsigned b, unsigned c, size_t n) const;
 	void mix(size_t g, cplx* v) const;
 	void mix_run(size_t g, cplx* row, size_t S, size_t n) const;
 #endif
