@@ -324,7 +324,7 @@ class ShiftedSolution(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, b, shift, x, solve):
-        ctx.solve = solve
+        ctx.solve, ctx.real = solve, not b.is_complex()
         out = x.view_as(x)
         ctx.save_for_backward(out if ctx.needs_input_grad[1] else None, shift)
         ctx.save_for_forward(out, shift)
@@ -341,7 +341,7 @@ class ShiftedSolution(torch.autograd.Function):
         slope = None
         if x is not None:
             slope = -(w.conj() * x).real.sum().to(shift)
-        return w, slope, None, None
+        return (w.real if ctx.real else w), slope, None, None
 
     @staticmethod
     def jvp(ctx, db, ds, *_):
