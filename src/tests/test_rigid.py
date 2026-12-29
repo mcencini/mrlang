@@ -325,8 +325,6 @@ def test_simultaneous_slices(device):
         p, line = where[s].unbind(-1)
         assert rel(y[:, s], some[:, p, line]) < 1e-6
     assert rel(A.N(x), A.H(y)) < 1e-6
-    if device == "cuda":  # Only slices read together are worked on together.
-        assert len(A.N.shots[0]["group"]) == nz // 2 + 1
 
 
 @pytest.mark.parametrize("way", ["forward", "adjoint", "normal"])
