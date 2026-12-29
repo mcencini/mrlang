@@ -329,13 +329,14 @@ PyObject *step_repeated(Step &step, std::vector<int> state, bool tested, Flags m
 
 /// (the list, which of `saved(needs)` it reads, by input that needs a gradient
 /// which output that is or -1)
-PyObject *step_backward(Step &step, Flags needs, Flags given, Flags lent, bool fresh,
+PyObject *step_backward(Step &step, Flags needs, Flags some, Flags given, Flags lent, bool fresh,
                         Flags packed) {
   if (!sized("inputs", needs.size(), step.inputs.size()) ||
+      !sized("inputs", some.size(), step.inputs.size()) ||
       !sized("outputs", given.size(), step.outputs.size()) ||
       !sized("arrays", packed.size(), step.saved(needs).size()))
     return nullptr;
-  auto made = step.backward(needs, given, lent, fresh, packed);
+  auto made = step.backward(needs, some, given, lent, fresh, packed);
   Ref list = holder(compiled_type, made.list);
   return list ? tuple(std::move(list), made.wants, made.places).release() : nullptr;
 }
@@ -419,8 +420,8 @@ PyMethodDef step_methods[] = {
     python<step_repeated>("repeated",
                           "repeated(state, tested, mixed, rough, image): the step again and again, "
                           "whose outputs are these inputs of the next"),
-    python<step_backward>("backward", "backward(needs, given, lent, fresh, packed): its transpose, what "
-                                      "that reads, and where the gradients are"),
+    python<step_backward>("backward", "backward(needs, some, given, lent, fresh, packed): its transpose, "
+                                      "what that reads, and where the gradients are"),
     python<step_tangent>("tangent", "tangent(needs, moved, lent): its derivative, what that "
                                     "reads, and where the outputs' changes are"),
     python<step_adjoint>("adjoint",
