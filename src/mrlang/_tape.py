@@ -1085,6 +1085,7 @@ class _Step(Once):
         ctx.drawn = {}  # the random shifts of its proximal steps
         how = spent, ctx.drawn, reads
         made, saved, _ = plan.forward(needs, values, inputs, *how)
+        ctx.unread = ()  # see ``last``
         others = [t for t, gone in zip(inputs, spent, strict=True) if not gone]
         sizes = [t.numel() * t.element_size() for t in saved]
         saved, ctx.shapes = _lighter(saved, [*made, *others], plan.halved)
@@ -1102,7 +1103,9 @@ class _Step(Once):
     # `block.native = False` records every operation
     def backward(ctx, *grads):
         given = tuple(g is not None for g in grads)
-        if not any(given):
+        unread, ctx.unread = ctx.unread, ()
+        some = tuple(n and i not in unread for i, n in enumerate(ctx.needs))
+        if not any(given) or (unread and not any(some)):
             return (None,) * (7 + len(ctx.needs))
         # Gradients from the step after this one, which only this one reads.
         spent = tuple(ctx.owned and alone(g) for g in grads if g is not None)
@@ -1117,7 +1120,7 @@ class _Step(Once):
         for f, _ in ctx.next_functions:
             _ahead(f)
         numbers, made = ctx.plan.backward(
-            *(ctx.needs, given, ctx.values, saved, grads, spent, all(fresh)),
+            *(ctx.needs, some, given, ctx.values, saved, grads, spent, all(fresh)),
             drawn=ctx.drawn,
         )
         if ctx.device is not None:
@@ -1125,7 +1128,7 @@ class _Step(Once):
         else:
             numbers = None
         made = iter(made)
-        made = [next(made) if n else None for n in ctx.needs]
+        made = [next(made) if n else None for n in some]
         return None, None, None, None, None, None, numbers, *made
 
     absent = True
@@ -1243,6 +1246,15 @@ def one_list(made, begin):
         return None
     reads = {f for f, _ in node.next_functions[-len(node.needs) :]}
     return node if _source(begin) in reads else None
+
+
+def last(made, begin) -> None:
+    """Says that the step which made ``made`` of ``begin`` is transposed once more, for
+    what it read beside them: nobody reads the gradients of ``begin`` then."""
+    node = one_list(made, begin)
+    if node is not None and node.device is None:  # nothing in it is learned
+        first, inputs = _source(begin), node.next_functions[-len(node.needs) :]
+        node.unread = tuple(i for i, (f, _) in enumerate(inputs) if f is first)
 
 
 def _iterating(made, begin, source, moving, own, mixed: bool):
@@ -1510,12 +1522,22 @@ class Plan:
         )
 
     def backward(
-        self, needs, given, values, saved, grads, spent=(), fresh=False, drawn=None
+        self,
+        needs,
+        some,
+        given,
+        values,
+        saved,
+        grads,
+        spent=(),
+        fresh=False,
+        drawn=None,
     ):
-        """The gradients of the learned scalars and of the inputs.  ``fresh``:
-        ``saved`` are copies that nobody else reads."""
+        """The gradients of the learned scalars and of ``some`` inputs, all that
+        ``needs`` one, or without the scalars' fewer.  ``fresh``: ``saved`` are copies
+        that nobody else reads."""
         packed = tuple(isinstance(t, _Packed) for t in saved)
-        key = needs, given, spent if any(spent) else (), fresh, packed
+        key = needs, some, given, spent if any(spent) else (), fresh, packed
         if key not in self._backward:
             made, *where = self.step.backward(*key)
             self._backward[key] = Compiled(self, made), *where
