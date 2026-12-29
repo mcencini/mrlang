@@ -166,7 +166,8 @@ def table(result):
     for field, label in fields:
         p = result[field]
         lines.append(
-            f'| {label} | {p["pools"]} | {p["plans"]} | {p["fully_scored"]} | {p["near_best"]} |'
+            f'| {label} | {p["pools"]} | {p["plans"]} |'
+            f' {p["fully_scored"]} | {p["near_best"]} |'
         )
     lines.extend(
         [
@@ -187,7 +188,8 @@ def table(result):
         for field, _ in fields:
             item = result[field][key]
             cells.append(
-                f'{item["within_5pct"]}/{item["evaluated"]} ({item["worst_observed"]:.1%})'
+                f'{item["within_5pct"]}/{item["evaluated"]}'
+                f' ({item["worst_observed"]:.1%})'
                 if item["evaluated"]
                 else "—"
             )
