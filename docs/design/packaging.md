@@ -60,9 +60,9 @@ python tools/check_wheel.py                                     # where installe
 ## Three wheels on Linux x86-64
 
 The libraries for NVIDIA cards (`*_cuda.so`) are a wheel of their own,
-`mrlang-cuda` (src/cuda/, 52 MB), which `pip install mrlang[cuda]` installs, and
-which brings the generated line kernels and callbacks as a third,
-`mrlang-cuda-lines` (src/cuda_lines/): together they pass PyPI's 100 MB a
+`mrlang-cuda` (src/cuda/, some 87 MB), which `pip install mrlang[cuda]` installs, and
+which brings the generated kernels and callbacks as a third,
+`mrlang-cuda-lines` (src/cuda_lines/, some 80 MB): together they pass PyPI's 100 MB a
 file.  It is
 bartorch's arrangement (src/cuda/ there), with one package where bartorch has
 one per CUDA major: none of the libraries names a CUDA library to the linker,

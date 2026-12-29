@@ -597,7 +597,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [0, 1, 2, 3]
+        part: [0, 1, 2, 3, 4, 5]
     name: test macos-arm64 (${{ matrix.part }})
     runs-on: macos-15
     steps:
@@ -631,4 +631,4 @@ jobs:
           cp -r src/tests "$RUNNER_TEMP/repo/src/tests"
           cp -r runtime third_party tools "$RUNNER_TEMP/repo/"
           cd "$RUNNER_TEMP/repo/src/tests" && python -u -m pytest -v -rs --tb=short -p no:cacheprovider -o faulthandler_timeout=900 \
-            $(ls test_*.py | awk 'NR % 4 == ${{ matrix.part }}')
+            $(ls test_*.py | awk 'NR % 6 == ${{ matrix.part }}')
