@@ -336,14 +336,15 @@ template <unsigned W, bool FORWARD, class Op>
 bool launch_cube_side(const Cube& m, Op op, cplx* grid, cudaStream_t stream)
 {
 	static const Room room = room_of(cube_side_kernel<W, FORWARD, Op>);
-	const size_t shared = shared_of(m.P[2], W);
+	const unsigned threads = cube_threads(m.P[2] * W, room);
+	const size_t shared = shared_of(m.P[2], W, threads);
 	const cplx *table = twiddles(m.P[2]), *along = twiddles(m.P[1]);
 
 	if ((nullptr == table) || (nullptr == along)
 			|| (cudaSuccess != cudaFuncSetAttribute(cube_side_kernel<W, FORWARD, Op>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)shared)))
 		return false;
 
-	cube_side_kernel<W, FORWARD, Op><<<dim3(m.P[0], m.S), cube_threads(m.P[2] * W, room), shared, stream>>>(m, table, along, op, grid);
+	cube_side_kernel<W, FORWARD, Op><<<dim3(m.P[0], m.S), threads, shared, stream>>>(m, table, along, op, grid);
 	return true;
 }
 

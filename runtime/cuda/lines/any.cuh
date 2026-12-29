@@ -2602,14 +2602,15 @@ bool launch_any_side(const Cube& m, const Many<AnySide>& ops, cudaStream_t strea
 
 		using End = decltype(end);
 		static const Room room = room_of(any_side_kernel<W, FORWARD, End>);
-		const size_t shared = shared_of(m.P[2], W);
+		const unsigned threads = cube_threads(m.P[2] * W, room);
+		const size_t shared = shared_of(m.P[2], W, threads);
 		const cplx *table = twiddles(m.P[2]), *along = twiddles(m.P[1]);
 
 		if ((nullptr == table) || (nullptr == along)
 				|| (cudaSuccess != cudaFuncSetAttribute(any_side_kernel<W, FORWARD, End>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)shared)))
 			return false;
 
-		any_side_kernel<W, FORWARD, End><<<dim3(m.P[0] * ops.items, m.S), cube_threads(m.P[2] * W, room), shared, stream>>>(m, table, along, ops, end);
+		any_side_kernel<W, FORWARD, End><<<dim3(m.P[0] * ops.items, m.S), threads, shared, stream>>>(m, table, along, ops, end);
 		return true;
 	};
 
