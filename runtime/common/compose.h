@@ -741,6 +741,8 @@ struct Maker {
         for (int a : axes) {
           t.axis = a;
           t.length = gi[a];
+          if (t.length == 1) // the identity, a single slice's
+            continue;
           if (t.centred && (t.length & 1))
             return no("a centred transform of odd length");
           if (limits.length && !limits.length(t.length, a))
@@ -1769,37 +1771,58 @@ struct Group {
 
 namespace detail {
 
-/// Whether `c` is `a` but for where it reads and writes, and lies `i` times as far on as `b`.
-inline bool goes_on(const std::vector<Weight> &a, const std::vector<Weight> &b,
-                    const std::vector<Weight> &c, int64_t i) {
-  bool ok = a.size() == b.size() && a.size() == c.size();
-  for (size_t k = 0; ok && k < a.size(); ++k)
-    ok = a[k].s == c[k].s && a[k].step == c[k].step && a[k].number == c[k].number &&
-         c[k].data - a[k].data == i * (b[k].data - a[k].data);
-  return ok;
+/// Whether two passes do the same, wherever they read and write.
+inline bool like(const std::vector<Weight> &a, const std::vector<Weight> &c) {
+  return std::equal(a.begin(), a.end(), c.begin(), c.end(), [](const Weight &u, const Weight &w) {
+    return u.s == w.s && u.step == w.step && u.number == w.number;
+  });
 }
 
-inline bool goes_on(const Place &a, const Place &b, const Place &c, int64_t i) {
+inline bool like(const Place &a, const Place &c) {
   return a.array == c.array && a.step == c.step && a.table == c.table && a.grid == c.grid &&
-         a.samples == c.samples && c.image - a.image == i * (b.image - a.image) &&
-         goes_on(a.weights, b.weights, c.weights, i);
+         a.samples == c.samples && like(a.weights, c.weights);
 }
 
-inline bool goes_on(const Pass &a, const Pass &b, const Pass &c, int64_t i) {
-  bool ok = a.kind == c.kind && a.axis == c.axis && a.forward == c.forward &&
-            a.centred == c.centred && a.length == c.length && a.from == c.from && a.to == c.to &&
-            a.cut == c.cut && a.table == c.table && a.grid == c.grid && a.samples == c.samples && a.in == c.in && a.out == c.out && a.first == c.first && a.then == c.then &&
-            a.count == c.count && a.rows == c.rows && a.scale[0] == c.scale[0] &&
-            a.scale[1] == c.scale[1] && goes_on(a.middle, b.middle, c.middle, i) &&
-            goes_on(a.load, b.load, c.load, i) && goes_on(a.store, b.store, c.store, i) &&
-            a.matrices.size() == b.matrices.size() && a.matrices.size() == c.matrices.size();
-  for (size_t k = 0; ok && k < a.matrices.size(); ++k) {
-    const Matrix &u = a.matrices[k], &v = b.matrices[k], &w = c.matrices[k];
-    ok = u.s == w.s && u.row == w.row && u.column == w.column && u.number == w.number &&
-         u.packed == w.packed && u.line == w.line && u.begin == w.begin && u.blend.same(w.blend) &&
-         w.blend.data - u.blend.data == i * (v.blend.data - u.blend.data) &&
-         w.data - u.data == i * (v.data - u.data) && w.kept - u.kept == i * (v.kept - u.kept);
+inline bool like(const Pass &a, const Pass &c) {
+  return a.kind == c.kind && a.axis == c.axis && a.forward == c.forward && a.centred == c.centred &&
+         a.length == c.length && a.from == c.from && a.to == c.to && a.cut == c.cut &&
+         a.table == c.table && a.grid == c.grid && a.samples == c.samples && a.in == c.in &&
+         a.out == c.out && a.first == c.first && a.then == c.then && a.count == c.count &&
+         a.rows == c.rows && a.scale[0] == c.scale[0] && a.scale[1] == c.scale[1] &&
+         like(a.middle, c.middle) && like(a.load, c.load) && like(a.store, c.store) &&
+         std::equal(a.matrices.begin(), a.matrices.end(), c.matrices.begin(), c.matrices.end(),
+                    [](const Matrix &u, const Matrix &w) {
+                      return u.s == w.s && u.row == w.row && u.column == w.column &&
+                             u.number == w.number && u.packed == w.packed && u.line == w.line &&
+                             u.begin == w.begin && u.blend.same(w.blend);
+                    });
+}
+
+/// Where a pass reads and writes, in images and bytes.
+template <class What> void places_of(const Pass &p, const What &what) {
+  const auto bytes = [&](const void *at) { what(int64_t(reinterpret_cast<intptr_t>(at))); };
+  for (const Place *at : {&p.load, &p.store}) {
+    what(at->image);
+    for (const Weight &w : at->weights)
+      bytes(w.data);
   }
+  for (const Weight &w : p.middle)
+    bytes(w.data);
+  for (const Matrix &m : p.matrices)
+    bytes(m.data), bytes(m.blend.data), bytes(m.kept);
+}
+
+/// Whether `c` is `a` but for that, and lies `i` times as far on as `b`.
+inline bool goes_on(const Pass &a, const Pass &b, const Pass &c, int64_t i) {
+  if (!like(a, b) || !like(a, c))
+    return false;
+  std::array<std::vector<int64_t>, 3> at;
+  const Pass *const all[] = {&a, &b, &c};
+  for (size_t k = 0; k < 3; ++k)
+    places_of(*all[k], [&](int64_t place) { at[k].push_back(place); });
+  bool ok = true;
+  for (size_t k = 0; ok && k < at[0].size(); ++k)
+    ok = at[2][k] - at[0][k] == i * (at[1][k] - at[0][k]);
   return ok;
 }
 
@@ -1874,15 +1897,122 @@ inline std::vector<Group> groups(const Plan &plan, int64_t most) {
   return out;
 }
 
+/// Parts that take flat images through a transform along an outer axis, the innermost one with
+/// its adjoint and the way back: all of `items` images times `coils` that add up in each.  A
+/// card may then do the three passes of a plane in one launch, and keep what lies between them
+/// in its cache (runtime/cuda/lines/plane.cuh).
+struct Planes {
+  int64_t items = 0, coils = 0;
+  int64_t item = 0, coil = 0; ///< from a part to that of the next image, and of the next coil
+  int64_t first = 0;
+};
+
+namespace detail {
+
+/// Whether from one image to the next, and from one coil to the next, everything goes on by as
+/// much, and only the first coil of an image writes it anew.
+inline bool even(const Plan &plan, const Planes &p) {
+  const auto part = [&](int64_t c, int64_t i) -> const Part & {
+    return plan.parts[size_t(p.first + c * p.coil + i * p.item)];
+  };
+  const auto places = [](const Part &part, std::vector<int64_t> *to) {
+    to->clear();
+    for (const Pass &pass : part.passes)
+      places_of(pass, [&](int64_t place) { to->push_back(place); });
+  };
+  std::array<std::vector<int64_t>, 4> at;
+  places(part(0, 0), &at[0]);
+  places(part(0, p.items > 1 ? 1 : 0), &at[1]);
+  places(part(p.coils > 1 ? 1 : 0, 0), &at[2]);
+  for (int64_t c = 0; c < p.coils; ++c)
+    for (int64_t i = 0; i < p.items; ++i) {
+      const Part &a = part(0, 0), &b = part(c, i);
+      if (!alike(a, b) || b.passes.back().store.adds != (c > 0))
+        return false;
+      for (size_t k = 0; k < a.passes.size(); ++k)
+        if (!like(a.passes[k], b.passes[k]))
+          return false;
+      places(b, &at[3]);
+      for (size_t k = 0; k < at[0].size(); ++k)
+        if (at[3][k] - at[0][k] != i * (at[1][k] - at[0][k]) + c * (at[2][k] - at[0][k]))
+          return false;
+    }
+  return true;
+}
+
+} // namespace detail
+
+/// All parts as such, or none: as many images at once as go on evenly, such as the slices of
+/// one frame where all frames have the same maps.
+inline std::vector<Planes> planes(const Plan &plan) {
+  const auto &parts = plan.parts;
+  const int64_t all = int64_t(parts.size());
+  if (all < 1 || parts[0].passes.size() != 3)
+    return {};
+  const Pass &to = parts[0].passes[0], &row = parts[0].passes[1], &from = parts[0].passes[2];
+  const int a = to.axis;
+  if (to.kind != Pass::LINE || from.kind != Pass::LINE || row.kind != Pass::INNER || a == 2 ||
+      from.axis != a || !to.forward || from.forward || to.length != from.length ||
+      to.centred != from.centred || row.count != 1 || !row.matrices.empty() ||
+      to.load.array != Place::INPUT || from.store.array != Place::OUTPUT ||
+      to.load.table.many != 0 || from.store.table.many != 0)
+    return {};
+  // All of k-space lies between them, and a plane begins and ends with the same rows.
+  if (to.to != 0 || from.from != 0 || to.out != row.in || row.in != from.in ||
+      row.in[a] != to.length || to.in[1 - a] != from.out[1 - a] || to.in[2] != from.out[2])
+    return {};
+  // What lies between the transforms is put on in the k-space of the rows: so it is the same
+  // along them where a row is still, or again, an image.
+  for (const Part &part : parts)
+    if (part.passes.size() == 3)
+      for (const auto *some : {&part.passes[0].store.weights, &part.passes[1].load.weights,
+                               &part.passes[1].store.weights, &part.passes[2].load.weights})
+        for (const Weight &w : *some)
+          if (w.s[2] != 0)
+            return {};
+  const auto image = [&](int64_t k) {
+    const auto &passes = parts[size_t(k)].passes;
+    return passes.size() == 3 ? passes[2].store.image : -1;
+  };
+  const auto source = [&](int64_t k) { return parts[size_t(k)].passes[0].load.image; };
+  const bool coils_first = all > 1 && image(1) == image(0);
+  int64_t run = 1;
+  while (run < all && (image(run) == image(0)) == coils_first)
+    ++run;
+  if (all % run != 0)
+    return {};
+  Planes p = coils_first ? Planes{all / run, run, run, 1} : Planes{run, all / run, 1, run};
+  const int64_t items = p.items;
+  // The coils of an image read one and write one, and none of another one writes that.
+  for (int64_t i = 0; i < items; ++i)
+    for (int64_t c = 0; c < p.coils; ++c)
+      if (image(i * p.item + c * p.coil) != image(i * p.item) ||
+          source(i * p.item + c * p.coil) != source(i * p.item) ||
+          (i > 0 && image(i * p.item) <= image((i - 1) * p.item)))
+        return {};
+  while (p.items > 1 && !detail::even(plan, p))
+    do
+      --p.items;
+    while (items % p.items != 0);
+  std::vector<Planes> out;
+  for (p.first = 0; p.first < items * p.item; p.first += p.items * p.item) {
+    if (!detail::even(plan, p))
+      return {};
+    out.push_back(p);
+  }
+  return out;
+}
+
 /// Some places of axes that no pass mixes: all passes can do these before the next, in
 /// arrays that hold no more than them.
 struct Strip {
   Triple lo{}, n{}, of{}; ///< the first, how many, and of how many; none: all places
+  bool whole = false;     ///< its places lie in arrays of all places, not in some of its own
   bool has(int d) const { return n[size_t(d)] > 0; }
   bool any() const { return has(0) || has(1) || has(2); }
   /// Of so many entries of the arrays, those that a strip holds.
   int64_t held(int64_t entries) const {
-    for (int d = 0; d < 3; ++d)
+    for (int d = 0; d < 3 && !whole; ++d)
       entries = has(d) ? entries / of[size_t(d)] * n[size_t(d)] : entries;
     return entries;
   }
@@ -1890,31 +2020,31 @@ struct Strip {
 
 namespace detail {
 
+/// Whether a pass takes each place of `axis` by itself, as many as `is` allows.
+template <class Is> bool unmixed(const Pass &p, int axis, const Is &is) {
+  if (Maker::picks(p.kind) && p.table.begin <= axis && axis < p.table.end)
+    // Along the first axis of its table a part of the short grid is a part of the list.
+    return p.kind == Pass::PICK && p.table.begin == axis && is((p.forward ? p.in : p.out)[axis]) &&
+           (p.forward ? p.store.array == Place::OUTPUT : p.load.array == Place::INPUT);
+  bool ok = p.kind != Pass::SIDE && p.kind != Pass::TURN && p.first[axis] == 0 && p.then[axis] == 0 &&
+            ((p.kind != Pass::LINE && p.kind != Pass::ROUND) || p.axis != axis) && (p.kind != Pass::INNER || axis != 2);
+  for (const Place *side : {&p.load, &p.store})
+    ok = ok && (side->table.many == 0 || axis < side->table.begin || side->table.end <= axis);
+  for (const Matrix &m : p.matrices)
+    ok = ok && !m.kept && !m.line && !m.blend.data;
+  return ok && is(p.in[axis]) && is(p.out[axis]);
+}
+
 /// How far `axis` goes in the arrays between the passes, 0 where some pass mixes it.
 inline int64_t unmixed(const Plan &plan, int axis) {
   int64_t n = 0;
   bool ok = true;
-  const auto is = [&](int64_t m) { ok = ok && (n = n ? n : m) == m; };
+  const auto is = [&](int64_t m) { return (n = n ? n : m) == m; };
   for (const Part &part : plan.parts) {
     for (const Array &a : part.arrays)
-      is(a.box[axis]);
-    for (const Pass &p : part.passes) {
-      if (Maker::picks(p.kind) && p.table.begin <= axis && axis < p.table.end) {
-        // Along the first axis of its table a part of the short grid is a part of the list.
-        ok = ok && p.kind == Pass::PICK && p.table.begin == axis;
-        is((p.forward ? p.in : p.out)[axis]);
-        ok = ok && (p.forward ? p.store.array == Place::OUTPUT : p.load.array == Place::INPUT);
-        continue;
-      }
-      for (const Place *side : {&p.load, &p.store})
-        ok = ok && (side->table.many == 0 || axis < side->table.begin || side->table.end <= axis);
-      ok = ok && p.kind != Pass::SIDE && p.kind != Pass::TURN && p.first[axis] == 0 && p.then[axis] == 0 &&
-           ((p.kind != Pass::LINE && p.kind != Pass::ROUND) || p.axis != axis) && (p.kind != Pass::INNER || axis != 2);
-      for (const Matrix &m : p.matrices)
-        ok = ok && !m.kept && !m.line && !m.blend.data;
-      is(p.in[axis]);
-      is(p.out[axis]);
-    }
+      ok = ok && is(a.box[axis]);
+    for (const Pass &p : part.passes)
+      ok = ok && unmixed(p, axis, is);
   }
   return ok ? n : 0;
 }
@@ -1924,7 +2054,7 @@ inline int64_t unmixed(const Plan &plan, int axis) {
 namespace detail {
 
 /// A pass over `n` places of axis `d` from `lo` on.
-inline void cut(Pass &p, int d, int64_t lo, int64_t n) {
+inline void cut(Pass &p, int d, int64_t lo, int64_t n, bool whole) {
   if (Maker::picks(p.kind) && p.table.begin <= d && d < p.table.end) {
     Table &t = p.table;
     int64_t behind = 1;
@@ -1952,8 +2082,8 @@ inline void cut(Pass &p, int d, int64_t lo, int64_t n) {
   for (Matrix &m : p.matrices)
     m.data += lo * m.s[d] * bytes_of(m.number);
   p.in[d] = p.out[d] = n;
-  p.first[d] = p.load.array < 0 ? lo : 0;
-  p.then[d] = p.store.array < 0 ? lo : 0;
+  p.first[d] = whole || p.load.array < 0 ? lo : 0;
+  p.then[d] = whole || p.store.array < 0 ? lo : 0;
 }
 
 } // namespace detail
@@ -1962,8 +2092,69 @@ inline void cut(Pass &p, int d, int64_t lo, int64_t n) {
 inline Pass cut(Pass p, const Strip &strip) {
   for (int d = 0; d < 3; ++d)
     if (strip.has(d))
-      detail::cut(p, d, strip.lo[d], strip.n[d]);
+      detail::cut(p, d, strip.lo[d], strip.n[d], strip.whole);
   return p;
+}
+
+/// Passes `begin` to `end` of a part that take each of `n` places of `axis` by themselves: some
+/// places may go through all of them before the next ones.  `n` 0: one pass, all places.
+struct Stage {
+  size_t begin = 0, end = 0;
+  int axis = 0;
+  int64_t n = 0;
+};
+
+/// The passes of a part in the stages that take the least trips through the memory.  A stage is
+/// one trip; along the last axis, whose places lie in pieces of a row, one and a half.
+/// `along` says whether `n` places of an axis can be shared out at all.
+/// Arrays that share memory, one after the other, are not in one stage: the places of a thread
+/// may be done with the first while others still need it.
+template <class Along> std::vector<Stage> stages(const Part &part, const Along &along) {
+  constexpr size_t longest = 256; // a product of thousands of passes is not compared all with all
+  const size_t passes = part.passes.size();
+  std::vector<Stage> best(passes + 1);                 // the one that ends there
+  std::vector<double> trips(passes + 1, double(passes) + 1);
+  trips[0] = 0;
+  const auto take = [&](const Stage &s, double cost) {
+    if (trips[s.begin] + cost < trips[s.end]) {
+      trips[s.end] = trips[s.begin] + cost;
+      best[s.end] = s;
+    }
+  };
+  for (size_t at = 0; at < passes; ++at) {
+    take({at, at + 1, 0, 0}, 1);
+    for (int axis = 0; axis < 3; ++axis) {
+      int64_t n = 0;
+      const auto is = [&](int64_t m) { return (n = n ? n : m) == m; };
+      std::vector<int> used;
+      const auto apart = [&](int array) {
+        const Array &a = part.arrays[size_t(array)];
+        for (int other : used) {
+          const Array &b = part.arrays[size_t(other)];
+          if (other != array && a.offset < b.offset + b.size() && b.offset < a.offset + a.size())
+            return false;
+        }
+        if (std::find(used.begin(), used.end(), array) == used.end())
+          used.push_back(array);
+        return true;
+      };
+      for (size_t k = at; k < std::min(passes, at + longest); ++k) {
+        const Pass &p = part.passes[k];
+        // An innermost pass goes over rows that lie one behind the other.
+        bool ok = !detail::Maker::picks(p.kind) && (p.kind != Pass::INNER || axis == 0) && detail::unmixed(p, axis, is);
+        for (const Place *side : {&p.load, &p.store})
+          ok = ok && (side->array < 0 || (is(part.arrays[size_t(side->array)].box[size_t(axis)]) && apart(side->array)));
+        if (!ok)
+          break;
+        if (k > at && along(axis, n))
+          take({at, k + 1, axis, n}, axis == 2 ? 1.5 : 1);
+      }
+    }
+  }
+  std::vector<Stage> out;
+  for (size_t end = passes; end > 0; end = best[end].begin)
+    out.insert(out.begin(), best[end]);
+  return out;
 }
 
 /// Bytes of images that the passes read and write; what is added to is read as well.

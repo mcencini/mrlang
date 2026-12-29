@@ -222,7 +222,8 @@ template <bool Pairs, class F, class W> __global__ void k_shrunk(F f, W w, real 
 }
 
 /// See Cpu::leaning.
-template <class F, class W> __global__ void k_leaning(F f, W w, const cx *p, real t, Layout l) {
+template <class F, class W, class P>
+__global__ void k_leaning(F f, W w, P p, real t, bool after, Layout l) {
   const int64_t n = l.kept[0] * l.kept[1];
   EACH(i, n) {
     const int64_t at = place(l, i);
@@ -232,8 +233,8 @@ template <class F, class W> __global__ void k_leaning(F f, W w, const cx *p, rea
       m += square<real>(a);
       d += dot<real>(a, w[at + o]);
     }
-    const real size = sqrt(m), own = t * l.factor(at);
-    const bool on = size > own;
+    const real length = sqrt(m), own = t * l.factor(at), size = after ? length + own : length;
+    const bool on = length > 0 && size > own;
     const cx c = {on ? 1 - own / size : real(0), on ? own / size * d / m : real(0)};
     JOINT(o, l) f(at + o, c);
   }
@@ -268,17 +269,10 @@ __global__ void k_tangent(cx *z, P p, real t, real lift, Layout l, bool rest,
       m += a.x * a.x + a.y * a.y;
       d += a.x * b.x + a.y * b.y;
     }
-    const real by = l.factor(at), length = sqrt(m), size = length + by * lift, own = by * t;
-    const bool on = length > 0 && size > own;
-    sum -= on ? by * d / length : real(0);
-    d = on ? own / size * d / m : real(0);
-    m = on ? own / size : real(1);
-    d = rest ? -d : d;
-    m = rest ? m : 1 - m;
-    JOINT(o, l) {
-      cx a = p[at + o], b = z[at + o];
-      z[at + o] = {m * b.x + d * a.x, m * b.y + d * a.y};
-    }
+    const real by = l.factor(at), length = sqrt(m);
+    const Bend bend(m, d, length, length + by * lift, by * t, rest);
+    sum -= bend.on ? by * d / length : real(0);
+    JOINT(o, l) z[at + o] = bend(z[at + o], p[at + o]);
   }
   if (parts)
     keep(parts, shared, sum);
@@ -406,6 +400,7 @@ struct Cuda : Passes<Cuda> {
   };
   Nothing alone() const { return {}; }
   Nothing trips(const Program &) const { return {}; }
+  static constexpr bool Fetches = true;
   static constexpr bool joins(const Program &, int32_t, int32_t) { return false; }
   int spread(const Step &, const void *, void *) { return 1; } // the CPU's
   void *queue() const { return stream; }
@@ -531,8 +526,9 @@ struct Cuda : Passes<Cuda> {
     k_shrunk<true, F, W>
         <<<blocks(l.kept[0] * l.kept[1]), WIDTH, 0, stream>>>(f, w, real(t), l);
   }
-  template <class W, class F> void leaning(W w, const cx *p, double t, const Layout &l, F f) {
-    k_leaning<F, W><<<blocks(l.kept[0] * l.kept[1]), WIDTH, 0, stream>>>(f, w, p, real(t), l);
+  template <class W, class P, class F>
+  void leaning(W w, P p, double t, bool after, const Layout &l, F f) {
+    k_leaning<<<blocks(l.kept[0] * l.kept[1]), WIDTH, 0, stream>>>(f, w, p, real(t), after, l);
   }
   template <class P> void near(P pass, const Grid &grid, int64_t n, int slot) {
     double *parts = P::Out ? at(slot) : nullptr;

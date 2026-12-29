@@ -159,7 +159,18 @@ int main(void)
 def test_every_length_is_its_sum_and_back(tmp_path):
     source, program = tmp_path / "t.cpp", tmp_path / "t"
     source.write_text(PROGRAM)
-    build = [CXX, "-std=c++17", "-O2", "-w", "-I", LINES, source, "-o", program]
+    build = [
+        CXX,
+        "-D_USE_MATH_DEFINES",
+        "-std=c++17",
+        "-O2",
+        "-w",
+        "-I",
+        LINES,
+        source,
+        "-o",
+        program,
+    ]
     subprocess.run(build, check=True)
     done = subprocess.run([program], capture_output=True, text=True)
     assert done.returncode == 0, done.stdout

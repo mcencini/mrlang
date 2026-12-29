@@ -92,18 +92,24 @@ output, as `linearity`. It is large where the noise is too large for first order
 solver stopped before its solution, where a prior switches, and where a branch
 lost its derivative (`detach`). It is a measurement along one draw, not a bound.
 
+It also counts how far the middle of the two runs is from the output, which the difference does
+not see: `x^2` at 0 has no derivative and a noise of `sqrt(2) std^2`, and is refused; at half a
+`std` from 0 first order is 40 % low, and `linearity` 1.7, where the difference alone gives 0 (GPT, 472cc260).
+Values of `linearity` elsewhere in this note are from before that, of the difference alone, but
+for the next table.
+
 Above 0.05 the program runs twice more with an eighth of that draw, as `derivative`. What a
 bent program adds goes away with the step, a derivative that is another program's does not, and
-rounding grows, so a warning comes where both numbers are above 0.1. SENSE with every third line
+rounding grows, so a warning comes where both numbers are above 0.1 (`derivative` is of the difference alone). SENSE with every third line
 of 64 x 64, 6 coils, the magnitude of `mr.cg` after some iterations, 200 draws and repeats:
 
 | iterations | median of draws / repeats | `linearity` | `derivative` | |
 | --- | --- | --- | --- | --- |
-| 3 | 1.07 | 0.29 | 0.10 | |
-| 5 | 1.57 | 0.53 | 0.47 | warning |
-| 8 | 1.13 | 0.31 | 0.16 | warning |
-| 12 | 1.01 | 0.27 | 0.05 | |
-| 40 | 1.00 | 0.26 | 0.04 | |
+| 3 | 1.07 | 0.49 | 0.10 | |
+| 5 | 1.57 | 0.61 | 0.47 | warning |
+| 8 | 1.13 | 0.50 | 0.16 | warning |
+| 12 | 1.01 | 0.51 | 0.05 | |
+| 40 | 1.00 | 0.50 | 0.04 | |
 
 `linearity` alone does not tell 8 iterations from 40: most of it is the magnitude where there is
 no object. For a run that is meant to stop early take `replicas`. The derivative of the steps

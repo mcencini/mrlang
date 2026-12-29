@@ -27,12 +27,13 @@ namespace mrlang_solvers {
 /// The terms of a sum that count.  Nobody may have filled the array of one with zero.
 struct Counted {
   int32_t in[TERMS], terms = 0;
-  double c[TERMS];
+  double c[TERMS], d[TERMS]; // d: of the second result, if any
 
   explicit Counted(const Op &o) {
     for (int k = 0; k < o.terms; ++k)
-      if (o.c[k] != 0 || (terms == 0 && k + 1 == o.terms)) {
+      if (o.c[k] != 0 || o.d[k] != 0 || (terms == 0 && k + 1 == o.terms)) {
         in[terms] = o.in[k];
+        d[terms] = o.d[k];
         c[terms++] = o.c[k];
       }
   }
@@ -122,6 +123,52 @@ template <class V> bool fused(V &v, const Op &o, const Op &next, void **buffers)
   }
 }
 
+/// The operation `i`, a lift, and the derivatives of shrinkages applied to it where it lies,
+/// as one pass: the last operation that this did, or `i` for none.
+template <class V, class Due>
+int64_t derived(V &v, const Layer &f, int64_t i, void **buffers, const Due &due) {
+  const Op &o = f.ops[i];
+  const bool field = o.in[1] >= 0;
+  if (o.factors >= 0 || o.in[0] < 0 || field == bool(o.part) || o.grid->pairs || o.terms < 1)
+    return i;
+  const int count = field ? 2 : 1, rank = int(o.grid->rank);
+  const Op *found[2] = {};
+  int64_t last = i;
+  for (int k = 0; k < count; ++last) {
+    if (last + 1 == f.count)
+      return i;
+    const Op &next = f.ops[last + 1];
+    const bool same = next.kind == SUM && next.dual < 0 && next.terms == 1 && next.c[0] == 1 &&
+                      next.in[0] == o.out && next.out == o.out;
+    if (same)
+      continue;
+    const int64_t size = o.size * (k ? rank * (rank + 1) / 2 : rank);
+    if (next.kind != TANGENT || next.out != o.out || !due(next) || next.t <= 0 || next.result ||
+        next.split != k * o.size * rank || next.size != size ||
+        !Tangent<cx *>::fits(*next.layout, o.size, int(size / o.size)))
+      return i;
+    found[k++] = &next;
+  }
+  auto at = [&](int k) { return o.in[k] < 0 ? nullptr : buffers[o.in[k]]; };
+  void *in[] = {at(2), at(3)};
+  auto run = [&](auto point) {
+    using P = decltype(point(*found[0]));
+    auto one = [&](const Op &t) {
+      const Layout &l = *t.layout;
+      const bool apart = l.joint[0] * l.joint[1] == 1;
+      return Tangent<P>{point(t), l, real(t.t), real(t.lift), t.part != 0, apart, o.size};
+    };
+    Differences<V>{v, *o.grid, o.size}.derived(at(0), at(1), o.c[0], o.c[1], o.terms, in, o.c + 2,
+                                            buffers[o.out], one(*found[0]),
+                                            one(*found[count - 1]));
+  };
+  if (found[0]->stored)
+    run([&](const Op &t) { return Packed(buffers[t.in[0]], t.stored, t.split); });
+  else
+    run([&](const Op &t) { return static_cast<const cx *>(buffers[t.in[0]]) + t.split; });
+  return last;
+}
+
 /// Keeps apart what was put off and proximal steps in the same memory: a place of a
 /// transform on a shifted grid is not that of the image.
 class Rooms {
@@ -199,16 +246,28 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms, bool ahead = fals
       }
     act(Whole{static_cast<cx *>(w)});
   };
+  // act(the point of a derivative, that of its second part): the shrinkage's argument,
+  // or in halves its result, whose zeros say which entries it took all of
+  auto points = [](const Op &o, auto act) {
+    if (o.unit > 0) {
+      auto halved = [](const void *p, double u) {
+        return Halved{static_cast<Half *>(const_cast<void *>(p)), float(u), float(1 / u)};
+      };
+      return act(halved(o.point, o.unit), halved(o.beyond, o.beyond ? o.further : 1));
+    }
+    act(static_cast<const cx *>(o.point), static_cast<const cx *>(o.beyond));
+  };
   // act(the directions, the strains) of c_0 z + c_1 w
   auto shared = [&](const Op &o, const double *by, void *w, auto act) {
     const real both = real(by[0] + by[1]), less = real(by[0]);
     if (o.point) {
       const auto *c = static_cast<const cx *>(buffers[o.factors]);
-      const auto *p = static_cast<const cx *>(o.point), *q = static_cast<const cx *>(o.beyond);
-      return held_in(o, w, [&](auto all) {
-        using W = decltype(all);
-        act(Leaning<W>{all, c, o.size, o.split, both, less, p},
-            Leaning<W>{all + o.grid->rank * o.size, c + o.size, o.size, o.split, both, less, q});
+      return points(o, [&](auto p, auto q) {
+        held_in(o, w, [&](auto all) {
+          using L = Leaning<decltype(all), decltype(p)>;
+          act(L{all, c, o.size, o.split, both, less, p},
+              L{all + o.grid->rank * o.size, c + o.size, o.size, o.split, both, less, q});
+        });
       });
     }
     if (o.grid->pairs) { // total variation alone: no strains
@@ -317,6 +376,9 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms, bool ahead = fals
     case SUM:
       if (o.terms == 0)
         v.combine(false, 0, out, out, o.size);
+      else if (dual)
+        summed(Counted(o), buffers,
+               [&, s = Counted(o)](auto w) { v.both(w, s.d, out, dual, o.size); });
       else if (const Counted s(o); s.terms > 1 || s.c[0] != 1 || s.in[0] != o.out)
         summed(s, buffers, [&](auto s) { v.assign(s, out, o.size); });
       break;
@@ -326,11 +388,12 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms, bool ahead = fals
         summed(Counted(o), buffers, [&](auto s) { v.assign(s, dual ? dual : out, o.size); });
         if (dual)
           v.combine(false, 1, dual, out, o.size);
-        const cx *const points[] = {static_cast<const cx *>(o.point),
-                                    static_cast<const cx *>(o.beyond)};
-        v.tangent(z, points[0], o.t, 0, *o.layout, -1);
-        if (o.second)
-          v.tangent(z + o.split, points[1], o.ratio * o.t, 0, *o.second, -1);
+        points(o, [&](auto p, auto q) {
+          const double t = o.t, s = o.ratio * o.t;
+          v.tangent(z, p, t, o.unit > 0 ? t : 0, *o.layout, -1);
+          if (o.second)
+            v.tangent(z + o.split, q, s, o.unit > 0 ? s : 0, *o.second, -1);
+        });
         if (dual)
           v.combine(true, -1, out, dual, o.size);
       } else if (o.t > 0) {
@@ -420,12 +483,14 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms, bool ahead = fals
       const int64_t all = o.part ? o.terms * o.size : o.second ? 2 * each : o.size;
       if (o.point) {
         auto *f = static_cast<cx *>(out);
-        const auto *p = static_cast<const cx *>(o.point), *q = static_cast<const cx *>(o.beyond);
         most = std::max(most, o.t);
-        held_in(o, buffers[o.in[0]], [&](auto w) {
-          v.leaning(w, p, o.t, *o.layout, Keep<cx>{f, o.part ? 0 : o.size});
-          if (o.second)
-            v.leaning(w + o.split, q, o.ratio * o.t, *o.second, Keep<cx>{f + o.size, o.size});
+        points(o, [&](auto p, auto q) {
+          held_in(o, buffers[o.in[0]], [&](auto w) {
+            v.leaning(w, p, o.t, o.unit > 0, *o.layout, Keep<cx>{f, o.part ? 0 : o.size});
+            if (o.second)
+              v.leaning(w + o.split, q, o.ratio * o.t, o.unit > 0, *o.second,
+                        Keep<cx>{f + o.size, o.size});
+          });
         });
         break;
       }
@@ -476,6 +541,11 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms, bool ahead = fals
         });
         break;
       }
+      if constexpr (V::Fetches)
+        if (const int64_t last = derived(v, f, i, buffers, due); last > i) {
+          i = last;
+          break;
+        }
       Differences<V>{v, *o.grid, o.size}.lift(at(0), at(1), o.c[0], o.c[1], o.terms, in, o.c + 2,
                                               out, o.part);
       break;

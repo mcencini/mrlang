@@ -67,7 +67,7 @@ constexpr int64_t REFRESH = 10;
 
 enum OpKind : int32_t {
   RUN = 0,     // out = A in
-  SUM = 1,     // out = sum_i c_i in_i
+  SUM = 1,     // out = sum_i c_i in_i, and with `dual` that = sum_i d_i in_i
   SHRINK = 2,  // w = sum_i c_i in_i;  out = w shrunk by t;  dual = w - out
   CLAMP = 3,   // out = the parts of in that are above zero
   TANGENT = 4, // out = the derivative of a shrinkage by t applied to out, or with `part`
@@ -111,7 +111,7 @@ struct Op {
   // right-hand side is the residual less in[0] plus in[1], or NORM has seen it: -1.
   int32_t in[TERMS];
   int32_t out, dual; // dual: or -1
-  double c[TERMS];
+  double c[TERMS], d[TERMS]; // d: of a SUM with two results
   double t;
   double lift;            // TANGENT: see `tangent`
   int64_t size;           // complex entries
@@ -136,6 +136,8 @@ struct Op {
   int32_t factors;
   int32_t half;         // with FACTORS: w, and what LIFT makes of it, are in halves
   int64_t stored;       // TANGENT: in[0] is `Stored`, of so many entries, or 0
+  // `point` is `Halved`, of this unit, and what the shrinkage returned; or 0.  `beyond`.
+  double unit, further;
   int32_t rank;         // SHRINK: of the array, or 0 where it is not known, and
   const int64_t *shape; // its axes, by which a backend may cut it
   Prox *prox;           // STEP and BACK, which have the array `dual` to work in, or -1

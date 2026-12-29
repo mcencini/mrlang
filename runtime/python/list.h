@@ -232,7 +232,8 @@ PyObject *step_near(Step &step, int what, mrlang::list::Shape image, mrlang::lis
   return none();
 }
 PyObject *step_shrinkage(Step &step, int what, Address first, Address second, int64_t split,
-                         double ratio, Address point, Address beyond) {
+                         double ratio, Address point, Address beyond, double unit,
+                         double further) {
   if (PyErr_Occurred())
     return nullptr;
   auto &w = described(step, what);
@@ -242,6 +243,8 @@ PyObject *step_shrinkage(Step &step, int what, Address first, Address second, in
   w.ratio = ratio;
   w.point = point.at;
   w.beyond = beyond.at;
+  w.unit = unit;
+  w.further = further;
   return none();
 }
 PyObject *step_system(Step &step, int what, int identities, std::vector<int> terms, double tol,
@@ -283,7 +286,8 @@ PyObject *step_proximal(Step &step, int what, mrlang::list::Shape room,
 }
 
 /// The inputs' numbers.
-PyObject *step_finish(Step &step, std::vector<int> outputs, Flags learned, int constant) {
+PyObject *step_finish(Step &step, std::vector<int> outputs, Flags learned, int constant,
+                      bool card) {
   if (!known(step, outputs))
     return nullptr;
   int whats = 0;
@@ -291,7 +295,7 @@ PyObject *step_finish(Step &step, std::vector<int> outputs, Flags learned, int c
     whats = std::max(whats, n.what + 1);
   if (whats)
     described(step, whats - 1);
-  step.finish(std::move(outputs), learned, constant);
+  step.finish(std::move(outputs), learned, constant, card);
   return object(step.inputs);
 }
 
@@ -400,7 +404,7 @@ PyMethodDef step_methods[] = {
     python<step_near>("near", "near(what, image, result, axes, plain, back, grid): a pass over "
                               "neighbours"),
     python<step_shrinkage>("shrinkage",
-                           "shrinkage(what, first, second, split, ratio, point, beyond): "
+                           "shrinkage(what, first, second, split, ratio, point, beyond, unit, further): "
                            "its layouts, and where it is the derivative of one"),
     python<step_system>("system", "system(what, identities, terms, tol, drop, iters, apart): "
                                   "of a solve"),
@@ -411,7 +415,7 @@ PyMethodDef step_methods[] = {
                                       "derivative's"),
     python<step_mixes>("mixes", "mixes(what, across): a bit for each axis of the image, the "
                                 "first the lowest, along which entries depend on others"),
-    python<step_finish>("finish", "finish(outputs, learned, constant): the inputs"),
+    python<step_finish>("finish", "finish(outputs, learned, constant, card): the inputs"),
     python<step_saved>("saved", "saved(needs): what the step keeps for its gradient"),
     python<step_forward>("forward", "forward(needs, lent, reads): the step's list, which makes those outputs "
                                     "that somebody reads"),

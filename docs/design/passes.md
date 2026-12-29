@@ -145,12 +145,37 @@ order of the images) and nothing about encodings.
 - **Coils that load one image** run at the same time on a card: blocks with the same places of all coils
   follow each other in a launch, so the image comes from the card's memory for the first and from its cache
   for the others. Coils with arrays of their own go one after the other.
+- **A plane goes through its three passes at once** on a card, where a plane fits its cache
+  (`compose::planes`, `any_planes_kernel`): a transform along an outer axis, the innermost one there and
+  back, and the way out. Some blocks share a plane and wait for each other twice a coil; each has a few
+  columns, whose image it reads once and whose sum over the coils it writes once. Slices, frames, and
+  volumes whose pattern is alike along one of the first two axes go this way. The working memory is that of
+  the planes under way, a few MiB, and not the images of all coils. The layout is that of `plane.cuh`.
+- **A solver's sums are in the last store** on a card, as in the kernels of a list: conjugate gradients'
+  `q = N p + lam p + rho G^H G p` and the parts of `<p, q>` are made where the last pass writes the image, so
+  the solver goes over it once less. The last pass has to write each value whole: one image, the coils
+  together, no samples that go back to their places there.
 - **Strips.** Where no pass mixes an axis, all passes can do some places of it before the next ones.
   On a processor a thread does that with as many places as its cache holds the arrays of. The arrays
   are then as small as a strip: 3.8 MiB for 18.8 of a coil image of 96 x 160 x 160 transformed along
   two axes.
 
   Passes that keep no array between them go strip by strip too, for all coils of one image.
+- **Stages.** Where every axis is mixed by some pass, as in a volume there and back, consecutive
+  passes that leave one axis alone still go together (`compose::stages`): the lines along the first
+  axis are one trip through the memory, and everything within a plane is another. The passes are
+  split where the trips are fewest. This holds on a processor; the arrays keep their size.
+  Within such a stage a transform along the second axis, the innermost pass and the transform back are
+  two calls of the processor's library for each plane, which takes both axes together in the time of
+  one, and lines along an outer axis are transformed as they lie, some columns at a time. With a
+  matrix between them, as a basis or a field map in segments has, the planes of all its images are
+  taken together. The matrix is applied along the row, four entries at a time.
+
+  A volume of 64 x 128 x 128 with 8 coils there and back, 4 threads: 21 ms, before 33; the kernel
+  written for it takes 18.6 and the generated one that gives every thread a volume 15 to 16, with four
+  times the working memory.
+  With a basis of 4 in place of one image: 43 ms (75 before, the written kernel 49); with a field map
+  of 4 segments 91 (140; 184).
 
   The normal operator of a regular pattern, 8 coils, 96 x 160 x 160, 4 threads, ms, beside the kernel
   written for it (`fold.cuh`), and the passes before these rules:

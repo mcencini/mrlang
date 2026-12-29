@@ -1,10 +1,14 @@
 """Products put together from passes (compose.h, runtime/cuda/lines/any.cu)
 against every factor written out in double precision."""
 
+import contextlib
+import ctypes
+import functools
 import itertools
 import math
 import pathlib
 import random
+import subprocess
 import sys
 
 import card_on_host
@@ -12,7 +16,7 @@ import mrlang as mr
 import numpy as np
 import pytest
 import torch
-from mrlang import _apply, _composed
+from mrlang import _apply, _composed, _loops, _native
 from mrlang._algebra import Identity, _Block, _part, _Scale
 from mrlang._algebra import _plain as _as_plain
 from mrlang._lattice import Fold
@@ -490,7 +494,7 @@ def library(request, tmp_path_factory):
         unit = card_on_host.RUNTIME / "cuda" / "lines" / "any.cu"
         # Three trips through volumes that a thread for a thread takes in seconds.
         least = ("MRLANG_CUBE_LEAST=1",)
-        return card_on_host.lines(out, unit, define=least), 40, 10
+        return card_on_host.lines(out, unit, define=least, guarded=True), 40, 10
     return card_on_host.for_processor(out, "any"), 400, 24
 
 
@@ -611,6 +615,106 @@ def test_a_transform_takes_the_fold_beside_it(way, library, monkeypatch):
     assert made.passes == coils * passes[0 if card else 1]
 
 
+@pytest.mark.parametrize("coils", [1, 3])
+@pytest.mark.parametrize(
+    "last",
+    [
+        *("lines", "planes", "round", "volume"),
+        *(f"short {n}" for n in ("lines", "round", "volume")),
+    ],
+)
+def test_the_last_store_has_a_solvers_sums(last, coils, library, monkeypatch):
+    """``q = N p + lam p + rho G^H G p`` and the parts of ``<p, q>`` in one go on a
+    card, and nothing of it where the answer is added to an array.  Lines of 4 hold
+    fewer entries than their block has threads, each with a sum."""
+    lib, *_ = library
+    if not lib._name.endswith("lines_on_host.so"):
+        pytest.skip("a processor's solvers have loops of their own")
+    monkeypatch.setattr(_composed, "_library", lambda device: _composed._entries(lib))
+    g = torch.Generator().manual_seed(coils)
+    cplx = lambda *n: torch.randn(n, dtype=torch.complex64, generator=g)  # noqa: E731
+    short, last = "short" in last, last.split()[-1]
+    whole = (12, 128, 6) if short else (12, 128, 18)
+    grid = whole if last == "volume" else (4, 4, 10) if short else (6, 8, 10)
+    axes = {"round": (2,), "volume": (1, 2, 3)}.get(last, (1, 3))
+    maps = mr.Coils(cplx(coils, *grid), grid)
+    F, W = FFT((coils, *grid), axes), Multiply(cplx(*grid), (coils, *grid))
+    op = _Compose([maps.H, F.H, W, F, maps], simple=True)
+    made = _composed.composed(op, torch.device("cpu"))
+    assert made.passes == coils * (1 if last == "round" else 3)
+    lib.card_is(4 if last == "planes" else 2)  # half full, or too few blocks for it
+    p, lam, rho, times = cplx(*grid), 0.3, 0.7, (1.0, 0.5, 2.0)
+    want = made._apply_native(p) + lam * p
+    for d, t in enumerate(times):
+        want += rho * t * (2 * p - p.roll(1, d) - p.roll(-1, d))
+    near = _native.Grid(3, grid, (grid[1] * grid[2], grid[2], 1), times)
+    parts = torch.zeros(7, dtype=torch.float64)
+    ends = _native.Ends(p=p.data_ptr(), parts=parts.data_ptr(), lam=lam)
+    ends.size, ends.count, ends.rho = p.numel(), len(parts), rho
+    ends.grid = ctypes.addressof(near)
+    lib.mrlang_lines_ends(ctypes.byref(ends))
+    q = made._apply_native(p)
+    assert ends.done == 1 and ends.knows == 1
+    assert (q - want).abs().max() < 1e-5 * want.abs().max()
+    sums = torch.vdot(p.flatten(), want.flatten()).real
+    assert float(parts.sum()) == pytest.approx(float(sums), rel=1e-5)
+    ends.done = 0
+    lib.mrlang_lines_ends(ctypes.byref(ends))
+    made._apply_native(p, q, add=True)
+    assert ends.done == 0
+
+
+def test_a_last_pass_that_folds_leaves_the_sums_to_the_solver(library, monkeypatch):
+    """Its kernel has none, and says so."""
+    lib, *_ = library
+    if not lib._name.endswith("lines_on_host.so"):
+        pytest.skip("a processor's solvers have loops of their own")
+    monkeypatch.setattr(_composed, "_library", lambda device: _composed._entries(lib))
+    g, shape = torch.Generator().manual_seed(3), (2, 12, 9)
+    onto = torch.randperm(12, generator=g)[:, None]
+    p, w = torch.randn(2, *shape, dtype=torch.complex64, generator=g)
+    phases = torch.randn(12, dtype=torch.complex64, generator=g)
+    F = [Fold(onto, phases, (12,), shape, 1), FFT(shape, (1,)), Multiply(w, shape)]
+    op = _Compose(list(reversed(F)), simple=True)
+    made = _composed.composed(op, torch.device("cpu"))
+    assert made.passes == 1
+    want, parts = made._apply_native(p), torch.zeros(7, dtype=torch.float64)
+    ends = _native.Ends(p=p.data_ptr(), parts=parts.data_ptr(), lam=0.3)
+    ends.size, ends.count = p.numel(), len(parts)
+    lib.mrlang_lines_ends(ctypes.byref(ends))
+    assert torch.equal(made._apply_native(p), want)
+    assert ends.done == 0 and not parts.any()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a card")
+@pytest.mark.parametrize("n", [64, 192])
+def test_conjugate_gradients_leave_their_sums_to_the_passes(n, monkeypatch):
+    g, grid = torch.Generator("cuda").manual_seed(n), (n, n, n)
+    cplx = lambda *n: torch.randn(  # noqa: E731
+        n, dtype=torch.complex64, generator=g, device="cuda"
+    )
+    maps, shape = mr.Coils(cplx(4, *grid), grid), (4, *grid)
+    F = FFT(shape, (1, 2, 3))
+    W = Multiply(torch.rand(grid, generator=g, device="cuda"), shape)
+    op = _Compose([maps.H, F.H, W, F, maps], simple=True)
+    normal, b = _composed.composed(op, torch.device("cuda", 0)), cplx(*grid)
+    assert isinstance(normal, _composed.Composed)
+    done, asked = [], _native.lines_ends
+
+    @contextlib.contextmanager
+    def seen(ends):
+        with asked(ends):
+            yield
+        done.append(ends is not None and bool(ends.done))
+
+    monkeypatch.setattr(_native, "lines_ends", seen)
+    got = _loops.cg(normal, b, 0.1, None, 6, 0.0, 1)
+    assert sum(done) == 6
+    monkeypatch.setattr(_native, "lines_ends", lambda ends: asked(None))
+    want = _loops.cg(normal, b, 0.1, None, 6, 0.0, 1)
+    assert (got - want).norm() < 1e-5 * want.norm()
+
+
 #: Why a product may have no passes.
 REFUSED = (
     "a matrix across too many images",
@@ -637,6 +741,14 @@ def test_random_products_are_their_factors_written_out(some, library, monkeypatc
     refused = [why for why in refused if why is not None]
     assert set(refused) <= set(REFUSED), refused
     assert len(refused) < 0.3 * most / 4 + 3, refused
+
+
+@pytest.mark.parametrize("seed, longest", [(17, 24), (101201, 24), (200188, 60)])
+def test_passes_that_a_thread_takes_together(seed, longest, library, monkeypatch):
+    """Arrays that share memory, one after the other, and rows with others between."""
+    if library[1] == 40:
+        pytest.skip("a card takes a pass after the other")
+    assert _checked(seed, library[0], monkeypatch, longest) is None
 
 
 @pytest.mark.parametrize("some", range(4))
@@ -676,6 +788,32 @@ def test_a_pass_more_over_all_coils_is_a_cut_too(monkeypatch):
     assert _composed._apart(A, torch.device("cpu"))
     small = weighted @ mr.Coils(cplx(4, 1, *n), (2, *n))
     assert not _composed._apart(small, torch.device("cpu"))  # weights alone
+
+
+@pytest.mark.parametrize("some", range(4))
+def test_a_basis_between_transforms_of_planes(some, library, monkeypatch):
+    """The planes of all coefficients at once on a processor, with a matrix at each
+    frequency: packed, shared by some, or a basis there and back."""
+    lib, many, _ = library
+    for seed in range(100 * some, 100 * some + many // 10):
+        r, g = random.Random(seed), torch.Generator().manual_seed(seed)
+        cplx = functools.partial(torch.randn, dtype=torch.complex64, generator=g)
+        rank, coils = r.randint(1, 6), r.choice([1, 2, 3])
+        image = (r.choice([1, 3, 8]), *(r.choice([4, 6, 8, 12]) for _ in "yx"))
+        lead = (coils, rank, *image)
+        A = [mr.Coils(cplx(coils, 1, *image), (rank, *image))]
+        A.append(FFT(lead, r.choice([(3, 4), (2, 3, 4)]), centered=r.random() < 0.5))
+        back = [f.H for f in reversed(A)]
+        if r.random() < 0.6:
+            at = r.choice([image, image[1:]])
+            w = cplx(rank * (rank + 1) // 2, *at)
+            w = r.choice([w, w.real.contiguous(), w.real.to(torch.bfloat16)])
+            factors = [*A, mr.Mix(w, lead, 1, packed=True), *back]
+        else:
+            w = cplx(r.randint(1, 7), rank)
+            M = mr.Mix(r.choice([w, w.real.contiguous()]), lead, 1)
+            factors = [*A, M, mr.Diagonal(cplx(*image), M.oshape), M.H, *back]
+        assert _checked(seed, lib, monkeypatch, factors=factors) is None
 
 
 @pytest.mark.parametrize("rank, frames", [(5, 70), (20, 33), (64, 100), (70, 90)])
@@ -863,6 +1001,126 @@ def test_a_pattern_alike_along_the_readout(readout, library, monkeypatch):
         assert mask.weights.stride(readout)  # written out now
 
 
+def _blocks(planes: int, longest: int, columns: int) -> int:
+    """How many go at once (planes.h): sixteen columns each where the outer axis has a
+    power of two, else eight."""
+    width = 8 if longest & (longest - 1) else 16
+    return planes * -(-columns // width)
+
+
+def _planes(seed: int, longest: int) -> tuple:
+    """Coils of planes there and back: items, whichever axis the planes lie along,
+    zero-filled or not, and what weights all coils share or have for themselves."""
+    r, g = random.Random(seed), torch.Generator().manual_seed(seed)
+    cplx = lambda *s: torch.randn(s, dtype=torch.complex64, generator=g)  # noqa: E731
+    axis, coils, items = r.choice([2, 3]), r.randint(1, 3), r.choice([1, 1, 2, 3])
+    image = [r.choice([n for n in (4, 6, 8, 12) if n <= longest]) for _ in "zy"]
+    image = (items, *image, r.choice([12, 16, 20, 24]))
+    wide = [1, *image]
+    if r.random() < 0.4:
+        wide[axis] += r.choice([2, 4])
+        wide[4] = r.choice([32, wide[4]])
+    lead, full = (coils, *image), (coils, *wide[1:])
+    storage = lambda: r.choice([None, torch.bfloat16])  # noqa: E731
+    some = lambda s: tuple(1 if r.random() < 0.3 else n for n in s)  # noqa: E731
+    A = []
+    if r.random() < 0.4:
+        A.append(mr.Diagonal(cplx(*some(image)), image, storage()))
+    alike = r.random() < 0.5  # items with the same maps: those along z go in one launch
+    own = (1, *image[1:]) if alike else image
+    at_once = 1 if alike and axis == 3 else items
+    A.append(mr.Coils(cplx(coils, *own), image, storage()))
+    if r.random() < 0.3:
+        A.append(mr.Diagonal(torch.rand(*some(lead), generator=g), lead))
+    if lead != full:
+        A.append(Pad(lead, full))
+    A.append(FFT(full, (axis, 4), centered=r.random() < 0.5))
+    middle = [
+        mr.Diagonal(cplx(*full[2:]), full, storage())
+    ]  # the first is alike nowhere
+    if r.random() < 0.5:
+        middle.append(mr.Diagonal(cplx(*some(full[:2]), *full[2:]), full))
+    B = list(A)
+    if r.random() < 0.2:  # other maps on the way back
+        maps = mr.Coils(cplx(coils, *image), image)
+        B = [maps if isinstance(f, mr.Coils) else f for f in A]
+    return [*A, *middle, *[f.H for f in reversed(B)]], _blocks(
+        at_once * image[4 - axis], full[axis], image[3]
+    )
+
+
+@pytest.mark.parametrize("some", range(4))
+def test_all_coils_of_a_plane_go_in_one_launch(some, library, monkeypatch):
+    """What lies between the passes of a plane stays in a card's cache.  A readout
+    zero-filled off its middle has two passes and does not go this way."""
+    lib, many, _ = library
+    if many != 40:
+        pytest.skip("a processor has strips")
+    together = 0
+    for seed in range(100 * some, 100 * some + 8):
+        factors, blocks = _planes(seed, 12)
+        lib.card_is((blocks + 1) // 2)
+        before = lib.card_ran_together()
+        assert _checked(seed, lib, monkeypatch, factors=factors) is None
+        together += lib.card_ran_together() > before
+    lib.card_is(2)
+    assert together > 2
+
+
+def _rounds(seed: int) -> list:
+    """Coils with weights between a transform along one axis and its adjoint, with or
+    without a fold around them: a regular pattern, part of its lines left out."""
+    r, g = random.Random(seed), torch.Generator().manual_seed(seed)
+    cplx = lambda *s: torch.randn(s, dtype=torch.complex64, generator=g)  # noqa: E731
+    coils, long = r.randint(2, 4), (r.choice([4, 8, 12]), r.choice([6, 8, 16, 20]))
+    image = (r.choice([3, 6, 8]), *long)
+    storage = lambda: r.choice([None, torch.bfloat16])  # noqa: E731
+    A = [mr.Diagonal(cplx(*image), image, storage())] if r.random() < 0.3 else []
+    A.append(mr.Coils(cplx(coils, *image), image, storage()))
+    lead = (coils, *image)
+    if r.random() < 0.6:
+        short = tuple(max(2, n // r.choice([1, 2])) for n in long)
+        places = [torch.arange(n) % k for n, k in zip(long, short, strict=True)]
+        onto = torch.stack(torch.meshgrid(*places, indexing="ij"), -1)
+        A.append(Fold(onto, cplx(*long), short, lead, 2))
+        lead = (coils, image[0], *short)
+    A.append(FFT(lead, (r.choice([1, 2]),), centered=r.random() < 0.5))
+    return [*A, Multiply(cplx(*lead[1:]), lead), *[f.H for f in reversed(A)]]
+
+
+@pytest.mark.parametrize("some", range(4))
+def test_a_block_sums_its_coils_before_it_writes(some, library, monkeypatch):
+    lib, _, _ = library
+    ran = [
+        _checked(seed, lib, monkeypatch, factors=_rounds(seed))
+        for seed in range(100 * some, 100 * some + 12)
+    ]
+    assert ran.count(None) > 6
+
+
+@pytest.mark.parametrize("what", ["coils read their own", "weights along the rows"])
+def test_planes_that_do_not_go_in_one_launch(what, library, monkeypatch):
+    """Coils of an image read one image, and what lies between the transforms of a plane
+    is put on where its rows are frequencies."""
+    lib, many, _ = library
+    if many != 40:
+        pytest.skip("a processor has strips")
+    g, grid, coils = torch.Generator().manual_seed(7), (6, 12, 10), 2
+    cplx = lambda *n: torch.randn(n, dtype=torch.complex64, generator=g)  # noqa: E731
+    lead = (coils, *grid)
+    maps, w = mr.Coils(cplx(*lead), grid), Multiply(cplx(*grid), lead)
+    if what == "coils read their own":
+        F = FFT(lead, (2, 3))
+        factors = [F, w, F.H, maps.H]
+    else:
+        F0, F2 = FFT(lead, (2,)), FFT(lead, (3,))
+        B = mr.Diagonal(cplx(12, 10), lead)
+        factors = [maps, F0, B, F2, w, F2.H, F0.H, maps.H]
+    lib.card_is(4)
+    assert _checked(1, lib, monkeypatch, factors=factors) is None
+    lib.card_is(2)
+
+
 @pytest.mark.parametrize(
     "grid, centred, coils",
     [
@@ -1021,6 +1279,63 @@ def test_the_maps_of_all_coils_are_not_made_where_few_were_asked_for(library):
     assert _composed._records(K, torch.device("cpu"), []) is not None
 
 
+STAGES = """
+#include "common/compose.h"
+#include <cstdio>
+using namespace mrlang::compose;
+static Pass pass(Pass::Kind kind, int axis) {
+  Pass p;
+  p.kind = kind, p.axis = axis;
+  p.in = p.out = {64, 32, 48};
+  p.load.array = p.store.array = 0;
+  return p;
+}
+static void show(const Part &part, int64_t least) {
+  const auto along = [&](int, int64_t n) { return n >= least; };
+  for (const Stage &s : stages(part, along))
+    std::printf("%d-%d:%d ", int(s.begin), int(s.end),
+                s.end - s.begin > 1 ? s.axis : -1);
+  std::puts("");
+}
+int main() {
+  Part part;
+  part.arrays.push_back({{64, 32, 48}, 1, 0});
+  const Pass first = pass(Pass::LINE, 0), second = pass(Pass::LINE, 1);
+  part.passes = {first, second, pass(Pass::INNER, 2), second, first};
+  show(part, 1);                       // a volume there and back
+  show(part, 65);                      // no axis is long enough
+  part.passes[2] = pass(Pass::MATRIX, 0);
+  part.passes[2].matrices.resize(1);
+  part.passes[2].matrices[0].line = 1;
+  show(part, 1);                       // a pass that no axis goes through by itself
+  part.passes = {first, second, second, first};
+  show(part, 1);                       // the last axis takes all of them at once
+  part.arrays.push_back({{64, 32, 48}, 1, 1000});
+  part.passes[1].store.array = part.passes[2].load.array = 1;
+  show(part, 1);                       // two arrays that share memory
+}
+"""
+
+
+@pytest.mark.skipif(card_on_host.COMPILER is None, reason="no g++")
+def test_passes_that_share_an_axis_are_one_trip(tmp_path):
+    """A thread takes some places of an axis through all passes that leave it alone."""
+    (tmp_path / "stages.cpp").write_text(STAGES)
+    out = tmp_path / "stages"
+    how = ["-O1", "-std=c++17", f"-I{card_on_host.RUNTIME}"]
+    subprocess.run(
+        [card_on_host.COMPILER, *how, tmp_path / "stages.cpp", "-o", out], check=True
+    )
+    ran = subprocess.run([out], check=True, capture_output=True, text=True).stdout
+    assert [line.split() for line in ran.splitlines()] == [
+        ["0-1:-1", "1-4:0", "4-5:-1"],
+        ["0-1:-1", "1-2:-1", "2-3:-1", "3-4:-1", "4-5:-1"],
+        ["0-2:2", "2-3:-1", "3-5:2"],
+        ["0-4:2"],
+        ["0-1:-1", "1-2:-1", "2-3:-1", "3-4:-1"],
+    ]
+
+
 def test_a_header_of_line_kernels_can_be_in_several_units():
     """A unit is compiled in parts, each of which has the headers: a kernel that is no
     template would be there several times when they are linked."""
@@ -1037,3 +1352,23 @@ def test_a_header_of_line_kernels_can_be_in_several_units():
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
+
+
+@pytest.mark.parametrize("place", ["alone", "between", "nothing_else"])
+@pytest.mark.parametrize("centered", [True, False])
+def test_a_transform_of_length_1_is_nothing(place, centered, library, monkeypatch):
+    """A single slice given with three axes, which no length of a transform excludes."""
+    lib = library[0]
+    g = torch.Generator().manual_seed(1)
+    cplx = functools.partial(torch.randn, dtype=torch.complex64, generator=g)
+    image = (1, 8, 12)
+    lead = (3, *image)
+    C, axes = mr.Coils(cplx(*lead), image), (1, 2, 3)
+    if place == "alone":
+        factors = [C, FFT(lead, axes, centered=centered)]
+    elif place == "between":
+        F = FFT(lead, axes, centered=centered)
+        factors = [C, F, mr.Diagonal(cplx(*image), lead), F.H, C.H]
+    else:
+        factors = [C, FFT(lead, (1,), centered=centered), mr.Diagonal(cplx(*lead))]
+    assert _checked(1, lib, monkeypatch, factors=factors) is None
