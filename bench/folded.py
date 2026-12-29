@@ -40,6 +40,11 @@ def patterns(n: int):
         ("alike, readout last", (n, n, 1)),
     ):
         yield name, (n, n, n), (torch.rand(*shape, generator=g) < 0.4).float()
+    for name, shape in (
+        ("flat, one plane", (1, n, n)),
+        ("flat, 64 slices", (64, n, n)),
+    ):
+        yield name, shape, (torch.rand(1, n, n, generator=g) < 0.4).float()
 
 
 def timed(run, x, repeat: int, card: bool):
