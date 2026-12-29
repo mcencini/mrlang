@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import torch
 
+from ._cg_steps import cg_steps
+from ._linop import LinearOperator
 from ._stencil import _REAL
 from ._vector_differences import GridDifferences
 
@@ -49,6 +51,12 @@ def anisotropic(
     shared or per grid site. Both matrix axes follow the symmetric gradient
     channels, including sqrt(2) shear scaling. No positivity is assumed.
     """
+    strain, sigma = _stress(grid, u, stiffness)
+    energy = 0.5 * (strain.conj() * sigma).real.sum()
+    return energy, grid.symmetric_gradient(sigma, adjoint=True)
+
+
+def _stress(grid, u, stiffness):
     grid._check(u, len(grid.axes))
     n = len(grid.pairs)
     count = n * (n + 1) // 2
@@ -73,6 +81,44 @@ def anisotropic(
             if i != j:
                 stress[j] = stress[j] + c * strain[i]
             k += 1
-    sigma = torch.stack(stress)
-    energy = 0.5 * (strain.conj() * sigma).real.sum()
-    return energy, grid.symmetric_gradient(sigma, adjoint=True)
+    return strain, torch.stack(stress)
+
+
+class _Stiffness(LinearOperator):
+    """Private adapter for cg_steps, which calls the action directly."""
+
+    def __init__(self, grid, shape, stiffness):
+        self.ishape = self.oshape = tuple(shape)
+        self.grid = grid
+        self.stiffness = stiffness
+
+    def __call__(self, u):
+        _, sigma = _stress(self.grid, u, self.stiffness)
+        return self.grid.symmetric_gradient(sigma, adjoint=True)
+
+
+def anisotropic_steps(
+    grid: GridDifferences,
+    load: torch.Tensor,
+    stiffness: torch.Tensor,
+    *,
+    shift: float | torch.Tensor,
+    iters: int,
+    x0: torch.Tensor | None = None,
+    checkpoint_every: int | None = None,
+) -> torch.Tensor:
+    """Differentiate exactly iters CG steps for (E.H C E + shift I)u = load.
+
+    Supply a positive definite shifted system and one complex64 CPU load.
+    The finite iterate includes dependence on the start and shift. The grid
+    and coefficients must stay unchanged through checkpoint recomputation.
+    """
+    grid._check(load, len(grid.axes))
+    return cg_steps(
+        _Stiffness(grid, load.shape, stiffness),
+        load,
+        lam=shift,
+        iters=iters,
+        x0=x0,
+        checkpoint_every=checkpoint_every,
+    )

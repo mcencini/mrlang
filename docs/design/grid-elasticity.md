@@ -50,3 +50,33 @@ spatial stiffness matrix. `test_anisotropic.py` compares the energy,
 action and mixed Hessian products in complex displacement, real
 stiffness and grid spacing against a full strain matrix and dense
 channel contraction.
+
+## Differentiating a finite mechanical response
+
+The private `anisotropic_steps` helper applies `cg_steps` to the system
+(Eᴴ C E + s I) u = b. Supply one complex64 CPU load b, its grid and
+the real float32 material. For example, with a prescribed two-step
+budget, a warm start and reverse-mode checkpointing,
+
+```python
+from mrlang._elasticity import anisotropic_steps
+
+response = anisotropic_steps(
+    grid, load, stiffness, shift=shift, x0=start, iters=2, checkpoint_every=1
+)
+```
+
+Derivatives follow the requested finite recurrence, including dependence
+on the initial guess. No equilibrium or convergence claim is made. The
+caller must supply a positive definite shifted system. A positive shift
+and positive semidefinite material suffice even when rigid motions have
+zero strain. The helper adds no automatic damping and inherits the CG
+breakdown checks. Keep the grid and data unchanged during checkpointed
+recomputation. Omit `checkpoint_every` for forward derivatives.
+
+`test_elastic_steps.py` constructs an independent dense stiffness by
+differentiating the full strain energy twice. A complex128 Galerkin
+projection onto the initial residual and its image under the shifted
+system checks the two-step iterate, gradients and mixed Hessian products
+in load, stiffness, spacing, start and shift. The reference residual
+remains nonzero so a converged solve would change the target.
