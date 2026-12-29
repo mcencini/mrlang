@@ -622,6 +622,9 @@ def build_runtime(kind: str, out: pathlib.Path, target: Target | None = None) ->
                 )
             else:
                 cxx = tool("CLANGXX", "clang++-18", "clang++")
+                # Our copy of the C++ library is for us alone. Some of its symbols are
+                # unique in a process: NVIDIA's cuDNN took ours and crashed.
+                hidden = ["-Wl,--exclude-libs,ALL"] if target.suffix == ".so" else []
                 run(
                     [
                         cxx,
@@ -629,6 +632,7 @@ def build_runtime(kind: str, out: pathlib.Path, target: Target | None = None) ->
                         *flags,
                         "-static-libstdc++",
                         "-static-libgcc",
+                        *hidden,
                         "-o",
                         str(tmp),
                     ]

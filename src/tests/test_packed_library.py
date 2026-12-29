@@ -188,3 +188,19 @@ def test_who_has_a_generated_kernel(monkeypatch, tmp_path):
     made = kernel('#include "made.cuh"\nMade maps;')
     kept = [kernel(f'#include "{n}.cuh"\nMade maps;') for n in ("columns", "lined")]
     assert build_lines.for_cards([made, *kept, kernel("fold_planes(")]) == kept
+
+
+@pytest.mark.skipif(shutil.which("nm") is None, reason="needs nm")
+def test_a_process_shares_nothing_of_our_c_plus_plus_library():
+    """A symbol marked unique is one for a whole process, however a library is opened:
+    NVIDIA's cuDNN took those of ours and crashed."""
+    folder = pathlib.Path(_runtime._KERNEL_DIR)
+    libraries = sorted(folder.glob("*_cpu*.so"))
+    if not libraries:
+        pytest.skip("no libraries of ELF here")
+    for path in libraries:
+        read = ["nm", "-D", "--defined-only", str(path)]
+        done = subprocess.run(read, capture_output=True, text=True, check=True)
+        names = [line.split() for line in done.stdout.splitlines()]
+        shared = [name for _, kind, name in names if kind == "u"]
+        assert not [name for name in shared if "mrlang" not in name], path.name
