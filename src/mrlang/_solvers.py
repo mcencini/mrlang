@@ -158,18 +158,19 @@ def cg(
     These derivatives assume converged solves. Other trainable operators,
     callable normals and unshifted systems support first derivatives only.
 
-    For complex64 CPU inputs, torch.func.grad and torch.func.jvp support
-    the positive-shift systems above with default x0, device and precond.
-    Use leading batch axes directly. There is no vmap rule.
+    For float32 or complex64 CPU right hand sides, torch.func.grad and
+    torch.func.jvp support the positive-shift systems above with default
+    x0 and device, optionally with a fixed linear preconditioner.
+    vmap supports independent right hand sides sharing one system.
     """
     if torch._C._are_functorch_transforms_active():
         from ._func_cg import transformed
 
-        if x0 is not None or precond is not None or device is not None:
-            raise NotImplementedError(
-                "torch.func CG requires default start, preconditioner and device"
-            )
-        return transformed(normal, b, lam, iters=iters, tol=tol, check=check)
+        if x0 is not None or device is not None:
+            raise NotImplementedError("torch.func CG requires default start and device")
+        return transformed(
+            normal, b, lam, iters=iters, tol=tol, check=check, precond=precond
+        )
     # no_grad does not disable forward AD. Use the same implicit tangent
     # rule, dropping any reverse graph before returning to the caller.
     fw = torch.autograd.forward_ad

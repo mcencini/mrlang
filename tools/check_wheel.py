@@ -57,12 +57,25 @@ def check() -> None:
     traj = (torch.rand(900, 3, generator=g) - 0.5) * torch.tensor(shape)
     maps = torch.randn(3, *shape, dtype=torch.complex64, generator=g)
     volume = torch.randn(shape, dtype=torch.complex64, generator=g)
-    E = mr.Sense(maps, traj=traj)
+    from mrlang import _composed
+
+    # As the kernel made ahead for it, then as the general passes put it together: which
+    # of the two a call takes is decided by their times on this machine.
+    os.environ["MRLANG_COMPOSED"] = "0"
+    E = mr.Sense(maps, traj=traj, toeplitz=True)
     before = _runtime.LINE_CALLS["fused"]
-    got = E.N(volume)
+    got, want = E.N(volume), E.H(E(volume))
     assert _runtime.LINE_CALLS["fused"] == before + 1, E.N.plan()
-    error = rel(got, E.H(E(volume)))
+    error = rel(got, want)
     assert error < 5e-3, f"line kernels: {error}"
+    del os.environ["MRLANG_COMPOSED"]
+    N = mr.Sense(maps, traj=traj, toeplitz=True).N
+    error = rel(N(volume), want)
+    assert error < 5e-3, f"the way chosen by time: {error}"
+    passes = _composed.composed(N, volume.device)
+    assert not isinstance(passes, str), f"no general passes: {passes}"
+    error = rel(passes._apply_native(volume), want)
+    assert error < 5e-3, f"general passes: {error}"
     print(f"{mr.cpu_level()}: kernels, FFT, NUFFT and line kernels ok")
 
 
