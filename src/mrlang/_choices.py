@@ -428,11 +428,12 @@ def pick(
             if len(took) > 1 and time.perf_counter() - begun > PATIENCE / 2:
                 break
         close = near({n: 1e-3 * took[n] for n in sorted(took, key=took.get)[:MANY]})
-    # In turns, so that a machine that is busy for a while is so for all of them.
+    # In turns, so that a machine that is busy for a while is so for all of them; what
+    # takes less than a millisecond several times a turn, or its noise decides.
     timed: list = []
     for turn in range(3 if len(close) > 1 else 1):
         for n in close[: len(timed)] if turn else close:
-            again = 1e3 * _best(ways[n], device, least=1e-3, times=1)
+            again = 1e3 * _best(ways[n], device, least=5e-3, times=1)
             took[n] = min(again, took[n]) if turn else again
             _give_back(device)
             if not turn:
