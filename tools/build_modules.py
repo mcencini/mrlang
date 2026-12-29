@@ -90,6 +90,7 @@ LINK = [
     "-static-libgcc",
     "-Wl,--exclude-libs,ALL",
     "-Wl,-z,undefs",
+    f"-Wl,--version-script={ROOT / 'tools' / 'own.map'}",
 ]
 
 
