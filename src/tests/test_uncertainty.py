@@ -5,6 +5,7 @@ import ctypes
 import json
 import math
 import threading
+import warnings
 import weakref
 
 import card_on_host
@@ -908,6 +909,33 @@ def test_one_run_serves_every_probe(device):
     assert len(runs) == 4
 
 
+@pytest.fixture
+def double():
+    torch.set_default_dtype(torch.float64)
+    yield
+    torch.set_default_dtype(torch.float32)
+
+
+@pytest.mark.parametrize("way", ["gradients", "probes", "replicas"])
+def test_numbers_with_double_precision_as_pytorchs_default(device, double, way):
+    """The data stay in single precision, and so do the sums that C++ makes."""
+    a = torch.tensor([1.0, 2.0, 3.0], dtype=torch.float32, device=device)
+    y = Noisy(torch.ones(50, 3, dtype=torch.float32, device=device), 0.1)
+
+    def program(y):
+        return a * y, 2 * y
+
+    if way == "replicas":
+        found = replicas(program, y, count=100, joint=True, seed=1)
+    else:
+        found = covariance(program, y, joint=True, method=way, probes=100, seed=1)
+        assert max(found.linearity) < 1e-5
+    assert found.maps.dtype == torch.float32
+    std = found.std(0).mean(0).cpu() / 0.1
+    assert std.tolist() == pytest.approx([1, 2, 3], rel=0.05)
+    assert found.correlation(0, 1).cpu().numpy() == pytest.approx(1, abs=1e-3)
+
+
 @pytest.mark.parametrize("run", [covariance, replicas])
 def test_one_image_in_memory_at_a_time(device, monkeypatch, run):
     A, y = scan()
@@ -1007,8 +1035,49 @@ def test_a_source_without_a_derivative_is_named(device):
 
 def test_a_branch_that_was_cut_shows_in_linearity(device):
     y = Noisy(torch.ones(3, 4), 0.1)
-    assert max(covariance(lambda a: a + a.detach(), y).linearity) > 0.5
-    assert max(covariance(lambda a: a + a, y).linearity) < 1e-5
+    with pytest.warns(UserWarning, match="not that of the program"):
+        found = covariance(lambda a: a + a.detach(), y)
+    assert max(found.linearity) > 0.5 and max(found.derivative) > 0.5
+    found = covariance(lambda a: a + a, y)
+    assert max(found.linearity) < 1e-5 and found.derivative is None
+
+
+@pytest.mark.parametrize("part", [lambda a: a, lambda a: a.view(4, 3), lambda a: a[1:]])
+def test_a_program_that_returns_its_data(device, part):
+    """The run with the draw taken away writes where the other one's data were."""
+    y = Noisy(torch.ones(3, 4, device=device), 0.1)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        found = covariance(part, y)
+    assert max(found.linearity) < 1e-5
+    with pytest.raises(ValueError, match="derivative is zero"):
+        covariance(lambda a: (a.sum(), part(a).detach()), y, space=0)
+    with pytest.warns(UserWarning, match="not that of the program"):
+        half = covariance(lambda a: part(a) + part(a).detach(), y, probes=100)
+    assert half.linearity[0] == pytest.approx(1, abs=0.6)
+    assert half.derivative[0] == pytest.approx(half.linearity[0], rel=1e-3)
+
+
+def test_a_solver_that_stops_early_is_told_from_noise_that_is_too_large():
+    """Both are far from linear.  Eight times less noise repairs one of them."""
+    A, y = smooth_scan()
+
+    def early(y):
+        return mr.cg(A.N, A.H(y), lam=0.001, iters=2)
+
+    with pytest.warns(UserWarning, match="stops before its end"):
+        found = covariance(early, Noisy(y, 1e-3), probes=10)
+    assert min(found.derivative) > 0.8 * min(found.linearity)
+
+    def bent(y):
+        return mr.cg(A.N, A.H(y), lam=0.001, iters=60).abs().pow(3)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        found = covariance(bent, Noisy(y, 0.3), probes=10)
+        exact = covariance(bent, Noisy(y, 1e-3), probes=10)
+    assert found.linearity[0] > 0.1 and found.derivative[0] < 0.05
+    assert exact.linearity[0] < 0.05
 
 
 @pytest.mark.parametrize("n", [1, 2, 3, 6, 7, 20, 21, 300])

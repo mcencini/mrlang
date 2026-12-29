@@ -130,6 +130,8 @@ order of the images) and nothing about encodings.
   readout is one of the first axes, strips of it. A card keeps the whole transform where three trips
   through a volume take the place of four (`planned`). That weights are alike along an axis is known
   from how they were given, before and after they were written out for a kernel (`Spread`, `_linop.py`).
+- **Lengths** may be odd on a card too, up to three factors of at most 31 (`length_of`): the stages of the
+  odd factors are then all there is.
 - **There and back is one pass** along any axis. A transform, a few weights and its adjoint take one trip
   through the memory: along the last axis within the array between two other passes (`INNER`), along the
   others from any array to any (`ROUND`). A pattern that is alike along the last axis so takes three trips a
@@ -159,6 +161,17 @@ order of the images) and nothing about encodings.
   two axes.
 
   Passes that keep no array between them go strip by strip too, for all coils of one image.
+- **Stages.** Where every axis is mixed by some pass, as in a volume there and back, consecutive
+  passes that leave one axis alone still go together (`compose::stages`): the lines along the first
+  axis are one trip through the memory, and everything within a plane is another. The passes are
+  split where the trips are fewest. This holds on a processor; the arrays keep their size.
+  Within such a stage a transform along the second axis, the innermost pass and the transform back are
+  two calls of the processor's library for each plane, which takes both axes together in the time of
+  one, and lines along an outer axis are transformed as they lie, some columns at a time.
+
+  A volume of 64 x 128 x 128 with 8 coils there and back, 4 threads: 21 ms, before 33; the kernel
+  written for it takes 18.6 and the generated one that gives every thread a volume 15 to 16, with four
+  times the working memory.
 
   The normal operator of a regular pattern, 8 coils, 96 x 160 x 160, 4 threads, ms, beside the kernel
   written for it (`fold.cuh`), and the passes before these rules:
