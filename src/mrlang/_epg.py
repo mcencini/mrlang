@@ -266,9 +266,11 @@ class Train:
             or old_mode != mode
             or not torch.equal(values, w)
             or not all(
-                torch.equal(p.waveform, stamp)
-                if isinstance(stamp, torch.Tensor)
-                else p.waveform._version == stamp
+                (
+                    torch.equal(p.waveform, stamp)
+                    if isinstance(stamp, torch.Tensor)
+                    else p.waveform._version == stamp
+                )
                 for (_, _, p), stamp in zip(pieces, stamps, strict=True)
             )
         ):
@@ -276,9 +278,12 @@ class Train:
             # The pieces are also exposed through events. Inference tensors
             # have no version counter, so retain values for those only.
             stamps = tuple(
-                p.waveform._version
-                if type(p.waveform) is torch.Tensor and not p.waveform.is_inference()
-                else p.waveform.detach().clone()
+                (
+                    p.waveform._version
+                    if type(p.waveform) is torch.Tensor
+                    and not p.waveform.is_inference()
+                    else p.waveform.detach().clone()
+                )
                 for _, _, p in pieces
             )
             self._cuts[key] = shape, w.clone(), pieces, mode, stamps
