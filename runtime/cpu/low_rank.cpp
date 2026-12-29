@@ -6,7 +6,7 @@
 // linked without an OpenMP runtime, as the NUFFT module is).
 
 #include "../low_rank_everywhere.h"
-#include "matrices.h"
+#include "patches.h"
 
 #include <algorithm>
 #include <cstring>
@@ -23,215 +23,147 @@ using namespace mrlang_low_rank;
 
 namespace {
 
-
-/// Columns of the matrices held at once: all of a group's blocks together
-/// would not stay in the cache.
-constexpr int64_t COLUMNS = 32;
-/// Sums taken at once, so that additions need not wait for one another.
-constexpr int SUMS = 4;
-
+/// The arrays of up to LANES blocks: where their numbers lie, read and given back.
 struct Group {
   const Problem &p;
-  const int k, n;
-  const int64_t l;
-  std::vector<int64_t> near_, far_, edge; // offsets in a block; of those over an edge
-  cx *base[LANES];
-  const int64_t *rows[LANES], *columns[LANES];
-  std::vector<char> middle, mine_; // whether a voxel's result is taken; of those over an edge
-  const char *mine[LANES];
-  bool all = true, over = false; // every voxel of the group; or a block reads those of others
+  const Sizes s; // a row for each entry along the shorter side
   int lanes = 0;
-  Z *A; // k x COLUMNS, and for a derivative those of `along` behind them
+  bool all = true; // every number of the blocks is given back
+  bool over = false; // a block reads numbers that others give
 
-  Group(const Problem &p, Z *A)
-      : p(p), k(p.k), n((k + 1) & ~1), l(p.by_joint ? p.voxels : p.joint), near_(k), far_(l),
-        edge(LANES * (k + l)), middle(p.voxels), mine_(p.extended ? LANES * p.voxels : 0), A(A) {
-    offsets(Corner{}, near_.data(), far_.data());
+  explicit Group(const Problem &p)
+      : p(p), s(p.k, 1, int(p.by_joint ? p.voxels : p.joint)), run(run_of(p)),
+        rows(LANES * s.L), columns(LANES * s.V), middle(p.voxels), mine(LANES * p.voxels) {
+    for (int g = 0; g < LANES; ++g)
+      offsets(Corner{}, g);
     for (int v = 0; v < p.voxels; ++v)
       middle[v] = inside(p, Corner{}, v);
   }
 
-  void offsets(const Corner &c, int64_t *rows, int64_t *columns) const {
-    for (int i = 0; i < k; ++i)
-      rows[i] = near(p, c, i);
-    for (int64_t v = 0; v < l; ++v)
-      columns[v] = far(p, c, v);
-  }
-
-  Z *along() const { return A + k * COLUMNS; }
-
   void take(int64_t from, int64_t to) {
-    lanes = static_cast<int>(to - from);
-    all = p.whole;
-    over = false;
-    for (int w = 0; w < lanes; ++w) {
-      const Corner c = corner(p, from + w);
-      base[w] = p.data + c.at;
-      rows[w] = near_.data();
-      columns[w] = far_.data();
-      mine[w] = middle.data();
-      if (c.around) {
-        int64_t *own = edge.data() + w * (k + l);
-        offsets(c, own, own + k);
-        rows[w] = own;
-        columns[w] = own + k;
-        if (p.extended) {
-          char *to = mine_.data() + w * p.voxels;
-          for (int v = 0; v < p.voxels; ++v)
-            to[v] = inside(p, c, v);
-          mine[w] = to;
-          over = true;
-          all = false;
-        }
-      }
-    }
-    if (lanes < LANES)
-      std::fill_n(A, (p.along ? 2 : 1) * k * COLUMNS, Z{});
-  }
-
-  void load(int64_t v, int64_t count) {
-    load(0, A, v, count);
-    if (!p.along)
-      return;
-    load(p.along - p.data, along(), v, count);
-    // A gradient at a voxel is one at the block that gives it.
-    for (int w = 0; w < lanes && over; ++w)
-      for (int i = 0; i < k; ++i)
-        for (int64_t c = 0; c < count; ++c)
-          if (!takes(w, i, v + c)) {
-            float *to = reinterpret_cast<float *>(along() + i * COLUMNS + c) + w;
-            to[0] = to[LANES] = 0.f;
-          }
-  }
-
-  bool takes(int w, int i, int64_t column) const { return mine[w][p.by_joint ? column : i] != 0; }
-
-  void load(int64_t apart, Z *into, int64_t v, int64_t count) {
-    for (int w = 0; w < lanes; ++w)
-      for (int i = 0; i < k; ++i) {
-        const cx *from = base[w] + rows[w][i] + apart;
-        const int64_t *at = columns[w] + v;
-        float *to = reinterpret_cast<float *>(into + i * COLUMNS) + w;
-        for (int64_t c = 0; c < count; ++c) {
-          const cx a = from[at[c]];
-          to[2 * LANES * c] = a.x;
-          to[2 * LANES * c + LANES] = a.y;
-        }
-      }
-  }
-
-  /// G[i, j .. j + J) += row i of A and rows j .. of B, of the columns held.
-  template <int J> void gram(const Z *A, const Z *B, Z *G, int i, int j, int64_t count) const {
-    Wide re[J] = {}, im[J] = {};
-    const Z *a = A + i * COLUMNS, *b = B + j * COLUMNS;
-    for (int64_t c = 0; c < count; ++c)
-      for (int r = 0; r < J; ++r) {
-        const Z y = b[r * COLUMNS + c];
-        re[r] += a[c].x * y.x;
-        re[r] += a[c].y * y.y;
-        im[r] += a[c].y * y.x;
-        im[r] -= a[c].x * y.y;
-      }
-    for (int r = 0; r < J; ++r)
-      G[i * n + j + r] = G[i * n + j + r] + Z{re[r], im[r]};
-  }
-
-  /// G += A B^H, on and below the diagonal.
-  void gram(const Z *A, const Z *B, Z *G, int64_t count) const {
-    for (int i = 0; i < k; ++i) {
-      int j = 0;
-      for (; j + SUMS <= i + 1; j += SUMS)
-        gram<SUMS>(A, B, G, i, j, count);
-      for (; j <= i; ++j)
-        gram<1>(A, B, G, i, j, count);
-    }
-  }
-
-  void mirror(Z *G) const {
-    for (int i = 0; i < k; ++i)
-      for (int j = 0; j < i; ++j)
-        G[j * n + i] = conj(G[i * n + j]);
-  }
-
-  /// G = M M^H, and for a derivative Q = D M^H + M D^H.
-  void gram(Z *G, Z *Q) {
-    std::fill_n(G, n * n, Z{});
-    if (p.along)
-      std::fill_n(Q, n * n, Z{});
-    for (int64_t v = 0; v < l; v += COLUMNS) {
-      const int64_t count = std::min(COLUMNS, l - v);
-      load(v, count);
-      gram(A, A, G, count);
-      if (p.along) {
-        gram(along(), A, Q, count);
-        gram(A, along(), Q, count);
-      }
-    }
-    mirror(G);
-    if (p.along)
-      mirror(Q);
-  }
-
-  /// re, im += rows i .. i + J of G times column c of A.
-  template <int J>
-  void multiply(const Z *G, const Z *A, int i, int64_t c, Wide *re, Wide *im) const {
-    for (int j = 0; j < k; ++j) {
-      const Z x = A[j * COLUMNS + c];
-      for (int r = 0; r < J; ++r) {
-        const Z g = G[(i + r) * n + j];
-        re[r] += g.x * x.x;
-        re[r] -= g.y * x.y;
-        im[r] += g.x * x.y;
-        im[r] += g.y * x.x;
+    lanes = int(to - from), all = p.whole, over = false;
+    for (int g = 0; g < lanes; ++g) {
+      const Corner c = corner(p, from + g);
+      if (c.around || around[g])
+        offsets(c, g);
+      around[g] = c.around, base[g] = p.data + c.at, gives[g] = middle.data();
+      if (c.around && p.extended) {
+        char *const own = &mine[g * p.voxels];
+        for (int v = 0; v < p.voxels; ++v)
+          own[v] = inside(p, c, v);
+        gives[g] = own, over = true, all = false;
       }
     }
   }
 
-  /// Rows i .. i + J of the result in column c, back into the image.  `others`: only
-  /// what the derivative adds to entries that other blocks give.
-  template <int J>
-  void multiply(const Z *G, const Z *B, int i, int64_t v, int64_t c, bool others) const {
-    Wide re[J] = {}, im[J] = {};
-    multiply<J>(G, p.along ? along() : A, i, c, re, im);
-    if (p.along)
-      multiply<J>(B, A, i, c, re, im);
-    for (int r = 0; r < J; ++r)
-      for (int w = 0; w < lanes; ++w) {
-        cx *const at = base[w] + rows[w][i + r] + columns[w][v + c];
-        const cx value{re[r][w], im[r][w]};
-        if (others) {
-          cx &to = p.along[at - p.data];
-          if (!takes(w, i + r, v + c))
-            to = to + value;
-        } else if (all || takes(w, i + r, v + c))
-          deliver(p, at, value);
-      }
+  void load(int g, float *to) const {
+    // The next block mostly lies beside this one.  Its rows are too short, and too far from
+    // each other, for the processor to see them coming.
+    const int64_t next = g + 1 < lanes ? base[g + 1] - base[g] : 0;
+    each_run(g, [&](int i, int v, const cx *from, int64_t by, auto n) {
+      __builtin_prefetch(from + next);
+      float *const re = to + int64_t(i) * s.wide + v, *const im = re + s.half();
+      if (by == 1)
+        for (int j = 0; j < n; ++j)
+          re[j] = from[j].x, im[j] = from[j].y;
+      else
+        for (int j = 0; j < n; ++j)
+          re[j] = from[j * by].x, im[j] = from[j * by].y;
+    });
   }
 
-  void multiply(const Z *G, const Z *B) {
-    const bool adds = over && p.along;
-    const auto columns = [&](int64_t v, int64_t count, bool others) {
-      for (int64_t c = 0; c < count; ++c) {
-        int i = 0;
-        for (; i + SUMS <= k; i += SUMS)
-          multiply<SUMS>(G, B, i, v, c, others);
-        for (; i < k; ++i)
-          multiply<1>(G, B, i, v, c, others);
+  /// The derivative's argument.  A gradient at a voxel is one at the block that gives it.
+  void load_along(int g, float *to) const {
+    each_run(g, [&](int i, int v, const cx *at, int64_t by, auto n) {
+      float *const re = to + int64_t(i) * s.wide + v, *const im = re + s.half();
+      const cx *const from = p.along + (at - p.data);
+      for (int j = 0; j < n; ++j) {
+        const bool some = !over || takes(g, i, v + j);
+        re[j] = some ? from[j * by].x : 0.f, im[j] = some ? from[j * by].y : 0.f;
       }
-    };
-    const auto pass = [&](bool others) {
-      for (int64_t v = 0; v < l; v += COLUMNS) {
-        const int64_t count = std::min(COLUMNS, l - v);
-        if (l > COLUMNS) // else they are still held
-          load(v, count);
-        columns(v, count, others);
-        if (adds && !p.by_joint) // to entries of the same columns
-          columns(v, count, true);
+    });
+  }
+
+  /// Back into the image.  `others`: only what the derivative adds to numbers that other
+  /// blocks give, which all have their result by now.
+  void give(int g, const float *from, bool others) const {
+    each_run(g, [&](int i, int v, cx *at, int64_t by, auto n) {
+      const float *const re = from + int64_t(i) * s.wide + v,
+                         *const im = re + s.half();
+      cx *const to = p.sum ? p.sum + (at - p.data) : p.along ? p.along + (at - p.data) : at;
+      const char *const some = gives[g] + (p.by_joint ? v : i);
+      const auto each = [&](auto by, int lo, auto hi) {
+        if (p.sum)
+          for (int j = lo; j < hi; ++j)
+            to[j * by] = to[j * by] + p.part * cx{re[j], im[j]};
+        else
+          for (int j = lo; j < hi; ++j)
+            to[j * by] = {re[j], im[j]};
+      };
+      if (all)
+        return by == 1 ? each(std::integral_constant<int, 1>(), 0, n) : each(by, 0, n);
+      if (others) {
+        for (int j = 0; j < n; ++j)
+          if (!some[p.by_joint ? j : 0])
+            to[j * by] = to[j * by] + cx{re[j], im[j]};
+        return;
       }
-    };
-    pass(false);
-    if (adds && p.by_joint) // to columns that all have their result by now
-      pass(true);
+      if (!p.by_joint)
+        return *some ? each(by, 0, n) : void();
+      // Those that a window gives are in the middle; what runs over an edge comes one by one.
+      int lo = 0, hi = n;
+      while (lo < hi && !some[lo])
+        ++lo;
+      while (lo < hi && !some[hi - 1])
+        --hi;
+      by == 1 ? each(std::integral_constant<int, 1>(), lo, hi) : each(by, lo, hi);
+    });
+  }
+
+private:
+  const int run; // numbers along V that lie as far from each other
+  std::vector<int64_t> rows, columns;
+  std::vector<char> middle, mine; // whether a voxel's result is taken; of those over an edge
+  cx *base[LANES];
+  const char *gives[LANES];
+  bool around[LANES] = {};
+
+  static int run_of(const Problem &p) {
+    const Axes &a = p.by_joint ? p.image : p.joints;
+    return !a.count ? 1 : p.by_joint ? p.side[a.count - 1] : int(a.size[a.count - 1]);
+  }
+
+  bool takes(int g, int i, int v) const { return gives[g][p.by_joint ? v : i] != 0; }
+
+  void offsets(const Corner &c, int g) {
+    for (int i = 0; i < s.L; ++i)
+      rows[g * s.L + i] = near(p, c, i);
+    for (int v = 0; v < s.V; ++v)
+      columns[g * s.V + v] = far(p, c, v);
+  }
+
+  /// f(row, number, where the first one is, how far they are apart, how many)
+  template <class F> void each_run(int g, const F &f) const {
+    // Short ones have loops of their own: finding out how long one is takes longer.
+    const int n = p.by_joint ? run : 0;
+    n == 4   ? each_run<4>(g, f)
+    : n == 5 ? each_run<5>(g, f)
+    : n == 6 ? each_run<6>(g, f)
+    : n == 8 ? each_run<8>(g, f)
+             : each_run<0>(g, f);
+  }
+  template <int N, class F> void each_run(int g, const F &f) const {
+    const int64_t *const at = &columns[g * s.V];
+    const int n = around[g] && p.by_joint ? 1 : N ? N : run;
+    const int64_t by = n > 1 ? at[1] - at[0] : 1;
+    for (int i = 0; i < s.L; ++i) {
+      cx *const row = base[g] + rows[g * s.L + i];
+      for (int v = 0; v < s.V; v += n)
+        if (N && n == N)
+          f(i, v, row + at[v], by, std::integral_constant<int, N>());
+        else
+          f(i, v, row + at[v], by, n);
+    }
   }
 };
 
@@ -240,17 +172,24 @@ double shrink(const Problem &p, int threads) {
   double slope = 0.;
 #pragma omp parallel num_threads(threads) reduction(+ : slope)
   {
-    Matrices m(p.k, 2 * p.k * COLUMNS);
-    Z *const G = m.held.data(), *const Q = m.Q(p.k);
-    Group g(p, Q + m.even(p.k) * m.even(p.k));
+    Group group(p);
+    Steps steps(group.s);
+    steps.lower(true, p.t);
+    const auto load = [&](int g, float *to) { group.load(g, to); };
+    const auto give = [&](int g, const float *from) { group.give(g, from, false); };
 #pragma omp for schedule(static)
     for (int64_t b = 0; b < p.blocks; b += LANES) {
-      g.take(b, std::min<int64_t>(b + LANES, p.blocks));
-      g.gram(G, Q);
-      m.solve(p.k, p.t, p.along);
-      g.multiply(G, Q);
+      group.take(b, std::min<int64_t>(b + LANES, p.blocks));
+      if (!p.along) {
+        steps.run(group.lanes, load, give);
+        continue;
+      }
+      steps.derivative(
+          group.lanes, true, load, [&](int g, float *to) { group.load_along(g, to); }, give);
+      for (int g = 0; g < group.lanes && group.over; ++g)
+        group.give(g, steps.made(g), true);
     }
-    slope += m.slope;
+    slope += steps.all[0].m.slope;
   }
   return slope;
 }
