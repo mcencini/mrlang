@@ -177,3 +177,79 @@ def test_checkpoint_rejects_bad_interval_and_forward_mode():
     with torch.autograd.forward_ad.dual_level():
         with pytest.raises(NotImplementedError, match="reverse mode"):
             mr.cg_steps(n, b, iters=1, checkpoint_every=1)
+
+
+@pytest.mark.parametrize("every", [None, 1, 2])
+@pytest.mark.parametrize("steps", [1, 3])
+def test_trainable_preconditioner(steps, every):
+    matrix = cplx(8, 6, seed=91) / 3
+    scale = torch.linspace(0.5, 1.3, 6)
+    b = cplx(2, 6, seed=92)
+    direction = torch.linspace(-0.4, 0.3, 6)
+
+    def products(w, s, rhs, dense):
+        args = w, s, rhs
+        for a in args:
+            a.requires_grad_()
+        if dense:
+            K = w.mH @ w + 0.8 * torch.eye(6, dtype=w.dtype)
+            # Galerkin projection onto span(P b, P K P b, ...).
+            basis = [s * rhs]
+            for _ in range(1, steps):
+                basis.append(s * (basis[-1] @ K.T))
+            V = torch.stack(basis, dim=-1)
+            x = (V @ torch.linalg.solve(V.mH @ K @ V, V.mH @ rhs[..., None])).squeeze(
+                -1
+            )
+        else:
+            A = mr.Mix(w, (6,))
+            x = mr.cg_steps(
+                A.N,
+                rhs,
+                lam=0.8,
+                iters=steps,
+                precond=mr.Diagonal(s),
+                checkpoint_every=every,
+            )
+        loss = (x[0] + 0.3j * x[1]).abs().square().mean()
+        g = torch.autograd.grad(loss, args, create_graph=True)
+        return x, *g, *torch.autograd.grad((g[1] * direction).sum(), args)
+
+    expected = products(matrix.cdouble(), scale.double(), b.cdouble(), True)
+    got = products(matrix, scale, b, False)
+    assert got[2].norm() > 1e-4
+    for result, ref in zip(got, expected, strict=True):
+        torch.testing.assert_close(result, ref.to(result), atol=5e-5, rtol=3e-4)
+
+
+def test_pcg_weight_tangent_and_native_result():
+    fw = torch.autograd.forward_ad
+    n = mr.Diagonal(torch.linspace(1.0, 4.0, 8))
+    b = cplx(8, seed=23)
+    scale = torch.linspace(0.4, 1.2, 8)
+    d = torch.linspace(0.5, -0.5, 8)
+
+    def solve(s):
+        return mr.cg_steps(n, b, lam=0.1, iters=2, precond=mr.Diagonal(s))
+
+    with fw.dual_level():
+        p = mr.Diagonal(fw.make_dual(scale, d))
+        with torch.no_grad():
+            x = mr.cg_steps(n, b, lam=0.1, iters=2, precond=p)
+        value, tangent = fw.unpack_dual(x)
+    native = mr.cg(n, b, lam=0.1, iters=2, precond=mr.Diagonal(scale))
+    torch.testing.assert_close(value, native, atol=3e-6, rtol=2e-5)
+    step = 0.002
+    difference = (solve(scale + step * d) - solve(scale - step * d)) / (2 * step)
+    torch.testing.assert_close(tangent, difference, atol=2e-4, rtol=2e-3)
+
+
+def test_preconditioner_guards():
+    n = mr.Identity((4,))
+    b = cplx(4, seed=31)
+    with pytest.raises(TypeError, match="precond"):
+        mr.cg_steps(n, b, iters=1, precond="auto")
+    with pytest.raises(ValueError, match="precond"):
+        mr.cg_steps(n, b, iters=1, precond=mr.Identity((2,)))
+    with pytest.raises(ArithmeticError, match="step 1"):
+        mr.cg_steps(n, b, iters=1, precond=mr.Diagonal(-torch.ones(4)))
