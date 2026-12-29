@@ -2468,8 +2468,9 @@ template <class Along> std::vector<Stage> stages(const Part &part, const Along &
   return out;
 }
 
-/// Bytes of images that the passes read and write; what is added to is read as well.
-inline int64_t moved(const Plan &plan) {
+/// Bytes of images that the passes read and write; what is added to is read as well.  `within`:
+/// what the passes keep between them stays in a cache, and does not count.
+inline int64_t moved(const Plan &plan, bool within = false) {
   const auto size = [](const Triple &n) { return n[0] * n[1] * n[2]; };
   const auto through = [&](const Place &side, Triple n) { // the samples, where there is a table
     for (int d = side.table.begin; d < side.table.end; ++d)
@@ -2481,8 +2482,10 @@ inline int64_t moved(const Plan &plan) {
     for (const Pass &p : part.passes) {
       const int64_t made = p.matrices.size() == 1 ? p.rows : p.count;
       const auto images = [](const Place &side) { return std::max<int64_t>(side.row.many, 1); };
-      values += p.count * images(p.load) * through(p.load, p.in) +
-                (p.store.adds ? 2 : 1) * (p.store.step ? made : 1) * images(p.store) * through(p.store, p.out);
+      const auto counts = [&](const Place &side) { return !within || side.array < 0 ? 1 : 0; };
+      values += counts(p.load) * p.count * images(p.load) * through(p.load, p.in) +
+                counts(p.store) * (p.store.adds ? 2 : 1) * (p.store.step ? made : 1) * images(p.store) *
+                    through(p.store, p.out);
     }
   return 8 * values;
 }
