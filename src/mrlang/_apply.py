@@ -275,6 +275,8 @@ def at_waists(op: LinearOperator, device: torch.device, dtype) -> list | None:
     cuts = extension().waists(tuple(between), ends)
     if not cuts or any(_native(f) for f in order):
         return None
+    if _there(_product(order), device, dtype):  # slices excited together, told apart
+        return None
 
     def passes(part: LinearOperator):
         found = None
