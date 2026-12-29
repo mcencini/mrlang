@@ -347,6 +347,16 @@ strips`. The way by the rules comes first, and `lacking=False` leaves out what c
 `_composed.composed(op, device, name)` makes one or says why not; nothing takes its place. A
 new way is a word in `Any::Way` and `way_names` and a case in `settle`.
 
+## Where a product is cut before that
+
+Two encodings one after the other, `A @ B`, meet in an image. As one set of passes they would hold
+the images of all coils of the first one there: 9 images for 1 with 8 coils. So a product is cut at
+its **waists** (`pieces::waists`): the narrowest place between any two that hold more than its input
+or output does, if passes through all of it work in more than lies there, and no single kernel
+takes it (`_apply.at_waists`). It is legal for every product, as the parts are the same
+factors. Each part then is a product of its own with ways of its own, and a solver holds one array
+between any number of them.
+
 ## Which way runs
 
 The first call of a product chooses, and wisdom keeps the name (`_composed._taken`). The
