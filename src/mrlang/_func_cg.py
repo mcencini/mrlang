@@ -27,20 +27,46 @@ def transformed(normal, b, lam, *, iters, tol, check, precond):
         if not isinstance(lam, int | float):
             raise ValueError("need a scalar real CPU shift")
         lam = b.real.new_tensor(lam, dtype=torch.float64)
-    if not 0 < float(lam.detach()) < math.inf:
-        raise NotImplementedError("torch.func CG requires a positive shift")
     if precond is not None and (
         not isinstance(precond, LinearOperator) or live(precond)
     ):
         raise NotImplementedError(
             "torch.func CG requires a fixed linear preconditioner"
         )
+    if not math.isfinite(tol) or tol < 0:
+        raise ValueError("torch.func CG requires a finite nonnegative tolerance")
     evaluate, weights = _weighted_normal(normal)
     if live(normal) and not weights:
         raise NotImplementedError("unsupported trainable normal in torch.func CG")
     return _Solve.apply(
         b, lam, normal, evaluate, (iters, tol, check, precond), *weights
     )
+
+
+def _check_residual(normal, b, x, shift, tol):
+    """Check the original equation independently for each leading image."""
+    limit = max(float(tol), 32 * torch.finfo(b.dtype).eps)
+    size = math.prod(normal.ishape)
+    for rhs, solution in zip(b.reshape(-1, size), x.reshape(-1, size), strict=True):
+        applied = normal(solution.reshape(normal.ishape))
+        # Keep one extra residual buffer and accumulate norms in double.
+        residual = torch.add(applied.flatten(), solution, alpha=shift)
+        residual.sub_(rhs)
+        del applied
+        error = torch.linalg.vector_norm(
+            residual, dtype=torch.complex128 if residual.is_complex() else torch.float64
+        )
+        scale = torch.linalg.vector_norm(
+            rhs, dtype=torch.complex128 if rhs.is_complex() else torch.float64
+        )
+        del residual
+        if not (
+            torch.isfinite(error) and torch.isfinite(scale) and error <= limit * scale
+        ):
+            raise RuntimeError(
+                "torch.func CG failed the residual check for an implicit solve. "
+                "Increase iters or use cg_steps for finite iterations."
+            )
 
 
 class _Solve(torch.autograd.Function):
@@ -63,39 +89,42 @@ class _Solve(torch.autograd.Function):
         from ._solvers import cg
 
         iters, tol, check, precond = settings
+        # A mapped scalar has no single value until vmap has selected a lane.
+        value = float(shift)
+        if not 0 < value < math.inf:
+            raise NotImplementedError("torch.func CG requires a positive shift")
         with outside_transforms():
-            return cg(
+            x = cg(
                 normal,
                 b,
-                lam=float(shift),
+                lam=value,
                 iters=iters,
                 tol=tol,
                 check=check,
                 precond=precond,
             )
+            _check_residual(normal, b, x, value, tol)
+            return x
 
     @staticmethod
     def vmap(info, in_dims, b, shift, normal, evaluate, settings, *weights):
-        # The bound operator and scalar shift are shared. Map independent
-        # right hand sides, including those from batched tangent products.
+        # Keep each shift paired with its own residual, including in the
+        # adjoint and tangent solves. The bound operator remains shared.
         axis, shift_axis, _, _, _, *weight_axes = in_dims
-        if (
-            axis is None
-            or shift_axis is not None
-            or any(d is not None for d in weight_axes)
-        ):
-            raise NotImplementedError("torch.func CG only maps right hand sides")
-        return (
-            torch.stack(
-                [
-                    _Solve.apply(
-                        r.contiguous(), shift, normal, evaluate, settings, *weights
-                    )
-                    for r in b.unbind(axis)
-                ]
-            ),
-            0,
-        )
+        if any(d is not None for d in weight_axes):
+            raise NotImplementedError("torch.func CG requires shared operator weights")
+        if not info.batch_size:
+            raise ValueError("torch.func CG requires a nonempty mapped batch")
+        solutions = []
+        for i in range(info.batch_size):
+            rhs = b if axis is None else b.select(axis, i)
+            lam = shift if shift_axis is None else shift.select(shift_axis, i)
+            solutions.append(
+                _Solve.apply(
+                    rhs.contiguous(), lam, normal, evaluate, settings, *weights
+                )
+            )
+        return torch.stack(solutions), 0
 
     @staticmethod
     def setup_context(ctx, inputs, output):

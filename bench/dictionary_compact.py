@@ -35,16 +35,9 @@ class Compact:
             or atoms.dtype not in (torch.float32, torch.complex64)
         ):
             raise ValueError("expected nonempty CPU rows of length 32")
-        self.count = len(atoms)
-        self.dtype = atoms.dtype
-        self.format = list(FORMATS).index(storage)
-        dtype = FORMATS[storage]
-        n = (len(atoms) + 63) // 64
-        c = 64 if atoms.is_complex() else 32
-        if n * 64 * (c * dtype.itemsize + 8) > budget:
-            raise MemoryError("packed table and norms exceed budget")
-        self.rows = torch.empty((n, c, 64), dtype=dtype)
-        self.norm = torch.empty(n * 64, dtype=torch.double)
+        self._allocate(len(atoms), atoms.dtype, storage, budget)
+        dtype = self.rows.dtype
+        n, c, _ = self.rows.shape
         for i in range(n):
             chunk = atoms[64 * i : 64 * i + 64].resolve_conj().resolve_neg()
             if len(chunk) < 64:
@@ -58,6 +51,18 @@ class Compact:
             if packed.ndim == 3:
                 packed = packed.transpose(1, 2)
             self.rows[i] = packed.reshape(64, c).T
+
+    def _allocate(self, count, kind, storage, budget):
+        self.count = count
+        self.dtype = kind
+        self.format = list(FORMATS).index(storage)
+        dtype = FORMATS[storage]
+        n = (count + 63) // 64
+        c = 64 if kind.is_complex else 32
+        if n * 64 * (c * dtype.itemsize + 8) > budget:
+            raise MemoryError("packed table and norms exceed budget")
+        self.rows = torch.empty((n, c, 64), dtype=dtype)
+        self.norm = torch.empty(n * 64, dtype=torch.double)
 
     @torch.no_grad()
     def apply(self, f, x):

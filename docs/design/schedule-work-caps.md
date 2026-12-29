@@ -163,3 +163,114 @@ contains the current native build identifier, all 18 observations, and
 three paired differences. These are measurements of the current build.
 Even unchanged plan names and workspace sizes cannot identify a historical
 allocation without its original counters.
+
+## Can a workspace limit also retain fast feasible plans?
+
+Run `python -m bench.schedule_headroom < export.jsonl.gz` for each of the
+three pinned development exports above. Exclude the same uncertain and
+invalid rows. Use the larger measured peak of hand and rules as cap.
+The time of each generated plan is its median of nine recorded rounds.
+
+Each cell gives **misses / over-budget admissions** in rows. A miss means
+the workspace screen excludes *every* feasible generated plan within 5%
+of the fastest feasible generated plan. An admission means at least one
+plan with measured peak above cap passes the screen. A plan admitted to
+a pool need not win. The exports overlap and are reported separately.
+
+| Export | Rows | W | W + card padding | W + old padding | W + measured spare |
+|---|---:|---:|---:|---:|---:|
+| #448 192 | 44 | 3 / 0 | 3 / 1 | 3 / 7 | 0 / 0 |
+| #440 256 | 44 | 7 / 0 | 7 / 0 | 5 / 8 | 0 / 0 |
+| #448 256 partial | 32 | 1 / 2 | 1 / 2 | 1 / 9 | 0 / 2 |
+
+W is declared workspace of the rules plan. Padding is the greater of
+floor(W/100) and 2 MiB for the card at ef9d347e or 32 MiB for the older
+screen. This isolates the rules term. The exports do not tell us the
+separate-kernel workspace estimate or available device memory, so these
+counts cannot be read as actual runtime exclusions.
+
+Measured spare is cap minus the observed rules peak. This retrospective
+comparison assumes each additional byte of work costs one byte of peak.
+It recovers coverage here, without the broad admissions of the old pad.
+For acquired lines at 25%, forward, #440 256, the rules plan declares
+167,555,072 bytes. Near-best coverage needs 335,110,144. The historical
+spare gives a limit of 400,699,392, below the first over-budget plan at
+670,220,288. Compare a same-call estimate of the separate kernels' live
+buffers with these intervals before changing the planner.
+
+The two remaining admissions are exactly the two 240 MiB anomalies.
+For slices with basis 4 the minimum near-best work and minimum unsafe
+work both equal 64 MiB (peaks 130 and 370 MiB). **No single workspace
+threshold can meet both objectives on this row.** For alike readout last,
+2 MiB suffices for near-best coverage, but keeping the rules plan requires
+128 MiB. At 128 MiB the two observed peaks include 258 and 498 MiB against
+a 260 MiB cap. Keeping the rules plan makes a threshold insufficient here
+too. These observations identify where to measure individual plan peaks.
+They do not identify the allocation responsible for either spike.
+
+## When to read kernel scratch
+
+Run `python -m bench.schedule_probe_gate < export.jsonl.gz` for one pinned
+development export. This isolates the score condition proposed in #555.
+Assume a separate implementation is available and enough free device
+memory. Start at the rules work with the card pad from the previous
+section. Trigger if the first scored candidate is outside that limit.
+The alternative triggers if any of the top three names is outside, or
+if either of the best two distinct pass sequences has its highest ranked
+width outside. Group by the printed name before the final slash.
+Ties keep archive order.
+
+On a trigger only, allow the larger of the initial limit and W plus
+measured spare. This uses historical reference and rules peaks as a
+proxy. The archives do not include the separate-kernel liveness estimate,
+the bytes actually returned by release_scratch or the current scores.
+
+Cells give **probes / missed rows / rows admitting an over-budget plan**.
+Misses and admissions have the definitions above. Counts concern pool
+coverage, before a shortlist or timing trial.
+
+| Export | Rows | First | Top three names | Two sequences | Any excluded |
+|---|---:|---:|---:|---:|---:|
+| #448 192 | 44 | 29 / 1 / 1 | 31 / 1 / 1 | 35 / 0 / 1 | 38 / 0 / 1 |
+| #440 256 | 44 | 28 / 0 / 0 | 31 / 0 / 0 | 37 / 0 / 0 | 39 / 0 / 0 |
+| #448 256 partial | 32 | 18 / 0 / 2 | 24 / 0 / 2 | 24 / 0 / 2 | 27 / 0 / 2 |
+
+At 192, regular 2 × 2 partial Fourier N, four widths of a zero-work plan
+lead the score. Its fastest recorded time is 3.571 ms. The next sequence
+has an eight-launch way at 2.834 ms over the cap and a four-launch way
+at 3.254 ms under it. The latter is recovered by the second sequence
+trigger. That costs six extra probes across this export. The extra probes
+buy no additional coverage in the two 256 exports. Measure first-call
+cost before broadening the trigger.
+
+Both 240 MiB anomalies are already admitted before a probe. The first
+score triggers for slices with basis 4 and skips alike readout last.
+Neither probe outcome can separate equal work with different peaks.
+Keep individual peak checks separate from the decision to read scratch.
+
+## The separate slices anomaly
+
+The [A40 repeat](https://github.com/mcencini/mrlang/issues/412#issuecomment-8193219950)
+of the matched readout-last event reported 258 MiB in every order on
+both tested builds. The other repeated event was the 252 MiB difference
+for readout last with basis 4. Neither establishes the cause of the
+historical spikes.
+
+For the other 240 MiB observation, run the CPU audit above with
+`--slices`. The images plan is absent from the older export. The
+baseline is therefore a **different plan in the same #448 row**,
+identified by `peer` in the output. It has the same pass sequence and
+64 MiB of work, one launch and a 130 MiB peak. The images plan recorded
+370 MiB. The optional isolated `--slices --measure` run uses the actual
+predecessor of the images plan (eight launches), and compares against
+repeated images calls. The peer supplies only a historical reference
+for the reported differences. No old-build observation is imputed.
+
+Recomputing the four development `peak-pairs-*.jsonl.gz` files at
+0ece3ce1 with `differences`, `account` and `report` reproduced every stored
+component and report across 72 observations. The 24 target calls for
+readout last each measured 128 MiB PyTorch peak plus 128 MiB line scratch
+and 2 MiB caller remainder. The 24 basis target calls each measured
+512 + 4096 + 2 MiB. Other compute usage and device remainder deltas were
+zero for these target calls. The new measurements cannot tell whether a
+peer process changed memory during the original outlier readings.

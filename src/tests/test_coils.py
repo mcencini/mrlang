@@ -14,7 +14,6 @@ def test_a_slab_of_maps_made_from_kernels_is_one_kernel(rank, monkeypatch):
     pieces: 174 ms instead of bartorch's 112 on the A40, gridded, 256^3)."""
     from mrlang import _apply
 
-    monkeypatch.setenv("MRLANG_COMPOSED", "0")  # passes go in no slabs
     g = torch.Generator().manual_seed(4)
     n, coils = (8, 10, 12), 3
     maps = torch.randn(coils, *n, dtype=torch.complex64, generator=g)
@@ -50,7 +49,6 @@ def test_slabs_add_into_one_answer(coils, monkeypatch):
     own.  The card's kernel is played by the CPU's here."""
     from mrlang import _apply, _stream
 
-    monkeypatch.setenv("MRLANG_COMPOSED", "0")  # passes go in no slabs
     g = torch.Generator().manual_seed(5)
     n = (8, 10, 12)
     maps = torch.randn(coils, *n, dtype=torch.complex64, generator=g)
@@ -88,7 +86,6 @@ def test_an_answer_in_slabs_is_added_to_what_is_there(coils, adds, monkeypatch):
     of its own where its kernel can add."""
     from mrlang import _apply, _stream
 
-    monkeypatch.setenv("MRLANG_COMPOSED", "0")  # passes go in no slabs
     g = torch.Generator().manual_seed(5)
     n = (8, 10, 12)
     maps = torch.randn(coils, *n, dtype=torch.complex64, generator=g)

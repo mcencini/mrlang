@@ -1,5 +1,7 @@
 """torch.func derivatives of the solution map against dense complex128 systems."""
 
+import shutil
+
 import mrlang as mr
 import pytest
 import torch
@@ -9,7 +11,12 @@ from test_cg_weights import system
 
 @pytest.mark.parametrize("real", [False, True])
 @pytest.mark.parametrize("kind", ["shared", "maps", "mix"])
-def test_func_cg(kind, real):
+def test_func_cg(kind, real, monkeypatch, tmp_path):
+    if kind == "mix":  # over the whole image: its kernel is in no library
+        if not shutil.which("mlir-translate-18"):
+            pytest.skip("needs the compiler (LLVM 18)")
+        monkeypatch.setenv("MRLANG_JIT", "1")
+        monkeypatch.setenv("MRLANG_CACHE", str(tmp_path))
     shape = (6,) if kind == "mix" else (4, 4)
     w = cplx(*{"shared": shape, "maps": (3, 4, 4), "mix": (8, 6)}[kind], seed=12) / 3
     b = cplx(*shape, seed=13)
@@ -167,3 +174,99 @@ def test_mapped_loss_shared_weights():
 
     expected = -4 * w * batch.abs().square().sum(0) / (w.abs().square() + 0.8) ** 3
     torch.testing.assert_close(torch.func.grad(loss)(w), expected, atol=5e-5, rtol=3e-4)
+
+
+@pytest.mark.parametrize("paired", [False, True])
+def test_regularization_path(paired):
+    b = cplx(6, 3, seed=60) if paired else cplx(6, seed=60)
+    w = cplx(6, seed=61)
+    shifts = torch.tensor([0.3, 0.8, 2.1])
+    ds = torch.tensor([0.2, -0.1, 0.7])
+
+    def products(v, r, s, d, dense):
+        def loss(u, t):
+            n = None if dense else mr.Diagonal(u).N
+
+            def solve(x, lam):
+                if dense:
+                    return x / (u.abs().square() + lam)
+                return mr.cg(n, x, lam=lam, iters=50, tol=1e-7, check=1)
+
+            result = torch.vmap(solve, in_dims=(1 if paired else None, 0))(r, t)
+            return result.abs().square().sum()
+
+        return torch.func.jvp(
+            torch.func.grad(loss, argnums=(0, 1)), (v, s), (torch.zeros_like(v), d)
+        )
+
+    got = products(w, b, shifts, ds, False)
+    want = products(w.cdouble(), b.cdouble(), shifts.double(), ds.double(), True)
+    for actual, reference in zip(got, want, strict=True):
+        for a, z in zip(actual, reference, strict=True):
+            torch.testing.assert_close(a, z.to(a), atol=5e-5, rtol=3e-4)
+
+
+@pytest.mark.parametrize("bad", [0.0, -1.0, float("nan"), float("inf")])
+def test_bad_path_shift(bad):
+    b = cplx(6, seed=30)
+    n = mr.Diagonal(b).N
+    with pytest.raises(NotImplementedError, match="positive shift"):
+        torch.vmap(lambda s: mr.cg(n, b, lam=s))(torch.tensor([0.8, bad]))
+
+
+def test_coupled_shift_hessian():
+    w = cplx(6, seed=70)
+    b = cplx(6, seed=71)
+    n = mr.Diagonal(w).N
+    shifts = torch.tensor([0.6, 1.3, 1.7])
+
+    def coupled(s):
+        x = torch.vmap(lambda v: mr.cg(n, b, lam=v, iters=40, tol=1e-7, check=1))(s)
+        return x.sum(0).abs().square().sum()
+
+    def dense(s):
+        x = b.cdouble() / (w.cdouble().abs().square() + s[:, None])
+        return x.sum(0).abs().square().sum()
+
+    ref = torch.autograd.functional.hessian(dense, shifts.double())
+    got = torch.func.hessian(coupled)(shifts)
+    torch.testing.assert_close(got, ref.float(), atol=5e-5, rtol=3e-4)
+
+
+@pytest.mark.parametrize("stage", ["primal", "tangent", "adjoint", "leading"])
+def test_unconverged_implicit_solve(stage):
+    n = mr.Diagonal(torch.tensor([1.0, 2.0, 4.0])).N
+    exact = torch.tensor([1.0, 0.0, 0.0], dtype=torch.complex64)
+    mixed = torch.ones_like(exact)
+
+    def solve(r):
+        return mr.cg(n, r, lam=0.5, iters=1, check=1)
+
+    # A single eigenvector converges in one iteration. Other directions
+    # still require their own convergence checks.
+    with pytest.raises(RuntimeError, match="residual check"):
+        if stage == "adjoint":
+            _, pull = torch.func.vjp(solve, exact)
+            pull(mixed)
+        else:
+            b = {
+                "primal": mixed,
+                "tangent": exact,
+                "leading": torch.stack((1e6 * exact, mixed)),
+            }[stage]
+            torch.func.jvp(solve, (b,), (mixed.expand_as(b),))
+
+
+def test_zero_residual():
+    n = mr.Diagonal(torch.ones(3)).N
+    zero = torch.zeros(3, dtype=torch.complex64)
+    x, dx = torch.func.jvp(lambda r: mr.cg(n, r, lam=1.0), (zero,), (zero,))
+    assert torch.equal(x, zero) and torch.equal(dx, zero)
+
+
+@pytest.mark.parametrize("tol", [-1.0, float("nan"), float("inf")])
+def test_bad_tolerance(tol):
+    b = cplx(6, seed=30)
+    n = mr.Diagonal(b).N
+    with pytest.raises(ValueError, match="finite nonnegative"):
+        torch.func.jvp(lambda r: mr.cg(n, r, lam=0.8, tol=tol), (b,), (b,))

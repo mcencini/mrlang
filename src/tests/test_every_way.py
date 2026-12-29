@@ -42,7 +42,7 @@ from test_random_products import KINDS, Draw, _at_an_edge
 FIRST, LAST = map(int, os.environ.get("MRLANG_WAYS", "0:10").split(":"))
 NAMES = [n for n in os.environ.get("MRLANG_NAMES", "").split(",") if n]
 PROCESSOR = {"strips", "thin", "coils", "slabs", "folds", "parts", "passes"}
-CARD = {"planes", "launches", "images"}
+CARD = {"planes", "turned", "launches", "images"}
 
 pytestmark = pytest.mark.skipif(card_on_host.COMPILER is None, reason="no g++")
 
@@ -130,7 +130,7 @@ def library(request, tmp_path_factory):
         if sys.platform != "linux":
             pytest.skip("a block's threads take turns on Linux only")
         unit = card_on_host.RUNTIME / "cuda" / "lines" / "any.cu"
-        how = {"define": ("MRLANG_CUBE_LEAST=1",), "fibers": True, "guarded": True}
+        how = {"define": ("MRLANG_CUBE_LEAST=1",), "guarded": True}
         lib, every, share = card_on_host.lines(out, unit, **how), CARD, 5
     ran = collections.Counter()
     yield lib, share, ran

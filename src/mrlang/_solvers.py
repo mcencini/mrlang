@@ -92,8 +92,11 @@ def _in_turns(solver):
     def run(normal, b, *args, **how):
         priors = args[0] if args else how.get("priors", how.get("prior", ()))
         priors = priors if isinstance(priors, list | tuple) else [priors]
-        recorded = torch.is_grad_enabled() and (
-            _moves(normal) or any(map(tracked, (b, *args, *how.values())))
+        # Batched duals cannot be unpacked to inspect tangent presence.
+        # Conservatively share during transforms, including forward-only AD.
+        recorded = torch._C._are_functorch_transforms_active() or (
+            torch.is_grad_enabled()
+            and (_moves(normal) or any(map(tracked, (b, *args, *how.values()))))
         )
         with _stream.sharing(recorded or not all(map(_library_prior, priors))):
             return solver(normal, b, *args, **how)
@@ -161,7 +164,12 @@ def cg(
     For float32 or complex64 CPU right hand sides, torch.func.grad and
     torch.func.jvp support the positive-shift systems above with default
     x0 and device, optionally with a fixed linear preconditioner.
-    vmap supports independent right hand sides sharing one system.
+    vmap supports independent right hand sides and scalar shifts sharing
+    a single operator and preconditioner. Each transformed primal or
+    sensitivity solve uses an extra normal application per image to check
+    its relative residual against the larger of the solve tolerance and
+    32 single-precision epsilons. Failure raises RuntimeError. Use cg_steps
+    to differentiate a prescribed number of iterations.
     """
     if torch._C._are_functorch_transforms_active():
         from ._func_cg import transformed

@@ -382,11 +382,13 @@ inline std::vector<counts::Pass> launches(const compose::Plan &plan,
 }
 
 /// Planes of a plan as planes.h counts them; no items: not this way.
-/// `columns`: those of a block, where they were asked for.
-inline planes::Slices slices(const compose::Plan &plan, const compose::Planes &some, size_t columns = 0) {
+/// `columns`: those of a block, where they were asked for.  `turned`: planes along the last axis
+/// are brought together first.
+inline planes::Slices slices(const compose::Plan &plan, const compose::Planes &some, size_t columns = 0,
+                             bool turned = false) {
   const auto &passes = plan.parts[size_t(some.first)].passes;
   const compose::Pass &there = passes[0], &row = passes[1], &back = passes[2];
-  const size_t beside = some.row == 2 ? 1 : planes::BESIDE;
+  const size_t beside = some.row == 2 || turned ? 1 : planes::BESIDE;
   const size_t across = size_t(there.in[size_t(some.across(there.axis))]);
   if (across % beside)
     return {};
@@ -399,13 +401,13 @@ inline planes::Slices slices(const compose::Plan &plan, const compose::Planes &s
 /// `processors` the card has, or the planes do not fit it.
 inline std::optional<std::vector<counts::Pass>>
 in_planes(const compose::Plan &plan, const std::vector<compose::Planes> &all, const Room &room,
-          size_t columns = 0) {
+          size_t columns = 0, bool turned = false) {
   const double processors = room.processors;
   if (all.empty() || !(processors > 0))
     return {};
   std::vector<counts::Pass> found;
   for (const compose::Planes &some : all) {
-    const planes::Slices s = slices(plan, some, columns);
+    const planes::Slices s = slices(plan, some, columns, turned);
     const planes::Laid a = s.items ? planes::best(s, size_t(processors), [&](size_t bytes) {
       return std::min(int(double(counts::SHARED) / (double(bytes) + room.reserved)), int(planes::TOGETHER));
     }) : planes::Laid{};
@@ -426,10 +428,13 @@ in_planes(const compose::Plan &plan, const std::vector<compose::Planes> &all, co
       const auto lists = [&](const std::vector<compose::Weight> compose::Place::*at, bool load, const Triple &n) {
         const auto &w = (load ? p.load : p.store).*at;
         for (size_t j = 0; j < w.size(); ++j) {
+          // Read and written once more where they are turned.
+          const Triple &s = w[j].s;
+          const double times = turned && s[2] == 1 && (s[0] || s[1]) ? 3 : 1;
           const auto apart = [&](const compose::Pass *next) {
             return next && ((load ? next->load : next->store).*at)[j].data != w[j].data;
           };
-          c.moved += fresh(seen, w[j].data, double(compose::bytes_of(w[j].number)) * held(n, w[j].s)) *
+          c.moved += times * fresh(seen, w[j].data, double(compose::bytes_of(w[j].number)) * held(n, s)) *
                      (apart(item) ? items : 1) * (apart(coil) ? coils : 1);
         }
       };
@@ -444,8 +449,9 @@ in_planes(const compose::Plan &plan, const std::vector<compose::Planes> &all, co
     }
     const compose::Part &first = of(0, 0), *const second = some.items > 1 ? &of(1, 0) : nullptr;
     const auto images = [&](const compose::Place &at, const compose::Place &next) { return alike(at, next, false) ? 1 : items; };
-    c.moved += 8 * (second ? images(first.passes[0].load, second->passes[0].load) : 1) * entries(first.passes[0].in);
-    c.moved += 8 * (second ? images(first.passes[2].store, second->passes[2].store) : 1) * entries(first.passes[2].out);
+    const double each = turned ? 3 * 8 : 8;
+    c.moved += each * (second ? images(first.passes[0].load, second->passes[0].load) : 1) * entries(first.passes[0].in);
+    c.moved += each * (second ? images(first.passes[2].store, second->passes[2].store) : 1) * entries(first.passes[2].out);
     c.calls = 2 * int64_t(a.rounds) * some.coils;
     // A block takes as long alone on its processor as beside another one: it waits for the other
     // blocks of its slice either way, and nobody uses that time.  So one block a processor counts

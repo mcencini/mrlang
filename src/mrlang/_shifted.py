@@ -19,6 +19,7 @@ from ._linop import (
     Sampling,
     _Adjoint,
     _Compose,
+    _once,
     as_given,
 )
 from ._nufft import NUFFT
@@ -40,18 +41,92 @@ def _unitary_fft(transform):
     return type(forward) is FFT and transform._unitary()[2:] == (True, True)
 
 
+def _power(z):
+    """Exact squared magnitude of finite complex64 as two doubles."""
+    # Each square fits exactly. FastTwoSum recovers the rounding error
+    # of their sum, including tiny components lost even in float64.
+    a = z.real.double().square()
+    b = z.imag.double().square()
+    total = a + b
+    error = torch.minimum(a, b) - (total - torch.maximum(a, b))
+    return total, error
+
+
+def _equal_power(x, y):
+    """Compare complex weights against a broadcast slice with bounded scratch."""
+    if x.numel() > 65536:
+        dim = max(range(x.ndim), key=x.size)
+        return all(
+            _equal_power(a, b)
+            for a, b in zip(x.chunk(2, dim), y.chunk(2, dim), strict=True)
+        )
+    a, ea = _power(x)
+    b, eb = _power(y)
+    return torch.equal(a, b) and torch.equal(ea, eb)
+
+
+def _weighted_coils(mask, transform, coils):
+    """Cancel each FFT axis through D* D or move it through C."""
+    _structure(mask)
+    _structure(coils)
+    w = _once(as_given(mask).expand(mask.oshape))
+    if not bool(torch.isfinite(w).all()):
+        raise ValueError("need finite Fourier weights")
+    inverse = type(transform) is _Adjoint
+    forward = transform.op if inverse else transform
+    # For complex weights defer rounding the magnitude until after selection.
+    gain = w if w.is_complex() else w.abs()
+    equal = _equal_power if w.is_complex() else torch.equal
+    maps = _once(as_given(coils).expand(coils.oshape))
+    axes = []
+    for axis in forward.axes:
+        if gain.size(axis) == 1:
+            continue
+        first = gain.narrow(axis, 0, 1)
+        if equal(gain, first.expand_as(gain)):
+            gain = first
+            continue
+        # F C = C F_image requires constant complex maps, including phase.
+        # The leading coil axis has no counterpart in the input image.
+        if axis == 0:
+            raise ValueError("varying magnitude along the transformed coil axis")
+        if not torch.equal(maps, maps.narrow(axis, 0, 1).expand_as(maps)):
+            raise ValueError("varying magnitude and coil maps along an FFT axis")
+        axes.append(axis - 1)
+    if gain.is_complex():
+        gain = gain.abs()
+        if not bool(torch.isfinite(gain).all()):
+            raise ValueError("Fourier magnitude exceeds float32 range")
+    elif gain.numel() < w.numel():
+        gain = gain.clone()
+    change = (
+        FFT(coils.ishape, axes, inverse=inverse, centred=forward.centered)
+        if axes
+        else None
+    )
+    return coils, change, gain.expand(mask.oshape[0], *gain.shape[1:])
+
+
 def _coordinates(a):
-    """Return the local encoding and any required input coordinate change."""
+    """Return local encoding, input coordinate change and optional coil gain."""
     if type(a) is _Compose:
         factors = a._factors()
         if len(factors) == 2:
             left, right = factors
             if type(left) in _LOCAL and _unitary_fft(right):
-                return left, right
+                return left, right, None
             # A = F B. The output transform cancels in A* A = B* F* F B.
             if type(right) in _LOCAL and _unitary_fft(left):
-                return right, None
-    return a, None
+                return right, None, None
+        if len(factors) == 3:
+            mask, transform, coils = factors
+            if (
+                type(mask) in (Diagonal, Sampling)
+                and type(coils) is Coils
+                and _unitary_fft(transform)
+            ):
+                return _weighted_coils(mask, transform, coils)
+    return a, None, None
 
 
 def _structure(a):
@@ -154,7 +229,7 @@ def solve(
     settings = pinned or any(t is not None for t in (iters, check, x0))
     if method == "direct" and settings:
         raise ValueError("explicit CG settings conflict with a direct solve")
-    local, transform = _coordinates(encoding)
+    local, transform, gain = _coordinates(encoding)
     kind = _structure(local)
     if live(encoding):
         raise ValueError("need a fixed encoding")
@@ -208,10 +283,14 @@ def solve(
             x = _mix_solve.shifted(local, rhs, lam=lam, tol=tol)
         else:
             chosen, reason = "diagonal", "pointwise normal"
-            x = _diagonal.shifted(local, rhs, lam=lam)
+            x = _diagonal.shifted(local, rhs, lam=lam, gain=gain)
         if transform is not None:
             chosen, reason = "fft_" + chosen, reason + " in Fourier coordinates"
+            if gain is not None:
+                reason += " with constant coil maps on retained FFT axes"
             x = transform.H(x)
+        elif gain is not None:
+            reason += " with constant-magnitude weights along FFT axes"
         elif local is not encoding:
             reason += " after cancelling unitary output FFT"
 
