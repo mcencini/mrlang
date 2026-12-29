@@ -27,8 +27,6 @@ def transformed(normal, b, lam, *, iters, tol, check, precond):
         if not isinstance(lam, int | float):
             raise ValueError("need a scalar real CPU shift")
         lam = b.real.new_tensor(lam, dtype=torch.float64)
-    if not 0 < float(lam.detach()) < math.inf:
-        raise NotImplementedError("torch.func CG requires a positive shift")
     if precond is not None and (
         not isinstance(precond, LinearOperator) or live(precond)
     ):
@@ -63,11 +61,15 @@ class _Solve(torch.autograd.Function):
         from ._solvers import cg
 
         iters, tol, check, precond = settings
+        # A mapped scalar has no single value until vmap has selected a lane.
+        value = float(shift)
+        if not 0 < value < math.inf:
+            raise NotImplementedError("torch.func CG requires a positive shift")
         with outside_transforms():
             return cg(
                 normal,
                 b,
-                lam=float(shift),
+                lam=value,
                 iters=iters,
                 tol=tol,
                 check=check,
@@ -76,26 +78,23 @@ class _Solve(torch.autograd.Function):
 
     @staticmethod
     def vmap(info, in_dims, b, shift, normal, evaluate, settings, *weights):
-        # The bound operator and scalar shift are shared. Map independent
-        # right hand sides, including those from batched tangent products.
+        # Keep each shift paired with its own residual, including in the
+        # adjoint and tangent solves. The bound operator remains shared.
         axis, shift_axis, _, _, _, *weight_axes = in_dims
-        if (
-            axis is None
-            or shift_axis is not None
-            or any(d is not None for d in weight_axes)
-        ):
-            raise NotImplementedError("torch.func CG only maps right hand sides")
-        return (
-            torch.stack(
-                [
-                    _Solve.apply(
-                        r.contiguous(), shift, normal, evaluate, settings, *weights
-                    )
-                    for r in b.unbind(axis)
-                ]
-            ),
-            0,
-        )
+        if any(d is not None for d in weight_axes):
+            raise NotImplementedError("torch.func CG requires shared operator weights")
+        if not info.batch_size:
+            raise ValueError("torch.func CG requires a nonempty mapped batch")
+        solutions = []
+        for i in range(info.batch_size):
+            rhs = b if axis is None else b.select(axis, i)
+            lam = shift if shift_axis is None else shift.select(shift_axis, i)
+            solutions.append(
+                _Solve.apply(
+                    rhs.contiguous(), lam, normal, evaluate, settings, *weights
+                )
+            )
+        return torch.stack(solutions), 0
 
     @staticmethod
     def setup_context(ctx, inputs, output):
