@@ -60,4 +60,3 @@ template <bool few> struct Blocks {
     return {*this, far(p, from, v), p.by_joint ? inside(p, from, v) : true};
   }
 };
-
