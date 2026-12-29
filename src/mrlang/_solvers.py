@@ -1646,7 +1646,9 @@ def _admm_solution(x, u, rho, normal, b, priors, G, vectors, how):
             g = real(g)
         with _stream.reserve(g, vectors):
             back = [pair[0] for pair in linear]
-            w, duals, _ = _run_admm(normal, g, back, G, [rho], **how)
+            # Nobody reads the duals then: the loop may hold them in halves.
+            only = {"image_only": not (watched or given)}
+            w, duals, _ = _run_admm(normal, g, back, G, [rho], **how, **only)
             if watched:
                 checked(g, w, duals, norm(g))
         # The gradient of prox j's value is rho (G_j w + u_j), its argument.

@@ -50,10 +50,11 @@ float sum(const Wide &x) {
 struct Sizes {
   int L, K, V, apart, used, wide;
   /// Rows a multiple of 1 KiB apart would all want the same few places of the first cache.
+  /// Those of blocks side by side follow one another without a gap.
   Sizes(int L, int K, int V, bool together = false)
       : L(L), K(K), V(V), apart(together ? LANES : 1),
         used((V * apart + LANES - 1) / LANES * LANES),
-        wide(used % 256 ? used : used + LANES) {}
+        wide(used % 256 || together ? used : used + LANES) {}
   int64_t floats() const { return 2 * half(); }
   int64_t half() const { return int64_t(L) * K * wide; }
 };
@@ -197,35 +198,74 @@ struct Turning {
   /// Whether it can be done in the place of the array: with one register after another.
   bool in_place() const { return stride % LANES == 0; }
 
-  /// What is written past the end of a line is replaced by the next one, and behind the
-  /// patch by zeros: later rows come later.
-  void operator()(const float *from, float *to, bool back) const {
-    for (int64_t r = 0; r < 2 * int64_t(s.L) * s.K; ++r) {
-      const float *const x = from + r * s.wide;
-      float *const y = to + r * s.wide;
-      if (in_place())
-        known_side([&](auto known) {
-          for (int64_t at = 0; at < int64_t(s.V) * s.apart; at += int64_t(side) * stride)
-            for (int c = 0; c < stride; c += LANES)
-              whole<decltype(known)::value>(x + at + c, y + at + c, across[back].data());
+  int numbers() const { return 2 * s.L * s.K; } // of rows: real parts, then imaginary ones
+
+  /// Rows from r on that are done at once: as many as stay in the first cache.
+  int some(int r) const {
+    constexpr int64_t HELD = 16 << 10;
+    const int64_t many = in_place() ? HELD / sizeof(float) / s.wide : 1;
+    return int(std::clamp<int64_t>(many, 1, numbers() - r));
+  }
+
+  /// Row r of the array and so many more, in place.  A function of its own, as are the ways in
+  /// and out of on_blocks.h: within the loop over blocks GCC runs out of registers (20 % slower
+  /// with AVX2).
+  [[gnu::noinline]] void in_registers(int r, int rows, float *x, bool back) const {
+    x += int64_t(r) * s.wide;
+    known_side([&](auto known) {
+      constexpr int SIDE = decltype(known)::value;
+      const int64_t line = int64_t(side) * stride, end = rows * s.wide;
+      const auto every = [&](const auto &M) {
+        // Two registers of lines at once share what is read of the matrix; 16 registers are
+        // too few for that.
+        constexpr bool PAIRS = LANES == 16;
+        const std::integral_constant<int, 1> one;
+        const std::integral_constant<int, 2> two;
+        int64_t at = 0;
+        for (; PAIRS && stride == LANES && at + 2 * line <= end; at += 2 * line)
+          whole<SIDE>(two, x + at, line, M);
+        for (; at < end; at += line) {
+          int c = 0;
+          for (; PAIRS && c + 2 * LANES <= stride; c += 2 * LANES)
+            whole<SIDE>(two, x + at + c, LANES, M);
+          for (; c < stride; c += LANES)
+            whole<SIDE>(one, x + at + c, 0, M);
+        }
+      };
+      // A matrix of 4 stays in registers.  Without fused products, spreading one of its numbers
+      // takes as long as using it, whatever its side.
+      if constexpr (SIDE == 4 || (SIDE && LANES == 4)) {
+        Wide M[SIDE * SIDE];
+        for (int i = 0; i < SIDE * SIDE; ++i)
+          M[i] = across[back][i] - Wide{};
+        every(M);
+      } else {
+        every(across[back].data());
+      }
+    });
+  }
+
+  /// Row r of the array.  What is written past the end of a line is replaced by the next one,
+  /// and behind the patch by zeros: later rows come later.
+  void operator()(int r, const float *from, float *to, bool back) const {
+    const float *const x = from + int64_t(r) * s.wide;
+    float *const y = to + int64_t(r) * s.wide;
+    if (stride == 1)
+      for (int o = 0; o < outer; o += 4)
+        Unfolded::up_to_four(outer - o, [&](auto n) {
+          lines<decltype(n)::value>(x + o * side, y + o * side, down[back].data());
         });
-      else if (stride == 1)
-        for (int o = 0; o < outer; o += 4)
-          Unfolded::up_to_four(outer - o, [&](auto n) {
-            lines<decltype(n)::value>(x + o * side, y + o * side, down[back].data());
-          });
-      else
-        known_side([&](auto known) {
-          for (int o = 0; o < outer; ++o)
-            for (int i = 0; i < side; i += 4)
-              Unfolded::up_to_four(side - i, [&](auto n) {
-                const int64_t at = int64_t(o) * side * stride;
-                entries<decltype(n)::value, decltype(known)::value>(x + at, y + at + i * stride,
-                                                                    &across[back][i * side]);
-              });
-        });
-      std::fill(y + s.V * s.apart, y + s.used, 0.f);
-    }
+    else
+      known_side([&](auto known) {
+        for (int o = 0; o < outer; ++o)
+          for (int i = 0; i < side; i += 4)
+            Unfolded::up_to_four(side - i, [&](auto n) {
+              const int64_t at = int64_t(o) * side * stride;
+              entries<decltype(n)::value, decltype(known)::value>(x + at, y + at + i * stride,
+                                                                  &across[back][i * side]);
+            });
+      });
+    std::fill(y + s.V, y + s.used, 0.f);
   }
 
 private:
@@ -237,24 +277,29 @@ private:
     : side == 8 ? f(std::integral_constant<int, 8>())
                 : f(std::integral_constant<int, 0>());
   }
-  /// A register of lines that lie side by side.
-  template <int SIDE> void whole(const float *x, float *y, const float *M) const {
+  /// Registers of lines that lie side by side, `gap` from one register to the next.
+  template <int SIDE, class Many, class Matrix>
+  [[gnu::always_inline]] inline void whole(Many, float *x, int64_t gap, const Matrix &M) const {
+    constexpr int N = Many::value;
     const int side = SIDE ? SIDE : this->side;
-    Wide in[SIDE ? SIDE : 32], out[SIDE ? SIDE : 32];
+    Wide in[SIDE ? SIDE : 32][N];
     for (int j = 0; j < side; ++j)
-      in[j] = get(x + j * stride);
+      for (int n = 0; n < N; ++n)
+        in[j][n] = get(x + j * stride + n * gap);
     for (int i = 0; i < side; i += 4)
-      Unfolded::up_to_four(side - i, [&](auto n) {
-        constexpr int I = decltype(n)::value;
-        Wide sum[I] = {};
+      Unfolded::up_to_four(side - i, [&](auto many) {
+        constexpr int I = decltype(many)::value;
+        Wide sum[I][N] = {};
         for (int j = 0; j < side; ++j)
-          for (int r = 0; r < I; ++r)
-            sum[r] += M[(i + r) * side + j] * in[j];
+          for (int r = 0; r < I; ++r) {
+            const Wide m = M[(i + r) * side + j] - Wide{};
+            for (int n = 0; n < N; ++n)
+              sum[r][n] += m * in[j][n];
+          }
         for (int r = 0; r < I; ++r)
-          out[i + r] = sum[r];
+          for (int n = 0; n < N; ++n)
+            put(x + (i + r) * stride + n * gap, sum[r][n]);
       });
-    for (int i = 0; i < side; ++i)
-      put(y + i * stride, out[i]);
   }
   /// Entries i .. i + I of the lines that lie side by side.
   template <int I, int SIDE> void entries(const float *x, float *y, const float *M) const {
@@ -391,8 +436,8 @@ struct Steps {
           x.take(g, lanes, load);
         else
           step(before, g, x);
-        for (int q = first; q < a; ++q)
-          step(q, g, x);
+        for (int q = first; q < a;)
+          q = step(q, g, x);
         if (a == count)
           x.each(g, lanes, give);
       }
@@ -424,14 +469,15 @@ struct Steps {
       points[0].take(g, groups, load), x.take(g, groups, load_along);
     int p = 0; // the array before step a
     for (int a = 0; a < count; ++a) {
-      const bool turns = all[a].kind == TURN;
-      if (turns) {
+      if (all[a].kind == TURN) {
+        int next = a;
         for (int g = 0; g < lanes; ++g) {
           if (a < last)
-            step(a, g, points[p]);
+            next = step(a, g, points[p]);
           if (!back)
-            step(a, g, x);
+            next = step(a, g, x);
         }
+        a = std::max(a, next - 1);
         continue;
       }
       if (!back)
@@ -444,12 +490,14 @@ struct Steps {
         ++p;
       }
     }
-    for (int a = count - 1; a >= 0 && back; --a)
-      if (all[a].kind == TURN)
+    for (int a = count - 1; a >= 0 && back;)
+      if (all[a].kind == TURN) {
+        int next = a;
         for (int g = 0; g < lanes; ++g)
-          step(a, g, x, true);
-      else
-        along(a, lanes, points[p--]);
+          next = step(a, g, x, true);
+        a = next;
+      } else
+        along(a--, lanes, points[p--]);
     for (int g = 0; g < lanes; ++g)
       x.each(g, groups, give);
   }
@@ -504,19 +552,40 @@ private:
     q.solve(d);
   }
 
-  /// Step a on the array of a lane.
-  void step(int a, int g, Arrays &on, bool transposed = false) {
+  /// Step a on the array of a lane, and turns that follow one another at once: a row stays
+  /// in the first cache.  Returns the next step.  `transposed`: the transposes, from the
+  /// last to the first.
+  int step(int a, int g, Arrays &on, bool transposed = false) {
     const Step &q = all[a];
+    const int by = transposed ? -1 : 1;
     if (q.kind == SOFTEN)
-      return softenings[q.number](on.at[g], nullptr);
-    if (q.kind == TURN && turnings[q.number].in_place())
-      return turnings[q.number](on.at[g], on.at[g], q.back != transposed);
-    on.write(g, [&](const float *from, float *to) {
-      if (q.kind == TURN)
-        return turnings[q.number](from, to, q.back != transposed);
+      return softenings[q.number](on.at[g], nullptr), a + by;
+    if (q.kind == LOWER) {
       Lowering &l = lowerings[q.number];
-      l.u.times(l.G(), g, from, to);
+      on.write(g, [&](const float *from, float *to) { l.u.times(l.G(), g, from, to); });
+      return a + by;
+    }
+    const auto turns = [&](int i) { return i >= 0 && i < int(all.size()) && all[i].kind == TURN; };
+    const auto turn = [&](int i, int r, const float *from, float *to) {
+      turnings[all[i].number](r, from, to, all[i].back != transposed);
+    };
+    const int rows = turnings[q.number].numbers();
+    int end = a;
+    if (s.apart > 1) {
+      while (turns(end))
+        end += by;
+      for (int r = 0, some; r < rows; r += some) {
+        some = turnings[q.number].some(r);
+        for (int i = a; i != end; i += by)
+          turnings[all[i].number].in_registers(r, some, on.at[g], all[i].back != transposed);
+      }
+      return end;
+    }
+    on.write(g, [&](const float *from, float *to) {
+      for (int r = 0; r < rows; ++r)
+        turn(a, r, from, to);
     });
+    return a + by;
   }
   /// The same from one array to another, for a step that is no matrix along a patch.
   void next(int a, int g, const float *from, float *to) {

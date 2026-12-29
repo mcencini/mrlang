@@ -45,11 +45,16 @@
 /* One copy to a unit and not one to every kernel in it: the transform is
  * most of a kernel's code. */
 #define MRLANG_ONCE static __device__ __noinline__
+/* What a kernel is mostly made of, within it: as a function of its own, which the compiler may
+ * choose when it is long, it finds the kernel's arguments through a stack in the card's memory
+ * (A40: 30 ms for 11). */
+#define MRLANG_WITHIN __device__ __forceinline__
 /* Pointers into shared memory go to such a function as plain arguments and not inside
  * a structure: with kernels of two different tables in a unit (plane.cuh) ptxas would
  * load all of its tables through generic addresses. */
 #else
 #define MRLANG_ONCE inline
+#define MRLANG_WITHIN inline
 #define MRLANG_DEVICE inline
 #define MRLANG_BOTH inline
 #define MRLANG_BOTH_MEMBER

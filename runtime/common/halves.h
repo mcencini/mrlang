@@ -90,6 +90,23 @@ struct Stored {
   static MRLANG_HD int64_t runs(int64_t n) { return (n + RUN - 1) / RUN; }
 };
 
+/// One that is read where it lies, from entry `first` on.
+struct Packed {
+  const Half *p;
+  const float *units;
+  int64_t first;
+  /// Of an array of `n` entries.
+  Packed(void *at, int64_t n, int64_t first) : first(first) {
+    const Stored all(at, n);
+    p = all.p, units = all.units;
+  }
+  MRLANG_HD cx operator[](int64_t i) const {
+    const Half h = p[first + i];
+    const float unit = units[(first + i) / Stored::RUN];
+    return {real(unit * widen(h.x)), real(unit * widen(h.y))};
+  }
+};
+
 /// The size of a number as an integer in the same order: a maximum of integers is
 /// vector code without leave to reorder those of floats.
 MRLANG_HD int32_t size_of(float a) {

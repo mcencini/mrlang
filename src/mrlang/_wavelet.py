@@ -287,7 +287,7 @@ class AnyWavelet(TorchOp):
         axis are among them."""
         periodic = self.modes[0] & _PERIODIC
         edges = periodic or (0 if self._dual else _MIRROR)
-        if not _card(image) or len(self.axes) < 2 or back and edges & _MIRROR:
+        if not _card(image) or len(self.axes) < 2:
             return False
         lib = wavelet_library("cuda")
         if lib is None or image.dim() > _MAX_RANK:
