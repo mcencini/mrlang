@@ -241,11 +241,27 @@ class Train:
         """``shape.pieces``, the same for every pulse of the train that plays them: each
         has a table.  A shape makes them anew where PyTorch does not tell of a change.
         """
-        w = torch.as_tensor(shape.waveform).detach()
-        _, values, pieces = self._cuts.get((id(shape), parts), (None, None, None))
-        if values is None or not torch.equal(values, w):
+        raw = torch.as_tensor(shape.waveform)
+        key = (id(shape), parts)
+        try:
+            # detach() removes the tangent; inspect the original even in inference mode.
+            with torch.inference_mode(False):
+                dual = torch.autograd.forward_ad.unpack_dual(raw).tangent is not None
+        except RuntimeError:
+            dual = True
+        if dual:
+            self._cuts.pop(key, None)
+            return shape.pieces(parts)
+        w = raw.detach()
+        mode = (
+            torch.is_grad_enabled(),
+            torch.is_inference_mode_enabled(),
+            raw.requires_grad,
+        )
+        _, values, pieces, old_mode = self._cuts.get(key, (None, None, None, None))
+        if values is None or old_mode != mode or not torch.equal(values, w):
             pieces = shape.pieces(parts)
-            self._cuts[id(shape), parts] = shape, w.clone(), pieces
+            self._cuts[key] = shape, w.clone(), pieces, mode
         return pieces
 
     def pulse(

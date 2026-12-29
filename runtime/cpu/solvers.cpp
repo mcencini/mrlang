@@ -1658,3 +1658,14 @@ EXPORT int64_t mrlang_cpu_least_squares(const Program *a, const Program *ah, int
   Cpu v{threads};
   return v.done(least_squares(v, *a, *ah, n, m, limit, check, damp, tol, mr, stats));
 }
+
+/// Zero-start CG on a bound adjoint pair. Return this solve's iteration
+/// count directly, without consuming the process-wide solver counters.
+EXPORT int64_t mrlang_cpu_least_squares_cg(const Program *normal, int64_t n, int64_t limit,
+                                            int64_t check, double lam, double tol, int threads) {
+  Cpu v{threads};
+  System system{};
+  system.normal = normal;
+  system.lam = lam;
+  return v.done(cg(v, system, n, 0, tol, limit, check));
+}

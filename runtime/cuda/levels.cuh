@@ -34,6 +34,7 @@ struct Level {
 template <int TAPS> struct Tile {
   static constexpr int Y = TAPS <= 4 ? 8 : 4, X = 16; // pairs of entries
   static constexpr int H = 2 * Y + TAPS - 2, W = 2 * X + TAPS - 2;
+  static constexpr int THREADS[2] = {128, 256}; // along two axes, along three
   /// `in`: even entries of a row, then odd ones (or low, then high).  A filter
   /// takes every other entry, and the threads of a warp that ask for places two
   /// numbers apart wait for each other at half of the banks.
@@ -127,6 +128,24 @@ struct Shrunk {
   }
 };
 
+/// put(i, load(i)) for i below N on a block of T threads.  A thread asks for all of its
+/// numbers and then waits, once: one at a time it waited for each, some five a plane.
+/// `load` is without branches where it can be, for it is called for the last i again.
+template <int T, int N, class Load, class Put>
+__device__ __forceinline__ void loaded(const Load &load, const Put &put) {
+  constexpr int EACH = (N + T - 1) / T;
+  cx got[EACH];
+  const int first = int(threadIdx.x);
+  MRLANG_EACH
+  for (int r = 0; r < EACH; ++r)
+    got[r] = load(first + r * T < N ? first + r * T : N - 1);
+  MRLANG_EACH
+  for (int r = 0; r < EACH; ++r)
+    if (first + r * T < N)
+      put(first + r * T, got[r]);
+}
+MRLANG_HD int within(int i) { return i < 0 ? 0 : i; }
+
 /// Image to bands.
 template <int TAPS, bool DEEP, class Filters, class From, class Into>
 __global__ void k_split(From image, Into bands, cx *low_band, Level l, Filters filters, int mode,
@@ -148,14 +167,19 @@ __global__ void k_split(From image, Into bands, cx *low_band, Level l, Filters f
       const int z = z0 + s, slot = 2 * (s + AHEAD) % TAPS; // of plane 2 z
       const int plane[2] = {DEEP ? source(l, 0, 2 * z, mode) : 0,
                             DEEP ? source(l, 0, 2 * z + 1, mode) : 0};
-      team.each(P * H, W, [&](int e, int x) {
-        const int p = e / H, y = e % H, i = p ? plane[1] : plane[0], j = room.row[y],
-                  k = room.column[x];
-        room.in[p][y][x % 2][x / 2] =
-            (i | j | k) >= 0
-                ? image.load(at.image + i * l.from[0] + j * l.from[1] + k * l.from[2])
-                : cx{};
-      });
+      loaded<Tiles::THREADS[DEEP], P * H * W>(
+          [&](int o) {
+            const int e = o / W, i = e / H ? plane[1] : plane[0], j = room.row[e % H],
+                      k = room.column[o % W];
+            const cx v = image.load(at.image + within(i) * l.from[0] + within(j) * l.from[1] +
+                                    within(k) * l.from[2]);
+            const bool there = (i | j | k) >= 0;
+            return cx{there ? v.x : 0.f, there ? v.y : 0.f};
+          },
+          [&](int o, cx v) {
+            const int e = o / W, x = o % W;
+            room.in[e / H][e % H][x % 2][x / 2] = v;
+          });
       team.sync();
       team.each(P * H, X, [&](int e, int x) {
         const cx *even = room.in[e / H][e % H][0] + x + Q - 1, *odd = even + W / 2;
@@ -251,7 +275,8 @@ __global__ void k_join(From bands, const cx *low_band, Into image, Level l, Filt
     for (int s = -AHEAD; s < steps; ++s) {
       const int z = z0 + s, slot = (s + AHEAD + AHEAD) % Q; // of the bands' plane z + AHEAD
       const int i = DEEP ? entry(0, z + AHEAD) : 0;
-      team.each(P * H, W, [&](int e, int x) {
+      const auto read = [&](int o) {
+        const int e = o / W, x = o % W;
         const int p = e / H, y = e % H, u = y / (H / 2), w = x / (W / 2);
         const int j = room.row[y % (H / 2)], k = room.column[x % (W / 2)];
         cx v{};
@@ -263,7 +288,11 @@ __global__ void k_join(From bands, const cx *low_band, Into image, Level l, Filt
                            (u ? l.high[1] + j : j) * l.into[1] +
                            (w ? l.high[2] + k : k) * l.into[2]);
         }
-        room.in[p][y][w][x % (W / 2)] = v;
+        return v;
+      };
+      loaded<Tiles::THREADS[DEEP], P * H * W>(read, [&](int o, cx v) {
+        const int e = o / W, x = o % W;
+        room.in[e / H][e % H][x / (W / 2)][x % (W / 2)] = v;
       });
       team.sync();
       team.each(P * H, 2 * X, [&](int e, int x) {
@@ -580,11 +609,11 @@ struct Levels {
         using F = decltype(from);
         if (first[k + 1] - first[k] == 3)
           k_split<TAPS, true, Filters, F, Into>
-              <<<blocks(n), 256, sizeof(typename Tile<TAPS>::template Room<true>), stream>>>(
+              <<<blocks(n), Tile<TAPS>::THREADS[1], sizeof(typename Tile<TAPS>::template Room<true>), stream>>>(
                   from, at_home(into, k), low(k), l, filters, mode, n);
         else
           k_split<TAPS, false, Filters, F, Into>
-              <<<blocks(n), 128, sizeof(typename Tile<TAPS>::template Room<false>), stream>>>(
+              <<<blocks(n), Tile<TAPS>::THREADS[0], sizeof(typename Tile<TAPS>::template Room<false>), stream>>>(
                   from, at_home(into, k), low(k), l, filters, mode, n);
       };
       if (k)
@@ -609,11 +638,11 @@ struct Levels {
         using I = decltype(into);
         if (first[k + 1] - first[k] == 3)
           k_join<TAPS, true, Filters, From, I>
-              <<<blocks(n), 256, sizeof(typename Tile<TAPS>::template Room<true>), stream>>>(
+              <<<blocks(n), Tile<TAPS>::THREADS[1], sizeof(typename Tile<TAPS>::template Room<true>), stream>>>(
                   at_home(from, k), low(k), into, l, filters, how, n);
         else
           k_join<TAPS, false, Filters, From, I>
-              <<<blocks(n), 128, sizeof(typename Tile<TAPS>::template Room<false>), stream>>>(
+              <<<blocks(n), Tile<TAPS>::THREADS[0], sizeof(typename Tile<TAPS>::template Room<false>), stream>>>(
                   at_home(from, k), low(k), into, l, filters, how, n);
       };
       if (folds) {
