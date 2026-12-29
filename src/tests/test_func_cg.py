@@ -1,5 +1,7 @@
 """torch.func derivatives of the solution map against dense complex128 systems."""
 
+import shutil
+
 import mrlang as mr
 import pytest
 import torch
@@ -9,7 +11,12 @@ from test_cg_weights import system
 
 @pytest.mark.parametrize("real", [False, True])
 @pytest.mark.parametrize("kind", ["shared", "maps", "mix"])
-def test_func_cg(kind, real):
+def test_func_cg(kind, real, monkeypatch, tmp_path):
+    if kind == "mix":  # over the whole image: its kernel is in no library
+        if not shutil.which("mlir-translate-18"):
+            pytest.skip("needs the compiler (LLVM 18)")
+        monkeypatch.setenv("MRLANG_JIT", "1")
+        monkeypatch.setenv("MRLANG_CACHE", str(tmp_path))
     shape = (6,) if kind == "mix" else (4, 4)
     w = cplx(*{"shared": shape, "maps": (3, 4, 4), "mix": (8, 6)}[kind], seed=12) / 3
     b = cplx(*shape, seed=13)
@@ -180,10 +187,10 @@ def test_regularization_path(paired):
         def loss(u, t):
             n = None if dense else mr.Diagonal(u).N
 
-            def solve(x, l):
+            def solve(x, lam):
                 if dense:
-                    return x / (u.abs().square() + l)
-                return mr.cg(n, x, lam=l, iters=50, tol=1e-7, check=1)
+                    return x / (u.abs().square() + lam)
+                return mr.cg(n, x, lam=lam, iters=50, tol=1e-7, check=1)
 
             result = torch.vmap(solve, in_dims=(1 if paired else None, 0))(r, t)
             return result.abs().square().sum()
@@ -214,7 +221,7 @@ def test_coupled_shift_hessian():
     shifts = torch.tensor([0.6, 1.3, 1.7])
 
     def coupled(s):
-        x = torch.vmap(lambda l: mr.cg(n, b, lam=l, iters=40, tol=1e-7, check=1))(s)
+        x = torch.vmap(lambda v: mr.cg(n, b, lam=v, iters=40, tol=1e-7, check=1))(s)
         return x.sum(0).abs().square().sum()
 
     def dense(s):

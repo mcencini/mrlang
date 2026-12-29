@@ -1,4 +1,4 @@
-"""Finite-strain St Venant–Kirchhoff material on the internal CPU grid."""
+"""Finite-strain materials on the internal CPU grid."""
 
 from __future__ import annotations
 
@@ -21,6 +21,26 @@ def stvk(
     or site fields. Energy uses unit site weights. This polynomial model does
     not enforce positive deformation determinants.
     """
+    return _apply(grid, u, lam, mu, direction, _stvk)
+
+
+def neo_hookean(
+    grid: GridDifferences,
+    u: torch.Tensor,
+    lam: torch.Tensor,
+    mu: torch.Tensor,
+    *,
+    direction: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Compressible log-J model with the same return convention as stvk.
+
+    Every deformation gradient must have positive determinant, including
+    boundary sites and sites with zero moduli.
+    """
+    return _apply(grid, u, lam, mu, direction, _neo_hookean)
+
+
+def _apply(grid, u, lam, mu, direction, law):
     if u.dtype not in (torch.float32, torch.float64):
         raise TypeError("displacement must be real f32 or f64")
     grid._check(u, len(grid.axes))
@@ -47,20 +67,45 @@ def stvk(
 
     eye = torch.eye(len(grid.axes), dtype=u.dtype, device=u.device)
 
+    f = eye + jac(u)
+    df = None if direction is None else jac(direction)
+    energy, stress, tangent = law(f, df, lam, mu, eye)
+    return energy, pull(stress), None if tangent is None else pull(tangent)
+
+
+def _stvk(f, df, lam, mu, eye):
     def material(e):
         trace = e.diagonal(dim1=-2, dim2=-1).sum(-1)
         return (lam * trace)[..., None, None] * eye + 2 * mu[..., None, None] * e
 
-    f = eye + jac(u)
     strain = (f.mT @ f - eye) / 2
     stress = material(strain)
     energy = (strain * stress).sum() / 2
-    residual = pull(f @ stress)
     tangent = None
-    if direction is not None:
-        df = jac(direction)
+    if df is not None:
         cross = f.mT @ df
         de = (cross + cross.mT) / 2
         # Both geometric and material contributions to the first Piola stress.
-        tangent = pull(df @ stress + f @ material(de))
-    return energy, residual, tangent
+        tangent = df @ stress + f @ material(de)
+    return energy, f @ stress, tangent
+
+
+def _neo_hookean(f, df, lam, mu, eye):
+    sign, log_j = torch.linalg.slogdet(f)
+    if not bool(((sign > 0) & torch.isfinite(log_j)).all()):
+        raise ValueError("deformation must have positive determinant and finite log-J")
+    norm = f.square().sum((-2, -1))
+    energy = (mu * (norm - len(eye) - 2 * log_j) + lam * log_j.square()).sum() / 2
+    inv_t = torch.linalg.inv(f).mT
+    scale = (lam * log_j - mu)[..., None, None]
+    stress = mu[..., None, None] * f + scale * inv_t
+    tangent = None
+    if df is not None:
+        dlog = (inv_t * df).sum((-2, -1))
+        dinv_t = -(inv_t @ df.mT @ inv_t)
+        tangent = (
+            mu[..., None, None] * df
+            + (lam * dlog)[..., None, None] * inv_t
+            + scale * dinv_t
+        )
+    return energy, stress, tangent

@@ -247,3 +247,30 @@ Both 240 MiB anomalies are already admitted before a probe. The first
 score triggers for slices with basis 4 and skips alike readout last.
 Neither probe outcome can separate equal work with different peaks.
 Keep individual peak checks separate from the decision to read scratch.
+
+## The separate slices anomaly
+
+The [A40 repeat](https://github.com/mcencini/mrlang/issues/412#issuecomment-8193219950)
+of the matched readout-last event reported 258 MiB in every order on
+both tested builds. The other repeated event was the 252 MiB difference
+for readout last with basis 4. Neither establishes the cause of the
+historical spikes.
+
+For the other 240 MiB observation, run the CPU audit above with
+`--slices`. The images plan is absent from the older export. The
+baseline is therefore a **different plan in the same #448 row**,
+identified by `peer` in the output. It has the same pass sequence and
+64 MiB of work, one launch and a 130 MiB peak. The images plan recorded
+370 MiB. The optional isolated `--slices --measure` run uses the actual
+predecessor of the images plan (eight launches), and compares against
+repeated images calls. The peer supplies only a historical reference
+for the reported differences. No old-build observation is imputed.
+
+Recomputing the four development `peak-pairs-*.jsonl.gz` files at
+0ece3ce1 with `differences`, `account` and `report` reproduced every stored
+component and report across 72 observations. The 24 target calls for
+readout last each measured 128 MiB PyTorch peak plus 128 MiB line scratch
+and 2 MiB caller remainder. The 24 basis target calls each measured
+512 + 4096 + 2 MiB. Other compute usage and device remainder deltas were
+zero for these target calls. The new measurements cannot tell whether a
+peer process changed memory during the original outlier readings.

@@ -291,22 +291,60 @@ struct Last {
 	unsigned size[MRLANG_LAST_AXES] = {}, stride[MRLANG_LAST_AXES] = {};
 	float times[MRLANG_LAST_AXES] = {};	/* with rho */
 
-	/* v and an entry beside its neighbours along axis K, as `Laplacian` in
-	 * runtime/common/differences.h.  No loop over the axes: an array in a struct that is
-	 * asked at a running place moves to the stack, with the struct. */
+	/* Where entry g is along axis K < `rank`.  No loop over the axes: an array in a struct
+	 * that is asked at a running place moves to the stack, with the struct. */
+	template <unsigned K>
+	MRLANG_DEVICE unsigned place(size_t g) const
+	{
+		const unsigned k = K;
+
+		return (unsigned)(p + g - whole) / stride[k] % size[k];
+	}
+
+	/* The neighbours along that axis of entry g, which is at place c of it. */
+	template <unsigned K>
+	MRLANG_DEVICE void beside(size_t g, unsigned c, cplx* ahead, cplx* behind) const
+	{
+		const unsigned k = K;
+		const unsigned n = size[k];
+		const int64_t by = stride[k];
+
+		*ahead = p[(int64_t)g + ((c + 1 < n) ? by : -(int64_t)(n - 1) * by)];
+		*behind = p[(int64_t)g + ((0 != c) ? -by : (int64_t)(n - 1) * by)];
+	}
+
+	/* v and the entry a beside them, as `Laplacian` in runtime/common/differences.h. */
+	template <unsigned K>
+	MRLANG_DEVICE cplx bent(cplx a, cplx ahead, cplx behind, cplx v) const
+	{
+		const unsigned k = K;
+
+		return cadd(v, cscale(csub(cadd(a, a), cadd(ahead, behind)), times[k]));
+	}
+
 	template <unsigned K>
 	MRLANG_DEVICE cplx near(size_t g, cplx a, cplx v) const
 	{
 		if (K >= rank)
 			return v;
 
-		const unsigned k = K;
-		const unsigned n = size[k], c = (unsigned)(p + g - whole) / stride[k] % n;
-		const int64_t by = stride[k];
-		const cplx ahead = p[(int64_t)g + ((c + 1 < n) ? by : -(int64_t)(n - 1) * by)];
-		const cplx behind = p[(int64_t)g + ((0 != c) ? -by : (int64_t)(n - 1) * by)];
+		cplx ahead, behind;
 
-		return cadd(v, cscale(csub(cadd(a, a), cadd(ahead, behind)), times[k]));
+		beside<K>(g, place<K>(g), &ahead, &behind);
+		return bent<K>(a, ahead, behind, v);
+	}
+
+	/* `run` for each of the axes that have differences, for a kernel that takes all of its
+	 * entries along one axis before the next. */
+	template <unsigned K = 0, class F>
+	MRLANG_DEVICE void each_axis(const F& run) const
+	{
+		if constexpr (K < MRLANG_LAST_AXES)
+			if (K < rank) {
+
+				run(std::integral_constant<unsigned, K>{});
+				each_axis<K + 1>(run);
+			}
 	}
 
 	MRLANG_DEVICE double operator()(size_t g, cplx& v) const
@@ -2290,16 +2328,31 @@ inline void transformed(cplx* lines, size_t count, unsigned P, bool fwd)
 	mrlang_cpu_fft_strided_f32(lines, 2, shape, strides, 2, fwd ? 1 : 0, 1.0, 1);
 }
 
+/* The arrays of the run that a thread is in, in place of those that the passes keep: so several
+ * threads run the same passes, each on arrays of its own (`mrlang_lines_any_places`). */
+inline const std::vector<const char*>*& arrays_here(void)
+{
+	static thread_local const std::vector<const char*>* here = nullptr;
+	return here;
+}
+
 /* f(begin, end) for parts of the items, which threads take as they get
  * through them; `once`: one part for each thread. */
 template <class F>
 void over_threads(size_t count, F f, bool once = false)
 {
+	struct Run { F& f; const std::vector<const char*>* here; } run = { f, arrays_here() };
+
 	(once ? mrlang_parallel_for : mrlang_parallel_items)([](void* context, int64_t begin, int64_t end) {
 
-		(*static_cast<F*>(context))((size_t)begin, (size_t)end);
+		const Run& run = *static_cast<const Run*>(context);
+		const std::vector<const char*>* const before = arrays_here();
 
-	}, &f, (int64_t)count);
+		arrays_here() = run.here;
+		run.f((size_t)begin, (size_t)end);
+		arrays_here() = before;
+
+	}, &run, (int64_t)count);
 }
 
 extern "C" MRLANG_SHARED int mrlang_max_threads(void);
