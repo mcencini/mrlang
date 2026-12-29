@@ -1236,6 +1236,47 @@ def test_a_volume_or_two_through_shears(what, seed, library, monkeypatch):
                     assert (got - want).abs().max() < 1e-5 * want.abs().max()
 
 
+@pytest.fixture
+def one_thread():
+    """Some ways through a volume are only taken by a thread that has it to itself."""
+    before = torch.get_num_threads()
+    torch.set_num_threads(1)
+    yield
+    torch.set_num_threads(before)
+
+
+@pytest.mark.parametrize("there, back", [(True, False), (False, True), (True, True)])
+@pytest.mark.parametrize("between", ["weights", "matrix"])
+def test_a_short_axis_centred_one_way_alone(
+    there, back, between, library, monkeypatch, one_thread
+):
+    """The signs of its samples do not cancel then."""
+    whole = (5, 2, 4, 48)
+    g = torch.Generator().manual_seed(3)
+    if between == "matrix":
+        W = mr.Mix(torch.randn(5, 5, dtype=torch.complex64, generator=g), whole, 0)
+    else:
+        weights = torch.randn(whole, dtype=torch.complex64, generator=g)
+        W = mr.Diagonal(weights, whole)
+    row, short = FFT(whole, (3,)), [FFT(whole, (2,), centered=c) for c in (there, back)]
+    factors = [short[0], row, W, row.H, short[1].H]
+    assert _checked(3, library[0], monkeypatch, factors=factors) is None
+
+
+@pytest.mark.parametrize("before", [False, True])
+def test_a_matrix_of_channels_beside_the_coils(before, library, monkeypatch):
+    """Every coil has its channels: a transform stores or reads one image alone."""
+    g = torch.Generator().manual_seed(4)
+    noise = lambda *s: torch.randn(s, dtype=torch.complex64, generator=g)  # noqa: E731
+    F, W = FFT((1, 12), (1,)), mr.Diagonal(noise(1, 12), (1, 12))
+    S = Multiply(noise(4, 1, 12), (1, 12))
+    M = mr.Mix(noise(1, 2), (4, 2, 12), 1)  # two channels into one
+    factors = [F, W, F.H, S, M.H]
+    if before:
+        factors = [f.H for f in reversed(factors)]
+    assert _checked(4, library[0], monkeypatch, factors=factors) is None
+
+
 @pytest.mark.parametrize("crop", ["in", "out", "both", "neither"])
 @pytest.mark.parametrize("n, N", [(62, 64), (40, 64), (61, 96)])
 @pytest.mark.parametrize("many", [(1, 14), (3, 14), (2, 5, 14)])

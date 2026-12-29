@@ -3619,6 +3619,14 @@ struct Any {
 					for (End& e : *all)
 						e.sign[axis] = mid.centred;
 
+			/* Centred transforms leave the signs of the samples to those that go back:
+			 * so both ways are centred along an axis, or neither. */
+			for (const std::vector<End>* all : { &first, &last })
+				for (const End& e : *all)
+					for (size_t d = 0; d < 3; d++)
+						if (e.sign[d] != first[0].sign[d])
+							return 0;
+
 			op.d2 = Divisor((unsigned)mid.in[2]);
 
 			for (size_t d = (axes & 1) ? 0 : 1; d < 3; d++) {

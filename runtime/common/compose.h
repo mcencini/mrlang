@@ -1406,6 +1406,11 @@ struct Maker {
   /// A matrix with one row in front of all else is read by the transform after it, and one with
   /// one column behind all else is written by the one before: a trip through the memory less.
   void rowed() {
+    // Between the two every image stays one: the matrix read an image for several of its own,
+    // or stored a sum of several, and the transform does neither.
+    const auto same = [&](size_t begin, size_t end) {
+      return !any(begin, end, &Token::wider) && !any(begin, end, &Token::narrower);
+    };
     const auto takes = [&](const Draft &d) {
       bool phased = false, others = false;
       for (size_t k = d.core + 1; k + 1 < d.end; ++k)
@@ -1418,7 +1423,7 @@ struct Maker {
     if (drafts.size() > 1) {
       const Draft m = drafts[0];
       Draft &d = drafts[1];
-      if (in_front(m.core, m.end) && m.load == m.core && takes(d) && !any(m.end, d.core, &Token::wider) &&
+      if (in_front(m.core, m.end) && m.load == m.core && takes(d) && same(m.end, d.core) &&
           weights(m.end, d.core) <= limits.weights) {
         d.load = m.load;
         drafts.erase(drafts.begin());
@@ -1427,7 +1432,7 @@ struct Maker {
     if (drafts.size() > 1) {
       const Draft m = drafts.back();
       Draft &d = drafts[drafts.size() - 2];
-      if (behind(m.core, m.end) && m.end == m.store && takes(d) && !any(d.end, m.core, &Token::narrower) &&
+      if (behind(m.core, m.end) && m.end == m.store && takes(d) && same(d.end, m.core) &&
           weights(d.end, m.core) <= limits.weights) {
         d.store = m.store;
         drafts.pop_back();
