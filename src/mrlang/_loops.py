@@ -145,7 +145,9 @@ def cg(
     if started:
         step.start(given[0][-1])
     inputs = step.finish((made,), (), -1)
-    run = step.forward(None, (True,) * len(inputs))  # b and x0 are r and x already
+    run = step.forward(
+        None, (True,) * len(inputs), (True,)
+    )  # b and x0 are r and x already
     run.linear_solve(lam, max(check, 1), started, bool(apart))
     loop = Loop(pool, run, program.struct(), system=system)
     run.begin(tol)
@@ -252,7 +254,7 @@ def applied(prior, v: torch.Tensor, step: float) -> torch.Tensor | None:
     x = one.array(shape)
     one.proximal(0, whole or (), ())
     one.finish((one.add(STEP, ((1.0, -1, x),), 0, (1.0, 0), 0, shape, False),), (), -1)
-    run = one.forward(None, (True,))
+    run = one.forward(None, (True,), (True,))
     run.set((float(step),), 1.0)
     launched("prox", pool, Loop(pool, run, _native._Program(), prox))
     return pool.at(0)

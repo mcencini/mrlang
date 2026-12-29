@@ -416,8 +416,8 @@ class Plain:
         ``whole`` to how far the step went, for who runs steps until they stop.
         Kept from ``Native`` alone, and where that was asked for."""
 
-    def finish(self, made):
-        """The arrays of what a step made."""
+    def finish(self, made, reads=None):
+        """The arrays of what a step made.  ``reads``: see ``Native.finish``."""
         return made
 
 
@@ -717,9 +717,14 @@ class Native:
         for i, v in enumerate((self.sum(*change), whole)):
             self.step.measure(self._in(v), i)
 
-    def finish(self, made):
-        """The arrays of what a step made: in dictionaries, tuples, or alone."""
-        self._run([v for v in _values(made) if v.tensor is None])
+    def finish(self, made, reads=None):
+        """The arrays of what a step made, in dictionaries, tuples, or alone. ``reads``:
+        the entries of the dictionary whose values somebody reads, if not all.  Of the
+        others there is a tensor for the graph, without memory."""
+        some = None
+        if reads is not None:
+            some = {v.at for v in _values([made[name] for name in reads])}
+        self._run([v for v in _values(made) if v.tensor is None], some)
         return _arrays(made)
 
     def materialize(self, v) -> torch.Tensor:
@@ -740,7 +745,7 @@ class Native:
         finally:
             self.spent = spent
 
-    def _plan(self, outputs, learned) -> Plan:
+    def _plan(self, outputs, shapes, learned) -> Plan:
         """The plan of what was described: one there is, or a new one."""
         constant = self.known.get(id(self.like), -1)
         normal, plans = self._normal, self.plans
@@ -758,17 +763,17 @@ class Native:
         plan = plans.get(key)
         if plan is None:
             whats = [normal if w is self._normal else w for w in self.whats]
-            how = tuple(outputs), tuple(learned), constant
-            plan = Plan(normal, self.step, whats, *how, self.like, self.pairs)
+            how = tuple(outputs), tuple(learned), constant, self.like, self.pairs
+            plan = Plan(normal, self.step, whats, shapes, *how)
             while len(plans) >= PLANS:
                 plans.pop(next(iter(plans)))
             plans[key] = plan
         return plan
 
-    def _run(self, wanted: list[Value]) -> None:
+    def _run(self, wanted: list[Value], reads: set[int] | None = None) -> None:
         if not wanted:
             return
-        unique = list({v.at: v for v in wanted})
+        unique = {v.at: v for v in wanted}
         learned = [
             isinstance(s, torch.Tensor) and s.requires_grad for s in self.scalars
         ]
@@ -779,12 +784,13 @@ class Native:
             pairs = zip(self.scalars, learned, strict=True)
             given = _stacked([s for s, on in pairs if on])
         values = _numbers(self.scalars, learned, given)
-        plan = self._plan(unique, learned)
+        plan = self._plan(unique, [v.shape for v in unique.values()], learned)
         needs = tuple(torch.is_grad_enabled() and t.requires_grad for t in self.inputs)
         spent = tuple(id(t) in self.spent and alone(t) for t in self.inputs)
         self.gone |= {id(t) for t, on in zip(self.inputs, spent, strict=True) if on}
         if any(needs) or given is not None:
-            how = plan, needs, spent, self.inner, values
+            some = tuple(reads is None or at in reads for at in unique)
+            how = plan, needs, spent, self.inner, values, some
             made = _Step.apply(*how, given, *self.inputs)
         else:
             made, _, numbers = plan.forward(None, values, self.inputs, spent)
@@ -852,7 +858,8 @@ class Turn(Native):
         """The plan of the step that ends with the arrays ``made``, and the values of
         its scalars."""
         outputs = [v.at if isinstance(v, Value) else self._in(v) for v in made]
-        return self._plan(outputs, [False] * len(self.scalars)), _numbers(self.scalars)
+        plan = self._plan(outputs, [v.shape for v in made], [False] * len(self.scalars))
+        return plan, _numbers(self.scalars)
 
 
 class Joined(Native):
@@ -1067,13 +1074,14 @@ class _Step(Once):
     """A list as one node of PyTorch's graph."""
 
     @staticmethod
-    def forward(ctx, plan, needs, spent, owned, values, given, *inputs):
+    def forward(ctx, plan, needs, spent, owned, values, reads, given, *inputs):
         ctx.set_materialize_grads(False)
         ctx.owned = owned
         ctx.plan, ctx.needs, ctx.values = plan, needs, values
         ctx.device = None if given is None else given.device
         ctx.drawn = {}  # the random shifts of its proximal steps
-        made, saved, _ = plan.forward(needs, values, inputs, spent, ctx.drawn)
+        how = spent, ctx.drawn, reads
+        made, saved, _ = plan.forward(needs, values, inputs, *how)
         others = [t for t, gone in zip(inputs, spent, strict=True) if not gone]
         sizes = [t.numel() * t.element_size() for t in saved]
         saved, ctx.shapes = _lighter(saved, [*made, *others])
@@ -1092,7 +1100,7 @@ class _Step(Once):
     def backward(ctx, *grads):
         given = tuple(g is not None for g in grads)
         if not any(given):
-            return (None,) * (6 + len(ctx.needs))
+            return (None,) * (7 + len(ctx.needs))
         # Gradients from the step after this one, which only this one reads.
         spent = tuple(ctx.owned and alone(g) for g in grads if g is not None)
         if len({id(g) for g in grads if g is not None}) < len(spent):
@@ -1115,17 +1123,17 @@ class _Step(Once):
             numbers = None
         made = iter(made)
         made = [next(made) if n else None for n in ctx.needs]
-        return None, None, None, None, None, numbers, *made
+        return None, None, None, None, None, None, numbers, *made
 
     absent = True
 
     @staticmethod
-    def jvp(ctx, _plan, _needs, _spent, _owned, _values, given, *moved):
+    def jvp(ctx, _plan, _needs, _spent, _owned, _values, _reads, given, *moved):
         if given is not None and given.any():
             raise NotImplementedError("along what is learned")
         some = tuple(v is not None for v in moved)
         if not any(some):
-            return (None,) * ctx.plan.outputs
+            return (None,) * len(ctx.plan.shapes)
         spent = tuple(ctx.owned and v is not None and alone(v) for v in moved)
         moved = [v.resolve_conj().contiguous() for v in moved if v is not None]
         if len({id(v) for v in moved}) < len(moved):
@@ -1332,17 +1340,17 @@ def iterated(made, begin, source, term, total, iters: int, tol: float, mixing=No
 
 class Plan:
     """A step's list in C++ and its transposes: ``whats`` are the operators,
-    layouts and systems by number, ``outputs`` the arrays it returns."""
+    layouts and systems by number, ``outputs`` the arrays it returns, of ``shapes``."""
 
     def __init__(
-        self, normal, step, whats, outputs, learned, constant, like, pairs=False
+        self, normal, step, whats, shapes, outputs, learned, constant, like, pairs=False
     ) -> None:
         self.pairs = pairs  # see ``Native.pairs``
         self.normal, self.step, self.whats = normal, step, list(whats)
         self.dtype, self.device = like.dtype, like.device
         self.like = like.new_empty(()).expand(like.shape)
         self.few = None
-        self.outputs = len(outputs)
+        self.shapes = shapes
         self._grids = [self._describe(i, w) for i, w in enumerate(whats)]
         self.none = (False,) * len(step.finish(outputs, learned, constant))
         self._forward: dict = {}
@@ -1397,18 +1405,24 @@ class Plan:
             return grid
         return None
 
-    def forward(self, needs, values, inputs, spent=(), drawn=None):
+    def forward(self, needs, values, inputs, spent=(), drawn=None, reads=None):
         """The outputs, the arrays the transpose reads for the inputs that ``needs``
         a gradient, none without, and the numbers that were to be measured.  Inputs
-        that are ``spent`` lose their values.  ``drawn`` gets the random shifts."""
+        that are ``spent`` lose their values.  ``drawn`` gets the random shifts.
+        ``reads``: of each output whether somebody does; the others are not made."""
         saved = () if needs is None else self.step.saved(needs)
         spent = spent if any(spent) else self.none
-        if (saved, spent) not in self._forward:
-            made = Compiled(self, self.step.forward(needs, spent))
-            self._forward[saved, spent] = made
-        run = self._forward[saved, spent]
-        made = run.run(values, inputs, drawn)
-        return made[: self.outputs], made[self.outputs :], run.list.gradients()
+        reads = (True,) * len(self.shapes) if reads is None else reads
+        key = saved, spent, reads
+        if key not in self._forward:
+            self._forward[key] = Compiled(self, self.step.forward(needs, spent, reads))
+        run = self._forward[key]
+        made = iter(run.run(values, inputs, drawn))
+        some = zip(self.shapes, reads, strict=True)
+        some = [
+            next(made) if on else self.like.new_empty(()).expand(s) for s, on in some
+        ]
+        return some, list(made), run.list.gradients()
 
     def repeat(
         self,

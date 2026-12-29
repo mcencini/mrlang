@@ -7,7 +7,7 @@ import mrlang as mr
 import pytest
 import torch
 import torch.autograd.forward_ad as fwAD
-from mrlang import _layout, _native, _pridu, _solvers
+from mrlang import _layout, _native, _pridu, _solvers, _tape
 from test_one_array import cards  # noqa: F401
 
 
@@ -294,3 +294,50 @@ def test_an_eigenvalue_is_found_once():
             weights.add_(1)
         assert _solvers.kept(N, ("image",), make) == 2.0
         assert len(seen) == count
+
+
+@pytest.mark.parametrize("prior", [P.TotalVariation, P.TotalGeneralizedVariation])
+def test_a_gradient_holds_the_duals_twice(monkeypatch, prior):
+    """Those of the point and their gradient, which each step of the backward pass moves
+    in its own memory.  The step before it makes the image alone."""
+    normal, b = problem((9, 6, 7))
+    prior, made, init = prior((-3, -2, -1), 0.05), [], _tape.Compiled.__init__
+
+    def seen(self, *args, **how):
+        init(self, *args, **how)
+        made.append(self)
+
+    monkeypatch.setattr(_tape.Compiled, "__init__", seen)
+    duals = prior.transform(tuple(b.shape)).oshape
+    want = b.clone().requires_grad_()
+    x = mr.pridu(normal, want, prior, iters=12)
+    ahead = len(made)
+    assert [run.cells.count(tuple(duals)) for run in made] == [1] * ahead
+    (got,) = torch.autograd.grad(x.abs().square().sum(), want)
+    assert len(made) > ahead
+    assert all(run.cells.count(tuple(duals)) <= 2 for run in made)
+    block = mr.PRIDUBlock(prior)
+    block.native = False
+    x = mr.FixedPoint(block, 12, 0.0)(normal, want)
+    (whole,) = torch.autograd.grad(x.abs().square().sum(), want)
+    assert rel(got, whole) < 1e-4
+
+
+@pytest.mark.parametrize("weight", [0.0, 0.05])
+def test_what_a_dual_takes_has_its_gradient(weight):
+    """With a weight that is learned, and one at which nothing is taken off."""
+    normal, b = problem((9, 6, 7))
+    found = []
+    for native in (True, False):
+        lam = torch.tensor(weight, requires_grad=True)
+        at = b.clone().requires_grad_()
+        block = mr.PRIDUBlock(P.TotalGeneralizedVariation((-3, -2, -1), lam))
+        block.native = native
+        x = mr.Unrolled(block, 3)(normal, at)
+        found.append(
+            torch.autograd.grad(x.abs().square().sum(), (at, lam), allow_unused=True)
+        )
+    (got, by), (want, more) = found
+    assert rel(got, want) < 1e-5
+    # Without a weight PyTorch's way has no step that the weight is in.
+    assert (weight == 0 and more is None) or abs(by - more) < 1e-3 * want.norm()
