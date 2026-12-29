@@ -3359,15 +3359,15 @@ bool pass_fold(const AnyFold& f, size_t count, cudaStream_t stream)
 struct AnyZero {
 
 	Side out;
-	Divisor n1, n2;
+	Divisor n0, n1, n2;
 
 	MRLANG_DEVICE char load(size_t) const { return 0; }
 	MRLANG_DEVICE void store(size_t g, char) const
 	{
-		unsigned b, c;
-		const unsigned a = (unsigned)n1(n2(g, c), b);
+		unsigned a, b, c;
+		const size_t item = n0(n1(n2(g, c), b), a);
 
-		out.p[out.at(a, b, c)] = czero();
+		out.p[out.at(a, b, c) + item * out.image] = czero();
 	}
 };
 
