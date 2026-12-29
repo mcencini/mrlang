@@ -94,9 +94,15 @@ def stencil(
         if levels > 2:
             raise NotImplementedError("stencil supports up to two nested JVPs")
         if levels == 2:
-            if ft.TransformType.Grad in transforms:
+            # The inner dual is visible only when the innermost AD
+            # transform is forward. A grad inside both JVPs hides it.
+            if ft.TransformType.Grad in transforms and (
+                transforms.count(ft.TransformType.Grad) != 1
+                or transforms[-1] != ft.TransformType.Jvp
+            ):
                 raise NotImplementedError(
-                    "two stencil JVPs combined with torch.func.grad"
+                    "two stencil JVPs combined with grad require one reverse "
+                    "pass and an innermost JVP"
                 )
             return _nested(spec, slots)
     return _Apply.apply(spec, *slots)

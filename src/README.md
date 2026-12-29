@@ -167,6 +167,12 @@ With positive damping, `allow_normal=True` also admits direct reductions
 and CG for fixed problems without implicit differentiation. Inspect
 `fit.method` and `fit.reason` or pin a method by name.
 
+For repeated acquisitions with fixed A, time complete CPU solves once
+with `plan = mr.tune_least_squares(A, y, damp=0.1, allow_normal=True)`.
+The call `plan.solve(next_y)` reuses the selected method and checks
+convergence. Inspect `plan.trials` and `plan.tuning_ns` to decide whether
+the upfront measurements pay off for your workload.
+
 For gradients of a finite iterate, use
 `mr.cg_steps(A.N, b, iters=3, lam=lam, x0=start)`. This records exactly
 three steps, including the dependence on `start`. An optional

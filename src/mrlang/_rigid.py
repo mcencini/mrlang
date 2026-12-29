@@ -809,7 +809,7 @@ class _ShotLines(LinearOperator):
 
     def __init__(self, maps, shots, grid, basis, weights, still) -> None:
         self.maps, self.shots = maps, shots
-        self._factor: list = []  # the maps in the shots' products, made once
+        self._factor: dict = {}  # the maps in the shots' products, made once
         self._ways: dict = {}  # which way shots alike go (`_taken`)
         self.grid, self.basis, self.weights = grid, basis, weights
         self.still = still  # the phase that moves with the object, out of the maps
@@ -969,13 +969,48 @@ class _ShotLines(LinearOperator):
 
     def _by_passes(self, s: int, way: int) -> LinearOperator:
         """``_products`` in factors that the general passes take."""
-        A = _line_passes(*self._factor[0], *self.shots[s]["uncentred"])
+        A = _line_passes(*self._there(s))
         return (A, A.H, A.H @ A)[way]
+
+    def _places(self, s: int, device) -> list:
+        """Where the lines of shot ``s`` lie, their weights and the matrix, on
+        ``device``: the shot keeps them on the host, where its own kernel reads them."""
+        held = self.shots[s]["uncentred"]
+        return [v if v is None else v.to(device) for v in held]
+
+    def _there(self, s: int) -> tuple:
+        """What a product of shot ``s`` is made of, all where the maps are."""
+        device = self.maps.device
+        return *self._maps_for(device.type), *self._places(s, device)
+
+    def _maps_for(self, reads: str) -> tuple:
+        """The maps as a factor, and the scale beside them, made once.  ``reads``: the
+        kind of device that looks for the frequencies of maps made from kernels."""
+        if reads not in self._factor:
+            C, scale = coils_of(self.maps, self.grid), None
+            if isinstance(self.maps, KernelMaps):
+                C, scale = Made(C), C.scale
+                C.by[1] = C.by[1].cpu() if reads == "cpu" else C.by[1]
+            self._factor[reads] = C, scale
+        return self._factor[reads]
+
+    def _on_trial(self, s: int, way: int) -> LinearOperator:
+        """``_products`` for ``_composed.chosen``, which runs the kernels as those of
+        any other product: what they read is on the device too."""
+        if self.maps.device.type == "cpu":
+            A = self._products(s)[way]
+        else:
+            A = _line_product(*self._there(s))
+            A = (A, A.H, A.H @ A)[way]
+        A._given, A._in_lines, A._whole = self._by_passes(s, way), True, True
+        A._spends = way == NORMAL
+        return A
 
     def _taken(self, s: int, way: int) -> _composed.Composed | None:
         """The way through shot ``s`` that a trial found faster than its kernel
         (``_composed.chosen``), or None.  The first shot of a kind is timed for all:
-        as many coils and planes, and as many lines up to a factor of two."""
+        as many coils and planes, and as many lines up to a factor of two.  One that may
+        not go that way, for its memory, is timed itself."""
         t, device = self.shots[s], self.maps.device
         taken = t.setdefault("taken", {})
         if (way, device) in taken:
@@ -984,19 +1019,22 @@ class _ShotLines(LinearOperator):
         across = t["uncentred"][2]
         planes = None if across is None else len(across)
         kind = way, device, planes, t["row"].numel().bit_length()
-        name = self._ways.get(kind)
-        if name is None:
-            op = self._products(s)[way]
-            op._given, op._in_lines, op._whole = self._by_passes(s, way), True, True
-            op._spends = way == NORMAL
-            found = _composed.chosen(op, device, torch.complex64)
-            told = op._kept.get(("choice", device), {})
-            name = _composed.PARTS if found is None else told.get("selected") or ""
-            self._ways[kind] = name
-        elif name != _composed.PARTS:
+        # A name is a hint: more lines or less free memory may rule its way out here.
+        for name, most in self._ways.get(kind, ()):
+            if name == _composed.PARTS:
+                break
             given = self._by_passes(s, way)
             made = name.removeprefix("given: ") or None
             found = _composed.composed(given, device, made)
+            if _composed.fits(found, given, device, most, spends=way == NORMAL):
+                break
+            found = None
+        else:
+            op = self._on_trial(s, way)
+            found = _composed.chosen(op, device, torch.complex64)
+            told = op._kept.get(("choice", device), {})
+            name = _composed.PARTS if found is None else told.get("selected") or ""
+            self._ways[kind] = [(name, told.get("most", 0)), *self._ways.get(kind, ())]
         taken[way, device] = found if isinstance(found, _composed.Composed) else None
         return taken[way, device]
 
@@ -1033,23 +1071,15 @@ class _ShotLines(LinearOperator):
         compiler has kernels for."""
         t = self.shots[s]
         if "products" not in t:
-            if not self._factor:
-                C = coils_of(self.maps, self.grid)
-                kept = isinstance(self.maps, KernelMaps)
-                made = (Made(C), C.scale) if kept else (C, None)
-                if kept:  # a card's kernel looks on the host for the frequencies
-                    made[0].by[1] = made[0].by[1].cpu()
-                self._factor.append(made)
-            A = _line_product(*self._factor[0], *t["uncentred"])
+            # A card's kernel for lines looks on the host for all but the maps.
+            A = _line_product(*self._maps_for("cpu"), *t["uncentred"])
             t["products"] = A, A.H, A.H @ A
         return t["products"]
 
     def _plainly(self, s: int, image, lines, out=None) -> None:
         """The lines of an image, or with ``out`` the image of lines, step by step,
         where there is no kernel and no pass: a coil's image at a time."""
-        at, w, across = (
-            v if v is None else v.to(lines.device) for v in self.shots[s]["uncentred"]
-        )
+        at, w, across = self._places(s, lines.device)
         nz, ny, nx = self.grid
         if out is not None:
             out.zero_()

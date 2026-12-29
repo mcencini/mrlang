@@ -252,6 +252,7 @@ def for_processor(out: pathlib.Path, *names: str) -> ctypes.CDLL:
 
     lines, built = RUNTIME / "cuda" / "lines", out / "lines_cpu.so"
     how = "-O2 -std=c++17 -fPIC -w -fopenmp-simd -DMRLANG_LINES_LIBRARY".split()
+    how.append("-D_USE_MATH_DEFINES")  # M_PI, which MinGW's C++17 leaves out
     objects = []
     for name in ("support", *names):
         objects.append(out / f"{name}.o")
