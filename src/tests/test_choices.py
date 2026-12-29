@@ -785,8 +785,75 @@ def test_the_kernels_of_parts_are_not_timed_on_more_than_the_passes_hold(monkeyp
     )
     op(torch.randn(op.ishape, dtype=torch.complex64))
     work = _composed.composed(op, HOST).work
-    assert 8 * max(work, math.prod(op.oshape)) in limits
+    out = math.prod(op.oshape)
+    assert 8 * (out + max(work, out)) in limits
     assert _choices._WITHIN.get() is None
+
+
+def test_one_limit_inside_another_and_after_an_error():
+    seen = _choices._WITHIN.get
+    with _choices.within(100):
+        with _choices.within(200):
+            assert seen() == 100
+        with _choices.within(None):
+            assert seen() == 100
+        with pytest.raises(ValueError), _choices.within(50):
+            assert seen() == 50
+            raise ValueError
+        assert seen() == 100
+    assert seen() is None
+
+
+@pytest.mark.parametrize("gaps", [False, True])
+def test_a_trial_counts_the_output_and_a_copy_of_a_view(gaps, monkeypatch):
+    """What the caller gave costs nothing, a view of it with gaps is copied, and nothing
+    is made where there is no room."""
+    x = torch.randn(4, 12, dtype=torch.complex64)
+    x = x[:, ::2] if gaps else x[:, :6]
+    x = x if gaps else x.contiguous()
+    token = _choices._LENT.set(x)
+    try:
+        with _choices.within(100 + gaps * 8 * 24):
+            found = _choices.example((4, 6), x.dtype, HOST, 100)
+            assert torch.equal(found, x) and found.is_contiguous()
+            assert (found.data_ptr() == x.data_ptr()) is not gaps
+            for made in ("ones", "empty"):
+                monkeypatch.setattr(torch, made, None)
+            monkeypatch.setattr(torch.Tensor, "contiguous", None)
+            assert _choices.example((4, 6), x.dtype, HOST, 101) is None
+            assert _choices.example((6, 4), x.dtype, HOST, 101) is None
+    finally:
+        _choices._LENT.reset(token)
+
+
+def test_the_parts_of_parts_are_planned_within_the_limit_too(monkeypatch):
+    limits, between = [], _composed._between
+
+    def seen(*of):
+        limits.append(_choices._WITHIN.get())
+        return between(*of)
+
+    monkeypatch.setattr(_composed, "_between", seen)
+    op = mr.Sense(
+        torch.randn(4, 16, 24, dtype=torch.complex64), mask=torch.ones(16, 24)
+    )
+    assert _composed._apart_from(op.N, HOST, 12345) is not None
+    assert limits and set(limits) == {12345}
+
+
+def test_where_no_way_is_within_the_limit_the_one_that_holds_least_runs(monkeypatch):
+    op = mr.Sense(
+        torch.randn(8, 32, 48, dtype=torch.complex64), mask=torch.ones(32, 48)
+    )
+    monkeypatch.setattr(_composed, "_apart_from", lambda *of: None)
+    monkeypatch.setattr(_stream, "available", lambda device: 4)
+    x = torch.randn(op.ishape, dtype=torch.complex64)
+    op(x)
+    told = op._kept["choice", HOST]
+    ways = _composed._every_way(op, HOST, lacking=False).values()
+    assert told["decision"] == "memory"
+    held = told["candidates"][told["selected"]]["work_bytes"]
+    assert held == 8 * min(w.work for w in ways)
 
 
 def test_a_trial_reads_what_the_caller_gave(tmp_path, monkeypatch):

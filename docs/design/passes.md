@@ -362,8 +362,12 @@ parts (`kernels`):
 - **Memory** comes first, for the trial as well: a way that works in more than both the way by the
   rules and the kernels is not tried, nor taken out of wisdom. The images between the kernels count
   up to the larger of input and output; 1 % more is allowed, or 2 MiB on a card and 32 MiB on a
-  processor. The kernels' own transforms are not timed on more either: they would be on the images
-  of all coils (2.3 GiB in the first call for a kernel that keeps 0.4). So
+  processor. The kernels' own transforms are timed only where the arrays of that trial, a new
+  input or a copy of one with gaps, the output and what is known of the work between, are no more
+  than the output of the call and that limit: they would be on the images of all coils (2.3 GiB in
+  the first call for a kernel that keeps 0.4). What a kernel works in by itself is not known and not
+  counted, so this is no bound on the peak. Where no way is within the limit, the one that works in
+  the least runs, and `told` says `memory`. So
   launches side by side, 6 to 15 % faster on the A40 for 4 to 6 times the memory, do not win by
   that alone.
 - On a card the kernels and three ways are timed: the one by the rules, the best by the score, and

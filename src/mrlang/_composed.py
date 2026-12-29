@@ -740,7 +740,7 @@ def _between(plan, device: torch.device) -> int:
 def _apart_from(op: LinearOperator, device: torch.device, within: int | None = None):
     """``op`` by the kernels of its parts, and the bytes between them, -1 where nothing
     is to be done.  None where one is missing or a part is passes already.  ``within``:
-    a part that is applied to more bytes is not timed for it."""
+    a part that would take more bytes beside the input is not timed for it."""
     from . import _apply, _choices
     from ._linop import _Compose
 
@@ -756,13 +756,14 @@ def _apart_from(op: LinearOperator, device: torch.device, within: int | None = N
     try:
         with _choices.within(within):
             plan = _apply._plan(parts, device)
+            between = _between(plan, device)  # plans the parts of parts
     except _apply.MissingKernel:
         return None
     if device.type == "cuda" and any(isinstance(s.op, Composed) for s in plan.steps):
         return None
     if all(_apply._view(s.op) for s in plan.steps):  # nothing moves
         return parts, -1
-    return parts, _between(plan, device)
+    return parts, between
 
 
 def case_of(op: LinearOperator) -> tuple:
@@ -846,7 +847,8 @@ def _taken(
     # 15 % faster for 4 to 6 times the memory.  A little more is allowed: on a card what
     # PyTorch rounds to, on a processor what its threads work in.
     end = 8 * max(math.prod(op.ishape), math.prod(op.oshape))
-    parts = _apart_from(op, device, max(8 * passes.work, end))
+    out = 8 * math.prod(op.oshape)
+    parts = _apart_from(op, device, out + max(8 * passes.work, end))
     if parts is not None and parts[1] < 0:
         told.update(selected=PARTS, decision="only")
         return None
@@ -903,7 +905,8 @@ def _taken(
     held = {n: held[n] for n in costs}
 
     def runs():
-        x = _choices.example(op.ishape, torch.complex64, device)
+        beside = out + max(held.values())
+        x = _choices.example(op.ishape, torch.complex64, device, beside)
         if x is None:
             return None
         given = {n: functools.partial(w._apply_native, x) for n, w in fits.items()}
@@ -915,6 +918,8 @@ def _taken(
     name = _choices.pick("passes", case, costs, runs, device, **how)
     known = {n: _known_of(fits.get(n), held[n], costs[n]) for n in costs}
     told.update(selected=name, candidates=known)
+    if not lean:  # none is within the limit: the one that works in the least
+        told["decision"] = "memory"
     return None if name == PARTS else fits[name]
 
 
