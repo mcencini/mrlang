@@ -1548,33 +1548,19 @@ __global__ MRLANG_ANY_REGISTERS(Op, L) void any_row_kernel(size_t rows, size_t p
 	}
 }
 
-/* `inner_block` of lines.cuh for lines in their natural order.  What the weights of a line
- * have in common is found once and kept behind the tile, or in the column that pads it. */
-template <class Op, class L>
-MRLANG_WITHIN void any_inner_block(cplx* B, size_t rows, size_t nx, L l, unsigned centred, const cplx* table, const Op& op,
-		unsigned T, cplx* smem, size_t bx, unsigned tid, unsigned nthreads)
+/* Lines `first` on of an array, `live` of them, there and back with the weights between, over a
+ * tile of T lines.  `start(c)`: where line c lies. */
+template <class Op, class L, class Start>
+MRLANG_WITHIN void any_inner_tile(cplx* B, size_t nx, size_t first, unsigned live, L l, unsigned centred, Roots turns, cplx* tile, Row Q,
+		unsigned T, const Op& op, unsigned tid, unsigned nthreads, const Start& start)
 {
-	cplx* const tile = staged(smem, table, l, tid, nthreads);
-	const Roots turns{ smem };
-	const Row Q = row_along(l.P, T);
-	const unsigned P = l.P;
-	const unsigned filled = (nx < P) ? (unsigned)nx : P;
-	const size_t first = bx * T;
-	const unsigned live = (rows - first < T) ? (unsigned)(rows - first) : T;	/* lines */
-	const bool padded = Q.pitch > T;
-	size_t* const lines = reinterpret_cast<size_t*>(tile + (padded ? 0 : (size_t)(P - 1) * Q) + T);
-	const unsigned apart = padded ? Q.pitch : 1;
-
-	for (unsigned c = tid; c < live; c += nthreads)
-		lines[c * apart] = op.of_row(first + c);
+	const unsigned P = l.P, filled = (nx < P) ? (unsigned)nx : P;
 
 	ahead(T, filled, tid, nthreads,
 		[&](unsigned c, unsigned j) { return (c < live) ? B[(first + c) * nx + j] : czero(); },
 		[&](unsigned c, unsigned j, cplx v) { tile[(size_t)j * Q + c] = v; });
 
 	MRLANG_SYNC();
-
-	const auto start = [&](unsigned c) { return op.start(lines[c * apart]); };
 
 	if (!known_round(tile, Q, T, l, turns, filled, centred, live, tid, nthreads, start, op)) {
 
@@ -1596,6 +1582,27 @@ MRLANG_WITHIN void any_inner_block(cplx* B, size_t rows, size_t nx, L l, unsigne
 		B[(first + w.row) * nx + w.col] = tile[(size_t)w.col * Q + w.row];
 }
 
+/* `inner_block` of lines.cuh for lines in their natural order.  What the weights of a line
+ * have in common is found once and kept behind the tile, or in the column that pads it. */
+template <class Op, class L>
+MRLANG_WITHIN void any_inner_block(cplx* B, size_t rows, size_t nx, L l, unsigned centred, const cplx* table, const Op& op,
+		unsigned T, cplx* smem, size_t bx, unsigned tid, unsigned nthreads)
+{
+	cplx* const tile = staged(smem, table, l, tid, nthreads);
+	const Row Q = row_along(l.P, T);
+	const size_t first = bx * T;
+	const unsigned live = (rows - first < T) ? (unsigned)(rows - first) : T;	/* lines */
+	const bool padded = Q.pitch > T;
+	size_t* const lines = reinterpret_cast<size_t*>(tile + (padded ? 0 : (size_t)(l.P - 1) * Q) + T);
+	const unsigned apart = padded ? Q.pitch : 1;
+
+	for (unsigned c = tid; c < live; c += nthreads)
+		lines[c * apart] = op.of_row(first + c);
+
+	any_inner_tile(B, nx, first, live, l, centred, Roots{ smem }, tile, Q, T, op, tid, nthreads,
+		[&](unsigned c) { return op.start(lines[c * apart]); });
+}
+
 template <class Op, class L>
 __global__ MRLANG_ANY_REGISTERS(Op, L) void any_inner_kernel(cplx* B, ptrdiff_t next, size_t rows, size_t nx, L l, Outer outer, const cplx* table, Many<Op> ops, unsigned T)
 {
@@ -1603,6 +1610,301 @@ __global__ MRLANG_ANY_REGISTERS(Op, L) void any_inner_kernel(cplx* B, ptrdiff_t 
 
 	any_inner_block(B + (ptrdiff_t)blockIdx.y * next, rows, nx, l, outer.centred, table, ops.item(blockIdx.y), T, reinterpret_cast<cplx*>(smem),
 			blockIdx.x, threadIdx.x, blockDim.x);
+}
+
+/* What flat images go through in one launch of `any_planes_kernel` (compose::Planes): the three
+ * passes of a plane, for all coils.  Places are counted from line j of the outer transform and
+ * plane s, whichever of the two axes is which.  `Many` goes from an item to the next, `coil`
+ * times the steps in the lists from a coil to the next. */
+struct AnyPlanes {
+
+	struct End {
+
+		cplx* p;
+		size_t line, plane;	/* entries from one to the next */
+		unsigned from, n;	/* the lines that are kept */
+		List all, own;		/* the weights that all coils share, and a coil's own */
+
+		MRLANG_DEVICE cplx* at(unsigned j, unsigned s, unsigned x) const { return p + j * line + s * plane + x; }
+		MRLANG_DEVICE bool has(unsigned j) const { return j - from < n; }
+		MRLANG_DEVICE void go(const End& b, size_t i)
+		{
+			stepped(p, p, b.p, i);
+			all.go(b.all, i);
+			own.go(b.own, i);
+		}
+	};
+
+	End in, out;
+	List mid;
+	cplx scale, scaled;	/* of what is written, and in the middle */
+	unsigned adds;		/* to what the output holds */
+	unsigned planes;	/* of an item */
+
+	void beside(const AnyPlanes&) {}
+	MRLANG_DEVICE void go(const AnyPlanes& b, size_t i)
+	{
+		in.go(b.in, i);
+		out.go(b.out, i);
+		mid.go(b.mid, i);
+	}
+};
+
+/* One weight as it is stored, for the kinds that a block keeps from the way there to the way back. */
+template <unsigned K>
+constexpr bool KEEPS = (compose::COMPLEX == K / 2 * 2) || (compose::PAIRS == K / 2 * 2);
+
+template <unsigned K>
+MRLANG_DEVICE cplx stored_at(const List& w, unsigned coil, unsigned j, unsigned s, unsigned x)
+{
+	const char* const from = w.f0.w + (ptrdiff_t)coil * w.f0.step;
+	const size_t k = w.f0.at(j, s, x);
+
+	if constexpr (compose::COMPLEX == K / 2 * 2)
+		return ((const cplx*)from)[k];
+	else
+		return pair_of((const __nv_bfloat16*)from, k);
+}
+
+template <unsigned K>
+MRLANG_DEVICE cplx times_stored(cplx v, cplx w)
+{
+	return (0 != (K & 1)) ? cmulc(v, w) : cmul(v, w);
+}
+
+/* A coil's own weights put on, stored as K says (`KnownLine`), or by the list. */
+template <unsigned K>
+struct OwnWeight {
+
+	const List& w;
+	unsigned coil;
+
+	static constexpr unsigned kind = K;
+	MRLANG_DEVICE cplx operator()(cplx v, unsigned j, unsigned s, unsigned x) const
+	{
+		if constexpr (MIXED == K)
+			return w(v, coil, j, s, x);
+		else
+			return KnownLine<0, K>::once(w, v, coil, j, s, x);
+	}
+};
+
+template <class Run>
+MRLANG_DEVICE void with_own(const List& w, unsigned coil, const Run& run)
+{
+	if (!by_weight(w, [&](auto known) { return OwnWeight<decltype(known)::value>{ w, coil }; }, run))
+		run(OwnWeight<MIXED>{ w, coil });
+}
+
+/* `plane_kernel` of plane.cuh for weights that a list names: all blocks of a launch run at the
+ * same time, some of them share a plane, and what lies between the passes of a coil stays in
+ * the card's cache.  A block keeps the sum over the coils of its columns in shared memory and
+ * its image in registers, and writes once.  One that knows of no sums (`Unasked`) spilled more. */
+template <class L>
+__global__ __launch_bounds__(MRLANG_PLANE_THREADS, 2) void any_planes_kernel(Planes a, L l0, L l1, Many<AnyPlanes> ops, Answer answer)
+{
+	extern __shared__ __align__(16) unsigned char smem[];
+	cplx* const all = MRLANG_OWN(smem);
+	const unsigned tid = threadIdx.x, n = blockDim.x;
+	const unsigned slot = blockIdx.x / a.K, b = blockIdx.x % a.K, slots = gridDim.x / a.K;
+	const unsigned x0 = b * a.T0, T0 = a.T0, T1 = a.T1;
+	const unsigned live = (x0 >= a.n1) ? 0 : (a.n1 - x0 < T0) ? a.n1 - x0 : T0;
+	const unsigned further = (a.t0 == a.t1) ? 0 : (unsigned)Planes::table(l0.P);
+	cplx* const second = all + further;
+	cplx* const tile = second + Planes::table(l1.P);
+	cplx* const sum = tile + a.room;
+	cplx* const maps = sum + a.n0 * T0;
+	const Roots r0{ all }, r1{ second };
+	const Row Q0 = row_across(T0), Q1 = row_along(l1.P, T1);
+
+	for (unsigned k = tid; k < l0.P; k += n)
+		all[Roots::place(k)] = a.t0[k];
+
+	if (0 != further)
+		for (unsigned k = tid; k < l1.P; k += n)
+			second[Roots::place(k)] = a.t1[k];
+
+	cplx* const W = a.work + slot * (size_t)l0.P * a.n1;
+	unsigned* const met = a.met + 32 * slot;
+	const Ending end = answer.end(0, 1);
+	cplx held[MRLANG_PLANE_HELD];
+	double total = 0.;
+
+	for (unsigned f = slot; f < a.items; f += slots) {
+
+		const unsigned s = f % ops.a.planes, item = f / ops.a.planes;
+
+		if (a.held) {
+
+			const AnyPlanes op = ops.item(anew(item));
+			Walk w(T0, tid, n);
+
+			MRLANG_UNROLL
+			for (unsigned i = 0; i < MRLANG_PLANE_HELD; i++) {
+
+				const bool there = (w.row < a.n0) && (w.col < live) && op.in.has(w.row);
+
+				held[i] = there ? op.in.all(*op.in.at(w.row - op.in.from, s, x0 + w.col), 0, w.row - op.in.from, s, x0 + w.col) : czero();
+				w.next();
+			}
+		}
+
+		for (unsigned k = tid; k < a.n0 * T0; k += n)
+			sum[k] = czero();
+
+		for (unsigned c = 0; c < a.coils; c++) {
+
+			MRLANG_SYNC();
+
+			if (live > 0) {
+
+				const AnyPlanes op = ops.item(anew(item));
+
+				with_own(op.in.own, c, [&](const auto& own) {
+
+					constexpr unsigned K = std::decay_t<decltype(own)>::kind;
+					const auto place = [&](const Walk& w, const auto& image) {
+
+						const unsigned j = w.row - op.in.from, x = x0 + w.col;
+
+						if ((w.row >= a.n0) || (w.col >= live) || !op.in.has(w.row))
+							return czero();
+
+						const cplx v = image(j, x);
+
+						if constexpr (KEEPS<K>)
+							if (w.row < a.kept) {
+
+								const cplx h = stored_at<K>(op.in.own, c, j, s, x);
+
+								maps[w.row * T0 + w.col] = h;
+								return times_stored<K>(v, h);
+							}
+
+						return own(v, j, s, x);
+					};
+					const auto put = [&](const Walk& w, cplx v) {
+
+						if (w.row < a.n0)
+							tile[(size_t)w.row * Q0 + w.col] = signed_at(v, w.row, a.centred);
+					};
+					/* Some are asked for ahead. */
+					const auto some = [&](Walk& w, const auto& image) {
+
+						cplx v[MRLANG_AHEAD];
+						Walk back = w;
+
+						MRLANG_UNROLL
+						for (unsigned k = 0; k < MRLANG_AHEAD; k++) {
+
+							v[k] = place(w, [&](unsigned j, unsigned x) { return image(k, j, x); });
+							w.next();
+						}
+
+						MRLANG_UNROLL
+						for (unsigned k = 0; k < MRLANG_AHEAD; k++) {
+
+							put(back, v[k]);
+							back.next();
+						}
+					};
+
+					Walk w(T0, tid, n);
+
+					/* Two loops: which register it is has to be known. */
+					if (a.held) {
+
+						MRLANG_UNROLL
+						for (unsigned i = 0; i < MRLANG_PLANE_HELD; i += MRLANG_AHEAD)
+							some(w, [&](unsigned k, unsigned, unsigned) { return held[i + k]; });
+
+					} else {
+
+						while (w.row < a.n0)
+							some(w, [&](unsigned, unsigned j, unsigned x) { return op.in.all(*op.in.at(j, s, x), 0, j, s, x); });
+					}
+				});
+
+				MRLANG_SYNC();
+				forward(tile, Q0, T0, l0, r0, a.n0, tid, n);
+
+				for (Walk w(T0, tid, n); w.row < l0.P; w.next())
+					if (w.col < live)
+						W[(size_t)w.row * a.n1 + x0 + w.col] = tile[(size_t)spot_of(l0, w.row, 0) * Q0 + w.col];
+			}
+
+			meet(met, a.K);
+
+			for (unsigned t = b * a.turns; (t < (b + 1) * a.turns) && (t * T1 < l0.P); t++) {
+
+				const Weighing mid{ ops.item(anew(item)).mid, {}, ops.a.scaled, c };
+				const unsigned first = t * T1, rows = (l0.P - first < T1) ? l0.P - first : T1;
+
+				any_inner_tile(W, a.n1, first, rows, l1, a.centred, r1, tile, Q1, T1, mid, tid, n,
+					[&](unsigned c) { return Frequency{ first + c, s, 0 }; });
+				MRLANG_SYNC();
+			}
+
+			meet(met, a.K);
+
+			if (live > 0) {
+
+				ahead(l0.P, T0, tid, n,
+					[&](unsigned j, unsigned c) { return (c < live) ? W[(size_t)j * a.n1 + x0 + c] : czero(); },
+					[&](unsigned j, unsigned c, cplx v) { tile[(size_t)spot_of(l0, j, 0) * Q0 + c] = v; });
+
+				MRLANG_SYNC();
+				inverse(tile, Q0, T0, l0, r0, a.n0, tid, n);
+
+				const AnyPlanes op = ops.item(anew(item));
+
+				with_own(op.out.own, c, [&](const auto& own) {
+
+					constexpr unsigned K = std::decay_t<decltype(own)>::kind;
+
+					for (Walk w(T0, tid, n); w.row < a.n0; w.next()) {
+
+						if ((w.col >= live) || !op.out.has(w.row))
+							continue;
+
+						const unsigned j = w.row - op.out.from, i = w.row * T0 + w.col;
+						const cplx v = signed_at(tile[(size_t)w.row * Q0 + w.col], w.row, a.centred);
+
+						if constexpr (KEEPS<K>)
+							if (w.row < a.kept) {
+
+								sum[i] = cadd(sum[i], times_stored<K>(v, maps[i]));
+								continue;
+							}
+
+						sum[i] = cadd(sum[i], own(v, j, s, x0 + w.col));
+					}
+				});
+			}
+		}
+
+		const AnyPlanes op = ops.item(anew(item));
+
+		MRLANG_SYNC();
+
+		for (Walk w(T0, tid, n); w.row < a.n0; w.next()) {
+
+			if ((w.col >= live) || !op.out.has(w.row))
+				continue;
+
+			const unsigned j = w.row - op.out.from, x = x0 + w.col;
+			cplx* const to = op.out.at(j, s, x);
+			cplx v = cmul(op.out.all(sum[w.row * T0 + w.col], 0, j, s, x), op.scale);
+
+			v = (0 != op.adds) ? cadd(*to, v) : v;
+			total += end(to, v);
+			*to = v;
+		}
+
+		MRLANG_SYNC();
+	}
+
+	end.total(total, reinterpret_cast<double*>(all), blockIdx.x, tid, n);
 }
 
 /* One row of `count` images, `apart` from one another (`mixed_tile` of lines.cuh). */
@@ -1898,6 +2200,28 @@ bool launch_any_mixed(cplx* B, ptrdiff_t next, size_t rows, size_t nx, unsigned 
 	return true;
 }
 
+/* Whether the planes went this way (compose::Planes): not where they do not fit the cache, or
+ * would leave a card half idle.  `a` lacks what `plane_laid` says. */
+template <class L>
+bool launch_any_planes(const Planes& a, const mrlang::planes::Slices& slices, L one, L two, bool keeps, const Many<AnyPlanes>& ops, cudaStream_t stream, const Answer& answer)
+{
+	const auto kernel = any_planes_kernel<L>;
+
+	static_assert(sizeof(Planes) + 2 * sizeof(L) + sizeof(ops) + sizeof(answer) <= 4096, "more than the arguments of a launch may be");
+
+	return plane_laid(a, slices, kernel, keeps, stream, [&](const Planes& a, unsigned blocks, size_t room) {
+
+		return launched_together(kernel, blocks, room, stream, a, one, two, ops, answer);
+	});
+}
+
+/* The places of working memory that takes, 0: they do not go this way. */
+template <class L>
+size_t room_any_planes(const mrlang::planes::Slices& slices)
+{
+	return plane_layout(slices, any_planes_kernel<L>).slices * slices.P0 * slices.n1;
+}
+
 template <class Op>
 bool pass_any_each(size_t places, const Many<Op>& ops, cudaStream_t stream)
 {
@@ -1971,6 +2295,10 @@ bool launch_any_turn(const Cube& m, const Many<Weighing>& ops, cplx* grid, ptrdi
 #define MRLANG_KIND_any_row(OP, L) template bool mrlang_lines::launch_any_row<OP, mrlang_lines::L>(size_t, size_t, mrlang_lines::L, const mrlang_lines::Many<OP>&, cudaStream_t, bool, unsigned);
 #define MRLANG_KIND_any_round(OP, L) template bool mrlang_lines::launch_any_round<OP, mrlang_lines::L>(const mrlang_lines::Geom&, mrlang_lines::L, const mrlang_lines::Many<OP>&, cudaStream_t, size_t, const mrlang_lines::Answer&);
 #define MRLANG_KIND_any_inner(OP, L) template bool mrlang_lines::launch_any_inner<OP, mrlang_lines::L>(mrlang_lines::cplx*, ptrdiff_t, size_t, size_t, mrlang_lines::L, const mrlang_lines::Outer&, const mrlang_lines::Many<OP>&, cudaStream_t);
+#define MRLANG_KIND_any_planes(L) template bool mrlang_lines::launch_any_planes<mrlang_lines::L>(const mrlang_lines::Planes&, const mrlang::planes::Slices&, mrlang_lines::L, mrlang_lines::L, bool, const mrlang_lines::Many<mrlang_lines::AnyPlanes>&, cudaStream_t, const mrlang_lines::Answer&);
+/* A length with other factors than these leaves too few registers for two transforms. */
+#define MRLANG_ANY_PLANES(L, HOW) HOW MRLANG_KIND_any_planes(L) HOW MRLANG_KIND_any_planes_room(L)
+#define MRLANG_KIND_any_planes_room(L) template size_t mrlang_lines::room_any_planes<mrlang_lines::L>(const mrlang::planes::Slices&);
 #define MRLANG_KIND_any_mixed(OP, L) template bool mrlang_lines::launch_any_mixed<OP, mrlang_lines::L>(mrlang_lines::cplx*, ptrdiff_t, size_t, size_t, unsigned, size_t, mrlang_lines::L, const mrlang_lines::Outer&, const mrlang_lines::Many<OP>&, cudaStream_t);
 
 #endif

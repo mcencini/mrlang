@@ -378,13 +378,11 @@ inline bool launches_together(void)
 	return false;
 }
 
-/* The launch of one of the kernels above, a function of its own for the parts of a unit. */
-template <class Many, class L, unsigned FIXED>
-bool plane_launch(Planes a, const mrlang::planes::Slices& slices, L one, L two, const Many& m, const Many& ends, cudaStream_t stream)
+/* How slices are laid out for `kernel`, if they fit. */
+template <class Kernel>
+mrlang::planes::Laid plane_layout(const mrlang::planes::Slices& slices, Kernel kernel)
 {
-	const auto kernel = plane_kernel<Many, L, FIXED>;
-
-	const auto way = mrlang::planes::best(slices, processors(), [&](size_t room) {
+	return mrlang::planes::best(slices, processors(), [&](size_t room) {
 
 		int each = 0;
 
@@ -398,6 +396,15 @@ bool plane_launch(Planes a, const mrlang::planes::Slices& slices, L one, L two, 
 
 		return each;
 	});
+}
+
+/* A launch of `kernel` with the blocks that fit it, all at once.  `keeps`: it can hold rows of
+ * the maps, `launch` does it, given the layout and a block's shared memory; the parts of `a` that
+ * the layout does not say are the caller's. */
+template <class Kernel, class Launch>
+bool plane_laid(Planes a, const mrlang::planes::Slices& slices, Kernel kernel, bool keeps, cudaStream_t stream, const Launch& launch)
+{
+	const auto way = plane_layout(slices, kernel);
 
 	if (!way)
 		return false;
@@ -408,7 +415,7 @@ bool plane_launch(Planes a, const mrlang::planes::Slices& slices, L one, L two, 
 	a.turns = way.turns;
 	a.room = (unsigned)way.tile;
 
-	a.kept = keeps<Many>(0) ? (unsigned)way.kept : 0;
+	a.kept = keeps ? (unsigned)way.kept : 0;
 
 	/* So many eighths of the rows at most, for comparisons. */
 	if (const char* most = getenv("MRLANG_PLANES_KEPT"))
@@ -419,7 +426,8 @@ bool plane_launch(Planes a, const mrlang::planes::Slices& slices, L one, L two, 
 
 	a.held = (a.n0 * a.T0 <= MRLANG_PLANE_HELD * MRLANG_PLANE_THREADS) && ((nullptr == holds) || ('0' != holds[0]));
 
-	const size_t room = way.room + mrlang::planes::maps(a.kept, way.T0);
+	/* No less than the sums of its threads take (`Last::total`). */
+	const size_t room = std::max(way.room + mrlang::planes::maps(a.kept, way.T0), sizeof(double) * MRLANG_PLANE_THREADS);
 
 	if (cudaSuccess != cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)room)) {
 
@@ -427,7 +435,7 @@ bool plane_launch(Planes a, const mrlang::planes::Slices& slices, L one, L two, 
 		return false;
 	}
 
-	const size_t held = sizeof(cplx) * one.P * a.n1 * a.count * way.slices;
+	const size_t held = sizeof(cplx) * slices.P0 * a.n1 * a.count * way.slices;
 	unsigned char* work = (unsigned char*)scratch(0, held + 128 * way.slices);
 
 	if (nullptr == work)
@@ -439,11 +447,23 @@ bool plane_launch(Planes a, const mrlang::planes::Slices& slices, L one, L two, 
 	if (cudaSuccess != cudaMemsetAsync(a.met, 0, 128 * way.slices, stream))
 		return false;
 
-	if (cudaSuccess == launched_together(kernel, (unsigned)way.slices * a.K, room, stream, a, one, two, m, ends))
+	if (cudaSuccess == launch(a, (unsigned)way.slices * a.K, room))
 		return true;
 
 	cudaGetLastError();
 	return false;
+}
+
+/* The launch of one of the kernels above, a function of its own for the parts of a unit. */
+template <class Many, class L, unsigned FIXED>
+bool plane_launch(Planes a, const mrlang::planes::Slices& slices, L one, L two, const Many& m, const Many& ends, cudaStream_t stream)
+{
+	const auto kernel = plane_kernel<Many, L, FIXED>;
+
+	return plane_laid(a, slices, kernel, keeps<Many>(0), stream, [&](const Planes& a, unsigned blocks, size_t room) {
+
+		return launched_together(kernel, blocks, room, stream, a, one, two, m, ends);
+	});
 }
 
 /* Whether the slices went this way; 0: they do not fit or need not, and nothing was
