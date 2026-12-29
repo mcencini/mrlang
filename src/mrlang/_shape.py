@@ -19,6 +19,7 @@ from collections.abc import Sequence
 import torch
 
 from ._linop import FFT, Diagonal, LinearOperator, _Adjoint, _once, as_given, bare
+from ._origin import noted
 
 
 class _Moves(LinearOperator):
@@ -338,6 +339,7 @@ _CONV_MODES = ("wrap", "same", "valid", "full")
 _CONV_DIRECTIONS = ("symmetric", "causal", "anticausal")
 
 
+@noted
 def Convolve(  # noqa: N802  (it is a constructor)
     kernel: torch.Tensor,
     shape: Sequence[int],

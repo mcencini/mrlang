@@ -33,6 +33,7 @@ from . import (
     _layout,
     _loops,
     _native,
+    _origin,
     _places,
     _precond,
     _stream,
@@ -271,6 +272,8 @@ def square(normal) -> None:
             f"solvers take the normal operator, A.N with A.H(y): this one makes "
             f"{tuple(normal.oshape)} from {tuple(normal.ishape)}"
         )
+    if isinstance(normal, LinearOperator):
+        _origin.renew(normal)
 
 
 def _fitted(normal, b: torch.Tensor):

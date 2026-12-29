@@ -31,12 +31,14 @@ from ._linop import (
     bare,
 )
 from ._nufft import NUFFT
+from ._origin import noted
 from ._partial_fourier import RealImage
 from ._sampled import Sampled
 from ._shape import Permute
 from ._wave import written_out
 
 
+@noted
 def Sense(  # noqa: N802
     maps: torch.Tensor,
     image_shape: Sequence[int] | None = None,
@@ -337,6 +339,7 @@ def _covered(ndim: int, mask: torch.Tensor, basis) -> tuple[int, ...]:
     return spatial if basis is None else (basis.shape[0], *spatial)
 
 
+@noted
 def DynamicNUFFT(  # noqa: N802
     traj: torch.Tensor,
     image_shape: Sequence[int],
@@ -1168,6 +1171,7 @@ def _without_real_part(encoding: LinearOperator):
     return _product(factors[:at]), _product(factors[at:])
 
 
+@noted
 def Segmented(  # noqa: N802
     encoding: LinearOperator,
     b: torch.Tensor,
@@ -1236,6 +1240,7 @@ def Segmented(  # noqa: N802
     return sum(terms[1:], start=terms[0])
 
 
+@noted
 def FieldCorrected(  # noqa: N802
     encoding: LinearOperator,
     field_map: torch.Tensor | None = None,
