@@ -605,14 +605,14 @@ def test_a_trial_of_a_shot_has_all_it_reads_on_the_device(
     monkeypatch.setattr(_rigid, "_line_passes", product)
     for way in range(3):
         op = still._on_trial(0, way)
-        assert op._given is not None and op._spends == (way == _rigid.NORMAL)
+        assert op._given is not None and not op._spends  # several coils
     assert len(made) == 6 and all(kinds == {"meta"} for kinds in made)
     kept = still.shots[0]["uncentred"]
     assert all(w is None or w.device.type == "cpu" for w in kept)
 
 
 @pytest.mark.parametrize("order", [(0, 1), (1, 0)], ids=["fewer first", "more first"])
-@pytest.mark.parametrize("room", [4, 6, 1000])
+@pytest.mark.parametrize("room", [2, 3, 1000])
 def test_a_later_shot_is_held_to_its_own_memory(order, room, device, monkeypatch):
     """The way of the first shot is a hint: the second takes it only where a choice of
     its own might, and is asked itself where it may not."""
@@ -639,8 +639,17 @@ def test_a_later_shot_is_held_to_its_own_memory(order, room, device, monkeypatch
     monkeypatch.setattr(_stream, "available", lambda device: room * end)
     way = still._taken(second, _rigid.NORMAL)
     if way is not None:
-        assert 8 * way.work + end <= room * end // 4
+        assert 8 * way.work <= room * end // 4
     assert (way is not None) == (len(asked) == 1) == (room == 1000)
+
+
+def test_only_the_kernel_of_one_coil_writes_a_shot_where_it_was_read(device):
+    """With several coils the sum lies beside the image for kernels and passes alike, so
+    no way is charged for it."""
+    for coils in (1, COILS):
+        still = mr.ShotSense(maps(device)[:coils], masks("random"), VOXEL)._still
+        alone = [still._on_trial(0, way)._spends for way in range(3)]
+        assert alone == [False, False, coils == 1]
 
 
 def test_priors_go_with_poses(device):

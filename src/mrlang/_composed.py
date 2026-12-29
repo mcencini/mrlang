@@ -6,6 +6,7 @@ by ``runtime/cuda/lines/any.cu``.  This module only says what the factors are.
 
 from __future__ import annotations
 
+import copy
 import ctypes
 import functools
 import itertools
@@ -1084,6 +1085,7 @@ def _taken(
             return passes
     listed = _every_way(op, device, lacking=False)
     held = {n: works_in(w) for n, w in listed.items() if isinstance(w, Composed)}
+    own = 0  # bytes that the kernels hold themselves, where that was read
     if card is not None and parts is not None and _choices.tries():
         times = {n: seconds(listed[n]) for n in held}
         if _held_back(times, held, most, room // 4):
@@ -1125,6 +1127,13 @@ def _taken(
         leads = next((n for n in fits if n.startswith(form)), rules)
         costs[leads] = min(costs[leads], 1.1 * first)
     costs[rules] = first
+    if parts is not None and card is not None and not own and _choices.tries():
+        # Memory may decide between ways of nearly the same time, so what the kernels
+        # hold counts too.  Without it they were taken for leaner by 36 MiB at a peak
+        # that was the same.
+        if max(held[n] for n in fits) > parts[1] + _choices.SMALL:
+            own = _own_of(parts, op, device)
+            parts = parts[0], parts[1] + own
     if parts is not None:
         kernels = first / 1.1 if ahead else 1.1 * first
         others = list(costs.items())[1:]
@@ -1140,6 +1149,9 @@ def _taken(
         given = {n: functools.partial(w._apply_native, x) for n, w in fits.items()}
         if parts is not None:
             given[PARTS] = lambda: _apply._run(parts[0], x)
+        if card is not None and not op.__dict__.get("_in_lines"):
+            called = {n: _called(op, device, fits.get(n)) for n in given}
+            given = {n: functools.partial(run, x) for n, run in called.items()}
         return given
 
     how = {"held": held, "among": among, "told": told}
@@ -1150,6 +1162,24 @@ def _taken(
     if not lean:  # none is within the limit: the one that works in the least
         told["decision"] = "memory"
     return None if name == PARTS else fits[name]
+
+
+def _called(op: LinearOperator, device: torch.device, way: Composed | None):
+    """``op`` as a call of the user runs it once ``way`` is taken, None for the kernels
+    of its parts.  What a call asks before the launch is not the same for both: 40 us
+    more for kernels that are asked for in Python, of 0.2 ms for a plane on an A40."""
+    from . import _apply
+
+    twin = copy.copy(op)
+    for own in ("_keeps", "_origin"):  # plans, and what is written into its weights
+        twin.__dict__.pop(own, None)
+    twin._kept["composed", device] = way
+
+    def run(x: torch.Tensor) -> torch.Tensor:
+        with torch.no_grad():
+            return _apply.apply(twin, x)
+
+    return run
 
 
 def _known_of(way: Composed | None, held: int, seconds: float | None) -> dict:

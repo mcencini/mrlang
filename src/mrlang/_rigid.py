@@ -1004,8 +1004,14 @@ class _ShotLines(LinearOperator):
             A = _line_product(*self._there(s))
             A = (A, A.H, A.H @ A)[way]
         A._given, A._in_lines, A._whole = self._by_passes(s, way), True, True
-        A._spends = way == NORMAL
+        A._spends = self._in_place(way)
         return A
+
+    def _in_place(self, way: int) -> bool:
+        """Whether the kernels need no array more for a shot written where it was read.
+        With several coils they do, as passes do: each coil reads the volume, so the sum
+        lies beside it (108 MiB at 192^3, measured on an A40)."""
+        return way == NORMAL and self.maps.shape[0] == 1
 
     def _taken(self, s: int, way: int) -> _composed.Composed | None:
         """The way through shot ``s`` that a trial found faster than its kernel
@@ -1027,7 +1033,8 @@ class _ShotLines(LinearOperator):
             given = self._by_passes(s, way)
             made = name.removeprefix("given: ") or None
             found = _composed.composed(given, device, made)
-            if _composed.fits(found, given, device, most, spends=way == NORMAL):
+            alone = self._in_place(way)
+            if _composed.fits(found, given, device, most, spends=alone):
                 break
             found = None
         else:

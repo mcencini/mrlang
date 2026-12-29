@@ -45,6 +45,9 @@ from ._call import extension
 TRIALS = 5
 #: How many ways are timed so well; of more the first look tells which.
 MANY = 4
+#: Milliseconds of a call below which its first look is the least of a few: read once, a
+#: plane of 0.15 ms was 0.45 in one start of two on an A40.
+BRIEF = 2.0
 #: Seconds after which a trial ends with the ways timed so far, two at least: the
 #: formula that lets them in (``machines::PATIENCE``) may be wrong about the time.
 PATIENCE = 2.0
@@ -448,6 +451,8 @@ def _in_turns(ways: dict, close: list, device: torch.device, spent) -> tuple:
     if len(close) > MANY:  # one short look at each, and only those near the best again
         for n in close:
             took[n] = 1e3 * _best(ways[n], device, least=0.0, times=1)
+            if took[n] < BRIEF:  # or one late call loses the fastest for good
+                took[n] = min(took[n], 1e3 * _best(ways[n], device, least=0.0))
             _give_back(device)
             if len(took) > 1 and spent() > PATIENCE / 2:
                 break
