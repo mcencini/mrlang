@@ -45,6 +45,18 @@ struct Read {
   Region source;
 };
 
+/// Bounded displacement along an axis of positive extent. Reduce before
+/// reversing so INT64_MIN is safe. For zero exterior, a displacement of
+/// +/-extent makes the entire term empty. Clamp also needs its endpoint
+/// preimages in the adjoint, handled separately by shift.
+inline int64_t displacement(int64_t delta, int64_t extent, Boundary boundary,
+                            Direction direction) {
+  int64_t step = boundary == Boundary::Periodic
+                     ? delta % extent
+                     : std::clamp(delta, -extent, extent);
+  return direction == Direction::Adjoint ? -step : step;
+}
+
 namespace detail {
 
 /// The input coordinate and the clipped offset are each bounded by n.
@@ -58,11 +70,9 @@ inline int64_t clipped(int64_t x, int64_t d, int64_t last) {
 }
 
 inline Axis shift(const Axis &axis, int64_t n, Boundary boundary, int64_t delta,
-                  bool adjoint) {
-  int64_t d = boundary == Boundary::Periodic ? delta % n
-                                             : std::clamp(delta, -n, n);
-  if (adjoint)
-    d = -d;
+                  Direction direction) {
+  bool adjoint = direction == Direction::Adjoint;
+  int64_t d = displacement(delta, n, boundary, direction);
   Axis pieces;
   for (auto [lo, hi] : axis) {
     if (boundary == Boundary::Periodic) {
@@ -141,7 +151,7 @@ reads(const Stencil &s, const Region &requested, Direction direction) {
     Region source{adjoint ? t.output : t.input, {}};
     for (std::size_t a = 0; a < rank; ++a) {
       auto spans = detail::shift(requested.axes[a], s.shape[a], s.boundary[a],
-                                 t.offset[a], adjoint);
+                                 t.offset[a], direction);
       if (spans.empty())
         break;
       source.axes.push_back(std::move(spans));

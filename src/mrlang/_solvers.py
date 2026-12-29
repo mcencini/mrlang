@@ -43,6 +43,7 @@ from ._autograd import (
     ProximalSolution,
     ShiftedSolution,
     Solution,
+    WeightedSolution,
     apart,
     live,
     plain,
@@ -146,9 +147,14 @@ def cg(
     The gradient is that of the solution of the system, not of the
     iterations: it takes one more solve with the same settings, stores no
     iterates, and is as accurate as the two solves have converged.
-    ``x0`` gets no gradient, and there are
-    second derivatives in b and a positive scalar lam for fixed linear
-    operators. These too assume converged solves. Operator parameters,
+    ``x0`` gets no gradient. With a positive real scalar ``lam``, second
+    derivatives in ``b`` and ``lam`` are available for fixed linear operators.
+    For complex images on the solve device, this also covers learned
+    full-precision Multiply, Diagonal, Coils, Matrices and Mix weights in
+    recorded sums and products. Packed Mix requires a dense real triangle
+    and expands it for differentiation. Leading batch axes share the weights.
+    Recording the gradient keeps intermediate factor images for every entry.
+    These derivatives assume converged solves. Other trainable operators,
     callable normals and unshifted systems support first derivatives only.
     """
     given = plain(lam)
@@ -189,6 +195,27 @@ def cg(
         how = settings | {"tol": max(tol, WITHIN.get())}
         return cg(normal, g if real is None else real(g), lam=given, **how)
 
+    if (
+        moves
+        and isinstance(normal, LinearOperator)
+        and 0 < given < math.inf
+        and b.is_complex()
+        and (tuple(b.shape) == normal.ishape or _leading(normal, b) is not None)
+        and (device is None or torch.device(device) == b.device)
+        and (
+            not isinstance(lam, torch.Tensor)
+            or (lam.ndim == 0 and lam.is_floating_point())
+        )
+    ):
+        apply, weights = _weighted_normal(normal)
+        if apply is not None and weights:
+
+            def adjoint(g):
+                how = settings | {"tol": max(tol, WITHIN.get())}
+                return cg(normal, g, lam=lam, **how)
+
+            shift = lam if isinstance(lam, torch.Tensor) else None
+            return WeightedSolution.apply(source, b, shift, x, adjoint, apply, *weights)
     return Solution.apply(source, x, solve)
 
 
@@ -259,6 +286,76 @@ def _moves(normal) -> bool:
 def _reaches(normal, b, priors) -> bool:
     """Whether a derivative may be asked for of a solve with these."""
     return tracked(b) or _moves(normal) or not all(map(_fixed, priors))
+
+
+def _weighted_normal(normal):
+    """Expose the learned multipliers of a recorded sum or product as inputs.
+
+    Distinguish each occurrence, including both sides of C.H @ K @ C.
+    Autograd accumulates their partials onto shared tensors. Fixed factors
+    keep using their ordinary operator calls.
+    """
+    from ._linop import Coils, Diagonal, Matrices, Mix, Multiply, _Adjoint
+
+    weights = []
+
+    def visit(op):
+        if not live(op):
+            return lambda x, values: op(x)
+        kind, parts = op.__dict__.get("_written", (None, ()))
+        if kind == "sum":
+            terms = [(a, visit(t)) for a, t in parts]
+            if any(f is None for _, f in terms):
+                return None
+            return lambda x, values: sum(a * f(x, values) for a, f in terms)
+        if kind == "product":
+            factors = [visit(t) for t in reversed(parts)]
+            if None in factors:
+                return None
+
+            def product(x, values):
+                for f in factors:
+                    x = f(x, values)
+                return x
+
+            return product
+        if kind is not None:
+            return None
+        adjoint = isinstance(op, _Adjoint)
+        factor = op.op if adjoint else op
+        if type(factor) is Mix:
+            if factor.packed and (
+                factor.places is not None or factor.weights.is_complex()
+            ):
+                return None
+        elif type(factor) is not Matrices and (
+            type(factor) not in (Multiply, Diagonal, Coils) or factor.pairs
+        ):
+            return None
+        weight = factor.__dict__.get("_live")
+        if (
+            weight is None
+            or not weight.requires_grad
+            or factor.weights.dtype == torch.bfloat16
+        ):
+            return None
+        index = len(weights)
+        weights.append(weight)
+        return lambda x, values: factor._weighted(x, adjoint, values[index])
+
+    apply = visit(normal)
+    if apply is None:
+        return None, ()
+
+    def evaluate(x, values):
+        if tuple(x.shape) == normal.ishape:
+            return apply(x, values)
+        # Keep the factor axes local to each image, especially for matrices
+        # and adjoint coil sums. Each entry contributes to the same partial.
+        flat = x.reshape(-1, *normal.ishape)
+        return torch.stack([apply(v, values) for v in flat]).reshape_as(x)
+
+    return evaluate, weights
 
 
 def _source(normal, b, x, moves: bool, device=None) -> torch.Tensor:

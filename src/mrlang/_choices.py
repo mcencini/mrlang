@@ -43,6 +43,13 @@ from ._call import extension
 
 #: How often an operator runs for its time to be known (``_best``).
 TRIALS = 5
+#: How many ways are timed so well; of more the first look tells which.
+MANY = 4
+#: Seconds after which a trial ends with the ways timed so far, two at least: the
+#: formula that lets them in (``machines::PATIENCE``) may be wrong about the time.
+PATIENCE = 2.0
+#: So many bytes are not worth a thought (``machines::SMALL``).
+SMALL = 32 << 20
 
 
 @dataclass(frozen=True)
@@ -307,6 +314,19 @@ def near(costs: dict) -> list:
     return [names[i] for i in extension().near(tuple(costs.values()), TRIALS)]
 
 
+def leading(costs: dict) -> list:
+    """What a card times of ``costs``: the first of them, the way by the rules, the
+    fastest by the formula, and the fastest that goes through the volume in another
+    manner (planes, launches, images), where the formula is off by other things.  On
+    an A40 those hold one within a twentieth of the best in 120 of 122 products (issue
+    412), the first three by the formula in fewer."""
+    order = sorted(costs, key=costs.get)
+    manner = {n: n.rpartition(" / ")[2].split()[0] for n in order}
+    other = [n for n in order if manner[n] != manner[order[0]]]
+    lead = {next(iter(costs)), order[0], *other[:1]}
+    return [n for n in costs if n in lead]
+
+
 #: What the operator that is planned now is applied to.
 _LENT: contextvars.ContextVar[torch.Tensor | None] = contextvars.ContextVar(
     "_LENT", default=None
@@ -337,6 +357,20 @@ def _give_back(device: torch.device) -> None:
         torch.cuda.empty_cache()
 
 
+def _case(what: str, case: tuple, among, device: torch.device) -> tuple[str, str]:
+    """The machine, and the name that the choice ``what`` in ``case`` has there."""
+    machine_name = name(device)
+    version = _runtime.identity(torch.device(device).type)
+    return machine_name, _wisdom.key(machine_name, version, what, case, among)
+
+
+def remembered(what: str, case: tuple, among, device: torch.device) -> str | None:
+    """What ``pick`` found before, for ways that ``case`` alone tells: ``among`` stands
+    for their names, which take time to list."""
+    known = _wisdom.get("winners", _case(what, (*case, "lean"), among, device)[1])
+    return None if known is None else known.get("pick")
+
+
 def pick(
     what: str,
     case: tuple,
@@ -345,6 +379,8 @@ def pick(
     device: torch.device,
     stay: float = 0.0,
     held: dict | None = None,
+    among=None,
+    told: dict | None = None,
 ) -> str:
     """One of the names in ``costs`` (predicted seconds).
 
@@ -352,7 +388,9 @@ def pick(
     name, a function that applies the operator that way; it is only called
     where the times are close.  ``stay``: the one predicted fastest is kept
     unless another takes less than its time by this part.  ``held``: the bytes
-    each works in, where a leaner one is worth some time (``machines::taken``)."""
+    each works in, where a leaner one is worth some time (``machines::taken``).
+    ``among``: as for ``remembered``.  ``told`` gets what decided, and the times."""
+    told = {} if told is None else told
 
     def fastest(times: dict) -> str:
         if held is None:
@@ -363,25 +401,48 @@ def pick(
     first = fastest(costs)
     if held is not None:
         case = *case, "lean"
+    told["decision"] = "only" if len(costs) == 1 else "formula"
     if len(costs) == 1:
         return first
-    machine_name = name(device)
-    version = _runtime.identity(torch.device(device).type)
-    key = _wisdom.key(machine_name, version, what, case, sorted(costs))
+    machine_name, key = _case(
+        what, case, sorted(costs) if among is None else among, device
+    )
     known = _wisdom.get("winners", key)
     if known is not None and known.get("pick") in costs:
+        told["decision"] = "wisdom"
         return known["pick"]
     close = near(costs)
     if len(close) == 1 or not _wisdom.on() or runs is None or _several():
         return first
-    ways = runs()
+    begun, ways = time.perf_counter(), runs()
     if ways is None:
         return first
     took = {}
-    for n in close:
-        took[n] = 1e3 * _best(ways[n], device, least=1e-3)
-        _give_back(device)
-    best = fastest(took)
+    if len(close) > MANY:  # one short look at each, and only those near the best again
+        for n in close:
+            took[n] = 1e3 * _best(ways[n], device, least=0.0, times=1)
+            _give_back(device)
+            if len(took) > 1 and time.perf_counter() - begun > PATIENCE / 2:
+                break
+        close = near({n: 1e-3 * took[n] for n in sorted(took, key=took.get)[:MANY]})
+    # In turns, so that a machine that is busy for a while is so for all of them.
+    timed: list = []
+    for turn in range(3 if len(close) > 1 else 1):
+        for n in close[: len(timed)] if turn else close:
+            again = 1e3 * _best(ways[n], device, least=1e-3, times=1)
+            took[n] = min(again, took[n]) if turn else again
+            _give_back(device)
+            if not turn:
+                timed.append(n)
+            if len(timed) > 1 and time.perf_counter() - begun > PATIENCE:
+                break
+        else:
+            continue
+        break
+    best = fastest({n: took[n] for n in timed})
+    told.update(decision="trial", trial_ms=took)
+    if held is not None and best != min(timed, key=took.get):
+        told["decision"] = "memory"
     if held is not None:
         first = best
     elif first not in took or took[best] < (1.0 - stay) * took[first]:

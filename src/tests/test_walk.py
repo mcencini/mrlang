@@ -144,12 +144,10 @@ def test_what_a_slab_says_is_what_is_raised():
         walk.run(x, None, None, None, False, (), (), [None] * 2, slab, 0, None)
 
 
-def test_slabs_that_have_run_run_without_python(monkeypatch):
+def test_slabs_that_have_run_run_without_python():
     """From the second application on no slab asks Python, and an operator that is
     dropped goes at once with all it holds."""
     import weakref
-
-    monkeypatch.setenv("MRLANG_COMPOSED", "0")  # passes do not go in slabs
 
     from mrlang import _stream
 

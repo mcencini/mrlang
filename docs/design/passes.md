@@ -331,7 +331,8 @@ any.cu makes what one of them needs or says why the plan has none:
   after the other, the partitions of a slab or the images of a basis, in one launch. They may
   where they follow one another evenly and none reads or writes what another one writes; adding
   up in one image is no obstacle for what adds with atomic additions (`compose::alongside`). It
-  takes no memory more than `launches 1`, and fills a card that one flat image leaves idle;
+  takes no memory more than `launches 1`, and fills a card that one flat image leaves idle.
+  `images 8` does it for up to 8 parts at once;
 - on a card also `turned 8`, where the planes lie apart, along the last axis: some of them are
   brought together with the image and turned back with the answer, and `planes 8` goes over what
   lies between. A weight that differs from plane to plane is turned with them, once for all coils
@@ -340,12 +341,53 @@ any.cu makes what one of them needs or says why the plan has none:
   (`planes::ahead`). It reads and writes the image and such weights once more, in pieces of 256
   bytes in place of 32.
 
+What adds up in one image waits for its turn within a block, so a launch of nothing else is as
+small as one image: the slices of a shot that add up in a coil's samples ran as 64 blocks of an
+A40. Where images to add up in lie beside each other, a launch takes both: blocks side by side for
+each image, one after the other in a block what adds up in it. `launches N` does so for parts
+(`compose::beside`, all coils while the slices of each add up) and `images N` for the passes of a
+part and the parts (`compose::crossed`, on the way back all slices while the coils of each add
+up). Legal where the steps from one to the next are even both ways and each writes to images of
+its own; so far for one transform along an outer axis.
+
 `_composed.ways(op, device)` lists every plan with each of these, named by both: `3d ... /
 strips`. The way by the rules comes first, and `lacking=False` leaves out what cannot run.
 `_composed.composed(op, device, name)` makes one or says why not; nothing takes its place. A
 new way is a word in `Any::Way` and `way_names` and a case in `settle`.
 
-The list is for comparing (issue 412). Making an operator does not ask for it.
+## Which way runs
+
+The first call of a product chooses, and wisdom keeps the name (`_composed._taken`). The
+candidates are every way that can run of every form of the operator, and the kernels of its
+parts (`kernels`):
+
+- A **form** is how the product is written. For samples in a regular pattern `_lattice.stand_in`
+  makes one with short transforms. Its ways are named `short: ...` and those of the operator as
+  given `given: ...`. No rule says which is better.
+- The **formula** only says what is not worth a trial: on a card the score of its launches
+  (`Composed.seconds`), on a processor the bytes that the passes move. Those know nothing of a
+  cache, so the first way of each form is always looked at.
+- **Memory** comes first, for the trial as well: a way that works in more than both the way by the
+  rules and the kernels (1 % or 32 MiB more are allowed) is not tried, nor taken out of wisdom. So
+  launches side by side, 6 to 15 % faster on the A40 for 4 to 6 times the memory, do not win by
+  that alone.
+- On a card the kernels and three ways are timed: the one by the rules, the best by the score, and
+  the best that goes through the volume in another manner (`planes`, `launches`, `images`). On an
+  A40 those hold one within 5 % of the best in 120 of 122 products (issue 412).
+- The **trial** runs each way once, then the best four in turns (`_choices.pick`), and ends
+  after two seconds with what it has. Of ways within a twentieth the leanest in memory wins.
+- Without a trial (wisdom off, a product that takes too long) the way by the rules runs, on a
+  card the kernels where all are there.
+- On a processor a normal operator can also go a few places at a time (`_places.alone`). That
+  is compared with the winner in the same manner.
+
+`_composed.told(op, device)` tells the candidates, what is known of each, the times, what was
+taken and why. `_composed.force(op, device, name)` takes one by hand; wisdom is neither asked
+nor told.
+
+A pattern written out in full that is the same along an axis counts as one that was given so:
+the transforms along that axis undo each other. The values are read once, when the passes are
+made.
 
 `runtime/common/score.h` says how long a plan takes on a card, from what its passes do and the
 speeds measured on that card (`card.h`), without a size or a card's name in a rule. For each launch

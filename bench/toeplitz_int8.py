@@ -13,7 +13,7 @@ FRAMES = 8
 SIZE = N * N * RANK
 
 
-def quantize(weights, width):
+def pack(weights, width):
     """One FP32 scale per contiguous spatial block within a triangular entry."""
     if weights.dtype != torch.float32 or not torch.isfinite(weights).all():
         raise ValueError("need finite real FP32 coefficients")
@@ -25,6 +25,11 @@ def quantize(weights, width):
     if not (scale > 0).all():
         raise ValueError("scale underflow")
     code = (blocks / scale).round().clamp(-127, 127).to(torch.int8)
+    return code, scale
+
+
+def quantize(weights, width):
+    code, scale = pack(weights, width)
     decoded = (code.float() * scale).reshape_as(weights)
     if not torch.isfinite(decoded).all():
         raise ValueError("decoded overflow")

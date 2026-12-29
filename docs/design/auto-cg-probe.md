@@ -94,3 +94,106 @@ itself cost too much on easy solves. Keep this policy experimental.
 [Raw pairs](data/cg-shift.jsonl) used the same Cloud CPU modules,
 one worker pinned to core 3 and Python from dc9b70d5. Run
 `python src/tests/bench_cg_shift.py` with the environment above.
+
+## Reusing a scale already used to set the shift
+
+The [scale experiment](../../src/tests/bench_cg_scale.py) asks how much
+the extra normal product costs. All four inputs already estimate the
+largest eigenvalue of the same unshifted normal with `mr.max_eig` to
+set the shift. Give this estimate `top` to a second screen. It declines
+setup when `lam >= top / 10²`, using the same minimum iteration count
+as above. Below that cutoff it consults the original proposal, including
+the shift, structure, iteration and memory guards. An invalid scale
+cannot authorize setup. The policy never applies the normal to estimate
+spread. It does not change the supplied shift.
+
+This rule is specific to a scale already available for the **same**
+normal. Neither a stale estimate after changing the encoding nor a
+power iteration paid for just to make this choice was tested. The
+cutoff uses the scale ratio directly, omitting the additive one in the
+sampled screen. It was chosen with the earlier sweep in view. A dominant
+eigenvalue may be irrelevant to a particular right side, and near
+the cutoff the two rules can disagree.
+
+Warm each method once. Run plain CG and both screens in all six orders
+per case, measuring setup and solve together. Divide each round's
+plain time by each screened time and take the median across rounds,
+then the median across cases in each row. This paired statistic differs
+from the ratio of medians above. Setup columns are medians of the
+individual setup times in each group.
+
+| Cases | Count | Plain / sampled | Plain / supplied | Sampled setup ms | Supplied setup ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Full grid, all shifts | 6 | 0.87 | 0.97 | 0.236 | 0.009 |
+| Non-Cartesian, ratios 0.0001 and 0.001 | 6 | 1.30 | 1.41 | 23.41 | 17.13 |
+| Non-Cartesian, ratios 0.01 through 10 | 12 | 0.89 | 1.04 | 3.336 | 0.013 |
+
+Both screens built a circulant only in the middle row. On the last
+row the median of the 72 direct sampled / supplied time ratios was
+1.14. Both ran plain CG after screening, so departures of the supplied
+ratio from one illustrate timing noise. The measured saving is in
+selection overhead. These cases provide no evidence that one screen
+selects a better preconditioner.
+
+All 432 timed solves met the original residual tolerance of 1e-5 with
+a maximum relative residual of 9.494e-6. The largest relative solution
+difference from the paired plain solve was 0.788%. The experiment
+withholds both speedups for a case if any measured solve misses.
+[Raw rounds](data/cg-scale.jsonl) used Python from 3afb2c64 plus the
+probe, the same Cloud CPU modules and one worker pinned to CPU 3.
+Reproduce from the root with the CPU build on the path.
+
+```sh
+MRLANG_WISDOM=0 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 taskset -c 3 python src/tests/bench_cg_scale.py
+python -m pytest -q src/tests/test_auto_cg_probe.py
+```
+
+## A guarded internal plan for one direct encoding
+
+[`_precond.cg_plan`](../../src/mrlang/_precond.py) separates a request
+to choose a preconditioner from the public solver. Supply an encoding
+A, the fixed right side b and the exact settings of the upcoming call.
+Here `top` is a Python number already available for this same A.N.
+Keep the encoding and its tensors fixed between planning and solving.
+
+```python
+from mrlang import _precond
+
+settings = dict(lam=lam, iters=iters)
+plan = _precond.cg_plan(A, b, precond="auto", top=top, **settings)
+print(plan.eligible, plan.reason)
+x = mr.cg(plan.normal, b, precond=plan.precond, tol=tol, **settings)
+```
+
+Only the internal helper accepts this request. A default, explicit
+`None` or supplied operator passes through unchanged. A spelling error
+raises. `eligible` records successful automatic setup. Declining an
+automatic request returns the same A.N and no preconditioner. The
+automatic circulant spends its spectrum on the inverse during binding,
+so this plan is for **one solve**. It delegates no choice of solver,
+shift, tolerance, initial state or iteration cap.
+
+The [normal facts](weighted-normal-facts.md) used here are narrow.
+Accept a direct forward NUFFT (`toeplitz=False`), optionally after
+coil multiplication, with no coefficient basis or extra batch axes.
+Verify the forward factors in A.N are the same handles as in A and
+that every reverse factor is its adjoint partner. For exact arithmetic
+the resulting quadratic form is ‖Ax‖² + λ‖x‖², strictly positive for
+nonzero x and positive λ. This argument needs no full-rank assumption.
+Stored Toeplitz normals, including float32 approximations, have no such
+factor check here. Neither a square operator nor a spectral estimate
+proves the sign. Numerical adjoint error, conditioning and convergence
+remain separate concerns.
+
+Automatic setup requires one fixed complex64 CPU image with finite
+nonzero norm, finite CPU factors at single precision, and shift and
+scale in the positive FP32 normal range. The supplied-scale screen
+above runs before circulant construction. Existing size, iteration and
+memory guards still apply. The plan checks the scalar spectrum and
+bounds both its floored denominator and its reciprocal in the normal
+FP32 range. It never silently lifts a shift or calculates a new scale.
+
+[CPU tests](../../src/tests/test_cg_plan.py) check the original residual
+using A.H(A(x)) on direct radial and six-coil radial data. The earlier
+timing tables used default normals. They do not measure performance
+of this restricted plan, which also scans inputs for finiteness.
