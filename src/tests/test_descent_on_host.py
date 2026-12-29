@@ -144,31 +144,33 @@ def differences(shape):
     return grid, curved
 
 
-def summed(product, given, A, forget, ask):
+def summed(product, given, A, forget, ask, other=False):
     """The kernel's answer with what is asked besides, and the sum: against its own
-    without."""
+    without.  ``other``: with an array that is not the kernel's image."""
     x, y = cplx(*A.ishape, seed=1), torch.zeros(A.ishape, dtype=torch.complex64)
     assert product(*_memref(x), *given, *_memref(y)) == 0
     grid, curved = differences(A.ishape)
+    p = cplx(*A.ishape, seed=3) if other else x
     for rho in (0.0, 0.4):
         parts, out = torch.zeros(7, dtype=torch.float64), torch.zeros_like(y)
-        ends = _native.Ends(x.data_ptr(), parts.data_ptr(), 0.25, x.numel(), 7, 0)
+        ends = _native.Ends(p.data_ptr(), parts.data_ptr(), 0.25, p.numel(), 7, 0)
         if rho:
             ends.rho, ends.grid = rho, ctypes.addressof(grid)
         ask(ctypes.byref(ends))
         assert product(*_memref(x), *given, *_memref(out)) == 0
         forget()
-        want = y + 0.25 * x + rho * curved(x)
+        want = y + 0.25 * p + rho * curved(p)
         assert ends.done == ends.knows == 1
         assert _rel(out, want) < 1e-6
-        there = torch.vdot(x.flatten(), want.flatten()).real
+        there = torch.vdot(p.flatten(), want.flatten()).real
         assert abs(float(parts.sum() - there)) < 1e-5 * abs(float(there))
 
 
-def test_the_sum_and_the_differences_are_in_the_last_store(case):
+@pytest.mark.parametrize("other", [False, True])
+def test_the_sum_and_the_differences_are_in_the_last_store(case, other):
     A, lib, name, given = case
     how = lib.mrlang_lines_forget, lib.mrlang_lines_ends
-    summed(getattr(lib, name), given, A, *how)
+    summed(getattr(lib, name), given, A, *how, other)
 
 
 def test_coils_in_two_groups_leave_it_to_the_solver(built, monkeypatch, tmp_path):

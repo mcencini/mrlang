@@ -1209,7 +1209,9 @@ def test_linear_solves_end_once_the_residual_has_fallen(device, circulant):
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(_native, "library", lambda *_: None)
         there, _ = run(30)
-    assert rel(there, got) < 1e-4
+    # Data moved by its rounding moves this one by up to 1.1e-4, on an ARM processor the
+    # two loops lie 3.3e-4 apart; the solution is 9e-4 away.
+    assert rel(there, got) < 5e-4
     assert torch.equal(run(5, cg_iters=4)[0], run(5, cg_iters=4, cg_drop=0)[0])
     with pytest.raises(ValueError, match="cg_drop"):
         run(5, cg_drop=1.0)
