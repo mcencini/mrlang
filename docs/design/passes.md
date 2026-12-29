@@ -71,6 +71,12 @@ write out the images of all coils.
 
 The processor's library follows the same signatures through the host side of `lines.cuh`.
 
+A processor's library has no kernels of its own for products of transforms, weights and coil maps
+with a matrix across the images or zero-filling among them (`for_processors` in
+tools/build_lines.py): the general passes (`compose.h`, `any.cu`) take those, whatever their
+number and order. 445 kernels of 941 went for that, once the passes were as fast without more
+memory. A card still has kernels for them.
+
 ## A pass in a unit
 
 `mri-emit-lines` writes a pass as a struct in the namespace `mrlang_passes`, with a name made
