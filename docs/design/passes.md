@@ -166,6 +166,12 @@ order of the images) and nothing about encodings.
   each). It then writes the acquired lines alone, and on the way back reads those alone: no launch that
   clears the grid, none that scatters. That is one more way by its name (`line1>`, `<line1`), not one that
   the rules take (`Limits::holes`).
+- **Samples are picked place by place or sample by sample** on a card. Place by place, a place is read once for
+  all its samples, by a list of them; a place with many keeps its thread while others wait, and samples of no
+  place need a launch of zeros. Sample by sample (`read` in the name, `compose::by_samples`), a thread looks up
+  the place of its sample, sums up the images that add up in it, such as the slices of a slab, and writes once,
+  zeros where there is no place. It is legal wherever the place of each sample is listed. One more way by its
+  name, not one that the rules take.
 - **A group goes there and back in one pass along any axis** on a card: the coefficients of a basis are
   transformed, meet their matrix and are transformed back while a block holds them. Along the last axis the
   rules do that; along an outer one, where a pattern is alike along the readout, it is one more way by its
