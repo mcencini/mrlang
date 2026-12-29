@@ -1028,14 +1028,7 @@ def test_phases_where_a_thread_has_some_places(axis, coils, library, monkeypatch
     numbers = torch.tensor([0.03, 0.04, 1.3], dtype=torch.float64)
     ramp = Ramp(shape, numbers, len(lead) + axis)
     for factors in ([F, ramp], [ramp, F.H], [F, ramp, F.H]):
-        refused = _checked(1, library[0], monkeypatch, factors=factors)
-        if axis < 2 and library[1] <= 40:  # a card says so where it takes none
-            assert refused in (
-                None,
-                "phases that follow from the place, beside other weights",
-            )
-        else:
-            assert refused is None
+        assert _checked(1, library[0], monkeypatch, factors=factors) is None
 
 
 @pytest.mark.parametrize("back", [False, True])
