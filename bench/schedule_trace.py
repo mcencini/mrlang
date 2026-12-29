@@ -70,17 +70,34 @@ def decision(row, evaluation_ms=None):
     times = {} if evaluation_ms is None else evaluation_ms
     if not times.keys() <= eligible.keys():
         raise ValueError("evaluation outside eligible set")
+    # Legality at planning time and correctness at execution are distinct.
+    # Preserve the original decision and trials, even for a wrong winner.
+    wrong = row.get("wrong_results", {})
+    if (
+        not isinstance(wrong, dict)
+        or not wrong.keys() <= eligible.keys()
+        or any(
+            not isinstance(reason, str) or not reason.strip()
+            for reason in wrong.values()
+        )
+    ):
+        raise ValueError("expected failure reasons for eligible plans")
+    valid = eligible.keys() - wrong.keys()
+    times = {name: samples for name, samples in times.items() if name in valid}
     medians = {name: _median(samples) for name, samples in times.items()}
 
     def gap(subset, baseline):
-        if not subset or not baseline or not set(baseline) <= medians.keys():
+        subset = valid.intersection(subset or ())
+        baseline = valid.intersection(baseline or ())
+        if not subset or not baseline or not (subset | baseline) <= medians.keys():
             return None
         return min(medians[n] for n in subset) / min(medians[n] for n in baseline) - 1
 
     picked = [selected] if selected in medians else []
     return {
         **row,
-        "missing": sorted(eligible.keys() - medians.keys()),
+        "selected_wrong": selected in wrong,
+        "missing": sorted(valid - medians.keys()),
         "evaluation_ms": times,
         "median_ms": medians,
         "time_gap": gap(picked, eligible),
