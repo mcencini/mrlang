@@ -1354,6 +1354,15 @@ if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
 
 
+@pytest.mark.parametrize("both", [False, True])
+def test_a_product_of_transforms_of_length_1_alone(both, library, monkeypatch):
+    """Nothing of it is left to plan with, and it is still a product."""
+    F = FFT((3, 6, 9, 1), (3,))
+    G = FFT((5, 1, 1, 14, 64), (2,))
+    for factors in ([F, F.H], [G, G.H]) if both else ([F], [G], [F.H]):
+        assert _checked(1, library[0], monkeypatch, factors=factors) is None
+
+
 @pytest.mark.parametrize("place", ["alone", "between", "nothing_else"])
 @pytest.mark.parametrize("centered", [True, False])
 def test_a_transform_of_length_1_is_nothing(place, centered, library, monkeypatch):
