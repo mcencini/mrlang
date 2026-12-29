@@ -73,8 +73,13 @@ def case(frames, shape, counts):
             counts["ways"] += 1
             counts["coils"] += int(name.endswith(" / coils"))
             plans.append((mode, name, plan))
-    # Mutate one stored tensor at a time, keeping the operator and plans alive.
-    current = [f.weights for f in factors]
+    # Keep broadcast axes broadcast. A materialized .weights tensor can be a
+    # cache separate from the compact values the operator was given.
+    current = [maps, basis, weight]
+    for factor, tensor in zip(factors, current, strict=True):
+        stored = _composed.as_given(factor)
+        if stored.data_ptr() != tensor.data_ptr():
+            raise RuntimeError(f"fixture lost backing storage for {factor}")
     pristine = [v.clone() for v in current]
     for stage, change in enumerate((None, 0, 1, 2, None)):
         for i, (v, base) in enumerate(zip(current, pristine, strict=True)):
