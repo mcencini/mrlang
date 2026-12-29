@@ -376,27 +376,37 @@ parts (`kernels`):
   given `given: ...`. No rule says which is better.
 - The **formula** only says what is not worth a trial: on a card the score of its launches
   (`Composed.seconds`), on a processor the bytes that the passes move. Those know nothing of a
-  cache, so the first way of each form is always looked at.
+  cache, so the first way of each form is always looked at, and the first of each plan is
+  brought near the others: one that moves twice the bytes can be the fastest. One that moves six times
+  as many, or comes after the end of the patience, is still not timed.
 - **Memory** comes first, for the trial as well: a way that works in more than both the way by the
   rules and the kernels is not tried, nor taken out of wisdom. The images between the kernels count
   up to the larger of input and output; 1 % more is allowed, or 2 MiB on a card and 32 MiB on a
   processor. The kernels' own transforms are timed only where the arrays of that trial, a new
   input or a copy of one with gaps, the output and what is known of the work between, are no more
   than the output of the call and that limit: they would be on the images of all coils (2.3 GiB in
-  the first call for a kernel that keeps 0.4). What a kernel works in by itself is not known and not
-  counted, so this is no bound on the peak. Where no way is within the limit, the one that works in
+  the first call for a kernel that keeps 0.4). What a kernel works in by itself is not in these
+  counts. On a card it is read after a run, and counted, where that lets in a way that the score has
+  in front of all others; elsewhere it stays unknown, so this is no bound on the peak. Where no way is within the limit, the one that works in
   the least runs, and `told` says `memory`. So
   launches side by side, 6 to 15 % faster on the A40 for 4 to 6 times the memory, do not win by
   that alone.
-- On a card the kernels and three ways are timed: the one by the rules, the best by the score, and
-  the best that goes through the volume in another manner (`planes`, `launches`, `images`). On an
-  A40 those hold one within 5 % of the best in 120 of 122 products (issue 412).
+- On a card the kernels and up to four ways are timed: the one by the rules, the best by the score,
+  the best that goes through the volume in another manner (`planes`, `launches`, `images`), and the
+  best of the plans that none of those has. Replayed on recorded A40 times, those hold one within
+  5 % of the best in 223 of 225 products (issue 412).
 - The **trial** runs each way once, then the best four in turns (`_choices.pick`), and ends
   after two seconds with what it has. Of ways within a twentieth the leanest in memory wins.
 - Without a trial (wisdom off, a product that takes too long) the way by the rules runs, on a
   card the kernels where all are there.
+  The other ways are then not listed: 0.1 s for a 3-D product with turned axes.
 - On a processor a normal operator can also go a few places at a time (`_places.alone`). That
   is compared with the winner in the same manner.
+- **A solver on a processor** runs the passes a few places at a time too, with its own sums on the
+  same places while they are in the cache. `Composed.by_places` writes the product down for one
+  place, and says which arrays move with the place and which stay (`mrlang_lines_any_places`).
+  It is legal where no pass changes the places. A product whose axes were turned for a solve and that
+  has no compiled kernel runs this way, not coil slab by coil slab through whole images.
 
 `_composed.told(op, device)` tells the candidates, what is known of each, the times, what was
 taken and why. `_composed.force(op, device, name)` takes one by hand; wisdom is neither asked

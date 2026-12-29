@@ -271,17 +271,22 @@ def _scattered(step, held: list) -> tuple[list[int], int] | None:
     return words + _call.blank(step.op.oshape), len(words)
 
 
+def _gathers(w: Scattered, at: int) -> Gather:
+    """What brings ``w``, the argument from number ``at`` on, into order."""
+    v, pair = w.view, int(not w.view.is_complex())
+    size = v.element_size()
+    found = Gather(at, v.dim() - pair, size * (1 + pair), size, v.dim())
+    if w.times is not None:
+        found.times = w.times.data_ptr()
+        found.by[: v.dim() - pair - 1] = w.times.stride()
+    return found
+
+
 def _gather(step) -> Gather:
     at = 3 + 2 * len(step.op.ishape)
     for w in step.weights:
         if isinstance(w, Scattered):
-            v, pair = w.view, int(not w.view.is_complex())
-            size = v.element_size()
-            found = Gather(at, v.dim() - pair, size * (1 + pair), size, v.dim())
-            if w.times is not None:
-                found.times = w.times.data_ptr()
-                found.by[: v.dim() - pair - 1] = w.times.stride()
-            return found
+            return _gathers(w, at)
         w = resolved(w)
         at += 3 + 2 * w.dim() if isinstance(w, torch.Tensor) else 1
     raise AssertionError("no scattered weight")
@@ -416,7 +421,11 @@ class Program:
                 return
         apart = _apply._parts(op, self.device, self.pool.dtype) is not None
         split = None if apart else _stream.find_split(op)
-        if split is not None and not _stream.choose(split, self.device).whole:
+        if split is not None:  # passes hold little by themselves, as outside a solver
+            passes = _composed.chosen(op, self.device, self.pool.dtype)
+            if passes is not None:
+                split = _composed.allowed(op, passes, self.device)
+        if split is not None and not _stream.whole(split, self.device):
             self._through(op, x, y, "runs in slabs")
             return
         plan = _apply._plan(op, self.device, self.pool.dtype)
@@ -452,7 +461,17 @@ class Program:
             _apply._check_precision(op, self.pool.dtype)
             if (called := getattr(op, "called", None)) is not None:
                 fn, words, slot = called  # passes on a processor
+                apart = op.by_places()
+                gathered = None
+                if apart is not None:
+                    fn, words, slot, moves, gathered, _ = apart
+                if gathered is not None:
+                    gather = _gathers(gathered, len(words))
+                    words = [*words, *_call.memref(gathered.view)]
+                    moves = moves + [0] * (len(words) - len(moves))
                 self.call(ctypes.cast(fn, ctypes.c_void_p), words, slot, x, y, keep=op)
+                if apart is not None:
+                    self._each(op.ishape, moves, None if gathered is None else gather)
                 tune = self._tune and ctypes.cast(self._tune, ctypes.c_void_p)
                 self.steps[-1].tune = tune
                 return
@@ -616,13 +635,15 @@ class Program:
         """Has the kernel just added run a place at a time, where it can."""
         if moves is None:
             return
-        shape = step.op.ishape
+        self._each(step.op.ishape, moves, _gather(step) if scattered else None)
+
+    def _each(self, shape, moves: list[int], gather: Gather | None) -> None:
         last = self.steps[-1]
         last.moves = (ctypes.c_int64 * len(moves))(*moves)
         last.shape = (ctypes.c_int64 * len(shape))(*shape)
         last.rank = len(shape)
-        if scattered:
-            last.gather = ctypes.pointer(_gather(step))
+        if gather is not None:
+            last.gather = ctypes.pointer(gather)
 
     def call(
         self, fn, words: list[int], slot: int, x: int, y: int, keep=None, plain=None

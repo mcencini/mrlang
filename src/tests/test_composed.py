@@ -798,6 +798,7 @@ def test_the_trial_may_take_any_way(monkeypatch):
 
     monkeypatch.setattr(_choices, "pick", take)
     monkeypatch.setattr(_choices, "remembered", lambda *case: None)
+    monkeypatch.setattr(_choices, "tries", lambda: True)
     op = normal()
     op(x)
     every = max(offered)[1]
