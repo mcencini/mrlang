@@ -1662,7 +1662,7 @@ struct Any {
 
 		const compose::Pass& inner = part.passes[which + C];
 
-		if ((compose::Pass::INNER != inner.kind) || ((size_t)inner.count != C) || (!inner.matrices.empty() && ((size_t)inner.rows != C)) || (!inner.matrices.empty() && (nullptr != inner.matrices[0].blend.data)))
+		if ((compose::Pass::INNER != inner.kind) || ((size_t)inner.count != C) || ((1 == inner.matrices.size()) && ((size_t)inner.rows != C)) || (!inner.matrices.empty() && (nullptr != inner.matrices[0].blend.data)))
 			return 0;
 
 		const compose::Pass mid = strip.any() ? compose::cut(inner, strip) : inner;
