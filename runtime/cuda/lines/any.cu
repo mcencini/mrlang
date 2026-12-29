@@ -1711,7 +1711,7 @@ struct Any {
 				}
 
 				constexpr int AX = decltype(line)::axis;
-				Weighing weights{ middle, {}, { 1.f, 0.f }, 0 }, others = weights;	/* the scale is the store's */
+				Weighing weights{ middle, Divisor(), { 1.f, 0.f }, 0 }, others = weights;	/* the scale is the store's */
 
 				others.w = beyond;
 
@@ -1751,7 +1751,7 @@ struct Any {
 				if ((1 == middle.n) && (compose::PHASES == middle.f0.kind))
 					return rows(Moving(middle.f0), Moving(middle.f0));
 
-				return rows(Weighing{ middle, {}, { 1.f, 0.f }, 0 }, Weighing{ beyond, {}, { 1.f, 0.f }, 0 });
+				return rows(Weighing{ middle, Divisor(), { 1.f, 0.f }, 0 }, Weighing{ beyond, Divisor(), { 1.f, 0.f }, 0 });
 #endif
 			}
 
