@@ -5,6 +5,7 @@ import ctypes
 import json
 import math
 import threading
+import warnings
 import weakref
 
 import card_on_host
@@ -1007,8 +1008,33 @@ def test_a_source_without_a_derivative_is_named(device):
 
 def test_a_branch_that_was_cut_shows_in_linearity(device):
     y = Noisy(torch.ones(3, 4), 0.1)
-    assert max(covariance(lambda a: a + a.detach(), y).linearity) > 0.5
-    assert max(covariance(lambda a: a + a, y).linearity) < 1e-5
+    with pytest.warns(UserWarning, match="not that of the program"):
+        found = covariance(lambda a: a + a.detach(), y)
+    assert max(found.linearity) > 0.5 and max(found.derivative) > 0.5
+    found = covariance(lambda a: a + a, y)
+    assert max(found.linearity) < 1e-5 and found.derivative is None
+
+
+def test_a_solver_that_stops_early_is_told_from_noise_that_is_too_large():
+    """Both are far from linear.  Eight times less noise repairs one of them."""
+    A, y = smooth_scan()
+
+    def early(y):
+        return mr.cg(A.N, A.H(y), lam=0.001, iters=2)
+
+    with pytest.warns(UserWarning, match="stops before its end"):
+        found = covariance(early, Noisy(y, 1e-3), probes=10)
+    assert min(found.derivative) > 0.8 * min(found.linearity)
+
+    def bent(y):
+        return mr.cg(A.N, A.H(y), lam=0.001, iters=60).abs().pow(3)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        found = covariance(bent, Noisy(y, 0.3), probes=10)
+        exact = covariance(bent, Noisy(y, 1e-3), probes=10)
+    assert found.linearity[0] > 0.1 and found.derivative[0] < 0.05
+    assert exact.linearity[0] < 0.05
 
 
 @pytest.mark.parametrize("n", [1, 2, 3, 6, 7, 20, 21, 300])
