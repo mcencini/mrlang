@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import functools
+import hashlib
 import importlib.metadata
 import importlib.util
 import os
@@ -122,6 +123,30 @@ def card_libraries() -> list[pathlib.Path]:
         found.discard(library)  # an old one, where a new one cannot be written
         found |= {p for p in [_packed.unpacked(library)] if p.is_file()}
     return sorted(found)
+
+
+@functools.cache
+def identity(kind: str) -> str:
+    """What the libraries for a kind of device are, in a few letters: another build has
+    others, and what was timed with it is not looked at again (``_choices``).  Read from
+    their sizes and both ends, as the exact lengths of the code and of the kernels of a
+    card (packed in there) stand at one of them: all of it would be a gigabyte."""
+    if kind == "cuda":
+        found = card_libraries()
+        if "MRLANG_LINES_LIBRARY" in os.environ:
+            found.append(pathlib.Path(os.environ["MRLANG_LINES_LIBRARY"]))
+    else:
+        end = leveled(pathlib.Path(f"_cpu{_SUFFIX}"), cpu_level()).name
+        here = {p.name.removesuffix(".xz") for p in _KERNEL_DIR.glob("*_cpu*")}
+        found = [_packed.unpacked(_KERNEL_DIR / n) for n in here if n.endswith(end)]
+    made = hashlib.sha256()
+    for path in sorted(found):
+        with path.open("rb") as file:
+            made.update(f"{path.name} {path.stat().st_size} ".encode())
+            made.update(file.read(4096))
+            file.seek(max(0, path.stat().st_size - 4096))
+            made.update(file.read())
+    return made.hexdigest()[:16]
 
 
 def card_hint(kind: str) -> str:
