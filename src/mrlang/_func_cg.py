@@ -33,12 +33,40 @@ def transformed(normal, b, lam, *, iters, tol, check, precond):
         raise NotImplementedError(
             "torch.func CG requires a fixed linear preconditioner"
         )
+    if not math.isfinite(tol) or tol < 0:
+        raise ValueError("torch.func CG requires a finite nonnegative tolerance")
     evaluate, weights = _weighted_normal(normal)
     if live(normal) and not weights:
         raise NotImplementedError("unsupported trainable normal in torch.func CG")
     return _Solve.apply(
         b, lam, normal, evaluate, (iters, tol, check, precond), *weights
     )
+
+
+def _check_residual(normal, b, x, shift, tol):
+    """Check the original equation independently for each leading image."""
+    limit = max(float(tol), 32 * torch.finfo(b.dtype).eps)
+    size = math.prod(normal.ishape)
+    for rhs, solution in zip(b.reshape(-1, size), x.reshape(-1, size), strict=True):
+        applied = normal(solution.reshape(normal.ishape))
+        # Keep one extra residual buffer and accumulate norms in double.
+        residual = torch.add(applied.flatten(), solution, alpha=shift)
+        residual.sub_(rhs)
+        del applied
+        error = torch.linalg.vector_norm(
+            residual, dtype=torch.complex128 if residual.is_complex() else torch.float64
+        )
+        scale = torch.linalg.vector_norm(
+            rhs, dtype=torch.complex128 if rhs.is_complex() else torch.float64
+        )
+        del residual
+        if not (
+            torch.isfinite(error) and torch.isfinite(scale) and error <= limit * scale
+        ):
+            raise RuntimeError(
+                "torch.func CG failed the residual check for an implicit solve. "
+                "Increase iters or use cg_steps for finite iterations."
+            )
 
 
 class _Solve(torch.autograd.Function):
@@ -66,7 +94,7 @@ class _Solve(torch.autograd.Function):
         if not 0 < value < math.inf:
             raise NotImplementedError("torch.func CG requires a positive shift")
         with outside_transforms():
-            return cg(
+            x = cg(
                 normal,
                 b,
                 lam=value,
@@ -75,6 +103,8 @@ class _Solve(torch.autograd.Function):
                 check=check,
                 precond=precond,
             )
+            _check_residual(normal, b, x, value, tol)
+            return x
 
     @staticmethod
     def vmap(info, in_dims, b, shift, normal, evaluate, settings, *weights):

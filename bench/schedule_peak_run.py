@@ -1,11 +1,11 @@
-"""Reconstruct the matched +240 MiB development pair. Default to CPU audit."""
+"""Reconstruct the +240 MiB development pairs. Default to CPU audit."""
 
 import argparse
 import gzip
 import json
 import os
 
-from bench.schedule_peak_pairs import compare, plans, replay
+from bench.schedule_peak_pairs import compare, plans, predecessor, replay
 from bench.schedule_peak_report import report
 from bench.schedule_process_meter import process_meter
 
@@ -20,16 +20,57 @@ def event_from(first, second):
     return matches[0]
 
 
+def slices_from(first, second):
+    """Find the unmatched images plan and a same-work peer in #448 alone."""
+    old = plans(first, "#440 256")
+    new = plans(second, "#448 256 part")
+    matches = []
+    for (identity, name, work), target in new.items():
+        case, run, label = json.loads(identity)
+        if (
+            label != "slices, basis of 4"
+            or case["way"] != "N"
+            or (identity, name, work) in old
+        ):
+            continue
+        peers = [
+            (r["peak"], n)
+            for (key, n, w), r in new.items()
+            if key == identity
+            and work == w
+            and name != n
+            and n.rsplit(" / ", 1)[0] == name.rsplit(" / ", 1)[0]
+        ]
+        if peers:
+            peak, peer = min(peers)
+            if target["peak"] - peak == 240 << 20:
+                matches.append(
+                    dict(
+                        case=case,
+                        run=run,
+                        label=label,
+                        name=name,
+                        work=work,
+                        peer=dict(name=peer, peak=peak, build=target["build"]),
+                        second=target,
+                    )
+                )
+    if len(matches) != 1:
+        raise ValueError("expected one unmatched slices event")
+    return matches[0]
+
+
 def prepare(event, groups, device, lattice, ways):
     case = event["case"]
+    group = "fourier" if "peer" in event else "alike"
     if (case["group"], case["size"], case["coils"], case["way"]) != (
-        "alike",
+        group,
         256,
         8,
         "N",
     ):
         raise ValueError("expected the 256 development normal")
-    for j, entry in enumerate(groups.alike(256, 8, lambda t: t.to(device))):
+    for j, entry in enumerate(getattr(groups, group)(256, 8, lambda t: t.to(device))):
         if j == case["ordinal"]:
             label, encoding, directions = entry
             break
@@ -39,12 +80,11 @@ def prepare(event, groups, device, lattice, ways):
         raise ValueError("development case changed")
     op = encoding.N
     short = lattice.stand_in(op, device)
-    if short is op:
-        raise ValueError("short form unavailable")
-    made = ways({"short": short, "given": op}, device).made
+    forms = {"given": op} if short is op else {"short": short, "given": op}
+    made = ways(forms, device).made
     target = event["name"]
-    previous = event["first"]["previous"]
-    if previous != event["second"]["previous"] or not {target, previous} <= made.keys():
+    previous = predecessor(event)
+    if not {target, previous} <= made.keys():
         raise ValueError("missing matched plans")
     if 8 * made[target].work != event["work"]:
         raise ValueError("target workspace changed")
@@ -83,9 +123,12 @@ def main():
     parser.add_argument(
         "--measure", action="store_true", help="run on an isolated development A40"
     )
+    parser.add_argument(
+        "--slices", action="store_true", help="unmatched slices event within #448"
+    )
     args = parser.parse_args()
     with gzip.open(args.first) as f, gzip.open(args.second) as g:
-        event = event_from(f.read(), g.read())
+        event = (slices_from if args.slices else event_from)(f.read(), g.read())
     result = measure(event) if args.measure else {}
     print(json.dumps(dict(event=event, **result), allow_nan=False))
 

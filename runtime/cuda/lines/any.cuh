@@ -15,6 +15,9 @@
 
 #include "lines.cuh"
 #include "cube.cuh"
+#ifdef __CUDACC__
+#include "turned.cuh"
+#endif
 #include "../../common/compose.h"
 #include "../../common/score.h"
 
@@ -1959,6 +1962,26 @@ struct Answer {
 	MRLANG_DEVICE Ending end(unsigned coil, unsigned coils) const { return { last, q, (nullptr != last.p) && (coil + 1 == coils) }; }
 	template <class Op>
 	MRLANG_DEVICE Finishing<Op> in(const Op& op, unsigned coil, unsigned coils) const { return { op, end(coil, coils) }; }
+};
+
+/* What goes back to the answer from where it was turned (turned.cuh): added to what is there, or
+ * not, and with a solver's sums. */
+struct Returned {
+
+	Answer answer;
+	unsigned adds;
+	static constexpr bool SUMS = true;
+
+	MRLANG_DEVICE double store(cplx* to, cplx v) const
+	{
+		v = (0 != adds) ? cadd(*to, v) : v;
+
+		const double sum = answer.end(0, 1)(to, v);
+
+		*to = v;
+		return sum;
+	}
+	MRLANG_DEVICE void total(double sum, double* room, size_t block, unsigned tid, unsigned nthreads) const { answer.end(0, 1).total(sum, room, block, tid, nthreads); }
 };
 
 /* The same, and what a block keeps from coil to coil (`Keeper`): where it lies, in bytes. */

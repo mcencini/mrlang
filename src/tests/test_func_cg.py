@@ -224,3 +224,42 @@ def test_coupled_shift_hessian():
     ref = torch.autograd.functional.hessian(dense, shifts.double())
     got = torch.func.hessian(coupled)(shifts)
     torch.testing.assert_close(got, ref.float(), atol=5e-5, rtol=3e-4)
+
+
+@pytest.mark.parametrize("stage", ["primal", "tangent", "adjoint", "leading"])
+def test_unconverged_implicit_solve(stage):
+    n = mr.Diagonal(torch.tensor([1.0, 2.0, 4.0])).N
+    exact = torch.tensor([1.0, 0.0, 0.0], dtype=torch.complex64)
+    mixed = torch.ones_like(exact)
+
+    def solve(r):
+        return mr.cg(n, r, lam=0.5, iters=1, check=1)
+
+    # A single eigenvector converges in one iteration. Other directions
+    # still require their own convergence checks.
+    with pytest.raises(RuntimeError, match="residual check"):
+        if stage == "adjoint":
+            _, pull = torch.func.vjp(solve, exact)
+            pull(mixed)
+        else:
+            b = {
+                "primal": mixed,
+                "tangent": exact,
+                "leading": torch.stack((1e6 * exact, mixed)),
+            }[stage]
+            torch.func.jvp(solve, (b,), (mixed.expand_as(b),))
+
+
+def test_zero_residual():
+    n = mr.Diagonal(torch.ones(3)).N
+    zero = torch.zeros(3, dtype=torch.complex64)
+    x, dx = torch.func.jvp(lambda r: mr.cg(n, r, lam=1.0), (zero,), (zero,))
+    assert torch.equal(x, zero) and torch.equal(dx, zero)
+
+
+@pytest.mark.parametrize("tol", [-1.0, float("nan"), float("inf")])
+def test_bad_tolerance(tol):
+    b = cplx(6, seed=30)
+    n = mr.Diagonal(b).N
+    with pytest.raises(ValueError, match="finite nonnegative"):
+        torch.func.jvp(lambda r: mr.cg(n, r, lam=0.8, tol=tol), (b,), (b,))

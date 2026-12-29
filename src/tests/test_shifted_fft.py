@@ -110,6 +110,7 @@ def test_output_fft_preserves_mix_blocks():
 def test_output_fft_never_cancels_through_sampling_or_bypasses_map_guards():
     b = torch.ones(8, dtype=torch.complex64)
     maps = torch.ones(2, 8, dtype=torch.complex64)
+    maps[0, 1] = 1j
     f = mr.FFT(maps.shape, axes=-1)
     mask = mr.Sampling(torch.arange(8).float() % 2, maps.shape)
     for a in (
@@ -149,7 +150,9 @@ def test_constant_fourier_magnitude_can_vary_per_coil_and_frame(inverse):
 
 def test_weighted_coil_guards_check_every_fft_axis_exactly():
     b = torch.ones(2, 4, dtype=torch.complex64)
-    coils = mr.Coils(torch.ones(2, 2, 4), b.shape)
+    maps = torch.ones(2, 2, 4)
+    maps[1, 0, 0] = -1
+    coils = mr.Coils(maps, b.shape)
     f = mr.FFT(coils.oshape, axes=(-2, -1))
     w = torch.ones(b.shape)
     for pos in [(0, 1), (1, 0)]:
@@ -166,3 +169,49 @@ def test_weighted_coil_guards_check_every_fft_axis_exactly():
     ):
         with pytest.raises(ValueError):
             _shifted.solve(mask @ f @ coils, b, method="direct", lam=0.5)
+
+
+@pytest.mark.parametrize("inverse", [False, True])
+@pytest.mark.parametrize("split", [False, True])
+def test_partial_sampling_against_dense(inverse, split):
+    shape = (3, 5)
+    gen = torch.Generator().manual_seed(259)
+    # Maps vary along the fully sampled axis, weights along the other.
+    maps = torch.randn((2, 3 if split else 1, 1), dtype=torch.complex64, generator=gen)
+    weights = torch.tensor([[1.0, 0.0, -1.0, 0.0, 0.0], [0.0, 2.0, 1.0, 0.0, 1.0]])[
+        :, None
+    ]
+    if not split:
+        weights = weights * torch.tensor([1.0, 0.0, 1.0])[:, None]
+    coils = mr.Coils(maps, shape)
+    f = mr.FFT(coils.oshape, axes=(1, 2), inverse=inverse)
+    a = mr.Sampling(weights, coils.oshape) @ f @ coils
+    b = torch.randn(shape, dtype=torch.complex64, generator=gen)
+    result = _shifted.solve(a, b, method="auto", lam=0.5)
+    assert result.method == "fft_diagonal" and "constant coil" in result.reason
+    transform = torch.fft.ifftn if inverse else torch.fft.fftn
+    basis = torch.eye(b.numel(), dtype=torch.complex128).reshape(-1, 1, *shape)
+    dims = (-2, -1)
+    raw = torch.fft.ifftshift(basis * maps, dim=dims)
+    encoded = torch.fft.fftshift(transform(raw, dim=dims, norm="ortho"), dim=dims)
+    dense = (weights * encoded).flatten(1).mT
+    want = torch.linalg.solve(
+        dense.mH @ dense + 0.5 * torch.eye(b.numel()), b.cdouble().flatten()
+    )
+    torch.testing.assert_close(
+        result.x, want.cfloat().view(shape), rtol=3e-6, atol=2e-6
+    )
+
+    if split and not inverse:
+        pinned = _shifted.solve(a, b, method="auto", lam=0.5, iters=50)
+        assert pinned.method == "cg"
+        torch.testing.assert_close(pinned.x, result.x, rtol=2e-5, atol=2e-5)
+
+
+def test_coil_axis_cannot_move_to_input():
+    b = torch.ones(4, dtype=torch.complex64)
+    coils = mr.Coils(torch.ones(2, 4), b.shape)
+    f = mr.FFT(coils.oshape, axes=0)
+    weights = mr.Diagonal(torch.tensor([[0.0], [1.0]]), coils.oshape)
+    with pytest.raises(ValueError, match="coil axis"):
+        _shifted.solve(weights @ f @ coils, b, method="auto", lam=0.5)

@@ -41,23 +41,40 @@ def _unitary_fft(transform):
     return type(forward) is FFT and transform._unitary()[2:] == (True, True)
 
 
-def _coil_gain(mask, transform):
-    """Prove D* D is constant along every transformed axis, exactly."""
+def _weighted_coils(mask, transform, coils):
+    """Cancel each FFT axis through D* D or move it through C."""
     _structure(mask)
+    _structure(coils)
     w = _once(as_given(mask).expand(mask.oshape))
     if w.is_complex() or not bool(torch.isfinite(w).all()):
         raise ValueError("need finite real Fourier weights")
-    axes = transform.op.axes if type(transform) is _Adjoint else transform.axes
+    inverse = type(transform) is _Adjoint
+    forward = transform.op if inverse else transform
     gain = w.abs()
-    for axis in axes:
-        if gain.size(axis) > 1:
-            first = gain.narrow(axis, 0, 1)
-            if not torch.equal(gain, first.expand_as(gain)):
-                raise ValueError("varying magnitude along an FFT axis")
+    maps = _once(as_given(coils).expand(coils.oshape))
+    axes = []
+    for axis in forward.axes:
+        if gain.size(axis) == 1:
+            continue
+        first = gain.narrow(axis, 0, 1)
+        if torch.equal(gain, first.expand_as(gain)):
             gain = first
+            continue
+        # F C = C F_image requires constant complex maps, including phase.
+        # The leading coil axis has no counterpart in the input image.
+        if axis == 0:
+            raise ValueError("varying magnitude along the transformed coil axis")
+        if not torch.equal(maps, maps.narrow(axis, 0, 1).expand_as(maps)):
+            raise ValueError("varying magnitude and coil maps along an FFT axis")
+        axes.append(axis - 1)
     if gain.numel() < w.numel():
         gain = gain.clone()
-    return gain.expand(mask.oshape[0], *gain.shape[1:])
+    change = (
+        FFT(coils.ishape, axes, inverse=inverse, centred=forward.centered)
+        if axes
+        else None
+    )
+    return coils, change, gain.expand(mask.oshape[0], *gain.shape[1:])
 
 
 def _coordinates(a):
@@ -78,7 +95,7 @@ def _coordinates(a):
                 and type(coils) is Coils
                 and _unitary_fft(transform)
             ):
-                return coils, None, _coil_gain(mask, transform)
+                return _weighted_coils(mask, transform, coils)
     return a, None, None
 
 
@@ -239,6 +256,8 @@ def solve(
             x = _diagonal.shifted(local, rhs, lam=lam, gain=gain)
         if transform is not None:
             chosen, reason = "fft_" + chosen, reason + " in Fourier coordinates"
+            if gain is not None:
+                reason += " with constant coil maps on retained FFT axes"
             x = transform.H(x)
         elif gain is not None:
             reason += " with constant-magnitude weights along FFT axes"
