@@ -1,6 +1,7 @@
 """Weights written into in place: every operator goes on with the new ones."""
 
 import copy
+import functools
 import gc
 import pickle
 import weakref
@@ -344,3 +345,80 @@ def test_nothing_is_made_again_without_need():
     kept = dict(G._kept)
     G(noise(*N))
     assert A.N is G and G._kept["ready"] is kept["ready"]
+
+
+HALVES = {"devices": ["cpu", "cpu"]}
+
+
+@pytest.mark.parametrize("learned", [False, True])
+@pytest.mark.parametrize("form", ["operator", "function", "divided"])
+def test_an_encoding_in_parts(form, learned):
+    w = noise(4, *N, seed=1).requires_grad_(learned)
+    mask, x = torch.ones(N), noise(*N, seed=2)
+    given = {"mask": mask}
+    more = {}
+    if form == "divided":  # the function of A^H A in two halves
+        given, more = {"traj": spokes()}, {"low_memory": True}
+    whole = mr.Sense(w, **given)
+    if form != "operator":
+
+        def whole(part):
+            return mr.Sense(part(w), **{k: part.whole(t) for k, t in given.items()})
+
+    A = mr.distribute(whole, **HALVES, **more)
+    H, normal = A.H, A.N
+    with torch.no_grad():
+        y = A(x)
+        H(y), normal(x)
+        for s in (5, 6):
+            w.copy_(noise(4, *N, seed=s))
+            B = mr.Sense(w.detach().clone(), **given)
+            for _ in range(2):
+                close(normal(x), A.N(x))
+                close(A(x), B(x))
+                close(H(y), B.H(y))
+                assert (A.N(x) - B.N(x)).norm() < 2e-3 * B.N(x).norm()
+
+
+def test_an_encoding_in_parts_whose_maps_are_gone():
+    """The parts do not keep the whole, nor the old numbers after a write."""
+    n = 96, 96  # more than any recipe keeps
+    w = noise(4, *n, seed=1)
+    A = mr.distribute(mr.Sense(w, mask=torch.ones(n)), **HALVES)
+    x = noise(*n, seed=2)
+    A.N(x)
+    gone, same = weakref.ref(w), w.detach()
+    del w
+    gc.collect()
+    assert gone() is None
+    same.mul_(2)
+    with pytest.raises(RuntimeError, match="make the operator anew"):
+        A.N(x)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64, torch.bool])
+@pytest.mark.parametrize("prior", [mr.priors.L1, mr.priors.TotalVariation])
+def test_factors_of_a_weight(prior, dtype):
+    """``where`` of a prior, read as it is or in another type."""
+    A, b = mr.Sampling(torch.ones(N), N), noise(*N, seed=3)
+    one = prior is mr.priors.L1
+    make = prior if one else functools.partial(prior, (0, 1))
+    where = (torch.rand(N) > 0.3).to(dtype)
+    p = make(0.3, where=where)
+
+    def images(p):
+        return (
+            mr.admm(A.N, b, p, iters=6),
+            mr.fista(A.N, b, p, iters=6, step=0.9) if one else b,
+        )
+
+    before = images(p)
+    where.copy_(torch.rand(N) > 0.7)
+    after, want = images(p), images(make(0.3, where=where.clone()))
+    for a, w in zip(after, want, strict=True):
+        close(a, w)
+    assert (before[0] - after[0]).norm() > 1e-3 * before[0].norm()
+    if dtype != torch.bool:
+        where.fill_(2)
+        with pytest.raises(ValueError, match="factors from 0 to 1"):
+            images(p)
