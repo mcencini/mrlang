@@ -142,3 +142,24 @@ before the second snapshot. An allocation trace is still needed for
 ownership of short-lived peaks. The process split was tested with
 simulated counters, including three distinct sources of the same apparent
 240 MiB increase. No historical reading was reclassified.
+
+## Preparing the matched 240 MiB pair
+
+From the repository root, extract the two development exports and check the
+event on CPU. This reads the pinned archives without preparing any operator.
+
+```sh
+git show a7a5eec6:bench/schedule_data/schedules-256.jsonl.gz > first.gz
+git show a7a5eec6:bench/schedule_data/schedules-256-chosen.jsonl.gz > second.gz
+python -m bench.schedule_peak_run first.gz second.gz
+```
+
+For the separate isolated A40 measurement only, add `--measure` in a fresh
+process with wisdom disabled and one visible A40. Save standard output as
+JSON. The runner constructs the original development group, checks its
+ordinal, label, two plan names and target workspace, and compares against
+the handwritten result. A renamed or missing plan stops the run. The report
+contains the current native build identifier, all 18 observations, and
+three paired differences. These are measurements of the current build.
+Even unchanged plan names and workspace sizes cannot identify a historical
+allocation without its original counters.
