@@ -1167,7 +1167,7 @@ class Mix(_Weighted):
     ``weights`` is ``(n (n + 1) / 2, *trailing)``, entry ``(i, j)`` with
     ``i <= j`` at ``i + j (j + 1) / 2`` (BART's ``upper_triag_idx``), and the
     lower triangle is read as the conjugate.  :func:`pack_upper` makes one.
-    Trainable dense triangles require a real diagonal. Its gradient is real,
+    Trainable triangles require a real diagonal. Its gradient is real,
     and each upper entry also receives the conjugated lower contribution.
 
     ``places``, with a packed matrix, keeps it only where it is not zero:
@@ -1214,6 +1214,8 @@ class Mix(_Weighted):
             )
             if int(last.max()) >= weights.shape[1]:
                 raise ValueError("a place lies past the entries that are kept")
+            if recorded(weights) and not weights.shape[1]:
+                raise ValueError("a trainable packed matrix needs a stored column")
             self.places = places.contiguous()
         self.runs = bool(runs)
         self.axis = axis % rank
@@ -1257,12 +1259,7 @@ class Mix(_Weighted):
                 storage
                 or (torch.complex64 if weights.dtype.is_complex else torch.float32)
             )
-        if (
-            self.packed
-            and self.places is None
-            and weights.is_complex()
-            and recorded(weights)
-        ):
+        if self.packed and weights.is_complex() and recorded(weights):
             i = torch.arange(n, device=weights.device)
             diagonal = weights[i + i * (i + 1) // 2]
             primal, tangent = torch.autograd.forward_ad.unpack_dual(diagonal)
@@ -1284,11 +1281,20 @@ class Mix(_Weighted):
         return self.packed
 
     def _apply_live(self, x: torch.Tensor, adjoint: bool) -> torch.Tensor:
-        if self.places is not None:
-            raise NotImplementedError("only dense packed matrices are differentiated")
         return self._weighted(x, adjoint, self._live)
 
     def _weighted(self, x, adjoint, w):
+        if self.places is not None:
+            # Gather only on the derivative path. Repeated locations share
+            # gradients, and absent locations have no edge to column zero.
+            at = self.places.to(device=w.device, dtype=torch.long)
+            if self.runs:
+                start = at[..., 1:] & 0xFFFF
+                length = at[..., 1:] >> 16
+                n = self.ishape[-1]
+                offset = (torch.arange(n, device=w.device) - start) % n
+                at = torch.where(offset < length, at[..., :1] + offset, -1)
+            w = torch.where(at >= 0, w[:, at.clamp_min(0)], 0)
         if self.packed:
             # One learned value per symmetric pair. Indexing sums the two
             # partials in backward and counts each diagonal exactly once.

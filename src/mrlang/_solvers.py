@@ -151,9 +151,9 @@ def cg(
     derivatives in ``b`` and ``lam`` are available for fixed linear operators.
     For complex images on the solve device, this also covers learned
     full-precision Multiply, Diagonal, Coils, Matrices and Mix weights in
-    recorded sums and products. Packed Mix requires a dense triangle with
-    a real diagonal and expands it for differentiation. Leading batch axes
-    share the weights.
+    recorded sums and products. Packed Mix requires a real diagonal and
+    expands stored locations and triangles for differentiation. Leading
+    batch axes share the weights.
     Recording the gradient keeps intermediate factor images for every entry.
     These derivatives assume converged solves. Other trainable operators,
     callable normals and unshifted systems support first derivatives only.
@@ -324,10 +324,7 @@ def _weighted_normal(normal):
             return None
         adjoint = isinstance(op, _Adjoint)
         factor = op.op if adjoint else op
-        if type(factor) is Mix:
-            if factor.places is not None:
-                return None
-        elif type(factor) is not Matrices and (
+        if type(factor) not in (Matrices, Mix) and (
             type(factor) not in (Multiply, Diagonal, Coils) or factor.pairs
         ):
             return None

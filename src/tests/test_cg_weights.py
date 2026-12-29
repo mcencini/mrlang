@@ -244,3 +244,59 @@ def test_packed_hermitian_diagonal_contract():
             mr.Mix(fw.make_dual(w, d + 1j), (2,), packed=True)
     with pytest.raises(ValueError, match="real diagonal"):
         mr.Mix((w + 1j).requires_grad_(), (2,), packed=True)
+
+
+@pytest.mark.parametrize("runs", [False, True])
+def test_packed_locations_mixed_curvature(runs):
+    from mrlang._linop import run_places
+
+    # A wrapping run in the first row. The explicit-table variant reuses
+    # a column and has a negative sentinel other than -1.
+    at = [[1, -1, -1, 0], [-1, 2, 3, -1]]
+    if runs:
+        table = run_places(torch.tensor([3, 1]), torch.tensor([2, 2]))
+    else:
+        at[0][1] = -3
+        at[1][1] = 0
+        table = torch.tensor(at, dtype=torch.int32)
+    w = cplx(3, 4, seed=91) / 3
+    w.imag[[0, 2]] = 0
+    b = cplx(2, 2, 4, seed=92)
+    dw = cplx(3, 4, seed=93)
+    dw.imag[[0, 2]] = 0
+
+    def products(p, rhs, dense):
+        p.requires_grad_()
+        rhs.requires_grad_()
+        if dense:
+            a, u, d = p
+            mats = (
+                torch.stack((a.real, u, u.conj(), d.real))
+                .reshape(2, 2, 4)
+                .movedim(-1, 0)
+            )
+            zero = torch.zeros_like(mats[0])
+            m = torch.stack([mats[j] if j >= 0 else zero for line in at for j in line])
+            K = m @ m + torch.eye(2, dtype=m.dtype)
+            x = (
+                torch.linalg.solve(K, rhs.reshape(2, -1).T.unsqueeze(-1))
+                .squeeze(-1)
+                .T.reshape_as(rhs)
+            )
+        else:
+            A = mr.Mix(p, rhs.shape, packed=True, places=table, runs=runs)
+            x = mr.cg(A.N, rhs, lam=1.0, iters=50, check=1, tol=1e-7)
+        g = torch.autograd.grad(x.abs().square().mean(), p, create_graph=True)[0]
+        return x, g, *torch.autograd.grad((g.conj() * dw).real.sum(), (p, rhs))
+
+    want = products(w.cdouble(), b.cdouble(), True)
+    got = products(w, b, False)
+    for result, ref in zip(got, want, strict=True):
+        torch.testing.assert_close(result, ref.to(result), atol=2e-5, rtol=2e-4)
+
+
+def test_trainable_empty_location_table():
+    w = torch.empty(3, 0, requires_grad=True)
+    table = torch.full((4,), -1, dtype=torch.int32)
+    with pytest.raises(ValueError, match="stored column"):
+        mr.Mix(w, (2, 4), packed=True, places=table)
