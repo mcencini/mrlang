@@ -99,7 +99,9 @@ def _step(op: LinearOperator, device: torch.device, dtype: torch.dtype) -> Step 
             return "lines"
 
         def runs():
-            x = torch.ones(op.ishape, dtype=dtype, device=device)
+            x = _choices.example(op.ishape, dtype, device)
+            if x is None:
+                return None
 
             def applied(fn, op=op, weights=weights):
                 held: list = []
@@ -643,7 +645,12 @@ def _run(
 
         if (y := _places.alone(op, x, out, add)) is not None:
             return y
-    if (passes := _composed.chosen(op, x.device, dtype)) is not None:
+    token = _choices._LENT.set(x)
+    try:
+        passes = _composed.chosen(op, x.device, dtype)
+    finally:
+        _choices._LENT.reset(token)
+    if passes is not None:
         to = out if out is not None and out.dtype == dtype else None
         to = to if to is not None and to.device == x.device else None
         if (launch := passes.launch_of(x.device)) is not None:
@@ -657,8 +664,12 @@ def _run(
         streamed = _stream.run(op, x, _run, into, onto)
         if streamed is not None:
             return streamed
-    plan = _plan(op, x.device, dtype)
     x = x.to(dtype).contiguous()
+    token = _choices._LENT.set(x)
+    try:
+        plan = _plan(op, x.device, dtype)
+    finally:
+        _choices._LENT.reset(token)
     spend = spend or x.data_ptr() != given.data_ptr()
     if any(s.fn is None for s in plan.steps):
         for step in plan.steps:

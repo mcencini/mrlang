@@ -611,10 +611,11 @@ def _faster(op: LinearOperator, passes: Composed, device: torch.device) -> bool:
         return True
 
     def runs():
-        x = torch.ones(op.ishape, dtype=torch.complex64, device=device)
-        out = torch.empty(op.oshape, dtype=torch.complex64, device=device)
+        x = _choices.example(op.ishape, torch.complex64, device)
+        if x is None:
+            return None
         return {
-            "passes": lambda: passes._apply_native(x, out),
+            "passes": lambda: passes._apply_native(x),
             "parts": lambda: _apply._run(parts, x),
         }
 

@@ -724,3 +724,25 @@ def test_a_regular_pattern_on_a_card_takes_its_kernel(monkeypatch, places, one_p
     monkeypatch.setattr(_choices, "name", lambda _: "a card")
     way = _choices.kernel_of(op, "form", None, torch.device("cuda"))
     assert way == ("lines" if one_pass else "plain")
+
+
+def test_a_trial_reads_what_the_caller_gave(tmp_path, monkeypatch):
+    """The first call holds no second input: for ``A^H`` the images of all coils."""
+    monkeypatch.setenv("MRLANG_WISDOM", str(tmp_path / "wisdom.json"))
+    monkeypatch.setattr(_wisdom, "_ON", None)
+    monkeypatch.setattr(_wisdom, "_KNOWN", None)
+    monkeypatch.setattr(_choices, "near", list)  # all ways, however far apart
+    example, read = _choices.example, []
+
+    def seen(*of):
+        read.append(example(*of))
+        return read[-1]
+
+    monkeypatch.setattr(_choices, "example", seen)
+    maps = torch.randn(4, 32, 48, dtype=torch.complex64)
+    A = mr.Sense(maps, mask=torch.rand(32, 48) < 0.4)
+    y = torch.randn(A.oshape, dtype=torch.complex64)
+    A.H(y)
+    assert read and all(x.data_ptr() == y.data_ptr() for x in read)
+    assert _choices._LENT.get() is None
+    _wisdom.use(False)
