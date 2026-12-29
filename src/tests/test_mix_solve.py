@@ -1,0 +1,117 @@
+"""Direct shifted Mix against dense columns and original native applications."""
+
+import mrlang as mr
+import pytest
+import torch
+from mrlang._mix_solve import shifted
+
+
+@pytest.mark.parametrize("kind", [torch.float32, torch.complex64])
+@pytest.mark.parametrize(
+    "axis, tail, rows", [(0, 0, 2), (1, 1, 5), (0, 2, 4), (-1, 0, 1)]
+)
+def test_against_dense_and_operators(kind, axis, tail, rows):
+    gen = torch.Generator().manual_seed(259)
+    shape = (2, 3, 4)
+    w = torch.randn(
+        rows, shape[axis], *(shape[-tail:] if tail else ()), dtype=kind, generator=gen
+    )
+    w[:, 0] = 0  # singular unshifted
+    b = (
+        torch.randn(*reversed(shape), dtype=torch.complex64, generator=gen)
+        .permute(2, 1, 0)
+        .conj()
+    )
+    a = mr.Mix(w, shape, axis=axis)
+    x = shifted(a, b, lam=0.25, tile=5)
+    # Form the tiny full encoding from unit images independently of the tiling.
+    basis = torch.eye(b.numel(), dtype=torch.complex128).reshape(-1, *shape)
+    columns = torch.einsum(
+        "oi...,bi...->bo...", w.cdouble(), basis.movedim(1 + axis % 3, 1)
+    )
+    dense = columns.flatten(1).mT
+    exact = torch.linalg.solve(
+        dense.mH @ dense + 0.25 * torch.eye(b.numel()), b.flatten().cdouble()
+    )
+    torch.testing.assert_close(x.flatten(), exact.cfloat(), rtol=2e-6, atol=1e-7)
+    for result in (a.H(a(x)), a.N(x)):
+        assert (result + 0.25 * x - b).norm() < 1e-5 * b.norm()
+
+
+def test_tile_bounds_and_factor_reuse(monkeypatch):
+    # Three repeated leading images and four shared positions following
+    # the contraction. Weights also broadcast along one stored axis.
+    shape = (3, 2, 4, 2, 5)
+    w = torch.eye(2)[:, :, None, None].expand(2, 2, 2, 5)
+    a = mr.Mix(w, shape, axis=1)
+    b = torch.ones(shape, dtype=torch.complex64)
+    factor, solve = torch.linalg.cholesky_ex, torch.cholesky_solve
+    batches = []
+
+    def counted(gram):
+        batches.append(len(gram))
+        return factor(gram)
+
+    def bounded(target, L):
+        assert target.shape[0] * target.shape[-1] <= 4
+        return solve(target, L)
+
+    monkeypatch.setattr(torch.linalg, "cholesky_ex", counted)
+    monkeypatch.setattr(torch, "cholesky_solve", bounded)
+    x = shifted(a, b, lam=1.0, tile=4)
+    torch.testing.assert_close(x, b / 2)
+    assert batches == [4, 4, 2]
+    assert a._spread._full is None
+
+
+def test_reject_unsupported_encodings_and_inputs():
+    w = torch.eye(3)
+    b = torch.ones(3, dtype=torch.complex64)
+    with pytest.raises(TypeError):
+        shifted(mr.Diagonal(b), b, lam=1.0)
+    for a in (
+        mr.Mix(torch.ones(6), b.shape, packed=True),
+        mr.Mix(w, b.shape, storage=torch.bfloat16),
+        mr.Mix(w, b.shape, mirrored=1),
+        mr.Mix(w.clone().requires_grad_(), b.shape),
+    ):
+        with pytest.raises(ValueError):
+            shifted(a, b, lam=1.0)
+    a = mr.Mix(w, b.shape)
+    for invalid in (b.real, b[None], b.clone().requires_grad_()):
+        with pytest.raises(ValueError):
+            shifted(a, invalid, lam=1.0)
+    for lam in (0, -1, 1e-40, float("inf"), float("nan"), torch.tensor(0.1)):
+        with pytest.raises(ValueError, match="shift"):
+            shifted(a, b, lam=lam)
+    for bad in (dict(tile=0), dict(tile=True), dict(tol=0.0), dict(tol=float("nan"))):
+        with pytest.raises(ValueError):
+            shifted(a, b, lam=1.0, **bad)
+
+
+def test_failed_numerics_never_change_the_shift_or_return_a_partial_answer():
+    b = torch.ones(2, dtype=torch.complex64)
+    a = mr.Mix(torch.eye(2), b.shape)
+    with pytest.raises(FloatingPointError, match="residual"):
+        shifted(a, b, lam=2.0, tol=1e-12)  # 1/3 is not representable in FP32
+    with pytest.raises(FloatingPointError, match="right side"):
+        shifted(a, b * float("inf"), lam=1.0)
+    with pytest.raises(FloatingPointError, match="matrix"):
+        shifted(mr.Mix(torch.eye(2) * float("nan"), b.shape), b, lam=1.0)
+    # This shift rounds away even in double precision for the rank-one Gram.
+    with pytest.raises(FloatingPointError, match="Cholesky"):
+        shifted(mr.Mix(torch.ones(1, 2), b.shape), b, lam=1e-25)
+
+
+def test_zero_stride_spatial_axis_matches_materialized_operator():
+    # The middle spatial coordinate is shared, but adjacent columns differ.
+    gen = torch.Generator().manual_seed(259)
+    w = torch.randn(6, 3, 1, 7, generator=gen, dtype=torch.complex64).expand(6, 3, 5, 7)
+    b = torch.randn(4, 3, 5, 7, generator=gen, dtype=torch.complex64)
+    shared = mr.Mix(w, b.shape, axis=1)
+    full = mr.Mix(w.contiguous(), b.shape, axis=1)
+    x = shifted(shared, b, lam=1.0, tile=8)
+    assert w.stride(2) == 0 and shared._spread._full is None
+    torch.testing.assert_close(x, shifted(full, b, lam=1.0, tile=11))
+    for a in (shared, full):
+        assert (a.H(a(x)) + x - b).norm() <= 1e-5 * b.norm()

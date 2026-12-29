@@ -186,13 +186,36 @@ template <class W, class P> struct Leaning {
   }
 };
 
+/// Where a pass writes its result: into an array, or into the two sums of it and other
+/// arrays that would read it next, which then need not wait for it.
+MRLANG_HD void put(cx *out, int64_t i, cx s) { out[i] = s; }
+struct Into {
+  const cx *in[2];
+  real c[2], d[2], of_c, of_d; // of the others and of the result, in either sum
+  cx *out, *dual;
+};
+MRLANG_HD void put(const Into &to, int64_t i, cx s) {
+  const cx a = to.in[0][i], b = to.in[1][i];
+  to.out[i] = to.of_c * s + to.c[0] * a + to.c[1] * b;
+  to.dual[i] = to.of_d * s + to.d[0] * a + to.d[1] * b;
+}
+/// run(where to), in one kernel for both: a card's `Into` without a `dual` is an array.  Both
+/// are written out, for a condition beside each store takes up to 85 registers more.
+template <class Run> MRLANG_HD void written(cx *out, const Run &run) { run(out); }
+template <class Run> MRLANG_HD void written(const Into &to, const Run &run) {
+  if (to.dual)
+    run(to);
+  else
+    run(to.out);
+}
+
 /// out = G^H z, or with a field v (below) G^H (z - v)
-template <int D, class Z, bool Field> struct Diverge {
+template <int D, class Z, bool Field, class To = cx *> struct Diverge {
   static constexpr int Rank = D, Out = 0;
   static constexpr bool Paired = !Field;
   Z z;
   const cx *v;
-  cx *out;
+  To out;
   MRLANG_HD cx at(int64_t i, int k) const { return Field ? z(i, k) - v[i + k * z.n] : z(i, k); }
   struct Direction {
     const Diverge &pass;
@@ -201,11 +224,13 @@ template <int D, class Z, bool Field> struct Diverge {
   };
   template <class S, bool Pairs>
   MRLANG_HD void operator()(int64_t i, const Near<D, Pairs> &near, S *) const {
-    cx sum = {0, 0};
-    MRLANG_UNROLL
-    for (int k = 0; k < D; ++k)
-      sum = sum + near.scale[k] * (near.before(Direction{*this, k}, i, k) - at(i, k));
-    out[i] = sum;
+    written(out, [&](const auto &to) {
+      cx sum = {0, 0};
+      MRLANG_UNROLL
+      for (int k = 0; k < D; ++k)
+        sum = sum + near.scale[k] * (near.before(Direction{*this, k}, i, k) - at(i, k));
+      put(to, i, sum);
+    });
   }
 };
 
@@ -415,11 +440,11 @@ template <class L, class P> struct Derived {
 };
 
 /// The transposes: out = G^H w, or a field w + E^H w
-template <int D, bool Field, class W = Whole> struct Drop {
+template <int D, bool Field, class W = Whole, class To = cx *> struct Drop {
   static constexpr int Rank = D, Out = 0;
   static constexpr bool Paired = !Field;
   W w;
-  cx *out;
+  To out;
   int64_t n;
   template <bool Pairs>
   MRLANG_HD cx back(int64_t i, const Near<D, Pairs> &near, int at, int k) const {
@@ -428,42 +453,46 @@ template <int D, bool Field, class W = Whole> struct Drop {
   }
   template <class S, bool Pairs>
   MRLANG_HD void operator()(int64_t i, const Near<D, Pairs> &near, S *) const {
-    if constexpr (Field) {
-      MRLANG_UNROLL
-      for (int l = 0; l < D; ++l) {
-        cx s = w[i + l * n];
+    written(out, [&](const auto &to) {
+      if constexpr (Field) {
+        MRLANG_UNROLL
+        for (int l = 0; l < D; ++l) {
+          cx s = w[i + l * n];
+          MRLANG_UNROLL
+          for (int k = 0; k < D; ++k)
+            s = s + (k == l ? real(1) : HALF_ROOT) * back(i, near, D + pair_at(D, k, l), k);
+          put(to, i + l * n, s);
+        }
+      } else {
+        cx s = {0, 0};
         MRLANG_UNROLL
         for (int k = 0; k < D; ++k)
-          s = s + (k == l ? real(1) : HALF_ROOT) * back(i, near, D + pair_at(D, k, l), k);
-        out[i + l * n] = s;
+          s = s + back(i, near, k, k);
+        put(to, i, s);
       }
-    } else {
-      cx s = {0, 0};
-      MRLANG_UNROLL
-      for (int k = 0; k < D; ++k)
-        s = s + back(i, near, k, k);
-      out[i] = s;
-    }
+    });
   }
 };
 
 /// The second of them for a split's z - u, of the directions and of the strains.
-template <int D, class Z> struct PullField {
+template <int D, class Z, class To = cx *> struct PullField {
   static constexpr int Rank = D, Out = 0;
   Z z1, z2;
-  cx *out;
+  To out;
   template <class S> MRLANG_HD void operator()(int64_t i, const Near<D> &near, S *) const {
-    MRLANG_UNROLL
-    for (int l = 0; l < D; ++l) {
-      cx s = z1(i, l);
+    written(out, [&](const auto &to) {
       MRLANG_UNROLL
-      for (int k = 0; k < D; ++k) {
-        const int at = pair_at(D, k, l);
-        s = s + (k == l ? real(1) : HALF_ROOT) * near.scale[k] *
-                    (z2(i + near.behind[k], at) - z2(i, at));
+      for (int l = 0; l < D; ++l) {
+        cx s = z1(i, l);
+        MRLANG_UNROLL
+        for (int k = 0; k < D; ++k) {
+          const int at = pair_at(D, k, l);
+          s = s + (k == l ? real(1) : HALF_ROOT) * near.scale[k] *
+                      (z2(i + near.behind[k], at) - z2(i, at));
+        }
+        put(to, i + l * z1.n, s);
       }
-      out[i + l * z1.n] = s;
-    }
+    });
   }
 };
 
@@ -570,13 +599,14 @@ template <class Backend> struct Differences {
     });
   }
   /// `field`: v of a total generalized variation, or null
-  template <class Z> void diverge(Z z, void *field, void *out) const {
+  /// `out`: an array, or `Into`, here and below.
+  template <class Z, class To> void diverge(Z z, void *field, To out) const {
     ranked([&](auto d) {
       constexpr int D = d;
       if constexpr (!Z::Paired)
         if (field)
-          return v.near(Diverge<D, Z, true>{z, c(field), c(out)}, grid, n, -1);
-      v.near(Diverge<D, Z, false>{z, nullptr, c(out)}, grid, n, -1);
+          return v.near(Diverge<D, Z, true, To>{z, c(field), out}, grid, n, -1);
+      v.near(Diverge<D, Z, false, To>{z, nullptr, out}, grid, n, -1);
     });
   }
   /// Every direction of the field once, from the last with `back`; q is free.
@@ -660,19 +690,19 @@ template <class Backend> struct Differences {
     else
       run(no, yes, yes);
   }
-  template <class W> void drop(W w, void *out, bool field) const {
+  template <class W, class To> void drop(W w, To out, bool field) const {
     ranked([&](auto d) {
       constexpr int D = d;
       if (field)
-        v.near(Drop<D, true, W>{w, c(out), n}, grid, n, -1);
+        v.near(Drop<D, true, W, To>{w, out, n}, grid, n, -1);
       else
-        v.near(Drop<D, false, W>{w, c(out), n}, grid, n, -1);
+        v.near(Drop<D, false, W, To>{w, out, n}, grid, n, -1);
     });
   }
-  template <class Z> void pull(Z z1, Z z2, void *out) const {
+  template <class Z, class To> void pull(Z z1, Z z2, To out) const {
     ranked([&](auto d) {
       constexpr int D = d;
-      v.near(PullField<D, Z>{z1, z2, c(out)}, grid, n, -1);
+      v.near(PullField<D, Z, To>{z1, z2, out}, grid, n, -1);
     });
   }
   void sweep(void *p, bool back) const {

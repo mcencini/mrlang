@@ -13,9 +13,9 @@ from bench.dictionary_half import load, relative, store
 from bench.dictionary_tiles import signals
 
 
-def build(folder):
-    source = Path(__file__).resolve().with_suffix(".cpp")
-    lib = Path(folder) / "shortlist.so"
+def compile_cpu(folder, filename):
+    source = Path(filename).resolve().with_suffix(".cpp")
+    lib = Path(folder) / source.with_suffix(".so").name
     subprocess.run(
         [
             "g++",
@@ -32,7 +32,11 @@ def build(folder):
         ],
         check=True,
     )
-    f = ctypes.CDLL(str(lib)).shortlist
+    return ctypes.CDLL(str(lib))
+
+
+def build(folder):
+    f = compile_cpu(folder, __file__).shortlist
     f.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int] * 5 + [ctypes.c_void_p] * 3
     f.restype = ctypes.c_int
     return f

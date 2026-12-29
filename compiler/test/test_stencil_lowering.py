@@ -9,9 +9,10 @@ from test_lowering import Form, _levels, differences
 
 
 class Stencil(Form):
-    def __init__(self, seed, shape, periodic, offsets, varying, kind, mode):
+    def __init__(self, seed, shape, periodic, offsets, varying, kind, mode, clamp=None):
         self.shape = shape
         self.periodic = periodic
+        self.clamp = clamp or (False,) * len(shape)
         self.offsets = offsets
         self.varying = varying
         self.kind = kind
@@ -37,12 +38,15 @@ class Stencil(Form):
                 # A dummy load from an absent term must not propagate NaNs.
                 for t, delta in enumerate(self.offsets):
                     for a, d in enumerate(delta):
-                        if d and not self.periodic[a]:
+                        if d and not (self.periodic[a] or self.clamp[a]):
                             plane = 0 if d < 0 else -1
                             fixed[(t, *(slice(None),) * a, plane)] = np.nan
         arg = self.argument(fixed, given)
         by = "by_weights, " if self.by_weights else ""
         flags = ", ".join(str(p).lower() for p in self.periodic)
+        if any(self.clamp):
+            edges = ", ".join(str(p).lower() for p in self.clamp)
+            by += f"clamp = array<i1: {edges}>, "
         shifts = ", ".join(str(d) for delta in self.offsets for d in delta)
         text = (
             f"mri.stencil {arg} {{{by}offsets = array<i64: {shifts}>, "
@@ -124,3 +128,57 @@ def test_coefficient_derivative():
                     ByWeights(len(cases), shape, periodic, offsets, varying, kind, mode)
                 )
     assert not differences(cases, _levels()[-1])
+
+
+def test_clamped_endpoints():
+    cases = []
+    for shape, periodic, clamp, offsets, kind in (
+        ((5,), (False,), (True,), [(2,), (-1,), (2,)], "real"),
+        (
+            (3, 4),
+            (False, False),
+            (True, True),
+            [(1, -2), (-(2**63), 2**63 - 1)],
+            "complex",
+        ),
+        (
+            (1, 3, 2),
+            (False, False, True),
+            (True, True, False),
+            [(1, -1, 4), (-2, 1, -1)],
+            "mixed",
+        ),
+        ((2, 3), (False, False), (False, True), [(-1, 1), (2, -2)], "complex"),
+    ):
+        for op in (Stencil, ByWeights):
+            for varying in (False, True):
+                for mode in ("forward", "adjoint", "normal"):
+                    cases.append(
+                        op(
+                            len(cases),
+                            shape,
+                            periodic,
+                            offsets,
+                            varying,
+                            kind,
+                            mode,
+                            clamp,
+                        )
+                    )
+    assert not differences(cases, _levels()[-1])
+
+
+@pytest.mark.parametrize(
+    "clamp, reason", [("true", "both periodic"), ("false, true", "one clamp flag")]
+)
+def test_invalid_clamp(clamp, reason):
+    text = f"""
+    func.func @check(%w: tensor<1xf32>) {{
+      %a = mri.stencil %w {{offsets = array<i64: 1>, clamp = array<i1: {clamp}>,
+                           periodic = array<i1: true>}}
+        : tensor<1xf32> as !mri.linop<tensor<3xf32> -> tensor<3xf32>>
+      return
+    }}
+    """
+    parsed = subprocess.run([OPT, "-"], input=text, capture_output=True, text=True)
+    assert parsed.returncode != 0 and reason in parsed.stderr, parsed.stderr

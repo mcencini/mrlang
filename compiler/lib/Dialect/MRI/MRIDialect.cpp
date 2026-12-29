@@ -357,6 +357,13 @@ LogicalResult StencilOp::verify() {
   size_t rank = grid.getRank();
   if (getPeriodic().size() != rank)
     return emitOpError("needs one periodic flag per grid axis");
+  if (auto clamp = getClamp()) {
+    if (clamp->size() != rank)
+      return emitOpError("needs one clamp flag per grid axis");
+    for (auto [wrap, extend] : llvm::zip(getPeriodic(), *clamp))
+      if (wrap && extend)
+        return emitOpError("an axis cannot be both periodic and clamped");
+  }
   if (getOffsets().empty() || getOffsets().size() % rank)
     return emitOpError("needs complete nonempty offset vectors");
   if (!weights.getRank() ||
