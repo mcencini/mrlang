@@ -281,8 +281,8 @@ def solve(
 
     r = encoding.H(encoding(x)) + lam * x - b
     error = float(torch.linalg.vector_norm(r, dtype=torch.complex128)) / norm
-    # Neither this residual nor the one that CG updates is known better than FP32 rounds:
-    # where CG ended just below ``tol``, it was chance on which side this one fell.
+    # Neither this residual nor the one that CG updates is known better than FP32
+    # rounds: where CG ended just below ``tol``, it was chance where this one fell.
     if not math.isfinite(error) or error > tol + torch.finfo(torch.float32).eps:
         raise FloatingPointError(
             f"{chosen} ({reason}) missed original residual {error} > {tol}"
