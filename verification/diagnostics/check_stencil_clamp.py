@@ -37,7 +37,7 @@ def check():
         ["lean", "--run", HERE / "StencilProbe.lean"],
         (f"{n} {i} {d}\n" for n, i, d in cases),
     )
-    # One clamped axis, one term, all channels and slots numbered zero.
+    # One axis in each boundary mode, one term, all channels and slots numbered zero.
     with tempfile.TemporaryDirectory() as work:
         binary = Path(work) / "probe"
         subprocess.run(
@@ -58,24 +58,26 @@ def check():
         actual = run(
             [binary],
             (
-                f"1 1 1 1 1 {n} 2 0 0 0 {d} {adj} 0 {i} {i}\n"
+                f"1 1 1 1 1 {n} {mode} 0 0 0 {d} {adj} 0 {i} {i}\n"
                 for n, i, d in cases
+                for mode in range(3)
                 for adj in (0, 1)
             ),
         )
-    for case, row, direct, inverse in zip(
-        cases, model, actual[::2], actual[1::2], strict=True
+    for case, row, *reads in zip(
+        cases, model, *(actual[k::6] for k in range(6)), strict=True
     ):
-        j, lo, hi = map(int, row.split())
-        # The C++ reach representation has closed endpoints. An empty axis
-        # suppresses the whole read, including the term and channel.
-        expected = [0, 0, 1, lo, hi - 1] if lo < hi else []
-        if (
-            list(map(int, direct.split())) != [0, 0, 1, j, j]
-            or list(map(int, inverse.split())) != expected
-        ):
-            raise ValueError(f"{case}: Lean {row}, native {direct!r}, {inverse!r}")
-    print(f"{len(cases)} clamp queries agree in both directions")
+        z, zt, p, pt, j, lo, hi = map(int, row.split())
+        # A missing read suppresses the entire term. Native endpoints
+        # are inclusive, while the lowering uses a half-open loop.
+        expected = [[0, 0, 1, i, i] if i != -1 else [] for i in (z, zt, p, pt, j)]
+        expected.append([0, 0, 1, lo, hi - 1] if lo < hi else [])
+        for k, (got, want) in enumerate(zip(reads, expected, strict=True)):
+            if list(map(int, got.split())) != want:
+                raise ValueError(
+                    f"{case} mode={k // 2} adjoint={k % 2}: Lean {want}, native {got!r}"
+                )
+    print(f"{len(cases)} queries agree in all three modes and both directions")
 
 
 if __name__ == "__main__":

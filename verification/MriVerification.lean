@@ -15,6 +15,7 @@ import MriVerification.ScratchBounds
 import MriVerification.DictionaryRerank
 import MriVerification.LocalityMasks
 import MriVerification.StencilClamp
+import MriVerification.StencilShift
 
 -- Review trusted axioms explicitly in CI. The guarded commands also reject
 -- a changed assumption set (e.g. sorryAx); do not just grep for "sorry".
@@ -111,3 +112,43 @@ import MriVerification.StencilClamp
 /-- info: 'MriVerification.StencilClamp.transpose' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms MriVerification.StencilClamp.transpose
+
+/-- info: 'MriVerification.StencilShift.clip_reverse' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.StencilShift.clip_reverse
+
+/-- info: 'MriVerification.StencilShift.zero_spec' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.StencilShift.zero_spec
+
+/-- info: 'MriVerification.StencilShift.zero_safe' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.StencilShift.zero_safe
+
+/-- info: 'MriVerification.StencilShift.zero_transpose' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.StencilShift.zero_transpose
+
+/-- info: 'MriVerification.StencilShift.periodic_reverse' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.StencilShift.periodic_reverse
+
+/-- info: 'MriVerification.StencilShift.normalize_eq' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.StencilShift.normalize_eq
+
+/-- info: 'MriVerification.StencilShift.periodic_safe' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.StencilShift.periodic_safe
+
+/-- info: 'MriVerification.StencilShift.periodic_eq' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.StencilShift.periodic_eq
+
+/-- info: 'MriVerification.StencilShift.periodic_inverse' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.StencilShift.periodic_inverse
+
+/-- info: 'MriVerification.StencilShift.periodic_transpose' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.StencilShift.periodic_transpose

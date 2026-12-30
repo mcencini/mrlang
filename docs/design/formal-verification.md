@@ -490,9 +490,9 @@ lake build
 lake env lean MriVerification.lean
 ```
 
-## Clamped stencil reads and the transpose (#173, #287)
+## Stencil reads and the transpose (#173, #287)
 
-For one axis with extent `n`, forward evaluation at `j` reads
+For one clamped axis with extent `n`, forward evaluation at `j` reads
 `min(n - 1, max(0, j + delta))`. The transpose at `i` must sum over
 every `j` that reads `i`. For example, with extent five and displacement
 two, output coordinate four of the transpose needs inputs two through
@@ -509,6 +509,18 @@ and empty preimages. The shift is clipped before negation. The unsigned
 comparison uses the sum modulo the word size's modulus. Even when an
 unselected speculative increment wraps, the selected upper bound fits.
 
+[StencilShift.lean](../../verification/MriVerification/StencilShift.lean)
+covers zero exterior and periodic axes under the same width condition.
+In zero mode the lowering may extract a value before testing the mask.
+The selected coordinate is always in range, even when the value will
+be discarded. The mask admits precisely the original in-range shifts.
+For periodic axes the C++ remainder truncates toward zero. Normalizing
+its sign and subtracting the extent at most once computes Euclidean
+wraparound. Reversing the reduced shift recovers the original coordinate.
+Both modes preserve the transpose read relation. The proof uses
+mathematical negation of the original displacement only in specifications.
+Native code can negate the bounded step even for `INT64_MIN`.
+
 The index result concerns one logical axis. The complex conjugation
 and addition of duplicate contributions are separate obligations in
 `LocalEdges.lean`. These proofs assume valid buffer extents and index
@@ -517,7 +529,7 @@ floating-point error bounds or the translation from C++ to machine code.
 
 After `lake build` in `verification`, run
 `lake env python3 diagnostics/check_stencil_clamp.py`. This compares
-the executable Lean functions with singleton reach from the actual
+all three executable Lean boundary models with singleton reach from the actual
 `LocalStencil.h` under UBSan, including offsets at both signed 64-bit
 limits and extents up to the positive limit. It never allocates the
 corresponding grid. The CPU lowering tests in
