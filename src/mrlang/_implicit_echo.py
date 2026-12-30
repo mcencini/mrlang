@@ -30,14 +30,21 @@ def _unfold(z, grid):
     return grid.interleave(blocks).reshape(-1, *grid.coils.ishape)
 
 
-def _normal(encoding):
+def _power(maps, gain_power):
+    power = maps.real.square() + maps.imag.square()
+    if gain_power is None:
+        return power.sum(0)
+    return torch.einsum("ec,c...->e...", gain_power, power)
+
+
+def _normal(encoding, gain_power):
     encoding._renew()
     *sampling, _, coils = encoding.factors
     # The weights prepared for kernels are detached for trainable maps.
     maps = coils._live_weights() if "_live" in vars(coils) else as_given(coils)
     maps = maps.expand(coils.oshape)
     if not sampling:
-        return None, (maps.real.square() + maps.imag.square()).sum(0)
+        return None, _power(maps, gain_power)
 
     mask = sampling[0]
     if "_live" in vars(mask) or as_given(mask).requires_grad:
@@ -58,13 +65,20 @@ def _normal(encoding):
         gain = grid.gain.float().view(-1, *([1] * (columns.ndim - 1)))
         columns = columns * gain
     if grid.count == 1:
-        w = columns[:, 0]
-        return None, (w.real.square() + w.imag.square()).sum(0)
-    gram = torch.einsum("ci...,cj...->ij...", columns.conj(), columns)
+        return None, _power(columns[:, 0], gain_power)
+    if gain_power is None:
+        gram = torch.einsum("ci...,cj...->ij...", columns.conj(), columns)
+    else:
+        gram = torch.einsum(
+            "ec,ci...,cj...->eij...",
+            gain_power.to(columns.dtype),
+            columns.conj(),
+            columns,
+        )
     return grid, gram / grid.count
 
 
-def _equation(model, grid):
+def _equation(model, grid, per_echo):
     # Keep model tensors as explicit arguments of the partial derivative.
     # Otherwise their contribution through the solution could be counted twice.
     fixed = copy(model)
@@ -84,7 +98,8 @@ def _equation(model, grid):
         if grid is None:
             normal = power * prediction
         else:
-            local = torch.einsum("ij...,ej...->ei...", power, grid.group(prediction))
+            layout = "eij...,ej...->ei..." if per_echo else "ij...,ej...->ei..."
+            local = torch.einsum(layout, power, grid.group(prediction))
             normal = _unfold(local.flatten(0, 1), grid)
         return _fold(pull(normal - y)[0] + lam * (x - x0), grid)
 
@@ -169,6 +184,7 @@ def implicit_echo_fit(
     tol: float = 1e-5,
     max_condition: float = 1e4,
     encoding: LinearOperator | None = None,
+    gains: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Attach implicit derivatives to a detached CPU echo fit.
 
@@ -184,7 +200,10 @@ def implicit_echo_fit(
     pass encoding=mr.Sense(maps) and y of shape (echoes, coils, *spatial).
     The prediction then becomes encoding(model(x)). An optional fixed
     mask may select a regular product grid of at most four aliases,
-    with constant nonzero acquired magnitude per coil.
+    with constant nonzero acquired magnitude per coil. Optional gains
+    of shape (echoes, coils) multiply the predicted samples, leaving y
+    in measured coordinates. Use finite float32 or complex64 CPU values.
+    These gains can be learned and can vanish.
     Checks are local to the supplied branch. The candidate must carry
     neither a gradient history nor a forward tangent. For finite
     iterations use :func:`gauss_newton_steps`.
@@ -210,10 +229,30 @@ def implicit_echo_fit(
         raise ValueError("tol must be positive and at most 0.01")
     if type(max_condition) not in (int, float) or not 1 <= max_condition <= 1e5:
         raise ValueError("max_condition must be between 1 and 100000")
+    gain_power = None
+    if gains is not None:
+        if encoding is None:
+            raise ValueError("gains require a Cartesian Sense encoding")
+        if (
+            not isinstance(gains, torch.Tensor)
+            or gains.dtype not in (torch.float32, torch.complex64)
+            or gains.device.type != "cpu"
+            or gains.layout != torch.strided
+        ):
+            raise TypeError("gains must be float32 or complex64 CPU tensors")
+        if gains.shape != y.shape[:2]:
+            raise ValueError("gains must have shape (echoes, coils)")
+        if not bool(torch.isfinite(gains).all()):
+            raise ValueError("gains must be finite")
+        # Square components directly for the second derivative at zero.
+        gain_power = gains.real.square()
+        if gains.is_complex():
+            gain_power = gain_power + gains.imag.square()
+        y = y * gains.conj().reshape(*gains.shape, *([1] * (y.ndim - 2)))
     if encoding is None:
         grid, normal = None, y.real.new_ones(())
     else:
-        grid, normal = _normal(encoding)
+        grid, normal = _normal(encoding, gain_power)
         # Under no_grad a regular operator application only propagates
         # input tangents. Use the live adjoint for a tangent of the maps
         # too, then discard the temporary reverse graph.
@@ -227,7 +266,7 @@ def implicit_echo_fit(
             y = adjoint.clone()
         else:
             y = encoding.H(y)
-    equation, params = _equation(model, grid)
+    equation, params = _equation(model, grid, gains is not None)
     result = _Stationary.apply(
         equation,
         tol,

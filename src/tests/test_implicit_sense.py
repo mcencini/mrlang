@@ -5,7 +5,7 @@ import pytest
 import torch
 
 
-def _reference(y, prior, times, maps, lam, mask):
+def _reference(y, prior, times, maps, lam, gains=None, *, mask):
     def fourier(n):
         axis = torch.arange(n, dtype=times.dtype) - n // 2
         return torch.exp(-2j * torch.pi * torch.outer(axis, axis) / n) / n**0.5
@@ -20,6 +20,8 @@ def _reference(y, prior, times, maps, lam, mask):
         echoes = water * torch.exp(-25 * times[:, None, None] * rate.real)
         samples = (echoes[:, None] * maps).flatten(-2) @ dft.T
         prediction = samples.view_as(y)
+        if gains is not None:
+            prediction = prediction * gains[..., None, None]
         residual = (prediction if mask is None else prediction * mask) - y
         penalty = torch.view_as_real(unpack(v) - prior).square().sum()
         return (torch.view_as_real(residual).square().sum() + lam * penalty) / 2
@@ -34,6 +36,7 @@ def _reference(y, prior, times, maps, lam, mask):
     return unpack(v)
 
 
+@pytest.mark.parametrize("gain_dtype", [None, torch.float32, torch.complex64])
 @pytest.mark.parametrize(
     "shape,axis,offset",
     [
@@ -47,7 +50,7 @@ def _reference(y, prior, times, maps, lam, mask):
         ((4, 4), "product", 1),
     ],
 )
-def test_sense_implicit_products(shape, axis, offset):
+def test_sense_implicit_products(shape, axis, offset, gain_dtype):
     gen = torch.Generator().manual_seed(294)
 
     def image(*shape):
@@ -76,6 +79,10 @@ def test_sense_implicit_products(shape, axis, offset):
     maps[:, 0, 1] = 0
     y = image(3, 2, *shape)
     inputs = y, prior, times, maps, torch.tensor(4.0)
+    if gain_dtype is not None:
+        gains = torch.randn(2, 3, dtype=gain_dtype, generator=gen).T * 0.6
+        gains[1, 0] = 0
+        inputs += (gains,)
     directions = tuple(
         torch.randn(a.shape, dtype=a.dtype, generator=gen) for a in inputs
     )
@@ -99,13 +106,13 @@ def test_sense_implicit_products(shape, axis, offset):
         return (out, dz) if tangent else out
 
     expected, want_dz = products(
-        lambda *inputs: _reference(*inputs, mask),
+        lambda *inputs: _reference(*inputs, mask=mask),
         tuple(a.cdouble() if a.is_complex() else a.double() for a in inputs),
         tangent=True,
     )
     candidate = expected[0].detach().cfloat()
 
-    def fit(y, prior, times, maps, lam):
+    def fit(y, prior, times, maps, lam, gains=None):
         model = mr.MultiEcho(times, shape, field=False, scale={"R2": 25.0})
         return mr.implicit_echo_fit(
             model,
@@ -114,13 +121,14 @@ def test_sense_implicit_products(shape, axis, offset):
             solution=candidate,
             lam=lam,
             encoding=mr.Sense(maps, mask=mask),
+            gains=gains,
         )
 
     actual = products(fit, inputs)
     for got, want in zip(actual, expected, strict=True):
         torch.testing.assert_close(got, want.to(got), rtol=5e-4, atol=2e-5)
     _check_forward(fit, inputs, directions, expected, want_dz)
-    fixed = fit(y, prior, times, maps.detach(), inputs[-1])
+    fixed = fit(y, prior, times, maps.detach(), *inputs[4:])
     torch.testing.assert_close(
         torch.autograd.grad(fixed, y, fixed.detach())[0],
         torch.autograd.grad(fit(*inputs), y, fixed.detach())[0],
@@ -242,6 +250,58 @@ def test_one_live_input_under_no_grad(vary_maps):
         )
         want = torch.zeros_like(fit)
         want[0, 1, 1] = scale * 6**0.5
+        torch.testing.assert_close(
+            fw.unpack_dual(z).tangent, want, rtol=2e-6, atol=2e-6
+        )
+
+
+def test_gain_guards():
+    model = mr.MultiEcho([0.01, 0.02], (2, 3), field=False)
+    prior = model.initial()
+    op = mr.Sense(torch.ones(3, 2, 3, dtype=prior.dtype))
+    data = torch.zeros(2, 3, 2, 3, dtype=prior.dtype)
+
+    def fit(gains, encoding=op):
+        return mr.implicit_echo_fit(
+            model,
+            data if encoding is not None else data[:, 0],
+            prior,
+            lam=1,
+            solution=prior,
+            encoding=encoding,
+            gains=gains,
+        )
+
+    with pytest.raises(ValueError, match="encoding"):
+        fit(torch.ones(2, 3), None)
+    with pytest.raises(ValueError, match="shape"):
+        fit(torch.ones(3, 2))
+    with pytest.raises(TypeError, match="float32"):
+        fit(torch.ones(2, 3, dtype=torch.double))
+    with pytest.raises(ValueError, match="finite"):
+        fit(torch.full((2, 3), complex(1, float("inf"))))
+
+
+def test_gain_only_under_no_grad():
+    # At zero gains the adjoint data tangent survives, the normal tangent vanishes.
+    model = mr.MultiEcho([0.0], (2, 3), field=False, decay=False)
+    fit = model.initial()
+    op = mr.Sense(torch.ones(2, 2, 3, dtype=fit.dtype))
+    y = torch.ones(1, 2, 2, 3, dtype=fit.dtype)
+    fw = torch.autograd.forward_ad
+    with torch.no_grad(), fw.dual_level():
+        gains = torch.zeros(1, 2, dtype=fit.dtype)
+        z = mr.implicit_echo_fit(
+            model,
+            y,
+            fit,
+            solution=fit,
+            lam=1,
+            encoding=op,
+            gains=fw.make_dual(gains, torch.full_like(gains, 1j)),
+        )
+        want = torch.zeros_like(fit)
+        want[0, 1, 1] = -2j * 6**0.5
         torch.testing.assert_close(
             fw.unpack_dual(z).tangent, want, rtol=2e-6, atol=2e-6
         )
