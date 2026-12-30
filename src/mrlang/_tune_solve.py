@@ -1,8 +1,9 @@
 """Measure complete mr.solve policies under a common solver-array budget."""
 
+import json
 import math
 import random
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from statistics import median
 from time import perf_counter_ns
 from typing import NamedTuple
@@ -15,7 +16,7 @@ from ._autograd import tracked
 from ._linop import Coils, LinearOperator, _Compose
 from ._nufft import NUFFT
 from ._precision_solve import Decision, LeastSquares, _budget, solve
-from ._tune_least_squares import _pick, _versions
+from ._tune_least_squares import _integer, _pick, _signature, _versions
 
 
 class _Choice(NamedTuple):
@@ -103,30 +104,16 @@ class _Settings:
 
 
 @dataclass(frozen=True, eq=False)
-class SolvePlan:
-    """Measured policy for new data with a fixed CPU encoding."""
+class SolvePolicy:
+    """A numerical policy bound to one fixed CPU encoding."""
 
-    selected: SolveTrial
-    trials: tuple[SolveTrial, ...]
-    reason: str
-    sample_indices: tuple[int, ...]
-    tuning_ns: int
+    selected: _Choice | SolveTrial
     settings: _Settings
     _encoding: LinearOperator = field(repr=False)
     _versions: tuple = field(repr=False)
     _bindings: tuple = field(repr=False)
     _threads: int
     _outer_budget: int | None
-
-    def break_even_solves(self) -> int | None:
-        """Estimate payback assuming the measured acquisition mix repeats."""
-        baseline = self.trials[0]
-        if baseline.rejection is not None:
-            return None
-        gain = sum(baseline.times_ns) - sum(self.selected.times_ns)
-        if gain <= 0:
-            return None
-        return (self.tuning_ns * len(self.sample_indices) + gain - 1) // gain
 
     def _check(self):
         if (
@@ -142,6 +129,143 @@ class SolvePlan:
         """Reapply the selected policy, including all original equation checks."""
         self._check()
         return self.settings.run(self._encoding, data, self.selected)
+
+    def export(self) -> dict:
+        """Pin one observed numerical choice for JSON replay without timing."""
+        self._check()
+        choice = self.selected
+        if isinstance(choice, SolveTrial):
+            outcomes = {(s.method, s.precision) for s in choice.samples}
+            if len(outcomes) != 1:
+                raise ValueError("cannot pin a data-dependent method or precision")
+            method, precision = outcomes.pop()
+            choice = _Choice(
+                method, precision or "auto", choice.precond, choice.toeplitz
+            )
+        _validate_choice(choice, self.settings.implicit)
+        signature = _encoding_signature(self._encoding)
+        self._check()
+        return dict(
+            version=1,
+            device="cpu",
+            threads=self._threads,
+            budget=self._outer_budget,
+            encoding=signature,
+            choice=choice._asdict(),
+            settings=asdict(self.settings),
+        )
+
+
+@dataclass(frozen=True, eq=False)
+class SolvePlan(SolvePolicy):
+    """Measured policy for new data with a fixed CPU encoding."""
+
+    selected: SolveTrial
+    trials: tuple[SolveTrial, ...]
+    reason: str
+    sample_indices: tuple[int, ...]
+    tuning_ns: int
+
+    def break_even_solves(self) -> int | None:
+        """Estimate payback assuming the measured acquisition mix repeats."""
+        baseline = self.trials[0]
+        if baseline.rejection is not None:
+            return None
+        gain = sum(baseline.times_ns) - sum(self.selected.times_ns)
+        if gain <= 0:
+            return None
+        return (self.tuning_ns * len(self.sample_indices) + gain - 1) // gain
+
+
+def _encoding_signature(a):
+    # Keep the least-squares signature for factors and compact tensor
+    # contents. The convolution route also reads these transform settings.
+    transforms = [
+        (f.psf_tolerance, f.psf_upsampling, f.compress, str(f.storage))
+        for f in a._factors()
+        if type(f) is NUFFT
+    ]
+    return json.dumps([json.loads(_signature(a)), transforms], allow_nan=False)
+
+
+def _validate_choice(choice, implicit):
+    method, precision, precond, convolution = choice
+    if (
+        not isinstance(implicit, bool)
+        or method not in ("direct", "cg", "lsqr", "lsmr")
+        or precision not in ("auto", "single", "double")
+        or (method != "direct" and precision != "auto")
+        or (implicit and precision == "single")
+        or precond not in (None, "jacobi")
+        or (precond and (implicit or method == "direct"))
+        or not isinstance(convolution, bool)
+        or (convolution and (method != "cg" or precond))
+    ):
+        raise ValueError("unsupported pinned solver choice")
+
+
+def load_solve_plan(encoding: LinearOperator, policy: dict) -> SolvePolicy:
+    """Bind an exported tune_solve choice on CPU without benchmarking.
+
+    Validate the schema, fixed encoding and context here. Replay rechecks
+    numerical eligibility, workspace and convergence on each new input.
+    """
+    if not isinstance(encoding, LinearOperator):
+        raise TypeError("expected a linear encoding")
+    if (
+        not isinstance(policy, dict)
+        or set(policy)
+        != {"version", "device", "threads", "budget", "encoding", "choice", "settings"}
+        or not _integer(policy["version"])
+        or policy["version"] != 1
+        or policy["device"] != "cpu"
+        or not _integer(policy["threads"])
+        or (policy["budget"] is not None and not _integer(policy["budget"]))
+        or not isinstance(policy["choice"], dict)
+        or set(policy["choice"]) != set(_Choice._fields)
+        or not isinstance(policy["settings"], dict)
+        or set(policy["settings"]) != set(_Settings.__annotations__)
+    ):
+        raise ValueError("unknown solve policy version, device or fields")
+    settings = _Settings(**policy["settings"])
+    choice = _Choice(**policy["choice"])
+    ls._settings(
+        settings.damp,
+        settings.accuracy,
+        settings.iters,
+        settings.check,
+        settings.memory,
+        True,
+        settings.implicit,
+    )
+    if not settings.damp:
+        raise ValueError("need positive damping")
+    _validate_choice(choice, settings.implicit)
+    # Validate shape and fixed, paired factor support without allocating
+    # a data array or invoking a trial solve.
+    b = torch.empty((), device="cpu", dtype=torch.complex64).expand(encoding.oshape)
+    ls._validate(encoding, b, False)
+    versions = _versions(encoding)
+    if versions is None:
+        raise ValueError("replay requires versioned encoding weights")
+    plan = SolvePolicy(
+        choice,
+        settings,
+        encoding,
+        versions,
+        ls._bindings(encoding),
+        policy["threads"],
+        policy["budget"],
+    )
+    plan._check()
+    if _budget(settings.memory) != settings.memory:
+        raise ValueError("incompatible solver memory allowance")
+    if _encoding_signature(encoding) != policy["encoding"]:
+        raise ValueError("encoding differs from exported policy")
+    if choice.toeplitz:
+        _convolution(encoding)
+    plan._check()
+    return plan
 
 
 def _sample(settings, a, b, choice, cotangent):
@@ -273,16 +397,16 @@ def tune_solve(
     selected, reason = _pick(valid, "auto", check)
     plan = SolvePlan(
         selected,
-        trials,
-        reason,
-        indices,
-        perf_counter_ns() - start,
         settings,
         a,
         versions,
         bindings,
         threads,
         outer,
+        trials,
+        reason,
+        indices,
+        perf_counter_ns() - start,
     )
     plan._check()
     return plan
