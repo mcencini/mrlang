@@ -157,6 +157,19 @@ precision. Measured on Cartesian SENSE: 0.1 to 0.25 % image difference, no
 loss of speed (`tests/bench_storage.py`). A NUFFT's Toeplitz transfer function
 is real and stored as such.
 
+For fixed CPU products, [plan storage across the whole
+product](../docs/design/operator-precision.md) before generating passes.
+The default permits only exact conversions. A positive `max_error`
+allows coefficient rounding up to the specified absolute operator error
+per unit input norm. Use the existing [SENSE solver
+policy](../docs/design/sense-storage.md) for a reconstruction error target.
+
+```python
+plan = mr.plan_precision(A.N, max_error=0.01)
+print(plan.weights, plan.error_bound, plan.retained_bytes, plan.workspace_bytes)
+y = plan.operator(x)
+```
+
 ## Precision
 
 mrlang computes in single precision by default, and the shipped kernels are
@@ -167,6 +180,17 @@ single. Double is an opt-in built from the same source: apply an operator to
 widened in the kernel. The NUFFT is single precision only so far.
 
 ## Solvers and user operators
+
+For fixed, damped 2D Cartesian SENSE on CPU, [adaptive CG](../docs/design/adaptive-cg.md)
+can use BF16 map storage and FP32 inner solves while accumulating
+corrections and checking the original residual in FP64. Ask separately
+for a bound on image error relative to the damped solution.
+
+```python
+fit = mr.adaptive_cg(mr.LeastSquares(A, y, damp=0.5),
+                     accuracy=1e-8, image_accuracy=1e-4)
+print(fit.relative_residual, fit.image_bound, fit.corrections)
+```
 
 `mr.cg`, `mr.fista`, `mr.admm` and `mr.max_eig` run on compiled operators with
 in-place vector updates; the loops themselves are C++, on the CPU and on CUDA, in

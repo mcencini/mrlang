@@ -25,7 +25,7 @@ the snapshot unchanged. Prepare a new plan for a changed encoding.
 
 ## Selection and replay
 
-Following the [storage trials](cg-map-choice.md), try INT8 real and
+By default, following the [storage trials](cg-map-choice.md), try INT8 real and
 imaginary components with one FP32 scale per coil (peak component
 divided by 127), FP16 pairs and FP32 pairs in increasing payload order.
 A zero scale uses one. Use `storage="int8"`, `"fp16"` or `"fp32"` to pin
@@ -34,9 +34,9 @@ raises `MemoryError`. A failed numerical trial can only move to another
 allowed format during calibration. Failure to qualify raises
 `FloatingPointError`. Replay never changes format.
 
-CG uses complex64 products, one decoded coil at a time, with an FP64
+The default path uses complex64 products, one decoded coil at a time, with an FP64
 adjoint projection rounded to complex64 for its right side. The
-default iteration limit is 100. Each candidate solves the example,
+default iteration limit is 100. Each surviving candidate solves the example,
 checks a perturbation estimate and independently evaluates the original
 normal residual using the supplied maps. Both checks use complex128
 centered orthonormal FFTs. `accuracy` is a relative normal residual
@@ -60,7 +60,60 @@ The estimate can reject acceptable solutions, especially for data with
 large components outside the encoding range. If replay fails, recalibrate
 on representative data or use the original encoding.
 
-## Storage and CPU example
+## Choosing precision with a relative image target
+
+```python
+plan = mr.tune_sense_storage(
+    problem, accuracy=0.02, image_accuracy=0.05, generated=True
+)
+print(plan.storage, plan.calibration_image_bound, plan.refusals)
+out = plan.solve(next_data)
+print(out.relative_bound, out.image_bound)
+```
+
+With `generated=True`, CG uses the existing generated CPU normal passes
+and native solver. Selection tries BF16 pairs then FP32 pairs, with
+complex64 products. Pin either with `storage="bf16"` or `"fp32"`.
+Unavailable passes are skipped during selection. If none are available
+within budget, the caller gets an error. The solver and the checker use
+the same retained map storage. The payload includes a shared 4N-byte
+FP32 mask, 16 bytes for the estimates and 4CN or 8CN map bytes for C
+coils and N pixels. Pass workspace is separate. The result has
+`products=None` because counting products via a Python callback would
+change the execution path.
+
+Either path accepts an optional `image_accuracy` target τ between zero
+and one. It bounds relative error against x★, the solution for the
+original maps, measurements and damping. It says nothing about distance
+from an unknown physical ground truth. If g is the upper bound on the
+original gradient above, the original normal plus λI has smallest
+eigenvalue at least λ. Consequently
+
+    ||x − x★|| ≤ g/λ
+    ||x − x★|| / ||x★|| ≤ g / (λ ||x|| − g).
+
+Require a positive denominator and check the last bound against τ on
+every solve. This check can be conservative at weak damping. It needs no
+reference image or retained full-precision map copy. Without this option,
+the result keeps its original three fields.
+
+Before CG, skip formats with δa ≥ λτ/(1 + τ). Their perturbation term
+alone exhausts the allowance in this estimate. For the remaining margin
+m = λτ/(1 + τ) − δa and L = (a + δ)² + λ, request a CG tolerance of
+min(`accuracy`/4, m/(2L + m)). A relative stored-system residual t below
+one implies a residual per unit image norm at most Lt/(1 − t), so this
+aims to spend at most half the margin on iteration error. Rounding,
+the other perturbation term and the iteration limit can still prevent
+acceptance. The measured residual and image checks decide.
+
+For the four-coil 128² case in `test_sense_storage.problem(128)` with
+`accuracy=0.02`, generated selection at τ = 0.05 retained 327,696 bytes
+in BF16 and reported an image bound of 0.02356 or less. At τ = 0.002
+the map test skipped BF16 before CG. FP32 retained 589,840 bytes and
+reported an image bound below 0.00032. Selection minimizes admitted
+payload. It does not rank execution times.
+
+## Default storage and CPU example
 
 For C coils and N pixels, retained bytes include a shared N-byte mask
 and 16 bytes for a and δ. Add 2CN + 4C for INT8, 4CN for FP16 or 8CN

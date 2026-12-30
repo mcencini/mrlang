@@ -837,3 +837,196 @@ addressing of `any.cu::sides`. It excludes borrowed input/output storage,
 strips, indirect tables, matrix rows and auxiliary half transforms.
 The check runs in verification only. It adds no allocation, lock or
 per-element work to the generated code.
+
+## Borrowing a boundary image
+
+[PassBorrow.lean](../../verification/MriVerification/PassBorrow.lean)
+models the placement of one working array in an input or output. An
+output loan requires overwrite mode, an input loan requires explicit
+permission to spend the input, and strips forbid both. When both are
+eligible, the output takes priority. The proof bounds each byte within
+the chosen capacity and orders the old value's reads before the new
+value's writes. A tie requires an in-place boundary pass.
+
+The host diagnostic calls the actual `Any::lent`, `lodged`, `held` and
+`sides` methods on generated CPU plans with FP32 and BF16 weights.
+It compares the guards with Lean and checks the returned pointers,
+array extents in the reduced `plan.beside` workspace, and lifetime
+boundaries. It exercises only the policy guard for strips. From
+`verification/` after `lake build`, run
+
+```sh
+g++ -std=c++17 -O0 -DMRLANG_LINES_LIBRARY -ffunction-sections -fdata-sections -Wl,--gc-sections -I ../runtime diagnostics/check_pass_borrow.cpp -o /tmp/check_pass_borrow
+/tmp/check_pass_borrow > /tmp/BorrowProbe.lean
+lake env lean /tmp/BorrowProbe.lean
+```
+
+The correspondence covers a single part, dense disjoint input, output
+and scratch allocations, and no indirect image tables. It assumes the
+caller grants exclusive access for the duration of a loan and that an
+eligible in-place pass reads each required old value before replacing
+it. It does not establish those properties inside a kernel. No check
+runs in the reconstruction path.
+
+## Block synchronization in the final reduction
+
+[PassSync.lean](../../verification/MriVerification/PassSync.lean) models
+the nonempty, enabled block reduction in `mrlang_lines::Last::total`.
+The first barrier retires previous tile accesses before the block reuses
+that memory for one double per lane. Each later barrier separates two
+rounds. For every snapshot respecting those barriers, simultaneous accesses
+to the same slot must be in the same lane and phase. The slots are in
+bounds, including at odd widths. Only lane zero can touch the room in the
+final phase, so its subsequent read of the result needs no further block
+barrier. A two-lane counterexample shows the conflict allowed by removing
+the barrier between publication and the first pairwise sum.
+
+From `verification/` after `lake build`, run
+
+```sh
+c++ -std=c++17 -O1 -pthread -I ../runtime -I ../src/tests diagnostics/check_pass_sync.cpp -o /tmp/check_pass_sync
+timeout 60s /tmp/check_pass_sync > /tmp/SyncProbe.lean
+lake env lean /tmp/SyncProbe.lean
+```
+
+The existing host lane harness supplies a rendezvous at every
+`MRLANG_SYNC()` in the actual reduction. It checks the partial sums left
+in all slots and the final accumulator. Lean checks the observed barrier
+counts and rejects one fewer for each block size. The proof assumes
+uniform participation, barrier visibility, enough shared storage and
+representable index arithmetic. The probe samples these assumptions on
+the CPU. It does not verify emitted device code, inter-block atomics or
+other transform stages. The production kernel is unchanged.
+
+## Indirect image tables
+
+[PassIndirect.lean](../../verification/MriVerification/PassIndirect.lean)
+checks externally supplied input, output and intermediate image pointers.
+The descriptor list combines all three tables so a write cannot overlap a
+read in another table or a second write. Two read-only images may share
+storage. A null image is absent, distinct from an invalid table index.
+For a present selected pointer, both indices must exist and each byte of
+the selected complex64 entry is covered by a declared allocation that
+remains live through the accessing pass. Ownership intervals include
+the first pass and exclude retirement.
+
+The host diagnostic calls `mrlang_lines_any_images` and `Any::sides` from
+`any.cu`. It overwrites the original pointer list after binding and
+compares the native side pointer and missing-member code with Lean. The
+backing images stay live. The diagnostic checks the window extents and
+pair stride in C++. Generated FP32 and BF16 plans exercise real sides.
+Separate two-image descriptors exercise nonzero prefixes and missing
+members. The test also checks reset and rejection of a short intermediate
+table. From `verification/` after `lake build`, run
+
+```sh
+g++ -std=c++17 -O0 -DMRLANG_LINES_LIBRARY -ffunction-sections -fdata-sections -Wl,--gc-sections -I ../runtime diagnostics/check_pass_indirect.cpp -o /tmp/check_pass_indirect
+/tmp/check_pass_indirect > /tmp/IndirectProbe.lean
+lake env lean /tmp/IndirectProbe.lean
+```
+
+The caller still supplies accurate extents, access modes, ownership and
+synchronization. Both pointers of a present pair in this probe are ordered
+within one allocation. Arbitrary pointer subtraction, code dereferencing
+a reconstructed side, and device execution are outside this result. The
+host probe exercises descriptors only. It never enables indirect CPU
+execution or adds checks to reconstruction.
+
+## Publication between blocks
+
+[PassBlocks.lean](../../verification/MriVerification/PassBlocks.lean)
+checks one generation of the curvature sum used by CG. The first event
+clears the accumulator, each block leader publishes its contribution
+to slot `block % count`, and the consumer reads after all publications.
+The checker takes the expected number of blocks separately from the
+trace. It permits arbitrary publication order, including collisions.
+Each checked slot fits the allocated prefix and contains exactly the
+block IDs assigned to it, independently of previous contents. These are
+identities of updates. The order can affect floating-point rounding.
+
+From `verification/` after `lake build`, run
+
+```sh
+c++ -std=c++17 -O1 -I ../runtime diagnostics/check_pass_blocks.cpp -o /tmp/check_pass_blocks
+/tmp/check_pass_blocks > /tmp/BlocksProbe.lean
+lake env lean /tmp/BlocksProbe.lean
+```
+
+A recording backend exercises `Passes::asked`, `last_of`, `Last::total`
+and `Passes::reduce`. It reuses the same accumulator for a second
+generation, reverses publication order and checks every slot after each
+update. The host path uses serial additions. Lean rejects missing clears,
+early reads, duplicate publications and invalid slot counts.
+
+The correspondence assumes a complete trace of a successful fused
+product, including completion of the clear before publication, one
+linearizable addition per block and visibility of all contributions
+before consumption. These are obligations on stream ordering and device
+atomics. Host submission alone does not establish them. The diagnostic
+runs only on CPU and adds no synchronization to a production launch.
+
+## Atomic publication by block leaders
+
+[PassAtomic.lean](../../verification/MriVerification/PassAtomic.lean)
+checks device publication in `Last::total`. For one
+generation between completed clear and consumption, the device contract
+gives a modification order per aligned double. A device-scope atomic RMW
+observes its immediate predecessor in that order. From the launch width,
+leader permutation, observed destinations and reads, Lean derives the
+`PassBlocks` execution and exactly one contribution per eligible leader
+in each slot. Independent slots can interleave arbitrarily. A plain
+read/add/store can lose a contribution when two leaders read zero.
+The checker rejects plain writes even in a lucky serial execution, stale
+atomic reads and swapped destinations.
+
+`diagnostics/check_pass_atomic.cpp` selects the device publication branch
+with a CPU implementation of `atomicAdd(double*, double)` locked per slot.
+Threads call the production reduction with one lane per block. Private
+address windows route intrinsic calls to shared slots and make a plain
+store regression fail without racing the host. Distinct powers of two
+check each observed predecessor and final sum exactly. Lean checks 30
+traces across 1–11 leaders and 1–8 slots. This assumes CUDA implements
+the intrinsic contract and all accesses to a live slot are covered.
+It proves neither GPU code generation nor stream ordering, floating-point
+reproducibility or visibility of unrelated memory under relaxed atomics.
+
+From `verification/` after `lake build`, run
+
+```sh
+c++ -std=c++17 -O1 -pthread -I ../runtime diagnostics/check_pass_atomic.cpp -o /tmp/check_pass_atomic
+/tmp/check_pass_atomic > /tmp/AtomicProbe.lean
+lake env lean /tmp/AtomicProbe.lean
+```
+
+## Stream ordering for the fused CG scalar
+
+[PassOrdering.lean](../../verification/MriVerification/PassOrdering.lean)
+uses stream FIFO or waits covering the relevant command positions.
+The clear of PQ must finish before publication starts. Every block of
+the publishing launch must finish before either reader begins. Combining
+this order with the completed launch's `PassAtomic` contract gives each
+active slot exactly its designated contributors. Reuse must wait through
+`Turn`, the last reader of PQ. Lean rejects missing and stale waits,
+including releasing after `Reduce` alone. By induction, checking each
+handoff suffices to retire every earlier use of the same bank, even
+when the stream changes repeatedly.
+
+The CPU probe runs three iterations of the actual `cg` loop through
+`apply`, LINES dispatch and both variants of `Turn`. A recording backend
+and stand-in line kernel check slot identity, stream and `Ends` forwarding.
+Lean checks the resulting submission positions and both reuse edges.
+From `verification/` after `lake build`, run
+
+```sh
+c++ -std=c++17 -O1 -I ../runtime diagnostics/check_pass_ordering.cpp -o /tmp/check_pass_ordering
+/tmp/check_pass_ordering > /tmp/OrderingProbe.lean
+lake env lean /tmp/OrderingProbe.lean
+```
+
+This covers the successful plain fused path with a single publishing
+launch, a non-null solution buffer and exclusive access to PQ. The CUDA
+backend passes its stream to `cudaMemsetAsync`, the line library via
+`queue()` and `k_pass`. We assume successful submission, actual use of
+the indicated stream, full visibility on completion and correct event
+generations. The probe exercises no driver, device kernels, fallback
+paths or parallel streams. Cross-stream examples are Lean checks only.

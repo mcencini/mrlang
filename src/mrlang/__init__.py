@@ -23,6 +23,7 @@ from . import _wisdom as wisdom
 from . import design, nets, priors, trains, uncertainty
 from ._across import joint_series
 from ._adam import adam
+from ._adaptive_cg import adaptive_cg
 from ._algebra import (
     Identity,
     Zero,
@@ -51,6 +52,7 @@ from ._gauss_newton_steps import gauss_newton_steps
 from ._grappa import Grappa, SliceGrappa
 from ._implicit_echo import implicit_echo_fit
 from ._inr import INR
+from ._jacobian_precision import plan_jacobian
 from ._joint import JointCoils, LookLocker, LookLockerT1, SmoothMaps, SmoothUnknown
 from ._lbfgs import lbfgs
 from ._least_squares import least_squares, lsmr, lsqr
@@ -73,6 +75,7 @@ from ._misfit import Misfit
 from ._model import IRGNMBlock, SignalModel, gauss_newton, irgnm
 from ._nlop import NonlinearOperator, TorchFunction
 from ._nufft import NUFFT
+from ._operator_precision import plan_precision
 from ._partial_fourier import RealImage
 from ._pocs import POCSBlock, pocs
 from ._precision_solve import LeastSquares, solve
@@ -172,6 +175,7 @@ __all__ = [
     "jit_compile_count",
     "threads_attached",
     "cg",
+    "adaptive_cg",
     "cg_plan",
     "cg_steps",
     "LeastSquares",
@@ -180,6 +184,8 @@ __all__ = [
     "least_squares",
     "tune_least_squares",
     "tune_sense_storage",
+    "plan_precision",
+    "plan_jacobian",
     "load_least_squares_plan",
     "lsmr",
     "lsqr",

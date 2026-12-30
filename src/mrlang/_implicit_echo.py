@@ -5,8 +5,9 @@ from copy import copy
 import torch
 
 from ._autograd import live
-from ._echoes import MultiEcho
-from ._gauss_newton_steps import _fit_penalty
+from ._echoes import InversionMultiEcho, MultiEcho
+from ._gauss_newton_steps import _fit_penalty, _fit_signal
+from ._joint import LookLocker
 from ._least_squares import _aliases
 from ._linop import LinearOperator, as_given
 
@@ -95,7 +96,7 @@ def _equation(model, grid, per_echo):
         f = copy(fixed)
         vars(f).update(zip(names, weights, strict=True))
 
-        prediction, pull = torch.func.vjp(f, x)
+        prediction, pull = torch.func.vjp(_fit_signal(f), x)
         if grid is None:
             normal = power * prediction
         else:
@@ -176,7 +177,7 @@ class _Stationary(torch.autograd.Function):
 
 
 def implicit_echo_fit(
-    model: MultiEcho,
+    model: MultiEcho | InversionMultiEcho | LookLocker,
     y: torch.Tensor,
     x0: torch.Tensor,
     *,
@@ -195,8 +196,9 @@ def implicit_echo_fit(
     positive definite with condition number at most max_condition and
     the Newton correction norm at most tol * max(1, ||x||).
 
-    Supports unsmoothed MultiEcho and InversionMultiEcho, one complex64
-    CPU fit, torch.autograd.forward_ad and mixed reverse products.
+    Supports unsmoothed MultiEcho and InversionMultiEcho, and LookLocker
+    and LookLockerT1 without interpolation. One complex64 CPU fit,
+    torch.autograd.forward_ad and mixed reverse products.
     For sensitivities with a shared Cartesian Sense encoding,
     pass encoding=mr.Sense(maps) and y of shape (echoes, coils, *spatial).
     The prediction then becomes encoding(model(x)). An optional fixed
