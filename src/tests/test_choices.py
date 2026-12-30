@@ -1245,6 +1245,8 @@ def tries_all(monkeypatch, name=_composed.PARTS) -> list[str]:
 
     monkeypatch.setattr(_choices, "pick", pick)
     monkeypatch.setattr(_choices, "tries", lambda: True)
+    # Not from the wisdom of a whole run (MRLANG_TEST_WISDOM): then nothing is tried.
+    monkeypatch.setattr(_choices, "remembered", lambda *_: None)
     return took
 
 
