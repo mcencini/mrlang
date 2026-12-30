@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from typing import Literal
 
 import torch
 
@@ -25,12 +26,13 @@ def shifted(
     lam: float,
     tol: float = 1e-5,
     tile: int = 1024,
-    project: bool = False,
+    project: Literal["rhs", "solution"] | None = None,
 ) -> torch.Tensor:
     """Solve (A* A + lam I) x = b by small Cholesky solves in complex128.
 
-    With project=True return A x and check its shifted normal equation
-    against A b. Round only the returned vector.
+    With project="rhs" solve against A* b instead. With project="solution"
+    return A x and check its shifted normal equation against A b.
+    Round only the returned vector.
     At most tile vectors at once. Check each complex64 answer against the
     original local equation at relative tolerance tol. No iterative fallback.
     """
@@ -40,7 +42,10 @@ def shifted(
     if type(encoding) is not Mix:  # noqa: E721
         raise TypeError("expected a Mix encoding")
     encoding._renew()
-    shape = encoding.oshape if adjoint else encoding.ishape
+    domain, codomain = encoding.ishape, encoding.oshape
+    if adjoint:
+        domain, codomain = codomain, domain
+    shape = codomain if project == "rhs" else domain
     if (
         encoding.packed
         or encoding.places is not None
@@ -75,9 +80,7 @@ def shifted(
     places = matrices.shape[:-2]
     rhs = b.movedim(encoding.axis, -1).unsqueeze(0).unsqueeze(-2)
     shared = rhs.shape[: -len(places) - 1]
-    result = b.new_empty(
-        (encoding.ishape if adjoint else encoding.oshape) if project else shape
-    )
+    result = b.new_empty(codomain if project == "solution" else domain)
     out = result.movedim(encoding.axis, -1).unsqueeze(0).unsqueeze(-2)
     for pos in _tiles(places, tile):
         a = matrices[pos].cdouble()
@@ -95,15 +98,19 @@ def shifted(
             target = rhs[index].permute(1, 2, 0).cdouble()
             if not bool(torch.isfinite(target).all()):
                 raise FloatingPointError("nonfinite Mix right side")
+            if project == "rhs":
+                # Rounding A* b before solving can inject a component along
+                # an almost-null direction, amplified by up to 1 / lam.
+                target = a.mH @ target
             solution = torch.cholesky_solve(target, factor)
-            if project:
+            if project == "solution":
                 # A large null-space component can swamp the useful digits
                 # if the intermediate solution is rounded before applying A.
                 solution = a @ solution
                 target = a @ target
             solution = solution.cfloat()
             x = solution.cdouble()
-            op = a.mH if project else a
+            op = a.mH if project == "solution" else a
             residual = op.mH @ (op @ x) + lam * x - target
             if not bool((residual.norm(dim=1) <= tol * target.norm(dim=1)).all()):
                 raise FloatingPointError("Mix block failed the original residual check")

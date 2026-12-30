@@ -454,15 +454,21 @@ def _normal_solve(a, b, damp, tol, iters, check, size, method, reason, reduction
         if not initial:
             x = torch.zeros_like(rhs)
             reason = "stationary zero start"
+        elif reduction is not None and (
+            type(a) is Mix or (type(a) is _Adjoint and type(a.op) is Mix)
+        ):
+            # Keep the adjoint product inside the complex128 tile on either
+            # side of the solve. The native rhs above sets the stopping scale.
+            x = _mix_solve.shifted(
+                reduction[0], b, lam=lam, tol=tol, project="solution" if dual else "rhs"
+            )
+            reason = "independent dense Mix blocks"
+            if dual:
+                reason += " on the data side"
         elif dual:
-            # (AᴴA + λI)⁻¹ Aᴴb = Aᴴ (AAᴴ + λI)⁻¹ b.
-            if type(a) is Mix or (type(a) is _Adjoint and type(a.op) is Mix):
-                x = _mix_solve.shifted(reduction[0], b, lam=lam, tol=tol, project=True)
-                reason = "independent dense Mix blocks"
-            else:
-                y, _, reason = _shifted._direct(a.H, b, lam, tol, *reduction)
-                x = a.H(y)
-                del y
+            y, _, reason = _shifted._direct(a.H, b, lam, tol, *reduction)
+            x = a.H(y)
+            del y
             reason += " on the data side"
         elif reduction is not None:
             x, _, reason = _shifted._direct(a, rhs, lam, tol, *reduction)
