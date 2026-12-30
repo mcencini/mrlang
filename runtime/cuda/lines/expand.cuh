@@ -266,12 +266,13 @@ struct Lines {
 	Boxed what;
 	int first;
 	size_t pairs;
+	uint64_t run;	/* of which run: a thread that has no work holds those of an earlier one */
 	std::once_flag once;
 	std::vector<float> sums, differences;
 
-	Lines(const Boxed& b, int first_, size_t pairs_) : what(b), first(first_), pairs(pairs_) {}
+	Lines(const Boxed& b, int first_, size_t pairs_, uint64_t run_) : what(b), first(first_), pairs(pairs_), run(run_) {}
 
-	bool is(const Boxed& b, int axis, size_t with) const { return (what == b) && (first == axis) && (pairs == with); }
+	bool is(const Boxed& b, int axis, size_t with, uint64_t now) const { return (what == b) && (first == axis) && (pairs == with) && (run == now); }
 
 	void make(const Terms& t)
 	{
@@ -335,7 +336,7 @@ class Expanding {
 		mine.kernel.from[0] = mine.kernel.from[1] = 0;
 		mine.only = 0;
 
-		const auto same = [&](const std::shared_ptr<Lines>& l) { return l && l->is(mine, first, t.pairs); };
+		const auto same = [&](const std::shared_ptr<Lines>& l) { return l && l->is(mine, first, t.pairs, run); };
 		const auto own = std::find_if(lines.begin(), lines.end(), same);
 
 		if (lines.end() != own)
@@ -369,7 +370,7 @@ class Expanding {
 			}
 
 			if (!found)
-				all.push_back(found = std::make_shared<Lines>(mine, first, t.pairs));
+				all.push_back(found = std::make_shared<Lines>(mine, first, t.pairs, run));
 		}
 
 		std::call_once(found->once, [&] { found->make(t); });
