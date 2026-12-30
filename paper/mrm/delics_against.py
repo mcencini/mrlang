@@ -2,6 +2,7 @@
 
     python paper/mrm/delics_against.py export WORK OUT --matrix 128
     BART=/path/to/bart python paper/mrm/delics_against.py run OUT --iters 40
+    python paper/mrm/delics_against.py objective OUT
 
 ``WORK/prepared.pt`` comes from ``delics_recon.py prepare``: whitened, compressed and
 shifted real data.  ``--matrix 256`` is the whole scan; a smaller one keeps the first
@@ -260,6 +261,66 @@ def run(args) -> None:
         print(name, shown, flush=True)
 
 
+def objective(args) -> None:
+    """What every saved image makes of the one function that all minimize, by one
+    operator and at a finer tolerance than any had, and how far it is from MRLang's."""
+    import torch
+
+    import mrlang as mr
+
+    def load(name):
+        return torch.from_numpy(np.load(args.out / f"{name}.npy")).to(args.device)
+
+    case = json.loads((args.out / "case.json").read_text())
+    shape = (case["rank"], *[case["matrix"]] * 3)
+    y, root = load("y"), load("root")
+    how = dict(traj=load("traj"), weights=root, basis=load("basis"))
+    A = mr.Sense(load("maps"), shape, tolerance=args.tolerance, **how)
+    y *= root
+    b, half = A.H(y), 0.5 * float(y.norm()) ** 2
+    del y
+    prior = mr.priors.LocallyLowRank(
+        (-3, -2, -1), case["weight"], block=8, randshift=False
+    )
+    _, sizes, weight = prior._grid(shape)
+    if list(sizes) != list(shape[1:]):
+        raise ValueError("a matrix that blocks of 8 do not divide")
+
+    def nuclear(x):
+        for a in (3, 2, 1):  # blocks before their voxels
+            x = x.unflatten(a, (-1, 8))
+        x = x.permute(1, 3, 5, 0, 2, 4, 6).reshape(-1, shape[0], 512)
+        parts = x.to(torch.complex128).split(4096)
+        return sum(
+            float(torch.linalg.eigvalsh(p @ p.mH).clamp(min=0).sqrt().sum())
+            for p in parts
+        )
+
+    path = args.out / f"{args.device}.objective.json"
+    said = {"tolerance": args.tolerance, "of zero": half, "solvers": {}}
+    for solver, kind in (("fista", f"{args.device} "), ("cg", f"{args.device}-cg ")):
+        files = sorted(args.out.glob(f"{kind}*.npy"))
+        rows, first = {}, args.out / f"{kind}MRLang.npy"
+        ref = np.load(first) if first.exists() else None
+        for f in files:
+            image = np.load(f).reshape(shape)
+            x = torch.from_numpy(image).to(args.device)
+            fit = 0.5 * float(torch.vdot(x.flatten(), A.N(x).flatten()).real)
+            fit += half - float(torch.vdot(x.flatten(), b.flatten()).real)
+            if solver == "fista":
+                penalty = weight * nuclear(x)
+            else:
+                penalty = 0.5 * args.l2 * float(x.norm()) ** 2
+            row = {"objective": fit + penalty, "data": fit, "penalty": penalty}
+            if ref is not None:
+                off = np.linalg.norm(image - ref) / np.linalg.norm(ref)
+                row["from MRLang"] = float(off)
+            rows[f.stem[len(kind) :]] = row
+            print(solver, f.stem[len(kind) :], row, flush=True)
+        said["solvers"][solver] = rows
+    path.write_text(json.dumps(said, indent=1) + "\n")
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="do", required=True)
@@ -289,5 +350,11 @@ if __name__ == "__main__":
         p.add_argument(
             "--machine", default="", help="processor or card, for the record"
         )
+    p = sub.add_parser("objective")
+    p.add_argument("out", type=pathlib.Path)
+    p.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
+    p.add_argument("--l2", type=float, default=1e-3, help="as the solves had it")
+    p.add_argument("--tolerance", type=float, default=1e-5)
+    p.set_defaults(run=objective)
     args = ap.parse_args()
     args.run(args)

@@ -5,7 +5,8 @@
 #   BART=.../bart BARTORCH=folder MACHINE="NVIDIA A40" bash paper/mrm/card.sh STEP...
 #
 # Steps, in the order of their worth: unpack recon export mrlang bartorch bart cg small
-# images ablation budgets.  Not solvers.py: least_squares takes data of a processor.
+# images objective ablation budgets.  Not solvers.py: least_squares takes data of a
+# processor.
 # A step done again replaces its rows and no others, so a stop between two steps loses
 # nothing.  Large files stay in WORK (30 GB, best in memory); OUT gets the results.
 # BARTORCH: where `pip install --no-deps --target` put it; only its own rows see it.
@@ -54,6 +55,13 @@ for step in "$@"; do
             --matrix 128 --device cuda ${LAM:+--lam "$LAM"}
         against 128 MRLang "MRLang, kernels" bartorch "BART, -U" BART \
             -- --solver cg --iters 30 --repeats 3
+        ;;
+    objective)  # one function of every image that WORK still holds
+        for at in "$WORK"/[0-9]*; do
+            held python -u "$here/delics_against.py" objective "$at" --device cuda
+            mkdir -p "$OUT/${at##*/}"
+            cp "$at/cuda.objective.json" "$OUT/${at##*/}/"
+        done
         ;;
     ablation)  # each of its processes takes the lock for itself
         python -u "$here/ablation.py" run "$OUT/ablation" --revision "${REVISION:?}" \
