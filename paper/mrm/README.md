@@ -113,9 +113,12 @@ Each writes its rows, `panels.json` and a finished figure (PDF, PNG) into its ow
 |---|---|---|
 | `ablation.py` | 2B, 2D | One `A^H A x` by seven stages (PyTorch, simplified by hand, operators one by one, fusion only, algebra only, compiled, compiled in a tight memory budget) for five encodings; time from three processes, memory from one of its own, error against complex128. The four corners of fusion and algebra are ways of calling the public interface; no pass is switched off inside the compiler. |
 | `delics_maps.py` | 6C, S8A, S8B | Matches the published Deli-CS volumes with `mr.Dictionary` in all voxels and refuses to draw unless T1 and T2 are the published maps. `--recon` adds our own reconstruction. |
+| `delics_brain.py` | 6C, S8 | The mask of the whole brain (`bart bet`): the authors' own leaves out much of the cortex. |
 | `delics_recon.py` | 6C, S8 | The raw scan: whitening, ROVir, alignment with the published volume, sensitivities, FISTA with a locally low rank prior. Its docstring lists what differs from the public pipeline. |
 | `validation.py` | S3A to S3C | The random encodings of the test suite on seeds of this figure's own; every seed stays in `rows.jsonl`. |
 | `noise.py` | 7A to 7C, S10A, S10B | Standard deviations by `mrlang.uncertainty` against 1,000 full runs. |
+| `classical.py` | 3A, 3B, 3D | One simulated 3-D radial subspace scan by BART, bartorch and MRLang (`src/tests/bench_against_bart.py`), with the exact iterate as the reference. |
+| `learning.py` | 5C, 5D | An image as a small network, and a training step of an unrolled network, against PyTorch. |
 | `solvers.py` | 4B, 4C, S6A to S6C | Five regularized problems by LSQR, LSMR, CG and the direct solver; the choice by rules and by timing, and what the timing costs. |
 | `budgets.py` | S5B, S5C | One `A^H A x` under memory budgets of 1 to 1/16 of its own working memory; the memory really held is reported, not the budget. |
 

@@ -1,6 +1,7 @@
 """T1 and T2 of a public Deli-CS case, matched by ``mr.Dictionary`` in every voxel.
 
-    python paper/mrm/delics_maps.py CASE SHARED OUT --upstream SHA --revision SHA \
+    python paper/mrm/delics_maps.py CASE SHARED OUT --brain OUT/brain.npz \
+        --upstream SHA --revision SHA \
         [--recon "MRLang, 2 min=WORK/recon.npy"]
 
 ``CASE`` is ``data/testing/case000`` of Zenodo 7734431, ``SHARED`` its ``data/shared``.
@@ -9,9 +10,11 @@ Matched are the published reconstructions of 6 and of 2 minutes and those given 
 
 Two things are checked before anything is drawn, and written into the manifest: the maps
 of the published volumes against the T1 and T2 that the authors published beside them,
-and all volumes against the 6 minutes within the authors' own mask of the brain and
-their own three tissue classes. The 6 minutes are a longer scan by the same method, not
-truth."""
+and all volumes against the 6 minutes within the whole brain and three classes of
+tissue.  The brain is ``--brain`` (``delics_brain.py``): the authors' own mask leaves
+out much of the cortex, and their classes with it.  The classes are ranges of T1 of the
+6 minutes, whose two limits separate the authors' classes best.  The 6 minutes are a
+longer scan by the same method, not truth."""
 
 import argparse
 import csv
@@ -25,6 +28,7 @@ import numpy as np
 T1_MS, T2_MS = (0, 3000), (0, 200)  # shown, fixed before the maps were looked at
 AXIS, SLICE = 2, 150  # axial, through the ventricles
 RANK = 5
+LEAST_T1 = 400  # ms
 
 
 def sha256(path) -> str:
@@ -45,14 +49,22 @@ def matched(x: np.ndarray, atoms, values) -> np.ndarray:
     return D.match(torch.from_numpy(x), axis=-1).values.numpy()
 
 
-def tissues(case) -> tuple[np.ndarray, dict]:
-    """The authors' classes, named by their order in T1."""
+def tissues(case, brain) -> tuple[np.ndarray, dict, list]:
+    """Classes by T1 in the whole brain, with the limits of the authors' own classes."""
     import nibabel as nib
 
-    seg = np.asarray(nib.load(case / "T1_ref_6min_msk_seg.nii.gz").dataobj)
-    t1 = np.load(case / "T1_ref_6min.npy", mmap_mode="r")
-    order = sorted((1, 2, 3), key=lambda k: np.median(t1[seg == k]))
-    return seg, dict(zip(("White matter", "Gray matter", "CSF"), order, strict=True))
+    theirs = np.asarray(nib.load(case / "T1_ref_6min_msk_seg.nii.gz").dataobj)
+    t1 = np.load(case / "T1_ref_6min.npy")
+    order = sorted((1, 2, 3), key=lambda k: np.median(t1[theirs == k]))
+    limits = [LEAST_T1]
+    for low, high in zip(order, order[1:], strict=False):
+        v, w = np.sort(t1[theirs == low]), np.sort(t1[theirs == high])
+        at = np.arange(600, 2400, 10)
+        wrong = len(v) - np.searchsorted(v, at) + np.searchsorted(w, at)
+        limits.append(int(at[np.argmin(wrong)]))
+    # 0: outside, or shorter than any tissue of the brain.
+    seg = np.digitize(t1, limits) * brain
+    return seg, {"White matter": 1, "Gray matter": 2, "CSF": 3}, limits
 
 
 def shown(v: np.ndarray) -> np.ndarray:
@@ -66,7 +78,7 @@ def short(label) -> str:
 
 def around(brain) -> tuple[slice, slice]:
     at = [np.where(shown(brain).any(1 - a))[0][[0, -1]] for a in (0, 1)]
-    return tuple(slice(max(lo - 4, 0), hi + 5) for lo, hi in at)
+    return tuple(slice(max(lo - 12, 0), hi + 13) for lo, hi in at)
 
 
 def main() -> None:
@@ -78,14 +90,16 @@ def main() -> None:
     ap.add_argument("out", type=pathlib.Path)
     ap.add_argument("--upstream", required=True, help="commit of SetsompopLab/deli-cs")
     ap.add_argument("--revision", required=True, help="commit of mrlang")
+    ap.add_argument("--brain", type=pathlib.Path, required=True)
     ap.add_argument("--recon", action="append", default=[], metavar="LABEL=FILE")
     args = ap.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     phi, table = args.shared / "phi.mat", args.shared / "dictionary.mat"
     atoms, t1, t2 = dictionary(phi, table, RANK)
     atoms, values = atoms.T.copy(), np.stack([t1, t2], 1).astype(np.float32)
-    seg, classes = tissues(args.case)
-    brain = seg > 0
+    given = np.load(args.brain)
+    brain, mask = given["brain"], json.loads(str(given["said"]))
+    seg, classes, limits = tissues(args.case, brain)
 
     volumes = {
         "Deli-CS reference, 6 min": args.case / "ref_6min.npy",
@@ -148,7 +162,7 @@ def main() -> None:
     provenance = {
         "dataset": "Deli-CS case000, not APULEIO",
         "revision": args.revision,
-        "configuration": f"axis {AXIS}, slice {SLICE}; rank {RANK}; published mask",
+        "configuration": f"axis {AXIS}, slice {SLICE}; rank {RANK}; mask: bart bet",
         "source": "Zenodo 7734431 case000 and shared; Deli-CS " + args.upstream[:12],
         "scope": "public-reference",
         "stand_in": True,
@@ -165,6 +179,7 @@ def main() -> None:
     text = json.dumps({"schemaVersion": 1, "panels": panels}, indent=1, allow_nan=False)
     (args.out / "panels.json").write_text(text + "\n")
     manifest |= {"provenance": provenance, "tissue_classes": classes}
+    manifest |= {"mask": mask, "T1 limits of the classes (ms)": limits}
     manifest["inputs"] = {p.name: sha256(p) for p in (phi, table)}
     manifest["note"] = (
         "The 6 minutes are the authors' longer scan, not a quantitative truth. "
