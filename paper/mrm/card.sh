@@ -4,7 +4,8 @@
 #   PACK=delics.pack WORK=/dev/shm/paper OUT=results LOCK=~/a40.lock \
 #   BART=.../bart BARTORCH=folder MACHINE="NVIDIA A40" bash paper/mrm/card.sh STEP...
 #
-# Steps, in the order of their worth: unpack recon export mrlang bartorch bart cg small.
+# Steps, in the order of their worth: unpack recon export mrlang bartorch bart cg small
+# images ablation budgets solvers.
 # A step done again replaces its rows and no others, so a stop between two steps loses
 # nothing.  Large files stay in WORK (12 GB, best in memory); OUT gets the results.
 # BARTORCH: where `pip install --no-deps --target` put it; only its own rows see it.
@@ -52,6 +53,20 @@ for step in "$@"; do
             --matrix 128 --device cuda ${LAM:+--lam "$LAM"}
         against 128 MRLang "MRLang, kernels" bartorch "BART, -U" BART \
             -- --solver cg --iters 30 --repeats 3
+        ;;
+    ablation)  # each of its processes takes the lock for itself
+        python -u "$here/ablation.py" run "$OUT/ablation" --revision "${REVISION:?}" \
+            --device cuda --lock "$LOCK" --threads 16
+        ;;
+    budgets)
+        python -u "$here/budgets.py" run "$OUT/budgets" --revision "${REVISION:?}" \
+            --base "$OUT/ablation" --device cuda --lock "$LOCK" --threads 16
+        ;;
+    solvers)
+        for problem in random regular weighted radial mix; do
+            held python -u "$here/solvers.py" run "$OUT/solvers" --device cuda \
+                --revision "${REVISION:?}" --size 512 --problems "$problem"
+        done
         ;;
     images)  # the middle slices of what every library gave, for the figures
         python - "$WORK" "$OUT" <<'P'

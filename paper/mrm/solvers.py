@@ -28,7 +28,7 @@ SAID = {"lsqr": "LSQR", "lsmr": "LSMR", "cg": "CG", "direct": "Direct"}
 DAMP, TOL, ITERS, COILS = 0.1, 1e-4, 400, 8
 
 
-def problems(n: int):
+def problems(n: int, device="cpu"):
     """``{name: (what it is, operator)}``."""
     from ablation import CASES, problem
 
@@ -37,7 +37,6 @@ def problems(n: int):
     CASES["solvers"] = ("", (n, n), COILS, 1, 1, 1, True)
     maps = problem("solvers")["maps"]
     g = torch.Generator().manual_seed(4)
-    E = mr.FFT((COILS, n, n), (1, 2)) @ mr.Coils(maps, (n, n))
     near = torch.linspace(-1, 1, n).abs()
     dense = (torch.rand(n, 1, generator=g) < 0.25 + (near[:, None] < 0.1)).float()
     regular = torch.zeros(n, n)
@@ -48,6 +47,9 @@ def problems(n: int):
     weights = dense * (0.2 + near[:, None]).sqrt()
     mix = torch.randn(48, 12, dtype=torch.complex64, generator=g)
     mix *= torch.logspace(0, -2, 12)
+    maps, dense, regular = (a.to(device) for a in (maps, dense, regular))
+    weights, traj, mix = (a.to(device) for a in (weights, traj, mix))
+    E = mr.FFT((COILS, n, n), (1, 2)) @ mr.Coils(maps, (n, n))
     return {
         "random": ("SENSE, random lines", mr.Sense(maps, mask=dense)),
         "regular": ("SENSE, regular 2 x 2", mr.Sense(maps, mask=regular)),
@@ -62,13 +64,20 @@ def residual(A, x, b) -> float:
     return float((A.H(A(x) - b) + DAMP**2 * x).norm() / g.norm())
 
 
+def done(device) -> None:
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+
+
 def timed(call, b):
+    done(b.device)
     start = time.perf_counter()
     out = call(b)
+    done(b.device)
     return out, 1e3 * (time.perf_counter() - start)
 
 
-def measure(name, title, A, rounds, rng, g) -> dict:
+def measure(name, title, A, rounds, rng, g, device="cpu") -> dict:
     import mrlang as mr
 
     how = {"damp": DAMP, "tol": TOL, "iters": ITERS}
@@ -76,12 +85,12 @@ def measure(name, title, A, rounds, rng, g) -> dict:
     def by(method, **more):
         return lambda b: mr.least_squares(A, b, method=method, **(how | more))
 
-    clean = A(torch.randn(A.ishape, dtype=torch.complex64, generator=g))
+    clean = A(torch.randn(A.ishape, dtype=torch.complex64, generator=g).to(device))
     level = 0.02 * float(clean.abs().square().mean().sqrt())
 
     def data():
         noise = torch.randn(clean.shape, dtype=clean.dtype, generator=g)
-        return clean + level * noise
+        return clean + level * noise.to(device)
 
     first, row = data(), {"problem": name, "title": title, "methods": {}}
     for method in METHODS:
@@ -130,15 +139,18 @@ def measure(name, title, A, rounds, rng, g) -> dict:
 
 
 def run(args) -> None:
+    from ablation import processor
+
     torch.set_num_threads(args.threads)
     args.dir.mkdir(parents=True, exist_ok=True)
     rng, g = random.Random(5), torch.Generator().manual_seed(5)
-    for name, (title, A) in problems(args.size).items():
+    for name, (title, A) in problems(args.size, args.device).items():
         if args.problems and name not in args.problems:
             continue
-        row = measure(name, title, A, args.rounds, rng, g)
+        row = measure(name, title, A, args.rounds, rng, g, args.device)
         row |= {"revision": args.revision, "threads": args.threads, "size": args.size}
         row |= {"damp": DAMP, "tol": TOL, "torch": torch.__version__}
+        row["processor"] = processor(args.device)
         (args.dir / f"{name}.json").write_text(json.dumps(row, indent=1) + "\n")
         times = {w: round(statistics.median(v), 1) for w, v in row["ms"].items()}
         worst = row["worst_residual"]
@@ -161,12 +173,13 @@ def middle(row, way) -> float:
 def panels(args) -> None:
     rows = read(args.dir)
     first = rows[0]
+    where = first.get("processor", "cpu")
 
     def provenance(what):
         return {
             "dataset": what,
             "revision": first["revision"],
-            "configuration": f"{first['size']}^2; tol {TOL}; damp {DAMP}; cpu",
+            "configuration": f"{first['size']}^2; tol {TOL}; damp {DAMP}; {where}",
             "source": "paper/mrm/solvers.py, one JSON file per problem",
             "scope": "development",
         }
@@ -308,6 +321,7 @@ def main() -> None:
     ap.add_argument("--problems", nargs="+", help="some of them, by name")
     ap.add_argument("--rounds", type=int, default=15)
     ap.add_argument("--threads", type=int, default=4)
+    ap.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
     args = ap.parse_args()
     if args.do == "run" and not args.revision:
         ap.error("--revision: the exact commit")

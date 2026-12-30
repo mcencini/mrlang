@@ -73,6 +73,8 @@ CASES = {
     "radial": ("Radial subspace", (256, 256), 8, 4, 200, 1, False),
     "field": ("Radial subspace, off-resonance", (256, 256), 8, 4, 200, 4, False),
 }
+#: Sizes on a card, where the others would be over in no time.
+CARD = {"lines3d": ("Cartesian 3-D", (256, 256, 256), 8, 1, 1, 1, True)}
 SMALL = {2: (32, 32), 3: (16, 16, 16)}
 TOLERANCE, UPSAMPLING = 1e-3, 1.25  # mrlang's defaults, given to all
 SEED = 20261230
@@ -173,6 +175,27 @@ class _Plans:
         return torch.from_numpy(out).view(k.shape[0], *self.shape).mul_(self.scale)
 
 
+class _CardPlans:
+    """The same on a card: mrlang's NUFFT as a black box, the same for every stage."""
+
+    def __init__(self, traj, shape, dtype, eps, upsampling, threads):
+        self.at, self.shape, self.ops = traj.reshape(-1, len(shape)), shape, {}
+        self.how = dict(tolerance=eps, upsampling=upsampling, toeplitz=False)
+
+    def _of(self, batch):
+        import mrlang as mr
+
+        if batch not in self.ops:
+            self.ops[batch] = mr.NUFFT(self.at, (batch, *self.shape), **self.how)
+        return self.ops[batch]
+
+    def forward(self, v):
+        return self._of(len(v))(v)
+
+    def adjoint(self, k):
+        return self._of(len(k)).H(k)
+
+
 def eager(p, dtype=torch.complex64, eps=TOLERANCE, upsampling=UPSAMPLING, coils=None):
     """Every operation as it is written; ``coils`` at a time, all if None."""
     shape, axes = p["shape"], tuple(range(-len(p["shape"]), 0))
@@ -181,7 +204,7 @@ def eager(p, dtype=torch.complex64, eps=TOLERANCE, upsampling=UPSAMPLING, coils=
     if "traj" in p:
         frames, samples = p["traj"].shape[:2]
         how = (dtype, eps, upsampling, torch.get_num_threads())
-        F = _Plans(p["traj"], shape, *how)
+        F = (_CardPlans if maps.is_cuda else _Plans)(p["traj"], shape, *how)
         in_time = basis[:, :, None]  # (coefficients, frames, 1)
 
         def E(x, m):
@@ -230,11 +253,13 @@ def eager(p, dtype=torch.complex64, eps=TOLERANCE, upsampling=UPSAMPLING, coils=
 
 def by_hand(p):
     """The simplified product: one transform there, one table, one transform back."""
+    on = p["maps"].device
+    p = {k: v.cpu() if torch.is_tensor(v) else v for k, v in p.items()}
     shape, maps, basis = p["shape"], p["maps"], p.get("basis")
     nd = len(shape)
     if "mask" in p and basis is None:  # the readout's transforms cancel
         axes = tuple(range(-nd, -1))
-        table = torch.fft.ifftshift(p["mask"], axes)
+        table, maps = torch.fft.ifftshift(p["mask"], axes).to(on), maps.to(on)
 
         def normal(x):
             k = torch.fft.fftn(maps * x, dim=axes).mul_(table)
@@ -259,6 +284,8 @@ def by_hand(p):
             psf = F.adjoint(parts[a].conj() * parts)
             psf = torch.fft.fftn(torch.fft.ifftshift(psf, axes), dim=axes)
             table[a] = psf * (math.sqrt(math.prod(fine)) / math.prod(shape))
+    table, maps = table.to(on), maps.to(on)
+    p = {"c": p["c"].to(on)} if "c" in p else {}
 
     def normal(x):
         if "c" in p:
@@ -332,14 +359,32 @@ def digest(p) -> str:
 def one(args) -> dict:
     """One stage of one case, in this process."""
     torch.set_num_threads(args.threads)
+    card = args.device == "cuda"
     p, x = None, None
+
+    def there(p):
+        to = args.device
+        return {k: v.to(to) if torch.is_tensor(v) else v for k, v in p.items()}
+
     if args.what == "memory":
-        q = problem(args.case, small=True)
+        q = there(problem(args.case, small=True))
         stage(args.stage, q)[0](q["x"])
         del q
     p = problem(args.case)
-    x = p["x"]
     row = {"input_sha256": digest(p)}
+    p = there(p)
+    x = p["x"]
+    if args.what == "memory" and card:  # what PyTorch gave out, plans' work space too
+        before = torch.cuda.memory_allocated()
+        torch.cuda.reset_peak_memory_stats()
+        run, ops = stage(args.stage, p)
+        run(x), run(x)
+        row["setup_peak_bytes"] = torch.cuda.max_memory_allocated() - before
+        row["kept_bytes"] = torch.cuda.memory_allocated() - before
+        torch.cuda.reset_peak_memory_stats()
+        run(x)
+        row["applying_bytes"] = torch.cuda.max_memory_allocated() - before
+        return row
     if args.what == "memory":
         before = held("VmRSS")
         pathlib.Path("/proc/self/clear_refs").write_text("5")
@@ -351,9 +396,16 @@ def one(args) -> dict:
         run(x)
         row["applying_bytes"] = held("VmHWM") - before
         return row
+
+    def done():
+        if card:
+            torch.cuda.synchronize()
+
+    done()
     start = time.perf_counter()
     run, ops = stage(args.stage, p)
     y = run(x)
+    done()
     row["first_result_ms"] = 1e3 * (time.perf_counter() - start)
     for _ in range(2):
         y = run(x)
@@ -361,15 +413,16 @@ def one(args) -> dict:
     while len(times) < 7 or (time.perf_counter() - since < 4 and len(times) < 200):
         start = time.perf_counter()
         y = run(x)
+        done()
         times.append(1e3 * (time.perf_counter() - start))
     row["evaluation_ms"] = times
     want = torch.load(args.reference)
     if want["input_sha256"] != row["input_sha256"]:
         raise ValueError("the reference is of other inputs")
-    want = want["y"]
+    want, y = want["y"], y.cpu()
     row["relative_l2"] = float((y.to(want) - want).norm() / want.norm())
     if ops:
-        row["plan"] = [op.plan("cpu") for op in ops if hasattr(op, "plan")]
+        row["plan"] = [op.plan(args.device) for op in ops if hasattr(op, "plan")]
     return row
 
 
@@ -380,7 +433,9 @@ def reference(args) -> None:
     torch.save({"y": y, "input_sha256": digest(p)}, args.reference)
 
 
-def processor() -> str:
+def processor(device="cpu") -> str:
+    if device == "cuda":
+        return torch.cuda.get_device_name()
     rows = pathlib.Path("/proc/cpuinfo").read_text().splitlines()
     return next(r.split(":")[1].strip() for r in rows if r.startswith("model name"))
 
@@ -389,14 +444,16 @@ def _child(args, case, name, what, reference_, budget=None) -> dict:
     env = dict(os.environ)
     if what == "memory":
         env |= {"MALLOC_MMAP_THRESHOLD_": "65536", "MALLOC_TRIM_THRESHOLD_": "0"}
+    held = ["flock", args.lock] if args.lock else []  # a card that others use too
     with tempfile.TemporaryDirectory() as cache:  # nothing remembered from before
         env["MRLANG_CACHE"] = cache
         run = [sys.executable, __file__, "one", str(args.dir), "--case", case]
         run += ["--stage", name, "--what", what, "--reference", str(reference_)]
-        run += ["--threads", str(args.threads)]
+        run += ["--threads", str(args.threads), "--device", args.device]
         if budget:
             env["MRLANG_MEMORY_BUDGET"] = str(budget)
-        done = subprocess.run(run, env=env, capture_output=True, text=True, timeout=900)
+        how = dict(env=env, capture_output=True, text=True)
+        done = subprocess.run([*held, *run], timeout=3600 if held else 900, **how)
     if done.returncode:
         last = (done.stderr.strip().splitlines() or [f"exit {done.returncode}"])[-1]
         return {"status": "failed", "reason": last[:300]}
@@ -411,6 +468,7 @@ def run(args) -> None:
             ref = pathlib.Path(work) / "reference.pt"
             _reference = [sys.executable, __file__, "reference", str(args.dir)]
             _reference += ["--case", case, "--reference", str(ref)]
+            _reference += ["--device", args.device]
             subprocess.run([*_reference, "--threads", str(args.threads)], check=True)
             compiled = None
             for name in args.stages:
@@ -438,7 +496,7 @@ def run(args) -> None:
                         "seed": SEED,
                         "threads": args.threads,
                         "torch": torch.__version__,
-                        "processor": processor(),
+                        "processor": processor(args.device),
                         "platform": platform.platform(),
                         "rtol": args.rtol if cartesian else args.rtol_nufft,
                     },
@@ -504,6 +562,7 @@ def panels(args) -> None:
     """The renderer's panels 2B and 2D, a table of all rows, and the finished figure."""
     rows = rows_of(args.dir)
     first = next(iter(next(iter(rows.values())).values()))
+    where = first["configuration"]["processor"]
 
     def said(what, configuration):
         return {
@@ -553,7 +612,7 @@ def panels(args) -> None:
     out = {
         "2B": {
             "kind": "bars",
-            "provenance": said(title, f"{shown}; cpu; normal operator"),
+            "provenance": said(title, f"{shown}; {where}; normal operator"),
             "metrics": [
                 {
                     "label": "Median time (range of starts)",
@@ -566,7 +625,7 @@ def panels(args) -> None:
         "2D": {
             "kind": "xy",
             "provenance": said(
-                f"{len(rows)} encodings", "all cases; cpu; normal operator"
+                f"{len(rows)} encodings", f"all cases; {where}; normal operator"
             ),
             "xLabel": "Median time (ms)",
             "yLabel": "Relative L2 error",
@@ -707,7 +766,11 @@ def main() -> None:
     ap.add_argument("--what", choices=["time", "memory"])
     ap.add_argument("--reference", type=pathlib.Path)
     ap.add_argument("--starts", type=int, default=3, help="processes that are timed")
+    ap.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
+    ap.add_argument("--lock", default="", help="file that a card's users lock")
     args = ap.parse_args()
+    if args.device == "cuda":
+        CASES.update(CARD)
     if args.do == "run":
         if not args.revision:
             ap.error("--revision: the exact commit of the source and its libraries")

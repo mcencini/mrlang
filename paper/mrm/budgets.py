@@ -42,12 +42,12 @@ def run(args) -> None:
         with tempfile.TemporaryDirectory() as work:
             ref = pathlib.Path(work) / "reference.pt"
             make = [sys.executable, ab.__file__, "reference", str(args.dir)]
-            make += ["--case", case, "--reference", str(ref)]
+            make += ["--case", case, "--reference", str(ref), "--device", args.device]
             subprocess.run([*make, "--threads", str(args.threads)], check=True)
             for share in (None, *SHARES):
                 budget = None if share is None else max(int(free * share), 1 << 20)
                 row = {"share": share, "budget_bytes": budget, "status": "ok"}
-                child = types.SimpleNamespace(dir=args.dir, threads=args.threads)
+                child = types.SimpleNamespace(**vars(args))
                 times = []
                 for what in ("time",) * args.starts + ("memory",):
                     row |= ab._child(child, case, "compiled", what, ref, budget)
@@ -69,6 +69,7 @@ def run(args) -> None:
 def panels(args) -> None:
     found = [args.dir / f"{c}.json" for c in CASES]
     rows = [json.loads(p.read_text()) for p in found if p.is_file()]
+    where = rows[0]["configuration"]["processor"]
 
     def panel(label, value):
         series = []
@@ -87,7 +88,7 @@ def panels(args) -> None:
             "provenance": {
                 "dataset": f"{len(rows)} encodings",
                 "revision": rows[0]["revision"],
-                "configuration": "compiled A^H A x; cpu; sizes of ablation.py",
+                "configuration": f"compiled A^H A x; {where}; ablation.py's sizes",
                 "source": "paper/mrm/budgets.py",
                 "scope": "development",
             },
@@ -158,6 +159,8 @@ def main() -> None:
     ap.add_argument("--cases", nargs="+", default=list(CASES), choices=list(CASES))
     ap.add_argument("--starts", type=int, default=3)
     ap.add_argument("--threads", type=int, default=4)
+    ap.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
+    ap.add_argument("--lock", default="", help="file that a card's users lock")
     args = ap.parse_args()
     if args.do == "run" and not (args.revision and args.base):
         ap.error("--revision and --base are needed")
