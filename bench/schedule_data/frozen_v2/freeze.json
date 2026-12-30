@@ -152,6 +152,27 @@
     "start-3": "2eaeb7ae7c2510845ebdafd7454630e065d69949ac2ca37dc6706efa26118cc4",
     "unpacked": "7e8ae4aebae4ed3db15bb015d82c86958bfaea6d39937fc8f87b4c2477c43f71"
    }
+  },
+  "replays": {
+   "scorer_output_sha256": {
+    "producer, packed": "c1ead23915d006e36b0f99b7f498589cccb6efe4038bffa1b86b3005132f0ad3",
+    "CPU lane, stdout": "6fe1eb1635d0839d5b0014930ba67dc70e51890a9ba271f0d71041bbe11f1d54"
+   },
+   "independent": [
+    "https://github.com/mcencini/mrlang/issues/412#issuecomment-8237211174",
+    "https://github.com/mcencini/mrlang/issues/412#issuecomment-8237709095",
+    "https://github.com/mcencini/mrlang/issues/412#issuecomment-8238314624"
+   ],
+   "zero_allowance_of_round_3_alone": 186
+  },
+  "contention": {
+   "report": "https://github.com/mcencini/mrlang/issues/412#issuecomment-8237705930",
+   "commit": "bcac0184f288a1c9f82f90fae89842ba91ad239b",
+   "files": {
+    "bench/schedule_data/runner-campaign-e74adb02.events.json": "32e49e8c217122fc3e5bc78d51dbd7f7c18091481736de4b240867d305c4b9a9",
+    "bench/schedule_data/runner-campaign-e74adb02.overlaps.txt": "a081c76ed2d8d1c271d98d68d1bde57a4c01580bcbe12cd05e94faa59354af8f"
+   },
+   "limit": "the campaign was not free of contention: cutting out, scoring, packing and copying round 1 lay beside x-14, c01-40, c00-42 and c01-30 of round 2, those of round 2 beside c01-12, x-12 and c00-09 of round 3; cutting out, copies and one checksum were not pinned. C there differs by at most 0.3 % from the other rounds and all seven hit, which does not prove that there was no effect. The list was made afterwards; other users of the processor were not seen. Nothing is left out or repeated"
   }
  },
  "known_limits": [
@@ -164,7 +185,8 @@
   "choice by trials: a way that holds less is taken when its trial is within 1.05 of the fastest, the same number as the bar for a hit, so nothing is left for the error of a trial (c11-16, A at 256 with 8 coils and regular 3 x 2: launches 4 for launches 8; timed 1.000, 1.051 and 1.053 in the three starts); c11-10, -19, -35, -38 lie near",
   "the thresholds are met with the 2 MiB allowance and with 1 %, not without any allowance (184 of 248)",
   "\"cold\" means empty wisdom and a new process, not an empty cache of the driver: a first call can take some 30 s (x-12: 30.8 s in one start, 3.2 s in the others)",
-  "c11-24 takes 165 of the 180 s"
+  "c11-24 takes 165 of the 180 s",
+  "development ran beside packing and scoring in seven rows (development.contention)"
  ],
  "used_evidence": {
   "96": "35 cubes in bench/timings.jsonl; controls of shots, no scored rows",
@@ -176,7 +198,9 @@
  },
  "overlaps_disclosed": [
   "104 folds to 96 along one axis (3 x 2)",
-  "112, 136, 184, 208 are axes of other shapes in bench/timings.jsonl"
+  "112, 136, 184, 208 are axes of other shapes in bench/timings.jsonl",
+  "104 and 208 are square planes of volumes in docs/design/planes-in-cache.md",
+  "n = 104 has a plane of 208 x 208, and folds, slices and slabs give lengths that development also had (16, 24, 32, 40, 96 and others): no claim of unseen transform lengths"
  ],
  "build_and_runner": {
   "commit": "e74adb02e03c74c54c3cbda0897dab5eaef5974f",
@@ -360,5 +384,323 @@
   "final_test": "once, on cases drawn by GPT; a failed test stays failed",
   "source": "main at the commit above, no change of compose.h, score.h, machines.h, runtime, _choices, _composed, _apply, _stream, _rigid until it is judged",
   "kernels": "a missed case keeps its kernel by hand and is listed with its cause"
+ },
+ "eligible_domain": {
+  "drawn_from": {
+   "low": {
+    "sizes": [
+     104,
+     112,
+     136,
+     152
+    ],
+    "coils": [
+     3,
+     4,
+     5
+    ]
+   },
+   "high": {
+    "sizes": [
+     184,
+     208,
+     232
+    ],
+    "coils": [
+     7,
+     9,
+     10
+    ]
+   }
+  },
+  "how": "domain.py lists what the planner of e74adb02 lists for a card (any.cu compiled for a processor) for all 56 directions at each size with all six coil counts, and for every graph that the generator can give at its own coils; capacity.py makes the table. Zeros in place of maps and images, masks and places from a generator with a seed of its own. Nothing timed, no case of a manifest made, nothing left out for its result",
+  "products": 6618,
+  "sizes": {
+   "104": {
+    "transform_lengths": [
+     13,
+     16,
+     24,
+     32,
+     40,
+     52,
+     96,
+     104,
+     208
+    ],
+    "fine_grid_off_the_grid": 144,
+    "fine_grid_of_the_convolution": 270,
+    "memory_bound_bytes": {
+     "core": 5239064960,
+     "composition": 3446442944
+    },
+    "memory_bound_case": {
+     "core": "off the grid, a volume, N, 10 coils",
+     "composition": "['basis', 0, 104, 5, 40, 5, 12], A, 5 coils"
+    },
+    "fits": true
+   },
+   "112": {
+    "transform_lengths": [
+     14,
+     16,
+     24,
+     32,
+     36,
+     40,
+     56,
+     108,
+     112,
+     224
+    ],
+    "fine_grid_off_the_grid": 144,
+    "fine_grid_of_the_convolution": 288,
+    "memory_bound_bytes": {
+     "core": 5878338560,
+     "composition": 3653968832
+    },
+    "memory_bound_case": {
+     "core": "off the grid, a volume, N, 10 coils",
+     "composition": "['basis', 0, 112, 5, 40, 5, 12], A, 5 coils"
+    },
+    "fits": true
+   },
+   "136": {
+    "transform_lengths": [
+     16,
+     17,
+     24,
+     32,
+     40,
+     44,
+     68,
+     132,
+     136,
+     272,
+     288
+    ],
+    "fine_grid_off_the_grid": 180,
+    "fine_grid_of_the_convolution": 360,
+    "memory_bound_bytes": {
+     "core": 9869172224,
+     "composition": 4368780224
+    },
+    "memory_bound_case": {
+     "core": "off the grid, a volume, N, 10 coils",
+     "composition": "['basis', 0, 136, 5, 40, 5, 12], A, 5 coils"
+    },
+    "fits": true
+   },
+   "152": {
+    "transform_lengths": [
+     16,
+     19,
+     24,
+     32,
+     40,
+     48,
+     76,
+     144,
+     152,
+     304,
+     320
+    ],
+    "fine_grid_off_the_grid": 192,
+    "fine_grid_of_the_convolution": 384,
+    "memory_bound_bytes": {
+     "core": 12480553472,
+     "composition": 4922182592
+    },
+    "memory_bound_case": {
+     "core": "off the grid, a volume, N, 10 coils",
+     "composition": "['basis', 0, 152, 5, 40, 5, 12], A, 5 coils"
+    },
+    "fits": true
+   },
+   "184": {
+    "transform_lengths": [
+     16,
+     23,
+     24,
+     32,
+     40,
+     60,
+     92,
+     180,
+     184,
+     368,
+     384
+    ],
+    "fine_grid_off_the_grid": 240,
+    "fine_grid_of_the_convolution": 480,
+    "memory_bound_bytes": {
+     "core": 20478917120,
+     "composition": 10057280448
+    },
+    "memory_bound_case": {
+     "core": "off the grid, a volume, N, 10 coils",
+     "composition": "['basis', 1, 184, 10, 40, 5, 12, 16], A, 10 coils"
+    },
+    "fits": true
+   },
+   "208": {
+    "transform_lengths": [
+     16,
+     24,
+     26,
+     32,
+     40,
+     68,
+     104,
+     204,
+     208,
+     416
+    ],
+    "fine_grid_off_the_grid": 270,
+    "fine_grid_of_the_convolution": 540,
+    "memory_bound_bytes": {
+     "core": 12951716352,
+     "composition": 12255081408
+    },
+    "memory_bound_case": {
+     "core": "alike, last, basis of 4, N, 10 coils",
+     "composition": "['basis', 1, 208, 10, 40, 5, 12, 16], A, 10 coils"
+    },
+    "fits": true
+   },
+   "232": {
+    "transform_lengths": [
+     16,
+     24,
+     29,
+     32,
+     40,
+     76,
+     116,
+     228,
+     232,
+     464,
+     512
+    ],
+    "fine_grid_off_the_grid": 300,
+    "fine_grid_of_the_convolution": 600,
+    "memory_bound_bytes": {
+     "core": 43654911488,
+     "composition": 14721989568
+    },
+    "memory_bound_case": {
+     "core": "off the grid, a volume, N, 10 coils",
+     "composition": "['basis', 1, 232, 10, 40, 5, 12, 16], A, 10 coils"
+    },
+    "fits": true
+   }
+  },
+  "lengths": "the general passes take every length in every product that they take at all: no way is refused for a length. The line kernels alone refuse the odd ones (13, 17, 19, 23, 29: the n/8 slices of the stack with a basis of 4); there the general passes run, and all their ways and the public call on a processor give the image within 3e-7 (24 x 40 in plane, own data)",
+  "fine_grids": "by FINUFFT's rule, even with factors 2, 3 and 5 at an oversampling of 1.25; computed, not read from a plan on the card",
+  "without_general_passes": {
+   "off the grid, a plane, A: NUFFT is no factor of passes": 42,
+   "off the grid, a plane, AH: NUFFT.H is no factor of passes": 42,
+   "off the grid, a volume, A: NUFFT is no factor of passes": 42,
+   "off the grid, a volume, AH: NUFFT.H is no factor of passes": 42,
+   "a filter of a real volume, A: RealFilter is no factor of passes": 42,
+   "off the grid, a volume, N: NUFFT is no factor of passes": 6
+  },
+  "memory_bound": {
+   "rule": "arrays given + input + 3 outputs + the larger of 3 times the largest array between two factors and the scratch of the hungriest way listed + 2 GiB; off the grid also 2 fine grids of all coils and 2 of the convolution",
+   "card_bytes": 47697690624,
+   "checked": "round 1 of development: no peak of 248 rows exceeds it, first call included; the nearest is c11-07 at 0.72 of it",
+   "chosen_after_looking": "with 4 in place of 3 one product goes over the card, off the grid in a volume, N, 232 with 9 and 10 coils (50 and 54 GB by that rule); the same product at 256 with 8 coils was measured at 2.1 GB in all, so the bound is far too high there. None is left out",
+   "not_covered": "a bound by rule and not a proof; time is not predicted"
+  },
+  "files": {
+   "domain.py": "1addad35616b939544325fc7cf406ba8b08a230c659bbd3d02afb48572ac1a25",
+   "capacity.py": "ab1a3e1c749a6418025f5d0a160d93da3c8dd51f8cb7add4e13bd88e8d4c5337",
+   "domain.json": "f85b7ed5579780a331e08e38939dd1c82124a7f34d3c8568aeed0ad3b2d763c4",
+   "domain.jsonl.xz": "0bf4f3ed2508f99b4c879292f8696d86ceb500c14076d2c3c3320bed57913d64",
+   "domain-development.jsonl.xz": "c15223dd8f81f6d1d2be8a1043e03599dcda0230369c2feaeb036a68989c1763"
+  }
+ },
+ "used_evidence_ledger": {
+  "comments": [
+   "https://github.com/mcencini/mrlang/issues/412#issuecomment-8218001592",
+   "https://github.com/mcencini/mrlang/issues/412#issuecomment-8218457662"
+  ],
+  "judge": "https://github.com/mcencini/mrlang/issues/412#issuecomment-8218420610",
+  "since_then": "no timing that adds an exclusion. A40: only the sizes and the eight graphs of development, and 256 and 128 for the paper; the tests of the last night use small images and compare no ways. Searched on 2026-12-31 (Rome): bench, paper, docs, tools, examples and src of all 668 branches of the repository, for the seven sizes as cubes, powers and size arguments; bench and paper also for two equal axes",
+  "found_by_the_search": [
+   "volume 88 x 104^2 and planes 192 x 208^2 in docs/design/planes-in-cache.md: rows of a table that compares two kernels for lengths with a factor 13, from before the ledger and not in it",
+   "bench/timings.jsonl: 42 rows with two axes of 112, 17 with two of 208, none a cube"
+  ],
+  "reading": "by the ruling in 8218420610 the base size is the n of the cube, so 104 and 208 stay; disclosed because they are square planes of eligible lengths, for the judge to decide",
+  "not_covered": "timings that nobody committed, on processors in other threads or in the lanes of the judge",
+  "canonical_graphs": "used_graphs are the 8 of the development manifest; no other graph is in any archive (8218457662)"
+ },
+ "budgets": {
+  "library_bytes_ceiling": 934897136,
+  "library_rule": "the 52 files above and no others, so the sum is also the exact size; a run with another sum or hash is void",
+  "device_bytes": "card size less what is in use before each row",
+  "memory_cap_of_a_row": "max(H, rules) + 2 MiB, by the scorer",
+  "mrlang_memory_budget": "none is set by the runner"
+ },
+ "policy_references": {
+  "commit": "e74adb02e03c74c54c3cbda0897dab5eaef5974f",
+  "sha256": {
+   "runtime/common/compose.h": "21ba352b2f4626fd54c21c0cc30a52ca8925762cc1d161c42adf11075fe659ba",
+   "runtime/common/score.h": "d1fb2f58ac7f4a58eda1f76eb920a5ee79fbb65026ddcc8ce86d6d0b5eb24ed4",
+   "runtime/common/machines.h": "2c3dcb0ccd54ddf4f3a4974c047a8585a7ffaffc917886c4658a886277cf775f",
+   "runtime/common/schedules.h": "4b7aeae60b273ec3450a3509c988127ec348e001536006cf1a924936fb284977",
+   "runtime/common/schedule.h": "9d2bd2be824c5edb7dc3ca7720a2fd72b40e0660561251a5708b7cf3efb42b3a",
+   "runtime/common/search.h": "ab4e06ce4eb102671cb30a7b2301e3a91ad0e8d1a8fe4bcb3052a5be6b4a162b",
+   "runtime/common/budget.h": "a600789c2f8522e17dcd55edb858d3ea8e9ade037acb27b16c289d07bda970bd",
+   "runtime/cuda/lines/any.cu": "5a7c34483f10d3af8783dbb18dc36a45fd9c96a84c902a720148eb40053a9a73",
+   "runtime/cuda/lines/any.cuh": "6e2acc68765e726d36abca41c402e2b05432fd5de28b2f5672a8a1d1b6b775e8",
+   "runtime/cuda/lines/transform.h": "515a3a37c88d6fbc95b5076b20d814a8df7b333626c1f3c8c60f4cfafc27451f",
+   "runtime/cuda/lines/fits.h": "d96825eb588a927c09a93fabb40f3403dae82f9f65442dc4c031414b8716cad0",
+   "runtime/cuda/lines/planes.h": "24bb7f5b657666731bd29c02b49de3af309f785d2bfddc0d0192b32d963dd330",
+   "src/mrlang/_choices.py": "2fd53fc69453aaa0b04cc5c7b85e2b7402acec0486173ee11f6858d788df38db",
+   "src/mrlang/_composed.py": "bf941c454e3a285cc82950d8e52b034d2e6b30c5b080ebf6ce15d7e17561b827",
+   "src/mrlang/_apply.py": "4ec228752297d3381de324df09126ec3c7fb57196296865fb55e7002e71966eb",
+   "src/mrlang/_stream.py": "bce20b1d39de8816953ea693a61f9e0b82496018c338ab9b4bfe20459c875f1f",
+   "src/mrlang/_wisdom.py": "f24a932b1bf77e7b08daa7d63923c5123399986a2cd3de8dfb7fd1718f4b786c",
+   "src/mrlang/_schedules.py": "734b894b7d75c50387901d00acd37252e4e2798195e320a27a64abf322237614",
+   "src/mrlang/_rigid.py": "c252ff18c87afd55341210d89cea1a3eed1490677bbd019d6744f868c9b5a081",
+   "src/mrlang/_linop.py": "d3a85fa1dfcb90c08b3f8b6765d8c576939de41367b9db46d26013f4c26e1036",
+   "src/mrlang/_nufft.py": "cf85c34aea6b26621e86167d38cc4c730d01cb14f5319d0390f0058c654aaa47"
+  },
+  "ways_and_their_order": "compose.h lists them, score.h and machines.h predict their time, _composed.py `_every_way` and `_taken` choose",
+  "trials": {
+   "where": "src/mrlang/_choices.py lines 45 to 55",
+   "runs_a_way": 5,
+   "ways_timed_fully": 4,
+   "brief_ms": 2.0,
+   "patience_s": 2.0
+  },
+  "leaner_way": {
+   "where": "runtime/common/machines.h lines 167 to 187",
+   "within": 1.05,
+   "saves_more_than_bytes": 33554432
+  },
+  "launch_and_resources": "any.cu, any.cuh, fits.h, planes.h: a block holds at most 48 KiB of shared memory; coils side by side in a launch by `largest()`; a way that works in more than the way by the rules and the kernels is not tried (`_taken`)",
+  "wisdom": "src/mrlang/_wisdom.py; each start of a row is a new process with an empty file of its own, nothing is carried from row to row",
+  "machine_model": "shipped, not fitted on the server: values under build_and_runner.calibration"
+ },
+ "final_run_isolation": "from the first row to the end of the last no extraction, scoring, packing, checksum or copy and no other work of ours on the server; only a light look at the log now and then. The rule for contaminated rows holds without exception",
+ "card_tests": {
+  "on_a216192c": {
+   "failed": 7,
+   "causes": "six assertions `dropped` that a remembered choice (wisdom) makes false, and one KeyError \"ready\" in test_the_same_bits_as_through_ctypes, in test_choices.py and test_call.py"
+  },
+  "repair": "#827, merged as 655f99e9: tests only, 6 lines, not in the frozen commit",
+  "first_checked_on": "a processor only, which was no run on a card",
+  "on_the_A40": {
+   "report": "https://github.com/mcencini/mrlang/issues/412#issuecomment-8237732308",
+   "build": "the frozen one with the two test files of 655f99e9",
+   "test_choices.py": "90 passed",
+   "test_call.py": "74 passed, 1 skipped",
+   "file": "bench/schedule_data/card-tests-e74adb02.txt",
+   "commit": "f54add9eac7208703189cbd48478906c360f04a9",
+   "sha256": "cda0cce69f219f591d0f6bda33ca723d58c84e95c5cfc75b58fb10ee4cc1de60"
+  },
+  "limit": "where a product on a card needs several launches the test now states that no single one is kept; that is no proof of equal bits. test_rigid.py and the other card tests were not run again on this build"
  }
 }
