@@ -431,6 +431,40 @@ MRLANG_EXPORT void mrlang_cpu_formula_read(const void *program, int64_t *sizes, 
 
 MRLANG_EXPORT int32_t mrlang_cpu_formula_group() { return GROUP; }
 
+/// C* P C for INT8 complex coil maps and alternating Fourier lines.
+/// P acts on pairs of adjacent spans by (u, v) -> (w, sign*w), with
+/// w = (u + sign*v)/2. Decode both maps in registers and reuse them
+/// for the adjoint. The caller supplies a distinct zeroed output.
+MRLANG_EXPORT int mrlang_cpu_sense_int8_pairs(
+    const int8_t *codes, const float *scales, const float *x, float *out,
+    int64_t coils, int64_t sites, int64_t span, int sign) {
+  if (sites < 1 || span < 1 || span > sites / 2 || sites % (2 * span) ||
+      coils < 1 || coils > INT64_MAX / 2 / sites || (sign != 1 && sign != -1))
+    return 0;
+  for (int64_t start = 0; start < sites; start += 2 * span) {
+    for (int64_t c = 0; c < coils; ++c) {
+      const int8_t *map = codes + 2 * sites * c;
+      const float scale = scales[c];
+#pragma omp simd
+      for (int64_t i = start; i < start + span; ++i) {
+        const int64_t j = 2 * i, k = 2 * (i + span);
+        const float ar = scale * map[j], ai = scale * map[j + 1];
+        const float br = sign * scale * map[k], bi = sign * scale * map[k + 1];
+        const float ur = ar * x[j] - ai * x[j + 1];
+        const float ui = ar * x[j + 1] + ai * x[j];
+        const float vr = br * x[k] - bi * x[k + 1];
+        const float vi = br * x[k + 1] + bi * x[k];
+        const float re = .5f * (ur + vr), im = .5f * (ui + vi);
+        out[j] += ar * re + ai * im;
+        out[j + 1] += ar * im - ai * re;
+        out[k] += br * re + bi * im;
+        out[k + 1] += br * im - bi * re;
+      }
+    }
+  }
+  return 1;
+}
+
 #ifdef __FLT16_MANT_DIG__
 MRLANG_EXPORT int mrlang_cpu_formula_compact_prepare(
     const uint16_t *codes, const float *length, int k, int parts,

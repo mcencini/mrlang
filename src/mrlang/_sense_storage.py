@@ -1,5 +1,6 @@
 """Opt-in compact storage for fixed CPU Cartesian SENSE reconstructions."""
 
+import ctypes
 import math
 from dataclasses import dataclass, field
 from typing import NamedTuple
@@ -10,6 +11,7 @@ from . import _least_squares as ls
 from ._autograd import tracked
 from ._linop import FFT, Coils, Sampling, as_given
 from ._precision_solve import LeastSquares
+from ._runtime import formula_library
 from ._solvers import cg
 
 
@@ -22,6 +24,19 @@ class StorageSolution(NamedTuple):
 def _transform(x, inverse=False):
     fft = torch.fft.ifft2 if inverse else torch.fft.fft2
     return torch.fft.fftshift(fft(torch.fft.ifftshift(x), norm="ortho"))
+
+
+class _Fold(NamedTuple):
+    axis: int
+    sign: int
+
+    def __call__(self, x):
+        first, second = x.chunk(2, dim=self.axis)
+        first.add_(second, alpha=self.sign).mul_(0.5)
+        second.copy_(first)
+        if self.sign < 0:
+            second.neg_()
+        return x
 
 
 def _projector(mask):
@@ -44,17 +59,7 @@ def _projector(mask):
             if line[parity::2].all() and not line[1 - parity :: 2].any():
                 # Even lines average a pair of aliases. Odd lines take
                 # their half difference and negate it at the second site.
-                sign = 1 if parity == 0 else -1
-
-                def fold(x):
-                    first, second = x.chunk(2, dim=axis)
-                    first.add_(second, alpha=sign).mul_(0.5)
-                    second.copy_(first)
-                    if sign < 0:
-                        second.neg_()
-                    return x
-
-                return fold
+                return _Fold(axis, 1 if parity == 0 else -1)
 
     def project(x):
         y = torch.fft.fftn(x, dim=axes, norm="ortho")
@@ -95,6 +100,50 @@ class _Maps:
         return result
 
 
+def _fused_pairs(packed, project):
+    """Use the optional host entry point only for verified INT8 pair projections."""
+    if packed.scales is None or not isinstance(project, _Fold):
+        return None
+    fn = getattr(formula_library("cpu"), "mrlang_cpu_sense_int8_pairs", None)
+    if fn is None:
+        return None
+    fn.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int64] * 3 + [ctypes.c_int]
+    fn.restype = ctypes.c_int
+    codes, scales = packed.codes, packed.scales
+    coils = len(codes)
+    shape = packed.mask.shape
+    sites = math.prod(shape)
+    span = math.prod(shape[project.axis :]) // 2
+    if (
+        codes.shape != (coils, *shape, 2)
+        or codes.dtype != torch.int8
+        or scales.shape != (coils,)
+        or scales.dtype != torch.float32
+        or any(t.device.type != "cpu" or not t.is_contiguous() for t in (codes, scales))
+    ):
+        raise ValueError("invalid INT8 map storage")
+
+    def apply(x):
+        if x.shape != shape or x.dtype != torch.complex64 or x.device.type != "cpu":
+            raise ValueError("expected one complex64 CPU image")
+        x = x.resolve_conj().resolve_neg().contiguous()
+        out = torch.zeros_like(x)
+        if not fn(
+            codes.data_ptr(),
+            scales.data_ptr(),
+            x.data_ptr(),
+            out.data_ptr(),
+            coils,
+            sites,
+            span,
+            project.sign,
+        ):
+            raise RuntimeError("invalid INT8 alias pair dimensions")
+        return out
+
+    return apply
+
+
 def _pack(maps, mask, storage):
     pairs = torch.view_as_real(maps.resolve_conj().resolve_neg())
     scales = None
@@ -131,12 +180,13 @@ def _solve(packed, data, damp, accuracy, iters, delta, norm):
     if not lower > 0:
         raise FloatingPointError("no positive lower bound on original RHS")
     project = _projector(packed.mask)
+    fused = _fused_pairs(packed, project)
     products = 0
 
     def normal(x):
         nonlocal products
         products += 1
-        return packed.normal(x, project)
+        return fused(x) if fused is not None else packed.normal(x, project)
 
     x = cg(
         normal,
