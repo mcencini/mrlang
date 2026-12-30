@@ -756,6 +756,22 @@ def _diagnostic_size(diagonal: torch.Tensor) -> float:
     return math.sqrt(max(total, 0))
 
 
+def _diagnostic_odd(up, down, at, step):
+    half = (up - down) / (2 * step)
+    off = _diagnostic_norm(half.sub_(at))
+    if not math.isinf(off):
+        return off
+    # Finite endpoints can overflow before division or derivative subtraction.
+    del half
+    chunks = (t.split(1 << 18) for t in (up, down, at))
+    return math.hypot(
+        *(
+            float(torch.linalg.vector_norm((a.double() - b.double()) / (2 * step) - c))
+            for a, b, c in zip(*chunks, strict=True)
+        )
+    )
+
+
 def _diagnostic_bend(up, down, nominal):
     middle = (up + down) / 2
     bent = _diagnostic_norm(middle.sub_(nominal))
@@ -788,10 +804,8 @@ def _linearity(
     up, down = ends
     out = []
     for i, at in enumerate(along):
-        half = (outputs.view(up, i) - outputs.view(down, i)) / (2 * step)
         size = _diagnostic_size(maps[outputs.pairs.index((i, i))])
-        off = _diagnostic_norm(half - at)
-        del half
+        off = _diagnostic_odd(outputs.view(up, i), outputs.view(down, i), at, step)
         if value is not None:
             nominal = outputs.view(value, i)
             bent = _diagnostic_bend(outputs.view(up, i), outputs.view(down, i), nominal)

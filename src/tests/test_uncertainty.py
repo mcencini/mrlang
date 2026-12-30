@@ -1753,3 +1753,19 @@ def test_a_large_bend_is_not_discarded(device):
     expected = float(torch.linalg.vector_norm(2 * nominal.cpu().double()))
     found = uncertainty._diagnostic_bend(-nominal, -nominal, nominal)
     assert found == pytest.approx(expected, rel=1e-12)
+
+
+@pytest.mark.parametrize("scale", [1.0, 2e38, -2e38, 3e38, -3e38])
+@pytest.mark.parametrize("step", [1.0, 0.125])
+@pytest.mark.parametrize("mode", ["cancel", "different", "subtract"])
+def test_linearity_odd_range(device, scale, step, mode):
+    up = torch.full((8,), scale, device=device)
+    down = torch.zeros_like(up) if mode == "subtract" else -up
+    at = up if mode == "cancel" else -up if mode == "subtract" else torch.zeros_like(up)
+    expected = float(
+        torch.linalg.vector_norm(
+            (up.cpu().double() - down.cpu().double()) / (2 * step) - at.cpu().double()
+        )
+    )
+    found = uncertainty._diagnostic_odd(up, down, at, step)
+    assert found == pytest.approx(expected, rel=3e-6, abs=1e-12)
