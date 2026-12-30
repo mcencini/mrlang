@@ -9,7 +9,7 @@ from typing import NamedTuple
 
 import torch
 
-from . import _native, _shifted, _stream
+from . import _mix_solve, _native, _shifted, _stream
 from ._autograd import live, tracked
 from ._linop import FFT, LinearOperator, Mix, _Adjoint, as_given
 from ._nufft import NUFFT
@@ -456,9 +456,13 @@ def _normal_solve(a, b, damp, tol, iters, check, size, method, reason, reduction
             reason = "stationary zero start"
         elif dual:
             # (AᴴA + λI)⁻¹ Aᴴb = Aᴴ (AAᴴ + λI)⁻¹ b.
-            y, _, reason = _shifted._direct(a.H, b, lam, tol, *reduction)
-            x = a.H(y)
-            del y
+            if type(a) is Mix or (type(a) is _Adjoint and type(a.op) is Mix):
+                x = _mix_solve.shifted(reduction[0], b, lam=lam, tol=tol, project=True)
+                reason = "independent dense Mix blocks"
+            else:
+                y, _, reason = _shifted._direct(a.H, b, lam, tol, *reduction)
+                x = a.H(y)
+                del y
             reason += " on the data side"
         elif reduction is not None:
             x, _, reason = _shifted._direct(a, rhs, lam, tol, *reduction)
