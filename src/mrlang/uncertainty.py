@@ -794,9 +794,7 @@ def _linearity(
         del half
         if value is not None:
             nominal = outputs.view(value, i)
-            bent = _diagnostic_bend(
-                outputs.view(up, i), outputs.view(down, i), nominal
-            )
+            bent = _diagnostic_bend(outputs.view(up, i), outputs.view(down, i), nominal)
             # Without any noise to compare with, rounding is none.
             if size or bent > ROUNDING * _diagnostic_norm(nominal):
                 off = math.hypot(off, bent)
