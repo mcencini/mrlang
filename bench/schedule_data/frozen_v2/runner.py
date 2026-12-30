@@ -966,6 +966,14 @@ class Row:
         self.sync()
         return self._library_work()
 
+    @staticmethod
+    def settle() -> None:
+        """Every reading of memory collects garbage first, a tenth of a second for the
+        objects of PyTorch alone, some eight times a route.  What lives now is looked at
+        once more and then left out; what is made later is still collected each time."""
+        gc.collect()
+        gc.freeze()
+
     def held(self) -> tuple[int, int]:
         """The bytes that stay with nothing running: PyTorch's, and all others of this
         process, which are the kernels' code, tables and plans."""
@@ -1216,6 +1224,7 @@ class Row:
         row["shortlist"] = list(asked.get("candidates", {}))
         row["memory_limit_of_the_choice"] = asked.get("most")
 
+        self.settle()
         self.step("kernels of the parts")
         named = -time.perf_counter()  # by their names: no part of the time that counts
         self._parts(b, theirs, told, x)
@@ -1510,6 +1519,7 @@ class Row:
         hashes = {n: digest(wants[n]) for n in "CH"}
         self.routes, self.runs = {}, {}
         self.wants = {n: wants[against[n]] for n in runs}
+        self.settle()
         began, stop = time.perf_counter(), {}
         try:
             for name, run in runs.items():
@@ -1547,6 +1557,7 @@ class Row:
                     if same != name and expected.get(same) == expected[name]:
                         aliases[name] = same
                 stop[name].append(time.time())
+            self.settle()
             rng, names = random.Random(self.given["order_seed"] ^ 2), sorted(self.runs)
             order = [rng.sample(names, len(names)) for _ in range(ROUNDS)]
             self.rounds(names, x, order, plans)
