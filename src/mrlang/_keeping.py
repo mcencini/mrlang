@@ -51,6 +51,10 @@ class Keeping:
         """How many of the ``patches`` of this call are kept.  In bytes: ``cost`` of
         a patch kept, ``inside`` what the gradient of one takes besides, ``image`` what
         a call keeps anyway, and ``weights`` those of the network."""
+        # A plan can underestimate the number of calls (e.g. different blocks).
+        # Do not keep more patches once its predicted calls have been used.
+        if self.done > self.calls:
+            return 0
         later = (self.calls - self.done) * patches
         of_a_call = patches, cost, inside, image, weights
         return extension().kept(self.memory, self.calls, later, *map(int, of_a_call))
