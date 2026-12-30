@@ -34,7 +34,6 @@ import functools
 import math
 import os
 import time
-import uuid
 from dataclasses import asdict, dataclass, fields, replace
 
 import torch
@@ -450,21 +449,11 @@ def _case(what: str, case: tuple, among, device: torch.device) -> tuple[str, str
     return machine_name, _wisdom.key(machine_name, version, what, case, among)
 
 
-def _origin(key: str, entry: dict) -> dict:
-    """The case identifies a cache slot. A new measurement replaces its trial."""
-    return {"wisdom_key": key, "trial_id": entry.get("trial_id")}
-
-
-def remembered(
-    what: str, case: tuple, among, device: torch.device
-) -> tuple[str, dict] | None:
+def remembered(what: str, case: tuple, among, device: torch.device) -> str | None:
     """What ``pick`` found before, for ways that ``case`` alone tells: ``among`` stands
     for their names, which take time to list."""
-    key = _case(what, (*case, "lean"), among, device)[1]
-    known = _wisdom.get("winners", key)
-    if known is None or known.get("pick") is None:
-        return None
-    return known["pick"], _origin(key, known)
+    known = _wisdom.get("winners", _case(what, (*case, "lean"), among, device)[1])
+    return None if known is None else known.get("pick")
 
 
 #: The seconds that the trials within a trial have taken so far.
@@ -542,8 +531,6 @@ def pick(
     first = fastest(costs)
     if held is not None:
         case = *case, "lean"
-    told.pop("origin", None)
-    told.pop("trial_ms", None)
     told["decision"] = "only" if len(costs) == 1 else "formula"
     if len(costs) == 1:
         return first
@@ -552,7 +539,7 @@ def pick(
     )
     known = _wisdom.get("winners", key)
     if known is not None and known.get("pick") in costs:
-        told.update(decision="wisdom", origin=_origin(key, known))
+        told["decision"] = "wisdom"
         return known["pick"]
     close = near(costs)
     if len(close) == 1 or not tries() or runs is None:
@@ -581,7 +568,6 @@ def pick(
         first = best
     entry = {
         "what": what,
-        "trial_id": uuid.uuid4().hex,
         "machine": machine_name,
         "pick": first,
         "ms": {n: round(v, 4) for n, v in took.items()},
@@ -590,7 +576,6 @@ def pick(
     if device.type == "cuda":
         free, total = torch.cuda.mem_get_info(device)
         entry["card_MiB"] = round((total - free) / 2**20)
-    told["origin"] = _origin(key, entry)
     _wisdom.put("winners", key, entry)
     return first
 

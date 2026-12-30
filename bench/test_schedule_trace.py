@@ -176,13 +176,6 @@ class TestTrace(unittest.TestCase):
             with self.subTest(field=field), self.assertRaises(ValueError):
                 trace(self.saved, self.key, {**fresh, field: None})
 
-    def test_same_slot_and_second_different_trial(self):
-        self.entry["trial_id"] = "first"
-        original = trace(self.saved, self.key)["case"]
-        self.entry["trial_id"] = "next"
-        with self.assertRaisesRegex(ValueError, "different decision"):
-            trace(self.saved, self.key, original | {"evaluation_ms": {}})
-
     def test_rejects_non_pick_and_broken_records(self):
         for bad in ({"blocks": [32, 1]}, {"pick": "c"}, {"ms": {"x": 1}}):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
