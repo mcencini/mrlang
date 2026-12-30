@@ -16,6 +16,7 @@ import MriVerification.CacheRelease
 import MriVerification.StreamLifetime
 import MriVerification.ViewBounds
 import MriVerification.ParallelProducts
+import MriVerification.LoweredProducts
 import MriVerification.PassBindings
 import MriVerification.PassScratch
 import MriVerification.PassBorrow
@@ -479,3 +480,11 @@ import MriVerification.StencilShift
 /-- info: 'MriVerification.ParallelAccess.coverage' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
 #print axioms MriVerification.ParallelAccess.coverage
+
+/-- info: 'MriVerification.LoweredAccess.address' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.LoweredAccess.address
+
+/-- info: 'MriVerification.LoweredAccess.certified' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.LoweredAccess.certified

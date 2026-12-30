@@ -34,13 +34,16 @@ The compiler test regenerates `ParallelProducts.lean` from five actual
 CPU `scf.parallel` products and compares it with the module compiled in
 formal CI. It also shortens a loop in a copy of the emitted text.
 The resulting `missingRow` certificate must fail. The corrupted program
-never executes. The scope ends before OpenMP and LLVM lowering.
+never executes. A [second check](formal-verification.md#addresses-after-cpu-lowering)
+compares all five products after OpenMP and LLVM dialect lowering with
+those same certificates. This leaves LLVM IR translation and optimization
+outside the checked boundary.
 
 From the repository root with `build/compiler/mrlang-opt`, a CPU C++
 toolchain and the [pinned Lean environment](formal-verification.md#reproducing-proof-checks), run
 
 ```sh
-python -m pytest -q compiler/test/test_{formal_subspace_gram,parallel_certificate,precision_types}.py
+python -m pytest -q compiler/test/test_{formal_subspace_gram,parallel_certificate,lowered_certificate,precision_types}.py
 python -m pytest -q compiler/test/test_{solver_liveness,scratch_sizes,cpu_reduction_numerics,packed_map_numerics}.py
-(cd verification && lake build MriVerification.ParallelProducts)
+(cd verification && lake build MriVerification.LoweredProducts)
 ```
