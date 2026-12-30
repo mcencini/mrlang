@@ -11,7 +11,7 @@ import torch
 from . import _least_squares as ls
 from . import _stream
 from ._autograd import live, tracked
-from ._linop import LinearOperator, as_given
+from ._linop import LinearOperator, Mix, _Adjoint, as_given
 
 
 @dataclass(frozen=True, eq=False)
@@ -121,7 +121,9 @@ def solve(
     Accuracy bounds the final normal residual relative to ||A.H b||. Raise
     on failure. Latency uses structural selection without calibration.
     Memory favors CG for its smaller vector set. Direct accepts pointwise
-    normals and regular Cartesian SENSE. Single/double pin alias factors.
+    normals, fixed dense Mix blocks and regular Cartesian SENSE.
+    Single/double pin the factor precision. Wide Mix and implicit Mix
+    require double factors.
     The memory target covers modeled solver arrays and is shared with the
     operator planner. It is not a process memory limit.
 
@@ -130,7 +132,7 @@ def solve(
     coil maps, diagonal sampling or dense Mix). Trainable encodings
     use CG, pointwise or direct SENSE.
     Plan both directions under the same budget.
-    Alias adjoints use double precision and report .adjoint_tile.
+    Alias and Mix adjoints use double precision and report .adjoint_tile.
 
     Inspect .result for method and residuals, .precision and .tile for
     direct factors, .peak_planned_bytes for the largest modeled attempt
@@ -240,6 +242,92 @@ def _pointwise(a, b, policy, cap, replay):
     return fallback._replace(refusals=(refusal,))
 
 
+def _mix(a, b, policy, cap, dual, reduction):
+    """Tile independent Mix solves, with the same tall matrix in reverse."""
+    local = reduction.local
+    matrix = local.op if type(local) is _Adjoint else local
+    axis = matrix.axis
+    rows, cols = local.oshape[axis], local.ishape[axis]
+    image = math.prod(a.ishape) * b.element_size()
+    data = b.nbytes
+    # Cover the original residual, including both terms of the normal,
+    # even when input and output transforms require separate vectors.
+    state = 4 * image + 2 * data
+    if policy.implicit:
+        state = max(state, 4 * data + 2 * image)
+    sites = math.prod(local.ishape) // cols
+    matrices = math.prod(as_given(matrix).shape[2:])
+    if dual and rows == cols and not policy.implicit:
+        # A square adjoint can project the RHS in its own orientation.
+        reduction = reduction._replace(local=local.H)
+        dual = False
+    if policy.precision == "single" and dual:
+        raise ValueError("single Mix requires a tall or square encoding")
+    if policy.precision != "auto":
+        kinds = (policy.precision,)
+    elif dual or policy.implicit:
+        kinds = ("double",)
+    else:
+        kinds = ("single", "double")
+
+    refusals = []
+    peak = planned = 0
+    if not policy.direct and cols > policy.iters:
+        refusals.append("Mix block exceeds iteration limit")
+        kinds = ()
+    for kind in kinds:
+        single = kind == "single"
+        # Include the matrix and factor panels, the longer of the primal
+        # and dual residual vectors, gather indices and thin SVD scales.
+        panel = _panel_bytes(rows, cols, single, dual=True)
+        panel += 64 * (len(a.ishape) + 2) + 64 * cols
+        if cap < state + panel:
+            refusals.append(f"{kind} Mix needs at least {state + panel} bytes")
+            continue
+        tile = 1 if policy.minimal else min(1024, sites, (cap - state) // panel)
+        peak = max(peak, min(tile, matrices) * cols**2 * (8 if single else 16))
+        planned = max(planned, state + tile * panel)
+        try:
+            with _stream.reserve(b, tile * panel / data):
+                result = ls._normal_solve(
+                    a,
+                    b,
+                    policy.damp,
+                    policy.tol,
+                    policy.iters,
+                    policy.check,
+                    state,
+                    "direct",
+                    "dense Mix",
+                    reduction,
+                    dual,
+                    alias_tile=tile,
+                    single=single,
+                )
+            if result.converged:
+                reverse = tile if policy.implicit else 0
+                if not result.initial_normal_residual:
+                    kind, peak, tile = None, 0, 0
+                return Decision(
+                    result, kind, peak, tuple(refusals), tile, planned, reverse
+                )
+            del result
+            refusals.append(f"{kind} Mix failed original normal residual")
+        except (FloatingPointError, torch.linalg.LinAlgError) as exc:
+            refusals.append(f"{kind} Mix: {exc}")
+    if policy.direct:
+        error = FloatingPointError if peak else MemoryError
+        raise error(", ".join(refusals))
+    sizes = ls._selection_sizes(image, data, policy.implicit)
+    method, reason = ls._iterative(image, data, sizes, True, cap, policy.implicit)
+    out = _iterate(a, b, policy, method, cap, reason)
+    return out._replace(
+        peak_gram_bytes=peak,
+        refusals=tuple(refusals),
+        peak_planned_bytes=max(out.peak_planned_bytes, planned),
+    )
+
+
 def _choose(a, b, policy, cap, *, replay):
     method = policy.method
     if policy.direct or (method == "auto" and not policy.minimal):
@@ -249,14 +337,21 @@ def _choose(a, b, policy, cap, *, replay):
             grid = ls._aliases(a.H, None)
         if grid is not None:
             return _aliases(a, b, grid, policy, budget=cap, dual=dual)
+        if not policy.trainable and any(
+            type(f.op if type(f) is _Adjoint else f) is Mix for f in a._factors()
+        ):
+            reduction = ls._reduction(a, None)
+            if reduction is not None and isinstance(reduction[1], ls._MixReduction):
+                return _mix(a, b, policy, cap, *reduction)
         if policy.precision == "auto":
             pointwise = _pointwise(a, b, policy, cap, replay)
             if pointwise is not None:
                 return pointwise
         if policy.direct:
             raise ValueError(
-                "direct requires a pointwise normal or regular Cartesian SENSE "
-                "alias groups. Factor precision requires alias groups"
+                "direct requires a pointwise normal, fixed dense Mix or "
+                "regular Cartesian SENSE alias groups. Factor precision "
+                "requires alias groups or fixed dense Mix"
             )
     reason = "explicit method"
     if method == "auto":
