@@ -1,7 +1,7 @@
 """Checked storage for generated products of a fixed voxelwise derivative."""
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 
@@ -9,7 +9,7 @@ from . import _composed
 from ._autograd import live, tracked
 from ._linop import Mix, RealPart, as_given, refilled
 from ._nlop import NonlinearOperator
-from ._operator_precision import PrecisionPlan, plan_precision
+from ._operator_precision import PrecisionPlan, _precision_candidates
 
 
 def _check(x, shape):
@@ -77,19 +77,47 @@ def plan_jacobian(
     *,
     max_error: float = 0.0,
     max_bytes: int | None = None,
+    max_normal_error: float | None = None,
+    expected_products: tuple[int, int, int] | None = None,
 ) -> JacobianPlan:
     """Bind generated CPU products for a fixed voxelwise linearization.
 
     Requires a complex64 matrix after an unscaled leading real projection,
     as in LookLocker and unsmoothed MultiEcho. max_error bounds absolute
     coefficient error for jvp and vjp per unit input norm. normal has a
-    separate bound. Both exclude floating-point execution error. max_bytes
-    covers retained tensors and the largest reported workspace of the three
-    products, excluding setup, I/O and allocator overhead. No AD through
-    planning or replay. Re-plan at each new point.
+    separate bound optionally limited by max_normal_error. Both exclude
+    floating-point execution error. max_bytes covers retained tensors and
+    the largest reported workspace of all three products, excluding setup,
+    I/O and allocator overhead. To rank by estimated coefficient traffic
+    instead of retained bytes, supply expected_products as the counts of
+    (jvp, vjp, normal) calls before the next linearization. Each normal
+    reads the shared matrix twice. No AD through planning or replay.
+    Re-plan at each new point.
     """
     if not isinstance(model, NonlinearOperator):
         raise TypeError("expected a NonlinearOperator")
+    if max_normal_error is not None and (
+        type(max_normal_error) not in (int, float)
+        or not math.isfinite(max_normal_error)
+        or max_normal_error < 0
+    ):
+        raise ValueError("need finite nonnegative max_normal_error")
+    uses = None
+    if expected_products is not None:
+        if (
+            not isinstance(expected_products, tuple)
+            or len(expected_products) != 3
+            or any(
+                not isinstance(n, int) or isinstance(n, bool) or n < 0
+                for n in expected_products
+            )
+            or not any(expected_products)
+        ):
+            raise ValueError(
+                "expected_products needs three nonnegative counts with a positive total"
+            )
+        forward, reverse, normals = expected_products
+        uses = forward + reverse + 2 * normals
     _check(x, model.ishape)
     if model._learned() or not torch.isfinite(x).all():
         raise ValueError("need a fixed model and finite linearization point")
@@ -130,20 +158,49 @@ def plan_jacobian(
     # components. At every voxel the stacked perturbation has exactly the
     # complex Frobenius norm. Projection cannot increase it.
     stacked = Mix(torch.cat((w.real, w.imag)), jac.ishape)
-    plan = plan_precision(stacked, max_error=max_error, max_bytes=max_bytes)
-    if plan.operator.oshape != (2 * jac.oshape[0], *jac.oshape[1:]):
-        raise ValueError("stacked output does not match model")
-    back = _composed.composed(plan.operator.op.H, torch.device("cpu"))
-    if isinstance(back, str) or back.called is None:
-        raise RuntimeError(f"generated Jacobian adjoint unavailable: {back}")
-    # Both directions share the same matrix. During normal(), the forward
-    # result survives until the adjoint has consumed the doubled input.
     y = 8 * math.prod(jac.oshape)
-    work = max(x.nbytes + 2 * y + plan.workspace_bytes, 3 * y + 8 * back.work)
-    if max_bytes is not None and plan.retained_bytes + work > max_bytes:
-        raise MemoryError("Jacobian storage and workspace exceed max_bytes")
-    norm = float(torch.linalg.vector_norm(w, dim=(0, 1), dtype=torch.complex128).max())
-    d = plan.error_bound
-    return JacobianPlan(
-        jac.ishape, jac.oshape, projection.count, plan, back, d * (2 * norm + d), work
-    )
+    refusals = []
+    over = False
+    for plan, (norm,) in _precision_candidates(stacked, max_error, max_bytes, uses):
+        if plan.operator.oshape != (2 * jac.oshape[0], *jac.oshape[1:]):
+            raise ValueError("stacked output does not match model")
+        # Stacking preserves the original block Frobenius norm. Reuse
+        # that FP64 measurement instead of rescanning complex weights.
+        d = plan.error_bound
+        bound = d * (2 * norm + d)
+        storage = plan.weights[0].storage
+        if max_normal_error is not None and bound > max_normal_error:
+            refusals.append(
+                f"{storage} normal bound {bound:g} exceeds {max_normal_error:g}"
+            )
+            # A full matrix always satisfies this bound. Distinguish an
+            # impossible byte cap from an unavailable reverse kernel.
+            minimum = stacked.weights.nbytes + max(x.nbytes + 2 * y, 3 * y)
+            over |= max_bytes is not None and minimum > max_bytes
+            continue
+        back = _composed.composed(plan.operator.op.H, torch.device("cpu"))
+        if isinstance(back, str) or back.called is None:
+            why = back if isinstance(back, str) else "no native CPU call"
+            refusals.append(f"{storage} Jacobian adjoint unavailable: {why}")
+            continue
+        # Both directions share the same matrix. During normal(), the forward
+        # result survives until the adjoint has consumed the doubled input.
+        work = max(x.nbytes + 2 * y + plan.workspace_bytes, 3 * y + 8 * back.work)
+        if max_bytes is not None and plan.retained_bytes + work > max_bytes:
+            needed = plan.retained_bytes + work
+            refusals.append(f"{storage} needs {needed} bytes with Jacobian workspace")
+            over = True
+            continue
+        if refusals:
+            weight = plan.weights[0]
+            if storage == torch.float32:
+                weight = replace(weight, reason=refusals[-1])
+            plan = replace(
+                plan, weights=(weight,), refusals=plan.refusals + tuple(refusals)
+            )
+        return JacobianPlan(
+            jac.ishape, jac.oshape, projection.count, plan, back, bound, work
+        )
+    if over:
+        raise MemoryError("no qualifying Jacobian storage and workspace fit max_bytes")
+    raise RuntimeError("no qualifying Jacobian plan: " + ", ".join(refusals))

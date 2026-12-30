@@ -437,6 +437,15 @@ def plan_precision(
     This is a traffic heuristic, with no wall-time guarantee.
     Use the returned operator on complex64 CPU data. Re-plan after edits.
     """
+    return next(_precision_candidates(op, max_error, max_bytes, expected_uses))[0]
+
+
+def _precision_candidates(op, max_error, max_bytes, expected_uses):
+    """Yield legal forward plans and original factor-group norms in cost order.
+
+    Consumers with additional stages may reject a plan and resume the
+    search without restarting collection or discarding prepared weights.
+    """
     if not isinstance(op, LinearOperator):
         raise TypeError("expected a LinearOperator")
     if (
@@ -469,6 +478,7 @@ def plan_precision(
     cap = math.inf if max_bytes is None else max_bytes
     reasons = []
     over = False
+    found = False
     for flags, error in _choices(groups, max_error, cap, expected_uses):
         result = _build(groups, factors, flags)
         if isinstance(result, str) or result.called is None:
@@ -503,7 +513,7 @@ def plan_precision(
                         f"joint rounding bound {bound:g} exceeds limit {max_error:g}"
                     )
             report.append(g.report(flags[i], reason))
-        return PrecisionPlan(
+        plan = PrecisionPlan(
             result,
             tuple(report),
             error,
@@ -512,6 +522,10 @@ def plan_precision(
             tuple(reasons),
             expected_uses=expected_uses,
         )
+        found = True
+        yield plan, tuple(g.norm for g in groups)
+    if found:
+        return
     if over or not reasons:
         raise MemoryError(
             "no qualifying precision fits the storage and workspace budget"
