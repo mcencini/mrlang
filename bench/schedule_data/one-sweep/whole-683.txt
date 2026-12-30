@@ -1,0 +1,98 @@
+others on the card at the start: 0
+== m662m, main at cfe3fdb1 (libraries built at 9930c03d, same sources but freed lists in any.cu), main.pt, 04:42:53, load 1.34
+__init__.py
+TotalVariation (256, 256, 256)                     13.303 ms (13.292 to 13.307)  peak   7.0 images, by the driver   5.0 
+TotalGeneralizedVariation (256, 256, 256)          22.545 ms (22.533 to 22.832)  peak  19.0 images, by the driver  16.0 
+TotalVariation (96, 96, 96)                         1.090 ms (1.088 to 1.099)  peak   7.0 images, by the driver   0.0 
+TotalGeneralizedVariation (96, 96, 96)              1.491 ms (1.491 to 1.492)  peak  19.0 images, by the driver   0.0 
+TotalVariation (30, 65, 65)                         0.146 ms (0.145 to 0.147)  peak   7.0 images, by the driver   4.1 
+TotalGeneralizedVariation (30, 65, 65)              0.212 ms (0.212 to 0.214)  peak  19.0 images, by the driver   4.1 
+TotalVariation (1, 256, 256) slices                 0.044 ms (0.042 to 0.046)  peak   6.5 images, by the driver   4.0 
+TotalGeneralizedVariation (1, 256, 256) slices      0.071 ms (0.068 to 0.072)  peak  13.0 images, by the driver   8.0 
+TotalVariation (8, 256, 256) slices                 0.674 ms (0.673 to 0.675)  peak   6.5 images, by the driver   0.0 
+TotalGeneralizedVariation (8, 256, 256) slices      0.812 ms (0.810 to 0.812)  peak  13.0 images, by the driver   0.0 
+== m683, main 016b63a9 with 683 at f0657e05 (lines built at 9930c03d), tree 5bd6f3bb, other.pt main.pt, 04:43:14, load 1.24
+__init__.py
+TotalVariation (256, 256, 256)                     12.101 ms (12.096 to 12.109)  peak   7.0 images, by the driver   5.0 off 0.0e+00
+TotalGeneralizedVariation (256, 256, 256)          16.697 ms (16.689 to 16.996)  peak  19.0 images, by the driver  16.0 off 0.0e+00
+TotalVariation (96, 96, 96)                         1.070 ms (1.070 to 1.071)  peak   7.0 images, by the driver   0.0 off 0.0e+00
+TotalGeneralizedVariation (96, 96, 96)              1.315 ms (1.314 to 1.316)  peak  19.0 images, by the driver   0.0 off 0.0e+00
+TotalVariation (30, 65, 65)                         0.146 ms (0.145 to 0.147)  peak   7.0 images, by the driver   4.1 off 0.0e+00
+TotalGeneralizedVariation (30, 65, 65)              0.212 ms (0.210 to 0.213)  peak  19.0 images, by the driver   4.1 off 0.0e+00
+TotalVariation (1, 256, 256) slices                 0.044 ms (0.042 to 0.045)  peak   6.5 images, by the driver   4.0 off 0.0e+00
+TotalGeneralizedVariation (1, 256, 256) slices      0.072 ms (0.065 to 0.073)  peak  13.0 images, by the driver   8.0 off 0.0e+00
+TotalVariation (8, 256, 256) slices                 0.661 ms (0.661 to 0.662)  peak   6.5 images, by the driver   0.0 off 0.0e+00
+TotalGeneralizedVariation (8, 256, 256) slices      0.737 ms (0.733 to 0.738)  peak  13.0 images, by the driver   0.0 off 0.0e+00
+== m683, main 016b63a9 with 683 at f0657e05 (lines built at 9930c03d), tree 5bd6f3bb, other.pt main.pt, 04:43:34, load 1.17
+__init__.py
+TotalVariation (256, 256, 256)                     12.107 ms (12.092 to 12.144)  peak   7.0 images, by the driver   5.0 off 0.0e+00
+TotalGeneralizedVariation (256, 256, 256)          16.702 ms (16.697 to 16.980)  peak  19.0 images, by the driver  16.0 off 0.0e+00
+TotalVariation (96, 96, 96)                         1.071 ms (1.068 to 1.072)  peak   7.0 images, by the driver   0.0 off 0.0e+00
+TotalGeneralizedVariation (96, 96, 96)              1.316 ms (1.315 to 1.317)  peak  19.0 images, by the driver   0.0 off 0.0e+00
+TotalVariation (30, 65, 65)                         0.146 ms (0.145 to 0.147)  peak   7.0 images, by the driver   4.1 off 0.0e+00
+TotalGeneralizedVariation (30, 65, 65)              0.211 ms (0.211 to 0.212)  peak  19.0 images, by the driver   4.1 off 0.0e+00
+TotalVariation (1, 256, 256) slices                 0.046 ms (0.043 to 0.046)  peak   6.5 images, by the driver   4.0 off 0.0e+00
+TotalGeneralizedVariation (1, 256, 256) slices      0.071 ms (0.066 to 0.072)  peak  13.0 images, by the driver   8.0 off 0.0e+00
+TotalVariation (8, 256, 256) slices                 0.662 ms (0.661 to 0.662)  peak   6.5 images, by the driver   0.0 off 0.0e+00
+TotalGeneralizedVariation (8, 256, 256) slices      0.737 ms (0.735 to 0.738)  peak  13.0 images, by the driver   0.0 off 0.0e+00
+== m662m, main at cfe3fdb1 (libraries built at 9930c03d, same sources but freed lists in any.cu), other.pt main.pt, 04:43:53, load 1.13
+__init__.py
+TotalVariation (256, 256, 256)                     13.387 ms (13.371 to 13.391)  peak   7.0 images, by the driver   5.0 off 0.0e+00
+TotalGeneralizedVariation (256, 256, 256)          22.680 ms (22.674 to 22.939)  peak  19.0 images, by the driver  16.0 off 0.0e+00
+TotalVariation (96, 96, 96)                         1.090 ms (1.082 to 1.090)  peak   7.0 images, by the driver   0.0 off 0.0e+00
+TotalGeneralizedVariation (96, 96, 96)              1.492 ms (1.491 to 1.493)  peak  19.0 images, by the driver   0.0 off 0.0e+00
+TotalVariation (30, 65, 65)                         0.146 ms (0.145 to 0.147)  peak   7.0 images, by the driver   4.1 off 0.0e+00
+TotalGeneralizedVariation (30, 65, 65)              0.211 ms (0.210 to 0.211)  peak  19.0 images, by the driver   4.1 off 0.0e+00
+TotalVariation (1, 256, 256) slices                 0.045 ms (0.042 to 0.046)  peak   6.5 images, by the driver   4.0 off 0.0e+00
+TotalGeneralizedVariation (1, 256, 256) slices      0.071 ms (0.066 to 0.072)  peak  13.0 images, by the driver   8.0 off 0.0e+00
+TotalVariation (8, 256, 256) slices                 0.673 ms (0.669 to 0.675)  peak   6.5 images, by the driver   0.0 off 0.0e+00
+TotalGeneralizedVariation (8, 256, 256) slices      0.809 ms (0.806 to 0.810)  peak  13.0 images, by the driver   0.0 off 0.0e+00
+== m662m, main at cfe3fdb1 (libraries built at 9930c03d, same sources but freed lists in any.cu), main.pt --back, 04:44:14, load 1.09
+__init__.py
+TotalVariation (256, 256, 256)                     29.715 ms (29.698 to 29.721)  peak  13.0 images, by the driver  10.5 
+TotalGeneralizedVariation (256, 256, 256)          51.332 ms (51.296 to 51.594)  peak  25.0 images, by the driver  24.6 
+TotalVariation (96, 96, 96)                         2.337 ms (2.330 to 2.339)  peak  13.0 images, by the driver   5.9 
+TotalGeneralizedVariation (96, 96, 96)              3.297 ms (3.297 to 3.305)  peak  25.0 images, by the driver  13.9 
+TotalVariation (30, 65, 65)                         0.298 ms (0.294 to 0.304)  peak  13.0 images, by the driver   8.3 
+TotalGeneralizedVariation (30, 65, 65)              0.454 ms (0.445 to 0.462)  peak  25.0 images, by the driver   8.3 
+TotalVariation (1, 256, 256) slices                 0.059 ms (0.050 to 0.069)  peak  12.1 images, by the driver   8.0 
+TotalGeneralizedVariation (1, 256, 256) slices      0.100 ms (0.094 to 0.102)  peak  19.1 images, by the driver   8.0 
+TotalVariation (8, 256, 256) slices                 1.431 ms (1.430 to 1.431)  peak  12.0 images, by the driver   0.0 
+TotalGeneralizedVariation (8, 256, 256) slices      1.744 ms (1.741 to 1.748)  peak  19.0 images, by the driver   0.0 
+== m683, main 016b63a9 with 683 at f0657e05 (lines built at 9930c03d), tree 5bd6f3bb, other.pt main.pt --back, 04:44:56, load 1.10
+__init__.py
+TotalVariation (256, 256, 256)                     26.532 ms (26.525 to 26.549)  peak  13.0 images, by the driver  10.5 off 1.1e-05
+TotalGeneralizedVariation (256, 256, 256)          37.834 ms (37.826 to 38.128)  peak  25.0 images, by the driver  22.5 off 1.4e-05
+TotalVariation (96, 96, 96)                         2.256 ms (2.247 to 2.261)  peak  13.0 images, by the driver   5.9 off 8.7e-06
+TotalGeneralizedVariation (96, 96, 96)              2.883 ms (2.879 to 2.890)  peak  25.0 images, by the driver  13.9 off 1.1e-05
+TotalVariation (30, 65, 65)                         0.292 ms (0.285 to 0.293)  peak  13.0 images, by the driver   8.3 off 0.0e+00
+TotalGeneralizedVariation (30, 65, 65)              0.449 ms (0.389 to 0.460)  peak  25.0 images, by the driver   8.3 off 0.0e+00
+TotalVariation (1, 256, 256) slices                 0.062 ms (0.046 to 0.084)  peak  12.1 images, by the driver   8.0 off 0.0e+00
+TotalGeneralizedVariation (1, 256, 256) slices      0.078 ms (0.046 to 0.092)  peak  19.1 images, by the driver   8.0 off 0.0e+00
+TotalVariation (8, 256, 256) slices                 1.379 ms (1.377 to 1.383)  peak  12.0 images, by the driver   0.0 off 1.8e-05
+TotalGeneralizedVariation (8, 256, 256) slices      1.540 ms (1.536 to 1.541)  peak  19.0 images, by the driver   0.0 off 2.5e-05
+== m683, main 016b63a9 with 683 at f0657e05 (lines built at 9930c03d), tree 5bd6f3bb, other.pt main.pt --back, 04:45:31, load 1.05
+__init__.py
+TotalVariation (256, 256, 256)                     26.534 ms (26.530 to 26.827)  peak  13.0 images, by the driver  10.5 off 1.1e-05
+TotalGeneralizedVariation (256, 256, 256)          37.864 ms (37.851 to 38.167)  peak  25.0 images, by the driver  22.5 off 1.4e-05
+TotalVariation (96, 96, 96)                         2.254 ms (2.248 to 2.256)  peak  13.0 images, by the driver   5.9 off 8.7e-06
+TotalGeneralizedVariation (96, 96, 96)              2.888 ms (2.647 to 3.126)  peak  25.0 images, by the driver  13.9 off 1.1e-05
+TotalVariation (30, 65, 65)                         0.304 ms (0.301 to 0.306)  peak  13.0 images, by the driver   8.3 off 0.0e+00
+TotalGeneralizedVariation (30, 65, 65)              0.458 ms (0.445 to 0.463)  peak  25.0 images, by the driver   8.3 off 0.0e+00
+TotalVariation (1, 256, 256) slices                 0.055 ms (0.049 to 0.058)  peak  12.1 images, by the driver   8.0 off 0.0e+00
+TotalGeneralizedVariation (1, 256, 256) slices      0.094 ms (0.083 to 0.096)  peak  19.1 images, by the driver   8.0 off 0.0e+00
+TotalVariation (8, 256, 256) slices                 1.381 ms (1.380 to 1.382)  peak  12.0 images, by the driver   0.0 off 1.8e-05
+TotalGeneralizedVariation (8, 256, 256) slices      1.537 ms (1.532 to 1.537)  peak  19.0 images, by the driver   0.0 off 2.5e-05
+== m662m, main at cfe3fdb1 (libraries built at 9930c03d, same sources but freed lists in any.cu), other.pt main.pt --back, 04:46:07, load 1.11
+__init__.py
+TotalVariation (256, 256, 256)                     29.372 ms (29.346 to 29.668)  peak  13.0 images, by the driver  10.5 off 0.0e+00
+TotalGeneralizedVariation (256, 256, 256)          50.989 ms (50.961 to 51.033)  peak  25.0 images, by the driver  22.5 off 0.0e+00
+TotalVariation (96, 96, 96)                         2.333 ms (2.332 to 2.342)  peak  13.0 images, by the driver   5.9 off 0.0e+00
+TotalGeneralizedVariation (96, 96, 96)              3.317 ms (3.300 to 3.322)  peak  25.0 images, by the driver  13.9 off 0.0e+00
+TotalVariation (30, 65, 65)                         0.313 ms (0.296 to 0.365)  peak  13.0 images, by the driver   8.3 off 0.0e+00
+TotalGeneralizedVariation (30, 65, 65)              0.464 ms (0.462 to 0.474)  peak  25.0 images, by the driver   8.3 off 0.0e+00
+TotalVariation (1, 256, 256) slices                 0.057 ms (0.046 to 0.064)  peak  12.1 images, by the driver   8.0 off 0.0e+00
+TotalGeneralizedVariation (1, 256, 256) slices      0.098 ms (0.078 to 0.101)  peak  19.1 images, by the driver   8.0 off 0.0e+00
+TotalVariation (8, 256, 256) slices                 1.430 ms (1.425 to 1.452)  peak  12.0 images, by the driver   0.0 off 0.0e+00
+TotalGeneralizedVariation (8, 256, 256) slices      1.742 ms (1.740 to 1.742)  peak  19.0 images, by the driver   0.0 off 0.0e+00
+end 04:46:49
