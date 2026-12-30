@@ -181,6 +181,17 @@ widened in the kernel. The NUFFT is single precision only so far.
 
 ## Solvers and user operators
 
+For fixed, damped 2D Cartesian SENSE on CPU, [adaptive CG](../docs/design/adaptive-cg.md)
+can use BF16 map storage and FP32 inner solves while accumulating
+corrections and checking the original residual in FP64. Ask separately
+for a bound on image error relative to the damped solution.
+
+```python
+fit = mr.adaptive_cg(mr.LeastSquares(A, y, damp=0.5),
+                     accuracy=1e-8, image_accuracy=1e-4)
+print(fit.relative_residual, fit.image_bound, fit.corrections)
+```
+
 `mr.cg`, `mr.fista`, `mr.admm` and `mr.max_eig` run on compiled operators with
 in-place vector updates; the loops themselves are C++, on the CPU and on CUDA, in
 single and in double precision. They follow BART's algorithms and defaults, and are differentiable
