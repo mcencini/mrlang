@@ -39,6 +39,40 @@ class _Fold(NamedTuple):
         return x
 
 
+class _Fourier(NamedTuple):
+    keep: torch.Tensor
+    axes: tuple[int, ...]
+
+    def __call__(self, x):
+        y = torch.fft.fftn(x, dim=self.axes, norm="ortho")
+        return torch.fft.ifftn(y.mul_(self.keep), dim=self.axes, norm="ortho")
+
+    def grid(self):
+        # Infer strides from the two support projections. Membership in
+        # their product must hold for the entire mask, including holes.
+        count = 1
+        strides, starts = [], []
+        for axis, n in enumerate(self.keep.shape):
+            line = self.keep.any(dim=1 - axis)
+            total = int(line.count_nonzero())
+            if not total or n % total:
+                return None
+            stride = n // total
+            count *= stride
+            if count > 8:
+                return None
+            start = line[:stride].nonzero().flatten()
+            if start.numel() != 1:
+                return None
+            strides.append(stride)
+            starts.append(int(start[0]))
+        r, s = strides
+        i, j = starts
+        if not self.keep[i::r, j::s].all():
+            return None
+        return r, s, i, j
+
+
 def _projector(mask):
     """Apply F.H mask F to a private 2D coil image, consuming its storage."""
     # The uncentered Fourier normal commutes with spatial translation.
@@ -61,11 +95,7 @@ def _projector(mask):
                 # their half difference and negate it at the second site.
                 return _Fold(axis, 1 if parity == 0 else -1)
 
-    def project(x):
-        y = torch.fft.fftn(x, dim=axes, norm="ortho")
-        return torch.fft.ifftn(y.mul_(keep), dim=axes, norm="ortho")
-
-    return project
+    return _Fourier(keep, axes)
 
 
 @dataclass(frozen=True, eq=False)
@@ -100,20 +130,31 @@ class _Maps:
         return result
 
 
-def _fused_pairs(packed, project):
-    """Use the optional host entry point only for verified INT8 pair projections."""
-    if packed.scales is None or not isinstance(project, _Fold):
+def _fused_normal(packed, project):
+    """Use optional host entry points only on verified INT8 product masks."""
+    if packed.scales is None:
         return None
-    fn = getattr(formula_library("cpu"), "mrlang_cpu_sense_int8_pairs", None)
+    shape = packed.mask.shape
+    if isinstance(project, _Fold):
+        name = "mrlang_cpu_sense_int8_pairs"
+        args = math.prod(shape), math.prod(shape[project.axis :]) // 2, project.sign
+    elif isinstance(project, _Fourier):
+        grid = project.grid()
+        if grid is None:
+            return None
+        name = "mrlang_cpu_sense_int8_grid"
+        args = (*shape, *grid)
+    else:
+        return None
+    fn = getattr(formula_library("cpu"), name, None)
     if fn is None:
         return None
-    fn.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int64] * 3 + [ctypes.c_int]
+    fn.argtypes = (
+        [ctypes.c_void_p] * 4 + [ctypes.c_int64] * 3 + [ctypes.c_int] * (len(args) - 2)
+    )
     fn.restype = ctypes.c_int
     codes, scales = packed.codes, packed.scales
     coils = len(codes)
-    shape = packed.mask.shape
-    sites = math.prod(shape)
-    span = math.prod(shape[project.axis :]) // 2
     if (
         codes.shape != (coils, *shape, 2)
         or codes.dtype != torch.int8
@@ -134,11 +175,9 @@ def _fused_pairs(packed, project):
             x.data_ptr(),
             out.data_ptr(),
             coils,
-            sites,
-            span,
-            project.sign,
+            *args,
         ):
-            raise RuntimeError("invalid INT8 alias pair dimensions")
+            raise RuntimeError("invalid INT8 alias dimensions")
         return out
 
     return apply
@@ -180,7 +219,7 @@ def _solve(packed, data, damp, accuracy, iters, delta, norm):
     if not lower > 0:
         raise FloatingPointError("no positive lower bound on original RHS")
     project = _projector(packed.mask)
-    fused = _fused_pairs(packed, project)
+    fused = _fused_normal(packed, project)
     products = 0
 
     def normal(x):

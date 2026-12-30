@@ -53,13 +53,15 @@ def test_admission_and_snapshot(accuracy, storage, size):
 
 
 @pytest.mark.parametrize("storage", ["int8", "fp16", "fp32"])
-@pytest.mark.parametrize("masked", [False, True])
+@pytest.mark.parametrize("masked", [False, True, "grid"])
 def test_dense_replay(storage, masked):
     g = torch.Generator().manual_seed(254)
     maps = torch.randn((4, 5, 6), generator=g, dtype=torch.complex64)
     maps[0].zero_()
     mask = torch.rand((5, 6), generator=g) < 0.6
-    if not masked:
+    if masked == "grid":
+        mask = torch.arange(6) % 3 == 2
+    elif not masked:
         mask.fill_(True)
     a = mr.Sense(maps, mask=mask if masked else None)
     b = torch.randn(maps.shape, generator=g, dtype=maps.dtype)
@@ -182,20 +184,51 @@ def test_normal_projector(axis, n, offset, change, monkeypatch):
 @pytest.mark.parametrize("offset", [0, 1])
 @pytest.mark.parametrize("n", [2, 6, 32, 34])
 def test_int8_pair_normal(axis, offset, n):
+    shape = (n, 7) if axis == 0 else (7, n)
+    line = torch.arange(n) % 2 == offset
+    check_normal(line.unsqueeze(1 - axis).expand(shape))
+
+
+@pytest.mark.parametrize(
+    "r,s,i,j",
+    [
+        (r, s, i, j)
+        for r, s in (
+            (3, 1),
+            (1, 3),
+            (2, 2),
+            (1, 4),
+            (5, 1),
+            (2, 3),
+            (3, 2),
+            (1, 7),
+            (4, 2),
+            (2, 4),
+        )
+        for i in range(r)
+        for j in range(s)
+    ],
+)
+def test_int8_grid_normal(r, s, i, j):
+    mask = (torch.arange(3 * r)[:, None] % r == i) & (torch.arange(5 * s) % s == j)
+    check_normal(mask)
+
+
+def check_normal(mask):
     from mrlang import _sense_storage as mod
 
     g = torch.Generator().manual_seed(254)
-    shape = (n, 7) if axis == 0 else (7, n)
+    shape = mask.shape
     maps = torch.randn(5, *shape, dtype=torch.complex64, generator=g)
     maps[0].zero_()
     maps[2].mul_(0.001)
-    line = torch.arange(n) % 2 == offset
-    mask = line.unsqueeze(1 - axis).expand(shape)
     packed, _, _ = mod._pack(maps, mask, "int8")
     fold = mod._projector(mask)
-    fused = mod._fused_pairs(packed, fold)
-    if fused is None:
-        pytest.skip("rebuild CPU formula with INT8 pairs")
+    symbol = "pairs" if isinstance(fold, mod._Fold) else "grid"
+    if not hasattr(mod.formula_library("cpu"), f"mrlang_cpu_sense_int8_{symbol}"):
+        pytest.skip("rebuild CPU formula with INT8 regular mask support")
+    fused = mod._fused_normal(packed, fold)
+    assert fused is not None
     x = torch.randn(*reversed(shape), dtype=torch.complex64, generator=g).T.conj()
     before = x.clone()
     out = fused(x)
@@ -218,9 +251,9 @@ def test_int8_pair_dispatch(monkeypatch):
     packed = plan._maps
     fold = mod._projector(packed.mask)
     assert (
-        mod._fused_pairs(packed, mod._projector(torch.ones_like(packed.mask))) is None
+        mod._fused_normal(packed, mod._projector(torch.ones_like(packed.mask))) is None
     )
-    if mod._fused_pairs(packed, fold) is not None:
+    if mod._fused_normal(packed, fold) is not None:
         with monkeypatch.context() as native:
             native.setattr(
                 mod._Maps, "normal", lambda *_: pytest.fail("unfused normal")
@@ -228,6 +261,29 @@ def test_int8_pair_dispatch(monkeypatch):
             result = plan.solve(p.data)
             assert result.relative_bound <= 0.02
     monkeypatch.setattr(mod, "formula_library", lambda _: None)
-    assert mod._fused_pairs(packed, fold) is None
+    assert mod._fused_normal(packed, fold) is None
     old = plan.solve(p.data)
     assert old.relative_bound <= 0.02
+
+
+def test_grid_guard_and_missing_symbol(monkeypatch):
+    from mrlang import _sense_storage as mod
+
+    maps = smooth_maps(4, 12, 12)
+    mask = torch.zeros(12, 12, dtype=torch.bool)
+    mask[1::2, 2::3] = True
+    packed, _, _ = mod._pack(maps, mask, "int8")
+    grid = mod._projector(mask)
+    assert grid.grid() == (2, 3, 1, 2)
+    hole = mask.clone()
+    hole[1, 2] = False
+    extra = mask.clone()
+    extra[0, 0] = True
+    shifted = mask.clone()
+    shifted[1] = shifted[1].roll(1)
+    too_many = torch.zeros_like(mask)
+    too_many[::3, ::3] = True
+    for invalid in (hole, extra, shifted, too_many):
+        assert mod._projector(invalid).grid() is None
+    monkeypatch.setattr(mod, "formula_library", lambda _: object())
+    assert mod._fused_normal(packed, grid) is None

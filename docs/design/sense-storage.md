@@ -231,3 +231,75 @@ for FP32. Every replay passed its estimate. Both INT8 paths retained
 include all three plans, imports and inputs. The x86-64-v4 runs shared
 the host with other jobs. The absolute times varied substantially.
 These comparisons cover complete solves on alternating lines only.
+
+## INT8 normals on regular product masks
+
+The CPU formula library also supports complete product grids with
+three through eight aliases. Alternating lines keep the pair loop.
+The storage selector infers candidate strides from the nonempty rows
+and columns of the mask in ordinary FFT order. Both lengths must be
+divisible by their respective stride. The candidate must contain one
+residue per axis and every site of that product must be acquired.
+This accounts for all nonempty rows and columns, excluding extra points.
+A hole, irregular sampling, a larger group or a missing native symbol
+keeps the existing FFT path. The factorization and solver selection
+rules for direct reconstruction are independent of this CG optimization.
+
+For strides r and s, offsets a and b in ordinary order and image size
+H × W, group the sites (u + iH/r, v + jW/s) at each base position
+(u, v). The coil-weighted DFT of a group at any acquired frequency
+has the same relative factors
+
+    zᵢⱼ = cᵢⱼ exp(−2πi (ai/r + bj/s)).
+
+Here c is the decoded sensitivity for one coil. Orthogonality of the
+remaining Fourier indices makes different base positions independent.
+The unitary normalization gives a factor 1/(rs) in the normal.
+Accumulate the group sum of zᵢⱼ xᵢⱼ, divide by rs, then multiply by
+conj(zᵢⱼ) at each site and add into the output. The loop retains at
+most eight phased values per group, with offsets and phases computed
+once per normal application. Positive damping keeps the global
+system definite even with fewer coils than aliases. Projection of
+the data and verification still use the full centered complex128 FFT.
+
+### All offsets at a common target
+
+With a rebuilt x86-64-v4 CPU formula library, run the following from
+a trusted checkout. The baseline uses the tensor FFT path on these
+masks. The harness checks that both implementations select the same
+storage at 0.02 and reports every refusal before timing admitted cases.
+
+```sh
+dir=$(mktemp -d)
+git show e8596b5b:src/mrlang/_sense_storage.py > "$dir/original.py"
+PYTHONPATH=src:src/tests MRLANG_WISDOM=0 taskset -c 4 python src/tests/bench_sense_storage.py "$dir/original.py" --int8-grids
+```
+
+The same eight-coil disc, damping 0.5 and rotation protocol as for
+pairs were used. Both versions chose INT8 for six of thirteen masks.
+Seven required FP16. In centered array coordinates these were all
+nonzero offset pairs at 2 × 2 and (0,0), (0,1), (0,2), (1,1) at 2 × 3.
+Their INT8 estimates ranged from 0.0200195 to 0.0253807.
+
+Each triple gives previous INT8, fused INT8 and FP32 medians in ms.
+Setup includes calibration with a fixed storage choice. Replays include
+CG and verification. The two runs used separate processes on CPU 4.
+
+| Size | Strides | Offset | Setup, run 1 | Replay, run 1 | Replay, run 2 |
+|---|---|---|---:|---:|---:|
+| 128² | 2 × 2 | 0,0 | 87.32 / 82.03 / 83.41 | 51.57 / 49.22 / 56.84 | 51.24 / 45.95 / 51.97 |
+| 126² | 3 × 1 | 0,0 | 79.22 / 68.73 / 86.43 | 48.65 / 37.83 / 45.79 | 57.78 / 42.25 / 56.08 |
+| 126² | 3 × 1 | 1,0 | 104.63 / 88.72 / 97.30 | 69.08 / 50.14 / 67.89 | 55.63 / 43.45 / 55.71 |
+| 126² | 3 × 1 | 2,0 | 101.39 / 77.47 / 98.98 | 61.21 / 49.92 / 57.36 | 62.23 / 49.65 / 59.60 |
+| 126² | 2 × 3 | 1,0 | 83.47 / 71.13 / 85.03 | 58.92 / 41.84 / 52.01 | 59.17 / 40.29 / 59.67 |
+| 126² | 2 × 3 | 1,2 | 245.79 / 181.64 / 172.74 | 104.05 / 70.20 / 103.73 | 71.64 / 50.97 / 65.77 |
+
+Fused INT8 was faster in 127 of 144 replays against previous INT8
+and 128 against FP32. Every path used nine CG products except for
+ten on the final row. Relative INT8 image changes stayed below
+2.09e-7. Original relative residuals were below 0.00217 for INT8 and
+9.65e-6 for FP32. INT8 retained 278,576 bytes at 128² and 269,940 at
+126², unchanged. FP32 retained 1,064,976 and 1,031,956 bytes.
+Combined process peaks were 313,124 and 313,752 KiB. Timings on
+this shared CPU varied, especially on the last row. These figures
+apply only to the six admitted masks.
