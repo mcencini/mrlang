@@ -1617,24 +1617,49 @@ class _Cells(_native.Pool):
         super().__init__(
             [torch.empty(s, dtype=dtype, device="meta") for s in shapes], device
         )
-        #: (place, first, count): it lies over the memory of so many others.
-        self.over = over
+        # A prior can borrow one or both solve vectors. Several priors
+        # can use the same group at different times. Validate the groups
+        # once, before a list can install pointers to any of their views.
+        self._blocks = {}
+        self._shared = set()
+        for k, first, count in over:
+            if (
+                count not in (1, 2)
+                or not 0 <= k < len(self.buffers)
+                or not 0 <= first <= len(self.buffers) - count
+                or k in self._shared
+            ):
+                raise ValueError("invalid solver overlay")
+            self._shared.add(k)
+            if first not in self._blocks:
+                group = range(first, first + count)
+                if any(
+                    i in self._shared
+                    or self.buffers[i].shape != self.buffers[first].shape
+                    for i in group
+                ):
+                    raise ValueError("overlapping or mismatched solver overlay")
+                self._shared.update(group)
+                self._blocks[first] = (count, [])
+            length, borrowers = self._blocks[first]
+            if count != length:
+                raise ValueError("inconsistent solver overlay width")
+            borrowers.append(k)
 
     def filled(self, given: dict) -> list[torch.Tensor]:
         """The arrays with memory: that ``given`` for some places."""
-        made, blocks = {i: _plain(t) for i, t in given.items()}, {}
-        for k, first, count in self.over:
-            size = max(self.buffers[k].numel(), count * self.buffers[first].numel())
-            blocks[first] = max(blocks.get(first, (0, 0)), (size, count))
-        for first, (size, count) in blocks.items():
-            block = torch.empty(size, dtype=self.dtype, device=self.device)
+        if not self._shared.isdisjoint(given):
+            raise ValueError("solver overlay would replace a supplied buffer")
+        made = {i: _plain(t) for i, t in given.items()}
+        for first, (count, borrowers) in self._blocks.items():
             n, shape = self.buffers[first].numel(), self.buffers[first].shape
+            size = max(count * n, max(self.buffers[k].numel() for k in borrowers))
+            block = torch.empty(size, dtype=self.dtype, device=self.device)
             for j in range(count):
                 made[first + j] = block[j * n : (j + 1) * n].view(shape)
-            for k, at, _ in self.over:
-                if at == first:
-                    b = self.buffers[k]
-                    made[k] = block[: b.numel()].view(b.shape)
+            for k in borrowers:
+                b = self.buffers[k]
+                made[k] = block[: b.numel()].view(b.shape)
         return [
             (
                 made[i]
