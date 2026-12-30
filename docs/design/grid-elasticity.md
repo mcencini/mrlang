@@ -251,3 +251,28 @@ Two independent variables retain opposite spring contributions to
 their partial derivatives, even at zero extension. The regression
 checks separate leaves with shared storage and separate argument
 positions passed to `torch.func.grad`.
+
+## Spatial stress-free strain
+
+For either implicit equilibrium model, pass `eigenstrain=rest` to
+prescribe a trainable strain field at which stress vanishes. Use
+finite complex64 CPU values in the packed symmetric-gradient shape
+`(len(grid.pairs), *load.shape[1:])`. In two dimensions, a local
+isotropic expansion t has packed components (t, t, 0). For shear,
+multiply the tensor off-diagonal by √2 as for the measured strain.
+
+With E the symmetric gradient and C the material law, the strain
+energy is ½ ⟨E u − rest, C (E u − rest)⟩. The free equations gain
+the source Eᴴ C rest. The CG action stays linear in u and its
+positive shift, constraint projection and spring rates are unchanged.
+Support forces use the stress C (E u − rest) directly. Stress-free
+strain need not be the symmetric gradient of any displacement.
+Incompatible strains can sustain stress even without applied loads.
+
+`test_eigenstrain.py` obtains the internal force offset by
+differentiating an independent strain energy at zero displacement.
+It uses a complex128 constrained system to check displacement,
+reactions, joint gradients and Hessian-vector products for both laws.
+A compatible strain test sets the rest strain to E d and the spring
+anchors to d. With the shift balanced by the applied load, it recovers
+d and zero reactions.

@@ -1,0 +1,118 @@
+"""Stress-free strain as a trainable source in shifted equilibrium."""
+
+import pytest
+import torch
+from mrlang._elasticity import anisotropic_equilibrium, isotropic_equilibrium
+from test_anisotropic import reference
+from test_elastic_equilibrium import data
+from test_elastic_steps import grid
+from test_prescribed_displacement import constrained
+from test_stencil import compiler  # noqa: F401
+
+
+@pytest.mark.usefixtures("compiler")
+@pytest.mark.parametrize("isotropic", [False, True])
+def test_eigenstrain_products(isotropic):
+    gen = torch.Generator().manual_seed(693)
+    b, stiffness, h, shift = data()
+    d = torch.randn(b.shape, dtype=b.dtype, generator=gen)
+    fixed = torch.zeros_like(b, dtype=torch.bool)
+    fixed[0, 0] = True
+    e = torch.randn(3, 2, 3, generator=gen, dtype=b.dtype)
+    if isotropic:
+        solve = isotropic_equilibrium
+        material = (torch.rand(2, 3, generator=gen), torch.tensor(0.75))
+    else:
+        solve = anisotropic_equilibrium
+        material = (stiffness,)
+    args = (e, b, d, h, shift, *material)
+    directions = tuple(torch.randn(a.shape, dtype=a.dtype, generator=gen) for a in args)
+    ref = tuple(
+        a.to(torch.complex128 if a.is_complex() else torch.float64).requires_grad_()
+        for a in args
+    )
+
+    def response(rest, load, values, spacing, s, *coeffs):
+        return solve(
+            grid(spacing),
+            load,
+            *coeffs,
+            shift=s,
+            iters=60,
+            tol=5e-6,
+            prescribed=fixed,
+            values=values,
+            return_reaction=True,
+            eigenstrain=rest,
+        )
+
+    def loss(x, force):
+        return (x + 0.3j * force).abs().square().mean()
+
+    rest, load, values, spacing, s, *coeffs = ref
+    if isotropic:
+        lam, mu = coeffs
+        z = torch.zeros_like(lam)
+        diag = lam + 2 * mu
+        c = torch.stack((diag, lam, z, diag, z, z + 2 * mu))
+    else:
+        (c,) = coeffs
+    # Differentiate the independent energy at zero displacement to
+    # recover the affine part of the unprojected internal force.
+    origin = torch.zeros_like(load, requires_grad=True)
+    energy = reference(grid(spacing), origin, c, rest)
+    (offset,) = torch.autograd.grad(energy, origin, create_graph=True)
+    y = constrained(
+        reference, fixed, load - offset, values, spacing, s, c, reactions=True
+    )
+    want = torch.autograd.grad(loss(*y), ref, create_graph=True)
+    curvature = torch.autograd.grad(
+        want, ref, tuple(v.to(a) for a, v in zip(ref, directions, strict=True))
+    )
+    grad = torch.func.grad(
+        lambda *v: loss(*response(*v)), argnums=tuple(range(len(args)))
+    )
+    g, hv = torch.func.jvp(grad, args, directions)
+    for result, expected in zip(
+        (*response(*args), *g, *hv), (*y, *want, *curvature), strict=True
+    ):
+        torch.testing.assert_close(result, expected.to(result), rtol=5e-4, atol=4e-5)
+
+
+def test_invalid_eigenstrain():
+    b, c, h, s = data()
+
+    def solve(e):
+        return anisotropic_equilibrium(
+            grid(h), b, c, shift=s, iters=60, tol=5e-6, eigenstrain=e
+        )
+
+    with pytest.raises(TypeError, match="packed"):
+        solve(b)
+    with pytest.raises(ValueError, match="finite"):
+        solve(torch.full((3, 2, 3), float("nan"), dtype=b.dtype))
+
+
+@pytest.mark.usefixtures("compiler")
+def test_compatible_strain_with_springs():
+    # When the rest strain is exactly E d and the springs rest at d,
+    # only the shift needs balancing, including on constrained sites.
+    d, c, h, shift = data()
+    geometry = grid(h)
+    fixed = torch.zeros_like(d, dtype=torch.bool)
+    fixed[0, 0] = True
+    u, reaction = anisotropic_equilibrium(
+        geometry,
+        shift * d,
+        c,
+        shift=shift,
+        iters=60,
+        tol=5e-6,
+        prescribed=fixed,
+        values=d,
+        return_reaction=True,
+        springs=(torch.ones_like(d.real), d),
+        eigenstrain=geometry.symmetric_gradient(d),
+    )
+    torch.testing.assert_close(u, d, rtol=2e-5, atol=1e-5)
+    torch.testing.assert_close(reaction, torch.zeros_like(d), rtol=0, atol=3e-5)
