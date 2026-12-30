@@ -146,6 +146,7 @@ def anisotropic_equilibrium(
     prescribed: torch.Tensor | None = None,
     values: torch.Tensor | None = None,
     return_reaction: bool = False,
+    springs: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Implicit shifted equilibrium for one complex64 CPU load.
 
@@ -154,7 +155,9 @@ def anisotropic_equilibrium(
     Prescribe individual displacement components via a fixed boolean mask
     and a trainable values tensor, both matching the load shape.
     With return_reaction, also return the support forces on the body,
-    including the shift and subtracting the applied load at fixed sites.
+    including the shift and subtracting applied and spring forces.
+    Optional springs=(rate, anchor) exert rate * (anchor - u) componentwise.
+    Both fields match the load shape and rates are real and nonnegative.
     """
     return _equilibrium(
         grid,
@@ -167,6 +170,7 @@ def anisotropic_equilibrium(
         prescribed,
         values,
         return_reaction,
+        springs,
     )
 
 
@@ -182,12 +186,13 @@ def isotropic_equilibrium(
     prescribed: torch.Tensor | None = None,
     values: torch.Tensor | None = None,
     return_reaction: bool = False,
+    springs: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Implicit shifted solve with scalar or spatial isotropic Lamé moduli.
 
     Check shear and volumetric eigenvalues directly in the material basis.
     This includes semidefinite materials because the shift is positive.
-    Prescribed components and optional support reactions follow the
+    Prescribed components, springs and optional support reactions follow the
     same convention as anisotropic_equilibrium.
     """
     return _equilibrium(
@@ -201,6 +206,7 @@ def isotropic_equilibrium(
         prescribed,
         values,
         return_reaction,
+        springs,
     )
 
 
@@ -224,8 +230,42 @@ def _dominant(grid, load, stiffness):
             raise ValueError("need positive, strictly dominant stiffness diagonals")
 
 
+def _spring_fields(load, springs):
+    from ._differences import _AllValid
+
+    if not isinstance(springs, tuple) or len(springs) != 2:
+        raise TypeError("expected springs=(rate, anchor)")
+    for field, dtype in zip(springs, (torch.float32, load.dtype), strict=True):
+        if (
+            not isinstance(field, torch.Tensor)
+            or field.shape != load.shape
+            or field.dtype != dtype
+            or field.layout != torch.strided
+            or field.device != load.device
+        ):
+            raise TypeError(
+                "need real rates and complex anchors matching the load shape"
+            )
+    rate, anchor = springs
+    if not bool(
+        _AllValid.apply(torch.isfinite(rate) & (rate >= 0) & torch.isfinite(anchor))
+    ):
+        raise ValueError("need finite spring fields with nonnegative rates")
+    return rate, anchor
+
+
 def _equilibrium(
-    grid, load, material, stress, shift, iters, tol, prescribed, values, return_reaction
+    grid,
+    load,
+    material,
+    stress,
+    shift,
+    iters,
+    tol,
+    prescribed,
+    values,
+    return_reaction,
+    springs,
 ):
     from . import _grid_equilibrium
     from ._differences import _AllValid
@@ -242,9 +282,18 @@ def _equilibrium(
     else:
         _dominant(grid, load, *material)
 
-    def action(geometry, x, *coefficients):
+    def elastic(geometry, x, *coefficients):
         _, sigma = stress(geometry, x, *coefficients)
         return geometry.symmetric_gradient(sigma, adjoint=True)
+
+    action = elastic
+    if springs is not None:
+        rate, anchor = _spring_fields(load, springs)
+        load = load + rate * anchor
+        material = (rate, *material)
+
+        def action(geometry, x, diagonal, *coefficients):
+            return diagonal * x + elastic(geometry, x, *coefficients)
 
     if return_reaction:
         if prescribed is None:
