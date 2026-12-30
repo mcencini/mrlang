@@ -958,18 +958,26 @@ class Row:
                 theirs.go(None)
             return b["by_hand"](v)
 
-        # Behind the function that switches the passes off is an operator or, for one
-        # shot's lines, the function that starts their kernel.
-        inside = dict(zip(b["by_hand"].__code__.co_freevars, b["by_hand"].__closure__))
-        hand = inside["hand"].cell_contents
-        self.calls["H"] = hand if theirs is None else theirs
-        before = self.held()  # a plan writes out weights that a copy of b shares with it
-        if theirs is not None:
-            expected["H"] = theirs.plans(self.witness, None)
+        def inside(case):
+            """Behind the function that switches the passes off is an operator or, for one
+            shot's lines, the function that starts their kernel."""
+            run = case["by_hand"]
+            cells = zip(run.__code__.co_freevars, run.__closure__, strict=True)
+            return dict(cells)["hand"].cell_contents
+
+        # Foreseen on an encoding of its own that is dropped again: what a plan writes
+        # out would lie there before the call by hand, or be taken for what it needs.
+        c = make()
+        foreseen, hand = Shots.of(c["op"]), inside(c)
+        if foreseen is not None:
+            expected["H"] = foreseen.plans(self.witness, None)
         elif isinstance(hand, types.FunctionType):
-            expected["H"] = [self.witness.kernel(b["op"])]
+            expected["H"] = [self.witness.kernel(c["op"])]
         else:
             expected["H"] = [self.witness.by_hand(hand)]
+        del c, foreseen, hand
+        self.calls["H"] = hand = inside(b) if theirs is None else theirs
+        before = self.held()
         image = by_hand(x)
         self.keeps("H", before, image)
         del image
