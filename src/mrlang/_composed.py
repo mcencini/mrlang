@@ -1245,64 +1245,88 @@ def _arrays(v, kind: str) -> list[torch.Tensor]:
     return []
 
 
-def _keepers(op: LinearOperator) -> list[tuple[dict, dict]]:
+def _keepers(op: LinearOperator) -> tuple[list[dict], list, list]:
     """Every dictionary in which ``op`` and what it is made of keep what they make at
-    first use, each with a copy of what is in it now.  Not what ``op`` itself planned.
-    """
-    out, seen, left = [], set(), [op]
+    first use, and the plans and the passes in them."""
+    from . import _apply
+
+    out, plans, passes, seen, left = [], [], [], set(), [op]
     while left:
         v = left.pop()
         if id(v) in seen:
             continue
         seen.add(id(v))
+        if isinstance(v, Composed):
+            passes.append(v)
         if isinstance(v, LinearOperator):
-            left.append(v.__dict__)
-            if v is not op:
-                left.append(v._kept)
+            left += [v.__dict__, v._kept]
         elif isinstance(v, Later):
             left.append(vars(v))
+        elif isinstance(v, _apply.Plan):
+            plans.append(v)
+            left += [s.op for s in v.steps]
         elif isinstance(v, dict):
-            out.append((v, dict(v)))
+            out.append(v)
             left += v.values()
         elif isinstance(v, list | tuple):
             left += v
-    return out
+    return out, plans, passes
 
 
-def _leave(before: list[tuple[dict, dict]], taken: Composed | None, device) -> None:
-    """Drops the arrays that were made since ``before`` (``_keepers``), but those that
-    ``taken`` runs with.  Trials write out weights and tables for every way, and each is
-    kept for the next call of its own way, which there will not be: 270 MiB for ten
-    volumes at 192^3 whose kernels had lost.  Who needs one after all makes it again."""
+def _leave(before: list[tuple[dict, dict]], op, taken: Composed | None, device) -> None:
+    """Drops the arrays that ``op`` and its parts made since ``before``, copies of what
+    ``_keepers`` found, but those that ``taken`` runs with.  Trials write out weights
+    and tables for every way, and each is kept for the next call of its own way, which
+    there will not be: 270 MiB for ten volumes at 192^3 whose kernels had lost.  Who
+    needs one after all makes it again.
+
+    A plan, or passes through a part, that run with a dropped array go with it, and how
+    they were called.  One that is not found keeps the array (``_apply.Step.made``):
+    that costs memory, and never reads what is gone.  Where the kernels of the parts won
+    (``taken`` is None) all of them stay, with what they run with."""
+    from . import _apply, _choices
+
     kind = device.type
-    held = [] if taken is None else _arrays(taken._held, kind)
-    used = {t.untyped_storage().data_ptr() for t in held}
+    keepers, plans, passes = _keepers(op)
+    dropped: set[int] = set()
+
+    def places(v) -> set[int]:
+        if isinstance(v, Composed):
+            v = v._held
+        elif isinstance(v, _apply.Plan):
+            v = v.held
+        return {t.untyped_storage().data_ptr() for t in _arrays(v, kind)}
+
+    used = set().union(*map(places, [*plans, *passes] if taken is None else [taken]))
 
     def idle(v) -> bool:
-        made = _arrays(v, kind)
-        return bool(made) and not any(
-            t.untyped_storage().data_ptr() in used for t in made
-        )
+        made = places(v)
+        if not made or made & used:
+            return False
+        dropped.update(made)
+        return True
 
-    dropped = False
     for now, then in before:
         for k, v in list(now.items()):
-            if k in then and v is then[k]:
+            if k in then and v is then[k] or k in ("again", "ready"):
                 continue
             if isinstance(v, dict) and k not in then:  # tables by device, by kind
                 for n in [n for n, t in v.items() if idle(t)]:
                     del v[n]
-                    dropped = True
             elif idle(v):
-                dropped = True
                 if k in then:
                     now[k] = then[k]
                 else:
                     del now[k]
-    if dropped:
-        from . import _choices
-
-        _choices._give_back(device)
+    if not dropped:
+        return
+    for now in keepers:
+        for k, v in list(now.items()):
+            runs = v[-1] if k in ("again", "ready") else v
+            if isinstance(v, _apply.Plan | Composed) or runs is not v:
+                if places(runs) & dropped:
+                    del now[k]
+    _choices._give_back(device)
 
 
 def chosen(op: LinearOperator, device: torch.device, dtype) -> Composed | None:
@@ -1320,12 +1344,12 @@ def chosen(op: LinearOperator, device: torch.device, dtype) -> Composed | None:
     key = "composed", device
     if key not in op._kept:
         op._kept[key] = None
-        before = _keepers(op)
+        before = [(kept, dict(kept)) for kept in _keepers(op)[0]]
         for written in _forms(op, device).values():
             if isinstance(found := composed(written, device), Composed):
                 op._kept[key] = _taken(op, found, device)
                 break
-        _leave(before, op._kept[key], device)
+        _leave(before, op, op._kept[key], device)
     return op._kept[key]
 
 
