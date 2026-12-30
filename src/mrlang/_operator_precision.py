@@ -48,6 +48,21 @@ class PrecisionPlan:
     refusals: tuple[str, ...]
     arithmetic: torch.dtype = torch.float32
     accumulation: torch.dtype = torch.float32
+    expected_uses: int | None = None
+
+    @property
+    def estimated_coefficient_traffic(self) -> int | None:
+        """Estimated setup plus repeated coefficient reads, in bytes."""
+        if self.expected_uses is None:
+            return None
+        return sum(
+            _traffic(
+                w.retained_bytes,
+                w.storage == torch.bfloat16,
+                len(w.factors) * self.expected_uses,
+            )
+            for w in self.weights
+        )
 
     def mlir(self):
         """AOT form and arguments. Expansions and FFT phases stay deferred."""
@@ -188,9 +203,13 @@ def _group(f, w, i):
         fixed = "no complex BF16 matrix reader"
     elif getattr(f, "_asked", False):
         fixed = "explicit full precision"
-    group = _Group(f, w, [i], 0.0, 0.0, fixed)
+    return _Group(f, w, [i], 0.0, 0.0, fixed)
+
+
+def _prepare(group, narrow):
+    f, w = group.factor, group.w
     stored = None
-    if not fixed:
+    if narrow:
         # Measure the actual candidate and reuse it during binding.
         group.compact = group.make(True)
         stored = as_given(group.compact)
@@ -202,10 +221,27 @@ def _group(f, w, i):
     if not math.isfinite(group.delta):
         group.fixed = "BF16 overflow"
         group.compact = None
-    return group
 
 
-def _collect(op):
+def _traffic(size, narrow, reads):
+    # In units of retained bytes, the full snapshot reads and writes once.
+    # BF16 conversion reads two and writes one, then the perturbation scan
+    # reads one BF16 copy and reads/writes/reads its FP64
+    # scratch (four times the BF16 payload). Original norm work is common.
+    return size * ((16 if narrow else 2) + reads)
+
+
+def _premium(group, uses):
+    # Extra cost of narrowing, negative for a saving. With no horizon the
+    # objective remains just the retained payload.
+    size = group.w.nbytes
+    if uses is None:
+        return -(size // 2)
+    reads = len(group.positions) * uses
+    return _traffic(size // 2, True, reads) - _traffic(size, False, reads)
+
+
+def _collect(op, uses):
     groups, keys, factors, ffts = [], {}, [], {}
     for i, factor in enumerate(op._factors()):
         adjoint = type(factor) is _Adjoint
@@ -264,6 +300,8 @@ def _collect(op):
                 groups[keys[key]].positions.append(i)
             copy = keys[key]
         factors.append((copy, adjoint))
+    for group in groups:
+        _prepare(group, not group.fixed and _premium(group, uses) < 0)
     return groups, factors
 
 
@@ -281,28 +319,46 @@ def _bound(groups, flags):
     return error
 
 
-def _choices(groups, limit, cap):
-    # A partial assignment assumes the smallest remaining sizes but zero
-    # remaining error. Both are lower bounds. The first feasible complete
-    # assignment therefore minimizes payload, then the rounding bound.
+def _choices(groups, limit, cap, uses):
+    # Rank by extra cost above the cheapest assignment, then rounding
+    # error. Unassigned factors add no penalty or error. Storage has its
+    # own optimistic bound, independent of the cost ordering.
     smallest = sum(g.w.nbytes // (1 if g.fixed else 2) for g in groups)
     if smallest > cap:
         return
-    pending = [(smallest, 0.0, ())]
+    pending = [(0, 0.0, (), smallest, False)]
     while pending:
-        size, error, flags = heapq.heappop(pending)
+        cost, error, flags, size, deferred = heapq.heappop(pending)
+        if deferred:
+            # A more expensive BF16 choice can still be necessary to fit
+            # memory or bind a kernel. Pay for it only when reached.
+            g = groups[len(flags) - 1]
+            if g.compact is None and not g.fixed:
+                _prepare(g, True)
+            if g.fixed or (not limit and g.delta):
+                continue
+            error = _bound(groups, flags)
+            if error <= limit:
+                heapq.heappush(pending, (cost, error, flags, size, False))
+            continue
         if len(flags) == len(groups):
             yield flags, error
             continue
         g = groups[len(flags)]
+        premium = _premium(g, uses) if not g.fixed else 0
         full = size + (0 if g.fixed else g.w.nbytes // 2)
         if full <= cap:
-            heapq.heappush(pending, (full, error, flags + (False,)))
+            heapq.heappush(
+                pending, (cost + max(0, -premium), error, flags + (False,), full, False)
+            )
         if not g.fixed and (limit > 0 or g.delta == 0):
             narrow = flags + (True,)
-            error = _bound(groups, narrow)
-            if error <= limit:
-                heapq.heappush(pending, (size, error, narrow))
+            deferred = g.compact is None
+            bound = error if deferred else _bound(groups, narrow)
+            if bound <= limit:
+                heapq.heappush(
+                    pending, (cost + max(0, premium), bound, narrow, size, deferred)
+                )
 
 
 def _build(groups, factors, flags):
@@ -322,7 +378,11 @@ def _build(groups, factors, flags):
 
 
 def plan_precision(
-    op: LinearOperator, *, max_error: float = 0.0, max_bytes: int | None = None
+    op: LinearOperator,
+    *,
+    max_error: float = 0.0,
+    max_bytes: int | None = None,
+    expected_uses: int | None = None,
 ) -> PrecisionPlan:
     """Choose storage jointly for a fixed CPU product and bind generated passes.
 
@@ -330,6 +390,10 @@ def plan_precision(
     (per unit input norm), evaluated numerically. It excludes execution
     roundoff. Zero permits only exact conversions. max_bytes covers the
     selected weights plus reported pass workspace, excluding I/O and setup.
+    By default minimize retained coefficient bytes. A positive integer
+    expected_uses minimizes estimated setup and coefficient read traffic
+    over that many applications, with the same error and memory limits.
+    This is a traffic heuristic, with no wall-time guarantee.
     Use the returned operator on complex64 CPU data. Re-plan after edits.
     """
     if not isinstance(op, LinearOperator):
@@ -344,6 +408,12 @@ def plan_precision(
         not isinstance(max_bytes, int) or isinstance(max_bytes, bool) or max_bytes < 0
     ):
         raise ValueError("need nonnegative integer max_bytes")
+    if expected_uses is not None and (
+        not isinstance(expected_uses, int)
+        or isinstance(expected_uses, bool)
+        or expected_uses <= 0
+    ):
+        raise ValueError("need positive integer expected_uses")
     op._renew()
     if (
         live(op)
@@ -352,13 +422,13 @@ def plan_precision(
         or not math.prod(op.oshape)
     ):
         raise ValueError("need a fixed nonempty operator")
-    groups, factors = _collect(op)
+    groups, factors = _collect(op, expected_uses)
     if _runtime.cpu_lines() is None:
         raise RuntimeError("generated CPU passes require the lines library")
     cap = math.inf if max_bytes is None else max_bytes
     reasons = []
     over = False
-    for flags, error in _choices(groups, max_error, cap):
+    for flags, error in _choices(groups, max_error, cap, expected_uses):
         result = _build(groups, factors, flags)
         if isinstance(result, str) or result.called is None:
             reasons.append(result if isinstance(result, str) else "no native CPU call")
@@ -380,7 +450,9 @@ def plan_precision(
             reason = (
                 "smaller format unavailable within workspace or backend constraints"
             )
-            if not flags[i] and not g.fixed:
+            if not flags[i] and not g.fixed and _premium(g, expected_uses) >= 0:
+                reason = f"full storage favored at expected_uses={expected_uses}"
+            elif not flags[i] and not g.fixed:
                 alt = flags[:i] + (True,) + flags[i + 1 :]
                 bound = _bound(groups, alt)
                 if not max_error and g.delta:
@@ -390,7 +462,15 @@ def plan_precision(
                         f"joint rounding bound {bound:g} exceeds limit {max_error:g}"
                     )
             report.append(g.report(flags[i], reason))
-        return PrecisionPlan(result, tuple(report), error, size, work, tuple(reasons))
+        return PrecisionPlan(
+            result,
+            tuple(report),
+            error,
+            size,
+            work,
+            tuple(reasons),
+            expected_uses=expected_uses,
+        )
     if over or not reasons:
         raise MemoryError(
             "no qualifying precision fits the storage and workspace budget"
