@@ -134,3 +134,21 @@ def test_small_and_large_voxel_batches_agree():
     assert torch.equal(got.index, expected.index)
     assert torch.equal(got.scale, expected.scale)
     assert torch.equal(d.project(x.clone()), onto)
+
+
+@pytest.mark.parametrize("axis", [0, 1, 2])
+def test_inplace_discards_labels(axis, monkeypatch):
+    gen = torch.Generator().manual_seed(762)
+    d = CompactDictionary(torch.randn(16, 5, generator=gen))
+    x = torch.randn(19, 17, 5, generator=gen).movedim(-1, axis).contiguous()
+    ref = mr.priors.InDictionary(d, axis=axis).prox(x.clone().requires_grad_(), 1)
+    original = torch.Tensor.new_empty
+
+    def checked(tensor, *args, **kwargs):
+        if kwargs.get("dtype") == torch.int32:
+            raise AssertionError("in-place projection allocated a full label map")
+        return original(tensor, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "new_empty", checked)
+    assert d.project(x, axis) is x
+    assert torch.equal(x, ref)

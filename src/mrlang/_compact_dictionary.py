@@ -108,12 +108,13 @@ class CompactDictionary:
         inner = math.prod(x.shape[axis + 1 :])
         shape = (outer, self._k, inner)
         signals = x.view(shape)
-        if out is not None:
-            out = out.view(shape)
         search = place is None
-        # In-place projection discards labels after each voxel tile.
+        # Check identity before view() creates a different Tensor object.
+        # Only match and the differentiable projector keep a label map.
         if search and out is not x:
             place = x.new_empty(x.shape[:axis] + x.shape[axis + 1 :], dtype=torch.int32)
+        if out is not None:
+            out = out.view(shape)
         step = min(self._voxels, self._scores // self._tile())
         for start in range(0, outer * inner, step):
             stop = min(start + step, outer * inner)
