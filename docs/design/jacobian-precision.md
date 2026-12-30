@@ -210,3 +210,56 @@ The dense matrix is for independent validation only. This experiment
 measures accuracy for one damped step. It neither reduces total peak
 storage relative to a single full plan nor guarantees that one
 correction suffices on other problems.
+
+## Automatic correction with a byte limit
+
+Use `mr.jacobian_step` for one damped CPU step at a fixed point. Supply
+a residual in measurement space. For example, using the acquisition
+above and a synthetic residual in the shape of its output,
+
+```python
+dy = torch.randn(data.shape, dtype=data.dtype, generator=g)
+out = mr.jacobian_step(
+    model, x, dy, encoding=encoding, lam=1.0, max_error=0.04,
+    max_bytes=8 << 20, tol=2e-5, iters=80,
+)
+print(out.relative_residual, out.compact_residuals, out.total_bytes)
+updated = x + out.step
+```
+
+The solver linearizes once. It forms b = B*dy with the original
+coefficients and uses the same reference for each check. Starting
+from s = 0 and r = b, each update solves
+(C*C + λI)δ = r with CG, adds δ to s, then recomputes
+r = b − B*B s − λs. Here C is a smaller snapshot satisfying
+`max_error` and the optional `max_normal_error`. Both snapshots use
+complex64 products. A zero coefficient budget permits only exact
+storage conversions. The reference checks include execution roundoff.
+
+The solver accepts when ‖r‖ / ‖b‖ ≤ `tol`, with a zero step for a zero
+right side. `compact_residuals` records this ratio after each compact
+update. If progress stalls or two updates miss the target, it retries
+from zero with the reference alone. Each CG call has its own `iters`
+limit. A failed final check raises `RuntimeError`. A small normal
+residual does not guarantee a small solution error for ill-conditioned
+equations. The API requires a positive shift λ and fixed inputs. It does
+not differentiate the solve or select a nonlinear step length.
+
+`total_bytes` adds `reference_bytes`, `compact_bytes`, the larger product
+`workspace_bytes` and `state_bytes`. The two plans run sequentially.
+The reference solve reserves six parameter vectors for b, the four
+CG vectors and a temporary normal result. Mixed execution reserves two
+more for the accumulated step and the original residual. This includes
+the returned step. As with `plan_jacobian`, the budget excludes caller
+inputs, setup (including linearization and candidate construction),
+allocator overhead and library internals. It bounds accounted execution
+tensors, with no claim about process RSS.
+
+In the 3 × 5 example with λ = 1, `max_error=0.04` and `tol=2e-5`,
+the original residual ratio dropped from 0.00262 to 1.26e-5. The first
+update differs from the manual experiment because it uses the original
+right side. The two plans used 2,640 + 1,500 bytes, workspace used
+2,880 bytes and eight vectors used 3,840 bytes. At a 10,860-byte cap
+both plans fit. Removing one byte selected the reference solve alone
+at 8,400 bytes. A smaller cap raises `MemoryError`. This policy spends
+additional memory to try compact products and makes no speed guarantee.

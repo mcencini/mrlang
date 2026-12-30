@@ -218,6 +218,14 @@ def test_adjoint_rejection_resumes_search(monkeypatch):
     assert p.matrix.weights[0].storage == torch.float32
     assert any("missing compact reverse" in reason for reason in p.matrix.refusals)
 
+    # The second plan would only fit if its missing reverse were available.
+    # An already bound reference can still solve the entire equation.
+    room = p.retained_bytes // 2 + p.workspace_bytes
+    cap = p.retained_bytes + 8 * x.nbytes + room
+    dy = torch.ones(model.oshape, dtype=x.dtype)
+    out = mr.jacobian_step(model, x, dy, lam=1, max_error=0.1, max_bytes=cap)
+    assert out.compact_bytes == 0 and out.relative_residual <= 1e-5
+
 
 def test_stage_constraints_are_validated():
     model, _, x, _, _ = fixture("locker")
@@ -381,3 +389,117 @@ def test_encoded_gauss_newton_correction():
         ).norm() < 2e-5 * target.norm()
         observed = torch.view_as_real(corrected.cdouble()).flatten()
         assert (observed - exact).norm() < 2e-5 * exact.norm()
+
+        # The checked solver forms the RHS once with the original
+        # coefficients and applies the compact normal only inside CG.
+        out = mr.jacobian_step(
+            model, x, dy, encoding=encoding, lam=lam, max_error=limit, tol=2e-5
+        )
+        first, second = out.compact_residuals
+        assert first > 1e-4
+        assert second == out.relative_residual <= 2e-5
+        observed = torch.view_as_real(out.step.cdouble()).flatten()
+        assert (observed - exact).norm() < 2e-5 * exact.norm()
+        assert (lhs @ observed - rhs).norm() < 2e-5 * rhs.norm()
+
+
+def test_checked_step_budget_and_fallback():
+    model, _, x, _, dy, encoding, _ = acquisition()
+    ref = mr.plan_jacobian(model, x, encoding=encoding)
+    low = mr.plan_jacobian(model, x, encoding=encoding, max_error=0.04)
+    work = max(ref.workspace_bytes, low.workspace_bytes)
+    cap = ref.retained_bytes + low.retained_bytes + work + 8 * x.nbytes
+    minimum = ref.retained_bytes + ref.workspace_bytes + 6 * x.nbytes
+
+    def solve(budget, **opts):
+        return mr.jacobian_step(
+            model,
+            x,
+            dy,
+            encoding=encoding,
+            lam=1.0,
+            max_error=0.04,
+            max_bytes=budget,
+            **opts,
+        )
+
+    # A tight residual forces a fresh reference solve after two updates.
+    out = solve(cap, tol=2e-6)
+    assert out.total_bytes == cap
+    assert out.reference_bytes == ref.retained_bytes
+    assert out.compact_bytes == low.retained_bytes
+    assert out.workspace_bytes == work
+    assert out.state_bytes == 8 * x.nbytes
+    assert out.relative_residual <= 2e-6 < out.compact_residuals[-1]
+    for budget in (cap - 1, minimum):
+        full = solve(budget, tol=2e-6)
+        assert not full.compact_residuals
+        assert full.total_bytes == minimum
+        assert full.compact_bytes == 0
+        torch.testing.assert_close(full.step, out.step)
+    assert solve(cap, max_normal_error=0).total_bytes == minimum
+    with pytest.raises(MemoryError):
+        solve(minimum - 1)
+    with pytest.raises(RuntimeError, match="original relative residual"):
+        solve(cap, iters=1)
+
+
+def test_checked_step_single_linearization_and_zero_rhs(monkeypatch):
+    model, _, x, _, dy = fixture("locker")
+    calls = []
+    original = model.linearize
+
+    def once(point):
+        calls.append(point)
+        return original(point)
+
+    monkeypatch.setattr(model, "linearize", once)
+    out = mr.jacobian_step(model, x, dy.zero_(), lam=1, max_error=0.1)
+    assert len(calls) == 1
+    assert out.compact_bytes and not out.compact_residuals
+    assert not out.step.any() and out.relative_residual == 0
+
+
+def test_checked_step_refusals():
+    model, _, x, _, dy = fixture("echo")
+    for args in (
+        dict(lam=0),
+        dict(lam=math.inf),
+        dict(lam=True),
+        dict(tol=math.nan),
+        dict(iters=False),
+        dict(max_bytes=True),
+        dict(max_error=-1),
+        dict(max_normal_error=-1),
+    ):
+        with pytest.raises(ValueError):
+            mr.jacobian_step(model, x, dy, **({"lam": 1.0} | args))
+    for bad in (dy * math.nan, dy[1:], dy.clone().requires_grad_()):
+        with pytest.raises(ValueError):
+            mr.jacobian_step(model, x, bad, lam=1)
+    with pytest.raises(MemoryError, match="CG state"):
+        mr.jacobian_step(model, x, dy, lam=1, max_bytes=0)
+
+
+def test_checked_step_reserves_larger_reference_workspace(monkeypatch):
+    from dataclasses import replace
+
+    from mrlang import _jacobian_precision as precision
+
+    model, _, x, _, dy, encoding, _ = acquisition()
+    bind = precision._bind
+
+    def larger_reference(stage, error, *args):
+        plan = bind(stage, error, *args)
+        if error == 0:
+            return replace(plan, workspace_bytes=plan.workspace_bytes + 64)
+        return plan
+
+    opts = dict(encoding=encoding, lam=1.0, max_error=0.04, tol=2e-5)
+    monkeypatch.setattr(precision, "_bind", larger_reference)
+    mixed = mr.jacobian_step(model, x, dy, **opts)
+    assert mixed.compact_bytes
+    cap = mixed.total_bytes - 1
+    out = mr.jacobian_step(model, x, dy, max_bytes=cap, **opts)
+    assert out.total_bytes <= cap
+    assert out.compact_bytes == 0
