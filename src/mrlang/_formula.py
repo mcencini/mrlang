@@ -260,15 +260,18 @@ class Along:
     last, as a function of images: ``equation(s)``, or ``equation(s, known)`` with
     ``known`` of the same voxels.  It is read once for every kind of image."""
 
-    def __init__(self, equation) -> None:
+    def __init__(self, equation, *, immutable_rows=None) -> None:
         self.equation, self._read, self._tables = equation, {}, []
+        self._immutable_rows = immutable_rows
 
     def _formula(self, x: torch.Tensor, known: torch.Tensor | None) -> Formula:
         key = x.shape, x.dtype, x.device
         if known is None and key in self._read:
             return self._read[key]
         more = () if known is None else (known,)
-        nodes, outputs = _equation.read(lambda s: self.equation(s, *more), x)
+        nodes, outputs = _equation.read(
+            lambda s: self.equation(s, *more), x, immutable_rows=self._immutable_rows
+        )
         made = Formula(nodes, outputs, x.shape[-1], 1 + x.is_complex())
         if nodes.double and not _only_near(made):
             raise NotImplementedError(

@@ -63,9 +63,9 @@ class Dictionary:
             raise ValueError(f"atom {int(bad.nonzero()[0, 0])} is zero or not finite")
         self._unit, self._over = unit / size, 1 / size
         self._found = _formula.Along(lambda s: self._best(s)[..., None])
-        self._matched = _formula.Along(self._match)
-        self._projected = _formula.Along(self._project)
-        self._projected_by = _formula.Along(self._project_by)
+        self._matched = _formula.Along(self._match, immutable_rows=self._unit)
+        self._projected = _formula.Along(self._project, immutable_rows=self._unit)
+        self._projected_by = _formula.Along(self._project_by, immutable_rows=self._unit)
 
     def __len__(self) -> int:
         return len(self.atoms)
