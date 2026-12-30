@@ -15,6 +15,7 @@
 #include "arguments.h"
 
 #include <algorithm>
+#include <chrono>
 #include <memory>
 
 #include "list.h"
@@ -303,6 +304,11 @@ struct Plan {
   int plain(PyObject *x) const {
     if (reinterpret_cast<PyObject *>(Py_TYPE(x)) != torch.tensor)
       return 0;
+    Ref inside(PyObject_CallNoArgs(torch.transforms)); // first: they answer for `x`
+    if (!inside)
+      return -1;
+    if (inside.get() != Py_None)
+      return 0;
     Ref kind(PyObject_GetAttr(x, names.dtype));
     if (!kind)
       return -1;
@@ -338,11 +344,6 @@ struct Plan {
     if (PyErr_Occurred())
       return -1;
     if (depth >= 0)
-      return 0;
-    Ref inside(PyObject_CallNoArgs(torch.transforms));
-    if (!inside)
-      return -1;
-    if (inside.get() != Py_None)
       return 0;
     if (current) { // kernels go to the current card
       Ref now(PyObject_CallNoArgs(current.get()));
@@ -625,10 +626,18 @@ PyType_Spec launch_spec = {"mrlang_call.Launch", sizeof(Holder<Plan>), 0, Py_TPF
 struct Ready {
   Ref launch;
   std::vector<std::pair<Ref, int64_t>> counts; // tensors and their `_version` when planned
-  Ref whole;                                   // asks the settings; or null: whatever they are
+  Ref whole;                                   // for how many seconds it runs whole with these
+                                               // settings, or None; null: always
+  Ref solve;                                   // the solve this thread is in, or None
   Ref has, get, key;                           // PyTorch's settings of this thread
   Ref standard;                                // the settings where it has none under `key`
   Ref approved;                                // those that `whole` last said yes to
+  double until = 0;                            // when that ends
+
+  static double clock() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+  }
 
   /// 1, 0, or negative for an error.
   int stands() {
@@ -650,13 +659,24 @@ struct Ready {
                   : Ref::borrowed(standard.get());
     if (!now)
       return -1;
-    if (now.get() == approved.get())
+    Ref inside(PyObject_CallNoArgs(solve.get())); // which has memory of its own
+    if (!inside)
+      return -1;
+    const bool alone = inside.get() == Py_None;
+    const double at = clock();
+    if (alone && now.get() == approved.get() && at < until)
       return 1;
     Ref said(PyObject_CallNoArgs(whole.get()));
-    const int yes = said ? PyObject_IsTrue(said.get()) : -1;
-    if (yes > 0)
-      approved = std::move(now); // the settings are never changed, only replaced
-    return yes;
+    if (!said || said.get() == Py_None)
+      return said ? 0 : -1;
+    const double seconds = PyFloat_AsDouble(said.get());
+    if (PyErr_Occurred())
+      return -1;
+    if (alone) { // the settings are never changed, only replaced
+      approved = std::move(now);
+      until = at + seconds;
+    }
+    return 1;
   }
 };
 
@@ -667,9 +687,9 @@ PyObject *ready_attempt(Ready &ready, PyObject *x) {
   return yes ? attempt(*reinterpret_cast<Holder<Plan> *>(ready.launch.get())->held, x) : none();
 }
 
-/// (a Launch, ((counter, version), ...), whole or None, has, get, key, standard)
-PyObject *ready_make(PyObject *of, PyObject *launch, Tuple counts, PyObject *whole, PyObject *has,
-                     PyObject *get, PyObject *key, PyObject *standard) {
+/// (a Launch, ((counter, version), ...), whole or None, solve, has, get, key, standard)
+PyObject *ready_make(PyObject *of, PyObject *launch, Tuple counts, PyObject *whole, PyObject *solve,
+                     PyObject *has, PyObject *get, PyObject *key, PyObject *standard) {
   if (PyErr_Occurred())
     return nullptr;
   if (Py_TYPE(launch) != launch_type) {
@@ -688,6 +708,7 @@ PyObject *ready_make(PyObject *of, PyObject *launch, Tuple counts, PyObject *who
   }
   if (whole != Py_None)
     ready->whole = Ref::borrowed(whole);
+  ready->solve = Ref::borrowed(solve);
   ready->has = Ref::borrowed(has);
   ready->get = Ref::borrowed(get);
   ready->key = Ref::borrowed(key);

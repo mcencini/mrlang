@@ -13,6 +13,7 @@ import dataclasses
 import math
 import os
 import types
+import weakref
 
 import torch
 
@@ -962,12 +963,17 @@ def _split_of(part: LinearOperator, device: torch.device):
 
 def _asked(launch, splits: tuple, op: LinearOperator, device: torch.device) -> tuple:
     """What ``_attempt`` keeps: the kernels, what is asked before each run, and the one
-    function that does it all, where only the settings and the weights are asked for."""
-    counts, at_once = _origin.counters(op), None
-    if all(type(split) is _stream.Passes for split in splits):
-        whole = (lambda: all(s.whole(device) for s in splits)) if splits else None
-        at_once = _call.ready(launch, counts, whole, _stream._SETTINGS)
-    return launch, splits, counts, at_once
+    function that does it all, where there is the extension."""
+    counts, whole = _origin.counters(op), None
+    if splits:
+        # Not held by the extension, whose objects Python's collector cannot see into.
+        held = [weakref.ref(split) for split in splits]
+
+        def whole():
+            return _stream.stands([split() for split in held], device)
+
+    given = _stream._SETTINGS, _stream._SOLVE
+    return launch, splits, counts, _call.ready(launch, counts, whole, *given)
 
 
 def _keep_ready(op: LinearOperator, device: torch.device) -> None:

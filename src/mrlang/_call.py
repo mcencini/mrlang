@@ -160,18 +160,20 @@ def passes_launch(lib, passes, ishape, oshape, device: torch.device):
     return launch([step], ishape, torch.complex64, device, given)
 
 
-def ready(made, counts, whole, settings):
+def ready(made, counts, whole, settings, solve):
     """``made``, a ``launch``, for an operator that has run before: the function that
     runs it again, or answers None where the general path has to look.  ``counts``:
-    tensors and their versions when it was planned.  ``whole``: whether the memory
-    settings of this thread, a ``Carried``, let it run in one go, asked once for each;
-    None: they all do.  Answers None where the extension cannot."""
+    tensors and their versions when it was planned.  ``whole()``: for how many
+    seconds it runs in one go with the memory settings of this thread, a ``Carried``, or
+    None: not at all; it is kept for so long, but not in a solve (``solve``, a
+    ``ContextVar``).  None for it: always.  Answers None where the extension cannot."""
     fast = extension()
     if fast is None or type(made) is not fast.Launch:
         return None
     known, get = torch._C._is_key_in_tls, torch._C._get_obj_in_tls
     given = settings.name, settings.default
-    return fast.Ready(made, tuple(counts), whole, known, get, *given).attempt
+    counts = tuple(counts)
+    return fast.Ready(made, counts, whole, solve.get, known, get, *given).attempt
 
 
 IN_PLACE, ADDS = 1, 2  # what a line kernel says it can (`Able`, lines.cuh)

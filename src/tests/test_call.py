@@ -3,11 +3,15 @@ same calls through ctypes, and when the short way must not be taken."""
 
 import copy
 import ctypes
+import gc
 import pathlib
 import pickle
 import re
 import sys
 import threading
+import time
+import types
+import weakref
 
 import mrlang as mr
 import pytest
@@ -349,9 +353,10 @@ def test_settings_are_asked_once_and_heeded():
 
     def whole():
         asked.append(1)
-        return all(s.whole(x.device) for s in splits)
+        return _stream.stands(splits, x.device)
 
-    attempt = _call.ready(launch, counts, whole, _stream._SETTINGS)
+    given = _stream._SETTINGS, _stream._SOLVE
+    attempt = _call.ready(launch, counts, whole, *given)
     for _ in range(3):
         assert torch.equal(attempt(x), want)
     assert splits and len(asked) == 1
@@ -364,6 +369,78 @@ def test_settings_are_asked_once_and_heeded():
     maps.mul_(2)
     assert attempt(x) is None
     assert torch.allclose(op(x), 4 * want)
+
+
+def test_free_memory_is_looked_at_again(monkeypatch):
+    """By separate kernels, which may go in slabs once memory is short: not at each
+    call, but every ``RECHECK`` seconds, and at each call within a solve."""
+    monkeypatch.setenv("MRLANG_COMPOSED", "0")
+    now = [100.0]
+    clock = types.SimpleNamespace(
+        monotonic=lambda: now[0], perf_counter=time.perf_counter
+    )
+    monkeypatch.setattr(_stream, "time", clock)
+    op = mr.Sense(cplx(3, 12, 10, seed=1), mask=cplx(12, 10, seed=2).real > -0.3).N
+    x = cplx(12, 10, seed=3)
+    want = op(x)
+    op(x)
+    _, splits, _, attempt = op._kept["ready"]
+    (split,) = splits
+    assert type(split) is not _stream.Passes and attempt is not None
+    now[0] += 1
+    assert _stream.stands(splits, x.device) == _stream.RECHECK
+    now[0] += 0.1
+    left = _stream.stands(splits, x.device)
+    assert left == pytest.approx(_stream.RECHECK - 0.1)
+    with mr.memory(slab=1):
+        assert _stream.stands(splits, x.device) is None
+        assert attempt(x) is None
+    asked, true = [], _stream.stands
+    monkeypatch.setattr(_stream, "stands", lambda *a: asked.append(1) or true(*a))
+    for times in (1, 2):
+        end = time.perf_counter() + 1.2 * _stream.RECHECK
+        while time.perf_counter() < end:
+            pass
+        now[0] += 1
+        for _ in range(20):
+            assert torch.equal(attempt(x), want)
+        assert len(asked) == times
+    token = _stream._SOLVE.set(_stream._Solve(x.device, 1 << 40, 0, 0, {}))
+    try:
+        assert torch.equal(attempt(x), want) and torch.equal(attempt(x), want)
+        assert len(asked) == 4
+    finally:
+        _stream._SOLVE.reset(token)
+
+
+@pytest.mark.parametrize("passes", ["0", "1"])
+def test_what_runs_at_once_goes_with_its_operator(passes, device, monkeypatch):
+    monkeypatch.setenv("MRLANG_COMPOSED", passes)
+    maps = cplx(3, 12, 10, seed=1).to(device)
+    op = mr.Sense(maps).N
+    for _ in range(3):
+        op(cplx(12, 10, seed=3).to(device))
+    assert op._kept["ready"][3] is not None
+    gone = weakref.ref(op), weakref.ref(maps)
+    del op, maps
+    gc.collect()
+    assert [ref() for ref in gone] == [None, None]
+
+
+@pytest.mark.parametrize("passes", ["0", "1"])
+def test_a_transform_of_functions_goes_the_long_way(passes, device, monkeypatch):
+    monkeypatch.setenv("MRLANG_COMPOSED", passes)
+    op = operators(device)["normal"]
+    x = torch.stack([cplx(12, 10, seed=s).to(device) for s in (3, 4)])
+    want = torch.stack([op(v) for v in x])
+    attempt, seen = op._kept["ready"][3], []
+
+    def f(v):
+        seen.append(attempt(v))
+        return op(v)
+
+    assert torch.allclose(torch.func.vmap(f)(x), want)
+    assert seen and all(y is None for y in seen)
 
 
 def test_a_launch_is_made_of_what_it_can_use():
