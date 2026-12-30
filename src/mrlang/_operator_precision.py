@@ -16,6 +16,7 @@ from ._linop import (
     Mix,
     Multiply,
     Pad,
+    RealPart,
     Sampling,
     _Adjoint,
     _Compose,
@@ -53,10 +54,22 @@ class PrecisionPlan:
         return form(self.operator.op, defer_phases=True)
 
 
+def _diagonal(f):
+    i = torch.arange(f.ishape[f.axis], device="cpu")
+    return i + i * (i + 1) // 2
+
+
 def _norm(f, w):
     if type(f) is Mix:
-        # A dense matrix on one axis. Frobenius bounds its spectral norm.
-        return float(w.norm())
+        # A direct sum of matrices up to permutations. Repeated samples
+        # and leading batches do not increase the largest block norm.
+        if not f.packed:
+            return float(torch.linalg.vector_norm(w, dim=(0, 1)).max())
+        # Off-diagonal entries occur twice. Count in packed order without
+        # expanding either a square matrix or the broadcast dimensions.
+        squares = w.abs().square()
+        squares[_diagonal(f)] *= 0.5
+        return float((2 * squares.sum(dim=0).max()).sqrt())
     # Each input column has disjoint support, also for broadcast weights.
     lead = len(f.oshape) - len(f.ishape)
     if lead:
@@ -81,7 +94,7 @@ class _Group:
         w = self.w if narrow else self.w.clone(memory_format=torch.contiguous_format)
         storage = torch.bfloat16 if narrow else None
         if type(f) is Mix:
-            return Mix(w, f.ishape, axis=f.axis, storage=storage)
+            return Mix(w, f.ishape, axis=f.axis, storage=storage, packed=f.packed)
         if f._asked:
             storage = torch.complex64
         return type(f)(w, f.ishape, storage=storage)
@@ -110,6 +123,8 @@ def _group(f, w, i):
         or not torch.isfinite(w).all()
     ):
         raise ValueError("need finite fixed FP32 or complex64 CPU weights")
+    if type(f) is Mix and f.packed and w.is_complex() and w[_diagonal(f)].imag.any():
+        raise ValueError("packed Hermitian matrices need a real diagonal")
     exact = w.cdouble() if w.is_complex() else w.double()
     norm = _norm(f, exact)
     fixed = ""
@@ -138,12 +153,14 @@ def _collect(op):
             if key not in ffts:
                 ffts[key] = FFT(f.ishape, f.axes, centered=f.centered)
             copy = ffts[key]
+        elif type(f) is RealPart and f.scale is None:
+            copy = RealPart(f.ishape, f.count)
         elif type(f) is Pad and not f.wraps:
             copy = Pad(f.ishape, f.oshape, corner=f.corner)
         else:
             if type(f) is Mix:
-                if f.packed or f.mirrored or as_given(f).ndim != 2:
-                    raise ValueError("need a dense shared matrix")
+                if f.places is not None or f.runs or f.mirrored:
+                    raise ValueError("need a direct matrix without mirror hints")
             elif (
                 type(f) not in (Multiply, Diagonal, Coils, Sampling)
                 or f.pairs
@@ -153,13 +170,23 @@ def _collect(op):
                 raise ValueError(f"unsupported precision factor {type(f).__name__}")
             if refilled(f) or getattr(f, "times", None) is not None:
                 raise ValueError("need fixed weights")
-            w = _once(as_given(f), 2 if type(f) is Mix else 0)
+            w = as_given(f)
+            if type(f) is Mix:
+                # Mix aligns samples on the right. Drop repeated leading
+                # sample axes. Interior broadcasts need dense MLIR arguments
+                # so own and charge all their entries in the selected plan.
+                first = 1 if f.packed else 2
+                while w.ndim > first and w.stride(first) == 0:
+                    w = w.select(first, 0)
+            else:
+                w = _once(w)
             if w.device.type != "cpu":
                 raise ValueError("need CPU weights")
             key = (
                 type(f),
                 f.ishape,
                 getattr(f, "axis", None),
+                getattr(f, "packed", False),
                 getattr(f, "_asked", False),
                 w.data_ptr(),
                 w.shape,
