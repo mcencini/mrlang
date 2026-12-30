@@ -377,9 +377,10 @@ class _Aliases(NamedTuple):
     coils: LinearOperator
     axis: int
     count: int
+    offset: int
 
     def solve(self, b, lam, tol, dual):
-        # The sampled Fourier projector averages R copies of the short grid.
+        # In phase-adjusted coordinates the projector averages R copies.
         # At each short-grid site the normal is M.H M / R for the coil
         # matrix M with one column per copy. See docs/design/least-squares.md.
         axis, r = self.axis, self.count
@@ -387,8 +388,19 @@ class _Aliases(NamedTuple):
         groups = maps.unflatten(axis, (r, -1))
         w = groups.movedim(axis, 1)
         local = Mix(w, w.shape[1:])
+        phase = None
+        if self.offset:
+            # At frequency offset + R k, copy j of the short grid has
+            # this relative Fourier phase. Solve for phase * x, keeping
+            # the original columns of M even for near-null directions.
+            from ._lattice import _turn
+
+            j = torch.arange(r, dtype=torch.float64, device=b.device)
+            phase = _turn(j * self.offset / r).view(r, *([1] * len(self.coils.ishape)))
         if dual:
             data = b.unflatten(axis - 1, (r, -1)).movedim(axis - 1, 0)
+            if phase is not None:
+                data = phase * data
         else:
             image = self.transform.H(self.mask.H(b))
             data = image.unflatten(axis, (r, -1)).select(axis, 0)
@@ -401,9 +413,13 @@ class _Aliases(NamedTuple):
             project="solution" if dual else "rhs",
         )
         if dual:
-            # F followed by the mask sums the R copies. Give it their mean.
+            # Give the sampled FFT the R copies with their relative phases undone.
             full = result.div_(r).unsqueeze(axis).expand_as(groups)
+            if phase is not None:
+                full = full * phase.movedim(0, axis - 1).conj()
             return self.mask(self.transform(full.flatten(axis, axis + 1)))
+        if phase is not None:
+            result.mul_(phase.conj())
         return result.movedim(0, axis - 1).flatten(axis - 1, axis).contiguous()
 
 
@@ -422,7 +438,6 @@ def _aliases(a, limit):
     if 0 in fft.axes:
         return None
     # Test the entire mask, including every coil and any batch axes.
-    # Require the DC residue to avoid phase factors in the alias sum.
     pattern = as_given(mask).expand(mask.oshape)
     for axis in fft.axes:
         n = pattern.size(axis)
@@ -434,10 +449,17 @@ def _aliases(a, limit):
         r = n // kept
         if not 2 <= r <= min(8, coils.oshape[0]) or (limit is not None and r > limit):
             continue
+        first = line[:r].nonzero().flatten()
+        if first.numel() != 1:
+            continue
+        start = int(first[0])
         expected = torch.zeros_like(line)
-        expected[(n // 2 if fft.centered else 0) % r :: r] = 1
+        expected[start::r] = 1
         if torch.equal(along, expected.expand_as(along)):
-            return _Aliases(mask, transform, coils, axis, r)
+            offset = (start - (n // 2 if fft.centered else 0)) % r
+            if type(transform) is _Adjoint:
+                offset = -offset
+            return _Aliases(mask, transform, coils, axis, r, offset)
     return None
 
 
@@ -557,6 +579,8 @@ def _normal_solve(a, b, damp, tol, iters, check, size, method, reason, reduction
         elif isinstance(reduction, _Aliases):
             x = reduction.solve(b, lam, tol, dual)
             reason = f"independent SENSE alias groups of {reduction.count}"
+            if reduction.offset:
+                reason += " with phase correction"
             if dual:
                 reason += " on the data side"
         elif isinstance(reduction, _MixReduction):
