@@ -109,3 +109,64 @@ def test_versioned_copy_inside_inference(kind, build_inside, call_inside):
             expected = (coils.conj() * projected).sum(0).cfloat()
             for n in (normal, product, op.N):
                 torch.testing.assert_close(n(x), expected, atol=1e-5, rtol=1e-5)
+
+
+def _sparse_normal(x, maps, places, weights):
+    # Accumulate per-sample powers, including repeated locations, before
+    # applying the adjoint. Masked samples must contribute nothing.
+    kept = places >= 0
+    power = torch.zeros(x.numel(), dtype=torch.double)
+    power.scatter_add_(0, places[kept].long(), weights[kept].cdouble().abs().square())
+
+    def centered(transform, field):
+        axes = (-2, -1)
+        moved = torch.fft.ifftshift(field, dim=axes)
+        return torch.fft.fftshift(transform(moved, norm="ortho"), dim=axes)
+
+    coils = maps.cdouble()
+    lines = centered(torch.fft.fft2, coils * x.cdouble())
+    back = centered(torch.fft.ifft2, lines * power.view_as(x))
+    return (coils.conj() * back).sum(0).cfloat()
+
+
+@pytest.mark.parametrize("inference", [False, True])
+def test_retained_sparse_sense(inference):
+    rng = torch.Generator().manual_seed(412)
+
+    def sample(*size):
+        return torch.randn(size, dtype=torch.complex64, generator=rng)
+
+    x = sample(5, 6)
+    maps = sample(3, *x.shape, 2)
+    weights = sample(6, 2)
+    places = torch.tensor([0, 2, 2, -1, 29, 4], dtype=torch.int32)
+    saved = [a.clone() for a in (maps, weights, places)]
+    m, w = maps[..., 0], weights[:, 0]
+    with torch.inference_mode(inference):
+        op = mr.Sense(m, places=places, weights=w)
+        normal, product = op.N, op.H @ op
+
+        def check():
+            ref = _sparse_normal(x, m, places, w)
+            for context in (nullcontext(), mr.memory(slab=1)):
+                with context:
+                    for retained in (normal, product, op.N):
+                        torch.testing.assert_close(
+                            retained(x), ref, rtol=5e-5, atol=5e-5
+                        )
+            return ref
+
+        original = check()
+        weights[3, 0] *= 11
+        torch.testing.assert_close(check(), original)
+        weights[1, 0] *= 2
+        weighted = check()
+        assert not torch.allclose(weighted, original)
+        maps[0, :, ::2, 0] *= 2
+        remapped = check()
+        assert not torch.allclose(remapped, weighted)
+        places.view(2, 3)[0, 1] = 11
+        assert not torch.allclose(check(), remapped)
+        for owner, before in zip((maps, weights, places), saved, strict=True):
+            owner.copy_(before)
+        torch.testing.assert_close(check(), original)
