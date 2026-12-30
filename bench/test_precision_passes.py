@@ -1,0 +1,54 @@
+"""Contract checks for the CPU development benchmark, independent of speed."""
+
+import pytest
+
+torch = pytest.importorskip("torch")
+pytest.importorskip("mrlang")
+
+from bench import precision_passes as passes  # noqa: E402
+
+
+@pytest.fixture
+def cpu_lines():
+    if passes._runtime.cpu_lines() is None:
+        pytest.skip("needs CPU lines")
+
+
+def rows(**options):
+    return passes.run(
+        **dict(
+            dict(n=16, rounds=2, repeats=1, tolerance=0.005, budget=8 << 20), **options
+        )
+    )
+
+
+def test_matched_precision(cpu_lines):
+    results = list(rows())
+    assert len({row["kind"] for row in results}) == 4
+    for row in results:
+        full, narrow = row["results"]
+        assert full["storage"] == "torch.complex64"
+        assert narrow["storage"] == "torch.bfloat16"
+        assert full["held"] - narrow["held"] == 8 * 16 * 16 * 4
+        assert row["ratio"] == narrow["ms"] / full["ms"] > 0
+        assert row["schedule"] and len(row["lines_sha256"]) == 64
+        for result in row["results"]:
+            assert len(result["samples_ms"]) == 2
+            assert result["original"] < row["tolerance"]
+            assert result["stored"] < 2e-5
+            assert result["modeled"] <= row["budget"]
+
+
+def test_refuse_mismatched_requirements(cpu_lines):
+    with pytest.raises(MemoryError):
+        next(rows(budget=1))
+    with pytest.raises(ArithmeticError):
+        next(rows(tolerance=1e-5))
+    with pytest.raises(ValueError):
+        next(rows(rounds=3))
+
+
+def test_no_fallback(cpu_lines, monkeypatch):
+    monkeypatch.setattr(passes._composed, "ways", lambda *a, **k: {})
+    with pytest.raises(RuntimeError, match="no generated"):
+        next(rows())
