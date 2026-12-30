@@ -35,7 +35,7 @@ after. The opposite order is steady but its second pass costs even more.
 
 In the repaired run, timing 0 is flagged in both C and H. Even replacing
 those observations arbitrarily, the [median bounds](schedule-touch-bounds.md)
-give C/H at least 11.014925 / 10.346651 = 1.0646. This concerns only
+give a C/H lower bound of 11.014925 / 10.346651 ≈ 1.0646. This concerns only
 the two timed calls and does not change a score.
 
 The trial favors the chosen order by 104 and 90 µs per shot. There is
