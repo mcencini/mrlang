@@ -75,3 +75,20 @@ Both finite-strain models are checked against three reverse passes
 through componentwise energies in `test_finite_strain.py`. See the
 [stencil transform limits](face-flux.md#differentiating-directional-curvature)
 for the supported orders.
+
+## Small extensions and stress-free Green strain
+
+The St Venant–Kirchhoff helper evaluates the Green strain from the
+displacement gradient A as (A + Aᵀ + AᵀA)/2. Forming I + A first can
+round an extension away. For example, with a forward difference of 2⁻²⁶
+in float32, unit shear modulus and zero λ, the two-site energy should
+round to 2⁻⁵². The former evaluation gave zero.
+
+Pass `eigenstrain=rest` to `stvk` for a prescribed stress-free Green
+strain in the reference configuration. It has the same packed shape and
+√2-scaled shear convention as [linear elasticity](grid-elasticity.md).
+The elastic strain is E − rest. This changes both the stress and the
+geometric part of the tangent. The energy gradient in rest is minus
+the packed second Piola stress. The model uses an additive Green strain
+offset and makes no assumption that a compatible deformation exists.
+The neo-Hookean model remains unchanged.

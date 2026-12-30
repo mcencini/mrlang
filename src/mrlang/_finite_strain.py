@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import math
+
 import torch
 
 from ._differences import _AllValid
+from ._elasticity import _check_eigenstrain
 from ._vector_differences import GridDifferences
 
 
@@ -15,14 +18,36 @@ def stvk(
     mu: torch.Tensor,
     *,
     direction: torch.Tensor | None = None,
+    eigenstrain: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """Return energy, its displacement gradient and optionally its Hessian action.
 
     Real displacement components follow grid.axes. Lamé parameters are scalars
-    or site fields. Energy uses unit site weights. This polynomial model does
-    not enforce positive deformation determinants.
+    or site fields. Optional eigenstrain is a stress-free Green strain in the
+    packed symmetric-gradient convention. Energy uses unit site weights.
+    This polynomial model allows inverted elements.
     """
-    return _apply(grid, u, lam, mu, direction, _stvk)
+
+    def law(g, df, eye):
+        # Adding a tiny extension to the identity first can erase it.
+        strain = (g + g.mT + g.mT @ g) / 2
+        if eigenstrain is not None:
+            strain = strain - _unpack(grid, eigenstrain)
+        return _stvk(eye + g, df, lam, mu, eye, strain)
+
+    if eigenstrain is not None:
+        _check_eigenstrain(grid, u, eigenstrain)
+    return _apply(grid, u, lam, mu, direction, law)
+
+
+def _unpack(grid, packed):
+    n = len(grid.axes)
+    entries = {}
+    for value, (i, j) in zip(packed, grid.pairs, strict=True):
+        entries[i, j] = entries[j, i] = value if i == j else value / math.sqrt(2)
+    return torch.stack(
+        [entries[i, j] for i in range(n) for j in range(n)], dim=-1
+    ).unflatten(-1, (n, n))
 
 
 def neo_hookean(
@@ -38,7 +63,11 @@ def neo_hookean(
     Every deformation gradient must have positive determinant, including
     boundary sites and sites with zero moduli.
     """
-    return _apply(grid, u, lam, mu, direction, _neo_hookean)
+
+    def law(g, df, eye):
+        return _neo_hookean(eye + g, df, lam, mu, eye)
+
+    return _apply(grid, u, lam, mu, direction, law)
 
 
 def _apply(grid, u, lam, mu, direction, law):
@@ -68,18 +97,17 @@ def _apply(grid, u, lam, mu, direction, law):
 
     eye = torch.eye(len(grid.axes), dtype=u.dtype, device=u.device)
 
-    f = eye + jac(u)
+    g = jac(u)
     df = None if direction is None else jac(direction)
-    energy, stress, tangent = law(f, df, lam, mu, eye)
+    energy, stress, tangent = law(g, df, eye)
     return energy, pull(stress), None if tangent is None else pull(tangent)
 
 
-def _stvk(f, df, lam, mu, eye):
+def _stvk(f, df, lam, mu, eye, strain):
     def material(e):
         trace = e.diagonal(dim1=-2, dim2=-1).sum(-1)
         return (lam * trace)[..., None, None] * eye + 2 * mu[..., None, None] * e
 
-    strain = (f.mT @ f - eye) / 2
     stress = material(strain)
     energy = (strain * stress).sum() / 2
     tangent = None
