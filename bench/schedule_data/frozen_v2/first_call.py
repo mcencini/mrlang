@@ -35,7 +35,7 @@ def one(args) -> dict:
     if args.device == "cuda":
         torch.cuda.synchronize()
     if args.how in ("look", "both"):
-        made.first(op, x)
+        made.first(op, x, watched=True)
     else:
         made.runtime._give_back()
         op(x)
