@@ -1,0 +1,129 @@
+{
+ "case": "radial",
+ "revision": "e74adb02e03c74c54c3cbda0897dab5eaef5974f",
+ "rows": [
+  {
+   "share": null,
+   "budget_bytes": null,
+   "status": "ok",
+   "input_sha256": "2a8f8131abb593fb4380c22922f2e44b0983f7fa9f8757b1598836edbb9a7a4d",
+   "first_result_ms": 1691.805046008085,
+   "relative_l2": 0.0001260765455442516,
+   "setup_peak_bytes": 21954560,
+   "kept_bytes": 10485760,
+   "applying_bytes": 12582912,
+   "starts_ms": [
+    0.6016309998813085,
+    0.6014264945406467,
+    0.601657506194897
+   ],
+   "median_ms": 0.6016309998813085
+  },
+  {
+   "share": 1,
+   "budget_bytes": 12582912,
+   "status": "ok",
+   "input_sha256": "2a8f8131abb593fb4380c22922f2e44b0983f7fa9f8757b1598836edbb9a7a4d",
+   "first_result_ms": 4082.5326619960833,
+   "relative_l2": 0.00038369652894308166,
+   "setup_peak_bytes": 12517376,
+   "kept_bytes": 5251072,
+   "applying_bytes": 7348224,
+   "starts_ms": [
+    1.8526644998928532,
+    1.853438006946817,
+    1.852727000368759
+   ],
+   "median_ms": 1.852727000368759
+  },
+  {
+   "share": 0.5,
+   "budget_bytes": 6291456,
+   "status": "ok",
+   "input_sha256": "2a8f8131abb593fb4380c22922f2e44b0983f7fa9f8757b1598836edbb9a7a4d",
+   "first_result_ms": 1851.0346279945225,
+   "relative_l2": 0.0005084804522644305,
+   "setup_peak_bytes": 11993088,
+   "kept_bytes": 2654208,
+   "applying_bytes": 4751360,
+   "starts_ms": [
+    6.016343999363016,
+    6.0114209991297685,
+    6.017890002112836
+   ],
+   "median_ms": 6.016343999363016
+  },
+  {
+   "share": 0.25,
+   "budget_bytes": 3145728,
+   "status": "ok",
+   "input_sha256": "2a8f8131abb593fb4380c22922f2e44b0983f7fa9f8757b1598836edbb9a7a4d",
+   "first_result_ms": 1839.4053709926084,
+   "relative_l2": 0.0005084619468739203,
+   "setup_peak_bytes": 11993088,
+   "kept_bytes": 2654208,
+   "applying_bytes": 4751360,
+   "starts_ms": [
+    6.022008499712683,
+    6.021797496941872,
+    6.013560494466219
+   ],
+   "median_ms": 6.021797496941872
+  },
+  {
+   "share": 0.125,
+   "budget_bytes": 1572864,
+   "status": "ok",
+   "input_sha256": "2a8f8131abb593fb4380c22922f2e44b0983f7fa9f8757b1598836edbb9a7a4d",
+   "first_result_ms": 1848.0754839984002,
+   "relative_l2": 0.0005084687077801752,
+   "setup_peak_bytes": 11993088,
+   "kept_bytes": 2654208,
+   "applying_bytes": 4751360,
+   "starts_ms": [
+    6.02139799593715,
+    6.025907001458108,
+    6.022305504302494
+   ],
+   "median_ms": 6.022305504302494
+  },
+  {
+   "share": 0.0625,
+   "budget_bytes": 1048576,
+   "status": "ok",
+   "input_sha256": "2a8f8131abb593fb4380c22922f2e44b0983f7fa9f8757b1598836edbb9a7a4d",
+   "first_result_ms": 1843.4249620040646,
+   "relative_l2": 0.0005084671811228322,
+   "setup_peak_bytes": 11993088,
+   "kept_bytes": 2654208,
+   "applying_bytes": 4751360,
+   "starts_ms": [
+    6.014211998262908,
+    6.01239749812521,
+    6.009841505147051
+   ],
+   "median_ms": 6.01239749812521
+  }
+ ],
+ "configuration": {
+  "title": "Radial subspace",
+  "shape": [
+   256,
+   256
+  ],
+  "coils": 8,
+  "rank": 4,
+  "frames": 200,
+  "segments": 1,
+  "cartesian": false,
+  "tolerance": 0.001,
+  "upsampling": 1.25,
+  "seed": 20261230,
+  "threads": 16,
+  "torch": "2.14.1+cu130",
+  "processor": "NVIDIA A40",
+  "platform": "Linux-5.15.0-217-generic-x86_64-with-glibc2.35",
+  "rtol": 0.01
+ },
+ "unrestricted_bytes": 12582912
+}
