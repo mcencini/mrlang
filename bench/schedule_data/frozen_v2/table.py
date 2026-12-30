@@ -119,6 +119,33 @@ def why(row: dict, j: dict) -> str:
     return f"not tried: {found.get('reason') or found.get('state') or 'unknown to the choice'}"
 
 
+def by_starts(rows: list[dict]) -> None:
+    """Rows with several starts as schedule_v2_score.direction has them: a hit by the
+    median of C/B, with each start within the limit of memory and right."""
+    found = collections.defaultdict(list)
+    for row in rows:
+        found[row["id"]].append((row, judged(row) if row["status"] == "ok" else None))
+    if max(map(len, found.values())) < 2:
+        return
+    cells, lines = collections.defaultdict(lambda: [0, 0, 0, 0]), []
+    for name, starts in found.items():
+        row, some = starts[0][0], [j for _, j in starts]
+        good = all(j and j["fits"] and not j["wrong"] for j in some)
+        ratios = [j["ratio"] for j in some if j]
+        hit = good and median(ratios) <= 1.05
+        cell = cells[row["cell"] if row["suite"] == "core" else "composition"]
+        for i, n in enumerate((hit, 1, hit and row["legacy"], row["legacy"])):
+            cell[i] += n
+        if not hit:
+            lines.append(f"| {name} {row['name']}, {row['way']} | "
+                         + " ".join(f"{v:.3f}" for v in ratios) + f" | {good} |")
+    print("\nBy the median of the starts:")
+    for cell, (n, m, a, b) in sorted(cells.items()):
+        print(f"{cell}: {n} of {m}, of the 45: {a} of {b}")
+    print("\n| miss | C/B of each start | all fit and are right |\n|---|---|---|")
+    print("\n".join(lines))
+
+
 def main() -> None:
     rows = read([a for a in sys.argv[1:] if a != "--public"])
     if "--public" in sys.argv:
@@ -155,6 +182,7 @@ def main() -> None:
             f"{j['ratio']:.3f}{loose} | {row['selected']} | {j['best']} | {why(row, j)}{wrong} | "
             f"{mib(peak['C'])}, {mib(peak[j['best']])}, {mib(j['cap'])} |"
         )
+    by_starts(rows)
     seen = [r for r in rows if r.get("contaminated")]
     met = [r for r in seen if r["touched"]["routes"] or r["touched"]["choice"]]
     print(f"\n{len(rows)} rows, {sum(r['process_s'] for r in rows):.0f} s; another process beside")
