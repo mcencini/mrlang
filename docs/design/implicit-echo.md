@@ -57,8 +57,7 @@ with torch.no_grad(), fw.dual_level():
 Use `mask=None` for full sampling. A map perturbation affects both the
 normal and the adjoint data, even under `no_grad`. For example, at zero
 maps the normal has zero differential but the adjoint data can still
-change. The mask itself must carry no tangent. Encoded finite steps
-remain reverse mode only.
+change. The mask itself must carry no tangent in the implicit fit.
 
 For full sampling, omit the mask. For a finite fit with trainable
 sampling weights see [encoded steps](gauss-newton-steps.md).

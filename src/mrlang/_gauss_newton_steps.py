@@ -2,23 +2,61 @@
 
 import torch
 
+from ._autograd import live
 from ._cg_steps import cg_steps
 from ._echoes import InversionMultiEcho, MultiEcho
 from ._linop import FFT, Coils, LinearOperator, Sampling, _Compose, as_given
 
 
-class _Normal(LinearOperator):
-    """J*J at one iterate, with the real inner product on complex arrays."""
+def _encoded(encoding, image, data=None):
+    """E* E image, or E* (data - E image) for the residual."""
 
-    def __init__(self, model, point, pull, encoding):
+    def apply(op, value):
+        # The batched native path has no torch.func transform rules.
+        if torch._C._are_functorch_transforms_active():
+            return torch.stack([op(v) for v in value])
+        return op(value)
+
+    def evaluate():
+        samples = apply(encoding, image)
+        return apply(encoding.H, samples if data is None else data - samples)
+
+    if (
+        not torch.is_grad_enabled()
+        and torch.autograd.forward_ad._current_level >= 0
+        and live(encoding)
+    ):
+        # Record both uses of the live weights long enough to carry
+        # their forward tangents. Drop the temporary reverse graph.
+        with torch.enable_grad():
+            result = evaluate()
+        return result.clone()
+    return evaluate()
+
+
+class _Normal(LinearOperator):
+    """J* E* E J at one iterate, with the real inner product on complex arrays."""
+
+    def __init__(self, model, point, pull, encoding, prediction):
         self.encoding = encoding
+        self.push = None
+        if (
+            torch.autograd.forward_ad._current_level >= 0
+            and not torch._C._are_functorch_transforms_active()
+        ):
+            # A raw dual level cannot nest another one. Transposing
+            # the real-linear pullback gives J once for all inner steps.
+            _, self.push = torch.func.vjp(pull, torch.zeros_like(prediction))
         self.model, self.point, self.pull = model, point, pull
         self.ishape = self.oshape = tuple(point.shape)
 
     def __call__(self, p):
-        _, tangent = torch.func.jvp(self.model, (self.point,), (p,))
+        if self.push is None:
+            _, tangent = torch.func.jvp(self.model, (self.point,), (p,))
+        else:
+            (tangent,) = self.push((p,))
         if self.encoding is not None:
-            tangent = self.encoding.H(self.encoding(tangent))
+            tangent = _encoded(self.encoding, tangent)
         return self.pull(tangent)[0]
 
 
@@ -39,30 +77,38 @@ def gauss_newton_steps(
     InversionMultiEcho model with a positive quadratic penalty centred
     at x0. Each full update uses exactly ``cg_iters`` unpreconditioned
     CG steps starting at zero. A breakdown raises as in :func:`cg_steps`.
-    Optional checkpoint_every applies to the inner CG steps only.
+    Optional checkpoint_every applies to the inner CG steps and
+    requires ordinary autograd reverse mode.
 
     For a shared Cartesian Sense encoding, pass one spatial operator
     (without an echo axis) as encoding. Then y is sampled k-space of
     shape (echoes, coils, *spatial). Coil maps and real sample weights
-    may be trainable. Construct the encoding with gradients enabled and
-    keep it unchanged through backward. Encoded fits support reverse
-    derivatives, including reverse-over-reverse products.
+    may be trainable. For reverse derivatives construct the encoding
+    with gradients enabled and keep it unchanged through backward.
+    Without checkpointing, forward AD and both orders of mixed
+    forward/reverse differentiation are supported. Construct the model
+    and encoding inside the function transformed by torch.func when
+    differentiating their parameters.
 
     The Jacobian uses the signal expression in single precision, even
     where :func:`gauss_newton` may store an approximate derivative.
-    Reverse derivatives follow this finite algorithm, including the
+    Derivatives follow this finite algorithm, including the
     changing Jacobian, the starting point and the penalty. Keep model
     parameters unchanged until backward completes. For the implicit
     differentiation contract see :func:`gauss_newton`.
     """
     if isinstance(iters, bool) or not isinstance(iters, int) or iters < 1:
         raise ValueError("iters must be a positive integer")
-    if encoding is not None and (
-        torch.autograd.forward_ad._current_level >= 0
-        or torch._C._are_functorch_transforms_active()
+    if (
+        encoding is not None
+        and checkpoint_every is not None
+        and (
+            torch.autograd.forward_ad._current_level >= 0
+            or torch._C._are_functorch_transforms_active()
+        )
     ):
         raise NotImplementedError(
-            "encoded echo steps support autograd reverse mode only"
+            "encoded checkpointing supports autograd reverse mode only"
         )
     lam = _fit_penalty(model, y, x0, lam, encoding)
     x = x0
@@ -71,10 +117,10 @@ def gauss_newton_steps(
         if encoding is None:
             residual = y - prediction
         else:
-            residual = encoding.H(y - encoding(prediction))
+            residual = _encoded(encoding, prediction, y)
         rhs = pull(residual)[0] - lam * (x - x0)
         step = cg_steps(
-            _Normal(model, x, pull, encoding),
+            _Normal(model, x, pull, encoding, prediction),
             rhs,
             lam=lam,
             iters=cg_iters,
