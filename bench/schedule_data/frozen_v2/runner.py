@@ -280,6 +280,7 @@ class Witness:
 
         self.dev, self.said, self.names = dev, None, {}
         self.quiet = self.inside = 0  # in a trial; in the long way of a call
+        self.choice = None  # of slabs, by the product that is run now
         self.of_launch, self.calls = {}, _runtime.LINE_CALLS
         shots = _rigid._ShotLines
 
@@ -344,7 +345,25 @@ class Witness:
         _apply._run = ran
         after(_apply, "_launched", lambda y, launch, *a: self.said.append(("launch", launch)))
         after(_composed.Composed, "_apply_native", note("passes"))
-        after(_stream, "run", lambda y, *a: y is None or self.said.append(("slabs",)))
+        slabs, choose = _stream.run, _stream.choose
+
+        def in_slabs(op, *a, **k):
+            outer, self.choice = self.choice, None
+            try:
+                y = slabs(op, *a, **k)
+                if y is not None and self.said is not None and not self.quiet:
+                    self.said.append(("slabs", op, self.choice))
+                return y
+            finally:
+                self.choice = outer
+
+        def chosen(split, *a, **k):
+            made = choose(split, *a, **k)
+            if self.choice is None:  # the first is that of the product itself
+                self.choice = made
+            return made
+
+        _stream.run, _stream.choose = in_slabs, chosen
         after(_rigid, "_written", lambda y, op, *a: y and self.said.append(("kernel", op)))
         after(shots, "_plainly", lambda y, *a: self.said.append(("step by step",)))
         through = shots._through
@@ -396,22 +415,37 @@ class Witness:
         name = getattr(fn, "form", None) or getattr(line or fn, "__name__", None)
         return f"kernel {name or type(fn).__name__}"
 
-    def plan(self, op, parts: list | None = None, ran: bool = False) -> str:
+    def plan(self, op, parts: list | None = None, ran: list | None = None) -> str:
         """What a product is decided to go by: by passes, or by its kernels in turn, where
-        a factor may have a choice of its own.  ``parts`` gets the passes among them.
-        ``ran``: after a call, which has made all plans that it needs."""
+        a factor may have a choice of its own, whole or in slabs of the coils.  ``parts``
+        gets the passes among them.  ``ran``: what a call wrote down, which has made all
+        plans that it needs, and then only slabs that it did run count."""
         import torch
-        from mrlang import _apply, _composed, _lattice
+        from mrlang import _apply, _composed, _lattice, _stream
 
         inner = _lattice.stand_in(op, self.dev)
+        if ran is not None:
+            in_slabs = next((e for e in ran if e[0] == "slabs" and e[1] is inner), None)
+            if in_slabs is not None:
+                return self.slabs(inner, in_slabs[2], parts, ran)
         made = inner._kept.get(("composed", self.dev))
         if made is not None:
             if parts is not None:
                 parts.append(made)
             return self.passes(made)
-        plan = inner._kept.get("plans", {}).get(torch.complex64, {}).get(self.dev)
+        # A product in one kernel around the gridding stands for itself once more.
+        holds = _lattice.stand_in(inner, self.dev)
+        plan = holds._kept.get("plans", {}).get(torch.complex64, {}).get(self.dev)
+        if ran is None and not inner.__dict__.get("_whole"):
+            plain = _composed.chosen(inner, self.dev, torch.complex64) is None
+            if plain and _apply._parts(inner, self.dev, torch.complex64) is None:
+                split = _stream.find_split(inner)
+                if split is not None:
+                    choice = _stream.choose(split, self.dev, lock=False)
+                    if not choice.whole:
+                        return self.slabs(inner, choice, parts, None)
         if plan is None:
-            if ran:
+            if ran is not None:
                 return "no plan is kept"
             plan = _apply._plan(inner, self.dev)
         out = []
@@ -426,6 +460,51 @@ class Witness:
                 continue
             out.append(self.plan(step.op, parts, ran) if part else self.step(step))
         return " + ".join(out) or "nothing"
+
+    def slabs(self, op, c, parts, ran) -> str:
+        """The plan of a product that goes in slabs of the choice ``c``: how many, of how
+        many coils, and what each runs, in turn.  After a call the operators of its slabs
+        are read, and each launch that is kept for the next one has to be theirs."""
+        from mrlang import _stream
+
+        split = _stream.find_split(op)
+        buffers = 2 if c.streams == 2 else 1
+        host = tuple(id(w) for w in c.host)
+        stage = split.cache.get(("stage", c.slab, c.device, host, buffers, c.input_on_host))
+        names = []
+        for k in range(c.slabs):
+            one = split.cache.get((c.slab, k, c.device, host, buffers))
+            if one is None:
+                if ran is not None or host:
+                    return "slabs that are not kept"
+                a = k * c.slab
+                one = self._slab(split, a, min(c.slab, split.count - a), c.slabs)
+            names.append(self.plan(one, parts, ran))
+            launch = stage and stage[2]["launches"][k]
+            if ran is not None and launch is not None and launch is not self._launch(one):
+                names[-1] = f"a launch of nobody, decided: {names[-1]}"
+        for part in (split.pre, split.post):
+            if part:
+                names.append("beside them " + " @ ".join(f._name() for f in part))
+        each = " / ".join(dict.fromkeys(names))
+        return f"in {c.slabs} slabs of {c.slab}, {c.streams} at a time: {each}"
+
+    @staticmethod
+    def _slab(split, first: int, count: int, slabs: int):
+        """One slab's product as ``_stream.run`` makes it, on weights that are there."""
+        from mrlang import _stream
+
+        taken: dict = {}
+
+        def take(w):
+            return taken.setdefault(id(w), w[first : first + count])
+
+        take.whole = lambda w: w
+        take.rows = lambda w: w[first : first + count]
+        made = _stream._product([build(count, take) for build in split.builders])
+        if split.summed and slabs > 1:
+            made.__dict__["_added"] = True
+        return made
 
     def by_hand(self, op) -> str:
         """The plan of a copy of ``op`` that may not go by passes, before any call of it."""
@@ -449,15 +528,14 @@ class Witness:
         made = inner._kept.get(("composed", self.dev))
         if made is not None:
             return made._kept.get("launch")
-        plan = inner._kept.get("plans", {}).get(torch.complex64, {}).get(self.dev)
+        holds = _lattice.stand_in(inner, self.dev)
+        plan = holds._kept.get("plans", {}).get(torch.complex64, {}).get(self.dev)
         return plan and plan.launch
 
     def _of(self, op, said: list) -> str:
         """The name of what ran for ``op``, or what is wrong with it."""
         parts: list = []
-        name = self.plan(op, parts, ran=True)
-        if ("slabs",) in said:
-            name = f"in slabs: {name}"
+        name = self.plan(op, parts, ran=said)
         launch = None
         if not said:  # answered in C++
             launch = (op._kept.get("ready") or [None])[0]
