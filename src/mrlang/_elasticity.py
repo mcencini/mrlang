@@ -138,14 +138,18 @@ def _anisotropic_law(grid, strain, stiffness):
 class _Stiffness(LinearOperator):
     """Private adapter for cg_steps, which calls the action directly."""
 
-    def __init__(self, grid, shape, stiffness):
+    def __init__(self, grid, shape, law, material):
         self.ishape = self.oshape = tuple(shape)
         self.grid = grid
-        self.stiffness = stiffness
+        self.law = law
+        self.material = material
+
+    def internal(self, strain):
+        sigma = self.law(self.grid, strain, *self.material)
+        return self.grid.symmetric_gradient(sigma, adjoint=True)
 
     def __call__(self, u):
-        _, sigma = _stress(self.grid, u, self.stiffness)
-        return self.grid.symmetric_gradient(sigma, adjoint=True)
+        return self.internal(self.grid.symmetric_gradient(u))
 
 
 def anisotropic_steps(
@@ -157,16 +161,51 @@ def anisotropic_steps(
     iters: int,
     x0: torch.Tensor | None = None,
     checkpoint_every: int | None = None,
+    eigenstrain: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Differentiate exactly iters CG steps for (E.H C E + shift I)u = load.
+    """Differentiate exactly iters CG steps with anisotropic stiffness.
+
+    Optional packed stress-free strain adds E.H C eigenstrain to the load.
 
     Supply a positive definite shifted system and one complex64 CPU load.
     The finite iterate includes dependence on the start and shift. The grid
     and coefficients must stay unchanged through checkpoint recomputation.
     """
+    _material(grid, load, stiffness)
+    op = _Stiffness(grid, load.shape, _anisotropic_law, (stiffness,))
+    return _steps(op, load, eigenstrain, shift, iters, x0, checkpoint_every)
+
+
+def isotropic_steps(
+    grid: GridDifferences,
+    load: torch.Tensor,
+    lam: torch.Tensor,
+    mu: torch.Tensor,
+    *,
+    shift: float | torch.Tensor,
+    iters: int,
+    x0: torch.Tensor | None = None,
+    checkpoint_every: int | None = None,
+    eigenstrain: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Take exactly iters CG steps using scalar or spatial Lamé parameters.
+
+    Supply a positive definite shifted system. Load, eigenstrain, initial
+    guess and checkpoint rules follow anisotropic_steps.
+    """
     grid._check(load, len(grid.axes))
+    _lame(load, lam, mu)
+    op = _Stiffness(grid, load.shape, _isotropic_law, (lam, mu))
+    return _steps(op, load, eigenstrain, shift, iters, x0, checkpoint_every)
+
+
+def _steps(op, load, eigenstrain, shift, iters, x0, checkpoint_every):
+    if eigenstrain is not None:
+        _check_eigenstrain(op.grid, load, eigenstrain)
+        # Keep the affine source outside every linear CG application.
+        load = load + op.internal(eigenstrain)
     return cg_steps(
-        _Stiffness(grid, load.shape, stiffness),
+        op,
         load,
         lam=shift,
         iters=iters,

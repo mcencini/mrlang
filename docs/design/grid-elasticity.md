@@ -66,6 +66,15 @@ response = anisotropic_steps(
 )
 ```
 
+Use `isotropic_steps(grid, load, lam, mu, ...)` for the same finite
+recurrence with scalar or spatial Lamé parameters. Both helpers accept
+`eigenstrain=rest`, a complex64 field with the packed strain shape.
+They form b + Eᴴ C rest once as the right hand side. Each CG step
+applies only the linear stiffness and shift. The effective load
+participates in differentiation and is formed before checkpointing.
+Exact displacement constraints and springs remain specific to the
+equilibrium helpers.
+
 Derivatives follow the requested finite recurrence, including dependence
 on the initial guess. No equilibrium or convergence claim is made. The
 caller must supply a positive definite shifted system. A positive shift
@@ -78,8 +87,12 @@ recomputation. Omit `checkpoint_every` for forward derivatives.
 differentiating the full strain energy twice. A complex128 Galerkin
 projection onto the initial residual and its image under the shifted
 system checks the two-step iterate, gradients and mixed Hessian products
-in load, stiffness, spacing, start and shift. The reference residual
-remains nonzero so a converged solve would change the target.
+in load, material, spacing, start, shift and stress-free strain. With
+stress-free strain the reference obtains the force offset from the energy
+gradient at zero displacement. The reference residual remains nonzero
+so a converged solve would change the target. A forward-mode check
+under `no_grad` also verifies the scaling of the finite response to
+stress-free strain alone.
 
 ## Differentiating a shifted equilibrium
 
