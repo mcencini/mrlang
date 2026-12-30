@@ -19,6 +19,8 @@ import MriVerification.PassBindings
 import MriVerification.PassScratch
 import MriVerification.PassBorrow
 import MriVerification.PassSync
+import MriVerification.PassIndirect
+import MriVerification.PassBlocks
 import MriVerification.BFloatPairs
 import MriVerification.ConcurrentAccess
 import MriVerification.SolverLastUse
@@ -357,3 +359,35 @@ import MriVerification.StencilShift
 /-- info: 'MriVerification.PassSync.exclusive' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
 #print axioms MriVerification.PassSync.exclusive
+
+/-- info: 'MriVerification.PassIndirect.pinned' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.PassIndirect.pinned
+
+/-- info: 'MriVerification.PassIndirect.read_only' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.PassIndirect.read_only
+
+/-- info: 'MriVerification.PassIndirect.selected' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.PassIndirect.selected
+
+/-- info: 'MriVerification.PassIndirect.access_safe' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.PassIndirect.access_safe
+
+/-- info: 'MriVerification.PassBlocks.in_range' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.PassBlocks.in_range
+
+/-- info: 'MriVerification.PassBlocks.fresh' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.PassBlocks.fresh
+
+/-- info: 'MriVerification.PassBlocks.exact_slot' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.PassBlocks.exact_slot
+
+/-- info: 'MriVerification.PassBlocks.membership' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.PassBlocks.membership

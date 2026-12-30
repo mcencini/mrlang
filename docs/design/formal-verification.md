@@ -897,3 +897,70 @@ uniform participation, barrier visibility, enough shared storage and
 representable index arithmetic. The probe samples these assumptions on
 the CPU. It does not verify emitted device code, inter-block atomics or
 other transform stages. The production kernel is unchanged.
+
+## Indirect image tables
+
+[PassIndirect.lean](../../verification/MriVerification/PassIndirect.lean)
+checks externally supplied input, output and intermediate image pointers.
+The descriptor list combines all three tables so a write cannot overlap a
+read in another table or a second write. Two read-only images may share
+storage. A null image is absent, distinct from an invalid table index.
+For a present selected pointer, both indices must exist and each byte of
+the selected complex64 entry is covered by a declared allocation that
+remains live through the accessing pass. Ownership intervals include
+the first pass and exclude retirement.
+
+The host diagnostic calls `mrlang_lines_any_images` and `Any::sides` from
+`any.cu`. It overwrites the original pointer list after binding and
+compares the native side pointer and missing-member code with Lean. The
+backing images stay live. The diagnostic checks the window extents and
+pair stride in C++. Generated FP32 and BF16 plans exercise real sides.
+Separate two-image descriptors exercise nonzero prefixes and missing
+members. The test also checks reset and rejection of a short intermediate
+table. From `verification/` after `lake build`, run
+
+```sh
+g++ -std=c++17 -O0 -DMRLANG_LINES_LIBRARY -ffunction-sections -fdata-sections -Wl,--gc-sections -I ../runtime diagnostics/check_pass_indirect.cpp -o /tmp/check_pass_indirect
+/tmp/check_pass_indirect > /tmp/IndirectProbe.lean
+lake env lean /tmp/IndirectProbe.lean
+```
+
+The caller still supplies accurate extents, access modes, ownership and
+synchronization. Both pointers of a present pair in this probe are ordered
+within one allocation. Arbitrary pointer subtraction, code dereferencing
+a reconstructed side, and device execution are outside this result. The
+host probe exercises descriptors only. It never enables indirect CPU
+execution or adds checks to reconstruction.
+
+## Publication between blocks
+
+[PassBlocks.lean](../../verification/MriVerification/PassBlocks.lean)
+checks one generation of the curvature sum used by CG. The first event
+clears the accumulator, each block leader publishes its contribution
+to slot `block % count`, and the consumer reads after all publications.
+The checker takes the expected number of blocks separately from the
+trace. It permits arbitrary publication order, including collisions.
+Each checked slot fits the allocated prefix and contains exactly the
+block IDs assigned to it, independently of previous contents. These are
+identities of updates. The order can affect floating-point rounding.
+
+From `verification/` after `lake build`, run
+
+```sh
+c++ -std=c++17 -O1 -I ../runtime diagnostics/check_pass_blocks.cpp -o /tmp/check_pass_blocks
+/tmp/check_pass_blocks > /tmp/BlocksProbe.lean
+lake env lean /tmp/BlocksProbe.lean
+```
+
+A recording backend exercises `Passes::asked`, `last_of`, `Last::total`
+and `Passes::reduce`. It reuses the same accumulator for a second
+generation, reverses publication order and checks every slot after each
+update. The host path uses serial additions. Lean rejects missing clears,
+early reads, duplicate publications and invalid slot counts.
+
+The correspondence assumes a complete trace of a successful fused
+product, including completion of the clear before publication, one
+linearizable addition per block and visibility of all contributions
+before consumption. These are obligations on stream ordering and device
+atomics. Host submission alone does not establish them. The diagnostic
+runs only on CPU and adds no synchronization to a production launch.

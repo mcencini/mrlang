@@ -6,6 +6,7 @@ on:
       - "verification/**"
       - "runtime/common/nufft_maps.h"
       - "runtime/common/compose.h"
+      - "runtime/common/passes.h"
       - "runtime/cuda/lines/lines.cuh"
       - "runtime/cuda/lines/any.cu"
       - "runtime/cuda/lines/transform.h"
@@ -20,6 +21,7 @@ on:
       - "verification/**"
       - "runtime/common/nufft_maps.h"
       - "runtime/common/compose.h"
+      - "runtime/common/passes.h"
       - "runtime/cuda/lines/lines.cuh"
       - "runtime/cuda/lines/any.cu"
       - "runtime/cuda/lines/transform.h"
@@ -101,3 +103,13 @@ jobs:
           c++ -std=c++17 -O1 -pthread -I ../runtime -I ../src/tests diagnostics/check_pass_sync.cpp -o "$RUNNER_TEMP/check_pass_sync"
           timeout 60s "$RUNNER_TEMP/check_pass_sync" > "$RUNNER_TEMP/SyncProbe.lean"
           lake env lean "$RUNNER_TEMP/SyncProbe.lean"
+      - name: Check indirect image tables on CPU
+        run: |
+          g++ -std=c++17 -O0 -DMRLANG_LINES_LIBRARY -ffunction-sections -fdata-sections -Wl,--gc-sections -I ../runtime diagnostics/check_pass_indirect.cpp -o "$RUNNER_TEMP/check_pass_indirect"
+          "$RUNNER_TEMP/check_pass_indirect" > "$RUNNER_TEMP/IndirectProbe.lean"
+          lake env lean "$RUNNER_TEMP/IndirectProbe.lean"
+      - name: Check block accumulator generations on CPU
+        run: |
+          c++ -std=c++17 -O1 -I ../runtime diagnostics/check_pass_blocks.cpp -o "$RUNNER_TEMP/check_pass_blocks"
+          "$RUNNER_TEMP/check_pass_blocks" > "$RUNNER_TEMP/BlocksProbe.lean"
+          lake env lean "$RUNNER_TEMP/BlocksProbe.lean"
