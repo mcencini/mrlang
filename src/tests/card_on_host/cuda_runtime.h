@@ -61,7 +61,7 @@ inline const char *cudaGetErrorString(cudaError_t) { return "invalid argument"; 
 
 #ifndef MRLANG_LINES_ON_HOST // cuda_lines.h has a card of its own
 // A card as an A40, whose compiler gave every kernel the registers that the
-// test asks for (MRLANG_HOST_REGISTERS).
+// test asks for (MRLANG_HOST_REGISTERS), with as many processors (MRLANG_HOST_PROCESSORS).
 struct cudaFuncAttributes {
   int numRegs, maxThreadsPerBlock;
 };
@@ -74,7 +74,8 @@ inline cudaError_t cudaFuncGetAttributes(cudaFuncAttributes *a, const void *) {
 }
 inline cudaError_t cudaGetDevice(int *device) { return *device = 0, cudaSuccess; }
 inline cudaError_t cudaDeviceGetAttribute(int *value, int what, int) {
-  *value = what == cudaDevAttrMultiProcessorCount ? 84 : what == cudaDevAttrComputeCapabilityMajor ? 8 : 6;
+  const char *asked = getenv("MRLANG_HOST_PROCESSORS");
+  *value = what == cudaDevAttrMultiProcessorCount ? (asked ? atoi(asked) : 84) : what == cudaDevAttrComputeCapabilityMajor ? 8 : 6;
   return cudaSuccess;
 }
 enum { cudaMemcpyHostToDevice = 2 };
