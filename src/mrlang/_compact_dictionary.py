@@ -19,9 +19,10 @@ class CompactDictionary:
 
     Set native=True to require the CPU formula module's exhaustive scorer.
     Its FP32 reduction order and squared scores can change near-tie labels.
-    Short native tables (at most 512 atoms of up to eight coefficients)
-    can score voxels in parallel lanes and reuse the decoded directions.
-    Complex tables then retain one extra float32 length per atom.
+    Short signals (up to eight coefficients) can use parallel voxel lanes.
+    For up to 512 atoms, reuse the decoded directions and retain one extra
+    float32 length per complex atom. Larger tables combine scores across
+    consecutive tiles without retaining additional lengths.
     The default uses the original PyTorch scorer even on updated libraries.
     """
 
@@ -76,6 +77,12 @@ class CompactDictionary:
             and n <= self._rows
             and self._k <= self._short
             and hasattr(_library(), "mrlang_cpu_formula_nearest_dense")
+        )
+        self._stream = (
+            native
+            and n > self._rows
+            and self._k <= self._short
+            and hasattr(_library(), "mrlang_cpu_formula_nearest_dense_scores")
         )
         self._length = None
         if self._dense and self._complex:
@@ -213,23 +220,41 @@ class CompactDictionary:
 
     def _dense_indices(self, rows, signals):
         signals = signals.resolve_neg().contiguous()
-        search = _library().mrlang_cpu_formula_nearest_dense
-        p, i = ctypes.c_void_p, ctypes.c_int32
-        search.argtypes = [p, i, i, i, i, p, i, p]
-        search.restype = i
+        lib = _library()
         at = signals.new_empty(len(signals), dtype=torch.long)
-        if not search(
-            rows.data_ptr(),
-            len(rows),
+        tail = (
             self._k,
             1 + int(self._complex),
             int(signals.is_complex()),
             signals.data_ptr(),
             len(signals),
             at.data_ptr(),
-        ):
-            raise ValueError("need finite signals")
-        return at
+        )
+        p, i = ctypes.c_void_p, ctypes.c_int32
+        args = [p, i, i, i, i, p, i, p]
+        if rows is not None:
+            search = lib.mrlang_cpu_formula_nearest_dense
+            search.argtypes, search.restype = args, i
+            if not search(rows.data_ptr(), len(rows), *tail):
+                raise ValueError("need finite signals")
+            return at
+
+        # The scorer uses the same power-of-two signal scaling for every
+        # tile. Keep earlier indices on equal scores, including all zeros.
+        search = lib.mrlang_cpu_formula_nearest_dense_scores
+        search.argtypes, search.restype = [*args, p], i
+        scores = signals.real.new_empty(len(signals))
+        for start in range(0, len(self), self._rows):
+            tile = self._decode(slice(start, start + self._rows))
+            if not search(tile.data_ptr(), len(tile), *tail, scores.data_ptr()):
+                raise ValueError("need finite signals")
+            del tile
+            if start == 0:
+                index, best = at.clone(), scores.clone()
+            else:
+                torch.where(scores > best, at.add_(start), index, out=index)
+                torch.maximum(scores, best, out=best)
+        return index
 
     def _apply(self, x, axis, out=None, place=None, scale=None):
         outer = math.prod(x.shape[:axis])
@@ -244,7 +269,7 @@ class CompactDictionary:
         if out is not None:
             out = out.view(shape)
         rows = self._directions() if search and self._dense else None
-        direct = rows is not None and outer == 1
+        direct = search and (self._dense or self._stream) and outer == 1
         step = 1024 if self._native else self._batch()
         for start in range(0, outer * inner, step):
             stop = min(start + step, outer * inner)
@@ -256,7 +281,7 @@ class CompactDictionary:
                 i, j = ids // inner, ids % inner
                 s = signals[i, :, j]
             if search:
-                if rows is not None:
+                if rows is not None or self._stream:
                     at = self._dense_indices(rows, s)
                 else:
                     at = self._nearest(s) if self._native else self._best(s)

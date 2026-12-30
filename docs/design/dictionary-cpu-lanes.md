@@ -3,8 +3,8 @@
 `CompactDictionary(atoms, values, native=True)` uses the CPU formula
 module's NEAREST scorer. For **one tile of up to 512 atoms with one
 to eight coefficients**, the scorer can put voxels in adjacent SIMD
-lanes. Larger tables, longer signals and earlier native modules keep
-the [grouped search](dictionary-cpu-native.md). The default PyTorch
+lanes. Larger tables can now [merge tile scores](dictionary-cpu-large.md).
+Longer signals and earlier native modules keep the [grouped search](dictionary-cpu-native.md). The default PyTorch
 scorer and ordinary `mr.Dictionary` are unchanged.
 
 ## Why this helps

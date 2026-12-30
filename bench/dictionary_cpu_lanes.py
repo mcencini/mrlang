@@ -19,8 +19,8 @@ class Grouped(CompactDictionary):
 
 
 @torch.no_grad()
-def measure(seed, complex_rows, snr):
-    op, data, atoms, rates, _, _ = fixture(seed, complex_rows, snr)
+def measure(seed, complex_rows, snr, *, count=400, trials=9):
+    op, data, atoms, rates, _, _ = fixture(seed, complex_rows, snr, count=count)
     b = op.H(data)
     initial = mr.cg(op.N, b, iters=8)
 
@@ -44,7 +44,7 @@ def measure(seed, complex_rows, snr):
             if name == "ordinary"
             else cls(atoms, rates[:, None], native=True)
         )
-        if name == "lanes" and not d._dense:
+        if name == "lanes" and not (d._dense or d._stream):
             raise RuntimeError("rebuild the CPU formula module")
         first = d.match(initial)
         result = mr.fista(
@@ -71,7 +71,7 @@ def measure(seed, complex_rows, snr):
     paths = ["ordinary", "grouped", "lanes"]
     times = {key: [] for key in paths}
     memory = {}
-    for trial in range(9):
+    for trial in range(trials):
         shift = trial % len(paths)
         for name in paths[shift:] + paths[:shift]:
             ms, result, memory[name] = execute(name)

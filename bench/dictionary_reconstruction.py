@@ -32,13 +32,13 @@ def quantize(atoms, storage):
     return load(packed, atoms.is_complex()), packed.nbytes
 
 
-def fixture(seed, complex_rows, snr):
+def fixture(seed, complex_rows, snr, *, count=400):
     import mrlang as mr
 
     gen = torch.Generator().manual_seed(seed)
     n = 24
     t = torch.arange(1, 41, dtype=torch.float64) * 0.05
-    rates = torch.linspace(0.3, 6, 400, dtype=torch.float64)
+    rates = torch.linspace(0.3, 6, count, dtype=torch.float64)
 
     def signals(r):
         y = 1 - 1.8 * torch.exp(-r[:, None] * t)
