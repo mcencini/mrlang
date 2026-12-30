@@ -387,9 +387,10 @@ method. The plan retains timings, iteration counts and relative normal
 residuals for successful timing samples. A rejection takes precedence
 over any earlier samples. Unexpected implementation errors propagate.
 
-To displace a converged baseline, a candidate needs both a lower median
-and wins in at least three quarters of paired rounds. This is a noise
-guard. It offers no statistical guarantee. The lowest median among those
+To displace a converged baseline, a candidate needs a lower median, wins
+in at least three quarters of paired rounds and a strictly lower total
+time over those rounds. These guards offer no statistical guarantee.
+A rare slow call can veto a change. The lowest median among qualifying
 challengers wins. If the baseline failed, use the lowest converged median.
 If none converge, raise. Calibration cost includes rejected trials and
 warmups. A saving per acquisition must cover this cost over future uses.
@@ -595,3 +596,40 @@ saved a median 442 µs per acquisition against structural auto before
 83 ms of calibration. The weighted and radial paired interquartile
 ranges both crossed zero. This compares tuned and structural choices,
 without isolating the effect of using more calibration examples.
+
+### Payback across a mixed batch
+
+Use `plan.break_even_batches()` to estimate how many whole repetitions
+of `plan.sample_indices` would recover the tuning cost. This divides the
+cost by the **sum** of all paired savings and rounds up. With six rounds
+over three acquisitions, each batch counts six solves, including both
+appearances of each acquisition. The estimate includes adjoint timing
+when calibrated with cotangents. It returns `None` if the baseline failed
+or total savings were nonpositive. This complements the median and
+lower-quartile estimates per solve. For example, the 64² Cartesian run
+of `--varied --auto-check --size 64` after adding the guard selected LSMR
+with checks every step. Saving 6.57 ms per six solves against 123.12 ms
+of calibration suggested 19 batches (114 solves), versus 147 solves by
+the median. Neither predicts a change in the acquisition mix.
+
+The distinction also matters at selection time. Run
+`PYTHONPATH=src taskset -c 3 python src/tests/bench_least_squares_tune.py --mixed-support --size 64`.
+The four-coil Cartesian maps have unit power on the left half and varying
+power on the right. Three images are supported only on the left, while
+the fourth spans both halves. At damping 0.25, checking every iteration,
+LSMR took one step on each left image and 19 steps on the full image.
+Two passes give eight paired rounds. In three consecutive calibrations
+in one process on a shared CPU thread, LSMR won six rounds in each.
+
+| Run | LSMR median ms | Direct median ms | LSMR total ms | Direct total ms | Calibration ms |
+|---|---:|---:|---:|---:|---:|
+| 1 | 1.72 | 2.33 | 33.92 | 19.36 | 135.99 |
+| 2 | 1.73 | 2.67 | 32.19 | 22.62 | 132.07 |
+| 3 | 1.22 | 2.09 | 32.96 | 18.28 | 127.55 |
+
+The median and win fraction alone would have selected LSMR each time.
+The total-time guard retained direct, so calibration itself had no
+payback. Replaying all four methods outside timing and evaluating the
+normal with FP64 coil power gave worst relative residual below 8e-6
+at tolerance 1e-5. The example illustrates a selection failure on this
+mix. Host contention can also affect measured totals.

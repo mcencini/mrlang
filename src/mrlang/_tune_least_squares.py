@@ -141,6 +141,15 @@ class LeastSquaresPlan(LeastSquaresPolicy):
             for old, new in zip(self.baseline.times_ns, chosen.times_ns, strict=True)
         )
 
+    def break_even_batches(self) -> int | None:
+        """Whole repetitions of sample_indices to recover calibration cost.
+
+        Charge every paired time, including slow acquisitions. Return None
+        without a converged baseline or positive total savings.
+        """
+        gain = sum(self.paired_savings_ns)
+        return (self.tuning_ns + gain - 1) // gain if gain > 0 else None
+
     def break_even(self, *, conservative: bool = False) -> int | None:
         """Estimated replays to recover tuning cost at median or lower-quartile savings.
 
@@ -290,12 +299,21 @@ def _pick(valid, baseline, baseline_check=5):
         pairs = zip(t.times_ns, base.times_ns, strict=True)
         return 4 * sum(x < y for x, y in pairs) >= 3 * len(base.times_ns)
 
-    faster = [t for t in valid if t.median_ns < base.median_ns and wins(t)]
-    if not faster:
+    # A rare expensive acquisition can erase all of the typical gains.
+    # An equal or slower batch cannot pay back calibration on this mix.
+    total = sum(base.times_ns)
+    typical = [t for t in valid if t.median_ns < base.median_ns and wins(t)]
+    if not typical:
         return base, "kept structural choice after paired CPU trials"
+    faster = [t for t in typical if sum(t.times_ns) < total]
+    if not faster:
+        return (
+            base,
+            "kept structural choice because paired wins did not reduce total time",
+        )
     return (
         min(faster, key=lambda t: t.median_ns),
-        "lower median and faster in at least 75% of paired CPU trials",
+        "lower total and median, faster in at least 75% of paired CPU trials",
     )
 
 
@@ -328,7 +346,9 @@ def tune_least_squares(
     on the representative data. Pass a list or tuple of up to rounds
     acquisitions to cycle through them in order, one per timed round.
     The first also supplies the warmup. Each method sees the same data
-    in a round. Supply one cotangent for all or a matching sequence.
+    in a round. Switching from a converged structural choice requires
+    lower total time, lower median time and at least 75% paired wins.
+    Supply one cotangent for all or a matching sequence.
     With check="auto", also time alternative
     residual check intervals based on the warmup iteration count.
     Supply a representative image cotangent to measure both solves for
