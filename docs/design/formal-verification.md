@@ -563,3 +563,23 @@ value. The test reconstructs inclusive lifetimes from lowered events,
 checks actual one-cell and two-cell sharing for simultaneous use and
 rejects double lending. It exercises the native planner under ASan and
 UBSan without executing a solver kernel.
+
+### From work cells to storage
+
+At the list boundary, `_tape._Cells` checks that each shared group
+contains one or two consecutive work cells with identical shapes.
+Distinct groups must use disjoint cells. Each borrower has one group
+and cannot itself lend storage. Several borrowers may refer to exactly
+the same group at different times. No view may replace a supplied input.
+
+[OverlayCapacity.lean](../../verification/MriVerification/OverlayCapacity.lean)
+proves that the minimum required number of elements is the maximum of
+the lender prefix length and every borrower request. The j-th lender
+occupies the half-open slice [jn, (j+1)n) for cells of length n. Each
+borrower starts at offset zero. All these slices fit and distinct lenders
+have disjoint elements. The byte bound assumes a successful allocation
+with the common element width. Arithmetic is over natural numbers.
+The tests in `src/tests/test_overlay_capacity.py` check tensor storage
+sizes and offsets, including empty and oversized requests, and rejection
+of invalid sharing descriptions. Determining when each view can be used
+remains the planner's responsibility.
