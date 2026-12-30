@@ -112,3 +112,31 @@ remains. The implementation contracts the packed coefficients directly.
 No global stiffness matrix is assembled. This internal CPU helper does
 not check material positivity, prevent inverted elements or solve for
 a stable equilibrium.
+
+## Finite Newton–CG corrections
+
+The private helper `anisotropic_stvk_steps(grid, load, stiffness,
+shift=shift, iters=3, cg_iters=8)` differentiates through three Newton
+updates, each using eight CG steps from zero. Supply a real float32 or
+float64 CPU load and a finite positive scalar tensor shift of matching
+dtype. The shift adds a quadratic term to the energy, so it contributes
+to both the residual and the tangent. At each point u, the correction
+solves the following system approximately on free components.
+
+    (H(u) + shift I) δ = load − force(u) − shift u
+    u ← u + δ
+
+Here H includes the geometric effect of the current stress. Optional
+`eigenstrain` enters both force and tangent. Start from `x0` or zero.
+With a boolean `prescribed` mask and matching `values`, overwrite the
+prescribed components before evaluating any force and hold them fixed.
+Their corrections are zero. The CG recurrence is shared with `cg_steps`.
+Use `checkpoint_every=k` for reverse differentiation with recomputation
+of inner segments of up to k steps. Keep inputs unchanged through backward.
+
+The derivative includes the choice of starting displacement and all
+finite updates. There is no implicit equilibrium derivative or line
+search. Choose a regime with positive definite shifted free tangents.
+A positive shift alone cannot ensure this under compression. Nonpositive
+curvature encountered by CG, a zero residual before a requested step or
+a nonfinite iterate raises an arithmetic error.
