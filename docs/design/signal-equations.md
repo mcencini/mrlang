@@ -231,3 +231,59 @@ Run `python -m pytest -q src/tests/test_signal_curvature.py` with the
 CPU formula library. The tests compare complex mixed products against
 four-corner differences and the full least-squares Hessian product
 against double-precision reverse differentiation.
+
+## Stationary fit sensitivity
+
+For a smooth unencoded signal equation, a detached solution of
+`||F(x) - y||² + λ ||x - x0||²` defines a local response to changes
+in data, prior and positive regularization weight. For example, using
+the exponential model, data and parameter array above, vary the data
+along their current value and keep the prior and penalty fixed.
+
+```python
+fit = mr.gauss_newton(model, data, x, lam=3.0, damping=0, iters=15)
+dx = model.stationary_jvp(data, x, data, solution=fit, lam=3.0)
+w = torch.ones_like(fit)
+gy, gx0, glam = model.stationary_vjp(data, x, w, solution=fit, lam=3.0)
+```
+
+With `r = F(x) - y` at the candidate, the method solves
+
+```text
+H v  = J.H(J(v)) + second_order(x, v).H(r) + λ v
+H dx = J.H(dy) + λ dx0 - dλ (x - x0)
+```
+
+Pass optional changes as `dx0=` and `dlam=`. For a real solution
+cotangent w, `stationary_vjp` solves `H v = w` once and returns
+`J(v)`, `λ v` and the Python scalar `⟨x0 - x, v⟩`. Pair the data
+cotangent with a perturbation using `(gy.conj() * dy).real.sum()`.
+
+The derivation assumes the same stationary branch persists.
+CG reuses the native primal and
+tangent equations, updating a private direction map before each
+synchronous product. No Jacobian or Hessian matrix is stored.
+
+The method checks each voxel independently. One Hessian application per
+parameter channel gives a Gershgorin lower bound m for each symmetric
+block by accumulating absolute row sums. It must exceed 64 float32
+epsilons times the block infinity norm. This conservative numerical
+test can reject a positive definite block. The norm of the gradient of
+half the objective must be at most `2e-5 m (1 + ||x||)`, limiting
+the size of a Newton correction. The right hand sides are normalized
+per voxel before CG. After rescaling, the recomputed residual norm
+must be at most `2e-5` times the local right hand side norm. Failure
+raises. Increasing `iters` from its default of 50 changes the CG budget.
+
+Use detached CPU complex64 data and directions with contrasts first,
+float32 prior and solution arrays with channels last, and Python real
+scalars for the penalty and its change. The method requires automatic
+tangent lowering. It returns an explicit first derivative of the local
+solution, with no training through captured arrays, solver history or
+the sensitivity solve. It leaves the existing Gauss–Newton backward
+rule unchanged.
+
+`src/tests/test_stationary_signal.py` compares a complex signal fit
+with independent double-precision Newton refits in both directions
+for each cotangent. It also checks a scalar case where dropping
+residual curvature changes the sensitivity by more than five percent.
