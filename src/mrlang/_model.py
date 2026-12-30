@@ -150,6 +150,54 @@ class SignalModel(NonlinearOperator):
         channels)`` to ``(contrasts, *spatial)``; its adjoint is ``Re(J^H v)``."""
         return self._evaluate_and_linearize(x)[1]
 
+    def second_order(
+        self,
+        x: torch.Tensor,
+        direction: torch.Tensor,
+        *,
+        jvp: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
+    ) -> LinearOperator:
+        """Compile the real-linear operator ``v -> D²F(x)[direction, v]``.
+
+        For smooth voxel equations on CPU, with detached real float32
+        parameters and direction. The adjoint applied to a fixed image
+        cotangent gives the Hessian-vector product of its real pairing
+        with the signal. As with linearize, contrasts are first on output.
+
+        By default trace the model's PyTorch JVP. To specify it explicitly,
+        supply ``jvp(p, d)`` returning the tangent with contrasts last, in
+        the layout of the user equation. The caller guarantees that rule
+        and smoothness at the point. Keep captured arrays fixed. Unsupported
+        equations raise without forming a dense derivative.
+        """
+        if x.device.type != "cpu" or direction.device != x.device:
+            raise NotImplementedError("second-order signal equations require CPU")
+        if x.dtype != torch.float32 or direction.dtype != x.dtype:
+            raise TypeError("expected float32 point and direction")
+        if x.shape != direction.shape or not x.numel() or not 2 <= x.ndim <= 5:
+            raise ValueError("expected matching nonempty (*spatial, channels) arrays")
+        if tracked(x) or tracked(direction) or self._learned():
+            raise ValueError(
+                "second-order signal equations require fixed, detached inputs"
+            )
+        if jvp is None and any(
+            hasattr(self.model, name) for name in ("jacobian", "A_jvp", "A_vjp")
+        ):
+            raise NotImplementedError("pass jvp explicitly for custom derivatives")
+        if not _formula.serves(x):
+            raise NotImplementedError("requires the CPU formula library")
+        # Forward AD expects the same layout for the primal and tangent.
+        point = x.clone(memory_format=torch.contiguous_format)
+        formula = _formula.directional(
+            self.model,
+            point,
+            direction.clone(memory_format=torch.contiguous_format),
+            jvp,
+        )
+        return _formula.Derivative(
+            formula, point, lambda p: self._held(formula.matrix(p))
+        )
+
     def _pulled(self, x: torch.Tensor, v: torch.Tensor) -> torch.Tensor | None:
         own = any(hasattr(self.model, n) for n in ("jacobian", "A_jvp", "A_vjp"))
         if self._learned() and not own:

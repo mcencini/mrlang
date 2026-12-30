@@ -77,6 +77,66 @@ def _read(model, x: torch.Tensor) -> Formula:
     return made
 
 
+def _smooth(formula: Formula) -> None:
+    # Require explicit coverage when new scalar opcodes are added.
+    smooth = set(
+        "const load add sub mul div atan2 pow exp log sqrt sin cos tanh erf".split()
+    )
+    ops = formula.table.view(torch.int32)[:, 0].unique().tolist()
+    for op in ops:
+        name = _equation.OPERATIONS[op]
+        if name not in smooth:
+            raise NotImplementedError(f"second-order signal equation excludes {name}")
+
+
+def _trace_jvp(model, x, direction):
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    def tangent(p, d):
+        return torch.func.jvp(model, (p,), (d,), strict=True)[1]
+
+    # Differentiate fake arrays before naming the voxel operations.
+    # Remove dead primal outputs and forward-AD layout queries.
+    graph = make_fx(tangent, tracing_mode="fake", _allow_non_fake_inputs=True)(
+        x, direction
+    )
+    for node in graph.graph.nodes:
+        if node.op != "call_function":
+            continue
+        if node.target == torch.ops.aten.detach.default or (
+            torch.Tag.nondeterministic_seeded in getattr(node.target, "tags", ())
+        ):
+            raise NotImplementedError(f"cannot lower {node.target} in a signal JVP")
+    graph.graph.eliminate_dead_code()
+    graph.recompile()
+    return graph
+
+
+def directional(model, x, direction, jvp) -> Formula:
+    """Lower F'(p)d with d bound as a voxel map. The ordinary formula
+    writer then differentiates only p, in either direction of application."""
+    try:
+        primal = _read(model, x)
+        _smooth(primal)
+        rule = _trace_jvp(model, x, direction) if jvp is None else jvp
+
+        def tangent(p):
+            d = p.like(p.nodes.known(direction, p.voxels), None, p.shape, p.voxels)
+            return rule(p, d)
+
+        result = _read(tangent, x)
+        _smooth(result)
+    except (NotImplementedError, MemoryError, torch.OutOfMemoryError):
+        raise
+    except Exception as error:
+        raise NotImplementedError(
+            f"cannot lower second-order signal equation: {error}"
+        ) from error
+    if result.contrasts != primal.contrasts:
+        raise ValueError("JVP and signal must have the same number of contrasts")
+    return result
+
+
 #: Programs by the equation's nodes: a fit reads its function again at every step.
 _PROGRAMS: dict = {}
 
