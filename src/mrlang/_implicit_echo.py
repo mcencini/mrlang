@@ -84,7 +84,18 @@ class _Stationary(torch.autograd.Function):
         # The saved output carries the implicit dependence of the Hessian
         # and the mixed partials on the solution for a second backward.
         ctx.save_for_backward(x, *args)
+        ctx.save_for_forward(x, *args)
         return x
+
+    @staticmethod
+    def jvp(ctx, _equation, _tol, _limit, _candidate, *tangents):
+        x, *args = ctx.saved_tensors
+        _, pull = torch.func.vjp(ctx.equation, x, *args)
+        # A forward AD level is active. Transpose the linear parameter
+        # pullback to form G_p dp without opening a second forward level.
+        _, push = torch.func.vjp(lambda v: pull(v)[1:], torch.zeros_like(x))
+        (rhs,) = push(tangents)
+        return _solve(_blocks(x, pull).mT, -rhs)
 
     @staticmethod
     def backward(ctx, cotangent):
@@ -107,7 +118,7 @@ def implicit_echo_fit(
     tol: float = 1e-5,
     max_condition: float = 1e4,
 ) -> torch.Tensor:
-    """Attach implicit reverse derivatives to a detached CPU echo fit.
+    """Attach implicit derivatives to a detached CPU echo fit.
 
     Supply a stationary solution of ||model(x) - y||² + lam ||x - x0||²
     with a positive penalty, from the solver of your choice. The returned
@@ -116,17 +127,19 @@ def implicit_echo_fit(
     the Newton correction norm at most tol * max(1, ||x||).
 
     Supports unsmoothed MultiEcho and InversionMultiEcho, one complex64
-    CPU fit and reverse-over-reverse products. Checks are local to the
-    supplied branch. For finite iterations use :func:`gauss_newton_steps`.
+    CPU fit, torch.autograd.forward_ad and mixed reverse products.
+    Checks are local to the supplied branch. The candidate must carry
+    neither a gradient history nor a forward tangent. For finite
+    iterations use :func:`gauss_newton_steps`.
     """
-    if (
-        torch.autograd.forward_ad._current_level >= 0
-        or torch._C._are_functorch_transforms_active()
-    ):
+    if torch._C._are_functorch_transforms_active():
         raise NotImplementedError(
-            "implicit_echo_fit supports autograd reverse mode only"
+            "implicit_echo_fit does not support torch.func transforms"
         )
-    if solution.requires_grad:
+    if (
+        solution.requires_grad
+        or torch.autograd.forward_ad.unpack_dual(solution).tangent is not None
+    ):
         raise ValueError("supply a detached solution for implicit differentiation")
     lam = _fit_penalty(model, y, x0, lam)
     if (
