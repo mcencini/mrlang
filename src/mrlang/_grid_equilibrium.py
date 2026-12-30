@@ -39,6 +39,17 @@ def check(load, shift, iters, tol):
         raise ValueError("need a positive normal-range shift")
 
 
+def check_mask(load, prescribed):
+    if (
+        not isinstance(prescribed, torch.Tensor)
+        or prescribed.dtype != torch.bool
+        or prescribed.device != load.device
+        or prescribed.layout != torch.strided
+        or prescribed.shape != load.shape
+    ):
+        raise ValueError("prescribed must be a boolean mask matching the load")
+
+
 def solve(
     grid,
     load,
@@ -54,14 +65,7 @@ def solve(
 ):
     """Lift any prescribed degrees of freedom before implicit differentiation."""
     if prescribed is not None or values is not None:
-        if (
-            not isinstance(prescribed, torch.Tensor)
-            or prescribed.dtype != torch.bool
-            or prescribed.device != load.device
-            or prescribed.layout != torch.strided
-            or prescribed.shape != load.shape
-        ):
-            raise ValueError("prescribed must be a boolean mask matching the load")
+        check_mask(load, prescribed)
         if active is not None and not bool(_AllValid.apply(~prescribed | active)):
             raise ValueError("prescribed must be a subset of active sites")
         if (

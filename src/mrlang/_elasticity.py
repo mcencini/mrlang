@@ -286,11 +286,17 @@ def _equilibrium(
         _, sigma = stress(geometry, x, *coefficients)
         return geometry.symmetric_gradient(sigma, adjoint=True)
 
-    action = elastic
+    rhs, coefficients, action = load, material, elastic
     if springs is not None:
         rate, anchor = _spring_fields(load, springs)
-        load = load + rate * anchor
-        material = (rate, *material)
+        # A diagonal spring on a prescribed component cannot drive
+        # any free equation. Exclude it before multiplying by positions.
+        free_rate = rate
+        if prescribed is not None:
+            _grid_equilibrium.check_mask(load, prescribed)
+            free_rate = torch.where(prescribed, 0, rate)
+        rhs = load + free_rate * anchor
+        coefficients = (free_rate, *material)
 
         def action(geometry, x, diagonal, *coefficients):
             return diagonal * x + elastic(geometry, x, *coefficients)
@@ -302,8 +308,8 @@ def _equilibrium(
             raise ValueError("support reactions require a finite load everywhere")
     u = _grid_equilibrium.solve(
         grid,
-        load,
-        material,
+        rhs,
+        coefficients,
         action,
         shift,
         iters,
@@ -314,7 +320,14 @@ def _equilibrium(
     if not return_reaction:
         return u
     # The free residual is numerical error, not a support force.
-    reaction = torch.where(prescribed, action(grid, u, *material) + shift * u - load, 0)
+    reaction = torch.where(
+        prescribed, elastic(grid, u, *material) + shift * u - load, 0
+    )
+    if springs is not None:
+        # Form extension first. Two large position terms can each
+        # overflow or round away the entire nonspring force.
+        extension = torch.where(prescribed, values - anchor, 0)
+        reaction = reaction + rate * extension
     if not bool(_AllValid.apply(torch.isfinite(reaction))):
         raise RuntimeError("nonfinite support reaction")
     return u, reaction
