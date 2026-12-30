@@ -356,3 +356,65 @@ def test_partial_projection_preserves_complex_tail():
     assert torch.equal(y[:2], x[:2].real.cfloat())
     assert torch.equal(y[2], x[2])
     assert not p.weights and p.retained_bytes == p.error_bound == 0
+
+
+def test_coil_plan_binds_measured_bf16_snapshot(monkeypatch):
+    from mrlang import _operator_precision as precision
+
+    a, _, _ = encoding()
+    measured = []
+    original = precision.as_given
+
+    def observe(op):
+        w = original(op)
+        if isinstance(op, mr.Coils) and op.pairs:
+            measured.append((w.data_ptr(), StorageWeakRef(w.untyped_storage())))
+        return w
+
+    monkeypatch.setattr(precision, "as_given", observe)
+    plan = mr.plan_precision(a.N, max_error=0.02)
+    assert plan.weights[0].factors == (0, 5)
+    assert len(measured) == 1
+    assert measured[0][0] in {
+        w.data_ptr() for w in _composed._arrays(plan.operator._held, "cpu")
+    }
+    # An unselected candidate must not remain in the full plan.
+    full = mr.plan_precision(a.N)
+    assert not full.weights[0].pairs and len(measured) == 2
+    gc.collect()
+    assert measured[1][1].expired() and not measured[0][1].expired()
+
+
+@pytest.mark.parametrize("scale", [1e-30, 1e23])
+def test_broadcast_column_norm_uses_double_squares(scale):
+    # Squaring these component errors in FP32 would underflow or overflow.
+    w = torch.full((2, 3, 1, 4), (0.731 + 0.613j) * scale, dtype=torch.complex64)
+    op = mr.Multiply(w, ishape=(5, 4))
+    codes = torch.view_as_real(w).bfloat16()
+    delta = w.cdouble() - torch.view_as_complex(codes.float())
+    exact = float(delta.expand(op.oshape).norm(dim=(0, 1)).max())
+    p = mr.plan_precision(op, max_error=1.01 * exact)
+    assert p.weights[0].pairs
+    assert p.error_bound == pytest.approx(exact, rel=1e-13, abs=0)
+    assert mr.plan_precision(op, max_error=0.99 * exact).error_bound == 0
+
+
+@pytest.mark.parametrize("bad", [float("inf"), float("nan")])
+def test_nonfinite_component_cannot_hide_in_norm(bad):
+    w = torch.ones(3, 5, 4, dtype=torch.complex64)
+    w[1, 2, 3] = complex(0, bad)
+    with pytest.raises(ValueError, match="finite"):
+        mr.plan_precision(mr.Coils(w, (5, 4)), max_error=1)
+
+
+def test_broadcast_leading_axis_keeps_each_output():
+    w = torch.full((1, 3, 5), 1.001 + 0.1j, dtype=torch.complex64)
+    op = mr.Coils(w.expand(4, 3, 5), (3, 5))
+    # Bind an expanded view, avoiding the constructor's contiguous copy.
+    op.weights = w.expand(4, 3, 5)
+    plan = mr.plan_precision(op, max_error=0.1)
+    rounded = torch.view_as_complex(torch.view_as_real(w).bfloat16().float())
+    expected = 2 * float((w.cdouble() - rounded).abs().max())
+    assert plan.error_bound == pytest.approx(expected, rel=1e-13)
+    x = torch.ones(op.ishape, dtype=torch.complex64)
+    assert torch.equal(plan.operator(x), rounded.expand(op.oshape))
