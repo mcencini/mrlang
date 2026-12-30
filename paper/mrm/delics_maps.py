@@ -21,7 +21,6 @@ import csv
 import hashlib
 import json
 import pathlib
-import time
 
 import numpy as np
 
@@ -83,6 +82,7 @@ def around(brain) -> tuple[slice, slice]:
 
 def main() -> None:
     from delics_preview import coefficient_transform, dictionary
+    from delics_recon import Steps
 
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("case", type=pathlib.Path)
@@ -106,7 +106,7 @@ def main() -> None:
         "Deli-CS reference, 2 min": args.case / "ref_2min.npy",
     }
     volumes |= {k: pathlib.Path(v) for k, v in (r.split("=", 1) for r in args.recon)}
-    maps, manifest = {}, {"volumes": {}}
+    maps, manifest, steps = {}, {"volumes": {}}, Steps()
     for label, path in volumes.items():
         x = np.load(path)
         published = label.startswith("Deli-CS")
@@ -116,10 +116,9 @@ def main() -> None:
             x = x.astype(np.complex64)
         if x.shape != (*seg.shape, RANK):
             raise ValueError(f"{path}: {x.shape} is not on the published grid")
-        start = time.perf_counter()
-        maps[label] = matched(x, atoms, values)
-        said = {"file": path.name, "sha256": sha256(path)}
-        said["match_s"] = round(time.perf_counter() - start, 2)
+        with steps(label):
+            maps[label] = matched(x, atoms, values)
+        said = {"file": path.name, "sha256": sha256(path), "matching": steps[label]}
         if published:
             for name, got in zip(("T1", "T2"), maps[label], strict=True):
                 want = np.load(args.case / f"{name}_{path.stem}.npy")

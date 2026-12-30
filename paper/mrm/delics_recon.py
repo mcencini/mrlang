@@ -15,8 +15,8 @@ low rank prior on blocks of 8^3.  What is not the same, and so written into the 
   of the scan itself, not the separate gradient echo;
 - the sensitivities are ``mrlang.tools.nlinv``'s, not JSENSE;
 - the shift of the field of view (``AutoFOV`` there, made from the gradient echo) is
-  taken from the published gridded volume, by ``bartorch.tools.estimate_shift``, so that
-  maps lie on the published ones;
+  taken from the published volume, by the peak of a cross-correlation, so that maps lie
+  on the published ones;
 - the weight of the prior is relative to the largest eigenvalue 1, as there, but a
   block's threshold has mrlang's (BART's) scale: ``--lam`` is not the same number.
 
@@ -80,43 +80,71 @@ def trajectory(shared, minutes) -> torch.Tensor:
     return torch.from_numpy(np.ascontiguousarray(k[..., ::-1])).mul_(N)
 
 
-def small(y, traj, dcf, basis, n=64) -> torch.Tensor:
-    """The first coefficient on ``n^3``, gridded, coils by root of squares."""
-    import finufft
+def quick(y, traj, dcf, basis, n=128) -> torch.Tensor:
+    """``|c_2|`` as the published volumes have it, on ``n^3`` after a few steps of CG.
 
-    near = traj.abs().amax(-1) < n / 2
-    at = (traj[near].double() * 2 * np.pi / n).numpy()
-    weigh = (dcf * basis[0][:, None, None])[near]
-    values = np.ascontiguousarray((y[:, near] * weigh).numpy())
-    v = finufft.nufft3d1(
-        *np.ascontiguousarray(at.T[::-1]).astype(np.float32),
-        values,
-        (n,) * 3,
-        eps=1e-3,
-        isign=1,
+    Gridded data with coils by root of squares are not enough: their shading alone moves
+    the best agreement by 6 voxels of 256.  The third coefficient of the published
+    volumes shows the cortex best.
+    """
+    from delics_preview import coefficient_transform
+
+    import mrlang as mr
+    from mrlang import tools
+
+    keep = int((traj.abs().amax((0, 1, 3)) < n / 2).int().cumprod(0).sum())
+    y, traj, root = y[..., :keep], traj[:, :, :keep], dcf[..., :keep].sqrt()
+    late, centre, shape = slice(200, None, 4), slice(0, 160), (n,) * 3
+    fit = tools.nlinv(
+        y[:, late, :, centre].contiguous(),
+        shape,
+        traj[late, :, centre].contiguous(),
+        radius=12.0,
+        iters=12,
     )
-    return torch.from_numpy(np.sqrt((np.abs(v) ** 2).sum(0)))
+    A = mr.Sense(
+        fit.coils(),
+        (RANK, *shape),
+        traj=traj.contiguous(),
+        weights=root.contiguous(),
+        basis=basis,
+    )
+    x = mr.cg(A.N, A.H(y * root), iters=8)
+    turn = torch.from_numpy(coefficient_transform(RANK).conj()[:, 2]).to(x)
+    return torch.einsum("k...,k->...", x, turn).abs()
 
 
 def shift_of(mine, published) -> tuple[torch.Tensor, float]:
-    """By how many voxels of 256 ``mine`` has to move, and the correlation after it."""
-    from bartorch.tools import estimate_shift
+    """By how many voxels of 256 ``mine`` has to move, and the correlation after it.
 
+    The peak of the cross-correlation of the gradients.  Coils shade the images, and
+    whatever looks at their lowest frequencies (``bartorch.tools.estimate_shift``, as
+    ``bart estshift``) takes that for a shift of up to 4 voxels.
+    """
     n = mine.shape[0]
     k = torch.fft.fftshift(torch.fft.fftn(torch.from_numpy(published.copy())))
     cut = slice(N // 2 - n // 2, N // 2 + n // 2)
     want = torch.fft.ifftn(torch.fft.ifftshift(k[cut, cut, cut])).abs()
+    f = torch.fft.fftfreq(n, dtype=torch.float64)
+    square = f[:, None, None] ** 2 + f[:, None] ** 2 + f**2
 
-    def spectrum(v):
-        return torch.fft.fftn((v - v.mean()).double())
+    def edges(v):
+        v = torch.fft.fftn((v - v.mean()).double())
+        return v * square.sqrt() * torch.exp(-square / 0.08)
 
-    cross = torch.fft.ifftn(spectrum(want) * spectrum(mine).conj()).real
-    whole = [int(i) for i in np.unravel_index(int(cross.argmax()), cross.shape)]
-    moved = torch.roll(mine, whole, (0, 1, 2))
-    rest = estimate_shift(want + 0j, moved + 0j, (0, 1, 2)).double()
-    same = float(torch.corrcoef(torch.stack([want.flatten(), moved.flatten()]))[0, 1])
-    whole = [(i + n // 2) % n - n // 2 for i in whole]
-    return (torch.tensor(whole) + rest) * N / n, same
+    a, b = edges(want), edges(mine)
+    cross = torch.fft.ifftn(a * b.conj()).real
+    at = [int(i) for i in np.unravel_index(int(cross.argmax()), cross.shape)]
+    by = torch.zeros(3, dtype=torch.float64)
+    for axis in range(3):  # a parabola through the peak and its neighbours
+        near = [list(at) for _ in range(3)]
+        for step, place in zip((-1, 0, 1), near, strict=True):
+            place[axis] = (place[axis] + step) % n
+        low, top, high = (cross[tuple(place)] for place in near)
+        by[axis] = (at[axis] + n // 2) % n - n // 2
+        by[axis] += (low - high) / (2 * (low - 2 * top + high))
+    same = float(cross.max() * n**3 / (a.norm() * b.norm()))
+    return by * N / n, same
 
 
 def prepare(args) -> None:
@@ -166,19 +194,19 @@ def prepare(args) -> None:
         raise ValueError("the first coefficients of the basis are not real")
     out["basis"] = torch.from_numpy(np.ascontiguousarray(phi.real.T)).float()
     with steps("shift of the field of view"):
-        published = np.load(args.published, mmap_mode="r")[..., 0]
+        published = np.load(args.published, mmap_mode="r")[..., 2]
         by, given = torch.zeros(3).double(), (traj, out["dcf"], out["basis"])
-        left, same = shift_of(small(y, *given), published)
-        for _ in range(4):  # what is left is small, and better known then
+        left, same = shift_of(quick(y, *given), published)
+        for _ in range(2):  # what is left is small, and better known then
             # An image moved by +s has k-space times exp(-2 pi i k s / N).
             turn = torch.zeros(traj.shape[:-1])
             for axis in range(3):
                 turn += traj[..., 2 - axis] * float(-2 * np.pi * left[axis] / N)
             y *= torch.polar(torch.ones(()), turn)
             by += left
-            left, same = shift_of(small(y, *given), published)
+            left, same = shift_of(quick(y, *given), published)
             print("shift", by.tolist(), "left", left.tolist(), "alike", same)
-    if same < 0.8 or left.abs().max() > 0.2:
+    if same < 0.85 or left.abs().max() > 0.2:
         raise ValueError("the scan is not on the published volume")
     out |= {"minutes": minutes, "steps": dict(steps), "shift_voxels": by.tolist()}
     torch.save(out, args.work / "prepared.pt")
