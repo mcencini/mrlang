@@ -1,0 +1,116 @@
+main e74adb02
+service inactive
+e65bf6b31a43da02024ced23385bd16aca194b6c3d4e53e3c30c3f337e031334  runner.py
+e12aee8ef504524742fa716d02525bea9451b06b33a10fa48f9e8dbec47bb13d  provenance.py
+358786cf81a60d4b623d447e1e60f6c13e7a2907767fcb5269c196e227ee38f5  score_rows.py
+5bef5bc0cd419cf5ea17f4dc9eb6dc623390f37d9dcc02a73f8afe87659262b9  check_runner.py
+603bb3fc50113d57c5156937d2c7e0b86501c0e5510b5e4061f4ec8cce44d283  freed.py
+919e27ba90741dc73d9e2f71c8beb55f72fb342ebac9b1bf6195585a1a20d61f  bench/schedule_v2_score.py
+== freed --small
+small: 0 wrong of 240 calls, 228 arrays overwritten
+== freed rows
+right c00-09: worst error 4.7e-08, from the first image 0.0e+00, trial gave back arrays, 1 overwritten (27.0 MiB); None
+right c00-17: worst error 2.8e-07, from the first image 0.0e+00, trial gave back arrays, 1 overwritten (27.0 MiB); None
+right x-08: worst error 2.1e-07, from the first image 0.0e+00, trial gave back arrays, 1 overwritten (15.8 MiB); trial
+right x-21: worst error 2.0e-07, from the first image 0.0e+00, trial gave back arrays, 1 overwritten (3.4 MiB); trial
+0 bad
+== check_runner
+{
+ "plans": {
+  "the way that was asked for": true,
+  "another launch behind a decision": true,
+  "a decision that changed after the launch was kept": true,
+  "the kernels in place of passes": true,
+  "by hand named before it runs": true,
+  "as many launches as 3d 4*[line1(1|0) line0 line2(0|1)] / launches 4 says": true,
+  "as many launches as 3d 4*[line1(1|0) line0 line2(0|1)] / launches 2 says": true,
+  "the profiler tells the three apart": true
+ },
+ "nested": {
+  "two encodings, each by its passes": true,
+  "they are two passes": true,
+  "nested passes left out": true,
+  "nested passes run twice": true,
+  "nested passes in the other order": true,
+  "slabs run what they decided": true,
+  "and nothing that was not foreseen": true,
+  "a slab that decides for something else": true
+ },
+ "leaves": {
+  "passes go with their operator": true,
+  "the same peak watched and not, [10.0, 10.0] MiB": true
+ },
+ "shots": {
+  "A: a kernel that a choice asks is not the call's": true,
+  "A: every shot by its passes": true,
+  "A: one shot that falls back": true,
+  "N: a kernel that a choice asks is not the call's": true,
+  "N: every shot by its passes": true,
+  "N: one shot that falls back": true
+ },
+ "executed": {
+  "a call as its plan says": true,
+  "a plan that counts nothing": true,
+  "a launch left out": true,
+  "a launch left out, not counted": true,
+  "two launches the other way round": true,
+  "other blocks": true,
+  "a copy that decided otherwise": true,
+  "nothing seen": true,
+  "shots between moves": true,
+  "a shot left out": true,
+  "shots the other way round": true
+ },
+ "storage": {
+  "a copy holds the same maps": true,
+  "equal numbers elsewhere are told apart": true
+ },
+ "references": {
+  "by hand, A, from double precision: 2.4e-07": true,
+  "by hand, AH, from double precision: 2.4e-07": true,
+  "by hand, N, from double precision: 2.4e-07": true
+ },
+ "peaks": {
+  "96 MiB of PyTorch in a first call": true,
+  "the same, watched": true,
+  "64 MiB of the driver that are given back, watched": true,
+  "the first call itself does not see them": true,
+  "96 MiB in a warm call": true,
+  "24 MiB that stay": true
+ },
+ "in_place": {
+  "the image over its input: 0.0e+00": true,
+  "MiB beside 10.0, over 10.0": true
+ }
+}
+all instruments answer
+exit 0
+== trial
+1 128 c00-50 192x4 off the grid, a plane A: C 0.218 H 0.223 B 0.218 C, C/B 1.000, 3 routes; None None; first 278 ms  [4 s]
+1 197 x-08 192x4 basis 0 AH: C 1.684 H 1.997 B 1.681 given / 3d 4*[matrix(1|0) 3*line2 3*line0 3*line1(0|1)] / images 4, C/B 1.002, 15 routes; trial 3d 4*[matrix(1|0) 3*line2 3*line0 3*line1(0|1)] / images 4; first 1233 ms  [7 s]
+19 s
+== provenance
+every row ran with the files that were hashed
+exit 0
+True  the rows as they are: no fault
+True  no record of the run: run: no record of the run
+True  no stamps: run: libraries_stamp is missing or empty
+True  no places, no map of the replay: run: libraries_place is missing or empty
+True  gridding loaded, not mapped: 1 c00-50, watched process: loaded and mapped name different files
+True  gridding in neither: 1 c00-50, first process: nufft_cuda.so not loaded
+True  no hashes at all: run: libraries_sha256 is missing or empty
+True  another file behind the run: run: call_cpu_x86-64-v4.so: another file behind the run
+True  one name less behind the run: run: the lists of libraries name different files
+True  another inode: 1 c00-50, first process: call_cpu_x86-64-v4.so is not the file that was hashed
+True  exchanged while mapped: 1 c00-50, first process: call_cpu_x86-64-v4.so was exchanged, or mapped from two files
+True  mapped from two files: 1 c00-50, first process: call_cpu_x86-64-v4.so was exchanged, or mapped from two files
+True  no replay: 1 c00-50, watched process: nothing recorded
+exit 0
+== score
+
+c00: 1 hit
+composition: 1 hit
+largest C/B: 1.002 1 x-08 basis 0, AH, 1.000 1 c00-50 off the grid, a plane, A
+provenance: no fault
+52 libraries whole
+end 17:48:02
