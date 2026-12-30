@@ -5320,7 +5320,7 @@ static compose::Limits limits_of(void)
 {
 	compose::Limits all = { MRLANG_ANY_MOST, MRLANG_LISTED, takes_length, takes_group, cut, !MRLANG_ANY_TABLES, !MRLANG_ANY_TABLES, MRLANG_ANY_TABLES, MRLANG_ANY_TABLES, true };
 
-	all.groups = all.listed = all.halves = MRLANG_ANY_TABLES;
+	all.groups = all.listed = all.halves = all.orders = MRLANG_ANY_TABLES;
 	return all;
 }
 
