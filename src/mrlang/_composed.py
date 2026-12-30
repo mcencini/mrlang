@@ -1235,7 +1235,7 @@ def _known_of(way: Composed | None, held: int, seconds: float | None) -> dict:
 def _arrays(v, kind: str) -> list[torch.Tensor]:
     """The arrays on a ``kind`` of device in a value that an operator keeps."""
     if isinstance(v, torch.Tensor):
-        return [v] if v.device.type == kind else []
+        return [v] if _there(v, torch.device(kind)) else []
     if isinstance(v, dict | list | tuple):
         return [
             t
