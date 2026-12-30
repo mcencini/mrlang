@@ -48,7 +48,10 @@ Search decodes up to 512 rows at a time, with up to 256 signals and at most
 32,768 dot products (256 KiB complex64 plus 128 KiB for magnitudes).
 The decoded tile at K = 5 costs at most 20 KiB complex64. Additional
 signal, selected-row and product temporaries scale with batch size times K.
-Indices, reductions and scales in the loop scale with tile dimensions.
+In-place projection discards the labels after each tile. Matching and
+the differentiable projector keep one int32 per voxel. At 256³ voxels
+this map takes 64 MiB. Other indices, reductions and scales in the loop
+scale with tile dimensions.
 Outputs, any contiguous input copy, PyTorch internal temporaries and allocator
 overhead are separate. These counts describe retained tensors and major
 work buffers. They do not bound process RSS.
