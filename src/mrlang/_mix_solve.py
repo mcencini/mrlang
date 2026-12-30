@@ -19,6 +19,16 @@ def _tiles(shape, width):
         yield torch.unravel_index(at, shape)
 
 
+def matrix_layout(weights):
+    """One view per matrix, and its varying axes relative to the data end."""
+    trailing = range(2 - weights.ndim, 0)
+    varying = tuple(i for i in trailing if weights.stride(i) != 0)
+    # Only structural broadcasts are shared. Do not compare values or
+    # flatten a noncontiguous view, which can materialize all repetitions.
+    index = tuple(slice(None) if i in varying else 0 for i in trailing)
+    return weights[(slice(None), slice(None), *index)], varying
+
+
 def shifted(
     encoding: Mix | _Adjoint,
     b: torch.Tensor,
@@ -104,15 +114,22 @@ def shifted(
             raise ValueError("need fixed positive CPU gains for each row")
         row_gain = row_gain[:, None]
 
-    # Trailing weight axes index matrices. All other image axes except the
-    # contraction index independent right sides sharing each factorization.
-    # The singleton axes keep both sets of coordinates nonempty.
-    matrices = w.movedim((0, 1), (-2, -1)).unsqueeze(-3)
+    compact, varying = matrix_layout(w)
+    matrices = compact.movedim((0, 1), (-2, -1)).unsqueeze(-3)
     places = matrices.shape[:-2]
-    rhs = b.movedim(encoding.axis, -1).unsqueeze(0).unsqueeze(-2)
+
+    def vectors(x):
+        # Shared axes first, then the varying matrix axes and channels.
+        # Move axes on both the input and output via views. The extra
+        # singleton axes keep both sets of tile coordinates nonempty.
+        order = (*varying, encoding.axis)
+        view = x.movedim(order, tuple(range(-len(order), 0)))
+        return view.unsqueeze(0).unsqueeze(-2)
+
+    rhs = vectors(b)
     shared = rhs.shape[: -len(places) - 1]
     result = b.new_empty(codomain if project == "solution" else domain)
-    out = result.movedim(encoding.axis, -1).unsqueeze(0).unsqueeze(-2)
+    out = vectors(result)
     for pos in _tiles(places, tile):
         a = matrices[pos].cdouble()
         if not bool(torch.isfinite(a).all()):
@@ -202,9 +219,10 @@ def shifted(
                 if not bool((residual.norm(dim=1) <= limit).all()):
                     raise FloatingPointError("single-precision local image error")
             out[index] = solution.permute(2, 0, 1)
+            del target, solution, x, normal, residual
         # Do not keep the previous panel or factors alive during the
         # next allocation. Adjacent tiles can take different branches.
-        del a, op, target, solution, x, normal, residual
+        del a, op
         if spectral:
             del u, sigma, vh, norms, scale, gain
         else:

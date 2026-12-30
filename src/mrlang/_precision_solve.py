@@ -264,6 +264,8 @@ def _pointwise(a, b, policy, cap, replay):
 
 def _mix(a, b, policy, cap, dual, reduction):
     """Tile independent Mix solves, with the same tall matrix in reverse."""
+    from ._mix_solve import matrix_layout
+
     local = reduction.local
     matrix = local.op if type(local) is _Adjoint else local
     axis = matrix.axis
@@ -276,7 +278,8 @@ def _mix(a, b, policy, cap, dual, reduction):
     if policy.implicit:
         state = max(state, 4 * data + 2 * image)
     sites = math.prod(local.ishape) // cols
-    matrices = math.prod(as_given(matrix).shape[2:])
+    compact, _ = matrix_layout(as_given(matrix))
+    matrices = math.prod(compact.shape[2:])
     if dual and rows == cols and not policy.implicit:
         # A square adjoint can project the RHS in its own orientation.
         reduction = reduction._replace(local=local.H)
@@ -299,16 +302,28 @@ def _mix(a, b, policy, cap, dual, reduction):
         single = kind == "single"
         # Include the matrix and factor panels, the longer of the primal
         # and dual residual vectors, gather indices and thin SVD scales.
-        panel = _panel_bytes(rows, cols, single, dual=True)
-        panel += 64 * (len(a.ishape) + 2) + 64 * cols
+        factor = 8 if single else 16
+        matrix_bytes = (16 + factor) * rows * cols + 2 * factor * cols**2 + 64 * cols
+        vector_bytes = 16 * (2 * cols + 6 * rows) + 64 * (len(a.ishape) + 2)
+        panel = matrix_bytes + vector_bytes
         if cap < state + panel:
             refusals.append(f"{kind} Mix needs at least {state + panel} bytes")
             continue
-        tile = 1 if policy.minimal else min(1024, sites, (cap - state) // panel)
-        peak = max(peak, min(tile, matrices) * cols**2 * (8 if single else 16))
-        planned = max(planned, state + tile * panel)
+        # First pay for one vector per matrix. Once all factors fit,
+        # additional right sides need only their own vector workspace.
+        room = cap - state
+        limit = 1 if policy.minimal else min(1024, sites)
+        blocks = min(matrices, room // panel, limit)
+        tile = blocks
+        if blocks == matrices:
+            # One column at every position is processed together.
+            columns = (room - blocks * matrix_bytes) // (blocks * vector_bytes)
+            tile *= min(columns, limit // blocks)
+        extra = blocks * matrix_bytes + tile * vector_bytes
+        peak = max(peak, blocks * cols**2 * factor)
+        planned = max(planned, state + extra)
         try:
-            with _stream.reserve(b, tile * panel / data):
+            with _stream.reserve(b, extra / data):
                 result = ls._normal_solve(
                     a,
                     b,
