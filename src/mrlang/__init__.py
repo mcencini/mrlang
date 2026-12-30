@@ -89,6 +89,7 @@ from ._runtime import (
     threads_attached,
 )
 from ._sampled import Sampled
+from ._sense_storage import tune_sense_storage
 from ._sequences import FSE, MRF, EPGSequence, SequenceModel
 from ._shape import Convolve, Extract, Permute, Reshape, Roll
 from ._smooth import nmapg
@@ -176,6 +177,7 @@ __all__ = [
     "solve",
     "least_squares",
     "tune_least_squares",
+    "tune_sense_storage",
     "load_least_squares_plan",
     "lsmr",
     "lsqr",
