@@ -215,7 +215,8 @@ def least_squares(
     residual stopping test, or LSQR to save one image under max_state_bytes.
     To also consider a direct reduction and CG, set allow_normal=True
     with method="auto". Pin either with method="direct" or "cg".
-    Both require positive damping.
+    Both require positive damping. Direct solves support a fixed dense
+    Mix with an optional unitary FFT on either or both sides.
     The state cap counts solver vectors including x, excluding b and
     operator work. Direct factorization needs an uncapped solve.
     For weighted least squares supply W @ A and W(b) with W the square root
@@ -360,19 +361,32 @@ def lsmr(a, b, **options):
     return least_squares(a, b, method="lsmr", **options)
 
 
+class _MixReduction(NamedTuple):
+    local: LinearOperator
+    output_fft: LinearOperator | None
+    input_fft: LinearOperator | None
+
+
 def _reduction(a, limit):
-    # For a bare Mix, factor on the smaller side in both directions.
-    # The adjoint is taken within each tile, never on an expanded batch.
-    adjoint = type(a) is _Adjoint
-    matrix = a.op if adjoint else a
-    if type(matrix) is Mix:
+    # For A = U M V, solve for V x with data U.H b. Neither unitary
+    # transform needs to commute with the (possibly spatially varying) Mix.
+    factors = a._factors()
+    output_fft = input_fft = None
+    if len(factors) > 1 and _shifted._unitary_fft(factors[0]):
+        output_fft, *factors = factors
+    if len(factors) > 1 and _shifted._unitary_fft(factors[-1]):
+        *factors, input_fft = factors
+    middle = factors[0]
+    adjoint = type(middle) is _Adjoint
+    matrix = middle.op if adjoint else middle
+    if len(factors) == 1 and type(matrix) is Mix:
         _shifted._structure(matrix)
         rows, cols = as_given(matrix).shape[:2]
         if limit is not None and min(rows, cols) > limit:
             return None
         local = matrix.H if rows < cols else matrix
         dual = (rows < cols) != adjoint
-        return dual, (local, None, None, "mix")
+        return dual, _MixReduction(local, output_fft, input_fft)
     reduction = _local_reduction(a, limit)
     if reduction is not None:
         return False, reduction
@@ -454,17 +468,23 @@ def _normal_solve(a, b, damp, tol, iters, check, size, method, reason, reduction
         if not initial:
             x = torch.zeros_like(rhs)
             reason = "stationary zero start"
-        elif reduction is not None and (
-            type(a) is Mix or (type(a) is _Adjoint and type(a.op) is Mix)
-        ):
+        elif isinstance(reduction, _MixReduction):
             # Keep the adjoint product inside the complex128 tile on either
             # side of the solve. The native rhs above sets the stopping scale.
+            local, output_fft, input_fft = reduction
+            data = output_fft.H(b) if output_fft is not None else b
             x = _mix_solve.shifted(
-                reduction[0], b, lam=lam, tol=tol, project="solution" if dual else "rhs"
+                local, data, lam=lam, tol=tol, project="solution" if dual else "rhs"
             )
+            del data
             reason = "independent dense Mix blocks"
             if dual:
                 reason += " on the data side"
+            if input_fft is not None:
+                x = input_fft.H(x)
+                reason += " in Fourier coordinates"
+            if output_fft is not None:
+                reason += " after undoing the output FFT"
         elif dual:
             y, _, reason = _shifted._direct(a.H, b, lam, tol, *reduction)
             x = a.H(y)
