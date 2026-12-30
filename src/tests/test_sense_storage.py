@@ -176,3 +176,58 @@ def test_normal_projector(axis, n, offset, change, monkeypatch):
         assert calls == [(axis,)]
     else:
         assert not calls
+
+
+@pytest.mark.parametrize("axis", [0, 1])
+@pytest.mark.parametrize("offset", [0, 1])
+@pytest.mark.parametrize("n", [2, 6, 32, 34])
+def test_int8_pair_normal(axis, offset, n):
+    from mrlang import _sense_storage as mod
+
+    g = torch.Generator().manual_seed(254)
+    shape = (n, 7) if axis == 0 else (7, n)
+    maps = torch.randn(5, *shape, dtype=torch.complex64, generator=g)
+    maps[0].zero_()
+    maps[2].mul_(0.001)
+    line = torch.arange(n) % 2 == offset
+    mask = line.unsqueeze(1 - axis).expand(shape)
+    packed, _, _ = mod._pack(maps, mask, "int8")
+    fold = mod._projector(mask)
+    fused = mod._fused_pairs(packed, fold)
+    if fused is None:
+        pytest.skip("rebuild CPU formula with INT8 pairs")
+    x = torch.randn(*reversed(shape), dtype=torch.complex64, generator=g).T.conj()
+    before = x.clone()
+    out = fused(x)
+    torch.testing.assert_close(x, before)
+    # Independent reference, including ordinary-order parity for n = 2 mod 4.
+    ref = torch.zeros_like(x, dtype=torch.complex128)
+    for i in range(len(maps)):
+        c = packed.coil(i).cdouble()
+        ref += c.conj() * mod._transform(mod._transform(c * x) * mask, inverse=True)
+    torch.testing.assert_close(out.cdouble(), ref, atol=2e-6, rtol=2e-6)
+    with pytest.raises(ValueError):
+        fused(x.cdouble())
+
+
+def test_int8_pair_dispatch(monkeypatch):
+    from mrlang import _sense_storage as mod
+
+    p, _, _ = problem()
+    plan = mr.tune_sense_storage(p, accuracy=0.02, storage="int8")
+    packed = plan._maps
+    fold = mod._projector(packed.mask)
+    assert (
+        mod._fused_pairs(packed, mod._projector(torch.ones_like(packed.mask))) is None
+    )
+    if mod._fused_pairs(packed, fold) is not None:
+        with monkeypatch.context() as native:
+            native.setattr(
+                mod._Maps, "normal", lambda *_: pytest.fail("unfused normal")
+            )
+            result = plan.solve(p.data)
+            assert result.relative_bound <= 0.02
+    monkeypatch.setattr(mod, "formula_library", lambda _: None)
+    assert mod._fused_pairs(packed, fold) is None
+    old = plan.solve(p.data)
+    assert old.relative_bound <= 0.02
