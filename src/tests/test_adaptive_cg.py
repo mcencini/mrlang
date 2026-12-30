@@ -62,7 +62,7 @@ def test_native_stages_and_original_weights():
     native()
     p, h, b = problem()
     before = p.data.clone()
-    out = mr.adaptive_cg(p, accuracy=0.02)
+    out = mr.adaptive_cg(p, accuracy=0.02, map_policy="compact")
     check(out, h, b, 0.02)
     first = out.corrections[0]
     assert first.map_storage == torch.bfloat16 and first.operator_error > 0
@@ -87,7 +87,7 @@ def test_discard_bad_updates_and_promote(monkeypatch, bad, outcome):
         return cg(normal, rhs, **kwargs)
 
     monkeypatch.setattr(adaptive, "cg", poison)
-    out = mr.adaptive_cg(p, accuracy=0.02)
+    out = mr.adaptive_cg(p, accuracy=0.02, map_policy="compact")
     check(out, h, b, 0.02)
     low, full, double = out.corrections
     assert low.operator_error > 0 and full.operator_error == 0

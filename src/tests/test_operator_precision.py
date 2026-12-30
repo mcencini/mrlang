@@ -418,3 +418,133 @@ def test_broadcast_leading_axis_keeps_each_output():
     assert plan.error_bound == pytest.approx(expected, rel=1e-13)
     x = torch.ones(op.ishape, dtype=torch.complex64)
     assert torch.equal(plan.operator(x), rounded.expand(op.oshape))
+
+
+@pytest.mark.parametrize("shape", [(3, 5471), (5, 77, 47), (4, 11, 13, 31)])
+def test_coil_norm_in_partial_final_tile(shape):
+    # The largest column and its entire perturbation lie in the final tile.
+    w = torch.full(shape, 0.25 + 0.25j, dtype=torch.complex64)
+    w.flatten(1)[:, -1] = 1.003 + 0.731j
+    op = mr.Coils(w, shape[1:])
+    rounded = torch.view_as_complex(torch.view_as_real(w).bfloat16().float())
+    expected = float((w.cdouble() - rounded).norm(dim=0).max())
+    plan = mr.plan_precision(op, max_error=expected * 1.01)
+    assert plan.error_bound == pytest.approx(expected, rel=1e-13)
+    assert plan.weights[0].pairs and plan.retained_bytes == w.nbytes // 2
+    x = torch.ones(op.ishape, dtype=torch.complex64)
+    assert torch.equal(plan.operator(x), rounded)
+    assert mr.plan_precision(op, max_error=expected * 0.99).error_bound == 0
+
+
+def test_coil_overflow_does_not_skip_nonfinite_later_tile():
+    w = torch.ones(4, 129, 128, dtype=torch.complex64)
+    w[0, 0, 0] = torch.finfo(torch.float32).max
+    op = mr.Coils(w, w.shape[1:])
+    plan = mr.plan_precision(op, max_error=1)
+    assert plan.weights[0].reason == "BF16 overflow"
+    assert plan.retained_bytes == w.nbytes
+    w[-1, -1, -1] = complex(0, float("nan"))
+    with pytest.raises(ValueError, match="finite"):
+        mr.plan_precision(op, max_error=1)
+    w[0, 0, 0] = 1
+    w[-1, -1, -1] = torch.finfo(torch.float32).max
+    assert mr.plan_precision(op, max_error=1).weights[0].reason == "BF16 overflow"
+
+
+@pytest.mark.parametrize("shape", [(0, 5, 7), (2, 0, 5)])
+def test_empty_coil_axis_or_image_rejected(shape):
+    op = mr.Coils(torch.empty(shape, dtype=torch.complex64), shape[1:])
+    with pytest.raises(ValueError, match="nonempty"):
+        mr.plan_precision(op)
+
+
+def test_expected_uses_skips_unneeded_conversion(monkeypatch):
+    from mrlang import _operator_precision as precision
+
+    op = mr.Diagonal(torch.full((5, 6), 1.001))
+    for value in (0, -1, 0.1, True):
+        with pytest.raises(ValueError, match="expected_uses"):
+            mr.plan_precision(op, expected_uses=value)
+    default = mr.plan_precision(op, max_error=0.1)
+    assert default.estimated_coefficient_traffic is None
+    assert default.weights[0].storage == torch.bfloat16
+    make = precision._Group.make
+
+    def full_only(group, narrow):
+        assert not narrow
+        return make(group, narrow)
+
+    monkeypatch.setattr(precision._Group, "make", full_only)
+    p = mr.plan_precision(op, max_error=0.1, expected_uses=1)
+    assert p.weights[0].storage == torch.float32 and p.error_bound == 0
+    assert p.estimated_coefficient_traffic == 3 * op.weights.nbytes
+
+
+def test_expected_uses_retries_after_rejection(monkeypatch):
+    compose = _composed.composed
+
+    def pairs_only(op, device):
+        return compose(op, device) if op.pairs else "missing wide reader"
+
+    monkeypatch.setattr(_composed, "composed", pairs_only)
+    op = mr.Diagonal(torch.ones(8, 8, dtype=torch.complex64))
+    p = mr.plan_precision(op, expected_uses=1)
+    assert p.refusals == ("missing wide reader",)
+    assert p.weights[0].pairs and p.error_bound == 0
+
+
+@pytest.mark.parametrize("uses", [1, 7, 24])
+def test_expected_uses_matches_exhaustive_weighted_normal(uses):
+    # A shared basis appears twice, a voxelwise diagonal once. Enumerate
+    # all four storage options independently of the planner and its heap.
+    m = torch.full((4, 3), 0.501)
+    d = torch.full((4, 8), 0.751)
+    basis = mr.Mix(m, (3, 8))
+    op = basis.H @ mr.Diagonal(d) @ basis
+    a, b = float(m.double().norm()), float(d.double().abs().max())
+    da = float((m.double() - m.bfloat16()).norm())
+    db = float((d.double() - d.bfloat16()).abs().max())
+    options = []
+    for matrix in (False, True):
+        for diagonal in (False, True):
+            error = (a + matrix * da) ** 2 * (b + diagonal * db) - a**2 * b
+            size = (24 if matrix else 48) + (64 if diagonal else 128)
+            setup = (8 if matrix else 2) * 48 + (8 if diagonal else 2) * 128
+            reads = uses * ((48 if matrix else 96) + (64 if diagonal else 128))
+            options.append((setup + reads, error, size, (matrix, diagonal)))
+    for cap in (88, 112, 152, 176):
+        for limit in (0, 0.005, 0.01, 0.02):
+            eligible = [o for o in options if o[1] <= limit and o[2] <= cap]
+            if not eligible:
+                with pytest.raises(MemoryError):
+                    mr.plan_precision(
+                        op, expected_uses=uses, max_bytes=cap, max_error=limit
+                    )
+                continue
+            cost, error, size, flags = min(eligible)
+            p = mr.plan_precision(
+                op, expected_uses=uses, max_bytes=cap, max_error=limit
+            )
+            assert p.weights[0].factors == (0, 2)
+            assert tuple(w.storage == torch.bfloat16 for w in p.weights) == flags
+            assert p.retained_bytes == size and p.workspace_bytes == 0
+            assert p.estimated_coefficient_traffic == cost
+            assert p.error_bound == pytest.approx(error, abs=1e-14)
+
+
+def test_expected_uses_multiecho_matrix_against_double():
+    model = mr.MultiEcho(torch.linspace(0.005, 0.04, 8), (9, 7))
+    x = model.initial(R2=25, field=4, water=1 + 0.3j)
+    matrix, projection = model.linearize(x)._factors()
+    w = matrix.weights
+    stacked = torch.cat((w.real, w.imag))
+    op = mr.Mix(stacked, x.shape)
+    g = torch.Generator().manual_seed(848)
+    v = torch.randn(x.shape, dtype=torch.complex64, generator=g)
+    v[: projection.count].imag.zero_()
+    ref = torch.einsum("ijhw,jhw->ihw", stacked.cdouble(), v.cdouble())
+    for uses, dtype in ((1, torch.float32), (24, torch.bfloat16)):
+        p = mr.plan_precision(op, expected_uses=uses, max_error=0.01)
+        assert p.weights[0].storage == dtype
+        assert p.error_bound <= 0.01
+        assert (p.operator(v) - ref).norm() <= (p.error_bound + 1e-6) * v.norm()

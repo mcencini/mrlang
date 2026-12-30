@@ -1011,7 +1011,7 @@ including releasing after `Reduce` alone. By induction, checking each
 handoff suffices to retire every earlier use of the same bank, even
 when the stream changes repeatedly.
 
-The CPU probe runs three iterations of the actual `cg` loop through
+The CPU probe runs three iterations per path of the actual `cg` loop through
 `apply`, LINES dispatch and both variants of `Turn`. A recording backend
 and stand-in line kernel check slot identity, stream and `Ends` forwarding.
 Lean checks the resulting submission positions and both reuse edges.
@@ -1023,10 +1023,81 @@ c++ -std=c++17 -O1 -I ../runtime diagnostics/check_pass_ordering.cpp -o /tmp/che
 lake env lean /tmp/OrderingProbe.lean
 ```
 
-This covers the successful plain fused path with a single publishing
+The fused case covers the successful plain path with a single publishing
 launch, a non-null solution buffer and exclusive access to PQ. The CUDA
 backend passes its stream to `cudaMemsetAsync`, the line library via
 `queue()` and `k_pass`. We assume successful submission, actual use of
 the indicated stream, full visibility on completion and correct event
-generations. The probe exercises no driver, device kernels, fallback
-paths or parallel streams. Cross-stream examples are Lean checks only.
+generations. The probe exercises no driver, device kernels
+or parallel streams. Cross-stream examples are Lean checks only.
+
+## CG curvature fallback and scalar replacement
+
+[PassFallback.lean](../../verification/MriVerification/PassFallback.lean)
+covers two ways that a line kernel can leave work for a curvature pass.
+A kernel that declines fusion leaves the image product in `q`. An older
+kernel can include the diagonal shift and publish PQ while omitting the
+finite differences. In that case the solver clears PQ again. The proof
+requires the first launch to finish before that second clear. In both
+cases the replacement pass waits for `q` and the active clear. Reuse
+waits for both readers, including the final `Turn`.
+
+In `runtime/cuda/solvers.cu`, `k_near` and a non-adding `k_pass` use
+`keep` to replace one scalar part per block. Given the completed block
+log, the checker requires a permutation of all block indices and equal
+producer and reader widths within capacity. The proof establishes that
+the stores are distinct and in bounds. In any store order each reader's
+active slot contains precisely its replacement value, independent of
+the previous contents. Negative examples include a stale wait, missing
+second clear, duplicate and missing writes and excess reader width.
+
+The same CPU probe above exercises plain and stencil fallback, including
+an older kernel's provisional sum. It runs the native `Curvature` and
+`NearCurvature` bodies on a periodic 513-entry input and replays three
+block stores in reverse order. Both readers check the expected scalar,
+including the diagonal shift exactly once. The probe supplies the line
+kernel and records reader submissions. The block layout models a
+256-thread launch. The proof assumes successful completion, a correct
+log of those stores, exclusive bank access and the same visibility and
+stream contract as the fused path. It makes no claim about reduction
+roundoff, generated device instructions or GPU runtime behavior.
+
+## Certificates from bufferized CPU products
+
+[ParallelAccess.lean](../../verification/MriVerification/ParallelAccess.lean)
+checks a single zero-based, unit-step `scf.parallel` loop with static
+bounds. A load index may select a loop variable or a constant, including
+a broadcast position or one component of a complex pair. The store
+must use the induction variables in order. With the declared bindings,
+every lane of every access has an address inside its allocation and
+below the signed 64-bit relative byte limit. Distinct iterations cannot
+store to the same byte, and no store overlaps any load. Repeated reads
+are allowed.
+
+[The compiler test](../../compiler/test/test_parallel_certificate.py)
+runs `mrlang-opt` through the CPU parallel loop conversion. It consumes
+the printed module, checking the signature and extracting the bounds
+and every `memref.load` and `memref.store`. Unrecognized operations,
+including copies and opaque calls, fail extraction. Compiler CI compares
+the result with [ParallelProducts.lean](../../verification/MriVerification/ParallelProducts.lean),
+which formal CI checks as part of the proof library. Five products cover
+BF16 and FP16 component pairs, broadcast reads, coil expansion and a 3D
+complex FP32 product. Changing a pair lane to 2 or fixing a stored row
+to zero in the emitted text gives rejected certificates. Further checks
+reject output aliasing and a one-byte-short destination.
+
+From the repository root with the CPU compiler built, run
+
+```sh
+python -m pytest -q compiler/test/test_parallel_certificate.py
+(cd verification && lake build MriVerification.ParallelProducts)
+```
+
+For intentional lowering changes, run the Python file directly and
+review its printed Lean module against the checked-in certificates.
+The extractor, the printed MLIR semantics and the static identity-layout
+ABI are trusted. The three arguments must be backed by separate live
+allocations with the stated capacities. The result ends before loop
+serialization, OpenMP and LLVM lowering. It does not cover dynamic
+views, external aliasing, numerical agreement or machine code. All
+checking is offline.

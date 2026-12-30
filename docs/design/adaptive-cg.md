@@ -24,6 +24,77 @@ shared binary sampling. Damping must be positive. The result is a complex128
 image. Casting to another dtype can change the residual. Keep the inputs
 unchanged for the duration of the call. The default rejects tracked inputs.
 
+## Automatic map storage
+
+The default `map_policy="auto"` screens setup cost before converting
+the maps. Set `"compact"` for the previous smallest-eligible-storage
+policy or `"full"` to keep complex64 maps. A complex64 pin on the
+original coils always wins. The policy also applies to implicit
+response solves. None of these options bypasses the original checks.
+
+For one call, estimate the product count for the first correction from
+the classical CG energy contraction, converting to a relative residual
+estimate with the square root of the condition bound. With s = √(U/λ)
+and t the initial exact-map inner target, use the smaller of `iters`
+and ceil(log(2s/t) / log((s+1)/(s−1))). Count one product for s = 1.
+For each complex coefficient, two reads of a BF16 pair can save eight
+bytes per product. Charge roughly 64 additional bytes for conversion,
+FP64 differencing and norm evaluation after allowing for the full copy.
+Keep full maps for eight products or fewer. For longer solves the
+existing rounding screen and planner decide. This is a traffic heuristic.
+It does not predict actual cache hits, conversion throughput or clustered
+spectra. The trace explains the decision.
+
+## Repeated solves with a fixed encoding
+
+For many measurements on the same geometry, calibrate once with
+representative nonzero data. The following example assumes the maps,
+mask and measurement tensors are fixed, with no derivatives requested.
+
+```python
+plan = mr.tune_adaptive_cg(problem, accuracy=0.02, reuses=200)
+print(plan.reason, plan.selected.storage, plan.tuning_ns)
+for trial in plan.trials:
+    print(trial.setup_ns, trial.times_ns, trial.relative_residual)
+result = plan.solve(next_data)
+```
+
+The plan snapshots original maps, mask, coil powers and the selected
+generated correction. It keeps no calibration measurements. Re-plan to
+change the encoding or numerical settings. Changes to the PyTorch thread
+count or MRLang memory budget require retuning. This API requires native
+CPU CG and generated passes. Use `adaptive_cg` directly for implicit
+derivatives or when the single-precision condition check fails.
+
+After verified warmups, alternate the order of full and compact solves
+on the same data. The timer includes original residual checks and any
+promotion or rescue. Compare the median paired saving less its median
+absolute deviation, multiplied by `reuses`, to the extra BF16 setup cost.
+Charge the faster of two setup times in opposite orders for each format.
+Keep full maps on a tie. A sole eligible format needs no timed rounds.
+Calibration time is a separate expense. Trial byte counts cover the
+generated plan and its reported workspace, excluding the original
+snapshot, CG vectors, checks and transient calibration storage.
+
+Run `python -m bench.adaptive_precision` on CPU to compare the three
+one-shot policies with replay on fresh synthetic measurements. One
+single-thread development run used six calibration pairs and twelve
+counterbalanced measurement rounds after four warmups. At damping 0.5
+and target 0.02, the tuner kept full maps at all three sizes. The table
+reports median milliseconds. The last column divides calibration time
+by the mean paired saving against one-shot auto, rounded up.
+
+| Image | Auto | Full | Compact | Replay | Calibration | Break-even solves |
+|---|---:|---:|---:|---:|---:|---:|
+| 128² | 18.13 | 21.13 | 18.46 | 12.63 | 258 | 46 |
+| 192² | 39.81 | 40.26 | 40.50 | 32.00 | 594 | 60 |
+| 256² | 77.34 | 79.72 | 77.69 | 61.67 | 1072 | 92 |
+
+The maximum original relative residual was below 0.00287. Auto and
+full chose the same format, so their timing differences illustrate
+machine noise. The replay saving includes avoiding setup and reusing
+geometry. These results do not establish a general BF16 speedup.
+
 ## Implicit differentiation
 
 Enable gradients on the maps before building the encoding. Supply the
@@ -116,7 +187,7 @@ workspace only. The original maps remain live, along with solver vectors,
 checks and FFT workspace. The double path uses no generated plan. There is
 no claim of a net memory saving or hard process cap.
 
-## CPU development measurements
+## Earlier CPU measurements before the cost screen
 
 A four-coil 128² problem from `bench.cg_refinement.inputs(837, .5, 128)`
 used damping 0.5 and one CPU thread. Median whole-call times include

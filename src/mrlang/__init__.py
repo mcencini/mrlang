@@ -71,6 +71,7 @@ from ._linop import (
     Sampling,
 )
 from ._many_solve import solve_many
+from ._mechanics import elastic_equilibrium
 from ._misfit import Misfit
 from ._model import IRGNMBlock, SignalModel, gauss_newton, irgnm
 from ._nlop import NonlinearOperator, TorchFunction
@@ -101,8 +102,10 @@ from ._solvers import admm, cg, fista, max_eig, soft_threshold, solver_plan
 from ._stream import memory, pin, release, reserve
 from ._torchop import TorchOp
 from ._transition import PulseShape
+from ._tune_adaptive import tune_adaptive_cg
 from ._tune_dictionary import tune_dictionary
 from ._tune_least_squares import load_least_squares_plan, tune_least_squares
+from ._tune_solve import tune_solve
 from ._unfold import SenseUnfolding
 from ._unrolled import Unrolled
 from ._varpro import varpro
@@ -178,11 +181,14 @@ __all__ = [
     "adaptive_cg",
     "cg_plan",
     "cg_steps",
+    "elastic_equilibrium",
     "LeastSquares",
     "solve",
     "solve_many",
     "least_squares",
+    "tune_adaptive_cg",
     "tune_least_squares",
+    "tune_solve",
     "tune_sense_storage",
     "plan_precision",
     "plan_jacobian",

@@ -53,6 +53,7 @@ class _Policy:
     implicit: bool = False
     trainable: bool = False
     jacobi: bool = False
+    require_jacobi: bool = False
 
     @property
     def direct(self):
@@ -129,9 +130,10 @@ def solve(
     The memory target covers modeled solver arrays and is shared with the
     operator planner. It is not a process memory limit.
 
-    With precond="auto", consider Jacobi if CG is selected for fixed
-    Cartesian SENSE without derivatives. None keeps CG unpreconditioned.
-    The method selection is independent. See .result.reason and .refusals.
+    With precond="auto", consider Jacobi for fixed Cartesian SENSE
+    without derivatives when CG, LSQR or LSMR is selected. None keeps
+    the iteration unscaled. Require scaling with precond="jacobi" and
+    an explicit iterative method. See .result.reason and .refusals.
 
     With implicit=True differentiate the converged solution in the data
     and supported full-precision inputs (direct NUFFT points and weights,
@@ -163,13 +165,14 @@ def solve(
     if implicit and precision == "single":
         raise ValueError("the direct adjoint requires double factor precision")
     if precond is not None:
-        if not isinstance(precond, str) or precond != "auto":
-            raise ValueError("expected precond=None or 'auto'")
-        if implicit or method not in ("auto", "cg") or precision != "auto":
+        if not isinstance(precond, str) or precond not in ("auto", "jacobi"):
+            raise ValueError("expected precond=None, 'auto' or 'jacobi'")
+        if implicit or method == "direct" or precision != "auto":
             raise ValueError(
-                "automatic preconditioning needs nonimplicit auto or CG "
-                "without factor pins"
+                "preconditioning requires nonimplicit iteration without factor pins"
             )
+        if precond == "jacobi" and method == "auto":
+            raise ValueError("pin a Krylov method to require Jacobi preconditioning")
     policy = _Policy(
         damp,
         method,
@@ -179,6 +182,7 @@ def solve(
         check,
         minimal=optimize == "memory",
         jacobi=precond is not None,
+        require_jacobi=precond == "jacobi",
         implicit=implicit,
     )
     if isinstance(a, LinearOperator) and (
@@ -415,12 +419,16 @@ def _iterate(a, b, policy, method, cap, reason):
     if cap is not None and peak > cap:
         raise MemoryError(f"{method} needs {peak} bytes of solver state")
     attempt = None
-    if policy.jacobi and method == "cg":
+    if policy.jacobi:
         from . import _jacobi_solve
 
-        attempt = _jacobi_solve.attempt(a, b, policy, cap)
+        attempt = _jacobi_solve.attempt(a, b, policy, cap, method)
         if attempt.result is not None:
             return Decision(attempt.result, None, 0, (), 0, attempt.peak)
+        if policy.require_jacobi:
+            if attempt.over_budget:
+                raise MemoryError(attempt.refusal)
+            raise ValueError(attempt.refusal)
     if compact and image > b.nbytes:
         result = ls._normal_solve(
             a,

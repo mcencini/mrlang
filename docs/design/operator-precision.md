@@ -70,11 +70,11 @@ Execution order is unchanged.
 
 ## Search and limits
 
-A best-first search considers the smallest remaining storage and zero
-remaining error as lower bounds on partial assignments. It discards
-over-budget branches before binding passes and skips unavailable generated
-forms. The first feasible assignment minimizes coefficient payload with
-the rounding bound as tie-breaker. Search can be exponential in distinct
+A best-first search uses lower bounds on cost, storage and error for
+partial assignments. It discards over-budget branches before binding
+passes and skips unavailable generated forms. By default the first feasible
+assignment minimizes coefficient payload with the rounding bound as
+tie-breaker. Search can be exponential in distinct
 weights. It runs during planning only. The reported factor indices are
 zero-based in left-to-right product order. Each decision reports logical
 type, storage, pairing, bytes, selected perturbation and reason.
@@ -84,7 +84,7 @@ centered FFT phases, plus the generated plan's reported scratch space.
 Input, output, setup conversions, exported AOT arguments, allocator and
 library overhead are separate. A failed budget raises `MemoryError`.
 Unavailable execution raises `RuntimeError` when no candidate fits the
-backend. The objective is retained memory. Timing is measured separately.
+backend. Timing is measured separately.
 
 This path accepts fixed CPU products of multiply, diagonal, sampling,
 coil maps, direct matrix mixing, unscaled `RealPart`, FFT and ordinary
@@ -94,6 +94,55 @@ raise `RuntimeError`. Trainable, refilled, already narrow, indirect and
 unsupported factors are rejected. The MLIR verifier also
 rejects invalid multiply types and malformed static `each` axes before
 lowering. Dynamic extents remain a caller obligation.
+
+## Accounting for reuse
+
+Set `expected_uses` to a positive integer when an operator will be applied
+a known number of times before its coefficients change. This selects the
+lowest estimated coefficient traffic over setup and those applications.
+The error limit, memory cap, backend checks and snapshot ownership apply
+as before. No trial applications run. Leave the argument out to minimize
+storage.
+
+```python
+# A weighted normal in a three-coefficient temporal basis.
+basis = mr.Mix(torch.full((4, 3), 0.501), (3, 8))
+normal = basis.H @ mr.Diagonal(torch.full((4, 8), 0.751)) @ basis
+p = mr.plan_precision(normal, max_error=0.01, expected_uses=7)
+print(p.estimated_coefficient_traffic, p.weights)
+```
+
+This example keeps the diagonal in FP32 and narrows the shared basis.
+The basis is stored once and read twice per application. The estimate
+is 1,872 bytes for the seven applications including coefficient setup.
+With a cap of 112 bytes, the planner instead narrows only the diagonal
+to fit. The selected storage and the estimated traffic are different
+quantities.
+
+For each group let B be full coefficient bytes and R the number of
+occurrences times `expected_uses`. The heuristic counts a copy into owned
+storage at full precision. For BF16 it counts conversion, reading the
+rounded coefficients and three passes on the FP64 perturbation buffer.
+The full score is (2 + R) B and the narrow score is (8 + R/2) B. The
+planner defers conversion when the full score is no higher. It can still
+consider BF16 if full precision cannot fit or run. Before accepting
+a deferred conversion it checks the actual joint error.
+
+`estimated_coefficient_traffic` gives the sum of those scores, or `None`
+without a reuse estimate. It excludes common validation, rejected
+candidates, I/O, arithmetic, FFT phases and cache effects. It predicts
+neither total memory nor elapsed time.
+
+A CPU development check used the real stack of the eight-echo
+[MultiEcho Jacobian](jacobian-precision.md) at 128². The generated matrix
+had shape (16, 3, 128, 128). With one thread, two warmup pairs and 12
+alternating timed pairs, median setup plus one application was 2.49 ms
+for `expected_uses=1` (FP32) versus 3.90 ms for minimum storage (BF16).
+FP32 won all 12 pairs. Errors against a complex128 matrix product per
+unit input norm were 3.16e-8 and 0.001805, respectively, at a coefficient
+error limit of 0.01. At 24 applications the estimate favored BF16. It
+retained 1,572,864 bytes versus 3,145,728 bytes and won six pairs.
+The long-run timing advantage was inconclusive.
 
 ## Matrices varying across samples
 
@@ -162,3 +211,33 @@ workspace bytes. For a strict 1e-10 target the solve used full maps and
 two corrections. Its timings were noisy with no consistent improvement.
 These are local setup and solve measurements, separate from repeated
 kernel throughput.
+
+## Tiled coil setup
+
+For dense contiguous complex maps the planner measures both column
+norms a tile at a time. Each tile contains complete coil vectors and
+up to 16,384 complex values, or one vector if larger. This limits each
+FP64 tile to 256 KiB for typical coil counts. Real and imaginary
+components are squared separately in FP64. Taking the maximum over
+tiles preserves the column norm, up to floating-point reduction order.
+An overflow in the BF16 candidate rules it out. The planner still checks
+all remaining original columns for nonfinite values.
+
+On the same four-coil development fixture, a follow-up compared the
+previous whole-map implementation with tiled setup on one CPU thread.
+The table gives median milliseconds over 12 counterbalanced rounds
+following three warmups. The solve includes planning and original
+residual checks at accuracy 0.02 and damping 0.5. The last column pins
+the maps to complex64 with the same tiled planner.
+
+| Image | Whole-map setup | Tiled setup | Whole-map solve | Tiled solve | Pinned solve |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 128² | 3.05 | 1.97 | 20.75 | 20.39 | 20.06 |
+| 192² | 5.70 | 2.67 | 43.30 | 41.93 | 43.12 |
+| 256² | 9.54 | 4.33 | 76.30 | 72.29 | 71.70 |
+
+Both BF16 versions returned identical images on these inputs. Independent
+complex128 normal residuals were below 0.00284. The tiled BF16 solve
+beat pinned storage in 8, 6 and 8 of 12 rounds respectively. The noisy
+solve timings support a setup improvement only. At 256² the BF16 normal
+retained 1,179,648 coefficient bytes versus 2,228,224 with pinned maps.

@@ -90,7 +90,7 @@ class _Maps:
             parts.mul_(self.scales[i])
         return torch.view_as_complex(parts)
 
-    def adjoint(self, data, x=None):
+    def adjoint(self, data, x=None, *, need_norm=True):
         # FP64 check of Q.H y or Q.H (Q x - y), one coil at a time.
         total = data.new_zeros(self.mask.shape, dtype=torch.complex128)
         square = 0.0
@@ -98,9 +98,10 @@ class _Maps:
             c = self.coil(i).cdouble()
             signal = y.cdouble() if x is None else _transform(c * x) - y
             signal.mul_(self.mask)
-            square += float(signal.abs().square().sum())
+            if need_norm:
+                square += float(signal.abs().square().sum())
             total.addcmul_(c.conj(), _transform(signal, inverse=True))
-        return total, math.sqrt(square)
+        return total, math.sqrt(square) if need_norm else None
 
     def normal(self, x, project):
         result = torch.zeros_like(x)
@@ -379,7 +380,7 @@ def tune_sense_storage(
             refusals.append(f"{kind} needs {size} bytes")
             continue
         if initial is None:
-            rhs, _ = original.adjoint(data)
+            rhs, _ = original.adjoint(data, need_norm=False)
             initial = float(rhs.norm())
             del rhs
             if not initial > 0:
@@ -399,7 +400,7 @@ def tune_sense_storage(
                 packed, data, damp, accuracy, iters, delta, norm, image_accuracy, passes
             )
             image = out.x.cdouble()
-            gradient, _ = original.adjoint(data, image)
+            gradient, _ = original.adjoint(data, image, need_norm=False)
             relative = float((gradient + damp**2 * image).norm()) / initial
             if not relative <= accuracy:
                 raise FloatingPointError(

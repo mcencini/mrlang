@@ -1,4 +1,4 @@
-"""Matrix-free implicit differentiation of a stable shifted StVK equilibrium."""
+"""Matrix-free implicit differentiation of stable shifted finite-strain equilibria."""
 
 import math
 from typing import NamedTuple
@@ -7,13 +7,14 @@ import torch
 
 from ._cg_steps import _check_steps
 from ._differences import _spacing
-from ._elasticity import _check_eigenstrain, _dominant
+from ._elasticity import _check_eigenstrain, _dominant, _lame, _reaction
 from ._finite_strain import (
     _anisotropic_material,
+    _apply,
     _green,
+    _neo_hookean,
     _supports,
     _with_reaction,
-    anisotropic_stvk,
 )
 from ._grid_equilibrium import _solve, check
 from ._vector_differences import GridDifferences
@@ -44,36 +45,34 @@ class _Problem(NamedTuple):
         if not bool(shift > bound):
             raise ArithmeticError("cannot establish stable shifted StVK tangent")
 
-    def rhs(self, point, free, load, c, shift, h, rest, lift, *springs, checked=False):
+    def response(self, grid, u, c, rest, direction=None, *, guard=None):
+        return _green(
+            grid,
+            u,
+            _anisotropic_material(grid, c),
+            direction,
+            rest,
+            check=(lambda stress: self.check_stress(stress, *guard)) if guard else None,
+        )
+
+    def rhs(self, point, free, load, a, shift, h, b, lift, *springs, checked=False):
         # Differentiating this mixed output at fixed free coordinates
         # includes both the lift's force and direct prescribed motion.
         grid = self.grid(h)
         u = torch.where(free, point, lift)
-        _, force, _ = _green(
-            grid,
-            u,
-            _anisotropic_material(grid, c),
-            None,
-            rest,
-            check=(
-                (lambda stress: self.check_stress(stress, h, shift))
-                if checked
-                else None
-            ),
-        )
+        guard = (h, shift) if checked else None
+        _, force, _ = self.response(grid, u, a, b, guard=guard)
         residual = load - force - shift * u
         if springs:
             rate, anchor = springs
             residual = residual + rate * (anchor - u)
         return torch.where(free, residual, lift)
 
-    def solve(self, rhs, point, free, _load, c, shift, h, rest, _lift, *springs):
+    def solve(self, rhs, point, free, _load, a, shift, h, b, _lift, *springs):
         """Apply the inverse of the shifted tangent on the free subspace."""
 
-        def tangent(grid, p, projection, u, stiffness, eigenstrain, *rates):
-            _, _, out = anisotropic_stvk(
-                grid, u, stiffness, direction=p * projection, eigenstrain=eigenstrain
-            )
+        def tangent(grid, p, projection, u, first, second, *rates):
+            _, _, out = self.response(grid, u, first, second, p * projection)
             if rates:
                 out = out + rates[0] * p
             return projection * out
@@ -88,7 +87,7 @@ class _Problem(NamedTuple):
         return _solve(
             self.grid(h),
             rhs,
-            (free.to(point.dtype), point, c, rest, *springs[:1]),
+            (free.to(point.dtype), point, a, b, *springs[:1]),
             tangent,
             shift,
             self.cg_iters,
@@ -115,7 +114,7 @@ class _Root(torch.autograd.Function):
             residual = problem.rhs(point, free, *params, checked=True)
             error = _norm(torch.where(free, residual, 0))
             if not (math.isfinite(error) and math.isfinite(scale)):
-                raise ArithmeticError("nonfinite StVK residual")
+                raise ArithmeticError("nonfinite equilibrium residual")
             if error <= problem.tol * scale:
                 return point
             if step == problem.iters:
@@ -148,6 +147,19 @@ class _Root(torch.autograd.Function):
         return torch.where(free, ctx.problem.solve(rhs, point, free, *params), rhs)
 
 
+def _start(load, x0):
+    if x0 is None:
+        x0 = torch.zeros_like(load)
+    elif (
+        x0.shape != load.shape
+        or x0.dtype != load.dtype
+        or x0.device != load.device
+        or x0.layout != load.layout
+    ):
+        raise ValueError("x0 must match the load")
+    return x0
+
+
 def anisotropic_stvk_equilibrium(
     grid,
     load,
@@ -177,15 +189,7 @@ def anisotropic_stvk_equilibrium(
     _check_steps(cg_iters, None)
     _dominant(grid, load, stiffness)
     h = _spacing(grid.spacing, len(grid.boundary), load.dtype)
-    if x0 is None:
-        x0 = torch.zeros_like(load)
-    elif (
-        x0.shape != load.shape
-        or x0.dtype != load.dtype
-        or x0.device != load.device
-        or x0.layout != load.layout
-    ):
-        raise ValueError("x0 must match the load")
+    x0 = _start(load, x0)
     if eigenstrain is None:
         eigenstrain = load.new_zeros((len(grid.pairs), *load.shape[1:]))
     _check_eigenstrain(grid, load, eigenstrain)
@@ -198,4 +202,73 @@ def anisotropic_stvk_equilibrium(
         return _with_reaction(
             grid, u, load, stiffness, shift, eigenstrain, prescribed, values, springs
         )
+    return u
+
+
+class _NeoHookean(_Problem):
+    def response(self, grid, u, lam, mu, direction=None, *, guard=None):
+        def law(g, df, eye):
+            f = eye + g
+            result = _neo_hookean(f, df, lam, mu, eye)
+            if guard:
+                self.stability(f, lam, mu, *guard)
+            return result
+
+        return _apply(grid, u, direction, law)
+
+    def stability(self, f, lam, mu, h, shift):
+        # |tr((F^-1 H)^2)| <= ||H||_F^2 / sigma_min(F)^2. The
+        # lambda * tr(F^-1 H)^2 contribution is nonnegative.
+        eps = 32 * torch.finfo(f.dtype).eps
+        s = torch.linalg.svdvals(f.double())
+        least = s[..., -1] - eps * s[..., 0]
+        if not bool((least > 0).all()):
+            raise ArithmeticError("nearly singular deformation")
+        pressure = lam.double() * s.log().sum(-1)
+        shear = mu.double()
+        scale = (pressure - shear).abs() + eps * (shear + pressure.abs())
+        negative = (scale / least.square() - shear).amax().clamp_min(0)
+        bound = negative * sum(4 / h[a].double().square() for a in self.axes)
+        if not bool(shift > bound):
+            raise ArithmeticError("cannot establish stable shifted neo-Hookean tangent")
+
+
+def neo_hookean_equilibrium(
+    grid,
+    load,
+    lam,
+    mu,
+    *,
+    shift,
+    iters,
+    cg_iters,
+    tol,
+    x0=None,
+    prescribed=None,
+    values=None,
+    springs=None,
+    return_reaction=False,
+):
+    """Implicit shifted compressible log-J equilibrium on real CPU grids.
+
+    Require finite nonnegative Lamé fields, positive determinants at
+    the lift and every iterate, and a sufficient tangent stability bound.
+    Full Newton steps and residual checks follow anisotropic_stvk_equilibrium.
+    """
+    check(load, shift, iters, tol, real=True)
+    _check_steps(cg_iters, None)
+    grid._check(load, len(grid.axes))
+    _lame(load, lam, mu)
+    for field in (lam, mu):
+        if not bool((torch.isfinite(field) & (field >= 0)).all()):
+            raise ValueError("need finite nonnegative Lamé parameters")
+    h = _spacing(grid.spacing, len(grid.boundary), load.dtype)
+    free, lift, support = _supports(load, prescribed, values, springs, return_reaction)
+    problem = _NeoHookean(grid.axes, grid.boundary, grid.scheme, iters, cg_iters, tol)
+    u = _Root.apply(
+        problem, free, _start(load, x0), load, lam, shift, h, mu, lift, *support
+    )
+    if return_reaction:
+        _, force, _ = problem.response(grid, u, lam, mu)
+        return u, _reaction(force + (shift * u - load), prescribed, values, springs)
     return u

@@ -33,13 +33,37 @@ class AdaptiveSolution(NamedTuple):
     image_bound: float
 
 
-def _passes(encoding, budget, maps, peak):
+def _power(maps):
+    power = torch.zeros_like(maps[0].real, dtype=torch.float64)
+    for coil in maps:
+        c = coil.cdouble()
+        power.addcmul_(c.real, c.real).addcmul_(c.imag, c.imag)
+    magnitude, peak = power.flatten().max(0)
+    return power, float(magnitude), int(peak)
+
+
+def _cost(upper, shift, goal, iters):
+    # Estimate products for the first exact-map correction using the
+    # classical CG energy contraction, converted to a residual estimate.
+    # This is only a cost signal. Neither convergence nor rounding safety
+    # depends on the estimate.
+    root = math.sqrt(upper / shift)
+    tol = max(goal / 4, 4 * torch.finfo(torch.float32).eps)
+    if root <= 1:
+        return 1
+    decay = math.log1p(2 / (root - 1))
+    return min(iters, math.ceil(math.log(2 * root / tol) / decay))
+
+
+def _passes(encoding, budget, maps, peak, *, full=False):
     # Keep both occurrences of each original map, including with a full
     # mask. Folding C.H @ C would hide coefficient rounding from the planner.
     factors = list(encoding._factors())
     # One voxel lower-bounds the full-map rounding norm. If even that
     # exhausts the planner's normal-product budget, avoid a full BF16 trial.
     # This screen can only pin full storage, never approve a conversion.
+    if full and not factors[-1]._asked:
+        factors[-1] = Coils(maps, maps.shape[1:], storage=torch.complex64)
     if not factors[-1]._asked:
         i, j = divmod(peak, maps.shape[2])
         coil = torch.view_as_real(maps[:, i, j].resolve_conj().resolve_neg())
@@ -57,6 +81,7 @@ def adaptive_cg(
     image_accuracy: float | None = None,
     iters: int = 100,
     implicit: bool = False,
+    map_policy: str = "auto",
 ) -> AdaptiveSolution:
     """Solve positively damped Cartesian SENSE with reliable updates.
 
@@ -68,12 +93,18 @@ def adaptive_cg(
     additionally limits relative distance from the original damped
     solution, estimated numerically from the residual and shift.
 
+    map_policy="auto" screens conversion cost before planning the first
+    correction. "compact" prefers the smallest eligible map storage and
+    "full" keeps complex64 maps. Explicit full storage always wins.
+
     iters limits each CG invocation. At most two corrections per storage
     policy and one double-precision rescue. With implicit=True differentiate
     the original damped equation with respect to maps and data. Derivative
     accuracy depends on primal and response errors. Use a tight accuracy
     and image_accuracy for training.
     """
+    if map_policy not in ("auto", "compact", "full"):
+        raise ValueError("map_policy must be auto, compact or full")
     if not isinstance(implicit, bool):
         raise TypeError("implicit must be a bool")
     if implicit:
@@ -81,6 +112,26 @@ def adaptive_cg(
 
         problem, trainable = detach(problem)
     maps, mask, data = _inputs(problem)
+    shift = _settings(problem, accuracy, image_accuracy, iters)
+    out = _solve(
+        problem.encoding,
+        maps,
+        mask,
+        shift,
+        accuracy,
+        image_accuracy,
+        iters,
+        data=data,
+        map_policy=map_policy,
+    )
+    if implicit:
+        return bind(
+            out, trainable, mask, shift, accuracy, image_accuracy, iters, map_policy
+        )
+    return out
+
+
+def _settings(problem, accuracy, image_accuracy, iters):
     ls._settings(problem.damp, accuracy, iters, 1, None, False, False)
     if image_accuracy is not None and (
         type(image_accuracy) not in (int, float) or not 0 < image_accuracy < 1
@@ -89,21 +140,39 @@ def adaptive_cg(
     shift = problem.damp**2
     if not shift:
         raise ValueError("need positive damping")
-    out = _solve(
-        problem.encoding, maps, mask, shift, accuracy, image_accuracy, iters, data=data
-    )
-    if implicit:
-        return bind(out, trainable, mask, shift, accuracy, image_accuracy, iters)
-    return out
+    return shift
+
+
+def _goal(accuracy, image_accuracy, shift, upper):
+    if image_accuracy is None:
+        return accuracy
+    return min(accuracy, image_accuracy * shift / upper)
+
+
+def _unsafe(upper, shift):
+    single = torch.finfo(torch.float32)
+    return upper > single.max or (upper / shift) * single.eps >= 1
 
 
 def _solve(
-    encoding, maps, mask, shift, accuracy, image_accuracy, iters, *, data=None, rhs=None
+    encoding,
+    maps,
+    mask,
+    shift,
+    accuracy,
+    image_accuracy,
+    iters,
+    *,
+    data=None,
+    rhs=None,
+    map_policy="auto",
+    geometry=None,
+    prepared=None,
 ):
     """Solve the primal from data or a normal equation with an image RHS."""
     reference = _Maps(torch.view_as_real(maps.resolve_conj().resolve_neg()), None, mask)
     if data is not None:
-        rhs, _ = reference.adjoint(data)
+        rhs, _ = reference.adjoint(data, need_norm=False)
     project = None if data is not None else _projector(mask)
     initial = float(rhs.norm())
     if not math.isfinite(initial):
@@ -112,14 +181,9 @@ def _solve(
         return AdaptiveSolution(rhs, 0.0, (), ("zero original right side",), 0.0)
 
     # For H = A.H A + shift I, shift <= eigenvalues(H) <= upper.
-    power = torch.zeros_like(rhs.real)
-    for coil in maps:
-        power += coil.cdouble().abs().square()
-    magnitude, peak = power.flatten().max(0)
-    upper = float(magnitude) + shift
-    goal = accuracy
-    if image_accuracy is not None:
-        goal = min(goal, image_accuracy * shift / upper)
+    power, magnitude, peak = _power(maps) if geometry is None else geometry
+    upper = magnitude + shift
+    goal = _goal(accuracy, image_accuracy, shift, upper)
     x, residual, ratio = torch.zeros_like(rhs), rhs, 1.0
     bound = math.inf
     history, decisions = [], []
@@ -152,7 +216,7 @@ def _solve(
             if data is None:
                 gradient = reference.normal(candidate, project) - rhs
             else:
-                gradient, _ = reference.adjoint(data, candidate)
+                gradient, _ = reference.adjoint(data, candidate, need_norm=False)
             fresh = -(gradient + shift * candidate)
             current = float(fresh.norm()) / initial
         if not math.isfinite(current):
@@ -183,7 +247,7 @@ def _solve(
         return outcome
 
     single = torch.finfo(torch.float32)
-    if upper > single.max or (upper / shift) * single.eps >= 1:
+    if _unsafe(upper, shift):
         decisions.append("single precision unsafe for shifted condition bound")
     elif _runtime.solver_library("cpu") is None or _runtime.cpu_lines() is None:
         decisions.append("generated CPU solver unavailable")
@@ -193,9 +257,29 @@ def _solve(
         # two-step contraction for the coefficient error.
         target = math.sqrt(goal)
         budget = shift * target / 2
+        full = map_policy == "full" or encoding._factors()[-1]._asked
+        if prepared is not None:
+            decisions.append(f"reused calibrated {prepared.weights[0].storage} maps")
+        elif full:
+            decisions.append("full coil storage requested")
+        elif map_policy == "auto":
+            # Per complex weight, the two reads save at most 8 bytes per
+            # product. Charge ~64 extra bytes for conversion, measuring
+            # the FP64 perturbation and its norm, net of the full copy.
+            products = _cost(upper, shift, goal, iters)
+            full = products * 8 <= 64
+            action = "keep full maps" if full else "consider BF16"
+            decisions.append(
+                f"{products} estimated products vs 8 to amortize BF16, {action}"
+            )
         while True:
             try:
-                plan = _passes(encoding, budget, maps, int(peak))
+                if prepared is not None and budget:
+                    plan = prepared
+                else:
+                    plan = _passes(
+                        encoding, budget, maps, peak, full=full or not budget
+                    )
             except RuntimeError as err:
                 if not str(err).startswith("generated CPU"):
                     raise
@@ -230,7 +314,7 @@ def _solve(
     # For a binary Fourier mask every spatial diagonal of F.H M F
     # equals the sampled fraction. Symmetric Jacobi scaling must include
     # the shift inside the product, since the correction is S y.
-    scale = power.mul_(float(mask.double().mean())).add_(shift).rsqrt_()
+    scale = power.mul(float(mask.double().mean())).add_(shift).rsqrt_()
     decisions.append("double precision with symmetric Jacobi scaling")
 
     def full(p):
