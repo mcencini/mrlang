@@ -999,3 +999,26 @@ def test_poses_of_non_cartesian_shots(device, coil_frame):
     _, found, moves = F.split(x)
     assert (found - turns).abs().max() < 1e-2
     assert (moves - shifts).abs().max() < 5e-2
+
+
+@pytest.mark.parametrize("kind", ["rigid", "masks", "positions"])
+def test_pose_tables_ignore_default_device(device, kind):
+    shape = (4, 5, 6)
+    x = cplx(*shape, seed=5).to(device)
+    coil = maps(device, shape)
+    turns, shifts = poses()
+    where = masks(shape=shape)
+    positions = [[[s, 0], [s, 1]] for s in range(SHOTS)]
+
+    def run():
+        if kind == "rigid":
+            op = mr.RigidTransform(shape, VOXEL, turns[1], shifts[1].tolist())
+        else:
+            args = dict(masks=where) if kind == "masks" else dict(positions=positions)
+            op = mr.ShotSense(coil, voxel_size=VOXEL, **args).posed(turns, shifts)
+        return op(x), op.N(x)
+
+    expected = run()
+    with torch.device("meta"):
+        actual = run()
+    torch.testing.assert_close(actual, expected)
