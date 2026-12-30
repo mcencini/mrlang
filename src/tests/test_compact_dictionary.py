@@ -273,7 +273,10 @@ def test_query_budget(k):
     assert d._batch() == step or d._batch() * k <= d._scores
 
 
-@pytest.mark.parametrize("k,rows", [(1, 1), (3, 63), (4, 400), (8, 512)])
+@pytest.mark.parametrize(
+    "k,rows",
+    [(1, 1), (3, 63), (4, 400), (8, 512), (1, 513), (3, 1024), (4, 1025), (8, 1537)],
+)
 @pytest.mark.parametrize(
     "kind,signal",
     [
@@ -291,8 +294,10 @@ def test_dense_native_matches_grouped_search(k, rows, kind, signal):
     atoms[-1] = atoms[0]
     d = CompactDictionary(atoms, native=True)
     ref = Grouped(atoms, native=True)
-    assert d._dense and not ref._dense
-    assert (d._length is not None) == atoms.is_complex()
+    assert d._dense == (rows <= 512)
+    assert d._stream == (rows > 512)
+    assert not ref._dense and not ref._stream
+    assert (d._length is not None) == (atoms.is_complex() and d._dense)
     if d._length is not None:
         assert d._length.nbytes == 4 * rows
     x = torch.randn(17, 61, k, dtype=signal, generator=gen)
@@ -304,7 +309,11 @@ def test_dense_native_matches_grouped_search(k, rows, kind, signal):
         a = x.movedim(-1, axis).contiguous()
         match = d.match(a, axis)
         expected = ref.match(a, axis)
-        assert match.index[0, 0] == match.index[0, 1] == 0
+        # Every nonzero one-coefficient direction spans the same line.
+        # Rounding its magnitude can favor a different row in both paths.
+        if k > 1 or rows == 1:
+            assert match.index[0, 0] == 0
+        assert match.index[0, 1] == 0
         assert torch.equal(match.index, expected.index)
         assert torch.equal(match.scale, expected.scale)
         assert torch.equal(d.project(a.clone(), axis), ref.project(a.clone(), axis))
@@ -323,9 +332,63 @@ def test_native_dense_limits_and_older_abi(monkeypatch):
         mrlang_cpu_formula_nearest = lib.mrlang_cpu_formula_nearest
         mrlang_cpu_formula_group = lib.mrlang_cpu_formula_group
 
-    for shape in [(513, 4), (32, 9)]:
-        assert not CompactDictionary(torch.ones(shape), native=True)._dense
+    for shape in [(513, 9), (32, 9)]:
+        d = CompactDictionary(torch.ones(shape), native=True)
+        assert not d._dense and not d._stream
     monkeypatch.setattr(_compact_dictionary, "formula_library", lambda kind: Previous())
     d = CompactDictionary(torch.eye(4), native=True)
     assert not d._dense
     assert d.match(torch.eye(4)).index.tolist() == list(range(4))
+
+
+def test_native_index_only_module(monkeypatch):
+    from mrlang import _compact_dictionary
+
+    lib = _compact_dictionary._library()
+
+    class IndexOnly:
+        mrlang_cpu_formula_nearest = lib.mrlang_cpu_formula_nearest
+        mrlang_cpu_formula_group = lib.mrlang_cpu_formula_group
+        mrlang_cpu_formula_nearest_dense = lib.mrlang_cpu_formula_nearest_dense
+
+    monkeypatch.setattr(
+        _compact_dictionary, "formula_library", lambda kind: IndexOnly()
+    )
+    d = CompactDictionary(torch.eye(4), native=True)
+    assert d._dense and d.match(torch.eye(4)).index.tolist() == list(range(4))
+    atoms = torch.eye(4).repeat(256, 1)
+    d = CompactDictionary(atoms, native=True)
+    assert not d._dense and not d._stream
+    assert d.match(torch.eye(4)).index.tolist() == list(range(4))
+
+
+def test_native_streamed_derivatives():
+    class Grouped(CompactDictionary):
+        _short = 0
+
+    gen = torch.Generator().manual_seed(778)
+    atoms = torch.randn(1025, 4, dtype=torch.complex64, generator=gen)
+    atoms[511] = atoms[512] = atoms[1024]
+    x = torch.randn(4, 1033, dtype=torch.complex64, generator=gen)
+    x[:, 0] = atoms[-1]
+    x[:, 1] = 0
+    v = torch.randn(4, 1033, dtype=torch.complex64, generator=gen)
+
+    def derivatives(cls):
+        d = cls(atoms, native=True)
+        assert d.match(x).index[:2].tolist() == [511, 0]
+        prior = mr.priors.InDictionary(d)
+        primal = x.clone().requires_grad_()
+        with torch.autograd.forward_ad.dual_level():
+            dual = torch.autograd.forward_ad.make_dual(primal, v)
+            tangent = torch.autograd.forward_ad.unpack_dual(
+                prior.prox(dual, 1.0)
+            ).tangent
+        y = prior.prox(primal, 1.0)
+        (grad,) = torch.autograd.grad(y, primal, v)
+        return y, tangent, grad
+
+    for new, old in zip(
+        derivatives(CompactDictionary), derivatives(Grouped), strict=True
+    ):
+        assert torch.equal(new, old)

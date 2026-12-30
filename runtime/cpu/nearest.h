@@ -176,7 +176,7 @@ template <bool TWO, bool PAIRED, class T> struct Search {
   /// Exhaustive search of one dense tile in original row order. Transpose
   /// the traversal so each lane keeps its maximum across all dictionary
   /// rows. The caller supplies contiguous voxels, complex pairs interleaved.
-  bool dense(const T *x, int count, int rows, int64_t *to) {
+  bool dense(const T *x, int count, int rows, int64_t *to, T *winning) {
     using mrlang::Ints;
     using mrlang::Lanes;
     constexpr int N = GROUP / LANES;
@@ -209,8 +209,11 @@ template <bool TWO, bool PAIRED, class T> struct Search {
           maxima[l] = take ? score : maxima[l];
         }
       }
-      for (int i = 0; i < size; ++i)
+      for (int i = 0; i < size; ++i) {
         to[first + i] = index[i / LANES][i % LANES];
+        if (winning)
+          winning[first + i] = maxima[i / LANES][i % LANES];
+      }
     }
     return true;
   }
