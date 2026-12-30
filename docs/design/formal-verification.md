@@ -72,15 +72,38 @@ For empty domains there are no corresponding logical reads; the stated
 bound is conservative. This does not establish a bound for the input
 image, transform buffers, stores, or arbitrary negative strides.
 
-The candidate correspondence to the ongoing #174 implementation is
-`runtime/common/nufft_maps.h::MrlangMapLayout` and
-`mrlang_nufft_maps::at` (on #174, not yet main):
-voxel stride one, output axis coil, input axis set, strides in complex
-entries, and a selected coefficient encoded by the base pointer.
-The read of bfloat16 pairs needs a separate exact-storage decoding
-argument and machine offset multiplication by two must be checked.
-The map/transform proof does not supply these.
-Similarly, `compiler/lib/Dialect/MRI/EmitLines.cpp` describes a matrix
+### BF16 map storage
+
+`BFloatPairs.lean` models the pair branch of
+`runtime/common/nufft_maps.h::mrlang_nufft_maps::at`. The voxel stride
+is one, the coil and set strides count complex entries, and the byte
+start includes the selected coefficient. For nonnegative strides and
+in-range indices, `map_load` takes the existing `View.fits` check with
+the allocation capacity and remaining 64-bit address space. It bounds
+each signed 64-bit intermediate through the doubled index and both
+bytes of each lane. This includes read-only broadcasts.
+
+`fields` preserves the sign, exponent and seven stored fraction bits
+and zeroes the low 16 bits. `decode_eq` proves that the shift and mask
+in `runtime/cuda/lines/lines.cuh::pair_of` give those same bits for all
+pairs when the low half holds the real part. The host probe compares
+both CPU readers against integer bit patterns on padded rows, plus a
+broadcast for the map reader. Run from the repository root with
+
+```sh
+c++ -std=c++17 -O3 -fopenmp-simd -I runtime verification/diagnostics/check_bfloat_pairs.cpp -o /tmp/check_bfloat_pairs
+/tmp/check_bfloat_pairs
+```
+
+The caller still has to establish a live, suitably aligned allocation,
+representable native arguments, the stated layout and the view check.
+The bit proof assumes the stated word order. It does not cover rounding
+on storage, subsequent arithmetic, or the compiled device load.
+All of these checks run outside reconstruction.
+
+### Line transforms
+
+`compiler/lib/Dialect/MRI/EmitLines.cpp` describes a matrix
 loaded through on the forward side and its conjugate transpose at the
 reverse store. `runtime/common/rules.h::Lines` admits surrounding Mix
 operations according to schedule guards. Both are correspondence

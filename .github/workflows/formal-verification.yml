@@ -4,6 +4,8 @@ on:
   pull_request:
     paths:
       - "verification/**"
+      - "runtime/common/nufft_maps.h"
+      - "runtime/cuda/lines/lines.cuh"
       - "compiler/include/mrlang/Dialect/MRI/LocalStencil.h"
       - "compiler/test/local_stencil.cpp"
       - ".github/workflows/formal-verification.yml"
@@ -12,6 +14,8 @@ on:
     branches: [main]
     paths:
       - "verification/**"
+      - "runtime/common/nufft_maps.h"
+      - "runtime/cuda/lines/lines.cuh"
       - "compiler/include/mrlang/Dialect/MRI/LocalStencil.h"
       - "compiler/test/local_stencil.cpp"
       - ".github/workflows/formal-verification.yml"
@@ -36,6 +40,10 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+      - name: Check BF16 map and line readers on CPU
+        run: |
+          c++ -std=c++17 -O3 -fopenmp-simd -I ../runtime diagnostics/check_bfloat_pairs.cpp -o "$RUNNER_TEMP/check_bfloat_pairs"
+          "$RUNNER_TEMP/check_bfloat_pairs"
       - name: Install pinned Lean
         run: |
           curl --fail --location --silent --show-error --retry 3 \
