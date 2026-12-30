@@ -548,3 +548,21 @@ def test_expected_uses_multiecho_matrix_against_double():
         assert p.weights[0].storage == dtype
         assert p.error_bound <= 0.01
         assert (p.operator(v) - ref).norm() <= (p.error_bound + 1e-6) * v.norm()
+
+
+def test_deferred_overflow_keeps_coefficient_cap():
+    from mrlang import _operator_precision as precision
+
+    weights = (
+        torch.ones(1, dtype=torch.float32),
+        torch.full((1,), torch.finfo(torch.float32).max, dtype=torch.float32),
+        torch.ones(1, dtype=torch.float32),
+    )
+    assert weights[1].bfloat16().isinf().all()
+    groups = [precision._group(mr.Diagonal(w), w, i) for i, w in enumerate(weights)]
+    for group in groups:
+        precision._prepare(group, False)
+    # With one expected use, all conversions are deferred. Discovering
+    # that the middle coefficient cannot narrow must not let a queued
+    # full-size choice skip its original extra bytes before binding.
+    assert list(precision._choices(groups, 0.0, 8, 1)) == [((True, False, True), 0.0)]
