@@ -73,6 +73,7 @@ from ._misfit import Misfit
 from ._model import IRGNMBlock, SignalModel, gauss_newton, irgnm
 from ._nlop import NonlinearOperator, TorchFunction
 from ._nufft import NUFFT
+from ._operator_precision import plan_precision
 from ._partial_fourier import RealImage
 from ._pocs import POCSBlock, pocs
 from ._precision_solve import LeastSquares, solve
@@ -180,6 +181,7 @@ __all__ = [
     "least_squares",
     "tune_least_squares",
     "tune_sense_storage",
+    "plan_precision",
     "load_least_squares_plan",
     "lsmr",
     "lsqr",

@@ -1,0 +1,307 @@
+"""Plan coefficient storage on the flat product shared by MLIR and CPU passes."""
+
+import heapq
+import math
+from dataclasses import dataclass
+
+import torch
+
+from . import _composed, _runtime
+from ._autograd import live, tracked
+from ._linop import (
+    FFT,
+    Coils,
+    Diagonal,
+    LinearOperator,
+    Mix,
+    Multiply,
+    Pad,
+    Sampling,
+    _Adjoint,
+    _Compose,
+    _once,
+    as_given,
+    form,
+    refilled,
+)
+
+
+@dataclass(frozen=True)
+class WeightPrecision:
+    factors: tuple[int, ...]
+    logical: torch.dtype
+    storage: torch.dtype
+    pairs: bool
+    retained_bytes: int
+    rounding_norm: float
+    reason: str
+
+
+@dataclass(frozen=True, eq=False)
+class PrecisionPlan:
+    operator: _composed.Composed
+    weights: tuple[WeightPrecision, ...]
+    error_bound: float
+    retained_bytes: int
+    workspace_bytes: int
+    refusals: tuple[str, ...]
+    arithmetic: torch.dtype = torch.float32
+    accumulation: torch.dtype = torch.float32
+
+    def mlir(self):
+        """AOT form and arguments. Expansions and FFT phases stay deferred."""
+        return form(self.operator.op, defer_phases=True)
+
+
+def _norm(f, w):
+    if type(f) is Mix:
+        # A dense matrix on one axis. Frobenius bounds its spectral norm.
+        return float(w.norm())
+    # Each input column has disjoint support, also for broadcast weights.
+    lead = len(f.oshape) - len(f.ishape)
+    if lead:
+        return float(
+            torch.linalg.vector_norm(w.expand(f.oshape), dim=tuple(range(lead))).max()
+        )
+    return float(w.abs().max())
+
+
+@dataclass
+class _Group:
+    factor: LinearOperator
+    w: torch.Tensor
+    positions: list[int]
+    norm: float
+    delta: float
+    fixed: str
+
+    def make(self, narrow):
+        f = self.factor
+        # The selected operator owns its storage, even at full precision.
+        w = self.w if narrow else self.w.clone(memory_format=torch.contiguous_format)
+        storage = torch.bfloat16 if narrow else None
+        if type(f) is Mix:
+            return Mix(w, f.ishape, axis=f.axis, storage=storage)
+        if f._asked:
+            storage = torch.complex64
+        return type(f)(w, f.ishape, storage=storage)
+
+    def report(self, narrow, reason):
+        if narrow:
+            why = "rounded" if self.delta else "exact conversion"
+        else:
+            why = self.fixed or reason
+        return WeightPrecision(
+            tuple(self.positions),
+            self.w.dtype,
+            torch.bfloat16 if narrow else self.w.dtype,
+            narrow and self.w.is_complex(),
+            self.w.nbytes // (2 if narrow else 1),
+            self.delta if narrow else 0.0,
+            why,
+        )
+
+
+def _group(f, w, i):
+    if (
+        w.device.type != "cpu"
+        or w.dtype not in (torch.float32, torch.complex64)
+        or tracked(w)
+        or not torch.isfinite(w).all()
+    ):
+        raise ValueError("need finite fixed FP32 or complex64 CPU weights")
+    exact = w.cdouble() if w.is_complex() else w.double()
+    norm = _norm(f, exact)
+    fixed = ""
+    if type(f) is Mix and w.is_complex():
+        fixed = "no complex BF16 matrix reader"
+    elif getattr(f, "_asked", False):
+        fixed = "explicit full precision"
+    delta = 0.0
+    if not fixed:
+        pairs = torch.view_as_real(w) if w.is_complex() else w
+        restored = pairs.bfloat16().float()
+        rounded = torch.view_as_complex(restored) if w.is_complex() else restored
+        delta = _norm(f, exact - rounded)
+        if not math.isfinite(delta):
+            fixed = "BF16 overflow"
+    return _Group(f, w, [i], norm, delta, fixed)
+
+
+def _collect(op):
+    groups, keys, factors, ffts = [], {}, [], {}
+    for i, factor in enumerate(op._factors()):
+        adjoint = type(factor) is _Adjoint
+        f = factor.op if adjoint else factor
+        if type(f) is FFT:
+            key = (f.ishape, f.axes, f.centered)
+            if key not in ffts:
+                ffts[key] = FFT(f.ishape, f.axes, centered=f.centered)
+            copy = ffts[key]
+        elif type(f) is Pad and not f.wraps:
+            copy = Pad(f.ishape, f.oshape, corner=f.corner)
+        else:
+            if type(f) is Mix:
+                if f.packed or f.mirrored or as_given(f).ndim != 2:
+                    raise ValueError("need a dense shared matrix")
+            elif (
+                type(f) not in (Multiply, Diagonal, Coils, Sampling)
+                or f.pairs
+                or f._each
+                or f._rounded
+            ):
+                raise ValueError(f"unsupported precision factor {type(f).__name__}")
+            if refilled(f) or getattr(f, "times", None) is not None:
+                raise ValueError("need fixed weights")
+            w = _once(as_given(f), 2 if type(f) is Mix else 0)
+            if w.device.type != "cpu":
+                raise ValueError("need CPU weights")
+            key = (
+                type(f),
+                f.ishape,
+                getattr(f, "axis", None),
+                getattr(f, "_asked", False),
+                w.data_ptr(),
+                w.shape,
+                w.stride(),
+                w.dtype,
+            )
+            if key not in keys:
+                keys[key] = len(groups)
+                groups.append(_group(f, w, i))
+            else:
+                groups[keys[key]].positions.append(i)
+            copy = keys[key]
+        factors.append((copy, adjoint))
+    return groups, factors
+
+
+def _bound(groups, flags):
+    # ||Q B - A C|| <= (||A|| + delta) ||B-C|| + delta ||C||.
+    # Grouping equal factors is valid for this scalar majorant only.
+    scale, error = 1.0, 0.0
+    for i, g in enumerate(groups):
+        delta = g.delta if i < len(flags) and flags[i] else 0.0
+        for _ in g.positions:
+            error = (g.norm + delta) * error + delta * scale
+            scale *= g.norm
+            if not math.isfinite(scale) or not math.isfinite(error):
+                raise ValueError("operator bound overflow")
+    return error
+
+
+def _choices(groups, limit, cap):
+    # A partial assignment assumes the smallest remaining sizes but zero
+    # remaining error. Both are lower bounds. The first feasible complete
+    # assignment therefore minimizes payload, then the rounding bound.
+    smallest = sum(g.w.nbytes // (1 if g.fixed else 2) for g in groups)
+    if smallest > cap:
+        return
+    pending = [(smallest, 0.0, ())]
+    while pending:
+        size, error, flags = heapq.heappop(pending)
+        if len(flags) == len(groups):
+            yield flags, error
+            continue
+        g = groups[len(flags)]
+        full = size + (0 if g.fixed else g.w.nbytes // 2)
+        if full <= cap:
+            heapq.heappush(pending, (full, error, flags + (False,)))
+        if not g.fixed and (limit > 0 or g.delta == 0):
+            narrow = flags + (True,)
+            error = _bound(groups, narrow)
+            if error <= limit:
+                heapq.heappush(pending, (size, error, narrow))
+
+
+def _build(groups, factors, flags):
+    copies = [g.make(flag) for g, flag in zip(groups, flags, strict=True)]
+    made = []
+    for index, adjoint in factors:
+        op = copies[index] if isinstance(index, int) else index
+        made.append(op.H if adjoint else op)
+    product = made[0] if len(made) == 1 else _Compose(made, simple=True)
+    # MLIR can require dense arguments for broadcasts. Keep these lazy
+    # even for small masks, so exporting the form cannot grow a CPU plan.
+    for factor in product._factors():
+        f = factor.op if type(factor) is _Adjoint else factor
+        if spread := f.__dict__.get("_spread"):
+            spread.brief = True
+    return _composed.composed(product, torch.device("cpu"))
+
+
+def plan_precision(
+    op: LinearOperator, *, max_error: float = 0.0, max_bytes: int | None = None
+) -> PrecisionPlan:
+    """Choose storage jointly for a fixed CPU product and bind generated passes.
+
+    max_error is an absolute induced L2 bound on coefficient rounding
+    (per unit input norm), evaluated numerically. It excludes execution
+    roundoff. Zero permits only exact conversions. max_bytes covers the
+    selected weights plus reported pass workspace, excluding I/O and setup.
+    Use the returned operator on complex64 CPU data. Re-plan after edits.
+    """
+    if not isinstance(op, LinearOperator):
+        raise TypeError("expected a LinearOperator")
+    if (
+        type(max_error) not in (int, float)
+        or not math.isfinite(max_error)
+        or max_error < 0
+    ):
+        raise ValueError("need finite nonnegative max_error")
+    if max_bytes is not None and (
+        not isinstance(max_bytes, int) or isinstance(max_bytes, bool) or max_bytes < 0
+    ):
+        raise ValueError("need nonnegative integer max_bytes")
+    op._renew()
+    if (
+        live(op)
+        or torch._C._are_functorch_transforms_active()
+        or not math.prod(op.ishape)
+        or not math.prod(op.oshape)
+    ):
+        raise ValueError("need a fixed nonempty operator")
+    groups, factors = _collect(op)
+    if _runtime.cpu_lines() is None:
+        raise RuntimeError("generated CPU passes require the lines library")
+    cap = math.inf if max_bytes is None else max_bytes
+    reasons = []
+    over = False
+    for flags, error in _choices(groups, max_error, cap):
+        result = _build(groups, factors, flags)
+        if isinstance(result, str) or result.called is None:
+            reasons.append(result if isinstance(result, str) else "no native CPU call")
+            continue
+        # Odd centered transforms also hold phase tables. Count each
+        # backing allocation once, including views reused by adjoints.
+        allocations = {
+            w.untyped_storage().data_ptr(): w.untyped_storage().nbytes()
+            for w in _composed._arrays(result._held, "cpu")
+        }
+        size = sum(allocations.values())
+        work = 8 * result.work
+        if size + work > cap:
+            over = True
+            reasons.append(f"needs {size + work} bytes with workspace")
+            continue
+        report = []
+        for i, g in enumerate(groups):
+            reason = (
+                "smaller format unavailable within workspace or backend constraints"
+            )
+            if not flags[i] and not g.fixed:
+                alt = flags[:i] + (True,) + flags[i + 1 :]
+                bound = _bound(groups, alt)
+                if not max_error and g.delta:
+                    reason = "exact storage required"
+                elif bound > max_error:
+                    reason = (
+                        f"joint rounding bound {bound:g} exceeds limit {max_error:g}"
+                    )
+            report.append(g.report(flags[i], reason))
+        return PrecisionPlan(result, tuple(report), error, size, work, tuple(reasons))
+    if over or not reasons:
+        raise MemoryError(
+            "no qualifying precision fits the storage and workspace budget"
+        )
+    raise RuntimeError(f"generated CPU product unavailable: {reasons[0]}")
