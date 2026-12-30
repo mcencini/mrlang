@@ -1156,7 +1156,8 @@ def _in_lines(split: Split, device: torch.device) -> bool:
         volume = volume or any(type(f).__name__ == "Fold" for f in plain)
         if alone and not volume:
             op = _product(split.core)
-            alone = _runtime.line_kernel(op, device)
+            # A generated kernel: the passes, which take one axis too, are no step.
+            alone = _runtime.compiled(op, device)
             alone = alone and _host.lines(op, threads) != _host.plain(op, threads)
         step = _step(_product(split.core), device, torch.complex64) if alone else None
         split.cache["lines", device, threads] = getattr(
