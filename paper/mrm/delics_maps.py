@@ -70,7 +70,7 @@ def around(brain) -> tuple[slice, slice]:
 
 
 def main() -> None:
-    from delics_preview import dictionary
+    from delics_preview import coefficient_transform, dictionary
 
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("case", type=pathlib.Path)
@@ -97,7 +97,9 @@ def main() -> None:
         x = np.load(path)
         published = label.startswith("Deli-CS")
         if not published:
-            x = np.moveaxis(x, 0, -1).copy()
+            # To the coefficients the published volumes hold: T^H over them.
+            x = np.moveaxis(x, 0, -1) @ coefficient_transform(RANK).conj()
+            x = x.astype(np.complex64)
         if x.shape != (*seg.shape, RANK):
             raise ValueError(f"{path}: {x.shape} is not on the published grid")
         start = time.perf_counter()

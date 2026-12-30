@@ -120,6 +120,7 @@ def in_pytorch(A, G, y, theta, step):
         x.backward(g)
         adam.step()
 
+    go.image = lambda: image(theta.detach())
     return go
 
 

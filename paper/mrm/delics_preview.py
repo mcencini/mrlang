@@ -24,6 +24,19 @@ def sha256(path):
     return h.hexdigest()
 
 
+def coefficient_transform(rank):
+    """The centred, orthonormal transform T over coefficients of the public basis.
+
+    Published volumes hold the coefficients of ``phi @ T``; those of a reconstruction
+    with ``phi`` itself become them by ``T^H``.
+    """
+    eye = np.eye(rank)
+    return np.fft.fftshift(
+        np.fft.fft(np.fft.ifftshift(eye, axes=0), axis=0, norm="ortho"),
+        axes=0,
+    )
+
+
 def dictionary(phi_file, dictionary_file, rank):
     """Return normalized atoms in the Deli-CS coefficient representation.
 
@@ -36,12 +49,7 @@ def dictionary(phi_file, dictionary_file, rank):
         raise ValueError(
             "this adapter is for the verified five-coefficient convention only"
         )
-    eye = np.eye(rank)
-    transform = np.fft.fftshift(
-        np.fft.fft(np.fft.ifftshift(eye, axes=0), axis=0, norm="ortho"),
-        axes=0,
-    )
-    phi = phi @ transform
+    phi = phi @ coefficient_transform(rank)
     mat = loadmat(dictionary_file)
     t1 = np.asarray(mat["T1"]).ravel()
     t2 = np.asarray(mat["T2"]).ravel()
