@@ -987,13 +987,14 @@ class FFT(LinearOperator):
         if device not in cache:
             first = self.axes[0]
             block = self.ishape[first:]
-            pre = torch.ones(block, dtype=torch.complex128)
+            # Build in host double precision even under another default device.
+            pre = torch.ones(block, device="cpu", dtype=torch.complex128)
             constant = 0.0
             for axis in self.axes:
                 n, s_ = self.ishape[axis], self.ishape[axis] // 2
-                j = torch.arange(n, dtype=torch.float64)
+                j = torch.arange(n, device="cpu", dtype=torch.float64)
                 table = torch.polar(
-                    torch.ones(n, dtype=torch.float64),
+                    torch.ones(n, device="cpu", dtype=torch.float64),
                     2 * torch.pi * ((j * s_) % n) / n,
                 )
                 shape = [1] * len(block)
@@ -1001,8 +1002,8 @@ class FFT(LinearOperator):
                 pre = pre * table.reshape(shape)
                 constant -= 2 * torch.pi * ((s_ * s_) % n) / n
             post = pre * torch.polar(
-                torch.tensor(1.0, dtype=torch.float64),
-                torch.tensor(constant, dtype=torch.float64),
+                torch.tensor(1.0, device="cpu", dtype=torch.float64),
+                torch.tensor(constant, device="cpu", dtype=torch.float64),
             )
             cache[device] = (pre.to(dtype).to(device[0]), post.to(dtype).to(device[0]))
         return cache[device]
