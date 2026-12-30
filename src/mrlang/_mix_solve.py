@@ -7,7 +7,7 @@ import math
 import torch
 
 from ._autograd import live, tracked
-from ._linop import Mix, as_given
+from ._linop import Mix, _Adjoint, as_given
 
 
 def _tiles(shape, width):
@@ -19,16 +19,25 @@ def _tiles(shape, width):
 
 
 def shifted(
-    encoding: Mix, b: torch.Tensor, *, lam: float, tol: float = 1e-5, tile: int = 1024
+    encoding: Mix | _Adjoint,
+    b: torch.Tensor,
+    *,
+    lam: float,
+    tol: float = 1e-5,
+    tile: int = 1024,
 ) -> torch.Tensor:
     """Solve (A* A + lam I) x = b by small Cholesky solves in complex128.
 
     At most tile vectors at once. Check each complex64 answer against the
     original local equation at relative tolerance tol. No iterative fallback.
     """
+    adjoint = type(encoding) is _Adjoint
+    if adjoint:
+        encoding = encoding.op
     if type(encoding) is not Mix:  # noqa: E721
         raise TypeError("expected a Mix encoding")
     encoding._renew()
+    shape = encoding.oshape if adjoint else encoding.ishape
     if (
         encoding.packed
         or encoding.places is not None
@@ -45,7 +54,7 @@ def shifted(
     if isinstance(tile, bool) or not isinstance(tile, int) or tile < 1:
         raise ValueError("need a positive integer tile")
     w = as_given(encoding)
-    if tuple(b.shape) != encoding.ishape or not b.numel() or not w.numel():
+    if tuple(b.shape) != shape or not b.numel() or not w.numel():
         raise ValueError("need a nonempty right side matching the input shape")
     if live(encoding) or tracked(w) or tracked(b):
         raise ValueError("need fixed inputs")
@@ -69,6 +78,8 @@ def shifted(
         a = matrices[pos].cdouble()
         if not bool(torch.isfinite(a).all()):
             raise FloatingPointError("nonfinite Mix matrix")
+        if adjoint:
+            a = a.mH
         gram = a.mH @ a
         gram.diagonal(dim1=-2, dim2=-1).add_(lam)
         factor, info = torch.linalg.cholesky_ex(gram)

@@ -143,9 +143,12 @@ these rules in order.
 1. With no state cap, prefer a verified direct reduction from the
    [shifted solver](shifted-choice.md). These include pointwise coil
    power, unitary Fourier coordinate changes and independent dense Mix
-   blocks. Automatic Cholesky requires at most as many columns as rows
-   and as the iteration limit. Forming the local Gram alone takes work
-   proportional to one matrix application per column.
+   blocks. For a bare dense Mix and its adjoint, form the smaller Gram
+   matrix on either side of the encoding. A wide M uses Mᴴ(MMᴴ + d²I)⁻¹b.
+   The adjoint solve uses the same small dimension, transposing only
+   individual tiles. Automatic Cholesky requires the factor dimension
+   to fit the iteration limit. Mix with an FFT still requires at most
+   as many columns as rows. A state cap continues to exclude direct.
 2. For primal-only solves consider CG for m ≥ 2n, where keeping one fewer acquisition vector
    saves at least a quarter of LSQR state. Also use CG if LSQR exceeds
    the cap and CG fits, including in implicit mode. Bind A and Aᴴ once as successive programs. The
