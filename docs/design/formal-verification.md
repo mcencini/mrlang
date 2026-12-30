@@ -583,3 +583,29 @@ The tests in `src/tests/test_overlay_capacity.py` check tensor storage
 sizes and offsets, including empty and oversized requests, and rejection
 of invalid sharing descriptions. Determining when each view can be used
 remains the planner's responsibility.
+
+## Alternating-line projection
+
+[AliasFold.lean](../../verification/MriVerification/AliasFold.lean)
+checks the pair operation used by the CPU [compact SENSE
+projection](sense-storage.md). Cut a length-2n axis into halves and pair
+index i with n+i, keeping the other coordinates fixed. The spatial swap of
+those halves multiplies the DFT at frequency k by (−1)ᵏ. Thus averaging
+with the swap keeps the even lines and taking half the difference keeps
+the odd lines. In the latter case the second site gets the negative of
+the result at the first site. Parity is measured after shifting the mask
+into ordinary FFT order.
+
+* `projection` derives the pair operation from the half-period shift law,
+  signed-average linearity, scalar identities and a left inverse. These
+  are explicit hypotheses on the transform and arithmetic.
+* `covers` and `unique` establish that the pairs partition the logical
+  axis. `bounded` checks the exclusive end of each element in a strided
+  allocation given sufficient capacity and an element width within the
+  stride. The caller must establish these bounds in bytes and ensure
+  different outer slices do not overlap.
+
+The model assumes exact arithmetic. It does not check the FFT library,
+floating-point rounding, machine code, or the runtime alias analysis.
+Lean 4.19.0 can check the module directly with
+`lean verification/MriVerification/AliasFold.lean`.
