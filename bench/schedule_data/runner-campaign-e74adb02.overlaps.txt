@@ -1,0 +1,36 @@
+rows apart: True
+460 looks: {'row and look': 485, 'timed calls touched': 6828, 'first calls touched': 56}
+start end | round row | timed calls touched | first call | C against other rounds
+1798651056.0 1798651150.7 | 1 c11-10 | 243/243 | True | +0.4 % | login that checked the 52 library hashes, deleted two part files on th
+1798651056.0 1798651150.7 | 1 c10-01 | 99/99 | True | +0.5 % | login that checked the 52 library hashes, deleted two part files on th
+1798651056.0 1798651150.7 | 1 c01-45 | 0/27 | True | +0.0 % | login that checked the 52 library hashes, deleted two part files on th
+1798652594.7 1798652597.4 | 1 c10-17 | 0/198 | False | +0.1 % | copy of a small script (2.5 kB) to the server
+1798652597.4 1798652598.4 | 1 c10-17 | 0/198 | False | +0.1 % | look for the removal, dry run: lstat of 118 files on disk and network 
+1798656569.4 1798656571.1 | 1 c01-09 | 0/423 | False | +0.1 % | copy of a small script (0.9 kB) to the server
+1798656571.1 1798656572.4 | 1 c01-09 | 0/423 | False | +0.1 % | look: grep over the campaign's log, first row of the trial file read b
+1798657440.5 1798657458.1 | 2 c11-30 | 171/171 | False | -0.1 % | login that waited for the card's lock
+1798657440.5 1798657458.1 | 2 c00-54 | 27/27 | True | +0.0 % | login that waited for the card's lock
+1798657459.3 1798657459.3 | 2 x-14 | 0/117 | False | +0.1 % | after the deletion: ls, df, last lines of the campaign's log
+1798657466.2 1798657467.6 | 2 x-14 | 117/117 | False | +0.1 % | start 1: 248 rows (about 262 MB) cut out of the campaign's file and wr
+1798657467.6 1798657470.9 | 2 x-14 | 0/117 | False | +0.1 % | start 1: scoring (score_rows.py), no card
+1798657471.0 1798657494.1 | 2 x-14 | 0/117 | False | +0.1 % | start 1: packing (xz -6e, two threads), then sha256 of the 4 MB result
+1798657471.0 1798657494.1 | 2 c01-40 | 135/135 | True | -0.1 % | start 1: packing (xz -6e, two threads), then sha256 of the 4 MB result
+1798657471.0 1798657494.1 | 2 c00-42 | 243/243 | True | +0.3 % | start 1: packing (xz -6e, two threads), then sha256 of the 4 MB result
+1798657494.1 1798657500.7 | 2 c00-42 | 0/243 | False | +0.3 % | start 1: copy of the packed rows (4 MB) to the laptop
+1798657494.1 1798657500.7 | 2 c01-30 | 139/171 | True | +0.0 % | start 1: copy of the packed rows (4 MB) to the laptop
+1798657500.7 1798657501.9 | 2 c01-30 | 35/171 | False | +0.0 % | start 1: copy of the list of transfers (4 kB) to the laptop
+1798657543.5 1798657554.6 | 2 c00-10 | 0/189 | False | -0.2 % | look: last line of the campaign's log, ls
+1798657543.5 1798657554.6 | 2 c10-23 | 0/378 | True | -0.1 % | look: last line of the campaign's log, ls
+1798663780.3 1798663789.1 | 3 c01-12 | 0/423 | False | -0.1 % | start 2: 248 rows (about 262 MB) cut out of the campaign's file and wr
+1798663789.1 1798663792.5 | 3 c01-12 | 294/423 | False | -0.1 % | start 2: scoring (score_rows.py), no card
+1798663792.6 1798663815.1 | 3 c01-12 | 122/423 | False | -0.1 % | start 2: packing (xz -6e, two threads), then sha256 of the 4 MB result
+1798663792.6 1798663815.1 | 3 x-12 | 27/27 | True | -0.1 % | start 2: packing (xz -6e, two threads), then sha256 of the 4 MB result
+1798663792.6 1798663815.1 | 3 c00-09 | 0/333 | False | -0.0 % | start 2: packing (xz -6e, two threads), then sha256 of the 4 MB result
+1798663815.1 1798663819.5 | 3 c00-09 | 0/333 | True | -0.0 % | start 2: copy of the packed rows (4 MB) to the laptop
+1798663876.2 1798663882.1 | 3 x-03 | 0/369 | False | -0.7 % | look: last line of the campaign's log, own login log of two minutes, f
+1798663931.3 1798663932.3 | 3 c11-52 | 0/126 | False | -0.5 % | copy of a small script (1.7 kB) to the server
+1798663931.3 1798663932.3 | 3 c10-32 | 0/135 | False | -0.2 % | copy of a small script (1.7 kB) to the server
+1798663932.3 1798663933.1 | 3 c10-32 | 0/135 | False | -0.2 % | look: last line of the campaign's log, file times, greps over small lo
+beside no row: deletion: 106 files (15.5 GiB) and 12 links unlinked, one link made, under the card's lock
+beside no row: campaign's job: hashes of the libraries behind the run written
+beside no row: campaign's job: score_rows.py over all 744 rows, part of the job
