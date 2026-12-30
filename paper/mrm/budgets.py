@@ -4,13 +4,15 @@
     python paper/mrm/budgets.py panels OUT
 
 The encodings, inputs, reference and ways of measuring are those of ``ablation.py``.
-The budgets are shares of what the compiled product held there without one, which is
-``--base``.  A budget is of working memory: it can not go below what the operator needs
-to keep, and rows tell what was asked for and what was held.
+A budget is for what the product works in beside its result, so the result is taken off
+everywhere here.  The budgets are shares of what the compiled product held there without
+one, which is ``--base``, and at least 1 MiB.  One that is too small is not kept: rows
+tell what was asked for and what was held.
 """
 
 import argparse
 import json
+import math
 import pathlib
 import statistics
 import subprocess
@@ -30,15 +32,25 @@ LABELS = {  # the storyboard's legend holds two dozen letters
 }
 
 
+def result(configuration) -> int:
+    """Bytes of the image that comes out, in complex64."""
+    return 8 * configuration["rank"] * math.prod(configuration["shape"])
+
+
+def beside(row, said) -> float:
+    """MiB held beside the result."""
+    return (row["applying_bytes"] - result(said["configuration"])) / 2**20
+
+
 def run(args) -> None:
     args.dir.mkdir(parents=True, exist_ok=True)
     for case in args.cases:
         base = json.loads((args.base / f"{case}.compiled.json").read_text())
         if base["revision"] != args.revision:
             raise SystemExit("the base is of another revision")
-        free = base["applying_bytes"]
+        free = base["applying_bytes"] - result(base["configuration"])
         said = {"case": case, "revision": args.revision, "rows": []}
-        said |= {"configuration": base["configuration"], "unrestricted_bytes": free}
+        said |= {"configuration": base["configuration"], "beside the result": free}
         with tempfile.TemporaryDirectory() as work:
             ref = pathlib.Path(work) / "reference.pt"
             make = [sys.executable, ab.__file__, "reference", str(args.dir)]
@@ -101,13 +113,13 @@ def panels(args) -> None:
         }
 
     def held(r, s):
-        return r["applying_bytes"] / 2**20
+        return beside(r, s)
 
     def slower(r, s):
         return r["median_ms"] / s["rows"][0]["median_ms"]
 
     out = {
-        "S5B": panel("Working memory held (MiB)", held),
+        "S5B": panel("Held beside the result (MiB)", held),
         "S5C": panel("Time / time without a budget", slower),
     }
     text = json.dumps({"schemaVersion": 1, "panels": out}, indent=1, allow_nan=False)
@@ -133,7 +145,7 @@ def figure(rows, to) -> None:
     for ax, s, c in zip(axes, rows, colours, strict=False):
         good = [r for r in s["rows"] if r["status"] == "ok"]
         good.sort(key=lambda r: r["applying_bytes"])
-        x = [r["applying_bytes"] / 2**20 for r in good]
+        x = [beside(r, s) for r in good]
         ax.plot(x, [r["median_ms"] for r in good], "o-", ms=4, lw=1.2, color=c)
         for r, at in zip(good, x, strict=True):
             if r["share"] is None:
@@ -141,7 +153,7 @@ def figure(rows, to) -> None:
         ax.set_title(ab.CASES[s["case"]][0].replace(", ", ",\n"), fontsize=7.5)
         ax.set_xlim(0, 1.12 * max(x))
         ax.set_ylim(0, 1.12 * max(r["median_ms"] for r in good))
-        ax.set_xlabel("Memory held (MiB)")
+        ax.set_xlabel("Held beside result (MiB)")
         ax.grid(color="#e4e4e4", lw=0.6)
         ax.spines[["top", "right"]].set_visible(False)
     axes[0].set_ylabel("Time of one $A^HA\\,x$ (ms)")
