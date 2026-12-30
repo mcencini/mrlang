@@ -101,6 +101,17 @@ def test_mixed_fit_curvature(checkpoint, inverted):
         first, mixed = torch.func.jvp(grad, args, directions)
         for got, want in zip((*first, *mixed), expected[1:], strict=True):
             torch.testing.assert_close(got, want.to(got), rtol=5e-4, atol=3e-5)
+        fw = torch.autograd.forward_ad
+        with torch.no_grad(), fw.dual_level():
+            duals = tuple(
+                fw.make_dual(a, d) for a, d in zip(args, directions, strict=True)
+            )
+            product = fw.unpack_dual(loss(*duals)).tangent
+            want = sum(
+                (g.conj() * d).real.sum()
+                for g, d in zip(expected[1:5], directions, strict=True)
+            )
+            torch.testing.assert_close(product, want.float(), rtol=5e-4, atol=3e-5)
     with torch.no_grad():
         torch.testing.assert_close(fit(*args), actual[0])
         if not inverted:

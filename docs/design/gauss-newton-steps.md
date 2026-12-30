@@ -80,17 +80,44 @@ of the normal operator. Both E and its adjoint participate in the
 derivative. These calls can materialize full coil data. Checkpointing
 recomputes the inner applications.
 
-Construct the encoding with gradients enabled. Keep its description and
-weights unchanged through backward. Reverse mode supports trainable
+For reverse mode, construct the encoding with gradients enabled. Keep its
+description and weights unchanged through backward. The fit supports trainable
 complex64 maps and continuous float32 sampling weights, including
 mixed second derivatives. A Boolean mask fixes the sampling decisions.
 Only spatial FFT after coil expansion, optionally followed by Sampling,
-is eligible. Forward AD and torch.func transforms of encoded steps are
-refused. The [implicit fit](implicit-echo.md) accepts unencoded data
+is eligible. The [implicit fit](implicit-echo.md) accepts unencoded data
 or a shared Cartesian Sense encoding with full sampling or a fixed
 regular Cartesian grid of at most four aliases.
 
+### Forward and mixed derivatives
+
+Omit checkpointing for `torch.autograd.forward_ad` or `torch.func`.
+To vary both maps and sampling weights, construct E inside the
+transformed function.
+
+```python
+def loss(m, w):
+    E = mr.Sense(m, mask=w)
+    x = mr.gauss_newton_steps(
+        model, observations, x0, encoding=E, iters=2, cg_iters=2, lam=0.3
+    )
+    return x[1].abs().square().mean()
+
+gradient = torch.func.grad(loss, argnums=(0, 1))
+first, mixed = torch.func.jvp(gradient, (maps, weights), (dm, dw))
+```
+
+Here `dm` and `dw` match the shape and dtype of the map and weight
+tensors. The weights must be floating point to carry a tangent.
+A raw forward AD level cannot nest another one. In that case the
+solver transposes the existing real-linear pullback once at each
+outer point and reuses it for the inner JVPs. Under `no_grad` both
+applications of the encoding still propagate weight tangents. During
+torch.func transforms each echo uses the single-image operator rules.
+
 `src/tests/test_encoded_echo_steps.py` compares a weighted two-coil
 case with a dense complex128 DFT and projected real Jacobian systems.
-It also checks that a fully sampled unitary transform with normalized
+It checks joint tangents and both mixed orders in the data, initial maps,
+times, coil sensitivities, sampling weights and penalty. It also checks
+that a fully sampled unitary transform with normalized
 maps preserves the image-domain fit.
