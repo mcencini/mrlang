@@ -1061,3 +1061,43 @@ kernel and records reader submissions. The block layout models a
 log of those stores, exclusive bank access and the same visibility and
 stream contract as the fused path. It makes no claim about reduction
 roundoff, generated device instructions or GPU runtime behavior.
+
+## Certificates from bufferized CPU products
+
+[ParallelAccess.lean](../../verification/MriVerification/ParallelAccess.lean)
+checks a single zero-based, unit-step `scf.parallel` loop with static
+bounds. A load index may select a loop variable or a constant, including
+a broadcast position or one component of a complex pair. The store
+must use the induction variables in order. With the declared bindings,
+every lane of every access has an address inside its allocation and
+below the signed 64-bit relative byte limit. Distinct iterations cannot
+store to the same byte, and no store overlaps any load. Repeated reads
+are allowed.
+
+[The compiler test](../../compiler/test/test_parallel_certificate.py)
+runs `mrlang-opt` through the CPU parallel loop conversion. It consumes
+the printed module, checking the signature and extracting the bounds
+and every `memref.load` and `memref.store`. Unrecognized operations,
+including copies and opaque calls, fail extraction. Compiler CI compares
+the result with [ParallelProducts.lean](../../verification/MriVerification/ParallelProducts.lean),
+which formal CI checks as part of the proof library. Five products cover
+BF16 and FP16 component pairs, broadcast reads, coil expansion and a 3D
+complex FP32 product. Changing a pair lane to 2 or fixing a stored row
+to zero in the emitted text gives rejected certificates. Further checks
+reject output aliasing and a one-byte-short destination.
+
+From the repository root with the CPU compiler built, run
+
+```sh
+python -m pytest -q compiler/test/test_parallel_certificate.py
+(cd verification && lake build MriVerification.ParallelProducts)
+```
+
+For intentional lowering changes, run the Python file directly and
+review its printed Lean module against the checked-in certificates.
+The extractor, the printed MLIR semantics and the static identity-layout
+ABI are trusted. The three arguments must be backed by separate live
+allocations with the stated capacities. The result ends before loop
+serialization, OpenMP and LLVM lowering. It does not cover dynamic
+views, external aliasing, numerical agreement or machine code. All
+checking is offline.
