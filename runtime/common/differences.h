@@ -667,15 +667,18 @@ template <int D> struct Between {
   MRLANG_HD cx step(const Planes &x, int64_t i, int k) const { return scale[k] * raw(x, i, k); }
 };
 
+/// How many directions and strains there are of an image, with a field or without.
+MRLANG_HD constexpr int lifted(int D, bool field) { return D + (field ? D * (D + 1) / 2 : 0); }
+
 /// What a turn's passes beside its product do at an entry: two updates, of an image by G^H of
 /// what `End` makes of the duals w, and with `Field` of a field, in two sums each; and G of one
 /// sum of either, lifted into w as `End` says.
 ///
 /// That sum is `Into::dual`.  Between the blocks of a sweep it is read from its array; further
 /// in it is written only if `Kept`, for whoever reads the image's after the lift.
-template <class End, bool Field, bool Kept> struct Swept {
-  static constexpr int D = 3, DUALS = Field ? 9 : 3, GROUPS = Field ? 2 : 1;
-  static constexpr int MADE = Field ? 4 : 1; // the image and the field's directions
+template <int D, class End, bool Field, bool Kept> struct Swept {
+  static constexpr int Rank = D, DUALS = lifted(D, Field), GROUPS = Field ? 2 : 1;
+  static constexpr int MADE = Field ? 1 + D : 1; // the image and the field's directions
   using W = typename End::Array;
   using Z = typename End::Z;
   /// What an entry has before the turn.
@@ -766,7 +769,7 @@ private:
 
 /// The `End` of a turn that shrinks w: with the factors for it (`Shared`), and those of the next
 /// turn made of the w that it leaves.
-template <class W> struct Shrinking {
+template <int D, class W> struct Shrinking {
   using Array = W;
   using Z = Shared<W>;
   W w;
@@ -778,11 +781,11 @@ template <class W> struct Shrinking {
   real t[2];
 
   MRLANG_HD Z z(int which, int g) const {
-    return {w + g * 3 * n, c + g * second, n, 0, both[which], of_z[which]};
+    return {w + g * D * n, c + g * second, n, 0, both[which], of_z[which]};
   }
   MRLANG_HD real factor(int64_t i, int g) const { return c[i + g * second]; }
   template <bool Field, class Made> MRLANG_HD void finish(int64_t i, Made made) const {
-    constexpr int DUALS = Field ? 9 : 3, GROUPS = Field ? 2 : 1;
+    constexpr int DUALS = lifted(D, Field), GROUPS = Field ? 2 : 1;
     typename W::Held held[DUALS];
     made([&](int k, cx s) { held[k] = w.held(s); });
     real by[GROUPS];
@@ -790,7 +793,7 @@ template <class W> struct Shrinking {
     for (int g = 0; g < GROUPS; ++g) {
       real m = 0;
       MRLANG_UNROLL
-      for (int k = g * 3; k < (g ? DUALS : 3); ++k)
+      for (int k = g * D; k < (g ? DUALS : D); ++k)
         m += square<real>(w.read(held[k])); // as whoever reads w
       const real most = t[g] * layout[g].factor(i), size = std::sqrt(m);
       by[g] = most > 0 ? most / (size > most ? size : most) : real(0);
@@ -806,7 +809,7 @@ template <class W> struct Shrinking {
 
 /// That of a turn of its transpose, which applies the derivatives of shrinkages to what is
 /// lifted, as `Derived` does.
-template <class W, class P> struct Bending {
+template <int D, class W, class P> struct Bending {
   using Array = W;
   using Z = Alone<W>;
   W w;
@@ -814,18 +817,18 @@ template <class W, class P> struct Bending {
   real by[3];
   Tangent<P> one, two;
 
-  MRLANG_HD Z z(int which, int g) const { return {w + g * 3 * n, n, by[which]}; }
+  MRLANG_HD Z z(int which, int g) const { return {w + g * D * n, n, by[which]}; }
   MRLANG_HD real factor(int64_t, int) const { return 1; }
   template <bool Field, class Made> MRLANG_HD void finish(int64_t i, Made made) const {
-    constexpr int DUALS = Field ? 9 : 3;
+    constexpr int DUALS = lifted(D, Field);
     cx a[DUALS], s[DUALS];
-    one.template read<3>(i, a);
+    one.template read<D>(i, a);
     if constexpr (Field)
-      two.template read<6>(i, a + 3);
+      two.template read<DUALS - D>(i, a + D);
     made([&](int k, cx b) { s[k] = b; });
-    one.template apply<3>(i, a, s);
+    one.template apply<D>(i, a, s);
     if constexpr (Field)
-      two.template apply<6>(i, a + 3, s + 3);
+      two.template apply<DUALS - D>(i, a + D, s + D);
     MRLANG_UNROLL
     for (int k = 0; k < DUALS; ++k)
       w.put(i + k * n, s[k]);
