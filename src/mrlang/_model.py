@@ -170,6 +170,10 @@ class SignalModel(NonlinearOperator):
         and smoothness at the point. Keep captured arrays fixed. Unsupported
         equations raise without forming a dense derivative.
         """
+        return self._second_order(x, direction, jvp)[0]
+
+    def _second_order(self, x, direction, jvp):
+        """Keep the private direction map available for sequential products."""
         if x.device.type != "cpu" or direction.device != x.device:
             raise NotImplementedError("second-order signal equations require CPU")
         if x.dtype != torch.float32 or direction.dtype != x.dtype:
@@ -188,15 +192,43 @@ class SignalModel(NonlinearOperator):
             raise NotImplementedError("requires the CPU formula library")
         # Forward AD expects the same layout for the primal and tangent.
         point = x.clone(memory_format=torch.contiguous_format)
-        formula = _formula.directional(
-            self.model,
-            point,
-            direction.clone(memory_format=torch.contiguous_format),
-            jvp,
-        )
-        return _formula.Derivative(
+        bound = direction.clone(memory_format=torch.contiguous_format)
+        primal, formula = _formula.directional(self.model, point, bound, jvp)
+        mixed = _formula.Derivative(
             formula, point, lambda p: self._held(formula.matrix(p))
         )
+        return mixed, bound, primal
+
+    @torch.no_grad()
+    def stationary_jvp(
+        self,
+        y: torch.Tensor,
+        x0: torch.Tensor,
+        dy: torch.Tensor,
+        *,
+        solution: torch.Tensor,
+        lam: float,
+        dx0: torch.Tensor | None = None,
+        dlam: float = 0.0,
+        iters: int = 50,
+    ) -> torch.Tensor:
+        """Local sensitivity of an unencoded, regularized voxel fit.
+
+        Supply a detached stationary point of
+        ``||F(x) - y||² + lam ||x - x0||²``, e.g. from gauss_newton.
+        Return its directional derivative for data, prior and penalty
+        changes ``dy, dx0, dlam``. Uses the full Hessian including residual
+        curvature. Raises if stationarity, positive diagonal dominance
+        or sensitivity solve accuracy cannot be established.
+
+        Smooth CPU signal equations with automatic derivatives only.
+        Inputs are fixed, detached float32 parameters and complex64
+        contrast-first images. No AD through this explicit product.
+        """
+        from ._signal_sensitivity import response
+
+        mixed, bound, primal = self._second_order(solution, solution, None)
+        return response(primal, mixed, bound, y, x0, dy, lam, dx0, dlam, iters)
 
     def _pulled(self, x: torch.Tensor, v: torch.Tensor) -> torch.Tensor | None:
         own = any(hasattr(self.model, n) for n in ("jacobian", "A_jvp", "A_vjp"))

@@ -112,8 +112,8 @@ def _trace_jvp(model, x, direction):
     return graph
 
 
-def directional(model, x, direction, jvp) -> Formula:
-    """Lower F'(p)d with d bound as a voxel map. The ordinary formula
+def directional(model, x, direction, jvp) -> tuple[Formula, Formula]:
+    """Lower F(p) and F'(p)d with d bound as a voxel map. The ordinary formula
     writer then differentiates only p, in either direction of application."""
     try:
         primal = _read(model, x)
@@ -134,7 +134,7 @@ def directional(model, x, direction, jvp) -> Formula:
         ) from error
     if result.contrasts != primal.contrasts:
         raise ValueError("JVP and signal must have the same number of contrasts")
-    return result
+    return primal, result
 
 
 #: Programs by the equation's nodes: a fit reads its function again at every step.

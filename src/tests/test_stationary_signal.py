@@ -1,0 +1,96 @@
+"""Independent checks for stationary sensitivities of compiled signal fits."""
+
+import mrlang as mr
+import pytest
+import torch
+from mrlang import _formula
+
+
+@pytest.fixture(autouse=True)
+def native():
+    if _formula.formula_library("cpu") is None:
+        pytest.skip("needs native CPU formula programs")
+
+
+def _model(p):
+    t = torch.tensor([0.25, 0.6, 1.5], dtype=p.dtype)
+    a, r = p[..., :1], p[..., 1:]
+    return torch.complex(a, a * r * t) * torch.exp(-r * t)
+
+
+def _refit(x, y, x0, lam):
+    # Dense double-precision Newton on all unknowns, with derivatives
+    # only from PyTorch reverse mode on the user equation.
+    def objective(p):
+        prediction = _model(p).movedim(-1, 0)
+        return (prediction - y).abs().square().sum() + lam * (p - x0).square().sum()
+
+    p = x.double().requires_grad_()
+    for _ in range(5):
+        (g,) = torch.autograd.grad(objective(p), p)
+        if g.norm() < 1e-11:
+            return p.detach()
+        h = torch.autograd.functional.hessian(objective, p).reshape(p.numel(), -1)
+        p = p - torch.linalg.solve(h, g.flatten()).view_as(p)
+    pytest.fail("reference refit did not converge")
+
+
+def test_against_refits(monkeypatch):
+    x0 = torch.tensor([[0.7, 0.8], [0.6, 0.5], [1.1, 0.4]])
+    gen = torch.Generator().manual_seed(294)
+    dy = torch.randn(3, 3, generator=gen, dtype=torch.complex64).conj()
+    dx0 = torch.randn(3, 2, generator=gen)
+    lam, dlam = 2.0, -0.5
+    m = mr.SignalModel(_model)
+    y = m(x0) + 0.2 * dy
+    x = mr.gauss_newton(m, y, x0, lam=lam, damping=0, iters=10, cg_iters=10)
+    assert (m(x) - y).norm() > 0.1
+
+    def no_matrix(*args):
+        pytest.fail("unexpected dense Jacobian")
+
+    monkeypatch.setattr(_formula.Formula, "matrix", no_matrix)
+    result = m.stationary_jvp(y, x0, dy, solution=x, lam=lam, dx0=dx0, dlam=dlam)
+
+    def refit(s):
+        return _refit(
+            x,
+            y.cdouble() + s * dy.cdouble(),
+            x0.double() + s * dx0.double(),
+            lam + s * dlam,
+        )
+
+    h = 1e-4
+    expected = (refit(h) - refit(-h)) / (2 * h)
+    torch.testing.assert_close(result.double(), expected, rtol=5e-5, atol=4e-6)
+    with pytest.raises(RuntimeError, match="residual check"):
+        m.stationary_jvp(y, x0, dy, solution=x, lam=lam, iters=1)
+
+
+def test_quadratic_and_guards():
+    # r = x² - y = -0.1. Pick prior to make 2*x*r + lam*(x-prior) zero.
+    x = torch.tensor([[0.2], [0.4], [0.6]])
+    y = x.square().mT.cfloat() + 0.1
+    prior = x - 0.1 * x
+    dy = torch.tensor([[0.0, 1e-7, 1e3]], dtype=torch.complex64)
+    m = mr.SignalModel(lambda p: p.square())
+    result = m.stationary_jvp(y, prior, dy, solution=x, lam=2.0)
+    expected = 2 * x * dy.mT.real / (4 * x.square() + 2 - 0.2)
+    torch.testing.assert_close(result, expected, rtol=2e-5, atol=0)
+    gauss_newton = 2 * x * dy.mT.real / (4 * x.square() + 2)
+    assert (result - gauss_newton).norm() > 0.05 * result.norm()
+    assert not m.stationary_jvp(y, prior, dy * 0, solution=x, lam=2.0).any()
+
+    with pytest.raises(RuntimeError, match="stationarity"):
+        m.stationary_jvp(y, x, dy, solution=x, lam=2.0)
+    with pytest.raises(RuntimeError, match="diagonal dominance"):
+        # Stationary local maximum at zero. Even the zero RHS must fail.
+        m.stationary_jvp(y + 2, x * 0, dy * 0, solution=x * 0, lam=2.0)
+    with pytest.raises(ValueError, match="shape"):
+        m.stationary_jvp(y, prior, dy[..., :1], solution=x, lam=2.0)
+    with pytest.raises(ValueError, match="positive lam"):
+        m.stationary_jvp(y, prior, dy, solution=x, lam=0.0)
+    with pytest.raises(ValueError, match="finite detached"):
+        m.stationary_jvp(y * torch.nan, prior, dy, solution=x, lam=2.0)
+    with pytest.raises(ValueError, match="finite detached"):
+        m.stationary_jvp(y, prior.requires_grad_(), dy, solution=x, lam=2.0)
