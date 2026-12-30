@@ -21,6 +21,7 @@ differ here:
 
 from __future__ import annotations
 
+import atexit
 import contextlib
 import hashlib
 import json
@@ -37,6 +38,8 @@ _LOCK = threading.RLock()
 #: ``{"machines": {name: numbers}, "winners": {key: entry}}``; None: not read.
 _KNOWN: dict | None = None
 _ON: bool | None = None
+#: What each file still lacks (``_settle``).
+_OWED: dict[pathlib.Path, dict] = {}
 
 
 def _empty() -> dict:
@@ -167,8 +170,22 @@ def put(part: str, name: str, entry: dict) -> None:
     entry = {**entry, "when": int(time.time())}
     with _LOCK:
         _known()[part][name] = entry
-        with contextlib.suppress(OSError):
-            _write(path(), {**_empty(), part: {name: entry}})
+        _OWED.setdefault(path(), _empty())[part][name] = entry
+        _settle()
+
+
+def _settle() -> None:
+    """Writes down what is not in its file yet.  Where other processes hold a file for
+    too long, that waits for the next entry or the end of this process."""
+    with _LOCK:
+        for file, more in list(_OWED.items()):
+            with contextlib.suppress(OSError):
+                if not _write(file, more):
+                    continue
+            del _OWED[file]
+
+
+atexit.register(_settle)
 
 
 # --- by hand ----------------------------------------------------------------
@@ -207,6 +224,7 @@ def forget() -> None:
     with _LOCK:
         with contextlib.suppress(OSError):
             path().unlink()
+        _OWED.pop(path(), None)
         _KNOWN = None
 
 
