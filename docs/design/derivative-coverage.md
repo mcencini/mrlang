@@ -1,6 +1,7 @@
 # Which derivative does a program compute? (#294 M0)
 
-This audit covers 1a9283a3. A derivative belongs to a particular program,
+The initial audit covered 1a9283a3. The CPU solver update below covers
+372b903f and the public mechanics interface. A derivative belongs to a particular program,
 argument set and execution path. A first derivative in both modes does not
 establish a mixed second derivative. A compiled primal does not imply a
 compiled backward pass.
@@ -49,6 +50,33 @@ execution choices, outside the differentiated function.
 | Gauss–Newton and variable projection | `_model.py` and `_varpro.py` provide first-order fit sensitivities. Variable projection eliminates a linear amplitude per voxel. | The Gauss–Newton approximation omits residual-weighted model curvature. Neither route supplies general exact root Hessians or derivatives of all finite damping decisions. |
 | Signal dynamics | EPG, settled trains and sampled pulses differentiate the prescribed events, reported tissue variables and supported pulse controls. See [discrete dynamics](discrete-dynamics-reference.md) and `test_discrete_dynamics_reference.py`. | Event order, pulse splitting, dwell convention and checkpoint state belong to the target. Adaptive event roots and general nested derivatives of those kernels are open. |
 | Uncertainty | `uncertainty.py` propagates a common noise source through all its uses. [Uncertainty](uncertainty.md) and `test_uncertainty.py` cover shared calibration and probes. | J C Jᵀ is exact for an affine real-coordinate map, otherwise a local approximation. Differentiating it requires dJ and, where applicable, dC. Replica statistics and pathwise derivatives are distinct. |
+
+## CPU solver and fit choices
+
+Native forward AD here means `torch.autograd.forward_ad` with dual tensors.
+`torch.func` transforms use separate rules. A check for one mechanism
+does not establish the other. The entries concern supported real or
+complex floating inputs with fixed discrete choices.
+
+| Entry | Differentiation target and evidence | Mode limits and remaining gaps |
+|---|---|---|
+| `cg` and `cg_steps` | On supported positive-shift systems `cg` differentiates a converged local linear solve. `cg_steps` differentiates the exact iteration count including the start. | Transformed CG supports selected `torch.func` products with shared operator weights. Finite-step checkpointing requires reverse mode. See the separate CG rows above. |
+| [`solve(..., implicit=True)`](least-squares.md#planning-the-gradient) | Original damped least-squares minimizer. Data and supported full-precision encoding parameters include coil maps, sampling weights, dense Mix and eligible non-Cartesian points. Response solves carry mixed derivatives. | Native forward and reverse, no `torch.func`. Damping and discrete solver selection stay fixed. A selected factor precision or preconditioner can preclude an implicit solve. |
+| [`adaptive_cg(..., implicit=True)`](adaptive-cg.md#implicit-differentiation) | Original damped Cartesian SENSE equation in maps and data. Recursive checked responses support mixed products. | Native forward and reverse, no `torch.func`. Fixed sampling and damping. No derivative of BF16 rounding, correction policy or stopping. The image bound does not certify derivatives. |
+| [`gauss_newton_steps`](gauss-newton-steps.md) | Finite full updates and finite CG recurrences, including changes in the Jacobian and prior. | Native forward and reverse and selected `torch.func` mixed products without checkpointing. Use ordinary autograd reverse mode with checkpoints. |
+| [`implicit_echo_fit`](implicit-echo.md) | Checked stationary local branch with residual curvature. Includes mixed derivatives in data, prior, penalty and eligible acquisition parameters. | Native duals and reverse products, no `torch.func`. Requires a detached candidate. Encoded fits require full or fixed regular sampling with at most four aliases. |
+| [`plan_jacobian`](jacobian-precision.md) | Fixed-point snapshot for explicit JVP, real-adjoint VJP and Gauss–Newton products. | No AD through planning or replay. Rounding bounds exclude execution roundoff. No residual curvature in the normal product. |
+| [`elastic_equilibrium`](grid-finite-strain.md#derivative-coverage) | Stable local root for two finite-strain laws. Public tests cover reactions, twice reverse and both mixed orders. | Reverse and one `torch.func.jvp` level. No native duals or `vmap`. A branch change is outside the derivative. |
+
+The two echo fitting APIs accept unsmoothed MultiEcho and
+InversionMultiEcho, plus LookLocker and LookLockerT1 **without
+interpolation**. The latter accept a real float32 basis. Their nominal
+flip correction and scale are constants. Neither API establishes
+derivatives of interpolation-node selection. The older `gauss_newton`
+approximation still omits residual curvature. For reproducible checks
+see `test_adaptive_grad.py`, `test_precision_solve.py`,
+`test_looklocker_fits.py`, `test_implicit_echo.py`,
+`test_jacobian_precision.py` and `test_elastic_equilibrium_api.py`.
 
 ## Guarded first-order implementations
 

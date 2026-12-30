@@ -71,6 +71,7 @@ from ._linop import (
     Sampling,
 )
 from ._many_solve import solve_many
+from ._mechanics import elastic_equilibrium
 from ._misfit import Misfit
 from ._model import IRGNMBlock, SignalModel, gauss_newton, irgnm
 from ._nlop import NonlinearOperator, TorchFunction
@@ -179,6 +180,7 @@ __all__ = [
     "adaptive_cg",
     "cg_plan",
     "cg_steps",
+    "elastic_equilibrium",
     "LeastSquares",
     "solve",
     "solve_many",

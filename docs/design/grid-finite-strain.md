@@ -1,5 +1,89 @@
 # Finite strain on a CPU grid (#287)
 
+## Public CPU equilibrium
+
+`mr.elastic_equilibrium` solves for displacement on a fixed grid. Use a
+source build with the CPU libraries, a built `mrlang-opt`, LLVM 18 and
+`MRLANG_JIT=1` for the generated stencils. The call does not turn on the
+compiler or change the grid, material or requested accuracy. Disable CPU
+autocast during the solve and differentiation.
+
+This two-node bar fixes its first endpoint. Its second node carries the
+applied load. Both the support force and the displacement contribute to
+a scalar loss.
+
+```python
+import torch
+import mrlang as mr
+
+load = torch.tensor([[0.0, 0.1]], dtype=torch.float64, requires_grad=True)
+options = dict(
+    axes=(0,), spacing=(1.0,), boundary=("clamp",), scheme="forward",
+    shift=load.new_tensor(3.0), iters=6, cg_iters=10, tol=1e-10,
+    prescribed=torch.tensor([[True, False]]),
+    values=torch.zeros_like(load), return_reaction=True,
+)
+u, reaction = mr.elastic_equilibrium(
+    load, material="neo_hookean", lam=load.new_tensor(1.0),
+    mu=load.new_tensor(0.5), **options,
+)
+loss = u.square().sum() + reaction.square().sum()
+(g,) = torch.autograd.grad(loss, load, create_graph=True)
+(hv,) = torch.autograd.grad(g, load, torch.ones_like(load))
+
+# The same load and supports with a St Venant–Kirchhoff material
+v, support = mr.elastic_equilibrium(
+    load, material="stvk", stiffness=load.new_tensor([1.5]), **options,
+)
+```
+
+- Use one real float32 or float64 CPU load of shape `(d, *grid)`.
+  The d displacement components follow the order of `axes`, numbered
+  within the grid. Give one positive spacing and one boundary choice
+  (`"zero"`, `"periodic"` or `"clamp"`) per grid axis. Choose a forward,
+  backward or central difference. Boundary extension controls the stencil.
+  Prescribed values fix individual displacement components separately.
+- For `"neo_hookean"` supply nonnegative scalar or grid-shaped tensors
+  `lam` and `mu`. For `"stvk"` supply the upper triangle of the stiffness
+  matrix in row order, with positive strictly dominant diagonal. For
+  n = d(d+1)/2 strain channels the shape is `(n*(n+1)//2,)` or that
+  shape followed by the grid. In 2D the strain channels are
+  (E₁₁, E₂₂, √2 E₁₂) and stiffness order is (11, 12, 13, 22, 23, 33).
+  Only StVK accepts stress-free `eigenstrain` of shape `(n, *grid)`.
+- All real tensors match the load precision. Supply a positive scalar
+  tensor `shift`. Each free equation includes `shift * u`. Optional
+  `springs=(rate, anchor)` add `rate * (u - anchor)` to its left side.
+  Both fields match the load shape. Rates are nonnegative.
+- With a Boolean `prescribed` mask and `values` of the load shape,
+  `return_reaction=True` returns the force of the support on the body,
+  zero on free components. Otherwise the result is displacement alone.
+- `iters` and `cg_iters` cap full Newton steps and inner CG iterations.
+  The relative tolerance `tol` lies in [32 machine epsilons, 1).
+  Failure of the stability or convergence checks raises, including for
+  auxiliary solves in backward. A failed determinant test for the
+  neo-Hookean material also raises. The checks below describe the
+  local branch. Multiple equilibria can exist.
+
+### Derivative coverage
+
+| Argument or product | StVK | Neo-Hookean |
+|---|---|---|
+| Load, shift and tensor spacing | Implicit | Implicit |
+| Material | Packed stiffness and eigenstrain | Both Lamé parameters |
+| Prescribed values, spring rates and anchors | Implicit plus direct support terms | Same |
+| Displacement and reaction | Reverse, `torch.func.jvp`, twice reverse and both mixed orders | Same |
+| Initial displacement `x0` | Selects branch, no gradient | Same |
+| Axes, extension, scheme, support mask, iteration controls | Fixed | Fixed |
+| Raw forward duals, nested forward levels, `vmap` | Rejected | Rejected |
+
+The derivative is that of the local root at fixed support membership.
+The finite iteration path below has different semantics. Keep inputs
+unchanged through backward. `test_elastic_equilibrium_api.py` compares
+the public products with an independent scalar force and tangent for each
+material. The spatial energy tests below cover larger coupled systems.
+
+## Finite-strain building blocks
+
 The private helper `stvk(grid, u, lam, mu, direction=v)` in
 `mrlang._finite_strain` computes the St Venant–Kirchhoff energy, its
 displacement gradient and the action of its Hessian on v. Omitting v

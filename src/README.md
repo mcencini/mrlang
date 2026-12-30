@@ -135,6 +135,14 @@ newest level the processor runs is chosen when the libraries load.
 The FFT runtime of the AVX-512 level is the AVX2 build: DUCC0 gains nothing
 from AVX-512, and oneMKL picks its own instructions.
 
+## Nonlinear CPU mechanics
+
+[`mr.elastic_equilibrium`](../docs/design/grid-finite-strain.md#public-cpu-equilibrium)
+solves shifted St Venant–Kirchhoff and compressible neo-Hookean problems.
+It differentiates displacement and support reactions at a stable local
+equilibrium. This source-build path needs the CPU stencil compiler and
+`MRLANG_JIT=1`.
+
 ## The CPU FFT library
 
 CPU FFTs, in compiled operators and inside FINUFFT, run on the fastest library
