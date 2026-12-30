@@ -99,11 +99,20 @@ sizes, so it can exceed a cap that admits the primal. Nonconvergence
 raises even for the primal in implicit mode. Statistics describe only
 the original solve. Keep the encoding fixed through all derivatives.
 
-For radial data use a single unbatched direct NUFFT with
-`toeplitz=False`. Fixed sample weights are supported. The backward
-solve uses the paired adjoint and the same damping. Replacing or writing
-the trajectory or internal sample weights invalidates a tuned plan and
-any outstanding backward pass.
+For radial data use an unbatched direct NUFFT or a direct SENSE
+encoding with a shared trajectory and fixed full-precision coil maps.
+
+```python
+# maps has shape (coils, height, width), traj has shape (spokes, samples, 2)
+A = mr.NUFFT(traj, maps.shape, toeplitz=False) @ mr.Coils(maps, maps.shape[1:])
+plan = mr.tune_least_squares(A, data.detach(), damp=0.8, cotangent=image_grad.detach())
+image = plan.solve(data).x
+```
+
+Fixed sample weights are supported. The backward solve uses the paired
+adjoint and the same damping. Replacing or writing the trajectory, coil
+maps or internal sample weights invalidates a tuned plan and any
+outstanding backward pass. Arbitrary transform batches are excluded.
 
 Supported interfaces are PyTorch autograd and forward AD. Trainable
 weights, trajectory derivatives, torch.func transforms and derivatives of
