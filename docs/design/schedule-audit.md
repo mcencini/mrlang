@@ -346,3 +346,19 @@ in the estimate and seven in the profile. A hypothetical additional
 from 513 to 1,792. The test checks the endpoints and their neighbors.
 Keep the charge unknown pending a driver query, and keep measured
 residency distinct from the estimate. No new device measurement was made.
+
+### Which trial supplied a remembered choice (#412 S1)
+
+A measured pick gets a fresh `trial_id` after timing. The saved winner
+and the trace of the measurement carry the same ID. In
+`_composed.told(op, device)`, `origin.wisdom_key` locates the winner in
+the wisdom file and `origin.trial_id` identifies that measurement even
+when two trials overwrite the same key in one second. A cache hit reports
+the same origin but leaves `trial_ms` empty. The plan must still fit the
+current budget. A rejected cached plan does not supply the new origin.
+
+An older winner has a null trial ID. A formula or forced decision with
+no trial has a null origin. Archive the wisdom file with the trace to
+retain the original times. When auditing a new winner with
+`bench.schedule_trace.trace`, carry the ID in the evaluation identity.
+A different trial of the same case cannot supply the evaluation.
