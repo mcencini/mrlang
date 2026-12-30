@@ -1228,3 +1228,53 @@ def test_what_kernels_work_in_by_themselves_is_read_after_a_run(monkeypatch):
     assert _composed._own_of(parts, A, HOST) == 40 and len(ran) == 2
     monkeypatch.setattr(_choices, "example", lambda *of: None)  # no room for a trial
     assert _composed._own_of(parts, A, HOST) == 0
+
+
+def test_a_trial_leaves_what_the_way_it_took_runs_with(monkeypatch):
+    """Not what the others needed: 270 MiB of written-out weights for ten volumes at
+    192^3 on an A40, whose kernels had lost."""
+    n = (12, 24, 32)
+    maps = torch.randn(3, *n, dtype=torch.complex64)
+    lines = (torch.rand(5, *n[:2], 1) < 0.4).float()
+    x = torch.randn(5, *n, dtype=torch.complex64)
+
+    def made():
+        C = mr.Coils(maps[:, None], (5, *n))
+        F = mr.FFT(C.oshape, axes=(2, 3, 4))
+        return (mr.Sampling(lines, F.oshape) @ F @ C).N
+
+    def kept(op) -> int:
+        """The bytes that what it is made of keeps."""
+        held = {}
+        for now, _ in _composed._keepers(op):
+            for t in _composed._arrays(now, "cpu"):
+                held[t.untyped_storage().data_ptr()] = t.untyped_storage().nbytes()
+        return sum(held.values())
+
+    took = []
+
+    def pick(what, case, costs, runs, *_, **__):
+        if what != "passes":
+            return next(iter(costs))
+        for run in runs().values():
+            run()
+        took[:] = costs
+        return name if name in costs else next(iter(costs))
+
+    monkeypatch.setattr(_choices, "pick", pick)
+    monkeypatch.setattr(_choices, "tries", lambda: True)
+    name = _composed.PARTS
+    want = made()(x)
+    more = 0
+    for name in list(took):
+        op, alone = made(), made()
+        assert (op(x) - want).norm() < 1e-5 * want.norm()
+        _composed.force(alone, HOST, name)
+        alone(x)
+        assert kept(op) <= kept(alone), name
+        with monkeypatch.context() as m:
+            m.setattr(_composed, "_leave", lambda *_: None)
+            (op := made())(x)
+            more += kept(op) > kept(alone)
+        assert (op(x) - want).norm() < 1e-5 * want.norm()
+    assert more and _composed.PARTS in took
