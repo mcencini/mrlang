@@ -220,6 +220,34 @@ acquisition distribution changes. A replay that misses the target raises
 and never silently changes methods. Existing auto and pinned calls have
 no tuning overhead.
 
+### Saving a choice across processes
+
+Save the numerical settings as JSON, then reconstruct the same fixed
+CPU encoding in the receiving process. Loading does no timing.
+
+```python
+import json
+
+plan = mr.tune_least_squares(A, data, damp=0.5, rounds=5)
+saved = json.dumps(plan.export(), allow_nan=False)
+restored = mr.load_least_squares_plan(A, json.loads(saved))
+result = restored.solve(next_data)
+```
+
+Use trusted, unmodified settings. Version 1 records the method, damping,
+tolerance, iteration limit, check interval, state cap, derivative mode,
+CPU thread count and explicit memory budget. The encoding signature
+includes factor order, shapes, adjoint directions, transform settings
+and content digests of the source tensors. Export and load read the
+weights once and may copy noncontiguous sources. Subsequent solves use
+the usual tensor identity and version checks.
+
+The caller supplies the operator and data. The file contains neither
+their values nor calibration timings. Keep the same implementation and
+CPU settings. A different machine may run the pinned algorithm at a
+different speed or round differently. The policy pins solver choices,
+without pinning low-level kernels or promising bitwise agreement.
+
 ### CPU timing check
 
 Run `PYTHONPATH=src python src/tests/bench_least_squares_tune.py` with
