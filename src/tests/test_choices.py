@@ -383,6 +383,27 @@ def test_a_trial_on_a_card_counts_what_the_host_does_before_a_launch(monkeypatch
     assert took["kernels"] < took["passes"]
 
 
+def test_one_late_call_does_not_lose_the_fastest_of_many(monkeypatch):
+    """Of many ways each gets a short first look.  Here the call that it times is late
+    for the fastest: 0.45 ms for 0.15 on an A40, once in two starts."""
+    now, calls = [0.0], {}
+
+    def way(name, ms, late=0.0):
+        def run():
+            calls[name] = calls.get(name, 0) + 1
+            now[0] += 1e-3 * (ms + (late if calls[name] == 3 else 0.0))
+
+        return run
+
+    clock = types.SimpleNamespace(perf_counter=lambda: now[0])
+    monkeypatch.setattr(_choices, "time", clock)
+    monkeypatch.setattr(_choices, "_give_back", lambda device: 0)
+    ways = {str(n): way(str(n), 0.2 + 0.01 * n) for n in range(_choices.MANY + 1)}
+    ways["best"] = way("best", 0.15, late=0.3)
+    took, timed = _choices._in_turns(ways, list(ways), HOST, lambda: 0.0)
+    assert min(took, key=took.get) == "best" and "best" in timed
+
+
 def test_a_card_times_the_best_of_two_manners_and_the_way_by_the_rules():
     costs = {"a / planes 1": 9.0, "a / planes 4": 3.0, "b / planes 4": 4.0}
     costs |= {"b / launches 2": 6.0, "b / images": 7.0}
@@ -1070,6 +1091,30 @@ def test_a_way_that_the_limit_holds_back_has_the_kernels_read():
     assert not held_back(20, 40)  # there is no room for either
     assert not held_back(50, 60)  # b is within the limit, c is not let in
     assert not held_back(90, 100)
+
+
+def test_a_trial_on_a_card_runs_each_way_as_a_call_does(monkeypatch):
+    A = mr.Sense(torch.randn(2, 16, 24, dtype=torch.complex64), mask=torch.ones(16, 24))
+    x = torch.randn(16, 24, dtype=torch.complex64)
+    y, kept = A(x), dict(A._kept)
+    ways = _composed.ways(A, HOST, lacking=False)
+    went = []
+    for name in ("launch_of", "_apply_native"):
+        given = getattr(_composed.Composed, name)
+        monkeypatch.setattr(
+            _composed.Composed,
+            name,
+            lambda way, *of, given=given, **k: went.append(way) or given(way, *of, **k),
+        )
+    for way in (*ways.values(), None):
+        run = _composed._called(A, HOST, way)
+        went.clear()
+        for _ in range(2):  # as new, and by what the first run kept
+            assert (run(x) - y).norm() < 1e-5 * y.norm()
+        assert went if way is not None else True
+        assert all(w is way for w in went) or way is None
+    assert A._kept.keys() == kept.keys()  # what it keeps is as it was
+    assert all(A._kept[k] is kept[k] for k in kept)
 
 
 def test_what_kernels_work_in_by_themselves_is_read_after_a_run(monkeypatch):
