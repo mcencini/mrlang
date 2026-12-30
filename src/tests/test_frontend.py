@@ -4986,3 +4986,30 @@ def test_maps_in_double_and_an_image_in_single_are_told_apart(monkeypatch):
     for op in (A, A.H, A.N):
         with pytest.raises(mr.MissingKernel, match="maps.to"):
             op(torch.ones(op.ishape, dtype=torch.complex64))
+
+
+@pytest.mark.parametrize("way", ["there", "back", "normal"])
+@pytest.mark.parametrize("threads", [1, 4])
+def test_coils_of_rows_within_a_budget(way, threads, tmp_path, monkeypatch):
+    """A transform along one axis alone has passes and no kernel of its own, which
+    the trial of the ways through it has to know."""
+    from mrlang import _wisdom
+
+    monkeypatch.setenv("MRLANG_WISDOM", str(tmp_path / "w.json"))
+    monkeypatch.setattr(_wisdom, "_ON", None)
+    monkeypatch.setattr(_wisdom, "_KNOWN", None)
+    shape, g = (8, 64, 32), torch.Generator().manual_seed(8)
+    noise = lambda *s: torch.randn(s, dtype=torch.complex64, generator=g)  # noqa: E731
+    acquired = mr.Diagonal((torch.rand(32, generator=g) < 0.5).float(), shape)
+    A = acquired @ mr.FFT(shape, (2,)) @ mr.Coils(noise(*shape), shape[1:])
+    op = {"there": A, "back": A.H, "normal": A.H @ A}[way]
+    x = noise(*op.ishape)
+    before = torch.get_num_threads()
+    torch.set_num_threads(threads)
+    try:
+        want = op(x)
+        with mr.memory(budget=3 * 64 * 32 * 8):
+            got = op(x)
+    finally:
+        torch.set_num_threads(before)
+    assert (got - want).norm() < 1e-6 * want.norm()
