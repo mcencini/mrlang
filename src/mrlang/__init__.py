@@ -72,7 +72,7 @@ from ._nlop import NonlinearOperator, TorchFunction
 from ._nufft import NUFFT
 from ._partial_fourier import RealImage
 from ._pocs import POCSBlock, pocs
-from ._precond import Circulant, Voxelwise
+from ._precond import Circulant, Voxelwise, cg_plan
 from ._pridu import PRIDUBlock, pridu
 from ._priors import Wavelet, low_rank_threshold
 from ._pulse import play_pulse, spinors
@@ -165,6 +165,7 @@ __all__ = [
     "jit_compile_count",
     "threads_attached",
     "cg",
+    "cg_plan",
     "cg_steps",
     "least_squares",
     "tune_least_squares",
