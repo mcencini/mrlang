@@ -346,9 +346,11 @@ class Covariance:
         return self.variance(name).clamp(min=0).sqrt()
 
     def correlation(self, a, b) -> torch.Tensor:
-        """Zero where one of the two has no noise."""
-        size = self.std(a) * self.std(b)
-        return torch.where(size > 0, self.between(a, b) / size, 0)
+        """Zero for finite zero noise; NaN for undefined covariance or variance."""
+        va, vb, cov = self.variance(a), self.variance(b), self.between(a, b)
+        size = va.clamp(min=0).sqrt() * vb.clamp(min=0).sqrt()
+        valid = va.isfinite() & vb.isfinite() & cov.isfinite()
+        return torch.where(valid, torch.where(size > 0, cov / size, 0), torch.nan)
 
 
 class _Outputs:

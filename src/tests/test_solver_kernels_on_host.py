@@ -124,6 +124,58 @@ def test_sums_with_a_second_result(card, monkeypatch, prior):
     assert rel(card(solve), want) < 2e-6 and rel(want, b) > 0.1
 
 
+@pytest.mark.parametrize("prior", ["TotalVariation", "TotalGeneralizedVariation"])
+@pytest.mark.parametrize("held", ["whole", "in halves"])
+@pytest.mark.parametrize(
+    "size", [(35, 17, 70), (2, 33, 9, 64), (3, 1, 5), (3, 70, 130)]
+)
+def test_a_turn_in_one_sweep(card, library, monkeypatch, size, held, prior):
+    """Blocks whose neighbours are other blocks, along every axis and around the end."""
+    b, start = cplx(*size, seed=4), cplx(*size, seed=6)
+    weights = cplx(*size, seed=5).real.abs() + 0.5
+    axes = (-2, -1) if size[-1] == 130 else (-3, -2, -1)  # of slices
+    how = {}
+    if prior == "TotalVariation" and len(size) == 3:
+        how["where"] = torch.rand(size, generator=torch.Generator().manual_seed(4))
+
+    def solve():  # with a plan of its own
+        near = getattr(P, prior)(axes, 0.05, **how)
+        return mr.pridu(mr.Diagonal(weights), b, near, step=0.5, iters=5, x0=start)
+
+    monkeypatch.setattr(_tape, "_HALVED", 0 if held == "in halves" else 1 << 40)
+    want = solve()
+    monkeypatch.setattr(_tape, "_on_card", lambda device: True)
+    widest = card_on_host.ctypes.c_int.in_dll(library, "card_widest")
+    widest.value = 0
+    assert rel(card(solve), want) < 2e-6 and rel(want, b) > 0.05
+    if len(axes) == 3:
+        assert widest.value == 512  # threads of a block, which other passes do not have
+
+
+@pytest.mark.parametrize("prior", ["TotalVariation", "TotalGeneralizedVariation"])
+def test_a_gradients_turn_in_one_sweep(card, library, monkeypatch, prior):
+    size, turns = (35, 17, 70), []
+    b, y = cplx(*size, seed=4), cplx(*size, seed=6)
+    weights = cplx(*size, seed=5).real.abs() + 0.5
+    widest = card_on_host.ctypes.c_int.in_dll(library, "card_widest")
+
+    def solve():
+        near = getattr(P, prior)((-3, -2, -1), 0.05)
+        given = b.clone().requires_grad_()
+        with torch.enable_grad():
+            x = mr.pridu(mr.Diagonal(weights), given, near, step=0.5, iters=5)
+            widest.value = 0
+            (x.conj() * y).real.sum().backward()
+        turns.append(widest.value)
+        return given.grad
+
+    monkeypatch.setattr(_tape, "_HALVED", 0)
+    want = solve()
+    monkeypatch.setattr(_tape, "_on_card", lambda device: True)
+    assert rel(card(solve), want) < 1e-4 and rel(want, y) > 0.05
+    assert turns == [0, 512]
+
+
 def smooth(prior, size):
     axes = tuple(range(-len(size), 0))
     if prior == "each direction":

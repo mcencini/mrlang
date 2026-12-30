@@ -196,6 +196,8 @@ class Sampled(LinearOperator):
     _native = True
     toeplitz = True
 
+    _learns = "weights", "basis"
+
     def __init__(
         self,
         positions: torch.Tensor,

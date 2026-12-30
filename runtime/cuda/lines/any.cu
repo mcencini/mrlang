@@ -4112,7 +4112,6 @@ struct Any {
 			made->back = std::vector<Chain>();
 		}
 
-
 		if ((nullptr != slot) && (nullptr == kept) && slot->found.compare_exchange_strong(kept, made.get(), std::memory_order_acq_rel))
 			return made.release();
 

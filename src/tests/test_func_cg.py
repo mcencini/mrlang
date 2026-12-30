@@ -26,9 +26,10 @@ def test_func_cg(kind, real):
                 n = system(m, kind, dense)
             if dense:
                 K = n + s * torch.eye(r.numel(), dtype=n.dtype)
-                return torch.linalg.solve(
-                    K.to(m.dtype), r.flatten().to(m.dtype)
-                ).reshape_as(r)
+                # Not `linalg.solve`: PyTorch 2.14 has its gradient over a jvp wrong.
+                return (torch.linalg.inv(K.to(m.dtype)) @ r.flatten().to(m.dtype)).view(
+                    r.shape
+                )
             return mr.cg(n, r, lam=s, iters=80, tol=1e-7, check=1)
 
         def loss(*v):

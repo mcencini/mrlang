@@ -28,6 +28,18 @@ def face_diffusion(
     The boundary on each grid axis is periodic or closed. A missing
     endpoint closes the entire face. Only the mask is nondifferentiable.
     """
+    grid, active, enabled, w = _faces(field, weights, axes, spacing, boundary, active)
+    # Omit invalid data before arithmetic. Multiplying by zero would
+    # propagate NaNs from inactive voxels and closed-face coefficients.
+    clean = torch.where(active, field, 0)
+    g = torch.where(enabled, grid.gradient(clean), 0)
+    if cubic:
+        w = w + (g.conj() * g).real
+    result = grid.gradient(w * g, adjoint=True)
+    return torch.where(active, result, 0)
+
+
+def _faces(field, weights, axes, spacing, boundary, active):
     if field.device.type != "cpu" or field.layout != torch.strided or not field.numel():
         raise ValueError("expected a nonempty strided CPU field")
     if len(boundary) != field.ndim or any(
@@ -68,12 +80,50 @@ def face_diffusion(
             connected.select(a, -1).fill_(False)
         faces.append(connected)
     enabled = torch.stack(faces)
-    # Omit invalid data before arithmetic. Multiplying by zero would
-    # propagate NaNs from inactive voxels and closed-face coefficients.
-    clean = torch.where(active, field, 0)
-    g = torch.where(enabled, grid.gradient(clean), 0)
-    w = torch.where(enabled, weights, 0)
-    if cubic:
-        w = w + (g.conj() * g).real
-    result = grid.gradient(w * g, adjoint=True)
-    return torch.where(active, result, 0)
+    return grid, active, enabled, torch.where(enabled, weights, 0)
+
+
+def _diffusion(grid, x, weights):
+    return grid.gradient(weights * grid.gradient(x), adjoint=True)
+
+
+def face_equilibrium(
+    load: torch.Tensor,
+    weights: torch.Tensor,
+    *,
+    axes: Sequence[int],
+    spacing: Sequence[float] | torch.Tensor,
+    boundary: Sequence[str],
+    shift: torch.Tensor,
+    iters: int,
+    tol: float,
+    prescribed: torch.Tensor | None = None,
+    values: torch.Tensor | None = None,
+    active: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Solve (D.H W D + shift I)u = masked load with zero inactive response.
+
+    The mask is fixed. Conductivities on enabled faces must be finite and
+    nonnegative. Derivatives target the linear equilibrium, with convergence
+    checked on the primal, tangent and adjoint solves. Optional prescribed
+    sites remain connected but take fixed Dirichlet data from values.
+    """
+    from . import _grid_equilibrium
+    from ._differences import _AllValid
+
+    _grid_equilibrium.check(load, shift, iters, tol)
+    grid, active, _, w = _faces(load, weights, axes, spacing, boundary, active)
+    if not bool(_AllValid.apply(torch.isfinite(w) & (w >= 0))):
+        raise ValueError("need finite nonnegative conductivities on active faces")
+    return _grid_equilibrium.solve(
+        grid,
+        load,
+        (w,),
+        _diffusion,
+        shift,
+        iters,
+        tol,
+        prescribed=prescribed,
+        values=values,
+        active=active,
+    )

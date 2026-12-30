@@ -926,6 +926,25 @@ def whole(split: Split | Passes, device: torch.device) -> bool:
     return choose(split, device).whole
 
 
+def stands(splits, device: torch.device) -> float | None:
+    """For how many seconds all of ``splits`` run in one go without another look,
+    outside a solve and with the settings of now; None where one does not."""
+    if not all(whole(split, device) for split in splits):
+        return None
+    if _SOLVE.get() is not None:
+        return 0.0
+    now, seconds = time.monotonic(), math.inf
+    for split in splits:
+        if type(split) is not Passes:
+            kept = split.cache.get(_kept_key(_device(device), _SETTINGS.get(), True, 0))
+            seconds = min(seconds, 0.0 if kept is None else kept[0] + RECHECK - now)
+    return seconds
+
+
+def _kept_key(input_device: torch.device, s: Settings, lock: bool, state: int):
+    return "choice", input_device, s, lock, state
+
+
 def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choice:
     s = _SETTINGS.get()
     input_device = _device(input_device)
@@ -946,7 +965,7 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
         # seven times its own 0.3 ms.  A loop of applications reuses it; a
         # card that fills up meanwhile is seen at the next look.
         state = 0 if solve is None else solve.state
-        kept_key = ("choice", input_device, s, lock, state)
+        kept_key = _kept_key(input_device, s, lock, state)
         kept = split.cache.get(kept_key)
         now = time.monotonic()
         if kept is not None and now - kept[0] < RECHECK:

@@ -28,6 +28,7 @@ def shifted(
     """
     if type(encoding) is not Mix:  # noqa: E721
         raise TypeError("expected a Mix encoding")
+    encoding._renew()
     if (
         encoding.packed
         or encoding.places is not None

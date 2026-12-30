@@ -1052,6 +1052,61 @@ def test_passes_that_a_thread_takes_together(seed, longest, library, monkeypatch
     assert _checked(seed, library[0], monkeypatch, longest) is None
 
 
+def test_concurrent_first_use_of_joined_passes(library, monkeypatch, one_thread):
+    """Callers share the plan and weights, with their own inputs and destinations.
+    Check the first and next use for both fused and separate matrix passes."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    lib, many, _ = library
+    if many == 40:
+        pytest.skip("the processor joins transforms")
+    monkeypatch.setattr(_composed, "_library", lambda device: _composed._entries(lib))
+    grid = (8, 12, 16)
+    g = torch.Generator().manual_seed(641)
+    rand = functools.partial(torch.randn, dtype=torch.complex64, generator=g)
+    maps = rand(6, 1, *grid)
+    shape = (3, *grid)
+    C = mr.Coils(maps, shape)
+    F = FFT(C.oshape, (2, 3, 4), centered=False)
+    m = rand(3, 3, *grid)
+    m = (m + m.transpose(0, 1).conj()) / 2
+    w = torch.stack([m[i, j] for j in range(3) for i in range(j + 1)])
+    H = mr.Mix(w, C.oshape, 1, packed=True)
+    op = _Compose([C.H, F.H, H, F, C], simple=True)
+    ways = _composed.ways(op, torch.device("cpu"), lacking=False)
+    assert any(" inner " in name for name in ways)
+    assert any(" matrix=" in name for name in ways)
+    workers = 4
+    args = []
+    for _ in range(workers):
+        x, start = rand(shape), rand(shape)
+        want = x.cdouble()
+        for factor in reversed(op._factors()):
+            want = applied(factor, want)
+        args.append((x, start, want))
+
+    ready = Barrier(workers, timeout=30)
+
+    def call(plan, x, start, want, add):
+        src, dst = x.clone(), start.clone()
+        ready.wait()
+        got = plan._apply_native(src, dst, add=add)
+        assert torch.equal(src, x)
+        error = got - want - (start if add else 0)
+        assert error.abs().max() < 3e-5 * want.abs().max()
+
+    with ThreadPoolExecutor(workers, initializer=torch.init_num_threads) as pool:
+        for plan in ways.values():
+            for turn in range(2):
+                calls = [
+                    pool.submit(call, plan, *arg, (i + turn) % 2 == 0)
+                    for i, arg in enumerate(args)
+                ]
+                for job in calls:
+                    job.result()
+
+
 @pytest.mark.parametrize("some", range(4))
 def test_random_products_of_odd_lengths(some, library, monkeypatch):
     lib, most, longest = library

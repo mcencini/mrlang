@@ -117,3 +117,81 @@ Two simultaneous forward levels are unsupported. The tested mixed
 products use reverse-over-reverse and forward-over-reverse.
 `test_elastic_equilibrium.py` compares them to a direct complex128 solve
 of the independently differentiated full strain energy.
+
+## Equilibrium with isotropic moduli
+
+Use `isotropic_equilibrium(grid, load, lam, mu, shift=s, iters=60,
+tol=5e-6)` for the isotropic law. Each Lamé parameter is a scalar
+or spatial float32 tensor. This path shares the implicit solver,
+residual checks and shift requirements above. It evaluates stress
+directly from the two parameters, without expanding an anisotropic
+matrix.
+
+In d dimensions the material acts by 2μ on trace-free strains and
+by dλ + 2μ on multiples of the identity. Both values must be finite
+and nonnegative at every site. Zero is admissible because the shift
+is strictly positive. For example, λ = 3 and μ = 0.75 give stable
+three-dimensional elasticity. Each normal-strain row has diagonal
+4.5 and off-diagonal sum 6, outside the generic dominance check.
+
+`test_isotropic_equilibrium.py` compares the solution and joint
+derivatives in load, both moduli, spacing and shift with a dense
+complex128 solve from the full strain energy.
+
+## Prescribed displacement components
+
+Both implicit equilibrium functions accept `prescribed` and `values`.
+Use a fixed boolean mask with one entry per displacement component
+and site, with channels in `grid.axes` order. For example, to constrain
+only the first displacement component along the first row of a 2D grid,
+
+```python
+fixed = torch.zeros_like(load, dtype=torch.bool)
+fixed[0, 0, :] = True
+u = isotropic_equilibrium(grid, load, lam, mu, prescribed=fixed,
+                          values=displacement, shift=s, iters=60, tol=5e-6)
+```
+
+The complex64 displacement data must match the load shape. Only data
+on fixed components and loads on free components enter the solution.
+A grid-only mask cannot silently constrain every channel. The stencil
+boundary rules stay in force.
+
+Write K for the stiffness, d for the prescribed field extended by zero,
+and P for the free-component projection. The same lifting used for
+[face diffusion](face-flux.md) solves
+
+    (P K P + s I) z = P (load − K d),    u = d + P z.
+
+The residual check applies to this projected system. It allows support
+reactions on prescribed components. The shift must still be positive.
+The data d are differentiable through the applied stiffness and through
+the returned displacement. The mask is fixed.
+
+`test_prescribed_displacement.py` obtains K from the Hessian of an
+independent strain energy and imposes the component constraints with
+Lagrange multipliers. It compares displacements, joint gradients and
+Hessian-vector products against that complex128 saddle-point solve
+for both constitutive laws.
+
+### Support reactions
+
+With a prescribed component mask, request `return_reaction=True` to get
+`(u, reaction)`. The reaction is the force the support applies to the
+body under the shifted model. Write R for the restriction to prescribed
+components. The full-grid output equals
+
+    reaction = Rᴴ R ((K + s I) u − load).
+
+Free entries are exactly zero. The result includes the shift term,
+which matters if the shift represents a numerical regularizer.
+It takes one extra stiffness application. The displacement alone
+ignores loads on prescribed components, while computing reactions
+requires finite loads everywhere. Changing a prescribed load by δ
+leaves u unchanged and changes the corresponding reaction by −δ.
+
+The test imposes R u = R d with a Lagrange multiplier λ in the
+independent system (K + s I) u + Rᴴ λ = load. It compares reactions
+against −Rᴴ λ, then compares joint gradients and Hessian-vector
+products of a reaction loss in loads, prescribed values, material
+coefficients, spacing and shift. The mask remains fixed.

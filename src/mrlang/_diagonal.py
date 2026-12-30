@@ -22,6 +22,7 @@ def shifted(
     """
     if type(encoding) not in (Diagonal, Sampling, Multiply, Coils):
         raise TypeError("expected a diagonal or coil encoding")
+    encoding._renew()
     coils = isinstance(encoding, Coils)
     shape = encoding.oshape[1:] if coils else encoding.oshape
     if shape != encoding.ishape:

@@ -50,6 +50,7 @@ class LeastSquaresPlan:
     trials: tuple[Trial, ...]
     tuning_ns: int
     baseline: Trial
+    sample_indices: tuple[int, ...]
     damp: float
     tol: float
     iters: int
@@ -98,9 +99,9 @@ class LeastSquaresPlan:
             or self.budget != _stream.given_budget()
         ):
             raise RuntimeError("retune after changing CPU threads or the memory budget")
-        _check_bindings(self._encoding, self._sources)
         if _layout._written(self._encoding._factors()) != self._versions:
             raise RuntimeError("retune after changing the encoding weights")
+        _check_bindings(self._encoding, self._sources)
         result = least_squares(
             self._encoding,
             b,
@@ -195,11 +196,15 @@ def tune_least_squares(
     """Time complete solves once for repeated fixed-encoding CPU acquisitions.
 
     One warmup then 3 to 31 shuffled rounds. Every solve must converge
-    on the representative data. With check="auto", also time alternative
+    on the representative data. Pass a list or tuple of up to rounds
+    acquisitions to cycle through them in order, one per timed round.
+    The first also supplies the warmup. Each method sees the same data
+    in a round. Supply one cotangent for all or a matching sequence.
+    With check="auto", also time alternative
     residual check intervals based on the warmup iteration count.
     Supply a representative image cotangent to measure both solves for
-    implicit data gradients. This requires positive damping, a local or
-    Cartesian encoding and allow_normal=False. Calibration inputs must be
+    implicit data gradients. This requires positive damping, a local,
+    Cartesian or direct NUFFT encoding and allow_normal=False. Inputs must be
     untracked. Replay accepts tracked data only with this option. Keep A
     fixed and use plan.solve(new_data) under the same thread and memory
     settings. The cap covers solver vectors, excluding operator workspace.
@@ -207,7 +212,13 @@ def tune_least_squares(
     if not isinstance(rounds, int) or isinstance(rounds, bool) or not 3 <= rounds <= 31:
         raise ValueError("need 3 to 31 timing rounds")
     start = perf_counter_ns()
-    _validate(a, b, False)
+    data = tuple(b) if isinstance(b, tuple | list) else (b,)
+    if not 1 <= len(data) <= rounds:
+        raise ValueError("need between one and rounds representative acquisitions")
+    for sample in data:
+        _validate(a, sample, False)
+    b = data[0]
+    indices = tuple(i % len(data) for i in range(rounds))
     adaptive = isinstance(check, str) and check == "auto"
     if adaptive:
         check = 5
@@ -217,7 +228,14 @@ def tune_least_squares(
         if allow_normal:
             raise ValueError("cotangent requires allow_normal=False")
         _validate(a, b, True)
-        _validate(a.H, cotangent, False)
+        if isinstance(cotangent, tuple | list):
+            gradients = tuple(cotangent)
+            if len(gradients) != len(data):
+                raise ValueError("need one cotangent per representative acquisition")
+        else:
+            gradients = (cotangent,) * len(data)
+        for gradient in gradients:
+            _validate(a.H, gradient, False)
     bindings = _bindings(a)
     versions = _layout._written(a._factors())
     if versions is None:
@@ -230,6 +248,7 @@ def tune_least_squares(
     rejected = {(name, check): reason for name, reason in rejected.items()}
     rng = random.Random(259)
     for turn in range(rounds + 1):
+        index = indices[turn - 1] if turn else 0
         pending = rng.sample(list(samples), len(samples))
         for key in pending:
             method, interval = key
@@ -246,13 +265,13 @@ def tune_least_squares(
             phase = "primal"
             before = perf_counter_ns()
             try:
-                steps, relative = _sample(a, b, options)
+                steps, relative = _sample(a, data[index], options)
                 reverse = None
                 if implicit:
                     phase = "adjoint"
-                    reverse = _sample(a.H, cotangent, options)
+                    reverse = _sample(a.H, gradients[index], options)
             except FloatingPointError as error:
-                rejected[key] = f"{phase}: {error}"
+                rejected[key] = f"{phase} on sample {index}: {error}"
                 continue
             elapsed = perf_counter_ns() - before
             if turn:
@@ -288,9 +307,9 @@ def tune_least_squares(
     valid = [t for t in trials if t.rejection is None]
     if not valid:
         raise RuntimeError(f"no converged least-squares method: {rejected}")
-    _check_bindings(a, bindings)
     if _layout._written(a._factors()) != versions:
         raise RuntimeError("encoding weights changed during tuning")
+    _check_bindings(a, bindings)
     best, reason = _pick(valid, baseline, check)
     structural = next(t for t in trials if t.method == baseline and t.check == check)
     return LeastSquaresPlan(
@@ -299,6 +318,7 @@ def tune_least_squares(
         trials,
         perf_counter_ns() - start,
         structural,
+        indices,
         damp,
         tol,
         iters,

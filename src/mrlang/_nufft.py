@@ -1231,6 +1231,18 @@ class NUFFT(LinearOperator):
             root = root * self.weights * math.sqrt(math.prod(self.spatial))
         return self._weighted(root).N
 
+    #: ``weights`` are what was given times a number: ``_restated``.
+    _learns = "traj", "", "basis"
+
+    def _restated(self) -> None:
+        given = self.__dict__.get("_live", (None, None))[1]
+        if given is not None:
+            scale = 1.0 / math.sqrt(math.prod(self.spatial))
+            now = given.detach().to(self.weights.dtype).expand(self.weights.shape)
+            self.weights.data = (now * scale).contiguous()
+        with outside_transforms():
+            self._points = type(self._points)(self.traj, *self._points.given[1:])
+
     def _weighted(self, weights: torch.Tensor, shape=None, basis=None) -> NUFFT:
         """The same transform with other weights, and another basis for ``shape``."""
         return NUFFT(

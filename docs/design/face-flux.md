@@ -60,3 +60,51 @@ Dᵥ Dᵤ (∇L) still raises. With the reverse transform innermost, the
 custom function cannot read the inner dual, and an unguarded call can
 return a spurious zero. Combining two JVPs with multiple active reverse
 transforms also raises. These checks use the PyTorch transform stack.
+
+## Masked linear equilibrium
+
+The private `_face_flux.face_equilibrium` solves
+`(D.H W D + shift I) u = where(active, load, 0)` by matrix-free CPU CG.
+The mask stays fixed. Zeroing all incident face conductivities decouples
+inactive sites. Keeping the positive shift there gives a unique zero
+response. Disabled data may contain NaNs. Enabled face conductivities
+must be finite and nonnegative. An enabled face at zero conductivity
+can still have a nonzero derivative with respect to its conductivity.
+
+This linear solve accepts a complex64 load, float32 conductivities
+and a positive normal-range scalar float32 tensor shift. Spacing can
+also be trainable. The same implicit rule as elastic equilibrium
+checks convergence for the primal and derivative solves. Supply a
+positive iteration cap and a relative tolerance in [32 float32 eps, 1).
+One forward differentiation level is supported. The cubic action
+above requires a separate nonlinear solver.
+
+`test_face_equilibrium.py` compares the solution, gradients and joint
+Hessian-vector product with a complex128 dense solve built by applying
+an independent gather to basis vectors. It covers shared and spatial
+weights, a mixed periodic and closed boundary, and inactive sites.
+
+### Prescribed grid values
+
+For Dirichlet data, pass `prescribed` (a boolean subset of `active`) and
+`values` (a complex64 field matching the load). These are grid-site
+constraints, with no extrapolation to ghost points. An inactive site
+closes its incident faces. A prescribed site stays connected, so its
+value can drive a flux into adjacent free sites. Only values on prescribed
+sites and loads on free sites are used. Both masks are fixed.
+
+Let K = Dᴴ W D, P project onto free sites, and d contain the prescribed
+values with zeros elsewhere. The solver returns d + Pz where
+
+    (P K P + shift I) z = P (load − K d).
+
+Both projections preserve symmetry and the shift keeps the full system
+positive definite. The right side needs no shift correction because
+P d = 0. The relative residual check applies to this lifted system.
+Derivatives include the dependence of K d on conductivity, spacing and
+data, and the direct dependence on d in the returned field.
+
+The CPU test independently assembles the free rows, eliminates prescribed
+columns and compares a complex128 dense solve and joint first and second
+derivatives. It also checks a fully prescribed domain and rejects
+prescribed sites outside the active mask.

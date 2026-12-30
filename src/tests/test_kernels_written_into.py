@@ -118,8 +118,10 @@ def test_as_an_operator_made_anew(image, made, what):
     _written(C, what)
     B = MADE[made](_anew(C), shape)
     for name, use in uses.items():
+        # A solve makes more of rounding, which depends on the way a call takes.
+        most = 1e-5 if name in ("cg", "fista") else 1e-6
         for _ in range(2):
-            assert _off(use(A, x), use(B, x)) < 1e-6, name
+            assert _off(use(A, x), use(B, x)) < most, name
     assert _off(held(x), B.N(x)) < 1e-6
 
 

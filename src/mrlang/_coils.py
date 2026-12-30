@@ -261,6 +261,8 @@ class CoilKernels(Coils):
         self._bank = self._new_bank()
         self._scratch: dict = {}
 
+    _learns = "kernels", "scale"
+
     def _new_bank(self) -> _Bank:
         return _Bank(
             self.kernels, self.spatial, self._tail, self.oversampling, self.scale

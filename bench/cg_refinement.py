@@ -92,6 +92,16 @@ def inputs(seed, rate, n=16):
     return maps, mask, torch.randn(4, n, n, dtype=torch.complex64, generator=gen)
 
 
+def compact_sense(maps, mask):
+    """Keep immutable Cartesian factors and release the construction recipe."""
+    import mrlang as mr
+
+    # For small inputs the Sense recipe holds original maps for future updates.
+    # This bench freezes the packed representation after construction.
+    sampling, fft, coils = mr.Sense(maps, mask=mask, storage=torch.bfloat16)._factors()
+    return sampling @ fft @ coils
+
+
 def problem(seed, rate, n=16, *, profile=False):
     import mrlang as mr
 

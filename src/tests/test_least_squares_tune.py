@@ -266,3 +266,49 @@ def test_break_even_uses_paired_savings_and_full_cost(monkeypatch):
     assert plan.tuning_ns == 1272
     assert plan.break_even() == 128
     assert plan.break_even(conservative=True) == 1272
+
+
+def test_multi_acquisition_rejects_easy_only_method():
+    op = mr.Diagonal(torch.tensor([1.0, 2.0]))
+    easy = torch.tensor([1.0, 0.0], dtype=torch.complex64)
+    hard = torch.ones_like(easy)
+    options = dict(damp=0.5, check=1, iters=1, rounds=3)
+    single = mr.tune_least_squares(op, easy, **options)
+    with pytest.raises(RuntimeError, match="did not converge"):
+        single.solve(hard)
+    with pytest.raises(RuntimeError, match="primal on sample 1"):
+        mr.tune_least_squares(op, [easy, hard], **options)
+    plan = mr.tune_least_squares(op, [easy, hard], allow_normal=True, **options)
+    assert plan.method == "direct"
+    assert all("sample 1" in t.rejection for t in plan.trials if t.method != "direct")
+    torch.testing.assert_close(
+        plan.solve(hard).x, torch.tensor([1 / 1.25, 2 / 4.25], dtype=hard.dtype)
+    )
+    with pytest.raises(RuntimeError, match="adjoint on sample 1"):
+        mr.tune_least_squares(op, (easy, easy), cotangent=(easy, hard), **options)
+
+
+def test_matched_acquisition_rounds(monkeypatch):
+    _, op, b = problem()
+    data = [b, b.flip(0)]
+    gradients = [b[:4], b[-4:]]
+    seen = {"lsqr": [], "lsmr": []}
+
+    def record(a, y, **opts):
+        seen[opts["method"]].append(id(y))
+        return mr.least_squares(a, y, **opts)
+
+    monkeypatch.setattr(tune, "least_squares", record)
+    plan = mr.tune_least_squares(op, data, cotangent=gradients, damp=0.5, rounds=4)
+    assert plan.sample_indices == (0, 1, 0, 1)
+    expected = [
+        id(v) for i in (0, *plan.sample_indices) for v in (data[i], gradients[i])
+    ]
+    assert seen["lsqr"] == seen["lsmr"] == expected
+    for invalid in ([], data * 3):
+        with pytest.raises(ValueError, match="acquisitions"):
+            mr.tune_least_squares(op, invalid, rounds=4)
+    with pytest.raises(ValueError, match="one cotangent"):
+        mr.tune_least_squares(op, data, cotangent=gradients[:1], damp=0.5)
+    with pytest.raises(ValueError, match="fixed"):
+        mr.tune_least_squares(op, [b, b.clone().requires_grad_()])

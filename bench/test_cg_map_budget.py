@@ -96,3 +96,80 @@ class MapBudget(unittest.TestCase):
         self.assertTrue(source.expired())
         self.assertEqual(payload, 4384)
         self.assertTrue(torch.isfinite(op(b)).all())
+
+    def test_large_ordinary_encoding_releases_source(self):
+        try:
+            import mrlang as mr
+        except ImportError:
+            self.skipTest("requires mrlang")
+        from torch.multiprocessing.reductions import StorageWeakRef
+
+        from bench.cg_refinement import inputs
+
+        maps, mask, _ = inputs(254, 0.5, n=64)
+        source = StorageWeakRef(maps.untyped_storage())
+        op = mr.Sense(maps, mask=mask, storage=torch.bfloat16)
+        del maps
+        self.assertTrue(source.expired())
+        self.assertEqual(op.ishape, (64, 64))
+
+
+@unittest.skipIf(torch is None, "requires torch")
+class ImageBound(unittest.TestCase):
+    def test_diagonal_and_refusal(self):
+        from bench.cg_map_budget import envelope, estimate, image_estimates
+
+        a = torch.tensor(
+            [[[1.001, 2.003], [0.002, 0.008]], [[0.101, 0.203], [0.009, 0.013]]],
+            dtype=torch.complex64,
+        )
+        stored = torch.view_as_real(a).bfloat16()
+        q = torch.view_as_complex(stored.float()).cdouble()
+        meta = envelope(a, stored)
+        b = torch.ones((2, 2), dtype=torch.complex128)
+        for shift in (0.001, 0.1, 1.0):
+            x = b / (q.abs().square().sum(0) + shift)
+            ref = b / (a.cdouble().abs().square().sum(0) + shift)
+            dims = (-2, -1)
+            qx = torch.fft.fftshift(
+                torch.fft.fft2(torch.fft.ifftshift(q * x, dim=dims), norm="ortho"),
+                dim=dims,
+            )
+            r = b - (q.abs().square().sum(0) + shift) * x
+            local = estimate(meta, x, b, qx, r)[2]
+            results = image_estimates(meta, x, b, qx, r, shift, local)
+            self.assertIsNotNone(results["spatial"])
+            for bound in results.values():
+                if bound is not None:
+                    self.assertLessEqual(float((x - ref).norm() / ref.norm()), bound)
+        self.assertTrue(
+            all(
+                v is None
+                for v in image_estimates(meta, 0 * x, b, 0 * qx, b, 1.0, 1.0).values()
+            )
+        )
+        with self.assertRaises(ValueError):
+            image_estimates(meta, x, b, qx, r, 0.0, local)
+
+
+class ImageEvidence(unittest.TestCase):
+    def test_budgets(self):
+        path = Path(__file__).resolve().parents[1] / "docs/design/data/cg-image.jsonl"
+        rows = list(map(json.loads, path.read_text().splitlines()))
+        self.assertEqual(len(rows), 24)
+        for row in rows:
+            self.assertEqual(row["map_bytes"], 4384)
+            for estimate in row["estimates"].values():
+                if estimate is not None:
+                    self.assertLessEqual(row["image_error"], estimate)
+
+        def admitted(name, budget):
+            return sum(
+                r["estimates"][name] is not None and r["estimates"][name] <= budget
+                for r in rows
+            )
+
+        self.assertEqual(admitted("residual_only", 0.02), 0)
+        self.assertEqual(admitted("energy", 0.02), 10)
+        self.assertEqual(admitted("spatial", 0.02), 12)
+        self.assertEqual(admitted("spatial", 0.01), 6)
