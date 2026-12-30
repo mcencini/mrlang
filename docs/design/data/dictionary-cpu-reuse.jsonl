@@ -1,0 +1,12 @@
+{"seed": 254, "complex": false, "snr_db": null, "projections": 41, "labels": 24768, "exact": true, "ms": {"previous": [417.303038, 389.813874], "reuse": [326.772235, 339.90821]}}
+{"seed": 254, "complex": false, "snr_db": 40, "projections": 41, "labels": 24768, "exact": true, "ms": {"previous": [231.09211, 315.114009], "reuse": [215.568196, 167.363366]}}
+{"seed": 254, "complex": false, "snr_db": 20, "projections": 41, "labels": 24768, "exact": true, "ms": {"previous": [269.128063, 249.654906], "reuse": [185.518933, 218.214038]}}
+{"seed": 254, "complex": true, "snr_db": null, "projections": 41, "labels": 24768, "exact": true, "ms": {"previous": [325.9304, 363.738891], "reuse": [179.384462, 240.173974]}}
+{"seed": 254, "complex": true, "snr_db": 40, "projections": 41, "labels": 24768, "exact": true, "ms": {"previous": [294.653298, 264.558352], "reuse": [218.287499, 192.421087]}}
+{"seed": 254, "complex": true, "snr_db": 20, "projections": 41, "labels": 24768, "exact": true, "ms": {"previous": [396.520569, 351.230855], "reuse": [235.800307, 207.762255]}}
+{"seed": 255, "complex": false, "snr_db": null, "projections": 41, "labels": 24768, "exact": true, "ms": {"previous": [357.623113, 208.639081], "reuse": [280.046361, 186.525717]}}
+{"seed": 255, "complex": false, "snr_db": 40, "projections": 41, "labels": 24768, "exact": true, "ms": {"previous": [310.814573, 256.233487], "reuse": [170.742538, 213.761603]}}
+{"seed": 255, "complex": false, "snr_db": 20, "projections": 41, "labels": 24768, "exact": true, "ms": {"previous": [306.203492, 275.360374], "reuse": [178.130405, 164.10098]}}
+{"seed": 255, "complex": true, "snr_db": null, "projections": 41, "labels": 24768, "exact": true, "ms": {"previous": [266.507869, 277.417696], "reuse": [234.808162, 168.303695]}}
+{"seed": 255, "complex": true, "snr_db": 40, "projections": 41, "labels": 24768, "exact": true, "ms": {"previous": [324.931912, 296.178096], "reuse": [186.266156, 184.802597]}}
+{"seed": 255, "complex": true, "snr_db": 20, "projections": 41, "labels": 24768, "exact": true, "ms": {"previous": [348.645352, 282.373524], "reuse": [183.836028, 209.607545]}}

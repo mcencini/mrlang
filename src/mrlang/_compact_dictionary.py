@@ -103,19 +103,44 @@ class CompactDictionary:
             if s.is_complex()
             else parts
         )
-        best = s.real.new_full((len(s),), -1)
-        index = torch.zeros(len(s), dtype=torch.long, device=s.device)
         tile = self._tile()
+        step = min(self._voxels, self._scores // tile)
+        # Reuse a decoded tile across several score blocks. Keep their shapes
+        # and per-coefficient addcmul order independent of the outer batch.
+        queries = [q.unsqueeze(-1).unbind(1) for q in s.split(step)]
         for start in range(0, len(self), tile):
-            rows = self._decode(slice(start, start + tile))
-            dot = s.new_zeros((len(s), len(rows)))
-            for a, b in zip(s.unbind(1), rows.unbind(1), strict=True):
-                dot.addcmul_(a[:, None], b.conj())
-            score, at = dot.abs().max(1)
-            index = torch.where(score > best, at + start, index)
-            best = torch.maximum(score, best)
-            del a, b, dot, rows
+            score, at = self._score_tile(queries, start, tile)
+            if start == 0:
+                best, index = score, at
+            else:
+                index = torch.where(score > best, at + start, index)
+                best = torch.maximum(score, best)
         return index
+
+    def _score_tile(self, queries, start, tile):
+        rows = self._decode(slice(start, start + tile))
+        columns = rows.mH
+        if len(queries) > 1:
+            columns = columns.contiguous()
+        parts = columns.unbind(0)
+
+        def score(query):
+            dot = query[0].new_zeros((len(query[0]), len(rows)))
+            for a, b in zip(query, parts, strict=True):
+                dot.addcmul_(a, b)
+            return dot.abs().max(1)
+
+        if len(queries) == 1:
+            return score(queries[0])
+        maxima, indices = zip(*(score(q) for q in queries), strict=True)
+        return torch.cat(maxima), torch.cat(indices)
+
+    def _batch(self):
+        step = min(self._voxels, self._scores // self._tile())
+        # Keep whole score blocks together. When grouping blocks, bound
+        # each signal array by the number of entries in one score tile.
+        count = min(1024, self._scores // self._k)
+        return step * max(1, count // step)
 
     def _nearest(self, s):
         """Exhaustive grouped search on bounded tiles using the CPU formula module."""
@@ -176,7 +201,7 @@ class CompactDictionary:
             place = x.new_empty(x.shape[:axis] + x.shape[axis + 1 :], dtype=torch.int32)
         if out is not None:
             out = out.view(shape)
-        step = 1024 if self._native else min(self._voxels, self._scores // self._tile())
+        step = 1024 if self._native else self._batch()
         for start in range(0, outer * inner, step):
             stop = min(start + step, outer * inner)
             ids = torch.arange(start, stop, device=x.device)
