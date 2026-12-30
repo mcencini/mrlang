@@ -6,27 +6,9 @@ from time import perf_counter_ns
 import mrlang as mr
 import torch
 from mrlang._compact_dictionary import CompactDictionary
+from mrlang._tune_dictionary import retained_bytes as retained
 
 from bench.dictionary_reconstruction import fixture
-
-
-def retained(d):
-    if isinstance(d, CompactDictionary):
-        tensors = [d._codes, d._over, d.values, d._length, d._reach, d._order]
-    else:
-        tensors = [d.atoms, d._unit, d._over, d.values]
-        for along in (d._matched, d._projected_by):
-            for table in along._tables:
-                tensors.extend(table.of())
-                for value in table._held.values():
-                    tensors.append(value[0] if isinstance(value, tuple) else value)
-    return sum(
-        {
-            t.untyped_storage().data_ptr(): t.untyped_storage().nbytes()
-            for t in tensors
-            if t is not None
-        }.values()
-    )
 
 
 @torch.no_grad()
