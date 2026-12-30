@@ -89,7 +89,7 @@ def attempt(factory, shape, shift, cost, name, live, *, tolerance=None, reuse=Fa
             return None, dict(reason=str(exc), products=0)
         live.extend(
             StorageWeakRef(t.untyped_storage())
-            for t in (op.codes, op.buffer, op.scales, meta[0])
+            for t in (op.codes, op.buffer, op.scales, op.unit, meta[0])
             if t is not None
         )
         if not source.expired():

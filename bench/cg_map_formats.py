@@ -25,8 +25,16 @@ MAP_TYPES = {
     "int16": torch.int16,
     "int16x16": torch.int16,
     "fit16x16": torch.int16,
+    "byte16x16": torch.int16,
+    "peakbyte16x16": torch.int16,
 }
-BLOCK = {"int8x16": 16, "int16x16": 16, "fit16x16": 16}
+BLOCK = {
+    "int8x16": 16,
+    "int16x16": 16,
+    "fit16x16": 16,
+    "byte16x16": 16,
+    "peakbyte16x16": 16,
+}
 
 
 def fit_scale(blocks, codes, scales):
@@ -44,6 +52,38 @@ def fit_scale(blocks, codes, scales):
         codes = torch.where(improved, rounded.to(codes.dtype), codes)
         error = torch.where(improved, cost, error)
     return codes, best
+
+
+def byte_scale(pairs, width, *, fit):
+    """Fit INT16 blocks with one shared FP32 power of two and byte multipliers."""
+    if not torch.isfinite(pairs).all():
+        raise ValueError("nonfinite maps")
+    limit = torch.iinfo(torch.int16).max
+    blocks = pairs.view(len(pairs), -1, width)
+    codes = torch.zeros_like(blocks, dtype=torch.int16)
+    peak = blocks.abs().amax(dim=-1, keepdim=True)
+    maximum = float(peak.max())
+    exponent = math.ceil(math.log2(maximum / (255 * limit))) if maximum else 0
+    unit = pairs.new_tensor(2.0**exponent)
+    if not unit > 0:
+        raise ValueError("scale underflow")
+    lo = (peak.double() / (float(unit) * limit)).ceil().clamp_min(1).float()
+    if not (lo <= 255).all():
+        raise ValueError("unrepresentable map")
+    error = torch.full_like(peak, float("inf"), dtype=torch.float64)
+    best = lo
+    exact = blocks.double()
+    for step in range(33 if fit else 1):
+        q = (lo + step).clamp_max(255)
+        rounded = (blocks / (q * unit)).round().clamp(-limit, limit)
+        cost = (exact - rounded * q * unit).square().sum(-1, keepdim=True)
+        improved = cost < error
+        best = torch.where(improved, q, best)
+        codes = torch.where(improved, rounded.to(codes.dtype), codes)
+        error = torch.where(improved, cost, error)
+    if not torch.isfinite(error).all():
+        raise ValueError("unrepresentable map")
+    return codes, best.byte(), unit
 
 
 def three_bytes(pairs):
@@ -81,6 +121,8 @@ def layout(shape, storage, *, reuse=False):
         return components * 3 + sites + 4 * 8, 0 if reuse else 8 * sites
     dtype = MAP_TYPES[storage]
     scales = components // width * 4 if dtype in (torch.int8, torch.int16) else 0
+    if storage in ("byte16x16", "peakbyte16x16"):
+        scales = components // width + 4
     return components * dtype.itemsize + scales + sites + 4 * 8, (
         0 if reuse else 8 * sites
     )
@@ -109,9 +151,15 @@ class Packed:
         self.payload, decode = layout(maps.shape, storage, reuse=reuse)
         if self.payload + decode > budget:
             raise MemoryError("map, metadata and decode budget exceeded")
+        self.unit = None
         self.scales = None
         if dtype == torch.uint8:
             self.codes = three_bytes(pairs)
+        elif storage in ("byte16x16", "peakbyte16x16"):
+            codes, self.scales, self.unit = byte_scale(
+                pairs, width, fit=storage == "byte16x16"
+            )
+            self.codes = codes.view_as(pairs)
         elif dtype in (torch.int8, torch.int16):
             codes, scales = pack(pairs, width, dtype=dtype)
             if storage == "fit16x16":
@@ -142,6 +190,8 @@ class Packed:
             buffer.copy_(self.codes[i])
         if self.scales is not None:
             buffer.view(self.scales.shape[1], -1).mul_(self.scales[i])
+            if self.unit is not None:
+                buffer.mul_(self.unit)
         return torch.view_as_complex(buffer)
 
     def metadata(self, maps):
@@ -153,10 +203,14 @@ class Packed:
             decoded = self.codes.float()
         if self.scales is not None:
             decoded.view(*self.scales.shape[:2], -1).mul_(self.scales)
+            if self.unit is not None:
+                decoded.mul_(self.unit)
         meta = envelope(maps, decoded)
         kept = [self.codes, meta[0]]
         if self.scales is not None:
             kept.append(self.scales)
+        if self.unit is not None:
+            kept.append(self.unit)
         if sum(t.untyped_storage().nbytes() for t in kept) + 32 != self.payload:
             raise AssertionError("unexpected retained storage")
         return meta
