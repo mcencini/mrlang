@@ -74,6 +74,7 @@ from ._nlop import NonlinearOperator, TorchFunction
 from ._nufft import NUFFT
 from ._partial_fourier import RealImage
 from ._pocs import POCSBlock, pocs
+from ._precision_solve import LeastSquares, solve
 from ._precond import Circulant, Voxelwise, cg_plan
 from ._pridu import PRIDUBlock, pridu
 from ._priors import Wavelet, low_rank_threshold
@@ -171,6 +172,8 @@ __all__ = [
     "cg",
     "cg_plan",
     "cg_steps",
+    "LeastSquares",
+    "solve",
     "least_squares",
     "tune_least_squares",
     "load_least_squares_plan",
