@@ -135,13 +135,18 @@ def test_alias_mask_replay(target):
 
 
 @pytest.mark.parametrize("offset", [0, 1])
-def test_alias_spectral_shift_and_null_direction(offset):
+@pytest.mark.parametrize("weighted", [False, True])
+def test_alias_spectral_shift_and_null_direction(offset, weighted):
     # The two aliased columns coincide even though maps vary along the axis.
     # Equal-share in phase-adjusted coordinates, even at weak damping.
     _, b, maps, w = problem(2, 0, False, offset=offset)
     maps[:, 3:] = maps[:, :3]
+    gain = torch.ones(4, 1, 1)
+    if weighted:
+        gain = torch.tensor([0.25, 0.5, 1, 2]).view(4, 1, 1)
+        w = w * gain * torch.tensor([1, 1j, -1, -1j])
     a = (
-        mr.Sampling(w, maps.shape)
+        (mr.Diagonal(w) if weighted else mr.Sampling(w, maps.shape))
         @ mr.FFT(maps.shape, (1, 2), centred=False)
         @ mr.Coils(maps, (6, 4))
     )
@@ -149,9 +154,9 @@ def test_alias_spectral_shift_and_null_direction(offset):
         a, b.requires_grad_(), method="direct", damp=1e-6, implicit=True
     )
     assert "alias groups" in out.reason
-    v = torch.fft.ifft2(w * b.cdouble(), norm="ortho")
+    v = torch.fft.ifft2(w.conj() * b.cdouble(), norm="ortho")
     c = maps.cdouble()
-    ref = (c.conj() * v).sum(0) / (c.abs().square().sum(0) + 1e-12)
+    ref = (c.conj() * v).sum(0) / ((gain * c).abs().square().sum(0) + 1e-12)
     torch.testing.assert_close(out.x.cdouble(), ref, atol=2e-6, rtol=2e-5)
     grad = torch.autograd.grad(out.x.abs().square().sum(), b)[0]
     want = torch.autograd.grad(ref.abs().square().sum(), b)[0]
@@ -221,7 +226,7 @@ def test_product_grid_tune_and_limits():
         "hole",
         "extra",
         "one_coil",
-        "phase",
+        "unequal_power",
         "shear",
         "few_coils",
         "too_many",
@@ -239,8 +244,10 @@ def test_product_grid_refusals(case):
         w[:, 0, 0] = 1
     if case == "one_coil":
         w[-1] = w[-1].roll(1, 1)
-    if case == "phase":
-        w[:, 1, 0] = 1j
+    if case == "unequal_power":
+        # The powers differ even though both magnitudes round to one in double.
+        w[:, 1, 0] = complex(1, 2**-40)
+        assert w[0, 1, 0].cdouble().abs() == 1
     if case == "shear":
         w[:, 1::4] = w[:, 1::4].roll(1, -1)
     if case == "wrong_axes":
@@ -261,3 +268,45 @@ def test_product_grid_shared_maps():
     assert together.converged
     separate = torch.stack([mr.least_squares(a, x, **opts).x for x in data.unbind(1)])
     torch.testing.assert_close(together.x, separate, atol=2e-6, rtol=2e-5)
+
+
+def weighted_grid(kind, centered=True, inverse=False):
+    a, b, maps, mask = grid((6, 9), (2, 3), (1, 2), centered, inverse)
+    _, fft, coils = a._factors()
+    line = torch.arange(9)
+    gains = torch.arange(1, 9).view(-1, 1, 1) / 8
+    if kind == "real":
+        w = mask * gains * (1 - 2 * (line % 2))
+    elif kind == "phase":
+        w = mask * torch.tensor([1j, 1, -1j, -1])[line % 4]
+    else:
+        w = mask * gains * torch.tensor([3 + 4j, -5j, -4 + 3j, 5])[line % 4]
+    op = mr.Diagonal(w, maps.shape) @ fft @ coils
+    return op, b, maps, w
+
+
+@pytest.mark.parametrize("kind", ["real", "phase", "complex"])
+@pytest.mark.parametrize(
+    "centered,inverse", [(False, False), (False, True), (True, False), (True, True)]
+)
+def test_weighted_alias_solve(kind, centered, inverse):
+    a, b, maps, w = weighted_grid(kind, centered, inverse)
+    check_dense(a, b, maps, w, centered, inverse, 6, True)
+
+
+def test_weighted_alias_tune_and_replay():
+    a, b, _, w = weighted_grid("complex")
+    settings = dict(damp=0.5, allow_normal=True)
+    direct = mr.least_squares(a, b, method="auto", **settings)
+    assert direct.converged and "sample weights" in direct.reason
+    plan = mr.tune_least_squares(a, b, rounds=3, cotangent=b[0], **settings)
+    trial = next(t for t in plan.trials if t.method == "direct")
+    assert trial.rejection is None and trial.adjoint_iterations == (0, 0, 0)
+    _, f, c = a._factors()
+    with pytest.raises(ValueError, match="encoding differs"):
+        mr.load_least_squares_plan(mr.Diagonal(-w) @ f @ c, plan.export())
+    with pytest.raises(ValueError, match="workspace"):
+        mr.least_squares(a, b, method="direct", max_state_bytes=100000, **settings)
+    w.neg_()
+    with pytest.raises(RuntimeError, match="encoding weights"):
+        plan.solve(b)

@@ -27,12 +27,14 @@ def shifted(
     tol: float = 1e-5,
     tile: int = 1024,
     normal_divisor: int = 1,
+    row_gain: torch.Tensor | None = None,
     project: Literal["rhs", "solution"] | None = None,
 ) -> torch.Tensor:
     """Solve (A* A + lam I) x = b in complex128.
 
     For alias groups divide A* A by normal_divisor in both equations,
-    leaving the projection itself unscaled.
+    leaving the projection itself unscaled. Optional row_gain G replaces
+    the Gram by (G A)* (G A) while projecting with the original A.
     With project="rhs" solve against A* b instead. With project="solution"
     return A x and check its shifted normal equation against A b.
     Round only the returned vector. For these two least-squares cases,
@@ -84,6 +86,18 @@ def shifted(
     ):
         raise ValueError("need CPU FP32 weights and a complex64 right side")
 
+    if row_gain is not None:
+        if (
+            project not in ("rhs", "solution")
+            or row_gain.shape != (codomain[encoding.axis],)
+            or row_gain.device.type != "cpu"
+            or row_gain.dtype != torch.float64
+            or tracked(row_gain)
+            or not bool((torch.isfinite(row_gain) & (row_gain > 0)).all())
+        ):
+            raise ValueError("need fixed positive CPU gains for a projected solve")
+        row_gain = row_gain[:, None]
+
     # Trailing weight axes index matrices. All other image axes except the
     # contraction index independent right sides sharing each factorization.
     # The singleton axes keep both sets of coordinates nonempty.
@@ -99,6 +113,8 @@ def shifted(
             raise FloatingPointError("nonfinite Mix matrix")
         if adjoint:
             a = a.mH
+        if row_gain is not None:
+            a = a * row_gain
         gram = a.mH @ a
         if normal_divisor != 1:
             gram.div_(normal_divisor)
@@ -131,6 +147,10 @@ def shifted(
         for group in _tiles(shared, tile // len(a)):
             index = (*[i[:, None] for i in group], *pos)
             target = rhs[index].permute(1, 2, 0).cdouble()
+            # The input already contains the adjoint sample weights.
+            # (G A)* (G^-1 b) = A* b, without rounding weighted maps.
+            if row_gain is not None and project == "rhs":
+                target.div_(row_gain)
             if not bool(torch.isfinite(target).all()):
                 raise FloatingPointError("nonfinite Mix right side")
             if spectral:
@@ -145,8 +165,14 @@ def shifted(
                     # Cancel the null-space component before rounding.
                     solution = a @ solution
                     target = a @ target
+            # The caller applies the original weights after a dual solve.
+            # Check the rounded result in the weighted coordinates.
+            if row_gain is not None and project == "solution":
+                solution.div_(row_gain)
             solution = solution.cfloat()
             x = solution.cdouble()
+            if row_gain is not None and project == "solution":
+                x.mul_(row_gain)
             normal = op.mH @ (op @ x)
             if normal_divisor != 1:
                 normal.div_(normal_divisor)

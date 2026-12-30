@@ -378,6 +378,7 @@ class _Aliases(NamedTuple):
     coils: LinearOperator
     strides: tuple[int, ...]
     offsets: tuple[int, ...]
+    gain: torch.Tensor | None
 
     @property
     def count(self):
@@ -399,8 +400,8 @@ class _Aliases(NamedTuple):
 
     def solve(self, b, lam, tol, dual):
         # In phase-adjusted coordinates the projector averages R copies.
-        # At each short-grid site the normal is M.H M / R for the coil
-        # matrix M with one column per copy. See docs/design/least-squares.md.
+        # At each short-grid site the normal is M.H G² M / R for the coil
+        # matrix M and diagonal gains G. See docs/design/least-squares.md.
         r = self.count
         w = self.group(as_given(self.coils).expand(self.coils.oshape))
         local = Mix(w, w.shape[1:])
@@ -434,6 +435,7 @@ class _Aliases(NamedTuple):
             lam=lam,
             tol=tol,
             normal_divisor=r,
+            row_gain=self.gain,
             project="solution" if dual else "rhs",
         )
         if dual:
@@ -490,13 +492,20 @@ def _aliases(a, limit):
         selected = selected.movedim(axis, 0)[start::r].movedim(0, axis)
         offset = (start - (n // 2 if fft.centered else 0)) % r
         offsets[axis - 1] = -offset if type(transform) is _Adjoint else offset
-    # All selected entries must be exactly one, with no samples elsewhere.
+    # Every acquired magnitude must be positive and constant per coil.
     # This rejects holes, extra lines and nonseparable masks across coils.
     if math.prod(strides) == 1 or int(pattern.count_nonzero()) != selected.numel():
         return None
+    gain = None
     if not torch.equal(selected, pattern.new_ones(()).expand_as(selected)):
-        return None
-    return _Aliases(mask, transform, coils, tuple(strides), tuple(offsets))
+        first = selected[(slice(None),) + (0,) * len(strides)]
+        ref = first.view(-1, *([1] * len(strides))).expand_as(selected)
+        if not _shifted._equal_power(selected, ref):
+            return None
+        gain = first.cdouble().abs().expand(coils.oshape[0])
+        if not bool((torch.isfinite(gain) & (gain > 0)).all()):
+            return None
+    return _Aliases(mask, transform, coils, tuple(strides), tuple(offsets), gain)
 
 
 class _MixReduction(NamedTuple):
@@ -615,6 +624,8 @@ def _normal_solve(a, b, damp, tol, iters, check, size, method, reason, reduction
         elif isinstance(reduction, _Aliases):
             x = reduction.solve(b, lam, tol, dual)
             reason = f"independent SENSE alias groups of {reduction.count}"
+            if reduction.gain is not None:
+                reason += " with sample weights"
             if any(reduction.offsets):
                 reason += " with phase correction"
             if dual:
