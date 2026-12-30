@@ -1,0 +1,88 @@
+
+== c01-52  kernels
+back after 27.5 us, done after 128.1 us (medians of 200, no profiler)
+ready: builtins.tuple; all that is kept: {"('gridded', device(type='cuda', index=0))": 'builtins.NoneType', 'still': 'builtins.bool', "('short', device(type='cuda', index=0))": 'builtins.NoneType', "('composed', device(type='cuda', index=0))": 'builtins.NoneType', "('choice', device(type='cuda', index=0))": 'builtins.dict', 'of': 'mrlang._origin.Origin', "('waists', device(type='cuda', index=0), torch.complex64)": 'builtins.NoneType', 'parts': 'builtins.dict', 'split': 'mrlang._stream.Split', 'plans': 'builtins.dict', 'again': 'builtins.tuple', 'ready': 'builtins.tuple'}
+ start us  takes us   gap us  where  event   (gap: on the card, since the end of the event before)
+     30.1       7.3           cpu    aten::empty
+     42.5       0.6           cpu    cudaDeviceGetAttribute
+     44.7       1.2           cpu    cudaFuncSetAttribute
+     46.2       1.0           cpu    cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags
+     47.4       0.4           cpu    cudaFuncSetAttribute
+     48.0       0.4           cpu    cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags
+     48.7       0.4           cpu    cudaFuncSetAttribute
+     49.3       0.4           cpu    cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags
+     50.0       0.4           cpu    cudaFuncSetAttribute
+     50.6       0.5           cpu    cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags
+     51.9      10.3           cpu    cudaMemsetAsync
+     62.9       1.7           CARD   Memset (Device)
+     62.9     111.8     -1.7  CARD   THE CALL
+     65.7       5.8           cpu    cudaLaunchKernel
+     72.2      15.2   -102.5  CARD   void mrlang_lines::strided_many_kernel<mrlang_passes::Ins_76046e30c0a33ac6, mrlang_lines::Light>(mrlang_lines:
+     73.8       4.9           cpu    cudaLaunchKernel
+     81.4       3.9           cpu    cudaLaunchKernel
+     88.1      28.9      0.7  CARD   void mrlang_lines::inner_many_kernel<mrlang_passes::Mids_e4bd3b21c7de5444, mrlang_lines::Light>(unsigned long,
+     95.5      98.5           cpu    THE WAIT
+    114.2      63.2           cpu    cudaDeviceSynchronize
+    118.0      56.6      1.0  CARD   void mrlang_lines::strided_added_kernel<mrlang_passes::Outs_86f22b47fa4dc51c, mrlang_lines::Light>(mrlang_line
+
+== c01-52  given / 2d 8*[line1(1|0) inner line1(0|1)] / launches 8
+back after 29.8 us, done after 175.0 us (medians of 200, no profiler)
+ready: builtins.tuple; all that is kept: {"('gridded', device(type='cuda', index=0))": 'builtins.NoneType', 'still': 'builtins.bool', "('short', device(type='cuda', index=0))": 'builtins.NoneType', "('composed', device(type='cuda', index=0))": 'mrlang._composed.Composed', "('choice', device(type='cuda', index=0))": 'builtins.dict', 'of': 'mrlang._origin.Origin', "('waists', device(type='cuda', index=0), torch.complex64)": 'builtins.NoneType', 'again': 'builtins.tuple', 'ready': 'builtins.tuple'}
+ start us  takes us   gap us  where  event   (gap: on the card, since the end of the event before)
+     81.5      22.4           cpu    aten::empty
+    131.1      26.9           cpu    cudaLaunchKernel
+    155.2      19.2           CARD   void mrlang_lines::any_strided_kernel<mrlang_lines::AnyLine<1>, mrlang_lines::Light, mrlang_lines::Unasked>(mr
+    155.2     158.4    -19.2  CARD   THE CALL
+    169.6      11.8           cpu    cudaLaunchKernel
+    181.5      42.1   -132.1  CARD   void mrlang_lines::any_inner_kernel<mrlang_lines::Weighing, mrlang_lines::Light>(mrlang_lines::cplx*, long, un
+    193.7      12.0           cpu    cudaLaunchKernel
+    224.4      89.2      0.8  CARD   void mrlang_lines::any_strided_kernel<mrlang_lines::AnyLine<1>, mrlang_lines::Light, mrlang_lines::Keeping>(mr
+    236.0     126.7           cpu    THE WAIT
+    291.5      28.0           cpu    cudaDeviceSynchronize
+
+== c00-39  kernels
+back after 88.9 us, done after 395.2 us (medians of 200, no profiler)
+ready: builtins.tuple; all that is kept: {"('gridded', device(type='cuda', index=0))": 'builtins.NoneType', "('composed', device(type='cuda', index=0))": 'builtins.NoneType', "('choice', device(type='cuda', index=0))": 'builtins.dict', 'still': 'builtins.bool', 'of': 'mrlang._origin.Origin', "('waists', device(type='cuda', index=0), torch.complex64)": 'builtins.NoneType', 'parts': 'builtins.dict', 'plans': 'builtins.dict', 'again': 'builtins.tuple', 'ready': 'builtins.tuple'}
+ start us  takes us   gap us  where  event   (gap: on the card, since the end of the event before)
+    100.2      26.8           cpu    aten::empty
+    143.8       3.3           cpu    cudaPointerGetAttributes
+    149.8      38.3           cpu    cudaMemcpyAsync
+    174.4       1.5           CARD   Memcpy DtoH (Device -> Pageable)
+    174.4     598.4     -1.5  CARD   THE CALL
+    189.5       6.2           cpu    cudaStreamSynchronize
+    196.6       2.1           cpu    cudaPointerGetAttributes
+    204.6      22.8           cpu    cudaMemcpyAsync
+    214.6       1.9   -558.2  CARD   Memcpy DtoH (Device -> Pageable)
+    228.6       3.5           cpu    cudaStreamSynchronize
+    356.7       2.1           cpu    cudaPointerGetAttributes
+    387.0      16.7           cpu    cudaMemcpyAsync
+    403.4       2.3    187.0  CARD   Memcpy HtoD (Pageable -> Device)
+    404.5      14.0           cpu    cudaMemcpyAsync
+    418.1       2.3     12.4  CARD   Memcpy HtoD (Pageable -> Device)
+    419.6      11.3           cpu    cudaMemcpyAsync
+    430.8       1.6     10.3  CARD   Memcpy HtoD (Pageable -> Device)
+    442.8      27.7           cpu    cudaLaunchKernel
+    467.3     166.6     34.9  CARD   void mrlang_lines::strided_many_kernel<mrlang_lines::SeenAll<mrlang_lines::Maps, mrlang_lines::Seen>, mrlang_l
+    472.8      12.0           cpu    cudaLaunchKernel
+    527.6     296.2           cpu    THE WAIT
+    599.8     177.9           cpu    cudaDeviceSynchronize
+    634.7     138.1      0.8  CARD   void mrlang_lines::each_kernel<mrlang_lines::AcrossLines>(unsigned long, mrlang_lines::AcrossLines)
+
+== c00-39  given / 2d 128*[line1(1|0) read(0|1)] / launches 128
+back after 35.3 us, done after 414.0 us (medians of 200, no profiler)
+ready: builtins.tuple; all that is kept: {"('gridded', device(type='cuda', index=0))": 'builtins.NoneType', "('composed', device(type='cuda', index=0))": 'mrlang._composed.Composed', "('choice', device(type='cuda', index=0))": 'builtins.dict', 'still': 'builtins.bool', 'of': 'mrlang._origin.Origin', "('waists', device(type='cuda', index=0), torch.complex64)": 'builtins.NoneType', 'again': 'builtins.tuple', 'ready': 'builtins.tuple'}
+ start us  takes us   gap us  where  event   (gap: on the card, since the end of the event before)
+     84.9      22.4           cpu    aten::empty
+    139.2      27.1           cpu    cudaLaunchKernel
+    163.5     163.0           CARD   void mrlang_lines::any_strided_kernel<mrlang_lines::AnyLine<1>, mrlang_lines::Light, mrlang_lines::Unasked>(mr
+    163.5     391.8   -163.0  CARD   THE CALL
+    176.4      12.7           cpu    cudaLaunchKernel
+    192.4      10.6           cpu    cudaLaunchKernel
+    206.1      10.9           cpu    cudaLaunchKernel
+    220.2      10.7           cpu    cudaLaunchKernel
+    260.0     343.2           cpu    THE WAIT
+    326.1     234.1           cpu    cudaDeviceSynchronize
+    327.3      59.8   -228.0  CARD   void mrlang_lines::any_read_kernel<0u>(unsigned long, mrlang_lines::Divisor, mrlang_lines::AnyFold, int const*
+    387.8      55.4      0.7  CARD   void mrlang_lines::any_read_kernel<0u>(unsigned long, mrlang_lines::Divisor, mrlang_lines::AnyFold, int const*
+    444.0      55.2      0.8  CARD   void mrlang_lines::any_read_kernel<0u>(unsigned long, mrlang_lines::Divisor, mrlang_lines::AnyFold, int const*
+    499.9      55.5      0.7  CARD   void mrlang_lines::any_read_kernel<0u>(unsigned long, mrlang_lines::Divisor, mrlang_lines::AnyFold, int const*

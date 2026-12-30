@@ -1,0 +1,24 @@
+c01-52 given / 2d 8*[line1(1|0) inner line1(0|1)] / launches 8 images apart 1.3e-07
+  us a call   queue  waited  between    rest  compared   trial (a+b)/2
+  kernels     106.4   127.7   129.6   331.9   145.2     117.1
+  best        152.4   169.3   174.0   342.7   187.4     160.8
+  kernels: 3 launches, 102.2 us on the card, peak 6.3 MiB
+  best: 3 launches, 152.1 us on the card, peak 6.3 MiB
+c11-52 given / 2d 8*[line1(1|0) inner line1(0|1)] / planes 4 images apart 8.8e-08
+  us a call   queue  waited  between    rest  compared   trial (a+b)/2
+  kernels     141.5   166.6   168.4   394.2   193.2     154.1
+  best        176.5   232.0   207.8   389.3   221.4     204.2
+  kernels: 3 launches, 138.1 us on the card, peak 8.5 MiB
+  best: 1 launches, 182.1 us on the card, peak 0.5 MiB
+c00-39 given / 2d 128*[line1(1|0) read(0|1)] / launches 128 images apart 1.9e-07
+  us a call   queue  waited  between    rest  compared   trial (a+b)/2
+  kernels     378.7   390.9   399.2   759.5   413.1     384.8
+  best        392.5   410.5   419.2   589.5   434.0     401.5
+  kernels: 2 launches, 306.7 us on the card, peak 47.0 MiB
+  best: 5 launches, 396.6 us on the card, peak 47.0 MiB
+c10-42 given / 2d 128*[line1(1|0) pick(0|1)] / launches 128 images apart 1.9e-07
+  us a call   queue  waited  between    rest  compared   trial (a+b)/2
+  kernels     352.4   365.5   368.9   651.4   388.3     359.0
+  best        393.7   411.6   421.3   587.6   437.6     402.7
+  kernels: 2 launches, 314.7 us on the card, peak 41.8 MiB
+  best: 5 launches, 396.3 us on the card, peak 65.8 MiB

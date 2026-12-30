@@ -1,0 +1,108 @@
+N 128 way=kernels ready=True short path taken=True
+   written since: [False, False]
+   public            27.5 back    43.6 done
+   _attempt          24.2 back    41.2 done
+   launch.attempt    22.6 back    39.8 done
+   public            26.4 back    43.3 done
+   _attempt          24.0 back    41.0 done
+   launch.attempt    22.6 back    39.8 done
+   public, queued: 25.4 us back
+         300    0.007    0.000    0.008    0.000 {method 'attempt' of 'mrlang_call.Ready' objects}
+         300    0.001    0.000    0.009    0.000 _linop.py:504
+         300    0.000    0.000    0.008    0.000 _apply.py:936
+         300    0.000    0.000    0.008    0.000 _apply.py:107
+         300    0.000    0.000    0.001    0.000 _call.py:87(c
+         300    0.000    0.000    0.000    0.000 tor
+         300    0.000    0.000    0.000    0.000 <frozen importlib._bootstrap>:404(parent)
+         300    0.000    0.000    0.000    0.000 tor
+         300    0.000    0.000    0.000    0.000 {built-in method torch._C._cuda_getDevice}
+A 128 way=kernels ready=True short path taken=True
+   written since: [False, False]
+   public            20.7 back    31.8 done
+   _attempt          18.4 back    29.6 done
+   launch.attempt    17.0 back    28.3 done
+   public            20.6 back    31.7 done
+   _attempt          18.3 back    29.5 done
+   launch.attempt    17.0 back    28.4 done
+   public, queued: 19.4 us back
+         300    0.005    0.000    0.006    0.000 {method 'attempt' of 'mrlang_call.Ready' objects}
+         300    0.001    0.000    0.008    0.000 _linop.py:504
+         300    0.000    0.000    0.006    0.000 _apply.py:936
+         300    0.000    0.000    0.007    0.000 _apply.py:107
+         300    0.000    0.000    0.001    0.000 _call.py:87(c
+         300    0.000    0.000    0.000    0.000 tor
+         300    0.000    0.000    0.000    0.000 <frozen importlib._bootstrap>:404(parent)
+         300    0.000    0.000    0.000    0.000 tor
+         300    0.000    0.000    0.000    0.000 {built-in method torch._C._cuda_getDevice}
+AH 128 way=kernels ready=True short path taken=True
+   written since: [False, False]
+   public            20.9 back    32.5 done
+   _attempt          18.2 back    30.1 done
+   launch.attempt    16.9 back    28.8 done
+   public            20.6 back    32.3 done
+   _attempt          18.2 back    30.1 done
+   launch.attempt    16.9 back    28.8 done
+   public, queued: 19.4 us back
+         300    0.005    0.000    0.006    0.000 {method 'attempt' of 'mrlang_call.Ready' objects}
+         300    0.001    0.000    0.008    0.000 _linop.py:504
+         300    0.000    0.000    0.006    0.000 _apply.py:936
+         300    0.000    0.000    0.007    0.000 _apply.py:107
+         300    0.000    0.000    0.001    0.000 _call.py:87(c
+         300    0.000    0.000    0.000    0.000 tor
+         300    0.000    0.000    0.000    0.000 <frozen importlib._bootstrap>:404(parent)
+         300    0.000    0.000    0.000    0.000 tor
+         300    0.000    0.000    0.000    0.000 {built-in method torch._C._cuda_getDevice}
+N 192 way=kernels ready=True short path taken=True
+   written since: [False, False]
+   public            26.8 back    54.9 done
+   _attempt          24.3 back    52.6 done
+   launch.attempt    22.9 back    51.4 done
+   public            26.8 back    54.8 done
+   _attempt          24.3 back    52.5 done
+   launch.attempt    23.0 back    51.4 done
+   public, queued: 25.7 us back
+         300    0.007    0.000    0.008    0.000 {method 'attempt' of 'mrlang_call.Ready' objects}
+         300    0.001    0.000    0.009    0.000 _linop.py:504
+         300    0.000    0.000    0.008    0.000 _apply.py:936
+         300    0.000    0.000    0.008    0.000 _apply.py:107
+         300    0.000    0.000    0.001    0.000 _call.py:87(c
+         300    0.000    0.000    0.000    0.000 tor
+         300    0.000    0.000    0.000    0.000 <frozen importlib._bootstrap>:404(parent)
+         300    0.000    0.000    0.000    0.000 tor
+         300    0.000    0.000    0.000    0.000 {built-in method torch._C._cuda_getDevice}
+A 192 way=kernels ready=True short path taken=True
+   written since: [False, False]
+   public            20.4 back    37.7 done
+   _attempt          17.8 back    35.3 done
+   launch.attempt    16.6 back    34.3 done
+   public            20.3 back    37.6 done
+   _attempt          17.9 back    35.4 done
+   launch.attempt    16.5 back    34.2 done
+   public, queued: 19.3 us back
+         300    0.005    0.000    0.006    0.000 {method 'attempt' of 'mrlang_call.Ready' objects}
+         300    0.001    0.000    0.008    0.000 _linop.py:504
+         300    0.000    0.000    0.006    0.000 _apply.py:936
+         300    0.000    0.000    0.007    0.000 _apply.py:107
+         300    0.000    0.000    0.001    0.000 _call.py:87(c
+         300    0.000    0.000    0.000    0.000 tor
+         300    0.000    0.000    0.000    0.000 <frozen importlib._bootstrap>:404(parent)
+         300    0.000    0.000    0.000    0.000 tor
+         300    0.000    0.000    0.000    0.000 {built-in method torch._C._cuda_getDevice}
+AH 192 way=kernels ready=True short path taken=True
+   written since: [False, False]
+   public            20.5 back    44.5 done
+   _attempt          18.1 back    42.3 done
+   launch.attempt    16.7 back    40.9 done
+   public            20.4 back    44.5 done
+   _attempt          18.0 back    42.3 done
+   launch.attempt    16.7 back    41.0 done
+   public, queued: 19.6 us back
+         300    0.005    0.000    0.006    0.000 {method 'attempt' of 'mrlang_call.Ready' objects}
+         300    0.001    0.000    0.008    0.000 _linop.py:504
+         300    0.000    0.000    0.006    0.000 _apply.py:936
+         300    0.000    0.000    0.007    0.000 _apply.py:107
+         300    0.000    0.000    0.001    0.000 _call.py:87(c
+         300    0.000    0.000    0.000    0.000 tor
+         300    0.000    0.000    0.000    0.000 <frozen importlib._bootstrap>:404(parent)
+         300    0.000    0.000    0.000    0.000 tor
+         300    0.000    0.000    0.000    0.000 {built-in method torch._C._cuda_getDevice}
