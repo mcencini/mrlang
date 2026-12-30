@@ -287,3 +287,44 @@ rule unchanged.
 with independent double-precision Newton refits in both directions
 for each cotangent. It also checks a scalar case where dropping
 residual curvature changes the sensitivity by more than five percent.
+
+### Stationary fits with a fixed acquisition
+
+For data in acquisition space, give both products the same fixed
+linear operator E used for the fit. For example, with a CPU SENSE
+encoding whose input matches the contrast-first signal, use
+
+```python
+fit = mr.gauss_newton(model, E, data, x, lam=3.0, damping=0, iters=15)
+options = dict(encoding=E, solution=fit, lam=3.0)
+dx = model.stationary_jvp(data, x, data, **options)
+gy, gx0, glam = model.stationary_vjp(data, x, torch.ones_like(fit), **options)
+```
+
+With `J = DF(x)` at the candidate, the equations become
+
+```text
+r    = E.H(E(F(x)) - y)
+C v  = second_order(x, v).H(r) + λ v
+H v  = C v + J.H(E.H(E(J(v))))
+H dx = J.H(E.H(dy)) + λ dx0 - dλ (x - x0)
+```
+
+The data pullback is `E(J(v))` for `H v = w`. The prior and penalty
+pullbacks are unchanged. E and its real adjoint must stay fixed and
+act on complex64 CPU arrays. The implementation applies each direction
+explicitly, so a specialized approximate normal cannot change the
+stationary equation. Trainable acquisition parameters are unsupported.
+
+Spatial coupling invalidates independent voxel normalization. The
+stationarity and residual tests above therefore use global norms and
+CG uses one scale for the entire right hand side. Only C is guaranteed
+to be voxel-local. Its smallest Gershgorin lower bound over all voxels
+also bounds H from below because the remaining term has quadratic form
+`||E(J(v))||²`. This check can reject a positive definite H when C alone
+fails the test. The response solve always includes both terms.
+
+`test_encoded_against_refits` in `src/tests/test_stationary_signal.py`
+uses a weighted two-coil acquisition on a 3 × 3 grid. It checks both
+products against independent Newton refits with an explicit centered
+complex128 DFT and checks each pullback direction separately.

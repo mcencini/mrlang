@@ -208,26 +208,33 @@ class SignalModel(NonlinearOperator):
         *,
         solution: torch.Tensor,
         lam: float,
+        encoding: LinearOperator | None = None,
         dx0: torch.Tensor | None = None,
         dlam: float = 0.0,
         iters: int = 50,
     ) -> torch.Tensor:
-        """Local sensitivity of an unencoded, regularized voxel fit.
+        """Local sensitivity of a regularized signal fit.
 
         Supply a detached stationary point of
-        ``||F(x) - y||² + lam ||x - x0||²``, e.g. from gauss_newton.
+        ``||E F(x) - y||² + lam ||x - x0||²``, e.g. from gauss_newton.
+        Pass a fixed linear acquisition E as ``encoding`` (default identity).
         Return its directional derivative for data, prior and penalty
         changes ``dy, dx0, dlam``. Uses the full Hessian including residual
-        curvature. Raises if stationarity, positive diagonal dominance
-        or sensitivity solve accuracy cannot be established.
+        curvature. Checks stationarity, a conservative positive curvature
+        bound and solve accuracy. With an encoding the bound uses only
+        the penalty and residual curvature and both residual checks are
+        global because voxels can interact.
 
         Smooth CPU signal equations with automatic derivatives only.
         Inputs are fixed, detached float32 parameters and complex64
-        contrast-first images. No AD through this explicit product.
+        data in acquisition space or contrast-first images. No AD through
+        this explicit product.
         """
         from ._signal_sensitivity import response
 
-        return response(self, solution, y, x0, dy, lam, iters, dx0=dx0, dlam=dlam)
+        return response(
+            self, solution, y, x0, dy, lam, iters, encoding=encoding, dx0=dx0, dlam=dlam
+        )
 
     @torch.no_grad()
     def stationary_vjp(
@@ -238,6 +245,7 @@ class SignalModel(NonlinearOperator):
         *,
         solution: torch.Tensor,
         lam: float,
+        encoding: LinearOperator | None = None,
         iters: int = 50,
     ) -> tuple[torch.Tensor, torch.Tensor, float]:
         """Real adjoint of stationary_jvp with the same checks and scope.
@@ -249,7 +257,17 @@ class SignalModel(NonlinearOperator):
         """
         from ._signal_sensitivity import response
 
-        return response(self, solution, y, x0, cotangent, lam, iters, adjoint=True)
+        return response(
+            self,
+            solution,
+            y,
+            x0,
+            cotangent,
+            lam,
+            iters,
+            encoding=encoding,
+            adjoint=True,
+        )
 
     def _pulled(self, x: torch.Tensor, v: torch.Tensor) -> torch.Tensor | None:
         own = any(hasattr(self.model, n) for n in ("jacobian", "A_jvp", "A_vjp"))
