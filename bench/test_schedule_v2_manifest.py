@@ -34,8 +34,11 @@ class TestManifest(unittest.TestCase):
             for index, ids in enumerate(blocks):
                 for key in ids:
                     rng = random.Random(m["order_seeds"][device][index][key])
-                    record = publicize(ordinary(), next(c for c in m["cases"] if c["id"] == key),
-                                       m["order_seeds"][device][index][key])
+                    record = publicize(
+                        ordinary(),
+                        next(c for c in m["cases"] if c["id"] == key),
+                        m["order_seeds"][device][index][key],
+                    )
                     labels = sorted(record["routes"])
                     order = [rng.sample(labels, len(labels)) for _ in range(9)]
                     record.update(

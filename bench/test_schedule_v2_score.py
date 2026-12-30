@@ -42,7 +42,9 @@ def fixture():
 
 
 def route(t):
-    return dict(ms=[t] * 9, peak_bytes=[100 * PAGE] * 3, errors=[0] * 9, max_abs=0, worst=[0])
+    return dict(
+        ms=[t] * 9, peak_bytes=[100 * PAGE] * 3, errors=[0] * 9, max_abs=0, worst=[0]
+    )
 
 
 def ordinary():
@@ -74,13 +76,18 @@ def ordinary():
 def refresh_account(r):
     """Refresh synthetic producer totals after a deliberate peak mutation."""
     p = r["public"]
-    shared = sum(r[k] for k in ("shared_tables_and_code_bytes", "fft_plans_bytes", "blas_work_bytes"))
+    shared = sum(
+        r[k]
+        for k in ("shared_tables_and_code_bytes", "fft_plans_bytes", "blas_work_bytes")
+    )
     account = {}
     for n, route in p["routes"].items():
         own = p["kept"][n]["beside"] + p["kept"][n]["library_work"]
         account[n] = max(route["peak_bytes"]) - own + shared
         if n in r.get("in_place", {}):
-            account[n + ", in place"] = max(r["in_place"][n]["peak_bytes"]) - own + shared
+            account[n + ", in place"] = (
+                max(r["in_place"][n]["peak_bytes"]) - own + shared
+            )
     highest = max(account, key=account.get)
     first = r["first"]["driver_peak_bytes"]
     r["account"] = account
@@ -96,9 +103,13 @@ def publicize(r, case, seed):
     rng = random.Random(seed ^ 2)
     shots = case.get("shots", 1) if case.get("group") == "motion" else 1
     expected = {n: [f"{n}:{i}" for i in range(shots)] for n in labels}
-    traces = {n: {phase: [expected[n].copy() for _ in range(k)]
-                  for phase, k in (("peak", 3), ("warm", 2), ("rounds", 9))}
-              for n in labels}
+    traces = {
+        n: {
+            phase: [expected[n].copy() for _ in range(k)]
+            for phase, k in (("peak", 3), ("warm", 2), ("rounds", 9))
+        }
+        for n in labels
+    }
     calls = deepcopy(r["routes"])
     for route in calls.values():
         route["errors"].insert(0, 0)
@@ -110,39 +121,78 @@ def publicize(r, case, seed):
         addresses_mod_2mib={"x": 1234, "maps": 17},
         baseline_bytes=10 * PAGE,
         card_bytes=r["device_limit_bytes"] + 10 * PAGE,
-        instrumented=True, inputs_unchanged=True,
-        shared_tables_and_code_bytes=0, fft_plans_bytes=0, blas_work_bytes=0,
-        first=dict(plan=expected["C"].copy(), polled=False, driver_peak_bytes=101 * PAGE),
-        watched=dict(plan=expected["C"].copy(), polled=True, driver_peak_bytes=102 * PAGE,
-                     error=0, hashes=deepcopy(r["hashes"]), cold_state="fresh_process",
-                     wisdom_empty=True, baseline_bytes=10 * PAGE,
-                     limit_bytes=r["device_limit_bytes"]),
+        instrumented=True,
+        inputs_unchanged=True,
+        shared_tables_and_code_bytes=0,
+        fft_plans_bytes=0,
+        blas_work_bytes=0,
+        first=dict(
+            plan=expected["C"].copy(), polled=False, driver_peak_bytes=101 * PAGE
+        ),
+        watched=dict(
+            plan=expected["C"].copy(),
+            polled=True,
+            driver_peak_bytes=102 * PAGE,
+            error=0,
+            hashes=deepcopy(r["hashes"]),
+            cold_state="fresh_process",
+            wisdom_empty=True,
+            baseline_bytes=10 * PAGE,
+            limit_bytes=r["device_limit_bytes"],
+        ),
         scored_elapsed_s=180,
-        public=dict(routes=calls, aliases={}, refused={}, plans=traces,
-                    against={n: "C" if n == "C" else "H" for n in labels},
-                    reference_hashes={"C": SHA, "H": SHA},
-                    reference_norms={"C": 1.0, "H": 1.0},
-                    storage={n: {"x": 1234, "maps": PAGE + 17} for n in labels},
-                    setup_order=labels, resident_bytes=dict.fromkeys(labels, PAGE),
-                    order=[rng.sample(labels, len(labels)) for _ in range(9)],
-                    elapsed_s=100, contradictions={},
-                    verified={n: dict(by="each shot alone" if shots > 1 else "a second copy",
-                                      counted=True, launches=shots, agrees=True) for n in labels},
-                    kept={n: dict(beside=0, library_work=0) for n in labels}),
+        public=dict(
+            routes=calls,
+            aliases={},
+            refused={},
+            plans=traces,
+            against={n: "C" if n == "C" else "H" for n in labels},
+            reference_hashes={"C": SHA, "H": SHA},
+            reference_norms={"C": 1.0, "H": 1.0},
+            storage={n: {"x": 1234, "maps": PAGE + 17} for n in labels},
+            setup_order=labels,
+            resident_bytes=dict.fromkeys(labels, PAGE),
+            order=[rng.sample(labels, len(labels)) for _ in range(9)],
+            elapsed_s=100,
+            contradictions={},
+            verified={
+                n: dict(
+                    by="each shot alone" if shots > 1 else "a second copy",
+                    counted=True,
+                    launches=shots,
+                    agrees=True,
+                )
+                for n in labels
+            },
+            kept={n: dict(beside=0, library_work=0) for n in labels},
+        ),
     )
     if case["suite"] == "core" and case["index"] in (35, 38, 41, 44):
         r["spends"] = True
-        r["in_place"] = {n: dict(peak_bytes=[100 * PAGE] * 3, errors=[0] * 3,
-                                plans={"peak": deepcopy(traces[n]["peak"])}) for n in labels}
+        r["in_place"] = {
+            n: dict(
+                peak_bytes=[100 * PAGE] * 3,
+                errors=[0] * 3,
+                plans={"peak": deepcopy(traces[n]["peak"])},
+            )
+            for n in labels
+        }
     refresh_account(r)
     return r
 
 
 def rows(manifest, device):
     return [
-        dict(publicize(ordinary(), next(c for c in manifest["cases"] if c["id"] == k),
-                       manifest["order_seeds"][device][i][k]),
-             device=device, block=i + 1, id=k)
+        dict(
+            publicize(
+                ordinary(),
+                next(c for c in manifest["cases"] if c["id"] == k),
+                manifest["order_seeds"][device][i][k],
+            ),
+            device=device,
+            block=i + 1,
+            id=k,
+        )
         for i, block in enumerate(manifest["devices"][device])
         for k in block
     ]
@@ -222,7 +272,11 @@ class TestRound(unittest.TestCase):
     def test_strict_all_starts_and_median_of_peaks(self):
         r = ordinary()
         unmodified = start(r, self.case)
-        r["public"]["routes"]["C"]["peak_bytes"] = [101 * PAGE + 1, 100 * PAGE, 103 * PAGE]
+        r["public"]["routes"]["C"]["peak_bytes"] = [
+            101 * PAGE + 1,
+            100 * PAGE,
+            103 * PAGE,
+        ]
         refresh_account(r)
         changed = start(r, self.case)
         starts = [changed, unmodified, unmodified]
@@ -284,6 +338,7 @@ class TestRound(unittest.TestCase):
         second = deepcopy(r)
         second["retirement"]["R"]["ms"][1] = 109
         self.assertFalse(start(second, self.case)["retirement"]["eligible"])
+
 
 class TestEvidence(unittest.TestCase):
     case = dict(suite="core", index=1)
@@ -423,7 +478,6 @@ class TestEvidence(unittest.TestCase):
             with self.assertRaises((ValueError, KeyError)):
                 start(r, self.case)
 
-
     def test_watched_and_first(self):
         for spoil in (
             lambda r: r.pop("watched"),
@@ -470,7 +524,15 @@ class TestEvidence(unittest.TestCase):
         r = publicize(r, case, 0)
         public = r["public"]
         r["expected_plans"]["short / plan"] = r["expected_plans"]["given / plan"].copy()
-        for k in ("routes", "plans", "against", "storage", "resident_bytes", "kept", "verified"):
+        for k in (
+            "routes",
+            "plans",
+            "against",
+            "storage",
+            "resident_bytes",
+            "kept",
+            "verified",
+        ):
             public[k].pop("short / plan")
         public["setup_order"].remove("short / plan")
         public["refused"] = {"short / plan": "no short form"}
@@ -492,7 +554,6 @@ class TestEvidence(unittest.TestCase):
         with self.assertRaises(ValueError):
             start(r, case)
 
-
     def test_zero_reference(self):
         r = ordinary()
         r["public"]["reference_norms"] = {"C": 0.0, "H": 0.0}
@@ -505,8 +566,11 @@ class TestEvidence(unittest.TestCase):
 
     def test_structural_rule_absence_only(self):
         r = ordinary()
-        r.update(rules=None, rules_absent_reason="structurally absent",
-                 rules_structurally_absent=True)
+        r.update(
+            rules=None,
+            rules_absent_reason="structurally absent",
+            rules_structurally_absent=True,
+        )
         start(r, self.case)
         r["rules_structurally_absent"] = False
         with self.assertRaises(ValueError):

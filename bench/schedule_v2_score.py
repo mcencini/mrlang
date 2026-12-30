@@ -159,28 +159,50 @@ def public_calls(row, case):
     ways = row["ways"]
     require(isinstance(ways, list), "missing enumerator")
     names([w["name"] for w in ways])
-    require(all(isinstance(w["state"], str) and w["state"].strip() for w in ways),
-            "candidate state")
-    require(all(w["state"] == "eligible" or
-                isinstance(w.get("reason"), str) and w["reason"].strip() for w in ways),
-            "missing rejection reason")
-    require({w["name"] for w in ways if w["state"] == "eligible"} == generated,
-            "eligible comparator omitted")
+    require(
+        all(isinstance(w["state"], str) and w["state"].strip() for w in ways),
+        "candidate state",
+    )
+    require(
+        all(
+            w["state"] == "eligible"
+            or isinstance(w.get("reason"), str)
+            and w["reason"].strip()
+            for w in ways
+        ),
+        "missing rejection reason",
+    )
+    require(
+        {w["name"] for w in ways if w["state"] == "eligible"} == generated,
+        "eligible comparator omitted",
+    )
     check_order(named, row["order"])
     routes = dict(public["routes"])
     require({"C", "H"} <= routes.keys(), "missing ordinary or hand route")
     require(routes.keys() <= listed, "unexpected public route")
     absent = listed - routes.keys()
     aliases = public["aliases"]
-    require(isinstance(aliases, dict) and aliases.keys() == absent, "missing public comparator")
+    require(
+        isinstance(aliases, dict) and aliases.keys() == absent,
+        "missing public comparator",
+    )
     require(public["refused"].keys() == absent, "unaccounted public refusal")
     for name in absent:
         target = aliases[name]
-        require(isinstance(public["refused"][name], str) and public["refused"][name].strip(),
-                "missing alias refusal reason")
-        require(case["suite"] == "core" and 25 <= case["index"] <= 44
-                and name.startswith("short / ") and target == "given / " + name[8:]
-                and target in routes and target in generated, "invalid public alias")
+        require(
+            isinstance(public["refused"][name], str)
+            and public["refused"][name].strip(),
+            "missing alias refusal reason",
+        )
+        require(
+            case["suite"] == "core"
+            and 25 <= case["index"] <= 44
+            and name.startswith("short / ")
+            and target == "given / " + name[8:]
+            and target in routes
+            and target in generated,
+            "invalid public alias",
+        )
     expected = row["expected_plans"]
     require(expected.keys() == listed, "missing expected plan identity")
     shots = case.get("shots", 1) if case.get("group") == "motion" else 1
@@ -193,87 +215,143 @@ def public_calls(row, case):
     require(traces.keys() == routes.keys(), "missing public plan traces")
     references = public["against"]
     ref_hashes, norms = public["reference_hashes"], public["reference_norms"]
-    require(ref_hashes.keys() == norms.keys() == {"C", "H"}
-            and all(map(digest, ref_hashes.values()))
-            and all(map(number, norms.values())), "reference evidence")
+    require(
+        ref_hashes.keys() == norms.keys() == {"C", "H"}
+        and all(map(digest, ref_hashes.values()))
+        and all(map(number, norms.values())),
+        "reference evidence",
+    )
     if case["suite"] == "composition":
-        require(ref_hashes["C"] == ref_hashes["H"] and norms["C"] == norms["H"],
-                "different independent composition references")
+        require(
+            ref_hashes["C"] == ref_hashes["H"] and norms["C"] == norms["H"],
+            "different independent composition references",
+        )
     require(references.keys() == routes.keys(), "missing public references")
     # C operates on the first encoding, all other routes on the second.
     # For compositions both keys point to the same independent reference.
     for name, route in routes.items():
-        require(references[name] == ("C" if name == "C" else "H"), "wrong reference assignment")
+        require(
+            references[name] == ("C" if name == "C" else "H"),
+            "wrong reference assignment",
+        )
         check_route(route, error_limit(row, case, name), public=True)
         if norms[references[name]] == 0:
-            require(route["max_abs"] == 0 and not any(route["errors"]), "nonzero zero-reference output")
-        plan_calls(traces[name], expected[name], {"peak": 3, "warm": 2, "rounds": ROUNDS})
+            require(
+                route["max_abs"] == 0 and not any(route["errors"]),
+                "nonzero zero-reference output",
+            )
+        plan_calls(
+            traces[name], expected[name], {"peak": 3, "warm": 2, "rounds": ROUNDS}
+        )
     check_order(routes, public["order"])
     # Actual operand storage pointers, not merely equal content hashes.
     storage = row["storage"]
-    require(isinstance(storage, dict) and storage and
-            all(integer(v) and v > 0 for v in storage.values()), "storage identities")
+    require(
+        isinstance(storage, dict)
+        and storage
+        and all(integer(v) and v > 0 for v in storage.values()),
+        "storage identities",
+    )
     require(public["storage"].keys() == routes.keys(), "missing route storage")
-    require(all(v == storage for v in public["storage"].values()), "different route storage")
+    require(
+        all(v == storage for v in public["storage"].values()), "different route storage"
+    )
     require(names(public["setup_order"]) == routes.keys(), "missing setup order")
-    require(row["addresses_mod_2mib"] == {k: v % PAGE for k, v in storage.items()},
-            "storage alignment")
+    require(
+        row["addresses_mod_2mib"] == {k: v % PAGE for k, v in storage.items()},
+        "storage alignment",
+    )
     resident = public["resident_bytes"]
-    require(resident.keys() == routes.keys() and all(map(integer, resident.values())),
-            "resident table evidence")
+    require(
+        resident.keys() == routes.keys() and all(map(integer, resident.values())),
+        "resident table evidence",
+    )
     require(integer(row["baseline_bytes"]), "missing memory baseline")
     # Single shot normal is scored with its measured whole-normal memory, not
     # the out-of-place diagnostic peak. Whole ShotSense calls already include it.
     shot_normal = case["suite"] == "core" and case["index"] in (35, 38, 41, 44)
     if shot_normal:
-        require(type(row["spends"]) is bool, "missing resolved in-place predicate")
+        require(isinstance(row["spends"], bool), "missing resolved in-place predicate")
         in_place = row["in_place"]
-        require(routes.keys() <= in_place.keys() <= listed, "incomplete in-place evidence")
+        require(
+            routes.keys() <= in_place.keys() <= listed, "incomplete in-place evidence"
+        )
         for name, r in in_place.items():
-            require(isinstance(r["peak_bytes"], list) and len(r["peak_bytes"]) == 3
-                    and all(map(integer, r["peak_bytes"])), "invalid in-place peak")
-            require(isinstance(r["errors"], list) and len(r["errors"]) == 3,
-                    "missing in-place output errors")
+            require(
+                isinstance(r["peak_bytes"], list)
+                and len(r["peak_bytes"]) == 3
+                and all(map(integer, r["peak_bytes"])),
+                "invalid in-place peak",
+            )
+            require(
+                isinstance(r["errors"], list) and len(r["errors"]) == 3,
+                "missing in-place output errors",
+            )
             for error in r["errors"]:
                 correct(error)
             plan_calls(r["plans"], expected[name], {"peak": 3})
-        routes = {name: r | dict(peak_bytes=in_place[name]["peak_bytes"])
-                  for name, r in routes.items()}
+        routes = {
+            name: r | dict(peak_bytes=in_place[name]["peak_bytes"])
+            for name, r in routes.items()
+        }
     for name in routes:
         # Resident bytes are disclosed separately, but not subtracted. They
         # must be included in the live peak on the same measurement baseline.
-        require(resident[name] <= min(routes[name]["peak_bytes"]), "resident exceeds peak")
+        require(
+            resident[name] <= min(routes[name]["peak_bytes"]), "resident exceeds peak"
+        )
     rule = row["rules"]
     if rule is not None:
         require(rule in generated, "bad rules route")
         rule = aliases.get(rule, rule)
         require(rule in routes, "lost rules route")
     else:
-        require(isinstance(row["rules_absent_reason"], str)
-                and row["rules_absent_reason"].strip()
-                and row["rules_structurally_absent"] is True, "missing rules")
+        require(
+            isinstance(row["rules_absent_reason"], str)
+            and row["rules_absent_reason"].strip()
+            and row["rules_structurally_absent"] is True,
+            "missing rules",
+        )
     first, watched = row["first"], row["watched"]
     correct(row["warm_error"])
     if norms["C"] == 0:
-        require(row["first_error"] == row["warm_error"] == 0
-                and row["first_max_abs"] == 0 and row["warm_max_abs"] == 0,
-                "nonzero zero-reference ordinary output")
+        require(
+            row["first_error"] == row["warm_error"] == 0
+            and row["first_max_abs"] == 0
+            and row["warm_max_abs"] == 0,
+            "nonzero zero-reference ordinary output",
+        )
     require(first["plan"] == expected["C"], "first choice changed")
     plan(watched["plan"], shots)  # may differ, never used to replace C
     correct(watched["error"])
     if norms["C"] == 0:
-        require(watched["error"] == watched["max_abs"] == 0, "nonzero zero-reference replay")
+        require(
+            watched["error"] == watched["max_abs"] == 0, "nonzero zero-reference replay"
+        )
     require(watched["hashes"] == row["hashes"], "different watched input")
-    require(watched["cold_state"] in ("fresh_process", "equivalent_initial_state")
-            and watched["wisdom_empty"] is True, "watched replay not cold")
-    require(first["polled"] is False and watched["polled"] is True, "cold instrumentation")
+    require(
+        watched["cold_state"] in ("fresh_process", "equivalent_initial_state")
+        and watched["wisdom_empty"] is True,
+        "watched replay not cold",
+    )
+    require(
+        first["polled"] is False and watched["polled"] is True, "cold instrumentation"
+    )
     require(all(integer(x["driver_peak_bytes"]) for x in (first, watched)), "cold peak")
-    require(row["cold_peak_bytes"] == max(first["driver_peak_bytes"],
-                                         watched["driver_peak_bytes"]), "cold maximum")
+    require(
+        row["cold_peak_bytes"]
+        == max(first["driver_peak_bytes"], watched["driver_peak_bytes"]),
+        "cold maximum",
+    )
     elapsed = row["scored_elapsed_s"]
-    require(number(public["elapsed_s"]) and public["elapsed_s"] > 0
-            and number(row["first_s"]) and number(elapsed)
-            and elapsed >= row["first_s"] + public["elapsed_s"], "public elapsed missing")
+    require(
+        number(public["elapsed_s"])
+        and public["elapsed_s"] > 0
+        and number(row["first_s"])
+        and number(elapsed)
+        and elapsed >= row["first_s"] + public["elapsed_s"],
+        "public elapsed missing",
+    )
     return routes, routes.keys() - CONTROLS, rule, elapsed, resident
 
 
@@ -350,24 +428,45 @@ def public_budget(row):
     """Check producer arithmetic independently; a clean exceedance is a miss."""
     public = row["public"]
     routes = public["routes"]
-    require(row["instrumented"] is True and row["inputs_unchanged"] is True,
-            "missing instrumented immutable operands")
+    require(
+        row["instrumented"] is True and row["inputs_unchanged"] is True,
+        "missing instrumented immutable operands",
+    )
     require(public["contradictions"] == {}, "execution contradiction")
     verified = public["verified"]
     require(verified.keys() == routes.keys(), "missing execution witness")
     for witness in verified.values():
-        require(witness["by"] in ("a second copy", "each shot alone")
-                and type(witness["counted"]) is bool
-                and integer(witness["launches"]) and witness["launches"] > 0
-                and witness["agrees"] is True, "invalid execution witness")
+        require(
+            witness["by"] in ("a second copy", "each shot alone")
+            and isinstance(witness["counted"], bool)
+            and integer(witness["launches"])
+            and witness["launches"] > 0
+            and witness["agrees"] is True,
+            "invalid execution witness",
+        )
     limit = row["device_limit_bytes"]
     watched = row["watched"]
-    require(all(map(integer, (row["card_bytes"], row["baseline_bytes"],
-                              watched["baseline_bytes"], watched["limit_bytes"])))
-            and row["card_bytes"] - row["baseline_bytes"] == limit
-            and row["card_bytes"] - watched["baseline_bytes"] == watched["limit_bytes"]
-            and watched["limit_bytes"] > 0, "inconsistent device capacity")
-    terms = [row[k] for k in ("shared_tables_and_code_bytes", "fft_plans_bytes", "blas_work_bytes")]
+    require(
+        all(
+            map(
+                integer,
+                (
+                    row["card_bytes"],
+                    row["baseline_bytes"],
+                    watched["baseline_bytes"],
+                    watched["limit_bytes"],
+                ),
+            )
+        )
+        and row["card_bytes"] - row["baseline_bytes"] == limit
+        and row["card_bytes"] - watched["baseline_bytes"] == watched["limit_bytes"]
+        and watched["limit_bytes"] > 0,
+        "inconsistent device capacity",
+    )
+    terms = [
+        row[k]
+        for k in ("shared_tables_and_code_bytes", "fft_plans_bytes", "blas_work_bytes")
+    ]
     require(all(map(integer, terms)), "invalid shared allocation")
     shared = sum(terms)
     kept = public["kept"]
@@ -388,18 +487,30 @@ def public_budget(row):
     for name in in_place.keys() - routes.keys():
         raw_peaks.append(max(in_place[name]["peak_bytes"]))
     reported = row["account"]
-    require(reported.keys() == account.keys() and all(map(integer, reported.values()))
-            and reported == account, "inconsistent aggregate allocation")
+    require(
+        reported.keys() == account.keys()
+        and all(map(integer, reported.values()))
+        and reported == account,
+        "inconsistent aggregate allocation",
+    )
     highest = row["highest"]
     high = max(account.values())
     first_peak = row["first"]["driver_peak_bytes"]
-    require(integer(highest["bytes"]) and highest["bytes"] == high
-            and account.get(highest["route"]) == high
-            and highest["cold"] == {"first": first_peak}, "inconsistent highest allocation")
-    require(row["over_the_hard_limit"] is (max(high, first_peak) > limit),
-            "inconsistent producer hard limit flag")
-    return (max(high, row["cold_peak_bytes"], *raw_peaks) <= limit
-            and watched["driver_peak_bytes"] <= watched["limit_bytes"])
+    require(
+        integer(highest["bytes"])
+        and highest["bytes"] == high
+        and account.get(highest["route"]) == high
+        and highest["cold"] == {"first": first_peak},
+        "inconsistent highest allocation",
+    )
+    require(
+        row["over_the_hard_limit"] is (max(high, first_peak) > limit),
+        "inconsistent producer hard limit flag",
+    )
+    return (
+        max(high, row["cold_peak_bytes"], *raw_peaks) <= limit
+        and watched["driver_peak_bytes"] <= watched["limit_bytes"]
+    )
 
 
 def start(row, case, *, named_diagnostic=False):
@@ -410,8 +521,11 @@ def start(row, case, *, named_diagnostic=False):
         for key in ("first_error", "warm_error"):
             if key in row:
                 correct(row[key])
-        for route_set in (row.get("routes", {}), row.get("public", {}).get("routes", {}),
-                          row.get("in_place", {})):
+        for route_set in (
+            row.get("routes", {}),
+            row.get("public", {}).get("routes", {}),
+            row.get("in_place", {}),
+        ):
             for name, route in route_set.items():
                 for error in route.get("errors", []):
                     correct(error, error_limit(row, case, name))
@@ -426,7 +540,9 @@ def start(row, case, *, named_diagnostic=False):
         routes = row["routes"]
         generated = names(row["generated"])
         require(generated == routes.keys() - CONTROLS, "generated coverage")
-        require(generated <= names(row["listed"]) <= routes.keys(), "untimed listed route")
+        require(
+            generated <= names(row["listed"]) <= routes.keys(), "untimed listed route"
+        )
         rounds(routes, row["order"])
         rules, elapsed, resident = row["rules"], row["elapsed_s"], {}
     else:
@@ -435,7 +551,10 @@ def start(row, case, *, named_diagnostic=False):
     if "K" not in routes:
         require(row["kernels_absent_reason"].strip(), "missing separate kernels")
         if not named_diagnostic:
-            require(row["kernels_structurally_absent"] is True, "missing runnable separate kernels")
+            require(
+                row["kernels_structurally_absent"] is True,
+                "missing runnable separate kernels",
+            )
     peaks = {k: median(r["peak_bytes"]) for k, r in routes.items()}
     if rules is None:
         require(row["rules_absent_reason"].strip(), "missing rules")
@@ -447,8 +566,11 @@ def start(row, case, *, named_diagnostic=False):
     require(integer(limit) and limit > 0 and integer(cold), "device budget")
     first = row["first_s"]
     require(number(elapsed) and number(first) and 0 < first <= elapsed, "clock")
-    budget = (max(cold, *(max(r["peak_bytes"]) for r in routes.values())) <= limit
-              if named_diagnostic else public_budget(row))
+    budget = (
+        max(cold, *(max(r["peak_bytes"]) for r in routes.values())) <= limit
+        if named_diagnostic
+        else public_budget(row)
+    )
     valid = elapsed <= 180 and budget
     strict = comparison(routes, peaks, cap, generated, valid)
     out = dict(
@@ -556,11 +678,20 @@ def device_score(manifest, sha, device, cases, records, hashes, named_diagnostic
                     rng = random.Random(manifest["order_seeds"][device][i - 1][k] ^ 2)
                     labels = sorted(row["public"]["routes"])
                     order = [rng.sample(labels, len(labels)) for _ in range(ROUNDS)]
-                    require(row["public"]["order"] == order, "different public round order")
+                    require(
+                        row["public"]["order"] == order, "different public round order"
+                    )
             if "hashes" in row:
                 require(hashes.setdefault(k, row["hashes"]) == row["hashes"], "data")
             starts[i, k] = result
-        except (ValueError, KeyError, TypeError, AttributeError, ArithmeticError, IndexError) as e:
+        except (
+            ValueError,
+            KeyError,
+            TypeError,
+            AttributeError,
+            ArithmeticError,
+            IndexError,
+        ) as e:
             problems.append(f"{i} {k} {e}")
             starts[i, k] = dict(unresolved=str(e))
     if observed != expected:
@@ -602,8 +733,10 @@ def device_score(manifest, sha, device, cases, records, hashes, named_diagnostic
 def score(manifest, sha, records, devices=DEVICES, *, named_diagnostic=False):
     require(digest(sha), "manifest hash")
     require(manifest["mode"] in ("development", "final"), "mode")
-    require(not named_diagnostic or manifest["mode"] == "development",
-            "named diagnostics forbidden for final manifest")
+    require(
+        not named_diagnostic or manifest["mode"] == "development",
+        "named diagnostics forbidden for final manifest",
+    )
     cases = design(manifest)
     by_device = defaultdict(list)
     for rec in records:
@@ -611,7 +744,8 @@ def score(manifest, sha, records, devices=DEVICES, *, named_diagnostic=False):
         by_device[rec["device"]].append(rec)
     hashes = {}
     return {
-        d: device_score(manifest, sha, d, cases, by_device[d], hashes, named_diagnostic) for d in devices
+        d: device_score(manifest, sha, d, cases, by_device[d], hashes, named_diagnostic)
+        for d in devices
     }
 
 
