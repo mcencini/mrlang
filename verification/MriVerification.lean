@@ -17,6 +17,8 @@ import MriVerification.StreamLifetime
 import MriVerification.ViewBounds
 import MriVerification.PassBindings
 import MriVerification.PassScratch
+import MriVerification.PassBorrow
+import MriVerification.PassSync
 import MriVerification.BFloatPairs
 import MriVerification.ConcurrentAccess
 import MriVerification.SolverLastUse
@@ -323,3 +325,35 @@ import MriVerification.StencilShift
 /-- info: 'MriVerification.PassScratch.side' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms MriVerification.PassScratch.side
+
+/-- info: 'MriVerification.PassBorrow.permissions' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.PassBorrow.permissions
+
+/-- info: 'MriVerification.PassBorrow.boundary' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.PassBorrow.boundary
+
+/-- info: 'MriVerification.PassBorrow.byte_bound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.PassBorrow.byte_bound
+
+/-- info: 'MriVerification.PassSync.shrinks' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.PassSync.shrinks
+
+/-- info: 'MriVerification.PassSync.bounded' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.PassSync.bounded
+
+/-- info: 'MriVerification.PassSync.terminal' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.PassSync.terminal
+
+/-- info: 'MriVerification.PassSync.reuse' does not depend on any axioms -/
+#guard_msgs in
+#print axioms MriVerification.PassSync.reuse
+
+/-- info: 'MriVerification.PassSync.exclusive' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.PassSync.exclusive

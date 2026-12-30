@@ -7,6 +7,9 @@ on:
       - "runtime/common/nufft_maps.h"
       - "runtime/common/compose.h"
       - "runtime/cuda/lines/lines.cuh"
+      - "runtime/cuda/lines/any.cu"
+      - "runtime/cuda/lines/transform.h"
+      - "src/tests/lanes_on_host.h"
       - "compiler/include/mrlang/Dialect/MRI/LocalStencil.h"
       - "compiler/test/local_stencil.cpp"
       - ".github/workflows/formal-verification.yml"
@@ -18,6 +21,9 @@ on:
       - "runtime/common/nufft_maps.h"
       - "runtime/common/compose.h"
       - "runtime/cuda/lines/lines.cuh"
+      - "runtime/cuda/lines/any.cu"
+      - "runtime/cuda/lines/transform.h"
+      - "src/tests/lanes_on_host.h"
       - "compiler/include/mrlang/Dialect/MRI/LocalStencil.h"
       - "compiler/test/local_stencil.cpp"
       - ".github/workflows/formal-verification.yml"
@@ -85,3 +91,13 @@ jobs:
           c++ -std=c++17 -O1 -I ../runtime diagnostics/check_pass_scratch.cpp -o "$RUNNER_TEMP/check_pass_scratch"
           "$RUNNER_TEMP/check_pass_scratch" > "$RUNNER_TEMP/ScratchProbe.lean"
           lake env lean "$RUNNER_TEMP/ScratchProbe.lean"
+      - name: Check borrowed CPU storage
+        run: |
+          g++ -std=c++17 -O0 -DMRLANG_LINES_LIBRARY -ffunction-sections -fdata-sections -Wl,--gc-sections -I ../runtime diagnostics/check_pass_borrow.cpp -o "$RUNNER_TEMP/check_pass_borrow"
+          "$RUNNER_TEMP/check_pass_borrow" > "$RUNNER_TEMP/BorrowProbe.lean"
+          lake env lean "$RUNNER_TEMP/BorrowProbe.lean"
+      - name: Check shared reduction barriers on host threads
+        run: |
+          c++ -std=c++17 -O1 -pthread -I ../runtime -I ../src/tests diagnostics/check_pass_sync.cpp -o "$RUNNER_TEMP/check_pass_sync"
+          timeout 60s "$RUNNER_TEMP/check_pass_sync" > "$RUNNER_TEMP/SyncProbe.lean"
+          lake env lean "$RUNNER_TEMP/SyncProbe.lean"
