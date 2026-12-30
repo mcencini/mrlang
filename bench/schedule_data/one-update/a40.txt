@@ -1,0 +1,25 @@
+256^3
+    0.7860 ms (0.7831 to 0.7923)  Reduce
+    1.2610 ms (1.2598 to 1.2624)  Turn
+    2.0456 ms (2.0436 to 2.0510)  both, as it is
+    1.8257 ms (1.8226 to 1.8286)  one pass
+    0.5367 ms (0.5340 to 0.5383)  a read and a write
+192^3
+    0.3357 ms (0.3337 to 0.3371)  Reduce
+    0.5420 ms (0.5414 to 0.5433)  Turn
+    0.8777 ms (0.8757 to 0.8788)  both, as it is
+    0.7843 ms (0.7835 to 0.7858)  one pass
+    0.2150 ms (0.2131 to 0.2165)  a read and a write
+32 slices of 256^2
+    0.1128 ms (0.1121 to 0.1134)  Reduce
+    0.1725 ms (0.1719 to 0.1727)  Turn
+    0.2846 ms (0.2838 to 0.2856)  both, as it is
+    0.2469 ms (0.2466 to 0.2475)  one pass
+    0.0638 ms (0.0636 to 0.0640)  a read and a write
+96^3
+    0.0593 ms (0.0592 to 0.0595)  Reduce
+    0.0833 ms (0.0830 to 0.0834)  Turn
+    0.1424 ms (0.1423 to 0.1425)  both, as it is
+    0.1181 ms (0.1178 to 0.1183)  one pass
+    0.0278 ms (0.0278 to 0.0280)  a read and a write
+no error
