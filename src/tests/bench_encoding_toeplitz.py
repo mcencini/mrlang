@@ -1,4 +1,4 @@
-"""Time a fresh CPU reconstruction and trajectory gradient on synthetic data."""
+"""Time a fresh CPU reconstruction and trajectory or data gradient on synthetic data."""
 
 import statistics
 import time
@@ -8,7 +8,7 @@ import torch
 from test_precond import smooth_maps, spokes
 
 
-def run(n, rank):
+def run(n, rank, *, data_only=False):
     torch.manual_seed(294)
     maps = smooth_maps(4, n, n)
     k = spokes(n, n + 3)
@@ -17,7 +17,8 @@ def run(n, rank):
 
     def fit(convolution):
         begin = time.perf_counter()
-        traj = k.clone().requires_grad_()
+        traj = k.clone().requires_grad_(not data_only)
+        data = b.requires_grad_(data_only)
         a = mr.Sense(
             maps,
             traj=traj,
@@ -29,10 +30,16 @@ def run(n, rank):
             psf_upsampling=2,
         )
         out = mr.solve(
-            mr.LeastSquares(a, b, 1.0), implicit=True, accuracy=1e-4, check=5
+            mr.LeastSquares(a, data, 1.0),
+            method="cg",
+            implicit=True,
+            accuracy=1e-4,
+            check=5,
         )
         mid = time.perf_counter()
-        (g,) = torch.autograd.grad(torch.view_as_real(out.x).square().sum(), traj)
+        (g,) = torch.autograd.grad(
+            torch.view_as_real(out.x).square().sum(), data if data_only else traj
+        )
         end = time.perf_counter()
         r = out.result
         assert ("Toeplitz" in r.reason) == convolution
@@ -61,7 +68,7 @@ def run(n, rank):
             if not error < 1e-3:
                 raise ValueError(f"relative discrepancy {error}")
             worst[j] = max(error, worst[j])
-    print("grid", n, "rank", rank)
+    print("grid", n, "rank", rank, "data only", data_only)
     for mode, measurements in times.items():
         print(
             "toeplitz",
@@ -81,3 +88,4 @@ if __name__ == "__main__":
     torch.set_num_threads(1)
     for rank in [0, 2]:
         run(48, rank)
+        run(48, rank, data_only=True)
