@@ -40,7 +40,7 @@ derivative semantics and memory allowance. Report cold setup, warm latency,
 peak working memory, iterations and the numerical checks on the original
 system. Separate planning measurements from execution measurements.
 
-- [ ] Cartesian parallel imaging with regular and irregular sampling.
+- [x] [Cartesian parallel imaging](#cartesian-reconstruction) with regular and irregular sampling.
 - [ ] Non-Cartesian and temporal subspace imaging with paired adjoints.
 - [ ] Quantitative reconstruction with dictionary projection inside the loop.
 - [ ] Nonlinear relaxation fitting with nonzero residual and a mixed derivative.
@@ -125,3 +125,55 @@ The final column uses an independent complex128 torch FFT on both
 outputs. The 64² policies ran the same method. The small difference
 there illustrates timing variability. A calibration can cost many
 replays even when it finds a faster method.
+
+## Cartesian reconstruction
+
+Run each command in a fresh process with native CPU libraries. The
+[paired records](data/cartesian-integration.jsonl) include actual methods,
+iterations, peak planned bytes and independent residuals. The example
+used the solver from 2e069119 with one CPU thread.
+
+```sh
+python -m bench.cartesian_integration regular
+python -m bench.cartesian_integration irregular
+```
+
+Generate acquisitions independently with centered complex128 PyTorch
+FFTs and round the measurements once to complex64. Six smooth coils
+have a 20-fold sensitivity ramp across a 128² complex phantom. Both
+masks keep exactly half the Fourier coefficients. Regular sampling
+keeps alternating columns. Irregular sampling uses a seeded permutation.
+Both reconstructions minimize the same damped least-squares objective
+for each acquisition, with damping √0.003, a 128 MiB solver-state
+allowance, up to 300 iterations and no derivative requested.
+
+Time the first encoding and problem construction (including lazy
+initialization), then the first structural solve. Calibrate for six
+rounds on vertical shifts 0 and 2. Compare the default `mr.solve`
+and `plan.solve` on ten fresh horizontal shifts, reversing order
+each time. Replay includes all per-call solver setup. After timing,
+recompute the original relative normal residual in complex128 using
+independent Fourier products. Reject either output above 1e-5.
+
+| Sampling | Construction | First solve | Calibration | Process peak RSS |
+|---|---:|---:|---:|---:|
+| Regular | 508 ms | 219 ms | 2443 ms | 308.8 MiB |
+| Irregular | 363 ms | 101 ms | 2800 ms | 302.3 MiB |
+
+| Sampling and policy | Method | Median | Median iterations | Peak solver arrays | Worst residual |
+|---|---|---:|---:|---:|---:|
+| Regular structural | Direct double | 36.36 ms | 0 | 2.625 MiB | 1.19e-7 |
+| Regular tuned | Jacobi CG | 30.77 ms | 15 | 2.500 MiB | 5.95e-7 |
+| Irregular structural | CG | 49.42 ms | 65 | 1.250 MiB | 3.98e-6 |
+| Irregular tuned | CG | 53.49 ms | 65 | 1.250 MiB | 3.98e-6 |
+
+The direct solve has no Krylov steps. Solver array peaks are modeled
+per policy. Linux peak RSS covers the entire process including imports,
+calibration, both methods and reference checks. It cannot attribute
+memory to a single solve.
+
+Jacobi won nine regular pairs. Dividing calibration time by the mean
+paired saving gives 231 replays to recover calibration on this run.
+The irregular scan kept the same CG method and gained nothing from
+calibration. The timing spread between those identical policies is
+one reason to check on fresh data before relying on a speedup.
