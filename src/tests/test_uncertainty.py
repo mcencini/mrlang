@@ -1652,3 +1652,55 @@ def test_noise_logical_scale(device, kind, axis, mixed):
         got = Noisy(data, lazy, coils, axis).draw(1, 2, 3)
         want = Noisy(data, std, coils, axis).draw(1, 2, 3)
         assert torch.equal(got, want)
+
+
+def test_failed_maps_normalize_nonfinite_entries(device):
+    maps = torch.tensor(
+        [[1.0, torch.inf, 2.0], [0.2, -torch.inf, torch.nan], [4.0, 9.0, 16.0]],
+        device=device,
+    )
+    expected = torch.tensor(
+        [[1.0, torch.nan, 2.0], [0.2, torch.nan, torch.nan], [4.0, 9.0, 16.0]],
+        device=device,
+    )
+    with pytest.warns(UserWarning, match="2 of 3 voxels"):
+        uncertainty._failed(maps, "run")
+    torch.testing.assert_close(maps, expected, equal_nan=True)
+
+
+def test_overflowed_gradient_variance_is_undefined(device):
+    y = Noisy(torch.zeros(2, dtype=torch.float32, device=device))
+    with pytest.warns(UserWarning, match="1 of 1 voxels"):
+        found = covariance(
+            lambda a: (a[0], a[1] * 1e20),
+            y,
+            space=0,
+            method="gradients",
+            check=False,
+        )
+    torch.testing.assert_close(found.variance(0), y.data.new_tensor(1.0))
+    assert torch.isnan(found.variance(1))
+    assert torch.isnan(found.std(1))
+
+
+@pytest.mark.parametrize("centred", [False, True])
+@pytest.mark.parametrize("which", [0, 1])
+@pytest.mark.parametrize("kind", [torch.float32, torch.complex64])
+def test_moments_reject_mixed_output_devices(device, monkeypatch, centred, which, kind):
+    made = [torch.ones(2, 3, device=device, dtype=kind) for _ in range(2)]
+    outputs = uncertainty._Outputs(made, 2, False)
+    sums = uncertainty._Moments(outputs, made[0].device, centred)
+
+    # Never enter a native dispatch with pointers belonging to different devices.
+    def forbidden(*args, **kwargs):
+        pytest.fail("native moments dispatch with mixed-device outputs")
+
+    monkeypatch.setattr(sums, "_run", forbidden)
+    other = "cpu" if made[0].is_cuda else "meta"
+    made[which] = torch.ones(2, 3, dtype=kind, device=other)
+    with pytest.raises(ValueError, match="same device as the moments"):
+        sums.add(outputs.alike(made))
+    assert sums.count == 0
+    assert torch.count_nonzero(sums.sum) == 0
+    if centred:
+        assert torch.count_nonzero(sums.mean) == 0

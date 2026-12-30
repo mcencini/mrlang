@@ -453,6 +453,10 @@ class _Moments:
         self.count += more
 
     def add(self, made: Sequence[torch.Tensor]) -> None:
+        if any(t.device != self.sum.device for t in made):
+            raise ValueError(
+                "covariance outputs must all be on the same device as the moments"
+            )
         made = [t.resolve_conj().resolve_neg().contiguous() for t in made]
         views = [self.outputs.view(made, i) for i in range(len(self.outputs.names))]
         self._run(PRODUCTS if self.mean is None else CENTRED, views, 1)
@@ -779,8 +783,10 @@ def _of_another(names, linear, small) -> None:
 def _failed(maps: torch.Tensor, what: str) -> None:
     """Says where a run failed: its voxels stay undefined, because to leave the run out
     would be an answer for the noise that did no harm."""
-    gone = int((~maps.isfinite()).reshape(len(maps), -1).any(0).sum())
+    invalid = ~maps.isfinite()
+    gone = int(invalid.reshape(len(maps), -1).any(0).sum())
     if gone:
+        maps.masked_fill_(invalid, torch.nan)
         warnings.warn(
             f"{gone} of {maps[0].numel()} voxels are not finite in at least one "
             f"{what}: their covariance is not defined, and nan here",
