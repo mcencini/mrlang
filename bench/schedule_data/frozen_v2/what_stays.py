@@ -43,9 +43,12 @@ def show(what: str, op, x) -> None:
     after = alive()
     now = torch.cuda.memory_allocated() - y.untyped_storage().nbytes() if held else 0
     print(f"  {what}: {(now - held) / 2**20:.2f} MiB more in PyTorch")
-    for k in after.keys() - before.keys():
-        n, shape, kind, t = after[k]
-        if n > 1 << 18 and k != y.untyped_storage().data_ptr():
+    found = {k: after[k] for k in after.keys() - before.keys()}
+    found.pop(y.untyped_storage().data_ptr(), None)
+    total = sum(v[0] for v in found.values()) / 2**20
+    print(f"    {total:.2f} MiB of it in {len(found)} tensors that Python can see")
+    for k, (n, shape, kind, t) in found.items():
+        if n > 1 << 14 and k != y.untyped_storage().data_ptr():
             print(f"    {n / 2**20:.2f} MiB {shape} {kind}: {holders(t)}")
 
 
@@ -55,8 +58,9 @@ for id in sys.argv[3:]:
     print(id, a["op"])
     show("the ordinary call", a["op"], a["x"])
     here = _lattice.stand_in(a["op"], dev)
-    told = here._kept.get(("choice", dev), {}).get("selected")
-    print("  it took", told)
+    choice = here._kept.get(("choice", dev), {})
+    told = choice.get("selected")
+    print("  it took", told, choice.get("decision"), list(choice))
     del a, here
     b = made()
     show("by hand", b["by_hand"], b["x"])
