@@ -195,3 +195,35 @@ independent system (K + s I) u + Rᴴ λ = load. It compares reactions
 against −Rᴴ λ, then compares joint gradients and Hessian-vector
 products of a reaction loss in loads, prescribed values, material
 coefficients, spacing and shift. The mask remains fixed.
+
+### Distributed springs with moving anchors
+
+Use `springs=(rate, anchor)` with either implicit equilibrium function
+to apply a local restoring force on individual displacement components.
+Both tensors have the load shape. The spring rate is float32, finite
+and nonnegative. The anchor displacement is complex64 and finite,
+including at zero rate. Both can be trained.
+
+Writing D for the diagonal of rates and a for the anchor field,
+the springs exert D(a − u). The free equations become
+
+    (K + s I + D) u = load + D a.
+
+The solver adds the diagonal pointwise and keeps the separate positive
+shift. This is a grid-site model with unit weights. There is no
+implicit conversion from surface traction to nodal force. Zero rates
+can isolate a subset of sites. At zero rate the anchor derivative
+vanishes, but the derivative with respect to the rate can remain
+nonzero.
+
+Exact displacement constraints can coexist with springs. With
+`return_reaction=True`, the reported force is the one the exact
+constraint must supply after accounting for the spring. At prescribed
+components it equals (K + s I) u − load − D(a − u). To obtain the
+spring force itself, evaluate `rate * (anchor - u)` on all components.
+
+The CPU tests compare both constitutive laws with independent dense
+systems augmented by diagonal spring stiffness, including mixed
+Hessian-vector products of support force losses. A separate check
+sets the Lamé moduli to zero and recovers the uncoupled solution
+`(load + rate * anchor) / (shift + rate)` without prescribed components.

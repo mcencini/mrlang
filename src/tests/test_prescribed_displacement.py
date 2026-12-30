@@ -10,7 +10,9 @@ from test_elasticity import full_energy
 from test_stencil import compiler  # noqa: F401
 
 
-def constrained(energy, fixed, load, values, h, shift, *material, reactions=False):
+def constrained(
+    energy, fixed, load, values, h, shift, *material, reactions=False, springs=None
+):
     # Recover the unprojected stiffness from the full strain energy.
     k = torch.autograd.functional.hessian(
         lambda u: energy(grid(h), u, *material),
@@ -19,6 +21,10 @@ def constrained(energy, fixed, load, values, h, shift, *material, reactions=Fals
     )
     eye = torch.eye(load.numel(), dtype=load.dtype)
     a = k.reshape_as(eye) + shift * eye
+    if springs is not None:
+        rate, anchor = springs
+        a = a + torch.diag(rate.flatten())
+        load = load + rate * anchor
     rows = eye[fixed.flatten()]
     zeros = load.new_zeros(len(rows), len(rows))
     system = torch.cat((torch.cat((a, rows.T), 1), torch.cat((rows, zeros), 1)))
@@ -34,8 +40,10 @@ def constrained(energy, fixed, load, values, h, shift, *material, reactions=Fals
 
 @pytest.mark.usefixtures("compiler")
 @pytest.mark.parametrize("isotropic", [False, True])
-@pytest.mark.parametrize("reactions", [False, True])
-def test_prescribed_displacement(isotropic, reactions):
+@pytest.mark.parametrize(
+    "reactions, spring", [(False, False), (True, False), (True, True)]
+)
+def test_prescribed_displacement(isotropic, reactions, spring):
     gen = torch.Generator().manual_seed(659)
     b, stiffness, h, shift = data()
     d = torch.randn(b.shape, dtype=b.dtype, generator=gen)
@@ -52,6 +60,11 @@ def test_prescribed_displacement(isotropic, reactions):
         solve, energy = anisotropic_equilibrium, reference
         material = (stiffness,)
     args = (b, d, h, shift, *material)
+    if spring:
+        rate = torch.rand(b.shape, generator=gen)
+        rate[0, 0, 0] = 0
+        anchor = torch.randn(b.shape, dtype=b.dtype, generator=gen)
+        args += (rate, anchor)
     directions = tuple(torch.randn(a.shape, dtype=a.dtype, generator=gen) for a in args)
     ref = tuple(
         a.to(torch.complex128 if a.is_complex() else torch.float64).requires_grad_()
@@ -62,20 +75,27 @@ def test_prescribed_displacement(isotropic, reactions):
         return solve(
             grid(spacing),
             load,
-            *coeffs,
+            *coeffs[: len(material)],
             shift=s,
             iters=60,
             tol=5e-6,
             prescribed=fixed,
             values=values,
             return_reaction=reactions,
+            springs=coeffs[-2:] if spring else None,
         )
 
     def loss(output):
         x = output[1] if reactions else output
         return (x[0] + 0.3j * x[1]).abs().square().mean()
 
-    y = constrained(energy, fixed, *ref, reactions=reactions)
+    y = constrained(
+        energy,
+        fixed,
+        *ref[: 4 + len(material)],
+        reactions=reactions,
+        springs=ref[-2:] if spring else None,
+    )
     want = torch.autograd.grad(loss(y), ref, create_graph=True)
     curvature = torch.autograd.grad(
         want, ref, tuple(v.to(a) for a, v in zip(ref, directions, strict=True))
@@ -95,6 +115,9 @@ def test_prescribed_displacement(isotropic, reactions):
         )
     else:
         assert not g[0][fixed].any()
+    if spring:
+        assert g[-2][0, 0, 0].abs() > 0
+        assert g[-1][0, 0, 0] == 0
     assert torch.equal(x[fixed], d[fixed])
     assert not g[1][~fixed].any()
     for result, expected in zip((x, *g, *hv), (y, *want, *curvature), strict=True):
@@ -153,3 +176,28 @@ def test_support_force_requires_finite_applied_load():
         anisotropic_equilibrium(
             grid(h), b, c, prescribed=fixed, values=torch.zeros_like(b), **opts
         )
+
+
+@pytest.mark.usefixtures("compiler")
+def test_distributed_springs_without_constraints():
+    b, _, h, s = data()
+    zero = torch.tensor(0.0)
+    rate = torch.arange(b.numel(), dtype=torch.float32).reshape_as(b)
+    anchor = 0.4j * b
+
+    def solve(springs):
+        return isotropic_equilibrium(
+            grid(h), b, zero, zero, shift=s, iters=50, tol=5e-6, springs=springs
+        )
+
+    u = solve((rate, anchor))
+    torch.testing.assert_close(
+        u, (b + rate * anchor) / (s + rate), rtol=2e-5, atol=1e-5
+    )
+    with pytest.raises(ValueError, match="nonnegative"):
+        solve((-rate, anchor))
+    with pytest.raises(TypeError, match="shape"):
+        solve((rate[0], anchor))
+    anchor[0, 0, 0] = float("nan")
+    with pytest.raises(ValueError, match="finite"):
+        solve((rate, anchor))
