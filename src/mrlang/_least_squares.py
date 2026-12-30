@@ -11,7 +11,16 @@ import torch
 
 from . import _mix_solve, _native, _shifted, _stream
 from ._autograd import live, tracked
-from ._linop import FFT, LinearOperator, Mix, _Adjoint, as_given
+from ._linop import (
+    FFT,
+    Coils,
+    Diagonal,
+    LinearOperator,
+    Mix,
+    Sampling,
+    _Adjoint,
+    as_given,
+)
 from ._nufft import NUFFT
 from ._runtime import solver_library
 
@@ -216,7 +225,8 @@ def least_squares(
     To also consider a direct reduction and CG, set allow_normal=True
     with method="auto". Pin either with method="direct" or "cg".
     Both require positive damping. Direct solves support a fixed dense
-    Mix with an optional unitary FFT on either or both sides.
+    Mix with an optional unitary FFT on either or both sides, and
+    eligible single-axis Cartesian SENSE alias groups.
     The state cap counts solver vectors including x, excluding b and
     operator work. Direct factorization needs an uncapped solve.
     For weighted least squares supply W @ A and W(b) with W the square root
@@ -361,6 +371,76 @@ def lsmr(a, b, **options):
     return least_squares(a, b, method="lsmr", **options)
 
 
+class _Aliases(NamedTuple):
+    mask: LinearOperator
+    transform: LinearOperator
+    coils: LinearOperator
+    axis: int
+    count: int
+
+    def solve(self, b, lam, tol, dual):
+        # The sampled Fourier projector averages R copies of the short grid.
+        # At each short-grid site the normal is M.H M / R for the coil
+        # matrix M with one column per copy. See docs/design/least-squares.md.
+        axis, r = self.axis, self.count
+        maps = as_given(self.coils).expand(self.coils.oshape)
+        groups = maps.unflatten(axis, (r, -1))
+        w = groups.movedim(axis, 1)
+        local = Mix(w, w.shape[1:])
+        if dual:
+            data = b.unflatten(axis - 1, (r, -1)).movedim(axis - 1, 0)
+        else:
+            image = self.transform.H(self.mask.H(b))
+            data = image.unflatten(axis, (r, -1)).select(axis, 0)
+        result = _mix_solve.shifted(
+            local,
+            data,
+            lam=lam,
+            tol=tol,
+            normal_divisor=r,
+            project="solution" if dual else "rhs",
+        )
+        if dual:
+            # F followed by the mask sums the R copies. Give it their mean.
+            full = result.div_(r).unsqueeze(axis).expand_as(groups)
+            return self.mask(self.transform(full.flatten(axis, axis + 1)))
+        return result.movedim(0, axis - 1).flatten(axis - 1, axis).contiguous()
+
+
+def _aliases(a, limit):
+    factors = a._factors()
+    if len(factors) != 3:
+        return None
+    mask, transform, coils = factors
+    if (
+        type(mask) not in (Sampling, Diagonal)
+        or type(coils) is not Coils
+        or not _shifted._unitary_fft(transform)
+    ):
+        return None
+    fft = transform.op if type(transform) is _Adjoint else transform
+    if 0 in fft.axes:
+        return None
+    # Test the entire mask, including every coil and any batch axes.
+    # Require the DC residue to avoid phase factors in the alias sum.
+    pattern = as_given(mask).expand(mask.oshape)
+    for axis in fft.axes:
+        n = pattern.size(axis)
+        along = pattern.movedim(axis, -1)
+        line = along[(0,) * (pattern.ndim - 1)]
+        kept = int(torch.count_nonzero(line))
+        if not kept or n % kept:
+            continue
+        r = n // kept
+        if not 2 <= r <= min(8, coils.oshape[0]) or (limit is not None and r > limit):
+            continue
+        expected = torch.zeros_like(line)
+        expected[(n // 2 if fft.centered else 0) % r :: r] = 1
+        if torch.equal(along, expected.expand_as(along)):
+            return _Aliases(mask, transform, coils, axis, r)
+    return None
+
+
 class _MixReduction(NamedTuple):
     local: LinearOperator
     output_fft: LinearOperator | None
@@ -390,11 +470,17 @@ def _reduction(a, limit):
     reduction = _local_reduction(a, limit)
     if reduction is not None:
         return False, reduction
+    aliases = _aliases(a, limit)
+    if aliases is not None:
+        return False, aliases
     # A pinned VJP can use the original image-side reduction.
     if limit is None:
         reduction = _local_reduction(a.H, None)
         if reduction is not None:
             return True, reduction
+        aliases = _aliases(a.H, None)
+        if aliases is not None:
+            return True, aliases
     return None
 
 
@@ -468,6 +554,11 @@ def _normal_solve(a, b, damp, tol, iters, check, size, method, reason, reduction
         if not initial:
             x = torch.zeros_like(rhs)
             reason = "stationary zero start"
+        elif isinstance(reduction, _Aliases):
+            x = reduction.solve(b, lam, tol, dual)
+            reason = f"independent SENSE alias groups of {reduction.count}"
+            if dual:
+                reason += " on the data side"
         elif isinstance(reduction, _MixReduction):
             # Keep the adjoint product inside the complex128 tile on either
             # side of the solve. The native rhs above sets the stopping scale.
