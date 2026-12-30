@@ -653,9 +653,20 @@ class Composed(LinearOperator):
         """``out`` from ``x``, of which either may be images that lie apart, such as the
         lines of one shot in every coil's among those of all shots: nothing is copied.
         False, and nothing done, where these passes want them together."""
+        if (ends := self._ends_apart(x, out)) is None:
+            return False
+        self.between(*ends, ())
+        try:
+            self._apply_native(ends[0][0], ends[1][0])
+        finally:
+            self.between(None, None, ())
+        return True
+
+    def _ends_apart(self, x: torch.Tensor, out: torch.Tensor) -> list | None:
+        """The images of ``x`` and of ``out`` for ``runs_apart``, or None."""
         many = (ctypes.c_int64 * 2)()
         if not self._lib.mrlang_lines_any_apart(self._passes.at, many):
-            return False
+            return None
         ends = []
         for t, n in zip((x, out), many, strict=True):
             if t.is_contiguous():
@@ -663,13 +674,8 @@ class Composed(LinearOperator):
             elif t.shape[0] == n and t[0].is_contiguous():
                 ends.append(list(t))
             else:
-                return False
-        self.between(*ends, ())
-        try:
-            self._apply_native(ends[0][0], ends[1][0])
-        finally:
-            self.between(None, None, ())
-        return True
+                return None
+        return ends
 
     def counted(self) -> list[_counts.Pass] | None:
         """What each launch on a card reads, writes and transforms, and how much of
@@ -1066,17 +1072,35 @@ def _taken(
     case, among = (case_of(op), plan), ("ways", parts is not None)
     if as_called is not None:
         case = *case, "as called"
+
+    @functools.cache
+    def declines() -> bool:
+        """Whether the kernel of a shot does not take it, such as an odd number of
+        lines on a card.  Only a launch tells: of what it reads the compiler knows the
+        form and not the lengths."""
+        if as_called is None:
+            return False
+        beside = out + parts[1]
+        x = _choices.example(op.ishape, torch.complex64, device, beside)
+        no = x is not None and as_called(x)(None) is None
+        _choices._give_back(device)
+        return no
+
     if (name := _choices.remembered("passes", case, among, device)) is not None:
         found = None if name == PARTS else _way_of(op, device, name)
         # There may be less room than when it was timed.
         work = works_in(found) if isinstance(found, Composed) else 0
-        if parts is not None and card is not None and most < work <= room // 4:
+        more = parts is not None and card is not None and most < work <= room // 4
+        if more and not declines():
             most = limit(_own_of(parts, op, device))
         fits = work <= most
         if fits and not isinstance(found, str) and (found or parts) is not None:
             told.update(selected=name, decision="wisdom", most=most)
             return found
 
+    if parts is not None and _choices.tries() and declines():
+        parts = None  # the passes are what there is
+        most = limit(0)
     lined = op.__dict__.get("_in_lines")  # by places that are listed, or turned
     ahead = device.type == "cuda" or (
         lined and ("_given" in op.__dict__ or _runtime.compiled(op, device))
@@ -1151,9 +1175,11 @@ def _taken(
         x = _choices.example(op.ishape, torch.complex64, device, beside)
         if x is None:
             return None
-        if as_called is not None and (run := as_called(x)) is not None:
-            names = (*fits, PARTS) if parts is not None else tuple(fits)
-            return {n: functools.partial(run, fits.get(n)) for n in names}
+        if as_called is not None:
+            names, run = (*fits, PARTS) if parts is not None else (*fits,), as_called(x)
+            found = {n: run(fits.get(n)) for n in names}
+            _choices._give_back(device)
+            return {n: go for n, go in found.items() if go is not None} or None
         given = {n: functools.partial(w._apply_native, x) for n, w in fits.items()}
         if parts is not None:
             given[PARTS] = lambda: _apply._run(parts[0], x)

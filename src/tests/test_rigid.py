@@ -5,7 +5,7 @@ import math
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _choices, _composed, _rigid, _stream
+from mrlang import _choices, _composed, _rigid, _stream, _wisdom
 from mrlang._coils import KernelMaps
 from mrlang._rigid import _split, _turning, shear_passes
 from test_algebra import cplx, rel
@@ -688,6 +688,47 @@ def test_a_shot_is_timed_as_its_scan_runs_it(device, monkeypatch):
     for got, whole in ((A.H(y), want[1]), (A.N(x), want[2])):
         assert (got - whole).norm() < 1e-5 * whole.norm()
     assert len(trials) >= 3
+
+
+def test_a_trial_leaves_out_what_cannot_run_a_shot(device, monkeypatch, tmp_path):
+    """A card's kernel takes no odd number of lines: the first call of a scan with 21 of
+    them stopped with an error, as the trial ran the kernel all the same.  And passes
+    that would have to copy the lines do not run, so the kernel is not timed for them.
+    """
+    monkeypatch.setenv("MRLANG_WISDOM", str(tmp_path / "w.json"))
+    monkeypatch.setattr(_wisdom, "_ON", None)
+    monkeypatch.setattr(_wisdom, "_KNOWN", None)
+    monkeypatch.setattr(_rigid._ShotLines, "_by_compiler", lambda *_: None)
+    x, pick, trials = smooth().to(device), _choices.pick, []
+
+    def spy(what, case, costs, runs, *rest, **how):
+        def those():
+            if (ways := runs()) is not None and case[-1:] == ("as called",):
+                trials.append(set(ways))
+            return ways
+
+        return pick(what, case, costs, those, *rest, **how)
+
+    def images():
+        A = mr.ShotSense(maps(device), masks("random"), VOXEL).posed(*poses())
+        y = A(x)
+        return y, A.H(y), A.N(x)
+
+    monkeypatch.setattr(_choices, "pick", spy)
+    want = images()
+    assert trials
+    for ways in trials:  # on a processor passes write into one array alone
+        assert ("kernels" in ways) == (device == "cpu")
+    assert device == "cuda" or {"kernels"} in trials
+    trials.clear()
+    monkeypatch.setattr(_wisdom, "_KNOWN", None)
+    (tmp_path / "w.json").unlink()
+    monkeypatch.setattr(_rigid, "_written", lambda *_: False)
+    monkeypatch.setattr(_composed, "_own_of", lambda *_: pytest.fail("does not run"))
+    for _ in range(2):  # and by what the first remembered
+        for got, whole in zip(images(), want, strict=True):
+            assert (got - whole).norm() < 1e-5 * whole.norm()
+    assert trials and not any("kernels" in ways for ways in trials)
 
 
 def test_only_the_kernel_of_one_coil_writes_a_shot_where_it_was_read(device):

@@ -513,10 +513,11 @@ def pick(
     """One of the names in ``costs`` (predicted seconds).
 
     ``case``: everything else the choice depends on.  ``runs()`` gives, for each
-    name, a function that applies the operator that way; it is only called
-    where the times are close.  ``stay``: the one predicted fastest is kept
-    unless another takes less than its time by this part.  ``held``: the bytes
-    each works in, where a leaner one is worth some time (``machines::taken``).
+    name, a function that applies the operator that way, and leaves out what
+    cannot run after all; it is only called where the times are close.
+    ``stay``: the one predicted fastest is kept unless another takes less than
+    its time by this part.  ``held``: the bytes each works in, where a leaner one
+    is worth some time (``machines::taken``).
     ``among``: as for ``remembered``.  ``told`` gets what decided, and the times.
     ``behind``: it always runs behind other work on a card, whose queue hides what the
     host does before a launch."""
@@ -547,6 +548,8 @@ def pick(
     ways = runs()
     if ways is None:
         return first
+    close = [n for n in close if n in ways]
+    close = close or near({n: costs[n] for n in ways})
     before, begun = _INNER.set(inner := [0.0]), time.perf_counter()
 
     def spent() -> float:  # what a way tries for itself, once, is not its own time
