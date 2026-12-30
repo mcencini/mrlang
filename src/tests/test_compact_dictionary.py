@@ -1,0 +1,136 @@
+"""Numerics and memory contract for approximate compact dictionary storage."""
+
+import weakref
+
+import mrlang as mr
+import pytest
+import torch
+from mrlang._compact_dictionary import CompactDictionary
+
+
+@pytest.mark.parametrize(
+    "kind,signal",
+    [
+        (torch.float32, torch.float32),
+        (torch.float32, torch.complex64),
+        (torch.complex64, torch.complex64),
+    ],
+)
+def test_against_decoded_double(kind, signal, monkeypatch):
+    gen = torch.Generator().manual_seed(254)
+    atoms = torch.randn(1025, 7, dtype=kind, generator=gen)
+    raw = atoms.to(torch.complex128 if atoms.is_complex() else torch.float64)
+    size = raw.norm(dim=1, keepdim=True)
+    unit = raw / size
+    if atoms.is_complex():
+        unit = torch.view_as_complex(torch.view_as_real(unit).half().double())
+    else:
+        unit = unit.half().double()
+    unit = unit / unit.norm(dim=1, keepdim=True)
+    values = torch.arange(len(atoms) * 2).view(-1, 2)
+    d = CompactDictionary(atoms, values)
+    ptr = weakref.ref(atoms)
+    del atoms
+    assert ptr() is None
+    assert d._codes.dtype == torch.float16
+    assert d._codes.nbytes + d._over.nbytes == len(d) * (7 * kind.itemsize // 2 + 4)
+    seen = []
+    decode = d._decode
+
+    def track(where):
+        result = decode(where)
+        seen.append(len(result))
+        return result
+
+    monkeypatch.setattr(d, "_decode", track)
+    x = torch.randn(3, 24, 7, dtype=signal, generator=gen).transpose(1, 2)
+    z = x.movedim(1, -1).cdouble()
+    ref = (z @ unit.cdouble().mH).abs().argmax(-1)
+    row = unit[ref]
+    by = (row.conj() * z).sum(-1)
+    with torch.autocast("cpu"):
+        fit = d.match(x, 1)
+    assert fit.index.dtype == torch.int32
+    assert torch.equal(fit.index, ref)
+    assert torch.equal(fit.values, values[ref].movedim(-1, 0))
+    torch.testing.assert_close(
+        fit.scale.cdouble(), by / size[ref, 0], atol=2e-6, rtol=2e-6
+    )
+    result = d.project(x, -2)
+    assert result is x
+    torch.testing.assert_close(
+        x.cdouble(), (row * by[..., None]).movedim(-1, 1), rtol=2e-6, atol=2e-6
+    )
+    assert max(seen) == 512 and 1 in seen and 64 in seen and 8 in seen
+
+
+def test_saved_gradient_and_jvp(monkeypatch):
+    gen = torch.Generator().manual_seed(255)
+    d = CompactDictionary(torch.randn(72, 5, dtype=torch.complex64, generator=gen))
+    prior = mr.priors.InDictionary(d, axis=-1)
+    x = torch.randn(67, 5, dtype=torch.complex64, generator=gen, requires_grad=True)
+    v = torch.randn(67, 5, dtype=torch.complex64, generator=gen)
+    row = d._decode(d.match(x, -1).index.long())
+    expected = row * (row.conj() * v).sum(-1, keepdim=True)
+    with torch.autograd.forward_ad.dual_level():
+        z = torch.autograd.forward_ad.make_dual(x, v)
+        actual = torch.autograd.forward_ad.unpack_dual(prior.prox(z, 1.0)).tangent
+        torch.testing.assert_close(actual, expected)
+    y = prior.prox(x, 1.0)
+
+    def refuse(_):
+        raise AssertionError("saved-label derivative must not search")
+
+    monkeypatch.setattr(d, "_best", refuse)
+    (grad,) = torch.autograd.grad(y, x, v)
+    torch.testing.assert_close(grad, expected)
+
+
+def test_ties_and_scale():
+    atoms = torch.tensor([[1.0, 0.0]]).repeat(1025, 1)
+    atoms[511] = torch.tensor([0.0, 1e12])
+    atoms[-1] = torch.tensor([0.0, 1e-12])
+    d = CompactDictionary(atoms)
+    fit = d.match(torch.tensor([[0.0, 0.0], [0.0, 2j]]))
+    assert fit.index.tolist() == [0, 511]
+    torch.testing.assert_close(
+        fit.scale, torch.tensor([0.0, 2e-12j]), atol=0.0, rtol=1e-6
+    )
+    assert d.match(torch.empty(2, 0)).index.shape == (0,)
+    assert d.match(torch.ones(2)).index.ndim == 0
+
+
+def test_invalid():
+    for value in (0.0, float("nan"), float("inf"), 1e-40):
+        with pytest.raises(ValueError):
+            CompactDictionary(torch.tensor([[value]]))
+    d = CompactDictionary(torch.ones(2, 3, dtype=torch.complex64))
+    for image, error in (
+        (torch.ones(3), ValueError),
+        (torch.ones(3, dtype=torch.complex128), TypeError),
+        (torch.full((3,), torch.inf, dtype=torch.complex64), ValueError),
+    ):
+        with pytest.raises(error):
+            d.match(image)
+
+
+def test_approximation_can_switch_a_label():
+    # The second direction is an exact match before its small component rounds away.
+    rows = torch.tensor([[1.0, 0.0], [1.0, 1.0e-8]])
+    assert torch.equal(rows.half()[0], rows.half()[1])
+    d = CompactDictionary(rows)
+    assert d.match(rows[1]).index.item() == 0
+
+
+def test_small_and_large_voxel_batches_agree():
+    gen = torch.Generator().manual_seed(1254)
+    d = CompactDictionary(torch.randn(400, 4, dtype=torch.complex64, generator=gen))
+    x = torch.randn(4, 576, dtype=torch.complex64, generator=gen)
+    assert d._tile() * min(d._voxels, d._scores // d._tile()) <= 32768
+    expected = d.match(x)
+    onto = d.project(x.clone())
+    d._voxels = 64
+    got = d.match(x)
+    assert torch.equal(got.index, expected.index)
+    assert torch.equal(got.scale, expected.scale)
+    assert torch.equal(d.project(x.clone()), onto)

@@ -1,0 +1,159 @@
+"""Opt-in approximate CPU dictionary, with FP16 storage and FP32 evaluation."""
+
+import math
+
+import torch
+
+from ._dictionary import Match
+
+
+class CompactDictionary:
+    """Experimental CPU implementation of match, project and InDictionary.
+
+    Round normalized rows to FP16, normalize again on decoding, and retain
+    the original reciprocal norms in FP32 for scale. Near ties can switch
+    labels. No original atoms are retained for refinement. All inputs are
+    CPU tensors. Atoms and images must be float32 or complex64.
+    """
+
+    _rows = 512
+    _voxels = 256
+    _scores = 32768
+
+    @torch.no_grad()
+    def __init__(self, atoms: torch.Tensor, values: torch.Tensor | None = None):
+        self._check(atoms)
+        if (
+            atoms.ndim != 2
+            or 0 in atoms.shape
+            or len(atoms) > torch.iinfo(torch.int32).max
+        ):
+            raise ValueError("expected nonempty (n_atoms, K) with int32 indices")
+        n, self._k = atoms.shape
+        self._complex = atoms.is_complex()
+        self.values = None
+        if values is not None:
+            if values.device.type != "cpu" or values.ndim != 2 or len(values) != n:
+                raise ValueError("expected a CPU values row per atom")
+            self.values = values.detach().clone(memory_format=torch.contiguous_format)
+        shape = (n, self._k, 2) if self._complex else (n, self._k)
+        self._codes = atoms.new_empty(shape, dtype=torch.float16)
+        self._over = atoms.new_empty(n, dtype=torch.float32)
+        for start in range(0, n, self._rows):
+            part = slice(start, start + self._rows)
+            a = atoms[part].to(torch.complex128 if self._complex else torch.float64)
+            size = a.norm(dim=1)
+            over = size.reciprocal().float()
+            if not ((over > 0) & torch.isfinite(over)).all():
+                raise ValueError(
+                    "need finite atoms with representable positive reciprocal norms"
+                )
+            self._over[part] = over
+            a.div_(size[:, None])
+            self._codes[part] = torch.view_as_real(a) if self._complex else a
+
+    @staticmethod
+    def _check(t):
+        if t.device.type != "cpu" or t.dtype not in (torch.float32, torch.complex64):
+            raise TypeError("expected CPU float32 or complex64")
+
+    def __len__(self):
+        return len(self._codes)
+
+    def _taken(self, x, axis):
+        self._check(x)
+        if not x.ndim or x.shape[axis] != self._k:
+            raise ValueError(f"expected {self._k} signal coefficients")
+        if self._complex and not x.is_complex():
+            raise ValueError("complex atoms need complex images")
+        return x.resolve_conj().contiguous(), axis % x.ndim
+
+    def _decode(self, where):
+        parts = self._codes[where].float()
+        rows = torch.view_as_complex(parts) if self._complex else parts
+        return rows.div_(rows.norm(dim=1, keepdim=True))
+
+    def _tile(self):
+        return min(self._rows, max(1, (len(self) + 1) // 2))
+
+    def _best(self, s):
+        # Use the same reduction order on short final tiles and full ones.
+        # Scaling the signal preserves the order while bounding the dot products.
+        parts = torch.view_as_real(s).flatten(1) if s.is_complex() else s
+        peak = parts.abs().amax(1, keepdim=True)
+        if not torch.isfinite(peak).all():
+            raise ValueError("need finite signals")
+        parts = parts / peak.masked_fill(peak == 0, 1)
+        s = (
+            torch.view_as_complex(parts.view(len(s), self._k, 2))
+            if s.is_complex()
+            else parts
+        )
+        best = s.real.new_full((len(s),), -1)
+        index = torch.zeros(len(s), dtype=torch.long, device=s.device)
+        tile = self._tile()
+        for start in range(0, len(self), tile):
+            rows = self._decode(slice(start, start + tile))
+            dot = s.new_zeros((len(s), len(rows)))
+            for a, b in zip(s.unbind(1), rows.unbind(1), strict=True):
+                dot.addcmul_(a[:, None], b.conj())
+            score, at = dot.abs().max(1)
+            index = torch.where(score > best, at + start, index)
+            best = torch.maximum(score, best)
+            del a, b, dot, rows
+        return index
+
+    def _apply(self, x, axis, out=None, place=None, scale=None):
+        outer = math.prod(x.shape[:axis])
+        inner = math.prod(x.shape[axis + 1 :])
+        shape = (outer, self._k, inner)
+        signals = x.view(shape)
+        if out is not None:
+            out = out.view(shape)
+        search = place is None
+        # In-place projection discards labels after each voxel tile.
+        if search and out is not x:
+            place = x.new_empty(x.shape[:axis] + x.shape[axis + 1 :], dtype=torch.int32)
+        step = min(self._voxels, self._scores // self._tile())
+        for start in range(0, outer * inner, step):
+            stop = min(start + step, outer * inner)
+            ids = torch.arange(start, stop, device=x.device)
+            i, j = ids // inner, ids % inner
+            s = signals[i, :, j]
+            if search:
+                at = self._best(s)
+                if place is not None:
+                    place.view(-1)[start:stop].copy_(at)
+            else:
+                at = place.view(-1)[start:stop].long()
+            unit = self._decode(at)
+            by = (unit.conj() * s).sum(1)
+            if scale is not None:
+                scale.view(-1)[start:stop] = by * self._over[at]
+            if out is not None:
+                out[i, :, j] = by[:, None] * unit
+        return place
+
+    @torch.no_grad()
+    def match(self, x, axis=0):
+        """Return the first highest scoring rounded atom and its scale."""
+        x, axis = self._taken(x, axis)
+        scale = x.new_empty(x.shape[:axis] + x.shape[axis + 1 :])
+        index = self._apply(x, axis, scale=scale)
+        values = self.values
+        if values is not None:
+            values = values.mT.index_select(1, index.view(-1)).view(
+                len(values.mT), *index.shape
+            )
+        return Match(index, scale, values)
+
+    def _onto(self, x, axis, out, place=None):
+        # Projected saves only the indices for the derivative at fixed labels.
+        return self._apply(x, axis, out=out, place=place)
+
+    @torch.no_grad()
+    def project(self, v, axis=0):
+        """Overwrite v with the projection. Use InDictionary for autograd."""
+        x, axis = self._taken(v, axis)
+        self._onto(x, axis, x)
+        return v if x is v else v.copy_(x)
