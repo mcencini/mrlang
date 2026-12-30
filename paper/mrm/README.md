@@ -112,6 +112,8 @@ Each writes its rows, `panels.json` and a finished figure (PDF, PNG) into its ow
 | Program | Panels | What it does |
 |---|---|---|
 | `ablation.py` | 2B, 2D | One `A^H A x` by seven stages (PyTorch, simplified by hand, operators one by one, fusion only, algebra only, compiled, compiled in a tight memory budget) for five encodings; time from three processes, memory from one of its own, error against complex128. The four corners of fusion and algebra are ways of calling the public interface; no pass is switched off inside the compiler. |
+| `whole.py` | proposed for 2B, table of all cases | Whole programs from data to image or maps: CG, FISTA with wavelets in three dimensions and in planes, ADMM with total variation, low rank on radial data, and two fits of a nonlinear signal model straight from k-space (R2* with field, T1 with wavelets). Four stages: PyTorch, only the encoding compiled, every kernel compiled and called one by one, one call of the solver. Same steps, result compared with PyTorch's. Cases with little gain stay in. |
+| `card.sh moba` | proposed for 3B, 3D | Four of BART's `moba` fits by BART and by mrlang (`src/tests/bench_bart_*.py`), whole processes, twice each. |
 | `delics_maps.py` | 6C, S8A, S8B | Matches the published Deli-CS volumes with `mr.Dictionary` in all voxels and refuses to draw unless T1 and T2 are the published maps. `--recon` adds our own reconstruction. |
 | `delics_brain.py` | 6C, S8 | The mask of the whole brain (`bart bet`): the authors' own leaves out much of the cortex. |
 | `delics_recon.py` | 6C, S8 | The raw scan: whitening, ROVir, alignment with the published volume, sensitivities, FISTA with a locally low rank prior. Its docstring lists what differs from the public pipeline. |

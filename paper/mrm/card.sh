@@ -5,7 +5,7 @@
 #   BART=.../bart BARTORCH=folder MACHINE="NVIDIA A40" bash paper/mrm/card.sh STEP...
 #
 # Steps, in the order of their worth: unpack recon export mrlang bartorch bart cg small
-# images objective ablation budgets.  Not solvers.py: least_squares takes data of a
+# images objective ablation budgets whole moba.  Not solvers.py: least_squares takes data of a
 # processor.
 # A step done again replaces its rows and no others, so a stop between two steps loses
 # nothing.  Large files stay in WORK (30 GB, best in memory); OUT gets the results.
@@ -70,6 +70,28 @@ for step in "$@"; do
     budgets)
         python -u "$here/budgets.py" run "$OUT/budgets" --revision "${REVISION:?}" \
             --base "$OUT/ablation" --device cuda --lock "$LOCK" --threads 16
+        ;;
+    whole)  # whole solves and fits in four stages, a lock for each process
+        python -u "$here/whole.py" run "$OUT/whole" --revision "${REVISION:?}" \
+            --device cuda --lock "$LOCK" --threads 16
+        ;;
+    moba)  # BART's nonlinear fits, by BART and by mrlang: whole processes
+        PATH=$(dirname "${BART:?}"):$PATH
+        for name in ${FITS:-t1 echoes flash inversion_echoes}; do
+            bench=$here/../../src/tests/bench_bart_$name.py at=$WORK/moba-$name
+            mkdir -p "$at" "$OUT/moba"
+            # IR-FLASH.cfl and .hdr of zenodo.org/records/4060287, CC BY 4.0
+            [ "$name" = t1 ] && ln -sf "${T1DATA:?}"/IR-FLASH.* "$at/"
+            {
+                python "$bench" "$at" prepare
+                for by in bart mrlang bart mrlang; do
+                    export TIMEFORMAT="$by, whole process: %R s"
+                    held bash -c 'time "$@"' _ python -u "$bench" "$at" $by cuda \
+                        || echo "$by failed"
+                done
+                python "$bench" "$at" compare
+            } 2>&1 | tee "$OUT/moba/$name.txt"
+        done
         ;;
     images)  # the middle slices of what every library gave, for the figures
         python - "$WORK" "$OUT" <<'P'
