@@ -14,9 +14,10 @@ from bench.cg_refinement import inputs, problem
 from bench.toeplitz_guard import relative_bound
 
 
-def order(shape, budget, *, reuse=False, three=False):
+def order(shape, budget, *, reuse=False, three=False, extra=()):
     options = []
     names = ["int8", "int8x16", "fp16", "bf16", "fp32"]
+    names.extend(extra)
     if three:
         names.append("three")
     for name in names:
@@ -133,7 +134,16 @@ def attempt(factory, shape, shift, cost, name, live, *, tolerance=None, reuse=Fa
 
 @torch.no_grad()
 def choose(
-    factory, shape, shift, budget, tolerance, *, prune=False, reuse=False, three=False
+    factory,
+    shape,
+    shift,
+    budget,
+    tolerance,
+    *,
+    prune=False,
+    reuse=False,
+    three=False,
+    extra=(),
 ):
     """Regenerate the identical fixture on demand, retaining one operator."""
     if not (
@@ -146,7 +156,7 @@ def choose(
     ):
         raise ValueError("need positive shift, fractional tolerance and byte budget")
     history = []
-    for cost, name in order(shape, budget, reuse=reuse, three=three):
+    for cost, name in order(shape, budget, reuse=reuse, three=three, extra=extra):
         start = perf_counter_ns()
         live = []
         options = dict(tolerance=tolerance) if prune else {}
@@ -168,7 +178,9 @@ def choose(
     return None, history
 
 
-def study(seed, rate, shift, *, prune=False, reuse=False, three=False):
+def study(
+    seed, rate, shift, *, prune=False, reuse=False, three=False, extra=(), budgets=None
+):
     from mrlang import _runtime
 
     if _runtime.solver_library("cpu") is None:
@@ -178,9 +190,9 @@ def study(seed, rate, shift, *, prune=False, reuse=False, three=False):
         return inputs(seed, rate)
 
     outcomes = []
-    if three:
+    if budgets is None and three:
         budgets = [(sum(layout((4, 16, 16), "three", reuse=reuse)), 0.01)]
-    else:
+    if budgets is None:
         coil = 16 * 16 * 8 if reuse else 0
         budgets = [
             (4400 - coil, 0.05),
@@ -199,6 +211,7 @@ def study(seed, rate, shift, *, prune=False, reuse=False, three=False):
             prune=prune,
             reuse=reuse,
             three=three,
+            extra=extra,
         )
         elapsed = (perf_counter_ns() - start) / 1e6
         outcomes.append(
