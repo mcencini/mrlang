@@ -72,7 +72,7 @@ def test_shared_and_nonleading_axis():
     b = torch.randn(a.oshape, dtype=weights.dtype, generator=rng)
     task = mr.LeastSquares(a, b, 3)
     fit = mr.solve(task, precision="single")
-    assert fit.precision == "single" and fit.peak_gram_bytes == 4 * 2**2 * 8
+    assert fit.precision == "single" and fit.peak_gram_bytes == 2**2 * 8
     fit2 = mr.solve(task, precision="double", optimize="memory")
     assert fit2.tile == 1 and fit2.peak_gram_bytes == 2**2 * 16
     m = weights[:, :, 0].cdouble()
@@ -145,3 +145,58 @@ def test_weak_rank_deficient_blocks():
     out = mr.solve(task, method="direct", optimize="memory")
     assert out.tile == 1 and out.precision == "double"
     torch.testing.assert_close(out.x, torch.tensor([[0.5, 0, 0.5]] * 2, dtype=b.dtype))
+
+
+@pytest.mark.parametrize("adjoint", [False, True])
+@pytest.mark.parametrize("extent", [(3, 1), (1, 4), (1, 1)])
+def test_shared_pair(adjoint, extent):
+    rng = torch.Generator().manual_seed(808)
+    weights = torch.randn(4, 2, *extent, dtype=torch.complex64, generator=rng)
+    w = weights.expand(4, 2, 3, 4)
+    a = mr.Mix(w, (2, 3, 4))
+    eye = torch.eye(12, dtype=torch.complex128)
+    dense = torch.einsum("oip,pq->opiq", w.flatten(2).cdouble(), eye).reshape(48, 24)
+    if adjoint:
+        a, dense = a.H, dense.mH
+    b = torch.randn(a.oshape, dtype=w.dtype, generator=rng)
+    out = check_derivatives(a, b, dense, 2, method="direct", memory="12KiB")
+    matrices = extent[0] * extent[1]
+    assert out.tile == out.adjoint_tile
+    assert out.tile > matrices and out.tile % matrices == 0
+    assert out.peak_gram_bytes == 16 * 2**2 * matrices
+    assert out.peak_planned_bytes <= 12 * 1024
+
+
+def test_separate_matrix_and_vector_budgets(monkeypatch):
+    weights = torch.eye(2).repeat(2, 1).view(4, 2, 1, 1).expand(4, 2, 3, 4)
+    # Three distinct storage positions even when the values agree.
+    weights = weights[:, :, :, :1].clone().expand(4, 2, 3, 4)
+    a = mr.Mix(weights, (2, 3, 4))
+    b = torch.ones(a.oshape, dtype=torch.complex64)
+    task = mr.LeastSquares(a, b, 1)
+    options = dict(precision="double", implicit=True)
+    state = 4 * b.nbytes + 2 * 2 * 3 * 4 * 8
+    matrix = 32 * 4 * 2 + 32 * 2**2 + 64 * 2
+    vector = 16 * (2 * 2 + 6 * 4) + 64 * 5
+    cap = state + 3 * matrix + 6 * vector
+    calls = []
+    original = torch.cholesky_solve
+
+    def trace(rhs, factor):
+        calls.append((tuple(rhs.shape), _stream.budget(b.device)))
+        return original(rhs, factor)
+
+    monkeypatch.setattr(torch, "cholesky_solve", trace)
+    fit = mr.solve(task, memory=cap, **options)
+    assert fit.tile == 6 and fit.peak_planned_bytes == cap
+    assert calls == [((3, 2, 2), 0)] * 2
+    smaller = mr.solve(task, memory=cap - 1, **options)
+    assert smaller.tile == 3 and smaller.peak_planned_bytes == state + 3 * (
+        matrix + vector
+    )
+    torch.testing.assert_close(smaller.x, fit.x)
+    # Fully materialized input has no structural sharing.
+    dense = mr.LeastSquares(mr.Mix(weights.contiguous(), a.ishape), b, 1)
+    full = mr.solve(dense, memory=cap, **options)
+    assert full.tile == (cap - state) // (matrix + vector) == 4
+    torch.testing.assert_close(full.x, fit.x)
