@@ -980,10 +980,10 @@ complex128 matrices and finite differences, including simultaneous
 changes in the data, maps, points, weights and basis. Keep all tensors
 unchanged between forward and backward.
 
-### Toeplitz acceleration for trainable non-Cartesian encodings
+### Toeplitz acceleration for non-Cartesian encodings
 
 On CPU, an explicit `toeplitz=True` requests a convolution for CG on a
-trainable NUFFT or non-Cartesian SENSE problem. The same numerical
+fixed or trainable NUFFT or non-Cartesian SENSE problem. The same numerical
 normal serves the reconstruction and subsequent sensitivity solves in
 that graph. For example, with trainable locations and a temporal basis,
 
@@ -1006,9 +1006,16 @@ Tighter transform tolerances can help when the two normals disagree.
 The [tests](../../src/tests/test_encoding_toeplitz.py) deliberately
 substitute a wrong normal in the primal and sensitivity solves.
 
-This path requires full-precision, uncompressed storage and at least one
-trainable encoding parameter. Fixed data-only derivatives still require
-direct sampling. Memory priority uses the direct pair. As elsewhere the
+With fixed inputs to the encoding, pass ordinary data for a reconstruction
+or use `implicit=True` and differentiate with respect to the data. For
+`H = A.H @ A + damp² I`, the tangent is `H⁻¹ A.H db` and the pullback
+is `A H⁻¹ g`. Both reuse the same image-space normal. The solve saves
+encoding versions for backward without retaining the data or solution.
+Writes to source tensors between forward and backward invalidate the solve.
+Use `method="auto"` or `"cg"` without preconditioning or factor pins.
+
+The convolution requires full-precision, uncompressed storage.
+Memory priority uses the direct pair. As elsewhere the
 reported solver budget excludes operator storage, including the Toeplitz
 function and FFT workspace. The forward and adjoint counts report direct
 calls. The iteration count reports the steps using the convolution.
@@ -1027,3 +1034,13 @@ The table shows median times and maximum relative gradient differences.
 Both cases won six pairs on this shared host. A separate run gave
 176.95 vs 88.56 ms and 374.63 vs 149.17 ms. These timings do not predict
 the crossover for other shapes or short solves.
+
+With fixed maps and sampling, the same benchmark times a fresh solve
+and one **data** gradient with CG pinned in both paths. Six alternating
+pairs again included setup. All twelve pairs favored convolution on this
+CPU. The largest relative image difference was 2.22e-6.
+
+| Basis | Direct total ms | Toeplitz total ms | CG steps in both | Relative gradient difference |
+|---|---:|---:|---:|---:|
+| None | 168.23 | 70.08 | 35 | 3.56e-5 |
+| Two coefficients | 343.45 | 89.20 | 40 | 2.53e-5 |

@@ -1,4 +1,4 @@
-"""Implicit sensitivities of damped CPU solves with trainable encodings."""
+"""Implicit sensitivities of damped CPU solves with fixed or trainable encodings."""
 
 import math
 from collections.abc import Callable
@@ -27,6 +27,15 @@ def _factors(a):
         yield from _factors(factor)
 
 
+def _direct_sampling(op):
+    if not op.toeplitz:
+        return op
+    # Separate kernel caches. Keep scaled sample weights verbatim.
+    direct = op._turned()._turned()
+    direct.toeplitz = direct.asked = False
+    return direct
+
+
 def _nonuniform(op, inputs):
     if op.adjoint or (op.toeplitz and op.asked is not True):
         raise ValueError("need a direct forward NUFFT or explicit toeplitz=True")
@@ -40,11 +49,7 @@ def _nonuniform(op, inputs):
             inputs.append(op.weights)
         if op.basis is not None:
             inputs.append(op.basis)
-        if op.toeplitz:
-            # Separate kernel caches. Keep scaled sample weights verbatim.
-            op = op._turned()._turned()
-            op.toeplitz = op.asked = False
-        return op, None
+        return _direct_sampling(op), None
     traj, weight, basis = given
     if (
         traj.device.type != "cpu"
@@ -170,7 +175,7 @@ def _direct(grid, rhs, shift, tol, tile):
 class _System:
     bindings: list[tuple[ls.LinearOperator, tuple]]
     fixed: ls.LinearOperator
-    apply: Callable
+    apply: Callable | None
     policy: plan._Policy
     limit: int | None
     state: int
@@ -219,8 +224,11 @@ class _Solution(torch.autograd.Function):
         ctx.system = system
         ctx.project = primal is not None
         x = primal.view_as(primal) if ctx.project else system.solve(rhs.detach())
-        ctx.save_for_forward(x, rhs, *weights)
-        ctx.save_for_backward(x, rhs, *weights)
+        # The derivative of a fixed linear solve is independent of both
+        # its input and its output. Keep only the source version checks.
+        saved = weights if system.apply is None else (x, rhs, *weights)
+        ctx.save_for_forward(*saved)
+        ctx.save_for_backward(*saved)
         return x
 
     @staticmethod
@@ -241,12 +249,20 @@ class _Solution(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, g):
+        if ctx.system.apply is None:
+            weights = ctx.saved_tensors
+            w = _Solution.apply(ctx.system, None, g, *weights)
+            grad = ctx.system.fixed(w) if ctx.project else w
+            return (None, None, grad, *(None for _ in weights))
         _, weights, pull = _Solution._partials(ctx)
         w = _Solution.apply(ctx.system, None, g, *weights)
         return None, None, *pull(w)
 
     @staticmethod
     def jvp(ctx, _system, _primal, db, *dw):
+        if ctx.system.apply is None:
+            rhs = ctx.system.fixed.H(db) if ctx.project else db
+            return _Solution.apply(ctx.system, None, rhs, *ctx.saved_tensors)
         x, weights, pull = _Solution._partials(ctx)
         # A raw forward-AD level is active. Transpose the linear pullback.
         _, push = torch.func.vjp(pull, torch.zeros_like(x))
@@ -292,27 +308,55 @@ def _accelerated(fixed, source, data, p, state, cap):
 
 
 def solve(a, b, policy, memory):
-    if policy.method in ("lsqr", "lsmr"):
-        raise ValueError("trainable encodings support auto, direct or cg")
-    bindings, fixed, apply, weights = _encoding(a)
-    ls._validate(fixed, b, True)
+    if ls.live(a):
+        if not policy.implicit:
+            raise ValueError("trainable encodings require implicit=True")
+        if policy.method in ("lsqr", "lsmr"):
+            raise ValueError("trainable encodings support auto, direct or cg")
+        bindings, fixed, apply, weights = _encoding(a)
+        ls._validate(fixed, b, True)
+        source = next(
+            (f for f, _ in bindings if type(f) is NUFFT and f.asked is True), None
+        )
+    else:
+        if policy.method not in ("auto", "cg") or policy.direct or policy.jacobi:
+            raise ValueError("explicit Toeplitz requires unpreconditioned auto or cg")
+        a._renew()
+        parts = a._factors()
+        if (
+            type(a) not in (NUFFT, _Compose)
+            or tuple(map(type, parts)) not in ((NUFFT,), (NUFFT, Coils))
+            or parts[0].adjoint
+            or parts[0].asked is not True
+        ):
+            raise ValueError("Toeplitz CG requires NUFFT or non-Cartesian SENSE")
+        source = parts[0]
+        transform = _direct_sampling(source)
+        fixed = (
+            transform
+            if len(parts) == 1
+            else _Compose([transform, parts[1]], simple=True)
+        )
+        weights = ls._validate(fixed, b, policy.implicit)
+        # Renew the original as a whole to catch writes to unscaled weights.
+        bindings = [(a, ls._bindings(a))]
+        apply = None
     limit = plan._budget(memory)
     with _stream.memory(budget=limit, device="cpu"):
         cap = _stream.budget(b.device)
-        # Parameter products require H^-1 on arbitrary image vectors, even
-        # outside the range of A.H. They do not solve the dual data problem.
+        # Every sensitivity here uses H^-1 on the image grid, including
+        # fixed data pullbacks A H^-1 g. Never budget a dual data solve.
         numerical = replace(policy, trainable=True)
         state = ls._state_sizes(math.prod(fixed.ishape) * b.element_size(), b.nbytes)[
             "cg"
         ]
-        source = next(
-            (f for f, _ in bindings if type(f) is NUFFT and f.asked is True), None
-        )
         gram = None
         if source is not None and not policy.direct and not policy.minimal:
             out, gram = _accelerated(fixed, source, b.detach(), numerical, state, cap)
         else:
             out = plan._choose(fixed, b.detach(), numerical, cap, replay=False)
+    if apply is None and not ls.tracked(b):
+        return out
     reduction = None
     if out.result.method == "direct":
         if out.adjoint_tile:

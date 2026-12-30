@@ -63,10 +63,17 @@ def test_basis_only():
     compare(fit, direct, [b[0], basis_values()])
 
 
-def test_data_only_mixed_orders():
+@pytest.mark.parametrize("convolution", [False, True])
+def test_data_only_mixed_orders(convolution):
     b, m, k, w = inputs()
     basis = basis_values()
-    op = mr.Sense(m, traj=k, basis=basis, weights=w, **OPTS)
+    op = mr.Sense(
+        m,
+        traj=k,
+        basis=basis,
+        weights=w,
+        **dict(OPTS, toeplitz=convolution, psf_tolerance=1e-6, psf_upsampling=2),
+    )
 
     def fit(b):
         return solve(op, b)

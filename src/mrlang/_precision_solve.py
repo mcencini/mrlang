@@ -136,7 +136,9 @@ def solve(
     With implicit=True differentiate the converged solution in the data
     and supported full-precision inputs (direct NUFFT points and weights,
     coil maps, diagonal sampling or dense Mix). Trainable encodings
-    use CG, pointwise or direct SENSE.
+    use CG, pointwise or direct SENSE. Explicit toeplitz=True for CPU
+    NUFFT or non-Cartesian SENSE accelerates CG with a direct residual
+    check. Memory priority retains direct products.
     Plan both directions under the same budget.
     Alias and Mix adjoints use double precision and report .adjoint_tile.
 
@@ -179,7 +181,10 @@ def solve(
         jacobi=precond is not None,
         implicit=implicit,
     )
-    if implicit is True and isinstance(a, LinearOperator) and live(a):
+    if isinstance(a, LinearOperator) and (
+        (implicit and live(a))
+        or any(type(f) is ls.NUFFT and f.asked is True for f in a._factors())
+    ):
         from . import _encoding_solve
 
         return _encoding_solve.solve(a, b, policy, memory)
