@@ -184,6 +184,24 @@ Inspect `plan.reason` and pass `plan.normal` and `plan.precond` to
 can choose Cartesian Jacobi, a direct NUFFT circulant with an existing
 scale estimate, or no preconditioner.
 
+For a fixed complex64 CPU encoding with positive damping, you can delegate
+the numerical method and its working memory together. The objective stays
+`||A(x) - y||² + damp² ||x||²`.
+
+```python
+problem = mr.LeastSquares(A, y, damp=0.1)
+fit = mr.solve(problem, memory="8GiB", accuracy=1e-4, optimize="latency")
+image = fit.x
+print(fit.result.method, fit.precision, fit.tile, fit.peak_planned_bytes)
+```
+
+[The planner](../docs/design/least-squares.md#one-budget-for-the-solve)
+uses a solver memory estimate. Process memory can be higher. Accuracy
+bounds the relative normal residual. The call raises if that test fails.
+Regular Cartesian SENSE can use tiled direct solves with single or double
+precision factors. Other supported encodings use CG, LSQR or LSMR.
+Use `optimize="memory"` to favor fewer solver vectors.
+
 For fixed complex64 CPU acquisition data, pass the samples directly to
 [least squares](../docs/design/least-squares.md). For example,
 

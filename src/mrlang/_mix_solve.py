@@ -200,6 +200,11 @@ def shifted(
                 if not bool((residual.norm(dim=1) <= limit).all()):
                     raise FloatingPointError("single-precision local image error")
             out[index] = solution.permute(2, 0, 1)
-        # Release views too before allocating the next Gram tile.
-        del diag, gram
+        # Do not keep the previous panel or factors alive during the
+        # next allocation. Adjacent tiles can take different branches.
+        del diag, gram, a, op, target, solution, x, normal, residual
+        if spectral:
+            del u, sigma, vh, norms, scale, gain
+        else:
+            del factor, info
     return result

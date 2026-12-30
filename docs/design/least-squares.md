@@ -716,3 +716,75 @@ All nine relative normal residuals were below 1.15e-6 at tolerance
 times of 10.39, 9.12 and 29.44 ms for automatic, double and CG at
 damping 1. At 0.1 these were 9.29, 10.07 and 63.51 ms. The policy
 prioritizes smaller Gram storage. The faster factor precision varied.
+
+## One budget for the solve
+
+`mr.LeastSquares(A, b, damp)` describes a fixed complex64 CPU objective.
+Positive damping gives a unique minimizer. Each call to `mr.solve` checks
+the current inputs, so changing a mask can change the selected method.
+There is no differentiation through this interface. Use the existing
+`least_squares` API for implicit data derivatives or undamped objectives.
+
+```python
+problem = mr.LeastSquares(A, b, damp=0.1)
+fit = mr.solve(problem, memory="8GiB", accuracy=1e-4)
+print(fit.result.method, fit.result.reason, fit.precision, fit.tile)
+print(fit.peak_planned_bytes, fit.refusals)
+x = fit.x
+```
+
+The latency policy uses structure without timing a solver race. It first
+considers independent regular Cartesian SENSE blocks as above. It tries
+single precision factors, then double, then CG if needed. One column's
+weighted coil power divided by the alias count lower-bounds the largest
+Gram diagonal. When that alone fails the single precision shift test the
+planner skips the entire first attempt, including its adjoint and FFT.
+All executed tiles still perform their own tests. The acquisition data
+and maps keep their original representation.
+
+For other supported encodings the iterative policy above chooses among
+CG, LSQR and LSMR. In particular a dense Mix here uses iteration because
+its separate direct reduction has no workspace model in this interface.
+`optimize="memory"` favors CG, or a single block at a time for pinned
+direct solves. Set `method` to lock any supported method. A `precision`
+of `"single"` or `"double"` requires a direct solve with that factor
+precision. Invalid pins raise. So does failure to meet
+`||A.H(A(x) - b) + damp² x|| <= accuracy ||A.H b||`.
+That test alone gives no relative image error guarantee.
+
+The smaller of the requested budget and an enclosing `mr.memory` budget
+applies, subject to available memory and outer solver reservations.
+Integer budgets are bytes. Unit strings use the same binary multipliers
+as `mr.memory`. Iterative solves count their existing state vectors.
+For direct solves we reserve two images and two coil arrays, allowing
+for a grouped copy of the maps. For C coils, R aliases and F bytes per
+complex factor entry (8 or 16), the per-block model in bytes is
+
+```text
+(16 + F) C R + 2 F R² + 16 (2 C + 6 R)
+```
+
+This accounts for map panels, factors and projection/check vectors.
+The largest tile fitting the remaining room runs, up to 1024 blocks.
+Operator planning sees the remaining budget after solver reservations.
+`peak_planned_bytes` covers the largest modeled solver attempt, including
+failed attempts. This is a planning target. Caller inputs, inspection,
+indexing and expression temporaries, operator storage and scratch inside
+FFT or factorization libraries can increase actual peak memory.
+
+### CPU development example
+
+With `torch.manual_seed(259)`, draw complex64 standard normal maps and
+then data of shape (8, 64, 64). Apply a centred orthonormal 2-D FFT
+after coil expansion and keep mask positions `[1::2, ::2]`. At accuracy
+1e-4, one CPU thread gave the following median complete times over eight
+rotating rounds after warmup. These timings depend on host load.
+
+| damp | budget | method | blocks per tile | planned bytes | relative normal residual | ms |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| 1 | automatic | direct single | 1024 | 2293760 | 2.03e-7 | 18.7 |
+| 1 | 1 MiB | direct single | 275 | 1047424 | 2.03e-7 | 24.3 |
+| 1 | 400 KiB | CG, 15 steps | — | 393216 | 7.19e-6 | 83.2 |
+| 0.005 | automatic | direct double | 1024 | 2818048 | 2.42e-7 | 18.9 |
+| 0.005 | 1 MiB | direct double | 210 | 1046784 | 2.42e-7 | 22.1 |
+| 0.005 | 400 KiB | CG, 40 steps | — | 393216 | 2.99e-5 | 160.0 |
