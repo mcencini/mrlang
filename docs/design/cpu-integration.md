@@ -50,15 +50,32 @@ system. Separate planning measurements from execution measurements.
 
 - [x] Match each original requirement to code, a reproducible check and
   its supported domain. Keep a partial result scoped to its actual domain.
-- [ ] Identify remaining requirements and document any agreed scope changes.
+- [x] Identify [remaining requirements and agreed scope changes](#remaining-requirements).
 - [ ] Close each issue only when its agreed acceptance criteria are met.
 
-The requirement reviews pair implementation and tests with explicit gaps.
-See [solver selection and methods](solver-acceptance.md),
-[precision](precision-acceptance.md), [derivatives](derivative-acceptance.md),
-[mechanics](mechanics-acceptance.md), [verification](verification-acceptance.md)
-and [scheduling](scheduling-acceptance.md). Open requirements keep their
-original scope until the corresponding issue records an agreement.
+### Remaining requirements
+
+After #866–#869, all seven parents remain open. The linked reviews
+list individual acceptance tests and gaps. Completing this inventory
+does not discharge the requirements.
+
+| Tracker | Checked CPU scope | What still blocks closure |
+|---|---|---|
+| [#294](derivative-acceptance.md) | [Native mixed products](signal-equations.md#mixed-second-products-on-cpu) for smooth fixed voxel equations | Lower compositions and solver sensitivities with explicit finite versus converged semantics. Extend guards, reuse and independent application evidence. |
+| [#254](precision-acceptance.md) | [Shared Jacobian planning](jacobian-precision.md) with a separate normal bound | Propagate accuracy and storage through whole programs, account for calibration and peak memory, and measure realistic volumes and device arithmetic. |
+| [#259](solver-acceptance.md) | [Method locks and calibration image checks](solve-policy.md) for damped least squares | Extend verified reductions, preconditioner selection, cost and diagnostic coverage across derivative and execution plans. |
+| [#290](solver-acceptance.md) | Matrix-free CPU LSQR and LSMR with independent residuals | Validate explicit gauges, coupled and multilevel methods, and document workload evidence before adding indefinite, general or pipelined variants. |
+| [#287](mechanics-acceptance.md) | [Prebuilt CPU stencils and both adjoints](local-sparse-contract.md#prebuilt-cpu-stencil-bundles) | General lowering and device deployment, fusion, halo exchange, memory planning and realistic application comparisons. |
+| [#173](verification-acceptance.md) | Bounds, exclusivity and coverage for selected emitted loops | Carry rewrite and access evidence through later stages, asynchronous execution and floating-point implementation. Extend uncertainty correspondence. |
+| [#412](scheduling-acceptance.md) | [All three development starts](scheduling-acceptance.md#reproduce-the-development-replay) replayed offline | Reconcile S1 with device observations and provenance. Complete S2–S7 resource, integration, search and evaluation obligations. |
+
+**Scope decisions.** [#412 S7](https://github.com/mcencini/mrlang/issues/412)
+limits this campaign to the A40. Transfer to a second card remains
+untested. AMD and Metal belong to [#590](https://github.com/mcencini/mrlang/issues/590).
+The [development review](https://github.com/mcencini/mrlang/issues/412#issuecomment-8237211174)
+accepted the numerical qualification only. No other scope reduction
+is assumed. CPU-only evidence, fixed shapes and synthetic inputs
+remain implementation limits wherever the parent requires more.
 
 ## Timing a solver policy
 
