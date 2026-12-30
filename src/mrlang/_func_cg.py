@@ -159,4 +159,9 @@ class _Solve(torch.autograd.Function):
                 lambda *v: ctx.evaluate(x, v), tuple(weights), dw
             )
             rhs = rhs - change
+        # A scalar complex loss can promote the tangent of an adjoint
+        # right hand side to complex128. Its implicit solve uses the
+        # same complex64 operator and spacing as the primal.
+        if x.dtype == torch.complex64 and rhs.dtype == torch.complex128:
+            rhs = rhs.to(x.dtype)
         return _Solve.sensitivity(ctx, rhs, shift, weights)

@@ -118,33 +118,35 @@ def test_compatible_strain_with_springs():
     torch.testing.assert_close(reaction, torch.zeros_like(d), rtol=0, atol=3e-5)
 
 
-@pytest.mark.usefixtures("compiler")
-def test_large_compatible_lift_preserves_small_load():
+def two_site(f, c, s, displacement):
     from mrlang._vector_differences import GridDifferences
 
     geometry = GridDifferences(
         (0,), spacing=(1.0,), boundary=("clamp",), scheme="forward"
     )
     fixed = torch.tensor([[True, False]])
-    d = torch.tensor([[2.0**28, 0.0]], dtype=torch.complex64)
-    rest = torch.tensor([[-(2.0**28), 0.0]], dtype=d.dtype)
+    d = torch.tensor([[displacement, 0.0]], dtype=torch.complex64)
+    b = torch.stack((s * d[0, 0], f.reshape(())))[None]
+    return anisotropic_equilibrium(
+        geometry,
+        b,
+        c,
+        shift=s,
+        iters=5,
+        tol=5e-6,
+        prescribed=fixed,
+        values=d,
+        eigenstrain=-d,
+        return_reaction=True,
+    )
 
+
+@pytest.mark.usefixtures("compiler")
+def test_large_compatible_lift_preserves_small_load():
     s = torch.tensor(1.0)
 
     def response(f, c):
-        b = torch.cat((s * d[:, :1], f), dim=1)
-        u, r = anisotropic_equilibrium(
-            geometry,
-            b,
-            c,
-            shift=s,
-            iters=5,
-            tol=5e-6,
-            prescribed=fixed,
-            values=d,
-            eigenstrain=rest,
-            return_reaction=True,
-        )
+        u, r = two_site(f, c, s, 2.0**28)
         return u[:, 1:], r[:, :1]
 
     def exact(f, c):
@@ -163,3 +165,31 @@ def test_large_compatible_lift_preserves_small_load():
         return torch.func.jvp(grad, args, tuple(torch.ones_like(a) for a in args))
 
     torch.testing.assert_close(products(response), products(exact))
+
+
+@pytest.mark.usefixtures("compiler")
+def test_scalar_observation_curvature():
+    # Keep both observations zero-dimensional. The complex scalar
+    # coefficient can promote a tangent inside the adjoint solve.
+    def loss(f, c, s):
+        u, r = two_site(f, c, s, 2.0)
+        return (u[0, 1] + 0.2j * r[0, 0]).abs().square()
+
+    def exact(f, c, s):
+        x = f / (c[0] + s)
+        return (x - 0.2j * c[0] * x).abs().square()
+
+    args = torch.tensor(1.0 + 0.5j), torch.tensor([2.0]), torch.tensor(1.0)
+    directions = tuple(torch.ones_like(a) for a in args)
+    grad = torch.func.grad(loss, argnums=(0, 1, 2))
+    g, hv = torch.func.jvp(grad, args, directions)
+    ref = tuple(
+        a.to(torch.complex128 if a.is_complex() else torch.float64).requires_grad_()
+        for a in args
+    )
+    want = torch.autograd.grad(exact(*ref), ref, create_graph=True)
+    curvature = torch.autograd.grad(
+        want, ref, tuple(d.to(a) for d, a in zip(directions, ref, strict=True))
+    )
+    for result, expected in zip((*g, *hv), (*want, *curvature), strict=True):
+        torch.testing.assert_close(result, expected.to(result), atol=1e-5, rtol=1e-4)
