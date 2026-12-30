@@ -8,6 +8,7 @@
 #include "../formula_writer.h"
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 
 #include <omp.h>
@@ -459,6 +460,58 @@ MRLANG_EXPORT int mrlang_cpu_sense_int8_pairs(
         out[j + 1] += ar * im - ai * re;
         out[k] += br * re + bi * im;
         out[k + 1] += br * im - bi * re;
+      }
+    }
+  }
+  return 1;
+}
+
+/// One residue per Fourier axis. The first sampled frequency in ordinary
+/// FFT order determines the phase of each member of the alias group.
+/// As for pairs, out is a distinct zeroed image.
+MRLANG_EXPORT int mrlang_cpu_sense_int8_grid(
+    const int8_t *codes, const float *scales, const float *x, float *out,
+    int64_t coils, int64_t height, int64_t width, int rows, int cols,
+    int first, int second) {
+  if (height < 1 || width < 1 || coils < 1 || rows < 1 || cols < 1 ||
+      rows > 8 / cols || first < 0 || first >= rows || second < 0 ||
+      second >= cols || height % rows || width % cols ||
+      coils > INT64_MAX / 2 / height / width)
+    return 0;
+  const int count = rows * cols;
+  const int64_t sites = height * width, h = height / rows, w = width / cols;
+  int64_t offset[8];
+  float real[8], imag[8];
+  for (int k = 0; k < count; ++k) {
+    const int i = k / cols, j = k % cols;
+    offset[k] = (i * h * width + j * w) * 2;
+    const int turns = (i * first * cols + j * second * rows) % count;
+    const double angle = -6.283185307179586 * turns / count;
+    real[k] = float(std::cos(angle));
+    imag[k] = float(std::sin(angle));
+  }
+  for (int64_t row = 0; row < h; ++row) {
+    for (int64_t c = 0; c < coils; ++c) {
+      const int8_t *map = codes + 2 * sites * c;
+      const float scale = scales[c];
+      for (int64_t col = 0; col < w; ++col) {
+        const int64_t site = 2 * (row * width + col);
+        float ar[8], ai[8], re = 0.f, im = 0.f;
+        for (int k = 0; k < count; ++k) {
+          const int64_t p = site + offset[k];
+          const float u = scale * map[p], v = scale * map[p + 1];
+          ar[k] = real[k] * u - imag[k] * v;
+          ai[k] = real[k] * v + imag[k] * u;
+          re += ar[k] * x[p] - ai[k] * x[p + 1];
+          im += ar[k] * x[p + 1] + ai[k] * x[p];
+        }
+        re /= count;
+        im /= count;
+        for (int k = 0; k < count; ++k) {
+          const int64_t p = site + offset[k];
+          out[p] += ar[k] * re + ai[k] * im;
+          out[p + 1] += ar[k] * im - ai[k] * re;
+        }
       }
     }
   }

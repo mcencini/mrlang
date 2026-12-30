@@ -13,14 +13,14 @@ import torch
 from test_precond import disc, smooth_maps
 
 
-def compare(path, pairs=False):
+def compare(path, pairs=False, grids=False):
     spec = importlib.util.spec_from_file_location("mrlang._old_storage", path)
     old = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = old
     spec.loader.exec_module(old)
     torch.set_num_threads(1)
-    if pairs:
-        return compare_pairs(old)
+    if pairs or grids:
+        return compare_regular(old, grids)
     n = 128
     maps = smooth_maps(8, n, n)
     row = torch.arange(n) % 2 == 1
@@ -81,15 +81,47 @@ def compare(path, pairs=False):
             )
 
 
-def compare_pairs(old):
-    from mrlang._sense_storage import _fused_pairs, _projector
+def compare_regular(old, grids):
+    from mrlang._sense_storage import _fused_normal, _projector
 
     names = ("previous", "fused", "fp32")
-    for n, axis, offset in ((128, 0, 1), (128, 1, 0), (256, 0, 1)):
-        mask = (torch.arange(n) % 2 == offset).unsqueeze(1 - axis)
+    cases = (
+        [
+            (n, r, s, i, j)
+            for n, r, s in ((128, 2, 2), (126, 3, 1), (126, 2, 3))
+            for i in range(r)
+            for j in range(s)
+        ]
+        if grids
+        else [(128, 2, 1, 1, 0), (128, 1, 2, 0, 0), (256, 2, 1, 1, 0)]
+    )
+    for n, r, s, i0, j0 in cases:
+        mask = (torch.arange(n)[:, None] % r == i0) & (torch.arange(n) % s == j0)
         a = mr.Sense(smooth_maps(8, n, n), mask=mask)
         b = a(disc(n))
         problem = mr.LeastSquares(a, b, 0.5)
+        if grids:
+            selected = [
+                fn(problem, accuracy=0.02)
+                for fn in (old.tune_sense_storage, mr.tune_sense_storage)
+            ]
+            assert selected[0].storage == selected[1].storage
+            if selected[1].storage != "int8":
+                print(
+                    json.dumps(
+                        dict(
+                            size=n,
+                            stride=(r, s),
+                            offset=(i0, j0),
+                            selected=selected[1].storage,
+                            refusals=selected[1].refusals,
+                        )
+                    ),
+                    flush=True,
+                )
+                del selected
+                continue
+            del selected
         plans = {}
         setup = {key: [] for key in names}
         times = {key: [] for key in names}
@@ -107,8 +139,8 @@ def compare_pairs(old):
                 if i:
                     setup[key].append((perf_counter_ns() - t) / 1e6)
         maps = plans["fused"]._maps
-        if _fused_pairs(maps, _projector(maps.mask)) is None:
-            raise RuntimeError("rebuild CPU formula with INT8 pairs")
+        if _fused_normal(maps, _projector(maps.mask)) is None:
+            raise RuntimeError("rebuild CPU formula with INT8 regular mask support")
         assert plans["fused"].retained_bytes == plans["previous"].retained_bytes
         for i in range(13):
             for key in names[i % 3 :] + names[: i % 3]:
@@ -122,8 +154,8 @@ def compare_pairs(old):
             json.dumps(
                 dict(
                     size=n,
-                    axis=axis,
-                    offset=offset,
+                    stride=(r, s),
+                    offset=(i0, j0),
                     setup_ms={k: median(v) for k, v in setup.items()},
                     replay_ms={k: median(v) for k, v in times.items()},
                     wins={
@@ -153,6 +185,8 @@ if __name__ == "__main__":
     parser.add_argument(
         "baseline", help="trusted _sense_storage.py from the base revision"
     )
-    parser.add_argument("--int8-pairs", action="store_true")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--int8-pairs", action="store_true")
+    modes.add_argument("--int8-grids", action="store_true")
     args = parser.parse_args()
-    compare(args.baseline, args.int8_pairs)
+    compare(args.baseline, args.int8_pairs, args.int8_grids)
