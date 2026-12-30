@@ -779,8 +779,10 @@ def _of_another(names, linear, small) -> None:
 def _failed(maps: torch.Tensor, what: str) -> None:
     """Says where a run failed: its voxels stay undefined, because to leave the run out
     would be an answer for the noise that did no harm."""
-    gone = int((~maps.isfinite()).reshape(len(maps), -1).any(0).sum())
+    invalid = ~maps.isfinite()
+    gone = int(invalid.reshape(len(maps), -1).any(0).sum())
     if gone:
+        maps.masked_fill_(invalid, torch.nan)
         warnings.warn(
             f"{gone} of {maps[0].numel()} voxels are not finite in at least one "
             f"{what}: their covariance is not defined, and nan here",
