@@ -1230,6 +1230,31 @@ def test_what_kernels_work_in_by_themselves_is_read_after_a_run(monkeypatch):
     assert _composed._own_of(parts, A, HOST) == 0
 
 
+def tries_all(monkeypatch, name=_composed.PARTS) -> list[str]:
+    """Has every way of a product run in a trial, and ``name`` win where it is one of
+    them, else the first.  Gives the names of the last trial."""
+    took = []
+
+    def pick(what, case, costs, runs, *_, **__):
+        if what != "passes":
+            return next(iter(costs))
+        for run in runs().values():
+            run()
+        took[:] = costs
+        return name if name in costs else next(iter(costs))
+
+    monkeypatch.setattr(_choices, "pick", pick)
+    monkeypatch.setattr(_choices, "tries", lambda: True)
+    return took
+
+
+def kept_by(op) -> list[torch.Tensor]:
+    """The arrays that ``op``, its parts and their plans keep."""
+    keepers, plans, passes = _composed._keepers(op)
+    runs = [p.held for p in plans], [p._held for p in passes]
+    return _composed._arrays([keepers, runs], "cpu")
+
+
 def test_a_trial_leaves_what_the_way_it_took_runs_with(monkeypatch):
     """Not what the others needed: 270 MiB of written-out weights for ten volumes at
     192^3 on an A40, whose kernels had lost."""
@@ -1245,28 +1270,14 @@ def test_a_trial_leaves_what_the_way_it_took_runs_with(monkeypatch):
 
     def kept(op) -> int:
         """The bytes that what it is made of keeps."""
-        held = {}
-        for now, _ in _composed._keepers(op):
-            for t in _composed._arrays(now, "cpu"):
-                held[t.untyped_storage().data_ptr()] = t.untyped_storage().nbytes()
-        return sum(held.values())
+        held = [t.untyped_storage() for t in kept_by(op)]
+        return sum({t.data_ptr(): t.nbytes() for t in held}.values())
 
-    took = []
-
-    def pick(what, case, costs, runs, *_, **__):
-        if what != "passes":
-            return next(iter(costs))
-        for run in runs().values():
-            run()
-        took[:] = costs
-        return name if name in costs else next(iter(costs))
-
-    monkeypatch.setattr(_choices, "pick", pick)
-    monkeypatch.setattr(_choices, "tries", lambda: True)
-    name = _composed.PARTS
+    took = tries_all(monkeypatch)
     want = made()(x)
     more = 0
     for name in list(took):
+        tries_all(monkeypatch, name)
         op, alone = made(), made()
         assert (op(x) - want).norm() < 1e-5 * want.norm()
         _composed.force(alone, HOST, name)
@@ -1278,3 +1289,51 @@ def test_a_trial_leaves_what_the_way_it_took_runs_with(monkeypatch):
             more += kept(op) > kept(alone)
         assert (op(x) - want).norm() < 1e-5 * want.norm()
     assert more and _composed.PARTS in took
+
+
+@pytest.mark.parametrize("which", ["A", "H", "N"])
+@pytest.mark.parametrize("basis", [True, False])
+@pytest.mark.parametrize("lines", ["", "0"])
+def test_nothing_reads_what_a_trial_dropped(monkeypatch, which, basis, lines):
+    """A plan of a part had the address of coil maps made for a trial, and read them
+    once they were gone: garbage in 3 of 1,000 random encodings."""
+    monkeypatch.setenv("MRLANG_LINES", lines)
+    if basis:
+        kernels = torch.randn(9, 1, 6, dtype=torch.complex64)
+        image, frames = (3, 1, 9, 8), (3, 6, 1, 8)
+        how = {"basis": [None, torch.randn(1, 6, dtype=torch.complex64)]}
+    else:
+        kernels = torch.randn(3, 1, 3, 2, dtype=torch.complex64)
+        image, frames, how = (2, 10, 10, 10), (2, 10, 10, 10), {}
+    how |= {"mask": (torch.rand(frames) < 0.5).float()}
+
+    def whole():
+        A = mr.Sense(kernels, kernels=True, image_shape=image, **how)
+        return {"A": A, "H": A.H, "N": A.N}[which]
+
+    x = torch.randn(whole().ishape, dtype=torch.complex64)
+    want, dropped = whole()(x), []
+    leave = _composed._leave
+
+    def overwrites(before, op, taken, device):
+        made = kept_by(op)
+        leave(before, op, taken, device)
+        left = [*kept_by(op), *(taken._held if taken is not None else [])]
+        left = {t.untyped_storage().data_ptr() for t in _composed._arrays(left, "cpu")}
+        for t in made:
+            numbers = t.is_floating_point() or t.is_complex()
+            if numbers and t.untyped_storage().data_ptr() not in left:
+                dropped.append(t.fill_(1e9))
+
+    took = tries_all(monkeypatch)
+    whole()(x)
+    monkeypatch.setattr(_composed, "_leave", overwrites)
+    entries = max(x.numel(), want.numel())
+    for name in {*took, _composed.PARTS}:
+        tries_all(monkeypatch, name)
+        for budget in (None, 8 * entries):
+            with mr.memory(budget=budget):
+                op = whole()
+                for _ in range(3):
+                    assert (op(x) - want).norm() < 1e-5 * want.norm(), name
+    assert dropped

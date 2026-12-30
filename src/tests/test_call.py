@@ -485,7 +485,7 @@ def test_settings_are_asked_once_and_heeded():
     x = cplx(12, 10, seed=3)
     want = op(x)
     op(x)
-    launch, splits, counts, _ = op._kept["ready"]
+    launch, splits, counts, *_ = op._kept["ready"]
     asked = []
 
     def whole():
@@ -521,7 +521,7 @@ def test_free_memory_is_looked_at_again(monkeypatch):
     x = cplx(12, 10, seed=3)
     want = op(x)
     op(x)
-    _, splits, _, attempt = op._kept["ready"]
+    _, splits, _, attempt, _ = op._kept["ready"]
     (split,) = splits
     assert type(split) is not _stream.Passes and attempt is not None
     now[0] += 1

@@ -49,6 +49,7 @@ class Step:
     fn: object
     weights: list
     packed: tuple | None = None
+    made: list | None = None  # the arrays whose addresses are in ``packed``
 
     @property
     def fleeting(self) -> bool:
@@ -78,7 +79,9 @@ class Step:
             if self.fleeting:
                 held += made
                 return packed
-            self.packed = packed
+            # Some of them are kept by the operator's parts, which may let go of them
+            # (``_composed._leave``): what has an address has the array too.
+            self.packed, self.made = packed, made
         return self.packed
 
 
@@ -88,6 +91,16 @@ class Plan:
     fused: bool
     note: str = ""
     launch: object = None  # its kernels, once they have run
+
+    @property
+    def made(self) -> list:
+        """The arrays that ``launch`` has the addresses of: kept wherever it is."""
+        return [step.made for step in self.steps]
+
+    @property
+    def held(self) -> list:
+        """The arrays that this keeps."""
+        return [self.made, [step.weights for step in self.steps]]
 
 
 def _onto(launch, x: torch.Tensor, sum_: torch.Tensor | None) -> None:
@@ -669,7 +682,7 @@ def _run(
     array of its own and ``out`` is as it was."""
     kind = x.device.type
     if (again := op._kept.get("again")) is not None:
-        y = _repeated(*again, x, out, spend, add)
+        y = _repeated(*again[:3], x, out, spend, add)
         if y is not None:
             return y
     asked, given = op, x
@@ -708,7 +721,7 @@ def _run(
         to = out if out is not None and out.dtype == dtype else None
         to = to if to is not None and to.device == x.device else None
         if (launch := passes.launch_of(x.device)) is not None:
-            asked._kept["again"] = launch, split, x.device
+            asked._kept["again"] = launch, split, x.device, passes
             return launch.run(
                 x.to(dtype).contiguous(), to, False, add and to is not None
             )
@@ -761,7 +774,7 @@ def _run(
             plan.launch = launch
     if plan.launch is not None and dtype == torch.complex64:
         split = None if op.__dict__.get("_whole") else _stream.find_split(op)
-        asked._kept["again"] = plan.launch, split, x.device
+        asked._kept["again"] = plan.launch, split, x.device, plan.made
     # Kernels run on PyTorch's own stream, on the current card.
     with torch.cuda.device(x.device) if kind == "cuda" else contextlib.nullcontext():
         return launch.run(x, out, spend, add and out is not None)
@@ -786,9 +799,9 @@ def again(op: LinearOperator, x: torch.Tensor):
     """``op(x)`` by the kernels that ran whole for it before, as a function of where the
     result goes; None where it was never run so, or now goes in slabs."""
     kept = op._kept.get("again")
-    if kept is None or not _repeats(*kept, x):
+    if kept is None or not _repeats(*kept[:3], x):
         return None
-    launch, _, device = kept
+    launch, _, device, _ = kept
     return lambda out: _launched(launch, device, x, out, False, False)
 
 
@@ -954,7 +967,7 @@ def _attempt(op: LinearOperator, x: torch.Tensor) -> torch.Tensor | None:
     ready = op._kept.get("ready")
     if ready is None:
         return None
-    launch, splits, counts, at_once = ready
+    launch, splits, counts, at_once, _ = ready
     if at_once is not None:  # all of the below in the extension
         return at_once(x)
     for counter, then in counts:
@@ -973,9 +986,12 @@ def _split_of(part: LinearOperator, device: torch.device):
     return None if part.__dict__.get("_whole") else _stream.find_split(part)
 
 
-def _asked(launch, splits: tuple, op: LinearOperator, device: torch.device) -> tuple:
-    """What ``_attempt`` keeps: the kernels, what is asked before each run, and the one
-    function that does it all, where there is the extension."""
+def _asked(
+    launch, splits: tuple, op: LinearOperator, device: torch.device, made
+) -> tuple:
+    """What ``_attempt`` keeps: the kernels, what is asked before each run, the one
+    function that does it all, where there is the extension, and ``made``, which keeps
+    the arrays that the kernels have the addresses of."""
     counts, whole = _origin.counters(op), None
     if splits:
         # Not held by the extension, whose objects Python's collector cannot see into.
@@ -985,7 +1001,7 @@ def _asked(launch, splits: tuple, op: LinearOperator, device: torch.device) -> t
             return _stream.stands([split() for split in held], device)
 
     given = _stream._SETTINGS, _stream._SOLVE
-    return launch, splits, counts, _call.ready(launch, counts, whole, *given)
+    return launch, splits, counts, _call.ready(launch, counts, whole, *given), made
 
 
 def _keep_ready(op: LinearOperator, device: torch.device) -> None:
@@ -1001,7 +1017,7 @@ def _keep_ready(op: LinearOperator, device: torch.device) -> None:
         if (launch := passes.launch_of(device)) is not None:
             split = _composed.allowed(ran, passes, device)
             splits = () if split is None else (split,)
-            op._kept["ready"] = _asked(launch, splits, op, device)
+            op._kept["ready"] = _asked(launch, splits, op, device, passes)
         return
     plan = ran._kept.get("plans", {}).get(torch.complex64, {}).get(device)
     if plan is None:
@@ -1009,20 +1025,23 @@ def _keep_ready(op: LinearOperator, device: torch.device) -> None:
     # Views at the ends are shapes to the launch, not steps.
     inside = [s for s in plan.steps if not _view(s.op)]
     parts = [_lattice.stand_in(s.op, device) for s in inside if _is_part(s)]
+    made = plan.made
     if parts and len(parts) == len(inside):
         plans = [_plan(part, device) for part in parts]
         steps = [s for p in plans for s in p.steps]
         if all(_starts(s) is not None for s in steps):
             held: list = []
             shapes = ran.ishape, ran.oshape
-            launch = _launch(Plan(steps, False), device, torch.complex64, held, shapes)
+            whole = Plan(steps, False)
+            launch = _launch(whole, device, torch.complex64, held, shapes)
             plan.launch = None if held else launch  # weights for one call alone
+            made = whole.made
     if plan.launch is not None:
         found = [_split_of(part, device) for part in parts or [ran]]
         splits = tuple(split for split in found if split is not None)
-        op._kept["ready"] = _asked(plan.launch, splits, op, device)
+        op._kept["ready"] = _asked(plan.launch, splits, op, device, made)
         if len(parts) == 1:  # inside solvers too
-            op._kept.setdefault("again", (plan.launch, found[0], device))
+            op._kept.setdefault("again", (plan.launch, found[0], device, made))
 
 
 def _leading(op: LinearOperator, x: torch.Tensor) -> tuple[int, ...] | None:

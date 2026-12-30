@@ -1373,6 +1373,7 @@ def run(op: LinearOperator, x: torch.Tensor, run_whole, into=None, onto=None):
                     _driver() if cuda else (),
                 ),
                 "launches": [None] * c.slabs,
+                "made": [None] * c.slabs,  # what those have the addresses of
                 "calls": 0,
                 "versions": None,
                 "mark": 0,
@@ -1460,7 +1461,8 @@ def run(op: LinearOperator, x: torch.Tensor, run_whole, into=None, onto=None):
             return target
         y = run_whole(op_k, xin, out=target, add=add)
         if short and not made and "again" in op_k._kept:
-            launches[k] = op_k._kept["again"][0]
+            again = op_k._kept["again"]
+            launches[k], kept["made"][k] = again[0], again[-1]
         return y
 
     # The weights of a slab are there already, unless they have been written to
