@@ -8,20 +8,26 @@ from test_least_squares_aliases import weighted_grid
 from torch.autograd import forward_ad
 
 
+def squared_norm(x):
+    # abs has a singular derivative at zero. Squaring real and imaginary
+    # components directly preserves the Hessian at a zero reconstruction.
+    return torch.view_as_real(x.resolve_conj()).square().sum()
+
+
 def products(solve, args, tangents):
     x = solve(*args)
-    loss = x.abs().square().sum()
+    loss = squared_norm(x)
     grad = torch.autograd.grad(loss, args, create_graph=True)
     hv = torch.autograd.grad(grad, args, tangents)
     with forward_ad.dual_level():
         dual = [forward_ad.make_dual(x, v) for x, v in zip(args, tangents, strict=True)]
         y = solve(*dual)
         dx = forward_ad.unpack_dual(y).tangent
-        g = torch.autograd.grad(y.abs().square().sum(), args)
+        g = torch.autograd.grad(squared_norm(y), args)
         mixed = [forward_ad.unpack_dual(z).tangent for z in g]
     with forward_ad.dual_level():
         dual = [forward_ad.make_dual(x, v) for x, v in zip(args, tangents, strict=True)]
-        loss_dot = forward_ad.unpack_dual(solve(*dual).abs().square().sum()).tangent
+        loss_dot = forward_ad.unpack_dual(squared_norm(solve(*dual))).tangent
         other = torch.autograd.grad(loss_dot, args)
     return (x, dx, *grad, *hv, *mixed, *other)
 
@@ -42,7 +48,7 @@ def compare(fit, reference, args):
             for v, d in zip(args, directions, strict=True)
         ]
         x = reference(*params)
-        return x, torch.autograd.grad(x.abs().square().sum(), params)
+        return x, torch.autograd.grad(squared_norm(x), params)
 
     x, grad = dense(0)
     eps = 2e-5

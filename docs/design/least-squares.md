@@ -963,7 +963,7 @@ v = basis.detach().requires_grad_()
 A = mr.Sense(maps, traj=k, basis=v, weights=w, toeplitz=False,
              tolerance=1e-6, upsampling=2)
 fit = mr.solve(mr.LeastSquares(A, data, damp=1), implicit=True, check=1)
-g, = torch.autograd.grad(fit.x.abs().square().sum(), v, create_graph=True)
+g, = torch.autograd.grad(torch.view_as_real(fit.x).square().sum(), v, create_graph=True)
 hv, = torch.autograd.grad(g, v, direction)
 ```
 
