@@ -76,9 +76,8 @@ def admission_floor(meta, b, shift, data_norm, mismatch):
 def attempt(
     factory, shape, shift, cost, name, live, *, tolerance=None, reuse=False, screen=None
 ):
-    import mrlang as mr
-
     if name == "fp32":
+        meta = mask = data = None
         op, b = original(*load(factory, shape))
     else:
         try:
@@ -96,6 +95,13 @@ def attempt(
         )
         if not source.expired():
             raise AssertionError("FP32 maps still live")
+    return prepared_trial(op, b, name, shift, meta, mask, data, tolerance, screen)
+
+
+def prepared_trial(op, b, name, shift, meta, mask, data, tolerance, screen=None):
+    """Run one verified trial from a prepared representation and original RHS."""
+    import mrlang as mr
+
     if not torch.isfinite(b).all() or not b.any():
         return None, dict(reason="invalid or zero RHS", products=0)
     if name != "fp32" and screen is not None and not screen(meta, mask, shift):
