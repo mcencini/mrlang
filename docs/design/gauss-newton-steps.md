@@ -34,8 +34,12 @@ counts. For reverse mode, `checkpoint_every=k` recomputes segments of up
 to k inner steps on backward. The outer iterates and pullbacks remain live.
 Keep the model and inputs unchanged through backward.
 
-This contract covers one unsmoothed MultiEcho or InversionMultiEcho fit
-with a positive scalar penalty in the normal float32 range. The penalty
+This contract covers one unsmoothed MultiEcho or InversionMultiEcho fit,
+or a LookLocker or LookLockerT1 fit without interpolation. An optional
+Look-Locker basis must be a real float32 matrix. Gradients can reach
+times and basis entries. The fixed nominal rate and scale of LookLockerT1
+are Python constants. All fits require a positive scalar penalty in the
+normal float32 range. The penalty
 also controls directions the signal ignores, including imaginary parts
 of real maps. A positive shift alone gives no conditioning guarantee.
 An exactly zero residual before a requested inner step or invalid

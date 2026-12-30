@@ -21,6 +21,33 @@ steps. Use [gauss_newton_steps](gauss-newton-steps.md) for derivatives
 of fixed iterations. The original `gauss_newton` implicit rule still
 omits residual curvature.
 
+## Look-Locker relaxation fits
+
+For `LookLocker` and `LookLockerT1` the two fitting APIs differentiate
+the original CPU signal expression. This includes the stabilized reciprocal
+`r / (r² + 1e-8)` used in the physical model for the combined rate r.
+Interpolation is unsupported. An optional real float32 basis projects the
+signal before the residual is formed. Data, prior, penalty, sample times
+and basis entries can carry derivatives.
+
+```python
+import mrlang as mr
+import torch
+
+times = torch.tensor([0.08, 0.3, 0.7, 1.3], requires_grad=True)
+model = mr.LookLocker(times, (2,))
+x0 = torch.tensor([[0.8, 1.0], [1.0, 1.1], [1.2, 0.9]], dtype=torch.complex64)
+with torch.no_grad():
+    y = model(x0) + 0.03j
+    fit = mr.gauss_newton_steps(model, y, x0, iters=3, cg_iters=3, lam=2.0)
+x = mr.implicit_echo_fit(model, y, x0, solution=fit, lam=2.0)
+(dt,) = torch.autograd.grad(x[0].real.sum(), times)
+```
+
+Here the data stay fixed as the sampling times vary. The correction and
+Hessian checks determine whether the candidate qualifies. Three steps
+suffice for this example only.
+
 ## Fully sampled Cartesian SENSE
 
 For complex64 CPU coil maps shared across echoes, pass the observed
@@ -174,8 +201,9 @@ complex map. The gradient of half the penalized objective is
 H = JᵀJ + sum_i r_i Hessian(F_i) + lam I.
 ```
 
-Only unsmoothed MultiEcho and InversionMultiEcho with a single complex64
-CPU data set are eligible. Each site or alias group has one
+The eligible models are unsmoothed MultiEcho and InversionMultiEcho,
+and noninterpolated LookLocker and LookLockerT1. Supply a single complex64
+CPU data set. Each site or alias group has one
 block H. A pullback per real coordinate gives a column of each transposed
 block. This uses storage proportional to voxel count times the square of
 the real coordinate count. It forms neither a global matrix nor a history

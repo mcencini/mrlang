@@ -5,7 +5,14 @@ import torch
 from ._autograd import live
 from ._cg_steps import cg_steps
 from ._echoes import InversionMultiEcho, MultiEcho
+from ._joint import LookLocker, LookLockerT1
 from ._linop import FFT, Coils, LinearOperator, Sampling, _Compose, as_given
+
+
+def _fit_signal(model):
+    # LookLocker's reusable linearization snapshots a detached point. Keep
+    # the signal expression live for curvature and acquisition derivatives.
+    return model._evaluate if isinstance(model, LookLocker) else model
 
 
 def _encoded(encoding, image, data=None):
@@ -61,7 +68,7 @@ class _Normal(LinearOperator):
 
 
 def gauss_newton_steps(
-    model: MultiEcho,
+    model: MultiEcho | InversionMultiEcho | LookLocker,
     y: torch.Tensor,
     x0: torch.Tensor,
     *,
@@ -73,10 +80,11 @@ def gauss_newton_steps(
 ) -> torch.Tensor:
     """Take exactly ``iters`` undamped Gauss–Newton steps from x0.
 
-    Fit one complex64 CPU data set to an unsmoothed MultiEcho or
-    InversionMultiEcho model with a positive quadratic penalty centred
-    at x0. Each full update uses exactly ``cg_iters`` unpreconditioned
-    CG steps starting at zero. A breakdown raises as in :func:`cg_steps`.
+    Fit one complex64 CPU data set to unsmoothed MultiEcho or
+    InversionMultiEcho, or to LookLocker or LookLockerT1 without
+    interpolation, with a positive quadratic penalty centred at x0.
+    Each full update uses exactly ``cg_iters`` unpreconditioned CG steps
+    starting at zero. A breakdown raises as in :func:`cg_steps`.
     Optional checkpoint_every applies to the inner CG steps and
     requires ordinary autograd reverse mode.
 
@@ -111,16 +119,17 @@ def gauss_newton_steps(
             "encoded checkpointing supports autograd reverse mode only"
         )
     lam = _fit_penalty(model, y, x0, lam, encoding)
+    signal = _fit_signal(model)
     x = x0
     for _ in range(iters):
-        prediction, pull = torch.func.vjp(model, x)
+        prediction, pull = torch.func.vjp(signal, x)
         if encoding is None:
             residual = y - prediction
         else:
             residual = _encoded(encoding, prediction, y)
         rhs = pull(residual)[0] - lam * (x - x0)
         step = cg_steps(
-            _Normal(model, x, pull, encoding, prediction),
+            _Normal(signal, x, pull, encoding, prediction),
             rhs,
             lam=lam,
             iters=cg_iters,
@@ -154,7 +163,19 @@ def _encoded_shape(model, encoding):
 
 
 def _fit_penalty(model, y, x0, lam, encoding=None):
-    if type(model) not in (MultiEcho, InversionMultiEcho) or model._smooth is not None:
+    if type(model) in (LookLocker, LookLockerT1):
+        if model.interpolate is not None:
+            raise NotImplementedError("LookLocker fits do not support interpolation")
+        basis = model.basis
+        if basis is not None and (
+            basis.dtype != torch.float32
+            or basis.ndim != 2
+            or basis.layout != torch.strided
+        ):
+            raise TypeError("expected a real float32 LookLocker basis matrix")
+    elif (
+        type(model) not in (MultiEcho, InversionMultiEcho) or model._smooth is not None
+    ):
         raise NotImplementedError("expected an unsmoothed CPU echo model")
     if torch.is_inference_mode_enabled():
         raise RuntimeError("linearization needs autograd, use no_grad for evaluation")
