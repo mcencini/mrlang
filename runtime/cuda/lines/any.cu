@@ -3704,6 +3704,12 @@ struct Any {
 				return (c.axes != axes) && (c.array == p.load.array) && (c.image == p.load.image) && (0 == p.load.row.many);
 			});
 
+			/* What one leaves between its axes is not stored: so nothing else may add to it, as
+			 * the other terms of a sum do where the first of them goes on, or write over it. */
+			for (auto c = out->begin(); out->end() != c; ++c)
+				if ((c != on) && (c->axes != axes) && holds_image(p.store, c->array, c->image))
+					return 0;
+
 			if (out->end() == on) {
 
 				/* What another one of these makes is read only once that is done. */
