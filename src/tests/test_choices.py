@@ -589,6 +589,48 @@ def test_many_ways_are_looked_at_once_and_the_near_ones_again(tmp_path, monkeypa
     assert found == "b" and set(ran) == {"a", "b"}
 
 
+def test_pass_trial_origin_survives_reload(tmp_path, monkeypatch):
+    file = tmp_path / "wisdom.json"
+    monkeypatch.setenv("MRLANG_WISDOM", str(file))
+    monkeypatch.setattr(_wisdom, "_ON", None)
+    monkeypatch.setattr(_wisdom, "_KNOWN", None)
+    monkeypatch.setattr(_choices, "near", list)
+    monkeypatch.setattr(
+        _choices, "processor", lambda: _host.shipped(1, _runtime.fft_library())
+    )
+    maps = torch.randn(4, 16, 16, 16, dtype=torch.complex64)
+    mask = torch.rand(16, 16, 16)
+
+    def report():
+        return _composed.told(mr.Sense(maps, mask=mask).N, HOST)
+
+    def timings(ways, close, *args):
+        return {name: 1.0 + i for i, name in enumerate(close)}, close
+
+    monkeypatch.setattr(_choices, "_in_turns", timings)
+    cold = report()
+    assert cold["trial_ms"] and cold["origin"]["trial_id"]
+    assert set(cold["trial_ms"]) <= set(cold["shortlist"])
+    monkeypatch.setattr(_wisdom, "_KNOWN", None)
+    monkeypatch.setattr(_choices, "pick", lambda *a, **k: pytest.fail("retried"))
+    warm = report()
+    assert warm["decision"] == "wisdom" and warm["trial_ms"] == {}
+    assert warm["origin"] == cold["origin"]
+    assert warm["shortlist"] is None
+    assert warm["selected"] == cold["selected"]
+    key = warm["origin"]["wisdom_key"]
+    saved = json.loads(file.read_text())
+    del saved["winners"][key]["trial_id"]
+    del saved["winners"][key]["libraries"]
+    file.write_text(json.dumps(saved))
+    monkeypatch.setattr(_wisdom, "_KNOWN", None)
+    assert report()["origin"] == {
+        "wisdom_key": key,
+        "trial_id": None,
+        "libraries": None,
+    }
+
+
 def test_a_leaner_way_is_worth_a_little_time(monkeypatch):
     held = {"plain": 384 << 20, "lines": 64 << 20}
 
@@ -1243,45 +1285,3 @@ def test_what_kernels_work_in_by_themselves_is_read_after_a_run(monkeypatch):
     assert _composed._own_of(parts, A, HOST) == 40 and len(ran) == 2
     monkeypatch.setattr(_choices, "example", lambda *of: None)  # no room for a trial
     assert _composed._own_of(parts, A, HOST) == 0
-
-
-def test_pass_trial_origin_survives_reload(tmp_path, monkeypatch):
-    file = tmp_path / "wisdom.json"
-    monkeypatch.setenv("MRLANG_WISDOM", str(file))
-    monkeypatch.setattr(_wisdom, "_ON", None)
-    monkeypatch.setattr(_wisdom, "_KNOWN", None)
-    monkeypatch.setattr(_choices, "near", list)
-    monkeypatch.setattr(
-        _choices, "processor", lambda: _host.shipped(1, _runtime.fft_library())
-    )
-    maps = torch.randn(4, 16, 16, 16, dtype=torch.complex64)
-    mask = torch.rand(16, 16, 16)
-
-    def report():
-        return _composed.told(mr.Sense(maps, mask=mask).N, HOST)
-
-    def timings(ways, close, *args):
-        return {name: 1.0 + i for i, name in enumerate(close)}, close
-
-    monkeypatch.setattr(_choices, "_in_turns", timings)
-    cold = report()
-    assert cold["trial_ms"] and cold["origin"]["trial_id"]
-    assert set(cold["trial_ms"]) <= set(cold["shortlist"])
-    monkeypatch.setattr(_wisdom, "_KNOWN", None)
-    monkeypatch.setattr(_choices, "pick", lambda *a, **k: pytest.fail("retried"))
-    warm = report()
-    assert warm["decision"] == "wisdom" and warm["trial_ms"] == {}
-    assert warm["origin"] == cold["origin"]
-    assert warm["shortlist"] is None
-    assert warm["selected"] == cold["selected"]
-    key = warm["origin"]["wisdom_key"]
-    saved = json.loads(file.read_text())
-    del saved["winners"][key]["trial_id"]
-    del saved["winners"][key]["libraries"]
-    file.write_text(json.dumps(saved))
-    monkeypatch.setattr(_wisdom, "_KNOWN", None)
-    assert report()["origin"] == {
-        "wisdom_key": key,
-        "trial_id": None,
-        "libraries": None,
-    }
