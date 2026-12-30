@@ -189,6 +189,25 @@ def shift_of(mine, published) -> tuple[torch.Tensor, float]:
     return by * N / n, same
 
 
+def atoms_of(shared) -> dict:
+    """What T1 and T2 are matched with, for the coefficients the authors publish."""
+    from delics_preview import coefficient_transform, dictionary
+
+    atoms, t1, t2 = dictionary(shared / "phi.mat", shared / "dictionary.mat", RANK)
+    values = np.stack([t1, t2], 1).astype(np.float32)
+    out = {"atoms": atoms.T.copy(), "values": values}
+    out["to published"] = coefficient_transform(RANK).conj()
+    return {k: torch.from_numpy(v) for k, v in out.items()}
+
+
+def moved(y, traj, by) -> None:
+    """An image moved by ``+s`` voxels has k-space times ``exp(-2 pi i k s / N)``."""
+    turn = torch.zeros(traj.shape[:-1])
+    for axis in range(3):
+        turn += traj[..., 2 - axis] * float(-2 * np.pi * by[axis] / N)
+    y *= torch.polar(torch.ones(()), turn)
+
+
 def prepare(args) -> None:
     from bartorch.tools import NoiseWhitening, ROViR
 
@@ -235,21 +254,22 @@ def prepare(args) -> None:
     if np.abs(phi.imag).max() > 1e-5:
         raise ValueError("the first coefficients of the basis are not real")
     out["basis"] = torch.from_numpy(np.ascontiguousarray(phi.real.T)).float()
-    with steps("shift of the field of view"):
-        published = np.load(args.published, mmap_mode="r")[..., 2]
-        by, given = torch.zeros(3).double(), (traj, out["dcf"], out["basis"])
-        left, same = shift_of(quick(y, *given), published)
-        for _ in range(2):  # what is left is small, and better known then
-            # An image moved by +s has k-space times exp(-2 pi i k s / N).
-            turn = torch.zeros(traj.shape[:-1])
-            for axis in range(3):
-                turn += traj[..., 2 - axis] * float(-2 * np.pi * left[axis] / N)
-            y *= torch.polar(torch.ones(()), turn)
-            by += left
+    if args.shift:  # found before, so that the published volume need not be here
+        by = torch.tensor(args.shift, dtype=torch.float64)
+        moved(y, traj, by)
+    else:
+        with steps("shift of the field of view"):
+            published = np.load(args.published, mmap_mode="r")[..., 2]
+            by, given = torch.zeros(3).double(), (traj, out["dcf"], out["basis"])
             left, same = shift_of(quick(y, *given), published)
-            print("shift", by.tolist(), "left", left.tolist(), "alike", same)
-    if same < 0.85 or left.abs().max() > 0.2:
-        raise ValueError("the scan is not on the published volume")
+            for _ in range(2):  # what is left is small, and better known then
+                moved(y, traj, left)
+                by += left
+                left, same = shift_of(quick(y, *given), published)
+                print("shift", by.tolist(), "left", left.tolist(), "alike", same)
+        if same < 0.85 or left.abs().max() > 0.2:
+            raise ValueError("the scan is not on the published volume")
+    out |= atoms_of(args.shared)
     out |= {"minutes": minutes, "steps": dict(steps), "shift_voxels": by.tolist()}
     torch.save(out, args.work / "prepared.pt")
 
@@ -275,14 +295,7 @@ def pack(args) -> None:
     out = {k: given[k] for k in ("basis", "minutes", "steps", "shift_voxels")}
     out |= {"y": small, "scale": scale, "spiral": base, "turns": torch.stack(turns)}
     out["dcf"] = given["dcf"].half()
-    from delics_preview import coefficient_transform, dictionary
-
-    paths = args.shared / "phi.mat", args.shared / "dictionary.mat"
-    atoms, t1, t2 = dictionary(*paths, RANK)
-    out["atoms"] = torch.from_numpy(atoms.T.copy())
-    out["values"] = torch.from_numpy(np.stack([t1, t2], 1).astype(np.float32))
-    out["to published"] = torch.from_numpy(coefficient_transform(RANK).conj())
-    torch.save(out, args.file)
+    torch.save(out | atoms_of(args.shared), args.file)
 
 
 def unpack(args) -> None:
@@ -378,7 +391,8 @@ if __name__ == "__main__":
     p = sub.add_parser("prepare")
     for name in ("case", "shared", "work"):
         p.add_argument(name, type=pathlib.Path)
-    p.add_argument("--published", type=pathlib.Path, required=True, help="ref_2min.npy")
+    p.add_argument("--published", type=pathlib.Path, help="ref_2min.npy")
+    p.add_argument("--shift", type=float, nargs=3, help="voxels, instead of a volume")
     p.add_argument("--minutes", type=int, choices=[2, 6], default=2)
     p.set_defaults(run=prepare)
     p = sub.add_parser("solve")
