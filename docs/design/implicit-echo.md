@@ -1,0 +1,60 @@
+# Implicit derivatives for echo fits
+
+`mr.implicit_echo_fit` checks a detached candidate and returns its value
+with the local solution derivative. The caller chooses how to find the
+candidate. For example, with a CPU echo model and measured data, a prior
+`x0` and a trainable positive scalar tensor `lam`, use
+
+```python
+with torch.no_grad():
+    fit = mr.gauss_newton(model, y, x0, iters=20, cg_iters=6, damping=0, lam=lam)
+x = mr.implicit_echo_fit(model, y, x0, solution=fit, lam=lam)
+loss = torch.view_as_real(x).square().mean()
+(g,) = torch.autograd.grad(loss, lam, create_graph=True)
+(second,) = torch.autograd.grad(g, lam)
+```
+
+The example counts carry no guarantee of convergence. The check uses
+the single-precision signal expression even when the candidate came
+from an approximate Jacobian. A failed check raises without taking more
+steps. Use [gauss_newton_steps](gauss-newton-steps.md) for derivatives
+of fixed iterations. The original `gauss_newton` implicit rule still
+omits residual curvature.
+
+## Local contract
+
+Write `r = F(x) - y` in real coordinates including both parts of each
+complex map. The gradient of half the penalized objective is
+`G = Jᵀr + lam (x - x0)`. Its derivative by x is
+
+```text
+H = JᵀJ + sum_i r_i Hessian(F_i) + lam I.
+```
+
+Only unsmoothed MultiEcho and InversionMultiEcho with a single complex64
+CPU data set are eligible. Each spatial site has its own block H. One
+pullback per real map coordinate obtains that column of every transposed
+block. This uses storage proportional to voxel count times the square of
+the real coordinate count. It forms neither a global matrix nor a history
+of solver iterations. Local spectral checks and solves run in double
+precision on derivatives of the single-precision expression.
+
+At every voxel require a positive definite Hessian, spectral condition
+number at most `max_condition` (default 10000, range 1 to 100000), and
+`||H⁻¹G|| ≤ tol max(1, ||x||)` (default 1e-5, positive up to 0.01).
+The last check bounds a proposed Newton correction in map coordinates.
+It cannot certify global uniqueness or distance to a root. Sensitivities
+use the accepted point and assume the same smooth local branch persists.
+
+For output cotangent v solve `Hᵀu = v`. The pullback to all parameters p
+is `-(∂G/∂p)ᵀu`. Reverse-over-reverse differentiates this computation,
+including the implicit dependence of the saved output on p. Keep inputs
+and model fixed through backward. Forward AD and torch.func transforms
+of the public function are unsupported.
+
+Run `python -m pytest -q src/tests/test_implicit_echo.py`. A separate
+double-precision calculation eliminates the water amplitude and solves
+the scalar rate equation. The test compares joint Hessian products for
+data, prior, echo times and penalty with a nonzero remaining misfit. A
+second test compares an inversion fit with a dense real Jacobian. A
+stationary saddle with positive Gauss–Newton matrix must be rejected.

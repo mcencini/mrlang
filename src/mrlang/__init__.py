@@ -49,6 +49,7 @@ from ._files import series
 from ._fixed_point import FixedPoint
 from ._gauss_newton_steps import gauss_newton_steps
 from ._grappa import Grappa, SliceGrappa
+from ._implicit_echo import implicit_echo_fit
 from ._inr import INR
 from ._joint import JointCoils, LookLocker, LookLockerT1, SmoothMaps, SmoothUnknown
 from ._lbfgs import lbfgs
@@ -218,6 +219,7 @@ __all__ = [
     "SmoothUnknown",
     "gauss_newton",
     "gauss_newton_steps",
+    "implicit_echo_fit",
     "irgnm",
     "lbfgs",
     "IRGNMBlock",
