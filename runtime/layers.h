@@ -164,6 +164,32 @@ inline bool summed_into(const Op &o, const Op &next, int64_t size, void **buffer
   return true;
 }
 
+/// The same where `next` is one sum of the result and an array x, and nobody else reads the
+/// result.  `beside`: an array that the pass hands on as it is, `Into::dual`.
+inline bool summed_beside(const Op &o, const Op &next, int64_t size, void **buffers,
+                          int32_t beside, Into &to) {
+  if (next.kind != SUM || next.dual >= 0 || next.size != size || next.terms != 2 || beside < 0)
+    return false;
+  const int own = next.in[0] == o.out ? 0 : 1;
+  const int32_t x = next.in[1 - own];
+  if (next.in[own] != o.out || x == o.out || !(next.last >> own & 1))
+    return false;
+  const void *const written[] = {buffers[next.out], buffers[beside]};
+  for (const void *to : written)
+    if (to == buffers[o.in[1]] || to == buffers[o.factors] || to == buffers[o.out])
+      return false;
+  if (written[0] == written[1])
+    return false;
+  to = {{static_cast<const cx *>(buffers[x]), static_cast<const cx *>(buffers[beside])},
+        {real(next.c[1 - own]), 0},
+        {0, 1},
+        real(next.c[own]),
+        0,
+        static_cast<cx *>(buffers[next.out]),
+        static_cast<cx *>(buffers[beside])};
+  return true;
+}
+
 /// The derivatives of shrinkages that are applied to what the lift `i` made, where it lies.
 struct Bends {
   const Op *found[2] = {};
@@ -257,9 +283,11 @@ template <class Due> int64_t next_due(const Layer &f, int64_t k, const Due &due)
 }
 
 /// The passes of a primal-dual turn behind its product, from the operation `i` on, in one
-/// sweep through memory (`Swept`), with the factors that the next turn begins with.  The last
-/// operation of these, or `i` if they are others.  `z`: how the first of them reads the
-/// duals w and their shrinkage.
+/// sweep through memory (`Swept`), with the factors that the next turn begins with.  Or those
+/// of ADMM behind its linear solve: the same, but for the image, which the solve made and
+/// the lift reads as it is; the update is that of the residual.  The last operation of
+/// these, or `i` if they are others.  `z`: how the first of them reads the duals w and their
+/// shrinkage.
 template <class V, class W, class Due>
 int64_t swept(V &v, const Layer &f, int64_t i, const Shared<W> &z, const Due &due,
               Foreseen &foreseen) {
@@ -274,10 +302,14 @@ int64_t swept(V &v, const Layer &f, int64_t i, const Shared<W> &z, const Due &du
   auto alike = [&](const Op &o) {
     return o.factors == down.factors && o.half == down.half && !o.split && !o.point;
   };
-  auto join = [&](auto rank, auto with) -> int64_t {
+  const int64_t first = next(i), behind = next(first);
+  if (behind >= f.count)
+    return i;
+  const bool solved = f.ops[first].dual < 0; // the image is there already
+  auto join = [&](auto rank, auto with, auto kept) -> int64_t {
     constexpr int D = rank;
     constexpr bool Field = with;
-    using S = Swept<D, Shrinking<D, W>, Field, true>;
+    using S = Swept<D, Shrinking<D, W>, Field, kept>;
     S pass = {};
     Shrinking<D, W> &end = pass.end;
     end.w = z.w, end.c = const_cast<real *>(z.c), end.n = n, end.second = (n + 1) / 2 * 2;
@@ -285,13 +317,12 @@ int64_t swept(V &v, const Layer &f, int64_t i, const Shared<W> &z, const Due &du
       end.both[which] = real(by[0] + by[1]), end.of_z[which] = real(by[0]);
     };
     weighs(S::DOWN, down.c);
-    int64_t k = next(i);
-    if (k >= f.count || !summed_into(down, f.ops[k], n, buffers, pass.image))
+    const int32_t image = solved ? f.ops[behind].in[0] : f.ops[first].dual;
+    if (solved ? f.apart || !summed_beside(down, f.ops[first], n, buffers, image, pass.image)
+               : !summed_into(down, f.ops[first], n, buffers, pass.image))
       return i;
-    const int32_t image = f.ops[k].dual;
     int32_t field = -1;
-    int64_t sum = -1;
-    k = next(k);
+    int64_t sum = -1, k = behind;
     if constexpr (Field) {
       const Op &pull = f.ops[k];
       sum = next(k);
@@ -310,20 +341,21 @@ int64_t swept(V &v, const Layer &f, int64_t i, const Shared<W> &z, const Due &du
       return i;
     weighs(S::UP, lift.c + 2);
     pass.a = real(lift.c[0]), pass.b = real(lift.c[1]);
-    // Nobody else may write where the factors wait for the next turn, or read the field's
-    // extrapolation, which is no array then.
+    // Nobody else may write where the factors wait for the next turn, up to the first that
+    // asks for them, or read the field's extrapolation, which is no array then.
     const Op *factors = nullptr;
-    for (int64_t j = 0; j < f.count; ++j) {
-      const Op &o = f.ops[j];
-      if (o.kind == FACTORS && o.out == down.factors && !factors)
+    for (int64_t j = k + 1; !factors && j < f.count + k; ++j) {
+      const Op &o = f.ops[j % f.count];
+      if (o.kind == FACTORS && o.out == down.factors)
         factors = &o;
       else if (o.out == down.factors || o.dual == down.factors ||
                (o.lies && down.factors >= o.over && down.factors < o.over + o.lies))
         return i;
-      for (int m = 0; Field && j != k && j != sum && m < TERMS; ++m)
-        if (o.in[m] == field)
-          return i;
     }
+    for (int64_t j = 0; Field && j < f.count; ++j)
+      for (int m = 0; j != k && j != sum && m < TERMS; ++m)
+        if (f.ops[j].in[m] == field)
+          return i;
     for (int64_t j = 0; Field && j < f.moved_count; ++j)
       if (f.moved[j].now == field || f.moved[j].before == field)
         return i;
@@ -346,15 +378,16 @@ int64_t swept(V &v, const Layer &f, int64_t i, const Shared<W> &z, const Due &du
     foreseen = {end.c, buffers[lift.out], factors->t};
     return k;
   };
-  const int64_t behind = next(next(i));
-  auto ranked = [&](auto with) {
+  auto ranked = [&](auto with, auto kept) {
     if (grid.rank == 2)
-      return join(std::integral_constant<int, 2>{}, with);
-    return join(std::integral_constant<int, 3>{}, with);
+      return join(std::integral_constant<int, 2>{}, with, kept);
+    return join(std::integral_constant<int, 3>{}, with, kept);
   };
-  if (behind < f.count && f.ops[behind].kind == DIVERGE)
-    return ranked(std::true_type{});
-  return ranked(std::false_type{});
+  if (solved)
+    return ranked(std::false_type{}, std::false_type{});
+  if (f.ops[behind].kind == DIVERGE)
+    return ranked(std::true_type{}, std::true_type{});
+  return ranked(std::false_type{}, std::true_type{});
 }
 
 /// The same of a turn of the transpose, from the operation `i` on: G^H of w, into an image and

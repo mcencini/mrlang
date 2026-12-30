@@ -158,6 +158,32 @@ def test_a_turn_in_one_sweep(card, library, monkeypatch, size, held, prior):
         )  # too few for a card
 
 
+@pytest.mark.parametrize("started", [False, True])
+@pytest.mark.parametrize("size", [(35, 17, 70), (3, 40, 130)])
+def test_admm_between_its_solves_in_one_sweep(
+    card, library, monkeypatch, size, started
+):
+    b = cplx(*size, seed=4)
+    weights = cplx(*size, seed=5).real.abs() + 0.5
+    axes = (-2, -1) if size[-1] == 130 else (-3, -2, -1)
+    how = {"x0": cplx(*size, seed=6)} if started else {}
+
+    def solve():
+        near = P.TotalVariation(axes, 0.05)
+        N = mr.Diagonal(weights)
+        return mr.admm(N, b, near, rho=0.3, iters=5, cg_iters=2, **how)
+
+    monkeypatch.setenv("MRLANG_HALVES", "0")  # whose rounding would hide the rest
+    monkeypatch.setenv("MRLANG_HOST_PROCESSORS", "0")
+    want = solve()
+    monkeypatch.setattr(_tape, "_on_card", lambda device: True)
+    widest = card_on_host.ctypes.c_int.in_dll(library, "card_widest")
+    widest.value = 0
+    assert rel(card(solve), want) < 2e-6 and rel(want, b) > 0.05
+    if len(axes) == 3:
+        assert widest.value == 512
+
+
 @pytest.mark.parametrize("prior", ["TotalVariation", "TotalGeneralizedVariation"])
 def test_a_gradients_turn_in_one_sweep(card, library, monkeypatch, prior):
     size, turns = (35, 17, 70), []
