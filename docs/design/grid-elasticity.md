@@ -173,3 +173,25 @@ independent strain energy and imposes the component constraints with
 Lagrange multipliers. It compares displacements, joint gradients and
 Hessian-vector products against that complex128 saddle-point solve
 for both constitutive laws.
+
+### Support reactions
+
+With a prescribed component mask, request `return_reaction=True` to get
+`(u, reaction)`. The reaction is the force the support applies to the
+body under the shifted model. Write R for the restriction to prescribed
+components. The full-grid output equals
+
+    reaction = Rᴴ R ((K + s I) u − load).
+
+Free entries are exactly zero. The result includes the shift term,
+which matters if the shift represents a numerical regularizer.
+It takes one extra stiffness application. The displacement alone
+ignores loads on prescribed components, while computing reactions
+requires finite loads everywhere. Changing a prescribed load by δ
+leaves u unchanged and changes the corresponding reaction by −δ.
+
+The test imposes R u = R d with a Lagrange multiplier λ in the
+independent system (K + s I) u + Rᴴ λ = load. It compares reactions
+against −Rᴴ λ, then compares joint gradients and Hessian-vector
+products of a reaction loss in loads, prescribed values, material
+coefficients, spacing and shift. The mask remains fixed.

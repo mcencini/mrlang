@@ -10,7 +10,7 @@ from test_elasticity import full_energy
 from test_stencil import compiler  # noqa: F401
 
 
-def constrained(energy, fixed, load, values, h, shift, *material):
+def constrained(energy, fixed, load, values, h, shift, *material, reactions=False):
     # Recover the unprojected stiffness from the full strain energy.
     k = torch.autograd.functional.hessian(
         lambda u: energy(grid(h), u, *material),
@@ -22,20 +22,28 @@ def constrained(energy, fixed, load, values, h, shift, *material):
     rows = eye[fixed.flatten()]
     zeros = load.new_zeros(len(rows), len(rows))
     system = torch.cat((torch.cat((a, rows.T), 1), torch.cat((rows, zeros), 1)))
-    rhs = torch.cat((torch.where(fixed, 0, load).flatten(), values[fixed]))
-    return torch.linalg.solve(system, rhs)[: load.numel()].reshape_as(load)
+    applied = load if reactions else torch.where(fixed, 0, load)
+    rhs = torch.cat((applied.flatten(), values[fixed]))
+    z = torch.linalg.solve(system, rhs)
+    u = z[: load.numel()].reshape_as(load)
+    if reactions:
+        # A u + R.T lambda = applied, so the support force is -R.T lambda.
+        return u, -(rows.T @ z[load.numel() :]).reshape_as(load)
+    return u
 
 
 @pytest.mark.usefixtures("compiler")
 @pytest.mark.parametrize("isotropic", [False, True])
-def test_prescribed_displacement(isotropic):
+@pytest.mark.parametrize("reactions", [False, True])
+def test_prescribed_displacement(isotropic, reactions):
     gen = torch.Generator().manual_seed(659)
     b, stiffness, h, shift = data()
     d = torch.randn(b.shape, dtype=b.dtype, generator=gen)
     fixed = torch.zeros_like(b, dtype=torch.bool)
     fixed[0, 0, :] = True
     fixed[1, 1, 0] = True
-    b[fixed] = float("nan")
+    if not reactions:
+        b[fixed] = float("nan")
     d[~fixed] = float("nan")
     if isotropic:
         solve, energy = isotropic_equilibrium, full_energy
@@ -60,12 +68,14 @@ def test_prescribed_displacement(isotropic):
             tol=5e-6,
             prescribed=fixed,
             values=values,
+            return_reaction=reactions,
         )
 
-    def loss(x):
+    def loss(output):
+        x = output[1] if reactions else output
         return (x[0] + 0.3j * x[1]).abs().square().mean()
 
-    y = constrained(energy, fixed, *ref)
+    y = constrained(energy, fixed, *ref, reactions=reactions)
     want = torch.autograd.grad(loss(y), ref, create_graph=True)
     curvature = torch.autograd.grad(
         want, ref, tuple(v.to(a) for a, v in zip(ref, directions, strict=True))
@@ -75,8 +85,17 @@ def test_prescribed_displacement(isotropic):
     )
     g, hv = torch.func.jvp(grad, args, directions)
     x = response(*args)
+    if reactions:
+        x, force = x
+        y, expected_force = y
+        assert not force[~fixed].any()
+        assert g[0][fixed].abs().sum() > 0
+        torch.testing.assert_close(
+            force, expected_force.to(force), rtol=5e-4, atol=3e-5
+        )
+    else:
+        assert not g[0][fixed].any()
     assert torch.equal(x[fixed], d[fixed])
-    assert not g[0][fixed].any()
     assert not g[1][~fixed].any()
     for result, expected in zip((x, *g, *hv), (y, *want, *curvature), strict=True):
         torch.testing.assert_close(result, expected.to(result), rtol=5e-4, atol=3e-5)
@@ -121,3 +140,16 @@ def test_prescribed_tangent_checks_convergence():
     assert not displacement(zero).any()
     with pytest.raises(RuntimeError, match="residual"):
         torch.func.jvp(displacement, (zero,), (b,))
+
+
+def test_support_force_requires_finite_applied_load():
+    b, c, h, s = data()
+    opts = dict(shift=s, iters=60, tol=5e-6, return_reaction=True)
+    with pytest.raises(ValueError, match="prescribed"):
+        anisotropic_equilibrium(grid(h), b, c, **opts)
+    fixed = torch.ones_like(b, dtype=torch.bool)
+    b[fixed] = float("nan")
+    with pytest.raises(ValueError, match="finite load"):
+        anisotropic_equilibrium(
+            grid(h), b, c, prescribed=fixed, values=torch.zeros_like(b), **opts
+        )

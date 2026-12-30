@@ -145,16 +145,28 @@ def anisotropic_equilibrium(
     tol: float,
     prescribed: torch.Tensor | None = None,
     values: torch.Tensor | None = None,
-) -> torch.Tensor:
+    return_reaction: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Implicit shifted equilibrium for one complex64 CPU load.
 
     Require positive, strictly dominant material diagonals and a
     positive shift. Check the free-system residual on every implicit solve.
     Prescribe individual displacement components via a fixed boolean mask
     and a trainable values tensor, both matching the load shape.
+    With return_reaction, also return the support forces on the body,
+    including the shift and subtracting the applied load at fixed sites.
     """
     return _equilibrium(
-        grid, load, (stiffness,), _stress, shift, iters, tol, prescribed, values
+        grid,
+        load,
+        (stiffness,),
+        _stress,
+        shift,
+        iters,
+        tol,
+        prescribed,
+        values,
+        return_reaction,
     )
 
 
@@ -169,15 +181,26 @@ def isotropic_equilibrium(
     tol: float,
     prescribed: torch.Tensor | None = None,
     values: torch.Tensor | None = None,
-) -> torch.Tensor:
+    return_reaction: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Implicit shifted solve with scalar or spatial isotropic Lamé moduli.
 
     Check shear and volumetric eigenvalues directly in the material basis.
     This includes semidefinite materials because the shift is positive.
-    Prescribed components follow the same convention as anisotropic_equilibrium.
+    Prescribed components and optional support reactions follow the
+    same convention as anisotropic_equilibrium.
     """
     return _equilibrium(
-        grid, load, (lam, mu), _isotropic_stress, shift, iters, tol, prescribed, values
+        grid,
+        load,
+        (lam, mu),
+        _isotropic_stress,
+        shift,
+        iters,
+        tol,
+        prescribed,
+        values,
+        return_reaction,
     )
 
 
@@ -201,7 +224,9 @@ def _dominant(grid, load, stiffness):
             raise ValueError("need positive, strictly dominant stiffness diagonals")
 
 
-def _equilibrium(grid, load, material, stress, shift, iters, tol, prescribed, values):
+def _equilibrium(
+    grid, load, material, stress, shift, iters, tol, prescribed, values, return_reaction
+):
     from . import _grid_equilibrium
     from ._differences import _AllValid
 
@@ -221,7 +246,12 @@ def _equilibrium(grid, load, material, stress, shift, iters, tol, prescribed, va
         _, sigma = stress(geometry, x, *coefficients)
         return geometry.symmetric_gradient(sigma, adjoint=True)
 
-    return _grid_equilibrium.solve(
+    if return_reaction:
+        if prescribed is None:
+            raise ValueError("support reactions require prescribed components")
+        if not bool(_AllValid.apply(torch.isfinite(load))):
+            raise ValueError("support reactions require a finite load everywhere")
+    u = _grid_equilibrium.solve(
         grid,
         load,
         material,
@@ -232,3 +262,10 @@ def _equilibrium(grid, load, material, stress, shift, iters, tol, prescribed, va
         prescribed=prescribed,
         values=values,
     )
+    if not return_reaction:
+        return u
+    # The free residual is numerical error, not a support force.
+    reaction = torch.where(prescribed, action(grid, u, *material) + shift * u - load, 0)
+    if not bool(_AllValid.apply(torch.isfinite(reaction))):
+        raise RuntimeError("nonfinite support reaction")
+    return u, reaction
