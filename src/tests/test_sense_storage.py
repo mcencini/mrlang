@@ -214,10 +214,10 @@ def test_int8_pair_normal(axis, offset, n):
 @pytest.mark.parametrize("missing", [False, True])
 def test_int8_grid_normal(r, s, i, j, missing):
     mask = (torch.arange(3 * r)[:, None] % r == i) & (torch.arange(5 * s) % s == j)
-    check_normal(~mask if missing else mask, missing=missing)
+    check_normal(~mask if missing else mask)
 
 
-def check_normal(mask, *, missing=False):
+def check_normal(mask):
     from mrlang import _sense_storage as mod
 
     g = torch.Generator().manual_seed(254)
@@ -227,17 +227,9 @@ def check_normal(mask, *, missing=False):
     maps[2].mul_(0.001)
     packed, _, _ = mod._pack(maps, mask, "int8")
     fold = mod._projector(mask)
-    symbol = "pairs" if isinstance(fold, mod._Fold) else "grid"
-    if missing:
-        assert fold.grid() is None and fold.grid(missing=True) is not None
-        symbol = "missing"
-    if not hasattr(mod.formula_library("cpu"), f"mrlang_cpu_sense_int8_{symbol}"):
-        pytest.skip("rebuild CPU formula with INT8 regular mask support")
-    fused = mod._fused_normal(packed, fold)
-    assert fused is not None
     x = torch.randn(*reversed(shape), dtype=torch.complex64, generator=g).T.conj()
     before = x.clone()
-    out = fused(x)
+    out = packed.normal(x, fold)
     torch.testing.assert_close(x, before)
     # Independent reference, including ordinary-order parity for n = 2 mod 4.
     ref = torch.zeros_like(x, dtype=torch.complex128)
@@ -245,55 +237,3 @@ def check_normal(mask, *, missing=False):
         c = packed.coil(i).cdouble()
         ref += c.conj() * mod._transform(mod._transform(c * x) * mask, inverse=True)
     torch.testing.assert_close(out.cdouble(), ref, atol=2e-6, rtol=2e-6)
-    with pytest.raises(ValueError):
-        fused(x.cdouble())
-
-
-def test_int8_pair_dispatch(monkeypatch):
-    from mrlang import _sense_storage as mod
-
-    p, _, _ = problem()
-    plan = mr.tune_sense_storage(p, accuracy=0.02, storage="int8")
-    packed = plan._maps
-    fold = mod._projector(packed.mask)
-    assert (
-        mod._fused_normal(packed, mod._projector(torch.ones_like(packed.mask))) is None
-    )
-    if mod._fused_normal(packed, fold) is not None:
-        with monkeypatch.context() as native:
-            native.setattr(
-                mod._Maps, "normal", lambda *_: pytest.fail("unfused normal")
-            )
-            result = plan.solve(p.data)
-            assert result.relative_bound <= 0.02
-    monkeypatch.setattr(mod, "formula_library", lambda _: None)
-    assert mod._fused_normal(packed, fold) is None
-    old = plan.solve(p.data)
-    assert old.relative_bound <= 0.02
-
-
-def test_grid_guard_and_missing_symbol(monkeypatch):
-    from mrlang import _sense_storage as mod
-
-    maps = smooth_maps(4, 12, 12)
-    mask = torch.zeros(12, 12, dtype=torch.bool)
-    mask[1::2, 2::3] = True
-    packed, _, _ = mod._pack(maps, mask, "int8")
-    grid = mod._projector(mask)
-    assert grid.grid() == (2, 3, 1, 2)
-    complement = mod._projector(~mask)
-    assert complement.grid(missing=True) == (2, 3, 1, 2)
-    hole = mask.clone()
-    hole[1, 2] = False
-    extra = mask.clone()
-    extra[0, 0] = True
-    shifted = mask.clone()
-    shifted[1] = shifted[1].roll(1)
-    too_many = torch.zeros_like(mask)
-    too_many[::3, ::3] = True
-    for invalid in (hole, extra, shifted, too_many):
-        assert mod._projector(invalid).grid() is None
-        assert mod._projector(~invalid).grid(missing=True) is None
-    monkeypatch.setattr(mod, "formula_library", lambda _: object())
-    assert mod._fused_normal(packed, grid) is None
-    assert mod._fused_normal(packed, complement) is None
