@@ -14,11 +14,11 @@ from bench.cg_refinement import inputs, problem
 from bench.toeplitz_guard import relative_bound
 
 
-def order(shape, budget):
+def order(shape, budget, *, reuse=False):
     options = []
     for name in ("int8", "int8x16", "fp16", "bf16", "fp32"):
         try:
-            cost = sum(layout(shape, name))
+            cost = sum(layout(shape, name, reuse=reuse))
         except ValueError:
             continue
         if cost <= budget:
@@ -69,7 +69,7 @@ def admission_floor(meta, b, shift, data_norm, mismatch):
     )
 
 
-def attempt(factory, shape, shift, cost, name, live, *, tolerance=None):
+def attempt(factory, shape, shift, cost, name, live, *, tolerance=None, reuse=False):
     import mrlang as mr
 
     if name == "fp32":
@@ -77,12 +77,16 @@ def attempt(factory, shape, shift, cost, name, live, *, tolerance=None):
     else:
         try:
             maps, mask, data = load(factory, shape)
-            op, b, meta, _, source = from_inputs(maps, mask, data, cost, name)
+            op, b, meta, _, source = from_inputs(
+                maps, mask, data, cost, name, reuse=reuse
+            )
             del maps
         except ValueError as exc:
             return None, dict(reason=str(exc), products=0)
         live.extend(
-            StorageWeakRef(t.untyped_storage()) for t in (op.codes, op.buffer, meta[0])
+            StorageWeakRef(t.untyped_storage())
+            for t in (op.codes, op.buffer, op.scales, meta[0])
+            if t is not None
         )
         if not source.expired():
             raise AssertionError("FP32 maps still live")
@@ -125,7 +129,7 @@ def attempt(factory, shape, shift, cost, name, live, *, tolerance=None):
 
 
 @torch.no_grad()
-def choose(factory, shape, shift, budget, tolerance, *, prune=False):
+def choose(factory, shape, shift, budget, tolerance, *, prune=False, reuse=False):
     """Regenerate the identical fixture on demand, retaining one operator."""
     if not (
         math.isfinite(shift)
@@ -137,10 +141,12 @@ def choose(factory, shape, shift, budget, tolerance, *, prune=False):
     ):
         raise ValueError("need positive shift, fractional tolerance and byte budget")
     history = []
-    for cost, name in order(shape, budget):
+    for cost, name in order(shape, budget, reuse=reuse):
         start = perf_counter_ns()
         live = []
         options = dict(tolerance=tolerance) if prune else {}
+        if reuse:
+            options["reuse"] = True
         x, row = attempt(factory, shape, shift, cost, name, live, **options)
         if not all(token.expired() for token in live):
             raise AssertionError("packed storage retained between attempts")
@@ -157,7 +163,7 @@ def choose(factory, shape, shift, budget, tolerance, *, prune=False):
     return None, history
 
 
-def study(seed, rate, shift, *, prune=False):
+def study(seed, rate, shift, *, prune=False, reuse=False):
     from mrlang import _runtime
 
     if _runtime.solver_library("cpu") is None:
@@ -168,8 +174,12 @@ def study(seed, rate, shift, *, prune=False):
 
     outcomes = []
     for budget, tolerance in ((4400, 0.05), (4896, 0.03), (6432, 0.01), (8192, 0.01)):
+        if reuse and budget < 8192:
+            budget -= 16 * 16 * 8
         start = perf_counter_ns()
-        x, history = choose(factory, (4, 16, 16), shift, budget, tolerance, prune=prune)
+        x, history = choose(
+            factory, (4, 16, 16), shift, budget, tolerance, prune=prune, reuse=reuse
+        )
         elapsed = (perf_counter_ns() - start) / 1e6
         outcomes.append(
             (

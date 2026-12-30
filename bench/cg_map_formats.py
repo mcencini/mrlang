@@ -19,7 +19,7 @@ FORMATS = {
 }
 
 
-def layout(shape, storage):
+def layout(shape, storage, *, reuse=False):
     """Retained map bytes and the reusable one-coil decode buffer."""
     coils, h, w = shape
     if min(shape) < 1:
@@ -33,13 +33,15 @@ def layout(shape, storage):
     dtype = FORMATS[storage]
     components = 2 * math.prod(shape)
     scales = components // width * 4 if dtype == torch.int8 else 0
-    return components * dtype.itemsize + scales + sites + 4 * 8, 8 * sites
+    return components * dtype.itemsize + scales + sites + 4 * 8, (
+        0 if reuse else 8 * sites
+    )
 
 
 class Packed:
     """Immutable maps, binary mask and a single reusable real/imag pair buffer."""
 
-    def __init__(self, maps, mask, storage, budget):
+    def __init__(self, maps, mask, storage, budget, *, reuse=False):
         if (
             maps.ndim != 3
             or maps.dtype != torch.complex64
@@ -56,7 +58,7 @@ class Packed:
         pairs = torch.view_as_real(maps)
         dtype = FORMATS[storage]
         width = 16 if storage == "int8x16" else pairs[0].numel()
-        self.payload, decode = layout(maps.shape, storage)
+        self.payload, decode = layout(maps.shape, storage, reuse=reuse)
         if self.payload + decode > budget:
             raise MemoryError("map, metadata and decode budget exceeded")
         self.scales = None
@@ -68,15 +70,24 @@ class Packed:
             self.codes = pairs.to(dtype)
         if not torch.isfinite(self.codes).all():
             raise ValueError("unrepresentable map")
-        self.buffer = torch.empty_like(pairs[0])
-        if self.buffer.untyped_storage().nbytes() != pairs[0].nbytes:
+        self.buffer = torch.empty_like(pairs[0]) if decode else None
+        if decode and self.buffer.untyped_storage().nbytes() != decode:
             raise AssertionError("unexpected coil buffer")
 
-    def coil(self, i):
-        self.buffer.copy_(self.codes[i])
+    def coil(self, i, scratch=None):
+        buffer = self.buffer
+        if buffer is None:
+            if (
+                scratch is None
+                or scratch.dtype != torch.complex64
+                or not scratch.is_contiguous()
+            ):
+                raise ValueError("need a contiguous complex64 coil workspace")
+            buffer = torch.view_as_real(scratch)
+        buffer.copy_(self.codes[i])
         if self.scales is not None:
-            self.buffer.view(self.scales.shape[1], -1).mul_(self.scales[i])
-        return torch.view_as_complex(self.buffer)
+            buffer.view(self.scales.shape[1], -1).mul_(self.scales[i])
+        return torch.view_as_complex(buffer)
 
     def metadata(self, maps):
         # Full temporary allowed only at pack time. Check actual retained storage.
@@ -95,7 +106,8 @@ class Packed:
         axes = (-2, -1)
         images = x.new_empty((len(self.codes), *x.shape))
         for i, out in enumerate(images):
-            torch.mul(x, self.coil(i), out=out)
+            # Decode straight into the FFT destination before multiplying.
+            torch.mul(x, self.coil(i, out), out=out)
         data = torch.fft.fft2(torch.fft.ifftshift(images, dim=axes), norm="ortho")
         return torch.fft.fftshift(data, dim=axes).mul_(self.mask)
 
@@ -105,7 +117,8 @@ class Packed:
         images = torch.fft.fftshift(torch.fft.ifft2(y, norm="ortho"), dim=axes)
         x = torch.zeros_like(images[0])
         for i, image in enumerate(images):
-            x.addcmul_(self.coil(i).conj_physical_(), image)
+            # The private masked FFT input is dead after the inverse.
+            x.addcmul_(self.coil(i, y[0]).conj_physical_(), image)
         return x
 
     def N(self, x):
@@ -116,11 +129,11 @@ def prepare(seed, rate, budget, *, storage):
     return from_inputs(*inputs(seed, rate), budget, storage)
 
 
-def from_inputs(maps, mask, data, budget, storage):
+def from_inputs(maps, mask, data, budget, storage, *, reuse=False):
     import mrlang as mr
 
     source = StorageWeakRef(maps.untyped_storage())
-    op = Packed(maps, mask, storage, budget)
+    op = Packed(maps, mask, storage, budget, reuse=reuse)
     b = mr.Sense(maps, mask=mask, storage=torch.complex64).H(data)
     return op, b, op.metadata(maps), op.payload, source
 
