@@ -201,3 +201,47 @@ def test_distributed_springs_without_constraints():
     anchor[0, 0, 0] = float("nan")
     with pytest.raises(ValueError, match="finite"):
         solve((rate, anchor))
+
+
+@pytest.mark.usefixtures("compiler")
+@pytest.mark.parametrize("rate", [2.0**28, torch.finfo(torch.float32).max])
+def test_stiff_spring_at_prescribed_component(rate):
+    # A spring with zero extension contributes no force. Its two absolute
+    # position terms can each swamp the external load or even overflow.
+    b, _, h, _ = data()
+    fixed = torch.zeros_like(b, dtype=torch.bool)
+    fixed[0, 0, 0] = True
+    rates = fixed.float() * rate
+    d = torch.full_like(b, 2.0 + 1.0j)
+    b[fixed] = 0.5 + 0.25j
+    zero = torch.tensor(0.0)
+
+    def loss(load, shift):
+        _, force = isotropic_equilibrium(
+            grid(h),
+            load,
+            zero,
+            zero,
+            shift=shift,
+            iters=10,
+            tol=5e-6,
+            prescribed=fixed,
+            values=d,
+            springs=(rates, d),
+            return_reaction=True,
+        )
+        return (force.conj() * force).real.sum()
+
+    def expected(load, shift):
+        force = torch.where(fixed, shift * d - load, 0)
+        return (force.conj() * force).real.sum()
+
+    args = b, torch.tensor(1.0)
+    directions = torch.ones_like(b), torch.tensor(0.25)
+    torch.testing.assert_close(loss(*args), expected(*args))
+
+    def products(fn):
+        grad = torch.func.grad(fn, argnums=(0, 1))
+        return torch.func.jvp(grad, args, directions)
+
+    torch.testing.assert_close(products(loss), products(expected))

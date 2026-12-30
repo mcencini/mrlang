@@ -227,3 +227,14 @@ systems augmented by diagonal spring stiffness, including mixed
 Hessian-vector products of support force losses. A separate check
 sets the Lamé moduli to zero and recovers the uncoupled solution
 `(load + rate * anchor) / (shift + rate)` without prescribed components.
+
+For a spring on an exactly prescribed component, the diagonal term
+cannot couple to free components. The solver excludes that rate from
+both sides of the free system. It adds the force contribution to the
+reaction as `rate * (values - anchor)` on prescribed components.
+Subtracting the positions first matters. At zero extension, the
+products of rate and absolute position can round away a smaller load
+or overflow even though the spring force vanishes. The regression
+checks a squared reaction loss and its load and shift derivatives at
+rates 2²⁸ and the float32 maximum. This does not extend the numeric
+range of a nonzero force or its sensitivities.
