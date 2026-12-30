@@ -206,3 +206,23 @@ def test_tall_mix_nearly_dependent_columns(adjoint, damp):
         driver="gelsd",
     ).solution
     torch.testing.assert_close(out.x.cdouble(), ref, rtol=4e-5, atol=2e-6)
+
+
+@pytest.mark.parametrize("damp", [1e-7, 1e-8])
+@pytest.mark.parametrize("adjoint", [False, True])
+def test_mix_weak_shift_preserves_small_direction(damp, adjoint):
+    # A*A + d²I has determinant d²(3 + 2d²). At d=1e-8 the
+    # shift disappears when added to 1 even in complex128.
+    d = float(torch.tensor(damp, dtype=torch.float32))
+    a = torch.tensor([[1, 1], [0, d], [0, 0]], dtype=torch.complex64)
+    op = mr.Mix(a, (2,))
+    if adjoint:
+        op = op.H
+        b = torch.ones(2, dtype=a.dtype)
+        ref = torch.tensor([3, d, 0], dtype=a.dtype)
+    else:
+        b = torch.tensor([1, d, 0], dtype=a.dtype)
+        ref = torch.tensor([1, 2 + d**2], dtype=a.dtype)
+    out = choose(op, b, damp=d)
+    assert out.converged and out.method == "direct"
+    torch.testing.assert_close(out.x, ref / (3 + 2 * d**2), rtol=1e-6, atol=1e-7)
