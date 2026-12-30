@@ -161,3 +161,18 @@ def test_pytorchs_mkl_is_used_on_intel_processors():
         pytest.skip("this PyTorch exports no MKL")
     intel = mr._runtime.runtime("cpu").mrlang_cpu_is_intel()
     assert mr.fft_library() == ("torch" if intel else "built-in")
+
+
+@pytest.mark.parametrize("dtype", [torch.complex64, torch.complex128])
+def test_centering_phases_ignore_default_device(dtype):
+    # The CPU FFT can skip these tables. Exercise the same deferred
+    # path that prepares an odd shot transform on a card.
+    shape, axes = (2, 5, 3, 7), (1, 3)
+    op = mr.FFT(shape, axes)
+    x = torch.randn(shape, dtype=dtype, generator=torch.Generator().manual_seed(681))
+    with torch.device("meta"):
+        pre, post = op._phases(x.device, dtype)
+    got = post * torch.fft.fftn(pre * x, dim=axes, norm="ortho")
+    shifted = torch.fft.ifftshift(x, dim=axes)
+    want = torch.fft.fftshift(torch.fft.fftn(shifted, dim=axes, norm="ortho"), dim=axes)
+    torch.testing.assert_close(got, want)
