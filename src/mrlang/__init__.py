@@ -105,7 +105,7 @@ from ._transition import PulseShape
 from ._tune_adaptive import tune_adaptive_cg
 from ._tune_dictionary import tune_dictionary
 from ._tune_least_squares import load_least_squares_plan, tune_least_squares
-from ._tune_solve import tune_solve
+from ._tune_solve import load_solve_plan, tune_solve
 from ._unfold import SenseUnfolding
 from ._unrolled import Unrolled
 from ._varpro import varpro
@@ -193,6 +193,7 @@ __all__ = [
     "plan_precision",
     "plan_jacobian",
     "load_least_squares_plan",
+    "load_solve_plan",
     "lsmr",
     "lsqr",
     "admm",
