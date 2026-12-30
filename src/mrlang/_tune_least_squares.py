@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import random
 from dataclasses import dataclass, field
@@ -19,10 +20,12 @@ from ._least_squares import (
     _reduction,
     _selection_sizes,
     _settings,
+    _sources,
     _validate,
     least_squares,
 )
-from ._linop import LinearOperator
+from ._linop import FFT, LinearOperator, Mix, _Adjoint
+from ._nufft import NUFFT, _digest
 
 
 @dataclass(frozen=True)
@@ -42,15 +45,11 @@ class Trial:
 
 
 @dataclass(frozen=True)
-class LeastSquaresPlan:
+class LeastSquaresPolicy:
     """A pinned method for more data from the same fixed CPU encoding."""
 
     method: str
     reason: str
-    trials: tuple[Trial, ...]
-    tuning_ns: int
-    baseline: Trial
-    sample_indices: tuple[int, ...]
     damp: float
     tol: float
     iters: int
@@ -62,6 +61,55 @@ class LeastSquaresPlan:
     _encoding: LinearOperator = field(repr=False)
     _versions: tuple = field(repr=False)
     _sources: tuple = field(repr=False, compare=False)
+
+    def _check(self):
+        if (
+            self.threads != torch.get_num_threads()
+            or self.budget != _stream.given_budget()
+        ):
+            raise RuntimeError("retune after changing CPU threads or the memory budget")
+        if _layout._written(self._encoding._factors()) != self._versions:
+            raise RuntimeError("retune after changing the encoding weights")
+        _check_bindings(self._encoding, self._sources)
+
+    def export(self) -> dict:
+        """JSON-safe numerical choices for the same fixed CPU encoding."""
+        self._check()
+        signature = _signature(self._encoding)
+        self._check()
+        return dict(
+            version=1,
+            encoding=signature,
+            **{name: getattr(self, name) for name in _OPTIONS},
+        )
+
+    def solve(self, b: torch.Tensor) -> LeastSquaresResult:
+        """Use the selected method once. Refuse an unconverged result."""
+        self._check()
+        result = least_squares(
+            self._encoding,
+            b,
+            method=self.method,
+            implicit=self.implicit,
+            damp=self.damp,
+            tol=self.tol,
+            iters=self.iters,
+            check=self.check,
+            max_state_bytes=self.max_state_bytes,
+        )
+        if not result.converged:
+            raise RuntimeError(f"tuned {self.method} did not converge on new data")
+        return result._replace(reason=self.reason)
+
+
+@dataclass(frozen=True)
+class LeastSquaresPlan(LeastSquaresPolicy):
+    """A measured policy with the local calibration results."""
+
+    trials: tuple[Trial, ...]
+    tuning_ns: int
+    baseline: Trial
+    sample_indices: tuple[int, ...]
 
     @property
     def paired_savings_ns(self) -> tuple[int, ...]:
@@ -92,30 +140,96 @@ class LeastSquaresPlan:
         )
         return math.ceil(self.tuning_ns / gain) if gain > 0 else None
 
-    def solve(self, b: torch.Tensor) -> LeastSquaresResult:
-        """Use the selected method once. Refuse an unconverged result."""
-        if (
-            self.threads != torch.get_num_threads()
-            or self.budget != _stream.given_budget()
-        ):
-            raise RuntimeError("retune after changing CPU threads or the memory budget")
-        if _layout._written(self._encoding._factors()) != self._versions:
-            raise RuntimeError("retune after changing the encoding weights")
-        _check_bindings(self._encoding, self._sources)
-        result = least_squares(
-            self._encoding,
-            b,
-            method=self.method,
-            implicit=self.implicit,
-            damp=self.damp,
-            tol=self.tol,
-            iters=self.iters,
-            check=self.check,
-            max_state_bytes=self.max_state_bytes,
-        )
-        if not result.converged:
-            raise RuntimeError(f"tuned {self.method} did not converge on new data")
-        return result._replace(reason=self.reason)
+
+_OPTIONS = (
+    "method",
+    "damp",
+    "tol",
+    "iters",
+    "check",
+    "max_state_bytes",
+    "implicit",
+    "threads",
+    "budget",
+)
+
+
+def _signature(a):
+    # Use compact sources, never materialize a broadcast coil or sample map.
+    factors = []
+    for f in a._factors():
+        adjoint = type(f) is _Adjoint
+        op = f.op if adjoint else f
+        item = [type(op).__name__, adjoint, f.ishape, f.oshape]
+        if type(op) is FFT:
+            item.extend([op.axes, op.centered])
+        elif type(op) is Mix:
+            item.append(op.axis)
+        elif type(op) is NUFFT:
+            item.extend(
+                [
+                    op.adjoint,
+                    op.spatial,
+                    op.tolerance,
+                    op.upsampling,
+                    op.max_batch,
+                    op.low_memory,
+                    op.weights is not None,
+                ]
+            )
+        factors.append(item)
+    sources = []
+    for w in _sources(a):
+        shape, dtype, digest = _digest(w.resolve_neg())
+        sources.append([shape, dtype, digest.hex()])
+    return json.dumps(["cpu", "complex64", factors, sources], allow_nan=False)
+
+
+def _integer(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def load_least_squares_plan(a, policy) -> LeastSquaresPolicy:
+    """Bind an exported CPU solver policy to an equivalent encoding without timing."""
+    if not isinstance(a, LinearOperator):
+        raise TypeError("expected a linear encoding")
+    if (
+        not isinstance(policy, dict)
+        or set(policy) != {"version", "encoding", *_OPTIONS}
+        or not _integer(policy["version"])
+        or policy["version"] != 1
+    ):
+        raise ValueError("unknown least-squares policy version or fields")
+    method, implicit = policy["method"], policy["implicit"]
+    if method not in ("lsqr", "lsmr", "cg", "direct") or not isinstance(implicit, bool):
+        raise ValueError("invalid pinned method or derivative mode")
+    if not _integer(policy["threads"]) or (
+        policy["budget"] is not None and not _integer(policy["budget"])
+    ):
+        raise ValueError("invalid CPU settings")
+    damp, iters, cap = policy["damp"], policy["iters"], policy["max_state_bytes"]
+    _settings(damp, policy["tol"], iters, policy["check"], cap, True, implicit)
+    # Shape-only probe for the existing validation and admission rules.
+    b = torch.empty((), device="cpu", dtype=torch.complex64).expand(a.oshape)
+    _validate(a, b, implicit)
+    versions = _layout._written(a._factors())
+    if versions is None:
+        raise ValueError("replay requires fixed weights with version counters")
+    plan = LeastSquaresPolicy(
+        **{name: policy[name] for name in _OPTIONS},
+        reason="loaded pinned method",
+        _encoding=a,
+        _versions=versions,
+        _sources=_bindings(a),
+    )
+    plan._check()
+    if _signature(a) != policy["encoding"]:
+        raise ValueError("encoding differs from exported policy")
+    rejected, _ = _exclude(a, b, damp, iters, cap, method in ("cg", "direct"), implicit)
+    if method in rejected:
+        raise ValueError(f"ineligible {method}: {rejected[method]}")
+    plan._check()
+    return plan
 
 
 def _exclude(a, b, damp, iters, cap, allow_normal, implicit):
@@ -313,10 +427,6 @@ def tune_least_squares(
     return LeastSquaresPlan(
         best.method,
         reason,
-        trials,
-        perf_counter_ns() - start,
-        structural,
-        indices,
         damp,
         tol,
         iters,
@@ -328,4 +438,8 @@ def tune_least_squares(
         a,
         versions,
         bindings,
+        trials,
+        perf_counter_ns() - start,
+        structural,
+        indices,
     )
