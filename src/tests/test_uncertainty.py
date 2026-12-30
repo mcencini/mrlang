@@ -1681,3 +1681,26 @@ def test_overflowed_gradient_variance_is_undefined(device):
     torch.testing.assert_close(found.variance(0), y.data.new_tensor(1.0))
     assert torch.isnan(found.variance(1))
     assert torch.isnan(found.std(1))
+
+
+@pytest.mark.parametrize("centred", [False, True])
+@pytest.mark.parametrize("which", [0, 1])
+@pytest.mark.parametrize("kind", [torch.float32, torch.complex64])
+def test_moments_reject_mixed_output_devices(device, monkeypatch, centred, which, kind):
+    made = [torch.ones(2, 3, device=device, dtype=kind) for _ in range(2)]
+    outputs = uncertainty._Outputs(made, 2, False)
+    sums = uncertainty._Moments(outputs, made[0].device, centred)
+
+    # Never enter a native dispatch with pointers belonging to different devices.
+    def forbidden(*args, **kwargs):
+        pytest.fail("native moments dispatch with mixed-device outputs")
+
+    monkeypatch.setattr(sums, "_run", forbidden)
+    other = "cpu" if made[0].is_cuda else "meta"
+    made[which] = torch.ones(2, 3, dtype=kind, device=other)
+    with pytest.raises(ValueError, match="same device as the moments"):
+        sums.add(outputs.alike(made))
+    assert sums.count == 0
+    assert torch.count_nonzero(sums.sum) == 0
+    if centred:
+        assert torch.count_nonzero(sums.mean) == 0
