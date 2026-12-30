@@ -6,6 +6,7 @@ import torch
 
 from ._echoes import MultiEcho
 from ._gauss_newton_steps import _fit_penalty
+from ._linop import LinearOperator, as_given
 
 
 def _pack(z):
@@ -27,15 +28,12 @@ def _equation(model):
     if any(not (p.is_floating_point() or p.is_complex()) for p in params):
         raise TypeError("expected floating or complex model tensors")
 
-    def gradient(x, y, x0, lam, *weights):
+    def gradient(x, y, x0, lam, power, *weights):
         f = copy(fixed)
         vars(f).update(zip(names, weights, strict=True))
 
-        def data(z):
-            residual = f(z) - y
-            return 0.5 * torch.view_as_real(residual).square().sum()
-
-        return torch.func.grad(data)(x) + lam * (x - x0)
+        prediction, pull = torch.func.vjp(f, x)
+        return pull(power * prediction - y)[0] + lam * (x - x0)
 
     return gradient, params
 
@@ -117,6 +115,7 @@ def implicit_echo_fit(
     lam: float | torch.Tensor,
     tol: float = 1e-5,
     max_condition: float = 1e4,
+    encoding: LinearOperator | None = None,
 ) -> torch.Tensor:
     """Attach implicit derivatives to a detached CPU echo fit.
 
@@ -128,6 +127,9 @@ def implicit_echo_fit(
 
     Supports unsmoothed MultiEcho and InversionMultiEcho, one complex64
     CPU fit, torch.autograd.forward_ad and mixed reverse products.
+    For reverse derivatives with a shared full Cartesian Sense encoding,
+    pass encoding=mr.Sense(maps) and y of shape (echoes, coils, *spatial).
+    The prediction then becomes encoding(model(x)). Masks are unsupported.
     Checks are local to the supplied branch. The candidate must carry
     neither a gradient history nor a forward tangent. For finite
     iterations use :func:`gauss_newton_steps`.
@@ -141,7 +143,19 @@ def implicit_echo_fit(
         or torch.autograd.forward_ad.unpack_dual(solution).tangent is not None
     ):
         raise ValueError("supply a detached solution for implicit differentiation")
-    lam = _fit_penalty(model, y, x0, lam)
+    lam = _fit_penalty(model, y, x0, lam, encoding)
+    if encoding is None:
+        power = y.real.new_ones(())
+    else:
+        # _fit_penalty validates FFT @ Coils with optional Sampling. Only
+        # the unmasked unitary FFT cancels here for arbitrary trainable maps.
+        if len(encoding.factors) != 2:
+            raise NotImplementedError("implicit fits need unmasked Cartesian Sense")
+        coils = encoding.factors[-1]
+        # The weights prepared for kernels are detached for trainable maps.
+        maps = coils._live_weights() if "_live" in vars(coils) else as_given(coils)
+        power = (maps.real.square() + maps.imag.square()).sum(0)
+        y = encoding.H(y)
     if (
         solution.shape != x0.shape
         or solution.dtype != x0.dtype
@@ -162,5 +176,6 @@ def implicit_echo_fit(
         y,
         x0,
         torch.as_tensor(lam, dtype=torch.float32),
+        power,
         *params,
     )
