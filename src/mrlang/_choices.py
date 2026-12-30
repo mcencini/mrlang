@@ -698,9 +698,12 @@ def taken(op) -> bool:
     return all(n == 1 or transforms(n) for n in long)
 
 
-def kernel_of(op, text: str, runs, device: torch.device, ways=("plain", "lines")):
+def kernel_of(
+    op, text: str, runs, device: torch.device, ways=("plain", "lines"), added=False
+):
     """Which of an operator's kernels runs: ``"plain"``, ``"lines"``, or
-    ``"callbacks"``, the library's transform with the rest inside it."""
+    ``"callbacks"``, the library's transform with the rest inside it.  ``added``:
+    ``runs`` adds what it makes to an array, a choice of its own."""
     from ._compile import symbol
 
     parts, lean = [(1, op)], None
@@ -742,6 +745,8 @@ def kernel_of(op, text: str, runs, device: torch.device, ways=("plain", "lines")
     if "plain" in ways:
         costs["plain"] = sum(n * predicted(part, "plain", device) for n, part in parts)
     case = symbol(text, True), tuple((f.ishape, f.oshape) for f in op._factors())
+    if added:
+        case = *case, "added"
     if lean is not None:
         lean = {way: lean[way] for way in costs}
     return pick(repr(op), case, costs, runs, device, held=lean)
