@@ -52,7 +52,7 @@ git show "$src/frozen_v2/dev.json" > "$dir/dev.json"
 for i in 1 2 3; do
     git show "$src/runner-campaign-e74adb02-start-$i.jsonl.xz" | xz -dc > "$dir/r$i.jsonl"
 done
-python -m unittest bench.test_schedule_v2_score
+python -m unittest discover -s bench -p 'test_schedule_v2*.py'
 python bench/schedule_v2_score.py "$dir/dev.json" "$dir/r1.jsonl" "$dir/r2.jsonl" "$dir/r3.jsonl" --device A40 > "$dir/result.json"
 ```
 
@@ -61,7 +61,7 @@ manifest SHA256 is `652b8672f8f2f385b81970a3235bf6eeba3c71e6d9a6c9f8acf63aadceb1
 All 744 identifiers match the manifest in order. With Python 3.12.14
 the unpacked inputs in order have combined SHA256
 `7e8ae4aebae4ed3db15bb015d82c86958bfaea6d39937fc8f87b4c2477c43f71`.
-The scorer passed 26 tests. Its JSON output has SHA256
+Discovery passed 28 tests including the 26 scorer tests. Its JSON output has SHA256
 `6fe1eb1635d0839d5b0014930ba67dc70e51890a9ba271f0d71041bbe11f1d54`,
 matching the producer's JSON line byte for byte. Public mode recorded
 no diagnostics. Development data always give `passed=false`.
@@ -94,3 +94,49 @@ changing a threshold.
 The separate [A40 test report](https://github.com/mcencini/mrlang/issues/412#issuecomment-8237732308)
 records 164 passes, zero failures and one skip on e74adb02. These are
 the runner's results. The replay here performed no device tests.
+
+## Server activity during the development runs
+
+After the replay above, run these commands from a checkout containing
+`bench.schedule_contention`. The inputs are pinned by digest. This check
+uses the outer limits of uncertain event times and half-open intervals.
+It recomputes the fastest eligible public comparator B under the primary
+peak cap and checks its name, median and C/B against all 744 score records.
+
+```sh
+for suffix in events.json overlaps.txt; do
+    git show "bcac0184:bench/schedule_data/runner-campaign-e74adb02.$suffix" > "$dir/$suffix"
+done
+python -m bench.schedule_contention "$dir"
+```
+
+All 30 nonroutine event-row matches agree with the reported windows,
+identities, call counts and first-call flags. The 460 regular looks
+overlap 485 row windows and potentially 6,828 public timings. Using
+the first-call phase start and measured duration gives 56 matches.
+Extending to the warm-call marker gives 59. Individual trials lack
+timestamps. The wider window includes bookkeeping.
+
+For extraction, scoring, packing and copying, count each public timing
+once across all concurrent activities. C and B columns give percent
+change from the mean of that case's other two starts. The last two
+columns show overlap with the choice window and the entire separate
+process for measuring the cold peak.
+
+| Case | Start | Calls | C and B calls each | Peak checks | C % | B % | C/B | Choice | Watched |
+|---|---:|---:|---:|---:|---:|---:|---:|---|---|
+| x-14 | 2 | 117/117 | 9 | 21 | +0.0621 | −0.0023 | 1.001352 | no | yes |
+| c01-40 | 2 | 135/135 | 9 | 45 | −0.0980 | −0.1932 | 1.001184 | yes | yes |
+| c00-42 | 2 | 243/243 | 9 | 81 | +0.3354 | +0.3354 | 1.000000 | yes | yes |
+| c01-30 | 2 | 171/171 | 9 | 57 | +0.0034 | +0.0031 | 1.003354 | yes | yes |
+| c01-12 | 3 | 416/423 | 8 | 141 | −0.0580 | −0.0549 | 1.001868 | no | yes |
+| x-12 | 3 | 27/27 | 9 | 9 | −0.1043 | −0.0257 | 1.000509 | yes | yes |
+| c00-09 | 3 | 0/333 | 0 | 0 | −0.0168 | +0.0761 | 1.000000 | yes | no |
+
+All 21 starts hit. First plans, selected values, trial name sets and cold
+peak bytes stayed constant within each case. The comparator label changed
+across starts for x-14, c01-40 and c00-09. The 30.804 s first call for
+x-12 was in start 2. Its packing overlap was in start 3. The largest
+deviation rounds to 0.3% at one decimal place and exceeds 0.3% before
+rounding. The retrospective ledger cannot rule out interference or
+unobserved CPU activity. All records and scoring thresholds stand.
