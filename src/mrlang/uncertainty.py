@@ -404,7 +404,7 @@ class _Outputs:
         """Output i of all voxels, as real numbers."""
         k, at, part = self.places[i]
         t = made[k].reshape(-1, self.voxels)[at]
-        return torch.view_as_real(t)[:, part] if t.is_complex() else t
+        return (t.real if part == 0 else t.imag) if t.is_complex() else t
 
 
 class _Moments:
@@ -572,7 +572,9 @@ def _part(t: torch.Tensor, some: slice) -> torch.Tensor:
 def _total(a: torch.Tensor, b: torch.Tensor) -> float:
     """``<a, b>`` of real numbers, added up in double precision a part at a time: the
     products of all would take three times what one of them does."""
-    a, b = (torch.view_as_real(t) if t.is_complex() else t for t in (a, b))
+    a, b = (
+        torch.view_as_real(t.resolve_conj()) if t.is_complex() else t for t in (a, b)
+    )
     parts = zip(a.reshape(-1).split(1 << 18), b.reshape(-1).split(1 << 18), strict=True)
     return float(sum((x * y).sum(dtype=torch.float64) for x, y in parts))
 
@@ -594,7 +596,7 @@ def _by_gradients(
         """Their products over what belongs to a voxel."""
         for x, y in zip(a, b, strict=True):
             x, y = (
-                torch.view_as_real(t) if t.is_complex() else t[..., None]
+                torch.view_as_real(t.resolve_conj()) if t.is_complex() else t[..., None]
                 for t in (x, y)
             )
             shape = -1, outputs.voxels, x.shape[-1]
