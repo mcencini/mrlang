@@ -127,3 +127,61 @@ def face_equilibrium(
         values=values,
         active=active,
     )
+
+
+def dirichlet_poisson(
+    load: torch.Tensor,
+    weights: torch.Tensor,
+    *,
+    spacing: Sequence[float] | torch.Tensor,
+    active: torch.Tensor,
+    values: torch.Tensor,
+    iters: int,
+    tol: float,
+) -> torch.Tensor:
+    """Solve unshifted D.H W D u = load inside a real masked CPU grid.
+
+    Fix values on active sites with any missing axial neighbour, including
+    beyond the array. Return zero outside. All axes participate, in order.
+    Positive face conductivities connect every interior site to fixed data.
+    For harmonic background extension give zero load and unit weights.
+    """
+    from . import _grid_equilibrium
+    from ._differences import _AllValid, _spacing
+
+    _grid_equilibrium.check_load(load, iters, tol, real=True)
+    if not load.ndim:
+        raise ValueError("need a grid with at least one axis")
+    _grid_equilibrium.check_mask(load, active)
+    axes = tuple(range(load.ndim))
+    h = _spacing(spacing, load.ndim, load.dtype)
+    grid, active, enabled, w = _faces(
+        load, weights, axes, h, ("closed",) * load.ndim, active
+    )
+    # Each free site has both incident faces in every direction. Walking
+    # along any one axis must reach a fixed site before leaving the mask.
+    free = active.clone()
+    for a in axes:
+        free = free & enabled[a] & enabled[a].roll(1, a)
+    fixed = active & ~free
+    scale = h.reshape((-1,) + (1,) * load.ndim)
+    strength = w / scale / scale
+    tiny = torch.finfo(load.dtype).tiny
+    if not bool(
+        _AllValid.apply(
+            ~enabled | (torch.isfinite(strength) & (strength >= tiny) & (w >= tiny))
+        )
+    ):
+        raise ValueError("need positive normal-range face conductances")
+    return _grid_equilibrium.solve(
+        grid,
+        load,
+        (w,),
+        _diffusion,
+        None,
+        iters,
+        tol,
+        prescribed=fixed,
+        values=values,
+        active=active,
+    )
