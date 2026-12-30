@@ -173,6 +173,16 @@ def _state_sizes(image, data):
     )
 
 
+def _selection_sizes(image, data, implicit):
+    sizes = _state_sizes(image, data)
+    if not implicit:
+        return sizes
+    # Backward solves with A.H using the same method. The two sets
+    # of vectors are live at different times.
+    reverse = _state_sizes(data, image)
+    return {k: max(size, reverse[k]) for k, size in sizes.items()}
+
+
 def _iterative(image, data, sizes, use_normal, cap):
     limit = math.inf if cap is None else cap
     if use_normal and sizes["lsqr"] > limit:
@@ -212,7 +222,8 @@ def least_squares(
     before using a truncated solve. With implicit=True and positive damping,
     differentiate the converged solution in the data for fixed Cartesian,
     local or direct NUFFT operators. Each solve must converge, including in backward.
-    The method and state limit apply to each derivative solve too.
+    Auto selects a method that fits both solve directions under the cap.
+    Explicit methods check the state limit separately at each solve.
     """
     weights = _validate(a, b, implicit)
     if method not in ("auto", "lsqr", "lsmr", "direct", "cg"):
@@ -226,7 +237,7 @@ def least_squares(
             )
     use_normal = method == "auto" and allow_normal and damp > 0 and not implicit
     image, data = n * b.element_size(), b.nbytes
-    sizes = _state_sizes(image, data)
+    sizes = _selection_sizes(image, data, implicit and method == "auto")
     reason = "explicit method"
     if method == "direct" and max_state_bytes is not None:
         raise ValueError("direct workspace is not bounded by max_state_bytes")
@@ -252,6 +263,7 @@ def least_squares(
     size = sizes[method]
     if max_state_bytes is not None and size > max_state_bytes:
         raise MemoryError(f"{method} needs {size} bytes of solver state")
+    size = _state_sizes(image, data)[method]
     if method == "cg":
         return _normal_solve(a, b, damp, tol, iters, check, size, method, reason, None)
     x, steps, stats = _run(a, b, method, size, n, m, iters, check, damp, tol)
