@@ -204,13 +204,38 @@ Use `optimize="memory"` to favor fewer solver vectors.
 
 For [derivatives in the acquisition data](../docs/design/least-squares.md#planning-the-gradient),
 set `implicit=True`. The planner checks that both the reconstruction and
-its gradient fit the solver budget. The encoding must stay fixed.
+its gradient fit the solver budget. Keep input tensors unchanged until
+backward finishes.
 
 ```python
 data = y.detach().requires_grad_()
 fit = mr.solve(mr.LeastSquares(A, data, damp=0.1), memory="8GiB", implicit=True)
 gradient, = torch.autograd.grad(fit.x.abs().square().sum(), data)
 print(fit.peak_planned_bytes, fit.tile, fit.adjoint_tile)
+```
+
+For [trainable Cartesian coil maps](../docs/design/least-squares.md#trainable-encoding-weights),
+build the encoding with gradient recording enabled. For example,
+
+```python
+m = maps.detach().requires_grad_()
+problem = mr.LeastSquares(mr.Sense(m, mask=mask), y, damp=1)
+fit = mr.solve(problem, implicit=True)
+gradient, = torch.autograd.grad(fit.x.abs().square().sum(), m, create_graph=True)
+curvature, = torch.autograd.grad(gradient, m, maps.detach())
+```
+
+For repeated solves with **fixed** maps, opt in to
+[automatic map storage](../docs/design/sense-storage.md). This chooses
+between INT8, FP16 and FP32 for centered 2D Cartesian SENSE with a shared
+binary mask. The storage limit covers the retained payload. The plan
+checks a residual estimate on each new acquisition.
+
+```python
+problem = mr.LeastSquares(mr.Sense(maps, mask=mask), y, damp=1)
+plan = mr.tune_sense_storage(problem, accuracy=1e-3)
+print(plan.storage, plan.retained_bytes)
+image = plan.solve(next_data).x
 ```
 
 For fixed complex64 CPU acquisition data, pass the samples directly to
