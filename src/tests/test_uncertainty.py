@@ -1704,3 +1704,34 @@ def test_moments_reject_mixed_output_devices(device, monkeypatch, centred, which
     assert torch.count_nonzero(sums.sum) == 0
     if centred:
         assert torch.count_nonzero(sums.mean) == 0
+
+
+@pytest.mark.parametrize(
+    "scale, ratio", [(1e19, 0.25), (1e19, 2.0), (1e-19, 1e-5), (1.0, 0.25)]
+)
+@pytest.mark.parametrize("mode", ["odd", "even", "both"])
+@pytest.mark.parametrize("step", [1.0, 0.125])
+def test_linearity_scalar_range(device, monkeypatch, scale, ratio, mode, step):
+    nominal = torch.zeros(8, device=device)
+    discrepancy = torch.full_like(nominal, scale * ratio)
+    maps = torch.full_like(nominal, scale**2)[None]
+    outputs = uncertainty._Outputs((nominal,), 1, False)
+
+    def program(by):
+        return discrepancy * (
+            (by if mode != "even" else 0.0) + (by**2 if mode != "odd" else 0.0)
+        )
+
+    def again(_program, _sources, _into, _draw, by):
+        return (program(by),)
+
+    monkeypatch.setattr(uncertainty, "_again", again)
+    up, down = program(step).cpu().double(), program(-step).cpu().double()
+    odd, even = (up - down) / (2 * step), (up + down) / 2
+    expected = math.hypot(
+        float(torch.linalg.vector_norm(odd)), float(torch.linalg.vector_norm(even))
+    ) / math.sqrt(float(maps.cpu().double().sum()))
+    found = uncertainty._linearity(
+        program, (), outputs, (), (), [nominal], maps, (nominal,), step
+    )
+    assert found[0] == pytest.approx(expected, rel=3e-5, abs=1e-12)

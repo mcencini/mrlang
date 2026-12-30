@@ -731,6 +731,31 @@ def _kept(made, into) -> list[torch.Tensor]:
     return [v.clone() if start(v) in held else v for v in made]
 
 
+def _diagnostic_norm(x: torch.Tensor) -> float:
+    # Preserve the fast float32 reduction in the ordinary range. In the tails
+    # its squares can overflow or underflow; use bounded double reductions
+    # there, without changing the precision of the covariance or the program.
+    found = norm(x)
+    if math.isnan(found) or 1e-18 <= found < math.inf:
+        return found
+    return math.hypot(
+        *(
+            float(torch.linalg.vector_norm(p, dtype=torch.float64))
+            for p in x.split(1 << 18)
+        )
+    )
+
+
+def _diagnostic_size(diagonal: torch.Tensor) -> float:
+    total = float(diagonal.sum())
+    if math.isinf(total):
+        total = sum(
+            float(p.sum(dtype=torch.float64))
+            for p in diagonal.reshape(-1).split(1 << 18)
+        )
+    return math.sqrt(max(total, 0))
+
+
 def _linearity(
     program, sources, outputs, draw, into, along, maps, value=None, step: float = 1.0
 ) -> list[float]:
@@ -748,15 +773,15 @@ def _linearity(
     out = []
     for i, at in enumerate(along):
         half = (outputs.view(up, i) - outputs.view(down, i)) / (2 * step)
-        size = math.sqrt(max(float(maps[outputs.pairs.index((i, i))].sum()), 0))
-        off = norm(half - at)
+        size = _diagnostic_size(maps[outputs.pairs.index((i, i))])
+        off = _diagnostic_norm(half - at)
         del half
         if value is not None:
             nominal = outputs.view(value, i)
             middle = (outputs.view(up, i) + outputs.view(down, i)) / 2
-            bent = norm(middle.sub_(nominal))
+            bent = _diagnostic_norm(middle.sub_(nominal))
             # Without any noise to compare with, rounding is none.
-            if size or bent > ROUNDING * norm(nominal):
+            if size or bent > ROUNDING * _diagnostic_norm(nominal):
                 off = math.hypot(off, bent)
         out.append(off / size if size else (math.inf if off else 0.0))
     return out
