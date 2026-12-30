@@ -579,8 +579,8 @@ def test_rounding_majorant_recovers_after_intermediate_underflow():
         precision._group(mr.Diagonal(w), w, i)
         for i, w in enumerate((small, large))
     ]
-    for group in groups:
-        group.positions = list(range(9))
+    for i, group in enumerate(groups):
+        group.positions = list(range(9 * i, 9 * (i + 1)))
     precision._prepare(groups[0], True)
     precision._prepare(groups[1], False)
 
@@ -598,6 +598,6 @@ def test_rounding_majorant_recovers_after_intermediate_underflow():
     assert precision._bound(groups, (False, False)) == 0
     assert precision._bound(groups[:1], (True,)) > 0
     # The old zero bound let this assignment into the candidate search.
-    assert all(
-        not flags[0] for flags, _ in precision._choices(groups, 0.001, 8, 1)
-    )
+    choices = list(precision._choices(groups, 0.001, 8, 1))
+    assert ((False, False), 0.0) in choices
+    assert all(not flags[0] for flags, _ in choices)
