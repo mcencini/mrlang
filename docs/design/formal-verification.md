@@ -535,3 +535,31 @@ limits and extents up to the positive limit. It never allocates the
 corresponding grid. The CPU lowering tests in
 `compiler/test/test_stencil_lowering.py` separately check small grids
 through the generated loops against the independent denotation.
+
+## Sharing solver work buffers across steps (#173)
+
+[SolverOverlay.lean](../../verification/MriVerification/SolverOverlay.lean)
+models the time test in `Compiled::below` in
+[runtime/common/list.h](../../runtime/common/list.h). The planner can let
+an array use one or two of the CG work cells outside the solve. For each
+cell it records whether any live interval lies before or after the solve.
+An interval crossing the solve blocks sharing. The proof checks that
+combining masks covers every interval and that accepting a candidate
+precludes a simultaneous use of the borrower and lender.
+
+There is an important premise. An interval consisting of the solve step
+alone contributes no bits. This is expected for CG scratch. A borrower
+must have no such interval. The native planner marks the cells written
+by the solve and input and output cells as fixed. The Lean example shows
+why the mask test alone is insufficient if this exclusion is dropped.
+Correct detection of all accesses, physical capacity, the separate
+placement of proximal scratch in `place` and ordering of asynchronous
+kernels remain outside this theorem.
+
+Run `python3 compiler/test/test_solver_liveness.py` from the repository
+root. In addition to ordinary last-use tests, 128 plans vary the lengths
+and widths of transform chains around a solve and retention of an earlier
+value. The test reconstructs inclusive lifetimes from lowered events,
+checks actual one-cell and two-cell sharing for simultaneous use and
+rejects double lending. It exercises the native planner under ASan and
+UBSan without executing a solver kernel.

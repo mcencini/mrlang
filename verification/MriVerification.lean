@@ -11,6 +11,7 @@ import MriVerification.FixedPointError
 import MriVerification.Passes
 import MriVerification.LocalEdges
 import MriVerification.SolverLastUse
+import MriVerification.SolverOverlay
 import MriVerification.ScratchBounds
 import MriVerification.DictionaryRerank
 import MriVerification.LocalityMasks
