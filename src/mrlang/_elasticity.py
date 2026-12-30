@@ -143,13 +143,17 @@ class _Stiffness(LinearOperator):
         self.grid = grid
         self.law = law
         self.material = material
+        self.free = None
 
     def internal(self, strain):
         sigma = self.law(self.grid, strain, *self.material)
         return self.grid.symmetric_gradient(sigma, adjoint=True)
 
     def __call__(self, u):
-        return self.internal(self.grid.symmetric_gradient(u))
+        if self.free is not None:
+            u = torch.where(self.free, u, 0)
+        force = self.internal(self.grid.symmetric_gradient(u))
+        return force if self.free is None else torch.where(self.free, force, 0)
 
 
 def anisotropic_steps(
@@ -162,10 +166,14 @@ def anisotropic_steps(
     x0: torch.Tensor | None = None,
     checkpoint_every: int | None = None,
     eigenstrain: torch.Tensor | None = None,
+    prescribed: torch.Tensor | None = None,
+    values: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Differentiate exactly iters CG steps with anisotropic stiffness.
 
     Optional packed stress-free strain adds E.H C eigenstrain to the load.
+    With prescribed components, only free entries of load and x0 participate.
+    Prescribed entries take the specified values throughout.
 
     Supply a positive definite shifted system and one complex64 CPU load.
     The finite iterate includes dependence on the start and shift. The grid
@@ -173,7 +181,9 @@ def anisotropic_steps(
     """
     _material(grid, load, stiffness)
     op = _Stiffness(grid, load.shape, _anisotropic_law, (stiffness,))
-    return _steps(op, load, eigenstrain, shift, iters, x0, checkpoint_every)
+    return _steps(
+        op, load, eigenstrain, shift, iters, x0, checkpoint_every, prescribed, values
+    )
 
 
 def isotropic_steps(
@@ -187,24 +197,48 @@ def isotropic_steps(
     x0: torch.Tensor | None = None,
     checkpoint_every: int | None = None,
     eigenstrain: torch.Tensor | None = None,
+    prescribed: torch.Tensor | None = None,
+    values: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Take exactly iters CG steps using scalar or spatial Lamé parameters.
 
     Supply a positive definite shifted system. Load, eigenstrain, initial
-    guess and checkpoint rules follow anisotropic_steps.
+    guess, prescribed displacement and checkpoints follow anisotropic_steps.
     """
     grid._check(load, len(grid.axes))
     _lame(load, lam, mu)
     op = _Stiffness(grid, load.shape, _isotropic_law, (lam, mu))
-    return _steps(op, load, eigenstrain, shift, iters, x0, checkpoint_every)
+    return _steps(
+        op, load, eigenstrain, shift, iters, x0, checkpoint_every, prescribed, values
+    )
 
 
-def _steps(op, load, eigenstrain, shift, iters, x0, checkpoint_every):
-    if eigenstrain is not None:
+def _steps(
+    op, load, eigenstrain, shift, iters, x0, checkpoint_every, prescribed, values
+):
+    if prescribed is not None or values is not None:
+        from ._grid_equilibrium import constraints
+
+        free, lift = constraints(load, prescribed, values)
+        # Form the initial elastic strain before computing forces so a
+        # large compatible eigenstrain cannot erase the external load.
+        strain = _elastic_strain(op.grid, lift, eigenstrain)
+        load = torch.where(free, load - op.internal(strain), 0)
+        op.free = free
+        if x0 is not None:
+            if (
+                x0.shape != load.shape
+                or x0.dtype != load.dtype
+                or x0.device != load.device
+                or x0.layout != load.layout
+            ):
+                raise ValueError("x0 must match the right side")
+            x0 = torch.where(free, x0, 0)
+    elif eigenstrain is not None:
         _check_eigenstrain(op.grid, load, eigenstrain)
         # Keep the affine source outside every linear CG application.
         load = load + op.internal(eigenstrain)
-    return cg_steps(
+    result = cg_steps(
         op,
         load,
         lam=shift,
@@ -212,6 +246,7 @@ def _steps(op, load, eigenstrain, shift, iters, x0, checkpoint_every):
         x0=x0,
         checkpoint_every=checkpoint_every,
     )
+    return result if op.free is None else torch.where(free, result, lift)
 
 
 def anisotropic_equilibrium(

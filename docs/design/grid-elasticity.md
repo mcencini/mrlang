@@ -72,8 +72,18 @@ recurrence with scalar or spatial Lamé parameters. Both helpers accept
 They form b + Eᴴ C rest once as the right hand side. Each CG step
 applies only the linear stiffness and shift. The effective load
 participates in differentiation and is formed before checkpointing.
-Exact displacement constraints and springs remain specific to the
-equilibrium helpers.
+
+Both finite solvers accept `prescribed` and `values` in the same format
+as the equilibrium helpers. With free projection P and prescribed
+displacement d extended by zero, run exactly the requested number of
+steps on the free components. The start is P x₀, the right hand side is
+P (b − Eᴴ C (E d − rest)) and the matrix on that space is
+P Eᴴ C E P + s I. The returned displacement restores d at fixed
+components. Only free loads and free initial entries participate.
+The fixed mask remains constant while prescribed data are trainable.
+The shifted system must be positive definite on free components.
+A fully prescribed system has no free residual and the first requested
+step raises. Springs and reaction output remain specific to equilibrium.
 
 Derivatives follow the requested finite recurrence, including dependence
 on the initial guess. No equilibrium or convergence claim is made. The
@@ -87,7 +97,9 @@ recomputation. Omit `checkpoint_every` for forward derivatives.
 differentiating the full strain energy twice. A complex128 Galerkin
 projection onto the initial residual and its image under the shifted
 system checks the two-step iterate, gradients and mixed Hessian products
-in load, material, spacing, start, shift and stress-free strain. With
+in load, material, spacing, start, shift, stress-free strain and prescribed
+motion. The constrained reference eliminates prescribed columns and
+retains only the free rows before constructing its Krylov basis. With
 stress-free strain the reference obtains the force offset from the energy
 gradient at zero displacement. The reference residual remains nonzero
 so a converged solve would change the target. A forward-mode check
