@@ -320,6 +320,29 @@ def asked(ours, op, x, w) -> bool | None:
     return all(name.startswith("kernel ") for name in told)
 
 
+def executed(row, dev) -> dict:
+    """What the profiler tells of a call, made wrong in every way that has to be found."""
+    A, B, C = (("one", 8, 64), ("two", 8, 64), ("three", 4, 32))
+    copy = ("void at::native::copy", 1, 1)
+    plan, good = ["passes a"], [A, B, copy, B]
+    again = dict(plan=plan, signature=good)
+    tell = runner.contradiction
+    shots, between = {0: [A, B], 2: [B, C]}, runner.between_shots
+    return {
+        "a call as its plan says": tell(good, [2, 3], plan, again) is None,
+        "a plan that counts nothing": tell(good, None, plan, again) is None,
+        "a launch left out": tell([A, copy], [2, 3], plan, again) is not None,
+        "a launch left out, not counted": tell(good[:-1], None, plan, again) is not None,
+        "two launches the other way round": tell([B, A, copy, B], [3], plan, again) is not None,
+        "other blocks": tell([("one", 9, 64), *good[1:]], [3], plan, again) is not None,
+        "a copy that decided otherwise": tell(good, [3], ["passes b"], again) is not None,
+        "nothing seen": tell([], None, plan, dict(again, signature=[])) is not None,
+        "shots between moves": between([C, A, B, C, B, C, C], shots) == [C, C, C],
+        "a shot left out": between([C, A, B, C], shots) is None,
+        "shots the other way round": between([C, B, C, A, B, C], shots) is None,
+    }
+
+
 def _example(product, dev):
     return torch.zeros(product.ishape, dtype=torch.complex64, device=dev)
 
@@ -425,7 +448,7 @@ def in_place(row, dev) -> dict:
 def main() -> None:
     row, dev = makes(sys.argv[1] if len(sys.argv) > 1 else "cpu")
     told = {}
-    for part in (plans, nested, leaves, shots, storage, references, peaks, in_place):
+    for part in (plans, nested, leaves, shots, executed, storage, references, peaks, in_place):
         try:
             told[part.__name__] = part(row, dev)
         except Exception as e:

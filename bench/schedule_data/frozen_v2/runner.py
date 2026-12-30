@@ -144,6 +144,16 @@ class Shots:
             return _lattice.stand_in(self.lines._by_compiler(s), self.device)
         return self.lines._by_passes(s, self.way)
 
+    def launches_of(self, s: int, witness) -> list[int] | None:
+        """How many launches the passes that shot ``s`` goes by now count; None for a
+        kernel."""
+        if self.pattern:
+            return witness.launches(self.lines._by_compiler(s))
+        made = self.lines.shots[s].get("taken", {}).get((self.way, self.device))
+        if made is None:
+            return None
+        return [made.launches, sum(k.calls for k in made.counted())]
+
     def go(self, each) -> None:
         """From now on every shot goes this way; None: by the kernels by hand."""
         each = each or self.hand
@@ -286,6 +296,7 @@ class Witness:
         self.choice = None  # of slabs, by the product that is run now
         # Whose launch it is, by weak references: what a trial made has to go with it.
         self.of_launch, self.calls = {}, _runtime.LINE_CALLS
+        self.apart = self.apart_by = None  # what each shot of a call launches
         self.bare = os.environ.get("MRLANG_RUNNER_BARE") == "1"
         if self.bare:  # nothing is watched, to see what watching costs
             return
@@ -399,6 +410,9 @@ class Witness:
         through = shots._through
 
         def shot(lines, s, *a, **k):
+            if self.apart is not None:  # the launches of this shot alone
+                self.apart[s] = self.apart_by(lambda _: through(lines, s, *a, **k), None)
+                return None
             if self.said is not None:
                 self.said.append(("shot", s))
             try:
@@ -678,6 +692,45 @@ class Witness:
                 kernel = some[-1][0] == "kernel"
                 out[s] = self.kernel(some[-1][1]) if kernel else some[-1][0]
         return [name + more for name in out]
+
+
+def signature(ran: list[dict]) -> list[tuple]:
+    """What the profiler saw of a call, in order: kernel, blocks and threads."""
+    return [(k["kernel"], k["blocks"], k["threads"]) for k in ran]
+
+
+def ours_alone(ran: list[tuple]) -> int:
+    """The launches that a plan counts: not PyTorch's copies, sums and products."""
+    theirs = "at::native", "gemm"
+    return sum(not any(t in k[0] for t in theirs) for k in ran)
+
+
+def contradiction(ran, said, plan, again) -> str | None:
+    """What the profiler saw of a route against its plan; None where they agree.
+    ``said``: the launches that the passes of the plan count, None where they do not.
+    ``again``: plan and signature of a second copy, made and planned by itself."""
+    if said and ours_alone(ran) not in said:
+        return f"{ours_alone(ran)} launches ran, the plan says {said}"
+    if again["plan"] != plan:
+        return f"a second copy went by {again['plan']}, not {plan}"
+    if again["signature"] != ran:
+        return "a second copy of the same plan launched other kernels"
+    return None if ran else "no launch was seen"
+
+
+def between_shots(ran: list, each: dict) -> list | None:
+    """What a call launched beside its shots, whose launches ``each`` were seen one shot
+    at a time; None where they are not in the call, whole and in order."""
+    at, rest = 0, []
+    for some in each.values():
+        n = len(some)
+        while ran[at : at + n] != some:
+            if at + n >= len(ran):
+                return None
+            rest.append(ran[at])
+            at += 1
+        at += n
+    return rest + ran[at:]
 
 
 def _told_of_choice(op, dev) -> str | None:
@@ -1196,11 +1249,12 @@ class Row:
             self.step("in place")
             row["spends"] = b["op"]._spends
             row["in_place"] = self._in_place(op, b["op"], x, ways.made)
-        # All that a public call needed, without the routes by their names above.
+        row["inputs_unchanged"] = all(torch.equal(u, v.cpu()) for u, v in once.there)
+        self._judged_by_itself()
+        row["lie_at"] = dict(C=lying(op), ways=lying(b["op"]))
+        # All that a public call and its evidence needed, without the routes by their names.
         row["named_s"] = named
         row["scored_elapsed_s"] = time.perf_counter() - began - named
-        row["lie_at"] = dict(C=lying(op), ways=lying(b["op"]))
-        row["inputs_unchanged"] = all(torch.equal(u, v.cpu()) for u, v in once.there)
         if self.given["retirement"]:
             self.step("retirement")
             faulthandler.dump_traceback_later(WATCHDOG, exit=True)
@@ -1210,6 +1264,40 @@ class Row:
                 row["retirement_absent_reason"] = clean(f"{type(e).__name__}: {e}")
             faulthandler.cancel_dump_traceback_later()
         self.step("written")
+
+    def _judged_by_itself(self) -> None:
+        """Evidence that contradicts itself is none: then the public rounds are kept under
+        another name, with the reasons, and the row cannot be scored."""
+        row, wrong = self.row, []
+        if not row["inputs_unchanged"]:
+            wrong.append("an operand of the case was changed")
+        public = row.get("public")
+        if public is None or not self.card:
+            if wrong and public is not None:
+                row["public_rejected"] = row.pop("public")
+                row["public_absent_reason"] = "; ".join(wrong)
+            return
+        # All bytes count from one place, the baseline before the first call: what a route
+        # holds and takes, and once for all what the process loaded, code, tables shared by
+        # the kernels and PyTorch's work space.
+        loaded = max(0, self.held()[1] - self.held_at_first[1])
+        work = self.fft_plans_bytes + self.blas_work_bytes
+        limit = row["card_bytes"] - row["baseline_bytes"]
+        row["shared_tables_and_code_bytes"] = loaded
+        row["fft_plans_bytes"] = self.fft_plans_bytes
+        row["blas_work_bytes"] = self.blas_work_bytes
+        row["device_limit_bytes"] = limit
+        most = {n: max(r["peak_bytes"]) for n, r in public["routes"].items()}
+        for n, r in row.get("in_place", {}).items():
+            most[f"{n}, in place"] = max(r["peak_bytes"])
+        highest = max(most, key=most.get)
+        row["highest"] = dict(route=highest, bytes=most[highest] + loaded + work)
+        if row["highest"]["bytes"] > limit:
+            wrong.append(f"{highest} and what is loaded are over the limit")
+        wrong += [f"{n}: {why}" for n, why in public["contradictions"].items()]
+        if wrong:
+            row["public_rejected"] = row.pop("public")
+            row["public_absent_reason"] = clean("; ".join(wrong))
 
     def no_wisdom(self) -> bool:
         """Whether nothing is known from before: no file, and none that this process made.
@@ -1415,10 +1503,11 @@ class Row:
             # What a route keeps lay there before its peaks were read: once in each.  Of
             # what is not PyTorch's, code and tables that one process loads once are
             # nobody's own: only what a second copy of the route takes from the driver.
+            again = {}
             for n in kept:
                 kept[n] = dict(kept[n], first_beside=kept[n]["beside"], beside=0)
                 if self.card and shots is None:
-                    kept[n]["beside"] = self._beside_again(n, op, x)
+                    kept[n]["beside"], again[n] = self._beside_again(n, op, x)
                 kept[n]["library_work"] = self._works_with(self.runs[n], x)
             total = {
                 n: k["torch"] + k["beside"] + k["library_work"] for n, k in kept.items()
@@ -1427,21 +1516,18 @@ class Row:
                 r["peak_without_resident_bytes"] = r["peak_bytes"]
                 r["peak_bytes"] = [p + total[n] for p in r["peak_bytes"]]
             ran = {n: self.st._ran(run, x) for n, run in self.runs.items()} if self.card else {}
+            seen = {n: signature(some) for n, some in ran.items()}
             said = {n: self._launches(n, shots) for n in ran}
+            if self.card and not self.witness.bare:
+                if shots is not None:
+                    executed = self._executed_shots(seen, x)
+                else:
+                    executed = {
+                        n: contradiction(seen[n], said[n], expected[n], again[n]) for n in seen
+                    }
+            else:
+                executed = {}
             self.kept_bytes = total
-            if self.card:
-                # All bytes count from the baseline: those of a cold call hold the code and
-                # the shared tables, those of a warm one get them here, for the limit.
-                loaded = max(0, self.held()[1] - self.held_at_first[1])
-                limit = self.row["card_bytes"] - self.row["baseline_bytes"]
-                self.row["shared_tables_and_code_bytes"] = loaded
-                self.row["fft_plans_bytes"] = self.fft_plans_bytes
-                self.row["blas_work_bytes"] = self.blas_work_bytes
-                loaded += self.fft_plans_bytes + self.blas_work_bytes
-                self.row["device_limit_bytes"] = limit
-                most = max(max(r["peak_bytes"]) for r in found.values())
-                if most + loaded > limit:
-                    raise RuntimeError("a warm call and what is loaded are over the limit")
         finally:
             self.routes, self.runs, self.wants = outer, runs, wants
             self.public_calls, self.calls = self.calls, calls
@@ -1449,13 +1535,46 @@ class Row:
         told |= dict(order=order, elapsed_s=took, against=against_of(against, found))
         told |= dict(reference_hashes=hashes, reference_norms=norms, storage=where)
         told |= dict(setup_order=order_of, setup_at=stop, resident_bytes=total)
-        launches = lambda some: [(k["kernel"], k["blocks"], k["threads"]) for k in some]
         named = self.row.get("ran", {})
-        other = [n for n in ran if launches(ran[n]) != launches(named.get(n, []))]
-        told |= dict(launches_said=said, derived=derived)
-        off = {n: [k, len(ran[n])] for n, k in said.items() if k and len(ran[n]) not in k}
-        told |= dict(other_launches_than_said=off)
+        other = [n for n in ran if seen[n] != signature(named.get(n, []))]
+        told |= dict(launches_said=said, derived=derived, second_copies=again)
+        told |= dict(contradictions={n: why for n, why in executed.items() if why})
         return told | dict(kept=kept, ran=ran, other_launches_than_named=other)
+
+    def _executed_shots(self, seen: dict, x) -> dict:
+        """As ``contradiction``, for calls of a whole ``ShotSense``: each shot's launches
+        are seen alone inside a call.  Those of passes have to be as many as they count,
+        all have to lie in the whole call in order, and what is left, which moves the
+        volume, has to be the same in every route."""
+        w, out, rest, alone = self.witness, {}, {}, {}
+        w.apart_by = self.st._ran
+        for n, run in self.runs.items():
+            w.apart = {}
+            try:
+                run(x)
+                each = {s: signature(some) for s, some in w.apart.items()}
+            finally:
+                w.apart = None
+            alone[n] = {s: len(some) for s, some in each.items()}
+            rest[n] = between_shots(seen[n], each)
+            ours, why = self.calls[n], None
+            if [s for s in each if each[s] or s in ours.some] != ours.some:
+                why = f"shots {list(each)} ran of {ours.some}"
+            for s, some in each.items():
+                said = ours.launches_of(s, w) if s in ours.some else None
+                if said and ours_alone(some) not in said:
+                    why = why or f"shot {s}: {ours_alone(some)} launches ran, said {said}"
+                if not some and s in ours.some:
+                    why = why or f"shot {s}: no launch was seen"
+            if rest[n] is None:
+                why = why or "the launches of the shots are not in the call as they were alone"
+            out[n] = why
+        for n in out:
+            if out[n] is None and rest[n] != rest["H"]:
+                out[n] = "other launches between the shots than by hand"
+        self.row["launches_of_shots"] = alone
+        self.row["launches_between_shots"] = {n: r and len(r) for n, r in rest.items()}
+        return out
 
     def _derived(self, op) -> list[dict]:
         """The arrays of a route that are none of the case's as given: made from them, or
@@ -1479,10 +1598,18 @@ class Row:
             else self.witness.launches(self.calls[name])
         )
 
-    def _beside_again(self, name: str, op, x) -> int:
-        """What the driver gives for good to a second copy of a route."""
-        if isinstance(self.calls[name], types.FunctionType):
-            return 0
+    def _beside_again(self, name: str, op, x) -> tuple[int, dict]:
+        """What the driver gives for good to a second copy of a route, and what that copy
+        launches by the profiler, with its plan as the witness reads it."""
+
+        def again(run, called) -> dict:
+            self.witness.begin()
+            run(x)
+            plan = self.witness.end(called)
+            return dict(plan=plan, signature=signature(self.st._ran(run, x)))
+
+        if isinstance(self.calls[name], types.FunctionType):  # the kernel itself
+            return 0, again(self.runs[name], self.calls[name])
         if name in ("C", "H"):
             c, hand = alike(self.calls[name]), name == "H"
             told = _told_of_choice(self.calls["C"], self.dev)
@@ -1497,14 +1624,14 @@ class Row:
             os.environ["MRLANG_COMPOSED"] = "0"
         try:
             y = c(x)
+            after = self.held()
+            del y
+            return max(0, after[1] - before[1]), again(c, c)
         finally:
             if hand:
                 os.environ.pop("MRLANG_COMPOSED")
                 if old is not None:
                     os.environ["MRLANG_COMPOSED"] = old
-        after = self.held()
-        del y
-        return max(0, after[1] - before[1])
 
     def _tables(self, each) -> dict:
         """What the ways of the shots hold that no other tensor of the case is, each once."""
@@ -1551,15 +1678,17 @@ class Row:
                     raise RuntimeError("no way in place")
                 return v
 
-            v, peaks, errors, plans = x.clone(), [], [], []
+            v, peaks, errors, plans = None, [], [], []
             for _ in range(3):
 
-                def once(_):
-                    v.copy_(x)
+                def once(_):  # the place of the result is made inside, so it counts
+                    v = x.clone()
                     self.witness.begin()
                     return go(v)
 
-                peaks.append(self.st._peak(once, x, self.card)[1] or 0)
+                del v
+                v, most = self.st._peak(once, x, self.card)
+                peaks.append(most or 0)
                 said, self.witness.said = self.witness.said, None
                 said = [e for e in said if e[0] in ("passes", "kernel")]
                 name_of = dict(kernel=self.witness.kernel, passes=self.witness.passes)
