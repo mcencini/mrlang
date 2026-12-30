@@ -453,6 +453,10 @@ class _Moments:
         self.count += more
 
     def add(self, made: Sequence[torch.Tensor]) -> None:
+        if any(t.device != self.sum.device for t in made):
+            raise ValueError(
+                "covariance outputs must all be on the same device as the moments"
+            )
         made = [t.resolve_conj().resolve_neg().contiguous() for t in made]
         views = [self.outputs.view(made, i) for i in range(len(self.outputs.names))]
         self._run(PRODUCTS if self.mean is None else CENTRED, views, 1)
