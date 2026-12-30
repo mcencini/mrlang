@@ -83,3 +83,6 @@ The median per-case speedup over ordinary matching was 1.33× real and
 In each replay all 198,144 labels, 328 projected images, initial and
 final scales and reconstructed images matched exhaustive compact byte
 for byte. The results are specific to these ordered dictionaries and CPU.
+
+For shuffled inputs, [regrouping](dictionary-cpu-regroup.md) builds a
+row index and preserves the original choice among equal scores.
