@@ -256,9 +256,15 @@ void mrlang_kmpc_for_static_init_8u(void *, int32_t, int32_t, int32_t *last, uin
     uint64_t begin = 0, end = 0;
     turn->more = turn->shares->take(t, trip, turn->place, begin, end);
     *stride = int64_t(trip);
+    if (!turn->more) {
+      *lower = 1;
+      *upper = 0; // empty unsigned interval, including when lo is zero
+      *last = 0;
+      return;
+    }
     *lower = lo + begin;
-    *upper = lo + end - 1; // before `lower` where nothing is left
-    *last = turn->more && *upper == hi;
+    *upper = lo + end - 1;
+    *last = *upper == hi;
     return;
   }
   uint64_t small = trip / n, extra = trip % n;
