@@ -126,8 +126,9 @@ def solve(
     operator planner. It is not a process memory limit.
 
     With implicit=True differentiate the converged solution in the data
-    and supported full-precision weights (Cartesian coil maps, diagonal
-    sampling or dense Mix). Trainable encodings use CG or direct SENSE.
+    and supported full-precision inputs (direct NUFFT points and weights,
+    coil maps, diagonal sampling or dense Mix). Trainable encodings
+    use CG or direct SENSE.
     Plan both directions under the same budget.
     Direct adjoints use double precision and report .adjoint_tile.
 

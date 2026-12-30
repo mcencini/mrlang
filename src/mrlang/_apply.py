@@ -1073,8 +1073,14 @@ class _Each(torch.autograd.Function):
         return None if tangent is None else _Each.apply(tangent, ctx.op)
 
 
+def _record_weights():
+    # no_grad leaves forward AD enabled. A dual trajectory can contribute
+    # a tangent even when the image itself has none.
+    return torch.is_grad_enabled() or torch.autograd.forward_ad._current_level >= 0
+
+
 def _each(op: LinearOperator, x: torch.Tensor) -> torch.Tensor:
-    if live(op) and torch.is_grad_enabled():
+    if live(op) and _record_weights():
         # Weights that are being differentiated: every entry is recorded.
         lead = _leading(op, x)
         flat = x.reshape(-1, *op.ishape)
@@ -1095,7 +1101,7 @@ def apply(op: LinearOperator, x: torch.Tensor) -> torch.Tensor:
         return _each(op, x)
     ready = "ready" in op._kept
     alive = not ready and "still" not in op._kept and live(op)
-    if alive and torch.is_grad_enabled():
+    if alive and _record_weights():
         return apply_live(op, x)
     if followed:
         return _Followed.apply(x, op)

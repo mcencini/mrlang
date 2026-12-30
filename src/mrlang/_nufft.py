@@ -27,7 +27,6 @@ from ._autograd import (
     live,
     outside_transforms,
     plain_tensor,
-    recorded,
     remember,
 )
 from ._call import extension
@@ -43,6 +42,7 @@ from ._linop import (
     _Adjoint,
     _once,
     _product,
+    _weight_derivative,
     as_given,
     bare,
     keep_runs,
@@ -1143,7 +1143,7 @@ class NUFFT(LinearOperator):
             )
         #: What a derivative was asked for of: trajectory, weights, basis.
         given = (traj, weights, basis)
-        if any(recorded(v) for v in given if v is not None):
+        if any(_weight_derivative(v) for v in given if v is not None):
             self._live = given
             traj, weights, basis = (v if v is None else constant(v) for v in given)
         self.traj = traj
@@ -2691,7 +2691,7 @@ def live_sense(first, second, x: torch.Tensor) -> torch.Tensor | None:
     nufft = op.nufft
     mult = second.op if nufft.adjoint else first
     _, weights, _ = given = nufft.__dict__.get("_live", (None,) * 3)
-    if any(recorded(v) for v in given[::2] if v is not None):
+    if any(_weight_derivative(v) for v in given[::2] if v is not None):
         return None
     if "_live" not in mult.__dict__:
         maps = op.maps
