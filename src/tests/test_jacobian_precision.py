@@ -479,3 +479,27 @@ def test_checked_step_refusals():
             mr.jacobian_step(model, x, bad, lam=1)
     with pytest.raises(MemoryError, match="CG state"):
         mr.jacobian_step(model, x, dy, lam=1, max_bytes=0)
+
+
+def test_checked_step_reserves_larger_reference_workspace(monkeypatch):
+    from dataclasses import replace
+
+    from mrlang import _jacobian_precision as precision
+
+    model, _, x, _, dy, encoding, _ = acquisition()
+    bind = precision._bind
+
+    def larger_reference(stage, error, *args):
+        plan = bind(stage, error, *args)
+        if error == 0:
+            return replace(plan, workspace_bytes=plan.workspace_bytes + 64)
+        return plan
+
+    opts = dict(encoding=encoding, lam=1.0, max_error=0.04, tol=2e-5)
+    monkeypatch.setattr(precision, "_bind", larger_reference)
+    mixed = mr.jacobian_step(model, x, dy, **opts)
+    assert mixed.compact_bytes
+    cap = mixed.total_bytes - 1
+    out = mr.jacobian_step(model, x, dy, max_bytes=cap, **opts)
+    assert out.total_bytes <= cap
+    assert out.compact_bytes == 0

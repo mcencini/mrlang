@@ -323,8 +323,13 @@ def _step_plans(model, x, dy, encoding, max_error, max_normal_error, max_bytes):
         except (MemoryError, _NoKernel):
             pass  # The reference alone already fits.
         else:
+            # Both snapshots stay live while either plan uses scratch.
+            needed = compact.retained_bytes + max(
+                compact.workspace_bytes, reference.workspace_bytes
+            )
             if (
-                compact.error_bound > 0
+                (room is None or needed <= room)
+                and compact.error_bound > 0
                 and compact.retained_bytes < reference.retained_bytes
             ):
                 return reference, compact, state + extra
