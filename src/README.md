@@ -25,6 +25,31 @@ trajectory (`traj=`, `weights=`) and a temporal basis (`basis=`, laid out
 `(coefficients, frames)`), Cartesian or not. With a basis the unknowns are
 coefficient images and `A.N` is one fused kernel that never forms a frame.
 
+## Updating maps between reconstructions
+
+Create mutable weights outside `torch.inference_mode()`. This applies to
+coil maps, masks and bases. You can still build and run operators inside
+inference mode. A tensor created there has no version counter, so a change
+can leave a cached normal using old weights even if you ask for `A.N` again.
+If you changed such a tensor, rebuild the operator and its normals.
+
+When the data source already produces inference tensors, make one ordinary
+copy before constructing the operator. Update that copy between runs.
+
+```python
+with torch.inference_mode():
+    with torch.inference_mode(False):
+        maps = initial_maps.clone()
+    A = mr.Sense(maps)
+    normal = A.N
+    first = normal(x)
+    maps.copy_(next_maps)
+    second = normal(x)
+```
+
+A nested `torch.no_grad()` alone leaves inference mode enabled. Keep the
+original inputs available for rebuilding derived weights after a write.
+
 ## Priors
 
 A prior carries its weight and, if it has one, its transform. `mr.fista`

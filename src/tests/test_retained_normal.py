@@ -66,3 +66,46 @@ def test_retained_normal_after_alias_writes(shape, explicit):
         (got,) = torch.autograd.grad(normal(z), z, v)
         want = _reference(v, maps, basis, samples)
         torch.testing.assert_close(got, want.cfloat(), rtol=5e-5, atol=5e-5)
+
+
+@pytest.mark.parametrize("kind", ["coils", "sense", "sampled"])
+@pytest.mark.parametrize("build_inside", [False, True])
+@pytest.mark.parametrize("call_inside", [False, True])
+def test_versioned_copy_inside_inference(kind, build_inside, call_inside):
+    shape = (6, 8)
+    with torch.inference_mode():
+        source = torch.ones(3, *shape, dtype=torch.complex64)
+        pattern = torch.ones(shape)
+        with torch.inference_mode(False):
+            maps = source.clone()
+            mask = pattern.clone()
+    assert source.is_inference() and not maps.is_inference()
+    assert not mask.is_inference()
+    with torch.inference_mode(build_inside):
+        if kind == "coils":
+            op = mr.Coils(maps, shape)
+        else:
+            op = mr.Sense(maps, mask=mask if kind == "sampled" else None)
+        normal, product = op.N, op.H @ op
+
+    x = torch.randn(shape, dtype=maps.dtype, generator=torch.Generator().manual_seed(7))
+    for factor, weight in [(None, None), (2, None), (None, 0.5), (1, 1)]:
+        with torch.inference_mode():
+            if factor is not None:
+                source[0, ::2].fill_(factor)
+                maps.copy_(source)
+            if weight is not None:
+                pattern[1::2].fill_(weight)
+                mask.copy_(pattern)
+        with torch.inference_mode(call_inside):
+            coils = source.cdouble()
+            projected = coils * x.cdouble()
+            if kind == "sampled":
+                # Even extents: the two spatial shifts cancel for a normal.
+                # Shift the mask to the uncentred FFT frequency order.
+                k = torch.fft.fft2(projected, norm="ortho")
+                k *= torch.fft.ifftshift(pattern.double()).square()
+                projected = torch.fft.ifft2(k, norm="ortho")
+            expected = (coils.conj() * projected).sum(0).cfloat()
+            for n in (normal, product, op.N):
+                torch.testing.assert_close(n(x), expected, atol=1e-5, rtol=1e-5)
