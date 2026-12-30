@@ -40,7 +40,7 @@ also controls directions the signal ignores, including imaginary parts
 of real maps. A positive shift alone gives no conditioning guarantee.
 An exactly zero residual before a requested inner step or invalid
 curvature raises. There is no tolerance, line search, adaptive damping,
-preconditioner, encoding or convergence assumption.
+preconditioner or convergence assumption.
 
 The existing `mr.gauss_newton` retains its implicit derivative contract,
 which assumes convergence and omits residual-weighted model curvature.
@@ -55,3 +55,40 @@ form independent double-precision real Jacobians and project onto
 linear residual and check values, gradients and mixed Hessian products
 in the data, initial maps, penalty and echo times. A complex identity
 echo projection keeps the native forward comparison in single precision.
+
+## Fitting shared Cartesian SENSE data
+
+With `encoding=E`, each echo uses the same spatial operator. The objective
+is `||E F(x) - y||² + lam ||x - x0||²`. Given the model and start above,
+complex64 CPU coil maps of shape `(coils, 32, 32)`, real sampling weights
+of shape `(32, 32)` and observations of shape `(3, coils, 32, 32)`, use
+
+```python
+maps.requires_grad_()
+E = mr.Sense(maps, mask=weights)
+x = mr.gauss_newton_steps(
+    model, observations, x0, encoding=E, iters=2, cg_iters=2,
+    checkpoint_every=1, lam=0.3,
+)
+(g,) = torch.autograd.grad(x[1].abs().square().mean(), maps, create_graph=True)
+```
+
+Pass observations in the output coordinates of E. The solver uses them
+as given, including when a sample weight changes. It computes
+`J* E* (y - E F(x))` on the right and `J* E* E J p` in each application
+of the normal operator. Both E and its adjoint participate in the
+derivative. These calls can materialize full coil data. Checkpointing
+recomputes the inner applications.
+
+Construct the encoding with gradients enabled. Keep its description and
+weights unchanged through backward. Reverse mode supports trainable
+complex64 maps and continuous float32 sampling weights, including
+mixed second derivatives. A Boolean mask fixes the sampling decisions.
+Only spatial FFT after coil expansion, optionally followed by Sampling,
+is eligible. Forward AD and torch.func transforms of encoded steps are
+refused. The separate voxelwise implicit fit requires unencoded data.
+
+`src/tests/test_encoded_echo_steps.py` compares a weighted two-coil
+case with a dense complex128 DFT and projected real Jacobian systems.
+It also checks that a fully sampled unitary transform with normalized
+maps preserves the image-domain fit.
