@@ -58,7 +58,7 @@
  "sources_of_libraries": "all built from the sources of this commit; the notes say how that is known",
  "libraries_notes": {
   "absent": {
-   "lines_fast_cuda.so": "optional (cuFFTDx lines for six kernels); the build at hand was of 26 December, of older sources, and MathDx is not there to build it anew; lines_cuda.so serves these kernels; none of the six occurs in an archived row",
+   "lines_fast_cuda.so": "optional (cuFFTDx lines for six kernels); the build at hand was of 26 December, of older sources, and MathDx is not there to build it anew; lines_cuda.so serves these kernels; none of the six occurs in a row",
    "perk_cuda.so, perk_cpu_x86-64-v4.so": "left over from an older commit; this one has no sources for them"
   },
   "built_on_2026-12-30_in_a_folder_of_this_commit": "every library but those below",
@@ -68,10 +68,11 @@
   },
   "lines_cuda.so, lines_cpu_x86-64-v4.so": "linked on 2026-12-30; every generated unit is equal to that of this commit; units whose included sources changed since their object was made were compiled again (162 and 70 objects)",
   "mrlang-opt": "built at 80faab78; compiler/ and third_party/ are equal in both commits",
-  "nufft_cuda.so, nufft_cpu_x86-64-v4.so": "built on 2026-12-30 from this commit with FINUFFT b3584138f9795c30bec5510f0c177deeb5aca7ee, by tools/build_nufft.py with cmake 4.5.1; in Python 3.10 a wrapper keeps files out of its pattern for folders"
+  "nufft_cuda.so, nufft_cpu_x86-64-v4.so": "built on 2026-12-30 from this commit with FINUFFT b3584138f9795c30bec5510f0c177deeb5aca7ee, by tools/build_nufft.py with cmake 4.5.1; in Python 3.10 a wrapper keeps files out of its pattern for folders",
+  "compared_with_the_copies_before": "until this day the copies at 5d95d941, 4a7d3c64 and 02ecaa5b held rewrite_cpu.so and models_cpu of other sizes than this commit gives, and line libraries without 683abe94: rows measured with them are of those libraries, not of these"
  },
  "runner": {
-  "runner.py": "b5bfebe86cb350181838c012693c46db6121dedba53b740db5127c1d411c7736",
+  "runner.py": "0de9b01f1ed5fa2660716aecf13020753df48b6bd5cc3a8a9591e7ce374deef6",
   "check_runner.py": "5bef5bc0cd419cf5ea17f4dc9eb6dc623390f37d9dcc02a73f8afe87659262b9",
   "score_rows.py": "b03c90d9005d531a3885f650cde0cc7dd2e6bc6940733e0b37343d423d858f3b",
   "witness_cost.py": "d2888ff8ff00110655ff129527f619f64171e2ca349d6bd2632331523046b233",
