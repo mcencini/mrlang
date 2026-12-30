@@ -1,4 +1,4 @@
-# Adaptive CG for fixed CPU SENSE
+# Adaptive CG for CPU SENSE
 
 `mr.adaptive_cg` solves the original damped problem. It can round maps in
 a correction, use FP32 arithmetic in generated CPU passes, and switch to
@@ -18,12 +18,47 @@ for step in fit.corrections:
 print(fit.decisions)
 ```
 
-Supply fixed finite complex64 CPU maps and measurements of shape
+Supply finite complex64 CPU maps and measurements of shape
 (coils, height, width), a centered orthonormal forward FFT and optional
 shared binary sampling. Damping must be positive. The result is a complex128
 image. Casting to another dtype can change the residual. Keep the inputs
-unchanged for the duration of the call. Use the existing implicit solver
-for derivatives. This path rejects tracked inputs.
+unchanged for the duration of the call. The default rejects tracked inputs.
+
+## Implicit differentiation
+
+Enable gradients on the maps before building the encoding. Supply the
+original maps, fixed sampling and a fixed positive scalar damping value.
+Keep the maps and data unchanged through backward.
+
+```python
+import torch
+
+maps.requires_grad_()
+data.requires_grad_()
+problem = mr.LeastSquares(mr.Sense(maps, mask=mask), data, damp=0.5)
+fit = mr.adaptive_cg(problem, implicit=True, accuracy=1e-10, image_accuracy=1e-8)
+loss = fit.x.abs().square().sum()
+dm, dy = torch.autograd.grad(loss, (maps, data), create_graph=True)
+```
+
+With H = AᴴA + damp² I and b = Aᴴ data, the tangent solves
+H dx = db − (dH)x. For a cotangent g, solve H z = g and pull back
+Re ⟨z, db − (dH)x⟩. The two uses of the coil maps contribute separately.
+Recursive response solves preserve higher derivatives. No CG iterate
+history is saved for differentiation. Each response solve uses the
+original maps and the forward mask snapshot, the same iteration limit
+and image target, and a residual target of min(accuracy, 1e-10).
+A missed response target raises even if the primal converged.
+
+This is the sensitivity of the original equation evaluated at numerical
+solutions. It excludes derivatives of quantization, stopping decisions and
+trace fields. The primal still uses the requested tolerances. A loose
+primal can spoil map gradients and curvature. The image bound applies to
+the image alone. Use tight tolerances and check sensitivity to them when
+training. Products use complex128 Fourier operations and return gradients
+in the input dtypes. They can allocate full coil stacks. Native PyTorch
+reverse mode and forward AD are supported. torch.func and trainable masks
+are outside this path.
 
 ## What is checked
 
@@ -95,7 +130,8 @@ path with the generated CPU backend unavailable.
 | 0.02 | 36.7 ms | 30.8 ms | 31.5 ms | 0.00282 |
 | 1e-10 | 42.4 ms | 42.8 ms | 84.5 ms | 1.27e-11 |
 
-At the loose target one BF16-map correction passed, but its setup cost
+Before the [setup improvement](operator-precision.md#one-shot-setup),
+one BF16-map correction passed at the loose target, but its setup cost
 outweighed the saving. At the strict target two exact-map FP32
 corrections passed. Timing varies on a shared CPU. These results do not
 establish an advantage over pinned maps.

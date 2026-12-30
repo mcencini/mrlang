@@ -56,8 +56,9 @@ def adaptive_cg(
     accuracy: float = 1e-5,
     image_accuracy: float | None = None,
     iters: int = 100,
+    implicit: bool = False,
 ) -> AdaptiveSolution:
-    """Solve fixed, positively damped Cartesian SENSE with reliable updates.
+    """Solve positively damped Cartesian SENSE with reliable updates.
 
     Use generated CPU passes for single-precision corrections when safe.
     Permit BF16 storage only inside those corrections. Accumulate in
@@ -68,9 +69,17 @@ def adaptive_cg(
     solution, estimated numerically from the residual and shift.
 
     iters limits each CG invocation. At most two corrections per storage
-    policy and one double-precision rescue. No derivatives. Retain the
-    original problem for verification throughout the solve.
+    policy and one double-precision rescue. With implicit=True differentiate
+    the original damped equation with respect to maps and data. Derivative
+    accuracy depends on primal and response errors. Use a tight accuracy
+    and image_accuracy for training.
     """
+    if not isinstance(implicit, bool):
+        raise TypeError("implicit must be a bool")
+    if implicit:
+        from ._adaptive_grad import bind, detach
+
+        problem, trainable = detach(problem)
     maps, mask, data = _inputs(problem)
     ls._settings(problem.damp, accuracy, iters, 1, None, False, False)
     if image_accuracy is not None and (
@@ -80,8 +89,22 @@ def adaptive_cg(
     shift = problem.damp**2
     if not shift:
         raise ValueError("need positive damping")
+    out = _solve(
+        problem.encoding, maps, mask, shift, accuracy, image_accuracy, iters, data=data
+    )
+    if implicit:
+        return bind(out, trainable, mask, shift, accuracy, image_accuracy, iters)
+    return out
+
+
+def _solve(
+    encoding, maps, mask, shift, accuracy, image_accuracy, iters, *, data=None, rhs=None
+):
+    """Solve the primal from data or a normal equation with an image RHS."""
     reference = _Maps(torch.view_as_real(maps.resolve_conj().resolve_neg()), None, mask)
-    rhs, _ = reference.adjoint(data)
+    if data is not None:
+        rhs, _ = reference.adjoint(data)
+    project = None if data is not None else _projector(mask)
     initial = float(rhs.norm())
     if not math.isfinite(initial):
         raise FloatingPointError("nonfinite original right side")
@@ -126,7 +149,10 @@ def adaptive_cg(
         candidate = x + size * update.cdouble()
         current = math.inf
         if torch.isfinite(candidate).all():
-            gradient, _ = reference.adjoint(data, candidate)
+            if data is None:
+                gradient = reference.normal(candidate, project) - rhs
+            else:
+                gradient, _ = reference.adjoint(data, candidate)
             fresh = -(gradient + shift * candidate)
             current = float(fresh.norm()) / initial
         if not math.isfinite(current):
@@ -169,7 +195,7 @@ def adaptive_cg(
         budget = shift * target / 2
         while True:
             try:
-                plan = _passes(problem.encoding, budget, maps, int(peak))
+                plan = _passes(encoding, budget, maps, int(peak))
             except RuntimeError as err:
                 if not str(err).startswith("generated CPU"):
                     raise
@@ -198,7 +224,8 @@ def adaptive_cg(
 
     # Reuse the best checked iterate. Apply the original normal one coil
     # at a time in complex128, independently of generated pass availability.
-    project = _projector(mask)
+    if project is None:
+        project = _projector(mask)
 
     # For a binary Fourier mask every spatial diagonal of F.H M F
     # equals the sampled fraction. Symmetric Jacobi scaling must include
