@@ -182,3 +182,52 @@ unknown, contrast and voxel, 1.9 GiB for IVIM and 11 GiB for the tensor.
 | working out the derivatives, held only | 153 / 4482 | 563 / 25299 | 610 / 12339 |
 | normal operator with 8 coils, equation | 94.9 / 864 | 336 / 1107 | 197 / 945 |
 | normal operator with 8 coils, held | 275 / 676 | 1418 / 1594 | 562 / 972 |
+
+## Mixed second products on CPU
+
+For a smooth voxel equation, `SignalModel.second_order(x, d)` returns
+a reusable linear operator B. Applying it to a real direction v gives
+D²F(x)[d,v]. Its real adjoint `B.H(w)` gives the Hessian of the real
+pairing with a fixed complex image w, applied to d. For example, the
+exact Hessian of half the squared error includes the residual term.
+
+```python
+import mrlang as mr
+import torch
+
+t = torch.tensor([0.1, 0.3, 0.75, 1.25])
+model = mr.SignalModel(lambda p: p[..., :1] * torch.exp(-t * p[..., 1:]))
+x = torch.ones(8, 8, 2)
+d = torch.full_like(x, 0.25)
+data = torch.ones(4, 8, 8, dtype=torch.complex64)
+J = model.linearize(x)
+B = model.second_order(x, d)
+hessian_d = J.H(J(d)) + B.H(model(x) - data)
+```
+
+The default path traces a PyTorch JVP on fake tensors with FX and
+reads the resulting tangent equation. Alternatively pass
+`jvp=lambda p, v: ...` with contrasts last, providing the actual
+directional derivative of the model. This is required for models
+that declare their own Jacobian or derivative products. The caller
+is responsible for the rule's correctness. Both paths bind d as a
+known voxel map. The existing native formula writer differentiates
+the tangent equation with respect to the point and schedules forward
+and adjoint products. Replaying B requires no dense derivative and no
+further calls to the Python equation.
+
+Use detached float32 CPU arrays shaped `(*spatial, channels)` with
+one to four spatial axes. The operator copies the point and direction.
+Keep other captured arrays fixed. Supply a pure, deterministic equation
+on a smooth domain. The reader rejects unsupported operations such as
+branch selection and table lookups. It cannot certify smoothness or
+finite arithmetic at the supplied values. FX operator decompositions
+vary by PyTorch version. If the traced tangent cannot be lowered, an
+explicit smooth JVP can still work. This API computes fixed-direction
+products and makes no guarantee about differentiating the operator
+construction, learned captures or higher derivatives of solver programs.
+
+Run `python -m pytest -q src/tests/test_signal_curvature.py` with the
+CPU formula library. The tests compare complex mixed products against
+four-corner differences and the full least-squares Hessian product
+against double-precision reverse differentiation.
