@@ -2,13 +2,15 @@
 
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import partial
 from typing import NamedTuple
 
 import torch
 
 from . import _least_squares as ls
 from . import _stream
+from ._autograd import tracked
 from ._linop import LinearOperator, as_given
 
 
@@ -32,21 +34,39 @@ class Decision(NamedTuple):
     refusals: tuple[str, ...]
     tile: int = 0
     peak_planned_bytes: int = 0
+    adjoint_tile: int = 0
 
     @property
     def x(self):
         return self.result.x
 
 
-def _panel_bytes(coils, aliases, single):
+@dataclass(frozen=True)
+class _Policy:
+    damp: float
+    method: str
+    precision: str
+    tol: float
+    iters: int
+    check: int
+    minimal: bool = False
+    implicit: bool = False
+
+    @property
+    def direct(self):
+        return self.method == "direct" or self.precision != "auto"
+
+
+def _panel_bytes(coils, aliases, single, *, dual=False):
     # Per independent block. Include the complex128 map panel and its
     # conversion (or thin U), Gram and Cholesky (or Vh), plus projection
     # and residual vectors. This models solver arrays, not library scratch.
     factor = 8 if single else 16
+    rows, cols = (aliases, coils) if dual else (coils, aliases)
     return (
         (16 + factor) * coils * aliases
         + 2 * factor * aliases**2
-        + 16 * (2 * coils + 6 * aliases)
+        + 16 * (2 * rows + 6 * cols)
     )
 
 
@@ -93,6 +113,7 @@ def solve(
     precision: str = "auto",
     iters: int = 100,
     check: int = 5,
+    implicit: bool = False,
 ) -> Decision:
     """Solve a positively damped LeastSquares problem on fixed complex64 CPU data.
 
@@ -103,6 +124,10 @@ def solve(
     The memory target covers modeled solver arrays and is shared with the
     operator planner. It is not a process memory limit.
 
+    With implicit=True differentiate the converged solution in the data
+    for a fixed encoding. Plan both directions under the same budget.
+    Direct adjoints use double precision and report .adjoint_tile.
+
     Inspect .result for method and residuals, .precision and .tile for
     direct factors, .peak_planned_bytes for the largest modeled attempt
     and .refusals for alternatives rejected during selection.
@@ -110,8 +135,7 @@ def solve(
     if not isinstance(problem, LeastSquares):
         raise TypeError("expected a LeastSquares problem")
     a, b, damp = problem.encoding, problem.data, problem.damp
-    ls._validate(a, b, False)
-    ls._settings(damp, accuracy, iters, check, None, True, False)
+    ls._settings(damp, accuracy, iters, check, None, True, implicit)
     if not damp:
         raise ValueError("need positive damping")
     if optimize not in ("latency", "memory"):
@@ -122,46 +146,146 @@ def solve(
         raise ValueError("expected auto, single or double")
     if method not in ("auto", "direct") and precision != "auto":
         raise ValueError("factor precision requires a direct solve")
-    pinned = method == "direct" or precision != "auto"
-    with _stream.memory(budget=_budget(memory), device="cpu"):
+    if implicit and precision == "single":
+        raise ValueError("the direct adjoint requires double factor precision")
+    policy = _Policy(
+        damp,
+        method,
+        precision,
+        accuracy,
+        iters,
+        check,
+        minimal=optimize == "memory",
+        implicit=implicit,
+    )
+    return _run(a, b, policy=policy, memory=memory)
+
+
+def _run(a, b, *, policy, memory, replay_cap=None):
+    weights = ls._validate(a, b, policy.implicit)
+    limit = _budget(memory)
+    with _stream.memory(budget=limit, device="cpu"):
         cap = _stream.budget(b.device)
-        if pinned or (method == "auto" and optimize == "latency"):
-            grid = ls._aliases(a, None)
-            if grid is not None:
-                return _aliases(
-                    a,
-                    b,
-                    grid,
-                    damp,
-                    method,
-                    precision,
-                    accuracy,
-                    iters,
-                    check,
-                    budget=cap,
-                    minimal=optimize == "memory",
-                )
-            if pinned:
-                raise ValueError("direct requires regular Cartesian SENSE alias groups")
-        # With a state cap least_squares auto selects only among the
-        # iterative methods. The budgeted direct path is handled above.
-        smallest = method == "auto" and optimize == "memory"
+        if replay_cap is not None:
+            # A surrounding reservation may disappear before backward.
+            # Keep the original solver limit and respect any tighter one.
+            cap = min(cap, replay_cap)
+        decision = _choose(a, b.detach(), policy, cap, replay=replay_cap is not None)
+    if policy.implicit and tracked(b):
+        replay = partial(
+            _run,
+            policy=replace(policy, method=decision.result.method),
+            memory=limit,
+            replay_cap=cap,
+        )
+        x = ls._DataSolution.apply(b, decision.x, a, replay, *weights)
+        decision = decision._replace(result=decision.result._replace(x=x))
+    return decision
+
+
+def _choose(a, b, policy, cap, *, replay):
+    method = policy.method
+    if policy.direct or (method == "auto" and not policy.minimal):
+        grid = ls._aliases(a, None)
+        dual = grid is None and replay
+        if dual:
+            grid = ls._aliases(a.H, None)
+        if grid is not None:
+            return _aliases(a, b, grid, policy, budget=cap, dual=dual)
+        if policy.direct:
+            raise ValueError("direct requires regular Cartesian SENSE alias groups")
+    reason = "explicit method"
+    if method == "auto":
+        if policy.minimal:
+            method, reason = "cg", "CG uses the fewest solver vectors"
+        else:
+            image = math.prod(a.ishape) * b.element_size()
+            sizes = ls._selection_sizes(image, b.nbytes, policy.implicit)
+            method, reason = ls._iterative(
+                image, b.nbytes, sizes, True, cap, policy.implicit
+            )
+    return _iterate(a, b, policy, method, cap, reason)
+
+
+def _iterate(a, b, policy, method, cap, reason):
+    image = math.prod(a.ishape) * b.element_size()
+    peak = ls._selection_sizes(image, b.nbytes, policy.implicit)[method]
+    compact = policy.implicit and method == "cg" and (policy.minimal or peak > cap)
+    if compact:
+        # Either orientation uses four short vectors and one long vector.
+        # Check the wide system with three long vectors and one short one.
+        short, long = sorted((image, b.nbytes))
+        peak = max(4 * short + long, 3 * long + short)
+        if short != long:
+            reason += ", paired CG on the smaller grid"
+    if cap is not None and peak > cap:
+        raise MemoryError(f"{method} needs {peak} bytes of solver state")
+    if compact and image > b.nbytes:
+        result = ls._normal_solve(
+            a,
+            b,
+            policy.damp,
+            policy.tol,
+            policy.iters,
+            policy.check,
+            peak,
+            method,
+            reason,
+            None,
+            True,
+        )
+    else:
         result = ls.least_squares(
             a,
             b,
-            damp=damp,
-            method="cg" if smallest else method,
-            allow_normal=True,
-            tol=accuracy,
-            iters=iters,
-            check=check,
+            damp=policy.damp,
+            method=method,
+            tol=policy.tol,
+            iters=policy.iters,
+            check=policy.check,
             max_state_bytes=cap,
         )
-        if not result.converged:
-            raise FloatingPointError(f"{result.method} failed original normal residual")
-        if smallest:
-            result = result._replace(reason="CG uses the fewest solver vectors")
-        return Decision(result, None, 0, (), 0, result.state_bytes)
+    if not result.converged:
+        raise FloatingPointError(f"{method.upper()} failed original normal residual")
+    return Decision(result._replace(reason=reason), None, 0, (), 0, peak)
+
+
+def _adjoint_layout(grid, budget, minimal):
+    # The dual solve has coil-sized unknowns. Include grouped maps,
+    # grouped input and the full coil grid reconstructed before the FFT.
+    coils, r = grid.coils.oshape[0], grid.count
+    sites = math.prod(grid.coils.ishape)
+    image = 8 * sites
+    state = (2 * coils + 1) * image
+    base = 2 * state
+    # Projection and residual vectors now live on the opposite sides.
+    panel = _panel_bytes(coils, r, False, dual=True)
+    if budget < base + panel:
+        raise MemoryError(f"direct adjoint needs at least {base + panel} bytes")
+    tile = 1 if minimal else min(1024, sites // r, (budget - base) // panel)
+    return state, tile, base + tile * panel
+
+
+def _adjoint(a, b, grid, policy, layout):
+    state, tile, peak = layout
+    with _stream.reserve(b, (peak - state) / b.nbytes):
+        result = ls._normal_solve(
+            a,
+            b,
+            policy.damp,
+            policy.tol,
+            policy.iters,
+            policy.check,
+            state,
+            "direct",
+            "SENSE adjoint",
+            grid,
+            True,
+            alias_tile=tile,
+        )
+    if not result.converged:
+        raise FloatingPointError("direct adjoint failed original normal residual")
+    return Decision(result, "double", tile * 16 * grid.count**2, (), tile, peak)
 
 
 def solve_aliases(
@@ -203,16 +327,12 @@ def solve_aliases(
     grid = ls._aliases(a, None)
     if grid is None:
         raise ValueError("expected regular Cartesian SENSE alias groups")
+    policy = _Policy(damp, method, precision, tol, iters, check)
     return _aliases(
         a,
         b,
         grid,
-        damp,
-        method,
-        precision,
-        tol,
-        iters,
-        check,
+        policy,
         max_gram_bytes=max_gram_bytes,
         max_state_bytes=max_state_bytes,
     )
@@ -222,27 +342,36 @@ def _aliases(
     a,
     b,
     grid,
-    damp,
-    method,
-    precision,
-    tol,
-    iters,
-    check,
+    policy,
     *,
     max_gram_bytes=None,
     max_state_bytes=None,
     budget=None,
-    minimal=False,
+    dual=False,
 ):
-    pinned = method == "direct" or precision != "auto"
+    method, precision = policy.method, policy.precision
+    pinned = policy.direct
     planned = 0
     refusals = []
     peak = 0
+    adjoint_tile = 0
+    if policy.implicit:
+        try:
+            layout = _adjoint_layout(grid, budget, policy.minimal)
+        except MemoryError as exc:
+            if pinned:
+                raise
+            refusals.append(str(exc))
+            method = "cg"
+        else:
+            if dual:
+                return _adjoint(a, b, grid, policy, layout)
+            _, adjoint_tile, adjoint_peak = layout
     if max_state_bytes is not None and method != "cg":
         if pinned:
             raise ValueError("direct workspace is not bounded by max_state_bytes")
         refusals.append("direct excluded by solver state cap")
-    elif method == "auto" and not pinned and grid.count > iters:
+    elif method == "auto" and not pinned and grid.count > policy.iters:
         refusals.append("alias group exceeds iteration limit")
     elif method != "cg":
         kinds = ("single", "double") if precision == "auto" else (precision,)
@@ -261,11 +390,15 @@ def _aliases(
                         f"{kind} direct needs at least {base + panel} bytes"
                     )
                     continue
-                if kind == "single" and precision == "auto" and _weak_shift(grid, damp):
+                if (
+                    kind == "single"
+                    and precision == "auto"
+                    and _weak_shift(grid, policy.damp)
+                ):
                     refusals.append("single: weak shift at first map column")
                     continue
                 tile = min(tile, (budget - base) // panel)
-                if minimal:
+                if policy.minimal:
                     tile = 1
             if max_gram_bytes is not None:
                 tile = min(tile, max_gram_bytes // per_site)
@@ -280,10 +413,10 @@ def _aliases(
                     result = ls._normal_solve(
                         a,
                         b.detach(),
-                        damp,
-                        tol,
-                        iters,
-                        check,
+                        policy.damp,
+                        policy.tol,
+                        policy.iters,
+                        policy.check,
                         size,
                         "direct",
                         "explicit alias selection",
@@ -293,9 +426,13 @@ def _aliases(
                         single=kind == "single",
                     )
                 if result.converged:
+                    if policy.implicit:
+                        planned = max(planned, adjoint_peak)
                     if not result.initial_normal_residual:
-                        return Decision(result, None, 0, tuple(refusals), 0, planned)
-                    return Decision(result, kind, peak, tuple(refusals), tile, planned)
+                        kind, peak, tile = None, 0, 0
+                    return Decision(
+                        result, kind, peak, tuple(refusals), tile, planned, adjoint_tile
+                    )
                 del result
                 refusals.append(f"{kind} failed original normal residual")
             except FloatingPointError as exc:
@@ -305,20 +442,11 @@ def _aliases(
             if not peak:
                 raise MemoryError(message)
             raise FloatingPointError(message)
-    result = ls.least_squares(
-        a,
-        b,
-        method="cg",
-        damp=damp,
-        tol=tol,
-        iters=iters,
-        check=check,
-        max_state_bytes=budget if budget is not None else max_state_bytes,
-    )
-    if not result.converged:
-        raise FloatingPointError("CG failed original normal residual")
-    if refusals:
-        result = result._replace(reason="CG after direct refusal")
-    return Decision(
-        result, None, peak, tuple(refusals), 0, max(planned, result.state_bytes)
+    cap = budget if budget is not None else max_state_bytes
+    reason = "CG after direct refusal" if refusals else "explicit method"
+    out = _iterate(a, b, policy, "cg", cap, reason)
+    return out._replace(
+        peak_gram_bytes=peak,
+        refusals=tuple(refusals),
+        peak_planned_bytes=max(out.peak_planned_bytes, planned),
     )

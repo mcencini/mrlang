@@ -722,8 +722,8 @@ prioritizes smaller Gram storage. The faster factor precision varied.
 `mr.LeastSquares(A, b, damp)` describes a fixed complex64 CPU objective.
 Positive damping gives a unique minimizer. Each call to `mr.solve` checks
 the current inputs, so changing a mask can change the selected method.
-There is no differentiation through this interface. Use the existing
-`least_squares` API for implicit data derivatives or undamped objectives.
+Use `implicit=True` to differentiate the converged solution in the data.
+Use the existing `least_squares` API for undamped objectives.
 
 ```python
 problem = mr.LeastSquares(A, b, damp=0.1)
@@ -788,3 +788,49 @@ rotating rounds after warmup. These timings depend on host load.
 | 0.005 | automatic | direct double | 1024 | 2818048 | 2.42e-7 | 18.9 |
 | 0.005 | 1 MiB | direct double | 210 | 1046784 | 2.42e-7 | 22.1 |
 | 0.005 | 400 KiB | CG, 40 steps | — | 393216 | 2.99e-5 | 160.0 |
+
+### Planning the gradient
+
+With `implicit=True`, the derivative with respect to the acquisition data
+is the linear map J = (Aᴴ A + d² I)⁻¹ Aᴴ. A tangent requires J db and a
+reverse product requires Jᴴ g. This differentiates the unique minimizer
+for fixed A and positive d. It excludes derivatives in A or d and the
+steps of a truncated solver. Each product must meet the relative normal
+residual target for its own right side. The selected method is retained
+through higher derivatives. Changed encoding tensors invalidate backward.
+Use PyTorch autograd or forward AD. The existing restriction on torch.func
+transforms still applies.
+
+The planner compares the larger of the two solver states to the budget
+before solving. The two solves run at different times. The estimate
+excludes other tensors retained by the surrounding autograd graph.
+The original solver limit remains in effect when backward runs outside
+the original memory context. A tighter context can reduce tile sizes
+or cause a memory error.
+
+For direct SENSE, the forward solve and tangents can use either factor
+precision. The adjoint uses double factors to project the solution.
+An explicit single precision pin is therefore incompatible with
+`implicit=True`. Inspect `tile` for the primal and `adjoint_tile` for
+the planned adjoint batch size. A zero primal can still have a nonzero
+derivative. The reverse estimate counts four coil arrays and two images,
+including grouped inputs and maps and the full grid before the FFT.
+The reverse panel uses the double formula above with vector term
+16 (2 R + 6 C).
+
+If ordinary CG exceeds the budget or the user requests memory priority,
+both CG recurrences can use the smaller grid. For the wide orientation,
+compute Aᴴ (A Aᴴ + d² I)⁻¹ b, then check the original normal equation
+after projection. For short and long vector sizes S and L, this costs
+max(4 S + L, 3 L + S) modeled bytes. The second term accounts for the
+output and residual check. An ill-conditioned projection can fail the
+check even when the small recurrence appears to converge.
+
+In the 64×64 example above with d = 1, differentiate the squared image
+norm with respect to the data. At 2 MiB the direct plan used 905 single
+blocks per forward tile and 404 double blocks per reverse tile. At 1 MiB
+ordinary paired CG would need 1056 KiB. Smaller-grid CG used 800 KiB in
+the model and its gradient differed from the uncapped direct result by
+1.52e-5 in relative norm. Independent complex128 tests cover weighted
+Cartesian DFTs, rectangular matrices, forward and reverse products, both
+mixed orders and Hessian-vector products.

@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import math
 import weakref
+from functools import partial
 from typing import NamedTuple
 
 import torch
@@ -79,8 +80,8 @@ class _DataSolution(torch.autograd.Function):
     """Derivative of the unique damped minimizer for a fixed encoding."""
 
     @staticmethod
-    def forward(ctx, b, x, a, options, *weights):
-        ctx.a, ctx.options = a, options
+    def forward(ctx, b, x, a, solve, *weights):
+        ctx.a, ctx.solve = a, solve
         ctx.bindings = _bindings(a)
         ctx.save_for_backward(*weights)
         return x.view_as(x)
@@ -91,12 +92,12 @@ class _DataSolution(torch.autograd.Function):
         weights = ctx.saved_tensors
         _check_bindings(ctx.a, ctx.bindings)
         # A (Aᴴ A + d² I)⁻¹ = (A Aᴴ + d² I)⁻¹ A.
-        grad = least_squares(ctx.a.H, g, **ctx.options).x
+        grad = ctx.solve(ctx.a.H, g).x
         return (grad, None, None, None, *(None for _ in weights))
 
     @staticmethod
     def jvp(ctx, db, *_):
-        return least_squares(ctx.a, db, **ctx.options).x
+        return ctx.solve(ctx.a, db).x
 
 
 def _validate(a, b, implicit):
@@ -302,7 +303,8 @@ def least_squares(
         if not result.converged:
             raise RuntimeError("implicit least-squares solve did not converge")
         if tracked(b):
-            options = dict(
+            replay = partial(
+                least_squares,
                 method=method,
                 damp=damp,
                 tol=tol,
@@ -311,7 +313,7 @@ def least_squares(
                 max_state_bytes=max_state_bytes,
                 implicit=True,
             )
-            x = _DataSolution.apply(b, result.x, a, options, *weights)
+            x = _DataSolution.apply(b, result.x, a, replay, *weights)
             return result._replace(x=x)
     return result
 
@@ -675,6 +677,14 @@ def _normal_solve(
                 reason += " in Fourier coordinates"
             if output_fft is not None:
                 reason += " after undoing the output FFT"
+        elif dual and method == "cg":
+            # Keep the recurrence on the smaller side of a wide encoding.
+            # Use A.H (A A.H + lam I)^-1 b and check the original system.
+            # Release the large stopping-scale vector before allocating CG.
+            rhs = b.clone(memory_format=torch.contiguous_format)
+            y, steps = _cg(a.H, rhs, lam, tol, iters, check)
+            x = a.H(y)
+            del y
         elif dual:
             y, _, reason = _shifted._direct(a.H, b, lam, tol, *reduction)
             x = a.H(y)
@@ -686,7 +696,11 @@ def _normal_solve(
             x, steps = _cg(a, rhs, lam, tol, iters, check)
         del rhs
         r = a(x) - b
-        g = a.H(r) + lam * x
+        if dual and method == "cg":
+            # Keep x, A.H(r) and g, without another scaled copy of x.
+            g = torch.add(a.H(r), x, alpha=lam)
+        else:
+            g = a.H(r) + lam * x
         residual = float(torch.linalg.vector_norm(r, dtype=torch.complex128))
         normal = float(torch.linalg.vector_norm(g, dtype=torch.complex128))
         if not math.isfinite(residual) or not math.isfinite(normal):
