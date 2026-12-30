@@ -17,6 +17,7 @@ class _Settings(NamedTuple):
     iters: int
     storage: torch.dtype | None
     map_policy: str
+    precond: str | LinearOperator | None
 
 
 def _fft(x, inverse=False):
@@ -56,6 +57,7 @@ class _Implicit(torch.autograd.Function):
                 settings.iters,
                 rhs=source.detach(),
                 map_policy=settings.map_policy,
+                precond=settings.precond,
             ).x
         # Saving the output preserves its implicit edge for higher orders.
         ctx.save_for_backward(maps, source, mask, x)
@@ -131,10 +133,12 @@ def detach(problem):
     return fixed, (maps, problem.data, storage)
 
 
-def bind(out, trainable, mask, shift, accuracy, image_accuracy, iters, map_policy):
+def bind(
+    out, trainable, mask, shift, accuracy, image_accuracy, iters, map_policy, precond
+):
     maps, data, storage = trainable
     settings = _Settings(
-        shift, min(accuracy, 1e-10), image_accuracy, iters, storage, map_policy
+        shift, min(accuracy, 1e-10), image_accuracy, iters, storage, map_policy, precond
     )
     x = _Implicit.apply(maps, data, mask, settings, out.x)
     return out._replace(x=x)

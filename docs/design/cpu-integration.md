@@ -27,8 +27,9 @@ tracks the full requirements, including deployment targets beyond CPU.
 - [ ] [Scheduling](https://github.com/mcencini/mrlang/issues/412).
   Reconcile the full planner trace with actual device observations after
   independent campaign review. CPU trace checks alone do not establish S1.
-- [ ] Exercise trainable encodings, adaptive arithmetic, precision-aware
-  setup and preconditioning together. Record unsupported combinations.
+- [x] Exercise [trainable Cartesian coil maps](adaptive-cg.md#joint-training-policy),
+  adaptive arithmetic, precision-aware setup and preconditioning together.
+  Record unsupported combinations.
 - [ ] Extend stencil deployment beyond the CPU compiler path and check
   access certificates through later lowering stages.
 
