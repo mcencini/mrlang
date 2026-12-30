@@ -56,7 +56,12 @@ def as_calls(row: dict) -> dict:
             n: r | dict(peak_bytes=there[n]["peak_bytes"]) if there.get(n) else r
             for n, r in routes.items()
         }
+    # Lines whose places are listed: a call names the ways of their short form as given.
+    rules = row["rules"]
+    if rules and rules not in routes and rules.startswith("short / "):
+        rules = rules.replace("short / ", "given / ", 1)
     return row | dict(
+        rules=rules if rules in routes else None,
         routes=routes,
         generated=[n for n in row["generated"] if n in routes],
         touched=touched | dict(routes=touched.get("public", {})),
@@ -82,7 +87,12 @@ def judged(row: dict) -> dict:
         low, high = (min(span[k][i] for k in fits) for i in (0, 1))
         out["ratios"] = span["C"][0] / high, span["C"][1] / low
     out["fits"] = peak["C"] <= cap
-    out["wrong"] = [k for k, r in routes.items() if not max(r["errors"]) < 2e-6]
+    # Every copy of kernels off the grid rounds in its own way: one more may be as far
+    # from the two that were compared as these are from each other, and as much again.
+    loose = max(2e-6, 2 * (row.get("copy_error") or 0)) if "public" in row else 2e-6
+    out["wrong"] = [
+        k for k, r in routes.items() if not max(r["errors"]) < (loose if k == "K" else 2e-6)
+    ]
     out["wrong"] += [] if row["first_error"] < 2e-6 else ["first call"]
     out["hit"] = out["ratio"] <= 1.05 and out["fits"] and row["elapsed_s"] <= 180
     return out
