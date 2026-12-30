@@ -176,6 +176,36 @@ def _neo_hookean(f, df, lam, mu, eye):
     return energy, stress, tangent
 
 
+def _supports(load, prescribed, values, springs, return_reaction):
+    from ._elasticity import _spring_fields
+    from ._grid_equilibrium import constraints
+
+    if return_reaction:
+        if prescribed is None:
+            raise ValueError("support reactions require prescribed components")
+        if not bool(_AllValid.apply(torch.isfinite(load))):
+            raise ValueError("support reactions require a finite load everywhere")
+    if prescribed is None and values is None:
+        free = torch.ones_like(load, dtype=torch.bool)
+        lift = torch.zeros_like(load)
+        return free, lift, () if springs is None else _spring_fields(load, springs)
+    free, lift = constraints(load, prescribed, values)
+    if springs is None:
+        return free, lift, ()
+    rate, anchor = _spring_fields(load, springs)
+    # Exclude fixed rates before any products, including in the tangent.
+    return free, lift, (torch.where(free, rate, 0), torch.where(free, anchor, 0))
+
+
+def _with_reaction(
+    grid, u, load, stiffness, shift, eigenstrain, prescribed, values, springs
+):
+    from ._elasticity import _reaction
+
+    _, force, _ = anisotropic_stvk(grid, u, stiffness, eigenstrain=eigenstrain)
+    return u, _reaction(force + (shift * u - load), prescribed, values, springs)
+
+
 def anisotropic_stvk_steps(
     grid: GridDifferences,
     load: torch.Tensor,
@@ -189,16 +219,19 @@ def anisotropic_stvk_steps(
     prescribed: torch.Tensor | None = None,
     values: torch.Tensor | None = None,
     checkpoint_every: int | None = None,
-) -> torch.Tensor:
+    springs: tuple[torch.Tensor, torch.Tensor] | None = None,
+    return_reaction: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Differentiate fixed Newton steps on a shifted StVK energy under load.
 
     Solve for each correction from zero with exactly cg_iters CG steps on
     the free components. Supply positive definite shifted tangents. No line
     search, stability check or convergence test is performed. Checkpointing
     recomputes inner CG segments and requires unchanged inputs.
+    Optional springs=(rate, anchor) add a distributed quadratic energy.
+    With return_reaction, also return support forces at the last iterate.
     """
     from ._cg_steps import _cg_solver, _check_steps
-    from ._grid_equilibrium import constraints
     from ._solvers import _dot
 
     _check_steps(iters, None)
@@ -229,10 +262,8 @@ def anisotropic_stvk_steps(
     ):
         raise ValueError("x0 must match the load")
     u = torch.zeros_like(load) if x0 is None else x0
-    if prescribed is None and values is None:
-        free, lift = torch.ones_like(load, dtype=torch.bool), 0
-    else:
-        free, lift = constraints(load, prescribed, values)
+    free, lift, support = _supports(load, prescribed, values, springs, return_reaction)
+    if prescribed is not None:
         u = torch.where(free, u, lift)
 
     def correction(point):
@@ -245,10 +276,15 @@ def anisotropic_stvk_steps(
                 direction=torch.where(free, p, 0),
                 eigenstrain=eigenstrain,
             )
+            if support:
+                tangent = tangent + support[0] * p
             return torch.where(free, tangent + shift * p, 0)
 
         _, force, _ = anisotropic_stvk(grid, point, stiffness, eigenstrain=eigenstrain)
         rhs = torch.where(free, load - force - shift * point, 0)
+        if support:
+            rate, anchor = support
+            rhs = rhs + rate * (anchor - point)
         solve = _cg_solver(apply, lambda r: (r, _dot(r, r)), cg_iters, checkpoint_every)
         return solve(rhs, None)
 
@@ -256,4 +292,8 @@ def anisotropic_stvk_steps(
         u = torch.where(free, u + correction(u), lift)
         if not bool(torch.isfinite(u).all()):
             raise ArithmeticError("nonfinite Newton iterate")
+    if return_reaction:
+        return _with_reaction(
+            grid, u, load, stiffness, shift, eigenstrain, prescribed, values, springs
+        )
     return u

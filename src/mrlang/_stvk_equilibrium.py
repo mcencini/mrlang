@@ -8,8 +8,14 @@ import torch
 from ._cg_steps import _check_steps
 from ._differences import _spacing
 from ._elasticity import _check_eigenstrain, _dominant
-from ._finite_strain import _anisotropic_material, _green, anisotropic_stvk
-from ._grid_equilibrium import _solve, check, constraints
+from ._finite_strain import (
+    _anisotropic_material,
+    _green,
+    _supports,
+    _with_reaction,
+    anisotropic_stvk,
+)
+from ._grid_equilibrium import _solve, check
 from ._vector_differences import GridDifferences
 
 
@@ -38,7 +44,7 @@ class _Problem(NamedTuple):
         if not bool(shift > bound):
             raise ArithmeticError("cannot establish stable shifted StVK tangent")
 
-    def rhs(self, point, free, load, c, shift, h, rest, lift, *, checked=False):
+    def rhs(self, point, free, load, c, shift, h, rest, lift, *springs, checked=False):
         # Differentiating this mixed output at fixed free coordinates
         # includes both the lift's force and direct prescribed motion.
         grid = self.grid(h)
@@ -55,15 +61,21 @@ class _Problem(NamedTuple):
                 else None
             ),
         )
-        return torch.where(free, load - force - shift * u, lift)
+        residual = load - force - shift * u
+        if springs:
+            rate, anchor = springs
+            residual = residual + rate * (anchor - u)
+        return torch.where(free, residual, lift)
 
-    def solve(self, rhs, point, free, _load, c, shift, h, rest, _lift):
+    def solve(self, rhs, point, free, _load, c, shift, h, rest, _lift, *springs):
         """Apply the inverse of the shifted tangent on the free subspace."""
 
-        def tangent(grid, p, projection, u, stiffness, eigenstrain):
+        def tangent(grid, p, projection, u, stiffness, eigenstrain, *rates):
             _, _, out = anisotropic_stvk(
                 grid, u, stiffness, direction=p * projection, eigenstrain=eigenstrain
             )
+            if rates:
+                out = out + rates[0] * p
             return projection * out
 
         rhs = torch.where(free, rhs, 0)
@@ -76,7 +88,7 @@ class _Problem(NamedTuple):
         return _solve(
             self.grid(h),
             rhs,
-            (free.to(point.dtype), point, c, rest),
+            (free.to(point.dtype), point, c, rest, *springs[:1]),
             tangent,
             shift,
             self.cg_iters,
@@ -93,7 +105,7 @@ def _norm(x):
 class _Root(torch.autograd.Function):
     @staticmethod
     def forward(problem, free, start, *params):
-        load, _, _, _, _, lift = params
+        load, _, _, _, _, lift, *_ = params
         point = torch.where(free, start, lift)
         scale = _norm(torch.where(free, load, 0))
         # A nonzero lift or eigenstrain can drive the system with zero load.
@@ -149,13 +161,17 @@ def anisotropic_stvk_equilibrium(
     eigenstrain=None,
     prescribed=None,
     values=None,
+    springs=None,
+    return_reaction=False,
 ):
     """Solve a stable shifted finite-strain equilibrium on a real CPU grid.
 
     Newton and linear solve counts are caps. Check the free residual,
     including at the final point, and the shifted tangent at every iterate.
     Derivatives describe the local solution branch. The starting field
-    selects a branch but receives no derivative.
+    selects a branch but receives no derivative. Optional springs=(rate,
+    anchor) add componentwise restoring forces. With return_reaction, also
+    return support forces at prescribed components.
     """
     check(load, shift, iters, tol, real=True)
     _check_steps(cg_iters, None)
@@ -173,9 +189,13 @@ def anisotropic_stvk_equilibrium(
     if eigenstrain is None:
         eigenstrain = load.new_zeros((len(grid.pairs), *load.shape[1:]))
     _check_eigenstrain(grid, load, eigenstrain)
-    if prescribed is None and values is None:
-        free, lift = torch.ones_like(load, dtype=torch.bool), torch.zeros_like(load)
-    else:
-        free, lift = constraints(load, prescribed, values)
+    free, lift, support = _supports(load, prescribed, values, springs, return_reaction)
     problem = _Problem(grid.axes, grid.boundary, grid.scheme, iters, cg_iters, tol)
-    return _Root.apply(problem, free, x0, load, stiffness, shift, h, eigenstrain, lift)
+    u = _Root.apply(
+        problem, free, x0, load, stiffness, shift, h, eigenstrain, lift, *support
+    )
+    if return_reaction:
+        return _with_reaction(
+            grid, u, load, stiffness, shift, eigenstrain, prescribed, values, springs
+        )
+    return u
