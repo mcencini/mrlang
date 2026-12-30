@@ -1061,7 +1061,11 @@ def _taken(
             told.update(selected=PARTS, decision="memory")  # they can go in slabs
             return None
 
+    # A shot of a motion scan is timed as its scan runs it (``_ShotLines._as_called``).
+    as_called = op.__dict__.get("_as_called")
     case, among = (case_of(op), plan), ("ways", parts is not None)
+    if as_called is not None:
+        case = *case, "as called"
     if (name := _choices.remembered("passes", case, among, device)) is not None:
         found = None if name == PARTS else _way_of(op, device, name)
         # There may be less room than when it was timed.
@@ -1147,6 +1151,9 @@ def _taken(
         x = _choices.example(op.ishape, torch.complex64, device, beside)
         if x is None:
             return None
+        if as_called is not None and (run := as_called(x)) is not None:
+            names = (*fits, PARTS) if parts is not None else tuple(fits)
+            return {n: functools.partial(run, fits.get(n)) for n in names}
         given = {n: functools.partial(w._apply_native, x) for n, w in fits.items()}
         if parts is not None:
             given[PARTS] = lambda: _apply._run(parts[0], x)
@@ -1155,7 +1162,10 @@ def _taken(
             given = {n: functools.partial(run, x) for n, run in called.items()}
         return given
 
+    # The turn of the volume goes ahead of a shot on a card, so nobody waits for what
+    # the host does before the shot's own launches.
     how = {"held": held, "among": among, "told": told}
+    how["behind"] = as_called is not None
     name = _choices.pick("passes", case, costs, runs, device, **how)
     known = {n: _known_of(fits.get(n), held[n], costs[n]) for n in costs}
     told.update(selected=name, candidates=known)

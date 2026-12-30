@@ -444,9 +444,11 @@ _INNER: contextvars.ContextVar[list | None] = contextvars.ContextVar(
 )
 
 
-def _in_turns(ways: dict, close: list, device: torch.device, spent) -> tuple:
+def _in_turns(
+    ways: dict, close: list, device: torch.device, spent, behind: bool = False
+) -> tuple:
     """Milliseconds of each way in ``close`` that ran, and those that ran in turns, for
-    as long as ``spent()`` leaves patience."""
+    as long as ``spent()`` leaves patience.  ``behind``: calls in a queue alone."""
     took = {}
     if len(close) > MANY:  # one short look at each, and only those near the best again
         for n in close:
@@ -462,7 +464,8 @@ def _in_turns(ways: dict, close: list, device: torch.device, spent) -> tuple:
     timed: list = []
     for turn in range(3 if len(close) > 1 else 1):
         for n in close[: len(timed)] if turn else close:
-            again = 1e3 * _best(ways[n], device, least=5e-3, times=1, alone=True)
+            alone = not behind
+            again = 1e3 * _best(ways[n], device, least=5e-3, times=1, alone=alone)
             took[n] = min(again, took[n]) if turn else again
             _give_back(device)
             if not turn:
@@ -485,6 +488,7 @@ def pick(
     held: dict | None = None,
     among=None,
     told: dict | None = None,
+    behind: bool = False,
 ) -> str:
     """One of the names in ``costs`` (predicted seconds).
 
@@ -493,7 +497,9 @@ def pick(
     where the times are close.  ``stay``: the one predicted fastest is kept
     unless another takes less than its time by this part.  ``held``: the bytes
     each works in, where a leaner one is worth some time (``machines::taken``).
-    ``among``: as for ``remembered``.  ``told`` gets what decided, and the times."""
+    ``among``: as for ``remembered``.  ``told`` gets what decided, and the times.
+    ``behind``: it always runs behind other work on a card, whose queue hides what the
+    host does before a launch."""
     told = {} if told is None else told
 
     def fastest(times: dict) -> str:
@@ -527,7 +533,7 @@ def pick(
         return time.perf_counter() - begun - inner[0]
 
     try:
-        took, timed = _in_turns(ways, close, device, spent)
+        took, timed = _in_turns(ways, close, device, spent, behind)
     finally:
         _INNER.reset(before)
         if (outer := _INNER.get()) is not None:

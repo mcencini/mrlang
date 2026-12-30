@@ -643,6 +643,45 @@ def test_a_later_shot_is_held_to_its_own_memory(order, room, device, monkeypatch
     assert (way is not None) == (len(asked) == 1) == (room == 1000)
 
 
+def test_a_shot_is_timed_as_its_scan_runs_it(device, monkeypatch):
+    """From and to the arrays of the call: the lines of a shot are rows of every coil's,
+    where passes write in another way than into an array of their own.  On an A40 a
+    trial into such an array took passes 6 % slower than by hand in the whole call."""
+    monkeypatch.setattr(_rigid._ShotLines, "_by_compiler", lambda *_: None)
+    A = mr.ShotSense(maps(device), masks("random"), VOXEL).posed(*poses())
+    x = smooth().to(device)
+    want = A(x), A.H(A(x)), A.N(x)
+    monkeypatch.setattr(_choices, "remembered", lambda *_: None)
+    monkeypatch.setattr(_choices, "tries", lambda: True)
+    went, trials = [], []
+    through = _rigid._ShotLines._went
+
+    def spy(self, A, passes, x, out):
+        went.append((passes, x.data_ptr(), out.data_ptr(), out.stride()))
+        return through(self, A, passes, x, out)
+
+    def pick(what, case, costs, runs, *_, behind=False, **__):
+        assert behind and case[-1] == "as called"
+        went.clear()
+        for run in runs().values():
+            assert run()
+            assert run()  # over again: the call makes it anew behind the trial
+        trials.append(list(went))
+        return next(reversed(costs))
+
+    monkeypatch.setattr(_rigid._ShotLines, "_went", spy)
+    monkeypatch.setattr(_choices, "pick", pick)
+    A = mr.ShotSense(maps(device), masks("random"), VOXEL).posed(*poses())
+    y = A(x)
+    called = went[-1]
+    assert (y - want[0]).norm() < 1e-5 * want[0].norm()
+    assert trials and {of[3] for of in trials[0]} == {called[3]}  # not packed
+    assert called[3][0] > want[0].shape[-1]  # rows of all shots between two coils
+    for got, whole in ((A.H(y), want[1]), (A.N(x), want[2])):
+        assert (got - whole).norm() < 1e-5 * whole.norm()
+    assert len(trials) >= 3
+
+
 def test_only_the_kernel_of_one_coil_writes_a_shot_where_it_was_read(device):
     """With several coils the sum lies beside the image for kernels and passes alike, so
     no way is charged for it."""
