@@ -4,6 +4,7 @@ from copy import copy
 
 import torch
 
+from ._autograd import live
 from ._echoes import MultiEcho
 from ._gauss_newton_steps import _fit_penalty
 from ._least_squares import _aliases
@@ -179,7 +180,7 @@ def implicit_echo_fit(
 
     Supports unsmoothed MultiEcho and InversionMultiEcho, one complex64
     CPU fit, torch.autograd.forward_ad and mixed reverse products.
-    For reverse derivatives with a shared Cartesian Sense encoding,
+    For sensitivities with a shared Cartesian Sense encoding,
     pass encoding=mr.Sense(maps) and y of shape (echoes, coils, *spatial).
     The prediction then becomes encoding(model(x)). An optional fixed
     mask may select a regular product grid of at most four aliases,
@@ -213,7 +214,19 @@ def implicit_echo_fit(
         grid, normal = None, y.real.new_ones(())
     else:
         grid, normal = _normal(encoding)
-        y = encoding.H(y)
+        # Under no_grad a regular operator application only propagates
+        # input tangents. Use the live adjoint for a tangent of the maps
+        # too, then discard the temporary reverse graph.
+        if (
+            not torch.is_grad_enabled()
+            and torch.autograd.forward_ad._current_level >= 0
+            and live(encoding)
+        ):
+            with torch.enable_grad():
+                adjoint = encoding.H(y)
+            y = adjoint.clone()
+        else:
+            y = encoding.H(y)
     equation, params = _equation(model, grid)
     result = _Stationary.apply(
         equation,
