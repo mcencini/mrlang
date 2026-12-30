@@ -768,3 +768,36 @@ a complex128 Fourier reference. The CPU thread tests in
 `src/tests/test_call.py` and `src/tests/test_composed.py` exercise shared
 read-only plans with independent destinations. Concurrent mutation of
 shared weights requires separate synchronization.
+
+## CPU plan bindings
+
+[PassBindings.lean](../../verification/MriVerification/PassBindings.lean)
+checks an out-of-place call in a single absolute byte address space.
+Given live allocation ranges, every declared weight read has a covering
+owner, every input and output byte is in bounds, and output writes cannot
+overlap any declared read. The output layout admits only one logical
+index and lane per byte. Repeated and broadcast reads are allowed.
+The check uses bounding intervals, so it can reject interleaved views
+even when their individual elements are disjoint.
+
+With Lean 4.19 on PATH and CPU lines built, run from the repository root
+
+```sh
+PYTHONPATH=src python verification/diagnostics/check_pass_bindings.py
+```
+
+The diagnostic copies the actual 44-word factors sent to the native
+enumerator and gets allocation ranges separately from each returned
+plan's retained tensors. It checks every handle shares the same owners
+for that factor list. Lean checks the concrete bindings and rejects
+missing owners, a one-byte-short destination and output aliases with
+inputs or weights. Only the valid calls reach the native executor.
+The diagnostic compares the outputs across schedules and checks that
+the adjacent input stays unchanged.
+
+This covers direct Cartesian SENSE weights, masks and transforms in
+complex64 with FP32 or BF16 map components. The extraction of the
+descriptor fields and the liveness of the reported owners are trusted.
+Neither the native rewrite from factors to passes nor scratch accesses,
+thread synchronization or device execution are proved here. The proof
+and diagnostic add no checks to a production launch.

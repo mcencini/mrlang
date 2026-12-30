@@ -15,6 +15,7 @@ import MriVerification.PlanOwnership
 import MriVerification.CacheRelease
 import MriVerification.StreamLifetime
 import MriVerification.ViewBounds
+import MriVerification.PassBindings
 import MriVerification.BFloatPairs
 import MriVerification.ConcurrentAccess
 import MriVerification.SolverLastUse
@@ -285,3 +286,19 @@ import MriVerification.StencilShift
 /-- info: 'MriVerification.BFloatPairs.map_load' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms MriVerification.BFloatPairs.map_load
+
+/-- info: 'MriVerification.PassBindings.covered' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.PassBindings.covered
+
+/-- info: 'MriVerification.PassBindings.read_safe' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.PassBindings.read_safe
+
+/-- info: 'MriVerification.PassBindings.write_safe' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.PassBindings.write_safe
+
+/-- info: 'MriVerification.PassBindings.input_safe' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.PassBindings.input_safe
