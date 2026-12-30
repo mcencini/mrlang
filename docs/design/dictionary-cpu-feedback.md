@@ -6,7 +6,7 @@ labels after running FISTA with two scorers on the same compact dictionary.
 the selected label on a common image from a change in the image itself.
 
 With the rebuilt CPU formula module required by the native replay, run
-`taskset -c 3 python -m bench.dictionary_cpu_feedback` from the repository
+`MRLANG_WISDOM=0 taskset -c 3 python -m bench.dictionary_cpu_feedback` from the repository
 root with assertions enabled. It prints one JSON record per atom type.
 These results used d5961715, PyTorch 2.16.0+cpu and one Xeon 8573C thread.
 The six cases per type combine seeds 254 and 255 with clean, 40 dB and
@@ -14,6 +14,13 @@ The six cases per type combine seeds 254 and 255 with clean, 40 dB and
 The audit saves every projection input and output and constructs full
 400 × 576 reference score tables. Its memory use is specific to this
 small diagnostic.
+
+Pin the CPU planner when comparing counts. Replaying after the
+[compact tile reuse change](dictionary-cpu-reuse.md) at e1f8214e with
+`MRLANG_WISDOM=0` reproduced both JSON records byte for byte. With
+planner measurements enabled on the same revision, one run instead
+gave 825 real and 219 complex final differences. The conclusions below
+are unchanged. The counts are specific to these arithmetic paths.
 
 ## Replaying a common image
 
