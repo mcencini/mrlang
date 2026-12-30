@@ -103,7 +103,15 @@ def comparisons():
         lo, hi = spans[a]
         other_lo, other_hi = spans[b]
         disjoint = hi <= other_lo or other_hi <= lo
-        source.append(f"#guard separate {a} {b} == {str(disjoint).lower()}")
+        source.extend(
+            [
+                f"#guard separate {a} {b} == {str(disjoint).lower()}",
+                f"#guard compatible {a} {b} false false",
+                f"#guard compatible {a} {b} true false == {str(disjoint).lower()}",
+                f"#guard compatible {a} {b} false true == {str(disjoint).lower()}",
+                f"#guard compatible {a} {b} true true == {str(disjoint).lower()}",
+            ]
+        )
     return source, len(spans), len(pairs)
 
 
@@ -122,7 +130,7 @@ def compare():
         subprocess.run(["lean", probe], env=env, check=True)
     print(
         f"{count} CPU views, {pairs} span pairs and "
-        f"{5 * count + pairs} Lean guards passed"
+        f"{5 * (count + pairs)} Lean guards passed"
     )
 
 

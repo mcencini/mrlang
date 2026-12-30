@@ -654,3 +654,94 @@ assume copies retain their owners, all live handles count as roots,
 references keep stable storage, and the winner reports all required
 storage. Inputs, outputs, byte bounds within each view, external writes,
 asynchronous completion and device concurrency need separate arguments.
+
+## Release, byte access and concurrency
+
+Three independent questions govern a cached weight. Who keeps it alive?
+Which bytes may a command access? When may another command change those
+bytes? A strong reference answers only the first question.
+
+### Reference counting and cycle collection
+
+The [operator ownership rules](ownership.md) avoid a strong path back
+from a cached plan to the wrapper that holds the cache.
+[CacheRelease.lean](../../verification/MriVerification/CacheRelease.lean)
+counts external references and incoming strong edges, including duplicates.
+Weak references contribute zero. Once pending releases have finished:
+
+- Every object reachable from a root still has a positive count.
+- Given a rank increasing along each strong edge, every object with
+  positive count is reachable. Removing all roots then leaves all counts
+  zero, with no cycle collection required.
+- A two-object cycle can keep both counts positive with no external roots.
+  This explains why acyclicity is a premise.
+
+This assumes accurate counts and no resurrection. The ranks are proof
+obligations for the actual graph. The proof does not extract a graph
+from Python or specify when the allocator returns unused pages.
+The CPU tests in `src/tests/test_release.py` disable cyclic collection
+during their checks and inspect retained operators, plans and tensors.
+
+### Bounds and exclusive writes
+
+[ViewBounds.lean](../../verification/MriVerification/ViewBounds.lean)
+models nonempty tensors of arbitrary rank, including scalars, with
+nonnegative element strides. Strides are multiplied by element width
+before comparing byte addresses. The exclusive end is tight. Checking it
+against both storage capacity and the remaining address space bounds
+every byte of every logical element. For a retained launch, the storage
+of every such weight byte is also pinned by the owner of the view.
+
+The write check requires every nonsingleton axis to step beyond the entire
+inner span. It proves that distinct logical indices cannot write the same
+byte. Broadcast reads are legal. A transpose can fail the write check
+despite having distinct elements. The pairwise check likewise treats
+interleaved slices with overlapping bounding intervals conservatively.
+These checks are specifications for a verifier. No dispatch rule changes.
+
+[ConcurrentAccess.lean](../../verification/MriVerification/ConcurrentAccess.lean)
+allows two operations when one precedes the other, both only read, or
+their spans are disjoint. Given these checks and the stream ordering
+below, a byte shared by two simultaneously active operations has two
+readers. A write excludes overlap, even between differently typed views.
+The argument assumes complete access descriptions and distinct operations.
+It excludes atomic updates and reductions with their own synchronization.
+
+### Completion before reuse
+
+[StreamLifetime.lean](../../verification/MriVerification/StreamLifetime.lean)
+models ordered streams and waits on specific completion events. It covers
+two directions in `_nufft._Crossing.turns`. A reader waits for the slot
+fill to finish. A later fill waits for the previous reader to finish.
+The second wait matters even when the data has a live owner. The module
+includes a counterexample with only the first wait. For cyclic placement
+`slot = index % width`, adjacent reuse waits suffice for any positive
+width. Retirement requires completion of every outstanding use of an
+allocation, including users of other views.
+
+The model assumes FIFO completion, successful waits on the right event
+generation and complete reporting of users. One generation groups reads
+on one compute stream. The next implementation checks must connect those
+assumptions to actual emitted waits, including the native waits inside
+`runtime/cuda/lines/support.cu`, and to allocator reuse. CPU tests cannot
+establish GPU behavior or freedom from deadlock.
+
+### Reproducing the checks
+
+Use Lean 4.19.0, PyTorch and the CPU build as above. Run
+`python verification/diagnostics/check_view_bounds.py` to compare
+`_call.memref` with independently enumerated element addresses. The 2,185
+Lean guards cover 74 views in seven dtypes, 363 span pairs and all four
+read/write combinations. Capacities short by one byte are checked in
+the model only. Machine arithmetic inside generated kernels, negative
+strides, empty views and the native descriptor decoder remain outside
+this proof.
+
+With the #814 runtime, run
+`python verification/diagnostics/check_slab_ownership.py` with CPU lines
+enabled and disabled as described in that file. It checks cached slab
+owners and compares Cartesian SENSE results and input pullbacks against
+a complex128 Fourier reference. The CPU thread tests in
+`src/tests/test_call.py` and `src/tests/test_composed.py` exercise shared
+read-only plans with independent destinations. Concurrent mutation of
+shared weights requires separate synchronization.
