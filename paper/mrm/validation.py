@@ -66,10 +66,13 @@ def run(args) -> None:
     args.dir.mkdir(parents=True, exist_ok=True)
     seeds = [(args.first + i, False) for i in range(args.count)]
     seeds += [(args.first + args.count + i, True) for i in range(args.gradients)]
+    path = args.dir / "rows.jsonl"  # goes on behind the rows that are there
+    had = {r["seed"] for r in read(args.dir)} if path.exists() else set()
+    seeds = [s for s in seeds if s[0] not in had]
     context = multiprocessing.get_context("spawn")
     with (
         concurrent.futures.ProcessPoolExecutor(args.jobs, mp_context=context) as pool,
-        open(args.dir / "rows.jsonl", "w") as out,
+        open(path, "a") as out,
     ):
         for row in pool.map(one, *zip(*seeds, strict=True), chunksize=4):
             row["revision"] = args.revision
