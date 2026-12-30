@@ -1148,3 +1148,44 @@ the same disjoint, aligned, zero-offset allocations as the earlier check,
 of each worksharing iteration once. It does not check absolute pointer
 validity, the OpenMP implementation, numerical computations, translation
 to LLVM IR, optimization or machine code.
+
+## Addresses after LLVM IR translation
+
+[The LLVM 18 test](../../compiler/test/test_translated_certificate.py)
+sends all five CPU products above through `mlir-translate --mlir-to-llvmir`.
+Outlining an OpenMP region moves the kernel body into a worker function.
+A swapped capture can therefore redirect a load or store even if every
+stride stays the same.
+
+The test rebuilds each descriptor from the declared argument types.
+It matches the [wrapper and worker](../../compiler/test/product-llvm.ll.in)
+against the LLVM 18 form, including capture slots, descriptor reloads,
+the static scheduler's inclusive upper bound, the adjustment from
+worker-local to global iteration, serial loop edges and the barrier.
+It then extracts the worker's scalar GEP indices, checking the descriptor
+field, element type and alignment of each load and store. The check is
+deliberately sensitive to changes in the LLVM printer and outlining
+conventions. A new pattern requires review.
+
+A broadcast index originally written as `0 * 14` in the FP16 product
+becomes a literal zero. [LoweredAccess.translated](../../verification/MriVerification/LoweredAccess.lean)
+proves that this folding preserves the relative byte of every lane,
+including the wrapping arithmetic used in the index calculation.
+[The checked examples](../../verification/MriVerification/TranslatedProducts.lean)
+compare all five translations to the parallel access certificates.
+Lean rejects a changed BF16 row stride and a store redirected to the
+input. Ten further edits fail extraction, including a swapped capture,
+an omitted barrier, an extra load and a stronger alignment claim.
+
+```sh
+python -m pytest -q compiler/test/test_translated_certificate.py
+(cd verification && lake build MriVerification.TranslatedProducts)
+```
+
+This offline check trusts valid printed LLVM IR, the extractor, the
+64-bit ABI and the allocation and worksharing assumptions above. The
+Lean theorem covers scalar accesses to the user buffers. The wrapper's
+stack objects and control flow are checked structurally. The scope ends
+before runtime symbol substitution, optimization and machine code.
+Runtime scheduling, absolute pointer validity and numerical results
+remain separate obligations.

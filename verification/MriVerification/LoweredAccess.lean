@@ -87,4 +87,43 @@ theorem certified {l : Loop} {dims loads store} {p : Pointer} {it : Iter} {b : N
   obtain ⟨s, hs, rfl⟩ := List.mem_map.mp site
   exact ⟨s, hs, rfl, address safe (List.mem_cons.mp hs) (zero s hs) rfl inside lane⟩
 
+/-- LLVM translation folds the constant multiply in a broadcast axis.
+The GEP still includes a zero addend. Check its actual coefficient one. -/
+def folded (p : Pointer) : Pointer :=
+  { p with terms := p.terms.map fun t => if t.1 = .lit 0 then (.lit 0, 1) else t }
+
+private theorem folded_byte (p : Pointer) (it : Iter) (b : Nat) :
+    (folded p).byte it b = p.byte it b := by
+  suffices h : sum it (folded p).terms = sum it p.terms by
+    simp only [Pointer.byte, modular, h]
+    rfl
+  unfold folded
+  induction p.terms with
+  | nil => rfl
+  | cons t ts ih =>
+    obtain ⟨x, k⟩ := t
+    by_cases h : x = .lit 0
+    · simp [sum, h, Index.eval, ih]
+    · simp [sum, h, ih]
+
+def agreesIR (l : Loop) (dims : List Nat) (loads : List Pointer) (store : Pointer) :=
+  accepts l && decide (dims = l.dims ∧ loads = l.loads.map (folded ∘ expected) ∧
+    store = folded (expected l.store)) &&
+  (l.store :: l.loads).all fun s => s.view.start == 0
+
+/-- All translated scalar accesses, including folded broadcasts, still
+address the same relative bytes as the certified parallel program. -/
+theorem translated {l : Loop} {dims loads store} {p : Pointer} {it : Iter} {b : Nat}
+    (ok : agreesIR l dims loads store) (site : p ∈ store :: loads)
+    (inside : Inside dims it) (lane : b < p.width) :
+    ∃ s ∈ l.store :: l.loads, Access s.view (s.atIter it) b (p.byte it b) ∧
+      (p.byte it b).2 < s.capacity ∧ (p.byte it b).2 < 2^63 := by
+  simp only [agreesIR, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true,
+    beq_iff_eq] at ok
+  obtain ⟨⟨safe, rfl, rfl, rfl⟩, zero⟩ := ok
+  change p ∈ (l.store :: l.loads).map (folded ∘ expected) at site
+  obtain ⟨s, hs, rfl⟩ := List.mem_map.mp site
+  simp only [Function.comp_apply, folded_byte]
+  exact ⟨s, hs, address safe (List.mem_cons.mp hs) (zero s hs) rfl inside lane⟩
+
 end MriVerification.LoweredAccess
