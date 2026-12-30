@@ -142,10 +142,16 @@ class Noisy:
             self._factor = _factor(coils, shape[axis], data)
         self._scale, self._step, self._by = None, (0, 0, 0), 1.0
         std = (
-            std.detach() if isinstance(std, torch.Tensor) else torch.tensor(float(std))
+            std.detach()
+            if isinstance(std, torch.Tensor)
+            else torch.tensor(float(std), dtype=torch.float64)
         )
         if std.is_complex() or not bool(((std >= 0) & std.isfinite()).all()):
             raise ValueError("std: real numbers, none below zero")
+        if std.dtype != torch.float32:
+            std = std.to(torch.float32)
+            if not bool(std.isfinite().all()):
+                raise ValueError("std: must be finite in float32")
         if std.numel() == 1:
             self._by = float(std)
             return
@@ -292,7 +298,10 @@ def _factor(coils: torch.Tensor, C: int, data: torch.Tensor) -> torch.Tensor:
     L, failed = torch.linalg.cholesky_ex((psi + psi.mH) / 2)
     if int(failed):
         raise ValueError("coils: a covariance has no eigenvalue at or below zero")
-    return torch.view_as_real(L.to(torch.complex64)).contiguous().to(data.device)
+    L = L.to(torch.complex64)
+    if not bool(L.isfinite().all()):
+        raise ValueError("coils: factor must be finite in complex64")
+    return torch.view_as_real(L).contiguous().to(data.device)
 
 
 @dataclasses.dataclass

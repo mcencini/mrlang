@@ -1598,3 +1598,39 @@ def test_covariance_of_lazy_conjugate_outputs(device, way, space):
     )
     if way == "gradients":
         torch.testing.assert_close(got.maps, torch.full_like(got.maps, 0.04))
+
+
+@pytest.mark.parametrize("kind", [torch.float32, torch.complex64])
+@pytest.mark.parametrize("axis", [0, 1, 2])
+def test_noise_native_range(device, kind, axis):
+    data = torch.zeros(2, 2, 2, dtype=kind, device=device)
+    for value in (1e40, 1e100):
+        for std in (
+            torch.tensor(value, dtype=torch.float64, device=device),
+            torch.full((2, 1, 2), value, dtype=torch.float64, device=device),
+        ):
+            with pytest.raises(ValueError, match="finite in float32"):
+                Noisy(data, std, axis=axis)
+    for value in (1e80, 1e100):
+        psi = torch.eye(2, dtype=torch.float64) * value
+        with pytest.raises(ValueError, match="factor must be finite"):
+            Noisy(data, coils=psi, axis=axis)
+    for value in (0.0, 0.125, 1e5):
+        std = torch.full((2, 1, 2), value, dtype=torch.float64, device=device)
+        psi = torch.eye(2, dtype=torch.float64) * 2
+        got = Noisy(data, std, psi, axis).draw(1, 2, 3)
+        want = Noisy(data, std.float(), psi.float(), axis).draw(1, 2, 3)
+        assert torch.equal(got, want)
+
+
+@pytest.mark.parametrize("default", [torch.float16, torch.float32, torch.float64])
+def test_python_noise_scale_uses_native_precision(default):
+    before = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(default)
+        data = torch.zeros(3, dtype=torch.float32)
+        assert Noisy(data, 1e5)._by == 1e5
+        with pytest.raises(ValueError, match="finite in float32"):
+            Noisy(data, 1e100)
+    finally:
+        torch.set_default_dtype(before)
