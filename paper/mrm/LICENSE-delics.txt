@@ -1,0 +1,47 @@
+delics.pack: a prepared copy of one public MR fingerprinting scan, for a benchmark. Temporary.
+
+Sources, both by Sophie Schauman, 2023, "BSD licenses (New and Simplified)", open access:
+- DeliCS Testing Data + DL Checkpoints - SPI-TGAS-MRF+GRE, doi:10.5281/zenodo.7703200
+  (test_case000: raw_mrf.npy, noise.npy)
+- DeliCS Preprocessed Data, doi:10.5281/zenodo.7734431
+  (shared: trajectory, density, temporal basis, dictionary)
+Paper: Schauman et al., Deep learning initialized compressed sensing (Deli-CS) in volumetric
+spatio-temporal subspace reconstruction, doi:10.1007/s10334-024-01222-2
+
+What was changed: the 2-minute part of the scan was selected; its 48 channels were whitened
+and compressed to 10 by ROVir; the first 10 samples of each readout were left out; the image
+was shifted by a phase in k-space; samples and density were rounded to half precision; the
+trajectory is stored as one spiral and its rotations; basis and dictionary were cut to 5
+coefficients. Made by paper/mrm/delics_recon.py of github.com/mcencini/mrlang.
+
+The records carry no licence file; below is that of the authors' code
+(github.com/SetsompopLab/deli-cs).
+
+BSD 3-Clause License
+
+Copyright (c) 2023, SetsompopLab
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its
+   contributors may be used to endorse or promote products derived from
+   this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
