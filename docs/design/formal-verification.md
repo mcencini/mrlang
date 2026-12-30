@@ -1102,3 +1102,49 @@ allocations with the stated capacities. The result ends before loop
 serialization, OpenMP and LLVM lowering. It does not cover dynamic
 views, external aliasing, numerical agreement or machine code. All
 checking is offline.
+
+## Addresses after CPU lowering
+
+[This compiler test](../../compiler/test/test_lowered_certificate.py)
+runs the same five static products through the last CPU MLIR pass,
+`--reconcile-unrealized-casts`. It checks the expanded argument ABI,
+descriptor field insertions and aligned pointer extractions. It recognizes
+one zero-based OpenMP worksharing loop around one or two serial loops,
+including signed comparisons, branch targets and unit increments.
+It reads every scalar LLVM dialect load and store, checking its element
+size against the corresponding `llvm.getelementptr`. Unknown operations
+or changes to this control-flow pattern fail extraction.
+
+The emitted indices are sums of induction variables or literals multiplied
+by constant strides. For the BF16 example the second weight lane reads
+element `6*i + 2*j + 1` at two bytes per element. The output writes
+element `3*i + j` at eight bytes per element. The extractor retains
+zero broadcast terms, storage identities and the order of the accesses.
+
+[LoweredProducts.lean](../../verification/MriVerification/LoweredProducts.lean)
+checks those extracted addresses against the earlier `ParallelProducts`
+certificates. [LoweredAccess.certified](../../verification/MriVerification/LoweredAccess.lean)
+proves that each lane of each accepted access computes its original
+relative byte inside the allocation and below 2⁶³. The proof models
+unflagged i64 multiplication and addition modulo 2⁶⁴. It uses the original
+capacity bound to recover the exact natural-number byte offset.
+
+Three edits to emitted text fail the Lean comparison. They change the
+BF16 row stride from six to seven, redirect the store to the image input
+and omit the last inner iteration. The Python extractor also rejects
+an extra load, reversed branches, changed increments, extracting the
+allocation pointer instead of the aligned pointer, and a wrong GEP width.
+No edited code executes.
+
+```sh
+python -m pytest -q compiler/test/test_{parallel,lowered}_certificate.py
+(cd verification && lake build MriVerification.LoweredProducts)
+```
+
+This offline comparison trusts valid printed MLIR, the extractor and
+its interpretation of these loop patterns and modular sums. It assumes
+the same disjoint, aligned, zero-offset allocations as the earlier check,
+64-bit pointer indices, an eight-byte pair of f32 values, and execution
+of each worksharing iteration once. It does not check absolute pointer
+validity, the OpenMP implementation, numerical computations, translation
+to LLVM IR, optimization or machine code.

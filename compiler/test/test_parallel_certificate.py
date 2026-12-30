@@ -29,7 +29,7 @@ CASES = (
 )
 
 
-def lower(weights, domain, codomain, attrs):
+def lower(weights, domain, codomain, attrs, *, final=False):
     types = (weights, f"{domain}xcomplex<f32>", f"{codomain}xcomplex<f32>")
     w, x, y = (f"tensor<{t}>" for t in types)
     op = f"!mri.linop<{x} -> {y}>"
@@ -44,7 +44,9 @@ def lower(weights, domain, codomain, attrs):
   return
 }}
 """
-    stop = _compile._CPU.index("--convert-linalg-to-parallel-loops") + 1
+    stop = (
+        None if final else _compile._CPU.index("--convert-linalg-to-parallel-loops") + 1
+    )
     flags = ["--canonicalize", "--mri-lower-to-linalg", "--mri-share-places"]
     result = subprocess.run(
         [OPT, *flags, *_compile._FRONT, *_compile._CPU[:stop]],
