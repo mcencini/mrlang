@@ -489,3 +489,37 @@ lake exe cache get Mathlib.Data.Complex.Module \
 lake build
 lake env lean MriVerification.lean
 ```
+
+## Clamped stencil reads and the transpose (#173, #287)
+
+For one axis with extent `n`, forward evaluation at `j` reads
+`min(n - 1, max(0, j + delta))`. The transpose at `i` must sum over
+every `j` that reads `i`. For example, with extent five and displacement
+two, output coordinate four of the transpose needs inputs two through
+four. Reversing the displacement alone would miss two contributions.
+
+[StencilClamp.lean](../../verification/MriVerification/StencilClamp.lean)
+models `stencilStep`, `offsetIndex` and `clampPreimage` in
+[LowerToLinalg.cpp](../../compiler/lib/Dialect/MRI/LowerToLinalg.cpp).
+For positive extents with `2 * n < 2^wordSize` and arbitrary signed
+displacements, the forward index equals the mathematical specification.
+The half-open inverse range is ordered, lies in `[0, n]` and contains
+exactly the forward preimage. This covers singleton axes, both endpoints
+and empty preimages. The shift is clipped before negation. The unsigned
+comparison uses the sum modulo the word size's modulus. Even when an
+unselected speculative increment wraps, the selected upper bound fits.
+
+The index result concerns one logical axis. The complex conjugation
+and addition of duplicate contributions are separate obligations in
+`LocalEdges.lean`. These proofs assume valid buffer extents and index
+widths. They do not prove physical allocation, absence of races,
+floating-point error bounds or the translation from C++ to machine code.
+
+After `lake build` in `verification`, run
+`lake env python3 diagnostics/check_stencil_clamp.py`. This compares
+the executable Lean functions with singleton reach from the actual
+`LocalStencil.h` under UBSan, including offsets at both signed 64-bit
+limits and extents up to the positive limit. It never allocates the
+corresponding grid. The CPU lowering tests in
+`compiler/test/test_stencil_lowering.py` separately check small grids
+through the generated loops against the independent denotation.

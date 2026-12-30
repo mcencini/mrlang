@@ -14,6 +14,7 @@ import MriVerification.SolverLastUse
 import MriVerification.ScratchBounds
 import MriVerification.DictionaryRerank
 import MriVerification.LocalityMasks
+import MriVerification.StencilClamp
 
 -- Review trusted axioms explicitly in CI. The guarded commands also reject
 -- a changed assumption set (e.g. sorryAx); do not just grep for "sorry".
@@ -78,3 +79,35 @@ import MriVerification.LocalityMasks
 #print axioms MriVerification.gram_once_rewrite
 #print axioms MriVerification.upper_offset_bound
 #print axioms MriVerification.upper_offset_injective
+
+/-- info: 'MriVerification.StencilClamp.step_safe' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.StencilClamp.step_safe
+
+/-- info: 'MriVerification.StencilClamp.index_safe' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.StencilClamp.index_safe
+
+/-- info: 'MriVerification.StencilClamp.bits_eq_mod' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.StencilClamp.bits_eq_mod
+
+/-- info: 'MriVerification.StencilClamp.forward_eq' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.StencilClamp.forward_eq
+
+/-- info: 'MriVerification.StencilClamp.bounds_safe' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.StencilClamp.bounds_safe
+
+/-- info: 'MriVerification.StencilClamp.preimage' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.StencilClamp.preimage
+
+/-- info: 'MriVerification.StencilClamp.forward_safe' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.StencilClamp.forward_safe
+
+/-- info: 'MriVerification.StencilClamp.transpose' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.StencilClamp.transpose

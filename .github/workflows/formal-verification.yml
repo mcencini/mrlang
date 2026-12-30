@@ -4,12 +4,16 @@ on:
   pull_request:
     paths:
       - "verification/**"
+      - "compiler/include/mrlang/Dialect/MRI/LocalStencil.h"
+      - "compiler/test/local_stencil.cpp"
       - ".github/workflows/formal-verification.yml"
       - "docs/design/formal-verification.md"
   push:
     branches: [main]
     paths:
       - "verification/**"
+      - "compiler/include/mrlang/Dialect/MRI/LocalStencil.h"
+      - "compiler/test/local_stencil.cpp"
       - ".github/workflows/formal-verification.yml"
       - "docs/design/formal-verification.md"
 
@@ -65,3 +69,4 @@ jobs:
           lake build
           lake env lean MriVerification.lean
           lake env lean MriVerification/PlaceLanes.lean
+          lake env python3 diagnostics/check_stencil_clamp.py
