@@ -13,6 +13,7 @@ import MriVerification.LocalEdges
 import MriVerification.SolverLastUse
 import MriVerification.SolverOverlay
 import MriVerification.OverlayCapacity
+import MriVerification.SolverPanels
 import MriVerification.ScratchBounds
 import MriVerification.DictionaryRerank
 import MriVerification.LocalityMasks
