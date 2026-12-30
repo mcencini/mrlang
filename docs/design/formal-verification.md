@@ -1011,7 +1011,7 @@ including releasing after `Reduce` alone. By induction, checking each
 handoff suffices to retire every earlier use of the same bank, even
 when the stream changes repeatedly.
 
-The CPU probe runs three iterations of the actual `cg` loop through
+The CPU probe runs three iterations per path of the actual `cg` loop through
 `apply`, LINES dispatch and both variants of `Turn`. A recording backend
 and stand-in line kernel check slot identity, stream and `Ends` forwarding.
 Lean checks the resulting submission positions and both reuse edges.
@@ -1023,10 +1023,41 @@ c++ -std=c++17 -O1 -I ../runtime diagnostics/check_pass_ordering.cpp -o /tmp/che
 lake env lean /tmp/OrderingProbe.lean
 ```
 
-This covers the successful plain fused path with a single publishing
+The fused case covers the successful plain path with a single publishing
 launch, a non-null solution buffer and exclusive access to PQ. The CUDA
 backend passes its stream to `cudaMemsetAsync`, the line library via
 `queue()` and `k_pass`. We assume successful submission, actual use of
 the indicated stream, full visibility on completion and correct event
-generations. The probe exercises no driver, device kernels, fallback
-paths or parallel streams. Cross-stream examples are Lean checks only.
+generations. The probe exercises no driver, device kernels
+or parallel streams. Cross-stream examples are Lean checks only.
+
+## CG curvature fallback and scalar replacement
+
+[PassFallback.lean](../../verification/MriVerification/PassFallback.lean)
+covers two ways that a line kernel can leave work for a curvature pass.
+A kernel that declines fusion leaves the image product in `q`. An older
+kernel can include the diagonal shift and publish PQ while omitting the
+finite differences. In that case the solver clears PQ again. The proof
+requires the first launch to finish before that second clear. In both
+cases the replacement pass waits for `q` and the active clear. Reuse
+waits for both readers, including the final `Turn`.
+
+In `runtime/cuda/solvers.cu`, `k_near` and a non-adding `k_pass` use
+`keep` to replace one scalar part per block. Given the completed block
+log, the checker requires a permutation of all block indices and equal
+producer and reader widths within capacity. The proof establishes that
+the stores are distinct and in bounds. In any store order each reader's
+active slot contains precisely its replacement value, independent of
+the previous contents. Negative examples include a stale wait, missing
+second clear, duplicate and missing writes and excess reader width.
+
+The same CPU probe above exercises plain and stencil fallback, including
+an older kernel's provisional sum. It runs the native `Curvature` and
+`NearCurvature` bodies on a periodic 513-entry input and replays three
+block stores in reverse order. Both readers check the expected scalar,
+including the diagonal shift exactly once. The probe supplies the line
+kernel and records reader submissions. The block layout models a
+256-thread launch. The proof assumes successful completion, a correct
+log of those stores, exclusive bank access and the same visibility and
+stream contract as the fused path. It makes no claim about reduction
+roundoff, generated device instructions or GPU runtime behavior.

@@ -23,6 +23,7 @@ import MriVerification.PassIndirect
 import MriVerification.PassBlocks
 import MriVerification.PassAtomic
 import MriVerification.PassOrdering
+import MriVerification.PassFallback
 import MriVerification.BFloatPairs
 import MriVerification.ConcurrentAccess
 import MriVerification.SolverLastUse
@@ -433,3 +434,27 @@ import MriVerification.StencilShift
 /-- info: 'MriVerification.PassOrdering.retired' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms MriVerification.PassOrdering.retired
+
+/-- info: 'MriVerification.PassFallback.reset' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.PassFallback.reset
+
+/-- info: 'MriVerification.PassFallback.ready' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.PassFallback.ready
+
+/-- info: 'MriVerification.PassFallback.kept' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.PassFallback.kept
+
+/-- info: 'MriVerification.PassFallback.private_slots' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.PassFallback.private_slots
+
+/-- info: 'MriVerification.PassFallback.replaced' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.PassFallback.replaced
+
+/-- info: 'MriVerification.PassFallback.drained' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.PassFallback.drained
