@@ -3,6 +3,8 @@
 import heapq
 import math
 from dataclasses import dataclass
+from decimal import Context, Decimal, ROUND_CEILING, localcontext
+from sys import float_info
 
 import torch
 
@@ -305,6 +307,31 @@ def _collect(op, uses):
     return groups, factors
 
 
+def _bound_wide(groups, flags):
+    # Only for a rare range failure: keep the positive recurrence in a
+    # wider exponent range, rounding upward and never silently returning 0.
+    with localcontext(Context(prec=40, rounding=ROUND_CEILING)):
+        scale, error = Decimal(1), Decimal(0)
+        for i, g in enumerate(groups):
+            norm = Decimal.from_float(g.norm)
+            delta = (
+                Decimal.from_float(g.delta)
+                if i < len(flags) and flags[i]
+                else Decimal(0)
+            )
+            for _ in g.positions:
+                error = (norm + delta) * error + delta * scale
+                scale *= norm
+        found = float(error)
+        if not math.isfinite(float(scale)) or not math.isfinite(found):
+            raise ValueError("operator bound overflow")
+        if Decimal.from_float(found) < error:
+            found = math.nextafter(found, math.inf)
+        if not math.isfinite(found):
+            raise ValueError("operator bound overflow")
+        return found
+
+
 def _bound(groups, flags):
     # ||Q B - A C|| <= (||A|| + delta) ||B-C|| + delta ||C||.
     # Grouping equal factors is valid for this scalar majorant only.
@@ -312,10 +339,20 @@ def _bound(groups, flags):
     for i, g in enumerate(groups):
         delta = g.delta if i < len(flags) and flags[i] else 0.0
         for _ in g.positions:
-            error = (g.norm + delta) * error + delta * scale
-            scale *= g.norm
-            if not math.isfinite(scale) or not math.isfinite(error):
+            new_error = (g.norm + delta) * error + delta * scale
+            new_scale = scale * g.norm
+            if not math.isfinite(new_scale) or not math.isfinite(new_error):
                 raise ValueError("operator bound overflow")
+            # A later factor can amplify a positive intermediate that
+            # underflows. Re-evaluate the entire bound rather than losing it.
+            if (
+                new_scale < float_info.min and scale > 0 and g.norm > 0
+            ) or (
+                new_error < float_info.min
+                and ((error > 0 and g.norm + delta > 0) or (delta > 0 and scale > 0))
+            ):
+                return _bound_wide(groups, flags)
+            scale, error = new_scale, new_error
     return error
 
 
