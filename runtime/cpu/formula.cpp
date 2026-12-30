@@ -469,10 +469,10 @@ MRLANG_EXPORT int mrlang_cpu_sense_int8_pairs(
 /// One residue per Fourier axis. The first sampled frequency in ordinary
 /// FFT order determines the phase of each member of the alias group.
 /// As for pairs, out is a distinct zeroed image.
-MRLANG_EXPORT int mrlang_cpu_sense_int8_grid(
+static int sense_int8_grid(
     const int8_t *codes, const float *scales, const float *x, float *out,
     int64_t coils, int64_t height, int64_t width, int rows, int cols,
-    int first, int second) {
+    int first, int second, bool missing) {
   if (height < 1 || width < 1 || coils < 1 || rows < 1 || cols < 1 ||
       rows > 8 / cols || first < 0 || first >= rows || second < 0 ||
       second >= cols || height % rows || width % cols ||
@@ -509,13 +509,33 @@ MRLANG_EXPORT int mrlang_cpu_sense_int8_grid(
         im /= count;
         for (int k = 0; k < count; ++k) {
           const int64_t p = site + offset[k];
-          out[p] += ar[k] * re + ai[k] * im;
-          out[p + 1] += ar[k] * im - ai[k] * re;
+          // When the grid is omitted, apply I - P in the same phased
+          // coordinates before the adjoint. No extra coil image is needed.
+          const float u = missing ? ar[k] * x[p] - ai[k] * x[p + 1] - re : re;
+          const float v = missing ? ar[k] * x[p + 1] + ai[k] * x[p] - im : im;
+          out[p] += ar[k] * u + ai[k] * v;
+          out[p + 1] += ar[k] * v - ai[k] * u;
         }
       }
     }
   }
   return 1;
+}
+
+MRLANG_EXPORT int mrlang_cpu_sense_int8_grid(
+    const int8_t *codes, const float *scales, const float *x, float *out,
+    int64_t coils, int64_t height, int64_t width, int rows, int cols,
+    int first, int second) {
+  return sense_int8_grid(codes, scales, x, out, coils, height, width, rows, cols,
+                         first, second, false);
+}
+
+MRLANG_EXPORT int mrlang_cpu_sense_int8_missing(
+    const int8_t *codes, const float *scales, const float *x, float *out,
+    int64_t coils, int64_t height, int64_t width, int rows, int cols,
+    int first, int second) {
+  return sense_int8_grid(codes, scales, x, out, coils, height, width, rows, cols,
+                         first, second, true);
 }
 
 #ifdef __FLT16_MANT_DIG__

@@ -303,3 +303,69 @@ ten on the final row. Relative INT8 image changes stayed below
 Combined process peaks were 313,124 and 313,752 KiB. Timings on
 this shared CPU varied, especially on the last row. These figures
 apply only to the six admitted masks.
+
+## When the omitted samples form a product grid
+
+The same INT8 loop also applies when the **missing** frequencies
+form a complete product grid. Examples include keeping every line
+except each third one, or dropping one sample in every 2 × 3 cell.
+These masks usually have acquired samples in every row or column.
+A test of the acquired support alone would miss this structure.
+
+For a missing grid D, the coil-space projection is
+
+    Fᴴ (I − D) F = I − Fᴴ D F.
+
+In the phased coordinates of the previous section, form the same
+average w of zᵢⱼ xᵢⱼ over each group. Accumulate
+conj(zᵢⱼ) (zᵢⱼ xᵢⱼ − w) at each site. This avoids forming a second
+coil image or decoding the maps again. The phases use the offsets
+of the omitted sites. The Python check finds rows and columns with
+at least one hole, infers the candidate strides in ordinary FFT order
+and verifies every proposed omission. It uses two line projections
+and a strided view of the existing mask. No full inverted mask is
+retained. Incomplete grids, groups above eight and older modules
+without the new entry point keep the tensor FFT path. The original
+normal residual and replay estimate still use the acquired mask.
+
+### Matched CPU measurements
+
+Repeat the preceding benchmark with the following command and the
+rebuilt CPU formula module. Strides and offsets refer to the **omitted**
+samples in centered array coordinates. The problem uses eight coils,
+damping 0.5 and a 0.02 target. Both versions selected INT8 for all 13
+offsets. Each triple gives medians in ms for previous INT8, fused INT8
+and FP32, rotating order over three setups and twelve verified replays
+after warmup. Product counts matched within each row.
+
+```sh
+dir=$(mktemp -d)
+git show f3ab27c3:src/mrlang/_sense_storage.py > "$dir/original.py"
+PYTHONPATH=src:src/tests MRLANG_WISDOM=0 taskset -c 4 python src/tests/bench_sense_storage.py "$dir/original.py" --int8-missing
+```
+
+| Size | Strides | Offset | Setup | Replay | CG products |
+|---|---|---|---:|---:|---:|
+| 128² | 2 × 2 | 0,0 | 85.79 / 73.21 / 107.29 | 52.33 / 38.45 / 49.41 | 8 |
+| 128² | 2 × 2 | 0,1 | 117.53 / 85.52 / 104.82 | 62.05 / 46.78 / 64.38 | 8 |
+| 128² | 2 × 2 | 1,0 | 95.67 / 82.52 / 89.31 | 49.14 / 41.04 / 54.94 | 8 |
+| 128² | 2 × 2 | 1,1 | 75.93 / 73.78 / 75.15 | 49.17 / 37.79 / 49.64 | 7 |
+| 126² | 3 × 1 | 0,0 | 94.43 / 76.63 / 94.81 | 89.84 / 59.45 / 86.59 | 9 |
+| 126² | 3 × 1 | 1,0 | 128.24 / 106.82 / 133.51 | 66.32 / 47.41 / 72.37 | 9 |
+| 126² | 3 × 1 | 2,0 | 111.56 / 96.38 / 119.24 | 74.46 / 49.29 / 79.30 | 9 |
+| 126² | 2 × 3 | 0,0 | 121.92 / 103.26 / 117.01 | 76.82 / 51.74 / 77.79 | 8 |
+| 126² | 2 × 3 | 0,1 | 122.58 / 94.36 / 111.04 | 76.73 / 50.66 / 75.46 | 7 |
+| 126² | 2 × 3 | 0,2 | 123.25 / 105.71 / 123.85 | 106.82 / 80.30 / 112.24 | 7 |
+| 126² | 2 × 3 | 1,0 | 134.73 / 97.74 / 153.80 | 102.54 / 67.28 / 94.95 | 8 |
+| 126² | 2 × 3 | 1,1 | 154.66 / 110.39 / 134.09 | 65.25 / 45.01 / 71.22 | 7 |
+| 126² | 2 × 3 | 1,2 | 120.41 / 102.80 / 113.13 | 65.48 / 47.49 / 60.63 | 7 |
+
+On this shared CPU 4 run the fused path won 144 of 156 comparisons
+against the previous INT8 path and 142 against FP32. Relative image
+changes between INT8 implementations stayed below 1.52e-7.
+Original relative residuals were below 0.00236 for INT8 and 9.38e-6
+for FP32. Both INT8 paths retained 278,576 bytes at 128² and 269,940
+bytes at 126², versus 1,064,976 and 1,031,956 bytes for FP32.
+The combined process peak was 312,512 KiB. Results include setup
+and replay checks. Timing depends on host load, sampling and image
+content. This experiment covers only the specified product omissions.
