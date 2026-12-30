@@ -1769,3 +1769,38 @@ def test_linearity_odd_range(device, scale, step, mode):
     )
     found = uncertainty._diagnostic_odd(up, down, at, step)
     assert found == pytest.approx(expected, rel=3e-6, abs=1e-12)
+
+
+def test_scalar_gradient_variance_small_products(device):
+    y = Noisy(torch.zeros(1024, dtype=torch.float32, device=device))
+    weight = y.data.new_tensor(1e-23)
+    found = covariance(
+        lambda a: (a * weight).sum(), y, space=0, method="gradients", check=False
+    )
+    expected = (1024 * weight.double().square()).float()
+    assert expected > 0
+    torch.testing.assert_close(found.variance(0), expected, atol=0, rtol=0)
+
+
+def test_scalar_gradient_variance_rounds_after_all_sources(device):
+    a = Noisy(torch.zeros(1, dtype=torch.float32, device=device))
+    b = Noisy(torch.zeros_like(a.data))
+    weight = a.data.new_tensor(2e-23)
+    found = covariance(
+        lambda x, y: ((x + y) * weight).sum(),
+        a,
+        b,
+        space=0,
+        method="gradients",
+        check=False,
+    )
+    expected = (2 * weight.double().square()).float()
+    assert weight.square() == 0
+    assert expected > 0
+    torch.testing.assert_close(found.variance(0), expected, atol=0, rtol=0)
+
+
+def test_scalar_products_cancel_before_rounding(device):
+    a = torch.tensor([2e20, 2e20], dtype=torch.float32, device=device)
+    b = torch.tensor([2e20, -2e20], dtype=torch.float32, device=device)
+    assert uncertainty._total(a, b) == 0.0
