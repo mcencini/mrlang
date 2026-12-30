@@ -50,6 +50,26 @@ def check_mask(load, prescribed):
         raise ValueError("prescribed must be a boolean mask matching the load")
 
 
+def constraints(load, prescribed, values, active=None):
+    """Validate Dirichlet data and separate prescribed and free components."""
+    check_mask(load, prescribed)
+    if active is not None and not bool(_AllValid.apply(~prescribed | active)):
+        raise ValueError("prescribed must be a subset of active sites")
+    if (
+        not isinstance(values, torch.Tensor)
+        or values.dtype != load.dtype
+        or values.device != load.device
+        or values.layout != torch.strided
+        or values.shape != load.shape
+    ):
+        raise TypeError("Dirichlet values must match the load")
+    lift = torch.where(prescribed, values, 0)
+    if not bool(_AllValid.apply(torch.isfinite(lift))):
+        raise ValueError("need finite values at prescribed sites")
+    free = ~prescribed if active is None else active & ~prescribed
+    return free, lift
+
+
 def solve(
     grid,
     load,
@@ -70,21 +90,7 @@ def solve(
     part then belongs in lift_force only, never in the linear CG action.
     """
     if prescribed is not None or values is not None:
-        check_mask(load, prescribed)
-        if active is not None and not bool(_AllValid.apply(~prescribed | active)):
-            raise ValueError("prescribed must be a subset of active sites")
-        if (
-            not isinstance(values, torch.Tensor)
-            or values.dtype != load.dtype
-            or values.device != load.device
-            or values.layout != torch.strided
-            or values.shape != load.shape
-        ):
-            raise TypeError("Dirichlet values must match the load")
-        lift = torch.where(prescribed, values, 0)
-        if not bool(_AllValid.apply(torch.isfinite(lift))):
-            raise ValueError("need finite values at prescribed sites")
-        free = ~prescribed if active is None else active & ~prescribed
+        free, lift = constraints(load, prescribed, values, active)
         force = (
             action(grid, lift, *material) if lift_force is None else lift_force(lift)
         )

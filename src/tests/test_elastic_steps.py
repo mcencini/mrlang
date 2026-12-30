@@ -14,7 +14,7 @@ def grid(h):
     )
 
 
-def projected(load, c, h, start, shift, rest=None):
+def projected(load, c, h, start, shift, rest=None, fixed=None, values=None):
     # The Hessian of the full real strain energy is the stiffness matrix.
     def energy(u):
         return reference(grid(h), u, c)
@@ -29,19 +29,36 @@ def projected(load, c, h, start, shift, rest=None):
         load = load - offset
     n = load.numel()
     k = stiffness.reshape(n, n).cdouble() + shift * torch.eye(n, dtype=torch.complex128)
+    if fixed is not None:
+        # Eliminate the prescribed columns, keeping only the free rows.
+        rows = k[~fixed.flatten()]
+        load = load[~fixed] - rows[:, fixed.flatten()] @ values[fixed]
+        k = rows[:, ~fixed.flatten()]
+        start = start[~fixed]
     r = load.flatten() - k @ start.flatten()
     basis = torch.stack((r, k @ r), dim=1)
     delta = basis @ torch.linalg.solve(basis.mH @ k @ basis, basis.mH @ r)
     result = start + delta.view_as(load)
     # Distinguish this finite target from the equilibrium solution.
     assert (k @ result.flatten() - load.flatten()).norm() > 0.01
+    if fixed is not None:
+        result = torch.where(fixed, values, 0).masked_scatter(~fixed, result)
     return result
 
 
 @pytest.mark.usefixtures("compiler")
 @pytest.mark.parametrize("every", [None, 1])
-@pytest.mark.parametrize("kind", ["plain", "anisotropic", "isotropic"])
-def test_mixed_step_products(every, kind):
+@pytest.mark.parametrize(
+    "kind, pin",
+    [
+        ("plain", False),
+        ("anisotropic", False),
+        ("isotropic", False),
+        ("anisotropic", True),
+        ("isotropic", True),
+    ],
+)
+def test_mixed_step_products(every, kind, pin):
     gen = torch.Generator().manual_seed(294)
     b = torch.randn(2, 2, 3, generator=gen, dtype=torch.complex64)
     c = torch.tensor([2.0, 0.2, 0.15, 1.5, -0.1, 1.0])[:, None, None]
@@ -53,12 +70,23 @@ def test_mixed_step_products(every, kind):
         args += (c,)
     if kind != "plain":
         args += (torch.randn(3, 2, 3, generator=gen, dtype=b.dtype),)
+    fixed = None
+    if pin:
+        fixed = torch.zeros_like(b, dtype=torch.bool)
+        fixed[0, 0, :] = True
+        fixed[1, 1, 0] = True
+        d = torch.randn(b.shape, generator=gen, dtype=b.dtype)
+        b[fixed] = float("nan")
+        args[2][fixed] = float("nan")
+        d[~fixed] = float("nan")
+        args += (d,)
     directions = tuple(torch.randn(v.shape, dtype=v.dtype, generator=gen) for v in args)
 
     def products(inputs, dense):
         for v in inputs:
             v.requires_grad_()
         load, h, start, shift, *material = inputs
+        values = material.pop() if pin else None
         rest = material.pop() if kind != "plain" else None
         if dense:
             if kind == "isotropic":
@@ -68,7 +96,7 @@ def test_mixed_step_products(every, kind):
                 stiffness = torch.stack((d, lam, z, d, z, z + 2 * mu))
             else:
                 (stiffness,) = material
-            x = projected(load, stiffness, h, start, shift, rest)
+            x = projected(load, stiffness, h, start, shift, rest, fixed, values)
         else:
             solve = isotropic_steps if kind == "isotropic" else anisotropic_steps
             x = solve(
@@ -76,6 +104,8 @@ def test_mixed_step_products(every, kind):
                 load,
                 *material,
                 eigenstrain=rest,
+                prescribed=fixed,
+                values=values,
                 shift=shift,
                 iters=2,
                 x0=start,
@@ -136,3 +166,40 @@ def test_eigenstrain_source_forward_tangent():
         x, dx = torch.func.jvp(response, (e,), (e,))
     assert x.norm() > 0.01
     torch.testing.assert_close(dx, x, rtol=2e-5, atol=2e-6)
+
+
+@pytest.mark.usefixtures("compiler")
+def test_constrained_step_guards():
+    b = torch.ones(2, 2, 3, dtype=torch.complex64)
+    fixed = torch.ones_like(b, dtype=torch.bool)
+    opts = dict(shift=1.0, iters=1, prescribed=fixed, values=b)
+    geometry = grid(torch.ones(2))
+    c = torch.zeros(6)
+    with pytest.raises(ValueError, match="x0"):
+        anisotropic_steps(geometry, b, c, x0=b[0], **opts)
+    # No free residual remains. Returning the prescribed values alone
+    # would silently take fewer steps than requested.
+    with pytest.raises(ArithmeticError, match="residual"):
+        anisotropic_steps(geometry, b, c, **opts)
+
+
+@pytest.mark.usefixtures("compiler")
+def test_one_step_compatible_lift():
+    geometry = GridDifferences(
+        (0,), spacing=(1.0,), boundary=("clamp",), scheme="forward"
+    )
+    fixed = torch.tensor([[True, False]])
+    d = torch.tensor([[2.0**28, 0.0]], dtype=torch.complex64)
+    b = torch.tensor([[0.0, 1.0 + 0.5j]], dtype=d.dtype)
+    u = anisotropic_steps(
+        geometry,
+        b,
+        torch.tensor([2.0]),
+        shift=1.0,
+        iters=1,
+        prescribed=fixed,
+        values=d,
+        eigenstrain=-d,
+    )
+    torch.testing.assert_close(u[fixed], d[fixed], rtol=0, atol=0)
+    torch.testing.assert_close(u[~fixed], b[~fixed] / 3)
