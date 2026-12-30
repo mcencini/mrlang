@@ -152,6 +152,13 @@ unrolled networks (`mr.Unrolled`), or run to their fixed point (`mr.FixedPoint`,
 equilibrium). A solver of one's own is a `mr.ProximalBlock`. See `docs/design/solvers.md`; the
 differences from BART are listed in `docs/design/memory-and-streams.md`.
 
+To keep CG and delegate only its preconditioner on a fixed CPU system,
+use [`mr.cg_plan(A, b, lam=lam, iters=iters, precond="auto")`](../docs/design/auto-cg-probe.md#planning-a-single-cpu-cg-solve).
+Inspect `plan.reason` and pass `plan.normal` and `plan.precond` to
+`mr.cg` with the same right side, shift and iteration cap. The planner
+can choose Cartesian Jacobi, a direct NUFFT circulant with an existing
+scale estimate, or no preconditioner.
+
 For fixed complex64 CPU acquisition data, pass the samples directly to
 [least squares](../docs/design/least-squares.md). For example,
 
