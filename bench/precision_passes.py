@@ -1,0 +1,169 @@
+"""CPU development check of generated normal products with two map precisions.
+
+Only calls the general passes. Orders the runs in alternating pairs, excludes
+setup and validation from timing and checks both products against one target.
+Run in a fresh process with a fixed CPU affinity and the CPU lines library.
+"""
+
+import argparse
+import hashlib
+import json
+import math
+from pathlib import Path
+from statistics import median
+from time import perf_counter_ns
+
+import mrlang as mr
+import torch
+from mrlang import _composed, _runtime
+
+
+def reference(maps, mask, x):
+    def transform(v, fn):
+        dims = (-2, -1)
+        v = torch.fft.ifftshift(v, dim=dims)
+        return torch.fft.fftshift(fn(v, dim=dims, norm="ortho"), dim=dims)
+
+    coils = maps.cdouble()
+    y = transform(coils * x.cdouble(), torch.fft.fft2)
+    return (coils.conj() * transform(y * mask, torch.fft.ifft2)).sum(0)
+
+
+def prepare(maps, mask, storage, name):
+    op = mr.Sense(maps, mask=mask, storage=storage).N
+    ways = _composed.ways(op, maps.device, lacking=False)
+    if not ways:
+        raise RuntimeError("no generated CPU pass")
+    if name is None:
+        name = next(iter(ways))
+    if name not in ways:
+        raise RuntimeError(f"unavailable matched schedule {name}")
+    way = ways[name]
+    held = _composed._arrays(way._held, "cpu")
+    states = {
+        w.untyped_storage().data_ptr(): w.untyped_storage().nbytes() for w in held
+    }
+    weight = op._factors()[-1].weights
+    if weight.dtype != storage or weight.untyped_storage().data_ptr() not in states:
+        raise ValueError("the pass did not retain the requested map representation")
+    return way, name, sum(states.values()), 8 * way.work
+
+
+def compare(maps, mask, x, *, rounds, repeats, tolerance, budget):
+    target = reference(maps, mask, x)
+    packed = torch.view_as_real(maps).bfloat16()
+    rounded = reference(torch.view_as_complex(packed.float()), mask, x)
+    size = target.norm()
+    calls, metrics, samples = [], [], [[], []]
+    name = None
+    for dtype, expected in [(torch.complex64, target), (torch.bfloat16, rounded)]:
+        way, name, held, work = prepare(maps, mask, dtype, name)
+        out = torch.empty_like(x)
+        modeled = held + work + x.nbytes + out.nbytes
+        if modeled > budget:
+            raise MemoryError(f"pass needs {modeled} modeled bytes")
+        way._apply_native(x, out)
+        error = float((out - target).norm() / size)
+        arithmetic = float((out - expected).norm() / expected.norm())
+        if not (error <= tolerance and arithmetic <= 2e-5):
+            raise ArithmeticError(f"original {error:g}, stored {arithmetic:g}")
+        # Keep distinct output buffers. Compare the last call as well.
+        calls.append((way, out, out.clone()))
+        metrics.append(
+            dict(
+                storage=str(dtype),
+                held=held,
+                workspace=work,
+                modeled=modeled,
+                original=error,
+                stored=arithmetic,
+            )
+        )
+
+    for step in range(rounds):
+        for i in (0, 1) if step % 2 == 0 else (1, 0):
+            way, out, _ = calls[i]
+            start = perf_counter_ns()
+            for _ in range(repeats):
+                way._apply_native(x, out)
+            samples[i].append((perf_counter_ns() - start) / (1e6 * repeats))
+    for (_, out, first), row, times in zip(calls, metrics, samples, strict=True):
+        torch.testing.assert_close(out, first, atol=0, rtol=0)
+        row.update(ms=median(times), samples_ms=times)
+    return dict(
+        schedule=name,
+        results=metrics,
+        ratio=metrics[1]["ms"] / metrics[0]["ms"],
+        bf16_wins=sum(b < a for a, b in zip(*samples, strict=True)),
+    )
+
+
+def run(n, rounds, repeats, tolerance, budget):
+    if n < 4 or n % 2 or min(rounds, repeats, budget) < 1 or rounds % 2:
+        raise ValueError(
+            "need an even size >=4, positive even rounds, repeats and budget"
+        )
+    if not 0 < tolerance < 1:
+        raise ValueError("need a relative tolerance in (0,1)")
+    library = _runtime.cpu_lines()
+    if library is None:
+        raise RuntimeError("CPU lines library unavailable")
+    digest = hashlib.sha256(Path(library._name).read_bytes()).hexdigest()
+    rng = torch.Generator().manual_seed(254)
+    maps = torch.randn(8, n, n, generator=rng, dtype=torch.complex64)
+    x = torch.randn(n, n, generator=rng, dtype=torch.complex64)
+    j = torch.arange(n)
+    grid = (j[:, None] % 2 == 0) & (j % 2 == 1)
+    patterns = {
+        "lines": (j % 2 == 0).expand(n, n),
+        "grid": grid,
+        "complement": ~grid,
+        "irregular": torch.rand(n, n, generator=rng) < 0.4,
+    }
+    for kind, mask in patterns.items():
+        row = compare(
+            maps,
+            mask,
+            x,
+            rounds=rounds,
+            repeats=repeats,
+            tolerance=tolerance,
+            budget=budget,
+        )
+        yield dict(
+            kind=kind,
+            lines_sha256=digest,
+            torch_threads=torch.get_num_threads(),
+            n=n,
+            budget=budget,
+            tolerance=tolerance,
+            rounds=rounds,
+            repeats=repeats,
+            **row,
+        )
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--n", type=int, default=128)
+    parser.add_argument("--rounds", type=int, default=12)
+    parser.add_argument("--repeats", type=int, default=8)
+    parser.add_argument("--tolerance", type=float, default=0.005)
+    parser.add_argument("--budget", type=int, default=8 << 20)
+    parser.add_argument(
+        "--max-ratio",
+        type=float,
+        help="fail if any BF16/FP32 median ratio exceeds this value",
+    )
+    options = vars(parser.parse_args())
+    limit = options.pop("max_ratio")
+    if limit is not None and not (math.isfinite(limit) and limit > 0):
+        parser.error("--max-ratio must be positive and finite")
+    torch.set_num_threads(1)
+    missed = []
+    for result in run(**options):
+        if limit is not None and result["ratio"] > limit:
+            missed.append(result["kind"])
+        print(json.dumps(result, allow_nan=False), flush=True)
+    if missed:
+        raise SystemExit(f"BF16/FP32 ratio exceeded {limit} for {', '.join(missed)}")

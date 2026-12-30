@@ -378,3 +378,55 @@ bytes at 126², versus 1,064,976 and 1,031,956 bytes for FP32.
 The combined process peak was 312,512 KiB. Results include setup
 and replay checks. Timing depends on host load, sampling and image
 content. This experiment covers only the specified product omissions.
+
+## Precision in the general CPU passes
+
+[precision_passes.py](../../bench/precision_passes.py) checks one question
+independently of automatic scheduling. For a fixed generated Cartesian
+SENSE normal, does using BF16 pairs for coil maps retain the speed of
+FP32 components? Both execute in complex64. No precision-specific
+product kernel is called. No result from this probe selects a schedule.
+
+With the CPU lines library built and `PYTHONPATH=src`, pin the process to an
+available CPU. For example, on a host with CPU 3 available, run
+
+```sh
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 taskset -c 3 python bench/precision_passes.py \
+    --n 128 --rounds 12 --repeats 12 --budget 8388608 --tolerance 0.005 --max-ratio 1
+```
+
+The first enumerated general schedule for full-precision maps fixes the
+schedule name for both variants. A missing schedule or incorrect storage
+is an error. Each variant must meet the same relative image tolerance
+against a complex128 Fourier reference with the original maps, and a
+2e-5 tolerance against its own stored values. The modeled byte limit
+counts distinct retained tensor storage, input, output and reported
+workspace for one pass. It excludes planning, process overhead, library
+scratch and the reference arrays. The probe warms each pass, times
+repeated calls with a preallocated output, alternates which precision
+runs first and checks the final result again. JSON rows include the
+library digest and all samples. The optional maximum ratio compares the
+medians for each pattern and fails after printing all rows on any miss.
+
+Two runs on a shared CPU with eight coils, the settings above and seed
+254 gave these BF16 / FP32 median ratios. The larger case changes only
+`--n`. The library SHA-256 was
+`ab2da12d80d9c76a51e60a63bd7232fb093615e6f56431e57f78232f21b4a09f`.
+
+| Size | Pattern | Run 1 | Run 2 | Modeled KiB FP32 / BF16 |
+|---|---|---:|---:|---:|
+| 128² | Alternating lines | 1.139 | 1.166 | 1344 / 832 |
+| 128² | Grid | 1.099 | 1.037 | 1472 / 960 |
+| 128² | Grid complement | 1.057 | 1.096 | 1472 / 960 |
+| 128² | Irregular | 1.074 | 1.160 | 1472 / 960 |
+| 256² | Alternating lines | 1.112 | 1.332 | 5376 / 3328 |
+| 256² | Grid | 1.086 | 1.271 | 5888 / 3840 |
+| 256² | Grid complement | 1.135 | 1.142 | 5888 / 3840 |
+| 256² | Irregular | 1.071 | 1.204 | 5888 / 3840 |
+
+BF16 won 56 of 192 paired samples and missed parity in every row.
+Worst relative errors were below 0.00166 against original maps and
+1.80e-7 against stored values. Absolute times varied substantially
+between runs. These are development measurements of repeated general
+passes. Full solves, INT8 projection, comparison against specialized
+implementations and GPU qualification each need their own evidence.
