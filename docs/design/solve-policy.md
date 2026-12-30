@@ -44,3 +44,47 @@ and total peak RSS are outside that guarantee.
 Run `python -m pytest -q src/tests/test_solve_policy.py` with the CPU
 libraries. This checks fresh encodings, altered settings and weights,
 dense references, Jacobi and a convolution solve with data derivatives.
+
+## Keep the method fixed while tuning
+
+Use `mr.tune_solve(problem, method="cg")` to compare plain and Jacobi
+CG without attempting another solver. LSQR and LSMR have the same
+option. With `method="direct"`, only direct factor policies compete.
+Only CG and auto allow `try_toeplitz=True`. If no permitted choice
+succeeds, calibration raises. Ordinary `mr.solve` calls are unchanged.
+
+## Check the reconstruction before ranking by speed
+
+A small normal residual can coexist with large error in a weakly
+observed direction. When accurate independent reconstructions are
+available, require every trial to reproduce them.
+
+```python
+plan = mr.tune_solve(
+    problem, samples=[another], references=[ref_first, ref_another],
+    accuracy=1e-5, max_image_error=0.01, rounds=4,
+)
+for trial in plan.trials:
+    print(trial.method, trial.rejection,
+          [sample.relative_image_error for sample in trial.samples])
+```
+
+Supply one fixed, finite, nonzero complex64 or complex128 CPU image per
+acquisition, starting with the original. Each must solve the **same**
+problem, including damping, weights and normalization. A noise-free
+phantom generally does not solve a damped fit to noisy data. Use the
+relative L2 distance to the reference, evaluating the difference in
+complex128. All candidates still have to meet the original residual
+test. The calibration cost includes validation, while candidate timings
+exclude it. Reference images and temporary comparison storage are outside
+the solver-array budget. Neither the plan nor its export retains images.
+
+This empirical screen concerns only the supplied primal examples. It
+does not bound new images or gradients. In particular, keep checking the
+quantities of interest separately on independent data. In a one-thread
+CPU run on the [condition sweep](solver-acceptance.md#sensitivity-to-the-stopping-test)
+at condition 100,000 and damping 0.01, a 1% limit rejected the LSMR
+trial (3.11% image error despite passing the normal residual) and kept
+CG, LSQR and double direct. This ranking can vary by machine.
+`src/tests/test_solve_accuracy.py` reproduces the failure mode using
+two independent directions with singular values 1 and 0.001.
