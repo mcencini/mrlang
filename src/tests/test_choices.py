@@ -382,12 +382,20 @@ def test_what_a_processor_goes_over(monkeypatch):
 
 
 def test_close_ways_are_tried_and_remembered(tmp_path, monkeypatch):
-    import time
+    now = [0.0]  # a clock of its own: a busy machine may sleep longer than asked
 
+    def way(seconds):
+        def run():
+            now[0] += seconds
+
+        return run
+
+    clock = types.SimpleNamespace(perf_counter=lambda: now[0])
+    monkeypatch.setattr(_choices, "time", clock)
     monkeypatch.setenv("MRLANG_WISDOM", str(tmp_path / "w.json"))
     monkeypatch.setattr(_wisdom, "_ON", None)
     monkeypatch.setattr(_wisdom, "_KNOWN", None)
-    ways = {"a": lambda: time.sleep(4e-3), "b": lambda: time.sleep(1e-3)}
+    ways = {"a": way(4e-3), "b": way(1e-3)}
 
     def pick(costs, runs=lambda: ways, case=(1,)):
         return _choices.pick("test", case, costs, runs, HOST)

@@ -31,7 +31,8 @@ def dense(m, y, mask):
         e = mask.expand(h, w).reshape(1, -1, 1) * e
     e = e.reshape(-1, h * w)
     matrix = e.mH @ e + 0.25 * torch.eye(h * w, dtype=torch.complex128)
-    return torch.linalg.solve(matrix, e.mH @ y.cdouble().flatten()).reshape(h, w)
+    # Not `linalg.solve`: PyTorch 2.14 has its gradient over a jvp wrong.
+    return (torch.linalg.inv(matrix) @ (e.mH @ y.cdouble().flatten())).reshape(h, w)
 
 
 def solve(m, y, mask):
