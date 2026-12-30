@@ -1416,9 +1416,10 @@ def run(op: LinearOperator, x: torch.Tensor, run_whole, into=None, onto=None):
             take.whole = whole
             take.rows = lambda w: whole(w)[a:b]
 
-            split.cache[key] = _product(
-                [build(b - a, take) for build in split.builders]
-            )
+            made = _product([build(b - a, take) for build in split.builders])
+            if split.summed and c.slabs > 1:
+                made.__dict__["_added"] = True  # timed together with the sum
+            split.cache[key] = made
         return split.cache[key]
 
     out = None

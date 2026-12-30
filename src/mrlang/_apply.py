@@ -90,6 +90,14 @@ class Plan:
     launch: object = None  # its kernels, once they have run
 
 
+def _onto(launch, x: torch.Tensor, sum_: torch.Tensor | None) -> None:
+    """Runs ``launch`` for a trial, and adds what it makes to ``sum_`` where one is
+    given: in its last store if it can, or behind it."""
+    y = launch.run(x, sum_, False, sum_ is not None)
+    if sum_ is not None and y is not sum_:
+        sum_.add_(y)
+
+
 def _step(op: LinearOperator, device: torch.device, dtype: torch.dtype) -> Step | None:
     text, weights = form(
         op, device=device, dtype=dtype, defer_phases=device.type == "cuda"
@@ -102,15 +110,16 @@ def _step(op: LinearOperator, device: torch.device, dtype: torch.dtype) -> Step 
 
         def runs():
             out = math.prod(op.oshape) * dtype.itemsize
-            x = _choices.example(op.ishape, dtype, device, out)
+            x = _choices.example(op.ishape, dtype, device, (1 + added) * out)
             if x is None:
                 return None
+            sum_ = torch.zeros(op.oshape, dtype=dtype, device=device) if added else None
 
             def applied(fn, op=op, weights=weights):
                 held: list = []
                 plan = Plan([Step(op, fn, weights)], True)
                 launch = _launch(plan, device, dtype, held)
-                return lambda held=held: launch.run(x, None, False, False)
+                return lambda held=held: _onto(launch, x, sum_)
 
             found = {
                 name: applied(fn, weights=others.get(name, weights))
@@ -135,8 +144,11 @@ def _step(op: LinearOperator, device: torch.device, dtype: torch.dtype) -> Step 
         # Maps still to be made (``CoilKernels``) are none for a trial.
         later = any(hasattr(w, "make") and not isinstance(w, Spread) for w in weights)
         tried = None if later else runs
-        return _choices.kernel_of(op, text, tried, device, tuple(ways))
+        return _choices.kernel_of(op, text, tried, device, tuple(ways), added)
 
+    # One coil of several, whose image is added to those before it: some kernels do so
+    # as they store it, the others need a launch more, a quarter of their own time.
+    added = device.type == "cuda" and "_added" in op.__dict__
     double = dtype == torch.complex128
     fn = kernel(
         text,

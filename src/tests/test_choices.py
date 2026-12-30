@@ -1,6 +1,7 @@
 """The choice between ways to run an operator: counted, measured, remembered."""
 
 import collections
+import dataclasses
 import functools
 import json
 import math
@@ -292,6 +293,64 @@ def test_a_slab_is_the_same_kernel_as_the_whole(monkeypatch, covers):
         its, given = _linop.form(part, **how)
         assert its == text
         assert len(given) == len(weights) == 2
+
+
+def test_a_coil_of_several_is_timed_with_its_sum(monkeypatch):
+    """Maps made from kernels go a coil at a time.  The line kernels add a coil's image
+    as they store it, the library's transform needs a launch more: a trial of the coil
+    alone took one for the other, and A^H of 192^3 went from 5.2 to 6.7 ms."""
+    maps = torch.randn(3, 8, 8, 8, dtype=torch.complex64)
+    A = mr.Sense(maps, mask=torch.ones(8, 8, 8)).H
+    y = torch.randn(A.ishape, dtype=torch.complex64)
+    want, seen = A(y), []
+    chosen = _stream.choose(_stream.find_split(A), HOST)
+    alone = dataclasses.replace(chosen, slab=1, slabs=3)
+
+    def one(op, x, out=None, spend=False, add=False):
+        seen.append(op.__dict__.get("_added"))
+        return _apply._run(op, x, out=out, spend=spend, add=add)
+
+    A = mr.Sense(maps, mask=torch.ones(8, 8, 8)).H
+    monkeypatch.setattr(_stream, "choose", lambda *a, **k: alone)
+    got = _stream.run(A, y, one)
+    assert (got - want).norm() < 1e-6 * want.norm()
+    assert seen == [True] * 3
+
+
+@pytest.mark.parametrize("adds", [False, True])
+def test_a_trial_adds_as_the_call_does(adds):
+    """Whether the kernel can add or not, the array gets the image once a run."""
+    x, there = torch.ones(4), []
+
+    class Launch:
+        def run(self, x, out, spend, add):
+            there.append((out is not None, add))
+            return out.add_(x) if adds and add else x.clone()
+
+    sum_ = torch.zeros(4)
+    for times in (1, 2):
+        _apply._onto(Launch(), x, sum_)
+        assert torch.equal(sum_, times * x)
+    _apply._onto(Launch(), x, None)
+    assert there == [(True, True)] * 2 + [(False, False)]
+
+
+def test_a_sum_is_a_choice_of_its_own(tmp_path, monkeypatch):
+    """What was remembered of a coil alone does not decide for one that is added."""
+    monkeypatch.setenv("MRLANG_WISDOM", str(tmp_path / "w.json"))
+    monkeypatch.setattr(_wisdom, "_ON", None)
+    monkeypatch.setattr(_wisdom, "_KNOWN", None)
+    cases = []
+
+    def pick(what, case, *args, **kwargs):
+        cases.append(case)
+        return "plain"
+
+    monkeypatch.setattr(_choices, "pick", pick)
+    op = _product_of_lines((32, 32, 32), 1)
+    for added in (False, True):
+        _choices.kernel_of(op, "form", None, HOST, ("plain",), added)
+    assert cases[1] == (*cases[0], "added")
 
 
 def test_what_a_processor_goes_over(monkeypatch):
