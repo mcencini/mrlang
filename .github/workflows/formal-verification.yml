@@ -5,6 +5,7 @@ on:
     paths:
       - "verification/**"
       - "runtime/common/nufft_maps.h"
+      - "runtime/common/compose.h"
       - "runtime/cuda/lines/lines.cuh"
       - "compiler/include/mrlang/Dialect/MRI/LocalStencil.h"
       - "compiler/test/local_stencil.cpp"
@@ -15,6 +16,7 @@ on:
     paths:
       - "verification/**"
       - "runtime/common/nufft_maps.h"
+      - "runtime/common/compose.h"
       - "runtime/cuda/lines/lines.cuh"
       - "compiler/include/mrlang/Dialect/MRI/LocalStencil.h"
       - "compiler/test/local_stencil.cpp"
@@ -78,3 +80,8 @@ jobs:
           lake env lean MriVerification.lean
           lake env lean MriVerification/PlaceLanes.lean
           lake env python3 diagnostics/check_stencil_clamp.py
+      - name: Check scratch ranges from native CPU plans
+        run: |
+          c++ -std=c++17 -O1 -I ../runtime diagnostics/check_pass_scratch.cpp -o "$RUNNER_TEMP/check_pass_scratch"
+          "$RUNNER_TEMP/check_pass_scratch" > "$RUNNER_TEMP/ScratchProbe.lean"
+          lake env lean "$RUNNER_TEMP/ScratchProbe.lean"
