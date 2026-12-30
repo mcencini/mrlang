@@ -202,6 +202,17 @@ Regular Cartesian SENSE can use tiled direct solves with single or double
 precision factors. Other supported encodings use CG, LSQR or LSMR.
 Use `optimize="memory"` to favor fewer solver vectors.
 
+For [derivatives in the acquisition data](../docs/design/least-squares.md#planning-the-gradient),
+set `implicit=True`. The planner checks that both the reconstruction and
+its gradient fit the solver budget. The encoding must stay fixed.
+
+```python
+data = y.detach().requires_grad_()
+fit = mr.solve(mr.LeastSquares(A, data, damp=0.1), memory="8GiB", implicit=True)
+gradient, = torch.autograd.grad(fit.x.abs().square().sum(), data)
+print(fit.peak_planned_bytes, fit.tile, fit.adjoint_tile)
+```
+
 For fixed complex64 CPU acquisition data, pass the samples directly to
 [least squares](../docs/design/least-squares.md). For example,
 
