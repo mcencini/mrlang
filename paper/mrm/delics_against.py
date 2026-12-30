@@ -11,8 +11,9 @@ largest eigenvalue and the peak of ``A^H y`` over it are 1.  Then every library 
 
     1/2 ||W (A x - y)||^2 + lam LLR(x)
 
-by FISTA from zero with step 0.95, blocks of 8^3 on a grid that does not move, equal
-``lam``: BART's scale of a block's threshold is the one all three have.  Each solve is a
+by FISTA from zero with step 0.95, blocks of 8^3 on a grid that does not move, the
+weight that stands for the authors' (``delics_recon.weight_of``): BART's scale of a
+block's threshold is the one all three have.  Each solve is a
 process of its own; one of a single iteration tells set-up and iteration apart.  Memory
 is the peak of the process and, with ``--device cuda``, the most the whole card holds.
 What fails, or would not fit, stays in the result with its reason.
@@ -53,6 +54,7 @@ def read_cfl(path) -> np.ndarray:
 
 def export(args) -> None:
     import torch
+    from delics_recon import weight_of
 
     import mrlang as mr
     from mrlang import tools
@@ -65,23 +67,30 @@ def export(args) -> None:
     y, root = given["y"][..., :keep].contiguous(), given["dcf"][..., :keep].sqrt()
     basis, shape = given["basis"], (n,) * 3
     late, centre = slice(200, None, 4), slice(0, 160)
-    start = time.perf_counter()
+    to, start = args.device, time.perf_counter()
     fit = tools.nlinv(
-        y[:, late, :, centre].contiguous(),
+        y[:, late, :, centre].contiguous().to(to),
         shape,
-        traj[late, :, centre].contiguous(),
+        traj[late, :, centre].contiguous().to(to),
         radius=12.0,
         iters=12,
     )
     coils = fit.coils()
     maps_s = time.perf_counter() - start
-    maps = coils(torch.ones(shape, dtype=torch.complex64))
-    A = mr.Sense(coils, (RANK, *shape), traj=traj, weights=root, basis=basis)
-    b = A.H(y * root)
+    maps = coils(torch.ones(shape, dtype=torch.complex64, device=to)).cpu()
+    A = mr.Sense(
+        coils,
+        (RANK, *shape),
+        traj=traj.to(to),
+        weights=root.to(to),
+        basis=basis.to(to),
+    )
+    b = A.H((y * root).to(to))
     top = float(mr.max_eig(A.N, b, iters=args.power))
     peak = float(b.abs().max())
+    weight = weight_of(args.lam, y * root, top) / peak  # for an image of peak 1
     root = root / top**0.5
-    y = y * (top / peak)  # W y / top^1/2 and an image of peak 1
+    y = y * (top / peak)
     args.out.mkdir(parents=True, exist_ok=True)
     arrays = {"y": y, "traj": traj, "root": root, "basis": basis, "maps": maps}
     for name, a in arrays.items():
@@ -98,6 +107,7 @@ def export(args) -> None:
     case = {"matrix": n, "field of view": "that of the scan", "samples": keep}
     case |= {"coils": len(maps), "rank": RANK, "frames": frames, "readouts": turns}
     case |= {"minutes": given["minutes"], "maps s": maps_s, "eigenvalue": top}
+    case |= {"weight": weight, "lam on data of unit norm": args.lam}
     (args.out / "case.json").write_text(json.dumps(case, indent=1) + "\n")
     print(case)
 
@@ -114,7 +124,7 @@ def one(args) -> None:
     case = json.loads((args.out / "case.json").read_text())
     shape = (case["rank"], *[case["matrix"]] * 3)
     y, traj, root, basis = (load(k) for k in ("y", "traj", "root", "basis"))
-    volume = (-3, -2, -1)
+    volume, lam = (-3, -2, -1), case["weight"]
     if args.name == "bartorch":
         from bartorch import linop, optim, priors
 
@@ -122,7 +132,7 @@ def one(args) -> None:
         start = time.perf_counter()
         A = linop.NoncartesianSense(maps, shape, traj=traj, basis=basis, weights=root)
         prior = priors.LocallyLowRank(
-            volume, args.lam, joint_axes=volume, block=8, randshift=False
+            volume, lam, joint_axes=volume, block=8, randshift=False
         )
         y = (y * root).reshape(A.oshape)
         x = optim.fista(y, A, [prior], maxiter=args.iters, step=0.95)
@@ -136,7 +146,7 @@ def one(args) -> None:
             maps = load("maps")
         start = time.perf_counter()
         A = mr.Sense(maps, shape, traj=traj, weights=root, basis=basis)
-        prior = mr.priors.LocallyLowRank(volume, args.lam, block=8, randshift=False)
+        prior = mr.priors.LocallyLowRank(volume, lam, block=8, randshift=False)
         y *= root
         b = A.H(y)
         del y
@@ -193,18 +203,18 @@ def run(args) -> None:
     case = json.loads((args.out / "case.json").read_text())
     path = args.out / f"{args.device}.json"
     said = json.loads(path.read_text()) if path.exists() else {"rows": {}}
-    said |= {"case": case, "iters": args.iters, "lam": args.lam}
+    said |= {"case": case, "iters": args.iters}
     said |= {"threads": args.threads, "machine": args.machine}
 
     def solve(name, iters):
         if name not in BART:
             command = [sys.executable, __file__, "one", str(args.out), "--name", name]
-            command += ["--iters", str(iters), "--lam", repr(args.lam)]
+            command += ["--iters", str(iters)]
             command += ["--device", args.device, "--threads", str(args.threads)]
             return measured(command, args)
         files = {k: str(args.out / k) for k in ("y", "maps", "x", "traj", "root")}
         command = [os.environ["BART"], "pics", "--fista", "-s", "0.95", "-w", "1", "-n"]
-        command += ["-R", f"L:7:7:{args.lam!r}", "-b", "8", "-i", str(iters)]
+        command += ["-R", f"L:7:7:{case['weight']!r}", "-b", "8", "-i", str(iters)]
         command += ["-t", files["traj"], "-p", files["root"]]
         command += ["-B", str(args.out / "basis"), *BART[name]]
         command += ["-g"] if args.device == "cuda" else []
@@ -245,12 +255,13 @@ if __name__ == "__main__":
     p.add_argument("out", type=pathlib.Path)
     p.add_argument("--matrix", type=int, default=256)
     p.add_argument("--power", type=int, default=30)
+    p.add_argument("--lam", type=float, default=5e-5, help="on data of unit norm")
+    p.add_argument("--device", default="cpu")
     p.set_defaults(run=export)
     for name, does in (("run", run), ("one", one)):
         p = sub.add_parser(name)
         p.add_argument("out", type=pathlib.Path)
         p.add_argument("--iters", type=int, default=40)
-        p.add_argument("--lam", type=float, default=5e-5)
         p.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
         p.add_argument("--threads", type=int, default=0)
         p.set_defaults(run=does)

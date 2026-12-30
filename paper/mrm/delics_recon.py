@@ -17,8 +17,9 @@ low rank prior on blocks of 8^3.  What is not the same, and so written into the 
 - the shift of the field of view (``AutoFOV`` there, made from the gradient echo) is
   taken from the published volume, by the peak of a cross-correlation, so that maps lie
   on the published ones;
-- the weight of the prior is relative to the largest eigenvalue 1, as there, but a
-  block's threshold has mrlang's (BART's) scale: ``--lam`` is not the same number.
+
+The prior is the pipeline's: 5e-5 on data of unit norm, blocks of 8^3, 40 steps
+(``weight_of``).  ``pack`` writes the prepared scan small, to be sent to a card.
 
 Memory and time of every step go into ``WORK/recon.json``.
 """
@@ -26,6 +27,7 @@ Memory and time of every step go into ``WORK/recon.json``.
 import argparse
 import json
 import pathlib
+import threading
 import time
 
 import numpy as np
@@ -42,23 +44,63 @@ def held(what: str) -> float:
 
 
 class Steps(dict):
-    """Seconds and the peak of the process (MiB) of every step."""
+    """Seconds and the peak of the process (MiB) of every step; on a card also the most
+    that the whole card held, sampled, over what it held before the first step."""
+
+    def __init__(self, given=(), device="cpu"):
+        super().__init__(given)
+        self.card = device.startswith("cuda")
+        self.before = self.used() if self.card else 0.0
+
+    def used(self) -> float:
+        free, total = torch.cuda.mem_get_info()
+        return (total - free) / 2**20
 
     def __call__(self, name):
-        self.name, self.start = name, time.perf_counter()
-        pathlib.Path("/proc/self/clear_refs").write_text("5")
+        self.name = name
         return self
 
     def __enter__(self):
+        pathlib.Path("/proc/self/clear_refs").write_text("5")
+        if self.card:
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+            self.most, self.over = self.used(), threading.Event()
+            self.watch = threading.Thread(target=self.look, daemon=True)
+            self.watch.start()
+        self.start = time.perf_counter()
         return self
 
+    def look(self):
+        while not self.over.wait(0.002):
+            self.most = max(self.most, self.used())
+
     def __exit__(self, *_):
-        self[self.name] = {
-            "s": round(time.perf_counter() - self.start, 2),
+        if self.card:
+            torch.cuda.synchronize()
+        row = {
+            "s": round(time.perf_counter() - self.start, 3),
             "process_peak_mib": round(held("VmHWM")),
             "process_after_mib": round(held("VmRSS")),
         }
-        print(self.name, self[self.name], flush=True)
+        if self.card:
+            self.most = max(self.most, self.used())
+            self.over.set()
+            self.watch.join()
+            row["card_peak_mib"] = round(self.most - self.before)
+        self[self.name] = row
+        print(self.name, row, flush=True)
+
+
+def weight_of(lam, y, top) -> float:
+    """The weight of ``priors.LocallyLowRank`` for which a block's threshold is that of
+    the public pipeline: ``lam`` on data of unit norm (Schauman et al. 2025).  ``y`` are
+    the weighted samples, on an operator of largest eigenvalue 1.  The factor that BART
+    and mrlang put to the weight is taken out."""
+    m, blocks = 8**3, (N // 8) ** 3
+    factor = m**0.5 + RANK**0.5 + np.log(blocks * RANK) ** 0.5
+    norm = sum(float(c.abs().square().sum(dtype=torch.float64)) for c in y) ** 0.5
+    return lam * norm * top**0.5 / factor
 
 
 def groups_of(minutes: int) -> np.ndarray:
@@ -212,12 +254,65 @@ def prepare(args) -> None:
     torch.save(out, args.work / "prepared.pt")
 
 
+def pack(args) -> None:
+    """Samples as float16, the trajectory as one plane spiral and its 8,000 turns."""
+    given = torch.load(args.work / "prepared.pt", mmap=True)
+    base = given["traj"][0, 0].double()
+    solve, turns, off = torch.linalg.pinv(base), [], 0.0
+    for frame in given["traj"]:
+        turns.append(solve @ frame.double())
+        off = max(off, float((base @ turns[-1] - frame).abs().max()))
+    if off > 1e-4:
+        raise ValueError(f"the readouts are not turns of one: {off} grid units")
+    y = given["y"]
+    scale = torch.stack([c.abs().max() for c in y])
+    small = torch.empty(*y.shape, 2, dtype=torch.float16)
+    for c, one, by in zip(small, y, scale, strict=True):
+        c.copy_(torch.view_as_real(one / by))
+        lost = torch.view_as_complex(c.float()) * by - one
+        print("samples off by", float(lost.norm() / one.norm()))
+    print("trajectory off by", off, "grid units")
+    out = {k: given[k] for k in ("basis", "minutes", "steps", "shift_voxels")}
+    out |= {"y": small, "scale": scale, "spiral": base, "turns": torch.stack(turns)}
+    out["dcf"] = given["dcf"].half()
+    from delics_preview import coefficient_transform, dictionary
+
+    paths = args.shared / "phi.mat", args.shared / "dictionary.mat"
+    atoms, t1, t2 = dictionary(*paths, RANK)
+    out["atoms"] = torch.from_numpy(atoms.T.copy())
+    out["values"] = torch.from_numpy(np.stack([t1, t2], 1).astype(np.float32))
+    out["to published"] = torch.from_numpy(coefficient_transform(RANK).conj())
+    torch.save(out, args.file)
+
+
+def unpack(args) -> None:
+    given = torch.load(args.file)
+    y = torch.view_as_complex(given.pop("y").float())
+    y *= given.pop("scale")[:, None, None, None]
+    given["y"], given["dcf"] = y, given["dcf"].float()
+    base = given.pop("spiral")
+    given["traj"] = torch.stack([(base @ t).float() for t in given.pop("turns")])
+    args.work.mkdir(parents=True, exist_ok=True)
+    torch.save(given, args.work / "prepared.pt")
+
+
+def match(x, given, steps, out) -> None:
+    """T1 and T2 of ``(coefficients, x, y, z)``, as whole ms."""
+    import mrlang as mr
+
+    atoms, values = (given[k].to(x.device) for k in ("atoms", "values"))
+    with steps("matching"):
+        x = x.movedim(0, -1) @ given["to published"].to(x)
+        maps = mr.Dictionary(atoms, values).match(x, axis=-1).values
+    np.savez_compressed(out, maps=maps.cpu().numpy().astype(np.uint16))
+
+
 def solve(args) -> None:
     import mrlang as mr
     from mrlang import tools
 
-    given = torch.load(args.work / "prepared.pt")
-    steps, device = Steps(given["steps"]), args.device
+    given, device = torch.load(args.work / "prepared.pt"), args.device
+    steps = Steps(given["steps"], device)
     y, traj, dcf, basis = (given[k] for k in ("y", "traj", "dcf", "basis"))
     shape = (N,) * 3
     with steps("sensitivities"):
@@ -246,26 +341,29 @@ def solve(args) -> None:
         normal = A.N
     with steps("adjoint"):
         b = A.H(y.to(device))
-        del y, given["y"]
+        del given["y"]
     with steps("largest eigenvalue"):
         top = float(mr.max_eig(normal, b, iters=args.power))
     with steps("one iteration"):
         normal(b)
-    # The problem with eigenvalue 1 and data of peak 1, so that --lam has no units.
-    scale = float(b.abs().max()) / top
-    prior = mr.priors.LocallyLowRank((-3, -2, -1), args.lam * top * scale, block=8)
+    weight = weight_of(args.lam, y, top)
+    del y
+    prior = mr.priors.LocallyLowRank((-3, -2, -1), weight, block=8)
     torch.manual_seed(0)
     with steps("fista"):
         x = mr.fista(normal, b, prior, step=0.95 / top, iters=args.iters)
     steps["fista"]["iterations"] = args.iters
-    np.save(args.work / f"{args.name}.npy", x.cpu().numpy())
+    if "atoms" in given:
+        match(x, given, steps, args.work / f"{args.name}.maps.npz")
+    if not args.maps_only:
+        np.save(args.work / f"{args.name}.npy", x.cpu().numpy())
     said = {
         "minutes": given["minutes"],
         "shift_voxels": given["shift_voxels"],
         "iters": args.iters,
         "lam": args.lam,
         "largest eigenvalue": top,
-        "scale": scale,
+        "weight": weight,
         "device": device,
         "threads": torch.get_num_threads(),
         "plan": normal.plan(device),
@@ -290,6 +388,16 @@ if __name__ == "__main__":
     p.add_argument("--power", type=int, default=8)
     p.add_argument("--device", default="cpu")
     p.add_argument("--name", default="recon")
+    p.add_argument("--maps-only", action="store_true", help="do not keep the volume")
     p.set_defaults(run=solve)
+    p = sub.add_parser("pack")
+    p.add_argument("work", type=pathlib.Path)
+    p.add_argument("shared", type=pathlib.Path)
+    p.add_argument("file", type=pathlib.Path)
+    p.set_defaults(run=pack)
+    p = sub.add_parser("unpack")
+    p.add_argument("file", type=pathlib.Path)
+    p.add_argument("work", type=pathlib.Path)
+    p.set_defaults(run=unpack)
     args = ap.parse_args()
     args.run(args)
