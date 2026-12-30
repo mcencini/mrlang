@@ -2,7 +2,12 @@
 
 import pytest
 import torch
-from mrlang._elasticity import anisotropic_equilibrium, isotropic_equilibrium
+from mrlang._elasticity import (
+    anisotropic,
+    anisotropic_equilibrium,
+    elasticity,
+    isotropic_equilibrium,
+)
 from test_anisotropic import reference
 from test_elastic_equilibrium import data
 from test_elastic_steps import grid
@@ -73,8 +78,12 @@ def test_eigenstrain_products(isotropic):
         lambda *v: loss(*response(*v)), argnums=tuple(range(len(args)))
     )
     g, hv = torch.func.jvp(grad, args, directions)
+    u, reaction = response(*args)
+    evaluate = elasticity if isotropic else anisotropic
+    _, force = evaluate(grid(h), u, *material, eigenstrain=e)
+    torch.testing.assert_close(force + shift * u - b, reaction, rtol=5e-4, atol=4e-5)
     for result, expected in zip(
-        (*response(*args), *g, *hv), (*y, *want, *curvature), strict=True
+        (u, reaction, *g, *hv), (*y, *want, *curvature), strict=True
     ):
         torch.testing.assert_close(result, expected.to(result), rtol=5e-4, atol=4e-5)
 
@@ -193,3 +202,55 @@ def test_scalar_observation_curvature():
     )
     for result, expected in zip((*g, *hv), (*want, *curvature), strict=True):
         torch.testing.assert_close(result, expected.to(result), atol=1e-5, rtol=1e-4)
+
+
+@pytest.mark.usefixtures("compiler")
+@pytest.mark.parametrize("isotropic", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float64, torch.complex128])
+def test_eigenstrain_energy_products(isotropic, dtype):
+    from mrlang._vector_differences import GridDifferences
+
+    def geometry(h):
+        return GridDifferences(
+            (2, 0, 1),
+            spacing=h,
+            boundary=("periodic", "zero", "clamp"),
+            scheme="central",
+        )
+
+    gen = torch.Generator().manual_seed(700)
+    shape = (2, 3, 3)
+    u = torch.randn(3, *shape, generator=gen, dtype=dtype)
+    rest = torch.randn(6, *shape, generator=gen, dtype=dtype)
+    h = torch.tensor([1.5, 0.8, 1.0], dtype=torch.float64)
+    if isotropic:
+        evaluate = elasticity
+        material = (torch.rand(shape, generator=gen, dtype=h.dtype), h.new_tensor(0.75))
+    else:
+        evaluate = anisotropic
+        material = (torch.rand(21, *shape, generator=gen, dtype=h.dtype),)
+    args = (u, rest, h, *material)
+    directions = tuple(torch.randn(a.shape, dtype=a.dtype, generator=gen) for a in args)
+
+    def energy(x, e, spacing, *coeffs):
+        return evaluate(geometry(spacing), x, *coeffs, eigenstrain=e)[0]
+
+    value, internal = evaluate(geometry(h), u, *material, eigenstrain=rest)
+    gradients = torch.func.grad(energy, argnums=tuple(range(len(args))))
+    g, hv = torch.func.jvp(gradients, args, directions)
+    ref = tuple(a.detach().requires_grad_() for a in args)
+    x, e, spacing, *coeffs = ref
+    if isotropic:
+        # Packed Lamé matrix equals 2 mu I plus lambda times the
+        # outer product of the packed identity strain with itself.
+        lam, mu = coeffs
+        i, j = torch.triu_indices(6, 6)
+        c = 2 * mu * (i == j)[:, None, None, None] + lam * (j < 3)[:, None, None, None]
+    else:
+        (c,) = coeffs
+    expected = reference(geometry(spacing), x, c, e)
+    want = torch.autograd.grad(expected, ref, create_graph=True)
+    curvature = torch.autograd.grad(want, ref, directions)
+    torch.testing.assert_close(
+        (value, internal, g, hv), (expected, want[0], want, curvature)
+    )
