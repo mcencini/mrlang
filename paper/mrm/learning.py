@@ -145,11 +145,10 @@ def panels(args) -> None:
         }
         for k, v in said["steps"].items()
     }
-    rows = [[f"INR, {k}", f"{v['s']:.3g}", f"{v['mib']:.0f}"] for k, v in of.items()]
-    for how, r in two["rows"].items():
-        name = UNROLLED[how].replace("PyTorch, checkpoints", "checkpoints")
-        whole = r["forward_s"] + r["backward_s"]
-        rows.append([f"Unrolled, {name}", f"{whole:.3g}", f"{r['peak_mib']:.0f}"])
+    whole = {
+        UNROLLED[how]: (r["forward_s"] + r["backward_s"], r["peak_mib"])
+        for how, r in two["rows"].items()
+    }
     out = {
         "5C": {
             "kind": "images",
@@ -157,10 +156,23 @@ def panels(args) -> None:
             "tiles": tiles(args.dir, slices),
         },
         "5D": {
-            "kind": "table",
-            "provenance": provenance | {"dataset": "Simulated, one training step"},
-            "columns": ["Method", "Step (s)", "Peak (MiB)"],
-            "rows": rows,
+            "kind": "bars",
+            "provenance": provenance
+            | {
+                "dataset": "Unrolled network, one training step",
+                "configuration": ", ".join(two["settings"]) + ", cpu",
+                "source": "paper/mrm/learning.py on src/tests/bench_unrolled.py",
+            },
+            "metrics": [
+                {
+                    "label": label,
+                    "unit": unit,
+                    "values": [bar(k, v[i]) for k, v in whole.items()],
+                }
+                for i, (label, unit) in enumerate(
+                    (("Forward and backward", "s"), ("Peak memory", "MiB"))
+                )
+            ],
         },
     }
     text = json.dumps({"schemaVersion": 1, "panels": out}, indent=1, allow_nan=False)
