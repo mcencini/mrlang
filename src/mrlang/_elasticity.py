@@ -305,6 +305,7 @@ def _equilibrium(
         return internal(geometry, geometry.symmetric_gradient(x), *coefficients)
 
     rhs, coefficients, action = load, material, elastic
+    lift_force = None
     if eigenstrain is not None:
         if (
             not isinstance(eigenstrain, torch.Tensor)
@@ -316,8 +317,15 @@ def _equilibrium(
             raise TypeError("expected a packed complex64 CPU eigenstrain field")
         if not bool(_AllValid.apply(torch.isfinite(eigenstrain))):
             raise ValueError("need finite eigenstrain")
-        # Only the load changes. Keep the CG action linear in x.
-        rhs = rhs + internal(grid, eigenstrain, *material)
+        if prescribed is None:
+            rhs = rhs + internal(grid, eigenstrain, *material)
+        else:
+            # Combine compatible strains before computing stress. Building
+            # two large opposing forces can erase the applied load.
+            def lift_force(lift):
+                return internal(
+                    grid, grid.symmetric_gradient(lift) - eigenstrain, *material
+                )
 
     if springs is not None:
         rate, anchor = _spring_fields(load, springs)
@@ -348,16 +356,20 @@ def _equilibrium(
         tol,
         prescribed=prescribed,
         values=values,
+        lift_force=lift_force,
     )
     if not return_reaction:
         return u
     # The free residual is numerical error, not a support force.
-    strain = grid.symmetric_gradient(u)
-    if eigenstrain is not None:
-        strain = strain - eigenstrain
-    reaction = torch.where(
-        prescribed, internal(grid, strain, *material) + shift * u - load, 0
-    )
+    if eigenstrain is None:
+        balance = elastic(grid, u, *material) + shift * u - load
+    else:
+        # Keep the small free strain separate until the prescribed
+        # component and stress-free strain have been combined.
+        strain = grid.symmetric_gradient(torch.where(prescribed, u, 0)) - eigenstrain
+        strain = strain + grid.symmetric_gradient(torch.where(prescribed, 0, u))
+        balance = internal(grid, strain, *material) + (shift * u - load)
+    reaction = torch.where(prescribed, balance, 0)
     # If both arguments are the very same variable, extension is
     # identically zero here. Avoid two opposite, possibly overflowing
     # cotangents. Equal data or shared storage alone do not imply this.

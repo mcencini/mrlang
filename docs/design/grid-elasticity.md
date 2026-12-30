@@ -276,3 +276,24 @@ reactions, joint gradients and Hessian-vector products for both laws.
 A compatible strain test sets the rest strain to E d and the spring
 anchors to d. With the shift balanced by the applied load, it recovers
 d and zero reactions.
+
+### Large prescribed motion and compatible eigenstrain
+
+Let d be the prescribed displacement extended by zero and z the free
+correction. With prescribed components, form the initial elastic strain
+E d − rest before applying C. The right side on free components is
+
+    load + D a − Eᴴ C (E d − rest).
+
+The diagonal spring and shift actions on d vanish on free components.
+For reactions, evaluate the elastic strain as (E d − rest) + E z.
+These groupings preserve a small load and free response when the
+large prescribed motion is compatible with the stress-free strain.
+The original separate force terms could round away the applied load
+before the residual check, even when the resulting solve converged.
+
+The two-site test prescribes 2²⁸ on the first site, balances its shift
+with an external load and sets rest = E d. With unit spacing, modulus
+c, shift s and free load f, the exact correction is f / (c + s) and the
+support reaction is −c f / (c + s). The test checks both responses,
+gradients and a Hessian-vector product in f and c.

@@ -62,8 +62,13 @@ def solve(
     prescribed=None,
     values=None,
     active=None,
+    lift_force=None,
 ):
-    """Lift any prescribed degrees of freedom before implicit differentiation."""
+    """Lift prescribed degrees of freedom before implicit differentiation.
+
+    An affine law can supply the force at the lift directly. Its constant
+    part then belongs in lift_force only, never in the linear CG action.
+    """
     if prescribed is not None or values is not None:
         check_mask(load, prescribed)
         if active is not None and not bool(_AllValid.apply(~prescribed | active)):
@@ -80,7 +85,10 @@ def solve(
         if not bool(_AllValid.apply(torch.isfinite(lift))):
             raise ValueError("need finite values at prescribed sites")
         free = ~prescribed if active is None else active & ~prescribed
-        rhs = torch.where(free, load - action(grid, lift, *material), 0)
+        force = (
+            action(grid, lift, *material) if lift_force is None else lift_force(lift)
+        )
+        rhs = torch.where(free, load - force, 0)
 
         def restricted(geometry, x, projection, *coefficients):
             # Both projections are necessary for the symmetric CG rule.
