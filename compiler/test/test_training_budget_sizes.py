@@ -15,10 +15,12 @@ CHECK = r"""
 int main() {
   int64_t memory, calls, later, patches, cost, inside, image, weights, want;
   int count = 0;
-  while (std::cin >> memory >> calls >> later >> patches >> cost >> inside >> image >> weights >> want) {
+  while (std::cin >> memory >> calls >> later >> patches >> cost >> inside >> image >>
+         weights >> want) {
     int64_t got = -1;
     try {
-      got = mrlang::budget::kept(memory, calls, later, patches, cost, inside, image, weights);
+      got = mrlang::budget::kept(memory, calls, later, patches, cost, inside, image,
+                                 weights);
     } catch (const std::invalid_argument &) {
     }
     if (got != want) {
@@ -116,4 +118,4 @@ def test_training_budget_sizes(tmp_path):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as work:
-        print(f"{run(pathlib.Path(work))} native training budget checks passed under UBSan")
+        print(f"{run(pathlib.Path(work))} checks of the training budget passed")
