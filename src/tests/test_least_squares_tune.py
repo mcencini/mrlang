@@ -235,8 +235,6 @@ def test_tune_implicit_invalid_or_failed_reverse():
             mr.tune_least_squares(op, b, damp=0.5, cotangent=bad)
     with pytest.raises(ValueError, match="positive damping"):
         mr.tune_least_squares(op, b, cotangent=b[:4])
-    with pytest.raises(ValueError, match="allow_normal"):
-        mr.tune_least_squares(op, b, cotangent=b[:4], damp=0.5, allow_normal=True)
     # One singular direction in the data, two in the cotangent.
     a = mr.Diagonal(torch.tensor([1.0, 2.0]))
     y = torch.tensor([1.0, 0.0], dtype=torch.complex64)
@@ -312,3 +310,36 @@ def test_matched_acquisition_rounds(monkeypatch):
         mr.tune_least_squares(op, data, cotangent=gradients[:1], damp=0.5)
     with pytest.raises(ValueError, match="fixed"):
         mr.tune_least_squares(op, [b, b.clone().requires_grad_()])
+
+
+def test_implicit_cg_fits_below_lsqr_reverse_cap():
+    a, op, b = problem()
+    opts = dict(damp=0.5, check=1, allow_normal=True, tol=2e-6)
+    # Four data vectors and one image in reverse. LSQR would need 352.
+    with pytest.raises(MemoryError):
+        mr.tune_least_squares(op, b, cotangent=b[:4], max_state_bytes=319, **opts)
+    plan = mr.tune_least_squares(
+        op, b, cotangent=b[:4], rounds=3, max_state_bytes=320, **opts
+    )
+    assert plan.method == "cg" and plan.implicit
+    (trial,) = (t for t in plan.trials if not t.rejection)
+    assert len(trial.adjoint_iterations) == 3
+    assert max(trial.adjoint_relative_residuals) <= plan.tol
+    y = b.clone().requires_grad_()
+    result = plan.solve(y)
+    assert result.state_bytes == 200
+    grad = torch.autograd.grad(result.x.abs().square().sum(), y, create_graph=True)[0]
+    hv = torch.autograd.grad(grad, y, b)[0]
+    a = a.cdouble()
+    j = torch.linalg.solve(a.mH @ a + 0.25 * torch.eye(4), a.mH)
+    torch.testing.assert_close(
+        hv.cdouble(), 2 * j.mH @ j @ b.cdouble(), rtol=6e-5, atol=1e-5
+    )
+
+
+def test_implicit_cg_refuses_truncated_adjoint():
+    _, op, b = problem()
+    y = torch.zeros_like(b, requires_grad=True)
+    result = mr.least_squares(op, y, method="cg", implicit=True, damp=0.5, iters=1)
+    with pytest.raises(RuntimeError, match="did not converge"):
+        result.x.real.sum().backward()

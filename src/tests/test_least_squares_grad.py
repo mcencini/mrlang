@@ -7,7 +7,7 @@ from test_least_squares import problem
 from torch.autograd import forward_ad
 
 
-@pytest.mark.parametrize("method", ["lsqr", "lsmr", "auto"])
+@pytest.mark.parametrize("method", ["lsqr", "lsmr", "cg", "auto"])
 @pytest.mark.parametrize("m,n", [(9, 4), (4, 9)])
 def test_data_derivatives(method, m, n):
     a, op, b = problem(m, n)
@@ -114,7 +114,7 @@ def test_refuse_derived_coil_weight_change(action):
             plan.solve(b)
 
 
-@pytest.mark.parametrize("method", ["lsqr", "lsmr", "tune"])
+@pytest.mark.parametrize("method", ["lsqr", "lsmr", "cg", "tune"])
 @pytest.mark.parametrize("weighted", [False, True])
 @pytest.mark.parametrize("coils", [1, 2])
 def test_radial_data_derivatives(method, weighted, coils):

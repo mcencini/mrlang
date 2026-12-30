@@ -87,11 +87,13 @@ def test_preserve_solution_convention_and_derivative():
     assert mr.least_squares(op, b, method="auto", damp=0.5).method == "lsmr"
     out = choose(op, b.requires_grad_(), damp=0.5, implicit=True)
     assert out.method == "lsmr" and out.x.requires_grad
+    capped = choose(op, b, damp=0.5, implicit=True, max_state_bytes=320)
+    assert capped.method == "cg" and capped.x.requires_grad
     for method in ("direct", "cg"):
         with pytest.raises(ValueError, match="positive damping"):
             mr.least_squares(op, b.detach(), method=method)
-        with pytest.raises(ValueError, match="implicit"):
-            mr.least_squares(op, b, method=method, damp=0.5, implicit=True)
+    with pytest.raises(ValueError, match="implicit"):
+        mr.least_squares(op, b, method="direct", damp=0.5, implicit=True)
 
 
 def test_stationary_and_limit():
