@@ -159,11 +159,13 @@ def _best(
     least: float = 2e-3,
     times: int = 3,
     alone: bool = False,
+    behind: bool = False,
 ) -> float:
     """Seconds of ``run``, the least of a few (FFTW: ``measure_execution_time``).
     ``alone``: the mean of calls in a queue, as in a solver, and of calls that are each
     waited for.  On a card the first hide what the host does before a launch, up to a
-    quarter of a call of 0.2 ms, and a product is used both ways."""
+    quarter of a call of 0.2 ms, and a product is used both ways.  ``behind``: on a
+    card, its own time for calls that wait behind one more of their kind."""
     card = device.type == "cuda"
 
     def once(count: int, each: bool = False) -> float:
@@ -174,8 +176,24 @@ def _best(
                 torch.cuda.synchronize(device)
         return time.perf_counter() - t0
 
+    def queued(count: int) -> float:
+        # On an empty card the clock would also see what the host does before the first
+        # launch: 0.3 ms for the kernels of a motion shot at 192^3 on an A40, over the
+        # three calls or so that are timed in a row.
+        stream = torch.cuda.current_stream(device)
+        t0, t1 = (torch.cuda.Event(enable_timing=True) for _ in range(2))
+        run()
+        t0.record(stream)
+        for _ in range(count):
+            run()
+        t1.record(stream)
+        t1.synchronize()
+        return 1e-3 * t0.elapsed_time(t1)
+
     once(1)
     count = max(1, min(1000, int(least / max(once(1), 1e-7)) + 1))
+    if behind and card:
+        return min(queued(count) for _ in range(times)) / count
     best = min(once(count) for _ in range(times))
     if alone and card and count > 1:
         best = (best + min(once(count, each=True) for _ in range(times))) / 2
@@ -448,13 +466,15 @@ def _in_turns(
     ways: dict, close: list, device: torch.device, spent, behind: bool = False
 ) -> tuple:
     """Milliseconds of each way in ``close`` that ran, and those that ran in turns, for
-    as long as ``spent()`` leaves patience.  ``behind``: calls in a queue alone."""
+    as long as ``spent()`` leaves patience.  ``behind``: as for ``_best``."""
+    queue = {"behind": True} if behind else {}
     took = {}
     if len(close) > MANY:  # one short look at each, and only those near the best again
         for n in close:
-            took[n] = 1e3 * _best(ways[n], device, least=0.0, times=1)
+            took[n] = 1e3 * _best(ways[n], device, least=0.0, times=1, **queue)
             if took[n] < BRIEF:  # or one late call loses the fastest for good
-                took[n] = min(took[n], 1e3 * _best(ways[n], device, least=0.0))
+                again = 1e3 * _best(ways[n], device, least=0.0, **queue)
+                took[n] = min(took[n], again)
             _give_back(device)
             if len(took) > 1 and spent() > PATIENCE / 2:
                 break
@@ -464,8 +484,8 @@ def _in_turns(
     timed: list = []
     for turn in range(3 if len(close) > 1 else 1):
         for n in close[: len(timed)] if turn else close:
-            alone = not behind
-            again = 1e3 * _best(ways[n], device, least=5e-3, times=1, alone=alone)
+            how = queue or {"alone": True}
+            again = 1e3 * _best(ways[n], device, least=5e-3, times=1, **how)
             took[n] = min(again, took[n]) if turn else again
             _give_back(device)
             if not turn:

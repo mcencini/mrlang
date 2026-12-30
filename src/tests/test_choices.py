@@ -442,6 +442,48 @@ def test_a_trial_on_a_card_counts_what_the_host_does_before_a_launch(monkeypatch
     assert took["kernels"] < took["passes"]
 
 
+def test_calls_behind_others_are_timed_by_the_card(monkeypatch):
+    """Milliseconds of A^H of a motion shot on an A40: the kernels are faster on the
+    card, the host takes long before their first launch, and few calls are timed."""
+    now = {"host": 0.0, "card": 0.0}
+
+    def way(first, card):
+        def run():
+            idle = now["host"] >= now["card"]
+            now["host"] += 1e-3 * (first if idle else 0.02)
+            now["card"] = max(now["card"], now["host"]) + 1e-3 * card
+
+        return run
+
+    def wait(*_):
+        now["host"] = max(now.values())
+
+    class Event:
+        def __init__(self, enable_timing):
+            assert enable_timing
+
+        def record(self, stream):
+            self.at = max(now.values())
+
+        synchronize = wait
+
+        def elapsed_time(self, other):
+            return 1e3 * (other.at - self.at)
+
+    clock = types.SimpleNamespace(perf_counter=lambda: now["host"])
+    monkeypatch.setattr(_choices, "time", clock)
+    monkeypatch.setattr(torch.cuda, "synchronize", wait)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: None)
+    monkeypatch.setattr(torch.cuda, "Event", Event)
+    monkeypatch.setattr(_choices, "_give_back", lambda device: 0)
+    ways = {"kernels": way(0.3, 2.36), "passes": way(0.02, 2.41)}
+    card, patience = torch.device("cuda", 0), lambda: 0.0
+    alone, _ = _choices._in_turns(ways, list(ways), card, patience)
+    assert alone["passes"] < alone["kernels"]
+    took, _ = _choices._in_turns(ways, list(ways), card, patience, behind=True)
+    assert took == pytest.approx({"kernels": 2.36, "passes": 2.41})
+
+
 def test_one_late_call_does_not_lose_the_fastest_of_many(monkeypatch):
     """Of many ways each gets a short first look.  Here the call that it times is late
     for the fastest: 0.45 ms for 0.15 on an A40, once in two starts."""
