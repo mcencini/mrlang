@@ -2464,17 +2464,20 @@ class NUFFT(LinearOperator):
 
     def _apply_live(self, x: torch.Tensor, _: bool) -> torch.Tensor:
         """``_transform`` and ``_expand``, recorded."""
-        traj, weights, basis = self._live
+        return self._sample_product(x, *self._live, self.adjoint)
+
+    def _sample_product(self, x, traj, weights, basis, adjoint):
+        """Apply one recorded direction with explicit, unscaled inputs."""
         device, axis = self.traj.device, len(self.batch)
         w = None if weights is None else torch.broadcast_to(weights.to(device), self.samples)  # fmt: skip # noqa: E501
-        if self.adjoint and w is not None:
+        if adjoint and w is not None:
             x = x * w.conj()
         if basis is None:
-            y = Samples.apply(x, traj, self, self.adjoint)
+            y = Samples.apply(x, traj, self, adjoint)
         else:
             frames = (*basis.shape[1:], *(1,) * (len(self.samples) - basis.dim() + 1))
             rows = [row.reshape(frames) for row in basis.to(device)]
-            if self.adjoint:
+            if adjoint:
                 parts = [Samples.apply(x * r.conj(), traj, self, True) for r in rows]
                 y = torch.stack(parts, axis)
             else:
@@ -2482,7 +2485,7 @@ class NUFFT(LinearOperator):
                     r * Samples.apply(x.select(axis, a), traj, self, False)
                     for a, r in enumerate(rows)
                 )
-        return y if self.adjoint or w is None else y * w
+        return y if adjoint or w is None else y * w
 
     def _rows(self):
         """For every coefficient its place and what a sample is multiplied with:

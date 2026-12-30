@@ -757,11 +757,12 @@ It reserves the CG allowance of four image vectors and one data vector.
 For data-only derivatives it also checks the reverse orientation with
 those sizes exchanged. A budget or numerical refusal in automatic mode
 is recorded in `refusals` and the planner tries CG. A direct pin raises.
-Factor precision pins require the alias-block path.
+Factor precision pins require alias blocks or a supported dense Mix.
 
-For other supported encodings the iterative policy above chooses among
-CG, LSQR and LSMR. In particular a dense Mix here uses iteration because
-its separate direct reduction has no workspace model in this interface.
+The planner can also solve [budgeted dense Mix](mix-budget.md) blocks
+with fixed weights and optional unitary FFTs. Wide and paired problems
+use double precision. For other supported encodings the iterative policy
+above chooses among CG, LSQR and LSMR.
 `optimize="memory"` favors CG, or a single block at a time for pinned
 direct solves. Set `method` to lock any supported method. A `precision`
 of `"single"` or `"double"` requires a direct solve with that factor
@@ -921,7 +922,7 @@ after mutation.
 
 For a fixed number of nonuniform samples, the CPU planner also accepts
 a direct forward NUFFT alone or after coil expansion. Use
-`toeplitz=False` without a temporal basis. The trajectory is float32 in
+`toeplitz=False` for direct solves with or without a temporal basis. The trajectory is float32 in
 grid units with the last image axis first. Real or complex sample
 multipliers broadcast over the sample axes and are shared across coils.
 
@@ -948,3 +949,33 @@ The [tests](../../src/tests/test_trainable_nufft_solve.py) compare small
 odd and even image axes against explicit complex128 exponentials, including
 joint changes in locations, weights, coil maps and data. The solver state
 budget excludes NUFFT plans, scratch and tensors saved by autograd.
+
+### Trainable temporal basis
+
+For a trajectory shaped (frames, samples, dimensions), pass a real or
+complex FP32 basis of shape (coefficients, frames) to the direct NUFFT or
+SENSE encoding. A third axis can give one weight per sample instead.
+The coefficient axis precedes the spatial axes in the unknown image.
+For example,
+
+```python
+v = basis.detach().requires_grad_()
+A = mr.Sense(maps, traj=k, basis=v, weights=w, toeplitz=False,
+             tolerance=1e-6, upsampling=2)
+fit = mr.solve(mr.LeastSquares(A, data, damp=1), implicit=True, check=1)
+g, = torch.autograd.grad(fit.x.abs().square().sum(), v, create_graph=True)
+hv, = torch.autograd.grad(g, v, direction)
+```
+
+Each coil samples every coefficient image. The forward product sums
+those samples with the corresponding basis rows, then applies the shared
+sample weights. The adjoint conjugates both sets of weights. The
+implicit derivative uses these products for both appearances of A in
+the residual. CG budgets four full coefficient arrays and one data
+array when differentiating encoding parameters. This excludes the
+operator's transform workspace and the autograd graph.
+
+[Independent tests](../../src/tests/test_temporal_solve.py) use explicit
+complex128 matrices and finite differences, including simultaneous
+changes in the data, maps, points, weights and basis. Keep all tensors
+unchanged between forward and backward.
