@@ -22,6 +22,7 @@ from . import _call, _counts, _runtime, _stream
 from ._linop import (
     FFT,
     Blend,
+    Later,
     LinearOperator,
     Mix,
     Multiply,
@@ -1051,11 +1052,15 @@ def _taken(
         return None
     room = _stream.available(device)
 
+    little = _choices.SMALL if card is None else 2 << 20
+
     def limit(own: int) -> int:
         """The most a way may work in; ``own``: what the kernels hold themselves."""
-        by_parts = 0 if parts is None or parts[1] > end else parts[1] + own
+        # The little more goes for the kernels too: 0.4 MiB between those of a motion
+        # shot, beside its volume of 54, hid the 65 that they hold themselves.
+        out_of_it = parts is None or parts[1] > end + little
+        by_parts = 0 if out_of_it else parts[1] + own
         usual = max(8 * passes.work, by_parts)
-        little = _choices.SMALL if card is None else 2 << 20
         return min(usual + max(little, usual // 100), room // 4)
 
     works_in = functools.partial(_works_in, end=end, spends=op.__dict__.get("_spends"))
@@ -1231,6 +1236,78 @@ def _known_of(way: Composed | None, held: int, seconds: float | None) -> dict:
     }
 
 
+def _arrays(v, kind: str) -> list[torch.Tensor]:
+    """The arrays on a ``kind`` of device in a value that an operator keeps."""
+    if isinstance(v, torch.Tensor):
+        return [v] if v.device.type == kind else []
+    if isinstance(v, dict | list | tuple):
+        return [
+            t
+            for x in (v.values() if isinstance(v, dict) else v)
+            for t in _arrays(x, kind)
+        ]
+    return []
+
+
+def _keepers(op: LinearOperator) -> list[tuple[dict, dict]]:
+    """Every dictionary in which ``op`` and what it is made of keep what they make at
+    first use, each with a copy of what is in it now.  Not what ``op`` itself planned.
+    """
+    out, seen, left = [], set(), [op]
+    while left:
+        v = left.pop()
+        if id(v) in seen:
+            continue
+        seen.add(id(v))
+        if isinstance(v, LinearOperator):
+            left.append(v.__dict__)
+            if v is not op:
+                left.append(v._kept)
+        elif isinstance(v, Later):
+            left.append(vars(v))
+        elif isinstance(v, dict):
+            out.append((v, dict(v)))
+            left += v.values()
+        elif isinstance(v, list | tuple):
+            left += v
+    return out
+
+
+def _leave(before: list[tuple[dict, dict]], taken: Composed | None, device) -> None:
+    """Drops the arrays that were made since ``before`` (``_keepers``), but those that
+    ``taken`` runs with.  Trials write out weights and tables for every way, and each is
+    kept for the next call of its own way, which there will not be: 270 MiB for ten
+    volumes at 192^3 whose kernels had lost.  Who needs one after all makes it again."""
+    kind = device.type
+    held = [] if taken is None else _arrays(taken._held, kind)
+    used = {t.untyped_storage().data_ptr() for t in held}
+
+    def idle(v) -> bool:
+        made = _arrays(v, kind)
+        return bool(made) and not any(
+            t.untyped_storage().data_ptr() in used for t in made
+        )
+
+    dropped = False
+    for now, then in before:
+        for k, v in list(now.items()):
+            if k in then and v is then[k]:
+                continue
+            if isinstance(v, dict) and k not in then:  # tables by device, by kind
+                for n in [n for n, t in v.items() if idle(t)]:
+                    dropped = v.pop(n) is not None
+            elif idle(v):
+                dropped = True
+                if k in then:
+                    now[k] = then[k]
+                else:
+                    del now[k]
+    if dropped:
+        from . import _choices
+
+        _choices._give_back(device)
+
+
 def chosen(op: LinearOperator, device: torch.device, dtype) -> Composed | None:
     """``op`` as passes wherever there are any and a trial does not show its kernels to
     be faster (``_taken``)."""
@@ -1246,10 +1323,12 @@ def chosen(op: LinearOperator, device: torch.device, dtype) -> Composed | None:
     key = "composed", device
     if key not in op._kept:
         op._kept[key] = None
+        before = _keepers(op)
         for written in _forms(op, device).values():
             if isinstance(found := composed(written, device), Composed):
                 op._kept[key] = _taken(op, found, device)
                 break
+        _leave(before, op._kept[key], device)
     return op._kept[key]
 
 
