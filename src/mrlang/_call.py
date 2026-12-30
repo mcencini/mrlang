@@ -29,8 +29,10 @@ from collections.abc import Sequence
 import torch
 import torch.autograd.forward_ad as fwAD
 
+from . import _runtime
 from ._autograd import plain_tensor
 from ._runtime import (
+    _ENDS_AT,
     LINE_CALLS,
     _file,
     adding,
@@ -61,6 +63,7 @@ def extension():
         torch._C._functorch.peek_interpreter_stack,
         fwAD,
         LINE_CALLS,
+        ctypes.addressof(_ENDS_AT),
     )
     return module
 
@@ -90,11 +93,11 @@ def current_card() -> int:
     return card
 
 
-def launch(steps, ishape, dtype: torch.dtype, device: torch.device):
+def launch(steps, ishape, dtype: torch.dtype, device: torch.device, passes=None):
     """Kernels applied one after the other to an array of ``ishape`` on
     ``device``.  Each of ``steps`` is a function, its arguments with zeros for
     the addresses of the input and the output, where the output's begin, and
-    the output's shape."""
+    the output's shape.  ``passes``: see ``passes_launch``."""
     shape = tuple(ishape)
     fast = extension()
     # A line kernel of the CPU is given with the kernel that stands in for it.
@@ -136,27 +139,41 @@ def launch(steps, ishape, dtype: torch.dtype, device: torch.device):
         clear,
         error,
         current_card if device.type == "cuda" else None,
+        passes,
     )
 
 
-class Itself:
-    """An operator that is one kernel but no plain function, passes on a card, called
-    like a ``launch``: what is asked of ``x`` is asked in the extension, and
-    ``_apply_native`` does the rest."""
-
-    def __init__(self, op, start, device: torch.device) -> None:
-        """``start``: any C function, which is not called."""
-        blanks = [0, 0, 0, 0]
-        asks = launch(
-            [(start, blanks, 2, op.oshape)], op.ishape, torch.complex64, device
+def passes_launch(lib, passes, ishape, oshape, device: torch.device):
+    """Passes put together for a product, whose place in ``lib`` is ``passes.at``,
+    called like a ``launch``: one kernel, and no plain function of its arrays."""
+    given = _address(lib.mrlang_lines_any_run), passes.at, passes
+    if device.type == "cuda":
+        given += (
+            _address(lib.mrlang_lines_stream),
+            _address(lib.mrlang_lines_ends),
+            functools.partial(torch._C._cuda_getCurrentStream, device.index),
+            lambda: torch.cuda.current_stream(device).cuda_stream,
+            lambda: _runtime._give_back(),
         )
-        self.op, self.takes = op, asks.takes
+    # The function here is never called: the step says the shapes.
+    step = lib.mrlang_lines_any_run, [0, 0, 0, 0], 2, tuple(oshape)
+    return launch([step], ishape, torch.complex64, device, given)
 
-    def run(self, x, out, spend: bool = False, add: bool = False) -> torch.Tensor:
-        return self.op._apply_native(x, out, add)
 
-    def attempt(self, x: torch.Tensor) -> torch.Tensor | None:
-        return self.op._apply_native(x) if self.takes(x) else None
+def ready(made, counts, whole, settings, solve):
+    """``made``, a ``launch``, for an operator that has run before: the function that
+    runs it again, or answers None where the general path has to look.  ``counts``:
+    tensors and their versions when it was planned.  ``whole()``: for how many
+    seconds it runs in one go with the memory settings of this thread, a ``Carried``, or
+    None: not at all; it is kept for so long, but not in a solve (``solve``, a
+    ``ContextVar``).  None for it: always.  Answers None where the extension cannot."""
+    fast = extension()
+    if fast is None or type(made) is not fast.Launch:
+        return None
+    known, get = torch._C._is_key_in_tls, torch._C._get_obj_in_tls
+    given = settings.name, settings.default
+    counts = tuple(counts)
+    return fast.Ready(made, counts, whole, solve.get, known, get, *given).attempt
 
 
 IN_PLACE, ADDS = 1, 2  # what a line kernel says it can (`Able`, lines.cuh)
