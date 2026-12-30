@@ -20,8 +20,10 @@ import collections
 import concurrent.futures
 import json
 import multiprocessing
+import os
 import pathlib
 import re
+import tempfile
 
 KINDS = {"mask": "Cartesian mask", "positions": "Grid positions"}
 KINDS |= {"wave": "Wave encoding", "traj": "Non-Cartesian"}
@@ -31,6 +33,11 @@ def one(seed: int, gradients: bool) -> dict:
     import test_random_encodings as cases
     import torch
 
+    from mrlang import _wisdom
+
+    # Nothing remembered: every case times its ways anew, and runs behind its trials.
+    os.environ["MRLANG_WISDOM"] = f"{tempfile.gettempdir()}/validation{os.getpid()}"
+    _wisdom.forget()
     torch.set_num_threads(1)
     at, a = cases.draw(seed)
     row = {"seed": seed, "what": "gradients" if gradients else "values"}
@@ -74,7 +81,7 @@ def run(args) -> None:
         concurrent.futures.ProcessPoolExecutor(args.jobs, mp_context=context) as pool,
         open(path, "a") as out,
     ):
-        for row in pool.map(one, *zip(*seeds, strict=True), chunksize=4):
+        for row in pool.map(one, *zip(*seeds, strict=True), chunksize=1):
             row["revision"] = args.revision
             out.write(json.dumps(row) + "\n")
             out.flush()
