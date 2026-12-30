@@ -1030,19 +1030,23 @@ class _ShotLines(LinearOperator):
         return (passes is not None and self._ran(passes, x, out)) or _written(A, x, out)
 
     def _as_called(self, s: int, way: int, ends: tuple, x: torch.Tensor):
-        """For a trial: a function that runs shot ``s`` by the passes it is given, or by
-        its kernel for None, as ``_through`` does: from and to where the arrays of this
-        call lie, which writes them again behind the trial.  The lines of a shot are
-        rows of every coil's, so passes go there in another way than into an array of
-        their own.  None: no kernel.  ``x``: any image, for the normal operator, which
-        reads what it writes over."""
+        """For a trial: what gives for passes, or for None and the shot's kernel, a
+        function that runs shot ``s`` by them as ``_through`` does: from and to where
+        the arrays of this call lie, which writes them again behind the trial.  The
+        lines of a shot are rows of every coil's, so passes go there in another way than
+        into an array of their own.  It gives None for passes that cannot, in whose
+        place the kernel would run, and for a kernel that does not take the shot.
+        ``x``: any image, for the normal operator, which reads what it writes over."""
         A = self._products(s)[way]
         if way == NORMAL:
             x = x.clone()
             ends = x, x
-        if not _written(A, *ends):
-            return None
-        return lambda passes: self._went(A, passes, *ends)
+
+        def run(passes):
+            goes = _written(A, *ends) if passes is None else self._goes(passes, *ends)
+            return functools.partial(self._went, A, passes, *ends) if goes else None
+
+        return run
 
     def _in_place(self, way: int) -> bool:
         """Whether the kernels need no array more for a shot written where it was read.
@@ -1088,9 +1092,17 @@ class _ShotLines(LinearOperator):
         return taken[way, device]
 
     @staticmethod
+    def _goes(passes: _composed.Composed, x: torch.Tensor, out: torch.Tensor) -> bool:
+        """Whether ``_ran`` would run them."""
+        together = x.is_contiguous() and out.is_contiguous()
+        if together or x.data_ptr() == out.data_ptr():
+            return True
+        return x.is_cuda and passes._ends_apart(x, out) is not None
+
+    @staticmethod
     def _ran(passes: _composed.Composed, x: torch.Tensor, out: torch.Tensor) -> bool:
         """``out`` from ``x`` by passes, or False where the lines of a shot would have
-        to be copied out of all lines for them."""
+        to be copied out of all lines for them (``_goes``)."""
         if x.data_ptr() == out.data_ptr():
             out.copy_(passes._apply_native(x).view(out.shape))
         elif x.is_contiguous() and out.is_contiguous():
