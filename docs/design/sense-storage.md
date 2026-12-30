@@ -182,6 +182,15 @@ out of 72 and a lower median in every row. Alternating INT8 took
 84.49 / 42.78 ms, random rows 75.28 / 69.02 ms and random 2D
 90.77 / 73.10 ms. Combined process peak was 308,228 KiB.
 
+## Measured and taken out: the fused INT8 loops
+
+The three sections below describe loops that decoded the maps, projected
+and applied the adjoint in one pass (#803, #812, #816). They were kernels
+written by hand for one product, which this project does not take, so they
+are gone and their entry points with them. The numbers stay as the mark
+for the general passes: the same product as a fold over places of the
+image, with weights stored in 8 bits. The commands run on 1cfd7ab8.
+
 ## Fusing INT8 decode with the alternating-line normal
 
 A rebuilt CPU formula library provides `mrlang_cpu_sense_int8_pairs`.
