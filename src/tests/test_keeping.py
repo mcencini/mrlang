@@ -617,3 +617,13 @@ def test_a_pass_too_large_does_not_add_twice(monkeypatch):
     assert full == [3]
     for a, b in zip(*found, strict=True):
         assert rel(a, b) < 1e-5
+
+
+@pytest.mark.parametrize("memory", [0, 100000, 100000000])
+@pytest.mark.parametrize("calls", [1, 3, 7])
+def test_unexpected_network_calls_do_not_keep_more_patches(memory, calls):
+    plan = _keeping.Keeping(calls, memory)
+    plan.done = calls + 1
+    assert plan.grant(60, 1000, 500, image=40, weights=120) == 0
+    plan.done += 1
+    assert plan.grant(60, 1000, 500, image=40, weights=120) == 0
