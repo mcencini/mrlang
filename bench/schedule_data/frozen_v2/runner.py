@@ -150,7 +150,7 @@ class Shots:
         if self.pattern:
             return witness.launches(self.lines._by_compiler(s))
         made = self.lines.shots[s].get("taken", {}).get((self.way, self.device))
-        if made is None:
+        if made is None or " / turned " in witness.passes(made):
             return None
         return [made.launches, sum(k.calls for k in made.counted())]
 
@@ -358,7 +358,27 @@ class Witness:
         _composed.ways = all_named
         trial(_choices, "pick")
         trial(_composed, "_own_of")
-        trial(shots, "_as_called")  # asks whether a shot has a kernel by running it
+        as_called = shots._as_called
+
+        def in_a_choice(*a, **k):
+            """What a choice gets to run a shot with, first to see whether it has a kernel:
+            it runs in the choice, never in the call."""
+            self.quiet += 1
+            try:
+                go = as_called(*a, **k)
+            finally:
+                self.quiet -= 1
+
+            def seen(*a, **k):
+                self.quiet += 1
+                try:
+                    return go(*a, **k)
+                finally:
+                    self.quiet -= 1
+
+            return go and seen
+
+        shots._as_called = in_a_choice
         run = _apply._run
 
         def ran(op, *a, **k):
@@ -621,11 +641,13 @@ class Witness:
     def launches(self, op) -> list[int] | None:
         """How many launches the plan of ``op`` is after a call, by what the passes say of
         themselves: those of the passes, and with every turn of the volume before and
-        behind them; None where kernels or a library run between them."""
+        behind them; None where kernels or a library run between them, and for planes that
+        are turned through the card's cache: in how many slabs the library decides when it
+        runs, and nothing tells that number before."""
         parts: list = []
         name = self.plan(op, parts, ran=None)
         n = len(self.each) if name.startswith("in ") else name.count(" + ") + 1
-        if not parts or len(parts) != n:
+        if not parts or len(parts) != n or " / turned " in name:
             return None
         rows = [p.counted() if self.dev.type == "cuda" else None for p in parts]
         calls = [sum(k.calls for k in some) for some in rows if some is not None]

@@ -300,7 +300,8 @@ def asked(ours, op, x, w) -> bool | None:
 
     def chosen(product, *a, **k):
         if (as_called := product.__dict__.get("_as_called")) is not None:
-            asks.append(as_called(_example(product, ours.lines.maps.device)) is not None)
+            go = as_called(_example(product, ours.lines.maps.device))
+            asks.append(go is not None and go(None) is not None)
         return None  # by the kernels
 
     for s in ours.some:
