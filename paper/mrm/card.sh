@@ -5,7 +5,7 @@
 #   BART=.../bart BARTORCH=folder MACHINE="NVIDIA A40" bash paper/mrm/card.sh STEP...
 #
 # Steps, in the order of their worth: unpack recon export mrlang bartorch bart cg small
-# images ablation budgets solvers.
+# images ablation budgets.  Not solvers.py: least_squares takes data of a processor.
 # A step done again replaces its rows and no others, so a stop between two steps loses
 # nothing.  Large files stay in WORK (30 GB, best in memory); OUT gets the results.
 # BARTORCH: where `pip install --no-deps --target` put it; only its own rows see it.
@@ -62,12 +62,6 @@ for step in "$@"; do
     budgets)
         python -u "$here/budgets.py" run "$OUT/budgets" --revision "${REVISION:?}" \
             --base "$OUT/ablation" --device cuda --lock "$LOCK" --threads 16
-        ;;
-    solvers)
-        for problem in random regular weighted radial mix; do
-            held python -u "$here/solvers.py" run "$OUT/solvers" --device cuda \
-                --revision "${REVISION:?}" --size 512 --problems "$problem"
-        done
         ;;
     images)  # the middle slices of what every library gave, for the figures
         python - "$WORK" "$OUT" <<'P'
