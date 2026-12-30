@@ -36,6 +36,8 @@ PROGRAMS = {
     "irgnm": ("R2 straight from k-space", ["R2", "Water"], ["1/s", "a.u."]),
     "admm": ("Total variation, ADMM", ["Image"], ["a.u."]),
 }
+#: The programs return R2 in units of 20 per second (``scale`` in bench/uncertainty.py).
+SCALE = {"R2": 20.0}
 COUNTS = (5, 10, 20, 50, 100, 200)
 WAYS = {"probes": "Derivative (MRLang)", "replicas": "Repeated runs"}
 COILS, ECHOES, STD = 8, 8, 2e-3
@@ -226,13 +228,14 @@ def shown_maps(folder, program):
     ref = np.load(folder / f"{program}.reference.npz")
     got = np.load(folder / f"{program}.probes.{max(COUNTS)}.npz")["std"][0]
     _, names, units = PROGRAMS[program]
-    keep = inside(got.shape[-1])
-    top = float(np.percentile(ref["std"][0][keep], 99))
-    high = float(np.percentile(ref["made"][0][keep], 99.5))
+    keep, scale = inside(got.shape[-1]), SCALE.get(names[0], 1.0)
+    got, std, made = got * scale, ref["std"][0] * scale, ref["made"][0] * scale
+    top = float(np.percentile(std[keep], 99))
+    high = float(np.percentile(made[keep], 99.5))
     noise = "SD of " + names[0]
     return [
-        (names[0], units[0], ref["made"][0] * keep, (0, high), "viridis"),
-        (f"{noise}, repeated runs", units[0], ref["std"][0] * keep, (0, top), "magma"),
+        (names[0], units[0], made * keep, (0, high), "viridis"),
+        (f"{noise}, repeated runs", units[0], std * keep, (0, top), "magma"),
         (f"{noise}, derivative", units[0], got * keep, (0, top), "magma"),
     ]
 
@@ -288,10 +291,15 @@ def figure(folder, said, to) -> None:
             rows = [r for r in s["rows"] if r["way"] == way and r["status"] == "ok"]
             x, y = [r["s"] for r in rows], [100 * r["relative_rms"][0] for r in rows]
             ax.plot(x, y, "o-", ms=4, lw=1.4, color=colours[way], label=label)
+            dy = 5 if way == "replicas" else -11
             for r, a, b in zip(rows, x, y, strict=True):
                 if r["count"] in (COUNTS[0], COUNTS[-1]):
                     ax.annotate(
-                        str(r["count"]), (a, b), (3, 4), textcoords="offset points"
+                        str(r["count"]),
+                        (a, b),
+                        (0, dy),
+                        textcoords="offset points",
+                        ha="center",
                     )
         floor = 100 * s["reference_error"]
         ax.axhline(floor, color="#666666", lw=0.8, ls=":")

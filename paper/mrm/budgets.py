@@ -1,0 +1,162 @@
+"""One ``A^H A x`` in less and less memory (S5B and S5C, on a processor).
+
+    python paper/mrm/budgets.py run OUT --revision SHA --base RESULTS/ablation
+    python paper/mrm/budgets.py panels OUT
+
+The encodings, inputs, reference and ways of measuring are those of ``ablation.py``.
+The budgets are shares of what the compiled product held there without one, which is
+``--base``.  A budget is of working memory: it can not go below what the operator needs
+to keep, and rows tell what was asked for and what was held.
+"""
+
+import argparse
+import json
+import pathlib
+import statistics
+import subprocess
+import sys
+import tempfile
+import types
+
+import ablation as ab
+
+SHARES = (1, 1 / 2, 1 / 4, 1 / 8, 1 / 16)
+CASES = ("lines3d", "subspace", "radial", "field")
+
+
+def run(args) -> None:
+    args.dir.mkdir(parents=True, exist_ok=True)
+    for case in args.cases:
+        base = json.loads((args.base / f"{case}.compiled.json").read_text())
+        if base["revision"] != args.revision:
+            raise SystemExit("the base is of another revision")
+        free = base["applying_bytes"]
+        said = {"case": case, "revision": args.revision, "rows": []}
+        said |= {"configuration": base["configuration"], "unrestricted_bytes": free}
+        with tempfile.TemporaryDirectory() as work:
+            ref = pathlib.Path(work) / "reference.pt"
+            make = [sys.executable, ab.__file__, "reference", str(args.dir)]
+            make += ["--case", case, "--reference", str(ref)]
+            subprocess.run([*make, "--threads", str(args.threads)], check=True)
+            for share in (None, *SHARES):
+                budget = None if share is None else max(int(free * share), 1 << 20)
+                row = {"share": share, "budget_bytes": budget, "status": "ok"}
+                child = types.SimpleNamespace(dir=args.dir, threads=args.threads)
+                times = []
+                for what in ("time",) * args.starts + ("memory",):
+                    row |= ab._child(child, case, "compiled", what, ref, budget)
+                    if row["status"] != "ok":
+                        break
+                    if what == "time":
+                        times.append(statistics.median(row.pop("evaluation_ms")))
+                row.pop("plan", None)
+                if row["status"] == "ok":
+                    row |= {"starts_ms": times, "median_ms": statistics.median(times)}
+                    allowed = base["configuration"]["rtol"]
+                    if not row["relative_l2"] <= allowed:
+                        row |= {"status": "incorrect", "reason": "above the tolerance"}
+                said["rows"].append(row)
+                print(case, row, flush=True)
+        (args.dir / f"{case}.json").write_text(json.dumps(said, indent=1) + "\n")
+
+
+def panels(args) -> None:
+    found = [args.dir / f"{c}.json" for c in CASES]
+    rows = [json.loads(p.read_text()) for p in found if p.is_file()]
+
+    def panel(label, value):
+        series = []
+        for s in rows:
+            points = []
+            for r in s["rows"]:
+                if r["share"] is None:
+                    continue
+                if r["status"] == "ok":
+                    points.append({"x": r["share"], "y": value(r, s), "status": "ok"})
+                else:
+                    points.append({"status": r["status"], "reason": r["reason"]})
+            series.append({"label": ab.CASES[s["case"]][0], "points": points[::-1]})
+        return {
+            "kind": "xy",
+            "provenance": {
+                "dataset": f"{len(rows)} encodings",
+                "revision": rows[0]["revision"],
+                "configuration": "compiled A^H A x; cpu; sizes of ablation.py",
+                "source": "paper/mrm/budgets.py",
+                "scope": "development",
+            },
+            "xLabel": "Budget / memory without one",
+            "yLabel": label,
+            "xScale": "log",
+            "yScale": "log",
+            "connect": True,
+            "series": series,
+        }
+
+    def held(r, s):
+        return r["applying_bytes"] / 2**20
+
+    def slower(r, s):
+        return r["median_ms"] / s["rows"][0]["median_ms"]
+
+    out = {
+        "S5B": panel("Working memory held (MiB)", held),
+        "S5C": panel("Time / time without a budget", slower),
+    }
+    text = json.dumps({"schemaVersion": 1, "panels": out}, indent=1, allow_nan=False)
+    (args.dir / "panels.json").write_text(text + "\n")
+    figure(rows, args.dir / "budgets")
+
+
+def figure(rows, to) -> None:
+    """Time against what was really held, a line per encoding."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    colours = ("#2a78d6", "#eb6834", "#1baf7a", "#eda100")
+    plt.rcParams.update(
+        {"font.family": "sans-serif", "font.size": 7, "pdf.fonttype": 42}
+    )
+    plt.rcParams.update(
+        {"font.sans-serif": ["Arial", "Liberation Sans", "DejaVu Sans"]}
+    )
+    fig, axes = plt.subplots(1, len(rows), figsize=(7.1, 2.1), layout="constrained")
+    for ax, s, c in zip(axes, rows, colours, strict=False):
+        good = [r for r in s["rows"] if r["status"] == "ok"]
+        good.sort(key=lambda r: r["applying_bytes"])
+        x = [r["applying_bytes"] / 2**20 for r in good]
+        ax.plot(x, [r["median_ms"] for r in good], "o-", ms=4, lw=1.2, color=c)
+        for r, at in zip(good, x, strict=True):
+            if r["share"] is None:
+                ax.plot(at, r["median_ms"], "o", ms=8, mfc="none", color="#191919")
+        ax.set_title(ab.CASES[s["case"]][0].replace(", ", ",\n"), fontsize=7.5)
+        ax.set_xlim(left=0)
+        ax.set_ylim(bottom=0)
+        ax.set_xlabel("Memory held (MiB)")
+        ax.grid(color="#e4e4e4", lw=0.6)
+        ax.spines[["top", "right"]].set_visible(False)
+    axes[0].set_ylabel("Time of one $A^HA\\,x$ (ms)")
+    for end in ("pdf", "svg", "png"):
+        fig.savefig(f"{to}.{end}", dpi=300, facecolor="white")
+    plt.close(fig)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("do", choices=["run", "panels"])
+    ap.add_argument("dir", type=pathlib.Path)
+    ap.add_argument("--revision", default="")
+    ap.add_argument("--base", type=pathlib.Path)
+    ap.add_argument("--cases", nargs="+", default=list(CASES), choices=list(CASES))
+    ap.add_argument("--starts", type=int, default=3)
+    ap.add_argument("--threads", type=int, default=4)
+    args = ap.parse_args()
+    if args.do == "run" and not (args.revision and args.base):
+        ap.error("--revision and --base are needed")
+    {"run": run, "panels": panels}[args.do](args)
+
+
+if __name__ == "__main__":
+    main()
