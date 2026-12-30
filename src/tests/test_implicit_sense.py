@@ -1,0 +1,106 @@
+"""Full Cartesian stationary fits against a dense real Newton solve."""
+
+import mrlang as mr
+import pytest
+import torch
+
+
+def _reference(y, prior, times, maps, lam):
+    def fourier(n):
+        axis = torch.arange(n, dtype=times.dtype) - n // 2
+        return torch.exp(-2j * torch.pi * torch.outer(axis, axis) / n) / n**0.5
+
+    dft = torch.kron(*(fourier(n) for n in maps.shape[1:]))
+
+    def unpack(v):
+        return torch.view_as_complex(v.view(*prior.shape, 2))
+
+    def objective(v):
+        rate, water = unpack(v)
+        echoes = water * torch.exp(-25 * times[:, None, None] * rate.real)
+        samples = (echoes[:, None] * maps).flatten(-2) @ dft.T
+        residual = samples.view_as(y) - y
+        penalty = torch.view_as_real(unpack(v) - prior).square().sum()
+        return (torch.view_as_real(residual).square().sum() + lam * penalty) / 2
+
+    gradient = torch.func.grad(objective)
+    hessian = torch.func.jacrev(gradient)
+    start = torch.stack((prior[0], torch.zeros_like(prior[1])))
+    v = torch.view_as_real(start).flatten()
+    for _ in range(8):
+        v = v - torch.linalg.solve(hessian(v), gradient(v))
+    assert gradient(v).norm() < 1e-12
+    return unpack(v)
+
+
+def test_full_sense_implicit_products():
+    gen = torch.Generator().manual_seed(294)
+
+    def image(*shape):
+        return torch.randn(*shape, dtype=torch.complex64, generator=gen)
+
+    prior = image(2, 2, 3)
+    prior[0] = 0.5 + 0.1 * prior[0].real
+    times = torch.tensor([0.005, 0.014, 0.028])
+    maps = image(2, 2, 3)
+    maps[:, 0, 1] = 0
+    y = image(3, 2, 2, 3)
+    inputs = y, prior, times, maps, torch.tensor(4.0)
+    directions = tuple(
+        torch.randn(a.shape, dtype=a.dtype, generator=gen) for a in inputs
+    )
+    directions[2].mul_(0.005)
+
+    def products(fit, args):
+        for a in args:
+            a.requires_grad_()
+        z = fit(*args)
+        g = torch.autograd.grad(
+            torch.view_as_real(z - 0.25).square().mean(), args, create_graph=True
+        )
+        hv = torch.autograd.grad(
+            g, args, tuple(d.to(a) for a, d in zip(args, directions, strict=True))
+        )
+        return (z, *g, *hv)
+
+    expected = products(
+        _reference, tuple(a.cdouble() if a.is_complex() else a.double() for a in inputs)
+    )
+    candidate = expected[0].detach().cfloat()
+
+    def fit(y, prior, times, maps, lam):
+        model = mr.MultiEcho(times, (2, 3), field=False, scale={"R2": 25.0})
+        return mr.implicit_echo_fit(
+            model, y, prior, solution=candidate, lam=lam, encoding=mr.Sense(maps)
+        )
+
+    actual = products(fit, inputs)
+    for got, want in zip(actual, expected, strict=True):
+        torch.testing.assert_close(got, want.to(got), rtol=5e-4, atol=2e-5)
+    fixed = fit(y, prior, times, maps.detach(), inputs[-1])
+    torch.testing.assert_close(
+        torch.autograd.grad(fixed, y, fixed.detach())[0],
+        torch.autograd.grad(fit(*inputs), y, fixed.detach())[0],
+    )
+    with torch.no_grad():
+        torch.testing.assert_close(fit(*inputs), candidate)
+        with pytest.raises(ArithmeticError, match="stationarity"):
+            fit(y * 2, *inputs[1:])
+
+
+def test_implicit_encoding_guards():
+    model = mr.MultiEcho([0.01, 0.02], (2, 3), field=False)
+    prior = model.initial()
+    maps = torch.ones(2, 2, 3, dtype=prior.dtype)
+    data = torch.zeros(2, 2, 2, 3, dtype=prior.dtype)
+
+    def fit(op):
+        return mr.implicit_echo_fit(
+            model, data, prior, lam=1, solution=prior, encoding=op
+        )
+
+    with pytest.raises(NotImplementedError, match="unmasked"):
+        fit(mr.Sense(maps, mask=torch.ones(2, 3)))
+    with torch.autograd.forward_ad.dual_level():
+        with pytest.raises(NotImplementedError, match="reverse mode"):
+            fit(mr.Sense(maps))

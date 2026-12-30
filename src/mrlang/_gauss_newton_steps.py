@@ -85,7 +85,7 @@ def _encoded_shape(model, encoding):
         or torch._C._are_functorch_transforms_active()
     ):
         raise NotImplementedError(
-            "encoded echo steps support autograd reverse mode only"
+            "encoded echo fits support autograd reverse mode only"
         )
     if not isinstance(encoding, _Compose) or tuple(map(type, encoding.factors)) not in (
         (FFT, Coils),

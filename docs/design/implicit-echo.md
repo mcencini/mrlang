@@ -21,6 +21,35 @@ steps. Use [gauss_newton_steps](gauss-newton-steps.md) for derivatives
 of fixed iterations. The original `gauss_newton` implicit rule still
 omits residual curvature.
 
+## Fully sampled Cartesian SENSE
+
+For complex64 CPU coil maps shared across echoes, pass the observed
+k-space data of shape `(echoes, coils, *spatial)` and a detached candidate
+for the encoded objective `||E F(x) - y||² + lam ||x - x0||²`.
+
+```python
+maps.requires_grad_()
+E = mr.Sense(maps)
+x = mr.implicit_echo_fit(model, y, x0, solution=fit, lam=lam, encoding=E)
+(g,) = torch.autograd.grad(x.abs().square().mean(), maps, create_graph=True)
+```
+
+The spatial FFT is unitary. Consequently `E* E` multiplies by the sum
+of squared coil magnitudes at each voxel. The signal pullback acts on
+`power * F(x) - E* y`. Both the power and the adjoint data depend on
+the maps. No division is needed, even where all maps vanish. The local
+Hessian checks below still apply.
+
+Construct E with gradients enabled and keep it fixed through backward.
+Encoded fits support reverse mode including mixed second derivatives.
+Sampling factors are refused even for a mask of ones. A general mask can
+couple spatial sites and invalidate the local solves. For a finite fit
+with trainable sampling weights see [encoded steps](gauss-newton-steps.md).
+
+`src/tests/test_implicit_sense.py` checks gradients and joint Hessian
+products in the observations, prior, times, maps and penalty against a
+complex128 DFT and a converged dense real Newton solve.
+
 ## Local contract
 
 Write `r = F(x) - y` in real coordinates including both parts of each
@@ -51,7 +80,7 @@ is `-(∂G/∂p)ᵀu`. Reverse-over-reverse differentiates this computation,
 including the implicit dependence of the saved output on p. Keep inputs
 and model fixed through backward.
 
-For a simultaneous parameter perturbation dp, the forward derivative
+For unencoded fits with simultaneous parameter perturbation dp, the forward derivative
 solves `H dx = -(∂G/∂p) dp`. The right side comes from transposing the
 same linear parameter pullback. This avoids opening a nested forward AD
 level. For example, perturb only the penalty on an accepted fit.
