@@ -123,7 +123,12 @@ def _validate(a, b, implicit):
             forward = op.H if op.adjoint else op
             if op.traj is not forward.traj or op.weights is not forward.weights:
                 raise ValueError("need matching NUFFT inputs")
-            _shifted._structure(forward)
+            # A batched transform is eligible only as the direct SENSE
+            # pair. Check the full encoding, including the coil expansion.
+            if forward.batch:
+                _shifted._structure(a.H if op.adjoint else a)
+            else:
+                _shifted._structure(forward)
             if implicit:
                 weights.append(op.traj)
                 if op.weights is not None:

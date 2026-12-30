@@ -116,13 +116,18 @@ def test_refuse_derived_coil_weight_change(action):
 
 @pytest.mark.parametrize("method", ["lsqr", "lsmr", "tune"])
 @pytest.mark.parametrize("weighted", [False, True])
-def test_radial_data_derivatives(method, weighted):
+@pytest.mark.parametrize("coils", [1, 2])
+def test_radial_data_derivatives(method, weighted, coils):
     from test_precond import spokes
 
     traj = spokes(4, 3)
     w = torch.linspace(0.5, 1, 8) * (1 + 0.2j) if weighted else None
-    op = mr.NUFFT(traj, (4, 4), weights=w, toeplitz=False)
     g = torch.Generator().manual_seed(259)
+    shape = (4, 4) if coils == 1 else (coils, 4, 4)
+    op = mr.NUFFT(traj, shape, weights=w, toeplitz=False)
+    if coils > 1:
+        maps = torch.randn(shape, generator=g, dtype=torch.complex64)
+        op = op @ mr.Coils(maps, (4, 4))
     b = torch.randn(op.oshape, generator=g, dtype=torch.complex64)
     db = b.flip(0).conj()
     opts = dict(damp=0.8, check=1, tol=5e-6)
@@ -178,3 +183,39 @@ def test_radial_inputs_fixed_through_replay_and_backward(name, replace):
         plan.solve(b)
     with pytest.raises(RuntimeError, match="modified|tensor replaced"):
         x.real.sum().backward()
+
+
+def test_radial_sense_state_and_mutation():
+    from test_precond import spokes
+
+    maps = torch.ones(2, 4, 4, dtype=torch.complex64)
+    op = mr.NUFFT(spokes(4, 3), maps.shape, toeplitz=False) @ mr.Coils(maps, (4, 4))
+    b = torch.ones(op.oshape, dtype=maps.dtype)
+    g = torch.ones(op.ishape, dtype=maps.dtype)
+    # The adjoint LSQR problem needs four data and two image vectors.
+    cap = 4 * b.nbytes + 2 * g.nbytes
+    opts = dict(damp=1.0, check=1, cotangent=g, rounds=3)
+    with pytest.raises(MemoryError):
+        mr.tune_least_squares(op, b, max_state_bytes=cap - 1, **opts)
+    plan = mr.tune_least_squares(op, b, max_state_bytes=cap, **opts)
+    assert plan.method == "lsqr"
+    y = plan.solve(b.requires_grad_()).x
+    torch.autograd.grad(y, b, g, retain_graph=True)
+    maps.mul_(1.125)
+    with pytest.raises(RuntimeError, match="retune"):
+        plan.solve(b)
+    with pytest.raises(RuntimeError, match="modified"):
+        y.real.sum().backward()
+
+
+def test_radial_sense_requires_direct_pair():
+    from test_precond import spokes
+
+    maps = torch.ones(2, 4, 4, dtype=torch.complex64)
+    coils = mr.Coils(maps, (4, 4))
+    batched = mr.NUFFT(spokes(4, 3), maps.shape, toeplitz=False)
+    approx = mr.NUFFT(spokes(4, 3), maps.shape, toeplitz=True) @ coils
+    for op in (batched, batched.H, approx, approx.H):
+        b = torch.ones(op.oshape, dtype=maps.dtype)
+        with pytest.raises(ValueError, match="direct NUFFT"):
+            mr.lsqr(op, b, damp=1.0, implicit=True)
