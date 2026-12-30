@@ -42,13 +42,41 @@ Hessian checks below still apply.
 
 Construct E with gradients enabled and keep it fixed through backward.
 Encoded fits support reverse mode including mixed second derivatives.
-Sampling factors are refused even for a mask of ones. A general mask can
-couple spatial sites and invalidate the local solves. For a finite fit
-with trainable sampling weights see [encoded steps](gauss-newton-steps.md).
+For full sampling, omit the mask. For a finite fit with trainable
+sampling weights see [encoded steps](gauss-newton-steps.md).
+
+## Alternating Cartesian lines
+
+A fixed binary mask may retain every other index on one even spatial
+axis. Both offsets work. For a 2D scan with even height, use
+`mask = (torch.arange(height) % 2 == 0)[:, None]` and
+`E = mr.Sense(maps, mask=mask)` in the encoded example, with observations
+and candidate from that scan. The same mask must apply to all coils
+and echoes. Arbitrary patterns, extra central lines and trainable masks
+are refused because their derivatives can couple more sites.
+
+For length n along the sampled axis, let T shift an image by n/2.
+Write s = 1 if the mask keeps DC, and s = −1 otherwise. In a centered
+FFT the DC index is n/2. For the unitary Fourier transform U and this
+mask M, the alternating frequencies give `U* M U = (I + s T) / 2`.
+With coil maps c the corresponding SENSE normal is
+
+```text
+(E* E u)(i) = ½ sum_c |c(i)|² u(i)
+            + ½ s sum_c conj(c(i)) c(i + n/2) u(i + n/2).
+```
+
+Indices wrap along the sampled axis. Both coefficients and `E* y`
+remain differentiable in the maps. The signal pullback acts on
+`E* E F(x) - E* y`. Grouping the two coupled sites on the map axis
+keeps the complete off-diagonal terms and residual curvature. Each
+real Hessian block doubles in width and the number of blocks halves.
+Storing all blocks therefore costs twice as much as for full sampling.
 
 `src/tests/test_implicit_sense.py` checks gradients and joint Hessian
 products in the observations, prior, times, maps and penalty against a
-complex128 DFT and a converged dense real Newton solve.
+complex128 DFT and a converged dense real Newton solve for full sampling
+and both offsets of an alternating mask.
 
 ## Local contract
 
@@ -61,14 +89,14 @@ H = JᵀJ + sum_i r_i Hessian(F_i) + lam I.
 ```
 
 Only unsmoothed MultiEcho and InversionMultiEcho with a single complex64
-CPU data set are eligible. Each spatial site has its own block H. One
-pullback per real map coordinate obtains that column of every transposed
+CPU data set are eligible. Each site or alias pair has one
+block H. A pullback per real coordinate gives a column of each transposed
 block. This uses storage proportional to voxel count times the square of
 the real coordinate count. It forms neither a global matrix nor a history
 of solver iterations. Local spectral checks and solves run in double
 precision on derivatives of the single-precision expression.
 
-At every voxel require a positive definite Hessian, spectral condition
+For each block require a positive definite Hessian, spectral condition
 number at most `max_condition` (default 10000, range 1 to 100000), and
 `||H⁻¹G|| ≤ tol max(1, ||x||)` (default 1e-5, positive up to 0.01).
 The last check bounds a proposed Newton correction in map coordinates.

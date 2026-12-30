@@ -1,11 +1,11 @@
-"""Full Cartesian stationary fits against a dense real Newton solve."""
+"""Full and alternating Cartesian fits against a dense real Newton solve."""
 
 import mrlang as mr
 import pytest
 import torch
 
 
-def _reference(y, prior, times, maps, lam):
+def _reference(y, prior, times, maps, lam, mask):
     def fourier(n):
         axis = torch.arange(n, dtype=times.dtype) - n // 2
         return torch.exp(-2j * torch.pi * torch.outer(axis, axis) / n) / n**0.5
@@ -19,7 +19,8 @@ def _reference(y, prior, times, maps, lam):
         rate, water = unpack(v)
         echoes = water * torch.exp(-25 * times[:, None, None] * rate.real)
         samples = (echoes[:, None] * maps).flatten(-2) @ dft.T
-        residual = samples.view_as(y) - y
+        prediction = samples.view_as(y)
+        residual = (prediction if mask is None else prediction * mask) - y
         penalty = torch.view_as_real(unpack(v) - prior).square().sum()
         return (torch.view_as_real(residual).square().sum() + lam * penalty) / 2
 
@@ -33,18 +34,32 @@ def _reference(y, prior, times, maps, lam):
     return unpack(v)
 
 
-def test_full_sense_implicit_products():
+@pytest.mark.parametrize(
+    "shape,axis,offset",
+    [
+        ((2, 3), None, None),
+        ((4, 3), 0, 0),
+        ((2, 6), 1, 0),
+        ((2, 6), 1, 1),
+    ],
+)
+def test_sense_implicit_products(shape, axis, offset):
     gen = torch.Generator().manual_seed(294)
 
     def image(*shape):
         return torch.randn(*shape, dtype=torch.complex64, generator=gen)
 
-    prior = image(2, 2, 3)
+    mask = None
+    if axis is not None:
+        mask = torch.arange(shape[axis]) % 2 == offset
+        if axis == 0:
+            mask = mask[:, None]
+    prior = image(2, *shape)
     prior[0] = 0.5 + 0.1 * prior[0].real
     times = torch.tensor([0.005, 0.014, 0.028])
-    maps = image(2, 2, 3)
+    maps = image(2, *shape)
     maps[:, 0, 1] = 0
-    y = image(3, 2, 2, 3)
+    y = image(3, 2, *shape)
     inputs = y, prior, times, maps, torch.tensor(4.0)
     directions = tuple(
         torch.randn(a.shape, dtype=a.dtype, generator=gen) for a in inputs
@@ -64,14 +79,20 @@ def test_full_sense_implicit_products():
         return (z, *g, *hv)
 
     expected = products(
-        _reference, tuple(a.cdouble() if a.is_complex() else a.double() for a in inputs)
+        lambda *inputs: _reference(*inputs, mask),
+        tuple(a.cdouble() if a.is_complex() else a.double() for a in inputs),
     )
     candidate = expected[0].detach().cfloat()
 
     def fit(y, prior, times, maps, lam):
-        model = mr.MultiEcho(times, (2, 3), field=False, scale={"R2": 25.0})
+        model = mr.MultiEcho(times, shape, field=False, scale={"R2": 25.0})
         return mr.implicit_echo_fit(
-            model, y, prior, solution=candidate, lam=lam, encoding=mr.Sense(maps)
+            model,
+            y,
+            prior,
+            solution=candidate,
+            lam=lam,
+            encoding=mr.Sense(maps, mask=mask),
         )
 
     actual = products(fit, inputs)
@@ -104,3 +125,38 @@ def test_implicit_encoding_guards():
     with torch.autograd.forward_ad.dual_level():
         with pytest.raises(NotImplementedError, match="reverse mode"):
             fit(mr.Sense(maps))
+
+
+def test_alias_condition_and_mask_guards():
+    model = mr.MultiEcho([0.01, 0.02], (4, 3), field=False)
+    prior = model.initial()
+    maps = torch.ones(1, 4, 3, dtype=prior.dtype)
+    data = torch.zeros(2, 1, 4, 3, dtype=prior.dtype)
+    mask = torch.tensor([1.0, 0.0, 1.0, 0.0])[:, None]
+
+    def fit(pattern, limit=4):
+        return mr.implicit_echo_fit(
+            model,
+            data,
+            prior,
+            solution=prior,
+            lam=1,
+            encoding=mr.Sense(maps, mask=pattern),
+            max_condition=limit,
+        )
+
+    # At zero water the rate block is I. The two echoes make the water
+    # block [[2,1],[1,2]] per pair, giving condition 3. Checking only
+    # the diagonal entries would miss the violation of the 2.5 limit.
+    torch.testing.assert_close(fit(mask), prior)
+    with pytest.raises(ArithmeticError, match="ill-conditioned"):
+        fit(mask, 2.5)
+    for pattern in (
+        torch.tensor([1.0, 0.0, 1.0]),
+        mask * 0.5,
+        torch.tensor([1.0, 1.0, 0.0, 0.0])[:, None],
+    ):
+        with pytest.raises(NotImplementedError, match="alternating"):
+            fit(pattern)
+    with pytest.raises(NotImplementedError, match="fixed sampling"):
+        fit(mask.requires_grad_())

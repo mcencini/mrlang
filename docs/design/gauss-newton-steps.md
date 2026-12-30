@@ -87,7 +87,8 @@ mixed second derivatives. A Boolean mask fixes the sampling decisions.
 Only spatial FFT after coil expansion, optionally followed by Sampling,
 is eligible. Forward AD and torch.func transforms of encoded steps are
 refused. The [implicit fit](implicit-echo.md) accepts unencoded data
-or a shared Cartesian Sense encoding without sampling weights.
+or a shared Cartesian Sense encoding with full sampling or a fixed
+alternating mask on one even spatial axis.
 
 `src/tests/test_encoded_echo_steps.py` compares a weighted two-coil
 case with a dense complex128 DFT and projected real Jacobian systems.

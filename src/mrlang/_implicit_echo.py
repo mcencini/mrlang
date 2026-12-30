@@ -1,4 +1,4 @@
-"""Checked implicit sensitivities of voxelwise echo fits."""
+"""Checked implicit sensitivities of voxel and paired-site echo fits."""
 
 from copy import copy
 
@@ -17,7 +17,51 @@ def _unpack(v):
     return torch.view_as_complex(v.contiguous().unflatten(-1, (-1, 2))).movedim(-1, 0)
 
 
-def _equation(model):
+def _fold(z, axis):
+    # Treat a pair of aliased sites as one site with twice as many maps.
+    return z if axis is None else torch.cat(z.chunk(2, dim=axis), dim=0)
+
+
+def _unfold(z, axis):
+    return z if axis is None else torch.cat(z.chunk(2, dim=0), dim=axis)
+
+
+def _normal(encoding):
+    *sampling, fourier, coils = encoding.factors
+    # The weights prepared for kernels are detached for trainable maps.
+    maps = coils._live_weights() if "_live" in vars(coils) else as_given(coils)
+    maps = maps.expand(coils.oshape)
+    power = (maps.real.square() + maps.imag.square()).sum(0)
+    if not sampling:
+        return None, (power,)
+
+    mask = sampling[0]
+    values = as_given(mask).expand(mask.oshape)
+    if "_live" in vars(mask) or values.requires_grad:
+        raise NotImplementedError("implicit echo fits require fixed sampling")
+
+    # F* M F = (I + sign T)/2, T shifts by half a field of view.
+    # In a centered FFT, index n//2 rather than zero is DC.
+    for axis in fourier.axes:
+        n = values.shape[axis]
+        if n % 2:
+            continue
+        shape = [1] * values.ndim
+        shape[axis] = n
+        even = (torch.arange(n, device=values.device) % 2 == 0).view(shape)
+        for offset, pattern in enumerate((even, ~even)):
+            if torch.equal(values, pattern.expand_as(values)):
+                dc = n // 2 if fourier.centered else 0
+                sign = 1 if dc % 2 == offset else -1
+                shifted = maps.roll(n // 2, dims=axis)
+                cross = (maps.conj() * shifted).sum(0) * (sign * 0.5)
+                return axis, (0.5 * power, cross)
+    raise NotImplementedError(
+        "implicit fits need unmasked or alternating binary Sense on one even axis"
+    )
+
+
+def _equation(model, axis):
     # Keep model tensors as explicit arguments of the partial derivative.
     # Otherwise their contribution through the solution could be counted twice.
     fixed = copy(model)
@@ -29,17 +73,23 @@ def _equation(model):
         raise TypeError("expected floating or complex model tensors")
 
     def gradient(x, y, x0, lam, power, *weights):
+        x = _unfold(x, axis)
+        if axis is not None:
+            cross, *weights = weights
         f = copy(fixed)
         vars(f).update(zip(names, weights, strict=True))
 
         prediction, pull = torch.func.vjp(f, x)
-        return pull(power * prediction - y)[0] + lam * (x - x0)
+        normal = power * prediction
+        if axis is not None:
+            normal = normal + cross * prediction.roll(x.shape[axis] // 2, dims=axis)
+        return _fold(pull(normal - y)[0] + lam * (x - x0), axis)
 
     return gradient, params
 
 
 def _blocks(point, pull):
-    # Spatial sites are independent. One pullback per real map coordinate
+    # Blocks are independent. One pullback per real block coordinate
     # supplies that column of every local transposed Hessian at once.
     columns = []
     for i in range(len(point)):
@@ -121,15 +171,16 @@ def implicit_echo_fit(
 
     Supply a stationary solution of ||model(x) - y||² + lam ||x - x0||²
     with a positive penalty, from the solver of your choice. The returned
-    value is unchanged. For each voxel the full real Hessian must be
+    value is unchanged. For each site or alias pair the real Hessian must be
     positive definite with condition number at most max_condition and
     the Newton correction norm at most tol * max(1, ||x||).
 
     Supports unsmoothed MultiEcho and InversionMultiEcho, one complex64
     CPU fit, torch.autograd.forward_ad and mixed reverse products.
-    For reverse derivatives with a shared full Cartesian Sense encoding,
+    For reverse derivatives with a shared Cartesian Sense encoding,
     pass encoding=mr.Sense(maps) and y of shape (echoes, coils, *spatial).
-    The prediction then becomes encoding(model(x)). Masks are unsupported.
+    The prediction then becomes encoding(model(x)). An optional fixed
+    binary mask may select either parity on one even spatial axis.
     Checks are local to the supplied branch. The candidate must carry
     neither a gradient history nor a forward tangent. For finite
     iterations use :func:`gauss_newton_steps`.
@@ -144,18 +195,6 @@ def implicit_echo_fit(
     ):
         raise ValueError("supply a detached solution for implicit differentiation")
     lam = _fit_penalty(model, y, x0, lam, encoding)
-    if encoding is None:
-        power = y.real.new_ones(())
-    else:
-        # _fit_penalty validates FFT @ Coils with optional Sampling. Only
-        # the unmasked unitary FFT cancels here for arbitrary trainable maps.
-        if len(encoding.factors) != 2:
-            raise NotImplementedError("implicit fits need unmasked Cartesian Sense")
-        coils = encoding.factors[-1]
-        # The weights prepared for kernels are detached for trainable maps.
-        maps = coils._live_weights() if "_live" in vars(coils) else as_given(coils)
-        power = (maps.real.square() + maps.imag.square()).sum(0)
-        y = encoding.H(y)
     if (
         solution.shape != x0.shape
         or solution.dtype != x0.dtype
@@ -167,15 +206,21 @@ def implicit_echo_fit(
         raise ValueError("tol must be positive and at most 0.01")
     if type(max_condition) not in (int, float) or not 1 <= max_condition <= 1e5:
         raise ValueError("max_condition must be between 1 and 100000")
-    equation, params = _equation(model)
-    return _Stationary.apply(
+    if encoding is None:
+        axis, normal = None, (y.real.new_ones(()),)
+    else:
+        axis, normal = _normal(encoding)
+        y = encoding.H(y)
+    equation, params = _equation(model, axis)
+    result = _Stationary.apply(
         equation,
         tol,
         max_condition,
-        solution,
+        _fold(solution, axis),
         y,
         x0,
         torch.as_tensor(lam, dtype=torch.float32),
-        power,
+        *normal,
         *params,
     )
+    return _unfold(result, axis)
