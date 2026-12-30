@@ -19,6 +19,7 @@ from ._linop import (
     Mix,
     Sampling,
     _Adjoint,
+    _once,
     as_given,
 )
 from ._nufft import NUFFT
@@ -226,7 +227,7 @@ def least_squares(
     with method="auto". Pin either with method="direct" or "cg".
     Both require positive damping. Direct solves support a fixed dense
     Mix with an optional unitary FFT on either or both sides, and
-    eligible single-axis Cartesian SENSE alias groups.
+    eligible Cartesian SENSE alias groups on a product grid.
     The state cap counts solver vectors including x, excluding b and
     operator work. Direct factorization needs an uncapped solve.
     For weighted least squares supply W @ A and W(b) with W the square root
@@ -375,35 +376,58 @@ class _Aliases(NamedTuple):
     mask: LinearOperator
     transform: LinearOperator
     coils: LinearOperator
-    axis: int
-    count: int
-    offset: int
+    strides: tuple[int, ...]
+    offsets: tuple[int, ...]
+
+    @property
+    def count(self):
+        return math.prod(self.strides)
+
+    def group(self, x):
+        # Split each image axis into (copy, site), then put the copies
+        # together as a single Mix dimension. Leave a leading coil alone.
+        d = len(self.strides)
+        for i, stride in enumerate(self.strides):
+            x = x.unflatten(i - d, (stride, -1))
+        x = x.movedim(tuple(range(-2 * d, 0, 2)), tuple(range(-2 * d, -d)))
+        return x.flatten(-2 * d, -d - 1)
+
+    def interleave(self, x):
+        d = len(self.strides)
+        x = x.unflatten(-d - 1, self.strides)
+        return x.movedim(tuple(range(-2 * d, -d)), tuple(range(-2 * d, 0, 2)))
 
     def solve(self, b, lam, tol, dual):
         # In phase-adjusted coordinates the projector averages R copies.
         # At each short-grid site the normal is M.H M / R for the coil
         # matrix M with one column per copy. See docs/design/least-squares.md.
-        axis, r = self.axis, self.count
-        maps = as_given(self.coils).expand(self.coils.oshape)
-        groups = maps.unflatten(axis, (r, -1))
-        w = groups.movedim(axis, 1)
+        r = self.count
+        w = self.group(as_given(self.coils).expand(self.coils.oshape))
         local = Mix(w, w.shape[1:])
         phase = None
-        if self.offset:
-            # At frequency offset + R k, copy j of the short grid has
-            # this relative Fourier phase. Solve for phase * x, keeping
-            # the original columns of M even for near-null directions.
+        if any(self.offsets):
+            # Each sampled axis contributes its relative Fourier phase.
+            # Solve for phase * x, keeping the original columns of M.
             from ._lattice import _turn
 
-            j = torch.arange(r, dtype=torch.float64, device=b.device)
-            phase = _turn(j * self.offset / r).view(r, *([1] * len(self.coils.ishape)))
+            indices = torch.unravel_index(
+                torch.arange(r, device=b.device), self.strides
+            )
+            turns = sum(
+                j.double() * offset / stride
+                for j, offset, stride in zip(
+                    indices, self.offsets, self.strides, strict=True
+                )
+                if offset
+            )
+            phase = _turn(turns).view(r, *([1] * len(self.strides)))
         if dual:
-            data = b.unflatten(axis - 1, (r, -1)).movedim(axis - 1, 0)
+            data = self.group(b)
             if phase is not None:
                 data = phase * data
         else:
             image = self.transform.H(self.mask.H(b))
-            data = image.unflatten(axis, (r, -1)).select(axis, 0)
+            data = image[tuple(slice(n) for n in local.oshape)]
         result = _mix_solve.shifted(
             local,
             data,
@@ -413,14 +437,15 @@ class _Aliases(NamedTuple):
             project="solution" if dual else "rhs",
         )
         if dual:
-            # Give the sampled FFT the R copies with their relative phases undone.
-            full = result.div_(r).unsqueeze(axis).expand_as(groups)
+            # Broadcast before restoring the original grid to avoid a
+            # second full-size copy when applying the phase correction.
+            full = self.interleave(result.div_(r).unsqueeze(1).expand_as(w))
             if phase is not None:
-                full = full * phase.movedim(0, axis - 1).conj()
-            return self.mask(self.transform(full.flatten(axis, axis + 1)))
+                full = full * self.interleave(phase).conj()
+            return self.mask(self.transform(full.reshape(self.coils.oshape)))
         if phase is not None:
             result.mul_(phase.conj())
-        return result.movedim(0, axis - 1).flatten(axis - 1, axis).contiguous()
+        return self.interleave(result).reshape(self.coils.ishape).contiguous()
 
 
 def _aliases(a, limit):
@@ -437,30 +462,41 @@ def _aliases(a, limit):
     fft = transform.op if type(transform) is _Adjoint else transform
     if 0 in fft.axes:
         return None
-    # Test the entire mask, including every coil and any batch axes.
-    pattern = as_given(mask).expand(mask.oshape)
+    # Infer a product lattice from the support projections. Each one
+    # determines a candidate stride and a residue, never eligibility.
+    pattern = _once(as_given(mask).expand(mask.oshape))
+    strides = [1] * len(coils.ishape)
+    offsets = [0] * len(coils.ishape)
+    selected = pattern
     for axis in fft.axes:
         n = pattern.size(axis)
-        along = pattern.movedim(axis, -1)
-        line = along[(0,) * (pattern.ndim - 1)]
+        if n == 1:
+            continue
+        line = pattern.any(dim=tuple(i for i in range(pattern.ndim) if i != axis))
         kept = int(torch.count_nonzero(line))
         if not kept or n % kept:
-            continue
+            return None
         r = n // kept
-        if not 2 <= r <= min(8, coils.oshape[0]) or (limit is not None and r > limit):
+        if r == 1:
             continue
+        strides[axis - 1] = r
+        count = math.prod(strides)
+        if count > min(8, coils.oshape[0]) or (limit is not None and count > limit):
+            return None
         first = line[:r].nonzero().flatten()
         if first.numel() != 1:
-            continue
+            return None
         start = int(first[0])
-        expected = torch.zeros_like(line)
-        expected[start::r] = 1
-        if torch.equal(along, expected.expand_as(along)):
-            offset = (start - (n // 2 if fft.centered else 0)) % r
-            if type(transform) is _Adjoint:
-                offset = -offset
-            return _Aliases(mask, transform, coils, axis, r, offset)
-    return None
+        selected = selected.movedim(axis, 0)[start::r].movedim(0, axis)
+        offset = (start - (n // 2 if fft.centered else 0)) % r
+        offsets[axis - 1] = -offset if type(transform) is _Adjoint else offset
+    # All selected entries must be exactly one, with no samples elsewhere.
+    # This rejects holes, extra lines and nonseparable masks across coils.
+    if math.prod(strides) == 1 or int(pattern.count_nonzero()) != selected.numel():
+        return None
+    if not torch.equal(selected, pattern.new_ones(()).expand_as(selected)):
+        return None
+    return _Aliases(mask, transform, coils, tuple(strides), tuple(offsets))
 
 
 class _MixReduction(NamedTuple):
@@ -579,7 +615,7 @@ def _normal_solve(a, b, damp, tol, iters, check, size, method, reason, reduction
         elif isinstance(reduction, _Aliases):
             x = reduction.solve(b, lam, tol, dual)
             reason = f"independent SENSE alias groups of {reduction.count}"
-            if reduction.offset:
+            if any(reduction.offsets):
                 reason += " with phase correction"
             if dual:
                 reason += " on the data side"

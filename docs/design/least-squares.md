@@ -175,30 +175,45 @@ Mix and data at d = 0.5. Uncapped auto selected direct. Caps of 240,
 208 and 168 bytes selected LSMR, LSQR and CG respectively. All four
 agreed within the tested tolerance. A cap of 167 bytes was rejected.
 
-### Direct Cartesian SENSE with one regular sampling axis
+### Direct Cartesian SENSE on a regular product grid
 
 For fixed CPU `Sampling @ FFT @ Coils` or the same product with a
 binary `Diagonal`, use `method="direct"` or let `allow_normal=True`
-include this candidate. The mask must keep exactly every R-th line
-on one transformed spatial axis of length Rm. Any single offset from
-zero frequency is allowed.
-All coils and other coordinates must agree. Either FFT direction and
-both centering conventions work. The coil axis must remain untransformed.
-Require 2 ≤ R ≤ 8, at least R coils, positive damping and no state cap.
-Automatic selection and tuning also require R ≤ `iters`. A simpler
-diagonal reduction takes precedence where eligible. Mixed offsets,
-extra calibration lines and varying sample magnitudes fail the alias
-test. Spatially coupled regularization falls outside this objective.
+include this candidate. The sampling mask must be a Cartesian product
+of complete regularly spaced lines. On each transformed image axis i,
+of length rᵢ mᵢ, keep one residue class modulo rᵢ. A stride of one
+keeps the entire axis. Require identical masks for every coil and
+batch entry, full sampling on untransformed axes and no coil FFT.
+Either FFT direction and both centering conventions work.
 
-Write P for the binary mask and F for the unitary transform. Let s be
-the retained frequency modulo R relative to zero, negated for an
-inverse FFT. At each sampled frequency the site j·m samples away
-has relative phase qⱼ = exp(−2πi s j/R). As in
-[regular undersampling](regular-undersampling.md), summing over the
-retained frequencies gives zero between sites whose indices differ
-modulo m. Within each group, FᴴPF averages the R phase-adjusted
-entries and multiplies copy j by the conjugate of qⱼ. All other
-transform axes cancel.
+The alias group size R is the product of the strides, so 2 × 3
+sampling requires six columns. Require 2 ≤ R ≤ 8, at least R coils,
+positive damping and no state cap. Automatic selection and tuning
+also require R ≤ `iters`. A simpler diagonal reduction takes precedence
+where eligible. Spatially coupled regularization falls outside this
+objective.
+
+The solver infers candidate strides and starting positions from the
+projection of the support onto each transformed axis. It then verifies
+that every product-grid entry is exactly one and that the number of
+nonzeros equals the size of that grid. Broadcast axes are counted once.
+These checks exclude missing samples, calibration lines, nonbinary
+weights, mixed coil offsets and shears even if individual projections
+appear regular.
+
+Write P for the binary mask and F for the unitary transform. Let sᵢ be
+the retained frequency modulo rᵢ relative to zero, negated for an
+inverse FFT. At sampled frequencies the copy displaced by jᵢ mᵢ
+samples along each axis has relative phase
+
+    q(j) = exp(−2πi Σᵢ sᵢ jᵢ / rᵢ).
+
+As in [regular undersampling](regular-undersampling.md), the Fourier
+sum factors across axes and vanishes if two sites differ modulo mᵢ
+on any axis. Within each group, FᴴPF averages the R phase-adjusted
+entries and multiplies copy j by the conjugate of q(j). Packing the
+copy indices in row-major order gives one column per copy, using the
+same order for the coil maps, phases and image cotangent.
 
 Let Q be diagonal with entries qⱼ, M contain the coil maps as columns,
 v be copy zero of FᴴPb, and K = MᴴM/R + d²I. Solve for Qx and return
@@ -206,20 +221,25 @@ x = QᴴK⁻¹Mᴴv. This keeps the original coil matrix in the factorization.
 For a cotangent g the reverse solve computes MK⁻¹Qg, distributes 1/R of
 it to each copy with its conjugate phase, and applies PF. A nonzero
 offset uses R phase values, and the reverse solve also needs an
-image-sized copy for Qg. The result reason reports phase correction. With zero offset the phase operations are skipped.
+image-sized copy for Qg. The result reason reports phase correction.
+With all offsets zero the phase operations are skipped.
 
-Positive damping makes K invertible even with repeated
-columns. The tiled Mix solver uses complex128 Cholesky or thin SVD,
+Positive damping makes K invertible even with repeated columns.
+The tiled Mix solver uses complex128 Cholesky or thin SVD,
 including the divisor R in both paths. Both directions check the
 original equation after rounding. Besides the usual residual checks,
 the forward reduction applies FᴴP to the data and the reverse applies
-PF to a full coil buffer. The full map layout can also require a copy.
+PF to a full coil buffer. Packing multiple axes can require a full
+map copy and a packed image in the reverse direction. Solver vector
+counts exclude these temporaries. Any state cap excludes direct.
 
 `test_least_squares_aliases.py` compares solutions, gradients and
 Hessian products with independent complex128 matrices, checks a weak
-shift with duplicate columns and rejects six unsupported variants.
+shift with duplicate columns and rejects unsupported variants.
 The dense checks cover both FFT directions, both centering conventions
-and offsets at strides 2, 3, 4, 5 and 8. Loading a policy against a
+and offsets at strides 2, 3, 4, 5 and 8. Product tests include
+2 × 3 sampling, two separated axes of a volume, 2 × 2 × 2 sampling and
+a batch of images sharing maps. Loading a policy against a
 different sample offset fails the encoding check.
 The tuner allows a compact mask to acquire an unmodified expanded copy
 on first use and rejects writes to either representation on replay.
@@ -261,6 +281,42 @@ iterations. Compare within this run since shared-host load can vary.
 | CG | 48.18 | 30 | 8.09e-7 | 303936 |
 | LSQR | 59.49 | 25 | 9.26e-6 | 301628 |
 | LSMR | 90.48 | 25 | 6.61e-6 | 301272 |
+
+#### Multi-axis measurements
+
+For two-axis masks with offset one on both axes, the paired benchmark
+rotates all four solvers on the same eight noisy acquisitions after a
+warmup. Each method occupies every position twice. Each timing includes
+setup and the solver's residual check. An additional check using the
+original A and Aᴴ runs outside the timer. These observations are from
+the same development environment as above, pinned to one CPU on a
+shared host with concurrent jobs and CPU quota throttling. They do
+not establish a representative speedup. Isolated runs for RSS showed
+large wall-time variation, so only the paired times are reported.
+
+| Grid, strides | Method | Median elapsed / CPU ms | Median steps | Peak RSS KiB |
+|---|---|---:|---:|---:|
+| 64², 2 × 2 | Direct | 21.15 / 21.16 | 0 | 301528 |
+| | CG | 121.86 / 121.87 | 25 | 297548 |
+| | LSQR | 134.44 / 134.44 | 25 | 297468 |
+| | LSMR | 118.37 / 118.38 | 20 | 297472 |
+| 96², 2 × 3 | Direct | 26.13 / 26.14 | 0 | 305792 |
+| | CG | 146.79 / 146.80 | 30 | 300932 |
+| | LSQR | 180.44 / 180.33 | 30 | 300348 |
+| | LSMR | 173.98 / 172.61 | 30 | 300248 |
+
+All recomputed relative normal residuals were below 9.64e-6 and
+direct stayed below 1.97e-7. Process peak RSS includes initialization,
+operator work and measurement buffers. Reproduce the two paired runs
+as follows. Replace `paired` with each method name in its own process
+for RSS.
+
+```sh
+PYTHONPATH=src taskset -c 3 python src/tests/bench_least_squares_aliases.py paired 64 2 \
+  --offset 1 --second-stride 2 --second-offset 1
+PYTHONPATH=src taskset -c 3 python src/tests/bench_least_squares_aliases.py paired 96 2 \
+  --offset 1 --second-stride 3 --second-offset 1
+```
 
 ## Timing repeated CPU solves
 
