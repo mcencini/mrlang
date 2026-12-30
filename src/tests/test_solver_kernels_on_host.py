@@ -8,7 +8,7 @@ import mrlang as mr
 import numpy as np
 import pytest
 import torch
-from mrlang import _infimal, _native, _tape
+from mrlang import _infimal, _mix_solve, _native, _tape
 from mrlang._runtime import solver_library
 from test_algebra import cplx, rel
 from test_infimal import pairs
@@ -45,15 +45,19 @@ def card(library, monkeypatch):
 
     there = types.SimpleNamespace(**vars(solver_library("cpu")))
     there.mrlang_cpu_layer = on_card("layer")
+    there.mrlang_cpu_each = on_card("each")
+    there.mrlang_cpu_least_squares = on_card("least_squares")
+    there.mrlang_cpu_least_squares_cg = on_card("least_squares_cg")
     there.mrlang_cpu_lanczos = solver_library("cpu").mrlang_cpu_lanczos
 
-    def run(solve):
+    def run(solve, needed=True):
         with monkeypatch.context() as patch, torch.no_grad():
             patch.setattr(_native, "solver_library", lambda kind, wide=False: there)
             out = solve()
-        assert calls
+        assert calls or not needed
         return out
 
+    run.there = there
     return run
 
 
@@ -388,3 +392,103 @@ def test_a_wavelet_slope_keeps_its_point(
     assert calls
     assert torch.equal(point, kept), (rel(point, kept), rel(got, want))
     assert rel(got, want) < 2e-6
+
+
+@pytest.fixture
+def least(library, card, monkeypatch):
+    """``card`` for ``mr.least_squares``, with a card's way through Python."""
+    steps = library.mrlang_cuda_solves
+
+    def run(solve, needed=True):
+        with monkeypatch.context() as patch:
+            patch.setattr(_mix_solve, "_on_card", lambda device: True)
+            patch.setattr(card.there, "mrlang_cpu_solves", steps, raising=False)
+            return card(solve, needed)
+
+    return run
+
+
+@pytest.mark.parametrize("method", ["lsqr", "lsmr"])
+@pytest.mark.parametrize("damp", [0.0, 0.35])
+@pytest.mark.parametrize("size", [(9, 4), (4, 9), (3, 40)])
+def test_bidiagonalization(least, method, damp, size):
+    """Fewer samples than unknowns, or more: sums of different numbers of parts."""
+    (m, n), many = size, 170 if size[0] == 3 else 1
+    a = cplx(m, n, many, seed=1)
+    A, b = mr.Mix(a, (n, many)), cplx(m, many, seed=2)
+
+    def solve(**how):
+        how = {"iters": 60, "check": 1, "damp": damp, "tol": 1e-5} | how
+        return mr.least_squares(A, b, method=method, **how)
+
+    got, want = least(solve), solve()
+    assert got.converged and want.converged
+    assert abs(got.iterations - want.iterations) <= 1
+    assert got.normal_residual <= 1e-5 * got.initial_normal_residual
+    each = a.movedim(-1, 0).cdouble()
+    more = torch.cat([each, damp * torch.eye(n).expand(many, n, n)], 1)
+    right = torch.cat([b.mT.cdouble(), torch.zeros(many, n)], 1)[..., None]
+    ref = torch.linalg.pinv(more, rtol=1e-10) @ right
+    assert rel(got.x, ref[..., 0].mT) < 1e-4
+    few = least(lambda: solve(iters=3)), solve(iters=3)
+    assert rel(few[0].x, few[1].x) < 2e-6 and few[0].iterations == 3
+
+
+def test_a_card_waits_only_to_look(least, library):
+    """The rotations stay on the card."""
+    A, b = mr.Mix(cplx(9, 6, seed=1), (6,)), cplx(9, seed=2)
+    reads = library.mrlang_cuda_solver_reads
+    reads.restype = card_on_host.ctypes.c_int64
+
+    def waits(iters):
+        before = reads()
+        how = {"iters": iters, "check": 100, "tol": 1e-7}
+        least(lambda: mr.lsmr(A, b, **how))
+        return reads() - before
+
+    assert waits(2) == waits(5)
+
+
+@pytest.mark.parametrize("solve", [mr.lsqr, mr.lsmr])
+@pytest.mark.parametrize("scale", [1.0, 1e-25, 1e12])
+def test_bidiagonalization_ends(least, solve, scale):
+    """Data of any size, a system that one step solves, and data that give nothing."""
+    A, b = mr.Diagonal(torch.tensor([0.0, 2.0])), scale * torch.tensor([0, 1j])
+    out = least(lambda: solve(A, b))
+    assert out.converged and rel(out.x / scale, torch.tensor([0, 0.5j])) < 1e-6
+    out = least(lambda: solve(A, b.flip(0)))
+    assert out.converged and out.iterations == 0 and not out.x.any()
+
+
+@pytest.mark.parametrize("method", ["auto", "direct", "cg", "lsqr", "lsmr"])
+def test_undersampled_sense(least, method):
+    """The solvers of one problem, the direct one in batches."""
+    grid = 24, 20
+    maps = cplx(6, *grid, seed=1) + 1
+    mask = torch.zeros(grid)
+    mask[1::3] = 1
+    A = mr.Sense(maps, mask=mask)
+    b = A(cplx(*grid, seed=2)) + 0.05 * A(cplx(*grid, seed=3))
+
+    def solve():
+        how = {"damp": 0.4, "tol": 1e-5, "iters": 200, "allow_normal": method == "auto"}
+        return mr.least_squares(A, b, method=method, **how)
+
+    got = least(solve, needed=method not in ("auto", "direct"))
+    want = mr.cg(A.N, A.H(b), lam=0.16, iters=400, tol=1e-7)
+    assert got.converged and rel(got.x, want) < 2e-4
+    assert got.method == ("direct" if method == "auto" else method)
+    assert (got.iterations > 0) == (got.method != "direct")
+
+
+def test_the_timed_choice(least):
+    """Every method converges there, and the choice is among them."""
+    maps = cplx(4, 16, 12, seed=1) + 1
+    mask = (cplx(16, 12, seed=2).real > -0.3).float()
+    A = mr.Sense(maps, mask=mask)
+    b = A(cplx(16, 12, seed=3))
+    plan = least(
+        lambda: mr.tune_least_squares(A, b, damp=0.5, allow_normal=True, rounds=3)
+    )
+    timed = {t.method for t in plan.trials if t.rejection is None}
+    assert timed == {"cg", "lsqr", "lsmr"} and plan.method in timed

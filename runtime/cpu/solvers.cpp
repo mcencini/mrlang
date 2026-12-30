@@ -12,8 +12,9 @@
 #include "../adam.h"
 #include "../common/symbol.h"
 #include "../layers.h"
-#include "../least_squares.h"
 #include "../lbfgs.h"
+#include "../least_squares.h"
+#include "../small.h"
 #include "../smooth.h"
 #include "../varpro.h"
 #include "../wavelet.h"
@@ -25,6 +26,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <omp.h>
 #include <type_traits>
 #include <vector>
 
@@ -181,12 +183,12 @@ struct Cpu : Passes<Cpu> {
   template <class P>
   void run(P pass, int64_t n, std::array<int, P::In> in, std::array<int, P::Out> out, bool add) {
     if (collecting) {
-      if constexpr (P::In == 0)
+      if constexpr (P::In == 0 && !TakesWhole<P>::value)
         return later(pass, n, out, add);
       flush(); // the scalars it reads are sums of those before it
     }
-    if constexpr (P::In > 0) {
-      double values[P::In];
+    if constexpr (P::In > 0 || TakesWhole<P>::value) {
+      double values[P::In + 1];
       for (int k = 0; k < P::In; ++k)
         values[k] = slots[in[k]];
       pass.prepare(values);
@@ -207,6 +209,20 @@ struct Cpu : Passes<Cpu> {
     }
     for (int o = 0; o < P::Out; ++o)
       slots[out[o]] = total[o] + (add ? slots[out[o]] : 0.0);
+  }
+
+  /// What the loop holds beside its sums: set by the host, looked at by it, and
+  /// changed by f(the sums in the slots `in`, the numbers).
+  double numbers_held[NUMBERS] = {};
+  const double *held() const { return numbers_held; }
+  void hold(const double *from, int count) { std::copy_n(from, count, numbers_held); }
+  void look(double *to, int count) const { std::copy_n(numbers_held, count, to); }
+  template <class F> void scalar(F f, std::array<int, F::In> in) {
+    flush();
+    double values[F::In];
+    for (int k = 0; k < F::In; ++k)
+      values[k] = slots[in[k]];
+    f.on(values, numbers_held);
   }
 
   bool failed = false; // a kernel that was put off
@@ -1612,6 +1628,41 @@ EXPORT int64_t mrlang_cpu_varpro(mrlang_varpro::Fit *f, int threads) {
 EXPORT int64_t mrlang_cpu_varpro_along(mrlang_varpro::Implicit *f, int back, int threads) {
   Voxels v{threads};
   return mrlang_varpro::along(v, *f, back);
+}
+
+#endif
+
+#ifdef MRLANG_SINGLE
+
+namespace {
+
+struct Places {
+  int threads;
+  double sums[mrlang_small::COUNTS] = {};
+
+  int workers() const { return threads; }
+  template <class P> void places(const P &pass, int64_t from, int64_t to) {
+#pragma omp parallel for num_threads(threads) schedule(static)                                     \
+    reduction(+ : sums) if (to - from > 64)
+    for (int64_t i = from; i < to; ++i)
+      pass(i, omp_get_thread_num(), sums);
+  }
+  void counted(int count, double *to) const { std::copy_n(sums, count, to); }
+};
+
+} // namespace
+
+/// See small.h.
+EXPORT int64_t mrlang_cpu_small_room(const mrlang_small::Small *s, int weak, int threads) {
+  Places v{threads};
+  return mrlang_small::room(v, *s, weak);
+}
+
+EXPORT int64_t mrlang_cpu_small(const mrlang_small::Small *s, void *room, int weak, double *counts,
+                                int threads) {
+  Places v{threads};
+  mrlang_small::solve(v, *s, static_cast<mrlang_small::cz *>(room), weak, counts);
+  return 0;
 }
 
 #endif

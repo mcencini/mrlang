@@ -1,9 +1,35 @@
 """Direct shifted Mix against dense columns and original native applications."""
 
+import math
+from typing import NamedTuple
+
 import mrlang as mr
 import pytest
 import torch
+from mrlang import _mix_solve, _stream
 from mrlang._mix_solve import shifted
+
+
+class Seen(NamedTuple):
+    size: tuple[int, int]
+    matrices: int
+    tile: int
+    single: bool
+    budget: int
+
+
+def small_solves(monkeypatch):
+    """What the code in C++ is asked for from here on."""
+    calls, run = [], _mix_solve._run
+
+    def record(small, weak, pool, counts):
+        matrices = math.prod(small.shape[small.shared : small.rank])
+        size, budget = (small.rows, small.cols), _stream.budget(pool.device)
+        calls.append(Seen(size, matrices, small.tile, bool(small.single), budget))
+        run(small, weak, pool, counts)
+
+    monkeypatch.setattr(_mix_solve, "_run", record)
+    return calls
 
 
 @pytest.mark.parametrize("kind", [torch.float32, torch.complex64])
@@ -45,22 +71,11 @@ def test_tile_bounds_and_factor_reuse(monkeypatch):
     w = torch.eye(2)[:, :, None, None].expand(2, 2, 2, 5)
     a = mr.Mix(w, shape, axis=1)
     b = torch.ones(shape, dtype=torch.complex64)
-    factor, solve = torch.linalg.cholesky_ex, torch.cholesky_solve
-    batches = []
-
-    def counted(gram):
-        batches.append(len(gram))
-        return factor(gram)
-
-    def bounded(target, L):
-        assert target.shape[0] * target.shape[-1] <= 4
-        return solve(target, L)
-
-    monkeypatch.setattr(torch.linalg, "cholesky_ex", counted)
-    monkeypatch.setattr(torch, "cholesky_solve", bounded)
+    calls = small_solves(monkeypatch)
     x = shifted(a, b, lam=1.0, tile=4)
     torch.testing.assert_close(x, b / 2)
-    assert batches == [1]  # both trailing axes have zero stride
+    # Both trailing axes have zero stride: one matrix.
+    assert [(c.matrices, c.tile) for c in calls] == [(1, 4)]
     assert a._spread._full is None
 
 
@@ -129,7 +144,7 @@ def test_row_gains_require_a_positive_value_per_projected_channel():
         gains * float("inf"),
         gains.clone().requires_grad_(),
     ):
-        with pytest.raises(ValueError, match="positive CPU gains"):
+        with pytest.raises(ValueError, match="positive gains"):
             shifted(a, b, lam=0.1, project="rhs", row_gain=invalid)
     # A sensitivity RHS lives in the domain, with no projection.
     gains = torch.tensor([0.75, 1, 2], dtype=torch.float64)
@@ -144,16 +159,9 @@ def test_interleaved_sharing_keeps_distinct_matrices(tile, monkeypatch):
     w = weights.expand(5, 3, 2, 4, 3, 5)
     b = torch.randn(2, 3, 2, 4, 3, 5, generator=rng, dtype=w.dtype).flip(2).conj()
     a = mr.Mix(w, b.shape, axis=1)
-    calls = []
-    original = torch.linalg.cholesky_ex
-
-    def trace(gram):
-        calls.append(len(gram))
-        return original(gram)
-
-    monkeypatch.setattr(torch.linalg, "cholesky_ex", trace)
+    calls = small_solves(monkeypatch)
     x = shifted(a, b, lam=2, tile=tile)
-    assert sum(calls) == 6 and max(calls) <= tile
+    assert [(c.matrices, c.tile) for c in calls] == [(6, tile)]
     assert a._spread._full is None
     # Use torch's independent broadcasted solves on all logical sites.
     m = w.movedim((0, 1), (-2, -1)).cdouble()

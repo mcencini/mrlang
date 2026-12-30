@@ -887,6 +887,7 @@ PyType_Spec ready_spec = {"mrlang_call.Ready", sizeof(Holder<Ready>), 0, Py_TPFL
 
 } // namespace
 
+#include "choice.h"
 #include "walk.h"
 
 namespace {
@@ -913,6 +914,15 @@ PyMethodDef functions[] = {
     python<function>("function", "function(name, address): a function of a loaded library"),
     {"kernel", method(kernel), METH_FASTCALL,
      "kernel(address, clear, error, ...): a compiled kernel with these tensors and integers"},
+    // the choice of a least-squares solver (runtime/common/choice.h)
+    python<choice_sizes>("solver_sizes", "solver_sizes(image, data, both): bytes of the vectors "
+                                         "of lsmr, lsqr and cg"),
+    python<choice_iterative>("solver_iterative", "solver_iterative(problem): method, reason"),
+    python<choice_admit>("solver_admit", "solver_admit(problem): why lsmr, lsqr, cg and direct "
+                                         "are not eligible, and the choice of structure"),
+    python<choice_pick>("solver_pick", "solver_pick(trials, baseline, check): index, reason"),
+    python<choice_tune>("solver_tune", "solver_tune(problem, check, adaptive, rounds, samples, "
+                                       "solve, memory, clock): see runtime/common/choice.h"),
     // the planner's arithmetic (runtime/common/cost.h)
     answers<mrlang::cost::between>("between", "between(spatial, lengths, host): bytes"),
     answers<mrlang::cost::shared>("shared", "shared(spatial, rank, real, storage, host, lengths): "

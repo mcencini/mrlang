@@ -353,8 +353,7 @@ def _mix(a, b, policy, cap, dual, reduction):
     if policy.direct:
         error = FloatingPointError if peak else MemoryError
         raise error(", ".join(refusals))
-    sizes = ls._selection_sizes(image, data, policy.implicit)
-    method, reason = ls._iterative(image, data, sizes, True, cap, policy.implicit)
+    method, reason = ls._iterative(image, data, True, cap, policy.implicit)
     out = _iterate(a, b, policy, method, cap, reason)
     return out._replace(
         peak_gram_bytes=peak,
@@ -396,10 +395,7 @@ def _choose(a, b, policy, cap, *, replay):
             method, reason = "cg", "CG uses the fewest solver vectors"
         else:
             image = math.prod(a.ishape) * b.element_size()
-            sizes = ls._selection_sizes(image, b.nbytes, policy.implicit)
-            method, reason = ls._iterative(
-                image, b.nbytes, sizes, True, cap, policy.implicit
-            )
+            method, reason = ls._iterative(image, b.nbytes, True, cap, policy.implicit)
     return _iterate(a, b, policy, method, cap, reason)
 
 

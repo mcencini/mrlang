@@ -36,6 +36,9 @@ class Result(NamedTuple):
 
 _LOCAL = (Diagonal, Sampling, Multiply, Coils, Mix)
 
+#: Where the weights of an encoding may lie for ``mr.least_squares``.
+KINDS = ("cpu", "cuda")
+
 
 def _unitary_fft(transform):
     forward = transform.op if type(transform) is _Adjoint else transform
@@ -55,7 +58,7 @@ def _power(z):
 
 def _equal_power(x, y):
     """Compare magnitudes against a broadcast slice with bounded scratch."""
-    if x.numel() > 65536:
+    if x.numel() > (65536 if x.device.type == "cpu" else 1 << 24):
         dim = max(range(x.ndim), key=x.size)
         return all(
             _equal_power(a, b)
@@ -139,9 +142,8 @@ def _structure(a):
         factors = a._factors()
         if (
             tuple(map(type, factors)) not in ((NUFFT,), (NUFFT, Coils))
-            or factors[0].traj.device.type != "cpu"
             or factors[0].toeplitz
-            or not _precond._direct_encoding(a, a.N)
+            or not _precond._direct_encoding(a, a.N, kinds=KINDS)
         ):
             raise ValueError("need a direct NUFFT with a verified paired adjoint")
         return "nufft"
@@ -154,14 +156,26 @@ def _structure(a):
         raise ValueError("need full-precision diagonal or coil maps")
     w = as_given(a)
     if (
-        w.device.type != "cpu"
+        w.device.type not in KINDS
         or w.dtype not in (torch.float32, torch.complex64)
         or not w.numel()
         or tracked(w)
         or getattr(a, "_rewritten", False)
     ):
-        raise ValueError("need fixed single-precision CPU weights")
+        raise ValueError("need fixed single-precision weights")
     return "mix" if kind is Mix else "diagonal"
+
+
+def devices(a):
+    """Where the weights and points of an encoding lie."""
+    found = set()
+    for factor in a._factors():
+        op = factor.op if type(factor) is _Adjoint else factor
+        if type(op) is NUFFT:
+            found.add(op.traj.device)
+        elif type(op) is not FFT:
+            found.add(as_given(op).device)
+    return found
 
 
 def _image(x, shape):
@@ -238,6 +252,8 @@ def solve(
     if isinstance(encoding, LinearOperator):
         encoding._renew()
     local, transform, gain = _coordinates(encoding)
+    if any(d.type != "cpu" for d in devices(encoding)):
+        raise ValueError("need an encoding in host memory")
     kind = _structure(local)
     if live(encoding):
         raise ValueError("need a fixed encoding")

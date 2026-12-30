@@ -19,23 +19,30 @@ damping or preconditioner is inferred. A shifted normal right side by
 itself does not specify these data. The existing shifted solver and CG
 retain their original interfaces and never switch to a least-squares method.
 
-The initial scope is one fixed complex64 CPU acquisition with the exact
-output shape. Examples include dense Mix, coil sensitivities, diagonal
+The scope is one fixed complex64 acquisition with the exact output shape,
+in host memory or on an NVIDIA card together with the encoding. Examples
+include dense Mix, coil sensitivities, diagonal
 sampling, FFT and direct NUFFT without a Toeplitz approximation.
-Use a rebuilt CPU solvers library. There is no GPU loop, warm start,
+Use a rebuilt solvers library. There is no warm start,
 general constraint handling or batching over extra dimensions.
+See [On a card](#on-a-card) for what differs there.
 
 ## Selection and stopping
 
 The native loop binds the forward and adjoint programs once. Each step
 extends a Golub–Kahan bidiagonalization. The rotations follow Paige and
-Saunders (LSQR, 1982) or Fong and Saunders (LSMR, 2011). Existing vector
-passes update a bounded set of buffers. No normal matrix is assembled.
+Saunders (LSQR, 1982) or Fong and Saunders (LSMR, 2011). Three vector
+passes a step update a bounded set of buffers. They keep βu and αv as the
+recurrence leaves them, so that no pass only divides by a norm. No normal
+matrix is assembled.
 The zero start gives the minimum-norm convention in exact arithmetic
 for undamped singular problems. Finite precision may lose orthogonality.
 
-Every `check` steps, at breakdown and at the iteration cap, recompute
-r = A x − b and g = Aᴴ r + d² x from the original programs. The result
+Every `check` steps look at the normal residual that the recurrence carries:
+|ζ̄| for LSMR, φ̄ α |c| for LSQR. Once it is at most twice the tolerance, at
+breakdown and at the iteration cap, recompute
+r = A x − b and g = Aᴴ r + d² x from the original programs. Only these
+decide. The result
 reports both norms and requires ||g|| ≤ tol ||Aᴴ b|| for convergence.
 A stationary zero start returns immediately. Each check costs another
 forward and adjoint pair. Nonconverged results remain explicit.
@@ -120,6 +127,31 @@ outstanding backward pass. Arbitrary transform batches are excluded.
 Supported interfaces are PyTorch autograd and forward AD. Trainable
 weights, trajectory derivatives, torch.func transforms and derivatives of
 truncated LSQR or LSMR iterations remain outside this contract.
+
+## On a card
+
+Data and encoding on a CUDA device are solved there by the same loop. The
+rotations run on the card too, as one short launch a step, and the host
+waits only every `check` steps. A breakdown between two looks changes
+nothing more in x, so the count of steps can be up to `check` − 1 higher.
+
+- **CG** is `mr.cg` on the operator's own normal product `A.N`. Its kernels
+  go from image to image and hold no array of all coils' samples, which LSQR
+  and LSMR need twice. Structural auto with `allow_normal=True` and positive
+  damping therefore takes CG where no direct reduction applies.
+- **Direct** solves one small system in each thread of the card, all in one
+  launch, from the Gram matrix to the check of the rounded answer. It is the
+  processor's code (`runtime/small.h`) in the same complex128. A system of
+  at most eight unknowns that shares its matrix with no other needs no memory
+  beside the thread's own. Others work in batches, in as much memory as the
+  data take, or 16 MiB, and at most half of what is free.
+- **Tuning** is the processor's too (`runtime/common/choice.h`). It times whole
+  solves, which end when the host has read their residuals. `trial.peak_bytes` is the most memory a timed solve took beside
+  the encoding and the data, from PyTorch's counter. An exported policy
+  names the card and is refused on another.
+
+The card's code is tested on a processor (`test_solver_kernels_on_host.py`).
+No time on a card is given here yet.
 
 ## Opting into direct reductions and CG (#259)
 
@@ -233,23 +265,21 @@ computes MK⁻¹Qg, distributes 1/R of it to each copy with its conjugate
 phase, and applies DF. Sample phases therefore matter to both
 directions even though they cancel from K.
 
-The solver scales the coil rows inside each complex128 tile, avoiding a
+The solver scales the coil rows as it reads them, avoiding a
 second array of rounded weighted maps. In the forward projection it
 uses (GM)ᴴG⁻¹v = Mᴴv. In reverse it divides out G before rounding
 the projected solution and checks the rounded result in the weighted
 coordinates. Binary masks skip these scaling steps. A nonzero
-offset uses R phase values, and the reverse solve also needs an
-image-sized copy for Qg. The result reason reports phase correction.
+offset uses R phase values. The result reason reports phase correction.
 With all offsets zero the phase operations are skipped.
 
 Positive damping makes K invertible even with repeated columns.
-The tiled Mix solver uses complex128 Cholesky or thin SVD,
-including the divisor R in both paths. Both directions check the
+The solver of the small systems (`runtime/small.h`) uses complex128 Cholesky
+or, for a weak shift, singular values, including the divisor R in both paths.
+It finds the maps, data and image of a group by their addresses, copying none. Both directions check the
 original equation after rounding. Besides the usual residual checks,
 the forward reduction applies FᴴDᴴ to the data and the reverse applies
-DF to a full coil buffer. Packing multiple axes can require a full
-map copy and a packed image in the reverse direction. Solver vector
-counts exclude these temporaries. Any state cap excludes direct.
+DF to a full coil buffer. Solver vector counts exclude these temporaries. Any state cap excludes direct.
 
 `test_least_squares_aliases.py` compares solutions, gradients and
 Hessian products with independent complex128 matrices, checks a weak
@@ -375,10 +405,12 @@ fit = plan.solve(next_acquisition)
 The structural policy above supplies the baseline. Its eligibility rules
 also govern timing, including the opt-in for normal equations, positive
 damping for CG and direct, and the solver-state cap. Tuning is restricted
-to fixed, untracked complex64 CPU data. A stationary zero start has no
+to fixed, untracked complex64 data. A stationary zero start has no
 representative iteration cost and is rejected.
 
-Each method gets a warmup and then five rounds by default (3 to 31
+The candidates, their order, the clock, the check intervals, rejections and
+the decision are C++ (`runtime/common/choice.h`), which calls back for each
+whole solve. Each method gets a warmup and then five rounds by default (3 to 31
 configurable). A private seeded shuffle changes order each round. Each
 sample includes a complete call, with setup, any local factorization,
 iterations and the original residual check. Every warmup and timed

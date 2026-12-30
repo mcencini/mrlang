@@ -60,6 +60,7 @@ def _normal(encoding, gain_power):
     columns = grid.group(maps)
     phase = grid.phase(maps.device)
     if phase is not None:
+        phase = phase.to(columns.dtype).view(-1, *([1] * (columns.ndim - 2)))
         columns = columns * phase
     if grid.gain is not None:
         gain = grid.gain.float().view(-1, *([1] * (columns.ndim - 1)))
