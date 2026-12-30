@@ -157,6 +157,19 @@ precision. Measured on Cartesian SENSE: 0.1 to 0.25 % image difference, no
 loss of speed (`tests/bench_storage.py`). A NUFFT's Toeplitz transfer function
 is real and stored as such.
 
+For fixed CPU products, [plan storage across the whole
+product](../docs/design/operator-precision.md) before generating passes.
+The default permits only exact conversions. A positive `max_error`
+allows coefficient rounding up to the specified absolute operator error
+per unit input norm. Use the existing [SENSE solver
+policy](../docs/design/sense-storage.md) for a reconstruction error target.
+
+```python
+plan = mr.plan_precision(A.N, max_error=0.01)
+print(plan.weights, plan.error_bound, plan.retained_bytes, plan.workspace_bytes)
+y = plan.operator(x)
+```
+
 ## Precision
 
 mrlang computes in single precision by default, and the shipped kernels are

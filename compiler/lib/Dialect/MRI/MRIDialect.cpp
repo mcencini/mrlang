@@ -60,24 +60,40 @@ LogicalResult MultiplyOp::verify() {
 
   Type welem = weights.getElementType();
   auto complexElem = dyn_cast<ComplexType>(elem);
-  Type real = complexElem ? complexElem.getElementType() : elem;
-  // Stored weights may be narrower or wider than what is computed with.
-  bool narrowReal = isa<FloatType>(welem) && isa<FloatType>(real);
-  bool otherComplex = complexElem && isa<ComplexType>(welem) &&
-                      isa<FloatType>(cast<ComplexType>(welem).getElementType());
+  auto real =
+      dyn_cast<FloatType>(complexElem ? complexElem.getElementType() : elem);
+  if (!real)
+    return emitOpError("data must have floating-point real components");
+
+  auto complexWeight = dyn_cast<ComplexType>(welem);
+  auto stored = dyn_cast<FloatType>(
+      complexWeight ? complexWeight.getElementType() : welem);
   ArrayRef<int64_t> wshape = weights.getShape();
   if (getPairs()) {
-    if (!complexElem || !narrowReal)
+    if (!complexElem || complexWeight || !stored)
       return emitOpError("`pairs` stores complex weights in a real type and "
                          "needs complex data");
     if (wshape.empty() || wshape.back() != 2)
       return emitOpError("`pairs` needs weights with a trailing dimension of "
                          "size two (re, im)");
     wshape = wshape.drop_back();
-  } else if (welem != elem && !narrowReal && !otherComplex) {
+  } else if (!stored || (complexWeight && !complexElem)) {
     return emitOpError("weights of element type ")
            << welem << " cannot multiply data of element type " << elem;
   }
+  // LowerToLinalg's widen emits extf or truncf for distinct types.
+  // Neither converts between formats of the same width (e.g. f16 and bf16).
+  if (stored != real && stored.getWidth() == real.getWidth())
+    return emitOpError("cannot convert between distinct floating-point formats "
+                       "of the same width: ")
+           << stored << " and " << real;
+
+  // `each` divides the aligned input size by the second weight size.
+  // The component axis of paired storage is not a logical weight axis.
+  if (getEach() && (wshape.size() < 2 || wshape[1] == 0 ||
+                    static_cast<int64_t>(wshape.size()) > domain.getRank() + 1))
+    return emitOpError("`each` needs a nonempty second weight axis aligned "
+                       "with a domain axis");
   if (static_cast<int64_t>(wshape.size()) > codomain.getRank())
     return emitOpError("weights have more dimensions than the codomain");
   auto aligned = codomain.getShape().take_back(wshape.size());
