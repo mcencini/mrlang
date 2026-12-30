@@ -837,3 +837,63 @@ addressing of `any.cu::sides`. It excludes borrowed input/output storage,
 strips, indirect tables, matrix rows and auxiliary half transforms.
 The check runs in verification only. It adds no allocation, lock or
 per-element work to the generated code.
+
+## Borrowing a boundary image
+
+[PassBorrow.lean](../../verification/MriVerification/PassBorrow.lean)
+models the placement of one working array in an input or output. An
+output loan requires overwrite mode, an input loan requires explicit
+permission to spend the input, and strips forbid both. When both are
+eligible, the output takes priority. The proof bounds each byte within
+the chosen capacity and orders the old value's reads before the new
+value's writes. A tie requires an in-place boundary pass.
+
+The host diagnostic calls the actual `Any::lent`, `lodged`, `held` and
+`sides` methods on generated CPU plans with FP32 and BF16 weights.
+It compares the guards with Lean and checks the returned pointers,
+array extents in the reduced `plan.beside` workspace, and lifetime
+boundaries. It exercises only the policy guard for strips. From
+`verification/` after `lake build`, run
+
+```sh
+g++ -std=c++17 -O0 -DMRLANG_LINES_LIBRARY -ffunction-sections -fdata-sections -Wl,--gc-sections -I ../runtime diagnostics/check_pass_borrow.cpp -o /tmp/check_pass_borrow
+/tmp/check_pass_borrow > /tmp/BorrowProbe.lean
+lake env lean /tmp/BorrowProbe.lean
+```
+
+The correspondence covers a single part, dense disjoint input, output
+and scratch allocations, and no indirect image tables. It assumes the
+caller grants exclusive access for the duration of a loan and that an
+eligible in-place pass reads each required old value before replacing
+it. It does not establish those properties inside a kernel. No check
+runs in the reconstruction path.
+
+## Block synchronization in the final reduction
+
+[PassSync.lean](../../verification/MriVerification/PassSync.lean) models
+the nonempty, enabled block reduction in `mrlang_lines::Last::total`.
+The first barrier retires previous tile accesses before the block reuses
+that memory for one double per lane. Each later barrier separates two
+rounds. For every snapshot respecting those barriers, simultaneous accesses
+to the same slot must be in the same lane and phase. The slots are in
+bounds, including at odd widths. Only lane zero can touch the room in the
+final phase, so its subsequent read of the result needs no further block
+barrier. A two-lane counterexample shows the conflict allowed by removing
+the barrier between publication and the first pairwise sum.
+
+From `verification/` after `lake build`, run
+
+```sh
+c++ -std=c++17 -O1 -pthread -I ../runtime -I ../src/tests diagnostics/check_pass_sync.cpp -o /tmp/check_pass_sync
+timeout 60s /tmp/check_pass_sync > /tmp/SyncProbe.lean
+lake env lean /tmp/SyncProbe.lean
+```
+
+The existing host lane harness supplies a rendezvous at every
+`MRLANG_SYNC()` in the actual reduction. It checks the partial sums left
+in all slots and the final accumulator. Lean checks the observed barrier
+counts and rejects one fewer for each block size. The proof assumes
+uniform participation, barrier visibility, enough shared storage and
+representable index arithmetic. The probe samples these assumptions on
+the CPU. It does not verify emitted device code, inter-block atomics or
+other transform stages. The production kernel is unchanged.
