@@ -606,12 +606,17 @@ def _sum_voxel_products(into, a, b) -> None:
         )
         shape = -1, into.numel(), x.shape[-1]
         rows.append((x.reshape(shape), y.reshape(shape)))
-    for start in range(0, into.numel(), 1 << 18):
-        stop = min(start + (1 << 18), into.numel())
+    # Batch rows and reduce one real component at a time. This avoids
+    # a vecdot launch for each row and bounds all widened temporaries.
+    for start in range(0, into.numel(), 1 << 15):
+        stop = min(start + (1 << 15), into.numel())
         total = torch.zeros(stop - start, device=into.device, dtype=torch.float64)
         for x, y in rows:
-            for v, w in zip(x[:, start:stop], y[:, start:stop], strict=True):
-                total += torch.linalg.vecdot(v.double(), w.double())
+            for i in range(0, x.shape[0], 8):
+                for c in range(x.shape[-1]):
+                    v = x[i : i + 8, start:stop, c].double()
+                    w = y[i : i + 8, start:stop, c].double()
+                    total += (v * w).sum(0)
         into[start:stop].copy_(total)
 
 
