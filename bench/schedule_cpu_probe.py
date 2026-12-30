@@ -20,6 +20,7 @@ from dataclasses import replace
 import numpy as np
 
 from bench.schedule_boundaries import probes
+from bench.schedule_cpu_target import current
 
 
 def run(case, rounds, seed):
@@ -105,13 +106,28 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rounds", type=int, default=7)
     parser.add_argument("--seed", type=int, default=412)
-    parser.add_argument("--cache-kib", type=int)
+    sizing = parser.add_mutually_exclusive_group()
+    sizing.add_argument("--cache-kib", type=int)
+    sizing.add_argument(
+        "--host-l2",
+        action="store_true",
+        help="size probes by queried L2 domain capacity",
+    )
     parser.add_argument("--reverse", action="store_true")
     args = parser.parse_args()
     cache = args.cache_kib * 1024 if args.cache_kib is not None else None
+    target = current()
+    if args.host_l2:
+        cache = target["cache_bytes"]["value"]
+        if cache is None:
+            parser.error("no complete uniform L2 information for this affinity")
     cases = list(probes(cache_bytes=cache))
     random.Random(args.seed).shuffle(cases)
     for probe in cases:
         if args.reverse:
             probe = replace(probe, shape=probe.shape[::-1])
-        print(json.dumps(run(probe, args.rounds, args.seed)), flush=True)
+        row = run(probe, args.rounds, args.seed)
+        row["cpu_target"] = target
+        row["sizing"] = "host_l2" if args.host_l2 else "explicit" if cache else "fixed"
+        row["cache_bytes"] = cache
+        print(json.dumps(row), flush=True)
