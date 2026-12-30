@@ -216,7 +216,7 @@ def test_stiff_spring_at_prescribed_component(rate):
     b[fixed] = 0.5 + 0.25j
     zero = torch.tensor(0.0)
 
-    def loss(load, shift):
+    def loss(load, shift, motion, anchor=None):
         _, force = isotropic_equilibrium(
             grid(h),
             load,
@@ -226,22 +226,66 @@ def test_stiff_spring_at_prescribed_component(rate):
             iters=10,
             tol=5e-6,
             prescribed=fixed,
-            values=d,
-            springs=(rates, d),
+            values=motion,
+            springs=(rates, motion if anchor is None else anchor),
             return_reaction=True,
         )
         return (force.conj() * force).real.sum()
 
-    def expected(load, shift):
-        force = torch.where(fixed, shift * d - load, 0)
+    def expected(load, shift, motion):
+        force = torch.where(fixed, shift * motion - load, 0)
         return (force.conj() * force).real.sum()
 
-    args = b, torch.tensor(1.0)
-    directions = torch.ones_like(b), torch.tensor(0.25)
+    args = b, torch.tensor(1.0), d
+    directions = torch.ones_like(b), torch.tensor(0.25), 0.3j * d
     torch.testing.assert_close(loss(*args), expected(*args))
+    # Equal independent inputs still take the extension-based force path.
+    torch.testing.assert_close(loss(*args, anchor=d.clone()), expected(*args))
 
     def products(fn):
-        grad = torch.func.grad(fn, argnums=(0, 1))
+        grad = torch.func.grad(fn, argnums=(0, 1, 2))
         return torch.func.jvp(grad, args, directions)
 
     torch.testing.assert_close(products(loss), products(expected))
+
+
+@pytest.mark.usefixtures("compiler")
+def test_independent_support_motion_sharing_storage():
+    b, _, h, s = data()
+    fixed = torch.zeros_like(b, dtype=torch.bool)
+    fixed[0, 0, 0] = True
+    rates = torch.full_like(b.real, 4.0)
+    zero = torch.tensor(0.0)
+
+    def loss(values, anchor):
+        u, force = isotropic_equilibrium(
+            grid(h),
+            b,
+            zero,
+            zero,
+            shift=s,
+            iters=10,
+            tol=5e-6,
+            prescribed=fixed,
+            values=values,
+            springs=(rates, anchor),
+            return_reaction=True,
+        )
+        return (u.real + force.real).sum()
+
+    # Distinct leaves can point to the same storage. Their partial
+    # derivatives at zero extension still include the individual rates.
+    motion = torch.ones_like(b, requires_grad=True)
+    separate = motion.detach().requires_grad_()
+    expected = (
+        torch.where(fixed, 1 + s + rates, 0).to(b),
+        torch.where(fixed, -rates, rates / (s + rates)).to(b),
+    )
+    g = torch.autograd.grad(loss(motion, separate), (motion, separate))
+    torch.testing.assert_close(g, expected)
+    # torch.func treats separate argument positions as independent.
+    partials = torch.func.grad(loss, argnums=(0, 1))(motion, motion)
+    torch.testing.assert_close(partials, expected)
+    # Free springs remain sensitive to shared anchor motion.
+    tied = torch.func.grad(lambda x: loss(x, x))(motion)
+    torch.testing.assert_close(tied, expected[0] + expected[1])

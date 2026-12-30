@@ -323,7 +323,10 @@ def _equilibrium(
     reaction = torch.where(
         prescribed, elastic(grid, u, *material) + shift * u - load, 0
     )
-    if springs is not None:
+    # If both arguments are the very same variable, extension is
+    # identically zero here. Avoid two opposite, possibly overflowing
+    # cotangents. Equal data or shared storage alone do not imply this.
+    if springs is not None and values is not anchor:
         # Form extension first. Two large position terms can each
         # overflow or round away the entire nonspring force.
         extension = torch.where(prescribed, values - anchor, 0)
