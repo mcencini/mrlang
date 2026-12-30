@@ -159,11 +159,13 @@ def _best(
     least: float = 2e-3,
     times: int = 3,
     alone: bool = False,
+    behind: bool = False,
 ) -> float:
     """Seconds of ``run``, the least of a few (FFTW: ``measure_execution_time``).
     ``alone``: the mean of calls in a queue, as in a solver, and of calls that are each
     waited for.  On a card the first hide what the host does before a launch, up to a
-    quarter of a call of 0.2 ms, and a product is used both ways."""
+    quarter of a call of 0.2 ms, and a product is used both ways.  ``behind``: on a
+    card, its own time for calls that wait behind one more of their kind."""
     card = device.type == "cuda"
 
     def once(count: int, each: bool = False) -> float:
@@ -174,8 +176,24 @@ def _best(
                 torch.cuda.synchronize(device)
         return time.perf_counter() - t0
 
+    def queued(count: int) -> float:
+        # On an empty card the clock would also see what the host does before the first
+        # launch: 0.3 ms for the kernels of a motion shot at 192^3 on an A40, over the
+        # three calls or so that are timed in a row.
+        stream = torch.cuda.current_stream(device)
+        t0, t1 = (torch.cuda.Event(enable_timing=True) for _ in range(2))
+        run()
+        t0.record(stream)
+        for _ in range(count):
+            run()
+        t1.record(stream)
+        t1.synchronize()
+        return 1e-3 * t0.elapsed_time(t1)
+
     once(1)
     count = max(1, min(1000, int(least / max(once(1), 1e-7)) + 1))
+    if behind and card:
+        return min(queued(count) for _ in range(times)) / count
     best = min(once(count) for _ in range(times))
     if alone and card and count > 1:
         best = (best + min(once(count, each=True) for _ in range(times))) / 2
@@ -444,15 +462,19 @@ _INNER: contextvars.ContextVar[list | None] = contextvars.ContextVar(
 )
 
 
-def _in_turns(ways: dict, close: list, device: torch.device, spent) -> tuple:
+def _in_turns(
+    ways: dict, close: list, device: torch.device, spent, behind: bool = False
+) -> tuple:
     """Milliseconds of each way in ``close`` that ran, and those that ran in turns, for
-    as long as ``spent()`` leaves patience."""
+    as long as ``spent()`` leaves patience.  ``behind``: as for ``_best``."""
+    queue = {"behind": True} if behind else {}
     took = {}
     if len(close) > MANY:  # one short look at each, and only those near the best again
         for n in close:
-            took[n] = 1e3 * _best(ways[n], device, least=0.0, times=1)
+            took[n] = 1e3 * _best(ways[n], device, least=0.0, times=1, **queue)
             if took[n] < BRIEF:  # or one late call loses the fastest for good
-                took[n] = min(took[n], 1e3 * _best(ways[n], device, least=0.0))
+                again = 1e3 * _best(ways[n], device, least=0.0, **queue)
+                took[n] = min(took[n], again)
             _give_back(device)
             if len(took) > 1 and spent() > PATIENCE / 2:
                 break
@@ -462,7 +484,8 @@ def _in_turns(ways: dict, close: list, device: torch.device, spent) -> tuple:
     timed: list = []
     for turn in range(3 if len(close) > 1 else 1):
         for n in close[: len(timed)] if turn else close:
-            again = 1e3 * _best(ways[n], device, least=5e-3, times=1, alone=True)
+            how = queue or {"alone": True}
+            again = 1e3 * _best(ways[n], device, least=5e-3, times=1, **how)
             took[n] = min(again, took[n]) if turn else again
             _give_back(device)
             if not turn:
@@ -485,6 +508,7 @@ def pick(
     held: dict | None = None,
     among=None,
     told: dict | None = None,
+    behind: bool = False,
 ) -> str:
     """One of the names in ``costs`` (predicted seconds).
 
@@ -493,7 +517,9 @@ def pick(
     where the times are close.  ``stay``: the one predicted fastest is kept
     unless another takes less than its time by this part.  ``held``: the bytes
     each works in, where a leaner one is worth some time (``machines::taken``).
-    ``among``: as for ``remembered``.  ``told`` gets what decided, and the times."""
+    ``among``: as for ``remembered``.  ``told`` gets what decided, and the times.
+    ``behind``: it always runs behind other work on a card, whose queue hides what the
+    host does before a launch."""
     told = {} if told is None else told
 
     def fastest(times: dict) -> str:
@@ -527,7 +553,7 @@ def pick(
         return time.perf_counter() - begun - inner[0]
 
     try:
-        took, timed = _in_turns(ways, close, device, spent)
+        took, timed = _in_turns(ways, close, device, spent, behind)
     finally:
         _INNER.reset(before)
         if (outer := _INNER.get()) is not None:

@@ -969,15 +969,15 @@ class _ShotLines(LinearOperator):
             image.mul_(self.still.conj())
         A = self._products(s)[way]
         ends = {READ: (image, lines), SPREAD: (lines, image)}.get(way, (image, image))
-        if (passes := self._taken(s, way)) is not None and self._ran(passes, *ends):
+        if self._went(A, self._taken(s, way, ends), *ends) or self._passed(
+            s, way, *ends
+        ):
             pass
         elif way == READ:
-            if not (_written(A, image, lines) or self._passed(s, way, image, lines)):
-                self._plainly(s, image, lines)
+            self._plainly(s, image, lines)
         elif way == SPREAD:
-            if not (_written(A, lines, image) or self._passed(s, way, lines, image)):
-                self._plainly(s, None, lines, image)
-        elif not (_written(A, image, image) or self._passed(s, way, image, image)):
+            self._plainly(s, None, lines, image)
+        else:
             lines = self.maps.shape[0], t["row"].numel(), self.grid[2]
             held = image.new_empty(lines)
             self._plainly(s, image, held)
@@ -1024,17 +1024,38 @@ class _ShotLines(LinearOperator):
         A._spends = self._in_place(way)
         return A
 
+    def _went(self, A: LinearOperator, passes, x, out) -> bool:
+        """``out`` from ``x`` by ``passes`` if there are any and they can, else by the
+        kernel of ``A``; False where that cannot either."""
+        return (passes is not None and self._ran(passes, x, out)) or _written(A, x, out)
+
+    def _as_called(self, s: int, way: int, ends: tuple, x: torch.Tensor):
+        """For a trial: a function that runs shot ``s`` by the passes it is given, or by
+        its kernel for None, as ``_through`` does: from and to where the arrays of this
+        call lie, which writes them again behind the trial.  The lines of a shot are
+        rows of every coil's, so passes go there in another way than into an array of
+        their own.  None: no kernel.  ``x``: any image, for the normal operator, which
+        reads what it writes over."""
+        A = self._products(s)[way]
+        if way == NORMAL:
+            x = x.clone()
+            ends = x, x
+        if not _written(A, *ends):
+            return None
+        return lambda passes: self._went(A, passes, *ends)
+
     def _in_place(self, way: int) -> bool:
         """Whether the kernels need no array more for a shot written where it was read.
         With several coils they do, as passes do: each coil reads the volume, so the sum
         lies beside it (108 MiB at 192^3, measured on an A40)."""
         return way == NORMAL and self.maps.shape[0] == 1
 
-    def _taken(self, s: int, way: int) -> _composed.Composed | None:
+    def _taken(self, s: int, way: int, ends=None) -> _composed.Composed | None:
         """The way through shot ``s`` that a trial found faster than its kernel
         (``_composed.chosen``), or None.  The first shot of a kind is timed for all:
         as many coils and planes, and as many lines up to a factor of two.  One that may
-        not go that way, for its memory, is timed itself."""
+        not go that way, for its memory, is timed itself.  ``ends``: what this call
+        reads and writes."""
         t, device = self.shots[s], self.maps.device
         taken = t.setdefault("taken", {})
         if (way, device) in taken:
@@ -1056,7 +1077,10 @@ class _ShotLines(LinearOperator):
             found = None
         else:
             op = self._on_trial(s, way)
+            if ends is not None:
+                op._as_called = functools.partial(self._as_called, s, way, ends)
             found = _composed.chosen(op, device, torch.complex64)
+            op.__dict__.pop("_as_called", None)  # it holds the arrays of this call
             told = op._kept.get(("choice", device), {})
             name = _composed.PARTS if found is None else told.get("selected") or ""
             self._ways[kind] = [(name, told.get("most", 0)), *self._ways.get(kind, ())]
