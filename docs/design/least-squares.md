@@ -889,3 +889,35 @@ forward products, Hessian-vector products and both mixed orders in the
 data, coil maps and real or complex sampling weights. They also cover
 matrix adjoints, repeated parameters, null directions and invalidation
 after mutation.
+
+### Trainable non-Cartesian samples
+
+For a fixed number of nonuniform samples, the CPU planner also accepts
+a direct forward NUFFT alone or after coil expansion. Use
+`toeplitz=False` without a temporal basis. The trajectory is float32 in
+grid units with the last image axis first. Real or complex sample
+multipliers broadcast over the sample axes and are shared across coils.
+
+```python
+k = trajectory.detach().requires_grad_()
+A = mr.Sense(maps, traj=k, weights=weights, toeplitz=False,
+             tolerance=1e-6, upsampling=2)
+fit = mr.solve(mr.LeastSquares(A, data, damp=1), implicit=True, check=1)
+gradient, = torch.autograd.grad(fit.x.abs().square().sum(), k, create_graph=True)
+curvature, = torch.autograd.grad(gradient, k, direction)
+```
+
+Set `requires_grad` on maps, data and sample multipliers as needed.
+CG applies the original forward and adjoint and checks the shifted normal
+residual in each sensitivity solve. The trajectory partial uses the
+derivative of the Fourier exponential, multiplying the image by
+`-2πi r_j / N_j` before the transform. This targets the ideal Fourier
+sum. FINUFFT approximates those transforms at the requested tolerance.
+The solver's stopping accuracy does not control that separate error.
+For derivatives of a loss with a trajectory-dependent density correction,
+construct the weights with gradient recording enabled as well.
+
+The [tests](../../src/tests/test_trainable_nufft_solve.py) compare small
+odd and even image axes against explicit complex128 exponentials, including
+joint changes in locations, weights, coil maps and data. The solver state
+budget excludes NUFFT plans, scratch and tensors saved by autograd.

@@ -68,7 +68,11 @@ def _bindings(a):
 def _check_bindings(a, bindings):
     # A source write may have invalidated derived weights even when the
     # saved tensor itself has not changed. Refresh before comparing.
-    a._renew()
+    # Live factors use saved input versions and a separate numerical
+    # operator. Rebuilding the original in a no_grad backward pass would
+    # replace its bindings and discard the trainable inputs.
+    if not live(a):
+        a._renew()
     current = tuple(_sources(a))
     if len(current) != len(bindings) or any(
         ref() is not w or w is None for ref, w in zip(bindings, current, strict=True)
