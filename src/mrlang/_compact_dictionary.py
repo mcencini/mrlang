@@ -1,10 +1,12 @@
 """Opt-in approximate CPU dictionary, with FP16 storage and FP32 evaluation."""
 
+import ctypes
 import math
 
 import torch
 
 from ._dictionary import Match
+from ._runtime import formula_library
 
 
 class CompactDictionary:
@@ -14,6 +16,10 @@ class CompactDictionary:
     the original reciprocal norms in FP32 for scale. Near ties can switch
     labels. No original atoms are retained for refinement. All inputs are
     CPU tensors. Atoms and images must be float32 or complex64.
+
+    Set native=True to require the CPU formula module's exhaustive scorer.
+    Its FP32 reduction order and squared scores can change near-tie labels.
+    The default uses the original PyTorch scorer even on updated libraries.
     """
 
     _rows = 512
@@ -21,12 +27,20 @@ class CompactDictionary:
     _scores = 32768
 
     @torch.no_grad()
-    def __init__(self, atoms: torch.Tensor, values: torch.Tensor | None = None):
+    def __init__(
+        self, atoms: torch.Tensor, values: torch.Tensor | None = None, *, native=False
+    ):
+        if not isinstance(native, bool):
+            raise TypeError("native must be a bool")
+        self._native = native
         self._check(atoms)
+        # The CPU scorer indexes grouped columns with an int.
+        group = _library().mrlang_cpu_formula_group() if native else 1
         if (
             atoms.ndim != 2
             or 0 in atoms.shape
             or len(atoms) > torch.iinfo(torch.int32).max
+            or (native and atoms.shape[1] > torch.iinfo(torch.int32).max // (2 * group))
         ):
             raise ValueError("expected nonempty (n_atoms, K) with int32 indices")
         n, self._k = atoms.shape
@@ -103,6 +117,53 @@ class CompactDictionary:
             del a, b, dot, rows
         return index
 
+    def _nearest(self, s):
+        """Exhaustive grouped search on bounded tiles using the CPU formula module."""
+        if not torch.isfinite(s).all():
+            raise ValueError("need finite signals")
+        lib = _library()
+        group = lib.mrlang_cpu_formula_group()
+        parts = 1 + int(self._complex)
+        width = self._k * parts
+        n = len(s)
+        x = _components(s).mT.contiguous()
+        best = s.real.new_full((n,), -1)
+        index = torch.zeros(n, dtype=torch.long, device=s.device)
+        at = torch.empty_like(best)
+        score = torch.empty_like(best)
+        count = min(len(self), self._rows)
+        groups = (count + group - 1) // group
+        packed = best.new_empty((groups, width, group))
+        order = torch.arange(groups * group, dtype=torch.int32, device=s.device)
+        room = best.new_empty(2 * self._k)
+        for start in range(0, len(self), count):
+            tile = self._decode(slice(start, start + count))
+            total = len(tile)
+            # Pad with zeros. An equal score always keeps the earlier row.
+            rows = packed.transpose(1, 2)
+            dense = _components(tile)
+            full, tail = divmod(total, group)
+            rows[:full].copy_(dense[: full * group].reshape(full, group, width))
+            if tail:
+                rows[full, :tail].copy_(dense[-tail:])
+                rows[full, tail:].zero_()
+            lib.mrlang_cpu_formula_nearest(
+                packed.data_ptr(),
+                order.data_ptr(),
+                total,
+                self._k,
+                parts,
+                int(s.is_complex()),
+                x.data_ptr(),
+                n,
+                at.data_ptr(),
+                score.data_ptr(),
+                room.data_ptr(),
+            )
+            index = torch.where(score > best, at.long() + start, index)
+            best = torch.maximum(score, best)
+        return index
+
     def _apply(self, x, axis, out=None, place=None, scale=None):
         outer = math.prod(x.shape[:axis])
         inner = math.prod(x.shape[axis + 1 :])
@@ -115,14 +176,14 @@ class CompactDictionary:
             place = x.new_empty(x.shape[:axis] + x.shape[axis + 1 :], dtype=torch.int32)
         if out is not None:
             out = out.view(shape)
-        step = min(self._voxels, self._scores // self._tile())
+        step = 1024 if self._native else min(self._voxels, self._scores // self._tile())
         for start in range(0, outer * inner, step):
             stop = min(start + step, outer * inner)
             ids = torch.arange(start, stop, device=x.device)
             i, j = ids // inner, ids % inner
             s = signals[i, :, j]
             if search:
-                at = self._best(s)
+                at = self._nearest(s) if self._native else self._best(s)
                 if place is not None:
                     place.view(-1)[start:stop].copy_(at)
             else:
@@ -158,3 +219,23 @@ class CompactDictionary:
         x, axis = self._taken(v, axis)
         self._onto(x, axis, x)
         return v if x is v else v.copy_(x)
+
+
+def _components(x):
+    return torch.cat((x.real, x.imag), 1) if x.is_complex() else x
+
+
+def _library():
+    lib = formula_library("cpu")
+    if not hasattr(lib, "mrlang_cpu_formula_nearest") or not hasattr(
+        lib, "mrlang_cpu_formula_group"
+    ):
+        raise NotImplementedError(
+            "native compact matching needs a newer CPU formula module"
+        )
+    f = lib.mrlang_cpu_formula_nearest
+    p = ctypes.c_void_p
+    i = ctypes.c_int32
+    f.argtypes = [p, p, i, i, i, i, p, i, p, p, p]
+    f.restype = None
+    return lib

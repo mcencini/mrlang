@@ -61,6 +61,12 @@ template <class T> struct Cones {
         reach(tops + wide * GROUP * n), spans(reach + 2 * panels * GROUP),
         order(reinterpret_cast<const int32_t *>(spans + 2 * wide * GROUP)) {}
 
+  /// CPU exhaustive search on a packed tile needs only rows and their order.
+  Cones(const T *packed, const int32_t *indices, int64_t count, int32_t k, int32_t parts)
+      : groups((count + GROUP - 1) / GROUP), panels(0), wide(0), K(k), parts(parts),
+        n(k * parts), rows(packed), centres(nullptr), tops(nullptr), reach(nullptr),
+        spans(nullptr), order(indices) {}
+
   MRLANG_HD explicit Cones(const Table &t)
       : Cones(reinterpret_cast<const T *>(t.turns), t.rows,
               narrow(t.shape) == NEAREST_PAIRED ? t.inputs / 2 : t.inputs,
