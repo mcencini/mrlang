@@ -170,7 +170,7 @@ class _System:
     policy: plan._Policy
     limit: int | None
     state: int
-    grid: ls._Aliases | None
+    reduction: ls._Aliases | tuple | None
     tile: int
 
     def solve(self, rhs):
@@ -182,12 +182,16 @@ class _System:
             with _stream.reserve(rhs, self.state / rhs.nbytes):
                 p = self.policy
                 shift = p.damp**2
-                if self.grid is None:
+                if self.reduction is None:
                     r = rhs.clone(memory_format=torch.contiguous_format)
                     x, _ = ls._cg(self.fixed, r, shift, p.tol, p.iters, p.check)
                     del r
+                elif isinstance(self.reduction, ls._Aliases):
+                    x = _direct(self.reduction, rhs, shift, p.tol, self.tile)
                 else:
-                    x = _direct(self.grid, rhs, shift, p.tol, self.tile)
+                    x, _, _ = ls._shifted._direct(
+                        self.fixed, rhs, shift, p.tol, *self.reduction
+                    )
                 error = self.fixed.H(self.fixed(x)) + shift * x - rhs
                 norm = torch.linalg.vector_norm
                 size = norm(rhs, dtype=torch.complex128)
@@ -256,10 +260,16 @@ def solve(a, b, policy, memory):
         # outside the range of A.H. They do not solve the dual data problem.
         numerical = replace(policy, trainable=True)
         out = plan._choose(fixed, b.detach(), numerical, cap, replay=False)
-    grid = ls._aliases(fixed, None) if out.result.method == "direct" else None
+    reduction = None
     state = ls._state_sizes(out.x.nbytes, b.nbytes)["cg"]
-    if grid is not None:
-        _, _, state = plan._adjoint_layout(grid, cap, policy.minimal, trainable=True)
+    if out.result.method == "direct":
+        if out.adjoint_tile:
+            reduction = ls._aliases(fixed, None)
+            _, _, state = plan._adjoint_layout(
+                reduction, cap, policy.minimal, trainable=True
+            )
+        else:
+            reduction = ls._local_reduction(fixed, None)
     system = _System(
         bindings,
         fixed,
@@ -267,7 +277,7 @@ def solve(a, b, policy, memory):
         policy,
         limit,
         state,
-        grid,
+        reduction,
         out.adjoint_tile,
     )
     x = _Solution.apply(system, out.x, b, *weights)
