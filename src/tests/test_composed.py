@@ -1547,6 +1547,31 @@ def test_a_short_axis_centred_one_way_alone(
     assert _checked(3, library[0], monkeypatch, factors=factors) is None
 
 
+@pytest.mark.parametrize("threads", [1, 3, 4])
+@pytest.mark.parametrize("terms, coils", [(2, False), (3, False), (2, True), (3, True)])
+def test_a_transform_behind_a_sum_of_transforms(
+    terms, coils, threads, library, monkeypatch, one_thread
+):
+    """The first term goes on to the next axis once the others are added to it."""
+    torch.set_num_threads(threads)
+    g = torch.Generator().manual_seed(terms)
+    noise = lambda *s: torch.randn(s, dtype=torch.complex64, generator=g)  # noqa: E731
+    shape = (5, 2, 12, 4)
+    F = FFT(shape, (2, 3), centered=False)
+    total = F @ Multiply(noise(*shape), shape)
+    for _ in range(terms - 1):
+        total = total + F @ Multiply(noise(*shape), shape)
+    factors = [total, FFT(shape, (2,), centered=False)]
+    if coils:  # all add to one image, in turn where threads share them
+        factors.append(mr.Coils(noise(*shape), shape[1:]).H)
+    assert _checked(terms, library[0], monkeypatch, factors=factors) is None
+
+
+@pytest.mark.parametrize("seed", [65805829, 65806892])
+def test_sums_that_go_on_as_they_were_found(seed, library, monkeypatch, one_thread):
+    assert _checked(seed, library[0], monkeypatch) is None
+
+
 @pytest.mark.parametrize("before", [False, True])
 def test_a_matrix_of_channels_beside_the_coils(before, library, monkeypatch):
     """Every coil has its channels: a transform stores or reads one image alone."""
