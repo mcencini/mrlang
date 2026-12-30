@@ -1634,3 +1634,21 @@ def test_python_noise_scale_uses_native_precision(default):
             Noisy(data, 1e100)
     finally:
         torch.set_default_dtype(before)
+
+
+@pytest.mark.parametrize("kind", [torch.float32, torch.complex64])
+@pytest.mark.parametrize("axis", [0, 1, 2])
+@pytest.mark.parametrize("mixed", [False, True])
+def test_noise_logical_scale(device, kind, axis, mixed):
+    shape = (2, 3, 4)
+    data = torch.zeros(shape, dtype=kind, device=device)
+    coils = torch.eye(shape[axis], device=device) if mixed else None
+    for sizes in (shape, (1, 3, 4), (2, 1, 1), (1, 1, 4), (3, 4), ()):
+        std = torch.arange(
+            1, math.prod(sizes) + 1, dtype=torch.float32, device=device
+        ).reshape(sizes)
+        lazy = torch._neg_view(-std)
+        assert lazy.is_neg()
+        got = Noisy(data, lazy, coils, axis).draw(1, 2, 3)
+        want = Noisy(data, std, coils, axis).draw(1, 2, 3)
+        assert torch.equal(got, want)
