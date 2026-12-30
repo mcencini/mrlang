@@ -21,6 +21,8 @@ import MriVerification.PassBorrow
 import MriVerification.PassSync
 import MriVerification.PassIndirect
 import MriVerification.PassBlocks
+import MriVerification.PassAtomic
+import MriVerification.PassOrdering
 import MriVerification.BFloatPairs
 import MriVerification.ConcurrentAccess
 import MriVerification.SolverLastUse
@@ -391,3 +393,43 @@ import MriVerification.StencilShift
 /-- info: 'MriVerification.PassBlocks.membership' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms MriVerification.PassBlocks.membership
+
+/-- info: 'MriVerification.PassAtomic.predecessor' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.PassAtomic.predecessor
+
+/-- info: 'MriVerification.PassAtomic.generation' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.PassAtomic.generation
+
+/-- info: 'MriVerification.PassAtomic.linearizes' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.PassAtomic.linearizes
+
+/-- info: 'MriVerification.PassAtomic.exact_slot' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.PassAtomic.exact_slot
+
+/-- info: 'MriVerification.PassOrdering.before_of_link' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.PassOrdering.before_of_link
+
+/-- info: 'MriVerification.PassOrdering.initialized' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.PassOrdering.initialized
+
+/-- info: 'MriVerification.PassOrdering.published' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.PassOrdering.published
+
+/-- info: 'MriVerification.PassOrdering.exact_at_read' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.PassOrdering.exact_at_read
+
+/-- info: 'MriVerification.PassOrdering.reuse' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.PassOrdering.reuse
+
+/-- info: 'MriVerification.PassOrdering.retired' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.PassOrdering.retired

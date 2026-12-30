@@ -7,6 +7,11 @@ on:
       - "runtime/common/nufft_maps.h"
       - "runtime/common/compose.h"
       - "runtime/common/passes.h"
+      - "runtime/common/lines.h"
+      - "runtime/solvers.h"
+      - "runtime/cuda/solvers.cu"
+      - "runtime/cuda/lines/support.cu"
+      - "runtime/cuda/lines/climb.h"
       - "runtime/cuda/lines/lines.cuh"
       - "runtime/cuda/lines/any.cu"
       - "runtime/cuda/lines/transform.h"
@@ -22,6 +27,11 @@ on:
       - "runtime/common/nufft_maps.h"
       - "runtime/common/compose.h"
       - "runtime/common/passes.h"
+      - "runtime/common/lines.h"
+      - "runtime/solvers.h"
+      - "runtime/cuda/solvers.cu"
+      - "runtime/cuda/lines/support.cu"
+      - "runtime/cuda/lines/climb.h"
       - "runtime/cuda/lines/lines.cuh"
       - "runtime/cuda/lines/any.cu"
       - "runtime/cuda/lines/transform.h"
@@ -113,3 +123,13 @@ jobs:
           c++ -std=c++17 -O1 -I ../runtime diagnostics/check_pass_blocks.cpp -o "$RUNNER_TEMP/check_pass_blocks"
           "$RUNNER_TEMP/check_pass_blocks" > "$RUNNER_TEMP/BlocksProbe.lean"
           lake env lean "$RUNNER_TEMP/BlocksProbe.lean"
+      - name: Check atomic publication with concurrent host leaders
+        run: |
+          c++ -std=c++17 -O1 -pthread -I ../runtime diagnostics/check_pass_atomic.cpp -o "$RUNNER_TEMP/check_pass_atomic"
+          timeout 60s "$RUNNER_TEMP/check_pass_atomic" > "$RUNNER_TEMP/AtomicProbe.lean"
+          lake env lean "$RUNNER_TEMP/AtomicProbe.lean"
+      - name: Check solver submissions through both PQ readers
+        run: |
+          c++ -std=c++17 -O1 -I ../runtime diagnostics/check_pass_ordering.cpp -o "$RUNNER_TEMP/check_pass_ordering"
+          "$RUNNER_TEMP/check_pass_ordering" > "$RUNNER_TEMP/OrderingProbe.lean"
+          lake env lean "$RUNNER_TEMP/OrderingProbe.lean"
