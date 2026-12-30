@@ -33,8 +33,9 @@ There is no differentiation through planning or replay.
 
 The derivative must be a direct axis-zero complex64 `Mix` after an
 unscaled `RealPart` on leading channels. Examples include `LookLocker`
-and `MultiEcho` without field smoothing. Extra encoding factors, trainable
-models and tracked points or probes are rejected. Use nonempty complex64
+and `MultiEcho` without field smoothing. Supply an encoding separately.
+Extra factors inside the model, trainable models and tracked points or
+probes are rejected. Use nonempty complex64
 CPU tensors throughout. A model's own approximation in its linearization
 is outside the error estimate.
 
@@ -95,9 +96,57 @@ one call if both accuracy checks pass. Inspect `plan.matrix.refusals`
 for discarded candidates. A conflicting budget can raise `MemoryError`.
 If no qualifying paired kernel can be bound, planning fails.
 
+## Planning the acquisition with the derivative
+
+When the data are measured in k-space, pass a fixed acquisition E with
+input shape equal to the model output. For the opening example, one can
+share coil maps across all eight echoes.
+
+```python
+maps = torch.randn(3, 64, 64, generator=g, dtype=x.dtype)
+mask = (torch.rand(model.oshape, generator=g) > 0.3).float()
+encoding = mr.Sense(maps, image_shape=model.oshape, mask=mask)
+p = mr.plan_jacobian(
+    model, x, encoding=encoding, max_error=0.04, max_normal_error=0.8,
+    max_bytes=4 << 20, expected_products=(1, 1, 6),
+)
+data = p.jvp(dx)
+gradient = p.vjp(data)
+print(p.matrix.weights, p.encoding.weights, p.error_bound, p.normal_error_bound)
+```
+
+The products now apply EJ, its real adjoint and J*E*EJ. Both directions
+of the encoding must bind generated CPU passes for the fixed factors
+supported by `plan_precision`. The two stages share one search over
+storage choices. Reuse counts apply to both. For original norm bounds
+a and b for J and E, with local errors d and e, the joint error is at
+most D = (b + e)d + ea. The normal bound is D(2ab + D). The planner
+evaluates the product recurrence over all factors, twice for the
+normal. A weak encoding can admit a larger local error. Amplification
+can require retaining one stage at full precision even if both would
+qualify independently.
+
+Retained bytes include both snapshots and phase tables shared between
+directions. The workspace includes the intermediate image, an encoded
+result during the normal product and the largest simultaneous scratch.
+The search resumes after a missing adjoint or a failed normal or memory
+check. See `p.matrix.refusals` for these rejections. This plans products
+at one iterate and gives no bound on a complete iterative solution.
+
+The synthetic masked three-coil, four-echo 3 × 5 test uses independent
+complex128 signal differentiation and centered Fourier transforms.
+All choices below store the binary mask exactly in BF16 and report
+2,880 bytes of workspace. Measured errors are divided by input norm.
+
+| Limit | Derivative / maps | Retained bytes | JVP error | VJP error | Normal error |
+|---:|---|---:|---:|---:|---:|
+| 0 | FP32 / complex64 | 2,640 | 1.69e-7 | 1.00e-7 | 4.47e-7 |
+| 0.02 | BF16 / complex64 | 1,680 | 0.00246 | 0.00115 | 0.00955 |
+| 0.04 | BF16 / BF16 pairs | 1,500 | 0.00401 | 0.00185 | 0.01673 |
+
 ## Storage and workspace
 
-`max_bytes` covers the one retained coefficient allocation and the largest
+Without an encoding, `max_bytes` covers the one retained coefficient allocation and the largest
 reported workspace across all three products. For x and y bytes in map
 and signal space, forward execution uses x + 2y bytes plus generated
 scratch. The projected input is released before combining the output.
@@ -138,3 +187,26 @@ matrix products gave errors divided by input norm below 3.71e-8 for
 the FP32 tangent and 0.000548 for the BF16 normal. The latter was
 below its 0.00935 estimated bound. These times exclude model creation,
 input generation and independent checks.
+
+## Checking a complete Gauss–Newton step
+
+On the odd-grid acquisition above, write B for the encoded derivative
+and solve (B*B + I)s = B*dy with CG. A small residual using the stored
+coefficients establishes convergence only for that equation. Recompute
+r = B*dy − B*B s − s using the original coefficients. Solve for a
+correction with the compact normal and right side r, add it to s and
+recheck the original equation before accepting.
+
+With the 0.04 plan, the relative residual in the compact system was
+7.81e-7 but the original residual was about 0.0022. One correction
+reduced the latter to 7.36e-6. Relative step error against a dense
+double-precision reference fell from about 0.0030 to 6.80e-6.
+Run `test_encoded_gauss_newton_correction` in
+`src/tests/test_jacobian_precision.py` to check both mixed plans.
+
+The test retains a separate 2,640-byte full plan for checking, in
+addition to the compact plan, CG vectors and product workspace.
+The dense matrix is for independent validation only. This experiment
+measures accuracy for one damped step. It neither reduces total peak
+storage relative to a single full plan nor guarantees that one
+correction suffices on other problems.

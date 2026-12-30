@@ -437,17 +437,42 @@ def plan_precision(
     This is a traffic heuristic, with no wall-time guarantee.
     Use the returned operator on complex64 CPU data. Re-plan after edits.
     """
-    return next(_precision_candidates(op, max_error, max_bytes, expected_uses))[0]
+    plans, *_ = next(_stage_candidates((op,), max_error, max_bytes, expected_uses))
+    return plans[0]
 
 
-def _precision_candidates(op, max_error, max_bytes, expected_uses):
-    """Yield legal forward plans and original factor-group norms in cost order.
-
-    Consumers with additional stages may reject a plan and resume the
-    search without restarting collection or discarding prepared weights.
-    """
+def _stage(op, uses):
     if not isinstance(op, LinearOperator):
         raise TypeError("expected a LinearOperator")
+    op._renew()
+    if (
+        live(op)
+        or torch._C._are_functorch_transforms_active()
+        or not math.prod(op.ishape)
+        or not math.prod(op.oshape)
+    ):
+        raise ValueError("need a fixed nonempty operator")
+    return _collect(op, uses)
+
+
+def _retained(*passes):
+    # Odd centered transforms also hold phase tables. Count each
+    # backing allocation once, including views reused by adjoints.
+    allocations = {
+        w.untyped_storage().data_ptr(): w.untyped_storage().nbytes()
+        for result in passes
+        for w in _composed._arrays(result._held, "cpu")
+    }
+    return sum(allocations.values())
+
+
+def _stage_candidates(ops, max_error, max_bytes, expected_uses):
+    """Rank stage snapshots jointly by cost and product perturbation.
+
+    Stage boundaries may change representation, so callers must justify
+    the local norm estimates and any intervening operations. Each stage
+    owns its coefficients. Repeated factors within one stage still share.
+    """
     if (
         type(max_error) not in (int, float)
         or not math.isfinite(max_error)
@@ -464,15 +489,8 @@ def _precision_candidates(op, max_error, max_bytes, expected_uses):
         or expected_uses <= 0
     ):
         raise ValueError("need positive integer expected_uses")
-    op._renew()
-    if (
-        live(op)
-        or torch._C._are_functorch_transforms_active()
-        or not math.prod(op.ishape)
-        or not math.prod(op.oshape)
-    ):
-        raise ValueError("need a fixed nonempty operator")
-    groups, factors = _collect(op, expected_uses)
+    stages = [_stage(op, expected_uses) for op in ops]
+    groups = [g for stage, _ in stages for g in stage]
     if _runtime.cpu_lines() is None:
         raise RuntimeError("generated CPU passes require the lines library")
     cap = math.inf if max_bytes is None else max_bytes
@@ -480,18 +498,26 @@ def _precision_candidates(op, max_error, max_bytes, expected_uses):
     over = False
     found = False
     for flags, error in _choices(groups, max_error, cap, expected_uses):
-        result = _build(groups, factors, flags)
-        if isinstance(result, str) or result.called is None:
-            reasons.append(result if isinstance(result, str) else "no native CPU call")
+        results = []
+        start = 0
+        size = work = 0
+        for stage, factors in stages:
+            end = start + len(stage)
+            selection = flags[start:end]
+            result = _build(stage, factors, selection)
+            if isinstance(result, str) or result.called is None:
+                reasons.append(
+                    result if isinstance(result, str) else "no native CPU call"
+                )
+                break
+            retained = _retained(result)
+            size += retained
+            work = max(work, 8 * result.work)
+            local = error if len(stages) == 1 else _bound(stage, selection)
+            results.append((result, retained, local, start, end))
+            start = end
+        if len(results) != len(stages):
             continue
-        # Odd centered transforms also hold phase tables. Count each
-        # backing allocation once, including views reused by adjoints.
-        allocations = {
-            w.untyped_storage().data_ptr(): w.untyped_storage().nbytes()
-            for w in _composed._arrays(result._held, "cpu")
-        }
-        size = sum(allocations.values())
-        work = 8 * result.work
         if size + work > cap:
             over = True
             reasons.append(f"needs {size + work} bytes with workspace")
@@ -513,17 +539,20 @@ def _precision_candidates(op, max_error, max_bytes, expected_uses):
                         f"joint rounding bound {bound:g} exceeds limit {max_error:g}"
                     )
             report.append(g.report(flags[i], reason))
-        plan = PrecisionPlan(
-            result,
-            tuple(report),
-            error,
-            size,
-            work,
-            tuple(reasons),
-            expected_uses=expected_uses,
+        plans = tuple(
+            PrecisionPlan(
+                result,
+                tuple(report[start:end]),
+                local,
+                retained,
+                8 * result.work,
+                tuple(reasons),
+                expected_uses=expected_uses,
+            )
+            for result, retained, local, start, end in results
         )
         found = True
-        yield plan, tuple(g.norm for g in groups)
+        yield plans, error, groups, flags
     if found:
         return
     if over or not reasons:
