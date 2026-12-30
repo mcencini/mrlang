@@ -1,5 +1,8 @@
 # Optional Cartesian Jacobi in mr.solve
 
+For joint factor precision, preconditioning and solver trials under a common
+budget, see [CPU integration and acceptance](cpu-integration.md).
+
 `mr.solve(problem, precond="auto")` lets the CPU planner consider
 Jacobi scaling for CG, LSQR or LSMR. Omit the option or pass
 `precond=None` to keep iteration unscaled. To require a scaled

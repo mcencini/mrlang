@@ -161,7 +161,7 @@ def tune_solve(
         raise TypeError("expected a LeastSquares problem")
     if not isinstance(rounds, int) or isinstance(rounds, bool) or not 3 <= rounds <= 31:
         raise ValueError("need 3 to 31 timing rounds")
-    if not isinstance(samples, (list, tuple)) or len(samples) >= rounds:
+    if not isinstance(samples, list | tuple) or len(samples) >= rounds:
         raise ValueError("supply fewer additional samples than rounds")
     start = perf_counter_ns()
     implicit = cotangent is not None
