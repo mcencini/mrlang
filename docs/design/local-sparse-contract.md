@@ -355,13 +355,17 @@ the scalar stencils used by a fixed application. Run representative
 calls in a build process. Give the context a **new directory**.
 
 ```python
+import mrlang as mr
 import torch
-from mrlang._differences import difference
-from mrlang._stencil import build_stencils
 
-with build_stencils("bar"):
-    difference(torch.ones(4, dtype=torch.double), 0, spacing=(1.,),
-               boundary=("clamp",), scheme="forward")
+with mr.build_stencils("bar"):
+    mr.elastic_equilibrium(
+        torch.tensor([[0.01, 0.02, -0.01, 0.03]], dtype=torch.double),
+        material="neo_hookean", axes=(0,), boundary=("clamp",),
+        scheme="forward", spacing=(1.,), shift=torch.tensor(3., dtype=torch.double),
+        lam=torch.tensor(0.5, dtype=torch.double), mu=torch.tensor(0.7, dtype=torch.double),
+        iters=6, cg_iters=30, tol=1e-10,
+    )
 ```
 
 This executes the example and then builds one shared library for the
@@ -377,11 +381,10 @@ platform and instruction level. In a separate process with
 ```python
 import mrlang as mr
 import torch
-from mrlang._stencil import use_stencils
 
 load = torch.tensor([[0.01, 0.02, -0.01, 0.03]], dtype=torch.double,
                     requires_grad=True)
-with use_stencils("bar"):
+with mr.use_stencils("bar"):
     u = mr.elastic_equilibrium(
         load, material="neo_hookean", axes=(0,), boundary=("clamp",),
         scheme="forward", spacing=(1.25,), shift=load.new_tensor(3.),
@@ -397,7 +400,7 @@ Only CPU stencil dispatch changes. Other operators still need their own
 runtime support. Include every branch that uses different grid or weight
 shapes, types, offsets or boundary flags. The active bundle rejects missing
 forms even with JIT enabled. Spacing can change the weights while leaving
-the form unchanged. These helpers are internal, tested on Linux x86-64.
+the form unchanged. These helpers were tested on Linux x86-64.
 Windows import libraries are unsupported.
 
 Run `python -m pytest -q src/tests/test_stencil_bundle.py` on the build

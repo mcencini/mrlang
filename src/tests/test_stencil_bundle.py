@@ -10,7 +10,7 @@ import pytest
 import torch
 from mrlang import _runtime
 from mrlang._differences import difference
-from mrlang._stencil import build_stencils, stencil, use_stencils
+from mrlang._stencil import stencil
 from test_stencil import compiler  # noqa: F401
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="dynamic binding")
@@ -22,7 +22,7 @@ def apply(x, w):
 
 def replay(directory):
     assert not _runtime.jit_enabled()
-    with use_stencils(directory):
+    with mr.use_stencils(directory):
         # New values, spatially varying real weights and complex data.
         rng = torch.Generator().manual_seed(287)
         x = torch.randn(3, 5, dtype=torch.complex64, generator=rng, requires_grad=True)
@@ -70,7 +70,7 @@ def test_stencil_bundle(tmp_path):
     directory = tmp_path / "bundle"
     x = torch.ones(3, 5, dtype=torch.complex64)
     w = torch.ones(2, 3, 5)
-    with build_stencils(directory):
+    with mr.build_stencils(directory):
         apply(x, w)
         difference(
             torch.ones(4, dtype=torch.double),
@@ -79,18 +79,18 @@ def test_stencil_bundle(tmp_path):
             boundary=("clamp",),
             scheme="forward",
         )
-    with use_stencils(directory):
+    with mr.use_stencils(directory):
         with pytest.raises(RuntimeError, match="stencil bundle has no"):
             stencil(x, w, [(1, -1), (0, 1)], [False, True])
         with pytest.raises(RuntimeError, match="nest"):
-            with build_stencils(tmp_path / "nested"):
+            with mr.build_stencils(tmp_path / "nested"):
                 pass
 
     # Leaving the scope restores ordinary lookup. Even with this new
     # shape now available in the JIT cache, the bundle must refuse it.
     apply(x[:2], w[:, :2])
     with (
-        use_stencils(directory),
+        mr.use_stencils(directory),
         pytest.raises(RuntimeError, match="stencil bundle has no"),
     ):
         apply(x[:2], w[:, :2])
@@ -111,10 +111,10 @@ def test_stencil_bundle(tmp_path):
 def test_empty_or_failed_build(tmp_path):
     directory = tmp_path / "bundle"
     with pytest.raises(ValueError, match="nonempty"):
-        with build_stencils(directory):
+        with mr.build_stencils(directory):
             stencil(torch.empty(0), torch.ones(1), [(1,)], [True])
     with pytest.raises(ValueError, match="no CPU stencils"):
-        with build_stencils(directory):
+        with mr.build_stencils(directory):
             pass
     assert not directory.exists()
 
