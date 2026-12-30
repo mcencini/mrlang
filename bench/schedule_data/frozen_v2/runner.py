@@ -243,6 +243,18 @@ def cases_module():
     return schedule_v2
 
 
+def as_shots_are(case: dict) -> dict:
+    """N of one shot, whose case says that its kernels write over their input, says what
+    ``ShotSense`` of this build says of them (``_ShotLines._in_place``, from #665 on)."""
+    from mrlang import _rigid
+
+    op, asks = case["op"], getattr(_rigid._ShotLines, "_in_place", None)
+    if asks is not None and op.__dict__.get("_spends"):
+        maps = op._factors()[-1].weights  # (coils, z, y, x)
+        op._spends = asks(types.SimpleNamespace(maps=maps), _rigid.NORMAL)
+    return case
+
+
 class Once:
     """Moves the tensors of a case to the device once, however often the case is made."""
 
@@ -433,7 +445,7 @@ class Row:
             threads = torch.get_num_threads()
             torch.set_num_threads(1)  # as the hashes were made
             try:
-                return cases.make(manifest, row["id"], once)
+                return as_shots_are(cases.make(manifest, row["id"], once))
             finally:
                 torch.set_num_threads(threads)
 
@@ -556,7 +568,7 @@ class Row:
                 row["public_absent_reason"] = clean(f"{type(e).__name__}: {e}")
             faulthandler.cancel_dump_traceback_later()
         row["lie_at"] = dict(C=lying(op), ways=lying(b["op"]))
-        if op.__dict__.get("_spends"):
+        if "_spends" in op.__dict__ and row["way"] == "N":
             self.step("in place")
             row["in_place"] = self._in_place(b["op"], x, ways.made)
         if self.given["retirement"]:
