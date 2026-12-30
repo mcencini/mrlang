@@ -36,6 +36,8 @@ def test_matched_precision(cpu_lines):
         assert row["schedule"] and len(row["lines_sha256"]) == 64
         for result in row["results"]:
             assert len(result["samples_ms"]) == 2
+            assert len(result["caller_cpu_ms"]) == 2
+            assert all(t >= 0 for t in result["caller_cpu_ms"])
             assert result["original"] < row["tolerance"]
             assert result["stored"] < 2e-5
             assert result["modeled"] <= row["budget"]
@@ -74,3 +76,28 @@ def test_no_fallback(cpu_lines, monkeypatch):
     monkeypatch.setattr(passes._composed, "ways", lambda *a, **k: {})
     with pytest.raises(RuntimeError, match="no generated"):
         next(rows())
+
+
+def test_opposite_orders_cover_same_plans(cpu_lines):
+    first = list(rows())
+    forward = list(rows(order="all", matched_values=True))
+    backward = list(rows(order="reverse", matched_values=True))
+
+    def names(results, kind):
+        return [r["schedule"] for r in results if r["kind"] == kind]
+
+    for default in first:
+        listed = names(forward, default["kind"])
+        assert default["schedule"] == listed[0]
+        assert len(set(listed)) == len(listed)
+        assert names(backward, default["kind"]) == listed[::-1]
+    assert all(r["matched_values"] for r in forward + backward)
+
+
+def test_refuse_different_precision_schedules(monkeypatch):
+    def unequal(maps, mask, storage):
+        return None, {"common": None, str(storage): None}
+
+    monkeypatch.setattr(passes, "candidates", unequal)
+    with pytest.raises(RuntimeError, match="unmatched CPU schedules"):
+        passes.schedules(None, None, "all")

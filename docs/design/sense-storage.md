@@ -465,3 +465,44 @@ All passes stayed within the 8 MiB model. Relative errors were below
 0.00166 against the original and 2.07e-7 against stored values. The
 strict speed check still failed for some small cases even on v4.
 The spread across runs warrants keeping the per-pattern check.
+
+### Forcing the other generated schedules
+
+Use `--order all` and `--order reverse` in separate processes to repeat
+the comparison for every listed schedule. The benchmark requires equal
+sets of names in the two precisions and enforces the same memory and
+error limits for every pair. The default `--order first` keeps the
+original comparison. Elapsed time determines `--max-ratio`. The
+`caller_cpu_ms` samples measure only the calling thread, with two extra
+clock reads bracketing the elapsed interval. They help identify time
+spent off CPU in single-thread runs and exclude work on other threads.
+
+```sh
+for order in all reverse; do
+    OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 taskset -c 3 python bench/precision_passes.py \
+        --n 128 --matched-values --order "$order" --rounds 16 --repeats 16 \
+        --budget 8388608 --tolerance 0.005 > "passes-$order.jsonl"
+done
+```
+
+With the same v4 lines build as above, all 28 pattern/schedule pairs
+ran in both orders. The fastest median in each precision gives an
+optimistic estimate of what choosing among the existing plans can do.
+Times in the table are milliseconds per call. Each column picks its
+own winner within that run.
+
+| 128² pattern | Plans | FP32 forward | BF16 forward | FP32 reverse | BF16 reverse |
+|---|---:|---:|---:|---:|---:|
+| Alternating lines | 10 | 0.5415 | 0.5583 | 0.5008 | 0.5254 |
+| Grid | 6 | 0.5765 | 0.5732 | 0.5638 | 0.5614 |
+| Grid complement | 6 | 0.5711 | 0.6117 | 0.5636 | 0.5405 |
+| Irregular | 6 | 0.5734 | 0.5728 | 0.6018 | 0.5704 |
+
+At identical schedule names, BF16 reached parity in 13/28 rows forward,
+17/28 in reverse and only 7/28 in both. The median absolute change in
+ratio between orders was 0.068 on elapsed time and 0.062 on caller CPU
+time. Only 6 of 1,792 timed batches exceeded caller CPU time by over
+10%. Descheduling alone does not explain the variation. In particular,
+on alternating lines even the fastest BF16 plan took 3–5% longer than
+the fastest FP32 plan in both runs. Selecting a slow FP32 control would
+obscure that gap. No timing here changes production selection.
