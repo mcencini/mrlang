@@ -520,7 +520,13 @@ def test_lines_without_a_kernel_for_them(more, device, monkeypatch):
     A = mr.ShotSense(coils, voxel_size=VOXEL, **given).posed(*poses())
     x, y = (cplx(*s, seed=6).to(device) for s in (A.ishape, A.oshape))
     monkeypatch.setattr(_rigid._ShotLines, "_by_compiler", lambda *_: None)
+    chosen = A(x), A.H(y), A.N(x)
+    # A trial may have selected passes that succeed before _passed. Exercise
+    # the fallback explicitly, even when the shot remembers such a choice.
+    monkeypatch.setattr(_rigid._ShotLines, "_taken", lambda *_: None)
     by_kernels = A(x), A.H(y), A.N(x)
+    for a, b in zip(by_kernels, chosen, strict=True):
+        assert rel(a, b) < 1e-6
     monkeypatch.setattr(_rigid, "_written", lambda *_: False)
     taken, passed = [], _rigid._ShotLines._passed
     monkeypatch.setattr(
