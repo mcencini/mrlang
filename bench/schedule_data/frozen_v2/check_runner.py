@@ -225,7 +225,26 @@ def leaves(row, dev) -> dict:
     alive = made() is not None
     del c
     gc.collect()
-    return {"passes go with their operator": alive and made() is None}
+    out = {"passes go with their operator": alive and made() is None}
+    if dev.type == "cuda":  # nor the arrays of a call, which would hide them in a peak
+        c = sense(dev)[0].N
+        _composed.force(c, dev, way)
+        c(x)
+        most = {}
+        for watched in (True, False):
+            for _ in range(2):
+
+                def go(v, watched=watched):
+                    if watched:
+                        w.begin()
+                    return c(v)
+
+                y, most[watched] = row.st._peak(go, x, True)
+                w.said = None
+                del y
+        told = [round(v / MIB, 1) for v in most.values()]
+        out[f"the same peak watched and not, {told} MiB"] = abs(told[0] - told[1]) < 0.1
+    return out
 
 
 def shots(row, dev) -> dict:

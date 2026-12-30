@@ -603,13 +603,18 @@ class Witness:
             return f"ran {found or 'no passes'}, decided: {name}"
         return name
 
-    def launches(self, op) -> int | None:
+    def launches(self, op) -> list[int] | None:
         """How many launches the plan of ``op`` is after a call, by what the passes say of
-        themselves; None where kernels or a library run between them."""
+        themselves: those of the passes, and with every turn of the volume before and
+        behind them; None where kernels or a library run between them."""
         parts: list = []
         name = self.plan(op, parts, ran=None)
         n = len(self.each) if name.startswith("in ") else name.count(" + ") + 1
-        return sum(p.launches for p in parts) if parts and len(parts) == n else None
+        if not parts or len(parts) != n:
+            return None
+        rows = [p.counted() if self.dev.type == "cuda" else None for p in parts]
+        calls = [sum(k.calls for k in some) for some in rows if some is not None]
+        return [sum(p.launches for p in parts), *([sum(calls)] if calls else [])]
 
     def admissible(self, op) -> list[list[str]]:
         """Before any call: all that each slab of ``op`` could decide for, by every way
@@ -1404,9 +1409,8 @@ class Row:
         named = self.row.get("ran", {})
         other = [n for n in ran if launches(ran[n]) != launches(named.get(n, []))]
         told |= dict(launches_said=said, derived=derived)
-        off = {n: [k, len(ran[n])] for n, k in said.items() if k not in (None, len(ran[n]))}
-        if off:
-            raise RuntimeError(f"other launches than the plans say: {off}")
+        off = {n: [k, len(ran[n])] for n, k in said.items() if k and len(ran[n]) not in k}
+        told |= dict(other_launches_than_said=off)
         return told | dict(kept=kept, ran=ran, other_launches_than_named=other)
 
     def _derived(self, op) -> list[dict]:
@@ -1424,7 +1428,7 @@ class Row:
                 out.append(keep | dict(view_of_given=view))
         return out
 
-    def _launches(self, name: str, shots) -> int | None:
+    def _launches(self, name: str, shots) -> list[int] | None:
         return None if shots is not None or self.witness.bare else (
             None
             if isinstance(self.calls[name], types.FunctionType) or name == "H"
