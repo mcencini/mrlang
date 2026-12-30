@@ -377,9 +377,11 @@ class Row:
                     self.note(name, y)
                 del y
 
-    def first(self, run, x):
-        """One call that nothing went before: output, ms, bytes at the highest as the
-        driver tells them (looked at each ms) and as PyTorch does, and what stays."""
+    def first(self, run, x, watched: bool = False):
+        """One call that nothing went before: output, ms, bytes at the highest as PyTorch
+        tells them with what the libraries hold beside it after the call, and what stays.
+        ``watched``: the driver is asked each ms too, which the trial inside may feel, so
+        the call whose choice counts goes without."""
         torch = self.torch
         gc.collect()
         self.sync()
@@ -402,7 +404,8 @@ class Row:
                 time.sleep(1e-3)
 
         t = threading.Thread(target=look)
-        t.start()
+        if watched:
+            t.start()
         try:
             a = time.perf_counter()
             y = run(x)
@@ -410,8 +413,11 @@ class Row:
             ms = 1e3 * (time.perf_counter() - a)
         finally:
             end.set()
-            t.join()
+            if watched:
+                t.join()
         peak = cuda.max_memory_allocated() - before
+        beside[0] = max(beside[0], free - cuda.mem_get_info()[0] - cuda.memory_reserved() + held)
+        most[0] = max(most[0], peak + max(0, beside[0]) if not watched else 0)
         self.runtime._give_back()
         stays = free - cuda.mem_get_info()[0] - (cuda.memory_reserved() - held)
         told = dict(ms=ms, torch_peak_bytes=peak, beside_torch_bytes=beside[0])
@@ -450,15 +456,10 @@ class Row:
                 torch.set_num_threads(threads)
 
         self.step("made")
-        a, b = make(), make()
+        a = make()
         op, x = a["op"], a["x"]
-        b["x"] = None
-        ours, theirs = Shots.of(op), Shots.of(b["op"])
+        ours = Shots.of(op)
         row["hashes"], row["realized"] = a["hashes"], a.get("realized")
-        if a["hashes"] != b["hashes"]:
-            raise ValueError("two encodings of other tensors")
-        row["tensors_apart"] = once.apart
-        row["by_hand_is"] = b["by_hand_is"]
         row["wisdom_was_empty"] = not self.wisdom.path().exists() and not (
             self.wisdom._known()["winners"]
         )
@@ -474,6 +475,15 @@ class Row:
         row["cold_peak_bytes"] = row["first"]["driver_peak_bytes"]
         self.step("warm call")
         got = self.route("C", op, x)
+
+        # Only now, so that the first call has the card as a user's.
+        b = make()
+        b["x"] = None
+        theirs = Shots.of(b["op"])
+        if a["hashes"] != b["hashes"]:
+            raise ValueError("two encodings of other tensors")
+        row["tensors_apart"] = once.apart
+        row["by_hand_is"] = b["by_hand_is"]
 
         self.step("by hand")
 
@@ -579,7 +589,24 @@ class Row:
             except Exception as e:
                 row["retirement_absent_reason"] = clean(f"{type(e).__name__}: {e}")
             faulthandler.cancel_dump_traceback_later()
+        self.step("cold peak")
+        faulthandler.dump_traceback_later(WATCHDOG, exit=True)
+        row["watched"] = self._watched(make, x)
+        row["cold_peak_bytes"] = max(
+            row["cold_peak_bytes"], row["watched"]["driver_peak_bytes"]
+        )
+        faulthandler.cancel_dump_traceback_later()
         self.step("written")
+
+    def _watched(self, make, x) -> dict:
+        """The first call over again, last of all, on an encoding of its own with empty
+        wisdom and with the driver asked each ms: for its peak alone."""
+        self.wisdom.forget()
+        self.wisdom.path().unlink(missing_ok=True)
+        Shots.asked.clear()
+        c = make()
+        c["x"] = None
+        return self.first(c["op"], x, watched=True)[1]
 
     def _parts(self, b, theirs, told, x) -> None:
         """The kernels of the parts, where the call may choose them."""
