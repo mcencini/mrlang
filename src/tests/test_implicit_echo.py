@@ -32,7 +32,7 @@ def _reference(x0, y, t, lam):
     return torch.stack((rate + 1j * initial.imag, amplitudes(rate)[0]))
 
 
-def test_echo_solution_curvature():
+def _problem():
     gen = torch.Generator().manual_seed(294)
     t = torch.tensor([0.005, 0.014, 0.028])
     x0 = torch.randn(2, 2, 2, dtype=torch.complex64, generator=gen)
@@ -42,6 +42,12 @@ def test_echo_solution_curvature():
     args = x0, y, t, lam
     directions = tuple(torch.randn(a.shape, dtype=a.dtype, generator=gen) for a in args)
     directions[2].mul_(0.005)
+
+    return args, directions
+
+
+def test_echo_solution_curvature():
+    args, directions = _problem()
 
     def products(fit, inputs):
         for a in inputs:
@@ -138,9 +144,64 @@ def test_inversion_prior_sensitivity():
     torch.testing.assert_close(
         torch.view_as_real(got).flatten(), want.float(), rtol=5e-5, atol=2e-6
     )
-    with pytest.raises(NotImplementedError, match="reverse mode"):
+    # The prior derivative is self-adjoint at this point. Only one
+    # input carries a tangent. All the others must contribute zero.
+    fw = torch.autograd.forward_ad
+    with torch.no_grad(), fw.dual_level():
+        dual = fw.make_dual(fit, probe)
+        result = mr.implicit_echo_fit(model, y, dual, solution=fit, lam=0.4)
+        torch.testing.assert_close(
+            fw.unpack_dual(result).tangent, got, rtol=5e-5, atol=2e-6
+        )
+        with pytest.raises(ValueError, match="detached"):
+            mr.implicit_echo_fit(model, y, fit, solution=dual, lam=0.4)
+    with pytest.raises(NotImplementedError, match="torch.func"):
         torch.func.jvp(
             lambda p: mr.implicit_echo_fit(model, y, p, solution=fit, lam=0.4),
             (fit,),
             (probe,),
         )
+
+
+@pytest.mark.parametrize("record", [False, True])
+def test_dual_echo_fit(record):
+    args, directions = _problem()
+
+    double = tuple(
+        (a.cdouble() if a.is_complex() else a.double()).requires_grad_() for a in args
+    )
+    shifts = tuple(d.to(a) for d, a in zip(directions, double, strict=True))
+    point, dz = torch.autograd.functional.jvp(
+        _reference, double, shifts, create_graph=True
+    )
+    loss = torch.view_as_real(point - 0.25).square().mean()
+    g = torch.autograd.grad(loss, double, create_graph=True)
+    want = torch.autograd.grad(g, double, shifts)
+
+    fit = point.detach().cfloat()
+    for a in args:
+        a.requires_grad_(record)
+    fw = torch.autograd.forward_ad
+    with torch.set_grad_enabled(record), fw.dual_level():
+        x, y, t, lam = tuple(
+            fw.make_dual(a, d) for a, d in zip(args, directions, strict=True)
+        )
+        model = mr.MultiEcho(t, (2, 2), field=False, scale={"R2": 25.0})
+        z = mr.implicit_echo_fit(model, y, x, lam=lam, solution=fit)
+        value, tangent = fw.unpack_dual(z)
+        assert torch.equal(value, fit)
+        torch.testing.assert_close(tangent, dz.cfloat(), rtol=5e-5, atol=2e-6)
+        if record:
+            loss = torch.view_as_real(z - 0.25).square().mean()
+            forward_first = torch.autograd.grad(
+                fw.unpack_dual(loss).tangent, args, retain_graph=True
+            )
+            reverse_first = tuple(
+                fw.unpack_dual(a).tangent
+                for a in torch.autograd.grad(loss, (x, y, t, lam))
+            )
+            for result in (forward_first, reverse_first):
+                for got, ref in zip(result, want, strict=True):
+                    torch.testing.assert_close(got, ref.to(got), rtol=5e-4, atol=2e-5)
+        else:
+            assert not tangent.requires_grad

@@ -49,8 +49,25 @@ use the accepted point and assume the same smooth local branch persists.
 For output cotangent v solve `Hᵀu = v`. The pullback to all parameters p
 is `-(∂G/∂p)ᵀu`. Reverse-over-reverse differentiates this computation,
 including the implicit dependence of the saved output on p. Keep inputs
-and model fixed through backward. Forward AD and torch.func transforms
-of the public function are unsupported.
+and model fixed through backward.
+
+For a simultaneous parameter perturbation dp, the forward derivative
+solves `H dx = -(∂G/∂p) dp`. The right side comes from transposing the
+same linear parameter pullback. This avoids opening a nested forward AD
+level. For example, perturb only the penalty on an accepted fit.
+
+```python
+fw = torch.autograd.forward_ad
+with torch.no_grad(), fw.dual_level():
+    dual = fw.make_dual(lam, torch.ones_like(lam))
+    x = mr.implicit_echo_fit(model, y, x0, solution=fit, lam=dual)
+    dx = fw.unpack_dual(x).tangent
+```
+
+The detached candidate itself must carry no forward tangent. With
+recording enabled, a reverse pass through a tangent and a tangent of a
+reverse pass both give mixed products. Direct torch.func transforms of
+the public function are unsupported.
 
 Run `python -m pytest -q src/tests/test_implicit_echo.py`. A separate
 double-precision calculation eliminates the water amplitude and solves
