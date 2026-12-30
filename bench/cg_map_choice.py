@@ -73,7 +73,9 @@ def admission_floor(meta, b, shift, data_norm, mismatch):
     )
 
 
-def attempt(factory, shape, shift, cost, name, live, *, tolerance=None, reuse=False):
+def attempt(
+    factory, shape, shift, cost, name, live, *, tolerance=None, reuse=False, screen=None
+):
     import mrlang as mr
 
     if name == "fp32":
@@ -96,6 +98,8 @@ def attempt(factory, shape, shift, cost, name, live, *, tolerance=None, reuse=Fa
             raise AssertionError("FP32 maps still live")
     if not torch.isfinite(b).all() or not b.any():
         return None, dict(reason="invalid or zero RHS", products=0)
+    if name != "fp32" and screen is not None and not screen(meta, mask, shift):
+        return None, dict(reason="prefer fallback", products=0)
     extra = {}
     if tolerance is not None and name != "fp32":
         y = data * mask
