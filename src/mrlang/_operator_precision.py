@@ -73,10 +73,15 @@ def _norm(f, w):
     # Each input column has disjoint support, also for broadcast weights.
     lead = len(f.oshape) - len(f.ishape)
     if lead:
-        return float(
-            torch.linalg.vector_norm(w.expand(f.oshape), dim=tuple(range(lead))).max()
-        )
-    return float(w.abs().max())
+        # Accumulate squared components in FP64, then take one square
+        # root. The input is at most FP32, so its squares fit in FP64.
+        # Broadcasts along the image axes just repeat identical columns.
+        squares = w.real.square()
+        if w.is_complex():
+            squares.addcmul_(w.imag, w.imag)
+        columns = _once(squares.expand(f.oshape), lead)
+        return math.sqrt(float(columns.sum(dim=tuple(range(lead))).amax()))
+    return float(w.abs().amax())
 
 
 @dataclass
@@ -87,8 +92,11 @@ class _Group:
     norm: float
     delta: float
     fixed: str
+    compact: LinearOperator | None = None
 
     def make(self, narrow):
+        if narrow and self.compact is not None:
+            return self.compact
         f = self.factor
         # The selected operator owns its storage, even at full precision.
         w = self.w if narrow else self.w.clone(memory_format=torch.contiguous_format)
@@ -120,27 +128,37 @@ def _group(f, w, i):
         w.device.type != "cpu"
         or w.dtype not in (torch.float32, torch.complex64)
         or tracked(w)
-        or not torch.isfinite(w).all()
     ):
         raise ValueError("need finite fixed FP32 or complex64 CPU weights")
     if type(f) is Mix and f.packed and w.is_complex() and w[_diagonal(f)].imag.any():
         raise ValueError("packed Hermitian matrices need a real diagonal")
     exact = w.cdouble() if w.is_complex() else w.double()
     norm = _norm(f, exact)
+    # Every entry participates in the norm. Its reductions propagate
+    # nonfinite values, so avoid scanning the source weights twice.
+    if not math.isfinite(norm):
+        raise ValueError("need finite fixed FP32 or complex64 CPU weights")
     fixed = ""
     if type(f) is Mix and w.is_complex():
         fixed = "no complex BF16 matrix reader"
     elif getattr(f, "_asked", False):
         fixed = "explicit full precision"
-    delta = 0.0
+    group = _Group(f, w, [i], norm, 0.0, fixed)
     if not fixed:
-        pairs = torch.view_as_real(w) if w.is_complex() else w
-        restored = pairs.bfloat16().float()
-        rounded = torch.view_as_complex(restored) if w.is_complex() else restored
-        delta = _norm(f, exact - rounded)
-        if not math.isfinite(delta):
-            fixed = "BF16 overflow"
-    return _Group(f, w, [i], norm, delta, fixed)
+        # Measure the actual candidate and reuse it during binding. The
+        # FP64 scratch is private, so overwrite it with the perturbation.
+        compact = group.make(True)
+        stored = as_given(compact)
+        if type(f) is not Mix:
+            stored = _once(stored)
+        parts = torch.view_as_real(exact) if w.is_complex() else exact
+        parts.sub_(stored)
+        group.delta = _norm(f, exact)
+        if math.isfinite(group.delta):
+            group.compact = compact
+        else:
+            group.fixed = "BF16 overflow"
+    return group
 
 
 def _collect(op):
@@ -179,7 +197,9 @@ def _collect(op):
                 while w.ndim > first and w.stride(first) == 0:
                     w = w.select(first, 0)
             else:
-                w = _once(w)
+                # Leading axes determine the output shape even when the
+                # same coefficient is repeated across several outputs.
+                w = _once(w, len(f.oshape) - len(f.ishape))
             if w.device.type != "cpu":
                 raise ValueError("need CPU weights")
             key = (

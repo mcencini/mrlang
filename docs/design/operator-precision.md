@@ -138,3 +138,27 @@ random input its error against the complex128 original, divided by input
 norm, was 0.0008922. With one CPU thread and 20 alternating rounds of ten
 applications, median paired time ratios across runs ranged from 0.91 to
 1.00. These observations are specific to this fixture and machine.
+
+## One-shot setup
+
+The planner measures each eligible BF16 factor once and binds the same
+snapshot if selected. During search the candidates occupy temporary
+storage. Only the chosen factors remain in the returned plan. The
+original norm checks finiteness and its private FP64 buffer then holds
+the coefficient differences. For coil maps, sum squared real and
+imaginary components in FP64 over output coils before taking a single
+square root of the largest column energy. Count every replicated output
+along those leading axes. Identical columns repeated across image axes
+need only one evaluation.
+
+A four-coil development check used `bench.cg_refinement.inputs(837, .5, n)`,
+one CPU thread and 12 alternating pairs after two warmup pairs. At
+`max_error=0.02`, median planning time for the normal fell from 4.26 to
+1.76 ms at 64² and from 11.55 to 3.02 ms at 128². At 128² a full
+`adaptive_cg` call with damping 0.5 and residual target 0.02 fell from
+33.72 to 23.12 ms. The checked residual was 0.00282 rounded up. Both
+versions produced identical images and retained the same weight and
+workspace bytes. For a strict 1e-10 target the solve used full maps and
+two corrections. Its timings were noisy with no consistent improvement.
+These are local setup and solve measurements, separate from repeated
+kernel throughput.
