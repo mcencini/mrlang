@@ -47,6 +47,7 @@ from ._encodings import DynamicNUFFT, FieldCorrected, Segmented, Sense
 from ._epg import Train
 from ._files import series
 from ._fixed_point import FixedPoint
+from ._gauss_newton_steps import gauss_newton_steps
 from ._grappa import Grappa, SliceGrappa
 from ._inr import INR
 from ._joint import JointCoils, LookLocker, LookLockerT1, SmoothMaps, SmoothUnknown
@@ -216,6 +217,7 @@ __all__ = [
     "SmoothMaps",
     "SmoothUnknown",
     "gauss_newton",
+    "gauss_newton_steps",
     "irgnm",
     "lbfgs",
     "IRGNMBlock",
