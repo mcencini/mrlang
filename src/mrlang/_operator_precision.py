@@ -323,7 +323,13 @@ def _choices(groups, limit, cap, uses):
     # Rank by extra cost above the cheapest assignment, then rounding
     # error. Unassigned factors add no penalty or error. Storage has its
     # own optimistic bound, independent of the cost ordering.
-    smallest = sum(g.w.nbytes // (1 if g.fixed else 2) for g in groups)
+    # The optimistic base is fixed for this search. A deferred conversion
+    # may discover BF16 overflow and set g.fixed after other states are
+    # queued. Those states must still pay the original full-size increment.
+    full_extra = tuple(0 if g.fixed else g.w.nbytes // 2 for g in groups)
+    smallest = sum(
+        g.w.nbytes - extra for g, extra in zip(groups, full_extra, strict=True)
+    )
     if smallest > cap:
         return
     pending = [(0, 0.0, (), smallest, False)]
@@ -346,7 +352,7 @@ def _choices(groups, limit, cap, uses):
             continue
         g = groups[len(flags)]
         premium = _premium(g, uses) if not g.fixed else 0
-        full = size + (0 if g.fixed else g.w.nbytes // 2)
+        full = size + full_extra[len(flags)]
         if full <= cap:
             heapq.heappush(
                 pending, (cost + max(0, -premium), error, flags + (False,), full, False)
