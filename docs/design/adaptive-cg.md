@@ -63,13 +63,13 @@ The plan snapshots original maps, mask, coil powers and the selected
 generated correction. It keeps no calibration measurements. Re-plan to
 change the encoding or numerical settings. Changes to the PyTorch thread
 count or MRLang memory budget require retuning. This API requires native
-CPU CG and generated passes. Use `adaptive_cg` directly for implicit
-derivatives or when the single-precision condition check fails.
+CPU CG and generated passes. Use `adaptive_cg` directly when the single-precision condition check fails.
 
 After verified warmups, alternate the order of full and compact solves
-on the same data. The timer includes original residual checks and any
-promotion or rescue. Compare the median paired saving less its median
-absolute deviation, multiplied by `reuses`, to the extra BF16 setup cost.
+on the same data within each pair. The timer includes original residual
+checks and any promotion or rescue. Require a lower total time and a
+win in at least 75% of paired rounds. Compare the median paired saving less its median
+absolute deviation, multiplied by `reuses`, to the extra setup cost.
 Charge the faster of two setup times in opposite orders for each format.
 Keep full maps on a tie. A sole eligible format needs no timed rounds.
 Calibration time is a separate expense. Trial byte counts cover the
@@ -94,6 +94,65 @@ The maximum original relative residual was below 0.00287. Auto and
 full chose the same format, so their timing differences illustrate
 machine noise. The replay saving includes avoiding setup and reusing
 geometry. These results do not establish a general BF16 speedup.
+
+## Joint training policy
+
+For a fixed binary mask and positive damping, time the solve **and**
+one implicit pullback in the original coil maps and data. Supply a
+representative fixed, nonzero complex image cotangent. Calibration uses
+private gradient leaves. It leaves the training graph and .grad untouched.
+
+```python
+plan = mr.tune_adaptive_cg(
+    problem, reuses=100, accuracy=1e-8, rounds=6,
+    samples=[second_data.detach(), third_data.detach()],
+    precond="auto", cotangent=image_direction.detach(),
+)
+print(plan.selected.storage, plan.selected.precond, plan.rejections)
+result = plan.solve(next_data, maps=current_maps)
+dm, dy = torch.autograd.grad(result.x, (current_maps, next_data), image_direction)
+```
+
+The example assumes both replay inputs require gradients. Without a
+cotangent the plan still uses a fixed snapshot and accepts untracked
+data only. Pass at most one acquisition per two rounds, counting the
+original data. Rotate trial order and reverse it for the second member
+of each pair. Numerical failures disqualify that candidate. The reported
+residual and correction count are maxima over the checked primals.
+The first verified policy is the baseline, starting with full unscaled
+maps in automatic mode. Among qualifying replacements minimize setup
+plus median time times expected reuse. Calibration costs are separate.
+
+With `precond="auto"` compare both ordinary and Jacobi CG for each
+eligible format. The default is ordinary CG. Pin Jacobi with
+`precond="jacobi"` here or on `adaptive_cg`. Single-precision iterations
+use the original inverse shifted diagonal normalized to a maximum of
+one. Its FP32 storage is `trial.precond_bytes`. The final FP64 rescue
+keeps its own symmetric scaling. The derivative targets the original
+system and excludes the planner, preconditioner and stopping policy.
+Response solves independently enforce their tighter rounding budget.
+
+Pass the current maps on every implicit replay. Equal values reuse the
+calibrated primal and diagonal, with derivatives bound to the supplied
+tensors. After a change, rebuild for those values and check BF16
+eligibility again. The immutable snapshot stays unchanged. Recalibrate
+for repeated use of updated maps or a different workload. Fixed mask,
+shape, CPU complex64 inputs and damping are required. Trainable sampling,
+non-Cartesian encodings, torch.func transforms and device kernels are
+outside this policy. A small primal residual alone cannot certify gradients.
+
+On one CPU thread with six smooth coils, a 20-fold sensitivity ramp,
+96² disc and a random 70% mask (seed 259), calibrate on vertical shifts
+0, 3 and 6 with the disc cotangent and 300 inner steps maximum. Compare
+against the same tuner without Jacobi. Alternate order on horizontal
+shifts 1 through 12 and discard the first two pairs. For damping √0.003
+and target 1e-8 the selected full Jacobi median was 110.37 ms versus
+155.81 ms, winning nine pairs. Calibration took 1.91 s and the maximum
+original relative residual was 2.48e-9. With damping 0.5 and target
+0.02 the BF16 Jacobi median during calibration was lower but failed the
+selection rule. Both plans kept ordinary full CG, with replay medians
+42.30 and 41.10 ms. See `test_adaptive_pcg.py` for independent dense
+DFT comparisons of the primal, gradients and mixed products.
 
 ## Implicit differentiation
 
