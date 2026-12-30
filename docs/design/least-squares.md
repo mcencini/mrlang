@@ -133,15 +133,14 @@ print(fit.method, fit.reason, fit.converged, fit.state_bytes)
 
 The existing default keeps selection between LSQR and LSMR. A request
 for any of `"direct"`, `"cg"`, `"lsqr"` or `"lsmr"` pins that algorithm.
-The first two require positive damping. Direct also requires
-`implicit=False`. Undamped auto keeps the original pair. No shift is added
-to obtain eligibility.
+The first two require positive damping. Undamped auto keeps the original
+pair. No shift is added to obtain eligibility.
 
 The selector uses structure and vector storage. It makes no wall-time
 prediction. With n image entries and m acquisition entries it applies
 these rules in order.
 
-1. With no state cap and no implicit derivatives, prefer a verified direct reduction from the
+1. With no state cap, prefer a verified direct reduction from the
    [shifted solver](shifted-choice.md). These include pointwise coil
    power, unitary Fourier coordinate changes and independent dense Mix
    blocks. Automatic Cholesky requires at most as many columns as rows
@@ -320,7 +319,14 @@ loss(x).backward()
 This opts into implicit data derivatives on replay. The encoding must be
 fixed and local, Cartesian or direct NUFFT. Positive damping is required.
 LSQR and LSMR are eligible by default. Set `allow_normal=True` to include
-CG in both structural selection and timing. Its reverse solve applies
+CG and eligible direct reductions in both selection and timing.
+For a direct solve, the data gradient for image cotangent g is
+A (AᴴA + d²I)⁻¹ g. This reuses the image-side reduction even when the
+adjoint encoding has no local reduction of its own. The reversed call
+checks the original data-side equation and counts the extra application
+of A. Direct still requires uncapped factor storage.
+
+The CG reverse solve applies
 A Aᴴ + d²I to data vectors without forming a Gram matrix. The same
 convergence requirement applies to the derivative, and an unconverged
 adjoint raises. Neither calibration input is retained by the plan.

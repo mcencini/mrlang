@@ -57,7 +57,7 @@ def test_policy_rejects_incompatible_inputs():
         dict(version=True),
         dict(method="auto"),
         dict(check=0),
-        dict(method="direct", implicit=True),
+        dict(method="direct", implicit=True, max_state_bytes=320),
         dict(method="lsmr", max_state_bytes=272),
         dict(extra=1),
     ):

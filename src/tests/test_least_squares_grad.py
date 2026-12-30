@@ -7,7 +7,7 @@ from test_least_squares import problem
 from torch.autograd import forward_ad
 
 
-@pytest.mark.parametrize("method", ["lsqr", "lsmr", "cg", "auto"])
+@pytest.mark.parametrize("method", ["lsqr", "lsmr", "cg", "direct", "auto"])
 @pytest.mark.parametrize("m,n", [(9, 4), (4, 9)])
 def test_data_derivatives(method, m, n):
     a, op, b = problem(m, n)
@@ -240,3 +240,35 @@ def test_auto_state_budget_covers_both_orientations(m, n):
         j = torch.linalg.solve(matrix.mH @ matrix + 0.25 * torch.eye(n), matrix.mH)
         ref = 2 * j.mH @ j @ b.cdouble()
         torch.testing.assert_close(hv.cdouble(), ref, rtol=6e-5, atol=1e-5)
+
+
+def test_direct_cartesian_sense_derivatives_and_tuning():
+    g = torch.Generator().manual_seed(290)
+    maps = torch.randn(3, 4, 4, dtype=torch.complex64, generator=g)
+    op = mr.FFT(maps.shape, (1, 2), centred=False) @ mr.Coils(maps, (4, 4))
+    b = torch.randn(maps.shape, dtype=maps.dtype, generator=g)
+    cotangent = torch.randn(op.ishape, dtype=b.dtype, generator=g)
+    plan = mr.tune_least_squares(
+        op, b, cotangent=cotangent, damp=0.8, allow_normal=True, rounds=3
+    )
+    direct = next(t for t in plan.trials if t.method == "direct")
+    assert direct.rejection is None and direct.adjoint_iterations == (0, 0, 0)
+    assert max(direct.adjoint_relative_residuals) <= plan.tol
+    opts = dict(implicit=True, damp=0.8)
+    y = b.requires_grad_()
+    out = mr.least_squares(op, y, method="auto", allow_normal=True, **opts)
+    assert out.method == "direct"
+    grad = torch.autograd.grad(out.x.abs().square().sum(), y, create_graph=True)[0]
+    hv = torch.autograd.grad(grad, y, b.detach())[0]
+    power = maps.cdouble().abs().square().sum(0) + 0.8**2
+    adj = (maps.cdouble().conj() * torch.fft.ifft2(b.cdouble(), norm="ortho")).sum(0)
+    ref = torch.fft.fft2(maps.cdouble() * (2 * adj / power.square()), norm="ortho")
+    for value in (grad, hv):
+        torch.testing.assert_close(value.cdouble(), ref, rtol=4e-5, atol=2e-5)
+    reverse = mr.least_squares(op.H, cotangent, method="direct", **opts)
+    assert reverse.adjoint_calls == 3 and reverse.forward_calls == 1
+    assert "data side" in reverse.reason
+    x = mr.least_squares(op, y, method="direct", **opts).x
+    maps.mul_(2)
+    with pytest.raises(RuntimeError, match="modified"):
+        x.real.sum().backward()

@@ -215,7 +215,7 @@ def least_squares(
     residual stopping test, or LSQR to save one image under max_state_bytes.
     To also consider a direct reduction and CG, set allow_normal=True
     with method="auto". Pin either with method="direct" or "cg".
-    Both require positive damping. Direct does not support implicit AD.
+    Both require positive damping.
     The state cap counts solver vectors including x, excluding b and
     operator work. Direct factorization needs an uncapped solve.
     For weighted least squares supply W @ A and W(b) with W the square root
@@ -234,42 +234,45 @@ def least_squares(
     n, m = math.prod(a.ishape), b.numel()
     if method in ("direct", "cg") and not damp:
         raise ValueError("direct and cg require positive damping")
-    if method == "direct" and implicit:
-        raise ValueError("direct requires implicit=False")
     use_normal = method == "auto" and allow_normal and damp > 0
     image, data = n * b.element_size(), b.nbytes
     sizes = _selection_sizes(image, data, implicit and method == "auto")
     reason = "explicit method"
     if method == "direct" and max_state_bytes is not None:
         raise ValueError("direct workspace is not bounded by max_state_bytes")
-    if method == "direct" or (use_normal and not implicit and max_state_bytes is None):
+    reduction = None
+    dual = False
+    if method == "direct" or (use_normal and max_state_bytes is None):
         reduction = _reduction(a, iters if method == "auto" else None)
         if reduction is not None:
-            return _normal_solve(
-                a,
-                b,
-                damp,
-                tol,
-                iters,
-                check,
-                2 * image + data,
-                "direct",
-                reason,
-                reduction,
-            )
-        if method == "direct":
-            raise ValueError("no verified direct reduction for this encoding")
+            method = "direct"
+        elif method == "direct":
+            # The VJP solves with A.H. Reduce on the original image
+            # side when no local reduction exists on the data side.
+            reduction = _reduction(a.H, None)
+            if reduction is None:
+                raise ValueError("no verified direct reduction for this encoding")
+            dual = True
     if method == "auto":
         method, reason = _iterative(
             image, data, sizes, use_normal, max_state_bytes, implicit
         )
-    size = sizes[method]
-    if max_state_bytes is not None and size > max_state_bytes:
-        raise MemoryError(f"{method} needs {size} bytes of solver state")
-    size = _state_sizes(image, data)[method]
-    if method == "cg":
+    if max_state_bytes is not None and sizes[method] > max_state_bytes:
+        raise MemoryError(f"{method} needs {sizes[method]} bytes of solver state")
+    size = 2 * image + data if method == "direct" else _state_sizes(image, data)[method]
+    if method in ("cg", "direct"):
         result = _normal_solve(
-            a, b.detach(), damp, tol, iters, check, size, method, reason, None
+            a,
+            b.detach(),
+            damp,
+            tol,
+            iters,
+            check,
+            size,
+            method,
+            reason,
+            reduction,
+            dual,
         )
     else:
         x, steps, stats = _run(a, b, method, size, n, m, iters, check, damp, tol)
@@ -418,7 +421,7 @@ def _cg(a, rhs, lam, tol, iters, check):
 
 
 @torch.no_grad()
-def _normal_solve(a, b, damp, tol, iters, check, size, method, reason, reduction):
+def _normal_solve(a, b, damp, tol, iters, check, size, method, reason, reduction, dual):
     lam = damp**2
     with _stream.reserve(b, size / b.nbytes):
         # CG overwrites its starting residual. Even an adjoint returning a
@@ -431,6 +434,12 @@ def _normal_solve(a, b, damp, tol, iters, check, size, method, reason, reduction
         if not initial:
             x = torch.zeros_like(rhs)
             reason = "stationary zero start"
+        elif dual:
+            # (AᴴA + λI)⁻¹ Aᴴb = Aᴴ (AAᴴ + λI)⁻¹ b.
+            y, _, reason = _shifted._direct(a.H, b, lam, tol, *reduction)
+            x = a.H(y)
+            del y
+            reason += " on the data side"
         elif reduction is not None:
             x, _, reason = _shifted._direct(a, rhs, lam, tol, *reduction)
         else:
@@ -452,6 +461,6 @@ def _normal_solve(a, b, damp, tol, iters, check, size, method, reason, reduction
         normal,
         initial,
         steps + 1,
-        steps + 2,
+        steps + 2 + int(dual and initial > 0),
         size,
     )

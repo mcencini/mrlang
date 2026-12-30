@@ -238,8 +238,6 @@ def _exclude(a, b, damp, iters, cap, allow_normal, implicit):
         rejected["direct"] = rejected["cg"] = (
             "needs allow_normal=True and positive damping"
         )
-    elif implicit:
-        rejected["direct"] = "direct does not support implicit derivatives"
     elif cap is not None:
         rejected["direct"] = "factor storage is not bounded by the state cap"
     elif _reduction(a, iters) is None:
@@ -318,7 +316,8 @@ def tune_least_squares(
     residual check intervals based on the warmup iteration count.
     Supply a representative image cotangent to measure both solves for
     implicit data gradients. This requires positive damping, a local,
-    Cartesian or direct NUFFT encoding. Set allow_normal=True to include CG.
+    Cartesian or direct NUFFT encoding. Set allow_normal=True to include CG
+    and verified direct reductions.
     Inputs must be untracked. Replay accepts tracked data only with a cotangent plan.
     Keep A fixed and use plan.solve(new_data) under the same thread and memory
     settings. The cap covers solver vectors, excluding operator workspace.
