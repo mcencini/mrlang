@@ -1,6 +1,5 @@
 """Opt-in compact storage for fixed CPU Cartesian SENSE reconstructions."""
 
-import ctypes
 import math
 from dataclasses import dataclass, field
 from typing import NamedTuple
@@ -11,7 +10,6 @@ from . import _least_squares as ls
 from ._autograd import tracked
 from ._linop import FFT, Coils, Sampling, as_given
 from ._precision_solve import LeastSquares
-from ._runtime import formula_library
 from ._solvers import cg
 
 
@@ -46,37 +44,6 @@ class _Fourier(NamedTuple):
     def __call__(self, x):
         y = torch.fft.fftn(x, dim=self.axes, norm="ortho")
         return torch.fft.ifftn(y.mul_(self.keep), dim=self.axes, norm="ortho")
-
-    def grid(self, *, missing=False):
-        # Infer strides from the two support projections. Membership in
-        # their product must hold for the entire mask, including holes.
-        count = 1
-        strides, starts = [], []
-        for axis, n in enumerate(self.keep.shape):
-            # For a missing grid, project the holes without constructing
-            # a second full mask. A row is complete iff it has no holes.
-            line = (
-                ~self.keep.all(dim=1 - axis) if missing else self.keep.any(dim=1 - axis)
-            )
-            total = int(line.count_nonzero())
-            if not total or n % total:
-                return None
-            stride = n // total
-            count *= stride
-            if count > 8:
-                return None
-            start = line[:stride].nonzero().flatten()
-            if start.numel() != 1:
-                return None
-            strides.append(stride)
-            starts.append(int(start[0]))
-        r, s = strides
-        i, j = starts
-        block = self.keep[i::r, j::s]
-        matches = not block.any() if missing else block.all()
-        if not matches:
-            return None
-        return r, s, i, j
 
 
 def _projector(mask):
@@ -136,62 +103,6 @@ class _Maps:
         return result
 
 
-def _fused_normal(packed, project):
-    """Use optional host entry points only on verified INT8 grids or complements."""
-    if packed.scales is None:
-        return None
-    shape = packed.mask.shape
-    if isinstance(project, _Fold):
-        name = "mrlang_cpu_sense_int8_pairs"
-        args = math.prod(shape), math.prod(shape[project.axis :]) // 2, project.sign
-    elif isinstance(project, _Fourier):
-        grid = project.grid()
-        name = "mrlang_cpu_sense_int8_grid"
-        if grid is None:
-            grid = project.grid(missing=True)
-            if grid is None:
-                return None
-            name = "mrlang_cpu_sense_int8_missing"
-        args = (*shape, *grid)
-    else:
-        return None
-    fn = getattr(formula_library("cpu"), name, None)
-    if fn is None:
-        return None
-    fn.argtypes = (
-        [ctypes.c_void_p] * 4 + [ctypes.c_int64] * 3 + [ctypes.c_int] * (len(args) - 2)
-    )
-    fn.restype = ctypes.c_int
-    codes, scales = packed.codes, packed.scales
-    coils = len(codes)
-    if (
-        codes.shape != (coils, *shape, 2)
-        or codes.dtype != torch.int8
-        or scales.shape != (coils,)
-        or scales.dtype != torch.float32
-        or any(t.device.type != "cpu" or not t.is_contiguous() for t in (codes, scales))
-    ):
-        raise ValueError("invalid INT8 map storage")
-
-    def apply(x):
-        if x.shape != shape or x.dtype != torch.complex64 or x.device.type != "cpu":
-            raise ValueError("expected one complex64 CPU image")
-        x = x.resolve_conj().resolve_neg().contiguous()
-        out = torch.zeros_like(x)
-        if not fn(
-            codes.data_ptr(),
-            scales.data_ptr(),
-            x.data_ptr(),
-            out.data_ptr(),
-            coils,
-            *args,
-        ):
-            raise RuntimeError("invalid INT8 alias dimensions")
-        return out
-
-    return apply
-
-
 def _pack(maps, mask, storage):
     pairs = torch.view_as_real(maps.resolve_conj().resolve_neg())
     scales = None
@@ -228,13 +139,12 @@ def _solve(packed, data, damp, accuracy, iters, delta, norm):
     if not lower > 0:
         raise FloatingPointError("no positive lower bound on original RHS")
     project = _projector(packed.mask)
-    fused = _fused_normal(packed, project)
     products = 0
 
     def normal(x):
         nonlocal products
         products += 1
-        return fused(x) if fused is not None else packed.normal(x, project)
+        return packed.normal(x, project)
 
     x = cg(
         normal,
