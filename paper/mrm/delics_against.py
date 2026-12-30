@@ -13,7 +13,8 @@ largest eigenvalue and the peak of ``A^H y`` over it are 1.  Then every library 
 
 by FISTA from zero with step 0.95, blocks of 8^3 on a grid that does not move, the
 weight that stands for the authors' (``delics_recon.weight_of``): BART's scale of a
-block's threshold is the one all three have.  Each solve is a
+block's threshold is the one all three have.  ``--solver cg`` solves the same with
+``L2/2 ||x||^2`` for a prior, by conjugate gradients from zero (figure 3).  A solve is a
 process of its own; one of a single iteration tells set-up and iteration apart.  Memory
 is the peak of the process and, with ``--device cuda``, the most the whole card holds.
 What fails, or would not fit, stays in the result with its reason.
@@ -124,7 +125,7 @@ def one(args) -> None:
     case = json.loads((args.out / "case.json").read_text())
     shape = (case["rank"], *[case["matrix"]] * 3)
     y, traj, root, basis = (load(k) for k in ("y", "traj", "root", "basis"))
-    volume, lam = (-3, -2, -1), case["weight"]
+    volume, lam, cg = (-3, -2, -1), case["weight"], args.solver == "cg"
     if args.name == "bartorch":
         from bartorch import linop, optim, priors
 
@@ -135,7 +136,10 @@ def one(args) -> None:
             volume, lam, joint_axes=volume, block=8, randshift=False
         )
         y = (y * root).reshape(A.oshape)
-        x = optim.fista(y, A, [prior], maxiter=args.iters, step=0.95)
+        if cg:
+            x = optim.cg(y, A, args.l2, maxiter=args.iters)
+        else:
+            x = optim.fista(y, A, [prior], maxiter=args.iters, step=0.95)
     else:
         import mrlang as mr
 
@@ -150,7 +154,10 @@ def one(args) -> None:
         y *= root
         b = A.H(y)
         del y
-        x = mr.fista(A.N, b, prior, step=0.95, pqr=(1, 1, 4), iters=args.iters)
+        if cg:
+            x = mr.cg(A.N, b, lam=args.l2, iters=args.iters)
+        else:
+            x = mr.fista(A.N, b, prior, step=0.95, pqr=(1, 1, 4), iters=args.iters)
     x = x.cpu()  # waits for the card
     seconds = time.perf_counter() - start
     np.save(args.out / "x.npy", x.numpy())
@@ -201,20 +208,26 @@ def measured(command, args) -> dict:
 
 def run(args) -> None:
     case = json.loads((args.out / "case.json").read_text())
-    path = args.out / f"{args.device}.json"
+    kind_of = "" if args.solver == "fista" else "-cg"
+    path = args.out / f"{args.device}{kind_of}.json"
     said = json.loads(path.read_text()) if path.exists() else {"rows": {}}
-    said |= {"case": case, "iters": args.iters}
+    said |= {"case": case, "iters": args.iters, "solver": args.solver, "l2": args.l2}
     said |= {"threads": args.threads, "machine": args.machine}
 
     def solve(name, iters):
         if name not in BART:
             command = [sys.executable, __file__, "one", str(args.out), "--name", name]
-            command += ["--iters", str(iters)]
+            command += ["--iters", str(iters), "--solver", args.solver]
+            command += ["--l2", repr(args.l2)]
             command += ["--device", args.device, "--threads", str(args.threads)]
             return measured(command, args)
         files = {k: str(args.out / k) for k in ("y", "maps", "x", "traj", "root")}
-        command = [os.environ["BART"], "pics", "--fista", "-s", "0.95", "-w", "1", "-n"]
-        command += ["-R", f"L:7:7:{case['weight']!r}", "-b", "8", "-i", str(iters)]
+        command = [os.environ["BART"], "pics", "-w", "1", "-i", str(iters)]
+        if args.solver == "cg":
+            command += ["-l2", "-r", repr(args.l2)]
+        else:
+            command += ["--fista", "-s", "0.95", "-n", "-b", "8"]
+            command += ["-R", f"L:7:7:{case['weight']!r}"]
         command += ["-t", files["traj"], "-p", files["root"]]
         command += ["-B", str(args.out / "basis"), *BART[name]]
         command += ["-g"] if args.device == "cuda" else []
@@ -240,7 +253,7 @@ def run(args) -> None:
                     row[key] = max(r[key] for r in row["full"])
             x = args.out / "x"
             image = read_cfl(x).squeeze() if name in BART else np.load(f"{x}.npy")
-            np.save(args.out / f"{args.device} {name}.npy", image)
+            np.save(args.out / f"{args.device}{kind_of} {name}.npy", image)
         said["rows"][name] = row
         path.write_text(json.dumps(said, indent=1) + "\n")
         shown = {k: v for k, v in row.items() if k not in ("short", "full")}
@@ -264,6 +277,8 @@ if __name__ == "__main__":
         p.add_argument("--iters", type=int, default=40)
         p.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
         p.add_argument("--threads", type=int, default=0)
+        p.add_argument("--solver", choices=["fista", "cg"], default="fista")
+        p.add_argument("--l2", type=float, default=1e-3, help="of the eigenvalue")
         p.set_defaults(run=does)
         if name == "one":
             p.add_argument("--name", choices=list(PYTHON), required=True)

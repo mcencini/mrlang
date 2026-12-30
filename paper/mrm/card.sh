@@ -1,0 +1,80 @@
+#!/bin/bash
+# The paper's runs on a card, one step per call, each measurement under the lock:
+#
+#   PACK=delics.pack WORK=/dev/shm/paper OUT=results LOCK=~/a40.lock \
+#   BART=.../bart BARTORCH=folder MACHINE="NVIDIA A40" bash paper/mrm/card.sh STEP...
+#
+# Steps, in the order of their worth: unpack recon export mrlang bartorch bart cg small.
+# A step done again replaces its rows and no others, so a stop between two steps loses
+# nothing.  Large files stay in WORK (12 GB, best in memory); OUT gets the results.
+# BARTORCH: where `pip install --no-deps --target` put it; only its own rows see it.
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+: "${WORK:?}" "${OUT:?}" "${LOCK:?}" "${MACHINE:=card}" "${LIMIT:=1500}"
+mkdir -p "$WORK" "$OUT"
+held() { flock "$LOCK" timeout 3600 "$@"; }
+against() {  # FOLDER NAMES... [-- MORE]
+    local at=$1 names=()
+    shift
+    while [ $# -gt 0 ] && [ "$1" != -- ]; do names+=("$1"); shift; done
+    [ $# -gt 0 ] && shift
+    for name in "${names[@]}"; do
+        local path=${PYTHONPATH:-}
+        [ "$name" = bartorch ] && path=${BARTORCH:?}:$path
+        PYTHONPATH=$path held python -u "$here/delics_against.py" run "$WORK/$at" \
+            --device cuda --limit "$LIMIT" --machine "$MACHINE" --only "$name" "$@"
+        mkdir -p "$OUT/$at"
+        cp "$WORK/$at"/{case,cuda*}.json "$OUT/$at/"
+    done
+}
+for step in "$@"; do
+    echo "== $step $(date +%H:%M:%S)"
+    case $step in
+    unpack) python "$here/delics_recon.py" unpack "${PACK:?}" "$WORK" ;;
+    recon)
+        for turn in 1 2; do
+            held python -u "$here/delics_recon.py" solve "$WORK" --device cuda \
+                --name "card$turn" ${LAM:+--lam "$LAM"}
+        done
+        cp "$WORK"/card?.json "$WORK"/card?.maps.npz "$OUT/"
+        ;;
+    export)
+        held python -u "$here/delics_against.py" export "$WORK" "$WORK/256" \
+            --matrix 256 --device cuda ${LAM:+--lam "$LAM"}
+        ;;
+    mrlang) against 256 MRLang "MRLang, kernels" ;;
+    bartorch) against 256 bartorch ;;
+    bart) against 256 "BART, -U" BART ;;
+    cg) against 256 MRLang "MRLang, kernels" bartorch "BART, -U" BART \
+        -- --solver cg --iters 30 ;;
+    small)
+        held python -u "$here/delics_against.py" export "$WORK" "$WORK/128" \
+            --matrix 128 --device cuda ${LAM:+--lam "$LAM"}
+        against 128 MRLang "MRLang, kernels" bartorch "BART, -U" BART \
+            -- --solver cg --iters 30 --repeats 3
+        ;;
+    images)  # the middle slices of what every library gave, for the figures
+        python - "$WORK" "$OUT" <<'P'
+import pathlib, sys
+import numpy as np
+
+work, out = map(pathlib.Path, sys.argv[1:])
+for at in work.glob("[0-9]*"):
+    found = {f.stem: np.load(f, mmap_mode="r") for f in at.glob("cuda*.npy")}
+    for kind in ("cuda ", "cuda-cg "):
+        some = {k[len(kind):]: v for k, v in found.items() if k.startswith(kind)}
+        if "MRLang" not in some:
+            continue
+        ref, said, cuts = np.asarray(some["MRLang"]), {}, {}
+        for name, v in some.items():
+            v = np.asarray(v)
+            said[name] = float(np.linalg.norm(v - ref) / np.linalg.norm(ref))
+            n = v.shape[1] // 2
+            cuts[f"{name} 0"], cuts[f"{name} 1"] = v[:, n], v[:, :, n]
+        np.savez_compressed(out / at.name / f"{kind.strip()}.slices.npz", **cuts)
+        print(at.name, kind, "from MRLang:", said)
+P
+        ;;
+    *) echo "no step $step" && exit 2 ;;
+    esac
+done
