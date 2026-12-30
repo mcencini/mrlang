@@ -52,7 +52,12 @@ def anisotropic_stvk(
     Components are in the reference frame. Stability is up to the caller.
     """
     _material(grid, u, stiffness)
+    return _green(
+        grid, u, _anisotropic_material(grid, stiffness), direction, eigenstrain
+    )
 
+
+def _anisotropic_material(grid, stiffness):
     def material(e, _eye):
         packed = torch.stack(
             [
@@ -62,10 +67,10 @@ def anisotropic_stvk(
         )
         return _unpack(grid, _anisotropic_law(grid, packed, stiffness))
 
-    return _green(grid, u, material, direction, eigenstrain)
+    return material
 
 
-def _green(grid, u, material, direction, eigenstrain):
+def _green(grid, u, material, direction, eigenstrain, *, check=None):
     if eigenstrain is not None:
         _check_eigenstrain(grid, u, eigenstrain)
 
@@ -76,6 +81,8 @@ def _green(grid, u, material, direction, eigenstrain):
             strain = strain - _unpack(grid, eigenstrain)
         f = eye + g
         stress = material(strain, eye)
+        if check is not None:
+            check(stress)
         energy = (strain * stress).sum() / 2
         tangent = None
         if df is not None:
