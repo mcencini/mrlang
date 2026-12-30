@@ -28,11 +28,13 @@ def shifted(
     tile: int = 1024,
     project: Literal["rhs", "solution"] | None = None,
 ) -> torch.Tensor:
-    """Solve (A* A + lam I) x = b by small Cholesky solves in complex128.
+    """Solve (A* A + lam I) x = b in complex128.
 
     With project="rhs" solve against A* b instead. With project="solution"
     return A x and check its shifted normal equation against A b.
-    Round only the returned vector.
+    Round only the returned vector. For these two least-squares cases,
+    switch from Cholesky to thin SVD when the shift is small relative
+    to the Gram, without truncating singular values.
     At most tile vectors at once. Check each complex64 answer against the
     original local equation at relative tolerance tol. No iterative fallback.
     """
@@ -89,28 +91,41 @@ def shifted(
         if adjoint:
             a = a.mH
         gram = a.mH @ a
-        gram.diagonal(dim1=-2, dim2=-1).add_(lam)
-        factor, info = torch.linalg.cholesky_ex(gram)
-        if bool(info.any()):
-            raise FloatingPointError("shifted Mix block failed Cholesky")
+        diag = gram.diagonal(dim1=-2, dim2=-1)
+        # Gram roundoff of order eps * scale can dominate a weak shift.
+        # Keep roughly half of double precision in reserve. Only the
+        # projected solves have the original data needed for the SVD.
+        spectral = project is not None and lam <= (
+            math.sqrt(torch.finfo(torch.float64).eps) * float(diag.real.amax())
+        )
+        op = a.mH if project == "solution" else a
+        if spectral:
+            u, sigma, vh = torch.linalg.svd(op, full_matrices=False)
+            gain = (sigma / (sigma.square() + lam)).unsqueeze(-1)
+        else:
+            diag.add_(lam)
+            factor, info = torch.linalg.cholesky_ex(gram)
+            if bool(info.any()):
+                raise FloatingPointError("shifted Mix block failed Cholesky")
         for group in _tiles(shared, tile // len(a)):
             index = (*[i[:, None] for i in group], *pos)
             target = rhs[index].permute(1, 2, 0).cdouble()
             if not bool(torch.isfinite(target).all()):
                 raise FloatingPointError("nonfinite Mix right side")
-            if project == "rhs":
-                # Rounding A* b before solving can inject a component along
-                # an almost-null direction, amplified by up to 1 / lam.
-                target = a.mH @ target
-            solution = torch.cholesky_solve(target, factor)
-            if project == "solution":
-                # A large null-space component can swamp the useful digits
-                # if the intermediate solution is rounded before applying A.
-                solution = a @ solution
-                target = a @ target
+            if spectral:
+                solution = vh.mH @ (gain * (u.mH @ target))
+                target = op.mH @ target
+            else:
+                if project == "rhs":
+                    # Rounding A* b can amplify errors by up to 1 / lam.
+                    target = a.mH @ target
+                solution = torch.cholesky_solve(target, factor)
+                if project == "solution":
+                    # Cancel the null-space component before rounding.
+                    solution = a @ solution
+                    target = a @ target
             solution = solution.cfloat()
             x = solution.cdouble()
-            op = a.mH if project == "solution" else a
             residual = op.mH @ (op @ x) + lam * x - target
             if not bool((residual.norm(dim=1) <= tol * target.norm(dim=1)).all()):
                 raise FloatingPointError("Mix block failed the original residual check")
