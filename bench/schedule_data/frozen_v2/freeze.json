@@ -1,0 +1,364 @@
+{
+ "acknowledged": false,
+ "issue": 412,
+ "main": {
+  "commit": "e74adb02e03c74c54c3cbda0897dab5eaef5974f",
+  "tree": "774dc82bd643a805ac57933c95bc7cd71a03c1b9"
+ },
+ "supported_sizes": [
+  96,
+  104,
+  112,
+  120,
+  128,
+  136,
+  144,
+  152,
+  160,
+  168,
+  176,
+  184,
+  192,
+  200,
+  208,
+  216,
+  224,
+  232,
+  240,
+  256
+ ],
+ "used_sizes": [
+  96,
+  120,
+  128,
+  144,
+  160,
+  168,
+  176,
+  192,
+  200,
+  216,
+  224,
+  240,
+  256
+ ],
+ "used_graphs": [
+  [
+   "motion",
+   0,
+   192,
+   4,
+   3,
+   192
+  ],
+  [
+   "motion",
+   1,
+   256,
+   8,
+   5,
+   16
+  ],
+  [
+   "basis",
+   0,
+   192,
+   4,
+   16,
+   3,
+   7
+  ],
+  [
+   "basis",
+   1,
+   256,
+   8,
+   24,
+   3,
+   7,
+   16
+  ],
+  [
+   "field",
+   0,
+   192,
+   4,
+   24,
+   3
+  ],
+  [
+   "field",
+   1,
+   256,
+   8,
+   24,
+   3
+  ],
+  [
+   "slab",
+   0,
+   192,
+   4,
+   24
+  ],
+  [
+   "slab",
+   1,
+   256,
+   8,
+   24
+  ]
+ ],
+ "scorer": {
+  "commit": "a738c3582ce31d451721fd04bd872d01ee9ff493"
+ },
+ "development": {
+  "manifest_file_sha256": "652b8672f8f2f385b81970a3235bf6eeba3c71e6d9a6c9f8acf63aadceb19199",
+  "result": {
+   "report": "412, comment 8236867193",
+   "records": 744,
+   "meets_thresholds": {
+    "strict": true,
+    "zero_allowance": false,
+    "sensitivity": true
+   },
+   "hits": {
+    "strict": 247,
+    "zero_allowance": 184,
+    "sensitivity": 245
+   },
+   "of": 248,
+   "core": {
+    "c00": 56,
+    "c01": 56,
+    "c10": 56,
+    "c11": 55
+   },
+   "legacy": {
+    "c00": 45,
+    "c01": 45,
+    "c10": 45,
+    "c11": 44
+   },
+   "compositions": 24,
+   "worst_C_B": 1.0529155580214018,
+   "misses": [
+    "c11-16"
+   ],
+   "problems": [],
+   "archives_sha256": {
+    "start-1": "5be5cc93158de01bf1384276aa5ba11c18b9c38ac11644f25a7caec71783062d",
+    "start-2": "8efa06c81256a5a4ec0a16d4d05df03e5a030bd1e10725610896a7fd3338776a",
+    "start-3": "2eaeb7ae7c2510845ebdafd7454630e065d69949ac2ca37dc6706efa26118cc4",
+    "unpacked": "7e8ae4aebae4ed3db15bb015d82c86958bfaea6d39937fc8f87b4c2477c43f71"
+   }
+  }
+ },
+ "known_limits": [
+  "c00-37: one order of passes has two speeds, 2.39 and 2.74 ms, by where output and scratch lie in card memory",
+  "slabs of a motion scan at 192, adjoint: kernels are taken for 2 to 3 % of time with 22 to 44 MiB more, within the cap",
+  "volumes off the grid: the two hand copies differ by more than 1e-6",
+  "trials cover passes against kernels for the whole product, no mixture by slab",
+  "A40 only: transfer to a second card is untested, by decision of the owner",
+  "weights made under torch.inference_mode have no version counter: writes into them are not noticed by an operator that is kept (412, 8218715359)",
+  "choice by trials: a way that holds less is taken when its trial is within 1.05 of the fastest, the same number as the bar for a hit, so nothing is left for the error of a trial (c11-16, A at 256 with 8 coils and regular 3 x 2: launches 4 for launches 8; timed 1.000, 1.051 and 1.053 in the three starts); c11-10, -19, -35, -38 lie near",
+  "the thresholds are met with the 2 MiB allowance and with 1 %, not without any allowance (184 of 248)",
+  "\"cold\" means empty wisdom and a new process, not an empty cache of the driver: a first call can take some 30 s (x-12: 30.8 s in one start, 3.2 s in the others)",
+  "c11-24 takes 165 of the 180 s"
+ ],
+ "used_evidence": {
+  "96": "35 cubes in bench/timings.jsonl; controls of shots, no scored rows",
+  "176": "14 cubes in bench/timings.jsonl",
+  "120,168,216": "first final test",
+  "192,256": "development",
+  "240": "times-494-*",
+  "128,144,160,200,224": "docs and benchmarks"
+ },
+ "overlaps_disclosed": [
+  "104 folds to 96 along one axis (3 x 2)",
+  "112, 136, 184, 208 are axes of other shapes in bench/timings.jsonl"
+ ],
+ "build_and_runner": {
+  "commit": "e74adb02e03c74c54c3cbda0897dab5eaef5974f",
+  "tree": "774dc82bd643a805ac57933c95bc7cd71a03c1b9",
+  "libraries": {
+   "block_transform_cpu_x86-64-v4.so": "87be726891fd1d70c3b429c04f1f45002370befa691a92c56ed289690214cb8c",
+   "block_transform_cuda.so": "f4a2fd2bbf52fe9cbae5fa802d0598164c00ef32e41c0bbf29cd09523b43869f",
+   "call_cpu_x86-64-v4.so": "a01864bee0e950cafd29f6d9e40d0669bf0e593b75e345d0240888445a5200da",
+   "callbacks_cuda.so": "896a5b17dd162522b72291b824eec961a8acd829eb3f73c182f7e1caf4fed2a7",
+   "design_cpu_x86-64-v4.so": "b2383f7787fac379aaf1a1839531cf54dab29811ee2bafee06f9bd0209f2c21b",
+   "epg_adjoint_cpu_x86-64-v4.so": "ba3dd2c751a3f3eed557f7f5890c8a5d7432b7012d4bb05a826c9164aa09ab55",
+   "epg_adjoint_cuda.so": "e0103792102d5e4325617fe1fefd2676a181ac37fd204de685b9f7dc76b4bc7c",
+   "formula_cpu_x86-64-v4.so": "0d3565bf120c19c0c64ab21f7035237e5172cf55cef32f769bb6d8982bed0dfa",
+   "formula_cuda.so": "1f1b9e62c9f0becdf25373091e974cb973340f6ef9a5a6fb90709114b9c5a324",
+   "igrog_cpu_x86-64-v4.so": "f9679d63dd13ab6e98afb4d7724160f9dac52ba340971df4ab124b888490cfe8",
+   "igrog_cuda.so": "5c54b158b071f5542edf77d1142bb1ad5e4d2c56358001eeb4e13871633ef16d",
+   "inr_cpu_x86-64-v4.so": "165f7061ba9eb8ee9339ffd99d73bc9aa44bd66acf563aaebefccb6b78d5516c",
+   "inr_cuda.so": "d9f31348d1f923540be1c4877726c9fcac2714e5ab42d4fc759afe94a7e6a550",
+   "kernels_cpu_x86-64-v4.so": "5b478ca6ebfd4d3f87da00c48e23b9c40412137086bf54e171d39925382ad177",
+   "kernels_cuda.so": "3a821cd982382878790ab7474240636eab3cdd09e028171a3390a9dc943ce99e",
+   "lines_cpu_x86-64-v4.so": "2c2e459c688ee9feaffcb858969dd69a5d7aeac9ecf82bae6535f02639e46ac4",
+   "lines_cuda.so": "6fda3bae28e64cc13075c9c8badf9370e707acb7bda2c29b6ee7018815c0b01c",
+   "low_rank_cpu_x86-64-v4.so": "c2f59a06b7af2ac7971cae4f73e3b49f3f78b9757040e1376abeecc3a3495edd",
+   "low_rank_cuda.so": "4958e259ef3513c2060c0edacfb35609476bf9899c08005dc959077e688cddca",
+   "models_cpu_x86-64-v4.so": "8429d9072af864e6d3637985ebdf5d93d57042f6e27e2e91b722bd87aad1e93f",
+   "models_cuda.so": "814e95b42972bc47650df709b6cefa2798958d46c01c53576016601a31f5a2f6",
+   "moments_cpu_x86-64-v4.so": "cbf116a4991cd81fc315280e76287e1fcee74922d95b56a94e21a40385234199",
+   "moments_cuda.so": "b615abe7b71e829947ade639b897ca855ae99dd4cdfde23ce2330ff8c21b5ba7",
+   "networks_cpu_x86-64-v4.so": "c0cf8a2de99983bfe3d7a7016acf62f24ec9af1c06c9038d0f3a108766d3785b",
+   "networks_cuda.so": "1470f98808c305ce32ceb2be3646f334c277808df8570121e417c6a46eb93d35",
+   "nufft_cpu_x86-64-v4.so": "fcd0ac5bde5adf671aa2f24e61d20ea165f9f28f3731cb4b735926890636095d",
+   "nufft_cuda.so": "e8a9c2de1fbc79684c766e4b7efbda90372e8e17e3e2d188c44fa02380bcec99",
+   "pools_cpu_x86-64-v4.so": "42594d3efc85df08bf384554e2f1c10e895c505439096ede341c2b45df1fc3df",
+   "pools_cuda.so": "607b881c6d72d8be8f5d53101c44cda4d3e1760048657af3b7d07de399e28f8d",
+   "pulse_cpu_x86-64-v4.so": "da0bc7ac78f8983064208c1b42a39eb0a14a51f30db8de662c8766f955559712",
+   "pulse_cuda.so": "5b8ca91a9949517aa44eff8aa45b679678ae94194059831eb50545ace8c7811a",
+   "real_filter_cpu_x86-64-v4.so": "a4e5a48a56561e8e0ba3e31fc8d6719c1f38983c5b199c7c1c5a0f34f9f19ac4",
+   "real_filter_cuda.so": "fa00a5e27889c193fdbd12b90cd346903f1a1a5a148d8fab1bdfae35f3ae625f",
+   "repeats_cpu_x86-64-v4.so": "58f45e5b0e9ed73dccbda767abbaa483a25b5a64b07a8d27f35b62a6376d595f",
+   "repeats_cuda.so": "0c53994db24aa755c0b09d8c07f208f33e784aed6cd06005cb978aaf1be383a3",
+   "rewrite_cpu.so": "1eecbabb02fe02163bbdc396cb6885c8e5f8e4208fec99fdeb35016ba91d557d",
+   "rules_cpu_x86-64-v4.so": "eb9c9806a29fac15507bef5b71d7d4390cc98013d7a3854eddcba835f9959c55",
+   "runtime_cpu_x86-64-v4.so": "c9e774441c855ee0334d23f09a31319e87ff3eb102f2f83709fe112dd64f3d7b",
+   "runtime_cuda.so": "dd3d6ce0d6afe9b02f1493d81baffc1581abf414f298a8e91fe8167079900765",
+   "sampled_cpu_x86-64-v4.so": "ee936b4aa16641a8fd2c7f4c4c07a9ebb981a73be6378f0e0e1f4b59b86a7056",
+   "sampled_cuda.so": "9d5cf5fbe14cc1392b2de2be7e89f8708c1ee095ea38e5c4a48d21167c626e34",
+   "series_cpu_x86-64-v4.so": "0a2675425d2ae137d55511eecc21a1d6aa1c7e110233c3b1c234726bc409005e",
+   "series_cuda.so": "90c2e5f638f05a5e341c66b78852d9287d2fc59010dc883611845a2bfe280e3c",
+   "similar_cpu_x86-64-v4.so": "86ed56f89905b0a17c78004458210783a2373c54cfa7e27b61415a58b24ef2db",
+   "similar_cuda.so": "74564167167d062f33bf8db6dd7d1dbc528178a1d6a7333d38fe399af1a34864",
+   "solvers64_cpu_x86-64-v4.so": "42d144a023f082ff8466aa3c9961dfcd51b39962f669b26eed57d07931667cba",
+   "solvers64_cuda.so": "7c0cede8708566a0f96a9f9f5519b1b6adad2a97d53de17a6d2f1b1fdb5cf689",
+   "solvers_cpu_x86-64-v4.so": "28d17dd2ab377d64ece9c670617d0784dbd4a0da4029c3d2482c5e0d47af3ea3",
+   "solvers_cuda.so": "a079ab79236c0c005111e777b67a60ea8f6fc910c10a854d000f0cae74521bd5",
+   "trains_cpu_x86-64-v4.so": "2f8af78bc0d8d5b1d3113ffd53447acdd136bc18f38df0cb54a9fd4a7ed6947c",
+   "wavelet_cpu_x86-64-v4.so": "9f639d8af38dd3f629fb4de1d8e856fb866f40ea33860023412706aa4d0e4d80",
+   "wavelet_cuda.so": "049a26d7f59eaaa942b6f9fd3622497444506049e0feabf0f1ee7c7590cd5922"
+  },
+  "sources_of_libraries": "all built from the sources of this commit; the notes say how that is known",
+  "libraries_notes": {
+   "of_this_build": "52 libraries, unchanged from before the first to behind the last row of the campaign; 49 of them have the hashes of the build at c8ea5cee, to which the notes below apply; formula_cuda.so, formula_cpu_x86-64-v4.so and runtime_cpu_x86-64-v4.so are of e74adb02",
+   "absent": {
+    "lines_fast_cuda.so": "optional (cuFFTDx lines for six kernels); the build at hand was of 26 December, of older sources, and MathDx is not there to build it anew; lines_cuda.so serves these kernels; none of the six occurs in a row",
+    "perk_cuda.so, perk_cpu_x86-64-v4.so": "left over from an older commit; this one has no sources for them"
+   },
+   "built_on_2026-12-30_in_a_folder_of_this_commit": "every library but those below",
+   "built_from_the_same_sources_in_another_folder": {
+    "call, solvers, solvers64": "built at 5d95d941; sources with all that they include are equal in both commits",
+    "callbacks_cuda.so": "built 2026-12-30 before a98c476f; its sources with all that they include are equal in both"
+   },
+   "lines_cuda.so, lines_cpu_x86-64-v4.so": "linked on 2026-12-30; every generated unit is equal to that of this commit; units whose included sources changed since their object was made were compiled again (162 and 70 objects)",
+   "mrlang-opt": "built at 80faab78; compiler/ and third_party/ are equal in both commits",
+   "nufft_cuda.so, nufft_cpu_x86-64-v4.so": "built on 2026-12-30 from this commit with FINUFFT b3584138f9795c30bec5510f0c177deeb5aca7ee, by tools/build_nufft.py with cmake 4.5.1; in Python 3.10 a wrapper keeps files out of its pattern for folders",
+   "compared_with_the_copies_before": "until this day the copies at 5d95d941, 4a7d3c64 and 02ecaa5b held rewrite_cpu.so and models_cpu of other sizes than this commit gives, and line libraries without 683abe94: rows measured with them are of those libraries, not of these"
+  },
+  "runner": {
+   "runner.py": "e65bf6b31a43da02024ced23385bd16aca194b6c3d4e53e3c30c3f337e031334",
+   "check_runner.py": "5bef5bc0cd419cf5ea17f4dc9eb6dc623390f37d9dcc02a73f8afe87659262b9",
+   "score_rows.py": "358786cf81a60d4b623d447e1e60f6c13e7a2907767fcb5269c196e227ee38f5",
+   "witness_cost.py": "d2888ff8ff00110655ff129527f619f64171e2ca349d6bd2632331523046b233",
+   "table.py": "e53a3b4c5a9d7d15d1df446d252fe003f41a7b354a63bed660d71bfdb35287e3",
+   "dev.json": "652b8672f8f2f385b81970a3235bf6eeba3c71e6d9a6c9f8acf63aadceb19199",
+   "provenance.py": "e12aee8ef504524742fa716d02525bea9451b06b33a10fa48f9e8dbec47bb13d"
+  },
+  "generator_and_scorer": {
+   "schedule_v2.py": "94925fe2749132b8c285a52166060f2dbd47b1f539b2f275905e79565466e7d9",
+   "schedule_v2_core.py": "9abed749322edc60ce861662c39e7c81cc0e6338d3e2224697f1e207e2b9646b",
+   "schedule_v2_composition.py": "1d3722a7da0da535aa8b2c2870d105927d5bad08abba346d027c50f7982d9e3b",
+   "schedule_v2_score.py": "919e27ba90741dc73d9e2f71c8beb55f72fb342ebac9b1bf6195585a1a20d61f"
+  },
+  "versions": {
+   "python": "3.10.12",
+   "pytorch": "2.14.1+cu130",
+   "cuda_of_pytorch": "13.0",
+   "cudnn": 92400,
+   "numpy": "2.2.6",
+   "scipy": "1.15.3",
+   "driver": "580.196.07",
+   "cuda_of_driver": "CUDA Version: 13.0",
+   "nvcc": "release 12.9, V12.9.86",
+   "gxx": "11.4.0",
+   "gxx_of_mlir": "13.4.0",
+   "mlir": "LLVM version 18.1.8",
+   "system": "Linux",
+   "linux": "5.15.0-217-generic",
+   "libc": "glibc 2.35"
+  },
+  "processor": {
+   "name": "Intel(R) Xeon(R) Gold 6342 CPU @ 2.80GHz",
+   "level": "x86-64-v4"
+  },
+  "card": {
+   "name": "NVIDIA A40",
+   "count": 1,
+   "total_memory_bytes": 47697690624,
+   "memory_total_mib": 46068,
+   "ecc": "Enabled",
+   "power_limit_w": 300.0,
+   "compute_capability": "8.6"
+  },
+  "device_limit_bytes": {
+   "rule": "card size less what is in use before each row",
+   "card_bytes": 47697690624
+  },
+  "run_record": {
+   "file": "bench/schedule_data/runner-campaign-e74adb02.jsonl.run.json",
+   "commit": "910a8087",
+   "sha256": "a63728e162bdd514f6e32fc9fb877e665f1532d0f325f2770406f36e8b6a6792"
+  },
+  "runner_commit": "910a8087",
+  "calibration": {
+   "source": "shipped",
+   "raw": {
+    "memory": 553000000000.0,
+    "cache": 610000000000.0,
+    "holds": 6291456.0,
+    "library": 300000000000.0,
+    "apart": 222000000000.0,
+    "lines": 137000000000.0,
+    "launch": 6.3e-06,
+    "products": 25416666666.666668,
+    "fast": 137000000000.0,
+    "folds": 137000000000.0,
+    "crossing": 24490000000.0,
+    "processors": 84.0
+   },
+   "reached": {
+    "memory": 558530000000.0,
+    "cache": 1238300000000.0,
+    "holds": 6291456.0,
+    "library": 2889000000000.0,
+    "apart": 32189999999.999996,
+    "lines": 1863200000000.0,
+    "launch": 5.163934426229508e-06,
+    "products": 1336916666666.6667,
+    "fast": 4192200000000.0,
+    "folds": 47950000000.0,
+    "crossing": 25224700000.0,
+    "processors": 84.0
+   },
+   "machines_h_sha256": "2c3dcb0ccd54ddf4f3a4974c047a8585a7ffaffc917886c4658a886277cf775f"
+  },
+  "threads": 8,
+  "trials": {
+   "trials": 5,
+   "patience_s": 2.0,
+   "rounds": 9,
+   "warm_up_rounds": 2,
+   "limit_s": 180,
+   "watchdog_s": 300,
+   "tolerance": 2e-06
+  },
+  "clocks": "not set, as that takes rights that we do not have; read each second",
+  "scorer_commit": "a738c3582ce31d451721fd04bd872d01ee9ff493"
+ },
+ "python": {
+  "generator and scorer": "CPython 3.12",
+  "runner": "CPython 3.10.12"
+ },
+ "policy": {
+  "final_test": "once, on cases drawn by GPT; a failed test stays failed",
+  "source": "main at the commit above, no change of compose.h, score.h, machines.h, runtime, _choices, _composed, _apply, _stream, _rigid until it is judged",
+  "kernels": "a missed case keeps its kernel by hand and is listed with its cause"
+ }
+}
