@@ -183,11 +183,13 @@ def _selection_sizes(image, data, implicit):
     return {k: max(size, reverse[k]) for k, size in sizes.items()}
 
 
-def _iterative(image, data, sizes, use_normal, cap):
+def _iterative(image, data, sizes, use_normal, cap, implicit):
     limit = math.inf if cap is None else cap
     if use_normal and sizes["lsqr"] > limit:
         return "cg", "CG fits the state budget with one data vector"
-    if use_normal and data >= 2 * image:
+    # A tall forward encoding is wide in backward. Its shape alone
+    # does not favor CG for the pair of solves.
+    if use_normal and not implicit and data >= 2 * image:
         return "cg", "CG saves a data vector for a tall encoding"
     if sizes["lsmr"] > limit:
         return "lsqr", "LSQR saves one image under the state budget"
@@ -213,7 +215,7 @@ def least_squares(
     residual stopping test, or LSQR to save one image under max_state_bytes.
     To also consider a direct reduction and CG, set allow_normal=True
     with method="auto". Pin either with method="direct" or "cg".
-    Both require positive damping and fixed data without implicit AD.
+    Both require positive damping. Direct does not support implicit AD.
     The state cap counts solver vectors including x, excluding b and
     operator work. Direct factorization needs an uncapped solve.
     For weighted least squares supply W @ A and W(b) with W the square root
@@ -230,18 +232,17 @@ def least_squares(
         raise ValueError("expected auto, direct, cg, lsqr or lsmr")
     _settings(damp, tol, iters, check, max_state_bytes, allow_normal, implicit)
     n, m = math.prod(a.ishape), b.numel()
-    if method in ("direct", "cg"):
-        if implicit or not damp:
-            raise ValueError(
-                "direct and cg require positive damping and implicit=False"
-            )
-    use_normal = method == "auto" and allow_normal and damp > 0 and not implicit
+    if method in ("direct", "cg") and not damp:
+        raise ValueError("direct and cg require positive damping")
+    if method == "direct" and implicit:
+        raise ValueError("direct requires implicit=False")
+    use_normal = method == "auto" and allow_normal and damp > 0
     image, data = n * b.element_size(), b.nbytes
     sizes = _selection_sizes(image, data, implicit and method == "auto")
     reason = "explicit method"
     if method == "direct" and max_state_bytes is not None:
         raise ValueError("direct workspace is not bounded by max_state_bytes")
-    if method == "direct" or (use_normal and max_state_bytes is None):
+    if method == "direct" or (use_normal and not implicit and max_state_bytes is None):
         reduction = _reduction(a, iters if method == "auto" else None)
         if reduction is not None:
             return _normal_solve(
@@ -259,17 +260,35 @@ def least_squares(
         if method == "direct":
             raise ValueError("no verified direct reduction for this encoding")
     if method == "auto":
-        method, reason = _iterative(image, data, sizes, use_normal, max_state_bytes)
+        method, reason = _iterative(
+            image, data, sizes, use_normal, max_state_bytes, implicit
+        )
     size = sizes[method]
     if max_state_bytes is not None and size > max_state_bytes:
         raise MemoryError(f"{method} needs {size} bytes of solver state")
     size = _state_sizes(image, data)[method]
     if method == "cg":
-        return _normal_solve(a, b, damp, tol, iters, check, size, method, reason, None)
-    x, steps, stats = _run(a, b, method, size, n, m, iters, check, damp, tol)
-    residual, normal, initial, fc, hc = stats
+        result = _normal_solve(
+            a, b.detach(), damp, tol, iters, check, size, method, reason, None
+        )
+    else:
+        x, steps, stats = _run(a, b, method, size, n, m, iters, check, damp, tol)
+        residual, normal, initial, fc, hc = stats
+        result = LeastSquaresResult(
+            x,
+            method,
+            reason,
+            steps,
+            normal <= tol * initial,
+            residual,
+            normal,
+            initial,
+            int(fc),
+            int(hc),
+            size,
+        )
     if implicit:
-        if normal > tol * initial:
+        if not result.converged:
             raise RuntimeError("implicit least-squares solve did not converge")
         if tracked(b):
             options = dict(
@@ -281,20 +300,9 @@ def least_squares(
                 max_state_bytes=max_state_bytes,
                 implicit=True,
             )
-            x = _DataSolution.apply(b, x, a, options, *weights)
-    return LeastSquaresResult(
-        x,
-        method,
-        reason,
-        steps,
-        normal <= tol * initial,
-        residual,
-        normal,
-        initial,
-        int(fc),
-        int(hc),
-        size,
-    )
+            x = _DataSolution.apply(b, result.x, a, options, *weights)
+            return result._replace(x=x)
+    return result
 
 
 def _run(a, b, method, size, n, m, iters, check, damp, tol):

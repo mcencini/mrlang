@@ -133,23 +133,23 @@ print(fit.method, fit.reason, fit.converged, fit.state_bytes)
 
 The existing default keeps selection between LSQR and LSMR. A request
 for any of `"direct"`, `"cg"`, `"lsqr"` or `"lsmr"` pins that algorithm.
-The first two require positive damping and `implicit=False`. Auto keeps
-the original pair for undamped or implicit solves. No shift is added
+The first two require positive damping. Direct also requires
+`implicit=False`. Undamped auto keeps the original pair. No shift is added
 to obtain eligibility.
 
 The selector uses structure and vector storage. It makes no wall-time
 prediction. With n image entries and m acquisition entries it applies
 these rules in order.
 
-1. With no state cap, prefer a verified direct reduction from the
+1. With no state cap and no implicit derivatives, prefer a verified direct reduction from the
    [shifted solver](shifted-choice.md). These include pointwise coil
    power, unitary Fourier coordinate changes and independent dense Mix
    blocks. Automatic Cholesky requires at most as many columns as rows
    and as the iteration limit. Forming the local Gram alone takes work
    proportional to one matrix application per column.
-2. Consider CG for m ≥ 2n, where keeping one fewer acquisition vector
+2. For primal-only solves consider CG for m ≥ 2n, where keeping one fewer acquisition vector
    saves at least a quarter of LSQR state. Also use CG if LSQR exceeds
-   the cap and CG fits. Bind A and Aᴴ once as successive programs. The
+   the cap and CG fits, including in implicit mode. Bind A and Aᴴ once as successive programs. The
    original right side Aᴴb becomes the initial residual, giving 8(4n+m)
    bytes of vector state including the intermediate data vector.
 3. Otherwise prefer LSMR and then LSQR as described above. If no eligible
@@ -291,7 +291,11 @@ loss(x).backward()
 
 This opts into implicit data derivatives on replay. The encoding must be
 fixed and local, Cartesian or direct NUFFT. Positive damping is required.
-Only LSQR and LSMR support this mode. Neither calibration input is retained by the plan.
+LSQR and LSMR are eligible by default. Set `allow_normal=True` to include
+CG in both structural selection and timing. Its reverse solve applies
+A Aᴴ + d²I to data vectors without forming a Gram matrix. The same
+convergence requirement applies to the derivative, and an unconverged
+adjoint raises. Neither calibration input is retained by the plan.
 Each sample times one solve with A and one with A.H on the example
 cotangent. This measures the numerical work without building a gradient
 graph or timing the loss. Both solves must pass the original residual
@@ -300,12 +304,14 @@ check. Inspect `trial.adjoint_iterations` and
 
 The solver-state cap applies separately to each direction. For a 9 × 4
 complex64 matrix LSQR needs 272 bytes forward and 352 backward, so the
-tuner rejects a 351-byte cap before timing. These sizes exclude operator
+default tuner rejects a 351-byte cap before timing. With CG enabled,
+the same pair takes 200 and 320 bytes respectively. A cap of 320 bytes
+therefore admits only CG. These sizes exclude operator
 work and tensors retained by the calling application.
 
 Run `PYTHONPATH=src python src/tests/bench_least_squares_grad.py` to
 compare actual forward and reverse calls on 12 fresh acquisitions per
-64² problem. In one pinned CPU run, Cartesian LSQR checking every step
+64² problem. Add `--allow-normal` to include CG in both policies. In one pinned CPU run, Cartesian LSQR checking every step
 saved a median 1.46 ms per pair after 68 ms calibration. Weighted LSMR
 kept the default interval of five and cost an extra 0.28 ms per pair
 after 57 ms calibration. All 96 recomputed relative normal residuals

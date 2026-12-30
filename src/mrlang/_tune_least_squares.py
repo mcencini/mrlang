@@ -124,6 +124,8 @@ def _exclude(a, b, damp, iters, cap, allow_normal, implicit):
         rejected["direct"] = rejected["cg"] = (
             "needs allow_normal=True and positive damping"
         )
+    elif implicit:
+        rejected["direct"] = "direct does not support implicit derivatives"
     elif cap is not None:
         rejected["direct"] = "factor storage is not bounded by the state cap"
     elif _reduction(a, iters) is None:
@@ -138,7 +140,9 @@ def _exclude(a, b, damp, iters, cap, allow_normal, implicit):
             raise MemoryError("no eligible solver fits max_state_bytes")
     baseline = "direct"
     if baseline in rejected:
-        baseline, _ = _iterative(image, b.nbytes, sizes, allow_normal and damp > 0, cap)
+        baseline, _ = _iterative(
+            image, b.nbytes, sizes, allow_normal and damp > 0, cap, implicit
+        )
     return rejected, baseline
 
 
@@ -200,9 +204,9 @@ def tune_least_squares(
     residual check intervals based on the warmup iteration count.
     Supply a representative image cotangent to measure both solves for
     implicit data gradients. This requires positive damping, a local,
-    Cartesian or direct NUFFT encoding and allow_normal=False. Inputs must be
-    untracked. Replay accepts tracked data only with this option. Keep A
-    fixed and use plan.solve(new_data) under the same thread and memory
+    Cartesian or direct NUFFT encoding. Set allow_normal=True to include CG.
+    Inputs must be untracked. Replay accepts tracked data only with a cotangent plan.
+    Keep A fixed and use plan.solve(new_data) under the same thread and memory
     settings. The cap covers solver vectors, excluding operator workspace.
     """
     if not isinstance(rounds, int) or isinstance(rounds, bool) or not 3 <= rounds <= 31:
@@ -221,8 +225,6 @@ def tune_least_squares(
     implicit = cotangent is not None
     _settings(damp, tol, iters, check, max_state_bytes, allow_normal, implicit)
     if implicit:
-        if allow_normal:
-            raise ValueError("cotangent requires allow_normal=False")
         _validate(a, b, True)
         if isinstance(cotangent, tuple | list):
             gradients = tuple(cotangent)
