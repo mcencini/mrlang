@@ -15,6 +15,26 @@ sharers are siblings and divides by all sharers if there are more. Test the
 budget separately from the hardware by setting `MRLANG_CORE_CACHE` in KiB
 on the same input. A 2048 KiB budget reproduces the earlier cut sizes.
 
+## Linux CPU facts for development controls
+
+Run `python -m bench.schedule_cpu_target` to see the calling thread's
+affinity, the widest common fixed-width floating-point ISA recognized in
+`/proc/cpuinfo` and the L2 sharing domains reported by sysfs. Logical CPU
+count is distinct from a container's CPU quota and from actual worker
+placement. ISA support alone cannot establish that a kernel uses that
+width. AArch64 reports fixed-width ASIMD where available, with no guess
+about a scalable vector length.
+
+`python -m bench.schedule_cpu_probe --host-l2 --rounds 2` uses the full
+reported data or unified L2 capacity per domain for the size sweep.
+This requires every CPU in the affinity mask to report a consistent
+domain and all domains to have the same size. A shared cache is counted
+once even if multiple CPUs in the mask use it. The sweep does not divide
+capacity among workers, infer residency, or change the native planner.
+On heterogeneous or incomplete hosts use the default fixed thresholds
+or pass an explicit `--cache-kib`. Each result records the sizing source,
+the value used when applicable, and the separately queried CPU facts.
+
 ## Independent traversal control
 
 Run from the root using NumPy 2.3.5. The commands below use the same case
