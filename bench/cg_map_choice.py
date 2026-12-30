@@ -144,6 +144,7 @@ def choose(
     reuse=False,
     three=False,
     extra=(),
+    preferred=None,
 ):
     """Regenerate the identical fixture on demand, retaining one operator."""
     if not (
@@ -156,7 +157,10 @@ def choose(
     ):
         raise ValueError("need positive shift, fractional tolerance and byte budget")
     history = []
-    for cost, name in order(shape, budget, reuse=reuse, three=three, extra=extra):
+    options_by_size = order(shape, budget, reuse=reuse, three=three, extra=extra)
+    if preferred is not None:
+        options_by_size.sort(key=lambda pair: pair[1] != preferred)
+    for cost, name in options_by_size:
         start = perf_counter_ns()
         live = []
         options = dict(tolerance=tolerance) if prune else {}
@@ -179,7 +183,16 @@ def choose(
 
 
 def study(
-    seed, rate, shift, *, prune=False, reuse=False, three=False, extra=(), budgets=None
+    seed,
+    rate,
+    shift,
+    *,
+    prune=False,
+    reuse=False,
+    three=False,
+    extra=(),
+    budgets=None,
+    preferred=None,
 ):
     from mrlang import _runtime
 
@@ -212,6 +225,7 @@ def study(
             reuse=reuse,
             three=three,
             extra=extra,
+            preferred=preferred,
         )
         elapsed = (perf_counter_ns() - start) / 1e6
         outcomes.append(
