@@ -205,3 +205,32 @@ prescribed data differed by less than 2e−13. The JVP agreed with centered
 differences of dense solves within 3e−11. Tests also cover a 3D lift,
 insufficient Newton and CG budgets, and a stationary compressed state
 with negative curvature. Production uses matrix-free stencil actions.
+
+## Springs and support reactions
+
+Both `anisotropic_stvk_steps` and `anisotropic_stvk_equilibrium` accept
+`springs=(rate, anchor)`. The two finite real fields match the load in shape
+and precision. Each nonnegative component rate adds the energy
+`rate * (u - anchor)**2 / 2` and a diagonal term in the free tangent.
+The implicit stability bound remains conservative and gives no credit
+for springs. The fixed-step path still assumes positive definite tangents.
+
+With a `prescribed` mask and `values`, request `return_reaction=True` to
+obtain displacement and the support force on the body. This requires
+finite loads everywhere. The reaction vanishes on free components. On
+fixed components it equals the internal force plus `shift * u - load`
+plus any `rate * (values - anchor)`. We exclude fixed rates from the
+solve and form their extensions directly for the reaction. Using the same
+tensor for motion and anchor gives identically zero extension on supports.
+Separate tensors with equal values retain independent derivatives.
+Fixed steps report this force at the final iterate, even when free
+equations have yet to converge.
+
+`src/tests/test_stvk_supports.py` compares both paths on a mixed-boundary
+FP64 grid against a separately differentiated dense energy. For the
+truncated path, a two-dimensional Krylov minimization checks each of two
+Newton corrections. For equilibrium, two dense corrections from the
+manufactured root check local derivatives. Displacements, reactions,
+joint gradients and Hessian products agreed within 3e−13 maximum absolute
+error on this case. The tests also check translation driven solely by
+moving anchors, shared support motion at extreme rates and overflow.
