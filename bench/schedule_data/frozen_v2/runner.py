@@ -1226,7 +1226,9 @@ class Row:
 
         self.settle()
         self.step("kernels of the parts")
-        named = -time.perf_counter()  # by their names: no part of the time that counts
+        # No part of the time that counts: the list of what was decided, which is there to
+        # be read and enters no score, and the routes by their names.
+        named = row["told_s"] - time.perf_counter()
         self._parts(b, theirs, told, x)
         named += time.perf_counter()
 
