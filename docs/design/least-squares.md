@@ -180,24 +180,35 @@ agreed within the tested tolerance. A cap of 167 bytes was rejected.
 For fixed CPU `Sampling @ FFT @ Coils` or the same product with a
 binary `Diagonal`, use `method="direct"` or let `allow_normal=True`
 include this candidate. The mask must keep exactly every R-th line
-through zero frequency on one transformed spatial axis of length Rm.
+on one transformed spatial axis of length Rm. Any single offset from
+zero frequency is allowed.
 All coils and other coordinates must agree. Either FFT direction and
 both centering conventions work. The coil axis must remain untransformed.
 Require 2 ≤ R ≤ 8, at least R coils, positive damping and no state cap.
 Automatic selection and tuning also require R ≤ `iters`. A simpler
-diagonal reduction takes precedence where eligible. Offset lattices,
+diagonal reduction takes precedence where eligible. Mixed offsets,
 extra calibration lines and varying sample magnitudes fail the alias
 test. Spatially coupled regularization falls outside this objective.
 
-Write P for the binary mask and F for the unitary transform. As in
-[regular undersampling](regular-undersampling.md), summing Fourier
-phases over the retained frequencies gives zero between sites whose
-indices differ modulo m and 1/R otherwise. Thus FᴴPF averages the R
-sites of each group. All other transform axes cancel. Let M contain
-the coil maps at those sites as columns, v be one copy of FᴴPb in the
-group, and K = MᴴM/R + d²I. The answer is K⁻¹Mᴴv. For a cotangent g
-the reverse solve computes MK⁻¹g, distributes it equally over R copies
-and applies PF. Positive damping makes K invertible even with repeated
+Write P for the binary mask and F for the unitary transform. Let s be
+the retained frequency modulo R relative to zero, negated for an
+inverse FFT. At each sampled frequency the site j·m samples away
+has relative phase qⱼ = exp(−2πi s j/R). As in
+[regular undersampling](regular-undersampling.md), summing over the
+retained frequencies gives zero between sites whose indices differ
+modulo m. Within each group, FᴴPF averages the R phase-adjusted
+entries and multiplies copy j by the conjugate of qⱼ. All other
+transform axes cancel.
+
+Let Q be diagonal with entries qⱼ, M contain the coil maps as columns,
+v be copy zero of FᴴPb, and K = MᴴM/R + d²I. Solve for Qx and return
+x = QᴴK⁻¹Mᴴv. This keeps the original coil matrix in the factorization.
+For a cotangent g the reverse solve computes MK⁻¹Qg, distributes 1/R of
+it to each copy with its conjugate phase, and applies PF. A nonzero
+offset uses R phase values, and the reverse solve also needs an
+image-sized copy for Qg. The result reason reports phase correction. With zero offset the phase operations are skipped.
+
+Positive damping makes K invertible even with repeated
 columns. The tiled Mix solver uses complex128 Cholesky or thin SVD,
 including the divisor R in both paths. Both directions check the
 original equation after rounding. Besides the usual residual checks,
@@ -207,6 +218,9 @@ PF to a full coil buffer. The full map layout can also require a copy.
 `test_least_squares_aliases.py` compares solutions, gradients and
 Hessian products with independent complex128 matrices, checks a weak
 shift with duplicate columns and rejects six unsupported variants.
+The dense checks cover both FFT directions, both centering conventions
+and offsets at strides 2, 3, 4, 5 and 8. Loading a policy against a
+different sample offset fails the encoding check.
 The tuner allows a compact mask to acquire an unmodified expanded copy
 on first use and rejects writes to either representation on replay.
 
@@ -235,6 +249,18 @@ for size_stride in '64 2' '128 4'; do
   done
 done
 ```
+
+For a separate offset run, append `--offset 1` to the 128² R = 4
+command for each method. With the same CPU setup, the following
+measurements include rebuilding the factors. Direct used zero
+iterations. Compare within this run since shared-host load can vary.
+
+| Method | Median ms | Median iterations | Worst relative normal residual | Peak RSS KiB |
+|---|---:|---:|---:|---:|
+| Direct | 41.96 | 0 | 1.67e-7 | 306508 |
+| CG | 48.18 | 30 | 8.09e-7 | 303936 |
+| LSQR | 59.49 | 25 | 9.26e-6 | 301628 |
+| LSMR | 90.48 | 25 | 6.61e-6 | 301272 |
 
 ## Timing repeated CPU solves
 

@@ -10,9 +10,11 @@ import torch
 from test_precond import disc, smooth_maps
 
 
-def measure(n, r, method):
+def measure(n, r, method, offset=0):
+    if n <= 0 or r <= 0 or n % r or not 0 <= offset < r:
+        raise ValueError("need a grid divisible by stride and an offset in [0, stride)")
     maps = smooth_maps(8, n, n)
-    sampled = ((torch.arange(n) - n // 2) % r == 0).view(n, 1)
+    sampled = ((torch.arange(n) - n // 2) % r == offset).view(n, 1)
     a = (
         mr.Sampling(sampled, maps.shape)
         @ mr.FFT(maps.shape, (1, 2))
@@ -37,7 +39,7 @@ def measure(n, r, method):
             counts.append(out.iterations)
         del out, g
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    print(n, r, method, median(times), max(errors), median(counts), peak)
+    print(n, r, method, median(times), max(errors), median(counts), peak, offset)
 
 
 if __name__ == "__main__":
@@ -45,6 +47,7 @@ if __name__ == "__main__":
     parser.add_argument("method", choices=("direct", "cg", "lsmr", "lsqr"))
     parser.add_argument("size", type=int)
     parser.add_argument("stride", type=int)
+    parser.add_argument("--offset", type=int, default=0)
     args = parser.parse_args()
     torch.set_num_threads(1)
-    measure(args.size, args.stride, args.method)
+    measure(args.size, args.stride, args.method, args.offset)
