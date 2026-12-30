@@ -20,6 +20,32 @@ FORMATS = {
 }
 
 
+MAP_TYPES = {
+    **FORMATS,
+    "int16": torch.int16,
+    "int16x16": torch.int16,
+    "fit16x16": torch.int16,
+}
+BLOCK = {"int8x16": 16, "int16x16": 16, "fit16x16": 16}
+
+
+def fit_scale(blocks, codes, scales):
+    """Try nearby larger FP32 scales. Compare actual decoded block SSE."""
+    limit = torch.iinfo(codes.dtype).max
+    blocks = blocks.view_as(codes)
+    error = (blocks.double() - codes.float() * scales).square().sum(-1, keepdim=True)
+    best = scales
+    for step in range(1, 33):
+        trial = scales * (1 + step / 8192)
+        rounded = (blocks / trial).round().clamp(-limit, limit)
+        cost = (blocks.double() - rounded * trial).square().sum(-1, keepdim=True)
+        improved = cost < error
+        best = torch.where(improved, trial, best)
+        codes = torch.where(improved, rounded.to(codes.dtype), codes)
+        error = torch.where(improved, cost, error)
+    return codes, best
+
+
 def three_bytes(pairs):
     """E8M15 components, round nearest with ties to even."""
     if sys.byteorder != "little":
@@ -47,14 +73,14 @@ def layout(shape, storage, *, reuse=False):
     sites = h * w
     if storage == "fp32":
         return 8 * coils * sites, 0
-    width = 16 if storage == "int8x16" else 2 * sites
+    width = BLOCK.get(storage, 2 * sites)
     if 2 * sites % width:
         raise ValueError("incomplete scale block")
     components = 2 * math.prod(shape)
     if storage == "three":
         return components * 3 + sites + 4 * 8, 0 if reuse else 8 * sites
-    dtype = FORMATS[storage]
-    scales = components // width * 4 if dtype == torch.int8 else 0
+    dtype = MAP_TYPES[storage]
+    scales = components // width * 4 if dtype in (torch.int8, torch.int16) else 0
     return components * dtype.itemsize + scales + sites + 4 * 8, (
         0 if reuse else 8 * sites
     )
@@ -78,16 +104,18 @@ class Packed:
             raise ValueError("need fixed complex64 CPU coils and a binary grid")
         self.mask = mask
         pairs = torch.view_as_real(maps)
-        dtype = torch.uint8 if storage == "three" else FORMATS[storage]
-        width = 16 if storage == "int8x16" else pairs[0].numel()
+        dtype = torch.uint8 if storage == "three" else MAP_TYPES[storage]
+        width = BLOCK.get(storage, pairs[0].numel())
         self.payload, decode = layout(maps.shape, storage, reuse=reuse)
         if self.payload + decode > budget:
             raise MemoryError("map, metadata and decode budget exceeded")
         self.scales = None
         if dtype == torch.uint8:
             self.codes = three_bytes(pairs)
-        elif dtype == torch.int8:
-            codes, scales = pack(pairs, width)
+        elif dtype in (torch.int8, torch.int16):
+            codes, scales = pack(pairs, width, dtype=dtype)
+            if storage == "fit16x16":
+                codes, scales = fit_scale(pairs, codes, scales)
             self.codes = codes.view_as(pairs)
             self.scales = scales
         else:
