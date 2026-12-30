@@ -1,4 +1,4 @@
-"""Implicit positive definite shifted CPU grid systems."""
+"""Implicit positive definite CPU grid systems."""
 
 import torch
 
@@ -8,7 +8,7 @@ from ._func_cg import _Solve
 from ._vector_differences import GridDifferences
 
 
-def check(load, shift, iters, tol, *, real=False):
+def check_load(load, iters, tol, *, real=False):
     """Check the common controls before building the grid action."""
     allowed = (torch.float32, torch.float64) if real else (torch.complex64,)
     if (
@@ -24,6 +24,17 @@ def check(load, shift, iters, tol, *, real=False):
         raise ValueError("need a positive iteration cap")
     if not isinstance(tol, float) or not 32 * bounds.eps <= tol < 1:
         raise ValueError("need a tolerance in [32 eps, 1)")
+    ft = torch._C._functorch
+    if (
+        sum(t.key() == ft.TransformType.Jvp for t in ft.get_interpreter_stack() or ())
+        > 1
+    ):
+        raise NotImplementedError("equilibrium supports one forward level")
+
+
+def check(load, shift, iters, tol, *, real=False):
+    check_load(load, iters, tol, real=real)
+    bounds = torch.finfo(load.real.dtype)
     if (
         not isinstance(shift, torch.Tensor)
         or shift.ndim
@@ -32,12 +43,6 @@ def check(load, shift, iters, tol, *, real=False):
         or shift.device.type != "cpu"
     ):
         raise TypeError("need a scalar CPU shift matching the load precision")
-    ft = torch._C._functorch
-    if (
-        sum(t.key() == ft.TransformType.Jvp for t in ft.get_interpreter_stack() or ())
-        > 1
-    ):
-        raise NotImplementedError("equilibrium supports one forward level")
     if not bool(_AllValid.apply(torch.isfinite(shift) & (shift >= bounds.tiny))):
         raise ValueError("need a positive normal-range shift")
 
@@ -99,9 +104,16 @@ def solve(
         )
         rhs = torch.where(free, load - force, 0)
 
+        anchored = shift is None
+
         def restricted(geometry, x, projection, *coefficients):
             # Both projections are necessary for the symmetric CG rule.
-            return projection * action(geometry, projection * x, *coefficients)
+            result = projection * action(geometry, projection * x, *coefficients)
+            if anchored:
+                # The Dirichlet interior is independently anchored. Give the
+                # eliminated coordinates identity rows to keep full rank.
+                return result + (1 - projection) * x
+            return result
 
         correction = _solve(
             grid, rhs, (free.float(), *material), restricted, shift, iters, tol
@@ -113,7 +125,7 @@ def solve(
 
 
 def _solve(grid, load, material, action, shift, iters, tol):
-    """After check(), bind coefficients and spacing to the implicit CG rule."""
+    """Bind coefficients and spacing to the implicit CG rule."""
     h = _spacing(grid.spacing, len(grid.boundary), load.real.dtype)
     axes, boundary, scheme = grid.axes, grid.boundary, grid.scheme
 

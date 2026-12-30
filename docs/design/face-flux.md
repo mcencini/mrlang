@@ -108,3 +108,58 @@ The CPU test independently assembles the free rows, eliminates prescribed
 columns and compares a complex128 dense solve and joint first and second
 derivatives. It also checks a fully prescribed domain and rejects
 prescribed sites outside the active mask.
+
+## Masked Poisson and harmonic background removal
+
+The private CPU `dirichlet_poisson` solves the **unshifted** equation
+`D.H W D u = load` on a real grid. Every axis participates in array order.
+A fixed Boolean mask defines the domain. Fix active sites with a missing
+axial neighbour to the given values, including sites next to a hole or
+the edge of the array. Return zero outside. Thin components may consist
+entirely of prescribed sites. Enabled conductivities and their scaled
+values `w/h²` must be positive, finite and in the normal range.
+
+Each free site has a path to prescribed data by following any one axis
+until the first missing neighbour. Zero quadratic energy forces equality
+along every edge of this path, hence a free correction with zero boundary
+and zero energy vanishes. The implicit CG operator is therefore
+
+    P K P + (I − P),   K = D.H W D.
+
+Identity rows keep the eliminated coordinates nonsingular. No diagonal
+penalty enters the free equations. The private CG rule accepts an absent
+shift here. Public transformed CG still requires a positive shift.
+The primal, tangent and adjoint each check their residual. As usual,
+positive definiteness alone gives no accuracy guarantee at high contrast.
+
+For the harmonic boundary model used in
+[background field removal](https://doi.org/10.1002/nbm.3064), extend
+the measured boundary field into the mask and subtract it.
+
+```python
+background = dirichlet_poisson(
+    torch.zeros_like(field), field.new_ones(field.ndim),
+    spacing=voxel_size, active=mask, values=field, iters=140, tol=1e-11,
+)
+local = torch.where(mask, field - background, 0)
+```
+
+This FP64 example assumes the local signal vanishes at the prescribed
+sites. Any local field there is also extended and subtracted. This
+demonstrates the discrete boundary problem on synthetic data. Clinical
+accuracy and the performance of a full background removal pipeline
+remain open.
+
+`src/tests/test_dirichlet_poisson.py` separates three CPU checks.
+
+* A two-sided dense FP64 gather on a perforated grid with spatially
+  varying conductivities agreed within 2.3e−16 maximum absolute error
+  for the solution and 1.5e−14 for gradients and Hessian products in
+  load, boundary field, weights and spacing.
+* An 11³ grid with unequal voxel sizes, spherical mask, harmonic
+  quadratic background and compact local signal gave maximum absolute
+  local-field error 4.9e−11.
+* For the continuum harmonic polynomial x⁴ − 6x²y² + y⁴ on [−1, 1]²,
+  maximum errors were 0.07278, 0.01836 and 0.004601 on 9², 17² and 33²
+  grids. The near fourfold reduction per refinement checks second-order
+  spatial discretization separately from solving the discrete system.
