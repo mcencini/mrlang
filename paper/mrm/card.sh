@@ -7,12 +7,13 @@
 # Steps, in the order of their worth: unpack recon export mrlang bartorch bart cg small
 # images ablation budgets solvers.
 # A step done again replaces its rows and no others, so a stop between two steps loses
-# nothing.  Large files stay in WORK (12 GB, best in memory); OUT gets the results.
+# nothing.  Large files stay in WORK (30 GB, best in memory); OUT gets the results.
 # BARTORCH: where `pip install --no-deps --target` put it; only its own rows see it.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 : "${WORK:?}" "${OUT:?}" "${LOCK:?}" "${MACHINE:=card}" "${LIMIT:=1500}"
 mkdir -p "$WORK" "$OUT"
+export MRLANG_CACHE=${MRLANG_CACHE:-$WORK/cache}  # its trials, and no one else's
 held() { flock "$LOCK" timeout 3600 "$@"; }
 against() {  # FOLDER NAMES... [-- MORE]
     local at=$1 names=()
