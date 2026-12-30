@@ -23,11 +23,15 @@ BENCH = pathlib.Path(__file__).resolve().parents[2] / "src/tests/bench_against_b
 #: name there: name here
 ROWS = {
     "BART, defaults": "BART",
+    "BART, low memory (-U)": "BART, -U",
     "bartorch, defaults": "bartorch",
     "mrlang, defaults": "MRLang",
     "mrlang, A^H y at 1e-5": "MRLang, finer",
     "mrlang, low memory, A^H y at 1e-5": "MRLang, lean",
 }
+
+FOUR = ("BART, defaults", "BART, low memory (-U)", "mrlang, defaults")
+FOUR += ("mrlang, A^H y at 1e-5",)
 
 
 def middle(x: np.ndarray) -> np.ndarray:
@@ -50,7 +54,7 @@ def run(args) -> None:
     subprocess.run([*base, "exact", str(work), *how], check=True, capture_output=True)
     slices = {"exact": middle(np.load(work / f"exact{args.iters}.npy"))}
     failed = {}
-    for name in ROWS:
+    for name in args.only or ROWS:
         more = ["--only", name, "--repeats", str(args.repeats)]
         done = subprocess.run(
             [*base, "run", str(work), *how, *more], capture_output=True, text=True
@@ -64,9 +68,18 @@ def run(args) -> None:
         image = read_cfl(work / "out") if bart else np.load(work / "out.npy")
         slices[name] = middle(image)
         print(name, done.stdout.splitlines()[-1], flush=True)
+    old = args.dir / "classical.json"
+    before = json.loads(old.read_text())["rows"] if args.only else {}
+    if args.only:  # the other rows stay as they were measured, on the same data
+        kept = np.load(args.dir / "slices.npz")
+        if not np.allclose(kept["exact"], slices["exact"], rtol=1e-6):
+            raise ValueError("another case than the rows that are there")
+        slices = dict(kept) | slices
     np.savez_compressed(args.dir / "slices.npz", **slices)
     said = {"case": json.loads((work / "case.json").read_text())}
-    said["rows"] = json.loads((work / f"results{args.threads}.json").read_text())
+    said["rows"] = before | json.loads(
+        (work / f"results{args.threads}.json").read_text()
+    )
     said |= {"failed": failed, "revision": args.revision, "bart": args.bart}
     (args.dir / "classical.json").write_text(json.dumps(said, indent=1) + "\n")
     shutil.rmtree(work)  # simulated: the bench makes it again from its seed
@@ -84,7 +97,7 @@ def panels(args) -> None:
         "scope": "simulation",
     }
     good = [k for k in ROWS if k in said["rows"]]
-    four = [k for k in good if "low memory" not in k]  # the renderer's bars
+    four = [k for k in good if k in FOUR]  # the renderer's bars
 
     def bars(key):
         out = []
@@ -213,6 +226,7 @@ def main() -> None:
     ap.add_argument("dir", type=pathlib.Path)
     ap.add_argument("--revision", default="")
     ap.add_argument("--bart", default="", help="version of BART, as it says itself")
+    ap.add_argument("--only", nargs="+", choices=list(ROWS), help="these rows again")
     ap.add_argument("--n", type=int, default=64)
     ap.add_argument("--coils", type=int, default=8)
     ap.add_argument("--iters", type=int, default=30)
