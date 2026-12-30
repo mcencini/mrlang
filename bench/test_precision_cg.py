@@ -1,5 +1,8 @@
 """Contract checks for the CPU solve benchmark. No wall time threshold."""
 
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -87,3 +90,37 @@ def test_solver_binds_the_requested_native_plans(native, monkeypatch):
     next(rows())
     assert len(set(prepared)) == 2
     assert set(bound) == set(prepared)
+
+
+def test_small_shift_residual_alone_can_pass(native):
+    maps, masks, truth = bench.problem(16)
+
+    def grid(target):
+        return bench.compare(maps, masks["grid"], truth, 0.01, 1e-5, target, 2, 8 << 20)
+
+    packed = grid(0.01)["results"][1]
+    assert packed["residual"] < 0.002 < packed["image"]
+    with pytest.raises(ArithmeticError, match="bfloat16 misses original"):
+        grid(0.002)
+
+
+@pytest.mark.parametrize("dtype", [torch.complex64, torch.bfloat16])
+def test_shared_plan_with_private_solver_vectors(native, dtype):
+    maps, masks, truth = bench.problem(16)
+    op, *_ = bench.prepare(maps, masks["grid"], dtype, None)
+    rhs = [truth, truth.flip(0)]
+    ready = Barrier(len(rhs), timeout=30)
+
+    def solve(b):
+        return bench.mr.cg(op, b, lam=0.25, iters=20, check=1, tol=1e-3)
+
+    expected = list(map(solve, rhs))
+
+    def worker(i):
+        for _ in range(3):
+            ready.wait()
+            actual = solve(rhs[i])
+            torch.testing.assert_close(actual, expected[i], rtol=0, atol=0)
+
+    with ThreadPoolExecutor(max_workers=len(rhs)) as pool:
+        list(pool.map(worker, range(len(rhs))))

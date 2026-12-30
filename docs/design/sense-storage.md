@@ -561,3 +561,9 @@ residual against the original maps.
 Repeating the 1e-3 run with `--budget` set to the last column admitted
 only BF16 on all eight problems. All eight passed both accuracy checks.
 The results do not set a default tolerance or choose a production plan.
+
+The shift matters. At 128² with `--shift 0.01 --tol 1e-5`, the BF16
+grid solve had relative residual 0.001631 against the original maps
+but relative image error 0.003144. A residual-only gate at 0.002 would
+have accepted it. The benchmark rejected it. The known-image check is
+available on these synthetic problems and cannot be assumed on scans.
