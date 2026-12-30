@@ -404,7 +404,9 @@ struct Cuda : Passes<Cuda> {
   static constexpr bool Fetches = true;
   // A window of double precision is larger than the memory that a block's threads share.
   static constexpr bool Sweeps = sizeof(real) == 4;
-  static bool sweeps(const Grid &grid, int64_t n) { return mrlang_swept::fits(grid, n); }
+  static bool sweeps(const Grid &grid, int64_t n) {
+    return mrlang_swept::fits(grid, n) && mrlang_swept::fills(n);
+  }
   template <class P> void sweep(const P &pass, const Grid &grid, int64_t n) {
     mrlang_swept::run(pass, grid, n, stream);
   }
