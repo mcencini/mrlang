@@ -73,3 +73,50 @@ class CPUContext(unittest.TestCase):
         self.assertIsNone(
             describe({0}, "unknown", self.root, INFO)["simd_bytes"]["value"]
         )
+
+
+class CPUQuota(unittest.TestCase):
+    def test_nested_limits(self):
+        from bench.schedule_cpu_target import _groups, bandwidth, changes, throttling
+
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            paths = _groups("5:memory:/x\n0::/parent/job", root)
+            self.assertEqual(paths, (root / "parent/job", root / "parent", root))
+            paths[0].mkdir(parents=True)
+            (paths[0] / "cpu.max").write_text("max 50000")
+            (paths[1] / "cpu.max").write_text("150000 100000")
+            (root / "cpu.max").write_text("100 0")
+            self.assertEqual(
+                bandwidth(paths),
+                [
+                    dict(quota_us=None, period_us=50000),
+                    dict(quota_us=150000, period_us=100000),
+                    None,
+                ],
+            )
+            stats = paths[1] / "cpu.stat"
+            stats.write_text("usage_usec 90\nthrottled_usec 20\nnr_throttled 2")
+            before = throttling(paths)
+            stats.write_text("throttled_usec 60\nnr_throttled 2")
+            after = throttling(paths)
+            self.assertEqual(
+                changes(before, after),
+                [{}, dict(throttled_usec=40, nr_throttled=0), {}],
+            )
+            self.assertEqual(changes(after, before), [{}, dict(nr_throttled=0), {}])
+
+    def test_unknown_and_root(self):
+        from bench.schedule_cpu_target import _groups
+
+        root = Path("/sys/fs/cgroup")
+        for text in (
+            "",
+            "1:cpu:/job",
+            "0::/../job",
+            "0:://job",
+            "0::relative",
+            "0::/a\n0::/b",
+        ):
+            self.assertEqual(_groups(text, root), ())
+        self.assertEqual(_groups("0::/", root), (root,))

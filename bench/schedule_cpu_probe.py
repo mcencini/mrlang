@@ -13,6 +13,7 @@ import json
 import platform
 import random
 import statistics
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -20,7 +21,7 @@ from dataclasses import replace
 import numpy as np
 
 from bench.schedule_boundaries import probes
-from bench.schedule_cpu_target import current
+from bench.schedule_cpu_target import changes, current, groups, throttling
 
 
 def run(case, rounds, seed):
@@ -56,17 +57,21 @@ def run(case, rounds, seed):
             for stage in (forward, multiply, backward):
                 for i in indices:
                     stage(i)
+        return threading.get_ident()
 
     order = random.Random(seed)
-    pairs = []
+    pairs, participants, process = [], [], []
+    paths = groups()
     with ThreadPoolExecutor(max_workers=case.workers) as pool:
 
         def once(local):
+            cpu = time.process_time_ns()
             start = time.perf_counter_ns()
             jobs = [pool.submit(execute, i, local) for i in range(0, case.parts, group)]
-            for job in jobs:
-                job.result()
-            return (time.perf_counter_ns() - start) / 1e6
+            threads = [job.result() for job in jobs]
+            wall = time.perf_counter_ns() - start
+            used = time.process_time_ns() - cpu
+            return wall / 1e6, used / 1e6, len(set(threads))
 
         once(False)
         baseline = out.copy()
@@ -75,10 +80,15 @@ def run(case, rounds, seed):
             raise ValueError("traversals disagree or output is nonfinite")
         del baseline
         first = order.choice([False, True])
+        before = throttling(paths)
         for i in range(rounds):
             local = first if i % 2 == 0 else not first
             a, b = once(local), once(not local)
-            pairs.append((a, b) if local else (b, a))
+            a, b = (a, b) if local else (b, a)
+            pairs.append((a[0], b[0]))
+            process.append((a[1], b[1]))
+            participants.append((a[2], b[2]))
+        after = throttling(paths)
 
     ratios = [a / b for a, b in pairs]
     center = statistics.median(ratios)
@@ -97,6 +107,9 @@ def run(case, rounds, seed):
         "seed": seed,
         "first_local": first,
         "local_sweep_ms": pairs,
+        "process_ms": process,
+        "participating_threads": participants,
+        "throttling": changes(before, after) if paths == groups() else None,
         "median_ratio": center,
         "mad_ratio": statistics.median(abs(v - center) for v in ratios),
     }
