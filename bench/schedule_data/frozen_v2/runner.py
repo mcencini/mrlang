@@ -160,6 +160,32 @@ class Shots:
                 self.lines.shots[s].setdefault("taken", {})[self.way, self.device] = way
         self.on = each
 
+    def plans(self, witness, each="taken") -> list[str]:
+        """The plan of every shot, before a call: ``each`` of a ``_ShotWay``, None for the
+        kernels by hand, or what the shots were decided to take."""
+        out = ["no lines"] * len(self.lines.shots)
+        for k, s in enumerate(self.some):
+            if self.pattern:
+                N = self.lines._by_compiler(s)
+                if each is None:
+                    out[s] = witness.by_hand(N)
+                elif isinstance(each, str):
+                    out[s] = witness.plan(N)
+                else:
+                    kept = each[k].kept
+                    inner = kept.get(("short", self.device))
+                    kept = kept if inner is None else inner._kept
+                    out[s] = witness.passes(kept["composed", self.device])
+                continue
+            made = each and each[k]
+            if isinstance(each, str):
+                made = self.lines.shots[s].get("taken", {}).get((self.way, self.device))
+            if made is None:
+                out[s] = witness.kernel(self.lines._products(s)[self.way])
+            else:
+                out[s] = witness.passes(made)
+        return out
+
     def told(self) -> dict:
         """What the ordinary call decided."""
         from mrlang import _composed
@@ -195,6 +221,10 @@ class Shots:
                 if isinstance(found, str):
                     why = f"shot {s}: {found}"
                     break
+                if not self.pattern and not self._apart(s, found):
+                    # ``_ShotLines._ran`` answers no, and the kernel by hand would run.
+                    why = f"shot {s}: these passes take no lines that lie apart"
+                    break
                 each.append(found)
             if why is not None:
                 out.candidates.append(dict(name=name, state="refused", reason=clean(why)))
@@ -205,6 +235,16 @@ class Shots:
             told |= dict(work_bytes=8 * made.work, moved_bytes=made.moved)
             out.candidates.append(dict(name=name, state="eligible", reason="", **told))
         return out
+
+    def _apart(self, s: int, made) -> bool:
+        """Whether these passes can go from or to where the lines of shot ``s`` lie, which
+        are rows of every coil's: what the library answers, before anything runs."""
+        lines, t = self.lines, self.lines.shots[s]
+        if self.way == 2 or lines.maps.shape[0] == 1 or t["row"].numel() == lines.count:
+            return True
+        if self.device.type != "cuda":
+            return False
+        return bool(made._lib.mrlang_lines_any_apart(made._passes.at, (ctypes.c_int64 * 2)()))
 
     def _by_name(self, s: int, name: str):
         from mrlang import _composed
@@ -221,6 +261,279 @@ class Shots:
         finally:
             op._kept.clear()
             op._kept.update(left)
+
+
+# -- which kernels a call really ran --------------------------------------------------------
+
+
+class Witness:
+    """What every call ran, read after it and outside its time.
+
+    mrlang answers a call that it has seen before in C++ (``_kept["ready"]``): then none of
+    the functions below runs, and the launch that is kept there is the one that ran.  Every
+    other way goes through Python functions, each of which writes down here what it did.
+    What a trial runs on the way to a choice is left out.  So a call whose kept decision says
+    one thing and whose kernels were others gets a name that no plan has."""
+
+    def __init__(self, dev) -> None:
+        from mrlang import _apply, _choices, _composed, _rigid, _runtime, _stream
+
+        self.dev, self.said, self.names = dev, None, {}
+        self.quiet = self.inside = 0  # in a trial; in the long way of a call
+        self.of_launch, self.calls = {}, _runtime.LINE_CALLS
+        shots = _rigid._ShotLines
+
+        def after(owner, name, tell, static=False):
+            plain = getattr(owner, name)
+
+            def seen(*a, **k):
+                y = plain(*a, **k)
+                if self.said is not None and not self.quiet:
+                    tell(y, *a)
+                return y
+
+            setattr(owner, name, staticmethod(seen) if static else seen)
+
+        def trial(owner, name):
+            plain = getattr(owner, name)
+
+            def seen(*a, **k):
+                self.quiet += 1
+                try:
+                    return plain(*a, **k)
+                finally:
+                    self.quiet -= 1
+
+            setattr(owner, name, seen)
+
+        launch_of = _composed.Composed.launch_of
+
+        def with_name(self_, device):
+            launch = launch_of(self_, device)
+            if launch is not None:
+                self.of_launch[id(launch)] = launch, self_
+                if self.inside and self.said is not None and not self.quiet:
+                    self.said.append(("passes", self_))  # asked for to be run
+            return launch
+
+        _composed.Composed.launch_of = with_name
+        composed = _composed.composed
+
+        def named(op, device, way=None):
+            found = composed(op, device, way)
+            if way is not None and not isinstance(found, str):
+                found.way = way
+            return found
+
+        _composed.composed = named
+        trial(_choices, "pick")
+        trial(_composed, "_own_of")
+        note = lambda what: lambda y, *a: self.said.append((what, *a))  # noqa: E731
+        run = _apply._run
+
+        def ran(op, *a, **k):
+            self.inside += 1
+            try:
+                y = run(op, *a, **k)
+            finally:
+                self.inside -= 1
+            if self.said is not None and not self.quiet:
+                self.said.append(("ran", op))
+            return y
+
+        _apply._run = ran
+        after(_apply, "_launched", lambda y, launch, *a: self.said.append(("launch", launch)))
+        after(_composed.Composed, "_apply_native", note("passes"))
+        after(_stream, "run", lambda y, *a: y is None or self.said.append(("slabs",)))
+        after(_rigid, "_written", lambda y, op, *a: y and self.said.append(("kernel", op)))
+        after(shots, "_plainly", lambda y, *a: self.said.append(("step by step",)))
+        through = shots._through
+
+        def shot(lines, s, *a, **k):
+            if self.said is not None:
+                self.said.append(("shot", s))
+            try:
+                return through(lines, s, *a, **k)
+            finally:
+                if self.said is not None:  # what follows moves the volume, not its lines
+                    self.said.append(("shot", None))
+
+        shots._through = shot
+
+    def begin(self) -> None:
+        self.said, self.handed = [], self.calls["plain"]
+
+    # -- names ---------------------------------------------------------------------------
+
+    def passes(self, made) -> str:
+        """A name for passes: that of their way, and a hash of all that the library says of
+        them, each launch's reads, writes, transforms, blocks and bytes.  Without the form
+        of the product, so two forms have one name only where the launches are the same."""
+        from mrlang import _composed
+
+        if id(made) not in self.names:
+            way = made.__dict__.get("way")
+            if way is None:  # the first of the list is what comes without a name
+                way = next(iter(_composed.ways(made.op, self.dev, False)), "?")
+            rows = made.counted() if self.dev.type == "cuda" else None
+            told = made.parts, made.passes, made.work, made.launches, made.moved, rows
+            text = hashlib.sha256(repr(told).encode()).hexdigest()[:16]
+            self.names[id(made)] = made, f"passes {way} #{text}"
+        return self.names[id(made)][1]
+
+    def kernel(self, op) -> str:
+        """That of the line kernel which the compiler wrote for a product."""
+        from mrlang._compile import symbol
+        from mrlang._linop import form
+
+        return f"kernel {symbol(form(op, device=self.dev.type)[0], True)}"
+
+    def step(self, step) -> str:
+        fn = step.fn
+        if fn is None:
+            return f"{getattr(step.op, '_label', None) or 'library'} {step.op!r}"
+        line = getattr(fn, "line", None)
+        name = getattr(fn, "form", None) or getattr(line or fn, "__name__", None)
+        return f"kernel {name or type(fn).__name__}"
+
+    def plan(self, op, parts: list | None = None, ran: bool = False) -> str:
+        """What a product is decided to go by: by passes, or by its kernels in turn, where
+        a factor may have a choice of its own.  ``parts`` gets the passes among them.
+        ``ran``: after a call, which has made all plans that it needs."""
+        import torch
+        from mrlang import _apply, _composed, _lattice
+
+        inner = _lattice.stand_in(op, self.dev)
+        made = inner._kept.get(("composed", self.dev))
+        if made is not None:
+            if parts is not None:
+                parts.append(made)
+            return self.passes(made)
+        plan = inner._kept.get("plans", {}).get(torch.complex64, {}).get(self.dev)
+        if plan is None:
+            if ran:
+                return "no plan is kept"
+            plan = _apply._plan(inner, self.dev)
+        out = []
+        for step in plan.steps:
+            if _apply._view(step.op):
+                continue
+            part = _apply._is_part(step)
+            if isinstance(step.op, _composed.Composed):
+                if parts is not None:
+                    parts.append(step.op)
+                out.append(self.passes(step.op))
+                continue
+            out.append(self.plan(step.op, parts, ran) if part else self.step(step))
+        return " + ".join(out) or "nothing"
+
+    def by_hand(self, op) -> str:
+        """The plan of a copy of ``op`` that may not go by passes, before any call of it."""
+        c, before = alike(op), os.environ.get("MRLANG_COMPOSED")
+        os.environ["MRLANG_COMPOSED"] = "0"
+        try:
+            return self.plan(c)
+        finally:
+            os.environ.pop("MRLANG_COMPOSED")
+            if before is not None:
+                os.environ["MRLANG_COMPOSED"] = before
+
+    # -- after a call --------------------------------------------------------------------
+
+    def _launch(self, op):
+        """The launch that is kept for ``op`` and decided for it, if they are one."""
+        import torch
+        from mrlang import _lattice
+
+        inner = _lattice.stand_in(op, self.dev)
+        made = inner._kept.get(("composed", self.dev))
+        if made is not None:
+            return made._kept.get("launch")
+        plan = inner._kept.get("plans", {}).get(torch.complex64, {}).get(self.dev)
+        return plan and plan.launch
+
+    def _of(self, op, said: list) -> str:
+        """The name of what ran for ``op``, or what is wrong with it."""
+        parts: list = []
+        name = self.plan(op, parts, ran=True)
+        if ("slabs",) in said:
+            name = f"in slabs: {name}"
+        launch = None
+        if not said:  # answered in C++
+            launch = (op._kept.get("ready") or [None])[0]
+            if launch is None:
+                return f"no launch is known, decided: {name}"
+        ran = {id(e[1]) for e in said if e[0] == "passes"}
+        for e in said:
+            if e[0] == "launch":
+                launch = e[1]
+        if launch is not None:
+            if id(launch) in self.of_launch:
+                ran.add(id(self.of_launch[id(launch)][1]))
+            elif launch is not self._launch(op):
+                own = [self._launch(e[1]) for e in said if e[0] == "ran"]
+                if not any(launch is o for o in own):
+                    return f"a launch of nobody, decided: {name}"
+        if said and not any(e[0] == "ran" for e in said) and not ran:
+            return f"nothing ran, decided: {name}"
+        strange = ran - {id(p) for p in parts}
+        if strange or (len(parts) == 1 and self._whole(op) and said and not ran):
+            found = [self.names[i][1] if i in self.names else "?" for i in ran]
+            return f"ran {found or 'no passes'}, decided: {name}"
+        return name
+
+    def _whole(self, op) -> bool:
+        from mrlang import _lattice
+
+        inner = _lattice.stand_in(op, self.dev)
+        return inner._kept.get(("composed", self.dev)) is not None
+
+    def end(self, op, trial: bool = False) -> list[str]:
+        """What the call since ``begin`` ran, for each shot of a ``ShotSense`` (``op`` its
+        ``Shots``), else in one entry."""
+        said, self.said = self.said, None
+        more = "" if trial or self.calls["plain"] == self.handed else ", handed over"
+        if not isinstance(op, Shots):
+            if isinstance(op, types.FunctionType):  # one shot, by the kernel itself
+                ran = [e for e in said if e[0] == "kernel"]
+                return [(self.kernel(ran[-1][1]) if ran else "no kernel") + more]
+            return [self._of(op, said) + more]
+        out, now = ["no lines"] * len(op.lines.shots), None
+        each: dict = {}
+        for e in said:
+            if e[0] == "shot":
+                now = e[1]
+                if now in each:
+                    return ["a shot ran twice"] * len(out)
+                if now is not None:
+                    each[now] = []
+            elif now is not None:
+                each[now].append(e)
+        for s, some in each.items():
+            if op.pattern:
+                N = op.lines._by_compiler(s)
+                out[s] = self._of(N, [e for e in some if e[0] != "kernel"])
+                if not some:
+                    out[s] = "nothing ran"
+                continue
+            some = [e for e in some if e[0] in ("passes", "kernel", "step by step")]
+            if not some:
+                out[s] = "nothing ran"
+            elif some[-1][0] == "passes":
+                out[s] = self.passes(some[-1][1])
+            else:
+                kernel = some[-1][0] == "kernel"
+                out[s] = self.kernel(some[-1][1]) if kernel else some[-1][0]
+        return [name + more for name in out]
+
+
+def alike(op):
+    """A copy of ``op`` on the same arrays that keeps no plan, one shot's lines too."""
+    c = copy.copy(op)
+    for k in ("_given", "_in_lines", "_whole", "_spends"):
+        if k in op.__dict__:
+            c.__dict__[k] = op.__dict__[k]
+    return c
 
 
 # -- one row ---------------------------------------------------------------------------
@@ -248,11 +561,23 @@ def as_shots_are(case: dict) -> dict:
     ``ShotSense`` of this build says of them (``_ShotLines._in_place``, from #665 on)."""
     from mrlang import _rigid
 
-    op, asks = case["op"], getattr(_rigid._ShotLines, "_in_place", None)
-    if asks is not None and op.__dict__.get("_spends"):
+    op, asks = case["op"], _rigid._ShotLines._in_place  # a build without it fails here
+    if op.__dict__.get("_spends"):
         maps = op._factors()[-1].weights  # (coils, z, y, x)
         op._spends = asks(types.SimpleNamespace(maps=maps), _rigid.NORMAL)
+        if type(op._spends) is not bool:
+            raise TypeError("the build does not say whether a shot is written in place")
     return case
+
+
+def digest(t) -> str:
+    """Of the numbers alone, as they lie in a tensor without gaps."""
+    t = t.detach().resolve_conj().resolve_neg().cpu().contiguous()
+    return hashlib.sha256(memoryview(t.numpy()).cast("B")).hexdigest()
+
+
+def against_of(against: dict, routes: dict) -> dict:
+    return {n: against[n] for n in routes}
 
 
 class Once:
@@ -276,19 +601,23 @@ class Once:
         return self.there[-1][1]
 
 
-def lying(op) -> list[dict]:
+PAGE = 2 << 20
+
+
+def lying(op, least: int = 1 << 12) -> list[dict]:
     """Where the tensors that an operator is made of lie, the large ones."""
     import torch
 
-    found, seen = {}, set()
+    found, seen = {}, {}
 
     def look(v, name, deep=0) -> None:
         if id(v) in seen or deep > 8:
             return
-        seen.add(id(v))
+        seen[id(v)] = v  # held, as another object may get the number of one that is gone
         if isinstance(v, torch.Tensor):
-            if v.numel() >= 1 << 12:
+            if v.numel() >= least:
                 told = dict(name=name, shape=list(v.shape), at=v.data_ptr())
+                told |= dict(storage=v.untyped_storage().data_ptr())
                 found.setdefault(v.data_ptr(), told | dict(stride=list(v.stride())))
         elif isinstance(v, (list, tuple)):
             for w in v:
@@ -318,6 +647,8 @@ class Row:
         self.sync = torch.cuda.synchronize if self.card else lambda: None
         self.torch, self.runtime, self.wisdom = torch, _runtime, _wisdom
         self.routes, self.runs, self.wants, self.refused = {}, {}, {}, {}
+        self.calls, self.resident = {}, {}  # what each route calls, what it keeps
+        self.witness = Witness(self.dev)
         self.row = dict(given["about"], status="ok", step="made", phases={})
 
     def step(self, name: str) -> None:
@@ -345,31 +676,63 @@ class Row:
             r["max_abs"], r["worst"] = most, place
         return off
 
-    def route(self, name: str, run, x):
-        """Three readings of its peak, and its image."""
+    def held(self) -> tuple[int, int]:
+        """The bytes that stay with nothing running: PyTorch's, and all others of this
+        process, which are the kernels' code, tables and plans."""
+        if not self.card:
+            return 0, 0
+        gc.collect()
+        self.sync()
+        self.runtime._give_back()
+        cuda = self.torch.cuda
+        free, total = cuda.mem_get_info()
+        return cuda.memory_allocated(), total - free - cuda.memory_reserved()
+
+    def keeps(self, name: str, before: tuple, y=None) -> None:
+        """What a route holds from its first call on, beside its image ``y``."""
+        mine = 0 if y is None or not self.card else y.untyped_storage().nbytes()
+        torch_, beside = (b - a for a, b in zip(before, self.held(), strict=True))
+        told = dict(torch=max(0, torch_ - -(-mine // 512) * 512), beside=max(0, beside))
+        self.resident.setdefault(name, told)
+
+    def route(self, name: str, run, x, plans: list | None = None):
+        """Three readings of its peak, and its image.  ``plans`` gets what each ran."""
         seen, at = [], []
+
+        def noted(v):
+            self.witness.begin()  # the run before the one that is read is of no matter
+            return run(v)
+
         for _ in range(3):
             y, a = None, time.time()
-            y, most = self.st._peak(run, x, self.card)
+            y, most = self.st._peak(noted if plans is not None else run, x, self.card)
             at.append([a, time.time()])
             seen.append(0 if most is None else most)
+            if plans is not None:
+                plans.append(self.witness.end(self.calls[name]))
         self.routes[name] = dict(ms=[], peak_bytes=seen, errors=[], max_abs=0.0, worst=[])
         self.routes[name] |= dict(ms_at=[], peak_at=at, out_at=[])  # when, to hold against others
         self.runs[name] = run
         return y
 
-    def rounds(self, names, x, order: list) -> None:
-        """The runs of these in the order given, two rounds of it before the clock runs."""
+    def rounds(self, names, x, order: list, plans: dict | None = None) -> None:
+        """The runs of these in the order given, two rounds of it before the clock runs.
+        ``plans``: of each name a list for the two and one for the rest, of what ran."""
         for k, turn in enumerate(order[-WARM:] + order):
             if sorted(turn) != sorted(names):
                 raise ValueError("a round has other names")
             for name in turn:
                 run = self.runs[name]
+                if plans is not None:
+                    self.witness.begin()
                 self.sync()
                 at, a = time.time(), time.perf_counter_ns()
                 y = run(x)
                 self.sync()
                 ms = (time.perf_counter_ns() - a) / 1e6
+                if plans is not None:
+                    ran = self.witness.end(self.calls[name])
+                    plans[name]["warm" if k < WARM else "rounds"].append(ran)
                 if k >= WARM:
                     self.routes[name]["ms"].append(ms)
                     self.routes[name]["ms_at"].append(at)
@@ -456,23 +819,34 @@ class Row:
                 torch.set_num_threads(threads)
 
         self.step("made")
+        row["wisdom_was_empty"] = self.no_wisdom()
         a = make()
         op, x = a["op"], a["x"]
         ours = Shots.of(op)
+        self.calls["C"] = op if ours is None else ours
         row["hashes"], row["realized"] = a["hashes"], a.get("realized")
-        row["wisdom_was_empty"] = not self.wisdom.path().exists() and not (
-            self.wisdom._known()["winners"]
-        )
         self.sync()
 
         # The ordinary call, first of all.
         self.step("first call")
         Path(self.given["begun"]).touch()
         faulthandler.dump_traceback_later(WATCHDOG, exit=True)
-        began = time.perf_counter()
+        if self.card:
+            free, total = torch.cuda.mem_get_info()
+            row["baseline_bytes"], row["card_bytes"] = total - free, total
+        else:
+            row["baseline_bytes"] = 0
+        began, before = time.perf_counter(), self.held()
+        self.witness.begin()
         early, row["first"] = self.first(op, x)
+        plan = self.witness.end(self.calls["C"], trial=True)
+        row["first"] |= dict(plan=plan, polled=False)
         row["first_s"] = row["first"]["ms"] / 1e3
         row["cold_peak_bytes"] = row["first"]["driver_peak_bytes"]
+        self.keeps("C", before, early)
+        # What was decided, from what the choice keeps, not from what ran.
+        decided = [self.witness.plan(op)] if ours is None else ours.plans(self.witness)
+        expected = row["expected_plans"] = dict(C=decided)
         self.step("warm call")
         got = self.route("C", op, x)
 
@@ -480,6 +854,7 @@ class Row:
         b = make()
         b["x"] = None
         theirs = Shots.of(b["op"])
+        self.b = b
         if a["hashes"] != b["hashes"]:
             raise ValueError("two encodings of other tensors")
         row["tensors_apart"] = once.apart
@@ -492,6 +867,21 @@ class Row:
                 theirs.go(None)
             return b["by_hand"](v)
 
+        # Behind the function that switches the passes off is an operator or, for one
+        # shot's lines, the function that starts their kernel.
+        inside = dict(zip(b["by_hand"].__code__.co_freevars, b["by_hand"].__closure__))
+        hand = inside["hand"].cell_contents
+        self.calls["H"] = hand if theirs is None else theirs
+        if theirs is not None:
+            expected["H"] = theirs.plans(self.witness, None)
+        elif isinstance(hand, types.FunctionType):
+            expected["H"] = [self.witness.kernel(b["op"])]
+        else:
+            expected["H"] = [self.witness.by_hand(hand)]
+        before = self.held()
+        image = by_hand(x)
+        self.keeps("H", before, image)
+        del image
         image = self.route("H", by_hand, x)
         self.step("reference")
         told_first = ours.told() if ours is not None else None  # before a runs by hand
@@ -511,7 +901,7 @@ class Row:
         row["by_hand_twice_apart"] = self.distance(by_hand(x), image)[0]
         first, most, place = self.distance(early, self.wants["C"])
         row |= dict(first_error=first, first_max_abs=most, first_worst=place)
-        row["warm_error"] = self.distance(got, self.wants["C"])[0]
+        row["warm_error"], row["warm_max_abs"], _ = self.distance(got, self.wants["C"])
         del early, got, image
 
         self.step("told")
@@ -526,7 +916,9 @@ class Row:
         row["memory_limit_of_the_choice"] = asked.get("most")
 
         self.step("kernels of the parts")
+        named = -time.perf_counter()  # by their names: no part of the time that counts
         self._parts(b, theirs, told, x)
+        named += time.perf_counter()
 
         self.step("every way")
         by = b["product"]
@@ -543,6 +935,13 @@ class Row:
                 continue
             name = way["name"]
             self.wants[name] = want
+            made = ways.made[name]
+            by_way = isinstance(made, _ShotWay)
+            expected[name] = (
+                theirs.plans(self.witness, made.each) if by_way else [self.witness.passes(made)]
+            )
+            self.calls[name] = theirs
+            named -= time.perf_counter()
             try:
                 y = self.route(name, ways.made[name]._apply_native, x)
                 way["warm_error"] = self.distance(y, want)[0]
@@ -551,6 +950,7 @@ class Row:
                 self.routes.pop(name, None)
                 self.runs.pop(name, None)
                 self.refused[name] = clean(f"{type(e).__name__}: {e}")
+            named += time.perf_counter()
         row["ways"], row["refused"] = ways.candidates, self.refused
         row["generated"] = [n for n in self.runs if n not in ("C", "H", "K")]
         row["listed"], row["x_at"] = list(self.runs), x.data_ptr()
@@ -558,8 +958,10 @@ class Row:
         if row["rules"] is None:
             why = self.refused.get(ways.selected) or " / ".join(ways.why)
             row["rules_absent_reason"] = clean(why or "no way is listed")
+            row["rules_structurally_absent"] = not ways.made
 
         self.step("rounds")
+        named -= time.perf_counter()
         rng, names = random.Random(self.given["order_seed"]), sorted(self.runs)
         row["order"] = [rng.sample(names, len(names)) for _ in range(ROUNDS)]
         self.rounds(names, x, row["order"])
@@ -569,18 +971,25 @@ class Row:
         self.step("launches")
         if self.card:
             row["ran"] = {n: st._ran(run, x) for n, run in self.runs.items()}
+        named += time.perf_counter()
         if self.given["public"]:
             self.step("public")
             faulthandler.dump_traceback_later(WATCHDOG, exit=True)
             try:
+                self._where(once, x, row)
                 row["public"] = self._public(b["op"], theirs, x)
             except Exception as e:
                 row["public_absent_reason"] = clean(f"{type(e).__name__}: {e}")
             faulthandler.cancel_dump_traceback_later()
-        row["lie_at"] = dict(C=lying(op), ways=lying(b["op"]))
         if "_spends" in op.__dict__ and row["way"] == "N":
             self.step("in place")
-            row["in_place"] = self._in_place(b["op"], x, ways.made)
+            row["spends"] = b["op"]._spends
+            row["in_place"] = self._in_place(op, b["op"], x, ways.made)
+        # All that a public call needed, without the routes by their names above.
+        row["named_s"] = named
+        row["scored_elapsed_s"] = time.perf_counter() - began - named
+        row["lie_at"] = dict(C=lying(op), ways=lying(b["op"]))
+        row["inputs_unchanged"] = all(torch.equal(u, v.cpu()) for u, v in once.there)
         if self.given["retirement"]:
             self.step("retirement")
             faulthandler.dump_traceback_later(WATCHDOG, exit=True)
@@ -589,24 +998,65 @@ class Row:
             except Exception as e:
                 row["retirement_absent_reason"] = clean(f"{type(e).__name__}: {e}")
             faulthandler.cancel_dump_traceback_later()
-        self.step("cold peak")
-        faulthandler.dump_traceback_later(WATCHDOG, exit=True)
-        row["watched"] = self._watched(make, x)
-        row["cold_peak_bytes"] = max(
-            row["cold_peak_bytes"], row["watched"]["driver_peak_bytes"]
-        )
-        faulthandler.cancel_dump_traceback_later()
         self.step("written")
 
-    def _watched(self, make, x) -> dict:
-        """The first call over again, last of all, on an encoding of its own with empty
-        wisdom and with the driver asked each ms: for its peak alone."""
-        self.wisdom.forget()
-        self.wisdom.path().unlink(missing_ok=True)
-        Shots.asked.clear()
-        c = make()
-        c["x"] = None
-        return self.first(c["op"], x, watched=True)[1]
+    def no_wisdom(self) -> bool:
+        """Whether nothing is known from before: no file, and none that this process made.
+        Asked before the case is made, as an operator may choose while it is made."""
+        return not self.wisdom.path().exists() and not self.wisdom._known()["winners"]
+
+    def watched(self) -> dict:
+        """The first call over again in a process of its own, for its peak alone: the same
+        case, empty wisdom, and the driver asked each ms."""
+        torch, dev = self.torch, self.dev
+        manifest, cases = self.given["manifest"], cases_module()
+        once, threads = Once(dev), torch.get_num_threads()
+        out = dict(polled=True, wisdom_empty=self.no_wisdom(), cold_state="fresh_process")
+        torch.set_num_threads(1)
+        try:
+            a = as_shots_are(cases.make(manifest, self.given["about"]["id"], once))
+        finally:
+            torch.set_num_threads(threads)
+        op, x, shots = a["op"], a["x"], Shots.of(a["op"])
+        out["hashes"] = a["hashes"]
+        self.sync()
+        Path(self.given["begun"]).touch()
+        faulthandler.dump_traceback_later(WATCHDOG, exit=True)
+        self.witness.begin()
+        y, told = self.first(op, x, watched=True)
+        out["plan"] = self.witness.end(op if shots is None else shots, trial=True)
+        if a["reference"] is not None:
+            want = a["reference"](x)
+        else:
+            op._kept.clear()
+            want = a["by_hand"](x)
+        out["error"], out["max_abs"], out["worst"] = self.distance(y, want)
+        faulthandler.cancel_dump_traceback_later()
+        return out | told
+
+    def _where(self, once, x, row) -> None:
+        """Where the tensors of the case lie, each moved to the device once for all routes.
+        One that no operator holds as it is was only made into others."""
+        mine = {t["at"] for t in lying(self.calls["C"], 1)} | {x.data_ptr()}
+        mine |= {t["at"] for t in lying(self.shot_op("C"), 1)}
+        self.shared, row["allocated"], row["made_into_others"] = {}, [], []
+        for k, (_, t) in enumerate(once.there):
+            kind = str(t.dtype).removeprefix("torch.")
+            name = "x" if t is x else f"{k} {kind} {'x'.join(map(str, t.shape))}"
+            row["allocated"].append(name)
+            if t.data_ptr() in mine and t.data_ptr():
+                self.shared[name] = t.data_ptr()
+            else:
+                row["made_into_others"].append(name)
+        row["storage"] = self.shared
+        row["addresses_mod_2mib"] = {k: v % PAGE for k, v in self.shared.items()}
+
+    def shot_op(self, name: str):
+        """The operator that a route calls."""
+        called = self.calls[name]
+        if isinstance(called, Shots):
+            return called.op
+        return self.b["op"] if isinstance(called, types.FunctionType) else called
 
     def _parts(self, b, theirs, told, x) -> None:
         """The kernels of the parts, where the call may choose them."""
@@ -614,6 +1064,7 @@ class Row:
 
         row, why = self.row, None
         states = {c["name"]: c["state"] for c in told["candidates"]}
+        row["kernels_structurally_absent"] = False
         if theirs is not None:
             why = "the kernels of a shot are what runs by hand"
         elif _composed.PARTS not in states:
@@ -622,6 +1073,8 @@ class Row:
             why = "a part goes by passes itself"
         else:
             parts = found[0]
+            row["expected_plans"]["K"] = [self.witness.plan(parts)]
+            self.calls["K"] = parts
             try:
                 y = self.route("K", lambda v: _apply._run(parts, v), x)
                 row["kernels_warm_error"] = self.distance(y, self.wants["K"])[0]
@@ -629,17 +1082,18 @@ class Row:
                 self.routes.pop("K", None)
                 self.runs.pop("K", None)
                 why = clean(f"{type(e).__name__}: {e}")
+            if why:
+                row["kernels_absent_reason"] = why
+                return
         if why:
             row["kernels_absent_reason"] = why
+            row["kernels_structurally_absent"] = True
 
     def _forced(self, op, name: str):
         """``op`` over again, on the same arrays, as one that goes this way when called."""
         from mrlang import _composed, _lattice
 
-        c = copy.copy(op)
-        for k in ("_given", "_in_lines", "_whole", "_spends"):  # one shot's lines
-            if k in op.__dict__:
-                c.__dict__[k] = op.__dict__[k]
+        c = alike(op)
         asked = _composed.PARTS
         if name != "K":
             form, way = name.split(" / ", 1)
@@ -654,74 +1108,147 @@ class Row:
         return c
 
     def _public(self, op, shots, x) -> dict:
-        """All routes as ordinary calls, each with the plan that it kept to the end.  The ways of the shots of a whole ``ShotSense``
-        are that already: their shots go by them inside its call."""
-        from mrlang import _lattice
-
-        outer, runs, refused, went, forced = self.routes, self.runs, {}, {}, {}
-        wants, against = dict(self.wants), {}
+        """All routes as ordinary calls, in the terms of schedule_v2_score_contract.md.
+        The ways of the shots of a whole ``ShotSense`` are that already: their shots go by
+        them inside its call.  Every image is held against by hand of the encoding that its
+        route is a copy of: b for all but C.  Beside each call stands what it ran."""
+        outer, runs, wants, calls = self.routes, self.runs, self.wants, dict(self.calls)
+        expected, refused, aliases, plans = self.row["expected_plans"], {}, {}, {}
+        kept, where, order_of = {}, {}, []
+        against = {n: "C" if n == "C" else "H" for n in runs}
+        size = lambda v: float(v.norm())  # noqa: E731
+        norms = {n: size(wants[n]) for n in "CH"}
+        hashes = {n: digest(wants[n]) for n in "CH"}
         self.routes, self.runs = {}, {}
-        began = time.perf_counter()
+        self.wants = {n: wants[against[n]] for n in runs}
+        began, stop = time.perf_counter(), {}
         try:
             for name, run in runs.items():
+                stop[name] = [time.time()]
                 try:
                     if name not in ("C", "H") and shots is None:
-                        run = forced[name] = self._forced(op, name)
-                    y = self.route(name, run, x)
-                    # Kernels by hand on two copies of an operator off the grid differ by
-                    # their rounding (``copy_error``); a copy more is like one of the two.
-                    if name != "H":
-                        near = min("HC", key=lambda n: self.distance(y, wants[n])[0])
-                        self.wants[name], against[name] = wants[near], near
-                    self.routes[name]["errors"].append(self.distance(y, self.wants[name])[0])
+                        before = self.held()
+                        run = self.calls[name] = self._forced(op, name)
+                        y = run(x)
+                        self.resident.pop(name, None)
+                        self.keeps(name, before, y)
+                        del y
+                    elif name not in self.resident:  # a way of the shots
+                        self.resident[name] = self._tables(run.__self__.each)
+                    kept[name] = self.resident[name]
+                    some = plans[name] = dict(peak=[], warm=[], rounds=[])
+                    y = self.route(name, run, x, some["peak"])
+                    self.note(name, y)
                     del y
+                    order_of.append(name)
+                    there = {t["at"] for t in lying(self.shot_op(name), 1)}
+                    where[name] = {
+                        k: at if k == "x" or at in there else 0
+                        for k, at in self.shared.items()
+                    }
                 except Exception as e:
-                    self.routes.pop(name, None)
-                    self.runs.pop(name, None)
+                    for found in (self.routes, self.runs, plans, kept, where):
+                        found.pop(name, None)
                     refused[name] = clean(f"{type(e).__name__}: {e}")
+                    # Listed lines have one form in a call, whose ways are named as given.
+                    same = name.replace("short / ", "given / ", 1)
+                    if same != name and expected.get(same) == expected[name]:
+                        aliases[name] = same
+                stop[name].append(time.time())
             rng, names = random.Random(self.given["order_seed"] ^ 2), sorted(self.runs)
             order = [rng.sample(names, len(names)) for _ in range(ROUNDS)]
-            self.rounds(names, x, order)
+            self.rounds(names, x, order, plans)
             found = self.routes
-            for name, c in forced.items():
-                kept = _lattice.stand_in(c, self.dev)._kept.get(("choice", self.dev), {})
-                went[name] = kept.get("selected") if kept.get("decision") == "forced" else None
+            # What a route keeps lay there before its peaks were read: once in each.
+            total = {n: sum(k.values()) for n, k in kept.items()}
+            total |= {n: kept[n]["torch"] for n in "CH"}
+            for n, r in found.items():
+                r["peak_without_resident_bytes"] = r["peak_bytes"]
+                r["peak_bytes"] = [p + total[n] for p in r["peak_bytes"]]
+            took = time.perf_counter() - began
             ran = {n: self.st._ran(run, x) for n, run in self.runs.items()} if self.card else {}
+            self.kept_bytes = total
+            if self.card:  # what a call may take is what the card has without all this
+                shared = kept["C"]["beside"]
+                self.row["shared_tables_and_code_bytes"] = shared
+                left = self.row["card_bytes"] - self.row["baseline_bytes"] - shared
+                self.row["device_limit_bytes"] = left
         finally:
             self.routes, self.runs, self.wants = outer, runs, wants
-        took = time.perf_counter() - began
-        told = dict(routes=found, refused=refused, order=order, elapsed_s=took)
+            self.public_calls, self.calls = self.calls, calls
+        told = dict(routes=found, refused=refused, aliases=aliases, plans=plans)
+        told |= dict(order=order, elapsed_s=took, against=against_of(against, found))
+        told |= dict(reference_hashes=hashes, reference_norms=norms, storage=where)
+        told |= dict(setup_order=order_of, setup_at=stop, resident_bytes=total)
         launches = lambda some: [(k["kernel"], k["blocks"], k["threads"]) for k in some]
         named = self.row.get("ran", {})
         other = [n for n in ran if launches(ran[n]) != launches(named.get(n, []))]
-        return told | dict(against=against, went=went, ran=ran, other_launches_than_named=other)
+        return told | dict(kept=kept, ran=ran, other_launches_than_named=other)
 
-    def _in_place(self, op, x, ways: dict) -> dict:
-        """The peaks of one shot's normal where ``ShotSense`` calls it: the image goes in
-        and the result comes out in one place, and passes that cannot do so copy."""
+    def _tables(self, each) -> dict:
+        """What the ways of the shots hold that no other tensor of the case is, each once."""
+        own = {t["at"] for t in lying(self.b["op"], 1)} | set(self.shared.values())
+        made = [e.kept if hasattr(e, "kept") else e._held for e in each or ()]
+        found = {}
+
+        def look(v, deep=0):
+            if isinstance(v, self.torch.Tensor):
+                if v.device.type == "cuda" and v.data_ptr() not in own:
+                    of = v.untyped_storage()
+                    found[of.data_ptr()] = of.nbytes()
+            elif isinstance(v, (list, tuple, dict)) and deep < 6:
+                for w in v.values() if isinstance(v, dict) else v:
+                    look(w, deep + 1)
+            elif hasattr(v, "_held") and deep < 6:
+                look(v._held, deep + 1)
+            elif hasattr(v, "_kept") and deep < 6:
+                look(v._kept, deep + 1)
+
+        look(made)
+        return dict(torch=sum(found.values()), beside=0)
+
+    def _in_place(self, a, b, x, ways: dict) -> dict:
+        """One shot's normal where ``ShotSense`` calls it: the image goes in and the result
+        comes out in one place, and passes that cannot do so copy.  Each route is measured
+        by itself, its three images checked, on the operator that its public call is of."""
         from mrlang import _rigid
 
-        def by_kernel(v):
-            if not _rigid._written(op, v, v):
-                raise RuntimeError("no kernel in place")
+        dev, out = self.dev, {}
+        works = lambda op: op._kept.get(("composed", dev))  # noqa: E731
+        made = dict(H=None, C=works(a), K=None) | ways
+        for name in self.runs:
+            passes, op = made[name], a if name == "C" else b
+            if name != "H" and name in self.public_calls and name not in ("C", "K"):
+                passes = works(self.public_calls[name]) or passes
 
-        out = {}
-        for name in ("H", *(n for n in self.runs if n in ways)):
-            run = by_kernel
-            if name != "H":
-                run = lambda v, w=ways[name]: _rigid._ShotLines._ran(w, v, v)
-            v = x.clone()
-            run(v)
-            off = self.distance(v, self.wants["H"])[0]
-            seen = [self.st._peak(run, v.copy_(x), self.card)[1] or 0 for _ in range(3)]
-            out[name] = dict(peak_bytes=seen, errors=[off])
-        out["K"] = out["H"]
-        took = self.row["selected"]
-        if self.row["decision"] is None or took == "kernels":
-            out["C"] = out["H"]
-        else:
-            form, _, way = took.partition(": ")
-            out["C"] = out.get(f"{form} / {way}" if way else f"given / {took}")
+            def go(v, passes=passes, op=op):
+                if passes is not None:
+                    done = _rigid._ShotLines._ran(passes, v, v)
+                else:
+                    done = _rigid._written(op, v, v)
+                if not done:
+                    raise RuntimeError("no way in place")
+                return v
+
+            v, peaks, errors, plans = x.clone(), [], [], []
+            for _ in range(3):
+
+                def once(_):
+                    v.copy_(x)
+                    self.witness.begin()
+                    return go(v)
+
+                peaks.append(self.st._peak(once, x, self.card)[1] or 0)
+                said, self.witness.said = self.witness.said, None
+                said = [e for e in said if e[0] in ("passes", "kernel")]
+                name_of = dict(kernel=self.witness.kernel, passes=self.witness.passes)
+                ran = [name_of[e[0]](e[1]) for e in said]
+                plans.append(ran if len(ran) == 1 else [f"ran {ran}"])
+                errors.append(self.distance(v, self.wants["C" if name == "C" else "H"])[0])
+            more = getattr(self, "kept_bytes", {}).get(name, 0)
+            out[name] = dict(peak_bytes=[p + more for p in peaks], errors=errors)
+            out[name] |= dict(plans=dict(peak=plans), resident_bytes=more)
+            del v
         return out
 
     def _apart(self, op):
@@ -917,7 +1444,7 @@ class Card:
 class Watch(threading.Thread):
     """Looks four times a second who else is on the card, once a second how it feels."""
 
-    def __init__(self, card: Card, own: int, service: str | None) -> None:
+    def __init__(self, card: Card, own: set, service: str | None) -> None:
         super().__init__(daemon=True)
         self.card, self.own, self.end = card, own, threading.Event()
         self.service, self.seen, self.felt = service, {}, []
@@ -927,7 +1454,7 @@ class Watch(threading.Thread):
         while not self.end.wait(0.25):
             now, there = time.time(), self.card.processes()
             for pid, used in there.items():
-                if pid != self.own:
+                if pid not in self.own:
                     if pid not in self.seen:
                         known = self.service and self.service == self.card.name(pid)
                         new = dict(since=before, until=None, readings=0, bytes=0)
@@ -1004,13 +1531,15 @@ def one(args, given: dict, card: Card | None) -> dict:
         env = os.environ | dict(MRLANG_WISDOM=files["wisdom"])
         ask = [sys.executable, "-u", str(HERE), files["given"], "--row"]
         ask += ["--device", args.device]
+        again = dict(given, row=f"{d}/watched", begun=f"{d}/begun again")
+        Path(f"{d}/again").write_text(json.dumps(again))
         a = time.time()
         with open(f"{d}/log", "w+") as log:
             p, late = subprocess.Popen(ask, env=env, stdout=log, stderr=log), None
-            watch = Watch(card, p.pid, args.service) if card else None
+            watch = Watch(card, {p.pid}, args.service) if card else None
             if watch:
                 watch.start()
-            begun = Path(files["begun"])
+            begun, second = Path(files["begun"]), {}
             while p.poll() is None:
                 since = begun.stat().st_mtime if begun.exists() else None
                 if time.time() - (since or a) > (3 * WATCHDOG + 60 if since else MAKING):
@@ -1020,9 +1549,28 @@ def one(args, given: dict, card: Card | None) -> dict:
             process_s = time.time() - a
             log.seek(0)
             last = clean(" ".join(log.read().split()[-60:]))
+            # The first call once more in a process of its own, for its memory alone.
+            if Path(files["row"]).exists() and args.public:
+                ask[3], more = f"{d}/again", ["--watched"]
+                env |= dict(MRLANG_WISDOM=f"{d}/wisdom again")
+                p = subprocess.Popen(ask + more, env=env, stdout=log, stderr=log)
+                if watch:
+                    watch.own.add(p.pid)
+                with suppress(subprocess.TimeoutExpired):
+                    p.wait(MAKING + WATCHDOG)
+                p.kill()
+                p.wait()
+                with suppress(FileNotFoundError):
+                    second = json.loads(Path(again["row"]).read_text())
+                second |= dict(process_s=time.time() - a - process_s)
             began = begun.stat().st_mtime if begun.exists() else None
         if Path(files["row"]).exists():
             row = json.loads(Path(files["row"]).read_text())
+            if second:
+                row["watched"] = second
+                peaks = row.get("cold_peak_bytes"), second.get("driver_peak_bytes")
+                if None not in peaks:
+                    row["cold_peak_bytes"] = max(peaks)
         else:
             over = began and time.time() - began >= COUNTS
             why = f"no end {late}" if late else f"the process ended with {p.returncode}"
@@ -1040,9 +1588,14 @@ def said(row: dict) -> str:
     text += f"{row['name']} {row['way']}: "
     if row["status"] != "ok":
         return text + f"{row['status'].upper()} at {row.get('stopped_at')}: {row['reason']}"
+    public = row.get("public")
+    if public is None:
+        text += f"NO PUBLIC ROUNDS {row.get('public_absent_reason')} "
+    row = row | dict(routes=public["routes"] if public else row["routes"])
     ms = {k: statistics.median(r["ms"]) for k, r in row["routes"].items()}
     middle = {k: sorted(r["peak_bytes"])[1] or 0 for k, r in row["routes"].items()}
-    cap = max(middle["H"], middle.get(row["rules"], 0))
+    rules = (public or {}).get("aliases", {}).get(row["rules"], row["rules"])
+    cap = max(middle["H"], middle.get(rules, 0))
     best = min((k for k in ms if middle[k] <= cap), key=ms.get)
     text += f"C {ms['C']:.3f} H {ms['H']:.3f} B {ms[best]:.3f} {best}, C/B "
     text += f"{ms['C'] / ms[best]:.3f}, {len(ms)} routes; {row['decision']} {row['selected']}"
@@ -1064,6 +1617,7 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("out", type=Path)
     p.add_argument("--row", action="store_true", help="of this program's own processes")
+    p.add_argument("--watched", action="store_true", help="the same, its cold memory")
     p.add_argument("--about", type=Path, help="the same")
     p.add_argument("--manifest", type=Path)
     p.add_argument("--frozen", type=Path, help="commit and hashes, or nothing is run")
@@ -1078,7 +1632,8 @@ def main() -> None:
     args = p.parse_args()
     if args.row:
         given = json.loads(args.out.read_text())
-        row = finite(Row(given, args.device).run())
+        it = Row(given, args.device)
+        row = finite(it.watched() if args.watched else it.run())
         beside = Path(given["row"] + ".new")
         beside.write_text(json.dumps(row, allow_nan=False))
         beside.rename(given["row"])
