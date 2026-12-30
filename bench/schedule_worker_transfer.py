@@ -43,7 +43,7 @@ def product(shape, axis):
     return ref._Compose(factors[::-1], simple=True), x, x.roll(2, dims=-1), want
 
 
-def capture(path, repeat):
+def capture(path, repeat, *, products=None):
     import torch
 
     torch.set_num_threads(4)
@@ -51,7 +51,9 @@ def capture(path, repeat):
     if affinity != [0, 1, 2, 3]:
         raise RuntimeError("run pinned to CPUs 0-3")
     with library(path) as context:
-        for key, shape, axis in list(cases())[:: -1 if repeat else 1]:
+        for key, shape, axis in list(cases() if products is None else products)[
+            :: -1 if repeat else 1
+        ]:
             case = dict(
                 context,
                 affinity=affinity,
@@ -71,12 +73,14 @@ def read(repeat):
         return list(map(json.loads, f))
 
 
-def checked(rows, repeat, signatures):
+def checked(rows, repeat, signatures, *, products=None):
     # #792 only scores strips and parts. Keep the newer thin strips in the
     # oracle too, without fitting or vectorizing any other candidate.
     result = []
     for row, (seed, shape, axis) in zip(
-        rows, list(cases())[:: -1 if repeat else 1], strict=True
+        rows,
+        list(cases() if products is None else products)[:: -1 if repeat else 1],
+        strict=True,
     ):
         case = row["case"]
         context = {
