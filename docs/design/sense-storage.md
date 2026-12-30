@@ -181,3 +181,53 @@ Repeating the experiment in a fresh process again gave 66 faster pairs
 out of 72 and a lower median in every row. Alternating INT8 took
 84.49 / 42.78 ms, random rows 75.28 / 69.02 ms and random 2D
 90.77 / 73.10 ms. Combined process peak was 308,228 KiB.
+
+## Fusing INT8 decode with the alternating-line normal
+
+A rebuilt CPU formula library provides `mrlang_cpu_sense_int8_pairs`.
+For a verified alternating mask on one axis, it decodes both complex
+sensitivities at an alias pair directly from INT8 and their shared
+per-coil scale. With sensitivities a and b, input values x and y, and
+parity sign s, form w = (ax + sby)/2 and add (conj(a)w, s conj(b)w)
+to the two output sites. This computes the same projection between
+multiplication and adjoint multiplication described above. The loop
+holds decoded values locally for both products. It writes one image
+without materializing a decoded coil or a coil image per CG step.
+FP32 arithmetic, checks on the full centered complex128 operator,
+and storage eligibility stay the same. Without the entry point, or
+for another format or mask, the existing tensor implementation runs.
+
+### Comparing the previous INT8 path, fused INT8 and FP32
+
+```sh
+dir=$(mktemp -d)
+git show 9960945b:src/mrlang/_sense_storage.py > "$dir/original.py"
+PYTHONPATH=src:src/tests MRLANG_WISDOM=0 taskset -c 4 python src/tests/bench_sense_storage.py "$dir/original.py" --int8-pairs
+```
+
+All three paths use the same eight coils, damping 0.5 and 0.02 target.
+The masks keep odd rows or even columns in the centered array. Rotate
+the three paths on one thread in one process, with one warmup, three
+timed calibrations and twelve complete timed replays per path. Times
+include the residual checks. Each group of three numbers below gives
+medians in ms for previous INT8, fused INT8 and FP32, in that order.
+Wins count faster fused replays against each comparator out of twelve.
+
+| Run | Mask | Setup | Replay | Wins vs previous / FP32 |
+|---|---|---:|---:|---:|
+| 1 | 128² rows | 141.15 / 102.33 / 137.75 | 64.04 / 46.31 / 60.83 | 11 / 9 |
+| 1 | 128² columns | 82.04 / 68.96 / 77.67 | 82.01 / 71.81 / 103.05 | 8 / 8 |
+| 1 | 256² rows | 456.16 / 314.39 / 471.59 | 230.19 / 187.60 / 215.26 | 9 / 9 |
+| 2 | 128² rows | 91.58 / 85.61 / 83.00 | 60.95 / 45.34 / 75.42 | 10 / 10 |
+| 2 | 128² columns | 141.79 / 104.62 / 108.35 | 32.73 / 25.87 / 36.20 | 10 / 12 |
+| 2 | 256² rows | 345.69 / 284.39 / 333.50 | 153.15 / 122.20 / 152.75 | 12 / 11 |
+
+All versions used nine CG products for rows and eight for columns.
+The largest relative change between INT8 images was below 8.1e-8.
+Original relative residuals were below 0.00243 for INT8 and 2.61e-6
+for FP32. Every replay passed its estimate. Both INT8 paths retained
+278,576 bytes at 128² and 1,114,160 bytes at 256². FP32 retained
+1,064,976 and 4,259,856 bytes. Process peaks of 337,560 and 336,084 KiB
+include all three plans, imports and inputs. The x86-64-v4 runs shared
+the host with other jobs. The absolute times varied substantially.
+These comparisons cover complete solves on alternating lines only.
