@@ -1,4 +1,4 @@
-"""Fixed Cartesian SENSE with symmetric Jacobi scaling and counted CPU CG."""
+"""Fixed Cartesian SENSE with symmetric Jacobi scaling and counted CPU Krylov solves."""
 
 import math
 from typing import NamedTuple
@@ -17,11 +17,12 @@ class Attempt(NamedTuple):
     refusal: str
     peak: int = 0
     adjoints: int = 0
+    over_budget: bool = False
 
 
 @torch.no_grad()
-def attempt(a, b, policy, cap):
-    """Either return a checked solution or decline before the first CG step."""
+def attempt(a, b, policy, cap, method):
+    """Either return a checked solution or decline before the first iteration."""
     if policy.minimal:
         return Attempt(None, "Jacobi skipped for memory optimization")
     if type(a) is not _Compose or tuple(map(type, a._factors())) not in (
@@ -35,9 +36,16 @@ def attempt(a, b, policy, cap):
     # and the augmented data panel. Leave operator scratch to the planner.
     setup = 17 * image
     state = 8 * image + 2 * b.nbytes
+    if method != "cg":
+        # Native Krylov vectors include two rows of data workspace.
+        # Also own the padded input and reserve the scales, the setup
+        # RHS and intermediates of the scaled pair. The call below runs
+        # under this reservation, including the native vectors.
+        panel = image + b.nbytes
+        state = ls._state_sizes(image, panel)[method] + panel + 4 * image
     peak = max(setup, state)
     if peak > cap:
-        return Attempt(None, f"Jacobi needs {peak} bytes")
+        return Attempt(None, f"Jacobi needs {peak} bytes", over_budget=True)
     with _stream.reserve(b, image / b.nbytes):
         rhs = a.H(b).contiguous()
         plan = _precond.cg_plan(
@@ -59,7 +67,28 @@ def attempt(a, b, policy, cap):
         # ||g|| <= ||S g|| / min(S). Keep the original absolute target
         # despite the different norm of the transformed right side.
         tol = policy.tol * initial * float(scale.min()) / size
-        y, steps = ls._cg(augmented, rhs, 0.0, tol, policy.iters, policy.check)
+        if method == "cg":
+            y, steps = ls._cg(augmented, rhs, 0.0, tol, policy.iters, policy.check)
+            forwards = adjoints = steps
+        else:
+            # The ridge is a row of the operator. Using damp again here
+            # would add a second, unscaled penalty in y coordinates.
+            padded = b.new_zeros(augmented.oshape)
+            padded[:-1].copy_(b)
+            y, steps, stats = ls._run(
+                augmented,
+                padded,
+                method,
+                0,
+                rhs.numel(),
+                padded.numel(),
+                policy.iters,
+                policy.check,
+                0.0,
+                tol,
+            )
+            forwards, adjoints = int(stats[3]), int(stats[4])
+            del padded
         x = y.mul_(scale)
         del rhs
         residual = a(x) - b
@@ -67,8 +96,20 @@ def attempt(a, b, policy, cap):
         r = float(torch.linalg.vector_norm(residual, dtype=torch.complex128))
         g = float(torch.linalg.vector_norm(normal, dtype=torch.complex128))
         if not math.isfinite(r) or not g <= policy.tol * initial:
-            raise FloatingPointError("Jacobi CG failed original normal residual")
+            raise FloatingPointError(
+                f"Jacobi {method.upper()} failed original normal residual"
+            )
     result = ls.LeastSquaresResult(
-        x, "cg", plan.reason, steps, True, r, g, initial, steps + 1, steps + 2, state
+        x,
+        method,
+        plan.reason,
+        steps,
+        True,
+        r,
+        g,
+        initial,
+        forwards + 1,
+        adjoints + 2,
+        state,
     )
     return Attempt(result, "", peak)
