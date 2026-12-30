@@ -17,8 +17,8 @@ from ._least_squares import (
     _check_bindings,
     _iterative,
     _reduction,
-    _settings,
     _selection_sizes,
+    _settings,
     _validate,
     least_squares,
 )
