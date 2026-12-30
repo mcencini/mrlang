@@ -81,21 +81,27 @@ def test_sense_implicit_products(shape, axis, offset):
     )
     directions[2].mul_(0.005)
 
-    def products(fit, args):
+    def products(fit, args, *, tangent=False):
         for a in args:
             a.requires_grad_()
         z = fit(*args)
+        shifted = tuple(d.to(a) for a, d in zip(args, directions, strict=True))
+        if tangent:
+            # Transpose the dense solution pullback for an independent JVP.
+            probe = torch.zeros_like(z, requires_grad=True)
+            pull = torch.autograd.grad(z, args, probe, create_graph=True)
+            (dz,) = torch.autograd.grad(pull, probe, shifted, retain_graph=True)
         g = torch.autograd.grad(
             torch.view_as_real(z - 0.25).square().mean(), args, create_graph=True
         )
-        hv = torch.autograd.grad(
-            g, args, tuple(d.to(a) for a, d in zip(args, directions, strict=True))
-        )
-        return (z, *g, *hv)
+        hv = torch.autograd.grad(g, args, shifted)
+        out = (z, *g, *hv)
+        return (out, dz) if tangent else out
 
-    expected = products(
+    expected, want_dz = products(
         lambda *inputs: _reference(*inputs, mask),
         tuple(a.cdouble() if a.is_complex() else a.double() for a in inputs),
+        tangent=True,
     )
     candidate = expected[0].detach().cfloat()
 
@@ -113,6 +119,7 @@ def test_sense_implicit_products(shape, axis, offset):
     actual = products(fit, inputs)
     for got, want in zip(actual, expected, strict=True):
         torch.testing.assert_close(got, want.to(got), rtol=5e-4, atol=2e-5)
+    _check_forward(fit, inputs, directions, expected, want_dz)
     fixed = fit(y, prior, times, maps.detach(), inputs[-1])
     torch.testing.assert_close(
         torch.autograd.grad(fixed, y, fixed.detach())[0],
@@ -122,6 +129,34 @@ def test_sense_implicit_products(shape, axis, offset):
         torch.testing.assert_close(fit(*inputs), candidate)
         with pytest.raises(ArithmeticError, match="stationarity"):
             fit(y * 2, *inputs[1:])
+
+
+def _check_forward(fit, inputs, directions, expected, want_dz):
+    fw = torch.autograd.forward_ad
+    for record in (True, False):
+        with torch.set_grad_enabled(record), fw.dual_level():
+            duals = tuple(
+                fw.make_dual(a, d) for a, d in zip(inputs, directions, strict=True)
+            )
+            z = fit(*duals)
+            point, dz = fw.unpack_dual(z)
+            torch.testing.assert_close(point, expected[0].to(point))
+            torch.testing.assert_close(dz, want_dz.to(dz), rtol=5e-4, atol=2e-5)
+            if record:
+                loss = torch.view_as_real(z - 0.25).square().mean()
+                first = torch.autograd.grad(
+                    fw.unpack_dual(loss).tangent, inputs, retain_graph=True
+                )
+                second = tuple(
+                    fw.unpack_dual(v).tangent for v in torch.autograd.grad(loss, duals)
+                )
+                for result in (first, second):
+                    for got, want in zip(result, expected[-len(inputs) :], strict=True):
+                        torch.testing.assert_close(
+                            got, want.to(got), rtol=5e-4, atol=2e-5
+                        )
+            else:
+                assert not dz.requires_grad
 
 
 def test_implicit_encoding_guards():
@@ -141,9 +176,12 @@ def test_implicit_encoding_guards():
     pattern[0, 0] = 1
     with pytest.raises(NotImplementedError, match="regular grid"):
         fit(mr.Sense(maps, mask=pattern))
-    with torch.autograd.forward_ad.dual_level():
-        with pytest.raises(NotImplementedError, match="reverse mode"):
-            fit(mr.Sense(maps))
+    fw = torch.autograd.forward_ad
+    with fw.dual_level():
+        weights = torch.ones(2, 3)
+        mask = fw.make_dual(weights, weights)
+        with pytest.raises(NotImplementedError, match="fixed sampling"):
+            fit(mr.Sense(maps, mask=mask))
 
 
 def test_alias_condition_and_mask_guards():
@@ -179,3 +217,31 @@ def test_alias_condition_and_mask_guards():
             fit(pattern)
     with pytest.raises(NotImplementedError, match="fixed sampling"):
         fit(mask.requires_grad_())
+
+
+@pytest.mark.parametrize("vary_maps", [False, True])
+def test_one_live_input_under_no_grad(vary_maps):
+    # A single water-only echo. Unit samples backproject to a DC impulse
+    # of height sqrt(6). At zero maps, only the adjoint data changes.
+    model = mr.MultiEcho([0.0], (2, 3), field=False, decay=False)
+    fit = model.initial()
+    maps = torch.zeros(2, 2, 3, dtype=fit.dtype)
+    data = torch.zeros(1, 2, 2, 3, dtype=fit.dtype)
+    fw = torch.autograd.forward_ad
+    with torch.no_grad(), fw.dual_level():
+        if vary_maps:
+            maps = fw.make_dual(maps, torch.full_like(maps, 1j))
+            data.fill_(1)
+            scale = -2j
+        else:
+            maps.fill_(1)
+            data = fw.make_dual(data, torch.ones_like(data))
+            scale = 2 / 3
+        z = mr.implicit_echo_fit(
+            model, data, fit, solution=fit, lam=1, encoding=mr.Sense(maps)
+        )
+        want = torch.zeros_like(fit)
+        want[0, 1, 1] = scale * 6**0.5
+        torch.testing.assert_close(
+            fw.unpack_dual(z).tangent, want, rtol=2e-6, atol=2e-6
+        )

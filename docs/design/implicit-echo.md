@@ -40,8 +40,26 @@ of squared coil magnitudes at each voxel. The signal pullback acts on
 the maps. No division is needed, even where all maps vanish. The local
 Hessian checks below still apply.
 
-Construct E with gradients enabled and keep it fixed through backward.
-Encoded fits support reverse mode including mixed second derivatives.
+For reverse derivatives construct E with gradients enabled and keep it
+fixed through backward. Encoded fits also accept forward tangents and
+both orders of mixed forward and reverse differentiation. For example,
+to perturb only the maps by `dm` on a fixed grid, pass a dual to the
+encoding constructor.
+
+```python
+fw = torch.autograd.forward_ad
+with torch.no_grad(), fw.dual_level():
+    E = mr.Sense(fw.make_dual(maps, dm), mask=mask)
+    x = mr.implicit_echo_fit(model, y, x0, solution=fit, lam=lam, encoding=E)
+    dx = fw.unpack_dual(x).tangent
+```
+
+Use `mask=None` for full sampling. A map perturbation affects both the
+normal and the adjoint data, even under `no_grad`. For example, at zero
+maps the normal has zero differential but the adjoint data can still
+change. The mask itself must carry no tangent. Encoded finite steps
+remain reverse mode only.
+
 For full sampling, omit the mask. For a finite fit with trainable
 sampling weights see [encoded steps](gauss-newton-steps.md).
 
@@ -104,7 +122,7 @@ keeps the complete off-diagonal terms and residual curvature. Each
 real Hessian block doubles in width and the number of blocks halves.
 Storing all blocks therefore costs twice as much as for full sampling.
 
-`src/tests/test_implicit_sense.py` checks gradients and joint Hessian
+`src/tests/test_implicit_sense.py` checks tangents, gradients and joint Hessian
 products in the observations, prior, times, maps and penalty against a
 complex128 DFT and a converged dense real Newton solve for full sampling
 and both offsets of an alternating mask, threefold and fourfold
@@ -140,10 +158,10 @@ is `-(∂G/∂p)ᵀu`. Reverse-over-reverse differentiates this computation,
 including the implicit dependence of the saved output on p. Keep inputs
 and model fixed through backward.
 
-For unencoded fits with simultaneous parameter perturbation dp, the forward derivative
+For a simultaneous parameter perturbation dp, the forward derivative
 solves `H dx = -(∂G/∂p) dp`. The right side comes from transposing the
 same linear parameter pullback. This avoids opening a nested forward AD
-level. For example, perturb only the penalty on an accepted fit.
+level. For example, perturb only the penalty on an unencoded fit.
 
 ```python
 fw = torch.autograd.forward_ad

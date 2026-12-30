@@ -57,6 +57,13 @@ def gauss_newton_steps(
     """
     if isinstance(iters, bool) or not isinstance(iters, int) or iters < 1:
         raise ValueError("iters must be a positive integer")
+    if encoding is not None and (
+        torch.autograd.forward_ad._current_level >= 0
+        or torch._C._are_functorch_transforms_active()
+    ):
+        raise NotImplementedError(
+            "encoded echo steps support autograd reverse mode only"
+        )
     lam = _fit_penalty(model, y, x0, lam, encoding)
     x = x0
     for _ in range(iters):
@@ -80,13 +87,6 @@ def gauss_newton_steps(
 
 
 def _encoded_shape(model, encoding):
-    if (
-        torch.autograd.forward_ad._current_level >= 0
-        or torch._C._are_functorch_transforms_active()
-    ):
-        raise NotImplementedError(
-            "encoded echo fits support autograd reverse mode only"
-        )
     if not isinstance(encoding, _Compose) or tuple(map(type, encoding.factors)) not in (
         (FFT, Coils),
         (Sampling, FFT, Coils),
