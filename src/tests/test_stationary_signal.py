@@ -18,11 +18,13 @@ def _model(p):
     return torch.complex(a, a * r * t) * torch.exp(-r * t)
 
 
-def _refit(x, y, x0, lam):
+def _refit(x, y, x0, lam, encode=None):
     # Dense double-precision Newton on all unknowns, with derivatives
     # only from PyTorch reverse mode on the user equation.
     def objective(p):
         prediction = _model(p).movedim(-1, 0)
+        if encode is not None:
+            prediction = encode(prediction)
         return (prediction - y).abs().square().sum() + lam * (p - x0).square().sum()
 
     p = x.double().requires_grad_()
@@ -133,3 +135,88 @@ def test_quadratic_and_guards():
         m.stationary_jvp(y * torch.nan, prior, dy, solution=x, lam=2.0)
     with pytest.raises(ValueError, match="finite detached"):
         m.stationary_jvp(y, prior.requires_grad_(), dy, solution=x, lam=2.0)
+
+
+def test_encoded_against_refits(monkeypatch):
+    # Three contrasts share the coils. Uneven sampling couples the voxels.
+    gen = torch.Generator().manual_seed(875)
+    x0 = 0.4 + 0.5 * torch.rand(3, 3, 2, generator=gen)
+    maps = torch.randn(2, 3, 3, dtype=torch.complex64, generator=gen)
+    mask = torch.tensor([[1.0, 0.0, 0.6], [0.4, 1.0, 0.0], [0.0, 1.0, 0.75]])
+    encoding = mr.Sense(maps, image_shape=(3, 3, 3), mask=mask)
+    axis = torch.arange(-1, 2, dtype=torch.double)
+    f = torch.exp(-2j * torch.pi * torch.outer(axis, axis) / 3)
+    dft = torch.kron(f, f) / 3
+
+    def encode(images):
+        coils = images[None] * maps.cdouble()[:, None]
+        return (coils.flatten(-2) @ dft.T).view_as(coils) * mask
+
+    m = mr.SignalModel(_model)
+    dy = torch.randn(encoding.oshape, generator=gen, dtype=torch.complex64).conj()
+    y = encode(_model(x0.double()).movedim(-1, 0)).cfloat() + 0.1 * dy
+    lam = 2.0
+    x = mr.gauss_newton(m, encoding, y, x0, lam=lam, damping=0, iters=12, cg_iters=20)
+    assert (encoding(m(x)) - y).norm() > 0.1
+    dx0 = torch.randn(x.shape, generator=gen)
+    w = torch.randn(x.shape, generator=gen)
+    dlam = -0.5
+
+    def no_matrix(*args):
+        pytest.fail("unexpected dense Jacobian")
+
+    monkeypatch.setattr(_formula.Formula, "matrix", no_matrix)
+    options = dict(encoding=encoding, solution=x, lam=lam)
+    dx = m.stationary_jvp(y, x0, dy, dx0=dx0, dlam=dlam, **options)
+    gy, gp, gl = m.stationary_vjp(y, x0, w, **options)
+
+    def refit(a, b, c):
+        return _refit(
+            x,
+            y.cdouble() + a * dy.cdouble(),
+            x0.double() + b * dx0.double(),
+            lam + c,
+            encode,
+        )
+
+    h = 1e-4
+    expected = (refit(h, h, h * dlam) - refit(-h, -h, -h * dlam)) / (2 * h)
+    torch.testing.assert_close(dx.double(), expected, rtol=5e-5, atol=4e-6)
+    data = (gy.conj() * dy).real.sum()
+    prior = (gp * dx0).sum()
+    torch.testing.assert_close(
+        (dx * w).sum(), data + prior + gl * dlam, rtol=5e-5, atol=4e-6
+    )
+    for (a, b, c), actual in zip(
+        [(h, 0, 0), (0, h, 0), (0, 0, h)], [data, prior, gl], strict=True
+    ):
+        expected = ((refit(a, b, c) - refit(-a, -b, -c)) * w.double()).sum() / (2 * h)
+        assert float(actual) == pytest.approx(float(expected), rel=5e-5, abs=4e-6)
+    with pytest.raises(RuntimeError, match="residual check"):
+        m.stationary_jvp(y, x0, dy, iters=1, **options)
+    with pytest.raises(RuntimeError, match="stationarity"):
+        m.stationary_vjp(y, x, w, **options)
+    with pytest.raises(ValueError, match="shape"):
+        m.stationary_jvp(y[:1], x0, dy, **options)
+    with pytest.raises(ValueError, match="encoding input"):
+        m.stationary_jvp(y, x0, dy, solution=x, lam=lam, encoding=mr.Sense(maps))
+    trainable = mr.Sense(maps.clone().requires_grad_(), image_shape=encoding.ishape)
+    with pytest.raises(ValueError, match="fixed encoding"):
+        m.stationary_jvp(y, x0, dy, solution=x, lam=lam, encoding=trainable)
+
+
+def test_encoded_curvature_guard():
+    # At x=1 with F(x)=x² and r=-2, the full Hessian is 4-4+3=3.
+    # An explicit encoding uses the conservative lower bound -4+3=-1.
+    m = mr.SignalModel(lambda p: p.square())
+    x = torch.ones(3, 1)
+    prior = -x / 3
+    y = torch.full((1, 3), 3.0, dtype=torch.complex64)
+    dy = torch.zeros_like(y)
+    assert not m.stationary_jvp(y, prior, dy, solution=x, lam=3.0).any()
+    with pytest.raises(RuntimeError, match="diagonal dominance"):
+        m.stationary_jvp(
+            y, prior, dy, solution=x, lam=3.0, encoding=mr.Identity(y.shape)
+        )
+    with pytest.raises(TypeError, match="LinearOperator"):
+        m.stationary_jvp(y, prior, dy, solution=x, lam=3.0, encoding=lambda z: z)
