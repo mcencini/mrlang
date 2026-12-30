@@ -187,3 +187,26 @@ matrix products gave errors divided by input norm below 3.71e-8 for
 the FP32 tangent and 0.000548 for the BF16 normal. The latter was
 below its 0.00935 estimated bound. These times exclude model creation,
 input generation and independent checks.
+
+## Checking a complete Gauss–Newton step
+
+On the odd-grid acquisition above, write B for the encoded derivative
+and solve (B*B + I)s = B*dy with CG. A small residual using the stored
+coefficients establishes convergence only for that equation. Recompute
+r = B*dy − B*B s − s using the original coefficients. Solve for a
+correction with the compact normal and right side r, add it to s and
+recheck the original equation before accepting.
+
+With the 0.04 plan, the relative residual in the compact system was
+7.81e-7 but the original residual was about 0.0022. One correction
+reduced the latter to 7.36e-6. Relative step error against a dense
+double-precision reference fell from about 0.0030 to 6.80e-6.
+Run `test_encoded_gauss_newton_correction` in
+`src/tests/test_jacobian_precision.py` to check both mixed plans.
+
+The test retains a separate 2,640-byte full plan for checking, in
+addition to the compact plan, CG vectors and product workspace.
+The dense matrix is for independent validation only. This experiment
+measures accuracy for one damped step. It neither reduces total peak
+storage relative to a single full plan nor guarantees that one
+correction suffices on other problems.

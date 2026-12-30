@@ -344,3 +344,40 @@ def test_attenuation_can_admit_a_larger_local_perturbation():
     assert p.matrix.error_bound == local.error_bound > limit
     assert p.error_bound == local.error_bound / 4
     assert p.normal_error_bound == local.normal_error_bound / 16
+
+
+def test_encoded_gauss_newton_correction():
+    """Convergence on a rounded equation can leave the original unsolved."""
+    model, measured, x, _, dy, encoding, _ = acquisition()
+
+    def real_signal(v):
+        y = measured(torch.view_as_complex(v.contiguous()))
+        return torch.view_as_real(y).flatten()
+
+    # Small independent dense reference in real coordinates, including
+    # channels where the signal ignores the imaginary parameter.
+    point = torch.view_as_real(x.cdouble())
+    j = torch.autograd.functional.jacobian(real_signal, point).flatten(1)
+    lam = 1.0
+    lhs = j.T @ j + lam * torch.eye(j.shape[1], dtype=j.dtype)
+    rhs = j.T @ torch.view_as_real(dy.cdouble()).flatten()
+    exact = torch.linalg.solve(lhs, rhs)
+    full = mr.plan_jacobian(model, x, encoding=encoding)
+    target = full.vjp(dy)
+    for limit in (0.02, 0.04):
+        plan = mr.plan_jacobian(
+            model, x, encoding=encoding, max_error=limit, expected_products=(0, 1, 80)
+        )
+        opts = dict(lam=lam, iters=80, check=1, tol=1e-6)
+        b = plan.vjp(dy)
+        step = mr.cg(plan.normal, b, **opts)
+        assert (b - plan.normal(step) - lam * step).norm() < 3e-6 * b.norm()
+
+        residual = target - full.normal(step) - lam * step
+        assert residual.norm() > 1e-4 * target.norm()
+        corrected = step + mr.cg(plan.normal, residual, **opts)
+        assert (
+            target - full.normal(corrected) - lam * corrected
+        ).norm() < 2e-5 * target.norm()
+        observed = torch.view_as_real(corrected.cdouble()).flatten()
+        assert (observed - exact).norm() < 2e-5 * exact.norm()
