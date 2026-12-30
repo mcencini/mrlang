@@ -1735,3 +1735,21 @@ def test_linearity_scalar_range(device, monkeypatch, scale, ratio, mode, step):
         program, (), outputs, (), (), [nominal], maps, (nominal,), step
     )
     assert found[0] == pytest.approx(expected, rel=3e-5, abs=1e-12)
+
+
+@pytest.mark.parametrize("scale", [1.0, 2e38, -2e38])
+@pytest.mark.parametrize("way", ["gradients", "probes"])
+def test_a_large_constant_output_has_no_noise(device, scale, way):
+    y = Noisy(torch.zeros(8, device=device), 0.1)
+    found = covariance(
+        lambda a: (a, torch.full_like(a, scale)), y, method=way, probes=4
+    )
+    assert found.linearity[1] == 0
+    assert torch.count_nonzero(found.variance(1)) == 0
+
+
+def test_a_large_bend_is_not_discarded(device):
+    nominal = torch.full((8,), 3e38, device=device)
+    expected = float(torch.linalg.vector_norm(2 * nominal.cpu().double()))
+    found = uncertainty._diagnostic_bend(-nominal, -nominal, nominal)
+    assert found == pytest.approx(expected, rel=1e-12)
