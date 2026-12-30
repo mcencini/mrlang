@@ -6,8 +6,8 @@
 Everything is measured by ``src/tests/bench_against_bart.py``: conjugate gradients with
 an l2 penalty on simulated samples that none of the three made, the same number of
 iterations, one process per solve, the best of the repeats.  This program runs its rows
-one by one, keeps the middle slice of each image, and draws.  Errors are against the same
-iterate in double precision with FINUFFT at 1e-9.  Memory is the peak of the process.
+one by one, keeps the middle slice of each image, and draws.  Errors are against the
+same iterate in double precision with FINUFFT at 1e-9.  Memory: the process's peak.
 """
 
 import argparse
@@ -79,9 +79,8 @@ def panels(args) -> None:
     provenance = {
         "dataset": f"Simulated radial, {n}^3, {case['coils']} coils",
         "revision": said["revision"],
-        "configuration": f"rank {case['rank']}, {case['iters']} CG steps, cpu",
-        "source": "paper/mrm/classical.py on bench_against_bart.py; BART "
-        + said["bart"],
+        "configuration": f"rank {case['rank']}, {case['iters']} steps, cpu",
+        "source": "classical.py on bench_against_bart.py; BART " + said["bart"],
         "scope": "simulation",
     }
     good = [k for k in ROWS if k in said["rows"]]
@@ -134,7 +133,7 @@ def panels(args) -> None:
 
 
 def tiles(folder, slices, good) -> list[dict]:
-    """Magnitudes of three and their differences from the exact iterate, on 1/100 scale."""
+    """Magnitudes of three and their errors, these at 1/100 of the scale."""
     import matplotlib
 
     matplotlib.use("Agg")

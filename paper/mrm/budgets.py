@@ -22,6 +22,12 @@ import ablation as ab
 
 SHARES = (1, 1 / 2, 1 / 4, 1 / 8, 1 / 16)
 CASES = ("lines3d", "subspace", "radial", "field")
+LABELS = {  # the storyboard's legend holds two dozen letters
+    "lines3d": "Cartesian 3-D",
+    "subspace": "Cartesian subspace",
+    "radial": "Radial subspace",
+    "field": "Radial, field map",
+}
 
 
 def run(args) -> None:
@@ -75,7 +81,7 @@ def panels(args) -> None:
                     points.append({"x": r["share"], "y": value(r, s), "status": "ok"})
                 else:
                     points.append({"status": r["status"], "reason": r["reason"]})
-            series.append({"label": ab.CASES[s["case"]][0], "points": points[::-1]})
+            series.append({"label": LABELS[s["case"]], "points": points[::-1]})
         return {
             "kind": "xy",
             "provenance": {
@@ -132,8 +138,8 @@ def figure(rows, to) -> None:
             if r["share"] is None:
                 ax.plot(at, r["median_ms"], "o", ms=8, mfc="none", color="#191919")
         ax.set_title(ab.CASES[s["case"]][0].replace(", ", ",\n"), fontsize=7.5)
-        ax.set_xlim(left=0)
-        ax.set_ylim(bottom=0)
+        ax.set_xlim(0, 1.12 * max(x))
+        ax.set_ylim(0, 1.12 * max(r["median_ms"] for r in good))
         ax.set_xlabel("Memory held (MiB)")
         ax.grid(color="#e4e4e4", lw=0.6)
         ax.spines[["top", "right"]].set_visible(False)

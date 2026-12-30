@@ -116,6 +116,8 @@ Each writes its rows, `panels.json` and a finished figure (PDF, PNG) into its ow
 | `delics_recon.py` | 6C, S8 | The raw scan: whitening, ROVir, alignment with the published volume, sensitivities, FISTA with a locally low rank prior. Its docstring lists what differs from the public pipeline. |
 | `validation.py` | S3A to S3C | The random encodings of the test suite on seeds of this figure's own; every seed stays in `rows.jsonl`. |
 | `noise.py` | 7A to 7C, S10A, S10B | Standard deviations by `mrlang.uncertainty` against 1,000 full runs. |
+| `solvers.py` | 4B, 4C, S6A to S6C | Five regularized problems by LSQR, LSMR, CG and the direct solver; the choice by rules and by timing, and what the timing costs. |
+| `budgets.py` | S5B, S5C | One `A^H A x` under memory budgets of 1 to 1/16 of its own working memory; the memory really held is reported, not the budget. |
 
 `delics_preview.py` now takes the public dictionary, which has an axis for B1 of length one.
 
