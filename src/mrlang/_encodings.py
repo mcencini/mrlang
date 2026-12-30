@@ -59,6 +59,11 @@ def Sense(  # noqa: N802
 ) -> LinearOperator:
     """Parallel-imaging encoding: image to every coil's k-space.
 
+    Keep weights created inside ``torch.inference_mode()`` fixed for the
+    lifetime of this operator and its derivatives. They have no version
+    counters. For in-place updates, create the weights outside inference
+    mode, even when running the operator inside it.
+
     Cartesian unless ``traj`` is given:
 
     =====================  ===============================================

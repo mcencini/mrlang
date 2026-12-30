@@ -1,7 +1,8 @@
 """Diagnose public coil normal reuse with and without tensor version counters.
 
 Run from the repo root with python -m bench.check_inference_normal.
-A stale result exits nonzero. This CPU diagnostic is independent of trials.
+A stale result exits nonzero, including the unsupported inference-map edits.
+This CPU diagnostic is independent of trials.
 """
 
 import itertools
@@ -35,6 +36,7 @@ def check(inference_maps, inference_build, inference_call):
         }
     return {
         "inference_maps": maps.is_inference(),
+        "supports_in_place_updates": not maps.is_inference(),
         "inference_build": inference_build,
         "inference_call": inference_call,
         "max_abs_error": errors,
