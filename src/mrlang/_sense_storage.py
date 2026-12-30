@@ -47,13 +47,17 @@ class _Fourier(NamedTuple):
         y = torch.fft.fftn(x, dim=self.axes, norm="ortho")
         return torch.fft.ifftn(y.mul_(self.keep), dim=self.axes, norm="ortho")
 
-    def grid(self):
+    def grid(self, *, missing=False):
         # Infer strides from the two support projections. Membership in
         # their product must hold for the entire mask, including holes.
         count = 1
         strides, starts = [], []
         for axis, n in enumerate(self.keep.shape):
-            line = self.keep.any(dim=1 - axis)
+            # For a missing grid, project the holes without constructing
+            # a second full mask. A row is complete iff it has no holes.
+            line = (
+                ~self.keep.all(dim=1 - axis) if missing else self.keep.any(dim=1 - axis)
+            )
             total = int(line.count_nonzero())
             if not total or n % total:
                 return None
@@ -68,7 +72,9 @@ class _Fourier(NamedTuple):
             starts.append(int(start[0]))
         r, s = strides
         i, j = starts
-        if not self.keep[i::r, j::s].all():
+        block = self.keep[i::r, j::s]
+        matches = not block.any() if missing else block.all()
+        if not matches:
             return None
         return r, s, i, j
 
@@ -131,7 +137,7 @@ class _Maps:
 
 
 def _fused_normal(packed, project):
-    """Use optional host entry points only on verified INT8 product masks."""
+    """Use optional host entry points only on verified INT8 grids or complements."""
     if packed.scales is None:
         return None
     shape = packed.mask.shape
@@ -140,9 +146,12 @@ def _fused_normal(packed, project):
         args = math.prod(shape), math.prod(shape[project.axis :]) // 2, project.sign
     elif isinstance(project, _Fourier):
         grid = project.grid()
-        if grid is None:
-            return None
         name = "mrlang_cpu_sense_int8_grid"
+        if grid is None:
+            grid = project.grid(missing=True)
+            if grid is None:
+                return None
+            name = "mrlang_cpu_sense_int8_missing"
         args = (*shape, *grid)
     else:
         return None

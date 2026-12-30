@@ -53,14 +53,16 @@ def test_admission_and_snapshot(accuracy, storage, size):
 
 
 @pytest.mark.parametrize("storage", ["int8", "fp16", "fp32"])
-@pytest.mark.parametrize("masked", [False, True, "grid"])
+@pytest.mark.parametrize("masked", [False, True, "grid", "missing"])
 def test_dense_replay(storage, masked):
     g = torch.Generator().manual_seed(254)
     maps = torch.randn((4, 5, 6), generator=g, dtype=torch.complex64)
     maps[0].zero_()
     mask = torch.rand((5, 6), generator=g) < 0.6
-    if masked == "grid":
+    if masked in ("grid", "missing"):
         mask = torch.arange(6) % 3 == 2
+        if masked == "missing":
+            mask = ~mask
     elif not masked:
         mask.fill_(True)
     a = mr.Sense(maps, mask=mask if masked else None)
@@ -209,12 +211,13 @@ def test_int8_pair_normal(axis, offset, n):
         for j in range(s)
     ],
 )
-def test_int8_grid_normal(r, s, i, j):
+@pytest.mark.parametrize("missing", [False, True])
+def test_int8_grid_normal(r, s, i, j, missing):
     mask = (torch.arange(3 * r)[:, None] % r == i) & (torch.arange(5 * s) % s == j)
-    check_normal(mask)
+    check_normal(~mask if missing else mask, missing=missing)
 
 
-def check_normal(mask):
+def check_normal(mask, *, missing=False):
     from mrlang import _sense_storage as mod
 
     g = torch.Generator().manual_seed(254)
@@ -225,6 +228,9 @@ def check_normal(mask):
     packed, _, _ = mod._pack(maps, mask, "int8")
     fold = mod._projector(mask)
     symbol = "pairs" if isinstance(fold, mod._Fold) else "grid"
+    if missing:
+        assert fold.grid() is None and fold.grid(missing=True) is not None
+        symbol = "missing"
     if not hasattr(mod.formula_library("cpu"), f"mrlang_cpu_sense_int8_{symbol}"):
         pytest.skip("rebuild CPU formula with INT8 regular mask support")
     fused = mod._fused_normal(packed, fold)
@@ -275,6 +281,8 @@ def test_grid_guard_and_missing_symbol(monkeypatch):
     packed, _, _ = mod._pack(maps, mask, "int8")
     grid = mod._projector(mask)
     assert grid.grid() == (2, 3, 1, 2)
+    complement = mod._projector(~mask)
+    assert complement.grid(missing=True) == (2, 3, 1, 2)
     hole = mask.clone()
     hole[1, 2] = False
     extra = mask.clone()
@@ -285,5 +293,7 @@ def test_grid_guard_and_missing_symbol(monkeypatch):
     too_many[::3, ::3] = True
     for invalid in (hole, extra, shifted, too_many):
         assert mod._projector(invalid).grid() is None
+        assert mod._projector(~invalid).grid(missing=True) is None
     monkeypatch.setattr(mod, "formula_library", lambda _: object())
     assert mod._fused_normal(packed, grid) is None
+    assert mod._fused_normal(packed, complement) is None

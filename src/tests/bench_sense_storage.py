@@ -13,14 +13,14 @@ import torch
 from test_precond import disc, smooth_maps
 
 
-def compare(path, pairs=False, grids=False):
+def compare(path, pairs=False, grids=False, missing=False):
     spec = importlib.util.spec_from_file_location("mrlang._old_storage", path)
     old = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = old
     spec.loader.exec_module(old)
     torch.set_num_threads(1)
-    if pairs or grids:
-        return compare_regular(old, grids)
+    if pairs or grids or missing:
+        return compare_regular(old, grids or missing, missing)
     n = 128
     maps = smooth_maps(8, n, n)
     row = torch.arange(n) % 2 == 1
@@ -81,7 +81,7 @@ def compare(path, pairs=False, grids=False):
             )
 
 
-def compare_regular(old, grids):
+def compare_regular(old, grids, missing):
     from mrlang._sense_storage import _fused_normal, _projector
 
     names = ("previous", "fused", "fp32")
@@ -97,6 +97,8 @@ def compare_regular(old, grids):
     )
     for n, r, s, i0, j0 in cases:
         mask = (torch.arange(n)[:, None] % r == i0) & (torch.arange(n) % s == j0)
+        if missing:
+            mask = ~mask
         a = mr.Sense(smooth_maps(8, n, n), mask=mask)
         b = a(disc(n))
         problem = mr.LeastSquares(a, b, 0.5)
@@ -188,5 +190,6 @@ if __name__ == "__main__":
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--int8-pairs", action="store_true")
     modes.add_argument("--int8-grids", action="store_true")
+    modes.add_argument("--int8-missing", action="store_true")
     args = parser.parse_args()
-    compare(args.baseline, args.int8_pairs, args.int8_grids)
+    compare(args.baseline, args.int8_pairs, args.int8_grids, args.int8_missing)
