@@ -63,6 +63,32 @@ def test_against_refits(monkeypatch):
     h = 1e-4
     expected = (refit(h) - refit(-h)) / (2 * h)
     torch.testing.assert_close(result.double(), expected, rtol=5e-5, atol=4e-6)
+    w = torch.randn(x.shape, generator=gen)
+    gy, gp, gl = m.stationary_vjp(y, x0, w, solution=x, lam=lam)
+    assert isinstance(gl, float)
+    data = (gy.conj() * dy).real.sum()
+    prior = (gp * dx0).sum()
+    torch.testing.assert_close(
+        (result * w).sum(), data + prior + gl * dlam, rtol=5e-5, atol=4e-6
+    )
+
+    # Refit along each input direction separately so signs or omitted
+    # terms in the pullback cannot cancel in a joint perturbation.
+    def loss(a=0.0, b=0.0, c=0.0):
+        p = _refit(
+            x, y.cdouble() + a * dy.cdouble(), x0.double() + b * dx0.double(), lam + c
+        )
+        return float((p * w.double()).sum())
+
+    assert float(data) == pytest.approx(
+        (loss(a=h) - loss(a=-h)) / (2 * h), rel=5e-5, abs=4e-6
+    )
+    assert float(prior) == pytest.approx(
+        (loss(b=h) - loss(b=-h)) / (2 * h), rel=5e-5, abs=4e-6
+    )
+    assert gl == pytest.approx((loss(c=h) - loss(c=-h)) / (2 * h), rel=5e-5, abs=4e-6)
+    with pytest.raises(RuntimeError, match="residual check"):
+        m.stationary_vjp(y, x0, w, solution=x, lam=lam, iters=1)
     with pytest.raises(RuntimeError, match="residual check"):
         m.stationary_jvp(y, x0, dy, solution=x, lam=lam, iters=1)
 
@@ -80,6 +106,19 @@ def test_quadratic_and_guards():
     gauss_newton = 2 * x * dy.mT.real / (4 * x.square() + 2)
     assert (result - gauss_newton).norm() > 0.05 * result.norm()
     assert not m.stationary_jvp(y, prior, dy * 0, solution=x, lam=2.0).any()
+
+    gy, gp, gl = m.stationary_vjp(y, prior, x * 0, solution=x, lam=2.0)
+    assert not gy.any() and not gp.any() and gl == 0.0
+    with pytest.raises(ValueError, match="shape"):
+        m.stationary_vjp(y, prior, x[:1], solution=x, lam=2.0)
+    with pytest.raises(RuntimeError, match="stationarity"):
+        m.stationary_vjp(y, x, x, solution=x, lam=2.0)
+    with pytest.raises(ValueError, match="iters"):
+        m.stationary_vjp(y, prior, x, solution=x, lam=2.0, iters=True)
+    with pytest.raises(ValueError, match="positive lam"):
+        m.stationary_vjp(y, prior, x, solution=x, lam=True)
+    with pytest.raises(ValueError, match="finite real"):
+        m.stationary_jvp(y, prior, dy, solution=x, lam=2.0, dlam=False)
 
     with pytest.raises(RuntimeError, match="stationarity"):
         m.stationary_jvp(y, x, dy, solution=x, lam=2.0)

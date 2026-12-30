@@ -243,6 +243,8 @@ along their current value and keep the prior and penalty fixed.
 ```python
 fit = mr.gauss_newton(model, data, x, lam=3.0, damping=0, iters=15)
 dx = model.stationary_jvp(data, x, data, solution=fit, lam=3.0)
+w = torch.ones_like(fit)
+gy, gx0, glam = model.stationary_vjp(data, x, w, solution=fit, lam=3.0)
 ```
 
 With `r = F(x) - y` at the candidate, the method solves
@@ -252,8 +254,13 @@ H v  = J.H(J(v)) + second_order(x, v).H(r) + λ v
 H dx = J.H(dy) + λ dx0 - dλ (x - x0)
 ```
 
-Pass optional changes as `dx0=` and `dlam=`. The derivation assumes the
-same stationary branch persists. CG reuses the native primal and
+Pass optional changes as `dx0=` and `dlam=`. For a real solution
+cotangent w, `stationary_vjp` solves `H v = w` once and returns
+`J(v)`, `λ v` and the Python scalar `⟨x0 - x, v⟩`. Pair the data
+cotangent with a perturbation using `(gy.conj() * dy).real.sum()`.
+
+The derivation assumes the same stationary branch persists.
+CG reuses the native primal and
 tangent equations, updating a private direction map before each
 synchronous product. No Jacobian or Hessian matrix is stored.
 
@@ -278,5 +285,5 @@ rule unchanged.
 
 `src/tests/test_stationary_signal.py` compares a complex signal fit
 with independent double-precision Newton refits in both directions
-and checks a scalar case where dropping residual curvature changes
-the sensitivity by more than five percent.
+for each cotangent. It also checks a scalar case where dropping
+residual curvature changes the sensitivity by more than five percent.

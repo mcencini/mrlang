@@ -39,21 +39,28 @@ def _lower_bound(hessian, x):
     return margin
 
 
-def response(formula, mixed, bound, y, x0, dy, lam, dx0, dlam, iters):
-    if not isinstance(iters, int) or iters < 1:
-        raise ValueError("iters must be positive")
+def response(
+    model, solution, y, x0, direction, lam, iters, *, adjoint=False, dx0=None, dlam=0.0
+):
+    if isinstance(iters, bool) or not isinstance(iters, int) or iters < 1:
+        raise ValueError("iters must be a positive integer")
     if (
-        not all(isinstance(v, int | float) and math.isfinite(v) for v in (lam, dlam))
+        not all(
+            not isinstance(v, bool) and isinstance(v, int | float) and math.isfinite(v)
+            for v in (lam, dlam)
+        )
         or lam <= 0
     ):
         raise ValueError("expected finite real scalars with positive lam")
+    mixed, bound, formula = model._second_order(solution, solution, None)
     x = mixed.x
     _check(x, x.shape, torch.float32)
     _check(x0, x.shape, x.dtype)
     if dx0 is not None:
         _check(dx0, x.shape, x.dtype)
     _check(y, mixed.oshape, torch.complex64)
-    _check(dy, y.shape, y.dtype)
+    target = x if adjoint else y
+    _check(direction, target.shape, target.dtype)
     residual = formula.signal(x) - y
     gradient = formula.adjoint(x, residual) + lam * (x - x0)
 
@@ -69,16 +76,35 @@ def response(formula, mixed, bound, y, x0, dy, lam, dx0, dlam, iters):
     if not (_norm(gradient) <= tol * margin * (1 + _norm(x))).all():
         raise RuntimeError("candidate failed the stationarity check")
 
-    rhs = formula.adjoint(x, dy.resolve_conj().resolve_neg()) - dlam * (x - x0)
+    if adjoint:
+        # H is symmetric under the real pairing, so the same checked
+        # response solve supplies every cotangent.
+        v = _solve(hessian, direction, iters, tol)
+        data = formula.product(x, v)
+        prior = lam * v
+        penalty = float(((x0.double() - x.double()) * v.double()).sum())
+        if not (
+            torch.isfinite(data).all()
+            and torch.isfinite(prior).all()
+            and math.isfinite(penalty)
+        ):
+            raise RuntimeError("nonfinite stationary cotangent")
+        return data, prior, penalty
+
+    rhs = formula.adjoint(x, direction.resolve_conj().resolve_neg()) - dlam * (x - x0)
     if dx0 is not None:
         rhs += lam * dx0
+    return _solve(hessian, rhs, iters, tol)
+
+
+def _solve(hessian, rhs, iters, tol):
     # Balance independent blocks so that a large response cannot hide
     # a stalled voxel in CG's global residual.
     scale = _norm(rhs)
     if not torch.isfinite(scale).all():
         raise RuntimeError("nonfinite sensitivity right hand side")
     if not scale.any():
-        return torch.zeros_like(x)
+        return torch.zeros_like(rhs)
     b = (rhs / scale.masked_fill(scale == 0, 1)).float()
     step = cg(hessian, b, iters=iters, check=1, tol=tol / 10)
     dx = (step * scale).float()

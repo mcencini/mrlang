@@ -227,8 +227,29 @@ class SignalModel(NonlinearOperator):
         """
         from ._signal_sensitivity import response
 
-        mixed, bound, primal = self._second_order(solution, solution, None)
-        return response(primal, mixed, bound, y, x0, dy, lam, dx0, dlam, iters)
+        return response(self, solution, y, x0, dy, lam, iters, dx0=dx0, dlam=dlam)
+
+    @torch.no_grad()
+    def stationary_vjp(
+        self,
+        y: torch.Tensor,
+        x0: torch.Tensor,
+        cotangent: torch.Tensor,
+        *,
+        solution: torch.Tensor,
+        lam: float,
+        iters: int = 50,
+    ) -> tuple[torch.Tensor, torch.Tensor, float]:
+        """Real adjoint of stationary_jvp with the same checks and scope.
+
+        Give a detached float32 cotangent shaped like the solution.
+        Returns cotangents for the complex data, real prior and scalar
+        penalty, in that order. The data pairing takes the real part
+        of the conjugate inner product.
+        """
+        from ._signal_sensitivity import response
+
+        return response(self, solution, y, x0, cotangent, lam, iters, adjoint=True)
 
     def _pulled(self, x: torch.Tensor, v: torch.Tensor) -> torch.Tensor | None:
         own = any(hasattr(self.model, n) for n in ("jacobian", "A_jvp", "A_vjp"))
