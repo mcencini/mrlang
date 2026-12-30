@@ -99,6 +99,7 @@ from ._sequences import FSE, MRF, EPGSequence, SequenceModel
 from ._shape import Convolve, Extract, Permute, Reshape, Roll
 from ._smooth import nmapg
 from ._solvers import admm, cg, fista, max_eig, soft_threshold, solver_plan
+from ._stencil import build_stencils, use_stencils
 from ._stream import memory, pin, release, reserve
 from ._torchop import TorchOp
 from ._transition import PulseShape
@@ -182,6 +183,8 @@ __all__ = [
     "cg_plan",
     "cg_steps",
     "elastic_equilibrium",
+    "build_stencils",
+    "use_stencils",
     "LeastSquares",
     "solve",
     "solve_many",
