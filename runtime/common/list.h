@@ -1563,8 +1563,10 @@ private:
       if (s.kind == SUM) {
         const std::vector<int> all = arrays(s.second, arrays(s.source));
         o.terms = int32_t(all.size());
-        for (std::size_t k = 0; k < all.size(); ++k)
+        for (std::size_t k = 0; k < all.size(); ++k) {
           o.in[k] = cell[all[k]];
+          o.last |= (last[all[k]] == int(i)) << k;
+        }
       }
       for (std::size_t k = 0; k < (s.kind == SUM ? 0 : s.source.size()); ++k)
         o.in[slot(s, int(k))] = cell[s.source[k].v];
