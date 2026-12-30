@@ -722,14 +722,32 @@ def stamp(f: Path) -> list[int]:
     return [s.st_size, s.st_mtime_ns]
 
 
-def loaded_libraries() -> dict:
-    """The libraries of mrlang that this process has open, by what the system says."""
-    maps = Path("/proc/self/maps")
+def place(f: Path) -> dict:
+    """The file itself, whatever its name: where the system keeps it."""
+    s = f.stat()
+    dev = f"{os.major(s.st_dev):02x}:{os.minor(s.st_dev):02x}"
+    return dict(device=dev, inode=s.st_ino, bytes=s.st_size, mtime_ns=s.st_mtime_ns)
+
+
+def mapped_libraries() -> dict:
+    """The libraries of mrlang that this process has open, by what the system says of
+    the pages: device and inode of what is mapped, beside the file of that name now."""
+    maps, out = Path("/proc/self/maps"), {}
     if not maps.exists():
-        return {}
-    named = {w[5] for w in (ln.split(maxsplit=5) for ln in maps.read_text().splitlines())
-             if len(w) > 5 and "_kernels/" in w[5]}  # fmt: skip
-    return {Path(n).name: stamp(Path(n)) if Path(n).exists() else None for n in sorted(named)}
+        return out
+    for line in maps.read_text().splitlines():
+        w = line.split(maxsplit=5)
+        if len(w) < 6 or "_kernels/" not in w[5]:
+            continue
+        f = Path(w[5].removesuffix(" (deleted)"))
+        here = place(f) if f.exists() else {}
+        same = w[5] == str(f) and here.get("inode") == int(w[4])
+        out[f.name] = here | dict(device=w[3], inode=int(w[4]), is_the_file=same)
+    return dict(sorted(out.items()))
+
+
+def loaded_libraries(mapped: dict) -> dict:
+    return {n: [v["bytes"], v["mtime_ns"]] if "bytes" in v else None for n, v in mapped.items()}
 
 
 def signature(ran: list[dict]) -> list[tuple]:
@@ -1304,7 +1322,8 @@ class Row:
         row["inputs_unchanged"] = all(torch.equal(u, v.cpu()) for u, v in once.there)
         self._judged_by_itself()
         row["lie_at"] = dict(C=lying(op), ways=lying(b["op"]))
-        row["libraries_loaded"] = loaded_libraries()
+        row["libraries_mapped"] = mapped_libraries()
+        row["libraries_loaded"] = loaded_libraries(row["libraries_mapped"])
         # All that a public call and its evidence needed, without the routes by their names.
         row["named_s"] = named
         row["scored_elapsed_s"] = time.perf_counter() - began - named
@@ -1393,6 +1412,8 @@ class Row:
             op._kept.clear()
             want = a["by_hand"](x)
         out["error"], out["max_abs"], out["worst"] = self.distance(y, want)
+        out["libraries_mapped"] = mapped_libraries()
+        out["libraries_loaded"] = loaded_libraries(out["libraries_mapped"])
         faulthandler.cancel_dump_traceback_later()
         return out | told
 
@@ -1862,6 +1883,7 @@ def about(args, manifest: dict) -> dict:
         threads=torch.get_num_threads(),
         libraries_sha256={f.name: sha(f) for f in files},
         libraries_stamp={f.name: stamp(f) for f in files},
+        libraries_place={f.name: place(f) for f in files},
         library_bytes=sum(f.stat().st_size for f in files),
         tolerance=st.CLOSE,
         rounds=ROUNDS,
@@ -2215,6 +2237,12 @@ def main() -> None:
                 f.write(json.dumps(finite(row), allow_nan=False) + "\n")
             other = f"  ANOTHER: {row['touched']}" if row["contaminated"] else ""
             print(f"{said(row)}{other}  [{row['process_s']:.0f} s]", flush=True)
+    # The hashes once more, behind the last row: nothing was exchanged in between.
+    then = json.loads(beside.read_text())
+    then["libraries_sha256_after"] = {f.name: sha(f) for f in sorted(Path("src").rglob("*.so"))}
+    beside.write_text(json.dumps(then, indent=1))
+    if then["libraries_sha256_after"] != then["libraries_sha256"]:
+        print("THE LIBRARIES CHANGED DURING THE RUN")
     print(f"{time.time() - whole:.0f} s")
 
 
