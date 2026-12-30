@@ -1,0 +1,114 @@
+alone, 07:58:06, load 1.21
+base591: 192 volume 25% A: first 1138 ms, 982 MiB; second 27.84, later 27.46 ms, 920 MiB; by the kernels 27.48 ms, 920 MiB, off 0.0e+00; None
+base591: 192 volume 25% AH: first 135 ms, 540 MiB; second 27.46, later 27.43 ms, 596 MiB; by the kernels 27.45 ms, 596 MiB, off 0.0e+00; None
+base591: 192 volume 25% N: first 630 ms, 224 MiB; second 35.65, later 35.61 ms, 204 MiB; by the kernels 35.51 ms, 204 MiB, off 0.0e+00; None
+m685: 192 volume 25% A: first 1507 ms, 1038 MiB; second 27.71, later 27.54 ms, 918 MiB; by the kernels 27.54 ms, 918 MiB, off 0.0e+00; {'A, planes None, lines of 14 bits': [('kernels', 59201152)]}
+m685: 192 volume 25% AH: first 381 ms, 704 MiB; second 28.95, later 28.80 ms, 594 MiB; by the kernels 27.53 ms, 594 MiB, off 4.0e-07; {'A, planes None, lines of 14 bits': [('kernels', 59201152)], 'AH, planes None, lines of 14 bits': [('given: 3d 8*[<line1(1|0) line0(0|1)] / launches 1', 59201152)]}
+m685: 192 volume 25% N: first 677 ms, 224 MiB; second 35.83, later 35.75 ms, 202 MiB; by the kernels 35.80 ms, 202 MiB, off 0.0e+00; {'A, planes None, lines of 14 bits': [('kernels', 59201152)], 'AH, planes None, lines of 14 bits': [('given: 3d 8*[<line1(1|0) line0(0|1)] / launches 1', 59201152)]}
+base591: 192 volume 3% A: first 1134 ms, 170 MiB; second 20.89, later 20.20 ms, 162 MiB; by the kernels 20.26 ms, 162 MiB, off 0.0e+00; None
+base591: 192 volume 3% AH: first 111 ms, 160 MiB; second 23.48, later 23.40 ms, 216 MiB; by the kernels 23.40 ms, 216 MiB, off 0.0e+00; None
+base591: 192 volume 3% N: first 626 ms, 224 MiB; second 35.75, later 35.64 ms, 204 MiB; by the kernels 35.65 ms, 204 MiB, off 0.0e+00; None
+m685: 192 volume 3% A: first 1560 ms, 232 MiB; second 20.46, later 20.27 ms, 160 MiB; by the kernels 20.31 ms, 160 MiB, off 0.0e+00; {'A, planes None, lines of 11 bits': [('kernels', 59039168)]}
+m685: 192 volume 3% AH: first 390 ms, 230 MiB; second 23.53, later 23.41 ms, 226 MiB; by the kernels 23.41 ms, 214 MiB, off 0.0e+00; {'A, planes None, lines of 11 bits': [('kernels', 59039168)], 'AH, planes None, lines of 11 bits': [('kernels', 59039168)]}
+m685: 192 volume 3% N: first 677 ms, 224 MiB; second 36.02, later 35.94 ms, 202 MiB; by the kernels 35.92 ms, 202 MiB, off 0.0e+00; {'A, planes None, lines of 11 bits': [('kernels', 59039168)], 'AH, planes None, lines of 11 bits': [('kernels', 59039168)]}
+base591: 192 slab 25% A: first 1124 ms, 182 MiB; second 5.10, later 4.71 ms, 174 MiB; by the kernels 4.72 ms, 174 MiB, off 0.0e+00; None
+base591: 192 slab 25% AH: first 78 ms, 90 MiB; second 5.47, later 5.34 ms, 124 MiB; by the kernels 5.34 ms, 124 MiB, off 0.0e+00; None
+base591: 192 slab 25% N: first 10 ms, 40 MiB; second 8.29, later 8.19 ms, 76 MiB; by the kernels 8.19 ms, 76 MiB, off 0.0e+00; None
+m685: 192 slab 25% A: first 1380 ms, 204 MiB; second 4.97, later 4.71 ms, 172 MiB; by the kernels 4.74 ms, 172 MiB, off 0.0e+00; {'A, planes 30, lines of 11 bits': [('kernels', 68157440)]}
+m685: 192 slab 25% AH: first 295 ms, 126 MiB; second 5.68, later 5.54 ms, 86 MiB; by the kernels 5.36 ms, 122 MiB, off 3.7e-07; {'A, planes 30, lines of 11 bits': [('kernels', 68157440)], 'AH, planes 30, lines of 11 bits': [('given: 2d 256*[<line1(1|1)] / launches 32', 2097152)]}
+m685: 192 slab 25% N: first 502 ms, 60 MiB; second 8.32, later 8.21 ms, 74 MiB; by the kernels 8.22 ms, 74 MiB, off 0.0e+00; {'A, planes 30, lines of 11 bits': [('kernels', 68157440)], 'AH, planes 30, lines of 11 bits': [('given: 2d 256*[<line1(1|1)] / launches 32', 2097152)], 'N, planes 30, lines of 11 bits': [('kernels', 60342272)]}
+base591: 192 slab 3% A: first 1127 ms, 76 MiB; second 3.01, later 2.74 ms, 65 MiB; by the kernels 2.77 ms, 65 MiB, off 0.0e+00; None
+base591: 192 slab 3% AH: first 16 ms, 22 MiB; second 3.84, later 3.60 ms, 74 MiB; by the kernels 3.60 ms, 74 MiB, off 0.0e+00; None
+base591: 192 slab 3% N: first 7 ms, 24 MiB; second 5.85, later 5.80 ms, 70 MiB; by the kernels 5.90 ms, 70 MiB, off 0.0e+00; None
+m685: 192 slab 3% A: first 1413 ms, 86 MiB; second 2.97, later 2.76 ms, 63 MiB; by the kernels 2.81 ms, 63 MiB, off 0.0e+00; {'A, planes 30, lines of 8 bits': [('kernels', 68157440)]}
+m685: 192 slab 3% AH: first 325 ms, 40 MiB; second 4.24, later 3.83 ms, 26 MiB; by the kernels 3.65 ms, 72 MiB, off 3.6e-07; {'A, planes 30, lines of 8 bits': [('kernels', 68157440)], 'AH, planes 30, lines of 8 bits': [('given: 2d 256*[<line1(1|1)] / launches 32', 11534336)]}
+m685: 192 slab 3% N: first 394 ms, 50 MiB; second 5.93, later 5.86 ms, 68 MiB; by the kernels 5.86 ms, 68 MiB, off 0.0e+00; {'A, planes 30, lines of 8 bits': [('kernels', 68157440)], 'AH, planes 30, lines of 8 bits': [('given: 2d 256*[<line1(1|1)] / launches 32', 11534336)], 'N, planes 30, lines of 8 bits': [('kernels', 60314624)]}
+base591: 256 volume 25% A: first 1167 ms, 2314 MiB; second 61.68, later 61.27 ms, 2178 MiB; by the kernels 61.29 ms, 2178 MiB, off 0.0e+00; None
+base591: 256 volume 25% AH: first 196 ms, 1280 MiB; second 60.54, later 60.50 ms, 1410 MiB; by the kernels 60.50 ms, 1410 MiB, off 0.0e+00; None
+base591: 256 volume 25% N: first 1264 ms, 528 MiB; second 83.45, later 83.32 ms, 516 MiB; by the kernels 82.71 ms, 516 MiB, off 0.0e+00; None
+m685: 256 volume 25% A: first 1716 ms, 2446 MiB; second 63.23, later 63.35 ms, 2176 MiB; by the kernels 61.56 ms, 2176 MiB, off 2.2e-07; {'A, planes None, lines of 15 bits': [('given: 3d 8*[line0(1|0) line1>(0|1)] / launches 1', 137169024)]}
+m685: 256 volume 25% AH: first 640 ms, 1668 MiB; second 60.71, later 60.59 ms, 1408 MiB; by the kernels 60.72 ms, 1408 MiB, off 3.9e-07; {'A, planes None, lines of 15 bits': [('given: 3d 8*[line0(1|0) line1>(0|1)] / launches 1', 137169024)], 'AH, planes None, lines of 15 bits': [('given: 3d 8*[<line1(1|0) line0(0|1)] / launches 1', 137169024)]}
+m685: 256 volume 25% N: first 1341 ms, 530 MiB; second 96.75, later 83.77 ms, 514 MiB; by the kernels 83.53 ms, 514 MiB, off 0.0e+00; {'A, planes None, lines of 15 bits': [('given: 3d 8*[line0(1|0) line1>(0|1)] / launches 1', 137169024)], 'AH, planes None, lines of 15 bits': [('given: 3d 8*[<line1(1|0) line0(0|1)] / launches 1', 137169024)]}
+base591: 256 volume 3% A: first 1150 ms, 390 MiB; second 44.74, later 44.21 ms, 381 MiB; by the kernels 44.24 ms, 381 MiB, off 0.0e+00; None
+base591: 256 volume 3% AH: first 192 ms, 647 MiB; second 52.67, later 51.37 ms, 509 MiB; by the kernels 51.37 ms, 509 MiB, off 0.0e+00; None
+base591: 256 volume 3% N: first 1255 ms, 530 MiB; second 83.66, later 83.47 ms, 516 MiB; by the kernels 82.98 ms, 516 MiB, off 0.0e+00; None
+m685: 256 volume 3% A: first 1660 ms, 544 MiB; second 44.44, later 44.36 ms, 379 MiB; by the kernels 44.35 ms, 379 MiB, off 0.0e+00; {'A, planes None, lines of 11 bits': [('kernels', 136880704)]}
+m685: 256 volume 3% AH: first 558 ms, 542 MiB; second 52.02, later 51.90 ms, 507 MiB; by the kernels 51.55 ms, 507 MiB, off 3.8e-07; {'A, planes None, lines of 11 bits': [('kernels', 136880704)], 'AH, planes None, lines of 11 bits': [('given: 3d 8*[<line1(1|0) line0(0|1)] / launches 1', 136880704)]}
+m685: 256 volume 3% N: first 1324 ms, 530 MiB; second 83.12, later 83.19 ms, 514 MiB; by the kernels 83.26 ms, 514 MiB, off 0.0e+00; {'A, planes None, lines of 11 bits': [('kernels', 136880704)], 'AH, planes None, lines of 11 bits': [('given: 3d 8*[<line1(1|0) line0(0|1)] / launches 1', 136880704)]}
+base591: 256 slab 25% A: first 1126 ms, 330 MiB; second 8.18, later 7.78 ms, 306 MiB; by the kernels 7.82 ms, 306 MiB, off 0.0e+00; None
+base591: 256 slab 25% AH: first 87 ms, 154 MiB; second 9.24, later 9.23 ms, 218 MiB; by the kernels 9.22 ms, 218 MiB, off 0.0e+00; None
+base591: 256 slab 25% N: first 18 ms, 64 MiB; second 14.28, later 14.06 ms, 130 MiB; by the kernels 14.08 ms, 130 MiB, off 0.0e+00; None
+m685: 256 slab 25% A: first 1484 ms, 515 MiB; second 8.06, later 7.82 ms, 304 MiB; by the kernels 7.87 ms, 304 MiB, off 0.0e+00; {'A, planes 30, lines of 11 bits': [('kernels', 69308032)]}
+m685: 256 slab 25% AH: first 340 ms, 198 MiB; second 9.55, later 9.41 ms, 152 MiB; by the kernels 9.26 ms, 216 MiB, off 0.0e+00; {'A, planes 30, lines of 11 bits': [('kernels', 69308032)], 'AH, planes 30, lines of 11 bits': [('given: 2d 256*[<line1(1|1)] / launches 32', 2097152)]}
+m685: 256 slab 25% N: first 603 ms, 82 MiB; second 14.19, later 14.13 ms, 128 MiB; by the kernels 14.12 ms, 128 MiB, off 0.0e+00; {'A, planes 30, lines of 11 bits': [('kernels', 69308032)], 'AH, planes 30, lines of 11 bits': [('given: 2d 256*[<line1(1|1)] / launches 32', 2097152)], 'N, planes 30, lines of 11 bits': [('kernels', 85036672)]}
+base591: 256 slab 3% A: first 1123 ms, 84 MiB; second 4.84, later 4.40 ms, 74 MiB; by the kernels 4.43 ms, 74 MiB, off 0.0e+00; None
+base591: 256 slab 3% AH: first 16 ms, 50 MiB; second 6.38, later 6.19 ms, 90 MiB; by the kernels 6.20 ms, 90 MiB, off 0.0e+00; None
+base591: 256 slab 3% N: first 11 ms, 48 MiB; second 10.42, later 10.22 ms, 94 MiB; by the kernels 10.24 ms, 94 MiB, off 0.0e+00; None
+m685: 256 slab 3% A: first 1468 ms, 134 MiB; second 4.71, later 4.44 ms, 72 MiB; by the kernels 4.47 ms, 72 MiB, off 0.0e+00; {'A, planes 30, lines of 8 bits': [('kernels', 69206016)]}
+m685: 256 slab 3% AH: first 339 ms, 68 MiB; second 6.19, later 5.99 ms, 46 MiB; by the kernels 6.25 ms, 88 MiB, off 0.0e+00; {'A, planes 30, lines of 8 bits': [('kernels', 69206016)], 'AH, planes 30, lines of 8 bits': [('given: 2d 256*[<line1(1|1)] / launches 32', 18874368)]}
+m685: 256 slab 3% N: first 428 ms, 72 MiB; second 10.40, later 10.31 ms, 90 MiB; by the kernels 10.33 ms, 90 MiB, off 0.0e+00; {'A, planes 30, lines of 8 bits': [('kernels', 69206016)], 'AH, planes 30, lines of 8 bits': [('given: 2d 256*[<line1(1|1)] / launches 32', 18874368)], 'N, planes 30, lines of 8 bits': [('kernels', 53841920)]}
+m685: 192 volume 25% A: first 1525 ms, 1038 MiB; second 27.75, later 27.55 ms, 918 MiB; by the kernels 27.65 ms, 918 MiB, off 0.0e+00; {'A, planes None, lines of 14 bits': [('kernels', 59201152)]}
+m685: 192 volume 25% AH: first 395 ms, 704 MiB; second 28.97, later 28.83 ms, 594 MiB; by the kernels 27.53 ms, 594 MiB, off 4.0e-07; {'A, planes None, lines of 14 bits': [('kernels', 59201152)], 'AH, planes None, lines of 14 bits': [('given: 3d 8*[<line1(1|0) line0(0|1)] / launches 1', 59201152)]}
+m685: 192 volume 25% N: first 676 ms, 224 MiB; second 35.76, later 35.71 ms, 202 MiB; by the kernels 35.77 ms, 202 MiB, off 0.0e+00; {'A, planes None, lines of 14 bits': [('kernels', 59201152)], 'AH, planes None, lines of 14 bits': [('given: 3d 8*[<line1(1|0) line0(0|1)] / launches 1', 59201152)]}
+base591: 192 volume 25% A: first 1136 ms, 982 MiB; second 27.96, later 27.55 ms, 920 MiB; by the kernels 27.50 ms, 920 MiB, off 0.0e+00; None
+base591: 192 volume 25% AH: first 133 ms, 540 MiB; second 27.50, later 27.46 ms, 596 MiB; by the kernels 27.49 ms, 596 MiB, off 0.0e+00; None
+base591: 192 volume 25% N: first 633 ms, 224 MiB; second 35.73, later 35.66 ms, 204 MiB; by the kernels 35.56 ms, 204 MiB, off 0.0e+00; None
+m685: 192 volume 3% A: first 1572 ms, 373 MiB; second 20.45, later 20.26 ms, 160 MiB; by the kernels 20.28 ms, 160 MiB, off 0.0e+00; {'A, planes None, lines of 11 bits': [('kernels', 59039168)]}
+m685: 192 volume 3% AH: first 390 ms, 230 MiB; second 23.54, later 23.41 ms, 214 MiB; by the kernels 23.41 ms, 214 MiB, off 0.0e+00; {'A, planes None, lines of 11 bits': [('kernels', 59039168)], 'AH, planes None, lines of 11 bits': [('kernels', 59039168)]}
+m685: 192 volume 3% N: first 674 ms, 224 MiB; second 35.80, later 35.78 ms, 202 MiB; by the kernels 35.77 ms, 202 MiB, off 0.0e+00; {'A, planes None, lines of 11 bits': [('kernels', 59039168)], 'AH, planes None, lines of 11 bits': [('kernels', 59039168)]}
+base591: 192 volume 3% A: first 1133 ms, 170 MiB; second 20.87, later 20.19 ms, 162 MiB; by the kernels 20.20 ms, 162 MiB, off 0.0e+00; None
+base591: 192 volume 3% AH: first 111 ms, 160 MiB; second 23.49, later 23.40 ms, 216 MiB; by the kernels 23.40 ms, 216 MiB, off 0.0e+00; None
+base591: 192 volume 3% N: first 626 ms, 224 MiB; second 35.83, later 35.84 ms, 204 MiB; by the kernels 35.84 ms, 204 MiB, off 0.0e+00; None
+m685: 192 slab 25% A: first 1384 ms, 204 MiB; second 4.97, later 4.71 ms, 172 MiB; by the kernels 4.73 ms, 172 MiB, off 0.0e+00; {'A, planes 30, lines of 11 bits': [('kernels', 68157440)]}
+m685: 192 slab 25% AH: first 296 ms, 126 MiB; second 5.69, later 5.54 ms, 86 MiB; by the kernels 5.36 ms, 122 MiB, off 3.7e-07; {'A, planes 30, lines of 11 bits': [('kernels', 68157440)], 'AH, planes 30, lines of 11 bits': [('given: 2d 256*[<line1(1|1)] / launches 32', 2097152)]}
+m685: 192 slab 25% N: first 564 ms, 319 MiB; second 8.37, later 8.23 ms, 74 MiB; by the kernels 8.23 ms, 74 MiB, off 0.0e+00; {'A, planes 30, lines of 11 bits': [('kernels', 68157440)], 'AH, planes 30, lines of 11 bits': [('given: 2d 256*[<line1(1|1)] / launches 32', 2097152)], 'N, planes 30, lines of 11 bits': [('kernels', 60342272)]}
+base591: 192 slab 25% A: first 1128 ms, 182 MiB; second 5.11, later 4.70 ms, 174 MiB; by the kernels 4.73 ms, 174 MiB, off 0.0e+00; None
+base591: 192 slab 25% AH: first 78 ms, 90 MiB; second 5.47, later 5.35 ms, 124 MiB; by the kernels 5.33 ms, 124 MiB, off 0.0e+00; None
+base591: 192 slab 25% N: first 10 ms, 40 MiB; second 8.32, later 8.19 ms, 76 MiB; by the kernels 8.19 ms, 76 MiB, off 0.0e+00; None
+m685: 192 slab 3% A: first 1425 ms, 287 MiB; second 2.97, later 2.78 ms, 63 MiB; by the kernels 2.81 ms, 63 MiB, off 0.0e+00; {'A, planes 30, lines of 8 bits': [('kernels', 68157440)]}
+m685: 192 slab 3% AH: first 323 ms, 40 MiB; second 4.15, later 3.82 ms, 26 MiB; by the kernels 3.65 ms, 72 MiB, off 3.6e-07; {'A, planes 30, lines of 8 bits': [('kernels', 68157440)], 'AH, planes 30, lines of 8 bits': [('given: 2d 256*[<line1(1|1)] / launches 32', 11534336)]}
+m685: 192 slab 3% N: first 394 ms, 50 MiB; second 5.94, later 5.86 ms, 68 MiB; by the kernels 5.85 ms, 68 MiB, off 0.0e+00; {'A, planes 30, lines of 8 bits': [('kernels', 68157440)], 'AH, planes 30, lines of 8 bits': [('given: 2d 256*[<line1(1|1)] / launches 32', 11534336)], 'N, planes 30, lines of 8 bits': [('kernels', 60314624)]}
+base591: 192 slab 3% A: first 1128 ms, 76 MiB; second 3.02, later 2.75 ms, 65 MiB; by the kernels 2.78 ms, 65 MiB, off 0.0e+00; None
+base591: 192 slab 3% AH: first 16 ms, 22 MiB; second 3.81, later 3.60 ms, 74 MiB; by the kernels 3.61 ms, 74 MiB, off 0.0e+00; None
+base591: 192 slab 3% N: first 8 ms, 24 MiB; second 5.86, later 5.81 ms, 70 MiB; by the kernels 5.80 ms, 70 MiB, off 0.0e+00; None
+m685: 256 volume 25% A: first 1719 ms, 2446 MiB; second 63.24, later 63.19 ms, 2176 MiB; by the kernels 61.58 ms, 2176 MiB, off 2.2e-07; {'A, planes None, lines of 15 bits': [('given: 3d 8*[line0(1|0) line1>(0|1)] / launches 1', 137169024)]}
+m685: 256 volume 25% AH: first 640 ms, 1668 MiB; second 60.73, later 60.60 ms, 1408 MiB; by the kernels 60.71 ms, 1408 MiB, off 3.9e-07; {'A, planes None, lines of 15 bits': [('given: 3d 8*[line0(1|0) line1>(0|1)] / launches 1', 137169024)], 'AH, planes None, lines of 15 bits': [('given: 3d 8*[<line1(1|0) line0(0|1)] / launches 1', 137169024)]}
+m685: 256 volume 25% N: first 1366 ms, 530 MiB; second 83.86, later 83.70 ms, 514 MiB; by the kernels 83.21 ms, 514 MiB, off 0.0e+00; {'A, planes None, lines of 15 bits': [('given: 3d 8*[line0(1|0) line1>(0|1)] / launches 1', 137169024)], 'AH, planes None, lines of 15 bits': [('given: 3d 8*[<line1(1|0) line0(0|1)] / launches 1', 137169024)]}
+base591: 256 volume 25% A: first 1166 ms, 2314 MiB; second 61.54, later 61.21 ms, 2178 MiB; by the kernels 61.33 ms, 2178 MiB, off 0.0e+00; None
+base591: 256 volume 25% AH: first 195 ms, 1280 MiB; second 60.54, later 60.51 ms, 1410 MiB; by the kernels 60.55 ms, 1410 MiB, off 0.0e+00; None
+base591: 256 volume 25% N: first 1268 ms, 528 MiB; second 82.91, later 82.94 ms, 516 MiB; by the kernels 83.06 ms, 516 MiB, off 0.0e+00; None
+m685: 256 volume 3% A: first 1676 ms, 558 MiB; second 44.44, later 44.38 ms, 379 MiB; by the kernels 44.38 ms, 379 MiB, off 0.0e+00; {'A, planes None, lines of 11 bits': [('kernels', 136880704)]}
+m685: 256 volume 3% AH: first 569 ms, 542 MiB; second 52.07, later 51.92 ms, 507 MiB; by the kernels 51.55 ms, 507 MiB, off 3.8e-07; {'A, planes None, lines of 11 bits': [('kernels', 136880704)], 'AH, planes None, lines of 11 bits': [('given: 3d 8*[<line1(1|0) line0(0|1)] / launches 1', 136880704)]}
+m685: 256 volume 3% N: first 1326 ms, 530 MiB; second 83.14, later 83.13 ms, 514 MiB; by the kernels 83.25 ms, 514 MiB, off 0.0e+00; {'A, planes None, lines of 11 bits': [('kernels', 136880704)], 'AH, planes None, lines of 11 bits': [('given: 3d 8*[<line1(1|0) line0(0|1)] / launches 1', 136880704)]}
+base591: 256 volume 3% A: first 1156 ms, 390 MiB; second 44.70, later 44.15 ms, 381 MiB; by the kernels 44.21 ms, 381 MiB, off 0.0e+00; None
+base591: 256 volume 3% AH: first 132 ms, 380 MiB; second 51.40, later 51.34 ms, 509 MiB; by the kernels 51.36 ms, 509 MiB, off 0.0e+00; None
+base591: 256 volume 3% N: first 1254 ms, 530 MiB; second 83.30, later 83.35 ms, 516 MiB; by the kernels 83.30 ms, 517 MiB, off 0.0e+00; None
+m685: 256 slab 25% A: first 1404 ms, 348 MiB; second 8.01, later 7.83 ms, 304 MiB; by the kernels 7.87 ms, 304 MiB, off 0.0e+00; {'A, planes 30, lines of 11 bits': [('kernels', 69308032)]}
+m685: 256 slab 25% AH: first 339 ms, 198 MiB; second 9.55, later 9.40 ms, 152 MiB; by the kernels 9.26 ms, 216 MiB, off 0.0e+00; {'A, planes 30, lines of 11 bits': [('kernels', 69308032)], 'AH, planes 30, lines of 11 bits': [('given: 2d 256*[<line1(1|1)] / launches 32', 2097152)]}
+m685: 256 slab 25% N: first 604 ms, 82 MiB; second 14.22, later 14.13 ms, 128 MiB; by the kernels 14.13 ms, 128 MiB, off 0.0e+00; {'A, planes 30, lines of 11 bits': [('kernels', 69308032)], 'AH, planes 30, lines of 11 bits': [('given: 2d 256*[<line1(1|1)] / launches 32', 2097152)], 'N, planes 30, lines of 11 bits': [('kernels', 85036672)]}
+base591: 256 slab 25% A: first 1127 ms, 330 MiB; second 8.15, later 7.78 ms, 306 MiB; by the kernels 7.82 ms, 306 MiB, off 0.0e+00; None
+base591: 256 slab 25% AH: first 86 ms, 154 MiB; second 9.28, later 9.24 ms, 218 MiB; by the kernels 9.22 ms, 218 MiB, off 0.0e+00; None
+base591: 256 slab 25% N: first 18 ms, 64 MiB; second 14.45, later 14.11 ms, 130 MiB; by the kernels 14.07 ms, 130 MiB, off 0.0e+00; None
+m685: 256 slab 3% A: first 1466 ms, 134 MiB; second 4.68, later 4.44 ms, 72 MiB; by the kernels 4.47 ms, 72 MiB, off 0.0e+00; {'A, planes 30, lines of 8 bits': [('kernels', 69206016)]}
+m685: 256 slab 3% AH: first 388 ms, 320 MiB; second 6.20, later 5.98 ms, 46 MiB; by the kernels 6.26 ms, 88 MiB, off 0.0e+00; {'A, planes 30, lines of 8 bits': [('kernels', 69206016)], 'AH, planes 30, lines of 8 bits': [('given: 2d 256*[<line1(1|1)] / launches 32', 18874368)]}
+m685: 256 slab 3% N: first 427 ms, 72 MiB; second 10.39, later 10.32 ms, 90 MiB; by the kernels 10.31 ms, 90 MiB, off 0.0e+00; {'A, planes 30, lines of 8 bits': [('kernels', 69206016)], 'AH, planes 30, lines of 8 bits': [('given: 2d 256*[<line1(1|1)] / launches 32', 18874368)], 'N, planes 30, lines of 8 bits': [('kernels', 53841920)]}
+base591: 256 slab 3% A: first 1121 ms, 84 MiB; second 4.83, later 4.40 ms, 74 MiB; by the kernels 4.71 ms, 74 MiB, off 0.0e+00; None
+base591: 256 slab 3% AH: first 16 ms, 50 MiB; second 6.36, later 6.19 ms, 90 MiB; by the kernels 6.20 ms, 90 MiB, off 0.0e+00; None
+base591: 256 slab 3% N: first 12 ms, 48 MiB; second 10.42, later 10.21 ms, 94 MiB; by the kernels 10.23 ms, 94 MiB, off 0.0e+00; None
+main 6e4cbfe2 against f241fca6, m685-192-slab-0.03-1 {'A': '0.0e+00', 'AH': '3.6e-07', 'N': '0.0e+00'} 
+main 6e4cbfe2 against f241fca6, m685-192-slab-0.03-2 {'A': '0.0e+00', 'AH': '3.6e-07', 'N': '0.0e+00'} 
+main 6e4cbfe2 against f241fca6, m685-192-slab-0.25-1 {'A': '0.0e+00', 'AH': '3.7e-07', 'N': '0.0e+00'} 
+main 6e4cbfe2 against f241fca6, m685-192-slab-0.25-2 {'A': '0.0e+00', 'AH': '3.7e-07', 'N': '0.0e+00'} 
+main 6e4cbfe2 against f241fca6, m685-192-volume-0.03-1 {'A': '0.0e+00', 'AH': '0.0e+00', 'N': '0.0e+00'} 
+main 6e4cbfe2 against f241fca6, m685-192-volume-0.03-2 {'A': '0.0e+00', 'AH': '0.0e+00', 'N': '0.0e+00'} 
+main 6e4cbfe2 against f241fca6, m685-192-volume-0.25-1 {'A': '0.0e+00', 'AH': '4.0e-07', 'N': '0.0e+00'} 
+main 6e4cbfe2 against f241fca6, m685-192-volume-0.25-2 {'A': '0.0e+00', 'AH': '4.0e-07', 'N': '0.0e+00'} 
+main 6e4cbfe2 against f241fca6, m685-256-slab-0.03-1 {'A': '0.0e+00', 'AH': '0.0e+00', 'N': '0.0e+00'} 
+main 6e4cbfe2 against f241fca6, m685-256-slab-0.03-2 {'A': '0.0e+00', 'AH': '0.0e+00', 'N': '0.0e+00'} 
+main 6e4cbfe2 against f241fca6, m685-256-slab-0.25-1 {'A': '0.0e+00', 'AH': '0.0e+00', 'N': '0.0e+00'} 
+main 6e4cbfe2 against f241fca6, m685-256-slab-0.25-2 {'A': '0.0e+00', 'AH': '0.0e+00', 'N': '0.0e+00'} 
+main 6e4cbfe2 against f241fca6, m685-256-volume-0.03-1 {'A': '0.0e+00', 'AH': '3.8e-07', 'N': '0.0e+00'} 
+main 6e4cbfe2 against f241fca6, m685-256-volume-0.03-2 {'A': '0.0e+00', 'AH': '3.8e-07', 'N': '0.0e+00'} 
+main 6e4cbfe2 against f241fca6, m685-256-volume-0.25-1 {'A': '2.2e-07', 'AH': '3.9e-07', 'N': '0.0e+00'} 
+main 6e4cbfe2 against f241fca6, m685-256-volume-0.25-2 {'A': '2.2e-07', 'AH': '3.9e-07', 'N': '0.0e+00'} 
+end 08:04:08, load 1.29
