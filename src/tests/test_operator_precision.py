@@ -559,14 +559,10 @@ def test_deferred_overflow_keeps_coefficient_cap():
         torch.ones(1, dtype=torch.float32),
     )
     assert weights[1].bfloat16().isinf().all()
-    groups = [
-        precision._group(mr.Diagonal(w), w, i) for i, w in enumerate(weights)
-    ]
+    groups = [precision._group(mr.Diagonal(w), w, i) for i, w in enumerate(weights)]
     for group in groups:
         precision._prepare(group, False)
     # With one expected use, all conversions are deferred. Discovering
     # that the middle coefficient cannot narrow must not let a queued
     # full-size choice skip its original extra bytes before binding.
-    assert list(precision._choices(groups, 0.0, 8, 1)) == [
-        ((True, False, True), 0.0)
-    ]
+    assert list(precision._choices(groups, 0.0, 8, 1)) == [((True, False, True), 0.0)]
