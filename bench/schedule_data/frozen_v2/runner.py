@@ -606,8 +606,21 @@ class Witness:
 
 
 def alike(op):
-    """A copy of ``op`` on the same arrays that keeps no plan, one shot's lines too."""
-    c = copy.copy(op)
+    """A copy of ``op`` on the same arrays that keeps no plan, one shot's lines too.
+    A plain copy forgets which two factors were made as each other's adjoint, and then a
+    normal operator off the grid goes by two kernels where the call has one."""
+    from mrlang import _linop
+
+    derived = _linop._DERIVED
+    _linop._DERIVED = tuple(k for k in derived if k != "_pair")
+    try:
+        c = copy.copy(op)
+    finally:
+        _linop._DERIVED = derived
+    own: dict = {}
+    for f in {id(f.__dict__): f for f in c._factors()}.values():
+        if "_pair" in f.__dict__:  # of the copies, not of them and theirs
+            f.__dict__["_pair"] = own.setdefault(id(f.__dict__["_pair"]), object())
     for k in ("_given", "_in_lines", "_whole", "_spends"):
         if k in op.__dict__:
             c.__dict__[k] = op.__dict__[k]
@@ -950,13 +963,13 @@ class Row:
         inside = dict(zip(b["by_hand"].__code__.co_freevars, b["by_hand"].__closure__))
         hand = inside["hand"].cell_contents
         self.calls["H"] = hand if theirs is None else theirs
+        before = self.held()  # a plan writes out weights that a copy of b shares with it
         if theirs is not None:
             expected["H"] = theirs.plans(self.witness, None)
         elif isinstance(hand, types.FunctionType):
             expected["H"] = [self.witness.kernel(b["op"])]
         else:
             expected["H"] = [self.witness.by_hand(hand)]
-        before = self.held()
         image = by_hand(x)
         self.keeps("H", before, image)
         del image
@@ -1211,6 +1224,8 @@ class Row:
                         self.resident.pop(name, None)
                         self.keeps(name, before, y)
                         del y
+                        if name == "K":  # each slab has decided for itself, once
+                            expected[name] = [self.witness.plan(run)]
                     elif name not in self.resident:  # a way of the shots
                         self.resident[name] = self._tables(run.__self__.each)
                     kept[name] = self.resident[name]
