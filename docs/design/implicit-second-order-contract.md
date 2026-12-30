@@ -1,5 +1,8 @@
 # Mixed derivatives of parameterized estimation problems (#294)
 
+For the current implementation and its first-order guards, see the
+[derivative inventory](derivative-coverage.md). The reference below is historical.
+
 This is a pre-implementation verification contract, not a second derivative
 feature, a new solver, a proposed automatic choice of solver, or a completeness
 claim. Implementation follows stabilization of #151; connect to #173, #230,
