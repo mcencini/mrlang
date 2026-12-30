@@ -146,7 +146,12 @@ open ParallelAccess
     text, types = lower(*CASES[0][1:])
     lane = text.replace(", %c1] : memref<2x3x2xbf16>", ", %c2] : memref<2x3x2xbf16>")
     race = re.sub(r"%arg2\[%\w+, ", "%arg2[%c0, ", text)
-    for name, changed in (("badLane", lane), ("sharedRow", race)):
+    short = text.replace("to (%c2, %c3)", "to (%c1, %c3)")
+    for name, changed in (
+        ("badLane", lane),
+        ("sharedRow", race),
+        ("missingRow", short),
+    ):
         yield f"def {name} : Loop :=\n  {extract(changed, types)}"
         yield f"example : ¬ accepts {name} := by decide\n"
     yield """-- Redirect the output to the input's storage and shorten an allocation.

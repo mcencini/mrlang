@@ -1068,9 +1068,10 @@ roundoff, generated device instructions or GPU runtime behavior.
 checks a single zero-based, unit-step `scf.parallel` loop with static
 bounds. A load index may select a loop variable or a constant, including
 a broadcast position or one component of a complex pair. The store
-must use the induction variables in order. With the declared bindings,
-every lane of every access has an address inside its allocation and
-below the signed 64-bit relative byte limit. Distinct iterations cannot
+must use the induction variables in order and the full output extents.
+If each loop iteration runs once, every logical output byte has a producer.
+With the declared bindings, every accessed lane has an address inside
+its allocation and below the signed 64-bit relative byte limit. Distinct iterations cannot
 store to the same byte, and no store overlaps any load. Repeated reads
 are allowed.
 
@@ -1082,9 +1083,9 @@ including copies and opaque calls, fail extraction. Compiler CI compares
 the result with [ParallelProducts.lean](../../verification/MriVerification/ParallelProducts.lean),
 which formal CI checks as part of the proof library. Five products cover
 BF16 and FP16 component pairs, broadcast reads, coil expansion and a 3D
-complex FP32 product. Changing a pair lane to 2 or fixing a stored row
-to zero in the emitted text gives rejected certificates. Further checks
-reject output aliasing and a one-byte-short destination.
+complex FP32 product. The checker rejects changing a pair lane to 2,
+fixing a stored row to zero or shortening the loop by one row.
+Further checks reject output aliasing and a one-byte-short destination.
 
 From the repository root with the CPU compiler built, run
 

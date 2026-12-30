@@ -52,7 +52,8 @@ def Site.safe (dims : List Nat) (s : Site) :=
 
 def accepts (l : Loop) :=
   (l.store.safe l.dims && l.store.view.writable &&
-    decide (l.store.indices = (List.range l.dims.length).map Index.iv)) &&
+    decide (l.store.indices = (List.range l.dims.length).map Index.iv ∧
+            l.store.view.axes.map Prod.fst = l.dims)) &&
   l.loads.all fun s => s.safe l.dims && separate s.view l.store.view
 
 variable {dims : List Nat} {it : Iter} {l : Loop} {s : Site}
@@ -97,6 +98,38 @@ theorem in_range (ok : accepts l) (site : s = l.store ∨ s ∈ l.loads)
     ⟨d, hd, lane, rfl⟩
   exact ⟨_, h, in_bounds safe.1 h⟩
 
+private theorem coordinates {axes idx d} (atIndex : At axes idx d) :
+    idx.length = (axes.map Prod.fst).length ∧
+    Inside (axes.map Prod.fst) (fun k => idx[k]?.getD 0) := by
+  induction atIndex with
+  | scalar => simp [Inside]
+  | axis lt _ ih =>
+    refine ⟨by simp_all, ?_⟩
+    intro k hk
+    cases k with
+    | zero => simpa using lt
+    | succ k =>
+      have short := ih.2 k (by simpa using hk)
+      simpa using short
+
+/-- Every logical output byte has a producer if all iterations execute.
+Bounds and exclusion alone would allow an unwritten suffix. -/
+theorem coverage (ok : accepts l) {idx b r} (a : Access l.store.view idx b r) :
+    ∃ it, Inside l.dims it ∧ Access l.store.view (l.store.atIter it) b r := by
+  simp only [accepts, Bool.and_eq_true, decide_eq_true_eq] at ok
+  obtain ⟨d, hd, lane, addr⟩ := a
+  obtain ⟨size, inside⟩ := coordinates hd
+  rw [ok.1.2.2] at size inside
+  refine ⟨_, inside, d, ?_, lane, addr⟩
+  have same : l.store.atIter (fun k => idx[k]?.getD 0) = idx := by
+    simp only [Site.atIter, ok.1.2.1, List.map_map]
+    apply List.ext_getElem
+    · simp [size]
+    · intro k _ h
+      simp [Index.eval, List.getElem?_eq_getElem h]
+  rw [same]
+  exact hd
+
 /-- Two stores to the same byte must have come from the same iteration
 and the same lane. No assumption on execution order is required. -/
 theorem exclusive (ok : accepts l) {other : Iter} {b c r}
@@ -106,7 +139,7 @@ theorem exclusive (ok : accepts l) {other : Iter} {b c r}
   simp only [accepts, Bool.and_eq_true, decide_eq_true_eq] at ok
   obtain ⟨same, rfl⟩ := unique_byte ok.1.1.2 a z
   refine ⟨rfl, fun k hk => ?_⟩
-  simp only [Site.atIter, ok.1.2, List.map_map] at same
+  simp only [Site.atIter, ok.1.2.1, List.map_map] at same
   have h := congrArg (fun xs => xs[k]?) same
   simpa [List.getElem?_range hk, Index.eval] using h
 
