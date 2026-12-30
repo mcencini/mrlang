@@ -12,7 +12,7 @@ from test_precond import disc, smooth_maps
 METHODS = ("direct", "cg", "lsqr", "lsmr")
 
 
-def measure(n, r, method, offset=0, second_stride=1, second_offset=0):
+def measure(n, r, method, offset=0, second_stride=1, second_offset=0, weighted=False):
     def lines(stride, first):
         if n <= 0 or stride <= 0 or n % stride or not 0 <= first < stride:
             raise ValueError("need a divisible grid and an offset in [0, stride)")
@@ -22,24 +22,38 @@ def measure(n, r, method, offset=0, second_stride=1, second_offset=0):
     sampled = lines(r, offset).view(n, 1)
     if second_stride != 1 or second_offset:
         sampled = sampled & lines(second_stride, second_offset)
-    a = (
-        mr.Sampling(sampled, maps.shape)
-        @ mr.FFT(maps.shape, (1, 2))
-        @ mr.Coils(maps, (n, n))
-    )
+    if weighted:
+        gain = torch.arange(9, 17).view(-1, 1, 1) / 16
+        phase = torch.tensor([1, 1j, -1, -1j])[torch.arange(n) % 4]
+        weight = mr.Diagonal(sampled * gain * phase, maps.shape)
+    else:
+        weight = mr.Sampling(sampled, maps.shape)
+    a = weight @ mr.FFT(maps.shape, (1, 2)) @ mr.Coils(maps, (n, n))
     rng = torch.Generator().manual_seed(259)
     data = a(disc(n))
-    paired = method == "paired"
-    order = METHODS if paired else (method,)
-    samples = {name: [] for name in order}
     damp = 0.1
+    paired = method in ("paired", "tuned")
+    order = METHODS if paired else (method,)
+    if method == "tuned":
+        plan = mr.tune_least_squares(
+            a, data, damp=damp, tol=1e-5, allow_normal=True, rounds=8
+        )
+        print("selected", plan.method, "calibration_ms", plan.tuning_ns / 1e6)
+        order = ("auto", "tuned")
+    samples = {name: [] for name in order}
     for i in range(9 if paired else 8):
         b = data + 0.01 * torch.randn(data.shape, dtype=data.dtype, generator=rng)
         initial = a.H(b).cdouble().norm()
         for name in order:
             cpu = process_time_ns()
             start = perf_counter_ns()
-            out = mr.least_squares(a, b, method=name, damp=damp, tol=1e-5)
+            out = (
+                plan.solve(b)
+                if name == "tuned"
+                else mr.least_squares(
+                    a, b, method=name, damp=damp, tol=1e-5, allow_normal=name == "auto"
+                )
+            )
             elapsed = (perf_counter_ns() - start) / 1e6
             work = (process_time_ns() - cpu) / 1e6
             g = a.H(a(out.x) - b) + damp**2 * out.x
@@ -66,12 +80,13 @@ def measure(n, r, method, offset=0, second_stride=1, second_offset=0):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("method", choices=(*METHODS, "paired"))
+    parser.add_argument("method", choices=(*METHODS, "paired", "tuned"))
     parser.add_argument("size", type=int)
     parser.add_argument("stride", type=int)
     parser.add_argument("--offset", type=int, default=0)
     parser.add_argument("--second-stride", type=int, default=1)
     parser.add_argument("--second-offset", type=int, default=0)
+    parser.add_argument("--weighted", action="store_true")
     args = parser.parse_args()
     torch.set_num_threads(1)
     measure(
@@ -81,4 +96,5 @@ if __name__ == "__main__":
         args.offset,
         args.second_stride,
         args.second_offset,
+        args.weighted,
     )

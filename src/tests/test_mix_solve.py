@@ -115,3 +115,21 @@ def test_zero_stride_spatial_axis_matches_materialized_operator():
     torch.testing.assert_close(x, shifted(full, b, lam=1.0, tile=11))
     for a in (shared, full):
         assert (a.H(a(x)) + x - b).norm() <= 1e-5 * b.norm()
+
+
+def test_row_gains_require_a_positive_value_per_projected_channel():
+    a = mr.Mix(torch.ones(3, 2), (2,))
+    b = torch.ones(3, dtype=torch.complex64)
+    gains = torch.ones(3, dtype=torch.float64)
+    for invalid in (
+        gains.float(),
+        gains[:-1],
+        gains * 0,
+        -gains,
+        gains * float("inf"),
+        gains.clone().requires_grad_(),
+    ):
+        with pytest.raises(ValueError, match="positive CPU gains"):
+            shifted(a, b, lam=0.1, project="rhs", row_gain=invalid)
+    with pytest.raises(ValueError, match="projected solve"):
+        shifted(a, b[:2], lam=0.1, row_gain=gains)

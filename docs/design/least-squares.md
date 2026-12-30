@@ -178,12 +178,16 @@ agreed within the tested tolerance. A cap of 167 bytes was rejected.
 ### Direct Cartesian SENSE on a regular product grid
 
 For fixed CPU `Sampling @ FFT @ Coils` or the same product with a
-binary `Diagonal`, use `method="direct"` or let `allow_normal=True`
+fixed `Diagonal`, use `method="direct"` or let `allow_normal=True`
 include this candidate. The sampling mask must be a Cartesian product
 of complete regularly spaced lines. On each transformed image axis i,
 of length rᵢ mᵢ, keep one residue class modulo rᵢ. A stride of one
-keeps the entire axis. Require identical masks for every coil and
-batch entry, full sampling on untransformed axes and no coil FFT.
+keeps the entire axis. Require identical sampling support for every
+coil and batch entry, full sampling on untransformed axes and no coil
+FFT. Real signs and complex phases may vary at each acquired sample.
+The acquired magnitude must be finite, positive and constant per coil
+across the whole grid, including batch entries. Supply the actual
+weighted data as usual.
 Either FFT direction and both centering conventions work.
 
 The alias group size R is the product of the strides, so 2 × 3
@@ -195,11 +199,16 @@ objective.
 
 The solver infers candidate strides and starting positions from the
 projection of the support onto each transformed axis. It then verifies
-that every product-grid entry is exactly one and that the number of
-nonzeros equals the size of that grid. Broadcast axes are counted once.
-These checks exclude missing samples, calibration lines, nonbinary
-weights, mixed coil offsets and shears even if individual projections
-appear regular.
+that each acquired entry has the required magnitude and that the
+number of nonzeros equals the size of the grid. Broadcast axes count
+once. For complex64 weights it compares squared magnitudes as sums
+of two doubles in blocks of at most 65,536 entries, as in the
+[shifted solver](shifted-choice.md). This accepts 3+4i and 5i, yet
+distinguishes 1 from 1+2⁻⁴⁰i even though both magnitudes round to
+one in double precision. This is an exact eligibility test. Phase
+factors generated in finite precision can have unequal magnitudes.
+Missing samples, extra calibration lines, mixed coil offsets and
+shears also fail this test.
 
 Write P for the binary mask and F for the unitary transform. Let sᵢ be
 the retained frequency modulo rᵢ relative to zero, negated for an
@@ -215,11 +224,20 @@ entries and multiplies copy j by the conjugate of q(j). Packing the
 copy indices in row-major order gives one column per copy, using the
 same order for the coil maps, phases and image cotangent.
 
-Let Q be diagonal with entries qⱼ, M contain the coil maps as columns,
-v be copy zero of FᴴPb, and K = MᴴM/R + d²I. Solve for Qx and return
-x = QᴴK⁻¹Mᴴv. This keeps the original coil matrix in the factorization.
-For a cotangent g the reverse solve computes MK⁻¹Qg, distributes 1/R of
-it to each copy with its conjugate phase, and applies PF. A nonzero
+Let D denote the actual sample weights, G the positive diagonal of
+per-coil magnitudes and Q the diagonal with entries qⱼ. Then DᴴD = G²P
+and G commutes with the spatial transform. With coil maps as columns
+of M, let v be copy zero of FᴴDᴴb and K = (GM)ᴴ(GM)/R + d²I. Solve
+for Qx and return x = QᴴK⁻¹Mᴴv. For a cotangent g the reverse solve
+computes MK⁻¹Qg, distributes 1/R of it to each copy with its conjugate
+phase, and applies DF. Sample phases therefore matter to both
+directions even though they cancel from K.
+
+The solver scales the coil rows inside each complex128 tile, avoiding a
+second array of rounded weighted maps. In the forward projection it
+uses (GM)ᴴG⁻¹v = Mᴴv. In reverse it divides out G before rounding
+the projected solution and checks the rounded result in the weighted
+coordinates. Binary masks skip these scaling steps. A nonzero
 offset uses R phase values, and the reverse solve also needs an
 image-sized copy for Qg. The result reason reports phase correction.
 With all offsets zero the phase operations are skipped.
@@ -228,8 +246,8 @@ Positive damping makes K invertible even with repeated columns.
 The tiled Mix solver uses complex128 Cholesky or thin SVD,
 including the divisor R in both paths. Both directions check the
 original equation after rounding. Besides the usual residual checks,
-the forward reduction applies FᴴP to the data and the reverse applies
-PF to a full coil buffer. Packing multiple axes can require a full
+the forward reduction applies FᴴDᴴ to the data and the reverse applies
+DF to a full coil buffer. Packing multiple axes can require a full
 map copy and a packed image in the reverse direction. Solver vector
 counts exclude these temporaries. Any state cap excludes direct.
 
@@ -317,6 +335,29 @@ PYTHONPATH=src taskset -c 3 python src/tests/bench_least_squares_aliases.py pair
 PYTHONPATH=src taskset -c 3 python src/tests/bench_least_squares_aliases.py paired 96 2 \
   --offset 1 --second-stride 3 --second-offset 1
 ```
+
+#### Weighted product grids and calibration
+
+Append `--weighted` to each paired command above for coil gains
+9/16 through 16/16 and a four-phase cycle along the second axis.
+Replacing `paired` with `tuned` then compares the structural
+choice with a policy calibrated in eight rounds on clean data.
+Both policies see eight matched noisy acquisitions in alternating
+order after a warmup. The benchmark checks the original shifted
+equation outside each timed solve.
+
+| Grid, strides | Direct ms | CG ms | LSQR ms | LSMR ms | Selected | Calibration ms | Auto / replay ms |
+|---|---:|---:|---:|---:|---|---:|---:|
+| 64², 2 × 2 | 18.68 | 13.63 | 17.02 | 15.98 | CG | 574 | 16.94 / 12.97 |
+| 96², 2 × 3 | 32.22 | 35.94 | 36.71 | 38.12 | Direct | 1237 | 22.22 / 20.87 |
+
+These are separate paired and replay measurements on the same shared
+CPU host as above. Times are medians except for total calibration.
+All recomputed relative normal residuals were below 5.48e-6.
+At 64² the difference in replay medians suggests roughly 145 solves
+to recover calibration. At 96² both policies chose direct, so there
+is no evidence of a benefit from tuning there. Timing variation across
+runs limits extrapolation.
 
 ## Timing repeated CPU solves
 
