@@ -1574,3 +1574,25 @@ def test_going_over_a_budget_is_said():
     torch.cuda.reset_peak_memory_stats()
     with mr.memory(budget="64MB"), pytest.warns(UserWarning, match="over the"):
         covariance(program, Noisy(data + 1), probes=2, method="probes")
+
+
+@pytest.mark.parametrize("way", ["gradients", "probes"])
+@pytest.mark.parametrize("space", [0, 2])
+def test_covariance_of_lazy_conjugate_outputs(device, way, space):
+    # Returning a lazy conjugate is mathematically identical to materializing it.
+    # The diagnostic and exact gradient paths must read logical components too.
+    data = torch.arange(6, device=device, dtype=torch.float32).reshape(2, 3)
+    data = torch.complex(data, data + 1) / 10
+    noise = Noisy(data, 0.1)
+
+    def program(y):
+        return (2 * y).conj()
+
+    how = dict(method=way, probes=4, space=space, seed=7, check=True)
+    got = covariance(program, noise, **how)
+    want = covariance(lambda y: program(y).resolve_conj(), noise, **how)
+    torch.testing.assert_close(got.maps, want.maps)
+    torch.testing.assert_close(got.value[0], want.value[0])
+    torch.testing.assert_close(torch.tensor(got.linearity), torch.tensor(want.linearity))
+    if way == "gradients":
+        torch.testing.assert_close(got.maps, torch.full_like(got.maps, 0.04))
