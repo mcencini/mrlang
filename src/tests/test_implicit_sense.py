@@ -1,4 +1,4 @@
-"""Full and alternating Cartesian fits against a dense real Newton solve."""
+"""Full and regular Cartesian fits against a dense real Newton solve."""
 
 import mrlang as mr
 import pytest
@@ -41,6 +41,10 @@ def _reference(y, prior, times, maps, lam, mask):
         ((4, 3), 0, 0),
         ((2, 6), 1, 0),
         ((2, 6), 1, 1),
+        ((2, 3), "weighted", None),
+        ((2, 6), "third", 2),
+        ((2, 8), "fourth", 1),
+        ((4, 4), "product", 1),
     ],
 )
 def test_sense_implicit_products(shape, axis, offset):
@@ -50,7 +54,18 @@ def test_sense_implicit_products(shape, axis, offset):
         return torch.randn(*shape, dtype=torch.complex64, generator=gen)
 
     mask = None
-    if axis is not None:
+    if axis == "weighted":
+        mask = torch.tensor([0.5, -0.5, 0.5])
+    elif axis == "third":
+        mask = torch.zeros(6)
+        mask[offset::3] = torch.tensor([-0.75, 0.75])
+    elif axis == "fourth":
+        mask = torch.arange(8) % 4 == offset
+    elif axis == "product":
+        mask = torch.zeros(2, 4, 4)
+        mask[:, offset::2, ::2] = torch.tensor([0.5, 1.0])[:, None, None]
+        mask[0, 1, 2] *= -1
+    elif axis is not None:
         mask = torch.arange(shape[axis]) % 2 == offset
         if axis == 0:
             mask = mask[:, None]
@@ -120,8 +135,12 @@ def test_implicit_encoding_guards():
             model, data, prior, lam=1, solution=prior, encoding=op
         )
 
-    with pytest.raises(NotImplementedError, match="unmasked"):
-        fit(mr.Sense(maps, mask=torch.ones(2, 3)))
+    torch.testing.assert_close(fit(mr.Sense(maps, mask=torch.ones(2, 3))), prior)
+    # A single acquired sample would couple all six sites.
+    pattern = torch.zeros(2, 3)
+    pattern[0, 0] = 1
+    with pytest.raises(NotImplementedError, match="regular grid"):
+        fit(mr.Sense(maps, mask=pattern))
     with torch.autograd.forward_ad.dual_level():
         with pytest.raises(NotImplementedError, match="reverse mode"):
             fit(mr.Sense(maps))
@@ -153,10 +172,10 @@ def test_alias_condition_and_mask_guards():
         fit(mask, 2.5)
     for pattern in (
         torch.tensor([1.0, 0.0, 1.0]),
-        mask * 0.5,
+        mask * torch.tensor([0.5, 0.7, 0.8, 0.9])[:, None],
         torch.tensor([1.0, 1.0, 0.0, 0.0])[:, None],
     ):
-        with pytest.raises(NotImplementedError, match="alternating"):
+        with pytest.raises(NotImplementedError, match="regular grid"):
             fit(pattern)
     with pytest.raises(NotImplementedError, match="fixed sampling"):
         fit(mask.requires_grad_())

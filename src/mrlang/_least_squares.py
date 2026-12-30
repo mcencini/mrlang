@@ -398,13 +398,7 @@ class _Aliases(NamedTuple):
         x = x.unflatten(-d - 1, self.strides)
         return x.movedim(tuple(range(-2 * d, -d)), tuple(range(-2 * d, 0, 2)))
 
-    def solve(self, b, lam, tol, dual):
-        # In phase-adjusted coordinates the projector averages R copies.
-        # At each short-grid site the normal is M.H G² M / R for the coil
-        # matrix M and diagonal gains G. See docs/design/least-squares.md.
-        r = self.count
-        w = self.group(as_given(self.coils).expand(self.coils.oshape))
-        local = Mix(w, w.shape[1:])
+    def phase(self, device):
         phase = None
         if any(self.offsets):
             # Each sampled axis contributes its relative Fourier phase.
@@ -412,7 +406,7 @@ class _Aliases(NamedTuple):
             from ._lattice import _turn
 
             indices = torch.unravel_index(
-                torch.arange(r, device=b.device), self.strides
+                torch.arange(self.count, device=device), self.strides
             )
             turns = sum(
                 j.double() * offset / stride
@@ -421,7 +415,17 @@ class _Aliases(NamedTuple):
                 )
                 if offset
             )
-            phase = _turn(turns).view(r, *([1] * len(self.strides)))
+            phase = _turn(turns).view(self.count, *([1] * len(self.strides)))
+        return phase
+
+    def solve(self, b, lam, tol, dual):
+        # In phase-adjusted coordinates the projector averages R copies.
+        # At each short-grid site the normal is M.H G² M / R for the coil
+        # matrix M and diagonal gains G. See docs/design/least-squares.md.
+        r = self.count
+        w = self.group(as_given(self.coils).expand(self.coils.oshape))
+        local = Mix(w, w.shape[1:])
+        phase = self.phase(b.device)
         if dual:
             data = self.group(b)
             if phase is not None:
@@ -450,7 +454,10 @@ class _Aliases(NamedTuple):
         return self.interleave(result).reshape(self.coils.ishape).contiguous()
 
 
-def _aliases(a, limit):
+def _aliases(a, limit, *, for_solve=True):
+    """Recognize regular sampling. Direct solves need 2 to ncoils aliases.
+    Stationary echo fits check their own penalized Hessian instead.
+    """
     factors = a._factors()
     if len(factors) != 3:
         return None
@@ -483,7 +490,9 @@ def _aliases(a, limit):
             continue
         strides[axis - 1] = r
         count = math.prod(strides)
-        if count > min(8, coils.oshape[0]) or (limit is not None and count > limit):
+        if for_solve and count > coils.oshape[0]:
+            return None
+        if count > 8 or (limit is not None and count > limit):
             return None
         first = line[:r].nonzero().flatten()
         if first.numel() != 1:
@@ -494,7 +503,9 @@ def _aliases(a, limit):
         offsets[axis - 1] = -offset if type(transform) is _Adjoint else offset
     # Every acquired magnitude must be positive and constant per coil.
     # This rejects holes, extra lines and nonseparable masks across coils.
-    if math.prod(strides) == 1 or int(pattern.count_nonzero()) != selected.numel():
+    if for_solve and math.prod(strides) == 1:
+        return None
+    if int(pattern.count_nonzero()) != selected.numel():
         return None
     gain = None
     if not torch.equal(selected, pattern.new_ones(()).expand_as(selected)):

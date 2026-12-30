@@ -1,4 +1,4 @@
-"""Checked implicit sensitivities of voxel and paired-site echo fits."""
+"""Checked implicit sensitivities of voxel and Cartesian alias group echo fits."""
 
 from copy import copy
 
@@ -6,6 +6,7 @@ import torch
 
 from ._echoes import MultiEcho
 from ._gauss_newton_steps import _fit_penalty
+from ._least_squares import _aliases
 from ._linop import LinearOperator, as_given
 
 
@@ -17,51 +18,52 @@ def _unpack(v):
     return torch.view_as_complex(v.contiguous().unflatten(-1, (-1, 2))).movedim(-1, 0)
 
 
-def _fold(z, axis):
-    # Treat a pair of aliased sites as one site with twice as many maps.
-    return z if axis is None else torch.cat(z.chunk(2, dim=axis), dim=0)
+def _fold(z, grid):
+    return z if grid is None else grid.group(z).flatten(0, 1)
 
 
-def _unfold(z, axis):
-    return z if axis is None else torch.cat(z.chunk(2, dim=0), dim=axis)
+def _unfold(z, grid):
+    if grid is None:
+        return z
+    blocks = z.unflatten(0, (-1, grid.count))
+    return grid.interleave(blocks).reshape(-1, *grid.coils.ishape)
 
 
 def _normal(encoding):
-    *sampling, fourier, coils = encoding.factors
+    encoding._renew()
+    *sampling, _, coils = encoding.factors
     # The weights prepared for kernels are detached for trainable maps.
     maps = coils._live_weights() if "_live" in vars(coils) else as_given(coils)
     maps = maps.expand(coils.oshape)
-    power = (maps.real.square() + maps.imag.square()).sum(0)
     if not sampling:
-        return None, (power,)
+        return None, (maps.real.square() + maps.imag.square()).sum(0)
 
     mask = sampling[0]
-    values = as_given(mask).expand(mask.oshape)
-    if "_live" in vars(mask) or values.requires_grad:
+    if "_live" in vars(mask) or as_given(mask).requires_grad:
         raise NotImplementedError("implicit echo fits require fixed sampling")
 
-    # F* M F = (I + sign T)/2, T shifts by half a field of view.
-    # In a centered FFT, index n//2 rather than zero is DC.
-    for axis in fourier.axes:
-        n = values.shape[axis]
-        if n % 2:
-            continue
-        shape = [1] * values.ndim
-        shape[axis] = n
-        even = (torch.arange(n, device=values.device) % 2 == 0).view(shape)
-        for offset, pattern in enumerate((even, ~even)):
-            if torch.equal(values, pattern.expand_as(values)):
-                dc = n // 2 if fourier.centered else 0
-                sign = 1 if dc % 2 == offset else -1
-                shifted = maps.roll(n // 2, dims=axis)
-                cross = (maps.conj() * shifted).sum(0) * (sign * 0.5)
-                return axis, (0.5 * power, cross)
-    raise NotImplementedError(
-        "implicit fits need unmasked or alternating binary Sense on one even axis"
-    )
+    # A positive penalty can make the local Hessian definite even with
+    # fewer coils than aliases. The spectral checks below decide this.
+    grid = _aliases(encoding, 4, for_solve=False)
+    if grid is None:
+        raise NotImplementedError(
+            "implicit fits need a regular grid of at most 4 aliases"
+        )
+    columns = grid.group(maps)
+    phase = grid.phase(maps.device)
+    if phase is not None:
+        columns = columns * phase
+    if grid.gain is not None:
+        gain = grid.gain.float().view(-1, *([1] * (columns.ndim - 1)))
+        columns = columns * gain
+    if grid.count == 1:
+        w = columns[:, 0]
+        return None, (w.real.square() + w.imag.square()).sum(0)
+    gram = torch.einsum("ci...,cj...->ij...", columns.conj(), columns)
+    return grid, gram / grid.count
 
 
-def _equation(model, axis):
+def _equation(model, grid):
     # Keep model tensors as explicit arguments of the partial derivative.
     # Otherwise their contribution through the solution could be counted twice.
     fixed = copy(model)
@@ -73,17 +75,17 @@ def _equation(model, axis):
         raise TypeError("expected floating or complex model tensors")
 
     def gradient(x, y, x0, lam, power, *weights):
-        x = _unfold(x, axis)
-        if axis is not None:
-            cross, *weights = weights
+        x = _unfold(x, grid)
         f = copy(fixed)
         vars(f).update(zip(names, weights, strict=True))
 
         prediction, pull = torch.func.vjp(f, x)
-        normal = power * prediction
-        if axis is not None:
-            normal = normal + cross * prediction.roll(x.shape[axis] // 2, dims=axis)
-        return _fold(pull(normal - y)[0] + lam * (x - x0), axis)
+        if grid is None:
+            normal = power * prediction
+        else:
+            local = torch.einsum("ij...,ej...->ei...", power, grid.group(prediction))
+            normal = _unfold(local.flatten(0, 1), grid)
+        return _fold(pull(normal - y)[0] + lam * (x - x0), grid)
 
     return gradient, params
 
@@ -171,7 +173,7 @@ def implicit_echo_fit(
 
     Supply a stationary solution of ||model(x) - y||² + lam ||x - x0||²
     with a positive penalty, from the solver of your choice. The returned
-    value is unchanged. For each site or alias pair the real Hessian must be
+    value is unchanged. For each site or alias group the real Hessian must be
     positive definite with condition number at most max_condition and
     the Newton correction norm at most tol * max(1, ||x||).
 
@@ -180,7 +182,8 @@ def implicit_echo_fit(
     For reverse derivatives with a shared Cartesian Sense encoding,
     pass encoding=mr.Sense(maps) and y of shape (echoes, coils, *spatial).
     The prediction then becomes encoding(model(x)). An optional fixed
-    binary mask may select either parity on one even spatial axis.
+    mask may select a regular product grid of at most four aliases,
+    with constant nonzero acquired magnitude per coil.
     Checks are local to the supplied branch. The candidate must carry
     neither a gradient history nor a forward tangent. For finite
     iterations use :func:`gauss_newton_steps`.
@@ -207,20 +210,20 @@ def implicit_echo_fit(
     if type(max_condition) not in (int, float) or not 1 <= max_condition <= 1e5:
         raise ValueError("max_condition must be between 1 and 100000")
     if encoding is None:
-        axis, normal = None, (y.real.new_ones(()),)
+        grid, normal = None, y.real.new_ones(())
     else:
-        axis, normal = _normal(encoding)
+        grid, normal = _normal(encoding)
         y = encoding.H(y)
-    equation, params = _equation(model, axis)
+    equation, params = _equation(model, grid)
     result = _Stationary.apply(
         equation,
         tol,
         max_condition,
-        _fold(solution, axis),
+        _fold(solution, grid),
         y,
         x0,
         torch.as_tensor(lam, dtype=torch.float32),
-        *normal,
+        normal,
         *params,
     )
-    return _unfold(result, axis)
+    return _unfold(result, grid)

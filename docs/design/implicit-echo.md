@@ -45,15 +45,46 @@ Encoded fits support reverse mode including mixed second derivatives.
 For full sampling, omit the mask. For a finite fit with trainable
 sampling weights see [encoded steps](gauss-newton-steps.md).
 
-## Alternating Cartesian lines
+## Regular Cartesian sampling
+
+The mask may select one residue class per spatial axis, with the stride
+on each axis dividing its length. The product R of the strides must be
+at most four. The sampled positions must agree across coils and echoes.
+Acquired weights must have constant finite positive magnitude per coil.
+Their signs may vary. Supply observations in the output coordinates of E.
+The same grid test and relative Fourier phases are used by the
+[direct SENSE solver](least-squares.md).
+
+For example, acquiring one of every three columns couples triples of
+voxels when the width is divisible by three.
+
+```python
+mask = torch.arange(width) % 3 == 2
+E = mr.Sense(maps, mask=mask)
+x = mr.implicit_echo_fit(model, y, x0, solution=fit, lam=lam, encoding=E)
+```
+
+For each alias group, let C contain the coil sensitivities with one
+column per site. Multiply column j by
+`exp(-2πi sum_d j_d offset_d / stride_d)`, where offsets are measured
+from DC. Scale each coil row by its acquired magnitude. The SENSE
+normal in the group is then `C* C / R` using the adjusted C. Its full
+off-diagonal terms enter the signal pullback and its derivatives.
+The positive penalty can make the local system definite even with
+fewer coils than aliases. The full Hessian checks still decide eligibility.
+Each real block has R times the width of a single-voxel block, with
+1/R as many blocks, so Hessian storage grows by a factor of R.
+
+Irregular sampling, extra central lines and trainable masks are refused.
+Their derivatives can couple more sites than the fixed grid allows.
+
+### Alternating Cartesian lines
 
 A fixed binary mask may retain every other index on one even spatial
 axis. Both offsets work. For a 2D scan with even height, use
 `mask = (torch.arange(height) % 2 == 0)[:, None]` and
 `E = mr.Sense(maps, mask=mask)` in the encoded example, with observations
-and candidate from that scan. The same mask must apply to all coils
-and echoes. Arbitrary patterns, extra central lines and trainable masks
-are refused because their derivatives can couple more sites.
+and candidate from that scan.
 
 For length n along the sampled axis, let T shift an image by n/2.
 Write s = 1 if the mask keeps DC, and s = −1 otherwise. In a centered
@@ -76,7 +107,8 @@ Storing all blocks therefore costs twice as much as for full sampling.
 `src/tests/test_implicit_sense.py` checks gradients and joint Hessian
 products in the observations, prior, times, maps and penalty against a
 complex128 DFT and a converged dense real Newton solve for full sampling
-and both offsets of an alternating mask.
+and both offsets of an alternating mask, threefold and fourfold
+sampling, and a two-axis product mask with different coil gains.
 
 ## Local contract
 
@@ -89,7 +121,7 @@ H = JᵀJ + sum_i r_i Hessian(F_i) + lam I.
 ```
 
 Only unsmoothed MultiEcho and InversionMultiEcho with a single complex64
-CPU data set are eligible. Each site or alias pair has one
+CPU data set are eligible. Each site or alias group has one
 block H. A pullback per real coordinate gives a column of each transposed
 block. This uses storage proportional to voxel count times the square of
 the real coordinate count. It forms neither a global matrix nor a history
