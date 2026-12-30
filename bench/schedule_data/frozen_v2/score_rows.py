@@ -36,6 +36,15 @@ for row in read(sys.argv[2:]):
             f"{'hit ' if hits[0] else 'MISS'} {name}: C/B {s['C_B']:.3f}, best {s['winner']}, "
             f"fits {s['fits']}; without the 2 MiB {hits[1]}, with 1 % {hits[2]}"
         )
+# That the libraries a process had open are the files whose hashes the run took down.
+for name in sys.argv[2:]:
+    about = Path(name.removesuffix(".xz") + ".run.json")
+    stamps = json.loads(about.read_text()) if about.exists() else {}
+    stamps = stamps.get("libraries_stamp") or stamps.get("about", {}).get("libraries_stamp")
+    for row in read([name]) if stamps else ():
+        for lib, at in (row.get("libraries_loaded") or {}).items():
+            if stamps.get(lib) != at:
+                shown.append(f"OTHER LIBRARY {row['id']}: {lib} is not the file that was hashed")
 print("\n".join(sorted(shown)))
 for (cell, what), n in sorted(count.items()):
     print(f"{cell}: {n} {what}")

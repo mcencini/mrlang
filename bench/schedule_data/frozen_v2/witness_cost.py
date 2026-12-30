@@ -13,7 +13,10 @@ import sys
 def rows(name: str) -> dict:
     read = lzma.open if name.endswith(".xz") else open
     with read(name, "rt") as f:
-        return {(r["id"], r.get("block")): r for r in map(json.loads, f)}
+        out = {(r["id"], r.get("block")): r for r in map(json.loads, f)}
+    for r in out.values():  # rows that were not watched keep their rounds under this name
+        r.setdefault("public", r.get("public_unwatched"))
+    return out
 
 
 def main() -> None:

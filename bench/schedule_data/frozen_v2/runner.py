@@ -716,6 +716,22 @@ class Witness:
         return [name + more for name in out]
 
 
+def stamp(f: Path) -> list[int]:
+    """Size and time of a file, to tell that it is the one whose hash was taken."""
+    s = f.stat()
+    return [s.st_size, s.st_mtime_ns]
+
+
+def loaded_libraries() -> dict:
+    """The libraries of mrlang that this process has open, by what the system says."""
+    maps = Path("/proc/self/maps")
+    if not maps.exists():
+        return {}
+    named = {w[5] for w in (ln.split(maxsplit=5) for ln in maps.read_text().splitlines())
+             if len(w) > 5 and "_kernels/" in w[5]}  # fmt: skip
+    return {Path(n).name: stamp(Path(n)) if Path(n).exists() else None for n in sorted(named)}
+
+
 def signature(ran: list[dict]) -> list[tuple]:
     """What the profiler saw of a call, in order: kernel, blocks and threads."""
     return [(k["kernel"], k["blocks"], k["threads"]) for k in ran]
@@ -1094,6 +1110,7 @@ class Row:
                 torch.set_num_threads(threads)
 
         self.step("made")
+        row["instrumented"] = not self.witness.bare
         row["wisdom_was_empty"] = self.no_wisdom()
         a = make()
         op, x = a["op"], a["x"]
@@ -1263,7 +1280,9 @@ class Row:
             faulthandler.dump_traceback_later(WATCHDOG, exit=True)
             try:
                 self._where(once, x, row)
-                row["public"] = self._public(b["op"], theirs, x)
+                told = self._public(b["op"], theirs, x)
+                # Rounds that nobody watched are for the cost of watching, never scored.
+                row["public_unwatched" if self.witness.bare else "public"] = told
             except Exception as e:
                 row["public_absent_reason"] = clean(f"{type(e).__name__}: {e}")
             faulthandler.cancel_dump_traceback_later()
@@ -1274,6 +1293,7 @@ class Row:
         row["inputs_unchanged"] = all(torch.equal(u, v.cpu()) for u, v in once.there)
         self._judged_by_itself()
         row["lie_at"] = dict(C=lying(op), ways=lying(b["op"]))
+        row["libraries_loaded"] = loaded_libraries()
         # All that a public call and its evidence needed, without the routes by their names.
         row["named_s"] = named
         row["scored_elapsed_s"] = time.perf_counter() - began - named
@@ -1309,13 +1329,20 @@ class Row:
         row["fft_plans_bytes"] = self.fft_plans_bytes
         row["blas_work_bytes"] = self.blas_work_bytes
         row["device_limit_bytes"] = limit
-        most = {n: max(r["peak_bytes"]) for n, r in public["routes"].items()}
-        for n, r in row.get("in_place", {}).items():
-            most[f"{n}, in place"] = max(r["peak_bytes"])
-        highest = max(most, key=most.get)
-        row["highest"] = dict(route=highest, bytes=most[highest] + loaded + work)
-        if row["highest"]["bytes"] > limit:
-            wrong.append(f"{highest} and what is loaded are over the limit")
+        # A peak holds what the route took of the driver and of that work space, and so do
+        # the two numbers for the process: taken off the peak, every byte counts once.
+        kept, account = public["kept"], {}
+        both = [(n, "", r) for n, r in public["routes"].items()]
+        both += [(n, ", in place", r) for n, r in row.get("in_place", {}).items() if n in kept]
+        for n, how, r in both:
+            own = kept[n]["beside"] + kept[n]["library_work"]
+            account[n + how] = max(r["peak_bytes"]) - own + loaded + work
+        cold = dict(first=row["first"]["driver_peak_bytes"])
+        highest = max(account, key=account.get)
+        row["highest"] = dict(route=highest, bytes=account[highest], cold=cold)
+        row["account"] = account
+        # Clean numbers over the limit are a miss, not missing evidence: they stay.
+        row["over_the_hard_limit"] = max(account[highest], *cold.values()) > limit
         wrong += [f"{n}: {why}" for n, why in public["contradictions"].items()]
         if wrong:
             row["public_rejected"] = row.pop("public")
@@ -1341,6 +1368,9 @@ class Row:
         op, x, shots = a["op"], a["x"], Shots.of(a["op"])
         out["hashes"] = a["hashes"]
         self.sync()
+        if self.card:  # its peak counts from here, as that of the first process from its own
+            free, total = torch.cuda.mem_get_info()
+            out["baseline_bytes"], out["limit_bytes"] = total - free, free
         Path(self.given["begun"]).touch()
         faulthandler.dump_traceback_later(WATCHDOG, exit=True)
         self.witness.begin()
@@ -1561,6 +1591,17 @@ class Row:
         other = [n for n in ran if seen[n] != signature(named.get(n, []))]
         told |= dict(launches_said=said, derived=derived, second_copies=again)
         told |= dict(contradictions={n: why for n, why in executed.items() if why})
+        told |= dict(
+            verified={
+                n: dict(
+                    by="each shot alone" if shots is not None else "a second copy",
+                    counted=bool(said[n]),
+                    launches=len(seen[n]),
+                    agrees=why is None,
+                )
+                for n, why in executed.items()
+            }
+        )
         return told | dict(kept=kept, ran=ran, other_launches_than_named=other)
 
     def _executed_shots(self, seen: dict, x) -> dict:
@@ -1807,6 +1848,7 @@ def about(args, manifest: dict) -> dict:
         python=sys.version.split()[0],
         threads=torch.get_num_threads(),
         libraries_sha256={f.name: sha(f) for f in files},
+        libraries_stamp={f.name: stamp(f) for f in files},
         library_bytes=sum(f.stat().st_size for f in files),
         tolerance=st.CLOSE,
         rounds=ROUNDS,
