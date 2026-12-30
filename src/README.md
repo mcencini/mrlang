@@ -491,6 +491,22 @@ reconstruction or, as a prior, inside one:
 The match is that of a search through all atoms, most of which a bound leaves out
 ([docs/design/dictionary-matching.md](../docs/design/dictionary-matching.md)).
 
+For repeated CPU fits, `mr.tune_dictionary` compares construction and
+warm call times on a representative image. It keeps ordinary precision
+unless you explicitly allow FP16 row storage with a sample error limit.
+For example, to permit at most 1% changed labels on `x` during calibration:
+
+    plan = mr.tune_dictionary(atoms, x, values, matches=2, projections=41,
+                              max_label_change=0.01)
+    print(plan.chosen, plan.rejected, plan.tuning_ns)
+    d = plan.dictionary
+
+Keep `d` for repeated use. The optional `budget` covers the chosen
+dictionary's retained tensors. Calibration uses additional time and
+memory. A sample limit gives no guarantee for later iterations.
+See [CPU dictionary selection](../docs/design/dictionary-cpu-select.md)
+for limits on parameter maps and the costs of tuning.
+
 Where maps are wanted after a reconstruction and not inside one, `mrlang.tools.PERK`
 learns them from simulated signals, for any number of parameters:
 
