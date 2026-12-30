@@ -23,12 +23,23 @@ jobs:
       - name: Fetch
         run: |
           mkdir -p data && cd data
-          get() {  # RECORD FILE NAMES...
-            curl -fsSL --retry 8 --retry-delay 20 --retry-all-errors \
-              "https://zenodo.org/records/$1/files/$2?download=1" | tar -xz --wildcards "${@:3}"
+          get() {  # RECORD FILE BYTES NAMES...   four parts at a time
+            url="https://zenodo.org/api/records/$1/files/$2/content" size=$3
+            step=$((128 << 20))
+            seq 0 $step $((size - 1)) | xargs -P 4 -I{} bash -c '
+              end=$(({} + '$step' < '$size' ? {} + '$step' : '$size'))
+              for i in 1 2 3 4 5 6; do
+                curl -fsSL -r {}-$((end - 1)) -o part.$(printf %012d {}) '"$url"' &&
+                  [ $(stat -c %s part.$(printf %012d {})) = $((end - {})) ] && exit 0
+                sleep $((20 * i))
+              done; exit 255'
+            cat part.* > "$2" && rm part.*
+            tar -xzf "$2" --wildcards "${@:4}" && rm "$2"
           }
-          get 7734431 shared.tar.gz '*traj_grp48_inacc1.mat' '*dcf_2min.npy' '*phi.mat' '*dictionary.mat'
-          get 7703200 test_case000.tar.gz '*raw_mrf.npy' '*noise.npy'
+          get 7734431 shared.tar.gz 1049813747 '*traj_grp48_inacc1.mat' '*dcf_2min.npy' '*phi.mat' '*dictionary.mat'
+          date
+          get 7703200 test_case000.tar.gz 4365637174 '*raw_mrf.npy' '*noise.npy'
+          date
           find . -type f | xargs ls -la
       - name: Prepare
         run: |
