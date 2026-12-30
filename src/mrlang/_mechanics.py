@@ -33,7 +33,8 @@ def elastic_equilibrium(
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Solve a shifted nonlinear elastic equilibrium on a real CPU grid.
 
-    Requires generated CPU stencils (MRLANG_JIT=1 and a built compiler).
+    Requires generated CPU stencils from a prebuilt bundle or a built
+    compiler with MRLANG_JIT=1.
     load has shape (len(axes), *grid) and dtype float32 or float64.
     Components follow axes, numbered within the grid. Give spacing and
     boundary ("zero", "clamp" or "periodic") for every grid dimension.

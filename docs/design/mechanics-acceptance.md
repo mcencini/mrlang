@@ -2,7 +2,7 @@
 
 Review of [#287](https://github.com/mcencini/mrlang/issues/287) at
 `b8147966` plus the paired application test below. **Open overall.**
-CPU examples require the compiler. Device-aware deployment and measured
+Building CPU examples requires the compiler. Device-aware deployment and measured
 benefit on realistic MRI workloads remain unestablished. Test names below
 refer to `src/tests/test_<name>.py` unless qualified.
 
@@ -76,8 +76,10 @@ restriction and transposes. Variable coefficients generally break invariance.
   `vector_differences`, `face_flux`, `elasticity`, `anisotropic`,
   `finite_strain` and `anisotropic_stvk`.
 - [ ] General CPU/GPU AOT lowering. CPU JIT supports explicit offsets
-  in 2D and 3D compositions. Missing kernels raise without a compiler. No general AOT deployment, device path
-  or measured choice among direct, separable and transform methods.
+  in 2D and 3D compositions. [CPU bundles](local-sparse-contract.md#prebuilt-cpu-stencil-bundles)
+  deploy observed forms and both adjoints without a local compiler
+  (`stencil_bundle`). Device deployment and measured choice among direct,
+  separable and transform methods remain open.
 - [ ] Generated adjoints and nonlinear derivatives without avoidable
   intermediates. Field gathers and `by_weights` reductions handle
   multiplicities. Nonlinear JVPs and VJPs compose around them. Gradient
