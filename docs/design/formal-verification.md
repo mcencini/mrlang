@@ -964,3 +964,69 @@ linearizable addition per block and visibility of all contributions
 before consumption. These are obligations on stream ordering and device
 atomics. Host submission alone does not establish them. The diagnostic
 runs only on CPU and adds no synchronization to a production launch.
+
+## Atomic publication by block leaders
+
+[PassAtomic.lean](../../verification/MriVerification/PassAtomic.lean)
+checks device publication in `Last::total`. For one
+generation between completed clear and consumption, the device contract
+gives a modification order per aligned double. A device-scope atomic RMW
+observes its immediate predecessor in that order. From the launch width,
+leader permutation, observed destinations and reads, Lean derives the
+`PassBlocks` execution and exactly one contribution per eligible leader
+in each slot. Independent slots can interleave arbitrarily. A plain
+read/add/store can lose a contribution when two leaders read zero.
+The checker rejects plain writes even in a lucky serial execution, stale
+atomic reads and swapped destinations.
+
+`diagnostics/check_pass_atomic.cpp` selects the device publication branch
+with a CPU implementation of `atomicAdd(double*, double)` locked per slot.
+Threads call the production reduction with one lane per block. Private
+address windows route intrinsic calls to shared slots and make a plain
+store regression fail without racing the host. Distinct powers of two
+check each observed predecessor and final sum exactly. Lean checks 30
+traces across 1–11 leaders and 1–8 slots. This assumes CUDA implements
+the intrinsic contract and all accesses to a live slot are covered.
+It proves neither GPU code generation nor stream ordering, floating-point
+reproducibility or visibility of unrelated memory under relaxed atomics.
+
+From `verification/` after `lake build`, run
+
+```sh
+c++ -std=c++17 -O1 -pthread -I ../runtime diagnostics/check_pass_atomic.cpp -o /tmp/check_pass_atomic
+/tmp/check_pass_atomic > /tmp/AtomicProbe.lean
+lake env lean /tmp/AtomicProbe.lean
+```
+
+## Stream ordering for the fused CG scalar
+
+[PassOrdering.lean](../../verification/MriVerification/PassOrdering.lean)
+uses stream FIFO or waits covering the relevant command positions.
+The clear of PQ must finish before publication starts. Every block of
+the publishing launch must finish before either reader begins. Combining
+this order with the completed launch's `PassAtomic` contract gives each
+active slot exactly its designated contributors. Reuse must wait through
+`Turn`, the last reader of PQ. Lean rejects missing and stale waits,
+including releasing after `Reduce` alone. By induction, checking each
+handoff suffices to retire every earlier use of the same bank, even
+when the stream changes repeatedly.
+
+The CPU probe runs three iterations of the actual `cg` loop through
+`apply`, LINES dispatch and both variants of `Turn`. A recording backend
+and stand-in line kernel check slot identity, stream and `Ends` forwarding.
+Lean checks the resulting submission positions and both reuse edges.
+From `verification/` after `lake build`, run
+
+```sh
+c++ -std=c++17 -O1 -I ../runtime diagnostics/check_pass_ordering.cpp -o /tmp/check_pass_ordering
+/tmp/check_pass_ordering > /tmp/OrderingProbe.lean
+lake env lean /tmp/OrderingProbe.lean
+```
+
+This covers the successful plain fused path with a single publishing
+launch, a non-null solution buffer and exclusive access to PQ. The CUDA
+backend passes its stream to `cudaMemsetAsync`, the line library via
+`queue()` and `k_pass`. We assume successful submission, actual use of
+the indicated stream, full visibility on completion and correct event
+generations. The probe exercises no driver, device kernels, fallback
+paths or parallel streams. Cross-stream examples are Lean checks only.
