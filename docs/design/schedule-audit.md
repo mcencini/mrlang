@@ -346,3 +346,64 @@ in the estimate and seven in the profile. A hypothetical additional
 from 513 to 1,792. The test checks the endpoints and their neighbors.
 Keep the charge unknown pending a driver query, and keep measured
 residency distinct from the estimate. No new device measurement was made.
+
+### Which trial supplied a remembered choice (#412 S1)
+
+A measured pick gets a fresh `trial_id` after timing. The saved winner
+and the trace of the measurement carry the same ID. In
+`_composed.told(op, device)`, `origin.wisdom_key` locates the winner in
+the wisdom file and `origin.trial_id` identifies that measurement even
+when two trials overwrite the same key in one second. A cache hit reports
+the same origin but leaves `trial_ms` empty. The plan must still fit the
+current budget. A rejected cached plan does not supply the new origin.
+
+An older winner has a null trial ID. A formula or forced decision with
+no trial has a null origin. Archive the wisdom file with the trace to
+retain the original times. When auditing a new winner with
+`bench.schedule_trace.trace`, carry the ID in the evaluation identity.
+A different trial of the same case cannot supply the evaluation.
+
+### Which kernels the selected plan ran (#412 S1)
+
+`told` reports the shortlist handed to the timer. The trial budget can
+expire before all of those plans run. A forced decision or a cache hit
+has no trial shortlist. The new winner's `origin.libraries` is the
+library identity already used to build the wisdom key.
+
+To inspect one development input in an otherwise idle process, use the
+same device and complex64 shape as the plan. Run correctness checks and
+timings separately. The observer makes an extra call on CUDA after the
+choice, with a contiguous copy of the input. It profiles the isolated
+plan, including any component kernels, without timing the public solver.
+
+```python
+from bench.schedule_kernel_records import observe
+from mrlang import _composed
+
+report = _composed.told(op, x.device, observe=observe(x))
+winner = next(c for c in report["candidates"] if c["name"] == report["selected"])
+kernels = winner.get("kernels")
+```
+
+Only this report gets the observations. For a different legal plan,
+force its name on a fresh operator before calling `told`. No observer
+means no profiling, tool invocations or extra launches. On CPU the
+CUDA fields are unknown.
+
+* Each launch carries the profiler's full kernel name, registers per
+  thread and shared bytes per block, when supplied. Repeated launches
+  stay separate. Use the specified device without concurrent workloads.
+* `compiled` identifies the library by SHA-256, architecture and full
+  symbol. `cuobjdump` reports static shared bytes independently. Do not
+  add them to the profiler's shared bytes. `stack_bytes` is the compiled
+  frame size per thread. An explicit zero is meaningful.
+* For PTX-only libraries the reader compiles just the matching units
+  offline with `ptxas` for the target architecture. The record labels
+  this source and version. The driver's JIT may allocate differently.
+  A register mismatch, ambiguous or missing symbol, missing tools or
+  absent stack counter leaves the frame unknown. No single library is
+  assumed for the separate kernels of the parts.
+* The optional toolkit test compiles a synthetic program on the host
+  and checks both embedded cubin and PTX-only inputs. It needs no GPU.
+  Run `python -m pytest bench/test_schedule_kernel_records.py` with
+  `cuobjdump`, `ptxas`, `fatbinary` and `c++filt` on PATH.

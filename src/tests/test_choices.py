@@ -573,7 +573,17 @@ def test_many_ways_are_looked_at_once_and_the_near_ones_again(tmp_path, monkeypa
     found, told = pick(1)
     assert found == "j" and told["decision"] == "trial"
     assert len(told["trial_ms"]) == 10 and ran["j"] > ran["a"]
-    assert pick(1) == ("j", {"decision": "wisdom"}) and not ran
+    origin = told["origin"]
+    assert len(origin["trial_id"]) == 32
+    entry = _wisdom.get("winners", origin["wisdom_key"])
+    assert entry["trial_id"] == origin["trial_id"]
+    assert origin["libraries"] == _runtime.identity("cpu")
+    monkeypatch.setattr(_wisdom, "_KNOWN", None)
+    assert pick(1) == ("j", {"decision": "wisdom", "origin": origin}) and not ran
+    _wisdom.forget()
+    again = pick(1)[1]["origin"]
+    assert again["wisdom_key"] == origin["wisdom_key"]
+    assert again["trial_id"] != origin["trial_id"]
     monkeypatch.setattr(_choices, "PATIENCE", 1e-3)
     found, told = pick(2)
     assert found == "b" and set(ran) == {"a", "b"}
@@ -1165,7 +1175,11 @@ def test_a_remembered_way_is_held_to_the_memory_that_a_new_choice_is(
     def told(room, name=None):
         """The choice with ``room`` bytes, where ``name`` was the winner once."""
         monkeypatch.setattr(_stream, "available", lambda device: room)
-        monkeypatch.setattr(_choices, "remembered", lambda *of: name)
+        monkeypatch.setattr(
+            _choices,
+            "remembered",
+            lambda *of: (name, {"trial_id": "previous"}) if name else None,
+        )
         N = mr.Sense(maps, mask=mask).N
         N._whole, N._spends = True, spends
         _composed.chosen(N, HOST, torch.complex64)
@@ -1181,6 +1195,7 @@ def test_a_remembered_way_is_held_to_the_memory_that_a_new_choice_is(
                 assert name in new.get("candidates", ()), (name, room / end)
             else:
                 refused += 1
+                assert "origin" not in old
                 assert old["selected"] == new["selected"]
     assert refused
 
@@ -1228,3 +1243,45 @@ def test_what_kernels_work_in_by_themselves_is_read_after_a_run(monkeypatch):
     assert _composed._own_of(parts, A, HOST) == 40 and len(ran) == 2
     monkeypatch.setattr(_choices, "example", lambda *of: None)  # no room for a trial
     assert _composed._own_of(parts, A, HOST) == 0
+
+
+def test_pass_trial_origin_survives_reload(tmp_path, monkeypatch):
+    file = tmp_path / "wisdom.json"
+    monkeypatch.setenv("MRLANG_WISDOM", str(file))
+    monkeypatch.setattr(_wisdom, "_ON", None)
+    monkeypatch.setattr(_wisdom, "_KNOWN", None)
+    monkeypatch.setattr(_choices, "near", list)
+    monkeypatch.setattr(
+        _choices, "processor", lambda: _host.shipped(1, _runtime.fft_library())
+    )
+    maps = torch.randn(4, 16, 16, 16, dtype=torch.complex64)
+    mask = torch.rand(16, 16, 16)
+
+    def report():
+        return _composed.told(mr.Sense(maps, mask=mask).N, HOST)
+
+    def timings(ways, close, *args):
+        return {name: 1.0 + i for i, name in enumerate(close)}, close
+
+    monkeypatch.setattr(_choices, "_in_turns", timings)
+    cold = report()
+    assert cold["trial_ms"] and cold["origin"]["trial_id"]
+    assert set(cold["trial_ms"]) <= set(cold["shortlist"])
+    monkeypatch.setattr(_wisdom, "_KNOWN", None)
+    monkeypatch.setattr(_choices, "pick", lambda *a, **k: pytest.fail("retried"))
+    warm = report()
+    assert warm["decision"] == "wisdom" and warm["trial_ms"] == {}
+    assert warm["origin"] == cold["origin"]
+    assert warm["shortlist"] is None
+    assert warm["selected"] == cold["selected"]
+    key = warm["origin"]["wisdom_key"]
+    saved = json.loads(file.read_text())
+    del saved["winners"][key]["trial_id"]
+    del saved["winners"][key]["libraries"]
+    file.write_text(json.dumps(saved))
+    monkeypatch.setattr(_wisdom, "_KNOWN", None)
+    assert report()["origin"] == {
+        "wisdom_key": key,
+        "trial_id": None,
+        "libraries": None,
+    }
