@@ -1020,9 +1020,18 @@ class _ShotLines(LinearOperator):
         else:
             A = _line_product(*self._there(s))
             A = (A, A.H, A.H @ A)[way]
+            A._alone = functools.partial(self._by_kernel, s, way)
         A._given, A._in_lines, A._whole = self._by_passes(s, way), True, True
         A._spends = self._in_place(way)
         return A
+
+    def _by_kernel(self, s: int, way: int, x: torch.Tensor) -> torch.Tensor | None:
+        """``x`` through shot ``s`` by its kernel as ``_through`` runs it, with the
+        places on the host; None where there is none.  With places on the card, as
+        passes have them, the kernel waits for a copy of them at each call."""
+        A = self._products(s)[way]
+        out = torch.empty(A.oshape, dtype=x.dtype, device=x.device)
+        return out if _written(A, x, out) else None
 
     def _in_place(self, way: int) -> bool:
         """Whether the kernels need no array more for a shot written where it was read.

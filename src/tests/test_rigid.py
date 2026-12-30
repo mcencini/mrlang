@@ -611,6 +611,36 @@ def test_a_trial_of_a_shot_has_all_it_reads_on_the_device(
     assert all(w is None or w.device.type == "cpu" for w in kept)
 
 
+def test_a_trial_runs_the_kernel_of_a_shot_as_a_reconstruction_does(
+    device, monkeypatch
+):
+    """On a card the product of a trial has its places there and the kernel waits for a
+    copy of them, which a shot's own call does not."""
+    still = mr.ShotSense(maps(device), masks("random"), VOXEL)._still
+    asked = []
+    monkeypatch.setattr(_stream, "available", lambda device: 1 << 40)
+    monkeypatch.setattr(_choices, "tries", lambda: True)
+
+    def pick(what, case, costs, runs, *_, **__):
+        ways = runs()
+        a, b = ways["kernels"](), ways[next(n for n in ways if n != "kernels")]()
+        assert rel(a, b) < 1e-6
+        return "kernels"
+
+    monkeypatch.setattr(_choices, "pick", pick)
+    alone = still._by_kernel
+    for way in range(3):
+        op = still._on_trial(0, way)
+        if (
+            alone(0, way, torch.ones(op.ishape, dtype=torch.complex64).to(device))
+            is None
+        ):
+            pytest.skip("no kernel here")
+        op._alone = lambda x, w=way: asked.append(w) or alone(0, w, x)
+        assert _composed.chosen(op, still.maps.device, torch.complex64) is None
+        assert asked[-1] == way
+
+
 @pytest.mark.parametrize("order", [(0, 1), (1, 0)], ids=["fewer first", "more first"])
 @pytest.mark.parametrize("room", [2, 3, 1000])
 def test_a_later_shot_is_held_to_its_own_memory(order, room, device, monkeypatch):
