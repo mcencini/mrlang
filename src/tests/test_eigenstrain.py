@@ -116,3 +116,50 @@ def test_compatible_strain_with_springs():
     )
     torch.testing.assert_close(u, d, rtol=2e-5, atol=1e-5)
     torch.testing.assert_close(reaction, torch.zeros_like(d), rtol=0, atol=3e-5)
+
+
+@pytest.mark.usefixtures("compiler")
+def test_large_compatible_lift_preserves_small_load():
+    from mrlang._vector_differences import GridDifferences
+
+    geometry = GridDifferences(
+        (0,), spacing=(1.0,), boundary=("clamp",), scheme="forward"
+    )
+    fixed = torch.tensor([[True, False]])
+    d = torch.tensor([[2.0**28, 0.0]], dtype=torch.complex64)
+    rest = torch.tensor([[-(2.0**28), 0.0]], dtype=d.dtype)
+
+    s = torch.tensor(1.0)
+
+    def response(f, c):
+        b = torch.cat((s * d[:, :1], f), dim=1)
+        u, r = anisotropic_equilibrium(
+            geometry,
+            b,
+            c,
+            shift=s,
+            iters=5,
+            tol=5e-6,
+            prescribed=fixed,
+            values=d,
+            eigenstrain=rest,
+            return_reaction=True,
+        )
+        return u[:, 1:], r[:, :1]
+
+    def exact(f, c):
+        x = f / (c[0] + s)
+        return x, -c[0] * x
+
+    args = torch.tensor([[1.0 + 0.5j]]), torch.tensor([2.0])
+    torch.testing.assert_close(response(*args), exact(*args))
+
+    def products(fn):
+        def loss(*args):
+            x, r = fn(*args)
+            return (x + 0.2j * r).abs().square().sum()
+
+        grad = torch.func.grad(loss, argnums=(0, 1))
+        return torch.func.jvp(grad, args, tuple(torch.ones_like(a) for a in args))
+
+    torch.testing.assert_close(products(response), products(exact))
