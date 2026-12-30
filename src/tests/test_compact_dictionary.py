@@ -61,7 +61,9 @@ def test_against_decoded_double(kind, signal, monkeypatch):
     torch.testing.assert_close(
         x.cdouble(), (row * by[..., None]).movedim(-1, 1), rtol=2e-6, atol=2e-6
     )
-    assert max(seen) == 512 and 1 in seen and 64 in seen and 8 in seen
+    # The two score blocks (64 + 8) share a single pass over the rows.
+    # The last decode gathers the selected rows for all 72 voxels.
+    assert seen == [512, 512, 1, 72] * 2
 
 
 @pytest.mark.parametrize("native", [False, True])
@@ -223,3 +225,48 @@ def test_older_cpu_module(monkeypatch):
     assert CompactDictionary(atoms).match(atoms).index.tolist() == [0, 1, 2]
     with pytest.raises(NotImplementedError, match="newer CPU formula"):
         CompactDictionary(atoms, native=True)
+
+
+@pytest.mark.parametrize(
+    "kind,signal",
+    [
+        (torch.float32, torch.float32),
+        (torch.float32, torch.complex64),
+        (torch.complex64, torch.complex64),
+    ],
+)
+def test_reuse_matches_one_block(kind, signal, monkeypatch):
+    gen = torch.Generator().manual_seed(765)
+    atoms = torch.randn(1025, 4, dtype=kind, generator=gen)
+    atoms[512] = atoms[1024] = atoms[7]
+    d = CompactDictionary(atoms)
+    x = torch.randn(4, 1103, dtype=signal, generator=gen)
+    x[:, 0] = atoms[7]
+    x[:, 1024] = 0
+    before = CompactDictionary(atoms)
+    monkeypatch.setattr(before, "_batch", lambda: 64)
+    assert d._batch() == 1024
+    first = before.match(x)
+    fit = d.match(x)
+    assert fit.index[[0, 1024]].tolist() == [7, 0]
+    assert torch.equal(first.index, fit.index)
+    assert torch.equal(first.scale, fit.scale)
+    assert torch.equal(before.project(x.clone()), d.project(x.clone()))
+    probe = torch.randn(x.shape, dtype=signal, generator=gen)
+
+    def derivative(dictionary):
+        v = x.clone().requires_grad_()
+        y = mr.priors.InDictionary(dictionary).prox(v, 1.0)
+        return torch.autograd.grad(y, v, probe)[0]
+
+    assert torch.equal(derivative(before), derivative(d))
+
+
+@pytest.mark.parametrize("k", [1, 31, 255, 513])
+def test_query_budget(k):
+    d = CompactDictionary(torch.ones(1025, k))
+    step = min(d._voxels, d._scores // d._tile())
+    assert step * d._tile() <= d._scores
+    assert d._batch() % step == 0
+    assert d._batch() <= 1024
+    assert d._batch() == step or d._batch() * k <= d._scores
