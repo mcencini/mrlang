@@ -506,3 +506,64 @@ time. Only 6 of 1,792 timed batches exceeded caller CPU time by over
 on alternating lines even the fastest BF16 plan took 3–5% longer than
 the fastest FP32 plan in both runs. Selecting a slow FP32 control would
 obscure that gap. No timing here changes production selection.
+
+### Full CG on generated CPU normals
+
+[precision_cg.py](../../bench/precision_cg.py) compares full `mr.cg` calls.
+Both precisions use the same named generated schedule, normalized maps
+for eight coils, the same complex64 right hand side and a shift of 0.25.
+The right hand side comes from applying the original shifted normal in
+complex128 to a known synthetic image. The benchmark checks relative image
+error and residual in the original system independently of the solver's
+stopping test on stored weights. Both must be at most `--target`.
+The first solve is recorded separately. Timed solves alternate order and
+must reproduce their first image exactly. Preparation, reference work and
+comparison of the returned images are outside the timed interval.
+
+With the CPU lines and solver libraries built, run from the repository root
+
+```sh
+PYTHONPATH=.:src OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 taskset -c 3 \
+    python bench/precision_cg.py --n 128 --rounds 16 --tol 0.001 --target 0.002
+```
+
+The modeled budget covers one plan's distinct retained tensor storage,
+reported pass workspace, the right hand side and four CG vectors. It
+excludes other process memory, reference data, library caches, allocator
+overhead, setup and the other benchmark variant. This is a feasibility
+check after planning, not a measured peak or hard allocation limit. A
+solve over budget is skipped, a missing comparison has a null ratio,
+and `--max-ratio` requires both solves to fit.
+
+Two runs on the same shared CPU with the v4 lines library above used a
+budget of 8 MiB, seed 254 and 16 alternating rounds per pattern. The
+solvers library SHA-256 was
+`22f313b2d7bfa3ba96f904edfd9ace0a66755b18ede059acebe75317ff7a489f`.
+Each row aggregates four sampling patterns at two sizes run twice.
+
+| CG tolerance | Median BF16 / FP32 time | Ratios ≤ 1 | Worst BF16 image error | Worst BF16 residual |
+|---|---:|---:|---:|---:|
+| 1e-5 | 0.972 | 12/16 | 0.001106 | 0.001080 |
+| 1e-3 | 0.980 | 12/16 | 0.001694 | 0.001396 |
+
+The larger saving came from stopping earlier when the requested quality
+allowed it. At 1e-3 each of the 16 BF16 comparisons took less time than
+at 1e-5, with a median time ratio of 0.572. The analogous FP32 ratio
+was 0.577. These fixtures passed the 0.002 target at both settings.
+A tighter tolerance on the stored problem alone cannot ensure the same
+residual against the original maps.
+
+| Size | Modeled KiB FP32 | Modeled KiB BF16 | Tighter budget in bytes |
+|---|---:|---:|---:|
+| 128² | 1728–1856 | 1216–1344 | 1572864 |
+| 256² | 6912–7424 | 4864–5376 | 6291456 |
+
+Repeating the 1e-3 run with `--budget` set to the last column admitted
+only BF16 on all eight problems. All eight passed both accuracy checks.
+The results do not set a default tolerance or choose a production plan.
+
+The shift matters. At 128² with `--shift 0.01 --tol 1e-5`, the BF16
+grid solve had relative residual 0.001631 against the original maps
+but relative image error 0.003144. A residual-only gate at 0.002 would
+have accepted it. The benchmark rejected it. The known-image check is
+available on these synthetic problems and cannot be assumed on scans.
