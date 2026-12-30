@@ -712,7 +712,7 @@ def figure(rows, to) -> None:
             for name in ("eager", "compiled"):
                 if found.get(name, {}).get("status") == "ok":
                     v = value(found[name])
-                    text = f"{v:.0f}" if v >= 10 else f"{v:.1f}"
+                    text = f"{v:.0f}" if v >= 10 else f"{v:.2g}"
                     at = (v, names.index(name))
                     ax.annotate(
                         text, at, (5, 0), textcoords="offset points", va="center"
@@ -725,7 +725,9 @@ def figure(rows, to) -> None:
             ax.tick_params(axis="x", which="both", color=soft, labelcolor=soft)
             ax.minorticks_off()
             if i == 0:
-                _, shape, coils, rank, frames, segments, _ = CASES[case]
+                how = next(iter(found.values()))["configuration"]
+                keys = ("shape", "coils", "rank", "frames", "segments")
+                shape, coils, rank, frames, segments = (how[k] for k in keys)
                 size = "×".join(map(str, shape)) + f", {coils} coils"
                 size += f"\nrank {rank}, {frames} frames" if rank > 1 else "\n"
                 size += f", {segments} seg." if segments > 1 else ""
