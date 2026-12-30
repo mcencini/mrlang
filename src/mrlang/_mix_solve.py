@@ -34,7 +34,7 @@ def shifted(
     return A x and check its shifted normal equation against A b.
     Round only the returned vector. For these two least-squares cases,
     switch from Cholesky to thin SVD when the shift is small relative
-    to the Gram, without truncating singular values.
+    to the Gram. Treat directions below their roundoff scale as null.
     At most tile vectors at once. Check each complex64 answer against the
     original local equation at relative tolerance tol. No iterative fallback.
     """
@@ -100,8 +100,18 @@ def shifted(
         )
         op = a.mH if project == "solution" else a
         if spectral:
-            u, sigma, vh = torch.linalg.svd(op, full_matrices=False)
-            gain = (sigma / (sigma.square() + lam)).unsqueeze(-1)
+            # Factor the same tall matrix in both solve directions. Exact
+            # dependencies can produce a tiny nonzero sigma, magnified by
+            # 1 / lam. Scale the rank test by the columns used in A v so a
+            # small, independent channel retains its own precision.
+            u, sigma, vh = torch.linalg.svd(a, full_matrices=False)
+            norms = torch.linalg.vector_norm(a, dim=-2)
+            scale = (vh.abs() @ norms.unsqueeze(-1)).squeeze(-1)
+            eps = max(a.shape[-2:]) * torch.finfo(sigma.dtype).eps
+            gain = sigma / (sigma.square() + lam)
+            gain = gain.masked_fill(sigma <= eps * scale, 0).unsqueeze(-1)
+            if project == "solution":
+                u, vh = vh.mH, u.mH
         else:
             diag.add_(lam)
             factor, info = torch.linalg.cholesky_ex(gram)

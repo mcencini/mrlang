@@ -226,3 +226,27 @@ def test_mix_weak_shift_preserves_small_direction(damp, adjoint):
     out = choose(op, b, damp=d)
     assert out.converged and out.method == "direct"
     torch.testing.assert_close(out.x, ref / (3 + 2 * d**2), rtol=1e-6, atol=1e-7)
+
+
+@pytest.mark.parametrize("adjoint", [False, True])
+def test_weak_shift_duplicate_columns(adjoint):
+    g = torch.Generator().manual_seed(259)
+    col = torch.randn(16, 1, dtype=torch.complex64, generator=g)
+    a = mr.Mix(col.repeat(1, 2), (2,))
+    op = a.H if adjoint else a
+    b = torch.randn(*op.oshape, dtype=col.dtype, generator=g)
+    damp = 1e-8
+    out = choose(op, b, damp=damp)
+    # The only nonzero singular value squared is twice the column power.
+    ref = op.H(b) / (2 * col.abs().square().sum() + damp**2)
+    assert out.converged
+    torch.testing.assert_close(out.x, ref, rtol=2e-5, atol=1e-7)
+
+
+def test_weak_shift_small_independent_channel():
+    # This small diagonal entry has no cancellation in its singular direction.
+    a = mr.Mix(torch.diag(torch.tensor([1.0, 1e-17])), (2,))
+    b = torch.tensor([1.0, 1e-17], dtype=torch.complex64)
+    out = choose(a, b, damp=1e-17)
+    assert out.converged
+    torch.testing.assert_close(out.x, torch.tensor([1.0, 0.5], dtype=b.dtype))
