@@ -1149,10 +1149,7 @@ def _taken(
             return None
         given = {n: functools.partial(w._apply_native, x) for n, w in fits.items()}
         if parts is not None:
-            alone = op.__dict__.get("_alone")  # as its caller runs them, if that can
-            if alone is None or alone(x) is None:
-                alone = functools.partial(_apply._run, parts[0])
-            given[PARTS] = functools.partial(alone, x)
+            given[PARTS] = lambda: _apply._run(parts[0], x)
         if card is not None and not op.__dict__.get("_in_lines"):
             called = {n: _called(op, device, fits.get(n)) for n in given}
             given = {n: functools.partial(run, x) for n, run in called.items()}
