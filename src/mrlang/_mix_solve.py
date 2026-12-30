@@ -140,6 +140,9 @@ def shifted(
         )
         op = a.mH if project == "solution" else a
         if spectral:
+            # Release the Gram panel before forming the thin SVD and its
+            # rank test. Both branches budget two square panels.
+            del diag, gram
             # Factor the same tall matrix in both solve directions. Exact
             # dependencies can produce a tiny nonzero sigma, magnified by
             # 1 / lam. Scale the rank test by the columns used in A v so a
@@ -201,9 +204,9 @@ def shifted(
             out[index] = solution.permute(2, 0, 1)
         # Do not keep the previous panel or factors alive during the
         # next allocation. Adjacent tiles can take different branches.
-        del diag, gram, a, op, target, solution, x, normal, residual
+        del a, op, target, solution, x, normal, residual
         if spectral:
             del u, sigma, vh, norms, scale, gain
         else:
-            del factor, info
+            del diag, gram, factor, info
     return result

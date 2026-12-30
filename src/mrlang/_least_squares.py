@@ -675,7 +675,13 @@ def _normal_solve(
             local, output_fft, input_fft = reduction
             data = output_fft.H(b) if output_fft is not None else b
             x = _mix_solve.shifted(
-                local, data, lam=lam, tol=tol, project="solution" if dual else "rhs"
+                local,
+                data,
+                lam=lam,
+                tol=tol,
+                project="solution" if dual else "rhs",
+                tile=alias_tile,
+                single=single,
             )
             del data
             reason = "independent dense Mix blocks"

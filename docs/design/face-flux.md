@@ -163,3 +163,49 @@ remain open.
   maximum errors were 0.07278, 0.01836 and 0.004601 on 9², 17² and 33²
   grids. The near fourfold reduction per refinement checks second-order
   spatial discretization separately from solving the discrete system.
+
+## Masked smooth TV in reconstruction
+
+The private CPU `_smooth_tv.SmoothTV` module supplies an energy and gradient
+to the existing `SmoothPrior` interface. It uses the same forward differences,
+edge mask and face weights as the Poisson example. This is an explicit choice
+of smooth regularizer. The existing nonsmooth TV prior remains unchanged.
+
+For each image and site, sum weighted squared forward differences over
+directions and both real and imaginary channels to get q. The contribution
+is `sqrt(q + sigma²) − sigma`, evaluated as `q / (sqrt(q + sigma²) + sigma)`
+to retain small edges. The gradient applies the generated adjoint to
+`w D x / sqrt(q + sigma²)`. This couples channels and directions at a site.
+Separate images in a batch have separate norms.
+
+```python
+net = SmoothTV(weights, spacing=voxel_size, boundary=("closed", "periodic"),
+               active=mask)
+prior = mr.priors.SmoothPrior(net, 0.07, sigma=0.4, spatial=2)
+image = mr.nmapg(A.N, A.H(y), prior)
+```
+
+Here the active mask controls regularization faces only. It leaves the
+encoding and the image domain intact. Supply finite nonnegative weights
+per direction or per face, positive spacing per axis and a positive scalar
+smoothing level. Pass learnable weights and spacing as `nn.Parameter`
+and keep them in their admissible domains. Smoothing is in network units
+after the prior divides by its optional scale.
+
+`src/tests/test_smooth_tv.py` compares with explicitly shifted arrays on
+masked FP64 batches with one and two channels. Maximum absolute differences
+were below 1.2e−13 for energy, joint gradients and Hessian products in
+image, spacing, weights and smoothing. The test also checks the explicit
+gradient and its image JVP.
+
+On one 4 × 5 complex64 SENSE case with four coils and six omitted samples,
+we formed the existing encoding normal by columns, with real and imaginary
+parts split, and independently differentiated the sliced prior in FP64.
+The stationarity residual relative to the right-hand side was 1.35e−6
+and the dense Newton correction relative to the image was 3.0e−6.
+Implicit derivatives of a linear probe differed from the dense Hessian
+solve at that image by at most 1.9e−5 in the right-hand side, 6.2e−7
+in smoothing and 2.2e−6 in face weights. These checks cover one converged
+example. The solver still uses its usual stopping rules. This CPU JIT
+experiment establishes neither a performance advantage nor image quality
+on measured data.
