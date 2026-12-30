@@ -1,0 +1,45 @@
+05:28:38
+192 volume 3 % AH
+  main a98c476f (solvers built at f0657e05, call at 4fa14a48, 
+    _Compose: trial, took 3d [pick line2] / launches 1; trial ms {'kernels': 0.1588, '3d [pick line2] / launches 1': 0.0657, '3d [read line2] / launches 1': 0.0661}
+    _Compose: wisdom, took 3d [pick line2] / launches 1; trial ms {}
+    _Compose: wisdom, took 3d [pick line2] / launches 1; trial ms {}
+    _Compose: wisdom, took 3d [pick line2] / launches 1; trial ms {}
+    _Compose: trial, took kernels; trial ms {'kernels': 2.4235, 'given: 3d 4*[pick(1|0) line1 line0(0|1)] / launches 1': 3.1973, 'given: 3d 4*[<line1(1|0) line0(0|1)] / launches 1': 2.4632, 'given: 3d 4*[<line0(1|0) line1(0|1)] / launches 1': 2.48, 'given: 3d 4*[pick(1|0) line0 line1(0|1)] / launches 1': 3.0903}
+  main a98c476f with 691 at e0c9227b (libraries as main a98c47
+    _Compose: trial, took 3d [pick line2] / launches 1; trial ms {'kernels': 0.16, '3d [pick line2] / launches 1': 0.0662, '3d [read line2] / launches 1': 0.0665}
+    _Compose: wisdom, took 3d [pick line2] / launches 1; trial ms {}
+    _Compose: wisdom, took 3d [pick line2] / launches 1; trial ms {}
+    _Compose: wisdom, took 3d [pick line2] / launches 1; trial ms {}
+    _Compose: trial, took given: 3d 4*[<line1(1|0) line0(0|1)] / launches 1; trial ms {'kernels': 2.4649, 'given: 3d 4*[pick(1|0) line1 line0(0|1)] / launches 1': 3.2014, 'given: 3d 4*[<line1(1|0) line0(0|1)] / launches 1': 2.4647, 'given: 3d 4*[<line0(1|0) line1(0|1)] / launches 1': 2.4756, 'given: 3d 4*[pick(1|0) line0 line1(0|1)] / launches 1': 3.0893}
+192 slab 25 % A
+  main a98c476f (solvers built at f0657e05, call at 4fa14a48, 
+    _Compose: trial, took kernels; trial ms {'kernels': 0.3514, 'given: 2d 128*[line1(1|0) pick(0|1)] / launches 128': 0.5791, 'given: 2d 128*[line1(1|0) read(0|1)] / launches 128': 0.3527}
+  main a98c476f with 691 at e0c9227b (libraries as main a98c47
+    _Compose: trial, took given: 2d 128*[line1(1|0) read(0|1)] / launches 128; trial ms {'kernels': 0.3651, 'given: 2d 128*[line1(1|0) pick(0|1)] / launches 128': 0.5782, 'given: 2d 128*[line1(1|0) read(0|1)] / launches 128': 0.3527}
+192 slab 25 % N
+  main a98c476f (solvers built at f0657e05, call at 4fa14a48, 
+    _Compose: trial, took kernels; trial ms {'kernels': 0.7866, 'given: 2d 4*[32*line1(1|0) 32*pick(0|1) 32*<line1(1|1)] / launches 4': 5.1933, 'given: 2d 4*[32*line1(1|0) 32*pick(0|1) 32*<line1(1|1)] / images 4': 1.0642, 'given: 2d 4*[32*line1(1|0) 32*pick(0|1) 32*<line1(1|1)] / images 2': 1.0996, 'given: 2d 4*[32*line1(1|0) 32*pick(0|1) 32*pick(1|0) 32*line1(0|1)] / images 4': 1.2469, 'given: 2d 4*[32*line1(1|0) 32*read(0|1) 32*<line1(1|1)] / images 4': 0.8244}
+  main a98c476f with 691 at e0c9227b (libraries as main a98c47
+    _Compose: trial, took given: 2d 4*[32*line1(1|0) 32*read(0|1) 32*<line1(1|1)] / images 4; trial ms {'kernels': 0.8278, 'given: 2d 4*[32*line1(1|0) 32*pick(0|1) 32*<line1(1|1)] / launches 4': 5.1917, 'given: 2d 4*[32*line1(1|0) 32*pick(0|1) 32*<line1(1|1)] / images 4': 1.0616, 'given: 2d 4*[32*line1(1|0) 32*pick(0|1) 32*<line1(1|1)] / images 2': 1.0993, 'given: 2d 4*[32*line1(1|0) 32*pick(0|1) 32*pick(1|0) 32*line1(0|1)] / images 4': 1.2484, 'given: 2d 4*[32*line1(1|0) 32*read(0|1) 32*<line1(1|1)] / images 4': 0.8251}
+192 slab 3 % A
+  main a98c476f (solvers built at f0657e05, call at 4fa14a48, 
+    _Compose: trial, took kernels; trial ms {'kernels': 0.2201, 'given: 2d 128*[line1(1|0) pick(0|1)] / launches 128': 0.2567, 'given: 2d 128*[line1>(1|1)] / launches 128': 0.398, 'given: 2d 128*[line1>(1|1)] / launches 64': 0.7217, 'given: 2d 128*[line1(1|0) read(0|1)] / launches 128': 0.2472}
+  main a98c476f with 691 at e0c9227b (libraries as main a98c47
+    _Compose: trial, took kernels; trial ms {'kernels': 0.2469, 'given: 2d 128*[line1(1|0) pick(0|1)] / launches 128': 0.2555, 'given: 2d 128*[line1>(1|1)] / launches 128': 0.3954, 'given: 2d 128*[line1>(1|1)] / launches 64': 0.7223, 'given: 2d 128*[line1(1|0) read(0|1)] / launches 128': 0.2475}
+256 slab 25 % A
+  main a98c476f (solvers built at f0657e05, call at 4fa14a48, 
+    _Compose: trial, took kernels; trial ms {'kernels': 0.5826, 'given: 2d 128*[line1(1|0) pick(0|1)] / launches 128': 0.9587, 'given: 2d 128*[line1(1|0) read(0|1)] / launches 128': 0.5911}
+  main a98c476f with 691 at e0c9227b (libraries as main a98c47
+    _Compose: trial, took given: 2d 128*[line1(1|0) read(0|1)] / launches 128; trial ms {'kernels': 0.5979, 'given: 2d 128*[line1(1|0) pick(0|1)] / launches 128': 0.961, 'given: 2d 128*[line1(1|0) read(0|1)] / launches 128': 0.5911}
+a98 192 volume 3 % AH 13.93 ms [['1', 11, ['kernels']]]
+a98 192 slab 25 % A 2.94 ms [['0', 11, ['kernels']]]
+a98 192 slab 25 % N 5.06 ms [['2', 11, ['kernels']]]
+a98 192 slab 3 % A 2.01 ms [['0', 8, ['kernels']]]
+a98 256 slab 25 % A 4.69 ms [['0', 11, ['kernels']]]
+p691 192 volume 3 % AH 14.59 ms [['1', 11, ['given: 3d 4*[<line1(1|0) line0(0|1)] / launches 1']]]
+p691 192 slab 25 % A 3.17 ms [['0', 11, ['given: 2d 128*[line1(1|0) read(0|1)] / launches 128']]]
+p691 192 slab 25 % N 5.46 ms [['2', 11, ['given: 2d 4*[32*line1(1|0) 32*read(0|1) 32*<line1(1|1)] / images 4']]]
+p691 192 slab 3 % A 2.00 ms [['0', 8, ['kernels']]]
+p691 256 slab 25 % A 5.07 ms [['0', 11, ['given: 2d 128*[line1(1|0) read(0|1)] / launches 128']]]
+end 05:29:22
