@@ -1,8 +1,9 @@
 // Several passes of common/differences.h in one sweep through memory, see `Swept` there.
 //
 // A block of threads has WIDE x HIGH entries of a plane and goes from plane to plane, LONG of
-// them; along two axes that is a part of a line, which goes from line to line of a slice.  What the updates make for the lift lies in shared memory for two planes, so the lift
-// follows a plane behind, and every array is read once and written once.
+// them; along two axes that is a part of a line, which goes from line to line of a slice.  What
+// the updates make for the lift lies in shared memory for two planes, so the lift follows a
+// plane behind, and every array is read once and written once.
 //
 // All of it happens where the arrays lie.  An update reads its neighbours before it, and those
 // may be of a block that has written them already: so the first entries of each block along an
@@ -38,6 +39,19 @@ inline bool fits(const Grid &grid, int64_t n) {
     if (grid.stride[k] != all)
       return false;
   return n % all == 0 && n < int64_t(1) << 32;
+}
+
+/// Whether so many entries keep a card at work.  A block goes its way a plane after the other,
+/// so what lies in one plane of each is all that is on its way at a time.  Too little of that
+/// for each processor, and the sweep takes the time that memory takes to answer: on an A40,
+/// 24 and 47 entries for each were slower than pass by pass, 195 and more faster.
+inline bool fills(int64_t n) {
+  constexpr int64_t LEAST = 128;
+  int device, processors;
+  return cudaGetDevice(&device) == cudaSuccess &&
+         cudaDeviceGetAttribute(&processors, cudaDevAttrMultiProcessorCount, device) ==
+             cudaSuccess &&
+         n / LONG >= LEAST * processors;
 }
 
 /// The first planes, rows and columns of all blocks in a volume, each entry once.  A slice is

@@ -143,6 +143,7 @@ def test_a_turn_in_one_sweep(card, library, monkeypatch, size, held, prior):
         return mr.pridu(mr.Diagonal(weights), b, near, step=0.5, iters=5, x0=start)
 
     monkeypatch.setattr(_tape, "_HALVED", 0 if held == "in halves" else 1 << 40)
+    monkeypatch.setenv("MRLANG_HOST_PROCESSORS", "0")  # which any size fills
     want = solve()
     monkeypatch.setattr(_tape, "_on_card", lambda device: True)
     widest = card_on_host.ctypes.c_int.in_dll(library, "card_widest")
@@ -150,6 +151,11 @@ def test_a_turn_in_one_sweep(card, library, monkeypatch, size, held, prior):
     assert rel(card(solve), want) < 2e-6 and rel(want, b) > 0.05
     if len(axes) == 3:
         assert widest.value == 512  # threads of a block, which other passes do not have
+        monkeypatch.setenv("MRLANG_HOST_PROCESSORS", "84")
+        widest.value = 0
+        assert (
+            rel(card(solve), want) < 2e-6 and widest.value == 256
+        )  # too few for a card
 
 
 @pytest.mark.parametrize("prior", ["TotalVariation", "TotalGeneralizedVariation"])
@@ -170,6 +176,7 @@ def test_a_gradients_turn_in_one_sweep(card, library, monkeypatch, prior):
         return given.grad
 
     monkeypatch.setattr(_tape, "_HALVED", 0)
+    monkeypatch.setenv("MRLANG_HOST_PROCESSORS", "0")
     want = solve()
     monkeypatch.setattr(_tape, "_on_card", lambda device: True)
     assert rel(card(solve), want) < 1e-4 and rel(want, y) > 0.05

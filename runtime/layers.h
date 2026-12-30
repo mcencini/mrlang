@@ -333,7 +333,8 @@ int64_t swept(V &v, const Layer &f, int64_t i, const Shared<W> &z, const Due &du
     if (!factors || factors->point || factors->part || factors->t <= 0 ||
         factors->in[0] != down.in[1] || !together(factors->layout, D) ||
         Field != bool(factors->second) ||
-        (Field && (factors->split != D * n || factors->ratio <= 0 || !together(factors->second, D * (D + 1) / 2))))
+        (Field && (factors->split != D * n || factors->ratio <= 0 ||
+                   !together(factors->second, D * (D + 1) / 2))))
       return i;
     end.layout[0] = *factors->layout;
     end.t[0] = real(factors->t);
