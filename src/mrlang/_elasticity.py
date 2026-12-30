@@ -41,12 +41,16 @@ def _lame(u, lam, mu):
 def _isotropic_stress(grid, u, lam, mu):
     _lame(u, lam, mu)
     strain = grid.symmetric_gradient(u)
+    return strain, _isotropic_law(grid, strain, lam, mu)
+
+
+def _isotropic_law(grid, strain, lam, mu):
     n = len(grid.axes)
     # The first n entries are the diagonal. The packed shear components
     # already include sqrt(2), so their product counts both off-diagonals.
     pressure = lam * strain[:n].sum(0)
     shear = 2 * mu * strain
-    return strain, torch.cat((shear[:n] + pressure, shear[n:]))
+    return torch.cat((shear[:n] + pressure, shear[n:]))
 
 
 def anisotropic(
@@ -79,8 +83,13 @@ def _material(grid, u, stiffness):
 
 
 def _stress(grid, u, stiffness):
-    n = _material(grid, u, stiffness)
+    _material(grid, u, stiffness)
     strain = grid.symmetric_gradient(u)
+    return strain, _anisotropic_law(grid, strain, stiffness)
+
+
+def _anisotropic_law(grid, strain, stiffness):
+    n = len(grid.pairs)
     # Each off-diagonal entry contributes to both rows. Keep only the
     # stress channels, without expanding a spatial matrix or global Hessian.
     stress = [torch.zeros_like(s) for s in strain]
@@ -92,7 +101,7 @@ def _stress(grid, u, stiffness):
             if i != j:
                 stress[j] = stress[j] + c * strain[i]
             k += 1
-    return strain, torch.stack(stress)
+    return torch.stack(stress)
 
 
 class _Stiffness(LinearOperator):
@@ -147,6 +156,7 @@ def anisotropic_equilibrium(
     values: torch.Tensor | None = None,
     return_reaction: bool = False,
     springs: tuple[torch.Tensor, torch.Tensor] | None = None,
+    eigenstrain: torch.Tensor | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Implicit shifted equilibrium for one complex64 CPU load.
 
@@ -158,12 +168,13 @@ def anisotropic_equilibrium(
     including the shift and subtracting applied and spring forces.
     Optional springs=(rate, anchor) exert rate * (anchor - u) componentwise.
     Both fields match the load shape and rates are real and nonnegative.
+    Optional stress-free eigenstrain uses the packed strain channels.
     """
     return _equilibrium(
         grid,
         load,
         (stiffness,),
-        _stress,
+        _anisotropic_law,
         shift,
         iters,
         tol,
@@ -171,6 +182,7 @@ def anisotropic_equilibrium(
         values,
         return_reaction,
         springs,
+        eigenstrain,
     )
 
 
@@ -187,19 +199,20 @@ def isotropic_equilibrium(
     values: torch.Tensor | None = None,
     return_reaction: bool = False,
     springs: tuple[torch.Tensor, torch.Tensor] | None = None,
+    eigenstrain: torch.Tensor | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Implicit shifted solve with scalar or spatial isotropic Lamé moduli.
 
     Check shear and volumetric eigenvalues directly in the material basis.
     This includes semidefinite materials because the shift is positive.
-    Prescribed components, springs and optional support reactions follow the
+    Prescribed components, springs, eigenstrain and support reactions follow the
     same convention as anisotropic_equilibrium.
     """
     return _equilibrium(
         grid,
         load,
         (lam, mu),
-        _isotropic_stress,
+        _isotropic_law,
         shift,
         iters,
         tol,
@@ -207,6 +220,7 @@ def isotropic_equilibrium(
         values,
         return_reaction,
         springs,
+        eigenstrain,
     )
 
 
@@ -258,7 +272,7 @@ def _equilibrium(
     grid,
     load,
     material,
-    stress,
+    law,
     shift,
     iters,
     tol,
@@ -266,13 +280,14 @@ def _equilibrium(
     values,
     return_reaction,
     springs,
+    eigenstrain,
 ):
     from . import _grid_equilibrium
     from ._differences import _AllValid
 
     _grid_equilibrium.check(load, shift, iters, tol)
     grid._check(load, len(grid.axes))
-    if stress is _isotropic_stress:
+    if law is _isotropic_law:
         _lame(load, *material)
         lam, mu = (v.detach().double() for v in material)
         bulk = len(grid.axes) * lam + 2 * mu
@@ -282,11 +297,28 @@ def _equilibrium(
     else:
         _dominant(grid, load, *material)
 
-    def elastic(geometry, x, *coefficients):
-        _, sigma = stress(geometry, x, *coefficients)
+    def internal(geometry, strain, *coefficients):
+        sigma = law(geometry, strain, *coefficients)
         return geometry.symmetric_gradient(sigma, adjoint=True)
 
+    def elastic(geometry, x, *coefficients):
+        return internal(geometry, geometry.symmetric_gradient(x), *coefficients)
+
     rhs, coefficients, action = load, material, elastic
+    if eigenstrain is not None:
+        if (
+            not isinstance(eigenstrain, torch.Tensor)
+            or eigenstrain.device != load.device
+            or eigenstrain.dtype != load.dtype
+            or eigenstrain.layout != torch.strided
+            or eigenstrain.shape != (len(grid.pairs), *load.shape[1:])
+        ):
+            raise TypeError("expected a packed complex64 CPU eigenstrain field")
+        if not bool(_AllValid.apply(torch.isfinite(eigenstrain))):
+            raise ValueError("need finite eigenstrain")
+        # Only the load changes. Keep the CG action linear in x.
+        rhs = rhs + internal(grid, eigenstrain, *material)
+
     if springs is not None:
         rate, anchor = _spring_fields(load, springs)
         # A diagonal spring on a prescribed component cannot drive
@@ -295,7 +327,7 @@ def _equilibrium(
         if prescribed is not None:
             _grid_equilibrium.check_mask(load, prescribed)
             free_rate = torch.where(prescribed, 0, rate)
-        rhs = load + free_rate * anchor
+        rhs = rhs + free_rate * anchor
         coefficients = (free_rate, *material)
 
         def action(geometry, x, diagonal, *coefficients):
@@ -320,8 +352,11 @@ def _equilibrium(
     if not return_reaction:
         return u
     # The free residual is numerical error, not a support force.
+    strain = grid.symmetric_gradient(u)
+    if eigenstrain is not None:
+        strain = strain - eigenstrain
     reaction = torch.where(
-        prescribed, elastic(grid, u, *material) + shift * u - load, 0
+        prescribed, internal(grid, strain, *material) + shift * u - load, 0
     )
     # If both arguments are the very same variable, extension is
     # identically zero here. Avoid two opposite, possibly overflowing

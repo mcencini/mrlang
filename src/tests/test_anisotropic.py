@@ -8,7 +8,7 @@ from test_differences import direct
 from test_stencil import compiler  # noqa: F401
 
 
-def reference(grid, u, c):
+def reference(grid, u, c, eigenstrain=None):
     jac = torch.stack(
         [
             torch.stack(
@@ -24,6 +24,8 @@ def reference(grid, u, c):
     n = len(grid.axes)
     i, j = torch.triu_indices(n, n, offset=1)
     strain = torch.cat((e.diagonal(dim1=0, dim2=1).movedim(-1, 0), 2**0.5 * e[i, j]))
+    if eigenstrain is not None:
+        strain = strain - eigenstrain
     # Expand the upper triangle independently of the production contraction.
     size = strain.shape[0]
     idx = torch.zeros(size, size, dtype=torch.long)
