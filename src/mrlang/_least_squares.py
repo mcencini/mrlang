@@ -418,7 +418,7 @@ class _Aliases(NamedTuple):
             phase = _turn(turns).view(self.count, *([1] * len(self.strides)))
         return phase
 
-    def solve(self, b, lam, tol, dual):
+    def solve(self, b, lam, tol, dual, *, tile=1024, single=False):
         # In phase-adjusted coordinates the projector averages R copies.
         # At each short-grid site the normal is M.H G² M / R for the coil
         # matrix M and diagonal gains G. See docs/design/least-squares.md.
@@ -439,6 +439,8 @@ class _Aliases(NamedTuple):
             lam=lam,
             tol=tol,
             normal_divisor=r,
+            tile=tile,
+            single=single,
             row_gain=self.gain,
             project="solution" if dual else "rhs",
         )
@@ -619,7 +621,22 @@ def _cg(a, rhs, lam, tol, iters, check):
 
 
 @torch.no_grad()
-def _normal_solve(a, b, damp, tol, iters, check, size, method, reason, reduction, dual):
+def _normal_solve(
+    a,
+    b,
+    damp,
+    tol,
+    iters,
+    check,
+    size,
+    method,
+    reason,
+    reduction,
+    dual,
+    *,
+    alias_tile=1024,
+    single=False,
+):
     lam = damp**2
     with _stream.reserve(b, size / b.nbytes):
         # CG overwrites its starting residual. Even an adjoint returning a
@@ -633,7 +650,7 @@ def _normal_solve(a, b, damp, tol, iters, check, size, method, reason, reduction
             x = torch.zeros_like(rhs)
             reason = "stationary zero start"
         elif isinstance(reduction, _Aliases):
-            x = reduction.solve(b, lam, tol, dual)
+            x = reduction.solve(b, lam, tol, dual, tile=alias_tile, single=single)
             reason = f"independent SENSE alias groups of {reduction.count}"
             if reduction.gain is not None:
                 reason += " with sample weights"

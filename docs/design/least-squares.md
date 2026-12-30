@@ -633,3 +633,86 @@ payback. Replaying all four methods outside timing and evaluating the
 normal with FP64 coil power gave worst relative residual below 8e-6
 at tolerance 1e-5. The example illustrates a selection failure on this
 mix. Host contention can also affect measured totals.
+
+### Joint factor precision and solver choice for Cartesian aliases
+
+The private CPU entry point below accepts fixed, untracked data for
+the regular product grids described above, including weighted grids.
+It requires positive damping. Existing public solves and tuned policies
+keep their original precision. This experiment excludes derivatives.
+
+```python
+from mrlang._precision_solve import solve_aliases
+
+choice = solve_aliases(A, data, damp=0.5, max_gram_bytes=128 * 1024)
+print(choice.result.method, choice.precision, choice.peak_gram_bytes)
+print(choice.refusals, choice.result.normal_residual)
+```
+
+By default try a single-precision Gram and Cholesky solve, retry in
+double precision on a numerical refusal, then use bound complex64 CG
+if both direct candidates fail or cannot fit. A group larger than
+`iters` also sends an automatic solve to CG. Check the original damped
+normal equation after every solve. A failed CG solve raises.
+`method="direct"` disables the CG fallback. Setting `precision="single"`
+or `"double"` pins both direct and its factor precision, even with
+`method="auto"`. Explicit `method="cg"` skips direct trials and rejects
+a factor precision lock. The reported factor precision is then `None`.
+
+For R aliases, `max_gram_bytes` bounds one explicit Gram tile at
+8 R² or 16 R² bytes per site, up to 1,024 sites. The planner reduces
+the tile width before excluding a candidate. `peak_gram_bytes` is the
+largest planned tile across attempted candidates, including failed
+attempts or a stationary solve that skips allocation. This cap excludes
+Cholesky or SVD factors, projections, weights, vectors and library
+scratch. It cannot bound process memory. The existing `max_state_bytes`
+excludes direct entirely and checks CG's four image vectors plus one
+data vector. Setting the Gram cap to zero permits only CG.
+
+In single mode, form the projected right side in complex128 and cast
+it for the triangular solve. Refuse nonfinite Grams and shifts
+λ = damp² at or below √ε₃₂ times the largest unshifted diagonal on
+the tile. This screen alone cannot establish accuracy. Recompute the
+local residual r of the rounded solution x with complex128 products
+using the original weighted columns. In addition to the usual local
+relative residual test, require
+
+    ||r|| ≤ λ ||x|| tol / (1 + tol).
+
+In exact arithmetic the local shifted normal has minimum eigenvalue
+at least λ. Hence the error is at most ||r|| / λ and the true solution
+norm is at least ||x|| − ||r|| / λ. This gives the relative error test
+for nonzero solutions. It covers the local projected system, excluding
+FFT, phase and residual evaluation roundoff. Double retries retain the
+existing local checks and weak-shift SVD path.
+
+For a CPU example use `PYTHONPATH=src:src/tests` and run
+
+```python
+import mrlang as mr
+import torch
+from mrlang._precision_solve import solve_aliases
+from test_precond import disc, smooth_maps
+
+torch.set_num_threads(1)
+maps = smooth_maps(8, 64, 64)
+line = torch.arange(64) % 2 == 1
+mask = mr.Sampling(line[:, None] & line[None, :], maps.shape)
+A = mask @ mr.FFT(maps.shape, (1, 2)) @ mr.Coils(maps, (64, 64))
+data = A(disc(64))
+for damp in (1.0, 0.1, 0.005):
+    for options in ({}, {"precision": "double"}, {"max_gram_bytes": 0}):
+        decision = solve_aliases(A, data, damp=damp, **options)
+        result = decision.result
+        print(decision.precision, decision.peak_gram_bytes, decision.refusals,
+              result.iterations, result.normal_residual / result.initial_normal_residual)
+```
+
+Single passed at damping 1 and 0.1 with a 128 KiB Gram versus 256 KiB
+for double. At 0.005 the shift screen selected double on retry.
+Zero Gram budget gave CG in 10, 25 and 30 iterations respectively.
+All nine relative normal residuals were below 1.15e-6 at tolerance
+1e-5. Six warm rotating rounds on a shared CPU gave median complete
+times of 10.39, 9.12 and 29.44 ms for automatic, double and CG at
+damping 1. At 0.1 these were 9.29, 10.07 and 63.51 ms. The policy
+prioritizes smaller Gram storage. The faster factor precision varied.

@@ -29,8 +29,13 @@ def shifted(
     normal_divisor: int = 1,
     row_gain: torch.Tensor | None = None,
     project: Literal["rhs", "solution"] | None = None,
+    single: bool = False,
 ) -> torch.Tensor:
-    """Solve (A* A + lam I) x = b in complex128.
+    """Solve (A* A + lam I) x = b in complex128 by default.
+
+    With single=True use complex64 Gram, Cholesky and triangular solves
+    only for projected right sides. Retain the complex128 projection
+    and check the returned solution against the complex128 operator.
 
     For alias groups divide A* A by normal_divisor in both equations,
     leaving the projection itself unscaled. Optional row_gain G replaces
@@ -49,6 +54,8 @@ def shifted(
         or normal_divisor < 1
     ):
         raise ValueError("need a positive integer normal divisor")
+    if single and project != "rhs":
+        raise ValueError("single precision requires projected data")
     adjoint = type(encoding) is _Adjoint
     if adjoint:
         encoding = encoding.op
@@ -115,10 +122,17 @@ def shifted(
             a = a.mH
         if row_gain is not None:
             a = a * row_gain
-        gram = a.mH @ a
+        matrix = a.cfloat() if single else a
+        gram = matrix.mH @ matrix
+        del matrix
         if normal_divisor != 1:
             gram.div_(normal_divisor)
         diag = gram.diagonal(dim1=-2, dim2=-1)
+        if single and (
+            not bool(torch.isfinite(gram).all())
+            or lam <= math.sqrt(bounds.eps) * float(diag.real.amax())
+        ):
+            raise FloatingPointError("unsafe single-precision Gram or weak shift")
         # Gram roundoff of order eps * scale can dominate a weak shift.
         # Keep roughly half of double precision in reserve. Only the
         # projected solves have the original data needed for the SVD.
@@ -160,7 +174,7 @@ def shifted(
                 if project == "rhs":
                     # Rounding A* b can amplify errors by up to 1 / lam.
                     target = a.mH @ target
-                solution = torch.cholesky_solve(target, factor)
+                solution = torch.cholesky_solve(target.to(factor.dtype), factor)
                 if project == "solution":
                     # Cancel the null-space component before rounding.
                     solution = a @ solution
@@ -179,5 +193,13 @@ def shifted(
             residual = normal + lam * x - target
             if not bool((residual.norm(dim=1) <= tol * target.norm(dim=1)).all()):
                 raise FloatingPointError("Mix block failed the original residual check")
+            if single:
+                # The exact shifted solution differs by at most ||r||/lam.
+                # Use ||x_exact|| >= ||x|| - ||r||/lam for a relative test.
+                limit = lam * (tol / (1 + tol)) * x.norm(dim=1)
+                if not bool((residual.norm(dim=1) <= limit).all()):
+                    raise FloatingPointError("single-precision local image error")
             out[index] = solution.permute(2, 0, 1)
+        # Release views too before allocating the next Gram tile.
+        del diag, gram
     return result
