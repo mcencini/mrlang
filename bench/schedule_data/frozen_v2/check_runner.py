@@ -265,6 +265,8 @@ def shots(row, dev) -> dict:
         if ours is None:
             out[f"{name}: no shots found"] = False
             continue
+        if not ours.pattern:
+            out[f"{name}: a kernel that a choice asks is not the call's"] = asked(ours, op, x, w)
         ways = ours.ways()
         if not ways.made:
             out[f"{name}: no way for these shots"] = None
@@ -288,6 +290,38 @@ def shots(row, dev) -> dict:
             True,
         ]
     return out
+
+
+def asked(ours, op, x, w) -> bool | None:
+    """A first call whose choice runs the kernel of a shot to see whether there is one."""
+    from mrlang import _composed
+
+    plain, asks = _composed.chosen, []
+
+    def chosen(product, *a, **k):
+        if (as_called := product.__dict__.get("_as_called")) is not None:
+            asks.append(as_called(_example(product, ours.lines.maps.device)) is not None)
+        return None  # by the kernels
+
+    for s in ours.some:
+        ours.lines.shots[s].pop("taken", None)
+    ways, ours.lines._ways = ours.lines._ways, {}
+    _composed.chosen = chosen
+    try:
+        w.begin()
+        op(x)
+        told = w.end(ours)
+    finally:
+        _composed.chosen, ours.lines._ways = plain, ways
+        for s in ours.some:
+            ours.lines.shots[s].pop("taken", None)
+    if not any(asks):
+        return None  # no kernel here to ask
+    return all(name.startswith("kernel ") for name in told)
+
+
+def _example(product, dev):
+    return torch.zeros(product.ishape, dtype=torch.complex64, device=dev)
 
 
 def storage(row, dev) -> dict:

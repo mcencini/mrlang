@@ -347,6 +347,7 @@ class Witness:
         _composed.ways = all_named
         trial(_choices, "pick")
         trial(_composed, "_own_of")
+        trial(shots, "_as_called")  # asks whether a shot has a kernel by running it
         run = _apply._run
 
         def ran(op, *a, **k):
@@ -848,6 +849,32 @@ class Row:
             r["max_abs"], r["worst"] = most, place
         return off
 
+    def _library_work(self) -> int:
+        """Gives back the work space of PyTorch's own transforms and matrix products,
+        which make maps from kernels, and says how large it was.  There is one for the
+        process, taken by whoever comes first, so it is not what a route holds: each is
+        charged what its own warm call takes of it (``_works_with``)."""
+        torch, sizes = self.torch, []
+        for name, clear in (
+            ("fft_plans_bytes", torch.backends.cuda.cufft_plan_cache[self.dev.index].clear),
+            ("blas_work_bytes", torch._C._cuda_clearCublasWorkspaces),
+        ):
+            had = torch.cuda.memory_allocated()
+            clear()
+            sizes.append(had - torch.cuda.memory_allocated())
+            setattr(self, name, max(sizes[-1], getattr(self, name, 0)))
+        return sum(sizes)
+
+    def _works_with(self, run, x) -> int:
+        """The bytes of that work space that one warm call of a route takes."""
+        if not self.card:
+            return 0
+        self.held()
+        y = run(x)
+        del y
+        self.sync()
+        return self._library_work()
+
     def held(self) -> tuple[int, int]:
         """The bytes that stay with nothing running: PyTorch's, and all others of this
         process, which are the kernels' code, tables and plans."""
@@ -857,12 +884,7 @@ class Row:
         self.sync()
         self.runtime._give_back()
         cuda = self.torch.cuda
-        # The work space of PyTorch's own transforms, which make maps from kernels: one
-        # for the process, whoever comes first, so no route's own.
-        had = cuda.memory_allocated()
-        self.torch.backends.cuda.cufft_plan_cache[self.dev.index].clear()
-        plans = had - cuda.memory_allocated()
-        self.fft_plans_bytes = max(plans, getattr(self, "fft_plans_bytes", 0))
+        self._library_work()
         free, total = cuda.mem_get_info()
         return cuda.memory_allocated(), total - free - cuda.memory_reserved()
 
@@ -1115,6 +1137,8 @@ class Row:
             short = _lattice.stand_in(by, dev)
             forms = {"given": by} if short is by else {"short": short, "given": by}
             ways = st.Ways(forms, dev)
+            if short is not by and "short: " not in _composed._forms(short, dev):
+                row["listed_twice"] = self._once(ways)
         for way in ways.candidates:
             way.pop("counts", None)
             if way["state"] != "eligible":
@@ -1283,6 +1307,22 @@ class Row:
             row["kernels_absent_reason"] = why
             row["kernels_structurally_absent"] = True
 
+    def _once(self, ways) -> dict:
+        """Takes the short name of a way off the list where a call has one form alone
+        (listed lines) and the way as given is the same: all that the library says of
+        their launches.  Which names went, and what they are now."""
+        gone = {}
+        for name, made in list(ways.made.items()):
+            same = ways.made.get(name.replace("short / ", "given / ", 1))
+            if same is None or same is made:
+                continue
+            if self.witness.passes(made) == self.witness.passes(same):
+                gone[name] = name.replace("short / ", "given / ", 1)
+                del ways.made[name]
+        ways.candidates = [w for w in ways.candidates if w["name"] not in gone]
+        ways.selected = gone.get(ways.selected, ways.selected)
+        return gone
+
     def _forced(self, op, name: str):
         """``op`` over again, on the same arrays, as one that goes this way when called."""
         from mrlang import _composed, _lattice
@@ -1379,7 +1419,10 @@ class Row:
                 kept[n] = dict(kept[n], first_beside=kept[n]["beside"], beside=0)
                 if self.card and shots is None:
                     kept[n]["beside"] = self._beside_again(n, op, x)
-            total = {n: k["torch"] + k["beside"] for n, k in kept.items()}
+                kept[n]["library_work"] = self._works_with(self.runs[n], x)
+            total = {
+                n: k["torch"] + k["beside"] + k["library_work"] for n, k in kept.items()
+            }
             for n, r in found.items():
                 r["peak_without_resident_bytes"] = r["peak_bytes"]
                 r["peak_bytes"] = [p + total[n] for p in r["peak_bytes"]]
@@ -1393,7 +1436,8 @@ class Row:
                 limit = self.row["card_bytes"] - self.row["baseline_bytes"]
                 self.row["shared_tables_and_code_bytes"] = loaded
                 self.row["fft_plans_bytes"] = self.fft_plans_bytes
-                loaded += self.fft_plans_bytes
+                self.row["blas_work_bytes"] = self.blas_work_bytes
+                loaded += self.fft_plans_bytes + self.blas_work_bytes
                 self.row["device_limit_bytes"] = limit
                 most = max(max(r["peak_bytes"]) for r in found.values())
                 if most + loaded > limit:
