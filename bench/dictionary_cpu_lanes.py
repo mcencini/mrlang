@@ -19,10 +19,12 @@ class Grouped(CompactDictionary):
 
 
 @torch.no_grad()
-def measure(seed, complex_rows, snr, *, count=400, trials=9):
+def measure(seed, complex_rows, snr, *, count=400, trials=9, ordered=False):
     op, data, atoms, rates, _, _ = fixture(seed, complex_rows, snr, count=count)
     b = op.H(data)
     initial = mr.cg(op.N, b, iters=8)
+
+    variants = ("lanes", "ordered") if ordered else ("grouped", "lanes")
 
     def execute(name, trace=None):
         backend = Grouped if name == "grouped" else CompactDictionary
@@ -42,10 +44,12 @@ def measure(seed, complex_rows, snr, *, count=400, trials=9):
         d = (
             mr.Dictionary(atoms, rates[:, None])
             if name == "ordinary"
-            else cls(atoms, rates[:, None], native=True)
+            else cls(atoms, rates[:, None], native=True, ordered=name == "ordered")
         )
         if name == "lanes" and not (d._dense or d._stream):
             raise RuntimeError("rebuild the CPU formula module")
+        if name == "ordered" and d._reach is None:
+            raise RuntimeError("ordered compact scoring unavailable")
         first = d.match(initial)
         result = mr.fista(
             op.N, b, mr.priors.InDictionary(d), x0=initial.clone(), iters=40, step=0.95
@@ -59,7 +63,7 @@ def measure(seed, complex_rows, snr, *, count=400, trials=9):
         )
 
     controls = []
-    for name in ("grouped", "lanes"):
+    for name in variants:
         trace = []
         _, ref, _ = execute(name, trace)
         assert len(trace) == 41
@@ -68,7 +72,10 @@ def measure(seed, complex_rows, snr, *, count=400, trials=9):
     if not all(equal(a, b) for a, b in zip(*controls, strict=True)):
         raise AssertionError("trajectory changed")
 
-    paths = ["ordinary", "grouped", "lanes"]
+    paths = ["ordinary", *variants]
+    if ordered:
+        for name in paths:
+            execute(name)
     times = {key: [] for key in paths}
     memory = {}
     for trial in range(trials):

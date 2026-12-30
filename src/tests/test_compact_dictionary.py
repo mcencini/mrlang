@@ -362,7 +362,8 @@ def test_native_index_only_module(monkeypatch):
     assert d.match(torch.eye(4)).index.tolist() == list(range(4))
 
 
-def test_native_streamed_derivatives():
+@pytest.mark.parametrize("ordered", [False, True])
+def test_native_streamed_derivatives(ordered):
     class Grouped(CompactDictionary):
         _short = 0
 
@@ -375,7 +376,7 @@ def test_native_streamed_derivatives():
     v = torch.randn(4, 1033, dtype=torch.complex64, generator=gen)
 
     def derivatives(cls):
-        d = cls(atoms, native=True)
+        d = cls(atoms, native=True, ordered=ordered)
         assert d.match(x).index[:2].tolist() == [511, 0]
         prior = mr.priors.InDictionary(d)
         primal = x.clone().requires_grad_()
@@ -392,3 +393,82 @@ def test_native_streamed_derivatives():
         derivatives(CompactDictionary), derivatives(Grouped), strict=True
     ):
         assert torch.equal(new, old)
+
+
+@pytest.mark.parametrize("k,rows", [(1, 513), (4, 1025), (5, 4096), (8, 4179)])
+@pytest.mark.parametrize(
+    "kind,signal",
+    [
+        (torch.float32, torch.float32),
+        (torch.float32, torch.complex64),
+        (torch.complex64, torch.complex64),
+    ],
+)
+def test_ordered_native_matches_exhaustive(k, rows, kind, signal):
+    from mrlang._compact_dictionary import _library
+
+    if not hasattr(_library(), "mrlang_cpu_formula_compact"):
+        pytest.skip("CPU module lacks native FP16 conversions")
+    rng = torch.Generator().manual_seed(781)
+
+    def sample(n, dtype=kind):
+        return torch.randn(n, k, dtype=dtype, generator=rng)
+
+    # Tight clusters, a loose group, a nearly coincident group, and an
+    # identical atom in the final group. The last panel can have a tail.
+    atoms = sample((rows + 63) // 64).repeat_interleave(64, 0)[:rows]
+    atoms += 1e-4 * sample(rows)
+    atoms[64:128] = sample(64)
+    atoms[-1] = atoms[0]
+    d = CompactDictionary(atoms, native=True, ordered=True)
+    ref = CompactDictionary(atoms, native=True)
+    assert d._reach is not None
+    assert d._length.nbytes == rows * 4
+    assert d._reach.nbytes == ((rows + 63) // 64) * 8
+    x = sample(1035, signal)
+    x[:8] = atoms[::64][:8]
+    x[8] = 0
+    x[9] *= 1e-38
+    x[10] *= 1e35
+    x = x.view(15, 69, k).movedim(2, 1)
+    for axis, image in [(1, x), (0, x.movedim(1, 0))]:
+        got, want = d.match(image, axis), ref.match(image, axis)
+        assert torch.equal(got.index, want.index)
+        assert torch.equal(got.scale, want.scale)
+        assert torch.equal(
+            d.project(image.clone(), axis), ref.project(image.clone(), axis)
+        )
+    x[-1, :, -1] = float("nan")
+    with pytest.raises(ValueError, match="finite"):
+        d.match(x, 1)
+
+
+def test_ordered_native_fallback(monkeypatch):
+    from mrlang import _compact_dictionary as compact
+
+    atoms = torch.eye(4).repeat(257, 1)
+    with pytest.raises(ValueError, match="native"):
+        CompactDictionary(atoms, ordered=True)
+    with pytest.raises(TypeError, match="ordered"):
+        CompactDictionary(atoms, native=True, ordered=1)
+    lib = compact._library()
+
+    class Previous:
+        mrlang_cpu_formula_group = lib.mrlang_cpu_formula_group
+        mrlang_cpu_formula_nearest = lib.mrlang_cpu_formula_nearest
+        mrlang_cpu_formula_nearest_dense_scores = (
+            lib.mrlang_cpu_formula_nearest_dense_scores
+        )
+
+    class Reject(Previous):
+        def mrlang_cpu_formula_compact_prepare(*args):
+            return 0
+
+        def mrlang_cpu_formula_compact(*args):
+            pytest.fail("unvalidated decoder")
+
+    for module in (Previous, Reject):
+        monkeypatch.setattr(compact, "formula_library", lambda kind, m=module: m)
+        d = CompactDictionary(atoms, native=True, ordered=True)
+        assert d._reach is d._length is None
+        assert d.match(torch.eye(4)).index.tolist() == list(range(4))

@@ -4,6 +4,7 @@
 
 #include "../cones_maker.h"
 #include "nearest.h"
+#include "compact.h"
 #include "../formula_writer.h"
 
 #include <algorithm>
@@ -429,6 +430,30 @@ MRLANG_EXPORT void mrlang_cpu_formula_read(const void *program, int64_t *sizes, 
 }
 
 MRLANG_EXPORT int32_t mrlang_cpu_formula_group() { return GROUP; }
+
+#ifdef __FLT16_MANT_DIG__
+MRLANG_EXPORT int mrlang_cpu_formula_compact_prepare(
+    const uint16_t *codes, const float *length, int k, int parts,
+    const float *unit, int rows, float *reach) {
+  if (k < 1 || k > 8 || (parts != 1 && parts != 2) || rows < 1 || rows > 512)
+    return 0;
+  return Compact{codes, length, k, parts}.prepare(unit, rows, reach);
+}
+
+MRLANG_EXPORT int mrlang_cpu_formula_compact(
+    const uint16_t *codes, const float *length, int k, int parts,
+    const float *reach, int rows, const float *x, int count, int paired,
+    int64_t *index, float *signals) {
+  if (k < 1 || k > 8 || (parts != 1 && parts != 2) || rows < 1)
+    return 0;
+  Compact d{codes, length, k, parts};
+  if (parts == 2)
+    return d.match<true, true>(reach, rows, x, count, index, signals);
+  if (paired)
+    return d.match<false, true>(reach, rows, x, count, index, signals);
+  return d.match<false, false>(reach, rows, x, count, index, signals);
+}
+#endif
 
 /// The same exhaustive NEAREST for one dense tile with no padding or
 /// permutation. Rows and voxels have k entries, complex pairs interleaved.
