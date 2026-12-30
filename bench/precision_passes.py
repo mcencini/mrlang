@@ -49,15 +49,21 @@ def prepare(maps, mask, storage, name):
     return way, name, sum(states.values()), 8 * way.work
 
 
-def compare(maps, mask, x, *, rounds, repeats, tolerance, budget):
+def compare(maps, mask, x, *, rounds, repeats, tolerance, budget, matched_values=False):
     target = reference(maps, mask, x)
-    packed = torch.view_as_real(maps).bfloat16()
-    rounded = reference(torch.view_as_complex(packed.float()), mask, x)
+    widened = torch.view_as_complex(torch.view_as_real(maps).bfloat16().float())
+    rounded = reference(widened, mask, x)
+    # Isolate storage and execution while retaining the original accuracy gate.
+    full = widened if matched_values else maps
+    full_reference = rounded if matched_values else target
     size = target.norm()
     calls, metrics, samples = [], [], [[], []]
     name = None
-    for dtype, expected in [(torch.complex64, target), (torch.bfloat16, rounded)]:
-        way, name, held, work = prepare(maps, mask, dtype, name)
+    for dtype, values, expected in [
+        (torch.complex64, full, full_reference),
+        (torch.bfloat16, maps, rounded),
+    ]:
+        way, name, held, work = prepare(values, mask, dtype, name)
         out = torch.empty_like(x)
         modeled = held + work + x.nbytes + out.nbytes
         if modeled > budget:
@@ -92,13 +98,14 @@ def compare(maps, mask, x, *, rounds, repeats, tolerance, budget):
         row.update(ms=median(times), samples_ms=times)
     return dict(
         schedule=name,
+        matched_values=matched_values,
         results=metrics,
         ratio=metrics[1]["ms"] / metrics[0]["ms"],
         bf16_wins=sum(b < a for a, b in zip(*samples, strict=True)),
     )
 
 
-def run(n, rounds, repeats, tolerance, budget):
+def run(n, rounds, repeats, tolerance, budget, matched_values=False):
     if n < 4 or n % 2 or min(rounds, repeats, budget) < 1 or rounds % 2:
         raise ValueError(
             "need an even size >=4, positive even rounds, repeats and budget"
@@ -129,10 +136,12 @@ def run(n, rounds, repeats, tolerance, budget):
             repeats=repeats,
             tolerance=tolerance,
             budget=budget,
+            matched_values=matched_values,
         )
         yield dict(
             kind=kind,
             lines_sha256=digest,
+            runtime_cpu_level=_runtime.cpu_level(),
             torch_threads=torch.get_num_threads(),
             n=n,
             budget=budget,
@@ -150,6 +159,11 @@ if __name__ == "__main__":
     parser.add_argument("--repeats", type=int, default=8)
     parser.add_argument("--tolerance", type=float, default=0.005)
     parser.add_argument("--budget", type=int, default=8 << 20)
+    parser.add_argument(
+        "--matched-values",
+        action="store_true",
+        help="use BF16-rounded maps in the FP32 control, still check original accuracy",
+    )
     parser.add_argument(
         "--max-ratio",
         type=float,
