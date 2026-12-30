@@ -8,7 +8,7 @@ from functools import partial
 import torch
 from torch.multiprocessing.reductions import StorageWeakRef
 
-from bench.cg_map_budget import envelope, measure
+from bench.cg_map_budget import envelope, measure, round_envelope
 from bench.cg_refinement import inputs
 from bench.toeplitz_int8 import pack
 
@@ -54,7 +54,50 @@ def fit_scale(blocks, codes, scales):
     return codes, best
 
 
-def byte_scale(pairs, width, *, fit):
+def scale_unit(pairs, maximum):
+    if not math.isfinite(maximum):
+        raise ValueError("nonfinite maps")
+    exponent = math.ceil(math.log2(maximum / (255 * 32767))) if maximum else 0
+    return pairs.new_tensor(2.0**exponent)
+
+
+def tiled_pack(pairs, tile, fit):
+    """Fit whole scale blocks in site tiles with a single global scale unit."""
+    low, high = torch.aminmax(pairs)
+    unit = scale_unit(pairs, max(abs(float(low)), abs(float(high))))
+    grid = pairs.view(len(pairs), -1, 2)
+    codes = torch.empty_like(grid, dtype=torch.int16)
+    scales = pairs.new_empty((len(pairs), grid.shape[1] // 8, 1), dtype=torch.uint8)
+    for start in range(0, grid.shape[1], tile):
+        end = min(start + tile, grid.shape[1])
+        part, q, _ = byte_scale(grid[:, start:end], 16, fit=fit, unit=unit)
+        codes[:, start:end].copy_(part.view(len(grid), -1, 2))
+        scales[:, start // 8 : end // 8].copy_(q)
+        del part, q
+    return codes, scales, unit
+
+
+def tiled_envelope(maps, codes, scales, unit, tile):
+    grid = maps.view(len(maps), -1)
+    pairs = codes.view(len(maps), -1, 2)
+    err = maps.real.new_empty(grid.shape[1], dtype=torch.float64)
+    a = q = 0.0
+    for start in range(0, grid.shape[1], tile):
+        end = min(grid.shape[1], start + tile)
+        decoded = pairs[:, start:end].float()
+        decoded.view(len(maps), -1, 16).mul_(scales[:, start // 8 : end // 8]).mul_(
+            unit
+        )
+        exact = grid[:, start:end].cdouble()
+        rounded = torch.view_as_complex(decoded).cdouble()
+        err[start:end] = (exact - rounded).norm(dim=0)
+        a = max(a, float(exact.norm(dim=0).max()))
+        q = max(q, float(rounded.norm(dim=0).max()))
+        del decoded, exact, rounded
+    return round_envelope(err.view(maps.shape[1:]), a, q)
+
+
+def byte_scale(pairs, width, *, fit, unit=None):
     """Fit INT16 blocks with one shared FP32 power of two and byte multipliers."""
     if not torch.isfinite(pairs).all():
         raise ValueError("nonfinite maps")
@@ -62,9 +105,8 @@ def byte_scale(pairs, width, *, fit):
     blocks = pairs.view(len(pairs), -1, width)
     codes = torch.zeros_like(blocks, dtype=torch.int16)
     peak = blocks.abs().amax(dim=-1, keepdim=True)
-    maximum = float(peak.max())
-    exponent = math.ceil(math.log2(maximum / (255 * limit))) if maximum else 0
-    unit = pairs.new_tensor(2.0**exponent)
+    if unit is None:
+        unit = scale_unit(pairs, float(peak.max()))
     if not unit > 0:
         raise ValueError("scale underflow")
     lo = (peak.double() / (float(unit) * limit)).ceil().clamp_min(1).float()
@@ -131,7 +173,7 @@ def layout(shape, storage, *, reuse=False):
 class Packed:
     """Immutable maps, binary mask and a single reusable real/imag pair buffer."""
 
-    def __init__(self, maps, mask, storage, budget, *, reuse=False):
+    def __init__(self, maps, mask, storage, budget, *, reuse=False, tile=None):
         if (
             maps.ndim != 3
             or maps.dtype != torch.complex64
@@ -144,6 +186,14 @@ class Packed:
             or not maps.numel()
         ):
             raise ValueError("need fixed complex64 CPU coils and a binary grid")
+        if tile is not None and (
+            storage not in ("byte16x16", "peakbyte16x16")
+            or not isinstance(tile, int)
+            or tile <= 0
+            or tile % 8
+        ):
+            raise ValueError("byte scale tiles require whole eight-site blocks")
+        self.tile = tile
         self.mask = mask
         pairs = torch.view_as_real(maps)
         dtype = torch.uint8 if storage == "three" else MAP_TYPES[storage]
@@ -153,7 +203,12 @@ class Packed:
             raise MemoryError("map, metadata and decode budget exceeded")
         self.unit = None
         self.scales = None
-        if dtype == torch.uint8:
+        if tile is not None:
+            codes, self.scales, self.unit = tiled_pack(
+                pairs, tile, storage == "byte16x16"
+            )
+            self.codes = codes.view_as(pairs)
+        elif dtype == torch.uint8:
             self.codes = three_bytes(pairs)
         elif storage in ("byte16x16", "peakbyte16x16"):
             codes, self.scales, self.unit = byte_scale(
@@ -168,7 +223,7 @@ class Packed:
             self.scales = scales
         else:
             self.codes = pairs.to(dtype)
-        if not torch.isfinite(self.codes).all():
+        if self.codes.is_floating_point() and not torch.isfinite(self.codes).all():
             raise ValueError("unrepresentable map")
         self.buffer = torch.empty_like(pairs[0]) if decode else None
         if decode and self.buffer.untyped_storage().nbytes() != decode:
@@ -195,6 +250,14 @@ class Packed:
         return torch.view_as_complex(buffer)
 
     def metadata(self, maps):
+        if self.tile is not None:
+            meta = tiled_envelope(maps, self.codes, self.scales, self.unit, self.tile)
+        else:
+            meta = self.full_envelope(maps)
+        self.check_payload(meta)
+        return meta
+
+    def full_envelope(self, maps):
         # Full temporary allowed only at pack time. Check actual retained storage.
         if self.codes.dtype == torch.uint8:
             decoded = torch.empty_like(torch.view_as_real(maps))
@@ -205,7 +268,9 @@ class Packed:
             decoded.view(*self.scales.shape[:2], -1).mul_(self.scales)
             if self.unit is not None:
                 decoded.mul_(self.unit)
-        meta = envelope(maps, decoded)
+        return envelope(maps, decoded)
+
+    def check_payload(self, meta):
         kept = [self.codes, meta[0]]
         if self.scales is not None:
             kept.append(self.scales)
@@ -213,7 +278,6 @@ class Packed:
             kept.append(self.unit)
         if sum(t.untyped_storage().nbytes() for t in kept) + 32 != self.payload:
             raise AssertionError("unexpected retained storage")
-        return meta
 
     def __call__(self, x):
         axes = (-2, -1)

@@ -17,9 +17,13 @@ def envelope(maps, stored):
     decoded = torch.view_as_complex(stored.float())
     exact = maps.cdouble()
     err = (exact - decoded).norm(dim=0)
-    delta = float(err.max())
     a = float(exact.norm(dim=0).max())
     q = float(decoded.cdouble().norm(dim=0).max())
+    return round_envelope(err, a, q)
+
+
+def round_envelope(err, a, q):
+    delta = float(err.max())
     if not all(map(math.isfinite, (delta, a, q))):
         raise ValueError("nonfinite maps or storage overflow")
     scale = math.nextafter(delta / 255, math.inf) if delta else 0.0
