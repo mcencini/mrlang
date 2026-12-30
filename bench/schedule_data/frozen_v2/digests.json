@@ -27,6 +27,8 @@
   "moments_cuda.so": "b615abe7b71e829947ade639b897ca855ae99dd4cdfde23ce2330ff8c21b5ba7",
   "networks_cpu_x86-64-v4.so": "c0cf8a2de99983bfe3d7a7016acf62f24ec9af1c06c9038d0f3a108766d3785b",
   "networks_cuda.so": "1470f98808c305ce32ceb2be3646f334c277808df8570121e417c6a46eb93d35",
+  "nufft_cpu_x86-64-v4.so": "fcd0ac5bde5adf671aa2f24e61d20ea165f9f28f3731cb4b735926890636095d",
+  "nufft_cuda.so": "e8a9c2de1fbc79684c766e4b7efbda90372e8e17e3e2d188c44fa02380bcec99",
   "pools_cpu_x86-64-v4.so": "42594d3efc85df08bf384554e2f1c10e895c505439096ede341c2b45df1fc3df",
   "pools_cuda.so": "607b881c6d72d8be8f5d53101c44cda4d3e1760048657af3b7d07de399e28f8d",
   "pulse_cpu_x86-64-v4.so": "da0bc7ac78f8983064208c1b42a39eb0a14a51f30db8de662c8766f955559712",
@@ -56,8 +58,7 @@
  "sources_of_libraries": "all built from the sources of this commit; the notes say how that is known",
  "libraries_notes": {
   "absent": {
-   "lines_fast_cuda.so": "optional (cuFFTDx lines for six kernels); the build at hand was of 26 December, of older sources, and MathDx is not there to build it anew; lines_cuda.so serves these kernels; none of the six occurs in a row",
-   "nufft_cuda.so, nufft_cpu_x86-64-v4.so": "not built anew, so equality with the commit's sources is not shown; no row has samples off the grid",
+   "lines_fast_cuda.so": "optional (cuFFTDx lines for six kernels); the build at hand was of 26 December, of older sources, and MathDx is not there to build it anew; lines_cuda.so serves these kernels; none of the six occurs in an archived row",
    "perk_cuda.so, perk_cpu_x86-64-v4.so": "left over from an older commit; this one has no sources for them"
   },
   "built_on_2026-12-30_in_a_folder_of_this_commit": "every library but those below",
@@ -66,13 +67,14 @@
    "callbacks_cuda.so": "built 2026-12-30 before a98c476f; its sources with all that they include are equal in both"
   },
   "lines_cuda.so, lines_cpu_x86-64-v4.so": "linked on 2026-12-30; every generated unit is equal to that of this commit; units whose included sources changed since their object was made were compiled again (162 and 70 objects)",
-  "mrlang-opt": "built at 80faab78; compiler/ and third_party/ are equal in both commits"
+  "mrlang-opt": "built at 80faab78; compiler/ and third_party/ are equal in both commits",
+  "nufft_cuda.so, nufft_cpu_x86-64-v4.so": "built on 2026-12-30 from this commit with FINUFFT b3584138f9795c30bec5510f0c177deeb5aca7ee, by tools/build_nufft.py with cmake 4.5.1; in Python 3.10 a wrapper keeps files out of its pattern for folders"
  },
  "runner": {
-  "runner.py": "2c7011cad694a4c0e281c60947294c2c515c2a5014385eb576415ccfeb0838dd",
+  "runner.py": "b5bfebe86cb350181838c012693c46db6121dedba53b740db5127c1d411c7736",
   "check_runner.py": "5bef5bc0cd419cf5ea17f4dc9eb6dc623390f37d9dcc02a73f8afe87659262b9",
-  "score_rows.py": "25c0bca0559d19c08d610dc52f7d605b90e0804e826a481937a0b82e48e10860",
-  "witness_cost.py": "f4c08f6cb7fff11b36f36f8044de84a96e935eb95052b7899fcb008b9f26f75e",
+  "score_rows.py": "b03c90d9005d531a3885f650cde0cc7dd2e6bc6940733e0b37343d423d858f3b",
+  "witness_cost.py": "d2888ff8ff00110655ff129527f619f64171e2ca349d6bd2632331523046b233",
   "table.py": "e53a3b4c5a9d7d15d1df446d252fe003f41a7b354a63bed660d71bfdb35287e3",
   "dev.json": "652b8672f8f2f385b81970a3235bf6eeba3c71e6d9a6c9f8acf63aadceb19199"
  },

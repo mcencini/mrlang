@@ -1,0 +1,71 @@
+main c8ea5cee
+{
+ "plans": {
+  "the way that was asked for": true,
+  "another launch behind a decision": true,
+  "a decision that changed after the launch was kept": true,
+  "the kernels in place of passes": true,
+  "by hand named before it runs": true,
+  "as many launches as 3d 4*[line1(1|0) line0 line2(0|1)] / launches 4 says": true,
+  "as many launches as 3d 4*[line1(1|0) line0 line2(0|1)] / launches 2 says": true,
+  "the profiler tells the three apart": true
+ },
+ "nested": {
+  "two encodings, each by its passes": true,
+  "they are two passes": true,
+  "nested passes left out": true,
+  "nested passes run twice": true,
+  "nested passes in the other order": true,
+  "slabs run what they decided": true,
+  "and nothing that was not foreseen": true,
+  "a slab that decides for something else": true
+ },
+ "leaves": {
+  "passes go with their operator": true,
+  "the same peak watched and not, [10.0, 10.0] MiB": true
+ },
+ "shots": {
+  "A: a kernel that a choice asks is not the call's": true,
+  "A: every shot by its passes": true,
+  "A: one shot that falls back": true,
+  "N: a kernel that a choice asks is not the call's": true,
+  "N: every shot by its passes": true,
+  "N: one shot that falls back": true
+ },
+ "executed": {
+  "a call as its plan says": true,
+  "a plan that counts nothing": true,
+  "a launch left out": true,
+  "a launch left out, not counted": true,
+  "two launches the other way round": true,
+  "other blocks": true,
+  "a copy that decided otherwise": true,
+  "nothing seen": true,
+  "shots between moves": true,
+  "a shot left out": true,
+  "shots the other way round": true
+ },
+ "storage": {
+  "a copy holds the same maps": true,
+  "equal numbers elsewhere are told apart": true
+ },
+ "references": {
+  "by hand, A, from double precision: 2.4e-07": true,
+  "by hand, AH, from double precision: 2.4e-07": true,
+  "by hand, N, from double precision: 3.0e-07": true
+ },
+ "peaks": {
+  "96 MiB of PyTorch in a first call": true,
+  "the same, watched": true,
+  "64 MiB of the driver that are given back, watched": true,
+  "the first call itself does not see them": true,
+  "96 MiB in a warm call": true,
+  "24 MiB that stay": true
+ },
+ "in_place": {
+  "the image over its input: 0.0e+00": true,
+  "MiB beside 10.0, over 8.0": true
+ }
+}
+all instruments answer
+exit 0 13:01:32
