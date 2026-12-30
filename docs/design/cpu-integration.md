@@ -41,7 +41,7 @@ peak working memory, iterations and the numerical checks on the original
 system. Separate planning measurements from execution measurements.
 
 - [x] [Cartesian parallel imaging](#cartesian-reconstruction) with regular and irregular sampling.
-- [ ] Non-Cartesian and temporal subspace imaging with paired adjoints.
+- [x] [Non-Cartesian and temporal subspace imaging](noncartesian-integration.md) with paired adjoints.
 - [x] [Quantitative reconstruction](quantitative-integration.md) with dictionary projection inside the loop.
 - [x] [Nonlinear relaxation fitting](echo-integration.md) with nonzero residual and a mixed derivative.
 - [x] [Spatial regularization and finite-strain mechanics](mechanics-integration.md) with boundaries.
