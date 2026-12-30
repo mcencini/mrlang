@@ -1652,3 +1652,32 @@ def test_noise_logical_scale(device, kind, axis, mixed):
         got = Noisy(data, lazy, coils, axis).draw(1, 2, 3)
         want = Noisy(data, std, coils, axis).draw(1, 2, 3)
         assert torch.equal(got, want)
+
+
+def test_failed_maps_normalize_nonfinite_entries(device):
+    maps = torch.tensor(
+        [[1.0, torch.inf, 2.0], [0.2, -torch.inf, torch.nan], [4.0, 9.0, 16.0]],
+        device=device,
+    )
+    expected = torch.tensor(
+        [[1.0, torch.nan, 2.0], [0.2, torch.nan, torch.nan], [4.0, 9.0, 16.0]],
+        device=device,
+    )
+    with pytest.warns(UserWarning, match="2 of 3 voxels"):
+        uncertainty._failed(maps, "run")
+    torch.testing.assert_close(maps, expected, equal_nan=True)
+
+
+def test_overflowed_gradient_variance_is_undefined(device):
+    y = Noisy(torch.zeros(2, dtype=torch.float32, device=device))
+    with pytest.warns(UserWarning, match="1 of 1 voxels"):
+        found = covariance(
+            lambda a: (a[0], a[1] * 1e20),
+            y,
+            space=0,
+            method="gradients",
+            check=False,
+        )
+    torch.testing.assert_close(found.variance(0), y.data.new_tensor(1.0))
+    assert torch.isnan(found.variance(1))
+    assert torch.isnan(found.std(1))
