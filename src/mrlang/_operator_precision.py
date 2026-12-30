@@ -123,6 +123,57 @@ class _Group:
         )
 
 
+def _map_norms(w, stored):
+    # A tile contains whole columns. Keep at most 16K complex coefficients
+    # (256 KiB as doubles), or one column if larger, in the FP64 scratch.
+    coils = w.shape[0]
+    width = max(1, 16384 // coils)
+    source = torch.view_as_real(w.resolve_conj().resolve_neg()).view(coils, -1, 2)
+    if stored is not None:
+        stored = stored.view_as(source)
+
+    def peak(tile):
+        re, im = tile.square().sum(0).unbind(-1)
+        return float((re + im).amax())
+
+    power = error = 0.0
+    for start in range(0, source.shape[1], width):
+        span = slice(start, start + width)
+        tile = source[:, span].double()
+        value = peak(tile)
+        # Python max can silently skip a NaN in a later tile.
+        if not math.isfinite(value):
+            return value, 0.0
+        power = max(power, value)
+        if stored is not None:
+            tile.sub_(stored[:, span].double())
+            delta = peak(tile)
+            if not math.isfinite(delta):
+                error = math.inf
+            else:
+                error = max(error, delta)
+    return math.sqrt(power), math.sqrt(error)
+
+
+def _measure(f, w, stored):
+    if (
+        type(f) is Coils
+        and w.is_complex()
+        and w.shape == f.oshape
+        and w.is_contiguous()
+        and len(f.oshape) == len(f.ishape) + 1
+    ):
+        return _map_norms(w, stored)
+    exact = w.cdouble() if w.is_complex() else w.double()
+    norm = _norm(f, exact)
+    if stored is None:
+        return norm, 0.0
+    # Reuse the private FP64 scratch for the perturbation.
+    parts = torch.view_as_real(exact) if w.is_complex() else exact
+    parts.sub_(stored)
+    return norm, _norm(f, exact)
+
+
 def _group(f, w, i):
     if (
         w.device.type != "cpu"
@@ -132,32 +183,25 @@ def _group(f, w, i):
         raise ValueError("need finite fixed FP32 or complex64 CPU weights")
     if type(f) is Mix and f.packed and w.is_complex() and w[_diagonal(f)].imag.any():
         raise ValueError("packed Hermitian matrices need a real diagonal")
-    exact = w.cdouble() if w.is_complex() else w.double()
-    norm = _norm(f, exact)
-    # Every entry participates in the norm. Its reductions propagate
-    # nonfinite values, so avoid scanning the source weights twice.
-    if not math.isfinite(norm):
-        raise ValueError("need finite fixed FP32 or complex64 CPU weights")
     fixed = ""
     if type(f) is Mix and w.is_complex():
         fixed = "no complex BF16 matrix reader"
     elif getattr(f, "_asked", False):
         fixed = "explicit full precision"
-    group = _Group(f, w, [i], norm, 0.0, fixed)
+    group = _Group(f, w, [i], 0.0, 0.0, fixed)
+    stored = None
     if not fixed:
-        # Measure the actual candidate and reuse it during binding. The
-        # FP64 scratch is private, so overwrite it with the perturbation.
-        compact = group.make(True)
-        stored = as_given(compact)
+        # Measure the actual candidate and reuse it during binding.
+        group.compact = group.make(True)
+        stored = as_given(group.compact)
         if type(f) is not Mix:
             stored = _once(stored)
-        parts = torch.view_as_real(exact) if w.is_complex() else exact
-        parts.sub_(stored)
-        group.delta = _norm(f, exact)
-        if math.isfinite(group.delta):
-            group.compact = compact
-        else:
-            group.fixed = "BF16 overflow"
+    group.norm, group.delta = _measure(f, w, stored)
+    if not math.isfinite(group.norm):
+        raise ValueError("need finite fixed FP32 or complex64 CPU weights")
+    if not math.isfinite(group.delta):
+        group.fixed = "BF16 overflow"
+        group.compact = None
     return group
 
 

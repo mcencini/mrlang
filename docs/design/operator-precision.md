@@ -162,3 +162,33 @@ workspace bytes. For a strict 1e-10 target the solve used full maps and
 two corrections. Its timings were noisy with no consistent improvement.
 These are local setup and solve measurements, separate from repeated
 kernel throughput.
+
+## Tiled coil setup
+
+For dense contiguous complex maps the planner measures both column
+norms a tile at a time. Each tile contains complete coil vectors and
+up to 16,384 complex values, or one vector if larger. This limits each
+FP64 tile to 256 KiB for typical coil counts. Real and imaginary
+components are squared separately in FP64. Taking the maximum over
+tiles preserves the column norm, up to floating-point reduction order.
+An overflow in the BF16 candidate rules it out. The planner still checks
+all remaining original columns for nonfinite values.
+
+On the same four-coil development fixture, a follow-up compared the
+previous whole-map implementation with tiled setup on one CPU thread.
+The table gives median milliseconds over 12 counterbalanced rounds
+following three warmups. The solve includes planning and original
+residual checks at accuracy 0.02 and damping 0.5. The last column pins
+the maps to complex64 with the same tiled planner.
+
+| Image | Whole-map setup | Tiled setup | Whole-map solve | Tiled solve | Pinned solve |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 128² | 3.05 | 1.97 | 20.75 | 20.39 | 20.06 |
+| 192² | 5.70 | 2.67 | 43.30 | 41.93 | 43.12 |
+| 256² | 9.54 | 4.33 | 76.30 | 72.29 | 71.70 |
+
+Both BF16 versions returned identical images on these inputs. Independent
+complex128 normal residuals were below 0.00284. The tiled BF16 solve
+beat pinned storage in 8, 6 and 8 of 12 rounds respectively. The noisy
+solve timings support a setup improvement only. At 256² the BF16 normal
+retained 1,179,648 coefficient bytes versus 2,228,224 with pinned maps.
