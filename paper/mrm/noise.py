@@ -98,6 +98,15 @@ def inside(n: int) -> np.ndarray:
     return axis[:, None] ** 2 + axis[None] ** 2 < 0.7  # the object of bench.scan
 
 
+def pooled(files, to) -> dict:
+    """One reference from runs that went side by side, each with a seed of its own:
+    the variances about their own means, averaged."""
+    parts = [np.load(f) for f in files]
+    std = np.sqrt(np.mean([p["std"] ** 2 for p in parts], 0))
+    np.savez(to, std=std, made=parts[0]["made"])
+    return {"status": "ok", "side_by_side": len(files)}
+
+
 def run(args) -> None:
     args.dir.mkdir(parents=True, exist_ok=True)
     keep = inside(args.size)
@@ -115,7 +124,11 @@ def run(args) -> None:
             "reference_runs": args.reference,
             "reference_error": 1 / math.sqrt(2 * args.reference),
         }
-        said["reference"] = _child(args, program, "replicas", args.reference, 0, at)
+        if args.parts:
+            said["reference"] = pooled(args.parts, at)
+        else:
+            full = "replicas", args.reference, 0, at
+            said["reference"] = _child(args, program, *full)
         print(program, said["reference"], flush=True)
         rows = said["rows"] = []
         if said["reference"]["status"] == "ok":
@@ -338,6 +351,11 @@ def main() -> None:
     )
     ap.add_argument("--size", type=int, default=128)
     ap.add_argument("--reference", type=int, default=1000, help="full runs")
+    ap.add_argument(
+        "--parts",
+        nargs="+",
+        help="the reference's runs, made by ``one`` side by side with different seeds",
+    )
     ap.add_argument("--threads", type=int, default=4)
     ap.add_argument("--device", default="cpu")
     ap.add_argument("--program", choices=list(PROGRAMS))
