@@ -1,0 +1,16 @@
+every row ran with the files that were hashed
+exit 0
+True  the rows as they are: no fault
+True  no record of the run: run: no record of the run
+True  no stamps: run: libraries_stamp is missing or empty
+True  no places, no map of the replay: run: libraries_place is missing or empty
+True  gridding loaded, not mapped: 1 c00-53, watched process: loaded and mapped name different files
+True  gridding in neither: 1 c00-53, first process: nufft_cuda.so not loaded
+True  no hashes at all: run: libraries_sha256 is missing or empty
+True  another file behind the run: run: callbacks_cuda.so: another file behind the run
+True  one name less behind the run: run: the lists of libraries name different files
+True  another inode: 1 c00-53, first process: callbacks_cuda.so is not the file that was hashed
+True  exchanged while mapped: 1 c00-53, first process: callbacks_cuda.so was exchanged, or mapped from two files
+True  mapped from two files: 1 c00-53, first process: callbacks_cuda.so was exchanged, or mapped from two files
+True  no replay: 1 c00-53, watched process: nothing recorded
+exit 0

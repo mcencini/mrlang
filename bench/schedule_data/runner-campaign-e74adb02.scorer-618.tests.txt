@@ -1,0 +1,7 @@
+$ python -m unittest discover -s bench -p "test_schedule_v2*.py"
+............................
+----------------------------------------------------------------------
+Ran 28 tests in 4.040s
+
+OK
+exit 0
