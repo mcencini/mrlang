@@ -8,7 +8,6 @@ import torch
 from . import _least_squares as ls
 from . import _mix_solve, _stream
 from . import _precision_solve as plan
-from ._autograd import Samples
 from ._linop import FFT, Coils, Diagonal, Mix, Sampling, _Adjoint, _Compose, as_given
 from ._nufft import NUFFT
 
@@ -28,8 +27,8 @@ def _factors(a):
 
 
 def _nonuniform(op, inputs):
-    if op.toeplitz or op.adjoint or op.basis is not None:
-        raise ValueError("need a direct forward NUFFT without a basis")
+    if op.toeplitz or op.adjoint:
+        raise ValueError("need a direct forward NUFFT")
     given = vars(op).get("_live")
     if given is None:
         # Even fixed point sets and weights must stay unchanged through
@@ -37,31 +36,33 @@ def _nonuniform(op, inputs):
         inputs.append(op.traj)
         if op.weights is not None:
             inputs.append(op.weights)
+        if op.basis is not None:
+            inputs.append(op.basis)
         return op, None
-    traj, weight, _ = given
+    traj, weight, basis = given
     if (
         traj.device.type != "cpu"
         or traj.dtype != torch.float32
         or not torch.isfinite(traj).all()
-        or (
-            weight is not None
-            and (
-                weight.device.type != "cpu"
-                or weight.dtype not in (torch.float32, torch.complex64)
-                or not torch.isfinite(weight).all()
-            )
+        or any(
+            v.device.type != "cpu"
+            or v.dtype not in (torch.float32, torch.complex64)
+            or not torch.isfinite(v).all()
+            for v in (weight, basis)
+            if v is not None
         )
     ):
-        raise ValueError("need finite CPU float32 trajectories and FP32 sample weights")
+        raise ValueError(
+            "need finite CPU float32 trajectories and FP32 weights and basis"
+        )
     start = len(inputs)
-    inputs.append(traj)
-    if weight is not None:
-        inputs.append(weight)
+    inputs.extend(v for v in given if v is not None)
     # Bind FINUFFT to the same current points used by the derivatives.
     fixed = NUFFT(
         traj.detach(),
         op.ishape,
         weights=None if weight is None else weight.detach(),
+        basis=None if basis is None else basis.detach(),
         toeplitz=False,
         tolerance=op.tolerance,
         upsampling=op.upsampling,
@@ -121,14 +122,11 @@ def _encoding(a):
             if i is None:
                 x = op.H(x) if reverse else op(x)
             elif type(op) is NUFFT:
-                # Samples includes the unitary scale. The original weights
-                # are unscaled and shared across any coil batch.
                 w = None if op.weights is None else weights[i + 1]
-                if reverse and w is not None:
-                    x = x * w.conj()
-                x = Samples.apply(x, weights[i], op, reverse)
-                if not reverse and w is not None:
-                    x = x * w
+                basis = (
+                    None if op.basis is None else weights[i + 1 + int(w is not None)]
+                )
+                x = op._sample_product(x, weights[i], w, basis, reverse)
             else:
                 x = op._weighted(x, adjoint != reverse, weights[i])
         return x

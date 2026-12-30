@@ -634,7 +634,7 @@ class CGPlan(NamedTuple):
     reason: str
 
 
-def _direct_encoding(encoding, normal):
+def _direct_encoding(encoding, normal, *, allow_basis=False):
     """A direct forward NUFFT, optionally after coils, with its actual adjoint."""
     from ._nufft import NUFFT
 
@@ -644,15 +644,24 @@ def _direct_encoding(encoding, normal):
     if tuple(map(type, factors)) not in ((NUFFT,), (NUFFT, Coils)):
         return False
     transform = factors[0]
-    if transform.adjoint or transform.toeplitz or transform.basis is not None:
+    if transform.adjoint or transform.toeplitz:
         return False
-    if encoding.ishape != transform.spatial:
+    shape = transform.spatial
+    if transform.basis is not None:
+        # A basis adds a coefficient axis. A scalar image Jacobi
+        # preconditioner cannot assume that those coefficients decouple.
+        if not allow_basis:
+            return False
+        shape = (transform.basis.shape[0], *shape)
+    if encoding.ishape != shape:
         return False
     # In particular, never infer positivity from a square shape or a
     # Hermitian flag. A stored approximation need not have the same sign.
     if not _paired(factors, normal):
         return False
     tensors = [transform.traj, *(f.weights for f in factors if f.weights is not None)]
+    if transform.basis is not None:
+        tensors.append(transform.basis)
     return all(
         t.device.type == "cpu"
         and t.dtype in (torch.float32, torch.complex64)

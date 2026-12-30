@@ -10,7 +10,7 @@ from typing import NamedTuple
 
 import torch
 
-from . import _mix_solve, _native, _shifted, _stream
+from . import _mix_solve, _native, _precond, _shifted, _stream
 from ._autograd import live, tracked
 from ._linop import (
     FFT,
@@ -52,6 +52,8 @@ def _sources(a):
             yield op.traj
             if op.weights is not None:
                 yield op.weights
+            if op.basis is not None:
+                yield op.basis
             continue
         spread = vars(op).get("_spread")
         w = vars(op).get("weights")
@@ -132,22 +134,25 @@ def _validate(a, b, implicit):
             continue
         if type(op) is NUFFT:
             # Backward solves with A.H. Verify the same direct pair in
-            # either orientation and save both inputs used by the samples.
-            if tracked(op.traj) or (op.weights is not None and tracked(op.weights)):
-                raise ValueError("need fixed trajectories and sample weights")
+            # either orientation and save all inputs used by the samples.
+            sources = [v for v in (op.traj, op.weights, op.basis) if v is not None]
+            if any(tracked(v) for v in sources):
+                raise ValueError("need fixed trajectories, sample weights and basis")
             forward = op.H if op.adjoint else op
-            if op.traj is not forward.traj or op.weights is not forward.weights:
+            if (
+                op.traj is not forward.traj
+                or op.weights is not forward.weights
+                or op.basis is not forward.basis
+            ):
                 raise ValueError("need matching NUFFT inputs")
-            # A batched transform is eligible only as the direct SENSE
-            # pair. Check the full encoding, including the coil expansion.
-            if forward.batch:
-                _shifted._structure(a.H if op.adjoint else a)
-            else:
-                _shifted._structure(forward)
+            # Verify the full coil expansion for a batched transform.
+            encoding = (a.H if op.adjoint else a) if forward.batch else forward
+            if forward.toeplitz or not _precond._direct_encoding(
+                encoding, encoding.N, allow_basis=True
+            ):
+                raise ValueError("need a direct NUFFT with a verified paired adjoint")
             if implicit:
-                weights.append(op.traj)
-                if op.weights is not None:
-                    weights.append(op.weights)
+                weights.extend(sources)
             continue
         _shifted._structure(op)
         if implicit:
