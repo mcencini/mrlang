@@ -19,12 +19,22 @@ class Grouped(CompactDictionary):
 
 
 @torch.no_grad()
-def measure(seed, complex_rows, snr, *, count=400, trials=9, ordered=False):
+def measure(
+    seed, complex_rows, snr, *, count=400, trials=9, ordered=False, shuffled=False
+):
     op, data, atoms, rates, _, _ = fixture(seed, complex_rows, snr, count=count)
+    if shuffled:
+        perm = torch.randperm(count, generator=torch.Generator().manual_seed(seed))
+        atoms, rates = atoms[perm], rates[perm]
     b = op.H(data)
     initial = mr.cg(op.N, b, iters=8)
 
-    variants = ("lanes", "ordered") if ordered else ("grouped", "lanes")
+    if shuffled:
+        variants = ("lanes", "regrouped")
+    elif ordered:
+        variants = ("lanes", "ordered")
+    else:
+        variants = ("grouped", "lanes")
 
     def execute(name, trace=None):
         backend = Grouped if name == "grouped" else CompactDictionary
@@ -44,12 +54,20 @@ def measure(seed, complex_rows, snr, *, count=400, trials=9, ordered=False):
         d = (
             mr.Dictionary(atoms, rates[:, None])
             if name == "ordinary"
-            else cls(atoms, rates[:, None], native=True, ordered=name == "ordered")
+            else cls(
+                atoms,
+                rates[:, None],
+                native=True,
+                ordered=name == "ordered",
+                regroup=name == "regrouped",
+            )
         )
         if name == "lanes" and not (d._dense or d._stream):
             raise RuntimeError("rebuild the CPU formula module")
         if name == "ordered" and d._reach is None:
             raise RuntimeError("ordered compact scoring unavailable")
+        if name == "regrouped" and d._order is None:
+            raise RuntimeError("regrouping unavailable")
         first = d.match(initial)
         result = mr.fista(
             op.N, b, mr.priors.InDictionary(d), x0=initial.clone(), iters=40, step=0.95
@@ -58,7 +76,15 @@ def measure(seed, complex_rows, snr, *, count=400, trials=9, ordered=False):
         ms = (perf_counter_ns() - start) / 1e6
         return (
             ms,
-            (first.index, first.scale, result, last.index, last.scale),
+            (
+                first.index,
+                first.scale,
+                first.values,
+                result,
+                last.index,
+                last.scale,
+                last.values,
+            ),
             retained(d),
         )
 
@@ -73,7 +99,7 @@ def measure(seed, complex_rows, snr, *, count=400, trials=9, ordered=False):
         raise AssertionError("trajectory changed")
 
     paths = ["ordinary", *variants]
-    if ordered:
+    if ordered or shuffled:
         for name in paths:
             execute(name)
     times = {key: [] for key in paths}

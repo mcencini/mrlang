@@ -26,8 +26,12 @@ class CompactDictionary:
     Additionally set ordered=True for larger short-signal dictionaries
     with similar consecutive rows. Where supported, prune groups with
     cone bounds on decoded directions. This adds one float32 length per
-    row and two float32 bounds per group of 64. Older modules, unsupported
-    shapes and failed decoder checks use the previous native path.
+    row and two float32 bounds per group of 64. For shuffled inputs,
+    regroup=True instead builds a permutation of similar rows, adding
+    one int32 per row and one extra float32 per group. Original indices
+    resolve ties and select scales and values in either mode.
+    Older modules, unsupported shapes and failed decoder checks use
+    the previous native path.
     The default uses the original PyTorch scorer even on updated libraries.
     """
 
@@ -44,13 +48,18 @@ class CompactDictionary:
         *,
         native=False,
         ordered=False,
+        regroup=False,
     ):
         if not isinstance(native, bool):
             raise TypeError("native must be a bool")
         if not isinstance(ordered, bool):
             raise TypeError("ordered must be a bool")
-        if ordered and not native:
-            raise ValueError("ordered search requires native=True")
+        if not isinstance(regroup, bool):
+            raise TypeError("regroup must be a bool")
+        if ordered and regroup:
+            raise ValueError("choose only one of ordered and regroup")
+        if (ordered or regroup) and not native:
+            raise ValueError("ordered or regrouped search requires native=True")
         self._native = native
         self._check(atoms)
         # The CPU scorer indexes grouped columns with an int.
@@ -104,36 +113,59 @@ class CompactDictionary:
                 dim=1, keepdim=True
             )
 
-        self._reach = None
+        self._reach = self._order = None
         if (
-            ordered
+            (ordered or regroup)
             and self._stream
             and self._rows % group == 0
             and hasattr(_library(), "mrlang_cpu_formula_compact")
             and hasattr(_library(), "mrlang_cpu_formula_compact_prepare")
         ):
-            self._prepare(group)
+            self._prepare(group, regroup)
 
-    def _prepare(self, group):
+    def _prepare(self, group, regroup):
         lib = _library()
-        prepare = lib.mrlang_cpu_formula_compact_prepare
         p, i = ctypes.c_void_p, ctypes.c_int32
-        prepare.argtypes, prepare.restype = [p, p, i, i, p, i, p], i
         n = len(self)
+        order = None
+        if regroup:
+            if not (
+                hasattr(lib, "mrlang_cpu_formula_compact_groups")
+                and hasattr(lib, "mrlang_cpu_formula_compact_prepare_indexed")
+                and hasattr(lib, "mrlang_cpu_formula_compact_indexed")
+            ):
+                return
+            split = lib.mrlang_cpu_formula_compact_groups
+            split.argtypes, split.restype = [p, i, i, i, p], i
+            order = self._over.new_empty(n, dtype=torch.int32)
+            if not split(
+                self._codes.data_ptr(),
+                self._k,
+                1 + int(self._complex),
+                n,
+                order.data_ptr(),
+            ):
+                return
+            prepare = lib.mrlang_cpu_formula_compact_prepare_indexed
+        else:
+            prepare = lib.mrlang_cpu_formula_compact_prepare
+        prepare.argtypes, prepare.restype = [p, p, i, i, p, i, p], i
         length = self._over.new_empty(n, 1)
-        reach = self._over.new_empty((n + group - 1) // group, 2)
+        reach = self._over.new_empty((n + group - 1) // group, 3 if regroup else 2)
         for start in range(0, n, self._rows):
             part = slice(start, start + self._rows)
-            codes = self._codes[part]
+            ids = part if order is None else order[part].long()
+            codes = self._codes[ids]
             unit = codes.float()
             if self._complex:
                 unit = torch.view_as_complex(unit)
-            length[part] = unit.norm(dim=1, keepdim=True)
-            unit.div_(length[part])
-            # Publish both buffers only after every tile agrees with _decode.
+            size = unit.norm(dim=1, keepdim=True)
+            length[ids] = size
+            unit.div_(size)
+            # Fall back to exhaustive scoring if any decoded tile differs.
             if not prepare(
                 codes.data_ptr(),
-                length[part].data_ptr(),
+                size.data_ptr(),
                 self._k,
                 1 + int(self._complex),
                 unit.data_ptr(),
@@ -142,12 +174,20 @@ class CompactDictionary:
             ):
                 return
             del unit
-        self._length, self._reach = length, reach
+        self._length, self._reach, self._order = length, reach, order
 
     def _ordered_indices(self, signals):
-        search = _library().mrlang_cpu_formula_compact
+        lib = _library()
         p, i = ctypes.c_void_p, ctypes.c_int32
-        search.argtypes = [p, p, i, i, p, i, p, i, i, p, p]
+        args = [p, p, i, i, p, i, p, i, i, p, p]
+        extra = ()
+        if self._order is None:
+            search = lib.mrlang_cpu_formula_compact
+        else:
+            search = lib.mrlang_cpu_formula_compact_indexed
+            args.append(p)
+            extra = (self._order.data_ptr(),)
+        search.argtypes = args
         search.restype = i
         signals = signals.resolve_neg().contiguous()
         at = signals.new_empty(len(signals), dtype=torch.long)
@@ -164,6 +204,7 @@ class CompactDictionary:
             int(signals.is_complex()),
             at.data_ptr(),
             scratch.data_ptr(),
+            *extra,
         ):
             raise ValueError("need finite signals")
         return at

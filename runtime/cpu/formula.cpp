@@ -440,18 +440,43 @@ MRLANG_EXPORT int mrlang_cpu_formula_compact_prepare(
   return Compact{codes, length, k, parts}.prepare(unit, rows, reach);
 }
 
-MRLANG_EXPORT int mrlang_cpu_formula_compact(
+MRLANG_EXPORT int mrlang_cpu_formula_compact_prepare_indexed(
     const uint16_t *codes, const float *length, int k, int parts,
-    const float *reach, int rows, const float *x, int count, int paired,
-    int64_t *index, float *signals) {
+    const float *unit, int rows, float *reach) {
+  if (k < 1 || k > 8 || (parts != 1 && parts != 2) || rows < 1 || rows > 512)
+    return 0;
+  return Compact{codes, length, k, parts}.prepare(unit, rows, reach, true);
+}
+
+MRLANG_EXPORT int mrlang_cpu_formula_compact_groups(
+    const uint16_t *codes, int k, int parts, int rows, int32_t *order) {
   if (k < 1 || k > 8 || (parts != 1 && parts != 2) || rows < 1)
     return 0;
-  Compact d{codes, length, k, parts};
+  std::iota(order, order + rows, 0);
+  Compact{codes, nullptr, k, parts}.split(order, rows);
+  return 1;
+}
+
+MRLANG_EXPORT int mrlang_cpu_formula_compact_indexed(
+    const uint16_t *codes, const float *length, int k, int parts,
+    const float *reach, int rows, const float *x, int count, int paired,
+    int64_t *index, float *signals, const int32_t *order) {
+  if (k < 1 || k > 8 || (parts != 1 && parts != 2) || rows < 1)
+    return 0;
+  Compact d{codes, length, k, parts, order};
   if (parts == 2)
     return d.match<true, true>(reach, rows, x, count, index, signals);
   if (paired)
     return d.match<false, true>(reach, rows, x, count, index, signals);
   return d.match<false, false>(reach, rows, x, count, index, signals);
+}
+
+MRLANG_EXPORT int mrlang_cpu_formula_compact(
+    const uint16_t *codes, const float *length, int k, int parts,
+    const float *reach, int rows, const float *x, int count, int paired,
+    int64_t *index, float *signals) {
+  return mrlang_cpu_formula_compact_indexed(
+      codes, length, k, parts, reach, rows, x, count, paired, index, signals, nullptr);
 }
 #endif
 

@@ -362,8 +362,8 @@ def test_native_index_only_module(monkeypatch):
     assert d.match(torch.eye(4)).index.tolist() == list(range(4))
 
 
-@pytest.mark.parametrize("ordered", [False, True])
-def test_native_streamed_derivatives(ordered):
+@pytest.mark.parametrize("option", [{}, {"ordered": True}, {"regroup": True}])
+def test_native_streamed_derivatives(option):
     class Grouped(CompactDictionary):
         _short = 0
 
@@ -376,7 +376,7 @@ def test_native_streamed_derivatives(ordered):
     v = torch.randn(4, 1033, dtype=torch.complex64, generator=gen)
 
     def derivatives(cls):
-        d = cls(atoms, native=True, ordered=ordered)
+        d = cls(atoms, native=True, **option)
         assert d.match(x).index[:2].tolist() == [511, 0]
         prior = mr.priors.InDictionary(d)
         primal = x.clone().requires_grad_()
@@ -395,6 +395,7 @@ def test_native_streamed_derivatives(ordered):
         assert torch.equal(new, old)
 
 
+@pytest.mark.parametrize("regroup", [False, True])
 @pytest.mark.parametrize("k,rows", [(1, 513), (4, 1025), (5, 4096), (8, 4179)])
 @pytest.mark.parametrize(
     "kind,signal",
@@ -404,11 +405,12 @@ def test_native_streamed_derivatives(ordered):
         (torch.complex64, torch.complex64),
     ],
 )
-def test_ordered_native_matches_exhaustive(k, rows, kind, signal):
+def test_ordered_native_matches_exhaustive(k, rows, kind, signal, regroup):
     from mrlang._compact_dictionary import _library
 
-    if not hasattr(_library(), "mrlang_cpu_formula_compact"):
-        pytest.skip("CPU module lacks native FP16 conversions")
+    symbol = "mrlang_cpu_formula_compact" + ("_indexed" if regroup else "")
+    if not hasattr(_library(), symbol):
+        pytest.skip("CPU module lacks requested native FP16 search")
     rng = torch.Generator().manual_seed(781)
 
     def sample(n, dtype=kind):
@@ -420,11 +422,18 @@ def test_ordered_native_matches_exhaustive(k, rows, kind, signal):
     atoms += 1e-4 * sample(rows)
     atoms[64:128] = sample(64)
     atoms[-1] = atoms[0]
-    d = CompactDictionary(atoms, native=True, ordered=True)
+    if regroup:
+        atoms = atoms[torch.randperm(rows, generator=rng)]
+    d = CompactDictionary(atoms, native=True, ordered=not regroup, regroup=regroup)
     ref = CompactDictionary(atoms, native=True)
     assert d._reach is not None
     assert d._length.nbytes == rows * 4
-    assert d._reach.nbytes == ((rows + 63) // 64) * 8
+    assert d._reach.nbytes == ((rows + 63) // 64) * (12 if regroup else 8)
+    if regroup:
+        assert d._order.nbytes == rows * 4
+        assert torch.equal(d._order.sort().values, torch.arange(rows))
+        for group in d._order.split(64):
+            assert (group[1:] > group[:-1]).all()
     x = sample(1035, signal)
     x[:8] = atoms[::64][:8]
     x[8] = 0
@@ -472,3 +481,49 @@ def test_ordered_native_fallback(monkeypatch):
         d = CompactDictionary(atoms, native=True, ordered=True)
         assert d._reach is d._length is None
         assert d.match(torch.eye(4)).index.tolist() == list(range(4))
+
+
+def test_regroup_ties_and_original_values():
+    # The first maximum is in the last panel visited. All negative
+    # directions tie with it, but have different scales and values.
+    from mrlang._compact_dictionary import _library
+
+    if not hasattr(_library(), "mrlang_cpu_formula_compact_indexed"):
+        pytest.skip("CPU module lacks indexed compact matching")
+    atoms = torch.zeros(4098, 2)
+    atoms[:, 0] = -3
+    atoms[0] = torch.tensor([0, 2])
+    atoms[1, 0] = 4
+    values = torch.arange(len(atoms)).view(-1, 1)
+    d = CompactDictionary(atoms, values, native=True, regroup=True)
+    assert d._order[-1] == 1
+    x = torch.tensor([[8, 0, 0], [0, 6, 0]], dtype=torch.float32)
+    match = d.match(x)
+    assert match.index.tolist() == [1, 0, 0]
+    assert match.values.tolist() == [[1, 0, 0]]
+    assert match.scale.tolist() == [2, 3, 0]
+    torch.testing.assert_close(d.project(x.clone()), x)
+
+
+def test_regroup_controls_and_previous_module(monkeypatch):
+    from mrlang import _compact_dictionary as compact
+
+    atoms = torch.eye(4).repeat(256, 1)
+    with pytest.raises(ValueError, match="native"):
+        CompactDictionary(atoms, regroup=True)
+    with pytest.raises(TypeError, match="regroup"):
+        CompactDictionary(atoms, native=True, regroup=1)
+    with pytest.raises(ValueError, match="only one"):
+        CompactDictionary(atoms, native=True, ordered=True, regroup=True)
+    lib = compact._library()
+
+    class Previous:
+        def __getattr__(self, name):
+            if name.endswith(("_indexed", "_groups")):
+                raise AttributeError(name)
+            return getattr(lib, name)
+
+    monkeypatch.setattr(compact, "formula_library", lambda kind: Previous())
+    d = CompactDictionary(atoms, native=True, regroup=True)
+    assert d._order is d._length is d._reach is None
+    assert d.match(torch.eye(4)).index.tolist() == list(range(4))
