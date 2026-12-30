@@ -852,6 +852,12 @@ class Row:
         self.sync()
         self.runtime._give_back()
         cuda = self.torch.cuda
+        # The work space of PyTorch's own transforms, which make maps from kernels: one
+        # for the process, whoever comes first, so no route's own.
+        had = cuda.memory_allocated()
+        self.torch.backends.cuda.cufft_plan_cache[self.dev.index].clear()
+        plans = had - cuda.memory_allocated()
+        self.fft_plans_bytes = max(plans, getattr(self, "fft_plans_bytes", 0))
         free, total = cuda.mem_get_info()
         return cuda.memory_allocated(), total - free - cuda.memory_reserved()
 
@@ -1381,6 +1387,8 @@ class Row:
                 loaded = max(0, self.held()[1] - self.held_at_first[1])
                 limit = self.row["card_bytes"] - self.row["baseline_bytes"]
                 self.row["shared_tables_and_code_bytes"] = loaded
+                self.row["fft_plans_bytes"] = self.fft_plans_bytes
+                loaded += self.fft_plans_bytes
                 self.row["device_limit_bytes"] = limit
                 most = max(max(r["peak_bytes"]) for r in found.values())
                 if most + loaded > limit:
