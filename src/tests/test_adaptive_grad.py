@@ -97,7 +97,7 @@ def test_loose_primal_uses_original_maps_for_response():
     (m, y), _, mask = inputs()
     m = (m.detach() / m.detach().norm(dim=0)).requires_grad_()
     p = mr.LeastSquares(mr.Sense(m, mask=mask), y, 0.5)
-    result = mr.adaptive_cg(p, accuracy=0.02, implicit=True)
+    result = mr.adaptive_cg(p, accuracy=0.02, implicit=True, map_policy="compact")
 
     if _runtime.cpu_lines() is not None and _runtime.solver_library("cpu") is not None:
         assert result.corrections[0].map_storage == torch.bfloat16

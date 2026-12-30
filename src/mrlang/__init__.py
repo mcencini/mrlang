@@ -101,6 +101,7 @@ from ._solvers import admm, cg, fista, max_eig, soft_threshold, solver_plan
 from ._stream import memory, pin, release, reserve
 from ._torchop import TorchOp
 from ._transition import PulseShape
+from ._tune_adaptive import tune_adaptive_cg
 from ._tune_dictionary import tune_dictionary
 from ._tune_least_squares import load_least_squares_plan, tune_least_squares
 from ._unfold import SenseUnfolding
@@ -182,6 +183,7 @@ __all__ = [
     "solve",
     "solve_many",
     "least_squares",
+    "tune_adaptive_cg",
     "tune_least_squares",
     "tune_sense_storage",
     "plan_precision",
