@@ -979,3 +979,51 @@ operator's transform workspace and the autograd graph.
 complex128 matrices and finite differences, including simultaneous
 changes in the data, maps, points, weights and basis. Keep all tensors
 unchanged between forward and backward.
+
+### Toeplitz acceleration for trainable non-Cartesian encodings
+
+On CPU, an explicit `toeplitz=True` requests a convolution for CG on a
+trainable NUFFT or non-Cartesian SENSE problem. The same numerical
+normal serves the reconstruction and subsequent sensitivity solves in
+that graph. For example, with trainable locations and a temporal basis,
+
+```python
+k = trajectory.detach().requires_grad_()
+A = mr.Sense(maps, traj=k, basis=basis, toeplitz=True,
+             tolerance=1e-6, upsampling=2,
+             psf_tolerance=1e-6, psf_upsampling=2)
+fit = mr.solve(mr.LeastSquares(A, data, damp=1),
+               implicit=True, accuracy=1e-4)
+g, = torch.autograd.grad(torch.view_as_real(fit.x).square().sum(), k,
+                         create_graph=True)
+```
+
+The convolution only replaces products in the CG recurrence. The right
+side, residual, derivatives and acceptance checks use the original
+sampling model. A failed residual check raises even if CG converged on
+its approximate operator. Use `toeplitz=False` for direct products.
+Tighter transform tolerances can help when the two normals disagree.
+The [tests](../../src/tests/test_encoding_toeplitz.py) deliberately
+substitute a wrong normal in the primal and sensitivity solves.
+
+This path requires full-precision, uncompressed storage and at least one
+trainable encoding parameter. Fixed data-only derivatives still require
+direct sampling. Memory priority uses the direct pair. As elsewhere the
+reported solver budget excludes operator storage, including the Toeplitz
+function and FFT workspace. The forward and adjoint counts report direct
+calls. The iteration count reports the steps using the convolution.
+
+[The CPU benchmark](../../src/tests/bench_encoding_toeplitz.py) measures
+a fresh 48×48 reconstruction and one trajectory gradient, including setup.
+It uses four smooth coil maps, 51 spokes, 96 samples per spoke, damping 1
+and accuracy 1e-4. Run on one CPU with six alternating pairs after warmup.
+
+| Basis | Direct total ms | Toeplitz total ms | CG steps in both | Relative gradient difference |
+|---|---:|---:|---:|---:|
+| None | 195.98 | 91.35 | 35 | 8.11e-6 |
+| Two coefficients | 450.21 | 190.69 | 40 | 3.04e-6 |
+
+The table shows median times and maximum relative gradient differences.
+Both cases won six pairs on this shared host. A separate run gave
+176.95 vs 88.56 ms and 374.63 vs 149.17 ms. These timings do not predict
+the crossover for other shapes or short solves.

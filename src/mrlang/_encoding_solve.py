@@ -1,5 +1,6 @@
 """Implicit sensitivities of damped CPU solves with trainable encodings."""
 
+import math
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 
@@ -27,10 +28,11 @@ def _factors(a):
 
 
 def _nonuniform(op, inputs):
-    if op.toeplitz or op.adjoint:
-        raise ValueError("need a direct forward NUFFT")
+    if op.adjoint or (op.toeplitz and op.asked is not True):
+        raise ValueError("need a direct forward NUFFT or explicit toeplitz=True")
     given = vars(op).get("_live")
     if given is None:
+        op._renew()
         # Even fixed point sets and weights must stay unchanged through
         # derivatives in the coil maps. Keep their version checks.
         inputs.append(op.traj)
@@ -38,6 +40,10 @@ def _nonuniform(op, inputs):
             inputs.append(op.weights)
         if op.basis is not None:
             inputs.append(op.basis)
+        if op.toeplitz:
+            # Separate kernel caches. Keep scaled sample weights verbatim.
+            op = op._turned()._turned()
+            op.toeplitz = op.asked = False
         return op, None
     traj, weight, basis = given
     if (
@@ -170,6 +176,7 @@ class _System:
     state: int
     reduction: ls._Aliases | tuple | None
     tile: int
+    gram: ls.LinearOperator | None
 
     def solve(self, rhs):
         for op, saved in self.bindings:
@@ -182,7 +189,8 @@ class _System:
                 shift = p.damp**2
                 if self.reduction is None:
                     r = rhs.clone(memory_format=torch.contiguous_format)
-                    x, _ = ls._cg(self.fixed, r, shift, p.tol, p.iters, p.check)
+                    gram = ls._Pair(self.fixed) if self.gram is None else self.gram
+                    x, _ = ls._cg_normal(gram, r, shift, p.tol, p.iters, p.check)
                     del r
                 elif isinstance(self.reduction, ls._Aliases):
                     x = _direct(self.reduction, rhs, shift, p.tol, self.tile)
@@ -246,6 +254,43 @@ class _Solution(torch.autograd.Function):
         return _Solution.apply(ctx.system, None, rhs, *weights)
 
 
+def _accelerated(fixed, source, data, p, state, cap):
+    """Use a full precision convolution only inside the CG recurrence."""
+    if state > cap:
+        raise MemoryError(f"cg needs {state} bytes of solver state")
+    factors = fixed._factors()
+    if tuple(map(type, factors)) not in ((NUFFT,), (NUFFT, Coils)):
+        raise ValueError("Toeplitz CG requires NUFFT or non-Cartesian SENSE")
+    if source.compress or source.storage is not None:
+        raise ValueError("need uncompressed full precision Toeplitz storage")
+    # Keep the actual residual, partials and stopping scale on the direct
+    # pair. The cached normal is detached and local to this solve.
+    transform = factors[0]._turned()._turned()
+    transform.toeplitz = transform.asked = True
+    transform.psf_tolerance = source.psf_tolerance
+    transform.psf_upsampling = source.psf_upsampling
+    transform._unrounded = True
+    with _stream.reserve(data, state / data.nbytes):
+        gram = (transform if len(factors) == 1 else transform @ factors[1]).N
+    result = ls._normal_solve(
+        fixed,
+        data,
+        p.damp,
+        p.tol,
+        p.iters,
+        p.check,
+        state,
+        "cg",
+        "Toeplitz CG with direct residual",
+        None,
+        False,
+        cg_gram=gram,
+    )
+    if not result.converged:
+        raise FloatingPointError("Toeplitz CG failed original normal residual")
+    return plan.Decision(result, None, 0, (), 0, state), gram
+
+
 def solve(a, b, policy, memory):
     if policy.method in ("lsqr", "lsmr"):
         raise ValueError("trainable encodings support auto, direct or cg")
@@ -257,9 +302,18 @@ def solve(a, b, policy, memory):
         # Parameter products require H^-1 on arbitrary image vectors, even
         # outside the range of A.H. They do not solve the dual data problem.
         numerical = replace(policy, trainable=True)
-        out = plan._choose(fixed, b.detach(), numerical, cap, replay=False)
+        state = ls._state_sizes(math.prod(fixed.ishape) * b.element_size(), b.nbytes)[
+            "cg"
+        ]
+        source = next(
+            (f for f, _ in bindings if type(f) is NUFFT and f.asked is True), None
+        )
+        gram = None
+        if source is not None and not policy.direct and not policy.minimal:
+            out, gram = _accelerated(fixed, source, b.detach(), numerical, state, cap)
+        else:
+            out = plan._choose(fixed, b.detach(), numerical, cap, replay=False)
     reduction = None
-    state = ls._state_sizes(out.x.nbytes, b.nbytes)["cg"]
     if out.result.method == "direct":
         if out.adjoint_tile:
             reduction = ls._aliases(fixed, None)
@@ -277,6 +331,7 @@ def solve(a, b, policy, memory):
         state,
         reduction,
         out.adjoint_tile,
+        gram,
     )
     x = _Solution.apply(system, out.x, b, *weights)
     return out._replace(result=out.result._replace(x=x))

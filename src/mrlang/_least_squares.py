@@ -605,6 +605,10 @@ class _Pair(LinearOperator):
 
 
 def _cg(a, rhs, lam, tol, iters, check):
+    return _cg_normal(_Pair(a), rhs, lam, tol, iters, check)
+
+
+def _cg_normal(gram, rhs, lam, tol, iters, check):
     fn = getattr(solver_library("cpu"), "mrlang_cpu_least_squares_cg", None)
     if fn is None:
         raise RuntimeError("rebuild the CPU solver library for least-squares CG")
@@ -613,7 +617,7 @@ def _cg(a, rhs, lam, tol, iters, check):
     fn.restype = i64
     x = torch.zeros_like(rhs)
     pool = _native.Pool([x, rhs, torch.empty_like(x), torch.empty_like(x)])
-    pair = _native.Program(_Pair(a), pool)
+    pair = _native.Program(gram, pool)
     normal = pair.struct()
     steps = pool.finish(
         fn(
@@ -647,6 +651,7 @@ def _normal_solve(
     *,
     alias_tile=1024,
     single=False,
+    cg_gram=None,
 ):
     lam = damp**2
     with _stream.reserve(b, size / b.nbytes):
@@ -707,6 +712,8 @@ def _normal_solve(
             reason += " on the data side"
         elif reduction is not None:
             x, _, reason = _shifted._direct(a, rhs, lam, tol, *reduction)
+        elif cg_gram is not None:
+            x, steps = _cg_normal(cg_gram, rhs, lam, tol, iters, check)
         else:
             x, steps = _cg(a, rhs, lam, tol, iters, check)
         del rhs
@@ -729,7 +736,7 @@ def _normal_solve(
         residual,
         normal,
         initial,
-        steps + 1,
-        steps + 2 + int(dual and initial > 0),
+        (steps if cg_gram is None else 0) + 1,
+        (steps if cg_gram is None else 0) + 2 + int(dual and initial > 0),
         size,
     )

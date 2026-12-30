@@ -201,7 +201,10 @@ bounds the relative normal residual. The call raises if that test fails.
 Regular Cartesian SENSE can use tiled direct solves with single or double
 precision factors. When the normal is diagonal in image or Fourier
 coordinates, the planner can divide pointwise, including for fully
-sampled SENSE. Other supported encodings use CG, LSQR or LSMR.
+sampled SENSE. Fixed [dense Mix](../docs/design/mix-budget.md) blocks
+also support direct solves. Other supported encodings use CG, LSQR or
+LSMR. Set `precond="auto"` to consider [Jacobi](../docs/design/jacobi-budget.md)
+for eligible fixed Cartesian CG solves without gradients.
 Use `optimize="memory"` to favor fewer solver vectors.
 
 For [derivatives in the acquisition data](../docs/design/least-squares.md#planning-the-gradient),
@@ -229,7 +232,10 @@ curvature, = torch.autograd.grad(gradient, m, maps.detach())
 
 The same API supports [trainable non-Cartesian sample locations and
 weights](../docs/design/least-squares.md#trainable-non-cartesian-samples)
-on CPU with a direct NUFFT and fixed sample count.
+and [temporal bases](../docs/design/least-squares.md#trainable-temporal-basis)
+on CPU with a fixed sample count. Use `toeplitz=False` for direct sampling
+or explicitly request [Toeplitz CG](../docs/design/least-squares.md#toeplitz-acceleration-for-trainable-non-cartesian-encodings)
+with `toeplitz=True` for trainable encodings.
 
 For repeated solves with **fixed** maps, opt in to
 [automatic map storage](../docs/design/sense-storage.md). This chooses
