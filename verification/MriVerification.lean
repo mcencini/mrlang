@@ -1,3 +1,4 @@
+import MriVerification.AliasFold
 import MriVerification.Calibration
 import MriVerification.StridedMaps
 import MriVerification.SubspaceGram
@@ -155,3 +156,19 @@ import MriVerification.StencilShift
 /-- info: 'MriVerification.StencilShift.periodic_transpose' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms MriVerification.StencilShift.periodic_transpose
+
+/-- info: 'MriVerification.AliasFold.covers' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.AliasFold.covers
+
+/-- info: 'MriVerification.AliasFold.unique' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.AliasFold.unique
+
+/-- info: 'MriVerification.AliasFold.bounded' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.AliasFold.bounded
+
+/-- info: 'MriVerification.AliasFold.projection' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.AliasFold.projection
