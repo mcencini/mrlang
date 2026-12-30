@@ -1,0 +1,56 @@
+part,rule_or_statement,theorem,status,needs,random_products
+"Every rule for products, against what the operators mean",CancelInverses,cancel_inverses,proved,,yes
+"Every rule for products, against what the operators mean",GatherNumbers,"real_number_moves, complex_number_does_not_move",proved,,yes
+"Every rule for products, against what the operators mean","OpenSums, GatherTerms","open_sums, gather_terms",proved,,yes
+"Every rule for products, against what the operators mean",ShareEnds,share_ends,proved,,yes
+"Every rule for products, against what the operators mean",IntoUnits,into_units,proved,,yes
+"Every rule for products, against what the operators mean",AlikeAlongAxes,alike_along_axes,proved,,yes
+"Every rule for products, against what the operators mean",VolumeIntoPlanes,alike_along_axes for the transforms,proved,,yes
+"Every rule for products, against what the operators mean",CoilEnergy,"coil_energy, shared_coil_energy",proved,,yes
+"Every rule for products, against what the operators mean",WeightsAround,"weights_around, weights_around_real",proved,,yes
+"Every rule for products, against what the operators mean",SubspaceGram,"gram_paired_rewrite, gram_once_rewrite, gram_of_a_sample",proved,,"yes, also a basis that varies along the samples"
+"Every rule for products, against what the operators mean",SideBySide,mask_leaves_the_sum,proved,,"yes, the forward direction"
+"Every rule for products, against what the operators mean","CarryWeights, OwnNormal, ZeroProduct, ProductIntoItems",by definition of what they write,by definition,,yes
+"Every rule for products, against what the operators mean",ShortTransforms,"fold_places, fold_both, phase_between_goes, rooted",proved,,yes
+"Every rule for products, against what the operators mean","ReadoutConvolution, ConvolveFolded, OneConvolution","readout_convolution, fold_and_convolution, one_convolution; weights_that_change_stay for the guard",proved,,yes
+"Every rule for products, against what the operators mean",SlicesTogether,fold_places with a shift for each slice,proved,,yes
+"Every rule for products, against what the operators mean",NufftNormal,"zero_filled, on_the_grid, by_parity, half_a_frequency",proved,,yes
+"Every rule for products, against what the operators mean",KernelsIntoMaps,"kernels_into_maps, lattice_changes_nothing",proved,,yes
+"Every rule for products, against what the operators mean",SumIntoSamples,terms_into_the_basis,proved,,yes
+Uncertainty of a reconstruction,the covariance behind an affine program is J C J^T,"covariance_pushforward, first_order_is_exact",proved,second moments,see the note
+Uncertainty of a reconstruction,a joint covariance is symmetric and has no negative variance,"covariance_symmetric, covariance_positive",proved,second moments,see the note
+Uncertainty of a reconstruction,C = L L^T need not be formed,factor_pushforward,proved,,see the note
+Uncertainty of a reconstruction,outputs of one source have blocks between them; branches joined again have two cross terms,"fork, join, branches",proved,,see the note
+Uncertainty of a reconstruction,parts may be added only for sources without a covariance between them,"independent_sources, a_shared_source_is_not_two (0, and not 2)",proved,,see the note
+Uncertainty of a reconstruction,"complex programs on complex covariances, whitening","circular_noise, quadrature_variance, coil_factor, complex_second_moment, whitening",proved,noise whose quadratures are alike and uncorrelated within each coil,see the note
+Uncertainty of a reconstruction,stages one after the other pass on the whole covariance,stages,proved,derivatives at the point,see the note
+Uncertainty of a reconstruction,the variance of a region takes one product with J^T,"forward_is_backward, task_variance, task_variance_of_a_factor",proved,,see the note
+Uncertainty of a reconstruction,"the gradient of w -> <J^T w, v> is J v at every w: a backward pass gives the forward one","transpose_of_a_transpose, chain_backward",proved,,see the note
+Uncertainty of a reconstruction,"chosen outputs or pairs of them give those entries of the whole, and a block of them is a covariance","chosen_outputs, chosen_pairs, chosen_block_positive",proved,,see the note
+Uncertainty of a reconstruction,"the mean of v v^T over probes, not centred, has no bias","probe, probes_unbiased",proved,probes with second moments of one,see the note
+Uncertainty of a reconstruction,"that estimate has no negative variance, whatever the probes were",estimate_positive,proved,,see the note
+Uncertainty of a reconstruction,sums and centred moments of parts merge exactly,"parts_add, one_more, merge_means, merge_comoments",proved,parts that are not empty,see the note
+Uncertainty of a reconstruction,"centred moments of repeats over K - 1 have no bias, for nonlinear programs too",repeats_unbiased,proved,repeats that are uncorrelated,see the note
+Uncertainty of a reconstruction,"a solution of G(x, z) = 0: A x' + B = 0",tangent_equation,proved,,see the note
+Uncertainty of a reconstruction,a proximal step that changes nothing any more: x' = P_x x' + P_z,fixed_point_equation,proved,,see the note
+Uncertainty of a reconstruction,"forward takes one solve a direction, backward one with the transpose","tangent_solve, adjoint_solve, symmetric_solve",proved,,see the note
+Uncertainty of a reconstruction,the error of a sensitivity is at most its residual over the least curvature,residual_bound,proved,,see the note
+Uncertainty of a reconstruction,what Gauss-Newton leaves out: a solve with the residual's curvature,without_curvature,proved,,see the note
+Uncertainty of a reconstruction,"the covariance of a regularized fit is H - H Q H, and not the inverse Hessian H",regularized_covariance,proved,,see the note
+Uncertainty of a reconstruction,"the derivative is the sum over both ways, through the maps and past them",two_ways,proved,,see the note
+Uncertainty of a reconstruction,the covariance has two terms that belong to both ways,same_data,proved,,see the note
+Uncertainty of a reconstruction,"for a calibration scan of its own, and only then, the parts add up",own_scan,proved,,see the note
+Uncertainty of a reconstruction,an output that does not change with the maps has the covariance of known maps,maps_cancel,proved,,see the note
+Uncertainty of a reconstruction,"a chosen number, as a best atom, gives zero to first order, which says nothing of its noise","a_choice, a_zero_is_not_certainty",proved,,see the note
+Uncertainty of a reconstruction,"the image's derivative with maps by Gauss-Newton is off by the curvature left out, and by nothing where the maps explain the data","without_curvature, exact_where_it_fits",proved,,see the note
+Products put together from passes,windows: arrays kept only where they are not zero and are read,only_the_window,proved,,see the note
+Products put together from passes,a zero-fill or crop is no pass,weights_through_a_shift,proved,,see the note
+Products put together from passes,sampled: a transform changes places with samples picked along other axes,axes_apart,proved,,see the note
+Products put together from passes,parts: images that never meet are done one part after the other,parts_in_turn,proved,,see the note
+Products put together from passes,terms: terms with the same factors are more images of one product,terms_are_images,proved,,see the note
+Products put together from passes,arrays that live at the same time do not meet,"placed_apart, others_stay",proved,,see the note
+Products put together from passes,stays: passes that write where they read,in_place,proved,,see the note
+Products put together from passes,groups: a pass of several parts in one launch,"one_launch; that each part has working memory of its own, and what the output's first write is, are its premises",proved,,see the note
+Products put together from passes,"samples and their adjoint, each place written once",collect_is_the_adjoint,proved,,see the note
+Products put together from passes,a roll is up to eight copies,roll_is_two_boxes for one axis,proved,,see the note
+Products put together from passes,"centred transforms by signs, and the sign in their scale",centred,proved,,see the note
