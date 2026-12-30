@@ -111,3 +111,20 @@ def test_log_fit_rejects_coincident_echoes():
     repeated = torch.full_like(args[1], 5.0, requires_grad=True)
     with pytest.raises(ValueError, match="distinct times"):
         reconstruction((args[0], repeated, *args[2:]), mask, noise, "two")
+
+
+@pytest.mark.parametrize("mode", ["two", "implicit"])
+def test_fixed_time_reconstruction(mode):
+    args, mask, noise, directions = phantom(6)
+    # Echo times are fixed. No parameter of the signal model is learned.
+    rate, times, *other = args
+    args = (rate, times.detach(), *other)
+    ref = tuple(double(a) if a.requires_grad else a.double() for a in args)
+    _, expected, _ = dense(ref, mask, noise.cdouble(), mode)
+    _, _, loss = reconstruction(args, mask, noise, mode)
+    (want,) = torch.autograd.grad(expected, ref[0], create_graph=True)
+    (hv,) = torch.autograd.grad(want, ref[0], directions[0].double())
+    (g,) = torch.autograd.grad(loss, rate, create_graph=True)
+    (product,) = torch.autograd.grad(g, rate, directions[0])
+    for result, target in ((g, want), (product, hv)):
+        assert (result - target).norm() < 5e-4 * target.norm()

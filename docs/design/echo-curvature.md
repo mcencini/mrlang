@@ -105,3 +105,27 @@ This example addresses the composed CPU case. Broader coverage of
 nonlinear and proximal solvers, generic higher-order compiler transforms,
 proof correspondence, integration with training and uncertainty, and
 matched accelerator measurements remain separate work.
+
+## Fixed acquisition and direct CPU echo derivatives
+
+With `smooth=None`, direct calls of `MultiEcho` and
+`InversionMultiEcho` on differentiable CPU maps now record the signal
+expression even when no acquisition parameter requires a gradient.
+Previously, a fixed acquisition selected a first-order-only autograd
+node. Recording keeps intermediate tensor operations live, which can
+change memory use for first derivatives. Explicit `linearize(x)` still
+builds the reusable first derivative, and solver linearization and
+approximate Jacobian policies are unchanged.
+
+`test_echo_higher.py` compares gradients and Hessian-vector products
+against independent complex128 signals. The cases include water and
+fat with separate decay rates, a complex projection basis, field
+evolution and inversion recovery. The tests use double reverse mode
+and forward-over-reverse, and compare the ordinary tangent with the
+explicit linearization. A direct forward-mode test checks that an
+echo-time tangent survives `no_grad`. The two-step and implicit R₂*
+reconstruction tests also cover the tissue Hessian with fixed times.
+
+This scope is direct CPU signal evaluation without field smoothing.
+It establishes no new derivative rules for a smoothed field, a general
+nonlinear operator chain or a nonlinear solver.
