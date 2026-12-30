@@ -243,6 +243,7 @@ class NullspaceContract(unittest.TestCase):
         dnull = np.array([-1.0, 0.0])
         assert_allclose(k @ dv, rhs)
         assert_allclose(null @ dv, -dnull @ x)
+
         # Independent SVD solution and FD of the actual requested gauge.
         def solution(t):
             w = np.array([np.cos(t), np.sin(t)])

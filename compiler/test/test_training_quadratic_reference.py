@@ -17,9 +17,11 @@ def residual_gradient(A, x, b, w):
 def statistics(A, b, w, mask):
     # Apply the mask before forming anything, including the scalar constant.
     a, y, weight = A[mask], b[mask], w[mask]
-    return a.conj().T @ (weight[:, None] * a), a.conj().T @ (
-        weight * y
-    ), np.real(np.vdot(y, weight * y))
+    return (
+        a.conj().T @ (weight[:, None] * a),
+        a.conj().T @ (weight * y),
+        np.real(np.vdot(y, weight * y)),
+    )
 
 
 def normal_loss(stat, x):

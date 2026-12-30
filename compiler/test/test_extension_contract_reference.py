@@ -29,7 +29,7 @@ class Value:
 
 
 def validate_port(port):
-    if any(type(n) is not int or n < 0 for n in port.shape):
+    if any(not isinstance(n, int) or isinstance(n, bool) or n < 0 for n in port.shape):
         raise ValueError("invalid shape")
     if len(port.axes) != len(port.shape) or len(set(port.axes)) != len(port.axes):
         raise ValueError("invalid axes")

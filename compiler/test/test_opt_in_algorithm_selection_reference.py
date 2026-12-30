@@ -200,8 +200,8 @@ class SelectionContract(unittest.TestCase):
             best = dense_reference(forward, n, y, lam, reg)
             local = local_sense(maps, y, acceleration, lam, reg)
 
-            def normal(x):
-                return transpose(forward(x)) + lam * x + np.diag(reg) ** 2 * x
+            def normal(x, op=forward, adjoint=transpose, lam=lam, reg=reg):
+                return adjoint(op(x)) + lam * x + np.diag(reg) ** 2 * x
 
             b = transpose(y)
             cg, _ = cg_action(normal, b, np.zeros_like(v), cap=96, stop=1e-11)
@@ -266,9 +266,7 @@ class SelectionContract(unittest.TestCase):
             for trial in (x, complex_draw(rng, 3)):
                 full_residual = a @ trial + e @ (z0 - zx @ trial) - y
                 full = 0.5 * np.vdot(full_residual, full_residual).real
-                reduced = (
-                    0.5 * np.vdot(trial, k @ trial) - np.vdot(trial, b)
-                ).real + c
+                reduced = (0.5 * np.vdot(trial, k @ trial) - np.vdot(trial, b)).real + c
                 assert_allclose(reduced, full, atol=1e-10)
                 # Recovered z minimizes its own original coupled objective.
                 assert_allclose(adj(e) @ full_residual, 0, atol=1e-10)

@@ -2,14 +2,14 @@
 
 This models logical partitions, not the current runtime or measured traffic.
 """
-from fractions import Fraction
+
 import random
 import unittest
+from fractions import Fraction
 
 
 def partition(n, count):
-    return [tuple(range(n * s // count, n * (s + 1) // count))
-            for s in range(count)]
+    return [tuple(range(n * s // count, n * (s + 1) // count)) for s in range(count)]
 
 
 def mv(rows, x):
@@ -17,8 +17,10 @@ def mv(rows, x):
 
 
 def adj(rows, y, n):
-    return [sum(row[j].conjugate() * v
-                for row, v in zip(rows, y, strict=True)) for j in range(n)]
+    return [
+        sum(row[j].conjugate() * v for row, v in zip(rows, y, strict=True))
+        for j in range(n)
+    ]
 
 
 def dot(x, y):
@@ -88,7 +90,7 @@ def halo_apply(rows, x, parts):
 
 
 def dagger(rows):
-    return [[a.conjugate() for a in col] for col in zip(*rows)]
+    return [[a.conjugate() for a in col] for col in zip(*rows, strict=False)]
 
 
 def distributed_dot(x, y, parts):
@@ -129,15 +131,22 @@ def rooted_payload(parts, chosen, root, n, elem):
     active = {rank for rank, ii in parts if ii} | {root}
     shared = (len(active) - 1) * n * elem
     gathered = sum(len(ii) for rank, ii in parts if rank != root) * elem
-    return {"broadcast": shared, "reduce": shared, "replicate_sum": 2 * shared,
-            "gather": gathered, "retain_shards": 0}
+    return {
+        "broadcast": shared,
+        "reduce": shared,
+        "replicate_sum": 2 * shared,
+        "gather": gathered,
+        "retain_shards": 0,
+    }
 
 
 class DistributedContract(unittest.TestCase):
     def test_generic_four_modes(self):
         rng = random.Random(258)
+
         def c():
             return complex(rng.randrange(-2, 3), rng.randrange(-2, 3))
+
         witnessed_cross_terms = {(False, False): False, (True, False): False}
         # 128 cases, including empty local blocks and uneven partitions.
         for n, m in [(1, 3), (3, 1), (5, 7), (7, 5)]:
@@ -145,34 +154,57 @@ class DistributedContract(unittest.TestCase):
                 for _ in range(2):
                     for slice_input in (False, True):
                         for stack_output in (False, True):
-                            with self.subTest(n=n, m=m, count=count,
-                                              sliced=slice_input, stacked=stack_output):
+                            with self.subTest(
+                                n=n,
+                                m=m,
+                                count=count,
+                                sliced=slice_input,
+                                stacked=stack_output,
+                            ):
                                 pi = partition(n, count)
                                 po = partition(m, count)
-                                self.assertEqual([i for ii in pi for i in ii], list(range(n)))
-                                self.assertEqual([i for oo in po for i in oo], list(range(m)))
+                                self.assertEqual(
+                                    [i for ii in pi for i in ii], list(range(n))
+                                )
+                                self.assertEqual(
+                                    [i for oo in po for i in oo], list(range(m))
+                                )
                                 blocks = []
                                 for rank in range(count):
                                     ii = pi[rank] if slice_input else tuple(range(n))
                                     oo = po[rank] if stack_output else tuple(range(m))
-                                    blocks.append((ii, oo, [[c() for _ in ii] for _ in oo]))
+                                    blocks.append(
+                                        (ii, oo, [[c() for _ in ii] for _ in oo])
+                                    )
                                 dense = assemble(n, m, blocks)
                                 x, y = [c() for _ in range(n)], [c() for _ in range(m)]
                                 fx, rev = forward(m, blocks, x), reverse(n, blocks, y)
                                 self.assertEqual(fx, mv(dense, x))
                                 self.assertEqual(rev, adj(dense, y, n))
                                 # Full complex identity, not just its real part.
-                                self.assertEqual(sum(a.conjugate()*b for a, b in zip(fx, y)),
-                                                 sum(a.conjugate()*b for a, b in zip(x, rev)))
+                                self.assertEqual(
+                                    sum(
+                                        a.conjugate() * b
+                                        for a, b in zip(fx, y, strict=False)
+                                    ),
+                                    sum(
+                                        a.conjugate() * b
+                                        for a, b in zip(x, rev, strict=False)
+                                    ),
+                                )
                                 normal = reverse(n, blocks, fx)
                                 self.assertEqual(normal, adj(dense, mv(dense, x), n))
                                 shortcut = local_normal(n, blocks, x)
                                 if stack_output:
                                     self.assertEqual(normal, shortcut)
                                 elif normal != shortcut:
-                                    witnessed_cross_terms[(slice_input, stack_output)] = True
-        self.assertTrue(all(witnessed_cross_terms.values()),
-                        "summed-output normal mutant was not distinguished")
+                                    witnessed_cross_terms[
+                                        (slice_input, stack_output)
+                                    ] = True
+        self.assertTrue(
+            all(witnessed_cross_terms.values()),
+            "summed-output normal mutant was not distinguished",
+        )
 
     def test_weighted_coil_normal_and_shared_gradient(self):
         n, m, count = 3, 5, 3
@@ -182,12 +214,16 @@ class DistributedContract(unittest.TestCase):
         da = [[complex(2 * i - j, 1 - i) for j in range(n)] for i in range(m)]
         x = [1 + 1j, 2 - 1j, -1 + 2j]
         y = [complex(i, 2 - i) for i in range(m)]
-        theta, step = 0.25, 2 ** -12
+        theta, step = 0.25, 2**-12
+
         def at(t):
-            return [add(row, [t * v for v in drow])
-                    for row, drow in zip(a, da, strict=True)]
+            return [
+                add(row, [t * v for v in drow]) for row, drow in zip(a, da, strict=True)
+            ]
+
         def blocks(matrix):
             return [(indices, oo, [matrix[i] for i in oo]) for oo in parts]
+
         a_theta = at(theta)
         b, db = blocks(a_theta), blocks(da)
         wd = [[5 if i == j else 0 for j in range(m)] for i in range(m)]
@@ -199,8 +235,12 @@ class DistributedContract(unittest.TestCase):
         # Both W are Hermitian positive definite by strict diagonal dominance.
         for w in (wd, wc):
             self.assertEqual(w, dagger(w))
-            self.assertTrue(all(row[i] > sum(abs(aij) for j, aij in enumerate(row)
-                                             if i != j) for i, row in enumerate(w)))
+            self.assertTrue(
+                all(
+                    row[i] > sum(abs(aij) for j, aij in enumerate(row) if i != j)
+                    for i, row in enumerate(w)
+                )
+            )
             ax = forward(m, b, x)
             wax, halo = halo_apply(w, ax, parts)
             self.assertEqual(wax, mv(w, mv(a_theta, x)))
@@ -215,17 +255,26 @@ class DistributedContract(unittest.TestCase):
             local_grad = sum(dot(mv(d, x), [wr[i] for i in oo]) for _, oo, d in db)
             dense_grad = dot(mv(da, x), mv(w, sub(mv(a_theta, x), y)))
             self.assertEqual(local_grad, dense_grad)
-            def loss(t, point=x):
+
+            def loss(t, point=x, w=w):
                 resid = sub(mv(at(t), point), y)
                 return dot(resid, mv(w, resid)) / 2
-            self.assertAlmostEqual(local_grad,
-                                   (loss(theta + step) - loss(theta - step)) / (2 * step),
-                                   places=6)
+
+            self.assertAlmostEqual(
+                local_grad,
+                (loss(theta + step) - loss(theta - step)) / (2 * step),
+                places=6,
+            )
             direction = [2 - 1j, -1j, 1 + 2j]
-            self.assertAlmostEqual(dot(grad_x, direction),
-                                   (loss(theta, add(x, [step*v for v in direction]))
-                                    - loss(theta, sub(x, [step*v for v in direction])))
-                                   / (2 * step), places=6)
+            self.assertAlmostEqual(
+                dot(grad_x, direction),
+                (
+                    loss(theta, add(x, [step * v for v in direction]))
+                    - loss(theta, sub(x, [step * v for v in direction]))
+                )
+                / (2 * step),
+                places=6,
+            )
             # Once per logical parameter/model, not once per replica.
             lam = 2
             regularized = add(normal, [lam * v for v in x])
@@ -235,15 +284,24 @@ class DistributedContract(unittest.TestCase):
                 local_weighted_normal = [0] * n
                 for ii, oo, block in b:
                     local_w = [[w[i][j] for j in oo] for i in oo]
-                    scatter_add(local_weighted_normal, ii,
-                                adj(block, mv(local_w, mv(block, x)), len(ii)))
+                    scatter_add(
+                        local_weighted_normal,
+                        ii,
+                        adj(block, mv(local_w, mv(block, x)), len(ii)),
+                    )
                 self.assertEqual(normal, local_weighted_normal)
             else:
                 self.assertEqual(halo, {(0, 1, 0), (1, 0, 1), (1, 2, 2), (2, 1, 4)})
-                self.assertNotEqual(normal, adj(a_theta, mv(wd, mv(a_theta, x)), n),
-                                    "drop cross-shard W mutant")
-                self.assertNotEqual(local_grad, dot(mv(da, x), mv(wd, r)),
-                                    "drop cross-shard gradient mutant")
+                self.assertNotEqual(
+                    normal,
+                    adj(a_theta, mv(wd, mv(a_theta, x)), n),
+                    "drop cross-shard W mutant",
+                )
+                self.assertNotEqual(
+                    local_grad,
+                    dot(mv(da, x), mv(wd, r)),
+                    "drop cross-shard gradient mutant",
+                )
 
     def test_domain_halo_and_global_stopping(self):
         for n in (1, 3, 7):
@@ -255,36 +313,49 @@ class DistributedContract(unittest.TestCase):
                         d[i][i] -= 1
                         d[i][(i + 1) % n] += 1
                     dt = dagger(d)
-                    x = [Fraction((i + 1)**2) for i in range(n)]
+                    x = [Fraction((i + 1) ** 2) for i in range(n)]
                     y = [Fraction(i - 3) for i in range(n)]
                     dx, halo = halo_apply(d, x, parts)
                     dty, reverse_halo = halo_apply(dt, y, parts)
-                    expected = [x[(i+1) % n] - x[i] for i in range(n)]
+                    expected = [x[(i + 1) % n] - x[i] for i in range(n)]
                     self.assertEqual(dx, expected)
-                    self.assertEqual(dty, [y[(i-1) % n] - y[i] for i in range(n)])
+                    self.assertEqual(dty, [y[(i - 1) % n] - y[i] for i in range(n)])
                     self.assertEqual(dot(dx, y), dot(x, dty))
                     owners = {i: k for k, ii in enumerate(parts) for i in ii}
-                    expected_halo = {(owners[(i+1) % n], owners[i], (i+1) % n)
-                                     for i in range(n)
-                                     if owners[(i+1) % n] != owners[i]}
+                    expected_halo = {
+                        (owners[(i + 1) % n], owners[i], (i + 1) % n)
+                        for i in range(n)
+                        if owners[(i + 1) % n] != owners[i]
+                    }
                     self.assertEqual(halo, expected_halo)
-                    self.assertEqual(reverse_halo,
-                                     {(dst, src, (j - 1) % n) for src, dst, j in halo})
+                    self.assertEqual(
+                        reverse_halo, {(dst, src, (j - 1) % n) for src, dst, j in halo}
+                    )
                     self.assertEqual(len(halo), len(reverse_halo))
                     self.assertEqual(sum(len(ii) for ii in parts), n)
-                    def dense_k(v):
+
+                    def dense_k(v, d=d, dt=dt):
                         return add(v, mv(dt, mv(d, v)))
-                    def distributed_k(v):
+
+                    def distributed_k(v, d=d, dt=dt, parts=parts):
                         dv, _ = halo_apply(d, v, parts)
                         dtdv, _ = halo_apply(dt, dv, parts)
                         return add(v, dtdv)
+
                     b = dense_k(x)
-                    for limit, tol in ((2, None), (n+2, Fraction(1, 1000000)),
-                                       (n+2, Fraction(0))):
+                    for limit, tol in (
+                        (2, None),
+                        (n + 2, Fraction(1, 1000000)),
+                        (n + 2, Fraction(0)),
+                    ):
                         dense_solution = cg(dense_k, dot, b, limit, tol)
-                        dist_solution = cg(distributed_k,
-                                           lambda a, b: distributed_dot(a, b, parts),
-                                           b, limit, tol)
+                        dist_solution = cg(
+                            distributed_k,
+                            lambda a, b, parts=parts: distributed_dot(a, b, parts),
+                            b,
+                            limit,
+                            tol,
+                        )
                         self.assertEqual(dist_solution, dense_solution)
                         if tol == 0:
                             self.assertEqual(dist_solution[0], x)
@@ -293,8 +364,9 @@ class DistributedContract(unittest.TestCase):
         # residual also must not be counted once per physical copy.
         r = [Fraction(4, 5), Fraction(4, 5)]
         parts = partition(len(r), 2)
-        self.assertTrue(all(dot([r[i] for i in ii], [r[i] for i in ii]) < 1
-                            for ii in parts))
+        self.assertTrue(
+            all(dot([r[i] for i in ii], [r[i] for i in ii]) < 1 for ii in parts)
+        )
         self.assertGreater(distributed_dot(r, r, parts), 1)
         self.assertEqual(distributed_dot(r, r, parts), Fraction(32, 25))
         self.assertNotEqual(2 * dot(r, r), distributed_dot(r, r, parts))
@@ -302,11 +374,17 @@ class DistributedContract(unittest.TestCase):
     def test_payload_and_explicit_device_set(self):
         # Sparse explicit choices and an empty shard, not ranks 0..N-1.
         parts = [(4, (0, 1)), (7, ()), (9, (2, 3, 4))]
-        expected = {"broadcast": 32, "reduce": 32, "replicate_sum": 64,
-                    "gather": 24, "retain_shards": 0}
+        expected = {
+            "broadcast": 32,
+            "reduce": 32,
+            "replicate_sum": 64,
+            "gather": 24,
+            "retain_shards": 0,
+        }
         self.assertEqual(rooted_payload(parts, {4, 7, 9}, 4, n=4, elem=8), expected)
-        self.assertEqual(rooted_payload([(4, (0, 1))], {4}, 4, 4, 8),
-                         {name: 0 for name in expected})
+        self.assertEqual(
+            rooted_payload([(4, (0, 1))], {4}, 4, 4, 8), {name: 0 for name in expected}
+        )
         # A persistent copy does not incur a new broadcast each invocation.
         self.assertEqual(expected["broadcast"] + 3 * expected["reduce"], 128)
         self.assertNotEqual(3 * (expected["broadcast"] + expected["reduce"]), 128)
