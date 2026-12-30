@@ -25,9 +25,12 @@ def shifted(
     lam: float,
     tol: float = 1e-5,
     tile: int = 1024,
+    project: bool = False,
 ) -> torch.Tensor:
     """Solve (A* A + lam I) x = b by small Cholesky solves in complex128.
 
+    With project=True return A x and check its shifted normal equation
+    against A b. Round only the returned vector.
     At most tile vectors at once. Check each complex64 answer against the
     original local equation at relative tolerance tol. No iterative fallback.
     """
@@ -72,7 +75,9 @@ def shifted(
     places = matrices.shape[:-2]
     rhs = b.movedim(encoding.axis, -1).unsqueeze(0).unsqueeze(-2)
     shared = rhs.shape[: -len(places) - 1]
-    result = torch.empty_like(b, memory_format=torch.contiguous_format)
+    result = b.new_empty(
+        (encoding.ishape if adjoint else encoding.oshape) if project else shape
+    )
     out = result.movedim(encoding.axis, -1).unsqueeze(0).unsqueeze(-2)
     for pos in _tiles(places, tile):
         a = matrices[pos].cdouble()
@@ -90,9 +95,16 @@ def shifted(
             target = rhs[index].permute(1, 2, 0).cdouble()
             if not bool(torch.isfinite(target).all()):
                 raise FloatingPointError("nonfinite Mix right side")
-            solution = torch.cholesky_solve(target, factor).cfloat()
+            solution = torch.cholesky_solve(target, factor)
+            if project:
+                # A large null-space component can swamp the useful digits
+                # if the intermediate solution is rounded before applying A.
+                solution = a @ solution
+                target = a @ target
+            solution = solution.cfloat()
             x = solution.cdouble()
-            residual = a.mH @ (a @ x) + lam * x - target
+            op = a.mH if project else a
+            residual = op.mH @ (op @ x) + lam * x - target
             if not bool((residual.norm(dim=1) <= tol * target.norm(dim=1)).all()):
                 raise FloatingPointError("Mix block failed the original residual check")
             out[index] = solution.permute(2, 0, 1)

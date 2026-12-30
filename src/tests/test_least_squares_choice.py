@@ -166,17 +166,21 @@ def test_wide_mix_factors_small_side_in_both_directions(monkeypatch):
     )
 
 
-def test_wide_mix_batched_rank_deficient():
+@pytest.mark.parametrize("damp", [0.8, 0.001])
+@pytest.mark.parametrize("adjoint", [False, True])
+def test_wide_mix_batched_rank_deficient(damp, adjoint):
     g = torch.Generator().manual_seed(290)
     w = torch.randn(2, 7, 3, dtype=torch.complex64, generator=g)
     w[1] = w[0]
     op = mr.Mix(w, (4, 7, 3), axis=1)
+    if adjoint:
+        op = mr.Mix(w.transpose(0, 1).conj().contiguous(), (4, 2, 3), axis=1).H
     b = torch.randn(4, 2, 3, dtype=w.dtype, generator=g).conj()
-    out = choose(op, b, damp=0.8)
+    out = choose(op, b, damp=damp)
     assert out.method == "direct" and out.converged
     a = w.movedim(-1, 0).cdouble()
     ref = torch.linalg.solve(
-        a.mH @ a + 0.64 * torch.eye(7, dtype=a.dtype),
+        a.mH @ a + damp**2 * torch.eye(7, dtype=a.dtype),
         a.mH @ b.cdouble().permute(2, 1, 0),
     )
     torch.testing.assert_close(
