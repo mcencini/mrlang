@@ -4,7 +4,7 @@ import random
 import unittest
 from copy import deepcopy
 
-from bench.schedule_v2_score import CORE, direction, score, start, unique
+from bench.schedule_v2_score import CORE, PAGE, direction, score, start, unique
 
 SHA = "a" * 64
 
@@ -42,13 +42,13 @@ def fixture():
 
 
 def route(t):
-    return dict(ms=[t] * 9, peak_bytes=[100] * 3, errors=[0] * 9, max_abs=0, worst=[0])
+    return dict(ms=[t] * 9, peak_bytes=[100 * PAGE] * 3, errors=[0] * 9, max_abs=0, worst=[0])
 
 
 def ordinary():
     routes = {"C": route(105), "H": route(100), "G": route(102), "K": route(110)}
     rng = random.Random(0)
-    return dict(
+    r = dict(
         manifest_sha256=SHA,
         freeze_sha256=SHA,
         status="ok",
@@ -57,21 +57,67 @@ def ordinary():
         first_error=0,
         by_hand_is="monolithic",
         copy_error=3e-6,
-        cold_peak_bytes=102,
-        device_limit_bytes=500,
+        cold_peak_bytes=102 * PAGE,
+        device_limit_bytes=500 * PAGE,
         first_s=1,
         elapsed_s=180,
-        listed=["G"],
+        listed=list(routes),
         generated=["G"],
         rules="G",
         routes=routes,
         order=[rng.sample(sorted(routes), len(routes)) for _ in range(9)],
     )
 
+    return publicize(r, dict(suite="core", index=1), 0)
+
+
+def publicize(r, case, seed):
+    """Populate synthetic evidence, never actual operators or final draws."""
+    labels = sorted(r["routes"])
+    rng = random.Random(seed)
+    r["order"] = [rng.sample(labels, len(labels)) for _ in range(9)]
+    rng = random.Random(seed ^ 2)
+    shots = case.get("shots", 1) if case.get("group") == "motion" else 1
+    expected = {n: [f"{n}:{i}" for i in range(shots)] for n in labels}
+    traces = {n: {phase: [expected[n].copy() for _ in range(k)]
+                  for phase, k in (("peak", 3), ("warm", 2), ("rounds", 9))}
+              for n in labels}
+    calls = deepcopy(r["routes"])
+    for route in calls.values():
+        route["errors"].insert(0, 0)
+    r.update(
+        ways=[dict(name=n, state="eligible") for n in r["generated"]],
+        expected_plans=expected,
+        warm_error=0,
+        storage={"x": 1234, "maps": PAGE + 17},
+        addresses_mod_2mib={"x": 1234, "maps": 17},
+        baseline_bytes=10 * PAGE,
+        first=dict(plan=expected["C"].copy(), polled=False, driver_peak_bytes=101 * PAGE),
+        watched=dict(plan=expected["C"].copy(), polled=True, driver_peak_bytes=102 * PAGE,
+                     error=0, hashes=deepcopy(r["hashes"]), cold_state="fresh_process",
+                     wisdom_empty=True),
+        scored_elapsed_s=180,
+        public=dict(routes=calls, aliases={}, refused={}, plans=traces,
+                    against={n: "C" if n == "C" else "H" for n in labels},
+                    reference_hashes={"C": SHA, "H": SHA},
+                    reference_norms={"C": 1.0, "H": 1.0},
+                    storage={n: {"x": 1234, "maps": PAGE + 17} for n in labels},
+                    setup_order=labels, resident_bytes=dict.fromkeys(labels, PAGE),
+                    order=[rng.sample(labels, len(labels)) for _ in range(9)],
+                    elapsed_s=100),
+    )
+    if case["suite"] == "core" and case["index"] in (35, 38, 41, 44):
+        r["spends"] = True
+        r["in_place"] = {n: dict(peak_bytes=[100 * PAGE] * 3, errors=[0] * 3,
+                                plans={"peak": deepcopy(traces[n]["peak"])}) for n in labels}
+    return r
+
 
 def rows(manifest, device):
     return [
-        dict(ordinary(), device=device, block=i + 1, id=k)
+        dict(publicize(ordinary(), next(c for c in manifest["cases"] if c["id"] == k),
+                       manifest["order_seeds"][device][i][k]),
+             device=device, block=i + 1, id=k)
         for i, block in enumerate(manifest["devices"][device])
         for k in block
     ]
@@ -102,7 +148,7 @@ class TestCampaign(unittest.TestCase):
     def test_worst_even_when_median_hits(self):
         m = fixture()
         b = rows(m, "RTX4060")
-        b[0]["routes"]["C"]["ms"] = [120.1] * 9
+        b[0]["public"]["routes"]["C"]["ms"] = [120.1] * 9
         device = score(m, SHA, b, ("RTX4060",))["RTX4060"]
         self.assertFalse(device["passed"])
         self.assertEqual(device["strict"]["hits"], 40)
@@ -125,7 +171,7 @@ class TestCampaign(unittest.TestCase):
         b[0]["contaminated"] = True
         b[1]["hashes"]["a"] = "b" * 64
         b[2]["manifest_sha256"] = "c" * 64
-        b[3]["routes"]["K"]["errors"][8] = 2e-6
+        b[3]["public"]["routes"]["C"]["errors"][8] = 2e-6
         result = score(m, SHA, b, ("RTX4060",))["RTX4060"]
         self.assertFalse(result["passed"])
         self.assertGreaterEqual(len(result["problems"]), 4)
@@ -134,11 +180,11 @@ class TestCampaign(unittest.TestCase):
         m = fixture()
         b = rows(m, "RTX4060")
         b[-1].update(status="timeout", reason="watchdog")
-        b[0]["elapsed_s"] = 181
+        b[0]["scored_elapsed_s"] = 181
         device = score(m, SHA, b, ("RTX4060",))["RTX4060"]
         self.assertTrue(device["passed"])
         self.assertEqual(device["strict"]["hits"], 38)
-        b[0]["elapsed_s"] = 180
+        b[0]["scored_elapsed_s"] = 180
         b[-2].update(status="refused", reason="unsupported")
         device = score(m, SHA, b, ("RTX4060",))["RTX4060"]
         self.assertFalse(device["passed"])
@@ -151,25 +197,26 @@ class TestRound(unittest.TestCase):
     def test_strict_all_starts_and_median_of_peaks(self):
         r = ordinary()
         unmodified = start(r, self.case)
-        r["routes"]["C"]["peak_bytes"] = [101, 100, 103]
+        r["public"]["routes"]["C"]["peak_bytes"] = [101 * PAGE + 1, 100 * PAGE, 103 * PAGE]
         changed = start(r, self.case)
         starts = [changed, unmodified, unmodified]
         self.assertFalse(direction(starts, "strict")["hit"])
-        self.assertTrue(direction(starts, "sensitivity")["hit"])
+        self.assertFalse(direction(starts, "sensitivity")["hit"])
+        self.assertFalse(direction(starts, "zero_allowance")["hit"])
         self.assertEqual(changed["peak_spread"], ["C"])
 
     def test_disqualify_over_cap_winner(self):
         r = ordinary()
-        r["routes"]["K"].update(ms=[80] * 9, peak_bytes=[101] * 3)
+        r["public"]["routes"]["K"].update(ms=[80] * 9, peak_bytes=[101 * PAGE + 1] * 3)
         out = start(r, self.case)
         self.assertTrue(out["strict"]["hit"])
-        self.assertFalse(out["sensitivity"]["hit"])
+        self.assertTrue(out["sensitivity"]["hit"])
         self.assertEqual(out["strict"]["winner"], "H")
 
     def test_malformed(self):
         for field in ("peak_bytes", "ms", "errors"):
             r = ordinary()
-            r["routes"]["K"][field].pop()
+            r["public"]["routes"]["K"][field].pop()
             with self.assertRaises(ValueError):
                 start(r, self.case)
 
@@ -186,13 +233,13 @@ class TestRound(unittest.TestCase):
     def test_nonfinite_or_negative_distance(self):
         for bad in (True, float("inf"), float("nan"), -1):
             r = ordinary()
-            r["routes"]["G"]["errors"][0] = bad
+            r["public"]["routes"]["G"]["errors"][0] = bad
             with self.assertRaises(ValueError):
                 start(r, self.case)
 
     def test_noise_and_retirement(self):
         r = ordinary()
-        r["routes"]["C"]["ms"] = [105] * 5 + [108] * 4
+        r["public"]["routes"]["C"]["ms"] = [105] * 5 + [108] * 4
         r["retirement"] = dict(
             R=route(102),
             H=route(100),
@@ -210,3 +257,163 @@ class TestRound(unittest.TestCase):
         second = deepcopy(r)
         second["retirement"]["R"]["ms"][1] = 109
         self.assertFalse(start(second, self.case)["retirement"]["eligible"])
+
+class TestEvidence(unittest.TestCase):
+    case = dict(suite="core", index=1)
+
+    def test_public_no_fallback_and_coverage(self):
+        for spoil in (
+            lambda r: r.pop("public"),
+            lambda r: r["public"]["routes"].pop("G"),
+            lambda r: r["public"]["routes"].update(extra=route(1)),
+            lambda r: r["ways"].append(dict(name="omitted", state="eligible")),
+            lambda r: r["expected_plans"].pop("G"),
+            lambda r: r["public"]["plans"]["G"]["rounds"].__setitem__(4, ["wrong"]),
+            lambda r: r["public"]["plans"]["G"]["warm"].pop(),
+            lambda r: r["public"]["routes"]["C"]["errors"].pop(0),
+            lambda r: r["public"]["against"].update(C="H"),
+            lambda r: r["public"]["storage"]["H"].update(x=888),
+            lambda r: r["public"]["resident_bytes"].pop("C"),
+            lambda r: r["public"]["resident_bytes"].update(C=101 * PAGE),
+            lambda r: r.update(scored_elapsed_s=99),
+            lambda r: r.update(contaminated=True),
+        ):
+            r = ordinary()
+            spoil(r)
+            with self.assertRaises((ValueError, KeyError)):
+                start(r, self.case)
+
+    def test_ordinary_timing_used(self):
+        r = ordinary()
+        r["public"]["routes"]["C"]["ms"] = [200] * 9
+        self.assertFalse(start(r, self.case)["strict"]["hit"])
+        self.assertTrue(start(r, self.case, named_diagnostic=True)["strict"]["hit"])
+        m = fixture()
+        with self.assertRaises(ValueError):
+            score(m, SHA, [], named_diagnostic=True)
+
+    def test_public_seed(self):
+        m = fixture()
+        b = rows(m, "RTX4060")
+        b[0]["public"]["order"][0].reverse()
+        outcome = score(m, SHA, b, ("RTX4060",))["RTX4060"]
+        self.assertFalse(outcome["passed"])
+        self.assertIn("different public round order", str(outcome["problems"]))
+
+    def test_grid_only_K_allowance(self):
+        r = ordinary()
+        r["public"]["routes"]["K"]["errors"][0] = 3e-6
+        with self.assertRaises(ValueError):
+            start(r, self.case)
+        with self.assertRaises(ValueError):
+            start(r, dict(suite="core", index=50))
+        case = dict(suite="core", index=53)
+        start(r, case)
+        r["copy_error"] = 1e-6
+        with self.assertRaises(ValueError):
+            start(r, case)
+        r["copy_error"] = 3e-6
+        r["public"]["routes"]["C"]["errors"][0] = 3e-6
+        with self.assertRaises(ValueError):
+            start(r, case)
+
+    def test_memory_boundaries_and_original_sensitivities(self):
+        r = ordinary()
+        for route_ in r["public"]["routes"].values():
+            route_["peak_bytes"] = [50 * PAGE] * 3
+        r["public"]["routes"]["C"]["peak_bytes"] = [51 * PAGE] * 3
+        out = start(r, self.case)
+        self.assertTrue(out["strict"]["hit"])
+        self.assertFalse(out["zero_allowance"]["hit"])
+        self.assertFalse(out["sensitivity"]["hit"])
+        r["public"]["routes"]["C"]["peak_bytes"] = [51 * PAGE + 1] * 3
+        self.assertFalse(start(r, self.case)["strict"]["hit"])
+        r = ordinary()
+        r["device_limit_bytes"] = r["cold_peak_bytes"] - 1
+        self.assertFalse(start(r, self.case)["budget"])
+
+    def test_watched_and_first(self):
+        for spoil in (
+            lambda r: r.pop("watched"),
+            lambda r: r["watched"].update(cold_state="warm"),
+            lambda r: r["watched"].update(wisdom_empty=False),
+            lambda r: r["watched"].update(error=2e-6),
+            lambda r: r["watched"].update(hashes={"a": "b" * 64}),
+            lambda r: r["first"].update(polled=True),
+            lambda r: r["first"].update(plan=["wrong"]),
+            lambda r: r.update(cold_peak_bytes=101 * PAGE),
+            lambda r: r.update(warm_error=2e-6),
+        ):
+            r = ordinary()
+            spoil(r)
+            with self.assertRaises((ValueError, KeyError)):
+                start(r, self.case)
+
+    def test_in_place_mandatory_and_correct(self):
+        case = dict(suite="core", index=35)
+        r = publicize(ordinary(), case, 0)
+        r["public"]["routes"]["C"]["peak_bytes"] = [400 * PAGE] * 3
+        self.assertTrue(start(r, case)["strict"]["hit"])
+        for spoil in (
+            lambda r: r.pop("in_place"),
+            lambda r: r["in_place"].pop("C"),
+            lambda r: r["in_place"]["C"]["errors"].__setitem__(0, 2e-6),
+            lambda r: r["in_place"]["H"]["peak_bytes"].pop(),
+            lambda r: r["in_place"]["G"]["plans"]["peak"].__setitem__(1, ["wrong"]),
+        ):
+            bad = deepcopy(r)
+            spoil(bad)
+            with self.assertRaises((ValueError, KeyError)):
+                start(bad, case)
+
+    def test_alias_exact_plan(self):
+        case = dict(suite="core", index=25)
+        r = ordinary()
+        r["routes"]["short / plan"] = r["routes"].pop("G")
+        r["routes"]["given / plan"] = deepcopy(r["routes"]["short / plan"])
+        r["generated"] = ["short / plan", "given / plan"]
+        r["listed"] = list(r["routes"])
+        r["rules"] = "short / plan"
+        r = publicize(r, case, 0)
+        public = r["public"]
+        r["expected_plans"]["short / plan"] = r["expected_plans"]["given / plan"].copy()
+        for k in ("routes", "plans", "against", "storage", "resident_bytes"):
+            public[k].pop("short / plan")
+        public["setup_order"].remove("short / plan")
+        public["refused"] = {"short / plan": "no short form"}
+        public["aliases"] = {"short / plan": "given / plan"}
+        rng = random.Random(2)
+        labels = sorted(public["routes"])
+        public["order"] = [rng.sample(labels, len(labels)) for _ in range(9)]
+        self.assertTrue(start(r, case)["strict"]["hit"])
+        r["expected_plans"]["short / plan"] = ["not the same"]
+        with self.assertRaises(ValueError):
+            start(r, case)
+
+    def test_all_shots_checked(self):
+        case = dict(suite="composition", index=1, group="motion", shots=3)
+        r = publicize(ordinary(), case, 0)
+        start(r, case)
+        r["public"]["plans"]["G"]["rounds"][0].pop()
+        with self.assertRaises(ValueError):
+            start(r, case)
+
+
+    def test_zero_reference(self):
+        r = ordinary()
+        r["public"]["reference_norms"] = {"C": 0.0, "H": 0.0}
+        r.update(first_max_abs=0, warm_max_abs=0)
+        r["watched"]["max_abs"] = 0
+        start(r, self.case)
+        r["public"]["routes"]["G"]["max_abs"] = 1e-12
+        with self.assertRaises(ValueError):
+            start(r, self.case)
+
+    def test_structural_rule_absence_only(self):
+        r = ordinary()
+        r.update(rules=None, rules_absent_reason="structurally absent",
+                 rules_structurally_absent=True)
+        start(r, self.case)
+        r["rules_structurally_absent"] = False
+        with self.assertRaises(ValueError):
+            start(r, self.case)

@@ -7,7 +7,7 @@ import unittest
 
 from bench import schedule_v2 as v2
 from bench.schedule_v2_score import design, score
-from bench.test_schedule_v2_score import ordinary
+from bench.test_schedule_v2_score import ordinary, publicize
 
 
 class TestManifest(unittest.TestCase):
@@ -34,7 +34,8 @@ class TestManifest(unittest.TestCase):
             for index, ids in enumerate(blocks):
                 for key in ids:
                     rng = random.Random(m["order_seeds"][device][index][key])
-                    record = ordinary()
+                    record = publicize(ordinary(), next(c for c in m["cases"] if c["id"] == key),
+                                       m["order_seeds"][device][index][key])
                     labels = sorted(record["routes"])
                     order = [rng.sample(labels, len(labels)) for _ in range(9)]
                     record.update(
