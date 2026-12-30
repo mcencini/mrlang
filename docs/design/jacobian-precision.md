@@ -56,6 +56,45 @@ requires exact coefficient conversion. With a the largest original
 complex block Frobenius norm, the normal error is bounded separately by
 d(2a + d). These numerical bounds exclude execution roundoff.
 
+## Planning several products together
+
+At one fixed point, supply `expected_products=(jvps, vjps, normals)`
+to rank candidates by estimated coefficient traffic over the entire
+workload. Each count must be a nonnegative integer and at least one must
+be positive. For example, a linearized fit could use one tangent, one
+pullback and six Gauss–Newton products before updating the parameters.
+
+```python
+plan = mr.plan_jacobian(
+    model, x, max_error=0.01, max_normal_error=0.01,
+    expected_products=(1, 1, 6), max_bytes=2 << 20,
+)
+print(plan.matrix.expected_uses, plan.matrix.estimated_coefficient_traffic)
+print(plan.matrix.weights, plan.matrix.refusals)
+```
+
+These calls read the same coefficient allocation 14 times. A normal
+traverses the matrix twice. The [traffic model](operator-precision.md#accounting-for-reuse)
+charges setup once. Omitting `expected_products` retains the minimum
+storage objective. The counts only affect ranking. All three products
+remain available and their full workspace requirements still apply.
+
+`max_normal_error` optionally limits d(2a + d) independently of the
+first-order limit. Setting only this argument leaves `max_error=0` in
+effect. Both bounds concern a single product per unit input norm. They
+exclude subsequent solver iterations and parameter updates. The planner
+reuses the FP64 Frobenius norm of the stack for a, avoiding a second scan
+of the complex matrix. Different summation orders can differ in the last
+bits.
+
+The planner resumes the candidate search when the normal bound fails,
+a reverse kernel is unavailable or staging buffers exceed the byte cap.
+For example, lowering the normal limit to 0.001 in the example above
+selects FP32 even at high reuse. Conversely, a cap can require BF16 for
+one call if both accuracy checks pass. Inspect `plan.matrix.refusals`
+for discarded candidates. A conflicting budget can raise `MemoryError`.
+If no qualifying paired kernel can be bound, planning fails.
+
 ## Storage and workspace
 
 `max_bytes` covers the one retained coefficient allocation and the largest
@@ -74,3 +113,28 @@ was 0.009350 rounded up. Against the zero-budget plan, measured output
 differences divided by input norm were 0.001525 for JVP, 0.000929 for
 VJP and 0.000551 for the normal. The extra staging can dominate small
 problems. This example measures storage and accuracy only.
+
+
+## CPU setup measurements
+
+A development comparison used the opening eight-echo model at 128² and
+one CPU thread. The table gives median milliseconds for setup and for
+setup plus the indicated calls. Each row used three warmup rounds and
+12 timed rounds with rotating and reversed policy order. The baseline
+used the Jacobian planner at 93c51f49. All runs used `max_error=0.01`.
+The reuse-aware calls also requested `max_normal_error=0.01` and
+`expected_products=(1, 0, 0)` or `(0, 0, 7)`.
+
+| Calls | Previous setup / total | Current default | Reuse-aware |
+|---|---:|---:|---:|
+| One JVP | 28.30 / 30.91 | 16.13 / 17.82 | 10.51 / 12.49 |
+| Seven normals | 32.80 / 58.33 | 20.01 / 41.20 | 19.90 / 43.43 |
+
+The one-call choice kept 3,145,728 bytes in FP32 and beat the current
+default in 11 pairs. The repeat choice and the current default both
+kept 1,572,864 bytes in BF16. Their timing difference illustrates noise.
+Workspace was 3,145,728 bytes in all cases. Independent complex128
+matrix products gave errors divided by input norm below 3.71e-8 for
+the FP32 tangent and 0.000548 for the BF16 normal. The latter was
+below its 0.00935 estimated bound. These times exclude model creation,
+input generation and independent checks.

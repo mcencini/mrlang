@@ -139,3 +139,110 @@ def test_custom_model_cannot_reinterpret_a_replaced_matrix():
     model = Model()
     with pytest.raises(ValueError, match="direct complex64"):
         mr.plan_jacobian(model, torch.ones(model.ishape, dtype=torch.complex64))
+
+
+def test_expected_products_count_shared_reads():
+    model, _, x, _, _ = fixture("echo")
+    # Twelve reads tie in the traffic model. A thirteenth favors BF16.
+    short = mr.plan_jacobian(model, x, max_error=0.1, expected_products=(1, 1, 5))
+    long = mr.plan_jacobian(model, x, max_error=0.1, expected_products=(1, 2, 5))
+    assert short.matrix.expected_uses == 12
+    assert long.matrix.expected_uses == 13
+    assert short.matrix.weights[0].storage == torch.float32
+    assert long.matrix.weights[0].storage == torch.bfloat16
+    assert short.retained_bytes == 2 * long.retained_bytes
+    assert long.matrix.operator._held[0].data_ptr() == long._back._held[0].data_ptr()
+
+
+def test_normal_gate_and_paired_workspace():
+    model, _, x, _, _ = fixture("echo")
+    low = mr.plan_jacobian(model, x, max_error=0.1)
+    cap = low.retained_bytes + low.workspace_bytes
+    # Short use prefers a full matrix. It fits in isolation, but not with
+    # the complete staging cost of a normal. Retry the compact candidate.
+    assert 2 * low.retained_bytes < cap
+    options = dict(max_error=0.1, expected_products=(1, 0, 0))
+    fit = mr.plan_jacobian(
+        model, x, max_bytes=cap, max_normal_error=low.normal_error_bound, **options
+    )
+    assert fit.retained_bytes == low.retained_bytes
+    assert any("Jacobian workspace" in reason for reason in fit.matrix.refusals)
+    with pytest.raises(MemoryError):
+        mr.plan_jacobian(model, x, max_bytes=cap - 1, **options)
+    with pytest.raises(MemoryError):
+        mr.plan_jacobian(model, x, max_bytes=cap, max_normal_error=0, **options)
+
+    # A stricter normal target forces exact storage even at high reuse.
+    upper = math.nextafter(low.normal_error_bound, 0.0)
+    full = mr.plan_jacobian(
+        model, x, max_error=0.1, max_normal_error=upper, expected_products=(0, 0, 20)
+    )
+    assert full.normal_error_bound == full.error_bound == 0
+    assert any("normal bound" in reason for reason in full.matrix.refusals)
+
+
+def test_normal_bound_against_real_block_spectra():
+    model, _, x, _, _ = fixture("locker")
+    plan = mr.plan_jacobian(model, x, max_error=0.1)
+    matrix, projection = model.linearize(x)._factors()
+
+    def gram(w):
+        a, b = w.real, w.imag
+        block = torch.cat((torch.cat((a, -b), 1), torch.cat((b, a), 1)), 0)
+        block[:, a.shape[1] : a.shape[1] + projection.count] = 0
+        block = block.movedim((0, 1), (-2, -1))
+        return block.mT @ block
+
+    w = matrix.weights
+    rounded = torch.view_as_complex(torch.view_as_real(w).bfloat16().double())
+    exact_change = torch.linalg.matrix_norm(
+        gram(w.cdouble()) - gram(rounded), ord=2
+    ).amax()
+    assert 0 < exact_change <= plan.normal_error_bound
+
+
+def test_adjoint_rejection_resumes_search(monkeypatch):
+    from mrlang import _composed
+    from mrlang._linop import _Adjoint
+
+    model, _, x, _, _ = fixture("locker")
+    compose = _composed.composed
+
+    def reject_narrow_back(op, device):
+        if isinstance(op, _Adjoint) and op.op.weights.dtype == torch.bfloat16:
+            return "missing compact reverse"
+        return compose(op, device)
+
+    monkeypatch.setattr(_composed, "composed", reject_narrow_back)
+    p = mr.plan_jacobian(model, x, max_error=0.1)
+    assert p.matrix.weights[0].storage == torch.float32
+    assert any("missing compact reverse" in reason for reason in p.matrix.refusals)
+
+
+def test_stage_constraints_are_validated():
+    model, _, x, _, _ = fixture("locker")
+    for value in (True, math.nan, math.inf, -1):
+        with pytest.raises(ValueError, match="max_normal_error"):
+            mr.plan_jacobian(model, x, max_normal_error=value)
+    for value in (1, (0, 0, 0), (1, 0), (0, 1, -1), (True, 0, 0), (0, 0, 0.5)):
+        with pytest.raises(ValueError, match="expected_products"):
+            mr.plan_jacobian(model, x, expected_products=value)
+
+
+def test_tiny_normal_still_requires_exact_storage_at_zero():
+    class Model(mr.NonlinearOperator):
+        ishape = (2, 3, 5)
+        oshape = (4, 3, 5)
+
+        def linearize(self, x):
+            w = torch.full((4, 2, 3, 5), 1.003e-30 + 0.1e-30j, dtype=x.dtype)
+            return mr.Mix(w, self.ishape) @ mr.RealPart(self.ishape, 1)
+
+    model = Model()
+    x = torch.ones(model.ishape, dtype=torch.complex64)
+    low = mr.plan_jacobian(model, x, max_error=1e-20)
+    assert 0 < low.normal_error_bound < torch.finfo(torch.float32).tiny
+    exact = mr.plan_jacobian(model, x, max_error=1e-20, max_normal_error=0)
+    assert exact.matrix.weights[0].storage == torch.float32
+    assert "normal bound" in exact.matrix.weights[0].reason
+    assert exact.normal_error_bound == 0
