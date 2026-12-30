@@ -1,0 +1,55 @@
+02:10:03, load 5.88
+main 07c02113 with 658 at f1a5270f and 665 at e6822e67 (lines built at 9930c03d, solvers at 3097254e, call at f1a5270f), tree dae045fb
+others on the card at the start: 0
+== turns-joined, 02:10:03
+c01-52 given / 2d 8*[line1(1|0) inner line1(0|1)] / launches 8 images apart 1.3e-07
+  us a call   queue  waited  between    rest  compared   trial (a+b)/2
+  kernels     107.7   182.0   185.7   640.8   219.8     144.9
+  best        152.5   169.8   179.3   347.0   191.0     161.2
+  kernels: 3 launches, 100.9 us on the card, peak 6.3 MiB
+  best: 3 launches, 152.5 us on the card, peak 6.3 MiB
+c11-52 given / 2d 8*[line1(1|0) inner line1(0|1)] / planes 4 images apart 8.8e-08
+  us a call   queue  waited  between    rest  compared   trial (a+b)/2
+  kernels     143.1   221.6   226.6   684.4   270.4     182.3
+  best        177.1   225.6   212.9   390.6   233.3     201.4
+  kernels: 3 launches, 137.2 us on the card, peak 8.5 MiB
+  best: 1 launches, 182.0 us on the card, peak 0.5 MiB
+c00-39 given / 2d 128*[line1(1|0) read(0|1)] / launches 128 images apart 1.9e-07
+  us a call   queue  waited  between    rest  compared   trial (a+b)/2
+  kernels     389.0   470.0   474.6  1101.0   498.1     429.5
+  best        392.8   411.8   431.8   587.9   436.3     402.3
+  kernels: 2 launches, 308.0 us on the card, peak 47.0 MiB
+  best: 5 launches, 396.2 us on the card, peak 47.0 MiB
+c10-42 given / 2d 128*[line1(1|0) pick(0|1)] / launches 128 images apart 1.9e-07
+  us a call   queue  waited  between    rest  compared   trial (a+b)/2
+  kernels     358.2   433.9   443.4   984.5   472.3     396.1
+  best        393.5   412.1   431.9   591.7   440.6     402.8
+  kernels: 2 launches, 315.5 us on the card, peak 41.8 MiB
+  best: 5 launches, 395.8 us on the card, peak 65.8 MiB
+== turns-joined-2, 02:10:52
+c01-52 given / 2d 8*[line1(1|0) inner line1(0|1)] / launches 8 images apart 1.3e-07
+  us a call   queue  waited  between    rest  compared   trial (a+b)/2
+  kernels     107.6   182.0   186.4   624.5   225.7     144.8
+  best        152.4   170.9   179.4   342.6   192.1     161.7
+  kernels: 3 launches, 101.2 us on the card, peak 6.3 MiB
+  best: 3 launches, 151.4 us on the card, peak 6.3 MiB
+c11-52 given / 2d 8*[line1(1|0) inner line1(0|1)] / planes 4 images apart 8.8e-08
+  us a call   queue  waited  between    rest  compared   trial (a+b)/2
+  kernels     142.9   220.9   225.4   680.4   267.2     181.9
+  best        176.9   197.6   214.1   397.0   226.7     187.3
+  kernels: 3 launches, 137.2 us on the card, peak 8.5 MiB
+  best: 1 launches, 182.3 us on the card, peak 0.5 MiB
+c00-39 given / 2d 128*[line1(1|0) read(0|1)] / launches 128 images apart 1.9e-07
+  us a call   queue  waited  between    rest  compared   trial (a+b)/2
+  kernels     388.6   468.7   479.1  1094.7   496.8     428.6
+  best        393.2   411.3   430.9   590.0   435.6     402.3
+  kernels: 2 launches, 306.7 us on the card, peak 47.0 MiB
+  best: 5 launches, 396.7 us on the card, peak 47.0 MiB
+c10-42 given / 2d 128*[line1(1|0) pick(0|1)] / launches 128 images apart 1.9e-07
+  us a call   queue  waited  between    rest  compared   trial (a+b)/2
+  kernels     358.5   433.4   446.6   991.4   470.9     396.0
+  best        393.6   411.6   431.2   590.8   440.4     402.6
+  kernels: 2 launches, 313.0 us on the card, peak 41.8 MiB
+  best: 5 launches, 398.2 us on the card, peak 65.8 MiB
+others on the card at the start: 0
+end 02:11:42, load 2.39
