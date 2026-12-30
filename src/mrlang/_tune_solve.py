@@ -32,6 +32,7 @@ class SolveSample(NamedTuple):
     iterations: int
     peak_planned_bytes: int
     relative_residual: float
+    relative_image_error: float | None = None
 
 
 @dataclass(frozen=True)
@@ -165,6 +166,7 @@ class SolvePlan(SolvePolicy):
     reason: str
     sample_indices: tuple[int, ...]
     tuning_ns: int
+    max_image_error: float | None = None
 
     def break_even_solves(self) -> int | None:
         """Estimate payback assuming the measured acquisition mix repeats."""
@@ -283,15 +285,56 @@ def _sample(settings, a, b, choice, cotangent):
     relative = r.normal_residual / r.initial_normal_residual
     if not r.converged or not math.isfinite(relative) or relative > settings.accuracy:
         raise FloatingPointError("missed original normal residual")
-    return SolveSample(
+    sample = SolveSample(
         r.method, out.precision, r.iterations, out.peak_planned_bytes, relative
     )
+    return sample, out.x.detach()
+
+
+def _references(images, limit, shape, count):
+    if images is None and limit is None:
+        return None
+    if type(limit) not in (int, float) or not 0 < limit < 1:
+        raise ValueError("need max_image_error between zero and one")
+    if not isinstance(images, tuple | list) or len(images) != count:
+        raise ValueError(
+            "need one reference image per acquisition, including the first"
+        )
+    checks = []
+    for image in images:
+        if (
+            not isinstance(image, torch.Tensor)
+            or image.device.type != "cpu"
+            or image.dtype not in (torch.complex64, torch.complex128)
+            or image.layout != torch.strided
+            or image.shape != shape
+            or tracked(image)
+        ):
+            raise ValueError(
+                "need fixed complex CPU reference images of encoding input shape"
+            )
+        norm = torch.linalg.vector_norm(image, dtype=torch.complex128).item()
+        if not math.isfinite(norm) or norm == 0:
+            raise ValueError("need finite nonzero reference images")
+        checks.append((image, norm))
+    return checks
+
+
+def _check_image(x, reference, limit):
+    image, norm = reference
+    error = torch.dist(x, image.cdouble()).item() / norm
+    if not math.isfinite(error) or error > limit:
+        raise FloatingPointError(f"relative image error {error:g} exceeds {limit:g}")
+    return error
 
 
 def tune_solve(
     problem: LeastSquares,
     *,
     samples=(),
+    method: str = "auto",
+    references: list[torch.Tensor] | tuple[torch.Tensor, ...] | None = None,
+    max_image_error: float | None = None,
     memory: int | str | None = None,
     accuracy: float = 1e-5,
     iters: int = 100,
@@ -309,6 +352,12 @@ def tune_solve(
     For fixed direct NUFFT or non-Cartesian SENSE, try_toeplitz adds
     a full-precision convolution CG trial with direct residual checks.
     Its operator storage falls outside the solver-array budget.
+
+    Pin method to calibrate only compatible choices. Optional references
+    must solve the same damped problem, one per acquisition starting with
+    problem.data. Filter trials by relative image error outside timing.
+    This checks the calibration data only. Replay checks the original
+    equation, with no reference image required.
     """
     if not isinstance(problem, LeastSquares):
         raise TypeError("expected a LeastSquares problem")
@@ -318,6 +367,10 @@ def tune_solve(
         raise ValueError("supply fewer additional samples than rounds")
     if not isinstance(try_toeplitz, bool):
         raise ValueError("try_toeplitz must be a bool")
+    if method not in ("auto", "direct", "cg", "lsqr", "lsmr"):
+        raise ValueError("expected auto, direct, cg, lsqr or lsmr")
+    if try_toeplitz and method not in ("auto", "cg"):
+        raise ValueError("Toeplitz trials require auto or cg")
     start = perf_counter_ns()
     implicit = cotangent is not None
     a = problem.encoding
@@ -329,6 +382,7 @@ def tune_solve(
         ls._validate(a, b, False)
         if not torch.isfinite(b).all():
             raise ValueError("need finite representative data")
+    checks = _references(references, max_image_error, a.ishape, len(data))
     if implicit and (
         not isinstance(cotangent, torch.Tensor)
         or cotangent.device.type != "cpu"
@@ -350,13 +404,16 @@ def tune_solve(
     if versions is None:
         raise ValueError("tuning requires versioned encoding weights")
     threads, outer = torch.get_num_threads(), _stream.given_budget()
-    choices = [_Choice("auto"), _Choice("direct", "double")]
-    if not implicit:
-        choices.append(_Choice("direct", "single"))
-    for method in ("cg", "lsqr", "lsmr"):
-        choices.append(_Choice(method))
+    choices = [_Choice(method)]
+    if method in ("auto", "direct"):
+        choices.append(_Choice("direct", "double"))
         if not implicit:
-            choices.append(_Choice(method, precond="jacobi"))
+            choices.append(_Choice("direct", "single"))
+    for krylov in ("cg", "lsqr", "lsmr"):
+        if method == "auto":
+            choices.append(_Choice(krylov))
+        if not implicit and method in ("auto", krylov):
+            choices.append(_Choice(krylov, precond="jacobi"))
     if try_toeplitz:
         choices.append(_Choice("cg", toeplitz=True))
     indices = tuple(i % len(data) for i in range(rounds))
@@ -371,8 +428,15 @@ def tune_solve(
             try:
                 with torch.set_grad_enabled(implicit):
                     before = perf_counter_ns()
-                    sample = _sample(settings, a, data[index], choice, cotangent)
+                    sample, image = _sample(settings, a, data[index], choice, cotangent)
                     elapsed = perf_counter_ns() - before
+                    try:
+                        if checks is not None:
+                            error = _check_image(image, checks[index], max_image_error)
+                            sample = sample._replace(relative_image_error=error)
+                    finally:
+                        # Release the solution before the next solve, even on refusal.
+                        del image
             except (FloatingPointError, MemoryError, ValueError) as error:
                 rejected[choice] = f"sample {index}: {error}"
                 continue
@@ -394,7 +458,13 @@ def tune_solve(
     valid = [trial for trial in trials if trial.rejection is None]
     if not valid:
         raise RuntimeError(f"no eligible converged solve: {rejected}")
-    selected, reason = _pick(valid, "auto", check)
+    # Several candidates can share a pinned method. Only the original
+    # unmodified choice may serve as the baseline for paired timing.
+    if trials[0].rejection is not None:
+        selected = min(valid, key=lambda t: t.median_ns)
+        reason = "lowest median after baseline failed"
+    else:
+        selected, reason = _pick(valid, method, check)
     plan = SolvePlan(
         selected,
         settings,
@@ -407,6 +477,7 @@ def tune_solve(
         reason,
         indices,
         perf_counter_ns() - start,
+        max_image_error,
     )
     plan._check()
     return plan
