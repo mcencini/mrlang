@@ -1706,7 +1706,9 @@ def test_moments_reject_mixed_output_devices(device, monkeypatch, centred, which
         assert torch.count_nonzero(sums.mean) == 0
 
 
-@pytest.mark.parametrize("scale, ratio", [(1e19, 0.25), (1e19, 2.0), (1e-19, 1e-5), (1.0, 0.25)])
+@pytest.mark.parametrize(
+    "scale, ratio", [(1e19, 0.25), (1e19, 2.0), (1e-19, 1e-5), (1.0, 0.25)]
+)
 @pytest.mark.parametrize("mode", ["odd", "even", "both"])
 @pytest.mark.parametrize("step", [1.0, 0.125])
 def test_linearity_scalar_range(device, monkeypatch, scale, ratio, mode, step):
@@ -1717,8 +1719,7 @@ def test_linearity_scalar_range(device, monkeypatch, scale, ratio, mode, step):
 
     def program(by):
         return discrepancy * (
-            (by if mode != "even" else 0.0)
-            + (by**2 if mode != "odd" else 0.0)
+            (by if mode != "even" else 0.0) + (by**2 if mode != "odd" else 0.0)
         )
 
     def again(_program, _sources, _into, _draw, by):
