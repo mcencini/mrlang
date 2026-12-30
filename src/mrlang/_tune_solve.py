@@ -10,9 +10,10 @@ from typing import NamedTuple
 import torch
 
 from . import _least_squares as ls
-from . import _stream
+from . import _origin, _stream
 from ._autograd import tracked
-from ._linop import LinearOperator
+from ._linop import Coils, LinearOperator, _Compose
+from ._nufft import NUFFT
 from ._precision_solve import Decision, LeastSquares, _budget, solve
 from ._tune_least_squares import _pick, _versions
 
@@ -21,6 +22,7 @@ class _Choice(NamedTuple):
     method: str
     precision: str = "auto"
     precond: str | None = None
+    toeplitz: bool = False
 
 
 class SolveSample(NamedTuple):
@@ -40,6 +42,7 @@ class SolveTrial:
     times_ns: tuple[int, ...]
     samples: tuple[SolveSample, ...]
     rejection: str | None
+    toeplitz: bool = False
 
     @property
     def peak_planned_bytes(self):
@@ -54,6 +57,26 @@ class SolveTrial:
         return None if self.rejection else median(self.times_ns)
 
 
+# Retain the original weight counters, including unscaled NUFFT weights.
+@_origin.noted
+def _convolution(a):
+    # Clone the direction twice to drop derived caches without applying
+    # the NUFFT normalization a second time to the sample weights.
+    parts = a._factors()
+    if (
+        type(a) not in (NUFFT, _Compose)
+        or tuple(map(type, parts)) not in ((NUFFT,), (NUFFT, Coils))
+        or parts[0].adjoint
+        or parts[0].toeplitz
+    ):
+        raise ValueError("Toeplitz trial needs direct forward NUFFT or SENSE")
+    transform = parts[0]._turned()._turned()
+    transform.asked = transform.toeplitz = True
+    if len(parts) == 1:
+        return transform
+    return _Compose([transform, parts[1]], simple=True)
+
+
 @dataclass(frozen=True)
 class _Settings:
     damp: float
@@ -64,6 +87,8 @@ class _Settings:
     implicit: bool
 
     def run(self, a, b, choice):
+        if choice.toeplitz:
+            a = _convolution(a)
         return solve(
             LeastSquares(a, b, self.damp),
             memory=self.memory,
@@ -149,6 +174,7 @@ def tune_solve(
     check: int = 5,
     rounds: int = 5,
     cotangent: torch.Tensor | None = None,
+    try_toeplitz: bool = False,
 ) -> SolvePlan:
     """Calibrate mr.solve on fixed CPU data and optional extra acquisitions.
 
@@ -156,6 +182,9 @@ def tune_solve(
     and Jacobi-scaled Krylov methods under one solver-array budget. With
     an image cotangent, measure the data VJP too and exclude scaling and
     single factors. Each replay redoes setup and checks convergence.
+    For fixed direct NUFFT or non-Cartesian SENSE, try_toeplitz adds
+    a full-precision convolution CG trial with direct residual checks.
+    Its operator storage falls outside the solver-array budget.
     """
     if not isinstance(problem, LeastSquares):
         raise TypeError("expected a LeastSquares problem")
@@ -163,6 +192,8 @@ def tune_solve(
         raise ValueError("need 3 to 31 timing rounds")
     if not isinstance(samples, list | tuple) or len(samples) >= rounds:
         raise ValueError("supply fewer additional samples than rounds")
+    if not isinstance(try_toeplitz, bool):
+        raise ValueError("try_toeplitz must be a bool")
     start = perf_counter_ns()
     implicit = cotangent is not None
     a = problem.encoding
@@ -202,6 +233,8 @@ def tune_solve(
         choices.append(_Choice(method))
         if not implicit:
             choices.append(_Choice(method, precond="jacobi"))
+    if try_toeplitz:
+        choices.append(_Choice("cg", toeplitz=True))
     indices = tuple(i % len(data) for i in range(rounds))
     rows = {c: [] for c in choices}
     rejected = {}
@@ -223,11 +256,14 @@ def tune_solve(
                 rows[choice].append((elapsed, sample))
     trials = tuple(
         SolveTrial(
-            *choice,
+            choice.method,
+            choice.precision,
+            choice.precond,
             check,
             tuple(t for t, _ in values),
             tuple(sample for _, sample in values),
             rejected.get(choice),
+            choice.toeplitz,
         )
         for choice, values in rows.items()
     )
