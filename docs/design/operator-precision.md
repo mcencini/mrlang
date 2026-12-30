@@ -54,8 +54,10 @@ For error against a damped reconstructed image use
 For each factor let a bound its original norm and d bound its rounding
 perturbation. A broadcast multiply has disjoint columns. Take the largest
 column norm, summing squares over the replicated output axes. A dense
-matrix along an axis uses its Frobenius norm. FFT and zero padding have
-norm one. Adjoint factors have the same bounds. Starting at s = 1 and
+matrix along an axis uses the largest Frobenius norm among its sample
+blocks. FFT, zero padding and unscaled real projection have norm at most
+one. With real projection the induced norm uses the underlying real
+vector space. Adjoint factors have the same bounds. Starting at s = 1 and
 e = 0, update both together for every occurrence.
 
     e' = (a + d) e + d s
@@ -85,16 +87,49 @@ Unavailable execution raises `RuntimeError` when no candidate fits the
 backend. The objective is retained memory. Timing is measured separately.
 
 This path accepts fixed CPU products of multiply, diagonal, sampling,
-coil maps, shared dense matrix mixing, FFT and ordinary padding, including
-adjoints where generated passes are available. Complex mixing matrices
-remain full precision. Trainable, refilled, already narrow, packed,
-indirect and unsupported factors are rejected. The MLIR verifier also
+coil maps, direct matrix mixing, unscaled `RealPart`, FFT and ordinary
+padding, including adjoints where generated passes are available. Some
+partial real projections cannot be expressed by a generated pass and will
+raise `RuntimeError`. Trainable, refilled, already narrow, indirect and
+unsupported factors are rejected. The MLIR verifier also
 rejects invalid multiply types and malformed static `each` axes before
 lowering. Dynamic extents remain a caller obligation.
 
+## Matrices varying across samples
+
+`Mix` accepts a shared dense matrix or a matrix at each trailing sample.
+For example, a real matrix of derivatives can act after a real projection.
+
+```python
+jac = torch.randn(4, 3, 7)
+projection = mr.RealPart((3, 7), 3)
+p = mr.plan_precision(mr.Mix(jac, (3, 7)) @ projection, max_error=0.1)
+```
+
+Permuting the input and output groups these operations into independent
+blocks. Taking the maximum over blocks bounds the direct sum, including
+when the same matrix acts on many batches. Compute this maximum separately
+for the original coefficients and the rounding perturbation.
+
+For a Hermitian `Mix(..., packed=True)` the stored upper triangle uses
+column order. The squared Frobenius norm counts diagonal entries once and
+off-diagonal entries twice. Storage counts every packed coefficient once.
+A complex triangle needs a real diagonal. Complex matrices stay complex64
+because the matrix reader lacks a paired BF16 format. Real matrices may
+use BF16. The planner excludes mirror hints, place tables and runs.
+Leading sample axes repeated with stride zero can be dropped because
+samples align from the right. Repeats inside the remaining sample axes
+are stored densely for MLIR and charged in full.
+
+For a CPU example, `mr.Mix(torch.full((6, 7), 1.001), (3, 7), packed=True).N`
+uses each of seven triangles twice. The measured joint bound for BF16
+was 0.018028 rounded up. At `max_error=0.02` the normal retained 84 bytes
+of coefficients and reported 168 bytes of scratch. At 0.017 the planner
+kept 168 bytes of FP32 coefficients with the same scratch requirement.
+
 ## Development measurement
 
-For the example above with the CPU lines library, the exact policy kept
+For the opening SENSE example with the CPU lines library, the exact policy kept
 1,081,344 bytes including an exactly represented BF16 mask. With
 `max_error=0.02`, BF16 maps reduced this to 557,056 bytes. Both used
 131,072 bytes of reported workspace. The compact plan fit 688,128 bytes

@@ -1,6 +1,7 @@
 """One coefficient budget across the product that emits MLIR and generated passes."""
 
 import gc
+import os
 import subprocess
 from pathlib import Path
 
@@ -111,12 +112,11 @@ def test_matrix_and_diagonal_against_double(adjoint):
     assert sum(t.nbytes for t in args if isinstance(t, torch.Tensor)) == payload(p)
 
 
-def test_selected_form_lowers_with_original_arithmetic():
-    driver = Path(__file__).resolve().parents[2] / "build/compiler/mrlang-opt"
-    if not driver.exists():
+def check_lowering(ir, *, bf16=True):
+    local = Path(__file__).resolve().parents[2] / "build/compiler/mrlang-opt"
+    driver = os.environ.get("MRLANG_OPT", local)
+    if not Path(driver).exists():
         pytest.skip("needs compiler build")
-    a, _, _ = encoding()
-    ir, _ = mr.plan_precision(a.N, max_error=0.02).mlir()
     result = subprocess.run(
         [driver, "--mri-lower-to-linalg"],
         input=ir,
@@ -124,8 +124,13 @@ def test_selected_form_lowers_with_original_arithmetic():
         text=True,
         check=True,
     )
-    assert "arith.shli" in result.stdout
+    assert ("arith.shli" in result.stdout) == bf16
     assert "arith.mulf" in result.stdout and "complex<f32>" in result.stdout
+
+
+def test_selected_form_lowers_with_original_arithmetic():
+    a, _, _ = encoding()
+    check_lowering(mr.plan_precision(a.N, max_error=0.02).mlir()[0])
 
 
 def test_backend_rejection_retries_full(monkeypatch):
@@ -214,3 +219,140 @@ def test_shared_normal_bound_by_dense_singular_values():
         rtol=2e-5,
         atol=2e-6,
     )
+
+
+def blocks(w, packed):
+    # Independently unpack three-by-three Hermitian matrices in column order.
+    if not packed:
+        return w.movedim(-1, 0).cdouble()
+    a, b, c, d, e, f = w.cdouble()
+    return torch.stack(
+        [a, b, d, b.conj(), c, e, d.conj(), e.conj(), f], dim=-1
+    ).reshape(-1, 3, 3)
+
+
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("complex_weights", [False, True])
+@pytest.mark.parametrize("adjoint", [False, True])
+def test_sample_blocks(packed, complex_weights, adjoint):
+    g = torch.Generator().manual_seed(837)
+    shape = (6, 5) if packed else (2, 3, 5)
+    w = torch.randn(shape, generator=g)
+    if complex_weights:
+        imag = torch.randn(shape, generator=g)
+        if packed:
+            imag[[0, 2, 5]] = 0
+        w = torch.complex(w, imag)
+    op = mr.Mix(w, (2, 3, 4, 5), axis=1, packed=packed)
+    if adjoint:
+        op = op.H
+    p = mr.plan_precision(op, max_error=1)
+    exact = blocks(w, packed)
+    stored = w if complex_weights else w.bfloat16()
+    rounded = blocks(stored, packed)
+    assert payload(p) == p.retained_bytes == stored.nbytes
+    assert p.weights[0].storage == stored.dtype and not p.weights[0].pairs
+    assert p.error_bound == pytest.approx(
+        (rounded - exact).norm(dim=(1, 2)).max().item()
+    )
+    difference = torch.block_diag(*(rounded - exact))
+    assert torch.linalg.matrix_norm(difference, ord=2) <= p.error_bound + 1e-14
+    x = torch.randn(op.ishape, generator=g, dtype=torch.complex64)
+    want = torch.einsum(
+        "sij,bjks->biks", rounded.mH if adjoint else rounded, x.cdouble()
+    )
+    w.zero_()
+    torch.testing.assert_close(p.operator(x).cdouble(), want, atol=2e-6, rtol=2e-5)
+    if complex_weights:
+        assert "no complex BF16" in p.weights[0].reason
+
+
+def test_packed_normal_multiplicity_and_cap():
+    # The upper triangle alone underestimates the norm of this rank-one block.
+    w = torch.full((6, 7), 1.001)
+    normal = mr.Mix(w, (3, 7), packed=True).N
+    p = mr.plan_precision(normal, max_error=0.02)
+    delta = 3 * (float(w[0, 0]) - 1)
+    assert p.weights[0].rounding_norm == pytest.approx(delta)
+    assert p.weights[0].factors == (0, 1)
+    assert payload(p) == w.nbytes // 2
+    assert p.error_bound == pytest.approx((6 + 3 * delta) * delta)
+    cap = p.retained_bytes + p.workspace_bytes
+    with pytest.raises(MemoryError):
+        mr.plan_precision(normal, max_error=1, max_bytes=cap - 1)
+    full = mr.plan_precision(normal, max_error=0.017)
+    assert full.error_bound == 0 and payload(full) == w.nbytes
+    x = torch.ones(3, 7, dtype=torch.complex64)
+    assert torch.equal(p.operator(x), 9 * x)
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_matrix_broadcast_accounting(packed):
+    lead = (6,) if packed else (2, 3)
+    for trail, size in [((1, 5), 5), ((4, 1), 20)]:
+        w = torch.ones(*lead, *trail).expand(*lead, 4, 5)
+        p = mr.plan_precision(mr.Mix(w, (3, 4, 5), packed=packed))
+        assert payload(p) == p.retained_bytes == size * 6 * 2
+        assert p.mlir()[1][0].nbytes == p.retained_bytes
+        x = torch.ones(3, 4, 5, dtype=torch.complex64)
+        assert torch.all(p.operator(x) == 3)
+
+
+def test_matrix_group_distinguishes_storage_layout():
+    w = torch.arange(6.0).reshape(3, 2)
+    op = mr.Mix(w, (2, 2)) @ mr.Mix(w, (2, 2), packed=True)
+    p = mr.plan_precision(op)
+    assert len(p.weights) == 2 and payload(p) == w.nbytes
+    x = torch.ones(2, 2, dtype=torch.complex64)
+    torch.testing.assert_close(p.operator(x), w.cfloat() @ (w[:2] + w[1:]).cfloat())
+
+
+@pytest.mark.parametrize("adjoint", [False, True])
+def test_projected_matrix(adjoint):
+    w = torch.randn(4, 3, 7)
+    op = mr.Mix(w, (3, 7)) @ mr.RealPart((3, 7), 3)
+    if adjoint:
+        op = op.H
+    p = mr.plan_precision(op, max_error=1)
+    x = torch.randn(op.ishape, dtype=torch.complex64)
+    m = w.bfloat16().float()
+    if adjoint:
+        m = m.transpose(0, 1)
+    want = torch.einsum("ijs,js->is", m, x.real)
+    torch.testing.assert_close(p.operator(x), want.cfloat())
+    assert payload(p) == w.nbytes // 2
+
+
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.complex64])
+def test_block_mlir(packed, dtype):
+    w = torch.ones((6, 5) if packed else (2, 3, 5), dtype=dtype)
+    op = mr.Mix(w, (3, 5), packed=packed) @ mr.RealPart((3, 5), 3)
+    ir, _ = mr.plan_precision(op).mlir()
+    assert "mri.real_part" in ir and ("packed" in ir) == packed
+    check_lowering(ir, bf16=dtype == torch.float32)
+
+
+def test_reject_ambiguous_matrix_contracts():
+    with pytest.raises(ValueError, match="real diagonal"):
+        mr.plan_precision(mr.Mix(torch.full((6,), 1j), (3, 5), packed=True))
+    with pytest.raises(ValueError, match="direct matrix"):
+        mr.plan_precision(
+            mr.Mix(
+                torch.ones(6, 1),
+                (3, 5),
+                packed=True,
+                places=torch.zeros(5, dtype=torch.int32),
+            )
+        )
+    with pytest.raises(ValueError, match="unsupported"):
+        mr.plan_precision(mr.RealPart((3, 5), 3, torch.ones(5)))
+
+
+def test_partial_projection_preserves_complex_tail():
+    x = torch.randn(3, 4, 6, 7, dtype=torch.complex64)
+    p = mr.plan_precision(mr.RealPart(x.shape, 2))
+    y = p.operator(x)
+    assert torch.equal(y[:2], x[:2].real.cfloat())
+    assert torch.equal(y[2], x[2])
+    assert not p.weights and p.retained_bytes == p.error_bound == 0
