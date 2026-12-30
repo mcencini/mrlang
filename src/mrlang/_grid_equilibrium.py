@@ -1,4 +1,4 @@
-"""Implicit shifted CPU systems for positive semidefinite grid actions."""
+"""Implicit positive definite shifted CPU grid systems."""
 
 import torch
 
@@ -8,27 +8,30 @@ from ._func_cg import _Solve
 from ._vector_differences import GridDifferences
 
 
-def check(load, shift, iters, tol):
+def check(load, shift, iters, tol, *, real=False):
     """Check the common controls before building the grid action."""
+    allowed = (torch.float32, torch.float64) if real else (torch.complex64,)
     if (
         load.device.type != "cpu"
-        or load.dtype != torch.complex64
+        or load.dtype not in allowed
         or load.layout != torch.strided
         or not load.numel()
     ):
-        raise TypeError("expected a nonempty complex64 CPU load")
-    bounds = torch.finfo(torch.float32)
+        kind = "real f32 or f64" if real else "complex64"
+        raise TypeError(f"expected a nonempty {kind} CPU load")
+    bounds = torch.finfo(load.real.dtype)
     if isinstance(iters, bool) or not isinstance(iters, int) or iters < 1:
         raise ValueError("need a positive iteration cap")
     if not isinstance(tol, float) or not 32 * bounds.eps <= tol < 1:
-        raise ValueError("need a tolerance in [32 float32 eps, 1)")
+        raise ValueError("need a tolerance in [32 eps, 1)")
     if (
         not isinstance(shift, torch.Tensor)
         or shift.ndim
-        or shift.dtype != torch.float32
+        or shift.dtype != load.real.dtype
+        or shift.layout != torch.strided
         or shift.device.type != "cpu"
     ):
-        raise TypeError("need a scalar float32 CPU shift")
+        raise TypeError("need a scalar CPU shift matching the load precision")
     ft = torch._C._functorch
     if (
         sum(t.key() == ft.TransformType.Jvp for t in ft.get_interpreter_stack() or ())
@@ -111,7 +114,7 @@ def solve(
 
 def _solve(grid, load, material, action, shift, iters, tol):
     """After check(), bind coefficients and spacing to the implicit CG rule."""
-    h = _spacing(grid.spacing, len(grid.boundary), torch.float32)
+    h = _spacing(grid.spacing, len(grid.boundary), load.real.dtype)
     axes, boundary, scheme = grid.axes, grid.boundary, grid.scheme
 
     def evaluate(x, weights):

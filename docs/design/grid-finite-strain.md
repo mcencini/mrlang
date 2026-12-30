@@ -140,3 +140,68 @@ search. Choose a regime with positive definite shifted free tangents.
 A positive shift alone cannot ensure this under compression. Nonpositive
 curvature encountered by CG, a zero residual before a requested step or
 a nonfinite iterate raises an arithmetic error.
+
+## Implicit anisotropic StVK equilibrium
+
+The private CPU helper in `_stvk_equilibrium.py` differentiates a local
+equilibrium. For example, with real FP64 loads and matching coefficients,
+
+```python
+u = anisotropic_stvk_equilibrium(
+    grid, load, stiffness, shift=shift, iters=6, cg_iters=30, tol=1e-10,
+    eigenstrain=rest, prescribed=fixed, values=values,
+)
+```
+
+The two iteration counts are caps. The method takes full Newton steps
+and re-evaluates the free residual at every point, including the returned
+one. Its norm must be at most `tol` times the larger of the free load
+norm and the free residual norm at the prescribed lift with zero free
+displacement. The lift and eigenstrain can drive a zero-load problem.
+If both norms vanish the residual must vanish. Supply real FP32 or FP64
+CPU fields, a positive scalar shift in that precision, strictly diagonally
+dominant positive material diagonals and a relative tolerance from 32
+machine epsilons up to but excluding one. Use `anisotropic_stvk_steps`
+to differentiate a chosen finite sequence instead.
+
+### Stability guard
+
+For a displacement variation with gradient H, the tangent energy contains
+a nonnegative material term and a geometric term tr(H S Hᵀ), with S the
+second Piola stress. The material test is applied to each packed stiffness
+matrix. Let b bound the negative part of the smallest stress eigenvalue
+over all sites. Compute the local stress eigenvalues in FP64 and include
+a margin of 32 field epsilons times their largest absolute value.
+
+For the supported first differences, absolute row and column sums are
+at most 2/h along an axis of spacing h, including clamped boundaries.
+Thus the squared gradient norm is bounded by the sum of 4/h² over active
+axes times the squared displacement norm. Require the shift to exceed b
+times that sum, including at a stationary starting point. This sufficient
+test can reject stable states. It is a numerical guard for local positive
+curvature. It does not ensure global uniqueness, prevent inversion or
+provide a line search.
+
+### Derivatives and checks
+
+Keep the converged field and problem data. Differentiating the free
+residual at fixed free coordinates accounts for prescribed motion through
+the internal force. Solve with the same shifted free tangent for either
+a directional derivative or an adjoint, then include direct prescribed
+motion on fixed components. Every correction and sensitivity solve uses
+the grid CG residual check. A nonzero FP64 right-hand side whose
+peak times the tolerance is below the square root of the smallest normal
+FP64 number is rejected. This guards against underflow in the norm check.
+The initial guess selects the branch and
+gets no gradient. One forward transform level is supported.
+
+`src/tests/test_stvk_equilibrium.py` constructs loads from an independent
+FP64 energy with explicit stencils. Two dense Newton corrections starting
+at the manufactured root reproduce its first and second local derivatives
+because each correction squares the local error. On the mixed-boundary
+2D fixture the maximum displacement error was below 7e−14. Gradients
+and Hessian products for load, material, shift, spacing, eigenstrain and
+prescribed data differed by less than 2e−13. The JVP agreed with centered
+differences of dense solves within 3e−11. Tests also cover a 3D lift,
+insufficient Newton and CG budgets, and a stationary compressed state
+with negative curvature. Production uses matrix-free stencil actions.
