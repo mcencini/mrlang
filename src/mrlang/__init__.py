@@ -52,6 +52,7 @@ from ._gauss_newton_steps import gauss_newton_steps
 from ._grappa import Grappa, SliceGrappa
 from ._implicit_echo import implicit_echo_fit
 from ._inr import INR
+from ._jacobian_precision import plan_jacobian
 from ._joint import JointCoils, LookLocker, LookLockerT1, SmoothMaps, SmoothUnknown
 from ._lbfgs import lbfgs
 from ._least_squares import least_squares, lsmr, lsqr
@@ -184,6 +185,7 @@ __all__ = [
     "tune_least_squares",
     "tune_sense_storage",
     "plan_precision",
+    "plan_jacobian",
     "load_least_squares_plan",
     "lsmr",
     "lsqr",
