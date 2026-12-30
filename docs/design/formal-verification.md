@@ -801,3 +801,39 @@ descriptor fields and the liveness of the reported owners are trusted.
 Neither the native rewrite from factors to passes nor scratch accesses,
 thread synchronization or device execution are proved here. The proof
 and diagnostic add no checks to a production launch.
+
+## Scratch ranges after pass lowering
+
+[PassScratch.lean](../../verification/MriVerification/PassScratch.lean)
+checks working arrays of an unstripped part with a full scratch allocation.
+An array's lifetime includes both its first and last pass. Distinct arrays
+touched by the same pass must occupy disjoint intervals, even when the pass
+is the last reader of one and first writer of the other. The same array
+may occur on both sides of an in-place operation.
+
+For a checked side view, each declared byte belongs to its working array.
+Given a sufficient allocation and a representable address range, those
+bytes fit in the allocation. Workers using distinct indices and the same
+`plan.work` stride have disjoint scratch even at different pass numbers.
+The caller must supply valid worker indices and keep each worker's
+sequential pass order. This does not establish race freedom among threads
+inside a pass or correctness of an in-place algorithm.
+
+The host diagnostic enumerates real plans from `runtime/common/compose.h`
+for FP32 and BF16 weights alternating one and three images with 3D
+transforms, with and without resizing. It reconstructs array lifetimes
+from the final pass list, emits Lean examples for the offsets and for
+each scratch side, and tests deliberately overlapping slots in Lean only.
+From `verification/` after `lake build`, run
+
+```sh
+c++ -std=c++17 -O1 -I ../runtime diagnostics/check_pass_scratch.cpp -o /tmp/check_pass_scratch
+/tmp/check_pass_scratch > /tmp/ScratchProbe.lean
+lake env lean /tmp/ScratchProbe.lean
+```
+
+The correspondence assumes faithful extraction and the ordinary dense
+addressing of `any.cu::sides`. It excludes borrowed input/output storage,
+strips, indirect tables, matrix rows and auxiliary half transforms.
+The check runs in verification only. It adds no allocation, lock or
+per-element work to the generated code.

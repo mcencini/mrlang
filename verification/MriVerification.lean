@@ -16,6 +16,7 @@ import MriVerification.CacheRelease
 import MriVerification.StreamLifetime
 import MriVerification.ViewBounds
 import MriVerification.PassBindings
+import MriVerification.PassScratch
 import MriVerification.BFloatPairs
 import MriVerification.ConcurrentAccess
 import MriVerification.SolverLastUse
@@ -302,3 +303,23 @@ import MriVerification.StencilShift
 /-- info: 'MriVerification.PassBindings.input_safe' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms MriVerification.PassBindings.input_safe
+
+/-- info: 'MriVerification.PassScratch.arena' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.PassScratch.arena
+
+/-- info: 'MriVerification.PassScratch.bounded' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.PassScratch.bounded
+
+/-- info: 'MriVerification.PassScratch.workers_separate' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.PassScratch.workers_separate
+
+/-- info: 'MriVerification.PassScratch.live_separate' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.PassScratch.live_separate
+
+/-- info: 'MriVerification.PassScratch.side' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.PassScratch.side
