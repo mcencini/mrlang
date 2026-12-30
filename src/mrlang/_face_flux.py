@@ -202,7 +202,7 @@ def dirichlet_poisson(
     background extension give zero load, unit weights and no factor.
     """
     from . import _grid_equilibrium
-    from ._differences import _AllValid, _spacing
+    from ._differences import _spacing
 
     _grid_equilibrium.check_load(load, iters, tol, real=True)
     if not load.ndim:
@@ -219,15 +219,7 @@ def dirichlet_poisson(
     for a in axes:
         free = free & enabled[a] & enabled[a].roll(1, a)
     fixed = active & ~free
-    scale = h.reshape((-1,) + (1,) * load.ndim)
-    strength = w / scale / scale
-    tiny = torch.finfo(load.dtype).tiny
-    if not bool(
-        _AllValid.apply(
-            ~enabled | (torch.isfinite(strength) & (strength >= tiny) & (w >= tiny))
-        )
-    ):
-        raise ValueError("need positive normal-range face conductances")
+    _check_conductance(w, enabled, h)
     return _grid_equilibrium.solve(
         grid,
         load,
@@ -237,6 +229,123 @@ def dirichlet_poisson(
         iters,
         tol,
         prescribed=fixed,
+        values=values,
+        active=active,
+    )
+
+
+def _check_conductance(w, enabled, h):
+    from ._differences import _AllValid
+
+    scale = h.reshape((-1,) + (1,) * h.numel())
+    strength = w / scale / scale
+    tiny = torch.finfo(w.dtype).tiny
+    if not bool(
+        _AllValid.apply(
+            ~enabled | (torch.isfinite(strength) & (strength >= tiny) & (w >= tiny))
+        )
+    ):
+        raise ValueError("need positive normal-range face conductances")
+
+
+def _check_anchors(active, enabled, fixed, diagonal):
+    """Flood from anchors across positive edges, including periodic seams."""
+    from ._differences import _AllValid
+
+    reached = fixed | (diagonal >= torch.finfo(diagonal.dtype).tiny)
+    while not bool(_AllValid.apply(~active | reached)):
+        more = reached
+        for axis, face in enumerate(enabled):
+            more = (
+                more | (reached & face).roll(1, axis) | (reached.roll(-1, axis) & face)
+            )
+        if bool(_AllValid.apply(more == reached)):
+            raise ValueError(
+                "unanchored component needs prescribed data or positive Robin rate"
+            )
+        reached = more
+
+
+def mixed_poisson(
+    load: torch.Tensor,
+    weights: torch.Tensor,
+    *,
+    spacing: Sequence[float] | torch.Tensor,
+    boundary: Sequence[str],
+    active: torch.Tensor,
+    iters: int,
+    tol: float,
+    prescribed: torch.Tensor | None = None,
+    values: torch.Tensor | None = None,
+    flux: torch.Tensor | None = None,
+    rate: torch.Tensor | None = None,
+    factor: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Unshifted real CPU diffusion with Dirichlet, Neumann and Robin data.
+
+    On a free site's missing face, impose n.K grad(u) = flux - rate * u
+    using that site's value. Each datum has shape (2, ndim) or (2, ndim,
+    *grid), negative side first. Omitted data mean zero. Prescribed sites
+    take values directly. Every active component needs an anchor.
+    """
+    from . import _grid_equilibrium
+    from ._differences import _AllValid, _spacing
+
+    _grid_equilibrium.check_load(load, iters, tol, real=True)
+    if not load.ndim:
+        raise ValueError("need a grid with at least one axis")
+    _grid_equilibrium.check_mask(load, active)
+    if prescribed is None and values is None:
+        prescribed = torch.zeros_like(active)
+        values = torch.zeros_like(load)
+    _grid_equilibrium.check_mask(load, prescribed)
+    h = _spacing(spacing, load.ndim, load.dtype)
+    grid, active, enabled, w = _faces(
+        load, weights, range(load.ndim), h, boundary, active
+    )
+    _check_conductance(w, enabled, h)
+    incoming = torch.stack([face.roll(1, axis) for axis, face in enumerate(enabled)])
+    exposed = (active & ~prescribed) & ~torch.stack((incoming, enabled))
+    scale = h.reshape((-1,) + (1,) * load.ndim)
+
+    def faces(data, *, nonnegative):
+        if data is None:
+            return torch.zeros_like(load)
+        if (
+            not isinstance(data, torch.Tensor)
+            or data.device != load.device
+            or data.dtype != load.dtype
+            or data.layout != torch.strided
+        ):
+            raise TypeError("face data must match the load precision and device")
+        if data.shape == (2, load.ndim):
+            data = data.reshape(2, load.ndim, *([1] * load.ndim))
+        elif data.shape != exposed.shape:
+            raise ValueError("need (2, ndim) or (2, ndim, *grid) face data")
+        selected = torch.where(exposed, data, 0)
+        if nonnegative and not bool(_AllValid.apply(selected >= 0)):
+            raise ValueError("need nonnegative Robin rates on exposed faces")
+        total = (selected / scale).sum((0, 1))
+        if not bool(_AllValid.apply(torch.isfinite(total))):
+            raise ValueError("need finite scaled data on exposed faces")
+        return total
+
+    diagonal = faces(rate, nonnegative=True)
+    rhs = load + faces(flux, nonnegative=False)
+    _check_anchors(active, enabled, prescribed, diagonal)
+
+    def action(geometry, x, diag, *material):
+        return _diffusion(geometry, x, *material) + diag * x
+
+    return _grid_equilibrium.solve(
+        grid,
+        rhs,
+        (diagonal, *_material(w, factor, enabled)),
+        action,
+        None,
+        iters,
+        tol,
+        prescribed=prescribed,
         values=values,
         active=active,
     )

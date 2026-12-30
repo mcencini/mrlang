@@ -251,3 +251,59 @@ Dirichlet solution, gradients and Hessian products agreed within 2.7e−14.
 In the four-coil reconstruction of `src/tests/test_smooth_tv.py` with a
 spatial one-row factor, derivatives against a dense Hessian solve at the
 returned image differed by at most 2.9e−5 overall and 1.2e−6 for B.
+
+## Mixed boundaries and disconnected masks
+
+The private real CPU `mixed_poisson` uses the same coupled face operator
+without an identity shift. Supply a Boolean active mask, one `closed` or
+`periodic` rule per axis and optional prescribed sites with Dirichlet
+values. At each free active site, a missing neighbour exposes a boundary
+face. These faces include holes and the ends of closed axes. A periodic
+seam joins active endpoints. An inactive wrapped neighbour exposes a face.
+
+For an exposed face on axis k the convention is
+
+    n · K grad(u) = flux − rate u.
+
+Here n points out of the active mask. Use the field at the owning site for
+u. Add `flux / h[k]` to the right-hand side and `rate / h[k]` to the
+diagonal. This is the face area divided by cell volume for a uniform
+rectangular grid. Terms from multiple faces add, including both sides
+of an isolated voxel. Zero rate gives Neumann data. Both quantities default
+to zero. Prescribed sites take their specified value directly and inactive
+sites return zero. The discrete law leaves the interior directional
+coupling unchanged and makes no assumption about a ghost value.
+
+```python
+# Uniform exterior data on a closed 2D grid, in array-axis order.
+# Fix the top edge, apply unit flux on the right, and use zero flux elsewhere.
+fixed = torch.zeros_like(mask)
+fixed[0] = mask[0]
+u = mixed_poisson(load, weights, spacing=(dy, dx), boundary=("closed", "closed"),
+                  active=mask, prescribed=fixed, values=given,
+                  flux=load.new_tensor([[0., 0.], [0., 1.]]),
+                  iters=100, tol=1e-5)
+```
+
+Each of `flux` and `rate` has shape `(2, ndim)` or `(2, ndim, *grid)`,
+with the negative side first. Shared side data also apply around holes.
+Only exposed free faces need valid data. Rates must be nonnegative.
+
+The enabled diagonal conductivities must be positive as in
+`dirichlet_poisson`. Hence zero diffusion energy implies a constant on
+each connected component. A prescribed site or a positive normal-range
+Robin diagonal forces that constant correction to vanish. A mask flood
+checks this condition before CG. An unanchored component raises even for
+zero load. The helper supplies no mean constraint for a pure Neumann
+problem. Each flood iteration scans the grid and propagates one edge,
+so long narrow masks can be expensive. Very weak anchors may still
+give poorly conditioned systems.
+
+`src/tests/test_mixed_poisson.py` independently enumerates exposed faces
+on a perforated grid with one periodic axis and assembles a dense FP64
+system with spatial directional coupling. Maximum absolute differences
+were 8.4e−14 in the solution, 1.3e−13 in joint gradients and 1.7e−12 in
+Hessian products, including boundary values, flux and rates. A separate
+affine solution on unequal spacings checked both flux signs, corner
+addition and Robin anchoring within 3.5e−12. A disconnected test changes
+only the seam rule to turn an anchored problem into a singular one.
