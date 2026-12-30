@@ -17,12 +17,17 @@ class CompactDictionary:
     labels. No original atoms are retained for refinement. All inputs are
     CPU tensors. Atoms and images must be float32 or complex64.
 
-    Set native=True to require the CPU formula module's exhaustive scorer.
+    Set native=True to require the CPU formula module's NEAREST scorer.
     Its FP32 reduction order and squared scores can change near-tie labels.
     Short signals (up to eight coefficients) can use parallel voxel lanes.
     For up to 512 atoms, reuse the decoded directions and retain one extra
     float32 length per complex atom. Larger tables combine scores across
     consecutive tiles without retaining additional lengths.
+    Additionally set ordered=True for larger short-signal dictionaries
+    with similar consecutive rows. Where supported, prune groups with
+    cone bounds on decoded directions. This adds one float32 length per
+    row and two float32 bounds per group of 64. Older modules, unsupported
+    shapes and failed decoder checks use the previous native path.
     The default uses the original PyTorch scorer even on updated libraries.
     """
 
@@ -33,10 +38,19 @@ class CompactDictionary:
 
     @torch.no_grad()
     def __init__(
-        self, atoms: torch.Tensor, values: torch.Tensor | None = None, *, native=False
+        self,
+        atoms: torch.Tensor,
+        values: torch.Tensor | None = None,
+        *,
+        native=False,
+        ordered=False,
     ):
         if not isinstance(native, bool):
             raise TypeError("native must be a bool")
+        if not isinstance(ordered, bool):
+            raise TypeError("ordered must be a bool")
+        if ordered and not native:
+            raise ValueError("ordered search requires native=True")
         self._native = native
         self._check(atoms)
         # The CPU scorer indexes grouped columns with an int.
@@ -90,6 +104,70 @@ class CompactDictionary:
                 dim=1, keepdim=True
             )
 
+        self._reach = None
+        if (
+            ordered
+            and self._stream
+            and self._rows % group == 0
+            and hasattr(_library(), "mrlang_cpu_formula_compact")
+            and hasattr(_library(), "mrlang_cpu_formula_compact_prepare")
+        ):
+            self._prepare(group)
+
+    def _prepare(self, group):
+        lib = _library()
+        prepare = lib.mrlang_cpu_formula_compact_prepare
+        p, i = ctypes.c_void_p, ctypes.c_int32
+        prepare.argtypes, prepare.restype = [p, p, i, i, p, i, p], i
+        n = len(self)
+        length = self._over.new_empty(n, 1)
+        reach = self._over.new_empty((n + group - 1) // group, 2)
+        for start in range(0, n, self._rows):
+            part = slice(start, start + self._rows)
+            codes = self._codes[part]
+            unit = codes.float()
+            if self._complex:
+                unit = torch.view_as_complex(unit)
+            length[part] = unit.norm(dim=1, keepdim=True)
+            unit.div_(length[part])
+            # Publish both buffers only after every tile agrees with _decode.
+            if not prepare(
+                codes.data_ptr(),
+                length[part].data_ptr(),
+                self._k,
+                1 + int(self._complex),
+                unit.data_ptr(),
+                len(unit),
+                reach[start // group].data_ptr(),
+            ):
+                return
+            del unit
+        self._length, self._reach = length, reach
+
+    def _ordered_indices(self, signals):
+        search = _library().mrlang_cpu_formula_compact
+        p, i = ctypes.c_void_p, ctypes.c_int32
+        search.argtypes = [p, p, i, i, p, i, p, i, i, p, p]
+        search.restype = i
+        signals = signals.resolve_neg().contiguous()
+        at = signals.new_empty(len(signals), dtype=torch.long)
+        scratch = self._over.new_empty(len(signals), 2 * self._k)
+        if not search(
+            self._codes.data_ptr(),
+            self._length.data_ptr(),
+            self._k,
+            1 + int(self._complex),
+            self._reach.data_ptr(),
+            len(self),
+            signals.data_ptr(),
+            len(signals),
+            int(signals.is_complex()),
+            at.data_ptr(),
+            scratch.data_ptr(),
+        ):
+            raise ValueError("need finite signals")
+        return at
+
     @staticmethod
     def _check(t):
         if t.device.type != "cpu" or t.dtype not in (torch.float32, torch.complex64):
@@ -107,6 +185,10 @@ class CompactDictionary:
         return x.resolve_conj().contiguous(), axis % x.ndim
 
     def _decode(self, where):
+        if self._reach is not None and isinstance(where, torch.Tensor):
+            parts = self._codes.index_select(0, where).float()
+            rows = torch.view_as_complex(parts) if self._complex else parts
+            return rows.div_(self._length.index_select(0, where))
         parts = self._codes[where].float()
         rows = torch.view_as_complex(parts) if self._complex else parts
         return rows.div_(rows.norm(dim=1, keepdim=True))
@@ -281,7 +363,9 @@ class CompactDictionary:
                 i, j = ids // inner, ids % inner
                 s = signals[i, :, j]
             if search:
-                if rows is not None or self._stream:
+                if self._reach is not None:
+                    at = self._ordered_indices(s)
+                elif rows is not None or self._stream:
                     at = self._dense_indices(rows, s)
                 else:
                     at = self._nearest(s) if self._native else self._best(s)

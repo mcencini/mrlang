@@ -67,3 +67,7 @@ Gains were small at nine complex queries.
 | 9 | 9.21 / 7.33 | 40.76 / 37.42 |
 | 576 | 48.27 / 22.15 | 86.74 / 57.63 |
 | 1,537 | 131.90 / 58.49 | 206.62 / 139.72 |
+
+For large tables with similar adjacent rows, see the [ordered compact
+search](dictionary-cpu-ordered.md) for a bounded alternative that spends
+additional storage on row lengths and group bounds.

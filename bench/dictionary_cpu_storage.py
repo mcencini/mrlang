@@ -12,7 +12,7 @@ from bench.dictionary_reconstruction import fixture
 
 def retained(d):
     if isinstance(d, CompactDictionary):
-        tensors = [d._codes, d._over, d.values, d._length]
+        tensors = [d._codes, d._over, d.values, d._length, d._reach]
     else:
         tensors = [d.atoms, d._unit, d._over, d.values]
         for along in (d._matched, d._projected_by):
