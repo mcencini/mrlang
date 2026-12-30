@@ -267,18 +267,19 @@ int64_t swept(V &v, const Layer &f, int64_t i, const Shared<W> &z, const Due &du
   const Op &down = f.ops[i];
   const Grid &grid = *down.grid;
   const int64_t n = down.size;
-  if (down.part || down.point || down.in[0] >= 0 || down.split || grid.rank != 3 || grid.pairs ||
+  if (down.part || down.point || down.in[0] >= 0 || down.split || grid.pairs ||
       f.mixing || (down.half && f.unit <= 0) || !V::sweeps(grid, n))
     return i;
   auto next = [&](int64_t k) { return next_due(f, k, due); };
   auto alike = [&](const Op &o) {
     return o.factors == down.factors && o.half == down.half && !o.split && !o.point;
   };
-  auto join = [&](auto with) -> int64_t {
+  auto join = [&](auto rank, auto with) -> int64_t {
+    constexpr int D = rank;
     constexpr bool Field = with;
-    using S = Swept<Shrinking<W>, Field, true>;
+    using S = Swept<D, Shrinking<D, W>, Field, true>;
     S pass = {};
-    Shrinking<W> &end = pass.end;
+    Shrinking<D, W> &end = pass.end;
     end.w = z.w, end.c = const_cast<real *>(z.c), end.n = n, end.second = (n + 1) / 2 * 2;
     auto weighs = [&](int which, const double *by) { // see `shared` below
       end.both[which] = real(by[0] + by[1]), end.of_z[which] = real(by[0]);
@@ -295,7 +296,7 @@ int64_t swept(V &v, const Layer &f, int64_t i, const Shared<W> &z, const Due &du
       const Op &pull = f.ops[k];
       sum = next(k);
       if (!pull.part || !alike(pull) || pull.in[1] != down.in[1] || sum >= f.count ||
-          !summed_into(pull, f.ops[sum], n * 3, buffers, pass.field))
+          !summed_into(pull, f.ops[sum], n * D, buffers, pass.field))
         return i;
       weighs(S::PULL, pull.c);
       field = f.ops[sum].dual;
@@ -330,9 +331,9 @@ int64_t swept(V &v, const Layer &f, int64_t i, const Shared<W> &z, const Due &du
       return l && l->joint[0] * l->joint[1] == count && Tangent<cx *>::fits(*l, n, count);
     };
     if (!factors || factors->point || factors->part || factors->t <= 0 ||
-        factors->in[0] != down.in[1] || !together(factors->layout, 3) ||
+        factors->in[0] != down.in[1] || !together(factors->layout, D) ||
         Field != bool(factors->second) ||
-        (Field && (factors->split != 3 * n || factors->ratio <= 0 || !together(factors->second, 6))))
+        (Field && (factors->split != D * n || factors->ratio <= 0 || !together(factors->second, D * (D + 1) / 2))))
       return i;
     end.layout[0] = *factors->layout;
     end.t[0] = real(factors->t);
@@ -345,9 +346,14 @@ int64_t swept(V &v, const Layer &f, int64_t i, const Shared<W> &z, const Due &du
     return k;
   };
   const int64_t behind = next(next(i));
+  auto ranked = [&](auto with) {
+    if (grid.rank == 2)
+      return join(std::integral_constant<int, 2>{}, with);
+    return join(std::integral_constant<int, 3>{}, with);
+  };
   if (behind < f.count && f.ops[behind].kind == DIVERGE)
-    return join(std::true_type{});
-  return join(std::false_type{});
+    return ranked(std::true_type{});
+  return ranked(std::false_type{});
 }
 
 /// The same of a turn of the transpose, from the operation `i` on: G^H of w, into an image and
@@ -358,7 +364,7 @@ int64_t swept_back(V &v, const Layer &f, int64_t i, const W &w, const Due &due) 
   const Op &down = f.ops[i];
   const Grid &grid = *down.grid;
   const int64_t n = down.size;
-  if (down.part || grid.rank != 3 || grid.pairs || (down.half && f.unit <= 0) ||
+  if (down.part || grid.pairs || (down.half && f.unit <= 0) ||
       !V::sweeps(grid, n))
     return i;
   auto next = [&](int64_t k) { return next_due(f, k, due); };
@@ -377,7 +383,7 @@ int64_t swept_back(V &v, const Layer &f, int64_t i, const W &w, const Due &due) 
     const Op &pull = f.ops[k];
     k = next(k);
     if (!pull.part || pull.in[0] != down.in[0] || pull.half != down.half || k >= f.count ||
-        !summed_into(pull, f.ops[k], 3 * n, buffers, field))
+        !summed_into(pull, f.ops[k], grid.rank * n, buffers, field))
       return i;
     also = f.ops[k].out;
     turned(field);
@@ -414,17 +420,24 @@ int64_t swept_back(V &v, const Layer &f, int64_t i, const W &w, const Due &due) 
         return i;
   bends.with(buffers, n, [&](const auto &one, const auto &strains) {
     using P = std::decay_t<decltype(one.point)>;
-    auto run = [&](auto field_too) {
+    auto run = [&](auto rank, auto field_too) {
+      constexpr int D = rank;
       constexpr bool Field = field_too;
-      const Bending<W, P> end{w, n, {1, 1, real(lift.c[2])}, one, strains};
-      v.sweep(Swept<Bending<W, P>, Field, false>{end, real(lift.c[0]), real(lift.c[1]), image,
-                                                 field},
+      using End = Bending<D, W, P>;
+      const End end{w, n, {1, 1, real(lift.c[2])}, one, strains};
+      v.sweep(Swept<D, End, Field, false>{end, real(lift.c[0]), real(lift.c[1]), image, field},
               grid, n);
     };
+    auto ranked = [&](auto field_too) {
+      if (grid.rank == 2)
+        run(std::integral_constant<int, 2>{}, field_too);
+      else
+        run(std::integral_constant<int, 3>{}, field_too);
+    };
     if (with)
-      run(std::true_type{});
+      ranked(std::true_type{});
     else
-      run(std::false_type{});
+      ranked(std::false_type{});
   });
   return bends.last;
 }
@@ -888,7 +901,8 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms, bool ahead = fals
     case DROP:
       held_in(o, buffers[o.in[0]],
               [&](auto w) {
-                if constexpr (V::Sweeps)
+                // Arrays that are worth it are in halves.
+                if constexpr (V::Sweeps && std::is_same_v<decltype(w), Halved>)
                   if (const int64_t last = swept_back(v, f, i, w, due); last > i) {
                     i = last;
                     return;
