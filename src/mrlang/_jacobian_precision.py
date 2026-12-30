@@ -9,7 +9,14 @@ from . import _composed
 from ._autograd import live, tracked
 from ._linop import LinearOperator, Mix, RealPart, as_given, refilled
 from ._nlop import NonlinearOperator
-from ._operator_precision import PrecisionPlan, _bound, _retained, _stage_candidates
+from ._operator_precision import (
+    PrecisionPlan,
+    _bound,
+    _NoKernel,
+    _retained,
+    _stage_candidates,
+)
+from ._solvers import cg
 
 
 def _check(x, shape):
@@ -104,19 +111,6 @@ def plan_jacobian(
     reads the shared matrix twice. No AD through planning or replay.
     Re-plan at each new point.
     """
-    if not isinstance(model, NonlinearOperator):
-        raise TypeError("expected a NonlinearOperator")
-    if encoding is not None:
-        if not isinstance(encoding, LinearOperator):
-            raise TypeError("encoding must be a LinearOperator")
-        if encoding.ishape != model.oshape:
-            raise ValueError("encoding input must match model output")
-    if max_normal_error is not None and (
-        type(max_normal_error) not in (int, float)
-        or not math.isfinite(max_normal_error)
-        or max_normal_error < 0
-    ):
-        raise ValueError("need finite nonnegative max_normal_error")
     uses = None
     if expected_products is not None:
         if (
@@ -133,6 +127,24 @@ def plan_jacobian(
             )
         forward, reverse, normals = expected_products
         uses = forward + reverse + 2 * normals
+    stage = _linearization(model, x, encoding, max_normal_error)
+    return _bind(stage, max_error, max_bytes, max_normal_error, uses)
+
+
+def _linearization(model, x, encoding, max_normal_error):
+    if not isinstance(model, NonlinearOperator):
+        raise TypeError("expected a NonlinearOperator")
+    if encoding is not None:
+        if not isinstance(encoding, LinearOperator):
+            raise TypeError("encoding must be a LinearOperator")
+        if encoding.ishape != model.oshape:
+            raise ValueError("encoding input must match model output")
+    if max_normal_error is not None and (
+        type(max_normal_error) not in (int, float)
+        or not math.isfinite(max_normal_error)
+        or max_normal_error < 0
+    ):
+        raise ValueError("need finite nonnegative max_normal_error")
     _check(x, model.ishape)
     if model._learned() or not torch.isfinite(x).all():
         raise ValueError("need a fixed model and finite linearization point")
@@ -173,6 +185,12 @@ def plan_jacobian(
     # components. At every voxel the stacked perturbation has exactly the
     # complex Frobenius norm. Projection cannot increase it.
     stacked = Mix(torch.cat((w.real, w.imag)), jac.ishape)
+    return jac, projection, stacked, encoding
+
+
+def _bind(stage, max_error, max_bytes, max_normal_error, uses=None):
+    jac, projection, stacked, encoding = stage
+    image = 8 * math.prod(jac.ishape)
     y = 8 * math.prod(jac.oshape)
     refusals = []
     over = False
@@ -194,7 +212,7 @@ def plan_jacobian(
             )
             # All-full storage always has zero coefficient error.
             z = 8 * math.prod(encoding.oshape) if encoding is not None else 0
-            minimum = sum(g.w.nbytes for g in groups) + max(x.nbytes + 2 * y, 3 * y + z)
+            minimum = sum(g.w.nbytes for g in groups) + max(image + 2 * y, 3 * y + z)
             over |= max_bytes is not None and minimum > max_bytes
             continue
         back = _composed.composed(plan.operator.op.H, torch.device("cpu"))
@@ -204,7 +222,7 @@ def plan_jacobian(
             continue
         # Both directions share the same matrix. During normal(), the forward
         # result survives until the adjoint has consumed the doubled input.
-        work = max(x.nbytes + 2 * y + plan.workspace_bytes, 3 * y + 8 * back.work)
+        work = max(image + 2 * y + plan.workspace_bytes, 3 * y + 8 * back.work)
         retained = plan.retained_bytes
         encoded = reverse = None
         shape = jac.oshape
@@ -259,4 +277,148 @@ def plan_jacobian(
         )
     if over:
         raise MemoryError("no qualifying Jacobian storage and workspace fit max_bytes")
-    raise RuntimeError("no qualifying Jacobian plan: " + ", ".join(refusals))
+    raise _NoKernel("no qualifying Jacobian plan: " + ", ".join(refusals))
+
+
+@dataclass(frozen=True, eq=False)
+class JacobianStep:
+    """One verified update and the byte charges of the selected solve."""
+
+    step: torch.Tensor
+    relative_residual: float
+    compact_residuals: tuple[float, ...]
+    reference_bytes: int
+    compact_bytes: int
+    workspace_bytes: int
+    state_bytes: int
+
+    @property
+    def total_bytes(self):
+        return (
+            self.reference_bytes
+            + self.compact_bytes
+            + self.workspace_bytes
+            + self.state_bytes
+        )
+
+
+def _step_plans(model, x, dy, encoding, max_error, max_normal_error, max_bytes):
+    # Bind both snapshots to one linearization, even for stateful models.
+    stage = _linearization(model, x, encoding, max_normal_error)
+    _check(dy, encoding.oshape if encoding is not None else model.oshape)
+    if not torch.isfinite(dy).all():
+        raise ValueError("need finite dy")
+    # Right side, four CG vectors and one normal callback result.
+    state = 6 * x.nbytes
+    cap = None if max_bytes is None else max_bytes - state
+    if cap is not None and cap < 0:
+        raise MemoryError("CG state exceeds max_bytes")
+    reference = _bind(stage, 0, cap, 0)
+    # Keep the accumulated step and the recomputed residual across CG.
+    extra = 2 * x.nbytes
+    room = None if cap is None else cap - reference.retained_bytes - extra
+    if max_error and (room is None or room >= reference.workspace_bytes):
+        try:
+            compact = _bind(stage, max_error, room, max_normal_error)
+        except (MemoryError, _NoKernel):
+            pass  # The reference alone already fits.
+        else:
+            if (
+                compact.error_bound > 0
+                and compact.retained_bytes < reference.retained_bytes
+            ):
+                return reference, compact, state + extra
+    return reference, None, state
+
+
+def _size(v):
+    # Avoid underflow when measuring small complex64 residuals.
+    return float(torch.linalg.vector_norm(torch.view_as_real(v), dtype=torch.float64))
+
+
+def jacobian_step(
+    model: NonlinearOperator,
+    x: torch.Tensor,
+    dy: torch.Tensor,
+    *,
+    lam: float,
+    encoding: LinearOperator | None = None,
+    max_error: float = 0.0,
+    max_normal_error: float | None = None,
+    max_bytes: int | None = None,
+    tol: float = 1e-5,
+    iters: int = 80,
+) -> JacobianStep:
+    """Solve (B* B + lam I) step = B* dy for a fixed CPU Jacobian B.
+
+    Supply the data residual dy and optionally a fixed encoding as in
+    plan_jacobian. Check every proposed step with the original coefficients.
+    Allow two compact CG updates and one fresh reference solve, each with
+    at most iters iterations. Raise if the relative normal residual exceeds
+    tol. max_bytes covers retained plans, product workspace and solve vectors
+    including the returned step. Excludes inputs, setup and library overhead.
+    """
+    single = torch.finfo(torch.float32)
+    if type(lam) not in (int, float) or not single.tiny <= lam <= single.max:
+        raise ValueError("need a positive normal float32 lam")
+    if type(tol) not in (int, float) or not 0 < tol < 1:
+        raise ValueError("need tol between zero and one")
+    if (
+        not isinstance(iters, int)
+        or isinstance(iters, bool)
+        or not 0 < iters < 2**63 - 1
+    ):
+        raise ValueError("need positive integer iters")
+    if type(max_error) not in (int, float) or not 0 <= max_error < math.inf:
+        raise ValueError("need finite nonnegative max_error")
+    if max_bytes is not None and (
+        not isinstance(max_bytes, int) or isinstance(max_bytes, bool) or max_bytes < 0
+    ):
+        raise ValueError("need nonnegative integer max_bytes")
+    reference, compact, state = _step_plans(
+        model, x, dy, encoding, max_error, max_normal_error, max_bytes
+    )
+    target = reference.vjp(dy)
+    scale = _size(target)
+    if not math.isfinite(scale):
+        raise FloatingPointError("nonfinite original right side")
+    history = []
+
+    def result(step, ratio):
+        return JacobianStep(
+            step,
+            ratio,
+            tuple(history),
+            reference.retained_bytes,
+            compact.retained_bytes if compact else 0,
+            max(reference.workspace_bytes, compact.workspace_bytes if compact else 0),
+            state,
+        )
+
+    if scale == 0:
+        return result(target, 0.0)
+
+    def check(step):
+        r = reference.normal(step)
+        r.neg_().add_(target).add_(step, alpha=-lam)
+        return r, _size(r) / scale
+
+    settings = dict(lam=lam, tol=tol / 10, check=1, iters=iters)
+    if compact:
+        step = torch.zeros_like(target)
+        residual, previous = target, 1.0
+        for _ in range(2):
+            step.add_(cg(compact.normal, residual, **settings))
+            residual, ratio = check(step)
+            history.append(ratio)
+            if ratio <= tol:
+                return result(step, ratio)
+            if not math.isfinite(ratio) or ratio >= previous:
+                break
+            previous = ratio
+        del step, residual
+    step = cg(reference.normal, target, **settings)
+    _, ratio = check(step)
+    if not math.isfinite(ratio) or ratio > tol:
+        raise RuntimeError(f"original relative residual {ratio:g} exceeds {tol:g}")
+    return result(step, ratio)

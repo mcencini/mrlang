@@ -466,6 +466,10 @@ def _retained(*passes):
     return sum(allocations.values())
 
 
+class _NoKernel(RuntimeError):
+    """No qualifying storage assignment could bind all required passes."""
+
+
 def _stage_candidates(ops, max_error, max_bytes, expected_uses):
     """Rank stage snapshots jointly by cost and product perturbation.
 
@@ -559,4 +563,4 @@ def _stage_candidates(ops, max_error, max_bytes, expected_uses):
         raise MemoryError(
             "no qualifying precision fits the storage and workspace budget"
         )
-    raise RuntimeError(f"generated CPU product unavailable: {reasons[0]}")
+    raise _NoKernel(f"generated CPU product unavailable: {reasons[0]}")
