@@ -17,6 +17,7 @@ import MriVerification.StreamLifetime
 import MriVerification.ViewBounds
 import MriVerification.ParallelProducts
 import MriVerification.LoweredProducts
+import MriVerification.TranslatedProducts
 import MriVerification.PassBindings
 import MriVerification.PassScratch
 import MriVerification.PassBorrow
@@ -488,3 +489,7 @@ import MriVerification.StencilShift
 /-- info: 'MriVerification.LoweredAccess.certified' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms MriVerification.LoweredAccess.certified
+
+/-- info: 'MriVerification.LoweredAccess.translated' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.LoweredAccess.translated
