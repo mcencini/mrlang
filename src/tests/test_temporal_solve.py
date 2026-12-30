@@ -37,14 +37,16 @@ def solve(a, b):
 
 
 @pytest.mark.parametrize("sampled", [False, True])
-def test_joint_temporal(sampled):
+@pytest.mark.parametrize("convolution", [False, True])
+def test_joint_temporal(sampled, convolution):
     b, m, k, w = inputs()
     basis = basis_values()
     if sampled:
         basis = basis.real[..., None] * torch.linspace(0.5, 1.0, 5)
 
     def fit(b, m, k, w, basis):
-        return solve(mr.Sense(m, traj=k, basis=basis, weights=w, **OPTS), b)
+        opts = dict(OPTS, toeplitz=convolution, psf_tolerance=1e-6, psf_upsampling=2)
+        return solve(mr.Sense(m, traj=k, basis=basis, weights=w, **opts), b)
 
     compare(fit, ref, [b, m, k, w, basis])
 
@@ -113,11 +115,13 @@ def test_coefficient_budget_and_guards():
         mr.solve(task(basis.cdouble()), implicit=True)
 
 
-def test_zero_basis_has_nonzero_sensitivity():
+@pytest.mark.parametrize("convolution", [False, True])
+def test_zero_basis_has_nonzero_sensitivity(convolution):
     b, m, k, w = inputs()
 
     def fit(basis):
-        return solve(mr.Sense(m, traj=k, basis=basis, weights=w, **OPTS), b)
+        opts = dict(OPTS, toeplitz=convolution, psf_tolerance=1e-6, psf_upsampling=2)
+        return solve(mr.Sense(m, traj=k, basis=basis, weights=w, **opts), b)
 
     def direct(basis):
         return ref(b.cdouble(), m.cdouble(), k.double(), w.cdouble(), basis)

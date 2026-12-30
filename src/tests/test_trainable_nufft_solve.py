@@ -129,7 +129,7 @@ def test_only_direct_pairs_and_image_budget():
         return mr.LeastSquares(a, data, 3)
 
     with pytest.raises(ValueError, match="direct forward"):
-        mr.solve(task(True), implicit=True)
+        mr.solve(task("lines"), implicit=True)
     with pytest.raises(ValueError, match="fixed"):
         mr.solve(task(False))
     cap = 4 * maps[0].nbytes + data.nbytes
