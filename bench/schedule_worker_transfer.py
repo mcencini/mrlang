@@ -4,8 +4,12 @@ import argparse
 import json
 import math
 import os
+from statistics import median
 
+from bench.schedule_evaluation import evaluate
 from bench.schedule_named import library, measure
+from bench.schedule_score import DATA
+from bench.schedule_worker_ties import replay
 
 GRIDS = ((6, 18, 20), (12, 20, 30), (32, 36, 40), (40, 54, 60))
 
@@ -62,9 +66,110 @@ def capture(path, repeat):
             print(json.dumps(row, allow_nan=False, separators=(",", ":")), flush=True)
 
 
+def read(repeat):
+    with (DATA / f"cpu-worker-transfer-{repeat}.jsonl").open() as f:
+        return list(map(json.loads, f))
+
+
+def checked(rows, repeat, signatures):
+    # #792 only scores strips and parts. Keep the newer thin strips in the
+    # oracle too, without fitting or vectorizing any other candidate.
+    result = []
+    for row, (seed, shape, axis) in zip(
+        rows, list(cases())[:: -1 if repeat else 1], strict=True
+    ):
+        case = row["case"]
+        context = {
+            k: v
+            for k, v in case.items()
+            if k not in ("seed", "order_seed", "input", "output")
+        }
+        first = f"3d {math.prod(shape[:-3])}*[round{axis}] / strips"
+        names = {c["name"]: c for c in row["candidates"]}
+        if (
+            row["parent"] != "cpu"
+            or row["decision"] != "formula"
+            or evaluate(row)["problems"]
+            or row["trial_ms"]
+            or case["seed"] != seed
+            or case["order_seed"] != seed + repeat * 1000
+            or case["input"] != list(shape)
+            or case["output"] != list(shape)
+            or case["affinity"] != [0, 1, 2, 3]
+            or case["precision"] != "complex64"
+            or next(iter(names)) != first
+            or row["selected"] != first
+            or any(
+                c["state"] != "eligible" or not 0 <= c["image_error"] < 2e-5
+                for c in names.values()
+            )
+            or not 0 <= row["automatic"]["image_error"] < 2e-5
+            or context != signatures.setdefault("context", context)
+        ):
+            raise ValueError(f"invalid capture for {seed}")
+        signature = (row["candidates"], row["refused"])
+        if signature != signatures.setdefault(seed, signature):
+            raise ValueError(f"changed enumeration for {seed}")
+        result.append(dict(row, shortlist=[first], candidates=names))
+    return result
+
+
+def summarize(changes):
+    def group(ids):
+        return [median(changes[s][k] for s in ids) for k in ("ratio", "vs_automatic")]
+
+    products = [(s, shape[-3:], axis) for s, shape, axis in cases() if s in changes]
+    return dict(
+        switches=len(changes),
+        overall=group(list(changes)),
+        by_axis=[group([s for s, g, a in products if axis == a]) for axis in range(3)],
+        by_grid=[group([s for s, g, a in products if grid == g]) for grid in GRIDS],
+        harms={
+            k: sorted(s for s, c in changes.items() if c[k] > 1.05)
+            for k in ("ratio", "vs_automatic")
+        },
+        worst={
+            k: max(c[k] for c in changes.values()) for k in ("ratio", "vs_automatic")
+        },
+        saved_40_ms=40 * sum(c["saved_ms"] for c in changes.values()),
+    )
+
+
+def study(first, second):
+    signatures = {}
+    runs = []
+    teams = {s for s, shape, _ in cases() if math.prod(shape[:-3]) == 4}
+    controls = {s for s, _, _ in cases()} - teams
+    for repeat, recording in enumerate((first, second)):
+        rows = checked(recording, repeat, signatures)
+        result = replay(rows)
+        switches = result.pop("changed")
+        relaxed = replay(rows, match_team=False)["changed"]
+        if switches.keys() != teams or relaxed.keys() != teams | controls:
+            raise ValueError("unexpected switches")
+        runs.append(
+            dict(
+                before=result["before"],
+                within=result["within"],
+                team=summarize(switches),
+                controls=summarize({s: relaxed[s] for s in sorted(controls)}),
+            )
+        )
+    repeated = {}
+    for key in ("team", "controls"):
+        a, b = (run[key]["harms"] for run in runs)
+        repeated[key] = {k: sorted(set(a[k]) & set(b[k])) for k in a}
+    return dict(runs=runs, repeated=repeated)
+
+
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--library", required=True)
-    p.add_argument("--repeat", type=int, choices=(0, 1), required=True)
+    p.add_argument("--library")
+    p.add_argument("--repeat", type=int, choices=(0, 1))
     args = p.parse_args()
-    capture(args.library, args.repeat)
+    if args.library is None and args.repeat is None:
+        print(json.dumps(study(read(0), read(1)), allow_nan=False))
+    elif args.library is None or args.repeat is None:
+        p.error("capture requires --library and --repeat")
+    else:
+        capture(args.library, args.repeat)
