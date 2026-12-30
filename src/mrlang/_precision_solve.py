@@ -52,6 +52,7 @@ class _Policy:
     minimal: bool = False
     implicit: bool = False
     trainable: bool = False
+    jacobi: bool = False
 
     @property
     def direct(self):
@@ -115,6 +116,7 @@ def solve(
     iters: int = 100,
     check: int = 5,
     implicit: bool = False,
+    precond: str | None = None,
 ) -> Decision:
     """Solve a positively damped LeastSquares problem on fixed complex64 CPU data.
 
@@ -126,6 +128,10 @@ def solve(
     require double factors.
     The memory target covers modeled solver arrays and is shared with the
     operator planner. It is not a process memory limit.
+
+    With precond="auto", consider Jacobi if CG is selected for fixed
+    Cartesian SENSE without derivatives. None keeps CG unpreconditioned.
+    The method selection is independent. See .result.reason and .refusals.
 
     With implicit=True differentiate the converged solution in the data
     and supported full-precision inputs (direct NUFFT points and weights,
@@ -154,6 +160,14 @@ def solve(
         raise ValueError("factor precision requires a direct solve")
     if implicit and precision == "single":
         raise ValueError("the direct adjoint requires double factor precision")
+    if precond is not None:
+        if not isinstance(precond, str) or precond != "auto":
+            raise ValueError("expected precond=None or 'auto'")
+        if implicit or method not in ("auto", "cg") or precision != "auto":
+            raise ValueError(
+                "automatic preconditioning needs nonimplicit auto or CG "
+                "without factor pins"
+            )
     policy = _Policy(
         damp,
         method,
@@ -162,6 +176,7 @@ def solve(
         iters,
         check,
         minimal=optimize == "memory",
+        jacobi=precond is not None,
         implicit=implicit,
     )
     if implicit is True and isinstance(a, LinearOperator) and live(a):
@@ -239,7 +254,7 @@ def _pointwise(a, b, policy, cap, replay):
     # CG uses the same state model, with a smaller paired layout available
     # when only the data is differentiated.
     fallback = _iterate(a, b, policy, "cg", cap, "CG after pointwise refusal")
-    return fallback._replace(refusals=(refusal,))
+    return fallback._replace(refusals=(refusal, *fallback.refusals))
 
 
 def _mix(a, b, policy, cap, dual, reduction):
@@ -323,7 +338,7 @@ def _mix(a, b, policy, cap, dual, reduction):
     out = _iterate(a, b, policy, method, cap, reason)
     return out._replace(
         peak_gram_bytes=peak,
-        refusals=tuple(refusals),
+        refusals=(*refusals, *out.refusals),
         peak_planned_bytes=max(out.peak_planned_bytes, planned),
     )
 
@@ -383,6 +398,13 @@ def _iterate(a, b, policy, method, cap, reason):
             reason += ", paired CG on the smaller grid"
     if cap is not None and peak > cap:
         raise MemoryError(f"{method} needs {peak} bytes of solver state")
+    attempt = None
+    if policy.jacobi and method == "cg":
+        from . import _jacobi_solve
+
+        attempt = _jacobi_solve.attempt(a, b, policy, cap)
+        if attempt.result is not None:
+            return Decision(attempt.result, None, 0, (), 0, attempt.peak)
     if compact and image > b.nbytes:
         result = ls._normal_solve(
             a,
@@ -410,7 +432,12 @@ def _iterate(a, b, policy, method, cap, reason):
         )
     if not result.converged:
         raise FloatingPointError(f"{method.upper()} failed original normal residual")
-    return Decision(result._replace(reason=reason), None, 0, (), 0, peak)
+    refusals = ()
+    if attempt is not None:
+        peak = max(peak, attempt.peak)
+        refusals = (attempt.refusal,)
+        result = result._replace(adjoint_calls=result.adjoint_calls + attempt.adjoints)
+    return Decision(result._replace(reason=reason), None, 0, refusals, 0, peak)
 
 
 def _adjoint_layout(grid, budget, minimal, *, trainable=False):
@@ -615,6 +642,6 @@ def _aliases(
     out = _iterate(a, b, policy, "cg", cap, reason)
     return out._replace(
         peak_gram_bytes=peak,
-        refusals=tuple(refusals),
+        refusals=(*refusals, *out.refusals),
         peak_planned_bytes=max(out.peak_planned_bytes, planned),
     )
