@@ -48,6 +48,8 @@ def card(library, monkeypatch):
     there.mrlang_cpu_each = on_card("each")
     there.mrlang_cpu_least_squares = on_card("least_squares")
     there.mrlang_cpu_least_squares_cg = on_card("least_squares_cg")
+    there.mrlang_cpu_small = on_card("small")
+    there.mrlang_cpu_small_room = on_card("small_room")
     there.mrlang_cpu_lanczos = solver_library("cpu").mrlang_cpu_lanczos
 
     def run(solve, needed=True):
@@ -474,11 +476,58 @@ def test_undersampled_sense(least, method):
         how = {"damp": 0.4, "tol": 1e-5, "iters": 200, "allow_normal": method == "auto"}
         return mr.least_squares(A, b, method=method, **how)
 
-    got = least(solve, needed=method not in ("auto", "direct"))
+    got = least(solve)
     want = mr.cg(A.N, A.H(b), lam=0.16, iters=400, tol=1e-7)
     assert got.converged and rel(got.x, want) < 2e-4
     assert got.method == ("direct" if method == "auto" else method)
     assert (got.iterations > 0) == (got.method != "direct")
+
+
+@pytest.mark.parametrize("single", [False, True])
+@pytest.mark.parametrize(
+    "rows, cols, places, shared",
+    [(5, 2, 7, 3), (9, 6, 30, 1), (12, 9, 6, 1), (12, 10, 2, 40), (4, 1, 600, 1)],
+)
+def test_small_systems(least, single, rows, cols, places, shared):
+    """Unknowns that a thread keeps or that need room, and matrices of many vectors."""
+    w = cplx(rows, cols, 1, places, seed=1).expand(rows, cols, shared, places)
+    A, b = mr.Mix(w, (cols, shared, places)), cplx(rows, shared, places, seed=2)
+
+    def solve(**how):
+        how = {"lam": 0.7, "tol": 1e-5, "project": "rhs", "single": single} | how
+        return _mix_solve.shifted(A, b, **how)
+
+    want = solve()
+    for tile in (None, 1, 4, 1000):
+        assert rel(least(lambda t=tile: solve(tile=t)), want) < 1e-6
+
+
+@pytest.mark.parametrize("cols", [3, 10])
+@pytest.mark.parametrize("project", ["rhs", "solution"])
+def test_small_systems_with_a_weak_shift(least, cols, project):
+    """Two equal columns at half of the places."""
+    w = cplx(12, cols, 9, seed=1)
+    w[:, 1, ::2] = w[:, 0, ::2]
+    A = mr.Mix(w, (cols, 9))
+    b = cplx(*(A.oshape if project == "rhs" else A.ishape), seed=2)
+    m = w.movedim(-1, 0).cdouble()
+    inverse = torch.linalg.pinv(m, rtol=1e-12)
+    ref = (inverse if project == "rhs" else inverse.mH) @ b.mT[..., None].cdouble()
+    for tile in (None, 2):
+        got = least(
+            lambda t=tile: _mix_solve.shifted(A, b, lam=1e-9, project=project, tile=t)
+        )
+        assert rel(got, ref[..., 0].mT) < 1e-5
+
+
+def test_small_systems_refuse(least):
+    """What is wrong is counted on the card and said here."""
+    A, b = mr.Mix(cplx(5, 2, 300, seed=1), (2, 300)), cplx(2, 300, seed=2)
+    for change, said in ((float("nan"), "right side"), (1.0, "residual")):
+        bad = b.clone()
+        bad[1, 270] *= change
+        with pytest.raises(FloatingPointError, match=said):
+            least(lambda b=bad: _mix_solve.shifted(A, b, lam=0.5, tol=1e-12))
 
 
 def test_the_timed_choice(least):
