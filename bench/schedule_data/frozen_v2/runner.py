@@ -595,24 +595,24 @@ class Row:
 
     def _forced(self, op, name: str):
         """``op`` over again, on the same arrays, as one that goes this way when called."""
-        from mrlang import _composed
+        from mrlang import _composed, _lattice
 
-        names = [_composed.PARTS]
+        c = copy.copy(op)
+        for k in ("_given", "_in_lines", "_whole", "_spends"):  # one shot's lines
+            if k in op.__dict__:
+                c.__dict__[k] = op.__dict__[k]
+        asked = _composed.PARTS
         if name != "K":
             form, way = name.split(" / ", 1)
-            names = [f"{form}: {way}"] + ([way] if form == "given" else [])
-        why = ""
-        for asked in names:
-            c = copy.copy(op)
-            for k in ("_given", "_in_lines", "_whole", "_spends"):  # one shot's lines
-                if k in op.__dict__:
-                    c.__dict__[k] = op.__dict__[k]
-            try:
-                _composed.force(c, self.dev, asked)
-                return c
-            except ValueError as e:
-                why = clean(e)
-        raise ValueError(why)
+            called = _lattice.stand_in(c, self.dev)
+            if f"{form}: " in _composed._forms(called, self.dev):
+                asked = f"{form}: {way}"
+            elif (called is c) == (form == "given"):  # the one form that a call has
+                asked = way
+            else:
+                raise ValueError(f"a call has no form that is {form}")
+        _composed.force(c, self.dev, asked)
+        return c
 
     def _public(self, op, shots, x) -> dict:
         """All routes as ordinary calls, each with the plan that it kept to the end.  The ways of the shots of a whole ``ShotSense``
@@ -620,6 +620,7 @@ class Row:
         from mrlang import _lattice
 
         outer, runs, refused, went, forced = self.routes, self.runs, {}, {}, {}
+        wants, against = dict(self.wants), {}
         self.routes, self.runs = {}, {}
         began = time.perf_counter()
         try:
@@ -628,6 +629,11 @@ class Row:
                     if name not in ("C", "H") and shots is None:
                         run = forced[name] = self._forced(op, name)
                     y = self.route(name, run, x)
+                    # Kernels by hand on two copies of an operator off the grid differ by
+                    # their rounding (``copy_error``); a copy more is like one of the two.
+                    if name != "H":
+                        near = min("HC", key=lambda n: self.distance(y, wants[n])[0])
+                        self.wants[name], against[name] = wants[near], near
                     self.routes[name]["errors"].append(self.distance(y, self.wants[name])[0])
                     del y
                 except Exception as e:
@@ -643,13 +649,13 @@ class Row:
                 went[name] = kept.get("selected") if kept.get("decision") == "forced" else None
             ran = {n: self.st._ran(run, x) for n, run in self.runs.items()} if self.card else {}
         finally:
-            self.routes, self.runs = outer, runs
+            self.routes, self.runs, self.wants = outer, runs, wants
         took = time.perf_counter() - began
         told = dict(routes=found, refused=refused, order=order, elapsed_s=took)
         launches = lambda some: [(k["kernel"], k["blocks"], k["threads"]) for k in some]
         named = self.row.get("ran", {})
         other = [n for n in ran if launches(ran[n]) != launches(named.get(n, []))]
-        return told | dict(went=went, ran=ran, other_launches_than_named=other)
+        return told | dict(against=against, went=went, ran=ran, other_launches_than_named=other)
 
     def _in_place(self, op, x, ways: dict) -> dict:
         """The peaks of one shot's normal where ``ShotSense`` calls it: the image goes in

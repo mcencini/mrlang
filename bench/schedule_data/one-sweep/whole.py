@@ -14,7 +14,9 @@ P, c, dev, kept = mr.priors, torch.complex64, "cuda" if torch.cuda.is_available(
 other = torch.load(sys.argv[2]) if len(sys.argv) > 2 else {}
 SIZES = [(256,) * 3, (192,) * 3, (64, 256, 256), (128,) * 3, (96,) * 3, (200, 180, 150), (170, 130, 330), (30, 65, 65)]
 if dev == "cpu": SIZES = [(12, 13, 14)]
-for size in SIZES:
+SLICES = [(1, 256, 256), (8, 256, 256), (64, 256, 256), (200, 320, 320), (20, 200, 180)]  # differences in a slice only
+if dev == "cpu": SLICES = [(3, 13, 14)]
+for size, axes in [(s, (0, 1, 2)) for s in SIZES] + [(s, (1, 2)) for s in SLICES]:
     g = torch.Generator(dev).manual_seed(1)
     maps = torch.randn(4, *size, dtype=c, device=dev, generator=g)
     maps /= maps.abs().square().sum(0).sqrt()
@@ -23,7 +25,7 @@ for size in SIZES:
     b = A.N(x / x.abs().max())
     image = x.numel() * 8
     for name in "TotalVariation", "TotalGeneralizedVariation":
-        prior = getattr(P, name)((0, 1, 2), 0.01)
+        prior = getattr(P, name)(axes, 0.01)
         def solve(iters):
             if dev == "cuda": torch.cuda.synchronize()
             t = time.perf_counter()
@@ -41,7 +43,7 @@ for size in SIZES:
             before = torch.cuda.memory_allocated(); torch.cuda.reset_peak_memory_stats()
         got = solve(45)[1]
         if dev == "cuda": peak = (torch.cuda.max_memory_allocated() - before) / image
-        key = f"{name} {size}"; kept[key] = got.cpu(); off = ""
+        key = f"{name} {size}" + (" slices" if len(axes) == 2 else ""); kept[key] = got.cpu(); off = ""
         if key in other: off = f"off {float((kept[key] - other[key]).norm() / other[key].norm()):.1e}"
         print(f"{key:48} {statistics.median(ms):8.3f} ms ({min(ms):.3f} to {max(ms):.3f})  peak {peak:5.1f} images {off}", flush=True)
 torch.save(kept, sys.argv[1])
