@@ -342,6 +342,143 @@ def test_passes_of_a_card_are_told_all_they_need(answers, own, monkeypatch):
     assert y.shape == (4,) and told[-1] == ("run", 77, x.data_ptr(), y.data_ptr(), 0)
 
 
+class _Card:
+    """Two libraries of a card with one line kernel each, that write down what they are
+    told and add 1, or multiply by 10 as the kernel that stands in for them."""
+
+    LENGTH, ROOM, BROKEN = 1, 2, 5
+
+    def __init__(self, can_add: bool = False, over: bool = False) -> None:
+        self.told, self.left, self.can_add, self.over = [], [], can_add, over
+        self.set = [dict.fromkeys(range(10), 0) for _ in range(2)]
+        number, word, pointer = ctypes.c_int, ctypes.c_int64, ctypes.c_void_p
+        tell = ctypes.CFUNCTYPE(None, pointer)
+        ways = (_runtime._Way * 2)()
+        self.keeps = []
+
+        def keep(kind, f):
+            self.keeps.append(kind(f))
+            return ctypes.cast(self.keeps[-1], pointer).value
+
+        for i, way in enumerate(ways):
+            way.fn = keep(ctypes.CFUNCTYPE(number, *[word] * 8), self.kernel(i))
+            way.stream = keep(tell, lambda at: self.told.append(("stream", at)))
+            way.ends = keep(tell, lambda at: self.told.append(("ends", at)))
+            way.tune = keep(ctypes.CFUNCTYPE(number, number, number), self.tune(i))
+        forget = (pointer * 1)(
+            keep(ctypes.CFUNCTYPE(None), lambda: self.told.append("forget"))
+        )
+        plain = keep(ctypes.CFUNCTYPE(None, *[word] * 8), self.plain)
+        give = _runtime._GIVE(lambda: self.told.append("room") or 0)
+        self.ran, self.adds = (word * 2)(), word(0)
+        self.lines = _runtime._Lines(
+            *(ways, 2, forget, 1, plain, None, None, 0, give),
+            _runtime._HEARD(lambda *_: None),
+            self.ran,
+        )
+
+    def tune(self, i):
+        def tune(what, value):
+            was, self.set[i][what] = self.set[i][what], value
+            return was
+
+        return tune
+
+    def kernel(self, i):
+        def kernel(*a):
+            if self.set[i][9]:
+                return 16 | self.over
+            if (answer := self.left.pop(0) if self.left else 0) == 0:
+                self.set[i][7] |= self.can_add
+                add = self.can_add and self.set[i][6]
+                self.told.append(("run", i, a[0] == a[4], bool(add)))
+                source, target = (self.array(at) for at in (a[1], a[5]))
+                target.copy_(source + 1 + (target if add else 0))
+            return answer
+
+        return kernel
+
+    def plain(self, *a):
+        self.told.append("plain")
+        self.array(a[5]).copy_(10 * self.array(a[1]))
+
+    @staticmethod
+    def array(at):
+        there = (ctypes.c_float * 8).from_address(at)
+        return torch.frombuffer(there, dtype=torch.complex64)
+
+    def launch(self, steps: int = 1):
+        made = ctypes.addressof(self.lines), ctypes.addressof(self.adds), True
+        made += (lambda: (5, 0, 1)), (lambda: 1234), self
+        step = (0, (0,) * 8, 4, (4,), 0, False, 0, made)
+        dtype = torch.complex64
+        given = (step,) * steps, (4,), dtype, -1, {"dtype": dtype}, 0, 0, None, None
+        return _call.extension().Launch(*given)
+
+
+def test_a_line_kernel_of_a_card_runs_without_python(monkeypatch):
+    x = torch.arange(4).to(torch.complex64)
+    card = _Card()
+    launch = card.launch()
+    assert torch.equal(launch.attempt(x), x + 1)
+    run = [("stream", 1234), ("run", 0, False, False), "forget"]
+    assert card.told == run and list(card.ran) == [1, 0]
+    out = torch.zeros_like(x)
+    monkeypatch.setattr(_runtime._ENDS_AT, "value", 4321)
+    card.told.clear()
+    assert launch.run(x, out, False, False) is out and torch.equal(out, x + 1)
+    assert card.told == [run[0], ("ends", 4321), *run[1:]]
+    monkeypatch.setattr(_runtime._ENDS_AT, "value", 0)
+    # The next library, idle memory given back, the kernel that takes everything.
+    card.told.clear()
+    card.left[:] = [card.LENGTH, card.ROOM]
+    assert torch.equal(launch.attempt(x), x + 1)
+    assert card.told == [run[0]] * 2 + [
+        "room",
+        run[0],
+        ("run", 1, False, False),
+        run[2],
+    ]
+    card.told.clear()
+    card.left[:] = [card.LENGTH] * 2
+    assert torch.equal(launch.attempt(x), 10 * x)
+    assert card.told[-2:] == ["forget", "plain"] and card.ran[1] == 1
+    card.left[:] = [card.BROKEN]
+    with pytest.raises(RuntimeError, match="failed with code 5"):
+        launch.attempt(x)
+
+
+@pytest.mark.parametrize("can_add", [False, True])
+def test_a_line_kernel_of_a_card_adds_once_it_said_that_it_can(can_add):
+    card = _Card(can_add)
+    launch = card.launch()
+    x, out = torch.arange(4).to(torch.complex64), torch.full((4,), 5 + 0j)
+    first = launch.run(x, out, False, True)  # not known yet: into another array
+    assert torch.equal(first, x + 1) and torch.equal(out, torch.full((4,), 5 + 0j))
+    assert card.adds.value == can_add
+    again = launch.run(x, out, False, True)
+    if can_add:
+        assert again is out and torch.equal(out, x + 6)
+        card.left[:] = [card.LENGTH] * 2  # not these sizes: nothing stands in
+        assert torch.equal(launch.run(x, out, False, True), x + 1)
+        assert torch.equal(out, x + 6) and card.ran[1] == 0
+    else:
+        assert again is not out and torch.equal(again, x + 1)
+    assert all(settings[6] == 0 for settings in card.set)
+
+
+@pytest.mark.parametrize("over", [False, True])
+def test_a_line_kernel_of_a_card_writes_over_what_nobody_needs(over):
+    card = _Card(over=over)
+    x = torch.arange(4).to(torch.complex64)
+    want = x + 2
+    y = card.launch(2).attempt(x)
+    assert torch.equal(y, want) and torch.equal(x + 2, want)
+    assert [told[2] for told in card.told if told[0] == "run"] == [False, over]
+    y = card.launch().run(x, None, True, False)
+    assert (y.data_ptr() == x.data_ptr()) == over and torch.equal(y, want - 1)
+
+
 def test_settings_are_asked_once_and_heeded():
     maps = cplx(3, 12, 10, seed=1)
     op = mr.Sense(maps, mask=cplx(12, 10, seed=2).real > -0.3).N

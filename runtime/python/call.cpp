@@ -21,6 +21,7 @@
 #include "list.h"
 #include "planner.h"
 #include "../common/indexed_lines.h"
+#include "../common/lines.h"
 
 #ifdef _WIN32
 #define MRLANG_EXPORT extern "C" __declspec(dllexport)
@@ -81,6 +82,79 @@ template <std::size_t... N> Caller caller(std::size_t count, std::index_sequence
   return table[count];
 }
 
+/// PyTorch's stream on a card.
+struct Stream {
+  Ref current; // the one now: a tuple that begins with 0 for PyTorch's own
+  Ref other;   // where that is not its own: the address of the stream
+
+  /// Its address, null for PyTorch's own.  False: an exception.
+  bool now(void *&address) const {
+    address = nullptr;
+    Ref said(PyObject_CallNoArgs(current.get()));
+    PyObject *number = said ? PyTuple_GetItem(said.get(), 0) : nullptr;
+    const int64_t which = number ? PyLong_AsLongLong(number) : 0;
+    if (which && !PyErr_Occurred()) {
+      Ref found(PyObject_CallNoArgs(other.get()));
+      address = found ? PyLong_AsVoidPtr(found.get()) : nullptr;
+    }
+    return !PyErr_Occurred();
+  }
+};
+
+/// A line kernel of a card in the libraries that have it (runtime/common/lines.h).
+struct CardLines {
+  const mrlang_lines_call::Lines *at;
+  int64_t *adds; // whether its form can add to what is there: 0 until one said so
+  bool asked;    // whether it answers what it can write over
+  Stream stream;
+  Ref owner;               // of what the pointers point at
+  mutable int over = -1;   // whether it can have its input's array for its output
+
+  enum { KEEP = 6, HEARD = 7, SPEND = 8, IN_PLACE = 1 };
+
+  void tell(int what, int value) const {
+    for (int64_t i = 0; i < at->count; ++i)
+      at->ways[i].tune(what, value);
+  }
+  bool heard() const {
+    bool yes = false;
+    for (int64_t i = 0; i < at->count; ++i)
+      yes |= at->ways[i].tune(HEARD, 0) > 0;
+    return yes;
+  }
+
+  /// 0, -1 where it does not take the product and nothing stands in for it (`add`: into
+  /// what is there), positive where it failed; -2 for an exception.
+  int operator()(const int64_t *args, int count, bool add) const {
+    void *on;
+    if (!stream.now(on))
+      return -2;
+    void *ends = torch.ends ? reinterpret_cast<void *>(*torch.ends) : nullptr;
+    const bool learns = !add && !*adds;
+    const int64_t plain = at->ran[1];
+    const bool before = learns && heard();
+    int answer;
+    // The driver is called, and what gives memory back or hears the news is Python.
+    Py_BEGIN_ALLOW_THREADS;
+    if (add) {
+      tell(KEEP, 1);
+      tell(SPEND, 0);
+    }
+    answer = mrlang_lines_call::run(*at, args, count, on, ends, !add);
+    if (add)
+      tell(KEEP, 0);
+    Py_END_ALLOW_THREADS;
+    if (learns) {
+      const bool can = heard();
+      if (can && at->ran[1] == plain)
+        *adds = 1;
+      if (before || can) // for whoever asks next
+        tell(HEARD, 1);
+    }
+    return PyErr_Occurred() ? -2 : answer;
+  }
+};
+
 /// One kernel: a function of pointers and 64-bit integers.
 struct Stage {
   void *fn;
@@ -92,8 +166,31 @@ struct Stage {
   bool line;                 // `fn` is a line kernel of the CPU, which answers
   int (*tune)(int, int);     // null, or the settings of a line kernel's library
                              // (mrlang_lines_tune), whose kernels say what they can
+  bool same = false;         // what goes in has the shape of what comes out
   bool in_place = false;     // the input's array can be the output's
   bool adds = false;         // the answer can be added to what is there
+  std::unique_ptr<CardLines> card = nullptr; // or null: then this runs, not `fn`
+
+  /// `card` from `in` to `out`; as it answers.
+  int on_card(int64_t in, int64_t out, bool add) const {
+    int64_t a[mrlang_lines_call::MAX_ARGS];
+    std::copy(args.begin(), args.end(), a);
+    a[0] = a[1] = in;
+    a[output] = a[output + 1] = out;
+    return (*card)(a, int(args.size()), add);
+  }
+
+  /// Whether `card` can write its answer to where it reads `in`.
+  bool over(int64_t in) const {
+    if (card->over < 0) {
+      int64_t a[mrlang_lines_call::MAX_ARGS];
+      std::copy(args.begin(), args.end(), a);
+      a[0] = a[1] = in;
+      card->over =
+          card->asked && mrlang_lines_call::able(*card->at, a, int(args.size())) & IN_PLACE;
+    }
+    return card->over;
+  }
 
   int call(void *with, int64_t in, int64_t out, bool answers) const {
     int64_t a[MAX_ARGS]; // a copy, as other threads may be in here
@@ -149,26 +246,16 @@ struct Passes {
   const void *at = nullptr;                                        // the passes
   void (*stream)(void *) = nullptr;                                // a card's, or null
   void (*ends)(const void *) = nullptr;
-  Ref owner;   // of `at`
-  Ref current; // PyTorch's stream now: a tuple that begins with 0 for its own
-  Ref other;   // where that is not its own: the address of the stream
-  Ref room;    // gives back what is held idle on the card
+  Ref owner; // of `at`
+  Stream now;
+  Ref room; // gives back what is held idle on the card
 
   enum { NO_ROOM = 2 };
 
   bool to_stream() const {
-    Ref now(PyObject_CallNoArgs(current.get()));
-    PyObject *number = now ? PyTuple_GetItem(now.get(), 0) : nullptr;
-    const int64_t which = number ? PyLong_AsLongLong(number) : 0;
-    if (PyErr_Occurred())
+    void *address;
+    if (!now.now(address))
       return false;
-    void *address = nullptr;
-    if (which) {
-      Ref found(PyObject_CallNoArgs(other.get()));
-      address = found ? PyLong_AsVoidPtr(found.get()) : nullptr;
-      if (PyErr_Occurred())
-        return false;
-    }
     stream(address);
     return true;
   }
@@ -239,6 +326,11 @@ struct Plan {
       clear();
     for (const Stage &s : stages) {
       const bool last = &s == &stages.back(), spent = spend || &s != &stages.front();
+      if (s.card) {
+        if (!lined(s, at, from, last ? out : nullptr, spent, add))
+          return nullptr;
+        continue;
+      }
       const bool adds = last && out && add && s.adds;
       PyObject *there = last && !(add && !adds) ? out : nullptr; // where it is wanted
       if (adds || (!there && spent && s.in_place)) {
@@ -277,6 +369,41 @@ struct Plan {
       }
     }
     return at.release();
+  }
+
+  /// A line kernel of a card on the array `at`, which lies at `from`: both are its
+  /// answer's afterwards.  `out`: where that is wanted, or null.
+  bool lined(const Stage &s, Ref &at, int64_t &from, PyObject *out, bool spent, bool add) const {
+    const auto well = [](int answer) {
+      if (answer > 0)
+        PyErr_Format(PyExc_RuntimeError, "mrlang line kernel failed with code %d", answer);
+      return answer <= 0 && answer != -2;
+    };
+    bool failed = false;
+    if (out && add) {
+      const int64_t to = *s.card->adds ? address(out, failed) : 0;
+      if (failed)
+        return false;
+      const int answer = to ? s.on_card(from, to, true) : -1;
+      if (!well(answer))
+        return false;
+      if (answer == 0) {
+        at = Ref::borrowed(out);
+        from = to;
+        return true;
+      }
+      out = nullptr; // another array comes back
+    }
+    int64_t to = from;
+    if (!out && spent && s.same && s.over(from))
+      return well(s.on_card(from, to, false));
+    Ref y = out ? Ref::borrowed(out) : blank(s);
+    to = y ? address(y.get(), failed) : 0;
+    if (!y || failed || !well(s.on_card(from, to, false)))
+      return false;
+    at = std::move(y);
+    from = to;
+    return true;
   }
 
   PyObject *together(int64_t from, PyObject *out, bool add) const {
@@ -469,9 +596,31 @@ PyObject *takes(const Plan &plan, PyObject *x) {
   return yes < 0 ? nullptr : PyBool_FromLong(yes);
 }
 
+/// (the address of a `Lines`, that of its `adds`, whether it says what it can write over,
+/// PyTorch's stream now, the address of another, what holds the first two)
+std::unique_ptr<CardLines> card_lines(Tuple item, Py_ssize_t count) {
+  auto made = std::make_unique<CardLines>();
+  if (!PyErr_Occurred())
+    made->at = static_cast<const mrlang_lines_call::Lines *>(item.at<Address>(0).at);
+  if (!PyErr_Occurred())
+    made->adds = static_cast<int64_t *>(item.at<Address>(1).at);
+  if (!PyErr_Occurred())
+    made->asked = item.at<bool>(2);
+  const auto object = [&](Py_ssize_t i) {
+    PyObject *o = PyErr_Occurred() ? nullptr : PyTuple_GetItem(item.items, i);
+    return Ref::borrowed(o);
+  };
+  made->stream = {object(3), object(4)};
+  made->owner = object(5);
+  if (!PyErr_Occurred() && count > mrlang_lines_call::MAX_ARGS)
+    PyErr_Format(PyExc_ValueError, "a line kernel of %zd arguments", count);
+  return PyErr_Occurred() ? nullptr : std::move(made);
+}
+
 /// (function, arguments, where the output's begin, the output's shape, the
 /// function that stands in for a line kernel or 0, whether it is one, the settings of
-/// the line kernel's library or 0)
+/// the line kernel's library or 0, and for a line kernel of a card what `CardLines` is
+/// made of, or None)
 bool add_stage(Plan &plan, Tuple item) {
   void *fn = item.at<Address>(0).at;
   if (PyErr_Occurred())
@@ -515,7 +664,13 @@ bool add_stage(Plan &plan, Tuple item) {
   const int same = PyObject_RichCompareBool(before, s.shape.get(), Py_EQ);
   if (same < 0)
     return false;
-  s.ask(same > 0);
+  s.same = same > 0;
+  s.ask(s.same);
+  PyObject *card = item.size() > 7 ? PyTuple_GetItem(item.items, 7) : Py_None;
+  if (!card)
+    return false;
+  if (card != Py_None && !(s.card = card_lines(From<Tuple>::get(card), count)))
+    return false;
   plan.stages.push_back(std::move(s));
   return true;
 }
@@ -543,8 +698,7 @@ bool add_passes(Plan &plan, Tuple item) {
     if (PyErr_Occurred())
       return false;
     p->ends = reinterpret_cast<void (*)(const void *)>(item.at<Address>(4).at);
-    p->current = object(5);
-    p->other = object(6);
+    p->now = {object(5), object(6)};
     p->room = object(7);
   }
   if (PyErr_Occurred())
