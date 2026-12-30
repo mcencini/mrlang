@@ -1,0 +1,85 @@
+# CPU solver acceptance
+
+This review covers [selection #259](https://github.com/mcencini/mrlang/issues/259)
+and [numerical methods #290](https://github.com/mcencini/mrlang/issues/290).
+Both remain open. Numbers within a milestone follow the original requirements,
+excluding added progress entries. Test names are relative to `src/tests/test_*.py`
+or to the compiler reference suites listed below.
+
+## #259 — Who chooses the algorithm?
+
+| Requirement | Implementation and check | Limit |
+|---|---|---|
+| M0.1 Problem description | `mr.LeastSquares(A, b, damp=d)` represents the squared residual plus d² times squared image norm. Positive damping gives a unique minimizer. See `problem_solve` and [solver semantics](least-squares.md). | No general representation of constraints, priors or nonconvex basins. |
+| M0.2 Equivalence | [Reduction contract](opt-in-problem-selection.md) and `opt_in_algorithm_selection_reference` distinguish the solution from an iteration trace. Check the original normal residual. `least_squares` includes zero damping. | A small residual need not imply small image error. The selector cannot infer a gauge or change damping. |
+| M0.3 Explicit control | The new entry points are opt-in. Explicit CG, proximal steps, user loops and callbacks remain independent. See `cg_steps`, `step_gradients` and `precond`. | Custom algorithms remain the caller's responsibility. |
+| M0.4 Locks | `_precision_solve.py` accepts method, precision, preconditioner, accuracy and memory controls. `problem_jacobi` and `solve_policy` exercise refusal and replay. | No unified lock for every partition, lowering and approximation. |
+| M1.1 Direct blocks | `_least_squares.py` checks regular alias groups, pointwise normals and local Mix. Compare `least_squares_aliases`, `problem_pointwise`, `problem_mix` and [Cartesian timings](cpu-integration.md#cartesian-reconstruction). | Independent solves require actual separation. Coupled regularization is outside this problem class. |
+| M1.2 Elimination | `runtime/varpro.h` eliminates amplitude in a voxelwise fit (`varpro`). The selection reference checks Schur recovery and broken coupling. | The Schur example is a mathematical reference. Spatial encoding can couple amplitudes. |
+| M1.3 Structure | [Shifted reductions](shifted-choice.md), `shifted` and `shifted_fft` check axes, unitary factors and compact weights against the original system. | No general packed-IR reformulation pass. Dense local factors do not authorize a global dense normal. |
+| M2.1 Preconditioning | [Jacobi](jacobi-budget.md) competes with no scaling in `tune_solve`. The private shifted path screens circulant setup. | No joint public search over circulant, coarse and low-rank alternatives. |
+| M2.2 Methods | `_tune_solve.py` compares eligible direct, CG, LSQR and LSMR solves. `tune_toeplitz` checks optional convolution with direct residuals. | No automatic swap of proximal algorithms, nonlinear fits or unrolled steps. |
+| M2.3 Cost | `tune_solve` checks sample coverage, refusal and estimated payback. `problem_grad` checks adjoint budgets. | Empirical CPU trials include setup, optionally a data gradient. They do not predict convergence on new data or account for total device memory. |
+| M3.1 Planning | Inspect trials, rejections, peaks, residuals and selected policy. Compare `least_squares_grad` with `cg_steps` for solution versus trace derivatives. | No single pre-execution recommendation spanning the whole derivative program. |
+| M3.2 Replay | [Versioned JSON](solve-policy.md) and `solve_policy` check pinning across equivalent CPU encodings without timing. `least_squares_policy` covers the separate lower-level tuner. | Fixed sources and CPU context. No bitwise, timing or execution schedule guarantee. |
+| M3.3 Workloads | [Cartesian](cpu-integration.md#cartesian-reconstruction), [temporal SENSE](noncartesian-integration.md) and [nonlinear](echo-integration.md) compare matched targets. | The nonlinear example compares precision policies. It does not establish automatic selection of a joint nonlinear algorithm. |
+
+The shifted checks above cover the CPU direct studies #488, #496, #507,
+#511 and #517 and Fourier guards #537, #542, #552, #556 and #563.
+The setup probes #463, #472, #475 and #482 concern the private shifted path.
+
+## #290 — Which equations can be solved?
+
+| Requirement | Evidence and open scope |
+|---|---|
+| M0.1 Audit | [Solver overview](solvers.md), [null-space audit](nullspace-solver-contract.md), `varpro` and `step_gradients` distinguish square, rectangular and singular problems and finite versus converged derivatives. General indefinite and changing-preconditioner workloads still need evidence. |
+| M0.2 Applicability | [Least squares](least-squares.md) specifies paired products, damping, complex convention, stopping and status. `least_squares_choice` checks admission. A normal alone gives no positive-definiteness guarantee. Flexible preconditioning has no general contract here. |
+| M0.3 Priorities | The conditioning experiment below and the imaging comparisons above show when extra vectors or setup can pay. Broader CPU and device comparisons remain. |
+| M1.1 Rectangular | `runtime/least_squares.h` uses forward and adjoint products for LSQR and LSMR. `least_squares` checks complex128 references and both residuals. Use explicit square-root weights on both data and operator. See the comparison below. No arbitrary constraints. |
+| M1.2 Indefinite and general | No production MINRES or restarted flexible GMRES path established here. Need a motivating system, symmetry or metric checks, stable restart, breakdown and true-residual evidence. |
+| M1.3 Communication | Conditional on #258 profiling. No qualifying pipelined variant or stability comparison established. |
+| M2.1 Gauges | `nullspace_solver_reference` checks compatibility and representative choice. Zero-start rectangular solvers have an exact-arithmetic minimum-norm convention. General declared null spaces and changing gauges are missing. |
+| M2.2 Blocks | `opt_in_algorithm_selection_reference` checks coupled elimination. [Block reference](block-krylov-contract.md) distinguishes batching, shared subspaces and recycling. No general field-split preconditioner. |
+| M2.3 Multilevel | [Mechanics](mechanics-acceptance.md) supplies boundary-aware fine operators. A fine solve still needs validated transfer, smoothing, coarse correction and cost comparison. |
+| M3.1 Execution | Native bounded vectors, `least_squares_grad`, `problem_grad` and `cg_steps` cover selected CPU paths. No general distributed plan or finite LSQR/LSMR differentiation. |
+| M3.2 Diagnostics | `least_squares_choice`, `problem_jacobi` and `solve_policy` cover explicit choices, method, residuals, status, work and refusal. #260 recycling and restart diagnostics remain outside this policy. |
+| M3.3 Imaging evidence | See the imaging comparisons and condition sweep. Indefinite and multilevel MRI comparisons remain missing. |
+
+## Sensitivity to the stopping test
+
+On a one-thread CPU rerun at b8147966, all 18 cases in the command
+below satisfied the independently checked relative normal tolerance
+of 1e-5. At nominal condition 100,000 without damping, relative solution
+errors against the complex128 reference were 0.9697 (CG), 0.9695 (LSQR)
+and 0.9698 (LSMR). At explicit damping 0.01, the respective errors were
+0.00335, 0.00336 and 0.0311. LSMR took 49 products there, versus 61
+in the earlier comparison. Its normal residual of 9.97e-6 narrowly
+passed. Ranking by product count at a common residual tolerance does
+not establish equal reconstruction accuracy. Keep the requested damping
+fixed and check the quantity of interest separately.
+
+## Reproduction and delivery gates
+
+Use the native CPU libraries including low-rank and wavelet modules and a compiler for generated operators.
+From the repository root in Bash run
+
+```bash
+export PYTHONPATH=$PWD:$PWD/src:$PWD/src/tests OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+export CUDA_VISIBLE_DEVICES='' MRLANG_WISDOM=0
+python -m pytest -q src/tests/test_{solve_policy,tune_solve,tune_toeplitz,least_squares*,problem_*,cg_steps,step_gradients,precond,varpro,shifted,shifted_fft}.py -k "not test_the_kernels_of_a_card"
+python -m pytest -q compiler/test/test_{opt_in_algorithm_selection,block_krylov,nullspace_solver}_reference.py
+python src/tests/bench_least_squares.py
+```
+
+- **Algebra and memory.** [Proof inventory](verification-acceptance.md),
+  `AliasFold`, `SolverLastUse`, `SolverOverlay` and [panel proofs](solver-panel-proof.md)
+  cover selected identities and storage assumptions. Full guard correspondence,
+  solver convergence, Schur, gauge and multilevel proofs remain open.
+- **Numerics and locks.** The [condition sweep](least-squares.md#controlled-cpu-comparison)
+  compares counted products, solver bytes and complex128 errors at equal
+  tolerances. Extend external-solver comparisons, new random whole programs,
+  derivative checks, custom prior, RNG and override regressions.
+- **Delivery.** Native recurrences coexist with Python selection. General
+  AOT planning and matched unrestricted and tight-budget measurements of
+  total peak memory, setup and communications on CPU, A40 and multiple
+  devices are outstanding. Solver-array budgets exclude operator scratch.

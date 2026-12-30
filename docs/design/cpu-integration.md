@@ -48,10 +48,17 @@ system. Separate planning measurements from execution measurements.
 
 ## 3. Review each parent issue
 
-- [ ] Match each original requirement to code, a reproducible check and
+- [x] Match each original requirement to code, a reproducible check and
   its supported domain. Keep a partial result scoped to its actual domain.
 - [ ] Identify remaining requirements and document any agreed scope changes.
 - [ ] Close each issue only when its agreed acceptance criteria are met.
+
+The requirement reviews pair implementation and tests with explicit gaps.
+See [solver selection and methods](solver-acceptance.md),
+[precision](precision-acceptance.md), [derivatives](derivative-acceptance.md),
+[mechanics](mechanics-acceptance.md), [verification](verification-acceptance.md)
+and [scheduling](scheduling-acceptance.md). Open requirements keep their
+original scope until the corresponding issue records an agreement.
 
 ## Timing a solver policy
 
@@ -59,6 +66,8 @@ Use `mr.solve` for one acquisition. When many acquisitions share the
 same CPU encoding, `mr.tune_solve` measures complete calls, including
 operator setup, preconditioning, original residual checks and optionally
 the data gradient. No extra calibration occurs on ordinary solves.
+[Save and replay a numerical choice](solve-policy.md) on another fixed
+CPU encoding with the same structure and weights.
 
 ```python
 import mrlang as mr

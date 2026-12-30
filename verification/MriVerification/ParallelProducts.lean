@@ -58,6 +58,14 @@ def sharedRow : Loop :=
    ⟨⟨2, 0, 8, [(2,3), (3,1)]⟩, 48, [.lit 0, .iv 1]⟩⟩
 example : ¬ accepts sharedRow := by decide
 
+def missingRow : Loop :=
+  ⟨[1, 3],
+   [⟨⟨1, 0, 8, [(2,3), (3,1)]⟩, 48, [.iv 0, .iv 1]⟩,
+    ⟨⟨0, 0, 2, [(2,6), (3,2), (2,1)]⟩, 24, [.iv 0, .iv 1, .lit 0]⟩,
+    ⟨⟨0, 0, 2, [(2,6), (3,2), (2,1)]⟩, 24, [.iv 0, .iv 1, .lit 1]⟩],
+   ⟨⟨2, 0, 8, [(2,3), (3,1)]⟩, 48, [.iv 0, .iv 1]⟩⟩
+example : ¬ accepts missingRow := by decide
+
 -- Redirect the output to the input's storage and shorten an allocation.
 example : ¬ accepts { pairBF16 with store :=
   { pairBF16.store with view := { pairBF16.store.view with storage := 1 } } } := by
