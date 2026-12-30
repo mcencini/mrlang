@@ -739,8 +739,10 @@ def _diagnostic_norm(x: torch.Tensor) -> float:
     if math.isnan(found) or 1e-18 <= found < math.inf:
         return found
     return math.hypot(
-        *(float(torch.linalg.vector_norm(p, dtype=torch.float64))
-          for p in x.split(1 << 18))
+        *(
+            float(torch.linalg.vector_norm(p, dtype=torch.float64))
+            for p in x.split(1 << 18)
+        )
     )
 
 
