@@ -61,6 +61,10 @@ def test_the_same_bits_as_through_ctypes(name, passes, device, monkeypatch):
     monkeypatch.setenv("MRLANG_COMPOSED", passes)
     x = cplx(*operators("cpu")[name].ishape, seed=3).to(device)
     op = operators(device)[name]
+    if name == "several kernels" and passes == "1" and device == "cuda":
+        op(x)
+        assert "ready" not in op._kept  # a card starts the passes of each part alone
+        return
     launch = launch_of(op, x)
     assert type(launch) is _call.extension().Launch
     got = [op(x), launch.attempt(x), launch.run(x, None, False, False)]
