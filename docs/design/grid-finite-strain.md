@@ -234,3 +234,52 @@ manufactured root check local derivatives. Displacements, reactions,
 joint gradients and Hessian products agreed within 3e−13 maximum absolute
 error on this case. The tests also check translation driven solely by
 moving anchors, shared support motion at extreme rates and overflow.
+
+## Implicit compressible neo-Hookean equilibrium
+
+The internal CPU function `neo_hookean_equilibrium` in
+`mrlang._stvk_equilibrium` uses the existing log-J energy, first Piola
+stress and directional tangent. It shares the full Newton iteration,
+residual checks, spring and reaction conventions and local implicit
+derivative rule above. Supply scalar or spatial nonnegative finite Lamé
+parameters in the same precision as the real displacement. For example,
+
+```python
+from mrlang._stvk_equilibrium import neo_hookean_equilibrium
+
+u, reaction = neo_hookean_equilibrium(
+    grid, load, lam, mu, shift=shift, iters=6, cg_iters=30, tol=1e-10,
+    prescribed=fixed, values=values, springs=(rate, anchor),
+    return_reaction=True,
+)
+```
+
+This tolerance is for FP64. The prescribed lift with zero free motion
+and every Newton iterate must have positive determinant at all sites.
+There is no eigenstrain argument. An invalid full step stops the solve.
+
+For deformation gradient F, determinant J and variation H, set
+B = F⁻¹H. The local second variation is
+
+    μ ‖H‖² + λ tr(B)² + (μ − λ log J) tr(B²).
+
+The absolute value of tr(B²) is bounded by the squared Frobenius norm
+of B, hence by ‖H‖² divided by the square of the smallest singular value
+of F. This gives a sufficient stability test even for coupled directions.
+Take the maximum over sites of
+
+    b = max(0, |λ log J − μ| / σ_min(F)² − μ).
+
+At every iterate require the shift to exceed b times the sum of 4/h²
+over active axes. Compute the singular values in FP64, subtract 32 field
+epsilons times the largest local singular value from the smallest and
+reject a nonpositive result. Add the same relative margin times
+μ + |λ log J| to the numerator. The check is conservative and numerical.
+It ignores extra stiffness from springs and can reject a stable solution.
+
+`src/tests/test_neo_equilibrium.py` compares displacements, support forces
+and joint derivatives through second order against a dense energy with
+explicit 2D differences and determinant. The test varies load, both
+moduli, shift, spacing, prescribed motion and spring fields. It also checks
+rejection of inverted states, insufficient stability at an exact root
+and an adjoint solve that misses its residual target.
