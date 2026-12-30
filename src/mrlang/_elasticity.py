@@ -11,15 +11,23 @@ from ._vector_differences import GridDifferences
 
 
 def elasticity(
-    grid: GridDifferences, u: torch.Tensor, lam: torch.Tensor, mu: torch.Tensor
+    grid: GridDifferences,
+    u: torch.Tensor,
+    lam: torch.Tensor,
+    mu: torch.Tensor,
+    *,
+    eigenstrain: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return summed strain energy and the positive-sign stiffness action.
+    """Return summed strain energy and its displacement gradient.
 
     Displacement channels follow grid.axes. Each real Lamé parameter is
     scalar or grid-shaped. The discrete inner product gives each site unit
-    weight. Material stability is up to the caller.
+    weight. Material stability is up to the caller. Optional stress-free
+    eigenstrain has the packed strain shape and displacement dtype.
     """
-    strain, stress = _isotropic_stress(grid, u, lam, mu)
+    _lame(u, lam, mu)
+    strain = _elastic_strain(grid, u, eigenstrain)
+    stress = _isotropic_law(grid, strain, lam, mu)
     energy = 0.5 * (strain.conj() * stress).real.sum()
     return energy, grid.symmetric_gradient(stress, adjoint=True)
 
@@ -38,10 +46,28 @@ def _lame(u, lam, mu):
             raise ValueError("Lamé parameters must be scalar or grid-shaped")
 
 
-def _isotropic_stress(grid, u, lam, mu):
-    _lame(u, lam, mu)
-    strain = grid.symmetric_gradient(u)
-    return strain, _isotropic_law(grid, strain, lam, mu)
+def _check_eigenstrain(grid, field, eigenstrain):
+    from ._differences import _AllValid
+
+    if (
+        not isinstance(eigenstrain, torch.Tensor)
+        or eigenstrain.device != field.device
+        or eigenstrain.dtype != field.dtype
+        or eigenstrain.layout != torch.strided
+        or eigenstrain.shape != (len(grid.pairs), *field.shape[1:])
+    ):
+        raise TypeError(
+            "expected a packed eigenstrain matching the field dtype and device"
+        )
+    if not bool(_AllValid.apply(torch.isfinite(eigenstrain))):
+        raise ValueError("need finite eigenstrain")
+
+
+def _elastic_strain(grid, u, eigenstrain):
+    if eigenstrain is None:
+        return grid.symmetric_gradient(u)
+    _check_eigenstrain(grid, u, eigenstrain)
+    return grid.symmetric_gradient(u) - eigenstrain
 
 
 def _isotropic_law(grid, strain, lam, mu):
@@ -54,15 +80,20 @@ def _isotropic_law(grid, strain, lam, mu):
 
 
 def anisotropic(
-    grid: GridDifferences, u: torch.Tensor, stiffness: torch.Tensor
+    grid: GridDifferences,
+    u: torch.Tensor,
+    stiffness: torch.Tensor,
+    *,
+    eigenstrain: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Summed strain energy and stiffness action for a symmetric material.
+    """Summed strain energy and displacement gradient for a symmetric material.
 
     Supply the real upper triangle of the stiffness matrix in row order,
     shared or per grid site. Both matrix axes follow the symmetric gradient
     channels, including sqrt(2) shear scaling. No positivity is assumed.
+    The optional stress-free strain uses the same convention as elasticity.
     """
-    strain, sigma = _stress(grid, u, stiffness)
+    strain, sigma = _stress(grid, u, stiffness, eigenstrain)
     energy = 0.5 * (strain.conj() * sigma).real.sum()
     return energy, grid.symmetric_gradient(sigma, adjoint=True)
 
@@ -82,9 +113,9 @@ def _material(grid, u, stiffness):
     return n
 
 
-def _stress(grid, u, stiffness):
+def _stress(grid, u, stiffness, eigenstrain=None):
     _material(grid, u, stiffness)
-    strain = grid.symmetric_gradient(u)
+    strain = _elastic_strain(grid, u, eigenstrain)
     return strain, _anisotropic_law(grid, strain, stiffness)
 
 
@@ -307,16 +338,7 @@ def _equilibrium(
     rhs, coefficients, action = load, material, elastic
     lift_force = None
     if eigenstrain is not None:
-        if (
-            not isinstance(eigenstrain, torch.Tensor)
-            or eigenstrain.device != load.device
-            or eigenstrain.dtype != load.dtype
-            or eigenstrain.layout != torch.strided
-            or eigenstrain.shape != (len(grid.pairs), *load.shape[1:])
-        ):
-            raise TypeError("expected a packed complex64 CPU eigenstrain field")
-        if not bool(_AllValid.apply(torch.isfinite(eigenstrain))):
-            raise ValueError("need finite eigenstrain")
+        _check_eigenstrain(grid, load, eigenstrain)
         if prescribed is None:
             rhs = rhs + internal(grid, eigenstrain, *material)
         else:

@@ -254,6 +254,29 @@ positions passed to `torch.func.grad`.
 
 ## Spatial stress-free strain
 
+Both energy helpers accept `eigenstrain=rest` with the displacement
+dtype and device and the packed shape of E u. For example,
+
+```python
+energy, internal = elasticity(grid, u, lam, mu, eigenstrain=rest)
+```
+
+With elastic strain ε = E u − rest and stress σ = C ε, the returned
+energy is ½ Re ⟨ε, σ⟩. Its displacement gradient is the internal force
+Eᴴ σ, and its derivative in the stress-free strain is −σ. The force
+is affine in displacement for fixed nonzero eigenstrain. Its linear
+part remains Eᴴ C E. Energy evaluation excludes applied loads, shifts,
+springs and prescribed constraints.
+
+The energy tests use independent full-matrix strains and dense channel
+contractions on 3D real and complex fields. They check forces and joint
+Hessian-vector products in displacement, stress-free strain, material and
+spacing. At the constrained equilibrium without springs, a separate
+check compares the internal force plus shift force minus applied load to
+the support reaction.
+
+### Equilibrium with stress-free strain
+
 For either implicit equilibrium model, pass `eigenstrain=rest` to
 prescribe a trainable strain field at which stress vanishes. Use
 finite complex64 CPU values in the packed symmetric-gradient shape
