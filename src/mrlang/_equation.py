@@ -187,6 +187,25 @@ class Taken:
         return self._held[device]
 
 
+def _exact_rows(rows: torch.Tensor) -> torch.Tensor:
+    """Keep widened singles as singles only if every double bit comes back."""
+    narrow = rows.float()
+    # Limit verification scratch even for a large dictionary. A later layout
+    # may be prepared with denormal flushing enabled, so keep subnormals wide.
+    count = max(1, (1 << 16) // max(1, rows.shape[1]))
+    for first in range(0, len(rows), count):
+        part = slice(first, first + count)
+        small = narrow[part]
+        if not torch.equal(
+            small.double().view(torch.int64), rows[part].view(torch.int64)
+        ):
+            return rows
+        magnitude = small.view(torch.int32) & 0x7FFFFFFF
+        if ((magnitude > 0) & (magnitude < 0x800000)).any():
+            return rows
+    return narrow
+
+
 class Nearest:
     """``i = argmax(|x @ rows.mH|)``: NEAREST in runtime/formula.h, for real ``x`` or
     ``paired``, a complex one.  ``double``: scored so, of numbers of the images."""
@@ -217,12 +236,22 @@ class Nearest:
         key = device, together
         if key not in self._held:
             lib = formula_library("cpu")
-            rows, how = self.rows.contiguous(), (*self.rows.shape, 1 + self.complex)
+            # The cone builder always consumes doubles, for either scoring type.
+            rows = self.rows.contiguous().double()
+            how = (*self.rows.shape, 1 + self.complex)
             how += together, self.double
             dtype = torch.float64 if self.double else torch.float32
             made = torch.empty(lib.mrlang_cpu_formula_cones_size(*how), dtype=dtype)
             given = rows.data_ptr(), *how, made.data_ptr()
             cones = lib.mrlang_cpu_formula_cones(*given)
+            if not self.double and not self._held:
+                try:
+                    kept = _exact_rows(rows)
+                    if kept.dtype == torch.float32:
+                        self.rows = kept
+                except torch.OutOfMemoryError:
+                    # Optional retention must not invalidate an already built table.
+                    pass
             self._held[key] = made.to(device), cones
         made, cones = self._held[key]
         return made, self.whole if cones else 1
