@@ -1593,6 +1593,8 @@ def test_covariance_of_lazy_conjugate_outputs(device, way, space):
     want = covariance(lambda y: program(y).resolve_conj(), noise, **how)
     torch.testing.assert_close(got.maps, want.maps)
     torch.testing.assert_close(got.value[0], want.value[0])
-    torch.testing.assert_close(torch.tensor(got.linearity), torch.tensor(want.linearity))
+    torch.testing.assert_close(
+        torch.tensor(got.linearity), torch.tensor(want.linearity)
+    )
     if way == "gradients":
         torch.testing.assert_close(got.maps, torch.full_like(got.maps, 0.04))
