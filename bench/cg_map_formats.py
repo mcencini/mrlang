@@ -2,6 +2,7 @@
 
 import json
 import math
+import sys
 from functools import partial
 
 import torch
@@ -19,6 +20,25 @@ FORMATS = {
 }
 
 
+def three_bytes(pairs):
+    """E8M15 components, round nearest with ties to even."""
+    if sys.byteorder != "little":
+        raise ValueError("three-byte maps require little endian")
+    if not torch.isfinite(pairs).all():
+        raise ValueError("nonfinite maps")
+    bits = pairs.view(torch.int32)
+    rounded = (bits + 127 + ((bits >> 8) & 1)) & -256
+    if not torch.isfinite(rounded.view(torch.float32)).all():
+        raise ValueError("unrepresentable map")
+    return rounded.view(torch.uint8).view(*pairs.shape, 4)[..., 1:].contiguous()
+
+
+def decode_three(codes, dest):
+    raw = dest.view(torch.uint8).view(*dest.shape, 4)
+    raw[..., 0].zero_()
+    raw[..., 1:].copy_(codes)
+
+
 def layout(shape, storage, *, reuse=False):
     """Retained map bytes and the reusable one-coil decode buffer."""
     coils, h, w = shape
@@ -30,8 +50,10 @@ def layout(shape, storage, *, reuse=False):
     width = 16 if storage == "int8x16" else 2 * sites
     if 2 * sites % width:
         raise ValueError("incomplete scale block")
-    dtype = FORMATS[storage]
     components = 2 * math.prod(shape)
+    if storage == "three":
+        return components * 3 + sites + 4 * 8, 0 if reuse else 8 * sites
+    dtype = FORMATS[storage]
     scales = components // width * 4 if dtype == torch.int8 else 0
     return components * dtype.itemsize + scales + sites + 4 * 8, (
         0 if reuse else 8 * sites
@@ -56,13 +78,15 @@ class Packed:
             raise ValueError("need fixed complex64 CPU coils and a binary grid")
         self.mask = mask
         pairs = torch.view_as_real(maps)
-        dtype = FORMATS[storage]
+        dtype = torch.uint8 if storage == "three" else FORMATS[storage]
         width = 16 if storage == "int8x16" else pairs[0].numel()
         self.payload, decode = layout(maps.shape, storage, reuse=reuse)
         if self.payload + decode > budget:
             raise MemoryError("map, metadata and decode budget exceeded")
         self.scales = None
-        if dtype == torch.int8:
+        if dtype == torch.uint8:
+            self.codes = three_bytes(pairs)
+        elif dtype == torch.int8:
             codes, scales = pack(pairs, width)
             self.codes = codes.view_as(pairs)
             self.scales = scales
@@ -84,14 +108,21 @@ class Packed:
             ):
                 raise ValueError("need a contiguous complex64 coil workspace")
             buffer = torch.view_as_real(scratch)
-        buffer.copy_(self.codes[i])
+        if self.codes.dtype == torch.uint8:
+            decode_three(self.codes[i], buffer)
+        else:
+            buffer.copy_(self.codes[i])
         if self.scales is not None:
             buffer.view(self.scales.shape[1], -1).mul_(self.scales[i])
         return torch.view_as_complex(buffer)
 
     def metadata(self, maps):
         # Full temporary allowed only at pack time. Check actual retained storage.
-        decoded = self.codes.float()
+        if self.codes.dtype == torch.uint8:
+            decoded = torch.empty_like(torch.view_as_real(maps))
+            decode_three(self.codes, decoded)
+        else:
+            decoded = self.codes.float()
         if self.scales is not None:
             decoded.view(*self.scales.shape[:2], -1).mul_(self.scales)
         meta = envelope(maps, decoded)

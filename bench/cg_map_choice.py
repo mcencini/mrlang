@@ -14,9 +14,12 @@ from bench.cg_refinement import inputs, problem
 from bench.toeplitz_guard import relative_bound
 
 
-def order(shape, budget, *, reuse=False):
+def order(shape, budget, *, reuse=False, three=False):
     options = []
-    for name in ("int8", "int8x16", "fp16", "bf16", "fp32"):
+    names = ["int8", "int8x16", "fp16", "bf16", "fp32"]
+    if three:
+        names.append("three")
+    for name in names:
         try:
             cost = sum(layout(shape, name, reuse=reuse))
         except ValueError:
@@ -129,7 +132,9 @@ def attempt(factory, shape, shift, cost, name, live, *, tolerance=None, reuse=Fa
 
 
 @torch.no_grad()
-def choose(factory, shape, shift, budget, tolerance, *, prune=False, reuse=False):
+def choose(
+    factory, shape, shift, budget, tolerance, *, prune=False, reuse=False, three=False
+):
     """Regenerate the identical fixture on demand, retaining one operator."""
     if not (
         math.isfinite(shift)
@@ -141,7 +146,7 @@ def choose(factory, shape, shift, budget, tolerance, *, prune=False, reuse=False
     ):
         raise ValueError("need positive shift, fractional tolerance and byte budget")
     history = []
-    for cost, name in order(shape, budget, reuse=reuse):
+    for cost, name in order(shape, budget, reuse=reuse, three=three):
         start = perf_counter_ns()
         live = []
         options = dict(tolerance=tolerance) if prune else {}
@@ -163,7 +168,7 @@ def choose(factory, shape, shift, budget, tolerance, *, prune=False, reuse=False
     return None, history
 
 
-def study(seed, rate, shift, *, prune=False, reuse=False):
+def study(seed, rate, shift, *, prune=False, reuse=False, three=False):
     from mrlang import _runtime
 
     if _runtime.solver_library("cpu") is None:
@@ -173,12 +178,27 @@ def study(seed, rate, shift, *, prune=False, reuse=False):
         return inputs(seed, rate)
 
     outcomes = []
-    for budget, tolerance in ((4400, 0.05), (4896, 0.03), (6432, 0.01), (8192, 0.01)):
-        if reuse and budget < 8192:
-            budget -= 16 * 16 * 8
+    if three:
+        budgets = [(sum(layout((4, 16, 16), "three", reuse=reuse)), 0.01)]
+    else:
+        coil = 16 * 16 * 8 if reuse else 0
+        budgets = [
+            (4400 - coil, 0.05),
+            (4896 - coil, 0.03),
+            (6432 - coil, 0.01),
+            (8192, 0.01),
+        ]
+    for budget, tolerance in budgets:
         start = perf_counter_ns()
         x, history = choose(
-            factory, (4, 16, 16), shift, budget, tolerance, prune=prune, reuse=reuse
+            factory,
+            (4, 16, 16),
+            shift,
+            budget,
+            tolerance,
+            prune=prune,
+            reuse=reuse,
+            three=three,
         )
         elapsed = (perf_counter_ns() - start) / 1e6
         outcomes.append(
