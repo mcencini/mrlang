@@ -1,0 +1,55 @@
+05:15:46, load 2.29
+others on the card at the start: 0
+main 016b63a9 with 684 at eaa50977 and 686 at 4fa14a48 (solvers at 3097254e), tree 45bf29c2
+c00-17
+  plain 1.277 1.278 1.278  kernels
+  look  1.281 1.280 1.279  kernels
+  two   1.279 1.278 1.279  kernels
+  both  1.281 1.280 1.280  kernels
+  plain 1.231 1.236 1.235  short: 3d 4*[<line0(1|0) line2 line1 pick(0|2)] / launches 4
+  look  1.270 1.271 1.271  short: 3d 4*[<line0(1|0) line2 line1 pick(0|2)] / launches 4
+  two   1.236 1.235 1.235  short: 3d 4*[<line0(1|0) line2 line1 pick(0|2)] / launches 4
+  both  1.278 1.266 1.271  short: 3d 4*[<line0(1|0) line2 line1 pick(0|2)] / launches 4
+  plain 1.126 1.125 1.125  short: 3d 4*[<line0(1|0) line2 line1 read(0|2)] / launches 4
+  look  1.271 1.269 1.273  short: 3d 4*[<line0(1|0) line2 line1 read(0|2)] / launches 4
+  two   1.125 1.126 1.125  short: 3d 4*[<line0(1|0) line2 line1 read(0|2)] / launches 4
+  both  1.272 1.269 1.269  short: 3d 4*[<line0(1|0) line2 line1 read(0|2)] / launches 4
+  plain 1.352 1.351 1.351  short: 3d 4*[pick(1|0) line0 line2 line1 pick(0|2)] / launches 4
+  look  1.356 1.355 1.355  short: 3d 4*[pick(1|0) line0 line2 line1 pick(0|2)] / launches 4
+  two   1.351 1.352 1.351  short: 3d 4*[pick(1|0) line0 line2 line1 pick(0|2)] / launches 4
+  both  1.357 1.353 1.354  short: 3d 4*[pick(1|0) line0 line2 line1 pick(0|2)] / launches 4
+c00-42
+  plain 0.225 0.226 0.225  kernels
+  look  0.294 0.266 0.266  kernels
+  two   0.226 0.226 0.225  kernels
+  both  0.286 0.266 0.266  kernels
+  plain 0.262 0.262 0.262  given: 2d 128*[line1(1|0) pick(0|1)] / launches 128
+  look  0.301 0.308 0.298  given: 2d 128*[line1(1|0) pick(0|1)] / launches 128
+  two   0.262 0.262 0.262  given: 2d 128*[line1(1|0) pick(0|1)] / launches 128
+  both  0.310 0.297 0.297  given: 2d 128*[line1(1|0) pick(0|1)] / launches 128
+  plain 0.411 0.407 0.413  given: 2d 128*[line1>(1|1)] / launches 128
+  look  0.469 0.442 0.441  given: 2d 128*[line1>(1|1)] / launches 128
+  two   0.407 0.412 0.412  given: 2d 128*[line1>(1|1)] / launches 128
+  both  0.475 0.441 0.441  given: 2d 128*[line1>(1|1)] / launches 128
+  plain 0.755 0.745 0.754  given: 2d 128*[line1>(1|1)] / launches 64
+  look  0.764 0.757 0.756  given: 2d 128*[line1>(1|1)] / launches 64
+  two   0.746 0.754 0.753  given: 2d 128*[line1>(1|1)] / launches 64
+  both  0.759 0.759 0.754  given: 2d 128*[line1>(1|1)] / launches 64
+  plain 0.247 0.248 0.247  given: 2d 128*[line1(1|0) read(0|1)] / launches 128
+  look  0.292 0.264 0.264  given: 2d 128*[line1(1|0) read(0|1)] / launches 128
+  two   0.248 0.247 0.247  given: 2d 128*[line1(1|0) read(0|1)] / launches 128
+  both  0.288 0.263 0.263  given: 2d 128*[line1(1|0) read(0|1)] / launches 128
+c00-52
+  plain 0.073 0.073 0.073  kernels
+  look  0.085 0.086 0.084  kernels
+  two   0.073 0.073 0.073  kernels
+  both  0.085 0.082 0.090  kernels
+  plain 0.084 0.083 0.084  2d 4*[line1(1|0) round2 line1(0|1)] / launches 4
+  look  0.098 0.099 0.098  2d 4*[line1(1|0) round2 line1(0|1)] / launches 4
+  two   0.083 0.084 0.084  2d 4*[line1(1|0) round2 line1(0|1)] / launches 4
+  both  0.097 0.100 0.104  2d 4*[line1(1|0) round2 line1(0|1)] / launches 4
+  plain 0.134 0.134 0.134  2d 4*[line1(1|0) line2 line2(1|0) line1(0|1)] / launches 2
+  look  0.156 0.156 0.152  2d 4*[line1(1|0) line2 line2(1|0) line1(0|1)] / launches 2
+  two   0.127 0.128 0.128  2d 4*[line1(1|0) line2 line2(1|0) line1(0|1)] / launches 2
+  both  0.149 0.148 0.164  2d 4*[line1(1|0) line2 line2(1|0) line1(0|1)] / launches 2
+end 05:18:30

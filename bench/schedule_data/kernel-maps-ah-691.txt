@@ -1,0 +1,22 @@
+c00-47 and c01-47 (192, 4 and 8 coils, maps from kernels, AH) on main a98c476f with a3903e60 of PR 691 alone, 8 cold starts each,
+the repaired runner.  ms: the ordinary call; trial: the last entry of the wisdom file before the end of the first call, ms: one coil with its sum;
+'plain' is the library's transform, 'lines' the line kernels.
+
+c00-47   5.206 ms  by hand   5.213  peak 115.6 MiB  lines  card   4868 us in 24  error 0e+00  trial -
+c01-47  10.071 ms  by hand  10.081  peak 115.6 MiB  lines  card   9730 us in 48  error 0e+00  trial -
+c01-47  10.070 ms  by hand  10.077  peak 115.6 MiB  lines  card   9710 us in 48  error 0e+00  trial -
+c00-47   5.210 ms  by hand   5.213  peak 115.6 MiB  lines  card   4856 us in 24  error 0e+00  trial -
+c00-47   5.211 ms  by hand   5.211  peak 115.6 MiB  lines  card   4859 us in 24  error 0e+00  trial -
+c01-47  10.074 ms  by hand  10.086  peak 115.6 MiB  lines  card   9722 us in 48  error 0e+00  trial ('{"lines": 1.0463, "plain": 1.5199}', 'lines')
+c01-47  10.073 ms  by hand  10.080  peak 115.6 MiB  lines  card   9715 us in 48  error 0e+00  trial ('{"lines": 1.047, "plain": 1.5195}', 'lines')
+c00-47   5.204 ms  by hand   5.213  peak 115.6 MiB  lines  card   4870 us in 24  error 0e+00  trial ('{"lines": 1.0485, "plain": 1.5211}', 'lines')
+c00-47   5.211 ms  by hand   5.221  peak 115.6 MiB  lines  card   4854 us in 24  error 0e+00  trial -
+c01-47  10.060 ms  by hand  10.070  peak 115.6 MiB  lines  card   9716 us in 48  error 0e+00  trial -
+c01-47  10.065 ms  by hand  10.076  peak 115.6 MiB  lines  card   9727 us in 48  error 0e+00  trial -
+c00-47   5.215 ms  by hand   5.217  peak 115.6 MiB  lines  card   4866 us in 24  error 0e+00  trial -
+c00-47   5.205 ms  by hand   5.212  peak 125.6 MiB  lines  card   4861 us in 24  error 0e+00  trial -
+c01-47  10.074 ms  by hand  10.079  peak 115.6 MiB  lines  card   9721 us in 48  error 0e+00  trial ('{"lines": 1.0458, "plain": 1.5184}', 'lines')
+c01-47  10.071 ms  by hand  10.084  peak 115.6 MiB  lines  card   9733 us in 48  error 0e+00  trial -
+c00-47   5.098 ms  by hand   5.100  peak 115.6 MiB  lines  card   4750 us in 24  error 0e+00  trial -
+
+All 30 entries of the wisdom files that were caught, first calls and later ones: lines 1.0206 to 1.0913 ms, plain 1.5179 to 1.5245; picked {'lines'}
