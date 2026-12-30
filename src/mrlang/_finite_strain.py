@@ -7,7 +7,7 @@ import math
 import torch
 
 from ._differences import _AllValid
-from ._elasticity import _check_eigenstrain
+from ._elasticity import _anisotropic_law, _check_eigenstrain, _lame, _material
 from ._vector_differences import GridDifferences
 
 
@@ -28,16 +28,64 @@ def stvk(
     This polynomial model allows inverted elements.
     """
 
+    _lame(u, lam, mu)
+
+    def material(e, eye):
+        trace = e.diagonal(dim1=-2, dim2=-1).sum(-1)
+        return (lam * trace)[..., None, None] * eye + 2 * mu[..., None, None] * e
+
+    return _green(grid, u, material, direction, eigenstrain)
+
+
+def anisotropic_stvk(
+    grid: GridDifferences,
+    u: torch.Tensor,
+    stiffness: torch.Tensor,
+    *,
+    direction: torch.Tensor | None = None,
+    eigenstrain: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """St Venant–Kirchhoff energy, force and optional tangent for a symmetric law.
+
+    The upper triangle of the shared or sitewise stiffness follows the
+    same packed strain convention as small-strain anisotropic elasticity.
+    Components are in the reference frame. Stability is up to the caller.
+    """
+    _material(grid, u, stiffness)
+
+    def material(e, _eye):
+        packed = torch.stack(
+            [
+                e[..., i, j] if i == j else (e[..., i, j] + e[..., j, i]) / math.sqrt(2)
+                for i, j in grid.pairs
+            ]
+        )
+        return _unpack(grid, _anisotropic_law(grid, packed, stiffness))
+
+    return _green(grid, u, material, direction, eigenstrain)
+
+
+def _green(grid, u, material, direction, eigenstrain):
+    if eigenstrain is not None:
+        _check_eigenstrain(grid, u, eigenstrain)
+
     def law(g, df, eye):
         # Adding a tiny extension to the identity first can erase it.
         strain = (g + g.mT + g.mT @ g) / 2
         if eigenstrain is not None:
             strain = strain - _unpack(grid, eigenstrain)
-        return _stvk(eye + g, df, lam, mu, eye, strain)
+        f = eye + g
+        stress = material(strain, eye)
+        energy = (strain * stress).sum() / 2
+        tangent = None
+        if df is not None:
+            cross = f.mT @ df
+            de = (cross + cross.mT) / 2
+            # Both geometric and material contributions to the first Piola stress.
+            tangent = df @ stress + f @ material(de, eye)
+        return energy, f @ stress, tangent
 
-    if eigenstrain is not None:
-        _check_eigenstrain(grid, u, eigenstrain)
-    return _apply(grid, u, lam, mu, direction, law)
+    return _apply(grid, u, direction, law)
 
 
 def _unpack(grid, packed):
@@ -64,21 +112,18 @@ def neo_hookean(
     boundary sites and sites with zero moduli.
     """
 
+    _lame(u, lam, mu)
+
     def law(g, df, eye):
         return _neo_hookean(eye + g, df, lam, mu, eye)
 
-    return _apply(grid, u, lam, mu, direction, law)
+    return _apply(grid, u, direction, law)
 
 
-def _apply(grid, u, lam, mu, direction, law):
+def _apply(grid, u, direction, law):
     if u.dtype not in (torch.float32, torch.float64):
         raise TypeError("displacement must be real f32 or f64")
     grid._check(u, len(grid.axes))
-    for c in (lam, mu):
-        if c.device != u.device or c.layout != torch.strided or c.dtype != u.dtype:
-            raise TypeError("Lamé parameters must match displacement dtype and device")
-        if c.ndim and c.shape != u.shape[1:]:
-            raise ValueError("Lamé parameters must be scalar or grid-shaped")
     if direction is not None and (
         direction.shape != u.shape
         or direction.dtype != u.dtype
@@ -101,22 +146,6 @@ def _apply(grid, u, lam, mu, direction, law):
     df = None if direction is None else jac(direction)
     energy, stress, tangent = law(g, df, eye)
     return energy, pull(stress), None if tangent is None else pull(tangent)
-
-
-def _stvk(f, df, lam, mu, eye, strain):
-    def material(e):
-        trace = e.diagonal(dim1=-2, dim2=-1).sum(-1)
-        return (lam * trace)[..., None, None] * eye + 2 * mu[..., None, None] * e
-
-    stress = material(strain)
-    energy = (strain * stress).sum() / 2
-    tangent = None
-    if df is not None:
-        cross = f.mT @ df
-        de = (cross + cross.mT) / 2
-        # Both geometric and material contributions to the first Piola stress.
-        tangent = df @ stress + f @ material(de)
-    return energy, f @ stress, tangent
 
 
 def _neo_hookean(f, df, lam, mu, eye):

@@ -92,3 +92,23 @@ geometric part of the tangent. The energy gradient in rest is minus
 the packed second Piola stress. The model uses an additive Green strain
 offset and makes no assumption that a compatible deformation exists.
 The neo-Hookean model remains unchanged.
+
+## Anisotropic stiffness in the reference configuration
+
+Use `anisotropic_stvk(grid, u, stiffness, direction=v, eigenstrain=rest)`
+for a symmetric linear map from elastic Green strain to second Piola
+stress. Both optional arguments have the same meaning as in `stvk`.
+As in [small-strain elasticity](grid-elasticity.md), pack the strain
+diagonal first, then the strict upper triangle in row order multiplied
+by √2. The stiffness stores the upper triangle of the matrix acting on
+these channels, including its diagonal. Six coefficients specify a 2D
+material and 21 specify a 3D material. Supply one such vector or a
+vector per site, with the coefficient axis first.
+
+For example, `[7, 3, 0, 7, 0, 4]` gives the 2D isotropic law with λ = 3
+and μ = 2. At zero displacement without eigenstrain the tangent reduces
+to the small-strain operator. With prestress the geometric term HS
+remains. The implementation contracts the packed coefficients directly.
+No global stiffness matrix is assembled. This internal CPU helper does
+not check material positivity, prevent inverted elements or solve for
+a stable equilibrium.
