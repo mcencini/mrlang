@@ -4,6 +4,7 @@ One process per case/backend/operator. CPU or CUDA. This is a development
 diagnostic, not the held-out #412 schedule evaluator. It never generates or
 draws held-out cases. Run explicitly chosen cases on an available device.
 """
+
 import argparse
 import hashlib
 import json
@@ -28,7 +29,9 @@ def build(args):
     basis = None
     if k:
         basis = torch.linalg.qr(torch.randn(t, k, dtype=dtype, generator=g)).Q
-    mask = (torch.rand(*((t,) + shape if k else shape), generator=g) < args.keep).float()
+    mask = (
+        torch.rand(*((t,) + shape if k else shape), generator=g) < args.keep
+    ).float()
     x = torch.randn(*((k,) + shape if k else shape), dtype=dtype, generator=g)
     y = torch.randn(c, *((t,) + shape if k else shape), dtype=dtype, generator=g)
     return maps, mask, basis, x, y, dev
@@ -81,13 +84,18 @@ def native(maps, mask, basis, x, composed):
 
     if composed:
         return (A, A.H, A.N), A
-    return (by_factors, lambda y: by_factors(y, True), lambda x: by_factors(by_factors(x), True)), A
+    return (
+        by_factors,
+        lambda y: by_factors(y, True),
+        lambda x: by_factors(by_factors(x), True),
+    ), A
 
 
 def peak_rss():
     """Process lifetime high-water RSS (Linux/macOS); not allocator peak."""
     try:
         import resource
+
         raw = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
         return int(raw if platform.system() == "Darwin" else raw * 1024)
     except ImportError:
@@ -101,18 +109,28 @@ def measure(args):
         "revision": args.revision,
         "scope": "development",
         "configuration": {
-            "shape": args.shape, "coils": args.coils, "rank": args.rank,
-            "frames": args.frames, "keep": args.keep, "seed": args.seed,
-            "precision": "complex64", "operator": args.operator,
-            "device": args.device, "torch": torch.__version__,
-            "warmup": args.warmup, "repeats": args.repeats, "rtol": args.rtol,
+            "shape": args.shape,
+            "coils": args.coils,
+            "rank": args.rank,
+            "frames": args.frames,
+            "keep": args.keep,
+            "seed": args.seed,
+            "precision": "complex64",
+            "operator": args.operator,
+            "device": args.device,
+            "torch": torch.__version__,
+            "warmup": args.warmup,
+            "repeats": args.repeats,
+            "rtol": args.rtol,
         },
         "backend": args.backend,
     }
     try:
         maps, mask, basis, x, y, dev = build(args)
         row["configuration"]["device_name"] = (
-            torch.cuda.get_device_name(dev) if dev.type == "cuda" else platform.processor()
+            torch.cuda.get_device_name(dev)
+            if dev.type == "cuda"
+            else platform.processor()
         )
         row["configuration"]["platform"] = platform.platform()
         # All backends use the same samples. Hash on the host before transfer.
@@ -121,7 +139,11 @@ def measure(args):
             if v is not None:
                 hasher.update(v.contiguous().numpy().tobytes())
         row["input_sha256"] = hasher.hexdigest()
-        sync = (lambda: torch.cuda.synchronize(dev)) if dev.type == "cuda" else lambda: None
+        sync = (
+            (lambda: torch.cuda.synchronize(dev))
+            if dev.type == "cuda"
+            else lambda: None
+        )
         start = time.perf_counter()
         wm = maps.to(dev)
         sm = mask.to(dev)
@@ -154,21 +176,33 @@ def measure(args):
             row["evaluation_ms"] = times
             row["median_ms"] = statistics.median(times)
             row["host_rss_peak_bytes"] = peak_rss()
-            row["host_rss_scope"] = "process lifetime through measured calls: includes host setup, before double reference"
+            row["host_rss_scope"] = (
+                "process lifetime with host setup, before double reference"
+            )
             if dev.type == "cuda":
-                row["device_peak_allocated_bytes"] = int(torch.cuda.max_memory_allocated(dev))
-                row["device_peak_reserved_bytes"] = int(torch.cuda.max_memory_reserved(dev))
-                row["device_memory_scope"] = "PyTorch allocator peak incl. resident data; not driver peak"
+                row["device_peak_allocated_bytes"] = int(
+                    torch.cuda.max_memory_allocated(dev)
+                )
+                row["device_peak_reserved_bytes"] = int(
+                    torch.cuda.max_memory_reserved(dev)
+                )
+                row["device_memory_scope"] = (
+                    "PyTorch allocator peak incl. resident data; not driver peak"
+                )
             # Numerical validation is not part of the measured calls.
             actual = fn(inp).detach().cpu().to(torch.complex128)
         reference_elements = y.numel()
         if reference_elements > args.max_reference_elements:
-            row.update(status="missing", reason="double reference exceeds explicit element cap")
+            row.update(
+                status="missing", reason="double reference exceeds explicit element cap"
+            )
             return row
         ref_input = (y if i == 1 else x).to(torch.complex128)
         reference = eager(
-            maps.to(torch.complex128), mask,
-            None if basis is None else basis.to(torch.complex128), len(args.shape),
+            maps.to(torch.complex128),
+            mask,
+            None if basis is None else basis.to(torch.complex128),
+            len(args.shape),
         )[i](ref_input)
         denom = reference.norm().item()
         if denom == 0:
@@ -184,7 +218,8 @@ def measure(args):
                 row["plan"] = str((A, A.H, A.N)[i].plan(args.device))
                 row["plan_scope"] = (
                     "composed operator; not actual factor-by-factor execution"
-                    if args.backend == "mr-factors" else "composed operator"
+                    if args.backend == "mr-factors"
+                    else "composed operator"
                 )
             except Exception as exc:
                 row["plan_unavailable_reason"] = str(exc)
@@ -204,15 +239,24 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--case", required=True)
     ap.add_argument("--revision", required=True, help="exact source/build revision")
-    ap.add_argument("--backend", choices=["torch", "mr-factors", "mr-composed"], required=True)
-    ap.add_argument("--operator", choices=["forward", "adjoint", "normal"], default="normal")
+    ap.add_argument(
+        "--backend", choices=["torch", "mr-factors", "mr-composed"], required=True
+    )
+    ap.add_argument(
+        "--operator", choices=["forward", "adjoint", "normal"], default="normal"
+    )
     ap.add_argument("--device", default="cpu")
     ap.add_argument("--shape", nargs="+", type=int, required=True)
     ap.add_argument("--coils", type=int, required=True)
     ap.add_argument("--rank", type=int, default=0, help="0=no temporal subspace")
     ap.add_argument("--frames", type=int, default=0)
     ap.add_argument("--keep", type=float, required=True)
-    ap.add_argument("--seed", type=int, required=True, help="explicit development seed; never #412 held-out")
+    ap.add_argument(
+        "--seed",
+        type=int,
+        required=True,
+        help="explicit development seed; never #412 held-out",
+    )
     ap.add_argument("--rtol", type=float, required=True)
     ap.add_argument("--warmup", type=int, default=3)
     ap.add_argument("--repeats", type=int, default=7)
@@ -220,15 +264,24 @@ def main():
     ap.add_argument("--out", type=Path, required=True)
     args = ap.parse_args()
     if (
-        len(args.shape) not in (2, 3) or min(args.shape) < 2 or args.coils < 1
-        or args.rank < 0 or args.frames < args.rank or (args.rank == 0 and args.frames != 0)
-        or not 0 < args.keep <= 1 or args.warmup < 1 or args.repeats < 3
-        or args.rtol <= 0 or args.max_reference_elements < 1
+        len(args.shape) not in (2, 3)
+        or min(args.shape) < 2
+        or args.coils < 1
+        or args.rank < 0
+        or args.frames < args.rank
+        or (args.rank == 0 and args.frames != 0)
+        or not 0 < args.keep <= 1
+        or args.warmup < 1
+        or args.repeats < 3
+        or args.rtol <= 0
+        or args.max_reference_elements < 1
     ):
         ap.error("invalid shape/coil/rank/sampling/timing/tolerance")
     row = measure(args)
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(json.dumps(row, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    args.out.write_text(
+        json.dumps(row, indent=2, allow_nan=False) + "\n", encoding="utf-8"
+    )
     print(row["status"], args.out)
     return int(row["status"] != "ok")
 

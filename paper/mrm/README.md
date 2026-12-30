@@ -105,6 +105,20 @@ For real APULEIO data, confirm the acquisition group structure and raw-to-trajec
 
 `mask_plan.mjs` enables deterministic fixed versus cycled-offset masks on **explicit ordered original readout IDs**. Input JSON: acquisition_id, metadata_sha256, groups [{id, readouts:[{id,index}]}]. The index is the verified eligible undersampling index in each group and the group order is the acquisition-specific order; do not infer them from array shape. It records exact retained counts and effective R, rejects empty groups and signals unequal retained counts. Use R=2,4,6,8 only if physically and temporally valid. Retrospective mask selection cannot establish prospective acceleration. Use actual trajectory-dependent PSF/subspace conditioning at equal retention, ensure transient magnetization history and calibration are appropriate, and measure prospective duration only on scanner with reviewed protocol. Ideal 420/R seconds excludes fixed overhead.
 
+## Producers that have run (30 December 2026)
+
+Each writes its rows, `panels.json` and a finished figure (PDF, PNG) into its own folder; all check their results before they draw. Development runs on 4 cores of a Xeon, main d5961715, none on a card yet.
+
+| Program | Panels | What it does |
+|---|---|---|
+| `ablation.py` | 2B, 2D | One `A^H A x` by seven stages (PyTorch, simplified by hand, operators one by one, fusion only, algebra only, compiled, compiled in a tight memory budget) for five encodings; time from three processes, memory from one of its own, error against complex128. The four corners of fusion and algebra are ways of calling the public interface; no pass is switched off inside the compiler. |
+| `delics_maps.py` | 6C, S8A, S8B | Matches the published Deli-CS volumes with `mr.Dictionary` in all voxels and refuses to draw unless T1 and T2 are the published maps. `--recon` adds our own reconstruction. |
+| `delics_recon.py` | 6C, S8 | The raw scan: whitening, ROVir, alignment with the published volume, sensitivities, FISTA with a locally low rank prior. Its docstring lists what differs from the public pipeline. |
+| `validation.py` | S3A to S3C | The random encodings of the test suite on seeds of this figure's own; every seed stays in `rows.jsonl`. |
+| `noise.py` | 7A to 7C, S10A, S10B | Standard deviations by `mrlang.uncertainty` against 1,000 full runs. |
+
+`delics_preview.py` now takes the public dictionary, which has an axis for B1 of length one.
+
 ## Experiment handoff and remaining producer work
 
 All rendering panels are ready for a JSON data source, but several scientific experiment adapters remain to implement or complete. Do not attempt to turn the placeholder diagrams into a paper merely by filling arbitrary numbers.
