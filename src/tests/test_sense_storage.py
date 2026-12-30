@@ -237,3 +237,164 @@ def check_normal(mask):
         c = packed.coil(i).cdouble()
         ref += c.conj() * mod._transform(mod._transform(c * x) * mask, inverse=True)
     torch.testing.assert_close(out.cdouble(), ref, atol=2e-6, rtol=2e-6)
+
+
+def need_generated():
+    from mrlang import _runtime
+
+    if _runtime.cpu_lines() is None or _runtime.solver_library("cpu") is None:
+        pytest.skip("needs CPU lines and solvers")
+
+
+@pytest.mark.parametrize(
+    "generated,storage",
+    [(False, "int8"), (False, "fp16"), (False, "fp32"), (True, "bf16"), (True, "fp32")],
+)
+def test_image_bound_against_dense_system(generated, storage):
+    if generated:
+        need_generated()
+    gen = torch.Generator().manual_seed(832)
+    maps = torch.randn(4, 6, 8, generator=gen, dtype=torch.complex64)
+    maps /= maps.norm(dim=0)
+    mask = torch.rand(6, 8, generator=gen) < 0.6
+    data = torch.randn(maps.shape, generator=gen, dtype=maps.dtype)
+    p = mr.LeastSquares(mr.Sense(maps, mask=mask), data, 1)
+    plan = mr.tune_sense_storage(
+        p, accuracy=0.2, image_accuracy=0.2, generated=generated, storage=storage
+    )
+    dims = (-2, -1)
+    basis = torch.eye(48, dtype=torch.complex128).view(48, 1, 6, 8) * maps
+    k = torch.fft.fft2(torch.fft.ifftshift(basis, dim=dims), norm="ortho")
+    a = (mask * torch.fft.fftshift(k, dim=dims)).flatten(1).T
+    h = a.mH @ a + torch.eye(48)
+    for y in (data, data.flip(1), data.conj()):
+        out = plan.solve(y)
+        rhs = a.mH @ y.cdouble().flatten()
+        exact = torch.linalg.solve(h, rhs)
+        x = out.x.cdouble().flatten()
+        assert (h @ x - rhs).norm() / rhs.norm() <= out.relative_bound + 1e-12
+        assert (x - exact).norm() / exact.norm() <= out.image_bound + 1e-12
+        assert out.image_bound <= plan.image_accuracy
+        assert out.relative_bound <= plan.accuracy
+        if y is data:
+            assert out.image_bound == plan.calibration_image_bound
+
+
+@pytest.mark.parametrize("target,expected", [(0.05, "bf16"), (0.002, "fp32")])
+def test_generated_precision_snapshot_and_budget(target, expected):
+    need_generated()
+    from mrlang import _composed
+
+    p, maps, mask = problem()
+    source = StorageWeakRef(maps.untyped_storage())
+    example = StorageWeakRef(p.data.untyped_storage())
+    settings = dict(accuracy=0.1, image_accuracy=target, generated=True)
+    size = 5136 if expected == "bf16" else 9232
+    plan = mr.tune_sense_storage(p, max_storage_bytes=size, **settings)
+    assert plan.generated and plan.storage == expected and plan.retained_bytes == size
+    payload = {
+        x.untyped_storage().data_ptr(): x.untyped_storage().nbytes()
+        for x in _composed._arrays(plan._passes._held, "cpu")
+    }
+    assert sum(payload.values()) + 16 == size
+    assert plan._maps.codes.data_ptr() in payload
+    assert plan._maps.mask.data_ptr() in payload
+    with pytest.raises(MemoryError if expected == "bf16" else FloatingPointError):
+        mr.tune_sense_storage(p, max_storage_bytes=size - 1, **settings)
+    data = p.data.clone()
+    out = plan.solve(data)
+    assert out.products is None and out.image_bound <= target
+    maps.zero_()
+    mask.zero_()
+    del p, maps, mask
+    gc.collect()
+    assert source.expired() and example.expired()
+    assert torch.equal(out.x, plan.solve(data).x)
+
+
+def test_image_floor_skips_impossible_compact_solves(monkeypatch):
+    from mrlang import _sense_storage as mod
+
+    p, _, _ = problem()
+    original = mod.cg
+    calls = []
+
+    def counted(*args, **kwargs):
+        calls.append(kwargs["tol"])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(mod, "cg", counted)
+    plan = mr.tune_sense_storage(p, accuracy=0.1, image_accuracy=0.001)
+    assert plan.storage == "fp32" and len(calls) == 1
+    assert len(plan.refusals) == 2
+    assert all("image error allowance" in reason for reason in plan.refusals)
+    with pytest.raises(FloatingPointError, match="image error allowance"):
+        mr.tune_sense_storage(p, accuracy=0.1, image_accuracy=0.001, storage="int8")
+    assert len(calls) == 1
+
+
+def test_new_data_must_meet_image_target():
+    maps = smooth_maps(4, 16, 16)
+    maps[-1].zero_()
+    a = mr.Sense(maps)
+    data = a(disc(16))
+    plan = mr.tune_sense_storage(
+        mr.LeastSquares(a, data, 0.5), accuracy=0.2, image_accuracy=0.1, storage="int8"
+    )
+    other = data.clone()
+    other[-1].fill_(3)
+    with pytest.raises(FloatingPointError, match="relative image bound"):
+        plan.solve(other)
+    assert plan.solve(data).image_bound <= plan.image_accuracy
+
+
+def test_image_settings_and_forward_only():
+    p, maps, _ = problem()
+    for target in (0, 1, True, float("nan"), -1):
+        with pytest.raises(ValueError, match="image_accuracy"):
+            mr.tune_sense_storage(p, accuracy=0.1, image_accuracy=target)
+    with pytest.raises(TypeError, match="generated"):
+        mr.tune_sense_storage(p, accuracy=0.1, generated=1)
+    with pytest.raises(ValueError, match="bf16"):
+        mr.tune_sense_storage(p, accuracy=0.1, storage="int8", generated=True)
+    inverse = mr.FFT(maps.shape, axes=(1, 2), inverse=True) @ mr.Coils(maps, (16, 16))
+    with pytest.raises(ValueError, match="Cartesian"):
+        mr.tune_sense_storage(mr.LeastSquares(inverse, p.data, 1), accuracy=0.1)
+
+
+def test_generated_requires_native_solver(monkeypatch):
+    from mrlang import _runtime
+
+    p, _, _ = problem()
+    monkeypatch.setattr(_runtime, "solver_library", lambda *args: None)
+    with pytest.raises(RuntimeError, match="native CPU solver"):
+        mr.tune_sense_storage(p, accuracy=0.1, generated=True)
+
+
+def test_generated_call_and_unavailable_formats(monkeypatch):
+    need_generated()
+    from mrlang import _composed, _native
+
+    p, _, _ = problem()
+    compose, call = _composed.composed, _native.Program.call
+    calls = []
+
+    def record(self, *args, **kwargs):
+        calls.append(kwargs.get("keep"))
+        return call(self, *args, **kwargs)
+
+    def only_full(op, device):
+        if op._factors()[-1].pairs:
+            return "no narrow pass"
+        return compose(op, device)
+
+    monkeypatch.setattr(_native.Program, "call", record)
+    monkeypatch.setattr(_composed, "composed", only_full)
+    plan = mr.tune_sense_storage(p, accuracy=0.1, generated=True)
+    assert plan.storage == "fp32" and plan.refusals == ("bf16: no narrow pass",)
+    calls.clear()
+    plan.solve(p.data)
+    # The native program may copy the wrapper. Check the actual pass handle.
+    assert [op._passes.at for op in calls] == [plan._passes._passes.at]
+    with pytest.raises(RuntimeError, match="no narrow pass"):
+        mr.tune_sense_storage(p, accuracy=0.1, generated=True, storage="bf16")
