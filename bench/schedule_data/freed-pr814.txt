@@ -1,0 +1,159 @@
+== c8ea5cee, card
+small: 0 wrong of 240 calls, 228 arrays overwritten
+== a216192c, card
+small: 0 wrong of 240 calls, 228 arrays overwritten
+== c8ea5cee, processor
+WRONG A, basis, kernels, call 0: 1.0e+00
+WRONG A, basis, kernels, call 1: 1.0e+00
+WRONG A, basis, kernels, call 2: 1.0e+00
+WRONG A, basis, kernels, call 0: 6.0e+15
+WRONG A, basis, kernels, call 1: 1.3e+16
+WRONG A, basis, kernels, call 2: 1.2e+16
+WRONG H, basis, kernels, call 0: inf
+WRONG H, basis, kernels, call 1: inf
+WRONG H, basis, kernels, call 2: inf
+WRONG H, basis, kernels, call 0: inf
+WRONG H, basis, kernels, call 1: inf
+WRONG H, basis, kernels, call 2: inf
+WRONG N, basis, kernels, call 0: 1.0e+00
+WRONG N, basis, kernels, call 1: 1.0e+00
+WRONG N, basis, kernels, call 2: 1.0e+00
+WRONG A, basis, kernels, call 0: inf
+WRONG A, basis, kernels, call 1: inf
+WRONG A, basis, kernels, call 2: inf
+WRONG A, basis, kernels, call 0: 1.0e+00
+WRONG A, basis, kernels, call 1: 1.0e+00
+WRONG A, basis, kernels, call 2: 1.0e+00
+WRONG H, basis, kernels, call 0: 1.0e+00
+WRONG H, basis, kernels, call 1: 1.0e+00
+WRONG H, basis, kernels, call 2: 1.0e+00
+WRONG H, basis, kernels, call 0: inf
+WRONG H, basis, kernels, call 1: inf
+WRONG H, basis, kernels, call 2: inf
+WRONG N, basis, kernels, call 0: inf
+WRONG N, basis, kernels, call 1: inf
+WRONG N, basis, kernels, call 2: inf
+small: 30 wrong of 468 calls, 488 arrays overwritten
+== a216192c, processor
+small: 0 wrong of 468 calls, 488 arrays overwritten
+== a216192c, rows, card
+right c00-09: worst error 4.7e-08, from the first image 0.0e+00, trial gave back arrays, 1 overwritten (27.0 MiB); None
+right c00-17: worst error 2.8e-07, from the first image 0.0e+00, trial gave back arrays, 1 overwritten (27.0 MiB); None
+right c00-45: worst error 0.0e+00, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); None
+right c00-46: worst error 0.0e+00, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); None
+right c00-47: worst error 0.0e+00, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); None
+right c00-48: worst error 0.0e+00, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); None
+right c00-49: worst error 0.0e+00, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); None
+right x-01: worst error 5.0e-07, from the first image 0.0e+00, trial gave back arrays, 0 overwritten (0.0 MiB); None
+right x-02: worst error 5.2e-07, from the first image 0.0e+00, trial gave back arrays, 0 overwritten (0.0 MiB); None
+right x-03: worst error 6.6e-07, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); None
+right x-04: worst error 7.2e-07, from the first image 0.0e+00, trial gave back arrays, 0 overwritten (0.0 MiB); None
+right x-05: worst error 7.2e-07, from the first image 0.0e+00, trial gave back arrays, 0 overwritten (0.0 MiB); None
+right x-06: worst error 1.1e-06, from the first image 0.0e+00, trial gave back arrays, 0 overwritten (0.0 MiB); None
+right x-07: worst error 2.1e-07, from the first image 0.0e+00, trial gave back arrays, 1 overwritten (15.8 MiB); memory
+right x-08: worst error 2.1e-07, from the first image 0.0e+00, trial gave back arrays, 1 overwritten (15.8 MiB); trial
+right x-09: worst error 2.0e-07, from the first image 0.0e+00, trial gave back arrays, 1 overwritten (27.0 MiB); trial
+right x-10: worst error 3.1e-07, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); None
+right x-11: worst error 3.2e-07, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); None
+right x-12: worst error 1.2e-06, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); None
+right x-13: worst error 2.2e-07, from the first image 0.0e+00, trial gave back arrays, 4 overwritten (13.5 MiB); trial
+right x-14: worst error 2.2e-07, from the first image 0.0e+00, trial gave back arrays, 4 overwritten (13.5 MiB); trial
+right x-15: worst error 2.3e-07, from the first image 0.0e+00, trial gave back arrays, 4 overwritten (13.5 MiB); trial
+right x-16: worst error 2.1e-07, from the first image 0.0e+00, trial gave back arrays, 4 overwritten (24.0 MiB); trial
+right x-17: worst error 2.1e-07, from the first image 0.0e+00, trial gave back arrays, 4 overwritten (24.0 MiB); trial
+right x-18: worst error 2.8e-07, from the first image 0.0e+00, trial gave back arrays, 4 overwritten (24.0 MiB); trial
+right x-19: worst error 2.3e-07, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); trial
+right x-20: worst error 2.3e-07, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); trial
+right x-21: worst error 2.0e-07, from the first image 0.0e+00, trial gave back arrays, 1 overwritten (3.4 MiB); trial
+right x-22: worst error 1.9e-07, from the first image 0.0e+00, trial gave back arrays, 0 overwritten (0.0 MiB); None
+right x-23: worst error 2.1e-07, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); None
+right x-24: worst error 2.5e-07, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); None
+first list: 0 found, 0 stopped 17:04:01
+right c01-01: worst error 9.9e-08, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); trial
+right c01-02: worst error 2.5e-07, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); trial
+right c01-03: worst error 0.0e+00, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); trial
+right c01-04: worst error 0.0e+00, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); trial
+right c01-05: worst error 1.9e-07, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); trial
+right c01-06: worst error 2.4e-07, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); trial
+right c01-07: worst error 1.9e-07, from the first image 0.0e+00, trial gave back arrays, 2 overwritten (54.0 MiB); trial
+right c01-08: worst error 1.3e-07, from the first image 0.0e+00, trial gave back arrays, 1 overwritten (33.8 MiB); trial
+right c01-09: worst error 4.8e-08, from the first image 0.0e+00, trial gave back arrays, 1 overwritten (27.0 MiB); None
+right c01-10: worst error 2.7e-07, from the first image 0.0e+00, trial gave back arrays, 1 overwritten (27.0 MiB); None
+right c01-11: worst error 2.8e-07, from the first image 0.0e+00, trial gave back arrays, 1 overwritten (27.0 MiB); None
+right c01-12: worst error 4.8e-08, from the first image 0.0e+00, trial gave back arrays, 1 overwritten (27.0 MiB); None
+right c01-13: worst error 2.7e-07, from the first image 0.0e+00, trial gave back arrays, 1 overwritten (27.0 MiB); None
+right c01-14: worst error 2.8e-07, from the first image 0.0e+00, trial gave back arrays, 1 overwritten (27.0 MiB); None
+right c01-15: worst error 1.0e-07, from the first image 0.0e+00, trial gave back arrays, 1 overwritten (27.0 MiB); None
+right c01-16: worst error 2.7e-07, from the first image 0.0e+00, trial gave back arrays, 1 overwritten (27.0 MiB); None
+right c01-17: worst error 2.8e-07, from the first image 0.0e+00, trial gave back arrays, 1 overwritten (27.0 MiB); None
+right c01-18: worst error 1.9e-07, from the first image 0.0e+00, trial gave back arrays, 1 overwritten (27.0 MiB); None
+right c01-19: worst error 2.7e-07, from the first image 0.0e+00, trial gave back arrays, 1 overwritten (27.0 MiB); None
+right c01-20: worst error 2.8e-07, from the first image 0.0e+00, trial gave back arrays, 1 overwritten (27.0 MiB); None
+right c01-21: worst error 0.0e+00, from the first image 0.0e+00, trial gave back arrays, 1 overwritten (27.0 MiB); None
+right c01-22: worst error 1.5e-07, from the first image 0.0e+00, trial gave back arrays, 1 overwritten (27.0 MiB); trial
+right c01-23: worst error 0.0e+00, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); None
+right c01-24: worst error 0.0e+00, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); None
+right c01-45: worst error 0.0e+00, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); None
+right c01-46: worst error 0.0e+00, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); None
+right c01-47: worst error 0.0e+00, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); None
+right c01-48: worst error 0.0e+00, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); None
+right c01-49: worst error 0.0e+00, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); None
+right c10-01: worst error 0.0e+00, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); trial
+right c10-02: worst error 2.6e-07, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); trial
+right c10-03: worst error 2.8e-07, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); trial
+right c10-04: worst error 0.0e+00, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); trial
+right c10-05: worst error 0.0e+00, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); trial
+right c10-06: worst error 2.2e-07, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); trial
+right c10-07: worst error 2.1e-07, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); trial
+right c10-08: worst error 1.7e-07, from the first image 0.0e+00, trial gave back arrays, 1 overwritten (80.0 MiB); trial
+right c10-09: worst error 4.7e-08, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); None
+right c10-10: worst error 2.6e-07, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); None
+right c10-11: worst error 2.7e-07, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); None
+right c10-12: worst error 4.7e-08, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); None
+right c10-13: worst error 0.0e+00, from the first image 0.0e+00, trial gave back arrays, 0 overwritten (0.0 MiB); None
+right c10-14: worst error 2.9e-07, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); None
+right c10-15: worst error 9.9e-08, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); None
+right c10-16: worst error 2.8e-07, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); None
+right c10-17: worst error 2.9e-07, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); None
+right c10-18: worst error 1.9e-07, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); None
+right c10-19: worst error 2.6e-07, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); None
+right c10-20: worst error 2.7e-07, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); None
+right c10-21: worst error 0.0e+00, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); None
+right c10-22: worst error 1.9e-07, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); trial
+right c10-23: worst error 0.0e+00, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); None
+right c10-24: worst error 1.3e-07, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); None
+right c10-45: worst error 0.0e+00, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); None
+right c10-46: worst error 0.0e+00, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); None
+right c10-47: worst error 0.0e+00, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); None
+right c10-48: worst error 0.0e+00, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); None
+right c10-49: worst error 0.0e+00, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); None
+right c11-01: worst error 0.0e+00, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); trial
+right c11-02: worst error 2.6e-07, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); trial
+right c11-03: worst error 2.9e-07, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); trial
+right c11-04: worst error 0.0e+00, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); trial
+right c11-05: worst error 2.2e-07, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); trial
+right c11-06: worst error 2.3e-07, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); trial
+right c11-07: worst error 2.0e-07, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); trial
+right c11-08: worst error 1.4e-07, from the first image 0.0e+00, trial gave back arrays, 1 overwritten (80.0 MiB); trial
+right c11-09: worst error 4.8e-08, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); None
+right c11-10: worst error 2.5e-07, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); None
+right c11-11: worst error 2.7e-07, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); None
+right c11-12: worst error 4.8e-08, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); None
+right c11-13: worst error 2.8e-07, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); None
+right c11-14: worst error 3.0e-07, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); None
+right c11-15: worst error 1.0e-07, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); None
+right c11-16: worst error 2.8e-07, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); None
+right c11-17: worst error 2.9e-07, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); None
+right c11-18: worst error 1.8e-07, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); None
+right c11-19: worst error 2.6e-07, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); None
+right c11-20: worst error 2.7e-07, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); None
+right c11-21: worst error 0.0e+00, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); None
+right c11-22: worst error 1.6e-07, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); trial
+right c11-23: worst error 0.0e+00, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); None
+right c11-24: worst error 1.1e-07, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); None
+right c11-45: worst error 0.0e+00, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); None
+right c11-46: worst error 0.0e+00, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); None
+right c11-47: worst error 0.0e+00, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); None
+right c11-48: worst error 0.0e+00, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); None
+right c11-49: worst error 0.0e+00, from the first image 0.0e+00, trial gave back nothing, 0 overwritten (0.0 MiB); None
+second list: 0 found, 0 stopped 17:16:14

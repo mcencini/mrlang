@@ -1,0 +1,9 @@
+hit  1 c00-33 a shot, a volume, dense, A: C/B 1.014, best given / 3d 4*[line0(1|0) line1>(0|1)] / launches 1, fits True; without the 2 MiB False, with 1 % True
+hit  1 c00-45 maps from kernels, N: C/B 1.001, best H, fits True; without the 2 MiB False, with 1 % True
+hit  1 c00-46 maps from kernels, A: C/B 1.001, best K, fits True; without the 2 MiB False, with 1 % True
+hit  1 c00-47 maps from kernels, AH: C/B 1.000, best C, fits True; without the 2 MiB False, with 1 % True
+hit  1 c00-48 maps from kernels, alike, last, N: C/B 1.001, best K, fits True; without the 2 MiB False, with 1 % True
+hit  1 c00-49 maps from kernels, basis of 4, N: C/B 1.004, best K, fits True; without the 2 MiB False, with 1 % True
+c00: 8 hit
+c11: 1 hit
+composition: 2 hit
