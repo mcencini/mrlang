@@ -11,7 +11,7 @@ import torch
 
 from . import _native, _shifted, _stream
 from ._autograd import live, tracked
-from ._linop import FFT, LinearOperator, _Adjoint, as_given
+from ._linop import FFT, LinearOperator, Mix, _Adjoint, as_given
 from ._nufft import NUFFT
 from ._runtime import solver_library
 
@@ -243,16 +243,12 @@ def least_squares(
     reduction = None
     dual = False
     if method == "direct" or (use_normal and max_state_bytes is None):
-        reduction = _reduction(a, iters if method == "auto" else None)
-        if reduction is not None:
+        choice = _reduction(a, iters if method == "auto" else None)
+        if choice is not None:
+            dual, reduction = choice
             method = "direct"
         elif method == "direct":
-            # The VJP solves with A.H. Reduce on the original image
-            # side when no local reduction exists on the data side.
-            reduction = _reduction(a.H, None)
-            if reduction is None:
-                raise ValueError("no verified direct reduction for this encoding")
-            dual = True
+            raise ValueError("no verified direct reduction for this encoding")
     if method == "auto":
         method, reason = _iterative(
             image, data, sizes, use_normal, max_state_bytes, implicit
@@ -365,6 +361,30 @@ def lsmr(a, b, **options):
 
 
 def _reduction(a, limit):
+    # For a bare Mix, factor on the smaller side in both directions.
+    # The adjoint is taken within each tile, never on an expanded batch.
+    adjoint = type(a) is _Adjoint
+    matrix = a.op if adjoint else a
+    if type(matrix) is Mix:
+        _shifted._structure(matrix)
+        rows, cols = as_given(matrix).shape[:2]
+        if limit is not None and min(rows, cols) > limit:
+            return None
+        local = matrix.H if rows < cols else matrix
+        dual = (rows < cols) != adjoint
+        return dual, (local, None, None, "mix")
+    reduction = _local_reduction(a, limit)
+    if reduction is not None:
+        return False, reduction
+    # A pinned VJP can use the original image-side reduction.
+    if limit is None:
+        reduction = _local_reduction(a.H, None)
+        if reduction is not None:
+            return True, reduction
+    return None
+
+
+def _local_reduction(a, limit):
     # A local Gram must stay small even when a Mix describes a global matrix.
     try:
         local, transform, gain = _shifted._coordinates(a)

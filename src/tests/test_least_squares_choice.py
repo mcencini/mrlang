@@ -135,3 +135,50 @@ def test_fft_coordinate_reduction():
     out = choose(a, b, damp=0.5)
     assert out.method == "direct" and "Fourier coordinates" in out.reason
     torch.testing.assert_close(out.x, f.H(w * b / (w.square() + 0.25)))
+
+
+def test_wide_mix_factors_small_side_in_both_directions(monkeypatch):
+    a, op, b = problem(3, 19)
+    sizes = []
+    factor = torch.linalg.cholesky_ex
+
+    def record(gram):
+        sizes.append(gram.shape[-2:])
+        return factor(gram)
+
+    monkeypatch.setattr(torch.linalg, "cholesky_ex", record)
+    assert choose(op, b, damp=1.0, iters=2).method != "direct"
+    assert not sizes
+    y = b.requires_grad_()
+    result = choose(op, y, damp=1.0, iters=3, implicit=True)
+    assert result.method == "direct" and result.adjoint_calls == 3
+    grad = torch.autograd.grad(result.x.abs().square().sum(), y, create_graph=True)[0]
+    hv = torch.autograd.grad(grad, y, b.detach())[0]
+    # One forward, one reverse, then both again for the Hessian product.
+    assert sizes == [(3, 3)] * 4
+    a = a.cdouble()
+    j = torch.linalg.solve(a.mH @ a + torch.eye(19), a.mH)
+    torch.testing.assert_close(
+        result.x.cdouble(), j @ b.cdouble(), rtol=2e-5, atol=1e-6
+    )
+    torch.testing.assert_close(
+        hv.cdouble(), 2 * j.mH @ j @ b.cdouble(), rtol=2e-5, atol=1e-6
+    )
+
+
+def test_wide_mix_batched_rank_deficient():
+    g = torch.Generator().manual_seed(290)
+    w = torch.randn(2, 7, 3, dtype=torch.complex64, generator=g)
+    w[1] = w[0]
+    op = mr.Mix(w, (4, 7, 3), axis=1)
+    b = torch.randn(4, 2, 3, dtype=w.dtype, generator=g).conj()
+    out = choose(op, b, damp=0.8)
+    assert out.method == "direct" and out.converged
+    a = w.movedim(-1, 0).cdouble()
+    ref = torch.linalg.solve(
+        a.mH @ a + 0.64 * torch.eye(7, dtype=a.dtype),
+        a.mH @ b.cdouble().permute(2, 1, 0),
+    )
+    torch.testing.assert_close(
+        out.x.cdouble(), ref.permute(2, 1, 0), rtol=4e-5, atol=2e-6
+    )
