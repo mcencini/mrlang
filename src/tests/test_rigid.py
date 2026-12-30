@@ -654,14 +654,16 @@ def test_a_shot_is_timed_as_its_scan_runs_it(device, monkeypatch):
     monkeypatch.setattr(_choices, "remembered", lambda *_: None)
     monkeypatch.setattr(_choices, "tries", lambda: True)
     went, trials = [], []
-    through = _rigid._ShotLines._went
+    through, others = _rigid._ShotLines._went, _choices.pick
 
     def spy(self, A, passes, x, out):
         went.append((passes, x.data_ptr(), out.data_ptr(), out.stride()))
         return through(self, A, passes, x, out)
 
-    def pick(what, case, costs, runs, *_, behind=False, **__):
-        assert behind and case[-1] == "as called"
+    def pick(what, case, costs, runs, *rest, behind=False, **how):
+        if case[-1:] != ("as called",):  # which of a card's kernels, not a shot's way
+            return others(what, case, costs, runs, *rest, behind=behind, **how)
+        assert behind
         went.clear()
         for run in runs().values():
             assert run()
