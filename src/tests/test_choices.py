@@ -1230,24 +1230,6 @@ def test_what_kernels_work_in_by_themselves_is_read_after_a_run(monkeypatch):
     assert _composed._own_of(parts, A, HOST) == 0
 
 
-def test_what_the_kernel_of_a_shot_holds_is_read_as_its_scan_runs_it(monkeypatch):
-    """Two volumes and a slab on an A40, where the kernel that a trial would run holds
-    one: ways in two volumes, 8 % faster than that kernel, were refused."""
-    A = mr.Sense(torch.randn(2, 16, 24, dtype=torch.complex64), mask=torch.ones(16, 24))
-    parts, ran = _composed._apart_from(A, HOST), []
-
-    def asked(x):
-        return lambda way: ran.append(way) or (lambda: ran.append("runs"))
-
-    monkeypatch.setattr(_apply, "_run", lambda *of: pytest.fail("not as the scan does"))
-    monkeypatch.setattr(_choices, "_give_back", lambda device: 100 + len(ran))
-    A._as_called = asked
-    assert _composed._own_of(parts, A, HOST) == 103
-    assert ran == [None, "runs", "runs"]
-    A._as_called = lambda x: lambda way: None  # it does not take the shot
-    assert _composed._own_of(parts, A, HOST) == 0
-
-
 def test_a_trial_leaves_what_the_way_it_took_runs_with(monkeypatch):
     """Not what the others needed: 270 MiB of written-out weights for ten volumes at
     192^3 on an A40, whose kernels had lost."""

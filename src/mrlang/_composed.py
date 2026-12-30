@@ -928,23 +928,16 @@ def _held_back(times: dict, held: dict, most: int, widest: int) -> bool:
 def _own_of(parts: tuple, op: LinearOperator, device: torch.device) -> int:
     """The bytes that the kernels of ``parts`` (``_apart_from``) work in beside the
     arrays between them, read from what they keep after a run; 0 where there is no room
-    to try.  They take it from the driver, so no count of arrays knows of it.  Those of
-    a shot are read as its scan runs them: the kernel for lines whose places are on the
-    host holds two volumes and more, the one that a trial would run holds one."""
+    to try.  They take it from the driver, so no count of arrays knows of it."""
     from . import _apply, _choices
 
     beside = 8 * math.prod(op.oshape) + parts[1]
     x = _choices.example(op.ishape, torch.complex64, device, beside)
     if x is None:
         return 0
-    run = functools.partial(_apply._run, parts[0], x)
-    if (as_called := op.__dict__.get("_as_called")) is not None:
-        run = as_called(x)(None)
-        if run is None:
-            return 0
-    run()  # which may try ways through a part
+    _apply._run(parts[0], x)  # which may try ways through a part
     _choices._give_back(device)
-    run()
+    _apply._run(parts[0], x)
     return _choices._give_back(device)
 
 
@@ -1057,11 +1050,6 @@ def _taken(
     if parts is not None and parts[1] < 0:
         told.update(selected=PARTS, decision="only")
         return None
-    # A shot of a motion scan is timed as its scan runs it (``_ShotLines._as_called``),
-    # by one kernel, with nothing between: what it holds is read (``_own_of``).
-    as_called = op.__dict__.get("_as_called")
-    if as_called is not None and parts is not None:
-        parts = parts[0], 0
     room = _stream.available(device)
 
     def limit(own: int) -> int:
@@ -1080,6 +1068,8 @@ def _taken(
             told.update(selected=PARTS, decision="memory")  # they can go in slabs
             return None
 
+    # A shot of a motion scan is timed as its scan runs it (``_ShotLines._as_called``).
+    as_called = op.__dict__.get("_as_called")
     case, among = (case_of(op), plan), ("ways", parts is not None)
     if as_called is not None:
         case = *case, "as called"
