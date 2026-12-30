@@ -209,3 +209,45 @@ in smoothing and 2.2e−6 in face weights. These checks cover one converged
 example. The solver still uses its usual stopping rules. This CPU JIT
 experiment establishes neither a performance advantage nor image quality
 on measured data.
+
+## Coupling directions at a site
+
+The private CPU `face_diffusion`, `face_equilibrium`, `dirichlet_poisson`
+and `SmoothTV` accept an optional real `factor=B`. Its columns follow the
+order of the outgoing differences. Give a shared matrix of shape
+`(rows, directions)` or a field of shape `(rows, directions, *grid)`.
+For example, one row at each site can penalize a directional derivative
+along a supplied unit vector field.
+
+```python
+# direction has shape (2, height, width) in vertical, horizontal order.
+B = torch.nn.Parameter(direction[None].clone())
+net = SmoothTV(direction.new_tensor([0.3, 0.3]), factor=B,
+               spacing=voxel_size, boundary=("closed", "periodic"), active=mask)
+prior = mr.priors.SmoothPrior(net, 0.07, sigma=0.4, spatial=2)
+```
+
+For the active forward difference g, the local quadratic form becomes
+`sum(w * |g|²) + |B g|²`. It is nonnegative for nonnegative diagonal
+weights even during unconstrained learning of B. Smooth TV uses this form
+inside its square root. Diffusion sends the flux `w g + Bᵀ (B g)` through
+the difference adjoint. The optional cubic flux stays componentwise.
+The unshifted solve retains its positive diagonal requirement for anchoring.
+
+At each site clear columns of B whose face has a missing endpoint. This
+both discards invalid data and prevents another direction from sending
+flux across a closed face. Each enabled face still contributes opposite
+signs at its two endpoints. The choice to group forward faces by source
+site is part of the discretization. Mixing creates dependencies between
+different neighbours of that site. The current implementation materializes
+the masked factor field even for a shared matrix and applies the two factors
+without forming the full metric.
+
+`src/tests/test_face_factor.py` independently assembles dense incidence
+and site matrices. On a perforated grid with closed and periodic axes,
+complex64 diffusion, shifted solutions and joint derivatives agreed with
+the dense reference within 1.8e−6 maximum absolute error. The FP64
+Dirichlet solution, gradients and Hessian products agreed within 2.7e−14.
+In the four-coil reconstruction of `src/tests/test_smooth_tv.py` with a
+spatial one-row factor, derivatives against a dense Hessian solve at the
+returned image differed by at most 2.9e−5 overall and 1.2e−6 for B.

@@ -5,7 +5,7 @@ from __future__ import annotations
 import torch
 
 from ._differences import _AllValid, _spacing
-from ._face_flux import _faces
+from ._face_flux import _faces, _factor, _mix
 from ._vector_differences import GridDifferences
 
 
@@ -14,14 +14,22 @@ class SmoothTV(torch.nn.Module):
 
     Grid axes are in array order. A forward face needs two active endpoints.
     Real and imaginary channels share one norm. Use nn.Parameter for learned
-    face weights or voxel spacing and pass positive sigma to SmoothPrior.
+    face weights, voxel spacing or directional factors. Optional factor B
+    adds |B D x|² to the sum under the root. Give SmoothPrior positive sigma.
     """
 
-    def __init__(self, weights, *, spacing, boundary, active=None):
+    def __init__(self, weights, *, spacing, boundary, active=None, factor=None):
         super().__init__()
         self.boundary = tuple(boundary)
         self.register_buffer("active", active)
-        for name, value in (("weights", weights), ("spacing", spacing)):
+        for name, value in (
+            ("weights", weights),
+            ("spacing", spacing),
+            ("factor", factor),
+        ):
+            if value is None and name == "factor":
+                self.register_buffer(name, None)
+                continue
             if isinstance(value, torch.nn.Parameter):
                 self.register_parameter(name, value)
             else:
@@ -37,7 +45,7 @@ class SmoothTV(torch.nn.Module):
                     raise TypeError("use nn.Parameter for trainable grid data")
                 self.register_buffer(name, value)
 
-    def _parts(self, x, sigma):
+    def _parts(self, x, sigma, *, gradient=False):
         rank = len(self.boundary)
         if not rank or x.ndim != rank + 2 or not x.numel() or x.shape[1] not in (1, 2):
             raise ValueError("expected nonempty (images, 1 or 2, *grid) planes")
@@ -68,15 +76,23 @@ class SmoothTV(torch.nn.Module):
         )
         g = grid.gradient(torch.where(active, x, 0))
         g = torch.where(enabled[:, None, None], g, 0)
+        factor = _factor(self.factor, w, enabled)
         w = w[:, None, None]
         q = (w * g.square()).sum((0, 2))
-        return grid, g, w, q, (q + s2).sqrt(), sigma
+        flux = w * g if gradient else None
+        if factor is not None:
+            factor = factor[:, :, None, None]
+            mixed = _mix(factor, g)
+            q = q + mixed.square().sum((0, 2))
+            if gradient:
+                flux = flux + _mix(factor.transpose(0, 1), mixed)
+        return grid, flux, q, (q + s2).sqrt(), sigma
 
     def energy(self, x, sigma):
-        _, _, _, q, norm, level = self._parts(x, sigma)
+        _, _, q, norm, level = self._parts(x, sigma)
         # Rationalize the difference to retain weak edges at high smoothing.
         return (q / (norm + level)).flatten(1).sum(1)
 
     def gradient(self, x, sigma):
-        grid, g, w, _, norm, _ = self._parts(x, sigma)
-        return grid.gradient(w * g / norm[None, :, None], adjoint=True)
+        grid, flux, _, norm, _ = self._parts(x, sigma, gradient=True)
+        return grid.gradient(flux / norm[None, :, None], adjoint=True)

@@ -19,6 +19,7 @@ def face_diffusion(
     boundary: Sequence[str],
     active: torch.Tensor | None = None,
     cubic: bool = False,
+    factor: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Positive-sign D.H (w D x) on the active grid, optionally adding
     D.H (|D x|² D x). The cubic term acts separately on each oriented face.
@@ -27,6 +28,8 @@ def face_diffusion(
     are real and either per face or shared over the grid per direction.
     The boundary on each grid axis is periodic or closed. A missing
     endpoint closes the entire face. Only the mask is nondifferentiable.
+    Optional factor B adds B.T B to the diagonal metric at each site.
+    Its shape is (rows, channels) or (rows, channels, *grid).
     """
     grid, active, enabled, w = _faces(field, weights, axes, spacing, boundary, active)
     # Omit invalid data before arithmetic. Multiplying by zero would
@@ -35,7 +38,8 @@ def face_diffusion(
     g = torch.where(enabled, grid.gradient(clean), 0)
     if cubic:
         w = w + (g.conj() * g).real
-    result = grid.gradient(w * g, adjoint=True)
+    flux = _flux(g, w, _factor(factor, w, enabled))
+    result = grid.gradient(flux, adjoint=True)
     return torch.where(active, result, 0)
 
 
@@ -83,8 +87,55 @@ def _faces(field, weights, axes, spacing, boundary, active):
     return grid, active, enabled, torch.where(enabled, weights, 0)
 
 
-def _diffusion(grid, x, weights):
-    return grid.gradient(weights * grid.gradient(x), adjoint=True)
+def _factor(factor, weights, enabled):
+    """Mask columns before mixing so both gradient and flux close at holes."""
+    from ._differences import _AllValid
+
+    if factor is None:
+        return None
+    if (
+        not isinstance(factor, torch.Tensor)
+        or factor.dtype != weights.dtype
+        or factor.device != weights.device
+        or factor.layout != torch.strided
+    ):
+        raise TypeError("factor must match the real face weights")
+    if factor.ndim < 2 or not factor.shape[0]:
+        raise ValueError("need a nonempty face factor")
+    if factor.shape[1:] == weights.shape[:1]:
+        factor = factor.reshape(*factor.shape, *([1] * (weights.ndim - 1)))
+    elif factor.shape[1:] != weights.shape:
+        raise ValueError(
+            "factor must have shape (rows, channels) or (rows, channels, *grid)"
+        )
+    clean = torch.where(enabled[None], factor, 0)
+    if not bool(_AllValid.apply(torch.isfinite(clean))):
+        raise ValueError("need a finite factor on enabled faces")
+    return clean
+
+
+def _material(weights, factor, enabled):
+    if factor is None:
+        return (weights,)
+    return weights, _factor(factor, weights, enabled)
+
+
+def _mix(matrix, field):
+    # Apply one row at a time, including to complex channels with real data.
+    return torch.stack(
+        [sum(c * x for c, x in zip(row, field, strict=True)) for row in matrix]
+    )
+
+
+def _flux(g, weights, factor=None):
+    out = weights * g
+    if factor is not None:
+        out = out + _mix(factor.transpose(0, 1), _mix(factor, g))
+    return out
+
+
+def _diffusion(grid, x, weights, factor=None):
+    return grid.gradient(_flux(grid.gradient(x), weights, factor), adjoint=True)
 
 
 def face_equilibrium(
@@ -100,6 +151,7 @@ def face_equilibrium(
     prescribed: torch.Tensor | None = None,
     values: torch.Tensor | None = None,
     active: torch.Tensor | None = None,
+    factor: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Solve (D.H W D + shift I)u = masked load with zero inactive response.
 
@@ -107,18 +159,19 @@ def face_equilibrium(
     nonnegative. Derivatives target the linear equilibrium, with convergence
     checked on the primal, tangent and adjoint solves. Optional prescribed
     sites remain connected but take fixed Dirichlet data from values.
+    Optional factor augments W as in face_diffusion.
     """
     from . import _grid_equilibrium
     from ._differences import _AllValid
 
     _grid_equilibrium.check(load, shift, iters, tol)
-    grid, active, _, w = _faces(load, weights, axes, spacing, boundary, active)
+    grid, active, enabled, w = _faces(load, weights, axes, spacing, boundary, active)
     if not bool(_AllValid.apply(torch.isfinite(w) & (w >= 0))):
         raise ValueError("need finite nonnegative conductivities on active faces")
     return _grid_equilibrium.solve(
         grid,
         load,
-        (w,),
+        _material(w, factor, enabled),
         _diffusion,
         shift,
         iters,
@@ -138,13 +191,15 @@ def dirichlet_poisson(
     values: torch.Tensor,
     iters: int,
     tol: float,
+    factor: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Solve unshifted D.H W D u = load inside a real masked CPU grid.
 
     Fix values on active sites with any missing axial neighbour, including
     beyond the array. Return zero outside. All axes participate, in order.
     Positive face conductivities connect every interior site to fixed data.
-    For harmonic background extension give zero load and unit weights.
+    Optional factor augments W as in face_diffusion. For harmonic
+    background extension give zero load, unit weights and no factor.
     """
     from . import _grid_equilibrium
     from ._differences import _AllValid, _spacing
@@ -176,7 +231,7 @@ def dirichlet_poisson(
     return _grid_equilibrium.solve(
         grid,
         load,
-        (w,),
+        _material(w, factor, enabled),
         _diffusion,
         None,
         iters,
