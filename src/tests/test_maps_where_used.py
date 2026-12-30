@@ -105,6 +105,27 @@ def test_other_numbers_at_the_same_address(passes, monkeypatch):
     assert float((op._apply_native(x) - 2 * first).norm() / first.norm()) < 1e-6
 
 
+@pytest.mark.parametrize("threads", [1, 2])
+def test_other_numbers_while_some_threads_rest(threads, passes, monkeypatch):
+    """A thread without work in this run still holds what it made in the one before,
+    which the others looked up: most of the image had the old maps."""
+    monkeypatch.setattr(_composed, "_library", lambda d: _composed._entries(passes))
+    kernels = torch.randn(4, 6, 6, 6, dtype=torch.complex64)
+    C = mr.CoilKernels(kernels, (16, 20, 24))
+    F = mr.FFT(C.oshape, axes=(1, 2, 3))
+    op = _composed.composed(F @ C, torch.device("cpu"))
+    x = torch.randn(C.ishape, dtype=torch.complex64)
+    before = torch.get_num_threads()
+    try:
+        torch.set_num_threads(4)
+        first = op._apply_native(x)
+        kernels.mul_(2)
+        torch.set_num_threads(threads)
+        assert float((op._apply_native(x) - 2 * first).norm() / first.norm()) < 1e-6
+    finally:
+        torch.set_num_threads(before)
+
+
 def test_passes_cut_to_a_small_cache():
     """Every test above, with a cache of a core that holds 256 numbers: a thread makes
     the maps for some rows, and for those that fold on each other."""

@@ -83,7 +83,16 @@ components. Only free loads and free initial entries participate.
 The fixed mask remains constant while prescribed data are trainable.
 The shifted system must be positive definite on free components.
 A fully prescribed system has no free residual and the first requested
-step raises. Springs and reaction output remain specific to equilibrium.
+step raises. Reaction output remains specific to equilibrium.
+
+Optional `springs=(rate, anchor)` follow the same component convention
+as the equilibrium helpers. With diagonal rate matrix D and anchor
+motion a, add P D a to the free load and P D P to the stiffness.
+The rate on prescribed components is removed before multiplying by
+the anchor. This avoids overflow from fixed components even when
+their rate times the absolute anchor position exceeds float32 range.
+The free spring rates and anchors are differentiable through the
+specified finite recurrence.
 
 Derivatives follow the requested finite recurrence, including dependence
 on the initial guess. No equilibrium or convergence claim is made. The
@@ -97,8 +106,8 @@ recomputation. Omit `checkpoint_every` for forward derivatives.
 differentiating the full strain energy twice. A complex128 Galerkin
 projection onto the initial residual and its image under the shifted
 system checks the two-step iterate, gradients and mixed Hessian products
-in load, material, spacing, start, shift, stress-free strain and prescribed
-motion. The constrained reference eliminates prescribed columns and
+in load, material, spacing, start, shift, stress-free strain, prescribed
+motion, spring rates and anchors. The constrained reference eliminates prescribed columns and
 retains only the free rows before constructing its Krylov basis. With
 stress-free strain the reference obtains the force offset from the energy
 gradient at zero displacement. The reference residual remains nonzero
