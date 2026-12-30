@@ -42,9 +42,9 @@ system. Separate planning measurements from execution measurements.
 
 - [x] [Cartesian parallel imaging](#cartesian-reconstruction) with regular and irregular sampling.
 - [ ] Non-Cartesian and temporal subspace imaging with paired adjoints.
-- [ ] Quantitative reconstruction with dictionary projection inside the loop.
-- [ ] Nonlinear relaxation fitting with nonzero residual and a mixed derivative.
-- [ ] Spatial regularization and finite-strain mechanics with boundaries.
+- [x] [Quantitative reconstruction](quantitative-integration.md) with dictionary projection inside the loop.
+- [x] [Nonlinear relaxation fitting](echo-integration.md) with nonzero residual and a mixed derivative.
+- [x] [Spatial regularization and finite-strain mechanics](mechanics-integration.md) with boundaries.
 
 ## 3. Review each parent issue
 
