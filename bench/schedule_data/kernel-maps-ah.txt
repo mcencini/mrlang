@@ -1,0 +1,38 @@
+c00-47 and c01-47 (192, 4 and 8 coils, maps from kernels, AH): which way each start took.
+Files k47-*: main 016b63a9 (m016) and with 684 and 686 (j686); k47w-*: main 016b63a9, with the wisdom file kept.
+ms: the ordinary call; add_us: the additions of a coil's image, of one call; trial: 'plain' is the library's
+transform, 'lines' the line kernels, one coil, ms, the entry in the wisdom file written between the start and the
+runner's 'retirement' (which makes its own entry); '-': only the later entry was caught.
+
+k47-j686-1   c00-47   6.674 ms  peak 162.0 MiB  cufft  card   6423 us in 35  add_us   919 in 3  trial - 
+k47-j686-1   c01-47  13.414 ms  peak 162.0 MiB  cufft  card  13161 us in 71  add_us  2149 in 7  trial - 
+k47-j686-1   c01-47  10.100 ms  peak 115.6 MiB  lines  card   9750 us in 48  add_us     0 in 0  trial - 
+k47-j686-1   c00-47   5.210 ms  peak 115.6 MiB  lines  card   4866 us in 24  add_us     0 in 0  trial - 
+k47-j686-2   c00-47   5.205 ms  peak 115.6 MiB  lines  card   4855 us in 24  add_us     0 in 0  trial - 
+k47-j686-2   c01-47  10.073 ms  peak 115.6 MiB  lines  card   9706 us in 48  add_us     0 in 0  trial - 
+k47-j686-2   c01-47  10.068 ms  peak 115.6 MiB  lines  card   9725 us in 48  add_us     0 in 0  trial - 
+k47-j686-2   c00-47   5.207 ms  peak 115.6 MiB  lines  card   4860 us in 24  add_us     0 in 0  trial - 
+k47-m016-1   c00-47   5.211 ms  peak 115.6 MiB  lines  card   4867 us in 24  add_us     0 in 0  trial - 
+k47-m016-1   c01-47  10.078 ms  peak 115.6 MiB  lines  card   9724 us in 48  add_us     0 in 0  trial - 
+k47-m016-1   c01-47  13.416 ms  peak 162.0 MiB  cufft  card  13166 us in 71  add_us  2149 in 7  trial - 
+k47-m016-1   c00-47   5.219 ms  peak 115.6 MiB  lines  card   4866 us in 24  add_us     0 in 0  trial - 
+k47-m016-2   c00-47   6.673 ms  peak 162.0 MiB  cufft  card   6442 us in 35  add_us   922 in 3  trial - 
+k47-m016-2   c01-47  10.075 ms  peak 115.6 MiB  lines  card   9710 us in 48  add_us     0 in 0  trial - 
+k47-m016-2   c01-47  10.075 ms  peak 115.6 MiB  lines  card   9723 us in 48  add_us     0 in 0  trial - 
+k47-m016-2   c00-47   5.209 ms  peak 115.6 MiB  lines  card   4856 us in 24  add_us     0 in 0  trial - 
+k47w-1       c00-47   5.099 ms  peak 115.6 MiB  lines  card   4747 us in 24  add_us     0 in 0  trial - 
+k47w-1       c01-47  13.420 ms  peak 162.0 MiB  cufft  card  13152 us in 71  add_us  2146 in 7  trial {'lines': 1.2747, 'plain': 1.2647} plain
+k47w-1       c01-47  13.409 ms  peak 162.0 MiB  cufft  card  13162 us in 71  add_us  2146 in 7  trial {'lines': 1.2743, 'plain': 1.2734} plain
+k47w-1       c00-47   6.672 ms  peak 162.0 MiB  cufft  card   6428 us in 35  add_us   921 in 3  trial - 
+k47w-2       c00-47   6.676 ms  peak 162.0 MiB  cufft  card   6423 us in 35  add_us   919 in 3  trial {'lines': 1.2722, 'plain': 1.2684} plain
+k47w-2       c01-47   9.849 ms  peak 115.6 MiB  lines  card   9500 us in 48  add_us     0 in 0  trial - 
+k47w-2       c01-47  10.074 ms  peak 115.6 MiB  lines  card   9735 us in 48  add_us     0 in 0  trial {'lines': 1.2604, 'plain': 1.2711} lines
+k47w-2       c00-47   5.215 ms  peak 115.6 MiB  lines  card   4864 us in 24  add_us     0 in 0  trial {'lines': 1.2565, 'plain': 1.2722} lines
+k47w-3       c00-47   6.677 ms  peak 162.0 MiB  cufft  card   6422 us in 35  add_us   923 in 3  trial - 
+k47w-3       c01-47  10.067 ms  peak 115.6 MiB  lines  card   9712 us in 48  add_us     0 in 0  trial {'lines': 1.263, 'plain': 1.2736} lines
+k47w-3       c01-47  13.414 ms  peak 162.0 MiB  cufft  card  13153 us in 71  add_us  2147 in 7  trial {'lines': 1.2701, 'plain': 1.2697} plain
+k47w-3       c00-47   6.673 ms  peak 162.0 MiB  cufft  card   6423 us in 35  add_us   919 in 3  trial - 
+k47w-4       c00-47   6.673 ms  peak 162.0 MiB  cufft  card   6434 us in 35  add_us   924 in 3  trial - 
+k47w-4       c01-47  13.424 ms  peak 162.0 MiB  cufft  card  13166 us in 71  add_us  2152 in 7  trial {'lines': 1.2745, 'plain': 1.2732} plain
+k47w-4       c01-47  13.417 ms  peak 162.0 MiB  cufft  card  13139 us in 71  add_us  2146 in 7  trial - 
+k47w-4       c00-47   5.209 ms  peak 115.6 MiB  lines  card   4867 us in 24  add_us     0 in 0  trial - 
