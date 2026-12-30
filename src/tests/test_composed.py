@@ -1746,8 +1746,13 @@ def test_planes_take_four_weights_at_each_end(library, monkeypatch):
             factors = [*there, mask, *[x.H for x in reversed(there)]]
             op = _Compose(list(reversed(factors)), simple=True)
             ways = _composed.ways(op, torch.device("cpu"))
+            # The other order of the two is refused where its planes are too large.
             (name,) = (
-                w for w in ways if w.startswith("3d ") and w.endswith(" / planes 4")
+                w
+                for w, how in ways.items()
+                if w.startswith("3d ")
+                and w.endswith(" / planes 4")
+                and not isinstance(how, str)
             )
             for held in "01":
                 monkeypatch.setenv("MRLANG_PLANES_HELD", held)
