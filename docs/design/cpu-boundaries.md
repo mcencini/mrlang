@@ -35,6 +35,31 @@ On heterogeneous or incomplete hosts use the default fixed thresholds
 or pass an explicit `--cache-kib`. Each result records the sizing source,
 the value used when applicable, and the separately queried CPU facts.
 
+### Requested workers and observed CPU time
+
+The target includes `cpu_max` from the conventional Linux cgroup v2
+mount. Entries start at the calling process's group and continue to
+the visible root. A null entry means unknown. A null quota with a
+known period denotes `max` at that level. Hidden ancestors may impose
+further limits. Each traversal pair also records process CPU milliseconds
+and the number of distinct pool threads that handled tasks in local,
+sweep order. The latter does not measure simultaneous execution. Cgroup
+throttling deltas bracket the timed rounds, exclude the warmups and
+include unrelated work in each group. Missing or reset counters are
+omitted. Ancestor counters can overlap, so do not sum them.
+
+In a [shared-host control](data/cpu-worker-capacity.jsonl) with
+`--host-l2 --rounds 4`, the affinity allowed five logical CPUs while the
+visible quota was 400,000 µs per 100,000 µs period. Other CPU jobs ran
+concurrently. All 24 groups of paired traversals agreed numerically in
+warmup and all recorded some cgroup throttling. Four requested workers
+participated in all 96 calls at that setting. For eight requested workers,
+13 of 96 calls used fewer than eight threads. Across individual calls
+the median ratio of process CPU time to elapsed time was 1.70 at four
+workers and 1.92 at eight. The ratios include dispatch and waiting.
+Use these records to flag an unreliable comparison. They cannot isolate
+the cost of a schedule or establish an optimal worker count.
+
 ## Independent traversal control
 
 Run from the root using NumPy 2.3.5. The commands below use the same case

@@ -21,6 +21,14 @@ class Traversal(unittest.TestCase):
             case = replace(probe, shape=(8, 12, 16), workers=workers)
             result = run(case, 4, 17)
             self.assertEqual(len(result["local_sweep_ms"]), 4)
+            for key in ("process_ms", "participating_threads"):
+                self.assertEqual(len(result[key]), 4)
+                for local, sweep in result[key]:
+                    for value in (local, sweep):
+                        if key == "process_ms":
+                            self.assertGreaterEqual(value, 0)
+                        else:
+                            self.assertTrue(1 <= value <= workers)
             self.assertEqual(result["nominal_bytes"], 8 * 12 * 16 * 8)
             self.assertGreater(result["median_ratio"], 0)
             self.assertGreaterEqual(result["mad_ratio"], 0)
