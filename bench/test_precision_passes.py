@@ -26,6 +26,8 @@ def test_matched_precision(cpu_lines):
     results = list(rows())
     assert len({row["kind"] for row in results}) == 4
     for row in results:
+        assert not row["matched_values"]
+        assert row["runtime_cpu_level"] == passes._runtime.cpu_level()
         full, narrow = row["results"]
         assert full["storage"] == "torch.complex64"
         assert narrow["storage"] == "torch.bfloat16"
@@ -37,6 +39,26 @@ def test_matched_precision(cpu_lines):
             assert result["original"] < row["tolerance"]
             assert result["stored"] < 2e-5
             assert result["modeled"] <= row["budget"]
+
+
+def test_matched_values_keep_original_gate(cpu_lines, monkeypatch):
+    inputs = {}
+    prepare = passes.prepare
+
+    def capture(maps, mask, storage, name):
+        inputs[storage] = torch.view_as_real(maps).clone()
+        return prepare(maps, mask, storage, name)
+
+    monkeypatch.setattr(passes, "prepare", capture)
+    row = next(rows(matched_values=True))
+    assert row["matched_values"]
+    full, source = inputs[torch.complex64], inputs[torch.bfloat16]
+    assert not torch.equal(full, source)
+    assert torch.equal(full, source.bfloat16().float())
+    for result in row["results"]:
+        assert result["stored"] < 2e-5 < result["original"] < row["tolerance"]
+    with pytest.raises(ArithmeticError, match="original"):
+        next(rows(matched_values=True, tolerance=1e-5))
 
 
 def test_refuse_mismatched_requirements(cpu_lines):

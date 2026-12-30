@@ -430,3 +430,38 @@ Worst relative errors were below 0.00166 against original maps and
 between runs. These are development measurements of repeated general
 passes. Full solves, INT8 projection, comparison against specialized
 implementations and GPU qualification each need their own evidence.
+
+### Controlling the map values
+
+Add `--matched-values` to feed the FP32 pass the exact values represented
+by the BF16 pairs. Both now use the same complex128 reference for stored
+values. Both must still meet the original unrounded image tolerance. This
+isolates the effect of representation and execution at fixed map values.
+Keep the default comparison for end-to-end accuracy against full precision.
+
+In a CPU development replay on a shared Xeon Platinum 8573C, only the
+target of the general lines library changed. Both builds used the
+`support.cu` and `any.cu` host code at `e7be2ca7` with GCC 14.2,
+`-O3 -ffp-contract=fast -fno-math-errno -fopenmp-simd`. The runtime and
+CPU affinity stayed fixed. The JSON field `runtime_cpu_level` describes
+runtime selection. Identify the actual lines build by `lines_sha256`.
+
+We used the command above with `--matched-values --rounds 16 --repeats 16`
+at each size, swapping the order of the two builds on the second run.
+Each row summarizes eight BF16 / FP32 ratios (four patterns twice).
+The last column counts individual paired rounds where BF16 ran faster.
+
+| Lines target | Size | Median ratio | Range | Ratios ≤ 1 | Rounds won |
+|---|---|---:|---:|---:|---:|
+| x86-64 | 128² | 1.088 | 0.945–1.172 | 1/8 | 52/128 |
+| x86-64 | 256² | 1.051 | 0.993–1.121 | 1/8 | 52/128 |
+| x86-64-v4 | 128² | 0.997 | 0.883–1.111 | 4/8 | 72/128 |
+| x86-64-v4 | 256² | 0.944 | 0.858–0.998 | 8/8 | 79/128 |
+
+The respective SHA-256 digests were
+`03f6ec40e730677519f2ca37bae127cf9e4160d7351b0096f64c847e531c638d` and
+`b41d06c16fbc0d84dc2020080e5a898ed582055f6098a3c456d7cc2c0cf702a6`.
+All passes stayed within the 8 MiB model. Relative errors were below
+0.00166 against the original and 2.07e-7 against stored values. The
+strict speed check still failed for some small cases even on v4.
+The spread across runs warrants keeping the per-pattern check.
