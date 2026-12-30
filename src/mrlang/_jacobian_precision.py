@@ -7,9 +7,9 @@ import torch
 
 from . import _composed
 from ._autograd import live, tracked
-from ._linop import Mix, RealPart, as_given, refilled
+from ._linop import LinearOperator, Mix, RealPart, as_given, refilled
 from ._nlop import NonlinearOperator
-from ._operator_precision import PrecisionPlan, _precision_candidates
+from ._operator_precision import PrecisionPlan, _bound, _retained, _stage_candidates
 
 
 def _check(x, shape):
@@ -37,18 +37,23 @@ class JacobianPlan:
     _back: _composed.Composed
     normal_error_bound: float
     workspace_bytes: int
-
-    @property
-    def error_bound(self):
-        return self.matrix.error_bound
+    error_bound: float
+    encoding: PrecisionPlan | None = None
+    _encoding_back: _composed.Composed | None = None
 
     @property
     def retained_bytes(self):
-        return self.matrix.retained_bytes
+        return self.matrix.retained_bytes + (
+            self.encoding.retained_bytes if self.encoding else 0
+        )
 
     def jvp(self, dx: torch.Tensor) -> torch.Tensor:
         """Apply the planned Jacobian at the fixed point."""
         _check(dx, self.ishape)
+        y = self._signal(dx)
+        return self.encoding.operator(y) if self.encoding else y
+
+    def _signal(self, dx):
         v = dx.clone(memory_format=torch.contiguous_format)
         v[: self.reals].imag.zero_()
         a, b = self.matrix.operator(v).chunk(2)
@@ -58,6 +63,8 @@ class JacobianPlan:
     def vjp(self, dy: torch.Tensor) -> torch.Tensor:
         """Apply its adjoint for Re <x, y>."""
         _check(dy, self.oshape)
+        if self._encoding_back is not None:
+            dy = self._encoding_back(dy)
         u = dy.new_empty(self._back.ishape)
         a, b = u.chunk(2)
         a.copy_(dy)
@@ -75,6 +82,7 @@ def plan_jacobian(
     model: NonlinearOperator,
     x: torch.Tensor,
     *,
+    encoding: LinearOperator | None = None,
     max_error: float = 0.0,
     max_bytes: int | None = None,
     max_normal_error: float | None = None,
@@ -83,7 +91,9 @@ def plan_jacobian(
     """Bind generated CPU products for a fixed voxelwise linearization.
 
     Requires a complex64 matrix after an unscaled leading real projection,
-    as in LookLocker and unsmoothed MultiEcho. max_error bounds absolute
+    as in LookLocker and unsmoothed MultiEcho. An optional fixed encoding
+    follows the derivative and shares its precision and workspace budgets.
+    Products then use the encoded output shape. max_error bounds absolute
     coefficient error for jvp and vjp per unit input norm. normal has a
     separate bound optionally limited by max_normal_error. Both exclude
     floating-point execution error. max_bytes covers retained tensors and
@@ -96,6 +106,11 @@ def plan_jacobian(
     """
     if not isinstance(model, NonlinearOperator):
         raise TypeError("expected a NonlinearOperator")
+    if encoding is not None:
+        if not isinstance(encoding, LinearOperator):
+            raise TypeError("encoding must be a LinearOperator")
+        if encoding.ishape != model.oshape:
+            raise ValueError("encoding input must match model output")
     if max_normal_error is not None and (
         type(max_normal_error) not in (int, float)
         or not math.isfinite(max_normal_error)
@@ -161,21 +176,25 @@ def plan_jacobian(
     y = 8 * math.prod(jac.oshape)
     refusals = []
     over = False
-    for plan, (norm,) in _precision_candidates(stacked, max_error, max_bytes, uses):
+    stages = (stacked,) if encoding is None else (stacked, encoding)
+    for plans, error, groups, flags in _stage_candidates(
+        stages, max_error, max_bytes, uses
+    ):
+        plan = plans[0]
         if plan.operator.oshape != (2 * jac.oshape[0], *jac.oshape[1:]):
             raise ValueError("stacked output does not match model")
-        # Stacking preserves the original block Frobenius norm. Reuse
-        # that FP64 measurement instead of rescanning complex weights.
-        d = plan.error_bound
-        bound = d * (2 * norm + d)
+        # Stacking preserves the complex block Frobenius norm. Apply
+        # the same scalar majorant twice for J* E* E J. The reverse
+        # order does not affect the positive product bound.
+        bound = _bound(groups * 2, flags * 2)
         storage = plan.weights[0].storage
         if max_normal_error is not None and bound > max_normal_error:
             refusals.append(
                 f"{storage} normal bound {bound:g} exceeds {max_normal_error:g}"
             )
-            # A full matrix always satisfies this bound. Distinguish an
-            # impossible byte cap from an unavailable reverse kernel.
-            minimum = stacked.weights.nbytes + max(x.nbytes + 2 * y, 3 * y)
+            # All-full storage always has zero coefficient error.
+            z = 8 * math.prod(encoding.oshape) if encoding is not None else 0
+            minimum = sum(g.w.nbytes for g in groups) + max(x.nbytes + 2 * y, 3 * y + z)
             over |= max_bytes is not None and minimum > max_bytes
             continue
         back = _composed.composed(plan.operator.op.H, torch.device("cpu"))
@@ -186,8 +205,36 @@ def plan_jacobian(
         # Both directions share the same matrix. During normal(), the forward
         # result survives until the adjoint has consumed the doubled input.
         work = max(x.nbytes + 2 * y + plan.workspace_bytes, 3 * y + 8 * back.work)
-        if max_bytes is not None and plan.retained_bytes + work > max_bytes:
-            needed = plan.retained_bytes + work
+        retained = plan.retained_bytes
+        encoded = reverse = None
+        shape = jac.oshape
+        if encoding is not None:
+            encoded = plans[1]
+            if (
+                encoded.operator.ishape != jac.oshape
+                or encoded.operator.oshape != encoding.oshape
+            ):
+                raise ValueError("encoding snapshot shape mismatch")
+            reverse = _composed.composed(encoded.operator.op.H, torch.device("cpu"))
+            if isinstance(reverse, str) or reverse.called is None:
+                why = reverse if isinstance(reverse, str) else "no native CPU call"
+                refusals.append(f"encoding adjoint unavailable: {why}")
+                continue
+            encoded = replace(
+                encoded, retained_bytes=_retained(encoded.operator, reverse)
+            )
+            retained += encoded.retained_bytes
+            shape = encoded.operator.oshape
+            # A normal keeps its encoded output z through the reverse.
+            # The two stages run sequentially and release their scratch.
+            z = 8 * math.prod(shape)
+            work = max(
+                work,
+                z + 3 * y + 8 * back.work,
+                y + z + max(encoded.workspace_bytes, 8 * reverse.work),
+            )
+        needed = retained + work
+        if max_bytes is not None and needed > max_bytes:
             refusals.append(f"{storage} needs {needed} bytes with Jacobian workspace")
             over = True
             continue
@@ -199,7 +246,16 @@ def plan_jacobian(
                 plan, weights=(weight,), refusals=plan.refusals + tuple(refusals)
             )
         return JacobianPlan(
-            jac.ishape, jac.oshape, projection.count, plan, back, bound, work
+            jac.ishape,
+            shape,
+            projection.count,
+            plan,
+            back,
+            bound,
+            work,
+            error,
+            encoded,
+            reverse,
         )
     if over:
         raise MemoryError("no qualifying Jacobian storage and workspace fit max_bytes")

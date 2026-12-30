@@ -246,3 +246,101 @@ def test_tiny_normal_still_requires_exact_storage_at_zero():
     assert exact.matrix.weights[0].storage == torch.float32
     assert "normal bound" in exact.matrix.weights[0].reason
     assert exact.normal_error_bound == 0
+
+
+def acquisition():
+    model, signal, x, dx, _ = fixture("echo")
+    g = torch.Generator().manual_seed(871)
+    maps = torch.randn((3, 3, 5), generator=g, dtype=dx.dtype)
+    mask = (torch.rand(model.oshape, generator=g) > 0.3).float()
+    encoding = mr.Sense(maps, image_shape=model.oshape, mask=mask)
+    dy = torch.randn(encoding.oshape, generator=g, dtype=x.dtype)
+
+    def measured(z):
+        images = signal(z) * maps.cdouble()[:, None]
+        axes = (-2, -1)
+        shifted = torch.fft.ifftshift(images, dim=axes)
+        data = torch.fft.fftn(shifted, dim=axes, norm="ortho")
+        return torch.fft.fftshift(data, dim=axes) * mask
+
+    return model, measured, x, dx, dy, encoding, maps
+
+
+@pytest.mark.parametrize("limit", [0.0, 0.02, 0.04])
+def test_encoded_products(limit):
+    model, measured, x, dx, dy, encoding, maps = acquisition()
+    p = mr.plan_jacobian(model, x, encoding=encoding, max_error=limit)
+    assert p.oshape == encoding.oshape
+    assert p.error_bound <= limit
+    assert p.matrix.weights[0].storage == (torch.bfloat16 if limit else torch.float32)
+    assert p.encoding.weights[-1].storage == (
+        torch.bfloat16 if limit == 0.04 else torch.complex64
+    )
+    point = x.cdouble()
+    tangent = torch.func.jvp(measured, (point,), (dx.cdouble(),))[1]
+    _, pull = torch.func.vjp(measured, point)
+    for result, want, scale, bound in [
+        (p.jvp(dx), tangent, dx, p.error_bound),
+        (p.vjp(dy), pull(dy.cdouble())[0], dy, p.error_bound),
+        (p.normal(dx), pull(tangent)[0], dx, p.normal_error_bound),
+    ]:
+        assert (result.cdouble() - want).norm() <= (bound + 5e-6) * scale.norm()
+    before = p.normal(dx)
+    maps.zero_()
+    assert torch.equal(before, p.normal(dx))
+
+
+def test_encoded_joint_limits_and_reuse():
+    model, _, x, _, dy, encoding, _ = acquisition()
+
+    def plan(products, **kw):
+        return mr.plan_jacobian(
+            model,
+            x,
+            encoding=encoding,
+            max_error=0.04,
+            expected_products=products,
+            **kw,
+        )
+
+    short, long = (1, 0, 0), (0, 0, 7)
+    high, low = plan(short), plan(long)
+    assert high.error_bound == 0 < low.error_bound
+    assert low.matrix.expected_uses == low.encoding.expected_uses == 14
+    assert low.retained_bytes < high.retained_bytes
+    assert low.workspace_bytes >= 3 * math.prod(model.oshape) * 8 + dy.nbytes
+    cap = low.retained_bytes + low.workspace_bytes
+    assert plan(short, max_bytes=cap).retained_bytes == low.retained_bytes
+    with pytest.raises(MemoryError):
+        plan(long, max_bytes=cap - 1)
+    with pytest.raises(MemoryError):
+        plan(long, max_bytes=cap, max_normal_error=0)
+    middle = plan(long, max_normal_error=0.4)
+    assert middle.normal_error_bound <= 0.4 < low.normal_error_bound
+    assert low.retained_bytes < middle.retained_bytes < high.retained_bytes
+    assert any("normal bound" in why for why in middle.matrix.refusals)
+
+
+def test_encoded_refusals():
+    model, _, x, _, _, encoding, maps = acquisition()
+    with pytest.raises(TypeError, match="LinearOperator"):
+        mr.plan_jacobian(model, x, encoding=model)
+    with pytest.raises(ValueError, match="encoding input"):
+        mr.plan_jacobian(model, x, encoding=encoding.H)
+    p = mr.plan_jacobian(model, x, encoding=encoding)
+    with pytest.raises(ValueError, match="shape"):
+        p.vjp(x)
+    maps.requires_grad_()
+    with pytest.raises(ValueError, match="fixed"):
+        mr.plan_jacobian(model, x, encoding=encoding)
+
+
+def test_attenuation_can_admit_a_larger_local_perturbation():
+    model, _, x, _, _ = fixture("locker")
+    local = mr.plan_jacobian(model, x, max_error=0.1)
+    limit = local.error_bound / 2
+    encoding = mr.Diagonal(torch.full(model.oshape, 0.25))
+    p = mr.plan_jacobian(model, x, encoding=encoding, max_error=limit)
+    assert p.matrix.error_bound == local.error_bound > limit
+    assert p.error_bound == local.error_bound / 4
+    assert p.normal_error_bound == local.normal_error_bound / 16
