@@ -742,7 +742,9 @@ def mapped_libraries() -> dict:
         f = Path(w[5].removesuffix(" (deleted)"))
         here = place(f) if f.exists() else {}
         same = w[5] == str(f) and here.get("inode") == int(w[4])
-        out[f.name] = here | dict(device=w[3], inode=int(w[4]), is_the_file=same)
+        found = here | dict(device=w[3], inode=int(w[4]), is_the_file=same)
+        if out.setdefault(f.name, found) != found:  # two files of one name
+            out[f.name] = out[f.name] | dict(is_the_file=False, also=found)
     return dict(sorted(out.items()))
 
 
@@ -1861,6 +1863,15 @@ class Row:
         ) | dict(cold_peak_bytes=first["driver_peak_bytes"])
 
 
+def shipped_libraries() -> list[Path]:
+    """All of the build under test: one folder, whose names are all different, and in
+    which nothing may be written until the run has ended."""
+    files = sorted(Path("src").rglob("*.so"))
+    if not files or len({f.name for f in files}) != len(files):
+        raise ValueError("no libraries, or two of one name")
+    return files
+
+
 def about(args, manifest: dict) -> dict:
     """What there is to say of the run, from a process of its own."""
     import dataclasses
@@ -1872,7 +1883,7 @@ def about(args, manifest: dict) -> dict:
 
     card = args.device == "cuda"
     dev = torch.device("cuda", 0) if card else torch.device("cpu")
-    files = sorted(Path("src").rglob("*.so"))
+    files = shipped_libraries()
     out = dict(
         now(args),
         protocol=2,
@@ -1884,6 +1895,7 @@ def about(args, manifest: dict) -> dict:
         libraries_sha256={f.name: sha(f) for f in files},
         libraries_stamp={f.name: stamp(f) for f in files},
         libraries_place={f.name: place(f) for f in files},
+        libraries_folder=sorted({str(f.parent) for f in files}),
         library_bytes=sum(f.stat().st_size for f in files),
         tolerance=st.CLOSE,
         rounds=ROUNDS,
@@ -2239,7 +2251,7 @@ def main() -> None:
             print(f"{said(row)}{other}  [{row['process_s']:.0f} s]", flush=True)
     # The hashes once more, behind the last row: nothing was exchanged in between.
     then = json.loads(beside.read_text())
-    then["libraries_sha256_after"] = {f.name: sha(f) for f in sorted(Path("src").rglob("*.so"))}
+    then["libraries_sha256_after"] = {f.name: sha(f) for f in shipped_libraries()}
     beside.write_text(json.dumps(then, indent=1))
     if then["libraries_sha256_after"] != then["libraries_sha256"]:
         print("THE LIBRARIES CHANGED DURING THE RUN")
