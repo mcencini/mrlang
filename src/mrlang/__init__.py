@@ -68,6 +68,7 @@ from ._linop import (
     Resize,
     Sampling,
 )
+from ._many_solve import solve_many
 from ._misfit import Misfit
 from ._model import IRGNMBlock, SignalModel, gauss_newton, irgnm
 from ._nlop import NonlinearOperator, TorchFunction
@@ -175,6 +176,7 @@ __all__ = [
     "cg_steps",
     "LeastSquares",
     "solve",
+    "solve_many",
     "least_squares",
     "tune_least_squares",
     "tune_sense_storage",
