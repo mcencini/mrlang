@@ -78,8 +78,6 @@ def test_budget_and_pins(monkeypatch):
     with pytest.raises(MemoryError):
         mr.solve(task, memory=low.peak_planned_bytes - 1, **options)
     for pin in (
-        dict(method="lsmr"),
-        dict(method="lsqr"),
         dict(method="direct"),
         dict(precision="double"),
         dict(implicit=True),
@@ -149,3 +147,58 @@ def test_complex_weight_guard():
     if not plan.eligible:
         assert plan.reason in fit.refusals[0]
     assert independent(task, fit.x) < 1e-5
+
+
+@pytest.mark.parametrize("method", ["lsmr", "lsqr"])
+@pytest.mark.parametrize("weighted", [False, True])
+def test_bidiagonal_original_equation(method, weighted):
+    task = problem()
+    if weighted:
+        mask, fft, coils = task.encoding._factors()
+        weights = as_given(mask).expand(mask.oshape) * torch.linspace(0.7, 1, 64)
+        a = mr.Diagonal(weights) @ fft @ coils
+        task = mr.LeastSquares(a, a(disc(64)), task.damp)
+    plain = mr.solve(task, method=method, iters=150)
+    fit = mr.solve(task, method=method, precond="auto", iters=150)
+    assert fit.result.method == method
+    assert "Jacobi" in fit.result.reason and not fit.refusals
+    assert fit.result.iterations < plain.result.iterations
+    assert fit.result.adjoint_calls == fit.result.forward_calls + 2
+    assert fit.result.forward_calls > fit.result.iterations
+    assert independent(task, fit.x) <= 1e-5
+    assert fit.result.normal_residual <= 1e-5 * fit.result.initial_normal_residual
+    torch.testing.assert_close(
+        fit.result.residual, float((task.encoding(fit.x) - task.data).cdouble().norm())
+    )
+
+
+@pytest.mark.parametrize("method", ["lsqr", "lsmr", "cg"])
+def test_required_jacobi_and_budget(method):
+    task = problem()
+    fit = mr.solve(task, method=method, precond="jacobi")
+    cap = fit.peak_planned_bytes
+    locked = mr.solve(task, method=method, precond="jacobi", memory=cap)
+    torch.testing.assert_close(locked.x, fit.x)
+    with pytest.raises(MemoryError, match="Jacobi needs"):
+        mr.solve(task, method=method, precond="jacobi", memory=cap - 1)
+    fallback = mr.solve(task, method=method, precond="auto", memory=cap - 1)
+    assert fallback.result.method == method and fallback.peak_planned_bytes < cap
+    assert "Jacobi needs" in fallback.refusals[0]
+    with pytest.raises(ValueError, match="spread"):
+        mr.solve(problem(1), method=method, precond="jacobi")
+    with pytest.raises(ValueError, match="pin"):
+        mr.solve(task, precond="jacobi")
+
+
+@pytest.mark.parametrize("method", ["lsmr", "lsqr"])
+def test_bad_bidiagonal_result_rejected(monkeypatch, method):
+    def corrupt(a, b, chosen, size, n, m, iters, check, damp, tol):
+        assert chosen == method and damp == 0
+        assert b.shape == a.oshape and not b[-1].any()
+        return b.new_zeros(a.ishape), 1, [0.0, 0.0, 1.0, 1.0, 1.0]
+
+    monkeypatch.setattr(_least_squares, "_run", corrupt)
+    with pytest.raises(
+        FloatingPointError, match=f"Jacobi {method.upper()} failed original"
+    ):
+        mr.solve(problem(), method=method, precond="jacobi")

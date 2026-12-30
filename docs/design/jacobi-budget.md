@@ -1,11 +1,14 @@
 # Optional Cartesian Jacobi in mr.solve
 
 `mr.solve(problem, precond="auto")` lets the CPU planner consider
-Jacobi scaling **if it chooses CG**. Use `method="cg"` to require CG.
-Omitting the option or passing `precond=None` keeps CG unpreconditioned.
-The method is selected independently, so an automatic direct reduction
-still takes priority. Explicit direct, LSQR, LSMR and factor precision
-pins conflict with this option. So does `implicit=True`. For a custom
+Jacobi scaling for CG, LSQR or LSMR. Omit the option or pass
+`precond=None` to keep iteration unscaled. To require a scaled
+solve, pin both choices, for example
+`mr.solve(problem, method="lsmr", precond="jacobi")`. A required
+preconditioner that fails a guard raises. With automatic selection a
+direct reduction still takes priority. Explicit direct and factor
+precision pins conflict with preconditioning, as does `implicit=True`.
+For a custom
 preconditioner use the existing `mr.cg` interface.
 
 This is for a fixed, positively damped Cartesian SENSE encoding with
@@ -14,7 +17,7 @@ image RHS and shift. That plan checks the paired normal, full-precision
 factors, setup space, image size, iteration cap, diagonal spread and
 inverse range. Even a mathematically equivalent rewrite may remove the
 explicit pairing evidence. Inspect `fit.refusals` for a decline. A
-declined plan leaves CG unchanged and includes any extra setup adjoint
+declined automatic plan leaves the method unchanged and includes any extra setup adjoint
 in `fit.result.adjoint_calls`. Memory optimization skips setup. The
 selected plan appears in `fit.result.reason`.
 
@@ -34,6 +37,12 @@ S Aᴴ b. The damping row scales too. A scalar ridge on y would change
 the solution. The stacked operator uses the encoding and its adjoint
 without building the full normal matrix.
 
+For LSQR and LSMR the native bidiagonalization directly uses the same
+stacked operator and its adjoint, with data (b, 0). Its scalar damping
+argument is zero since the stack already includes the full penalty.
+The reported forward and adjoint counts include the original-equation
+checks, the initial adjoint and the native loop's residual checks.
+
 If g is the original normal residual, the transformed residual is S g.
 Request a relative tolerance of
 `accuracy * min(S) * ||Aᴴ b|| / ||S Aᴴ b||` in transformed coordinates
@@ -47,7 +56,10 @@ For image and data bytes I and B, reserve one RHS during setup and
 require room for the existing 16-image setup guard. Model the iteration
 as 8I + 2B for four CG vectors, scales, intermediate images and the
 augmented data workspace. The plan requires the larger of that and
-17I. Operator scratch, library buffers and caller-owned data are outside
+17I. For LSQR and LSMR replace the CG iteration estimate with
+4I or 5I for image vectors, 3(B + I) for the padded input and two
+data vectors, and 4I for scales, setup RHS and intermediates.
+Operator scratch, library buffers and caller-owned data are outside
 this solver estimate. This is a conservative planning target, not RSS.
 
 ## Reproduction on a shared CPU
@@ -101,3 +113,23 @@ while doubling modeled storage. These two examples cannot predict a
 crossover. [Tests](../../src/tests/test_problem_jacobi.py) independently
 recompute the damped normal with complex128 torch FFTs and cover declined
 plans, mutable factors, pins, tight budgets and injected residual failure.
+
+
+## Scaled bidiagonalization
+
+On the same six-coil example, eight alternating pairs after two warmup
+pairs gave these medians with one CPU worker, accuracy 1e-5 and check
+interval five. Use `method="lsqr"` or `method="lsmr"` in the loop
+above and compare `precond=None` with `precond="jacobi"`.
+
+| Grid | Method | Steps plain / scaled | ms plain / scaled | Scaled relative normal residual |
+|---|---|---:|---:|---:|
+| 64² | LSQR | 55 / 25 | 13.34 / 15.62 | 2.80e-6 |
+| 64² | LSMR | 50 / 25 | 12.98 / 13.34 | 1.94e-6 |
+| 128² | LSQR | 60 / 25 | 59.81 / 41.57 | 5.71e-6 |
+| 128² | LSMR | 50 / 25 | 51.95 / 42.63 | 3.76e-6 |
+
+The final column uses an independent complex128 Fourier calculation.
+Fewer iterations did not cover setup and augmented operator costs at
+64². At 128² scaling won eight LSQR pairs and seven LSMR pairs.
+The crossover depends on the data, machine and encoding.
