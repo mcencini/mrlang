@@ -95,7 +95,10 @@ minimizer, independently of the precise iteration where the solve stops.
 
 Each call reuses the selected method and enforces the same tolerances,
 iteration limit and state cap. The reverse solve swaps image and data
-sizes, so it can exceed a cap that admits the primal. Nonconvergence
+sizes. In implicit mode both structural auto and tuning select a method
+that fits the larger of the two state requirements. Explicit LSQR and
+LSMR check the cap when each solve starts, so a backward call can still
+fail after a successful primal. Nonconvergence
 raises even for the primal in implicit mode. Statistics describe only
 the original solve. Keep the encoding fixed through all derivatives.
 

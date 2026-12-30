@@ -219,3 +219,24 @@ def test_radial_sense_requires_direct_pair():
         b = torch.ones(op.oshape, dtype=maps.dtype)
         with pytest.raises(ValueError, match="direct NUFFT"):
             mr.lsqr(op, b, damp=1.0, implicit=True)
+
+
+@pytest.mark.parametrize("m,n", [(9, 4), (4, 9)])
+def test_auto_state_budget_covers_both_orientations(m, n):
+    a, op, b = problem(m, n)
+    b.requires_grad_()
+    opts = dict(method="auto", implicit=True, damp=0.5, check=1, tol=2e-6)
+    # Both orientations must fit the pinned method. The actual primal
+    # state reported by the result still depends on the direction.
+    with pytest.raises(MemoryError, match="352"):
+        mr.least_squares(op, b, max_state_bytes=351, **opts)
+    for cap, method, vectors in [(352, "lsqr", 4), (423, "lsqr", 4), (424, "lsmr", 5)]:
+        out = mr.least_squares(op, b, max_state_bytes=cap, **opts)
+        assert out.method == method
+        assert out.state_bytes == 8 * (vectors * n + 2 * m)
+        grad = torch.autograd.grad(out.x.abs().square().sum(), b, create_graph=True)[0]
+        hv = torch.autograd.grad(grad, b, b.detach())[0]
+        matrix = a.cdouble()
+        j = torch.linalg.solve(matrix.mH @ matrix + 0.25 * torch.eye(n), matrix.mH)
+        ref = 2 * j.mH @ j @ b.cdouble()
+        torch.testing.assert_close(hv.cdouble(), ref, rtol=6e-5, atol=1e-5)

@@ -17,8 +17,8 @@ from ._least_squares import (
     _check_bindings,
     _iterative,
     _reduction,
+    _selection_sizes,
     _settings,
-    _state_sizes,
     _validate,
     least_squares,
 )
@@ -129,11 +129,7 @@ def _exclude(a, b, damp, iters, cap, allow_normal, implicit):
     elif _reduction(a, iters) is None:
         rejected["direct"] = "no eligible local reduction"
     image = math.prod(a.ishape) * b.element_size()
-    sizes = _state_sizes(image, b.nbytes)
-    if implicit:
-        # The implicit VJP solves the adjoint problem with the same method.
-        reverse = _state_sizes(b.nbytes, image)
-        sizes = {k: max(size, reverse[k]) for k, size in sizes.items()}
+    sizes = _selection_sizes(image, b.nbytes, implicit)
     if cap is not None:
         for method, size in sizes.items():
             if size > cap:
