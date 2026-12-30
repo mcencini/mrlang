@@ -576,8 +576,7 @@ def test_rounding_majorant_recovers_after_intermediate_underflow():
     small = torch.full((1,), 1e-38, dtype=torch.float32)
     large = torch.full((1,), 1e38, dtype=torch.float32)
     groups = [
-        precision._group(mr.Diagonal(w), w, i)
-        for i, w in enumerate((small, large))
+        precision._group(mr.Diagonal(w), w, i) for i, w in enumerate((small, large))
     ]
     for i, group in enumerate(groups):
         group.positions = list(range(9 * i, 9 * (i + 1)))

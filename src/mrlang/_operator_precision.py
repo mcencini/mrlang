@@ -3,7 +3,7 @@
 import heapq
 import math
 from dataclasses import dataclass
-from decimal import Context, Decimal, ROUND_CEILING, localcontext
+from decimal import ROUND_CEILING, Context, Decimal, localcontext
 from sys import float_info
 
 import torch
@@ -345,9 +345,7 @@ def _bound(groups, flags):
                 raise ValueError("operator bound overflow")
             # A later factor can amplify a positive intermediate that
             # underflows. Re-evaluate the entire bound rather than losing it.
-            if (
-                new_scale < float_info.min and scale > 0 and g.norm > 0
-            ) or (
+            if (new_scale < float_info.min and scale > 0 and g.norm > 0) or (
                 new_error < float_info.min
                 and ((error > 0 and g.norm + delta > 0) or (delta > 0 and scale > 0))
             ):
