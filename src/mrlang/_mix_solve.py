@@ -26,10 +26,13 @@ def shifted(
     lam: float,
     tol: float = 1e-5,
     tile: int = 1024,
+    normal_divisor: int = 1,
     project: Literal["rhs", "solution"] | None = None,
 ) -> torch.Tensor:
     """Solve (A* A + lam I) x = b in complex128.
 
+    For alias groups divide A* A by normal_divisor in both equations,
+    leaving the projection itself unscaled.
     With project="rhs" solve against A* b instead. With project="solution"
     return A x and check its shifted normal equation against A b.
     Round only the returned vector. For these two least-squares cases,
@@ -38,6 +41,12 @@ def shifted(
     At most tile vectors at once. Check each complex64 answer against the
     original local equation at relative tolerance tol. No iterative fallback.
     """
+    if (
+        isinstance(normal_divisor, bool)
+        or not isinstance(normal_divisor, int)
+        or normal_divisor < 1
+    ):
+        raise ValueError("need a positive integer normal divisor")
     adjoint = type(encoding) is _Adjoint
     if adjoint:
         encoding = encoding.op
@@ -91,6 +100,8 @@ def shifted(
         if adjoint:
             a = a.mH
         gram = a.mH @ a
+        if normal_divisor != 1:
+            gram.div_(normal_divisor)
         diag = gram.diagonal(dim1=-2, dim2=-1)
         # Gram roundoff of order eps * scale can dominate a weak shift.
         # Keep roughly half of double precision in reserve. Only the
@@ -108,7 +119,7 @@ def shifted(
             norms = torch.linalg.vector_norm(a, dim=-2)
             scale = (vh.abs() @ norms.unsqueeze(-1)).squeeze(-1)
             eps = max(a.shape[-2:]) * torch.finfo(sigma.dtype).eps
-            gain = sigma / (sigma.square() + lam)
+            gain = sigma / (sigma.square() / normal_divisor + lam)
             gain = gain.masked_fill(sigma <= eps * scale, 0).unsqueeze(-1)
             if project == "solution":
                 u, vh = vh.mH, u.mH
@@ -136,7 +147,10 @@ def shifted(
                     target = a @ target
             solution = solution.cfloat()
             x = solution.cdouble()
-            residual = op.mH @ (op @ x) + lam * x - target
+            normal = op.mH @ (op @ x)
+            if normal_divisor != 1:
+                normal.div_(normal_divisor)
+            residual = normal + lam * x - target
             if not bool((residual.norm(dim=1) <= tol * target.norm(dim=1)).all()):
                 raise FloatingPointError("Mix block failed the original residual check")
             out[index] = solution.permute(2, 0, 1)

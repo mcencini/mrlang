@@ -142,8 +142,8 @@ these rules in order.
 
 1. With no state cap, prefer a verified direct reduction from the
    [shifted solver](shifted-choice.md). These include pointwise coil
-   power, unitary Fourier coordinate changes and independent dense Mix
-   blocks. For a bare dense Mix and its adjoint, form the smaller Gram
+   power, unitary Fourier coordinate changes, regular SENSE alias groups
+   and independent dense Mix blocks. For a bare dense Mix and its adjoint, form the smaller Gram
    matrix on either side of the encoding. A wide M uses Mᴴ(MMᴴ + d²I)⁻¹b.
    The adjoint solve uses the same small dimension, transposing only
    individual tiles. Automatic Cholesky requires the factor dimension
@@ -174,6 +174,67 @@ The test `test_budget_boundaries_and_pins` uses the same complex 5 × 4
 Mix and data at d = 0.5. Uncapped auto selected direct. Caps of 240,
 208 and 168 bytes selected LSMR, LSQR and CG respectively. All four
 agreed within the tested tolerance. A cap of 167 bytes was rejected.
+
+### Direct Cartesian SENSE with one regular sampling axis
+
+For fixed CPU `Sampling @ FFT @ Coils` or the same product with a
+binary `Diagonal`, use `method="direct"` or let `allow_normal=True`
+include this candidate. The mask must keep exactly every R-th line
+through zero frequency on one transformed spatial axis of length Rm.
+All coils and other coordinates must agree. Either FFT direction and
+both centering conventions work. The coil axis must remain untransformed.
+Require 2 ≤ R ≤ 8, at least R coils, positive damping and no state cap.
+Automatic selection and tuning also require R ≤ `iters`. A simpler
+diagonal reduction takes precedence where eligible. Offset lattices,
+extra calibration lines and varying sample magnitudes fail the alias
+test. Spatially coupled regularization falls outside this objective.
+
+Write P for the binary mask and F for the unitary transform. As in
+[regular undersampling](regular-undersampling.md), summing Fourier
+phases over the retained frequencies gives zero between sites whose
+indices differ modulo m and 1/R otherwise. Thus FᴴPF averages the R
+sites of each group. All other transform axes cancel. Let M contain
+the coil maps at those sites as columns, v be one copy of FᴴPb in the
+group, and K = MᴴM/R + d²I. The answer is K⁻¹Mᴴv. For a cotangent g
+the reverse solve computes MK⁻¹g, distributes it equally over R copies
+and applies PF. Positive damping makes K invertible even with repeated
+columns. The tiled Mix solver uses complex128 Cholesky or thin SVD,
+including the divisor R in both paths. Both directions check the
+original equation after rounding. Besides the usual residual checks,
+the forward reduction applies FᴴP to the data and the reverse applies
+PF to a full coil buffer. The full map layout can also require a copy.
+
+`test_least_squares_aliases.py` compares solutions, gradients and
+Hessian products with independent complex128 matrices, checks a weak
+shift with duplicate columns and rejects six unsupported variants.
+The tuner allows a compact mask to acquire an unmodified expanded copy
+on first use and rejects writes to either representation on replay.
+
+One Linux CPU run used eight smooth coils, damping 0.1 and tolerance
+1e-5. Columns report median complete solve time in ms / process peak
+RSS in KiB. Each fresh process warmed up once then solved seven noisy
+acquisitions, rebuilding the factors in each direct call. Peak RSS
+includes initialization and residual checks. The host was shared, with
+one pinned thread per run on Xeon Platinum 8573C, PyTorch 2.16.0+cpu,
+a focused CPU build and JIT enabled. Small RSS differences are
+inconclusive. Times apply only to this setup.
+
+| Shape and R | Direct | CG | LSQR | LSMR |
+|---|---:|---:|---:|---:|
+| 64², 2 | 15.43 / 299792 | 22.26 / 297368 | 24.14 / 297040 | 25.59 / 296768 |
+| 128², 4 | 45.96 / 306480 | 75.95 / 305244 | 114.65 / 302020 | 81.87 / 302356 |
+
+Median iterative counts were 15 and 25 respectively. Recomputed relative
+normal residuals stayed below 3.07e-6 for all methods and 1.41e-7 for
+direct. To reproduce from the repository root on Linux, run
+
+```sh
+for size_stride in '64 2' '128 4'; do
+  for method in direct cg lsqr lsmr; do
+    PYTHONPATH=src taskset -c 2 python src/tests/bench_least_squares_aliases.py "$method" $size_stride
+  done
+done
+```
 
 ## Timing repeated CPU solves
 
