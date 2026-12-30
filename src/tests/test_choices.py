@@ -654,6 +654,21 @@ def test_processes_write_one_file(tmp_path):
     assert os.listdir(tmp_path) == ["w.json"]
 
 
+def test_an_entry_waits_for_a_file_that_is_held(tmp_path, monkeypatch):
+    """By another process, for longer than one waits for it."""
+    monkeypatch.setenv("MRLANG_WISDOM", str(tmp_path / "w.json"))
+    monkeypatch.setattr(_wisdom, "_ON", None)
+    monkeypatch.setattr(_wisdom, "_KNOWN", None)
+    held = tmp_path / "w.json.lock"
+    held.touch()
+    _wisdom.put("winners", "k", {"pick": "x"})
+    assert not (tmp_path / "w.json").exists()
+    held.unlink()
+    _wisdom.put("winners", "l", {"pick": "y"})
+    assert set(json.loads((tmp_path / "w.json").read_text())["winners"]) == {"k", "l"}
+    assert not _wisdom._OWED
+
+
 def test_a_folder_that_cannot_be_written(tmp_path, monkeypatch):
     (tmp_path / "file").write_text("")
     monkeypatch.setenv("MRLANG_WISDOM", str(tmp_path / "file" / "w.json"))
