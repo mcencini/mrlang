@@ -186,3 +186,23 @@ def test_wide_mix_batched_rank_deficient(damp, adjoint):
     torch.testing.assert_close(
         out.x.cdouble(), ref.permute(2, 1, 0), rtol=4e-5, atol=2e-6
     )
+
+
+@pytest.mark.parametrize("adjoint", [False, True])
+@pytest.mark.parametrize("damp", [0.01, 0.001, 0.0001])
+def test_tall_mix_nearly_dependent_columns(adjoint, damp):
+    g = torch.Generator().manual_seed(259)
+    a = torch.randn(16, 2, dtype=torch.complex64, generator=g)
+    a[:, 1] = a[:, 0] * (0.7 + 0.4j)
+    b = torch.randn(16, dtype=a.dtype, generator=g)
+    op = mr.Mix(a.mH.contiguous(), (16,)).H if adjoint else mr.Mix(a, (2,))
+    out = choose(op, b, damp=damp)
+    assert out.method == "direct" and out.converged
+    # A small normal residual alone can hide a large error along the
+    # nearly null direction. Use the augmented system as an independent check.
+    ref = torch.linalg.lstsq(
+        torch.cat([a.cdouble(), damp * torch.eye(2, dtype=torch.cdouble)]),
+        torch.cat([b.cdouble(), torch.zeros(2)]),
+        driver="gelsd",
+    ).solution
+    torch.testing.assert_close(out.x.cdouble(), ref, rtol=4e-5, atol=2e-6)
