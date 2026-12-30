@@ -584,13 +584,16 @@ def _part(t: torch.Tensor, some: slice) -> torch.Tensor:
 
 
 def _total(a: torch.Tensor, b: torch.Tensor) -> float:
-    """``<a, b>`` of real numbers, added up in double precision a part at a time: the
-    products of all would take three times what one of them does."""
+    """``<a, b>`` of real numbers in bounded double-precision chunks.
+
+    Widen before multiplying: finite float32 factors can have products that
+    underflow or overflow even when their sum is representable.
+    """
     a, b = (
         torch.view_as_real(t.resolve_conj()) if t.is_complex() else t for t in (a, b)
     )
     parts = zip(a.reshape(-1).split(1 << 18), b.reshape(-1).split(1 << 18), strict=True)
-    return float(sum((x * y).sum(dtype=torch.float64) for x, y in parts))
+    return float(sum(torch.dot(x.double(), y.double()) for x, y in parts))
 
 
 def _by_gradients(
@@ -619,27 +622,33 @@ def _by_gradients(
 
     def numbers(into, a, b) -> None:
         """The same for one voxel, from gradients that are as large as the data."""
+        total = 0.0
         for s, x, y in zip(sources, a, b, strict=True):
             for some in s._pieces():
                 p = s._back(_part(x, some), some.start)
                 q = p if x is y else s._back(_part(y, some), some.start)
-                into += _total(p, q)
+                total += _total(p, q)
                 del p, q
+        # Convert to the output precision only after all pieces and sources.
+        into += total
 
     one = outputs.voxels == 1
     last = {i: max(j for a, j in outputs.pairs if a == i) for i in range(n)}
     for j in range(n):
         g = J.back(outputs.ones(j, 1.0, device))
+        direction = 0.0
         for i, (s, v) in enumerate(zip(sources, g, strict=True)):
             if test and one:
                 drawn = s._drawn(test[0], i, test[1])
                 for some in s._pieces():
                     more = drawn.part(some.start, some.stop - some.start)
-                    along[j] += _total(_part(v, some), more)
+                    direction += _total(_part(v, some), more)
                     del more
             elif test:  # for each output: beside two gradients it would be a third
                 summed(along[j], [v], [s.draw(test[0], i, test[1])])
             del v
+        if test and one:
+            along[j] += direction
         waits[j] = g if one else [s._back(g.pop(0)) for s in sources]
         del g
         for p, (i, k) in enumerate(outputs.pairs):
