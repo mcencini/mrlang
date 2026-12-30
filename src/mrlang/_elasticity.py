@@ -144,6 +144,7 @@ class _Stiffness(LinearOperator):
         self.law = law
         self.material = material
         self.free = None
+        self.rate = None
 
     def internal(self, strain):
         sigma = self.law(self.grid, strain, *self.material)
@@ -153,6 +154,8 @@ class _Stiffness(LinearOperator):
         if self.free is not None:
             u = torch.where(self.free, u, 0)
         force = self.internal(self.grid.symmetric_gradient(u))
+        if self.rate is not None:
+            force = force + self.rate * u
         return force if self.free is None else torch.where(self.free, force, 0)
 
 
@@ -168,12 +171,14 @@ def anisotropic_steps(
     eigenstrain: torch.Tensor | None = None,
     prescribed: torch.Tensor | None = None,
     values: torch.Tensor | None = None,
+    springs: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Differentiate exactly iters CG steps with anisotropic stiffness.
 
     Optional packed stress-free strain adds E.H C eigenstrain to the load.
     With prescribed components, only free entries of load and x0 participate.
     Prescribed entries take the specified values throughout.
+    Optional springs=(rate, anchor) exert rate * (anchor - u) per component.
 
     Supply a positive definite shifted system and one complex64 CPU load.
     The finite iterate includes dependence on the start and shift. The grid
@@ -182,7 +187,16 @@ def anisotropic_steps(
     _material(grid, load, stiffness)
     op = _Stiffness(grid, load.shape, _anisotropic_law, (stiffness,))
     return _steps(
-        op, load, eigenstrain, shift, iters, x0, checkpoint_every, prescribed, values
+        op,
+        load,
+        eigenstrain,
+        shift,
+        iters,
+        x0,
+        checkpoint_every,
+        prescribed,
+        values,
+        springs,
     )
 
 
@@ -199,22 +213,42 @@ def isotropic_steps(
     eigenstrain: torch.Tensor | None = None,
     prescribed: torch.Tensor | None = None,
     values: torch.Tensor | None = None,
+    springs: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Take exactly iters CG steps using scalar or spatial Lamé parameters.
 
     Supply a positive definite shifted system. Load, eigenstrain, initial
-    guess, prescribed displacement and checkpoints follow anisotropic_steps.
+    guess, prescribed displacement, springs and checkpoints follow
+    anisotropic_steps.
     """
     grid._check(load, len(grid.axes))
     _lame(load, lam, mu)
     op = _Stiffness(grid, load.shape, _isotropic_law, (lam, mu))
     return _steps(
-        op, load, eigenstrain, shift, iters, x0, checkpoint_every, prescribed, values
+        op,
+        load,
+        eigenstrain,
+        shift,
+        iters,
+        x0,
+        checkpoint_every,
+        prescribed,
+        values,
+        springs,
     )
 
 
 def _steps(
-    op, load, eigenstrain, shift, iters, x0, checkpoint_every, prescribed, values
+    op,
+    load,
+    eigenstrain,
+    shift,
+    iters,
+    x0,
+    checkpoint_every,
+    prescribed,
+    values,
+    springs,
 ):
     if prescribed is not None or values is not None:
         from ._grid_equilibrium import constraints
@@ -238,6 +272,11 @@ def _steps(
         _check_eigenstrain(op.grid, load, eigenstrain)
         # Keep the affine source outside every linear CG application.
         load = load + op.internal(eigenstrain)
+    if springs is not None:
+        rate, anchor = _spring_fields(load, springs)
+        # Exclude prescribed springs before multiplying by anchor motion.
+        op.rate = rate if op.free is None else torch.where(op.free, rate, 0)
+        load = load + op.rate * anchor
     result = cg_steps(
         op,
         load,

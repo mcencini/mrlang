@@ -250,3 +250,50 @@ def test_weak_shift_small_independent_channel():
     out = choose(a, b, damp=1e-17)
     assert out.converged
     torch.testing.assert_close(out.x, torch.tensor([1.0, 0.5], dtype=b.dtype))
+
+
+@pytest.mark.parametrize("side", ["input", "output", "both"])
+@pytest.mark.parametrize("adjoint", [False, True])
+def test_fourier_mix_direct(side, adjoint):
+    g = torch.Generator().manual_seed(259)
+    w = torch.randn(2, 5, 3, dtype=torch.complex64, generator=g)
+    op = mr.Mix(w, (5, 3))
+    eye = torch.eye(3, dtype=torch.complex128)
+    dense = torch.einsum("oik,kl->okil", w.cdouble(), eye).reshape(6, 15)
+    f = torch.fft.fft(eye, norm="ortho")
+    if side != "output":
+        op = op @ mr.FFT(op.ishape, axes=1, centred=False)
+        dense = dense @ torch.kron(torch.eye(5), f)
+    if side != "input":
+        op = mr.FFT(op.oshape, axes=1, centred=False).H @ op
+        dense = torch.kron(torch.eye(2), f.conj()) @ dense
+    if adjoint:
+        op, dense = op.H, dense.mH
+    b = torch.randn(*op.oshape, dtype=w.dtype, generator=g, requires_grad=True)
+    out = choose(op, b, damp=0.5, iters=2, implicit=True)
+    assert out.method == "direct" and out.converged
+    grad = torch.autograd.grad(out.x.abs().square().sum(), b, create_graph=True)[0]
+    hv = torch.autograd.grad(grad, b, b.detach())[0]
+    j = torch.linalg.solve(dense.mH @ dense + 0.25 * torch.eye(dense.size(1)), dense.mH)
+    ref = j @ b.detach().flatten().cdouble()
+    torch.testing.assert_close(out.x.flatten().cdouble(), ref, rtol=3e-5, atol=2e-6)
+    torch.testing.assert_close(
+        hv.flatten().cdouble(), 2 * j.mH @ ref, rtol=3e-5, atol=2e-6
+    )
+
+
+def test_fourier_mix_tuning_and_limits():
+    g = torch.Generator().manual_seed(290)
+    w = torch.randn(2, 5, 3, dtype=torch.complex64, generator=g)
+    m = mr.Mix(w, (5, 3))
+    op = mr.FFT(m.oshape, axes=1) @ m @ mr.FFT(m.ishape, axes=1)
+    b = torch.randn(op.oshape, dtype=w.dtype, generator=g)
+    cotangent = torch.randn(op.ishape, dtype=w.dtype, generator=g)
+    assert choose(op, b, damp=0.8, iters=1).method != "direct"
+    assert choose(op, b, damp=0.8, max_state_bytes=4096).method != "direct"
+    plan = mr.tune_least_squares(
+        op, b, cotangent=cotangent, damp=0.8, allow_normal=True, rounds=3
+    )
+    direct = next(t for t in plan.trials if t.method == "direct")
+    assert direct.rejection is None and direct.adjoint_iterations == (0, 0, 0)
+    assert max(direct.adjoint_relative_residuals) <= plan.tol

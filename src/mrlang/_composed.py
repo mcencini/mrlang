@@ -1067,14 +1067,15 @@ def _taken(
     if as_called is not None:
         case = *case, "as called"
     if (name := _choices.remembered("passes", case, among, device)) is not None:
-        found = None if name == PARTS else _way_of(op, device, name)
+        winner, origin = name
+        found = None if winner == PARTS else _way_of(op, device, winner)
         # There may be less room than when it was timed.
         work = works_in(found) if isinstance(found, Composed) else 0
         if parts is not None and card is not None and most < work <= room // 4:
             most = limit(_own_of(parts, op, device))
         fits = work <= most
         if fits and not isinstance(found, str) and (found or parts) is not None:
-            told.update(selected=name, decision="wisdom", most=most)
+            told.update(selected=winner, decision="wisdom", most=most, origin=origin)
             return found
 
     lined = op.__dict__.get("_in_lines")  # by places that are listed, or turned
@@ -1279,6 +1280,7 @@ def told(op: LinearOperator, device: torch.device) -> dict:
         "case": [[f._name(), list(f.ishape), list(f.oshape)] for f in op._factors()],
         "candidates": [{"name": n, **known} for n, known in every.items()],
         "trial_ms": kept.get("trial_ms", {}),
+        "origin": kept.get("origin"),
         "selected": selected,
         "decision": kept.get("decision"),
     }
