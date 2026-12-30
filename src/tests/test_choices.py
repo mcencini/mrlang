@@ -1127,21 +1127,17 @@ def test_plans_that_move_twice_the_bytes_are_timed_too(monkeypatch):
     assert len(timed) < len(costs)
 
 
-@pytest.mark.parametrize("beside, over", [(0, False), (1000, False), (1001, True)])
-def test_kernels_that_hold_too_much_to_run_do_not_widen_the_limit(
-    beside, over, monkeypatch
-):
-    """A little more than an image is allowed: on an A40 the kernels of a motion shot
-    held 0.4 MiB of tables too, and a way 8 % faster that worked in less was refused."""
+@pytest.mark.parametrize("over", [False, True])
+def test_kernels_that_hold_too_much_to_run_do_not_widen_the_limit(over, monkeypatch):
     A = mr.Sense(
         torch.randn(8, 32, 32, 32, dtype=torch.complex64), mask=torch.ones(32, 32, 32)
     )
     N, shape = A.N, A.ishape
     end = 8 * math.prod(shape)
     parts = _composed._apart_from(N, HOST)[0]
-    between = end + beside
+    between = 4 * end if over else end
     monkeypatch.setattr(_composed, "_apart_from", lambda *of: (parts, between))
-    monkeypatch.setattr(_choices, "SMALL", 1000)
+    monkeypatch.setattr(_choices, "SMALL", 0)
     monkeypatch.setattr(_choices, "tries", lambda: True)
     monkeypatch.setattr(
         _choices, "pick", lambda what, case, costs, *a, **k: [*costs][0]
@@ -1231,6 +1227,24 @@ def test_what_kernels_work_in_by_themselves_is_read_after_a_run(monkeypatch):
     monkeypatch.setattr(_choices, "_give_back", lambda device: kept.pop(0))
     assert _composed._own_of(parts, A, HOST) == 40 and len(ran) == 2
     monkeypatch.setattr(_choices, "example", lambda *of: None)  # no room for a trial
+    assert _composed._own_of(parts, A, HOST) == 0
+
+
+def test_what_the_kernel_of_a_shot_holds_is_read_as_its_scan_runs_it(monkeypatch):
+    """Two volumes and a slab on an A40, where the kernel that a trial would run holds
+    one: ways in two volumes, 8 % faster than that kernel, were refused."""
+    A = mr.Sense(torch.randn(2, 16, 24, dtype=torch.complex64), mask=torch.ones(16, 24))
+    parts, ran = _composed._apart_from(A, HOST), []
+
+    def asked(x):
+        return lambda way: ran.append(way) or (lambda: ran.append("runs"))
+
+    monkeypatch.setattr(_apply, "_run", lambda *of: pytest.fail("not as the scan does"))
+    monkeypatch.setattr(_choices, "_give_back", lambda device: 100 + len(ran))
+    A._as_called = asked
+    assert _composed._own_of(parts, A, HOST) == 103
+    assert ran == [None, "runs", "runs"]
+    A._as_called = lambda x: lambda way: None  # it does not take the shot
     assert _composed._own_of(parts, A, HOST) == 0
 
 
