@@ -418,3 +418,41 @@ def test_broadcast_leading_axis_keeps_each_output():
     assert plan.error_bound == pytest.approx(expected, rel=1e-13)
     x = torch.ones(op.ishape, dtype=torch.complex64)
     assert torch.equal(plan.operator(x), rounded.expand(op.oshape))
+
+
+@pytest.mark.parametrize("shape", [(3, 5471), (5, 77, 47), (4, 11, 13, 31)])
+def test_coil_norm_in_partial_final_tile(shape):
+    # The largest column and its entire perturbation lie in the final tile.
+    w = torch.full(shape, 0.25 + 0.25j, dtype=torch.complex64)
+    w.flatten(1)[:, -1] = 1.003 + 0.731j
+    op = mr.Coils(w, shape[1:])
+    rounded = torch.view_as_complex(torch.view_as_real(w).bfloat16().float())
+    expected = float((w.cdouble() - rounded).norm(dim=0).max())
+    plan = mr.plan_precision(op, max_error=expected * 1.01)
+    assert plan.error_bound == pytest.approx(expected, rel=1e-13)
+    assert plan.weights[0].pairs and plan.retained_bytes == w.nbytes // 2
+    x = torch.ones(op.ishape, dtype=torch.complex64)
+    assert torch.equal(plan.operator(x), rounded)
+    assert mr.plan_precision(op, max_error=expected * 0.99).error_bound == 0
+
+
+def test_coil_overflow_does_not_skip_nonfinite_later_tile():
+    w = torch.ones(4, 129, 128, dtype=torch.complex64)
+    w[0, 0, 0] = torch.finfo(torch.float32).max
+    op = mr.Coils(w, w.shape[1:])
+    plan = mr.plan_precision(op, max_error=1)
+    assert plan.weights[0].reason == "BF16 overflow"
+    assert plan.retained_bytes == w.nbytes
+    w[-1, -1, -1] = complex(0, float("nan"))
+    with pytest.raises(ValueError, match="finite"):
+        mr.plan_precision(op, max_error=1)
+    w[0, 0, 0] = 1
+    w[-1, -1, -1] = torch.finfo(torch.float32).max
+    assert mr.plan_precision(op, max_error=1).weights[0].reason == "BF16 overflow"
+
+
+@pytest.mark.parametrize("shape", [(0, 5, 7), (2, 0, 5)])
+def test_empty_coil_axis_or_image_rejected(shape):
+    op = mr.Coils(torch.empty(shape, dtype=torch.complex64), shape[1:])
+    with pytest.raises(ValueError, match="nonempty"):
+        mr.plan_precision(op)
