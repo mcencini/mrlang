@@ -44,6 +44,27 @@ def gauss_newton_steps(
     parameters unchanged until backward completes. For the implicit
     differentiation contract see :func:`gauss_newton`.
     """
+    if isinstance(iters, bool) or not isinstance(iters, int) or iters < 1:
+        raise ValueError("iters must be a positive integer")
+    lam = _fit_penalty(model, y, x0, lam)
+    x = x0
+    for _ in range(iters):
+        prediction, pull = torch.func.vjp(model, x)
+        rhs = pull(y - prediction)[0] - lam * (x - x0)
+        step = cg_steps(
+            _Normal(model, x, pull),
+            rhs,
+            lam=lam,
+            iters=cg_iters,
+            checkpoint_every=checkpoint_every,
+        )
+        x = x + step
+        if not bool(torch.isfinite(x).all()):
+            raise ArithmeticError("nonfinite Gauss–Newton iterate")
+    return x
+
+
+def _fit_penalty(model, y, x0, lam):
     if type(model) not in (MultiEcho, InversionMultiEcho) or model._smooth is not None:
         raise NotImplementedError("expected an unsmoothed CPU echo model")
     if torch.is_inference_mode_enabled():
@@ -62,8 +83,6 @@ def gauss_newton_steps(
             raise TypeError("expected complex64 CPU images")
         if tuple(arg.shape) != shape or not arg.numel():
             raise ValueError(f"expected a nonempty image of shape {shape}")
-    if isinstance(iters, bool) or not isinstance(iters, int) or iters < 1:
-        raise ValueError("iters must be a positive integer")
     if isinstance(lam, torch.Tensor):
         if lam.device.type != "cpu" or lam.ndim or not lam.is_floating_point():
             raise ValueError("lam must be a real scalar on CPU")
@@ -76,19 +95,4 @@ def gauss_newton_steps(
     info = torch.finfo(torch.float32)
     if not info.tiny <= value <= info.max:
         raise ValueError("lam must be positive and in the float32 normal range")
-
-    x = x0
-    for _ in range(iters):
-        prediction, pull = torch.func.vjp(model, x)
-        rhs = pull(y - prediction)[0] - lam * (x - x0)
-        step = cg_steps(
-            _Normal(model, x, pull),
-            rhs,
-            lam=lam,
-            iters=cg_iters,
-            checkpoint_every=checkpoint_every,
-        )
-        x = x + step
-        if not bool(torch.isfinite(x).all()):
-            raise ArithmeticError("nonfinite Gauss–Newton iterate")
-    return x
+    return lam
