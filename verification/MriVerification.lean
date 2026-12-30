@@ -12,6 +12,10 @@ import MriVerification.FixedPointError
 import MriVerification.Passes
 import MriVerification.LocalEdges
 import MriVerification.PlanOwnership
+import MriVerification.CacheRelease
+import MriVerification.StreamLifetime
+import MriVerification.ViewBounds
+import MriVerification.ConcurrentAccess
 import MriVerification.SolverLastUse
 import MriVerification.SolverOverlay
 import MriVerification.OverlayCapacity
@@ -202,3 +206,69 @@ import MriVerification.StencilShift
 /-- info: 'MriVerification.PlanOwnership.collect' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
 #print axioms MriVerification.PlanOwnership.collect
+
+-- Reference counts, byte spans and ordered concurrent use.
+
+/-- info: 'MriVerification.CacheRelease.kept' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.CacheRelease.kept
+
+/-- info: 'MriVerification.CacheRelease.exact_live' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.CacheRelease.exact_live
+
+/-- info: 'MriVerification.CacheRelease.released' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.CacheRelease.released
+
+/-- info: 'MriVerification.StreamLifetime.initialized' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.StreamLifetime.initialized
+
+/-- info: 'MriVerification.StreamLifetime.overwrite' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.StreamLifetime.overwrite
+
+/-- info: 'MriVerification.StreamLifetime.lane_safe' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.StreamLifetime.lane_safe
+
+/-- info: 'MriVerification.StreamLifetime.reclaim_iff' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.StreamLifetime.reclaim_iff
+
+/-- info: 'MriVerification.StreamLifetime.safe_reuse' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.StreamLifetime.safe_reuse
+
+/-- info: 'MriVerification.StreamLifetime.missing_release' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.StreamLifetime.missing_release
+
+/-- info: 'MriVerification.ViewBounds.in_bounds' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ViewBounds.in_bounds
+
+/-- info: 'MriVerification.ViewBounds.unique_byte' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ViewBounds.unique_byte
+
+/-- info: 'MriVerification.ViewBounds.shared_read' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ViewBounds.shared_read
+
+/-- info: 'MriVerification.ViewBounds.retained_byte' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ViewBounds.retained_byte
+
+/-- info: 'MriVerification.ViewBounds.tight' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ViewBounds.tight
+
+/-- info: 'MriVerification.ViewBounds.address_fits' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ViewBounds.address_fits
+
+/-- info: 'MriVerification.ConcurrentAccess.exclusive' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ConcurrentAccess.exclusive
