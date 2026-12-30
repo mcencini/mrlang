@@ -83,10 +83,11 @@ def test_saved_gradient_and_jvp(monkeypatch, native):
         torch.testing.assert_close(actual, expected)
     y = prior.prox(x, 1.0)
 
-    def refuse(_):
+    def refuse(*_):
         raise AssertionError("saved-label derivative must not search")
 
     monkeypatch.setattr(d, "_nearest" if native else "_best", refuse)
+    monkeypatch.setattr(d, "_dense_indices", refuse)
     (grad,) = torch.autograd.grad(y, x, v)
     torch.testing.assert_close(grad, expected)
 
@@ -270,3 +271,61 @@ def test_query_budget(k):
     assert d._batch() % step == 0
     assert d._batch() <= 1024
     assert d._batch() == step or d._batch() * k <= d._scores
+
+
+@pytest.mark.parametrize("k,rows", [(1, 1), (3, 63), (4, 400), (8, 512)])
+@pytest.mark.parametrize(
+    "kind,signal",
+    [
+        (torch.float32, torch.float32),
+        (torch.float32, torch.complex64),
+        (torch.complex64, torch.complex64),
+    ],
+)
+def test_dense_native_matches_grouped_search(k, rows, kind, signal):
+    class Grouped(CompactDictionary):
+        _short = 0
+
+    gen = torch.Generator().manual_seed(775)
+    atoms = torch.randn(rows, k, dtype=kind, generator=gen)
+    atoms[-1] = atoms[0]
+    d = CompactDictionary(atoms, native=True)
+    ref = Grouped(atoms, native=True)
+    assert d._dense and not ref._dense
+    assert (d._length is not None) == atoms.is_complex()
+    if d._length is not None:
+        assert d._length.nbytes == 4 * rows
+    x = torch.randn(17, 61, k, dtype=signal, generator=gen)
+    x[0, 0] = atoms[0]
+    x[0, 1] = 0
+    x[-1, -1] *= 1e-30
+    x[-1, -2] *= 1e30
+    for axis in (0, 1, 2):
+        a = x.movedim(-1, axis).contiguous()
+        match = d.match(a, axis)
+        expected = ref.match(a, axis)
+        assert match.index[0, 0] == match.index[0, 1] == 0
+        assert torch.equal(match.index, expected.index)
+        assert torch.equal(match.scale, expected.scale)
+        assert torch.equal(d.project(a.clone(), axis), ref.project(a.clone(), axis))
+    for value in (float("inf"), float("nan")):
+        x[0, 0, 0] = value
+        with pytest.raises(ValueError, match="finite"):
+            d.match(x, -1)
+
+
+def test_native_dense_limits_and_older_abi(monkeypatch):
+    from mrlang import _compact_dictionary
+
+    lib = _compact_dictionary._library()
+
+    class Previous:
+        mrlang_cpu_formula_nearest = lib.mrlang_cpu_formula_nearest
+        mrlang_cpu_formula_group = lib.mrlang_cpu_formula_group
+
+    for shape in [(513, 4), (32, 9)]:
+        assert not CompactDictionary(torch.ones(shape), native=True)._dense
+    monkeypatch.setattr(_compact_dictionary, "formula_library", lambda kind: Previous())
+    d = CompactDictionary(torch.eye(4), native=True)
+    assert not d._dense
+    assert d.match(torch.eye(4)).index.tolist() == list(range(4))

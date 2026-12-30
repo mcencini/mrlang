@@ -6,7 +6,15 @@ formula library. A missing entry point raises `NotImplementedError`. Omitting
 the flag keeps the PyTorch scorer, including with older modules. The ordinary
 `mr.Dictionary` remains unchanged.
 
-## Execution
+## Short tables
+
+For up to 512 rows of at most eight coefficients, updated formula modules
+can [search across voxels](dictionary-cpu-lanes.md) with one decoded
+tile. That path adds one FP32 length per complex atom. The grouped
+algorithm below remains the fallback for other shapes and for earlier
+versions of the native scorer.
+
+## Grouped execution
 
 The CPU formula library exposes its existing exhaustive NEAREST search
 on grouped FP32 rows, with optional squared winner scores. All tiles use
@@ -30,9 +38,9 @@ The larger batch can increase these signal buffers. Retained bytes below
 include values and runtime layouts, excluding source data held separately
 by the experiment, outputs and temporary buffers.
 
-## Paired CPU replay
+## Paired CPU replay at #768
 
-Run `taskset -c 2 python -m bench.dictionary_cpu_native` with rebuilt CPU
+Run `MRLANG_WISDOM=0 taskset -c 2 python -m bench.dictionary_cpu_native` with rebuilt CPU
 modules. [Data](data/dictionary-cpu-native.jsonl) cover the same twelve
 24 × 24 SENSE cases as the earlier study, with four coefficients and
 400 rows. Time construction, matching after eight CG iterations, 40 FISTA

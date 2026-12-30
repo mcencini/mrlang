@@ -19,9 +19,13 @@ class CompactDictionary:
 
     Set native=True to require the CPU formula module's exhaustive scorer.
     Its FP32 reduction order and squared scores can change near-tie labels.
+    Short native tables (at most 512 atoms of up to eight coefficients)
+    can score voxels in parallel lanes and reuse the decoded directions.
+    Complex tables then retain one extra float32 length per atom.
     The default uses the original PyTorch scorer even on updated libraries.
     """
 
+    _short = 8
     _rows = 512
     _voxels = 256
     _scores = 32768
@@ -65,6 +69,19 @@ class CompactDictionary:
             self._over[part] = over
             a.div_(size[:, None])
             self._codes[part] = torch.view_as_real(a) if self._complex else a
+        # A single tile fits in the existing decode budget. Reuse its
+        # complex row lengths across calls (at most 2 KiB).
+        self._dense = (
+            native
+            and n <= self._rows
+            and self._k <= self._short
+            and hasattr(_library(), "mrlang_cpu_formula_nearest_dense")
+        )
+        self._length = None
+        if self._dense and self._complex:
+            self._length = torch.view_as_complex(self._codes.float()).norm(
+                dim=1, keepdim=True
+            )
 
     @staticmethod
     def _check(t):
@@ -189,6 +206,31 @@ class CompactDictionary:
             best = torch.maximum(score, best)
         return index
 
+    def _directions(self):
+        if self._length is not None:
+            return torch.view_as_complex(self._codes.float()).div_(self._length)
+        return self._decode(slice(None))
+
+    def _dense_indices(self, rows, signals):
+        signals = signals.resolve_neg().contiguous()
+        search = _library().mrlang_cpu_formula_nearest_dense
+        p, i = ctypes.c_void_p, ctypes.c_int32
+        search.argtypes = [p, i, i, i, i, p, i, p]
+        search.restype = i
+        at = signals.new_empty(len(signals), dtype=torch.long)
+        if not search(
+            rows.data_ptr(),
+            len(rows),
+            self._k,
+            1 + int(self._complex),
+            int(signals.is_complex()),
+            signals.data_ptr(),
+            len(signals),
+            at.data_ptr(),
+        ):
+            raise ValueError("need finite signals")
+        return at
+
     def _apply(self, x, axis, out=None, place=None, scale=None):
         outer = math.prod(x.shape[:axis])
         inner = math.prod(x.shape[axis + 1 :])
@@ -201,24 +243,37 @@ class CompactDictionary:
             place = x.new_empty(x.shape[:axis] + x.shape[axis + 1 :], dtype=torch.int32)
         if out is not None:
             out = out.view(shape)
+        rows = self._directions() if search and self._dense else None
+        direct = rows is not None and outer == 1
         step = 1024 if self._native else self._batch()
         for start in range(0, outer * inner, step):
             stop = min(start + step, outer * inner)
-            ids = torch.arange(start, stop, device=x.device)
-            i, j = ids // inner, ids % inner
-            s = signals[i, :, j]
+            if direct:
+                j = slice(start, stop)
+                s = signals[0, :, j].mT.contiguous()
+            else:
+                ids = torch.arange(start, stop, device=x.device)
+                i, j = ids // inner, ids % inner
+                s = signals[i, :, j]
             if search:
-                at = self._nearest(s) if self._native else self._best(s)
+                if rows is not None:
+                    at = self._dense_indices(rows, s)
+                else:
+                    at = self._nearest(s) if self._native else self._best(s)
                 if place is not None:
                     place.view(-1)[start:stop].copy_(at)
             else:
                 at = place.view(-1)[start:stop].long()
-            unit = self._decode(at)
+            unit = self._decode(at) if rows is None else rows.index_select(0, at)
             by = (unit.conj() * s).sum(1)
             if scale is not None:
                 scale.view(-1)[start:stop] = by * self._over[at]
             if out is not None:
-                out[i, :, j] = by[:, None] * unit
+                projected = by[:, None] * unit
+                if direct:
+                    out[0, :, j].copy_(projected.mT)
+                else:
+                    out[i, :, j] = projected
         return place
 
     @torch.no_grad()

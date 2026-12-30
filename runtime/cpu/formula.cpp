@@ -430,6 +430,22 @@ MRLANG_EXPORT void mrlang_cpu_formula_read(const void *program, int64_t *sizes, 
 
 MRLANG_EXPORT int32_t mrlang_cpu_formula_group() { return GROUP; }
 
+/// The same exhaustive NEAREST for one dense tile with no padding or
+/// permutation. Rows and voxels have k entries, complex pairs interleaved.
+MRLANG_EXPORT int mrlang_cpu_formula_nearest_dense(const float *rows, int count, int k,
+                                                   int parts, int paired, const float *x,
+                                                   int voxels, int64_t *index) {
+  if (k < 1 || k > 8)
+    return 0;
+  const Cones<float> c(rows, nullptr, count, k, parts);
+  float room[16];
+  if (parts == 2)
+    return Search<true, true, float>(c, true, room).dense(x, voxels, count, index);
+  if (paired)
+    return Search<false, true, float>(c, true, room).dense(x, voxels, count, index);
+  return Search<false, false, float>(c, true, room).dense(x, voxels, count, index);
+}
+
 /// Exhaustive NEAREST on a packed CPU tile. Return squared scores too so
 /// the caller can combine consecutive tiles. Room holds 2*k floats.
 MRLANG_EXPORT void mrlang_cpu_formula_nearest(const float *rows, const int32_t *order,
