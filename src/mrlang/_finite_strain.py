@@ -167,3 +167,86 @@ def _neo_hookean(f, df, lam, mu, eye):
             + scale * dinv_t
         )
     return energy, stress, tangent
+
+
+def anisotropic_stvk_steps(
+    grid: GridDifferences,
+    load: torch.Tensor,
+    stiffness: torch.Tensor,
+    *,
+    shift: torch.Tensor,
+    iters: int,
+    cg_iters: int,
+    x0: torch.Tensor | None = None,
+    eigenstrain: torch.Tensor | None = None,
+    prescribed: torch.Tensor | None = None,
+    values: torch.Tensor | None = None,
+    checkpoint_every: int | None = None,
+) -> torch.Tensor:
+    """Differentiate fixed Newton steps on a shifted StVK energy under load.
+
+    Solve for each correction from zero with exactly cg_iters CG steps on
+    the free components. Supply positive definite shifted tangents. No line
+    search, stability check or convergence test is performed. Checkpointing
+    recomputes inner CG segments and requires unchanged inputs.
+    """
+    from ._cg_steps import _cg_solver, _check_steps
+    from ._grid_equilibrium import constraints
+    from ._solvers import _dot
+
+    _check_steps(iters, None)
+    _check_steps(cg_iters, checkpoint_every)
+    if (
+        load.device.type != "cpu"
+        or load.dtype not in (torch.float32, torch.float64)
+        or load.layout != torch.strided
+        or not load.numel()
+    ):
+        raise TypeError("expected a nonempty real f32 or f64 CPU load")
+    _material(grid, load, stiffness)
+    if (
+        not isinstance(shift, torch.Tensor)
+        or shift.ndim
+        or shift.dtype != load.dtype
+        or shift.device != load.device
+        or shift.layout != load.layout
+    ):
+        raise TypeError("expected a scalar shift matching the load")
+    if not bool(torch.isfinite(shift) & (shift > 0)):
+        raise ValueError("expected a finite positive shift")
+    if x0 is not None and (
+        x0.shape != load.shape
+        or x0.dtype != load.dtype
+        or x0.device != load.device
+        or x0.layout != load.layout
+    ):
+        raise ValueError("x0 must match the load")
+    u = torch.zeros_like(load) if x0 is None else x0
+    if prescribed is None and values is None:
+        free, lift = torch.ones_like(load, dtype=torch.bool), 0
+    else:
+        free, lift = constraints(load, prescribed, values)
+        u = torch.where(free, u, lift)
+
+    def correction(point):
+        # Bind each point separately for backward checkpoint recomputation.
+        def apply(p):
+            _, _, tangent = anisotropic_stvk(
+                grid,
+                point,
+                stiffness,
+                direction=torch.where(free, p, 0),
+                eigenstrain=eigenstrain,
+            )
+            return torch.where(free, tangent + shift * p, 0)
+
+        _, force, _ = anisotropic_stvk(grid, point, stiffness, eigenstrain=eigenstrain)
+        rhs = torch.where(free, load - force - shift * point, 0)
+        solve = _cg_solver(apply, lambda r: (r, _dot(r, r)), cg_iters, checkpoint_every)
+        return solve(rhs, None)
+
+    for _ in range(iters):
+        u = torch.where(free, u + correction(u), lift)
+        if not bool(torch.isfinite(u).all()):
+            raise ArithmeticError("nonfinite Newton iterate")
+    return u

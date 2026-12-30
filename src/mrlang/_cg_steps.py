@@ -48,17 +48,7 @@ def cg_steps(
             raise TypeError("precond must be a linear operator")
         if precond.ishape != normal.ishape or precond.oshape != normal.ishape:
             raise ValueError("precond must map one image to the same shape")
-    if isinstance(iters, bool) or not isinstance(iters, int) or iters < 1:
-        raise ValueError("iters must be a positive integer")
-    if checkpoint_every is not None:
-        if (
-            isinstance(checkpoint_every, bool)
-            or not isinstance(checkpoint_every, int)
-            or checkpoint_every < 1
-        ):
-            raise ValueError("checkpoint_every must be a positive integer")
-        if torch.autograd.forward_ad._current_level >= 0:
-            raise NotImplementedError("CG checkpointing supports reverse mode only")
+    _check_steps(iters, checkpoint_every)
     if (
         b.device.type != "cpu"
         or b.dtype != torch.complex64
@@ -111,6 +101,33 @@ def cg_steps(
         z = r if precond is None else run(precond, r)
         return z, _dot(r, z)
 
+    solve = _cg_solver(apply, residual, iters, checkpoint_every)
+    if tuple(b.shape) == normal.ishape:
+        return solve(b, x0)
+    images = b.reshape(-1, *normal.ishape)
+    starts = [None] * len(images) if x0 is None else x0.reshape_as(images)
+    return torch.stack(
+        [solve(y, s) for y, s in zip(images, starts, strict=True)]
+    ).reshape_as(b)
+
+
+def _check_steps(iters, checkpoint_every):
+    if isinstance(iters, bool) or not isinstance(iters, int) or iters < 1:
+        raise ValueError("iters must be a positive integer")
+    if checkpoint_every is not None:
+        if (
+            isinstance(checkpoint_every, bool)
+            or not isinstance(checkpoint_every, int)
+            or checkpoint_every < 1
+        ):
+            raise ValueError("checkpoint_every must be a positive integer")
+        if torch.autograd.forward_ad._current_level >= 0:
+            raise NotImplementedError("CG checkpointing supports reverse mode only")
+
+
+def _cg_solver(apply, residual, iters, checkpoint_every):
+    """Bind a fixed action for a single real or complex CG recurrence."""
+
     def segment(x, r, p, rr, begin, end):
         for i in range(begin, end):
             if not 0 < float(rr.detach()) < math.inf:
@@ -151,10 +168,4 @@ def cg_steps(
             raise ArithmeticError("nonfinite CG iterate")
         return x
 
-    if tuple(b.shape) == normal.ishape:
-        return solve(b, x0)
-    images = b.reshape(-1, *normal.ishape)
-    starts = [None] * len(images) if x0 is None else x0.reshape_as(images)
-    return torch.stack(
-        [solve(y, s) for y, s in zip(images, starts, strict=True)]
-    ).reshape_as(b)
+    return solve
