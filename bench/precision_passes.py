@@ -11,7 +11,7 @@ import json
 import math
 from pathlib import Path
 from statistics import median
-from time import perf_counter_ns
+from time import perf_counter_ns, thread_time_ns
 
 import mrlang as mr
 import torch
@@ -29,11 +29,16 @@ def reference(maps, mask, x):
     return (coils.conj() * transform(y * mask, torch.fft.ifft2)).sum(0)
 
 
-def prepare(maps, mask, storage, name):
+def candidates(maps, mask, storage):
     op = mr.Sense(maps, mask=mask, storage=storage).N
     ways = _composed.ways(op, maps.device, lacking=False)
     if not ways:
         raise RuntimeError("no generated CPU pass")
+    return op, ways
+
+
+def prepare(maps, mask, storage, name):
+    op, ways = candidates(maps, mask, storage)
     if name is None:
         name = next(iter(ways))
     if name not in ways:
@@ -49,7 +54,18 @@ def prepare(maps, mask, storage, name):
     return way, name, sum(states.values()), 8 * way.work
 
 
-def compare(maps, mask, x, *, rounds, repeats, tolerance, budget, matched_values=False):
+def compare(
+    maps,
+    mask,
+    x,
+    *,
+    rounds,
+    repeats,
+    tolerance,
+    budget,
+    matched_values=False,
+    name=None,
+):
     target = reference(maps, mask, x)
     widened = torch.view_as_complex(torch.view_as_real(maps).bfloat16().float())
     rounded = reference(widened, mask, x)
@@ -58,7 +74,6 @@ def compare(maps, mask, x, *, rounds, repeats, tolerance, budget, matched_values
     full_reference = rounded if matched_values else target
     size = target.norm()
     calls, metrics, samples = [], [], [[], []]
-    name = None
     for dtype, values, expected in [
         (torch.complex64, full, full_reference),
         (torch.bfloat16, maps, rounded),
@@ -86,16 +101,23 @@ def compare(maps, mask, x, *, rounds, repeats, tolerance, budget, matched_values
             )
         )
 
+    cpu_samples = [[], []]
     for step in range(rounds):
         for i in (0, 1) if step % 2 == 0 else (1, 0):
             way, out, _ = calls[i]
+            # Diagnostic only. Wall time remains the speed gate.
+            cpu = thread_time_ns()
             start = perf_counter_ns()
             for _ in range(repeats):
                 way._apply_native(x, out)
-            samples[i].append((perf_counter_ns() - start) / (1e6 * repeats))
-    for (_, out, first), row, times in zip(calls, metrics, samples, strict=True):
+            elapsed = perf_counter_ns() - start
+            cpu_samples[i].append((thread_time_ns() - cpu) / (1e6 * repeats))
+            samples[i].append(elapsed / (1e6 * repeats))
+    for (_, out, first), row, times, cpu_times in zip(
+        calls, metrics, samples, cpu_samples, strict=True
+    ):
         torch.testing.assert_close(out, first, atol=0, rtol=0)
-        row.update(ms=median(times), samples_ms=times)
+        row.update(ms=median(times), samples_ms=times, caller_cpu_ms=cpu_times)
     return dict(
         schedule=name,
         matched_values=matched_values,
@@ -105,7 +127,21 @@ def compare(maps, mask, x, *, rounds, repeats, tolerance, budget, matched_values
     )
 
 
-def run(n, rounds, repeats, tolerance, budget, matched_values=False):
+def schedules(maps, mask, order):
+    if order == "first":
+        return [None]
+    if order not in ("all", "reverse"):
+        raise ValueError(f"unknown schedule order {order}")
+    # Discard the enumeration before timing. Each comparison builds its own
+    # pair and checks that both plans retain the requested representation.
+    names = list(candidates(maps, mask, torch.complex64)[1])
+    other = set(candidates(maps, mask, torch.bfloat16)[1])
+    if set(names) != other:
+        raise RuntimeError(f"unmatched CPU schedules {set(names) ^ other}")
+    return names if order == "all" else names[::-1]
+
+
+def run(n, rounds, repeats, tolerance, budget, matched_values=False, order="first"):
     if n < 4 or n % 2 or min(rounds, repeats, budget) < 1 or rounds % 2:
         raise ValueError(
             "need an even size >=4, positive even rounds, repeats and budget"
@@ -128,28 +164,31 @@ def run(n, rounds, repeats, tolerance, budget, matched_values=False):
         "irregular": torch.rand(n, n, generator=rng) < 0.4,
     }
     for kind, mask in patterns.items():
-        row = compare(
-            maps,
-            mask,
-            x,
-            rounds=rounds,
-            repeats=repeats,
-            tolerance=tolerance,
-            budget=budget,
-            matched_values=matched_values,
-        )
-        yield dict(
-            kind=kind,
-            lines_sha256=digest,
-            runtime_cpu_level=_runtime.cpu_level(),
-            torch_threads=torch.get_num_threads(),
-            n=n,
-            budget=budget,
-            tolerance=tolerance,
-            rounds=rounds,
-            repeats=repeats,
-            **row,
-        )
+        for name in schedules(maps, mask, order):
+            row = compare(
+                maps,
+                mask,
+                x,
+                rounds=rounds,
+                repeats=repeats,
+                tolerance=tolerance,
+                budget=budget,
+                matched_values=matched_values,
+                name=name,
+            )
+            yield dict(
+                kind=kind,
+                order=order,
+                lines_sha256=digest,
+                runtime_cpu_level=_runtime.cpu_level(),
+                torch_threads=torch.get_num_threads(),
+                n=n,
+                budget=budget,
+                tolerance=tolerance,
+                rounds=rounds,
+                repeats=repeats,
+                **row,
+            )
 
 
 if __name__ == "__main__":
@@ -165,6 +204,12 @@ if __name__ == "__main__":
         help="use BF16-rounded maps in the FP32 control, still check original accuracy",
     )
     parser.add_argument(
+        "--order",
+        choices=("first", "all", "reverse"),
+        default="first",
+        help="time first or all schedules in listing or reverse order",
+    )
+    parser.add_argument(
         "--max-ratio",
         type=float,
         help="fail if any BF16/FP32 median ratio exceeds this value",
@@ -177,7 +222,11 @@ if __name__ == "__main__":
     missed = []
     for result in run(**options):
         if limit is not None and result["ratio"] > limit:
-            missed.append(result["kind"])
+            missed.append(
+                result["kind"]
+                if result["order"] == "first"
+                else f"{result['kind']} ({result['schedule']})"
+            )
         print(json.dumps(result, allow_nan=False), flush=True)
     if missed:
         raise SystemExit(f"BF16/FP32 ratio exceeded {limit} for {', '.join(missed)}")
