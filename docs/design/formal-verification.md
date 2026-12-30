@@ -609,3 +609,48 @@ The model assumes exact arithmetic. It does not check the FFT library,
 floating-point rounding, machine code, or the runtime alias analysis.
 Lean 4.19.0 can check the module directly with
 `lean verification/MriVerification/AliasFold.lean`.
+
+## Who keeps a cached launch's weights alive?
+
+[PlanOwnership.lean](../../verification/MriVerification/PlanOwnership.lean)
+models the ownership change in [#814](https://github.com/mcencini/mrlang/pull/814).
+One storage ID denotes one live allocation. Slices can have different
+byte offsets and the same ID. A reused address in a later lifetime must
+receive a new ID.
+
+| Runtime operation | Model and result |
+|---|---|
+| `Step.words` resolves tensors and scalar arguments | `packed` associates each weight location with a persistent owner or a call-local owner. |
+| Combine steps into a launch | `planned` preserves coverage, including repeated uses. `persist` refuses a launch with temporary weights. |
+| Retain a plan, copy a launch handle or evict entries | `retained` proves that every weight read has an owner in that handle, for every reachable sequence of those operations. |
+| Trial cleanup in `_composed._leave` | `winner` keeps a plan whose owners are covered by the selected storage set. `swept` excludes reads of discarded storage from every surviving entry in the swept list. |
+| Reclaim storage after cleanup | `pinned` and `collect` protect reads even for a handle outside the sweep. `replay` preserves their order and values when retained storage is unchanged. |
+
+The distinction between sweep and reclamation matters. The sweep may
+miss an external reference. That handle must still own its weights,
+which can delay reclamation. The theorem makes no claim about peak bytes.
+
+### Checking the runtime correspondence
+
+With Lean 4.19.0 on PATH, select the Python sources of #814 (tested at
+`a216192c`) or a descendant containing the repair, PyTorch and built CPU
+libraries. From the checkout containing the proof run
+
+```sh
+PYTHONPATH="$runtime/src" MRLANG_KERNELS="$kernels" \
+  python verification/diagnostics/check_plan_ownership.py
+```
+
+Set `runtime` to that runtime checkout and `kernels` to its CPU library
+directory. The diagnostic decodes one-dimensional weight arguments,
+observes strong references to a lazily created tensor and checks their
+release after the last owner disappears. It compares six plan layouts
+and eight choices of protected storage in overlapping groups with Lean
+by compiling 28 equalities. It also checks the actual `ready` and
+`again` owners of CPU diagonal and Cartesian SENSE launches.
+
+The correspondence checks sample the Python implementation. The proofs
+assume copies retain their owners, all live handles count as roots,
+references keep stable storage, and the winner reports all required
+storage. Inputs, outputs, byte bounds within each view, external writes,
+asynchronous completion and device concurrency need separate arguments.

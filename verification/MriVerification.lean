@@ -11,6 +11,7 @@ import MriVerification.Sensitivities
 import MriVerification.FixedPointError
 import MriVerification.Passes
 import MriVerification.LocalEdges
+import MriVerification.PlanOwnership
 import MriVerification.SolverLastUse
 import MriVerification.SolverOverlay
 import MriVerification.OverlayCapacity
@@ -172,3 +173,32 @@ import MriVerification.StencilShift
 /-- info: 'MriVerification.AliasFold.projection' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
 #print axioms MriVerification.AliasFold.projection
+
+-- Stored launch weights and post-trial cleanup.
+/-- info: 'MriVerification.PlanOwnership.planned' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.PlanOwnership.planned
+
+/-- info: 'MriVerification.PlanOwnership.retained' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.PlanOwnership.retained
+
+/-- info: 'MriVerification.PlanOwnership.replay' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.PlanOwnership.replay
+
+/-- info: 'MriVerification.PlanOwnership.swept' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.PlanOwnership.swept
+
+/-- info: 'MriVerification.PlanOwnership.winner' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.PlanOwnership.winner
+
+/-- info: 'MriVerification.PlanOwnership.pinned' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.PlanOwnership.pinned
+
+/-- info: 'MriVerification.PlanOwnership.collect' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.PlanOwnership.collect
