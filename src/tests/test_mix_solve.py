@@ -131,5 +131,7 @@ def test_row_gains_require_a_positive_value_per_projected_channel():
     ):
         with pytest.raises(ValueError, match="positive CPU gains"):
             shifted(a, b, lam=0.1, project="rhs", row_gain=invalid)
-    with pytest.raises(ValueError, match="projected solve"):
-        shifted(a, b[:2], lam=0.1, row_gain=gains)
+    # A sensitivity RHS lives in the domain, with no projection.
+    gains = torch.tensor([0.75, 1, 2], dtype=torch.float64)
+    x = shifted(a, b[:2], lam=0.1, row_gain=gains)
+    torch.testing.assert_close(x, b[:2] / (2 * gains.square().sum() + 0.1))

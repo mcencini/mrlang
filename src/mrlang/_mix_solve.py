@@ -95,14 +95,13 @@ def shifted(
 
     if row_gain is not None:
         if (
-            project not in ("rhs", "solution")
-            or row_gain.shape != (codomain[encoding.axis],)
+            row_gain.shape != (codomain[encoding.axis],)
             or row_gain.device.type != "cpu"
             or row_gain.dtype != torch.float64
             or tracked(row_gain)
             or not bool((torch.isfinite(row_gain) & (row_gain > 0)).all())
         ):
-            raise ValueError("need fixed positive CPU gains for a projected solve")
+            raise ValueError("need fixed positive CPU gains for each row")
         row_gain = row_gain[:, None]
 
     # Trailing weight axes index matrices. All other image axes except the

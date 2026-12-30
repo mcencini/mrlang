@@ -722,7 +722,7 @@ prioritizes smaller Gram storage. The faster factor precision varied.
 `mr.LeastSquares(A, b, damp)` describes a fixed complex64 CPU objective.
 Positive damping gives a unique minimizer. Each call to `mr.solve` checks
 the current inputs, so changing a mask can change the selected method.
-Use `implicit=True` to differentiate the converged solution in the data.
+Use `implicit=True` to differentiate in the data and supported weights.
 Use the existing `least_squares` API for undamped objectives.
 
 ```python
@@ -794,8 +794,8 @@ rotating rounds after warmup. These timings depend on host load.
 With `implicit=True`, the derivative with respect to the acquisition data
 is the linear map J = (Aᴴ A + d² I)⁻¹ Aᴴ. A tangent requires J db and a
 reverse product requires Jᴴ g. This differentiates the unique minimizer
-for fixed A and positive d. It excludes derivatives in A or d and the
-steps of a truncated solver. Each product must meet the relative normal
+for fixed A and positive d. For learned A see the next section. Damping
+and the steps of a truncated solver are outside this derivative contract. Each product must meet the relative normal
 residual target for its own right side. The selected method is retained
 through higher derivatives. Changed encoding tensors invalidate backward.
 Use PyTorch autograd or forward AD. The existing restriction on torch.func
@@ -834,3 +834,58 @@ the model and its gradient differed from the uncapped direct result by
 1.52e-5 in relative norm. Independent complex128 tests cover weighted
 Cartesian DFTs, rectangular matrices, forward and reverse products, both
 mixed orders and Hessian-vector products.
+
+### Trainable encoding weights
+
+Construct the operator with recording enabled. For example, with
+complex64 coil maps and data on CPU, a real shared sampling mask and a
+map perturbation `direction`,
+
+```python
+m = maps.detach().requires_grad_()
+A = mr.Sense(m, mask=mask)
+fit = mr.solve(mr.LeastSquares(A, data, damp=1), implicit=True, memory="8GiB")
+loss = fit.x.abs().square().sum()
+gradient, = torch.autograd.grad(loss, m, create_graph=True)
+hvp, = torch.autograd.grad(gradient, m, direction)
+```
+
+Supported products use full-precision CPU Coils, Sampling, Diagonal,
+dense Mix and FFT factors. Floating sampling weights are continuous
+multipliers. Their derivatives can be nonzero at unacquired positions.
+Discrete acquisition choices and damping stay fixed. Preserve the
+encoding and its tensors through backward. Rebuild the operator after
+changing a parameter, particularly for derived or transformed weights.
+Use fixed maps for compact storage plans. Quantization has no implicit
+weight derivative here.
+
+Write H = Aᴴ A + d² I. The tangent at the unique damped minimizer satisfies
+
+```text
+H dx = Aᴴ (db − dA x) + dAᴴ (b − A x).
+```
+
+A derivative can have components outside the range of Aᴴ, even at a
+zero solution. Reverse mode solves H w = g and transposes the right
+side against w in real coordinates. The residual partial holds x fixed
+for that operation. Higher derivatives retain the dependence of both x
+and w on the weights. Saved operator occurrences accumulate onto shared
+parameters. This also covers a simplified trainable coil normal.
+
+Auto uses regular Cartesian SENSE direct blocks when eligible and CG
+otherwise. The direct sensitivity uses the grouped image right side and
+double factors with the same phases and row gains as the primal.
+Its tile budget counts four image vectors, a coil array and the double
+panel. CG uses four image vectors and a coil array in either direction.
+Both check the shifted equation before returning a product. These
+budgets exclude derivative graph storage, operator work and residual
+partial temporaries. LSQR, LSMR and single-only pins are unsupported for
+learned encodings. Fixed-encoding calls retain their earlier choices.
+
+The [tests](../../src/tests/test_encoding_solve.py) use independently
+constructed complex128 Fourier matrices and damped dense solves.
+Centered differences of the dense solutions and gradients check joint
+forward products, Hessian-vector products and both mixed orders in the
+data, coil maps and real or complex sampling weights. They also cover
+matrix adjoints, repeated parameters, null directions and invalidation
+after mutation.

@@ -10,7 +10,7 @@ import torch
 
 from . import _least_squares as ls
 from . import _stream
-from ._autograd import tracked
+from ._autograd import live, tracked
 from ._linop import LinearOperator, as_given
 
 
@@ -51,6 +51,7 @@ class _Policy:
     check: int
     minimal: bool = False
     implicit: bool = False
+    trainable: bool = False
 
     @property
     def direct(self):
@@ -125,7 +126,9 @@ def solve(
     operator planner. It is not a process memory limit.
 
     With implicit=True differentiate the converged solution in the data
-    for a fixed encoding. Plan both directions under the same budget.
+    and supported full-precision weights (Cartesian coil maps, diagonal
+    sampling or dense Mix). Trainable encodings use CG or direct SENSE.
+    Plan both directions under the same budget.
     Direct adjoints use double precision and report .adjoint_tile.
 
     Inspect .result for method and residuals, .precision and .tile for
@@ -158,6 +161,10 @@ def solve(
         minimal=optimize == "memory",
         implicit=implicit,
     )
+    if implicit is True and isinstance(a, LinearOperator) and live(a):
+        from . import _encoding_solve
+
+        return _encoding_solve.solve(a, b, policy, memory)
     return _run(a, b, policy=policy, memory=memory)
 
 
@@ -196,7 +203,9 @@ def _choose(a, b, policy, cap, *, replay):
             raise ValueError("direct requires regular Cartesian SENSE alias groups")
     reason = "explicit method"
     if method == "auto":
-        if policy.minimal:
+        if policy.trainable:
+            method, reason = "cg", "CG supports image-space encoding sensitivities"
+        elif policy.minimal:
             method, reason = "cg", "CG uses the fewest solver vectors"
         else:
             image = math.prod(a.ishape) * b.element_size()
@@ -209,8 +218,10 @@ def _choose(a, b, policy, cap, *, replay):
 
 def _iterate(a, b, policy, method, cap, reason):
     image = math.prod(a.ishape) * b.element_size()
-    peak = ls._selection_sizes(image, b.nbytes, policy.implicit)[method]
-    compact = policy.implicit and method == "cg" and (policy.minimal or peak > cap)
+    # Trainable parameter derivatives solve on the original image grid.
+    paired = policy.implicit and not policy.trainable
+    peak = ls._selection_sizes(image, b.nbytes, paired)[method]
+    compact = paired and method == "cg" and (policy.minimal or peak > cap)
     if compact:
         # Either orientation uses four short vectors and one long vector.
         # Check the wide system with three long vectors and one short one.
@@ -250,7 +261,7 @@ def _iterate(a, b, policy, method, cap, reason):
     return Decision(result._replace(reason=reason), None, 0, (), 0, peak)
 
 
-def _adjoint_layout(grid, budget, minimal):
+def _adjoint_layout(grid, budget, minimal, *, trainable=False):
     # The dual solve has coil-sized unknowns. Include grouped maps,
     # grouped input and the full coil grid reconstructed before the FFT.
     coils, r = grid.coils.oshape[0], grid.count
@@ -260,6 +271,9 @@ def _adjoint_layout(grid, budget, minimal):
     base = 2 * state
     # Projection and residual vectors now live on the opposite sides.
     panel = _panel_bytes(coils, r, False, dual=True)
+    if trainable:
+        state = base = (4 + coils) * image
+        panel = _panel_bytes(coils, r, False)
     if budget < base + panel:
         raise MemoryError(f"direct adjoint needs at least {base + panel} bytes")
     tile = 1 if minimal else min(1024, sites // r, (budget - base) // panel)
@@ -357,7 +371,9 @@ def _aliases(
     adjoint_tile = 0
     if policy.implicit:
         try:
-            layout = _adjoint_layout(grid, budget, policy.minimal)
+            layout = _adjoint_layout(
+                grid, budget, policy.minimal, trainable=policy.trainable
+            )
         except MemoryError as exc:
             if pinned:
                 raise
