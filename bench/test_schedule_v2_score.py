@@ -71,6 +71,23 @@ def ordinary():
     return publicize(r, dict(suite="core", index=1), 0)
 
 
+def refresh_account(r):
+    """Refresh synthetic producer totals after a deliberate peak mutation."""
+    p = r["public"]
+    shared = sum(r[k] for k in ("shared_tables_and_code_bytes", "fft_plans_bytes", "blas_work_bytes"))
+    account = {}
+    for n, route in p["routes"].items():
+        own = p["kept"][n]["beside"] + p["kept"][n]["library_work"]
+        account[n] = max(route["peak_bytes"]) - own + shared
+        if n in r.get("in_place", {}):
+            account[n + ", in place"] = max(r["in_place"][n]["peak_bytes"]) - own + shared
+    highest = max(account, key=account.get)
+    first = r["first"]["driver_peak_bytes"]
+    r["account"] = account
+    r["highest"] = dict(route=highest, bytes=account[highest], cold=dict(first=first))
+    r["over_the_hard_limit"] = max(account[highest], first) > r["device_limit_bytes"]
+
+
 def publicize(r, case, seed):
     """Populate synthetic evidence, never actual operators or final draws."""
     labels = sorted(r["routes"])
@@ -92,10 +109,14 @@ def publicize(r, case, seed):
         storage={"x": 1234, "maps": PAGE + 17},
         addresses_mod_2mib={"x": 1234, "maps": 17},
         baseline_bytes=10 * PAGE,
+        card_bytes=r["device_limit_bytes"] + 10 * PAGE,
+        instrumented=True, inputs_unchanged=True,
+        shared_tables_and_code_bytes=0, fft_plans_bytes=0, blas_work_bytes=0,
         first=dict(plan=expected["C"].copy(), polled=False, driver_peak_bytes=101 * PAGE),
         watched=dict(plan=expected["C"].copy(), polled=True, driver_peak_bytes=102 * PAGE,
                      error=0, hashes=deepcopy(r["hashes"]), cold_state="fresh_process",
-                     wisdom_empty=True),
+                     wisdom_empty=True, baseline_bytes=10 * PAGE,
+                     limit_bytes=r["device_limit_bytes"]),
         scored_elapsed_s=180,
         public=dict(routes=calls, aliases={}, refused={}, plans=traces,
                     against={n: "C" if n == "C" else "H" for n in labels},
@@ -104,12 +125,16 @@ def publicize(r, case, seed):
                     storage={n: {"x": 1234, "maps": PAGE + 17} for n in labels},
                     setup_order=labels, resident_bytes=dict.fromkeys(labels, PAGE),
                     order=[rng.sample(labels, len(labels)) for _ in range(9)],
-                    elapsed_s=100),
+                    elapsed_s=100, contradictions={},
+                    verified={n: dict(by="each shot alone" if shots > 1 else "a second copy",
+                                      counted=True, launches=shots, agrees=True) for n in labels},
+                    kept={n: dict(beside=0, library_work=0) for n in labels}),
     )
     if case["suite"] == "core" and case["index"] in (35, 38, 41, 44):
         r["spends"] = True
         r["in_place"] = {n: dict(peak_bytes=[100 * PAGE] * 3, errors=[0] * 3,
                                 plans={"peak": deepcopy(traces[n]["peak"])}) for n in labels}
+    refresh_account(r)
     return r
 
 
@@ -198,6 +223,7 @@ class TestRound(unittest.TestCase):
         r = ordinary()
         unmodified = start(r, self.case)
         r["public"]["routes"]["C"]["peak_bytes"] = [101 * PAGE + 1, 100 * PAGE, 103 * PAGE]
+        refresh_account(r)
         changed = start(r, self.case)
         starts = [changed, unmodified, unmodified]
         self.assertFalse(direction(starts, "strict")["hit"])
@@ -208,6 +234,7 @@ class TestRound(unittest.TestCase):
     def test_disqualify_over_cap_winner(self):
         r = ordinary()
         r["public"]["routes"]["K"].update(ms=[80] * 9, peak_bytes=[101 * PAGE + 1] * 3)
+        refresh_account(r)
         out = start(r, self.case)
         self.assertTrue(out["strict"]["hit"])
         self.assertTrue(out["sensitivity"]["hit"])
@@ -322,15 +349,80 @@ class TestEvidence(unittest.TestCase):
         for route_ in r["public"]["routes"].values():
             route_["peak_bytes"] = [50 * PAGE] * 3
         r["public"]["routes"]["C"]["peak_bytes"] = [51 * PAGE] * 3
+        refresh_account(r)
         out = start(r, self.case)
         self.assertTrue(out["strict"]["hit"])
         self.assertFalse(out["zero_allowance"]["hit"])
         self.assertFalse(out["sensitivity"]["hit"])
         r["public"]["routes"]["C"]["peak_bytes"] = [51 * PAGE + 1] * 3
+        refresh_account(r)
         self.assertFalse(start(r, self.case)["strict"]["hit"])
         r = ordinary()
         r["device_limit_bytes"] = r["cold_peak_bytes"] - 1
+        r["card_bytes"] = r["baseline_bytes"] + r["device_limit_bytes"]
+        r["watched"]["limit_bytes"] = r["device_limit_bytes"]
+        refresh_account(r)
         self.assertFalse(start(r, self.case)["budget"])
+
+    def test_aggregate_hard_boundary_and_raw_peaks(self):
+        r = ordinary()
+        r["shared_tables_and_code_bytes"] = r["device_limit_bytes"] - 100 * PAGE
+        refresh_account(r)
+        self.assertTrue(start(r, self.case)["budget"])
+        r["shared_tables_and_code_bytes"] += 1
+        refresh_account(r)
+        out = start(r, self.case)
+        self.assertFalse(out["budget"])
+        self.assertFalse(out["strict"]["hit"])
+        self.assertFalse(out["zero_allowance"]["hit"])
+        self.assertFalse(out["sensitivity"]["hit"])
+
+        # A normal's ordinary call still must fit, even when its measured
+        # whole-normal in-place peak is what the relative cap uses.
+        case = dict(suite="core", index=35)
+        r = publicize(ordinary(), case, 0)
+        limit = r["device_limit_bytes"]
+        r["public"]["routes"]["C"]["peak_bytes"] = [limit + 1] * 3
+        r["public"]["kept"]["C"]["beside"] = 1
+        refresh_account(r)
+        self.assertFalse(r["over_the_hard_limit"])
+        self.assertFalse(start(r, case)["budget"])
+        r = publicize(ordinary(), case, 0)
+        r["in_place"]["G"]["peak_bytes"] = [limit + 1] * 3
+        refresh_account(r)
+        self.assertFalse(start(r, case)["budget"])
+
+    def test_independent_watched_capacity(self):
+        r = ordinary()
+        r["watched"]["limit_bytes"] = r["watched"]["driver_peak_bytes"]
+        r["watched"]["baseline_bytes"] = r["card_bytes"] - r["watched"]["limit_bytes"]
+        self.assertTrue(start(r, self.case)["budget"])
+        r["watched"]["limit_bytes"] -= 1
+        r["watched"]["baseline_bytes"] += 1
+        self.assertFalse(start(r, self.case)["budget"])
+
+    def test_mandatory_witness_and_account(self):
+        for spoil in (
+            lambda r: r.update(instrumented=False),
+            lambda r: r.update(inputs_unchanged=False),
+            lambda r: r["public"]["contradictions"].update(C="wrong"),
+            lambda r: r["public"]["verified"].pop("C"),
+            lambda r: r["public"]["verified"]["C"].update(by="unverified"),
+            lambda r: r["public"]["verified"]["C"].update(counted=1),
+            lambda r: r["public"]["verified"]["C"].update(launches=True),
+            lambda r: r["public"]["verified"]["C"].update(agrees=False),
+            lambda r: r["public"]["kept"].pop("C"),
+            lambda r: r.update(fft_plans_bytes=-1),
+            lambda r: r["account"].update(C=r["account"]["C"] + 1),
+            lambda r: r["highest"].update(bytes=0),
+            lambda r: r.update(over_the_hard_limit=True),
+            lambda r: r["watched"].update(limit_bytes=1),
+        ):
+            r = ordinary()
+            spoil(r)
+            with self.assertRaises((ValueError, KeyError)):
+                start(r, self.case)
+
 
     def test_watched_and_first(self):
         for spoil in (
@@ -353,6 +445,7 @@ class TestEvidence(unittest.TestCase):
         case = dict(suite="core", index=35)
         r = publicize(ordinary(), case, 0)
         r["public"]["routes"]["C"]["peak_bytes"] = [400 * PAGE] * 3
+        refresh_account(r)
         self.assertTrue(start(r, case)["strict"]["hit"])
         for spoil in (
             lambda r: r.pop("in_place"),
@@ -377,7 +470,7 @@ class TestEvidence(unittest.TestCase):
         r = publicize(r, case, 0)
         public = r["public"]
         r["expected_plans"]["short / plan"] = r["expected_plans"]["given / plan"].copy()
-        for k in ("routes", "plans", "against", "storage", "resident_bytes"):
+        for k in ("routes", "plans", "against", "storage", "resident_bytes", "kept", "verified"):
             public[k].pop("short / plan")
         public["setup_order"].remove("short / plan")
         public["refused"] = {"short / plan": "no short form"}
@@ -385,6 +478,7 @@ class TestEvidence(unittest.TestCase):
         rng = random.Random(2)
         labels = sorted(public["routes"])
         public["order"] = [rng.sample(labels, len(labels)) for _ in range(9)]
+        refresh_account(r)
         self.assertTrue(start(r, case)["strict"]["hit"])
         r["expected_plans"]["short / plan"] = ["not the same"]
         with self.assertRaises(ValueError):

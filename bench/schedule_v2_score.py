@@ -346,6 +346,62 @@ def comparison(routes, peaks, cap, generated, valid):
     )
 
 
+def public_budget(row):
+    """Check producer arithmetic independently; a clean exceedance is a miss."""
+    public = row["public"]
+    routes = public["routes"]
+    require(row["instrumented"] is True and row["inputs_unchanged"] is True,
+            "missing instrumented immutable operands")
+    require(public["contradictions"] == {}, "execution contradiction")
+    verified = public["verified"]
+    require(verified.keys() == routes.keys(), "missing execution witness")
+    for witness in verified.values():
+        require(witness["by"] in ("a second copy", "each shot alone")
+                and type(witness["counted"]) is bool
+                and integer(witness["launches"]) and witness["launches"] > 0
+                and witness["agrees"] is True, "invalid execution witness")
+    limit = row["device_limit_bytes"]
+    watched = row["watched"]
+    require(all(map(integer, (row["card_bytes"], row["baseline_bytes"],
+                              watched["baseline_bytes"], watched["limit_bytes"])))
+            and row["card_bytes"] - row["baseline_bytes"] == limit
+            and row["card_bytes"] - watched["baseline_bytes"] == watched["limit_bytes"]
+            and watched["limit_bytes"] > 0, "inconsistent device capacity")
+    terms = [row[k] for k in ("shared_tables_and_code_bytes", "fft_plans_bytes", "blas_work_bytes")]
+    require(all(map(integer, terms)), "invalid shared allocation")
+    shared = sum(terms)
+    kept = public["kept"]
+    require(kept.keys() == routes.keys(), "missing route allocation evidence")
+    in_place = row.get("in_place", {})
+    account = {}
+    raw_peaks = []
+    for name in routes:
+        own = [kept[name][k] for k in ("beside", "library_work")]
+        require(all(map(integer, own)), "invalid route allocation")
+        for suffix, record in (("", routes[name]), (", in place", in_place.get(name))):
+            if record is None:
+                continue
+            peak = max(record["peak_bytes"])
+            require(integer(peak) and peak >= sum(own), "invalid raw allocation")
+            account[name + suffix] = peak - sum(own) + shared
+            raw_peaks.append(peak)
+    for name in in_place.keys() - routes.keys():
+        raw_peaks.append(max(in_place[name]["peak_bytes"]))
+    reported = row["account"]
+    require(reported.keys() == account.keys() and all(map(integer, reported.values()))
+            and reported == account, "inconsistent aggregate allocation")
+    highest = row["highest"]
+    high = max(account.values())
+    first_peak = row["first"]["driver_peak_bytes"]
+    require(integer(highest["bytes"]) and highest["bytes"] == high
+            and account.get(highest["route"]) == high
+            and highest["cold"] == {"first": first_peak}, "inconsistent highest allocation")
+    require(row["over_the_hard_limit"] is (max(high, first_peak) > limit),
+            "inconsistent producer hard limit flag")
+    return (max(high, row["cold_peak_bytes"], *raw_peaks) <= limit
+            and watched["driver_peak_bytes"] <= watched["limit_bytes"])
+
+
 def start(row, case, *, named_diagnostic=False):
     """Score one process. Missing evidence is distinct from a resolved miss."""
     require(row["contaminated"] is False, "contaminated")
@@ -391,7 +447,8 @@ def start(row, case, *, named_diagnostic=False):
     require(integer(limit) and limit > 0 and integer(cold), "device budget")
     first = row["first_s"]
     require(number(elapsed) and number(first) and 0 < first <= elapsed, "clock")
-    budget = max(cold, *(max(r["peak_bytes"]) for r in routes.values())) <= limit
+    budget = (max(cold, *(max(r["peak_bytes"]) for r in routes.values())) <= limit
+              if named_diagnostic else public_budget(row))
     valid = elapsed <= 180 and budget
     strict = comparison(routes, peaks, cap, generated, valid)
     out = dict(

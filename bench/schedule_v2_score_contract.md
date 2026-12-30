@@ -99,6 +99,34 @@ boundaries. The independent judge must check the frozen producer's measurement
 and provenance from development traces. Any confirmed contamination is
 unresolved; an otherwise valid over-cap start is a miss. No selective retries.
 
+## Mandatory execution and hard-cap evidence (second producer amendment)
+
+For every public OK row require instrumented and inputs_unchanged true, empty
+public.contradictions, and public.verified with exactly the timed route keys.
+Each witness has by ("a second copy" or "each shot alone"), counted (bool),
+positive integer launches, and agrees=true. Bare/unwatched controls are not
+public evidence. This does not substitute for auditing the raw launch signatures.
+
+Require card_bytes minus baseline_bytes to equal device_limit_bytes; the
+watched replay independently reports baseline_bytes and limit_bytes against the
+same card capacity. Reconstruct each entry of account for ordinary and applicable
+in-place routes: max(raw peak_bytes) minus public.kept[name].beside and
+library_work, plus shared_tables_and_code_bytes, fft_plans_bytes and
+blas_work_bytes. All terms are nonnegative integers; no allocation may be
+subtracted twice. Check the exact account key set and values, highest route and
+bytes, highest.cold.first, and the original producer over_the_hard_limit flag
+(which predates the replay). The absolute hard cap applies independently to the
+aggregate, every raw ordinary/in-place peak, the cold max-of-two, and to the
+watched peak against its own capacity. A valid exceedance is a resolved miss;
+a missing or contradictory field is unresolved. The relative cap, sensitivity,
+retirement and direction gates are unchanged.
+
+The archive-level immutable library/source provenance (including the watched
+process, required off-grid library, and complete matching mapped identities) and
+contention audit remain separate mandatory pre-freeze checks. A numerical score
+alone does not certify either; the current producer stamps are not sufficient
+cryptographic evidence of loaded binaries.
+
 ## Memory and output
 
 Primary ("strict") uses max(H peak, actual rules peak) + 2,097,152 bytes,
