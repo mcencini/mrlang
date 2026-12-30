@@ -64,9 +64,12 @@ def test_against_decoded_double(kind, signal, monkeypatch):
     assert max(seen) == 512 and 1 in seen and 64 in seen and 8 in seen
 
 
-def test_saved_gradient_and_jvp(monkeypatch):
+@pytest.mark.parametrize("native", [False, True])
+def test_saved_gradient_and_jvp(monkeypatch, native):
     gen = torch.Generator().manual_seed(255)
-    d = CompactDictionary(torch.randn(72, 5, dtype=torch.complex64, generator=gen))
+    d = CompactDictionary(
+        torch.randn(72, 5, dtype=torch.complex64, generator=gen), native=native
+    )
     prior = mr.priors.InDictionary(d, axis=-1)
     x = torch.randn(67, 5, dtype=torch.complex64, generator=gen, requires_grad=True)
     v = torch.randn(67, 5, dtype=torch.complex64, generator=gen)
@@ -81,7 +84,7 @@ def test_saved_gradient_and_jvp(monkeypatch):
     def refuse(_):
         raise AssertionError("saved-label derivative must not search")
 
-    monkeypatch.setattr(d, "_best", refuse)
+    monkeypatch.setattr(d, "_nearest" if native else "_best", refuse)
     (grad,) = torch.autograd.grad(y, x, v)
     torch.testing.assert_close(grad, expected)
 
@@ -152,3 +155,71 @@ def test_inplace_discards_labels(axis, monkeypatch):
     monkeypatch.setattr(torch.Tensor, "new_empty", checked)
     assert d.project(x, axis) is x
     assert torch.equal(x, ref)
+
+
+@pytest.mark.parametrize(
+    "kind,signal",
+    [
+        (torch.float32, torch.float32),
+        (torch.float32, torch.complex64),
+        (torch.complex64, torch.complex64),
+    ],
+)
+def test_native_tail_and_group_bounds(kind, signal, monkeypatch):
+    gen = torch.Generator().manual_seed(765)
+    atoms = torch.randn(1025, 5, dtype=kind, generator=gen)
+    atoms[511] = atoms[512] = atoms[1024] = atoms[63]
+    d = CompactDictionary(atoms, native=True)
+    x = torch.randn(1031, 5, dtype=signal, generator=gen)
+    x[0] = atoms[63]
+    x[1] = 0
+    x[-1] = atoms[1023]
+    x[1024] = atoms[63]
+    rows = d._decode(slice(None))
+    z = x.cdouble()
+    scores = (z @ rows.cdouble().mH).abs()
+    seen = []
+    decode = d._decode
+
+    def track(where):
+        result = decode(where)
+        if isinstance(where, slice):
+            seen.append(len(result))
+        return result
+
+    monkeypatch.setattr(d, "_decode", track)
+    fit = d.match(x, 1)
+    assert seen == [512, 512, 1] * 2
+    assert fit.index[[0, 1, 1024, -1]].tolist() == [63, 0, 63, 1023]
+    selected = fit.index.long()
+    loss = scores.amax(1) - scores.gather(1, selected[:, None]).flatten()
+    assert (loss <= 2e-6 * z.norm(dim=1)).all()
+    unit = rows[selected].cdouble()
+    by = (unit.conj() * z).sum(1)
+    torch.testing.assert_close(
+        fit.scale.cdouble(), by * d._over[selected], rtol=2e-6, atol=2e-6
+    )
+    torch.testing.assert_close(
+        d.project(x.clone(), 1).cdouble(), unit * by[:, None], rtol=2e-6, atol=2e-6
+    )
+
+
+@pytest.mark.parametrize("n", [1, 63, 64, 65, 511, 512, 513])
+def test_native_singleton_winner_and_zero_signal(n):
+    rows = torch.tensor([[1.0, 0.0]]).repeat(n, 1)
+    rows[-1] = torch.tensor([0.0, 1.0])
+    d = CompactDictionary(rows, native=True)
+    x = torch.tensor([[0.0, 0.0, 0.0], [1e-30, 0.0, 1e30]])
+    assert d.match(x).index.tolist() == [n - 1, 0, n - 1]
+    with pytest.raises(ValueError):
+        d.match(torch.full((2, 1), torch.nan))
+
+
+def test_older_cpu_module(monkeypatch):
+    from mrlang import _compact_dictionary
+
+    monkeypatch.setattr(_compact_dictionary, "formula_library", lambda kind: object())
+    atoms = torch.eye(3)
+    assert CompactDictionary(atoms).match(atoms).index.tolist() == [0, 1, 2]
+    with pytest.raises(NotImplementedError, match="newer CPU formula"):
+        CompactDictionary(atoms, native=True)

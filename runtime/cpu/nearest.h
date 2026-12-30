@@ -157,8 +157,10 @@ template <bool TWO, bool PAIRED, class T> struct Search {
     norm2 = 0;
     for (int k = 0; k < numbers; ++k)
       s[k] *= by, norm2 += s[k] * s[k];
-    if (!something(norm2))
+    if (!something(norm2)) {
+      best = T(0);
       return 0;
+    }
     best = T(-1), place = 0;
     if (whole) {
       for (int64_t g = 0; g < c.groups; ++g)
@@ -197,10 +199,13 @@ template <class T> int64_t room_of(const Cones<T> &c) {
 /// The rows for `count` voxels side by side, whose numbers are `apart` from each other.
 template <bool TWO, bool PAIRED, class T>
 void nearest(const Cones<T> &c, bool whole, const T *x, float *to, int count, int64_t apart,
-             T *room) {
+             T *room, T *scores = nullptr) {
   Search<TWO, PAIRED, T> search(c, whole, room);
-  for (int i = 0; i < count; ++i)
+  for (int i = 0; i < count; ++i) {
     to[i] = float(search(x + i, apart));
+    if (scores)
+      scores[i] = search.best;
+  }
 }
 
 } // namespace mrlang_formula

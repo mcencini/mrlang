@@ -428,6 +428,23 @@ MRLANG_EXPORT void mrlang_cpu_formula_read(const void *program, int64_t *sizes, 
     std::memcpy(ports, p.ports.data(), sizeof(Port) * p.ports.size());
 }
 
+MRLANG_EXPORT int32_t mrlang_cpu_formula_group() { return GROUP; }
+
+/// Exhaustive NEAREST on a packed CPU tile. Return squared scores too so
+/// the caller can combine consecutive tiles. Room holds 2*k floats.
+MRLANG_EXPORT void mrlang_cpu_formula_nearest(const float *rows, const int32_t *order,
+                                              int count, int k, int parts, int paired,
+                                              const float *x, int voxels, float *index,
+                                              float *scores, float *room) {
+  const Cones<float> c(rows, order, count, k, parts);
+  if (parts == 2)
+    nearest<true, true>(c, true, x, index, voxels, voxels, room, scores);
+  else if (paired)
+    nearest<false, true>(c, true, x, index, voxels, voxels, room, scores);
+  else
+    nearest<false, false>(c, true, x, index, voxels, voxels, room, scores);
+}
+
 /// Numbers that a NEAREST table of `count` rows of `n` numbers holds, whose real parts come
 /// first where `parts` is 2; `together`, `twice`: as below.
 MRLANG_EXPORT int64_t mrlang_cpu_formula_cones_size(int64_t count, int64_t n, int64_t parts,
