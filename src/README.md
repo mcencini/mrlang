@@ -199,7 +199,9 @@ print(fit.result.method, fit.precision, fit.tile, fit.peak_planned_bytes)
 uses a solver memory estimate. Process memory can be higher. Accuracy
 bounds the relative normal residual. The call raises if that test fails.
 Regular Cartesian SENSE can use tiled direct solves with single or double
-precision factors. Other supported encodings use CG, LSQR or LSMR.
+precision factors. When the normal is diagonal in image or Fourier
+coordinates, the planner can divide pointwise, including for fully
+sampled SENSE. Other supported encodings use CG, LSQR or LSMR.
 Use `optimize="memory"` to favor fewer solver vectors.
 
 For [derivatives in the acquisition data](../docs/design/least-squares.md#planning-the-gradient),
@@ -224,6 +226,10 @@ fit = mr.solve(problem, implicit=True)
 gradient, = torch.autograd.grad(fit.x.abs().square().sum(), m, create_graph=True)
 curvature, = torch.autograd.grad(gradient, m, maps.detach())
 ```
+
+The same API supports [trainable non-Cartesian sample locations and
+weights](../docs/design/least-squares.md#trainable-non-cartesian-samples)
+on CPU with a direct NUFFT and fixed sample count.
 
 For repeated solves with **fixed** maps, opt in to
 [automatic map storage](../docs/design/sense-storage.md). This chooses

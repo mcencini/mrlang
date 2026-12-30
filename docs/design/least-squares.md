@@ -742,6 +742,23 @@ planner skips the entire first attempt, including its adjoint and FFT.
 All executed tiles still perform their own tests. The acquisition data
 and maps keep their original representation.
 
+When there are no alias blocks, the planner checks for a pointwise
+normal. This covers diagonal weights, coil expansion, fully sampled
+Cartesian SENSE and eligible Fourier changes of coordinates. For
+example, with A = D F C and |D| constant along each FFT axis, the
+unitary F cancels from the normal. Compute Aᴴ b using the original
+encoding, then divide by the coil sum of |D C|² plus d² at each pixel.
+For a trainable mask the residual derivative still uses the entire A,
+even for perturbations that break the constant-magnitude condition.
+
+The [pointwise solve](../../src/tests/test_problem_pointwise.py) reports
+`method="direct"`, no factor precision, zero tile sizes and no Gram.
+It reserves the CG allowance of four image vectors and one data vector.
+For data-only derivatives it also checks the reverse orientation with
+those sizes exchanged. A budget or numerical refusal in automatic mode
+is recorded in `refusals` and the planner tries CG. A direct pin raises.
+Factor precision pins require the alias-block path.
+
 For other supported encodings the iterative policy above chooses among
 CG, LSQR and LSMR. In particular a dense Mix here uses iteration because
 its separate direct reduction has no workspace model in this interface.
@@ -756,7 +773,7 @@ The smaller of the requested budget and an enclosing `mr.memory` budget
 applies, subject to available memory and outer solver reservations.
 Integer budgets are bytes. Unit strings use the same binary multipliers
 as `mr.memory`. Iterative solves count their existing state vectors.
-For direct solves we reserve two images and two coil arrays, allowing
+For alias blocks we reserve two images and two coil arrays, allowing
 for a grouped copy of the maps. For C coils, R aliases and F bytes per
 complex factor entry (8 or 16), the per-block model in bytes is
 
@@ -773,6 +790,15 @@ indexing and expression temporaries, operator storage and scratch inside
 FFT or factorization libraries can increase actual peak memory.
 
 ### CPU development example
+
+With `torch.manual_seed(259)`, generate maps and data with two calls to
+`torch.randn((8, 64, 64), dtype=torch.complex64)`. For `mr.Sense(maps)`,
+damp 1 and accuracy 1e-4, the pointwise plan took a median 5.15 ms,
+compared with 14.00 ms for pinned CG (15 steps). These are complete
+one-thread CPU calls in eight alternating pairs after two warmup pairs.
+Both planned 393216 bytes of solver state. Relative normal residuals
+were 1.92e-7 and 4.49e-6 and relative image disagreement was 7.43e-6.
+This is one fully sampled synthetic case.
 
 With `torch.manual_seed(259)`, draw complex64 standard normal maps and
 then data of shape (8, 64, 64). Apply a centred orthonormal 2-D FFT
@@ -808,7 +834,7 @@ The original solver limit remains in effect when backward runs outside
 the original memory context. A tighter context can reduce tile sizes
 or cause a memory error.
 
-For direct SENSE, the forward solve and tangents can use either factor
+For SENSE alias blocks, the forward solve and tangents can use either factor
 precision. The adjoint uses double factors to project the solution.
 An explicit single precision pin is therefore incompatible with
 `implicit=True`. Inspect `tile` for the primal and `adjoint_tile` for
@@ -851,8 +877,9 @@ hvp, = torch.autograd.grad(gradient, m, direction)
 ```
 
 Supported products use full-precision CPU Coils, Sampling, Diagonal,
-dense Mix and FFT factors. Floating sampling weights are continuous
-multipliers. Their derivatives can be nonzero at unacquired positions.
+dense Mix and FFT factors. Direct NUFFT support is described below.
+Floating sampling weights are continuous multipliers. Their derivatives
+can be nonzero at unacquired positions.
 Discrete acquisition choices and damping stay fixed. Preserve the
 encoding and its tensors through backward. Rebuild the operator after
 changing a parameter, particularly for derived or transformed weights.
@@ -872,13 +899,13 @@ for that operation. Higher derivatives retain the dependence of both x
 and w on the weights. Saved operator occurrences accumulate onto shared
 parameters. This also covers a simplified trainable coil normal.
 
-Auto uses regular Cartesian SENSE direct blocks when eligible and CG
-otherwise. The direct sensitivity uses the grouped image right side and
+Auto uses eligible SENSE alias blocks or pointwise normals and otherwise
+tries CG. The alias sensitivity uses the grouped image right side and
 double factors with the same phases and row gains as the primal.
 Its tile budget counts four image vectors, a coil array and the double
-panel. CG uses four image vectors and a coil array in either direction.
-Both check the shifted equation before returning a product. These
-budgets exclude derivative graph storage, operator work and residual
+panel. CG and pointwise sensitivities budget four image vectors and
+a coil array in either direction. All paths check the shifted equation before
+returning a product. These budgets exclude derivative graph storage, operator work and residual
 partial temporaries. LSQR, LSMR and single-only pins are unsupported for
 learned encodings. Fixed-encoding calls retain their earlier choices.
 

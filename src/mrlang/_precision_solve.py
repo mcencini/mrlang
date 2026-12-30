@@ -120,17 +120,17 @@ def solve(
 
     Accuracy bounds the final normal residual relative to ||A.H b||. Raise
     on failure. Latency uses structural selection without calibration.
-    Memory favors CG for its smaller vector set. A direct pin requires
-    regular Cartesian SENSE. Single/double pin the direct factor precision.
+    Memory favors CG for its smaller vector set. Direct accepts pointwise
+    normals and regular Cartesian SENSE. Single/double pin alias factors.
     The memory target covers modeled solver arrays and is shared with the
     operator planner. It is not a process memory limit.
 
     With implicit=True differentiate the converged solution in the data
     and supported full-precision inputs (direct NUFFT points and weights,
     coil maps, diagonal sampling or dense Mix). Trainable encodings
-    use CG or direct SENSE.
+    use CG, pointwise or direct SENSE.
     Plan both directions under the same budget.
-    Direct adjoints use double precision and report .adjoint_tile.
+    Alias adjoints use double precision and report .adjoint_tile.
 
     Inspect .result for method and residuals, .precision and .tile for
     direct factors, .peak_planned_bytes for the largest modeled attempt
@@ -191,6 +191,55 @@ def _run(a, b, *, policy, memory, replay_cap=None):
     return decision
 
 
+def _pointwise(a, b, policy, cap, replay):
+    """Reuse the unitary and diagonal reduction of explicit least_squares."""
+    reduction = ls._local_reduction(a, None)
+    dual = reduction is None and replay
+    if dual:
+        reduction = ls._local_reduction(a.H, None)
+    if reduction is None or reduction[-1] != "diagonal":
+        return None
+
+    # Allow for the image, diagonal, projection and residual check.
+    # A data-only adjoint exchanges the input and output sizes, while
+    # a parameter sensitivity stays on the original image grid.
+    image = math.prod(a.ishape) * b.element_size()
+    paired = policy.implicit and not policy.trainable
+    state = ls._state_sizes(image, b.nbytes)["cg"]
+    peak = ls._selection_sizes(image, b.nbytes, paired)["cg"]
+    if peak > cap:
+        refusal = f"pointwise direct needs {peak} bytes"
+        if policy.direct:
+            raise MemoryError(refusal)
+    else:
+        try:
+            result = ls._normal_solve(
+                a,
+                b,
+                policy.damp,
+                policy.tol,
+                policy.iters,
+                policy.check,
+                state,
+                "direct",
+                "pointwise normal",
+                reduction,
+                dual,
+            )
+            if result.converged:
+                return Decision(result, None, 0, (), 0, peak)
+            del result
+            raise FloatingPointError("pointwise direct failed original normal residual")
+        except FloatingPointError as error:
+            if policy.direct:
+                raise
+            refusal = str(error)
+    # CG uses the same state model, with a smaller paired layout available
+    # when only the data is differentiated.
+    fallback = _iterate(a, b, policy, "cg", cap, "CG after pointwise refusal")
+    return fallback._replace(refusals=(refusal,))
+
+
 def _choose(a, b, policy, cap, *, replay):
     method = policy.method
     if policy.direct or (method == "auto" and not policy.minimal):
@@ -200,8 +249,15 @@ def _choose(a, b, policy, cap, *, replay):
             grid = ls._aliases(a.H, None)
         if grid is not None:
             return _aliases(a, b, grid, policy, budget=cap, dual=dual)
+        if policy.precision == "auto":
+            pointwise = _pointwise(a, b, policy, cap, replay)
+            if pointwise is not None:
+                return pointwise
         if policy.direct:
-            raise ValueError("direct requires regular Cartesian SENSE alias groups")
+            raise ValueError(
+                "direct requires a pointwise normal or regular Cartesian SENSE "
+                "alias groups. Factor precision requires alias groups"
+            )
     reason = "explicit method"
     if method == "auto":
         if policy.trainable:
