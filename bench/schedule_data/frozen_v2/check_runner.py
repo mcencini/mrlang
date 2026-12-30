@@ -3,7 +3,9 @@
 Each is given something wrong on purpose, or a quantity that is known from elsewhere.  No
 image or time of a campaign comes from here.
 1. Plans: a call that is made to go another way than its decision says is found out, and on
-   a card the kernels that a profiler saw are those of the way that was named.
+   a card the kernels that a profiler saw are those of the way that was named.  In a product
+   of several passes one left out, run twice or out of order is found out, and so is a slab
+   that decides for what was not foreseen.  What a trial made is not held by the witness.
 2. Storage: an operator of other arrays is told from one of the same.
 3. References: by hand is held against sums in double precision that share no code with it.
 4. Peaks: a function that takes a known number of bytes, from PyTorch and from the driver.
@@ -85,6 +87,7 @@ def plans(row, dev) -> dict:
     c(x)
     c(x)
     inner = _lattice.stand_in(c, dev)
+    kept = inner._kept["composed", dev]  # noqa: F841  its launch is still started
     inner._kept["composed", dev] = _lattice.stand_in(other, dev)._kept["composed", dev]
     out["a decision that changed after the launch was kept"] = ran(c) != by_name[first]
     c = forced(first)
@@ -107,6 +110,122 @@ def plans(row, dev) -> dict:
                 out[f"as many launches as {name} says"] = len(events) == way.launches
         out["the profiler tells the three apart"] = len({repr(v) for v in seen.values()}) == 3
     return out
+
+
+class Steps(list):
+    """The steps of a plan, which ``_apply._run`` alone walks through wrongly."""
+
+    def __init__(self, steps, wrong) -> None:
+        super().__init__(steps)
+        self.wrong = wrong
+
+    def __iter__(self):
+        run = sys._getframe(1).f_code.co_name == "_run"
+        return iter(self.wrong(list(super().__iter__())) if run else list(super().__iter__()))
+
+
+def nested(row, dev) -> dict:
+    """Two encodings one after the other, each by passes of its own: one left out, one run
+    twice, and both the other way round; and slabs that decide for what is not foreseen."""
+    from mrlang import _composed, _lattice, _places, _stream
+
+    _places.alone = lambda *_: None  # a processor's shortcut, a few places at a time
+    one, two = sense(dev)[0].N, sense(dev, coils=3)[0].N
+    op, x, w = two @ one, cplx(64, 64, 64, dev=dev), row.witness
+    out = {}
+
+    def ran(wrong=None):
+        c = runner.alike(op)
+        c(x)
+        inner = _lattice.stand_in(c, dev)
+        plans = inner._kept["plans"][torch.complex64]
+        parts = list(plans[dev].steps)
+        for s in parts:  # each goes by passes, whatever a trial says here
+            part = _lattice.stand_in(s.op, dev)
+            way = next(iter(_composed.ways(part, dev, False)))
+            _composed.force(s.op, dev, way)
+        c._kept.pop("ready", None)
+        c._kept.pop("again", None)
+        inner._kept.pop("again", None)
+        if wrong is not None:
+            plans[dev].steps = Steps(parts, wrong)
+        expected = w.plan(c)
+        w.begin()
+        c(x)
+        said = w.end(c)[0]
+        return said, expected, len(parts)
+
+    said, expected, many = ran()
+    out["two encodings, each by its passes"] = many == 2 and said == expected
+    out["they are two passes"] = expected.count("passes ") >= 2
+    for what, wrong in (
+        ("left out", lambda s: s[:1]),
+        ("run twice", lambda s: [s[0], *s]),
+        ("in the other order", lambda s: s[::-1]),
+    ):
+        said, expected, _ = ran(wrong)
+        out[f"nested passes {what}"] = said != expected
+
+    # In slabs of two coils, whatever fits: what a slab may take is known before.
+    plain = _stream.choose
+
+    def choose(split, *a, **k):
+        import dataclasses
+
+        c = plain(split, *a, **k)
+        slabs = -(-split.count // 2)
+        if split.count <= 2:
+            return c
+        made = dataclasses.replace(c, slab=2, slabs=slabs)
+        if w.choice is c:  # what the witness saw is what is made of it here
+            w.choice = made
+        return made
+
+    _stream.choose, whole = choose, _stream.whole
+    _stream.whole = lambda s, d: s.whole(d) if type(s) is _stream.Passes else s.count <= 2
+    try:
+        c = runner.alike(sense(dev)[0].N)
+        _composed.force(c, dev, _composed.PARTS)
+        allowed = w.admissible(c)
+        c(x)
+        w.begin()
+        c(x)
+        said, now = w.end(c)[0], w.plan(c)
+        out["slabs run what they decided"] = said == now and said.startswith("in 2 slabs")
+        each = list(w.each)
+        out["and nothing that was not foreseen"] = all(
+            e in a for e, a in zip(each, allowed, strict=True)
+        )
+        row.admissible = [[n for n in a if n != e] for a, e in zip(allowed, each, strict=True)]
+        try:
+            row._decided(c)
+            out["a slab that decides for something else"] = False
+        except RuntimeError:
+            out["a slab that decides for something else"] = True
+    finally:
+        _stream.choose, _stream.whole = plain, whole
+    return out
+
+
+def leaves(row, dev) -> dict:
+    """The witness holds nothing that a trial made: the passes of a dropped operator go."""
+    import gc
+    import weakref
+
+    from mrlang import _composed, _lattice
+
+    w, x = row.witness, cplx(64, 64, 64, dev=dev)
+    c = sense(dev)[0].N
+    way = next(iter(_composed.ways(_lattice.stand_in(c, dev), dev, False)))
+    _composed.force(c, dev, way)
+    w.begin()
+    c(x)
+    w.end(c)
+    made = weakref.ref(_lattice.stand_in(c, dev)._kept["composed", dev])
+    alive = made() is not None
+    del c
+    gc.collect()
+    return {"passes go with their operator": alive and made() is None}
 
 
 def shots(row, dev) -> dict:
@@ -253,7 +372,7 @@ def in_place(row, dev) -> dict:
 def main() -> None:
     row, dev = makes(sys.argv[1] if len(sys.argv) > 1 else "cpu")
     told = {}
-    for part in (plans, shots, storage, references, peaks, in_place):
+    for part in (plans, nested, leaves, shots, storage, references, peaks, in_place):
         try:
             told[part.__name__] = part(row, dev)
         except Exception as e:
