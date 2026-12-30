@@ -155,7 +155,8 @@ class Noisy:
         if std.numel() == 1:
             self._by = float(std)
             return
-        s = std.to(data.device, torch.float32)
+        # The native draw reads physical storage, not PyTorch's lazy sign bit.
+        s = std.to(data.device, torch.float32).resolve_neg()
         s = s.reshape((1,) * (data.dim() - s.dim()) + tuple(s.shape))
         if any(n not in (1, m) for n, m in zip(s.shape, shape, strict=True)):
             raise ValueError(f"std {tuple(std.shape)} does not broadcast to {shape}")
