@@ -24,6 +24,45 @@ def _transform(x, inverse=False):
     return torch.fft.fftshift(fft(torch.fft.ifftshift(x), norm="ortho"))
 
 
+def _projector(mask):
+    """Apply F.H mask F to a private 2D coil image, consuming its storage."""
+    # The uncentered Fourier normal commutes with spatial translation.
+    # Shift the mask once and omit the two spatial shifts on every call.
+    keep = torch.fft.ifftshift(mask)
+    axes = tuple(
+        axis
+        for axis in (0, 1)
+        if not torch.equal(keep, keep.narrow(axis, 0, 1).expand_as(keep))
+    )
+    if not axes:
+        return (lambda x: x) if bool(keep[0, 0]) else (lambda x: x.zero_())
+    if len(axes) == 1:
+        axis = axes[0]
+        line = keep.select(1 - axis, 0)
+        if len(line) % 2 == 0:
+            parity = int(not line[0])
+            if line[parity::2].all() and not line[1 - parity :: 2].any():
+                # Even lines average a pair of aliases. Odd lines take
+                # their half difference and negate it at the second site.
+                sign = 1 if parity == 0 else -1
+
+                def fold(x):
+                    first, second = x.chunk(2, dim=axis)
+                    first.add_(second, alpha=sign).mul_(0.5)
+                    second.copy_(first)
+                    if sign < 0:
+                        second.neg_()
+                    return x
+
+                return fold
+
+    def project(x):
+        y = torch.fft.fftn(x, dim=axes, norm="ortho")
+        return torch.fft.ifftn(y.mul_(keep), dim=axes, norm="ortho")
+
+    return project
+
+
 @dataclass(frozen=True, eq=False)
 class _Maps:
     codes: torch.Tensor
@@ -48,12 +87,11 @@ class _Maps:
             total.addcmul_(c.conj(), _transform(signal, inverse=True))
         return total, math.sqrt(square)
 
-    def normal(self, x):
+    def normal(self, x, project):
         result = torch.zeros_like(x)
         for i in range(len(self.codes)):
             c = self.coil(i)
-            y = _transform(c * x).mul_(self.mask)
-            result.addcmul_(c.conj(), _transform(y, inverse=True))
+            result.addcmul_(c.conj(), project(c * x))
         return result
 
 
@@ -92,12 +130,13 @@ def _solve(packed, data, damp, accuracy, iters, delta, norm):
     lower = float(rhs.norm()) - delta * magnitude
     if not lower > 0:
         raise FloatingPointError("no positive lower bound on original RHS")
+    project = _projector(packed.mask)
     products = 0
 
     def normal(x):
         nonlocal products
         products += 1
-        return packed.normal(x)
+        return packed.normal(x, project)
 
     x = cg(
         normal,

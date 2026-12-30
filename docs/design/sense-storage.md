@@ -113,3 +113,71 @@ include the original data and imports. These measurements establish
 the payload tradeoff only. The [tests](../../src/tests/test_sense_storage.py)
 also compare fresh data against independent dense complex128 systems,
 check release of source storage and exercise inaccurate replay.
+
+## Reducing the Fourier work during CG
+
+The CG normal now prepares the projection for a binary mask once per
+solve. Let F be the ordinary unitary DFT, S the spatial shift and K the
+frequency shift, so the centered FFT is K F S⁻¹. Pulling the mask M
+through the shifts gives the normal on a coil image
+
+    S Fᴴ (K⁻¹ M K) F S⁻¹ = Fᴴ (K⁻¹ M K) F.
+
+The middle Fourier product is a circular convolution, so it commutes
+with S, even for odd grid sizes. Shift the mask to ordinary DFT order
+once. A transform along an axis of constant mask values cancels with
+its adjoint. For an even length n with exactly the even or odd lines
+kept, the mask in ordinary order is (1 ± (−1)ᵏ)/2. The projection
+therefore averages samples n/2 apart for even lines. For odd lines it
+takes half their difference and negates that result at the second site.
+The implementation checks all entries before using either rule.
+
+Each coil still decodes separately. The shifted mask is temporary and
+the pair operation uses the private coil image in place. The complex128
+data projection and residual checks keep the full centered FFTs. Rounding
+differences in the normal can change stopping or admission near a cutoff.
+
+### Matched CPU replays
+
+To compare with the original storage module from a trusted checkout,
+run the following from the repository root with CPU modules available.
+
+```sh
+dir=$(mktemp -d)
+git show 1015ac2c:src/mrlang/_sense_storage.py > "$dir/original.py"
+PYTHONPATH=src:src/tests MRLANG_WISDOM=0 taskset -c 4 python src/tests/bench_sense_storage.py "$dir/original.py"
+```
+
+One process on CPU 4 ran both versions with one thread, the same
+8 × 128 × 128 input and damping 0.5. After one warmup pair, eight
+pairs alternated order. Each replay includes projection, decode,
+CG and verification. Every other row, random whole rows and a random
+2D mask exercise the three projections. Automatic selection at 0.02
+chose INT8 and at 0.001 chose FP16. FP32 was pinned at 0.02. Each row
+reports old and new milliseconds. Setup ran once in fixed order,
+including calibration, and is sensitive to first use.
+
+| Mask | Storage | Setup ms | Median replay ms | Faster pairs / 8 | CG products each |
+|---|---|---:|---:|---:|---:|
+| Alternating | INT8 | 298.68 / 83.05 | 61.26 / 41.90 | 7 | 9 |
+| Alternating | FP16 | 210.14 / 131.06 | 76.78 / 45.94 | 8 | 9 |
+| Alternating | FP32 | 141.86 / 95.55 | 71.46 / 43.28 | 8 | 9 |
+| Random rows | INT8 | 137.32 / 111.99 | 74.00 / 62.96 | 6 | 10 |
+| Random rows | FP16 | 146.99 / 132.41 | 62.38 / 46.49 | 8 | 10 |
+| Random rows | FP32 | 93.44 / 103.18 | 67.70 / 48.12 | 8 | 10 |
+| Random 2D | INT8 | 108.26 / 82.49 | 74.87 / 64.56 | 7 | 12 |
+| Random 2D | FP16 | 172.24 / 177.37 | 78.20 / 60.47 | 6 | 12 |
+| Random 2D | FP32 | 111.29 / 97.64 | 75.36 / 57.54 | 8 | 12 |
+
+The two versions selected identical formats and retained the same
+payloads as above. The largest relative image difference was 2.01e-7.
+Original relative residuals were below 0.00243 for INT8, 7.54e-5 for
+FP16 and 5.14e-6 for FP32. Both versions passed the replay estimates.
+Combined peak RSS was 310,992 KiB, including both plans and caller
+inputs. These paired results compare implementations at fixed storage
+on a shared CPU. They do not establish which storage format is fastest.
+
+Repeating the experiment in a fresh process again gave 66 faster pairs
+out of 72 and a lower median in every row. Alternating INT8 took
+84.49 / 42.78 ms, random rows 75.28 / 69.02 ms and random 2D
+90.77 / 73.10 ms. Combined process peak was 308,228 KiB.

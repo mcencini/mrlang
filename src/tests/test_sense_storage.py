@@ -140,3 +140,39 @@ def test_unrepresentable_half_and_impossible_budget(monkeypatch):
     monkeypatch.setattr(mod, "_transform", unexpected)
     with pytest.raises(MemoryError):
         mr.tune_sense_storage(p, accuracy=0.1, storage="fp16", max_storage_bytes=4367)
+
+
+@pytest.mark.parametrize("axis", [0, 1])
+@pytest.mark.parametrize("n", [6, 8, 9])
+@pytest.mark.parametrize("offset", [0, 1])
+@pytest.mark.parametrize("change", ["none", "hole", "off_axis"])
+def test_normal_projector(axis, n, offset, change, monkeypatch):
+    from mrlang import _sense_storage as mod
+
+    shape = (n, 7) if axis == 0 else (7, n)
+    lines = torch.arange(n) % 2 == offset
+    mask = lines.unsqueeze(1 - axis).expand(shape).clone()
+    if change == "hole":
+        mask.select(axis, offset).zero_()
+    elif change == "off_axis":
+        mask.select(axis, offset)[0] = False
+    x = torch.randn(
+        shape, dtype=torch.complex64, generator=torch.Generator().manual_seed(254)
+    )
+    ref = mod._transform(mod._transform(x.cdouble()) * mask, inverse=True)
+    calls = []
+    fft = torch.fft.fftn
+
+    def counted(x, *, dim, norm):
+        calls.append(dim)
+        return fft(x, dim=dim, norm=norm)
+
+    monkeypatch.setattr(torch.fft, "fftn", counted)
+    result = mod._projector(mask)(x)
+    torch.testing.assert_close(result.cdouble(), ref, atol=1e-6, rtol=2e-6)
+    if change == "off_axis":
+        assert calls == [(0, 1)]
+    elif n % 2 or change == "hole":
+        assert calls == [(axis,)]
+    else:
+        assert not calls
