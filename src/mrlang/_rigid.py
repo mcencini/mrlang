@@ -82,7 +82,9 @@ def _matrices(theta: torch.Tensor) -> list[torch.Tensor]:
             if shear == j:
                 row[column] = theta[..., i]
         rows[axis] = torch.stack(row, -1)
-        out.append(torch.eye(3, dtype=theta.dtype) + torch.stack(rows, -2))
+        out.append(
+            torch.eye(3, device=theta.device, dtype=theta.dtype) + torch.stack(rows, -2)
+        )
     return out
 
 
@@ -102,7 +104,7 @@ def _split(rotation: torch.Tensor) -> torch.Tensor:
     if not given.numel():
         return given.new_zeros((*given.shape[:-2], 9))
     with torch.no_grad():
-        eye = torch.eye(3, dtype=torch.float64)
+        eye = torch.eye(3, device=rotation.device, dtype=torch.float64)
         off = (rotation.mT @ rotation - eye).abs().amax()
         if off > 1e-9 or torch.linalg.det(rotation).min() < 0:
             raise ValueError(f"not a rotation matrix: {rotation.tolist()}")
@@ -155,11 +157,19 @@ def shear_passes(rotations, shifts, grid, voxel_size) -> torch.Tensor:
     """``(..., 5, 3)`` numbers in voxels: along ``SHEAR_AXES[j]``, pass ``j``
     moves a line by ``lo n_lo + hi n_hi + moved`` (``mri.ramp``).
     Differentiable in ``rotations`` ``(..., 3, 3)`` and ``shifts`` ``(..., 3)``."""
-    size = torch.tensor([float(v) for v in reversed(voxel_size)], dtype=torch.float64)
+    size = torch.tensor(
+        [float(v) for v in reversed(voxel_size)],
+        device=rotations.device,
+        dtype=torch.float64,
+    )
     shears = _matrices(_split(rotations))
     # The last shear along each axis takes the move along it, and those after it
     # carry it on: a unit triangular system.
-    after = [torch.eye(3, dtype=torch.float64).expand(rotations.shape)]
+    after = [
+        torch.eye(3, device=rotations.device, dtype=torch.float64).expand(
+            rotations.shape
+        )
+    ]
     for shear in reversed(shears[1:]):
         after.insert(0, after[0] @ shear)
     columns = torch.stack([after[_LAST[axis]][..., :, axis] for axis in range(3)], -1)
@@ -176,13 +186,15 @@ def shear_passes(rotations, shifts, grid, voxel_size) -> torch.Tensor:
 
 def _poses(count: int, rotations, shifts) -> tuple[torch.Tensor, torch.Tensor]:
     """Rotations and shifts in double precision on the host, where they are split."""
-    turn = torch.eye(3, dtype=torch.float64).expand(count, 3, 3)
-    move = torch.zeros((count, 3), dtype=torch.float64)
+    turn = torch.eye(3, device="cpu", dtype=torch.float64).expand(count, 3, 3)
+    move = torch.zeros((count, 3), device="cpu", dtype=torch.float64)
     if rotations is not None:
-        turn = torch.as_tensor(rotations).to("cpu", torch.float64)
+        turn = torch.as_tensor(rotations, device="cpu", dtype=torch.float64)
         turn = _rounded(turn.reshape(count, 3, 3))
     if shifts is not None:
-        move = torch.as_tensor(shifts).to("cpu", torch.float64).reshape(count, 3)
+        move = torch.as_tensor(shifts, device="cpu", dtype=torch.float64).reshape(
+            count, 3
+        )
     return turn, move
 
 
@@ -191,7 +203,9 @@ def _rounded(turn: torch.Tensor) -> torch.Tensor:
     with torch.no_grad():
         plain = constant(turn)
         off = (
-            (plain.mT @ plain - torch.eye(3, dtype=torch.float64)).abs().amax((-2, -1))
+            (plain.mT @ plain - torch.eye(3, device=plain.device, dtype=torch.float64))
+            .abs()
+            .amax((-2, -1))
         )
         if not bool(((off > 1e-9) & (off < 1e-5)).any()):
             return turn
@@ -288,10 +302,13 @@ def turning(what: int, images: bool) -> LinearOperator:
     grid = (2, 2, 2) if what in (FORWARD, ADJOINT) else (2, 2, 2, 2)
     T, lead = None, len(grid) - 3
     for axis in SHEAR_AXES:
-        numbers, along = torch.zeros(3, dtype=torch.float64), lead + 2 - axis
+        numbers, along = (
+            torch.zeros(3, device="cpu", dtype=torch.float64),
+            lead + 2 - axis,
+        )
         ramp = Ramp(grid, numbers, along)
         if lead:
-            by = torch.zeros(3, dtype=torch.float64)
+            by = torch.zeros(3, device="cpu", dtype=torch.float64)
             ramp = _DualRamp(grid, numbers, by, along, what == GRADIENT)
         F = FFT(grid, axes=(along,), centred=False)
         leg = F.H @ ramp @ F
@@ -415,7 +432,7 @@ def _planned(grid, what: int, K: int | None, phased: bool, moves, device):
     steps, whole = [], (*lead, *grid)  # as they act
     for j in moves:
         along = len(lead) + 2 - SHEAR_AXES[j]
-        numbers = torch.zeros(3, dtype=torch.float64)
+        numbers = torch.zeros(3, device="cpu", dtype=torch.float64)
         ramp = Ramp(whole, numbers, along)
         if pair:
             ramp = _DualRamp(whole, numbers, numbers, along, what == GRADIENT, j)
@@ -448,13 +465,13 @@ def _by_passes(
     # The most places that a line of each pass goes.
     size = grid[::-1]
     far = [[*(size[b] / 2 for b in range(3) if b != a), 1] for a in SHEAR_AXES]
-    far = torch.tensor(far, dtype=torch.float64)
+    far = torch.tensor(far, device="cpu", dtype=torch.float64)
     most = (numbers.abs() * far).sum(-1)
     if what == TANGENT:  # a pass that moves nothing may change
         rates = by.to("cpu", torch.float64)
         most = most.maximum((rates.abs() * far).sum(-1))
     most = most + math.inf if what == GRADIENT else most
-    long = torch.tensor([size[a] > 1 for a in SHEAR_AXES])
+    long = torch.tensor([size[a] > 1 for a in SHEAR_AXES], device="cpu")
     moves = tuple(((most > STILL) & long).nonzero().ravel().tolist())
     if not moves and (len(work) == 2 or K is None and phase is None):
         return _still(grid, back, work, ends, basis, phase)
@@ -489,7 +506,7 @@ def _by_passes(
 
 def _still(grid, back: bool, work, ends, basis, phase) -> bool:
     """``_by_passes`` where nothing moves."""
-    none = torch.zeros(5, 3, dtype=torch.float64)
+    none = torch.zeros(5, 3, device="cpu", dtype=torch.float64)
     dressed = {"basis": basis, "phase": phase}
     for v, image in zip(work, ends, strict=False):
         if image is None:
@@ -762,10 +779,10 @@ def _phases(k: torch.Tensor, r: torch.Tensor, n: int) -> torch.Tensor:
 def _pattern(lines, grid, weights) -> torch.Tensor:
     """The lines of a shot as a mask ``(z, y, 1)``, whose square weighs them."""
     nz, ny, _ = grid
-    power = torch.ones(len(lines), dtype=torch.float64)
+    power = torch.ones(len(lines), device=lines.device, dtype=torch.float64)
     if weights is not None:
         power = weights.abs().to(torch.float64) ** 2
-    seen = torch.zeros(nz * ny, dtype=torch.float64)
+    seen = torch.zeros(nz * ny, device=lines.device, dtype=torch.float64)
     seen.index_add_(0, lines[:, 0] * ny + lines[:, 1], power)
     return seen.sqrt().float().reshape(nz, ny, 1)
 
@@ -1512,7 +1529,7 @@ class ShotSense(Noted):
             self._non_cartesian(traj, weights, basis, moving_phase)
             return
         if slice_phase is None:
-            k = torch.arange(nz) - nz // 2
+            k = torch.arange(nz, device="cpu") - nz // 2
             across = _phases(k, k, nz) / math.sqrt(nz)
         else:
             across = slice_phase.to("cpu", torch.complex128).resolve_conj().mT
@@ -1539,14 +1556,14 @@ class ShotSense(Noted):
             self.shape = None
             shots = [m.nonzero() for m in masks]
         else:
-            positions = torch.as_tensor(positions).to("cpu", torch.int64)
+            positions = torch.as_tensor(positions, device="cpu", dtype=torch.int64)
             if positions.dim() != 3 or positions.shape[-1] != 2:
                 raise ValueError(
                     f"positions are (shots, lines, 2), not {tuple(positions.shape)}"
                 )
             self.shape = tuple(positions.shape[:2])
             valid = (positions != -1).any(-1)
-            limit = torch.tensor([self.partitions, ny])
+            limit = torch.tensor([self.partitions, ny], device="cpu")
             if ((positions < 0) | (positions >= limit))[valid].any():
                 raise ValueError(f"a line lies outside {tuple(limit.tolist())}")
             shots = [p[v] for p, v in zip(positions, valid, strict=True)]
@@ -1559,7 +1576,9 @@ class ShotSense(Noted):
         basis = self._over_shots(basis)
         phase = self._moving(moving_phase)
         self._lines = torch.cat(shots)
-        self._owner = torch.repeat_interleave(torch.tensor([len(p) for p in shots]))
+        self._owner = torch.repeat_interleave(
+            torch.tensor([len(p) for p in shots], device="cpu")
+        )
         self._basis, self._weights = basis, weights
         if coil_frame == "object":
             if slice_phase is not None or basis is not None:
@@ -1736,7 +1755,7 @@ class ShotSense(Noted):
 
     def _extent(self) -> torch.Tensor:
         sizes = [n * v for n, v in zip(self.grid, self.voxel_size, strict=True)]
-        return torch.tensor(sizes[::-1], dtype=torch.float64)
+        return torch.tensor(sizes[::-1], device="cpu", dtype=torch.float64)
 
     def _of_a_coil(self, traj, weights) -> NUFFT:
         """The NUFFT of one coil's image."""
