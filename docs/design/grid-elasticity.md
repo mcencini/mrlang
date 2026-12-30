@@ -235,6 +235,19 @@ reaction as `rate * (values - anchor)` on prescribed components.
 Subtracting the positions first matters. At zero extension, the
 products of rate and absolute position can round away a smaller load
 or overflow even though the spring force vanishes. The regression
-checks a squared reaction loss and its load and shift derivatives at
+checks a squared reaction loss and its load, shift and motion derivatives at
 rates 2²⁸ and the float32 maximum. This does not extend the numeric
 range of a nonzero force or its sensitivities.
+
+When one variable supplies both prescribed displacement and anchor,
+the spring extension on prescribed components is identically zero.
+The reaction skips this term to avoid accumulating two opposite
+cotangents that may each overflow. Free components still respond to
+anchor motion. To express this dependence, pass the same tensor as
+both arguments inside the differentiated function.
+
+Equal values and shared storage alone do not establish this identity.
+Two independent variables retain opposite spring contributions to
+their partial derivatives, even at zero extension. The regression
+checks separate leaves with shared storage and separate argument
+positions passed to `torch.func.grad`.
