@@ -1,0 +1,39 @@
+{
+ "clock": "time.time()",
+ "rate_limit_bytes_per_s": 15728640,
+ "events": [
+  {
+   "what": "transfer",
+   "file": "finufft-2.6.0-py3-none-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+   "bytes": 4078441,
+   "start": 1798640638.9299047,
+   "end": 1798640639.2830958,
+   "cores": [
+    60,
+    62
+   ]
+  },
+  {
+   "what": "sha256",
+   "file": "finufft-2.6.0-py3-none-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+   "bytes": 4078441,
+   "start": 1798640639.2830958,
+   "end": 1798640639.3159437,
+   "cores": [
+    60,
+    62
+   ]
+  },
+  {
+   "what": "transfer refused at once by the network",
+   "file": "delics-pack.zip",
+   "bytes": 0,
+   "start": 1798642204.9654405,
+   "end": 1798642205.49028,
+   "cores": [
+    60,
+    62
+   ]
+  }
+ ]
+}

@@ -1,0 +1,49 @@
+hit  2 c00-29 acquired lines, a slab of 32, dense, A: C/B 1.002, best given / 3d 4*[line1(1|0) line0> line2] / launches 4, fits True; without the 2 MiB False, with 1 % True
+hit  2 c00-30 acquired lines, a slab of 32, dense, AH: C/B 1.006, best given / 3d 4*[line2 <line1 line0(0|1)] / launches 4, fits True; without the 2 MiB False, with 1 % True
+hit  2 c00-31 acquired lines, a slab of 32, sparse, A: C/B 1.001, best given / 3d 4*[line1(1|0) line0> line2] / launches 4, fits True; without the 2 MiB False, with 1 % True
+hit  2 c00-32 acquired lines, a slab of 32, sparse, AH: C/B 1.003, best given / 3d 4*[line2 <line1 line0(0|1)] / launches 4, fits True; without the 2 MiB False, with 1 % True
+hit  2 c00-33 a shot, a volume, dense, A: C/B 1.016, best given / 3d 4*[line0(1|0) line1>(0|1)] / launches 1, fits True; without the 2 MiB False, with 1 % True
+hit  2 c00-34 a shot, a volume, dense, AH: C/B 1.013, best given / 3d 4*[<line1(1|0) line0(0|1)] / launches 1, fits True; without the 2 MiB False, with 1 % True
+hit  2 c00-45 maps from kernels, N: C/B 1.000, best C, fits True; without the 2 MiB False, with 1 % True
+hit  2 c00-49 maps from kernels, basis of 4, N: C/B 1.004, best K, fits True; without the 2 MiB False, with 1 % True
+hit  2 c00-53 off the grid, a volume, A: C/B 1.000, best H, fits True; without the 2 MiB False, with 1 % True
+hit  2 c00-54 off the grid, a volume, AH: C/B 1.001, best K, fits True; without the 2 MiB False, with 1 % True
+hit  2 c00-55 off the grid, a volume, N: C/B 1.001, best H, fits True; without the 2 MiB False, with 1 % True
+hit  2 c01-02 a plane, A: C/B 1.011, best given / 2d 8*[line1(1|0) line2(0|1)] / launches 8, fits True; without the 2 MiB False, with 1 % False
+hit  2 c01-03 a plane, AH: C/B 1.002, best K, fits True; without the 2 MiB False, with 1 % False
+hit  2 c01-11 regular 2 x 2, AH: C/B 1.002, best short / 3d 8*[<line0(1|0) line2 line1 read(0|2)] / launches 8, fits True; without the 2 MiB False, with 1 % True
+hit  2 c01-17 regular 3 x 2, AH: C/B 1.003, best short / 3d 8*[<line0(1|0) line2 line1 read(0|2)] / launches 8, fits True; without the 2 MiB False, with 1 % True
+hit  2 c01-20 regular 2 x 2, partial Fourier, AH: C/B 1.001, best short / 3d 8*[<line0(1|0) line2 line1 read(0|2)] / launches 8, fits True; without the 2 MiB False, with 1 % True
+hit  2 c01-34 a shot, a volume, dense, AH: C/B 1.001, best given / 3d 8*[<line0(1|0) line1(0|1)] / launches 1, fits True; without the 2 MiB False, with 1 % True
+hit  2 c01-47 maps from kernels, AH: C/B 1.000, best C, fits True; without the 2 MiB False, with 1 % True
+hit  2 c01-48 maps from kernels, alike, last, N: C/B 1.000, best C, fits True; without the 2 MiB False, with 1 % True
+hit  2 c01-53 off the grid, a volume, A: C/B 1.000, best K, fits True; without the 2 MiB False, with 1 % True
+hit  2 c01-54 off the grid, a volume, AH: C/B 1.000, best C, fits True; without the 2 MiB False, with 1 % True
+hit  2 c10-10 regular 2 x 2, A: C/B 1.000, best C, fits True; without the 2 MiB False, with 1 % True
+hit  2 c10-17 regular 3 x 2, AH: C/B 1.000, best C, fits True; without the 2 MiB False, with 1 % True
+hit  2 c10-19 regular 2 x 2, partial Fourier, A: C/B 1.000, best short / 3d 4*[<line1(2|0) line2 line0>0(0|1)] / launches 4, fits True; without the 2 MiB False, with 1 % True
+hit  2 c10-20 regular 2 x 2, partial Fourier, AH: C/B 1.007, best short / 3d 4*[<line0(1|0) line2 line1 read(0|2)] / launches 4, fits True; without the 2 MiB False, with 1 % True
+hit  2 c10-34 a shot, a volume, dense, AH: C/B 1.000, best C, fits True; without the 2 MiB False, with 1 % True
+hit  2 c10-37 a shot, a volume, sparse, AH: C/B 1.000, best C, fits True; without the 2 MiB False, with 1 % True
+hit  2 c10-47 maps from kernels, AH: C/B 1.001, best K, fits True; without the 2 MiB False, with 1 % True
+hit  2 c10-48 maps from kernels, alike, last, N: C/B 1.000, best C, fits True; without the 2 MiB False, with 1 % True
+hit  2 c10-49 maps from kernels, basis of 4, N: C/B 1.001, best K, fits True; without the 2 MiB False, with 1 % True
+hit  2 c10-53 off the grid, a volume, A: C/B 1.001, best H, fits True; without the 2 MiB False, with 1 % True
+hit  2 c10-54 off the grid, a volume, AH: C/B 1.000, best K, fits True; without the 2 MiB False, with 1 % True
+hit  2 c10-55 off the grid, a volume, N: C/B 1.000, best K, fits True; without the 2 MiB False, with 1 % True
+hit  2 c11-11 regular 2 x 2, AH: C/B 1.002, best short / 3d 8*[<line0(1|0) line2 line1 pick(0|2)] / launches 8, fits True; without the 2 MiB False, with 1 % True
+hit  2 c11-17 regular 3 x 2, AH: C/B 1.003, best short / 3d 8*[<line0(1|0) line2 line1 pick(0|2)] / launches 8, fits True; without the 2 MiB False, with 1 % True
+hit  2 c11-33 a shot, a volume, dense, A: C/B 1.000, best C, fits True; without the 2 MiB False, with 1 % True
+hit  2 c11-34 a shot, a volume, dense, AH: C/B 1.000, best C, fits True; without the 2 MiB False, with 1 % True
+hit  2 c11-37 a shot, a volume, sparse, AH: C/B 1.000, best given / 3d 8*[<line1(1|0) line0(0|1)] / launches 1, fits True; without the 2 MiB False, with 1 % True
+hit  2 c11-46 maps from kernels, A: C/B 1.000, best C, fits True; without the 2 MiB False, with 1 % True
+hit  2 c11-47 maps from kernels, AH: C/B 1.000, best H, fits True; without the 2 MiB False, with 1 % True
+hit  2 c11-49 maps from kernels, basis of 4, N: C/B 1.002, best H, fits True; without the 2 MiB False, with 1 % True
+hit  2 c11-55 off the grid, a volume, N: C/B 1.000, best C, fits True; without the 2 MiB False, with 1 % True
+hit  2 x-12 basis 1, N: C/B 1.002, best K, fits True; without the 2 MiB False, with 1 % True
+hit  2 x-19 slab 0, A: C/B 1.000, best C, fits True; without the 2 MiB False, with 1 % True
+c00: 37 hit
+c01: 32 hit
+c10: 36 hit
+c11: 35 hit
+composition: 15 hit
