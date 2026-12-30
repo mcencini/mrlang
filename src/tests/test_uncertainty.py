@@ -1846,3 +1846,13 @@ def test_voxel_products_cancel_before_rounding(device, kind):
     out = torch.zeros(5, device=device)
     uncertainty._sum_voxel_products(out, [a], [b])
     assert torch.count_nonzero(out) == 0
+
+
+@pytest.mark.parametrize("kind", [torch.float32, torch.complex64])
+def test_voxel_products_row_and_voxel_tile_edges(device, kind):
+    a = torch.full((17, (1 << 15) + 1), 1e-23, dtype=kind, device=device)
+    out = torch.zeros(a.shape[1], device=device)
+    uncertainty._sum_voxel_products(out, [a], [a])
+    expected = (17 * a[0, 0].real.double().square()).float().expand_as(out)
+    assert bool((expected > 0).all())
+    torch.testing.assert_close(out, expected, atol=0, rtol=0)
