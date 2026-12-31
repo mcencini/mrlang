@@ -4,9 +4,10 @@ puts off everything and then does it in any order that the events allow."""
 import ctypes
 import random
 
-import mrlang as mr
 import pytest
 import torch
+
+import mrlang as mr
 from mrlang import _call
 
 C = ctypes.CFUNCTYPE

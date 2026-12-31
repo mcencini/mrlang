@@ -1,10 +1,12 @@
 """Cross-device whole weights of streamed operators, and what depends on them."""
 
+import weakref
 from types import SimpleNamespace
 
-import mrlang as mr
 import pytest
 import torch
+
+import mrlang as mr
 from mrlang import _stream
 
 
@@ -27,8 +29,12 @@ def test_moved_weight_refresh_rebinds_only_the_affected_device(inference):
     stage_b = ("stage", 1, b, (), 1, False)
     launches_a = [object(), object()]
     launches_b = [object()]
-    stage_buffers_a = (object(), None, {"launches": launches_a})
-    stage_buffers_b = (object(), None, {"launches": launches_b})
+    stage_buffers_a = (
+        object(),
+        None,
+        {"launches": launches_a, "made": [object(), object()]},
+    )
+    stage_buffers_b = (object(), None, {"launches": launches_b, "made": [object()]})
     split = SimpleNamespace(
         cache={
             ("moved", a): {id(view): cached_a, id(other): unchanged},
@@ -56,6 +62,8 @@ def test_moved_weight_refresh_rebinds_only_the_affected_device(inference):
     assert all(k not in split.cache for k in slabs_a)
     assert split.cache[stage_a] is stage_buffers_a
     assert launches_a == [None, None]
+    assert stage_buffers_a[2]["made"] == [None, None]
+    assert stage_buffers_b[2]["made"][0] is not None
     assert split.cache[stage_b] is stage_buffers_b
     assert launches_b[0] is not None
     assert slab_b in split.cache
@@ -96,3 +104,25 @@ def test_unsliced_weight_update_in_cached_streamed_forward(inference):
             w.mul_(0.25)
             torch.testing.assert_close(A(x), reference(), atol=2e-5, rtol=2e-5)
             assert moved[id(source)][1] is not first
+
+
+def test_solve_releases_host_weights_with_their_split():
+    # A meta destination exercises selection without a transfer or a driver.
+    device = torch.device("meta")
+    solve = _stream._Solve(device, 1 << 30, 0, 0, {})
+    token = _stream._SOLVE.set(solve)
+    try:
+        cut = SimpleNamespace(plan=lambda *_: (1, 2, 1, 64, 64, "unit"))
+        with mr.memory(slab=1):
+            for _ in range(64):
+                split = _stream.Split([], [], [], [], 2, True, False, cut)
+                split.weights = [torch.empty(1024)]
+                ref = weakref.ref(split.weights[0])
+                choice = _stream.choose(split, device)
+                assert choice.host[0] is ref()
+                assert choice is _stream.choose(split, device)
+                del split, choice
+                assert not solve.choices
+                assert ref() is None
+    finally:
+        _stream._SOLVE.reset(token)

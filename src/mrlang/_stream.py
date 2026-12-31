@@ -1061,7 +1061,19 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
         s.headroom, why, state,
     )  # fmt: skip
     if solve is not None:
-        solve.choices[key] = weakref.ref(split), c
+        # A choice owns the staged tensors. Their last consumer may go
+        # away long before an outer solve ends. Do not retain the solve
+        # in its own callback or evict a replacement at a reused address.
+        owner = weakref.ref(solve)
+
+        def expire(ref):
+            active = owner()
+            if active is not None:
+                entry = active.choices.get(key)
+                if entry is not None and entry[0] is ref:
+                    del active.choices[key]
+
+        solve.choices[key] = weakref.ref(split, expire), c
     if lasting:
         split.cache[kept_key] = (now, c)
     return c
@@ -1304,12 +1316,13 @@ def _moved_weights(split: Split, device: torch.device) -> dict:
         # broadcast weight, for example). Its native launch can also outlive
         # the Python callback. Rebind both, rather than update the copy alone.
         for key in list(split.cache):
-            if isinstance(key, tuple):
+            if isinstance(key, tuple) and key:
                 if key[0] == "slab" and key[3] == device:
                     del split.cache[key]
                 elif key[0] == "stage" and key[2] == device:
-                    launches = split.cache[key][2]["launches"]
-                    launches[:] = [None] * len(launches)
+                    kept = split.cache[key][2]
+                    for name in ("launches", "made"):
+                        kept[name][:] = [None] * len(kept[name])
         for k in changed:
             del moved[k]
     return moved
