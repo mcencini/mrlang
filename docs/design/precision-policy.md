@@ -35,3 +35,11 @@ test in `src/tests/test_columns_on_host.py` for policy and cache checks.
 The [codec audit](solver-half-storage-numerics.md) describes the
 opt-in arithmetic. A CPU check of a device decision does not measure
 the device kernel.
+
+An explicit complex64 coil storage request survives both coefficient
+expansion and sharing across terms. Reshaping BF16 pairs preserves
+their existing values. A wrapped GRAPPA kernel combined with coil maps
+creates new values, so the folded product stays in complex64 even when
+the input maps were BF16. This can increase retained storage. The
+storage test compares against the wide combination of the same original
+map values, including the original rounding of BF16 inputs.
