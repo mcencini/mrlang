@@ -103,6 +103,7 @@ from ._sense_storage import tune_sense_storage
 from ._sequences import FSE, MRF, EPGSequence, SequenceModel
 from ._shape import Convolve, Extract, Permute, Reshape, Roll
 from ._smooth import nmapg
+from ._solve_cost import SolveCosts
 from ._solve_plan import plan_solve
 from ._solvers import admm, cg, fista, max_eig, soft_threshold, solver_plan
 from ._stencil import build_stencils, use_stencils
@@ -198,6 +199,7 @@ __all__ = [
     "PeriodicPoisson",
     "ScreenedPoisson",
     "solve",
+    "SolveCosts",
     "plan_solve",
     "solve_many",
     "least_squares",

@@ -16,6 +16,7 @@ from ._autograd import tracked
 from ._linop import Coils, LinearOperator, _Compose
 from ._nufft import NUFFT
 from ._precision_solve import Decision, LeastSquares, _budget, solve
+from ._solve_cost import Estimate, price
 from ._tune_least_squares import _integer, _pick, _signature, _versions
 
 
@@ -168,6 +169,33 @@ class SolvePlan(SolvePolicy):
     tuning_ns: int
     max_image_error: float | None = None
 
+    def for_workload(self, uses, *, budget, measure, risk="mean"):
+        """Return a replay policy and cost breakdown for a deployment.
+
+        Call measure(policy) once per numerically eligible CPU trial.
+        Supply SolveCosts from the target environment or None to exclude
+        an unmeasured trial. Budget is the total measured peak allowance,
+        distinct from the solver-array cap. Calibration is already paid.
+        Use risk="worst" to price every call at its slowest observed sample.
+        This empirical selection cannot enforce a process memory limit.
+        """
+        best, rows = price(self, uses, budget, measure, risk=risk)
+        return WorkloadPlan(
+            best.trial,
+            self.settings,
+            self._encoding,
+            self._versions,
+            self._bindings,
+            self._threads,
+            self._outer_budget,
+            best,
+            rows,
+            self.tuning_ns,
+            uses,
+            budget,
+            risk,
+        )
+
     def break_even_solves(self) -> int | None:
         """Estimate payback assuming the measured acquisition mix repeats."""
         baseline = self.trials[0]
@@ -177,6 +205,16 @@ class SolvePlan(SolvePolicy):
         if gain <= 0:
             return None
         return (self.tuning_ns * len(self.sample_indices) + gain - 1) // gain
+
+
+@dataclass(frozen=True, eq=False)
+class WorkloadPlan(SolvePolicy):
+    estimate: Estimate
+    estimates: tuple[Estimate, ...]
+    tuning_ns: int
+    uses: int
+    budget: int
+    risk: str
 
 
 def _encoding_signature(a):
