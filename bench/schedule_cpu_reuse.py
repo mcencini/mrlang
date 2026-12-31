@@ -22,6 +22,7 @@ from bench.schedule_score import DATA
 STEPS = 8
 PREFIX = 4
 OBSERVED = 100
+LONG = 1000
 ARMS = ("rule", "1", "5")
 
 
@@ -39,7 +40,7 @@ def admit(prefix_ms, solves, target_ms):
     return 0.05 * (solves - PREFIX) * prior >= charge
 
 
-def capture(base, repeat):
+def capture(base, repeat, observed):
     import mrlang as mr
     import torch
     from mrlang import _choices, _composed, _native
@@ -99,7 +100,7 @@ def capture(base, repeat):
 
     prefix = [solve("rule", i % 2) for i in range(PREFIX)]
     rng = random.Random(seed + 10000 * repeat)
-    for i in range(OBSERVED):
+    for i in range(observed):
         for arm in rng.sample(ARMS, len(ARMS)):
             samples[arm].append(solve(arm, i % 2))
     names = {}
@@ -126,7 +127,7 @@ def capture(base, repeat):
     )
 
 
-def collect(repeat):
+def collect(repeat, observed):
     import torch
     from mrlang import _composed, _packed, _runtime, _wisdom
 
@@ -149,12 +150,14 @@ def collect(repeat):
         raise ValueError("development runtime changed")
     with torch.no_grad():
         for row in base[repeat * (len(base) // 2) :][: len(base) // 2]:
-            result = capture(row, repeat)
+            result = capture(row, repeat, observed)
             print(json.dumps(dict(result, library=build), allow_nan=False), flush=True)
 
 
-def replay(row, base, repeat, solves):
+def replay(row, base, repeat, solves, *, observed=OBSERVED):
     """Decide on the prefix alone. Account for the switch and all planned calls."""
+    if not integer(observed) or observed not in (OBSERVED, LONG):
+        raise ValueError("unexpected capture length")
     if (row["seed"], row["repeat"]) != (base["seed"], repeat):
         raise ValueError("unexpected grid or repeat")
     prefix = row["prefix_ms"]
@@ -181,16 +184,27 @@ def replay(row, base, repeat, solves):
     totals = {}
     for arm, values in samples.items():
         _median(values)
-        if len(values) != OBSERVED:
+        if len(values) != observed:
             raise ValueError("incomplete sequence")
         totals[arm] = sum(prefix) + sum(values[:remaining])
-        if remaining > OBSERVED:
+        if remaining > observed:
             # Extrapolate only steady solves, never repeat the first bind.
-            totals[arm] += (remaining - OBSERVED) * median(values[1:])
+            totals[arm] += (remaining - observed) * median(values[1:])
     return actions, totals
 
 
-def report(rows):
+def forecast(row, base, repeat):
+    """Extend the first 100 measurements using only the early steady median."""
+    early = dict(
+        row,
+        solves_ms={
+            arm: samples[:OBSERVED] for arm, samples in row["solves_ms"].items()
+        },
+    )
+    return replay(early, base, repeat, PREFIX + LONG)[1]
+
+
+def report(rows, *, observed=OBSERVED):
     cases = source()
     builds = {}
     for row in rows:
@@ -200,11 +214,17 @@ def report(rows):
     if len(builds) != 2:
         raise ValueError("expected two builds")
     for library, batch in builds.items():
-        for remaining in (10, 100, 1000):
+        paired = [
+            (row, base, i // (len(cases) // 2))
+            for i, (row, base) in enumerate(zip(batch, cases, strict=True))
+        ]
+        for remaining in (10, OBSERVED, LONG):
             runs = [
-                replay(row, base, i // (len(cases) // 2), PREFIX + remaining)
-                for i, (row, base) in enumerate(zip(batch, cases, strict=True))
+                replay(*pair, PREFIX + remaining, observed=observed) for pair in paired
             ]
+            compare = remaining == observed == LONG
+            if compare:
+                forecasts = [forecast(*pair) for pair in paired]
             stats = {}
             for policy in runs[0][0]:
                 taken = [p[policy] for p, _ in runs]
@@ -232,22 +252,55 @@ def report(rows):
                         t / r - 1 for t, r in zip(totals, kept, strict=True)
                     ),
                 )
+                if compare:
+                    # Diagnose timing variation even when the trial picks
+                    # the same plan. No later sample influences admission.
+                    estimates = [f[a] for f, a in zip(forecasts, taken, strict=True)]
+                    predicted = [
+                        t < f["rule"] for t, f in zip(estimates, forecasts, strict=True)
+                    ]
+                    realized = [t < r for t, r in zip(totals, kept, strict=True)]
+                    stats[policy].update(
+                        projected_ms=sum(estimates),
+                        predicted_wins=sum(predicted),
+                        false_wins=sum(
+                            p and not w
+                            for p, w in zip(predicted, realized, strict=True)
+                        ),
+                        missed_wins=sum(
+                            w and not p
+                            for p, w in zip(predicted, realized, strict=True)
+                        ),
+                        wins_5pct_changed=sum(
+                            diff and t <= 0.95 * r
+                            for diff, t, r in zip(changed, totals, kept, strict=True)
+                        ),
+                        wins_5pct_same=sum(
+                            not diff and a != "rule" and t <= 0.95 * r
+                            for diff, a, t, r in zip(
+                                changed, taken, totals, kept, strict=True
+                            )
+                        ),
+                    )
             yield dict(
                 library=library,
                 remaining=remaining,
-                projected=remaining > OBSERVED,
+                projected=remaining > observed,
                 stats=stats,
             )
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--observed", type=int, choices=(OBSERVED, LONG), default=OBSERVED
+    )
     parser.add_argument("--repeat", type=int, choices=(0, 1))
     parser.add_argument("--archive", type=Path, default=DATA / "cpu-reuse.jsonl")
     args = parser.parse_args()
     if args.repeat is None:
         rows = [json.loads(line) for line in args.archive.read_text().splitlines()]
-        for result in report(rows):
+        for result in report(rows, observed=args.observed):
             print(json.dumps(result, allow_nan=False))
     else:
-        collect(args.repeat)
+        collect(args.repeat, args.observed)
