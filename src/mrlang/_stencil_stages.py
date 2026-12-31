@@ -1,4 +1,4 @@
-"""Plan contiguous groups of different CPU stencil stages over one grid."""
+"""Plan contiguous groups of different stencil stages over one grid."""
 
 from __future__ import annotations
 
@@ -9,9 +9,9 @@ import torch
 
 from . import _runtime, _stream
 from ._distributed import Part
-from ._stencil import _ELEMENT, _REAL, _bundle, _offset, stencil
+from ._stencil import _ELEMENT, _REAL, _bundle, _offset, on_one, stencil
 from ._stencil_operators import _Routes
-from ._stencil_plan import Schedule, _derivative, _energy, _slab
+from ._stencil_plan import Schedule, _cached, _derivative, _energy, _slab
 from ._stencil_response import Pointwise, read
 from ._stencil_steps import _integer, _window
 
@@ -62,8 +62,10 @@ class StencilStage:
             raise ValueError("expected real or complex stencil weights")
         # No field or grid-dependent weights. Only the rank matters.
         grid = (1,) * rank
-        a = _resolve(self, grid, 1 if scalar else self.channels[0], dtype).rule
-        b = _resolve(other, grid, a.channels[1], dtype).rule
+        a = _resolve(
+            self, grid, 1 if scalar else self.channels[0], dtype, self.weights.device
+        ).rule
+        b = _resolve(other, grid, a.channels[1], dtype, self.weights.device).rule
         # Both maps index by output coordinate plus offset. Sum paths
         # arriving at the same route before allocating any field arrays.
         terms = {}
@@ -102,18 +104,18 @@ class _Stage:
     weight_dtype: torch.dtype
 
 
-def _resolve(s, grid, incoming, dtype):
+def _resolve(s, grid, incoming, dtype, device):
     rank = len(grid)
     w = s.weights
     if (
-        w.device.type != "cpu"
+        w.device != device
         or w.layout != torch.strided
         or w.dtype not in (dtype, _REAL.get(dtype, dtype))
         or not w.numel()
         or not w.ndim
         or w.shape[1:] not in ((), grid)
     ):
-        raise ValueError("use CPU weights per slot or per slot and site")
+        raise ValueError("use weights per slot or per slot and site beside the field")
     shifts = tuple(tuple(_offset(i) for i in v) for v in s.offsets)
     edges = tuple(s.boundary)
     if not shifts or any(len(d) != rank for d in shifts):
@@ -258,14 +260,14 @@ class StagePlan:
     def __call__(self, x, *, weights=None):
         weights = self.weights if weights is None else tuple(weights)
         if (
-            x.device.type != "cpu"
+            x.device != self.weights[0].device
             or x.layout != torch.strided
             or x.shape != self.shape
             or x.dtype != self.dtype
         ):
             raise ValueError("field must match the stage plan")
         if len(weights) != len(self.stages) or any(
-            w.device.type != "cpu"
+            w.device != x.device
             or w.layout != torch.strided
             or w.shape != s.weight_shape
             or w.dtype != s.weight_dtype
@@ -277,7 +279,7 @@ class StagePlan:
         c = self.chosen
         x = x.unsqueeze(0) if self.scalar_in else x
         n = x.shape[1]
-        limit = _slab()
+        limit = _slab(x.device)
         if limit is not None and (n + c.parts - 1) // c.parts > limit:
             raise ValueError("stage plan exceeds memory slab")
         if c.peak_bytes > _stream.budget(x.device):
@@ -305,13 +307,13 @@ class StagePlan:
             )
             for i in range(c.parts):
                 owner = Part(i, c.parts).range(n)
-                rows = _window(owner, n, *reach[0], wrap, 1)
+                rows = _window(owner, n, *reach[0], wrap, 1, x.device)
                 z = x.index_select(1, rows)
                 for k, s in enumerate(part):
                     w = weights[start + k]
                     if w.ndim > 1:
                         w = w.index_select(1, rows)
-                    target = _window(owner, n, *reach[k + 1], wrap, 1)
+                    target = _window(owner, n, *reach[k + 1], wrap, 1, x.device)
                     take = (target - rows[0]).remainder(n)
                     split = (
                         self.derivative
@@ -344,7 +346,7 @@ def plan_stencil_stages(
     *,
     parts=None,
     block=None,
-    cache_bytes=1 << 20,
+    cache_bytes=None,
     reduction="none",
     derivatives=False,
 ):
@@ -363,31 +365,31 @@ def plan_stencil_stages(
     if not stages or not all(isinstance(s, StencilStage) for s in stages):
         raise ValueError("expected one or more StencilStage objects")
     if (
-        field.device.type != "cpu"
-        or field.layout != torch.strided
+        not on_one(field)
         or field.dtype not in _ELEMENT
         or not field.numel()
         or field.ndim <= int(stages[0].channels is not None)
     ):
-        raise ValueError("need a nonempty real or complex CPU field")
+        raise ValueError("need a nonempty real or complex field")
     scalar = stages[0].channels is None
     grid = tuple(field.shape) if scalar else tuple(field.shape[1:])
     n = grid[0]
     for v in (parts, block, cache_bytes):
         if v is not None and (not _integer(v) or v < 1):
             raise ValueError("expected positive integer schedule settings")
-    if (parts and parts > n) or not cache_bytes or reduction not in ("none", "energy"):
+    if (parts and parts > n) or reduction not in ("none", "energy"):
         raise ValueError("invalid partition, cache size or reduction")
     if not _runtime.jit_enabled() and not callable(_bundle.get()):
         raise ValueError("stage execution requires a stencil bundle or JIT")
-    limit = _slab()
+    cache_bytes = _cached(cache_bytes, field.device)
+    limit = _slab(field.device)
     minimum = 1 if limit is None else (n + limit - 1) // limit
     if parts and parts < minimum:
         raise ValueError("parts exceeds memory slab")
     incoming = 1 if scalar else field.shape[0]
     resolved = []
     for s in stages:
-        r = _resolve(s, grid, incoming, field.dtype)
+        r = _resolve(s, grid, incoming, field.dtype, field.device)
         resolved.append(r)
         incoming = r.rule.channels[1]
     weights = tuple(s.weights for s in stages)

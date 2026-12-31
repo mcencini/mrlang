@@ -1159,7 +1159,7 @@ int64_t stencilExtent(StencilOp op, unsigned axis) {
 
 int64_t stencilStride(StencilOp op, unsigned axis) {
   auto strides = op.getStrides();
-  return strides ? (*strides)[axis] : 1;
+  return strides ? std::min((*strides)[axis], stencilExtent(op, axis)) : 1;
 }
 
 Value stencilAnchor(OpBuilder &b, Location l, StencilOp op, unsigned a,
@@ -1172,15 +1172,18 @@ Value stencilAnchor(OpBuilder &b, Location l, StencilOp op, unsigned a,
 }
 
 /// Project each half-open clamped preimage onto the retained subgrid.
-/// Fine endpoints and strides are positive signed extents or zero,
-/// so the sum with s - 1 fits an unsigned 64-bit index.
+/// A stride past the grid keeps one point. It is cut at the extent, so that
+/// a card's divisions of 32 bits hold it, and nothing is added to an endpoint.
 Value stencilCeiling(OpBuilder &b, Location l, Value endpoint, int64_t s) {
   if (s == 1)
     return endpoint;
-  Value tail = b.create<arith::ConstantIndexOp>(l, s - 1);
   Value step = b.create<arith::ConstantIndexOp>(l, s);
-  return b.create<arith::DivUIOp>(
-      l, b.create<arith::AddIOp>(l, endpoint, tail), step);
+  Value part = b.create<arith::CmpIOp>(
+      l, arith::CmpIPredicate::ne, b.create<arith::RemUIOp>(l, endpoint, step),
+      b.create<arith::ConstantIndexOp>(l, 0));
+  return b.create<arith::AddIOp>(
+      l, b.create<arith::DivUIOp>(l, endpoint, step),
+      b.create<arith::IndexCastUIOp>(l, b.getIndexType(), part));
 }
 
 /// Keep periodic steps in [0,n) and zero-exterior steps in [-n,n].
@@ -1308,11 +1311,11 @@ Data emitStencilWeights(OpBuilder &b, Location loc, StencilOp op, Data y) {
         Value term = emitProduct(nb, l, v, args[0], grid.getElementType(), true);
         if (elem != grid.getElementType())
           term = nb.create<complex::ReOp>(l, term);
-        Value base = shared ? args[1] : emitZero(nb, l, elem);
-        if (shared)
-          term = emitSum(nb, l, base, term, elem);
+        // The sum comes last and alone, so that it can be split (DevicePasses.cpp).
         if (valid)
-          term = nb.create<arith::SelectOp>(l, valid, term, base);
+          term = nb.create<arith::SelectOp>(l, valid, term, emitZero(nb, l, elem));
+        if (shared)
+          term = emitSum(nb, l, args[1], term, elem);
         nb.create<linalg::YieldOp>(l, term);
       });
   return Data(generic.getResult(0), sizes);
@@ -1346,29 +1349,55 @@ Value stencilFactor(OpBuilder &b, Location l, StencilOp op, size_t j,
   return b.create<tensor::ExtractOp>(l, op.getFactor()[j], from);
 }
 
+/// Set on a stencil for a card: its sums over the grid are taken as passes of their
+/// own (SplitReductionsPass), not in the loops of one thread.
+constexpr StringLiteral SPLIT = "split_sums";
+
 /// Each destination owns one slot, or one (slot, point) for varying
 /// weights. Accumulate every term using it, with no channel scatters.
+/// Shared weights sum over the grid: in loops of their own, with the sum in a
+/// register, or as reductions of the pass where a card is to split them.
 Data emitTermWeights(OpBuilder &b, Location loc, StencilOp op, Data y) {
   auto grid = op.getType().getCodomain();
   auto weights = op.getType().getDomain();
   Type elem = weights.getElementType();
   bool routed = op.getRoutes().has_value();
   unsigned rank = grid.getRank() - routed;
-  bool shared = weights.getRank() == 1;
+  bool shared = weights.getRank() == 1, split = shared && op->hasAttr(SPLIT);
   SmallVector<OpFoldResult> sizes;
   for (int64_t n : weights.getShape())
     sizes.push_back(b.getIndexAttr(n));
   Value init = b.create<tensor::EmptyOp>(loc, sizes, elem);
-  SmallVector<utils::IteratorType> iterators(sizes.size(),
+  SmallVector<utils::IteratorType> iterators(split ? rank + 1 : sizes.size(),
                                             utils::IteratorType::parallel);
+  auto output = b.getMultiDimIdentityMap(iterators.size());
+  SmallVector<Value> extent; // only its shape is read
+  SmallVector<AffineMap> maps;
+  if (split) {
+    init = b.create<linalg::FillOp>(loc, emitZero(b, loc, elem), init).getResult(0);
+    std::fill(iterators.begin() + 1, iterators.end(), utils::IteratorType::reduction);
+    output = AffineMap::get(rank + 1, 0, b.getAffineDimExpr(0));
+    Value plane = y.value;
+    if (routed) {
+      SmallVector<OpFoldResult> from(rank + 1, b.getIndexAttr(0)),
+          step(rank + 1, b.getIndexAttr(1)), size{b.getIndexAttr(1)};
+      for (int64_t n : grid.getShape().drop_front())
+        size.push_back(b.getIndexAttr(n));
+      auto kind = RankedTensorType::get(grid.getShape().drop_front(),
+                                        grid.getElementType());
+      plane = b.create<tensor::ExtractSliceOp>(loc, kind, y.value, from, size, step);
+    }
+    extent.push_back(plane);
+    maps.push_back(AffineMap::getMinorIdentityMap(rank + 1, rank, b.getContext()));
+  }
+  maps.push_back(output);
   auto generic = b.create<linalg::GenericOp>(
-      loc, TypeRange{init.getType()}, ValueRange{}, ValueRange{init},
-      ArrayRef<AffineMap>{b.getMultiDimIdentityMap(sizes.size())}, iterators,
-      [&](OpBuilder &nb, Location l, ValueRange) {
+      loc, TypeRange{init.getType()}, extent, ValueRange{init}, maps, iterators,
+      [&](OpBuilder &nb, Location l, ValueRange args) {
         Value slot = nb.create<linalg::IndexOp>(l, 0);
         SmallVector<Value> lower, upper, steps, point;
         for (unsigned a = 0; a < rank; ++a) {
-          if (shared) {
+          if (shared && !split) {
             lower.push_back(nb.create<arith::ConstantIndexOp>(l, 0));
             upper.push_back(
                 nb.create<arith::ConstantIndexOp>(l, grid.getDimSize(a + routed)));
@@ -1384,7 +1413,7 @@ Data emitTermWeights(OpBuilder &b, Location loc, StencilOp op, Data y) {
           auto route = stencilTerm(op, t);
           auto accumulate = [&](OpBuilder &body, Location where, ValueRange ivs,
                                 ValueRange acc) -> scf::ValueVector {
-            ValueRange at = shared ? ivs : ValueRange(point);
+            ValueRange at = shared && !split ? ivs : ValueRange(point);
             SmallVector<Value> from, out;
             if (routed) {
               from.push_back(body.create<arith::ConstantIndexOp>(
@@ -1427,7 +1456,8 @@ Data emitTermWeights(OpBuilder &b, Location loc, StencilOp op, Data y) {
             return nest.results.front();
           });
         }
-        nb.create<linalg::YieldOp>(l, sum);
+        nb.create<linalg::YieldOp>(
+            l, split ? emitSum(nb, l, args.back(), sum, elem) : sum);
       });
   return Data(generic.getResult(0), sizes);
 }
@@ -2245,6 +2275,10 @@ struct LowerToLinalgPass
                      "neighbouring passes even when sizes are not static"),
       llvm::cl::init(false)};
 
+  Option<bool> splitSums{
+      *this, "split-sums",
+      llvm::cl::desc("Leave sums over a grid as reductions, for a card to split"),
+      llvm::cl::init(false)};
   Option<bool> waveletsInPlace{
       *this, "wavelets-in-place",
       llvm::cl::desc("Wavelet steps stay kernels on a buffer, for "
@@ -2264,6 +2298,8 @@ struct LowerToLinalgPass
   void runOnOperation() override {
     SmallVector<ApplyOp> applies;
     getOperation().walk([&](ApplyOp op) { applies.push_back(op); });
+    if (splitSums)
+      getOperation().walk([&](StencilOp op) { op->setAttr(SPLIT, UnitAttr::get(&getContext())); });
     if (waveletsInPlace)
       getOperation().walk([](DwtOp op) {
         op->setAttr(IN_PLACE, UnitAttr::get(op.getContext()));

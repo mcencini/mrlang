@@ -11,6 +11,7 @@ import torch
 from mrlang import _runtime
 from mrlang._differences import difference
 from mrlang._stencil import stencil
+from mrlang._stencil_response import read
 from test_stencil import compiler  # noqa: F401
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="dynamic binding")
@@ -108,12 +109,37 @@ def test_stencil_bundle(tmp_path):
     assert not cache.exists()
 
 
+@pytest.mark.usefixtures("compiler")
+def test_a_bundle_for_a_card_is_made_without_one(tmp_path):
+    x, w = torch.ones(3, 5, dtype=torch.complex64), torch.ones(2, 3, 5)
+    with mr.build_stencils(tmp_path / "card", kinds="cuda"):
+        apply(x, w)
+    assert [f.name for f in (tmp_path / "card").iterdir()] == ["stencils_cuda.so"]
+    with (
+        mr.use_stencils(tmp_path / "card"),
+        pytest.raises(RuntimeError, match="not built for cpu"),
+    ):
+        apply(x, w)
+
+    # A card's double precision has roots, but no exponentials.
+    u = torch.ones(4, dtype=torch.double)
+    for function in (torch.exp, lambda u: torch.sin(u) + 1):
+        with pytest.raises(NotImplementedError, match="single precision only"):
+            with mr.build_stencils(tmp_path / "double", kinds=("cpu", "cuda")):
+                response = read(function, u.dtype)
+                stencil(u, u[:1], [(1,)], [True], response=response)
+    assert not (tmp_path / "double").exists()
+    with pytest.raises(ValueError, match="kinds"):
+        with mr.build_stencils(tmp_path / "double", kinds="metal"):
+            pass
+
+
 def test_empty_or_failed_build(tmp_path):
     directory = tmp_path / "bundle"
     with pytest.raises(ValueError, match="nonempty"):
         with mr.build_stencils(directory):
             stencil(torch.empty(0), torch.ones(1), [(1,)], [True])
-    with pytest.raises(ValueError, match="no CPU stencils"):
+    with pytest.raises(ValueError, match="no stencils"):
         with mr.build_stencils(directory):
             pass
     assert not directory.exists()
