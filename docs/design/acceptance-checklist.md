@@ -34,8 +34,8 @@ and closures into a percentage.
 
 For a requirement that also calls for hardware measurements, check the
 host work independently. Its numbered box still needs all evidence in
-the original scope. Keep the 65 baseline IDs fixed. **62 remain open**
-after completing 412.03, 290.06 and 290.07. Of these, 50 are in phase 1
+the original scope. Keep the 65 baseline IDs fixed. **61 remain open**
+after completing 412.03 and 290.06–08. Of these, 49 are in phase 1
 and 12 in phase 2.
 
 These checks follow the original requirements. Checked examples apply
@@ -53,8 +53,10 @@ only to the paths named. The open steps below can proceed on CPU.
 - [x] (173.03 → 173.02) [Bound EPG floating-point knot conversion](formal-verification.md#indirect-gathers-and-scatters)
   through the CPU clamp and signed conversion, including NaN and the
   largest admitted table endpoint (#923).
-- [ ] (173.03 → 173.02) Verify remaining EPG access paths, including
-  full control flow, concurrent writes and the upstream arithmetic.
+- [x] (173.03 → 173.02) [Verify the four-lane CPU pulse loop](formal-verification.md#cpu-epg-pulse-loop-control-flow)
+  across all 50 branch edges, 13 pulse loads and 16 gathers (#928).
+- [ ] (173.03 → 173.02) Verify other workers, host launch correspondence,
+  concurrent writes and the upstream arithmetic.
 - [x] (412.04 → 412.05) [Compare the full reported set, executable ways and shortlists](scheduling-acceptance.md#cpu-coverage-at-equal-trial-budgets)
   on six CPU development grids at matched trial and workspace budgets
   (#915). Unavailable schedules have no assigned timing.
@@ -62,22 +64,28 @@ only to the paths named. The open steps below can proceed on CPU.
   using the same four finalists and independent public evaluation (#921).
 - [x] (412.04 → 412.05) [Measure adaptive trials on GCC and Clang builds](scheduling-acceptance.md#adaptive-trials-across-cpu-builds)
   including projected payback at 100 and 1,000 applications (#926).
-- [ ] (412.04 → 412.05) Test when expected reuse justifies a trial.
-  Compare additional transformations under matched build and binary costs.
+- [x] (412.04 → 412.05) [Measure the cost of switching plans](scheduling-acceptance.md#trial-payback-in-repeated-cpu-solves)
+  at ten and 100 additional solves with retained public normals (#931).
+- [ ] (412.04 → 412.05) Measure longer reuse and compare additional
+  transformations under matched memory, build and binary costs.
 - [x] (290.06 → 259.07) [Check singular periodic systems and gradient fits](periodic-poisson.md)
   before automatic admission. Verify whole-component masks, range
   compatibility and the chosen gauge against independent SVDs (#918).
 - [x] (290.07 → 259.07) [Check bounded field splits and Schur recovery](field-split.md)
   before automatic admission. Keep the original objective and compare
   with unscaled CG at matched accuracy (#925).
-- [ ] (290.08 → 259.06) Compare fine solves with boundary-aware coarse
-  correction and check convergence on the original masked system.
+- [x] (290.08 → 259.06) [Compare two-level and fine solves](screened-poisson.md#cpu-development-comparison)
+  on masked face diffusion and check the original system (#930).
+- [ ] (290.01 → 290.04) Identify CPU workloads that still need indefinite
+  or nonsymmetric solves and assess existing methods against references.
 - [x] (287.01 → 287.02) [Lower channel routes and shared coefficients](local-sparse-contract.md#channel-routes-and-shared-coefficients)
   and compare CPU boundaries and both adjoints independently (#919).
 - [x] (287.01 → 287.02) [Lower products of shifted fields](local-sparse-contract.md#products-of-two-local-samples)
   with mixed boundary conditions, three pullbacks and bundle replay (#924).
-- [ ] (287.01 → 287.02) Carry decimation and more general nonlinear rules
-  through CPU lowering with independent boundary and adjoint checks.
+- [x] (287.01 → 287.02) [Lower decimated CPU stencils](local-sparse-contract.md#decimated-cpu-stencils)
+  with boundary and adjoint checks and a one-level Haar bundle (#929).
+- [ ] (287.01 → 287.02) Lower more general nonlinear expressions and
+  verify their boundary rules and derivatives independently.
 
 The live observer in draft #737 needs campaign review before integration.
 Actual GPU execution, device memory peaks and asynchronous behavior need
@@ -136,6 +144,7 @@ It does not block the other CPU paths.
 - [ ] **259.04** Check variable projection and Schur elimination against coupled references, including invertibility, constraints, recovered variables and differentiation.
 - [ ] **259.05** Lower equivalent formulations through general normal, axis and packed rules. Preserve conditioning and solution correspondence without global dense normals.
 - [ ] **259.06** M2. Select among no preconditioner, diagonal, block, circulant and justified low-rank or coarse options using setup, memory, spectral evidence and original residuals.
+  - [x] [Select plain or preconditioned CG for masked diffusion](screened-poisson.md#selection-and-cost) under a workspace cap and verify the residual after rounding (#930).
   - [x] [Compare plain CG, independent field splits and Schur elimination](field-split.md#selection-and-memory) on eligible fixed Cartesian mixtures, including trial cost, explicit pins and plan replay (#925).
 - [ ] **259.07** Admit only compatible direct, iterative, proximal, projection and coarse methods in auto mode. Require explicit choices for unsupported or ambiguous nonconvex semantics.
   - [x] Admit only compatible direct Fourier solves for [fixed periodic gradient problems](periodic-poisson.md) and reject unsupported pins (#918).
@@ -152,7 +161,8 @@ It does not block the other CPU paths.
   - [x] [Certify the null space from active axes and whole-component masks](periodic-poisson.md) for systems and rank-deficient gradient fits. Check range before inversion and the gauge and original residual on return (#918).
 - [x] **290.07** Implement bounded field-split and Schur preconditioners with checked coupling and recovery. Keep the fine objective intact.
   - [x] [Recover coupled fields](field-split.md#coupling-and-recovery) with bounded tiled setup, native CG and a residual check on the original damped problem (#925).
-- [ ] **290.08** Evaluate mask- and boundary-aware transfer, smoothing and coarse correction on eligible problems. Verify convergence against the fine system.
+- [x] **290.08** Evaluate mask- and boundary-aware transfer, smoothing and coarse correction on eligible problems. Verify convergence against the fine system.
+  - [x] [Check connected aggregates and symmetric smoothing](screened-poisson.md) on fixed 2D face operators with positive shift and periodic or closed boundaries (#930).
 - [ ] **290.09** M3. Integrate native tapes, fused vectors, basis memory, precision and communication. Check converged and exposed finite-step derivatives including preconditioner dependence.
 - [ ] **290.10** Expose explicit methods and legal #259 choices, with #260 sharing where compatible. Report breakdown, restart, gauge, work, memory and refusal reasons.
 
@@ -161,9 +171,11 @@ It does not block the other CPU paths.
 - [ ] **287.01** M0. Complete the common local IR across differences, convolution, wavelets and learned priors. Encode offsets, channels, varying coefficients, boundaries, masks, spacing, nonlinear expressions and reach.
   - [x] [Route channels and share coefficient slots](local-sparse-contract.md#channel-routes-and-shared-coefficients) in static local terms (#919).
 - [ ] **287.02** M1. Generate CPU and GPU AOT passes for general 2D and 3D stencils, arbitrary offsets, derivatives and Laplacians. Reuse compatible libraries.
+  - [x] [Generate strided CPU gathers](local-sparse-contract.md#decimated-cpu-stencils) on 2D and 3D grids and replay odd Haar bands with JIT disabled (#929).
   - [x] Generate CPU gathers for routed field and coefficient adjoints, including prebuilt bundle replay with JIT disabled (#919).
   - [x] [Generate products of two samples](local-sparse-contract.md#products-of-two-local-samples) and all three CPU adjoints. Compare quadratic fields, mixed derivatives and prebuilt forms (#924).
 - [ ] **287.03** Generate race-free adjoints with boundary multiplicities, nonlinear and coefficient derivatives, weighted normals and linearizations without avoidable intermediates.
+  - [x] Verify the decimated transpose with clamped and periodic preimages, routed products and coarse coefficients (#929).
 - [ ] **287.04** Integrate TV, TGV and other eligible priors and solver steps. Retain independent comparisons with existing implementations.
 - [ ] **287.05** M2. Propagate reach, fuse and tile with halos. Price overlap, layout, traffic, cache, shared memory and registers. Compare direct, separable and transform routes only for equivalent operators.
 - [ ] **287.06** Validate #258 halo exchange, ownership, synchronization and time blocking without changing the update order or treating coupled tiles as independent solves.
@@ -174,6 +186,7 @@ It does not block the other CPU paths.
 - [ ] **173.01** Extend exact rewrite correspondence outside the normal rules to remaining gather, scatter, basis, map, sparse and local passes with checked premises.
 - [ ] **173.02** Attach theorem identifiers and guard certificates to MLIR rewrites. Evaluate MLIR hooks, SMT for shape, alias and index checks and Alive2 for supported LLVM fragments. Document trust boundaries.
 - [ ] **173.03** Establish memory and concurrency correspondence for emitted programs and schedules.
+  - [x] [Prove pulse row and profile bounds](formal-verification.md#cpu-epg-pulse-loop-control-flow) for the four-lane CPU worker under the stated descriptor and conversion assumptions (#928).
   - [x] [Verify EPG profile gathers and a disjoint scatter fixture](formal-verification.md#indirect-gathers-and-scatters) in LLVM 18 (#906).
   - [x] [Check the EPG profile shape, descriptors and knot inputs](formal-verification.md#indirect-gathers-and-scatters) before generated CPU forward and reverse launches (#911).
   - [x] [Validate native CPU profile loads](formal-verification.md#handwritten-cpu-profile-gathers) in repeats and sequence adjoints. Prove the shared gather bound under the stated input premises (#916).
@@ -197,6 +210,7 @@ It does not block the other CPU paths.
 - [ ] **412.04** S4. Enumerate legal fusion, ownership, reduction, tiling, storage, recomputation, specialization, vectorization and unrolling alternatives, including mixed slab execution. Deduplicate and test bounded search against exhaustive small spaces and resource cliffs.
   - [x] [Force and validate all 156 runnable choices](scheduling-acceptance.md#cpu-coverage-at-equal-trial-budgets) in 24 synthetic runs and distinguish screening from final choice loss (#915).
 - [ ] **412.05** S5. Compare calibrated, diverse and pruned portfolios at equal build, binary, startup, workspace and trial budgets. Perturb calibration and preserve a legal fallback.
+  - [x] [Test a reuse threshold on complete CG solves](scheduling-acceptance.md#trial-payback-in-repeated-cpu-solves) across two CPU builds. It did not improve aggregate cost at either measured horizon (#931).
   - [x] [Compare cost ranking and greedy and exhaustive feature coverage](scheduling-acceptance.md#three-name-comparison) over 408 fallback-preserving subsets in one CPU build (#915).
   - [x] [Compare internal and public CPU calls](scheduling-acceptance.md#four-worker-call-timing) at matched call counts. Neither grouping nor entry point consistently explained the observed losses (#921).
   - [x] [Compare adaptive trial targets on two CPU builds](scheduling-acceptance.md#adaptive-trials-across-cpu-builds) with minimum and median selection on the same samples. Record costs and projected payback (#926).
@@ -233,6 +247,7 @@ negative results. Each item below links back by issue number to phase 1.
 - [ ] (294.04, 254.20) Extend those comparisons to the whole CPU pipelines, including derivative costs, synchronized timings and process peaks at matched accuracy.
 - [x] (290.11) [Check masked periodic systems and deficient fits against FP64 pseudoinverses](periodic-poisson.md#reproduce-the-checks) and a 96 × 128 manufactured image with the public normal (#918).
 - [x] (259.10, 290.11) [Check coupled field recovery against a small complex128 DFT](field-split.md#development-evidence) and compare with ordinary CG at three grid sizes. Include the two smaller plain-CG wins (#925).
+- [x] (259.10, 290.11) [Compare two shifts on a noisy masked image](screened-poisson.md#cpu-development-comparison) including setup, fine products, planned bytes and the plain CG win (#930).
 - [ ] (259.10, 290.03, 290.11) Complete CPU solver comparisons and record which methods earned inclusion.
 - [ ] (287.08) Measure CPU halo, intermediate storage and realistic application costs.
 - [ ] (173.04–05) Check CPU numerical and uncertainty bounds against the implementation.
