@@ -136,7 +136,8 @@ def plan_jacobian(
         forward, reverse, normals = expected_products
         uses = forward + reverse + 2 * normals
     stage = _linearization(model, x, encoding, max_normal_error)
-    return _bind(stage, max_error, max_bytes, max_normal_error, uses)
+    plan, _, _ = _first_plan(stage, max_error, max_bytes, max_normal_error, uses)
+    return plan
 
 
 def _linearization(model, x, encoding, max_normal_error):
@@ -194,6 +195,34 @@ def _linearization(model, x, encoding, max_normal_error):
     # complex Frobenius norm. Projection cannot increase it.
     stacked = Mix(torch.cat((w.real, w.imag)), jac.ishape)
     return jac, projection, stacked, encoding
+
+
+def _first_plan(stage, max_error, max_bytes, max_normal_error, uses):
+    # Mix broadcasts over missing leading sample axes. Detect this on
+    # the actual coefficients, not x: a model can vary even at a uniform
+    # point. Compare bits to preserve signed zero and tiny components.
+    jac, projection, stacked, encoding = stage
+    w = as_given(stacked)
+    bits = w.view(torch.int32)
+    while bits.ndim > 2:
+        first = bits.select(2, 0)
+        if not torch.equal(bits, first.unsqueeze(2).expand_as(bits)):
+            break
+        bits = first
+
+    def bind(layout):
+        prepared = [_stage(op, uses) for op in layout[2:] if op is not None]
+        plan = _bind(layout, max_error, max_bytes, max_normal_error, uses, prepared)
+        return plan, layout, prepared
+
+    if bits.ndim < w.ndim:
+        shared = Mix(bits.view(w.dtype).contiguous(), jac.ishape)
+        try:
+            return bind((jac, projection, shared, encoding))
+        except (_NoKernel, MemoryError):
+            # An installed CPU library may only support the dense layout.
+            pass
+    return bind(stage)
 
 
 def _joint_bytes(reference, compact):
@@ -352,8 +381,7 @@ def _step_plans(model, x, dy, encoding, max_error, max_normal_error, max_bytes):
         raise MemoryError("CG state exceeds max_bytes")
     # Both searches have the same reuse policy. Prepare each factor once
     # so unchanged coefficients and phase tables have one backing store.
-    prepared = [_stage(op, None) for op in stage[2:] if op is not None]
-    reference = _bind(stage, 0, cap, 0, None, prepared)
+    reference, stage, prepared = _first_plan(stage, 0, cap, 0, None)
     # The correction consumes its residual as CG's r. With six vectors
     # we can release the right side during correction and regenerate it.
     if max_error and (

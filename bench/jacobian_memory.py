@@ -35,13 +35,16 @@ def _residual(times, x, maps, mask, dy, step):
     return float((b - adjoint(k) - s).norm() / b.norm())
 
 
-def compare(n):
+def compare(n, *, varying=False):
     import mrlang as mr
 
     g = torch.Generator().manual_seed(883)
     times = torch.linspace(0.005, 0.04, 8)
     model = mr.MultiEcho(times, (n, n))
     x = model.initial(R2=25, field=4, water=1 + 0.3j)
+    if varying:
+        # After the first update the coefficient blocks can differ at every voxel.
+        x[0] += torch.linspace(-5, 5, n * n).view(n, n)
     maps = torch.randn(4, n, n, generator=g, dtype=x.dtype)
     maps = maps / maps.abs().square().sum(0).sqrt()
     mask = (torch.rand(model.oshape, generator=g) > 0.3).float()
@@ -73,6 +76,8 @@ def compare(n):
             raise RuntimeError("expected the six-vector plan at the specified budget")
         return out, dict(
             side=n,
+            varying=varying,
+            reference_bytes=out.reference_bytes,
             max_error=limit,
             max_bytes=cap,
             execution_bytes=out.total_bytes,
@@ -95,14 +100,23 @@ def compare(n):
     yield row
     # Two 16-bit components per compact coil coefficient.
     map_bytes = 4 * maps.numel()
+    matrix_bytes = 4 * len(times) * len(x) * (n * n if varying else 1)
+    if mixed.compact_bytes != matrix_bytes + map_bytes:
+        raise RuntimeError("unexpected storage for compact maps and matrix")
     maps_only, row = solve(0.04, reference.total_bytes + map_bytes)
     if maps_only.compact_bytes != map_bytes:
         raise RuntimeError("expected only compact coil maps")
     yield row
+    if matrix_bytes < map_bytes:
+        matrix_only, row = solve(0.04, reference.total_bytes + matrix_bytes)
+        if matrix_only.compact_bytes != matrix_bytes:
+            raise RuntimeError("expected only a shared compact matrix")
+        yield row
 
 
 if __name__ == "__main__":
     torch.set_num_threads(1)
     for side in (64, 128):
-        for row in compare(side):
-            print(json.dumps(row, allow_nan=False), flush=True)
+        for varying in (False, True):
+            for row in compare(side, varying=varying):
+                print(json.dumps(row, allow_nan=False), flush=True)
