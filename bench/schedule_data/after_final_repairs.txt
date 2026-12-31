@@ -1,0 +1,170 @@
+Two repairs behind the final run of issue 412, measured on an A40, 31 December 2026.
+Nothing else on the card, wisdom and kernel cache new and empty for every version.
+Base: e74adb02 with its 52 libraries.  "before" is that, "a" and "after" the repair.
+
+(a) f15b5e29, src/mrlang/_apply.py alone: a fit's product with its signal model outside
+    the encoding.  fit_products.py and whole.py of 531abb87.
+
+product J^H E^H E J as one operator     before        after         one start each
+  recovery (T1)                         4.441 ms      0.681 ms      2 MiB, then 40
+  echoes (R2* and field)               44.041 ms     15.556 ms    126 MiB, then 288
+whole fit, one start
+  recovery                              1099 ms       301 ms      191 MiB, then 231
+  echoes                                1397 ms      1397 ms     1052 MiB, both
+  echoes, MRLANG_PLACES=0               2920 ms      1287 ms     1999 MiB, then 2215
+image of the whole fit against the unrepaired one
+  recovery 2.0e-05, echoes 0.0e+00; products 1.1e-07 and 2.5e-07
+The echoes fit as it is solves place by place along the sampled readout; its time, its
+memory and its image do not change with the repair.
+Memory of a product: PyTorch's peak beyond what is held.  Of a fit: solving_bytes.
+
+(b) 8fea8870, runtime/common/schedules.h: the grid that gridding really uses.  Library
+    call built anew; the same build without the repair gives the library of e74adb02
+    byte for byte.  A.N, toeplitz "auto", 16 n directions of 2 n samples, three starts.
+
+                    before                      after
+  136^3, 4 coils    convolution   6.47 ms       gridding   6.42 ms     -0.8 %
+  152^3, 4 coils    convolution   7.84 ms       gridding   7.67 ms     -2.2 %
+  184^3, 8 coils    convolution  27.40 ms       gridding  26.26 ms     -4.2 %
+  first product     1.1 to 1.8 s                0.06 to 0.08 s
+  card at most      232, 266, 414 MiB           174, 198, 310 MiB
+  from tight        6.3e-4, 1.6e-3, 7.9e-4      6.5e-4, 9.6e-4, 5.8e-4
+  against before                                7.9e-4, 1.9e-3, 1.0e-3
+The way changes as foreseen, the gain is less than the 9 to 26 % that were predicted.
+"from tight": to A^H A x by gridding at a tolerance of 1e-6 on a grid twice as fine.
+"card at most": above what is given out before the operator is made, maps and x not
+counted, while a later product runs; sampled, so a short peak can be missed.  It counts
+what the libraries hold since their first use too, so "auto", the first of its process,
+is higher than the same way by name after it.
+"True" and "False" below are the two ways asked for by name.
+
+-- (b), every start --
+136^3 4 coils before-1  auto  convolution      6.47 ms (6.46 to 6.51) first 1096 ms, card at most 232 MiB, PyTorch in a warm product 20, kept 47; from tight 6.3e-04, from the unrepaired 0.0e+00
+136^3 4 coils before-1  True  convolution      6.47 ms (6.45 to 6.48) first 11 ms, card at most 86 MiB, PyTorch in a warm product 20, kept 47; from tight 6.3e-04
+136^3 4 coils before-1  False gridding         6.46 ms (6.45 to 6.49) first 72 ms, card at most 118 MiB, PyTorch in a warm product 69, kept 1; from tight 6.5e-04
+136^3 4 coils after-1   auto  gridding         6.42 ms (6.41 to 7.69) first 62 ms, card at most 174 MiB, PyTorch in a warm product 69, kept 1; from tight 6.5e-04, from the unrepaired 7.9e-04
+136^3 4 coils after-1   True  convolution      6.47 ms (6.46 to 6.50) first 1116 ms, card at most 176 MiB, PyTorch in a warm product 20, kept 47; from tight 6.3e-04
+136^3 4 coils after-1   False gridding         6.45 ms (6.44 to 6.46) first 13 ms, card at most 118 MiB, PyTorch in a warm product 69, kept 1; from tight 6.5e-04
+136^3 4 coils before-2  auto  convolution      6.47 ms (6.44 to 6.48) first 1155 ms, card at most 232 MiB, PyTorch in a warm product 20, kept 47; from tight 6.3e-04, from the unrepaired 2.2e-05
+136^3 4 coils after-2   auto  gridding         6.42 ms (6.41 to 7.03) first 62 ms, card at most 174 MiB, PyTorch in a warm product 69, kept 1; from tight 6.5e-04, from the unrepaired 7.9e-04
+136^3 4 coils before-3  auto  convolution      6.48 ms (6.44 to 6.48) first 1131 ms, card at most 232 MiB, PyTorch in a warm product 20, kept 47; from tight 6.3e-04, from the unrepaired 3.0e-05
+136^3 4 coils after-3   auto  gridding         6.44 ms (6.40 to 7.20) first 63 ms, card at most 174 MiB, PyTorch in a warm product 69, kept 1; from tight 6.5e-04, from the unrepaired 7.9e-04
+152^3 4 coils before-1  auto  convolution      7.85 ms (7.84 to 7.86) first 1181 ms, card at most 266 MiB, PyTorch in a warm product 27, kept 63; from tight 1.6e-03, from the unrepaired 0.0e+00
+152^3 4 coils before-1  True  convolution      7.85 ms (7.84 to 7.87) first 12 ms, card at most 120 MiB, PyTorch in a warm product 27, kept 62; from tight 1.6e-03
+152^3 4 coils before-1  False gridding         7.68 ms (7.66 to 7.71) first 18 ms, card at most 142 MiB, PyTorch in a warm product 86, kept 0; from tight 9.6e-04
+152^3 4 coils after-1   auto  gridding         7.67 ms (7.63 to 9.12) first 66 ms, card at most 198 MiB, PyTorch in a warm product 86, kept 0; from tight 9.6e-04, from the unrepaired 1.9e-03
+152^3 4 coils after-1   True  convolution      7.84 ms (7.83 to 7.85) first 1179 ms, card at most 210 MiB, PyTorch in a warm product 27, kept 63; from tight 1.6e-03
+152^3 4 coils after-1   False gridding         7.69 ms (7.68 to 7.72) first 15 ms, card at most 142 MiB, PyTorch in a warm product 86, kept 0; from tight 9.6e-04
+152^3 4 coils before-2  auto  convolution      7.84 ms (7.83 to 7.86) first 1180 ms, card at most 266 MiB, PyTorch in a warm product 27, kept 63; from tight 1.6e-03, from the unrepaired 2.3e-05
+152^3 4 coils after-2   auto  gridding         7.67 ms (7.65 to 7.68) first 68 ms, card at most 198 MiB, PyTorch in a warm product 86, kept 0; from tight 9.6e-04, from the unrepaired 1.9e-03
+152^3 4 coils before-3  auto  convolution      7.84 ms (7.83 to 7.84) first 1227 ms, card at most 266 MiB, PyTorch in a warm product 27, kept 63; from tight 1.6e-03, from the unrepaired 2.1e-05
+152^3 4 coils after-3   auto  gridding         7.67 ms (7.65 to 8.21) first 65 ms, card at most 198 MiB, PyTorch in a warm product 86, kept 0; from tight 9.6e-04, from the unrepaired 1.9e-03
+184^3 8 coils before-1  auto  convolution     27.40 ms (27.32 to 27.62) first 1796 ms, card at most 414 MiB, PyTorch in a warm product 48, kept 108; from tight 7.9e-04, from the unrepaired 0.0e+00
+184^3 8 coils before-1  True  convolution     27.32 ms (27.29 to 27.54) first 33 ms, card at most 204 MiB, PyTorch in a warm product 48, kept 108; from tight 7.9e-04
+184^3 8 coils before-1  False gridding        26.26 ms (26.24 to 26.36) first 38 ms, card at most 254 MiB, PyTorch in a warm product 162, kept 0; from tight 5.8e-04
+184^3 8 coils after-1   auto  gridding        26.26 ms (26.22 to 26.33) first 80 ms, card at most 310 MiB, PyTorch in a warm product 162, kept 0; from tight 5.8e-04, from the unrepaired 1.0e-03
+184^3 8 coils after-1   True  convolution     27.45 ms (27.41 to 27.75) first 1785 ms, card at most 358 MiB, PyTorch in a warm product 48, kept 108; from tight 7.9e-04
+184^3 8 coils after-1   False gridding        26.27 ms (26.24 to 26.40) first 34 ms, card at most 254 MiB, PyTorch in a warm product 162, kept 0; from tight 5.8e-04
+184^3 8 coils before-2  auto  convolution     27.41 ms (27.38 to 27.67) first 1785 ms, card at most 414 MiB, PyTorch in a warm product 48, kept 108; from tight 7.9e-04, from the unrepaired 1.5e-05
+184^3 8 coils after-2   auto  gridding        26.26 ms (26.21 to 26.49) first 79 ms, card at most 310 MiB, PyTorch in a warm product 162, kept 0; from tight 5.8e-04, from the unrepaired 1.0e-03
+184^3 8 coils before-3  auto  convolution     27.40 ms (27.37 to 27.66) first 1797 ms, card at most 414 MiB, PyTorch in a warm product 48, kept 108; from tight 7.9e-04, from the unrepaired 1.0e-05
+184^3 8 coils after-3   auto  gridding        26.28 ms (26.23 to 26.51) first 84 ms, card at most 310 MiB, PyTorch in a warm product 162, kept 0; from tight 5.8e-04, from the unrepaired 1.0e-03
+
+-- (a), whole.py: before, a; then with MRLANG_PLACES=0: before, a --
+recovery  pytorch         3846 ms    1405 MiB  0.0e+00 from PyTorch, 0.143 from the truth
+recovery  whole           1099 ms     191 MiB  1.2e-04 from PyTorch, 0.143 from the truth
+echoes    pytorch         8771 ms   12792 MiB  0.0e+00 from PyTorch, 0.221 from the truth
+echoes    whole           1397 ms    1052 MiB  1.1e-03 from PyTorch, 0.221 from the truth
+
+recovery  pytorch         3850 ms    1405 MiB  0.0e+00 from PyTorch, 0.143 from the truth
+recovery  whole            301 ms     231 MiB  1.2e-04 from PyTorch, 0.143 from the truth
+echoes    pytorch         8775 ms   12792 MiB  0.0e+00 from PyTorch, 0.221 from the truth
+echoes    whole           1397 ms    1052 MiB  1.1e-03 from PyTorch, 0.221 from the truth
+
+echoes    pytorch         8776 ms   12792 MiB  0.0e+00 from PyTorch, 0.221 from the truth
+echoes    whole           2920 ms    1999 MiB  2.1e-07 from PyTorch, 0.221 from the truth
+
+echoes    pytorch         8775 ms   12792 MiB  0.0e+00 from PyTorch, 0.221 from the truth
+echoes    whole           1287 ms    2215 MiB  2.0e-07 from PyTorch, 0.221 from the truth
+
+-- (a), before, recovery --
+three kernels, J as the user gets it        0.744 ms   0.0e+00
+three kernels, J as the solver has it       0.679 ms   7.2e-04
+J alone                                     0.099 ms   
+E^H E alone                                 0.437 ms   
+J^H alone                                   0.169 ms   
+one operator                                4.441 ms   7.2e-04
+RealPart.H @ Mix.H @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Mix @ RealPart: (3, 256, 256) -> (3, 256, 256) on cuda: 1 fused kernel
+  1. RealPart.H @ Mix.H @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Mix @ RealPart: (3, 256, 256) -> (3, 256, 256)
+  memory: runs whole (one line kernel walks the entries itself): about 40.0 MiB of working memory, budget 34.86 GiB (43.64 GiB free, a headroom of 20% is left)
+Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (40, 256, 256) -> (40, 256, 256) on cuda: 1 fused kernel
+  1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (40, 256, 256) -> (40, 256, 256)
+  memory: runs whole (one line kernel walks the entries itself): about 40.0 MiB of working memory, budget 34.86 GiB (43.64 GiB free, a headroom of 20% is left)
+Mix @ RealPart: (3, 256, 256) -> (40, 256, 256) on cuda: 1 fused kernel
+  1. Mix @ RealPart: (3, 256, 256) -> (40, 256, 256)
+recovery before product as three: PyTorch at most 40 MiB beyond what is held, 0.0e+00 from three
+recovery before product as one: PyTorch at most 2 MiB beyond what is held, 1.1e-07 from three
+recovery before: from the unrepaired: one product 0.0e+00, image of the whole fit 0.0e+00
+
+-- (a), before, echoes --
+three kernels, J as the user gets it       15.465 ms   0.0e+00
+three kernels, J as the solver has it      15.474 ms   0.0e+00
+J alone                                     1.460 ms   
+E^H E alone                                12.749 ms   
+J^H alone                                   1.329 ms   
+one operator                               44.041 ms   2.5e-07
+RealPart @ Mix.H @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Mix @ RealPart: (3, 64, 192, 192) -> (3, 64, 192, 192) on cuda: 1 fused kernel
+  1. RealPart @ Mix.H @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Mix @ RealPart: (3, 64, 192, 192) -> (3, 64, 192, 192)
+  memory: runs whole (one line kernel walks the entries itself): about 36.0 MiB of working memory, budget 31.63 GiB (40.24 GiB free, a headroom of 20% is left)
+Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (8, 64, 192, 192) -> (8, 64, 192, 192) on cuda: 1 fused kernel
+  1. Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (8, 64, 192, 192) -> (8, 64, 192, 192)  [192 passes put together for it, 2.0 MiB between them]
+  memory: runs whole (one line kernel walks the entries itself): about 36.0 MiB of working memory, budget 31.63 GiB (40.24 GiB free, a headroom of 20% is left)
+Mix @ RealPart: (3, 64, 192, 192) -> (8, 64, 192, 192) on cuda: 1 fused kernel
+  1. Mix @ RealPart: (3, 64, 192, 192) -> (8, 64, 192, 192)
+echoes before product as three: PyTorch at most 288 MiB beyond what is held, 0.0e+00 from three
+echoes before product as one: PyTorch at most 126 MiB beyond what is held, 2.5e-07 from three
+echoes before: from the unrepaired: one product 0.0e+00, image of the whole fit 0.0e+00
+
+-- (a), a, recovery --
+three kernels, J as the user gets it        0.745 ms   0.0e+00
+three kernels, J as the solver has it       0.678 ms   7.2e-04
+J alone                                     0.099 ms   
+E^H E alone                                 0.441 ms   
+J^H alone                                   0.169 ms   
+one operator                                0.681 ms   7.2e-04
+RealPart.H @ Mix.H @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Mix @ RealPart: (3, 256, 256) -> (3, 256, 256) on cuda: 3 kernels in sequence
+  1. Mix @ RealPart: (3, 256, 256) -> (40, 256, 256)
+  2. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (40, 256, 256) -> (40, 256, 256)
+  3. RealPart.H @ Mix.H: (40, 256, 256) -> (3, 256, 256)
+  note: the signal model before and after the encoding, not inside its kernel: the images between them fit
+  memory: runs whole (one line kernel walks the entries itself): about 40.0 MiB of working memory, budget 35.01 GiB (43.83 GiB free, a headroom of 20% is left)
+Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (40, 256, 256) -> (40, 256, 256) on cuda: 1 fused kernel
+  1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (40, 256, 256) -> (40, 256, 256)
+  memory: runs whole (one line kernel walks the entries itself): about 40.0 MiB of working memory, budget 35.01 GiB (43.83 GiB free, a headroom of 20% is left)
+Mix @ RealPart: (3, 256, 256) -> (40, 256, 256) on cuda: 1 fused kernel
+  1. Mix @ RealPart: (3, 256, 256) -> (40, 256, 256)
+recovery a product as three: PyTorch at most 40 MiB beyond what is held, 0.0e+00 from three
+recovery a product as one: PyTorch at most 40 MiB beyond what is held, 0.0e+00 from three
+recovery a: from the unrepaired: one product 1.1e-07, image of the whole fit 2.0e-05
+
+-- (a), a, echoes --
+three kernels, J as the user gets it       15.455 ms   0.0e+00
+three kernels, J as the solver has it      15.465 ms   0.0e+00
+J alone                                     1.444 ms   
+E^H E alone                                12.740 ms   
+J^H alone                                   1.328 ms   
+one operator                               15.556 ms   0.0e+00
+RealPart @ Mix.H @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Mix @ RealPart: (3, 64, 192, 192) -> (3, 64, 192, 192) on cuda: 3 kernels in sequence
+  1. Mix @ RealPart: (3, 64, 192, 192) -> (8, 64, 192, 192)
+  2. Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (8, 64, 192, 192) -> (8, 64, 192, 192)  [192 passes put together for it, 2.0 MiB between them]
+  3. RealPart @ Mix.H: (8, 64, 192, 192) -> (3, 64, 192, 192)
+  note: the signal model before and after the encoding, not inside its kernel: the images between them fit
+  memory: runs whole (one line kernel walks the entries itself): about 36.0 MiB of working memory, budget 32.75 GiB (41.64 GiB free, a headroom of 20% is left)
+Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (8, 64, 192, 192) -> (8, 64, 192, 192) on cuda: 1 fused kernel
+  1. Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (8, 64, 192, 192) -> (8, 64, 192, 192)  [192 passes put together for it, 2.0 MiB between them]
+  memory: runs whole (one line kernel walks the entries itself): about 36.0 MiB of working memory, budget 32.75 GiB (41.64 GiB free, a headroom of 20% is left)
+Mix @ RealPart: (3, 64, 192, 192) -> (8, 64, 192, 192) on cuda: 1 fused kernel
+  1. Mix @ RealPart: (3, 64, 192, 192) -> (8, 64, 192, 192)
+echoes a product as three: PyTorch at most 288 MiB beyond what is held, 0.0e+00 from three
+echoes a product as one: PyTorch at most 288 MiB beyond what is held, 0.0e+00 from three
+echoes a: from the unrepaired: one product 2.5e-07, image of the whole fit 0.0e+00
