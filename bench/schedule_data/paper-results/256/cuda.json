@@ -63,7 +63,7 @@
    "peak MiB": 5964.58984375,
    "card MiB": 11729.0
   },
-  "BART, -U": {
+  "BART, -U, gridding on the processor": {
    "short": [
     {
      "s": 911.2429289270076,
@@ -75,7 +75,7 @@
    "full": [],
    "failed": "status 256: \u001b[0m"
   },
-  "BART": {
+  "BART, gridding on the processor": {
    "short": [
     {
      "s": 791.2793322519865,
@@ -86,6 +86,18 @@
    ],
    "full": [],
    "failed": "status 15: FISTA"
+  },
+  "BART, -U": {
+   "short": [
+    {
+     "s": 2.1442162719904445,
+     "peak MiB": 3275.23828125,
+     "card MiB": 30231.0,
+     "failed": "status 256: \u001b[0m"
+    }
+   ],
+   "full": [],
+   "failed": "status 256: \u001b[0m"
   }
  },
  "case": {
