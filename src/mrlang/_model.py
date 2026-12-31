@@ -211,6 +211,7 @@ class SignalModel(NonlinearOperator):
         encoding: LinearOperator | None = None,
         dmaps: torch.Tensor | None = None,
         dmask: torch.Tensor | None = None,
+        dbasis: torch.Tensor | None = None,
         dx0: torch.Tensor | None = None,
         dlam: float = 0.0,
         iters: int = 50,
@@ -224,8 +225,9 @@ class SignalModel(NonlinearOperator):
         ``dy, dx0, dlam``. For Cartesian SENSE with full complex64 maps
         shared over contrasts, pass ``dmaps`` shaped (coils, *spatial)
         to also vary the maps. Pass a float32 ``dmask`` with the original
-        sampling shape to vary continuous real sampling weights. Both
-        perturbations may be supplied in the same call.
+        sampling shape to vary continuous real sampling weights. For
+        a dense temporal basis, pass ``dbasis`` with the same dtype and
+        (coefficients, frames) shape. These changes can be combined.
 
         Uses the full Hessian including residual
         curvature. Checks stationarity, a conservative positive curvature
@@ -251,6 +253,7 @@ class SignalModel(NonlinearOperator):
             encoding=encoding,
             dmaps=dmaps,
             dmask=dmask,
+            dbasis=dbasis,
             dx0=dx0,
             dlam=dlam,
         )
@@ -267,11 +270,15 @@ class SignalModel(NonlinearOperator):
         encoding: LinearOperator | None = None,
         map_cotangent: bool = False,
         mask_cotangent: bool = False,
+        basis_cotangent: bool = False,
         iters: int = 50,
     ) -> (
         tuple[torch.Tensor, torch.Tensor, float]
         | tuple[torch.Tensor, torch.Tensor, float, torch.Tensor]
         | tuple[torch.Tensor, torch.Tensor, float, torch.Tensor, torch.Tensor]
+        | tuple[
+            torch.Tensor, torch.Tensor, float, torch.Tensor, torch.Tensor, torch.Tensor
+        ]
     ):
         """Real adjoint of stationary_jvp with the same checks and scope.
 
@@ -280,8 +287,9 @@ class SignalModel(NonlinearOperator):
         penalty, in that order. For Cartesian SENSE, ``map_cotangent=True``
         appends the complex map cotangent summed over contrasts.
         ``mask_cotangent=True`` appends the real sampling cotangent in
-        the original mask shape, last if both are requested. Complex
-        pairings take the real part of the conjugate inner product.
+        the original mask shape. ``basis_cotangent=True`` appends the dense
+        temporal basis cotangent last, in (coefficients, frames) order.
+        Complex pairings take the real part of the conjugate inner product.
         """
         from ._signal_sensitivity import response
 
@@ -297,6 +305,7 @@ class SignalModel(NonlinearOperator):
             adjoint=True,
             map_cotangent=map_cotangent,
             mask_cotangent=mask_cotangent,
+            basis_cotangent=basis_cotangent,
         )
 
     def _pulled(self, x: torch.Tensor, v: torch.Tensor) -> torch.Tensor | None:

@@ -314,8 +314,8 @@ The data pullback is `E(J(v))` for `H v = w`. The prior and penalty
 pullbacks are unchanged. E and its real adjoint must stay fixed and
 act on complex64 CPU arrays. The implementation applies each direction
 explicitly, so a specialized approximate normal cannot change the
-stationary equation. For coil map or sampling changes, request the
-explicit products below.
+stationary equation. For coil map, sampling or temporal basis changes,
+request the explicit products below.
 
 Spatial coupling invalidates independent voxel normalization. The
 stationarity and residual tests above therefore use global norms and
@@ -351,8 +351,8 @@ detached responses and leave `maps.grad` alone. After changing maps,
 refit before asking for the next local sensitivity. Use a detached
 solution, data, prior, directions and cotangent.
 
-Write `E(s) = T(maps * s)` for the spatial FFT followed by optional
-fixed real sampling. At `s = F(x)`, let `e = E(s) - y` and
+Write `E(s) = T(maps * s)` for the spatial FFT followed by an optional
+temporal basis and optional real sampling. At `s = F(x)`, let `e = E(s) - y` and
 `D(s) = T(dm * s)`. Differentiating both occurrences of E in the
 stationarity equation changes the response right hand side to
 
@@ -369,8 +369,8 @@ gm = -sum_contrasts(conj(J(v)) * T.H(e) + conj(s) * T.H(E(J(v))))
 ```
 
 This path requires full-precision shared maps on a 2-D or 3-D grid.
-It excludes rounded maps, sets of maps and temporal bases. For changes
-to sampling, use the additional products below. `test_map_response`
+It excludes rounded maps and multiple map sets. For changes to sampling
+or a temporal basis, use the additional products below. `test_map_response`
 checks full sampling and weighted contrast-specific masks against
 complex128 Newton refits. It checks
 every map cotangent against a dense mixed derivative of the independently
@@ -422,3 +422,44 @@ implementation applies U directly. `test_sampling_response` checks
 these sites, joint and separate perturbations, and four broadcast
 patterns against independent complex128 refits and dense derivatives.
 `test_sampling_volume` checks a 3D fit with a shared scalar weight.
+
+### Stationary fits with a trainable temporal basis
+
+For Cartesian SENSE with a dense `basis` of shape
+`(coefficients, frames)`, the signal model supplies one image per
+coefficient. The basis combines these into frames before sampling.
+Pass a detached `dbasis` matching the basis shape and dtype (float32
+or complex64). For example, with fixed maps and a fixed mask, use
+
+```python
+E = mr.Sense(maps, basis=basis, mask=mask)
+fit = mr.gauss_newton(model, E, data, x, lam=3.0, damping=0, iters=15)
+options = dict(encoding=E, solution=fit.detach(), lam=3.0)
+db = torch.randn_like(basis)
+dx = model.stationary_jvp(data, x, torch.zeros_like(data), dbasis=db, **options)
+gy, gx0, glam, gb = model.stationary_vjp(
+    data, x, torch.ones_like(fit), basis_cotangent=True, **options
+)
+torch.testing.assert_close(dx.sum(), (gb.conj() * db).real.sum(),
+                           rtol=5e-5, atol=5e-6)
+```
+
+Combine directions in one call. Requested cotangents follow the penalty
+in map, mask, basis order. Request a basis product when the basis requires
+gradients. The products read current weights and leave `basis.grad` alone.
+Refit after a weight update.
+
+Let U be the coil multiplication and spatial FFT, and P the optional
+sampling. The basis adds `D = P @ Mix(db.T) @ U` to the acquisition
+perturbation. The cotangent at coefficient k and frame f sums over
+coils and spatial positions.
+
+```text
+gb[k,f] = -sum(conj(U(J(v))[:,k]) * P.H(e)[:,f]
+               + conj(U(s)[:,k]) * P.H(E(J(v)))[:,f])
+```
+
+Take the real part for a real basis. `test_basis_response` checks isolated
+and joint changes against independent complex128 refits and each basis
+entry against a dense mixed derivative. One frame has a zero basis column
+and a nonzero residual, isolating the first term.
