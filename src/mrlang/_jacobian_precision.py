@@ -7,7 +7,7 @@ import torch
 
 from . import _composed, _loops, _native, _solvers
 from ._autograd import live, tracked
-from ._linop import LinearOperator, Mix, RealPart, as_given, refilled
+from ._linop import LinearOperator, Mix, RealPart, _Compose, as_given, refilled
 from ._nlop import NonlinearOperator
 from ._operator_precision import (
     PrecisionPlan,
@@ -48,6 +48,7 @@ class JacobianPlan:
     error_bound: float
     encoding: PrecisionPlan | None = None
     _encoding_back: _composed.Composed | None = None
+    _encoding_normal: _composed.Composed | None = None
 
     @property
     def retained_bytes(self):
@@ -86,6 +87,9 @@ class JacobianPlan:
 
     def normal(self, dx: torch.Tensor) -> torch.Tensor:
         """Apply the Gauss-Newton matrix of the planned derivative."""
+        if self._encoding_normal is not None:
+            _check(dx, self.ishape)
+            return self._pullback(self._encoding_normal(self._signal(dx)))
         y = self.jvp(dx)
         if self._encoding_back is not None:
             # Drop the encoded data before stacking the adjoint input.
@@ -197,7 +201,9 @@ def _linearization(model, x, encoding, max_normal_error):
     return jac, projection, stacked, encoding
 
 
-def _first_plan(stage, max_error, max_bytes, max_normal_error, uses):
+def _first_plan(
+    stage, max_error, max_bytes, max_normal_error, uses, pair_encoding=False
+):
     # Mix broadcasts over missing leading sample axes. Detect this on
     # the actual coefficients, not x: a model can vary even at a uniform
     # point. Compare bits to preserve signed zero and tiny components.
@@ -212,7 +218,16 @@ def _first_plan(stage, max_error, max_bytes, max_normal_error, uses):
 
     def bind(layout):
         prepared = [_stage(op, uses) for op in layout[2:] if op is not None]
-        plan = _bind(layout, max_error, max_bytes, max_normal_error, uses, prepared)
+        plan = _bind(
+            layout,
+            max_error,
+            max_bytes,
+            max_normal_error,
+            uses,
+            prepared,
+            None,
+            pair_encoding,
+        )
         return plan, layout, prepared
 
     if bits.ndim < w.ndim:
@@ -232,8 +247,32 @@ def _joint_bytes(reference, compact):
         if plan.encoding:
             yield plan.encoding.operator
             yield plan._encoding_back
+            if plan._encoding_normal is not None:
+                yield plan._encoding_normal
 
     return _retained(*passes(reference), *passes(compact))
+
+
+def _encoding_workspace(encoded, reverse, work, y, pair_encoding):
+    z = 8 * math.prod(encoded.operator.oshape)
+    split = y + z + max(encoded.workspace_bytes, 8 * reverse.work)
+    if not pair_encoding or split <= work:
+        return None, max(work, split)
+
+    # A solve only uses E* on contiguous caller data and E*E inside
+    # normals. The latter can avoid the intermediate coil stack.
+    op = encoded.operator.op
+    pair = _Compose([op.H, op], simple=True)
+    fused = _composed.composed(pair, torch.device("cpu"))
+    if isinstance(fused, str) or fused.called is None:
+        return None, split
+    peak = max(work, y + 8 * reverse.work, 2 * y + 8 * fused.work)
+    if (
+        peak >= split
+        or _retained(encoded.operator, reverse, fused) != encoded.retained_bytes
+    ):
+        return None, split
+    return fused, peak
 
 
 def _bind(
@@ -244,6 +283,7 @@ def _bind(
     uses=None,
     prepared=None,
     reference=None,
+    pair_encoding=False,
 ):
     jac, projection, stacked, encoding = stage
     image = 8 * math.prod(jac.ishape)
@@ -267,7 +307,11 @@ def _bind(
                 f"{storage} normal bound {bound:g} exceeds {max_normal_error:g}"
             )
             # All-full storage always has zero coefficient error.
-            z = 8 * math.prod(encoding.oshape) if encoding is not None else 0
+            z = (
+                8 * math.prod(encoding.oshape)
+                if encoding is not None and not pair_encoding
+                else 0
+            )
             minimum = sum(g.w.nbytes for g in groups) + max(image + 2 * y, 3 * y, y + z)
             over |= max_bytes is not None and minimum > max_bytes
             continue
@@ -280,7 +324,7 @@ def _bind(
         # result survives until the adjoint has consumed the doubled input.
         work = max(image + 2 * y + plan.workspace_bytes, 3 * y + 8 * back.work)
         retained = plan.retained_bytes
-        encoded = reverse = None
+        encoded = reverse = normal = None
         shape = jac.oshape
         if encoding is not None:
             encoded = plans[1]
@@ -299,13 +343,7 @@ def _bind(
             )
             retained += encoded.retained_bytes
             shape = encoded.operator.oshape
-            # Only the encoding passes keep z. The signal pullback
-            # starts after the encoded stack has been released.
-            z = 8 * math.prod(shape)
-            work = max(
-                work,
-                y + z + max(encoded.workspace_bytes, 8 * reverse.work),
-            )
+            normal, work = _encoding_workspace(encoded, reverse, work, y, pair_encoding)
         candidate = JacobianPlan(
             jac.ishape,
             shape,
@@ -317,6 +355,7 @@ def _bind(
             error,
             encoded,
             reverse,
+            normal,
         )
         needed = retained + work
         if reference is not None and max_bytes is not None:
@@ -381,7 +420,9 @@ def _step_plans(model, x, dy, encoding, max_error, max_normal_error, max_bytes):
         raise MemoryError("CG state exceeds max_bytes")
     # Both searches have the same reuse policy. Prepare each factor once
     # so unchanged coefficients and phase tables have one backing store.
-    reference, stage, prepared = _first_plan(stage, 0, cap, 0, None)
+    # A non-contiguous VJP input can require a full data copy.
+    pair_encoding = dy.is_contiguous() and not dy.is_conj() and not dy.is_neg()
+    reference, stage, prepared = _first_plan(stage, 0, cap, 0, None, pair_encoding)
     # The correction consumes its residual as CG's r. With six vectors
     # we can release the right side during correction and regenerate it.
     if max_error and (
@@ -391,7 +432,14 @@ def _step_plans(model, x, dy, encoding, max_error, max_normal_error, max_bytes):
             # The compact plan can use any bytes already charged to
             # reference weights. Check the actual union after binding.
             compact = _bind(
-                stage, max_error, cap, max_normal_error, None, prepared, reference
+                stage,
+                max_error,
+                cap,
+                max_normal_error,
+                None,
+                prepared,
+                reference,
+                pair_encoding,
             )
         except (MemoryError, _NoKernel):
             pass  # The reference alone already fits.
@@ -443,6 +491,8 @@ def jacobian_step(
     at most iters iterations. Raise if the relative normal residual exceeds
     tol. max_bytes covers retained plans, product workspace and solve vectors
     including the returned step. Excludes inputs, setup and library overhead.
+    Contiguous data can enable a lower-workspace encoding normal.
+    Its reduction order can differ from applying the two passes separately.
     A tight cap may require one extra reference VJP to restore the right
     side after correction. Keep all inputs fixed until the call returns.
     """

@@ -269,6 +269,26 @@ views by the base address of their live storage. If a candidate exceeds
 the joint budget, the search continues. A larger standalone candidate
 can share more storage with the reference.
 
+### Avoiding the intermediate coil stack
+
+The solve needs E* for the supplied data and E*E for normal products.
+With contiguous data, both the reference and the compact plan try
+generating E*E directly. This can process one coil at a time without
+materializing all encoded data. The solver uses this layout only when
+the generated passes share existing coefficient storage and lower the
+peak workspace. Each plan can independently fall back to separate
+passes. The standalone `plan_jacobian` still budgets for all products
+and allows arbitrary input strides.
+
+For signal size y and encoded size z in bytes, separate encoding
+passes reserve y + z plus the larger scratch requirement. The combined
+layout reserves y plus adjoint scratch for the right side, and 2y plus
+combined scratch for E*E. The maximum over these and the signal
+products determines workspace. A strided data input can require a
+contiguous copy of z bytes, so it keeps the separate passes. The
+combined product can change floating-point reduction order. The
+original-coefficient residual check still applies to every update.
+
 ### Reusing the correction residual
 
 The reference solve reserves six parameter vectors for b, the four
@@ -295,8 +315,9 @@ In the 3 × 5 example with λ = 1, `max_error=0.04` and `tol=2e-5`,
 the original residual ratio dropped from 0.00262 to 1.26e-5. The first
 update differs from the manual experiment because it uses the original
 right side. At revision a9688ff2 the mixed solve used 10,860 bytes.
-Releasing the encoded data earlier cuts workspace from 2,880 to 2,040
-bytes. Sharing the mask and phase tables saves another 360 bytes. The
+Releasing the encoded data earlier cut workspace from 2,880 to 2,040
+bytes. Generating E*E reduces it further to 1,440 bytes. Sharing the
+mask and phase tables saves another 360 bytes. The
 reference still uses 2,640 bytes for coefficients. The correction
 now reserves 3,360 bytes for vectors with b retained or 2,880 bytes
 when recomputing it. At b2e688ec the same mixed solve used 3,840 bytes
@@ -304,15 +325,14 @@ for vectors.
 
 | Byte cap | Additional compact coefficients | Total bytes | Relative residual |
 |---:|---|---:|---:|
-| 9,180 | Matrix and coil maps (1,140 bytes) | 9,180 | 1.26e-5 |
-| 8,700 | Matrix and coil maps (1,140 bytes) | 8,700 | 1.26e-5 |
-| 8,520 | Matrix (960 bytes) | 8,520 | 4.35e-6 |
-| 7,740 | Coil maps (180 bytes) | 7,740 | 7.37e-6 |
-| 7,739 | None, reference alone | 7,560 | 1.35e-6 |
+| 8,580 | Matrix and coil maps (1,140 bytes) | 8,580 | 1.26e-5 |
+| 8,100 | Matrix and coil maps (1,140 bytes) | 8,100 | 1.26e-5 |
+| 7,920 | Matrix (960 bytes) | 7,920 | 4.36e-6 |
+| 7,140 | Coil maps (180 bytes) | 7,140 | 7.35e-6 |
+| 7,139 | None, reference alone | 6,960 | 1.38e-6 |
 
-The reference path previously used 8,400 bytes. A cap below 7,560 bytes
-raises `MemoryError` on this fixture. The mixed path still spends more
-memory than reference execution. No speedup is assumed.
+A cap below 6,960 bytes raises `MemoryError` on this fixture. The mixed
+path still spends more memory than reference execution.
 
 ## Four-coil memory check
 
@@ -333,17 +353,21 @@ equation check after two compact updates.
 
 | Grid | Rate | Reference bytes | Mixed bytes | Six-vector mixed bytes | Independent mixed residual |
 |---|---|---:|---:|---:|---:|
-| 64 × 64 | Uniform | 2,130,112 | 2,294,048 | 2,195,744 | 2.63e-6 |
-| 64 × 64 | Varying | 2,916,352 | 3,473,408 | 3,375,104 | 3.56e-6 |
-| 128 × 128 | Uniform | 8,519,872 | 9,175,328 | 8,782,112 | 2.56e-6 |
-| 128 × 128 | Varying | 11,665,408 | 13,893,632 | 13,500,416 | 3.52e-6 |
+| 64 × 64 | Uniform | 1,573,056 | 1,736,992 | 1,638,688 | 2.63e-6 |
+| 64 × 64 | Varying | 2,359,296 | 2,916,352 | 2,818,048 | 3.56e-6 |
+| 128 × 128 | Uniform | 6,291,648 | 6,947,104 | 6,553,888 | 2.60e-6 |
+| 128 × 128 | Varying | 9,437,184 | 11,665,408 | 11,272,192 | 3.55e-6 |
 
-At revision f8dc3e1c, both 128 × 128 layouts at the uniform point
-used the byte counts shown for the varying rate. Sharing eliminates
-16,383 duplicate blocks of 192 bytes each for the reference and 96
-bytes each for the compact matrix. The six-vector premium falls from
-1,835,008 to 262,240 bytes. All but 96 bytes pay for compact coil maps.
-At a cap of 8,519,968 bytes, only the matrix uses lossy storage and the
-independent residual is 1.88e-7. The varying rate still needs dense
-matrices. At a cap of 11,927,552 bytes it keeps just the coil maps in
-lossy storage, with a residual of 2.45e-6.
+At 128 × 128, the combined encoding reduces workspace from 5,373,952
+bytes at c3e87ca9 to 3,145,728 bytes for both rates. The three signal
+buffers now determine the peak. With varying rates, the six-vector
+mixed solve falls from 12.875 to 10.75 MiB. The reference falls from
+11.125 to 9 MiB. The extra 1.75 MiB for compact coefficients is
+unchanged. At a 9,699,328-byte cap, only coil maps use lossy storage
+and the independent residual is 2.48e-6.
+
+At the uniform point, sharing eliminates 16,383 duplicate blocks of
+192 bytes each for the reference and 96 bytes each for the compact
+matrix. The six-vector premium is 262,240 bytes. All but 96 bytes pay
+for compact coil maps. At a cap of 6,291,744 bytes, only the matrix
+uses lossy storage and the independent residual is 2.08e-7.

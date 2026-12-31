@@ -74,6 +74,10 @@ def compare(n, *, varying=False):
             out.total_bytes != cap or out.state_bytes != 6 * x.nbytes
         ):
             raise RuntimeError("expected the six-vector plan at the specified budget")
+        # The generated encoding normal should fit inside the three
+        # signal buffers already needed for the unencoded pullback.
+        if out.workspace_bytes > 3 * times.numel() * n * n * x.element_size():
+            raise RuntimeError("expected no full coil stack during the solve")
         return out, dict(
             side=n,
             varying=varying,
