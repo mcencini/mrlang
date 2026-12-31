@@ -942,3 +942,118 @@ python -m bench.schedule_cpu_distribution --recheck --archive "$work/cpu-distrib
 
 Omit `--archive PATH` to replay the checked-in files. Run
 `python -m pytest -q bench/test_schedule_{cpu_distribution,cpu_coverage}.py`.
+
+## Worker waits and FFT buffer visits
+
+The [earlier comparison](#cpu-work-distribution-on-matched-graphs)
+matched transform graphs, planner traffic and launch count. It left
+open how the CPU executes the graph. The [new probe](../../bench/schedule_cpu_waits.py)
+checks the same pair selection on retained public SENSE normals.
+It separates waiting for an earlier coil to write a group of rows
+from the work the two schedules send through the FFT library.
+
+The four grids each use four and eight coils with continuous masks.
+Run four workers with affinity to either four or two logical CPUs.
+Each GCC and Clang build has two fresh processes per affinity and
+instrumentation setting. Reverse grid order and the order of control
+and probe processes for the second repeat. Randomize the two schedules
+within each block. Exclude one warm block and record three blocks of
+six applications for each schedule. Check the last result of every
+block against a separate complex128 Fourier calculation, including
+warmup. Check the retained plan and inputs too. The maximum relative
+infinity error was below 3.0e-7 across [128 observations](data/cpu-waits.jsonl).
+
+### What each schedule actually did
+
+These counts were stable in every measured instrumented block.
+FFT traffic is the logical buffer size at each CPU FFT call, charged
+once for input and once for output. One complex64 value takes eight
+bytes. Scratch is the sum of requests to `mrlang_take` from the lines
+library. It includes reused buffers. Neither counter measures DRAM
+traffic, cache misses, library-internal work or peak resident memory.
+
+| Grid | FFT calls per coil, coils / passes | FFT bytes per voxel per coil | Scratch bytes requested per voxel per coil |
+|---|---:|---:|---:|
+| 64 × 64 | 2 / 4 | 32 / 64 | 8 / 16 |
+| 96 × 128 | 2 / 4 | 32 / 64 | 8.5 / 16 |
+| 16 × 16 × 16 | 2 / 64 | 32 / 64 | 8 / 20 |
+| 12 × 32 × 32 | 2 / 88 | 32 / 64 | 8 / 24 |
+
+The coil schedule packs the transformed axes into a multidimensional
+FFT in each direction and runs a single outer work region. The pass
+schedule instead makes three outer regions per coil. On these 2D
+grids each of those regions ran just one callback. The 3D grids
+also split the transforms into many smaller calls. Matching the
+abstract pass count and modeled bytes missed this difference in
+lowering. A cost model should count the actual FFT batches, their
+extents and their work regions before ranking by graph traffic alone.
+
+### Timing sensitivity
+
+The control ratio is the median across 16 observations of the median
+pass block time divided by the median coil block time. The same
+calculation on the separately instrumented processes is shown for
+comparison. A win or loss requires a difference greater than 5%.
+Wait share is the median fraction of summed coil callback wall time
+between a first failed acquisition and return from the turn wait.
+It includes descheduling. Summed callback time can exceed elapsed time.
+The pass schedule made no turn checks.
+
+| CPUs available | Grid | Control ratio | Pass wins / losses | Probe ratio | Coil wait share |
+|---:|---|---:|---:|---:|---:|
+| 2 | 2D | 0.817 | 9 / 6 | 1.523 | 0% |
+| 2 | 3D | 2.376 | 0 / 16 | 2.444 | 0% |
+| 4 | 2D | 0.480 | 9 / 6 | 1.211 | 22.9% |
+| 4 | 3D | 3.342 | 4 / 11 | 4.173 | 21.2% |
+
+Zero median wait does not imply good utilization. On two CPUs the
+median summed coil callback time occupied only about 24% of four
+workers times outer region duration. That denominator also includes
+dispatch, idle workers and join time. It does not isolate a barrier.
+
+On four CPUs the first and reversed 2D control ratios were 0.130 and
+1.609. Even the 3D controls included four pass wins here. This measures
+warm standalone products, whereas #941 measured repeated complete
+solves. Host load changed during the experiment and the probes add
+overhead. The between-process timing differences cannot establish a
+causal effect of affinity or estimate the speedup from removing waits.
+Keep the production default. Next compare transform batching and work
+distribution independently with equivalent output ordering.
+
+### Reproduce the worker comparison
+
+```bash
+python -m bench.schedule_cpu_waits
+python -m pytest -q bench/test_schedule_cpu_{waits,distribution,coverage}.py
+```
+
+For a new Linux run use the [timer build procedure](#reproduce-the-timer-comparison)
+to prepare the two clean directories under `$work`. Use a matching
+runtime with a four-worker Torch FFT backend and logical CPUs 0–3
+available. The [probe builder](../../bench/schedule_cpu_waits_build.py)
+copies the runtime sources to a temporary directory, checks four
+insertion sites and wraps two calls at link time. It never replaces
+the production library. Run a single caller and read counters between
+synchronous operations. The probe has space for 128 distinct worker
+threads over the process lifetime. Its nested serial scopes are
+excluded from the outer callback totals.
+
+```bash
+set -e
+export CUDA_VISIBLE_DEVICES='' MRLANG_WISDOM=0 OMP_WAIT_POLICY=PASSIVE
+export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1
+for cxx in g++ clang++; do
+  python -m bench.schedule_cpu_waits_build "$work/probe-$cxx" --compiler "$cxx"
+done
+for tag in clang++:0:3 g++:0:1 g++:0:3 clang++:0:1 clang++:1:1 g++:1:3 g++:1:1 clang++:1:3; do
+  IFS=: read -r cxx rep last <<< "$tag"
+  order=("$cxx" "probe-$cxx")
+  if [[ $rep == 1 ]]; then order=("probe-$cxx" "$cxx"); fi
+  for build in "${order[@]}"; do
+    MRLANG_KERNELS="$work/$build" taskset -c "0-$last" python -m bench.schedule_cpu_waits \
+      --compiler "$cxx" --repeat "$rep" > "$work/profile-$build-$tag.jsonl"
+  done
+done
+cat "$work"/profile-*.jsonl > "$work/cpu-waits.jsonl"
+python -m bench.schedule_cpu_waits --archive "$work/cpu-waits.jsonl"
+```
