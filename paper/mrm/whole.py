@@ -618,6 +618,10 @@ def run(args) -> None:
         pathlib.Path(f"{ref}.inputs").unlink()
 
 
+#: Where the renderer has no room for more.
+SHORT = dict(zip(STAGES, ("PyTorch", "Encoding", "Kernels", "Whole"), strict=True))
+
+
 def rows_of(folder) -> dict:
     out = {}
     for case in TITLES:
@@ -631,14 +635,14 @@ def rows_of(folder) -> dict:
 
 
 def panels(args) -> None:
-    """A table of all rows, and for each case a panel of bars."""
+    """A table of all rows, and one case as the renderer's panel 2B."""
     found, out = rows_of(args.dir), {}
     for case, rows in found.items():
         first = next(iter(rows.values()))
         said = first["configuration"]
         time_, memory = [], []
         for stage, r in rows.items():
-            bar = {"label": LABELS[stage], "status": r["status"]}
+            bar = {"label": SHORT[stage], "status": r["status"]}
             bar["family"] = "reference" if stage == "pytorch" else "MRLang"
             if r["status"] != "ok":
                 bar["reason"] = r["reason"]
@@ -662,9 +666,10 @@ def panels(args) -> None:
                 {"label": "Working memory", "unit": "MiB", "values": memory},
             ],
         }
+    out = {"2B": out[args.shown]}  # the others are in the table
     text = json.dumps({"schemaVersion": 1, "panels": out}, indent=1)
     (args.dir / "whole-panels.json").write_text(text + "\n")
-    print("| Case | " + " | ".join(LABELS.values()) + " |\n|---" * 1 + "|---" * 4 + "|")
+    print("| Case | " + " | ".join(LABELS.values()) + " |\n" + "|---" * 5 + "|")
     for case, rows in found.items():
         cells = [
             (
@@ -688,6 +693,7 @@ def main() -> None:
     parser.add_argument("--threads", type=int, default=os.cpu_count())
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--lock", help="a file to hold while a process uses the card")
+    parser.add_argument("--shown", choices=TITLES, default="planes", help="in 2B")
     parser.add_argument("--case")
     parser.add_argument("--stage")
     parser.add_argument("--what")
