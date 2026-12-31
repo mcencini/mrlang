@@ -428,6 +428,10 @@ bool lengths(const Problem &p, Card &q) {
 
 extern "C" {
 
+__attribute__((visibility("default"))) int mrlang_cuda_real_bind(const mrlang::RealFactor *terms, int count, int *slots) {
+  return mrlang::bind_real(terms, count, slots, MAX_FILTERS);
+}
+
 /// y = filters x, where `from` and `to` may be the same.  `tables`: exp(-2 pi i k / P) for
 /// the lengths of z and y and for half of x, and the cosine and sine of 2 pi k / n of x;
 /// those of an axis that is not transformed are not read.
@@ -450,27 +454,34 @@ mrlang_cuda_real_filter(const void *problem, const void *from, void *to, const v
   const float *const in = static_cast<const float *>(from);
   float *const out = static_cast<float *>(to);
   cplx *const data = static_cast<cplx *>(to);
-  if (p.axes == 1) {
-    for (int i = 0; i < p.filters; ++i) {
-      // Weights between two filters are the end of the first.
+  using mrlang::Sweep;
+  mrlang::real_sweeps(p.axes, p.filters, 1, [&](mrlang::RealSweep pass) {
+    const int i = pass.index;
+    switch (pass.kind) {
+    case Sweep::Local:
+      // Weights between filters belong to the preceding inverse.
       if (i)
         q.p.weights[i].data = nullptr;
       rows<ALONE>(q, i, i ? out : in, out, stream);
-    }
-  } else {
-    rows<START>(q, 0, in, out, stream);
-    for (int i = 0; i < p.filters; ++i) {
-      if (p.axes > 2)
-        columns(q, false, data, stream);
+      break;
+    case Sweep::Enter:
+      rows<START>(q, i, in, out, stream);
+      break;
+    case Sweep::Forward:
+    case Sweep::Inverse:
+      columns(q, pass.kind == Sweep::Inverse, data, stream);
+      break;
+    case Sweep::Spectral:
       across(q, i, data, stream);
-      if (p.axes > 2)
-        columns(q, true, data, stream);
-      if (i + 1 < p.filters)
-        rows<BETWEEN>(q, i + 1, out, out, stream);
-      else
-        rows<END>(q, i + 1, out, out, stream);
+      break;
+    case Sweep::Cross:
+      rows<BETWEEN>(q, i, out, out, stream);
+      break;
+    case Sweep::Leave:
+      rows<END>(q, i, out, out, stream);
+      break;
     }
-  }
+  });
   return cudaGetLastError() == cudaSuccess ? 0 : 2;
 }
 
