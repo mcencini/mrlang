@@ -82,3 +82,29 @@ def test_framed_image_keeps_exact_pass(monkeypatch, real):
     assert torch.all(jac._factors()[0].weights == 1)
     torch.testing.assert_close(y, model._evaluate(x), rtol=0, atol=0)
     torch.testing.assert_close(jac(x), model.linearize(x)(x), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("storage", [None, torch.complex64, torch.bfloat16])
+def test_coil_rewrites_keep_storage_contract(monkeypatch, storage):
+    from types import SimpleNamespace
+
+    from mrlang import _beside, _coils, _grappa
+
+    monkeypatch.delenv("MRLANG_HALVES", raising=False)
+    g = torch.Generator().manual_seed(976)
+    maps = torch.randn(3, 5, 7, dtype=torch.complex64, generator=g)
+    coils = mr.Coils(maps, (5, 7), storage=storage)
+    shared = _beside._shared(coils, 2, 2)
+    more = _beside._more(shared, 3, 2)
+    for op in (shared, more):
+        assert op._asked == (storage == torch.complex64)
+        assert op.pairs == (storage == torch.bfloat16)
+        torch.testing.assert_close(
+            _coils.maps_of(op)[:, 0], _coils.maps_of(coils), rtol=0, atol=0
+        )
+    w = torch.randn(1, 3, 3, 3, 3, dtype=torch.complex64, generator=g)
+    merged = _grappa._with_kernels(SimpleNamespace(edges="wrap", kernels=w), coils, w)
+    assert merged._asked == (storage == torch.complex64)
+    assert not merged.pairs
+    ref = _grappa.combined(_coils.maps_of(coils)[:, None], w)[:, 0]
+    torch.testing.assert_close(_coils.maps_of(merged), ref, rtol=0, atol=0)
