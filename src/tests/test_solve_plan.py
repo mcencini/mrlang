@@ -170,3 +170,108 @@ def test_circulant_setup_without_krylov(monkeypatch):
     out = plan.pin().solve()
     assert out.preconditioner == "circulant"
     torch.testing.assert_close(out.x.cdouble(), ref, rtol=1e-4, atol=2e-4)
+
+
+def test_pinned_derivative_cannot_retile():
+    a, b, _, _ = weighted_grid("real", inverse=False)
+    p = mr.LeastSquares(a, b.requires_grad_(), 4)
+    plan = mr.plan_solve(p, memory="24KiB", implicit=True)
+    assert "Cartesian aliases" in plan.facts.separation
+    out = plan.pin().solve()
+    with (
+        mr.memory(budget=out.peak_planned_bytes - 1),
+        pytest.raises(MemoryError, match="partition"),
+    ):
+        torch.autograd.grad(out.x.abs().sum(), b)
+
+
+def test_local_guard_respects_pins_and_panel_limit(monkeypatch):
+    weights = torch.eye(3).unsqueeze(-1).repeat(1, 1, 64)
+    task = mr.LeastSquares(
+        mr.Mix(weights, (3, 64)), torch.ones(3, 64, dtype=torch.complex64), 0.05
+    )
+    seen = []
+    run = _least_squares._normal_solve
+
+    def trace(*args, **kwargs):
+        seen.append(kwargs.get("single"))
+        return run(*args, **kwargs)
+
+    monkeypatch.setattr(_least_squares, "_normal_solve", trace)
+    plan = mr.plan_solve(task)
+    assert plan.recommendation.precision == "double" and not seen
+    assert "image error risk" in plan.recommendation.refusals[0]
+    assert plan.solve().precision == "double" and seen == [False]
+    one = plan.override(precision="single", method="direct", optimize="memory")
+    assert one.recommendation.precision == "single"
+    assert (
+        plan.override(
+            memory=one.recommendation.peak_planned_bytes
+        ).recommendation.precision
+        == "single"
+    )
+    try:
+        one.solve()
+    except FloatingPointError:
+        pass
+    assert seen == [False, True]
+
+
+@pytest.mark.parametrize("aliases", [True, False])
+def test_explicit_partition(aliases):
+    from test_problem_packed import problem as packed
+
+    if aliases:
+        a, b, _, _ = weighted_grid("real", inverse=False)
+    else:
+        _, a, b = packed()
+    p = mr.LeastSquares(a, b, 4)
+    plan = mr.plan_solve(p, implicit=True, method="direct", tile=3)
+    assert plan.recommendation.tile == 3
+    x = plan.pin().solve(b.requires_grad_())
+    assert x.tile == 3
+    (g,) = torch.autograd.grad(x.x.abs().square().sum(), b)
+    assert torch.isfinite(g).all()
+    assert plan.override(tile=2).pin().solve().tile == 2
+    for changes in (
+        dict(tile=True),
+        dict(tile=1025),
+        dict(method="cg"),
+        dict(optimize="memory"),
+    ):
+        with pytest.raises(ValueError, match="tile"):
+            plan.override(**changes)
+    with pytest.raises(MemoryError):
+        plan.override(memory=1)
+
+
+@pytest.mark.parametrize("strength", [0.2, 0.985, 1.0])
+def test_square_phase_feedback_stays_explicit(strength):
+    # Circular shift feedback. Singular at unit strength with incompatible DC.
+    n = 32
+    phase = torch.arange(n, dtype=torch.float64) * (2 * torch.pi / n)
+    spectrum = (1 - strength * torch.exp(1j * phase)).cfloat().expand(n, n).contiguous()
+    fft = mr.FFT((n, n), (0, 1), centred=False)
+    a = fft.H @ mr.Diagonal(spectrum) @ fft
+    data = torch.randn(
+        (n, n), dtype=torch.complex64, generator=torch.Generator().manual_seed(259)
+    )
+    data.add_(1)
+    with pytest.raises(TypeError):
+        mr.plan_solve(a)
+    out = mr.gmres(a, data, restart=8, iters=64, tol=1e-5)
+    rhs = torch.fft.fft2(data.cdouble(), norm="ortho")
+    error = (
+        spectrum * torch.fft.fft2(out.x.cdouble(), norm="ortho") - rhs
+    ).norm() / rhs.norm()
+    assert out.converged == bool(error <= 1e-5)
+    if strength < 1:
+        ref = torch.fft.ifft2(rhs / spectrum, norm="ortho")
+        if strength == 0.2:
+            assert out.converged
+            torch.testing.assert_close(out.x.cdouble(), ref, rtol=5e-5, atol=5e-5)
+        else:
+            assert not out.converged and out.status == "iteration_limit"
+            assert (out.x.cdouble() - ref).norm() > 1e-3 * ref.norm()
+    else:
+        assert not out.converged and error >= 0.5

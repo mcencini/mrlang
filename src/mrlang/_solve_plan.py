@@ -26,6 +26,7 @@ class ProblemFacts:
     spectral_floor: float
     # A shift bounds the spectrum from below but cannot certify a condition number.
     condition_number: float | None = None
+    separation: str | None = None
 
 
 @dataclass(frozen=True)
@@ -39,6 +40,7 @@ class SolveOptions:
     check: int = 5
     implicit: bool = False
     precond: str | None = None
+    tile: int | None = None
 
 
 @dataclass(frozen=True)
@@ -208,8 +210,7 @@ class ProblemPlan:
         )
         # Automatic Cartesian plans may have a single primal and a
         # separate double adjoint. Pin the primal without a wider retry.
-        alias = opts.implicit and opts.precision == "single"
-        result = _dispatch(problem, alias_primal_pin=alias, **asdict(opts))
+        result = _dispatch(problem, locked=True, **asdict(opts))
         _check(
             expected,
             result,
@@ -259,9 +260,12 @@ def plan_solve(problem, **options) -> ProblemPlan:
     """
     settings = SolveOptions(**options)
     proposal = _recommend(problem, settings)
+    facts = _facts(problem, settings.implicit)
+    if proposal.method == "direct":
+        facts = replace(facts, separation=proposal.reason)
     return ProblemPlan(
         problem,
-        _facts(problem, settings.implicit),
+        facts,
         settings,
         proposal,
         False,

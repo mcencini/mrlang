@@ -34,8 +34,20 @@ class Recycling(NamedTuple):
     projected_residual: float
 
 
+class _Proposal(NamedTuple):
+    method: str
+    reason: str
+    state_bytes: int = 0
+    preconditioner: str | None = None
+
+
 class Decision(NamedTuple):
-    result: ls.LeastSquaresResult | _poisson.PoissonResult | _screened.ScreenedResult
+    result: (
+        ls.LeastSquaresResult
+        | _poisson.PoissonResult
+        | _screened.ScreenedResult
+        | _Proposal
+    )
     precision: str | None
     peak_gram_bytes: int
     refusals: tuple[str, ...]
@@ -58,7 +70,6 @@ class _Policy:
     tol: float
     iters: int
     check: int
-    preview: bool = False
     minimal: bool = False
     implicit: bool = False
     trainable: bool = False
@@ -66,6 +77,9 @@ class _Policy:
     require_jacobi: bool = False
     split: str | None = None
     circulant: bool = False
+    preview: bool = False
+    locked: bool = False
+    tile: int | None = None
 
     @property
     def direct(self):
@@ -130,6 +144,7 @@ def solve(
     check: int = 5,
     implicit: bool = False,
     precond: str | None = None,
+    tile: int | None = None,
 ) -> Decision:
     """Solve a LeastSquares, PeriodicPoisson or ScreenedPoisson problem on CPU.
 
@@ -174,6 +189,11 @@ def solve(
     Plan both directions under the same budget.
     Alias and Mix adjoints use double precision and report .adjoint_tile.
 
+    With method="direct", tile pins the exact panel size for Mix
+    and Cartesian primal solves. Mix reuses the panel on replay.
+    Cartesian adjoints have their own double-precision partition.
+    Use plan_solve(...).pin() to lock both layouts.
+
     Inspect .result for method and residuals, .precision and .tile for
     direct factors, .preconditioner for the applied scaling,
     .peak_planned_bytes for the largest modeled attempt
@@ -190,14 +210,8 @@ def solve(
         check=check,
         implicit=implicit,
         precond=precond,
+        tile=tile,
     )
-
-
-class _Proposal(NamedTuple):
-    method: str
-    reason: str
-    state_bytes: int = 0
-    preconditioner: str | None = None
 
 
 def _dispatch(
@@ -212,9 +226,17 @@ def _dispatch(
     check: int = 5,
     implicit: bool = False,
     precond: str | None = None,
+    tile: int | None = None,
     preview: bool = False,
-    alias_primal_pin: bool = False,
+    locked: bool = False,
 ) -> Decision:
+    if tile is not None:
+        if not isinstance(tile, int) or isinstance(tile, bool) or not 1 <= tile <= 1024:
+            raise ValueError("tile must be an integer from 1 to 1024")
+        if method != "direct" or not isinstance(problem, LeastSquares):
+            raise ValueError("tile requires a direct least-squares method")
+        if optimize == "memory" and tile != 1:
+            raise ValueError("minimum workspace requires tile=1")
     if isinstance(problem, _screened.ScreenedPoisson):
         ls._settings(0, accuracy, iters, check, None, False, False)
         if (
@@ -283,7 +305,7 @@ def _dispatch(
         raise ValueError("expected auto, single or double")
     if method not in ("auto", "direct") and precision != "auto":
         raise ValueError("factor precision requires a direct solve")
-    if implicit and precision == "single" and not alias_primal_pin:
+    if implicit and precision == "single" and not locked:
         raise ValueError("the direct adjoint requires double factor precision")
     if precond is not None:
         if not isinstance(precond, str) or precond not in (
@@ -313,6 +335,8 @@ def _dispatch(
         iters,
         check,
         preview=preview,
+        locked=locked,
+        tile=tile,
         minimal=optimize == "memory",
         jacobi=precond in ("auto", "jacobi"),
         split=precond if precond in ("field_split", "schur") else None,
@@ -333,7 +357,7 @@ def _dispatch(
     return _run(a, b, policy=policy, memory=memory)
 
 
-def _run(a, b, *, policy, memory, replay_cap=None):
+def _run(a, b, *, policy, memory, replay_cap=None, replay_floor=0):
     weights = ls._validate(a, b, policy.implicit)
     limit = _budget(memory)
     with _stream.memory(budget=limit, device="cpu"):
@@ -342,6 +366,8 @@ def _run(a, b, *, policy, memory, replay_cap=None):
             # A surrounding reservation may disappear before backward.
             # Keep the original solver limit and respect any tighter one.
             cap = min(cap, replay_cap)
+            if cap < replay_floor:
+                raise MemoryError("pinned derivative partition no longer fits")
         decision = _choose(a, b.detach(), policy, cap, replay=replay_cap is not None)
     if policy.implicit and tracked(b) and not policy.preview:
         replay = partial(
@@ -349,6 +375,9 @@ def _run(a, b, *, policy, memory, replay_cap=None):
             policy=replace(policy, method=decision.result.method),
             memory=limit,
             replay_cap=cap,
+            replay_floor=(
+                replay_floor or decision.peak_planned_bytes if policy.locked else 0
+            ),
         )
         x = ls._DataSolution.apply(b, decision.x, a, replay, *weights)
         decision = decision._replace(result=decision.result._replace(x=x))
@@ -470,16 +499,51 @@ def _mix(a, b, policy, cap, dual, reduction):
         if cap < state + panel:
             refusals.append(f"{kind} Mix needs at least {state + panel} bytes")
             continue
+        # The single-factor image check in runtime/small.h compares
+        # residual / ||x|| with shift * tol / (1 + tol). For many
+        # independent matrices, sample the first block before paying
+        # for a likely retry. A column power is a lower bound on
+        # ||M.H M||, not an error bound or a condition estimate.
+        wider = 8 * rows * cols + 16 * cols**2
+        if (
+            single
+            and policy.precision == "auto"
+            and not matrix.packed
+            and matrices >= 32
+            and cap >= state + panel + wider
+        ):
+            first = compact[(slice(None), slice(None)) + (0,) * (compact.ndim - 2)]
+            power = (
+                torch.linalg.vector_norm(
+                    first,
+                    dim=0,
+                    dtype=(torch.complex128 if first.is_complex() else torch.float64),
+                )
+                .amax()
+                .square()
+            )
+            target = policy.damp**2 * policy.tol / (1 + policy.tol)
+            if float(power) * torch.finfo(torch.float32).eps > target:
+                refusals.append("single Mix: first block suggests image error risk")
+                continue
         # First pay for one vector per matrix. Once all factors fit,
         # additional right sides need only their own vector workspace.
         room = cap - state
         limit = 1 if policy.minimal else min(1024, sites)
+        if policy.tile is not None:
+            if policy.tile > sites or (
+                policy.tile > matrices and policy.tile % matrices
+            ):
+                raise ValueError("tile does not partition the Mix right sides")
+            limit = policy.tile
         blocks = min(matrices, room // panel, limit)
         tile = blocks
         if blocks == matrices:
             # One column at every position is processed together.
             columns = (room - blocks * matrix_bytes) // (blocks * vector_bytes)
             tile *= min(columns, limit // blocks)
+        if policy.tile is not None and policy.tile != tile:
+            raise MemoryError("requested Mix tile exceeds workspace")
         extra = blocks * matrix_bytes + tile * vector_bytes
         peak = max(peak, blocks * cols**2 * factor)
         planned = max(planned, state + extra)
@@ -553,6 +617,8 @@ def _choose(a, b, policy, cap, *, replay):
             reduction = ls._reduction(a, None, packed=True)
             if reduction is not None and isinstance(reduction[1], ls._MixReduction):
                 return _mix(a, b, policy, cap, *reduction)
+        if policy.tile is not None:
+            raise ValueError("tile requires Cartesian aliases or local Mix blocks")
         if policy.precision == "auto":
             pointwise = _pointwise(a, b, policy, cap, replay)
             if pointwise is not None:
@@ -820,6 +886,12 @@ def _aliases(
                 tile = min(tile, (budget - base) // panel)
                 if policy.minimal:
                     tile = 1
+            if policy.tile is not None:
+                if policy.tile > sites // grid.count:
+                    raise ValueError("tile exceeds the Cartesian alias count")
+                if policy.tile > tile:
+                    raise MemoryError("requested Cartesian tile exceeds workspace")
+                tile = policy.tile
             if max_gram_bytes is not None:
                 tile = min(tile, max_gram_bytes // per_site)
             if not tile:
