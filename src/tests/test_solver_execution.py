@@ -147,8 +147,8 @@ def test_no_implicit_or_automatic_substitute_for_finite_trace(method):
         run(torch.autograd.forward_ad.make_dual(zero, b.detach()), True)
 
 
-# CG: its product, and the encoding and its adjoint for the measure on either side, which
-# are not held in between.
+# CG: its product, and the encoding and its adjoint for the measure on either side,
+# which are not held in between.
 @pytest.mark.parametrize("method,programs", [("lsmr", 2), ("lsqr", 2), ("cg", 5)])
 def test_programs_and_memory_per_solve(method, programs, monkeypatch):
     from mrlang import _native
