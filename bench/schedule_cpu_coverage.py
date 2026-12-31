@@ -1,7 +1,7 @@
 """Audit a small CPU development space with fresh trials and separate evaluations.
 
 Run in a dedicated process with MRLANG_WISDOM=0. Only the CPU timing switch
-and a transparent observer on _in_turns are patched during planning.
+is patched. The planner records the actual shortlist and finalists.
 """
 
 import argparse
@@ -100,27 +100,24 @@ def observe(op, device):
 
     if _wisdom.on():
         raise ValueError("set MRLANG_WISDOM=0 before starting")
-    turns = _choices._in_turns
-    seen = []
-
-    def observe_turns(ways, close, *args, **kwargs):
-        shortlist = list(close)
-        took, timed = turns(ways, close, *args, **kwargs)
-        seen.append((shortlist, dict(took), list(timed)))
-        return took, timed
-
-    with (
-        patch.object(_choices, "tries", return_value=True),
-        patch.object(_choices, "_in_turns", observe_turns),
-    ):
+    with patch.object(_choices, "tries", return_value=True):
         row = _composed.told(op, device)
-    matches = [(s, f) for s, t, f in seen if t == row["trial_ms"]]
-    if len(matches) != 1:
-        raise ValueError("expected one matching live pass trial")
-    shortlist, final = matches[0]
-    if row["selected"] not in final or not set(final) <= row["trial_ms"].keys():
-        raise ValueError("unexpected finalists")
-    return dict(row, shortlist=shortlist), final
+    if not row.get("finalists"):
+        raise ValueError("expected ordered finalists from a live pass trial")
+    return row, row["finalists"]
+
+
+def losses(row, evaluation):
+    """Also preserve #915's selected vs best screened comparison on new traces."""
+    native = decision(row, evaluation)
+    times = native["median_ms"]
+    best_timed = min(times[n] for n in row["trial_ms"])
+    native["combined_selection_loss"] = (
+        times[row["selected"]] / best_timed - 1
+        if native["selection_loss"] is not None
+        else None
+    )
+    return native
 
 
 def run(shape, seed, width=3):
@@ -180,13 +177,9 @@ def run(shape, seed, width=3):
             "decision": "forced",
         }:
             raise RuntimeError("forced choice changed")
-    native = decision(row, evaluation)
-    # The legacy trace combines screening and the final pick when the
-    # preliminary times are unavailable. Keep its meaning unambiguous.
-    native["combined_selection_loss"] = native.pop("selection_loss")
+    native = losses(row, evaluation)
     times = native["median_ms"]
     best_final = min(times[n] for n in final)
-    best_timed = min(times[n] for n in row["trial_ms"])
     return dict(
         shape=shape,
         seed=seed,
@@ -203,7 +196,7 @@ def run(shape, seed, width=3):
         errors=errors,
         native=native,
         observed_finalists=final,
-        screening_loss=best_final / best_timed - 1,
+        screening_loss=native["screening_loss"],
         final_choice_loss=times[row["selected"]] / best_final - 1,
         trial_ms=trial,
         budgets=[

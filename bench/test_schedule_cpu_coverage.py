@@ -88,3 +88,27 @@ def test_ties_and_disjoint_rounds():
     rows[0]["work_bytes"] = None
     with pytest.raises(ValueError, match="unknown"):
         bounded(rows, "A", trial, evaluation, **opts)
+
+
+def test_screening_is_included_in_combined_loss():
+    from bench.schedule_cpu_coverage import losses
+
+    row = dict(
+        case="cpu",
+        level="plan",
+        parent="passes",
+        candidates=[dict(name=n, state="eligible") for n in "ABC"],
+        selected="C",
+        decision="trial",
+        shortlist=["A", "B", "C"],
+        preliminary_ms=dict(A=4, B=2, C=1),
+        trial_ms=dict(A=4, B=2, C=1),
+        finalists=["C", "B"],
+    )
+    evaluation = dict(A=[1], B=[2], C=[3])
+    actual = losses(row, evaluation)
+    assert actual["screening_loss"] == 1
+    assert actual["selection_loss"] == 0.5
+    assert actual["combined_selection_loss"] == 2
+    memory = losses(dict(row, decision="memory"), evaluation)
+    assert memory["selection_loss"] is memory["combined_selection_loss"] is None
