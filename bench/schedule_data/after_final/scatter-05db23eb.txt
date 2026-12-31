@@ -1,0 +1,167 @@
+candidate 05db23eb8ea922a9d987fb9449d37913c1c1c226
+Script: scatter.py with in_double.py, 100 calls, development recipe of case 55.
+
+c00-55: size 192, 4 coils, (3072, 384) samples
+  way taken: Coils.H @ NUFFT.H @ NUFFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel
+      1. Coils.H @ NUFFT.H @ NUFFT @ Coils: (192, 192, 192) -> (192, 192, 192)  [one kernel around the spreading of the samples, the samples of one coil between]
+      memory: 4 slab(s) of 1 along the leading axis of 4 (a smaller working set is as fast as the whole operator), 1 stream(s); about 108.0 MiB of working memory, budget 34.98 GiB (43.80 GiB free, a headroom of 20% is left)
+  reference in double precision made in 0 s
+  16 by hand, to the 1st by hand             min 1.091e-06  median 1.231e-06  95% 1.374e-06  max 1.591e-06  above 2e-6: 0 of 15, bit for bit equal: 0
+  16 by hand, to their mean                  min 6.915e-07  median 8.745e-07  95% 1.042e-06  max 1.117e-06  above 2e-6: 0 of 16, bit for bit equal: 0
+  16 by hand, to double precision            min 1.391e-06  median 1.521e-06  95% 1.611e-06  max 1.642e-06  above 2e-6: 0 of 16, bit for bit equal: 0
+  mean of the 16 by hand to double precision 1.212e-06
+  ordinary call to one call by hand          min 1.014e-06  median 1.267e-06  95% 1.501e-06  max 1.739e-06  above 2e-6: 0 of 100, bit for bit equal: 0
+  ordinary call to the mean of 16 by hand    min 7.364e-07  median 9.465e-07  95% 1.198e-06  max 1.293e-06  above 2e-6: 0 of 100, bit for bit equal: 0
+  ordinary call to double precision          min 1.320e-06  median 1.484e-06  95% 1.703e-06  max 1.805e-06  above 2e-6: 0 of 100, bit for bit equal: 0
+  N, the ordinary call, to the first         min 1.019e-06  median 1.194e-06  95% 1.397e-06  max 1.529e-06  above 2e-6: 0 of 99, bit for bit equal: 0
+  N, the ordinary call, to the one before    min 1.021e-06  median 1.322e-06  95% 1.611e-06  max 2.118e-06  above 2e-6: 1 of 99, bit for bit equal: 0
+  N, the ordinary call: rms distance of a call to the mean of all 9.339e-07, first call to the mean 7.567e-07
+  pair: central 4^3 of k-space holds 0.0000 of the energy of the difference (9.0e-06 of the volume)
+  pair: central 8^3 of k-space holds 0.0001 of the energy of the difference (7.2e-05 of the volume)
+  pair: central 16^3 of k-space holds 0.0007 of the energy of the difference (5.8e-04 of the volume)
+  pair: central 32^3 of k-space holds 0.0046 of the energy of the difference (4.6e-03 of the volume)
+  pair: largest value in the image: 7.693e-04 at [191, 0, 3]
+  pair: largest value in the k-space, centre at n/2: 3.632e-05 at [99, 110, 130]
+  pair: relative distance 1.330e-06, largest / rms in the image 80.9
+  NUFFT alone (A), to the first              min 0.000e+00  median 0.000e+00  95% 0.000e+00  max 0.000e+00  above 2e-6: 0 of 99, bit for bit equal: 99
+  NUFFT alone (A), to the one before         min 0.000e+00  median 0.000e+00  95% 0.000e+00  max 0.000e+00  above 2e-6: 0 of 99, bit for bit equal: 99
+  NUFFT alone (A): rms distance of a call to the mean of all 4.856e-08, first call to the mean 0.000e+00
+  NUFFT^H alone (A.H), fixed samples, to the first min 1.057e-06  median 1.303e-06  95% 1.484e-06  max 1.584e-06  above 2e-6: 0 of 99, bit for bit equal: 0
+  NUFFT^H alone (A.H), fixed samples, to the one before min 1.020e-06  median 1.286e-06  95% 1.586e-06  max 1.808e-06  above 2e-6: 0 of 99, bit for bit equal: 0
+  NUFFT^H alone (A.H), fixed samples: rms distance of a call to the mean of all 9.304e-07, first call to the mean 9.241e-07
+  NUFFT^H of coil 0 without maps, two calls: 1.116e-06 apart
+    kernel undone: central 2^3 of k-space holds 0.2032 of the energy (1.1e-06 of the volume)
+    kernel undone: central 4^3 of k-space holds 0.3766 of the energy (9.0e-06 of the volume)
+    kernel undone: central 8^3 of k-space holds 0.4045 of the energy (7.2e-05 of the volume)
+    kernel undone: central 16^3 of k-space holds 0.4186 of the energy (5.8e-04 of the volume)
+    kernel undone: central 32^3 of k-space holds 0.4334 of the energy (4.6e-03 of the volume)
+    kernel undone: largest value in k-space (centre 96) at [96, 95, 96], 0.1104 of the energy
+  8 s
+
+c10-55: size 256, 4 coils, (4096, 512) samples
+  way taken: Coils.H @ NUFFT.H @ NUFFT @ Coils: (256, 256, 256) -> (256, 256, 256) on cuda: 1 fused kernel
+      1. Coils.H @ NUFFT.H @ NUFFT @ Coils: (256, 256, 256) -> (256, 256, 256)  [one kernel around the spreading of the samples, the samples of one coil between]
+      memory: 4 slab(s) of 1 along the leading axis of 4 (a smaller working set is as fast as the whole operator), 1 stream(s); about 256.0 MiB of working memory, budget 34.43 GiB (43.25 GiB free, a headroom of 20% is left)
+  reference in double precision made in 0 s
+  16 by hand, to the 1st by hand             min 1.126e-06  median 1.457e-06  95% 1.668e-06  max 1.673e-06  above 2e-6: 0 of 15, bit for bit equal: 0
+  16 by hand, to their mean                  min 7.324e-07  median 8.113e-07  95% 9.922e-07  max 1.085e-06  above 2e-6: 0 of 16, bit for bit equal: 0
+  16 by hand, to double precision            min 1.214e-06  median 1.329e-06  95% 1.506e-06  max 1.540e-06  above 2e-6: 0 of 16, bit for bit equal: 0
+  mean of the 16 by hand to double precision 1.058e-06
+  ordinary call to one call by hand          min 1.063e-06  median 1.345e-06  95% 1.682e-06  max 1.907e-06  above 2e-6: 0 of 100, bit for bit equal: 0
+  ordinary call to the mean of 16 by hand    min 7.646e-07  median 9.156e-07  95% 1.142e-06  max 1.241e-06  above 2e-6: 0 of 100, bit for bit equal: 0
+  ordinary call to double precision          min 1.195e-06  median 1.398e-06  95% 1.562e-06  max 1.673e-06  above 2e-6: 0 of 100, bit for bit equal: 0
+  N, the ordinary call, to the first         min 9.806e-07  median 1.216e-06  95% 1.536e-06  max 1.815e-06  above 2e-6: 0 of 99, bit for bit equal: 0
+  N, the ordinary call, to the one before    min 9.177e-07  median 1.227e-06  95% 1.592e-06  max 1.893e-06  above 2e-6: 0 of 99, bit for bit equal: 0
+  N, the ordinary call: rms distance of a call to the mean of all 9.005e-07, first call to the mean 8.603e-07
+  pair: central 4^3 of k-space holds 0.0000 of the energy of the difference (3.8e-06 of the volume)
+  pair: central 8^3 of k-space holds 0.0000 of the energy of the difference (3.1e-05 of the volume)
+  pair: central 16^3 of k-space holds 0.0002 of the energy of the difference (2.4e-04 of the volume)
+  pair: central 32^3 of k-space holds 0.0018 of the energy of the difference (2.0e-03 of the volume)
+  pair: largest value in the image: 4.199e-04 at [0, 255, 250]
+  pair: largest value in the k-space, centre at n/2: 2.874e-05 at [207, 235, 30]
+  pair: relative distance 1.132e-06, largest / rms in the image 57.6
+  NUFFT alone (A), to the first              min 0.000e+00  median 0.000e+00  95% 0.000e+00  max 0.000e+00  above 2e-6: 0 of 99, bit for bit equal: 99
+  NUFFT alone (A), to the one before         min 0.000e+00  median 0.000e+00  95% 0.000e+00  max 0.000e+00  above 2e-6: 0 of 99, bit for bit equal: 99
+  NUFFT alone (A): rms distance of a call to the mean of all 0.000e+00, first call to the mean 0.000e+00
+  NUFFT^H alone (A.H), fixed samples, to the first min 9.648e-07  median 1.204e-06  95% 1.432e-06  max 1.738e-06  above 2e-6: 0 of 99, bit for bit equal: 0
+  NUFFT^H alone (A.H), fixed samples, to the one before min 9.481e-07  median 1.253e-06  95% 1.597e-06  max 1.738e-06  above 2e-6: 0 of 99, bit for bit equal: 0
+  NUFFT^H alone (A.H), fixed samples: rms distance of a call to the mean of all 9.063e-07, first call to the mean 8.241e-07
+  NUFFT^H of coil 0 without maps, two calls: 1.378e-06 apart
+    kernel undone: central 2^3 of k-space holds 0.1623 of the energy (4.8e-07 of the volume)
+    kernel undone: central 4^3 of k-space holds 0.2790 of the energy (3.8e-06 of the volume)
+    kernel undone: central 8^3 of k-space holds 0.3290 of the energy (3.1e-05 of the volume)
+    kernel undone: central 16^3 of k-space holds 0.3550 of the energy (2.4e-04 of the volume)
+    kernel undone: central 32^3 of k-space holds 0.3715 of the energy (2.0e-03 of the volume)
+    kernel undone: largest value in k-space (centre 128) at [128, 128, 127], 0.1028 of the energy
+  16 s
+
+extra-152: size 152, 3 coils, (2432, 304) samples
+  way taken: Coils.H @ NUFFT.H @ NUFFT @ Coils: (152, 152, 152) -> (152, 152, 152) on cuda: 1 fused kernel
+      1. Coils.H @ NUFFT.H @ NUFFT @ Coils: (152, 152, 152) -> (152, 152, 152)  [one kernel around the spreading of the samples, the samples of one coil between]
+      memory: 3 slab(s) of 1 along the leading axis of 3 (a smaller working set is as fast as the whole operator), 1 stream(s); about 53.6 MiB of working memory, budget 34.74 GiB (43.55 GiB free, a headroom of 20% is left)
+  reference in double precision made in 0 s
+  16 by hand, to the 1st by hand             min 8.996e-07  median 1.008e-06  95% 1.083e-06  max 1.087e-06  above 2e-6: 0 of 15, bit for bit equal: 0
+  16 by hand, to their mean                  min 6.231e-07  median 7.069e-07  95% 8.268e-07  max 8.352e-07  above 2e-6: 0 of 16, bit for bit equal: 0
+  16 by hand, to double precision            min 1.333e-06  median 1.498e-06  95% 1.634e-06  max 1.656e-06  above 2e-6: 0 of 16, bit for bit equal: 0
+  mean of the 16 by hand to double precision 1.307e-06
+  ordinary call to one call by hand          min 8.833e-07  median 9.879e-07  95% 1.134e-06  max 1.329e-06  above 2e-6: 0 of 100, bit for bit equal: 0
+  ordinary call to the mean of 16 by hand    min 6.330e-07  median 7.458e-07  95% 8.910e-07  max 9.687e-07  above 2e-6: 0 of 100, bit for bit equal: 0
+  ordinary call to double precision          min 1.268e-06  median 1.417e-06  95% 1.632e-06  max 1.761e-06  above 2e-6: 0 of 100, bit for bit equal: 0
+  N, the ordinary call, to the first         min 7.938e-07  median 9.268e-07  95% 1.068e-06  max 1.301e-06  above 2e-6: 0 of 99, bit for bit equal: 0
+  N, the ordinary call, to the one before    min 8.110e-07  median 1.019e-06  95% 1.244e-06  max 1.362e-06  above 2e-6: 0 of 99, bit for bit equal: 0
+  N, the ordinary call: rms distance of a call to the mean of all 7.319e-07, first call to the mean 5.893e-07
+  pair: central 4^3 of k-space holds 0.0000 of the energy of the difference (1.8e-05 of the volume)
+  pair: central 8^3 of k-space holds 0.0003 of the energy of the difference (1.5e-04 of the volume)
+  pair: central 16^3 of k-space holds 0.0015 of the energy of the difference (1.2e-03 of the volume)
+  pair: central 32^3 of k-space holds 0.0100 of the energy of the difference (9.3e-03 of the volume)
+  pair: largest value in the image: 2.881e-04 at [1, 2, 150]
+  pair: largest value in the k-space, centre at n/2: 2.078e-05 at [58, 145, 56]
+  pair: relative distance 9.055e-07, largest / rms in the image 52.5
+  NUFFT alone (A), to the first              min 0.000e+00  median 0.000e+00  95% 0.000e+00  max 0.000e+00  above 2e-6: 0 of 99, bit for bit equal: 99
+  NUFFT alone (A), to the one before         min 0.000e+00  median 0.000e+00  95% 0.000e+00  max 0.000e+00  above 2e-6: 0 of 99, bit for bit equal: 99
+  NUFFT alone (A): rms distance of a call to the mean of all 4.091e-08, first call to the mean 0.000e+00
+  NUFFT^H alone (A.H), fixed samples, to the first min 7.985e-07  median 1.055e-06  95% 1.258e-06  max 1.480e-06  above 2e-6: 0 of 99, bit for bit equal: 0
+  NUFFT^H alone (A.H), fixed samples, to the one before min 8.024e-07  median 1.034e-06  95% 1.232e-06  max 1.260e-06  above 2e-6: 0 of 99, bit for bit equal: 0
+  NUFFT^H alone (A.H), fixed samples: rms distance of a call to the mean of all 7.255e-07, first call to the mean 7.769e-07
+  NUFFT^H of coil 0 without maps, two calls: 1.197e-06 apart
+    kernel undone: central 2^3 of k-space holds 0.0508 of the energy (2.3e-06 of the volume)
+    kernel undone: central 4^3 of k-space holds 0.3832 of the energy (1.8e-05 of the volume)
+    kernel undone: central 8^3 of k-space holds 0.4094 of the energy (1.5e-04 of the volume)
+    kernel undone: central 16^3 of k-space holds 0.4272 of the energy (1.2e-03 of the volume)
+    kernel undone: central 32^3 of k-space holds 0.4516 of the energy (9.3e-03 of the volume)
+    kernel undone: largest value in k-space (centre 76) at [76, 77, 76], 0.0786 of the energy
+  convolution (toeplitz=True): Coils.H @ ZeroFill.H @ FFT.H @ Diagonal @ FFT @ ZeroFill @ Coils: (152, 152, 152) -> (152, 152, 152) on cuda: 1 fused kernel
+      1. Coils.H @ ZeroFill.H @ FFT.H @ Diagonal @ FFT @ ZeroFill @ Coils: (152, 152, 152) -> (152, 152, 152)
+      normal: one convolution on the grid zero-filled to (320, 320, 320): the passes along all axes but one are shared
+      memory: runs whole (one line kernel walks the entries itself): about 86.1 MiB of working memory, budget 34.89 GiB (43.68 GiB free, a headroom of 20% is left)
+  convolution against gridding 1.697e-03 (their approximations differ)
+  N by convolution, to the first             min 0.000e+00  median 0.000e+00  95% 0.000e+00  max 0.000e+00  above 2e-6: 0 of 99, bit for bit equal: 99
+  N by convolution, to the one before        min 0.000e+00  median 0.000e+00  95% 0.000e+00  max 0.000e+00  above 2e-6: 0 of 99, bit for bit equal: 99
+  N by convolution: rms distance of a call to the mean of all 3.562e-08, first call to the mean 0.000e+00
+  5 s
+
+extra-184: size 184, 3 coils, (2944, 368) samples
+  way taken: Coils.H @ NUFFT.H @ NUFFT @ Coils: (184, 184, 184) -> (184, 184, 184) on cuda: 1 fused kernel
+      1. Coils.H @ NUFFT.H @ NUFFT @ Coils: (184, 184, 184) -> (184, 184, 184)  [one kernel around the spreading of the samples, the samples of one coil between]
+      memory: 3 slab(s) of 1 along the leading axis of 3 (a smaller working set is as fast as the whole operator), 1 stream(s); about 95.1 MiB of working memory, budget 34.90 GiB (43.69 GiB free, a headroom of 20% is left)
+  reference in double precision made in 0 s
+  16 by hand, to the 1st by hand             min 7.447e-07  median 8.979e-07  95% 1.048e-06  max 1.065e-06  above 2e-6: 0 of 15, bit for bit equal: 0
+  16 by hand, to their mean                  min 4.579e-07  median 5.827e-07  95% 6.839e-07  max 7.133e-07  above 2e-6: 0 of 16, bit for bit equal: 0
+  16 by hand, to double precision            min 1.018e-06  median 1.080e-06  95% 1.210e-06  max 1.242e-06  above 2e-6: 0 of 16, bit for bit equal: 0
+  mean of the 16 by hand to double precision 9.158e-07
+  ordinary call to one call by hand          min 6.923e-07  median 8.527e-07  95% 1.022e-06  max 1.099e-06  above 2e-6: 0 of 100, bit for bit equal: 0
+  ordinary call to the mean of 16 by hand    min 4.559e-07  median 5.803e-07  95% 7.161e-07  max 8.180e-07  above 2e-6: 0 of 100, bit for bit equal: 0
+  ordinary call to double precision          min 8.931e-07  median 1.048e-06  95% 1.161e-06  max 1.281e-06  above 2e-6: 0 of 100, bit for bit equal: 0
+  N, the ordinary call, to the first         min 6.476e-07  median 7.864e-07  95% 9.307e-07  max 1.047e-06  above 2e-6: 0 of 99, bit for bit equal: 0
+  N, the ordinary call, to the one before    min 6.601e-07  median 8.061e-07  95% 1.010e-06  max 1.222e-06  above 2e-6: 0 of 99, bit for bit equal: 0
+  N, the ordinary call: rms distance of a call to the mean of all 5.822e-07, first call to the mean 5.436e-07
+  pair: central 4^3 of k-space holds 0.0000 of the energy of the difference (1.0e-05 of the volume)
+  pair: central 8^3 of k-space holds 0.0001 of the energy of the difference (8.2e-05 of the volume)
+  pair: central 16^3 of k-space holds 0.0008 of the energy of the difference (6.6e-04 of the volume)
+  pair: central 32^3 of k-space holds 0.0055 of the energy of the difference (5.3e-03 of the volume)
+  pair: largest value in the image: 2.883e-04 at [180, 0, 183]
+  pair: largest value in the k-space, centre at n/2: 2.216e-05 at [35, 174, 183]
+  pair: relative distance 9.671e-07, largest / rms in the image 50.1
+  NUFFT alone (A), to the first              min 0.000e+00  median 0.000e+00  95% 0.000e+00  max 0.000e+00  above 2e-6: 0 of 99, bit for bit equal: 99
+  NUFFT alone (A), to the one before         min 0.000e+00  median 0.000e+00  95% 0.000e+00  max 0.000e+00  above 2e-6: 0 of 99, bit for bit equal: 99
+  NUFFT alone (A): rms distance of a call to the mean of all 0.000e+00, first call to the mean 0.000e+00
+  NUFFT^H alone (A.H), fixed samples, to the first min 6.559e-07  median 7.957e-07  95% 9.309e-07  max 1.004e-06  above 2e-6: 0 of 99, bit for bit equal: 0
+  NUFFT^H alone (A.H), fixed samples, to the one before min 6.389e-07  median 7.967e-07  95% 1.001e-06  max 1.132e-06  above 2e-6: 0 of 99, bit for bit equal: 0
+  NUFFT^H alone (A.H), fixed samples: rms distance of a call to the mean of all 5.782e-07, first call to the mean 5.566e-07
+  NUFFT^H of coil 0 without maps, two calls: 7.628e-07 apart
+    kernel undone: central 2^3 of k-space holds 0.2688 of the energy (1.3e-06 of the volume)
+    kernel undone: central 4^3 of k-space holds 0.3675 of the energy (1.0e-05 of the volume)
+    kernel undone: central 8^3 of k-space holds 0.3868 of the energy (8.2e-05 of the volume)
+    kernel undone: central 16^3 of k-space holds 0.3976 of the energy (6.6e-04 of the volume)
+    kernel undone: central 32^3 of k-space holds 0.4128 of the energy (5.3e-03 of the volume)
+    kernel undone: largest value in k-space (centre 92) at [92, 92, 92], 0.2081 of the energy
+  convolution (toeplitz=True): Coils.H @ ZeroFill.H @ FFT.H @ Diagonal @ FFT @ ZeroFill @ Coils: (184, 184, 184) -> (184, 184, 184) on cuda: 1 fused kernel
+      1. Coils.H @ ZeroFill.H @ FFT.H @ Diagonal @ FFT @ ZeroFill @ Coils: (184, 184, 184) -> (184, 184, 184)
+      normal: one convolution on the grid zero-filled to (384, 384, 384): the passes along all axes but one are shared
+      memory: runs whole (one line kernel walks the entries itself): about 150.9 MiB of working memory, budget 34.62 GiB (43.40 GiB free, a headroom of 20% is left)
+  convolution against gridding 1.444e-03 (their approximations differ)
+  N by convolution, to the first             min 0.000e+00  median 0.000e+00  95% 0.000e+00  max 0.000e+00  above 2e-6: 0 of 99, bit for bit equal: 99
+  N by convolution, to the one before        min 0.000e+00  median 0.000e+00  95% 0.000e+00  max 0.000e+00  above 2e-6: 0 of 99, bit for bit equal: 99
+  N by convolution: rms distance of a call to the mean of all 2.846e-08, first call to the mean 0.000e+00
+  7 s
+18:59:59
