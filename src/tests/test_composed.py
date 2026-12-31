@@ -2612,3 +2612,26 @@ def test_coils_add_in_turn_behind_a_basis_too(frames, coefficients):
         if not isinstance(way, str):
             got = way._apply_native(y, None)
             assert (got - want).norm() < 1e-5 * want.norm(), name
+
+
+def test_a_derivative_written_over_is_read_anew():
+    """Where a solver begins the maps are alike everywhere, and so are the matrices of
+    the derivative; the next ones, in the same arrays, are not."""
+    M = mr.LookLocker(torch.linspace(0.1, 3, 5), (24, 20))
+    start = torch.tensor([0.2, 1.0, 1.4])[:, None, None].expand(3, 24, 20)
+    g = torch.Generator().manual_seed(1)
+    v, u = (
+        torch.randn(*n, dtype=torch.complex64, generator=g)
+        for n in (M.ishape, M.oshape)
+    )
+
+    def each(J):
+        return J(v), J.H(u), (J.H @ J)(v)
+
+    _, J = M._solver_linearization(start + 0j, None)
+    each(J)
+    x = start * (1 + 0.3 * torch.randn(3, 24, 20, generator=g)) + 0j
+    _, again = M._solver_linearization(x, J)
+    assert again is J
+    for got, want in zip(each(J), each(M.linearize(x)), strict=True):
+        assert (got - want).norm() < 1e-2 * want.norm()  # bfloat16
