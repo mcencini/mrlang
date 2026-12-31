@@ -1,0 +1,229 @@
+3.520704
+3.395917
+3.176923
+2.578944
+3.099906
+3.059874
+3.101833
+3.282035
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+OpenBLAS Warning : Detect OpenMP Loop and this application may hang. Please rebuild the library with USE_OPENMP=1 option.
+ksp : [  1 384  15   5   1  66   1   1   1   1   1   1   1   1   1   1 ]
+cim : [192 192   1   5   1  66   1   1   1   1   1   1   1   1   1   1 ]
+traj: [  3 384  15   1   1  66   1   1   1   1   1   1   1   1   1   1 ]
+ksp : [  1 384  15   1   1  66   1   1   1   1   1   1   1   1   1   1 ]
+cim : [384 384   1   1   1  66   1   1   1   1   1   1   1   1   1   1 ]
+traj: [  3 384  15   1   1  66   1   1   1   1   1   1   1   1   1   1 ]
+wgh : [  1 384  15   1   1  66   1   1   1   1   1   1   1   1   1   1 ]
+Scaling: 0.001425
+Scaling_psf: 0.371091
+FP Scale[0]=1.000000
+FP Scale[1]=1.000000
+FP Scale[2]=0.000000
+FP Scale[3]=0.100000
+Physics-NLOP
+inputs: 1
+[192 192   1   1   1   1   4   1   1   1   1   1   1   1   1   1 ]
+outputs: 1
+[192 192   1   1   1  66   1   1   1   1   1   1   1   1   1   1 ]
+Encoding-NLOP
+inputs: 2
+[192 192   1   1   1  66   1   1   1   1   1   1   1   1   1   1 ]
+[192 192   1   5   1   1   1   1   1   1   1   1   1   1   1   1 ]
+outputs: 1
+[192 192   1   5   1  66   1   1   1   1   1   1   1   1   1   1 ]
+nr. of penalized maps: 2
+Started Forward Calculation
+Time = 1.20 s
+Step: 0, Res: 5000.000135
+		FISTA iterations: 10
+Started Forward Calculation
+Time = 1.17 s
+Step: 1, Res: 4954.828951
+		FISTA iterations: 20
+Started Forward Calculation
+Time = 1.17 s
+Step: 2, Res: 3623.805562
+		FISTA iterations: 40
+Started Forward Calculation
+Time = 1.15 s
+Step: 3, Res: 3866.906657
+		FISTA iterations: 80
+Started Forward Calculation
+Time = 1.17 s
+Step: 4, Res: 1737.025007
+		FISTA iterations: 160
+Started Forward Calculation
+Time = 1.22 s
+Step: 5, Res: 1436.308786
+		FISTA iterations: 250
+Started Forward Calculation
+Time = 1.17 s
+Step: 6, Res: 127.862949
+		FISTA iterations: 250
+Started Forward Calculation
+Time = 1.19 s
+Step: 7, Res: 87.113701
+		FISTA iterations: 250
+Started Forward Calculation
+Time = 1.18 s
+Step: 8, Res: 83.924862
+		FISTA iterations: 250
+Started Forward Calculation
+Time = 1.17 s
+Step: 9, Res: 82.959995
+		FISTA iterations: 250
+Total Time: 40.42 s
+Freed 1727380252 bytes.
+Vptr use 0.0B (CPU: 0.0B / GPU: 0.0B / CFL: 0.0B), peak was at  0.0B (CPU: 0.0B / GPU: 0.0B / CFL: 0.0B)
+bart moba run in 4.04e+01s, time per slice: 4.042e+01 +- 0.000e+00s
+BART, bloch, cuda: 40.8 s, peak 655 MiB of RAM, card's peak 2139 MiB (0 before)
+bart, whole process: 42.221 s
+mrlang, bloch, cuda: 13.2 s, peak 1169 MiB of RAM, 229 MiB by PyTorch, card's peak 633 MiB (577 before)
+mrlang, whole process: 16.601 s
+ksp : [  1 384  15   5   1  66   1   1   1   1   1   1   1   1   1   1 ]
+cim : [192 192   1   5   1  66   1   1   1   1   1   1   1   1   1   1 ]
+traj: [  3 384  15   1   1  66   1   1   1   1   1   1   1   1   1   1 ]
+ksp : [  1 384  15   1   1  66   1   1   1   1   1   1   1   1   1   1 ]
+cim : [384 384   1   1   1  66   1   1   1   1   1   1   1   1   1   1 ]
+traj: [  3 384  15   1   1  66   1   1   1   1   1   1   1   1   1   1 ]
+wgh : [  1 384  15   1   1  66   1   1   1   1   1   1   1   1   1   1 ]
+Scaling: 0.001425
+Scaling_psf: 0.371091
+FP Scale[0]=1.000000
+FP Scale[1]=1.000000
+FP Scale[2]=0.000000
+FP Scale[3]=0.100000
+Physics-NLOP
+inputs: 1
+[192 192   1   1   1   1   4   1   1   1   1   1   1   1   1   1 ]
+outputs: 1
+[192 192   1   1   1  66   1   1   1   1   1   1   1   1   1   1 ]
+Encoding-NLOP
+inputs: 2
+[192 192   1   1   1  66   1   1   1   1   1   1   1   1   1   1 ]
+[192 192   1   5   1   1   1   1   1   1   1   1   1   1   1   1 ]
+outputs: 1
+[192 192   1   5   1  66   1   1   1   1   1   1   1   1   1   1 ]
+nr. of penalized maps: 2
+Started Forward Calculation
+Time = 1.19 s
+Step: 0, Res: 5000.000133
+		FISTA iterations: 10
+Started Forward Calculation
+Time = 1.17 s
+Step: 1, Res: 4954.828949
+		FISTA iterations: 20
+Started Forward Calculation
+Time = 1.17 s
+Step: 2, Res: 3623.805029
+		FISTA iterations: 40
+Started Forward Calculation
+Time = 1.14 s
+Step: 3, Res: 3866.904909
+		FISTA iterations: 80
+Started Forward Calculation
+Time = 1.17 s
+Step: 4, Res: 1737.031598
+		FISTA iterations: 160
+Started Forward Calculation
+Time = 1.17 s
+Step: 5, Res: 1436.391459
+		FISTA iterations: 250
+Started Forward Calculation
+Time = 1.25 s
+Step: 6, Res: 127.840071
+		FISTA iterations: 250
+Started Forward Calculation
+Time = 1.17 s
+Step: 7, Res: 87.107344
+		FISTA iterations: 250
+Started Forward Calculation
+Time = 1.17 s
+Step: 8, Res: 83.924658
+		FISTA iterations: 250
+Started Forward Calculation
+Time = 1.17 s
+Step: 9, Res: 82.959328
+		FISTA iterations: 250
+Total Time: 40.06 s
+Freed 1727380252 bytes.
+Vptr use 0.0B (CPU: 0.0B / GPU: 0.0B / CFL: 0.0B), peak was at  0.0B (CPU: 0.0B / GPU: 0.0B / CFL: 0.0B)
+bart moba run in 4.01e+01s, time per slice: 4.006e+01 +- 0.000e+00s
+BART, bloch, cuda: 40.4 s, peak 629 MiB of RAM, card's peak 2139 MiB (0 before)
+bart, whole process: 41.818 s
+mrlang, bloch, cuda: 12.9 s, peak 1120 MiB of RAM, 229 MiB by PyTorch, card's peak 633 MiB (577 before)
+mrlang, whole process: 15.862 s
+tube  T1 [ms] | T1 off, in % (quarter to three quarters), flip angle
+   0     3000 | mrlang  +3.34 (+2.95 to +3.78) 4.678 | BART  +3.34 (+2.96 to +3.79) 4.679
+   1      311 | mrlang  +1.35 (+0.63 to +3.05) 5.244 | BART  +1.49 (+0.62 to +2.85) 5.260
+   2      458 | mrlang  -0.02 (-0.16 to +0.25) 5.097 | BART  +0.03 (-0.19 to +0.31) 5.105
+   3      633 | mrlang  -0.92 (-1.24 to -0.74) 4.972 | BART  -0.93 (-1.15 to -0.72) 4.968
+   4      805 | mrlang  -1.50 (-2.07 to -1.05) 4.912 | BART  -1.45 (-1.99 to -1.03) 4.913
+   5     1116 | mrlang  -1.37 (-2.04 to -1.11) 4.820 | BART  -1.43 (-2.06 to -1.08) 4.821
+   6     1441 | mrlang  -1.01 (-1.54 to -0.76) 4.788 | BART  -0.96 (-1.55 to -0.67) 4.787
+   7     3000 | mrlang  +3.94 (+3.81 to +4.03) 4.769 | BART  +3.95 (+3.80 to +4.07) 4.769

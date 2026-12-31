@@ -1,0 +1,138 @@
+ksp : [  1 256  10   6   1  27   1   1   1   7   1   1   1   1   1   1 ]
+cim : [160 160   1   6   1  27   1   1   1   7   1   1   1   1   1   1 ]
+traj: [  3 256  10   1   1  27   1   1   1   7   1   1   1   1   1   1 ]
+ksp : [  1 256  10   1   1  27   1   1   1   7   1   1   1   1   1   1 ]
+cim : [320 320   1   1   1  27   1   1   1   7   1   1   1   1   1   1 ]
+traj: [  3 256  10   1   1  27   1   1   1   7   1   1   1   1   1   1 ]
+wgh : [  1 256  10   1   1  27   1   1   1   7   1   1   1   1   1   1 ]
+Scaling: 0.000214
+Scaling_psf: 0.133227
+FP Scale[0]=1.000000
+FP Scale[1]=1.000000
+FP Scale[2]=1.000000
+FP Scale[3]=0.500000
+FP Scale[4]=0.500000
+FP Scale[5]=1.000000
+FP Scale[6]=50.000000
+FP Scale[7]=50.000000
+Physics-NLOP
+inputs: 1
+[160 160   1   1   1   1   8   1   1   1   1   1   1   1   1   1 ]
+outputs: 1
+[160 160   1   1   1  27   1   1   1   7   1   1   1   1   1   1 ]
+Encoding-NLOP
+inputs: 2
+[160 160   1   1   1  27   1   1   1   7   1   1   1   1   1   1 ]
+[160 160   1   6   1   1   1   1   1   1   1   1   1   1   1   1 ]
+outputs: 1
+[160 160   1   6   1  27   1   1   1   7   1   1   1   1   1   1 ]
+nr. of penalized maps: 7
+Step: 0, Res: 750.000037
+		FISTA iterations: 10
+Step: 1, Res: 565.031546
+		FISTA iterations: 20
+Step: 2, Res: 465.276290
+		FISTA iterations: 40
+Step: 3, Res: 204.123353
+		FISTA iterations: 80
+Step: 4, Res: 49.718021
+		FISTA iterations: 160
+Step: 5, Res: 29.080297
+		FISTA iterations: 300
+Step: 6, Res: 15.770282
+		FISTA iterations: 300
+Step: 7, Res: 11.454649
+		FISTA iterations: 300
+Step: 8, Res: 9.968443
+		FISTA iterations: 300
+Step: 9, Res: 9.294136
+		FISTA iterations: 300
+Step: 10, Res: 8.952786
+		FISTA iterations: 300
+Step: 11, Res: 8.761959
+		FISTA iterations: 300
+Total Time: 99.97 s
+Freed 4494773340 bytes.
+Vptr use 0.0B (CPU: 0.0B / GPU: 0.0B / CFL: 0.0B), peak was at  0.0B (CPU: 0.0B / GPU: 0.0B / CFL: 0.0B)
+bart moba run in 1.00e+02s, time per slice: 9.997e+01 +- 0.000e+00s
+BART, cuda: 100.4 s, peak 758 MiB of RAM, card's peak 4781 MiB (0 before)
+bart, whole process: 101.856 s
+mrlang, cuda: 35.2 s, peak 1134 MiB of RAM, 220 MiB by PyTorch, card's peak 599 MiB (545 before)
+mrlang, whole process: 38.383 s
+ksp : [  1 256  10   6   1  27   1   1   1   7   1   1   1   1   1   1 ]
+cim : [160 160   1   6   1  27   1   1   1   7   1   1   1   1   1   1 ]
+traj: [  3 256  10   1   1  27   1   1   1   7   1   1   1   1   1   1 ]
+ksp : [  1 256  10   1   1  27   1   1   1   7   1   1   1   1   1   1 ]
+cim : [320 320   1   1   1  27   1   1   1   7   1   1   1   1   1   1 ]
+traj: [  3 256  10   1   1  27   1   1   1   7   1   1   1   1   1   1 ]
+wgh : [  1 256  10   1   1  27   1   1   1   7   1   1   1   1   1   1 ]
+Scaling: 0.000214
+Scaling_psf: 0.133227
+FP Scale[0]=1.000000
+FP Scale[1]=1.000000
+FP Scale[2]=1.000000
+FP Scale[3]=0.500000
+FP Scale[4]=0.500000
+FP Scale[5]=1.000000
+FP Scale[6]=50.000000
+FP Scale[7]=50.000000
+Physics-NLOP
+inputs: 1
+[160 160   1   1   1   1   8   1   1   1   1   1   1   1   1   1 ]
+outputs: 1
+[160 160   1   1   1  27   1   1   1   7   1   1   1   1   1   1 ]
+Encoding-NLOP
+inputs: 2
+[160 160   1   1   1  27   1   1   1   7   1   1   1   1   1   1 ]
+[160 160   1   6   1   1   1   1   1   1   1   1   1   1   1   1 ]
+outputs: 1
+[160 160   1   6   1  27   1   1   1   7   1   1   1   1   1   1 ]
+nr. of penalized maps: 7
+Step: 0, Res: 750.000038
+		FISTA iterations: 10
+Step: 1, Res: 565.031547
+		FISTA iterations: 20
+Step: 2, Res: 465.276421
+		FISTA iterations: 40
+Step: 3, Res: 204.123201
+		FISTA iterations: 80
+Step: 4, Res: 49.718035
+		FISTA iterations: 160
+Step: 5, Res: 29.080348
+		FISTA iterations: 300
+Step: 6, Res: 15.770261
+		FISTA iterations: 300
+Step: 7, Res: 11.454613
+		FISTA iterations: 300
+Step: 8, Res: 9.968179
+		FISTA iterations: 300
+Step: 9, Res: 9.294033
+		FISTA iterations: 300
+Step: 10, Res: 8.952876
+		FISTA iterations: 300
+Step: 11, Res: 8.761907
+		FISTA iterations: 300
+Total Time: 100.36 s
+Freed 4494773340 bytes.
+Vptr use 0.0B (CPU: 0.0B / GPU: 0.0B / CFL: 0.0B), peak was at  0.0B (CPU: 0.0B / GPU: 0.0B / CFL: 0.0B)
+bart moba run in 1.00e+02s, time per slice: 1.004e+02 +- 0.000e+00s
+BART, cuda: 100.8 s, peak 758 MiB of RAM, card's peak 4781 MiB (0 before)
+bart, whole process: 102.458 s
+mrlang, cuda: 36.4 s, peak 1108 MiB of RAM, 220 MiB by PyTorch, card's peak 599 MiB (545 before)
+mrlang, whole process: 39.305 s
+tube  T1 [s], R2* [1/s] | T1, T1 of fat, R2* [%], field [Hz] off
+   0   2.50  20.0 | mrlang  -0.27  +1.85  +0.75 +0.06 | BART  -0.27  +1.82  +0.72 +0.06
+   1   2.00  12.5 | mrlang  -0.29  +1.01  +4.38 -0.07 | BART  -0.27  +1.07  +3.80 -0.06
+   2   1.75  16.7 | mrlang  -0.67  -1.24  -1.16 -0.11 | BART  -0.81  -1.25  -0.90 -0.11
+   3   1.50  20.0 | mrlang  -0.54  -0.80  +1.76 -0.15 | BART  -0.51  -0.76  +0.86 -0.14
+   4   1.25  25.0 | mrlang  -0.35  -1.13  -0.24 -0.16 | BART  -0.40  -1.15  -0.17 -0.15
+   5   1.10  33.3 | mrlang  +0.18  -3.83  +1.54 -0.14 | BART  +0.23  -3.89  +1.27 -0.14
+   6   1.00  40.0 | mrlang  +0.08  -1.26  +0.92 -0.09 | BART  +0.09  -1.44  +0.80 -0.09
+   7   0.90  50.0 | mrlang  -0.22  -4.43  +1.48 -0.04 | BART  -0.17  -4.59  +1.68 -0.04
+   8   0.80  20.0 | mrlang  -0.47  -1.27  -0.24 -0.08 | BART  -0.68  -1.15  -0.60 -0.08
+   9   0.70  28.6 | mrlang  +0.07  -1.44  +0.20 -0.10 | BART  +0.05  -1.50  +0.34 -0.10
+  10   0.60  33.3 | mrlang  +0.58  -1.09  -0.95 -0.09 | BART  +0.61  -0.99  -0.29 -0.09
+  11   0.50  16.7 | mrlang  +0.95  +3.18  +0.45 +0.12 | BART  +1.07  +3.12  -0.36 +0.12
+  12   1.40  50.0 | mrlang  +0.10  -3.54  -1.83 +0.15 | BART  +0.10  -3.65  -1.74 +0.14
+  13   1.60  20.0 | mrlang  +0.23  +2.06  +1.46 +0.14 | BART  +0.36  +2.07  +1.76 +0.14
+  14   1.20  25.0 | mrlang  +0.99  +0.41  +0.59 +0.13 | BART  +0.96  +0.55  +0.58 +0.12
