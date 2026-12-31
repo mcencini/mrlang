@@ -314,7 +314,8 @@ The data pullback is `E(J(v))` for `H v = w`. The prior and penalty
 pullbacks are unchanged. E and its real adjoint must stay fixed and
 act on complex64 CPU arrays. The implementation applies each direction
 explicitly, so a specialized approximate normal cannot change the
-stationary equation. For coil map changes, request the explicit products below.
+stationary equation. For coil map or sampling changes, request the
+explicit products below.
 
 Spatial coupling invalidates independent voxel normalization. The
 stationarity and residual tests above therefore use global norms and
@@ -368,10 +369,56 @@ gm = -sum_contrasts(conj(J(v)) * T.H(e) + conj(s) * T.H(E(J(v))))
 ```
 
 This path requires full-precision shared maps on a 2-D or 3-D grid.
-It excludes rounded maps, sets of maps, temporal bases and changes
-to sampling. `test_map_response` checks full sampling and weighted
-contrast-specific masks against complex128 Newton refits. It checks
+It excludes rounded maps, sets of maps and temporal bases. For changes
+to sampling, use the additional products below. `test_map_response`
+checks full sampling and weighted contrast-specific masks against
+complex128 Newton refits. It checks
 every map cotangent against a dense mixed derivative of the independently
 written objective.
 The volume test uses a quadratic signal with a scalar closed-form
 solution for each voxel's response under a unitary transform.
+
+### Stationary fits with trainable sampling weights
+
+For a Cartesian fit with an explicit float32 `mask`, use `dmask` with
+the same shape. This varies continuous real multipliers on measured
+k-space. It assumes fixed sample locations. A change to which data were
+acquired is discrete and lies outside this derivative. If the measured
+data are also reweighted, include that change in `dy`.
+
+For example, vary sampling weights and coil maps together, holding the
+data fixed. Use the preceding fit at the current weights and maps.
+
+```python
+dp = torch.randn_like(mask)
+dx = model.stationary_jvp(
+    data, x, torch.zeros_like(data), dmaps=dm, dmask=dp, **options
+)
+gy, gx0, glam, gm, gp = model.stationary_vjp(
+    data, x, w, map_cotangent=True, mask_cotangent=True, **options
+)
+pair = (gm.conj() * dm).real.sum() + (gp * dp).sum()
+torch.testing.assert_close((dx * w).sum(), pair, rtol=5e-5, atol=5e-6)
+```
+
+With only `mask_cotangent=True`, the fourth result is `gp`. With both
+flags it follows the map cotangent. It sums over all broadcast axes
+and restores the original mask shape, including singleton dimensions.
+The same shared-map and CPU restrictions apply as above. Request a
+weight product when the sampling weights require gradients. The
+products are detached and do not write to `mask.grad`.
+
+Let U be the unmasked coil encoding and E = mask · U. Add
+`dp * U(s)` to the acquisition perturbation `D(s)` above and
+`U.H(dp * e)` to its adjoint on the residual. With `H v = w`, the
+sampling cotangent before broadcast reduction is
+
+```text
+-Re(conj(U(J(v))) * e + conj(U(s)) * E(J(v)))
+```
+
+At zero-weight sites the first term can still be nonzero. The
+implementation applies U directly. `test_sampling_response` checks
+these sites, joint and separate perturbations, and four broadcast
+patterns against independent complex128 refits and dense derivatives.
+`test_sampling_volume` checks a 3D fit with a shared scalar weight.

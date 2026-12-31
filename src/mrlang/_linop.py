@@ -878,6 +878,9 @@ class Sampling(Diagonal):
                     "a sampling pattern is real; use Diagonal for complex weights"
                 )
             pattern = pattern.real
+        # Multiply may strip leading ones or expand an interior singleton.
+        # A sampling cotangent must recover the caller's original axes.
+        self._pattern_shape = tuple(pattern.shape)
         super().__init__(pattern, shape, storage=storage)
 
 

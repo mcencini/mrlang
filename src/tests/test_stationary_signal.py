@@ -361,3 +361,155 @@ def test_map_response_volume():
     torch.testing.assert_close(gm, scale * maps, rtol=5e-5, atol=4e-6)
     expected = scale * (maps.conj() * dmaps).real.sum(0)
     torch.testing.assert_close(dx[..., 0], expected, rtol=5e-5, atol=4e-6)
+
+
+@pytest.mark.parametrize("shape", [(3, 3), (1, 3, 3), (3, 1, 3), (2, 3, 3, 3)])
+def test_sampling_response(shape):
+    gen = torch.Generator().manual_seed(888)
+    x0 = 0.4 + 0.5 * torch.rand(3, 3, 2, generator=gen)
+    maps = torch.randn(2, 3, 3, dtype=torch.complex64, generator=gen)
+    mask = torch.rand(shape, generator=gen)
+    mask[..., 0] = 0
+    dmask = torch.randn(shape, generator=gen)
+    dmaps = torch.randn(maps.shape, dtype=maps.dtype, generator=gen)
+    axis = torch.arange(-1, 2, dtype=torch.double)
+    f = torch.exp(-2j * torch.pi * torch.outer(axis, axis) / 3)
+    dft = torch.kron(f, f) / 3
+
+    def encode(images, coils, pattern):
+        z = images[None] * coils[:, None]
+        return (z.flatten(-2) @ dft.T).view_as(z) * pattern
+
+    weights, pattern = maps.cdouble(), mask.double()
+    signal = _model(x0.double()).movedim(-1, 0)
+    sampled = encode(signal, weights, pattern)
+    y = sampled.cfloat() + 0.2 * torch.randn(
+        sampled.shape, dtype=torch.complex64, generator=gen
+    )
+    lam = 4.0
+    fit = _refit(
+        x0, y.cdouble(), x0.double(), lam, lambda a: encode(a, weights, pattern)
+    )
+    m = mr.SignalModel(_model)
+    w = torch.randn(x0.shape, generator=gen)
+    opts = dict(solution=fit.float(), lam=lam)
+    fixed = mr.Sense(maps, image_shape=signal.shape, mask=mask)
+    _, _, _, gmask = m.stationary_vjp(
+        y, x0, w, encoding=fixed, mask_cotangent=True, **opts
+    )
+    encoding = mr.Sense(
+        maps.requires_grad_(), image_shape=signal.shape, mask=mask.requires_grad_()
+    )
+    _, _, _, gm, gw = m.stationary_vjp(
+        y, x0, w, encoding=encoding, map_cotangent=True, mask_cotangent=True, **opts
+    )
+    assert gw.shape == shape and gw.dtype == torch.float32 and not gw.requires_grad
+    assert maps.grad is None and mask.grad is None
+    torch.testing.assert_close(gmask, gw)
+    for change in (None, dmaps):
+        dx = m.stationary_jvp(
+            y,
+            x0,
+            torch.zeros_like(y),
+            encoding=encoding,
+            dmaps=change,
+            dmask=dmask,
+            **opts,
+        )
+
+        def refit(s, change=change):
+            coils = weights if change is None else weights + s * change.cdouble()
+            return _refit(
+                fit,
+                y.cdouble(),
+                x0.double(),
+                lam,
+                lambda a: encode(a, coils, pattern + s * dmask.double()),
+            )
+
+        h = 1e-4
+        expected = (refit(h) - refit(-h)) / (2 * h)
+        torch.testing.assert_close(dx.double(), expected, rtol=5e-5, atol=4e-6)
+        pair = (gw * dmask).sum()
+        if change is not None:
+            pair += (gm.conj() * change).real.sum()
+        torch.testing.assert_close(
+            pair.double(), (expected * w).sum(), rtol=5e-5, atol=5e-6
+        )
+
+    # Every sample, including zero-weight sites with nonzero residual.
+    def objective(x, pattern):
+        error = encode(_model(x).movedim(-1, 0), weights, pattern) - y
+        return error.abs().square().sum() + lam * (x - x0).square().sum()
+
+    hessian = torch.autograd.functional.hessian(lambda x: objective(x, pattern), fit)
+    v = torch.linalg.solve(hessian.reshape(fit.numel(), -1), w.double().flatten())
+    point = fit.requires_grad_()
+    pattern.requires_grad_()
+    (g,) = torch.autograd.grad(objective(point, pattern), point, create_graph=True)
+    (want,) = torch.autograd.grad(-g.flatten().dot(v), pattern)
+    assert want[..., 0].norm() > 1e-4
+    torch.testing.assert_close(gw.double(), want, rtol=5e-5, atol=4e-6)
+
+
+def test_sampling_guards_and_refresh():
+    m = mr.SignalModel(_model)
+    x = torch.full((3, 3, 2), 0.4)
+    signal = m(x)
+    maps = torch.ones((2, 3, 3), dtype=torch.complex64)
+    mask = torch.ones((3, 1, 3), requires_grad=True)
+    op = mr.Sense(maps, image_shape=signal.shape, mask=mask)
+    y = op(signal).detach()
+    dm = torch.ones_like(mask)
+    opts = dict(solution=x, lam=3.0)
+
+    def jvp(delta, encoding=op):
+        return m.stationary_jvp(
+            y, x, torch.zeros_like(y), encoding=encoding, dmask=delta, **opts
+        )
+
+    assert torch.isfinite(jvp(dm)).all()
+    with pytest.raises(ValueError, match="shape"):
+        jvp(dm.expand(3, 3, 3))
+    with pytest.raises(ValueError, match="finite detached"):
+        jvp(dm * torch.nan)
+    with pytest.raises(ValueError, match="finite detached"):
+        jvp(mask)
+    with pytest.raises(TypeError, match="float32"):
+        jvp(dm.cfloat())
+    with pytest.raises(TypeError, match="tensor"):
+        jvp(True)
+    with pytest.raises(TypeError, match="mask_cotangent"):
+        m.stationary_vjp(y, x, x, encoding=op, mask_cotangent=1, **opts)
+    with pytest.raises(ValueError, match="explicit mask"):
+        jvp(dm, mr.Sense(maps, image_shape=signal.shape))
+    with pytest.raises(ValueError, match="real sampling"):
+        jvp(dm, mr.Sense(maps, image_shape=signal.shape, mask=dm.bfloat16()))
+    with torch.no_grad():
+        mask.mul_(1.5)
+    with pytest.raises(RuntimeError, match="stationarity"):
+        jvp(dm)
+
+
+def test_sampling_volume():
+    # A single scalar multiplier on a unitary FFT leaves independent
+    # per-voxel solves, but one weight cotangent for the whole volume.
+    gen = torch.Generator().manual_seed(889)
+    maps = torch.randn(2, 2, 2, 3, generator=gen, dtype=torch.complex64)
+    x = torch.rand(2, 2, 3, 1, generator=gen)
+    mask = torch.tensor([0.75])
+    m = mr.SignalModel(lambda p: p.square())
+    signal = m(x)
+    encoding = mr.Sense(maps, image_shape=signal.shape, mask=mask)
+    y = encoding(signal)
+    opts = dict(encoding=encoding, solution=x, lam=3.0)
+    dx = m.stationary_jvp(
+        y, x, torch.zeros_like(y), dmask=torch.ones_like(mask), **opts
+    )
+    _, _, _, gw = m.stationary_vjp(
+        y, x, torch.ones_like(x), mask_cotangent=True, **opts
+    )
+    power = maps.abs().square().sum(0)[..., None]
+    expected = -2 * x**3 * mask * power / (4 * x.square() * mask.square() * power + 3)
+    torch.testing.assert_close(dx, expected, rtol=5e-5, atol=4e-6)
+    torch.testing.assert_close(gw, expected.sum().view_as(mask), rtol=5e-5, atol=4e-6)
