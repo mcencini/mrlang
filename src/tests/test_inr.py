@@ -24,6 +24,9 @@ CASES = {
 
 
 def made(case):
+    """Network and numbers, and the seed of what is drawn next: the sums over all
+    voxels cancel in some draws, and rounding is large beside what is left of them."""
+    torch.manual_seed(1)
     shape, how = CASES[case]
     G = mr.INR(shape, **how)
     g = torch.Generator().manual_seed(1)
