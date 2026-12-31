@@ -108,3 +108,8 @@ machine code of every kernel (sm_86, CUDA 12.6, all 21 compared, names
 aside), so the table above still holds. After a change of a kernel run
 `python src/tests/bench_real_filter.py cuda 128,128,128 192,192,192 256,256,256`
 and compare time and peak memory at each size.
+
+`src/tests/test_random_real_filters.py` draws chains of up to six filters with any weights
+between them, on a processor and with the card's kernels on the host, and compares them
+with transforms of complex images in double precision, whether they are taken or not.
+`MRLANG_REAL_FILTERS=1000:3000` takes others than the fixed ones.
