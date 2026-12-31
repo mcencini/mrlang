@@ -20,8 +20,8 @@ def _profile_input(t, rank, dtype, name, *, strided=False):
         or not (strided or t.is_contiguous())
     ):
         raise ValueError(f"invalid EPG {name} descriptor")
-    # The ABI passes data_ptr as the base, including any view offset. Only
-    # B1 may be strided, including a broadcast with a single stored element.
+    # The ABI passes data_ptr as the base, including any view offset. Maps
+    # may be strided, including a broadcast with a single stored element.
     span = 1 + (t.numel() - 1) * t.stride(0) if strided else t.numel()
     if (
         4 * span > 2**63
@@ -32,8 +32,36 @@ def _profile_input(t, rank, dtype, name, *, strided=False):
     return t
 
 
-def _check_derivatives(signal, jacobian, chain, amplitude, rows, columns, voxels):
-    """CPU profile derivative descriptors, before either dispatch path."""
+def _span(t):
+    if t.is_contiguous():
+        return t.numel()
+    return 1 + sum((n - 1) * st for n, st in zip(t.shape, t.stride(), strict=True))
+
+
+def _separate(outputs, inputs):
+    """Check all caller-owned reads before any accumulation can zero them."""
+    for tensor in inputs:
+        if tensor is None or tensor.device.type != "cpu" or not tensor.numel():
+            continue
+        t = plain_tensor(tensor)
+        width = t.element_size()
+        size = _span(t) * width
+        if (
+            size > 2**63
+            or t.storage_offset() * width + size > t.untyped_storage().nbytes()
+        ):
+            raise ValueError("invalid EPG input storage")
+        lo = t.data_ptr()
+        if any(start < lo + size and lo < end for start, end, _ in outputs):
+            raise ValueError("overlapping EPG output and input")
+
+
+def _check_forward(tables, tissue, signal, basis, wrt, amplitude, chain, jacobian):
+    """CPU profile descriptors, before shortcuts or zeroing an average."""
+    rows = tables.samples if basis is None else basis.shape[1] * tables.parts
+    voxels, columns = signal.shape[-1], len(wrt)
+    if not rows or not voxels:
+        raise ValueError("invalid empty EPG profile launch")
 
     def descriptor(t, name, shape, dtype, *, output=False):
         if t is not None:
@@ -60,9 +88,7 @@ def _check_derivatives(signal, jacobian, chain, amplitude, rows, columns, voxels
                     raise ValueError(f"overlapping EPG {name} rows")
                 span += (size - 1) * stride
         else:
-            span = 1 + sum(
-                (n - 1) * st for n, st in zip(shape, t.stride(), strict=True)
-            )
+            span = _span(t)
         if (
             span * t.element_size() > 2**63
             or (t.storage_offset() + span) * t.element_size()
@@ -77,20 +103,57 @@ def _check_derivatives(signal, jacobian, chain, amplitude, rows, columns, voxels
         return start, start + span * width, t.stride(0) * width
 
     sig = descriptor(signal, "signal", (rows, voxels), torch.complex64, output=True)
-    jac = descriptor(
-        jacobian, "Jacobian", (rows, columns, voxels), torch.complex64, output=True
+    outputs = (sig,)
+    if columns:
+        jac = descriptor(
+            jacobian, "Jacobian", (rows, columns, voxels), torch.complex64, output=True
+        )
+        inputs = [descriptor(chain, "chain", (columns, voxels), torch.float32)]
+        if amplitude is not None:
+            inputs.append(
+                descriptor(amplitude, "amplitude", (voxels,), torch.complex64)
+            )
+        outputs = (sig, jac)
+        for start, end, _ in outputs:
+            for lo, hi, _ in inputs:
+                if start < hi and lo < end:
+                    raise ValueError("overlapping EPG output and derivative input")
+        _check_columns(sig, jac, rows)
+
+    # A caller may also hold the cached representation returned by Tables.on
+    # or profile_on, including a separately allocated projection or profile.
+    cached = ()
+    if basis is None or not basis.is_inference():
+        key = (
+            "cpu",
+            None if basis is None else id(basis),
+            0 if basis is None else basis._version,
+        )
+        fixed = tables._on.get(key)
+        if fixed is not None:
+            cached = (fixed[2], fixed[4])
+    profiles = tables.__dict__.get("_profiles", {})
+    _separate(
+        outputs,
+        (
+            *cached,
+            profiles.get(("cpu", False)),
+            profiles.get(("cpu", True)),
+            tables.pulse_ints,
+            tables.pulse_values,
+            tables.sample_ints,
+            tables.sample_times,
+            tables.factors,
+            tables.profile,
+            tables.lengths,
+            basis,
+            *tissue.values(),
+        ),
     )
-    inputs = [descriptor(chain, "chain", (columns, voxels), torch.float32)]
-    if amplitude is not None:
-        inputs.append(descriptor(amplitude, "amplitude", (voxels,), torch.complex64))
-    if not rows:
-        return
+    return outputs
 
-    for start, end, _ in (sig, jac):
-        for lo, hi, _ in inputs:
-            if start < hi and lo < end:
-                raise ValueError("overlapping EPG output and derivative input")
 
+def _check_columns(sig, jac, rows):
     (a, end_a, pitch), (b, end_b, other) = sorted((sig, jac))
     if end_a <= b:
         return
@@ -100,6 +163,66 @@ def _check_derivatives(signal, jacobian, chain, amplitude, rows, columns, voxels
     tail = (rows - 1) * pitch
     if pitch != other or end_a - tail > b or end_b - tail > a + pitch:
         raise ValueError("overlapping EPG signal and Jacobian")
+
+
+def _check_maps(maps, voxels):
+    """Each CPU map used by a worker has one real entry per voxel."""
+    for t in maps:
+        if t is not None:
+            t = _profile_input(t, 1, torch.float32, "tissue", strided=True)
+            if t.numel() != voxels:
+                raise ValueError("EPG tissue size must match voxel count")
+
+
+def _check_cotangent(t, samples, voxels, columns=None):
+    """The native adjoint reads one complex pair per sample and voxel."""
+    t = plain_tensor(t)
+    shape = (samples, voxels) if columns is None else (samples, columns, voxels)
+    if (
+        t.device.type != "cpu"
+        or t.dtype != torch.complex64
+        or t.layout != torch.strided
+        or not voxels
+        or t.shape != shape
+        or t.data_ptr() % 4
+        or 8 * t.numel() > 2**63
+        or 8 * (t.storage_offset() + _span(t)) > t.untyped_storage().nbytes()
+    ):
+        raise ValueError("invalid EPG cotangent descriptor")
+
+
+def _check_rows(tables):
+    """Validate the source table once per tracked revision, before projection."""
+    pulses, _ = _profile_pulses((tables.pulse_ints, tables.pulse_values))
+    ids = _profile_input(tables.sample_ints, 2, torch.int32, "sample indices")
+    times = _profile_input(tables.sample_times, 2, torch.float32, "sample times")
+    n = len(ids)
+    if (
+        ids.shape[1] != 3 + int(tables.lengths is not None)
+        or not 2 <= times.shape[1] < 2**31
+        or len(times) != n
+        or tables.factors.shape != (n,)
+        or not 0 < tables.states < 2**31
+    ):
+        raise ValueError("invalid EPG sample table dimensions")
+    # The counts form a partition. Replay must never advance j beyond n.
+    start, end = pulses[:, 4], pulses[:, 2]
+    if (
+        int(start[0]) != 0
+        or int(end[-1]) != n
+        or not torch.equal(start[1:], end[:-1])
+        or bool((end < start).any())
+    ):
+        raise ValueError("invalid EPG sample partition")
+    if (
+        bool((ids[:, 1] < 0).any())
+        or bool((pulses[:, 1] < 0).any())
+        or bool((pulses[:, 3] < 1).any())
+        or bool((pulses[:, 3] > tables.states).any())
+    ):
+        raise ValueError("invalid EPG state index")
+    if not torch.equal(ids[:, 2], torch.arange(n, dtype=torch.int32, device="cpu")):
+        raise ValueError("invalid EPG sample destination")
 
 
 def _profile_pulses(fixed):

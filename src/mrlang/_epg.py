@@ -32,7 +32,7 @@ import torch
 
 from ._autograd import plain
 from ._call import call
-from ._epg_profile import ARRAY, _check_derivatives, _check_profile
+from ._epg_profile import ARRAY, _check_forward, _check_maps, _check_profile
 from ._links import (
     BY_DELAY,
     BY_EFFICIENCY,
@@ -1125,12 +1125,14 @@ def simulate(
             raise ValueError("invalid CPU EPG projection basis, parts or output rows")
         if not basis.shape[1]:
             return
-    if wrt and device.type == "cpu" and tables.profile is not None:
-        rows = tables.samples if basis is None else basis.shape[1] * tables.parts
-        _check_derivatives(signal, jacobian, chain, amplitude, rows, len(wrt), voxels)
     given = (basis, wrt, amplitude, chain, jacobian)
-    if tables.profile is not None and not REPEATED:
-        if simulated(tables, tissue, signal, *given):
+    if tables.profile is not None:
+        checked = (
+            _check_forward(tables, tissue, signal, *given)
+            if device.type == "cpu"
+            else None
+        )
+        if not REPEATED and simulated(tables, tissue, signal, *given, checked):
             return
     several = tables.profile is not None and tables.profile.shape[0] > 1
     # A card's kernels without pools take the mean themselves.
@@ -1264,6 +1266,8 @@ def _launch(
         )
     keep = [tissue["T1"], tissue["T2"]] + ([b1] if b1 is not None else [])
     keep += [tissue[name] for name in (*PROPERTIES[3:7], "velocity") if name in tissue]
+    if device.type == "cpu" and tables.profile is not None:
+        _check_maps(keep, voxels)
     if tables.profile is not None:
         whole = averages(kind, capacity)
         profile = tables.profile_on(device, whole)

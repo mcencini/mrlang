@@ -1792,8 +1792,8 @@ use a fixed number of descriptors independent of the voxel count.
 Overlapping envelopes in other strided layouts can conservatively fail.
 
 The guard assumes ordinary virtual addressing with no alternate
-mappings onto the same physical bytes. Output separation from tissue,
-pulse, profile and basis buffers remains a caller obligation.
+mappings onto the same physical bytes. The forward checks extend to
+the input mappings listed below.
 The proof assumes stable views, valid source rows
 and part and coefficient indices, sufficient private stack, and the
 group assignment conditions below. It excludes the intervening physics
@@ -1810,6 +1810,51 @@ and aliases of both outputs with each derivative input before dispatch.
 ```sh
 python -m pytest -q compiler/test/test_profile_derivative_certificate.py src/tests/test_epg_profile.py
 (cd verification && lake build MriVerification.ProfileDerivativeProducts MriVerification.ProfileAlias)
+```
+
+### CPU EPG sample routing and accumulation
+
+Before the first shortcut or slice accumulation, the CPU
+[forward entry](../../src/mrlang/_epg.py) validates even signal-only
+descriptors. Both signal and derivative destinations must be separate
+from tissue maps, pulse and sample tables, factors, profile, pool
+lengths, basis and the active cached projection and profile tensors.
+The native repeat entry also checks the actual compacted table,
+rotations and profile before launch. The [runtime tests](../../src/tests/test_epg_profile.py)
+exercise read/write aliases and verify the affected outputs are
+unchanged even when averaging would normally zero them.
+
+At each tracked revision, [_check_rows](../../src/mrlang/_epg_profile.py)
+checks that pulse intervals partition the samples, state counts fit the
+train and source samples have canonical destinations. Nonnegative
+sample orders can exceed the held state count, which signifies a zero
+contribution. The [repeat shortcut](../../src/mrlang/_repeats.py)
+checks that the region replayed by the matrix ends at the expected
+sample and that compressed basis destinations fit the output.
+The scan of source rows runs once per changed table. A compacted
+projection also checks the range of its cached destination column
+on each repeat dispatch. Normal and derivative launches validate
+real map widths, including broadcast inputs. Both
+[adjoint paths](../../src/mrlang/_adjoint.py) check the actual
+cotangent shape and storage before making contiguous copies.
+
+[ProfileSamples](../../verification/MriVerification/ProfileSamples.lean)
+bounds the repeated sample index in [Voxel::run](../../runtime/repeats.h),
+the two factor components and the aligned private accumulation array
+in [the repeat worker](../../runtime/cpu/repeats.cpp). For the
+[native adjoint](../../runtime/cpu/epg_adjoint.cpp), it bounds both
+components of the cotangent at each active batch lane, also for the
+directional input. These source-level arithmetic results assume
+the checked row partition, valid vector alignment, allocation and
+sizes, correct launch arguments and the displayed index formulas.
+They exclude full C++ or binary correspondence, untracked writes
+through external aliases, forged internal caches, changes during
+execution, general pool and scratch arithmetic and the remaining
+physics and accumulation loops of the generated workers.
+
+```sh
+python -m pytest -q src/tests/test_epg_profile.py src/tests/test_epg_cache.py
+(cd verification && lake build MriVerification.ProfileSamples)
 ```
 
 ### CPU EPG group assignment and atomic tickets

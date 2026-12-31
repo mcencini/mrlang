@@ -42,7 +42,7 @@ from ._epg import (
     simulate,
     simulation_kind,
 )
-from ._epg_profile import _check_profile, _profile_input
+from ._epg_profile import _check_cotangent, _check_maps, _check_profile, _profile_input
 from ._links import PER_ROW, PER_SAMPLE, Links
 from ._pools import (
     POOL_PROPERTIES,
@@ -172,6 +172,10 @@ def _sweep(tables, tissue, cotangent, direction, change, pools=None):
     """One call of the module.  With ``pools`` the tissue holds only the maps
     that act on a pulse."""
     device, voxels = cotangent.device, cotangent.shape[-1]
+    if device.type == "cpu" and tables.profile is not None:
+        _check_cotangent(cotangent, tables.samples, voxels)
+        if change is not None:
+            _check_cotangent(change, tables.samples, voxels)
     lib = adjoint_library(device.type)
     if lib is None:
         raise NotImplementedError(
@@ -188,6 +192,11 @@ def _sweep(tables, tissue, cotangent, direction, change, pools=None):
 
     held = {n: flat(t) for n, t in tissue.items() if n not in PER_PULSE}
     moved = {n: flat(t) for n, t in (direction or {}).items()}
+    if device.type == "cpu" and tables.profile is not None:
+        _check_maps(
+            (t for maps in (held, moved) for name, t in maps.items() if name in TISSUE),
+            voxels,
+        )
     v = cotangent.detach().resolve_conj().resolve_neg().contiguous()
     dv = (
         None
@@ -474,6 +483,8 @@ def _generated(tables, tissue, cotangent, kind, wrt=(), pools=None):
     """One sweep back by a kernel of the compiler's: ``mri.epg`` with ``back``.
     With ``pools`` the tissue holds only the maps that act on a pulse."""
     device, voxels = cotangent.device, cotangent.shape[-1]
+    if device.type == "cpu" and tables.profile is not None:
+        _check_cotangent(cotangent, tables.samples, voxels, 1 + len(wrt))
     step = _at_once(tables, device, *(pools or (1, False))[:2], len(wrt))
     if voxels > step:
         parts = []
@@ -505,6 +516,8 @@ def _generated(tables, tissue, cotangent, kind, wrt=(), pools=None):
     names = ("T1", "T2", "B1") + (("B0", "inv_efficiency", "T2prime") if kind else ())
     names += ("D",) * ("diffusion" in kind) + ("velocity",) * ("flow" in kind)
     given = [maps[n].detach().to(torch.float32) for n in names]
+    if device.type == "cpu" and tables.profile is not None:
+        _check_maps(given, voxels)
     if tables.profile is not None:
         profile = tables.profile_on(device)
         given.append(profile)
@@ -520,7 +533,7 @@ def _generated(tables, tissue, cotangent, kind, wrt=(), pools=None):
     numbers = _numbers(tables, count, semisolid, len(wrt))
     entries = rows * PER_PULSE_BACK + samples * PER_SAMPLE_BACK
     by_tissue = torch.empty((len(TISSUE), voxels), device=device)
-    v = torch.view_as_real(cotangent.detach().resolve_conj()).flatten(-2)
+    v = torch.view_as_real(cotangent.detach().resolve_conj().resolve_neg()).flatten(-2)
     given += [tables.states, v[:, 0].contiguous()]
     if wrt:
         one = torch.ones(voxels, device=device)
