@@ -1,4 +1,4 @@
-"""CPU development matrix of volume MRF reconstructions. See docs/design/volume-mrf.md."""
+"""CPU volume MRF reconstructions. See docs/design/volume-mrf.md."""
 
 import argparse
 import json
@@ -352,7 +352,8 @@ def compare(rows):
                 best = min(fixed, key=lambda x: x[metric])
                 divisor = 1024 if metric == "peak_kib" else 1
                 cols.append(
-                    f"{auto[metric]/divisor:.1f} / {best[metric]/divisor:.1f} {best['method']}"
+                    f"{auto[metric]/divisor:.1f} / "
+                    f"{best[metric]/divisor:.1f} {best['method']}"
                 )
             print("| " + " | ".join(cols) + " |")
 
