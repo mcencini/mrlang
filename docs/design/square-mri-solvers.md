@@ -1,0 +1,163 @@
+# Square systems and MRI solver applicability
+
+## Which equation is being solved?
+
+This audit covers fixed systems and the changing-preconditioner question
+in [#290](https://github.com/mcencini/mrlang/issues/290). Test names below
+refer to `src/tests/test_*.py`. The two new experiments are synthetic.
+No automatic policy changes.
+
+| MRI problem and structural evidence | Current route, derivative contract and reference |
+|---|---|
+| Cartesian or direct non-Cartesian least squares, possibly rectangular | `least_squares` uses paired native forward and adjoint products for LSQR/LSMR. The adjoint uses conjugate transpose. Positive damping makes the normal positive definite. Compare SciPy and dense complex128 solutions in `least_squares`, implicit derivatives in `least_squares_grad`. With zero damping, a normal can have a kernel. |
+| Masked gradient fitting and unobserved components | [PeriodicPoisson](periodic-poisson.md) checks explicit gauges and range compatibility, with a CPU double FFT and independent pseudoinverse in `periodic_poisson`. See the [null-space analysis](nullspace-solver-contract.md) for why a residual alone cannot certify a representative. |
+| Positive damped image normal | `cg` binds a native product or callback, with fixed positive definite inverse scaling. [Field splits](field-split.md) and [two levels](screened-poisson.md) have bounded setup and dense checks. Circulant approximations require positive spectra in the admitted space. `cg_steps` checks finite traces separately from implicit solution derivatives. |
+| Sparse regularization, image constraints and nonlinear models | ADMM, FISTA and IRGNM use the existing proximal or linearized loops and tapes. A positive normal within an iteration gives no positivity certificate for a constraint multiplier system. Variable projection eliminates amplitude in eligible voxel fits. See `varpro`, `step_gradients` and the [solver overview](solvers.md). Preserve explicit outer loops and chosen derivative semantics. |
+| Hard Fourier samples and spatial quadratic penalty | The full KKT system below is Hermitian indefinite. With known orthonormal sampling rows, elimination admits existing CG. Compare full complex128 KKT and realified SciPy MINRES in `square_mri`. |
+| Calibrated coil prediction on missing samples | No symmetry guarantee. Explicit restarted GMRES uses only forward products. Compare independent shift matrices, direct solve, SciPy GMRES and native LSQR/LSMR in `square_mri`. |
+| Changing inner accuracy or updated coil scaling within a solve | A flexible right-preconditioned method must retain each actual direction. `test_last_scaling_cannot_recover_a_variable_basis` gives a two-coil counterexample. No admitted variable preconditioner in GMRES. |
+
+## Explicit restarted GMRES
+
+```python
+import mrlang as mr
+import torch
+
+matrix = torch.tensor([[2, 1j], [1, 1]], dtype=torch.complex64)
+a = mr.Mix(matrix, (2,), axis=0)
+b = torch.tensor([1, 0], dtype=torch.complex64)
+r = mr.gmres(a, b, restart=2, iters=20, tol=1e-5)
+if not r.converged:
+    raise RuntimeError((r.status, r.residual))
+```
+
+The operator must map a space to itself and pass the fixed CPU
+`least_squares` checks. Supply complex64 data. No arbitrary callbacks,
+trainable tensors, preconditioning, transforms or implicit gradients.
+Use the ordinary complex Euclidean pairing. The loop starts from zero
+and never forms a normal. The caller specifies a total Arnoldi step cap
+and restart interval from 1 through 128. Matrix-free products use existing
+MRLang operator plans. A Python loop builds a complex128 Arnoldi basis
+by twice-applied classical Gram-Schmidt. LAPACK via
+`torch.linalg.lstsq(driver="gelsd")` solves the small Hessenberg
+least-squares problem at each cycle end. The implementation follows
+[Saad and Schultz, 1986](https://doi.org/10.1137/0907058).
+SciPy is an optional test reference.
+
+Re-evaluate the **original equation** on the returned complex64 iterate
+at each cycle end, final step or breakdown. Only
+`||a(x)-b|| <= tol ||b||` grants success. A zero load returns zero
+without products. Otherwise each cycle costs one readback in addition
+to one forward product per step. A new basis starts from the fresh
+residual. When the remaining direction is at most 32 double epsilons
+times its initial norm, the cycle ends with `breakdown=True`. This can
+be successful. Inspect `status` for `converged`, `breakdown` or
+`iteration_limit`. Nonfinite products or residuals raise. In a singular
+system this result makes no promise of minimum norm or gauge.
+
+For n entries and m = min(restart, iters, n), solver state reserves
+`16 ((m+12)n + 4(m+1)^2)` bytes for the basis, vector temporaries
+and projected arrays. The state cap and enclosing budget are checked
+before basis allocation. Operator plans share the enclosing budget.
+This model excludes caller inputs, operator arrays and library scratch.
+It does not measure total process memory. No automatic shortening or
+method fallback. The mixed-precision operator and basis can stagnate at
+tight tolerance. See `gmres` for an orthogonality stress, a short final
+cycle, successful and unsuccessful breakdown, direct solutions and limits.
+
+## Nonsymmetric coil consistency
+
+The 16 by 16 two-coil example measures every third Fourier row plus
+seven central rows. Fit a complex 3 by 3 convolution G from the central
+5 by 5 target region using all eight neighboring offsets in both coils.
+Ridge here affects calibration only. For measured data y zero-filled at
+missing sites and missing mask U, seek a completion `y + U z` satisfying
+
+```text
+U (I - G) U z = -U (I - G) y.
+```
+
+This is a fixed point on the missing sites. It does not impose
+self-consistency on measured sites. The chosen equation preserves every
+measurement. The full-space representation has zero measured rows and
+columns, and the zero initial state and products stay on missing sites.
+The test independently builds G from physical shifts, compresses to the
+160 unknowns and compares a complex128 direct solution with SciPy GMRES
+and the MRLang result. The operator implementation uses
+`Sampling @ FFT @ Mix @ FFT.H @ Sampling` with the image-space symbol
+of the calibrated defect. No Hermitian assumption follows from these
+factors.
+
+All rows below passed the common independent relative equation residual
+target of 1e-5. Native LSQR/LSMR check their relative **normal**
+residual at 2e-6 every step. GMRES checks its equation at 1e-5 every
+eight steps. The cap is 300. Products include readbacks and both
+directions. The independent solution error is relative to the direct
+solution. The table shows median elapsed milliseconds for five warm calls
+after one excluded call on a shared CPU, including solver setup and
+excluding common calibration, operator construction and dense references.
+
+| Ridge | Method | Products | Modeled state bytes | Equation residual | Solution error | ms |
+|---|---|---:|---:|---:|---:|---:|
+| 0.01 | LSQR | 573 | 24,576 | 7.01e-6 | 4.45e-5 | 22.39 |
+| 0.01 | LSMR | 565 | 28,672 | 9.67e-6 | 5.96e-5 | 40.37 |
+| 0.01 | GMRES(8) | 45 | 169,024 | 7.84e-6 | 3.86e-5 | 38.47 |
+| 1 | LSQR | 105 | 24,576 | 2.50e-6 | 3.62e-6 | 6.32 |
+| 1 | LSMR | 105 | 28,672 | 2.71e-6 | 4.40e-6 | 4.20 |
+| 1 | GMRES(8) | 18 | 169,024 | 1.24e-6 | 1.25e-6 | 11.70 |
+
+GMRES earned an explicit option for an equation requiring fewer forward
+products and no adjoint applications. Native least squares stayed faster
+at these small sizes in the best elapsed comparison and used much less
+workspace. Timings on a shared machine vary. There is no case here for
+automatic selection on latency grounds alone.
+
+## Indefinite hard constraints
+
+Take one coil and minimize `x.H W x / 2` subject to `M F x = y`,
+where M extracts acquired coefficients of the unitary Fourier transform
+and W is a positive spatial diagonal penalizing peripheral signal.
+The independent check builds the Hermitian matrix
+
+```text
+[ W      F.H M.H ] [ x ]   [ 0 ]
+[ M F        0   ] [ p ] = [ y ].
+```
+
+Its Schur complement in p is negative definite because M F has
+independent rows. Test both eigenvalue signs. With U the complementary
+mask, write `x = F.H (M.H y + U z)`. The reduced operator
+`U F W F.H U` is positive definite on the missing subspace. Apply
+zero-start CG there and recover `p = -M F W x`. Check the full residual
+including feasibility and compare both fields to the dense solution.
+This reduction requires the given hard Fourier constraint and positive W.
+
+The projected MRLang CG solve including recovery took 3.92 ms with
+relative KKT residual 9.00e-8. SciPy MINRES applied to the real and
+imaginary parts of the full complex Hermitian problem took 50 products,
+57.41 ms and reached 1.08e-7. The respective internal tolerances were
+1e-6 and 1e-8 with a 300-step cap. Both met the same 1e-5 independent
+target. Precision and implementation differ. This example supports
+retaining explicit reduction and CG. Defer a new MINRES implementation
+until a non-eliminable problem justifies it. Never send the full KKT
+matrix to CG.
+
+A changing inner inverse would need a flexible method with columns
+`z_j = B_j v_j` and a correction `sum_j y_j z_j`. Applying the latest
+inverse to the basis combination can give a wrong answer even when
+each inverse is positive diagonal. Neither measured problem requires
+that extra basis. Defer FGMRES pending a measured use case. No native
+GMRES loop, device, AOT or derivative claims are made here.
+
+### Reproduce
+
+With native CPU libraries available, run from the repository root with
+SciPy 1.17 or a compatible version.
+
+```bash
+export PYTHONPATH=$PWD:$PWD/src:$PWD/src/tests
+export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+export CUDA_VISIBLE_DEVICES='' MRLANG_WISDOM=0
+python -m pytest -q src/tests/test_{gmres,square_mri}.py
+python src/tests/test_square_mri.py
+```
