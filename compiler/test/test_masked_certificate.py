@@ -78,8 +78,9 @@ def extract(text, ty):
             f"(ptr nocapture, i32 immarg, <8 x i1>, <8 x {elem}>) #2"
         ),
     )
-    if expected != clean or any(v not in bases for v in (image, weights, output)):
-        raise ValueError("unexpected masked worker")
+    vector.check_worker(expected, clean, "masked worker", ty)
+    if any(v not in bases for v in (image, weights, output)):
+        raise ValueError(f"unexpected masked descriptors {image}, {weights}, {output}")
     return (
         f"⟨{int(last)+1}, {bases[image]}, {bases[weights]}, {bases[output]}, "
         f"{image_stride}, {weight_stride}, {cols}, {end}, none⟩ {limit}"

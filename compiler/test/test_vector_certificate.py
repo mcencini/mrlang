@@ -1,5 +1,6 @@
 """Reproduce the lane certificates from actual LLVM 18 vectorized products."""
 
+import difflib
 import re
 import subprocess
 from pathlib import Path
@@ -44,6 +45,21 @@ def template(suffix=""):
     return Template(
         Path(__file__).with_name(f"product-vector{suffix}.ll.in").read_text().rstrip()
     )
+
+
+def check_worker(expected, clean, label, ty):
+    """Report changed instructions even when pytest abbreviates the module."""
+    if expected == clean:
+        return
+    diff = difflib.unified_diff(
+        expected.splitlines(),
+        clean.splitlines(),
+        fromfile=f"checked {ty} worker",
+        tofile=f"emitted {ty} worker",
+        n=1,
+        lineterm="",
+    )
+    raise ValueError(f"unexpected {label}\n" + "\n".join(diff))
 
 
 def extract(text, ty):
@@ -128,8 +144,9 @@ def extract(text, ty):
     )
     # This includes the scalar fallback, branch guards, vector trip
     # count, shuffles, GEP element widths, alignments and barrier.
-    if expected != clean or any(v not in bases for v in (image, weights, output)):
-        raise ValueError("unexpected vector or scalar access")
+    check_worker(expected, clean, "vector or scalar access", ty)
+    if any(v not in bases for v in (image, weights, output)):
+        raise ValueError(f"unexpected vector descriptors {image}, {weights}, {output}")
     return (
         f"⟨{int(last)+1}, {bases[image]}, {bases[weights]}, {bases[output]}, "
         f"{cols}, {weights_per_row}, {int(scalar_last) + 1}, {vector_end}, {tail}⟩"
@@ -247,6 +264,17 @@ def test_reject_tail_mutations(name, ty, rows):
         assert changed != text, (name, old)
         with pytest.raises(ValueError):
             extract(changed, ty)
+
+
+def test_worker_mismatch_reports_changed_instruction():
+    text = vectorize(product("bf16", 3))
+    original = "%wide.vec = load <8 x float>, ptr %23, align 4"
+    altered = original.replace("align 4", "align 16")
+    with pytest.raises(ValueError) as error:
+        extract(text.replace(original, altered, 1), "bf16")
+    lines = str(error.value).splitlines()
+    assert "-" + original in lines
+    assert "+" + altered in lines
 
 
 if __name__ == "__main__":
