@@ -291,3 +291,26 @@ def test_fourier_mix_tuning_and_limits():
     direct = next(t for t in plan.trials if t.method == "direct")
     assert direct.rejection is None and direct.adjoint_iterations == (0, 0, 0)
     assert max(direct.adjoint_relative_residuals) <= plan.tol
+
+
+def test_card_solve_counts_its_own_arrays_once(monkeypatch):
+    # The samples of the measures are gone when CG runs: with them taken off the budget
+    # it had none left, and solved for one place of the volume after the other.
+    from mrlang import _mix_solve, _solvers, _stream
+
+    shape = (4, 16, 16)
+    op = mr.Diagonal(torch.rand(8, *shape), (8, *shape)) @ mr.FFT((8, *shape), (2, 3))
+    op = op @ mr.Coils(torch.randn(8, *shape, dtype=torch.complex64), shape)
+    b = torch.randn(op.oshape, dtype=torch.complex64)
+    image, left, cg = 8 * 4 * 16 * 16, [], _solvers.cg
+
+    def record(normal, rhs, **how):
+        left.append(_stream.budget(rhs.device))
+        return cg(normal, rhs, **how)
+
+    monkeypatch.setattr(_mix_solve, "_on_card", lambda _: True)
+    monkeypatch.setattr(_solvers, "cg", record)
+    with mr.memory(budget=7 * image):
+        out = mr.least_squares(op, b, damp=0.5, method="cg", allow_normal=True)
+    assert out.converged and out.state_bytes > 7 * image
+    assert left == [6 * image]

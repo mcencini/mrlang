@@ -101,6 +101,11 @@ order of the images) and nothing about encodings.
   their own.
 - **A transform, a matrix and the adjoint transform** along the innermost axis are one pass.
 - **Scales** are put on where the output is written.
+- **Weights that only the first images have** (`Factor::FIRST`, `Weight::first`): the unknowns of a
+  signal model that are real and have the amplitude, beside others that are not. A processor puts
+  them on in the pass of the model's matrix. On a card they go into a pass of their own over those
+  few images (`Limits::firsts`): asked for at every value, they cost all kernels of `any.cu`
+  registers, 54 for 48 and 141 for 128, so fewer blocks at once.
 - **Terms and blocks** of a sum, a stack or a row are products beside each other. Where all
   have the same factors but for their weights, they are more images of one product, so the
   segments of a field map or a stack of encodings need no pass of their own.
@@ -396,6 +401,14 @@ or output does, if passes through all of it work in more than lies there, and no
 takes it (`_apply.at_waists`). It is legal for every product, as the parts are the same
 factors. Each part then is a product of its own with ways of its own, and a solver holds one array
 between any number of them.
+
+A matrix over images at an end, such as the equations of a signal before the coils, ties all images
+together: as one set of passes no coil could go by itself. It is a **stage** of its own
+(`pieces::stages`), up to the narrowest place between it and the widest one, if the stages hold less
+than passes through all. Where a kernel is still listed for the whole it does the product, as it
+holds no array between. On a processor (4 threads, 12 echoes, 8 coils, 192 x 180, the normal
+operator) passes through all took 48 ms in 28.5 MiB, the stages 5.6 ms in 7.5 MiB, the listed kernel
+7.1 ms.
 
 ## Which way runs
 

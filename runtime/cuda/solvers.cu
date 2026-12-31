@@ -16,6 +16,7 @@
 #include <numeric>
 
 #include "../adam.h"
+#include "../common/joint.h"
 #include "../common/symbol.h"
 #include "../layers.h"
 #include "../lbfgs.h"
@@ -167,92 +168,23 @@ __global__ void k_scale(cx *z, const double *norms, Layout l, bool over) {
   }
 }
 
-/// c = t / max(|w|, t): shrinking w by t leaves (1 - c) w.
-/// The entries are those at `at`, where the threshold may be a part of t.
-MRLANG_HD real factor(real m, real t, const Layout &l, int64_t at, int part = 0) {
-  if (l.where) {
-    t *= l.factor(at, part);
-    return t > 0 ? t / fmax(sqrt(m), t) : real(0);
-  }
-  return t / fmax(sqrt(m), t);
-}
-MRLANG_HD cx factor(cx m, real t, const Layout &l, int64_t at) {
-  return {factor(m.x, t, l, at, 0), factor(m.y, t, l, at, 1)};
-}
-
-/// `ball`: c w, what that takes away.
-__global__ void k_shrink(cx *z, real t, Layout l, bool ball) {
-  const int64_t n = l.kept[0] * l.kept[1];
-  EACH(i, n) {
+/// Any step of common/joint.h, a thread for each group.  `parts`: of its gain, if that is asked
+/// for.
+template <class G, bool Gains> __global__ void k_grouped(G g, Layout l, double *parts) {
+  __shared__ double shared[Gains ? WIDTH : 1];
+  double sum = 0;
+  EACH(i, l.kept[0] * l.kept[1]) {
     const int64_t at = place(l, i);
-    real m = 0;
-    JOINT(o, l) m += square<real>(z[at + o]);
-    const real c = factor(m, t, l, at);
-    JOINT(o, l) z[at + o] = (ball ? c : 1 - c) * z[at + o];
+    cx s = {0, 0};
+    JOINT(o, l) s = g.add(s, at + o, g.point[at + o]);
+    const cx by = {l.factor(at), G::Two && l.pairs ? l.factor(at, 1) : real(1)};
+    if constexpr (Gains)
+      sum += g.gain(s, by);
+    const cx c = g.settle(s, by);
+    JOINT(o, l) g.put(at + o, c, g.point[at + o]);
   }
-}
-
-/// The square of an entry, and what a shrinkage by t makes of a sum of them: with pairs
-/// of real numbers, each number's.
-template <bool Pairs> MRLANG_HD auto squared(cx a) {
-  if constexpr (Pairs)
-    return each_by(a, a);
-  else
-    return square<real>(a);
-}
-
-/// See Cpu::shrink.
-template <bool Pairs, class W>
-__global__ void k_shrink_split(W w, cx *z, cx *u, real t, Layout l) {
-  const int64_t n = l.kept[0] * l.kept[1];
-  cx *const to = u ? u : z;
-  EACH(i, n) {
-    const int64_t at = place(l, i);
-    auto m = squared<Pairs>(cx{0, 0});
-    JOINT(o, l) {
-      const cx a = w(at + o);
-      to[at + o] = a;
-      m = m + squared<Pairs>(a);
-    }
-    const auto c = factor(m, t, l, at);
-    JOINT(o, l) {
-      const cx a = to[at + o];
-      z[at + o] = each_by(less(1, 1, c), a);
-      if (u)
-        u[at + o] = each_by(c, a);
-    }
-  }
-}
-
-/// See Cpu::shrunk.
-template <bool Pairs, class F, class W> __global__ void k_shrunk(F f, W w, real t, Layout l) {
-  const int64_t n = l.kept[0] * l.kept[1];
-  EACH(i, n) {
-    const int64_t at = place(l, i);
-    auto m = squared<Pairs>(cx{0, 0});
-    JOINT(o, l) m = m + squared<Pairs>(w[at + o]);
-    const auto c = factor(m, t, l, at);
-    JOINT(o, l) f(at + o, c);
-  }
-}
-
-/// See Cpu::leaning.
-template <class F, class W, class P>
-__global__ void k_leaning(F f, W w, P p, real t, bool after, Layout l) {
-  const int64_t n = l.kept[0] * l.kept[1];
-  EACH(i, n) {
-    const int64_t at = place(l, i);
-    real m = 0, d = 0;
-    JOINT(o, l) {
-      const cx a = p[at + o];
-      m += square<real>(a);
-      d += dot<real>(a, w[at + o]);
-    }
-    const real length = sqrt(m), own = t * l.factor(at), size = after ? length + own : length;
-    const bool on = length > 0 && size > own;
-    const cx c = {on ? 1 - own / size : real(0), on ? own / size * d / m : real(0)};
-    JOINT(o, l) f(at + o, c);
-  }
+  if constexpr (Gains)
+    keep(parts, shared, sum);
 }
 
 /// A pass of common/differences.h, over fewer than 2^32 entries.
@@ -267,30 +199,6 @@ template <class P, bool Pairs> __global__ void k_near(P pass, Grid grid, int64_t
   }
   if (P::Out)
     keep(parts, shared, s[0]);
-}
-
-/// See Cpu::tangent.  `parts`: the scalar's, or null.
-template <class P>
-__global__ void k_tangent(cx *z, P p, real t, real lift, Layout l, bool rest,
-                          double *parts) {
-  __shared__ double shared[WIDTH];
-  const int64_t n = l.kept[0] * l.kept[1];
-  double sum = 0;
-  EACH(i, n) {
-    const int64_t at = place(l, i);
-    real m = 0, d = 0;
-    JOINT(o, l) {
-      cx a = p[at + o], b = z[at + o];
-      m += a.x * a.x + a.y * a.y;
-      d += a.x * b.x + a.y * b.y;
-    }
-    const real by = l.factor(at), length = sqrt(m);
-    const Bend bend(m, d, length, length + by * lift, by * t, rest);
-    sum -= bend.on ? by * d / length : real(0);
-    JOINT(o, l) z[at + o] = bend(z[at + o], p[at + o]);
-  }
-  if (parts)
-    keep(parts, shared, sum);
 }
 
 struct Turn {
@@ -567,27 +475,47 @@ struct Cuda : Passes<Cuda> {
         z, norms, l, over);
   }
 
-  void shrink(void *z, double t, const Layout &l, bool ball = false) {
-    k_shrink<<<blocks(l.kept[0] * l.kept[1]), WIDTH, 0, stream>>>(static_cast<cx *>(z), real(t), l,
-                                                                ball);
+  /// See Cpu::grouped.
+  template <bool Gains = false, class G>
+  void grouped(const G &g, const Layout &l, double *parts = nullptr) {
+    k_grouped<G, Gains><<<blocks(l.kept[0] * l.kept[1]), WIDTH, 0, stream>>>(g, l, parts);
   }
-  template <class W> void shrink(W w, void *z, void *u, double t, const Layout &l) {
-    const int64_t n = l.kept[0] * l.kept[1];
-    if (l.pairs)
-      k_shrink_split<true, W><<<blocks(n), WIDTH, 0, stream>>>(w, c(z), c(u), real(t), l);
+  void shrink(void *z_, double t, const Layout &l, bool ball = false) {
+    using namespace mrlang_joint;
+    auto *const z = static_cast<cx *>(z_);
+    const Entry<cx *> w{z};
+    if (ball)
+      grouped(shrinking(w, Taken{z}, t), l);
     else
-      k_shrink_split<false, W><<<blocks(n), WIDTH, 0, stream>>>(w, c(z), c(u), real(t), l);
+      grouped(shrinking(w, Left{z}, t), l);
+  }
+  template <class W> void shrink(W w, void *z_, void *u_, double t, const Layout &l) {
+    using namespace mrlang_joint;
+    cx *const z = static_cast<cx *>(z_), *const u = static_cast<cx *>(u_);
+    auto put = [&](auto f) {
+      const Noted<W> noted{w, u ? u : z};
+      if (l.pairs)
+        grouped(shrinking_pairs(noted, f, t), l);
+      else
+        grouped(shrinking(noted, f, t), l);
+    };
+    if (u)
+      put(Apart{z, u});
+    else
+      put(Left{z});
   }
   template <class W, class F> void shrunk(W w, double t, const Layout &l, F f) {
-    k_shrunk<false, F, W><<<blocks(l.kept[0] * l.kept[1]), WIDTH, 0, stream>>>(f, w, real(t), l);
+    using namespace mrlang_joint;
+    grouped(shrinking(Entry<W>{w}, Told<F>{f}, t), l);
   }
   template <class W, class F> void shrunk_pairs(W w, double t, const Layout &l, F f) {
-    k_shrunk<true, F, W>
-        <<<blocks(l.kept[0] * l.kept[1]), WIDTH, 0, stream>>>(f, w, real(t), l);
+    using namespace mrlang_joint;
+    grouped(shrinking_pairs(Entry<W>{w}, Told<F>{f}, t), l);
   }
   template <class W, class P, class F>
   void leaning(W w, P p, double t, bool after, const Layout &l, F f) {
-    k_leaning<<<blocks(l.kept[0] * l.kept[1]), WIDTH, 0, stream>>>(f, w, p, real(t), after, l);
+    using namespace mrlang_joint;
+    grouped(mrlang_joint::leaning(p, Entry<W>{w}, Told<F>{f}, t, after ? t : 0, false), l);
   }
   template <class P> void near(P pass, const Grid &grid, int64_t n, int slot) {
     double *parts = P::Out ? at(slot) : nullptr;
@@ -599,12 +527,15 @@ struct Cuda : Passes<Cuda> {
     k_near<P, false><<<blocks(n), WIDTH, 0, stream>>>(pass, grid, n, parts);
   }
   template <class P>
-  void tangent(void *z, P point, double t, double lift, const Layout &l, int slot,
+  void tangent(void *z_, P point, double t, double lift, const Layout &l, int slot,
                bool rest = false) {
-    if (slot >= 0) // a sum over another size may have filled more parts
-      clear(slot, 1);
-    k_tangent<<<blocks(l.kept[0] * l.kept[1]), WIDTH, 0, stream>>>(
-        c(z), point, real(t), real(lift), l, rest, slot < 0 ? nullptr : at(slot));
+    using namespace mrlang_joint;
+    auto *const z = static_cast<cx *>(z_);
+    const auto step = mrlang_joint::leaning(point, Entry<cx *>{z}, Leant{z}, t, lift, rest);
+    if (slot < 0)
+      return grouped(step, l);
+    clear(slot, 1); // a sum over another size may have filled more parts
+    grouped<true>(step, l, at(slot));
   }
   int low_rank(void *f, void *z, int rank, const int64_t *table, double t, void *room) {
     using Fn = const char *(*)(void *, int, const int64_t *, float, void *, void *);

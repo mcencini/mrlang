@@ -520,9 +520,7 @@ class Tables:
         cache = self.__dict__.setdefault("_profiles", {})
         key = str(device), whole
         if key not in cache:
-            if device.type == "cpu" and (
-                self.profile.ndim != 4 or not self.profile.shape[0]
-            ):
+            if self.profile.ndim != 4 or not self.profile.shape[0]:
                 raise ValueError("invalid EPG profile positions")
             some = self.profile if whole else self.profile[0]
             if device.type == "cpu" and not some.is_contiguous():
@@ -1112,8 +1110,8 @@ def simulate(
     voxels = signal.shape[-1]
     if voxels == 0:
         return
-    if device.type == "cpu" and basis is not None:
-        # The projected worker divides the output row count by the number
+    if basis is not None:
+        # The projected kernel divides the output row count by the number
         # of coefficients and uses the quotient to index part boundaries.
         if (
             basis.ndim != 2
@@ -1122,7 +1120,7 @@ def simulate(
             or basis.shape[0] * tables.parts != tables.samples
             or signal.shape != (basis.shape[1] * tables.parts, voxels)
         ):
-            raise ValueError("invalid CPU EPG projection basis, parts or output rows")
+            raise ValueError("invalid EPG projection basis, parts or output rows")
         if not basis.shape[1]:
             return
     args = (tables, tissue, signal, basis, wrt, amplitude, chain, jacobian)
@@ -1136,11 +1134,7 @@ def _simulate(tables, tissue, signal, basis, wrt, amplitude, chain, jacobian):
     device, voxels = signal.device, signal.shape[-1]
     given = (basis, wrt, amplitude, chain, jacobian)
     if tables.profile is not None:
-        checked = (
-            _check_forward(tables, tissue, signal, *given)
-            if device.type == "cpu"
-            else None
-        )
+        checked = _check_forward(tables, tissue, signal, *given)
         if not REPEATED and simulated(tables, tissue, signal, *given, checked):
             return
     several = tables.profile is not None and tables.profile.shape[0] > 1
@@ -1275,9 +1269,8 @@ def _launch(
         )
     keep = [tissue["T1"], tissue["T2"]] + ([b1] if b1 is not None else [])
     keep += [tissue[name] for name in (*PROPERTIES[3:7], "velocity") if name in tissue]
-    if device.type == "cpu" and tables.profile is not None:
-        _check_maps(keep, voxels)
     if tables.profile is not None:
+        _check_maps(keep, voxels, device)
         whole = averages(kind, capacity)
         profile = tables.profile_on(device, whole)
         keep.append(profile)
@@ -1289,9 +1282,12 @@ def _launch(
     if "shims" in kind:
         driven = driven_rows(tissue)
         keep.append(driven)
-    if device.type == "cpu" and tables.profile is not None:
+    if tables.profile is not None:
         _check_profile(
-            fixed, profile, b1, voxels, driven, tables.lengths is not None, whole=whole
+            *(fixed, profile, b1, voxels, driven, tables.lengths is not None),
+            whole=whole,
+            device=device,
+            rows=tables.pulse_ints,
         )
     keep += extra
     out = [torch.view_as_real(signal).flatten(-2)]

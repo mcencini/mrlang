@@ -6,6 +6,10 @@
 //   mri-reductions-innermost     reorder a pass so its parallel dimensions
 //                                come first; the reduction then runs inside
 //                                one kernel instead of one launch per term.
+//   mri-split-reductions         a sum over an image an axis at a time, each
+//                                with many threads.
+//   mri-card-functions           write out functions that a card has no
+//                                instruction for.
 //   mri-collapse-parallel-loops  make every outermost parallel loop
 //                                one-dimensional, so one tiling and one grid
 //                                mapping serve any rank.
@@ -33,21 +37,28 @@
 #include "mrlang/Dialect/MRI/MRIOps.h"
 #include "mrlang/Dialect/MRI/Passes.h"
 
+#include "Arithmetic.h"
+
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
+#include "mlir/Dialect/Complex/IR/Complex.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Linalg/Transforms/Transforms.h"
+#include "mlir/Dialect/Math/IR/Math.h"
+#include "mlir/Dialect/Math/Transforms/Passes.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/SCF/Utils/Utils.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Interfaces/CallInterfaces.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Interfaces/ViewLikeInterface.h"
 #include "mlir/Pass/PassRegistry.h"
+#include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "mlir/Transforms/LoopInvariantCodeMotionUtils.h"
 
 #include <numeric>
@@ -83,6 +94,223 @@ struct ReductionsInnermostPass
         op.emitError("could not move the reduction innermost");
         return signalPassFailure();
       }
+    }
+  }
+};
+
+/// A sum over a whole image for a few answers would be a handful of threads, each
+/// with all of the image to read.  It is taken an axis at a time instead: the first
+/// sum runs along the axis farthest out, with a thread for every place of the others
+/// and for every answer, so that threads side by side read places side by side; what
+/// they leave is summed along the next axis, and so on.
+///
+/// Legal where the answer of a loop is what was there plus a term that does not
+/// know it, for the order of a sum is free.  It is done while the answers alone give
+/// a card fewer than `threads` to do, and where the sizes are known.  It costs an
+/// array of one plane for each answer.
+struct SplitReductionsPass
+    : PassWrapper<SplitReductionsPass, OperationPass<func::FuncOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(SplitReductionsPass)
+  SplitReductionsPass() = default;
+  SplitReductionsPass(const SplitReductionsPass &other) : PassWrapper(other) {}
+  StringRef getArgument() const final { return "mri-split-reductions"; }
+  StringRef getDescription() const final {
+    return "Sum over an image an axis at a time, each with many threads";
+  }
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<arith::ArithDialect, complex::ComplexDialect,
+                    linalg::LinalgDialect, tensor::TensorDialect>();
+  }
+  Option<int64_t> threads{
+      *this, "threads", llvm::cl::init(1 << 16),
+      llvm::cl::desc("As many at once are enough for any card")};
+
+  /// Whether `v` is `sum` plus a term, and `sum` is read for nothing else.
+  static bool adds(Value v, Value sum) {
+    auto plus = [](Value v, Value part) {
+      auto add = v.getDefiningOp<arith::AddFOp>();
+      return add && part.hasOneUse() &&
+             (add.getLhs() == part || add.getRhs() == part);
+    };
+    if (!isa<ComplexType>(sum.getType()))
+      return plus(v, sum);
+    auto pair = v.getDefiningOp<complex::CreateOp>();
+    if (!pair || !llvm::hasNItems(sum.getUses(), 2))
+      return false;
+    complex::ReOp re;
+    complex::ImOp im;
+    for (Operation *user : sum.getUsers()) {
+      if (auto op = dyn_cast<complex::ReOp>(user))
+        re = op;
+      else if (auto op = dyn_cast<complex::ImOp>(user))
+        im = op;
+    }
+    return re && im && plus(pair.getReal(), re) && plus(pair.getImaginary(), im);
+  }
+
+  static Value zero(OpBuilder &b, Location l, Type kind) {
+    auto pair = dyn_cast<ComplexType>(kind);
+    Type real = pair ? pair.getElementType() : kind;
+    Value none = b.create<arith::ConstantOp>(l, b.getFloatAttr(real, 0.0));
+    return pair ? Value(b.create<complex::CreateOp>(l, kind, none, none)) : none;
+  }
+
+  /// `op` with its first sum along one axis, and the sums that are left.
+  linalg::GenericOp split(linalg::GenericOp op) {
+    if (op.getNumDpsInits() != 1 || !op.hasPureTensorSemantics())
+      return {};
+    SmallVector<unsigned> parallel, reduction;
+    op.getParallelDims(parallel);
+    op.getReductionDims(reduction);
+    SmallVector<int64_t> range = op.getStaticLoopRanges();
+    if (reduction.size() < 2 || llvm::any_of(range, ShapedType::isDynamic))
+      return {};
+    int64_t answers = 1;
+    for (unsigned d : parallel)
+      answers *= range[d];
+    OpOperand *init = op.getDpsInitOperand(0);
+    AffineMap to = op.getMatchingIndexingMap(init);
+    Value sum = op.getMatchingBlockArgument(init);
+    Type kind = sum.getType();
+    if (answers >= threads || !to.isProjectedPermutation() ||
+        to.getNumResults() != parallel.size() ||
+        !isa<FloatType, ComplexType>(kind) ||
+        !adds(op.getBlock()->getTerminator()->getOperand(0), sum))
+      return {};
+
+    IRRewriter b(op.getContext());
+    b.setInsertionPoint(op);
+    Location loc = op.getLoc();
+    MLIRContext *context = b.getContext();
+    const unsigned loops = range.size(), held = to.getNumResults();
+    SmallVector<AffineExpr> places(to.getResults());
+    SmallVector<int64_t> shape;
+    for (AffineExpr e : places)
+      shape.push_back(range[cast<AffineDimExpr>(e).getPosition()]);
+    auto iterators = op.getIteratorTypesArray();
+    for (unsigned d : ArrayRef(reduction).drop_front()) {
+      places.push_back(b.getAffineDimExpr(d));
+      shape.push_back(range[d]);
+      iterators[d] = utils::IteratorType::parallel;
+    }
+    Value empty = b.create<tensor::EmptyOp>(loc, shape, kind);
+    Value none = b.create<linalg::FillOp>(loc, zero(b, loc, kind), empty).getResult(0);
+    SmallVector<AffineMap> maps = op.getIndexingMapsArray();
+    maps.back() = AffineMap::get(loops, 0, places, context);
+    auto first = b.create<linalg::GenericOp>(loc, TypeRange{none.getType()},
+                                             op.getDpsInputs(), ValueRange{none},
+                                             maps, iterators);
+    first.getRegion().takeBody(op.getRegion());
+
+    SmallVector<utils::IteratorType> rest(shape.size(), utils::IteratorType::reduction);
+    std::fill(rest.begin(), rest.begin() + held, utils::IteratorType::parallel);
+    auto second = b.create<linalg::GenericOp>(
+        loc, TypeRange{init->get().getType()}, ValueRange{first.getResult(0)},
+        ValueRange{init->get()},
+        ArrayRef<AffineMap>{b.getMultiDimIdentityMap(shape.size()),
+                            AffineMap::get(shape.size(), 0, firstDims(b, held), context)},
+        rest, [&](OpBuilder &nb, Location l, ValueRange args) {
+          Value term = args[0], sum = args[1], all;
+          if (isa<ComplexType>(kind)) {
+            Value re = nb.create<arith::AddFOp>(l, nb.create<complex::ReOp>(l, sum),
+                                                nb.create<complex::ReOp>(l, term));
+            Value im = nb.create<arith::AddFOp>(l, nb.create<complex::ImOp>(l, sum),
+                                                nb.create<complex::ImOp>(l, term));
+            all = nb.create<complex::CreateOp>(l, kind, re, im);
+          } else {
+            all = nb.create<arith::AddFOp>(l, sum, term);
+          }
+          nb.create<linalg::YieldOp>(l, all);
+        });
+    b.replaceOp(op, second.getResults());
+    return second;
+  }
+
+  static SmallVector<AffineExpr> firstDims(OpBuilder &b, unsigned count) {
+    SmallVector<AffineExpr> dims;
+    for (unsigned d = 0; d < count; ++d)
+      dims.push_back(b.getAffineDimExpr(d));
+    return dims;
+  }
+
+  void runOnOperation() override {
+    SmallVector<linalg::GenericOp> ops;
+    getOperation().walk([&](linalg::GenericOp op) { ops.push_back(op); });
+    for (linalg::GenericOp op : ops)
+      while (op)
+        op = split(op);
+  }
+};
+
+/// Functions of a number that a card has no instruction for.  Lowered as they are they
+/// become calls into a library of NVIDIA's compiler, and the driver then refuses the
+/// kernel.  Roots and magnitudes are instructions; exponentials, logarithms, sines and
+/// cosines in single precision are written out.
+struct CardFunctionsPass
+    : PassWrapper<CardFunctionsPass, OperationPass<ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(CardFunctionsPass)
+  StringRef getArgument() const final { return "mri-card-functions"; }
+  StringRef getDescription() const final {
+    return "Write out functions that a card has no instruction for";
+  }
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<arith::ArithDialect, LLVM::LLVMDialect, math::MathDialect,
+                    vector::VectorDialect>();
+  }
+
+  /// The operations in kernels that `take` is true for.
+  SmallVector<Operation *> found(function_ref<bool(Operation *)> take) {
+    SmallVector<Operation *> ops;
+    getOperation().walk([&](gpu::GPUFuncOp func) {
+      func.walk([&](Operation *op) {
+        if (take(op))
+          ops.push_back(op);
+      });
+    });
+    return ops;
+  }
+
+  void runOnOperation() override {
+    // Exponentials and logarithms as MLIR writes them, after Cephes.
+    SmallVector<Operation *> curves = found([](Operation *op) {
+      return isa<math::ExpOp, math::LogOp>(op) && op->getResult(0).getType().isF32();
+    });
+    if (!curves.empty()) {
+      RewritePatternSet patterns(&getContext());
+      populateMathPolynomialApproximationPatterns(patterns);
+      GreedyRewriteConfig config;
+      config.strictMode = GreedyRewriteStrictness::ExistingAndNewOps;
+      if (failed(applyOpPatternsAndFold(curves, std::move(patterns), config)))
+        return signalPassFailure();
+    }
+    for (Operation *op : found([](Operation *op) {
+           return isa<math::MathDialect>(op->getDialect());
+         })) {
+      auto real = dyn_cast<FloatType>(op->getResult(0).getType());
+      if (!real || !(real.isF32() || real.isF64()))
+        continue;
+      OpBuilder b(op);
+      const mrlang::mri::Math m{b, op->getLoc(), real, 1};
+      Value x = op->getOperand(0), y;
+      if (isa<math::SinOp>(op) && real.isF32()) {
+        y = m.sincos(x).first;
+      } else if (isa<math::CosOp>(op) && real.isF32()) {
+        y = m.sincos(x).second;
+      } else {
+        const char *name = isa<math::SqrtOp>(op)    ? "llvm.sqrt"
+                           : isa<math::AbsFOp>(op)  ? "llvm.fabs"
+                           : isa<math::FloorOp>(op) ? "llvm.floor"
+                                                    : nullptr;
+        if (!name)
+          continue;
+        // By name: the way to NVVM refuses LLVM's own operations for them.
+        const std::string full = std::string(name) + (real.isF64() ? ".f64" : ".f32");
+        y = b.create<LLVM::CallIntrinsicOp>(op->getLoc(), TypeRange{real},
+                                            b.getStringAttr(full), ValueRange{x})
+                .getResult(0);
+      }
+      op->getResult(0).replaceAllUsesWith(y);
+      op->erase();
     }
   }
 };
@@ -723,6 +951,8 @@ void mrlang::mri::registerDevicePasses() {
   PassRegistration<ParallelizeOuterLoopsPass>();
   PassRegistration<CopiesToLinalgPass>();
   PassRegistration<ReductionsInnermostPass>();
+  PassRegistration<SplitReductionsPass>();
+  PassRegistration<CardFunctionsPass>();
   PassRegistration<CollapseParallelLoopsPass>();
   PassRegistration<AllocOnDevicePass>();
   PassRegistration<NarrowIndexDivisionsPass>();

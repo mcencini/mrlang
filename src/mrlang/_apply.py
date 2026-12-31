@@ -336,7 +336,8 @@ def _in_order(op: LinearOperator) -> tuple[list, list, list[int], int]:
 
 def at_waists(op: LinearOperator, device: torch.device, dtype) -> list | None:
     """The parts of ``op`` where it is cut at its waists: where passes through all of it
-    would hold more than lies between the parts, whatever kernels there are."""
+    would hold more than lies between the parts, whatever kernels there are; and beside
+    a matrix over images at an end, which would tie all that lies behind it together."""
     key = "waists", device, dtype
     if key in op._kept:
         return op._kept[key]
@@ -344,10 +345,14 @@ def at_waists(op: LinearOperator, device: torch.device, dtype) -> list | None:
     if op.__dict__.get("_whole") or op.__dict__.get("_in_lines"):
         return None
     order, after, between, ends = _in_order(op)
-    cuts = extension().waists(tuple(between), ends)
+    cuts, staged = extension().waists(tuple(between), ends), False
+    if not cuts and between:
+        mixes = tuple(int(isinstance(getattr(f, "op", f), Mix)) for f in order)
+        cuts, staged = extension().stages(tuple(between), mixes), True
     if not cuts or any(_native(f) for f in order):
         return None
-    if _there(_product(order), device, dtype):  # slices excited together, told apart
+    there = _there(_product(order), device, dtype)
+    if there and not staged:  # slices excited together, told apart
         return None
 
     def passes(part: LinearOperator):
@@ -360,6 +365,20 @@ def at_waists(op: LinearOperator, device: torch.device, dtype) -> list | None:
     if whole is not None and whole.work <= max(between[c - 1] for c in cuts):
         return None
     parts = [_product(run) for run in _between(order, cuts)]
+    if staged:
+        if whole is None:
+            return None
+        held, before = 0, 0
+        for part, behind in zip(
+            parts, [*(between[c - 1] for c in cuts), 0], strict=True
+        ):
+            work = getattr(passes(part), "work", 0)
+            held, before = max(held, before + behind + work), behind
+        if held >= whole.work:
+            return None
+        op._kept["staged", device] = there  # its kernel is left to do it
+        if there:
+            return None
     if all(passes(part) or _there(part, device, dtype) for part in parts):
         op._kept[key] = parts + after
     return op._kept[key]
@@ -377,6 +396,9 @@ def _parts(
     if (device, dtype) in kept:
         return kept[device, dtype]
     kept[device, dtype] = None
+    if (parts := at_waists(op, device, dtype)) is not None:
+        kept[device, dtype] = parts
+        return parts
     order, after, between, ends = _in_order(op)
     if (
         op.__dict__.get("_whole")
@@ -386,9 +408,6 @@ def _parts(
     ):
         return None
 
-    if (parts := at_waists(op, device, dtype)) is not None:
-        kept[device, dtype] = parts
-        return parts
     if _there(_product(order), device, dtype):
         return None
     runs = _runs(order, device, dtype)
