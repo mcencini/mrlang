@@ -664,7 +664,9 @@ def _with_kernels(G, C: Multiply, W: torch.Tensor) -> Coils | None:
         maps = maps_of(C).reshape(C.oshape).to(torch.complex64)
         batch = len(C.oshape) - 1 > W.dim() - 3
         made = combined(maps if batch else maps[:, None], W.to(maps.device))
-        storage = torch.bfloat16 if C.pairs else None
+        # Combining maps creates new values. The stored precision of the
+        # original maps does not permit rounding this product a second time.
+        storage = torch.complex64 if C._asked else None
         made = Coils(made.reshape(C.oshape), C.ishape, storage=storage)
     if made is not None:
         kept[id(G.kernels)] = (G.kernels, made)
