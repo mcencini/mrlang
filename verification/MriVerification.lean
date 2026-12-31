@@ -52,6 +52,7 @@ import MriVerification.LocalityMasks
 import MriVerification.StencilClamp
 import MriVerification.StencilShift
 import MriVerification.StencilProducts
+import MriVerification.StencilAccessProducts
 
 -- Review trusted axioms explicitly in CI. The guarded commands also reject
 -- a changed assumption set (e.g. sorryAx); do not just grep for "sorry".

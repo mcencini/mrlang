@@ -29,8 +29,7 @@ def types(case):
     )
 
 
-@functools.cache
-def lowered(k, adj):
+def source(k, adj):
     case = CASES[k]
     mode, _, _, terms = case
     grid, weights = types(case)
@@ -47,6 +46,12 @@ def lowered(k, adj):
       return %y : {grid}
     }}
     """
+    return text
+
+
+@functools.cache
+def lowered(k, adj):
+    text = source(k, adj)
     return subprocess.run(
         [OPT, "--mri-lower-to-linalg", "--canonicalize", "--cse", "-"],
         input=text,
@@ -68,14 +73,19 @@ def value(rhs, env, shape, index):
         return []
     if m := re.fullmatch(r"linalg.index ([01]) : index", rhs):
         return index[int(m[1])]
-    if m := re.fullmatch(r"tensor.extract (%arg[01])\[([^]]+)\] : (.+)", rhs):
+    loads = env.get(None)
+    instruction = r"tensor\.extract" if loads is None else r"memref\.load"
+    dtype = "tensor" if loads is None else "memref"
+    if m := re.fullmatch(instruction + r" (%arg[01])\[([^]]+)\] : (.+)", rhs):
         a = int(m[1][-1])
         dims = shape[a]
-        assert m[3] == "tensor<" + "".join(f"{n}x" for n in dims) + "complex<f64>>"
+        assert m[3] == dtype + "<" + "".join(f"{n}x" for n in dims) + "complex<f64>>"
         i = 0
         for n, key in zip(dims, m[2].split(", "), strict=True):
             assert 0 <= env[key] < n, "speculative extract outside the grid"
             i = i * n + env[key]
+        if loads is not None:
+            loads.add((a, tuple(env[key] for key in m[2].split(", "))))
         return tuple([(False, [(a, 2 * i + part)])] for part in range(2))
     op, _, tail = rhs.partition(" ")
     args, _, ty = tail.partition(" : ")

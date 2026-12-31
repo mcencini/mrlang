@@ -598,6 +598,32 @@ storage interpreted in exact arithmetic. General dimensions, factors,
 decimation, differentiation in the weights, downstream transformations
 and floating-point accuracy require separate checks.
 
+### Parallel access to buffered stencil operands
+
+[The access test](../../compiler/test/test_stencil_access_certificate.py)
+lowers the same six routed stencils with caller-supplied memory through
+the ordinary CPU bufferization pipeline and parallel loop conversion.
+It requires the declared identity-layout buffers, exact parallel bounds
+and a single store projecting both induction variables. Enumerating all
+iterations gives a conservative set of input coordinates, including
+speculative loads that the selected output does not depend on. Signed
+terms must also match the certified tensor stage with multiplicity.
+
+[StencilAccessProducts.lean](../../verification/MriVerification/StencilAccessProducts.lean)
+checks these load sets and store projections against `ParallelAccess`.
+The same load union is allowed at every iteration. The `in_range`,
+`coverage`, `exclusive` and `read_separate` results therefore apply to
+the 16-byte complex elements under the same ABI assumptions as the
+pointwise products. The inputs have stable contents. Three distinct,
+contiguous allocations have their declared capacity and appropriate
+alignment, with zero base offsets, and each scheduled iteration runs once.
+The checker rejects a store aliasing the input and two channels writing
+the same row. Lowering to OpenMP, LLVM and machine instructions is outside
+this stencil check.
+
+Run `python -m pytest -q compiler/test/test_stencil_access_certificate.py`
+and `cd verification && lake build MriVerification.StencilAccessProducts`.
+
 ## Sharing solver work buffers across steps (#173)
 
 [SolverOverlay.lean](../../verification/MriVerification/SolverOverlay.lean)

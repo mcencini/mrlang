@@ -19,7 +19,7 @@ from mrlang import _compile  # noqa: E402
 
 OPT = Path(os.environ.get("MRLANG_OPT", ROOT / "build/compiler/mrlang-opt"))
 CHECKED = ROOT / "verification/MriVerification/ParallelProducts.lean"
-WIDTH = {"bf16": 2, "f16": 2, "f32": 4, "complex<f32>": 8}
+WIDTH = {"bf16": 2, "f16": 2, "f32": 4, "complex<f32>": 8, "complex<f64>": 16}
 CASES = (
     ("pairBF16", "2x3x2xbf16", "2x3", "2x3", "pairs"),
     ("pairFP16", "1x7x2xf16", "5x7", "5x7", "pairs"),
