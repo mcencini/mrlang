@@ -101,6 +101,11 @@ order of the images) and nothing about encodings.
   their own.
 - **A transform, a matrix and the adjoint transform** along the innermost axis are one pass.
 - **Scales** are put on where the output is written.
+- **Weights that only the first images have** (`Factor::FIRST`, `Weight::first`): the unknowns of a
+  signal model that are real and have the amplitude, beside others that are not. A processor puts
+  them on in the pass of the model's matrix. On a card they go into a pass of their own over those
+  few images (`Limits::firsts`): asked for at every value, they cost all kernels of `any.cu`
+  registers, 54 for 48 and 141 for 128, so fewer blocks at once.
 - **Terms and blocks** of a sum, a stack or a row are products beside each other. Where all
   have the same factors but for their weights, they are more images of one product, so the
   segments of a field map or a stack of encodings need no pass of their own.

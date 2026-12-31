@@ -472,9 +472,11 @@ def drawn(seed: int, longest: int, odd: bool = False):
         elif kind == "real":
             some = r.random() < 0.3 and len(lead) > 0
             count = r.randint(0, shape[0]) if some else shape[0]
-            scaled = r.random() < 0.5 and len(shape) > 1
-            behind = shape[r.randrange(1, len(shape)) :] if scaled else ()
-            w = torch.randn(tuple(behind), dtype=torch.complex64, generator=g)
+            own = random.Random(100 * seed + len(out))  # what else is drawn stays
+            scaled = own.random() < 0.5 and len(shape) > 1
+            behind = shape[own.randrange(1, len(shape)) :] if scaled else ()
+            of = torch.Generator().manual_seed(own.randrange(1000))
+            w = torch.randn(tuple(behind), dtype=torch.complex64, generator=of)
             f = RealPart(shape, count, w if scaled else None)
         elif kind == "view" and len(lead) > 1:
             lead = [math.prod(lead)]
