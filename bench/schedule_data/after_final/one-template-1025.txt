@@ -1,0 +1,282 @@
+Eight kernels become two: PR 1025 (e6c2784d) against main c77e59ea, A40, one process a run, the two versions in turn, alone on the card.
+ms an iteration (for the gradient: ms a gradient): median (least to most) over the runs; run 0 of each settles the trials and is not counted.
+
+256^3 complex, a diagonal, Adam, moments in halves: 9+9 runs, main 2.002 (1.999-2.007), pr 2.003 (2.001-2.007) ms, +0.04%; peak 640.5 / 640.5 MiB; first 169 / 169 ms; clock ['1740']
+256^3 complex, 8 coils, Adam, moments in halves: 9+9 runs, main 18.11 (18.11-18.13), pr 18.12 (18.11-18.13) ms, +0.06%; peak 640.5 / 640.5 MiB; first 408 / 408 ms; clock ['1740']
+16 x 256^2, 8 coils, FISTA, Normalized L1, an image a group: 9+9 runs, main 0.4797 (0.4794-0.4802), pr 0.4799 (0.4794-0.4806) ms, +0.04%; peak 24.0 / 24.0 MiB; first 43 / 43 ms; clock ['1740']
+16 x 256^2, 8 coils, FISTA, Normalized L1, 16 entries a group: 9+9 runs, main 0.4949 (0.4941-0.4957), pr 0.4951 (0.4947-0.4962) ms, +0.04%; peak 24.5 / 24.5 MiB; first 18 / 18 ms; clock ['1740']
+16 x 256^2, 8 coils, FISTA, wavelets with random shifts: 9+9 runs, main 0.4634 (0.4624-0.4637), pr 0.4635 (0.4629-0.4639) ms, +0.02%; peak 24.7 / 24.7 MiB; first 21 / 21 ms; clock ['1740']
+192^3, 8 coils, FISTA, wavelets with random shifts: 9+9 runs, main 5.506 (5.505-5.509), pr 5.506 (5.504-5.519) ms, -0.00%; peak 170.0 / 170.0 MiB; first 168 / 168 ms; clock ['1740']
+192^3, 8 coils, gradient through 20 FISTA steps, L1: 9+9 runs, main 309.5 (309.2-309.7), pr 309.5 (309.2-309.6) ms, +0.01%; peak 325.1 / 325.1 MiB; first 404 / 404 ms; clock ['1740']
+
+All lines of the run:
+
+main8 c77e59eae61837503e21941903817f95b9243b38
+pr1025 e6c2784d05c3d7a8a4e0292b52876753eb5a58e0
+00:29:08
+inactive
+active
+ 00:29:08 up 2 days, 16:21,  2 users,  load average: 2.12, 10.72, 14.77
+== trials settled by run 0
+main8 run 0: {"case": "256^3 complex, a diagonal, Adam, moments in halves", "ms_an_iteration": 2.0013, "least": 1.999, "most": 2.003, "peak_mib": 640.5, "first_solve_ms": 168.5, "clock_mhz_memory_mhz_celsius": "1740, 7251, 37"}
+main8 run 0:     Diagonal((256, 256, 256) -> (256, 256, 256)) on cuda: 1 fused kernel 1. Diagonal((256, 256, 256) -> (256, 256, 256)) memory: 8 slab(s) of 32 along the leading axis of 256 (a smaller working set is as 
+main8 run 0: {"case": "256^3 complex, 8 coils, Adam, moments in halves", "ms_an_iteration": 18.218, "least": 18.2142, "most": 18.2217, "peak_mib": 640.5, "first_solve_ms": 23366.5, "clock_mhz_memory_mhz_celsius": "1740, 7251, 47"}
+main8 run 0:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (256, 256, 256) -> (256, 256, 256) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (256, 256, 256) -> (256, 256, 256) memory: r
+main8 run 0: {"case": "16 x 256^2, 8 coils, FISTA, Normalized L1, an image a group", "ms_an_iteration": 0.4767, "least": 0.4763, "most": 0.4876, "peak_mib": 24.0, "first_solve_ms": 115.6, "clock_mhz_memory_mhz_celsius": "1740, 7251, 43"}
+main8 run 0: {"case": "16 x 256^2, 8 coils, FISTA, Normalized L1, 16 entries a group", "ms_an_iteration": 0.4916, "least": 0.4903, "most": 0.5014, "peak_mib": 24.5, "first_solve_ms": 16.9, "clock_mhz_memory_mhz_celsius": "1740, 7251, 44"}
+main8 run 0: {"case": "16 x 256^2, 8 coils, FISTA, wavelets with random shifts", "ms_an_iteration": 0.4595, "least": 0.4573, "most": 0.4762, "peak_mib": 24.7, "first_solve_ms": 19.3, "clock_mhz_memory_mhz_celsius": "1740, 7251, 44"}
+main8 run 0:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (16, 256, 256) -> (16, 256, 256) on cuda: 1 fused kernel 1. Reshape((16, 256, 256) -> (16, 256, 256)) [the same memory] 2. Co
+main8 run 0: {"case": "192^3, 8 coils, FISTA, wavelets with random shifts", "ms_an_iteration": 5.5051, "least": 5.4999, "most": 5.5107, "peak_mib": 170.0, "first_solve_ms": 1867.2, "clock_mhz_memory_mhz_celsius": "1740, 7251, 46"}
+main8 run 0: {"case": "192^3, 8 coils, gradient through 20 FISTA steps, L1", "ms_an_iteration": 305.7461, "least": 305.6931, "most": 305.8758, "peak_mib": 324.2, "first_solve_ms": 401.5, "clock_mhz_memory_mhz_celsius": "1740, 7251, 50"}
+main8 run 0:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) memory: r
+pr1025 run 0: {"case": "256^3 complex, a diagonal, Adam, moments in halves", "ms_an_iteration": 2.0019, "least": 2.0003, "most": 2.0041, "peak_mib": 640.5, "first_solve_ms": 168.9, "clock_mhz_memory_mhz_celsius": "1740, 7251, 47"}
+pr1025 run 0:     Diagonal((256, 256, 256) -> (256, 256, 256)) on cuda: 1 fused kernel 1. Diagonal((256, 256, 256) -> (256, 256, 256)) memory: 8 slab(s) of 32 along the leading axis of 256 (a smaller working set is as 
+pr1025 run 0: {"case": "256^3 complex, 8 coils, Adam, moments in halves", "ms_an_iteration": 18.164, "least": 18.159, "most": 18.169, "peak_mib": 640.5, "first_solve_ms": 2674.6, "clock_mhz_memory_mhz_celsius": "1740, 7251, 53"}
+pr1025 run 0:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (256, 256, 256) -> (256, 256, 256) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (256, 256, 256) -> (256, 256, 256) memory: r
+pr1025 run 0: {"case": "16 x 256^2, 8 coils, FISTA, Normalized L1, an image a group", "ms_an_iteration": 0.4795, "least": 0.4779, "most": 0.4903, "peak_mib": 24.0, "first_solve_ms": 125.0, "clock_mhz_memory_mhz_celsius": "1740, 7251, 51"}
+pr1025 run 0: {"case": "16 x 256^2, 8 coils, FISTA, Normalized L1, 16 entries a group", "ms_an_iteration": 0.4951, "least": 0.4938, "most": 0.5068, "peak_mib": 24.5, "first_solve_ms": 16.3, "clock_mhz_memory_mhz_celsius": "1740, 7251, 51"}
+pr1025 run 0: {"case": "16 x 256^2, 8 coils, FISTA, wavelets with random shifts", "ms_an_iteration": 0.4603, "least": 0.4595, "most": 0.4723, "peak_mib": 24.7, "first_solve_ms": 20.7, "clock_mhz_memory_mhz_celsius": "1740, 7251, 52"}
+pr1025 run 0:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (16, 256, 256) -> (16, 256, 256) on cuda: 1 fused kernel 1. Reshape((16, 256, 256) -> (16, 256, 256)) [the same memory] 2. Co
+pr1025 run 0: {"case": "192^3, 8 coils, FISTA, wavelets with random shifts", "ms_an_iteration": 5.5046, "least": 5.5044, "most": 5.5213, "peak_mib": 170.0, "first_solve_ms": 1208.5, "clock_mhz_memory_mhz_celsius": "1740, 7251, 54"}
+pr1025 run 0: {"case": "192^3, 8 coils, gradient through 20 FISTA steps, L1", "ms_an_iteration": 305.6552, "least": 305.6081, "most": 305.7499, "peak_mib": 324.2, "first_solve_ms": 401.0, "clock_mhz_memory_mhz_celsius": "1740, 7251, 55"}
+pr1025 run 0:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) memory: r
+== timed
+main8 run 1: {"case": "256^3 complex, a diagonal, Adam, moments in halves", "ms_an_iteration": 2.0033, "least": 2.0016, "most": 2.0053, "peak_mib": 640.5, "first_solve_ms": 169.0, "clock_mhz_memory_mhz_celsius": "1740, 7251, 52"}
+main8 run 1:     Diagonal((256, 256, 256) -> (256, 256, 256)) on cuda: 1 fused kernel 1. Diagonal((256, 256, 256) -> (256, 256, 256)) memory: 8 slab(s) of 32 along the leading axis of 256 (a smaller working set is as 
+main8 run 1: {"case": "256^3 complex, 8 coils, Adam, moments in halves", "ms_an_iteration": 18.1119, "least": 18.1058, "most": 18.1179, "peak_mib": 640.5, "first_solve_ms": 408.4, "clock_mhz_memory_mhz_celsius": "1740, 7251, 55"}
+main8 run 1:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (256, 256, 256) -> (256, 256, 256) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (256, 256, 256) -> (256, 256, 256) memory: r
+main8 run 1: {"case": "16 x 256^2, 8 coils, FISTA, Normalized L1, an image a group", "ms_an_iteration": 0.4797, "least": 0.4786, "most": 0.4973, "peak_mib": 24.0, "first_solve_ms": 43.4, "clock_mhz_memory_mhz_celsius": "1740, 7251, 49"}
+main8 run 1: {"case": "16 x 256^2, 8 coils, FISTA, Normalized L1, 16 entries a group", "ms_an_iteration": 0.495, "least": 0.4939, "most": 0.4972, "peak_mib": 24.5, "first_solve_ms": 18.8, "clock_mhz_memory_mhz_celsius": "1740, 7251, 50"}
+main8 run 1: {"case": "16 x 256^2, 8 coils, FISTA, wavelets with random shifts", "ms_an_iteration": 0.4628, "least": 0.4621, "most": 0.4654, "peak_mib": 24.7, "first_solve_ms": 23.3, "clock_mhz_memory_mhz_celsius": "1740, 7251, 51"}
+main8 run 1:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (16, 256, 256) -> (16, 256, 256) on cuda: 1 fused kernel 1. Reshape((16, 256, 256) -> (16, 256, 256)) [the same memory] 2. Co
+main8 run 1: {"case": "192^3, 8 coils, FISTA, wavelets with random shifts", "ms_an_iteration": 5.5094, "least": 5.5082, "most": 5.5105, "peak_mib": 170.0, "first_solve_ms": 168.2, "clock_mhz_memory_mhz_celsius": "1740, 7251, 55"}
+main8 run 1: {"case": "192^3, 8 coils, gradient through 20 FISTA steps, L1", "ms_an_iteration": 309.2645, "least": 309.1436, "most": 309.8141, "peak_mib": 325.1, "first_solve_ms": 402.9, "clock_mhz_memory_mhz_celsius": "1740, 7251, 55"}
+main8 run 1:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) memory: r
+pr1025 run 1: {"case": "256^3 complex, a diagonal, Adam, moments in halves", "ms_an_iteration": 2.002, "least": 2.0015, "most": 2.0052, "peak_mib": 640.5, "first_solve_ms": 168.8, "clock_mhz_memory_mhz_celsius": "1740, 7251, 52"}
+pr1025 run 1:     Diagonal((256, 256, 256) -> (256, 256, 256)) on cuda: 1 fused kernel 1. Diagonal((256, 256, 256) -> (256, 256, 256)) memory: 8 slab(s) of 32 along the leading axis of 256 (a smaller working set is as 
+pr1025 run 1: {"case": "256^3 complex, 8 coils, Adam, moments in halves", "ms_an_iteration": 18.1291, "least": 18.1259, "most": 18.1323, "peak_mib": 640.5, "first_solve_ms": 408.7, "clock_mhz_memory_mhz_celsius": "1740, 7251, 55"}
+pr1025 run 1:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (256, 256, 256) -> (256, 256, 256) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (256, 256, 256) -> (256, 256, 256) memory: r
+pr1025 run 1: {"case": "16 x 256^2, 8 coils, FISTA, Normalized L1, an image a group", "ms_an_iteration": 0.4794, "least": 0.4786, "most": 0.4814, "peak_mib": 24.0, "first_solve_ms": 42.9, "clock_mhz_memory_mhz_celsius": "1740, 7251, 54"}
+pr1025 run 1: {"case": "16 x 256^2, 8 coils, FISTA, Normalized L1, 16 entries a group", "ms_an_iteration": 0.4962, "least": 0.4954, "most": 0.5019, "peak_mib": 24.5, "first_solve_ms": 18.4, "clock_mhz_memory_mhz_celsius": "1740, 7251, 54"}
+pr1025 run 1: {"case": "16 x 256^2, 8 coils, FISTA, wavelets with random shifts", "ms_an_iteration": 0.4639, "least": 0.4631, "most": 0.4649, "peak_mib": 24.7, "first_solve_ms": 21.4, "clock_mhz_memory_mhz_celsius": "1740, 7251, 54"}
+pr1025 run 1:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (16, 256, 256) -> (16, 256, 256) on cuda: 1 fused kernel 1. Reshape((16, 256, 256) -> (16, 256, 256)) [the same memory] 2. Co
+pr1025 run 1: {"case": "192^3, 8 coils, FISTA, wavelets with random shifts", "ms_an_iteration": 5.5042, "least": 5.5036, "most": 5.5045, "peak_mib": 170.0, "first_solve_ms": 168.0, "clock_mhz_memory_mhz_celsius": "1740, 7251, 57"}
+pr1025 run 1: {"case": "192^3, 8 coils, gradient through 20 FISTA steps, L1", "ms_an_iteration": 309.1555, "least": 308.9132, "most": 309.2864, "peak_mib": 325.1, "first_solve_ms": 403.5, "clock_mhz_memory_mhz_celsius": "1740, 7251, 57"}
+pr1025 run 1:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) memory: r
+pr1025 run 2: {"case": "256^3 complex, a diagonal, Adam, moments in halves", "ms_an_iteration": 2.0051, "least": 2.0046, "most": 2.0071, "peak_mib": 640.5, "first_solve_ms": 169.2, "clock_mhz_memory_mhz_celsius": "1740, 7251, 54"}
+pr1025 run 2:     Diagonal((256, 256, 256) -> (256, 256, 256)) on cuda: 1 fused kernel 1. Diagonal((256, 256, 256) -> (256, 256, 256)) memory: 8 slab(s) of 32 along the leading axis of 256 (a smaller working set is as 
+pr1025 run 2: {"case": "256^3 complex, 8 coils, Adam, moments in halves", "ms_an_iteration": 18.1259, "least": 18.1188, "most": 18.133, "peak_mib": 640.5, "first_solve_ms": 408.5, "clock_mhz_memory_mhz_celsius": "1740, 7251, 57"}
+pr1025 run 2:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (256, 256, 256) -> (256, 256, 256) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (256, 256, 256) -> (256, 256, 256) memory: r
+pr1025 run 2: {"case": "16 x 256^2, 8 coils, FISTA, Normalized L1, an image a group", "ms_an_iteration": 0.4799, "least": 0.4793, "most": 0.4818, "peak_mib": 24.0, "first_solve_ms": 42.7, "clock_mhz_memory_mhz_celsius": "1740, 7251, 55"}
+pr1025 run 2: {"case": "16 x 256^2, 8 coils, FISTA, Normalized L1, 16 entries a group", "ms_an_iteration": 0.4947, "least": 0.4941, "most": 0.4959, "peak_mib": 24.5, "first_solve_ms": 17.3, "clock_mhz_memory_mhz_celsius": "1740, 7251, 55"}
+pr1025 run 2: {"case": "16 x 256^2, 8 coils, FISTA, wavelets with random shifts", "ms_an_iteration": 0.4635, "least": 0.4627, "most": 0.4644, "peak_mib": 24.7, "first_solve_ms": 20.4, "clock_mhz_memory_mhz_celsius": "1740, 7251, 56"}
+pr1025 run 2:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (16, 256, 256) -> (16, 256, 256) on cuda: 1 fused kernel 1. Reshape((16, 256, 256) -> (16, 256, 256)) [the same memory] 2. Co
+pr1025 run 2: {"case": "192^3, 8 coils, FISTA, wavelets with random shifts", "ms_an_iteration": 5.5059, "least": 5.5048, "most": 5.5147, "peak_mib": 170.0, "first_solve_ms": 168.9, "clock_mhz_memory_mhz_celsius": "1740, 7251, 58"}
+pr1025 run 2: {"case": "192^3, 8 coils, gradient through 20 FISTA steps, L1", "ms_an_iteration": 309.182, "least": 309.1452, "most": 309.4953, "peak_mib": 325.1, "first_solve_ms": 413.0, "clock_mhz_memory_mhz_celsius": "1740, 7251, 59"}
+pr1025 run 2:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) memory: r
+main8 run 2: {"case": "256^3 complex, a diagonal, Adam, moments in halves", "ms_an_iteration": 2.0016, "least": 2.0009, "most": 2.0029, "peak_mib": 640.5, "first_solve_ms": 169.5, "clock_mhz_memory_mhz_celsius": "1740, 7251, 56"}
+main8 run 2:     Diagonal((256, 256, 256) -> (256, 256, 256)) on cuda: 1 fused kernel 1. Diagonal((256, 256, 256) -> (256, 256, 256)) memory: 8 slab(s) of 32 along the leading axis of 256 (a smaller working set is as 
+main8 run 2: {"case": "256^3 complex, 8 coils, Adam, moments in halves", "ms_an_iteration": 18.1078, "least": 18.0968, "most": 18.1187, "peak_mib": 640.5, "first_solve_ms": 408.5, "clock_mhz_memory_mhz_celsius": "1740, 7251, 58"}
+main8 run 2:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (256, 256, 256) -> (256, 256, 256) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (256, 256, 256) -> (256, 256, 256) memory: r
+main8 run 2: {"case": "16 x 256^2, 8 coils, FISTA, Normalized L1, an image a group", "ms_an_iteration": 0.4795, "least": 0.4786, "most": 0.4801, "peak_mib": 24.0, "first_solve_ms": 42.7, "clock_mhz_memory_mhz_celsius": "1740, 7251, 56"}
+main8 run 2: {"case": "16 x 256^2, 8 coils, FISTA, Normalized L1, 16 entries a group", "ms_an_iteration": 0.4941, "least": 0.4933, "most": 0.4953, "peak_mib": 24.5, "first_solve_ms": 18.4, "clock_mhz_memory_mhz_celsius": "1740, 7251, 57"}
+main8 run 2: {"case": "16 x 256^2, 8 coils, FISTA, wavelets with random shifts", "ms_an_iteration": 0.4631, "least": 0.4625, "most": 0.4656, "peak_mib": 24.7, "first_solve_ms": 23.1, "clock_mhz_memory_mhz_celsius": "1740, 7251, 57"}
+main8 run 2:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (16, 256, 256) -> (16, 256, 256) on cuda: 1 fused kernel 1. Reshape((16, 256, 256) -> (16, 256, 256)) [the same memory] 2. Co
+main8 run 2: {"case": "192^3, 8 coils, FISTA, wavelets with random shifts", "ms_an_iteration": 5.5075, "least": 5.5063, "most": 5.5087, "peak_mib": 170.0, "first_solve_ms": 167.8, "clock_mhz_memory_mhz_celsius": "1740, 7251, 59"}
+main8 run 2: {"case": "192^3, 8 coils, gradient through 20 FISTA steps, L1", "ms_an_iteration": 309.1849, "least": 308.9981, "most": 309.2433, "peak_mib": 325.1, "first_solve_ms": 403.8, "clock_mhz_memory_mhz_celsius": "1740, 7251, 59"}
+main8 run 2:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) memory: r
+main8 run 3: {"case": "256^3 complex, a diagonal, Adam, moments in halves", "ms_an_iteration": 2.002, "least": 2.0005, "most": 2.0032, "peak_mib": 640.5, "first_solve_ms": 169.6, "clock_mhz_memory_mhz_celsius": "1740, 7251, 56"}
+main8 run 3:     Diagonal((256, 256, 256) -> (256, 256, 256)) on cuda: 1 fused kernel 1. Diagonal((256, 256, 256) -> (256, 256, 256)) memory: 8 slab(s) of 32 along the leading axis of 256 (a smaller working set is as 
+main8 run 3: {"case": "256^3 complex, 8 coils, Adam, moments in halves", "ms_an_iteration": 18.108, "least": 18.1002, "most": 18.1158, "peak_mib": 640.5, "first_solve_ms": 408.1, "clock_mhz_memory_mhz_celsius": "1740, 7251, 60"}
+main8 run 3:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (256, 256, 256) -> (256, 256, 256) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (256, 256, 256) -> (256, 256, 256) memory: r
+main8 run 3: {"case": "16 x 256^2, 8 coils, FISTA, Normalized L1, an image a group", "ms_an_iteration": 0.4794, "least": 0.4781, "most": 0.4825, "peak_mib": 24.0, "first_solve_ms": 42.8, "clock_mhz_memory_mhz_celsius": "1740, 7251, 56"}
+main8 run 3: {"case": "16 x 256^2, 8 coils, FISTA, Normalized L1, 16 entries a group", "ms_an_iteration": 0.495, "least": 0.494, "most": 0.4958, "peak_mib": 24.5, "first_solve_ms": 18.4, "clock_mhz_memory_mhz_celsius": "1740, 7251, 57"}
+main8 run 3: {"case": "16 x 256^2, 8 coils, FISTA, wavelets with random shifts", "ms_an_iteration": 0.4636, "least": 0.4624, "most": 0.4646, "peak_mib": 24.7, "first_solve_ms": 22.9, "clock_mhz_memory_mhz_celsius": "1740, 7251, 58"}
+main8 run 3:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (16, 256, 256) -> (16, 256, 256) on cuda: 1 fused kernel 1. Reshape((16, 256, 256) -> (16, 256, 256)) [the same memory] 2. Co
+main8 run 3: {"case": "192^3, 8 coils, FISTA, wavelets with random shifts", "ms_an_iteration": 5.5061, "least": 5.5042, "most": 5.5101, "peak_mib": 170.0, "first_solve_ms": 167.8, "clock_mhz_memory_mhz_celsius": "1740, 7251, 60"}
+main8 run 3: {"case": "192^3, 8 coils, gradient through 20 FISTA steps, L1", "ms_an_iteration": 309.4934, "least": 309.2885, "most": 309.7714, "peak_mib": 325.1, "first_solve_ms": 401.8, "clock_mhz_memory_mhz_celsius": "1740, 7251, 60"}
+main8 run 3:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) memory: r
+pr1025 run 3: {"case": "256^3 complex, a diagonal, Adam, moments in halves", "ms_an_iteration": 2.0036, "least": 2.0003, "most": 2.0044, "peak_mib": 640.5, "first_solve_ms": 168.7, "clock_mhz_memory_mhz_celsius": "1740, 7251, 56"}
+pr1025 run 3:     Diagonal((256, 256, 256) -> (256, 256, 256)) on cuda: 1 fused kernel 1. Diagonal((256, 256, 256) -> (256, 256, 256)) memory: 8 slab(s) of 32 along the leading axis of 256 (a smaller working set is as 
+pr1025 run 3: {"case": "256^3 complex, 8 coils, Adam, moments in halves", "ms_an_iteration": 18.1263, "least": 18.119, "most": 18.1336, "peak_mib": 640.5, "first_solve_ms": 408.7, "clock_mhz_memory_mhz_celsius": "1740, 7251, 59"}
+pr1025 run 3:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (256, 256, 256) -> (256, 256, 256) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (256, 256, 256) -> (256, 256, 256) memory: r
+pr1025 run 3: {"case": "16 x 256^2, 8 coils, FISTA, Normalized L1, an image a group", "ms_an_iteration": 0.4806, "least": 0.479, "most": 0.4821, "peak_mib": 24.0, "first_solve_ms": 43.1, "clock_mhz_memory_mhz_celsius": "1740, 7251, 57"}
+pr1025 run 3: {"case": "16 x 256^2, 8 coils, FISTA, Normalized L1, 16 entries a group", "ms_an_iteration": 0.4956, "least": 0.4948, "most": 0.4968, "peak_mib": 24.5, "first_solve_ms": 18.4, "clock_mhz_memory_mhz_celsius": "1740, 7251, 58"}
+pr1025 run 3: {"case": "16 x 256^2, 8 coils, FISTA, wavelets with random shifts", "ms_an_iteration": 0.4634, "least": 0.463, "most": 0.4652, "peak_mib": 24.7, "first_solve_ms": 23.4, "clock_mhz_memory_mhz_celsius": "1740, 7251, 58"}
+pr1025 run 3:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (16, 256, 256) -> (16, 256, 256) on cuda: 1 fused kernel 1. Reshape((16, 256, 256) -> (16, 256, 256)) [the same memory] 2. Co
+pr1025 run 3: {"case": "192^3, 8 coils, FISTA, wavelets with random shifts", "ms_an_iteration": 5.5086, "least": 5.5065, "most": 5.51, "peak_mib": 170.0, "first_solve_ms": 168.1, "clock_mhz_memory_mhz_celsius": "1740, 7251, 58"}
+pr1025 run 3: {"case": "192^3, 8 coils, gradient through 20 FISTA steps, L1", "ms_an_iteration": 309.6092, "least": 309.5622, "most": 309.7747, "peak_mib": 325.1, "first_solve_ms": 411.7, "clock_mhz_memory_mhz_celsius": "1740, 7251, 61"}
+pr1025 run 3:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) memory: r
+pr1025 run 4: {"case": "256^3 complex, a diagonal, Adam, moments in halves", "ms_an_iteration": 2.0026, "least": 2.0004, "most": 2.0043, "peak_mib": 640.5, "first_solve_ms": 168.7, "clock_mhz_memory_mhz_celsius": "1740, 7251, 58"}
+pr1025 run 4:     Diagonal((256, 256, 256) -> (256, 256, 256)) on cuda: 1 fused kernel 1. Diagonal((256, 256, 256) -> (256, 256, 256)) memory: 8 slab(s) of 32 along the leading axis of 256 (a smaller working set is as 
+pr1025 run 4: {"case": "256^3 complex, 8 coils, Adam, moments in halves", "ms_an_iteration": 18.1172, "least": 18.1073, "most": 18.127, "peak_mib": 640.5, "first_solve_ms": 407.8, "clock_mhz_memory_mhz_celsius": "1740, 7251, 61"}
+pr1025 run 4:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (256, 256, 256) -> (256, 256, 256) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (256, 256, 256) -> (256, 256, 256) memory: r
+pr1025 run 4: {"case": "16 x 256^2, 8 coils, FISTA, Normalized L1, an image a group", "ms_an_iteration": 0.4801, "least": 0.4789, "most": 0.4822, "peak_mib": 24.0, "first_solve_ms": 42.8, "clock_mhz_memory_mhz_celsius": "1740, 7251, 59"}
+pr1025 run 4: {"case": "16 x 256^2, 8 coils, FISTA, Normalized L1, 16 entries a group", "ms_an_iteration": 0.4951, "least": 0.4946, "most": 0.4965, "peak_mib": 24.5, "first_solve_ms": 17.3, "clock_mhz_memory_mhz_celsius": "1740, 7251, 59"}
+pr1025 run 4: {"case": "16 x 256^2, 8 coils, FISTA, wavelets with random shifts", "ms_an_iteration": 0.4634, "least": 0.4625, "most": 0.4651, "peak_mib": 24.7, "first_solve_ms": 21.9, "clock_mhz_memory_mhz_celsius": "1740, 7251, 59"}
+pr1025 run 4:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (16, 256, 256) -> (16, 256, 256) on cuda: 1 fused kernel 1. Reshape((16, 256, 256) -> (16, 256, 256)) [the same memory] 2. Co
+pr1025 run 4: {"case": "192^3, 8 coils, FISTA, wavelets with random shifts", "ms_an_iteration": 5.519, "least": 5.5058, "most": 5.5251, "peak_mib": 170.0, "first_solve_ms": 167.9, "clock_mhz_memory_mhz_celsius": "1740, 7251, 60"}
+pr1025 run 4: {"case": "192^3, 8 coils, gradient through 20 FISTA steps, L1", "ms_an_iteration": 309.3314, "least": 309.2624, "most": 309.6323, "peak_mib": 325.1, "first_solve_ms": 402.7, "clock_mhz_memory_mhz_celsius": "1740, 7251, 61"}
+pr1025 run 4:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) memory: r
+main8 run 4: {"case": "256^3 complex, a diagonal, Adam, moments in halves", "ms_an_iteration": 2.0019, "least": 1.9997, "most": 2.0042, "peak_mib": 640.5, "first_solve_ms": 168.8, "clock_mhz_memory_mhz_celsius": "1740, 7251, 58"}
+main8 run 4:     Diagonal((256, 256, 256) -> (256, 256, 256)) on cuda: 1 fused kernel 1. Diagonal((256, 256, 256) -> (256, 256, 256)) memory: 8 slab(s) of 32 along the leading axis of 256 (a smaller working set is as 
+main8 run 4: {"case": "256^3 complex, 8 coils, Adam, moments in halves", "ms_an_iteration": 18.1114, "least": 18.1076, "most": 18.1152, "peak_mib": 640.5, "first_solve_ms": 408.0, "clock_mhz_memory_mhz_celsius": "1740, 7251, 61"}
+main8 run 4:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (256, 256, 256) -> (256, 256, 256) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (256, 256, 256) -> (256, 256, 256) memory: r
+main8 run 4: {"case": "16 x 256^2, 8 coils, FISTA, Normalized L1, an image a group", "ms_an_iteration": 0.4797, "least": 0.4788, "most": 0.4802, "peak_mib": 24.0, "first_solve_ms": 42.7, "clock_mhz_memory_mhz_celsius": "1740, 7251, 59"}
+main8 run 4: {"case": "16 x 256^2, 8 coils, FISTA, Normalized L1, 16 entries a group", "ms_an_iteration": 0.4943, "least": 0.4937, "most": 0.4962, "peak_mib": 24.5, "first_solve_ms": 18.3, "clock_mhz_memory_mhz_celsius": "1740, 7251, 59"}
+main8 run 4: {"case": "16 x 256^2, 8 coils, FISTA, wavelets with random shifts", "ms_an_iteration": 0.4634, "least": 0.4623, "most": 0.4642, "peak_mib": 24.7, "first_solve_ms": 19.8, "clock_mhz_memory_mhz_celsius": "1740, 7251, 59"}
+main8 run 4:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (16, 256, 256) -> (16, 256, 256) on cuda: 1 fused kernel 1. Reshape((16, 256, 256) -> (16, 256, 256)) [the same memory] 2. Co
+main8 run 4: {"case": "192^3, 8 coils, FISTA, wavelets with random shifts", "ms_an_iteration": 5.5086, "least": 5.506, "most": 5.5141, "peak_mib": 170.0, "first_solve_ms": 167.8, "clock_mhz_memory_mhz_celsius": "1740, 7251, 62"}
+main8 run 4: {"case": "192^3, 8 coils, gradient through 20 FISTA steps, L1", "ms_an_iteration": 309.4865, "least": 309.115, "most": 309.4904, "peak_mib": 325.1, "first_solve_ms": 403.7, "clock_mhz_memory_mhz_celsius": "1740, 7251, 62"}
+main8 run 4:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) memory: r
+main8 run 5: {"case": "256^3 complex, a diagonal, Adam, moments in halves", "ms_an_iteration": 1.9993, "least": 1.9986, "most": 2.0017, "peak_mib": 640.5, "first_solve_ms": 169.0, "clock_mhz_memory_mhz_celsius": "1740, 7251, 59"}
+main8 run 5:     Diagonal((256, 256, 256) -> (256, 256, 256)) on cuda: 1 fused kernel 1. Diagonal((256, 256, 256) -> (256, 256, 256)) memory: 8 slab(s) of 32 along the leading axis of 256 (a smaller working set is as 
+main8 run 5: {"case": "256^3 complex, 8 coils, Adam, moments in halves", "ms_an_iteration": 18.1113, "least": 18.1087, "most": 18.1139, "peak_mib": 640.5, "first_solve_ms": 408.3, "clock_mhz_memory_mhz_celsius": "1740, 7251, 62"}
+main8 run 5:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (256, 256, 256) -> (256, 256, 256) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (256, 256, 256) -> (256, 256, 256) memory: r
+main8 run 5: {"case": "16 x 256^2, 8 coils, FISTA, Normalized L1, an image a group", "ms_an_iteration": 0.4802, "least": 0.4787, "most": 0.4817, "peak_mib": 24.0, "first_solve_ms": 42.8, "clock_mhz_memory_mhz_celsius": "1740, 7251, 59"}
+main8 run 5: {"case": "16 x 256^2, 8 coils, FISTA, Normalized L1, 16 entries a group", "ms_an_iteration": 0.4949, "least": 0.4936, "most": 0.5006, "peak_mib": 24.5, "first_solve_ms": 18.3, "clock_mhz_memory_mhz_celsius": "1740, 7251, 59"}
+main8 run 5: {"case": "16 x 256^2, 8 coils, FISTA, wavelets with random shifts", "ms_an_iteration": 0.463, "least": 0.4621, "most": 0.4642, "peak_mib": 24.7, "first_solve_ms": 22.9, "clock_mhz_memory_mhz_celsius": "1740, 7251, 60"}
+main8 run 5:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (16, 256, 256) -> (16, 256, 256) on cuda: 1 fused kernel 1. Reshape((16, 256, 256) -> (16, 256, 256)) [the same memory] 2. Co
+main8 run 5: {"case": "192^3, 8 coils, FISTA, wavelets with random shifts", "ms_an_iteration": 5.5047, "least": 5.502, "most": 5.5114, "peak_mib": 170.0, "first_solve_ms": 168.1, "clock_mhz_memory_mhz_celsius": "1740, 7251, 62"}
+main8 run 5: {"case": "192^3, 8 coils, gradient through 20 FISTA steps, L1", "ms_an_iteration": 309.5538, "least": 309.3337, "most": 309.5854, "peak_mib": 325.1, "first_solve_ms": 404.2, "clock_mhz_memory_mhz_celsius": "1740, 7251, 62"}
+main8 run 5:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) memory: r
+pr1025 run 5: {"case": "256^3 complex, a diagonal, Adam, moments in halves", "ms_an_iteration": 2.0023, "least": 2.0, "most": 2.0027, "peak_mib": 640.5, "first_solve_ms": 169.4, "clock_mhz_memory_mhz_celsius": "1740, 7251, 58"}
+pr1025 run 5:     Diagonal((256, 256, 256) -> (256, 256, 256)) on cuda: 1 fused kernel 1. Diagonal((256, 256, 256) -> (256, 256, 256)) memory: 8 slab(s) of 32 along the leading axis of 256 (a smaller working set is as 
+pr1025 run 5: {"case": "256^3 complex, 8 coils, Adam, moments in halves", "ms_an_iteration": 18.1118, "least": 18.1068, "most": 18.1167, "peak_mib": 640.5, "first_solve_ms": 408.3, "clock_mhz_memory_mhz_celsius": "1740, 7251, 62"}
+pr1025 run 5:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (256, 256, 256) -> (256, 256, 256) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (256, 256, 256) -> (256, 256, 256) memory: r
+pr1025 run 5: {"case": "16 x 256^2, 8 coils, FISTA, Normalized L1, an image a group", "ms_an_iteration": 0.4802, "least": 0.4793, "most": 0.4814, "peak_mib": 24.0, "first_solve_ms": 42.9, "clock_mhz_memory_mhz_celsius": "1740, 7251, 60"}
+pr1025 run 5: {"case": "16 x 256^2, 8 coils, FISTA, Normalized L1, 16 entries a group", "ms_an_iteration": 0.4953, "least": 0.4947, "most": 0.4972, "peak_mib": 24.5, "first_solve_ms": 18.3, "clock_mhz_memory_mhz_celsius": "1740, 7251, 60"}
+pr1025 run 5: {"case": "16 x 256^2, 8 coils, FISTA, wavelets with random shifts", "ms_an_iteration": 0.4634, "least": 0.4631, "most": 0.4657, "peak_mib": 24.7, "first_solve_ms": 19.9, "clock_mhz_memory_mhz_celsius": "1740, 7251, 60"}
+pr1025 run 5:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (16, 256, 256) -> (16, 256, 256) on cuda: 1 fused kernel 1. Reshape((16, 256, 256) -> (16, 256, 256)) [the same memory] 2. Co
+pr1025 run 5: {"case": "192^3, 8 coils, FISTA, wavelets with random shifts", "ms_an_iteration": 5.5045, "least": 5.504, "most": 5.5111, "peak_mib": 170.0, "first_solve_ms": 167.9, "clock_mhz_memory_mhz_celsius": "1740, 7251, 62"}
+pr1025 run 5: {"case": "192^3, 8 coils, gradient through 20 FISTA steps, L1", "ms_an_iteration": 309.5152, "least": 309.4906, "most": 310.711, "peak_mib": 325.1, "first_solve_ms": 403.7, "clock_mhz_memory_mhz_celsius": "1740, 7251, 62"}
+pr1025 run 5:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) memory: r
+pr1025 run 6: {"case": "256^3 complex, a diagonal, Adam, moments in halves", "ms_an_iteration": 2.0035, "least": 2.0014, "most": 2.0048, "peak_mib": 640.5, "first_solve_ms": 169.3, "clock_mhz_memory_mhz_celsius": "1740, 7251, 58"}
+pr1025 run 6:     Diagonal((256, 256, 256) -> (256, 256, 256)) on cuda: 1 fused kernel 1. Diagonal((256, 256, 256) -> (256, 256, 256)) memory: 8 slab(s) of 32 along the leading axis of 256 (a smaller working set is as 
+pr1025 run 6: {"case": "256^3 complex, 8 coils, Adam, moments in halves", "ms_an_iteration": 18.1233, "least": 18.1166, "most": 18.1301, "peak_mib": 640.5, "first_solve_ms": 409.6, "clock_mhz_memory_mhz_celsius": "1740, 7251, 62"}
+pr1025 run 6:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (256, 256, 256) -> (256, 256, 256) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (256, 256, 256) -> (256, 256, 256) memory: r
+pr1025 run 6: {"case": "16 x 256^2, 8 coils, FISTA, Normalized L1, an image a group", "ms_an_iteration": 0.4799, "least": 0.4787, "most": 0.4816, "peak_mib": 24.0, "first_solve_ms": 42.7, "clock_mhz_memory_mhz_celsius": "1740, 7251, 60"}
+pr1025 run 6: {"case": "16 x 256^2, 8 coils, FISTA, Normalized L1, 16 entries a group", "ms_an_iteration": 0.4951, "least": 0.4943, "most": 0.496, "peak_mib": 24.5, "first_solve_ms": 18.4, "clock_mhz_memory_mhz_celsius": "1740, 7251, 60"}
+pr1025 run 6: {"case": "16 x 256^2, 8 coils, FISTA, wavelets with random shifts", "ms_an_iteration": 0.4637, "least": 0.4629, "most": 0.4657, "peak_mib": 24.7, "first_solve_ms": 22.8, "clock_mhz_memory_mhz_celsius": "1740, 7251, 60"}
+pr1025 run 6:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (16, 256, 256) -> (16, 256, 256) on cuda: 1 fused kernel 1. Reshape((16, 256, 256) -> (16, 256, 256)) [the same memory] 2. Co
+pr1025 run 6: {"case": "192^3, 8 coils, FISTA, wavelets with random shifts", "ms_an_iteration": 5.5087, "least": 5.5052, "most": 5.5108, "peak_mib": 170.0, "first_solve_ms": 174.8, "clock_mhz_memory_mhz_celsius": "1740, 7251, 63"}
+pr1025 run 6: {"case": "192^3, 8 coils, gradient through 20 FISTA steps, L1", "ms_an_iteration": 309.5602, "least": 309.4681, "most": 310.6989, "peak_mib": 325.1, "first_solve_ms": 408.5, "clock_mhz_memory_mhz_celsius": "1740, 7251, 63"}
+pr1025 run 6:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) memory: r
+main8 run 6: {"case": "256^3 complex, a diagonal, Adam, moments in halves", "ms_an_iteration": 2.0069, "least": 2.0036, "most": 2.0094, "peak_mib": 640.5, "first_solve_ms": 169.3, "clock_mhz_memory_mhz_celsius": "1740, 7251, 60"}
+main8 run 6:     Diagonal((256, 256, 256) -> (256, 256, 256)) on cuda: 1 fused kernel 1. Diagonal((256, 256, 256) -> (256, 256, 256)) memory: 8 slab(s) of 32 along the leading axis of 256 (a smaller working set is as 
+main8 run 6: {"case": "256^3 complex, 8 coils, Adam, moments in halves", "ms_an_iteration": 18.1124, "least": 18.1071, "most": 18.1177, "peak_mib": 640.5, "first_solve_ms": 409.2, "clock_mhz_memory_mhz_celsius": "1740, 7251, 62"}
+main8 run 6:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (256, 256, 256) -> (256, 256, 256) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (256, 256, 256) -> (256, 256, 256) memory: r
+main8 run 6: {"case": "16 x 256^2, 8 coils, FISTA, Normalized L1, an image a group", "ms_an_iteration": 0.4796, "least": 0.4793, "most": 0.4808, "peak_mib": 24.0, "first_solve_ms": 43.0, "clock_mhz_memory_mhz_celsius": "1740, 7251, 60"}
+main8 run 6: {"case": "16 x 256^2, 8 coils, FISTA, Normalized L1, 16 entries a group", "ms_an_iteration": 0.4946, "least": 0.4939, "most": 0.4996, "peak_mib": 24.5, "first_solve_ms": 18.4, "clock_mhz_memory_mhz_celsius": "1740, 7251, 60"}
+main8 run 6: {"case": "16 x 256^2, 8 coils, FISTA, wavelets with random shifts", "ms_an_iteration": 0.4634, "least": 0.4624, "most": 0.4642, "peak_mib": 24.7, "first_solve_ms": 21.3, "clock_mhz_memory_mhz_celsius": "1740, 7251, 61"}
+main8 run 6:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (16, 256, 256) -> (16, 256, 256) on cuda: 1 fused kernel 1. Reshape((16, 256, 256) -> (16, 256, 256)) [the same memory] 2. Co
+main8 run 6: {"case": "192^3, 8 coils, FISTA, wavelets with random shifts", "ms_an_iteration": 5.506, "least": 5.5016, "most": 5.518, "peak_mib": 170.0, "first_solve_ms": 168.1, "clock_mhz_memory_mhz_celsius": "1740, 7251, 63"}
+main8 run 6: {"case": "192^3, 8 coils, gradient through 20 FISTA steps, L1", "ms_an_iteration": 309.6597, "least": 309.5738, "most": 309.6709, "peak_mib": 325.1, "first_solve_ms": 403.5, "clock_mhz_memory_mhz_celsius": "1740, 7251, 62"}
+main8 run 6:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) memory: r
+main8 run 7: {"case": "256^3 complex, a diagonal, Adam, moments in halves", "ms_an_iteration": 2.0018, "least": 2.0007, "most": 2.0032, "peak_mib": 640.5, "first_solve_ms": 169.2, "clock_mhz_memory_mhz_celsius": "1740, 7251, 60"}
+main8 run 7:     Diagonal((256, 256, 256) -> (256, 256, 256)) on cuda: 1 fused kernel 1. Diagonal((256, 256, 256) -> (256, 256, 256)) memory: 8 slab(s) of 32 along the leading axis of 256 (a smaller working set is as 
+main8 run 7: {"case": "256^3 complex, 8 coils, Adam, moments in halves", "ms_an_iteration": 18.1315, "least": 18.1272, "most": 18.1357, "peak_mib": 640.5, "first_solve_ms": 409.0, "clock_mhz_memory_mhz_celsius": "1740, 7251, 61"}
+main8 run 7:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (256, 256, 256) -> (256, 256, 256) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (256, 256, 256) -> (256, 256, 256) memory: r
+main8 run 7: {"case": "16 x 256^2, 8 coils, FISTA, Normalized L1, an image a group", "ms_an_iteration": 0.48, "least": 0.4795, "most": 0.4817, "peak_mib": 24.0, "first_solve_ms": 42.8, "clock_mhz_memory_mhz_celsius": "1740, 7251, 60"}
+main8 run 7: {"case": "16 x 256^2, 8 coils, FISTA, Normalized L1, 16 entries a group", "ms_an_iteration": 0.4957, "least": 0.494, "most": 0.4967, "peak_mib": 24.5, "first_solve_ms": 18.4, "clock_mhz_memory_mhz_celsius": "1740, 7251, 60"}
+main8 run 7: {"case": "16 x 256^2, 8 coils, FISTA, wavelets with random shifts", "ms_an_iteration": 0.4637, "least": 0.4625, "most": 0.4651, "peak_mib": 24.7, "first_solve_ms": 21.4, "clock_mhz_memory_mhz_celsius": "1740, 7251, 60"}
+main8 run 7:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (16, 256, 256) -> (16, 256, 256) on cuda: 1 fused kernel 1. Reshape((16, 256, 256) -> (16, 256, 256)) [the same memory] 2. Co
+main8 run 7: {"case": "192^3, 8 coils, FISTA, wavelets with random shifts", "ms_an_iteration": 5.5073, "least": 5.5063, "most": 5.5076, "peak_mib": 170.0, "first_solve_ms": 168.0, "clock_mhz_memory_mhz_celsius": "1740, 7251, 62"}
+main8 run 7: {"case": "192^3, 8 coils, gradient through 20 FISTA steps, L1", "ms_an_iteration": 309.4365, "least": 309.2946, "most": 309.8355, "peak_mib": 325.1, "first_solve_ms": 402.8, "clock_mhz_memory_mhz_celsius": "1740, 7251, 63"}
+main8 run 7:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) memory: r
+pr1025 run 7: {"case": "256^3 complex, a diagonal, Adam, moments in halves", "ms_an_iteration": 2.0013, "least": 1.9999, "most": 2.0033, "peak_mib": 640.5, "first_solve_ms": 169.0, "clock_mhz_memory_mhz_celsius": "1740, 7251, 60"}
+pr1025 run 7:     Diagonal((256, 256, 256) -> (256, 256, 256)) on cuda: 1 fused kernel 1. Diagonal((256, 256, 256) -> (256, 256, 256)) memory: 8 slab(s) of 32 along the leading axis of 256 (a smaller working set is as 
+pr1025 run 7: {"case": "256^3 complex, 8 coils, Adam, moments in halves", "ms_an_iteration": 18.1224, "least": 18.1184, "most": 18.1264, "peak_mib": 640.5, "first_solve_ms": 408.5, "clock_mhz_memory_mhz_celsius": "1740, 7251, 62"}
+pr1025 run 7:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (256, 256, 256) -> (256, 256, 256) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (256, 256, 256) -> (256, 256, 256) memory: r
+pr1025 run 7: {"case": "16 x 256^2, 8 coils, FISTA, Normalized L1, an image a group", "ms_an_iteration": 0.4798, "least": 0.4787, "most": 0.4817, "peak_mib": 24.0, "first_solve_ms": 43.5, "clock_mhz_memory_mhz_celsius": "1740, 7251, 59"}
+pr1025 run 7: {"case": "16 x 256^2, 8 coils, FISTA, Normalized L1, 16 entries a group", "ms_an_iteration": 0.4953, "least": 0.4948, "most": 0.4957, "peak_mib": 24.5, "first_solve_ms": 18.5, "clock_mhz_memory_mhz_celsius": "1740, 7251, 60"}
+pr1025 run 7: {"case": "16 x 256^2, 8 coils, FISTA, wavelets with random shifts", "ms_an_iteration": 0.4639, "least": 0.4632, "most": 0.4654, "peak_mib": 24.7, "first_solve_ms": 20.4, "clock_mhz_memory_mhz_celsius": "1740, 7251, 61"}
+pr1025 run 7:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (16, 256, 256) -> (16, 256, 256) on cuda: 1 fused kernel 1. Reshape((16, 256, 256) -> (16, 256, 256)) [the same memory] 2. Co
+pr1025 run 7: {"case": "192^3, 8 coils, FISTA, wavelets with random shifts", "ms_an_iteration": 5.5071, "least": 5.5015, "most": 5.5134, "peak_mib": 170.0, "first_solve_ms": 167.9, "clock_mhz_memory_mhz_celsius": "1740, 7251, 63"}
+pr1025 run 7: {"case": "192^3, 8 coils, gradient through 20 FISTA steps, L1", "ms_an_iteration": 309.5806, "least": 309.5367, "most": 309.5933, "peak_mib": 325.1, "first_solve_ms": 403.4, "clock_mhz_memory_mhz_celsius": "1740, 7251, 62"}
+pr1025 run 7:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) memory: r
+pr1025 run 8: {"case": "256^3 complex, a diagonal, Adam, moments in halves", "ms_an_iteration": 2.0073, "least": 2.0041, "most": 2.009, "peak_mib": 640.5, "first_solve_ms": 169.7, "clock_mhz_memory_mhz_celsius": "1740, 7251, 60"}
+pr1025 run 8:     Diagonal((256, 256, 256) -> (256, 256, 256)) on cuda: 1 fused kernel 1. Diagonal((256, 256, 256) -> (256, 256, 256)) memory: 8 slab(s) of 32 along the leading axis of 256 (a smaller working set is as 
+pr1025 run 8: {"case": "256^3 complex, 8 coils, Adam, moments in halves", "ms_an_iteration": 18.1241, "least": 18.1224, "most": 18.1258, "peak_mib": 640.5, "first_solve_ms": 407.5, "clock_mhz_memory_mhz_celsius": "1740, 7251, 63"}
+pr1025 run 8:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (256, 256, 256) -> (256, 256, 256) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (256, 256, 256) -> (256, 256, 256) memory: r
+pr1025 run 8: {"case": "16 x 256^2, 8 coils, FISTA, Normalized L1, an image a group", "ms_an_iteration": 0.4796, "least": 0.4787, "most": 0.481, "peak_mib": 24.0, "first_solve_ms": 42.9, "clock_mhz_memory_mhz_celsius": "1740, 7251, 60"}
+pr1025 run 8: {"case": "16 x 256^2, 8 coils, FISTA, Normalized L1, 16 entries a group", "ms_an_iteration": 0.4949, "least": 0.4934, "most": 0.496, "peak_mib": 24.5, "first_solve_ms": 18.4, "clock_mhz_memory_mhz_celsius": "1740, 7251, 61"}
+pr1025 run 8: {"case": "16 x 256^2, 8 coils, FISTA, wavelets with random shifts", "ms_an_iteration": 0.4629, "least": 0.4619, "most": 0.464, "peak_mib": 24.7, "first_solve_ms": 21.8, "clock_mhz_memory_mhz_celsius": "1740, 7251, 61"}
+pr1025 run 8:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (16, 256, 256) -> (16, 256, 256) on cuda: 1 fused kernel 1. Reshape((16, 256, 256) -> (16, 256, 256)) [the same memory] 2. Co
+pr1025 run 8: {"case": "192^3, 8 coils, FISTA, wavelets with random shifts", "ms_an_iteration": 5.5039, "least": 5.5012, "most": 5.5114, "peak_mib": 170.0, "first_solve_ms": 168.0, "clock_mhz_memory_mhz_celsius": "1740, 7251, 63"}
+pr1025 run 8: {"case": "192^3, 8 coils, gradient through 20 FISTA steps, L1", "ms_an_iteration": 309.4872, "least": 309.4658, "most": 309.6564, "peak_mib": 325.1, "first_solve_ms": 401.4, "clock_mhz_memory_mhz_celsius": "1740, 7251, 63"}
+pr1025 run 8:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) memory: r
+main8 run 8: {"case": "256^3 complex, a diagonal, Adam, moments in halves", "ms_an_iteration": 2.001, "least": 1.9987, "most": 2.0014, "peak_mib": 640.5, "first_solve_ms": 168.9, "clock_mhz_memory_mhz_celsius": "1740, 7251, 60"}
+main8 run 8:     Diagonal((256, 256, 256) -> (256, 256, 256)) on cuda: 1 fused kernel 1. Diagonal((256, 256, 256) -> (256, 256, 256)) memory: 8 slab(s) of 32 along the leading axis of 256 (a smaller working set is as 
+main8 run 8: {"case": "256^3 complex, 8 coils, Adam, moments in halves", "ms_an_iteration": 18.1258, "least": 18.1212, "most": 18.1303, "peak_mib": 640.5, "first_solve_ms": 408.8, "clock_mhz_memory_mhz_celsius": "1740, 7251, 62"}
+main8 run 8:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (256, 256, 256) -> (256, 256, 256) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (256, 256, 256) -> (256, 256, 256) memory: r
+main8 run 8: {"case": "16 x 256^2, 8 coils, FISTA, Normalized L1, an image a group", "ms_an_iteration": 0.48, "least": 0.4795, "most": 0.4824, "peak_mib": 24.0, "first_solve_ms": 42.6, "clock_mhz_memory_mhz_celsius": "1740, 7251, 60"}
+main8 run 8: {"case": "16 x 256^2, 8 coils, FISTA, Normalized L1, 16 entries a group", "ms_an_iteration": 0.495, "least": 0.4944, "most": 0.496, "peak_mib": 24.5, "first_solve_ms": 16.8, "clock_mhz_memory_mhz_celsius": "1740, 7251, 61"}
+main8 run 8: {"case": "16 x 256^2, 8 coils, FISTA, wavelets with random shifts", "ms_an_iteration": 0.4634, "least": 0.4619, "most": 0.465, "peak_mib": 24.7, "first_solve_ms": 20.4, "clock_mhz_memory_mhz_celsius": "1740, 7251, 60"}
+main8 run 8:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (16, 256, 256) -> (16, 256, 256) on cuda: 1 fused kernel 1. Reshape((16, 256, 256) -> (16, 256, 256)) [the same memory] 2. Co
+main8 run 8: {"case": "192^3, 8 coils, FISTA, wavelets with random shifts", "ms_an_iteration": 5.5047, "least": 5.5028, "most": 5.5083, "peak_mib": 170.0, "first_solve_ms": 167.9, "clock_mhz_memory_mhz_celsius": "1740, 7251, 62"}
+main8 run 8: {"case": "192^3, 8 coils, gradient through 20 FISTA steps, L1", "ms_an_iteration": 309.6125, "least": 309.4718, "most": 309.8801, "peak_mib": 325.1, "first_solve_ms": 403.6, "clock_mhz_memory_mhz_celsius": "1740, 7251, 63"}
+main8 run 8:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) memory: r
+main8 run 9: {"case": "256^3 complex, a diagonal, Adam, moments in halves", "ms_an_iteration": 2.0016, "least": 2.0014, "most": 2.005, "peak_mib": 640.5, "first_solve_ms": 169.3, "clock_mhz_memory_mhz_celsius": "1740, 7251, 60"}
+main8 run 9:     Diagonal((256, 256, 256) -> (256, 256, 256)) on cuda: 1 fused kernel 1. Diagonal((256, 256, 256) -> (256, 256, 256)) memory: 8 slab(s) of 32 along the leading axis of 256 (a smaller working set is as 
+main8 run 9: {"case": "256^3 complex, 8 coils, Adam, moments in halves", "ms_an_iteration": 18.1243, "least": 18.1216, "most": 18.127, "peak_mib": 640.5, "first_solve_ms": 408.7, "clock_mhz_memory_mhz_celsius": "1740, 7251, 63"}
+main8 run 9:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (256, 256, 256) -> (256, 256, 256) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (256, 256, 256) -> (256, 256, 256) memory: r
+main8 run 9: {"case": "16 x 256^2, 8 coils, FISTA, Normalized L1, an image a group", "ms_an_iteration": 0.4797, "least": 0.4785, "most": 0.4814, "peak_mib": 24.0, "first_solve_ms": 42.5, "clock_mhz_memory_mhz_celsius": "1740, 7251, 61"}
+main8 run 9: {"case": "16 x 256^2, 8 coils, FISTA, Normalized L1, 16 entries a group", "ms_an_iteration": 0.4945, "least": 0.4939, "most": 0.496, "peak_mib": 24.5, "first_solve_ms": 18.4, "clock_mhz_memory_mhz_celsius": "1740, 7251, 61"}
+main8 run 9: {"case": "16 x 256^2, 8 coils, FISTA, wavelets with random shifts", "ms_an_iteration": 0.4624, "least": 0.4613, "most": 0.465, "peak_mib": 24.7, "first_solve_ms": 20.4, "clock_mhz_memory_mhz_celsius": "1740, 7251, 61"}
+main8 run 9:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (16, 256, 256) -> (16, 256, 256) on cuda: 1 fused kernel 1. Reshape((16, 256, 256) -> (16, 256, 256)) [the same memory] 2. Co
+main8 run 9: {"case": "192^3, 8 coils, FISTA, wavelets with random shifts", "ms_an_iteration": 5.5054, "least": 5.5017, "most": 5.5071, "peak_mib": 170.0, "first_solve_ms": 168.0, "clock_mhz_memory_mhz_celsius": "1740, 7251, 63"}
+main8 run 9: {"case": "192^3, 8 coils, gradient through 20 FISTA steps, L1", "ms_an_iteration": 309.4787, "least": 309.4531, "most": 309.68, "peak_mib": 325.1, "first_solve_ms": 402.6, "clock_mhz_memory_mhz_celsius": "1740, 7251, 63"}
+main8 run 9:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) memory: r
+pr1025 run 9: {"case": "256^3 complex, a diagonal, Adam, moments in halves", "ms_an_iteration": 2.0021, "least": 1.9992, "most": 2.0052, "peak_mib": 640.5, "first_solve_ms": 169.6, "clock_mhz_memory_mhz_celsius": "1740, 7251, 60"}
+pr1025 run 9:     Diagonal((256, 256, 256) -> (256, 256, 256)) on cuda: 1 fused kernel 1. Diagonal((256, 256, 256) -> (256, 256, 256)) memory: 8 slab(s) of 32 along the leading axis of 256 (a smaller working set is as 
+pr1025 run 9: {"case": "256^3 complex, 8 coils, Adam, moments in halves", "ms_an_iteration": 18.1073, "least": 18.0974, "most": 18.1171, "peak_mib": 640.5, "first_solve_ms": 407.8, "clock_mhz_memory_mhz_celsius": "1740, 7251, 63"}
+pr1025 run 9:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (256, 256, 256) -> (256, 256, 256) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (256, 256, 256) -> (256, 256, 256) memory: r
+pr1025 run 9: {"case": "16 x 256^2, 8 coils, FISTA, Normalized L1, an image a group", "ms_an_iteration": 0.48, "least": 0.479, "most": 0.4827, "peak_mib": 24.0, "first_solve_ms": 42.6, "clock_mhz_memory_mhz_celsius": "1740, 7251, 61"}
+pr1025 run 9: {"case": "16 x 256^2, 8 coils, FISTA, Normalized L1, 16 entries a group", "ms_an_iteration": 0.4951, "least": 0.4943, "most": 0.4969, "peak_mib": 24.5, "first_solve_ms": 18.4, "clock_mhz_memory_mhz_celsius": "1740, 7251, 61"}
+pr1025 run 9: {"case": "16 x 256^2, 8 coils, FISTA, wavelets with random shifts", "ms_an_iteration": 0.4638, "least": 0.4631, "most": 0.4655, "peak_mib": 24.7, "first_solve_ms": 20.1, "clock_mhz_memory_mhz_celsius": "1740, 7251, 61"}
+pr1025 run 9:     Reshape @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Reshape: (16, 256, 256) -> (16, 256, 256) on cuda: 1 fused kernel 1. Reshape((16, 256, 256) -> (16, 256, 256)) [the same memory] 2. Co
+pr1025 run 9: {"case": "192^3, 8 coils, FISTA, wavelets with random shifts", "ms_an_iteration": 5.5047, "least": 5.4993, "most": 5.5082, "peak_mib": 170.0, "first_solve_ms": 167.8, "clock_mhz_memory_mhz_celsius": "1740, 7251, 63"}
+pr1025 run 9: {"case": "192^3, 8 coils, gradient through 20 FISTA steps, L1", "ms_an_iteration": 309.6465, "least": 309.4651, "most": 309.8473, "peak_mib": 325.1, "first_solve_ms": 402.2, "clock_mhz_memory_mhz_celsius": "1740, 7251, 63"}
+pr1025 run 9:     Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) on cuda: 1 fused kernel 1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (192, 192, 192) -> (192, 192, 192) memory: r
+== old against new
+256^3 complex, a diagonal, Adam, moments in halves: distance 1.05e-05, norm 1836, zeros 0.697 0.697
+256^3 complex, 8 coils, Adam, moments in halves: distance 4.15e-05, norm 1328, zeros 0.000 0.000
+16 x 256^2, 8 coils, FISTA, Normalized L1, an image a group: distance 0.00e+00, equal bytes, norm 739.9, zeros 0.550 0.550
+16 x 256^2, 8 coils, FISTA, Normalized L1, 16 entries a group: distance 0.00e+00, equal bytes, norm 896.5, zeros 0.270 0.270
+16 x 256^2, 8 coils, FISTA, wavelets with random shifts: distance 0.00e+00, equal bytes, norm 980.9, zeros 0.000 0.000
+192^3, 8 coils, FISTA, wavelets with random shifts: distance 0.00e+00, equal bytes, norm 980.1, zeros 0.000 0.000
+192^3, 8 coils, gradient through 20 FISTA steps, L1: distance 0.00e+00, equal bytes, norm 3.19e+04, zeros 0.168 0.168
+== old against itself
+256^3 complex, a diagonal, Adam, moments in halves: distance 0.00e+00, equal bytes, norm 1836, zeros 0.697 0.697
+256^3 complex, 8 coils, Adam, moments in halves: distance 0.00e+00, equal bytes, norm 1328, zeros 0.000 0.000
+16 x 256^2, 8 coils, FISTA, Normalized L1, an image a group: distance 0.00e+00, equal bytes, norm 739.9, zeros 0.550 0.550
+16 x 256^2, 8 coils, FISTA, Normalized L1, 16 entries a group: distance 0.00e+00, equal bytes, norm 896.5, zeros 0.270 0.270
+16 x 256^2, 8 coils, FISTA, wavelets with random shifts: distance 0.00e+00, equal bytes, norm 980.9, zeros 0.000 0.000
+192^3, 8 coils, FISTA, wavelets with random shifts: distance 0.00e+00, equal bytes, norm 980.1, zeros 0.000 0.000
+192^3, 8 coils, gradient through 20 FISTA steps, L1: distance 0.00e+00, equal bytes, norm 3.19e+04, zeros 0.168 0.168
+00:35:52
+== native_solvers: src/tests/test_native_solvers.py | exit 0, 113 s
+================= 498 passed, 2 warnings in 111.64s (0:01:51) ==================
+== execution: src/tests/test_solver_execution.py | exit 0, 6 s
+======================== 22 passed, 1 warning in 4.40s =========================
+== adam: src/tests/test_adam.py | exit 0, 6 s
+============================== 14 passed in 5.29s ==============================
+== joint: src/tests/test_joint.py | exit 0, 150 s
+======================= 175 passed in 148.90s (0:02:28) ========================
+00:40:27
+
+Adam alone: distances of the images after some steps, with moments in halves and whole (MRLANG_HALVES=0).
+With 8 coils the two versions settled here on two different ways through F, 0.1 % apart in time; their rounding moves entries of Adam whose gradient is almost zero. In the timed runs above both took the same way.
+00:40:27
+a diagonal, 1 steps | new against old, halves 0.00e+00 | old, halves against whole 0.00e+00 | new, halves against whole 0.00e+00 | whole: new against old 0.00e+00
+a diagonal, 2 steps | new against old, halves 2.38e-08 | old, halves against whole 9.94e-05 | new, halves against whole 9.94e-05 | whole: new against old 0.00e+00
+a diagonal, 5 steps | new against old, halves 1.82e-06 | old, halves against whole 2.04e-04 | new, halves against whole 2.04e-04 | whole: new against old 0.00e+00
+a diagonal, 20 steps | new against old, halves 6.42e-06 | old, halves against whole 4.54e-04 | new, halves against whole 4.54e-04 | whole: new against old 0.00e+00
+a diagonal, 50 steps | new against old, halves 1.05e-05 | old, halves against whole 6.16e-04 | new, halves against whole 6.16e-04 | whole: new against old 0.00e+00
+8 coils, 1 steps | new against old, halves 1.50e-01 | old, halves against whole 0.00e+00 | new, halves against whole 0.00e+00 | whole: new against old 1.50e-01
+8 coils, 2 steps | new against old, halves 1.20e-01 | old, halves against whole 1.14e-04 | new, halves against whole 1.14e-04 | whole: new against old 1.20e-01
+8 coils, 5 steps | new against old, halves 3.59e-02 | old, halves against whole 2.43e-04 | new, halves against whole 2.42e-04 | whole: new against old 3.59e-02
+8 coils, 20 steps | new against old, halves 9.84e-03 | old, halves against whole 5.36e-04 | new, halves against whole 5.36e-04 | whole: new against old 9.84e-03
+8 coils, 50 steps | new against old, halves 6.10e-03 | old, halves against whole 7.03e-04 | new, halves against whole 7.03e-04 | whole: new against old 6.10e-03
+00:41:22
