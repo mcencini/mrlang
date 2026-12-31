@@ -34,9 +34,9 @@ and closures into a percentage.
 
 For a requirement that also calls for hardware measurements, check the
 host work independently. Its numbered box still needs all evidence in
-the original scope. Keep the 65 baseline IDs fixed. **39 remain open**
-after completing 173.02, 254.09, 259.01–10, 287.06–07, 290.01–11 and 412.03.
-Of these, 30 are in phase 1 and 9 in phase 2. The [CPU delivery review](solver-delivery.md)
+the original scope. Keep the 65 baseline IDs fixed. **37 remain open**
+after completing 173.02, 254.09, 254.11–12, 259.01–10, 287.06–07, 290.01–11 and 412.03.
+Of these, 28 are in phase 1 and 9 in phase 2. The [CPU delivery review](solver-delivery.md)
 for #290 is complete. Its hardware requirements remain separate.
 
 These checks follow the original requirements. Checked examples apply
@@ -175,13 +175,15 @@ The remaining implementation work can proceed in parallel. The completed A40 com
   - [x] [Tile reference calibration](dictionary-calibration.md) when ordinary storage cannot fit. Compare live storage, peak RSS and the uncapped control.
   - [x] [Regenerate requested rows from borrowed atoms](dictionary-memory.md#refine-from-the-callers-atoms) and release rejected public dictionaries before trying compact storage. Verify all ten digests against the first driver.
   - [x] [Count live CPU arrays](dictionary-memory.md) under wide and tight budgets, including original rows and second scans. Measure calibration separately and report the net cost of refinement.
-- [ ] **254.11** M2. Fuse decoding and scaling into consumers. Compare FP16, BF16 and scaled INT8 with FP32, including heterogeneous ranges and group or block scales.
+- [x] **254.11** M2. Fuse decoding and scaling into consumers. Compare FP16, BF16 and scaled INT8 with FP32, including heterogeneous ranges and group or block scales.
+  - [x] [Stream uneven panels, fuse INT8 scaling and compare four formats](tiled-mix.md). General cost ranking remains under 254.03.
   - [x] Check split Jacobian workspace against live buffers and per-worker scratch at one, two and four CPU workers in `test_jacobian_precision.py` (#936).
   - [x] [Reduce duplicate Jacobian storage under an explicit cap](jacobian-precision.md#regenerating-a-compact-matrix-in-tiles) and charge the live buffer (#904).
   - [x] [Stream tight-cap setup and measure conversion and peak tensor allocations](jacobian-precision.md#setup-and-execution-peaks) separately for setup and execution (#910).
   - [x] [Bound simultaneous copies for late tiling and exact BF16 references](jacobian-precision.md#encoding-costs-and-matrix-reuse) on eligible grids. Include Linux process high-water marks alongside tensor peaks (#913).
-  - [ ] Cover uneven tile sizes and incorporate setup, workspace and reuse into general cost ranking.
-- [ ] **254.12** Check forward, adjoint, normal and derivative consistency across formats, including Toeplitz error, Hermitian and positivity guards and fallback.
+  - [ ] Incorporate setup, workspace and reuse into general cost ranking.
+- [x] **254.12** Check forward, adjoint, normal and derivative consistency across formats, including Toeplitz error, Hermitian and positivity guards and fallback.
+  - [x] [Check the paired map, derivative and normal bounds](tiled-mix.md) and reject unsafe Toeplitz replacements on independent fixtures.
 - [ ] **254.14** M3. Compare justified native low-precision arithmetic with higher-precision reductions on dictionary, subspace, calibration or dense local work. Leave sensitive operations at adequate precision.
   - [x] [Compare native BF16 accumulation into FP32](subspace-arithmetic.md) on three temporal subspaces. Retain FP32. Tensor Core measurements remain open.
 - [ ] **254.15** Use conditioning, residuals and cost to adapt precision in eligible ADMM, FISTA and nonlinear steps. Preserve or explicitly renegotiate numerical and derivative contracts.
