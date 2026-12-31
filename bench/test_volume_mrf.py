@@ -107,4 +107,12 @@ def test_recorded_matrix():
     assert sorted((r["method"], bool(r["cap"])) for r in sense) == sorted(jobs())
     for r in sense:
         assert r["image"] < 0.02 and r["residual"] < 0.002 and r["bound"] <= 0.02
-        assert r["cap"] is None or r["retained"] <= r["cap"]
+        assert r["n"] == 192 and r["cap"] in (None, 44 * 192**2)
+        assert r["cap"] is None or r["retained"] + r["work"] <= r["cap"]
+        assert r["choice"] != "auto" and (r["choice"], bool(r["cap"])) in jobs()
+        assert r["method"] in ("auto", r["choice"])
+        assert len(r["solves_ms"]) == 6 and min(r["solves_ms"]) > 0
+        assert r["first_ms"] == round(
+            r["init_ms"] + r["setup_ms"] + r["solves_ms"][0], 4
+        )
+        assert r["warm_ms"] == sorted(r["solves_ms"][1:])[2]

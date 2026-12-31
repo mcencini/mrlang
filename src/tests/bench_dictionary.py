@@ -13,6 +13,7 @@ that for the volume, marked with *: it is the same for every voxel.
 
 # ruff: noqa: B023
 import ctypes
+import errno
 import math
 import sys
 import time
@@ -52,7 +53,7 @@ def volume(atoms):
     return x.view(K, side, side, side)
 
 
-def memory(start=False) -> float:
+def memory(start=False) -> float | None:
     """MiB at the peak since the last ``start``, or now."""
     if cuda:
         torch.cuda.synchronize()
@@ -63,8 +64,13 @@ def memory(start=False) -> float:
         return torch.cuda.max_memory_allocated() / 2**20
     if start:  # the high-water mark is what is there now, without what malloc keeps
         ctypes.CDLL(None).malloc_trim(0)
-        with open("/proc/self/clear_refs", "w") as f:
-            f.write("5")
+        try:
+            with open("/proc/self/clear_refs", "w") as f:
+                f.write("5")
+        except OSError as error:
+            if error.errno in (errno.EROFS, errno.EPERM, errno.EACCES):
+                return None  # Read-only procfs. A stale peak would be misleading.
+            raise
     with open("/proc/self/status") as f:
         row = next(line for line in f if line.startswith("VmHWM"))
     return int(row.split()[1]) / 1024
@@ -83,12 +89,13 @@ def timed(name, run, x, share=1, times=3):
         if cuda:
             torch.cuda.synchronize()
         each.append(time.perf_counter() - began)
-        peak = max(peak, memory() - before)
+        peak = None if before is None or peak is None else max(peak, memory() - before)
         if each[-1] > 20:
             break
     best = sorted(each[1:] or each)[len(each[1:]) // 2] * share
     mark = "*" if share > 1 else ""
-    print(f"  {name:34s} {best:9.3f} s{mark:1s} {peak:9.1f} MiB", flush=True)
+    usage = "unavailable" if peak is None else f"{peak:9.1f} MiB"
+    print(f"  {name:34s} {best:9.3f} s{mark:1s} {usage}", flush=True)
     return out
 
 
