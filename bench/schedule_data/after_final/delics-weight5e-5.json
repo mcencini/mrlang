@@ -1,0 +1,75 @@
+{
+ "minutes": 2,
+ "shift_voxels": [
+  3.464098461458077,
+  -9.527427211724525,
+  11.163382940434072
+ ],
+ "iters": 40,
+ "lam": 5e-05,
+ "largest eigenvalue": 0.007043436826088363,
+ "weight": 2.3682458948441585e-08,
+ "device": "cuda",
+ "threads": 48,
+ "plan": "CoilKernels.H @ ZeroFill.H @ FFT.H @ Mix @ FFT @ ZeroFill @ CoilKernels: (5, 256, 256, 256) -> (5, 256, 256, 256) on cuda: 1 fused kernel\n  1. CoilKernels.H @ ZeroFill.H @ FFT.H @ Mix @ FFT @ ZeroFill @ CoilKernels: (5, 256, 256, 256) -> (5, 256, 256, 256)\n  normal: one convolution on the grid zero-filled to (512, 512, 512): the passes along all axes but one are shared\n  memory: 10 slab(s) of 1 along the leading axis of 10 (coil maps made from their kernels a coil at a time), 1 stream(s); about 2.00 GiB of working memory, budget 29.67 GiB (38.47 GiB free, a headroom of 20% is left)",
+ "steps": {
+  "trajectory": {
+   "s": 3.602,
+   "process_peak_mib": 940,
+   "process_after_mib": 488
+  },
+  "whitening and ROVir": {
+   "s": 6.376,
+   "process_peak_mib": 2488,
+   "process_after_mib": 2043
+  },
+  "compression": {
+   "s": 55.738,
+   "process_peak_mib": 13268,
+   "process_after_mib": 12349
+  },
+  "sensitivities": {
+   "s": 1.983,
+   "process_peak_mib": 2412,
+   "process_after_mib": 2412,
+   "card_peak_mib": 342
+  },
+  "operator": {
+   "s": 1.356,
+   "process_peak_mib": 2617,
+   "process_after_mib": 2500,
+   "card_peak_mib": 6390
+  },
+  "adjoint": {
+   "s": 0.576,
+   "process_peak_mib": 2504,
+   "process_after_mib": 2504,
+   "card_peak_mib": 6396
+  },
+  "largest eigenvalue": {
+   "s": 4.336,
+   "process_peak_mib": 2824,
+   "process_after_mib": 2508,
+   "card_peak_mib": 9274
+  },
+  "one iteration": {
+   "s": 0.475,
+   "process_peak_mib": 2508,
+   "process_after_mib": 2508,
+   "card_peak_mib": 7994
+  },
+  "fista": {
+   "s": 19.008,
+   "process_peak_mib": 1547,
+   "process_after_mib": 1547,
+   "card_peak_mib": 9274,
+   "iterations": 40
+  },
+  "matching": {
+   "s": 1.932,
+   "process_peak_mib": 1738,
+   "process_after_mib": 1738,
+   "card_peak_mib": 8762
+  }
+ }
+}
