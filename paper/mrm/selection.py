@@ -1,5 +1,5 @@
 """Panel 2C, the schedule that the compiler took against the fastest admissible one,
-from the scorer's output of a final test of issue 412 (bench/schedule_data/final-*.scorer-*).
+from the output of the scorer of issue 412 (bench/schedule_data/final-*.scorer-*).
 
     python paper/mrm/selection.py SCORER.json[.xz] OUT.json --revision SHA
 
