@@ -468,8 +468,8 @@ and a nonzero residual, isolating the first term.
 
 For non-Cartesian SENSE, pass `dtraj` with the shape and grid units of
 the float32 CPU trajectory. Coordinates are ordered `kx, ky[, kz]`.
-The first coordinate corresponds to the last spatial axis. Keep the
-sample weights and any temporal basis fixed. If the measured data also
+The first coordinate corresponds to the last spatial axis. The example
+keeps sample weights and any basis fixed. If the measured data also
 change with the trajectory, include their derivative in `dy`.
 
 For example, vary the trajectory with the measured data held fixed.
@@ -511,3 +511,53 @@ additional transforms. No Fourier matrix is materialized in the solve.
 for a 2D fit with shared sampling and a 3D fit with a temporal basis.
 It checks trajectory and joint map perturbations against Newton refits
 and every entry of both cotangents against dense mixed derivatives.
+
+### Stationary fits with non-Cartesian weights and bases
+
+For non-Cartesian SENSE, pass `dweights` in the shape of the original
+`weights`, including any singleton axes. A scalar gives one direction
+for all samples. Pass `dbasis` matching the original `basis`, shaped
+`(coefficients, frames)` or `(coefficients, *leading_sample_axes)`.
+Both accept float32 or complex64 CPU parameters with detached directions
+of the same dtype. Include a product for each weight or basis that
+requires gradients. Refit after updating these parameters.
+
+For example, vary both with fixed maps and trajectory. Here `data`
+contains the samples acquired with the basis.
+
+```python
+E = mr.Sense(maps, traj=traj, weights=weights, basis=basis,
+             toeplitz=False, tolerance=1e-6, upsampling=2)
+fit = mr.gauss_newton(model, E, data, x, lam=6.0, damping=0, iters=15)
+options = dict(encoding=E, solution=fit.detach(), lam=6.0)
+dw, db = torch.randn_like(weights), torch.randn_like(basis)
+dx = model.stationary_jvp(
+    data, x, torch.zeros_like(data), dweights=dw, dbasis=db, **options
+)
+gy, gx0, glam, gw, gb = model.stationary_vjp(
+    data, x, torch.ones_like(fit), weight_cotangent=True, basis_cotangent=True,
+    **options
+)
+pair = (gw.conj() * dw).real.sum() + (gb.conj() * db).real.sum()
+torch.testing.assert_close(dx.sum(), pair, rtol=1e-4, atol=5e-6)
+```
+
+For joint changes, the requested cotangents follow the penalty in
+map, weight, basis, trajectory order. Include any change in measured
+data in `dy`. All products use one response solve.
+
+Let `U` denote the unweighted encoding and `Q_a` the weighted NUFFT
+of coefficient a after coil multiplication. Varying the weights adds
+`dw * U(s)` to the acquisition perturbation and `U.H(conj(dw) * e)`
+to its adjoint on the residual. Varying row a of the basis adds
+`db[a] * Q_a(s)` and `Q_a.H(conj(db[a]) * e)` respectively.
+The VJP sums over all broadcast axes and projects to the real part
+for real parameters. It uses the unweighted transform at zero weights
+and processes one basis row at a time in sample space.
+
+`test_trajectory_response` checks isolated and joint changes against
+complex128 refits, including scalar and broadcast weights, frame and
+per-sample bases, zero weights and a zero basis frame. Dense mixed
+derivatives check every cotangent. The refresh test rejects a stale
+fit after either parameter changes and compares the updated response
+with a freshly constructed encoding.
