@@ -51,16 +51,18 @@ covers EPG profile gathers and a synthetic gather and disjoint scatter
 pair. Generated CPU forward and reverse launches validate the EPG
 profile tables and knot inputs. [Native repeats and sequence adjoints](formal-verification.md#handwritten-cpu-profile-gathers)
 also check the inputs and share a gather with a Clang 18 and Lean
-address witness. Other access paths, a proof of the host
-guards, conflicting writes, the full production pipeline and machine
-code remain open.
+address witness. [CPU profile guards](formal-verification.md#cpu-profile-guards-and-rotation-freshness)
+connect selected integer checks to absolute storage bounds. Tests cover
+rotation freshness after tracked edits. Other access paths, floating-point
+conversion, untracked writes, conflicting accesses, full control flow and
+machine code remain open.
 
 From the repository root with `build/compiler/mrlang-opt`, LLVM 18's
 `mlir-translate` and `opt`, a CPU C++
 toolchain and the [pinned Lean environment](formal-verification.md#reproducing-proof-checks), run
 
 ```sh
-python -m pytest -q compiler/test/test_{formal_subspace_gram,parallel_certificate,lowered_certificate,translated_certificate,optimized_certificate,vector_certificate,masked_certificate,indirect_certificate,precision_types}.py
+python -m pytest -q compiler/test/test_{formal_subspace_gram,parallel_certificate,lowered_certificate,translated_certificate,optimized_certificate,vector_certificate,masked_certificate,indirect_certificate,native_profile_certificate,profile_guard_certificate,precision_types}.py
 python -m pytest -q compiler/test/test_{solver_liveness,scratch_sizes,cpu_reduction_numerics,packed_map_numerics}.py
-(cd verification && lake build MriVerification.LoweredProducts MriVerification.TranslatedProducts MriVerification.OptimizedProducts MriVerification.VectorProducts MriVerification.MaskedProducts MriVerification.IndirectProducts)
+(cd verification && lake build MriVerification.LoweredProducts MriVerification.TranslatedProducts MriVerification.OptimizedProducts MriVerification.VectorProducts MriVerification.MaskedProducts MriVerification.IndirectProducts MriVerification.NativeProfileProducts MriVerification.ProfileGuardProducts)
 ```
