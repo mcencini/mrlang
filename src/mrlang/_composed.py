@@ -1296,6 +1296,8 @@ def told(op: LinearOperator, device: torch.device, *, observe=None) -> dict:
         "case": [[f._name(), list(f.ishape), list(f.oshape)] for f in op._factors()],
         "candidates": candidates,
         "shortlist": kept.get("shortlist"),
+        "preliminary_ms": kept.get("preliminary_ms"),
+        "finalists": kept.get("finalists"),
         "skip_reason": None if kept.get("trial_ms") else skip.get(kept.get("decision")),
         "trial_ms": kept.get("trial_ms", {}),
         "origin": kept.get("origin"),

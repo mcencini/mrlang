@@ -363,6 +363,23 @@ retain the original times. When auditing a new winner with
 `bench.schedule_trace.trace`, carry the ID in the evaluation identity.
 A different trial of the same case cannot supply the evaluation.
 
+### Which pass candidates reached the final comparison
+
+For a measured pass decision, `shortlist` is the input order to the timer.
+When there are more than four candidates, `preliminary_ms` holds the
+first timing of each candidate reached before the screen ended, including
+the repeat for brief calls. For a direct comparison it is empty.
+`finalists` lists the actual first-turn participants in comparison order.
+A deadline can stop either stage early. `trial_ms` retains its existing
+meaning. A finalist has its best final time there. A candidate that left
+after screening has only its preliminary time there. Use only `finalists`
+for the memory-aware choice and keep their order for ties.
+
+The saved pass entry carries both ordered lists and preliminary timings
+rounded to four decimal places in milliseconds. Use unrounded timings
+from the measured report for exact replay. Cache hits and forced choices
+leave these fields null. An older archive cannot supply missing fields.
+
 ### Which kernels the selected plan ran (#412 S1)
 
 `told` reports the shortlist handed to the timer. The trial budget can

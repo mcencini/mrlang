@@ -478,7 +478,12 @@ _INNER: contextvars.ContextVar[list | None] = contextvars.ContextVar(
 
 
 def _in_turns(
-    ways: dict, close: list, device: torch.device, spent, behind: bool = False
+    ways: dict,
+    close: list,
+    device: torch.device,
+    spent,
+    behind: bool = False,
+    preliminary: dict | None = None,
 ) -> tuple:
     """Milliseconds of each way in ``close`` that ran, and those that ran in turns, for
     as long as ``spent()`` leaves patience.  ``behind``: as for ``_best``."""
@@ -493,6 +498,9 @@ def _in_turns(
             _give_back(device)
             if len(took) > 1 and spent() > PATIENCE / 2:
                 break
+        # Preserve the screen before the timed turns overwrite its values.
+        if preliminary is not None:
+            preliminary.update(took)
         close = near({n: 1e-3 * took[n] for n in sorted(took, key=took.get)[:MANY]})
     # In turns, so that a machine that is busy for a while is so for all of them; what
     # takes less than a millisecond several times a turn, or its noise decides.
@@ -549,6 +557,8 @@ def pick(
     told.pop("origin", None)
     told.pop("trial_ms", None)
     told.pop("shortlist", None)
+    told.pop("preliminary_ms", None)
+    told.pop("finalists", None)
     told["decision"] = "only" if len(costs) == 1 else "formula"
     if len(costs) == 1:
         return first
@@ -565,13 +575,14 @@ def pick(
     ways = runs()
     if ways is None:
         return first
+    preliminary = {} if what == "passes" and held is not None else None
     before, begun = _INNER.set(inner := [0.0]), time.perf_counter()
 
     def spent() -> float:  # what a way tries for itself, once, is not its own time
         return time.perf_counter() - begun - inner[0]
 
     try:
-        took, timed = _in_turns(ways, close, device, spent, behind)
+        took, timed = _in_turns(ways, close, device, spent, behind, preliminary)
     finally:
         _INNER.reset(before)
         if (outer := _INNER.get()) is not None:
@@ -593,6 +604,13 @@ def pick(
         "ms": {n: round(v, 4) for n, v in took.items()},
         "predicted_ms": {n: round(1e3 * v, 4) for n, v in costs.items()},
     }
+    if preliminary is not None:
+        told.update(preliminary_ms=preliminary, finalists=timed)
+        entry.update(
+            shortlist=list(close),
+            preliminary_ms={n: round(v, 4) for n, v in preliminary.items()},
+            finalists=list(timed),
+        )
     if device.type == "cuda":
         free, total = torch.cuda.mem_get_info(device)
         entry["card_MiB"] = round((total - free) / 2**20)
