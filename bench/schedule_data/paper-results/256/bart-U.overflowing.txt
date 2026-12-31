@@ -1,0 +1,10 @@
+GPU reconstruction
+Basis: [256 256 256  10   1 500   5   1   1   1   1   1   1   1   1   1 ]
+Max:   [256 256 256  10   1   1   5   1   1   1   1   1   1   1   1   1 ]
+[  1 1678  16  10   1 500   5   1   1   1   1   1   1   1   1   1 ]
+[256 256 256  10   1   1   5   1   1   1   1   1   1   1   1   1 ]
+lowrank regularization: 0.008625
+WARN: Lowrank regularization is not GPU accelerated.
+Regularization terms: 1, Supporting variables: 0
+FISTA
+Total Time: 623.860273

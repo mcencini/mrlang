@@ -98,6 +98,27 @@
    ],
    "full": [],
    "failed": "status 256: \u001b[0m"
+  },
+  "BART, -U, overflowing into the server's memory": {
+   "short": [
+    {
+     "s": 103.45014465699205,
+     "peak MiB": 6380.09375,
+     "card MiB": 45487.0
+    }
+   ],
+   "full": [
+    {
+     "s": 626.2714012399956,
+     "peak MiB": 6372.44921875,
+     "card MiB": 45487.0
+    }
+   ],
+   "total s": 626.2714012399956,
+   "iteration s": 13.40567324571804,
+   "set-up s": 90.044471411274,
+   "peak MiB": 6372.44921875,
+   "card MiB": 45487.0
   }
  },
  "case": {
