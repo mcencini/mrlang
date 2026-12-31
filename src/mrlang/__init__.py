@@ -50,6 +50,7 @@ from ._field_split import field_split
 from ._files import series
 from ._fixed_point import FixedPoint
 from ._gauss_newton_steps import gauss_newton_steps
+from ._gmres import gmres
 from ._grappa import Grappa, SliceGrappa
 from ._implicit_echo import implicit_echo_fit
 from ._inr import INR
@@ -182,6 +183,7 @@ __all__ = [
     "jit_compile_count",
     "threads_attached",
     "cg",
+    "gmres",
     "adaptive_cg",
     "cg_plan",
     "field_split",

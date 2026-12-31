@@ -19,6 +19,8 @@ refer to `src/tests/test_<name>.py` unless qualified.
   lowering and both generated adjoints (`stencil_routes`).
 - [x] [Multiply two shifted field samples](local-sparse-contract.md#products-of-two-local-samples)
   and support quadratic expressions with tied fields (`stencil_products`).
+- [x] [Generate local polynomial terms](local-sparse-contract.md#local-polynomial-expressions)
+  with decimation and a pullback for every input (`stencil_polynomials`).
 - [ ] Audit existing operations and define a common IR for the
   remaining local expressions.
 - [x] Separate the discrete operator from the continuous equation.
@@ -44,7 +46,7 @@ fields, static shape, shared or sitewise weights and per-axis zero,
 clamp or periodic extension. `_differences.py` expands schemes with constant spacing per
 axis. `_vector_differences.py` stacks channels. Masks, pointwise nonlinear
 laws and learnable materials compose in Python around generated stencils.
-Products with a second shifted sample lower directly for the same
+Products of multiple shifted samples lower directly for the same
 input channel. Tied fields currently require a private alias copy.
 [Decimated CPU stencils](local-sparse-contract.md#decimated-cpu-stencils)
 support explicit per-axis strides, including one level of Haar analysis
@@ -144,7 +146,7 @@ the repository root. Check for skipped compiler tests.
 export PYTHONPATH="$PWD/src:$PWD/src/tests" MRLANG_JIT=1
 export MRLANG_OPT="$PWD/build/compiler/mrlang-opt" CUDA_VISIBLE_DEVICES=''
 python -m pytest -q src/tests/test_{face_applications,dirichlet_poisson,mixed_poisson}.py
-python -m pytest -q src/tests/test_{stencil,stencil_routes,stencil_products,stencil_strides,differences,vector_differences,face_flux,smooth_tv}.py
+python -m pytest -q src/tests/test_{stencil,stencil_routes,stencil_products,stencil_polynomials,stencil_strides,differences,vector_differences,face_flux,smooth_tv}.py
 python -m pytest -q src/tests/test_{elastic_steps,elastic_equilibrium,elastic_equilibrium_api}.py
 python -m pytest -q compiler/test/test_{local_stencil,stencil_lowering}.py
 MRLANG_LOCAL_SEED=287 python compiler/test/test_local_operator_contract.py -v

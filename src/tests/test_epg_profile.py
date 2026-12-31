@@ -33,6 +33,84 @@ def test_cpu_profile_clamps_at_both_ends():
     torch.testing.assert_close(out, expected[-1].expand_as(out))
 
 
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("back", [False, True])
+@pytest.mark.parametrize("shims", [False, True])
+def test_checked_tensors_reach_generated_entry(monkeypatch, native, back, shims):
+    """Observe the actual launch packet with a recording kernel."""
+    import ctypes
+
+    from mrlang import _call
+
+    if native:
+        if _call.extension() is None:
+            pytest.skip("needs the native CPU argument packer")
+    else:
+        monkeypatch.setattr(_call, "extension", lambda: None)
+    monkeypatch.setattr(_epg, "REPEATED", False)
+    monkeypatch.setattr(_epg, "simulated", lambda *args: False)
+    t, tissue, out = _case()
+    kind = "profile" + "+flow+diffusion+shims" * shims
+    if shims:
+        t.pulse_ints = torch.nn.functional.pad(t.pulse_ints, (0, 1))
+        tissue["drive"] = torch.ones(5, 1)
+        tissue["drive_phase"] = torch.zeros(5, 1)
+    # Force nonzero view offsets in addition to the strided B1 input.
+    t.pulse_ints = torch.cat([t.pulse_ints] * 2)[1:]
+    t.pulse_values = torch.cat([t.pulse_values] * 2)[1:]
+    t.profile = torch.cat([t.profile] * 2)[1:]
+    module = _adjoint if back else _epg
+    checked = {}
+    received = []
+    check = module._check_profile
+
+    def observe(fixed, profile, b1, voxels, driven, *args, **kwargs):
+        check(fixed, profile, b1, voxels, driven, *args, **kwargs)
+        assert not checked and voxels == 5
+        inputs = {0: fixed[0], 7: fixed[1], 47: b1, 67 + 10 * shims: profile}
+        if shims:
+            inputs[86] = driven
+        for start, tensor in inputs.items():
+            ptr = tensor.data_ptr()
+            checked[start] = (ptr, ptr, 0, *tensor.shape, *tensor.stride())
+
+    words = 84 + 17 * shims + (22 + 7 * shims) * back
+
+    @ctypes.CFUNCTYPE(None, *([ctypes.c_int64] * words))
+    def record(*packet):
+        received.append(packet)
+
+    def kernel(form, *args):
+        assert form == _epg.epg_form((), True, True, False, 0, kind, back=back)
+        return record
+
+    class Recorded(Exception):
+        pass
+
+    def launch(fn, *given, kind):
+        assert checked and kind == "cpu" and fn is record
+        # Check arity before dispatching to the fixed-size ctypes callback.
+        assert (
+            sum(3 + 2 * t.ndim if isinstance(t, torch.Tensor) else 1 for t in given)
+            == words
+        )
+        _call.call(fn, *given, kind=kind)
+        raise Recorded  # No kernel outputs to consume.
+
+    monkeypatch.setattr(module, "_check_profile", observe)
+    monkeypatch.setattr(module, "kernel", kernel)
+    monkeypatch.setattr(module, "call", launch)
+    with pytest.raises(Recorded):
+        if back:
+            _adjoint._generated(t, tissue, out[:, None], kind)
+        else:
+            _epg.simulate(t, tissue, out)
+    (packet,) = received
+    assert packet[81 + 17 * shims] == 2 * out.shape[-1]
+    for start, descriptor in checked.items():
+        assert packet[start : start + len(descriptor)] == descriptor
+
+
 @pytest.fixture()
 def no_launch(monkeypatch):
     def fail(*args, **kwargs):

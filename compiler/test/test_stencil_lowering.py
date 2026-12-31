@@ -212,7 +212,7 @@ def test_invalid_stencil_route(route, reason, by_weights):
 
 
 class Routed(Form):
-    product_terms = False
+    factor_shifts = ()
     decimate = False
 
     def written(self):
@@ -228,10 +228,14 @@ class Routed(Form):
         if self.decimate:
             by += "strides = array<i64: 2, 3>, "
         arg = self.argument(self.noise(given), self.tensor(given))
-        if self.product_terms:
-            factor = self.argument(self.noise(field), self.tensor(field))
-            arg += f" factor {factor} : {self.tensor(field)}"
-            by += "factor_offsets = array<i64: 1, -2, 1, 0, -2, 1>, "
+        if self.factor_shifts:
+            operands = [
+                self.argument(self.noise(field), self.tensor(field))
+                for _ in self.factor_shifts
+            ]
+            types = ", ".join(self.tensor(field) for _ in operands)
+            arg += f" factor {', '.join(operands)} : {types}"
+            by += f"factor_offsets = array<i64: {', '.join(self.factor_shifts)}>, "
         text = (
             f"mri.stencil {arg} {{{by}offsets = array<i64: 0, 0, -5, 1, 0, -2>, "
             "routes = array<i64: 2, 1, 0, 1, 0, 1, 0, 1, 1>, "
@@ -251,7 +255,7 @@ def test_routed_stencil():
 
 
 class Products(Routed):
-    product_terms = True
+    factor_shifts = ("1, -2, 1, 0, -2, 1",)
 
 
 def test_stencil_products():
@@ -307,6 +311,32 @@ def test_invalid_stencil_stride(steps, output, reason):
       %a = mri.stencil %w {{offsets = array<i64: 0>,
                            periodic = array<i1: false>, strides = array<i64: {steps}>}}
         : tensor<1xf32> as !mri.linop<tensor<5xf32> -> tensor<{output}xf32>>
+      return
+    }}
+    """
+    parsed = subprocess.run([OPT, "-"], input=text, capture_output=True, text=True)
+    assert parsed.returncode != 0 and reason in parsed.stderr, parsed.stderr
+
+
+class Polynomial(Decimated):
+    factor_shifts = (*Products.factor_shifts, "0, 3, -1, 1, 1, -4")
+
+
+def test_decimated_polynomial():
+    assert not differences([Polynomial(i) for i in range(12)], _levels()[-1])
+
+
+@pytest.mark.parametrize(
+    "factor, shifts, reason",
+    [("5xf32", "1", "one offset"), ("4xf32", "1, 2", "field type")],
+)
+def test_invalid_later_factor(factor, shifts, reason):
+    text = f"""
+    func.func @check(%w: tensor<1xf32>, %x: tensor<5xf32>, %z: tensor<{factor}>) {{
+      %a = mri.stencil %w factor %x, %z : tensor<5xf32>, tensor<{factor}>
+        {{offsets = array<i64: 0>, periodic = array<i1: false>,
+         factor_offsets = array<i64: {shifts}>}}
+        : tensor<1xf32> as !mri.linop<tensor<5xf32> -> tensor<5xf32>>
       return
     }}
     """

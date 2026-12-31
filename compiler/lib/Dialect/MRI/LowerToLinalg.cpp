@@ -1318,13 +1318,14 @@ Data emitStencilWeights(OpBuilder &b, Location loc, StencilOp op, Data y) {
   return Data(generic.getResult(0), sizes);
 }
 
-/// Sample the second field at the original output point, including
-/// inside every clamped preimage of a field adjoint. Either read can
+/// Sample a factor at the original output point, including
+/// inside every clamped preimage of a field adjoint. Any read can
 /// suppress the whole term at a zero boundary.
-Value stencilFactor(OpBuilder &b, Location l, StencilOp op, size_t t,
-                    int64_t channel, ValueRange point, Value &valid) {
+Value stencilFactor(OpBuilder &b, Location l, StencilOp op, size_t j,
+                    size_t t, int64_t channel, ValueRange point, Value &valid) {
   bool routed = op.getRoutes().has_value();
-  auto offset = op.getFactorOffsets()->slice(t * point.size(), point.size());
+  size_t start = j * op.getOffsets().size() + t * point.size();
+  auto offset = op.getFactorOffsets()->slice(start, point.size());
   SmallVector<Value> from;
   if (routed)
     from.push_back(b.create<arith::ConstantIndexOp>(l, channel));
@@ -1335,7 +1336,7 @@ Value stencilFactor(OpBuilder &b, Location l, StencilOp op, size_t t,
     from.push_back(offsetIndex(b, l, anchor, stencilExtent(op, a), step,
                                stencilBoundary(op, a), valid));
   }
-  return b.create<tensor::ExtractOp>(l, op.getFactor(), from);
+  return b.create<tensor::ExtractOp>(l, op.getFactor()[j], from);
 }
 
 /// Each destination owns one slot, or one (slot, point) for varying
@@ -1394,8 +1395,9 @@ Data emitTermWeights(OpBuilder &b, Location loc, StencilOp op, Data y) {
                                          stencilBoundary(op, a), valid));
             }
             Value x = body.create<tensor::ExtractOp>(where, op.getGiven(), from);
-            if (op.getFactor()) {
-              Value z = stencilFactor(body, where, op, t, route.input, at, valid);
+            for (size_t j = 0; j < op.getFactor().size(); ++j) {
+              Value z = stencilFactor(body, where, op, j, t, route.input,
+                                      at, valid);
               x = emitProduct(body, where, x, z, grid.getElementType(), false);
             }
             Value dy = body.create<tensor::ExtractOp>(where, y.value, out);
@@ -1426,7 +1428,7 @@ Data emitStencil(OpBuilder &b, Location loc, StencilOp op, Data x, bool adjoint)
   x = settle(b, loc, x);
   bool routed = op.getRoutes().has_value();
   if (op.getByWeights() && adjoint)
-    return (routed || op.getFactor() || op.getStrides())
+    return (routed || !op.getFactor().empty() || op.getStrides())
                ? emitTermWeights(b, loc, op, x)
                : emitStencilWeights(b, loc, op, x);
   auto grid = op.getType().getCodomain();
@@ -1510,8 +1512,8 @@ Data emitStencil(OpBuilder &b, Location loc, StencilOp op, Data x, bool adjoint)
               llvm::append_range(at, adjoint ? from : point);
             Value w = body.create<tensor::ExtractOp>(where, weights, at);
             Value present = valid;
-            if (op.getFactor()) {
-              Value z = stencilFactor(body, where, op, t, route.input,
+            for (size_t j = 0; j < op.getFactor().size(); ++j) {
+              Value z = stencilFactor(body, where, op, j, t, route.input,
                                       adjoint ? from : point, present);
               w = emitProduct(body, where, w, z, elem, false);
             }

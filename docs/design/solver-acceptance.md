@@ -32,18 +32,18 @@ The setup probes #463, #472, #475 and #482 concern the private shifted path.
 
 | Requirement | Evidence and open scope |
 |---|---|
-| M0.1 Audit | [Solver overview](solvers.md), [null-space audit](nullspace-solver-contract.md), `varpro` and `step_gradients` distinguish square, rectangular and singular problems and finite versus converged derivatives. General indefinite and changing-preconditioner workloads still need evidence. |
+| M0.1 Audit | [Solver overview](solvers.md), [null-space audit](nullspace-solver-contract.md), `varpro` and `step_gradients` distinguish square, rectangular and singular problems and finite versus converged derivatives. The [square-system audit](square-mri-solvers.md) identifies an indefinite constraint, a nonsymmetric calibration problem and the limits of changing preconditioners. |
 | M0.2 Applicability | [Least squares](least-squares.md) specifies paired products, damping, complex convention, stopping and status. `least_squares_choice` checks admission. A normal alone gives no positive-definiteness guarantee. Flexible preconditioning has no general contract here. |
 | M0.3 Priorities | The conditioning experiment below and the imaging comparisons above show when extra vectors or setup can pay. Broader CPU and device comparisons remain. |
 | M1.1 Rectangular | `runtime/least_squares.h` uses forward and adjoint products for LSQR and LSMR. `least_squares` checks complex128 references and both residuals. Use explicit square-root weights on both data and operator. See the comparison below. No arbitrary constraints. |
-| M1.2 Indefinite and general | No production MINRES or restarted flexible GMRES path established here. Need a motivating system, symmetry or metric checks, stable restart, breakdown and true-residual evidence. |
+| M1.2 Indefinite and general | [Explicit CPU GMRES](square-mri-solvers.md#explicit-restarted-gmres) uses bounded restarts, two orthogonalization passes and the original residual. The tested hard Fourier constraint reduces to CG. Defer MINRES and flexible GMRES pending a workload needing them. |
 | M1.3 Communication | Conditional on #258 profiling. No qualifying pipelined variant or stability comparison established. |
 | M2.1 Gauges | `nullspace_solver_reference` checks compatibility and representative choice. Zero-start rectangular solvers have an exact-arithmetic minimum-norm convention. [Periodic gradient systems and fits](periodic-poisson.md) check structural null spaces, compatibility, mask and gauge. See `test_periodic_poisson.py`. Arbitrary declared bases and changing gauges remain outside this path. |
 | M2.2 Blocks | `opt_in_algorithm_selection_reference` checks coupled elimination. [Block reference](block-krylov-contract.md) distinguishes batching, shared subspaces and recycling. [Bounded field splits](field-split.md) retain the original coupling and check recovery with native CG. See `test_field_split.py`. Other encodings and changing preconditioners remain open. |
 | M2.3 Multilevel | [Masked screened Poisson](screened-poisson.md#cpu-development-comparison) checks connected aggregates, symmetric smoothing and Galerkin correction against the original fine system. On one CPU image the smaller shift benefited and the larger shift favored plain CG. General encoding operators remain outside this path. |
 | M3.1 Execution | Native bounded vectors, `least_squares_grad`, `problem_grad` and `cg_steps` cover selected CPU paths. No general distributed plan or finite LSQR/LSMR differentiation. |
 | M3.2 Diagnostics | `least_squares_choice`, `problem_jacobi` and `solve_policy` cover explicit choices, method, residuals, status, work and refusal. #260 recycling and restart diagnostics remain outside this policy. |
-| M3.3 Imaging evidence | See the imaging comparisons and condition sweep. Indefinite and multilevel MRI comparisons remain missing. |
+| M3.3 Imaging evidence | See the imaging comparisons and condition sweep. See [hard constraints and coil completion](square-mri-solvers.md) and [masked diffusion](screened-poisson.md). General device and deployment comparisons remain open. |
 
 ## Sensitivity to the stopping test
 

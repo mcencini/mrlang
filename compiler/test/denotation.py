@@ -944,7 +944,7 @@ class Meaning:
             return self._by_unit(lambda: mix(w(), axis, packed))
         return mix(w, step.attrs["axis"], step.attrs.get("packed", False))
 
-    def _mri_stencil(self, step, given, factor=None):
+    def _mri_stencil(self, step, given, *factors):
         # Enumerate forward edges. The adjoint scatters those same edges
         # rather than deriving a second set of displacements.
         periodic = step.attrs["periodic"]
@@ -981,15 +981,17 @@ class Meaning:
                     if q is None:
                         continue
                     w = weights[slot] if weights.ndim == 1 else weights[(slot, *p)]
-                    if factor is not None:
-                        r = index(grid, p, source, step.attrs["factor_offsets"], t)
+                    for j, factor in enumerate(factors):
+                        shifts = step.attrs["factor_offsets"][j * len(offsets) :]
+                        r = index(grid, p, source, shifts, t)
                         if r is None:
-                            continue
+                            break
                         w = w * factor[r]
-                    if adjoint:
-                        out[q] += w.conjugate() * x[target]
                     else:
-                        out[target] += w * x[q]
+                        if adjoint:
+                            out[q] += w.conjugate() * x[target]
+                        else:
+                            out[target] += w * x[q]
             return out
 
         if not step.attrs.get("by_weights"):

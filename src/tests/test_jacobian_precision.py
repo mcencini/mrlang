@@ -765,7 +765,16 @@ def test_checked_step_retains_split_workspace_when_needed(monkeypatch, reason):
     monkeypatch.setattr(_composed, "composed", limit)
     split = mr.jacobian_step(model, x, dy, **opts)
     assert bool(attempts) == (reason != "strides")
-    assert split.workspace_bytes == 2040 > fused.workspace_bytes
+    # The split normal keeps the image and coil stack alive together.
+    # The two directions reuse scratch, which can grow with worker count.
+    scratch = 0
+    for error in (0.0, opts["max_error"]):
+        plan = mr.plan_jacobian(model, x, encoding=encoding, max_error=error)
+        scratch = max(
+            scratch, plan.encoding.workspace_bytes, 8 * plan._encoding_back.work
+        )
+    buffers = math.prod(model.oshape) * dy.element_size() + dy.nbytes
+    assert split.workspace_bytes == buffers + scratch > fused.workspace_bytes
     assert split.compact_bytes == fused.compact_bytes
     torch.testing.assert_close(split.step, fused.step)
     # This cap fits even the fused reference, but not the split reference.

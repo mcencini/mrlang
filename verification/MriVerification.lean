@@ -26,6 +26,7 @@ import MriVerification.NativeProfileProducts
 import MriVerification.ProfileGuardProducts
 import MriVerification.ProfileConversion
 import MriVerification.ProfileFlowProducts
+import MriVerification.ProfileLaunchProducts
 import MriVerification.PassBindings
 import MriVerification.PassScratch
 import MriVerification.PassBorrow
@@ -593,6 +594,22 @@ import MriVerification.StencilShift
 /-- info: 'MriVerification.ProfileFlow.gatherByte' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms MriVerification.ProfileFlow.gatherByte
+
+/-- info: 'MriVerification.ProfileLaunch.forwarded' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileLaunch.forwarded
+
+/-- info: 'MriVerification.ProfileLaunch.worker' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileLaunch.worker
+
+/-- info: 'MriVerification.ProfileLaunch.groupBound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileLaunch.groupBound
+
+/-- info: 'MriVerification.ProfileLaunch.b1Byte' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileLaunch.b1Byte
 
 /-- info: 'MriVerification.ProfileGuards.shapeRow' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in

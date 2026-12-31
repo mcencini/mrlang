@@ -1528,3 +1528,45 @@ concurrent edits remain outside its scope.
 python -m pytest -q compiler/test/test_profile_flow_certificate.py src/tests/test_epg_profile.py
 (cd verification && lake build MriVerification.ProfileFlowProducts)
 ```
+
+### CPU EPG launch arguments and B1 reads
+
+The [launch extractor](../../compiler/test/test_profile_launch_certificate.py)
+follows the same four-lane forward worker from its public LLVM entry.
+The entry receives 84 ABI words and derives a voxel count by halving
+the interleaved signal width. OpenMP captures 59 integers indirectly
+through stack slots and 26 pointers directly. The outlined function
+reloads these words in a different order before calling the worker.
+The extractor checks the capture and reload instructions, the fork
+target and the [static loop](../../compiler/test/profile-launch.ll.in).
+
+[ProfileLaunch.forwarded](../../verification/MriVerification/ProfileLaunch.lean)
+checks the composition of both index maps for arbitrary word values.
+`worker` recovers the count and every host argument in order.
+`groupBound` proves that a nonempty interval assigned within the
+requested range has a representable trip count and starting voxel.
+`b1Byte` connects the B1 descriptor to the worker and bounds each
+four-byte load, including the tail lanes that repeat the final voxel.
+It covers broadcast and strided views whose pointers already include
+the view offset. [Six mutations](../../verification/MriVerification/ProfileLaunchProducts.lean)
+fail Lean acceptance and nine more fail extraction.
+
+The [recording-kernel tests](../../src/tests/test_epg_profile.py)
+run real forward and adjoint CPU launch code with and without shims.
+After the guard succeeds they compare its pulse, B1, profile and
+transmit tensors to the words received through the native argument
+packer and the Python ctypes fallback. The recording callback replaces
+the numerical kernel. These tests exercise the Python path on concrete
+inputs. The LLVM proof applies to the four-lane forward wrapper only.
+
+This assumes a synchronous OpenMP fork, stable stack storage, a
+nonempty signal with signed i64 dimensions, a valid active interval
+from the static scheduler, and truthful descriptor and storage checks.
+The proof does not establish scheduler coverage, absence of concurrent
+writes, the general Python or native marshalling implementation, or
+other generated wrappers. All checks run outside production code.
+
+```sh
+python -m pytest -q compiler/test/test_profile_launch_certificate.py src/tests/test_epg_profile.py
+(cd verification && lake build MriVerification.ProfileLaunchProducts)
+```
