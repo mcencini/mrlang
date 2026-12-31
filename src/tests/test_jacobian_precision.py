@@ -800,3 +800,95 @@ def test_step_skips_full_coil_stack_even_with_weighted_mask(monkeypatch):
     )
     residual = target - reference.normal(result.step) - result.step
     assert residual.norm() <= 2e-5 * target.norm()
+
+
+def varying_echo():
+    model = mr.MultiEcho(torch.linspace(0.005, 0.04, 8), (8, 8))
+    x = model.initial(R2=25, field=4, water=1 + 0.3j)
+    x[0] += torch.linspace(-5, 5, 64).view(8, 8)
+    g = torch.Generator().manual_seed(903)
+    dy = torch.randn(model.oshape, generator=g, dtype=x.dtype)
+    return model, x, dy
+
+
+def test_reuse_private_tile_without_retaining_rounded_snapshot(monkeypatch):
+    from mrlang import _jacobian_precision as precision
+    from torch.multiprocessing.reductions import StorageWeakRef
+
+    model, x, dy = varying_echo()
+    dense = mr.plan_jacobian(model, x, max_error=0.04)
+    full = mr.jacobian_step(model, x, dy, lam=1.0)
+    tile_bytes = dense.retained_bytes // 8
+    cap = full.total_bytes + tile_bytes
+    snapshots = []
+    bind = precision._tiled_matrix
+
+    def observe(reference, candidate):
+        weights = candidate.matrix.operator.op.weights
+        snapshots.append(StorageWeakRef(weights.untyped_storage()))
+        return bind(reference, candidate)
+
+    monkeypatch.setattr(precision, "_tiled_matrix", observe)
+    ref, compact, state, added = precision._step_plans(
+        model, x, dy, None, 0.04, None, cap
+    )
+    assert snapshots and all(w.expired() for w in snapshots)
+    assert added == tile_bytes == compact.matrix.retained_bytes
+    assert compact._source.data_ptr() == ref.matrix.operator.op.weights.data_ptr()
+    tile = compact.matrix.operator.op.weights
+    assert tile.data_ptr() == compact._back._held[0].data_ptr()
+    assert tile.untyped_storage().nbytes() == tile_bytes
+    assert compact.workspace_bytes + state + precision._joint_bytes(ref, compact) == cap
+    assert compact.error_bound == dense.error_bound
+    assert compact.normal_error_bound == dense.normal_error_bound
+    original = compact._source.clone()
+    for product, probe in (("normal", x), ("vjp", dy), ("jvp", x)):
+        # No tile contents may survive a refill, even on a repeated call.
+        tile.fill_(torch.nan)
+        torch.testing.assert_close(
+            getattr(compact, product)(probe), getattr(dense, product)(probe)
+        )
+    assert torch.equal(original, compact._source)
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_tile_budget_and_reference_retry(monkeypatch, fallback):
+    from mrlang import _native
+
+    model, x, dy = varying_echo()
+    if fallback:
+        monkeypatch.setattr(_native, "library", lambda *args: None)
+    full = mr.jacobian_step(model, x, dy, lam=1.0)
+    opts = dict(lam=1.0, max_error=0.04)
+    dense = mr.jacobian_step(model, x, dy, **opts)
+    cap = full.total_bytes + dense.compact_bytes // 8
+    tiled = mr.jacobian_step(model, x, dy, max_bytes=cap, **opts)
+    assert tiled.total_bytes == cap
+    assert tiled.relative_residual == tiled.compact_residuals[-1] <= 1e-5
+    torch.testing.assert_close(tiled.step, dense.step)
+    retry = mr.jacobian_step(model, x, dy, max_bytes=cap, tol=5e-7, **opts)
+    assert retry.relative_residual <= 5e-7 < retry.compact_residuals[-1]
+    fits = mr.jacobian_step(model, x, dy, max_bytes=cap - 1, **opts)
+    assert not fits.compact_bytes and not fits.compact_residuals
+
+
+def test_missing_tile_kernel_preserves_reference(monkeypatch):
+    from mrlang import _composed
+
+    model, x, dy = varying_echo()
+    full = mr.jacobian_step(model, x, dy, lam=1.0)
+    compose = _composed.composed
+    attempts = []
+
+    def dense_only(op, device):
+        if op.ishape == (16, 8):
+            attempts.append(op)
+            return "no tile adjoint"
+        return compose(op, device)
+
+    monkeypatch.setattr(_composed, "composed", dense_only)
+    out = mr.jacobian_step(
+        model, x, dy, lam=1.0, max_error=0.04, max_bytes=full.total_bytes + 768
+    )
+    assert attempts and not out.compact_bytes
+    assert torch.equal(out.step, full.step)

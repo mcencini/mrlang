@@ -107,15 +107,25 @@ def compare(n, *, varying=False):
     matrix_bytes = 4 * len(times) * len(x) * (n * n if varying else 1)
     if mixed.compact_bytes != matrix_bytes + map_bytes:
         raise RuntimeError("unexpected storage for compact maps and matrix")
-    maps_only, row = solve(0.04, reference.total_bytes + map_bytes)
-    if maps_only.compact_bytes != map_bytes:
-        raise RuntimeError("expected only compact coil maps")
-    yield row
-    if matrix_bytes < map_bytes:
-        matrix_only, row = solve(0.04, reference.total_bytes + matrix_bytes)
-        if matrix_only.compact_bytes != matrix_bytes:
-            raise RuntimeError("expected only a shared compact matrix")
+    if varying:
+        # Regenerate one eighth of the rounded matrix in each pass.
+        matrix_bytes //= 8
+        cap = reference.total_bytes + matrix_bytes + map_bytes
+        tiled, row = solve(0.04, cap)
+        if tiled.compact_bytes != matrix_bytes + map_bytes or not torch.equal(
+            tiled.step.view(torch.uint8), tight.step.view(torch.uint8)
+        ):
+            raise RuntimeError("expected the same step from a single BF16 tile")
         yield row
+    else:
+        maps_only, row = solve(0.04, reference.total_bytes + map_bytes)
+        if maps_only.compact_bytes != map_bytes:
+            raise RuntimeError("expected only compact coil maps")
+        yield row
+    matrix_only, row = solve(0.04, reference.total_bytes + matrix_bytes)
+    if matrix_only.compact_bytes != matrix_bytes:
+        raise RuntimeError("expected only a compact matrix")
+    yield row
 
 
 if __name__ == "__main__":

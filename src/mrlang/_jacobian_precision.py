@@ -49,6 +49,7 @@ class JacobianPlan:
     encoding: PrecisionPlan | None = None
     _encoding_back: _composed.Composed | None = None
     _encoding_normal: _composed.Composed | None = None
+    _source: torch.Tensor | None = None
 
     @property
     def retained_bytes(self):
@@ -62,7 +63,25 @@ class JacobianPlan:
         y = self._signal(dx)
         return self.encoding.operator(y) if self.encoding else y
 
+    def _tiles(self, v, channels, apply):
+        # Only private compact solves use this mutable tile. Both generated
+        # passes read the same buffer synchronously before the next refill.
+        tile = as_given(self.matrix.operator.op)
+        data = v.view(v.shape[0], -1)
+        result = v.new_empty((channels, data.shape[1]))
+        width = tile.shape[-1]
+        for start in range(0, data.shape[1], width):
+            region = slice(start, start + width)
+            tile.copy_(self._source[..., region])
+            result[:, region].copy_(apply(data[:, region]))
+        return result.view(channels, *self.ishape[1:])
+
     def _signal(self, dx):
+        if self._source is not None:
+            return self._tiles(dx, self._source.shape[0] // 2, self._push)
+        return self._push(dx)
+
+    def _push(self, dx):
         v = dx.clone(memory_format=torch.contiguous_format)
         v[: self.reals].imag.zero_()
         a, b = self.matrix.operator(v).chunk(2)
@@ -77,6 +96,11 @@ class JacobianPlan:
         return self._pullback(dy)
 
     def _pullback(self, dy):
+        if self._source is not None:
+            return self._tiles(dy, self.ishape[0], self._pull)
+        return self._pull(dy)
+
+    def _pull(self, dy):
         u = dy.new_empty(self._back.ishape)
         a, b = u.chunk(2)
         a.copy_(dy)
@@ -275,6 +299,64 @@ def _encoding_workspace(encoded, reverse, work, y, pair_encoding):
     return fused, peak
 
 
+# Keep the refill cost bounded even for large volumes.
+_TILES = 8
+
+
+def _tiled_matrix(reference, candidate):
+    """Refill a smaller BF16 buffer from the exact matrix under a tight cap."""
+    source = as_given(reference.matrix.operator.op)
+    rounded = as_given(candidate.matrix.operator.op)
+    samples = math.prod(candidate.ishape[1:])
+    if (
+        source.dtype != torch.float32
+        or rounded.dtype != torch.bfloat16
+        or source.shape[2:] != candidate.ishape[1:]
+        or not source.is_contiguous()
+        or samples % _TILES
+    ):
+        return None
+    source = source.view(*source.shape[:2], samples)
+    width = samples // _TILES
+    tile = rounded.new_empty((*source.shape[:2], width))
+    # Verify the actual conversion against the candidate measured for the
+    # coefficient bound, including signed zeros and subnormals.
+    for block, expected in zip(
+        source.split(width, 2), rounded.flatten(2).split(width, 2), strict=True
+    ):
+        tile.copy_(block)
+        if not torch.equal(tile.view(torch.int16), expected.view(torch.int16)):
+            return None
+    op = Mix(tile, (source.shape[1], width))
+    forward = _composed.composed(op, torch.device("cpu"))
+    back = _composed.composed(op.H, torch.device("cpu"))
+    if any(isinstance(p, str) or p.called is None for p in (forward, back)):
+        return None
+    if _retained(forward, back) != tile.nbytes:
+        return None
+
+    # Signal assembly holds one full signal plus a tile of projected
+    # input and stacked output. The pullback holds the signal, a stacked
+    # tile and a tile of its result. The full result is solver state.
+    x = 8 * math.prod(op.ishape)
+    y = 4 * math.prod(op.oshape)
+    work = max(
+        candidate.workspace_bytes,
+        _TILES * y + max(x + 2 * y + 8 * max(forward.work, back.work), 3 * y),
+    )
+    weight = replace(candidate.matrix.weights[0], retained_bytes=tile.nbytes)
+    matrix = replace(
+        candidate.matrix,
+        operator=forward,
+        retained_bytes=tile.nbytes,
+        weights=(weight,),
+        workspace_bytes=8 * forward.work,
+    )
+    return replace(
+        candidate, matrix=matrix, _back=back, workspace_bytes=work, _source=source
+    )
+
+
 def _bind(
     stage,
     max_error,
@@ -364,6 +446,15 @@ def _bind(
             needed = _joint_bytes(reference, candidate) + max(
                 work, reference.workspace_bytes
             )
+            # Skip binding another kernel when even one tile cannot fit.
+            saving = plan.retained_bytes - plan.retained_bytes // _TILES
+            if needed - saving <= max_bytes < needed:
+                tiled = _tiled_matrix(reference, candidate)
+                if tiled is not None:
+                    candidate, plan = tiled, tiled.matrix
+                    needed = _joint_bytes(reference, candidate) + max(
+                        candidate.workspace_bytes, reference.workspace_bytes
+                    )
         if max_bytes is not None and needed > max_bytes:
             refusals.append(f"{storage} needs {needed} bytes with Jacobian workspace")
             over = True
@@ -493,7 +584,9 @@ def jacobian_step(
     including the returned step. Excludes inputs, setup and library overhead.
     Contiguous data can enable a lower-workspace encoding normal.
     Its reduction order can differ from applying the two passes separately.
-    A tight cap may require one extra reference VJP to restore the right
+    A tight cap can trade more CPU work for less BF16 storage by
+    regenerating matrix tiles from the reference coefficients. It
+    may also require one extra reference VJP to restore the right
     side after correction. Keep all inputs fixed until the call returns.
     """
     single = torch.finfo(torch.float32)
