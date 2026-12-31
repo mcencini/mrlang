@@ -98,6 +98,9 @@ def test_noisy_and_repeatable_wins():
     assert tune._pick([base, noisy], "cg")[0] is base
     assert tune._pick([base, noisy, steady], "cg")[0] is steady
     assert tune._pick([noisy, steady], "cg")[0] is noisy
+    # Of two candidates of one method the first is the choice of structure.
+    twin = trial("cg", *noisy.times_ns)
+    assert tune._pick([base, twin], "cg")[0] is base
 
 
 def test_radial_recursive_residual_margin():

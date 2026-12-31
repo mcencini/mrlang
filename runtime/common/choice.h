@@ -95,8 +95,8 @@ inline Admitted admit(const Problem &p) {
 
 /// What solves by one method, that looks at its residual every `check` steps, gave.
 struct Trial {
-  int method;
-  int64_t check;
+  int method = 0;
+  int64_t check = 0;
   std::string refused;        // or why it was given up
   std::vector<int64_t> times; // ns
   std::vector<int64_t> steps, back_steps;
@@ -124,8 +124,8 @@ struct Picked {
   const char *reason;
 };
 
-/// The fastest that repeats, against the choice of structure.
-inline Picked pick(const std::vector<Trial> &trials, int baseline, int64_t check) {
+/// The fastest that repeats, against trial `at`, the choice of structure (negative: none).
+inline Picked pick(const std::vector<Trial> &trials, int at) {
   const auto best = [&](auto &&counts) {
     int found = -1;
     for (int i = 0; i < int(trials.size()); ++i)
@@ -134,11 +134,7 @@ inline Picked pick(const std::vector<Trial> &trials, int baseline, int64_t check
         found = i;
     return found;
   };
-  int at = -1;
-  for (int i = 0; i < int(trials.size()); ++i)
-    if (trials[i].valid() && trials[i].method == baseline && trials[i].check == check)
-      at = i;
-  if (at < 0)
+  if (at < 0 || !trials[at].valid())
     return {best([](const Trial &) { return true; }),
             "lowest median after structural choice failed"};
   const Trial &base = trials[at];
@@ -248,7 +244,7 @@ bool tune(On &on, const Problem &p, const Admitted &admitted, const Asked &asked
         return false;
     }
   }
-  out.picked = pick(trials, admitted.baseline, asked.check);
+  out.picked = pick(trials, out.baseline);
   out.elapsed = on.clock() - start;
   return true;
 }

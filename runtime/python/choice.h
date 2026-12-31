@@ -22,19 +22,6 @@ template <> struct From<std::string> {
     return at ? at : "";
   }
 };
-/// The method's number.
-struct Name {
-  int method;
-};
-template <> struct From<Name> {
-  static Name get(PyObject *o) {
-    for (int m = 0; m < choice::METHODS; ++m)
-      if (PyUnicode_CompareWithASCIIString(o, choice::name(m)) == 0)
-        return {m};
-    PyErr_SetObject(PyExc_KeyError, o);
-    return {0};
-  }
-};
 /// (image, data, normal, implicit, card, cap or negative, why not direct or None)
 template <> struct From<choice::Problem> {
   static choice::Problem get(PyObject *o) {
@@ -45,18 +32,6 @@ template <> struct From<choice::Problem> {
             t.at<bool>(4),    t.at<int64_t>(5), t.at<std::string>(6)};
   }
 };
-/// (method, check, times): what a pick looks at.
-template <> struct From<choice::Trial> {
-  static choice::Trial get(PyObject *o) {
-    const Tuple t = From<Tuple>::get(o);
-    if (PyErr_Occurred())
-      return {};
-    choice::Trial out{t.at<Name>(0).method, t.at<int64_t>(1), {}};
-    out.times = t.at<std::vector<int64_t>>(2);
-    return out;
-  }
-};
-
 PyObject *choice_sizes(int64_t image, int64_t data, bool both) {
   if (PyErr_Occurred())
     return nullptr;
@@ -88,10 +63,18 @@ PyObject *choice_admit(choice::Problem p) {
   return tuple(why, choice::name(a.baseline)).release();
 }
 
-PyObject *choice_pick(std::vector<choice::Trial> trials, Name baseline, int64_t check) {
+/// pick(times, baseline): times (ns) of each trial, and the place of structure's choice.
+PyObject *choice_pick(std::vector<std::vector<int64_t>> times, int baseline) {
   if (PyErr_Occurred())
     return nullptr;
-  const choice::Picked p = choice::pick(trials, baseline.method, check);
+  if (times.empty() || baseline >= int(times.size())) {
+    PyErr_SetString(PyExc_ValueError, "no such trial");
+    return nullptr;
+  }
+  std::vector<choice::Trial> trials(times.size());
+  for (std::size_t i = 0; i < times.size(); ++i)
+    trials[i].times = std::move(times[i]);
+  const choice::Picked p = choice::pick(trials, baseline);
   return tuple(p.index, p.reason).release();
 }
 

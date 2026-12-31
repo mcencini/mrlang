@@ -920,7 +920,7 @@ PyMethodDef functions[] = {
     python<choice_iterative>("solver_iterative", "solver_iterative(problem): method, reason"),
     python<choice_admit>("solver_admit", "solver_admit(problem): why lsmr, lsqr, cg and direct "
                                          "are not eligible, and the choice of structure"),
-    python<choice_pick>("solver_pick", "solver_pick(trials, baseline, check): index, reason"),
+    python<choice_pick>("solver_pick", "solver_pick(times, baseline): index, reason"),
     python<choice_tune>("solver_tune", "solver_tune(problem, check, adaptive, rounds, samples, "
                                        "solve, memory, clock): see runtime/common/choice.h"),
     // the planner's arithmetic (runtime/common/cost.h)

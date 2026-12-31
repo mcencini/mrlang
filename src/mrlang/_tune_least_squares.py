@@ -285,8 +285,12 @@ def _problem(a, b, damp, iters, cap, allow_normal, implicit):
 
 def _pick(trials, baseline, check=5):
     """The fastest that repeats, and why, against the choice of structure."""
-    given = tuple((t.method, t.check, t.times_ns) for t in trials)
-    index, reason = _call.extension().solver_pick(given, baseline, check)
+    # Candidates of mr.tune_solve can share a method: the first is the choice.
+    alike = (
+        i for i, t in enumerate(trials) if (t.method, t.check) == (baseline, check)
+    )
+    times = tuple(t.times_ns for t in trials)
+    index, reason = _call.extension().solver_pick(times, next(alike, -1))
     return trials[index], reason
 
 
