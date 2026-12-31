@@ -17,8 +17,10 @@ import math
 import sys
 import time
 
-import mrlang as mr
 import torch
+from mrf_dictionary import atoms_of
+
+import mrlang as mr
 from mrlang import _equation
 
 kind = sys.argv[1] if len(sys.argv) > 1 else "cpu"
@@ -33,36 +35,6 @@ CASES = {
     "5 of 37k, complex": (5, True, 0.0228),
     "5 of 300k": (5, False, 0.008),
 }
-
-
-def atoms_of(K, turning, step):
-    """Atoms ``(n, K)`` of 500 pulses in the basis of their largest singular vectors,
-    and their T1 and T2; ``turning``: with an off-resonance, so that they are complex.
-    """
-
-    def axis(a, b):
-        return torch.exp(torch.arange(math.log(a), math.log(b), step))
-
-    T1, T2 = torch.meshgrid(axis(20, 5000), axis(10, 4000), indexing="ij")
-    keep = T2 <= T1
-    T1, T2 = T1[keep], T2[keep]
-    t = torch.linspace(0, 1, 500)
-    lobes = (1 - torch.cos(2 * math.pi * t)) * (
-        0.75 + 0.25 * torch.sin(5 * math.pi * t)
-    )
-    TR = torch.full((500,), 12.5)
-    TR[-1] += 1200
-    train = mr.MRF(10 + 32 * lobes, TR=TR, TI=15.0, states=20)
-    gram, series = 0, []
-    for some in zip(T1.split(8192), T2.split(8192), strict=True):
-        s = train(T1=some[0], T2=some[1])
-        if turning:
-            s = s * torch.exp(2j * t[:, None] * torch.log(some[0] / some[1]))
-        s = s if turning else s.real if s.real.abs().max() > 0 else s.imag
-        gram = gram + (s @ s.mH).to(torch.complex128 if turning else torch.float64)
-        series.append(s)
-    basis = torch.linalg.eigh(gram)[1][:, -K:].flip(1).to(series[0].dtype)
-    return torch.cat([(basis.mH @ s).mT for s in series]), torch.stack((T1, T2), 1)
 
 
 def volume(atoms):
