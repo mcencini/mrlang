@@ -51,6 +51,7 @@ import MriVerification.DictionaryRerank
 import MriVerification.LocalityMasks
 import MriVerification.StencilClamp
 import MriVerification.StencilShift
+import MriVerification.StencilProducts
 
 -- Review trusted axioms explicitly in CI. The guarded commands also reject
 -- a changed assumption set (e.g. sorryAx); do not just grep for "sorry".
@@ -187,6 +188,30 @@ import MriVerification.StencilShift
 /-- info: 'MriVerification.StencilShift.periodic_transpose' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms MriVerification.StencilShift.periodic_transpose
+
+/-- info: 'MriVerification.StencilEdges.conjugate' does not depend on any axioms -/
+#guard_msgs in
+#print axioms MriVerification.StencilEdges.conjugate
+
+/-- info: 'MriVerification.StencilEdges.multiplicity' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.StencilEdges.multiplicity
+
+/-- info: 'MriVerification.StencilEdges.exactSum' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.StencilEdges.exactSum
+
+/-- info: 'MriVerification.StencilEdges.zeroLowering' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.StencilEdges.zeroLowering
+
+/-- info: 'MriVerification.StencilEdges.periodicLowering' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.StencilEdges.periodicLowering
+
+/-- info: 'MriVerification.StencilEdges.clampLowering' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.StencilEdges.clampLowering
 
 /-- info: 'MriVerification.AliasFold.covers' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in

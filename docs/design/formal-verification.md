@@ -559,6 +559,45 @@ corresponding grid. The CPU lowering tests in
 `compiler/test/test_stencil_lowering.py` separately check small grids
 through the generated loops against the independent denotation.
 
+### Exact routed stencil products from the compiler
+
+[StencilEdges.lean](../../verification/MriVerification/StencilEdges.lean)
+expands complex multiplication into four signed real bilinear terms.
+Each term carries the destination, input and coefficient component.
+Exchanging input and destination amounts to using the conjugate coefficient.
+The checker requires a permutation of all forward terms from the boundary
+models above and another permutation of their transposes. `multiplicity`
+preserves the count of each transposed contribution. `exactSum` preserves
+any evaluation whose accumulating additions commute. This includes exact
+real summation regardless of the choice of signal and weights.
+
+[The extractor](../../compiler/test/test_stencil_certificate.py) invokes
+`mrlang-opt --mri-lower-to-linalg --canonicalize --cse` on six actual
+`mri.stencil` products. For each output of the two channels, it follows
+the printed identity-indexed parallel `linalg.generic`, selected branches
+and loop-carried sums. It checks every executed extract, including
+speculative reads behind masks. Index sums and unsigned comparisons use
+64-bit values. It expands the executed real operations over independent
+field and weight symbols, keeping signs and repetitions. This checks
+zero, periodic and clamped boundaries, duplicate terms sharing a slot,
+varying weights indexed by the forward row, both extreme displacements
+and the inverse range at a clamped endpoint. It covers 192 signed terms
+across the three forward and three adjoint products.
+
+Compiler CI regenerates [StencilProducts.lean](../../verification/MriVerification/StencilProducts.lean)
+and formal CI checks those concrete lists by kernel reduction. Mutations
+of the conjugation, inverse range, source channel, zero mask, weight slot
+and speculative read must fail correspondence or bounds. Reproduce with
+`python -m pytest -q compiler/test/test_stencil_certificate.py` and
+`cd verification && lake build MriVerification.StencilProducts`.
+
+The trusted boundary includes parsing and symbolic execution of valid
+printed MLIR, the declared tensor layout and ordinary integer semantics.
+The instances use unit stride on one spatial axis and complex FP64
+storage interpreted in exact arithmetic. General dimensions, factors,
+decimation, differentiation in the weights, downstream transformations
+and floating-point accuracy require separate checks.
+
 ## Sharing solver work buffers across steps (#173)
 
 [SolverOverlay.lean](../../verification/MriVerification/SolverOverlay.lean)
