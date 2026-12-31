@@ -1323,12 +1323,38 @@ proves that the low-bit ORs are disjoint and each field offset fits a
 nonnegative signed i32. `profileByte` bounds all four bytes within the
 selected shape and allocation, including the far slope in the last bin.
 
-This proof covers the gather address expressions. It assumes a valid
-nonnegative shape ID from the pulse table, a defined nonnegative
-`fptosi` result, and a contiguous profile of shape `[shapes, bins, 8]`
-with 2 through 2²⁸ bins and at most 2⁶³ bytes. Validating the pulse
-table, floating-point inputs, descriptor provenance and the rest of the
-EPG worker remains separate work.
+Before each generated CPU launch, the [forward](../../src/mrlang/_epg.py)
+and [reverse](../../src/mrlang/_adjoint.py) paths check the actual tensors
+passed to the kernel, including cached tables. The guard checks dtype,
+rank, four-byte alignment, storage span including the view offset, and a
+contiguous profile of shape `[shapes, bins, 8]` with 2 through 2²⁸ bins
+and at most 2⁶³ bytes. Pulse rows must agree and all shape indices must
+lie in the profile. B1 may use a strided or broadcast view. Transmit
+indices need three drive rows per shim or six per array, including power.
+Host emulation of averaging also checks the position dimension.
+
+The LLVM witness follows the tail-clamped B1 loads, flip and knots per
+radian to both multiplies and the ordered clamps. NaN would pass both
+clamps and make the conversion undefined. The guard requires a positive
+scale and bounds the product of the maximum absolute inputs, including
+any drive, with each maximum rounded up to at least one. The 2¹²⁷ limit
+leaves room for intermediate FP32 rounding. It can conservatively refuse
+extreme inputs whose maxima never coincide. At 2²⁸ bins the last endpoint
+rounds up to 2²⁸ in FP32, still within signed i32. The subsequent integer
+minimum with `bins - 2` keeps the last field within 2³¹ − 1.
+
+[CPU tests](../../src/tests/test_epg_profile.py) exercise the first and
+last knots, invalid descriptors, mutated inference tables and nonfinite
+inputs. The checks run once per launch, outside the voxel-by-pulse loop.
+On one CPU thread with 100 alternating warm pairs, median process time
+without and with the guard was 126 and 181 µs for one pulse at 17 voxels,
+and 16.56 and 16.90 ms for 100 pulses at 16,384 voxels. These local
+measurements used a single state, hard-pulse profiles and spatially
+varying B1. Outputs agreed bitwise. Short launches pay a visible fixed
+cost. These checks assume valid PyTorch storage and no concurrent
+mutation. The proof covers gather addresses for the four-lane fixture.
+Other EPG accesses, handwritten shortcuts, device kernels and a formal
+proof of the host checks remain open.
 
 The [synthetic backend test](../../compiler/test/indirect-move.mlir.in)
 lowers MLIR `vector.gather` and `vector.scatter` together. The extractor
@@ -1345,9 +1371,9 @@ updates remain outside this result.
 
 Six mutations fail Lean acceptance, including a knot cap one bin too high,
 an overlapping destination band and an out-of-range destination band.
-Fifteen further mutations fail extraction.
+Twenty further mutations fail extraction.
 
 ```sh
-python -m pytest -q compiler/test/test_indirect_certificate.py
+python -m pytest -q compiler/test/test_indirect_certificate.py src/tests/test_epg_profile.py
 (cd verification && lake build MriVerification.IndirectProducts)
 ```
