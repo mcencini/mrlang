@@ -116,9 +116,10 @@ restriction and transposes. Variable coefficients generally break invariance.
   with supports and reactions (`elastic_equilibrium_api`).
 - [ ] Propagate reach, fuse and tile. Region analysis alone gives no
   chosen halo, traffic estimate, cache model or fused execution.
-- [ ] Coordinate partitioning with #258. The bounded two-step reference
-  checks ownership. No distributed exchange, overlap or iteration blocking
-  is established. Never solve halo-coupled tiles independently.
+- [x] Coordinate partitioning with #258. [Synchronous CPU halos](stencil-halos.md)
+  use balanced ownership, blocking Gloo exchanges and a shrinking valid
+  region for each Jacobi block. Check remote adjoints and one-sided sends.
+  No asynchronous overlap, independent tile solves or GPU claim.
 - [ ] Generic planning and controls. Explicit discretizations and iteration
   limits bind these examples. No general custom derivative or schedule
   interface, memory-aware selection or plan diagnostics for stencil fusion.
