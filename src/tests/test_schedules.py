@@ -194,7 +194,8 @@ def test_slots_that_are_there_count_in_a_budget_set_by_hand(monkeypatch):
             assert _nufft._to_come(host, fake, state, True) == more * unit
 
 
-def test_a_large_real_function_is_kept_in_half_precision(card):
+def test_a_large_real_function_is_kept_in_half_precision(card, monkeypatch):
+    monkeypatch.setenv("MRLANG_HALVES", "1")
     n, some, many = (16, 16, 16), 32**3, 256**3
     A = card(mr.NUFFT(_samples(n), n))
     assert A._narrow(some) is None and A._narrow(many) is torch.bfloat16

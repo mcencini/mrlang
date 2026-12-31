@@ -89,7 +89,7 @@ class Misfit:
         if p.framed is not None and not valued:  # an image at a time
             g, _, _ = p.step(x)
             return 0.0, g.neg_()
-        s, self._J = p.inner._approximate(x, self._J)
+        s, self._J = p.inner._solver_linearization(x, self._J)
         r = s if p.E is None else p.E.N(s)
         misfit = _inner(s, r) / 2 - _inner(s, p.b) if valued else 0.0
         return misfit, self._J.H(r - p.b)

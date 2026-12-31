@@ -118,6 +118,7 @@ from ._stencil_plan import plan_stencil_steps
 from ._stencil_stages import StencilStage, plan_stencil_stages
 from ._stencil_steps import stencil_steps
 from ._stream import memory, pin, release, reserve
+from ._subspace_precision import tune_subspace
 from ._tiled_mix import plan_tiled_mix
 from ._torchop import TorchOp
 from ._transition import PulseShape
@@ -233,6 +234,7 @@ __all__ = [
     "tune_precision",
     "PrecisionPolicy",
     "plan_tiled_mix",
+    "tune_subspace",
     "plan_jacobian",
     "jacobian_step",
     "load_least_squares_plan",

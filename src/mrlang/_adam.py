@@ -63,7 +63,8 @@ def adam(
     has.  PyTorch then records nothing, and for a linear ``F`` nothing but a
     ``monitor`` is called from C++.
 
-    The moments of a complex image of 32 MiB or more are kept in half precision:
+    With ``MRLANG_HALVES=1``, moments of large complex images (at least 32 MiB)
+    use half precision.
     with ``x`` they take half the memory they would, and the result differs by about
     1e-3 of its norm on the way and less where the descent has settled.
     ``MRLANG_HALVES=0`` keeps them in full.

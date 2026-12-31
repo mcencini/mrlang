@@ -31,6 +31,12 @@ def _linear(plan):
 
 
 def _product(plan, action):
+    from ._subspace_precision import TemporalProduct
+
+    if isinstance(plan, TemporalProduct):
+        if action != "forward":
+            raise ValueError("temporal arithmetic supports forward checks only")
+        return plan, plan.ishape, plan.oshape, plan.error_bound, plan.report
     if isinstance(plan, JacobianPlan | TiledMix):
         if action == "forward" and isinstance(plan, TiledMix):
             action = "jvp"

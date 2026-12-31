@@ -1,5 +1,7 @@
 # Solvers: C++ loops, steps, gradients
 
+The half-storage measurements below use [explicit opt-in](precision-policy.md). Full storage is now the default.
+
 ## Four ways to use one algorithm
 
 | | What it is | Its gradient |
@@ -501,7 +503,7 @@ After 100 iterations the image differs by 3e-5 to 1e-4. With bfloat16 it was ten
 that. In directions that the data hardly see the differences add up: after 1500 iterations
 on random data they reached 4e-3, so longer solves stay in single precision. So does an L1
 norm on the image itself, where one array is one image, its errors are the image's, and
-nothing was gained in time. `MRLANG_HALVES=0` turns it off.
+nothing was gained in time. `MRLANG_HALVES=1` enables these empirical storage optimizations.
 
 On an A40 at be7d988, an iteration and the memory beside the data (`bench/solves.py`):
 

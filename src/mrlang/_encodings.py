@@ -144,8 +144,9 @@ def Sense(  # noqa: N802
         then the real image under it, for partial Fourier data.  The encoding
         followed by ``mr.RealImage(phase)``; see there.
     toeplitz_storage : ``torch.float32`` or ``torch.bfloat16``, optional
-        With ``traj``: how the function of the normal operator is kept.  Large
-        ones are rounded to bfloat16 unless told otherwise, which moves the
+        With ``traj``: how the function of the normal operator is kept.
+        With ``MRLANG_HALVES=1``,
+        large ones may be rounded to bfloat16, which moves the
         gradient through a long solve by a few per cent; ``torch.float32`` keeps
         them exact at twice the memory.  Figures under ``storage`` of ``NUFFT``.
     **nufft
@@ -536,6 +537,8 @@ def _zero_filled_items(terms, coils: int):
     if not all(
         type(A) is NUFFT
         and not A.adjoint
+        and (A.storage, A._unrounded)
+        == (transforms[0].storage, transforms[0]._unrounded)
         and A.basis is None
         and A.toeplitz in (True, "lines")
         and tuple(A.ishape) == (coils, *spatial)
@@ -557,7 +560,7 @@ def _zero_filled_items(terms, coils: int):
                 return
             yield factors[2].weights * abs(a) ** 2, factors[3]
 
-    return made(), transforms[0].storage
+    return made(), torch.float32 if transforms[0]._unrounded else transforms[0].storage
 
 
 def series_normal(terms, coils: int):
@@ -568,7 +571,7 @@ def series_normal(terms, coils: int):
     the transforms are not alike or have a basis.
 
     The functions are made one after the other into their places, in bfloat16
-    once they are large (bartorch's ``to_bf16``)."""
+    once they are large and rounding is enabled (bartorch's ``to_bf16``)."""
     found = _zero_filled_items(terms, coils)
     if found is None:
         return None

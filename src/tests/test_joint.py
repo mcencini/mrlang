@@ -581,6 +581,7 @@ def balanced(spatial, smooth=False):
 def test_a_volume_of_a_sequence_is_held_in_its_derivative(device, monkeypatch):
     """The images made of the derivative's last column, for the gradient with
     what bfloat16 left out."""
+    monkeypatch.setenv("MRLANG_HALVES", "1")
     from mrlang import _joint
     from mrlang._model import _Problem
     from mrlang._sequences import Halves
