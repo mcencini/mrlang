@@ -616,14 +616,26 @@ def _bundle_masks(spec):
     return exact
 
 
+def _text(spec, missing):
+    """The form of a stencil, or of several in one launch (``_stencil_walk.Walk``)."""
+    return _form(spec, missing) if isinstance(spec, _Spec) else spec.form()
+
+
 def _bundle_forms(specs, limit):
     forms = set()
+    walks = {s for s in specs if not isinstance(s, _Spec)}
+    # Where its transpose cannot share a launch, a walk goes back a step at a time.
+    specs = specs - walks | {spec for walk in walks for spec, _ in walk.steps}
 
     def add(spec, slot):
-        forms.add((_form(spec, slot), False))
+        forms.add((_text(spec, slot), False))
         if limit is not None and len(forms) > limit:
             raise ValueError(f"stencil bundle exceeds max_forms={limit}")
 
+    for walk in walks:
+        for one in (walk, walk.transposed()):
+            if one is not None:
+                add(one, None)
     # Traced derivative calls are already covered by the original sum.
     for base in {s._replace(response=None, active_terms=()) for s in specs}:
         for mask in _bundle_masks(base):
@@ -681,7 +693,10 @@ def build_stencils(directory, *, max_forms=None, kinds=None):
         raise ValueError("no stencils observed")
     if kinds is not None and "cuda" in kinds:
         for spec in specs:
-            _written_out(spec.response)
+            for one in (
+                [spec] if isinstance(spec, _Spec) else [s for s, _ in spec.steps]
+            ):
+                _written_out(one.response)
     # A form is the same text on every device.
     forms = {
         kind: _bundle_forms(
@@ -730,9 +745,9 @@ def use_stencils(directory):
 
 
 def _resolve(library, spec, missing):
-    name = _compile.symbol(_form(spec, missing), False)
+    name = _compile.symbol(_text(spec, missing), False)
     fn = getattr(library, name, None)
-    if fn is None and spec.active_terms:
+    if fn is None and isinstance(spec, _Spec) and spec.active_terms:
         # Partial masks are intersections of whole runs. Resolve all
         # symbols before executing. No part may fall through to JIT.
         mask = _bits(spec.active_terms)
@@ -749,7 +764,7 @@ def _kernel(spec, missing):
     bundle = _bundle.get()
     if callable(bundle):
         return bundle(spec, missing)
-    text = _form(spec, missing)
+    text = _text(spec, missing)
     fn = _runtime.kernel(
         text, False, spec.kind, spec.dtype in (torch.float64, torch.complex128)
     )

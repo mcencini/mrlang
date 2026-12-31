@@ -330,6 +330,8 @@ def _ir(
     front = ["--canonicalize", lower, places, *_FRONT]
     if kind == "cuda":
         front.insert(2, "--mri-split-reductions")
+        if "mri.tile" in text:  # one launch, and no array of its own
+            front = ["--canonicalize", "--mri-walk-stencils", "--cse", "--canonicalize"]
     if text == WAVELET_LINES:  # functions and nothing around them
         front = ["--mri-lower-wavelet=library"]
         cpu = _DWT_CPU[_DWT_CPU.index("--convert-scf-to-openmp") :]
