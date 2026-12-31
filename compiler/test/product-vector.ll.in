@@ -90,19 +90,19 @@ call void @__kmpc_for_static_init_8u(ptr nonnull @1, i32 %omp_global_thread_num6
 %omp_loop.cmp53.not = icmp eq i64 %3, 0
 br i1 %omp_loop.cmp53.not, label %omp_loop.exit, label %omp_loop.body.preheader
 omp_loop.body.preheader:
-%4 = shl i64 %1, 8
+%4 = $OP i64 %1, $IMAGE_SCALE
 %5 = or disjoint i64 %4, 4
 %scevgep59 = getelementptr i8, ptr %.unpack36, i64 %4
-%6 = shl i64 %2, 8
-%7 = add i64 %6, 256
+%6 = $OP i64 %2, $IMAGE_SCALE
+%7 = add i64 %6, $IMAGE_BYTES
 %scevgep60 = getelementptr i8, ptr %.unpack36, i64 %7
 %scevgep61 = getelementptr i8, ptr %.unpack2, i64 %4
 %scevgep62 = getelementptr i8, ptr %.unpack2, i64 %7
-%8 = shl i64 %1, 7
+%8 = $OP i64 %1, $WEIGHT_SCALE
 %scevgep63 = getelementptr i8, ptr %.unpack17, i64 %8
-%9 = shl i64 %2, 7
+%9 = $OP i64 %2, $WEIGHT_SCALE
 %10 = getelementptr i8, ptr %.unpack17, i64 %9
-%scevgep64 = getelementptr i8, ptr %10, i64 128
+%scevgep64 = getelementptr i8, ptr %10, i64 $WEIGHT_BYTES
 %11 = getelementptr i8, ptr %.unpack36, i64 %5
 %12 = getelementptr i8, ptr %.unpack36, i64 %4
 %bound0 = icmp ult ptr %scevgep59, %scevgep62
@@ -121,18 +121,18 @@ ret void
 omp_loop.body:
 %omp_loop.iv54 = phi i64 [ %omp_loop.next, %omp_loop.inc ], [ 0, %omp_loop.body.preheader ]
 %13 = add i64 %omp_loop.iv54, %1
-%14 = shl i64 %13, $IMAGE_SHIFT
-%15 = shl i64 %13, $WEIGHT_SHIFT
-%16 = shl i64 %omp_loop.iv54, 8
+%14 = $OP i64 %13, $IMAGE_FACTOR
+%15 = $OP i64 %13, $WEIGHT_FACTOR
+%16 = $OP i64 %omp_loop.iv54, $IMAGE_SCALE
 %scevgep55 = getelementptr i8, ptr %11, i64 %16
 %scevgep = getelementptr i8, ptr %12, i64 %16
-%17 = getelementptr i8, ptr %scevgep, i64 248
+%17 = getelementptr i8, ptr %scevgep, i64 $LAST_OFFSET
 %18 = icmp ult ptr %17, %scevgep
-%19 = getelementptr i8, ptr %scevgep55, i64 248
+%19 = getelementptr i8, ptr %scevgep55, i64 $LAST_OFFSET
 %20 = icmp ult ptr %19, %scevgep55
 %21 = or i1 %18, %20
 %brmerge = select i1 %21, i1 true, i1 %conflict.rdx
-br i1 %brmerge, label %omp.wsloop.region4, label %vector.body.preheader
+br i1 %brmerge, label $FALLBACK, label %vector.body.preheader$PREHEADER
 $BODY
 }
 declare i32 @__kmpc_global_thread_num(ptr) local_unnamed_addr #0

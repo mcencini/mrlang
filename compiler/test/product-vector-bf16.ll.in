@@ -3,7 +3,7 @@ vector.body.preheader:
 br label %vector.body
 vector.body:
 %index = phi i64 [ %index.next, %vector.body ], [ 0, %vector.body.preheader ]
-%22 = add nuw nsw i64 %index, %14
+%22 = $ADDRESS_ADD i64 %index, %14
 %23 = getelementptr { float, float }, ptr $IMAGE, i64 %22
 %wide.vec = load <8 x float>, ptr %23, align 4
 %strided.vec = shufflevector <8 x float> %wide.vec, <8 x float> poison, <4 x i32> <i32 0, i32 2, i32 4, i32 6>
@@ -29,21 +29,21 @@ vector.body:
 %interleaved.vec = shufflevector <4 x float> %33, <4 x float> %36, <8 x i32> <i32 0, i32 4, i32 1, i32 5, i32 2, i32 6, i32 3, i32 7>
 store <8 x float> %interleaved.vec, ptr %37, align 4
 %index.next = add nuw i64 %index, 4
-%38 = icmp eq i64 %index.next, 32
-br i1 %38, label %omp_loop.inc, label %vector.body, !llvm.loop !1
+%38 = icmp eq i64 %index.next, $VECTOR_END
+br i1 %38, label $VECTOR_EXIT, label %vector.body, !llvm.loop !1
 omp_loop.inc:
 %omp_loop.next = add nuw i64 %omp_loop.iv54, 1
 %omp_loop.cmp = icmp ult i64 %omp_loop.next, %3
 br i1 %omp_loop.cmp, label %omp_loop.body, label %omp_loop.exit
 omp.wsloop.region4:
-%39 = phi i64 [ %62, %omp.wsloop.region4 ], [ 0, %omp_loop.body ]
-%40 = add nuw nsw i64 %39, %14
+%39 = phi i64 [ %62, %omp.wsloop.region4 ], [ $RESUME ]
+%40 = $ADDRESS_ADD i64 %39, %14
 %41 = getelementptr { float, float }, ptr $IMAGE, i64 %40
 %.unpack = load float, ptr %41, align 4
 %.elt49 = getelementptr { float, float }, ptr $IMAGE, i64 %40, i32 1
 %.unpack50 = load float, ptr %.elt49, align 4
 %42 = shl nuw nsw i64 %39, 1
-%43 = add nuw nsw i64 %42, %15
+%43 = $ADDRESS_ADD i64 %42, %15
 %44 = getelementptr bfloat, ptr $WEIGHTS, i64 %43
 %45 = load i16, ptr %44, align 2
 %46 = or disjoint i64 %43, 1
@@ -66,5 +66,5 @@ store float %57, ptr %61, align 4
 %.repack51 = getelementptr { float, float }, ptr $OUTPUT, i64 %40, i32 1
 store float %60, ptr %.repack51, align 4
 %62 = add nuw nsw i64 %39, 1
-%63 = icmp ult i64 %39, 31
+%63 = icmp ult i64 %39, $SCALAR_LAST
 br i1 %63, label %omp.wsloop.region4, label %omp_loop.inc, !llvm.loop !4
