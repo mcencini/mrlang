@@ -39,6 +39,7 @@ from ._batch import Batch
 from ._blocks import ADMMBlock, FISTABlock, ISTBlock, LinearSolve, ProximalBlock
 from ._cg_steps import cg_steps
 from ._coils import CoilKernels, coil_kernels, kernels_to_maps
+from ._compact_dictionary import CompactDictionary
 from ._compass import compass
 from ._compile import CompileError
 from ._denoiser import Denoiser
@@ -153,6 +154,7 @@ __all__ = [
     "nets",
     "Denoiser",
     "Dictionary",
+    "CompactDictionary",
     "RefinedDictionary",
     "tune_dictionary",
     "Unrolled",

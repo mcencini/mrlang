@@ -460,7 +460,11 @@ def _with_table(a, b) -> _Named | None:
         made = made.reshape((1,) * (a.dim() - 1) + (-1,))
         return a.like(made, None, shape, a.voxels, dtype)
     one = not a.voxels[-1] and a.re.numel() == a.shape[-1]
-    if not one or m.shape[1] < (1 if a.nodes.double else LONG):
+    # Deploy compact rows via NEAREST even for tiny dictionaries. The
+    # scalar expansion can underflow when squaring a small complex score.
+    rows = a.nodes.immutable_rows
+    compact = rows is not None and rows.dtype in (torch.float32, torch.complex64)
+    if not one or m.shape[1] < (1 if a.nodes.double or compact else LONG):
         return None
     if a.im is not None or m.is_complex():
         im = None if a.im is None else a.im.expand(a.re.shape)
@@ -1092,7 +1096,12 @@ def _taken(a: torch.Tensor, at: _Named) -> _Named:
         raise Unreadable("more rows than a float can name")
     n, rest = at.nodes, a.shape[1:]
     shared = a is n.immutable_rows and a.untyped_storage().nbytes() == a.nbytes
-    dtype, a = a.dtype, _real(a.detach().cpu()).reshape(len(a), -1)
+    dtype, a = a.dtype, a.detach().cpu()
+    # TAKEN loads FP32. Keep immutable single-precision directions in
+    # their original storage, including a complex row with zero phase.
+    if not shared or dtype not in (torch.float32, torch.complex64):
+        a = _real(a)
+    a = a.reshape(len(a), -1)
     # A dictionary already owns normalized complex rows. Reuse their storage.
     table = Taken(
         torch.cat([a.real, a.imag], 1) if a.is_complex() and not shared else a
