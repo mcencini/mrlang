@@ -280,3 +280,111 @@ def test_repeat_native_and_tensor_preflight_agree(bad):
     for check in (None, lib.profile_check):
         with pytest.raises(ValueError, match="EPG"):
             _repeats._made(t, out.device, None, b1, b1.numel(), check)
+
+
+@pytest.mark.parametrize("inference", [False, True])
+@pytest.mark.parametrize(
+    "change", ["profile", "flip", "shape", "rebind", "rotation", "copy", "replace"]
+)
+def test_repeat_rotations_follow_the_latest_inputs(inference, change):
+    from mrlang import _repeats
+
+    if _repeats.repeats_library("cpu") is None:
+        pytest.skip("needs CPU repeats module")
+    with torch.inference_mode(inference):
+        t, tissue, out = _repeat_case()
+        del tissue["B1"]
+        # A non-contiguous source forces an independently stored profile.
+        base = t.profile.repeat_interleave(2, dim=-1)
+        t.profile = base[..., ::2]
+
+        def run():
+            assert _repeats.simulated(t, tissue, out, None, (), None, None, None)
+            return t._repeats[out.device][0]
+
+        before = run()
+        assert run() is before
+        expected = out.clone()
+        if change == "profile":
+            base[:, 1, 1, 0] = 0.6
+        if change == "replace":
+            t.profile = t.profile.clone()
+            t.profile[:, 1, 1, 0] = 0.6
+        if change == "flip":
+            t.pulse_values[:, 1].mul_(0.5)
+        if change == "shape":
+            t.pulse_ints[:, 5] = 0
+        if change == "rebind":
+            t.pulse_values = t.pulse_values.clone()
+            t.pulse_values[:, 5] = -1
+        if change == "copy":
+            t.profile_on(out.device, whole=True).zero_()
+        if change == "rotation":
+            # The cached result is a separate dependency, even if its own
+            # sources are still unchanged.
+            before.zero_()
+        after = run()
+        assert after is not before
+        assert run() is after
+        assert torch.equal(out, expected) == (change in ("rotation", "copy"))
+        torch.testing.assert_close(
+            after, _repeats._rotations(t.pulse_ints, t.pulse_values, t.profile)
+        )
+        # Independent generated simulation, with the repeat shortcut disabled.
+        fresh = torch.empty_like(out)
+        from unittest.mock import patch
+
+        with (
+            patch.object(_epg, "simulated", return_value=False),
+            patch.object(_epg, "REPEATED", False),
+        ):
+            _epg.simulate(t, tissue, fresh)
+        torch.testing.assert_close(out, fresh, rtol=2e-5, atol=2e-5)
+
+
+@pytest.mark.parametrize("inference", [False, True])
+def test_repeat_period_invalidated_and_restored(inference):
+    from mrlang import _repeats
+
+    with torch.inference_mode(inference):
+        t, tissue, out = _repeat_case()
+        period = _repeats.period_of(t)
+        assert period is not None
+        _repeats._made(t, out.device, None, None, out.shape[-1])
+        values = t.pulse_values.clone()
+        t.pulse_values[:, 1] = torch.linspace(0.1, 1, t.pulse_values.size(0))
+        assert _repeats.period_of(t) is None
+        assert out.device not in t._repeats
+        t.pulse_values.copy_(values)
+        assert _repeats.period_of(t) == period
+
+
+def test_mapped_and_individual_positions_do_not_reuse_whole_rotations():
+    from mrlang import _repeats
+
+    t, tissue, out = _repeat_case()
+    t.profile[0, 1, 1, 0] = 0.6
+    _repeats.period_of(t)
+    _, none, _, _ = _repeats._made(t, out.device, None, tissue["B1"].contiguous(), 5)
+    assert none is None
+    _, both, _, _ = _repeats._made(t, out.device, None, None, 5)
+    for position, one in enumerate(t.across_slice()):
+        _, rotation, _, _ = _repeats._made(one, out.device, None, None, 5)
+        torch.testing.assert_close(rotation, both[position : position + 1])
+
+
+def test_removed_profile_drops_derived_tables():
+    from mrlang import _repeats
+
+    t, _, out = _repeat_case()
+    t.across_slice()
+    _repeats._made(t, out.device, None, None, 5)
+    assert t._repeats and t._across and t._profiles
+    old = t.profile
+    t.profile = None
+    with pytest.raises(ValueError, match="active profile"):
+        t.profile_on(out.device, whole=True)
+    for name in ("_across", "_profiles", "_repeats", "_inputs"):
+        assert not hasattr(t, name)
+    t.profile = old.clone()
+    assert t.profile_on(out.device, whole=True) is t.profile
