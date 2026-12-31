@@ -1,0 +1,69 @@
+package, libraries and test files of main e74adb02; on the card and the processor; every file with a new, empty wisdom file; trials on (MRLANG_TEST_WISDOM)
+package from the frozen copy: True
+
+== test_uncertainty.py d06e17914ca7350e exit 0, 464 s
+================= 476 passed, 5 warnings in 462.66s (0:07:42) ==================
+
+== test_blocks.py 8f2463f5c5bd3a64 exit 0, 320 s
+SKIPPED [16] src/tests/test_blocks.py:1014: another solver's prior
+=========== 332 passed, 16 skipped, 7 warnings in 210.51s (0:03:30) ============
+
+== test_rigid.py e8e1d38fff75fa4a exit 0, 55 s
+SKIPPED [2] src/tests/test_rigid.py:261: this bartorch has no ShotSense for coils that move
+SKIPPED [2] src/tests/test_rigid.py:502: a library without these forms (tools/build_lines.py)
+SKIPPED [2] src/tests/test_rigid.py:1051: such a phase moves with the coils
+================= 240 passed, 6 skipped, 2 warnings in 48.36s ==================
+test_pose_tables_ignore_default_device:
+src/tests/test_rigid.py::test_pose_tables_ignore_default_device[rigid-cpu] PASSED [ 97%]
+src/tests/test_rigid.py::test_pose_tables_ignore_default_device[rigid-cuda] PASSED [ 98%]
+src/tests/test_rigid.py::test_pose_tables_ignore_default_device[masks-cpu] PASSED [ 98%]
+src/tests/test_rigid.py::test_pose_tables_ignore_default_device[masks-cuda] PASSED [ 99%]
+src/tests/test_rigid.py::test_pose_tables_ignore_default_device[positions-cpu] PASSED [ 99%]
+src/tests/test_rigid.py::test_pose_tables_ignore_default_device[positions-cuda] PASSED [100%]
+
+== test_generalized_variation.py 90f03da07f347eb3 exit 0, 59 s
+SKIPPED [5] src/tests/test_generalized_variation.py:67: an axis is differentiated or joint
+================== 79 passed, 5 skipped, 1 warning in 57.51s ===================
+
+== test_native_solvers.py d1aed5e07823e648 exit 1, 104 s
+FAILED src/tests/test_native_solvers.py::test_a_kernel_started_from_python_writes_into_the_loops_array[True]
+============ 1 failed, 497 passed, 2 warnings in 103.59s (0:01:43) =============
+
+== test_step_gradients.py 2fcb9a99cf01d1a9 exit 0, 108 s
+======================== 67 passed in 107.19s (0:01:47) ========================
+
+== test_wavelet.py 415f94a900cf80f5 exit 0, 12 s
+======================== 68 passed, 1 warning in 10.53s ========================
+
+== the failed test, its output
+=================================== FAILURES ===================================
+_____ test_a_kernel_started_from_python_writes_into_the_loops_array[True] ______
+src/tests/test_native_solvers.py:890: in test_a_kernel_started_from_python_writes_into_the_loops_array
+    assert bool(seen) != direct and all(seen)
+E   assert (True != True)
+E    +  where True = bool([False, False, False, False, False, False, ...])
+=============================== warnings summary ===============================
+
+== the failed test once more, by itself
+== alone, trials off
+2 passed, 496 deselected in 2.73s
+== alone, trials on, new wisdom, 1
+E   assert (True != True)
+E    +  where True = bool([False, False, False, False, False, False, ...])
+FAILED src/tests/test_native_solvers.py::test_a_kernel_started_from_python_writes_into_the_loops_array[True]
+1 failed, 1 passed, 496 deselected in 3.41s
+== alone, trials on, new wisdom, 2
+E   assert (True != True)
+E    +  where True = bool([False, False, False, False, False, False, ...])
+FAILED src/tests/test_native_solvers.py::test_a_kernel_started_from_python_writes_into_the_loops_array[True]
+1 failed, 1 passed, 496 deselected in 3.39s
+== alone, trials on, new wisdom, 3
+E   assert (True != True)
+E    +  where True = bool([False, False, False, False, False, False, ...])
+FAILED src/tests/test_native_solvers.py::test_a_kernel_started_from_python_writes_into_the_loops_array[True]
+1 failed, 1 passed, 496 deselected in 3.39s
+
+test_uncertainty 476 passed, 0 failed, 0 skipped; test_blocks 332, 0, 16; test_rigid 240, 0, 6;
+test_generalized_variation 79, 0, 5; test_native_solvers 497, 1, 0; test_step_gradients 67, 0, 0; test_wavelet 68, 0, 0.
+Seconds behind "exit" include waiting for the lock. The failed test is one of the processor's; its comparison of the
+images, the line before, holds.
