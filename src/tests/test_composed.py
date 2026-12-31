@@ -1089,6 +1089,57 @@ REFUSED = (
 )
 
 
+def _images_behind(seed, longest):
+    """Transforms along one or two axes with one to three axes of images behind them,
+    along which some weights are alike and some are not."""
+    r, g = random.Random(seed), torch.Generator().manual_seed(seed)
+    cplx = functools.partial(torch.randn, dtype=torch.complex64, generator=g)
+    lengths = [n for n in (2, 3, 4, 6, 8, 12) if n <= longest]
+    grid = [r.choice(lengths) for _ in range(r.choice([1, 2]))]
+    behind = [r.choice([1, 2, 3, 5]) for _ in range(r.choice([1, 2, 2, 3]))]
+    images, out = r.randint(1, 4), []
+
+    def spread():
+        """The last axes: all of their own, all alike, or alike along the last few."""
+        n = r.randint(0, len(behind))
+        return behind[:n] + [1] * (len(behind) - n)
+
+    if r.random() < 0.4:
+        out.append(mr.RealPart((images, *grid, *behind), r.randint(0, images)))
+    if r.random() < 0.6:
+        many = r.randint(1, 4)
+        w = cplx(many, images, *grid, *spread()).expand(many, images, *grid, *behind)
+        out.append(mr.Mix(w, (images, *grid, *behind), axis=0))
+        images = many
+    shape = (images, *grid, *behind)
+    out.append(mr.Diagonal(cplx(r.choice([1, images]), *grid, *spread()), shape))
+    axes = tuple(range(1, 1 + len(grid)))
+    if r.random() < 0.4:
+        wide = (images, *(n + 2 * r.randint(0, 2) for n in grid), *behind)
+        out.append(Pad(shape, wide))
+        shape = wide
+    out.append(FFT(shape, axes=axes, centred=r.random() < 0.5))
+    kept = torch.rand(*shape[1 : 1 + len(grid)], *spread(), generator=g) < 0.7
+    out.append(mr.Diagonal(kept.float(), shape))
+    if (way := r.randrange(3)) == 1:
+        return [f.H for f in reversed(out)]
+    return out if way == 0 else [*out, *(f.H for f in reversed(out))]
+
+
+@pytest.mark.parametrize("some", range(4))
+def test_images_behind_what_is_transformed(some, library, monkeypatch):
+    """The axes behind are one to the passes, where no factor tells them apart."""
+    lib, most, longest = library
+    refused = [
+        _checked(seed, lib, monkeypatch, factors=_images_behind(seed, longest))
+        for seed in range(some, most, 4)
+    ]
+    refused = [why for why in refused if why is not None]
+    # Of two axes in the middle and three behind some have no two to join.
+    assert set(refused) <= {"transforms along more than three axes"}, refused
+    assert len(refused) < 0.3 * most / 4 + 3, refused
+
+
 @pytest.mark.parametrize("some", range(4))
 def test_random_products_are_their_factors_written_out(some, library, monkeypatch):
     lib, most, longest = library
