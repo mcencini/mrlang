@@ -467,6 +467,31 @@ kinds. Run it after each change of `compose.h`, `any.cu(h)` or `lines.cuh`; the 
 needs `compiler/test/test_line_units.py`. With the repair of #274 undone the 16 fixed
 products of `long` fail. The threads of a block take turns there, so races are not seen.
 
+## A product taken slab by slab
+
+A solve that does not fit takes a few coils (segments, sets) at a time:
+`find` of `runtime/common/slabs.h` looks for the longest part of a product that may run in
+such a loop, from what each factor says of its leading axis. `verification/MriVerification/Slabs.lean`
+states these laws and what follows from them:
+
+| In the code | Law or theorem |
+| --- | --- |
+| a factor with the axis on both sides, present to 1 | `Keeps`; `keeps_each` for one that takes each entry by itself |
+| in its output only, absent to 1 | `Makes`; `makes_each`, coil maps |
+| in its input only, present to 0 | `Drops`; `drops_each`, their adjoint |
+| factors after one another | `Keeps.comp`, `Keeps.after`, `Drops.after_keeps` |
+| the input sliced or repeated, the results joined or added up | `sliced_joined`, `repeated_joined`, `sliced_summed`, `repeated_summed` |
+| what is ahead of the loop and behind it runs once | `into_slabs` |
+| a linear factor may stay in a loop that adds up | `Drops.linear` |
+| slabs of any size, in any order | every theorem; `any_order` |
+| equal lengths alone are not enough | `mixes_is_not_restricted`, a transform along the axis |
+
+That a factor obeys the law it declares is a premise. `src/tests/test_slab_laws.py` checks it:
+each factor of random products and encodings is cut into uneven slabs by its own `_restrict`
+and compared with the factor itself, and so is each product in the loop that `find` makes of
+it. `MRLANG_SLABS=10000:16000` takes others than the fixed ones. Not covered: a card, the
+transfer of slabs, and rounding, which changes with the order of a sum.
+
 ## Arrays that solvers share
 
 A solver's step is a list of operations (`runtime/common/list.h`), which gives an array the
@@ -484,8 +509,10 @@ The derivative that maps of uncertainty take is compared with the same gradients
 `in_place` and `placed_apart` are the statements behind it. That the C++ finds when an
 array is needed for the last time is not proved, only checked so. Broken on purpose, by
 taking the memory of an array one operation too early or by writing where an operation still
-reads, the lists fail. Not covered: solves that wait in host memory, arrays in half
-precision, and a card.
+reads, the lists fail. The same lists run once more with arrays that wait in host memory
+while a linear solve runs, any number of those that may (`wait` in `list.h`); 16,000 lists
+with memory filled as it is freed gave no wrong number. Not covered: the copies between a
+card and its host, arrays in half precision, and a card.
 
 ## Reproducing proof checks
 
@@ -799,7 +826,7 @@ It excludes atomic updates and reductions with their own synchronization.
 
 [StreamLifetime.lean](../../verification/MriVerification/StreamLifetime.lean)
 models ordered streams and waits on specific completion events. It covers
-two directions in `_nufft._Crossing.turns`. A reader waits for the slot
+two directions in `Walk` (`runtime/python/walk.h`). A reader waits for the slot
 fill to finish. A later fill waits for the previous reader to finish.
 The second wait matters even when the data has a live owner. The module
 includes a counterexample with only the first wait. For cyclic placement

@@ -472,6 +472,11 @@ def solver_library(kind: str, wide: bool = False) -> ctypes.CDLL | None:
                     i64,
                     [ptr, ptr, i64, i64, i64, i64, f64, f64, ctypes.c_int, ptr],
                 ),
+                (
+                    "least_squares_measure",
+                    i64,
+                    [ptr, ptr, i64, i64, f64, ctypes.c_int, ptr],
+                ),
                 ("least_squares_cg", i64, [ptr, i64, i64, i64, f64, f64]),
                 ("small_room", i64, [ptr, ctypes.c_int]),
                 ("small", i64, [ptr, ptr, ctypes.c_int, ptr]),
@@ -1230,25 +1235,15 @@ def host_settings():
     return tune if tune is not None and tune(9, 0) >= 0 else None
 
 
-def lines_wait(event) -> None:
-    """The next line kernel waits for this event (a torch.cuda.Event) just
-    before its first middle pass."""
-    for lib in line_libraries():
-        lib.mrlang_lines_middle_waits(ctypes.c_void_p(event.cuda_event))
-
-
-def lines_mark() -> None:
-    """The next line kernel records an event behind its last middle pass."""
-    for lib in line_libraries():
-        lib.mrlang_lines_middle_marks()
-
-
-def lines_marked(stream=None) -> bool:
-    """Has ``stream`` (a torch.cuda.Stream) wait for the event the last line
-    kernel recorded, and says whether there was one; clears what was asked
-    of a kernel that did not run."""
-    handle = None if stream is None else ctypes.c_void_p(stream.cuda_stream)
-    return any([lib.mrlang_lines_marked_wait(handle) for lib in line_libraries()])
+def lines_between() -> tuple[int, ...]:
+    """What the line kernels can do between their passes, as addresses for ``Between``
+    (runtime/python/walk.h): wait for an event just before the first middle pass, record
+    one behind the last, and have a stream wait for that."""
+    names = "middle_waits", "middle_marks", "marked_wait"
+    libs = line_libraries()
+    return tuple(
+        _address(getattr(lib, f"mrlang_lines_{n}")) for lib in libs for n in names
+    )
 
 
 def _release_volumes(device=None) -> int:
@@ -1503,6 +1498,34 @@ def _address(fn) -> int | None:
     return None if fn is None else ctypes.cast(fn, ctypes.c_void_p).value
 
 
+def _lines_of(found, heard=None, plain=None, prepare=None) -> _Lines:
+    """What the loops in C++ start, given ``found``, functions and their libraries."""
+    ways = (_Way * len(found))()
+    for way, (lib, fused) in zip(ways, found, strict=True):
+        way.fn = _address(fused)
+        for entry in ("stream", "ends", "tune"):
+            setattr(way, entry, _address(getattr(lib, f"mrlang_lines_{entry}")))
+        way.news = None if heard is None else _address(lib.mrlang_lines_news)
+    others = line_libraries()
+    forget = (ctypes.c_void_p * len(others))(
+        *(_address(lib.mrlang_lines_forget) for lib in others)
+    )
+    other = getattr(plain, "lines", None)
+    return _Lines(
+        ways,
+        len(ways),
+        forget,
+        len(others),
+        _address(plain) if other is None else None,
+        None if other is None else ctypes.addressof(other),
+        prepare and _address(prepare[0]),
+        prepare[1] if prepare else 0,
+        _give_back,
+        heard or _HEARD(),
+        LINE_CALLS.ran,
+    )
+
+
 def _line_kernel(text: str, plain, libraries=None, prepare=None):
     """The fused line-transform kernel of a form, where the compiler wrote
     one: it takes the arguments of the plain kernel and answers 1 when a
@@ -1533,30 +1556,7 @@ def _line_kernel(text: str, plain, libraries=None, prepare=None):
         device = torch.device("cuda", torch.cuda.current_device())
         _choices.hear(found[way][0], device, said, launch, what[:8], us[:2])
 
-    ways = (_Way * len(found))()
-    for way, (lib, fused) in zip(ways, found, strict=True):
-        way.fn = _address(fused)
-        for entry in ("stream", "ends", "tune"):
-            setattr(way, entry, _address(getattr(lib, f"mrlang_lines_{entry}")))
-        way.news = _address(lib.mrlang_lines_news)
-    others = line_libraries()
-    forget = (ctypes.c_void_p * len(others))(
-        *(_address(lib.mrlang_lines_forget) for lib in others)
-    )
-    other = getattr(plain, "lines", None)
-    lines = _Lines(
-        ways,
-        len(ways),
-        forget,
-        len(others),
-        _address(plain) if other is None else None,
-        None if other is None else ctypes.addressof(other),
-        prepare and _address(prepare[0]),
-        prepare[1] if prepare else 0,
-        _give_back,
-        heard,
-        LINE_CALLS.ran,
-    )
+    lines = _lines_of(found, heard, plain, prepare)
     at = ctypes.byref(lines)
 
     def words(args):

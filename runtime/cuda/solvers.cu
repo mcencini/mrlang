@@ -881,6 +881,14 @@ EXPORT int64_t mrlang_cuda_least_squares(const Program *a, const Program *ah, in
   return checked(least_squares(v, *a, *ah, n, m, limit, check, damp, tol, mr != 0, stats));
 }
 
+/// See mrlang_cpu_least_squares_measure.
+EXPORT int64_t mrlang_cuda_least_squares_measure(const Program *a, const Program *ah, int64_t n,
+                                                 int64_t m, double damp, int end, double *stats,
+                                                 void *scalars, void *stream) {
+  Cuda v(scalars, stream);
+  return checked(measure(v, *a, *ah, n, m, damp, end != 0, stats));
+}
+
 /// See mrlang_cpu_least_squares_cg.
 EXPORT int64_t mrlang_cuda_least_squares_cg(const Program *normal, int64_t n, int64_t limit,
                                             int64_t check, double lam, double tol, void *scalars,

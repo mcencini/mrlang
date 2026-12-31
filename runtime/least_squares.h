@@ -194,6 +194,23 @@ template <class V> struct Measured {
   }
 };
 
+/// Before a solve by another method: buffer 3 = A^H b, with b in buffer 1.  After it
+/// (`end`), with x in buffer 0 and room like b in 2: A^H (A x - b) + damp^2 x in 3.
+/// `stats` as below; after a solve it holds what this gave before.  0, 1: a norm
+/// is not finite, or -1: a product failed.
+template <class V>
+int64_t measure(V &v, const Program &A, const Program &AH, int64_t n, int64_t m, double damp,
+                bool end, double *stats) {
+  Measured<V> is{v, A, AH, n, m, 0, 1, 2, 3, damp, stats};
+  if (end) {
+    is.by_b = stats[0] > 0 ? 1 / stats[0] : 1;
+    is.by_n = stats[2] > 0 ? 1 / stats[2] : 1;
+  }
+  if (end ? is.end() : is.begin())
+    return 0;
+  return std::isfinite(stats[0]) && std::isfinite(stats[1]) ? -1 : 1;
+}
+
 /// `stats`: the residual, that of the normal equations and its value at the
 /// start, the products with A and with A^H.
 template <class V>

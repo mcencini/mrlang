@@ -283,7 +283,9 @@ class _Points:
                 if lines is None:
                     lines = _LINES[same] = []
                     for axis, n in enumerate(self.given[1]):
-                        line = torch.empty(n // 2 + 1)
+                        # The native kernel writes float* in host memory.
+                        half = n // 2 + 1
+                        line = torch.empty(half, dtype=torch.float32, device="cpu")
                         at = ctypes.c_void_p(line.data_ptr())
                         if self.lib.mrlang_cuda_nufft_kernel(self.handle, 2 - axis, at):
                             del _LINES[same]
@@ -569,13 +571,12 @@ class _Crossing:
     """Units of a function kept in host memory, brought to the device one
     at a time: bartorch's ``psf_host`` and ``psf_slot``
     (src/csrc/substitute/nufft_finufft.c).  ``host`` holds the units side
-    by side, page-locked where there is a card; ``slots`` are two arrays of
-    one unit each on the device, made once and written into thereafter
-    (``open_slots``); ``issue`` is its ``issue_coset`` and ``walk`` its
-    ``fetch_coset``: the next unit crosses on a stream of its own into the
-    slot the unit before last released, while this one is used, ordered
-    against the kernels by events.  Without such a stream it is an ordinary
-    copy into one slot.
+    by side, page-locked where there is a card; ``slots`` are one or two arrays
+    of one unit each on the device, made once and written into thereafter
+    (``open_slots``).  ``run`` goes through them (``Walk``,
+    runtime/python/walk.h): the next unit crosses on a stream of its own into
+    the slot the unit before last released, while this one is used.  Without such
+    a stream it is an ordinary copy into one slot.
 
     A unit is one frequency set for the generated set kernels and the two
     sets of a pair for the pair kernels.  ``state`` is shared by the
@@ -584,7 +585,7 @@ class _Crossing:
 
     def __init__(self, host: torch.Tensor, device: torch.device, state: dict) -> None:
         self.host, self.device, self.state = host, device, state
-        from . import _stream
+        from . import _runtime, _stream
 
         st = state
         cuda = device.type == "cuda"
@@ -601,119 +602,46 @@ class _Crossing:
                 for _ in range(count - len(slots))
             ]
             if count > 1 and st.get("lent"):
-                solve.lent.append(lambda: (st.pop("slots", None), st.pop("terms", 0)))
-            st["stream"] = torch.cuda.Stream(device) if two else None
-            st["released"] = [None, None]
-            st["holds"] = [-1, -1]
-            st["reverse"] = False
+                mine = "slots", "walk", "terms"
+                solve.lent.append(lambda: [st.pop(name, None) for name in mine])
+            st["stream"] = copies = torch.cuda.Stream(device) if two else None
+            # The kernels read a unit in their middle passes only, and may wait there.
+            st["walk"] = extension().Walk(
+                len(host),
+                1,
+                len(host),
+                False,
+                len(st["slots"]),
+                copies.cuda_stream if two else None,
+                _stream._driver() if cuda else (),
+                _runtime.lines_between() if two else (),
+            )
 
     @property
     def slots(self) -> list[torch.Tensor]:
         return self.state["slots"]
 
-    def walk(self):
-        """The units in turn, as ``(index, slot)``: the slot holds the unit
-        when it is yielded and until the next one is asked for."""
-        for i, slot, wait, _ in self.turns():
-            wait()
-            yield i, slot
+    def run(self, x: torch.Tensor, into, launches: list, unit) -> torch.Tensor:
+        """The sum over the units for ``x``, made in ``into`` if that can be:
+        ``launches[k]`` runs unit ``k``, or else ``unit(k, x, out, add)``."""
 
-    def turns(self):
-        """The units in turn, as ``(index, slot, wait, done)``.  ``wait()``
-        before the first kernel that reads the slot, and not earlier: what
-        comes before it runs while the unit is still crossing (bartorch
-        ``slot_ready``, just before ``fused``).  ``done()`` after the last
-        kernel that reads it: with one slot the next unit starts crossing
-        behind that kernel, under the passes that follow it (bartorch
-        ``slot_read``).  Not called, it is taken as done when the next unit
-        is asked for."""
-        st = self.state
-        slots, copies = st["slots"], st["stream"]
-        released, holds = st["released"], st["holds"]
-        host, count, n = self.host, len(self.host), len(slots)
-        ready: list = [None, None]
-        main = None
-        if copies is not None:
-            main = torch.cuda.current_stream(self.device)
-            # Queued work first: see _stream.run, and bartorch's
-            # bartorch_cuda_wait_for_stream (src/csrc/abi/cuda.c).
-            copies.wait_stream(main)
-
-        def issue(i: int) -> None:
-            slot = i % n
-            if holds[slot] == i:
-                return
-            holds[slot] = i
-            if copies is None:
-                slots[slot].copy_(host[i])
-                return
-            with torch.cuda.stream(copies):
-                was = released[slot]  # its last reader is done
-                if callable(was):
-                    if not was(copies):
-                        copies.wait_stream(main)
-                elif was is not None:
-                    copies.wait_event(was)
-                slots[slot].copy_(host[i], non_blocking=True)
-                ready[slot] = torch.cuda.Event()
-                ready[slot].record(copies)
-
-        # Walked back and forth, an application finds the unit it starts
-        # with already in its slot (as the slab walk in _stream.run).
-        order = list(range(count))
-        if st["reverse"]:
-            order.reverse()
-        st["reverse"] = not st["reverse"]
-        for t, i in enumerate(order):
-            slot = i % n
-            issue(i)
-            if n == 2 and t + 1 < count:
-                issue(order[t + 1])  # crosses while unit i is used
-            flag = {"done": False}
-
-            def wait(slot=slot, hand=None) -> None:
-                # ``hand(event)`` takes the event to wait for itself: a
-                # kernel that waits before its own first reader.
-                if ready[slot] is None:
-                    return
-                if hand is not None:
-                    hand(ready[slot])
-                else:
-                    main.wait_event(ready[slot])
-
-            def done(slot=slot, t=t, flag=flag, marked=None) -> None:
-                # ``marked(stream)`` has the copies wait for an event the
-                # kernel recorded behind its last reader, and says whether
-                # there was one.
-                if flag["done"]:
-                    return
-                flag["done"] = True
-                if copies is not None:
-                    released[slot] = marked
-                    if marked is None:
-                        released[slot] = torch.cuda.Event()
-                        released[slot].record(main)
-                    if n == 1 and t + 1 < count:
-                        issue(order[t + 1])  # behind the last reader
-
-            yield i, slots[slot], wait, done
-            done()
-        if copies is not None:
-            copies.synchronize()
+        if into is not None and (into.dtype != x.dtype or not into.is_contiguous()):
+            into = None
+        places = tuple((slot[None],) for slot in self.slots)
+        given = x, None, None, into, False, (self.host,), places, launches, unit, 0
+        if self.device.type != "cuda":
+            return self.state["walk"].run(*given, None)
+        with torch.cuda.device(self.device):
+            main = torch.cuda.current_stream(self.device).cuda_stream
+            return self.state["walk"].run(*given, main)
 
 
 class _SetWalk(LinearOperator):
     """The Toeplitz normal operator with its function kept off the card and
     brought over a frequency set at a time.
 
-    bartorch's streamed sets (src/csrc/substitute/nufft_finufft.c):
-    ``host`` is its ``psf_host``, the sets side by side in page-locked host
-    memory; ``slots`` its ``psf_slot``, two arrays on the card of one set
-    each, made once and written into thereafter; ``_issue`` its
-    ``issue_coset`` and the loop in ``_apply_native`` its ``fetch_coset``:
-    the next set crosses on a stream of its own into the slot the set before
-    last released, while this one is convolved, ordered against the kernels
-    by events.  Without such a stream it is an ordinary copy into one slot.
+    bartorch's streamed sets (src/csrc/substitute/nufft_finufft.c), as
+    ``_Crossing`` says.
 
     To the algebra this is one operator, not a sum: its terms read the
     slots, so they only make sense walked in order here.
@@ -742,12 +670,6 @@ class _SetWalk(LinearOperator):
             right.ishape, self.host, self.makers, self.device, (left, right), self.state
         )
 
-    @property
-    def _adds(self) -> str:
-        """Where it is kept whether the units add into one answer, which is
-        a kernel's own: with other factors around it is another kernel."""
-        return f"adds {len(self.around[1]._factors()) if self.around else 0}"
-
     def _to_come(self, alone: bool) -> int:
         return _to_come(self.host, self.device, self.state, alone)
 
@@ -757,6 +679,10 @@ class _SetWalk(LinearOperator):
     @property
     def terms(self):
         """The sets, each reading the slot it is brought into."""
+        return self._known()[0]
+
+    def _known(self) -> tuple[list, list, list]:
+        """``terms``; what runs each once it has run whole; what those point into."""
         slots = self._slots()
         # With the slots they read, so that nothing keeps those alive.
         kept = self.state.get("terms")
@@ -777,7 +703,8 @@ class _SetWalk(LinearOperator):
                 if self.around is not None:
                     term = self.around[0] @ term @ self.around[1]
                 terms.append((1.0, term))
-            kept[1][self] = terms
+            none = [None] * len(terms)
+            kept[1][self] = terms, none, [*none]
         return kept[1][self]
 
     def _name(self) -> str:
@@ -802,80 +729,25 @@ class _SetWalk(LinearOperator):
         )
 
     def _apply_native(self, x: torch.Tensor, into=None) -> torch.Tensor:
-        from ._apply import _run, again, one_kernel
+        from ._apply import _run, again
 
-        terms = self.terms
         if x.device != self.device:
             raise ValueError(
                 f"this operator was built for {self.device}, the input is on {x.device}"
             )
-        from . import _runtime
+        terms, launches, made = self._known()
 
-        calls = _runtime.LINE_CALLS
-        out = None
-        # Where a unit is one generated line kernel, the units after the
-        # first add into its answer (bartorch ZOut::store, paired.cu): no
-        # volume of a unit's own, and no pass to add it.  Each unit must also run as it
-        # did before (``again``): what was seen of one says nothing of a unit that now
-        # goes in slabs, as in a solve that keeps a part of the budget for itself.
-        sure = self.state.get(self._adds)
-        spoilt = False
-        crossing = _Crossing(self.host, self.device, self.state)
-        for i, _, wait, done in crossing.turns():
-            if spoilt:  # the crossing ends in order, and all is done once more
-                wait()
-                done()
-                continue
-            before = (calls["fused"], calls["plain"])
-            if out is not None and sure and (unit := again(terms[i][1], x)):
-                # The kernel waits for the unit before its first middle
-                # pass and marks its last: the unit crosses under the passes
-                # before, the next one under the passes after (bartorch
-                # slot_ready and slot_read).
-                wait(hand=_runtime.lines_wait)
-                _runtime.lines_mark()
-                _runtime.tune_lines(keep=1)
-                try:
-                    y = unit(out)
-                finally:
-                    _runtime.tune_lines(keep=0)
-                ran = (calls["fused"], calls["plain"]) == (before[0] + 1, before[1])
-                if y is out and ran:
-                    done(marked=_runtime.lines_marked)
-                    continue
-                _runtime.lines_marked()  # clears what was asked
-                sure = self.state[self._adds] = False
-                if y is out:  # by another kernel, over the units before
-                    spoilt, out = True, None
-                    del y
-                    done()
-                    continue
-                # The answer was made elsewhere: it is untouched, and the unit is taken
-                # again the plain way.
-                del y
-                before = (calls["fused"], calls["plain"])
-            wait()
-            if out is None:
-                y = _run(terms[i][1], x, out=into)
-            else:  # in slabs of the coils, each adds into the answer where it can
-                y = _run(terms[i][1], x, out=out, add=True)
-            if sure is None:
-                one = (calls["fused"], calls["plain"]) == (before[0] + 1, before[1])
-                # On a card: the switch is the card library's.
-                sure = self.state[self._adds] = bool(
-                    one
-                    and x.device.type == "cuda"
-                    and y.is_contiguous()
-                    and one_kernel(terms[i][1], x)
-                )
-            if out is None:
-                out = y
-            elif y is not out:
-                out.add_(y)
-            del y
-        if spoilt:
-            return self._apply_native(x, into)  # adds them up itself from now on
-        return out
+        def unit(k: int, x, out, add: bool):
+            # In slabs of the coils, each adds into the answer where it can.
+            y = _run(terms[k][1], x, out=out, add=add)
+            if found := again(terms[k][1], x):
+                launches[k], made[k] = found
+            return y
+
+        # What was seen of one run says nothing of units, all of one size, that now go
+        # in slabs, as in a solve that keeps a part of the budget for itself.
+        known = launches if again(terms[0][1], x) else [None] * len(terms)
+        return _Crossing(self.host, self.device, self.state).run(x, into, known, unit)
 
 
 #: The Toeplitz normals alive now, by what they were made from.
@@ -1498,7 +1370,9 @@ class NUFFT(LinearOperator):
         psf_points = _LaterPoints(lambda: self._points_on(big))
         device = self.traj.device
         if self.weights is None:
-            energy = torch.full((self._points.count,), self._scale**2, device=device)
+            # Like explicit weights below, the native samples use complex64.
+            how = {"dtype": torch.float32, "device": device}
+            energy = torch.full((self._points.count,), self._scale**2, **how)
         else:
             energy = (self.weights.abs() ** 2).to(torch.float32).reshape(-1)
 

@@ -734,17 +734,26 @@ def MRI_BatchOp : MRI_Op<"batch", [Pure]> {
 }
 
 def MRI_EachOp : MRI_Op<"each", [Pure, AttrSizedOperandSegments]> {
-  let summary = "One factor of an `mri.batch`, over the axis of the terms.";
+  let summary = "A factor over terms, or a product over slabs of its leading axis.";
   let description = [{
     With one operand every term has this same operator; else there is one for
     each term.  `repeat`: it reads the image once and has the axis in its
     output only.  `sum`: it has it in its input only, and adds the terms up,
     with `along` each times its own weights of the output, or their adjoint:
     a matrix that does both in one.
+
+    With `slab = array<i64: count, first, last>`, `of` is the product
+    inside one loop, in composition order, with full (unsliced) types.
+    In application order, factors [first, last) act on the leading axis
+    of count entries. Remaining factors run unchanged inside every slab.
+    `repeat` broadcasts the input, otherwise slice it. `sum` adds partial
+    results, otherwise concatenate them. Width and stream count are bound
+    later by the memory planner. This form has no `along` terms.
   }];
   let arguments = (ins Variadic<MRI_LinopType>:$of,
                        Variadic<MRI_LinopType>:$along, UnitAttr:$repeat,
-                       UnitAttr:$sum);
+                       UnitAttr:$sum, OptionalAttr<DenseI64ArrayAttr>:$slab);
+  let hasVerifier = 1;
   let results = (outs MRI_LinopType:$result);
   let assemblyFormat = [{
     $of (`along` `(` $along^ `:` type($along) `)`)? attr-dict `:` type($of) `as`

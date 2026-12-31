@@ -127,6 +127,28 @@ running mean (Welford), and `MERGE` joins the sums of two parts (Chan, Golub, Le
 without draws is left out of a merge. At most 32 outputs of a voxel are taken jointly,
 variances for any number.
 
+How exact that is, against the same sums in double precision (2026-12-31, a processor; 4 coils,
+50 draws, covariances of three complex outputs; `test_uncertainty.py` keeps one case):
+
+| | off by, relative to the variances |
+| --- | --- |
+| noise in the data from 1e-30 to 1e30, standard deviations of the outputs from 1e-19 to 1e17: draws | 1e-7 |
+| the same: maps from probes | 1e-6 |
+| the same: numbers from gradients | 2e-7 |
+| best combination of 32 coils whose covariance has a condition from 1e2 to 1e8, gradients | 2e-7 |
+| replicas, standard deviation 1e-4 / 1e-5 / 1e-6 of the mean, 100 runs | 3e-4 / 3e-3 / 5e-2 |
+
+So the units of data and maps do not matter. The sums are variances in single precision: above
+some 1e18 for a standard deviation they are not finite, which is said and gives nan; below 1e-20
+they lose digits, and at about 1e-23 they are zero without a word. Outputs whose noise is less
+than a millionth of them are at the end of single precision themselves; the mean of the
+replicas, in the same precision, then adds an error of a few percent, below the 7 % that 100
+runs leave. Sums in double precision would take twice the memory of the maps and mend cases
+that no scan has.
+
+The program must not write into its data (`y *= w`) for a derivative by them: that is refused,
+and `replicas` allows it.
+
 A draw is as large as the data, with many coils more than all else that a program holds. From
 256 MiB on, or from a quarter of the memory there is, it is therefore not made at once
 (`src/mrlang/_drawn.py`): the program, or its derivative, gets a tensor without values, and an
