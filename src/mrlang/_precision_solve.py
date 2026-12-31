@@ -144,7 +144,9 @@ def solve(
     Accuracy bounds the final normal residual relative to ||A.H b||. Raise
     on failure. Latency uses structural selection without calibration.
     Memory favors CG for its smaller vector set. Direct accepts pointwise
-    normals, fixed dense Mix blocks and regular Cartesian SENSE.
+    normals, fixed dense or packed Hermitian Mix blocks and regular
+    Cartesian SENSE. Packed blocks require a real diagonal, ordinary
+    storage and enough space for the distinct local matrices.
     Single/double pin the factor precision. Wide Mix and implicit Mix
     require double factors.
     The memory target covers modeled solver arrays and is shared with the
@@ -372,8 +374,13 @@ def _mix(a, b, policy, cap, dual, reduction):
     if policy.implicit:
         state = max(state, 4 * data + 2 * image)
     sites = math.prod(local.ishape) // cols
-    compact, _ = matrix_layout(as_given(matrix))
+    weights = as_given(matrix)
+    # A packed triangle has one leading index. Use a dummy column axis
+    # for the same structural broadcast accounting as dense blocks.
+    compact, _ = matrix_layout(weights.unsqueeze(1) if matrix.packed else weights)
     matrices = math.prod(compact.shape[2:])
+    if matrix.packed:
+        state += matrices * rows * cols * weights.element_size()
     if dual and rows == cols and not policy.implicit:
         # A square adjoint can project the RHS in its own orientation.
         reduction = reduction._replace(local=local.H)
@@ -389,7 +396,13 @@ def _mix(a, b, policy, cap, dual, reduction):
 
     refusals = []
     peak = planned = 0
-    if not policy.direct and cols > policy.iters:
+    if matrix.packed and sites == 1:
+        refusal = "packed expansion requires independent local blocks"
+        if policy.direct:
+            raise ValueError(refusal)
+        refusals.append(refusal)
+        kinds = ()
+    elif not policy.direct and cols > policy.iters:
         refusals.append("Mix block exceeds iteration limit")
         kinds = ()
     for kind in kinds:
@@ -468,7 +481,7 @@ def _choose(a, b, policy, cap, *, replay):
         if not policy.trainable and any(
             type(f.op if type(f) is _Adjoint else f) is Mix for f in a._factors()
         ):
-            reduction = ls._reduction(a, None)
+            reduction = ls._reduction(a, None, packed=True)
             if reduction is not None and isinstance(reduction[1], ls._MixReduction):
                 return _mix(a, b, policy, cap, *reduction)
         if policy.precision == "auto":

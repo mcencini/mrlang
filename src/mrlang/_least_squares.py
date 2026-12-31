@@ -157,12 +157,50 @@ def _validate(a, b, implicit, kinds=("cpu",)):
             if implicit:
                 weights.extend(sources)
             continue
-        _shifted._structure(op)
+        if type(op) is Mix and op.packed:
+            _check_packed(a, op)
+        else:
+            _shifted._structure(op)
         if implicit:
             weights.append(as_given(op))
     if any(d != b.device for d in _shifted.devices(a)):
         raise ValueError("need the encoding and the data on one device")
     return weights
+
+
+def _check_packed(a, matrix):
+    """A fixed Hermitian block, optionally between two unitary transforms."""
+    factors = a._factors()
+    if _shifted._unitary_fft(factors[0]):
+        factors = factors[1:]
+    if _shifted._unitary_fft(factors[-1]):
+        factors = factors[:-1]
+    w = as_given(matrix)
+    n = matrix.ishape[matrix.axis]
+    trail = w.shape[1:]
+    if (
+        len(factors) != 1
+        or factors[0] is not matrix
+        or not w.ndim
+        or w.shape[0] != n * (n + 1) // 2
+        or len(trail) > len(matrix.ishape) - matrix.axis - 1
+        or (trail and trail != matrix.ishape[-len(trail) :])
+        or matrix.mirrored
+        or matrix.runs
+        or matrix.places is not None
+        or getattr(matrix, "_rewritten", False)
+        or w.device.type != "cpu"
+        or w.dtype not in (torch.float32, torch.complex64)
+        or tracked(w)
+    ):
+        raise ValueError("need a fixed CPU packed Mix with only unitary FFTs")
+    # H returns the same operator for a packed Mix. The diagonal must
+    # really be real, including for a fixed source modified after creation.
+    if w.is_complex():
+        w = _once(w, 1)
+        for j in range(n):
+            if torch.count_nonzero(w[j + j * (j + 1) // 2].imag):
+                raise ValueError("packed Mix needs a real diagonal")
 
 
 def _settings(damp, tol, iters, check, max_state_bytes, allow_normal, implicit):
@@ -545,7 +583,7 @@ class _MixReduction(NamedTuple):
     input_fft: LinearOperator | None
 
 
-def _reduction(a, limit):
+def _reduction(a, limit, *, packed=False):
     # For A = U M V, solve for V x with data U.H b. Neither unitary
     # transform needs to commute with the (possibly spatially varying) Mix.
     factors = a._factors()
@@ -558,6 +596,11 @@ def _reduction(a, limit):
     adjoint = type(middle) is _Adjoint
     matrix = middle.op if adjoint else middle
     if len(factors) == 1 and type(matrix) is Mix:
+        if matrix.packed:
+            # Only solve() accounts for expanding the local triangles.
+            if not packed:
+                return None
+            return False, _MixReduction(matrix, output_fft, input_fft)
         _shifted._structure(matrix)
         rows, cols = as_given(matrix).shape[:2]
         if limit is not None and min(rows, cols) > limit:
@@ -649,6 +692,20 @@ def _cg_on_card(a, rhs, lam, tol, iters, check):
     return x, _native.solves(rhs)[0].steps
 
 
+def _expand_packed(matrix):
+    """Expand each distinct triangle once. Keep broadcast axes shared."""
+    source = as_given(matrix)
+    w = _once(source, 1)
+    n = matrix.ishape[matrix.axis]
+    dense = w.new_empty(n, n, *w.shape[1:])
+    for j in range(n):
+        start = j * (j + 1) // 2
+        column = w[start : start + j + 1]
+        dense[: j + 1, j].copy_(column)
+        dense[j, :j].copy_(column[:j].conj())
+    return Mix(dense.expand(n, n, *source.shape[1:]), matrix.ishape, axis=matrix.axis)
+
+
 @torch.no_grad()
 def _normal_solve(
     a,
@@ -692,6 +749,9 @@ def _normal_solve(
             # Keep the adjoint product inside the complex128 tile on either
             # side of the solve. The native rhs above sets the stopping scale.
             local, output_fft, input_fft = reduction
+            packed = type(local) is Mix and local.packed
+            if packed:
+                local = _expand_packed(local)
             data = output_fft.H(b) if output_fft is not None else b
             x = _mix_solve.shifted(
                 local,
@@ -703,7 +763,11 @@ def _normal_solve(
                 single=single,
             )
             del data
-            reason = "independent dense Mix blocks"
+            reason = (
+                "independent packed Hermitian Mix blocks"
+                if packed
+                else "independent dense Mix blocks"
+            )
             if dual:
                 reason += " on the data side"
             if input_fft is not None:
