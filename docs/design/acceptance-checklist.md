@@ -386,7 +386,9 @@ negative results. Each item below links back by issue number to phase 1.
 - [x] **287.08** M3. Benchmark general local operators in realistic MRI applications against current primitives and optimized stencil or library paths. Vary grids, radii, coefficients, masks and compositions. Report programmability, halo and intermediate bytes, time and memory. Check manufactured solutions separately from discrete equivalence.
   - [x] [Compare 21 full CPU reconstructions](stencil-mri.md) including library convolution, FFT, tiled and automatic choices.
 - [ ] **173.04** Bound precision, reduction order, library and NUFFT error separately from exact proofs. Verify CPU and device sums, packed ranges, approximation guards and gradients at unchanged tolerances.
+  - [x] CPU scope. [Check Fourier, NUFFT, reduction and ridge errors](cpu-numerical-audit.md#fourier-and-reconstruction-error) at fixed tolerances. Device arithmetic remains open.
 - [ ] **173.05** Connect #230 estimator, tangent, adjoint, calibration and fixed-point identities to implementation, source partitioning and backend arithmetic. Check conditional assumptions and independent references.
+  - [x] CPU scope. [Verify source partitions](cpu-numerical-audit.md#source-and-partition-correspondence), finite moments, coupled fixed-point responses and calibration. Device correspondence remains open.
 - [ ] **412.07** S7. Complete the independent #151 host and A40 evaluation under the agreed protocol.
   - [x] [Replay one repaired-choice development start](scheduling-acceptance.md#repaired-choice-on-one-development-start). Count all 248 primary hits, 184 with zero allowance and 246 at 1% sensitivity. Keep the aggregate open.
   - [ ] Report correctness, adjoints, whole solves and measured peaks. Compare a tractable exhaustive subset, top-k coverage, median and tail losses, randomized repeated timings, spread, build, size and first use.
@@ -409,7 +411,7 @@ negative results. Each item below links back by issue number to phase 1.
 - [x] (290.03, 290.11) [Decide which methods earned inclusion](solver-decisions.md#methods-retained-and-declined) and document the independent CPU comparisons.
 - [x] (259.10) Compare manual, pinned and automatic choices on complete CPU programs, including [nonlinear joint fitting and derivative costs](echo-selection.md).
 - [x] (287.08) [Measure halo, intermediate storage and process peaks](stencil-mri.md) in masked CPU reconstructions, with separate continuum convergence tests.
-- [ ] (173.04–05) Check CPU numerical and uncertainty bounds against the implementation.
+- [x] (173.04–05) [Check CPU numerical and uncertainty bounds against the implementation](cpu-numerical-audit.md).
 - [ ] (412.07) Record the independent host evaluation when released under the agreed protocol. Development replays cannot substitute for it.
 
 ### Shared evidence required by the parents
