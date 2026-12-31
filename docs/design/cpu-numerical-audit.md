@@ -197,3 +197,74 @@ python -m pytest -qs compiler/test/test_{packed_map,solver_half,cpu_reduction}_n
   src/tests/test_{fixed_point_reference,root_response,cpu_moment_reference,cpu_transform_envelope}.py
 lean verification/MriVerification/SourcePartition.lean
 ```
+
+## CPU review
+
+**Accept the CPU evidence for 173.01–05 within the contracts below. Keep
+#173 open.** Rows 173.01 and 173.02 meet the scoped rewrite and interface
+criteria. Device obligations in 173.03–05 remain. Applying an existing
+rule to a new program still requires matching its guards, storage and
+execution order.
+
+| Row | What was checked | Limits and negative results |
+|---|---|---|
+| 173.01 | The [rule inventory](formal-verification.md) covers finite maps, gather and scatter, common transforms, basis products and sparse local edges. Re-extraction checks signed terms of six emitted stencil loops against the checked Lean input. | Exact algebra assumes matching axes, boundaries, scaling and shared transforms. It supplies no floating-point tolerance. |
+| 173.02 | [Gram certificates](gram-certificates.md) connect the paired and single-mask theorems to nine admitted guard tuples. Replay rejects changed operands, packing, returns and theorem names. | MLIR well-formedness allows some mathematical changes. The Z3 checks require declared layouts. Alive2 checked a defined integer fragment. Its unrestricted timeout remains inconclusive. |
+| 173.03 | [Output coverage](verification-acceptance.md#full-output-coverage-for-parallel-products), exclusive stencil stores, [EPG ownership](formal-verification.md#cpu-epg-group-assignment-and-atomic-tickets), last use and borrowing cover the stated loops, buffers and schedules. A shortened parallel loop can be in bounds and race free yet leave output unwritten. The checker rejects it. | Assume valid allocation sizes, physical bindings, team and counter contracts and no outside mutation. Unrelated foreign pointers, device barriers, atomics, streams and asynchronous retirement need independent checks. |
+| 173.04 | The transform, packed range and reduction checks above separate exact rewrites from measured errors. Dense DFT and residual comparisons include the image and trajectory derivatives. | A requested NUFFT tolerance does not certify the solution. A positive spectral lower bound is needed. The replay's exact sum of one became zero on two workers and one on four, whereas the earlier four-worker observation was zero. The same envelope applies to both orders. |
+| 173.05 | The source ABI, moment kernel, shared calibration, adjoints and coupled fixed point above connect [#230 identities](uncertainty-correspondence.md) to deterministic native calls. | Centering can amplify cancellation. A displaced root fails the residual check. Independent sources, correct covariance, finite moments and a smooth selected solution are premises. Device partition and arithmetic remain unvalidated. |
+
+The five shared CPU checks are covered by [guard witnesses](cpu-guard-correspondence.md),
+[17 independent API cases](fresh-cpu-regressions.md), [host peaks and
+budgets](solver-peaks.md), [two-rank loopback exchange](stencil-halos.md#cpu-checks)
+and [installed execution](solver-delivery.md#installed-execution).
+The approximate dictionary screen carries no exact exclusion guarantee.
+These measurements include process overhead and provide no proof of
+performance. Loopback does not establish peer-device or scanner behavior.
+Deployment applies to the tested binaries and named families only.
+
+### Review replay
+
+At `a96d4b87`, use the CPU environment above with Python 3.12,
+PyTorch 2.16.0+cpu, LLVM 18 and the [generic line bundle](cpu-guard-correspondence.md#reproduction).
+The initial bundle lacked the moments and NUFFT modules. Build the CPU
+modules with `tools/build_modules.py "$MRLANG_KERNELS" --only moments`
+and `tools/build_nufft.py "$MRLANG_KERNELS"` with NVCC unset. Only the
+x86-64-v4 level was needed here. Point `MRLANG_OPT` at the developer
+compiler. The Gram fixture normally reads `build/compiler/mrlang-opt`.
+For this out-of-tree build the same executable was passed via
+`test_rules.OPT`. The replay compares generated Lean inputs to the
+versioned modules. It relies on the earlier Lean, SMT and Alive2 checks.
+All 104 tests and 54 subtests passed across the three commands below
+after resolving those build dependencies. No tolerances were changed.
+
+```bash
+python -m pytest -qs verification/diagnostics/gram/test_certify.py \
+  compiler/test/test_{stencil_certificate,stencil_access_certificate,parallel_certificate,source_partition,cpu_reduction_numerics}.py \
+  src/tests/test_cpu_moment_reference.py
+python -m pytest -q compiler/test/test_formal_subspace_gram.py
+python -m pytest -q src/tests/test_cpu_transform_envelope.py
+```
+
+The [development solve archive](data/host-solve-audit.jsonl) separately
+checks the numerical gates used for [six host grids](host-solve-audit.md).
+Recomputing the ranks and losses from 429 timings for 39 plans gave the
+recorded order and losses to 1e−12. The largest recorded discrepancy
+was 2.305e−7 against a 2e−5 gate. This checks archive consistency and
+the reported errors without remeasuring execution.
+
+```python
+import json, statistics
+runs = list(map(json.loads, open("docs/design/data/host-solve-audit.jsonl")))
+assert len(runs) == 6
+for d in runs:
+    times = {k: statistics.median(v) for k,v in d["timings_ms"].items()}
+    assert set(times) == set(d["workspace"])
+    assert sorted(times, key=times.get) == d["ranked"]
+    assert abs(times[d["selected"]] / min(times.values()) - 1 - d["loss"]) < 1e-12
+    assert 0 < d["first_peak_kib"] <= d["process_peak_kib"]
+    assert all(len(v) == 11 for v in d["timings_ms"].values())
+    assert set(d["errors"]) == set(times) | {"forward", "adjoint", "auto", "pairing"}
+    assert all(0 <= e < 2e-5 for e in d["errors"].values())
+print(sum(len(d["ranked"]) for d in runs), max(max(d["errors"].values()) for d in runs))
+```

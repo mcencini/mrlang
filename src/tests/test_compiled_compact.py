@@ -17,6 +17,8 @@ from mrlang import _equation, _formula
     ],
 )
 def test_formula_and_saved_label(kind, signal, monkeypatch):
+    # Verify ownership on a cold cache regardless of earlier parameter lifetimes.
+    monkeypatch.setattr(_equation, "_TABLES", weakref.WeakValueDictionary())
     gen = torch.Generator().manual_seed(254)
     atoms = torch.randn(1025, 5, dtype=kind, generator=gen)
     values = torch.arange(len(atoms) * 2).view(-1, 2)
@@ -137,3 +139,20 @@ def test_long_signal_selection_checks_retention_and_labels():
     at = mr.tune_dictionary(atoms, x, budget=trial.retained_bytes, **opts)
     assert "compiled" not in at.rejected
     assert torch.equal(x, saved)
+
+
+def test_equal_live_dictionaries_share_decoded_rows(monkeypatch):
+    monkeypatch.setattr(_equation, "_TABLES", weakref.WeakValueDictionary())
+    gen = torch.Generator().manual_seed(151970)
+    atoms = torch.randn(103, 5, generator=gen)
+    values = torch.arange(len(atoms)).view(-1, 1)
+    first, second = (
+        mr.CompactDictionary(atoms.clone(), values).compile() for _ in range(2)
+    )
+    x = torch.randn(5, 7, generator=gen)
+    expected = first.match(x)
+    got = second.match(x.cfloat())
+    assert torch.equal(expected.index, got.index)
+    assert first._unit.data_ptr() != second._unit.data_ptr()
+    assert first._matched._tables[1] is second._matched._tables[1]
+    assert second._matched._tables[1].numbers.data_ptr() == first._unit.data_ptr()

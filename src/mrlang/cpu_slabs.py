@@ -100,6 +100,9 @@ def _normal(weights, interval):
     if not torch.isfinite(torch.linalg.vector_norm(maps, ord=math.inf)):
         raise ValueError("nonfinite coil maps")
     op = Sense(maps, mask=mask).N
+    # This is already a slab. Preserve its axes even when a flat kernel
+    # would let without_ones wrap a singleton plane in two reshapes.
+    op._whole = True
     if _lattice.stand_in(op, _CPU) is not op:
         raise ValueError("a rewritten sampling layout needs its own slab plan")
     return op
