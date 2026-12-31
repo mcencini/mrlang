@@ -109,6 +109,7 @@ from ._solve_cost import SolveCosts
 from ._solve_plan import plan_solve
 from ._solvers import admm, cg, fista, max_eig, soft_threshold, solver_plan
 from ._stencil import build_stencils, use_stencils
+from ._stencil_operators import as_stencil
 from ._stencil_plan import plan_stencil_steps
 from ._stencil_steps import stencil_steps
 from ._stream import memory, pin, release, reserve
@@ -201,6 +202,7 @@ __all__ = [
     "build_stencils",
     "use_stencils",
     "stencil_steps",
+    "as_stencil",
     "plan_stencil_steps",
     "LeastSquares",
     "PeriodicPoisson",
