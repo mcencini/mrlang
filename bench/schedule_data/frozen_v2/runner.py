@@ -15,6 +15,8 @@ What a row does, in this order:
 2. Its warm peaks, those of by hand on b: three readings each, of which the middle counts.
 3. The references: the independent one of the case, or by hand on the same encoding (on a
    with what it holds put aside, as an operator keeps its last launch and would take it).
+   For volumes off the grid also the mean of 16 calls by hand in double precision, to which
+   the distance of every image stands beside its error (``errors_to_mean``).
 4. All that the compiler had to choose from, and what it tried.
 5. Every way by its name on b, for its image and three peaks.
 6. Two warm-up rounds, then nine, of ordinary call (C), by hand (H), the kernels of the parts
@@ -54,6 +56,7 @@ from pathlib import Path
 
 WATCHDOG, COUNTS, MAKING = 300, 180, 300  # s: collection, protocol, before the first call
 ROUNDS, WARM = 9, 2
+OFF_THE_GRID, HANDS = (53, 54, 55), 16  # the volumes whose images are held against a mean too
 HERE = Path(__file__).resolve()
 
 
@@ -888,6 +891,31 @@ class Once:
 PAGE = 2 << 20
 
 
+class MeanOfHands:
+    """The mean of ``HANDS`` calls by hand in double precision, on the host.  Off the grid
+    two equal calls differ, as threads add to one place in any order, so one call is a
+    reference with an error of its own.  It is made and read where no memory is measured
+    and no clock runs, and stands beside the errors to one call, which it replaces nowhere."""
+
+    def __init__(self, by_hand, x) -> None:
+        a, images = time.perf_counter(), [by_hand(x).cpu() for _ in range(HANDS)]
+        self.mean = sum(v.cdouble() for v in images[1:]) if HANDS > 1 else 0
+        self.mean = (self.mean + images[0].cdouble()) / HANDS
+        self.norm = float(self.mean.norm())
+        each = [self.distance(v) for v in images]
+        self.told = dict(calls=HANDS, precision="complex128", norm=self.norm, each=each)
+        self.told |= dict(sha256=digest(self.mean), s=time.perf_counter() - a)
+
+    @staticmethod
+    def asked(row: dict) -> bool:
+        return row["suite"] == "core" and int(row["id"].split("-")[1]) in OFF_THE_GRID
+
+    def distance(self, got) -> float:
+        off = got.cpu().reshape(self.mean.shape).cdouble() - self.mean
+        apart = float(off.norm())
+        return apart / self.norm if self.norm else (0.0 if apart == 0 else math.inf)
+
+
 def lying(op, least: int = 1 << 12) -> list[dict]:
     """Where the tensors that an operator is made of lie, the large ones."""
     import torch
@@ -932,6 +960,7 @@ class Row:
         self.torch, self.runtime, self.wisdom = torch, _runtime, _wisdom
         self.routes, self.runs, self.wants, self.refused = {}, {}, {}, {}
         self.calls, self.resident = {}, {}  # what each route calls, what it keeps
+        self.mean, self.later = None, []  # see ``MeanOfHands``
         self.witness = Witness(self.dev)
         self.row = dict(given["about"], status="ok", step="made", phases={})
 
@@ -958,7 +987,15 @@ class Row:
         r["errors"].append(off)
         if not most <= r["max_abs"]:
             r["max_abs"], r["worst"] = most, place
+        if self.mean is not None:  # its copy is held against the mean behind the rounds
+            self.later.append((r.setdefault("errors_to_mean", []), got.cpu()))
         return off
+
+    def to_mean(self) -> None:
+        """What was noted, against the mean by hand, in the order of ``errors``."""
+        for told, image in self.later:
+            told.append(self.mean.distance(image))
+        self.later.clear()
 
     def _library_work(self) -> int:
         """Gives back the work space of PyTorch's own transforms and matrix products,
@@ -1231,6 +1268,14 @@ class Row:
         first, most, place = self.distance(early, self.wants["C"])
         row |= dict(first_error=first, first_max_abs=most, first_worst=place)
         row["warm_error"], row["warm_max_abs"], _ = self.distance(got, self.wants["C"])
+        if MeanOfHands.asked(row):
+            self.mean = MeanOfHands(by_hand, x)
+            row["mean_by_hand"] = self.mean.told
+            row["first_error_to_mean"] = self.mean.distance(early)
+            row["warm_error_to_mean"] = self.mean.distance(got)
+            row["reference_errors_to_mean"] = {
+                n: self.mean.distance(self.wants[n]) for n in "CH"
+            }
         del early, got, image
 
         self.step("told")
@@ -1299,6 +1344,7 @@ class Row:
         rng, names = random.Random(self.given["order_seed"]), sorted(self.runs)
         row["order"] = [rng.sample(names, len(names)) for _ in range(ROUNDS)]
         self.rounds(names, x, row["order"])
+        self.to_mean()
         row["elapsed_s"] = time.perf_counter() - began
         faulthandler.cancel_dump_traceback_later()
 
@@ -1414,6 +1460,9 @@ class Row:
             op._kept.clear()
             want = a["by_hand"](x)
         out["error"], out["max_abs"], out["worst"] = self.distance(y, want)
+        if MeanOfHands.asked(self.row):
+            mean = MeanOfHands(a["by_hand"], x)
+            out |= dict(mean_by_hand=mean.told, error_to_mean=mean.distance(y))
         out["libraries_mapped"] = mapped_libraries()
         out["libraries_loaded"] = loaded_libraries(out["libraries_mapped"])
         faulthandler.cancel_dump_traceback_later()
@@ -1588,6 +1637,7 @@ class Row:
             self.rounds(names, x, order, plans)
             found = self.routes
             took = time.perf_counter() - began
+            self.to_mean()
             # What a route keeps lay there before its peaks were read: once in each.  Of
             # what is not PyTorch's, code and tables that one process loads once are
             # nobody's own: only what a second copy of the route takes from the driver.
@@ -1777,7 +1827,7 @@ class Row:
                     raise RuntimeError("no way in place")
                 return v
 
-            v, peaks, errors, plans = None, [], [], []
+            v, peaks, errors, plans, apart = None, [], [], [], []
             for _ in range(3):
 
                 def once(_):  # the place of the result is made inside, so it counts
@@ -1794,9 +1844,13 @@ class Row:
                 ran = [name_of[e[0]](e[1]) for e in said]
                 plans.append(ran if len(ran) == 1 else [f"ran {ran}"])
                 errors.append(self.distance(v, self.wants["C" if name == "C" else "H"])[0])
+                if self.mean is not None:
+                    apart.append(self.mean.distance(v))
             more = getattr(self, "kept_bytes", {}).get(name, 0)
             out[name] = dict(peak_bytes=[p + more for p in peaks], errors=errors)
             out[name] |= dict(plans=dict(peak=plans), resident_bytes=more)
+            if self.mean is not None:
+                out[name]["errors_to_mean"] = apart
             del v
         return out
 
@@ -1853,6 +1907,7 @@ class Row:
                 rng = random.Random(self.given["order_seed"] ^ 1)
                 order = [rng.sample("HR", 2) for _ in range(ROUNDS)]
                 self.rounds("HR", x, order)
+                self.to_mean()
                 found = self.routes
             finally:
                 self.routes = outer

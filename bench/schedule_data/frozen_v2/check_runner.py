@@ -381,6 +381,38 @@ def references(row, dev) -> dict:
     return out
 
 
+def mean(row, dev) -> dict:
+    """The mean by hand: of calls that scatter by a known part, and of equal ones."""
+    x, turn = cplx(32, 32, 32, dev=dev), iter(range(runner.HANDS))
+    off = cplx(32, 32, 32, dev=dev, seed=7)
+    off *= 1e-3 * x.norm() / off.norm()
+    made = runner.MeanOfHands(lambda v: v + (1 if next(turn) % 2 else -1) * off, x)
+    same = runner.MeanOfHands(lambda v: v.clone(), x)
+    row.mean, row.later = made, []
+    row.wants["m"], row.routes["m"] = x, dict(errors=[], max_abs=0.0, worst=[])
+    try:
+        row.note("m", x + off), row.note("m", x)
+        row.to_mean()
+        told = row.routes["m"]
+    finally:
+        row.mean = None
+        row.wants.pop("m"), row.routes.pop("m")
+    near = lambda a, b, by: abs(a - b) < by  # noqa: E731
+    return {
+        "each call as far from the mean as it was moved": all(
+            near(e, 1e-3, 1e-5) for e in made.told["each"]
+        ),
+        "equal calls lie on their mean": max(same.told["each"]) == 0,
+        "an image that was moved, then one that was not": near(
+            told["errors_to_mean"][0], 1e-3, 1e-5
+        )
+        and told["errors_to_mean"][1] < 1e-5,
+        "errors to one call stay as they were": near(told["errors"][0], 1e-3, 1e-5)
+        and told["errors"][1] == 0,
+        "nothing of it stays on the card": made.mean.device.type == "cpu",
+    }
+
+
 def peaks(row, dev) -> dict:
     if dev.type != "cuda":
         return {"peaks are read on a card alone": None}
@@ -449,7 +481,7 @@ def in_place(row, dev) -> dict:
 def main() -> None:
     row, dev = makes(sys.argv[1] if len(sys.argv) > 1 else "cpu")
     told = {}
-    for part in (plans, nested, leaves, shots, executed, storage, references, peaks, in_place):
+    for part in (plans, nested, leaves, shots, executed, storage, references, mean, peaks, in_place):
         try:
             told[part.__name__] = part(row, dev)
         except Exception as e:
