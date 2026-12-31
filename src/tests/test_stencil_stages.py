@@ -185,3 +185,54 @@ def test_reject_learned_closure():
     )
     with pytest.raises(ValueError):
         mr.plan_stencil_stages(x, [stage])
+
+
+def test_periodic_pair_single_gather():
+    g = torch.Generator().manual_seed(971)
+    x = torch.randn(1, 13, 9, dtype=torch.double, generator=g, requires_grad=True)
+    a = torch.randn(2, dtype=x.dtype, generator=g, requires_grad=True)
+    b = torch.randn(3, dtype=x.dtype, generator=g, requires_grad=True)
+    edges = ("periodic",) * 2
+    s = mr.StencilStage(
+        a,
+        [(1, 0), (0, 1)],
+        boundary=edges,
+        channels=(1, 2),
+        routes=((0, 0, 0), (1, 0, 1)),
+    )
+    t = mr.StencilStage(
+        b,
+        [(-1, 0), (0, -1), (0, 1)],
+        boundary=edges,
+        channels=(2, 1),
+        routes=((0, 0, 0), (0, 1, 1), (0, 0, 2)),
+        response=torch.sin,
+    )
+    fused = s.then(t)
+    assert fused.offsets == ((0, 0), (1, 1))
+    value = mr.plan_stencil_stages(x, [fused], parts=3, reduction="energy")(x)
+    ref = (
+        torch.sin(
+            (a[0] * b[0] + a[1] * b[1]) * x + a[0] * b[2] * x.roll((-1, -1), (1, 2))
+        )
+        .square()
+        .sum()
+        / 2
+    )
+    torch.testing.assert_close(value, ref)
+    for left, right in zip(
+        torch.autograd.grad(value, (x, a, b)),
+        torch.autograd.grad(ref, (x, a, b)),
+        strict=True,
+    ):
+        torch.testing.assert_close(left, right)
+    with pytest.raises(ValueError, match="nonlinear"):
+        t.then(s)
+
+
+def test_periodic_only():
+    w = torch.tensor([1.0, -1.0])
+    s = mr.StencilStage(w, [(1,), (0,)], boundary=("periodic",))
+    assert torch.equal(s.then(s).weights, torch.tensor([1.0, -2.0, 1.0]))
+    with pytest.raises(ValueError, match="periodic"):
+        s.then(mr.StencilStage(w, [(1,), (0,)], boundary=("clamp",)))

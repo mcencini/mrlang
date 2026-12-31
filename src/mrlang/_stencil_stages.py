@@ -34,6 +34,65 @@ class StencilStage:
     routes: tuple | None = None
     response: object = None
 
+    def then(self, other: StencilStage) -> StencilStage:
+        """Fuse two constant periodic gathers, retaining the final response.
+
+        Multiplication and summation may round differently. The returned
+        coefficients are a snapshot. Recompose after parameter updates and
+        for each new training graph. Plan the result like any single stage.
+        """
+        if not isinstance(other, StencilStage):
+            raise TypeError("expected another StencilStage")
+        if self.response is not None:
+            raise ValueError("cannot distribute a gather through a nonlinear response")
+        if self.weights.ndim != 1 or other.weights.ndim != 1:
+            raise ValueError("fusion needs spatially constant coefficients")
+        rank = len(self.boundary)
+        if (
+            not rank
+            or tuple(self.boundary) != ("periodic",) * rank
+            or tuple(other.boundary) != tuple(self.boundary)
+        ):
+            raise ValueError("fusion requires identical periodic boundaries")
+        scalar = self.channels is None
+        if scalar != (other.channels is None):
+            raise ValueError("use the same channel convention for both stages")
+        dtype = torch.promote_types(self.weights.dtype, other.weights.dtype)
+        if dtype not in _ELEMENT:
+            raise ValueError("expected real or complex stencil weights")
+        # No field or grid-dependent weights. Only the rank matters.
+        grid = (1,) * rank
+        a = _resolve(self, grid, 1 if scalar else self.channels[0], dtype).rule
+        b = _resolve(other, grid, a.channels[1], dtype).rule
+        # Both maps index by output coordinate plus offset. Sum paths
+        # arriving at the same route before allocating any field arrays.
+        terms = {}
+        for v, (out, middle, j) in zip(b.offsets, b.routes, strict=True):
+            for u, (channel, source, i) in zip(a.offsets, a.routes, strict=True):
+                if channel != middle:
+                    continue
+                shift = tuple(_offset(x + y) for x, y in zip(u, v, strict=True))
+                key = (shift, out, source)
+                product = self.weights[i] * other.weights[j]
+                terms[key] = terms[key] + product if key in terms else product
+        if not terms:
+            raise ValueError("no connected routes")
+        weights = torch.stack(tuple(terms.values()))
+        if not bool(weights.isfinite().all()):
+            raise ValueError("nonfinite fused stencil coefficients")
+        return StencilStage(
+            weights,
+            tuple(shift for shift, _, _ in terms),
+            boundary=a.boundary,
+            channels=None if scalar else (a.channels[0], b.channels[1]),
+            routes=(
+                None
+                if scalar
+                else tuple((out, source, k) for k, (_, out, source) in enumerate(terms))
+            ),
+            response=other.response,
+        )
+
 
 @dataclass(frozen=True)
 class _Stage:

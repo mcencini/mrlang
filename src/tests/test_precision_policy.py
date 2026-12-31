@@ -158,3 +158,20 @@ def test_shared_target_and_loss_cancellation():
     # A mismatch to an unrelated reference can occur at zero coefficient
     # rounding. The measured gate and analytical envelope are independent.
     assert report["coefficient_bounds"]["objective_abs"] == 0
+
+
+def test_tuned_program_recovers_full_result():
+    g = torch.Generator().manual_seed(971)
+    w = torch.rand(6, 3, 601, generator=g)
+    x = torch.randn(3, 601, generator=g, dtype=torch.complex64)
+    plan = mr.tune_precision(
+        mr.Mix(w, x.shape), x, max_error=0.1, max_bytes=18000, tiles=(21,), samples=1
+    )
+    ref = torch.einsum("mki,ki->mi", w.cdouble(), x.cdouble()).cfloat()
+    result, report = mr.PrecisionPolicy(max_output_error=0).check(
+        plan, x, reference=ref
+    )
+    assert torch.equal(result, ref)
+    assert report["fallback"]
+    assert report["plan"]["selected"] == plan.report["selected"]
+    json.dumps(report, allow_nan=False)

@@ -127,3 +127,23 @@ substantially across runs. These results establish a memory tradeoff.
 of first and second derivatives, complex128 bundle replay with a masked
 2 → 2 → 1 chain, joint JVPs and mixed second derivatives against explicit
 rolls and padding, invalid fringes, mixed seams and budget refusals.
+
+## Composing periodic taps
+
+For two periodic stages with spatially constant coefficients, use
+`first.then(second)` to build one gather before planning. Every pair
+of taps with matching intermediate channels contributes the product
+of their weights at the sum of the offsets. The constructor adds
+coefficients of equal routes, retaining zero-valued paths for AD.
+This is valid because translation modulo the grid composes. In contrast,
+clamping after the first shift can change the second shift. Nonperiodic
+boundaries, spatial variation and an intervening response are refused.
+The final response can still be fused. The multiplication order changes,
+so bitwise equality is not promised.
+
+The coefficient vector is a snapshot. Recompose for each new training
+graph or after edits. Expansion can cost a product of the original tap
+counts, so this is explicit. In the coupled two-channel test three paths
+become two taps with no intermediate channel field. The energy over
+three tiles and its field and both weight gradients agree with FP64
+rolls. The default stage planner retains the separate-call option.

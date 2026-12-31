@@ -36,6 +36,7 @@ SUITES = (
 
 
 PRECISION = (
+    "precision_policy",
     "compiled_compact",
     "precision_program",
     "tiled_mix",
