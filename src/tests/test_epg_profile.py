@@ -731,3 +731,210 @@ def test_generated_profile_jacobian_padded_and_strided(
         **args,
     )
     torch.testing.assert_close(pad, expected, rtol=2e-5, atol=1e-8)
+
+
+@pytest.mark.parametrize("destination", ["signal", "jac"])
+@pytest.mark.parametrize(
+    "source", ["tissue", "profile", "basis", "pulse", "sample", "factor"]
+)
+def test_profile_averaging_rejects_alias_before_zero(
+    no_launch, monkeypatch, destination, source
+):
+    t, tissue, out = _repeat_case()
+    monkeypatch.setattr(_epg, "REPEATED", True)
+    out.fill_(1 + 2j)
+    jac = out.new_full((12, 2, 5), 3 + 4j)
+    view = out if destination == "signal" else jac
+    flat = view.view(-1)
+    basis = None
+    if source == "tissue":
+        tissue["T1"] = flat.real[-5:]
+    elif source == "profile":
+        t.profile = torch.view_as_real(flat).flatten()[:64].view_as(t.profile)
+    elif source == "basis":
+        # A broadcast complex basis with an offset view into the output.
+        basis = flat[-12:, None].expand(12, 12)
+    elif source == "pulse":
+        t.pulse_values = (
+            torch.view_as_real(flat).flatten()[:108].view_as(t.pulse_values)
+        )
+    elif source == "sample":
+        t.sample_times = torch.view_as_real(flat).flatten()[:24].view_as(t.sample_times)
+    else:
+        t.factors = flat[:24].view(torch.complex128)
+    expected = out.clone(), jac.clone()
+    args = (
+        dict(wrt=("T1", "T2"), jacobian=jac, chain=torch.ones(2, 5))
+        if destination == "jac"
+        else {}
+    )
+    with pytest.raises(ValueError, match="overlapping EPG"):
+        _epg.simulate(t, tissue, out, basis=basis, **args)
+    torch.testing.assert_close((out, jac), expected)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "rows",
+        "pitch",
+        "sample",
+        "period",
+        "time",
+        "order",
+        "state",
+        "map",
+        "cached_output",
+    ],
+)
+def test_repeat_buffers_refused_before_native_entry(native, bad):
+    t, tissue, out = _repeat_case()
+    assert native.period_of(t)
+    basis = None
+    if bad == "rows":
+        out = out[:-1]
+    elif bad == "pitch":
+        out = out[:1].expand_as(out)
+    elif bad == "sample":
+        t.sample_ints[-1, 2] = len(out)
+    elif bad == "period":
+        t._repeats["period"] = 0, 1, 12, 2
+    elif bad == "time":
+        t.sample_times = t.sample_times[:-1]
+    elif bad == "order":
+        t.pulse_ints[-1, 4] = -1
+    elif bad == "state":
+        t.pulse_ints[-1, 3] = 2
+    elif bad == "map":
+        tissue["T2"] = tissue["T2"][:-1]
+    else:
+        basis = torch.eye(12)
+        compact, projected = native.outputs(t.on(out.device, basis))
+        assert not projected
+        compact[2][-1, 2] = len(out)
+    with pytest.raises(ValueError, match="EPG"):
+        native.simulated(t, tissue, out, basis, (), None, None, None)
+
+
+@pytest.mark.parametrize("back", ["native", "generated"])
+@pytest.mark.parametrize(
+    "bad", ["sample", "negative", "shape", "dtype", "tissue", "storage"]
+)
+def test_reverse_profile_buffers_checked_before_dispatch(native, no_launch, bad, back):
+    t, tissue, out = _case()
+    t.on(out.device, None)
+    if bad == "sample":
+        t.sample_ints[0, 2] = 1
+    elif bad == "negative":
+        t.sample_ints[0, 1] = -1
+    elif bad == "shape":
+        out = out.expand(2, 5)
+    elif bad == "dtype":
+        out = out.to(torch.complex128)
+    elif bad == "tissue":
+        tissue["T1"] = tissue["T1"][:1]
+    if back == "generated":
+        out = out[:, None]
+    if bad == "storage":
+        out.untyped_storage().resize_(4)
+    with pytest.raises(ValueError, match="EPG"):
+        if back == "native":
+            _adjoint.adjoint(t, tissue, out)
+        else:
+            _adjoint._generated(t, tissue, out, "profile")
+
+
+def test_reverse_profile_change_checked_before_dispatch(native):
+    t, tissue, out = _case()
+    with pytest.raises(ValueError, match="EPG cotangent"):
+        _adjoint.adjoint(t, tissue, out, {"T1": torch.ones(5)}, out[:, :4])
+
+
+def test_cached_factors_cannot_receive_generated_signal(monkeypatch, no_launch):
+    t, tissue, out = _repeat_case()
+    t.profile = t.profile[:1]
+    tissue = {name: t[:1] for name, t in tissue.items()}
+    monkeypatch.setattr(_epg, "REPEATED", True)
+    f = t.on(out.device, None)[4]
+    signal = torch.view_as_complex(f)
+    with pytest.raises(ValueError, match="overlapping EPG"):
+        _epg.simulate(t, tissue, signal)
+
+
+@pytest.mark.parametrize(
+    "names", [("T1", "T2", "B1"), ("B1", "B0"), ("inv_efficiency", "T2prime")]
+)
+@pytest.mark.parametrize("cols", [1, 9])
+def test_profile_derivative_columns(monkeypatch, names, cols):
+    """Compare projected accumulation with separate rows, across a SIMD tail."""
+    monkeypatch.setattr(_epg, "REPEATED", False)
+    monkeypatch.setattr(_epg, "simulated", lambda *args: False)
+    t, _, _ = _repeat_case()
+    t.profile = t.profile[:1]
+    t.pulse_values[1:, 0] = 0.02
+    n = 33
+    b = torch.linspace(0.5, 0.99, n)
+    tissue = dict(T1=900 + b, T2=80 + b, B1=b, B0=b, inv_efficiency=b, T2prime=80 + b)
+    g = torch.Generator().manual_seed(173)
+    chain = torch.randn(len(names), n, generator=g)
+    amplitude = torch.randn(n, dtype=torch.complex64, generator=g)
+    basis = torch.randn(t.samples, cols, dtype=torch.complex64, generator=g)
+
+    def run(projection, rows):
+        pad = torch.full((len(names) + 1, rows, n + 2), -100 + 21j)
+        out = pad[:, :, 1:-1].transpose(0, 1)
+        # Signal and Jacobian have separate contiguous row groups.
+        _epg.simulate(
+            t,
+            tissue,
+            out[:, 0],
+            basis=projection,
+            wrt=names,
+            chain=chain,
+            amplitude=amplitude,
+            jacobian=out[:, 1:],
+        )
+        assert (pad[:, :, [0, -1]] == -100 + 21j).all()
+        return out
+
+    raw = run(None, t.samples)
+    expected = torch.einsum("sr,skv->rkv", basis.cdouble().conj(), raw.cdouble())
+    torch.testing.assert_close(
+        run(basis, cols).cdouble(), expected, rtol=3e-5, atol=2e-6
+    )
+
+
+def test_concurrent_profile_calls(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    started, release = Event(), Event()
+    table, maps, out = _case()
+    other, shared, separate = _case()
+
+    def blocked(*args):
+        started.set()
+        assert release.wait(20)
+        raise ValueError("simulated launch failure")
+
+    monkeypatch.setattr(_epg, "_simulate", blocked)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(_epg.simulate, table, maps, out)
+        try:
+            assert started.wait(10)
+            monkeypatch.setattr(_epg, "_simulate", lambda *a: True)
+            assert _epg.simulate(other, maps, separate)
+            for args in [
+                (table, shared, separate),
+                (other, shared, out.view_as(out)),
+                (other, dict(shared, B1=out.real[0]), separate),
+            ]:
+                with pytest.raises(RuntimeError, match="concurrent CPU"):
+                    _epg.simulate(*args)
+            with pytest.raises(RuntimeError, match="concurrent CPU"):
+                _adjoint.adjoint(other, shared, out)
+        finally:
+            release.set()
+        with pytest.raises(ValueError, match="simulated launch failure"):
+            future.result()
+        assert _epg.simulate(table, maps, out)

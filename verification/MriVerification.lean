@@ -32,6 +32,8 @@ import MriVerification.ProfileShares
 import MriVerification.ProfileProjectionProducts
 import MriVerification.ProfileDerivativeProducts
 import MriVerification.ProfileAlias
+import MriVerification.ProfileLayout
+import MriVerification.ProfileSamples
 import MriVerification.PassBindings
 import MriVerification.PassScratch
 import MriVerification.PassBorrow
@@ -738,6 +740,22 @@ import MriVerification.StencilAccessProducts
 #guard_msgs in
 #print axioms MriVerification.ProfileProjection.projectedByte
 
+/-- info: 'MriVerification.ProfileSamples.replay' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileSamples.replay
+
+/-- info: 'MriVerification.ProfileSamples.factor' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileSamples.factor
+
+/-- info: 'MriVerification.ProfileSamples.mean' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileSamples.mean
+
+/-- info: 'MriVerification.ProfileSamples.readPair' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileSamples.readPair
+
 /-- info: 'MriVerification.ProfileAlias.envelopes' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
 #print axioms MriVerification.ProfileAlias.envelopes
@@ -777,3 +795,23 @@ import MriVerification.StencilAccessProducts
 /-- info: 'MriVerification.ProfileGuards.rotation' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms MriVerification.ProfileGuards.rotation
+
+/-- info: 'MriVerification.ProfileLayout.grow' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileLayout.grow
+
+/-- info: 'MriVerification.ProfileLayout.separate' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileLayout.separate
+
+/-- info: 'MriVerification.ProfileLayout.owner' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileLayout.owner
+
+/-- info: 'MriVerification.ProfileLayout.accumulation' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileLayout.accumulation
+
+/-- info: 'MriVerification.ProfileLayout.physics' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileLayout.physics

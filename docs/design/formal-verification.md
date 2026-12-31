@@ -1792,8 +1792,8 @@ use a fixed number of descriptors independent of the voxel count.
 Overlapping envelopes in other strided layouts can conservatively fail.
 
 The guard assumes ordinary virtual addressing with no alternate
-mappings onto the same physical bytes. Output separation from tissue,
-pulse, profile and basis buffers remains a caller obligation.
+mappings onto the same physical bytes. The forward checks extend to
+the input mappings listed below.
 The proof assumes stable views, valid source rows
 and part and coefficient indices, sufficient private stack, and the
 group assignment conditions below. It excludes the intervening physics
@@ -1810,6 +1810,51 @@ and aliases of both outputs with each derivative input before dispatch.
 ```sh
 python -m pytest -q compiler/test/test_profile_derivative_certificate.py src/tests/test_epg_profile.py
 (cd verification && lake build MriVerification.ProfileDerivativeProducts MriVerification.ProfileAlias)
+```
+
+### CPU EPG sample routing and accumulation
+
+Before the first shortcut or slice accumulation, the CPU
+[forward entry](../../src/mrlang/_epg.py) validates even signal-only
+descriptors. Both signal and derivative destinations must be separate
+from tissue maps, pulse and sample tables, factors, profile, pool
+lengths, basis and the active cached projection and profile tensors.
+The native repeat entry also checks the actual compacted table,
+rotations and profile before launch. The [runtime tests](../../src/tests/test_epg_profile.py)
+exercise read/write aliases and verify the affected outputs are
+unchanged even when averaging would normally zero them.
+
+At each tracked revision, [_check_rows](../../src/mrlang/_epg_profile.py)
+checks that pulse intervals partition the samples, state counts fit the
+train and source samples have canonical destinations. Nonnegative
+sample orders can exceed the held state count, which signifies a zero
+contribution. The [repeat shortcut](../../src/mrlang/_repeats.py)
+checks that the region replayed by the matrix ends at the expected
+sample and that compressed basis destinations fit the output.
+The scan of source rows runs once per changed table. A compacted
+projection also checks the range of its cached destination column
+on each repeat dispatch. Normal and derivative launches validate
+real map widths, including broadcast inputs. Both
+[adjoint paths](../../src/mrlang/_adjoint.py) check the actual
+cotangent shape and storage before making contiguous copies.
+
+[ProfileSamples](../../verification/MriVerification/ProfileSamples.lean)
+bounds the repeated sample index in [Voxel::run](../../runtime/repeats.h),
+the two factor components and the aligned private accumulation array
+in [the repeat worker](../../runtime/cpu/repeats.cpp). For the
+[native adjoint](../../runtime/cpu/epg_adjoint.cpp), it bounds both
+components of the cotangent at each active batch lane, also for the
+directional input. These source-level arithmetic results assume
+the checked row partition, valid vector alignment, allocation and
+sizes, correct launch arguments and the displayed index formulas.
+They exclude full C++ or binary correspondence, untracked writes
+through external aliases, forged internal caches, changes during
+execution, general pool and scratch arithmetic and the remaining
+physics and accumulation loops of the generated workers.
+
+```sh
+python -m pytest -q src/tests/test_epg_profile.py src/tests/test_epg_cache.py
+(cd verification && lake build MriVerification.ProfileSamples)
 ```
 
 ### CPU EPG group assignment and atomic tickets
@@ -1862,3 +1907,64 @@ or verify OpenMP implementations.
 python -m pytest -q compiler/test/test_profile_shares.py compiler/test/test_profile_store_certificate.py
 (cd verification && lake build MriVerification.ProfileShares)
 ```
+
+### CPU profile ownership across calls
+
+[ProfileLayout](../../verification/MriVerification/ProfileLayout.lean)
+extends the address argument beyond two derivative columns. In sorted
+pitch order, `grow` bounds one new dimension and `separate` gives unique
+coordinates for equal offsets. Applying the latter twice in `owner`
+covers either ordering of the derivative and output axes, padded rows,
+singleton axes and all eight bytes of a complex value. This requires a
+unique voxel per lane, as in the group argument above. The host checks
+the final span against backing storage.
+
+`accumulation` bounds the projected read/modify/write through the last
+byte of a vector given an allocation of the specified size. `physics`
+bounds mobile pool slices and both dipolar blocks in the order loop.
+The [layout test](../../compiler/test/test_profile_layout.py) verifies
+the LLVM 18 entry signatures of all 15 phased, four-lane profile forms
+and their 15 reverse counterparts. It checks the forward vector allocation
+multiplier against twice the component count. It covers plain profiles,
+flow with diffusion and the shimmed variant. The test uses the current
+derivative declarations, without expanding the installed catalog.
+The [runtime comparison](../../src/tests/test_epg_profile.py) includes
+B1, B0, inversion efficiency and T2 prime, 33 voxels and projection into
+one and nine rows. Compare a separately accumulated complex128 result
+and untouched padding.
+
+While a CPU profile simulation or public sequence adjoint is active,
+the [host guard](../../src/mrlang/_epg_profile.py) reserves input and
+output ranges under a lock. A different thread may share read-only
+input data. Overlap with a writer, or sharing a mutable table cache,
+raises before dispatch. The lock protects only the reservation registry.
+Synchronous calls for partitions can nest on one thread. Exit releases
+the reservation even if the kernel raises. Different padded views may
+be conservatively rejected. Callers must provide valid storage and
+exclude mutation through external aliases, other APIs, callbacks and
+private caches until return. This is a cooperative contract.
+
+The [product test](../../compiler/test/test_guarded_products.py)
+compiles the translated native, vectorized and masked products with
+Clang at `-O3` and runs the actual CPU runtime in a separate process.
+Read-only operands and outputs touch either end of a page. BF16 and
+FP16 with widths 32 to 35 ran with one and four workers against a
+complex128 reference. This host exercised 22 shared objects, including
+the six masked tails. Masked tails require AVX-512. These executions
+complement the LLVM certificates. They cannot establish equivalence for
+arbitrary binaries or unobserved inputs. Neither the layout lemmas nor
+these tests verify the numerical physics, arbitrary stack capacity,
+foreign synchronization or all instructions in every generated worker.
+
+```sh
+lean verification/MriVerification/ProfileLayout.lean
+lean verification/MriVerification/ProfileSamples.lean
+python -m pytest -q compiler/test/test_{profile_layout,guarded_products,solver_fields}.py
+python -m pytest -q src/tests/test_epg_profile.py
+python -I tools/check_solver_wheel.py --access
+```
+
+The installed Linux CPU wheel passed 69 access checks with JIT disabled.
+The installed subset covers entry checks and the native packer. The
+full source run passed 172 profile checks. For the optimized solver
+traces and host staging see [solver memory correspondence](solver-access.md).
