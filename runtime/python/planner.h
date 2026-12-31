@@ -397,6 +397,9 @@ PyObject *counted_on_host(const counts::Operator &op, int way, host::Processor m
 PyObject *counted_volumes(const counts::Operator &op) {
   return object(counts::callback_volumes(op));
 }
+PyObject *counted_host_volumes(const counts::Operator &op, int64_t coils, int64_t threads) {
+  return object(counts::host_volumes(op, coils, threads));
+}
 
 // --- stencils in one launch ---------------------------------------------------------
 
@@ -464,6 +467,8 @@ PyMethodDef counted_methods[] = {
     python<counted_trips>("trips", "trips(way, threads): a processor's"),
     python<counted_on_card>("on_card", "on_card(way, machine): seconds"),
     python<counted_on_host>("on_host", "on_host(way, processor, reached): seconds"),
+    python<counted_host_volumes>("host_volumes", "host_volumes(coils, threads): bytes a "
+                                 "processor's line kernel holds"),
     python<counted_volumes>("volumes", "volumes(): bytes the library's transform holds with "
                                        "everything inside it"),
     {nullptr, nullptr, 0, nullptr}};

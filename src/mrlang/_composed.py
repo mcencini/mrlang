@@ -1062,8 +1062,9 @@ def fits(
     if not isinstance(way, Composed):
         return False
     end = 8 * max(math.prod(op.ishape), math.prod(op.oshape))
-    room = _stream.available(device) // 4
-    return _works_in(way, end, spends) <= min(most, room)
+    return _works_in(way, end, spends) <= min(
+        most, _stream.share(device, _stream.find_split(op))
+    )
 
 
 def _taken(
@@ -1101,14 +1102,22 @@ def _taken(
     if parts is not None and parts[1] < 0:
         told.update(selected=PARTS, decision="only")
         return None
-    room = _stream.available(device)
+    split = _stream.find_split(op)
+    room, share = _stream.available(device), _stream.share(device, split)
+    by_hand = _stream._SETTINGS.get().budget is not None
+    if by_hand and split is not None and not op.__dict__.get("_whole"):
+        if not _stream.choose(split, device, lock=False).whole:
+            parts = None  # a trial runs them whole, and they would go in slabs
 
     def limit(own: int) -> int:
         """The most a way may work in; ``own``: what the kernels hold themselves."""
         by_parts = 0 if parts is None or parts[1] > end else parts[1] + own
         usual = max(8 * passes.work, by_parts)
         little = _choices.SMALL if card is None else 2 << 20
-        return min(usual + max(little, usual // 100), room // 4)
+        usual += max(little, usual // 100)
+        asked, least = _stream._SETTINGS.get().budget, _stream.least(split)
+        told["limit"] = _stream.Limit(usual, least, asked)
+        return min(usual, share)
 
     works_in = functools.partial(_works_in, end=end, spends=op.__dict__.get("_spends"))
     most = limit(0)
@@ -1143,7 +1152,7 @@ def _taken(
         found = None if winner == PARTS else _way_of(op, device, winner)
         # There may be less room than when it was timed.
         work = works_in(found) if isinstance(found, Composed) else 0
-        more = parts is not None and card is not None and most < work <= room // 4
+        more = parts is not None and card is not None and most < work <= share
         if more and not declines():
             most = limit(_own_of(parts, op, device))
         fits = work <= most
@@ -1170,7 +1179,7 @@ def _taken(
     own = 0  # bytes that the kernels hold themselves, where that was read
     if card is not None and parts is not None and _choices.tries():
         times = {n: seconds(listed[n]) for n in held}
-        if _held_back(times, held, most, room // 4):
+        if _held_back(times, held, most, share):
             own = _own_of(parts, op, device)
             most, parts = limit(own), (parts[0], parts[1] + own)
     lean = {n: listed[n] for n, bytes_ in held.items() if bytes_ <= most}
@@ -1314,6 +1323,8 @@ def _keepers(op: LinearOperator) -> tuple[list[dict], list, list]:
             left += [v.__dict__, v._kept]
         elif isinstance(v, Later):
             left.append(vars(v))
+        elif isinstance(v, _stream.Split):  # its slabs
+            left.append(v.cache)
         elif isinstance(v, _apply.Plan):
             plans.append(v)
             left += [s.op for s in v.steps]
@@ -1396,6 +1407,10 @@ def chosen(op: LinearOperator, device: torch.device, dtype) -> Composed | None:
     if len(op._factors()) < 2 or os.environ.get("MRLANG_COMPOSED") == "0":
         return None
     key = "composed", device
+    if key in op._kept and (limit := _limit(op, device)) is not None:
+        taken = op._kept[key]
+        if limit.passed(None if taken is None else 8 * taken.work):
+            _forget(op, device)
     if key not in op._kept:
         op._kept[key] = None
         before = [(kept, dict(kept)) for kept in _keepers(op)[0]]
@@ -1407,13 +1422,29 @@ def chosen(op: LinearOperator, device: torch.device, dtype) -> Composed | None:
     return op._kept[key]
 
 
+def _limit(op: LinearOperator, device: torch.device) -> _stream.Limit | None:
+    return op._kept.get(("choice", device), {}).get("limit")
+
+
+def _forget(op: LinearOperator, device: torch.device) -> None:
+    """Drops the way chosen for ``op`` and what runs by it."""
+    for key in (("composed", device), ("choice", device), "again", "ready"):
+        op._kept.pop(key, None)
+    for plans in op._kept.get("plans", {}).values():
+        plans.pop(device, None)
+
+
 def allowed(op: LinearOperator, passes: Composed, device: torch.device):
     """What says before each run whether ``passes`` may take ``op`` whole, or None where
     nothing else could: with slabs or a budget set by hand it goes in slabs instead,
     unless the passes hold no more than that (``_stream.Passes``)."""
     forced = op._kept.get(("choice", device), {}).get("decision") == "forced"
     split = None if forced or op.__dict__.get("_whole") else _stream.find_split(op)
-    return None if split is None else _stream.Passes(split, 8 * passes.work)
+    return (
+        None
+        if split is None
+        else _stream.Passes(split, 8 * passes.work, _limit(op, device))
+    )
 
 
 def force(op: LinearOperator, device: torch.device, way: str) -> None:
