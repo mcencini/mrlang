@@ -5,6 +5,7 @@ import math
 import os
 import sys
 import traceback
+from unittest.mock import patch
 
 import mrlang as mr
 import pytest
@@ -396,6 +397,31 @@ def work_solvers(rank, size):
 
 def test_solvers_run_the_same_in_every_process(tmp_path):
     processes(2, work_solvers, tmp_path)
+
+
+def work_cg_collectives(rank, size):
+    """Replicated CG vectors leave scalar dot products local to each rank."""
+    from mrlang import _native
+
+    maps = rand(COILS, N, N)
+    mask = (rand(N, N, seed=3).real > 0).float()
+    a = mr.Sense(maps, mask=mask)
+    normal = mr.distribute(a).N
+    b = rand(N, N, seed=4)
+    for count in (1, 5):
+        settings = dict(iters=count, tol=0.0, lam=0.1)
+        _native.solves(b)  # discard counts from the previous unsplit reference
+        with patch.object(dist, "all_reduce", wraps=dist.all_reduce) as calls:
+            x = mr.cg(normal, b, **settings)
+        steps = _native.solves(x)[0].steps
+        same_everywhere(x)
+        close(x, mr.cg(a.N, b, **settings), 1e-4)
+        assert steps == count
+        assert [c.args[0].nbytes for c in calls.call_args_list] == [b.nbytes] * steps
+
+
+def test_replicated_cg_reduces_images_only(tmp_path):
+    processes(2, work_cg_collectives, tmp_path)
 
 
 def work_gradients(rank, size):

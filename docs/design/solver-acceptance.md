@@ -6,6 +6,12 @@ Both remain open. Numbers within a milestone follow the original requirements,
 excluding added progress entries. Test names are relative to `src/tests/test_*.py`
 or to the compiler reference suites listed below.
 
+The [solver decisions](solver-decisions.md) settle 259.03, 290.02,
+290.03, 290.05 and 290.11. The two remaining numerical-method
+requirements are integration with the tape and derivative contracts,
+and legal selection with reuse and diagnostics. Device and package
+verification remain delivery gates for the issue as a whole.
+
 ## #259 — Who chooses the algorithm?
 
 | Requirement | Implementation and check | Limit |
@@ -33,11 +39,11 @@ The setup probes #463, #472, #475 and #482 concern the private shifted path.
 | Requirement | Evidence and open scope |
 |---|---|
 | M0.1 Audit | [Solver overview](solvers.md), [null-space audit](nullspace-solver-contract.md), `varpro` and `step_gradients` distinguish square, rectangular and singular problems and finite versus converged derivatives. The [square-system audit](square-mri-solvers.md) identifies an indefinite constraint, a nonsymmetric calibration problem and the limits of changing preconditioners. |
-| M0.2 Applicability | [Least squares](least-squares.md) specifies paired products, damping, complex convention, stopping and status. `least_squares_choice` checks admission. A normal alone gives no positive-definiteness guarantee. Flexible preconditioning has no general contract here. |
-| M0.3 Priorities | The conditioning experiment below and the imaging comparisons above show when extra vectors or setup can pay. Broader CPU and device comparisons remain. |
+| M0.2 Applicability | [Least squares](least-squares.md) specifies paired products, damping, complex convention, stopping and status. `least_squares_choice` checks admission. A normal alone gives no positive-definiteness guarantee. [Admission and failure](solver-decisions.md#admission-and-failure) specify positive-definiteness evidence and exclude varying preconditioners from ordinary recurrences. |
+| M0.3 Priorities | The conditioning experiment below and the imaging comparisons above show when extra vectors or setup can pay. [Retain or decline each method](solver-decisions.md#methods-retained-and-declined) on these workloads. |
 | M1.1 Rectangular | `runtime/least_squares.h` uses forward and adjoint products for LSQR and LSMR. `least_squares` checks complex128 references and both residuals. Use explicit square-root weights on both data and operator. See the comparison below. No arbitrary constraints. |
 | M1.2 Indefinite and general | [Explicit CPU GMRES](square-mri-solvers.md#explicit-restarted-gmres) uses [one CPU program](square-mri-solvers.md#cpu-execution), bounded restarts, two orthogonalization passes and the original residual. For fixed invertible factors, [implicit GMRES data derivatives](square-mri-solvers.md#converged-right-hand-side-derivatives) passed independent checks. Joint second derivatives with [trainable gains and mixing](square-mri-solvers.md#trainable-gains-and-mixing) agree with a direct inverse, which was faster on the separable examples. The tested hard Fourier constraint reduces to CG. Defer MINRES and flexible GMRES pending a workload needing them. |
-| M1.3 Communication | Conditional on #258 profiling. No qualifying pipelined variant or stability comparison established. |
+| M1.3 Communication | [Two-process Gloo](solver-decisions.md#communication-decision) shows full-image sums and no scalar collectives in the current layout. Decline pipelining for this layout. |
 | M2.1 Gauges | `nullspace_solver_reference` checks compatibility and representative choice. Zero-start rectangular solvers have an exact-arithmetic minimum-norm convention. [Periodic gradient systems and fits](periodic-poisson.md) check structural null spaces, compatibility, mask and gauge. See `test_periodic_poisson.py`. Arbitrary declared bases and changing gauges remain outside this path. |
 | M2.2 Blocks | `opt_in_algorithm_selection_reference` checks coupled elimination. [Block reference](block-krylov-contract.md) distinguishes batching, shared subspaces and recycling. [Bounded field splits](field-split.md) retain the original coupling and check recovery with native CG. See `test_field_split.py`. Other encodings and changing preconditioners remain open. |
 | M2.3 Multilevel | [Masked screened Poisson](screened-poisson.md#cpu-development-comparison) checks connected aggregates, symmetric smoothing and Galerkin correction against the original fine system. On one CPU image the smaller shift benefited and the larger shift favored plain CG. General encoding operators remain outside this path. |

@@ -34,9 +34,11 @@ and closures into a percentage.
 
 For a requirement that also calls for hardware measurements, check the
 host work independently. Its numbered box still needs all evidence in
-the original scope. Keep the 65 baseline IDs fixed. **59 remain open**
-after completing 412.03, 290.01, 290.04 and 290.06–08. Of these, 47 are
-in phase 1 and 12 in phase 2.
+the original scope. Keep the 65 baseline IDs fixed. **54 remain open**
+after completing 259.03, 290.01–08, 290.11 and 412.03. Of these, 44 are
+in phase 1 and 10 in phase 2. The two remaining #290 items are execution
+and derivative integration (290.09) and selection, reuse and diagnostics
+(290.10). The separate CPU review still needs both.
 
 These checks follow the original requirements. Checked examples apply
 only to the paths named. The open steps below can proceed on CPU.
@@ -181,7 +183,8 @@ The remaining implementation work can proceed in parallel. The completed A40 com
 
 - [ ] **259.01** M0. Extend the opt-in problem description to supported objectives, constraints, priors, known and fitted parameters, derivative intent and certified structure. Preserve unknown properties.
 - [ ] **259.02** Lock formulation, algorithm, preconditioner, stopping, precision, partition and replay independently. Test explicit, custom and unrolled programs and refusal of invalid pins.
-- [ ] **259.03** M1. Infer valid diagonal, block, Cartesian alias and batch separations. Compare small direct and iterative solves including preprocessing. Reject coupled splits.
+- [x] **259.03** M1. Infer valid diagonal, block, Cartesian alias and batch separations. Compare small direct and iterative solves including preprocessing. Reject coupled splits.
+  - [x] [Evidence](solver-decisions.md#structural-checks-and-reconstruction-error) — Compare diagonal, batched block and alias solves with CG, including factorization and memory. Refuse coupled splits.
 - [ ] **259.04** Check variable projection and Schur elimination against coupled references, including invertibility, constraints, recovered variables and differentiation.
 - [ ] **259.05** Lower equivalent formulations through general normal, axis and packed rules. Preserve conditioning and solution correspondence without global dense normals.
 - [ ] **259.06** M2. Select among no preconditioner, diagonal, block, circulant and justified low-rank or coarse options using setup, memory, spectral evidence and original residuals.
@@ -196,10 +199,12 @@ The remaining implementation work can proceed in parallel. The completed A40 com
 
 - [x] **290.01** M0. Map remaining rectangular, deficient, indefinite, nonsymmetric and changing-preconditioner workloads to current solvers, tapes and independent references.
   - [x] [Audit MRI systems, tape semantics and references](square-mri-solvers.md#which-equation-is-being-solved) including fixed versus changing preconditioners (#936).
-- [ ] **290.02** Specify applicability, real and complex pairings, residual and constraint tests, fixed or flexible preconditioners and failure status. Require evidence for symmetry and definiteness.
+- [x] **290.02** Specify applicability, real and complex pairings, residual and constraint tests, fixed or flexible preconditioners and failure status. Require evidence for symmetry and definiteness.
+  - [x] [Evidence](solver-decisions.md#admission-and-failure) — Specify operator, pairing, positivity, preconditioner, stopping and failure contracts for the admitted equations.
 - [x] **290.04** M1. Decide from measured workloads whether MINRES and restarted GMRES or flexible GMRES are warranted. For admitted methods bound storage, enforce metric and preconditioner rules, test orthogonalization, breakdown and true residuals.
   - [x] [Bound explicit restarted CPU GMRES](square-mri-solvers.md#explicit-restarted-gmres) and check breakdown and true residuals. [Defer MINRES and flexible GMRES](square-mri-solvers.md#indefinite-hard-constraints) for these workloads based on reduction to CG and fixed preconditioning (#936).
-- [ ] **290.05** Use #258 topology and reduction profiles to decide whether pipelining is justified. If so, test stability and residual replacement as an explicit algorithm.
+- [x] **290.05** Use #258 topology and reduction profiles to decide whether pipelining is justified. If so, test stability and residual replacement as an explicit algorithm.
+  - [x] [Evidence](solver-decisions.md#communication-decision) — Decline pipelining for replicated image vectors after counting Gloo collectives. Revisit for distributed Krylov vectors.
 - [x] **290.06** M2. Expose null spaces, range compatibility and explicit mean-zero, minimum-norm or constrained gauges. Exercise singular and incompatible right-hand sides without silent projection.
   - [x] [Certify the null space from active axes and whole-component masks](periodic-poisson.md) for systems and rank-deficient gradient fits. Check range before inversion and the gauge and original residual on return (#918).
 - [x] **290.07** Implement bounded field-split and Schur preconditioners with checked coupling and recovery. Keep the fine objective intact.
@@ -285,8 +290,10 @@ negative results. Each item below links back by issue number to phase 1.
 - [ ] **254.16** M3. Check implicit gradients and dictionary active sets. Verify deterministic recovery on divergence, cancellation, near-singularity, underflow, overflow and unsupported hardware.
 - [ ] **254.20** M4. Compare automatic precision against the best fixed alternatives at matched accuracy and measured peak memory on complete MRI programs including quantitative reconstruction. Identify whether any substantial workload improves in time or peak memory.
 - [ ] **259.10** M3. Compare manual, pinned, custom and automatic choices for regular Cartesian, realistic non-Cartesian or subspace quantitative, and eligible nonlinear joint fitting problems. Include poor conditioning and default wins. Verify solution recovery and gradients.
-- [ ] **290.03** M0. Prioritize a small set of methods from measured scientific benefit, established implementations, license compatibility and deployment cost. Record why alternatives were retained or declined.
-- [ ] **290.11** M3. Compare ill-conditioned rectangular, eligible indefinite or coupled block and masked elliptic cases against small FP64 direct or SVD references, trusted external solvers and the strongest current path. Report true residuals, application counts and ordinary CG or circulant wins.
+- [x] **290.03** M0. Prioritize a small set of methods from measured scientific benefit, established implementations, license compatibility and deployment cost. Record why alternatives were retained or declined.
+  - [x] [Evidence](solver-decisions.md#methods-retained-and-declined) — Record workload, library and deployment decisions for the retained and declined methods.
+- [x] **290.11** M3. Compare ill-conditioned rectangular, eligible indefinite or coupled block and masked elliptic cases against small FP64 direct or SVD references, trusted external solvers and the strongest current path. Report true residuals, application counts and ordinary CG or circulant wins.
+  - [x] [Evidence](solver-decisions.md#structural-checks-and-reconstruction-error) — Compare ill-conditioned SENSE, coupled fields, constrained recovery and masked diffusion with independent SVD, direct and SciPy solves.
 - [ ] **287.08** M3. Benchmark general local operators in realistic MRI applications against current primitives and optimized stencil or library paths. Vary grids, radii, coefficients, masks and compositions. Report programmability, halo and intermediate bytes, time and memory. Check manufactured solutions separately from discrete equivalence.
 - [ ] **173.04** Bound precision, reduction order, library and NUFFT error separately from exact proofs. Verify CPU and device sums, packed ranges, approximation guards and gradients at unchanged tolerances.
 - [ ] **173.05** Connect #230 estimator, tangent, adjoint, calibration and fixed-point identities to implementation, source partitioning and backend arithmetic. Check conditional assumptions and independent references.
@@ -308,7 +315,8 @@ negative results. Each item below links back by issue number to phase 1.
 - [x] (290.11) [Compare native and prior GMRES, LSQR and LSMR](square-mri-solvers.md#nonsymmetric-coil-consistency) on the same two calibrated equations. Include GMRES's larger workspace.
 - [x] (294.04, 290.11) [Measure CPU GMRES primal, forward, reverse and Hessian requests](square-mri-solvers.md#converged-right-hand-side-derivatives) against a direct complex128 solve at two grid sizes.
 - [x] (294.04, 290.11) Check the joint Hessian product for [trainable gains and mixing](square-mri-solvers.md#trainable-gains-and-mixing) against complex128 on two grids, including solve counts and modeled state.
-- [ ] (259.10, 290.03, 290.11) Complete CPU solver comparisons and record which methods earned inclusion.
+- [x] (290.03, 290.11) [Decide which methods earned inclusion](solver-decisions.md#methods-retained-and-declined) and document the independent CPU comparisons.
+- [ ] (259.10) Compare manual, pinned and automatic choices on the remaining complete CPU programs, including nonlinear joint fitting and derivative costs.
 - [ ] (287.08) Measure CPU halo, intermediate storage and realistic application costs.
 - [ ] (173.04–05) Check CPU numerical and uncertainty bounds against the implementation.
 - [ ] (412.07) Record the independent host evaluation when released under the agreed protocol. Development replays cannot substitute for it.
