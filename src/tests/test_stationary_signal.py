@@ -37,6 +37,63 @@ def _refit(x, y, x0, lam, encode=None):
     pytest.fail("reference refit did not converge")
 
 
+def _mixed_difference(refit, h):
+    return (refit(h, h) - refit(h, -h) - refit(-h, h) + refit(-h, -h)) / (4 * h**2)
+
+
+def test_stationary_mixed(monkeypatch):
+    x0 = torch.tensor([[0.7, 0.8], [0.6, 0.5], [1.1, 0.4]])
+    gen = torch.Generator().manual_seed(908)
+    dy = torch.randn(3, 3, generator=gen, dtype=torch.complex64)
+    dx0 = torch.randn(3, 2, generator=gen)
+    m = mr.SignalModel(_model)
+    y = m(x0) + 0.3 * dy
+    x = _refit(x0, y.cdouble(), x0.double(), 2.0)
+    opts = dict(solution=x.float(), lam=2.0)
+    a = dict(dy=dy, dlam=0.3)
+    b = dict(dx0=dx0)
+
+    def no_matrix(*args):
+        pytest.fail("unexpected dense Jacobian")
+
+    monkeypatch.setattr(_formula.Formula, "matrix", no_matrix)
+    result = m.stationary_mixed(y, x0, a, b, **opts)
+
+    def refit(s, t):
+        return _refit(
+            x,
+            y.cdouble() + s * dy.cdouble(),
+            x0.double() + t * dx0.double(),
+            2.0 + 0.3 * s,
+        )
+
+    torch.testing.assert_close(
+        result.double(), _mixed_difference(refit, 2e-4), rtol=6e-5, atol=5e-6
+    )
+    assert not m.stationary_mixed(y, x0, a, {}, **opts).any()
+    with pytest.raises(ValueError, match="shape"):
+        m.stationary_mixed(y, x0, a, dict(dy=dy[0]), **opts)
+    with pytest.raises(ValueError, match="detached"):
+        m.stationary_mixed(y, x0, b, dict(dx0=dx0.clone().requires_grad_()), **opts)
+    with pytest.raises(ValueError, match="finite"):
+        m.stationary_mixed(y, x0, a, dict(dlam=float("nan")), **opts)
+    with pytest.raises(RuntimeError, match="stationarity"):
+        m.stationary_mixed(y, x0 + 0.2, a, b, **opts)
+    with pytest.raises(RuntimeError, match="residual check"):
+        m.stationary_mixed(y, x0, a, b, iters=1, **opts)
+
+
+def test_linear_mixed_penalty():
+    x = torch.tensor([[0.7], [0.2]])
+    y = (2 * x.T).cfloat()
+    dy = torch.ones_like(y)
+    m = mr.SignalModel(lambda p: 2 * p)
+    response = m.stationary_mixed(
+        y, x, dict(dy=dy), dict(dlam=1.0), solution=x, lam=3.0
+    )
+    torch.testing.assert_close(response, -2 * dy.T.real / 7**2)
+
+
 def test_against_refits(monkeypatch):
     x0 = torch.tensor([[0.7, 0.8], [0.6, 0.5], [1.1, 0.4]])
     gen = torch.Generator().manual_seed(294)
@@ -606,6 +663,22 @@ def test_basis_response(dtype, masked):
             pair.double(), (expected * w).sum(), rtol=5e-5, atol=5e-6
         )
 
+    mixed = m.stationary_mixed(
+        y, x0, dict(dbasis=db), dict(dmaps=dm, dmask=dp), encoding=encoding, **opts
+    )
+
+    def both(s, t):
+        p = pattern + t * dp.double() if masked else pattern
+        matrix = b + s * db.to(b.dtype)
+        coils = weights + t * dm.cdouble()
+        return _refit(
+            fit, y.cdouble(), x0.double(), lam, lambda a: encode(a, matrix, coils, p)
+        )
+
+    torch.testing.assert_close(
+        mixed.double(), _mixed_difference(both, 2e-4), rtol=8e-5, atol=6e-6
+    )
+
     def objective(x, matrix):
         error = encode(_model(x).movedim(-1, 0), matrix) - y
         return error.abs().square().sum() + lam * (x - x0).square().sum()
@@ -767,6 +840,36 @@ def test_trajectory_response(shape, weight_shape, basis_shape, dtype):
         torch.testing.assert_close(
             pair.double(), (expected * w).sum(), rtol=1e-4, atol=5e-6
         )
+
+    # Two distinct acquisition directions exercise the mixed transform
+    # (including the two ramps) as well as derivatives of both residuals.
+    other = [torch.randn(v.shape, dtype=v.dtype, generator=gen) for v in values]
+    first = dict(zip(names, changes, strict=True))
+    second = dict(zip(names, other, strict=True))
+    dy = torch.randn(y.shape, generator=gen, dtype=y.dtype).conj()
+    first.update(dy=dy, dlam=0.25)
+    second.update(dx0=w, dlam=-0.5)
+    mixed = m.stationary_mixed(y, x0, first, second, encoding=op, **opts)
+    swapped = m.stationary_mixed(y, x0, second, first, encoding=fixed, **opts)
+    assert not mixed.requires_grad and all(v.grad is None for v in trained)
+    torch.testing.assert_close(mixed, swapped, rtol=2e-5, atol=3e-6)
+
+    def both(s, t):
+        varied = [
+            p + s * double(u) + t * double(v)
+            for p, u, v in zip(params, changes, other, strict=True)
+        ]
+        return _refit(
+            fit,
+            y.cdouble() + s * dy.cdouble(),
+            x0.double() + t * w.double(),
+            lam + 0.25 * s - 0.5 * t,
+            lambda a: encode(a, varied),
+        )
+
+    for h in (5e-4, 2.5e-4):
+        expected = _mixed_difference(both, h)
+        torch.testing.assert_close(mixed.double(), expected, rtol=2e-4, atol=3e-5)
 
     def objective(x):
         error = encode(_model(x).movedim(-1, 0), params) - y

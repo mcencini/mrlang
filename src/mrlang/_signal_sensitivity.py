@@ -1,10 +1,12 @@
 """Checked response of a stationary signal fit."""
 
+import itertools
 import math
 from typing import NamedTuple
 
 import torch
 
+from . import _formula
 from ._autograd import live, tracked
 from ._linop import (
     FFT,
@@ -223,16 +225,116 @@ def _cartesian(encoding, dmaps, dmask, vary_mask, dbasis, vary_basis):
     )
 
 
-def _basis_change(acq, dbasis):
-    if type(acq.transform) is NUFFT:
-        delta = acq.transform._turned()._turned()
-        delta.basis = dbasis.resolve_conj().resolve_neg()
-        return _Compose([delta, acq.pre_basis], simple=True)
-    delta = Mix(dbasis.T, acq.pre_basis.oshape, axis=1)
-    factors = [delta, acq.pre_basis]
-    if acq.sampling is not None:
-        factors.insert(0, acq.sampling)
-    return _Compose(factors, simple=True)
+class _Direction(NamedTuple):
+    dy: torch.Tensor | None = None
+    dx0: torch.Tensor | None = None
+    dlam: float = 0.0
+    dmaps: torch.Tensor | None = None
+    dmask: torch.Tensor | None = None
+    dweights: torch.Tensor | None = None
+    dbasis: torch.Tensor | None = None
+    dtraj: torch.Tensor | None = None
+
+
+def mixed_response(model, solution, y, x0, first, second, lam, iters, encoding):
+    # Validate the union once at the same detached acquisition. Where both
+    # directions touch a parameter, also check the second against the first.
+    a, b = _Direction(**first), _Direction(**second)
+    shared = {}
+    for key in _Direction._fields:
+        u, v = getattr(a, key), getattr(b, key)
+        if key == "dlam":
+            if (
+                isinstance(v, bool)
+                or not isinstance(v, int | float)
+                or not math.isfinite(v)
+            ):
+                raise ValueError("expected finite real dlam")
+        else:
+            for t in (u, v):
+                if t is not None and not isinstance(t, torch.Tensor):
+                    raise TypeError(f"{key} must be a tensor")
+            if u is not None and v is not None:
+                _check(v, u.shape, u.dtype)
+        shared[key] = v if u is None else u
+    dy = shared.pop("dy")
+    return response(
+        model,
+        solution,
+        y,
+        x0,
+        torch.zeros_like(y) if dy is None else dy,
+        lam,
+        iters,
+        encoding=encoding,
+        pair=(a, b),
+        **shared,
+    )
+
+
+def _factors(d):
+    if d.dmaps is not None:
+        yield "maps", d.dmaps
+    if d.dbasis is not None:
+        yield "basis", d.dbasis
+    if d.dmask is not None or d.dweights is not None:
+        yield "weight", d.dweights if d.dmask is None else d.dmask
+    if d.dtraj is not None:
+        for i, t in enumerate(d.dtraj.unbind(-1)):
+            yield "trajectory", (i, t)
+
+
+def _variation(acq, *directions):
+    """Terms of D E or D² E. Each has a coil operator, transform and
+    optional multipliers on either side. Match each forward with its adjoint.
+    """
+    for factors in itertools.product(*map(_factors, directions)):
+        # Maps, basis and weights are individually linear. Two trajectory
+        # derivatives instead give two ramps, even along the same axis.
+        terms = {k: v for k, v in factors if k != "trajectory"}
+        ramps = tuple(v for k, v in factors if k == "trajectory")
+        if len(terms) + len(ramps) != len(factors):
+            continue
+        op = acq.unmasked if "weight" in terms else acq.encoding
+        if "maps" in terms or "basis" in terms:
+            parts = op._factors()
+            if "maps" in terms:
+                parts[-1] = Coils(terms["maps"], op.ishape, storage=torch.complex64)
+            if "basis" in terms:
+                basis = terms["basis"]
+                if type(parts[0]) is NUFFT:
+                    delta = parts[0]._turned()._turned()
+                    delta.basis = basis.resolve_conj().resolve_neg()
+                    parts[0] = delta
+                else:
+                    # Optional sampling precedes Mix @ FFT @ Coils.
+                    parts[-3] = Mix(basis.T, parts[-3].ishape, axis=1)
+            op = _Compose(parts, simple=True)
+        before = tuple(acq.transform._ramp(i) for i, _ in ramps)
+        after = tuple(t for _, t in ramps)
+        if "weight" in terms:
+            after += (terms["weight"],)
+        yield op, before, after
+
+
+def _change(terms, x, *, adjoint=False):
+    result = 0
+    for op, before, after in terms:
+        value = x
+        if adjoint:
+            for t in after:
+                value = value * t.conj()
+            value = _apply(op.H, value)
+            for t in before:
+                value = value * t.conj()
+        else:
+            for t in before:
+                value = value * t
+            value = _apply(op, value)
+            for t in after:
+                value = value * t
+        result = result + value
+    return result
 
 
 def _basis_pullback(acq, jv, error, signal, data):
@@ -311,6 +413,7 @@ def response(
     traj_cotangent=False,
     dx0=None,
     dlam=0.0,
+    pair=None,
 ):
     if isinstance(iters, bool) or not isinstance(iters, int) or iters < 1:
         raise ValueError("iters must be a positive integer")
@@ -364,6 +467,7 @@ def response(
         raise ValueError(
             "acquisition sensitivity requires Cartesian SENSE or non-Cartesian SENSE"
         )
+    acq = None
     shape, back, norm = mixed.oshape, None, _voxel_norm
     if encoding is not None:
         if not isinstance(encoding, LinearOperator):
@@ -408,7 +512,7 @@ def response(
     _check(y, shape, torch.complex64)
     target = x if adjoint else y
     _check(direction, target.shape, target.dtype)
-    if vary_encoding:
+    if vary_encoding or pair is not None:
         signal = formula.signal(x)
         error = _apply(encoding, signal) - y
         residual = _apply(back, error)
@@ -497,36 +601,58 @@ def response(
             result += (traj,)
         return result
 
-    if dmaps is not None:
-        change = dmaps[:, None]
-        direction = direction - _apply(transform, change * signal)
-    dw = dmask if dweights is None else dweights
-    if dw is not None:
-        direction = direction - dw * _apply(unmasked, signal)
-    if dbasis is not None:
-        change_basis = _basis_change(acq, dbasis)
-        direction = direction - _apply(change_basis, signal)
-    if dtraj is not None:
-        for d, delta in enumerate(dtraj.unbind(-1)):
-            direction = direction - delta * _apply(
-                encoding, transform._ramp(d) * signal
-            )
-    pulled = _apply(back, direction)
-    # Also vary the adjoint acting on the nonzero data residual.
-    if dmaps is not None:
-        pulled = pulled - (change.conj() * _apply(transform.H, error)).sum(0)
-    if dw is not None:
-        pulled = pulled - _apply(unmasked.H, dw.conj() * error)
-    if dbasis is not None:
-        pulled = pulled - _apply(change_basis.H, error)
-    if dtraj is not None:
-        for d, delta in enumerate(dtraj.unbind(-1)):
-            pulled -= transform._ramp(d).conj() * _apply(back, delta * error)
-    if vary_encoding:
-        del signal, error
-    rhs = formula.adjoint(x, pulled) - dlam * (x - x0)
-    if dx0 is not None:
-        rhs += lam * dx0
+    def tangent_rhs(d, terms):
+        dy = d.dy if d.dy is not None else torch.zeros_like(y)
+        if terms:
+            dy = dy - _change(terms, signal)
+        pulled = _apply(back, dy)
+        if terms:
+            pulled = pulled - _change(terms, error, adjoint=True)
+        rhs = formula.adjoint(x, pulled) - d.dlam * (x - x0)
+        if d.dx0 is not None:
+            rhs += lam * d.dx0
+        return rhs
+
+    if pair is None:
+        d = _Direction(direction, dx0, dlam, dmaps, dmask, dweights, dbasis, dtraj)
+        rhs = tangent_rhs(d, tuple(_variation(acq, d)) if vary_encoding else ())
+        signal = error = None
+        return _solve(hessian, rhs, iters, tol, norm)
+
+    # Differentiate g = J* r + lam (x - x0), r = E* (E F - y).
+    # All terms involving the unknown mixed response belong to H on
+    # the left. The two first responses are fixed in the right hand side.
+    a, b = pair
+    da = tuple(_variation(acq, a))
+    db = tuple(_variation(acq, b))
+    dab = tuple(_variation(acq, a, b))
+    u = _solve(hessian, tangent_rhs(a, da), iters, tol, norm)
+    v = _solve(hessian, tangent_rhs(b, db), iters, tol, norm)
+    su, sv = formula.product(x, u), formula.product(x, v)
+    ea = _apply(encoding, su) + _change(da, signal)
+    eb = _apply(encoding, sv) + _change(db, signal)
+    if a.dy is not None:
+        ea -= a.dy
+    if b.dy is not None:
+        eb -= b.dy
+    ra = _apply(back, ea) + _change(da, error, adjoint=True)
+    rb = _apply(back, eb) + _change(db, error, adjoint=True)
+    third = _formula.mixed_directional(model.model, x, u, v)
+    eab = torch.zeros_like(y) if third is None else _apply(encoding, third.signal(x))
+    eab += _change(da, sv) + _change(db, su) + _change(dab, signal)
+    rab = _apply(back, eab) + _change(dab, error, adjoint=True)
+    rab += _change(da, eb, adjoint=True) + _change(db, ea, adjoint=True)
+    rhs = -formula.adjoint(x, rab)
+    if third is not None:
+        rhs -= third.adjoint(x, residual)
+    del su, sv, ea, eb, eab, rab, da, db, dab
+    signal = error = None
+    bound.copy_(u)
+    rhs -= mixed.formula.adjoint(x, rb)
+    bound.copy_(v)
+    rhs -= mixed.formula.adjoint(x, ra)
+    rhs -= a.dlam * (v if b.dx0 is None else v - b.dx0)
+    rhs -= b.dlam * (u if a.dx0 is None else u - a.dx0)
     return _solve(hessian, rhs, iters, tol, norm)
 
 

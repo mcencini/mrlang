@@ -266,6 +266,36 @@ class SignalModel(NonlinearOperator):
         )
 
     @torch.no_grad()
+    def stationary_mixed(
+        self,
+        y: torch.Tensor,
+        x0: torch.Tensor,
+        first: dict,
+        second: dict,
+        *,
+        solution: torch.Tensor,
+        lam: float,
+        encoding: LinearOperator | None = None,
+        iters: int = 50,
+    ) -> torch.Tensor:
+        """Mixed second response of the stationary point along two straight lines.
+
+        Each direction is a dictionary of the tangent arguments of
+        stationary_jvp (dy, dx0, dlam, dmaps, dmask, dweights, dbasis,
+        dtraj). Omitted directions are zero. Include a direction for each
+        trainable sampling weight and basis in at least one dictionary.
+
+        Uses the same stationarity and curvature checks and three checked
+        Hessian solves. Requires a smooth CPU equation that also admits a
+        third derivative. The explicit product is detached.
+        """
+        from ._signal_sensitivity import mixed_response
+
+        return mixed_response(
+            self, solution, y, x0, first, second, lam, iters, encoding
+        )
+
+    @torch.no_grad()
     def stationary_vjp(
         self,
         y: torch.Tensor,
