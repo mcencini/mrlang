@@ -414,7 +414,7 @@ def test_checked_step_budget_and_fallback():
     # Only the reduced matrix and coil maps are new. The binary mask
     # and centered transform phase tables are shared with the reference.
     added = low.matrix.retained_bytes + low.encoding.weights[-1].retained_bytes
-    cap = ref.retained_bytes + added + work + 8 * x.nbytes
+    cap = ref.retained_bytes + added + work + 7 * x.nbytes
     minimum = ref.retained_bytes + ref.workspace_bytes + 6 * x.nbytes
 
     def solve(budget, **opts):
@@ -435,22 +435,26 @@ def test_checked_step_budget_and_fallback():
     assert out.reference_bytes == ref.retained_bytes
     assert out.compact_bytes == added < low.retained_bytes
     assert out.workspace_bytes == work
-    assert out.state_bytes == 8 * x.nbytes
+    assert out.state_bytes == 7 * x.nbytes
     assert out.relative_residual <= 2e-6 < out.compact_residuals[-1]
     # A larger standalone plan can cost less when the original matrix
     # or the original maps stay shared. Test every boundary and its neighbor.
-    assert (cap, minimum) == (9660, 7560)
+    assert (cap, minimum) == (9180, 7560)
     for budget, total, extra in (
-        (9659, 9480, 960),
-        (9480, 9480, 960),
-        (9479, 8700, 180),
-        (8700, 8700, 180),
+        (9179, 8700, 1140),
+        (8700, 8700, 1140),
+        (8699, 8520, 960),
+        (8520, 8520, 960),
+        (8519, 8220, 180),
+        (8220, 8220, 180),
+        (8219, 7740, 180),
+        (7740, 7740, 180),
     ):
         fit = solve(budget, tol=2e-5)
         assert fit.total_bytes == total <= budget
         assert fit.compact_bytes == extra
         assert fit.relative_residual == fit.compact_residuals[-1] <= 2e-5
-    for budget in (8699, minimum):
+    for budget in (7739, minimum):
         full = solve(budget, tol=2e-6)
         assert not full.compact_residuals
         assert full.total_bytes == minimum
@@ -518,7 +522,7 @@ def test_checked_step_reserves_larger_reference_workspace(monkeypatch):
     monkeypatch.setattr(precision, "_bind", larger_reference)
     mixed = mr.jacobian_step(model, x, dy, **opts)
     assert mixed.compact_bytes
-    cap = mixed.total_bytes - 1
+    cap = mixed.total_bytes - x.nbytes - 1
     out = mr.jacobian_step(model, x, dy, max_bytes=cap, **opts)
     assert out.total_bytes <= cap
     assert 0 < out.compact_bytes < mixed.compact_bytes
@@ -577,3 +581,70 @@ def test_shared_snapshot_storage(limit):
     maps.zero_()
     assert torch.equal(before[0], ref.normal(dx))
     assert torch.equal(before[1], compact.normal(dx))
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_correction_consumes_residual_and_replays_rhs(monkeypatch, fallback):
+    import weakref
+
+    from mrlang import _jacobian_precision as precision
+    from mrlang import _native
+
+    if fallback:
+        monkeypatch.setattr(_native, "library", lambda *args: None)
+    elif _runtime.solver_library("cpu") is None:
+        pytest.skip("needs native CPU solves")
+    model, _, x, _, dy, encoding, maps = acquisition()
+    saved = [t.clone() for t in (x, dy, maps)]
+    original = precision.JacobianPlan.vjp
+    correct = precision._correction
+    targets = []
+    checks = []
+
+    def vjp(self, data):
+        out = original(self, data)
+        targets.append(weakref.ref(out))
+        return out
+
+    def consumed(normal, residual, **settings):
+        checks.append(targets[-1]() is None)
+        before = residual.clone()
+        delta = correct(normal, residual, **settings)
+        assert not torch.equal(before, residual)
+        assert residual.data_ptr() != delta.data_ptr()
+        return delta
+
+    monkeypatch.setattr(precision.JacobianPlan, "vjp", vjp)
+    monkeypatch.setattr(precision, "_correction", consumed)
+    for tol in (2e-5, 2e-6):
+        # The second tolerance also forces a fresh reference CG after replay.
+        how = dict(encoding=encoding, lam=1.0, max_error=0.04, tol=tol)
+        targets.clear()
+        checks.clear()
+        normal = mr.jacobian_step(model, x, dy, **how)
+        assert checks == [False] and len(targets) == 1
+        tight = mr.jacobian_step(model, x, dy, max_bytes=8700, **how)
+        assert checks == [False, True] and len(targets) == 3
+        assert tight.state_bytes == 6 * x.nbytes
+        assert normal.total_bytes - tight.total_bytes == x.nbytes
+        assert torch.equal(tight.step, normal.step)
+        assert tight.compact_residuals == normal.compact_residuals
+        assert tight.relative_residual == normal.relative_residual <= tol
+        assert (tight.compact_residuals[-1] > tol) == (tol == 2e-6)
+        for t, before in zip((x, dy, maps), saved, strict=True):
+            assert torch.equal(t, before)
+
+
+def test_correction_refuses_borrowed_or_incompatible_buffers():
+    from mrlang import _loops, _solvers
+
+    y = torch.ones((2, 3), dtype=torch.complex64)
+    for solve in (_loops.cg, _solvers._cg_in_python):
+        for rhs in (y[:1], y.mT, y.conj(), y.clone().requires_grad_(), y.cdouble()):
+            with pytest.raises(ValueError, match="private contiguous"):
+                solve(None, rhs, 1, None, 2, 1e-4, 1, consume=True)
+        with pytest.raises(ValueError, match="private contiguous"):
+            solve(None, y, 1, y, 2, 1e-4, 1, consume=True)
+    with pytest.raises(ValueError, match="private contiguous"):
+        _loops.cg(None, y, 1, None, 2, 1e-4, 1, apart=1, consume=True)
+    assert torch.equal(y, torch.ones_like(y))

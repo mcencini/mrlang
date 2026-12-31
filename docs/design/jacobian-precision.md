@@ -256,12 +256,27 @@ They share identical private coefficient copies and FFT phase tables.
 views by the base address of their live storage. If a candidate exceeds
 the joint budget, the search continues. A larger standalone candidate
 can share more storage with the reference.
+
+### Reusing the correction residual
+
 The reference solve reserves six parameter vectors for b, the four
-CG vectors and a temporary normal result. Mixed execution reserves two
-more for the accumulated step and the original residual. This includes
-the returned step. As with `plan_jacobian`, the budget excludes caller
-inputs, setup (including linearization and candidate construction),
-allocator overhead and library internals. It bounds accounted execution
+CG vectors and a temporary normal result. This includes the returned
+step. The first compact solve uses the same layout. Its result becomes
+the accumulated step. The second compact solve takes ownership of the
+freshly recomputed residual as its CG residual. Both the native CPU
+loop and the Python fallback overwrite that private array. Public
+`cg` still copies its right side.
+
+Keeping b for the second solve costs seven vectors in total. When
+only six fit, the solver releases b before correcting and recomputes
+it with one additional reference VJP for the final check and any retry.
+The linearization and data must stay fixed throughout. If neither
+layout fits, the planner tries another coefficient assignment and
+finally the reference alone.
+
+As with `plan_jacobian`, the budget excludes caller inputs, setup
+(including linearization and candidate construction), allocator
+overhead and library internals. It bounds accounted execution
 tensors, with no claim about process RSS.
 
 In the 3 × 5 example with λ = 1, `max_error=0.04` and `tol=2e-5`,
@@ -270,15 +285,18 @@ update differs from the manual experiment because it uses the original
 right side. At revision a9688ff2 the mixed solve used 10,860 bytes.
 Releasing the encoded data earlier cuts workspace from 2,880 to 2,040
 bytes. Sharing the mask and phase tables saves another 360 bytes. The
-reference still uses 2,640 bytes for coefficients. The mixed solve uses
-3,840 bytes for vectors.
+reference still uses 2,640 bytes for coefficients. The correction
+now reserves 3,360 bytes for vectors with b retained or 2,880 bytes
+when recomputing it. At b2e688ec the same mixed solve used 3,840 bytes
+for vectors.
 
 | Byte cap | Additional compact coefficients | Total bytes | Relative residual |
 |---:|---|---:|---:|
-| 9,660 | Matrix and coil maps (1,140 bytes) | 9,660 | 1.26e-5 |
-| 9,480 | Matrix (960 bytes) | 9,480 | 4.35e-6 |
-| 8,700 | Coil maps (180 bytes) | 8,700 | 7.37e-6 |
-| 8,699 | None, reference alone | 7,560 | 1.35e-6 |
+| 9,180 | Matrix and coil maps (1,140 bytes) | 9,180 | 1.26e-5 |
+| 8,700 | Matrix and coil maps (1,140 bytes) | 8,700 | 1.26e-5 |
+| 8,520 | Matrix (960 bytes) | 8,520 | 4.35e-6 |
+| 7,740 | Coil maps (180 bytes) | 7,740 | 7.37e-6 |
+| 7,739 | None, reference alone | 7,560 | 1.35e-6 |
 
 The reference path previously used 8,400 bytes. A cap below 7,560 bytes
 raises `MemoryError` on this fixture. The mixed path still spends more
@@ -294,14 +312,17 @@ complex128 centered FFTs and real projection for the rate and field.
 The independent check runs after the solve and its tensors are excluded
 from the execution budget.
 
-| Grid | Coefficient error limit | Bytes at a9688ff2 | Bytes at 89218913 | Independent residual |
-|---|---:|---:|---:|---:|
-| 64 × 64 | 0 | 3,407,872 | 2,916,352 | 3.34e-7 |
-| 64 × 64 | 0.04 | 4,128,768 | 3,571,712 | 2.63e-6 |
-| 128 × 128 | 0 | 13,631,488 | 11,665,408 | 3.72e-7 |
-| 128 × 128 | 0.04 | 16,515,072 | 14,286,848 | 2.56e-6 |
+| Grid | Coefficient error limit | Bytes at b2e688ec | Default bytes | Six-vector bytes | Independent residual |
+|---|---:|---:|---:|---:|---:|
+| 64 × 64 | 0 | 2,916,352 | 2,916,352 | 2,916,352 | 3.34e-7 |
+| 64 × 64 | 0.04 | 3,571,712 | 3,473,408 | 3,375,104 | 2.63e-6 |
+| 128 × 128 | 0 | 11,665,408 | 11,665,408 | 11,665,408 | 3.72e-7 |
+| 128 × 128 | 0.04 | 14,286,848 | 13,893,632 | 13,500,416 | 2.56e-6 |
 
-The mixed path passed the original-equation check on its second compact
-update in both sizes. All four independent residuals matched across
-revisions. Mixed execution saved 13.5% relative to its previous budget.
-It still used 2.5 MiB more than the reference at 128 × 128.
+For the six-vector check, pass the corresponding byte count as
+`max_bytes` to `jacobian_step`. Both mixed solves passed the
+original-equation check on their second compact update. The two
+layouts returned bitwise identical steps at both sizes. At 128 × 128,
+keeping both compact coefficients now costs 2.125 MiB above reference
+by default or 1.75 MiB above reference with recomputation.
+A smaller cap of 11.375 MiB admits compact coil maps alone.

@@ -581,12 +581,27 @@ def _to(x: torch.Tensor | None, device) -> torch.Tensor | None:
 
 
 def _cg_in_python(
-    normal, b, lam, x0, iters, tol, check, precond=None, drop=0.0, noise=0.0
+    normal,
+    b,
+    lam,
+    x0,
+    iters,
+    tol,
+    check,
+    precond=None,
+    drop=0.0,
+    noise=0.0,
+    *,
+    consume=False,
 ):
     """The same loop in PyTorch: for devices without the native module."""
+    if consume:
+        _loops._check_donation(b, x0, precond, b.device, 0)
     if x0 is None:
         x = torch.zeros_like(b)
-        r = b.clone()
+        # A private correction can donate b. The stopping threshold
+        # below reads its original norm before the first update.
+        r = b if consume else b.clone()
     else:
         x = x0.clone()
         r = b - normal(x)

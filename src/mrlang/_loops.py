@@ -101,6 +101,26 @@ def launched(_name: str, pool: Pool, loop: Loop) -> int:
     return loop.list.done()
 
 
+def _check_donation(b, x0, precond, device, apart):
+    # The caller transfers exclusive ownership of a fresh correction
+    # residual. Storage layout checks alone cannot prove exclusivity.
+    if (
+        x0 is not None
+        or precond is not None
+        or apart
+        or b.device.type != "cpu"
+        or device != b.device
+        or b.dtype != torch.complex64
+        or not b.is_contiguous()
+        or b._base is not None
+        or b.untyped_storage().nbytes() != b.nbytes
+        or b.requires_grad
+        or b.is_conj()
+        or b.is_neg()
+    ):
+        raise ValueError("need a private contiguous CPU correction residual")
+
+
 def cg(
     normal,
     b,
@@ -114,6 +134,8 @@ def cg(
     apart=0,
     launch=launched,
     noise=0.0,
+    *,
+    consume=False,
 ) -> torch.Tensor:
     """See ``_solvers.cg``.  Holds x, r, p and q; a preconditioner writes
     into q, which nobody reads between two products.
@@ -124,8 +146,12 @@ def cg(
     front to back.  bartorch has all four on one side (``CG(device=)``,
     src/bartorch/optim/_linear.py; mri2qmap-bartorch's ``--cg host``)."""
     device, started = b.device if device is None else device, x0 is not None
-    x, r, p, q = (_native._room(b, device, apart=i < apart) for i in range(4))
-    r.copy_(b.detach())
+    if consume:
+        _check_donation(b, x0, precond, device, apart)
+        x, r, p, q = (b if i == 1 else _native._room(b, device) for i in range(4))
+    else:
+        x, r, p, q = (_native._room(b, device, apart=i < apart) for i in range(4))
+        r.copy_(b.detach())
     x = x.copy_(x0) if started else x
     pool = Pool([x, r, p, q], device)
     program = _native._program(normal, pool)
