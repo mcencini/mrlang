@@ -114,6 +114,7 @@ from ._solvers import admm, cg, fista, max_eig, soft_threshold, solver_plan
 from ._stencil import build_stencils, use_stencils
 from ._stencil_operators import as_stencil
 from ._stencil_plan import plan_stencil_steps
+from ._stencil_stages import StencilStage, plan_stencil_stages
 from ._stencil_steps import stencil_steps
 from ._stream import memory, pin, release, reserve
 from ._tiled_mix import plan_tiled_mix
@@ -210,6 +211,8 @@ __all__ = [
     "stencil_steps",
     "as_stencil",
     "plan_stencil_steps",
+    "StencilStage",
+    "plan_stencil_stages",
     "LeastSquares",
     "PeriodicPoisson",
     "ScreenedPoisson",
