@@ -95,8 +95,7 @@ static int sort(cufinufftf_plan plan, const Handle &h, float *room, void *stream
     last_error = "the samples could not be sorted";
     return 2;
   }
-  mrlang_sense_trim(plan);
-  return 0;
+  return mrlang_sense_settle(plan, room, stream, last_error) ? 2 : 0;
 }
 
 __attribute__((visibility("default")))

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import math
 import weakref
@@ -757,76 +758,86 @@ def _normal_solve(
     cg_gram=None,
 ):
     lam = damp**2
-    with _stream.reserve(b, size / b.nbytes):
-        b = b.resolve_conj().resolve_neg().contiguous()
-        stats = (ctypes.c_double * 5)()
-        rhs = _measure(a, b, damp, stats)  # its own array: CG overwrites it
+    # The right side is there all the time, the rest of ``size`` in the measures.  CG on
+    # a card runs between them and counts its own arrays: were theirs taken off a budget
+    # as well, it would solve for one place of the volume at a time.
+    image = math.prod(a.ishape) * b.element_size()
+    more = partial(_stream.reserve, b, max(size - image, 0) / b.nbytes)
+    counts = method == "cg" and cg_gram is None and _mix_solve._on_card(b.device)
+    with _stream.reserve(b, image / b.nbytes):
+        with more():
+            b = b.resolve_conj().resolve_neg().contiguous()
+            stats = (ctypes.c_double * 5)()
+            rhs = _measure(a, b, damp, stats)  # its own array: CG overwrites it
         initial = stats[2]
         steps = 0
-        if not initial:
-            x = torch.zeros_like(rhs)
-            reason = "stationary zero start"
-        elif isinstance(reduction, _Aliases):
-            x = reduction.solve(b, rhs, lam, tol, dual, tile=alias_tile, single=single)
-            reason = f"independent SENSE alias groups of {reduction.count}"
-            if reduction.gain is not None:
-                reason += " with sample weights"
-            if any(reduction.offsets):
-                reason += " with phase correction"
-            if dual:
+        with contextlib.nullcontext() if counts else more():
+            if not initial:
+                x = torch.zeros_like(rhs)
+                reason = "stationary zero start"
+            elif isinstance(reduction, _Aliases):
+                how = {"tile": alias_tile, "single": single}
+                x = reduction.solve(b, rhs, lam, tol, dual, **how)
+                reason = f"independent SENSE alias groups of {reduction.count}"
+                if reduction.gain is not None:
+                    reason += " with sample weights"
+                if any(reduction.offsets):
+                    reason += " with phase correction"
+                if dual:
+                    reason += " on the data side"
+            elif isinstance(reduction, _MixReduction):
+                # Keep the adjoint product inside the complex128 tile on either
+                # side of the solve. The native rhs above sets the stopping scale.
+                local, output_fft, input_fft = reduction
+                packed = type(local) is Mix and local.packed
+                if packed:
+                    local = _expand_packed(local)
+                data = output_fft.H(b) if output_fft is not None else b
+                x = _mix_solve.shifted(
+                    local,
+                    data,
+                    lam=lam,
+                    tol=tol,
+                    project="solution" if dual else "rhs",
+                    tile=alias_tile,
+                    single=single,
+                )
+                del data
+                reason = (
+                    "independent packed Hermitian Mix blocks"
+                    if packed
+                    else "independent dense Mix blocks"
+                )
+                if dual:
+                    reason += " on the data side"
+                if input_fft is not None:
+                    x = input_fft.H(x)
+                    reason += " in Fourier coordinates"
+                if output_fft is not None:
+                    reason += " after undoing the output FFT"
+            elif dual and method == "cg":
+                # Keep the recurrence on the smaller side of a wide encoding.
+                # Use A.H (A A.H + lam I)^-1 b and check the original system.
+                # Release the large stopping-scale vector before allocating CG.
+                rhs = b.clone(memory_format=torch.contiguous_format)
+                y, steps = _cg(a.H, rhs, lam, tol, iters, check)
+                x = a.H(y)
+                del y
+            elif dual:
+                y, _, reason = _shifted._direct(a.H, b, lam, tol, *reduction)
+                x = a.H(y)
+                del y
                 reason += " on the data side"
-        elif isinstance(reduction, _MixReduction):
-            # Keep the adjoint product inside the complex128 tile on either
-            # side of the solve. The native rhs above sets the stopping scale.
-            local, output_fft, input_fft = reduction
-            packed = type(local) is Mix and local.packed
-            if packed:
-                local = _expand_packed(local)
-            data = output_fft.H(b) if output_fft is not None else b
-            x = _mix_solve.shifted(
-                local,
-                data,
-                lam=lam,
-                tol=tol,
-                project="solution" if dual else "rhs",
-                tile=alias_tile,
-                single=single,
-            )
-            del data
-            reason = (
-                "independent packed Hermitian Mix blocks"
-                if packed
-                else "independent dense Mix blocks"
-            )
-            if dual:
-                reason += " on the data side"
-            if input_fft is not None:
-                x = input_fft.H(x)
-                reason += " in Fourier coordinates"
-            if output_fft is not None:
-                reason += " after undoing the output FFT"
-        elif dual and method == "cg":
-            # Keep the recurrence on the smaller side of a wide encoding.
-            # Use A.H (A A.H + lam I)^-1 b and check the original system.
-            # Release the large stopping-scale vector before allocating CG.
-            rhs = b.clone(memory_format=torch.contiguous_format)
-            y, steps = _cg(a.H, rhs, lam, tol, iters, check)
-            x = a.H(y)
-            del y
-        elif dual:
-            y, _, reason = _shifted._direct(a.H, b, lam, tol, *reduction)
-            x = a.H(y)
-            del y
-            reason += " on the data side"
-        elif reduction is not None:
-            x, _, reason = _shifted._direct(a, rhs, lam, tol, *reduction)
-        elif cg_gram is not None:
-            x, steps = _cg_normal(cg_gram, rhs, lam, tol, iters, check)
-        else:
-            x, steps = _cg(a, rhs, lam, tol, iters, check)
+            elif reduction is not None:
+                x, _, reason = _shifted._direct(a, rhs, lam, tol, *reduction)
+            elif cg_gram is not None:
+                x, steps = _cg_normal(cg_gram, rhs, lam, tol, iters, check)
+            else:
+                x, steps = _cg(a, rhs, lam, tol, iters, check)
         del rhs
         x = x.contiguous()
-        _measure(a, b, damp, stats, x)
+        with more():
+            _measure(a, b, damp, stats, x)
         residual, normal = stats[:2]
     return LeastSquaresResult(
         x,

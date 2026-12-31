@@ -50,6 +50,52 @@ def test_a_product_is_cut_where_the_least_lies_between():
         cuts([1], [(0, 3)])
 
 
+def test_a_matrix_at_an_end_is_a_stage_of_its_own():
+    """Its stage ends at the narrowest place before the widest, on both sides."""
+
+    def stages(between, mixes):
+        return list(_call.extension().stages(between, mixes))
+
+    # Real part, equations, coils, transforms there and back, and the adjoints.
+    there, back = (3, 12, 96, 96), (96, 96, 12, 3)
+    assert stages((*there, *back), (0, 1, 0, 0, 0, 0, 0, 1, 0)) == [2, 7]
+    assert stages(there, (0, 1, 0, 0, 0)) == [2]
+    assert stages((2, 12, 5, 96), (1, 1, 0, 0, 0)) == [3]
+    # In the middle, at the widest place, or with nothing to gain: none.
+    assert stages((8, 96, 96, 8), (0, 0, 1, 0, 0)) == []
+    assert stages((96, 96, 8), (1, 0, 0, 0)) == [] == stages((), (1,))
+
+
+@pytest.mark.parametrize("listed", [False, True])
+@pytest.mark.parametrize("spatial", [(24, 20), (6, 10, 8)])
+def test_a_signal_model_leaves_the_coils_to_themselves(spatial, listed, monkeypatch):
+    """The equations of 7 echoes before and behind the encoding: the same numbers with
+    and without a kernel listed for the whole, and stages that hold the echoes alone."""
+    g, axes = torch.Generator().manual_seed(4), tuple(range(2, 2 + len(spatial)))
+
+    def cplx(*shape):
+        return torch.randn(*shape, dtype=torch.complex64, generator=g)
+
+    R = mr.RealPart((3, *spatial), 2, cplx(*spatial))
+    J = mr.Mix(torch.randn(7, 3, *spatial, generator=g), (3, *spatial), axis=0) @ R
+    C = mr.Coils(cplx(5, 1, *spatial), (7, *spatial))
+    F = mr.FFT(C.oshape, axes=axes, centred=True)
+    E = mr.Sampling(torch.rand(7, *spatial, generator=g), C.oshape) @ F @ C
+    for op in (E @ J, J.H @ E.H, J.H @ E.N @ J):
+        x = cplx(*op.ishape)
+        want = x
+        for f in reversed(op._factors()):
+            want = f(want)
+        with monkeypatch.context() as patch:
+            if not listed:
+                patch.setattr(_apply, "_there", lambda *a, **k: False)
+            got = op(x)
+        assert torch.allclose(got, want, atol=2e-5 * float(want.abs().max()))
+        if op.ishape == op.oshape:
+            parts = _apply.at_waists(op, CPU, torch.complex64)
+            assert len(parts) == 3
+
+
 def test_a_product_is_cut_at_its_waists_whatever_kernels_there_are():
     def waists(*between):
         return list(_call.extension().waists(between, 1))

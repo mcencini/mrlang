@@ -89,7 +89,12 @@ class NonlinearOperator:
         return self._solver_linearization(x, None)
 
     def _solver_linearization(self, x: torch.Tensor, J: LinearOperator | None):
-        return self._approximate(x, J) if halves() else self._relinearize(x, J)
+        y, new = self._approximate(x, J) if halves() else self._relinearize(x, J)
+        if new is not J and isinstance(new, LinearOperator):
+            for f in new._factors():  # where the next one may be written
+                if type(f) is Mix:
+                    f._refilled = True
+        return y, new
 
     def _approximate(self, x: torch.Tensor, J: LinearOperator | None):
         """``_relinearize`` for a solver's steps, where an operator may round

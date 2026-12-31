@@ -23,7 +23,7 @@ from collections.abc import Callable, Sequence
 
 import torch
 
-from . import _apply, _coils, _layout, _native, _rewrite, _stream
+from . import _apply, _coils, _composed, _lattice, _layout, _native, _rewrite, _stream
 from ._algebra import _Block, scaled
 from ._autograd import live
 from ._call import extension
@@ -62,6 +62,9 @@ class Separate:
         self.axes: tuple[int, ...] = ()
         #: Whether an operator of ``one`` has weights of its own, in a copy.
         self.copies = False
+        #: Makes one operator for so many items that serves them all in turn, by its
+        #: ``at(first)``, where ``one`` does not (``by_passes``).
+        self.few: Callable | None = None
 
     def apart(self, rest: tuple[int, ...]) -> None:
         """Images with the axes ``rest`` behind the items, which the operator may have
@@ -106,6 +109,28 @@ def separate(normal: LinearOperator) -> Separate | None:
     if "_separate" not in kept:
         kept["_separate"] = _separate(normal)
     return kept["_separate"]
+
+
+def by_passes(normal: LinearOperator, device, seen: set[int]) -> Separate | None:
+    """The places along an axis of the image that no factor of ``normal`` and nothing
+    else looks along (``seen``), by a rule of the factors alone (runtime/common/cut.h):
+    whatever kind of product it is, where the general passes take it."""
+    if live(normal) or normal.ishape != normal.oshape:
+        return None
+    op = _lattice.stand_in(normal, device)
+    passes = _composed.chosen(op, device, torch.complex64)
+    if passes is None or op.ishape != normal.ishape:
+        return None
+    view = torch.empty(normal.ishape, device="meta")
+    for axis, count in enumerate(normal.ishape):
+        if count < 2 or axis in seen or _composed.few(passes, axis, 1) is None:
+            continue
+        at = _composed.few(passes, axis, 1).axis
+        found = Separate(view.movedim(axis, 0), None, at, view.dim())
+        found.whole, found.axes = True, (axis,)
+        found.few = lambda size, axis=axis: _composed.few(passes, axis, size)
+        return found
+    return None
 
 
 class Apart:
@@ -497,6 +522,8 @@ class Items:
         self.lock = threading.Lock()  # one solve at a time has the vectors
         flat = _lying(found, size)
         self.flat = types.SimpleNamespace(**flat, fill=lambda *_: None)
+        #: One operator for all parts, told which they are.
+        self.few = found.few and found.few(size)
 
     def vectors(self) -> list[torch.Tensor]:
         """The vectors of a linear solve, the same for all: x and r, and p and q
@@ -515,7 +542,7 @@ class Items:
         pattern, or the matrices) is copied in when an item's turn comes."""
         from . import _places
 
-        if self.size > 1:
+        if self.size > 1 or self.few is not None:
             return None
         # Along an axis that every item is alike along: a frame without samples is
         # alike along all, and the first frame's need not be the next one's.
@@ -547,7 +574,9 @@ class Items:
         self.places.between.copy_(between)
 
     def at(self, first: int) -> LinearOperator:
-        """The operator of the items from ``first`` on."""
+        """The operator of the items from ``first`` on, until the next are asked for."""
+        if self.few is not None:
+            return self.few.at(first)
         return self.found.one(first, 0 if self.size == 1 else self.size)
 
     def starts(self) -> list[int]:
@@ -621,6 +650,15 @@ def _lying(found: Separate, size: int) -> dict | None:
     return {"image": (found.count, *image), "far": far, "near": near}
 
 
+def _seen(priors: Sequence, terms: Sequence[Gradient], rank: int) -> set[int] | None:
+    """The axes of the image that priors and finite differences look along; None: not
+    known."""
+    from ._places import _axes
+
+    each = [*map(_axes, priors), *(g.axes for g in terms)]
+    return None if None in each else {a % rank for axes in each for a in axes}
+
+
 def plan(
     normal,
     priors: Sequence,
@@ -633,7 +671,12 @@ def plan(
     """How to solve for one item after another, or None; see ``_places.plan``."""
     from . import _places
 
+    device = _stream._device(device)
     found = separate(normal)
+    # Not timed on a card yet: there only where places are asked for.
+    if found is None and (device.type == "cpu" or _places._asked() > 0):
+        seen = _seen(priors, terms, b.dim())
+        found = None if seen is None else by_passes(normal, device, seen)
     if found is None:
         return None
     if priors or terms:  # they know the image's axes, and those it has left
@@ -647,7 +690,6 @@ def plan(
         return None
     if any(a in found.axes for g in terms for a in g.axes):
         return None
-    device = _stream._device(device)
     solve = device.type == "cuda", torch.get_num_threads(), applications
     size = extension().items(
         *(found.count, math.prod(found.inner), found.whole),
@@ -687,6 +729,7 @@ class Turns:
             self.first = self.program.struct()
 
     def _at(self, first: int):
+        first = 0 if self.items.few is not None else first
         if first not in self._made:
             if self.items.found.copies:  # of one part at a time
                 self._made.clear()
@@ -708,6 +751,9 @@ class Turns:
             self.items.turn(first)
             return
         program = self._at(first)
+        if self.items.few is not None:
+            self.items.few.at(first)
+            first = 0
         if first not in self._structs:  # the solver's arrays are all there now
             self._structs[first] = program.struct()
         system.normal = ctypes.pointer(self._structs[first])
