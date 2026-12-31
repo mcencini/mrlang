@@ -4,7 +4,7 @@ from dataclasses import dataclass, replace
 
 import torch
 
-from . import _composed, _formula
+from . import _composed, _formula, _signal_tiles
 from ._autograd import tracked
 from ._linop import LinearOperator, _Adjoint, _once, as_given
 from ._model import SignalModel
@@ -95,6 +95,10 @@ class _Plan:
     variation_weights: tuple
     encoding_retained_bytes: int
     encoding_workspace_bytes: int
+    passes: tuple
+    program_table_bytes: int
+    contrast_buffer_bytes: int
+    streamed: bool
     readout: tuple = ()
     readout_weights: tuple = ()
     readout_retained_bytes: int = 0
@@ -106,7 +110,9 @@ class _Plan:
 
 
 class _Products:
-    def __init__(self, primal, mixed, direction, encoding, variation, chunk, rule):
+    def __init__(
+        self, primal, mixed, direction, encoding, variation, chunk, rule, streamed
+    ):
         self._direction = direction
         self._f, self._df, self._x = primal, mixed.formula, mixed.x
         self.ishape = tuple(self._x.shape)
@@ -125,6 +131,9 @@ class _Products:
         passes = [
             p for p in (self._op, self._back, self._dop, self._other) if p is not None
         ]
+        self._f, self._df, schedule, table_bytes = _signal_tiles.bind(
+            self._f, self._df, self._tiles
+        )
         self.plan = _Plan(
             primal.unknowns,
             n,
@@ -134,12 +143,16 @@ class _Products:
             change.weights if change else (),
             _retained(*passes),
             max((8 * p.work for p in passes), default=0),
+            schedule,
+            table_bytes,
+            8 * self._x[..., 0].numel() * (min(n, chunk) if streamed else n),
+            streamed,
         )
-        # Bind just signal, products and transposes. No MATRIX program.
-        for formula in (self._f, self._df):
-            for first, count in self._tiles:
-                for kind in (_formula.SIGNAL, _formula.PRODUCT, _formula.ADJOINT):
-                    formula.program(kind, first, count)
+
+    def _stream(self):
+        return _signal_tiles._Stream(
+            self._x, self._f, self._df, self._tiles, self.plan.contrasts_per_pass
+        )
 
     def _extend(self, readout, rules):
         from ._signal_readout import _Readout
@@ -235,15 +248,43 @@ class _Products:
         return _finite(v)
 
     @torch.no_grad()
-    def loss(self, target):
-        """Half squared loss, tissue gradient and its total directional change."""
-        residual = self.signal() - _input(target, self.oshape, torch.complex64)
+    def loss(self, target, *, objective=None):
+        """Loss, tissue gradient and its total directional change.
+
+        Defaults to half squared error. A custom objective(y, target)
+        must return a smooth real scalar and support nested torch.func.
+        """
+        target = _input(target, self.oshape, torch.complex64)
+        if objective is not None:
+            if self.plan.streamed:
+                raise ValueError("a custom objective needs the complete signal")
+            if torch.is_inference_mode_enabled():
+                raise ValueError("custom objectives need AD outside inference mode")
+
+            def gradient(y):
+                value, pull = torch.func.vjp(lambda z: objective(z, target), y)
+                if value.is_complex() or value.ndim:
+                    raise ValueError("objective must return a real scalar")
+                return value, pull(torch.ones_like(value))[0]
+
+            (value, g), (_, dg) = torch.func.jvp(
+                gradient, (self.signal(),), (self.directional(),), strict=True
+            )
+            return (
+                _finite(value),
+                self.vjp(g),
+                _finite(self.vjp(dg) + self.mixed_vjp(g)),
+            )
+        if self.plan.streamed:
+            value, g, hvp = self._stream().loss(target)
+            return _finite(value), _finite(g), _finite(hvp)
+        residual = self.signal() - target
         gradient = self.vjp(residual)
         hvp = self.vjp(self.directional()) + self.mixed_vjp(residual)
         return residual.cdouble().abs().square().sum() / 2, gradient, _finite(hvp)
 
     @torch.no_grad()
-    def training_loss(self, target, predict, parameters, tangents):
+    def training_loss(self, target, predict, parameters, tangents, *, objective=None):
         """Pull loss gradient and its variation back to a tissue predictor.
 
         predict(*parameters) must be a pure smooth torch.func program with
@@ -268,7 +309,7 @@ class _Products:
         for actual, bound in ((x, self._x), (dx, self._direction)):
             if not torch.equal(_input(actual, self.ishape, torch.float32), bound):
                 raise ValueError("predictor must match the bound point and direction")
-        value, g, dg = self.loss(target)
+        value, g, dg = self.loss(target, objective=objective)
 
         def pull(*args):
             return torch.func.vjp(predict, *args[:-1])[1](args[-1])
@@ -344,7 +385,11 @@ class _Products:
             _voxel_norm if self._op is None and self._readout is None else _global_norm
         )
 
+        stream = self._stream() if self.plan.streamed else None
+
         def normal(x):
+            if stream is not None:
+                return _finite(stream.contract(self._f, self._f, x)) + lam * x
             return self.vjp(self.jvp(x)) + lam * x
 
         def scaled(x):
@@ -358,7 +403,12 @@ class _Products:
             return z
 
         z = solve(b)
-        rhs = self.mixed_vjp(self.jvp(z)) + self.vjp(self.mixed(z))
+        if stream is not None:
+            rhs = stream.contract(self._df, self._f, z) + stream.contract(
+                self._f, self._df, z
+            )
+        else:
+            rhs = self.mixed_vjp(self.jvp(z)) + self.vjp(self.mixed(z))
         return z, solve(-rhs)
 
 
@@ -374,6 +424,7 @@ def signal_derivatives(
     contrasts=None,
     readout=None,
     mixed_rules=None,
+    max_contrast_bytes=None,
 ):
     """Compile reusable first and mixed CPU products of a smooth SignalModel.
 
@@ -384,6 +435,11 @@ def signal_derivatives(
     uses exact coefficient storage and refuses unsupported equations or
     passes. A manual jvp(p, d) must give the correct smooth directional
     equation, including for custom model derivatives.
+
+    For independent voxels, max_contrast_bytes caps the reusable complex64
+    contrast buffer in half squared loss and normal solves. It excludes
+    inputs, returned arrays, tissue vectors and runtime scratch. Encodings,
+    readouts and custom objectives require complete stacks and reject this cap.
 
     Optional readout composes smooth complex64 TorchFunction stages and
     generated linear operators by sums and chains. Stages without manual
@@ -414,6 +470,21 @@ def signal_derivatives(
         raise TypeError("expected tissue tensor")
     x = _input(x, x.shape, torch.float32)
     direction = _input(direction, x.shape, torch.float32)
+    if max_contrast_bytes is not None:
+        if encoding is not None or readout is not None:
+            raise ValueError("encodings and readouts require a complete signal stack")
+        if (
+            not isinstance(max_contrast_bytes, int)
+            or isinstance(max_contrast_bytes, bool)
+            or max_contrast_bytes < 1
+        ):
+            raise ValueError("max_contrast_bytes must be a positive integer")
+        if x.ndim < 2 or not x.numel():
+            raise ValueError("need a nonempty tissue grid")
+        count = max_contrast_bytes // (8 * x[..., 0].numel())
+        if count < 1:
+            raise MemoryError("contrast buffer cannot hold one complex image")
+        contrasts = min(contrasts or count, count)
     mixed, bound, primal = model._second_order(x, direction, jvp)
     _snapshot((primal, mixed.formula), x.shape[:-1], bound)
     result = _Products(
@@ -424,6 +495,7 @@ def signal_derivatives(
         dencoding,
         contrasts or primal.contrasts,
         "automatic" if jvp is None else "explicit",
+        max_contrast_bytes is not None,
     )
     if readout is not None:
         result._extend(readout, mixed_rules or {})

@@ -60,6 +60,55 @@ equation. Both must describe the same map. Nonsmooth opcodes, unsupported
 traces, missing generated passes and incompatible shapes raise. There is
 no dense or approximate fallback.
 
+## Native program scheduling and storage
+
+The [planner](../../src/mrlang/_signal_tiles.py) binds six native programs
+per interval, covering value, product and transpose of both equations.
+`ops.plan.passes` records their step and register counts, tangent channels,
+input image channels and literal zero status. These channel sets describe
+actual loads in the native program. They can overestimate mathematical
+support. A program is skipped only when the emitted instructions consist
+of positive zero constants and stores of those registers to the requested
+output. Unknown opcodes run normally. The check never infers a structural
+zero from observed tissue, cotangent or direction values. Zero outputs are
+initialized explicitly and accumulated zeros need no update.
+
+The plan keeps the original programs across evictions from the shared
+cache. `program_table_bytes` counts unique inspection copies of instruction
+and port arrays. The runtime keeps its own native programs as well.
+`contrast_buffer_bytes` is the size of one complex64 staging array.
+By default this is a full stack. To share a single smaller array across
+the signal, residual, directional and normal products of independent
+voxels, pass e.g. `max_contrast_bytes=8 * x[..., 0].numel() * 4`. This
+limits the default loss and its training pullback, both checked response
+solves and their residual checks. The lower of the derived tile length and
+the explicit contrast limit wins. The cap excludes inputs, requested full
+outputs, the tissue vectors, comparison and reduction scratch, coefficient
+storage, runtime registers and program metadata. A cap below one image
+fails. Encodings, readouts and custom objectives currently require full
+stacks and reject this cap. The same partition is used for both derivative
+orders and preserves the accumulation order of each transpose. The scalar
+loss uses a sum of squared FP64 norms across tiles, so small reduction
+roundoff differences are possible.
+
+A one-thread CPU development run used 64×64 independent voxels, two
+uniform [0,1] parameters for amplitude and rate, and 48 signal samples of
+a exp(−r t) at t from 0.1 to 1.8. The direction and complex target were
+standard normal, all from a generator seeded with 294. Median time for ten
+warm loss, gradient and curvature calls in a shared environment is
+illustrative. No process memory or device speed is inferred.
+
+| Schedule | One contrast buffer | Table bytes | Warm call |
+|---|---:|---:|---:|
+| Four contrasts per pass, ordinary | 1,572,864 | 48,288 | 37.49 ms |
+| Four contrasts per pass, streamed | 131,072 | 48,288 | 37.91 ms |
+| One contrast per pass, streamed | 32,768 | 74,496 | 70.57 ms |
+
+With the same partition the gradient and curvature were identical and
+the scalar loss changed by 6.3e−10. Changing the partition to one contrast
+changed the maximum absolute gradient and curvature by 1.15e−5 and
+3.06e−5. The 288 passes in the last row exceed the shared cache capacity.
+
 ## Composed readouts and explicit higher rules
 
 Use the optional `readout` for smooth complex64 maps after the acquisition.
@@ -122,6 +171,14 @@ and propagate J and L through all stages by the chain rules above.
 | `variance(noise, probe, dstd=...)` | Linearized variance of the real pairing with the probe and its directional change, including the optional change in tissue standard deviations. |
 | `normal_response(b, lam=...)` | Solution z of (JᵀJ + λ I) z = b and the response with right side −(LᵀJ + JᵀL) z. |
 
+Both loss calls take an optional `objective(y, target)` on the complete
+complex signal. It must be a pure smooth scalar real PyTorch objective
+supporting nested forward-over-reverse products. A strict forward transform
+rejects disconnected outputs, including objectives with a constant gradient.
+The objective controls the data mask and normalization. Keep its captures
+fixed. Only the signal and acquisition vary. The default objective remains
+half squared error.
+
 For training, supply a smooth deterministic PyTorch predictor of x with
 explicit detached parameter and tangent tuples. Its forward value and JVP
 must match the point and direction exactly. Use
@@ -172,7 +229,15 @@ and curvature against double reverse AD. Implicit event location,
 changing topology, arbitrary program partitions, general training graph
 capture, continuous adjoints and accelerators remain outside this scope.
 
+[Schedule tests](../../src/tests/test_signal_tiles.py) check emitted
+sparsity, instruction mutations, execution across cache eviction and
+backing storage reuse in both checked solves and the streamed loss.
+A masked smooth objective on a learned tissue predictor uses changing
+acquisition weights. The tests compare the same plan’s predictor gradient,
+curvature, uncertainty and uncertainty change against double precision
+products and central differences.
+
 ```sh
 export PYTHONPATH=src OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
-python -m pytest -q src/tests/test_{signal_products,signal_curvature,signal_derivative_targets}.py
+python -m pytest -q src/tests/test_{signal_tiles,signal_products,signal_curvature,signal_derivative_targets}.py
 ```
