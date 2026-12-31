@@ -2,7 +2,7 @@
 
 [Issue #294](https://github.com/mcencini/mrlang/issues/294), reviewed
 against b8147966 and the additional [CPU M2 checks](solver-responses.md). **The composed CPU example
-meets the example criterion. M1 through M4 remain open.** See the
+meets M1 and M3 for the supported compositions. M2 device coverage and M4 remain open.** See the
 [inventory](derivative-coverage.md) for individual transform orders and
 refusals. Module paths below are relative to `src/mrlang/` and runtime
 tests to `src/tests/`.
