@@ -212,6 +212,8 @@ def test_invalid_stencil_route(route, reason, by_weights):
 
 
 class Routed(Form):
+    product_terms = False
+
     def written(self):
         self.known = self.double = True
         field, grid = (2, 3, 5), (3, 3, 5)
@@ -222,6 +224,10 @@ class Routed(Form):
             domain, given = weights, field
             by = "by_weights, "
         arg = self.argument(self.noise(given), self.tensor(given))
+        if self.product_terms:
+            factor = self.argument(self.noise(field), self.tensor(field))
+            arg += f" factor {factor} : {self.tensor(field)}"
+            by += "factor_offsets = array<i64: 1, -2, 1, 0, -2, 1>, "
         text = (
             f"mri.stencil {arg} {{{by}offsets = array<i64: 0, 0, -5, 1, 0, -2>, "
             "routes = array<i64: 2, 1, 0, 1, 0, 1, 0, 1, 1>, "
@@ -238,3 +244,36 @@ class Routed(Form):
 
 def test_routed_stencil():
     assert not differences([Routed(i) for i in range(12)], _levels()[-1])
+
+
+class Products(Routed):
+    product_terms = True
+
+
+def test_stencil_products():
+    assert not differences([Products(i) for i in range(12)], _levels()[-1])
+
+
+@pytest.mark.parametrize(
+    "factor, shifts, reason",
+    [
+        ("", ", factor_offsets = array<i64: 0>", "together"),
+        ("5xf32", "", "together"),
+        ("4xf32", ", factor_offsets = array<i64: 0>", "field type"),
+        ("5xf64", ", factor_offsets = array<i64: 0>", "field type"),
+        ("5xf32", ", factor_offsets = array<i64: 0, 0>", "one offset"),
+    ],
+)
+def test_invalid_product_stencil(factor, shifts, reason):
+    given = f", %z: tensor<{factor}>" if factor else ""
+    extra = f" factor %z : tensor<{factor}>" if factor else ""
+    text = f"""
+    func.func @check(%w: tensor<1xf32>{given}) {{
+      %a = mri.stencil %w{extra} {{offsets = array<i64: 0>,
+                           periodic = array<i1: false>{shifts}}}
+        : tensor<1xf32> as !mri.linop<tensor<5xf32> -> tensor<5xf32>>
+      return
+    }}
+    """
+    parsed = subprocess.run([OPT, "-"], input=text, capture_output=True, text=True)
+    assert parsed.returncode != 0 and reason in parsed.stderr, parsed.stderr

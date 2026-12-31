@@ -38,6 +38,7 @@ class _Spec(NamedTuple):
     clamp: tuple[bool, ...]
     output_shape: tuple[int, ...]
     routes: tuple[tuple[int, int, int], ...]
+    factor_offsets: tuple[tuple[int, ...], ...]
 
 
 def _offset(d):
@@ -58,6 +59,8 @@ def stencil(
     clamp: Sequence[bool] | None = None,
     channels: tuple[int, int] | None = None,
     routes: Sequence[tuple[int, int, int]] | None = None,
+    factor: torch.Tensor | None = None,
+    factor_offsets: Sequence[Sequence[int]] | None = None,
     adjoint: bool = False,
 ) -> torch.Tensor:
     """Sum weights[t,p] * field[p + offsets[t]], or apply the field adjoint.
@@ -68,8 +71,11 @@ def stencil(
     (output, input, weight slot) route per offset. Slots may repeat and
     weights have shape (slots,) or (slots, *spatial). The adjoint uses
     the same forward routes and channel counts.
+    Optional factor and factor_offsets multiply each term by a second
+    sample on the same input channel. Pass field as factor to express
+    a quadratic rule. adjoint transposes only the first field with
+    factor fixed. Autograd differentiates all supplied tensors.
     Uses a prebuilt CPU bundle or the CPU compiler with MRLANG_JIT=1.
-    Both arguments support PyTorch derivatives.
     """
     for x in (field, weights):
         if x.device.type != "cpu" or x.layout != torch.strided:
@@ -114,6 +120,20 @@ def stencil(
         raise ValueError("an axis cannot be both periodic and clamped")
     if weights.shape not in ((nslots,), (nslots, *spatial)):
         raise ValueError("weights must have shape (slots,) or (slots, *spatial)")
+    extra = ()
+    if factor is not None or factor_offsets is not None:
+        if factor is None or factor_offsets is None:
+            raise ValueError("supply factor and factor_offsets together")
+        if (
+            factor.device.type != "cpu"
+            or factor.layout != torch.strided
+            or factor.dtype != field.dtype
+            or factor.shape != shape
+        ):
+            raise ValueError("factor must match the forward input field")
+        extra = tuple(tuple(_offset(d) for d in row) for row in factor_offsets)
+        if len(extra) != len(shifts) or any(len(row) != len(spatial) for row in extra):
+            raise ValueError("give one spatial factor offset per term")
     spec = _Spec(
         shape,
         field.dtype,
@@ -124,8 +144,11 @@ def stencil(
         edges,
         output_shape,
         mapping,
+        extra,
     )
     slots = (None, weights, field) if adjoint else (field, weights, None)
+    if factor is not None:
+        slots = (*slots, factor)
     if fw._current_level >= 0:
         ft = torch._C._functorch
         transforms = [t.key() for t in ft.get_interpreter_stack() or ()]
@@ -179,7 +202,12 @@ def _form(spec, missing):
     weights = _type(spec.weight_shape, spec.weight_dtype)
     domain, fixed = (weights, field) if missing == 1 else (field, weights)
     by = "by_weights, " if missing == 1 else ""
-    shifts = ", ".join(str(d) for row in spec.offsets for d in row)
+    # The second field adjoint is the first with the two sets of
+    # displacements exchanged. Both fields share channels and boundaries.
+    offsets, extra = spec.offsets, spec.factor_offsets
+    if missing == 3:
+        offsets, extra = extra, offsets
+    shifts = ", ".join(str(d) for row in offsets for d in row)
     flags = ", ".join(str(p).lower() for p in spec.periodic)
     clamp = ""
     if any(spec.clamp):
@@ -192,12 +220,23 @@ def _form(spec, missing):
     op = f"!mri.linop<{domain} -> {grid}>"
     before, after = (domain, grid) if missing == 2 else (grid, domain)
     tin, given, out = (t.replace("tensor", "memref") for t in (before, fixed, after))
+    operand = factor = attr = ""
+    if extra:
+        memref = field.replace("tensor", "memref")
+        operand = f", %c: {memref}"
+        factor = f" factor %z : {field}"
+        entries = ", ".join(str(d) for row in extra for d in row)
+        attr = f", factor_offsets = array<i64: {entries}>"
     lines = [
-        f"func.func @mrlang_kernel(%a: {tin}, %b: {given}, %out: {out}) {{",
+        f"func.func @mrlang_kernel(%a: {tin}, %b: {given}{operand}, %out: {out}) {{",
         f"  %x = bufferization.to_tensor %a restrict : {tin}",
         f"  %v = bufferization.to_tensor %b restrict : {given}",
-        f"  %s = mri.stencil %v {{{by}offsets = array<i64: {shifts}>, "
-        f"periodic = array<i1: {flags}>{clamp}{routes}}} : {fixed} as {op}",
+    ]
+    if extra:
+        lines.append(f"  %z = bufferization.to_tensor %c restrict : {memref}")
+    lines += [
+        f"  %s = mri.stencil %v{factor} {{{by}offsets = array<i64: {shifts}>, "
+        f"periodic = array<i1: {flags}>{clamp}{routes}{attr}}} : {fixed} as {op}",
     ]
     name = "%s"
     if missing != 2:
@@ -232,7 +271,7 @@ def build_stencils(directory):
     """Run representative CPU calls and compile a bundle into a new directory.
 
     Use on the build host with JIT enabled. Each observed form includes
-    both adjoints even if the example only evaluates the forward map.
+    all adjoints even if the example only evaluates the forward map.
     """
     if _bundle.get() is not None:
         raise RuntimeError("cannot nest stencil bundles")
@@ -245,7 +284,13 @@ def build_stencils(directory):
         _bundle.reset(token)
     if not specs:
         raise ValueError("no CPU stencils observed")
-    forms = sorted((_form(spec, slot), False) for spec in specs for slot in range(3))
+    forms = sorted(
+        {
+            (_form(spec, slot), False)
+            for spec in specs
+            for slot in range(4 if spec.factor_offsets else 3)
+        }
+    )
     path.parent.mkdir(parents=True, exist_ok=False)
     _compile.build_library(forms, "cpu", path, levels=(_runtime.cpu_level(),))
 
@@ -290,28 +335,33 @@ def _kernel(spec, missing):
 
 
 class _Apply(torch.autograd.Function):
-    """Fill the missing slot of Re <y, A(w)x>. Its three partial gradients
-    are the field adjoint, coefficient adjoint and forward map respectively.
-    """
+    """Fill one missing slot of the real multilinear pairing with y."""
 
     @staticmethod
-    def forward(spec, x, w, y):
-        missing = (x, w, y).index(None)
+    def forward(spec, x, w, y, *factor):
+        missing = (x, w, y, *factor).index(None)
         fn = _kernel(spec, missing)
         source = x if y is None else y
         fixed = x if w is None else w
         source = source.resolve_conj().resolve_neg().contiguous()
         fixed = fixed.resolve_conj().resolve_neg().contiguous()
-        # The two to_tensor operations promise distinct buffers (restrict).
+        # All to_tensor operations promise distinct buffers (restrict).
         if torch._C._overlaps(source, fixed):
             fixed = fixed.clone()
+        args = [source, fixed]
+        if factor:
+            z = x if missing == 3 else factor[0]
+            z = z.resolve_conj().resolve_neg().contiguous()
+            if any(torch._C._overlaps(z, v) for v in args):
+                z = z.clone()
+            args.append(z)
         shape, dtype = (
             (spec.weight_shape, spec.weight_dtype)
             if w is None
             else (spec.output_shape if y is None else spec.shape, spec.dtype)
         )
         out = torch.empty(shape, dtype=dtype, device="cpu")
-        call(fn, source, fixed, out, kind="cpu")
+        call(fn, *args, out, kind="cpu")
         return out
 
     @staticmethod
@@ -325,10 +375,10 @@ class _Apply(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad):
         if grad is None:
-            return (None,) * 4
+            return (None,) * len(ctx.needs_input_grad)
         slots = list(ctx.saved_tensors)
         slots[ctx.missing] = grad
-        result = [None] * 4
+        result = [None] * len(ctx.needs_input_grad)
         for i, needed in enumerate(ctx.needs_input_grad[1:]):
             if needed:
                 args = slots.copy()
@@ -337,13 +387,13 @@ class _Apply(torch.autograd.Function):
         return tuple(result)
 
     @staticmethod
-    def jvp(ctx, _, dx, dw, dy):
-        return _tangent(ctx.spec, ctx.saved_tensors, (dx, dw, dy))
+    def jvp(ctx, _, *tangents):
+        return _tangent(ctx.spec, ctx.saved_tensors, tangents)
 
     @staticmethod
     def vmap(info, in_dims, spec, *slots):
         # A mapped axis indexes independent calls, never stencil neighbours.
-        # Re-enter the same three-slot rule so outer transforms see each call.
+        # Re-enter the same multilinear rule so outer transforms see each call.
         if not info.batch_size:
             raise ValueError("stencil needs a nonempty mapped batch")
         results = []

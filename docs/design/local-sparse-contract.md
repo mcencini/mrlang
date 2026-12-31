@@ -350,6 +350,70 @@ adjoints with JIT disabled. `compiler/test/test_stencil_lowering.py`
 also checks forward, adjoint and normal products in both domains against
 an independent NumPy scatter and basis probes under AddressSanitizer.
 
+## Products of two local samples
+
+With a fixed second input `z`, the same `mri.stencil` operation can
+multiply two shifted samples per term. The optional `factor` operand
+and `factor_offsets` array must occur together. Both fields share the
+forward input shape, type, channel and boundary rules. Their offsets
+can differ. For a route `(o, i, s)` with offsets `d` and `e`, the term
+contributes
+
+```text
+w[s,p] * z[i, boundary(p+e)] * x[i, boundary(p+d)]
+```
+
+to output `(o,p)`. Either sample falling outside a zero-exterior axis
+suppresses the entire term. With spatially shared coefficients, replace
+`w[s,p]` by `w[s]`. Each product is evaluated inside the existing
+CPU gather. No array of shifted samples or per-term products is required.
+The compiler's linear operator type remains valid because the second
+field is fixed for that application. Passing the same differentiable
+tensor for both fields gives a quadratic rule.
+
+For instance, on a one-dimensional grid the following expression is
+the squared forward difference, with zero difference at the clamped
+endpoint. Its coefficients can be trained.
+
+```python
+import torch
+from mrlang._stencil import stencil
+
+x = torch.linspace(-1., 1., 5, dtype=torch.float64, requires_grad=True)
+w = x.new_tensor([1., -2., 1.], requires_grad=True)
+y = stencil(
+    x, w, [(1,), (1,), (0,)], [False], clamp=[True],
+    factor=x, factor_offsets=[(1,), (0,), (0,)],
+)
+dx, dw = torch.autograd.grad(y.sum(), (x, w))
+```
+
+The field adjoint gathers every forward preimage. Its coefficient
+uses the conjugate of `w[s,p] * z[i, boundary(p+e)]` at each original
+output position, including distinct preimages of a clamped endpoint.
+The adjoint for `z` exchanges the fields and offsets. The weight
+adjoint pairs the conjugate of the two-sample product with the output
+cotangent, sums over all uses of each slot and projects to real for
+real weights. The JVP sums three partial products. For a tied field
+autograd adds both field contributions. The explicit `adjoint=True`
+flag transposes only the first field with the second fixed.
+
+The internal frontend copies overlapping input buffers to respect
+restricted reads. This can require a field-sized copy when the two
+inputs coincide. Bundles include all three adjoints, sharing identical
+forms for equal displacements. The current representation covers one
+product of two field samples per term. General expression graphs,
+different channel indices for the two samples and decimation remain
+open. Any future tiling rule must cover both sets of offsets.
+
+Run `python -m pytest -q src/tests/test_stencil_products.py` with the
+CPU compiler. The checks include tied inputs, independent 2D and 3D
+scalar sums and gradients, joint tangents, mixed second derivatives,
+zero exterior with a nonfinite dummy read and JIT-disabled replay.
+`compiler/test/test_stencil_lowering.py` checks the same operation as
+a linear map in the first field and in the weights against NumPy sums,
+scatters and coefficient basis probes with AddressSanitizer.
+
 ## Differentiable finite differences
 
 The internal CPU helper `mrlang._differences.difference` uses one
@@ -420,7 +484,8 @@ with mr.build_stencils("bar"):
 
 This executes the example and then builds one shared library for the
 selected CPU instruction level. Each distinct stencil contributes the
-forward, field adjoint and weight adjoint forms. It reuses the ordinary
+forward, field adjoint and weight adjoint forms, plus the optional
+second field adjoint. It reuses the ordinary
 MLIR lowering, symbol naming and CPU calling convention. Example field
 and weight values are absent from the library.
 

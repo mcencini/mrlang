@@ -944,7 +944,7 @@ class Meaning:
             return self._by_unit(lambda: mix(w(), axis, packed))
         return mix(w, step.attrs["axis"], step.attrs.get("packed", False))
 
-    def _mri_stencil(self, step, given):
+    def _mri_stencil(self, step, given, factor=None):
         # Enumerate forward edges. The adjoint scatters those same edges
         # rather than deriving a second set of displacements.
         periodic = step.attrs["periodic"]
@@ -954,6 +954,17 @@ class Meaning:
 
         routes = step.attrs.get("routes")
         domain, codomain = ends(step.types[0])
+
+        def index(grid, p, source, shifts, t):
+            q = []
+            for a, n in enumerate(grid):
+                i = p[a] + shifts[t * rank + a]
+                if clamp[a]:
+                    i = max(0, min(i, n - 1))
+                if not periodic[a] and not 0 <= i < n:
+                    return None
+                q.append(i % n)
+            return (*source, *q)
 
         def apply(x, weights, adjoint):
             out = np.zeros(domain if adjoint else codomain, dtype=x.dtype)
@@ -965,21 +976,19 @@ class Meaning:
                     else:
                         o, i, slot = routes[3 * t : 3 * t + 3]
                         target, source = (o, *p), (i,)
-                    q = []
-                    for a, n in enumerate(grid):
-                        i = p[a] + offsets[t * rank + a]
-                        if clamp[a]:
-                            i = max(0, min(i, n - 1))
-                        if not periodic[a] and not 0 <= i < n:
-                            break
-                        q.append(i % n)
+                    q = index(grid, p, source, offsets, t)
+                    if q is None:
+                        continue
+                    w = weights[slot] if weights.ndim == 1 else weights[(slot, *p)]
+                    if factor is not None:
+                        r = index(grid, p, source, step.attrs["factor_offsets"], t)
+                        if r is None:
+                            continue
+                        w = w * factor[r]
+                    if adjoint:
+                        out[q] += w.conjugate() * x[target]
                     else:
-                        w = weights[slot] if weights.ndim == 1 else weights[(slot, *p)]
-                        index = (*source, *q)
-                        if adjoint:
-                            out[index] += w.conjugate() * x[target]
-                        else:
-                            out[target] += w * x[index]
+                        out[target] += w * x[q]
             return out
 
         if not step.attrs.get("by_weights"):
