@@ -53,6 +53,7 @@
 #include "mlir/Pass/PassRegistry.h"
 
 #include "Arithmetic.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallSet.h"
@@ -655,7 +656,8 @@ private:
   Value absorb;     // cells: what the semisolid pool keeps, by B1, by B0; with
                     // dipolar order each the entries 00, 01 and 11 of a matrix
   // On the way back.
-  DenseMap<std::pair<Value, int64_t>, Value> written; // cells, while on the tape
+  // Cells, while on the tape; in the order written, for `either` to be the same at each build.
+  llvm::MapVector<std::pair<Value, int64_t>, Value> written;
   DenseMap<int64_t, Value> columns;                   // of the row on the tape
   struct Read {
     Value v, map;

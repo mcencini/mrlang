@@ -16,7 +16,7 @@ SRC = pathlib.Path(__file__).parents[2] / "src"
 sys.path[:0] = [str(SRC), str(SRC / "tests")]
 
 import mrlang as mr  # noqa: E402
-from mrlang import _compile, _epg  # noqa: E402
+from mrlang import _adjoint, _compile, _epg  # noqa: E402
 from mrlang._runtime import kernel  # noqa: E402
 from test_models import (  # noqa: E402
     off_the_textbook,
@@ -437,3 +437,17 @@ def test_ill_formed_simulations_are_refused(tmp_path):
     without = _epg.epg_form((1,), False, False, False, 0)
     with pytest.raises(_compile.CompileError, match="needs a B1 map"):
         run(without.replace("array<i64: 1>", "array<i64: 2>"))
+
+
+@pytest.mark.parametrize("kind", ["cpu", "cuda"])
+def test_a_gradient_is_the_same_code_at_each_build(kind, tmp_path):
+    """The code of a library follows from its source, not from where the compiler's
+    values happened to lie: else no checksum tells which commit it was built from."""
+    text, even = _adjoint.catalog(kind)[0]
+    target, level = _compile.host_target(), "x86-64-v3" if kind == "cpu" else None
+    made = set()
+    for i in range(6):
+        (tmp_path / str(i)).mkdir()
+        ir = _compile._ir(text, even, kind, tmp_path / str(i), target, level)
+        made.add(ir.read_text())
+    assert len(made) == 1
