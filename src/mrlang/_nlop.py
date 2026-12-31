@@ -84,6 +84,10 @@ class NonlinearOperator:
         earlier derivative: it may be written over and returned."""
         return self._evaluate_and_linearize(x)
 
+    def _framed_linearization(self, x):
+        """Keep a model's amplitude factor separate when a coil step needs it."""
+        return self._solver_linearization(x, None)
+
     def _solver_linearization(self, x: torch.Tensor, J: LinearOperator | None):
         return self._approximate(x, J) if halves() else self._relinearize(x, J)
 
@@ -359,6 +363,13 @@ class _Chain(NonlinearOperator):
         J = None
         for s in self.stages:
             x, D = s._evaluate_and_linearize(x)
+            J = D if J is None else D @ J
+        return x, J
+
+    def _framed_linearization(self, x):
+        J = None
+        for s in self.stages:
+            x, D = s._framed_linearization(x)
             J = D if J is None else D @ J
         return x, J
 

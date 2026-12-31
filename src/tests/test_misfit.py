@@ -145,6 +145,7 @@ def test_the_gradient_of_a_model_and_of_real_numbers(device):
 
 def test_moments_in_half_precision(monkeypatch, device):
     """A size that is no whole number of runs too, and the least of both moments."""
+    monkeypatch.setenv("MRLANG_HALVES", "1")
     x0, target = random(5, 131, 97), random(5, 131, 97, seed=1)
     scale = 10 ** random(5, 131, 97, seed=2).real.clamp(-3, 3)
     x0, target, scale = (v.to(device) for v in (x0, target, scale))
@@ -174,6 +175,7 @@ def test_moments_in_half_precision(monkeypatch, device):
 def test_a_halved_moment_does_not_vanish_under_its_neighbours(monkeypatch):
     """One gradient 1e6 times the others of its run: they still descend, and no
     step is longer than Adam's may be."""
+    monkeypatch.setenv("MRLANG_HALVES", "1")
     monkeypatch.setattr(_native.Moving, "LARGE", 0)
     x0, scale = torch.zeros(256, dtype=torch.complex64), torch.ones(256)
     scale[7] = 1e6

@@ -39,6 +39,7 @@ PRECISION = (
     "precision_policy",
     "compiled_compact",
     "precision_program",
+    "precision_defaults",
     "tiled_mix",
     "operator_precision",
     "jacobian_precision",

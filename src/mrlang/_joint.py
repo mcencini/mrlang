@@ -784,7 +784,7 @@ class FrameByFrame:
         if made is not None:
             w, real = made
         else:
-            s, J = model._solver_linearization(p, None)
+            s, J = model._framed_linearization(p)
             factors = J._factors()
             if len(factors) < 2 or type(factors[0]) is not Mix:
                 return None
