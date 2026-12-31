@@ -57,7 +57,7 @@ from ._pools import (
     saturated,
     uniform_t2,
 )
-from ._repeats import outputs, period_of, simulated
+from ._repeats import outputs, period_of, refresh, simulated
 from ._runtime import kernel
 from ._transition import BINS, FARTHEST, HARD, PulseShape, reach_of, transition_table
 
@@ -488,18 +488,35 @@ class Tables:
 
     def across_slice(self) -> list[Tables]:
         """The same tables at each position across the slice."""
+        refresh(self)
         if "_across" not in self.__dict__:
             period_of(self)  # looked for once
             self._across = []
             for p in range(self.profile.shape[0]):
                 one = copy.copy(self)  # shares what is already on a device
                 one.profile, one._profiles = self.profile[p : p + 1], {}
+                # Share period discovery, never another position’s rotations.
+                one._repeats = {"period": self._repeats["period"]}
+                if "_inputs" in self.__dict__:
+                    # Inference inputs have snapshots. Reuse their slices,
+                    # including a single shared copy of the pulse columns.
+                    schema, stamps = self._inputs
+                    witness = stamps[-1][1]
+                    if isinstance(witness, torch.Tensor):
+                        witness = witness[p : p + 1]
+                    one._inputs = schema, (*stamps[:-1], (one.profile, witness))
+                one.__dict__.pop("_across", None)
+                one.__dict__.pop("_copies", None)
                 self._across.append(one)
         return self._across
 
     def profile_on(self, device: torch.device, whole: bool = False) -> torch.Tensor:
         """The rotations at the first position, ``(shapes, knots, 8)``, or at
         the ``whole`` of them, ``(positions, shapes, knots, 8)``."""
+        if device.type == "cpu":
+            refresh(self)
+        if self.profile is None:
+            raise ValueError("EPG launch needs an active profile")
         cache = self.__dict__.setdefault("_profiles", {})
         key = str(device), whole
         if key not in cache:
@@ -508,7 +525,15 @@ class Tables:
             ):
                 raise ValueError("invalid EPG profile positions")
             some = self.profile if whole else self.profile[0]
-            cache[key] = some.contiguous().to(device)
+            if device.type == "cpu" and not some.is_contiguous():
+                with torch.inference_mode(False), torch.no_grad():
+                    materialized = some.contiguous().to(device)
+                cache[key] = materialized
+                self.__dict__.setdefault("_copies", []).append(
+                    (materialized, materialized._version)
+                )
+            else:
+                cache[key] = some.contiguous().to(device)
         return cache[key]
 
     @property
@@ -518,6 +543,8 @@ class Tables:
     def on(self, device: torch.device, basis: torch.Tensor | None):
         """The kernel's table arguments on a device; ``basis`` (samples,
         coefficients) makes it project on it."""
+        if device.type == "cpu":
+            refresh(self)
         # Inference tensors have no version counter. Identity does not establish
         # that their values are unchanged: rebuild their numerical projection.
         key = None

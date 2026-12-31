@@ -23,6 +23,7 @@ import MriVerification.VectorProducts
 import MriVerification.MaskedProducts
 import MriVerification.IndirectProducts
 import MriVerification.NativeProfileProducts
+import MriVerification.ProfileGuardProducts
 import MriVerification.PassBindings
 import MriVerification.PassScratch
 import MriVerification.PassBorrow
@@ -566,3 +567,15 @@ import MriVerification.StencilShift
 /-- info: 'MriVerification.IndirectAccess.scatterExclusive' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms MriVerification.IndirectAccess.scatterExclusive
+
+/-- info: 'MriVerification.ProfileGuards.shapeRow' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileGuards.shapeRow
+
+/-- info: 'MriVerification.ProfileGuards.gathered' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileGuards.gathered
+
+/-- info: 'MriVerification.ProfileGuards.rotation' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileGuards.rotation

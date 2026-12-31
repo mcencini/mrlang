@@ -1353,8 +1353,8 @@ measurements used a single state, hard-pulse profiles and spatially
 varying B1. Outputs agreed bitwise. Short launches pay a visible fixed
 cost. These checks assume valid PyTorch storage and no concurrent
 mutation. The proof covers gather addresses for the four-lane fixture.
-Other EPG accesses, device kernels and a formal proof of the host checks
-remain open.
+Other EPG accesses, device kernels and full host implementation
+correspondence remain open.
 
 The [synthetic backend test](../../compiler/test/indirect-move.mlir.in)
 lowers MLIR `vector.gather` and `vector.scatter` together. The extractor
@@ -1401,9 +1401,9 @@ Six further changes fail extraction.
 [IndirectAccess.nativeProfileByte](../../verification/MriVerification/IndirectAccess.lean)
 bounds every field byte within the selected shape and position given
 the checked dimensions and indices and a defined, nonnegative conversion.
-This covers the shared address calculation. The C++ callers, the guards
-themselves, other optimized binaries, concurrent changes and the numerical
-freshness of precomputed rotations remain outside the proof.
+This covers the shared address calculation. The C++ callers, floating
+point preflight, other optimized binaries, concurrent changes and the
+numerical freshness of precomputed rotations remain outside this proof.
 
 New repeat modules check the pulse columns in a single native pass.
 Older modules use tensor reductions. For the two-position, twelve-pulse
@@ -1426,4 +1426,48 @@ install the CPU repeats and epg_adjoint modules before running the tests.
 ```sh
 python -m pytest -q compiler/test/test_native_profile_certificate.py src/tests/test_epg_profile.py
 (cd verification && lake build MriVerification.NativeProfileProducts)
+```
+
+### CPU profile guards and rotation freshness
+
+[ProfileGuards](../../verification/MriVerification/ProfileGuards.lean)
+connects three integer checks to the CPU address bounds. Given the actual
+extrema of signed pulse IDs, `shapeRow` puts every ID within its table.
+`gathered` supplies the knot and table bounds for `nativeProfileByte` and
+accounts for the view offset in the backing allocation. `rotation` bounds
+the alternate nine-float read at every pulse of a valid repeated block.
+
+The [host test](../../compiler/test/test_profile_guard_certificate.py)
+extracts selected rejection predicates from the Python syntax trees and
+regenerates [the Lean examples](../../verification/MriVerification/ProfileGuardProducts.lean).
+Five altered constants fail Lean acceptance. Six other changes, including
+omitting the storage offset, fail extraction. The proof assumes truthful
+contiguous descriptors, reductions, a defined nonnegative conversion,
+and no writes during use. The extractor checks these expressions locally.
+Control flow, runtime metadata, the native value scan and floating-point
+operations still need independent justification.
+
+[CPU repeat tables](../../src/mrlang/_repeats.py) now invalidate a cached
+period, projections, slice views and rotations on replacement or observed
+mutation of their inputs. Ordinary tensors use their PyTorch versions.
+Inference tensors need a detached snapshot of their values. Slices share
+the pulse snapshots and use views of the profile snapshot. Replacing a
+profile or dropping it releases the stale caches on the next lookup.
+A write to a materialized copy or a cached rotation forces regeneration.
+With a B1 map, the native path can now skip the rotation allocation entirely.
+
+The [cache tests](../../src/tests/test_epg_profile.py) compare the updated
+signal with an independent generated CPU launch, including edits through
+the base of a noncontiguous view. For the twelve-pulse fixture above with
+17 voxels and no B1 map, 100 alternating warm pairs on one thread gave
+median calls of 35 and 42 µs without and with input freshness checks for
+ordinary tensors. Inference calls took 32 and 48 µs. Larger timings varied
+too much to estimate the difference reliably. Recreate tables after
+untracked writes through NumPy aliases, raw pointers or `.data`. Such
+writes can bypass version counters. The checks do not synchronize
+concurrent edits.
+
+```sh
+python -m pytest -q compiler/test/test_profile_guard_certificate.py src/tests/test_epg_profile.py src/tests/test_epg_cache.py
+(cd verification && lake build MriVerification.ProfileGuardProducts)
 ```

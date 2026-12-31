@@ -110,8 +110,64 @@ def _rotations(ints, values, profile) -> torch.Tensor:
     return torch.stack(M, -1).float().contiguous()
 
 
+def _stamp(t):
+    """Retain the identity and a mutation witness, never a bare id."""
+    if type(t) is torch.Tensor and not t.is_inference():
+        return t, t._version
+    return t, t.detach().clone()
+
+
+def _unchanged(t, stamp):
+    old, witness = stamp
+    if old is not t:
+        return False
+    if isinstance(witness, int):
+        return t._version == witness
+    return torch.equal(t, witness)
+
+
+def refresh(tables):
+    """Invalidate derived CPU pulse artifacts as a group when inputs change."""
+    prior = tables.__dict__.get("_inputs")
+    present = tables.profile is not None and tables.profile.device.type == "cpu"
+    if not present and prior is None:
+        return
+    inputs = (
+        tables.pulse_ints,
+        tables.pulse_values,
+        tables.sample_ints,
+        tables.sample_times,
+        tables.factors,
+        tables.profile,
+    )
+    schema = tables.states, tables.parts, tables.lengths is None, tables.bands
+    if prior is not None:
+        if (
+            present
+            and prior[0] == schema
+            and all(
+                _unchanged(t, stamp) for t, stamp in zip(inputs, prior[1], strict=True)
+            )
+            and all(
+                t._version == version
+                for t, version in tables.__dict__.get("_copies", ())
+            )
+        ):
+            return
+        # A slice may share dictionaries with its parent. Replace the
+        # containers locally so another live view keeps its own entries.
+        tables._on, tables._kept = {}, []
+        for key in ("_repeats", "_profiles", "_across", "_copies"):
+            tables.__dict__.pop(key, None)
+    if present:
+        tables._inputs = schema, tuple(_stamp(t) for t in inputs)
+    else:
+        tables.__dict__.pop("_inputs", None)
+
+
 def period_of(tables) -> tuple[int, int, int, int] | None:
     """``_period`` of a balanced train of one part, kept with it."""
+    refresh(tables)
     kept = tables.__dict__.setdefault("_repeats", {})
     if "period" not in kept:
         kept["period"] = None
@@ -125,8 +181,10 @@ def period_of(tables) -> tuple[int, int, int, int] | None:
 
 def _made(tables, device, basis, b1, voxels, check=None):
     """Check inputs before either Python interpolation or C++ lookup."""
-    kept = tables.__dict__["_repeats"]
     fixed = tables.on(device, basis)
+    if "_repeats" not in tables.__dict__ and period_of(tables) is None:
+        raise ValueError("EPG pulse rows no longer repeat")
+    kept = tables.__dict__["_repeats"]
     if device.type == "cpu":
         profile = (
             kept[device][1] if device in kept else tables.profile_on(device, whole=True)
@@ -146,12 +204,22 @@ def _made(tables, device, basis, b1, voxels, check=None):
         rows = fixed[0].shape[0]
         if start < 0 or period < 1 or repeats < 1 or start + period * repeats > rows:
             raise ValueError("EPG period outside pulse rows")
-        if device not in kept:
-            kept[device] = _rotations(*fixed[:2], profile), profile
+        rotations = kept[device][0] if device in kept else None
         if b1 is None:
-            rotations = _profile_input(kept[device][0], 3, torch.float32, "rotations")
+            if rotations is not None and rotations.shape != (profile.shape[0], rows, 9):
+                raise ValueError("EPG rotations do not match profile and pulse count")
+            if rotations is None or not _unchanged(rotations, kept["rotations"]):
+                # Even in inference mode a private result can have a version
+                # counter. No second copy of this position-by-row array.
+                with torch.inference_mode(False), torch.no_grad():
+                    rotations = _rotations(*fixed[:2], profile)
+                kept["rotations"] = _stamp(rotations)
+            _profile_input(rotations, 3, torch.float32, "rotations")
             if rotations.shape != (profile.shape[0], rows, 9):
                 raise ValueError("EPG rotations do not match profile and pulse count")
+        # With a B1 map the shortcut interpolates at each voxel. It never
+        # reads the rotation table, so leave that allocation until needed.
+        kept[device] = rotations, profile
     elif device not in kept:
         profile = tables.profile.to(device, torch.float32).contiguous()
         r = _rotations(tables.pulse_ints, tables.pulse_values, tables.profile)
