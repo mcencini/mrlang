@@ -1189,3 +1189,35 @@ stack objects and control flow are checked structurally. The scope ends
 before runtime symbol substitution, optimization and machine code.
 Runtime scheduling, absolute pointer validity and numerical results
 remain separate obligations.
+
+## Addresses after LLVM optimization
+
+[The optimizer test](../../compiler/test/test_optimized_certificate.py)
+runs LLVM 18 `opt -passes=early-cse,simplifycfg,dce -verify-each` on
+the five translations above. The passes share address computations,
+merge control flow blocks and remove dead instructions. In the BF16
+pair, both weight loads now use a single extracted base pointer. The
+output store reuses the input's element index with a different base.
+Checking only the arithmetic would miss a write to the input.
+
+The extractor checks the [simplified wrapper and worker](../../compiler/test/product-optimized.ll.in)
+including captures, loop bounds, back edges and the barrier. It traces
+each scalar memory instruction to a descriptor and expands the shared
+integer expressions at that use. [LoweredAccess.optimized](../../verification/MriVerification/LoweredAccess.lean)
+proves that removing zero terms preserves relative addresses under
+wrapping i64 arithmetic and transfers the parallel byte bounds to
+each accepted access. [Lean examples](../../verification/MriVerification/OptimizedProducts.lean)
+reject a store using the weight index, a store using the input pointer
+and a second weight load using the first lane. Eleven further edits
+fail extraction. No mutated program executes.
+
+```sh
+python -m pytest -q compiler/test/test_{translated,optimized}_certificate.py
+(cd verification && lake build MriVerification.OptimizedProducts)
+```
+
+This offline check uses the allocation, worksharing, extractor and
+ABI assumptions of the translation check above. The theorem applies
+to the extracted access records. It does not verify LLVM's passes in
+general or cover the full production optimization pipeline, vectorized
+loops, machine code, numerical results or device kernels.

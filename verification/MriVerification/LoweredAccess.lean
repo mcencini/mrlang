@@ -126,4 +126,43 @@ theorem translated {l : Loop} {dims loads store} {p : Pointer} {it : Iter} {b : 
   simp only [Function.comp_apply, folded_byte]
   exact ⟨s, hs, address safe (List.mem_cons.mp hs) (zero s hs) rfl inside lane⟩
 
+/-- Early common subexpression elimination deletes zero addends,
+including both broadcast indices and the first lane of a packed pair. -/
+def reduced (p : Pointer) : Pointer :=
+  { p with terms := p.terms.filter fun t => t.1 != .lit 0 }
+
+private theorem reduced_byte (p : Pointer) (it : Iter) (b : Nat) :
+    (reduced p).byte it b = p.byte it b := by
+  suffices h : sum it (reduced p).terms = sum it p.terms by
+    simp only [Pointer.byte, modular, h]
+    rfl
+  unfold reduced
+  induction p.terms with
+  | nil => rfl
+  | cons t ts ih =>
+    obtain ⟨x, k⟩ := t
+    by_cases h : x = .lit 0
+    · simp [sum, h, Index.eval, ih]
+    · simp [sum, h, ih]
+
+def agreesOpt (l : Loop) (dims : List Nat) (loads : List Pointer) (store : Pointer) :=
+  accepts l && decide (dims = l.dims ∧ loads = l.loads.map (reduced ∘ expected) ∧
+    store = reduced (expected l.store)) &&
+  (l.store :: l.loads).all fun s => s.view.start == 0
+
+/-- After shared address computations are expanded at each access, the
+remaining nonzero terms still select the certified relative bytes. -/
+theorem optimized {l : Loop} {dims loads store} {p : Pointer} {it : Iter} {b : Nat}
+    (ok : agreesOpt l dims loads store) (site : p ∈ store :: loads)
+    (inside : Inside dims it) (lane : b < p.width) :
+    ∃ s ∈ l.store :: l.loads, Access s.view (s.atIter it) b (p.byte it b) ∧
+      (p.byte it b).2 < s.capacity ∧ (p.byte it b).2 < 2^63 := by
+  simp only [agreesOpt, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true,
+    beq_iff_eq] at ok
+  obtain ⟨⟨safe, rfl, rfl, rfl⟩, zero⟩ := ok
+  change p ∈ (l.store :: l.loads).map (reduced ∘ expected) at site
+  obtain ⟨s, hs, rfl⟩ := List.mem_map.mp site
+  simp only [Function.comp_apply, reduced_byte]
+  exact ⟨s, hs, address safe (List.mem_cons.mp hs) (zero s hs) rfl inside lane⟩
+
 end MriVerification.LoweredAccess
