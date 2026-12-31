@@ -23,10 +23,11 @@ from collections.abc import Sequence
 
 import torch
 
-from . import _stream
+from . import _choices, _stream
 from ._algebra import _Block, hstack
-from ._apply import _run
+from ._apply import _by_score, _run
 from ._between import Between
+from ._call import extension
 from ._linop import FFT, Coils, Joint, LinearOperator, Mix, RealPart
 from ._nlop import NonlinearOperator, narrowed, refreshed, written_over
 from ._nufft import NUFFT
@@ -592,16 +593,18 @@ class FrameByFrame:
     """
 
     #: Bytes of coil images worked on at once, by device.  One by one they are
-    #: too small to keep a card busy; on the host an
-    #: image at a time stays in the cache, and is as fast as any more.
+    #: too small to keep a card busy.  A processor that is not named here takes as
+    #: many as its cores hold in the caches of their own.
     TOGETHER = {"cuda": 16 << 20}
 
     #: Where the derivative, the coil maps, the encodings and the adjoints of
-    #: all images are one line kernel (``Joint``).  4 CPU cores, 3 coils: 200
-    #: images of 192 x 192 138 ms against 300 apart, 51 of 386 x 384 246
-    #: against 260, at the same memory.  On a card (A40, the same two series)
-    #: 40.1 ms against 21.4 apart and 40.4 against 30.2, for 82 and 61 MiB less.
+    #: all images may be one line kernel (``Joint``), which is timed once against
+    #: the images in groups (``_whole_pays``).  4 CPU cores, images of 192 x 192:
+    #: 60 with 3 coils 53 ms against 67, 30 with 6 coils 127 against 68.  On a card
+    #: (A40, 3 coils) 200 images took 40.1 ms against 21.4 in groups, 51 of 386 x 384
+    #: 40.4 against 30.2, for 82 and 61 MiB less.
     FUSED = ("cpu",)
+    CHOICE = "images of a fit"
 
     #: Bytes of one image of all coils from which on volumes are taken a coil at
     #: a time: then no more than one coil's map is held, made from its block of
@@ -629,14 +632,14 @@ class FrameByFrame:
         """``E^H E`` for all images, as one convolution, where it is used."""
         if self._series is None:
             N = None
-            if self.y.device.type in self.FUSED:
+            if self.y.device.type in self.FUSED and self._known() != "groups":
                 from ._encodings import series_normal
 
                 N = series_normal(self.terms, self.G.coils)
             self._series = (N,)
         return self._series[0]
 
-    def fused(self, w, s, S) -> LinearOperator | None:
+    def fused(self, w, s, S, between: _FramedNormal) -> LinearOperator | None:
         """``J^H E^H E J`` but for what is the same for every image, as the
         one kernel it was compiled to; None where there is none."""
         from ._runtime import line_kernel
@@ -646,7 +649,59 @@ class FrameByFrame:
             return None
         J = Joint(w, s, S)
         op = J.H @ N @ J
-        return op if line_kernel(op, self.y.device) else None
+        if line_kernel(op, self.y.device) and self._whole_pays(op, between):
+            self._groups = None  # what was tried
+            return op
+        self._series = (None,)  # nor its function
+        return None
+
+    def _case(self) -> tuple:
+        """What tells this step from others in wisdom."""
+        half = str(getattr(self.terms[0][1], "storage", None)), halves()
+        name = self.terms[0][1]._name(), len(self.terms), self._count()
+        return name, half, self.G.coils, self.shape
+
+    def _known(self) -> str | None:
+        """What was found before, when the function of all images need not be made."""
+        ways = ["groups", "whole"]
+        found = _choices.remembered(self.CHOICE, self._case(), ways, self.y.device)
+        return found and found[0]
+
+    def _whole_pays(self, op: LinearOperator, between: _FramedNormal) -> bool:
+        """Whether one kernel for all images, ``op``, is faster than the images in
+        groups: timed once, on the first group, from what the scores say."""
+        device, coils = self.y.device, self.G.coils
+        _, some, _, N = first = self._group(0, self._count())[0]
+        times = len(self.terms) / some
+        _, *spatial = self.G.model.ishape
+        images = 8 * coils * some * math.prod(spatial)
+        rate = _choices.processor().rate(images, torch.get_num_threads())
+        each = N if isinstance(N, list) else [N]
+        apart = sum(_by_score(one, None, device) for one in each)
+        costs = {
+            "whole": _choices.predicted(op, "lines", device),
+            # The images are written and read once more on each side.
+            "groups": times * (apart + 4 * images / rate),
+        }
+
+        def runs():
+            z = _choices.example(op.ishape, torch.complex64, device, 4 * images)
+            if z is None:
+                return None
+            out = torch.zeros_like(z)
+
+            def in_groups():
+                for _ in range(math.ceil(times)):
+                    between.group(first, z, out)
+
+            return {"whole": lambda: op(z), "groups": in_groups}
+
+        # The one kernel has the zero-filled image of a coil for every thread.
+        filled = 8 * math.prod(2 * n for n in spatial) * torch.get_num_threads()
+        held = {"whole": filled, "groups": 2 * images}
+        name = _choices.pick(self.CHOICE, self._case(), costs, runs, device, held=held)
+        _choices._give_back(device)
+        return name == "whole"
 
     @staticmethod
     def serves(G, E, y: torch.Tensor) -> bool:
@@ -661,31 +716,41 @@ class FrameByFrame:
         """The first image of each, how many, and ``a E^H E`` of theirs: one
         operator for ``(coils, images, *spatial)``, or a list of one an image."""
         if self._groups is None:
-            _, *spatial = self.G.model.ishape
-            coils, room = self.G.coils, self.TOGETHER.get(self.y.device.type, 0)
-            count = room // (8 * coils * math.prod(spatial))
-            count = max(1, min(count, len(self.terms)))
-            self._groups = []
-            for t in range(0, len(self.terms), count):
-                terms = self.terms[t : t + count]
-                a, N = terms[0][0], None
-                if len(terms) > 1 and all(b == a for b, _ in terms):
-                    from ._encodings import items_normal
-
-                    # Made for this alone, as the group keeps a copy of them.
-                    alone = [A._normal() for _, A in terms]
-                    N = items_normal(alone, coils, spatial)
-                    if N is None:
-                        # The passes over the voxels together, not the encodings:
-                        # at 6 coils of 160 x 160 on an A40 they are a third of
-                        # the time, most of it launches of small kernels.
-                        N = alone
-                if N is not None:
-                    self._groups.append((t, len(terms), abs(a) ** 2, N))
-                    continue
-                for i, (b, A) in enumerate(terms):
-                    self._groups.append((t + i, 1, abs(b) ** 2, A.N))
+            count = self._count()
+            starts = range(0, len(self.terms), count)
+            self._groups = [g for t in starts for g in self._group(t, count)]
         return self._groups
+
+    def _room(self) -> int:
+        """The bytes of coil images worked on at once."""
+        kind = self.y.device.type
+        if kind == "cpu" and kind not in self.TOGETHER:
+            return torch.get_num_threads() * extension().core_cache()
+        return self.TOGETHER.get(kind, 0)
+
+    def _count(self) -> int:
+        """How many images that is."""
+        one = 8 * self.G.coils * math.prod(self.shape[1:])
+        return max(1, min(self._room() // one, len(self.terms)))
+
+    def _group(self, t: int, count: int) -> list:
+        """The images from ``t`` on as one of ``groups``, or as one each."""
+        terms = self.terms[t : t + count]
+        a, N = terms[0][0], None
+        if len(terms) > 1 and all(b == a for b, _ in terms):
+            from ._encodings import items_normal
+
+            # Made for this alone, as the group keeps a copy of them.
+            alone = [A._normal() for _, A in terms]
+            N = items_normal(alone, self.G.coils, self.shape[1:])
+            if N is None:
+                # The passes over the voxels together, not the encodings:
+                # at 6 coils of 160 x 160 on an A40 they are a third of
+                # the time, most of it launches of small kernels.
+                N = alone
+        if N is not None:
+            return [(t, len(terms), abs(a) ** 2, N)]
+        return [(t + i, 1, abs(b) ** 2, A.N) for i, (b, A) in enumerate(terms)]
 
     def interpolated(self) -> tuple[NonlinearOperator, Interpolated] | None:
         """The model at a few times and the encoding that goes with it, where the
@@ -985,7 +1050,7 @@ class _FramedNormal(LinearOperator):
         self.density = step.density
         self.spectrum = step.spectrum
         known = s is None or step.few
-        self.fused = None if known else step.fused(self.w, self.s, self.S)
+        self.fused = None if known else step.fused(self.w, self.s, self.S, self)
         self.few = None
         if step.few:
             coils = len(self.S)
@@ -1039,14 +1104,20 @@ class _FramedNormal(LinearOperator):
         whole = self.fused or self.few
         if whole is not None:
             return self.after(whole(z), None)
-        coils, spatial, out = self.S.shape[0], self.S.shape[1:], torch.zeros_like(z)
-        for t, count, scale, N in self.groups:
-            u = torch.empty((coils, count, *spatial), dtype=x.dtype, device=x.device)
-            apart = isinstance(N, list)
-            u = u.view(count, coils, *spatial) if apart else u
-            self.pass_(t, count, 1.0, False, z, u, apart)
-            self.pass_(t, count, scale, True, self.encoded(N, u), out, apart)
+        out = torch.zeros_like(z)
+        for group in self.groups:
+            self.group(group, z, out)
         return self.after(out, None)
+
+    def group(self, group: tuple, z: torch.Tensor, out: torch.Tensor) -> None:
+        """What one of ``FrameByFrame.groups`` adds to ``out``."""
+        t, count, scale, N = group
+        coils, *spatial = self.S.shape
+        apart = isinstance(N, list)
+        shape = (count, coils) if apart else (coils, count)
+        u = z.new_empty((*shape, *spatial))
+        self.pass_(t, count, 1.0, False, z, u, apart)
+        self.pass_(t, count, scale, True, self.encoded(N, u), out, apart)
 
     def _as_steps(self, program, x: int, y: int) -> None:
         """The same as steps of a solver, which then come back to Python only
@@ -1072,7 +1143,7 @@ class _FramedNormal(LinearOperator):
         if apart:  # the images of a group, and each of them
             wide = (max(apart), coils, *spatial)
             u, r = pool.temporary(wide), pool.temporary(wide)
-            each = [[pool.add(one) for one in pool.at(k)] for k in (u, r)]
+            each = pool.parts(u), pool.parts(r)
             for t, count, scale, N in self.groups:
                 if isinstance(N, list):
                     seen(z, u, t, count, 1.0, False, True)

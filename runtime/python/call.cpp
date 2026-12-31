@@ -898,6 +898,8 @@ PyType_Spec ready_spec = {"mrlang_call.Ready", sizeof(Holder<Ready>), 0, Py_TPFL
 
 namespace {
 
+int64_t core_cache() { return mrlang::core_cache(); }
+
 PyObject *setup(PyObject *tensor, PyObject *empty, PyObject *grad_enabled, PyObject *transforms,
                 PyObject *forward, PyObject *counts, Address ends) {
   if (PyErr_Occurred())
@@ -1031,6 +1033,7 @@ PyMethodDef functions[] = {
     python<card_seconds>("card_seconds", "card_seconds(passes, machine, generated)"),
     python<host_seconds>("host_seconds", "host_seconds(trips, processor, reached)"),
     python<host_rate>("host_rate", "host_rate(processor, far, busy): bytes a second"),
+    answers<core_cache>("core_cache", "core_cache(): the bytes a core keeps to itself"),
     answers<host::coils_at_once>("coils_at_once", "coils_at_once(each, coils, threads, whole, "
                                                   "target)"),
     answers<host::groups>("groups", "groups(coils, some): how many calls take how many"),
