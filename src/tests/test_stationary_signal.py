@@ -220,3 +220,144 @@ def test_encoded_curvature_guard():
         )
     with pytest.raises(TypeError, match="LinearOperator"):
         m.stationary_jvp(y, prior, dy, solution=x, lam=3.0, encoding=lambda z: z)
+
+
+@pytest.mark.parametrize("masked", [False, True])
+def test_map_response(masked):
+    # A nonzero residual exercises both occurrences of the maps. A contrast-specific
+    # mask checks the order of sampling and reduction.
+    gen = torch.Generator().manual_seed(883)
+
+    def z(*shape):
+        return torch.randn(*shape, generator=gen, dtype=torch.complex64)
+
+    x0 = 0.4 + 0.5 * torch.rand(3, 3, 2, generator=gen)
+    maps = z(2, 3, 3).requires_grad_()
+    mask = torch.rand(3, 3, 3, generator=gen) if masked else None
+    if masked:
+        mask[:, 0, 1] = 0
+    encoding = mr.Sense(maps, image_shape=(3, 3, 3), mask=mask)
+    axis = torch.arange(-1, 2, dtype=torch.double)
+    f = torch.exp(-2j * torch.pi * torch.outer(axis, axis) / 3)
+    dft = torch.kron(f, f) / 3
+
+    def encode(images, weights):
+        coils = images[None] * weights[:, None]
+        out = (coils.flatten(-2) @ dft.T).view_as(coils)
+        return out * mask if masked else out
+
+    m = mr.SignalModel(_model)
+    signal = _model(x0.double()).movedim(-1, 0)
+    weights = maps.detach().cdouble()
+    y = encode(signal, weights).cfloat() + 0.2 * z(*encoding.oshape)
+    lam = 4.0
+    fit = _refit(x0, y.cdouble(), x0.double(), lam, lambda a: encode(a, weights))
+    opts = dict(encoding=encoding, solution=fit.float(), lam=lam)
+    dmaps = z(*maps.shape).conj()
+    w = torch.randn(x0.shape, generator=gen)
+    gy, _, _, gm = m.stationary_vjp(y, x0, w, map_cotangent=True, **opts)
+    assert gm.shape == maps.shape and not gm.requires_grad
+    assert maps.grad is None
+    for dy in (torch.zeros_like(y), z(*y.shape)):
+        dx = m.stationary_jvp(y, x0, dy, dmaps=dmaps, **opts)
+
+        def refit(s, dy=dy):
+            return _refit(
+                fit,
+                y.cdouble() + s * dy.cdouble(),
+                x0.double(),
+                lam,
+                lambda a: encode(a, weights + s * dmaps.cdouble()),
+            )
+
+        h = 1e-4
+        expected = (refit(h) - refit(-h)) / (2 * h)
+        torch.testing.assert_close(dx.double(), expected, rtol=5e-5, atol=4e-6)
+        pair = (gy.conj() * dy).real.sum() + (gm.conj() * dmaps).real.sum()
+        torch.testing.assert_close(
+            pair.double(), (expected * w).sum(), rtol=5e-5, atol=5e-6
+        )
+
+    # Check every map cotangent against the double-precision mixed
+    # derivative of the independently written objective.
+    def objective(x, maps):
+        error = encode(_model(x).movedim(-1, 0), maps) - y
+        return error.abs().square().sum() + lam * (x - x0).square().sum()
+
+    hessian = torch.autograd.functional.hessian(lambda x: objective(x, weights), fit)
+    v = torch.linalg.solve(hessian.reshape(fit.numel(), -1), w.double().flatten())
+    point = fit.requires_grad_()
+    weights.requires_grad_()
+    (g,) = torch.autograd.grad(objective(point, weights), point, create_graph=True)
+    (want,) = torch.autograd.grad(-g.flatten().dot(v), weights)
+    torch.testing.assert_close(gm.cdouble(), want, rtol=5e-5, atol=4e-6)
+
+
+def test_map_response_guards_and_refresh():
+    m = mr.SignalModel(_model)
+    x = torch.full((3, 3, 2), 0.4)
+    signal = m(x)
+    maps = torch.ones((2, 3, 3), dtype=torch.complex64)
+    encoding = mr.Sense(maps, image_shape=signal.shape)
+    opts = dict(solution=x, lam=3.0)
+    y = encoding(signal)
+    dy = torch.zeros_like(y)
+    dm = torch.full_like(maps, 0.1j)
+
+    def jvp(delta, op=encoding):
+        return m.stationary_jvp(y, x, dy, encoding=op, dmaps=delta, **opts)
+
+    assert torch.isfinite(jvp(dm)).all()
+    with pytest.raises(ValueError, match="shape"):
+        jvp(dm[:, None])
+    with pytest.raises(ValueError, match="finite detached"):
+        jvp(dm * torch.nan)
+    with pytest.raises(ValueError, match="finite detached"):
+        jvp(dm.clone().requires_grad_())
+    with pytest.raises(TypeError, match="complex64"):
+        jvp(dm.real)
+    with pytest.raises(TypeError, match="tensor"):
+        jvp(True)
+    with pytest.raises(TypeError, match="map_cotangent"):
+        m.stationary_vjp(y, x, x, encoding=encoding, map_cotangent=1, **opts)
+    with pytest.raises(ValueError, match="Cartesian SENSE"):
+        jvp(dm, None)
+    with pytest.raises(ValueError, match="Cartesian SENSE"):
+        jvp(dm, mr.Identity(signal.shape))
+    with pytest.raises(ValueError, match="full-precision"):
+        jvp(dm, mr.Sense(maps, image_shape=signal.shape, storage=torch.bfloat16))
+    with pytest.raises(ValueError, match="fixed sampling"):
+        jvp(
+            dm,
+            mr.Sense(
+                maps,
+                image_shape=signal.shape,
+                mask=torch.ones(3, 3, requires_grad=True),
+            ),
+        )
+    # Mutating the maps while retaining the encoding invalidates this fit.
+    maps.mul_(1.5)
+    with pytest.raises(RuntimeError, match="stationarity"):
+        jvp(dm)
+
+
+def test_map_response_volume():
+    # Unitary transform and zero data residual leave a scalar solve per voxel.
+    gen = torch.Generator().manual_seed(887)
+    maps = torch.randn(2, 2, 2, 3, generator=gen, dtype=torch.complex64)
+    dmaps = torch.randn(maps.shape, generator=gen, dtype=maps.dtype)
+    x = torch.rand(2, 2, 3, 1, generator=gen)
+    m = mr.SignalModel(lambda p: p.square())
+    signal = m(x)
+    encoding = mr.Sense(maps, image_shape=signal.shape)
+    data = encoding(signal)
+    opts = dict(encoding=encoding, solution=x, lam=3.0)
+    dx = m.stationary_jvp(data, x, torch.zeros_like(data), dmaps=dmaps, **opts)
+    _, _, _, gm = m.stationary_vjp(
+        data, x, torch.ones_like(x), map_cotangent=True, **opts
+    )
+    p = x[..., 0]
+    scale = -2 * p**3 / (4 * p**2 * maps.abs().square().sum(0) + 3)
+    torch.testing.assert_close(gm, scale * maps, rtol=5e-5, atol=4e-6)
+    expected = scale * (maps.conj() * dmaps).real.sum(0)
+    torch.testing.assert_close(dx[..., 0], expected, rtol=5e-5, atol=4e-6)

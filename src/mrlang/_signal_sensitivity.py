@@ -5,7 +5,7 @@ import math
 import torch
 
 from ._autograd import live, tracked
-from ._linop import LinearOperator
+from ._linop import FFT, Coils, LinearOperator, Sampling, _Compose, as_given, refilled
 from ._solvers import cg
 
 
@@ -37,6 +37,39 @@ def _apply(op, v):
     return v.resolve_conj().resolve_neg()
 
 
+def _cartesian(encoding, dmaps):
+    """Split E = T Coils for a single map set shared over contrasts."""
+    parts = encoding._factors()
+    if tuple(map(type, parts)) not in ((Sampling, FFT, Coils), (FFT, Coils)):
+        raise ValueError("map sensitivity requires Cartesian SENSE")
+    fft, coils = parts[-2:]
+    if any(live(f) or refilled(f) for f in parts[:-1]):
+        raise ValueError("map sensitivity requires fixed sampling")
+    if (
+        len(encoding.ishape) not in (3, 4)
+        or fft.axes != tuple(range(2, len(fft.ishape)))
+        or coils._ones != (1,)
+        or coils.pairs
+        or coils._rounded
+        or refilled(coils)
+        or "_written" in vars(coils)
+    ):
+        raise ValueError("need full-precision maps shared over contrasts")
+    maps = coils._live_weights() if "_live" in vars(coils) else as_given(coils)
+    shape = (coils.oshape[0], *encoding.ishape[1:])
+    maps = maps.detach()
+    _check(maps, (shape[0], 1, *shape[1:]), torch.complex64)
+    if dmaps is not None:
+        _check(dmaps, shape, torch.complex64)
+    # Use the current values of trainable maps without recording a new
+    # differentiation graph or retaining stale derived operators.
+    if live(encoding):
+        fixed = Coils(maps, encoding.ishape, storage=torch.complex64)
+        encoding = _Compose([*parts[:-1], fixed], simple=True)
+    transform = fft if len(parts) == 2 else _Compose(parts[:-1], simple=True)
+    return encoding, transform
+
+
 def _lower_bound(hessian, x):
     # Every voxel owns its own real symmetric block. Stream columns of
     # every block together, keeping only the diagonal and absolute sums.
@@ -66,6 +99,8 @@ def response(
     *,
     encoding=None,
     adjoint=False,
+    dmaps=None,
+    map_cotangent=False,
     dx0=None,
     dlam=0.0,
 ):
@@ -85,6 +120,13 @@ def response(
     _check(x0, x.shape, x.dtype)
     if dx0 is not None:
         _check(dx0, x.shape, x.dtype)
+    if not isinstance(map_cotangent, bool):
+        raise TypeError("map_cotangent must be a bool")
+    if dmaps is not None and not isinstance(dmaps, torch.Tensor):
+        raise TypeError("dmaps must be a tensor")
+    vary_maps = dmaps is not None or map_cotangent
+    if vary_maps and encoding is None:
+        raise ValueError("map sensitivity requires Cartesian SENSE")
     shape, back, norm = mixed.oshape, None, _voxel_norm
     if encoding is not None:
         if not isinstance(encoding, LinearOperator):
@@ -92,7 +134,9 @@ def response(
         encoding._renew()
         if encoding.ishape != mixed.oshape:
             raise ValueError("encoding input must match signal shape")
-        if live(encoding):
+        if vary_maps:
+            encoding, transform = _cartesian(encoding, dmaps)
+        elif live(encoding):
             raise ValueError("stationary sensitivities require a fixed encoding")
         shape, back, norm = encoding.oshape, encoding.H, _global_norm
         if back.ishape != shape or back.oshape != mixed.oshape:
@@ -100,7 +144,12 @@ def response(
     _check(y, shape, torch.complex64)
     target = x if adjoint else y
     _check(direction, target.shape, target.dtype)
-    residual = _apply(back, _apply(encoding, formula.signal(x)) - y)
+    if vary_maps:
+        signal = formula.signal(x)
+        error = _apply(encoding, signal) - y
+        residual = _apply(back, error)
+    else:
+        residual = _apply(back, _apply(encoding, formula.signal(x)) - y)
     gradient = formula.adjoint(x, residual) + lam * (x - x0)
 
     def curvature(v):
@@ -130,7 +179,8 @@ def response(
         # H is symmetric under the real pairing, so the same checked
         # response solve supplies every cotangent.
         v = _solve(hessian, direction, iters, tol, norm)
-        data = product(v)
+        jv = formula.product(x, v)
+        data = _apply(encoding, jv)
         prior = lam * v
         penalty = float(((x0.double() - x.double()) * v.double()).sum())
         if not (
@@ -139,9 +189,28 @@ def response(
             and math.isfinite(penalty)
         ):
             raise RuntimeError("nonfinite stationary cotangent")
+        if map_cotangent:
+            # The maps occur in E.H and E. Reduce over contrasts only,
+            # preserving one complex spatial cotangent per coil.
+            pull = transform.H
+            maps = -(_apply(pull, error) * jv.conj()).sum(1)
+            maps -= (_apply(pull, data) * signal.conj()).sum(1)
+            if not torch.isfinite(maps).all():
+                raise RuntimeError("nonfinite stationary map cotangent")
+            return data, prior, penalty, maps
         return data, prior, penalty
 
-    rhs = formula.adjoint(x, _apply(back, direction)) - dlam * (x - x0)
+    if dmaps is not None:
+        change = dmaps[:, None]
+        direction = direction - _apply(transform, change * signal)
+        # Also vary the adjoint acting on the nonzero data residual.
+        pulled = _apply(back, direction) - (
+            change.conj() * _apply(transform.H, error)
+        ).sum(0)
+        del signal, error
+    else:
+        pulled = _apply(back, direction)
+    rhs = formula.adjoint(x, pulled) - dlam * (x - x0)
     if dx0 is not None:
         rhs += lam * dx0
     return _solve(hessian, rhs, iters, tol, norm)
