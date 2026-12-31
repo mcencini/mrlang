@@ -30,9 +30,7 @@ inline void real_sweeps(int axes, int functions, int local, Emit emit) {
     emit(RealSweep{i + 1 == functions ? Sweep::Leave : Sweep::Cross, i + 1, 0});
   }
 }
-} // namespace mrlang
 
-namespace mrlang {
 // Lower an execution-order list. Each transform changes the domain. Even
 // slots live on the image, odd slots on the spectrum. Identity Fourier
 // pairs do not consume a filter slot. An image between two filters must
