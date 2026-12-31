@@ -26,6 +26,7 @@
 #include <utility>
 #include <vector>
 
+#include "differences.h"
 #include "ops.h"
 #include "schedule.h"
 
@@ -595,6 +596,8 @@ class Compiled {
 public:
   /// Of an input: it is in halves, and its memory is this list's once it is unpacked.
   static constexpr char HALVED = 2;
+  /// ... or in halves of one unit, that of `layer`, and its memory is this list's.
+  static constexpr char ROUGH = 3;
   Nodes steps;
   std::vector<Shape> shapes; // of the arrays
   std::vector<int> inputs, outputs;
@@ -628,6 +631,10 @@ public:
     std::vector<char> back(shapes.size());
     for (std::size_t i = 0; i < std::min(lent.size(), inputs.size()); ++i)
       back[inputs[i]] = lent[i];
+    std::vector<int> there; // in halves of one unit
+    for (int v = 0; v < int(back.size()); ++v)
+      if (back[v] == ROUGH)
+        there.push_back(v);
     for (int v : outputs)
       back[v] = 0;
     for (Node &n : nodes)
@@ -653,7 +660,10 @@ public:
     spent.resize(shapes.size());
     whole = shapes;
     halves.assign(shapes.size(), 0);
-    rough(state);
+    rough(state, whats);
+    for (int v : there)
+      if (spent[v] && dropped(v, whats))
+        halve(v, whats);
     pairs(false); // first, as another one may take a sum from these
     if (card)
       pairs(true);
@@ -953,7 +963,7 @@ private:
   /// The one array of a split goes from turn to turn in half precision where only
   /// passes with its factors read it (common/halves.h): output i is the input
   /// `state[i]`.
-  void rough(const std::vector<int> &state) {
+  void rough(const std::vector<int> &state, const std::vector<What> &whats) {
     for (std::size_t i = 0; i < state.size(); ++i) {
       const int from = state[i], to = outputs[i];
       bool made = false, fits = spent[from] && from != to;
@@ -968,13 +978,94 @@ private:
           fits = fits && made;
         }
       }
+      std::vector<int> all{from, to};
       if (!fits || !made)
-        continue;
-      for (int v : {from, to}) {
-        halves[v] = 1;
-        shapes[v] = {half_entries(shapes[v])};
-      }
+        all = derived(from, to, whats);
+      for (int v : all)
+        halve(v, whats);
     }
+  }
+  /// The array goes in halves; DROP reads it so.
+  void halve(int v, const std::vector<What> &whats) {
+    halves[v] = 1;
+    shapes[v] = {half_entries(shapes[v])};
+    for (Node &n : steps)
+      if (diverges(n, whats) && n.source[0].v == v) {
+        n.kind = DROP;
+        n.adjoint = false;
+      }
+  }
+  /// Whether it is the G^H of finite differences, which a program does otherwise.
+  static bool diverges(const Node &n, const std::vector<What> &whats) {
+    if (n.kind != RUN || n.source.size() != 1 || !n.source[0].c.one())
+      return false;
+    const What &w = whats[n.what];
+    return w.grid && w.plain && !w.grid->pairs && w.back != n.adjoint;
+  }
+  /// Whether only passes read it that can in halves, but for step `but`.
+  bool dropped(int v, const std::vector<What> &whats, std::size_t but = ~std::size_t(0)) const {
+    for (std::size_t i = 0; i < steps.size(); ++i)
+      if (i != but && reads_any(steps[i], v) && steps[i].kind != DROP && !diverges(steps[i], whats))
+        return false;
+    return true;
+  }
+  /// The same in the transpose of such a step, whose duals only DROP reads, and a lift that
+  /// adds to them and goes with the derivatives of the shrinkages behind it as one pass
+  /// (`derived` in layers.h): the arrays from one to the other, or none.
+  std::vector<int> derived(int from, int to, const std::vector<What> &whats) const {
+    if (!spent[from] || from == to || std::count(outputs.begin(), outputs.end(), from))
+      return {};
+    std::size_t at = steps.size();
+    for (std::size_t i = 0; i < steps.size(); ++i) {
+      const Node &n = steps[i];
+      if (n.kind == LIFT && n.source.back().v == from)
+        at = i;
+    }
+    if (at == steps.size() || !dropped(from, whats, at))
+      return {};
+    const Node &lift = steps[at];
+    const What &g = whats[lift.what];
+    const bool field = lift.part & FIELD;
+    if (lift.when != ALWAYS || lift.factors != NONE || !(lift.part & IMAGE) || field == g.plain ||
+        g.grid->pairs || lift.source.size() != 2u + field)
+      return {};
+    std::vector<int> all{from, lift.out};
+    const int64_t n = entries(g.image), rank = g.grid->rank;
+    int part = 0;
+    for (std::size_t i = at + 1; i < steps.size() && part < 1 + field; ++i) {
+      const Node &next = steps[i];
+      if (next.when != ALWAYS || next.dual != NONE || next.learned != NONE)
+        return {};
+      if (next.kind == SUM) {
+        if (next.source.size() != 1 || !next.source[0].c.one() || next.source[0].v != all.back())
+          return {};
+        all.push_back(next.out);
+        continue;
+      }
+      if (next.kind != TANGENT || next.out != all.back() || next.part != part)
+        return {};
+      const What &w = whats[next.what];
+      const int64_t count = part ? rank * (rank + 1) / 2 : rank;
+      if (bool(w.second) != field || (field && w.split != n * rank) ||
+          !mrlang_solvers::Tangent<mrlang_solvers::cx *>::fits(part ? *w.second : *w.first, n,
+                                                               int(count)))
+        return {};
+      ++part;
+    }
+    if (part != 1 + field || all.back() != to)
+      return {};
+    for (std::size_t k = 1; k < all.size(); ++k) // nobody else sees one on the way
+      for (std::size_t i = 0; i < steps.size(); ++i)
+        if (all[k] != to && reads_any(steps[i], all[k]) && (i <= at || i > at + 4))
+          return {};
+        else if (all[k] == to && reads_any(steps[i], to))
+          return {};
+    return all;
+  }
+  static bool reads_any(const Node &n, int v) {
+    bool found = false;
+    n.reads([&](int r) { found |= r == v; });
+    return found;
   }
 
   int extra(int like) {
@@ -1466,12 +1557,16 @@ private:
       if (s.kind == LIFT) {
         o.terms -= bool(s.part & IMAGE) + bool(s.part & FIELD);
         o.in[0] = o.in[1] = NONE;
+        for (int k = 0; k < bool(s.part & IMAGE) + bool(s.part & FIELD); ++k)
+          o.last |= (last[s.source[k].v] == int(i)) << slot(s, k);
       }
       if (s.kind == SUM) {
         const std::vector<int> all = arrays(s.second, arrays(s.source));
         o.terms = int32_t(all.size());
-        for (std::size_t k = 0; k < all.size(); ++k)
+        for (std::size_t k = 0; k < all.size(); ++k) {
           o.in[k] = cell[all[k]];
+          o.last |= (last[all[k]] == int(i)) << k;
+        }
       }
       for (std::size_t k = 0; k < (s.kind == SUM ? 0 : s.source.size()); ++k)
         o.in[slot(s, int(k))] = cell[s.source[k].v];
@@ -1479,11 +1574,12 @@ private:
         o.in[0] = cell[s.point];
       o.out = at(s.out);
       o.dual = at(s.dual);
-      o.size = entries(shapes[s.out != NONE ? s.out : s.source[0].v]);
+      o.size = entries(whole[s.out != NONE ? s.out : s.source[0].v]);
       if (s.learned != NONE)
         o.result = &numbers[i];
       o.factors = at(s.factors);
-      o.half = (s.kind == FACTORS || s.factors != NONE) && halves[s.source.back().v];
+      o.half = (s.kind == FACTORS || s.factors != NONE || s.kind == LIFT || s.kind == DROP) &&
+               halves[s.source.back().v];
       if (const int from = s.kind == SHRINK || s.kind == FACTORS ? s.what : s.shrunk;
           from != NONE) {
         o.point = whats[from].point;
@@ -1584,6 +1680,7 @@ public:
   int count = 0;            // of the learned scalars
   int measured = 0;         // of the numbers it returns, see `measure`
   bool card = false;        // its lists run on one, see `Compiled::pairs`
+  bool results = false;     // see `result`
 
   int array(Shape shape) {
     entries(shape); // validate before the descriptor enters the list
@@ -1629,6 +1726,25 @@ public:
         inputs.push_back(v);
   }
 
+  /// The shrinkage whose result is kept in the place of the input v that it reads, or null.
+  /// An input is there anyway and nothing has to be made for it, but in halves its result
+  /// is far closer to the derivative: rounding v moves entries over the threshold, and the
+  /// zeros of a result are exact.  With `results`, for a step whose gradient is taken many
+  /// times: that is one more pass.
+  const Node *result(int v) const {
+    if (!results || count || std::find(inputs.begin(), inputs.end(), v) == inputs.end())
+      return nullptr;
+    const Node *found = nullptr;
+    for (const Node &n : nodes) {
+      if (n.source.empty() || n.source[0].v != v || (n.kind != SHRINK && n.kind != CLAMP && !proximal(n)))
+        continue;
+      if (found || n.kind != SHRINK || n.what == NONE || whats[n.what].point)
+        return nullptr;
+      found = &n;
+    }
+    return found;
+  }
+
   /// The step itself, of whose outputs somebody `reads` these.  It also returns what it
   /// keeps, `saved`; the inputs that are `lent` lose their values.
   Compiled *forward(const std::vector<Kept> &saved, const Flags &lent, const Flags &reads) const {
@@ -1652,6 +1768,13 @@ public:
               at = i + 1;
         }
         all.insert(all.begin() + at, sum(v, std::move(terms)));
+      } else if (const Node *n = result(v)) { // last, over v where nobody has that
+        Node last = *n;
+        v = int(sizes.size());
+        sizes.push_back(Shape(sizes[k.v]));
+        last.out = v;
+        last.dual = NONE;
+        all.push_back(std::move(last));
       }
       made.push_back(v);
     }
@@ -1717,7 +1840,8 @@ public:
   /// what it wants of the step, of which with `fresh` it may use the memory,
   /// and those gradients, of which `lent` lose their values.  `packed`, by array of
   /// `saved(needs)`: those that are there in halves (`Stored`).  Where only passes that
-  /// read them so have them, they stay so if that takes less memory: see `light`.
+  /// read them so have them, they stay so if that takes less memory: see `light`.  A
+  /// gradient that `lent` says is `Compiled::ROUGH` may be in halves, see `rough` there.
   /// `some`: the inputs whose gradients anybody reads, all that need one or fewer; those
   /// of the learned scalars are not made then.
   Backward backward(const Flags &needs, const Flags &some, const Flags &given, const Flags &lent,
@@ -1733,9 +1857,10 @@ public:
   /// `first`, by input, unless empty: a turn takes v to g + J^T v instead, for the g of
   /// those inputs that have one, which are the last inputs in the place of the sums.  That
   /// holds v alone, not d and the sum, but does not know how large d is.  `mixed`: for
-  /// Anderson acceleration.
+  /// Anderson acceleration.  `rough`: the v of duals start as zero and are in halves where
+  /// that can be, see `Compiled::rough`.
   Backward adjoint(const Flags &needs, const Flags &some, const std::vector<int> &after,
-                   const Flags &first, bool mixed);
+                   const Flags &first, bool mixed, bool rough);
 
   /// The list that turns changes of the inputs that `moved` into those of the outputs,
   /// at the learned scalars as they are.  Its inputs are what it wants of the step, then
@@ -1801,7 +1926,8 @@ protected:
   template <class F> int shrunk(const Node &n, Terms pull, F learned, bool rest = false) {
     const int w = n.source[0].v;
     // An input is kept anyway; otherwise the result is, not another array.
-    const bool lifted = std::find(step.inputs.begin(), step.inputs.end(), w) == step.inputs.end();
+    const bool given = std::find(step.inputs.begin(), step.inputs.end(), w) != step.inputs.end();
+    const bool lifted = !given || step.result(w);
     const int parts = n.kind == SHRINK && step.whats[n.what].second ? 2 : 1;
     for (int part = 0; part < parts; ++part) { // one after the other in its array
       Node &back = apply(n, n.kind == SHRINK ? TANGENT : MASK, n.out, std::move(pull));
@@ -1813,7 +1939,7 @@ protected:
         back.t = Coefficient{part ? step.whats[n.what].ratio : 1, {}} * n.t;
         learned(back);
       }
-      const int point = old({lifted ? n.out : w});
+      const int point = old({given ? w : n.out});
       nodes.back().point = point;
       pull = {{{}, out}};
     }
@@ -2380,7 +2506,7 @@ inline Step::Backward Step::tangent(const Flags &needs, const Flags &moved, cons
 
 inline Step::Backward Step::adjoint(const Flags &needs, const Flags &some,
                                     const std::vector<int> &after, const Flags &first,
-                                    bool mixed) {
+                                    bool mixed, bool rough) {
   Flags given(outputs.size());
   for (int i : after)
     given.at(i) = 1;
@@ -2430,7 +2556,7 @@ inline Step::Backward Step::adjoint(const Flags &needs, const Flags &some,
   }
   const Flags compared(state.size(), mixed);
   out.list = repeated(std::move(t.nodes), std::move(t.shapes), std::move(from), std::move(made),
-                      state, compared, whats, terms ? 2 : 0, false, false, card);
+                      state, compared, whats, terms ? 2 : 0, rough, false, card);
   out.list->series = terms || mixed;
   return out;
 }

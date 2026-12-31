@@ -42,6 +42,13 @@ from ._epg import (
     simulate,
     simulation_kind,
 )
+from ._epg_profile import (
+    _borrow,
+    _check_cotangent,
+    _check_maps,
+    _check_profile,
+    _profile_input,
+)
 from ._links import PER_ROW, PER_SAMPLE, Links
 from ._pools import (
     POOL_PROPERTIES,
@@ -105,6 +112,14 @@ def adjoint(
 
     With a ``direction`` in the tissue, the derivative of that gradient along
     it, while the cotangent moves along ``change``."""
+    if tables.profile is not None and cotangent.device.type == "cpu":
+        reads = (cotangent, change, *(direction or {}).values())
+        with _borrow(tables, tissue, reads):
+            return _profile_adjoint(tables, tissue, cotangent, direction, change)
+    return _profile_adjoint(tables, tissue, cotangent, direction, change)
+
+
+def _profile_adjoint(tables, tissue, cotangent, direction, change):
     if tables.profile is not None and tables.profile.shape[0] > 1:
         places = tables.across_slice()  # the signal is their mean
         parts = [adjoint(t, tissue, cotangent, direction, change) for t in places]
@@ -171,6 +186,10 @@ def _sweep(tables, tissue, cotangent, direction, change, pools=None):
     """One call of the module.  With ``pools`` the tissue holds only the maps
     that act on a pulse."""
     device, voxels = cotangent.device, cotangent.shape[-1]
+    if tables.profile is not None:
+        _check_cotangent(cotangent, tables.samples, voxels, device=device)
+        if change is not None:
+            _check_cotangent(change, tables.samples, voxels, device=device)
     lib = adjoint_library(device.type)
     if lib is None:
         raise NotImplementedError(
@@ -187,6 +206,12 @@ def _sweep(tables, tissue, cotangent, direction, change, pools=None):
 
     held = {n: flat(t) for n, t in tissue.items() if n not in PER_PULSE}
     moved = {n: flat(t) for n, t in (direction or {}).items()}
+    if tables.profile is not None:
+        _check_maps(
+            (t for maps in (held, moved) for name, t in maps.items() if name in TISSUE),
+            voxels,
+            device,
+        )
     v = cotangent.detach().resolve_conj().resolve_neg().contiguous()
     dv = (
         None
@@ -203,23 +228,48 @@ def _sweep(tables, tissue, cotangent, direction, change, pools=None):
     p.cotangent_direction = None if dv is None else dv.data_ptr()
     p.by_tissue = by_tissue.data_ptr()
     p.rows, p.samples, p.coefficients, p.outputs = rows, samples, 1, samples
-    if tables.profile is not None:
-        shapes = tables.profile_on(device)
-        p.profile, p.knots = shapes.data_ptr(), shapes.shape[1]
     p.states, p.voxels, p.sets = states, voxels, 1 + tables.phased
-    p.int_width, p.value_width, p.sample_width = pi.shape[1], pv.shape[1], si.shape[1]
     p.time_width, p.winding = st.shape[1], tables.winding
     p.washout = tables.washout
+    shims = None
     if DRIVEN[0] in tissue:
         shims, alone = driven_rows(tissue), tissue[DRIVEN[0]].shape[1]
         p.driven = shims.shape[0] // 3
         by_shims = torch.zeros((parts, 3 * p.driven, voxels), device=device)
         p.shims, p.by_shims = shims.data_ptr(), by_shims.data_ptr()
+    if tables.profile is not None:
+        shapes = tables.profile_on(device)
+        _check_profile(
+            *((pi, pv), shapes, held.get("B1"), voxels, shims, pools is not None),
+            native=True,
+            device=device,
+            rows=tables.pulse_ints,
+        )
+        if "B1" in moved:
+            tangent = _profile_input(
+                moved["B1"], 1, torch.float32, "B1 tangent", device=device
+            )
+            if tangent.numel() != voxels:
+                raise ValueError("EPG B1 tangent size must match voxel count")
+        p.profile, p.knots = shapes.data_ptr(), shapes.shape[1]
+    elif pools is not None:
+        raise ValueError("EPG adjoint with pools requires a profile")
+    p.int_width, p.value_width, p.sample_width = pi.shape[1], pv.shape[1], si.shape[1]
     numbers = 3 * p.sets
     if pools is not None:
         p.pools, p.semisolid, value, slope, by_exchange, lines = pools
         if lines is not None:
             lines = [None if t is None else t.contiguous() for t in lines]
+            # absorbed() uses two successive rows for each shape.
+            for line in lines:
+                if line is None:
+                    continue
+                _profile_input(line, 2, torch.float32, "absorption", device=device)
+                if (
+                    line.shape != (2 * shapes.shape[0], voxels)
+                    or line.shape[0] >= 2**31
+                ):
+                    raise ValueError("EPG absorption table does not match profile")
             p.lines = lines[0].data_ptr()
             p.lines_direction = None if lines[1] is None else lines[1].data_ptr()
         p.exchange, p.by_exchange = value.data_ptr(), by_exchange.data_ptr()
@@ -445,6 +495,8 @@ def _generated(tables, tissue, cotangent, kind, wrt=(), pools=None):
     """One sweep back by a kernel of the compiler's: ``mri.epg`` with ``back``.
     With ``pools`` the tissue holds only the maps that act on a pulse."""
     device, voxels = cotangent.device, cotangent.shape[-1]
+    if tables.profile is not None:
+        _check_cotangent(cotangent, tables.samples, voxels, 1 + len(wrt), device)
     step = _at_once(tables, device, *(pools or (1, False))[:2], len(wrt))
     if voxels > step:
         parts = []
@@ -477,18 +529,26 @@ def _generated(tables, tissue, cotangent, kind, wrt=(), pools=None):
     names += ("D",) * ("diffusion" in kind) + ("velocity",) * ("flow" in kind)
     given = [maps[n].detach().to(torch.float32) for n in names]
     if tables.profile is not None:
-        given.append(tables.profile_on(device))
+        _check_maps(given, voxels, device)
+        profile = tables.profile_on(device)
+        given.append(profile)
     driven = by_shims = None
     if "shims" in kind:
         driven = driven_rows(maps)
         by_shims = torch.zeros_like(driven)
         given.append(driven)
+    if tables.profile is not None:
+        _check_profile(
+            *(table, profile, given[2], voxels, driven, pools is not None),
+            device=device,
+            rows=tables.pulse_ints,
+        )
     if pools:
         given += [exchange.contiguous(), lines.contiguous()]
     numbers = _numbers(tables, count, semisolid, len(wrt))
     entries = rows * PER_PULSE_BACK + samples * PER_SAMPLE_BACK
     by_tissue = torch.empty((len(TISSUE), voxels), device=device)
-    v = torch.view_as_real(cotangent.detach().resolve_conj()).flatten(-2)
+    v = torch.view_as_real(cotangent.detach().resolve_conj().resolve_neg()).flatten(-2)
     given += [tables.states, v[:, 0].contiguous()]
     if wrt:
         one = torch.ones(voxels, device=device)

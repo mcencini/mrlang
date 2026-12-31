@@ -3,7 +3,8 @@ name: tests
 on:
   pull_request:
     # A draft is built, and nvcc reads it; its tests run once it is marked as ready.
-    types: [opened, synchronize, reopened, ready_for_review]
+    # Closed: a run without jobs, which ends the one before it (`concurrency`).
+    types: [opened, synchronize, reopened, ready_for_review, closed]
     # What no test reads: the proofs have a workflow of their own.
     paths-ignore: [verification/**, docs/**, .github/workflows/formal-verification.yml]
   push:
@@ -15,7 +16,7 @@ permissions:
 
 # A push makes the run of the one before it needless; it leaves no files to anybody.
 concurrency:
-  group: tests-${{ github.ref }}
+  group: tests-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -24,6 +25,7 @@ jobs:
   # before is found by its content (`MRLANG_OBJECTS`: src/mrlang/_compile.py and
   # tools/objects.py), so a change compiles the kernels it changes and no others.
   libraries:
+    if: github.event.action != 'closed'
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -81,6 +83,35 @@ jobs:
           retention-days: 3
           if-no-files-found: error
           overwrite: true  # the same tree when the whole run is started again
+
+  # What a pull request does to the kernels of a card, in the machine code of the card that
+  # we measure on: registers that leave room for fewer blocks, spill, stack.  A list to
+  # read (issue 412, S3), no gate, as a change may trade one for another on purpose.
+  machine-code:
+    if: github.event_name == 'pull_request' && github.event.action != 'closed'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - name: Whether card code changed
+        id: card
+        run: |
+          changed=$(git diff --name-only HEAD^1 HEAD -- runtime/cuda runtime/common tools/machine_code.py)
+          echo "$changed"
+          echo "changed=$([ -n "$changed" ] && echo 1)" >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/compiler
+        if: steps.card.outputs.changed
+      - name: Compare with the base
+        if: steps.card.outputs.changed
+        run: |
+          python tools/check_cuda.py --fetch 12.9.1 build/cuda
+          export NVCC="$PWD/build/cuda/bin/nvcc" PYTHONPATH=src
+          python tools/machine_code.py runtime/cuda/lines/any.cu --generated 40 \
+            --against HEAD^1 --report > build/machine_code.txt
+          cat build/machine_code.txt
+          { echo '```'; head -c 900000 build/machine_code.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
   # One after the other the files take three hours.  A pull request into another one's
   # branch runs those that its change touches: that branch's own runs them all.

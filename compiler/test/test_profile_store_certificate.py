@@ -1,0 +1,249 @@
+"""Check CPU EPG output stores and their full-vector and tail branches."""
+
+import ctypes
+import functools
+import re
+import shutil
+import subprocess
+from pathlib import Path
+from string import Template
+
+import pytest
+import test_indirect_certificate as indirect
+import test_profile_launch_certificate as launch
+from test_indirect_certificate import change, match
+
+pytestmark = indirect.pytestmark
+CHECKED = (
+    indirect.parallel.ROOT / "verification/MriVerification/ProfileStoreProducts.lean"
+)
+STORE = Template(Path(__file__).with_name("profile-store.ll.in").read_text())
+
+
+@functools.cache
+def compiled(lanes, projected=False):
+    from mrlang._epg import epg_form
+
+    form = epg_form((), True, True, projected, 0, "profile")
+    return indirect.compile_cpu(form, f"--mri-lower-epg=lanes={lanes}")
+
+
+def projected_reads(worker, start, base, lanes, scratch):
+    """Match both complete scratch read orders, returning the real pointer.
+
+    The real and imaginary arrays always start at off and off | 1.
+    Follow their exact SSA names into the output shuffle and derivative reads.
+    """
+    v = f"<{lanes} x float>"
+    off = base - 6
+
+    def load(ptr, index):
+        return [
+            f"%{ptr} = getelementptr {v}, ptr %{scratch}, i64 %{index}",
+            f"%{ptr+1} = load {v}, ptr %{ptr}, align {4*lanes}",
+        ]
+
+    def imag(index):
+        return [f"%{index} = or disjoint i64 %{off}, 1", *load(index + 1, index)]
+
+    body = worker[start - 5 : start]
+    if body == load(base - 5, off) + imag(base - 3):
+        return base - 5, base - 1
+    if body == imag(base - 5) + load(base - 2, off):
+        return base - 2, base - 3
+    raise ValueError("unexpected projection scratch loads")
+
+
+def extract(text, lanes, *, projected=False):
+    # This is the packet accepted in ProfileLaunchProducts. The other
+    # widths change only the group size in the static loop.
+    if launch.route(text, lanes) != launch.extract(compiled(4)):
+        raise ValueError("unexpected worker packet")
+    header = "define internal void @mrlang_kernel_voxels("
+    worker = list(launch.function(text, header))[1:]
+    (base,) = (
+        int(m[1]) for line in worker if (m := re.match(r"%(\d+) = shl i64 %0, ", line))
+    )
+    # More B1 and tissue lanes add instructions before this slice. Adjust
+    # only the local SSA and label numbers. ABI operands stay fixed.
+    delta = base - 1417
+
+    def lift(s):
+        return re.sub(
+            r"(?m)(?<=%)(1\d{3})\b|^1\d{3}(?=:)", lambda m: str(int(m[0]) + delta), s
+        )
+
+    if not projected:
+        for line in (
+            "%1241 = mul i64 %1238, %21",
+            "%1242 = getelementptr i32, ptr %17, i64 %1241",
+            "%1391 = getelementptr i32, ptr %1242, i64 2",
+            "%1392 = load i32, ptr %1391, align 4",
+            "%1393 = sext i32 %1392 to i64",
+        ):
+            if lift(line) not in worker:
+                raise ValueError("unexpected sample-row address")
+
+    first = next(i for i, line in enumerate(worker) if line.startswith(f"%{base} ="))
+    end = worker.index(lift("1435:"))
+    body = worker[first:end]
+    # Refuse extra uses of the output descriptor or derived pointers,
+    # and any incoming edge bypassing the full-vector test.
+    protected = {79, 80, 81, 84} | {
+        k + delta for k in (1421, 1422, 1424, 1425, 1426, 1431, 1433, 1434)
+    }
+    for line in worker[:first] + worker[end:]:
+        if any(int(ref) in protected for ref in re.findall(r"%(\d+)\b", line)):
+            raise ValueError("unexpected signal pointer or branch")
+    words = lanes * 2
+    (start,) = match(r"%\d+ = shl i64 %0, (\d+)", body[0])
+    (threshold,) = match(r"%\d+ = icmp sgt i64 %\d+, (\d+)", body[3])
+    (tail,) = match(r"%\d+ = shl i32 %\.tr, (\d+)", body[14])
+    mask = match(
+        rf"%\d+ = icmp sgt <{words} x i32> %\d+, <"
+        + ", ".join([r"i32 (\d+)"] * words)
+        + ">",
+        body[17],
+    )
+    pair = [k for j in range(lanes) for k in (j, j + lanes)]
+    expected = STORE.substitute(
+        LANES=lanes,
+        WORDS=words,
+        ORDER=", ".join(f"i32 {n}" for n in pair),
+        START=start,
+        THRESHOLD=threshold,
+        TAIL=tail,
+        MASK=", ".join(f"i32 {n}" for n in mask),
+    )
+    if projected:
+        # The projection certificate checks the coefficient/part row definition.
+        expected = expected.replace("%1393,", "%1410,")
+        real, imag = projected_reads(worker, first, base, lanes, 245 + delta - 57)
+        expected = expected.replace("%1416,", f"%{imag-delta},").replace(
+            "%1413,", f"%{real+1-delta},"
+        )
+    if body != lift(expected).splitlines():
+        raise ValueError("unexpected signal store")
+    terms = [lanes, lanes.bit_length() - 1, start, threshold, tail]
+    layout = f"⟨{', '.join(map(str, terms))}, [{', '.join(mask)}]⟩"
+    return layout, body, delta
+
+
+def certificates():
+    yield """-- Generated by compiler/test/test_profile_store_certificate.py
+import MriVerification.ProfileStore
+
+namespace MriVerification.ProfileStoreProducts
+open ProfileStore
+"""
+    widths = sorted(set(indirect.parallel._compile._LANES.values()))
+    assert widths == [4, 8, 16]
+    for n in widths:
+        text = compiled(n)
+        record, _, _ = extract(text, n)
+        yield f"example : Layout.accepts {record} := by decide"
+        for pattern, new in (
+            (r"shl i64 %0, 1", "shl i64 %0, 2"),
+            (rf"(icmp sgt i64 %\d+, ){n-1}\n", rf"\g<1>{n-2}\n"),
+            (r"shl i32 %\.tr, 1", "shl i32 %.tr, 2"),
+            (rf"(icmp sgt <{2*n} x i32> %\d+, <i32 )0,", r"\g<1>1,"),
+        ):
+            wrong, count = re.subn(pattern, new, text)
+            assert count == 1
+            changed, _, _ = extract(wrong, n)
+            assert changed != record
+            yield f"example : ¬ Layout.accepts {changed} := by decide"
+        yield ""
+    yield "end MriVerification.ProfileStoreProducts"
+
+
+def test_profile_store_products():
+    assert "\n".join(certificates()) + "\n" == CHECKED.read_text()
+
+
+@pytest.mark.parametrize("lanes", [4, 8, 16])
+def test_refuse_mutated_output(lanes):
+    text = compiled(lanes)
+    _, body, delta = extract(text, lanes)
+    jump = f"br label %{225+delta}"
+    for old, new in (
+        ("ptr %80, i64 %81", "ptr %80, i64 %82"),
+        (body[7], body[7].replace("%84", "%83")),
+        (body[4], body[4].replace(f"%{1426+delta}", f"%{1421+delta}")),
+        (body[9], body[9].replace(f"%{1417+delta}", "%0")),
+        (body[10], body[10].replace("align 4", "align 8")),
+        (body[13], body[13].replace("trunc i64", "trunc i32")),
+        (body[17], body[17].replace("sgt", "sge")),
+        (body[22], body[22].replace(f"%{1430+delta}", "poison")),
+        (f"ptr %{1242+delta}, i64 2", f"ptr %{1242+delta}, i64 3"),
+        (jump, f"br label %{1421+delta}"),
+        (jump, "store float 0.0, ptr %80\n  " + jump),
+        ("shl i64 %69, ", "lshr i64 %69, "),
+        ("ptr %loadgep_50, i64 %55", "ptr %loadgep_48, i64 %55"),
+    ):
+        with pytest.raises(ValueError):
+            extract(change(text, old, new), lanes)
+
+
+@pytest.mark.parametrize("lanes", [4, 8, 16])
+def test_execute_store_slice(tmp_path, lanes):
+    """Run the exact worker branches on padded rows, including every tail."""
+    clang = shutil.which("clang-18") or shutil.which("clang")
+    if not clang:
+        pytest.skip("needs clang to execute the LLVM slice")
+    _, body, delta = extract(compiled(lanes), lanes)
+    # Isolate the checked instructions. Prefix numeric SSA and block names
+    # to avoid requiring definitions for the rest of the worker.
+    code = re.sub(r"%(\d+)", r"%v\1", "\n".join(body))
+    code = re.sub(r"(?m)^(\d+):", r"v\1:", code)
+    words = 2 * lanes
+    wrapper = f"""
+declare void @llvm.masked.store.v{words}f32.p0(
+    <{words} x float>, ptr, i32 immarg, <{words} x i1>)
+define void @emit(i64 %v0, i64 %v1, ptr %v80, i64 %v81, i64 %v84,
+                  i64 %v{1393+delta}, ptr %real, ptr %imag) {{
+  %v{1413+delta} = load <{lanes} x float>, ptr %real, align 4
+  %v{1416+delta} = load <{lanes} x float>, ptr %imag, align 4
+{code}
+v{1435+delta}:
+  ret void
+}}
+"""
+    lib = tmp_path / "store.so"
+    subprocess.run(
+        [clang, "-O3", "-shared", "-fPIC", "-x", "ir", "-", "-o", lib],
+        input=wrapper,
+        check=True,
+        text=True,
+        capture_output=True,
+    )
+    emit = ctypes.CDLL(str(lib)).emit
+    n, ptr = ctypes.c_int64, ctypes.c_void_p
+    emit.restype = None
+    emit.argtypes = [n, n, ptr, n, n, n, ptr, ptr]
+    vector = ctypes.c_float * lanes
+    for v in range(1, 2 * lanes + 2):
+        pitch = 2 * v + 2 * lanes
+        padding = [-333.0] * (3 * pitch)
+        output = (ctypes.c_float * len(padding))(*padding)
+        # Fill just the middle row, from a pointer offset by two floats.
+        for start in reversed(range(0, v, lanes)):
+            sample = range(start + 1, start + lanes + 1)
+            emit(
+                start,
+                v,
+                ctypes.byref(output, 8),
+                0,
+                pitch,
+                1,
+                vector(*sample),
+                vector(*(-x for x in sample)),
+            )
+        padding[2 + pitch : 2 + pitch + 2 * v] = [
+            x for j in range(1, v + 1) for x in (j, -j)
+        ]
+        assert list(output) == padding
+
+
+if __name__ == "__main__":
+    print("\n".join(certificates()))

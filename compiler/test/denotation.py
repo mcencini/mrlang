@@ -944,6 +944,88 @@ class Meaning:
             return self._by_unit(lambda: mix(w(), axis, packed))
         return mix(w, step.attrs["axis"], step.attrs.get("packed", False))
 
+    def _mri_stencil(self, step, given, *factors):
+        # Enumerate forward edges. The adjoint scatters those same edges
+        # rather than deriving a second set of displacements.
+        periodic = step.attrs["periodic"]
+        offsets = step.attrs["offsets"]
+        rank = len(periodic)
+        clamp = step.attrs.get("clamp", [False] * rank)
+
+        routes = step.attrs.get("routes")
+        channels = step.attrs.get("factor_channels")
+        active = step.attrs.get("active_terms")
+        terms = len(offsets) // rank
+        domain, codomain = ends(step.types[0])
+        strides = step.attrs.get("strides", [1] * rank)
+        grid = (given.shape if step.attrs.get("by_weights") else domain)[-rank:]
+
+        def index(grid, p, source, shifts, t):
+            q = []
+            for a, n in enumerate(grid):
+                i = p[a] * strides[a] + shifts[t * rank + a]
+                if clamp[a]:
+                    i = max(0, min(i, n - 1))
+                if not periodic[a] and not 0 <= i < n:
+                    return None
+                q.append(i % n)
+            return (*source, *q)
+
+        def apply(x, weights, adjoint):
+            out = np.zeros(domain if adjoint else codomain, dtype=x.dtype)
+            for p in np.ndindex(*codomain[-rank:]):
+                for t in range(terms):
+                    if active is not None and not active[t]:
+                        continue
+                    if routes is None:
+                        target, source, slot = p, (), t
+                    else:
+                        o, i, slot = routes[3 * t : 3 * t + 3]
+                        target, source = (o, *p), (i,)
+                    q = index(grid, p, source, offsets, t)
+                    if q is None:
+                        continue
+                    w = weights[slot] if weights.ndim == 1 else weights[(slot, *p)]
+                    for j, factor in enumerate(factors):
+                        chosen = source
+                        if channels is not None:
+                            c = channels[j * terms + t]
+                            if c == -1:
+                                continue
+                            chosen = (c,) if routes is not None else ()
+                        shifts = step.attrs["factor_offsets"][j * len(offsets) :]
+                        r = index(grid, p, chosen, shifts, t)
+                        if r is None:
+                            break
+                        w = w * factor[r]
+                    else:
+                        if adjoint:
+                            out[q] += w.conjugate() * x[target]
+                        else:
+                            out[target] += w * x[q]
+            return out
+
+        if not step.attrs.get("by_weights"):
+            return Operator(
+                lambda x: apply(x, given, False), lambda y: apply(y, given, True)
+            )
+
+        shape, _ = ends(step.types[0])
+        real = "complex<" not in step.types[0].split(" -> ")[0]
+
+        def back(y):
+            # Probe coefficient basis vectors through the forward sum.
+            result = np.empty(shape, dtype=float if real else complex)
+            basis = np.zeros_like(result)
+            for i in np.ndindex(*shape):
+                basis[i] = 1
+                value = np.vdot(apply(given, basis, False), y)
+                result[i] = value.real if real else value
+                basis[i] = 0
+            return result
+
+        return Operator(lambda w: apply(given, w, False), back)
+
     def _mri_grad(self, step):
         return differences(step.attrs["axes"])
 

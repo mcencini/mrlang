@@ -198,7 +198,7 @@ def _more(f: LinearOperator, count: int, ndim: int) -> LinearOperator | None:
             maps = maps[:, 0]
         if maps.dim() != ndim + 1 or len(f.ishape) != ndim + 1:
             return None
-        kept = torch.bfloat16 if f.pairs else None
+        kept = torch.bfloat16 if f.pairs else torch.complex64 if f._asked else None
         return _coils.coils_of(maps.unsqueeze(1), wider(f.ishape), storage=kept)
     if type(f) in (_Ramp, Sampling, Diagonal):
         w = as_given(f)
@@ -243,7 +243,7 @@ def _shared(f: LinearOperator, count: int, ndim: int) -> LinearOperator | None:
         maps = _coils.maps_of(f)
         if maps.dim() != ndim + 1 or len(f.ishape) != ndim:
             return None
-        kept = torch.bfloat16 if f.pairs else None
+        kept = torch.bfloat16 if f.pairs else torch.complex64 if f._asked else None
         return _coils.coils_of(maps.unsqueeze(1), (count, *f.ishape), storage=kept)
     if type(f) in (_Ramp, Sampling, Diagonal):
         w = as_given(f)

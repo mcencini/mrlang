@@ -294,10 +294,58 @@ def test_the_gradient_reaches_what_a_function_depends_on(device):
     assert rel(g.flatten(), -(w.conj() * x).real) < 1e-4
 
 
-def test_a_second_derivative_is_refused():
+@pytest.mark.parametrize("quadratic", [True, False])
+def test_shifted_solution_mixed_hessian(quadratic):
     A, b = problem("cpu", (4, 3))
-    lam = torch.tensor(0.5, requires_grad=True)
-    x = mr.cg(A.N, b, lam=lam, iters=60)
+    K = matrix(A.N, "cpu").cdouble()
+    c = cplx(*b.shape, seed=9)
+    db = cplx(*b.shape, seed=18)
+    lam = torch.tensor(0.5)
+
+    def products(rhs, shift, dense):
+        rhs = rhs.requires_grad_()
+        shift = shift.requires_grad_()
+        if dense:
+            x = torch.linalg.solve(
+                K + shift * torch.eye(b.numel(), dtype=K.dtype), rhs.flatten()
+            ).view_as(rhs)
+        else:
+            x = mr.cg(A.N, rhs, lam=shift, iters=80, tol=1e-7, check=1)
+        loss = (c.conj() * x).sum().real
+        if quadratic:
+            loss = loss + x.abs().square().sum()
+        inputs = rhs, shift
+        g, slope = torch.autograd.grad(loss, inputs, create_graph=True)
+        along = (g.conj() * db).sum().real + 0.3 * slope
+        return torch.autograd.grad(along, inputs)
+
+    ref = products(b.cdouble(), lam.double(), True)
+    got = products(b, lam, False)
+    for result, want in zip(got, ref, strict=True):
+        torch.testing.assert_close(result, want.to(result), atol=2e-4, rtol=2e-4)
+
+
+def test_shifted_solution_scalar_and_batched_tangents():
+    normal = mr.Identity((3,))
+    b = cplx(2, 3, seed=7)
+    lam = torch.tensor(0.5)
+    with fwAD.dual_level():
+        z = fwAD.make_dual(lam, torch.tensor(0.25))
+        dx = fwAD.unpack_dual(mr.cg(normal, b, lam=z)).tangent
+    torch.testing.assert_close(dx, -0.25 * b / 1.5**2)
+    lam.requires_grad_()
+    x = mr.cg(normal, b, lam=lam)
+    (g,) = torch.autograd.grad(x.abs().square().sum(), lam, create_graph=True)
+    (h,) = torch.autograd.grad(g, lam)
+    torch.testing.assert_close(h, 6 * b.abs().square().sum() / 1.5**4)
+
+
+@pytest.mark.parametrize("callback", [True, False])
+def test_unshifted_or_callback_second_derivative_is_refused(callback):
+    A, b = problem("cpu", (4, 3))
+    lam = torch.tensor(0.5 if callback else 0.0, requires_grad=True)
+    normal = (lambda v: A.N(v)) if callback else A.N
+    x = mr.cg(normal, b, lam=lam, iters=60)
     (g,) = torch.autograd.grad(x.abs().square().sum(), lam, create_graph=True)
     with pytest.raises(RuntimeError):
         torch.autograd.grad(g, lam, retain_graph=True)
@@ -827,12 +875,15 @@ def test_a_kernel_started_from_python_writes_into_the_loops_array(direct):
 
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(_apply, "_run", watched)
-        if not direct:
+        if not direct:  # nor are they the passes of a processor
+            patch.setenv("MRLANG_COMPOSED", "0")
             patch.setattr(
                 _native.Program,
                 "_kernel",
                 lambda self, s, x, y: self._through(s.op, x, y, "as on a card"),
             )
+        mr.cg(A.N, b, lam=0.1, iters=5, tol=0.0)
+        seen.clear()  # a first solve may time its kernels, from Python
         x = mr.cg(A.N, b, lam=0.1, iters=5, tol=0.0)
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(_native, "library", lambda *_: None)
@@ -1160,7 +1211,9 @@ def test_linear_solves_end_once_the_residual_has_fallen(device, circulant):
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(_native, "library", lambda *_: None)
         there, _ = run(30)
-    assert rel(there, got) < 1e-4
+    # Data moved by its rounding moves this one by up to 1.1e-4, on an ARM processor the
+    # two loops lie 3.3e-4 apart; the solution is 9e-4 away.
+    assert rel(there, got) < 5e-4
     assert torch.equal(run(5, cg_iters=4)[0], run(5, cg_iters=4, cg_drop=0)[0])
     with pytest.raises(ValueError, match="cg_drop"):
         run(5, cg_drop=1.0)

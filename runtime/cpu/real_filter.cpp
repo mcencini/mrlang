@@ -176,7 +176,8 @@ struct Filter {
   /// All filters of a plane that is not transformed along z.
   void plane(const float *from, float *to, int64_t image, int64_t z, float *room) const {
     weigh(from, to, 0, image, z);
-    for (int i = 0; i < p.filters; ++i) {
+    mrlang::real_sweeps(p.axes, p.filters, 2, [&](mrlang::RealSweep pass) {
+      const int i = pass.index;
       const Function &f = p.functions[i];
       rows(to, false);
       if (p.axes == 1) {
@@ -194,7 +195,7 @@ struct Filter {
       }
       rows(to, true);
       weigh(to, to, i + 1, image, z);
-    }
+    });
   }
 
   void run(const float *from, float *to) const {
@@ -209,22 +210,24 @@ struct Filter {
         for (int64_t i = 0; i < all; ++i)
           plane(from + i * size, to + i * size, i / nz, i % nz, room);
       } else {
-        for (int i = 0; i <= p.filters; ++i) {
+        mrlang::real_sweeps(p.axes, p.filters, 2, [&](mrlang::RealSweep pass) {
+          const int i = pass.index;
+          if (pass.kind != mrlang::Sweep::Spectral) {
 #pragma omp for schedule(static)
-          for (int64_t j = 0; j < all; ++j) {
-            float *const here = to + j * size;
-            if (i > 0) {
-              columns(here, true);
-              rows(here, true);
+            for (int64_t j = 0; j < all; ++j) {
+              float *const here = to + j * size;
+              if (i > 0) {
+                columns(here, true);
+                rows(here, true);
+              }
+              weigh(i ? here : from + j * size, here, i, j / nz, j % nz);
+              if (i < p.filters) {
+                rows(here, false);
+                columns(here, false);
+              }
             }
-            weigh(i ? here : from + j * size, here, i, j / nz, j % nz);
-            if (i < p.filters) {
-              rows(here, false);
-              columns(here, false);
-            }
+            return;
           }
-          if (i == p.filters)
-            break;
           const Function &f = p.functions[i];
 #pragma omp for schedule(static) nowait
           for (int64_t j = 0; j < p.images * ny; ++j)
@@ -240,7 +243,7 @@ struct Filter {
             across_first(volume + y * nx, volume + minus * nx, nz, ny * half, f, image, y,
                          reinterpret_cast<Number *>(room));
           }
-        }
+        });
       }
     }
   }
@@ -252,6 +255,10 @@ thread_local const char *why = nullptr;
 } // namespace
 
 extern "C" {
+
+MRLANG_EXPORT int mrlang_cpu_real_bind(const mrlang::RealFactor *terms, int count, int *slots) {
+  return mrlang::bind_real(terms, count, slots, MAX_FILTERS);
+}
 
 /// y = filters x, where `from` and `to` may be the same.  Returns 0, or 1 and
 /// mrlang_cpu_real_filter_error says why.

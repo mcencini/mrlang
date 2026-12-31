@@ -25,6 +25,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import ctypes
+import functools
 import math
 import os
 import threading
@@ -317,10 +318,13 @@ def _alone(op: LinearOperator, device):
     """The ``_Alone`` of ``op``, or None: one at a time works in the arrays."""
     from ._algebra import _Block
 
+    if len(op.ishape) < 3:  # _made_alone needs a Flat or a sum of Flats.
+        yield None
+        return
     asked, factors = _asked(), op._factors()
     if type(op) is _Block and (op.iaxis, op.oaxis) == (None, None):  # a sum
         factors = [f for _, term in op.terms for f in term._factors()]
-    laid = op.__dict__.get("_whole") or op.__dict__.get("_in_lines")
+    laid = any(op.__dict__.get(k) for k in ("_whole", "_in_lines", "_no_passes"))
     normal = device.type == "cpu" and op.ishape == op.oshape and len(factors) >= 5
     seen = _layout._written(factors) if asked and normal and not laid else None
     if seen is None or not _Alone.lock.acquire(blocking=False):
@@ -332,10 +336,42 @@ def _alone(op: LinearOperator, device):
         was, made = op._kept.get(key, (None, None))
         if was != seen or (made is not None and not made.there()):
             made = _made_alone(op, asked, budget)
+            if made is not None and asked < 0 and not _pays(op, made, device):
+                made = None
             op._kept[key] = seen, made
         yield made
     finally:
         _Alone.lock.release()
+
+
+def _pays(op: LinearOperator, made: _Alone, device) -> bool:
+    """Whether a product is faster a few places at a time than the best way through all
+    of it: timed once where there is patience for it, otherwise by the rule, which
+    says so."""
+    from . import _apply, _choices, _composed
+
+    whole = _composed.chosen(op, device, torch.complex64)
+    choice = op._kept.get(("choice", device))
+    if choice is None or "rules" not in choice:  # nothing to choose from, or forced
+        return True
+    if whole is None and (parts := _composed.kernels_of(op, device)) is None:
+        return True
+
+    def runs():
+        ends = 8 * math.prod(op.oshape)
+        x = _choices.example(op.ishape, torch.complex64, device, ends)
+        if x is None:
+            return None
+        out = torch.empty(op.oshape, dtype=torch.complex64)
+        if whole is None:
+            other = functools.partial(_apply._run, parts, x)
+        else:
+            other = functools.partial(whole._apply_native, x, out)
+        return {"places": lambda: made.run(x, out, False), "whole": other}
+
+    costs = {"places": choice["rules_s"], "whole": 1.1 * choice["rules_s"]}
+    case = _composed.case_of(op), choice["rules"], choice["selected"]
+    return _choices.pick("alone", case, costs, runs, device) == "places"
 
 
 def _made_alone(op: LinearOperator, asked: int, budget: int) -> _Alone | None:

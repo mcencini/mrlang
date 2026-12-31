@@ -43,7 +43,7 @@ def test_a_slab_of_maps_made_from_kernels_is_one_kernel(rank, monkeypatch):
 
 
 @pytest.mark.parametrize("coils", [4, 5])
-def test_slabs_add_into_one_answer(coils):
+def test_slabs_add_into_one_answer(coils, monkeypatch):
     """Where a slab is one kernel of a card, those after the first add into the
     answer, and the answer is where the solver wants it: no volume of a slab's
     own.  The card's kernel is played by the CPU's here."""

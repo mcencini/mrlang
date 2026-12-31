@@ -33,6 +33,7 @@ from ._linop import (
     _gram,
     _once,
     as_given,
+    refilled,
 )
 from ._runtime import rewrite_library
 
@@ -142,6 +143,10 @@ class _Held(_Names):
         if not isinstance(g, Multiply) or f._unitary() is not None:
             return super().__call__(f)
         w = as_given(g)
+        # Transform wrappers may have no storage and two views of a primal
+        # can carry different tangents. Use operator identity in that case.
+        if torch._C._functorch.is_functorch_wrapped_tensor(w):
+            return super().__call__(f)
         like = w.shape, w.dtype, w.device, g.ishape, g.oshape, g.pairs
         # Of two copies one may be learned, or written into later.
         apart = live(g) or getattr(g, "_rewritten", False)
@@ -238,7 +243,7 @@ def _varies(f: LinearOperator) -> int | None:
     g, _ = _plain(f)
     if not isinstance(g, Multiply) or g.ishape != g.oshape or g.pairs or live(g):
         return None
-    if getattr(g, "_rewritten", False) or getattr(g, "_refilled", False):
+    if refilled(g):
         return None
     if as_given(g).dtype in (torch.float64, torch.complex128):
         return None
@@ -359,6 +364,28 @@ def _answer(words: tuple[int, ...]) -> list[int]:
     if lib.mrlang_cpu_rewrite(given, room):
         raise RuntimeError("the rules cannot read this product")
     return room[: 1 + ANSWER * room[0]]
+
+
+@functools.lru_cache(maxsize=1024)
+def slab_loop(factors: tuple) -> tuple[int, ...] | None:
+    """The compiler loop for the declared restrictions, in application order.
+    Cache only immutable shape and transition facts. The caller still binds
+    today's weights, slab size, streams and memory budget on each new plan.
+    """
+    words = []
+    for kind, adjoint, domain, image, absent, present, axes in factors:
+        words.extend((kind, adjoint, absent, present, axes, len(domain), len(image)))
+        words.extend(domain)
+        words.extend(image)
+    given = (ctypes.c_int64 * len(words))(*words)
+    out = (ctypes.c_int64 * 7)()
+    lower = rewrite_library().mrlang_cpu_slabs
+    lower.argtypes = [ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p]
+    lower.restype = ctypes.c_int64
+    status = lower(given, len(words), out)
+    if status < 0:
+        raise RuntimeError("the compiler cannot lower this slab product")
+    return tuple(out) if status else None
 
 
 def rewritten(
@@ -605,7 +632,10 @@ def _joined(
         if one is None:
             one = torch.ones((), device=as_given(like).device)
         total = a * one if total is None else total + a * one
-    storage = torch.bfloat16 if narrow else None
+    # Compact operands do not license a second rounding after algebra.
+    from ._rounding import halves
+
+    storage = torch.bfloat16 if narrow and halves() else None
     if isinstance(like, Mix):
         shape = as_given(like).shape
         middle = Mix(

@@ -437,7 +437,10 @@ extern "C" int mrlang_lines_marked_wait(void* stream)
 	return (cudaSuccess == cudaStreamWaitEvent((cudaStream_t)stream, event, 0)) ? 1 : 0;
 }
 
-/* Hands back what the current card holds. */
+/* Hands back what the current card holds, but for the tables of the transforms: a few
+ * KiB for a length, all lengths in one page of 2 MiB, which is the least the driver
+ * gives.  Taken anew after each release, that page came on top of every product.  A
+ * kernel by hand has its tables in its code, which stays on the card as well. */
 extern "C" void mrlang_lines_release(void)
 {
 	mrlang_lines::Card& c = mrlang_lines::card();
@@ -448,11 +451,6 @@ extern "C" void mrlang_lines_release(void)
 		c.held[i] = nullptr;
 		c.sizes[i] = 0;
 	}
-
-	for (auto& t : c.tables)
-		cudaFree(t.second);
-
-	c.tables.clear();
 }
 
 /* What the scratch volumes hold on the cards, for the planner: it hands

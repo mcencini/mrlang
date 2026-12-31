@@ -5,6 +5,7 @@ import math
 import os
 import sys
 import traceback
+from unittest.mock import patch
 
 import mrlang as mr
 import pytest
@@ -398,6 +399,31 @@ def test_solvers_run_the_same_in_every_process(tmp_path):
     processes(2, work_solvers, tmp_path)
 
 
+def work_cg_collectives(rank, size):
+    """Replicated CG vectors leave scalar dot products local to each rank."""
+    from mrlang import _native
+
+    maps = rand(COILS, N, N)
+    mask = (rand(N, N, seed=3).real > 0).float()
+    a = mr.Sense(maps, mask=mask)
+    normal = mr.distribute(a).N
+    b = rand(N, N, seed=4)
+    for count in (1, 5):
+        settings = dict(iters=count, tol=0.0, lam=0.1)
+        _native.solves(b)  # discard counts from the previous unsplit reference
+        with patch.object(dist, "all_reduce", wraps=dist.all_reduce) as calls:
+            x = mr.cg(normal, b, **settings)
+        steps = _native.solves(x)[0].steps
+        same_everywhere(x)
+        close(x, mr.cg(a.N, b, **settings), 1e-4)
+        assert steps == count
+        assert [c.args[0].nbytes for c in calls.call_args_list] == [b.nbytes] * steps
+
+
+def test_replicated_cg_reduces_images_only(tmp_path):
+    processes(2, work_cg_collectives, tmp_path)
+
+
 def work_gradients(rank, size):
     maps, make = encodings()["radial"]
     y = make(maps)(rand(N, N, seed=2)) + 0.1 * rand(COILS, 24, 32, seed=5)
@@ -444,6 +470,32 @@ def work_gradients(rank, size):
 
 def test_gradients_are_those_of_the_whole(tmp_path):
     processes(2, work_gradients, tmp_path)
+
+
+def work_written_maps(rank, size):
+    """Maps written into, by every process and by one: each notices for itself."""
+    maps, make = encodings()["cartesian"]
+    x = rand(N, N)
+    for learned in (False, True):
+        c = maps.clone().requires_grad_(learned)
+        whole = make(c)
+        D = mr.distribute(whole)
+        normal, back = D.N, D.H
+        with torch.no_grad():
+            normal(x)
+            c.mul_(2)
+            close(D(x), 2 * D.share(make(maps)(x)))
+            same_everywhere(normal(x))
+            close(normal(x), 4 * make(maps).N(x))
+            close(back(D(x)), 4 * make(maps).N(x))
+            if rank == 0:
+                c.div_(2)  # its coils count once from here on, the others' four times
+            close(D(x), (1 + (rank > 0)) * D.share(make(maps)(x)))
+            same_everywhere(normal(x))
+
+
+def test_maps_written_into_in_processes(tmp_path):
+    processes(2, work_written_maps, tmp_path)
 
 
 def work_training(rank, size):

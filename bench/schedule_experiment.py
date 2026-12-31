@@ -21,7 +21,13 @@ def evaluate_native(row, prepare, **timing):
     caller owns compilation, device synchronization and numerical checks.
     """
     decision(row)
-    names = [c["name"] for c in row["candidates"] if c["state"] == "eligible"]
+    names = [
+        c["name"]
+        for c in row["candidates"]
+        if c["state"] == "eligible" and c["name"] not in row.get("wrong_results", {})
+    ]
+    if not names:
+        return decision(row)
 
     def activate(name):
         forced, run = prepare(name)
@@ -34,7 +40,7 @@ def evaluate_native(row, prepare, **timing):
 
     samples = measure(names, activate=activate, **timing)
     result = decision(row, samples)
-    if row["selected"] is not None:
+    if row["selected"] in samples:
         baseline = samples[row["selected"]]
         paired = {}
         for name, values in samples.items():

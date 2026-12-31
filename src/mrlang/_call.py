@@ -29,8 +29,10 @@ from collections.abc import Sequence
 import torch
 import torch.autograd.forward_ad as fwAD
 
+from . import _runtime
 from ._autograd import plain_tensor
 from ._runtime import (
+    _ENDS_AT,
     LINE_CALLS,
     _file,
     adding,
@@ -41,6 +43,7 @@ from ._runtime import (
 )
 
 MAX_ARGS = 192
+MAX_LINE_ARGS = 160  # of a card's line kernel (runtime/common/lines.h)
 
 
 @functools.cache
@@ -61,6 +64,7 @@ def extension():
         torch._C._functorch.peek_interpreter_stack,
         fwAD,
         LINE_CALLS,
+        ctypes.addressof(_ENDS_AT),
     )
     return module
 
@@ -90,11 +94,11 @@ def current_card() -> int:
     return card
 
 
-def launch(steps, ishape, dtype: torch.dtype, device: torch.device):
+def launch(steps, ishape, dtype: torch.dtype, device: torch.device, passes=None):
     """Kernels applied one after the other to an array of ``ishape`` on
     ``device``.  Each of ``steps`` is a function, its arguments with zeros for
     the addresses of the input and the output, where the output's begin, and
-    the output's shape."""
+    the output's shape.  ``passes``: see ``passes_launch``."""
     shape = tuple(ishape)
     fast = extension()
     # A line kernel of the CPU is given with the kernel that stands in for it.
@@ -102,9 +106,10 @@ def launch(steps, ishape, dtype: torch.dtype, device: torch.device):
         (fn.line, fn.plain) if hasattr(fn, "line") else (fn, None) for fn, *_ in steps
     ]
     lines = [hasattr(fn, "line") for fn, *_ in steps]
+    cards = [_card_lines(fn, words, device) for fn, words, *_ in steps]
     if fast is None or any(
-        not isinstance(fn, ctypes._CFuncPtr) or len(words) > MAX_ARGS
-        for (fn, _), (_, words, *_) in zip(pairs, steps, strict=True)
+        card is None and not isinstance(fn, ctypes._CFuncPtr) or len(words) > MAX_ARGS
+        for (fn, _), (_, words, *_), card in zip(pairs, steps, cards, strict=True)
     ):
         return Launch(steps, dtype, device)
     clear = error = 0
@@ -117,16 +122,17 @@ def launch(steps, ishape, dtype: torch.dtype, device: torch.device):
     return fast.Launch(
         tuple(
             (
-                _address(fn),
+                0 if card else _address(fn),
                 tuple(w),
                 at,
                 tuple(o),
                 _address(plain) if plain else 0,
                 line,
                 _address(settings) if line and settings else 0,
+                card,
             )
-            for (fn, plain), line, (_, w, at, o) in zip(
-                pairs, lines, steps, strict=True
+            for (fn, plain), line, (_, w, at, o), card in zip(
+                pairs, lines, steps, cards, strict=True
             )
         ),
         shape,
@@ -136,7 +142,59 @@ def launch(steps, ishape, dtype: torch.dtype, device: torch.device):
         clear,
         error,
         current_card if device.type == "cuda" else None,
+        passes,
     )
+
+
+def _stream(device: torch.device) -> tuple:
+    """PyTorch's stream now, for the extension: a tuple that begins with 0 for its own,
+    and the address of another."""
+    return (
+        functools.partial(torch._C._cuda_getCurrentStream, device.index),
+        lambda: torch.cuda.current_stream(device).cuda_stream,
+    )
+
+
+def _card_lines(fn, words, device: torch.device) -> tuple | None:
+    """What starts a line kernel of a card (``_runtime._line_kernel``) without Python,
+    None for any other function."""
+    lines = getattr(fn, "lines", None)
+    if lines is None or device.type != "cuda" or len(words) > MAX_LINE_ARGS:
+        return None
+    adds, can = ctypes.addressof(_adds(fn.form)), fn.in_place is not None
+    return ctypes.addressof(lines), adds, can, *_stream(device), fn
+
+
+def passes_launch(lib, passes, ishape, oshape, device: torch.device):
+    """Passes put together for a product, whose place in ``lib`` is ``passes.at``,
+    called like a ``launch``: one kernel, and no plain function of its arrays."""
+    given = _address(lib.mrlang_lines_any_run), passes.at, passes
+    if device.type == "cuda":
+        given += (
+            _address(lib.mrlang_lines_stream),
+            _address(lib.mrlang_lines_ends),
+            *_stream(device),
+            lambda: _runtime._give_back(),
+        )
+    # The function here is never called: the step says the shapes.
+    step = lib.mrlang_lines_any_run, [0, 0, 0, 0], 2, tuple(oshape)
+    return launch([step], ishape, torch.complex64, device, given)
+
+
+def ready(made, counts, whole, settings, solve):
+    """``made``, a ``launch``, for an operator that has run before: the function that
+    runs it again, or answers None where the general path has to look.  ``counts``:
+    tensors and their versions when it was planned.  ``whole()``: for how many
+    seconds it runs in one go with the memory settings of this thread, a ``Carried``, or
+    None: not at all; it is kept for so long, but not in a solve (``solve``, a
+    ``ContextVar``).  None for it: always.  Answers None where the extension cannot."""
+    fast = extension()
+    if fast is None or type(made) is not fast.Launch:
+        return None
+    known, get = torch._C._is_key_in_tls, torch._C._get_obj_in_tls
+    given = settings.name, settings.default
+    counts = tuple(counts)
+    return fast.Ready(made, counts, whole, solve.get, known, get, *given).attempt
 
 
 IN_PLACE, ADDS = 1, 2  # what a line kernel says it can (`Able`, lines.cuh)
@@ -199,8 +257,11 @@ def _address(fn) -> int:
     return ctypes.cast(fn, ctypes.c_void_p).value
 
 
-# Forms whose kernels have asked, as they ran, whether to add to what is there.
-_ADDING: set = set()
+@functools.cache
+def _adds(form) -> ctypes.c_int64:
+    """Not 0 once a kernel of this form has asked, as it ran, whether to add to what is
+    there.  The extension reads it and writes it."""
+    return ctypes.c_int64(0)
 
 
 class Launch:
@@ -229,7 +290,8 @@ class Launch:
 
     def _added(self, fn, args, out: torch.Tensor) -> bool:
         """Whether the last kernel has added its result to ``out``."""
-        if getattr(fn, "form", None) not in _ADDING:
+        form = getattr(fn, "form", None)
+        if form is None or not _adds(form).value:
             return False
         with adding(out.device):
             return fn(*args, instead=False)
@@ -260,14 +322,15 @@ class Launch:
             if y is None:
                 y = torch.empty(oshape, dtype=self.dtype, device=self.device)
             args[at] = args[at + 1] = ctypes.c_void_p(y.data_ptr())
-            ask = getattr(fn, "form", None) not in (None, *_ADDING)
+            form = getattr(fn, "form", None)
+            ask = form is not None and not _adds(form).value
             if ask:
                 before, plain = can_add(self.device), LINE_CALLS["plain"]
             fn(*args)
             if ask:
                 heard = can_add(self.device)
                 if heard and LINE_CALLS["plain"] == plain:
-                    _ADDING.add(fn.form)
+                    _adds(form).value = 1
                 if before or heard:  # for whoever asks next
                     heard_again(self.device)
             x = y

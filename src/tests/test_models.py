@@ -2582,7 +2582,7 @@ def test_the_card_s_matrix_on_the_host(coefficients, unknown, monkeypatch, tmp_p
         ran.append(run(problem, None))
         return ran[-1]
 
-    host = types.SimpleNamespace(mrlang_cpu_repeats=card)
+    host = types.SimpleNamespace(mrlang_cpu_repeats=card, profile_check=None)
     monkeypatch.setattr(_repeats, "repeats_library", lambda kind: host)
     torch.manual_seed(0)
     if coefficients == "means":

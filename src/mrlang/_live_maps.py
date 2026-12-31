@@ -28,6 +28,7 @@ import threading
 
 import torch
 
+from ._autograd import _has_tangent
 from ._line_times import LineTimes, LineTimesNormal
 from ._linop import Coils, LinearOperator, _Adjoint, _Compose
 from ._nufft import NUFFT
@@ -236,7 +237,9 @@ class _Normal(torch.autograd.Function):
             return None, None, None, None
         if not ctx.needs_input_grad[1]:
             return _Normal.apply(g, maps, own, back), None, None, None
-        if torch.is_grad_enabled():  # to be differentiated again
+        # Forward AD stays active inside a no-grad reverse sweep. The fast
+        # path below writes into scratch with out= and cannot carry tangents.
+        if torch.is_grad_enabled() or _has_tangent(x, maps, g):
             K = own.middle
             one, two = (K.H, K) if there else (K, K.H)
             dm = x.conj() * two(maps * g) + g.conj() * one(maps * x)

@@ -133,36 +133,35 @@ inline Processor shipped(int64_t threads, cost::Library library, bool wide) {
 /// Two ways are timed where the formula has them within this factor: about twice what
 /// it is off by on encodings it was not fitted to.
 constexpr double CLOSE = 1.6;
-/// And whatever the formula says where a trial of all of them takes less than this many
-/// seconds: small operators, where it is least accurate.
+/// And whatever the formula says as long as the trial takes less than this many seconds:
+/// small operators, where it is least accurate.
 constexpr double CHEAP = 0.1;
 /// Not where that would take longer than this many seconds (FFTW stops at two,
 /// FFTW_TIME_LIMIT).
 constexpr double PATIENCE = 2.0;
 
-/// The ways worth a trial by their predicted seconds, the fastest first; that one alone
-/// where the others are too far behind or a trial would take too long.  `runs`: how
-/// often a trial runs each.
+/// The ways worth a trial by their predicted seconds, the fastest first, as many as there is
+/// patience for; that one alone where the others are too far behind or a trial of two would
+/// take too long.  A way more never costs a faster one its trial (GPT, issue 412): the fast
+/// ones are cheap together, however long the last one takes.  `runs`: how often a trial
+/// runs each.
 inline std::vector<int> near(const std::vector<double> &seconds, int64_t runs) {
   std::vector<int> order(seconds.size());
   std::iota(order.begin(), order.end(), 0);
   std::stable_sort(order.begin(), order.end(),
                    [&](int a, int b) { return seconds[a] < seconds[b]; });
-  double all = 0;
-  for (double s : seconds)
-    all += s;
-  if (order.empty() || runs * all < CHEAP)
-    return order;
   std::vector<int> close;
   double took = 0;
-  for (int i : order)
-    if (seconds[i] < CLOSE * seconds[order[0]]) {
-      close.push_back(i);
-      took += seconds[i];
-    }
-  if (runs * took < PATIENCE)
-    return close;
-  return {order[0]};
+  for (int i : order) {
+    took += seconds[i];
+    if (runs * took >= CHEAP &&
+        (seconds[i] >= CLOSE * seconds[order[0]] || runs * took >= PATIENCE))
+      break;
+    close.push_back(i);
+  }
+  if (close.empty() && !order.empty())
+    close.push_back(order[0]);
+  return close;
 }
 
 /// A leaner way is worth this much time, as among schedules (`schedules::SLOWER`), where

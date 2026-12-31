@@ -3,7 +3,7 @@
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _apply, _items, _places, priors
+from mrlang import _apply, _composed, _items, _places, priors
 from mrlang._call import extension
 
 SHAPE = (10, 12, 14)
@@ -63,6 +63,26 @@ def test_the_product_is_that_of_the_whole(kind, size, monkeypatch):
     onto = torch.ones_like(x)
     assert _apply._run(A.N, x, onto, add=True) is onto
     assert (onto - 1 - want).norm() < 1e-5 * want.norm()
+
+
+@pytest.mark.parametrize("many", [False, True])
+@pytest.mark.parametrize("kind", KINDS)
+def test_every_call_goes_the_way_the_first_one_took(kind, many, monkeypatch):
+    monkeypatch.setenv("MRLANG_PLACES", "4")
+    (A, shape), runs, run = encoding(kind), [], _places._Alone.run
+    monkeypatch.setattr(
+        _places._Alone, "run", lambda *a, **k: (runs.append(1), run(*a, **k))[1]
+    )
+    N, x = A.N, cplx(*shape)
+    # The way through all of it is there too, as after a trial of both.
+    _composed.chosen(N, x.device, torch.complex64)
+    x = torch.stack([x, x]) if many else x
+    first = N(x)
+    each = len(runs)
+    assert each > 0
+    for calls in (2, 3, 4):
+        assert torch.equal(N(x), first)
+        assert len(runs) == calls * each
 
 
 @pytest.mark.parametrize("shared", [False, True])
@@ -179,3 +199,22 @@ def test_echo_planar_lines_with_a_field_map_run_as_they_are(monkeypatch):
     x = cplx(*SHAPE)
     want = A.H(A(x))
     assert (A.N(x) - want).norm() < 1e-5 * want.norm()
+
+
+@pytest.mark.parametrize("steps", [1, 8])
+def test_plane_solve_skips_volume_weight_checks(monkeypatch, steps):
+    from mrlang import _layout
+
+    monkeypatch.setenv("MRLANG_PLACES", "1")
+    shape = (12, 14)
+    op = mr.Sense(cplx(3, *shape), mask=rand(*shape) > 0.4).N
+    b = cplx(*shape)
+    expected = mr.cg(lambda x: op(x), b, lam=0.1, iters=steps)
+
+    def unexpected(*args):
+        pytest.fail("a plane cannot be split into planes")
+
+    monkeypatch.setattr(_layout, "_written", unexpected)
+    assert _layout._flat(op) is None
+    assert not _places.alone_in_solves(op, b.device)
+    torch.testing.assert_close(mr.cg(op, b, lam=0.1, iters=steps), expected)

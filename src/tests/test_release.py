@@ -287,9 +287,10 @@ def test_two_handles_are_one_operator():
         assert not adjoint_pair(copy.copy(op.H), op) or op is C
 
 
-def test_what_is_kept_outlives_the_wrapper():
+def test_what_is_kept_outlives_the_wrapper(monkeypatch):
     """A loop that writes ``A.H(..)`` plans the adjoint once, also where it
     was given only the adjoint."""
+    monkeypatch.setenv("MRLANG_COMPOSED", "0")  # passes keep no plan
     A = mr.Sense(maps("cpu"), mask=mask("cpu"))
     y = cplx(*A.oshape)
     want = A.H(y)

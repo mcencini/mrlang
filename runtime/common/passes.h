@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <type_traits>
 #include <utility>
 
 #include "complex.h"
@@ -55,9 +56,10 @@ MRLANG_HD real ratio(double a, double b) {
 constexpr double ROUNDING = 4.0 * std::numeric_limits<real>::epsilon();
 
 /// The step rs / pq, and none where the squared residual `left` is `noise` times the
-/// size of the right-hand side, or less.
+/// size of the right-hand side, or less.  Nobody may have written those two where `noise`
+/// is below zero.
 MRLANG_HD real stride(double rs, double pq, double left, double size, double noise) {
-  return left > noise * size ? ratio(rs, pq) : real(0);
+  return noise < 0 || left > noise * size ? ratio(rs, pq) : real(0);
 }
 
 struct Copy {
@@ -156,10 +158,15 @@ template <bool Last> struct Turn {
     b = ratio(in[4], in[0]);
   }
   template <class S> MRLANG_HD void operator()(int64_t i, S *) const {
-    const cx d = p[i];
-    x[i] = x[i] + a * d;
-    if (!Last)
-      p[i] = r[i] + b * d;
+    // All reads first: a card moves none over a store, and would wait again for each.
+    const cx d = p[i], e = x[i] + a * d;
+    if (Last) {
+      x[i] = e;
+      return;
+    }
+    const cx f = r[i] + b * d;
+    x[i] = e;
+    p[i] = f;
   }
 };
 
@@ -427,8 +434,16 @@ template <bool Centre> struct Pull {
   }
 };
 
+/// A pass that sets `Whole` reads scalars that sums over other sizes than its own left,
+/// or numbers that `scalar` holds: `prepare` runs even where it reads no sum.
+template <class P, class = void> struct TakesWhole : std::false_type {};
+template <class P> struct TakesWhole<P, std::enable_if_t<P::Whole>> : std::true_type {};
+
 /// Where a backend keeps a scalar.
 enum Slot : int { S0, S1, S2, S3, S4, PQ, SIZE, RS, NEXT, LEFT, FRESH, SLOTS };
+
+/// How many numbers a backend holds for the loop beside its sums, see `scalar`.
+constexpr int NUMBERS = 32;
 
 /// `Backend` has run<Pass>(pass, n, in slots, out slots, add), read(slot,
 /// count, out), zero(array, n) and clear(slot, count), beside the passes that
@@ -450,6 +465,8 @@ public:
   /// Whether every pass reads its arrays from memory again: then it is worth more to join
   /// two of them than where they share their trips through a cache (cpu/sweep.h).
   static constexpr bool Fetches = false;
+  /// Whether several passes can share one way through memory, see `swept` in layers.h.
+  static constexpr bool Sweeps = false;
 
   /// out = f in, or out += f in
   void combine(bool add, double f, void *in, void *out, int64_t n) {

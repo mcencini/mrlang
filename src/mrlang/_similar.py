@@ -9,6 +9,7 @@ from collections.abc import Sequence
 
 import torch
 
+from ._autograd import Once
 from ._runtime import card_hint, similar_library
 
 
@@ -200,9 +201,11 @@ class Search:
         return tuple(slopes.tolist()) if p.back else (0.0, 0.0)
 
 
-class Shrunk(torch.autograd.Function):
+class Shrunk(Once):
     """The step in new memory, with its derivative where every patch keeps its place.
     ``x``, the places, and in how many patches a voxel is, are kept."""
+
+    absent = True
 
     @staticmethod
     def forward(ctx, x, t, search, widths, like, places):
@@ -225,15 +228,26 @@ class Shrunk(torch.autograd.Function):
     def _along(ctx, g, back):
         x, *kept = ctx.saved_tensors
         search, widths, t = ctx.how
+        at = [t * w for w in widths]
+        # With no active shrinkage the image step is the identity. The search
+        # alone leaves no patch counts for the native derivative to divide by.
+        sizes = search.similar, search.entries
+        if not any(
+            n > 1 and ctypes.c_float(a).value > 0
+            for n, a in zip(sizes, at, strict=True)
+        ):
+            if back and ctx.needs_input_grad[1] and t == 0 and max(sizes) > 1:
+                raise NotImplementedError(
+                    "similar patches: no weight derivative at zero"
+                )
+            return g, 0.0
         g = g.resolve_conj().to(torch.complex64, copy=True).contiguous()
         places, counts = kept[: len(kept) // 2], kept[len(kept) // 2 :]
-        at = [t * w for w in widths]
         more = {"places": places, "known": True, "back": back}
         slopes = search.run(x, at, along=g, counts=counts if back else None, **more)
         return g, sum(s * w for s, w in zip(slopes, widths, strict=True))
 
     @staticmethod
-    @torch.autograd.function.once_differentiable
     def backward(ctx, g):
         if g is None:
             return (None,) * 6

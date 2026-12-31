@@ -30,7 +30,8 @@ import build_lines
 from toolchain import ROOT
 
 SOURCE = "https://developer.download.nvidia.com/compute/cuda/redist/"
-PARTS = "cuda_nvcc", "cuda_cudart", "cuda_cccl"
+# The last two are for tools/machine_code.py.
+PARTS = "cuda_nvcc", "cuda_cudart", "cuda_cccl", "cuda_cuobjdump", "cuda_nvdisasm"
 # These need cuFFT's headers as well.
 CUFFT = "callbacks.cu", "nufft_callbacks.cu", "nufft_sense.cu"
 SKIPPED = re.compile(r"\b(cicc|ptxas|fatbinary|rm)\b")

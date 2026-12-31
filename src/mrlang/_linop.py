@@ -5,12 +5,15 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import math
+import sys
 import weakref
 from collections.abc import Hashable, Sequence
 
 import torch
 
+from . import _origin
 from ._autograd import (
+    _has_tangent,
     by_field,
     constant,
     live,
@@ -19,6 +22,7 @@ from ._autograd import (
     remember,
     remember_adjoint,
 )
+from ._rounding import halves
 from ._traced import Handle, part
 
 _ELEM = {
@@ -35,6 +39,14 @@ _ELEM = {
 _COMPUTE: contextvars.ContextVar[torch.dtype] = contextvars.ContextVar(
     "mrlang_compute", default=torch.complex64
 )
+
+
+def _weight_derivative(weights):
+    # no_grad disables reverse recording only. Preserve an explicit dual
+    # even if this operator is being constructed inside that context.
+    return recorded(weights) or (
+        torch.autograd.forward_ad._current_level >= 0 and _has_tangent(weights)
+    )
 
 
 def _tensor_type(rank: int, dtype: torch.dtype | None = None) -> str:
@@ -156,6 +168,7 @@ _DERIVED = (
     "_with_kernels",
     "_wide",
     "_alone",
+    "_origin",
 )
 
 
@@ -175,6 +188,14 @@ def bare(op: LinearOperator) -> LinearOperator:
 def same(a: LinearOperator, b: LinearOperator) -> bool:
     """Whether these are one operator, by whichever handle."""
     return a is b or a.__dict__ is b.__dict__
+
+
+def _adjoint_of(op: LinearOperator) -> LinearOperator:
+    return op.H
+
+
+def _normal_of(op: LinearOperator) -> LinearOperator:
+    return op.N
 
 
 def adjoint_pair(a: LinearOperator, b: LinearOperator) -> bool:
@@ -203,8 +224,9 @@ class LinearOperator:
     ``A / c`` and ``A ** n`` are operators too.  Applications are differentiable,
     backward and forward, with respect to the input and to the tensors the
     operator was made from (coil maps, weights, a basis, a trajectory) that
-    require a gradient; an operator made from those is made again when they
-    change, inside the training loop.
+    require a gradient.  Where one of these is written into in place, by an
+    optimizer for example, the operator notices at its next run and is made
+    again from the new values.
     """
 
     #: What the operator keeps, outside ``__dict__``: its adjoint ("H") and its
@@ -215,9 +237,16 @@ class LinearOperator:
     ishape: tuple[int, ...]
     oshape: tuple[int, ...]
 
-    def __new__(cls, *_args, **_keywords):
+    def __new__(cls, *args, **keywords):
         self = object.__new__(cls)
-        self._handle = Handle(self)
+        # What mrlang makes for itself holds arrays of its own: ``_origin.noted`` is for
+        # the functions of it that make an operator from what the user gave.
+        if not torch.compiler.is_compiling():
+            asks = sys._getframe(1).f_globals.get("__name__", "")
+            if not asks.startswith("mrlang."):
+                if (origin := _origin.of(cls, args, keywords)) is not None:
+                    self.__dict__["_origin"] = origin
+        self._handle = Handle(self)  # last: ``torch.compile`` breaks its graph here
         return self
 
     @property
@@ -234,8 +263,8 @@ class LinearOperator:
     def _keep_live(self, weights: torch.Tensor) -> None:
         """Keep ``weights`` as they were recorded, where a derivative with
         respect to them is asked for, and only their values for the kernels."""
-        if recorded(weights):
-            self._live = weights
+        if _weight_derivative(weights):
+            self._live = weights if torch.is_grad_enabled() else weights.clone()
             self.weights = constant(self.weights)
 
     def _factors(self) -> list[LinearOperator]:
@@ -250,9 +279,13 @@ class LinearOperator:
         """How this operator runs on a device: the kernels, and whether the
         whole operator is one fused kernel or a sequence of smaller ones."""
         from ._apply import describe
+        from ._stream import _device
 
-        text = describe(self, torch.device(device))
-        if torch.device(device).type == "cpu" and "FFT" in text:
+        place = torch.device(device)
+        if torch.cuda.is_available():  # a trial on the way starts kernels on one card
+            place = _device(place)
+        text = describe(self, place)
+        if place.type == "cpu" and "FFT" in text:
             from . import _fft
 
             head, *rest = text.split("\n")
@@ -267,6 +300,7 @@ class LinearOperator:
     def H(self) -> LinearOperator:
         if torch.compiler.is_compiling():
             return part(self, "H")
+        self._renew()
         if "_hermitian" in self.__dict__:
             return self
         # Kept: the compiled kernel hangs on the operator object.
@@ -280,6 +314,7 @@ class LinearOperator:
         if up is not None:
             return up
         new = remember_adjoint(None, self) if by_field(self) else self._reversed()
+        new = _origin.belongs(new, _adjoint_of, (self,), held=False)
         kept["H"] = new
         new._kept["up"] = weakref.ref(self)
         new.__dict__["_pair"] = self.__dict__.setdefault("_pair", object())
@@ -289,6 +324,7 @@ class LinearOperator:
     def N(self) -> LinearOperator:
         if torch.compiler.is_compiling():
             return part(self, "N")
+        self._renew()
         kept = self._kept
         if "N" not in kept:
             make = self.__dict__.get("_make_normal")
@@ -302,11 +338,17 @@ class LinearOperator:
                 own = own and not by_field(self)
                 if not live(made) or not own and (make is not None or by_field(self)):
                     made = remember(made, "product", [bare(self.H), bare(self)])
-                kept["N"] = made
+                kept["N"] = _origin.belongs(made, _normal_of, (self,), held=False)
             # Its own adjoint, so that a gradient through it and (A^H A)^H (A^H A)
             # run the kernels it has.
             kept["N"].__dict__["_hermitian"] = True
         return kept["N"]
+
+    def _renew(self) -> None:
+        """Notice weights that were written into, unless they are recorded: a step for
+        a gradient reads them as they are."""
+        if "_origin" in self.__dict__ and not (torch.is_grad_enabled() and live(self)):
+            _origin.renew(self)
 
     #: Whether this is a product or a sum, whose adjoint would be another one of the
     #: same factors.
@@ -418,6 +460,13 @@ class LinearOperator:
         """``A.N``, under bartorch's name."""
         return self.N
 
+    #: What each tensor in ``_live`` is learned for, by its name, where ``_live`` is not
+    #: the weights alone.  None: a copy with several cannot be made again.
+    _learns: tuple[str, ...] | None = None
+
+    def _restated(self) -> None:
+        """Work out anew what is no tensor and follows from those that were written."""
+
     #: A normal operator whose kernels keep state on the card they run on.
     _stays = False
 
@@ -429,8 +478,17 @@ class LinearOperator:
                 f"{self._name()} belongs to the card it was made on: copy, "
                 "pickle or move the operator it is the normal of, and take .N there"
             )
+        self._renew()
         left = set(_DERIVED) - {"_written"}
         return {k: v for k, v in self.__dict__.items() if k not in left}
+
+    def __setstate__(self, state: dict) -> None:
+        self.__dict__.update(state)
+        _origin.copied(type(self), self.__dict__)
+
+    def __copy__(self) -> LinearOperator:
+        """The same arrays, in a description of its own down to its last part."""
+        return _moved(self, None)
 
     def to(
         self, device, non_blocking: bool = False, copy: bool = False
@@ -465,16 +523,19 @@ class LinearOperator:
         return f"{name}: {shapes}" if " " in name else f"{name}({shapes})"
 
 
-def _moved(op, device: torch.device, non_blocking: bool = False, copy: bool = False):
-    """``op`` with every tensor it is made of on ``device``.  Parts that several
-    operators share are moved once, and shared after."""
+def _moved(op, device, non_blocking: bool = False, copy: bool = False):
+    """``op`` with every tensor it is made of on ``device``, or for None made anew of
+    the same tensors.  Parts that several operators share are moved once, and shared
+    after."""
     done: dict[int, object] = {}
-    changed = False
+    changed = device is None
 
     def move(v):
         nonlocal changed
         if id(v) in done:
             return done[id(v)][1]
+        if device is None and isinstance(v, torch.Tensor | torch.device):
+            return v
         if isinstance(v, torch.Tensor):
             new = v.to(device, non_blocking=non_blocking, copy=copy)
             changed = changed or new is not v
@@ -484,6 +545,7 @@ def _moved(op, device: torch.device, non_blocking: bool = False, copy: bool = Fa
                 fresh: dict = {}
                 done[id(state)] = state, fresh
                 fresh.update({k: move(x) for k, x in v.__getstate__().items()})
+                _origin.copied(type(v), fresh)
             new = object.__new__(type(v))
             new.__dict__ = done[id(state)][1]
         elif hasattr(v, "_moved"):  # what keeps more than tensors
@@ -582,6 +644,13 @@ class Spread(Later):
         return self.of(move(self.compact))
 
 
+def refilled(f) -> bool:
+    """Whether the weights of ``f`` are written into between runs: what they hold while
+    a run is planned, maybe nothing yet, says nothing of what they will hold in it."""
+    given = f.__dict__
+    return given.get("_rewritten", False) or given.get("_refilled", False)
+
+
 def as_given(op) -> torch.Tensor:
     """The weights of ``op`` in full shape, but not written out where they were
     given alike along an axis: for all that is no kernel."""
@@ -611,7 +680,7 @@ class _Weighted(LinearOperator):
     """An operator with ``weights``, which may be a ``Spread`` at first."""
 
     def _keep_weights(self, weights: torch.Tensor, shape: Sequence[int]) -> None:
-        if tuple(weights.shape) == tuple(shape) or recorded(weights):
+        if tuple(weights.shape) == tuple(shape) or _weight_derivative(weights):
             self.weights = weights.expand(shape).contiguous()
         else:
             self._spread = Spread(weights.contiguous(), shape)
@@ -640,7 +709,7 @@ class Multiply(_Weighted):
     weights then carry about three significant digits, so check the image
     error for the use at hand.  Real ``bfloat16`` weights are stored as given.
 
-    Weights stored as given are read as they are, with one exception: inside
+    Unless ``MRLANG_HALVES=0``, one exception permits rounding inside
     ``mr.fista`` and ``mr.admm`` on a card, for a Cartesian volume and where no
     gradient is recorded, complex maps are rounded to 32 bits a number for the
     few slices at hand.  The image changes by 1e-4 to 4e-4, and the solve takes
@@ -742,7 +811,9 @@ class Multiply(_Weighted):
         return self._live
 
     def _apply_live(self, x: torch.Tensor, adjoint: bool) -> torch.Tensor:
-        w = self._live_weights()
+        return self._weighted(x, adjoint, self._live_weights())
+
+    def _weighted(self, x, adjoint, w):
         if not adjoint:
             return w * x
         lead = tuple(range(len(self.oshape) - len(self.ishape)))
@@ -812,6 +883,9 @@ class Sampling(Diagonal):
                     "a sampling pattern is real; use Diagonal for complex weights"
                 )
             pattern = pattern.real
+        # Multiply may strip leading ones or expand an interior singleton.
+        # A sampling cotangent must recover the caller's original axes.
+        self._pattern_shape = tuple(pattern.shape)
         super().__init__(pattern, shape, storage=storage)
 
 
@@ -823,6 +897,10 @@ class Coils(Multiply):
     axes before the spatial ones (echoes, frames, coefficients), which all
     see the same maps; the maps may also be given with those axes, of size
     one or full.  ``storage=torch.bfloat16`` halves the maps' memory.
+
+    Create mutable maps outside ``torch.inference_mode()``. Maps made
+    inside it have no version counter. If they change, rebuild the
+    operator and any retained normals before using them again.
     """
 
     def __init__(
@@ -921,13 +999,14 @@ class FFT(LinearOperator):
         if device not in cache:
             first = self.axes[0]
             block = self.ishape[first:]
-            pre = torch.ones(block, dtype=torch.complex128)
+            # Build in host double precision even under another default device.
+            pre = torch.ones(block, device="cpu", dtype=torch.complex128)
             constant = 0.0
             for axis in self.axes:
                 n, s_ = self.ishape[axis], self.ishape[axis] // 2
-                j = torch.arange(n, dtype=torch.float64)
+                j = torch.arange(n, device="cpu", dtype=torch.float64)
                 table = torch.polar(
-                    torch.ones(n, dtype=torch.float64),
+                    torch.ones(n, device="cpu", dtype=torch.float64),
                     2 * torch.pi * ((j * s_) % n) / n,
                 )
                 shape = [1] * len(block)
@@ -935,8 +1014,8 @@ class FFT(LinearOperator):
                 pre = pre * table.reshape(shape)
                 constant -= 2 * torch.pi * ((s_ * s_) % n) / n
             post = pre * torch.polar(
-                torch.tensor(1.0, dtype=torch.float64),
-                torch.tensor(constant, dtype=torch.float64),
+                torch.tensor(1.0, device="cpu", dtype=torch.float64),
+                torch.tensor(constant, device="cpu", dtype=torch.float64),
             )
             cache[device] = (pre.to(dtype).to(device[0]), post.to(dtype).to(device[0]))
         return cache[device]
@@ -1165,6 +1244,8 @@ class Mix(_Weighted):
     ``weights`` is ``(n (n + 1) / 2, *trailing)``, entry ``(i, j)`` with
     ``i <= j`` at ``i + j (j + 1) / 2`` (BART's ``upper_triag_idx``), and the
     lower triangle is read as the conjugate.  :func:`pack_upper` makes one.
+    Trainable triangles require a real diagonal. Its gradient is real,
+    and each upper entry also receives the conjugated lower contribution.
 
     ``places``, with a packed matrix, keeps it only where it is not zero:
     an ``int32`` table over the trailing dimensions giving each place its
@@ -1210,6 +1291,8 @@ class Mix(_Weighted):
             )
             if int(last.max()) >= weights.shape[1]:
                 raise ValueError("a place lies past the entries that are kept")
+            if _weight_derivative(weights) and not weights.shape[1]:
+                raise ValueError("a trainable packed matrix needs a stored column")
             self.places = places.contiguous()
         self.runs = bool(runs)
         self.axis = axis % rank
@@ -1253,6 +1336,12 @@ class Mix(_Weighted):
                 storage
                 or (torch.complex64 if weights.dtype.is_complex else torch.float32)
             )
+        if self.packed and weights.is_complex() and _weight_derivative(weights):
+            i = torch.arange(n, device=weights.device)
+            diagonal = weights[i + i * (i + 1) // 2]
+            primal, tangent = torch.autograd.forward_ad.unpack_dual(diagonal)
+            if any(bool(t.imag.any()) for t in (primal, tangent) if t is not None):
+                raise ValueError("a trainable Hermitian matrix needs a real diagonal")
         self._keep_weights(_once(weights, 1 if self.packed else 2), weights.shape)
         self._keep_live(weights)
         self.oshape = (
@@ -1269,9 +1358,31 @@ class Mix(_Weighted):
         return self.packed
 
     def _apply_live(self, x: torch.Tensor, adjoint: bool) -> torch.Tensor:
+        return self._weighted(x, adjoint, self._live)
+
+    def _weighted(self, x, adjoint, w):
+        if self.places is not None:
+            # Gather only on the derivative path. Repeated locations share
+            # gradients, and absent locations have no edge to column zero.
+            at = self.places.to(device=w.device, dtype=torch.long)
+            if self.runs:
+                start = at[..., 1:] & 0xFFFF
+                length = at[..., 1:] >> 16
+                n = self.ishape[-1]
+                offset = (torch.arange(n, device=w.device) - start) % n
+                at = torch.where(offset < length, at[..., :1] + offset, -1)
+            w = torch.where(at >= 0, w[:, at.clamp_min(0)], 0)
         if self.packed:
-            raise NotImplementedError("a packed matrix is not differentiated")
-        w = self._live.to(torch.complex64)
+            # One learned value per symmetric pair. Indexing sums the two
+            # partials in backward and counts each diagonal exactly once.
+            i = torch.arange(self.ishape[self.axis], device=w.device)
+            j = torch.maximum(i[:, None], i)
+            w = w[torch.minimum(i[:, None], i) + j * (j + 1) // 2]
+            if w.is_complex():
+                shape = (len(i), len(i)) + (1,) * (w.ndim - 2)
+                sign = (i - i[:, None]).sign().reshape(shape)
+                w = torch.complex(w.real, w.imag * sign)
+        w = w.to(torch.complex64)
         if adjoint:
             w = w.transpose(0, 1).conj()
         x = x.movedim(self.axis, 0)
@@ -1321,10 +1432,28 @@ class Matrices(_Weighted):
                 f"{self.ishape} and over the {over} before it"
             )
         self._keep_weights(weights.contiguous(), weights.shape)
+        self._keep_live(weights)
         self.oshape = (
             *self.ishape[:axis],
             weights.shape[over],
             *self.ishape[axis + 1 :],
+        )
+
+    def _apply_live(self, x, adjoint):
+        return self._weighted(x, adjoint, self._live)
+
+    def _weighted(self, x, adjoint, w):
+        if adjoint:
+            w = w.transpose(self.over, self.over + 1).conj()
+        # The matrix shares axes immediately before the contraction and
+        # at the very end. All remaining image axes broadcast independently.
+        axes = list(range(x.ndim))
+        out = x.ndim
+        a = self.axis
+        before = axes[a - self.over : a]
+        after = axes[x.ndim - (w.ndim - self.over - 2) :]
+        return torch.einsum(
+            w, [*before, out, a, *after], x, axes, [*axes[:a], out, *axes[a + 1 :]]
         )
 
     def _emit(self, e: Emitter) -> str:
@@ -1494,12 +1623,15 @@ class Joint(LinearOperator):
 
         y[c, t] = maps[c] * sum_p jac[t, p] * x[p] + images[t] * x[P + c]
 
-    ``jac`` is ``(images, parameters, *grid)``, kept in half precision
-    (bfloat16) where it is real; ``images`` ``(images, *grid)`` and ``maps``
+    ``jac`` is ``(images, parameters, *grid)``, kept in complex64
+    unless real or supplied as bfloat16 (``MRLANG_HALVES=0``: the latter only).
+    ``images`` ``(images, *grid)`` and ``maps``
     ``(coils, *grid)`` are complex.  In front of an encoding for
     every image and its adjoint it is part of the generated kernel, which
     then holds the volumes of one image and one coil.
     """
+
+    _learns = "jac", "images", "maps"
 
     def __init__(
         self, jac: torch.Tensor, images: torch.Tensor, maps: torch.Tensor
@@ -1515,7 +1647,8 @@ class Joint(LinearOperator):
                 f"a derivative {tuple(jac.shape)}, images {tuple(images.shape)} and "
                 f"coil maps {tuple(maps.shape)} do not belong together"
             )
-        kept = torch.complex64 if jac.is_complex() else torch.bfloat16
+        compact = jac.dtype == torch.bfloat16 or (not jac.is_complex() and halves())
+        kept = torch.bfloat16 if compact else torch.complex64
         self.jac = jac.resolve_conj().resolve_neg().to(kept).contiguous()
         self.images, self.maps = (
             t.resolve_conj().resolve_neg().to(torch.complex64).contiguous()
@@ -1757,6 +1890,7 @@ class _Compose(LinearOperator):
 SKIP_CONSTANT_AXES = False
 
 
+@_origin.noted
 def _product(factors: list[LinearOperator]) -> LinearOperator:
     return remember(_simplest(factors), "product", list(factors))
 
@@ -1931,15 +2065,17 @@ def _gram(mask: Multiply, basis: Mix, once: bool = False) -> Mix:
     the last axes of the samples.  With ``once`` ``B^H m B``, ``m`` real.
     """
     m, B = as_given(mask), basis.weights
-    if m.dtype == torch.bfloat16 or B.dtype == torch.bfloat16:
-        m, B = m.to(torch.float32), B.to(torch.float32)
+    # Form the energy in at least FP32 before squaring. A real mask must
+    # never discard the phase of a complex basis (or vice versa).
+    width = torch.promote_types(torch.float32, m.real.dtype)
+    width = torch.promote_types(width, B.real.dtype)
+    m = m.to(torch.promote_types(m.dtype, width))
+    B = B.to(torch.promote_types(B.dtype, width))
     axis = basis.axis
     whole = basis.oshape[axis + 1 :]
     # (frames, *samples), once along an axis the mask is alike.
     m = _once(m.expand(basis.oshape[axis:]), 1)
-    energy = (m if once else m.abs() ** 2).to(
-        B.dtype if B.dtype.is_complex else torch.float32
-    )
+    energy = (m if once else m.abs() ** 2).to(B.dtype)
     # Hermitian at every sample, so the upper triangle is the whole of it,
     # an entry at a time: bartorch's ``upper_triag`` (src/csrc/substitute/
     # nufft_finufft.c) and ``grid_compress`` (src/csrc/ops/grid.c).

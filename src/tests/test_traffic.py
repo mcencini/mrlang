@@ -153,6 +153,28 @@ def test_registers_that_spill_or_leave_room_for_fewer_blocks_are_faults():
     assert machine_code.at_once(88) == 2
 
 
+def test_kernels_of_one_name_in_several_files_are_told_apart():
+    """The order of the files decided which one a kernel was compared with (#430)."""
+    import machine_code
+
+    now = [("k", {"registers": 128}), ("k", {"registers": 64})]
+    small, large = {"registers": 32}, {"registers": 128}
+    for before in ([small, large], [large, small]):
+        lines, bad = machine_code.compared(now, {"k": before})
+        assert bad == 0
+        assert [n for n in lines if "unclear, 2 of this name before" in n]
+    lines, bad = machine_code.compared(now, {"k": [small]})
+    assert bad == 2
+    assert machine_code.compared(now, {}) == ([], 0)
+
+    text = ".visible .entry k(\n)\n{{\n$L__BB{}_2:\n{}\n}}\n"
+    text += ".weak .entry other(\n)\n{{\n}}\n"
+    first = machine_code.variants(text.format(1, "add"))
+    assert set(first) == {"k", "other"}
+    assert machine_code.variants(text.format(7, "add")) == first
+    assert machine_code.variants(text.format(1, "mul"))["k"] != first["k"]
+
+
 def test_a_volume_short_of_lines_along_one_axis_only_is_slices():
     """Every place of the first axis is an image of its own then, as it lies: no
     transform along that axis, and no turning of the maps."""

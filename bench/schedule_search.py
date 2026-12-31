@@ -6,6 +6,7 @@ An absent transformation cannot be recovered by increasing the beam width.
 """
 
 import math
+from itertools import combinations
 
 from bench.schedule_resources import integer
 
@@ -14,6 +15,7 @@ NATIVE_STATES = (
     "illegal",
     "not_representable",
     "not_compiled",
+    "refused",  # planner budget or shortlist filter, reason recorded in told
     "over_budget",
 )
 
@@ -33,6 +35,8 @@ def native_candidates(candidates, *, force=None, score=None, limit=None):
         if not isinstance(row, dict) or row.get("state") not in NATIVE_STATES:
             raise ValueError("invalid native candidate state")
         name = row.get("name")
+        if name == "" and row["state"] == "not_representable" and row.get("reason"):
+            continue  # compose::plans has no name when no plan can be made
         if not isinstance(name, str) or not name.strip():
             raise ValueError("missing native candidate name")
         if row["state"] == "eligible":
@@ -142,3 +146,86 @@ def search(axes, score, *, legal, width=None, family=None, canonical=None, cliff
         if width is not None and len(beam) > width:
             beam = _trim(beam, width, family, limits)
     return beam
+
+
+def retention(
+    candidates,
+    *,
+    fallback,
+    width,
+    structure=lambda row: (),
+    pressure=None,
+    score=None,
+    policy="greedy",
+):
+    """Compare bounded coverage with exact subsets of a native enumeration.
+
+    Keep the eligible fallback. Each hashable feature from structure(row)
+    and each distinct pressure value targeted below counts once. Maximize
+    coverage greedily or exactly, breaking ties by score then native order.
+    Supply integer pressure fields in the same scope and units across plans.
+    For each field target the minimum and closest observations on both sides
+    of each inclusive threshold. Unknown values earn no coverage but never
+    cause rejection. Thresholds are soft boundaries, not feasibility tests.
+
+    This bounds the number retained for evaluation, not native planning cost.
+    Use policy="rank" for a score-only baseline. Pass the
+    retained names to schedule_experiment.compare with fresh evaluations
+    to measure time loss separately from feature coverage.
+    """
+    if not integer(width) or width < 1:
+        raise ValueError("width must be a positive integer")
+    rows = native_candidates(candidates, score=score)
+    names = [row["name"] for row in rows]
+    if fallback not in names:
+        raise ValueError("need an eligible fallback")
+    features = {
+        row["name"]: {("structure", key) for key in structure(row)} for row in rows
+    }
+    for field, thresholds in (pressure or {}).items():
+        by_value = {}
+        for row in rows:
+            value = row.get(field)
+            if value is not None:
+                if not integer(value) or value < 0:
+                    raise ValueError(f"invalid {field}")
+                by_value.setdefault(value, []).append(row["name"])
+        targets = {min(by_value, default=None)}
+        for bound in thresholds:
+            if not integer(bound) or bound < 0:
+                raise ValueError("need nonnegative integer thresholds")
+            targets.add(max((v for v in by_value if v <= bound), default=None))
+            targets.add(min((v for v in by_value if v > bound), default=None))
+        for value in targets - {None}:
+            for name in by_value[value]:
+                features[name].add(("pressure", field, value))
+
+    names.remove(fallback)
+    slots = min(width - 1, len(names))
+    subsets = math.comb(len(names), slots)
+
+    def covered(extra):
+        return features[fallback].union(*(features[name] for name in extra))
+
+    if policy == "rank":
+        extra = names[:slots]
+    elif policy == "exact":
+        if subsets > 100_000:
+            raise ValueError("exact coverage restricted to 100000 subsets")
+        extra = max(combinations(names, slots), key=lambda s: len(covered(s)))
+    elif policy == "greedy":
+        extra = []
+        seen = features[fallback].copy()
+        for _ in range(slots):
+            choice = max(names, key=lambda n: len(features[n] - seen))
+            names.remove(choice)
+            seen.update(features[choice])
+            extra.append(choice)
+    else:
+        raise ValueError("invalid retention policy")
+    return {
+        "retained": [fallback, *extra],
+        "available": len(set().union(*features.values())),
+        "covered": len(covered(extra)),
+        "subsets": subsets,
+    }

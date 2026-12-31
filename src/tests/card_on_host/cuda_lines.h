@@ -75,20 +75,24 @@ inline cudaError_t cudaEventElapsedTime(float *ms, cudaEvent_t a, cudaEvent_t b)
   return *ms = float(1e-3 * (*b - *a)), cudaSuccess;
 }
 enum { cudaDevAttrMultiProcessorCount, cudaDevAttrMaxSharedMemoryPerBlockOptin, cudaDevAttrComputeCapabilityMajor,
-       cudaDevAttrComputeCapabilityMinor, cudaEventDisableTiming, cudaMemcpyHostToDevice };
+       cudaDevAttrComputeCapabilityMinor, cudaDevAttrReservedSharedMemoryPerBlock,
+       cudaEventDisableTiming, cudaMemcpyHostToDevice };
 inline cudaError_t cudaGetDevice(int *device) { return *device = 0, cudaSuccess; }
 inline cudaError_t cudaDeviceGetAttribute(int *value, int what, int) {  // 8.6, as an A40
   *value = what == cudaDevAttrMultiProcessorCount ? card_processors
            : what == cudaDevAttrMaxSharedMemoryPerBlockOptin ? 101376
+           : what == cudaDevAttrReservedSharedMemoryPerBlock ? 1024
            : what == cudaDevAttrComputeCapabilityMajor ? 8 : 6;
   return cudaSuccess;
 }
 #ifdef MRLANG_COUNTED // count.cpp
 extern "C" int count_array(const void *at, size_t bytes);
 extern "C" void count_set(const void *at, size_t bytes);
+extern "C" void count_ended();
 #else
 inline int count_array(const void *, size_t) { return -1; }
 inline void count_set(const void *, size_t) {}
+inline void count_ended() {}
 #endif
 inline cudaError_t cudaMalloc(void **at, size_t n) {
   *at = std::malloc(n);
@@ -154,6 +158,7 @@ template <class F> void launch_grid(dim3 blocks, int width, size_t shared, cudaS
       gridDim = blocks;
       kernel();
     });
+  count_ended();
   card_ends(shared);
 }
 
@@ -194,5 +199,6 @@ cudaError_t launched_together(Kernel kernel, unsigned blocks, size_t room, cudaS
     });
   for (auto &t : at_once)
     t.join();
+  count_ended();
   return cudaSuccess;
 }

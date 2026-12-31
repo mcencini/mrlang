@@ -1,0 +1,88 @@
+{"size": 192, "case": "acquired lines, a volume, 25%", "way": "A", "parts": 8, "passes": 32, "launches": 32, "moved_bytes": 2604883968, "execution": "launches"}
+{"size": 192, "case": "acquired lines, a volume, 25%", "way": "AH", "parts": 8, "passes": 32, "launches": 32, "moved_bytes": 3001245696, "execution": "launches"}
+{"size": 192, "case": "acquired lines, a volume, 5%", "way": "A", "parts": 8, "passes": 32, "launches": 32, "moved_bytes": 2330984448, "execution": "launches"}
+{"size": 192, "case": "acquired lines, a volume, 5%", "way": "AH", "parts": 8, "passes": 32, "launches": 32, "moved_bytes": 2727346176, "execution": "launches"}
+{"size": 192, "case": "acquired lines, a slab of 32, 25%", "way": "A", "parts": 8, "passes": 32, "launches": 8, "moved_bytes": 435032064, "execution": "launches"}
+{"size": 192, "case": "acquired lines, a slab of 32, 25%", "way": "AH", "parts": 8, "passes": 32, "launches": 8, "moved_bytes": 501092352, "execution": "launches"}
+{"size": 192, "case": "acquired lines, a slab of 32, 5%", "way": "A", "parts": 8, "passes": 32, "launches": 8, "moved_bytes": 389099520, "execution": "launches"}
+{"size": 192, "case": "acquired lines, a slab of 32, 5%", "way": "AH", "parts": 8, "passes": 32, "launches": 8, "moved_bytes": 455159808, "execution": "launches"}
+{"size": 192, "case": "a shot, a volume, 25%", "way": "A", "parts": 8, "passes": 24, "launches": 24, "moved_bytes": 2378244096, "execution": "launches"}
+{"size": 192, "case": "a shot, a volume, 25%", "way": "AH", "parts": 8, "passes": 24, "launches": 24, "moved_bytes": 2774605824, "execution": "launches"}
+{"size": 192, "case": "a shot, a volume, 25%", "way": "N", "parts": 8, "passes": 24, "launches": 24, "moved_bytes": 3114270720, "execution": "launches"}
+{"size": 192, "case": "a shot, a volume, 3%", "way": "A", "parts": 8, "passes": 24, "launches": 24, "moved_bytes": 2278551552, "execution": "launches"}
+{"size": 192, "case": "a shot, a volume, 3%", "way": "AH", "parts": 8, "passes": 24, "launches": 24, "moved_bytes": 2674913280, "execution": "launches"}
+{"size": 192, "case": "a shot, a volume, 3%", "way": "N", "parts": 8, "passes": 24, "launches": 24, "moved_bytes": 3114270720, "execution": "launches"}
+{"size": 192, "case": "a shot, a slab of 32, 25%, matrix", "way": "A", "parts": 256, "passes": 512, "launches": 16, "moved_bytes": 1369128960, "execution": "launches"}
+{"size": 192, "case": "a shot, a slab of 32, 25%, matrix", "way": "AH", "parts": 256, "passes": 256, "launches": 8, "moved_bytes": 721944576, "execution": "launches"}
+{"size": 192, "case": "a shot, a slab of 32, 25%, matrix", "way": "N", "parts": 8, "passes": 768, "launches": 192, "moved_bytes": 2091073536, "execution": "launches"}
+{"size": 192, "case": "a shot, a slab of 32, 3%, matrix", "way": "A", "parts": 256, "passes": 512, "launches": 16, "moved_bytes": 366612480, "execution": "launches"}
+{"size": 192, "case": "a shot, a slab of 32, 3%, matrix", "way": "AH", "parts": 256, "passes": 512, "launches": 16, "moved_bytes": 363724800, "execution": "launches"}
+{"size": 192, "case": "a shot, a slab of 32, 3%, matrix", "way": "N", "parts": 8, "passes": 1024, "launches": 256, "moved_bytes": 730337280, "execution": "launches"}
+{"size": 192, "case": "a plane", "way": "N", "parts": 8, "passes": 24, "launches": 3, "moved_bytes": 64880640, "execution": "launches"}
+{"size": 192, "case": "a plane", "way": "A", "parts": 8, "passes": 16, "launches": 2, "moved_bytes": 37748736, "execution": "launches"}
+{"size": 192, "case": "a plane", "way": "AH", "parts": 8, "passes": 16, "launches": 2, "moved_bytes": 46006272, "execution": "launches"}
+{"size": 192, "case": "a volume", "way": "N", "parts": 8, "passes": 24, "launches": 24, "moved_bytes": 3114270720, "execution": "launches"}
+{"size": 192, "case": "a volume", "way": "A", "parts": 8, "passes": 24, "launches": 24, "moved_bytes": 2717908992, "execution": "launches"}
+{"size": 192, "case": "a volume", "way": "AH", "parts": 8, "passes": 24, "launches": 24, "moved_bytes": 3114270720, "execution": "launches"}
+{"size": 192, "case": "a volume, field map", "way": "N", "parts": 8, "passes": 136, "launches": 136, "moved_bytes": 19874709504, "execution": "launches"}
+{"size": 192, "case": "slices, basis of 4", "way": "N", "parts": 8, "passes": 72, "launches": 36, "moved_bytes": 1557135360, "execution": "launches"}
+{"size": 192, "case": "regular 2 x 2", "way": "N", "parts": 8, "passes": 8, "launches": 1, "moved_bytes": 1302331392, "execution": "launches"}
+{"size": 192, "case": "regular 2 x 2", "way": "A", "parts": 8, "passes": 24, "launches": 6, "moved_bytes": 1358954496, "execution": "launches"}
+{"size": 192, "case": "regular 2 x 2", "way": "AH", "parts": 8, "passes": 32, "launches": 8, "moved_bytes": 1981808640, "execution": "launches"}
+{"size": 192, "case": "regular 2 x 2 shifted", "way": "N", "parts": 8, "passes": 8, "launches": 1, "moved_bytes": 1302331392, "execution": "launches"}
+{"size": 192, "case": "regular 2 x 2 shifted", "way": "A", "parts": 8, "passes": 32, "launches": 32, "moved_bytes": 1811939328, "execution": "launches"}
+{"size": 192, "case": "regular 2 x 2 shifted", "way": "AH", "parts": 8, "passes": 32, "launches": 32, "moved_bytes": 2208301056, "execution": "launches"}
+{"size": 192, "case": "regular 3 x 2", "way": "N", "parts": 8, "passes": 8, "launches": 1, "moved_bytes": 1302331392, "execution": "launches"}
+{"size": 192, "case": "regular 3 x 2", "way": "A", "parts": 8, "passes": 24, "launches": 6, "moved_bytes": 1207959552, "execution": "launches"}
+{"size": 192, "case": "regular 3 x 2", "way": "AH", "parts": 8, "passes": 32, "launches": 8, "moved_bytes": 1755316224, "execution": "launches"}
+{"size": 192, "case": "regular 2 x 2, partial Fourier", "way": "N", "parts": 8, "passes": 8, "launches": 1, "moved_bytes": 1302331392, "execution": "launches"}
+{"size": 192, "case": "regular 2 x 2, partial Fourier", "way": "A", "parts": 8, "passes": 24, "launches": 6, "moved_bytes": 1358954496, "execution": "launches"}
+{"size": 192, "case": "regular 2 x 2, partial Fourier", "way": "AH", "parts": 8, "passes": 32, "launches": 8, "moved_bytes": 1981808640, "execution": "launches"}
+{"size": 192, "case": "alike, readout middle", "way": "N", "parts": 8, "passes": 24, "launches": 24, "moved_bytes": 3114270720, "execution": "planes"}
+{"size": 192, "case": "alike, readout last", "way": "N", "parts": 8, "passes": 24, "launches": 24, "moved_bytes": 3114270720, "execution": "launches"}
+{"size": 192, "case": "alike, last, basis of 4", "way": "N", "parts": 8, "passes": 136, "launches": 136, "moved_bytes": 19704840192, "execution": "launches"}
+{"size": 256, "case": "acquired lines, a volume, 25%", "way": "A", "parts": 8, "passes": 32, "launches": 32, "moved_bytes": 6168805376, "execution": "launches"}
+{"size": 256, "case": "acquired lines, a volume, 25%", "way": "AH", "parts": 8, "passes": 32, "launches": 32, "moved_bytes": 7108329472, "execution": "launches"}
+{"size": 256, "case": "acquired lines, a volume, 5%", "way": "A", "parts": 8, "passes": 32, "launches": 32, "moved_bytes": 5525651456, "execution": "launches"}
+{"size": 256, "case": "acquired lines, a volume, 5%", "way": "AH", "parts": 8, "passes": 32, "launches": 32, "moved_bytes": 6465175552, "execution": "launches"}
+{"size": 256, "case": "acquired lines, a slab of 32, 25%", "way": "A", "parts": 8, "passes": 32, "launches": 12, "moved_bytes": 774356992, "execution": "launches"}
+{"size": 256, "case": "acquired lines, a slab of 32, 25%", "way": "AH", "parts": 8, "passes": 32, "launches": 12, "moved_bytes": 891797504, "execution": "launches"}
+{"size": 256, "case": "acquired lines, a slab of 32, 5%", "way": "A", "parts": 8, "passes": 32, "launches": 12, "moved_bytes": 691830784, "execution": "launches"}
+{"size": 256, "case": "acquired lines, a slab of 32, 5%", "way": "AH", "parts": 8, "passes": 32, "launches": 12, "moved_bytes": 809271296, "execution": "launches"}
+{"size": 256, "case": "a shot, a volume, 25%", "way": "A", "parts": 8, "passes": 24, "launches": 24, "moved_bytes": 5635407872, "execution": "launches"}
+{"size": 256, "case": "a shot, a volume, 25%", "way": "AH", "parts": 8, "passes": 24, "launches": 24, "moved_bytes": 6574931968, "execution": "launches"}
+{"size": 256, "case": "a shot, a volume, 25%", "way": "N", "parts": 8, "passes": 24, "launches": 24, "moved_bytes": 7381975040, "execution": "launches"}
+{"size": 256, "case": "a shot, a volume, 3%", "way": "A", "parts": 8, "passes": 24, "launches": 24, "moved_bytes": 5400674304, "execution": "launches"}
+{"size": 256, "case": "a shot, a volume, 3%", "way": "AH", "parts": 8, "passes": 24, "launches": 24, "moved_bytes": 6340198400, "execution": "launches"}
+{"size": 256, "case": "a shot, a volume, 3%", "way": "N", "parts": 8, "passes": 24, "launches": 24, "moved_bytes": 7381975040, "execution": "launches"}
+{"size": 256, "case": "a shot, a slab of 32, 25%, matrix", "way": "A", "parts": 256, "passes": 512, "launches": 16, "moved_bytes": 2420588544, "execution": "launches"}
+{"size": 256, "case": "a shot, a slab of 32, 25%, matrix", "way": "AH", "parts": 256, "passes": 256, "launches": 8, "moved_bytes": 1276641280, "execution": "launches"}
+{"size": 256, "case": "a shot, a slab of 32, 25%, matrix", "way": "N", "parts": 8, "passes": 768, "launches": 288, "moved_bytes": 3697229824, "execution": "launches"}
+{"size": 256, "case": "a shot, a slab of 32, 3%, matrix", "way": "A", "parts": 256, "passes": 512, "launches": 16, "moved_bytes": 659668992, "execution": "launches"}
+{"size": 256, "case": "a shot, a slab of 32, 3%, matrix", "way": "AH", "parts": 256, "passes": 512, "launches": 16, "moved_bytes": 650641408, "execution": "launches"}
+{"size": 256, "case": "a shot, a slab of 32, 3%, matrix", "way": "N", "parts": 8, "passes": 1024, "launches": 384, "moved_bytes": 1310310400, "execution": "launches"}
+{"size": 256, "case": "a plane", "way": "N", "parts": 8, "passes": 24, "launches": 3, "moved_bytes": 115343360, "execution": "planes"}
+{"size": 256, "case": "a plane", "way": "A", "parts": 8, "passes": 16, "launches": 2, "moved_bytes": 67108864, "execution": "launches"}
+{"size": 256, "case": "a plane", "way": "AH", "parts": 8, "passes": 16, "launches": 2, "moved_bytes": 81788928, "execution": "launches"}
+{"size": 256, "case": "a volume", "way": "N", "parts": 8, "passes": 24, "launches": 24, "moved_bytes": 7381975040, "execution": "launches"}
+{"size": 256, "case": "a volume", "way": "A", "parts": 8, "passes": 24, "launches": 24, "moved_bytes": 6442450944, "execution": "launches"}
+{"size": 256, "case": "a volume", "way": "AH", "parts": 8, "passes": 24, "launches": 24, "moved_bytes": 7381975040, "execution": "launches"}
+{"size": 256, "case": "a volume, field map", "way": "N", "parts": 8, "passes": 136, "launches": 136, "moved_bytes": 47110422528, "execution": "launches"}
+{"size": 256, "case": "slices, basis of 4", "way": "N", "parts": 8, "passes": 72, "launches": 72, "moved_bytes": 3690987520, "execution": "launches"}
+{"size": 256, "case": "regular 2 x 2", "way": "N", "parts": 8, "passes": 8, "launches": 1, "moved_bytes": 3087007744, "execution": "launches"}
+{"size": 256, "case": "regular 2 x 2", "way": "A", "parts": 8, "passes": 24, "launches": 12, "moved_bytes": 3221225472, "execution": "launches"}
+{"size": 256, "case": "regular 2 x 2", "way": "AH", "parts": 8, "passes": 32, "launches": 16, "moved_bytes": 4697620480, "execution": "launches"}
+{"size": 256, "case": "regular 2 x 2 shifted", "way": "N", "parts": 8, "passes": 8, "launches": 1, "moved_bytes": 3087007744, "execution": "launches"}
+{"size": 256, "case": "regular 2 x 2 shifted", "way": "A", "parts": 8, "passes": 32, "launches": 32, "moved_bytes": 4294967296, "execution": "launches"}
+{"size": 256, "case": "regular 2 x 2 shifted", "way": "AH", "parts": 8, "passes": 32, "launches": 32, "moved_bytes": 5234491392, "execution": "launches"}
+{"size": 256, "case": "regular 3 x 2", "way": "N", "parts": 8, "passes": 8, "launches": 1, "moved_bytes": 3038773248, "execution": "launches"}
+{"size": 256, "case": "regular 3 x 2", "way": "A", "parts": 8, "passes": 24, "launches": 9, "moved_bytes": 2818572288, "execution": "launches"}
+{"size": 256, "case": "regular 3 x 2", "way": "AH", "parts": 8, "passes": 32, "launches": 12, "moved_bytes": 4095737856, "execution": "launches"}
+{"size": 256, "case": "regular 2 x 2, partial Fourier", "way": "N", "parts": 8, "passes": 8, "launches": 1, "moved_bytes": 3087007744, "execution": "launches"}
+{"size": 256, "case": "regular 2 x 2, partial Fourier", "way": "A", "parts": 8, "passes": 24, "launches": 12, "moved_bytes": 3221225472, "execution": "launches"}
+{"size": 256, "case": "regular 2 x 2, partial Fourier", "way": "AH", "parts": 8, "passes": 32, "launches": 16, "moved_bytes": 4697620480, "execution": "launches"}
+{"size": 256, "case": "alike, readout middle", "way": "N", "parts": 8, "passes": 24, "launches": 24, "moved_bytes": 7381975040, "execution": "planes"}
+{"size": 256, "case": "alike, readout last", "way": "N", "parts": 8, "passes": 24, "launches": 24, "moved_bytes": 7381975040, "execution": "launches"}
+{"size": 256, "case": "alike, last, basis of 4", "way": "N", "parts": 8, "passes": 136, "launches": 136, "moved_bytes": 46707769344, "execution": "launches"}
+{"size": 192, "case": "off the grid, a plane", "way": "N", "parts": 8, "passes": 24, "launches": 3, "moved_bytes": 25657344, "execution": "launches"}
+{"size": 256, "case": "off the grid, a plane", "way": "N", "parts": 8, "passes": 24, "launches": 3, "moved_bytes": 45613056, "execution": "launches"}

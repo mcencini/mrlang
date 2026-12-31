@@ -13,12 +13,14 @@ that for the volume, marked with *: it is the same for every voxel.
 
 # ruff: noqa: B023
 import ctypes
+import errno
 import math
 import sys
 import time
 
 import mrlang as mr
 import torch
+from mrf_dictionary import atoms_of
 from mrlang import _equation
 
 kind = sys.argv[1] if len(sys.argv) > 1 else "cpu"
@@ -33,36 +35,6 @@ CASES = {
     "5 of 37k, complex": (5, True, 0.0228),
     "5 of 300k": (5, False, 0.008),
 }
-
-
-def atoms_of(K, turning, step):
-    """Atoms ``(n, K)`` of 500 pulses in the basis of their largest singular vectors,
-    and their T1 and T2; ``turning``: with an off-resonance, so that they are complex.
-    """
-
-    def axis(a, b):
-        return torch.exp(torch.arange(math.log(a), math.log(b), step))
-
-    T1, T2 = torch.meshgrid(axis(20, 5000), axis(10, 4000), indexing="ij")
-    keep = T2 <= T1
-    T1, T2 = T1[keep], T2[keep]
-    t = torch.linspace(0, 1, 500)
-    lobes = (1 - torch.cos(2 * math.pi * t)) * (
-        0.75 + 0.25 * torch.sin(5 * math.pi * t)
-    )
-    TR = torch.full((500,), 12.5)
-    TR[-1] += 1200
-    train = mr.MRF(10 + 32 * lobes, TR=TR, TI=15.0, states=20)
-    gram, series = 0, []
-    for some in zip(T1.split(8192), T2.split(8192), strict=True):
-        s = train(T1=some[0], T2=some[1])
-        if turning:
-            s = s * torch.exp(2j * t[:, None] * torch.log(some[0] / some[1]))
-        s = s if turning else s.real if s.real.abs().max() > 0 else s.imag
-        gram = gram + (s @ s.mH).to(torch.complex128 if turning else torch.float64)
-        series.append(s)
-    basis = torch.linalg.eigh(gram)[1][:, -K:].flip(1).to(series[0].dtype)
-    return torch.cat([(basis.mH @ s).mT for s in series]), torch.stack((T1, T2), 1)
 
 
 def volume(atoms):
@@ -80,7 +52,7 @@ def volume(atoms):
     return x.view(K, side, side, side)
 
 
-def memory(start=False) -> float:
+def memory(start=False) -> float | None:
     """MiB at the peak since the last ``start``, or now."""
     if cuda:
         torch.cuda.synchronize()
@@ -91,8 +63,13 @@ def memory(start=False) -> float:
         return torch.cuda.max_memory_allocated() / 2**20
     if start:  # the high-water mark is what is there now, without what malloc keeps
         ctypes.CDLL(None).malloc_trim(0)
-        with open("/proc/self/clear_refs", "w") as f:
-            f.write("5")
+        try:
+            with open("/proc/self/clear_refs", "w") as f:
+                f.write("5")
+        except OSError as error:
+            if error.errno in (errno.EROFS, errno.EPERM, errno.EACCES):
+                return None  # Read-only procfs. A stale peak would be misleading.
+            raise
     with open("/proc/self/status") as f:
         row = next(line for line in f if line.startswith("VmHWM"))
     return int(row.split()[1]) / 1024
@@ -111,12 +88,13 @@ def timed(name, run, x, share=1, times=3):
         if cuda:
             torch.cuda.synchronize()
         each.append(time.perf_counter() - began)
-        peak = max(peak, memory() - before)
+        peak = None if before is None or peak is None else max(peak, memory() - before)
         if each[-1] > 20:
             break
     best = sorted(each[1:] or each)[len(each[1:]) // 2] * share
     mark = "*" if share > 1 else ""
-    print(f"  {name:34s} {best:9.3f} s{mark:1s} {peak:9.1f} MiB", flush=True)
+    usage = "unavailable" if peak is None else f"{peak:9.1f} MiB"
+    print(f"  {name:34s} {best:9.3f} s{mark:1s} {usage}", flush=True)
     return out
 
 

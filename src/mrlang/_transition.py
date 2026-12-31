@@ -24,6 +24,34 @@ BINS = 64
 THETA_MAX, FARTHEST = 2.0 * math.pi, 8.0 * math.pi
 
 
+def _piece_stamp(waveform) -> tuple | None:
+    """A waveform whose PyTorch writes can be seen, and not a live graph."""
+    # A tensor subclass may have its own, opaque mutation semantics.
+    if (
+        type(waveform) is not torch.Tensor
+        or waveform.is_inference()
+        or waveform.requires_grad
+    ):
+        return None
+    try:
+        # Forward tangents have their own storage and mutation version. A
+        # live dual must not authorize reuse of split numerical pieces.
+        with torch.inference_mode(False):
+            if torch.autograd.forward_ad.unpack_dual(waveform).tangent is not None:
+                return None
+        return (
+            id(waveform),
+            waveform._version,
+            waveform.data_ptr(),
+            waveform.device,
+            waveform.dtype,
+            tuple(waveform.shape),
+            waveform.stride(),
+        )
+    except RuntimeError:
+        return None  # an opaque tensor: do not keep numerical pieces
+
+
 @dataclasses.dataclass(frozen=True, eq=False)
 class PulseShape:
     """The envelope of an RF pulse, samples of ``dwell_s`` seconds.
@@ -95,11 +123,35 @@ class PulseShape:
         A piece is as long as the whole pulse, and zero but for its own
         samples.  Every shape turns spins off resonance about the middle of its
         pulse, so pieces that share the middle multiply to the whole pulse.
-        One whose samples cancel has no flip angle and joins the next."""
-        cache = self.__dict__.setdefault("_pieces", {})  # one table a piece
-        if count not in cache:
-            cache[count] = self._cut(count)
-        return cache[count]
+        One whose samples cancel has no flip angle and joins the next.
+
+        Reuse pieces only while the waveform and its cached parts have not
+        changed. Make a fresh shape after a write PyTorch cannot see (such
+        as through NumPy). Pieces already put in a train are not updated.
+        """
+        stamp = _piece_stamp(self.waveform)
+        if stamp is None:
+            self.__dict__.pop("_pieces", None)
+            self.__dict__.pop("_pieces_stamp", None)
+            return self._cut(count)
+        if self.__dict__.get("_pieces_stamp") != stamp:
+            # Superseded pieces are held only by the trains that use them.
+            self.__dict__["_pieces"] = {}
+            self.__dict__["_pieces_stamp"] = stamp
+        cache = self.__dict__["_pieces"]  # one table a piece
+        if count in cache:
+            pieces, stamps = cache[count]
+            if stamps == tuple(_piece_stamp(p.waveform) for _, _, p in pieces):
+                return list(pieces)
+        pieces = self._cut(count)
+        stamps = tuple(_piece_stamp(p.waveform) for _, _, p in pieces)
+        if None not in stamps:
+            # Keep the piece identities (the train can share their tables),
+            # but not a list that a caller can rearrange or empty.
+            cache[count] = tuple(pieces), stamps
+        else:
+            cache.pop(count, None)
+        return pieces
 
     def _cut(self, count: int) -> list[tuple[float, float, PulseShape]]:
         w = torch.as_tensor(self.waveform)

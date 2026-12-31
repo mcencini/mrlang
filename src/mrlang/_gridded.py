@@ -4,6 +4,7 @@ spreading of the samples is factors it knows, and one kernel of its own
 
 from __future__ import annotations
 
+import copy
 import ctypes
 import math
 from collections.abc import Sequence
@@ -110,7 +111,20 @@ def transform(
 
 def product(factors: Sequence[LinearOperator]) -> LinearOperator:
     """As it is: no rule but the kernel's own (``emitGridded``) looks at it."""
-    return _simplest(list(factors), simple=True)
+
+    def dynamic(f):
+        # The grid pass chooses coil and coefficient offsets from the
+        # memref extents and strides. Describe a shared coefficient as
+        # dynamic there too, keeping the original compact allocation and
+        # the static singleton type used by other passes untouched.
+        op = f.op if isinstance(f, _Adjoint) else f
+        if type(op) is Coils and len(op.oshape) == 5 and op._ones == (1,):
+            bank = copy.copy(op)
+            bank._ones = ()
+            return bank.H if isinstance(f, _Adjoint) else bank
+        return f
+
+    return _simplest([dynamic(f) for f in factors], simple=True)
 
 
 def correction(

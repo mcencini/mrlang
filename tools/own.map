@@ -1,0 +1,6 @@
+/* What a library says of the C++ library stays its own.  A static variable of an inline
+   function there is one for a whole process, however a library is opened (GCC's unique
+   symbols): NVIDIA's cuDNN took ours and crashed. */
+{
+  local: _ZZNSt*; _ZZNKSt*; _ZGVZNSt*; _ZGVZNKSt*;
+};

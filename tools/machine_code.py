@@ -5,6 +5,8 @@ look, and arithmetic that went missing.
 
     ... python tools/machine_code.py NEW/lines_cuda.so --against OLD/lines_cuda.so
 
+    ... python tools/machine_code.py UNIT.cu --generated 50 --against REF
+
 Each file, a unit that mri-emit-lines wrote (tools/build_lines.py --emit,
 bench/traffic.py --units) or one of runtime/cuda, is compiled to the text we ship, that
 for an A40, and read back with cuobjdump. It fails where the text holds instructions of
@@ -24,6 +26,11 @@ their number too, is asked for at a launch: the emulated card of the tests recor
 (src/tests/card_on_host/cuda_lines.h, ``card_launch``). The branch for more than
 8 coefficients, which seldom runs and takes the stack, is left out. Only instructions
 are counted, not how often they run: that is bench/traffic.py.
+
+A unit that says it has parts is compiled a part at a time. ``--generated N`` takes each
+N-th of the kernels that the compiler generates as well (it needs build/compiler), as
+this tree's compiler writes them, for both sets of headers. A unit whose text after the
+preprocessor is the same for both is not compiled: nothing changed for a card.
 
 Of two builds of a library every kernel is compared whose text differs, also those that
 a change did not mean to touch: its registers, spill and stack, some 2 s a file of text
@@ -105,6 +112,17 @@ def at_once(registers: int) -> int:
     return warps // (THREADS // 32)
 
 
+def expanded(unit: pathlib.Path, headers: pathlib.Path, part: int | None) -> str:
+    """The text that the card's compiler gets of a unit, without its comments."""
+    run = [os.environ.get("NVCC", "nvcc"), "-E", "-std=c++17", "-gencode", SHIPPED]
+    run += ["-ccbin", os.environ.get("CXX", "g++"), "-I", headers, unit]
+    run += [] if part is None else [f"-DMRLANG_PART={part}"]
+    done = subprocess.run(run, capture_output=True, text=True)
+    if done.returncode:
+        sys.exit(done.stderr)
+    return re.sub(r"^#.*\n|^\s*\n", "", done.stdout, flags=re.M)
+
+
 def machine_code(
     unit: pathlib.Path, headers: pathlib.Path, part: int | None = None
 ) -> dict:
@@ -153,31 +171,61 @@ def translated(text: pathlib.Path) -> dict[str, dict[str, int]]:
     return reported(done.stderr + done.stdout)
 
 
+def variants(text: str) -> dict[str, str]:
+    """The kernels in a file of text: name, and what tells one from another of that name
+    in another file, where labels have other numbers."""
+    found = {}
+    for part in re.split(r"(?=^(?:\.\w+ )*\.entry )", text, flags=re.M)[1:]:
+        name = re.search(r"\.entry (\w+)", part)[1]
+        body = re.sub(r"BB\d+_|^\s*\.loc.*\n", "", part.partition("\n}")[0], flags=re.M)
+        found[name] = hashlib.sha256(body.encode()).hexdigest()
+    return found
+
+
 def libraries(new: pathlib.Path, old: pathlib.Path, every: int, work) -> int:
-    """Compare the kernels of two builds; how many became worse."""
+    """Compare the kernels of two builds; how many became worse.  Files share names of
+    kernels, not always their text: one is worse if it is worse than all that the older
+    build has under its name, and unclear if only than some."""
     now, before = texts(new, work / "now"), texts(old, work / "before")
     changed = [p for made, p in now.items() if made not in before]
-    entry = re.compile(r"\.entry (\w+)")
-    names = {n for p in changed[::every] for n in entry.findall(p.read_text())}
-    # Where they lie there: files have other numbers, and some kernels lie in many.
-    others, wanted = [], set(names)
+    names = {n for p in changed[::every] for n in variants(p.read_text())}
+    # Where they lie there, each text once: files have other numbers.
+    others, seen = [], set()
     for path in before.values():
-        if here := wanted & {*entry.findall(path.read_text())}:
-            others.append(path)
-            wanted -= here
+        here = {kv for kv in variants(path.read_text()).items() if kv[0] in names}
+        if here - seen:
+            others.append((path, here - seen))
+            seen |= here
     with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
         has = [*pool.map(translated, changed[::every])]
-        had = {k: v for made in pool.map(translated, others) for k, v in made.items()}
+        made = [*pool.map(translated, [path for path, _ in others])]
+    had: dict = {}
+    for (_, here), said in zip(others, made, strict=True):
+        for name, _ in here:
+            had.setdefault(name, []).append(said[name])
     print(f"{new.name}: {len(changed)} of {len(now)} files of text differ", end="")
     print(f", {len(has)} looked at, {len(names - {*had})} kernels are new")
-    bad = 0
-    for name, what in sorted({k: v for made in has for k, v in made.items()}.items()):
-        none = dict.fromkeys(KINDS, 0)
-        said = faults(none | what, none | had[name]) if name in had else []
-        bad += len(said)
-        for one in said:
-            print(f"  {readable(name)}\n    FAULT: {one}")
+    lines, bad = compared([kv for one in has for kv in one.items()], had)
+    print("\n".join(lines), end="\n" if lines else "")
     return bad
+
+
+def compared(now: list[tuple[str, dict]], had: dict[str, list]) -> tuple[list, int]:
+    """What to say of kernels against all those of their name before, and the faults."""
+    none, lines, bad = dict.fromkeys(KINDS, 0), [], 0
+    for name, what in sorted(
+        {(k, *v.items()): (k, v) for k, v in now}.values(), key=str
+    ):
+        said = [faults(none | what, none | one) for one in had.get(name, [])]
+        if not any(said):
+            continue
+        worse = all(said)
+        bad += worse
+        lines.append(f"  {readable(name)}")
+        for one in min(filter(None, said), key=len):
+            how = "FAULT" if worse else f"unclear, {len(said)} of this name before"
+            lines.append(f"    {how}: {one}")
+    return lines, bad
 
 
 def sources(ref: str | None, out: pathlib.Path) -> pathlib.Path:
@@ -231,41 +279,77 @@ def faults(now: dict, before: dict | None) -> list[str]:
 
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__.partition("\n\n")[0])
-    p.add_argument("unit", nargs="+", type=pathlib.Path)
+    p.add_argument("unit", nargs="*", type=pathlib.Path)
     p.add_argument("--against", metavar="REF", help="a commit, or an older library")
     p.add_argument(
         "--every", type=int, default=1, help="of a library's files each N-th"
     )
     p.add_argument("--all", action="store_true", help="kernels without a fault as well")
     p.add_argument("--part", type=int, help="only this part of units that have parts")
+    p.add_argument("--generated", metavar="N", type=int, help="each N-th of them too")
+    p.add_argument("--report", action="store_true", help="faults are no failure")
     a = p.parse_args()
+    if not (a.unit or a.generated):
+        p.error("no unit")
     lines, bad = pathlib.Path("runtime", "cuda", "lines"), 0
     with tempfile.TemporaryDirectory() as work:
-        if a.unit[0].suffix == ".so":
+        if a.unit and a.unit[0].suffix == ".so":
             old = pathlib.Path(a.against or p.error("--against: another library"))
             return bool(libraries(a.unit[0], old, a.every, pathlib.Path(work)))
         new, old = pathlib.Path(work, "new"), pathlib.Path(work, "old")
         sources(None, new)
         if a.against:
             sources(a.against, old)
-        for unit in map(pathlib.Path.resolve, a.unit):
+        import build_lines  # only here: a library is compared without PyTorch
 
-            def read(at, unit=unit):
-                ours = unit.is_relative_to(ROOT / "runtime")
-                return machine_code(
-                    at / unit.relative_to(ROOT) if ours else unit, at / lines, a.part
-                )
+        units = [u.resolve() for u in a.unit]
+        if a.generated:
+            made = pathlib.Path(work, "generated")
+            made.mkdir()
+            found = build_lines.for_cards(build_lines.emitted(made))
+            units += found[:: a.generated]
+        jobs = [
+            (u, k)
+            for u in units
+            for u, k in build_lines.parts(u, False)
+            if a.part is None or k == a.part
+        ]
 
-            now, before = read(new), read(old) if a.against else {}
-            print(f"{unit.name}: {len(now)} kernels")
-            for name, has in now.items():
-                said = faults(has, before.get(name))
-                bad += len(said)
-                if said or a.all:
-                    each = ", ".join(f"{k} {n}" for k, n in has.items())
-                    print(f"  {readable(name)}: {each}")
-                for s in said:
-                    print(f"    FAULT: {s}")
+        def read(job):
+            unit, part = job
+            ours = unit.is_relative_to(ROOT / "runtime")
+            here = [at / unit.relative_to(ROOT) if ours else unit for at in (new, old)]
+            now, before = (
+                (u, at / lines, part) for u, at in zip(here, (new, old), strict=True)
+            )
+            if not (a.against and here[1].exists()):  # the commit may not have it yet
+                return machine_code(*now), {}
+            if expanded(*now) == expanded(*before):
+                return None
+            return machine_code(*now), machine_code(*before)
+
+        alike = 0
+        with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
+            for (unit, part), code in zip(jobs, pool.map(read, jobs), strict=True):
+                if code is None:
+                    alike += 1
+                    continue
+                now, before = code
+                which = "" if part is None else f", part {part}"
+                print(f"{unit.name}{which}: {len(now)} kernels", flush=True)
+                for name, has in now.items():
+                    said = faults(has, before.get(name))
+                    bad += len(said)
+                    if said or a.all:
+                        each = ", ".join(f"{k} {n}" for k, n in has.items())
+                        print(f"  {readable(name)}: {each}")
+                    for s in said:
+                        print(f"    FAULT: {s}")
+    if alike:
+        print(f"{alike} of {len(jobs)} files are the same text for a card")
+    if a.report:
+        print(f"{bad} faults")
+        return 0
     return 1 if bad else 0
 
 

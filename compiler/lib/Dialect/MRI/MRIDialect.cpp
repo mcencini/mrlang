@@ -1,5 +1,6 @@
 #include "mrlang/Dialect/MRI/MRIDialect.h"
 #include "mrlang/Dialect/MRI/MRIOps.h"
+#include "mrlang/Dialect/MRI/Slab.h"
 
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/DialectImplementation.h"
@@ -60,24 +61,40 @@ LogicalResult MultiplyOp::verify() {
 
   Type welem = weights.getElementType();
   auto complexElem = dyn_cast<ComplexType>(elem);
-  Type real = complexElem ? complexElem.getElementType() : elem;
-  // Stored weights may be narrower or wider than what is computed with.
-  bool narrowReal = isa<FloatType>(welem) && isa<FloatType>(real);
-  bool otherComplex = complexElem && isa<ComplexType>(welem) &&
-                      isa<FloatType>(cast<ComplexType>(welem).getElementType());
+  auto real =
+      dyn_cast<FloatType>(complexElem ? complexElem.getElementType() : elem);
+  if (!real)
+    return emitOpError("data must have floating-point real components");
+
+  auto complexWeight = dyn_cast<ComplexType>(welem);
+  auto stored = dyn_cast<FloatType>(
+      complexWeight ? complexWeight.getElementType() : welem);
   ArrayRef<int64_t> wshape = weights.getShape();
   if (getPairs()) {
-    if (!complexElem || !narrowReal)
+    if (!complexElem || complexWeight || !stored)
       return emitOpError("`pairs` stores complex weights in a real type and "
                          "needs complex data");
     if (wshape.empty() || wshape.back() != 2)
       return emitOpError("`pairs` needs weights with a trailing dimension of "
                          "size two (re, im)");
     wshape = wshape.drop_back();
-  } else if (welem != elem && !narrowReal && !otherComplex) {
+  } else if (!stored || (complexWeight && !complexElem)) {
     return emitOpError("weights of element type ")
            << welem << " cannot multiply data of element type " << elem;
   }
+  // LowerToLinalg's widen emits extf or truncf for distinct types.
+  // Neither converts between formats of the same width (e.g. f16 and bf16).
+  if (stored != real && stored.getWidth() == real.getWidth())
+    return emitOpError("cannot convert between distinct floating-point formats "
+                       "of the same width: ")
+           << stored << " and " << real;
+
+  // `each` divides the aligned input size by the second weight size.
+  // The component axis of paired storage is not a logical weight axis.
+  if (getEach() && (wshape.size() < 2 || wshape[1] == 0 ||
+                    static_cast<int64_t>(wshape.size()) > domain.getRank() + 1))
+    return emitOpError("`each` needs a nonempty second weight axis aligned "
+                       "with a domain axis");
   if (static_cast<int64_t>(wshape.size()) > codomain.getRank())
     return emitOpError("weights have more dimensions than the codomain");
   auto aligned = codomain.getShape().take_back(wshape.size());
@@ -336,6 +353,105 @@ LogicalResult DwtOp::verify() {
 }
 
 //===----------------------------------------------------------------------===//
+// mri.stencil
+//===----------------------------------------------------------------------===//
+
+LogicalResult StencilOp::verify() {
+  RankedTensorType grid = getType().getCodomain();
+  auto given = cast<RankedTensorType>(getGiven().getType());
+  auto field = getByWeights() ? given : getType().getDomain();
+  auto weights = getByWeights() ? getType().getDomain() : given;
+  auto routes = getRoutes();
+  unsigned leading = routes ? 1 : 0;
+  if (!grid.hasStaticShape() || !field.hasStaticShape() ||
+      grid.getRank() <= leading || grid.getRank() != field.getRank() ||
+      grid.getElementType() != field.getElementType() ||
+      llvm::is_contained(grid.getShape(), 0) ||
+      llvm::is_contained(field.getShape(), 0))
+    return emitOpError("needs matching nonempty static grids");
+  Type elem = grid.getElementType();
+  auto complex = dyn_cast<ComplexType>(elem);
+  Type real = complex ? complex.getElementType() : elem;
+  if (!real.isF32() && !real.isF64())
+    return emitOpError("needs real or complex f32 or f64 data");
+  if (weights.getElementType() != elem && weights.getElementType() != real)
+    return emitOpError("weights must match the field or its real component");
+  size_t rank = grid.getRank() - leading;
+  auto strides = getStrides();
+  if (strides && strides->size() != rank)
+    return emitOpError("needs one stride per spatial axis");
+  for (size_t a = 0; a < rank; ++a) {
+    int64_t s = strides ? (*strides)[a] : 1;
+    if (s <= 0)
+      return emitOpError("needs positive strides");
+    if (grid.getDimSize(a + leading) !=
+        1 + (field.getDimSize(a + leading) - 1) / s)
+      return emitOpError("output must match the decimated input grid");
+  }
+  if (getPeriodic().size() != rank)
+    return emitOpError("needs one periodic flag per grid axis");
+  if (auto clamp = getClamp()) {
+    if (clamp->size() != rank)
+      return emitOpError("needs one clamp flag per grid axis");
+    for (auto [wrap, extend] : llvm::zip(getPeriodic(), *clamp))
+      if (wrap && extend)
+        return emitOpError("an axis cannot be both periodic and clamped");
+  }
+  if (getOffsets().empty() || getOffsets().size() % rank)
+    return emitOpError("needs complete nonempty offset vectors");
+  if (!getFactor().empty() != getFactorOffsets().has_value())
+    return emitOpError("needs factor and factor_offsets together");
+  size_t terms = getOffsets().size() / rank;
+  if (auto active = getActiveTerms(); active && active->size() != terms)
+    return emitOpError("needs one active flag per term");
+  auto channels = getFactorChannels();
+  if (channels && (getFactor().empty() || channels->size() % terms ||
+                   channels->size() / terms != getFactor().size()))
+    return emitOpError("needs one channel per factor and term");
+  if (auto offsets = getFactorOffsets()) {
+    if (offsets->size() % getOffsets().size() ||
+        offsets->size() / getOffsets().size() != getFactor().size())
+      return emitOpError("each factor needs one offset per term");
+    for (auto [j, z] : llvm::enumerate(getFactor())) {
+      auto type = cast<RankedTensorType>(z.getType());
+      if (!channels || !routes) {
+        if (type != field)
+          return emitOpError("each factor needs the field type");
+      } else if (type.getRank() != field.getRank() ||
+                 type.getDimSize(0) <= 0 || type.getElementType() != elem ||
+                 type.getShape().drop_front() != field.getShape().drop_front()) {
+        return emitOpError("each routed factor needs the field grid and element type");
+      }
+      if (channels) {
+        int64_t extent = routes ? type.getDimSize(0) : 1;
+        for (auto c : channels->slice(j * terms, terms))
+          if (c < -1 || c >= extent)
+            return emitOpError("factor channel outside its declared extent");
+      }
+    }
+  }
+  if (!weights.getRank() || weights.getDimSize(0) <= 0 ||
+      (weights.getRank() != 1 &&
+       weights.getShape().drop_front() != grid.getShape().drop_front(leading)))
+    return emitOpError("weights must have shape (slots) or (slots, grid)");
+  if (!routes) {
+    if (weights.getDimSize(0) != static_cast<int64_t>(terms))
+      return emitOpError("weights must have shape (terms) or (terms, grid)");
+  } else {
+    if (routes->size() != 3 * terms)
+      return emitOpError("needs one output, input and slot triple per offset");
+    for (size_t t = 0; t < terms; ++t) {
+      auto route = routes->slice(3 * t, 3);
+      if (route[0] < 0 || route[0] >= grid.getDimSize(0) ||
+          route[1] < 0 || route[1] >= field.getDimSize(0) ||
+          route[2] < 0 || route[2] >= weights.getDimSize(0))
+        return emitOpError("channel or slot outside its declared extent");
+    }
+  }
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
 // mri.grad
 //===----------------------------------------------------------------------===//
 
@@ -527,6 +643,30 @@ LogicalResult ApplyOp::verify() {
 //===----------------------------------------------------------------------===//
 // mri.compose
 //===----------------------------------------------------------------------===//
+
+LogicalResult EachOp::verify() {
+  auto slab = getSlab();
+  if (!slab)
+    return success(); // the independent batch-term form
+  if (slab->size() != 3 || !getAlong().empty() || getOf().empty())
+    return emitOpError("expected count, first and last with a slab body only");
+  std::vector<mrlang::slabs::Factor> order;
+  auto type = getType().getDomain();
+  for (Value v : llvm::reverse(getOf())) {
+    if (!slabFactor(v, order.emplace_back()))
+      return emitOpError("expected static factors with restriction capabilities");
+    auto f = cast<LinopType>(v.getType());
+    if (type != f.getDomain())
+      return emitOpError("incompatible slab input");
+    type = f.getCodomain();
+  }
+  if (type != getType().getCodomain())
+    return emitOpError("incompatible slab output");
+  if (!mrlang::slabs::admitted(order, 0, order.size(), (*slab)[1], (*slab)[2],
+                               (*slab)[0], !getRepeat(), getSum()))
+    return emitOpError("invalid slab range, extent or axis transition");
+  return success();
+}
 
 LogicalResult ComposeOp::inferReturnTypes(
     MLIRContext *, std::optional<Location> location, ValueRange operands,

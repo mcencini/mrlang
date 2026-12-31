@@ -684,6 +684,25 @@ def test_samples_given_as_a_list_take_short_transforms_too(name, weighted, devic
         assert math.prod(listed.oshape[1:3]) < whole
 
 
+@pytest.mark.parametrize("device", DEVICES)
+def test_segments_over_a_regular_list_of_samples(device):
+    """Weights on the samples stand behind the list; the short transforms' kernels have
+    no form with them, and the normal operator stopped."""
+    g = torch.Generator().manual_seed(4)
+    noise = lambda *s: torch.randn(s, dtype=torch.complex64, generator=g)  # noqa: E731
+    maps, x = noise(3, 6, 10, 8).to(device), noise(6, 10, 8).to(device)
+    positions = torch.cartesian_prod(torch.arange(6), torch.arange(0, 10, 2))
+    b, c = noise(2, 8).to(device), noise(2, 6, 10, 8).to(device)
+    E = mr.Sense(maps, positions=positions.to(device))
+    A = mr.Segmented(E, b[:, None], c, form="chains")
+    k = torch.fft.ifftshift(maps * (c[:, None] * x), dim=(-3, -2, -1))
+    k = torch.fft.fftshift(torch.fft.fftn(k, dim=(-3, -2, -1)), dim=(-3, -2, -1))
+    want = (b[:, None, None] * k[:, :, positions[:, 0], positions[:, 1]]).sum(0)
+    scale = torch.linalg.vecdot(want.flatten(), A(x).flatten()) / want.norm() ** 2
+    assert (A(x) - scale * want).norm() < 1e-5 * A(x).norm()
+    assert (A.N(x) - A.H(A(x))).norm() < 1e-5 * A.N(x).norm()
+
+
 @pytest.mark.parametrize("kind", ["one twice", "no lattice", "a gradient"])
 def test_listed_samples_that_are_no_plain_lattice_keep_whole_transforms(kind):
     shape, mask = CASES["shifted"]

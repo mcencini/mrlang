@@ -83,7 +83,7 @@ if not all(map(shutil.which, ("clang-18", "gcc"))):
 sys.path.insert(0, str(ROOT / "src"))
 from denotation import Lattice, Meaning  # noqa: E402
 from mrlang import _compile  # noqa: E402
-from test_denotation import Writer, rewritten  # noqa: E402
+from test_denotation import OPT, Writer, rewritten  # noqa: E402
 
 
 class Form(Writer):
@@ -412,10 +412,11 @@ class Form(Writer):
     def number(self) -> str:
         return "f64" if self.double else "f32"
 
-    def kernel(self, f) -> str:
+    def kernel(self, f, storage=None) -> str:
         name, into, self.onto = f
-        x, y = (self.tensor(s) for s in (into, self.onto))
-        self.x = stored_as(self.noise(into), x)
+        x, y = storage or (self.tensor(into), self.tensor(self.onto))
+        self.x = stored_as(self.noise(into, real="complex<" not in x), x)
+        self.output_kind = stored_as(0, y).dtype.type
         self.values = [
             stored_as(v, k) for v, (_, k) in zip(self.values, self.given, strict=True)
         ]
@@ -550,7 +551,7 @@ def differences(cases, level: str, meant: str | None = None, build=None) -> dict
             n,
             [w.x, *w.values],
             tuple(w.onto),
-            np.complex128 if w.double else np.complex64,
+            w.output_kind,
         )
         for n, w in zip(names, cases, strict=True)
     ]
@@ -681,3 +682,44 @@ def test_what_the_check_found_stays_repaired():
 
 def test_a_fault_would_be_noticed():
     check_noticed()
+
+
+def test_periodic_gradient_channels():
+    """Repeated axes, static aliases and dynamic wraps in both directions."""
+    cases, extracts = [], []
+    for shape, axes, dynamic in (
+        ((1, 3), (0, 0), False),
+        ((1, 3), (0, 0), True),
+        ((1, 2, 5), (2, 0, 2, 1), False),
+        ((1, 2, 5), (2, 0, 2, 1), True),
+        ((3,), (0, 0), False),
+    ):
+        for mode in ("forward", "adjoint", "normal"):
+
+            def make(w, shape=shape, axes=axes, dynamic=dynamic, mode=mode):
+                w.ranks, w.known = dynamic, not dynamic
+                onto = (len(axes), *shape)
+                axis_list = ", ".join(map(str, axes))
+                text = f"mri.grad {{axes = array<i64: {axis_list}>}} : "
+                grad = w.emit(text + w.linop(shape, onto)), shape, onto
+                if mode == "forward":
+                    return grad
+                back = w.adjoint(grad)
+                return back if mode == "adjoint" else w.product(back, grad)
+
+            cases.append(Fixed(len(cases), make))
+            moved = dynamic or any(shape[d] > 1 for d in axes)
+            extracts.append((2 if mode == "normal" else 1) if moved else 0)
+
+    lowered = subprocess.run(
+        [OPT, "--mri-lower-to-linalg", "-"],
+        input="".join(w.text for w in cases),
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    functions = lowered.split("func.func @")[1:]
+    for body, count in zip(functions, extracts, strict=True):
+        assert "arith.subf" in body  # retain subtraction even for x - x
+        assert body.count("tensor.extract ") == count
+    assert not differences(cases, _levels()[-1])

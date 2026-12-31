@@ -309,6 +309,113 @@ def _sharing():
     return sharing()
 
 
+def _has_tangent(*values):
+    return any(
+        t is not None and fwAD.unpack_dual(t).tangent is not None for t in values
+    )
+
+
+class ShiftedSolution(torch.autograd.Function):
+    """Implicit derivatives of a fixed Hermitian normal plus a positive shift.
+
+    Save the returned solution, not its detached input, so that differentiating
+    -Re<w,x> reaches both x and the adjoint solution w. Neither solve is unrolled.
+    """
+
+    @staticmethod
+    def forward(ctx, b, shift, x, solve):
+        ctx.solve, ctx.real = solve, not b.is_complex()
+        out = x.view_as(x)
+        ctx.save_for_backward(out if ctx.needs_input_grad[1] else None, shift)
+        ctx.save_for_forward(out, shift)
+        return out
+
+    @staticmethod
+    def backward(ctx, g):
+        x, shift = ctx.saved_tensors
+        tangent = not torch.is_grad_enabled() and _has_tangent(g, shift)
+        with _sharing(), torch.set_grad_enabled(torch.is_grad_enabled() or tangent):
+            w = ctx.solve(_contiguous(g), shift)
+        if tangent:
+            w = w.clone()  # keep forward AD without retaining the reverse graph
+        slope = None
+        if x is not None:
+            slope = -(w.conj() * x).real.sum().to(shift)
+        return (w.real if ctx.real else w), slope, None, None
+
+    @staticmethod
+    def jvp(ctx, db, ds, *_):
+        x, shift = ctx.saved_tensors
+        rhs = db if ds is None else db - ds * x
+        with _sharing():
+            return ctx.solve(_contiguous(rhs), shift)
+
+
+class WeightedSolution(torch.autograd.Function):
+    """A shifted solve whose normal depends on trainable multipliers.
+
+    Ordinary backward uses the original residual at fixed x. When
+    recording backward, take partials with respect to independent views
+    of the weights. This holds x fixed for the first partial while leaving
+    both x and the adjoint solution w attached for the next derivative.
+    """
+
+    @staticmethod
+    def forward(ctx, source, b, shift, x, solve, apply, *weights):
+        ctx.solve, ctx.evaluate = solve, apply
+        out = x.view_as(x)
+        ctx.save_for_backward(out, shift, *weights)
+        ctx.save_for_forward(out, *weights)
+        return out
+
+    @staticmethod
+    def backward(ctx, g):
+        x, shift, *weights = ctx.saved_tensors
+        record = torch.is_grad_enabled()
+        if not record and not _has_tangent(g, x, shift, *weights):
+            with _sharing():
+                w = ctx.solve(_contiguous(g))
+            return (w,) + (None,) * (5 + len(weights))
+        # A forward tangent can cross an ordinary reverse sweep. In this
+        # case we still need the implicit derivative of the adjoint solve.
+        with _sharing(), torch.enable_grad():
+            w = ctx.solve(_contiguous(g))
+            values = [v.view_as(v) for v in weights]
+            active = [v for v in values if v.requires_grad]
+            partials = [None] * len(weights)
+            if active:
+                image = ctx.evaluate(x, values)
+                grads = iter(
+                    torch.autograd.grad(image, active, -w, create_graph=record)
+                )
+                partials = [next(grads) if v.requires_grad else None for v in values]
+        slope = None
+        if ctx.needs_input_grad[2]:
+            slope = -(w.conj() * x).real.sum().to(shift)
+        if not record:
+            w = w.clone()  # drop the reverse graph while keeping the tangent
+        return None, w, slope, None, None, None, *partials
+
+    @staticmethod
+    def jvp(ctx, source, db, ds, _x, _solve, _apply, *dw):
+        x, *weights = ctx.saved_tensors
+        with _sharing():
+            if not torch.is_grad_enabled() or not any(ctx.needs_input_grad):
+                return ctx.solve(_contiguous(source))
+            # The incoming residual tangent used a detached solution. Rebuild
+            # dK x at the saved output so reverse mode can also reach x.
+            _, change = torch.autograd.functional.jvp(
+                lambda *values: ctx.evaluate(x, values),
+                tuple(weights),
+                dw,
+                create_graph=True,
+            )
+            rhs = db - change
+            if ds is not None:
+                rhs = rhs - ds * x
+            return ctx.solve(_contiguous(rhs))
+
+
 class Solution(Once):
     """``x``, the solution of ``K x = b`` found already, as a function of the
     residual ``source``, whose derivatives are those of ``b - K x`` at fixed
@@ -428,6 +535,10 @@ def live(op) -> bool:
     return False
 
 
+#: Of one operator alone, not of another with the same description.
+_OWN = "_pair", "_origin"
+
+
 def remember(op, kind: str, parts: list):
     """Keep with ``op`` the ``"product"`` or ``"sum"`` it was written as,
     where that has live parts.  Kernels run on what it was simplified to
@@ -437,7 +548,7 @@ def remember(op, kind: str, parts: list):
         # Simplified, it may be what one of the parts keeps (its normal operator),
         # which must not lead back to them: a description of its own.
         new = object.__new__(type(op))
-        new.__dict__.update({k: v for k, v in op.__dict__.items() if k != "_pair"})
+        new.__dict__.update({k: v for k, v in op.__dict__.items() if k not in _OWN})
         new._written = kind, parts
         return new
     return op
@@ -462,7 +573,7 @@ def _with_field(still, given: list):
     """``still``, an encoding off resonance or its adjoint, as a function of the field
     map: its kernels, with ``_ByField`` after them."""
     new = object.__new__(type(still))
-    new.__dict__.update({k: v for k, v in still.__dict__.items() if k != "_pair"})
+    new.__dict__.update({k: v for k, v in still.__dict__.items() if k not in _OWN})
     new._written = "field", [still, *given]
     return new
 
@@ -572,20 +683,15 @@ class Samples(torch.autograd.Function):
     can be differentiated again."""
 
     @staticmethod
-    def forward(ctx, x, traj, op, adjoint: bool):
-        ctx.op, ctx.adjoint = op, adjoint
-        ctx.set_materialize_grads(False)
-        out = op._plain(x, adjoint)
-        # The derivative along the trajectory needs the image, in forward
-        # mode, and the samples of the adjoint, in backward mode.
-        ctx.save_for_backward(x, traj)
-        ctx.save_for_forward(x)
-        return out
+    def forward(x, traj, op, adjoint: bool):
+        return op._plain(x, adjoint)
 
     @staticmethod
-    def _moved(op, image, d):
-        """The derivative of the samples along coordinate ``d``."""
-        return op._plain(image * op._ramp(d), False)
+    def setup_context(ctx, inputs, output):
+        x, traj, ctx.op, ctx.adjoint = inputs
+        ctx.set_materialize_grads(False)
+        ctx.save_for_backward(x, traj)
+        ctx.save_for_forward(x, traj)
 
     @staticmethod
     def backward(ctx, g):
@@ -606,16 +712,22 @@ class Samples(torch.autograd.Function):
             dk = torch.stack(parts, -1).to(op.traj.dtype)
         return dx, dk, None, None
 
-    @classmethod
-    def jvp(cls, ctx, dx, dk, *_):
-        op, x, out = ctx.op, ctx.saved_tensors[0], None
+    @staticmethod
+    def jvp(ctx, dx, dk, *_):
+        # Record the transform in the tangent too. A subsequent reverse
+        # sweep needs its dependence on the trajectory and the image.
+        x, traj = ctx.saved_tensors
+        op, out = ctx.op, None
         if dx is not None:
-            out = op._plain(dx, ctx.adjoint)
+            out = Samples.apply(dx, traj, op, ctx.adjoint)
         if dk is not None:
             for d in range(len(op.spatial)):
                 if ctx.adjoint:
-                    part = op._plain(x * dk[..., d], True) * op._ramp(d).conj()
+                    part = (
+                        Samples.apply(x * dk[..., d], traj, op, True)
+                        * op._ramp(d).conj()
+                    )
                 else:
-                    part = cls._moved(op, x, d) * dk[..., d]
+                    part = Samples.apply(x * op._ramp(d), traj, op, False) * dk[..., d]
                 out = part if out is None else out + part
         return out

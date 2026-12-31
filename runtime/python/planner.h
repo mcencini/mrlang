@@ -18,6 +18,7 @@
 #include "../common/readout_toeplitz.h"
 #include "../common/schedules.h"
 #include "../common/slabs.h"
+#include "../common/walks.h"
 #include "arguments.h"
 #include "list.h" // object()
 
@@ -139,6 +140,30 @@ PyObject *cut(std::vector<mrlang::slabs::Factor> order) {
   auto found = mrlang::slabs::find(order);
   return found ? holder(cut_type, found.release()).release() : none();
 }
+/// Bind a lowered mri.each. No second choice of the loop or its order.
+/// Memory and stream availability are still queried at the time of use.
+PyObject *scheduled_cut(std::vector<mrlang::slabs::Factor> order, std::vector<int64_t> loop) {
+  if (PyErr_Occurred())
+    return nullptr;
+  if (loop.size() != 7 || (loop[5] != 0 && loop[5] != 1) ||
+      (loop[6] != 0 && loop[6] != 1) ||
+      !mrlang::slabs::admitted(order, loop[0], loop[1], loop[2], loop[3], loop[4],
+                               loop[5], loop[6])) {
+    PyErr_SetString(PyExc_ValueError, "invalid slab loop");
+    return nullptr;
+  }
+  auto c = std::make_unique<Cut>();
+  c->begin = int(loop[0]);
+  c->end = int(loop[1]);
+  c->first = int(loop[2]);
+  c->last = int(loop[3]);
+  c->count = loop[4];
+  c->sliced = loop[5];
+  c->summed = loop[6];
+  c->core.assign(order.begin() + c->begin, order.begin() + c->end);
+  return holder(cut_type, c.release()).release();
+}
+
 PyObject *cut_places(const Cut &c) {
   return tuple(c.begin, c.end, c.first, c.last, c.count, c.sliced, c.summed).release();
 }
@@ -209,12 +234,13 @@ template <> struct From<counts::Pass> {
     if (PyErr_Occurred())
       return {};
     return {p.at<double>(0), p.at<double>(1), p.at<double>(2), p.at<int64_t>(3), p.at<bool>(4),
-            p.at<bool>(5),   p.at<double>(6), p.at<double>(7), p.at<bool>(8)};
+            p.at<bool>(5),   p.at<double>(6), p.at<double>(7), p.at<bool>(8),    p.at<double>(9),
+            p.at<double>(10)};
   }
 };
 Ref made(const counts::Pass &p) {
   return tuple(p.moved, p.work, p.flight, p.calls, p.library, p.apart, p.points, p.folds,
-               p.meanwhile);
+               p.meanwhile, p.again, p.fill);
 }
 
 /// The fields of _choices.Machine, in order.
@@ -370,6 +396,40 @@ PyObject *counted_on_host(const counts::Operator &op, int way, host::Processor m
 }
 PyObject *counted_volumes(const counts::Operator &op) {
   return object(counts::callback_volumes(op));
+}
+
+// --- stencils in one launch ---------------------------------------------------------
+
+namespace walks = mrlang::walks;
+
+/// (offsets of all terms, periodic axes, repeated ends, transposed, bytes of a place's own
+/// coefficients, inputs, outputs); false: a step that cannot share a launch
+bool stencil_step(const walks::Extents &grid, PyObject *o, walks::Step &step) {
+  const Tuple f = From<Tuple>::get(o);
+  if (PyErr_Occurred())
+    return false;
+  const auto offsets = f.at<walks::Extents>(0);
+  const auto periodic = f.at<std::vector<bool>>(1), clamp = f.at<std::vector<bool>>(2);
+  step.sited = f.at<double>(4), step.inputs = f.at<int64_t>(5), step.outputs = f.at<int64_t>(6);
+  return !PyErr_Occurred() && walks::reads(grid, offsets, periodic, clamp, f.at<bool>(3), step);
+}
+PyObject *stencil_alone(walks::Extents grid, PyObject *given, double bytes, card::Machine m) {
+  walks::Step step;
+  stencil_step(grid, given, step);
+  return PyErr_Occurred() ? nullptr : object(walks::alone(grid, step, bytes, m));
+}
+PyObject *stencil_walk(walks::Extents grid, Tuple given, double bytes, card::Machine m,
+                       walks::Extents tile) {
+  std::vector<walks::Step> steps(PyErr_Occurred() ? 0 : given.size());
+  for (size_t k = 0; k < steps.size(); ++k)
+    if (!stencil_step(grid, PyTuple_GetItem(given.items, Py_ssize_t(k)), steps[k]))
+      return PyErr_Occurred() ? nullptr : none();
+  if (PyErr_Occurred())
+    return nullptr;
+  const walks::Walk w = walks::best(grid, steps, bytes, m, tile);
+  if (w.tile.empty())
+    return none();
+  return tuple(w.seconds, w.threads, w.shared, w.evaluated, w.tile).release();
 }
 
 PyObject *card_seconds(std::vector<counts::Pass> passes, card::Machine m, bool generated) {

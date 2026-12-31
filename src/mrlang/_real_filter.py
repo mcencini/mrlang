@@ -173,30 +173,28 @@ def _plain(f: LinearOperator) -> tuple[LinearOperator, bool]:
 
 def of(normal: LinearOperator, R: RealPairs, device) -> LinearOperator | None:
     """``R.H @ normal @ R`` as filters of a real image, or None where it is not that."""
-    if R.scale is not None or real_filter_library(device.type) is None:
+    if R.scale is not None:
+        return None
+    lib = real_filter_library(device.type)
+    if lib is None:
         return None
     device = torch.empty(0, device=device).device  # "cuda" with its number
     shape = tuple(normal.ishape)
     if tuple(normal.oshape) != shape or shape[-1] % 2:
         return None
-    transform, inside = None, False
-    weights, functions = [_Held()], []
-    for f in normal._factors()[::-1]:  # the first that acts comes first
+    transform = None
+    terms, tensors = [], []
+    for f in normal._factors()[::-1]:
         f, adjoint = _plain(f)
+        if f.ishape != shape:
+            return None
         if type(f) is FFT:
-            if adjoint != inside:
-                return None
             if transform is None:
                 transform = f
-            alike = f.axes == transform.axes and f.centered == transform.centered
-            if not alike or f.ishape != shape:
+            if f.axes != transform.axes or f.centered != transform.centered:
                 return None
-            if not inside:
-                functions.append(_Held())
-            else:
-                weights.append(_Held())
-            inside = not inside
-        elif isinstance(f, Diagonal) and f.ishape == shape:
+            terms.append(3 if adjoint else 2)  # mrlang::RealFactor
+        elif isinstance(f, Diagonal):
             if getattr(f, "_live", None) is not None or f.pairs:
                 return None
             w = as_given(f)
@@ -204,13 +202,22 @@ def of(normal: LinearOperator, R: RealPairs, device) -> LinearOperator | None:
                 return None
             if w.dtype not in (torch.float32, torch.complex64):
                 return None
-            if w.is_complex() and not inside:
-                return None
-            (functions if inside else weights)[-1].times(w, adjoint)
+            tensors.append((len(terms), w, adjoint))
+            terms.append(int(w.is_complex()))
         else:
             return None
-    if transform is None or inside or len(functions) > _MOST:
+    if transform is None:
         return None
+    array = ctypes.c_int * len(terms)
+    slots = array()
+    bind = getattr(lib, f"mrlang_{device.type}_real_bind")
+    count = bind(array(*terms), len(terms), slots)
+    if not count:
+        return None
+    held = [_Held() for _ in range(2 * count + 1)]
+    for i, w, adjoint in tensors:
+        held[slots[i]].times(w, adjoint)
+    weights, functions = held[::2], held[1::2]
     if transform.axes != tuple(range(len(shape) - len(transform.axes), len(shape))):
         return None
     if len(transform.axes) > 3 or any(h.data is None for h in functions):

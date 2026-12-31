@@ -1,0 +1,203 @@
+[
+  {
+    "case": "plane256",
+    "threads": 4,
+    "wisdom": {
+      "edaed5e8302083d18917c5a5": {
+        "machine": "INTEL(R) XEON(R) PLATINUM 8573C|x86-64-v4|4 threads",
+        "ms": {
+          "parts": 1.2228,
+          "passes": 8.2983
+        },
+        "pick": "parts",
+        "predicted_ms": {
+          "parts": 2.5046,
+          "passes": 2.2769
+        },
+        "what": "passes",
+        "when": 1798542982
+      }
+    },
+    "calls": [
+      {
+        "what": "passes",
+        "costs": {
+          "passes": 0.0022769216982100357,
+          "parts": 0.0025046138680310396
+        },
+        "held": {
+          "passes": 524288,
+          "parts": 0
+        },
+        "near": [
+          "passes",
+          "parts"
+        ],
+        "new_trial": true,
+        "pick": "parts"
+      },
+      {
+        "what": "passes",
+        "costs": {
+          "passes": 0.0022769216982100357,
+          "parts": 0.0025046138680310396
+        },
+        "held": {
+          "passes": 524288,
+          "parts": 0
+        },
+        "near": [
+          "passes",
+          "parts"
+        ],
+        "new_trial": false,
+        "pick": "parts"
+      }
+    ],
+    "short": "a regular pattern, one line in 4: the places of the image that fall on each other are added before the transform",
+    "passes0": false,
+    "counts0": {
+      "fused": 5,
+      "plain": 0
+    },
+    "passes1": false,
+    "counts1": {
+      "fused": 0,
+      "plain": 0
+    }
+  },
+  {
+    "case": "pf48",
+    "threads": 4,
+    "wisdom": {
+      "2c64cc44c7fc68afa67a264d": {
+        "machine": "INTEL(R) XEON(R) PLATINUM 8573C|x86-64-v4|4 threads",
+        "ms": {
+          "parts": 2.9491,
+          "passes": 3.4736
+        },
+        "pick": "parts",
+        "predicted_ms": {
+          "parts": 15.4873,
+          "passes": 14.0794
+        },
+        "what": "passes",
+        "when": 1798542988
+      }
+    },
+    "calls": [
+      {
+        "what": "passes",
+        "costs": {
+          "passes": 0.014079406073533592,
+          "parts": 0.015487346680886952
+        },
+        "held": {
+          "passes": 1179648,
+          "parts": 0
+        },
+        "near": [
+          "passes",
+          "parts"
+        ],
+        "new_trial": true,
+        "pick": "parts"
+      },
+      {
+        "what": "passes",
+        "costs": {
+          "passes": 0.014079406073533592,
+          "parts": 0.015487346680886952
+        },
+        "held": {
+          "passes": 1179648,
+          "parts": 0
+        },
+        "near": [
+          "passes",
+          "parts"
+        ],
+        "new_trial": false,
+        "pick": "parts"
+      }
+    ],
+    "short": "a regular pattern, one line in 4: the places of the image that fall on each other are added before the transform",
+    "passes0": false,
+    "counts0": {
+      "fused": 10,
+      "plain": 0
+    },
+    "passes1": false,
+    "counts1": {
+      "fused": 0,
+      "plain": 0
+    }
+  },
+  {
+    "case": "3x2-control",
+    "threads": 4,
+    "wisdom": {
+      "a67751be7c1ee4ca01442ba4": {
+        "machine": "INTEL(R) XEON(R) PLATINUM 8573C|x86-64-v4|4 threads",
+        "ms": {
+          "parts": 11.8867,
+          "passes": 82.9236
+        },
+        "pick": "parts",
+        "predicted_ms": {
+          "parts": 61.1919,
+          "passes": 55.629
+        },
+        "what": "passes",
+        "when": 1798542995
+      }
+    },
+    "calls": [
+      {
+        "what": "passes",
+        "costs": {
+          "passes": 0.055628957190606454,
+          "parts": 0.061191852909667103
+        },
+        "held": {
+          "passes": 4325376,
+          "parts": 0
+        },
+        "near": [
+          "passes",
+          "parts"
+        ],
+        "new_trial": true,
+        "pick": "parts"
+      },
+      {
+        "what": "passes",
+        "costs": {
+          "passes": 0.055628957190606454,
+          "parts": 0.061191852909667103
+        },
+        "held": {
+          "passes": 4325376,
+          "parts": 0
+        },
+        "near": [
+          "passes",
+          "parts"
+        ],
+        "new_trial": false,
+        "pick": "parts"
+      }
+    ],
+    "short": "a regular pattern, one line in 6, shifted from line to line: the places of the image that fall on each other are added before the transform",
+    "passes0": false,
+    "counts0": {
+      "fused": 10,
+      "plain": 0
+    },
+    "passes1": false,
+    "counts1": {
+      "fused": 0,
+      "plain": 0
+    }
+  }
+]

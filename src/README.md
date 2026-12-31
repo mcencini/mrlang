@@ -25,6 +25,31 @@ trajectory (`traj=`, `weights=`) and a temporal basis (`basis=`, laid out
 `(coefficients, frames)`), Cartesian or not. With a basis the unknowns are
 coefficient images and `A.N` is one fused kernel that never forms a frame.
 
+## Updating maps between reconstructions
+
+Create mutable weights outside `torch.inference_mode()`. This applies to
+coil maps, masks and bases. You can still build and run operators inside
+inference mode. A tensor created there has no version counter, so a change
+can leave a cached normal using old weights even if you ask for `A.N` again.
+If you changed such a tensor, rebuild the operator and its normals.
+
+When the data source already produces inference tensors, make one ordinary
+copy before constructing the operator. Update that copy between runs.
+
+```python
+with torch.inference_mode():
+    with torch.inference_mode(False):
+        maps = initial_maps.clone()
+    A = mr.Sense(maps)
+    normal = A.N
+    first = normal(x)
+    maps.copy_(next_maps)
+    second = normal(x)
+```
+
+A nested `torch.no_grad()` alone leaves inference mode enabled. Keep the
+original inputs available for rebuilding derived weights after a write.
+
 ## Priors
 
 A prior carries its weight and, if it has one, its transform. `mr.fista`
@@ -110,6 +135,14 @@ newest level the processor runs is chosen when the libraries load.
 The FFT runtime of the AVX-512 level is the AVX2 build: DUCC0 gains nothing
 from AVX-512, and oneMKL picks its own instructions.
 
+## Nonlinear CPU mechanics
+
+[`mr.elastic_equilibrium`](../docs/design/grid-finite-strain.md#public-cpu-equilibrium)
+solves shifted St Venant–Kirchhoff and compressible neo-Hookean problems.
+It differentiates displacement and support reactions at a stable local
+equilibrium. This source-build path needs the CPU stencil compiler and
+`MRLANG_JIT=1`.
+
 ## The CPU FFT library
 
 CPU FFTs, in compiled operators and inside FINUFFT, run on the fastest library
@@ -132,6 +165,19 @@ precision. Measured on Cartesian SENSE: 0.1 to 0.25 % image difference, no
 loss of speed (`tests/bench_storage.py`). A NUFFT's Toeplitz transfer function
 is real and stored as such.
 
+For fixed CPU products, [plan storage across the whole
+product](../docs/design/operator-precision.md) before generating passes.
+The default permits only exact conversions. A positive `max_error`
+allows coefficient rounding up to the specified absolute operator error
+per unit input norm. Use the existing [SENSE solver
+policy](../docs/design/sense-storage.md) for a reconstruction error target.
+
+```python
+plan = mr.plan_precision(A.N, max_error=0.01)
+print(plan.weights, plan.error_bound, plan.retained_bytes, plan.workspace_bytes)
+y = plan.operator(x)
+```
+
 ## Precision
 
 mrlang computes in single precision by default, and the shipped kernels are
@@ -143,6 +189,17 @@ widened in the kernel. The NUFFT is single precision only so far.
 
 ## Solvers and user operators
 
+For fixed, damped 2D Cartesian SENSE on CPU, [adaptive CG](../docs/design/adaptive-cg.md)
+can use BF16 map storage and FP32 inner solves while accumulating
+corrections and checking the original residual in FP64. Ask separately
+for a bound on image error relative to the damped solution.
+
+```python
+fit = mr.adaptive_cg(mr.LeastSquares(A, y, damp=0.5),
+                     accuracy=1e-8, image_accuracy=1e-4)
+print(fit.relative_residual, fit.image_bound, fit.corrections)
+```
+
 `mr.cg`, `mr.fista`, `mr.admm` and `mr.max_eig` run on compiled operators with
 in-place vector updates; the loops themselves are C++, on the CPU and on CUDA, in
 single and in double precision. They follow BART's algorithms and defaults, and are differentiable
@@ -151,6 +208,122 @@ by implicit rules. `mr.ISTBlock`, `mr.FISTABlock`, `mr.ADMMBlock` and
 unrolled networks (`mr.Unrolled`), or run to their fixed point (`mr.FixedPoint`, deep
 equilibrium). A solver of one's own is a `mr.ProximalBlock`. See `docs/design/solvers.md`; the
 differences from BART are listed in `docs/design/memory-and-streams.md`.
+
+To keep CG and delegate only its preconditioner on a fixed CPU system,
+use [`mr.cg_plan(A, b, lam=lam, iters=iters, precond="auto")`](../docs/design/auto-cg-probe.md#planning-a-single-cpu-cg-solve).
+Inspect `plan.reason` and pass `plan.normal` and `plan.precond` to
+`mr.cg` with the same right side, shift and iteration cap. The planner
+can choose Cartesian Jacobi, a direct NUFFT circulant with an existing
+scale estimate, or no preconditioner.
+
+For a fixed complex64 CPU encoding with positive damping, you can delegate
+the numerical method and its working memory together. The objective stays
+`||A(x) - y||² + damp² ||x||²`.
+
+```python
+problem = mr.LeastSquares(A, y, damp=0.1)
+fit = mr.solve(problem, memory="8GiB", accuracy=1e-4, optimize="latency")
+image = fit.x
+print(fit.result.method, fit.precision, fit.tile, fit.peak_planned_bytes)
+```
+
+[The planner](../docs/design/least-squares.md#one-budget-for-the-solve)
+uses a solver memory estimate. Process memory can be higher. Accuracy
+bounds the relative normal residual. The call raises if that test fails.
+Regular Cartesian SENSE can use tiled direct solves with single or double
+precision factors. When the normal is diagonal in image or Fourier
+coordinates, the planner can divide pointwise, including for fully
+sampled SENSE. Fixed [dense Mix](../docs/design/mix-budget.md) blocks
+also support direct solves. Other supported encodings use CG, LSQR or
+LSMR. Set `precond="auto"` to consider [Jacobi](../docs/design/jacobi-budget.md)
+for eligible fixed Cartesian CG solves without gradients.
+Use `optimize="memory"` to favor fewer solver vectors.
+
+For [derivatives in the acquisition data](../docs/design/least-squares.md#planning-the-gradient),
+set `implicit=True`. The planner checks that both the reconstruction and
+its gradient fit the solver budget. Keep input tensors unchanged until
+backward finishes.
+
+```python
+data = y.detach().requires_grad_()
+fit = mr.solve(mr.LeastSquares(A, data, damp=0.1), memory="8GiB", implicit=True)
+gradient, = torch.autograd.grad(fit.x.abs().square().sum(), data)
+print(fit.peak_planned_bytes, fit.tile, fit.adjoint_tile)
+```
+
+For [trainable Cartesian coil maps](../docs/design/least-squares.md#trainable-encoding-weights),
+build the encoding with gradient recording enabled. For example,
+
+```python
+m = maps.detach().requires_grad_()
+problem = mr.LeastSquares(mr.Sense(m, mask=mask), y, damp=1)
+fit = mr.solve(problem, implicit=True)
+gradient, = torch.autograd.grad(fit.x.abs().square().sum(), m, create_graph=True)
+curvature, = torch.autograd.grad(gradient, m, maps.detach())
+```
+
+The same API supports [trainable non-Cartesian sample locations and
+weights](../docs/design/least-squares.md#trainable-non-cartesian-samples)
+and [temporal bases](../docs/design/least-squares.md#trainable-temporal-basis)
+on CPU with a fixed sample count. Use `toeplitz=False` for direct sampling
+or explicitly request [Toeplitz CG](../docs/design/least-squares.md#toeplitz-acceleration-for-trainable-non-cartesian-encodings)
+with `toeplitz=True` for trainable encodings.
+
+For repeated solves with **fixed** maps, opt in to
+[automatic map storage](../docs/design/sense-storage.md). This chooses
+between INT8, FP16 and FP32 for centered 2D Cartesian SENSE with a shared
+binary mask. The storage limit covers the retained payload. The plan
+checks a residual estimate on each new acquisition.
+
+```python
+problem = mr.LeastSquares(mr.Sense(maps, mask=mask), y, damp=1)
+plan = mr.tune_sense_storage(problem, accuracy=1e-3)
+print(plan.storage, plan.retained_bytes)
+image = plan.solve(next_data).x
+```
+
+For fixed complex64 CPU acquisition data, pass the samples directly to
+[least squares](../docs/design/least-squares.md). For example,
+
+```python
+fit = mr.least_squares(A, y, method="auto", damp=0.1, allow_normal=True)
+if not fit.converged:
+    raise RuntimeError(f"normal residual {fit.normal_residual:g}")
+x = fit.x
+```
+
+The penalty coefficient is `damp**2`. Auto chooses between LSQR and LSMR.
+With positive damping, `allow_normal=True` also admits direct reductions
+and CG for fixed problems without implicit differentiation. Inspect
+`fit.method` and `fit.reason` or pin a method by name.
+
+For repeated acquisitions with fixed A, time complete CPU solves once
+with `plan = mr.tune_least_squares(A, y, damp=0.1, allow_normal=True)`.
+Pass a list of representative data tensors instead of `y` to cycle through
+acquisitions. Each candidate must converge on every example.
+Add `check="auto"` to time alternative residual check intervals too.
+Inspect `plan.check` for the interval pinned alongside the method.
+For implicit data gradients, supply `cotangent=g` with an example output
+gradient and omit `allow_normal=True`. This times both solver directions.
+The call `plan.solve(next_y)` reuses the selected method and checks
+convergence. Inspect `plan.trials` and `plan.tuning_ns` to decide whether
+the upfront measurements pay off for your workload.
+Use `plan.break_even()` for an estimated replay count and
+`plan.break_even(conservative=True)` for the lower-quartile savings case.
+
+For gradients of a finite iterate, use
+`mr.cg_steps(A.N, b, iters=3, lam=lam, x0=start)`. This records exactly
+three steps, including the dependence on `start`. An optional
+`precond=mr.Diagonal(scale)` with positive real `scale` applies a learned
+inverse approximation to each residual. Its gradients follow the finite
+iteration too. This interface accepts complex64 CPU images and requires a Hermitian positive definite
+shifted system. Each batch entry has its own recurrence. Recording uses
+memory proportional to the step count by default. For reverse-mode
+gradients, set `checkpoint_every=4` to save the recurrence state every
+four steps and rerun each segment during backward. Keep the operator
+deterministic and unchanged until then. A zero residual before the last
+requested step causes an error. For derivatives of a converged solution
+use `mr.cg`, whose gradient ignores the starting guess.
 
 ```python
 x = mr.fista(A.N, b, W, tol=1e-3, continuation=0.1)      # stops early; a falling weight
@@ -415,6 +588,22 @@ reconstruction or, as a prior, inside one:
 
 The match is that of a search through all atoms, most of which a bound leaves out
 ([docs/design/dictionary-matching.md](../docs/design/dictionary-matching.md)).
+
+For repeated CPU fits, `mr.tune_dictionary` compares construction and
+warm call times on a representative image. It keeps ordinary precision
+unless you explicitly allow FP16 row storage with a sample error limit.
+For example, to permit at most 1% changed labels on `x` during calibration:
+
+    plan = mr.tune_dictionary(atoms, x, values, matches=2, projections=41,
+                              max_label_change=0.01)
+    print(plan.chosen, plan.rejected, plan.tuning_ns)
+    d = plan.dictionary
+
+Keep `d` for repeated use. The optional `budget` covers the chosen
+dictionary's retained tensors. Calibration uses additional time and
+memory. A sample limit gives no guarantee for later iterations.
+See [CPU dictionary selection](../docs/design/dictionary-cpu-select.md)
+for limits on parameter maps and the costs of tuning.
 
 Where maps are wanted after a reconstruction and not inside one, `mrlang.tools.PERK`
 learns them from simulated signals, for any number of parameters:

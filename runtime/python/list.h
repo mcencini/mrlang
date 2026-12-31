@@ -5,6 +5,7 @@
 #define MRLANG_PYTHON_LIST_H
 
 #include <algorithm>
+#include <string>
 
 #include "../common/list.h"
 #include "arguments.h"
@@ -24,6 +25,9 @@ PyObject *object(int v) { return PyLong_FromLong(v); }
 PyObject *object(int64_t v) { return PyLong_FromLongLong(v); }
 PyObject *object(bool v) { return PyBool_FromLong(v); }
 PyObject *object(const char *v) { return PyUnicode_FromString(v); }
+PyObject *object(const std::string &v) {
+  return PyUnicode_FromStringAndSize(v.data(), Py_ssize_t(v.size()));
+}
 PyObject *object(void *v) { return PyLong_FromVoidPtr(v); }
 PyObject *object(Ref v) { return v.release(); }
 template <class A, class B> PyObject *object(const std::pair<A, B> &v);
@@ -285,6 +289,11 @@ PyObject *step_proximal(Step &step, int what, mrlang::list::Shape room,
   return none();
 }
 
+PyObject *step_results(Step &step) {
+  step.results = true;
+  return none();
+}
+
 /// The inputs' numbers.
 PyObject *step_finish(Step &step, std::vector<int> outputs, Flags learned, int constant,
                       bool card) {
@@ -333,12 +342,20 @@ PyObject *step_repeated(Step &step, std::vector<int> state, bool tested, Flags m
 /// (the list, which of `saved(needs)` it reads, by input that needs a gradient
 /// which output that is or -1)
 PyObject *step_backward(Step &step, Flags needs, Flags some, Flags given, Flags lent, bool fresh,
-                        Flags packed) {
+                        Flags packed, Flags rough) {
   if (!sized("inputs", needs.size(), step.inputs.size()) ||
       !sized("inputs", some.size(), step.inputs.size()) ||
       !sized("outputs", given.size(), step.outputs.size()) ||
       !sized("arrays", packed.size(), step.saved(needs).size()))
     return nullptr;
+  const auto grads = std::size_t(std::count_if(given.begin(), given.end(), [](char g) { return g; }));
+  if (!sized("gradients", rough.size(), grads))
+    return nullptr;
+  if (std::count(rough.begin(), rough.end(), 0) != std::ptrdiff_t(grads))
+    lent.resize(grads);
+  for (std::size_t i = 0; i < grads; ++i)
+    if (rough[i])
+      lent[i] = Compiled::ROUGH;
   auto made = step.backward(needs, some, given, lent, fresh, packed);
   Ref list = holder(compiled_type, made.list);
   return list ? tuple(std::move(list), made.wants, made.places).release() : nullptr;
@@ -356,11 +373,11 @@ PyObject *step_tangent(Step &step, Flags needs, Flags moved, Flags lent) {
 
 /// (the list that iterates the transpose, which of `saved(needs)` it reads)
 PyObject *step_adjoint(Step &step, Flags needs, Flags some, std::vector<int> after,
-                       Flags first, bool mixed) {
+                       Flags first, bool mixed, bool rough) {
   if (!sized("inputs", needs.size(), step.inputs.size()) ||
       !sized("inputs", some.size(), step.inputs.size()))
     return nullptr;
-  auto made = step.adjoint(needs, some, after, first, mixed);
+  auto made = step.adjoint(needs, some, after, first, mixed, rough);
   Ref list = holder(compiled_type, made.list);
   return list ? tuple(std::move(list), made.wants).release() : nullptr;
 }
@@ -416,6 +433,8 @@ PyMethodDef step_methods[] = {
                                       "derivative's"),
     python<step_mixes>("mixes", "mixes(what, across): a bit for each axis of the image, the "
                                 "first the lowest, along which entries depend on others"),
+    python<step_results>("results", "results(): an input that a shrinkage reads is kept as "
+                                    "what that makes of it"),
     python<step_finish>("finish", "finish(outputs, learned, constant, card): the inputs"),
     python<step_saved>("saved", "saved(needs): what the step keeps for its gradient"),
     python<step_forward>("forward", "forward(needs, lent, reads): the step's list, which makes those outputs "
@@ -423,12 +442,12 @@ PyMethodDef step_methods[] = {
     python<step_repeated>("repeated",
                           "repeated(state, tested, mixed, rough, image): the step again and again, "
                           "whose outputs are these inputs of the next"),
-    python<step_backward>("backward", "backward(needs, some, given, lent, fresh, packed): its transpose, "
+    python<step_backward>("backward", "backward(needs, some, given, lent, fresh, packed, rough): its transpose, "
                                       "what that reads, and where the gradients are"),
     python<step_tangent>("tangent", "tangent(needs, moved, lent): its derivative, what that "
                                     "reads, and where the outputs' changes are"),
     python<step_adjoint>("adjoint",
-                         "adjoint(needs, some, after, first, mixed): the transpose again and "
+                         "adjoint(needs, some, after, first, mixed, rough): the transpose again and "
                          "again, and what that reads"),
     python<step_passes>("passes", "passes(keep, values): the operations, to look at"),
     {nullptr, nullptr, 0, nullptr}};
@@ -510,6 +529,14 @@ PyObject *compiled_halves(const Compiled &list) {
     if (list.halves[list.inputs[i]])
       found.push_back(i);
   return object(found);
+}
+/// What those are multiples of, after a run, or from now on
+PyObject *compiled_unit(const Compiled &list) {
+  return object(list.layer.unit > 0 ? list.layer.unit : 1.0);
+}
+PyObject *compiled_scaled(Compiled &list, double unit) {
+  list.layer.unit = unit;
+  return none();
 }
 /// The inputs that it reads in halves if they are so, by place among them
 PyObject *compiled_light(const Compiled &list) { return object(list.light); }
@@ -646,6 +673,8 @@ PyMethodDef compiled_methods[] = {
     python<compiled_calls>("calls", "calls(function): who takes the steps that are not C++"),
     python<compiled_system>("system", "system(): the linear system it solves, or -1"),
     python<compiled_halves>("halves", "halves(): its inputs in half precision"),
+    python<compiled_unit>("unit", "unit(): what those are multiples of, after a run"),
+    python<compiled_scaled>("scaled", "scaled(unit): for the next run"),
     python<compiled_light>("light", "light(): the inputs that may be packed"),
     python<compiled_pack>("pack", "pack(which): of the next runs, those that are in halves with "
                                   "units of their own (halves.h)"),

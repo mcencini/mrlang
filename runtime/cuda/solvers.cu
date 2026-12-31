@@ -16,12 +16,15 @@
 #include <numeric>
 
 #include "../adam.h"
-#include "../lbfgs.h"
+#include "../common/symbol.h"
 #include "../layers.h"
+#include "../lbfgs.h"
+#include "../least_squares.h"
+#include "../small.h"
 #include "../smooth.h"
 #include "../varpro.h"
-#include "../common/symbol.h"
 #include "lines/turned.cuh"
+#include "swept.cuh"
 
 using namespace mrlang_solvers;
 
@@ -74,10 +77,11 @@ template <class P>
 __global__ void k_pass(P pass, int64_t n, double *scalars, Slots<P::In> in, Slots<P::Out> out,
                        bool add) {
   __shared__ double shared[P::In + P::Out > 0 ? WIDTH : 1];
-  if constexpr (P::In > 0) {
-    double values[P::In];
+  if constexpr (P::In > 0 || TakesWhole<P>::value) {
+    const int parts = TakesWhole<P>::value ? PARTS : gridDim.x;
+    double values[P::In + 1];
     for (int k = 0; k < P::In; ++k)
-      values[k] = value(scalars + in.at[k] * PARTS, shared, gridDim.x);
+      values[k] = value(scalars + in.at[k] * PARTS, shared, parts);
     pass.prepare(values);
   }
   double s[P::Out + 1] = {};
@@ -89,6 +93,17 @@ __global__ void k_pass(P pass, int64_t n, double *scalars, Slots<P::In> in, Slot
     keep(parts, shared, s[k] + before);
     __syncthreads();
   }
+}
+
+/// A step on scalars alone, by one block: see Cpu::scalar.
+template <class F>
+__global__ void k_scalar(F f, const double *scalars, Slots<F::In> in, double *held) {
+  __shared__ double shared[WIDTH];
+  double values[F::In];
+  for (int k = 0; k < F::In; ++k)
+    values[k] = value(scalars + in.at[k] * PARTS, shared, PARTS);
+  if (threadIdx.x == 0)
+    f.on(values, held);
 }
 
 #define JOINT(o, l)                                                                                \
@@ -380,6 +395,15 @@ template <class T, int C, bool Fit> __global__ void k_tied(Tied<T, C, Fit> p) {
 /// Transfers of scalars to the host so far: each one makes the card wait.
 int64_t reads = 0;
 
+/// A pass over places from one on, which is told how many are before it in its
+/// launch.
+template <class P> struct From {
+  static constexpr int In = 0, Out = P::Out;
+  P pass;
+  int64_t from;
+  __device__ void operator()(int64_t i, double *sums) const { pass(from + i, i, sums); }
+};
+
 struct Cuda : Passes<Cuda> {
   double *scalars; // PARTS of each slot
   cudaStream_t stream;
@@ -401,6 +425,14 @@ struct Cuda : Passes<Cuda> {
   Nothing alone() const { return {}; }
   Nothing trips(const Program &) const { return {}; }
   static constexpr bool Fetches = true;
+  // A window of double precision is larger than the memory that a block's threads share.
+  static constexpr bool Sweeps = sizeof(real) == 4;
+  static bool sweeps(const Grid &grid, int64_t n) {
+    return mrlang_swept::fits(grid, n) && mrlang_swept::fills(n);
+  }
+  template <class P> void sweep(const P &pass, const Grid &grid, int64_t n) {
+    mrlang_swept::run(pass, grid, n, stream);
+  }
   static constexpr bool joins(const Program &, int32_t, int32_t) { return false; }
   int spread(const Step &, const void *, void *) { return 1; } // the CPU's
   void *queue() const { return stream; }
@@ -456,6 +488,17 @@ struct Cuda : Passes<Cuda> {
     k_pass<P><<<blocks(n), WIDTH, 0, stream>>>(pass, n, scalars, from, to, add);
   }
 
+  // --- many small systems (small.h) ----------------------------------------------------------
+
+  int workers() const { return 0; }
+  /// The counts add up over launches of any size, in slots that start at zero.
+  template <class P> void places(const P &pass, int64_t from, int64_t to) {
+    std::array<int, P::Out> out;
+    std::iota(out.begin(), out.end(), int(S0));
+    run(From<P>{pass, from}, to - from, {}, out, true);
+  }
+  void counted(int count, double *to) { read(S0, count, to); }
+
   // --- Adam (adam.h) -----------------------------------------------------------------------
 
   template <class P> void numbers(P pass, int64_t n) { run(pass, n, {}, {}, false); }
@@ -488,6 +531,22 @@ struct Cuda : Passes<Cuda> {
   }
   void same(int from, int to) {
     cudaMemcpyAsync(at(to), at(from), PARTS * sizeof(double), cudaMemcpyDeviceToDevice, stream);
+  }
+  /// See Cpu::held.  Behind the slots.
+  double *held() const { return at(SLOTS); }
+  void hold(const double *from, int count) {
+    cudaMemcpyAsync(held(), from, count * sizeof(double), cudaMemcpyHostToDevice, stream);
+    cudaStreamSynchronize(stream); // `from` may be gone after this
+  }
+  void look(double *to, int count) {
+    ++reads;
+    cudaMemcpyAsync(to, held(), count * sizeof(double), cudaMemcpyDeviceToHost, stream);
+    cudaStreamSynchronize(stream);
+  }
+  template <class F> void scalar(F f, std::array<int, F::In> in) {
+    Slots<F::In> from = {};
+    std::copy(in.begin(), in.end(), from.at);
+    k_scalar<F><<<dim3(1), WIDTH, 0, stream>>>(f, scalars, from, held());
   }
   void zero(void *out, int64_t n) { cudaMemsetAsync(out, 0, n * sizeof(cx), stream); }
 
@@ -814,6 +873,51 @@ EXPORT int64_t mrlang_cuda_symbol(const cx *in, const cx *, cx *out, cx *, const
   return cudaSuccess == cudaGetLastError() ? 0 : 2;
 }
 
-EXPORT int64_t mrlang_cuda_solver_scalars(void) { return SLOTS * PARTS; }
+/// See mrlang_cpu_least_squares.
+EXPORT int64_t mrlang_cuda_least_squares(const Program *a, const Program *ah, int64_t n, int64_t m,
+                                         int64_t limit, int64_t check, double damp, double tol,
+                                         int mr, double *stats, void *scalars, void *stream) {
+  Cuda v(scalars, stream);
+  return checked(least_squares(v, *a, *ah, n, m, limit, check, damp, tol, mr != 0, stats));
+}
+
+/// See mrlang_cpu_least_squares_measure.
+EXPORT int64_t mrlang_cuda_least_squares_measure(const Program *a, const Program *ah, int64_t n,
+                                                 int64_t m, double damp, int end, double *stats,
+                                                 void *scalars, void *stream) {
+  Cuda v(scalars, stream);
+  return checked(measure(v, *a, *ah, n, m, damp, end != 0, stats));
+}
+
+/// See mrlang_cpu_least_squares_cg.
+EXPORT int64_t mrlang_cuda_least_squares_cg(const Program *normal, int64_t n, int64_t limit,
+                                            int64_t check, double lam, double tol, void *scalars,
+                                            void *stream) {
+  Cuda v(scalars, stream);
+  System system{};
+  system.normal = normal;
+  system.lam = lam;
+  return checked(cg(v, system, n, 0, tol, limit, check));
+}
+
+#ifdef MRLANG_SINGLE
+
+/// See small.h.
+EXPORT int64_t mrlang_cuda_small_room(const mrlang_small::Small *s, int weak, void *scalars,
+                                      void *stream) {
+  Cuda v(scalars, stream);
+  return mrlang_small::room(v, *s, weak);
+}
+
+EXPORT int64_t mrlang_cuda_small(const mrlang_small::Small *s, void *room, int weak, double *counts,
+                                 void *scalars, void *stream) {
+  Cuda v(scalars, stream);
+  mrlang_small::solve(v, *s, static_cast<mrlang_small::cz *>(room), weak, counts);
+  return checked(0);
+}
+
+#endif
+
+EXPORT int64_t mrlang_cuda_solver_scalars(void) { return SLOTS * PARTS + NUMBERS; }
 
 EXPORT int64_t mrlang_cuda_solver_reads(void) { return reads; }

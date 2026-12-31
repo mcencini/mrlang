@@ -1,8 +1,9 @@
-"""Synthetic scope/limit witnesses, not measurements of named devices."""
+"""Synthetic limit checks and a retrospective A40 occupancy witness."""
 
 import unittest
 
 from bench.schedule_resources import Fact, check_limits, evidence_key, from_ptxas, units
+from bench.test_schedule_native import _probe
 
 
 def fixture(**items):
@@ -109,3 +110,70 @@ class ResourceTests(unittest.TestCase):
             self.assertNotEqual(key, evidence_key(**{**identity, field: change}))
         with self.assertRaises(ValueError):
             evidence_key(**{**identity, "driver": None})
+
+    def test_a40_residency_hypothesis(self):
+        # https://github.com/mcencini/mrlang/issues/412#issuecomment-8183606501
+        # The driver reports two capacities in different scopes. Their
+        # difference is a hypothesis for overhead, not a queried reservation.
+        source = "#412/8183606501 A40 sm_86 driver 580.196.07"
+        sm = Fact(102400, source + " shared bytes/SM", "queried")
+        opt_in = Fact(101376, source + " opt-in bytes/block", "queried")
+        reserve = Fact(
+            sm.value - opt_in.value, source + " possible bytes/block", "estimated"
+        )
+        self.assertEqual(reserve.value, 1024)
+        # threads, shared bytes, register range, profiler blocks per SM
+        rows = [
+            (128, 9216, 125, 128, 4),
+            (128, 12288, 64, 64, 7),
+            (128, 17424, 56, 56, 5),
+            (128, 17472, 48, 48, 5),
+            (128, 23808, 127, 127, 4),
+            (160, 27744, 125, 128, 3),
+            (192, 18496, 64, 64, 5),
+            (512, 36992, 64, 64, 2),
+        ]
+        # Use the existing backend for both register and shared limits.
+        # Check both edges too: these observations cannot identify 1024.
+        cases = [
+            (threads, shared, reg, measured)
+            for threads, shared, lo, hi, measured in rows
+            for reg in range(lo, hi + 1)
+        ]
+        unit = r"""
+#include "../cuda/fitted.h"
+#include <iostream>
+int main() {
+  const auto limits = mrlang_limits_of(8, 6);
+  const int cases[][3] = { CASES };
+  for (const auto& c : cases) {
+    for (int extra : {0, 512, 513, RESERVE, 1792, 1793})
+      std::cout << mrlang_warps_held(limits, c[2], c[0], c[1] + extra)
+                     / (c[0] / MRLANG_WARP) << ' ';
+    std::cout << '\n';
+  }
+}
+"""
+        data = ",".join(f"{{{t},{s},{r}}}" for t, s, r, _ in cases)
+        output = _probe(
+            unit.replace("CASES", data).replace("RESERVE", str(reserve.value))
+        )
+        for case, line in zip(cases, output.splitlines(), strict=True):
+            _, shared, _, actual = case
+            with self.subTest(case=case):
+                observed = Fact(actual, source + " profiler blocks/SM", "measured")
+                base, low, first, guess, last, high = map(int, line.split())
+                self.assertEqual(base, actual + (shared == 12288))
+                self.assertEqual(low, base)
+                self.assertEqual((first, guess, last), (actual,) * 3)
+                self.assertEqual(high, actual - (shared == 23808))
+                estimate = Fact(
+                    guess, source + " fitted.h + assumed 1 KiB/block", reserve.origin
+                )
+                self.assertEqual(estimate.value, observed.value)
+                self.assertNotEqual(estimate, observed)
+                for groups in (estimate, observed):
+                    facts = {"resident_groups": groups, "max_group_memory": opt_in}
+                    self.assertEqual(
+                        check_limits("cuda", facts), check_limits("cuda", {})
+                    )

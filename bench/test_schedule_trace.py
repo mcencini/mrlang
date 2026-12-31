@@ -38,6 +38,63 @@ class NativeTrace(unittest.TestCase):
         self.assertEqual(timed["ranking_loss"], 0)
         self.assertIsNone(decision(self.row)["time_gap"])
 
+    def test_wrong_result_is_never_ranked(self):
+        row = dict(self.row, decision="trial", wrong_results={"b": "wrong image"})
+        result = decision(row, {"a": [2], "b": [0.1]})
+        self.assertEqual(result["median_ms"], {"a": 2})
+        self.assertEqual(result["time_gap"], 0)
+        self.assertEqual(result["missing"], [])
+        self.assertEqual(result["trial_ms"], row["trial_ms"])
+        bad_pick = decision(dict(row, selected="b"), {"a": [2]})
+        self.assertIsNone(bad_pick["time_gap"])
+        self.assertIsNone(bad_pick["selection_loss"])
+        self.assertTrue(bad_pick["selected_wrong"])
+        both = decision(dict(row, wrong_results={"a": "nan", "b": "wrong"}))
+        self.assertIsNone(both["ranking_loss"])
+        for bad in ({"c": "absent"}, {"b": ""}, ["b"]):
+            with self.assertRaises(ValueError):
+                decision(dict(row, wrong_results=bad))
+
+    def test_no_retiming_or_pairing_to_a_wrong_winner(self):
+        row = dict(self.row, wrong_results={"a": "wrong output"})
+
+        def prepare(name):
+            self.assertEqual(name, "b")
+            return (
+                dict(
+                    row,
+                    decision="forced",
+                    selected=name,
+                    trial_ms={},
+                    skip_reason="force",
+                ),
+                lambda: name,
+            )
+
+        result = evaluate_native(
+            row,
+            prepare,
+            check=self.assertEqual,
+            synchronize=lambda: None,
+            clock=iter(range(100)).__next__,
+        )
+        self.assertNotIn("paired_ratio_to_selected", result)
+        self.assertEqual(list(result["evaluation_ms"]), ["b"])
+
+    def test_unrepresentable_product_has_no_plan_name(self):
+        row = dict(
+            self.row,
+            decision="none",
+            selected=None,
+            trial_ms={},
+            shortlist=[],
+            skip_reason="no plan",
+            candidates=[
+                dict(name="", state="not_representable", reason="too many axes")
+            ],
+        )
+        self.assertEqual(decision(row)["missing"], [])
+
     def test_no_silent_fallback(self):
         asked = []
 
@@ -118,6 +175,13 @@ class TestTrace(unittest.TestCase):
         for field in ("key", "machine", "when"):
             with self.subTest(field=field), self.assertRaises(ValueError):
                 trace(self.saved, self.key, {**fresh, field: None})
+
+    def test_same_slot_and_second_different_trial(self):
+        self.entry["trial_id"] = "first"
+        original = trace(self.saved, self.key)["case"]
+        self.entry["trial_id"] = "next"
+        with self.assertRaisesRegex(ValueError, "different decision"):
+            trace(self.saved, self.key, original | {"evaluation_ms": {}})
 
     def test_rejects_non_pick_and_broken_records(self):
         for bad in ({"blocks": [32, 1]}, {"pick": "c"}, {"ms": {"x": 1}}):

@@ -1,0 +1,65 @@
+{
+  "source": "64d2a379677f285aee7a81fb97ed9182eb775ce5",
+  "python": "3.12.14",
+  "torch": "2.16.0+cpu",
+  "numpy": "2.3.5",
+  "cpu": "x86-64-v4",
+  "fft": "oneMKL (PyTorch's)",
+  "libraries": {
+    "runtime_cpu_x86-64-v4.so": [
+      2347408,
+      "1e1ff70657df38dc0ce124e14d221012a78f55f43453556f33bff4269e5c4d55"
+    ],
+    "rules_cpu_x86-64-v4.so": [
+      215960,
+      "a2088121427849d913245c3f49aaf68ca5040b60e36982fdf032b243a2587cbe"
+    ],
+    "rewrite_cpu.so": [
+      3154448,
+      "6a9c9c3533613cf87aaa1ffe8eb434ded10b54005ee3fdb86caf906303d659e4"
+    ],
+    "kernels_cpu_x86-64-v4.so": [
+      182296,
+      "c50ba73e47fe060e7419c33c81bb9a1259493dfb738291a5f60e3c9134327776"
+    ],
+    "lines_cpu_x86-64-v4.so": [
+      1326664,
+      "9c86c7fae27cb8945b7eb0a5c572a4e9012a79ad671fc59522fc4457f4feab73"
+    ],
+    "call_cpu_x86-64-v4.so": [
+      1645064,
+      "9f3232701fc3bdea71b900820ad90aa36812a098bba5436bf70345c5b58a70c0"
+    ]
+  },
+  "plain": [
+    "mrlang_k_00ea5ef12c91c15b7c19",
+    "mrlang_k_1049a18eb7653dda1809",
+    "mrlang_k_11a022951244265ba1da",
+    "mrlang_k_15b58204658ff2bd28ee",
+    "mrlang_k_192f66c385efaac04bcb",
+    "mrlang_k_3300157a1882503358aa",
+    "mrlang_k_4bc91e64309595047909",
+    "mrlang_k_6d6b94c8196fb431ca52",
+    "mrlang_k_9b176a1cf610de538440",
+    "mrlang_k_a3b59d08e92bf7d63be7",
+    "mrlang_k_a5d953b69898840f69b4",
+    "mrlang_k_ba5dba673cee7ba1e09d",
+    "mrlang_k_bf5d73de6711caf5d89c",
+    "mrlang_k_c183f0ccefc9407fe4c4",
+    "mrlang_k_cdb086725fe598177b65",
+    "mrlang_k_da35f4c6c621bccf1e69",
+    "mrlang_k_e4128a42a9bf05f40133",
+    "mrlang_k_e4b55156da3f986a6b84",
+    "mrlang_k_ea09f3c2b52799742db7",
+    "mrlang_k_f37e11133e0d0bf0045d",
+    "mrlang_k_f78174da221a36eb1f78"
+  ],
+  "lines": [
+    "mrlang_k_00ea5ef12c91c15b7c19",
+    "mrlang_k_192f66c385efaac04bcb",
+    "mrlang_k_a5d953b69898840f69b4",
+    "mrlang_k_cdb086725fe598177b65",
+    "mrlang_k_f37e11133e0d0bf0045d",
+    "mrlang_k_f78174da221a36eb1f78"
+  ]
+}

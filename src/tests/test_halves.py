@@ -26,6 +26,12 @@ def rel(a, b):
     return float((a - b).norm() / b.norm())
 
 
+@pytest.fixture(autouse=True)
+def enable_half_storage(monkeypatch):
+    """These controls compare the opt-in codec against full precision."""
+    monkeypatch.setenv("MRLANG_HALVES", "1")
+
+
 @pytest.fixture
 def solve(monkeypatch):
     """The image, and how many images the loop holds."""
@@ -176,7 +182,36 @@ def test_the_gradient_of_a_fixed_point_from_halves(device, monkeypatch):
 
     monkeypatch.setattr(_tape, "_HALVED", 0)
     monkeypatch.setattr(_stream, "_LARGE", 0)
-    assert 0 < rel(gradient(True), gradient(False)) < 3e-3
+    assert 0 < rel(gradient(True), gradient(False)) < 1e-4
+
+
+@pytest.mark.parametrize("name", ["tv", "tgv"])
+@pytest.mark.parametrize("spent", [True, False])
+def test_a_fixed_point_keeps_what_the_threshold_leaves(name, spent, monkeypatch):
+    """Not what goes into it, which in halves may lie on the other side: of random
+    solves two in a hundred had a gradient that was 1e-3 to 5e-2 off."""
+    kept, halve = [], _native.halve
+
+    def seen(t):
+        kept.append(t.clone())
+        return halve(t)
+
+    monkeypatch.setattr(_native, "halve", seen)
+    monkeypatch.setattr(_tape, "_HALVED", 0)
+    if not spent:  # its arrays stay with somebody: the result gets one of its own
+        monkeypatch.setattr(_tape, "alone", lambda t: False)
+    normal, b = problem((12, 9, 10))
+
+    def gradient(halves, weight):
+        monkeypatch.setenv("MRLANG_HALVES", str(int(halves)))
+        b.grad = None
+        x = mr.pridu(normal, b.requires_grad_(), DUALS[name](weight), iters=60)
+        x.abs().square().sum().backward()
+        return b.grad
+
+    for weight in (0.01, 0.03, 0.1, 0.3, 1.0):
+        assert rel(gradient(True, weight), gradient(False, weight)) < 5e-4
+    assert any((t == 0).any() for t in kept)
 
 
 @pytest.mark.parametrize("name", ["tv", "tgv"])
@@ -404,3 +439,57 @@ def test_the_gradient_of_admm_with_a_threshold_that_rounds(monkeypatch):
         return g.grad
 
     assert rel(gradient(True), gradient(False)) < 2e-3
+
+
+DUALS = {
+    "tv": lambda w: P.TotalVariation(AXES, w),
+    "a direction alone": lambda w: P.TotalVariation(AXES, w, isotropic=False),
+    "tgv": lambda w: P.TotalGeneralizedVariation(AXES, w),
+    "no threshold": lambda w: P.TotalGeneralizedVariation(AXES, 0.0),
+}
+
+
+@pytest.mark.parametrize("card", [False, True], ids=["plain", "as on a card"])
+@pytest.mark.parametrize("name", DUALS)
+def test_the_transpose_of_a_primal_dual_solve_holds_its_duals_in_halves(
+    name, card, monkeypatch
+):
+    """From turn to turn, and into the step after the loop, which reads them so."""
+    if card:
+        monkeypatch.setattr(_tape, "_on_card", lambda device: True)
+    normal, b = problem((12, 9, 10))
+    seen, last = [], _tape.last
+
+    def noted(made, begin, total):
+        seen.append([isinstance(v, _native.Rough) for v in total])
+        made = last(made, begin, total)
+        assert not any(isinstance(v, _native.Rough) for v in made)
+        return made
+
+    monkeypatch.setattr(_tape, "last", noted)
+
+    def gradient(least):
+        monkeypatch.setattr(_tape, "_HALVED", least)
+        seen.clear()
+        # The point of the derivatives is kept as it is: this is about the duals.
+        monkeypatch.setattr(_tape, "_halved", lambda *_: 1 << 40)
+        g = b.clone().requires_grad_()
+        mr.pridu(normal, g, DUALS[name](0.05), iters=60).abs().square().sum().backward()
+        return g.grad, any(seen[0])
+
+    want, rough = gradient(1 << 40)
+    assert not rough
+    got, rough = gradient(0)
+    assert rough and rel(got, want) < 1e-4
+    assert torch.equal(got, want) == (name == "no threshold")  # its duals are zero
+
+
+def test_more_turns_or_a_tolerance_take_whole_duals(monkeypatch):
+    normal, b = problem((12, 9, 10))
+    monkeypatch.setattr(_tape, "_HALVED", 0)
+    seen, last = [], _tape.last
+    monkeypatch.setattr(_tape, "last", lambda *a: seen.extend(a[2]) or last(*a))
+    for how in ({"iters": _native.ROUGH + 1}, {"iters": 50, "tol": 1e-4}):
+        g = b.clone().requires_grad_()
+        mr.pridu(normal, g, DUALS["tv"](0.05), **how).abs().square().sum().backward()
+    assert seen and not any(isinstance(v, _native.Rough) for v in seen)

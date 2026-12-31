@@ -246,6 +246,41 @@ def test_nothing_is_removed_without_a_weight(device):
     assert off(prior("3d", 0.0).prox(x.clone(), 1.0), x.cpu()) < 1e-6
 
 
+def test_zero_weight_has_identity_image_derivatives():
+    x = image(3, (9, 12, 14)).requires_grad_()
+    d = noise(*x.shape)
+    p = prior("3d", 0.0)
+    y = p.prox(x, 1.0)
+    torch.testing.assert_close(y, x)
+    (back,) = torch.autograd.grad(y, x, d)
+    torch.testing.assert_close(back, d)
+    with fwAD.dual_level():
+        dual = fwAD.make_dual(x.detach(), d)
+        along = fwAD.unpack_dual(p.prox(dual, 1.0)).tangent
+    torch.testing.assert_close(along, d)
+
+
+def test_weight_derivative_at_zero_is_refused():
+    x = image(4, (17, 22))
+    t = torch.tensor(0.0, requires_grad=True)
+    y = prior("2d", t).prox(x, 1.0)
+    with pytest.raises(NotImplementedError, match="weight derivative at zero"):
+        torch.autograd.grad(y.real.sum(), t)
+
+
+@pytest.mark.parametrize("by_weight", [False, True])
+def test_second_derivative_cannot_drop_the_patch_step(by_weight):
+    x = image(4, (17, 22)).requires_grad_()
+    t = torch.tensor(0.1, requires_grad=True)
+    y = prior("2d", t).prox(x, 1.0)
+    # A separate path through x can hide an unsupported derivative: grad
+    # used to return the identity contribution alone for the image.
+    loss = (x.abs().square() + y.abs().square()).sum() / 2
+    (g,) = torch.autograd.grad(loss, x, create_graph=True)
+    with pytest.raises(RuntimeError, match="first derivative only"):
+        torch.autograd.grad(g.real.sum(), t if by_weight else x)
+
+
 def test_what_cannot_be_done_is_said():
     x = image(4, (17, 22))
     with pytest.raises(ValueError, match="further apart"):

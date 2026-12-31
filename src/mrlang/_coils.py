@@ -261,6 +261,8 @@ class CoilKernels(Coils):
         self._bank = self._new_bank()
         self._scratch: dict = {}
 
+    _learns = "kernels", "scale"
+
     def _new_bank(self) -> _Bank:
         return _Bank(
             self.kernels, self.spatial, self._tail, self.oversampling, self.scale
@@ -299,6 +301,7 @@ class CoilKernels(Coils):
     @weights.setter
     def weights(self, value: torch.Tensor) -> None:
         self._bank.made = value
+        self.__dict__.pop("_origin", None)  # made of these from now on
 
     def _live_weights(self) -> torch.Tensor:
         kernels, scale = self._live
@@ -455,16 +458,18 @@ class Made(LinearOperator):
                 kernels = kernels.narrow(axis, m // 2 - wide // 2, wide)
         kernels = kernels.contiguous()
         # With coefficients in front of the volume, which see the same maps.
-        self.kernels = kernels.view(kernels.shape[0], *C._tail[:-3], *kernels.shape[1:])
+        self.kernels = kernels.view(
+            kernels.shape[0], *C._tail[: -len(C.spatial)], *kernels.shape[1:]
+        )
         # Views, so that axes of one length do not share an argument, which would be
         # a kernel of its own.
         given = self.kernels.dtype, self.kernels.device, C.oversampling
         self.by = [
             _synthesis(m, n, *given).view(n, m)
-            for m, n in zip(self.kernels.shape[-3:], C.spatial, strict=True)
+            for m, n in zip(kernels.shape[1:], C.spatial, strict=True)
         ]
         # What a card has no way for (half_made.cu): one sample along an axis.
-        self.thin = min(self.kernels.shape[-3:]) < 2
+        self.thin = min(kernels.shape[1:]) < 2
 
     def _emit(self, e) -> str:
         core = maps = _tensor_type(4, torch.complex64)

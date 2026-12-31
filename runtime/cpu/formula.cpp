@@ -4,6 +4,7 @@
 
 #include "../cones_maker.h"
 #include "nearest.h"
+#include "compact.h"
 #include "../formula_writer.h"
 
 #include <algorithm>
@@ -426,6 +427,96 @@ MRLANG_EXPORT void mrlang_cpu_formula_read(const void *program, int64_t *sizes, 
     std::memcpy(steps, p.steps.data(), sizeof(Step) * p.steps.size());
   if (ports)
     std::memcpy(ports, p.ports.data(), sizeof(Port) * p.ports.size());
+}
+
+MRLANG_EXPORT int32_t mrlang_cpu_formula_group() { return GROUP; }
+
+#ifdef __FLT16_MANT_DIG__
+MRLANG_EXPORT int mrlang_cpu_formula_compact_prepare(
+    const uint16_t *codes, const float *length, int k, int parts,
+    const float *unit, int rows, float *reach) {
+  if (k < 1 || k > 8 || (parts != 1 && parts != 2) || rows < 1 || rows > 512)
+    return 0;
+  return Compact{codes, length, k, parts}.prepare(unit, rows, reach);
+}
+
+MRLANG_EXPORT int mrlang_cpu_formula_compact_prepare_indexed(
+    const uint16_t *codes, const float *length, int k, int parts,
+    const float *unit, int rows, float *reach) {
+  if (k < 1 || k > 8 || (parts != 1 && parts != 2) || rows < 1 || rows > 512)
+    return 0;
+  return Compact{codes, length, k, parts}.prepare(unit, rows, reach, true);
+}
+
+MRLANG_EXPORT int mrlang_cpu_formula_compact_groups(
+    const uint16_t *codes, int k, int parts, int rows, int32_t *order) {
+  if (k < 1 || k > 8 || (parts != 1 && parts != 2) || rows < 1)
+    return 0;
+  std::iota(order, order + rows, 0);
+  Compact{codes, nullptr, k, parts}.split(order, rows);
+  return 1;
+}
+
+MRLANG_EXPORT int mrlang_cpu_formula_compact_indexed(
+    const uint16_t *codes, const float *length, int k, int parts,
+    const float *reach, int rows, const float *x, int count, int paired,
+    int64_t *index, float *signals, const int32_t *order) {
+  if (k < 1 || k > 8 || (parts != 1 && parts != 2) || rows < 1)
+    return 0;
+  Compact d{codes, length, k, parts, order};
+  if (parts == 2)
+    return d.match<true, true>(reach, rows, x, count, index, signals);
+  if (paired)
+    return d.match<false, true>(reach, rows, x, count, index, signals);
+  return d.match<false, false>(reach, rows, x, count, index, signals);
+}
+
+MRLANG_EXPORT int mrlang_cpu_formula_compact(
+    const uint16_t *codes, const float *length, int k, int parts,
+    const float *reach, int rows, const float *x, int count, int paired,
+    int64_t *index, float *signals) {
+  return mrlang_cpu_formula_compact_indexed(
+      codes, length, k, parts, reach, rows, x, count, paired, index, signals, nullptr);
+}
+#endif
+
+/// The same exhaustive NEAREST for one dense tile with no padding or
+/// permutation. Rows and voxels have k entries, complex pairs interleaved.
+/// Winning squared scores allow the caller to merge consecutive tiles.
+MRLANG_EXPORT int mrlang_cpu_formula_nearest_dense_scores(
+    const float *rows, int count, int k, int parts, int paired, const float *x,
+    int voxels, int64_t *index, float *winning) {
+  if (k < 1 || k > 8)
+    return 0;
+  const Cones<float> c(rows, nullptr, count, k, parts);
+  float room[16];
+  if (parts == 2)
+    return Search<true, true, float>(c, true, room).dense(x, voxels, count, index, winning);
+  if (paired)
+    return Search<false, true, float>(c, true, room).dense(x, voxels, count, index, winning);
+  return Search<false, false, float>(c, true, room).dense(x, voxels, count, index, winning);
+}
+
+MRLANG_EXPORT int mrlang_cpu_formula_nearest_dense(const float *rows, int count, int k,
+                                                   int parts, int paired, const float *x,
+                                                   int voxels, int64_t *index) {
+  return mrlang_cpu_formula_nearest_dense_scores(rows, count, k, parts, paired, x,
+                                                 voxels, index, nullptr);
+}
+
+/// Exhaustive NEAREST on a packed CPU tile. Return squared scores too so
+/// the caller can combine consecutive tiles. Room holds 2*k floats.
+MRLANG_EXPORT void mrlang_cpu_formula_nearest(const float *rows, const int32_t *order,
+                                              int count, int k, int parts, int paired,
+                                              const float *x, int voxels, float *index,
+                                              float *scores, float *room) {
+  const Cones<float> c(rows, order, count, k, parts);
+  if (parts == 2)
+    nearest<true, true>(c, true, x, index, voxels, voxels, room, scores);
+  else if (paired)
+    nearest<false, true>(c, true, x, index, voxels, voxels, room, scores);
+  else
+    nearest<false, false>(c, true, x, index, voxels, voxels, room, scores);
 }
 
 /// Numbers that a NEAREST table of `count` rows of `n` numbers holds, whose real parts come

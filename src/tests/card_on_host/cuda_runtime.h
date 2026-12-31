@@ -61,7 +61,7 @@ inline const char *cudaGetErrorString(cudaError_t) { return "invalid argument"; 
 
 #ifndef MRLANG_LINES_ON_HOST // cuda_lines.h has a card of its own
 // A card as an A40, whose compiler gave every kernel the registers that the
-// test asks for (MRLANG_HOST_REGISTERS).
+// test asks for (MRLANG_HOST_REGISTERS), with as many processors (MRLANG_HOST_PROCESSORS).
 struct cudaFuncAttributes {
   int numRegs, maxThreadsPerBlock;
 };
@@ -74,7 +74,8 @@ inline cudaError_t cudaFuncGetAttributes(cudaFuncAttributes *a, const void *) {
 }
 inline cudaError_t cudaGetDevice(int *device) { return *device = 0, cudaSuccess; }
 inline cudaError_t cudaDeviceGetAttribute(int *value, int what, int) {
-  *value = what == cudaDevAttrMultiProcessorCount ? 84 : what == cudaDevAttrComputeCapabilityMajor ? 8 : 6;
+  const char *asked = getenv("MRLANG_HOST_PROCESSORS");
+  *value = what == cudaDevAttrMultiProcessorCount ? (asked ? atoi(asked) : 84) : what == cudaDevAttrComputeCapabilityMajor ? 8 : 6;
   return cudaSuccess;
 }
 enum { cudaMemcpyHostToDevice = 2 };
@@ -116,7 +117,9 @@ inline cudaError_t cudaStreamSynchronize(cudaStream_t) { return cudaSuccess; }
 // variable sleeps at once; elsewhere std::barrier is several times faster.
 #ifdef MRLANG_FIBERS
 // The lanes of a block take turns on one thread, each with a stack of its own: much
-// faster than threads that wait for each other, but it finds no races.
+// faster than threads that wait for each other.  Every other block they go from the
+// last lane to the first: where a meeting is missing, a lane that reads what another
+// writes comes too early in one of the two.
 struct Fibers {
   struct Fiber {
     ucontext_t first;
@@ -129,6 +132,7 @@ struct Fibers {
   std::vector<Fiber> all;
   jmp_buf home;
   uint64_t moved = 0; // how many meetings were complete
+  bool back = false;  // from the last lane to the first
   const std::function<void()> *body = nullptr;
 };
 inline thread_local Fibers fibers;
@@ -247,6 +251,11 @@ inline int atomicMax(int *to, int value) {
   return old;
 }
 
+/// The threads of the largest block so far, for a test to see which kernels ran.
+extern "C" {
+__attribute__((used)) inline int card_widest = 0;
+}
+
 #ifdef MRLANG_FIBERS
 /// Every lane until it waits, and again until all are done; `turn(i)` before lane i goes on.
 inline void take_turns(int width, const std::function<void()> &body,
@@ -254,11 +263,12 @@ inline void take_turns(int width, const std::function<void()> &body,
   Fibers &f = fibers;
   if (f.room < width * Fibers::STACK)
     f.room = width * Fibers::STACK, f.stacks.reset(new char[f.room]);
-  f.all.clear(), f.all.resize(width), f.body = &body;
+  f.all.clear(), f.all.resize(width), f.body = &body, f.back = !f.back;
   for (volatile int left = width; left;) {
     const uint64_t before = f.moved;
     const int were = left;
-    for (volatile int i = 0; i < width; i = i + 1) {
+    for (volatile int k = 0; k < width; k = k + 1) {
+      const int i = f.back ? width - 1 - k : k;
       Fibers::Fiber &one = f.all[i];
       if (one.done)
         continue;
@@ -287,6 +297,7 @@ inline void take_turns(int width, const std::function<void()> &body,
 }
 
 template <class F> void launch(dim3 blocks, int width, int, cudaStream_t, F kernel) {
+  card_widest = std::max(card_widest, width);
   for (unsigned block = 0; block < blocks.x * blocks.y * blocks.z; ++block) {
     Barrier all(width);
     std::deque<Barrier> meet;
@@ -308,26 +319,31 @@ template <class F> void launch(dim3 blocks, int width, int, cudaStream_t, F kern
   }
 }
 #else
+/// A thread for every lane, which goes through all blocks: one made for each block would be
+/// thousands a second, and macOS refuses one now and then.
 template <class F> void launch(dim3 blocks, int width, int, cudaStream_t, F kernel) {
-  for (unsigned block = 0; block < blocks.x * blocks.y * blocks.z; ++block) {
-    Barrier all(width);
-    std::deque<Barrier> meet;
-    std::vector<double> shared(width);
-    std::vector<int> where(2 * width);
-    std::vector<std::thread> threads;
-    for (int first = 0; first < width; first += 32)
-      meet.emplace_back(32);
-    for (int i = 0; i < width; ++i)
-      threads.emplace_back([&, i] {
-        blockIdx = dim3(block % blocks.x, block / blocks.x % blocks.y, block / blocks.x / blocks.y);
-        threadIdx = dim3(i, 0, 0), gridDim = blocks;
-        blockDim = dim3(width, 1, 1);
-        card_block = &all, card_warp = &meet[i / 32], lanes = &shared[i / 32 * 32];
-        places = where.data(), met = 0;
-        kernel();
-      });
-    for (auto &t : threads)
-      t.join();
-  }
+  card_widest = std::max(card_widest, width);
+  Barrier all(width), over(width);
+  std::deque<Barrier> meet;
+  std::vector<double> shared(width);
+  std::vector<int> where(2 * width);
+  std::vector<std::thread> threads;
+  for (int first = 0; first < width; first += 32)
+    meet.emplace_back(32);
+  const auto lane = [&](int i) {
+    card_block = &all, card_warp = &meet[i / 32], lanes = &shared[i / 32 * 32];
+    places = where.data();
+    for (unsigned block = 0; block < blocks.x * blocks.y * blocks.z; ++block) {
+      blockIdx = dim3(block % blocks.x, block / blocks.x % blocks.y, block / blocks.x / blocks.y);
+      threadIdx = dim3(i, 0, 0), gridDim = blocks, blockDim = dim3(width, 1, 1);
+      met = 0;
+      kernel();
+      over.arrive_and_wait();
+    }
+  };
+  for (int i = 0; i < width; ++i)
+    threads.emplace_back(lane, i);
+  for (auto &t : threads)
+    t.join();
 }
 #endif

@@ -30,6 +30,12 @@ COUNTING = shutil.which("clang++") or shutil.which("clang++-18")
 OWN = "-fno-gnu-unique"
 if sys.platform == "darwin":
     OWN = "-Wl,-unexported_symbol,__Z*"
+#: A block's threads take turns on one of the processor's: much faster than a thread
+#: each.  Every other block they go from the last to the first, so that one which reads
+#: before all have written is seen.  Elsewhere (no ``ucontext``) each is a thread.
+TURNS = sys.platform == "linux"
+#: Jumps between stacks are what the fortified longjmp stops.
+TURNING = ["-DMRLANG_FIBERS", "-U_FORTIFY_SOURCE"]
 #: What a library needs for ctypes to load it: MinGW's runtime DLLs are not on its path.
 LOADABLE = ["-static"] if sys.platform == "win32" else []
 
@@ -57,7 +63,13 @@ def library(name: str, out: pathlib.Path, *flags: str) -> ctypes.CDLL:
     file = RUNTIME / "cuda" / (name if "." in name else f"{name}.cu")
     text = file.read_text()
     # They launch too, or say what the threads of a block share.
-    headers = "levels.cuh", "lines/turned.cuh", "lines/spokes.cuh", "matrices.h"
+    headers = (
+        "levels.cuh",
+        "swept.cuh",
+        "lines/turned.cuh",
+        "lines/spokes.cuh",
+        "matrices.h",
+    )
     for shared in headers:
         header = (RUNTIME / "cuda" / shared).read_text()
         text = text.replace(f'#include "{shared}"', header, 1)
@@ -69,6 +81,7 @@ def library(name: str, out: pathlib.Path, *flags: str) -> ctypes.CDLL:
     source, built = out / f"{name}.cpp", out / f"{name}_on_host.so"
     source.write_text(text)
     how = "-std=c++20 -O2 -fPIC -shared -pthread -w".split()
+    how += TURNING if TURNS else []
     _compile([COMPILER, OWN, *how, *LOADABLE, *flags, f"-I{HERE}", source], built)
     # Loaded from `out`, so that nobody shares its variables.
     return ctypes.CDLL(str(built))
@@ -173,16 +186,15 @@ def lines(
     define=(),
     counted=False,
     parts=False,
-    fibers=False,
+    fibers=TURNS,
     shared=True,
     guarded=False,
 ) -> ctypes.CDLL:
     """What generated line kernels share (``runtime/cuda/lines/support.cu``) and
-    the ``units`` of ``mri-emit-lines``, a block's threads as threads.  ``counted``:
-    with clang, every load and store of the card's memory added up (count.cpp).
-    ``parts``: the units compiled in parts, as tools/build_lines.py does.  ``shared``:
-    with what most of them call.  ``fibers``: a block's threads take turns on one of the
-    processor's, some forty times faster; races between them are not found.
+    the ``units`` of ``mri-emit-lines``.  ``counted``: with clang, every load and store
+    of the card's memory added up (count.cpp).  ``parts``: the units compiled in parts,
+    as tools/build_lines.py does.  ``shared``: with what most of them call.  ``fibers``:
+    a block's threads take turns (``TURNS``).
     ``guarded``: a block's memory begins as nan, and a write past what the launch asked
     for stops the program."""
     folder = out / "lines"
@@ -219,8 +231,7 @@ def lines(
     ]
     how += [f"-D{name}" for name in define]
     how += ["-DMRLANG_GUARDED"] if guarded else []
-    if fibers:  # jumps between stacks are what the fortified longjmp stops
-        how += ["-DMRLANG_FIBERS", "-U_FORTIFY_SOURCE"]
+    how += TURNING if fibers else []
     compiler, objects = COMPILER, []
     if not counted:
         how.append(OWN)
@@ -247,6 +258,7 @@ def for_processor(out: pathlib.Path, *names: str) -> ctypes.CDLL:
 
     lines, built = RUNTIME / "cuda" / "lines", out / "lines_cpu.so"
     how = "-O2 -std=c++17 -fPIC -w -fopenmp-simd -DMRLANG_LINES_LIBRARY".split()
+    how.append("-D_USE_MATH_DEFINES")  # M_PI, which MinGW's C++17 leaves out
     objects = []
     for name in ("support", *names):
         objects.append(out / f"{name}.o")

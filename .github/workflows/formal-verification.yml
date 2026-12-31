@@ -4,12 +4,40 @@ on:
   pull_request:
     paths:
       - "verification/**"
+      - "runtime/common/nufft_maps.h"
+      - "runtime/common/compose.h"
+      - "runtime/common/passes.h"
+      - "runtime/common/lines.h"
+      - "runtime/solvers.h"
+      - "runtime/cuda/solvers.cu"
+      - "runtime/cuda/lines/support.cu"
+      - "runtime/cuda/lines/climb.h"
+      - "runtime/cuda/lines/lines.cuh"
+      - "runtime/cuda/lines/any.cu"
+      - "runtime/cuda/lines/transform.h"
+      - "src/tests/lanes_on_host.h"
+      - "compiler/include/mrlang/Dialect/MRI/LocalStencil.h"
+      - "compiler/test/local_stencil.cpp"
       - ".github/workflows/formal-verification.yml"
       - "docs/design/formal-verification.md"
   push:
     branches: [main]
     paths:
       - "verification/**"
+      - "runtime/common/nufft_maps.h"
+      - "runtime/common/compose.h"
+      - "runtime/common/passes.h"
+      - "runtime/common/lines.h"
+      - "runtime/solvers.h"
+      - "runtime/cuda/solvers.cu"
+      - "runtime/cuda/lines/support.cu"
+      - "runtime/cuda/lines/climb.h"
+      - "runtime/cuda/lines/lines.cuh"
+      - "runtime/cuda/lines/any.cu"
+      - "runtime/cuda/lines/transform.h"
+      - "src/tests/lanes_on_host.h"
+      - "compiler/include/mrlang/Dialect/MRI/LocalStencil.h"
+      - "compiler/test/local_stencil.cpp"
       - ".github/workflows/formal-verification.yml"
       - "docs/design/formal-verification.md"
 
@@ -32,6 +60,10 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+      - name: Check BF16 map and line readers on CPU
+        run: |
+          c++ -std=c++17 -O3 -fopenmp-simd -I ../runtime diagnostics/check_bfloat_pairs.cpp -o "$RUNNER_TEMP/check_bfloat_pairs"
+          "$RUNNER_TEMP/check_bfloat_pairs"
       - name: Install pinned Lean
         run: |
           curl --fail --location --silent --show-error --retry 3 \
@@ -65,3 +97,39 @@ jobs:
           lake build
           lake env lean MriVerification.lean
           lake env lean MriVerification/PlaceLanes.lean
+          lake env python3 diagnostics/check_stencil_clamp.py
+      - name: Check scratch ranges from native CPU plans
+        run: |
+          c++ -std=c++17 -O1 -I ../runtime diagnostics/check_pass_scratch.cpp -o "$RUNNER_TEMP/check_pass_scratch"
+          "$RUNNER_TEMP/check_pass_scratch" > "$RUNNER_TEMP/ScratchProbe.lean"
+          lake env lean "$RUNNER_TEMP/ScratchProbe.lean"
+      - name: Check borrowed CPU storage
+        run: |
+          g++ -std=c++17 -O0 -DMRLANG_LINES_LIBRARY -ffunction-sections -fdata-sections -Wl,--gc-sections -I ../runtime diagnostics/check_pass_borrow.cpp -o "$RUNNER_TEMP/check_pass_borrow"
+          "$RUNNER_TEMP/check_pass_borrow" > "$RUNNER_TEMP/BorrowProbe.lean"
+          lake env lean "$RUNNER_TEMP/BorrowProbe.lean"
+      - name: Check shared reduction barriers on host threads
+        run: |
+          c++ -std=c++17 -O1 -pthread -I ../runtime -I ../src/tests diagnostics/check_pass_sync.cpp -o "$RUNNER_TEMP/check_pass_sync"
+          timeout 60s "$RUNNER_TEMP/check_pass_sync" > "$RUNNER_TEMP/SyncProbe.lean"
+          lake env lean "$RUNNER_TEMP/SyncProbe.lean"
+      - name: Check indirect image tables on CPU
+        run: |
+          g++ -std=c++17 -O0 -DMRLANG_LINES_LIBRARY -ffunction-sections -fdata-sections -Wl,--gc-sections -I ../runtime diagnostics/check_pass_indirect.cpp -o "$RUNNER_TEMP/check_pass_indirect"
+          "$RUNNER_TEMP/check_pass_indirect" > "$RUNNER_TEMP/IndirectProbe.lean"
+          lake env lean "$RUNNER_TEMP/IndirectProbe.lean"
+      - name: Check block accumulator generations on CPU
+        run: |
+          c++ -std=c++17 -O1 -I ../runtime diagnostics/check_pass_blocks.cpp -o "$RUNNER_TEMP/check_pass_blocks"
+          "$RUNNER_TEMP/check_pass_blocks" > "$RUNNER_TEMP/BlocksProbe.lean"
+          lake env lean "$RUNNER_TEMP/BlocksProbe.lean"
+      - name: Check atomic publication with concurrent host leaders
+        run: |
+          c++ -std=c++17 -O1 -pthread -I ../runtime diagnostics/check_pass_atomic.cpp -o "$RUNNER_TEMP/check_pass_atomic"
+          timeout 60s "$RUNNER_TEMP/check_pass_atomic" > "$RUNNER_TEMP/AtomicProbe.lean"
+          lake env lean "$RUNNER_TEMP/AtomicProbe.lean"
+      - name: Check solver submissions through both PQ readers
+        run: |
+          c++ -std=c++17 -O1 -I ../runtime diagnostics/check_pass_ordering.cpp -o "$RUNNER_TEMP/check_pass_ordering"
+          "$RUNNER_TEMP/check_pass_ordering" > "$RUNNER_TEMP/OrderingProbe.lean"
+          lake env lean "$RUNNER_TEMP/OrderingProbe.lean"

@@ -444,6 +444,7 @@ def test_a_solvers_loop_starts_them_itself(three, monkeypatch):
 
     if _runtime.solver_library("cpu") is None:
         pytest.skip("the solvers are not built")
+    monkeypatch.setenv("MRLANG_COMPOSED", "0")  # listed kernels, not passes
     monkeypatch.setattr(_runtime, "line_libraries", lambda: three)
     g = torch.Generator().manual_seed(3)
     maps = torch.randn(3, 12, 10, dtype=torch.complex64, generator=g)

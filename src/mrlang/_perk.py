@@ -161,7 +161,7 @@ class PERK:
             "weight": height * weight,
             "centre": centre,
         }
-        self._made = {n: t.cpu() for n, t in self._made.items()}
+        self._made = {n: t.detach().cpu() for n, t in self._made.items()}
         self._along = _formula.Along(self._equation)
 
     def __repr__(self) -> str:
@@ -199,7 +199,12 @@ class PERK:
         """The parameters of every voxel of ``x``, whose axis ``axis`` has its ``K``
         numbers, and its density.  ``known``: ``(n_known, *space)``, or ``space`` for
         one.  Complex images may have a training with real signals.  Differentiable by
-        ``x``."""
+        ``x`` in reverse mode. Training and known maps stay fixed. With
+        ``create_graph=True`` the gradient records the same equation in PyTorch,
+        keeping the features of every voxel for further derivatives. At zero
+        signal or zero projection onto the main signal, derivatives follow the
+        selected branch (zero length or fixed phase), a convention at the
+        discontinuity."""
         axis %= x.dim()
         if x.shape[axis] != self.K:
             raise ValueError(
@@ -230,15 +235,25 @@ class _Mapped(torch.autograd.Function):
         ctx.how = perk, axis
         ctx.save_for_backward(x, known)
         space = (*x.shape[:axis], *x.shape[axis + 1 :])
-        values = torch.empty((perk.values, *space), device=x.device)
+        values = torch.empty(
+            (perk.values, *space), dtype=torch.float32, device=x.device
+        )
         density = torch.empty(space, dtype=x.dtype, device=x.device)
         perk._along.run(_formula.SIGNAL, x, axis, known, y=(values, density))
         return values, density
 
     @staticmethod
-    @torch.autograd.function.once_differentiable
     def backward(ctx, values, density):
         (x, known), (perk, axis) = ctx.saved_tensors, ctx.how
+        if torch.is_grad_enabled():
+            # Differentiate the equation by its signal, with both cotangents
+            # still attached: a loss may depend on the mapping twice.
+            s = x.movedim(axis, -1)
+            fixed = None if known is None else known.movedim(0, -1)
+            found = perk._equation(s, fixed)
+            given = values.movedim(0, -1), density.unsqueeze(-1)
+            (g,) = torch.autograd.grad(found, s, given, create_graph=True)
+            return g.movedim(-1, axis), None, None, None
         out = torch.empty_like(x)
         given = values.contiguous(), density.resolve_conj().contiguous()
         perk._along.run(_formula.ADJOINT, x, axis, known, v=given, g=out)

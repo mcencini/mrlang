@@ -338,7 +338,7 @@ class _Implicit(Once):
             found = _tape.settled(*how)
         total, count = found or _summed(pull, grads, ours, iters, tol, rest)
         owner.backward_iterations = max(owner.backward_iterations, count)
-        _tape.last(ctx.recorded, begin)
+        total = _tape.last(ctx.recorded, begin, total)
         return (None, None, None, None, *total)
 
     absent = True

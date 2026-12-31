@@ -33,6 +33,7 @@ from . import (
     _layout,
     _loops,
     _native,
+    _origin,
     _places,
     _precond,
     _stream,
@@ -41,7 +42,9 @@ from ._apply import _leading
 from ._autograd import (
     Linearized,
     ProximalSolution,
+    ShiftedSolution,
     Solution,
+    WeightedSolution,
     apart,
     live,
     plain,
@@ -90,8 +93,11 @@ def _in_turns(solver):
     def run(normal, b, *args, **how):
         priors = args[0] if args else how.get("priors", how.get("prior", ()))
         priors = priors if isinstance(priors, list | tuple) else [priors]
-        recorded = torch.is_grad_enabled() and (
-            _moves(normal) or any(map(tracked, (b, *args, *how.values())))
+        # Batched duals cannot be unpacked to inspect tangent presence.
+        # Conservatively share during transforms, including forward-only AD.
+        recorded = torch._C._are_functorch_transforms_active() or (
+            torch.is_grad_enabled()
+            and (_moves(normal) or any(map(tracked, (b, *args, *how.values()))))
         )
         with _stream.sharing(recorded or not all(map(_library_prior, priors))):
             return solver(normal, b, *args, **how)
@@ -145,9 +151,57 @@ def cg(
     The gradient is that of the solution of the system, not of the
     iterations: it takes one more solve with the same settings, stores no
     iterates, and is as accurate as the two solves have converged.
-    ``x0`` gets no gradient, and there are
-    no second derivatives.
+    ``x0`` gets no gradient. With a positive real scalar ``lam``, second
+    derivatives in ``b`` and ``lam`` are available for fixed linear operators.
+    For complex images on the solve device, this also covers learned
+    full-precision Multiply, Diagonal, Coils, Matrices and Mix weights in
+    recorded sums, products and blocks. Packed Mix requires a real diagonal and
+    expands stored locations and triangles for differentiation. Leading
+    batch axes share the weights.
+    Recording the gradient keeps intermediate factor images for every entry.
+    These derivatives assume converged solves. Other trainable operators,
+    callable normals and unshifted systems support first derivatives only.
+
+    For float32 or complex64 CPU right hand sides, torch.func.grad and
+    torch.func.jvp support the positive-shift systems above with default
+    x0 and device, optionally with a fixed linear preconditioner.
+    vmap supports independent right hand sides and scalar shifts sharing
+    a single operator and preconditioner. Each transformed primal or
+    sensitivity solve uses an extra normal application per image to check
+    its relative residual against the larger of the solve tolerance and
+    32 single-precision epsilons. Failure raises RuntimeError. Use cg_steps
+    to differentiate a prescribed number of iterations.
     """
+    if torch._C._are_functorch_transforms_active():
+        from ._func_cg import transformed
+
+        if x0 is not None or device is not None:
+            raise NotImplementedError("torch.func CG requires default start and device")
+        return transformed(
+            normal, b, lam, iters=iters, tol=tol, check=check, precond=precond
+        )
+    # no_grad does not disable forward AD. Use the same implicit tangent
+    # rule, dropping any reverse graph before returning to the caller.
+    fw = torch.autograd.forward_ad
+    if (
+        not torch.is_grad_enabled()
+        and fw._current_level >= 0
+        and fw._is_fwd_grad_enabled()
+        and isinstance(normal, LinearOperator)
+    ):
+        with torch.enable_grad():
+            result = cg(
+                normal,
+                b,
+                lam=lam,
+                x0=x0,
+                iters=iters,
+                tol=tol,
+                check=check,
+                precond=precond,
+                device=device,
+            )
+        return result.clone()
     given = plain(lam)
     tol = _above_rounding(tol, b, 1.0 if given else _NOISE)
     moves = torch.is_grad_enabled() and _moves(normal)
@@ -163,6 +217,16 @@ def cg(
         x = _cg(normal, b, given, x0, **settings, noise=noise)
     if not torch.is_grad_enabled():
         return x
+    if not moves and 0 < given < math.inf and (tracked(b) or tracked(lam)):
+        shift = lam if isinstance(lam, torch.Tensor) else None
+        if shift is None or (shift.ndim == 0 and shift.is_floating_point()):
+
+            def shifted(g, value):
+                how = settings | {"tol": max(tol, WITHIN.get())}
+                return cg(normal, g, lam=given if value is None else value, **how)
+
+            return ShiftedSolution.apply(b, shift, x, shifted)
+
     # dx = (N + lam)^-1 (db - dN x - dlam x): the residual at the solution
     # carries every dependence, and the solve is applied to its derivative.
     source = _source(normal, b, x, moves, device)
@@ -176,6 +240,27 @@ def cg(
         how = settings | {"tol": max(tol, WITHIN.get())}
         return cg(normal, g if real is None else real(g), lam=given, **how)
 
+    if (
+        moves
+        and isinstance(normal, LinearOperator)
+        and 0 < given < math.inf
+        and b.is_complex()
+        and (tuple(b.shape) == normal.ishape or _leading(normal, b) is not None)
+        and (device is None or torch.device(device) == b.device)
+        and (
+            not isinstance(lam, torch.Tensor)
+            or (lam.ndim == 0 and lam.is_floating_point())
+        )
+    ):
+        apply, weights = _weighted_normal(normal)
+        if apply is not None and weights:
+
+            def adjoint(g):
+                how = settings | {"tol": max(tol, WITHIN.get())}
+                return cg(normal, g, lam=lam, **how)
+
+            shift = lam if isinstance(lam, torch.Tensor) else None
+            return WeightedSolution.apply(source, b, shift, x, adjoint, apply, *weights)
     return Solution.apply(source, x, solve)
 
 
@@ -187,6 +272,8 @@ def square(normal) -> None:
             f"solvers take the normal operator, A.N with A.H(y): this one makes "
             f"{tuple(normal.oshape)} from {tuple(normal.ishape)}"
         )
+    if isinstance(normal, LinearOperator):
+        _origin.renew(normal)
 
 
 def _fitted(normal, b: torch.Tensor):
@@ -246,6 +333,86 @@ def _moves(normal) -> bool:
 def _reaches(normal, b, priors) -> bool:
     """Whether a derivative may be asked for of a solve with these."""
     return tracked(b) or _moves(normal) or not all(map(_fixed, priors))
+
+
+def _weighted_normal(normal):
+    """Expose the learned multipliers of a recorded sum or product as inputs.
+
+    Distinguish each occurrence, including both sides of C.H @ K @ C.
+    Autograd accumulates their partials onto shared tensors. Fixed factors
+    keep using their ordinary operator calls.
+    """
+    from ._algebra import _Block, _part
+    from ._linop import Coils, Diagonal, Matrices, Mix, Multiply, _Adjoint
+
+    weights = []
+
+    def visit(op):
+        if not live(op):
+            return lambda x, values: op(x)
+        kind, parts = op.__dict__.get("_written", (None, ()))
+        if kind == "sum":
+            terms = [(a, visit(t)) for a, t in parts]
+            if any(f is None for _, f in terms):
+                return None
+            return lambda x, values: sum(a * f(x, values) for a, f in terms)
+        if kind == "product":
+            factors = [visit(t) for t in reversed(parts)]
+            if None in factors:
+                return None
+
+            def product(x, values):
+                for f in factors:
+                    x = f(x, values)
+                return x
+
+            return product
+        if kind is not None:
+            return None
+        if type(op) is _Block:
+            terms = [(a, visit(t)) for a, t in op.terms]
+            if any(f is None for _, f in terms):
+                return None
+
+            def block(x, values):
+                # Native blocks write into views. Assemble differentiable
+                # outputs functionally so nested transforms can batch them.
+                ys = [
+                    a * f(_part(x, op.iaxis, op.inew, part), values)
+                    for (a, f), part in zip(terms, op._iparts, strict=True)
+                ]
+                if op.oaxis is None:
+                    return sum(ys)
+                join = torch.stack if op.onew else torch.cat
+                return join(ys, dim=op.oaxis)
+
+            return block
+        adjoint = isinstance(op, _Adjoint)
+        factor = op.op if adjoint else op
+        if type(factor) not in (Matrices, Mix) and (
+            type(factor) not in (Multiply, Diagonal, Coils) or factor.pairs
+        ):
+            return None
+        weight = factor.__dict__.get("_live")
+        if weight is None or factor.weights.dtype == torch.bfloat16:
+            return None
+        index = len(weights)
+        weights.append(weight)
+        return lambda x, values: factor._weighted(x, adjoint, values[index])
+
+    apply = visit(normal)
+    if apply is None:
+        return None, ()
+
+    def evaluate(x, values):
+        if tuple(x.shape) == normal.ishape:
+            return apply(x, values)
+        # Keep the factor axes local to each image, especially for matrices
+        # and adjoint coil sums. Each entry contributes to the same partial.
+        flat = x.reshape(-1, *normal.ishape)
+        return torch.stack([apply(v, values) for v in flat]).reshape_as(x)
+
+    return evaluate, weights
 
 
 def _source(normal, b, x, moves: bool, device=None) -> torch.Tensor:
@@ -414,12 +581,27 @@ def _to(x: torch.Tensor | None, device) -> torch.Tensor | None:
 
 
 def _cg_in_python(
-    normal, b, lam, x0, iters, tol, check, precond=None, drop=0.0, noise=0.0
+    normal,
+    b,
+    lam,
+    x0,
+    iters,
+    tol,
+    check,
+    precond=None,
+    drop=0.0,
+    noise=0.0,
+    *,
+    consume=False,
 ):
     """The same loop in PyTorch: for devices without the native module."""
+    if consume:
+        _loops._check_donation(b, x0, precond, b.device, 0)
     if x0 is None:
         x = torch.zeros_like(b)
-        r = b.clone()
+        # A private correction can donate b. The stopping threshold
+        # below reads its original norm before the first update.
+        r = b if consume else b.clone()
     else:
         x = x0.clone()
         r = b - normal(x)
@@ -592,14 +774,31 @@ def soft_threshold(
     operator of ``t * ||x||_1``.  Entries along ``joint_axes`` share one
     magnitude, their 2-norm, and are shrunk together.  ``where``: factors from 0 to 1
     that broadcast with ``x``, for a threshold that differs from place to place.
-    Works in place, unless it is recorded for a gradient."""
+    Works in place unless recording a gradient or propagating a tangent.
+    At a positive threshold, zero groups have zero first and second
+    derivatives. The threshold boundary itself is nonsmooth."""
     if t <= 0:
         return x
-    if recorded(x, t):
+    # no_grad leaves forward AD enabled. The native in-place kernel
+    # updates only the primal and would leave the input tangent unchanged.
+    fw = torch.autograd.forward_ad
+    dual = fw._current_level >= 0 and any(
+        fw.unpack_dual(v).tangent is not None
+        for v in (x, t, where)
+        if isinstance(v, torch.Tensor)
+    )
+    if recorded(x, t, where) or dual:
         t = torch.as_tensor(t, dtype=x.real.dtype, device=x.device)
-        size = x.abs()
         if joint_axes:
-            size = torch.linalg.vector_norm(x, dim=joint_axes, keepdim=True)
+            # At zero the norm has singular curvature, but shrinkage
+            # with a positive threshold is locally constant. Keep the
+            # zero group out of the norm's backward graph entirely.
+            zero = (x == 0).all(dim=joint_axes, keepdim=True)
+            size = torch.linalg.vector_norm(
+                x.masked_fill(zero, 1), dim=joint_axes, keepdim=True
+            ).masked_fill(zero, 0)
+        else:
+            size = x.abs()
         if where is not None:
             t = t * where.to(x.device, x.real.dtype)
         least = torch.finfo(size.dtype).tiny
@@ -991,6 +1190,8 @@ def _parameters(prior, prox, point):
 
 def _fista_solution(x, normal, b, prior, step, shrink, iters, pqr):
     """``x`` with the derivatives of FISTA's fixed point (``_autograd``)."""
+    from . import priors as P
+
     if pqr == "optimized":
         # Its proximal steps are of another length each, and the derivative of one
         # is known for one length.
@@ -1011,9 +1212,23 @@ def _fista_solution(x, normal, b, prior, step, shrink, iters, pqr):
     p = _parameters(prior, at, point)
     if p is None and not tracked(source):
         return x
-    back, ahead = _linear_prox(prior, at, point())
+    version = x._version
+    if type(prior) is P.L1 and iters and p is None:
+        # What its last step returned is the image: no other array is kept.
+        placed = prior._on_device(x.device)
+        how = placed.joint_axes, placed.where, shrink, False
+        back = ahead = P.Tangent(x.contiguous(), plain(prior.weight), *how)
+    else:
+        back, ahead = _linear_prox(prior, at, point())
     steps = [(step, shrink)] * iters
     slow = 1.0, 1.0, 0.0  # no momentum
+
+    def unchanged():
+        if x._version != version:
+            raise RuntimeError(
+                "the image that mr.fista returned was changed in place, and its "
+                "gradient needs it as it was: change a clone"
+            )
 
     def solve(b, linear):
         """``y = linear(y - step (N y - b))``."""
@@ -1036,15 +1251,18 @@ def _fista_solution(x, normal, b, prior, step, shrink, iters, pqr):
 
     @torch.no_grad()
     def adjoint(g):
-        # y = D^T (y - s (N y - g / s)), and w = g + y - s N y is the gradient
+        # y = D^T (y - s (N y - g)), and w = g + y / s - N y is the gradient
         # of the proximal step's value.
+        unchanged()
         with _stream.reserve(g, 4):
-            y = solve(g / step, back)
-        w = None if p is None else g + y - step * normal(y)
-        return step * y, () if p is None else (w,)
+            y = solve(g, back)
+        if p is None:
+            return y, ()
+        return y, (normal(y).neg_().add_(g).add_(y, alpha=1 / step),)
 
     @torch.no_grad()
     def tangent(db, dp):
+        unchanged()
         moved = dp[0] if dp else None
 
         def linear(v, t):

@@ -134,7 +134,7 @@ struct Op {
   // LIFT, SETTLE, DIVERGE: the array of FACTORS, and those of the directions are
   // `split` numbers apart.  LIFT then has z and w for its other terms.
   int32_t factors;
-  int32_t half;         // with FACTORS: w, and what LIFT makes of it, are in halves
+  int32_t half;         // w, and what LIFT makes of it, are in halves
   int64_t stored;       // TANGENT: in[0] is `Stored`, of so many entries, or 0
   // `point` is `Halved`, of this unit, and what the shrinkage returned; or 0.  `beyond`.
   double unit, further;
@@ -145,6 +145,7 @@ struct Op {
   int32_t when;         // see `When`
   // STEP and BACK: `dual` lies over the memory of so many places from `over` on.
   int32_t over, lies;
+  int32_t last; // LIFT and SUM: bit k says that nobody reads in[k] after it
 };
 
 /// An array that begins as zero.

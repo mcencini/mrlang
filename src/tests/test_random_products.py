@@ -509,7 +509,7 @@ def library(request, tmp_path_factory):
     if sys.platform != "linux":
         pytest.skip("a block's threads take turns on Linux only")
     unit = card_on_host.RUNTIME / "cuda" / "lines" / "any.cu"
-    how = {"define": ("MRLANG_CUBE_LEAST=1",), "fibers": True, "guarded": True}
+    how = {"define": ("MRLANG_CUBE_LEAST=1",), "guarded": True}
     return card_on_host.lines(out, unit, **how)
 
 
@@ -526,3 +526,14 @@ def test_large_random_products(kind, library, monkeypatch):
         assert refused is None or refused in REFUSED, (seed, refused)
         ran += refused is None
     assert ran > 0.5 * (LAST - FIRST), ran
+
+
+@pytest.mark.parametrize("seed", [65602676, 65603929])
+def test_sums_of_transforms_that_go_on(seed, library, monkeypatch):
+    """On one thread the first term went on without the others."""
+    before = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        assert _checked(seed, library, monkeypatch, factors=around(Draw(seed))) is None
+    finally:
+        torch.set_num_threads(before)

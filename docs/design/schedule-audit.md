@@ -111,7 +111,7 @@ for memory decisions or skipped trials.
 for small offline comparisons with externally supplied legality and prefix
 scores. An oracle that knows its completions tests enumeration, not forecast
 accuracy. The native test needs a C++17 compiler and the repository headers.
-It probes the existing convolution table, not the new general-plan producer.
+One test probes the convolution table. Another probes general plans directly.
 
 ## Resource evidence and budgets
 
@@ -156,3 +156,271 @@ CPU, CUDA, HIP and Metal fixtures do not establish device support.
 - [Low rank](https://github.com/mcencini/mrlang/pull/378#issuecomment-8181015175)
   gives a counterexample to relying on equal occupancy and fewer registers.
   Preserve local trials for uncertain rankings.
+
+## Bounded coverage of general plans
+
+`schedule_search.retention` compares subsets of one native enumeration.
+Keep the eligible fallback in every subset. Rank other choices by a supplied
+score. The greedy policy instead takes the largest number of newly covered
+features at each step, using the score to break ties. Exact search checks
+all subsets of the same size containing the fallback, up to 100,000 subsets.
+Keep hard memory guards in the producer. A pressure threshold here only
+marks the closest available observations on either side for comparison.
+
+At 3e99c94c the C++17 probe in `test_schedule_native` got 261 eligible plans
+for 56 products of FFT, real weights and inverse FFT on an 8 × 12 × 10 grid.
+It varies the transformed axes and axes along which weights are broadcast
+under permissive synthetic limits. Each distinct axes count and pass
+kind/axis pair earns one point per product. The smallest scratch size and
+smallest strictly positive scratch size each count once if present, with
+duplicates counted once. Scratch is eight bytes per entry of the largest
+part, independent of how many parts run concurrently.
+
+| Slots including default | Products with more plans | Subsets checked | Ranked by moved bytes | Greedy | Exact | Available |
+|---:|---:|---:|---:|---:|---:|---:|
+| 2 | 48 | 197 | 224 | 295 | 295 | 351 |
+| 3 | 39 | 377 | 235 | 286 | 286 | 291 |
+| 4 | 24 | 488 | 162 | 191 | 191 | 191 |
+| 5 | 18 | 470 | 126 | 136 | 136 | 136 |
+
+At three slots the byte ranking missed maximum coverage in 28 of 39 products.
+Greedy matched exact coverage on this sample. The unit test also includes
+a synthetic counterexample where greedy misses. These are counts of features.
+The probe neither validates nor times kernel execution. It measures pruning
+after enumeration and says nothing about reducing native planning latency.
+
+To repeat from the repository root with a C++17 compiler available, run
+
+```python
+from bench.test_schedule_native import _products, _study
+
+cases = _products()
+for width in (2, 3, 4, 5):
+    rows = [_study(c, width) for c in cases.values() if len(c) > width]
+    print(width, len(rows), sum(s["exact"]["subsets"] for s in rows),
+          *(sum(s[p]["covered"] for s in rows) for p in ("rank", "greedy", "exact")),
+          sum(s["exact"]["available"] for s in rows))
+```
+
+## Measuring planner overhead
+
+```sh
+python -m bench.schedule_budget 347547b8 HEAD > default.json
+python -m bench.schedule_budget HEAD HEAD --enumerate > list.json
+```
+
+The first command compares the default planner across two commits. The
+second holds the revision fixed and varies only whether the probe calls
+`compose::plan` or `compose::plans`. It reuses the 56 descriptors above with
+default `Limits{}` on both sides. Use trusted commits, a direct compiler
+(`CXX` or `c++`) and a quiet host. Each pair builds both probes from
+scratch with no object reuse, alternating order across pairs. OS file
+caches remain warm. Build seconds include linking. Binary bytes refer to
+the unstripped probe executable. Neither metric covers a shipped library.
+
+Each executable warms each case once then measures ten planner calls in
+a batch. The per-round median and nearest-rank p95 describe the distribution
+of case means. Compare the median paired ratio and its range across rounds.
+A smoke test with two pairs on a busy Cloud host (GCC 14.2, 347547b8 versus
+3e99c94c) gave 141,968 and 150,464 executable bytes in both pairs. The
+planning p95 ratios ranged from 0.41 to 2.40. That run does not resolve a
+latency change or isolate the effect of #419. Repeat on an idle host before
+drawing conclusions. Library size and end-to-end cold build budgets remain open.
+
+## A conditional bound on input reuse
+
+The [#375 forward pass](https://github.com/mcencini/mrlang/blob/1da93494/runtime/cuda/lines/any.cuh#L297-L330)
+reads the image through `Shelf`. The [weighting step](https://github.com/mcencini/mrlang/blob/1da93494/runtime/cuda/lines/any.cuh#L657-L684)
+still reads each coil's own map. Consider eight coils, one 8-byte image load
+per coil and one distinct map load of b bytes per coil. Sharing only the image
+can save at most 56 / (64 + 8b) of **that pass's logical bytes**. Counting
+unchanged stores or index tables would lower the bound. Effective DRAM traffic
+can differ due to caching, transaction sizes and padding.
+
+- With 8-byte maps the upper bound is 43.75%. At elasticity 0.5 the
+  [7 to 2 resident groups](https://github.com/mcencini/mrlang/pull/375#issuecomment-8174319611)
+  would require a 46.55% reduction to break even. In the illustrative model
+  this input reuse alone cannot pay. The same elasticity correctly orders all
+  three #372 retention options at 256 on the single-launch trace.
+- With 4-byte maps the bound rises to 58.33%, so this test is inconclusive.
+  The historical map width, actual per-pass byte counts and timings are
+  needed to validate a ranking. The adjoint also changes pass boundaries,
+  so this bound does not apply to it.
+
+The calculation in `python -m bench.schedule_features` uses neither
+whole-operator time nor whole-operator bytes to price an individual pass.
+It does not establish a fitted elasticity or justify removing a trial.
+
+## Forcing CPU plans during development
+
+At 8a35ccca the planner supports forcing by name but the operator binding
+still asks only for the default. The optional Linux diagnostic in
+`bench/schedule_forced.py` compiles a temporary copy of the processor test
+library with just that call redirected to the named overload. It uses
+the original limits, workspace setup and execution. Remove this test hook
+once the native binding exposes the list and the requested name. Run from
+the audit tree with a matching CPU build and its test helpers.
+
+```sh
+export PYTHONPATH="$target/src:$target/src/tests"
+export MRLANG_JIT=0 MRLANG_WISDOM=0 OMP_NUM_THREADS=1
+python -m bench.schedule_forced --count 1000 > checks.jsonl
+python -m bench.schedule_forced --count 128 --repeats 11 > plans.jsonl
+python -m bench.schedule_trials --width 2 --trials 3 < plans.jsonl
+```
+
+Seeds 41200–42199 are development cases. Odd seeds use the existing phase
+generator. Even seeds combine a random complex matrix row with one to
+three axes of Fourier transforms and spatially varying phases, forward,
+adjoint or normal. Check every eligible name on the same input against
+the factor-by-factor complex128 reference for overwrite and accumulation.
+On the Cloud CPU, 2,649 eligible plans across 1,000 products passed both
+checks. Two additional candidates were unavailable in this build. The
+narrow-row example from #420 also passed all four eligible names in a
+separate run (uncentred FFT, complex weights).
+
+A trace may include `wrong_results`, a map from eligible names to numerical
+failure reasons. Keep the planner decision and historical trials intact.
+Exclude those names from evaluation, all stage minima and future timings.
+A wrong winner sets `selected_wrong` and has no timing gap or paired ratios.
+A refusal with no representable plan can have an empty name and a reason.
+
+For paired timing, bind the exact named plan before every execution.
+Setup and correctness checks are outside the timer. Use a single Python
+thread. Output includes the processor runtime and test library digests,
+FFT backend and raw shuffled rounds. The replay simulates an equal trial
+budget. It preserves the default, fills remaining slots by byte ranking
+or by diversity of pass kinds, axes and scratch, and breaks ties by byte
+count then native order. The exact policy maximizes feature coverage.
+The first three rounds pick a winner by median, the other eight evaluate
+every plan independently of that choice. Pruning compares the fastest
+retained median to the fastest eligible median. Selection compares the
+chosen median to the fastest retained median. All gaps are fractional.
+
+### What the trial budget bought
+
+[Run 1](data/cpu-plan-trials-1.jsonl) and [run 2](data/cpu-plan-trials-2.jsonl)
+cover the same 128 products and 352 eligible plans apiece at 8a35ccca. Each
+uses one thread, the processor test build (GCC 14.2, -O2), and the CPU
+runtime in [this manifest](data/cpu-main.json). These are two repeated
+development runs on the same Cloud host. Restrict both to the same 49
+products with exactly four eligible plans, so a two-plan budget always
+prunes two. Entries below are means of per-case gaps in percent.
+
+| Policy | Pruning, runs 1 / 2 | Selection, runs 1 / 2 | Total, runs 1 / 2 |
+| --- | ---: | ---: | ---: |
+| Default alone | 2.92 / 5.58 | 0 / 0 | 2.92 / 5.58 |
+| Default and next by bytes | 0.81 / 1.60 | 4.73 / 6.82 | 5.58 / 8.77 |
+| Default and greedy coverage | 0.44 / 0.12 | 3.76 / 7.49 | 4.20 / 7.66 |
+| All four | 0 / 0 | 5.66 / 7.66 | 5.66 / 7.66 |
+
+The diversity rule lost less to pruning in both runs. Three timing rounds
+still selected poorly enough to lose to keeping the default, even with
+all four plans. The trial and evaluation rounds are disjoint, but short
+calls can be noisy and the best observed median itself favors noise.
+No change to the runtime's trial policy follows from this experiment.
+
+### After the CPU passes merged
+
+At 4b62956a, another 1,000 products (`--start 42200 --count 1000`) gave
+2,682 eligible plans, all correct, and two unavailable candidates. The
+native inputs matched 64d2a379, so the [#404 libraries](data/cpu-404.json)
+were reused with the merged Python sources. The
+[seven fixed products](data/cpu-sense-plans.jsonl) use `--sense --threads 4
+--repeats 7` with MRLANG_SHORT=1 and four OpenMP and MKL threads. They
+check the lattice, both lowered fold directions and the full-grid complex128
+reference before measuring. All twelve eligible plans passed. Only one
+was available for each plane adjoint. Both partial Fourier sizes offered
+a round or two lines, and the shifted fold-six case offered two different
+inner fold sequences. The test binary uses different build flags from
+the [direct CPU routes](cpu-boundaries.md). Compare alternatives within
+each test build only.
+
+### Residency evidence
+
+Replaying the [eight A40 observations](https://github.com/mcencini/mrlang/issues/412#issuecomment-8183606501)
+through the existing `fitted.h` on CPU yields one discrepancy. The block
+using 12,288 bytes and 64 registers per thread gets eight blocks per SM
+in the estimate and seven in the profile. A hypothetical additional
+1,024 bytes per block fits all eight rows. So would any whole-byte charge
+from 513 to 1,792. The test checks the endpoints and their neighbors.
+Keep the charge unknown pending a driver query, and keep measured
+residency distinct from the estimate. No new device measurement was made.
+
+### Which trial supplied a remembered choice (#412 S1)
+
+A measured pick gets a fresh `trial_id` after timing. The saved winner
+and the trace of the measurement carry the same ID. In
+`_composed.told(op, device)`, `origin.wisdom_key` locates the winner in
+the wisdom file and `origin.trial_id` identifies that measurement even
+when two trials overwrite the same key in one second. A cache hit reports
+the same origin but leaves `trial_ms` empty. The plan must still fit the
+current budget. A rejected cached plan does not supply the new origin.
+
+An older winner has a null trial ID. A formula or forced decision with
+no trial has a null origin. Archive the wisdom file with the trace to
+retain the original times. When auditing a new winner with
+`bench.schedule_trace.trace`, carry the ID in the evaluation identity.
+A different trial of the same case cannot supply the evaluation.
+
+### Which pass candidates reached the final comparison
+
+For a measured pass decision, `shortlist` is the input order to the timer.
+When there are more than four candidates, `preliminary_ms` holds the
+first timing of each candidate reached before the screen ended, including
+the repeat for brief calls. For a direct comparison it is empty.
+`finalists` lists the actual first-turn participants in comparison order.
+A deadline can stop either stage early. `trial_ms` retains its existing
+meaning. A finalist has its best final time there. A candidate that left
+after screening has only its preliminary time there. Use only `finalists`
+for the memory-aware choice and keep their order for ties.
+
+The saved pass entry carries both ordered lists and preliminary timings
+rounded to four decimal places in milliseconds. Use unrounded timings
+from the measured report for exact replay. Cache hits and forced choices
+leave these fields null. An older archive cannot supply missing fields.
+
+### Which kernels the selected plan ran (#412 S1)
+
+`told` reports the shortlist handed to the timer. The trial budget can
+expire before all of those plans run. A forced decision or a cache hit
+has no trial shortlist. The new winner's `origin.libraries` is the
+library identity already used to build the wisdom key.
+
+To inspect one development input in an otherwise idle process, use the
+same device and complex64 shape as the plan. Run correctness checks and
+timings separately. The observer makes an extra call on CUDA after the
+choice, with a contiguous copy of the input. It profiles the isolated
+plan, including any component kernels, without timing the public solver.
+
+```python
+from bench.schedule_kernel_records import observe
+from mrlang import _composed
+
+report = _composed.told(op, x.device, observe=observe(x))
+winner = next(c for c in report["candidates"] if c["name"] == report["selected"])
+kernels = winner.get("kernels")
+```
+
+Only this report gets the observations. For a different legal plan,
+force its name on a fresh operator before calling `told`. No observer
+means no profiling, tool invocations or extra launches. On CPU the
+CUDA fields are unknown.
+
+* Each launch carries the profiler's full kernel name, registers per
+  thread and shared bytes per block, when supplied. Repeated launches
+  stay separate. Use the specified device without concurrent workloads.
+* `compiled` identifies the library by SHA-256, architecture and full
+  symbol. `cuobjdump` reports static shared bytes independently. Do not
+  add them to the profiler's shared bytes. `stack_bytes` is the compiled
+  frame size per thread. An explicit zero is meaningful.
+* For PTX-only libraries the reader compiles just the matching units
+  offline with `ptxas` for the target architecture. The record labels
+  this source and version. The driver's JIT may allocate differently.
+  A register mismatch, ambiguous or missing symbol, missing tools or
+  absent stack counter leaves the frame unknown. No single library is
+  assumed for the separate kernels of the parts.
+* The optional toolkit test compiles a synthetic program on the host
+  and checks both embedded cubin and PTX-only inputs. It needs no GPU.
+  Run `python -m pytest bench/test_schedule_kernel_records.py` with
+  `cuobjdump`, `ptxas`, `fatbinary` and `c++filt` on PATH.

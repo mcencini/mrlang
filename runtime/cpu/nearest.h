@@ -1,5 +1,4 @@
-// NEAREST of ../cones.h on the CPU: the rows of a group side by side in the lanes, a voxel
-// after the other.
+// CPU NEAREST uses lanes for the rows of a group or for a group of voxels.
 
 #ifndef MRLANG_CPU_NEAREST_H
 #define MRLANG_CPU_NEAREST_H
@@ -18,26 +17,39 @@ template <class T> struct Wide {
 };
 template <class T> using Side = typename Wide<T>::type;
 
-/// |<d, s>|^2 of GROUP signals d with a voxel, whose real parts come first.
-template <bool TWO, bool PAIRED, class T>
+/// Squared correlations of GROUP vectors d with one vector s. Usually d
+/// holds dictionary rows. In a short exhaustive search d holds voxels and
+/// s is one dense row. Keep the order of the complex products either way.
+template <bool TWO, bool PAIRED, bool VOXELS = false, class T>
 MRLANG_HD void scores(const T *d, const T *s, int K, T *out) {
   using Lanes = Side<T>;
   constexpr int LANES = Wide<T>::LANES;
   constexpr int SIDE = GROUP / LANES < 4 ? GROUP / LANES : 4;
-  const T *const y = s + K, *const e = d + int64_t(K) * GROUP;
+  constexpr int STEP = VOXELS && TWO ? 2 : 1;
+  const T *const e = d + int64_t(K) * GROUP;
   for (int at = 0; at < GROUP; at += SIDE * LANES) {
     Lanes re[SIDE]{}, im[SIDE]{};
     for (int k = 0; k < K; ++k)
       for (int i = 0; i < SIDE; ++i) {
         Lanes a, b;
         std::memcpy(&a, d + k * GROUP + at + i * LANES, sizeof a);
-        re[i] += a * s[k];
-        if constexpr (PAIRED)
-          im[i] += a * y[k];
-        if constexpr (TWO) {
+        const T real = s[k * STEP];
+        re[i] += a * real;
+        if constexpr (TWO || (VOXELS && PAIRED))
           std::memcpy(&b, e + k * GROUP + at + i * LANES, sizeof b);
-          re[i] += b * y[k];
-          im[i] -= b * s[k];
+        if constexpr (PAIRED) {
+          if constexpr (VOXELS)
+            im[i] += b * real;
+          else
+            im[i] += a * s[K + k];
+        }
+        if constexpr (TWO) {
+          const T imag = s[VOXELS ? 2 * k + 1 : K + k];
+          re[i] += b * imag;
+          if constexpr (VOXELS)
+            im[i] -= a * imag;
+          else
+            im[i] -= b * real;
         }
       }
     for (int i = 0; i < SIDE; ++i) {
@@ -146,19 +158,74 @@ template <bool TWO, bool PAIRED, class T> struct Search {
     scores<TWO, PAIRED>(c.centres + panel * stride, s, c.K, near + panel * GROUP);
   }
 
-  /// The row for the voxel whose numbers are `apart` from each other; 0 for one that is
-  /// zero or no number.
-  int32_t operator()(const T *x, int64_t apart) {
+  template <bool INTERLEAVED = false>
+  void load(const T *x, int64_t apart) {
     const int numbers = (PAIRED ? 2 : 1) * c.K;
     T size = 0;
-    for (int k = 0; k < numbers; ++k)
-      s[k] = x[k * apart], size = std::max(size, std::fabs(s[k]));
+    for (int k = 0; k < numbers; ++k) {
+      const int i = INTERLEAVED ? (k < c.K ? 2 * k : 2 * (k - c.K) + 1) : k;
+      s[k] = x[i * apart];
+      size = std::max(size, std::fabs(s[k]));
+    }
     const T by = near_one(size);
     norm2 = 0;
     for (int k = 0; k < numbers; ++k)
       s[k] *= by, norm2 += s[k] * s[k];
-    if (!something(norm2))
+  }
+
+  /// Exhaustive search of one dense tile in original row order. Transpose
+  /// the traversal so each lane keeps its maximum across all dictionary
+  /// rows. The caller supplies contiguous voxels, complex pairs interleaved.
+  bool dense(const T *x, int count, int rows, int64_t *to, T *winning) {
+    using mrlang::Ints;
+    using mrlang::Lanes;
+    constexpr int N = GROUP / LANES;
+    T block[16 * GROUP]{};
+    const int numbers = c.K * (PAIRED ? 2 : 1);
+    if (numbers > 16)
+      return false;
+    for (int first = 0; first < count; first += GROUP) {
+      const int size = std::min(GROUP, count - first);
+      for (int i = 0; i < size; ++i) {
+        load<PAIRED>(x + (first + i) * numbers, 1);
+        if (!std::isfinite(norm2))
+          return false;
+        for (int k = 0; k < numbers; ++k)
+          block[k * GROUP + i] = s[k];
+      }
+      Lanes maxima[N]{};
+      Ints index[N]{};
+      for (int j = 0; j < rows; ++j) {
+        T v[GROUP];
+        const T *row = c.rows + j * c.n;
+        if (c.K == 4)
+          scores<TWO, PAIRED, true>(block, row, 4, v);
+        else
+          scores<TWO, PAIRED, true>(block, row, c.K, v);
+        for (int l = 0; l < N; ++l) {
+          const auto score = lanes(v + l * LANES);
+          const auto take = score > maxima[l];
+          index[l] = take ? Ints{} + j : index[l];
+          maxima[l] = take ? score : maxima[l];
+        }
+      }
+      for (int i = 0; i < size; ++i) {
+        to[first + i] = index[i / LANES][i % LANES];
+        if (winning)
+          winning[first + i] = maxima[i / LANES][i % LANES];
+      }
+    }
+    return true;
+  }
+
+  /// The row for the voxel whose numbers are `apart` from each other; 0 for one that is
+  /// zero or no number.
+  int32_t operator()(const T *x, int64_t apart) {
+    load(x, apart);
+    if (!something(norm2)) {
+      best = T(0);
       return 0;
+    }
     best = T(-1), place = 0;
     if (whole) {
       for (int64_t g = 0; g < c.groups; ++g)
@@ -197,10 +264,13 @@ template <class T> int64_t room_of(const Cones<T> &c) {
 /// The rows for `count` voxels side by side, whose numbers are `apart` from each other.
 template <bool TWO, bool PAIRED, class T>
 void nearest(const Cones<T> &c, bool whole, const T *x, float *to, int count, int64_t apart,
-             T *room) {
+             T *room, T *scores = nullptr) {
   Search<TWO, PAIRED, T> search(c, whole, room);
-  for (int i = 0; i < count; ++i)
+  for (int i = 0; i < count; ++i) {
     to[i] = float(search(x + i, apart));
+    if (scores)
+      scores[i] = search.best;
+  }
 }
 
 } // namespace mrlang_formula

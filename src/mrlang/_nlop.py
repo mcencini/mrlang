@@ -23,8 +23,33 @@ from collections.abc import Callable, Sequence
 import torch
 
 from ._autograd import Once, linear_map, live, tracked
-from ._linop import LinearOperator, _moved
+from ._linop import LinearOperator, Mix, RealPart, _moved
+from ._rounding import halves
 from ._torchop import TorchOp
+
+
+def written_over(J: LinearOperator | None, shape, dtype) -> torch.Tensor | None:
+    """The matrices of ``J``, an earlier derivative that a solver has no more use for,
+    to write the next one into: ``Mix(w) @ RealPart`` with ``w`` of ``shape`` and
+    ``dtype``, and maybe more behind it.  None where it is not that."""
+    if J is None or isinstance(J, TorchOp):
+        return None
+    f = J._factors()
+    if len(f) < 2 or type(f[0]) is not Mix or type(f[1]) is not RealPart:
+        return None
+    w = f[0].weights
+    return w if (tuple(w.shape), w.dtype) == (tuple(shape), dtype) else None
+
+
+def refreshed(J: LinearOperator, scale: torch.Tensor | None) -> LinearOperator:
+    """``J`` once other numbers are in the matrices of ``written_over``, with ``scale``
+    in its ``RealPart``.  What a solver has planned for it stays good: planning anew
+    took a third of a T1 fit's time, 16 of 50 ms a step."""
+    mix, real = J._factors()[:2]
+    if scale is not None:
+        real.scale.copy_(scale)
+    mix.weights[:0].zero_()  # what is derived from it sees that it changed
+    return J
 
 
 class NonlinearOperator:
@@ -58,6 +83,13 @@ class NonlinearOperator:
         """The same in a solver's loop, which has no more use for ``J``, an
         earlier derivative: it may be written over and returned."""
         return self._evaluate_and_linearize(x)
+
+    def _framed_linearization(self, x):
+        """Keep a model's amplitude factor separate when a coil step needs it."""
+        return self._solver_linearization(x, None)
+
+    def _solver_linearization(self, x: torch.Tensor, J: LinearOperator | None):
+        return self._approximate(x, J) if halves() else self._relinearize(x, J)
 
     def _approximate(self, x: torch.Tensor, J: LinearOperator | None):
         """``_relinearize`` for a solver's steps, where an operator may round
@@ -331,6 +363,13 @@ class _Chain(NonlinearOperator):
         J = None
         for s in self.stages:
             x, D = s._evaluate_and_linearize(x)
+            J = D if J is None else D @ J
+        return x, J
+
+    def _framed_linearization(self, x):
+        J = None
+        for s in self.stages:
+            x, D = s._framed_linearization(x)
             J = D if J is None else D @ J
         return x, J
 

@@ -19,7 +19,7 @@ from . import _fft, _packed
 from ._compile import (
     CPU_LEVELS,
     WAVELET_NAMES,
-    CompileError,
+    NotOneKernel,
     build_library,
     host_target,
     leveled,
@@ -33,6 +33,8 @@ _RUNTIMES: dict[str, ctypes.CDLL] = {}
 _CATALOGS: dict[tuple[str, bool], list[ctypes.CDLL]] = {}
 _JIT: dict[str, ctypes.CDLL] = {}
 _JIT_COMPILES = 0
+#: Forms that the compiler was asked for and has no kernel for.
+_SEVERAL_STEPS: set[str] = set()
 _LEVEL: str | None = None
 _SUFFIX = host_target().suffix
 # Load now, symbols visible to libraries loaded later (Windows has no flags).
@@ -466,6 +468,19 @@ def solver_library(kind: str, wide: bool = False) -> ctypes.CDLL | None:
                 ("layer", i64, [ptr]),
                 ("descent", i64, [ptr]),
                 ("lbfgs", i64, [ptr]),
+                (
+                    "least_squares",
+                    i64,
+                    [ptr, ptr, i64, i64, i64, i64, f64, f64, ctypes.c_int, ptr],
+                ),
+                (
+                    "least_squares_measure",
+                    i64,
+                    [ptr, ptr, i64, i64, f64, ctypes.c_int, ptr],
+                ),
+                ("least_squares_cg", i64, [ptr, i64, i64, i64, f64, f64]),
+                ("small_room", i64, [ptr, ctypes.c_int]),
+                ("small", i64, [ptr, ptr, ctypes.c_int, ptr]),
                 ("halve", None, [ptr, ptr, i64]),
                 ("unhalve", None, [ptr, ptr, i64]),
                 ("mix", i64, [ptr, ptr, ptr, f64]),
@@ -473,7 +488,7 @@ def solver_library(kind: str, wide: bool = False) -> ctypes.CDLL | None:
                 ("varpro_along", i64, [ptr, ctypes.c_int]),
                 ("adam", None, [ptr] * 5 + [i64, ctypes.c_int] + [f64] * 4 + [i64]),
             ):
-                if wide and name.startswith("varpro"):
+                if wide and name.startswith(("varpro", "small")):
                     continue
                 fn = getattr(lib, f"mrlang_{kind}_{name}")
                 fn.restype, fn.argtypes = result, args + where
@@ -638,7 +653,14 @@ def series_library(kind: str) -> ctypes.CDLL | None:
 
 def repeats_library(kind: str) -> ctypes.CDLL | None:
     """Balanced trains whose pulses repeat (runtime/repeats.h)."""
-    return _module("repeats", kind, [ctypes.c_void_p])
+    lib = _module("repeats", kind, [ctypes.c_void_p])
+    if kind == "cpu" and lib is not None and "profile_check" not in vars(lib):
+        check = getattr(lib, "mrlang_cpu_repeats_inputs", None)
+        if check is not None:
+            check.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int64] * 5
+            check.restype = ctypes.c_int32
+        lib.profile_check = check
+    return lib
 
 
 def similar_library(kind: str) -> ctypes.CDLL | None:
@@ -820,11 +842,11 @@ def kernel(
     name = symbol(text, even)
     known = _libraries(kind, double)
     fn = next((f for c in known if (f := getattr(c, name, None))), None)
-    if fn is None and jit_enabled():
+    if fn is None and jit_enabled() and name not in _SEVERAL_STEPS:
         try:
             fn = _jit(text, even, kind)
-        except CompileError:
-            raise
+        except NotOneKernel:  # as without the compiler: runs of its factors, or passes
+            _SEVERAL_STEPS.add(name)
     if fn is not None:
         fn.restype = None
     if not double and kind == "cuda" and "mri.dwt" in text and "mri.fft" not in text:
@@ -884,9 +906,9 @@ def has_kernel(op, device) -> tuple[bool, bool]:
     return plain, line_kernel(op, device)
 
 
-def line_kernel(op, device) -> bool:
-    """Whether ``op`` as a whole, up to a number, was compiled to a
-    generated line kernel."""
+def compiled(op, device) -> bool:
+    """Whether ``op`` as a whole, up to a number, was compiled to a generated line
+    kernel."""
     from ._algebra import _unscaled
     from ._linop import form
 
@@ -895,6 +917,26 @@ def line_kernel(op, device) -> bool:
         return False
     _, op = _unscaled(op)  # a step of its own
     return hasattr(lib, symbol(form(op, device=device, defer_phases=True)[0], True))
+
+
+def line_kernel(op, device) -> bool:
+    """Whether ``op`` as a whole, up to a number, runs in lines: as a generated kernel,
+    or on a processor as passes, which are put together for any product with a
+    transform."""
+    from . import _composed
+    from ._algebra import _unscaled
+    from ._linop import FFT, _Adjoint
+
+    if compiled(op, device):
+        return True
+    if device.type != "cpu" or cpu_lines() is None:
+        return False
+    _, op = _unscaled(op)
+    if not any(
+        isinstance(f.op if isinstance(f, _Adjoint) else f, FFT) for f in op._factors()
+    ):
+        return False
+    return isinstance(_composed.composed(op, device), _composed.Composed)
 
 
 def spokes(text: str):
@@ -1194,25 +1236,15 @@ def host_settings():
     return tune if tune is not None and tune(9, 0) >= 0 else None
 
 
-def lines_wait(event) -> None:
-    """The next line kernel waits for this event (a torch.cuda.Event) just
-    before its first middle pass."""
-    for lib in line_libraries():
-        lib.mrlang_lines_middle_waits(ctypes.c_void_p(event.cuda_event))
-
-
-def lines_mark() -> None:
-    """The next line kernel records an event behind its last middle pass."""
-    for lib in line_libraries():
-        lib.mrlang_lines_middle_marks()
-
-
-def lines_marked(stream=None) -> bool:
-    """Has ``stream`` (a torch.cuda.Stream) wait for the event the last line
-    kernel recorded, and says whether there was one; clears what was asked
-    of a kernel that did not run."""
-    handle = None if stream is None else ctypes.c_void_p(stream.cuda_stream)
-    return any([lib.mrlang_lines_marked_wait(handle) for lib in line_libraries()])
+def lines_between() -> tuple[int, ...]:
+    """What the line kernels can do between their passes, as addresses for ``Between``
+    (runtime/python/walk.h): wait for an event just before the first middle pass, record
+    one behind the last, and have a stream wait for that."""
+    names = "middle_waits", "middle_marks", "marked_wait"
+    libs = line_libraries()
+    return tuple(
+        _address(getattr(lib, f"mrlang_lines_{n}")) for lib in libs for n in names
+    )
 
 
 def _release_volumes(device=None) -> int:
@@ -1385,6 +1417,8 @@ def tune_lines(**settings: int) -> dict[str, int]:
 
 #: What the next line kernel does beside the product, or None.
 _ENDS_ASKED = None
+#: Its address, or 0: what the extension reads (runtime/python/call.cpp).
+_ENDS_AT = ctypes.c_int64(0)
 
 
 @contextlib.contextmanager
@@ -1398,10 +1432,12 @@ def lines_ends(ends):
         yield
         return
     ran, _ENDS_ASKED = LINE_CALLS["fused"], ends
+    _ENDS_AT.value = ctypes.addressof(ends)
     try:
         yield
     finally:
         _ENDS_ASKED = None
+        _ENDS_AT.value = 0
     if ends.done and LINE_CALLS["fused"] != ran + 1:
         raise RuntimeError("more than one kernel ran where a solver's sum was taken")
 
@@ -1463,6 +1499,34 @@ def _address(fn) -> int | None:
     return None if fn is None else ctypes.cast(fn, ctypes.c_void_p).value
 
 
+def _lines_of(found, heard=None, plain=None, prepare=None) -> _Lines:
+    """What the loops in C++ start, given ``found``, functions and their libraries."""
+    ways = (_Way * len(found))()
+    for way, (lib, fused) in zip(ways, found, strict=True):
+        way.fn = _address(fused)
+        for entry in ("stream", "ends", "tune"):
+            setattr(way, entry, _address(getattr(lib, f"mrlang_lines_{entry}")))
+        way.news = None if heard is None else _address(lib.mrlang_lines_news)
+    others = line_libraries()
+    forget = (ctypes.c_void_p * len(others))(
+        *(_address(lib.mrlang_lines_forget) for lib in others)
+    )
+    other = getattr(plain, "lines", None)
+    return _Lines(
+        ways,
+        len(ways),
+        forget,
+        len(others),
+        _address(plain) if other is None else None,
+        None if other is None else ctypes.addressof(other),
+        prepare and _address(prepare[0]),
+        prepare[1] if prepare else 0,
+        _give_back,
+        heard or _HEARD(),
+        LINE_CALLS.ran,
+    )
+
+
 def _line_kernel(text: str, plain, libraries=None, prepare=None):
     """The fused line-transform kernel of a form, where the compiler wrote
     one: it takes the arguments of the plain kernel and answers 1 when a
@@ -1493,30 +1557,7 @@ def _line_kernel(text: str, plain, libraries=None, prepare=None):
         device = torch.device("cuda", torch.cuda.current_device())
         _choices.hear(found[way][0], device, said, launch, what[:8], us[:2])
 
-    ways = (_Way * len(found))()
-    for way, (lib, fused) in zip(ways, found, strict=True):
-        way.fn = _address(fused)
-        for entry in ("stream", "ends", "tune"):
-            setattr(way, entry, _address(getattr(lib, f"mrlang_lines_{entry}")))
-        way.news = _address(lib.mrlang_lines_news)
-    others = line_libraries()
-    forget = (ctypes.c_void_p * len(others))(
-        *(_address(lib.mrlang_lines_forget) for lib in others)
-    )
-    other = getattr(plain, "lines", None)
-    lines = _Lines(
-        ways,
-        len(ways),
-        forget,
-        len(others),
-        _address(plain) if other is None else None,
-        None if other is None else ctypes.addressof(other),
-        prepare and _address(prepare[0]),
-        prepare[1] if prepare else 0,
-        _give_back,
-        heard,
-        LINE_CALLS.ran,
-    )
+    lines = _lines_of(found, heard, plain, prepare)
     at = ctypes.byref(lines)
 
     def words(args):

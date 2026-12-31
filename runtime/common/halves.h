@@ -7,7 +7,8 @@
 // array's own, so that its range is spent on the values that occur; what is
 // below the smallest normal one is zero.  They are converted with integer
 // operations, which compilers turn into vector code at every level: GCC 12 to 13
-// make one scalar conversion an entry of _Float16.
+// make one scalar conversion an entry of _Float16.  An NVIDIA card has
+// instructions for them, which keep numbers below the smallest normal one too.
 
 #ifndef MRLANG_COMMON_HALVES_H
 #define MRLANG_COMMON_HALVES_H
@@ -19,11 +20,37 @@
 
 namespace mrlang_solvers {
 
-struct Half {
+struct alignas(4) Half {
   uint16_t x, y;
 };
 
+#if defined(__CUDA_ARCH__) && !defined(MRLANG_CARD_ON_HOST)
+#define MRLANG_CARDS_HALVES
+#endif
+
+/// Both numbers in one access to memory, which a card's compiler does not make of two.
+MRLANG_HD Half fetched(const Half *p) {
+#ifdef MRLANG_CARDS_HALVES
+  const uint32_t both = *reinterpret_cast<const uint32_t *>(p);
+  return {uint16_t(both), uint16_t(both >> 16)};
+#else
+  return *p;
+#endif
+}
+MRLANG_HD void stored(Half *p, Half h) {
+#ifdef MRLANG_CARDS_HALVES
+  *reinterpret_cast<uint32_t *>(p) = uint32_t(h.x) | uint32_t(h.y) << 16;
+#else
+  *p = h;
+#endif
+}
+
 MRLANG_HD float widen(uint16_t h) {
+#ifdef MRLANG_CARDS_HALVES
+  float wide;
+  asm("cvt.f32.f16 %0, %1;" : "=f"(wide) : "h"(h));
+  return wide;
+#endif
   const uint32_t bits = (uint32_t(h) & 0x7fff) << 13;
   float f;
   memcpy(&f, &bits, 4);
@@ -37,6 +64,11 @@ MRLANG_HD float widen(uint16_t h) {
 
 /// The nearest half, the largest one for all that is larger still.
 MRLANG_HD uint16_t narrow(float f) {
+#ifdef MRLANG_CARDS_HALVES
+  uint16_t h;
+  asm("cvt.f16.f32.rn %0, %1;" : "=h"(h) : "f"(fminf(fmaxf(f, -65504.0f), 65504.0f)));
+  return h;
+#endif
   uint32_t bits;
   memcpy(&bits, &f, 4);
   const uint32_t sign = (bits >> 16) & 0x8000;
@@ -50,22 +82,29 @@ MRLANG_HD uint16_t narrow(float f) {
 
 /// How a pass reads and writes an array: as it is, or in halves of a unit.
 struct Whole {
+  using Held = cx; // an entry as it lies in memory
   cx *p;
   MRLANG_HD cx operator[](int64_t i) const { return p[i]; }
+  MRLANG_HD Held held(cx a) const { return a; }
+  MRLANG_HD cx read(Held a) const { return a; }
+  MRLANG_HD void keep(int64_t i, Held a) const { p[i] = a; }
   MRLANG_HD void put(int64_t i, cx a) const { p[i] = a; }
   MRLANG_HD Whole operator+(int64_t n) const { return {p + n}; }
 };
 
 struct Halved {
+  using Held = Half;
   Half *p;
   float unit, per; // per = 1 / unit
   MRLANG_HD cx operator[](int64_t i) const {
-    const Half h = p[i];
+    return read(fetched(p + i));
+  }
+  MRLANG_HD cx read(Held h) const {
     return {real(unit * widen(h.x)), real(unit * widen(h.y))};
   }
-  MRLANG_HD void put(int64_t i, cx a) const {
-    p[i] = {narrow(per * float(a.x)), narrow(per * float(a.y))};
-  }
+  MRLANG_HD Held held(cx a) const { return {narrow(per * float(a.x)), narrow(per * float(a.y))}; }
+  MRLANG_HD void keep(int64_t i, Held a) const { stored(p + i, a); }
+  MRLANG_HD void put(int64_t i, cx a) const { keep(i, held(a)); }
   MRLANG_HD Halved operator+(int64_t n) const { return {p + n, unit, per}; }
 };
 
@@ -101,7 +140,7 @@ struct Packed {
     p = all.p, units = all.units;
   }
   MRLANG_HD cx operator[](int64_t i) const {
-    const Half h = p[first + i];
+    const Half h = fetched(p + first + i);
     const float unit = units[(first + i) / Stored::RUN];
     return {real(unit * widen(h.x)), real(unit * widen(h.y))};
   }

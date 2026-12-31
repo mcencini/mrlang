@@ -97,6 +97,98 @@ def test_values_density_and_gradient_are_those_of_the_sums(
     assert (back - exact.grad).norm() < 3e-4 * exact.grad.norm()
 
 
+@pytest.mark.parametrize("output", [0, 1], ids=["values", "scale"])
+@pytest.mark.parametrize(
+    "turning, paired", [(False, False), (False, True), (True, True)]
+)
+def test_second_derivative_includes_the_mapping(output, turning, paired):
+    s, wanted, b = draws(500, 5, turning)
+    train = tools.PERK(s, wanted, b, features=70, noise=0.01, ridge=1e-3)
+    kind = torch.complex64 if paired else torch.float32
+    x = s[:12].to(kind)
+    gen = torch.Generator().manual_seed(294)
+    x = x + 0.02 * torch.randn(x.shape, dtype=kind, generator=gen)
+    d = torch.randn(x.shape, dtype=kind, generator=gen)
+    known = b[:12].float()
+
+    def gradient(at, record, reference=False):
+        at = at.detach().requires_grad_()
+        if reference:
+            y = plain(train, at, known.double()[None])[output]
+        else:
+            image = at.view(3, 4, 5).movedim(-1, 1)
+            y = train(image, axis=1, known=known.view(3, 4))[output]
+        # The direct path through x can hide a missing derivative of the map.
+        loss = (at.abs().square().sum() + y.abs().square().sum()) / 2
+        (g,) = torch.autograd.grad(loss, at, create_graph=record)
+        if not record:
+            return g
+        (h,) = torch.autograd.grad(g, at, d.to(at))
+        return g.detach(), h
+
+    g, h = gradient(x, True)
+    full = x.to(torch.complex128 if paired else torch.float64)
+    first, second = gradient(full, True, reference=True)
+    assert (g - first).norm() < 3e-4 * first.norm()
+    assert (h - second).norm() < 3e-4 * second.norm()
+
+    # Difference the ordinary native gradient, which does not record the equation.
+    errors = []
+    for step in (1e-3, 3e-4, 1e-4):
+        plus, minus = (gradient(x + a * d, False) for a in (step, -step))
+        errors.append(((plus - minus) / (2 * step) - h).norm() / h.norm())
+    assert max(errors) < 0.01
+
+
+def test_second_derivative_follows_the_air_branch():
+    s, wanted, _ = draws(500, 5, True)
+    train = tools.PERK(s, wanted, features=70)
+    x = torch.zeros(5, dtype=torch.complex64, requires_grad=True)
+    values, scale = train(x)
+    (g,) = torch.autograd.grad(values.sum() + scale.real, x, create_graph=True)
+    (h,) = torch.autograd.grad(g.real.sum(), x)
+    torch.testing.assert_close(g, torch.zeros_like(g))
+    torch.testing.assert_close(h, torch.zeros_like(h))
+
+
+def test_forward_mode_is_still_refused():
+    s, wanted, _ = draws(500, 5, False)
+    train = tools.PERK(s, wanted, features=70)
+    with torch.autograd.forward_ad.dual_level():
+        x = torch.autograd.forward_ad.make_dual(s[0].float(), s[1].float())
+        with pytest.raises(NotImplementedError):
+            train(x)
+
+
+@pytest.mark.parametrize("kind", [torch.float32, torch.complex64])
+def test_mapping_precision_does_not_follow_pytorchs_default(device, kind):
+    s, wanted, b = draws(300, 5, kind.is_complex)
+    # Keep the trained model fixed, not the dtype of the training draws.
+    train = tools.PERK(s, wanted, b, features=20, noise=0.01)
+    image = s[:30].mT.to(device, kind)
+    known = b[:30].to(device, torch.float32)
+
+    def mapped():
+        x = image.clone().requires_grad_()
+        found = train(x, known=known)
+        loss = found.values.square().sum() + found.scale.abs().square().sum()
+        (back,) = torch.autograd.grad(loss, x)
+        return found.values, found.scale, back
+
+    want = mapped()
+    default = torch.get_default_dtype()
+    try:
+        for dtype in (torch.float32, torch.float64, torch.float16):
+            torch.set_default_dtype(dtype)
+            got = mapped()
+            assert got[0].dtype == torch.float32
+            assert got[1].dtype == got[2].dtype == kind
+            for x, y in zip(got, want, strict=True):
+                assert torch.equal(x, y)
+    finally:
+        torch.set_default_dtype(default)
+
+
 def test_scaling_and_turning_an_image_leaves_its_values(device):
     s, wanted, _ = draws(3000, 8, True)
     train = tools.PERK(s, wanted, noise=0.005)

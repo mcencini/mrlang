@@ -439,6 +439,25 @@ The compiler writes the whole gridded product of a volume (`mri.grid`, `emitGrid
 filling and the transform. Only the spreading and the reading off of the samples are called.
 The transforms by hand that did this before are gone.
 
+With a basis or a sum over time segments, maps may vary by
+coefficient. The same generated pass takes a shared bank of shape
+`(coils, 1, z, y, x)` or a bank of shape `(coils, coefficients, z, y, x)`.
+Only in this gridded product is the singleton coefficient extent declared
+dynamic. The compiler checks the leading extents before the first sample
+call and uses the actual strides to select the bank. This includes BF16
+pairs, whose strides count real components. A shared bank stays compact
+and a normal product passes the same tensor once.
+
+The [CPU checks](../../src/tests/test_gridded.py) use the existing 42
+gridded forms for both layouts. They check admission without a device,
+exercise generated forward, adjoint and normal products against direct
+complex128 Fourier sums, and reject a bank reporting two coefficients
+when three are required. The BF16 reference rounds the input maps before
+the sum. This tests indexing and arithmetic separately from the choice
+of storage precision. Device timings for the separate catalogue entries
+in [#186](https://github.com/mcencini/mrlang/pull/186) do not measure
+this shared form.
+
 The volume-only map synthesis in these passes requires three spatial axes.
 A 2-D encoding with coil kernels is left to the existing native transform
 and coil-slab path, before any maps are copied or synthesized for this

@@ -12,6 +12,7 @@
 #include "mrlang/Dialect/MRI/MRIDialect.h"
 #include "mrlang/Dialect/MRI/MRIOps.h"
 #include "mrlang/Dialect/MRI/Rules.h"
+#include "mrlang/Dialect/MRI/Slab.h"
 
 #include "mlir/IR/Builders.h"
 
@@ -1517,7 +1518,8 @@ struct SideBySide : OpRewritePattern<BatchOp> {
                  repeats = op.getRepeat() && p + 1 == each.size();
       all.push_back(rewriter.create<EachOp>(each[p].front().getLoc(),
                                             each[p].front().getType(), each[p],
-                                            /*along=*/ValueRange(), repeats, sums));
+                                            /*along=*/ValueRange(), repeats, sums,
+                                            DenseI64ArrayAttr()));
     }
     rewriter.replaceOpWithNewOp<ComposeOp>(op, op.getType(), all);
     return success();
@@ -1535,7 +1537,8 @@ struct SumIntoSamples : RunRule {
                         SmallVectorImpl<Value> &out) const override {
     auto sum = run[0].getDefiningOp<EachOp>();
     auto each = run[1].getDefiningOp<EachOp>();
-    if (!sum || !each || !sum.getSum() || !sum.getAlong().empty() ||
+    if (!sum || !each || sum.getSlab() || each.getSlab() ||
+        !sum.getSum() || !sum.getAlong().empty() ||
         !diagonal(sum.getOf().front()) || each.getSum() || each.getRepeat() ||
         each.getOf().size() != 1)
       return failure();
@@ -1543,7 +1546,8 @@ struct SumIntoSamples : RunRule {
       if (basis.getPacked() || basis.getOver())
         return failure();
       out.push_back(b.create<EachOp>(each.getLoc(), each.getType(), each.getOf(),
-                                     sum.getOf(), /*repeat=*/false, /*sum=*/true));
+                                     sum.getOf(), /*repeat=*/false, /*sum=*/true,
+                                     DenseI64ArrayAttr()));
       return success();
     }
     auto nufft = each.getOf().front().getDefiningOp<NufftOp>();
@@ -1553,6 +1557,44 @@ struct SumIntoSamples : RunRule {
         nufft.getLoc(), nufft.getType(), nufft.getSamples(), nufft.getSizes(),
         sum.getOf(), nufft.getAxes(), nufft.getParity(), nufft.getPeriodic(),
         nufft.getBasis(), nufft.getCentered()));
+    return success();
+  }
+};
+
+/// Keep the prefix and suffix outside the loop. The operands and types
+/// remain in product order, the restriction range is in application order.
+struct IntoSlabs : OpRewritePattern<ComposeOp> {
+  using OpRewritePattern::OpRewritePattern;
+  LogicalResult matchAndRewrite(ComposeOp op,
+                                PatternRewriter &b) const override {
+    auto factors = op.getFactors();
+    std::vector<mrlang::slabs::Factor> order;
+    for (Value v : llvm::reverse(factors))
+      if (!slabFactor(v, order.emplace_back()))
+        return failure();
+    auto cut = mrlang::slabs::find(order);
+    if (!cut || !mrlang::slabs::admitted(order, cut->begin, cut->end, cut->first,
+                                         cut->last, cut->count, cut->sliced,
+                                         cut->summed))
+      return failure();
+
+    unsigned post = factors.size() - cut->end;
+    auto body = factors.slice(post, cut->end - cut->begin);
+    auto type = LinopType::get(
+        b.getContext(), cast<LinopType>(body.back().getType()).getDomain(),
+        cast<LinopType>(body.front().getType()).getCodomain());
+    auto range = b.getDenseI64ArrayAttr(
+        {cut->count, cut->first - cut->begin, cut->last - cut->begin});
+    Value loop = b.create<EachOp>(op.getLoc(), type, body, ValueRange(),
+                                  !cut->sliced, cut->summed, range);
+    if (!post && !cut->begin) {
+      b.replaceOp(op, loop);
+    } else {
+      SmallVector<Value> result(factors.take_front(post));
+      result.push_back(loop);
+      llvm::append_range(result, factors.take_back(cut->begin));
+      b.replaceOpWithNewOp<ComposeOp>(op, result);
+    }
     return success();
   }
 };
@@ -1587,4 +1629,8 @@ void mrlang::mri::populatePlaceRules(RewritePatternSet &patterns) {
 
 void mrlang::mri::populateItemRules(RewritePatternSet &patterns) {
   patterns.add<ProductIntoItems>(patterns.getContext());
+}
+
+void mrlang::mri::populateSlabRules(RewritePatternSet &patterns) {
+  patterns.add<IntoSlabs>(patterns.getContext());
 }

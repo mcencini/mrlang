@@ -7,6 +7,8 @@
 //===----------------------------------------------------------------------===//
 
 #include "Arithmetic.h"
+#include "StencilAccess.h"
+#include "mrlang/Dialect/MRI/LocalStencil.h"
 #include "mrlang/Dialect/MRI/MRIDialect.h"
 #include "mrlang/Dialect/MRI/MRIOps.h"
 #include "mrlang/Dialect/MRI/Passes.h"
@@ -18,6 +20,7 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Math/IR/Math.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Dialect/Utils/StructuredOpsUtils.h"
 #include "mlir/Pass/PassRegistry.h"
@@ -46,12 +49,6 @@ struct Data {
   explicit operator bool() const { return static_cast<bool>(value); }
 };
 
-Type realTypeOf(Type elem) {
-  if (auto c = dyn_cast<ComplexType>(elem))
-    return c.getElementType();
-  return elem;
-}
-
 /// Replace sizes that are only known at run time by the static ones `type`
 /// declares, where it declares any.
 void refine(OpBuilder &b, SmallVectorImpl<OpFoldResult> &sizes,
@@ -59,77 +56,6 @@ void refine(OpBuilder &b, SmallVectorImpl<OpFoldResult> &sizes,
   for (auto [size, dim] : llvm::zip(sizes, type.getShape()))
     if (!ShapedType::isDynamic(dim))
       size = b.getIndexAttr(dim);
-}
-
-/// `w * v`, or `conj(w) * v`, for a real or complex `w` and `v` of type
-/// `elem`.  Complex products are spelled out on real and imaginary parts:
-/// the stock lowering of complex.mul emits C99 NaN-recovery code.
-/// A stored real value in the type that is computed with.  bf16 is the top
-/// half of an f32, so it is widened by a shift, which needs no conversion
-/// instruction or library call on any target.
-Value widen(OpBuilder &b, Location l, Value w, Type real) {
-  if (w.getType() == real)
-    return w;
-  auto from = cast<FloatType>(w.getType());
-  auto to = cast<FloatType>(real);
-  if (from.isBF16() && to.getWidth() >= 32) {
-    Value bits = b.create<arith::BitcastOp>(l, b.getI16Type(), w);
-    Value wide = b.create<arith::ExtUIOp>(l, b.getI32Type(), bits);
-    Value sixteen = b.create<arith::ConstantOp>(l, b.getI32IntegerAttr(16));
-    w = b.create<arith::BitcastOp>(l, b.getF32Type(),
-                                   b.create<arith::ShLIOp>(l, wide, sixteen));
-    from = cast<FloatType>(w.getType());
-    if (from == to)
-      return w;
-  }
-  if (from.getWidth() > to.getWidth())
-    return b.create<arith::TruncFOp>(l, real, w);
-  return b.create<arith::ExtFOp>(l, real, w);
-}
-
-/// w * v (or conj(w) * v).  `w` is complex, or real; `wim`, when given, is
-/// the imaginary part of weights stored as pairs of reals (`w` the real one).
-Value emitProduct(OpBuilder &b, Location l, Value w, Value v, Type elem,
-                  bool conjugate, Value wim = {}) {
-  if (!isa<ComplexType>(elem))
-    return b.create<arith::MulFOp>(l, widen(b, l, w, elem), v);
-  Type real = cast<ComplexType>(elem).getElementType();
-  Value vr = b.create<complex::ReOp>(l, v);
-  Value vi = b.create<complex::ImOp>(l, v);
-  Value re, im;
-  if (!isa<ComplexType>(w.getType()) && !wim) {
-    w = widen(b, l, w, real);
-    re = b.create<arith::MulFOp>(l, w, vr);
-    im = b.create<arith::MulFOp>(l, w, vi);
-  } else {
-    Value wr = widen(b, l, wim ? w : Value(b.create<complex::ReOp>(l, w)), real);
-    Value wi = widen(b, l, wim ? wim : Value(b.create<complex::ImOp>(l, w)), real);
-    if (conjugate)
-      wi = b.create<arith::NegFOp>(l, wi);
-    re = b.create<arith::SubFOp>(l, b.create<arith::MulFOp>(l, wr, vr),
-                                 b.create<arith::MulFOp>(l, wi, vi));
-    im = b.create<arith::AddFOp>(l, b.create<arith::MulFOp>(l, wr, vi),
-                                 b.create<arith::MulFOp>(l, wi, vr));
-  }
-  return b.create<complex::CreateOp>(l, elem, re, im);
-}
-
-Value emitSum(OpBuilder &b, Location l, Value x, Value y, Type elem) {
-  if (!isa<ComplexType>(elem))
-    return b.create<arith::AddFOp>(l, x, y);
-  Value re = b.create<arith::AddFOp>(l, b.create<complex::ReOp>(l, x),
-                                     b.create<complex::ReOp>(l, y));
-  Value im = b.create<arith::AddFOp>(l, b.create<complex::ImOp>(l, x),
-                                     b.create<complex::ImOp>(l, y));
-  return b.create<complex::CreateOp>(l, elem, re, im);
-}
-
-Value emitZero(OpBuilder &b, Location l, Type elem) {
-  Type real = realTypeOf(elem);
-  Value zero = b.create<arith::ConstantOp>(l, b.getFloatAttr(real, 0.0));
-  if (!isa<ComplexType>(elem))
-    return zero;
-  return b.create<complex::CreateOp>(l, elem, zero, zero);
 }
 
 /// Whether `v` is what emitZero gives.
@@ -1126,6 +1052,370 @@ Data emitDwt(OpBuilder &b, Location loc, DwtOp op, Data x, bool adjoint) {
   return Data(generic.getResult(0), sizes);
 }
 
+/// Only execute a routed term for its destination channel or slot.
+Value forChannel(OpBuilder &b, Location l, Value channel, int64_t destination,
+                 Value base, function_ref<Value(OpBuilder &, Location)> add) {
+  if (!channel)
+    return add(b, l);
+  Value match = b.create<arith::CmpIOp>(
+      l, arith::CmpIPredicate::eq, channel,
+      b.create<arith::ConstantIndexOp>(l, destination));
+  return b.create<scf::IfOp>(
+              l, match,
+              [&](OpBuilder &nb, Location nl) {
+                nb.create<scf::YieldOp>(nl, add(nb, nl));
+              },
+              [&](OpBuilder &nb, Location nl) {
+                nb.create<scf::YieldOp>(nl, base);
+              })
+      .getResult(0);
+}
+
+/// Half-open preimage of a single clamped coordinate i. The reversed
+/// displacement d gives an ordinary singleton or empty interval. At the
+/// endpoint that was clamped, extend it to include every aliased source.
+std::pair<Value, Value> clampPreimage(OpBuilder &b, Location l, Value i,
+                                      int64_t n, int64_t d) {
+  auto index = [&](int64_t v) { return b.create<arith::ConstantIndexOp>(l, v); };
+  Value shifted = b.create<arith::AddIOp>(l, i, index(d));
+  Value inside = b.create<arith::CmpIOp>(l, arith::CmpIPredicate::ult,
+                                         shifted, index(n));
+  Value first = b.create<arith::SelectOp>(l, inside, shifted, index(d > 0 ? n : 0));
+  Value next = b.create<arith::AddIOp>(l, shifted, index(1));
+  Value end = b.create<arith::SelectOp>(l, inside, next, first);
+  Value edge = b.create<arith::CmpIOp>(l, arith::CmpIPredicate::eq, i,
+                                       index(d > 0 ? 0 : n - 1));
+  if (d > 0)
+    first = b.create<arith::SelectOp>(l, edge, index(0), first);
+  else
+    end = b.create<arith::SelectOp>(l, edge, index(n), end);
+  return {first, end};
+}
+
+/// Adjoint by the coefficients. Keep one parallel dimension per term,
+/// reducing the grid dimensions only for spatially shared coefficients.
+Data emitStencilWeights(OpBuilder &b, Location loc, StencilOp op, Data y) {
+  auto grid = op.getType().getCodomain();
+  auto weights = op.getType().getDomain();
+  Type elem = weights.getElementType();
+  unsigned rank = grid.getRank(), full = rank + 1;
+  bool shared = weights.getRank() == 1;
+  SmallVector<OpFoldResult> sizes;
+  for (int64_t n : weights.getShape())
+    sizes.push_back(b.getIndexAttr(n));
+  Value init = b.create<tensor::EmptyOp>(loc, sizes, elem);
+  SmallVector<utils::IteratorType> iterators(full, utils::IteratorType::parallel);
+  auto output = b.getMultiDimIdentityMap(full);
+  if (shared) {
+    init = b.create<linalg::FillOp>(loc, emitZero(b, loc, elem), init).getResult(0);
+    std::fill(iterators.begin() + 1, iterators.end(), utils::IteratorType::reduction);
+    output = AffineMap::get(full, 0, b.getAffineDimExpr(0));
+  }
+  auto input = AffineMap::getMinorIdentityMap(full, rank, b.getContext());
+  auto generic = b.create<linalg::GenericOp>(
+      loc, TypeRange{init.getType()}, ValueRange{y.value}, ValueRange{init},
+      ArrayRef<AffineMap>{input, output}, iterators,
+      [&](OpBuilder &nb, Location l, ValueRange args) {
+        Value t = nb.create<linalg::IndexOp>(l, 0);
+        SmallVector<Value> from;
+        Value valid;
+        for (unsigned a = 0; a < rank; ++a) {
+          // The displacement depends only on the outer term loop.
+          Value step;
+          for (int64_t k = 0; k < weights.getDimSize(0); ++k) {
+            int64_t d = stencilStep(op, op.getOffsets()[k * rank + a], a,
+                                    stencil::Direction::Forward);
+            Value v = nb.create<arith::ConstantIndexOp>(l, d);
+            if (k) {
+              Value match = nb.create<arith::CmpIOp>(
+                  l, arith::CmpIPredicate::eq, t,
+                  nb.create<arith::ConstantIndexOp>(l, k));
+              v = nb.create<arith::SelectOp>(l, match, v, step);
+            }
+            step = v;
+          }
+          Value i = nb.create<linalg::IndexOp>(l, a + 1);
+          from.push_back(offsetIndex(nb, l, i, grid.getDimSize(a), step,
+                                     stencilBoundary(op, a), valid));
+        }
+        Value v = nb.create<tensor::ExtractOp>(l, op.getGiven(), from);
+        Value term = emitProduct(nb, l, v, args[0], grid.getElementType(), true);
+        if (elem != grid.getElementType())
+          term = nb.create<complex::ReOp>(l, term);
+        // The sum comes last and alone, so that it can be split (DevicePasses.cpp).
+        if (valid)
+          term = nb.create<arith::SelectOp>(l, valid, term, emitZero(nb, l, elem));
+        if (shared)
+          term = emitSum(nb, l, args[1], term, elem);
+        nb.create<linalg::YieldOp>(l, term);
+      });
+  return Data(generic.getResult(0), sizes);
+}
+
+/// Sample a factor at the original output point, including
+/// inside every clamped preimage of a field adjoint. Any read can
+/// suppress the whole term at a zero boundary.
+Value stencilFactor(OpBuilder &b, Location l, StencilOp op, size_t j,
+                    size_t t, int64_t channel, ValueRange point, Value &valid) {
+  bool routed = op.getRoutes().has_value();
+  if (auto channels = op.getFactorChannels()) {
+    size_t terms = op.getOffsets().size() / point.size();
+    channel = (*channels)[j * terms + t];
+    // An omitted factor contributes one, with no validity test or read.
+    if (channel == -1)
+      return {};
+  }
+  size_t start = j * op.getOffsets().size() + t * point.size();
+  auto offset = op.getFactorOffsets()->slice(start, point.size());
+  SmallVector<Value> from;
+  if (routed)
+    from.push_back(b.create<arith::ConstantIndexOp>(l, channel));
+  for (unsigned a = 0; a < point.size(); ++a) {
+    auto d = stencilStep(op, offset[a], a, stencil::Direction::Forward);
+    Value step = b.create<arith::ConstantIndexOp>(l, d);
+    Value anchor = stencilAnchor(b, l, op, a, point[a]);
+    from.push_back(offsetIndex(b, l, anchor, stencilExtent(op, a), step,
+                               stencilBoundary(op, a), valid));
+  }
+  return b.create<tensor::ExtractOp>(l, op.getFactor()[j], from);
+}
+
+/// Set on a stencil for a card: its sums over the grid are taken as passes of their
+/// own (SplitReductionsPass), not in the loops of one thread.
+constexpr StringLiteral SPLIT = "split_sums";
+
+/// Each destination owns one slot, or one (slot, point) for varying
+/// weights. Accumulate every term using it, with no channel scatters.
+/// Shared weights sum over the grid: in loops of their own, with the sum in a
+/// register, or as reductions of the pass where a card is to split them.
+Data emitTermWeights(OpBuilder &b, Location loc, StencilOp op, Data y) {
+  auto grid = op.getType().getCodomain();
+  auto weights = op.getType().getDomain();
+  Type elem = weights.getElementType();
+  bool routed = op.getRoutes().has_value();
+  unsigned rank = grid.getRank() - routed;
+  bool shared = weights.getRank() == 1, split = shared && op->hasAttr(SPLIT);
+  SmallVector<OpFoldResult> sizes;
+  for (int64_t n : weights.getShape())
+    sizes.push_back(b.getIndexAttr(n));
+  Value init = b.create<tensor::EmptyOp>(loc, sizes, elem);
+  SmallVector<utils::IteratorType> iterators(split ? rank + 1 : sizes.size(),
+                                            utils::IteratorType::parallel);
+  auto output = b.getMultiDimIdentityMap(iterators.size());
+  SmallVector<Value> extent; // only its shape is read
+  SmallVector<AffineMap> maps;
+  if (split) {
+    init = b.create<linalg::FillOp>(loc, emitZero(b, loc, elem), init).getResult(0);
+    std::fill(iterators.begin() + 1, iterators.end(), utils::IteratorType::reduction);
+    output = AffineMap::get(rank + 1, 0, b.getAffineDimExpr(0));
+    Value plane = y.value;
+    if (routed) {
+      SmallVector<OpFoldResult> from(rank + 1, b.getIndexAttr(0)),
+          step(rank + 1, b.getIndexAttr(1)), size{b.getIndexAttr(1)};
+      for (int64_t n : grid.getShape().drop_front())
+        size.push_back(b.getIndexAttr(n));
+      auto kind = RankedTensorType::get(grid.getShape().drop_front(),
+                                        grid.getElementType());
+      plane = b.create<tensor::ExtractSliceOp>(loc, kind, y.value, from, size, step);
+    }
+    extent.push_back(plane);
+    maps.push_back(AffineMap::getMinorIdentityMap(rank + 1, rank, b.getContext()));
+  }
+  maps.push_back(output);
+  auto generic = b.create<linalg::GenericOp>(
+      loc, TypeRange{init.getType()}, extent, ValueRange{init}, maps, iterators,
+      [&](OpBuilder &nb, Location l, ValueRange args) {
+        Value slot = nb.create<linalg::IndexOp>(l, 0);
+        SmallVector<Value> lower, upper, steps, point;
+        for (unsigned a = 0; a < rank; ++a) {
+          if (shared && !split) {
+            lower.push_back(nb.create<arith::ConstantIndexOp>(l, 0));
+            upper.push_back(
+                nb.create<arith::ConstantIndexOp>(l, grid.getDimSize(a + routed)));
+            steps.push_back(nb.create<arith::ConstantIndexOp>(l, 1));
+          } else {
+            point.push_back(nb.create<linalg::IndexOp>(l, a + 1));
+          }
+        }
+        Value sum = emitZero(nb, l, elem);
+        for (size_t t = 0; t < op.getOffsets().size() / rank; ++t) {
+          if (auto active = op.getActiveTerms(); active && !(*active)[t])
+            continue;
+          auto route = stencilTerm(op, t);
+          auto accumulate = [&](OpBuilder &body, Location where, ValueRange ivs,
+                                ValueRange acc) -> scf::ValueVector {
+            ValueRange at = shared && !split ? ivs : ValueRange(point);
+            SmallVector<Value> from, out;
+            if (routed) {
+              from.push_back(body.create<arith::ConstantIndexOp>(
+                  where, route.input));
+              out.push_back(body.create<arith::ConstantIndexOp>(
+                  where, route.output));
+            }
+            llvm::append_range(out, at);
+            Value valid;
+            for (unsigned a = 0; a < rank; ++a) {
+              int64_t d = stencilStep(op, route.offset[a], a,
+                                      stencil::Direction::Forward);
+              Value step = body.create<arith::ConstantIndexOp>(where, d);
+              Value anchor = stencilAnchor(body, where, op, a, at[a]);
+              from.push_back(offsetIndex(body, where, anchor,
+                                         stencilExtent(op, a), step,
+                                         stencilBoundary(op, a), valid));
+            }
+            Value x = body.create<tensor::ExtractOp>(where, op.getGiven(), from);
+            for (size_t j = 0; j < op.getFactor().size(); ++j) {
+              Value z = stencilFactor(body, where, op, j, t, route.input,
+                                      at, valid);
+              if (z)
+                x = emitProduct(body, where, x, z, grid.getElementType(), false);
+            }
+            Value dy = body.create<tensor::ExtractOp>(where, y.value, out);
+            Value term =
+                emitProduct(body, where, x, dy, grid.getElementType(), true);
+            if (elem != grid.getElementType())
+              term = body.create<complex::ReOp>(where, term);
+            Value next = emitSum(body, where, acc[0], term, elem);
+            if (valid)
+              next = body.create<arith::SelectOp>(where, valid, next, acc[0]);
+            return {next};
+          };
+          sum = forChannel(nb, l, slot, route.slot, sum,
+                           [&](OpBuilder &body, Location where) {
+            auto nest = scf::buildLoopNest(body, where, lower, upper, steps,
+                                           ValueRange{sum}, accumulate);
+            return nest.results.front();
+          });
+        }
+        nb.create<linalg::YieldOp>(
+            l, split ? emitSum(nb, l, args.back(), sum, elem) : sum);
+      });
+  return Data(generic.getResult(0), sizes);
+}
+
+/// One parallel gather in either direction. Capture the source separately
+/// from the output so that a neighbouring read cannot be overwritten.
+Data emitStencil(OpBuilder &b, Location loc, StencilOp op, Data x, bool adjoint) {
+  x = settle(b, loc, x);
+  bool routed = op.getRoutes().has_value();
+  if (op.getByWeights() && adjoint)
+    return (routed || !op.getFactor().empty() || op.getStrides() ||
+            op.getActiveTerms())
+               ? emitTermWeights(b, loc, op, x)
+               : emitStencilWeights(b, loc, op, x);
+  auto grid = op.getType().getCodomain();
+  Value field = op.getByWeights() ? op.getGiven() : x.value;
+  Value weights = op.getByWeights() ? x.value : op.getGiven();
+  Type elem = grid.getElementType();
+  unsigned rank = grid.getRank() - routed;
+  auto direction = adjoint ? stencil::Direction::Adjoint
+                           : stencil::Direction::Forward;
+  bool varying = cast<RankedTensorType>(weights.getType()).getRank() > 1;
+  auto offsets = op.getOffsets();
+  if (op.getByWeights())
+    x.sizes = tensor::getMixedSizes(b, loc, field);
+  refine(b, x.sizes, adjoint ? op.getType().getDomain() : grid);
+  Value init = b.create<tensor::EmptyOp>(loc, x.sizes, elem);
+  SmallVector<utils::IteratorType> iterators(grid.getRank(),
+                                            utils::IteratorType::parallel);
+  auto generic = b.create<linalg::GenericOp>(
+      loc, TypeRange{init.getType()}, ValueRange{}, ValueRange{init},
+      ArrayRef<AffineMap>{b.getMultiDimIdentityMap(grid.getRank())}, iterators,
+      [&](OpBuilder &nb, Location l, ValueRange) {
+        Value channel;
+        if (routed)
+          channel = nb.create<linalg::IndexOp>(l, 0);
+        SmallVector<Value> point;
+        for (unsigned a = 0; a < rank; ++a)
+          point.push_back(nb.create<linalg::IndexOp>(l, a + routed));
+        Value sum = emitZero(nb, l, elem);
+        for (size_t t = 0; t < offsets.size() / rank; ++t) {
+          if (auto active = op.getActiveTerms(); active && !(*active)[t])
+            continue;
+          auto route = stencilTerm(op, t);
+          SmallVector<Value> from(point), lower, upper, steps;
+          SmallVector<unsigned> axes;
+          Value valid;
+          bool empty = false;
+          for (unsigned a = 0; a < rank; ++a) {
+            int64_t n = stencilExtent(op, a);
+            int64_t s = stencilStride(op, a);
+            int64_t d = stencilStep(op, route.offset[a], a, direction);
+            if (!d && s == 1)
+              continue;
+            auto mode = stencilBoundary(op, a);
+            if (mode == stencil::Boundary::Zero && (d == n || d == -n)) {
+              empty = true;
+              break;
+            }
+            if (adjoint && d && mode == stencil::Boundary::Clamp) {
+              auto bounds = clampPreimage(nb, l, point[a], n, d);
+              axes.push_back(a);
+              lower.push_back(stencilCeiling(nb, l, bounds.first, s));
+              upper.push_back(stencilCeiling(nb, l, bounds.second, s));
+              steps.push_back(nb.create<arith::ConstantIndexOp>(l, 1));
+            } else {
+              Value step = nb.create<arith::ConstantIndexOp>(l, d);
+              Value p = adjoint ? point[a]
+                                : stencilAnchor(nb, l, op, a, point[a]);
+              from[a] = offsetIndex(nb, l, p, n, step, mode, valid);
+              if (adjoint && s > 1) {
+                // Invert the fine-grid boundary map before selecting
+                // multiples of s. A periodic wrap can change the residue.
+                Value stride = nb.create<arith::ConstantIndexOp>(l, s);
+                Value residue = nb.create<arith::RemUIOp>(l, from[a], stride);
+                Value zero = nb.create<arith::ConstantIndexOp>(l, 0);
+                Value hit = nb.create<arith::CmpIOp>(
+                    l, arith::CmpIPredicate::eq, residue, zero);
+                valid = valid ? nb.create<arith::AndIOp>(l, valid, hit).getResult()
+                              : hit;
+                from[a] = nb.create<arith::DivUIOp>(l, from[a], stride);
+              }
+            }
+          }
+          if (empty)
+            continue;
+          // With no shifted clamp axes the body is emitted once, as before.
+          auto accumulate = [&](OpBuilder &body, Location where, ValueRange ivs,
+                                ValueRange acc) -> scf::ValueVector {
+            for (auto [axis, iv] : llvm::zip(axes, ivs))
+              from[axis] = iv;
+            SmallVector<Value> at{
+                body.create<arith::ConstantIndexOp>(where, route.slot)};
+            if (varying)
+              llvm::append_range(at, adjoint ? from : point);
+            Value w = body.create<tensor::ExtractOp>(where, weights, at);
+            Value present = valid;
+            for (size_t j = 0; j < op.getFactor().size(); ++j) {
+              Value z = stencilFactor(body, where, op, j, t, route.input,
+                                      adjoint ? from : point, present);
+              if (z)
+                w = emitProduct(body, where, w, z, elem, false);
+            }
+            SmallVector<Value> source;
+            if (routed)
+              source.push_back(body.create<arith::ConstantIndexOp>(
+                  where, adjoint ? route.output : route.input));
+            llvm::append_range(source, from);
+            Value v = body.create<tensor::ExtractOp>(where, field, source);
+            Value term = emitProduct(body, where, w, v, elem, adjoint);
+            Value next = emitSum(body, where, acc[0], term, elem);
+            if (present)
+              next = body.create<arith::SelectOp>(where, present, next, acc[0]);
+            return {next};
+          };
+          sum = forChannel(nb, l, channel, adjoint ? route.input : route.output,
+                           sum, [&](OpBuilder &body, Location where) {
+            auto nest = scf::buildLoopNest(body, where, lower, upper, steps,
+                                           ValueRange{sum}, accumulate);
+            return nest.results.front();
+          });
+        }
+        nb.create<linalg::YieldOp>(l, sum);
+      });
+  return Data(generic.getResult(0), x.sizes);
+}
+
 /// mri.grad.  Both directions read a neighbour along an axis that depends
 /// on the leading index, so the neighbour is fetched with tensor.extract
 /// inside the pass; the pass must not write into the buffer it reads.
@@ -1147,14 +1437,37 @@ Data emitGrad(OpBuilder &b, Location loc, GradOp op, Data x, bool adjoint) {
   refine(b, small, domain);
   large.push_back(b.getIndexAttr(axes.size()));
   large.append(small.begin(), small.end());
-  SmallVector<Value> extents;
-  for (OpFoldResult size : small)
-    extents.push_back(getValueOrCreateConstantIndexOp(b, loc, size));
+  // Project each stacked difference onto its periodic axis. Group repeated
+  // axes for index calculation only: each channel still contributes its own
+  // difference, in the original order. Dynamic sizes wrap in the loop.
+  auto direction = adjoint ? stencil::Direction::Adjoint
+                           : stencil::Direction::Forward;
+  SmallVector<SmallVector<unsigned>> channels(rank);
+  SmallVector<int64_t> steps(rank);
+  SmallVector<Value> extents(rank);
+  bool local = true;
+  for (unsigned k = 0; k < axes.size(); ++k) {
+    unsigned d = axes[k];
+    if (channels[d].empty()) {
+      int64_t n = domain.getDimSize(d);
+      // An empty grid executes no iterations. Never take a remainder by zero.
+      steps[d] = n > 0
+                     ? stencil::displacement(1, n, stencil::Boundary::Periodic,
+                                             direction)
+                     : (adjoint ? -1 : 1);
+      if (steps[d]) {
+        extents[d] = getValueOrCreateConstantIndexOp(b, loc, small[d]);
+        local = false;
+      }
+    }
+    channels[d].push_back(k);
+  }
 
   Value source = x.value;
-  // Indices of the neighbour: +1 (forward) or -1 (adjoint) along the axis
-  // the leading index selects, wrapping around.
-  auto neighbour = [&](OpBuilder &nb, Location l) {
+  auto neighbour = [&](OpBuilder &nb, Location l, Value centre) {
+    // Preserve centre - centre, including for non-finite values.
+    if (local)
+      return centre;
     Value a = nb.create<linalg::IndexOp>(l, 0);
     Value zero = nb.create<arith::ConstantIndexOp>(l, 0);
     Value one = nb.create<arith::ConstantIndexOp>(l, 1);
@@ -1163,28 +1476,36 @@ Data emitGrad(OpBuilder &b, Location loc, GradOp op, Data x, bool adjoint) {
       idx.push_back(a);
     for (unsigned d = 0; d < rank; ++d) {
       Value i = nb.create<linalg::IndexOp>(l, d + 1);
-      for (unsigned k = 0; k < axes.size(); ++k) {
-        if (axes[k] != static_cast<int64_t>(d))
-          continue;
-        Value here = nb.create<arith::CmpIOp>(
+      if (!steps[d]) {
+        idx.push_back(i);
+        continue;
+      }
+      Value moved;
+      if (steps[d] > 0) {
+        Value next = nb.create<arith::AddIOp>(l, i, one);
+        Value wrap = nb.create<arith::CmpIOp>(l, arith::CmpIPredicate::eq,
+                                              next, extents[d]);
+        moved = nb.create<arith::SelectOp>(l, wrap, zero, next);
+      } else {
+        Value first = nb.create<arith::CmpIOp>(l, arith::CmpIPredicate::eq,
+                                               i, zero);
+        Value last = nb.create<arith::SubIOp>(l, extents[d], one);
+        moved = nb.create<arith::SelectOp>(
+            l, first, last, nb.create<arith::SubIOp>(l, i, one));
+      }
+      if (channels[d].size() == axes.size()) {
+        idx.push_back(moved);
+        continue;
+      }
+      Value here;
+      for (unsigned k : channels[d]) {
+        Value match = nb.create<arith::CmpIOp>(
             l, arith::CmpIPredicate::eq, a,
             nb.create<arith::ConstantIndexOp>(l, k));
-        Value moved;
-        if (!adjoint) {
-          Value next = nb.create<arith::AddIOp>(l, i, one);
-          Value wrap = nb.create<arith::CmpIOp>(l, arith::CmpIPredicate::eq,
-                                                next, extents[d]);
-          moved = nb.create<arith::SelectOp>(l, wrap, zero, next);
-        } else {
-          Value first = nb.create<arith::CmpIOp>(l, arith::CmpIPredicate::eq,
-                                                 i, zero);
-          Value last = nb.create<arith::SubIOp>(l, extents[d], one);
-          moved = nb.create<arith::SelectOp>(
-              l, first, last, nb.create<arith::SubIOp>(l, i, one));
-        }
-        i = nb.create<arith::SelectOp>(l, here, moved, i);
+        here = here ? nb.create<arith::OrIOp>(l, here, match).getResult()
+                    : match;
       }
-      idx.push_back(i);
+      idx.push_back(nb.create<arith::SelectOp>(l, here, moved, i));
     }
     return nb.create<tensor::ExtractOp>(l, source, idx).getResult();
   };
@@ -1206,7 +1527,7 @@ Data emitGrad(OpBuilder &b, Location loc, GradOp op, Data x, bool adjoint) {
         ArrayRef<AffineMap>{smallMap, fullMap}, iterators,
         [&](OpBuilder &nb, Location l, ValueRange args) {
           nb.create<linalg::YieldOp>(
-              l, difference(nb, l, neighbour(nb, l), args[0]));
+              l, difference(nb, l, neighbour(nb, l, args[0]), args[0]));
         });
     return Data(generic.getResult(0), large);
   }
@@ -1217,7 +1538,7 @@ Data emitGrad(OpBuilder &b, Location loc, GradOp op, Data x, bool adjoint) {
       loc, TypeRange{init.getType()}, ValueRange{source}, ValueRange{init},
       ArrayRef<AffineMap>{fullMap, smallMap}, iterators,
       [&](OpBuilder &nb, Location l, ValueRange args) {
-        Value term = difference(nb, l, neighbour(nb, l), args[0]);
+        Value term = difference(nb, l, neighbour(nb, l, args[0]), args[0]);
         nb.create<linalg::YieldOp>(l, emitSum(nb, l, args[1], term, elem));
       });
   return Data(generic.getResult(0), small);
@@ -1582,6 +1903,8 @@ Data emitApply(OpBuilder &b, Location loc, Value linop, Data x, bool adjoint,
     return emitPad(b, loc, op, x, adjoint);
   if (auto op = dyn_cast_or_null<FoldOp>(def))
     return emitFold(b, loc, op, x, adjoint);
+  if (auto op = dyn_cast_or_null<StencilOp>(def))
+    return emitStencil(b, loc, op, x, adjoint);
   if (auto op = dyn_cast_or_null<GradOp>(def))
     return emitGrad(b, loc, op, x, adjoint);
   if (auto op = dyn_cast_or_null<MixOp>(def))
@@ -1783,6 +2106,10 @@ struct LowerToLinalgPass
                      "neighbouring passes even when sizes are not static"),
       llvm::cl::init(false)};
 
+  Option<bool> splitSums{
+      *this, "split-sums",
+      llvm::cl::desc("Leave sums over a grid as reductions, for a card to split"),
+      llvm::cl::init(false)};
   Option<bool> waveletsInPlace{
       *this, "wavelets-in-place",
       llvm::cl::desc("Wavelet steps stay kernels on a buffer, for "
@@ -1796,12 +2123,14 @@ struct LowerToLinalgPass
   void getDependentDialects(DialectRegistry &registry) const override {
     registry.insert<linalg::LinalgDialect, tensor::TensorDialect,
                     arith::ArithDialect, complex::ComplexDialect,
-                    math::MathDialect>();
+                    math::MathDialect, scf::SCFDialect>();
   }
 
   void runOnOperation() override {
     SmallVector<ApplyOp> applies;
     getOperation().walk([&](ApplyOp op) { applies.push_back(op); });
+    if (splitSums)
+      getOperation().walk([&](StencilOp op) { op->setAttr(SPLIT, UnitAttr::get(&getContext())); });
     if (waveletsInPlace)
       getOperation().walk([](DwtOp op) {
         op->setAttr(IN_PLACE, UnitAttr::get(op.getContext()));

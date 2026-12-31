@@ -59,10 +59,12 @@ inline double seconds(const std::vector<counts::Pass> &passes, const Machine &m)
     // A40, 6 % without, when it took 2-D images coil by coil through line kernels.
     if (p.work && !p.library)
       kept = 0;
-    total += p.moved * ((1.0 - kept) / m.memory + kept / m.cache);
+    const double bytes = p.moved * ((1.0 - kept) / m.memory + kept / m.cache) + p.again / m.cache;
     const double rate = !p.library ? m.lines : p.apart ? m.apart : m.library;
-    total += p.work / rate + (p.folds ? p.folds / m.folds : p.points / m.products) +
-             p.calls * m.launch;
+    const double steps = p.work / rate + (p.folds ? p.folds / m.folds : p.points / m.products);
+    // Samples found by a table: two divisions and two reads for each, while the memory works.
+    const double finds = p.gathered / m.folds;
+    total += std::max(bytes + steps, finds) / p.fill + p.calls * m.launch;
   }
   return total;
 }

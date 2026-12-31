@@ -106,11 +106,23 @@ struct Length {
 	unsigned P;
 	unsigned log2;
 	unsigned odd;
-	unsigned outer;	/* the odd part's first stage */
-	unsigned second;	/* its second, 1 if none; odd / (outer second) is the third */
-	unsigned joined;	/* steps of two taken in one pass with the factor 3 (`twelve`), 0 if none */
-	unsigned bare;	/* timing only: the passes without their transforms */
+	uint8_t outer;	/* the odd part's first stage */
+	uint8_t second;	/* its second, 1 if none, */
+	uint8_t joined;	/* steps of two taken in one pass with the factor 3 (`twelve`), 0 if none */
+	uint8_t bare;	/* timing only: the passes without their transforms */
+	uint8_t third;	/* odd / (outer second) */
+	uint16_t by_outer, by_second, by_third;	/* one over these, in parts of 2^16, */
+	unsigned by_odd;	/* and of 2^32: `order` and `spot` */
 };
+static_assert(28 == sizeof(Length), "a launch over planes has no room for more");
+
+/* k / d with one over d, rounded up: right for k below 2^B / d, and there are at most 31 x 31
+ * parts.  A card divides whole numbers in some fifteen steps, which a loop over values should
+ * not have. */
+template <unsigned B>
+MRLANG_BOTH unsigned over(unsigned d) { return (d < 2) ? 0 : (unsigned)((1ull << B) / d) + 1; }
+template <unsigned B>
+MRLANG_BOTH unsigned times_over(unsigned k, unsigned by) { return (0 == by) ? k : (unsigned)(((unsigned long long)k * by) >> B); }
 
 /* Whether a length is one the transform takes, and its parts.  `least`: the factors of two
  * it has to have; 0 where an odd length goes too, all of it in the stages of its factors. */
@@ -121,10 +133,11 @@ MRLANG_BOTH bool length_of(unsigned P, Length* l, unsigned least = 1)
 	l->P = P;
 	l->log2 = 0;
 	l->odd = P;
-	l->outer = P;
-	l->second = 1;
+	l->outer = l->second = l->third = 1;	/* nobody asks: the natural order */
 	l->joined = 0;
 	l->bare = 0;
+	l->by_outer = l->by_second = l->by_third = 0;
+	l->by_odd = 0;
 	return P >= 1;
 #endif
 	unsigned rest = P, log2 = 0;
@@ -171,6 +184,11 @@ MRLANG_BOTH bool length_of(unsigned P, Length* l, unsigned least = 1)
 	 * their multiples by 16.  384 has three passes either way. */
 	l->joined = ((3 == rest) && (log2 > 4) && ((1 == log2 % 4) || (2 == log2 % 4))) ? 2 : 0;
 	l->bare = 0;
+	l->third = rest / (outer * second);
+	l->by_outer = over<16>(l->outer);
+	l->by_second = over<16>(l->second);
+	l->by_third = over<16>(l->third);
+	l->by_odd = over<32>(l->odd);
 	return true;
 }
 
@@ -222,22 +240,20 @@ MRLANG_DEVICE unsigned order(Length l, unsigned e)
 	/* Part r of the odd factor's m holds the frequencies m q + r, q
 	 * bit-reversed; with two stages, part r of the first's holds a r' + r,
 	 * r' the part of the second's, and so on with three. */
-	const unsigned part = e / N, inner = l.odd / l.outer, at = part % inner;
-	const unsigned later = (inner == l.second) ? at : at / (inner / l.second) + l.second * (at % (inner / l.second));
+	const unsigned part = e >> l.log2, inner = l.second * l.third;
+	const unsigned r = times_over<16>(times_over<16>(part, l.by_third), l.by_second), at = part - r * inner;
+	const unsigned q = times_over<16>(at, l.by_third);
 
-	return l.odd * reversed(e % N, l.log2) + l.outer * later + part / inner;
+	return l.odd * reversed(e & (N - 1), l.log2) + l.outer * (q + l.second * (at - q * l.third)) + r;
 #endif
 }
 
 /* The part of the odd factor's m that holds the frequencies m q + r. */
 MRLANG_BOTH unsigned part_of(Length l, unsigned r)
 {
-	const unsigned inner = l.odd / l.outer, at = r / l.outer;
+	const unsigned at = times_over<16>(r, l.by_outer), q = times_over<16>(at, l.by_second);
 
-	if (1 == inner)
-		return r;
-
-	return (r % l.outer) * inner + ((inner == l.second) ? at : (at % l.second) * (inner / l.second) + at / l.second);
+	return (r - at * l.outer) * l.second * l.third + (at - q * l.second) * l.third + q;
 }
 
 /* The place at which the forward transform leaves the frequency `k`: the
@@ -253,7 +269,9 @@ MRLANG_BOTH unsigned spot(Length l, unsigned k)
 	if (1 == l.odd)
 		return reversed(k, l.log2);
 
-	return (part_of(l, k % l.odd) << l.log2) + reversed(k / l.odd, l.log2);
+	const unsigned q = times_over<32>(k, l.by_odd);
+
+	return (part_of(l, k - q * l.odd) << l.log2) + reversed(q, l.log2);
 #endif
 }
 

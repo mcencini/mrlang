@@ -207,7 +207,21 @@ static void verify(const std::vector<Step> &chain, size_t id,
   if (!maker.read(factors.data(), int64_t(factors.size())))
     fail(chain, id, std::string("valid restricted descriptors refused at read: ") +
                         maker.plan.why);
-  if (maker.tokens.size() != n || maker.grid != shape)
+  // A length-one DFT is an identity. read() drops these from right
+  // to left, retaining one token if the whole product is identity.
+  // Keep the full graph and check even the elided logical boundaries.
+  std::vector<size_t> stage{0};
+  std::vector<Shape> expected{shape.front()};
+  const auto identity = [](const Step &s) {
+    return s.kind == Step::Fourier && s.in[s.axis] == 1;
+  };
+  const bool all_identity = std::all_of(chain.begin(), chain.end(), identity);
+  for (size_t k = 0; k < n; ++k) {
+    if (!identity(chain[k]) || (all_identity && k == 0))
+      expected.push_back(shape[k + 1]);
+    stage.push_back(expected.size() - 1);
+  }
+  if (maker.tokens.size() + 1 != expected.size() || maker.grid != expected)
     fail(chain, id, "tokenization did not preserve the checked logical sequence");
   if (!maker.windows()) {
     const std::string reason = maker.plan.why;
@@ -224,11 +238,11 @@ static void verify(const std::vector<Step> &chain, size_t id,
   if (roll_guard)
     fail(chain, id, "admitted chain violating the partial-roll premise");
   ++stats.admitted;
-  if (maker.window.size() != n + 1)
+  if (maker.window.size() != expected.size())
     fail(chain, id, "wrong window count");
   for (size_t k = 0; k <= n; ++k) {
     ++stats.windows_checked;
-    const auto &w = maker.window[k];
+    const auto &w = maker.window[stage[k]];
     for (int d = 0; d < 3; ++d)
       if (w.lo[d] < 0 || w.n[d] <= 0 || w.lo[d] + w.n[d] > shape[k][d])
         fail(chain, id, "invalid rectangular window at stage " + std::to_string(k));
@@ -300,6 +314,10 @@ int main(int argc, char **argv) {
   const Shape before_roll{4, 5, 5}, after_crop{4, 3, 5};
   verify({roll(before_roll, 1, 4, true), fourier(before_roll, 2, false),
           resize(before_roll, after_crop, false, true)}, 6, stats);
+
+  verify({fourier(small, 0, false), fourier(small, 2, false, true)}, count + 7, stats);
+  verify({fourier(small, 0, false), resize(small, large, false),
+          resize(large, small, false), fourier(small, 2, false)}, count + 8, stats);
 
   const auto random_shape = [&] {
     return Shape{1 + pick(5), 1 + pick(5), 1 + pick(5)};

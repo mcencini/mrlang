@@ -2,6 +2,7 @@
 reasons, and one of them taken by its name."""
 
 import ctypes
+import re
 import subprocess
 import types
 
@@ -19,12 +20,14 @@ static std::vector<Factor> given;
 static std::vector<Candidate> found;
 static Limits limits;
 static bool short_ones(int64_t n, int) { return n <= 64; }
-static bool few(int64_t n, int64_t images) { return n * images <= 512; }
+static bool few(int64_t n, int64_t images, int) { return n * images <= 512; }
 extern "C" {
 // A processor's limits, a card's, or those of a machine with fewer kernels.
 void of(int which) {
-  if (which == 0) limits = {64, 4, short_ones, few, nullptr, true, true, false};
+  if (which == 0) limits = {64, 4, short_ones, few, nullptr, true, true};
+  if (which == 0) limits.made = true;
   if (which == 1) limits = {64, 4, short_ones, few, any_cut, false, false, true};
+  if (which == 1) limits.made = limits.halves = limits.groups = limits.orders = true;
   if (which == 2) limits = {4, 1, short_ones, nullptr, nullptr};
 }
 void *mrlang_lines_any(const Factor *f, int64_t count, int64_t *, const char **why) {
@@ -36,6 +39,7 @@ void *mrlang_lines_any(const Factor *f, int64_t count, int64_t *, const char **w
 int mrlang_lines_any_run() { return 1; }
 void mrlang_lines_any_given() {}
 void mrlang_lines_any_images() {}
+void mrlang_lines_any_apart() {}
 void mrlang_lines_any_drop(void *) {}
 int many() { return int(found.size()); }
 int state(int k) { return found[size_t(k)].state; }
@@ -57,6 +61,26 @@ const char *asked(const char *name) {
   p = plan(given.data(), int64_t(given.size()), limits, std::string(name));
   return p.good ? "" : p.why;
 }
+// Transforms by themselves, each from one image to one of the output, that others may
+// have written to: 100 for each part of a group and 1 for each time (`beside`).
+void joined(const int64_t *from, const int64_t *by, const int64_t *to, int count,
+            int *sizes) {
+  Plan some;
+  some.outputs = count;
+  for (int i = 0; i < count; ++i) {
+    Pass p;
+    p.kind = Pass::LINE, p.axis = 1, p.length = 4;
+    p.load.array = Place::INPUT, p.store.array = Place::OUTPUT;
+    p.load.image = from[i], p.store.image = to[i];
+    const auto *at = reinterpret_cast<const char *>(8 * (by[i] + 1));
+    p.load.weights.push_back({at, {0, 0, 1}});
+    p.store.adds = std::count(to, to + i, to[i]) > 0;
+    some.parts.emplace_back();
+    some.parts.back().passes = {p};
+  }
+  for (const Group &g : beside(some, groups(some, count), count))
+    *sizes++ = int(100 * g.items + g.times);
+}
 }
 """
 ELIGIBLE, NOT_REPRESENTABLE, NOT_COMPILED = range(3)
@@ -69,6 +93,7 @@ def planner(tmp_path_factory):
     out = tmp_path_factory.mktemp("plans")
     (out / "plans.cpp").write_text(UNIT)
     how = ["-O1", "-std=c++17", "-fPIC", "-shared", f"-I{card_on_host.RUNTIME}"]
+    how += card_on_host.LOADABLE
     built = out / "plans.so"
     subprocess.run(
         [card_on_host.COMPILER, *how, out / "plans.cpp", "-o", built], check=True
@@ -77,6 +102,32 @@ def planner(tmp_path_factory):
     lib.name.restype = lib.reason.restype = lib.asked.restype = ctypes.c_char_p
     lib.bytes.restype = ctypes.c_int64
     return lib
+
+
+@pytest.mark.parametrize(
+    "read, weights, written, sizes",
+    [
+        ((0, 1, 2, 3), (0, 1, 2, 3), (0, 0, 1, 1), [202]),
+        ((0, 1, 0, 1), (0, 1, 2, 3), (0, 0, 1, 1), [202]),
+        # Other steps within the second group, of the images and of the weights.
+        ((0, 1, 2, 4), (0, 1, 2, 3), (0, 0, 1, 1), [201, 201]),
+        ((0, 1, 2, 3), (0, 1, 2, 4), (0, 0, 1, 1), [201, 201]),
+        ((0, 1, 2, 3, 5, 6), (0,) * 6, (0, 0, 1, 1, 2, 2), [202, 201]),
+        ((0, 1, 2, 3), (0, 1, 2, 3), (0, 0, 0, 0), [401]),
+        ((0, 1, 2, 3), (0, 1, 2, 3), (0, 1, 2, 3), [401]),
+        # All with images of their own, and one of two groups.
+        ((0, 1, 0, 1), (0, 1, 2, 3), (0, 1, 2, 3), [202]),
+        ((0, 1, 0, 1), (0, 1, 2, 3), (0, 1, 1, 2), [201, 201]),
+    ],
+)
+def test_groups_are_one_launch_where_all_steps_are_even(
+    planner, read, weights, written, sizes
+):
+    many = len(read)
+    got = (ctypes.c_int * many)()
+    given = ((ctypes.c_int64 * many)(*v) for v in (read, weights, written))
+    planner.joined(*given, many, got)
+    assert [n for n in got if n] == sizes
 
 
 def _plans(lib, monkeypatch, which, factors=None, seed=0):
@@ -148,6 +199,47 @@ def test_ways_through_a_volume_of_coils(planner, monkeypatch):
     assert (lacks.state, lacks.why) == (NOT_COMPILED, "three trips through a volume")
     assert planner.asked(three.name.encode()) == b"three trips through a volume"
     assert planner.asked(five.name.encode()) == b""
+
+
+def test_the_transforms_along_the_outer_axes_go_in_either_order(planner, monkeypatch):
+    """So that the pass with the maps can go along rows, not planes, of a volume: one
+    way with either order beside each other, with as many bytes, and only on a card."""
+    n, whole = (8, 12, 10), (2, 8, 12, 10)
+    C = mr.Coils(torch.randn(whole, dtype=torch.complex64), n)
+    outer = FFT(whole, (1, 2))
+    w = Multiply(torch.rand(*n).to(torch.complex64), whole)
+    line = r"line([01])\(1\|0\) line([01])\(0\|1\)"
+    for which, orders in (0, [("0", "1")]), (1, [("0", "1"), ("1", "0")]):
+        found = _plans(planner, monkeypatch, which, [C, outer, w])
+        run = [c for c in found if c.state == ELIGIBLE and c.name.startswith("3d")]
+        got = {m.groups(): c for c in run if (m := re.search(line, c.name))}
+        assert sorted(got) == orders and got["0", "1"].chosen
+        assert len({c.bytes for c in got.values()}) == 1
+    # There and back, both ways round alike: they still meet in one pass.
+    found = _plans(planner, monkeypatch, 1, [C, outer, w, outer.H, C.H])
+    names = [c.name for c in found if c.state == ELIGIBLE]
+    for a, b in ((0, 1), (1, 0)):
+        assert any(f"line{a}(1|0) round{b} line{a}(0|1)" in name for name in names)
+    # A weight between the two keeps them where they are.
+    v = Multiply(torch.rand(*n).to(torch.complex64), whole)
+    apart = [C, FFT(whole, (1,)), v, FFT(whole, (2,))]
+    names = [c.name for c in _plans(planner, monkeypatch, 1, apart)]
+    assert names and not any(re.search("line1.*line0", name) for name in names)
+
+
+def test_no_plan_has_a_part_for_every_row(planner, monkeypatch):
+    """Maps alone keep nothing between passes: more parts are only more launches."""
+    maps = [mr.Coils(torch.ones(2, 6, 8, 4, dtype=torch.complex64), (6, 8, 4))]
+    for which, most in (0, "2d 12*["), (1, "3d 2*["):
+        found = [c.name for c in _plans(planner, monkeypatch, which, maps) if c.name]
+        assert found[0].startswith("3d 2*[")
+        assert any(name.startswith(most) for name in found)
+        assert not any(name.startswith("1d") for name in found)
+    assert not any(name.startswith("2d") for name in found)
+    # Where a sum over slices is kept between the passes, planes may be parts too.
+    w = Multiply(torch.ones(3, 1, 6, 1, dtype=torch.complex64), (2, 6, 4))
+    found = [c.name for c in _plans(planner, monkeypatch, 1, [w.H, w]) if c.name]
+    assert found and not any(name.startswith("1d") for name in found)
 
 
 def test_a_length_without_a_kernel_is_told_from_a_product_without_a_plan(

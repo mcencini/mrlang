@@ -1,0 +1,780 @@
+{
+ "acknowledged": false,
+ "commit": "e74adb02",
+ "runner_sha256": "e65bf6b31a43da02024ced23385bd16aca194b6c3d4e53e3c30c3f337e031334",
+ "generator_sha256": {
+  "schedule_v2": "94925fe2749132b8c285a52166060f2dbd47b1f539b2f275905e79565466e7d9",
+  "schedule_v2_core": "9abed749322edc60ce861662c39e7c81cc0e6338d3e2224697f1e207e2b9646b",
+  "schedule_v2_composition": "1d3722a7da0da535aa8b2c2870d105927d5bad08abba346d027c50f7982d9e3b",
+  "schedule_v2_score": "919e27ba90741dc73d9e2f71c8beb55f72fb342ebac9b1bf6195585a1a20d61f"
+ },
+ "issue": 412,
+ "main": {
+  "commit": "e74adb02e03c74c54c3cbda0897dab5eaef5974f",
+  "tree": "774dc82bd643a805ac57933c95bc7cd71a03c1b9"
+ },
+ "supported_sizes": [
+  96,
+  104,
+  112,
+  120,
+  128,
+  136,
+  144,
+  152,
+  160,
+  168,
+  176,
+  184,
+  192,
+  200,
+  208,
+  216,
+  224,
+  232,
+  240,
+  256
+ ],
+ "used_sizes": [
+  96,
+  120,
+  128,
+  144,
+  160,
+  168,
+  176,
+  192,
+  200,
+  216,
+  224,
+  240,
+  256
+ ],
+ "used_graphs": [
+  [
+   "motion",
+   0,
+   192,
+   4,
+   3,
+   192
+  ],
+  [
+   "motion",
+   1,
+   256,
+   8,
+   5,
+   16
+  ],
+  [
+   "basis",
+   0,
+   192,
+   4,
+   16,
+   3,
+   7
+  ],
+  [
+   "basis",
+   1,
+   256,
+   8,
+   24,
+   3,
+   7,
+   16
+  ],
+  [
+   "field",
+   0,
+   192,
+   4,
+   24,
+   3
+  ],
+  [
+   "field",
+   1,
+   256,
+   8,
+   24,
+   3
+  ],
+  [
+   "slab",
+   0,
+   192,
+   4,
+   24
+  ],
+  [
+   "slab",
+   1,
+   256,
+   8,
+   24
+  ]
+ ],
+ "scorer": {
+  "commit": "a738c3582ce31d451721fd04bd872d01ee9ff493"
+ },
+ "development": {
+  "manifest_file_sha256": "652b8672f8f2f385b81970a3235bf6eeba3c71e6d9a6c9f8acf63aadceb19199",
+  "result": {
+   "report": "412, comment 8236867193",
+   "records": 744,
+   "meets_thresholds": {
+    "strict": true,
+    "zero_allowance": false,
+    "sensitivity": true
+   },
+   "hits": {
+    "strict": 247,
+    "zero_allowance": 184,
+    "sensitivity": 245
+   },
+   "of": 248,
+   "core": {
+    "c00": 56,
+    "c01": 56,
+    "c10": 56,
+    "c11": 55
+   },
+   "legacy": {
+    "c00": 45,
+    "c01": 45,
+    "c10": 45,
+    "c11": 44
+   },
+   "compositions": 24,
+   "worst_C_B": 1.0529155580214018,
+   "misses": [
+    "c11-16"
+   ],
+   "problems": [],
+   "archives_sha256": {
+    "start-1": "5be5cc93158de01bf1384276aa5ba11c18b9c38ac11644f25a7caec71783062d",
+    "start-2": "8efa06c81256a5a4ec0a16d4d05df03e5a030bd1e10725610896a7fd3338776a",
+    "start-3": "2eaeb7ae7c2510845ebdafd7454630e065d69949ac2ca37dc6706efa26118cc4",
+    "unpacked": "7e8ae4aebae4ed3db15bb015d82c86958bfaea6d39937fc8f87b4c2477c43f71"
+   }
+  },
+  "replays": {
+   "scorer_output_sha256": {
+    "producer, packed": "c1ead23915d006e36b0f99b7f498589cccb6efe4038bffa1b86b3005132f0ad3",
+    "CPU lane, stdout": "6fe1eb1635d0839d5b0014930ba67dc70e51890a9ba271f0d71041bbe11f1d54"
+   },
+   "independent": [
+    "https://github.com/mcencini/mrlang/issues/412#issuecomment-8237211174",
+    "https://github.com/mcencini/mrlang/issues/412#issuecomment-8237709095",
+    "https://github.com/mcencini/mrlang/issues/412#issuecomment-8238314624",
+    "https://github.com/mcencini/mrlang/issues/412#issuecomment-8238471258"
+   ],
+   "zero_allowance_of_round_3_alone": 186
+  },
+  "contention": {
+   "report": "https://github.com/mcencini/mrlang/issues/412#issuecomment-8237705930",
+   "commit": "bcac0184f288a1c9f82f90fae89842ba91ad239b",
+   "files": {
+    "bench/schedule_data/runner-campaign-e74adb02.events.json": "32e49e8c217122fc3e5bc78d51dbd7f7c18091481736de4b240867d305c4b9a9",
+    "bench/schedule_data/runner-campaign-e74adb02.overlaps.txt": "a081c76ed2d8d1c271d98d68d1bde57a4c01580bcbe12cd05e94faa59354af8f"
+   },
+   "limit": "the campaign was not free of contention: cutting out, scoring, packing and copying round 1 lay beside x-14, c01-40, c00-42 and c01-30 of round 2, those of round 2 beside c01-12, x-12 and c00-09 of round 3; cutting out, copies and one checksum were not pinned. C there differs by at most 0.3354 % (c00-42) from the mean of the other rounds and all seven hit, which does not prove that there was no effect. The list was made afterwards; other users of the processor were not seen. Nothing is left out or repeated",
+   "independent": {
+    "comment": "https://github.com/mcencini/mrlang/issues/412#issuecomment-8238471258",
+    "adds": "B of c00-42 differs by 0.3354 % too; C/B 1 to 1.004502 in the 21 starts; the fastest comparator changes between starts in x-14, c01-40 and c00-09; five choice phases and six process windows overlap; the ledger has no times of single trials"
+   }
+  }
+ },
+ "known_limits": [
+  "c00-37: one order of passes has two speeds, 2.39 and 2.74 ms, by where output and scratch lie in card memory",
+  "slabs of a motion scan at 192, adjoint: kernels are taken for 2 to 3 % of time with 22 to 44 MiB more, within the cap",
+  "volumes off the grid: the two hand copies differ by more than 1e-6",
+  "trials cover passes against kernels for the whole product, no mixture by slab",
+  "A40 only: transfer to a second card is untested, by decision of the owner",
+  "weights made under torch.inference_mode have no version counter: writes into them are not noticed by an operator that is kept (412, 8218715359)",
+  "choice by trials: a way that holds less is taken when its trial is within 1.05 of the fastest, the same number as the bar for a hit, so nothing is left for the error of a trial (c11-16, A at 256 with 8 coils and regular 3 x 2: launches 4 for launches 8; timed 1.000, 1.051 and 1.053 in the three starts); c11-10, -19, -35, -38 lie near",
+  "the thresholds are met with the 2 MiB allowance and with 1 %, not without any allowance (184 of 248)",
+  "\"cold\" means empty wisdom and a new process, not an empty cache of the driver: a first call can take some 30 s (x-12: 30.8 s in one start, 3.2 s in the others)",
+  "c11-24 takes 165 of the 180 s",
+  "development ran beside packing and scoring in seven rows (development.contention)",
+  "outside the 248 cases: the product J^H E^H E J of a nonlinear fit runs as one line kernel though its parts are faster, 4.44 for 0.75 ms (T1, 256 x 256, 40 images, 8 coils) and 44.0 for 15.4 ms (echoes); cause not known; the final test has no signal model and says nothing about it (https://github.com/mcencini/mrlang/issues/412#issuecomment-8239948734)",
+  "A^H A off the grid in a volume: development ran gridding only, the final may run the convolution (eligible_domain.off_the_grid_in_a_volume)",
+  "ranking of the two ways for A^H A off the grid in a volume: `Samples::fine` in runtime/common/schedules.h counts a fine grid of ceil(1.25 n), 170, 190, 230 and 290 at 136, 152, 184 and 232, with prime factors 17, 19, 23 and 29, while the grids that run are 180, 192, 240 and 300. So gridding looks slower than it is and the convolution is taken. With the real grids the frozen model predicts gridding 9, 18, 14 and 26 % less time than the convolution at the four sizes; not measured. Both ways are right. The scorer cannot show it, as the ways it compares are all of the convolution: a hit there does not say that the better of the two was taken. Repair after the final test, the candidate stays"
+ ],
+ "used_evidence": {
+  "96": "35 cubes in bench/timings.jsonl; controls of shots, no scored rows",
+  "176": "14 cubes in bench/timings.jsonl",
+  "120,168,216": "first final test",
+  "192,256": "development",
+  "240": "times-494-*",
+  "128,144,160,200,224": "docs and benchmarks"
+ },
+ "overlaps_disclosed": [
+  "104 folds to 96 along one axis (3 x 2)",
+  "112, 136, 184, 208 are axes of other shapes in bench/timings.jsonl",
+  "104 and 208 are square planes of volumes in docs/design/planes-in-cache.md",
+  "n = 104 has a plane of 208 x 208, and folds, slices and slabs give lengths that development also had (16, 24, 32, 40, 96 and others): no claim of unseen transform lengths"
+ ],
+ "build_and_runner": {
+  "commit": "e74adb02e03c74c54c3cbda0897dab5eaef5974f",
+  "tree": "774dc82bd643a805ac57933c95bc7cd71a03c1b9",
+  "libraries": {
+   "block_transform_cpu_x86-64-v4.so": "87be726891fd1d70c3b429c04f1f45002370befa691a92c56ed289690214cb8c",
+   "block_transform_cuda.so": "f4a2fd2bbf52fe9cbae5fa802d0598164c00ef32e41c0bbf29cd09523b43869f",
+   "call_cpu_x86-64-v4.so": "a01864bee0e950cafd29f6d9e40d0669bf0e593b75e345d0240888445a5200da",
+   "callbacks_cuda.so": "896a5b17dd162522b72291b824eec961a8acd829eb3f73c182f7e1caf4fed2a7",
+   "design_cpu_x86-64-v4.so": "b2383f7787fac379aaf1a1839531cf54dab29811ee2bafee06f9bd0209f2c21b",
+   "epg_adjoint_cpu_x86-64-v4.so": "ba3dd2c751a3f3eed557f7f5890c8a5d7432b7012d4bb05a826c9164aa09ab55",
+   "epg_adjoint_cuda.so": "e0103792102d5e4325617fe1fefd2676a181ac37fd204de685b9f7dc76b4bc7c",
+   "formula_cpu_x86-64-v4.so": "0d3565bf120c19c0c64ab21f7035237e5172cf55cef32f769bb6d8982bed0dfa",
+   "formula_cuda.so": "1f1b9e62c9f0becdf25373091e974cb973340f6ef9a5a6fb90709114b9c5a324",
+   "igrog_cpu_x86-64-v4.so": "f9679d63dd13ab6e98afb4d7724160f9dac52ba340971df4ab124b888490cfe8",
+   "igrog_cuda.so": "5c54b158b071f5542edf77d1142bb1ad5e4d2c56358001eeb4e13871633ef16d",
+   "inr_cpu_x86-64-v4.so": "165f7061ba9eb8ee9339ffd99d73bc9aa44bd66acf563aaebefccb6b78d5516c",
+   "inr_cuda.so": "d9f31348d1f923540be1c4877726c9fcac2714e5ab42d4fc759afe94a7e6a550",
+   "kernels_cpu_x86-64-v4.so": "5b478ca6ebfd4d3f87da00c48e23b9c40412137086bf54e171d39925382ad177",
+   "kernels_cuda.so": "3a821cd982382878790ab7474240636eab3cdd09e028171a3390a9dc943ce99e",
+   "lines_cpu_x86-64-v4.so": "2c2e459c688ee9feaffcb858969dd69a5d7aeac9ecf82bae6535f02639e46ac4",
+   "lines_cuda.so": "6fda3bae28e64cc13075c9c8badf9370e707acb7bda2c29b6ee7018815c0b01c",
+   "low_rank_cpu_x86-64-v4.so": "c2f59a06b7af2ac7971cae4f73e3b49f3f78b9757040e1376abeecc3a3495edd",
+   "low_rank_cuda.so": "4958e259ef3513c2060c0edacfb35609476bf9899c08005dc959077e688cddca",
+   "models_cpu_x86-64-v4.so": "8429d9072af864e6d3637985ebdf5d93d57042f6e27e2e91b722bd87aad1e93f",
+   "models_cuda.so": "814e95b42972bc47650df709b6cefa2798958d46c01c53576016601a31f5a2f6",
+   "moments_cpu_x86-64-v4.so": "cbf116a4991cd81fc315280e76287e1fcee74922d95b56a94e21a40385234199",
+   "moments_cuda.so": "b615abe7b71e829947ade639b897ca855ae99dd4cdfde23ce2330ff8c21b5ba7",
+   "networks_cpu_x86-64-v4.so": "c0cf8a2de99983bfe3d7a7016acf62f24ec9af1c06c9038d0f3a108766d3785b",
+   "networks_cuda.so": "1470f98808c305ce32ceb2be3646f334c277808df8570121e417c6a46eb93d35",
+   "nufft_cpu_x86-64-v4.so": "fcd0ac5bde5adf671aa2f24e61d20ea165f9f28f3731cb4b735926890636095d",
+   "nufft_cuda.so": "e8a9c2de1fbc79684c766e4b7efbda90372e8e17e3e2d188c44fa02380bcec99",
+   "pools_cpu_x86-64-v4.so": "42594d3efc85df08bf384554e2f1c10e895c505439096ede341c2b45df1fc3df",
+   "pools_cuda.so": "607b881c6d72d8be8f5d53101c44cda4d3e1760048657af3b7d07de399e28f8d",
+   "pulse_cpu_x86-64-v4.so": "da0bc7ac78f8983064208c1b42a39eb0a14a51f30db8de662c8766f955559712",
+   "pulse_cuda.so": "5b8ca91a9949517aa44eff8aa45b679678ae94194059831eb50545ace8c7811a",
+   "real_filter_cpu_x86-64-v4.so": "a4e5a48a56561e8e0ba3e31fc8d6719c1f38983c5b199c7c1c5a0f34f9f19ac4",
+   "real_filter_cuda.so": "fa00a5e27889c193fdbd12b90cd346903f1a1a5a148d8fab1bdfae35f3ae625f",
+   "repeats_cpu_x86-64-v4.so": "58f45e5b0e9ed73dccbda767abbaa483a25b5a64b07a8d27f35b62a6376d595f",
+   "repeats_cuda.so": "0c53994db24aa755c0b09d8c07f208f33e784aed6cd06005cb978aaf1be383a3",
+   "rewrite_cpu.so": "1eecbabb02fe02163bbdc396cb6885c8e5f8e4208fec99fdeb35016ba91d557d",
+   "rules_cpu_x86-64-v4.so": "eb9c9806a29fac15507bef5b71d7d4390cc98013d7a3854eddcba835f9959c55",
+   "runtime_cpu_x86-64-v4.so": "c9e774441c855ee0334d23f09a31319e87ff3eb102f2f83709fe112dd64f3d7b",
+   "runtime_cuda.so": "dd3d6ce0d6afe9b02f1493d81baffc1581abf414f298a8e91fe8167079900765",
+   "sampled_cpu_x86-64-v4.so": "ee936b4aa16641a8fd2c7f4c4c07a9ebb981a73be6378f0e0e1f4b59b86a7056",
+   "sampled_cuda.so": "9d5cf5fbe14cc1392b2de2be7e89f8708c1ee095ea38e5c4a48d21167c626e34",
+   "series_cpu_x86-64-v4.so": "0a2675425d2ae137d55511eecc21a1d6aa1c7e110233c3b1c234726bc409005e",
+   "series_cuda.so": "90c2e5f638f05a5e341c66b78852d9287d2fc59010dc883611845a2bfe280e3c",
+   "similar_cpu_x86-64-v4.so": "86ed56f89905b0a17c78004458210783a2373c54cfa7e27b61415a58b24ef2db",
+   "similar_cuda.so": "74564167167d062f33bf8db6dd7d1dbc528178a1d6a7333d38fe399af1a34864",
+   "solvers64_cpu_x86-64-v4.so": "42d144a023f082ff8466aa3c9961dfcd51b39962f669b26eed57d07931667cba",
+   "solvers64_cuda.so": "7c0cede8708566a0f96a9f9f5519b1b6adad2a97d53de17a6d2f1b1fdb5cf689",
+   "solvers_cpu_x86-64-v4.so": "28d17dd2ab377d64ece9c670617d0784dbd4a0da4029c3d2482c5e0d47af3ea3",
+   "solvers_cuda.so": "a079ab79236c0c005111e777b67a60ea8f6fc910c10a854d000f0cae74521bd5",
+   "trains_cpu_x86-64-v4.so": "2f8af78bc0d8d5b1d3113ffd53447acdd136bc18f38df0cb54a9fd4a7ed6947c",
+   "wavelet_cpu_x86-64-v4.so": "9f639d8af38dd3f629fb4de1d8e856fb866f40ea33860023412706aa4d0e4d80",
+   "wavelet_cuda.so": "049a26d7f59eaaa942b6f9fd3622497444506049e0feabf0f1ee7c7590cd5922"
+  },
+  "sources_of_libraries": "all built from the sources of this commit; the notes say how that is known",
+  "libraries_notes": {
+   "of_this_build": "52 libraries, unchanged from before the first to behind the last row of the campaign; 49 of them have the hashes of the build at c8ea5cee, to which the notes below apply; formula_cuda.so, formula_cpu_x86-64-v4.so and runtime_cpu_x86-64-v4.so are of e74adb02",
+   "absent": {
+    "lines_fast_cuda.so": "optional (cuFFTDx lines for six kernels); the build at hand was of 26 December, of older sources, and MathDx is not there to build it anew; lines_cuda.so serves these kernels; none of the six occurs in a row",
+    "perk_cuda.so, perk_cpu_x86-64-v4.so": "left over from an older commit; this one has no sources for them"
+   },
+   "built_on_2026-12-30_in_a_folder_of_this_commit": "every library but those below",
+   "built_from_the_same_sources_in_another_folder": {
+    "call, solvers, solvers64": "built at 5d95d941; sources with all that they include are equal in both commits",
+    "callbacks_cuda.so": "built 2026-12-30 before a98c476f; its sources with all that they include are equal in both"
+   },
+   "lines_cuda.so, lines_cpu_x86-64-v4.so": "linked on 2026-12-30; every generated unit is equal to that of this commit; units whose included sources changed since their object was made were compiled again (162 and 70 objects)",
+   "mrlang-opt": "built at 80faab78; compiler/ and third_party/ are equal in both commits",
+   "nufft_cuda.so, nufft_cpu_x86-64-v4.so": "built on 2026-12-30 from this commit with FINUFFT b3584138f9795c30bec5510f0c177deeb5aca7ee, by tools/build_nufft.py with cmake 4.5.1; in Python 3.10 a wrapper keeps files out of its pattern for folders",
+   "compared_with_the_copies_before": "until this day the copies at 5d95d941, 4a7d3c64 and 02ecaa5b held rewrite_cpu.so and models_cpu of other sizes than this commit gives, and line libraries without 683abe94: rows measured with them are of those libraries, not of these"
+  },
+  "runner": {
+   "runner.py": "e65bf6b31a43da02024ced23385bd16aca194b6c3d4e53e3c30c3f337e031334",
+   "check_runner.py": "5bef5bc0cd419cf5ea17f4dc9eb6dc623390f37d9dcc02a73f8afe87659262b9",
+   "score_rows.py": "358786cf81a60d4b623d447e1e60f6c13e7a2907767fcb5269c196e227ee38f5",
+   "witness_cost.py": "d2888ff8ff00110655ff129527f619f64171e2ca349d6bd2632331523046b233",
+   "table.py": "e53a3b4c5a9d7d15d1df446d252fe003f41a7b354a63bed660d71bfdb35287e3",
+   "dev.json": "652b8672f8f2f385b81970a3235bf6eeba3c71e6d9a6c9f8acf63aadceb19199",
+   "provenance.py": "e12aee8ef504524742fa716d02525bea9451b06b33a10fa48f9e8dbec47bb13d"
+  },
+  "generator_and_scorer": {
+   "schedule_v2.py": "94925fe2749132b8c285a52166060f2dbd47b1f539b2f275905e79565466e7d9",
+   "schedule_v2_core.py": "9abed749322edc60ce861662c39e7c81cc0e6338d3e2224697f1e207e2b9646b",
+   "schedule_v2_composition.py": "1d3722a7da0da535aa8b2c2870d105927d5bad08abba346d027c50f7982d9e3b",
+   "schedule_v2_score.py": "919e27ba90741dc73d9e2f71c8beb55f72fb342ebac9b1bf6195585a1a20d61f"
+  },
+  "versions": {
+   "python": "3.10.12",
+   "pytorch": "2.14.1+cu130",
+   "cuda_of_pytorch": "13.0",
+   "cudnn": 92400,
+   "numpy": "2.2.6",
+   "scipy": "1.15.3",
+   "driver": "580.196.07",
+   "cuda_of_driver": "CUDA Version: 13.0",
+   "nvcc": "release 12.9, V12.9.86",
+   "gxx": "11.4.0",
+   "gxx_of_mlir": "13.4.0",
+   "mlir": "LLVM version 18.1.8",
+   "system": "Linux",
+   "linux": "5.15.0-217-generic",
+   "libc": "glibc 2.35"
+  },
+  "processor": {
+   "name": "Intel(R) Xeon(R) Gold 6342 CPU @ 2.80GHz",
+   "level": "x86-64-v4"
+  },
+  "card": {
+   "name": "NVIDIA A40",
+   "count": 1,
+   "total_memory_bytes": 47697690624,
+   "memory_total_mib": 46068,
+   "ecc": "Enabled",
+   "power_limit_w": 300.0,
+   "compute_capability": "8.6"
+  },
+  "device_limit_bytes": {
+   "rule": "card size less what is in use before each row",
+   "card_bytes": 47697690624
+  },
+  "run_record": {
+   "file": "bench/schedule_data/runner-campaign-e74adb02.jsonl.run.json",
+   "commit": "910a8087",
+   "sha256": "a63728e162bdd514f6e32fc9fb877e665f1532d0f325f2770406f36e8b6a6792"
+  },
+  "runner_commit": "910a8087",
+  "calibration": {
+   "source": "shipped",
+   "raw": {
+    "memory": 553000000000.0,
+    "cache": 610000000000.0,
+    "holds": 6291456.0,
+    "library": 300000000000.0,
+    "apart": 222000000000.0,
+    "lines": 137000000000.0,
+    "launch": 6.3e-06,
+    "products": 25416666666.666668,
+    "fast": 137000000000.0,
+    "folds": 137000000000.0,
+    "crossing": 24490000000.0,
+    "processors": 84.0
+   },
+   "reached": {
+    "memory": 558530000000.0,
+    "cache": 1238300000000.0,
+    "holds": 6291456.0,
+    "library": 2889000000000.0,
+    "apart": 32189999999.999996,
+    "lines": 1863200000000.0,
+    "launch": 5.163934426229508e-06,
+    "products": 1336916666666.6667,
+    "fast": 4192200000000.0,
+    "folds": 47950000000.0,
+    "crossing": 25224700000.0,
+    "processors": 84.0
+   },
+   "machines_h_sha256": "2c3dcb0ccd54ddf4f3a4974c047a8585a7ffaffc917886c4658a886277cf775f"
+  },
+  "threads": 8,
+  "trials": {
+   "trials": 5,
+   "patience_s": 2.0,
+   "rounds": 9,
+   "warm_up_rounds": 2,
+   "limit_s": 180,
+   "watchdog_s": 300,
+   "tolerance": 2e-06
+  },
+  "clocks": "not set, as that takes rights that we do not have; read each second",
+  "scorer_commit": "a738c3582ce31d451721fd04bd872d01ee9ff493"
+ },
+ "python": {
+  "generator and scorer": "CPython 3.12",
+  "runner": "CPython 3.10.12"
+ },
+ "policy": {
+  "final_test": "once, on cases drawn by GPT; a failed test stays failed",
+  "source": "main at the commit above, no change of compose.h, score.h, machines.h, runtime, _choices, _composed, _apply, _stream, _rigid until it is judged",
+  "kernels": "a missed case keeps its kernel by hand and is listed with its cause"
+ },
+ "eligible_domain": {
+  "drawn_from": {
+   "low": {
+    "sizes": [
+     104,
+     112,
+     136,
+     152
+    ],
+    "coils": [
+     3,
+     4,
+     5
+    ]
+   },
+   "high": {
+    "sizes": [
+     184,
+     208,
+     232
+    ],
+    "coils": [
+     7,
+     9,
+     10
+    ]
+   }
+  },
+  "how": "domain.py lists what the planner of e74adb02 lists for a card (any.cu compiled for a processor) for all 56 directions at each size with all six coil counts, and for every graph that the generator can give at its own coils; capacity.py makes the table. Zeros in place of maps and images, masks and places from a generator with a seed of its own. Nothing timed, no case of a manifest made, nothing left out for its result",
+  "products": 6618,
+  "sizes": {
+   "104": {
+    "transform_lengths": [
+     13,
+     16,
+     24,
+     32,
+     40,
+     52,
+     96,
+     104,
+     208
+    ],
+    "fine_grid_off_the_grid": 144,
+    "fine_grid_of_the_convolution": 270,
+    "doubled_grid_on_a_card": 224,
+    "memory_estimate_bytes": {
+     "core": 5776787840,
+     "composition": 3446442944
+    },
+    "memory_estimate_case": {
+     "core": "off the grid, a volume, N, 10 coils",
+     "composition": "['basis', 0, 104, 5, 40, 5, 12], A, 5 coils"
+    }
+   },
+   "112": {
+    "transform_lengths": [
+     14,
+     16,
+     24,
+     32,
+     36,
+     40,
+     56,
+     108,
+     112,
+     224
+    ],
+    "fine_grid_off_the_grid": 144,
+    "fine_grid_of_the_convolution": 288,
+    "doubled_grid_on_a_card": 224,
+    "memory_estimate_bytes": {
+     "core": 5878338560,
+     "composition": 3653968832
+    },
+    "memory_estimate_case": {
+     "core": "off the grid, a volume, N, 10 coils",
+     "composition": "['basis', 0, 112, 5, 40, 5, 12], A, 5 coils"
+    }
+   },
+   "136": {
+    "transform_lengths": [
+     16,
+     17,
+     24,
+     32,
+     40,
+     44,
+     68,
+     132,
+     136,
+     272,
+     288
+    ],
+    "fine_grid_off_the_grid": 180,
+    "fine_grid_of_the_convolution": 360,
+    "doubled_grid_on_a_card": 288,
+    "memory_estimate_bytes": {
+     "core": 9869172224,
+     "composition": 4368780224
+    },
+    "memory_estimate_case": {
+     "core": "off the grid, a volume, N, 10 coils",
+     "composition": "['basis', 0, 136, 5, 40, 5, 12], A, 5 coils"
+    }
+   },
+   "152": {
+    "transform_lengths": [
+     16,
+     19,
+     24,
+     32,
+     40,
+     48,
+     76,
+     144,
+     152,
+     304,
+     320
+    ],
+    "fine_grid_off_the_grid": 192,
+    "fine_grid_of_the_convolution": 384,
+    "doubled_grid_on_a_card": 320,
+    "memory_estimate_bytes": {
+     "core": 12480553472,
+     "composition": 4922182592
+    },
+    "memory_estimate_case": {
+     "core": "off the grid, a volume, N, 10 coils",
+     "composition": "['basis', 0, 152, 5, 40, 5, 12], A, 5 coils"
+    }
+   },
+   "184": {
+    "transform_lengths": [
+     16,
+     23,
+     24,
+     32,
+     40,
+     60,
+     92,
+     180,
+     184,
+     368,
+     384
+    ],
+    "fine_grid_off_the_grid": 240,
+    "fine_grid_of_the_convolution": 480,
+    "doubled_grid_on_a_card": 384,
+    "memory_estimate_bytes": {
+     "core": 20478917120,
+     "composition": 10057280448
+    },
+    "memory_estimate_case": {
+     "core": "off the grid, a volume, N, 10 coils",
+     "composition": "['basis', 1, 184, 10, 40, 5, 12, 16], A, 10 coils"
+    }
+   },
+   "208": {
+    "transform_lengths": [
+     16,
+     24,
+     26,
+     32,
+     40,
+     68,
+     104,
+     204,
+     208,
+     416
+    ],
+    "fine_grid_off_the_grid": 270,
+    "fine_grid_of_the_convolution": 540,
+    "doubled_grid_on_a_card": 448,
+    "memory_estimate_bytes": {
+     "core": 30492404480,
+     "composition": 12255081408
+    },
+    "memory_estimate_case": {
+     "core": "off the grid, a volume, N, 10 coils",
+     "composition": "['basis', 1, 208, 10, 40, 5, 12, 16], A, 10 coils"
+    }
+   },
+   "232": {
+    "transform_lengths": [
+     16,
+     24,
+     29,
+     32,
+     40,
+     76,
+     116,
+     228,
+     232,
+     464,
+     512
+    ],
+    "fine_grid_off_the_grid": 300,
+    "fine_grid_of_the_convolution": 600,
+    "doubled_grid_on_a_card": 512,
+    "memory_estimate_bytes": {
+     "core": 43654911488,
+     "composition": 14721989568
+    },
+    "memory_estimate_case": {
+     "core": "off the grid, a volume, N, 10 coils",
+     "composition": "['basis', 1, 232, 10, 40, 5, 12, 16], A, 10 coils"
+    }
+   }
+  },
+  "lengths": "the lengths are those of the products as listed; a card fills the doubled grid off the grid with zeros up to doubled_grid_on_a_card, all lengths that the line kernels take. The general passes take every length in every product that they take at all: no way is refused for a length. The line kernels alone refuse the odd ones (13, 17, 19, 23, 29: the n/8 slices of the stack with a basis of 4); there the general passes run, and all their ways and the public call on a processor give the image within 3e-7 (24 x 40 in plane, own data)",
+  "fine_grids": "by FINUFFT's rule, even with factors 2, 3 and 5 at an oversampling of 1.25; computed, not read from a plan on the card",
+  "without_general_passes": {
+   "off the grid, a plane, A: NUFFT is no factor of passes": 42,
+   "off the grid, a plane, AH: NUFFT.H is no factor of passes": 42,
+   "off the grid, a volume, A: NUFFT is no factor of passes": 42,
+   "off the grid, a volume, AH: NUFFT.H is no factor of passes": 42,
+   "a filter of a real volume, A: RealFilter is no factor of passes": 42,
+   "off the grid, a volume, N: NUFFT is no factor of passes": 6
+  },
+  "files": {
+   "domain.py": "1addad35616b939544325fc7cf406ba8b08a230c659bbd3d02afb48572ac1a25",
+   "capacity.py": "872ca20858fbff0b5ebc49295bf014ae68bbde9cf90d5f1b429f46d3a33c9a44",
+   "domain.json": "f21752dad32906b9cdb93fa334374d6cb9e45723d711817633607b85d2b097e5",
+   "domain.jsonl.xz": "0bf4f3ed2508f99b4c879292f8696d86ceb500c14076d2c3c3320bed57913d64",
+   "domain-development.jsonl.xz": "c15223dd8f81f6d1d2be8a1043e03599dcda0230369c2feaeb036a68989c1763"
+  },
+  "memory_estimate": {
+   "status": "an engineering estimate, not a proven bound: capacity is uncertain. No size, graph or case is chosen or left out by it, and none may be. The hard limit of the card holds in the final run; a case that goes over it or is refused is a miss",
+   "rule": "arrays given + input + 3 outputs + the larger of 3 times the largest array between two factors and the scratch of the hungriest way listed + 2 GiB; off the grid also 2 fine grids of all coils and 2 of the convolution",
+   "card_bytes": 47697690624,
+   "drawn_line_counts": "domain.py draws one mask for each shape, so the counts of acquired lines it saw are no maxima. The estimate therefore takes every line as acquired in the rows of the group \"lines\"; the graphs of motion and slab have fixed counts, taken at the largest fraction",
+   "with_4_times": {
+    "why": "the rule had 4 first and was set to 3 after this result",
+    "over_the_card": [
+     {
+      "case": "off the grid, a volume, N, 9 coils",
+      "size": 232,
+      "times_4_bytes": 49565465088,
+      "times_3_bytes": 39901788672,
+      "largest_between_bytes": 9663676416,
+      "most_scratch_listed_bytes": 9663676416
+     },
+     {
+      "case": "off the grid, a volume, N, 10 coils",
+      "size": 232,
+      "times_4_bytes": 54392329728,
+      "times_3_bytes": 43654911488,
+      "largest_between_bytes": 10737418240,
+      "most_scratch_listed_bytes": 10737418240
+     }
+    ]
+   },
+   "why_not_all_at_once": "in the product that goes over (A^H A off the grid, in a volume, 232) the largest array is the doubled grid of 512^3 with all coils, and the scratch listed for the hungriest way is that one array: 9,663,676,416 and 10,737,418,240 bytes for 9 and 10 coils. Ways run one after another, and one way has one such array; the 2nd, 3rd and 4th stand for what an allocator may keep of earlier ways. At 204 the hungriest way took one of them (trial below); at 232 nobody has measured it, so it stays uncertain",
+   "against_development": "round 1: no peak of 248 rows goes over the estimate, first call included; the nearest is c11-07 at 0.72 of it. Not evidence for the convolution in a volume, which no development row runs (see off_the_grid_in_a_volume)"
+  },
+  "off_the_grid_in_a_volume": {
+   "correction": "domain.py runs without a card and took the choice of a processor between gridding and a convolution for A^H A of these rows. The earlier statement that the same product was measured at 2.1 GB at 256 compared two different ways and is withdrawn",
+   "predicted_for_the_A40": {
+    "gridding, one coil at a time": [
+     104,
+     112,
+     208
+    ],
+    "convolution on the doubled grid": [
+     136,
+     152,
+     184,
+     232
+    ]
+   },
+   "how": "src/mrlang/_schedules.py with the frozen calibration, 3 and 10 coils, function in 2 or 4 bytes; a prediction by the frozen rule, not run on the card",
+   "development": "192 and 256 grid, by the prediction and in all twelve rows of the campaign, so the final can meet a way that development did not run in a volume",
+   "in_the_estimate": "every coil on the doubled grid at all seven sizes, whichever way is taken",
+   "trial_on_the_A40": {
+    "what": "the frozen build and runner on core rows N, A and A^H off the grid in a volume at 204 with 10 coils, one start: a size that cannot be drawn, whose factor 17 makes the rule take the convolution. It shows that the runner handles this way; it is no result",
+    "rows": "https://github.com/mcencini/mrlang/blob/f2652e512c3921a1236a5e83e6225a543ed73211/bench/schedule_data/trial-204.jsonl",
+    "sha256": "5541afedc1eef2e8be6e79fcd82a2e7da4278e8074930a9abbd8cfad64c2ecb7",
+    "manifest_sha256": "57018256baa3f4cc50a1a14a99ddea28bbffd0a42269e246ad3fdab443a7ff4b",
+    "N": "convolution on a doubled grid of 448^3, valid by the scorer, 42.2 of 180 s, 23 ways timed, none out of memory; highest of any way 6,939 MiB on top of 1,228 MiB, that is 1.01 times one doubled grid of all coils (7,193,231,360 bytes) and not 3 or 4",
+    "A and A^H": "gridding, valid",
+    "limits": "C, the way by hand and the reference ran the same kernel; the 20 other ways agree with it within 3.8e-7. 232 takes more time and memory, not measured"
+   }
+  }
+ },
+ "used_evidence_ledger": {
+  "comments": [
+   "https://github.com/mcencini/mrlang/issues/412#issuecomment-8218001592",
+   "https://github.com/mcencini/mrlang/issues/412#issuecomment-8218457662"
+  ],
+  "judge": "https://github.com/mcencini/mrlang/issues/412#issuecomment-8218420610",
+  "since_then": "no timing that adds an exclusion. A40: only the sizes and the eight graphs of development, and 256 and 128 for the paper; the tests of the last night use small images and compare no ways. Searched on 2026-12-31 (Rome): bench, paper, docs, tools, examples and src of all 668 branches of the repository, for the seven sizes as cubes, powers and size arguments; bench and paper also for two equal axes",
+  "found_by_the_search": [
+   "volume 88 x 104^2 and planes 192 x 208^2 in docs/design/planes-in-cache.md: rows of a table that compares two kernels for lengths with a factor 13, from before the ledger and not in it",
+   "bench/timings.jsonl: 42 rows with two axes of 112, 17 with two of 208, none a cube"
+  ],
+  "reading": "by the rulings in 8218420610 and 8239652718 the base size is the n of the cube, so 104 and 208 stay",
+  "not_covered": "timings that nobody committed, on processors in other threads or in the lanes of the judge",
+  "canonical_graphs": "used_graphs are the 8 of the development manifest; no other graph is in any archive (8218457662)",
+  "ruling": {
+   "comment": "https://github.com/mcencini/mrlang/issues/412#issuecomment-8239652718",
+   "keep": [
+    104,
+    208
+   ],
+   "claim": "new matched workload geometries, not new transform lengths: 88 x 104^2 and 192 x 208^2 are previously timed dimensions"
+  }
+ },
+ "budgets": {
+  "library_bytes_ceiling": 934897136,
+  "library_rule": "the 52 files above and no others, so the sum is also the exact size; a run with another sum or hash is void",
+  "device_bytes": "card size less what is in use before each row",
+  "memory_cap_of_a_row": "max(H, rules) + 2 MiB, by the scorer",
+  "mrlang_memory_budget": "none is set by the runner"
+ },
+ "policy_references": {
+  "commit": "e74adb02e03c74c54c3cbda0897dab5eaef5974f",
+  "sha256": {
+   "runtime/common/compose.h": "21ba352b2f4626fd54c21c0cc30a52ca8925762cc1d161c42adf11075fe659ba",
+   "runtime/common/score.h": "d1fb2f58ac7f4a58eda1f76eb920a5ee79fbb65026ddcc8ce86d6d0b5eb24ed4",
+   "runtime/common/machines.h": "2c3dcb0ccd54ddf4f3a4974c047a8585a7ffaffc917886c4658a886277cf775f",
+   "runtime/common/schedules.h": "4b7aeae60b273ec3450a3509c988127ec348e001536006cf1a924936fb284977",
+   "runtime/common/schedule.h": "9d2bd2be824c5edb7dc3ca7720a2fd72b40e0660561251a5708b7cf3efb42b3a",
+   "runtime/common/search.h": "ab4e06ce4eb102671cb30a7b2301e3a91ad0e8d1a8fe4bcb3052a5be6b4a162b",
+   "runtime/common/budget.h": "a600789c2f8522e17dcd55edb858d3ea8e9ade037acb27b16c289d07bda970bd",
+   "runtime/cuda/lines/any.cu": "5a7c34483f10d3af8783dbb18dc36a45fd9c96a84c902a720148eb40053a9a73",
+   "runtime/cuda/lines/any.cuh": "6e2acc68765e726d36abca41c402e2b05432fd5de28b2f5672a8a1d1b6b775e8",
+   "runtime/cuda/lines/transform.h": "515a3a37c88d6fbc95b5076b20d814a8df7b333626c1f3c8c60f4cfafc27451f",
+   "runtime/cuda/lines/fits.h": "d96825eb588a927c09a93fabb40f3403dae82f9f65442dc4c031414b8716cad0",
+   "runtime/cuda/lines/planes.h": "24bb7f5b657666731bd29c02b49de3af309f785d2bfddc0d0192b32d963dd330",
+   "src/mrlang/_choices.py": "2fd53fc69453aaa0b04cc5c7b85e2b7402acec0486173ee11f6858d788df38db",
+   "src/mrlang/_composed.py": "bf941c454e3a285cc82950d8e52b034d2e6b30c5b080ebf6ce15d7e17561b827",
+   "src/mrlang/_apply.py": "4ec228752297d3381de324df09126ec3c7fb57196296865fb55e7002e71966eb",
+   "src/mrlang/_stream.py": "bce20b1d39de8816953ea693a61f9e0b82496018c338ab9b4bfe20459c875f1f",
+   "src/mrlang/_wisdom.py": "f24a932b1bf77e7b08daa7d63923c5123399986a2cd3de8dfb7fd1718f4b786c",
+   "src/mrlang/_schedules.py": "734b894b7d75c50387901d00acd37252e4e2798195e320a27a64abf322237614",
+   "src/mrlang/_rigid.py": "c252ff18c87afd55341210d89cea1a3eed1490677bbd019d6744f868c9b5a081",
+   "src/mrlang/_linop.py": "d3a85fa1dfcb90c08b3f8b6765d8c576939de41367b9db46d26013f4c26e1036",
+   "src/mrlang/_nufft.py": "cf85c34aea6b26621e86167d38cc4c730d01cb14f5319d0390f0058c654aaa47"
+  },
+  "ways_and_their_order": "compose.h lists them, score.h and machines.h predict their time, _composed.py `_every_way` and `_taken` choose",
+  "trials": {
+   "where": "src/mrlang/_choices.py lines 45 to 55",
+   "runs_a_way": 5,
+   "ways_timed_fully": 4,
+   "brief_ms": 2.0,
+   "patience_s": 2.0
+  },
+  "leaner_way": {
+   "where": "runtime/common/machines.h lines 167 to 187",
+   "within": 1.05,
+   "saves_more_than_bytes": 33554432
+  },
+  "launch_and_resources": "any.cu, any.cuh, fits.h, planes.h: a block holds at most 48 KiB of shared memory; coils side by side in a launch by `largest()`; a way that works in more than the way by the rules and the kernels is not tried (`_taken`)",
+  "wisdom": "src/mrlang/_wisdom.py; each start of a row is a new process with an empty file of its own, nothing is carried from row to row",
+  "machine_model": "shipped, not fitted on the server: values under build_and_runner.calibration"
+ },
+ "final_run_isolation": "from the first row to the end of the last no extraction, scoring, packing, checksum or copy and no other work of ours on the server; only a light look at the log now and then. The rule for contaminated rows holds without exception",
+ "card_tests": {
+  "on_a216192c": {
+   "failed": 7,
+   "causes": "six assertions `dropped` that a remembered choice (wisdom) makes false, and one KeyError \"ready\" in test_the_same_bits_as_through_ctypes, in test_choices.py and test_call.py"
+  },
+  "repair": "#827, merged as 655f99e9: tests only, 6 lines, not in the frozen commit",
+  "first_checked_on": "a processor only, which was no run on a card",
+  "on_the_A40": {
+   "report": "https://github.com/mcencini/mrlang/issues/412#issuecomment-8237732308",
+   "build": "the frozen one with the two test files of 655f99e9",
+   "test_choices.py": "90 passed",
+   "test_call.py": "74 passed, 1 skipped",
+   "file": "bench/schedule_data/card-tests-e74adb02.txt",
+   "commit": "f54add9eac7208703189cbd48478906c360f04a9",
+   "sha256": "cda0cce69f219f591d0f6bda33ca723d58c84e95c5cfc75b58fb10ee4cc1de60"
+  },
+  "limit": "where a product on a card needs several launches the test now states that no single one is kept; that is no proof of equal bits. test_rigid.py and the other card tests were not run again on this build"
+ }
+}

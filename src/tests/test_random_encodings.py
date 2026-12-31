@@ -619,8 +619,9 @@ def test_random_encodings_are_the_written_out_sum(some):
     for seed in range(40 * some, 40 * (some + 1)):
         try:
             off, close = differences(seed)
-        except NotImplementedError:
-            continue  # says that it does not exist
+        except NotImplementedError as why:
+            assert str(why), said(seed)  # says what does not exist
+            continue
         assert max(off.values()) < close, (off, said(seed))
 
 
@@ -629,7 +630,8 @@ def test_encodings_of_many_frames_are_the_written_out_sum(some):
     for seed in range(5 * some, 5 * (some + 1)):
         try:
             off, close = differences(seed, drawn_long)
-        except NotImplementedError:
+        except NotImplementedError as why:
+            assert str(why), said(seed, drawn_long)
             continue
         assert max(off.values()) < close, (off, said(seed, drawn_long))
 
@@ -641,7 +643,8 @@ def test_gradients_of_random_encodings_are_the_written_out_sums(some):
         off, close, says = gradients(seed)
         assert max(off.values()) < close, (off, said(seed))
         for (_, name), why in says.items():
-            assert why.startswith("NotImplementedError"), (name, why, said(seed))
+            assert why.startswith("NotImplementedError: "), why
+            assert len(why) > len("NotImplementedError: "), (name, said(seed))
 
 
 # --- with priors ----------------------------------------------------------------------

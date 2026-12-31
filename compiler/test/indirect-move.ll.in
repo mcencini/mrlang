@@ -1,0 +1,19 @@
+source_filename = "LLVMDialectModule"
+define void @move(ptr %0, ptr %1, i64 %2, i64 %3, i64 %4, ptr %5, ptr %6, i64 %7, i64 %8, i64 %9, ptr %10, ptr %11, i64 %12, i64 %13, i64 %14) {
+%16 = load <4 x i32>, ptr %1, align 4
+%17 = icmp ult <4 x i32> %16, <i32 $LIMIT, i32 $LIMIT, i32 $LIMIT, i32 $LIMIT>
+%18 = add <4 x i32> %16, <$BASES>
+%19 = sext <4 x i32> %16 to <4 x i64>
+%20 = getelementptr float, ptr %6, <4 x i64> %19
+%21 = call <4 x float> @llvm.masked.gather.v4f32.v4p0(<4 x ptr> %20, i32 4, <4 x i1> %17, <4 x float> zeroinitializer)
+%22 = sext <4 x i32> %18 to <4 x i64>
+%23 = getelementptr float, ptr %11, <4 x i64> %22
+call void @llvm.masked.scatter.v4f32.v4p0(<4 x float> %21, <4 x ptr> %23, i32 4, <4 x i1> %17)
+ret void
+}
+declare <4 x float> @llvm.masked.gather.v4f32.v4p0(<4 x ptr>, i32 immarg, <4 x i1>, <4 x float>) #0
+declare void @llvm.masked.scatter.v4f32.v4p0(<4 x float>, <4 x ptr>, i32 immarg, <4 x i1>) #1
+attributes #0 = { nocallback nofree nosync nounwind willreturn memory(read) }
+attributes #1 = { nocallback nofree nosync nounwind willreturn memory(write) }
+!llvm.module.flags = !{!0}
+!0 = !{i32 2, !"Debug Info Version", i32 3}

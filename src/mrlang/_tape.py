@@ -754,10 +754,12 @@ class Native:
         normal, plans = self._normal, self.plans
         if self.shared is not None and all(_lasting(w, normal) for w in self.whats):
             normal, plans = self.shared
+        # The gradient of a whole solve reads what this one step keeps in every turn.
+        results = _stream._ONE_STEP.get() and _native.halves()
         key = (
             (id(normal), self.like.dtype, self.like.device, _stream._SETTINGS.get()),
             _places._asked(),
-            (constant, self.pairs),
+            (constant, self.pairs, results),
             self.step.key(),
             tuple(self.marks),
             tuple(outputs),
@@ -766,7 +768,14 @@ class Native:
         plan = plans.get(key)
         if plan is None:
             whats = [normal if w is self._normal else w for w in self.whats]
-            how = tuple(outputs), tuple(learned), constant, self.like, self.pairs
+            how = (
+                tuple(outputs),
+                tuple(learned),
+                constant,
+                self.like,
+                self.pairs,
+                results,
+            )
             plan = Plan(normal, self.step, whats, shapes, *how)
             while len(plans) >= PLANS:
                 plans.pop(next(iter(plans)))
@@ -1085,7 +1094,7 @@ class _Step(Once):
         ctx.drawn = {}  # the random shifts of its proximal steps
         how = spent, ctx.drawn, reads
         made, saved, _ = plan.forward(needs, values, inputs, *how)
-        ctx.unread = ()  # see ``last``
+        ctx.unread, ctx.rough = (), {}  # see ``last``
         others = [t for t, gone in zip(inputs, spent, strict=True) if not gone]
         sizes = [t.numel() * t.element_size() for t in saved]
         saved, ctx.shapes = _lighter(saved, [*made, *others], plan.halved)
@@ -1104,6 +1113,7 @@ class _Step(Once):
     def backward(ctx, *grads):
         given = tuple(g is not None for g in grads)
         unread, ctx.unread = ctx.unread, ()
+        rough, ctx.rough = ctx.rough, {}
         some = tuple(n and i not in unread for i, n in enumerate(ctx.needs))
         if not any(given) or (unread and not any(some)):
             return (None,) * (7 + len(ctx.needs))
@@ -1111,7 +1121,12 @@ class _Step(Once):
         spent = tuple(ctx.owned and alone(g) for g in grads if g is not None)
         if len({id(g) for g in grads if g is not None}) < len(spent):
             spent = ()
-        grads = [g.resolve_conj().contiguous() for g in grads if g is not None]
+        grads = [
+            rough.get(i) or g.resolve_conj().contiguous()
+            for i, g in enumerate(grads)
+            if g is not None
+        ]
+        rough.clear()
         saved = _back(ctx)
         fresh = [
             away is not None or shape is not None
@@ -1248,19 +1263,26 @@ def one_list(made, begin):
     return node if _source(begin) in reads else None
 
 
-def last(made, begin) -> None:
+def last(made, begin, total) -> list:
     """Says that the step which made ``made`` of ``begin`` is transposed once more, for
-    what it read beside them: nobody reads the gradients of ``begin`` then."""
-    node = one_list(made, begin)
+    what it read beside them: nobody reads the gradients of ``begin`` then.  Returns the
+    gradients ``total`` to go on with: what is in halves of them goes past PyTorch."""
+    node, total = one_list(made, begin), list(total)
     if node is not None and node.device is None:  # nothing in it is learned
         first, inputs = _source(begin), node.next_functions[-len(node.needs) :]
         node.unread = tuple(i for i, (f, _) in enumerate(inputs) if f is first)
+        for i, v in enumerate(total):
+            if isinstance(v, _native.Rough):
+                node.rough[made[i].output_nr] = v
+                total[i] = v.tensor.new_zeros(()).expand(v.shape)
+    return [v.wide() if isinstance(v, _native.Rough) else v for v in total]
 
 
-def _iterating(made, begin, source, moving, own, mixed: bool):
+def _iterating(made, begin, source, moving, own, mixed: bool, rough=False):
     """The list that transposes the step which made ``made`` of ``begin`` again and
     again (``Step::adjoint``), for its arrays ``moving``.  ``own``: for which of them a
-    turn adds one from outside, or None where it adds up the terms.  Returns the step's
+    turn adds one from outside, or None where it adds up the terms.  ``rough``: duals
+    that start as zero may be in half precision.  Returns the step's
     node, the list, what it reads of the step, and ``moving`` in the order of the step's
     inputs and of its outputs.  None where the step is not one list."""
     node = one_list(made, begin)
@@ -1285,7 +1307,7 @@ def _iterating(made, begin, source, moving, own, mixed: bool):
         return None
     some = tuple(i is not None for i in inputs)
     added = () if own is None else tuple(i in own for i in order)
-    how = node.needs, some, after, added, mixed
+    how = node.needs, some, after, added, mixed, rough
     if how not in plan._repeated:
         try:
             run, wants = plan.step.adjoint(*how)
@@ -1322,7 +1344,13 @@ def settled(made, begin, source, grads, iters: int, tol: float):
     own = [i for i, g in enumerate(grads) if g is not None]
     if not own or not set(own) <= set(moving):
         return None
-    found = _iterating(made, begin, source, moving, own, tol > 0)
+    like = node.plan.like
+    shapes = {i: node.plan.shapes[made[i].output_nr] for i in moving}
+    zero = [math.prod(shapes[i]) for i in moving if i not in own]  # at the start
+    rough = not tol and iters <= _native.ROUGH and _native.halves()
+    rough = rough and like.dtype == torch.complex64
+    rough = rough and max(zero, default=0) * like.element_size() >= _HALVED
+    found = _iterating(made, begin, source, moving, own, tol > 0, rough)
     if found is None or any(isinstance(w, LinearSolve) for w in found[0].plan.whats):
         return None
     _, run, inputs, order, sorts = found
@@ -1330,9 +1358,13 @@ def settled(made, begin, source, grads, iters: int, tol: float):
     state = [at + sorts.index(i) for i in order]
     for k, i in enumerate(sorts, at):
         shape = run.cells[run.inputs[k]]
-        inputs.append(grads[i].clone() if i in own else run.like.new_zeros(shape))
+        if k in run.halves:  # its own shape, for what comes back
+            inputs.append(torch.empty(shapes[i], dtype=like.dtype, device="meta"))
+        else:
+            inputs.append(grads[i].clone() if i in own else run.like.new_zeros(shape))
     inputs += [grads[i] for i in order if i in own]
-    found = run.repeat(inputs, state, [node.values], iters, tol, drawn=node.drawn)
+    how = {"drawn": node.drawn, "wide": True}
+    found = run.repeat(inputs, state, [node.values], iters, tol, **how)
     if found is None:
         return None
     total = [None] * len(grads)
@@ -1394,7 +1426,17 @@ class Plan:
     layouts and systems by number, ``outputs`` the arrays it returns, of ``shapes``."""
 
     def __init__(
-        self, normal, step, whats, shapes, outputs, learned, constant, like, pairs=False
+        self,
+        normal,
+        step,
+        whats,
+        shapes,
+        outputs,
+        learned,
+        constant,
+        like,
+        pairs=False,
+        results=False,
     ) -> None:
         self.pairs = pairs  # see ``Native.pairs``
         self.normal, self.step, self.whats = normal, step, list(whats)
@@ -1404,6 +1446,8 @@ class Plan:
         self.halved = _halved(normal, whats)
         self.shapes = shapes
         self._grids = [self._describe(i, w) for i, w in enumerate(whats)]
+        if results:  # see ``Step::result`` (runtime/common/list.h)
+            step.results()
         inputs = step.finish(outputs, learned, constant, _on_card(self.device))
         self.none = (False,) * len(inputs)
         self._forward: dict = {}
@@ -1537,11 +1581,18 @@ class Plan:
         ``needs`` one, or without the scalars' fewer.  ``fresh``: ``saved`` are copies
         that nobody else reads."""
         packed = tuple(isinstance(t, _Packed) for t in saved)
-        key = needs, some, given, spent if any(spent) else (), fresh, packed
+        rough = tuple(isinstance(g, _native.Rough) for g in grads)
+        key = needs, some, given, spent if any(spent) else (), fresh, packed, rough
         if key not in self._backward:
             made, *where = self.step.backward(*key)
             self._backward[key] = Compiled(self, made), *where
         run, wants, places = self._backward[key]
+        for i, g in enumerate(grads):
+            if rough[i] and len(wants) + i in run.halves:
+                run.list.scaled(g.unit)
+                grads[i] = g.tensor
+            elif rough[i]:
+                grads[i] = g.wide()
         inputs = [*(saved[i] for i in wants), *grads]
         saved.clear()  # what is unpacked goes
         made = run.run(values, inputs, drawn)
@@ -1566,24 +1617,49 @@ class _Cells(_native.Pool):
         super().__init__(
             [torch.empty(s, dtype=dtype, device="meta") for s in shapes], device
         )
-        #: (place, first, count): it lies over the memory of so many others.
-        self.over = over
+        # A prior can borrow one or both solve vectors. Several priors
+        # can use the same group at different times. Validate the groups
+        # once, before a list can install pointers to any of their views.
+        self._blocks = {}
+        self._shared = set()
+        for k, first, count in over:
+            if (
+                count not in (1, 2)
+                or not 0 <= k < len(self.buffers)
+                or not 0 <= first <= len(self.buffers) - count
+                or k in self._shared
+            ):
+                raise ValueError("invalid solver overlay")
+            self._shared.add(k)
+            if first not in self._blocks:
+                group = range(first, first + count)
+                if any(
+                    i in self._shared
+                    or self.buffers[i].shape != self.buffers[first].shape
+                    for i in group
+                ):
+                    raise ValueError("overlapping or mismatched solver overlay")
+                self._shared.update(group)
+                self._blocks[first] = (count, [])
+            length, borrowers = self._blocks[first]
+            if count != length:
+                raise ValueError("inconsistent solver overlay width")
+            borrowers.append(k)
 
     def filled(self, given: dict) -> list[torch.Tensor]:
         """The arrays with memory: that ``given`` for some places."""
-        made, blocks = {i: _plain(t) for i, t in given.items()}, {}
-        for k, first, count in self.over:
-            size = max(self.buffers[k].numel(), count * self.buffers[first].numel())
-            blocks[first] = max(blocks.get(first, (0, 0)), (size, count))
-        for first, (size, count) in blocks.items():
-            block = torch.empty(size, dtype=self.dtype, device=self.device)
+        if not self._shared.isdisjoint(given):
+            raise ValueError("solver overlay would replace a supplied buffer")
+        made = {i: _plain(t) for i, t in given.items()}
+        for first, (count, borrowers) in self._blocks.items():
             n, shape = self.buffers[first].numel(), self.buffers[first].shape
+            size = max(count * n, max(self.buffers[k].numel() for k in borrowers))
+            block = torch.empty(size, dtype=self.dtype, device=self.device)
             for j in range(count):
                 made[first + j] = block[j * n : (j + 1) * n].view(shape)
-            for k, at, _ in self.over:
-                if at == first:
-                    b = self.buffers[k]
-                    made[k] = block[: b.numel()].view(b.shape)
+            for k in borrowers:
+                b = self.buffers[k]
+                made[k] = block[: b.numel()].view(b.shape)
         return [
             (
                 made[i]
@@ -1774,10 +1850,12 @@ class Compiled:
         mixing=None,
         drawn=None,
         priors=(),
+        wide=False,
     ):
         """See ``Plan.repeat``: the ``inputs`` of the list, of which those numbered
         ``state`` are the last turn's arrays.  ``beside``: the square of the norm of
-        what else belongs to them where the list measures how far it goes."""
+        what else belongs to them where the list measures how far it goes.  ``wide``:
+        those that are in halves are wanted too, as ``Rough``."""
         sizes = [math.prod(self.cells[self.inputs[k]]) for k in self.idle]
         sizes = [size / max(self.like.numel(), 1) for size in sizes]
         if sizes and _stream.apart(self.like, self.vectors, self.device, sizes):
@@ -1791,8 +1869,9 @@ class Compiled:
             given = dict(zip(self.inputs, inputs, strict=True))
             for k in self.halves:  # all zero, see ``roughly``
                 at = self.inputs[k]
-                inputs[k].untyped_storage().resize_(0)
-                given[at] = inputs[k].new_zeros(self.cells[at])
+                if not inputs[k].is_meta:
+                    inputs[k].untyped_storage().resize_(0)
+                given[at] = self.like.new_zeros(self.cells[at])
             pool = self.pool
             with self._arrays(given):
                 pool.moves = len(self.cells)
@@ -1803,13 +1882,17 @@ class Compiled:
                     made = [
                         (
                             torch.empty(inputs[k].shape, device="meta")
-                            if k in self.halves
+                            if k in self.halves and not wide
                             else pool.at(self.inputs[k])
                         )
                         for k in state
                     ]
                 finally:
                     pool.moves = 0
+            for i, k in enumerate(state if wide else ()):
+                if k in self.halves:
+                    how = self.list.unit(), tuple(inputs[k].shape)
+                    made[i] = _native.Rough(made[i], *how)
             return made, self.list.done()
 
     @property

@@ -300,7 +300,8 @@ def gap(seed, draw=draw):
     fast = how["solver"] == "fista"
     step, rho = 0.9 / (1.1 * most), 0.5 * most
     network = how["network"] and not any(shifted(p) for p in own)
-    y, c = b.clone().requires_grad_(network), torch.sin(b * 5 / b.abs().max())
+    y = b.clone().requires_grad_(network)
+    c = torch.sin(b * 5 / b.abs().max().clamp_min(1e-30))  # an empty mask: zeros
     x0 = b / most * torch.exp(1j * b.abs()) if how["start"] else None
     first = None if x0 is None else x0.to(torch.complex64)
     less = 0.2 if how["falling"] and how["pqr"] == "optimized" else 1.0
@@ -451,7 +452,8 @@ def test_random_solves_are_the_written_out_iterations(some):
     for seed in range(40 * some, 40 * (some + 1)):
         try:
             off, close = gap(seed)
-        except NotImplementedError:
+        except NotImplementedError as why:
+            assert str(why), told(seed)  # says what does not exist
             continue
         assert max(off.values()) < close, (off, told(seed))
 

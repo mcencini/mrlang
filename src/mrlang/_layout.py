@@ -52,9 +52,11 @@ from ._linop import (
     _real_parts,
     adjoint_pair,
     as_given,
+    refilled,
     weighed,
 )
 from ._rewrite import _plain, planes
+from ._rounding import halves
 from ._shape import Permute, Reshape
 
 
@@ -392,6 +394,8 @@ def plan(
         return None
     if not isinstance(normal, LinearOperator) or normal.ishape != tuple(b.shape):
         return None
+    if b.ndim < 3:  # Both Flat and a sum of Flats need a volume.
+        return None
     inner, real, weight = about_image(normal)
     if any(_lattice.stand_in(op, device) is not op for op in (normal, inner)):
         return None  # short transforms: the maps are read as they lie
@@ -414,16 +418,36 @@ def plan(
         G = p.transform(tuple(shape))
         if G is not None and type(G) not in (Gradient, Strained, Pair):
             return None
-    laid = Order(order, None)
-    made = found.lies(weight)
-    one = made.terms[0][1] if type(found) is Several else made
-    one = weighted(one)[0]
-    if not _runtime.line_kernel(one, device):
+    made = _laid(normal, found, real, weight, device)
+    if made is None:
         return None
-    if real is not None:
-        made = real_around(made, device)
+    laid = Order(order, None)
     laid.normal = made
     return laid, priors
+
+
+def _laid(normal, found, real, weight, device) -> LinearOperator | None:
+    """The operator that ``plan`` puts in the place of ``normal`` on a processor, or
+    None where no kernel takes it.  Kept with ``normal`` until a weight is written into:
+    what is planned for it stays with it, and planning takes as long as several
+    iterations on a small volume."""
+    # Not with a large phase, of which it has a copy.
+    small = weight is None or weight.numel() * weight.element_size() <= SMALL
+    plain = type(found) is Flat and small
+    seen = _written(normal._factors()) if plain else None
+    key = "laid", device
+    kept = None if seen is None else normal._kept.get(key)
+    if kept is not None and kept[0] == seen:
+        return kept[1]
+    made = found.lies(weight)
+    one = made.terms[0][1] if type(found) is Several else made
+    if not _runtime.line_kernel(weighted(one)[0], device):
+        made = None
+    elif real is not None:
+        made = real_around(made, device)
+    if seen is not None:
+        normal._kept[key] = seen, made
+    return made
 
 
 def _on_card(normal, priors, b: torch.Tensor, applications: int, lend=None):
@@ -732,7 +756,7 @@ def rounded(normal, priors, device):
     from . import priors as P  # made on top of the solvers
 
     device = torch.device(device)
-    if device.type != "cuda" or not isinstance(normal, LinearOperator):
+    if not halves() or device.type != "cuda" or not isinstance(normal, LinearOperator):
         return normal
     if not any(_settles(p, P) for p in priors):
         return normal
@@ -1156,17 +1180,19 @@ def _volume(space) -> tuple[int, ...]:
 
 def _alike(f: LinearOperator, axis: int) -> tuple[int, ...]:
     """The axis of the weights of ``f`` that is ``axis`` of the volume, where
-    they are alike along it.  Read off the values where nothing else says so."""
+    they are alike along it.  Read off the values where nothing else says so and
+    they are there to stay."""
     w, matrix = as_given(f), type(f) is Mix
     at = w.dim() - 3 + axis
     if at < int(matrix):  # not given at all
         return ()
     known = w.shape[at] == 1 != f.oshape[axis - 3]
     known = known or (not matrix and len(f.oshape) - 3 + axis in f._constant)
-    return (at,) if known or _same(w, at) else ()
+    lasts = not refilled(_plain(f)[0])
+    return (at,) if known or (lasts and _same(w, at)) else ()
 
 
-#: Bytes that may stay on a card between two solves.
+#: Bytes that may stay on a device between two solves.
 SMALL = 1 << 20
 
 
@@ -1199,6 +1225,10 @@ def _flat(normal: LinearOperator, axes: Sequence[int] = (2, 1, 0)):
     found = normal.__dict__.get("_apart")
     if found is not None:  # made in this form (_encodings._stacked)
         return found if found.order[0] - found.lead in axes else None
+    # VolumeIntoPlanes requires at least three input axes. Reject a plane
+    # before walking its weights, even on a hit in the layout cache.
+    if len(normal.ishape) < 3:
+        return None
     factors, key = normal._factors(), ("flat", *axes)
     seen = _written(factors)
     kept = None if seen is None else normal._kept.get(key)

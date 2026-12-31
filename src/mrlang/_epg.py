@@ -32,6 +32,7 @@ import torch
 
 from ._autograd import plain
 from ._call import call
+from ._epg_profile import ARRAY, _borrow, _check_forward, _check_maps, _check_profile
 from ._links import (
     BY_DELAY,
     BY_EFFICIENCY,
@@ -56,13 +57,12 @@ from ._pools import (
     saturated,
     uniform_t2,
 )
-from ._repeats import outputs, period_of, simulated
+from ._repeats import outputs, period_of, refresh, simulated
 from ._runtime import kernel
 from ._transition import BINS, FARTHEST, HARD, PulseShape, reach_of, transition_table
 
 # Keep in step with compiler/lib/Dialect/MRI/LowerEPG.cpp.
 NEW_INTERVAL, NEW_FLIP, FIXED, NEW_PHASE, SPOIL, INVERT = 1, 2, 4, 8, 16, 32
-ARRAY = 64
 NEW_TIME, NEW_LAPSE = 1, 2
 COEFFICIENTS = 8  # of a temporal basis, per launch on a card
 MAX_SHIFT = 2  # orders of dephasing per table row
@@ -208,6 +208,7 @@ class Train:
         self.leaves: list[torch.Tensor] = []
         self.shims: list[torch.Tensor] = []
         self.arrays: list[Waveforms] = []
+        self._cuts: dict[tuple[int, int], tuple] = {}
 
     def _leaf(self, value) -> int | None:
         if not (isinstance(value, torch.Tensor) and value.requires_grad):
@@ -236,6 +237,58 @@ class Train:
         self.shims.append(weights)
         return len(self.shims) - 1
 
+    def _pieces(self, shape: PulseShape, parts: int) -> list:
+        """``shape.pieces``, the same for every pulse of the train that plays them: each
+        has a table.  A shape makes them anew where PyTorch does not tell of a change.
+        """
+        raw = torch.as_tensor(shape.waveform)
+        key = (id(shape), parts)
+        try:
+            # detach() removes the tangent; inspect the original even in inference mode.
+            with torch.inference_mode(False):
+                dual = torch.autograd.forward_ad.unpack_dual(raw).tangent is not None
+        except RuntimeError:
+            dual = True
+        if dual:
+            self._cuts.pop(key, None)
+            return shape.pieces(parts)
+        w = raw.detach()
+        mode = (
+            torch.is_grad_enabled(),
+            torch.is_inference_mode_enabled(),
+            raw.requires_grad,
+        )
+        _, values, pieces, old_mode, stamps = self._cuts.get(
+            key, (None, None, None, None, None)
+        )
+        if (
+            values is None
+            or old_mode != mode
+            or not torch.equal(values, w)
+            or not all(
+                (
+                    torch.equal(p.waveform, stamp)
+                    if isinstance(stamp, torch.Tensor)
+                    else p.waveform._version == stamp
+                )
+                for (_, _, p), stamp in zip(pieces, stamps, strict=True)
+            )
+        ):
+            pieces = tuple(shape.pieces(parts))
+            # The pieces are also exposed through events. Inference tensors
+            # have no version counter, so retain values for those only.
+            stamps = tuple(
+                (
+                    p.waveform._version
+                    if type(p.waveform) is torch.Tensor
+                    and not p.waveform.is_inference()
+                    else p.waveform.detach().clone()
+                )
+                for _, _, p in pieces
+            )
+            self._cuts[key] = shape, w.clone(), pieces, mode, stamps
+        return list(pieces)
+
     def pulse(
         self,
         flip: float,
@@ -260,7 +313,7 @@ class Train:
         if parts > 1:
             if shape is None:
                 raise ValueError("only a pulse with a shape is played in parts")
-            for fraction, seconds, piece in shape.pieces(parts):
+            for fraction, seconds, piece in self._pieces(shape, parts):
                 self.wait(seconds / 2)
                 self.pulse(fraction * flip, phase, piece, shim)
                 self.wait(seconds / 2)
@@ -435,23 +488,50 @@ class Tables:
 
     def across_slice(self) -> list[Tables]:
         """The same tables at each position across the slice."""
+        refresh(self)
         if "_across" not in self.__dict__:
             period_of(self)  # looked for once
             self._across = []
             for p in range(self.profile.shape[0]):
                 one = copy.copy(self)  # shares what is already on a device
                 one.profile, one._profiles = self.profile[p : p + 1], {}
+                # Share period discovery, never another position’s rotations.
+                one._repeats = {"period": self._repeats["period"]}
+                if "_inputs" in self.__dict__:
+                    # Inference inputs have snapshots. Reuse their slices,
+                    # including a single shared copy of the pulse columns.
+                    schema, stamps = self._inputs
+                    witness = stamps[-1][1]
+                    if isinstance(witness, torch.Tensor):
+                        witness = witness[p : p + 1]
+                    one._inputs = schema, (*stamps[:-1], (one.profile, witness))
+                one.__dict__.pop("_across", None)
+                one.__dict__.pop("_copies", None)
                 self._across.append(one)
         return self._across
 
     def profile_on(self, device: torch.device, whole: bool = False) -> torch.Tensor:
         """The rotations at the first position, ``(shapes, knots, 8)``, or at
         the ``whole`` of them, ``(positions, shapes, knots, 8)``."""
+        if device.type == "cpu":
+            refresh(self)
+        if self.profile is None:
+            raise ValueError("EPG launch needs an active profile")
         cache = self.__dict__.setdefault("_profiles", {})
         key = str(device), whole
         if key not in cache:
+            if self.profile.ndim != 4 or not self.profile.shape[0]:
+                raise ValueError("invalid EPG profile positions")
             some = self.profile if whole else self.profile[0]
-            cache[key] = some.contiguous().to(device)
+            if device.type == "cpu" and not some.is_contiguous():
+                with torch.inference_mode(False), torch.no_grad():
+                    materialized = some.contiguous().to(device)
+                cache[key] = materialized
+                self.__dict__.setdefault("_copies", []).append(
+                    (materialized, materialized._version)
+                )
+            else:
+                cache[key] = some.contiguous().to(device)
         return cache[key]
 
     @property
@@ -461,6 +541,8 @@ class Tables:
     def on(self, device: torch.device, basis: torch.Tensor | None):
         """The kernel's table arguments on a device; ``basis`` (samples,
         coefficients) makes it project on it."""
+        if device.type == "cpu":
+            refresh(self)
         # Inference tensors have no version counter. Identity does not establish
         # that their values are unchanged: rebuild their numerical projection.
         key = None
@@ -1028,9 +1110,32 @@ def simulate(
     voxels = signal.shape[-1]
     if voxels == 0:
         return
+    if basis is not None:
+        # The projected kernel divides the output row count by the number
+        # of coefficients and uses the quotient to index part boundaries.
+        if (
+            basis.ndim != 2
+            or tables.parts < 1
+            or not basis.shape[0]
+            or basis.shape[0] * tables.parts != tables.samples
+            or signal.shape != (basis.shape[1] * tables.parts, voxels)
+        ):
+            raise ValueError("invalid EPG projection basis, parts or output rows")
+        if not basis.shape[1]:
+            return
+    args = (tables, tissue, signal, basis, wrt, amplitude, chain, jacobian)
+    if device.type == "cpu" and tables.profile is not None:
+        with _borrow(tables, tissue, (basis, amplitude, chain), (signal, jacobian)):
+            return _simulate(*args)
+    return _simulate(*args)
+
+
+def _simulate(tables, tissue, signal, basis, wrt, amplitude, chain, jacobian):
+    device, voxels = signal.device, signal.shape[-1]
     given = (basis, wrt, amplitude, chain, jacobian)
-    if tables.profile is not None and not REPEATED:
-        if simulated(tables, tissue, signal, *given):
+    if tables.profile is not None:
+        checked = _check_forward(tables, tissue, signal, *given)
+        if not REPEATED and simulated(tables, tissue, signal, *given, checked):
             return
     several = tables.profile is not None and tables.profile.shape[0] > 1
     # A card's kernels without pools take the mean themselves.
@@ -1165,14 +1270,25 @@ def _launch(
     keep = [tissue["T1"], tissue["T2"]] + ([b1] if b1 is not None else [])
     keep += [tissue[name] for name in (*PROPERTIES[3:7], "velocity") if name in tissue]
     if tables.profile is not None:
+        _check_maps(keep, voxels, device)
         whole = averages(kind, capacity)
-        keep.append(tables.profile_on(device, whole))
+        profile = tables.profile_on(device, whole)
+        keep.append(profile)
         if whole:  # the kernel adds to them
             signal.zero_()
             if jacobian is not None:
                 jacobian.zero_()
+    driven = None
     if "shims" in kind:
-        keep.append(driven_rows(tissue))
+        driven = driven_rows(tissue)
+        keep.append(driven)
+    if tables.profile is not None:
+        _check_profile(
+            *(fixed, profile, b1, voxels, driven, tables.lengths is not None),
+            whole=whole,
+            device=device,
+            rows=tables.pulse_ints,
+        )
     keep += extra
     out = [torch.view_as_real(signal).flatten(-2)]
     if fit:

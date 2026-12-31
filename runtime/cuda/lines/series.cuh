@@ -307,8 +307,47 @@ MRLANG_DEVICE void series_block(const Series& f, const Map& map, L l, const cplx
 		return;
 	}
 
-	if (Ends && (nullptr != f.last.p))
-		entries([&](unsigned i, unsigned r, size_t g, size_t) { total += f.last(g, sum[i][r]); });
+	if (Ends && (nullptr != f.last.p)) {
+
+		/* All of a thread's places at once.  A load beside the sum in double precision made it
+		 * wait for the memory once a place: 32 frames of 256^2, A40, 0.77 ms in conjugate
+		 * gradients and 0.45 with a gradient step, which reads as much.  p is the image, but
+		 * places kept over the transforms would cost every other step their registers. */
+		entries([&](unsigned i, unsigned r, size_t g, size_t) { in[i][r] = f.last.p[g]; });
+
+		entries([&](unsigned i, unsigned r, size_t, size_t) { sum[i][r] = cadd(sum[i][r], cscale(in[i][r], f.last.lam)); });
+
+		/* The places along the readout and along a line are known: no divisions for them. */
+		const unsigned plane = (unsigned)nx * P, begin = (unsigned)(f.last.p - f.last.whole + image * f.next);
+		const bool planes = (0 == begin % plane) && (0 == (unsigned)f.between_ranks[0] % plane);
+
+		f.last.each_axis([&](auto axis) {
+
+			constexpr unsigned K = decltype(axis)::value;
+			cplx ahead[N][R], behind[N][R];
+			const unsigned k = K;
+			const bool along = planes && (1 == f.last.stride[k]) && (nx == f.last.size[k]);
+			const bool across = planes && (nx == f.last.stride[k]) && (P == f.last.size[k]);
+
+			entries([&](unsigned i, unsigned r, size_t g, size_t) {
+
+				unsigned c, j;
+				split(tid + i * nthreads, T, &c, &j);
+
+				const unsigned place = along ? (unsigned)x0 + c : across ? j : f.last.template place<K>(g);
+
+				f.last.template beside<K>(g, place, &ahead[i][r], &behind[i][r]);
+			});
+			entries([&](unsigned i, unsigned r, size_t, size_t) {
+
+				sum[i][r] = f.last.template bent<K>(in[i][r], ahead[i][r], behind[i][r], sum[i][r]);
+			});
+		});
+		entries([&](unsigned i, unsigned r, size_t, size_t) {
+
+			total += (double)(in[i][r].x * sum[i][r].x + in[i][r].y * sum[i][r].y);
+		});
+	}
 
 	if (f.adds)
 		entries([&](unsigned i, unsigned r, size_t, size_t to) { sum[i][r] = cadd(f.dst[to], sum[i][r]); });

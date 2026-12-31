@@ -57,7 +57,8 @@ def lbfgs(
     ``cg`` does, with more memory.
 
     The memory is that of ``x``, a direction, a gradient, and ``2 memory`` arrays of
-    what is remembered, which are in half precision for a complex image of 32 MiB or
+    what is remembered. Half precision is used for
+    a complex image of 32 MiB or
     more (``MRLANG_HALVES=0`` keeps them in full).  The result is not differentiable.
     """
     starts, several = unknowns(x0, "lbfgs")

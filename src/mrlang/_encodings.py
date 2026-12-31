@@ -31,12 +31,14 @@ from ._linop import (
     bare,
 )
 from ._nufft import NUFFT
+from ._origin import noted
 from ._partial_fourier import RealImage
 from ._sampled import Sampled
 from ._shape import Permute
 from ._wave import written_out
 
 
+@noted
 def Sense(  # noqa: N802
     maps: torch.Tensor,
     image_shape: Sequence[int] | None = None,
@@ -56,6 +58,11 @@ def Sense(  # noqa: N802
     **nufft,
 ) -> LinearOperator:
     """Parallel-imaging encoding: image to every coil's k-space.
+
+    Keep weights created inside ``torch.inference_mode()`` fixed for the
+    lifetime of this operator and its derivatives. They have no version
+    counters. For in-place updates, create the weights outside inference
+    mode, even when running the operator inside it.
 
     Cartesian unless ``traj`` is given:
 
@@ -137,8 +144,9 @@ def Sense(  # noqa: N802
         then the real image under it, for partial Fourier data.  The encoding
         followed by ``mr.RealImage(phase)``; see there.
     toeplitz_storage : ``torch.float32`` or ``torch.bfloat16``, optional
-        With ``traj``: how the function of the normal operator is kept.  Large
-        ones are rounded to bfloat16 unless told otherwise, which moves the
+        With ``traj``: how the function of the normal operator is kept.
+        Unless told otherwise, here or by ``MRLANG_HALVES=0``,
+        large ones are rounded to bfloat16, which moves the
         gradient through a long solve by a few per cent; ``torch.float32`` keeps
         them exact at twice the memory.  Figures under ``storage`` of ``NUFFT``.
     **nufft
@@ -337,6 +345,7 @@ def _covered(ndim: int, mask: torch.Tensor, basis) -> tuple[int, ...]:
     return spatial if basis is None else (basis.shape[0], *spatial)
 
 
+@noted
 def DynamicNUFFT(  # noqa: N802
     traj: torch.Tensor,
     image_shape: Sequence[int],
@@ -528,6 +537,8 @@ def _zero_filled_items(terms, coils: int):
     if not all(
         type(A) is NUFFT
         and not A.adjoint
+        and (A.storage, A._unrounded)
+        == (transforms[0].storage, transforms[0]._unrounded)
         and A.basis is None
         and A.toeplitz in (True, "lines")
         and tuple(A.ishape) == (coils, *spatial)
@@ -549,7 +560,7 @@ def _zero_filled_items(terms, coils: int):
                 return
             yield factors[2].weights * abs(a) ** 2, factors[3]
 
-    return made(), transforms[0].storage
+    return made(), torch.float32 if transforms[0]._unrounded else transforms[0].storage
 
 
 def series_normal(terms, coils: int):
@@ -560,7 +571,7 @@ def series_normal(terms, coils: int):
     the transforms are not alike or have a basis.
 
     The functions are made one after the other into their places, in bfloat16
-    once they are large (bartorch's ``to_bf16``)."""
+    once they are large and rounding is enabled (bartorch's ``to_bf16``)."""
     found = _zero_filled_items(terms, coils)
     if found is None:
         return None
@@ -1018,6 +1029,24 @@ def _of_maps(chain) -> torch.device | None:
     return (maps.kernels if hasattr(maps, "kernels") else as_given(maps)).device
 
 
+def _segments_by_score(transform, images: int) -> tuple[float, float]:
+    """The seconds of A^H A on a card with so many images beside each other, as a pair
+    of NUFFTs for each and as one convolution; 0 and 0 where a block does not hold a
+    line of all of them (``cost::segments_stacked``)."""
+    from . import _choices, _nufft, _runtime, _schedules
+
+    device, n = transform.traj.device, tuple(transform.spatial)
+    long = _nufft._line_lengths(n, device)
+    if _runtime.lines() is None or not _runtime.series_fits(max(long), images):
+        return 0.0, 0.0
+    card = _choices.machine(device)
+    (coils, _, _), asked = transform._asked()
+    of = card, coils, images, n
+    grid = _schedules.gridded(*of, *asked)
+    lines = _schedules.found(*of, long, real=False, has=("lines",))
+    return grid.seconds, min(way.seconds for way in lines)
+
+
 def _segments_together(encoding, b, c, form: str) -> LinearOperator | None:
     """``Segmented`` as one operator: the images times ``c`` are a stack
     through one coil loop and one transform (or two, with a wave), and ``b``
@@ -1063,7 +1092,8 @@ def _segments_together(encoding, b, c, form: str) -> LinearOperator | None:
             sizes = math.prod(samples.samples), voxels, samples.traj.shape[-1]
             device = samples.traj.device
             room, card = _stream.budget(device), device.type == "cuda"
-            if not extension().segments_stacked(images, *sizes, room, card):
+            both = _segments_by_score(samples, images) if card else (0.0, 0.0)
+            if not extension().segments_stacked(images, *sizes, room, card, *both):
                 return None
         else:
             largest = max(math.prod(f.oshape) for f in chain)
@@ -1168,6 +1198,7 @@ def _without_real_part(encoding: LinearOperator):
     return _product(factors[:at]), _product(factors[at:])
 
 
+@noted
 def Segmented(  # noqa: N802
     encoding: LinearOperator,
     b: torch.Tensor,
@@ -1236,6 +1267,7 @@ def Segmented(  # noqa: N802
     return sum(terms[1:], start=terms[0])
 
 
+@noted
 def FieldCorrected(  # noqa: N802
     encoding: LinearOperator,
     field_map: torch.Tensor | None = None,

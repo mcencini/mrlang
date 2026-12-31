@@ -25,8 +25,14 @@ selection is not testing that the kernel reads the translated weight correctly.
 
 The test drives the **actual** `compose::detail::Maker::read` with valid
 `Factor` descriptions, then calls `Maker::windows`. It sets three spatial
-axes, disables transform cancellation (so the logical sequence remains
-unchanged), and checks the actual token count and grid sequence. It does not
+axes, disables transform-pair cancellation and checks the token count and
+grid sequence. Since #405 a singleton DFT can disappear. The graph still
+includes both sides of that identity, checked against the same native window.
+An all-singleton DFT chain keeps its first token. No other omission is allowed
+by this fixture. On 3e99c94c the original chain 8 ends in just such a DFT.
+The updated diagnostic with seed 412 and 50,000 random chains plus nine fixed
+cases admitted 38,965 and rejected 4,479 empty and 6,565 partial-roll cases,
+checking 6,311,134 logical positions. The pinned evidence below predates #405. It does not
 transcribe the native interval update into a second implementation.
 
 An independently specified finite logical graph explicitly enumerates every
