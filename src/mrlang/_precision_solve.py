@@ -34,8 +34,20 @@ class Recycling(NamedTuple):
     projected_residual: float
 
 
+class _Proposal(NamedTuple):
+    method: str
+    reason: str
+    state_bytes: int = 0
+    preconditioner: str | None = None
+
+
 class Decision(NamedTuple):
-    result: ls.LeastSquaresResult | _poisson.PoissonResult | _screened.ScreenedResult
+    result: (
+        ls.LeastSquaresResult
+        | _poisson.PoissonResult
+        | _screened.ScreenedResult
+        | _Proposal
+    )
     precision: str | None
     peak_gram_bytes: int
     refusals: tuple[str, ...]
@@ -64,6 +76,10 @@ class _Policy:
     jacobi: bool = False
     require_jacobi: bool = False
     split: str | None = None
+    circulant: bool = False
+    preview: bool = False
+    locked: bool = False
+    tile: int | None = None
 
     @property
     def direct(self):
@@ -128,6 +144,7 @@ def solve(
     check: int = 5,
     implicit: bool = False,
     precond: str | None = None,
+    tile: int | None = None,
 ) -> Decision:
     """Solve a LeastSquares, PeriodicPoisson or ScreenedPoisson problem on CPU.
 
@@ -158,7 +175,10 @@ def solve(
     an explicit iterative method. For Cartesian samples of a field Mix,
     CG admits precond="field_split" or "schur". With precond="auto",
     eligible CG solves consider Schur scaling when the local blocks
-    have sufficient spread. See .result.reason and .refusals.
+    have sufficient spread. For fixed scalar direct NUFFT or SENSE,
+    auto can select a circulant after one directional probe. Request
+    precond="circulant" with a pinned Krylov method to require it.
+    See .result.reason and .refusals.
 
     With implicit=True differentiate the converged solution in the data
     and supported full-precision inputs (direct NUFFT points and weights,
@@ -169,11 +189,54 @@ def solve(
     Plan both directions under the same budget.
     Alias and Mix adjoints use double precision and report .adjoint_tile.
 
+    With method="direct", tile pins the exact panel size for Mix
+    and Cartesian primal solves. Mix reuses the panel on replay.
+    Cartesian adjoints have their own double-precision partition.
+    Use plan_solve(...).pin() to lock both layouts.
+
     Inspect .result for method and residuals, .precision and .tile for
     direct factors, .preconditioner for the applied scaling,
     .peak_planned_bytes for the largest modeled attempt
     and .refusals for alternatives rejected during selection.
     """
+    return _dispatch(
+        problem,
+        memory=memory,
+        accuracy=accuracy,
+        optimize=optimize,
+        method=method,
+        precision=precision,
+        iters=iters,
+        check=check,
+        implicit=implicit,
+        precond=precond,
+        tile=tile,
+    )
+
+
+def _dispatch(
+    problem: LeastSquares | _poisson.PeriodicPoisson | _screened.ScreenedPoisson,
+    *,
+    memory: int | str | None = None,
+    accuracy: float = 1e-5,
+    optimize: str = "latency",
+    method: str = "auto",
+    precision: str = "auto",
+    iters: int = 100,
+    check: int = 5,
+    implicit: bool = False,
+    precond: str | None = None,
+    tile: int | None = None,
+    preview: bool = False,
+    locked: bool = False,
+) -> Decision:
+    if tile is not None:
+        if not isinstance(tile, int) or isinstance(tile, bool) or not 1 <= tile <= 1024:
+            raise ValueError("tile must be an integer from 1 to 1024")
+        if method != "direct" or not isinstance(problem, LeastSquares):
+            raise ValueError("tile requires a direct least-squares method")
+        if optimize == "memory" and tile != 1:
+            raise ValueError("minimum workspace requires tile=1")
     if isinstance(problem, _screened.ScreenedPoisson):
         ls._settings(0, accuracy, iters, check, None, False, False)
         if (
@@ -201,6 +264,7 @@ def solve(
                 precond,
                 optimize == "memory",
                 _stream.budget(torch.device("cpu")),
+                preview=preview,
             )
         return Decision(
             result,
@@ -222,7 +286,7 @@ def solve(
             raise ValueError("periodic systems require direct double precision")
         with _stream.memory(budget=_budget(memory), device="cpu"):
             result = _poisson.solve(
-                problem, accuracy, _stream.budget(torch.device("cpu"))
+                problem, accuracy, _stream.budget(torch.device("cpu")), preview=preview
             )
         return Decision(result, "double", 0, (), peak_planned_bytes=result.state_bytes)
     if not isinstance(problem, LeastSquares):
@@ -241,7 +305,7 @@ def solve(
         raise ValueError("expected auto, single or double")
     if method not in ("auto", "direct") and precision != "auto":
         raise ValueError("factor precision requires a direct solve")
-    if implicit and precision == "single":
+    if implicit and precision == "single" and not locked:
         raise ValueError("the direct adjoint requires double factor precision")
     if precond is not None:
         if not isinstance(precond, str) or precond not in (
@@ -249,9 +313,11 @@ def solve(
             "jacobi",
             "field_split",
             "schur",
+            "circulant",
         ):
             raise ValueError(
-                "expected precond=None, 'auto', 'jacobi', 'field_split' or 'schur'"
+                "expected precond=None, 'auto', 'jacobi', 'field_split', "
+                "'schur' or 'circulant'"
             )
         if implicit or method == "direct" or precision != "auto":
             raise ValueError(
@@ -259,8 +325,8 @@ def solve(
             )
         if precond in ("field_split", "schur") and method != "cg":
             raise ValueError("pin CG to require a field split")
-        if precond == "jacobi" and method == "auto":
-            raise ValueError("pin a Krylov method to require Jacobi preconditioning")
+        if precond in ("jacobi", "circulant") and method == "auto":
+            raise ValueError("pin a Krylov method to require preconditioning")
     policy = _Policy(
         damp,
         method,
@@ -268,14 +334,18 @@ def solve(
         accuracy,
         iters,
         check,
+        preview=preview,
+        locked=locked,
+        tile=tile,
         minimal=optimize == "memory",
         jacobi=precond in ("auto", "jacobi"),
         split=precond if precond in ("field_split", "schur") else None,
         require_jacobi=precond == "jacobi",
+        circulant=precond == "circulant",
         implicit=implicit,
     )
-    if policy.split:
-        # Keep a field pin out of the separate Toeplitz route.
+    if policy.split or policy.circulant:
+        # Keep a preconditioner pin out of the separate Toeplitz route.
         return _run(a, b, policy=policy, memory=memory)
     if isinstance(a, LinearOperator) and (
         (implicit and live(a))
@@ -287,7 +357,7 @@ def solve(
     return _run(a, b, policy=policy, memory=memory)
 
 
-def _run(a, b, *, policy, memory, replay_cap=None):
+def _run(a, b, *, policy, memory, replay_cap=None, replay_floor=0):
     weights = ls._validate(a, b, policy.implicit)
     limit = _budget(memory)
     with _stream.memory(budget=limit, device="cpu"):
@@ -296,13 +366,18 @@ def _run(a, b, *, policy, memory, replay_cap=None):
             # A surrounding reservation may disappear before backward.
             # Keep the original solver limit and respect any tighter one.
             cap = min(cap, replay_cap)
+            if cap < replay_floor:
+                raise MemoryError("pinned derivative partition no longer fits")
         decision = _choose(a, b.detach(), policy, cap, replay=replay_cap is not None)
-    if policy.implicit and tracked(b):
+    if policy.implicit and tracked(b) and not policy.preview:
         replay = partial(
             _run,
             policy=replace(policy, method=decision.result.method),
             memory=limit,
             replay_cap=cap,
+            replay_floor=(
+                replay_floor or decision.peak_planned_bytes if policy.locked else 0
+            ),
         )
         x = ls._DataSolution.apply(b, decision.x, a, replay, *weights)
         decision = decision._replace(result=decision.result._replace(x=x))
@@ -329,6 +404,14 @@ def _pointwise(a, b, policy, cap, replay):
         refusal = f"pointwise direct needs {peak} bytes"
         if policy.direct:
             raise MemoryError(refusal)
+    elif policy.preview:
+        return Decision(
+            _Proposal("direct", "pointwise normal"),
+            None,
+            0,
+            (),
+            peak_planned_bytes=peak,
+        )
     else:
         try:
             result = ls._normal_solve(
@@ -416,19 +499,69 @@ def _mix(a, b, policy, cap, dual, reduction):
         if cap < state + panel:
             refusals.append(f"{kind} Mix needs at least {state + panel} bytes")
             continue
+        # The single-factor image check in runtime/small.h compares
+        # residual / ||x|| with shift * tol / (1 + tol). For many
+        # independent matrices, sample the first block before paying
+        # for a likely retry. A column power is a lower bound on
+        # ||M.H M||, not an error bound or a condition estimate.
+        wider = 8 * rows * cols + 16 * cols**2
+        if (
+            single
+            and policy.precision == "auto"
+            and not matrix.packed
+            and matrices >= 32
+            and cap >= state + panel + wider
+        ):
+            first = compact[(slice(None), slice(None)) + (0,) * (compact.ndim - 2)]
+            power = (
+                torch.linalg.vector_norm(
+                    first,
+                    dim=0,
+                    dtype=(torch.complex128 if first.is_complex() else torch.float64),
+                )
+                .amax()
+                .square()
+            )
+            target = policy.damp**2 * policy.tol / (1 + policy.tol)
+            if float(power) * torch.finfo(torch.float32).eps > target:
+                refusals.append("single Mix: first block suggests image error risk")
+                continue
         # First pay for one vector per matrix. Once all factors fit,
         # additional right sides need only their own vector workspace.
         room = cap - state
         limit = 1 if policy.minimal else min(1024, sites)
+        if policy.tile is not None:
+            if policy.tile > sites or (
+                policy.tile > matrices and policy.tile % matrices
+            ):
+                raise ValueError("tile does not partition the Mix right sides")
+            limit = policy.tile
         blocks = min(matrices, room // panel, limit)
         tile = blocks
         if blocks == matrices:
             # One column at every position is processed together.
             columns = (room - blocks * matrix_bytes) // (blocks * vector_bytes)
             tile *= min(columns, limit // blocks)
+        if policy.tile is not None and policy.tile != tile:
+            raise MemoryError("requested Mix tile exceeds workspace")
         extra = blocks * matrix_bytes + tile * vector_bytes
         peak = max(peak, blocks * cols**2 * factor)
         planned = max(planned, state + extra)
+        if policy.preview:
+            reason = (
+                f"independent {rows} by {cols} "
+                + ("packed Hermitian" if matrix.packed else "dense Mix")
+                + f" blocks along axis {axis}"
+            )
+            return Decision(
+                _Proposal("direct", reason),
+                kind,
+                peak,
+                tuple(refusals),
+                tile,
+                planned,
+                tile if policy.implicit else 0,
+            )
         try:
             with _stream.reserve(b, extra / data):
                 result = ls._normal_solve(
@@ -484,6 +617,8 @@ def _choose(a, b, policy, cap, *, replay):
             reduction = ls._reduction(a, None, packed=True)
             if reduction is not None and isinstance(reduction[1], ls._MixReduction):
                 return _mix(a, b, policy, cap, *reduction)
+        if policy.tile is not None:
+            raise ValueError("tile requires Cartesian aliases or local Mix blocks")
         if policy.precision == "auto":
             pointwise = _pointwise(a, b, policy, cap, replay)
             if pointwise is not None:
@@ -522,10 +657,15 @@ def _iterate(a, b, policy, method, cap, reason):
     if cap is not None and peak > cap:
         raise MemoryError(f"{method} needs {peak} bytes of solver state")
     attempt = None
-    if policy.jacobi or policy.split:
-        from . import _field_split, _jacobi_solve
+    if policy.jacobi or policy.split or policy.circulant:
+        from . import _circulant_solve, _field_split, _jacobi_solve
 
-        if policy.split or (
+        if policy.circulant or (
+            policy.jacobi and not policy.require_jacobi and _circulant_solve.eligible(a)
+        ):
+            scaling = "circulant"
+            attempt = _circulant_solve.attempt(a, b, policy, cap, method)
+        elif policy.split or (
             method == "cg" and not policy.require_jacobi and _field_split.eligible(a)
         ):
             scaling = policy.split or "schur"
@@ -543,10 +683,16 @@ def _iterate(a, b, policy, method, cap, reason):
                 attempt.peak,
                 preconditioner=scaling,
             )
-        if policy.require_jacobi or policy.split:
+        if policy.require_jacobi or policy.split or policy.circulant:
             if attempt.over_budget:
                 raise MemoryError(attempt.refusal)
             raise ValueError(attempt.refusal)
+    if policy.preview:
+        refusals = () if attempt is None else (attempt.refusal,)
+        peak = max(peak, attempt.peak) if attempt is not None else peak
+        return Decision(
+            _Proposal(method, reason), None, 0, refusals, peak_planned_bytes=peak
+        )
     if compact and image > b.nbytes:
         result = ls._normal_solve(
             a,
@@ -578,7 +724,10 @@ def _iterate(a, b, policy, method, cap, reason):
     if attempt is not None:
         peak = max(peak, attempt.peak)
         refusals = (attempt.refusal,)
-        result = result._replace(adjoint_calls=result.adjoint_calls + attempt.adjoints)
+        result = result._replace(
+            adjoint_calls=result.adjoint_calls + attempt.adjoints,
+            forward_calls=result.forward_calls + attempt.forwards,
+        )
     return Decision(result._replace(reason=reason), None, 0, refusals, 0, peak)
 
 
@@ -737,6 +886,12 @@ def _aliases(
                 tile = min(tile, (budget - base) // panel)
                 if policy.minimal:
                     tile = 1
+            if policy.tile is not None:
+                if policy.tile > sites // grid.count:
+                    raise ValueError("tile exceeds the Cartesian alias count")
+                if policy.tile > tile:
+                    raise MemoryError("requested Cartesian tile exceeds workspace")
+                tile = policy.tile
             if max_gram_bytes is not None:
                 tile = min(tile, max_gram_bytes // per_site)
             if not tile:
@@ -745,6 +900,18 @@ def _aliases(
             peak = max(peak, tile * per_site)
             extra = b.nbytes + tile * panel if budget is not None else 0
             planned = max(planned, size + extra)
+            if policy.preview:
+                if policy.implicit:
+                    planned = max(planned, adjoint_peak)
+                return Decision(
+                    _Proposal("direct", f"Cartesian aliases of size {grid.count}"),
+                    kind,
+                    peak,
+                    tuple(refusals),
+                    tile,
+                    planned,
+                    adjoint_tile,
+                )
             try:
                 with _stream.reserve(b, extra / b.nbytes):
                     result = ls._normal_solve(

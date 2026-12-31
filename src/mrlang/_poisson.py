@@ -156,7 +156,7 @@ def _inverse(rhs, axes, scales):
     return x if rhs.is_complex() else x.real
 
 
-def solve(problem, accuracy, cap):
+def solve(problem, accuracy, cap, *, preview=False):
     g, y = problem.gradient, problem.data
     if type(g) is not Gradient:
         raise TypeError("expected a periodic Gradient")
@@ -237,6 +237,14 @@ def solve(problem, accuracy, cap):
             f"incompatible periodic system, constant defect {float(defect.norm()):.8g}"
         )
 
+    if preview:
+        from ._precision_solve import _Proposal
+
+        return _Proposal(
+            "direct",
+            f"periodic inversion on axes {axes} with {problem.gauge} gauge",
+            peak,
+        )
     x = (_inverse(rhs, axes, scales) + target).to(y.dtype)
     point = x.to(dtype)
     gauge_error = (mean(point) - target).abs()

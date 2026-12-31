@@ -34,9 +34,9 @@ and closures into a percentage.
 
 For a requirement that also calls for hardware measurements, check the
 host work independently. Its numbered box still needs all evidence in
-the original scope. Keep the 65 baseline IDs fixed. **49 remain open**
-after completing 254.09, 259.03–05, 290.01–11 and 412.03. Of these, 39 are
-in phase 1 and 10 in phase 2. The [CPU delivery review](solver-delivery.md)
+the original scope. Keep the 65 baseline IDs fixed. **43 remain open**
+after completing 254.09, 259.01–07, 259.09–10, 290.01–11 and 412.03.
+Of these, 34 are in phase 1 and 9 in phase 2. The [CPU delivery review](solver-delivery.md)
 for #290 is complete. Its hardware requirements remain separate.
 
 These checks follow the original requirements. Checked examples apply
@@ -111,7 +111,7 @@ only to the paths named. The open steps below can proceed on CPU.
   [trainable gains and mixing](square-mri-solvers.md#trainable-gains-and-mixing) and data. Compare joint Hessian
   products and shared parameters with direct inverses and finite differences.
 - [x] (290.09) [Check finite PCG derivatives](solver-execution.md) including the initial iterate, preconditioner and replay after mutation.
-- [ ] (259.07) Compare further square systems before automatic entry.
+- [x] (259.07) Compare [additional square feedback systems](solver-planning.md#methods-kept-explicit). Keep GMRES explicit after iteration-limit and incompatible cases.
 - [x] (287.01 → 287.02) [Lower channel routes and shared coefficients](local-sparse-contract.md#channel-routes-and-shared-coefficients)
   and compare CPU boundaries and both adjoints independently (#919).
 - [x] (287.01 → 287.02) [Lower products of shifted fields](local-sparse-contract.md#products-of-two-local-samples)
@@ -184,21 +184,27 @@ The remaining implementation work can proceed in parallel. The completed A40 com
 
 ### Solver selection · [#259](https://github.com/mcencini/mrlang/issues/259) · [evidence](solver-acceptance.md)
 
-- [ ] **259.01** M0. Extend the opt-in problem description to supported objectives, constraints, priors, known and fitted parameters, derivative intent and certified structure. Preserve unknown properties.
-- [ ] **259.02** Lock formulation, algorithm, preconditioner, stopping, precision, partition and replay independently. Test explicit, custom and unrolled programs and refusal of invalid pins.
+- [x] **259.01** M0. Extend the opt-in problem description to supported objectives, constraints, priors, known and fitted parameters, derivative intent and certified structure. Preserve unknown properties.
+  - [x] [Describe supported mathematics, parameters and unknowns](solver-planning.md#admission) before execution.
+- [x] **259.02** Lock formulation, algorithm, preconditioner, stopping, precision, partition and replay independently. Test explicit, custom and unrolled programs and refusal of invalid pins.
+  - [x] [Check explicit controls, exact panels and replay](solver-planning.md#control-and-replay), including derivatives and invalid requests.
 - [x] **259.03** M1. Infer valid diagonal, block, Cartesian alias and batch separations. Compare small direct and iterative solves including preprocessing. Reject coupled splits.
   - [x] [Evidence](solver-decisions.md#structural-checks-and-reconstruction-error) — Compare diagonal, batched block and alias solves with CG, including factorization and memory. Refuse coupled splits.
 - [x] **259.04** Check variable projection and Schur elimination against coupled references, including invertibility, constraints, recovered variables and differentiation.
   - [x] [Check amplitude recovery and coupled elimination](elimination-decisions.md) against complex128 and constrained solves. Keep unverified spatial reductions out of automatic selection.
 - [x] **259.05** Lower equivalent formulations through general normal, axis and packed rules. Preserve conditioning and solution correspondence without global dense normals.
   - [x] [Lower packed Hermitian blocks](packed-solve.md) with arbitrary mixing axes, verified unitary factors, original residuals, implicit derivatives and bounded local expansion. Refuse divergent broadcast weights and global expansion.
-- [ ] **259.06** M2. Select among no preconditioner, diagonal, block, circulant and justified low-rank or coarse options using setup, memory, spectral evidence and original residuals.
+- [x] **259.06** M2. Select among no preconditioner, diagonal, block, circulant and justified low-rank or coarse options using setup, memory, spectral evidence and original residuals.
+  - [x] [Compare circulant selection with plain Krylov solves](preconditioner-selection.md), including setup, directional screening, residuals, losing cases and the decision on low rank.
   - [x] [Select plain or preconditioned CG for masked diffusion](screened-poisson.md#selection-and-cost) under a workspace cap and verify the residual after rounding (#930).
   - [x] [Compare plain CG, independent field splits and Schur elimination](field-split.md#selection-and-memory) on eligible fixed Cartesian mixtures, including trial cost, explicit pins and plan replay (#925).
-- [ ] **259.07** Admit only compatible direct, iterative, proximal, projection and coarse methods in auto mode. Require explicit choices for unsupported or ambiguous nonconvex semantics.
+- [x] **259.07** Admit only compatible direct, iterative, proximal, projection and coarse methods in auto mode. Require explicit choices for unsupported or ambiguous nonconvex semantics.
+  - [x] [Admit compatible methods and keep others explicit](solver-planning.md#methods-kept-explicit), including proximal, variable projection, finite and square programs.
   - [x] Admit only compatible direct Fourier solves for [fixed periodic gradient problems](periodic-poisson.md) and reject unsupported pins (#918).
 - [ ] **259.08** Price setup amortization, convergence uncertainty, derivative work, movement and total memory at matched accuracy. Bound and explain retries.
-- [ ] **259.09** M3. Provide a pre-execution recommendation, overrides and replay across primal and derivative plans. Report eliminations, assumptions, stopping status and fallback.
+  - [x] [Skip 56 likely failed single attempts](echo-selection.md#avoiding-repeated-precision-failures) without removing numerical checks. Full memory and movement pricing remains open.
+- [x] **259.09** M3. Provide a pre-execution recommendation, overrides and replay across primal and derivative plans. Report eliminations, assumptions, stopping status and fallback.
+  - [x] [Inspect the proposed method and derivative panels](solver-planning.md) before solving. Check rejections, stopping and locked replay.
 
 ### Numerical methods · [#290](https://github.com/mcencini/mrlang/issues/290) · [evidence](solver-acceptance.md)
 
@@ -296,7 +302,8 @@ negative results. Each item below links back by issue number to phase 1.
 - [ ] **254.13** M2. Check phase, quantitative outputs and model sensitivity on Cartesian, non-Cartesian, subspace and off-resonance compositions. Use known truth, multiple SNRs and raw data where available. Report bias, RMSE, complex errors, residuals and convergence.
 - [ ] **254.16** M3. Check implicit gradients and dictionary active sets. Verify deterministic recovery on divergence, cancellation, near-singularity, underflow, overflow and unsupported hardware.
 - [ ] **254.20** M4. Compare automatic precision against the best fixed alternatives at matched accuracy and measured peak memory on complete MRI programs including quantitative reconstruction. Identify whether any substantial workload improves in time or peak memory.
-- [ ] **259.10** M3. Compare manual, pinned, custom and automatic choices for regular Cartesian, realistic non-Cartesian or subspace quantitative, and eligible nonlinear joint fitting problems. Include poor conditioning and default wins. Verify solution recovery and gradients.
+- [x] **259.10** M3. Compare manual, pinned, custom and automatic choices for regular Cartesian, realistic non-Cartesian or subspace quantitative, and eligible nonlinear joint fitting problems. Include poor conditioning and default wins. Verify solution recovery and gradients.
+  - [x] [Compare complete MRI programs](solver-planning.md#imaging-comparisons) and [84 joint fits](echo-selection.md) against independent references, including poor conditioning and faster custom choices.
 - [x] **290.03** M0. Prioritize a small set of methods from measured scientific benefit, established implementations, license compatibility and deployment cost. Record why alternatives were retained or declined.
   - [x] [Evidence](solver-decisions.md#methods-retained-and-declined) — Record workload, library and deployment decisions for the retained and declined methods.
 - [x] **290.11** M3. Compare ill-conditioned rectangular, eligible indefinite or coupled block and masked elliptic cases against small FP64 direct or SVD references, trusted external solvers and the strongest current path. Report true residuals, application counts and ordinary CG or circulant wins.
@@ -324,7 +331,7 @@ negative results. Each item below links back by issue number to phase 1.
 - [x] (294.04, 290.11) [Measure CPU GMRES primal, forward, reverse and Hessian requests](square-mri-solvers.md#converged-right-hand-side-derivatives) against a direct complex128 solve at two grid sizes.
 - [x] (294.04, 290.11) Check the joint Hessian product for [trainable gains and mixing](square-mri-solvers.md#trainable-gains-and-mixing) against complex128 on two grids, including solve counts and modeled state.
 - [x] (290.03, 290.11) [Decide which methods earned inclusion](solver-decisions.md#methods-retained-and-declined) and document the independent CPU comparisons.
-- [ ] (259.10) Compare manual, pinned and automatic choices on the remaining complete CPU programs, including nonlinear joint fitting and derivative costs.
+- [x] (259.10) Compare manual, pinned and automatic choices on complete CPU programs, including [nonlinear joint fitting and derivative costs](echo-selection.md).
 - [ ] (287.08) Measure CPU halo, intermediate storage and realistic application costs.
 - [ ] (173.04–05) Check CPU numerical and uncertainty bounds against the implementation.
 - [ ] (412.07) Record the independent host evaluation when released under the agreed protocol. Development replays cannot substitute for it.

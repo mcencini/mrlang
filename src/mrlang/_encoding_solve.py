@@ -265,6 +265,17 @@ def _accelerated(fixed, source, data, p, state, cap):
         raise ValueError("Toeplitz CG requires NUFFT or non-Cartesian SENSE")
     if source.compress or source.storage is not None:
         raise ValueError("need uncompressed full precision Toeplitz storage")
+    if p.preview:
+        return (
+            plan.Decision(
+                plan._Proposal("cg", "Toeplitz CG with direct residual"),
+                None,
+                0,
+                (),
+                peak_planned_bytes=state,
+            ),
+            None,
+        )
     # Keep the actual residual, partials and stopping scale on the direct
     # pair. The cached normal is detached and local to this solve.
     transform = factors[0]._turned()._turned()
@@ -341,7 +352,7 @@ def solve(a, b, policy, memory):
             out, gram = _accelerated(fixed, source, b.detach(), numerical, state, cap)
         else:
             out = plan._choose(fixed, b.detach(), numerical, cap, replay=False)
-    if apply is None and not ls.tracked(b):
+    if policy.preview or (apply is None and not ls.tracked(b)):
         return out
     reduction = None
     if out.result.method == "direct":

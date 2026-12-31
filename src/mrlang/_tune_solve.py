@@ -198,7 +198,7 @@ def _validate_choice(choice, implicit):
         or precision not in ("auto", "single", "double")
         or (method != "direct" and precision != "auto")
         or (implicit and precision == "single")
-        or precond not in (None, "jacobi", "field_split", "schur")
+        or precond not in (None, "jacobi", "field_split", "schur", "circulant")
         or (precond in ("field_split", "schur") and method != "cg")
         or (precond and (implicit or method == "direct"))
         or not isinstance(convolution, bool)
@@ -354,6 +354,8 @@ def tune_solve(
     Each replay redoes setup and checks convergence.
     For fixed direct NUFFT or non-Cartesian SENSE, try_toeplitz adds
     a full-precision convolution CG trial with direct residual checks.
+    Eligible scalar images also compare circulant scaling for each
+    permitted Krylov method without implicit derivatives.
     Its operator storage falls outside the solver-array budget.
 
     Pin method to calibrate only compatible choices. Optional references
@@ -412,11 +414,16 @@ def tune_solve(
         choices.append(_Choice("direct", "double"))
         if not implicit:
             choices.append(_Choice("direct", "single"))
+    from . import _circulant_solve
+
     for krylov in ("cg", "lsqr", "lsmr"):
         if method == "auto":
             choices.append(_Choice(krylov))
         if not implicit and method in ("auto", krylov):
-            choices.append(_Choice(krylov, precond="jacobi"))
+            if _circulant_solve.eligible(a):
+                choices.append(_Choice(krylov, precond="circulant"))
+            else:
+                choices.append(_Choice(krylov, precond="jacobi"))
     if not implicit and method in ("auto", "cg"):
         from ._field_split import eligible
 

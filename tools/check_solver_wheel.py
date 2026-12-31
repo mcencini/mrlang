@@ -29,6 +29,7 @@ SUITES = (
     "rectangular_mri",
     "square_mri",
     "solve_policy",
+    "solve_plan",
 )
 
 
