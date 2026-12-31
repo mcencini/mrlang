@@ -184,3 +184,87 @@ topology per affinity set are memoized for the process. Restart after
 replacing binaries or changing physical topology. Retained operator
 handles are already bound and need fresh planning on deployment changes.
 This does not change CUDA keys or enable the private ownership variants.
+
+## Opt-in CPU execution
+
+The [planner](../../src/mrlang/cpu_slabs.py) implements the two storage
+decisions and mixed routes through the installed MRLang CPU interfaces.
+It does not load the private benchmark controls. With one Torch worker
+and `MRLANG_WISDOM=0`, use the callable wherever a fixed normal is
+accepted. For example, take four base sensitivities of shape (4,12,16),
+a modulation of shape (5,12,16), a real mask of shape (12,16) and an
+image-space right-hand side of shape (5,12,16).
+
+```python
+import mrlang as mr
+from mrlang.cpu_slabs import plan_sense_slabs
+
+normal = plan_sense_slabs(
+    base, modulation, mask,
+    cut=3,
+    route=("passes", "kernels"),
+    storage=("retain", "recompute"),
+)
+print(normal.chosen, normal.budget)
+x = mr.cg(normal, rhs, lam=0.25, iters=5)
+```
+
+The maps are `base[:, None] * modulation` in complex64. The float32
+mask represents a single sampling weight image shared by all coils
+and through-plane frequencies. The planner refuses higher-rank masks.
+It applies the normal only. The cancellation above allows each spatial
+slab to use even a complete local 3D FFT. In particular a three-plane
+slab can take a full local transform when the measured in-plane-only
+route was absent. The mathematical identity does not require the two
+slabs to have the same depth. Different FFT decompositions can round
+differently.
+
+By default the split is after half the depth rounded up. For each
+slab inspect native pass names and the executable kernels of the
+factors. Among pass names ending in the ordered `passes` traversal,
+keep the one with least reported traffic, then workspace, then name.
+Reject a rewritten sampling layout rather than restoring names from a
+different operator. With both routes available there are sixteen plans
+for the selected cut. `candidates` lists the feasible plans and
+`refusals` gives missing routes and over-budget alternatives.
+Automatic choice prefers fewer operator rebuilds per application,
+then fewer recomputed map bytes, fewer separate-kernel routes and
+smaller estimated peak. This fixed ordering reflects high rebinding
+costs in the probe. It does not predict speed. Both pins can take
+one value for both slabs, a pair, or `"auto"`.
+
+The plan counts the full returned image in addition to the logical
+storage and workspace convention of the probe. It checks the remaining
+`mr.memory` budget after solver reservations before binding retained
+maps and again before each replay. For a 3 × 12 × 16 image and four
+coils the two local pass routes need 29,184 bytes when both sets of
+maps are retained and 23,040 bytes when both are recomputed. A separate
+`max_retained_bytes=6144` allows just the one-plane bank to stay.
+These limits apply to logical arrays and advertised work. They exclude
+caller-owned factors and input, private FFT scratch, internal packing,
+allocator overhead and planning metadata. They are not RSS limits.
+
+Use contiguous versioned fixed coefficients. Keep them unchanged,
+including through external aliases. Version checks reject ordinary
+in-place updates before replay and check again after it. Unsynchronized
+mutation or writes bypassing version counters violate this contract.
+A plan refuses concurrent calls, tracked operands, autocast, a worker
+count other than one, wisdom selection, a smaller slab width than the
+chosen split or a change in bound execution identity. Callers must
+maintain the same runtime and thread settings throughout execution.
+There is no backward rule for this planner.
+
+Run `python -m pytest -q src/tests/test_sense_slabs.py` with CPU
+libraries available. The tests disable JIT, assert no compilation,
+exercise both directions of mixing, check bitwise repeatability within
+a plan, compare with full-volume centered complex128 FFTs and check
+five public CG steps against an independent recurrence. They cover
+budget cliffs, reservation, mutation, layout, unsupported coupling and
+fallback when one or both slabs lack pass names.
+
+All 13 checks also passed after repacking the current Python package
+with a previously built Linux x86-64-v4 CPU wheel's native payload,
+installing to a separate directory and clearing both kernel and compiler
+overrides. The test process checked the installed module and lines
+library paths and recorded zero JIT compilations. This verifies replay
+with the existing native ABI. It does not rebuild those binaries.
