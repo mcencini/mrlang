@@ -8,13 +8,12 @@ from __future__ import annotations
 import ctypes
 import math
 import mmap
-import platform
 import statistics
 from typing import NamedTuple
 
 import torch
 
-from . import _cost, _counts
+from . import _cost, _counts, _cpu_target
 from ._call import extension
 from ._counts import COMPLEX
 
@@ -202,13 +201,13 @@ def measured(threads: int, library: str) -> Processor:
         region=_best(lambda: small.add_(1.0), torch.device("cpu"), least=5e-4),
         threads=threads,
         library=library,
-        wide=platform.machine().lower() not in ("arm64", "aarch64"),
+        wide=_cpu_target.wide(),
     )
 
 
 def shipped(threads: int, library: str) -> Processor:
     """The processor taken where nothing may be measured, with as many threads."""
-    wide = platform.machine().lower() not in ("arm64", "aarch64")
+    wide = _cpu_target.wide()
     return Processor(*extension().shipped(threads, library, wide))
 
 

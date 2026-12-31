@@ -150,7 +150,9 @@ def name(device: torch.device) -> str:
         index = torch.cuda.current_device() if device.index is None else device.index
     called = _name(device.type, index)
     if device.type == "cpu":
-        return f"{called}|{torch.get_num_threads()} threads"
+        from ._cpu_target import signature
+
+        return f"{called}|{signature()}|{torch.get_num_threads()} threads"
     return called
 
 
@@ -455,6 +457,14 @@ def _case(what: str, case: tuple, among, device: torch.device) -> tuple[str, str
     """The machine, and the name that the choice ``what`` in ``case`` has there."""
     machine_name = name(device)
     version = _runtime.identity(torch.device(device).type)
+    if device.type == "cpu" and _wisdom.on():
+        # A new calibration of the same host changes the fitted costs.
+        # Avoid starting a measurement solely to look up an old choice.
+        from . import _cpu_target
+
+        key = f"{machine_name}|{_cpu_target.fft()}"
+        known = _wisdom.get("machines", key)
+        version = version, _cpu_target.calibration(known)
     return machine_name, _wisdom.key(machine_name, version, what, case, among)
 
 
