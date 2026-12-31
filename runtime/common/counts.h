@@ -658,6 +658,16 @@ inline int64_t callback_volumes(const Operator &op) {
   return int64_t(double(COMPLEX * b.volume * b.batch) * held);
 }
 
+/// Bytes a processor's line kernel holds for images at their own size, of `coils` each: the
+/// points of one, with every coefficient that a matrix mixes.  Flat images go a thread each,
+/// and in a volume all threads work on one.  Which are few beside a series: 128 images of
+/// 80 x 96 with 4 threads 0.2 of the 60 MiB that the library's transform would take.
+inline int64_t host_volumes(const Operator &op, int64_t coils, int64_t threads) {
+  const Batches b(op);
+  const int64_t at_once = op.spatial < 3 ? std::min(threads, b.items * coils) : 1;
+  return COMPLEX * b.volume * b.mixed * at_once;
+}
+
 /// The passes of the library's transform with everything else inside it
 /// (runtime/cuda/lines/callbacks.cuh): those of the transform for every coil and
 /// coefficient, what the maps and the function add to its first read and last write,

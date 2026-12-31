@@ -38,6 +38,7 @@ import time
 import warnings
 import weakref
 from collections.abc import Sequence
+from typing import NamedTuple
 
 import torch
 
@@ -518,6 +519,24 @@ def available(device: torch.device) -> int:
     return _allowed(free_memory(device), _own(device), _SETTINGS.get())
 
 
+def least(split: Split | None) -> int:
+    """Bytes of a slab of one entry, less than which no budget brings."""
+    if split is None:
+        return 0
+    return 8 * max(math.prod(f.oshape) for f in split.core) // split.count
+
+
+def share(device: torch.device, split: Split | None) -> int:
+    """Bytes that one way through what ``split`` divides may work in: a quarter of what
+    a schedule may plan with, or all of a budget set by hand where that is less."""
+    settings = _SETTINGS.get()
+    if settings.budget is None:
+        return available(device) // 4
+    free = dataclasses.replace(settings, budget=None)
+    room = _allowed(free_memory(device), _own(device), free) // 4
+    return min(room, max(settings.budget, least(split)))
+
+
 def _pool(device: torch.device) -> tuple[int, int]:
     """``torch.cuda.memory_reserved`` and ``memory_allocated``.  Each of those writes a
     table of all statistics by name to read one, and we ask several times a product."""
@@ -907,20 +926,41 @@ class Choice:
         return self.slabs == 1 and not self.host and not self.input_on_host
 
 
+class Limit(NamedTuple):
+    """Under which budget set by hand a way through an operator was chosen."""
+
+    usual: int  # bytes it might have worked in without one
+    least: int  # those it may work in under any (``least``)
+    budget: int | None
+
+    def _at(self, budget: int | None) -> int:
+        return (
+            self.usual if budget is None else min(self.usual, max(budget, self.least))
+        )
+
+    def passed(self, work: int | None) -> bool:
+        """Whether the budget of now asks for another choice: it leaves more than there
+        was, or less than the way works in (None: not known)."""
+        now, then = self._at(_SETTINGS.get().budget), self._at(self.budget)
+        return now > then or (now < then and (work is None or work > now))
+
+
 class Passes:
     """The passes of a product that could go in slabs.  They hold little by themselves,
     so only what the user sets by hand is asked: entries of a slab, a budget, or
     another device for the arithmetic."""
 
-    def __init__(self, split: Split, work: int) -> None:
-        most = max(math.prod(f.oshape) for f in split.core)
-        self.work, self.least = work, 8 * most // split.count  # a slab of one entry
+    def __init__(self, split: Split, work: int, limit: Limit | None = None) -> None:
+        self.work, self.least = work, least(split)
+        self.limit = limit
 
     def whole(self, device: torch.device) -> bool:
         s = _SETTINGS.get()
         if s.slab is not None:
             return False
         if s.device and _device(torch.device(s.device)) != _device(device):
+            return False
+        if self.limit is not None and self.limit.passed(self.work):
             return False
         return s.budget is None or self.work <= max(s.budget, self.least)
 
@@ -1011,11 +1051,8 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
             masks[id(spread)] = spread.bytes
     budget = max(budget - sum(masks.values()), 0)
     walks = s.slab is None and _walks(split, device, host, input_on_host)
-    if walks and device.type == "cpu" and _flat(split):
-        # An image a thread: with too little room for those, slabs of the coils.
-        walks = _line_volumes(split, device) <= budget
 
-    def planned():
+    def planned(walks: bool = walks):
         return split.cut.plan(
             device.type == "cuda",
             torch.get_num_threads(),
@@ -1037,7 +1074,12 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
             budget,
         )
 
-    slab, slabs, streams, working, wanted, why = planned()
+    if walks and device.type == "cpu" and _flat(split):
+        # An image a thread: with too little room for those, slabs of the coils, unless
+        # one of these holds more.
+        held = _line_volumes(split, device)
+        walks = held <= budget or held <= planned(False)[3]
+    slab, slabs, streams, working, wanted, why = planned(walks)
     if solve is None and wanted > budget:
         # Before memory is called short: an operator goes when it is dropped,
         # but one in a reference cycle of the user's own (a module, a closure)
@@ -1060,7 +1102,7 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
         if freed:
             free, own = free_memory(device), _own(device)
             budget = max(_allowed(free, own, s) - sum(masks.values()), 0)
-            slab, slabs, streams, working, wanted, why = planned()
+            slab, slabs, streams, working, wanted, why = planned(walks)
     c = Choice(
         device, slab, slabs, streams, host, input_on_host, working, budget, free,
         s.headroom, why, state,
@@ -1124,12 +1166,11 @@ def _line_volumes(split: Split, device: torch.device) -> int:
                 return 0
             some = first.many // 2 if first.many >= 4 else 1
             return 8 * math.prod(first.oshape) // split.count * min(some, split.count)
-        from ._counts import callback_volumes
+        from ._counts import callback_volumes, host_volumes
 
-        one = callback_volumes(_product(split.core))
-        if device.type == "cpu" and _flat(split):  # an image each
-            return one * min(torch.get_num_threads(), split.count)
-        return one
+        if device.type == "cpu":
+            return host_volumes(_product(split.core), split.count)
+        return callback_volumes(_product(split.core))
     return split.cut.volumes(device.type == "cuda", torch.get_num_threads())
 
 
@@ -1400,6 +1441,11 @@ def run(op: LinearOperator, x: torch.Tensor, run_whole, into=None, onto=None):
         x = x.to(device)
     if split.pre:
         x = run_whole(_cached(split, "pre", lambda: _product(split.pre)), x)
+    if (inside := _core_whole(split, c)) is not None:
+        x = run_whole(inside, x)
+        if split.post:
+            x = run_whole(_cached(split, "post", lambda: _product(split.post)), x)
+        return x.to(home)
     two = c.streams == 2
     buffers = 2 if two else 1
     # Staging buffers on the device for what stays on the host.  They are
@@ -1558,6 +1604,24 @@ def run(op: LinearOperator, x: torch.Tensor, run_whole, into=None, onto=None):
             _cached(split, "post", lambda: _product(split.post)), result.to(device)
         )
     return result.to(home)
+
+
+def _core_whole(split: Split, c: Choice) -> LinearOperator | None:
+    """What lies between the ends of ``split``, where passes take it whole now.  They
+    were not asked for before: with its ends, a signal model's Jacobian and its adjoint,
+    the product has none.  Echoes of 24 x 64^2, 8 coils, under half of what the fit
+    takes: a slab for each coil, 1.4 times the time without a budget."""
+    s = _SETTINGS.get()
+    if not (split.pre or split.post) or c.host or c.input_on_host or s.slab:
+        return None
+    from . import _composed
+
+    op = _cached(split, "whole core", lambda: _product(split.core))
+    passes = _composed.chosen(op, c.device, torch.complex64)
+    if passes is None:
+        return None
+    asked = _composed.allowed(op, passes, c.device)
+    return op if asked is None or asked.whole(c.device) else None
 
 
 def entries(split: Split, first: int, count: int) -> LinearOperator:
