@@ -12,7 +12,7 @@ Test names below refer to `bench/test_schedule_*.py`.
 | Stage | Reproducible evidence | Missing evidence |
 |---|---|---|
 | S0 Loss attribution | `regret` checks losses, exclusions and ties. The producer and independent evaluation are recorded in #431 and #436. | Continue checking actual identity at each call in #618. |
-| S1 Planner trace | `trace` checks wisdom records. [Reference replay](schedule-history.md#enumeration-and-execution-checks) checks #332, #372 and #402 through native enumeration, named restoration and CPU execution. [Draft #737](https://github.com/mcencini/mrlang/pull/737) adds shortlist and per-launch resources. [Cache reconciliation](#which-trial-supplied-a-cache-hit) checks archived measurements offline. [Device replay](#public-launch-resources-on-the-development-archive) matches public plans and observed resources. [Decision replay](#replay-of-refusals-and-trial-choices) checks exclusions, shortlists and choices. | Verify the live observer and compiled stack evidence. Integrate provenance with production decisions and record the final ordered comparison after screening. |
+| S1 Planner trace | `trace` checks wisdom records. [Reference replay](schedule-history.md#enumeration-and-execution-checks) checks #332, #372 and #402 through native enumeration, named restoration and CPU execution. [Draft #737](https://github.com/mcencini/mrlang/pull/737) adds shortlist and per-launch resources. [Cache reconciliation](#which-trial-supplied-a-cache-hit) checks archived measurements offline. [Device replay](#public-launch-resources-on-the-development-archive) matches public plans and observed resources. [Decision replay](#replay-of-refusals-and-trial-choices) checks exclusions, shortlists and choices. [Finalist replay](#replay-the-actual-finalists) checks the draft CPU producer. | Verify the live observer and compiled stack evidence. Integrate provenance with production decisions and integrate the ordered finalists after screening. |
 | S2 Target facts | `cpu_target` checks CPU topology and ISA. `resources` distinguishes measured and unknown facts. | Complete target queries, cost integration and cache invalidation across architectures, flags and drivers. See #590 for AMD and Metal. |
 | S3 Compiler diagnostics | `resources` tests CUDA assembler facts and limits. #414 and #417 describe comparisons. | Complete versioned fixtures and launch limits across toolchains. Static spill counts do not measure traffic. |
 | S4 Search | `runtime/common/compose.h` enumerates named ways. `search` checks small offline spaces and retention. | Cover combinations by slab, storage versus recomputation and general legality and coverage of new transformations. |
@@ -300,3 +300,34 @@ the original times makes the exact finalist list unrecoverable from
 these records. A future trace should retain both the preliminary samples
 and the final ordered names from `_in_turns`. The comparison establishes
 agreement on these inputs only.
+
+## Replay the actual finalists
+
+[Draft #737](https://github.com/mcencini/mrlang/pull/737) at 164d727c
+records the short preliminary timings before overwriting them and the
+ordered list of candidates that entered the final comparison. Use the
+[cache example](#which-trial-supplied-a-cache-hit) in two separate processes
+with this producer, then check the reports in a checkout with the matching
+CPU selection rules and extension.
+
+```sh
+PYTHONPATH=src python -m bench.schedule_origin measured.json hit.json wisdom.json --replay
+```
+
+The check compares both ordered lists and the saved preliminary times
+against the original report at the precision written to disk. It replays
+the screen from unrounded measurements in shortlist order. A deadline
+can shorten either stage. The native memory preference sees only the
+finalists and their trial workspace. In independent evaluations,
+`screening_loss` compares the best finalist with the best timed candidate.
+`selection_loss` then compares a trial winner with the best finalist.
+Memory preferences remain separate from timing errors. Without recorded
+finalists the older combined comparison is retained and screening loss
+is unknown. Exact replay rejects such a record.
+
+With one and four CPU workers, each synthetic 16³ four-coil call screened
+six candidates, compared four and reloaded the same trial ID after a
+restart. The replay matched the separate kernels with one worker and a
+pass plan with four. This checks provenance, without claiming repeatable
+speed or reconstructing the missing final lists from the historical
+development archive. The producer stays outside the campaign baseline.
