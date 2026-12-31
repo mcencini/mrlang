@@ -5089,7 +5089,7 @@ def test_a_plan_for_a_card_names_which(monkeypatch):
 
     asked = []
     monkeypatch.setattr(_apply, "describe", lambda op, at: asked.append(at) or "")
-    F = mr.FFT((8, 8))
+    F = mr.FFT((8, 8), axes=(0, 1))
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
     for device in ("cuda", "cuda:0", "cpu"):
