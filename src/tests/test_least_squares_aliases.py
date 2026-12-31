@@ -3,6 +3,7 @@
 import mrlang as mr
 import pytest
 import torch
+from mrlang import _mix_solve
 
 
 def problem(r, axis, centered, inverse=False, coils=4, offset=0):
@@ -310,3 +311,19 @@ def test_weighted_alias_tune_and_replay():
     w.neg_()
     with pytest.raises(RuntimeError, match="encoding weights"):
         plan.solve(b)
+
+
+@pytest.mark.parametrize("damp,again", [(0.3, False), (1e-3, True)])
+def test_alias_starts_from_the_right_side(monkeypatch, damp, again):
+    """The coil images are made only where a shift is weak."""
+    a, b, *_ = problem(3, 1, True, offset=1)
+    asked, run = [], _mix_solve._run
+
+    def seen(small, *args):
+        asked.append(small.asked)
+        return run(small, *args)
+
+    monkeypatch.setattr(_mix_solve, "_run", seen)
+    out = mr.least_squares(a, b, method="direct", damp=damp, tol=1e-6)
+    assert out.converged
+    assert asked == [_mix_solve.ROUNDED, _mix_solve.RHS][: 1 + again]
