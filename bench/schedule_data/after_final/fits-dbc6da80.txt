@@ -1,0 +1,170 @@
+Fits with the derivative written over the last (dbc6da80), on an A40, 31 December 2026.
+before: e74adb02 with _apply.py of f15b5e29.  after: with _nlop.py, _joint.py and
+_echoes.py of dbc6da80 too.  Same 52 libraries, own empty wisdom, nothing beside it.
+
+whole.py, stage whole, two starts     before               after
+  recovery (T1)                       300 ms, 231 MiB      204 ms, 216 MiB
+  echoes (R2* and field)              1403 ms, 1052 MiB    1311 ms, 903 MiB
+image after against image before: 0.0e+00 for both; the products too.
+
+fit_where.py, recovery, after: 205 ms, of which kernels keep the card busy for 182.
+What Python shows as "to", 0.105 s, is mostly waiting for the card.
+
+service inactive start 13:09:53
+== whole.py, before, recovery, two starts 13:09:55
+recovery  pytorch         3838 ms    1405 MiB  0.0e+00 from PyTorch, 0.143 from the truth
+recovery  whole            300 ms     231 MiB  1.2e-04 from PyTorch, 0.143 from the truth
+recovery before product as three: PyTorch at most 40 MiB beyond what is held, 0.0e+00 from three
+recovery before product as one: PyTorch at most 40 MiB beyond what is held, 0.0e+00 from three
+recovery before: from the unrepaired: one product 0.0e+00, image of the whole fit 0.0e+00
+== whole.py, after, recovery, two starts 13:11:18
+recovery  pytorch         3845 ms    1405 MiB  0.0e+00 from PyTorch, 0.143 from the truth
+recovery  whole            204 ms     216 MiB  1.2e-04 from PyTorch, 0.143 from the truth
+recovery after product as three: PyTorch at most 40 MiB beyond what is held, 0.0e+00 from three
+recovery after product as one: PyTorch at most 40 MiB beyond what is held, 0.0e+00 from three
+recovery after: from the unrepaired: one product 0.0e+00, image of the whole fit 0.0e+00
+== whole.py, before, echoes, two starts 13:12:37
+echoes    pytorch         8773 ms   12792 MiB  0.0e+00 from PyTorch, 0.221 from the truth
+echoes    whole           1403 ms    1052 MiB  1.1e-03 from PyTorch, 0.221 from the truth
+echoes before product as three: PyTorch at most 288 MiB beyond what is held, 0.0e+00 from three
+echoes before product as one: PyTorch at most 288 MiB beyond what is held, 0.0e+00 from three
+echoes before: from the unrepaired: one product 0.0e+00, image of the whole fit 0.0e+00
+== whole.py, after, echoes, two starts 13:14:41
+echoes    pytorch         8775 ms   12792 MiB  0.0e+00 from PyTorch, 0.221 from the truth
+echoes    whole           1311 ms     903 MiB  1.1e-03 from PyTorch, 0.221 from the truth
+echoes after product as three: PyTorch at most 288 MiB beyond what is held, 0.0e+00 from three
+echoes after product as one: PyTorch at most 288 MiB beyond what is held, 0.0e+00 from three
+echoes after: from the unrepaired: one product 0.0e+00, image of the whole fit 0.0e+00
+== fit_where.py recovery cuda, after 13:16:43
+recovery whole: first 1565 ms, then 204.9 ms, back in Python after 175.5
+         41064 function calls (40343 primitive calls) in 0.185 seconds
+
+   Ordered by: internal time
+   List reduced from 822 to 25 due to restriction <25>
+
+   ncalls  tottime  percall  cumtime  percall filename:lineno(function)
+    61/41    0.105    0.002    0.105    0.003 {method 'to' of 'torch._C.TensorBase' objects}
+        1    0.034    0.034    0.183    0.183 src/mrlang/_native.py:1378(_launch)
+        6    0.005    0.001    0.005    0.001 {built-in method torch.randn}
+        5    0.003    0.001    0.004    0.001 src/mrlang/_composed.py:1464(composed)
+        1    0.003    0.003    0.003    0.003 {built-in method torch._C._cuda_emptyCache}
+        6    0.002    0.000    0.002    0.000 src/mrlang/_joint.py:151(_curves)
+       10    0.001    0.000    0.002    0.000 src/mrlang/_composed.py:1248(_keepers)
+    42/24    0.001    0.000    0.001    0.000 {built-in method torch.equal}
+7587/7567    0.001    0.000    0.001    0.000 {built-in method builtins.isinstance}
+      165    0.001    0.000    0.002    0.000 src/mrlang/_rewrite.py:298(_factor)
+  221/170    0.001    0.000    0.001    0.000 {method 'expand' of 'torch._C.TensorBase' objects}
+      632    0.001    0.000    0.004    0.000 torch/utils/_device.py:118(__torch_function__)
+    66/36    0.001    0.000    0.001    0.000 {method 'all' of 'torch._C.TensorBase' objects}
+        6    0.001    0.000    0.004    0.001 src/mrlang/_joint.py:192(_approximate)
+       30    0.001    0.000    0.001    0.000 {method '__bool__' of 'torch._C.TensorBase' objects}
+        6    0.001    0.000    0.001    0.000 src/mrlang/_joint.py:174(_signal)
+     1165    0.000    0.000    0.001    0.000 {built-in method builtins.getattr}
+      210    0.000    0.000    0.001    0.000 src/mrlang/_linop.py:1819(<listcomp>)
+       28    0.000    0.000    0.003    0.000 src/mrlang/_lattice.py:520(_pattern)
+       81    0.000    0.000    0.001    0.000 src/mrlang/_counts.py:72(_described)
+      154    0.000    0.000    0.001    0.000 src/mrlang/_rewrite.py:92(__call__)
+      613    0.000    0.000    0.001    0.000 src/mrlang/_linop.py:1784(_factors)
+       28    0.000    0.000    0.000    0.000 {method '__eq__' of 'torch._C.TensorBase' objects}
+      900    0.000    0.000    0.000    0.000 <frozen importlib._bootstrap>:404(parent)
+        8    0.000    0.000    0.001    0.000 src/mrlang/_lattice.py:197(read)
+
+-------------------------------------------------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------
+                                                   Name    Self CPU %      Self CPU   CPU total %     CPU total  CPU time avg     Self CUDA   Self CUDA %    CUDA total  CUDA time avg    # of Calls
+-------------------------------------------------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------
+void mrlang_lines::series_kernel<1u, 1u, 16u, false,...         0.00%       0.000us         0.00%       0.000us       0.000us     105.613ms        58.06%     105.613ms     443.754us           238
+                   mrlang_k_d9387a541c774f3eaef5_kernel         0.00%       0.000us         0.00%       0.000us       0.000us      36.616ms        20.13%      36.616ms      76.925us           476
+                   mrlang_k_1151e310dbcea7b6858d_kernel         0.00%       0.000us         0.00%       0.000us       0.000us      18.924ms        10.40%      18.924ms      81.570us           232
+void mrlang_wavelet::k_join<4, false, mrlang_wavelet...         0.00%       0.000us         0.00%       0.000us       0.000us       3.315ms         1.82%       3.315ms       5.637us           588
+void mrlang_wavelet::k_split<4, false, mrlang_wavele...         0.00%       0.000us         0.00%       0.000us       0.000us       2.962ms         1.63%       2.962ms       5.038us           588
+void (anonymous namespace)::k_pass<mrlang_solvers::A...         0.00%       0.000us         0.00%       0.000us       0.000us       1.187ms         0.65%       1.187ms       6.451us           184
+void mrlang_lines::any_strided_kernel<mrlang_lines::...         0.00%       0.000us         0.00%       0.000us       0.000us       1.009ms         0.55%       1.009ms     126.171us             8
+void (anonymous namespace)::k_pass<mrlang_solvers::A...         0.00%       0.000us         0.00%       0.000us       0.000us     947.695us         0.52%     947.695us       4.835us           196
+void (anonymous namespace)::k_pass<mrlang_solvers::M...         0.00%       0.000us         0.00%       0.000us       0.000us     904.186us         0.50%     904.186us     150.698us             6
+void (anonymous namespace)::k_pass<mrlang_solvers::A...         0.00%       0.000us         0.00%       0.000us       0.000us     845.467us         0.46%     845.467us       4.450us           190
+void (anonymous namespace)::k_pass<mrlang_solvers::R...         0.00%       0.000us         0.00%       0.000us       0.000us     803.934us         0.44%     803.934us      26.798us            30
+void at::native::vectorized_elementwise_kernel<2, at...         0.00%       0.000us         0.00%       0.000us       0.000us     736.992us         0.41%     736.992us      40.944us            18
+void mrlang_lines::any_row_kernel<mrlang_lines::AnyL...         0.00%       0.000us         0.00%       0.000us       0.000us     726.178us         0.40%     726.178us      90.772us             8
+(anonymous namespace)::k_shrink(mrlang::Complex<floa...         0.00%       0.000us         0.00%       0.000us       0.000us     694.561us         0.38%     694.561us       3.544us           196
+void mrlang_wavelet::k_corner<true>(mrlang::Complex<...         0.00%       0.000us         0.00%       0.000us       0.000us     692.866us         0.38%     692.866us       3.535us           196
+void mrlang_wavelet::k_corner<false>(mrlang::Complex...         0.00%       0.000us         0.00%       0.000us       0.000us     643.491us         0.35%     643.491us       3.283us           196
+void at::native::elementwise_kernel<128, 4, at::nati...         0.00%       0.000us         0.00%       0.000us       0.000us     598.535us         0.33%     598.535us      33.252us            18
+void at::native::elementwise_kernel<128, 4, at::nati...         0.00%       0.000us         0.00%       0.000us       0.000us     598.244us         0.33%     598.244us      49.854us            12
+                         Memcpy DtoD (Device -> Device)         0.00%       0.000us         0.00%       0.000us       0.000us     508.776us         0.28%     508.776us      16.959us            30
+void at::native::reduce_kernel<512, 1, at::native::R...         0.00%       0.000us         0.00%       0.000us       0.000us     434.131us         0.24%     434.131us       7.752us            56
+void at::native::elementwise_kernel<128, 4, at::nati...         0.00%       0.000us         0.00%       0.000us       0.000us     373.490us         0.21%     373.490us       8.119us            46
+void (anonymous namespace)::k_pass<mrlang_solvers::C...         0.00%       0.000us         0.00%       0.000us       0.000us     369.587us         0.20%     369.587us      12.320us            30
+void (anonymous namespace)::k_pass<mrlang_solvers::F...         0.00%       0.000us         0.00%       0.000us       0.000us     355.891us         0.20%     355.891us      11.863us            30
+void at::native::elementwise_kernel<128, 2, at::nati...         0.00%       0.000us         0.00%       0.000us       0.000us     285.107us         0.16%     285.107us       5.940us            48
+void at::native::elementwise_kernel<128, 2, at::nati...         0.00%       0.000us         0.00%       0.000us       0.000us     279.285us         0.15%     279.285us       5.818us            48
+-------------------------------------------------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------
+Self CPU time total: 175.813ms
+Self CUDA time total: 181.898ms
+
+recovery kernels: first 278 ms, then 207.3 ms, back in Python after 188.7
+         66457 function calls (66367 primitive calls) in 0.194 seconds
+
+   Ordered by: internal time
+   List reduced from 388 to 25 due to restriction <25>
+
+   ncalls  tottime  percall  cumtime  percall filename:lineno(function)
+       30    0.043    0.001    0.043    0.001 {method 'to' of 'torch._C.TensorBase' objects}
+       66    0.024    0.000    0.026    0.000 paper/mrm/whole.py:280(dot)
+        6    0.017    0.003    0.086    0.014 paper/mrm/whole.py:298(fista)
+      691    0.013    0.000    0.015    0.000 {method 'attempt' of 'mrlang_call.Ready' objects}
+      190    0.012    0.000    0.021    0.000 src/mrlang/_native.py:1378(_launch)
+        6    0.009    0.002    0.009    0.002 {built-in method torch.randn}
+      226    0.007    0.000    0.028    0.000 paper/mrm/whole.py:391(N)
+       12    0.004    0.000    0.005    0.000 src/mrlang/_joint.py:151(_curves)
+        6    0.003    0.000    0.085    0.014 paper/mrm/whole.py:320(largest)
+      190    0.003    0.000    0.008    0.000 src/mrlang/_native.py:932(__init__)
+      703    0.002    0.000    0.034    0.000 src/mrlang/_linop.py:504(__call__)
+      190    0.002    0.000    0.042    0.000 src/mrlang/_loops.py:242(applied)
+      190    0.002    0.000    0.004    0.000 src/mrlang/_native.py:1128(_wavelet)
+       24    0.002    0.000    0.003    0.000 src/mrlang/_composed.py:1248(_keepers)
+      190    0.002    0.000    0.046    0.000 src/mrlang/priors.py:194(_applied)
+      208    0.002    0.000    0.002    0.000 {built-in method torch.empty}
+      190    0.001    0.000    0.001    0.000 {method 'new_empty' of 'torch._C.TensorBase' objects}
+      190    0.001    0.000    0.001    0.000 {method 'forward' of 'mrlang_call.Step' objects}
+       66    0.001    0.000    0.001    0.000 {built-in method torch.vdot}
+      190    0.001    0.000    0.003    0.000 src/mrlang/_loops.py:61(bind)
+     2025    0.001    0.000    0.001    0.000 <frozen importlib._bootstrap>:404(parent)
+     9484    0.001    0.000    0.001    0.000 {built-in method builtins.isinstance}
+      715    0.001    0.000    0.017    0.000 src/mrlang/_apply.py:1008(_attempt)
+      190    0.001    0.000    0.002    0.000 src/mrlang/_native.py:1530(coefficients)
+      440    0.001    0.000    0.001    0.000 ctypes/__init__.py:509(cast)
+
+-------------------------------------------------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------
+                                                   Name    Self CPU %      Self CPU   CPU total %     CPU total  CPU time avg     Self CUDA   Self CUDA %    CUDA total  CUDA time avg    # of Calls
+-------------------------------------------------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------
+void mrlang_lines::series_kernel<1u, 1u, 16u, false,...         0.00%       0.000us         0.00%       0.000us       0.000us     105.754ms        52.92%     105.754ms     444.345us           238
+                   mrlang_k_f18079bb6ac4505535c3_kernel         0.00%       0.000us         0.00%       0.000us       0.000us      35.028ms        17.53%      35.028ms      75.492us           464
+                   mrlang_k_111e6bc408e52e482a7b_kernel         0.00%       0.000us         0.00%       0.000us       0.000us      34.258ms        17.14%      34.258ms     147.664us           232
+void at::native::vectorized_elementwise_kernel<2, at...         0.00%       0.000us         0.00%       0.000us       0.000us       7.464ms         3.74%       7.464ms       6.898us          1082
+void mrlang_wavelet::k_join<4, false, mrlang_wavelet...         0.00%       0.000us         0.00%       0.000us       0.000us       3.218ms         1.61%       3.218ms       5.646us           570
+void mrlang_wavelet::k_split<4, false, mrlang_wavele...         0.00%       0.000us         0.00%       0.000us       0.000us       2.873ms         1.44%       2.873ms       5.040us           570
+void at::native::vectorized_elementwise_kernel<2, at...         0.00%       0.000us         0.00%       0.000us       0.000us       2.308ms         1.15%       2.308ms       3.496us           660
+void at::native::elementwise_kernel<128, 4, at::nati...         0.00%       0.000us         0.00%       0.000us       0.000us       1.560ms         0.78%       1.560ms      51.989us            30
+void mrlang_lines::any_strided_kernel<mrlang_lines::...         0.00%       0.000us         0.00%       0.000us       0.000us       1.018ms         0.51%       1.018ms     127.302us             8
+void at::native::elementwise_kernel<128, 4, at::nati...         0.00%       0.000us         0.00%       0.000us       0.000us     740.740us         0.37%     740.740us      61.728us            12
+void mrlang_lines::any_row_kernel<mrlang_lines::AnyL...         0.00%       0.000us         0.00%       0.000us       0.000us     724.930us         0.36%     724.930us      90.616us             8
+void mrlang_wavelet::k_corner<true>(mrlang::Complex<...         0.00%       0.000us         0.00%       0.000us       0.000us     676.541us         0.34%     676.541us       3.561us           190
+(anonymous namespace)::k_shrink(mrlang::Complex<floa...         0.00%       0.000us         0.00%       0.000us       0.000us     672.849us         0.34%     672.849us       3.541us           190
+void mrlang_wavelet::k_corner<false>(mrlang::Complex...         0.00%       0.000us         0.00%       0.000us       0.000us     618.981us         0.31%     618.981us       3.258us           190
+void at::native::elementwise_kernel<128, 2, at::nati...         0.00%       0.000us         0.00%       0.000us       0.000us     411.856us         0.21%     411.856us       5.720us            72
+                       Memcpy HtoD (Pageable -> Device)         0.00%       0.000us         0.00%       0.000us       0.000us     410.639us         0.21%     410.639us      68.440us             6
+void at::native::elementwise_kernel<128, 2, at::nati...         0.00%       0.000us         0.00%       0.000us       0.000us     404.557us         0.20%     404.557us       5.619us            72
+void at::native::vectorized_elementwise_kernel<4, at...         0.00%       0.000us         0.00%       0.000us       0.000us     310.929us         0.16%     310.929us       5.758us            54
+void dot_kernel<float2, 128, 1, cublasDotParams<cubl...         0.00%       0.000us         0.00%       0.000us       0.000us     286.171us         0.14%     286.171us       4.336us            66
+                                        Memset (Device)         0.00%       0.000us         0.00%       0.000us       0.000us     269.486us         0.13%     269.486us       1.418us           190
+void at::native::elementwise_kernel<128, 2, at::nati...         0.00%       0.000us         0.00%       0.000us       0.000us     246.518us         0.12%     246.518us      41.086us             6
+void at::native::vectorized_elementwise_kernel<4, at...         0.00%       0.000us         0.00%       0.000us       0.000us     207.447us         0.10%     207.447us       4.322us            48
+void reduce_1Block_kernel<float2, 128, 7, cublasGemv...         0.00%       0.000us         0.00%       0.000us       0.000us     166.586us         0.08%     166.586us       2.524us            66
+void at::native::vectorized_elementwise_kernel<2, at...         0.00%       0.000us         0.00%       0.000us       0.000us      94.812us         0.05%      94.812us       2.634us            36
+                         Memcpy DtoH (Device -> Pinned)         0.00%       0.000us         0.00%       0.000us       0.000us      82.970us         0.04%      82.970us       1.257us            66
+-------------------------------------------------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------  ------------
+Self CPU time total: 119.816ms
+Self CUDA time total: 199.826ms
+
+rc 0 end 13:16:54 service inactive
+
