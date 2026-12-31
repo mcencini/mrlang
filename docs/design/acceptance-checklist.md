@@ -34,9 +34,9 @@ and closures into a percentage.
 
 For a requirement that also calls for hardware measurements, check the
 host work independently. Its numbered box still needs all evidence in
-the original scope. Keep the 65 baseline IDs fixed. **42 remain open**
-after completing 254.09, 259.01–10, 290.01–11 and 412.03.
-Of these, 33 are in phase 1 and 9 in phase 2. The [CPU delivery review](solver-delivery.md)
+the original scope. Keep the 65 baseline IDs fixed. **41 remain open**
+after completing 254.09, 259.01–10, 287.06, 290.01–11 and 412.03.
+Of these, 32 are in phase 1 and 9 in phase 2. The [CPU delivery review](solver-delivery.md)
 for #290 is complete. Its hardware requirements remain separate.
 
 These checks follow the original requirements. Checked examples apply
@@ -246,7 +246,8 @@ The remaining implementation work can proceed in parallel. The completed A40 com
   - [x] Verify the decimated transpose with clamped and periodic preimages, routed products and coarse coefficients (#929).
 - [ ] **287.04** Integrate TV, TGV and other eligible priors and solver steps. Retain independent comparisons with existing implementations.
 - [ ] **287.05** M2. Propagate reach, fuse and tile with halos. Price overlap, layout, traffic, cache, shared memory and registers. Compare direct, separable and transform routes only for equivalent operators.
-- [ ] **287.06** Validate #258 halo exchange, ownership, synchronization and time blocking without changing the update order or treating coupled tiles as independent solves.
+- [x] **287.06** Validate #258 halo exchange, ownership, synchronization and time blocking without changing the update order or treating coupled tiles as independent solves.
+  - [x] [Exchange owned rows and transpose their communication](stencil-halos.md) for finite CPU Jacobi updates. Check blocking and preserve ordering.
 - [ ] **287.07** Integrate memory, solver and derivative planning with reach, legality, tiling and fallback diagnostics and explicit scheduling controls.
 
 ### Compiler verification · [#173](https://github.com/mcencini/mrlang/issues/173) · [evidence](verification-acceptance.md)
