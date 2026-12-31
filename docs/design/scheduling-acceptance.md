@@ -1,6 +1,6 @@
 # Scheduling acceptance on development data
 
-[Issue #412](https://github.com/mcencini/mrlang/issues/412) has S0 checked.
+[Issue #412](https://github.com/mcencini/mrlang/issues/412) has S0 and S3 checked.
 The remaining stages need more evidence. This review uses CPU tests and
 read-only replay of all three published development starts. It does
 not change the selection policy, scorer, budgets or campaign.

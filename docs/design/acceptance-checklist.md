@@ -2,8 +2,8 @@
 
 [CPU results and reproduction commands](cpu-integration.md) cover the first
 integration examples. This is the work still owed for the seven parent
-issues at the review after #902. The baseline has **65 open parent
-requirements**. Each numbered item maps to one unchecked GitHub item
+issues at the review after #902. The baseline has **65 original parent
+requirements**. Each numbered item maps to one initially open GitHub item
 in its issue, in the order those items appeared at review. For example,
 `254.10` is the tenth open item on #254. Phase 2 contains the requirements
 whose deliverable is an evaluation. The numbers stay fixed when boxes
@@ -30,27 +30,35 @@ and closures into a percentage.
 | #412 Scheduling | 01–06 | 07 | 7 |
 | **Total** | **53** | **12** | **65** |
 
-### Next decisions
+### CPU ownership and next decisions
 
-Use these existing requirements to select the next changes. Keep the
-work on a requirement until there is evidence to close it or a specific
-dependency to record.
+For a requirement that also calls for hardware measurements, check the
+host work independently. Its numbered box still needs all evidence in
+the original scope. Keep the 65 baseline IDs fixed. **64 remain open**
+after completing 412.03, with 52 in phase 1 and 12 in phase 2.
 
-1. **294.02 → 294.04.** The current stationary products give a first
-   response. Validate a mixed second response on the same fit, then
-   compare finite and converged derivatives on a composed MRI problem.
-2. **254.11 → 254.03 → 254.20.** Measure the setup and execution peaks
-   for the tiled layout, including the full temporary rounded matrix.
-   Use the measured cost to decide when recomputing coefficients pays.
-3. **173.03 → 173.02.** Check the EPG table and float-to-index premises
-   used by the gather proof. Connect verified guards to emitted code.
-4. **412.03 and 412.01.** Extend the compiler fixture comparison on CPU.
-   Keep the live observer out of the campaign until independent review.
+These are the next CPU checks under the numbered requirements below.
+Each can proceed without GPU access.
 
-For solver work, establish the gauge and range contract in **290.06**
-before offering those problems to **259.07**. The common local IR in
-**287.01** supplies the representation for general lowering in **287.02**.
-Neither depends on the A40 campaign.
+- [ ] (294.02 → 294.04) Compare the new stationary mixed product with
+  a finite nonlinear iteration on the same trainable non-Cartesian
+  problem. Vary step size and retain the independent Fourier refit.
+- [ ] (254.11 → 254.03) Account for the setup peak when encoding costs
+  trigger tiling late. Compare recomputation and retained storage at the
+  same accuracy and reuse count before changing the cost model.
+- [ ] (173.03 → 173.02) Verify the remaining EPG access paths and
+  connect the runtime checks to the generated guard certificates.
+- [ ] (412.04 → 412.05) Compare the legal CPU set with the shipped and
+  shortlisted sets on tractable development problems at matched budgets.
+  Separate omitted schedules from ranking and timing errors.
+- [ ] (290.06 → 259.07) Check null spaces, range compatibility and the
+  chosen gauge before allowing these systems in automatic selection.
+- [ ] (287.01 → 287.02) Carry the common local rules through CPU
+  lowering and compare with independent boundary and adjoint references.
+
+The live observer in draft #737 needs campaign review before integration.
+Actual GPU execution, device memory peaks and asynchronous behavior need
+hardware evidence. These dependencies do not delay the CPU checks.
 
 ## 1. Complete implementation and integration
 
@@ -67,7 +75,7 @@ It does not block the other CPU paths.
   - [ ] Compose registered higher rules from #295 and reject missing rules with an actionable diagnostic.
 - [ ] **294.02** M2. Distinguish finite-step derivatives from sensitivities of converged solutions throughout the solver stack.
   - [x] [Differentiate non-Cartesian weights and bases](signal-equations.md#stationary-fits-with-non-cartesian-weights-and-bases) alongside trajectories and coil maps (#905).
-  - [ ] Differentiate a second time through the stationary response and verify a mixed product with independent refits. The current explicit products are detached.
+  - [x] [Differentiate a stationary fit twice](signal-equations.md#mixed-second-responses-at-a-stationary-fit) and verify the detached product against independent 2D and 3D refits (#909).
   - [ ] Generalize higher implicit products through nonlinear, calibration, proximal and fixed-point solves with residual curvature and parameter dependence.
   - [ ] Cover finite proximal and nonlinear iterations, checkpointing, recomputation and the declared treatment of line searches and adaptive steps on CPU and device.
   - [ ] Exercise refusal or explicit solution selection at rank loss, poor conditioning, changing active sets, nonunique roots and nonconvergence.
@@ -86,7 +94,8 @@ It does not block the other CPU paths.
 - [ ] **254.09** Bound dictionary search and refinement including originals, packed tables, scales, candidates, calibration, regeneration and transfers. Verify peak use without a voxel-by-atom score array.
 - [ ] **254.11** M2. Fuse decoding and scaling into consumers. Compare FP16, BF16 and scaled INT8 with FP32, including heterogeneous ranges and group or block scales.
   - [x] [Reduce duplicate Jacobian storage under an explicit cap](jacobian-precision.md#regenerating-a-compact-matrix-in-tiles) and charge the live buffer (#904).
-  - [ ] Account for remaining simultaneous reference and compact copies, including setup peaks, and measure conversion cost.
+  - [x] [Stream tight-cap setup and measure conversion and peak tensor allocations](jacobian-precision.md#setup-and-execution-peaks) separately for setup and execution (#910).
+  - [ ] Bound the remaining simultaneous copies when the encoding forces tiling late or a rounded reference is exact. Include allocations outside PyTorch when reporting process peaks.
 - [ ] **254.12** Check forward, adjoint, normal and derivative consistency across formats, including Toeplitz error, Hermitian and positivity guards and fallback.
 - [ ] **254.14** M3. Compare justified native low-precision arithmetic with higher-precision reductions on dictionary, subspace, calibration or dense local work. Leave sensitive operations at adequate precision.
 - [ ] **254.15** Use conditioning, residuals and cost to adapt precision in eligible ADMM, FISTA and nonlinear steps. Preserve or explicitly renegotiate numerical and derivative contracts.
@@ -134,7 +143,8 @@ It does not block the other CPU paths.
 - [ ] **173.02** Attach theorem identifiers and guard certificates to MLIR rewrites. Evaluate MLIR hooks, SMT for shape, alias and index checks and Alive2 for supported LLVM fragments. Document trust boundaries.
 - [ ] **173.03** Establish memory and concurrency correspondence for emitted programs and schedules.
   - [x] [Verify EPG profile gathers and a disjoint scatter fixture](formal-verification.md#indirect-gathers-and-scatters) in LLVM 18 (#906).
-  - [ ] Verify the EPG shape, descriptor and knot prerequisites at runtime. Reject invalid indices and prove or refuse conflicting writes, including atomic updates.
+  - [x] [Check the EPG profile shape, descriptors and knot inputs](formal-verification.md#indirect-gathers-and-scatters) before generated CPU forward and reverse launches (#911).
+  - [ ] Cover other access paths and concurrent mutation. Reject invalid indices and prove or refuse conflicting writes, including atomic updates.
   - [ ] Connect solver last use, host-staged solves, borrowed buffers, legal reuse and aliases to complete access extraction.
   - [ ] Check byte arithmetic, alignment, capacity, headroom and rejection paths through production optimization and machine code.
   - [ ] Validate device lowering, concurrent ownership, barriers, atomics, stream visibility and asynchronous retirement against actual execution.
@@ -142,12 +152,13 @@ It does not block the other CPU paths.
 ### Scheduling · [#412](https://github.com/mcencini/mrlang/issues/412) · [evidence](scheduling-acceptance.md)
 
 - [ ] **412.01** S1. Reconcile plan identity, transformations, refusal evidence, costs, choices and cache provenance with execution.
+  - [x] [Replay ordered CPU finalists](scheduling-acceptance.md#replay-the-actual-finalists) and check cache provenance on one and four workers with the draft producer.
   - [ ] After campaign review, integrate the live observer and ordered finalists from draft #737 with the current production planner.
   - [ ] Check the actual library and per-launch symbols, registers, stack and shared memory on a development device. Retain missing facts as unknown.
 - [ ] **412.02** S2. Complete CPU and CUDA target queries and cost integration. Invalidate cached evidence on changes to architecture, compiler, flags, driver, runtime, variant or calibration.
-- [ ] **412.03** S3. Connect versioned resource diagnostics to build feedback across supported toolchains.
+- [x] **412.03** S3. Connect versioned resource diagnostics to build feedback across supported toolchains.
   - [x] [Check exact and maximum block dimensions](scheduling-acceptance.md#cuda-126-block-dimensions) with an offline CUDA 12.6 compiler fixture (#903).
-  - [ ] Compare registers, stack, spills, local and shared resources and launch cliffs across builds. Distinguish static diagnostics from measured traffic.
+  - [x] [Compare CPU stack and offline CUDA resource cliffs](scheduling-acceptance.md#compile-only-build-feedback) with GCC 14.2, Clang 18.1 and CUDA 12.6 for sm_80 and sm_86 (#908). Keep static counters separate from measured traffic.
 - [ ] **412.04** S4. Enumerate legal fusion, ownership, reduction, tiling, storage, recomputation, specialization, vectorization and unrolling alternatives, including mixed slab execution. Deduplicate and test bounded search against exhaustive small spaces and resource cliffs.
 - [ ] **412.05** S5. Compare calibrated, diverse and pruned portfolios at equal build, binary, startup, workspace and trial budgets. Perturb calibration and preserve a legal fallback.
 - [ ] **412.06** S6. Verify CPU and CUDA lowering, packaging, runtime, calibration, numerics and performance separately. Record hardware gaps and track AMD and Metal in #590.
@@ -174,6 +185,16 @@ negative results. Each item below links back by issue number to phase 1.
   - [ ] Report correctness, adjoints, whole solves and measured peaks. Compare a tractable exhaustive subset, top-k coverage, median and tail losses, randomized repeated timings, spread, build, size and first use.
   - [ ] Record the independent campaign judgment when available. Preserve the existing separation of evaluation and development. Transfer to another card is untested and outside this campaign.
 
+### CPU evidence for the evaluations
+
+- [x] (294.04) [Separate finite and stationary responses](derivative-acceptance.md#comparing-the-requested-derivative-targets) for the Cartesian echo example and check the new [non-Cartesian stationary product](signal-equations.md#mixed-second-responses-at-a-stationary-fit) against independent refits.
+- [x] (254.20) [Reproduce the two four-coil development grids](jacobian-precision.md#setup-and-execution-peaks) and check the residual under the same execution cap.
+- [ ] (294.04, 254.20) Extend those comparisons to the whole CPU pipelines, including derivative costs, synchronized timings and process peaks at matched accuracy.
+- [ ] (259.10, 290.03, 290.11) Complete CPU solver comparisons and record which methods earned inclusion.
+- [ ] (287.08) Measure CPU halo, intermediate storage and realistic application costs.
+- [ ] (173.04–05) Check CPU numerical and uncertainty bounds against the implementation.
+- [ ] (412.07) Record the independent host evaluation when released under the agreed protocol. Development replays cannot substitute for it.
+
 ### Shared evidence required by the parents
 
 These cross-checks apply to the relevant numbered rows above. Link one
@@ -186,6 +207,21 @@ report to all affected requirements. They are not additional features.
 - [ ] Check AOT package deployment with native C++ or MLIR planning and kernels and no required end-user compiler. Record tested revision, environment, commands, thresholds and known exclusions for each parent.
 
 ## 3. Review evidence and close the seven parents
+
+Record the CPU decision separately from the whole-issue decision.
+A CPU review covers the corresponding phase 1 and 2 rows, including
+the applicable shared checks, reproducible commands, limits and negative
+results. Hardware observations remain separate.
+
+- [ ] CPU review for #294 differential products and solver semantics
+- [ ] CPU review for #254 storage, arithmetic and error budgets
+- [ ] CPU review for #259 selection, locks and replay
+- [ ] CPU review for #290 solver applicability and recovery
+- [ ] CPU review for #287 local rules and deployment
+- [ ] CPU review for #173 proof coverage and runtime correspondence
+- [ ] CPU review for #412 host planning, resources and evaluation
+
+### Parent decisions
 
 - [x] Inventory the existing CPU evidence and the agreed scope decisions in the [parent reviews](cpu-integration.md#remaining-requirements).
 - [x] Map all 65 open parent boxes to the fixed baseline above. Implementation has 53 and evaluation has 12. Nested steps and shared checks do not change these counts.

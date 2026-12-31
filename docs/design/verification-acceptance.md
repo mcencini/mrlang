@@ -48,8 +48,10 @@ full scalar fallback. A separate [masked check](formal-verification.md#masked-ve
 verifies enabled lanes and byte bounds on six LLVM 18 workers with
 33–35 columns. It assumes the LLVM contract for inactive lanes. The [indirect check](formal-verification.md#indirect-gathers-and-scatters)
 covers EPG profile gathers and a synthetic gather and disjoint scatter
-pair. Runtime validation of EPG table and knot inputs, conflicting writes,
-the full production pipeline and machine code remain open.
+pair. Generated CPU forward and reverse launches validate the EPG
+profile tables and knot inputs. Other access paths, a proof of the host
+guards, conflicting writes, the full production pipeline and machine
+code remain open.
 
 From the repository root with `build/compiler/mrlang-opt`, LLVM 18's
 `mlir-translate` and `opt`, a CPU C++
