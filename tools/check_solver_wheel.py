@@ -73,9 +73,11 @@ def check():
         if native is None:
             sys.exit("Native call extension missing")
         lib = _runtime.solver_library("cpu")
+        if lib is None:
+            sys.exit("Native CPU solver library missing")
         for path in (native.__file__, lib._name):
             relative = Path(path).resolve().relative_to(package.parent)
-            if relative.as_posix() not in files:
+            if not {relative.as_posix(), relative.as_posix() + ".xz"} & files:
                 sys.exit(f"Unpackaged solver library {path}")
         for fn in ("gmres", "least_squares", "least_squares_cg"):
             getattr(lib, "mrlang_cpu_" + fn)
@@ -88,9 +90,23 @@ def check():
             "--confcutdir",
             str(tests),
         ]
-        code = pytest.main(args + [str(tests / f"test_{s}.py") for s in SUITES])
+
+        class Coverage:
+            def __init__(self):
+                self.skipped = []
+
+            def pytest_runtest_logreport(self, report):
+                if report.skipped:
+                    self.skipped.append(report.nodeid)
+
+        coverage = Coverage()
+        code = pytest.main(
+            args + [str(tests / f"test_{s}.py") for s in SUITES], plugins=[coverage]
+        )
         if code:
             sys.exit(code)
+        if coverage.skipped:
+            sys.exit(f"Solver checks skipped {coverage.skipped}")
         if _runtime.jit_compile_count() or _runtime.jit_enabled():
             sys.exit("Unexpected dynamic compilation")
         print("Installed CPU solvers passed with zero JIT compilations")

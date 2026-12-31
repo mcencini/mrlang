@@ -130,3 +130,31 @@ def test_packed_multiple_acquisitions():
     with pytest.raises(ValueError, match="independent local"):
         mr.solve_many(global_task, method="direct")
     assert all(d.result.method != "direct" for d in mr.solve_many(global_task, check=1))
+
+
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("edit", ["compact", "expanded"])
+def test_divergent_broadcast_refused(packed, edit):
+    w, op, b = problem(shared=True)
+    if not packed:
+        op = mr.Mix(w.expand(3, 3, 5), op.ishape)
+    task = mr.LeastSquares(op, torch.stack([b, 2 * b]), 1.0)
+    full = op.weights
+    assert all(r.result.converged for r in mr.solve_many(task))
+    if edit == "expanded":
+        # A real edit evades the check for an imaginary diagonal.
+        full.flatten()[0] += 1
+        with pytest.raises(ValueError, match="broadcast Mix"):
+            mr.solve_many(task)
+        with pytest.raises(ValueError, match="broadcast Mix"):
+            mr.solve(mr.LeastSquares(op, b, 1.0))
+    else:
+        # A normal source edit renews the operator and its expanded copy.
+        # It must continue to work and use the new equation.
+        before = op(b).clone()
+        op._spread.compact[0].add_(1)
+        out = mr.solve_many(task)
+        assert not torch.equal(before, op(b))
+        for d, y in zip(out, task.data, strict=True):
+            residual = op.H(op(d.x) - y) + d.x
+            assert residual.norm() <= 1e-5 * op.H(y).norm()

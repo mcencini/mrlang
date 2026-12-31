@@ -157,6 +157,18 @@ def _validate(a, b, implicit, kinds=("cpu",)):
             if implicit:
                 weights.extend(sources)
             continue
+        if type(op) is Mix and b.device.type == "cpu":
+            # Shared factors come from the compact source, while a native
+            # product may read a previously materialized broadcast. Refuse
+            # a split view of the equation after either storage was edited.
+            spread = vars(op).get("_spread")
+            if (
+                spread is not None
+                and spread._full is not None
+                and vars(op).get("weights", spread._full) is spread._full
+                and not torch.equal(spread._full, spread.view())
+            ):
+                raise ValueError("broadcast Mix weights diverged, rebuild the encoding")
         if type(op) is Mix and op.packed:
             _check_packed(a, op)
         else:
