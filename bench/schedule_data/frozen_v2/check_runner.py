@@ -14,6 +14,7 @@ image or time of a campaign comes from here.
 import ctypes
 import json
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -388,6 +389,9 @@ def mean(row, dev) -> dict:
     off *= 1e-3 * x.norm() / off.norm()
     made = runner.MeanOfHands(lambda v: v + (1 if next(turn) % 2 else -1) * off, x)
     same = runner.MeanOfHands(lambda v: v.clone(), x)
+    with tempfile.TemporaryDirectory() as d:
+        made.write(f"{d}/mean")
+        read = runner.MeanOfHands.read(f"{d}/mean")
     row.mean, row.later = made, []
     row.wants["m"], row.routes["m"] = x, dict(errors=[], max_abs=0.0, worst=[])
     try:
@@ -409,6 +413,9 @@ def mean(row, dev) -> dict:
         and told["errors_to_mean"][1] < 1e-5,
         "errors to one call stay as they were": near(told["errors"][0], 1e-3, 1e-5)
         and told["errors"][1] == 0,
+        "as many calls as were said": next(turn, None) is None and made.told["calls"] == 16,
+        "the watched process reads the same mean": read.distance(x + off)
+        == told["errors_to_mean"][0],
         "nothing of it stays on the card": made.mean.device.type == "cpu",
     }
 
