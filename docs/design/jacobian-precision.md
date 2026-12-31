@@ -343,21 +343,28 @@ count divisible by eight. The planner tries eight equal tiles before
 moving on to the next storage assignment. Public `plan_jacobian`
 snapshots and uncapped solves keep their usual layout.
 
-If the two matrices plus minimum product workspace and six solver
-vectors already exceed the cap, setup measures BF16 perturbations one
+For eligible capped solves, setup measures BF16 perturbations one
 tile at a time. This uses the same FP32 source, BF16 buffer and copy
 operation as replay. A voxel matrix stays whole, so taking the largest
 FP64 block norm over the tiles gives the same bound. The private FP32
 stack also serves as the reference. The original complex derivative
 can be released as soon as the stack is complete.
 
-There are two exceptions. An exact BF16 conversion can itself become
-the reference matrix. When only later encoding or workspace charges
-force tiling, setup still builds a full rounded candidate and checks
-refills against it bit for bit. Failed checks, unavailable tile kernels
-or excessive workspace cause the search to continue. In a tiled solve,
-the forward and adjoint kernels read one shared private BF16 buffer
-synchronously. Encoding acts on the entire signal between the passes.
+The planner charges the actual union of the two encodings, reference
+matrix, solve state and workspace before choosing the rounded layout.
+If all rounded coefficients fit, the planner fills a retained matrix
+through the same tile. Otherwise it binds the tile alone and regenerates
+the coefficients during execution. Unavailable kernels or excessive
+workspace cause the search to continue. The forward and adjoint kernels
+read one shared private BF16 buffer synchronously. Encoding acts on the
+entire signal between the two passes.
+
+If the conversion is exact, BF16 can serve as the reference itself.
+The planner releases the measurement tile before allocating that
+snapshot. For a stacked FP32 matrix of B bytes, the original stack
+and exact snapshot then occupy 1.5B bytes together during setup.
+The FP64 scan scratch has already been released. The exact BF16
+reference needs B/2 bytes for its matrix during execution.
 
 `compact_bytes` includes the shared BF16 tile. If x and y are the
 parameter and signal bytes **per tile**, the forward pass reserves a
@@ -450,3 +457,38 @@ and the solve including setup from 490 to 461 ms. All steps agreed bit for
 bit across twelve pairs after three warmup pairs. These process times
 varied with host load. Separate runs even reversed the timing order,
 so the result supports a memory saving without a reliable speed claim.
+
+
+### Encoding costs and matrix reuse
+
+Run `PYTHONPATH=src MRLANG_WISDOM=0 python -m bench.jacobian_setup --reuse`.
+On the varying 128 × 128 case a 9.75 MiB cap covers six solver vectors,
+the FP32 and BF16 matrices and minimum product workspace. It cannot
+also cover the encoding. At 10.75 MiB the dense rounded matrix fits.
+Both plans used compact maps, returned bitwise identical steps and
+had an independent residual of 3.55e-6.
+
+| Matrix | Cap (MiB) | Setup peak (MiB) | Execution peak (MiB) | Setup + 1 normal (ms) | Setup + 8 normals (ms) |
+|---|---:|---:|---:|---:|---:|
+| Regenerated | 9.75 | 7 | 8.6875 | 55.7 | 156.0 |
+| Retained | 10.75 | 7 | 10.75 | 44.2 | 118.1 |
+
+The PyTorch setup peak was 16.5 MiB for both caps with the previous
+implementation at `389923ea`. Timings above are median single-thread
+process times over nine alternating pairs after two warmup pairs,
+including preparation of both plans. Each pair checked identical
+normal products. Retaining coefficients when they fit won at both
+reuse counts here. Keep this policy for the tested workload. The
+absolute costs depend on host load, geometry and the generated passes.
+
+Use `--rss tile` and `--rss retain` in separate fresh Linux processes
+to measure cumulative process high-water marks including inputs,
+imports, allocator caching and native allocations. The probe records
+`ru_maxrss` before planning, at setup return and after the solve, before
+the independent check. These measurements include different process
+lifetimes and cannot isolate a single tensor allocation.
+
+| Matrix | Before setup (bytes) | Through setup (bytes) | Through solve (bytes) |
+|---|---:|---:|---:|
+| Regenerated | 288,317,440 | 301,871,104 | 311,459,840 |
+| Retained | 288,317,440 | 301,887,488 | 314,200,064 |
