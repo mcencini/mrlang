@@ -159,3 +159,28 @@ python -m pytest -q bench/test_schedule_cpu_{admission,slabs,batch,distribution,
 With no arguments both replay programs read the checked-in development
 rows. The original slab probe overlapped the second GCC process, on a
 separate CPU under a shared quota. Expect timing differences.
+
+## Which CPU can reuse a trial?
+
+The production choice and processor calibration now include a
+[CPU deployment signature](../../src/mrlang/_cpu_target.py). It keys
+the selected binary level, library contents, architecture, OS and
+runtime versions, PyTorch build configuration, FFT provider, worker
+settings, allowed CPU set and visible L2 domains. AOT compiler or flag
+changes that alter the binaries change the digest. Byte-identical AOT
+outputs share the same effective build. The compiler on PATH need not
+be the one that built the deployment. Unknown topology stays unknown.
+Cache domain size is a description of a shared resource, never an
+allocation guarantee. The cost model uses the selected binary's
+vector class, so forcing the baseline x86 binary on an AVX-512 host
+no longer prices wide vectors. Existing measured curves still describe
+memory throughput and FFT cost at each thread count.
+
+A winner also depends on the calibration values and variant list.
+Changing a calibration invalidates a trial, while a JSON round trip
+preserves the key. `src/tests/test_cpu_target.py` changes these inputs
+individually and checks the actual winner lookup. Build metadata and
+topology per affinity set are memoized for the process. Restart after
+replacing binaries or changing physical topology. Retained operator
+handles are already bound and need fresh planning on deployment changes.
+This does not change CUDA keys or enable the private ownership variants.
