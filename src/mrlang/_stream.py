@@ -1436,8 +1436,10 @@ def run(op: LinearOperator, x: torch.Tensor, run_whole, into=None, onto=None):
                     c.slab,
                     split.count,
                     split.sliced,
+                    buffers,
                     stream.cuda_stream if two else None,
                     _driver() if cuda else (),
+                    (),  # what waits here may be maps, which the first pass reads
                 ),
                 "launches": [None] * c.slabs,
                 "made": [None] * c.slabs,  # what those have the addresses of
