@@ -253,11 +253,20 @@ inline bool sets_apart(int64_t points, int64_t budget) {
 /// and 35.4; 256^2, 3 a voxel, 18.0 and 63.0; and 128^3, 4 coils, 1 a voxel, 41.5 and 201.
 /// By these one operator needs 9 samples a voxel for 4 segments in a plane, 23 in a
 /// volume.
+///
+/// That holds where a matrix of so many segments has a pass of its own.  Where a block
+/// holds a line of all of them, it goes between a transform and its adjoint, and the scores
+/// of both ways decide, `chains` and `one` in seconds (0: not known).  A40, ms, chains and
+/// one operator: 256^2, 8 coils, 6 segments 3.99 and 0.93, 2 segments with a basis of 4 2.99
+/// and 1.20; 128^3, 4 coils, 6 segments 61.3 and 27.3.  Above it, 4 segments with a basis of
+/// 4 at 256^2 16.4 and 14.2, 6 with one of 5 at 192^2 11.1 and 14.3.
 inline bool segments_stacked(int64_t segments, int64_t samples, int64_t voxels, int64_t axes,
-                             int64_t budget, bool card) {
+                             int64_t budget, bool card, double chains, double one) {
   const int64_t function = 4 * segments * segments * (voxels << axes);
   if (function > budget / 8)
     return false;
+  if (card && one > 0)
+    return one < chains;
   if (!card)
     return double(samples) >= 0.1 * segments * voxels;
   const double upsampled = std::pow(1.25, axes) * voxels, doubled = double(voxels << axes);
