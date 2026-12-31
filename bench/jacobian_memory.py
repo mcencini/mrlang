@@ -35,7 +35,7 @@ def _residual(times, x, maps, mask, dy, step):
     return float((b - adjoint(k) - s).norm() / b.norm())
 
 
-def compare(n, *, varying=False):
+def _problem(n, varying):
     import mrlang as mr
 
     g = torch.Generator().manual_seed(883)
@@ -50,6 +50,14 @@ def compare(n, *, varying=False):
     mask = (torch.rand(model.oshape, generator=g) > 0.3).float()
     encoding = mr.Sense(maps, image_shape=model.oshape, mask=mask)
     dy = torch.randn(encoding.oshape, dtype=x.dtype, generator=g)
+
+    return times, model, x, maps, mask, encoding, dy
+
+
+def compare(n, *, varying=False):
+    import mrlang as mr
+
+    times, model, x, maps, mask, encoding, dy = _problem(n, varying)
 
     def solve(limit, cap=None):
         out = mr.jacobian_step(

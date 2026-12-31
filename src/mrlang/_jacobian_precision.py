@@ -12,6 +12,8 @@ from ._nlop import NonlinearOperator
 from ._operator_precision import (
     PrecisionPlan,
     _bound,
+    _group,
+    _measure,
     _NoKernel,
     _retained,
     _stage,
@@ -222,16 +224,25 @@ def _linearization(model, x, encoding, max_normal_error):
     # components. At every voxel the stacked perturbation has exactly the
     # complex Frobenius norm. Projection cannot increase it.
     stacked = Mix(torch.cat((w.real, w.imag)), jac.ishape)
-    return jac, projection, stacked, encoding
+    # Only the shapes are still needed. Release the original complex
+    # matrix before checking dy and planning the stacked snapshot.
+    return model, projection, stacked, encoding
 
 
 def _first_plan(
-    stage, max_error, max_bytes, max_normal_error, uses, pair_encoding=False
+    stage,
+    max_error,
+    max_bytes,
+    max_normal_error,
+    uses,
+    pair_encoding=False,
+    *,
+    solve=False,
 ):
     # Mix broadcasts over missing leading sample axes. Detect this on
     # the actual coefficients, not x: a model can vary even at a uniform
     # point. Compare bits to preserve signed zero and tiny components.
-    jac, projection, stacked, encoding = stage
+    model, projection, stacked, encoding = stage
     w = as_given(stacked)
     bits = w.view(torch.int32)
     while bits.ndim > 2:
@@ -241,7 +252,10 @@ def _first_plan(
         bits = first
 
     def bind(layout):
-        prepared = [_stage(op, uses) for op in layout[2:] if op is not None]
+        matrix = layout[2]
+        prepared = [_solve_matrix(matrix, max_bytes) if solve else _stage(matrix, uses)]
+        if encoding is not None:
+            prepared.append(_stage(encoding, uses))
         plan = _bind(
             layout,
             max_error,
@@ -255,9 +269,9 @@ def _first_plan(
         return plan, layout, prepared
 
     if bits.ndim < w.ndim:
-        shared = Mix(bits.view(w.dtype).contiguous(), jac.ishape)
+        shared = Mix(bits.view(w.dtype).contiguous(), model.ishape)
         try:
-            return bind((jac, projection, shared, encoding))
+            return bind((model, projection, shared, encoding))
         except (_NoKernel, MemoryError):
             # An installed CPU library may only support the dense layout.
             pass
@@ -301,6 +315,48 @@ def _encoding_workspace(encoded, reverse, work, y, pair_encoding):
 
 # Keep the refill cost bounded even for large volumes.
 _TILES = 8
+
+
+def _solve_matrix(matrix, cap):
+    """Prepare a private stacked Mix without a dense rounded candidate."""
+    w = as_given(matrix)
+    samples = math.prod(matrix.ishape[1:])
+    x, y = 8 * math.prod(matrix.ishape), 4 * math.prod(matrix.oshape)
+    # Even ignoring the encoding, full + compact cannot fit below this.
+    # An exactly representable BF16 reference handles both roles itself.
+    if (
+        cap is None
+        or cap >= w.nbytes * 3 // 2 + max(x + 2 * y, 3 * y)
+        or w.shape[2:] != matrix.ishape[1:]
+        or not w.is_contiguous()
+        or samples % _TILES
+    ):
+        return _stage(matrix, None)
+
+    group = _group(matrix, w, 0)
+    # The stacked tensor is already a private copy of real and imaginary
+    # parts. Refill from that same contiguous snapshot at setup and replay.
+    group.full = matrix
+    width = samples // _TILES
+    tile = w.new_empty((*w.shape[:2], width), dtype=torch.bfloat16)
+    for block in w.flatten(2).split(width, 2):
+        tile.copy_(block)
+        # Each voxel block is intact, so both global maxima are just the
+        # maxima of the tile norms. Reject NaNs before Python max().
+        norm, delta = _measure(matrix, block, tile)
+        if not math.isfinite(norm):
+            raise ValueError("need finite fixed FP32 or complex64 CPU weights")
+        if not math.isfinite(delta):
+            group.fixed = "BF16 overflow"
+        group.norm = max(group.norm, norm)
+        group.delta = max(group.delta, delta)
+    if not group.fixed:
+        # A nonzero perturbation precludes this tile in the zero-error
+        # reference search. Only the subsequent correction can select it.
+        group.compact = (
+            Mix(tile, (w.shape[1], width)) if group.delta else group.make(True)
+        )
+    return [group], [(0, False)]
 
 
 def _tiled_matrix(reference, candidate):
@@ -367,9 +423,9 @@ def _bind(
     reference=None,
     pair_encoding=False,
 ):
-    jac, projection, stacked, encoding = stage
-    image = 8 * math.prod(jac.ishape)
-    y = 8 * math.prod(jac.oshape)
+    model, projection, stacked, encoding = stage
+    image = 8 * math.prod(model.ishape)
+    y = 8 * math.prod(model.oshape)
     refusals = []
     over = False
     stages = (stacked,) if encoding is None else (stacked, encoding)
@@ -377,8 +433,20 @@ def _bind(
         stages, max_error, max_bytes, uses, prepared=prepared
     ):
         plan = plans[0]
-        if plan.operator.oshape != (2 * jac.oshape[0], *jac.oshape[1:]):
-            raise ValueError("stacked output does not match model")
+        source = None
+        if plan.operator.oshape != (2 * model.oshape[0], *model.oshape[1:]):
+            # Only _solve_matrix can bind a smaller physical matrix.
+            width = math.prod(model.ishape[1:]) // _TILES
+            if (
+                reference is None
+                or not flags[0]
+                or plan.operator.ishape != (model.ishape[0], width)
+                or plan.operator.oshape != (2 * model.oshape[0], width)
+            ):
+                raise ValueError("stacked output does not match model")
+            source = as_given(reference.matrix.operator.op).flatten(2)
+            weight = replace(plan.weights[0], retained_bytes=plan.retained_bytes)
+            plan = replace(plan, weights=(weight,))
         # Stacking preserves the complex block Frobenius norm. Apply
         # the same scalar majorant twice for J* E* E J. The reverse
         # order does not affect the positive product bound.
@@ -405,13 +473,23 @@ def _bind(
         # Both directions share the same matrix. During normal(), the forward
         # result survives until the adjoint has consumed the doubled input.
         work = max(image + 2 * y + plan.workspace_bytes, 3 * y + 8 * back.work)
+        if source is not None:
+            tile = as_given(plan.operator.op)
+            if _retained(plan.operator, back) != tile.nbytes:
+                refusals.append("Jacobian kernels need an extra tile snapshot")
+                continue
+            work = max(
+                image + 2 * y,
+                3 * y,
+                y + (image + 2 * y) // _TILES + 8 * max(plan.operator.work, back.work),
+            )
         retained = plan.retained_bytes
         encoded = reverse = normal = None
-        shape = jac.oshape
+        shape = model.oshape
         if encoding is not None:
             encoded = plans[1]
             if (
-                encoded.operator.ishape != jac.oshape
+                encoded.operator.ishape != model.oshape
                 or encoded.operator.oshape != encoding.oshape
             ):
                 raise ValueError("encoding snapshot shape mismatch")
@@ -427,7 +505,7 @@ def _bind(
             shape = encoded.operator.oshape
             normal, work = _encoding_workspace(encoded, reverse, work, y, pair_encoding)
         candidate = JacobianPlan(
-            jac.ishape,
+            model.ishape,
             shape,
             projection.count,
             plan,
@@ -438,6 +516,7 @@ def _bind(
             encoded,
             reverse,
             normal,
+            source,
         )
         needed = retained + work
         if reference is not None and max_bytes is not None:
@@ -448,7 +527,7 @@ def _bind(
             )
             # Skip binding another kernel when even one tile cannot fit.
             saving = plan.retained_bytes - plan.retained_bytes // _TILES
-            if needed - saving <= max_bytes < needed:
+            if source is None and needed - saving <= max_bytes < needed:
                 tiled = _tiled_matrix(reference, candidate)
                 if tiled is not None:
                     candidate, plan = tiled, tiled.matrix
@@ -513,7 +592,9 @@ def _step_plans(model, x, dy, encoding, max_error, max_normal_error, max_bytes):
     # so unchanged coefficients and phase tables have one backing store.
     # A non-contiguous VJP input can require a full data copy.
     pair_encoding = dy.is_contiguous() and not dy.is_conj() and not dy.is_neg()
-    reference, stage, prepared = _first_plan(stage, 0, cap, 0, None, pair_encoding)
+    reference, stage, prepared = _first_plan(
+        stage, 0, cap, 0, None, pair_encoding, solve=True
+    )
     # The correction consumes its residual as CG's r. With six vectors
     # we can release the right side during correction and regenerate it.
     if max_error and (

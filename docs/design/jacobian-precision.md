@@ -343,14 +343,21 @@ count divisible by eight. The planner tries eight equal tiles before
 moving on to the next storage assignment. Public `plan_jacobian`
 snapshots and uncapped solves keep their usual layout.
 
-During setup, the planner compares each refill bit for bit with the
-rounded coefficients used for the error bound. If a refill differs,
-the tile kernels are unavailable or the tile still costs too much,
-the search continues. Setup still constructs the full rounded matrix.
-Only the FP32 matrix and one private BF16 tile survive into execution.
-The forward and adjoint kernels read that tile synchronously. Each
-pass refills it from the same reference for each spatial region. The
-encoding still acts on the entire signal between the two passes.
+If the two matrices plus minimum product workspace and six solver
+vectors already exceed the cap, setup measures BF16 perturbations one
+tile at a time. This uses the same FP32 source, BF16 buffer and copy
+operation as replay. A voxel matrix stays whole, so taking the largest
+FP64 block norm over the tiles gives the same bound. The private FP32
+stack also serves as the reference. The original complex derivative
+can be released as soon as the stack is complete.
+
+There are two exceptions. An exact BF16 conversion can itself become
+the reference matrix. When only later encoding or workspace charges
+force tiling, setup still builds a full rounded candidate and checks
+refills against it bit for bit. Failed checks, unavailable tile kernels
+or excessive workspace cause the search to continue. In a tiled solve,
+the forward and adjoint kernels read one shared private BF16 buffer
+synchronously. Encoding acts on the entire signal between the passes.
 
 `compact_bytes` includes the shared BF16 tile. If x and y are the
 parameter and signal bytes **per tile**, the forward pass reserves a
@@ -413,3 +420,33 @@ At the uniform point, sharing eliminates 16,383 duplicate blocks of
 matrix. The six-vector premium is 262,240 bytes. All but 96 bytes pay
 for compact coil maps. At a cap of 6,291,744 bytes, only the matrix
 uses lossy storage and the independent residual is 2.08e-7.
+
+
+### Setup and execution peaks
+
+Run `PYTHONPATH=src MRLANG_WISDOM=0 python -m bench.jacobian_setup`
+with a Kineto-enabled PyTorch build. The [CPU probe](../../bench/jacobian_setup.py)
+uses the same varying four-coil cases. It sums signed PyTorch allocation
+events across setup and execution, carrying live tensors across the
+boundary. Peaks exclude caller inputs, native library allocations,
+allocator overhead and checks after the solve. They are distinct from
+process RSS. The execution cap still excludes setup.
+
+| Grid | Previous setup | Streamed setup | Execution peak, both | Execution cap |
+|---|---:|---:|---:|---:|
+| 64 × 64 | 5,111,808 | 1,835,008 | 2,277,376 | 2,473,984 |
+| 128 × 128 | 20,447,232 | 7,340,032 | 9,109,504 | 9,895,936 |
+
+These are bytes. The baseline uses the same probe with `src` from
+`d90f81d8`. Both versions returned independent residuals of 3.56e-6
+and 3.55e-6 respectively on the two grids.
+
+On the 128 × 128 case a sweep of eight BF16 tile copies took 0.22 ms
+(median of 51 sweeps on one CPU thread). This isolates conversion and
+copying. Each normal product makes two sweeps plus the generated calls,
+input projections and output assembly. In a separate comparison alternating
+the two revisions in one process, median setup time went from 61 to 44 ms
+and the solve including setup from 490 to 461 ms. All steps agreed bit for
+bit across twelve pairs after three warmup pairs. These process times
+varied with host load. Separate runs even reversed the timing order,
+so the result supports a memory saving without a reliable speed claim.

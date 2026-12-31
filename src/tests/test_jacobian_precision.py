@@ -811,28 +811,30 @@ def varying_echo():
     return model, x, dy
 
 
-def test_reuse_private_tile_without_retaining_rounded_snapshot(monkeypatch):
+def test_reuse_private_tile_without_allocating_rounded_snapshot():
     from mrlang import _jacobian_precision as precision
-    from torch.multiprocessing.reductions import StorageWeakRef
+    from torch.utils._python_dispatch import TorchDispatchMode
 
     model, x, dy = varying_echo()
     dense = mr.plan_jacobian(model, x, max_error=0.04)
     full = mr.jacobian_step(model, x, dy, lam=1.0)
     tile_bytes = dense.retained_bytes // 8
     cap = full.total_bytes + tile_bytes
-    snapshots = []
-    bind = precision._tiled_matrix
+    buffers = {torch.bfloat16: [], torch.float64: []}
 
-    def observe(reference, candidate):
-        weights = candidate.matrix.operator.op.weights
-        snapshots.append(StorageWeakRef(weights.untyped_storage()))
-        return bind(reference, candidate)
+    class Observe(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            out = func(*args, **(kwargs or {}))
+            if isinstance(out, torch.Tensor) and out.dtype in buffers:
+                buffers[out.dtype].append(out.untyped_storage().nbytes())
+            return out
 
-    monkeypatch.setattr(precision, "_tiled_matrix", observe)
-    ref, compact, state, added = precision._step_plans(
-        model, x, dy, None, 0.04, None, cap
-    )
-    assert snapshots and all(w.expired() for w in snapshots)
+    with Observe():
+        ref, compact, state, added = precision._step_plans(
+            model, x, dy, None, 0.04, None, cap
+        )
+    assert max(buffers[torch.bfloat16]) == tile_bytes
+    assert max(buffers[torch.float64]) == 4 * tile_bytes
     assert added == tile_bytes == compact.matrix.retained_bytes
     assert compact._source.data_ptr() == ref.matrix.operator.op.weights.data_ptr()
     tile = compact.matrix.operator.op.weights
@@ -892,3 +894,37 @@ def test_missing_tile_kernel_preserves_reference(monkeypatch):
     )
     assert attempts and not out.compact_bytes
     assert torch.equal(out.step, full.step)
+
+
+def test_streamed_matrix_guards_on_last_tile():
+    from mrlang import _jacobian_precision as precision
+
+    # A finite FP32 coefficient can overflow in BF16. Keep checking
+    # later coefficients for nonfinite reference values even then.
+    w = torch.arange(64, dtype=torch.float32).view(2, 1, 4, 8)
+    matrix = mr.Mix(w, (1, 4, 8))
+    (exact,), _ = precision._solve_matrix(matrix, 1)
+    assert exact.delta == 0
+    assert exact.compact.ishape == matrix.ishape
+    w[0, 0, -1, -1] = torch.finfo(torch.float32).max
+    (overflow,), _ = precision._solve_matrix(matrix, 1)
+    assert overflow.fixed and overflow.compact is None
+    w[1, 0, -1, -1] = float("nan")
+    with pytest.raises(ValueError, match="finite"):
+        precision._solve_matrix(matrix, 1)
+
+
+def test_tiled_matrix_obeys_both_error_limits():
+    model, x, dy = varying_echo()
+    dense = mr.plan_jacobian(model, x, max_error=0.04)
+    full = mr.jacobian_step(model, x, dy, lam=1.0)
+    cap = full.total_bytes + dense.retained_bytes // 8
+    for limit, normal in (
+        (math.nextafter(dense.error_bound, 0.0), None),
+        (0.04, math.nextafter(dense.normal_error_bound, 0.0)),
+    ):
+        result = mr.jacobian_step(
+            model, x, dy, lam=1, max_error=limit, max_normal_error=normal, max_bytes=cap
+        )
+        assert not result.compact_residuals and not result.compact_bytes
+        assert torch.equal(result.step, full.step)
