@@ -419,6 +419,14 @@ they consist of, each written once. `runtime/cpu/solvers.cpp` and
 `runtime/cuda/solvers.cu` are backends: one template each that runs any pass.
 What follows one another is merged into one pass over memory.
 
+Steps on groups of entries that share a magnitude have a rule of their own
+(`runtime/common/joint.h`). A step says what it adds up over a group, what factors it makes of
+the sums and what they do to each entry; the backends say once how groups are walked, a run of
+them at a time on a processor and a thread for each on a card. Thresholds in place, into two
+arrays or as factors alone, with a weight for every place, for pairs of real numbers, projections
+onto a ball, and the derivatives of all of these at a point are such steps, so another one of
+this kind is a few lines and no kernel.
+
 ### One list for solvers and steps
 
 `mr.cg`, `mr.fista` (with POGM), `mr.admm`, their gradients and the steps of an unrolled
