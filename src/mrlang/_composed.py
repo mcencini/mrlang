@@ -495,9 +495,9 @@ def _off_grid(f, device, held: list, adjoint: bool) -> list[list[int]] | None:
     adjoint ^= f.adjoint
     if (
         live(f)
-        or device.type != "cpu"
-        or f._points.kind != "cpu"
+        or f._points.kind != device.type
         or not f._points.count
+        or f._points.centred() is None
     ):
         return None
     count, basis, made = f._points.count, f.basis, f.samples or (1,)
@@ -538,6 +538,8 @@ def _off_grid(f, device, held: list, adjoint: bool) -> list[list[int]] | None:
             each = each.reshape(*each.shape, *[1] * (axes + 1 - each.dim()))
         else:
             each = each.reshape(*some, *[1] * (axes - 2), -1, 1)
+        if device.type == "cuda":  # what reads the samples puts it on itself
+            each = each.to(torch.complex64)
         held.append(each.reshape(*some, *[1] * len(f.batch), *each.shape[1:]))
         _basis(out, held, adjoint, len(f.batch), shape)
     if f.weights is not None:
@@ -558,7 +560,8 @@ def _basis(out: list, held: list, adjoint: bool, batch: int, shape) -> None:
         out.append(_record(ORDER, False, turned, images, axes=order))
     else:
         out.append(_record(ORDER, False, images, turned, axes=first))
-    # The other way about the numbers would be conjugates: they are said to be, and are not.
+    # The other way about the numbers would be conjugates: they are said to be, but are
+    # not.
     at, number, strides = _laid(held[-1], turned)
     weights = at, 1 if number == 0 else number, strides
     out.append(_record(WEIGHTS, not adjoint, shape, turned, weights=weights))
@@ -705,6 +708,8 @@ class Composed(LinearOperator):
         self.op, self.ishape, self.oshape = bare(op), op.ishape, op.oshape
         self._passes, self._lib, self._held = _Passes(lib, passes[0]), lib, held
         self.parts, self.passes, self.work, self.launches, self.moved = passes[1:]
+        #: Samples off the grid that a card sorts again before a run where it has to.
+        self._sorts = [p for p in held if getattr(p, "kind", None) == "cuda"]
         if ramps := [_rows(f) for f in held if isinstance(f, Ramp)]:
             self.given(torch.cat([n.cpu() for n in ramps]))
 
@@ -818,7 +823,7 @@ class Composed(LinearOperator):
         (``_runtime._Lines``), and as in ``called`` its numbers and the output's place.
         """
         step = getattr(self._lib, "mrlang_lines_any_step", None)
-        if step is None:
+        if step is None or self._sorts:
             return None
         if "loop" not in self._kept:
             self._kept["loop"] = _runtime._lines_of([(self._lib, step)])
@@ -836,7 +841,7 @@ class Composed(LinearOperator):
     def launch_of(self, device: torch.device):
         """The passes as ``_call.launch`` packs kernels: a call without the planner.
         Without it a call took 50 to 80 us more on an A40's machine (issue 412)."""
-        if _call.extension() is None:
+        if _call.extension() is None or self._sorts:
             return None
         if "launch" not in self._kept and self.called is None:  # a card's
             given = self._lib, self._passes, self.ishape, self.oshape, device
@@ -859,6 +864,8 @@ class Composed(LinearOperator):
         if x.is_cuda:
             stream = torch.cuda.current_stream(x.device).cuda_stream
             self._lib.mrlang_lines_stream(stream)
+            for points in self._sorts:
+                points.ready(stream)
             if _runtime.passes_end(self._lib):
                 _runtime.LINE_CALLS["fused"] += 1  # the one kernel that runs
         else:

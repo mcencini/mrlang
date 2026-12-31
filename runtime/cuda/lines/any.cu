@@ -5360,6 +5360,12 @@ struct Any {
 #ifdef MRLANG_LINES_LIBRARY
 		return {};
 #else
+		/* How long samples off the grid take is not known here: it is not said to be nothing. */
+		for (const compose::Part& part : plan.parts)
+			for (const compose::Pass& p : part.passes)
+				if (compose::Pass::CALL == p.kind)
+					return {};
+
 		mrlang::score::Room room;
 		int device = 0, bytes = 0;
 

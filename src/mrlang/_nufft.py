@@ -270,36 +270,55 @@ class _Points:
             return None
         if self.framed is None:
             with torch.cuda.device(self.device):
-                kept = self.lib.mrlang_cuda_nufft_plan(self.handle, None, None)
-                if kept < 0:
-                    raise RuntimeError(self._error().decode())
-                size = (ctypes.c_int64 * 3)()
                 self.framed = False
-                if not self.lib.mrlang_cuda_nufft_grid(self.handle, size):
+                found = self._framed()
+                if found is None or not gridded_takes(self.given[1], found[0]):
                     return None
-                if not gridded_takes(self.given[1], size):
-                    return None
-                same = self.device, *self.given[1:4], *size
-                lines = _LINES.get(same)
-                if lines is None:
-                    lines = _LINES[same] = []
-                    for axis, n in enumerate(self.given[1]):
-                        # The native kernel writes float* in host memory.
-                        half = n // 2 + 1
-                        line = torch.empty(half, dtype=torch.float32, device="cpu")
-                        at = ctypes.c_void_p(line.data_ptr())
-                        if self.lib.mrlang_cuda_nufft_kernel(self.handle, 2 - axis, at):
-                            del _LINES[same]
-                            raise RuntimeError("no transform of the kernel")
-                        lines.append(line.to(self.device))
-                self.framed = tuple(size), lines
+                self.framed = found
         return self.framed or None
 
-    def centred(self) -> _Centred:
-        """These samples for a product of passes, on a processor."""
+    def centred(self) -> _Centred | None:
+        """These samples for a product of passes; None where a card's own kernels for
+        fine tolerances run."""
         if self.passes is None:
+            if self.kind == "cuda":
+                with torch.cuda.device(self.device):
+                    if not self._framed():
+                        return None
             self.passes = _Centred(self)
         return self.passes
+
+    def ready(self, stream: int) -> None:
+        """Before each run of such passes on a card: the samples are in order."""
+        size = 8 * math.prod(self.passes.fine)
+        self._sorted(stream, lambda: size)
+        told = ctypes.byref(self.passes.told)
+        given = self.handle, told, None, 1, stream
+        if not self.lib.mrlang_cuda_nufft_samples(*given):
+            raise RuntimeError(self._error().decode())
+
+    def _framed(self) -> tuple[tuple[int, ...], list[torch.Tensor]] | None:
+        """On a card: the fine grid, and the kernel's transform along each axis."""
+        spatial = self.given[1]
+        if self.lib.mrlang_cuda_nufft_plan(self.handle, None, None) < 0:
+            raise RuntimeError(self._error().decode())
+        size = (ctypes.c_int64 * 3)()
+        if not self.lib.mrlang_cuda_nufft_grid(self.handle, size):
+            return None
+        same = self.device, *self.given[1:4], *size
+        lines = _LINES.get(same)
+        if lines is None:
+            lines = _LINES[same] = []
+            for axis, n in enumerate(spatial):
+                # The native kernel writes float* in host memory.
+                line = torch.empty(n // 2 + 1, dtype=torch.float32, device="cpu")
+                at = ctypes.c_void_p(line.data_ptr())
+                d = len(spatial) - 1 - axis
+                if self.lib.mrlang_cuda_nufft_kernel(self.handle, d, at):
+                    del _LINES[same]
+                    raise RuntimeError("no transform of the kernel")
+                lines.append(line.to(self.device))
+        return tuple(size)[3 - len(spatial) :], lines
 
     def between(self, both: bool):
         """What a kernel of the compiler's is told of these samples, sorted and with a
@@ -395,6 +414,9 @@ class _Centred:
 
     def __init__(self, points: _Points) -> None:
         spatial, self.told = points.given[1], SamplesOfGrid()
+        if points.kind == "cuda":  # told how before each run (``_Points.ready``)
+            self.fine, self.kernel = points._framed()
+            return
         sizes = [n // 2 + 1 for n in spatial]
         lines, told = torch.empty(sum(sizes)), ctypes.byref(self.told)
         if points.lib.mrlang_cpu_nufft_samples(points.handle, told, lines.data_ptr()):
