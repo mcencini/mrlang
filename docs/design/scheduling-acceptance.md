@@ -840,3 +840,105 @@ For a new capture add `--observed 1000` to **both** the collection
 and archive commands in [the previous procedure](#reproduce-the-reuse-comparison).
 The full output can stay in one file. Run
 `python -m pytest -q bench/test_schedule_cpu_{reuse,horizon}.py`.
+
+## CPU work distribution on matched graphs
+
+Can we predict which problems benefit from changing only how workers
+divide a fixed transform? Compare two eligible schedules with the same
+transform order, fusions, launch count and modeled bytes moved. In the
+formula choice each worker takes a coil through the passes and waits
+its turn to add to the output. The alternative shares work within each
+pass and requires no more intermediate workspace than the formula choice.
+Both already exist in each binary. This measures a choice within that
+budget. The workspace check excludes plan metadata and simultaneous
+residency of both handles.
+
+The [CPU driver](../../bench/schedule_cpu_distribution.py) uses four
+matched 2D and 3D volumes with four or eight coils, continuous masks,
+two right-hand sides, GCC and Clang and two fresh processes per build
+and worker count. Reverse grid order in the second process. Randomize
+the two schedules' order for each solve. Charge common discovery once,
+then force a fresh normal on first use and retain it across all 36 solves.
+Check every eight-step CG result against a separate complex128 Fourier
+implementation. Verify the plan, handle identity and unmodified inputs.
+
+Compare the following policies using the same measurements.
+
+* Always distribute by coil or always share each pass.
+* Share if there are at most three launches per coil. This tests the
+  observation in #938. Here this exactly separates 2D from 3D, so
+  neither depth nor dimension can be identified as the cause.
+* Measure both candidates on four paired solves. Switch only after
+  three warm wins of at least 5% and projected savings sufficient to
+  cover the additional four solves over the next 32. Charge both
+  prefixes even if the trial keeps the formula choice. Later times
+  never participate in the decision.
+
+In [192 observations](data/cpu-distribution.jsonl) the matched
+formula arm cost 78.63 s. Always sharing cost 118.23 s. The depth
+rule cost 76.51 s but stayed within 5% of the faster arm only 148 times,
+against 150 for the formula. The paid trial cost 88.51 s and switched
+18 times. Even a good prediction has little time to repay its cost here.
+
+| Workers | Grid | Median shared / coil time | Wins ≥5% | Losses >5% |
+|---:|---|---:|---:|---:|
+| 1 | 2D | 1.149 | 7 | 21 |
+| 1 | 3D | 1.320 | 2 | 28 |
+| 2 | 2D | 1.051 | 12 | 16 |
+| 2 | 3D | 2.068 | 0 | 32 |
+| 4 | 2D | 0.775 | 21 | 5 |
+| 4 | 3D | 2.557 | 0 | 32 |
+
+### Four-worker recheck
+
+Repeat with [eight different synthetic shapes and fresh inputs](data/cpu-distribution-recheck.jsonl)
+on four workers. On the 32 new 3D pairs sharing lost by more than
+5% every time (median ratio 2.709). On the 32 new 2D pairs sharing
+won 18 and lost nine by that margin (median 0.922). The depth rule
+cost 27.76 s against 28.49 s for the formula and 34.40 s for the paid
+trial. Across both archives the largest relative error in 18,432
+solves was below 2.63e-7.
+
+The 2D effect is unstable. In the first recheck process for each build
+the ratios of total shared to total coil time were 1.227 (Clang) and
+1.068 (GCC). In reverse order they were 0.760 and 0.713 respectively.
+These were shared-host runs with concurrent builds and tests. Neither
+host load nor startup position is isolated. Keep the existing default.
+The strongest observation is the cost of sharing on deeper graphs.
+Check intermediate traffic and worker waits separately before using
+a structural rule for shallow graphs.
+
+After #737 the CPU coverage tool now reads ordered finalists directly.
+When preliminary times are present the native selection loss covers
+only finalists. The tool preserves that loss and reports combined loss
+against the best timed candidate separately. If screening and final
+selection each lose 10%, the combined loss is 21%.
+
+### Reproduce the work distribution comparison
+
+Run the build portion of [the timer procedure](#reproduce-the-timer-comparison)
+to prepare both libraries. Use the same CPU runtime with attached workers
+and the Torch FFT backend. The checked-in files retain process order
+within each build and worker count. To regenerate in a scratch directory
+and replay from the repository root, use Bash.
+
+```bash
+export CUDA_VISIBLE_DEVICES='' MRLANG_WISDOM=0 OMP_WAIT_POLICY=PASSIVE OPENBLAS_NUM_THREADS=1
+for tag in g++:4:0 clang++:2:0 clang++:4:0 g++:2:0 g++:2:1 clang++:4:1 clang++:2:1 g++:4:1 \
+           g++:1:0 clang++:1:0 clang++:1:1 g++:1:1; do
+  IFS=: read -r cxx t rep <<< "$tag"
+  MRLANG_KERNELS="$work/$cxx" OMP_NUM_THREADS=$t MKL_NUM_THREADS=$t \
+    python -m bench.schedule_cpu_distribution --threads "$t" --repeat "$rep" > "$work/grid-$tag.jsonl"
+done
+for tag in clang++:0 g++:0 g++:1 clang++:1; do
+  MRLANG_KERNELS="$work/${tag%:*}" OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 \
+    python -m bench.schedule_cpu_distribution --threads 4 --repeat "${tag#*:}" --recheck > "$work/recheck-$tag.jsonl"
+done
+cat "$work"/grid-*.jsonl > "$work/cpu-distribution.jsonl"
+cat "$work"/recheck-*.jsonl > "$work/cpu-distribution-recheck.jsonl"
+python -m bench.schedule_cpu_distribution --archive "$work/cpu-distribution.jsonl"
+python -m bench.schedule_cpu_distribution --recheck --archive "$work/cpu-distribution-recheck.jsonl"
+```
+
+Omit `--archive PATH` to replay the checked-in files. Run
+`python -m pytest -q bench/test_schedule_{cpu_distribution,cpu_coverage}.py`.
