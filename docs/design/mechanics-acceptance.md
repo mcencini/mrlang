@@ -103,7 +103,7 @@ restriction and transposes. Variable coefficients generally break invariance.
   multiplicities. Nonlinear JVPs and VJPs compose around them. Gradient
   stacks and flux arrays remain materialized. General parallel reductions
   and race freedom need validation.
-- [ ] Integration with existing priors. `smooth_tv` exercises reconstruction
+- [x] [Integrate TV, TGV, wavelets and learned priors](stencil-adapters.md). `smooth_tv` exercises reconstruction
   and implicit gradients. `differences` and `vector_differences` compare
   TV and TGV components. Existing optimized implementations remain.
   General substitution and performance parity are open.
