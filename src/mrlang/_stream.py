@@ -856,11 +856,8 @@ def find_split(op: LinearOperator) -> Split | None:
 
     described = tuple(map(_described, order, ways))
     native = extension()
-    if hasattr(native, "scheduled_cut"):
-        loop = slab_loop(described)
-        cut = native.scheduled_cut(described, loop) if loop else None
-    else:  # Older CPU bundles predate the dialect's slab form.
-        cut = native.cut(described)
+    loop = slab_loop(described)
+    cut = native.scheduled_cut(described, loop) if loop else None
     found = None
     if cut is not None:
         begin, end, first, last, count, sliced, summed = cut.places()

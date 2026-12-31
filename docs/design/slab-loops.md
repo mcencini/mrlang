@@ -51,8 +51,8 @@ This covers a single leading-axis loop over a declared linear product.
 It does not infer a split for unknown factors, reassign solver-list
 layouts, hoist arbitrary pure functions or move device launch and
 synchronization policy into MLIR. The existing `_restrict` builders
-still materialize a restricted operator on first use. A legacy call
-extension without the loop binder continues to use its original cut.
+still materialize a restricted operator on first use. The call extension and rewriter
+are built together so the schedule always passes through the same binder.
 
 ## CPU replay
 
