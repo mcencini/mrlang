@@ -918,8 +918,18 @@ def _apart_from(op: LinearOperator, device: torch.device, within: int | None = N
 
 def _held_back(times: dict, held: dict, most: int, widest: int) -> bool:
     """Whether a way that works in more than ``most`` bytes, and no more than
-    ``widest``, is faster by the score than all that work in less: then it is worth a
-    run to read what the kernels hold (``_own_of``)."""
+    ``widest``, is faster by the score than all that work in less, or goes by a plan
+    that none of those has, as the score orders plans less well: then it is worth a run
+    to read what the kernels hold (``_own_of``).
+
+    Partial Fourier along two axes, 152^3, 9 coils: a plan that works in no memory at
+    all left no room for the others.  One of them takes 1.91 ms for its 2.77 and the
+    kernels' 2.30, and holds what the kernels do."""
+    from ._choices import plan_of
+
+    lean = {plan_of(n) for n in held if held[n] <= most}
+    if any(plan_of(n) not in lean for n in held if most < held[n] <= widest):
+        return True
     order = sorted(held, key=times.get)
     ahead = itertools.takewhile(lambda n: held[n] > most, order)
     return any(held[n] <= widest for n in ahead)
@@ -1132,7 +1142,7 @@ def _taken(
     if card is not None:
         fits = {
             n: fits[n]
-            for n in _choices.leading({n: seconds(w) for n, w in fits.items()})
+            for n in _choices.leading({n: seconds(w) for n, w in fits.items()}, held)
         }
         refused.update(dict.fromkeys(lean.keys() - fits.keys(), "not among the first"))
     told["refused"] = {

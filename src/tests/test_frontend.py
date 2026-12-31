@@ -2262,6 +2262,58 @@ def test_a_signal_model_stays_outside_the_kernel_while_its_images_fit(monkeypatc
         assert _apply._model_apart(factors, cuda) is None
 
 
+@pytest.mark.parametrize("passes", [False, True])
+def test_a_fits_product_is_tried_with_its_signal_model_outside(monkeypatch, passes):
+    """On a card, without zero-filling (A40, T1, 40 images of 256^2, 8 coils: 4.4 ms in
+    one kernel, 0.75 apart): both ways run and give the same, and the score puts the
+    parts first where the encoding alone goes through the passes."""
+    from mrlang import _apply, _choices, _composed, _stream
+
+    monkeypatch.setattr(_stream, "available", lambda device: 1 << 34)
+    a40 = _choices._reached(_choices.MACHINES["NVIDIA A40"], "cuda")
+    monkeypatch.setattr(_choices, "machine", lambda device: a40)
+    g = torch.Generator().manual_seed(5)
+    maps = torch.randn(8, 64, 48, dtype=torch.complex64, generator=g)
+    mask = (torch.rand(10, 64, 1, generator=g) < 0.5).float()
+    N = mr.Sense(maps, mask=mask, image_shape=(10, 64, 48)).N
+    M = mr.LookLocker(torch.linspace(0.05, 2, 10), (64, 48))
+    x = torch.rand(3, 64, 48, generator=g) + 0.5 + 0j
+    half = M._approximate(x, None)[1]
+    op = half.H @ N @ half
+    parts = _apply._model_apart(op._factors(), torch.device("cuda"))
+    assert parts[1].ishape == parts[1].oshape == (10, 64, 48)
+    y = x
+    for part in parts:
+        y = part(y)
+    assert (y - op(x)).norm() < 1e-5 * y.norm()
+
+    cpu, cuda = torch.device("cpu"), torch.device("cuda")
+    whole = _apply._step(op, cpu, torch.complex64)
+    fast = object.__new__(_composed.Composed)
+    fast.__dict__["seconds"] = lambda card: 1e-6
+    step = _apply.Step(fast if passes else parts[1], None, [])
+    began = {}
+
+    def pick(what, case, costs, runs, device):
+        began.update(costs)
+        monkeypatch.undo()
+        monkeypatch.setattr(_choices, "example", lambda *of: x)
+        monkeypatch.setattr(_apply, "_launch", lambda *of: launch)
+        ways = runs()
+        assert ways.keys() == costs.keys()
+        for way in ways.values():
+            way()
+        return min(costs, key=costs.get)
+
+    held: list = []
+    launch = _apply._launch(_apply.Plan([whole], True), cpu, torch.complex64, held)
+    monkeypatch.setattr(_choices, "pick", pick)
+    monkeypatch.setattr(_choices, "_give_back", lambda device: 0)
+    monkeypatch.setattr(_apply, "_plan", lambda *of: _apply.Plan([step], True))
+    assert _apply._apart_pays(op, whole, parts, cuda) or not passes
+    assert (began["apart"] < 0.5 * began["whole"]) == passes
+
+
 @pytest.mark.parametrize("shape", [(8, 10, 12), (10, 12)])
 @pytest.mark.parametrize("coils", [0, 3])
 @pytest.mark.parametrize("storage", [None, torch.bfloat16])

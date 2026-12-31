@@ -360,7 +360,7 @@ def plan_of(name: str) -> str:
     return name.rpartition(" / ")[0].split(": ", 1)[-1]
 
 
-def leading(costs: dict) -> list:
+def leading(costs: dict, held: dict | None = None) -> list:
     """What a card times of ``costs``: the first of them, the way by the rules, the
     fastest by the formula, and the fastest that goes through the volume in another
     manner (planes, launches, images), where the formula is off by other things.  Where
@@ -370,7 +370,12 @@ def leading(costs: dict) -> list:
     shots never tried the plan that was fastest, the third by the formula.  On an A40
     these hold one within a twentieth of the best in 314 of 315 products (issue 412,
     replayed from recorded times).  Where there is one plan and all agree there is
-    nothing to time."""
+    nothing to time.
+
+    And of the plan that is fastest by the formula the way that works in the least of
+    ``held``, bytes: how many images go through a pass at a time says less than the
+    formula has it, and one at a time was the fastest of three (a shot of 3 coils,
+    152^3: 1.26 ms, two at a time 1.36)."""
     order = sorted(costs, key=costs.get)
     manner = {n: n.rpartition(" / ")[2].split()[0] for n in order}
     other = [n for n in order if manner[n] != manner[order[0]]]
@@ -382,6 +387,9 @@ def leading(costs: dict) -> list:
         if plan_of(n) not in plans:
             more.setdefault(plan_of(n), n)
     lead.update(list(more.values())[:2])
+    if held is not None:
+        same = [n for n in order if plan_of(n) == plan_of(order[0])]
+        lead.add(min(same, key=held.get))
     return [n for n in costs if n in lead]
 
 
