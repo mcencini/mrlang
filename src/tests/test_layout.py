@@ -665,3 +665,67 @@ def test_frames_with_lines_of_their_own_at_a_size_where_places_are_listed():
     y = N(x)
     assert any(getattr(f, "_in_lines", False) for f in N._kept.values())
     _close(E.H(E(x)), y, 1e-5)
+
+
+@pytest.mark.parametrize("solver", ["admm", "fista"])
+def test_real_images_are_turned_on_a_card_as_complex_ones_are(solver, monkeypatch):
+    """ADMM took twice as long for an image known to be real (A40, 192^3, 60 ms for 32):
+    the constraint hid the encoding from the plan, whose kernel then turned the maps in
+    every product.  Here the plan of a card with the kernels of a processor."""
+    from mrlang import _places, _solvers
+
+    g = torch.Generator().manual_seed(3)
+    shape = 24, 28, 32
+    maps = torch.randn(6, *shape, dtype=torch.complex64, generator=g)
+    mask = (torch.rand(24, 28, 1, generator=g) < 0.5).float()
+    A = mr.Sense(maps, mask=mask) @ mr.RealPart(shape, shape[0])
+    b = A.H(A(torch.randn(shape, generator=g) + 0j))
+
+    def solve():
+        if solver == "fista":
+            return mr.fista(A.N, b, mr.priors.L1(0.05), step=0.01, iters=5)
+        prior = mr.priors.TotalVariation((0, 1, 2), 0.05)
+        return mr.admm(A.N, b, prior, rho=0.3, iters=6, cg_iters=5)
+
+    want = solve()
+
+    class Lent(_layout.Lending):
+        def maps(self, maps, order):
+            return maps.permute(0, *(1 + a for a in order)).contiguous()
+
+    class Extension:
+        def __getattr__(self, name):
+            return getattr(extension, name)
+
+        def turned_on_card(self, *_):
+            return _layout.LENT
+
+    extension = _layout.extension()
+    orders, pairs, in_pairs = [], [], _solvers._in_pairs
+
+    def plan(normal, priors, b, device, times, lend=None):
+        laid = _layout._on_card(normal, priors, b, times, lend)
+        orders.append(laid and laid[0].order)
+        return laid
+
+    def seen(*given):
+        made = in_pairs(*given)
+        pairs.append(made and tuple(made[1].shape))
+        return made
+
+    monkeypatch.setattr(_layout, "extension", Extension)
+    monkeypatch.setattr(_layout, "Lending", Lent)
+    monkeypatch.setattr(_layout, "plan", plan)
+    monkeypatch.setattr(_layout, "places", lambda *_: None)
+    monkeypatch.setattr(_layout._runtime, "transforms", lambda n: True)
+    monkeypatch.setattr(_layout._runtime, "line_kernel", lambda *_: True)
+    monkeypatch.setattr(_layout._stream, "spare", lambda device: 1 << 33)
+    monkeypatch.setattr(_places, "plan", lambda *_, **__: None)
+    monkeypatch.setattr(_solvers, "PAIRED", ("cpu",))
+    monkeypatch.setattr(_solvers, "_in_pairs", seen)
+    got = solve()
+    assert orders == [(2, 0, 1), None]  # turned once
+    if solver == "admm":
+        assert pairs == [(32, 24, 14)]
+    assert (got - want).norm() < 2e-4 * want.norm()
+    assert not got.imag.any()

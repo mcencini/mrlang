@@ -456,13 +456,18 @@ def _on_card(normal, priors, b: torch.Tensor, applications: int, lend=None):
     order every product turns the maps, a few places at a time (columns.cuh).  So a
     solve turns them once: where they lie, if nobody looks (``Lending``); or into a
     copy, which is up to four times the memory and has to be asked for
-    (``mr.memory(copies=True)``)."""
+    (``mr.memory(copies=True)``).  Real images have the constraint around the kernel, as
+    on a processor; a phase of theirs would have to be turned as well, which is not
+    done."""
     # 0: never, 1: with a copy, 2: lent
     asked, copies = int(os.environ.get("MRLANG_TURNED", -1)), _stream.copies()
     if not isinstance(normal, LinearOperator):
         return None
     if asked == 0 or (asked < 0 and not copies and lend is None):
         return None
+    whole, (normal, real) = normal, _constrained(normal)
+    if real is not None and (real.scale is not None or "_around" in whole.__dict__):
+        return None  # or it is turned already
     if normal.ishape != tuple(b.shape) or folded(normal, b.device):
         return None
     found = _flat(normal)
@@ -507,6 +512,9 @@ def _on_card(normal, priors, b: torch.Tensor, applications: int, lend=None):
             lend.close()
         return None
     made._whole = True  # what it holds is a few planes
+    if real is not None:
+        made = real_around(made, b.device)
+        made._whole = True
     return Order(found.order, made, lend), priors
 
 
@@ -522,6 +530,8 @@ def _constrained(normal: LinearOperator):
     """What is inside a constraint to real images (``mr.RealImage``), and its
     ``RealPart``; ``normal`` itself and None where there is none."""
     factors = normal._factors()
+    if (made := normal.__dict__.get("_around")) is not None:
+        return made, factors[-1]
     ends = 0, len(factors)
     while ends[1] - ends[0] > 2:
         first, last = factors[ends[0]], factors[ends[1] - 1]
@@ -587,7 +597,10 @@ def real_around(made, device) -> LinearOperator:
     """``made`` on real images.  Dropping the imaginary part is a pass on either
     side, not a part of the kernel."""
     R = RealPart(made.ishape, made.ishape[0])
-    return _in_steps(R, _lattice.stand_in(made, device), R, device=device)
+    made = _lattice.stand_in(made, device)
+    whole = _in_steps(R, made, R, device=device)
+    whole._around = made  # with what it says of its kernels, which factors do not
+    return whole
 
 
 def _in_steps(*parts, device) -> LinearOperator:
