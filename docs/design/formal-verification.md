@@ -1225,8 +1225,9 @@ loops, machine code, numerical results or device kernels.
 ## Vectorized pair products
 
 [The vector test](../../compiler/test/test_vector_certificate.py)
-lowers two CPU products with interleaved complex weights, BF16
-`3×32×2` and FP16 `7×32×2`. To exercise a reproducible vector path
+lowers CPU products with interleaved complex weights, BF16
+`3×N×2` and FP16 `7×N×2` for `N = 32, 33, 34, 35`.
+To exercise a reproducible vector path
 it runs LLVM 18 `opt -passes=default<O2> -verify-each -disable-loop-unrolling
 -force-vector-width=4 -force-vector-interleave=1 -enable-interleaved-mem-accesses`
 on the translation. These flags apply only to this test.
@@ -1237,15 +1238,22 @@ handles one complex number per iteration. The extractor checks the
 [wrapper and worker](../../compiler/test/product-vector.ll.in) and the
 format-specific instructions in both branches. It recovers the buffer
 identities, row strides and inclusive row bound from the optimized IR.
+For rows of 33–35 columns, the worker finishes the last one to three
+columns in the scalar loop. Its phi node starts at zero on fallback and
+at 32 after vector execution. The extractor reads this resume point,
+the vector exit and the scalar exit independently.
 
 [VectorAccess](../../verification/MriVerification/VectorAccess.lean)
-proves that each column has a unique group and lane in either branch.
-It checks index ranges and maps every byte of a contiguous load or store
-to a bounded access in the original parallel loop, including the last
-byte of the final vector in each row. For each format, the
+proves that the vector loop stops on a four-column boundary and the
+scalar tail starts at the first unprocessed column. Each column has a
+unique packet and lane on either path. The proof checks index ranges and
+maps every byte of each load or store, including the last scalar store,
+to a bounded access in the original parallel loop. For each format, the
 [Lean examples](../../verification/MriVerification/VectorProducts.lean)
-reject a changed weight stride, a larger upper bound and a store redirected
-to the input. Thirteen further mutations per format fail extraction.
+reject a changed weight stride, a larger upper bound, an extra vector
+and a store redirected to the input. For each remainder they reject an
+overlap, a skipped column, an extra vector and an extra scalar iteration. Nineteen further
+mutations per format fail extraction.
 
 ```sh
 python -m pytest -q compiler/test/test_vector_certificate.py
@@ -1254,6 +1262,7 @@ python -m pytest -q compiler/test/test_vector_certificate.py
 
 This check assumes valid LLVM IR, the translation ABI, appropriate buffer
 allocation and separation, correct extraction and OpenMP worksharing.
-It covers contiguous full rows of 32 complex numbers. Masked accesses,
-partial vectors, numerical equivalence, the production optimization
-pipeline, machine code and device execution remain outside the proof.
+It covers contiguous rows with full packets and optional scalar tails.
+Masked or partial vector operations, numerical equivalence, the production
+optimization pipeline, machine code and device execution remain outside
+the proof.

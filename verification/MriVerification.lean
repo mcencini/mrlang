@@ -504,6 +504,10 @@ import MriVerification.StencilShift
 #guard_msgs in
 #print axioms MriVerification.VectorAccess.indices
 
+/-- info: 'MriVerification.VectorAccess.transition' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.VectorAccess.transition
+
 /-- info: 'MriVerification.VectorAccess.coverage' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms MriVerification.VectorAccess.coverage

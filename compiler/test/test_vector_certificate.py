@@ -70,28 +70,73 @@ def extract(text, ty):
         r"getelementptr \{ float, float \}, ptr (%\.unpack\d+), i64 %22\n%interleaved"
     )
     last = field(r"store i64 (\d+), ptr %p.upperbound")
-    image_shift = field(r"%14 = shl i64 %13, (\d+)")
-    weight_shift = field(r"%15 = shl i64 %13, (\d+)")
-    body = template("-" + ty).substitute(IMAGE=image, WEIGHTS=weights, OUTPUT=output)
+    # Extract the two exits and the optional scalar resume point separately.
+    # Lean checks that the endpoints agree with each other and the parallel loop.
+    vector_end = field(r"icmp eq i64 %index.next, (\d+)")
+    scalar_last = field(r"icmp ult i64 %\d+, (\d+)")
+    op = field(r"%14 = (shl|mul) i64 %13,")
+    image_factor = int(field(rf"%14 = {op} i64 %13, (\d+)"))
+    weight_factor = int(field(rf"%15 = {op} i64 %13, (\d+)"))
+    if op == "shl":
+        if image_factor != 5 or weight_factor >= 64:
+            raise ValueError("unexpected stride shift")
+        cols, weights_per_row = 1 << image_factor, 1 << weight_factor
+        preheader = ""
+        fallback = "%omp.wsloop.region4"
+        vector_exit = "%omp_loop.inc"
+        resume = "0, %omp_loop.body"
+        tail = "none"
+    else:
+        cols, weights_per_row = image_factor, weight_factor
+        if cols not in (33, 34, 35):
+            raise ValueError("unexpected row width")
+        start = field(
+            r"%\.ph = phi i64 \[ 0, %omp_loop.body \], \[ (\d+), %vector.body \]"
+        )
+        fallback = vector_exit = "%omp.wsloop.region4.preheader"
+        preheader = (
+            "\nomp.wsloop.region4.preheader:"
+            f"\n%.ph = phi i64 [ 0, %omp_loop.body ], [ {start}, %vector.body ]"
+            "\nbr label %omp.wsloop.region4"
+        )
+        resume = "%.ph, %omp.wsloop.region4.preheader"
+        tail = f"some {start}"
+    body = template("-" + ty).substitute(
+        IMAGE=image,
+        WEIGHTS=weights,
+        OUTPUT=output,
+        ADDRESS_ADD="add" if preheader else "add nuw nsw",
+        VECTOR_END=vector_end,
+        VECTOR_EXIT=vector_exit,
+        RESUME=resume,
+        SCALAR_LAST=scalar_last,
+    )
     expected = template().substitute(
-        BODY=body, LAST=last, IMAGE_SHIFT=image_shift, WEIGHT_SHIFT=weight_shift
+        BODY=body,
+        LAST=last,
+        OP=op,
+        IMAGE_FACTOR=image_factor,
+        WEIGHT_FACTOR=weight_factor,
+        IMAGE_SCALE=cols * 8 if preheader else 8,
+        WEIGHT_SCALE=cols * 4 if preheader else 7,
+        IMAGE_BYTES=cols * 8,
+        WEIGHT_BYTES=cols * 4,
+        LAST_OFFSET=(cols - 1) * 8,
+        FALLBACK=fallback,
+        PREHEADER=preheader,
     )
     # This includes the scalar fallback, branch guards, vector trip
     # count, shuffles, GEP element widths, alignments and barrier.
-    if (
-        expected != clean
-        or any(v not in bases for v in (image, weights, output))
-        or max(int(image_shift), int(weight_shift)) >= 64
-    ):
+    if expected != clean or any(v not in bases for v in (image, weights, output)):
         raise ValueError("unexpected vector or scalar access")
     return (
         f"⟨{int(last)+1}, {bases[image]}, {bases[weights]}, {bases[output]}, "
-        f"{1<<int(image_shift)}, {1<<int(weight_shift)}⟩"
+        f"{cols}, {weights_per_row}, {int(scalar_last) + 1}, {vector_end}, {tail}⟩"
     )
 
 
-def product(ty, rows):
-    shape = f"{rows}x32"
+def product(ty, rows, cols=32):
+    shape = f"{rows}x{cols}"
     return f"{shape}x2x{ty}", shape, shape, "pairs"
 
 
@@ -110,6 +155,7 @@ open ParallelAccess VectorAccess
         yield f"example : Layout.matchesLoop {extract(text,ty)} {name} := by decide\n"
         for old, new in (
             ("shl i64 %13, 6", "shl i64 %13, 5"),
+            ("i64 %index.next, 32", "i64 %index.next, 36"),
             (
                 "store i64 " + str(rows - 1) + ", ptr %p.upperbound",
                 "store i64 9, ptr %p.upperbound",
@@ -121,6 +167,29 @@ open ParallelAccess VectorAccess
             layout = extract(changed, ty)
             yield f"example : ¬ Layout.matchesLoop {layout} {name} := by decide"
         yield ""
+        for cols in (33, 34, 35):
+            case = product(ty, rows, cols)
+            loop = parallel.extract(*parallel.lower(*case))
+            text = vectorize(case)
+            label = f"{name}Cols{cols}"
+            yield f"def {label} : Loop :=\n  {loop}"
+            layout = extract(text, ty)
+            yield f"example : Layout.matchesLoop {layout} {label} := by decide"
+            counter = "%39" if ty == "bf16" else "%35"
+            for old, new in (
+                ("[ 32, %vector.body ]", "[ 31, %vector.body ]"),
+                ("[ 32, %vector.body ]", "[ 33, %vector.body ]"),
+                ("i64 %index.next, 32", "i64 %index.next, 36"),
+                (
+                    f"icmp ult i64 {counter}, {cols - 1}",
+                    f"icmp ult i64 {counter}, {cols}",
+                ),
+            ):
+                changed = text.replace(old, new)
+                assert changed != text
+                layout = extract(changed, ty)
+                yield f"example : ¬ Layout.matchesLoop {layout} {label} := by decide"
+            yield ""
     yield "end MriVerification.VectorProducts"
 
 
@@ -134,7 +203,7 @@ def test_reject_vector_mutations(name, ty, rows):
     for old, new in (
         ("ptr %10, ptr %.fca.1.gep18", "ptr %1, ptr %.fca.1.gep18"),
         ("add nuw i64 %index, 4", "add nuw i64 %index, 8"),
-        ("i64 %index.next, 32", "i64 %index.next, 36"),
+        ("icmp eq i64 %index.next", "icmp ult i64 %index.next"),
         ("<8 x float>, ptr %23", "<16 x float>, ptr %23"),
         ("ptr %23, align 4", "ptr %23, align 16"),
         ("%.unpack = load float", "%.unpack = load double"),
@@ -148,6 +217,30 @@ def test_reject_vector_mutations(name, ty, rows):
             "%extra = load float, ptr %.unpack2\n%.unpack = load float",
         ),
         ("call void @__kmpc_barrier(ptr nonnull @2, i32 %omp_global_thread_num7)", ""),
+    ):
+        changed = text.replace(old, new, 1)
+        assert changed != text, (name, old)
+        with pytest.raises(ValueError):
+            extract(changed, ty)
+
+
+@pytest.mark.parametrize("name,ty,rows", CASES)
+def test_reject_tail_mutations(name, ty, rows):
+    text = vectorize(product(ty, rows, 35))
+    counter = "%39" if ty == "bf16" else "%35"
+    for old, new in (
+        ("[ 0, %omp_loop.body ]", "[ 1, %omp_loop.body ]"),
+        (
+            "[ %.ph, %omp.wsloop.region4.preheader ]",
+            "[ 0, %omp.wsloop.region4.preheader ]",
+        ),
+        (
+            "label %omp.wsloop.region4.preheader, label %vector.body,",
+            "label %omp_loop.inc, label %vector.body,",
+        ),
+        (f"icmp ult i64 {counter}", f"icmp ule i64 {counter}"),
+        (f"add nuw nsw i64 {counter}, 1", f"add nuw nsw i64 {counter}, 2"),
+        ("%.unpack = load float", "%.unpack = load <8 x float>"),
     ):
         changed = text.replace(old, new, 1)
         assert changed != text, (name, old)
