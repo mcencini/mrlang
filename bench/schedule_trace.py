@@ -154,6 +154,8 @@ def trace(wisdom, key, evaluation=None):
     if "predicted_ms" not in entry or "blocks" in entry:
         raise ValueError("no complete pick cost table for this decision")
     identity = {"key": key, "machine": entry["machine"], "when": entry["when"]}
+    if "trial_id" in entry:
+        identity["trial_id"] = entry["trial_id"]
     candidates = sorted(entry["predicted_ms"])
     record = {
         "case": identity,
@@ -164,7 +166,7 @@ def trace(wisdom, key, evaluation=None):
         "evaluation_ms": {},
     }
     if evaluation is not None:
-        if any(evaluation[k] != v for k, v in identity.items()):
+        if any(evaluation.get(k) != v for k, v in identity.items()):
             raise ValueError("evaluation belongs to a different decision")
         record["evaluation_ms"] = evaluation["evaluation_ms"]
     result = audit(record)

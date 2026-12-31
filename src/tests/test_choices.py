@@ -581,10 +581,122 @@ def test_many_ways_are_looked_at_once_and_the_near_ones_again(tmp_path, monkeypa
     found, told = pick(1)
     assert found == "j" and told["decision"] == "trial"
     assert len(told["trial_ms"]) == 10 and ran["j"] > ran["a"]
-    assert pick(1) == ("j", {"decision": "wisdom"}) and not ran
+    origin = told["origin"]
+    assert len(origin["trial_id"]) == 32
+    entry = _wisdom.get("winners", origin["wisdom_key"])
+    assert entry["trial_id"] == origin["trial_id"]
+    assert origin["libraries"] == _runtime.identity("cpu")
+    monkeypatch.setattr(_wisdom, "_KNOWN", None)
+    assert pick(1) == ("j", {"decision": "wisdom", "origin": origin}) and not ran
+    _wisdom.forget()
+    again = pick(1)[1]["origin"]
+    assert again["wisdom_key"] == origin["wisdom_key"]
+    assert again["trial_id"] != origin["trial_id"]
     monkeypatch.setattr(_choices, "PATIENCE", 1e-3)
     found, told = pick(2)
     assert found == "b" and set(ran) == {"a", "b"}
+
+
+def test_pass_finalists_survive_screen_and_reload(tmp_path, monkeypatch):
+    file = tmp_path / "wisdom.json"
+    monkeypatch.setenv("MRLANG_WISDOM", str(file))
+    monkeypatch.setattr(_wisdom, "_ON", None)
+    monkeypatch.setattr(_wisdom, "_KNOWN", None)
+    monkeypatch.setattr(_choices, "near", list)
+    monkeypatch.setattr(_choices, "MANY", 2)
+    # x is predicted but cannot be bound. It must leave the shortlist.
+    costs = dict.fromkeys("zxba", 0.001)
+    times = dict(z=4, b=3, a=5)
+
+    def best(name, device, least, **kwargs):
+        # The loser of the screen looks fastest in the combined table.
+        return (times[name] if not least else times[name] + 4) / 1000
+
+    monkeypatch.setattr(_choices, "_best", best)
+    told = {}
+
+    def choose():
+        return _choices.pick(
+            "passes",
+            ("screen",),
+            costs,
+            lambda: {n: n for n in times},
+            HOST,
+            held=dict.fromkeys(costs, 1024),
+            told=told,
+        )
+
+    assert choose() == "b"
+    assert told["shortlist"] == list("zba")
+    assert told["preliminary_ms"] == times
+    assert told["finalists"] == ["b", "z"]
+    assert told["trial_ms"] == dict(z=8, b=7, a=5)
+    entry = json.loads(file.read_text())["winners"][told["origin"]["wisdom_key"]]
+    for k in ("shortlist", "preliminary_ms", "finalists"):
+        assert entry[k] == told[k]
+    monkeypatch.setattr(_wisdom, "_KNOWN", None)
+    assert choose() == "b"
+    assert told["decision"] == "wisdom"
+    assert not told.keys() & {"shortlist", "trial_ms", "preliminary_ms", "finalists"}
+
+
+def test_trial_deadline_stops_inside_final_round(monkeypatch):
+    monkeypatch.setattr(_choices, "near", list)
+    monkeypatch.setattr(_choices, "_best", lambda name, device, **kwargs: 0.004)
+    # First five calls to spent() cover four screen checks and one final check.
+    clock = iter([0.0] * 4 + [10.0])
+    names = list("edcba")
+    preliminary = {}
+    took, timed = _choices._in_turns(
+        dict.fromkeys(names), names, HOST, lambda: next(clock), preliminary=preliminary
+    )
+    assert list(preliminary) == list(took) == names
+    assert timed == names[:2]
+
+
+def test_pass_trial_origin_survives_reload(tmp_path, monkeypatch):
+    file = tmp_path / "wisdom.json"
+    monkeypatch.setenv("MRLANG_WISDOM", str(file))
+    monkeypatch.setattr(_wisdom, "_ON", None)
+    monkeypatch.setattr(_wisdom, "_KNOWN", None)
+    monkeypatch.setattr(_choices, "near", list)
+    monkeypatch.setattr(
+        _choices, "processor", lambda: _host.shipped(1, _runtime.fft_library())
+    )
+    maps = torch.randn(4, 16, 16, 16, dtype=torch.complex64)
+    mask = torch.rand(16, 16, 16)
+
+    def report():
+        return _composed.told(mr.Sense(maps, mask=mask).N, HOST)
+
+    def timings(ways, close, *args):
+        return {name: 1.0 + i for i, name in enumerate(close)}, close
+
+    monkeypatch.setattr(_choices, "_in_turns", timings)
+    cold = report()
+    assert cold["trial_ms"] and cold["origin"]["trial_id"]
+    assert set(cold["trial_ms"]) <= set(cold["shortlist"])
+    assert cold["finalists"] == cold["shortlist"]
+    assert cold["preliminary_ms"] == {}
+    monkeypatch.setattr(_wisdom, "_KNOWN", None)
+    monkeypatch.setattr(_choices, "pick", lambda *a, **k: pytest.fail("retried"))
+    warm = report()
+    assert warm["decision"] == "wisdom" and warm["trial_ms"] == {}
+    assert warm["origin"] == cold["origin"]
+    assert warm["shortlist"] is None
+    assert warm["preliminary_ms"] is warm["finalists"] is None
+    assert warm["selected"] == cold["selected"]
+    key = warm["origin"]["wisdom_key"]
+    saved = json.loads(file.read_text())
+    del saved["winners"][key]["trial_id"]
+    del saved["winners"][key]["libraries"]
+    file.write_text(json.dumps(saved))
+    monkeypatch.setattr(_wisdom, "_KNOWN", None)
+    assert report()["origin"] == {
+        "wisdom_key": key,
+        "trial_id": None,
+        "libraries": None,
+    }
 
 
 def test_a_leaner_way_is_worth_a_little_time(monkeypatch):
@@ -1188,7 +1300,11 @@ def test_a_remembered_way_is_held_to_the_memory_that_a_new_choice_is(
     def told(room, name=None):
         """The choice with ``room`` bytes, where ``name`` was the winner once."""
         monkeypatch.setattr(_stream, "available", lambda device: room)
-        monkeypatch.setattr(_choices, "remembered", lambda *of: name)
+        monkeypatch.setattr(
+            _choices,
+            "remembered",
+            lambda *of: (name, {"trial_id": "previous"}) if name else None,
+        )
         N = mr.Sense(maps, mask=mask).N
         N._whole, N._spends = True, spends
         _composed.chosen(N, HOST, torch.complex64)
@@ -1204,6 +1320,7 @@ def test_a_remembered_way_is_held_to_the_memory_that_a_new_choice_is(
                 assert name in new.get("candidates", ()), (name, room / end)
             else:
                 refused += 1
+                assert "origin" not in old
                 assert old["selected"] == new["selected"]
     assert refused
 
