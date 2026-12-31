@@ -4,9 +4,10 @@ import ctypes
 from contextlib import nullcontext
 from types import SimpleNamespace
 
-import mrlang as mr
 import pytest
 import torch
+
+import mrlang as mr
 from mrlang import _nufft
 
 
@@ -107,9 +108,9 @@ def test_unweighted_toeplitz_is_independent_of_default_dtype(schedule):
     default = torch.get_default_dtype()
     try:
         torch.set_default_dtype(torch.float32)
-        expected = mr.NUFFT(
-            traj, spatial, toeplitz=schedule, storage=torch.float32
-        ).N(x)
+        expected = mr.NUFFT(traj, spatial, toeplitz=schedule, storage=torch.float32).N(
+            x
+        )
         torch.set_default_dtype(torch.float64)
         actual = mr.NUFFT(traj, spatial, toeplitz=schedule, storage=torch.float32).N(x)
     finally:
