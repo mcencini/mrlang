@@ -929,6 +929,11 @@ PyMethodDef functions[] = {
     python<choice_pick>("solver_pick", "solver_pick(times, baseline): index, reason"),
     python<choice_tune>("solver_tune", "solver_tune(problem, check, adaptive, rounds, samples, "
                                        "solve, memory, clock): see runtime/common/choice.h"),
+    // several stencils in one launch (runtime/common/walks.h)
+    python<stencil_alone>("stencil_alone", "stencil_alone(grid, step, bytes, machine): seconds"),
+    python<stencil_walk>("stencil_walk", "stencil_walk(grid, steps, bytes, machine, tile): seconds, "
+                                         "threads, shared bytes, places worked out and tile of "
+                                         "the best launch, or None"),
     // the planner's arithmetic (runtime/common/cost.h)
     answers<mrlang::cost::between>("between", "between(spatial, lengths, host): bytes"),
     answers<mrlang::cost::shared>("shared", "shared(spatial, rank, real, storage, host, lengths): "
@@ -939,6 +944,8 @@ PyMethodDef functions[] = {
                                           "pieces that have a kernel"),
     answers<mrlang::pieces::waists>("waists", "waists(between, ends): where a product is cut "
                                     "so that no more than its ends lies in between"),
+    answers<mrlang::pieces::stages>("stages", "stages(between, mixes): where a matrix over images "
+                                    "at an end of a product ends as a stage of its own"),
     answers<mrlang::cost::accepted>("accepted", "accepted(held, reference, budget)"),
     answers<mrlang::cost::columned>("columned", "columned(coils, image, card): whether a few places of the "
                                                 "readout go through all coils"),
