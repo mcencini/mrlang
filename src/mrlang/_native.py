@@ -119,6 +119,9 @@ class Ends(ctypes.Structure):
         ("rho", ctypes.c_double),
         ("grid", ctypes.c_void_p),
         ("knows", ctypes.c_int32),
+        ("then", ctypes.c_int32),
+        ("by", ctypes.c_double),
+        ("high", ctypes.c_double),
     ]
 
 

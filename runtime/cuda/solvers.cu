@@ -425,6 +425,8 @@ struct Cuda : Passes<Cuda> {
   Nothing alone() const { return {}; }
   Nothing trips(const Program &) const { return {}; }
   static constexpr bool Fetches = true;
+  /// f(a proximal step of one entry), which a kernel is told of as it runs.
+  template <class F> static auto with(const mrlang_point::Any<real> &then, F f) { return f(then); }
   // A window of double precision is larger than the memory that a block's threads share.
   static constexpr bool Sweeps = sizeof(real) == 4;
   static bool sweeps(const Grid &grid, int64_t n) {
@@ -441,15 +443,16 @@ struct Cuda : Passes<Cuda> {
   }
   /// A gradient step x + s A x + t b written over x: in the last store of the operator's
   /// kernel where it can, else as the pass behind it.  Of the 40 bytes an entry that the
-  /// store and the pass move, 24 are left at most.
-  bool through(const Program &A, int32_t x, Fused<2> pass, const cx *Fused<2>::*, int64_t n) {
+  /// store and the pass move, 24 are left at most.  With it the proximal step of the sum.
+  using Descends = Fused<2, mrlang_point::Any<real>>;
+  bool through(const Program &A, int32_t x, Descends pass, const cx *Descends::*, int64_t n) {
     const void *const here = A.buffers[x];
     const int k = pass.rest.in[0] == here ? 0 : 1;
     if (pass.out != here || pass.rest.in[k] != here)
       return false;
     const auto &by = pass.rest;
     void *const made = const_cast<cx *>(pass.made);
-    const int did = stepped(A, x, made, by.in[1 - k], by.c[k], pass.c, by.c[1 - k], n);
+    const int did = stepped(A, x, made, by.in[1 - k], by.c[k], pass.c, by.c[1 - k], n, pass.then);
     if (did == PRODUCT)
       run(pass, n, {}, {}, false);
     return did != NOT;
@@ -458,11 +461,12 @@ struct Cuda : Passes<Cuda> {
   /// `made` instead, and x as it was.  NOT: nothing was done, as A is more than a kernel.
   enum { NOT, PRODUCT, STEPPED };
   int stepped(const Program &A, int32_t x, void *made, const void *b, double of_x, double of_made,
-              double of_b, int64_t n) {
+              double of_b, int64_t n, const mrlang_point::Any<real> &then) {
     if (!A.ends || A.count != 1 || A.steps[0].kind != LINES)
       return NOT;
     Step &s = A.steps[0];
-    Ends ends = {A.buffers[x], nullptr, 0, 0, 0, 0, b, of_x, of_made, of_b, n, 0, nullptr, 0};
+    Ends ends = {A.buffers[x], nullptr, 0, 0, 0, 0, b, of_x, of_made, of_b, n, 0, nullptr, 0,
+                 then.kind,    then.by, then.high};
     s.args[0] = s.args[1] = reinterpret_cast<int64_t>(A.buffers[x]);
     s.args[s.output_slot] = s.args[s.output_slot + 1] = reinterpret_cast<int64_t>(made);
     const auto &lines = *static_cast<const mrlang_lines_call::Lines *>(s.fn);

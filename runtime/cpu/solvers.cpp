@@ -449,6 +449,10 @@ struct Cpu : Passes<Cpu> {
     return true;
   }
 
+  /// f(a proximal step of one entry), with loops of its own for each kind.
+  template <class F> static auto with(const mrlang_point::Any<real> &then, F f) {
+    return mrlang_point::known(then, f);
+  }
   /// `pass` with `y` = A x of buffer x as its input `take`, where A is a kernel
   /// that has the places along the image's first axis apart.  Every thread
   /// takes one after the other from the product through the pass, and y is

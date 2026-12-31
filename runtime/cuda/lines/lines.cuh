@@ -29,6 +29,7 @@
 #include "fits.h"
 #include "straight.h"
 #include "../fitted.h"
+#include "../../common/pointwise.h"
 
 #include <functional>
 #include <initializer_list>
@@ -179,7 +180,7 @@ struct Differences {
  *
  * Or, with `b`, a step of the image instead: of_p p + of_answer answer + of_b b,
  * written over p, and the answer nowhere (a gradient step, `Descend` in
- * passes.h).  Only a kernel that asks `descent_for` knows of it; the others
+ * passes.h), and of that sum the proximal step `then` (common/pointwise.h).  Only a kernel that asks `descent_for` knows of it; the others
  * leave `done` as it is. */
 struct Ends {
 
@@ -195,6 +196,8 @@ struct Ends {
 	double rho;
 	const Differences* grid;	/* null, or q = answer + lam p + rho G^H G p */
 	int32_t knows;			/* what this kernel was compiled with the last two of */
+	int32_t then;
+	double by, high;
 };
 
 inline Ends*& asked(void)
@@ -232,13 +235,15 @@ struct Descent {
 	cplx* z;
 	const cplx* b;
 	float of_z, of_answer, of_b;
+	mrlang_point::Any<float> then;	/* a proximal step of what that makes */
 	static constexpr bool SUMS = false;
 
-	/* z at g, which is `old`, as the answer there is v */
-	MRLANG_DEVICE void operator()(size_t g, cplx old, cplx v) const
+	/* What z at g becomes, which is `old`, as the answer there is v */
+	MRLANG_DEVICE cplx made(size_t g, cplx old, cplx v) const
 	{
-		z[g] = cadd(cscale(old, of_z), cadd(cscale(v, of_answer), cscale(b[g], of_b)));
+		return then(cadd(cscale(old, of_z), cadd(cscale(v, of_answer), cscale(b[g], of_b))));
 	}
+	MRLANG_DEVICE void operator()(size_t g, cplx old, cplx v) const { z[g] = made(g, old, v); }
 
 	/* The same from a pointer to the entry of z, for a copy that writes it (turned.cuh). */
 	MRLANG_DEVICE void store(cplx* to, cplx v) const { (*this)((size_t)(to - z), *to, v); }
@@ -269,9 +274,10 @@ inline Ends* descent_for(const cplx* src, size_t size)
 inline Descent descent_of(const Ends* ends)
 {
 	if (nullptr == ends)
-		return Descent{ nullptr, nullptr, 0.f, 0.f, 0.f };
+		return Descent{ nullptr, nullptr, 0.f, 0.f, 0.f, { 0, 0.f, 0.f } };
 
-	return Descent{ const_cast<cplx*>(ends->p), ends->b, (float)ends->of_p, (float)ends->of_answer, (float)ends->of_b };
+	return Descent{ const_cast<cplx*>(ends->p), ends->b, (float)ends->of_p, (float)ends->of_answer, (float)ends->of_b,
+			{ ends->then, (float)ends->by, (float)ends->high } };
 }
 
 /* The answer of a kernel that stopped with a part of the image written over: nothing can
