@@ -229,10 +229,21 @@ def _made(tables, device, basis, b1, voxels, check=None):
         # With a B1 map the shortcut interpolates at each voxel. It never
         # reads the rotation table, so leave that allocation until needed.
         kept[device] = rotations, profile
-    elif device not in kept:
-        profile = tables.profile.to(device, torch.float32).contiguous()
-        r = _rotations(tables.pulse_ints, tables.pulse_values, tables.profile)
-        kept[device] = r.to(device), profile
+    else:
+        if device in kept:
+            profile = kept[device][1]
+        else:
+            profile = tables.profile.to(device, torch.float32).contiguous()
+        _check_profile(
+            *(fixed, profile, b1, voxels, None, False),
+            whole=True,
+            native=True,
+            device=device,
+            rows=tables.pulse_ints,
+        )
+        if device not in kept:
+            r = _rotations(tables.pulse_ints, tables.pulse_values, tables.profile)
+            kept[device] = r.to(device), profile
     return kept["period"], *kept[device], fixed
 
 
@@ -278,16 +289,18 @@ def simulated(
     keep = [
         given[n].to(torch.float32).contiguous() if n in given else None for n in _TISSUE
     ]
-    if device.type == "cpu":
-        if checked is None:
-            checked = _check_forward(
-                tables, tissue, signal, basis, wrt, amplitude, chain, jacobian
-            )
-        _check_maps(keep, voxels)
+    if checked is None:
+        checked = _check_forward(
+            tables, tissue, signal, basis, wrt, amplitude, chain, jacobian
+        )
+    _check_maps(keep, voxels, device)
     check = library.profile_check if device.type == "cpu" else None
     found = _made(tables, device, basis, keep[_TISSUE.index("B1")], voxels, check)
     (start, period, repeats, sampled), rotations, profile, fixed = found
     fixed, projected = (fixed, False) if basis is None else outputs(fixed)
+    # A basis may have been compacted into cached sample destinations.
+    if projected and fixed[4].shape[1] != signal.shape[0]:
+        raise ValueError("invalid EPG projected output count")
     if device.type == "cpu":
         first = int(fixed[0][start, 4])
         stop = int(fixed[0][start + period * repeats - 1, 2])
@@ -298,11 +311,7 @@ def simulated(
             or first + sampled * repeats != stop
         ):
             raise ValueError("invalid EPG repeat sample count")
-        # A basis may have been compacted into cached sample destinations.
-        if projected:
-            if fixed[4].shape[1] != signal.shape[0]:
-                raise ValueError("invalid EPG projected output count")
-        elif basis is not None:
+        if basis is not None and not projected:
             lo, hi = torch.aminmax(fixed[2][:, 2])
             if int(lo) < 0 or int(hi) >= signal.shape[0]:
                 raise ValueError("invalid EPG repeat output index")
