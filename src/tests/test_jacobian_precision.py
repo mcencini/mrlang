@@ -316,7 +316,10 @@ def test_encoded_joint_limits_and_reuse():
     assert high.error_bound == 0 < low.error_bound
     assert low.matrix.expected_uses == low.encoding.expected_uses == 14
     assert low.retained_bytes < high.retained_bytes
-    assert low.workspace_bytes >= 3 * math.prod(model.oshape) * 8 + dy.nbytes
+    image = math.prod(model.oshape) * 8
+    scratch = max(low.encoding.workspace_bytes, 8 * low._encoding_back.work)
+    assert low.workspace_bytes == image + dy.nbytes + scratch
+    assert low.workspace_bytes < 3 * image + dy.nbytes
     cap = low.retained_bytes + low.workspace_bytes
     assert plan(short, max_bytes=cap).retained_bytes == low.retained_bytes
     with pytest.raises(MemoryError):
@@ -408,7 +411,10 @@ def test_checked_step_budget_and_fallback():
     ref = mr.plan_jacobian(model, x, encoding=encoding)
     low = mr.plan_jacobian(model, x, encoding=encoding, max_error=0.04)
     work = max(ref.workspace_bytes, low.workspace_bytes)
-    cap = ref.retained_bytes + low.retained_bytes + work + 8 * x.nbytes
+    # Only the reduced matrix and coil maps are new. The binary mask
+    # and centered transform phase tables are shared with the reference.
+    added = low.matrix.retained_bytes + low.encoding.weights[-1].retained_bytes
+    cap = ref.retained_bytes + added + work + 8 * x.nbytes
     minimum = ref.retained_bytes + ref.workspace_bytes + 6 * x.nbytes
 
     def solve(budget, **opts):
@@ -427,11 +433,24 @@ def test_checked_step_budget_and_fallback():
     out = solve(cap, tol=2e-6)
     assert out.total_bytes == cap
     assert out.reference_bytes == ref.retained_bytes
-    assert out.compact_bytes == low.retained_bytes
+    assert out.compact_bytes == added < low.retained_bytes
     assert out.workspace_bytes == work
     assert out.state_bytes == 8 * x.nbytes
     assert out.relative_residual <= 2e-6 < out.compact_residuals[-1]
-    for budget in (cap - 1, minimum):
+    # A larger standalone plan can cost less when the original matrix
+    # or the original maps stay shared. Test every boundary and its neighbor.
+    assert (cap, minimum) == (9660, 7560)
+    for budget, total, extra in (
+        (9659, 9480, 960),
+        (9480, 9480, 960),
+        (9479, 8700, 180),
+        (8700, 8700, 180),
+    ):
+        fit = solve(budget, tol=2e-5)
+        assert fit.total_bytes == total <= budget
+        assert fit.compact_bytes == extra
+        assert fit.relative_residual == fit.compact_residuals[-1] <= 2e-5
+    for budget in (8699, minimum):
         full = solve(budget, tol=2e-6)
         assert not full.compact_residuals
         assert full.total_bytes == minimum
@@ -502,4 +521,59 @@ def test_checked_step_reserves_larger_reference_workspace(monkeypatch):
     cap = mixed.total_bytes - 1
     out = mr.jacobian_step(model, x, dy, max_bytes=cap, **opts)
     assert out.total_bytes <= cap
-    assert out.compact_bytes == 0
+    assert 0 < out.compact_bytes < mixed.compact_bytes
+
+
+def test_encoded_data_released_before_signal_pullback(monkeypatch):
+    import weakref
+
+    model, _, x, dx, _, encoding, _ = acquisition()
+    plan = mr.plan_jacobian(model, x, encoding=encoding, max_error=0.04)
+    expected = plan.vjp(plan.jvp(dx))
+    forward, backward = plan.jvp, plan._pullback
+    calls = []
+
+    def observe(self, v):
+        data = forward(v)
+        calls.append(weakref.ref(data))
+        return data
+
+    def check(self, v):
+        assert calls[-1]() is None
+        return backward(v)
+
+    monkeypatch.setattr(type(plan), "jvp", observe)
+    monkeypatch.setattr(type(plan), "_pullback", check)
+    torch.testing.assert_close(plan.normal(dx), expected)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("limit", [0.02, 0.04])
+def test_shared_snapshot_storage(limit):
+    from mrlang import _composed
+    from mrlang._jacobian_precision import _step_plans
+
+    model, _, x, dx, dy, encoding, maps = acquisition()
+    ref, compact, state, added = _step_plans(model, x, dy, encoding, limit, None, None)
+
+    def allocations(p):
+        return {
+            t.untyped_storage().data_ptr(): t.untyped_storage().nbytes()
+            for op in (
+                p.matrix.operator,
+                p._back,
+                p.encoding.operator,
+                p._encoding_back,
+            )
+            for t in _composed._arrays(op._held, "cpu")
+        }
+
+    a, b = allocations(ref), allocations(compact)
+    assert sum((a | b).values()) == ref.retained_bytes + added
+    shared = sum(a[k] for k in a.keys() & b.keys())
+    assert shared == ref.encoding.retained_bytes - (maps.nbytes if limit == 0.04 else 0)
+    assert shared > 0
+    before = ref.normal(dx), compact.normal(dx)
+    maps.zero_()
+    assert torch.equal(before[0], ref.normal(dx))
+    assert torch.equal(before[1], compact.normal(dx))

@@ -14,6 +14,7 @@ from ._operator_precision import (
     _bound,
     _NoKernel,
     _retained,
+    _stage,
     _stage_candidates,
 )
 from ._solvers import cg
@@ -72,6 +73,9 @@ class JacobianPlan:
         _check(dy, self.oshape)
         if self._encoding_back is not None:
             dy = self._encoding_back(dy)
+        return self._pullback(dy)
+
+    def _pullback(self, dy):
         u = dy.new_empty(self._back.ishape)
         a, b = u.chunk(2)
         a.copy_(dy)
@@ -82,7 +86,11 @@ class JacobianPlan:
 
     def normal(self, dx: torch.Tensor) -> torch.Tensor:
         """Apply the Gauss-Newton matrix of the planned derivative."""
-        return self.vjp(self.jvp(dx))
+        y = self.jvp(dx)
+        if self._encoding_back is not None:
+            # Drop the encoded data before stacking the adjoint input.
+            y = self._encoding_back(y)
+        return self._pullback(y)
 
 
 def plan_jacobian(
@@ -188,7 +196,26 @@ def _linearization(model, x, encoding, max_normal_error):
     return jac, projection, stacked, encoding
 
 
-def _bind(stage, max_error, max_bytes, max_normal_error, uses=None):
+def _joint_bytes(reference, compact):
+    def passes(plan):
+        yield plan.matrix.operator
+        yield plan._back
+        if plan.encoding:
+            yield plan.encoding.operator
+            yield plan._encoding_back
+
+    return _retained(*passes(reference), *passes(compact))
+
+
+def _bind(
+    stage,
+    max_error,
+    max_bytes,
+    max_normal_error,
+    uses=None,
+    prepared=None,
+    reference=None,
+):
     jac, projection, stacked, encoding = stage
     image = 8 * math.prod(jac.ishape)
     y = 8 * math.prod(jac.oshape)
@@ -196,7 +223,7 @@ def _bind(stage, max_error, max_bytes, max_normal_error, uses=None):
     over = False
     stages = (stacked,) if encoding is None else (stacked, encoding)
     for plans, error, groups, flags in _stage_candidates(
-        stages, max_error, max_bytes, uses
+        stages, max_error, max_bytes, uses, prepared=prepared
     ):
         plan = plans[0]
         if plan.operator.oshape != (2 * jac.oshape[0], *jac.oshape[1:]):
@@ -212,7 +239,7 @@ def _bind(stage, max_error, max_bytes, max_normal_error, uses=None):
             )
             # All-full storage always has zero coefficient error.
             z = 8 * math.prod(encoding.oshape) if encoding is not None else 0
-            minimum = sum(g.w.nbytes for g in groups) + max(image + 2 * y, 3 * y + z)
+            minimum = sum(g.w.nbytes for g in groups) + max(image + 2 * y, 3 * y, y + z)
             over |= max_bytes is not None and minimum > max_bytes
             continue
         back = _composed.composed(plan.operator.op.H, torch.device("cpu"))
@@ -243,27 +270,14 @@ def _bind(stage, max_error, max_bytes, max_normal_error, uses=None):
             )
             retained += encoded.retained_bytes
             shape = encoded.operator.oshape
-            # A normal keeps its encoded output z through the reverse.
-            # The two stages run sequentially and release their scratch.
+            # Only the encoding passes keep z. The signal pullback
+            # starts after the encoded stack has been released.
             z = 8 * math.prod(shape)
             work = max(
                 work,
-                z + 3 * y + 8 * back.work,
                 y + z + max(encoded.workspace_bytes, 8 * reverse.work),
             )
-        needed = retained + work
-        if max_bytes is not None and needed > max_bytes:
-            refusals.append(f"{storage} needs {needed} bytes with Jacobian workspace")
-            over = True
-            continue
-        if refusals:
-            weight = plan.weights[0]
-            if storage == torch.float32:
-                weight = replace(weight, reason=refusals[-1])
-            plan = replace(
-                plan, weights=(weight,), refusals=plan.refusals + tuple(refusals)
-            )
-        return JacobianPlan(
+        candidate = JacobianPlan(
             jac.ishape,
             shape,
             projection.count,
@@ -275,6 +289,26 @@ def _bind(stage, max_error, max_bytes, max_normal_error, uses=None):
             encoded,
             reverse,
         )
+        needed = retained + work
+        if reference is not None and max_bytes is not None:
+            # Compacting another factor can *increase* joint storage:
+            # a full factor may already be held by the reference.
+            needed = _joint_bytes(reference, candidate) + max(
+                work, reference.workspace_bytes
+            )
+        if max_bytes is not None and needed > max_bytes:
+            refusals.append(f"{storage} needs {needed} bytes with Jacobian workspace")
+            over = True
+            continue
+        if refusals:
+            weight = plan.weights[0]
+            if storage == torch.float32:
+                weight = replace(weight, reason=refusals[-1])
+            plan = replace(
+                plan, weights=(weight,), refusals=plan.refusals + tuple(refusals)
+            )
+            candidate = replace(candidate, matrix=plan)
+        return candidate
     if over:
         raise MemoryError("no qualifying Jacobian storage and workspace fit max_bytes")
     raise _NoKernel("no qualifying Jacobian plan: " + ", ".join(refusals))
@@ -282,7 +316,10 @@ def _bind(stage, max_error, max_bytes, max_normal_error, uses=None):
 
 @dataclass(frozen=True, eq=False)
 class JacobianStep:
-    """One verified update and the byte charges of the selected solve."""
+    """One verified update and the byte charges of the selected solve.
+
+    compact_bytes counts only allocations additional to the reference.
+    """
 
     step: torch.Tensor
     relative_residual: float
@@ -313,27 +350,31 @@ def _step_plans(model, x, dy, encoding, max_error, max_normal_error, max_bytes):
     cap = None if max_bytes is None else max_bytes - state
     if cap is not None and cap < 0:
         raise MemoryError("CG state exceeds max_bytes")
-    reference = _bind(stage, 0, cap, 0)
+    # Both searches have the same reuse policy. Prepare each factor once
+    # so unchanged coefficients and phase tables have one backing store.
+    prepared = [_stage(op, None) for op in stage[2:] if op is not None]
+    reference = _bind(stage, 0, cap, 0, None, prepared)
     # Keep the accumulated step and the recomputed residual across CG.
     extra = 2 * x.nbytes
     room = None if cap is None else cap - reference.retained_bytes - extra
     if max_error and (room is None or room >= reference.workspace_bytes):
         try:
-            compact = _bind(stage, max_error, room, max_normal_error)
+            # The compact plan can use any bytes already charged to
+            # reference weights. Check the actual union after binding.
+            limit = None if cap is None else cap - extra
+            compact = _bind(
+                stage, max_error, limit, max_normal_error, None, prepared, reference
+            )
         except (MemoryError, _NoKernel):
             pass  # The reference alone already fits.
         else:
-            # Both snapshots stay live while either plan uses scratch.
-            needed = compact.retained_bytes + max(
-                compact.workspace_bytes, reference.workspace_bytes
-            )
             if (
-                (room is None or needed <= room)
-                and compact.error_bound > 0
+                compact.error_bound > 0
                 and compact.retained_bytes < reference.retained_bytes
             ):
-                return reference, compact, state + extra
-    return reference, None, state
+                added = _joint_bytes(reference, compact) - reference.retained_bytes
+                return reference, compact, state + extra, added
+    return reference, None, state, 0
 
 
 def _size(v):
@@ -380,7 +421,7 @@ def jacobian_step(
         not isinstance(max_bytes, int) or isinstance(max_bytes, bool) or max_bytes < 0
     ):
         raise ValueError("need nonnegative integer max_bytes")
-    reference, compact, state = _step_plans(
+    reference, compact, state, added = _step_plans(
         model, x, dy, encoding, max_error, max_normal_error, max_bytes
     )
     target = reference.vjp(dy)
@@ -395,7 +436,7 @@ def jacobian_step(
             ratio,
             tuple(history),
             reference.retained_bytes,
-            compact.retained_bytes if compact else 0,
+            added,
             max(reference.workspace_bytes, compact.workspace_bytes if compact else 0),
             state,
         )
