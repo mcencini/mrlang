@@ -13,6 +13,8 @@ and is retired.
   and [numerical methods](https://github.com/mcencini/mrlang/issues/290).
   Compare direct factor precisions and scaled or unscaled CPU CG, LSQR
   and LSMR under one solver-state budget using `mr.tune_solve` below.
+  - [x] [Check coupled fields and original residuals](field-split.md)
+    with independent and Schur splits, explicit pins and measured tuning.
   - [x] [Choose a representative on singular periodic systems](periodic-poisson.md)
     with a checked gauge and whole-component mask via `mr.solve`.
 - [x] [Precision](https://github.com/mcencini/mrlang/issues/254).
@@ -86,6 +88,8 @@ and is retired.
     on two x86 compilers and two offline CUDA targets.
   - [x] [Compare executable choices with trial shortlists](scheduling-acceptance.md#cpu-coverage-at-equal-trial-budgets)
     in 24 synthetic starts and replay three policies at equal budgets.
+  - [x] [Measure adaptive trial costs on two CPU builds](scheduling-acceptance.md#adaptive-trials-across-cpu-builds)
+    and compare projected payback with the untimed rule.
   - [x] [Cross call scope with grouping](scheduling-acceptance.md#four-worker-call-timing)
     for four workers in six fresh processes.
 - [x] Exercise [trainable Cartesian coil maps](adaptive-cg.md#joint-training-policy),
@@ -95,6 +99,8 @@ and is retired.
   access certificates through later lowering stages.
   - [x] [Load prebuilt CPU stencil bundles](local-sparse-contract.md#prebuilt-cpu-stencil-bundles)
     and exercise both adjoints.
+  - [x] [Generate products of two local samples](local-sparse-contract.md#products-of-two-local-samples)
+    and exercise field and coefficient pullbacks with JIT disabled.
   - [x] [Lower channel routes and shared slots](local-sparse-contract.md#channel-routes-and-shared-coefficients)
     and check both adjoints under mixed boundary conditions.
   - [x] [Check five static CPU products](formal-verification.md#addresses-after-cpu-lowering)
@@ -113,6 +119,8 @@ and is retired.
     through the CPU backend with explicit index and allocation assumptions.
   - [x] [Guard the profile gathers](formal-verification.md#indirect-gathers-and-scatters)
     before generated CPU forward and reverse launches.
+  - [x] [Verify knot conversion bounds](formal-verification.md#indirect-gathers-and-scatters)
+    for the generated CPU profile path and test the emitted LLVM.
   - [x] [Invalidate stale CPU pulse artifacts and check host guards](formal-verification.md#cpu-profile-guards-and-rotation-freshness)
     against source expressions and Lean storage bounds.
   - [x] [Check native profile gathers](formal-verification.md#handwritten-cpu-profile-gathers)
@@ -149,7 +157,7 @@ does not discharge the requirements.
 | [#294](derivative-acceptance.md) | [Native mixed products](signal-equations.md#mixed-second-products-on-cpu) and stationary sensitivities for smooth fits with fixed acquisitions, shared trainable Cartesian maps, continuous sampling weights, dense temporal bases and non-Cartesian trajectories, maps, weights and bases | Extend higher products through nonlinear and implicit solves. Keep finite and converged semantics explicit. Extend guards, reuse and independent application evidence. |
 | [#254](precision-acceptance.md) | [Joint Jacobian and encoding planning](jacobian-precision.md) with repeated-block sharing, combined encoding normals, tiled BF16 refills and six- or seven-vector checked corrections at a fixed iterate | Propagate accuracy and storage through whole programs, account for calibration and peak memory, and measure realistic volumes and device arithmetic. |
 | [#259](solver-acceptance.md) | [Method locks and calibration image checks](solve-policy.md) for damped least squares | Extend verified reductions, preconditioner selection, cost and diagnostic coverage across derivative and execution plans. |
-| [#290](solver-acceptance.md) | Matrix-free CPU LSQR and LSMR with independent residuals and [certified periodic gauges](periodic-poisson.md) | Validate coupled and multilevel methods, and document workload evidence before adding indefinite, general or pipelined variants. |
+| [#290](solver-acceptance.md) | Matrix-free CPU LSQR and LSMR with independent residuals, [certified periodic gauges](periodic-poisson.md) and [coupled field splits](field-split.md) | Validate multilevel methods, and document workload evidence before adding indefinite, general or pipelined variants. |
 | [#287](mechanics-acceptance.md) | [Prebuilt CPU stencils and both adjoints](local-sparse-contract.md#prebuilt-cpu-stencil-bundles) | General lowering and device deployment, fusion, halo exchange, memory planning and realistic application comparisons. |
 | [#173](verification-acceptance.md) | Loop bounds, exclusivity and coverage for selected products, with relative byte checks through three LLVM 18 passes and vectorized rows of 32–35 columns in two formats, EPG profile gathers and a disjoint scatter fixture | Extend correspondence through full optimization, runtime index validation, conflicting writes, machine code and device lowering. Cover asynchronous execution and floating-point implementation. Extend uncertainty correspondence. |
 | [#412](scheduling-acceptance.md) | [All three development starts](scheduling-acceptance.md#reproduce-the-development-replay) replayed offline with public launch resources and trial choices | Integrate live trial provenance including the ordered finalists and check stack use and other missing resource data. Complete outstanding S2 and S4–S7 obligations. |
