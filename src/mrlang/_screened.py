@@ -173,7 +173,7 @@ def _setup(active, weights, shift, diagonal, cap, base, automatic, minimal):
     return _Coarse(labels, size, factor), peak, ()
 
 
-def solve(problem, accuracy, iters, check, precond, minimal, cap):
+def solve(problem, accuracy, iters, check, precond, minimal, cap, *, preview=False):
     y, w, shift = problem.load, problem.weights, problem.shift
     if (
         not isinstance(y, torch.Tensor)
@@ -239,6 +239,10 @@ def solve(problem, accuracy, iters, check, precond, minimal, cap):
             precond = "two_level" if coarse else None
         if precond is not None:
             scaling = _Scaling(diagonal, fine, coarse)
+    if preview:
+        from ._precision_solve import _Proposal
+
+        return _Proposal("cg","screened face diffusion",peak,precond), refusals
     x = (
         _cg_in_python(counted, rhs, shift, None, iters, accuracy, check, scaling)
         if initial

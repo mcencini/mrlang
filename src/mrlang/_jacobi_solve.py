@@ -55,6 +55,10 @@ def attempt(a, b, policy, cap, method):
         )
     if not plan.eligible:
         return Attempt(None, "Jacobi: " + plan.reason, setup, 1)
+    if policy.preview:
+        from ._precision_solve import _Proposal
+
+        return Attempt(_Proposal(method,plan.reason),"",peak)
     with _stream.reserve(b, state / b.nbytes):
         initial = float(torch.linalg.vector_norm(rhs, dtype=torch.complex128))
         scale = plan.precond.weights.sqrt()

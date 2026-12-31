@@ -58,6 +58,7 @@ class _Policy:
     tol: float
     iters: int
     check: int
+    preview: bool = False
     minimal: bool = False
     implicit: bool = False
     trainable: bool = False
@@ -174,6 +175,32 @@ def solve(
     .peak_planned_bytes for the largest modeled attempt
     and .refusals for alternatives rejected during selection.
     """
+    return _dispatch(problem, memory=memory, accuracy=accuracy, optimize=optimize,
+        method=method, precision=precision, iters=iters, check=check, implicit=implicit,precond=precond)
+
+
+class _Proposal(NamedTuple):
+    method: str
+    reason: str
+    state_bytes: int = 0
+    preconditioner: str | None = None
+
+
+def _dispatch(
+    problem: LeastSquares | _poisson.PeriodicPoisson | _screened.ScreenedPoisson,
+    *,
+    memory: int | str | None = None,
+    accuracy: float = 1e-5,
+    optimize: str = "latency",
+    method: str = "auto",
+    precision: str = "auto",
+    iters: int = 100,
+    check: int = 5,
+    implicit: bool = False,
+    precond: str | None = None,
+    preview: bool = False,
+    alias_primal_pin: bool = False,
+) -> Decision:
     if isinstance(problem, _screened.ScreenedPoisson):
         ls._settings(0, accuracy, iters, check, None, False, False)
         if (
@@ -200,7 +227,7 @@ def solve(
                 check,
                 precond,
                 optimize == "memory",
-                _stream.budget(torch.device("cpu")),
+                _stream.budget(torch.device("cpu")),preview=preview,
             )
         return Decision(
             result,
@@ -222,7 +249,7 @@ def solve(
             raise ValueError("periodic systems require direct double precision")
         with _stream.memory(budget=_budget(memory), device="cpu"):
             result = _poisson.solve(
-                problem, accuracy, _stream.budget(torch.device("cpu"))
+                problem, accuracy, _stream.budget(torch.device("cpu")),preview=preview
             )
         return Decision(result, "double", 0, (), peak_planned_bytes=result.state_bytes)
     if not isinstance(problem, LeastSquares):
@@ -241,7 +268,7 @@ def solve(
         raise ValueError("expected auto, single or double")
     if method not in ("auto", "direct") and precision != "auto":
         raise ValueError("factor precision requires a direct solve")
-    if implicit and precision == "single":
+    if implicit and precision == "single" and not alias_primal_pin:
         raise ValueError("the direct adjoint requires double factor precision")
     if precond is not None:
         if not isinstance(precond, str) or precond not in (
@@ -268,6 +295,7 @@ def solve(
         accuracy,
         iters,
         check,
+        preview=preview,
         minimal=optimize == "memory",
         jacobi=precond in ("auto", "jacobi"),
         split=precond if precond in ("field_split", "schur") else None,
@@ -297,7 +325,7 @@ def _run(a, b, *, policy, memory, replay_cap=None):
             # Keep the original solver limit and respect any tighter one.
             cap = min(cap, replay_cap)
         decision = _choose(a, b.detach(), policy, cap, replay=replay_cap is not None)
-    if policy.implicit and tracked(b):
+    if policy.implicit and tracked(b) and not policy.preview:
         replay = partial(
             _run,
             policy=replace(policy, method=decision.result.method),
@@ -329,6 +357,8 @@ def _pointwise(a, b, policy, cap, replay):
         refusal = f"pointwise direct needs {peak} bytes"
         if policy.direct:
             raise MemoryError(refusal)
+    elif policy.preview:
+        return Decision(_Proposal("direct","pointwise normal"),None,0,(),peak_planned_bytes=peak)
     else:
         try:
             result = ls._normal_solve(
@@ -429,6 +459,9 @@ def _mix(a, b, policy, cap, dual, reduction):
         extra = blocks * matrix_bytes + tile * vector_bytes
         peak = max(peak, blocks * cols**2 * factor)
         planned = max(planned, state + extra)
+        if policy.preview:
+            reason = f"independent {rows} by {cols} " + ("packed Hermitian" if matrix.packed else "dense Mix") + f" blocks along axis {axis}"
+            return Decision(_Proposal("direct",reason),kind,peak,tuple(refusals),tile,planned,tile if policy.implicit else 0)
         try:
             with _stream.reserve(b, extra / data):
                 result = ls._normal_solve(
@@ -547,6 +580,10 @@ def _iterate(a, b, policy, method, cap, reason):
             if attempt.over_budget:
                 raise MemoryError(attempt.refusal)
             raise ValueError(attempt.refusal)
+    if policy.preview:
+        refusals = () if attempt is None else (attempt.refusal,)
+        peak = max(peak,attempt.peak) if attempt is not None else peak
+        return Decision(_Proposal(method,reason),None,0,refusals,peak_planned_bytes=peak)
     if compact and image > b.nbytes:
         result = ls._normal_solve(
             a,
@@ -745,6 +782,10 @@ def _aliases(
             peak = max(peak, tile * per_site)
             extra = b.nbytes + tile * panel if budget is not None else 0
             planned = max(planned, size + extra)
+            if policy.preview:
+                if policy.implicit:
+                    planned=max(planned,adjoint_peak)
+                return Decision(_Proposal("direct",f"Cartesian aliases of size {grid.count}"),kind,peak,tuple(refusals),tile,planned,adjoint_tile)
             try:
                 with _stream.reserve(b, extra / b.nbytes):
                     result = ls._normal_solve(
