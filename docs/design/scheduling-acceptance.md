@@ -1,7 +1,11 @@
 # Scheduling acceptance on development data
 
 [Issue #412](https://github.com/mcencini/mrlang/issues/412) has S0 and S3 checked.
-The remaining stages need more evidence. This review uses CPU tests and
+The remaining stages need more evidence. The first independent
+[campaign judgment](https://github.com/mcencini/mrlang/issues/412#issuecomment-8252435771)
+was a failure with 238 of 248 hits. The
+[proposal for a second campaign](https://github.com/mcencini/mrlang/issues/412#issuecomment-8253148210)
+leaves that judgment intact. This review uses CPU tests and
 read-only replay of all three published development starts. It does
 not change the selection policy, scorer, budgets or campaign.
 
@@ -12,7 +16,7 @@ Test names below refer to `bench/test_schedule_*.py`.
 | Stage | Reproducible evidence | Missing evidence |
 |---|---|---|
 | S0 Loss attribution | `regret` checks losses, exclusions and ties. The producer and independent evaluation are recorded in #431 and #436. | Continue checking actual identity at each call in #618. |
-| S1 Planner trace | `trace` checks wisdom records. [Reference replay](schedule-history.md#enumeration-and-execution-checks) checks #332, #372 and #402 through native enumeration, named restoration and CPU execution. [Draft #737](https://github.com/mcencini/mrlang/pull/737) adds shortlist and per-launch resources. [Cache reconciliation](#which-trial-supplied-a-cache-hit) checks archived measurements offline. [Device replay](#public-launch-resources-on-the-development-archive) matches public plans and observed resources. [Decision replay](#replay-of-refusals-and-trial-choices) checks exclusions, shortlists and choices. [Finalist replay](#replay-the-actual-finalists) checks the draft CPU producer. | Verify the live observer and compiled stack evidence. Integrate provenance with production decisions and integrate the ordered finalists after screening. |
+| S1 Planner trace | `trace` checks wisdom records. [Reference replay](schedule-history.md#enumeration-and-execution-checks) checks #332, #372 and #402 through native enumeration, named restoration and CPU execution. [The integrated observer](#production-trace-integration) adds shortlist and optional resource reporting. [Cache reconciliation](#which-trial-supplied-a-cache-hit) checks archived measurements offline. [Device replay](#public-launch-resources-on-the-development-archive) matches public plans and observed resources. [Decision replay](#replay-of-refusals-and-trial-choices) checks exclusions, shortlists and choices. [Finalist replay](#replay-the-actual-finalists) checks the CPU producer. | Verify live device launches and compiled stack evidence against the selected plan. |
 | S2 Target facts | `cpu_target` checks CPU topology and ISA. `resources` distinguishes measured and unknown facts. | Complete target queries, cost integration and cache invalidation across architectures, flags and drivers. See #590 for AMD and Metal. |
 | S3 Compiler diagnostics | `resources` tests CUDA assembler facts and limits. #414 and #417 describe comparisons. | [CUDA 12.6 block dimensions](#cuda-126-block-dimensions) and [build comparisons](#compile-only-build-feedback) cover CPU and offline CUDA. Other device backends belong to #590. Static spill counts do not measure traffic. |
 | S4 Search | `runtime/common/compose.h` enumerates named ways. `search` checks small offline spaces and retention. [CPU coverage](#cpu-coverage-at-equal-trial-budgets) checks all runnable names on six grids. | Cover combinations by slab, storage versus recomputation and general legality and coverage of new transformations. |
@@ -145,7 +149,7 @@ unobserved CPU activity. All records and scoring thresholds stand.
 
 [The offline check](../../bench/schedule_origin.py) requires a measured
 pass report, a subsequent cache-hit report and at least one archived
-wisdom file. Use the reporting fields from [draft #737](https://github.com/mcencini/mrlang/pull/737).
+wisdom file. Use the reporting fields from [#737](https://github.com/mcencini/mrlang/pull/737).
 A report without a trial ID cannot establish the link. Keep a copy of
 the original wisdom file when replacing the winner for the same key.
 
@@ -187,7 +191,7 @@ selected plan. The four fresh-process hits and two additional same-process
 reloads all matched their own trials. All eight mismatched joins failed
 when given the other trial's hit or only the other archive. These checks
 exercise provenance under changing timings. They give no speed ranking.
-The draft remains outside the campaign.
+This measurement used a draft outside the first campaign.
 
 ## Public launch resources on the development archive
 
@@ -332,7 +336,24 @@ pass plan with four. With the updated draft at 0c1b86f8, which filters
 unavailable candidates before recording the shortlist, another run
 matched the separate kernels with both worker counts. Each replay
 matched its own original trial. The runs establish provenance only.
-They cannot recover the missing lists from historical records. The producer stays outside the campaign baseline.
+They cannot recover the missing lists from historical records.
+
+### Production trace integration
+
+[#737](https://github.com/mcencini/mrlang/pull/737) merged at `8e183ea3`
+after the first judgment. The campaign baseline remains separate.
+With the `0c1b86f8` change on `592dc9bd`, fresh CPU processes using
+the [16³ example](#which-trial-supplied-a-cache-hit) screened six choices
+and recorded four finalists on one worker and three on four workers.
+The offline replay matched both orders, choices, cache slots, trial IDs
+and library identities on reload. These counts describe the observations.
+Deadlines and timings can change them.
+
+The same change on `9c8cf3eb` passed the trial, provenance and retained
+normal checks. Run `python -m pytest -q src/tests/test_choices.py
+src/tests/test_retained_{normal,temporal}.py bench/test_schedule_{origin,trace,kernel_records}.py`
+with the CPU environment above. The callback remains optional. Actual
+launch records and stack evidence still need a development device.
 
 ## CUDA 12.6 block dimensions
 

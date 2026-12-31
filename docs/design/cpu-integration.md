@@ -68,8 +68,11 @@ and is retired.
   Check [memory accesses from emitted parallel products](formal-verification.md)
   against Lean certificates for the supported static loop form.
 - [ ] [Scheduling](https://github.com/mcencini/mrlang/issues/412).
-  Reconcile the full planner trace with actual device observations after
-  independent campaign review. CPU trace checks alone do not establish S1.
+  Reconcile the full planner trace with actual device observations.
+  CPU trace checks alone do not establish S1.
+  - [x] [Integrate the optional observer, trial identity and ordered finalists](scheduling-acceptance.md#production-trace-integration).
+  - [x] [Measure long CPU reuse](scheduling-acceptance.md#measuring-1000-additional-solves)
+    with independent finite CG reference checks.
   - [x] [Replay #332, #372 and #402](schedule-history.md#enumeration-and-execution-checks)
     through native enumeration, plan restoration and CPU execution.
   - [x] [Cross-check development timing overlaps](scheduling-acceptance.md#server-activity-during-the-development-runs)
@@ -148,7 +151,7 @@ system. Separate planning measurements from execution measurements.
 
 ### Remaining requirements
 
-After #931, all seven parents remain open. The linked reviews
+After #737 and #938, all seven parents remain open. The linked reviews
 list individual acceptance tests and gaps. Completing this inventory
 does not discharge the requirements.
 
@@ -157,10 +160,10 @@ does not discharge the requirements.
 | [#294](derivative-acceptance.md) | [Native mixed products](signal-equations.md#mixed-second-products-on-cpu) and stationary sensitivities for smooth fits with fixed acquisitions, shared trainable Cartesian maps, continuous sampling weights, dense temporal bases and non-Cartesian trajectories, maps, weights and bases | Extend higher products through nonlinear and implicit solves. Keep finite and converged semantics explicit. Extend guards, reuse and independent application evidence. |
 | [#254](precision-acceptance.md) | [Joint Jacobian and encoding planning](jacobian-precision.md) with repeated-block sharing, combined encoding normals, tiled BF16 refills and six- or seven-vector checked corrections at a fixed iterate | Propagate accuracy and storage through whole programs, account for calibration and peak memory, and measure realistic volumes and device arithmetic. |
 | [#259](solver-acceptance.md) | [Method locks and calibration image checks](solve-policy.md) for damped least squares plus [masked diffusion selection](screened-poisson.md#selection-and-cost) | Extend verified reductions, preconditioner selection, cost and diagnostic coverage across derivative and execution plans. |
-| [#290](solver-acceptance.md) | Matrix-free CPU LSQR and LSMR with independent residuals, [certified periodic gauges](periodic-poisson.md), [coupled field splits](field-split.md) and [two-level correction](screened-poisson.md) | Compare on further imaging workloads and document workload evidence before adding indefinite, general or pipelined variants. |
-| [#287](mechanics-acceptance.md) | [Prebuilt CPU stencils and both adjoints](local-sparse-contract.md#prebuilt-cpu-stencil-bundles) including [decimation](local-sparse-contract.md#decimated-cpu-stencils) | General lowering and device deployment, fusion, halo exchange, memory planning and realistic application comparisons. |
-| [#173](verification-acceptance.md) | Loop bounds, exclusivity and coverage for selected products, with relative byte checks through three LLVM 18 passes and vectorized rows of 32–35 columns in two formats, [EPG profile gathers and pulse loop](formal-verification.md#cpu-epg-pulse-loop-control-flow) and a disjoint scatter fixture | Extend correspondence through full optimization, runtime index validation, conflicting writes, machine code and device lowering. Cover asynchronous execution and floating-point implementation. Extend uncertainty correspondence. |
-| [#412](scheduling-acceptance.md) | [All three development starts](scheduling-acceptance.md#reproduce-the-development-replay) replayed offline with public launch resources and trial choices, plus [repeated CPU solves](scheduling-acceptance.md#trial-payback-in-repeated-cpu-solves) | Integrate live trial provenance including the ordered finalists and check stack use and other missing resource data. Complete outstanding S2 and S4–S7 obligations. |
+| [#290](solver-acceptance.md) | Matrix-free CPU LSQR, LSMR and [explicit restarted GMRES](square-mri-solvers.md) with independent residuals, [certified periodic gauges](periodic-poisson.md), [coupled field splits](field-split.md) and [two-level correction](screened-poisson.md) | Compare on further imaging workloads and document workload evidence before adding MINRES, flexible or pipelined variants. |
+| [#287](mechanics-acceptance.md) | [Prebuilt CPU stencils and both adjoints](local-sparse-contract.md#prebuilt-cpu-stencil-bundles) including [decimation](local-sparse-contract.md#decimated-cpu-stencils) and [local polynomials](local-sparse-contract.md#local-polynomial-expressions) | General lowering and device deployment, fusion, halo exchange, memory planning and realistic application comparisons. |
+| [#173](verification-acceptance.md) | Loop bounds, exclusivity and coverage for selected products, with relative byte checks through three LLVM 18 passes and vectorized rows of 32–35 columns in two formats, [EPG profile gathers and pulse loop](formal-verification.md#cpu-epg-pulse-loop-control-flow), [launch arguments](formal-verification.md#cpu-epg-launch-arguments-and-b1-reads) and a disjoint scatter fixture | Extend correspondence through full optimization, runtime index validation, conflicting writes, machine code and device lowering. Cover asynchronous execution and floating-point implementation. Extend uncertainty correspondence. |
+| [#412](scheduling-acceptance.md) | [All three development starts](scheduling-acceptance.md#reproduce-the-development-replay) replayed offline with public launch resources and trial choices, plus [repeated CPU solves](scheduling-acceptance.md#measuring-1000-additional-solves) and [integrated trial provenance](scheduling-acceptance.md#production-trace-integration) | Check device stack use and other missing resource data. Complete outstanding S2 and S4–S7 obligations. |
 
 **Scope decisions.** [#412 S7](https://github.com/mcencini/mrlang/issues/412)
 limits this campaign to the A40. Transfer to a second card remains
