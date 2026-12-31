@@ -164,6 +164,37 @@ def _repeat_case():
     return t, tissue, out.repeat(n, 1)
 
 
+@pytest.mark.parametrize("single", [True, False])
+def test_generated_pulse_row_views(single, monkeypatch):
+    monkeypatch.setattr(_epg, "simulated", lambda *args: False)
+    monkeypatch.setattr(_epg, "REPEATED", False)
+    t, tissue, out = _case() if single else _repeat_case()
+    t.profile = t.profile[:1]
+    expected = torch.empty_like(out)
+    _epg.simulate(t, tissue, expected)
+
+    # Offset into storage with extra columns per row. A singleton row may
+    # have a noncanonical stride while remaining contiguous.
+    def view(tensor):
+        padded = torch.nn.functional.pad(tensor, (0, 3, 1, 0))[1:]
+        if single:
+            padded = padded.as_strided(padded.shape, (0, 1))
+        assert padded.is_contiguous() and padded.storage_offset() > 0
+        return padded
+
+    t.pulse_ints, t.pulse_values = view(t.pulse_ints), view(t.pulse_values)
+    if single:
+        t.pulse_ints[:, 5] = 0
+        selected = t.profile[:, 1:]
+        t.profile = selected.as_strided(selected.shape, (0, 0, 8, 1))
+        assert t.profile.is_contiguous() and t.profile.storage_offset() > 0
+    _epg.simulate(t, tissue, out)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+    t.pulse_ints[-1, 5] = 2
+    with pytest.raises(ValueError, match="shape index"):
+        _epg.simulate(t, tissue, out)
+
+
 @pytest.fixture()
 def native(monkeypatch):
     from mrlang import _repeats

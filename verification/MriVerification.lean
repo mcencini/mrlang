@@ -25,6 +25,7 @@ import MriVerification.IndirectProducts
 import MriVerification.NativeProfileProducts
 import MriVerification.ProfileGuardProducts
 import MriVerification.ProfileConversion
+import MriVerification.ProfileFlowProducts
 import MriVerification.PassBindings
 import MriVerification.PassScratch
 import MriVerification.PassBorrow
@@ -580,6 +581,18 @@ import MriVerification.StencilShift
 /-- info: 'MriVerification.ProfileConversion.gather' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms MriVerification.ProfileConversion.gather
+
+/-- info: 'MriVerification.ProfileFlow.invariant' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileFlow.invariant
+
+/-- info: 'MriVerification.ProfileFlow.readByte' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileFlow.readByte
+
+/-- info: 'MriVerification.ProfileFlow.gatherByte' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms MriVerification.ProfileFlow.gatherByte
 
 /-- info: 'MriVerification.ProfileGuards.shapeRow' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in

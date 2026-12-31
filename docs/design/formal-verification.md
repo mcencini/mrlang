@@ -1489,3 +1489,42 @@ concurrent edits.
 python -m pytest -q compiler/test/test_profile_guard_certificate.py src/tests/test_epg_profile.py src/tests/test_epg_cache.py
 (cd verification && lake build MriVerification.ProfileGuardProducts)
 ```
+
+### CPU EPG pulse loop control flow
+
+The [control-flow extractor](../../compiler/test/test_profile_flow_certificate.py)
+checks the four-lane profile worker after LLVM InstCombine and EarlyCSE.
+It records all 50 branch edges, the pulse phi and increment, the signed
+row test and the blocks containing all 16 gathers. It follows uses of
+both pulse pointers to 13 scalar loads and checks the corresponding
+[host guard](../../src/mrlang/_epg_profile.py) for equal row counts and
+minimum widths of six integers and nine floats.
+
+[ProfileFlow.invariant](../../verification/MriVerification/ProfileFlow.lean)
+proves that every path into the pulse region passes the true arm of
+the signed row comparison. The index can equal the row count at exit.
+It stays strictly below the count at the latch and at each read, so
+the i64 increment cannot wrap. Other branches may take either successor.
+`readByte` bounds all four bytes of each scalar pulse load, including the
+view offset. `gatherByte` uses reachability to apply the host shape-ID
+extrema to the current pulse. It then composes the knot conversion and
+gather field bounds to prove the selected byte is inside profile storage.
+Both proofs allow arbitrary outer strides on singleton dimensions.
+
+[Eight changes](../../verification/MriVerification/ProfileFlowProducts.lean)
+fail Lean acceptance, including a direct edge around the comparison.
+Nine more fail extraction. [Runtime tests](../../src/tests/test_epg_profile.py)
+compare padded and offset pulse views bitwise with their compact inputs,
+exercise zero-stride singleton rows and shapes, and reject a bad ID on
+the last pulse. All added checks run during verification or tests.
+
+The proof assumes truthful descriptors, stable contents, correct extrema,
+defined LLVM operands and the floating-point contract above. It covers
+this worker's pulse and profile reads. Other pointers, upstream arithmetic,
+the whole Python launch path, other worker variants, termination and
+concurrent edits remain outside its scope.
+
+```sh
+python -m pytest -q compiler/test/test_profile_flow_certificate.py src/tests/test_epg_profile.py
+(cd verification && lake build MriVerification.ProfileFlowProducts)
+```
