@@ -1154,7 +1154,11 @@ def apart(normal: LinearOperator, device) -> LinearOperator | None:
     """A normal operator whose pattern is alike along an axis, without the transform
     along it: the first of `one_axis`, `columns`, `series` and `outermost` that takes
     it.  Moves of whole axes around it, such as a series' axes of size one, stay
-    around."""
+    around.  A processor has the general passes for all of these: they leave out the
+    transform by themselves, and go over a few places at a time (``places`` in any.cu).
+    There ``MRLANG_COLUMNS=1`` asks for the kernels of old."""
+    if device.type != "cuda" and os.environ.get("MRLANG_COLUMNS") != "1":
+        return None
     factors = normal._factors()
     n = 0
     while len(factors) - 2 * n > 2 and all(

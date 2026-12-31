@@ -379,6 +379,10 @@ def _made_alone(op: LinearOperator, asked: int, budget: int) -> _Alone | None:
     flat = _layout._flat(inner) or _layout.several(inner)
     if not isinstance(flat, _layout._Again):  # lines of echo trains hold more than maps
         return None
+    # By the general passes as well (``places`` in any.cu), for one product whose maps
+    # are not made for the places at hand.
+    if asked < 0 and type(flat) is _layout.Flat and flat.kernels is None:
+        return None
     flat = flat.way() if isinstance(flat, _layout.Several) else flat
     size = extension().alone_at_once(
         *(flat.image[0], flat.image[-2:], flat.coils, flat.count),
