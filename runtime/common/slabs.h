@@ -14,6 +14,7 @@
 #include <utility>
 #include <vector>
 
+#include "caches.h"
 #include "cost.h"
 
 namespace mrlang::slabs {
@@ -308,6 +309,26 @@ struct Cut {
     return s;
   }
 };
+
+/// Check the declared axis transitions before using a compiler loop to
+/// index builders. Outside [first,last) the factors run unmodified.
+inline bool admitted(const std::vector<Factor> &order, int64_t begin, int64_t end,
+                     int64_t first, int64_t last, int64_t count, bool sliced, bool summed) {
+  if (begin < 0 || begin > first || first >= last || last > end ||
+      end > int64_t(order.size()) || count <= 1 || (sliced && first != begin) ||
+      (!summed && last != end))
+    return false;
+  for (int64_t i = first; i < last; ++i) {
+    const auto &f = order[i];
+    const bool present = i != first || sliced;
+    const bool after = i + 1 != last || !summed;
+    if ((present ? f.present : f.absent) != int(after) ||
+        (present && (f.in.empty() || f.in.front() != count)) ||
+        (after && (f.out.empty() || f.out.front() != count)))
+      return false;
+  }
+  return true;
+}
 
 /// The cut of a product, or null where nothing of it goes slab by slab.
 inline std::unique_ptr<Cut> find(const std::vector<Factor> &order) {

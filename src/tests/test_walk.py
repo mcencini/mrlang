@@ -80,7 +80,8 @@ def test_slabs_are_right_in_any_order_the_events_allow(two, summed, given, host)
         g = torch.Generator().manual_seed(seed)
         w = torch.randn(count, 3, dtype=torch.complex64, generator=g)
         walk = _call.extension().Walk(
-            slabs, slab, count, True, COPIES if two else None, card.driver
+            *(slabs, slab, count, True, 1 + two, COPIES if two else None),
+            *(card.driver, ()),
         )
         buffers = 2 if two else 1
         kept = {"versions": None, "mark": 0}
@@ -167,7 +168,8 @@ def test_unversioned_staged_weights_cross_again(two):
     for seed in range(5):
         card = Card(seed)
         walk = _call.extension().Walk(
-            slabs, slab, count, True, COPIES if two else None, card.driver
+            *(slabs, slab, count, True, 1 + two, COPIES if two else None),
+            *(card.driver, ()),
         )
         kept = {"versions": None, "mark": 0}
         # A non-contiguous view of a host basis/map bank. The driver has to
@@ -206,13 +208,128 @@ def test_unversioned_staged_weights_cross_again(two):
                     MAIN,
                 )
                 assert answer is out
+                card.until(lambda: not card.streams[MAIN])  # noqa: B023
                 torch.testing.assert_close(answer, weights * x)
                 assert card.copied - before == weights.nbytes
                 assert kept["mark"] == turn + 1
 
 
+@pytest.mark.skipif(_call.extension() is None, reason="without the extension")
+@pytest.mark.parametrize("buffers, copies", [(1, True), (2, True), (1, False)])
+@pytest.mark.parametrize("kernel", ["adds", "elsewhere", "silent", "python"])
+def test_units_cross_between_the_passes_of_a_kernel(kernel, buffers, copies):
+    """A sum over units of a function on the host, by line kernels that wait for a unit
+    inside.  ``elsewhere``: from the second application on one of them makes an array of
+    its own; ``silent``: it adds, and does not say when it has read its unit."""
+    from test_call import _Card
+
+    # As short as `_Card` has them.
+    units, n, silent = 5, 4, kernel == "silent"
+    for seed in range(20):
+        card, g = Card(seed), torch.Generator().manual_seed(seed)
+        host = torch.randn(units, n, dtype=torch.complex64, generator=g)
+        places = tuple((torch.full((1, n), torch.nan + 0j),) for _ in range(buffers))
+        asked = {"wait": None, "mark": False, "did": None}
+        inside, lost, apart = [], [0], [0]
+
+        def mark(asked=asked):
+            asked["mark"], asked["did"] = True, None
+
+        def marked(stream, asked=asked, card=card):
+            did = asked["did"]
+            asked.update(wait=None, mark=False, did=None)
+            if did is not None:
+                card.streams[stream].append((did, lambda: None))
+            return did is not None
+
+        between = (
+            C(None, P)(lambda e, asked=asked: asked.update(wait=e)),
+            C(None)(mark),
+            C(INT, P)(marked),
+        )
+
+        class Lines(_Card):
+            """Its kernels are put off, and read their unit between two passes."""
+
+            unit, dropped = None, 0
+
+            def kernel(
+                self,
+                i,
+                asked=asked,
+                card=card,
+                inside=inside,
+                lost=lost,
+                apart=apart,
+                places=places,
+            ):
+                def kernel(*a):
+                    add = bool(self.set[i][6])
+                    if add and apart[0]:  # no library takes it
+                        apart[0], lost[0] = apart[0] - 1, lost[0] + 1
+                        return self.LENGTH
+                    if self.dropped != (dropped := lost[0] // 2):
+                        self.dropped = dropped
+                        if not add:  # into an array that nobody reads
+                            return 0
+                    self.set[i][7] |= True
+                    main = card.streams[MAIN]
+                    source, target = self.array(a[1]), self.array(a[5])
+                    slot = places[self.unit % buffers][0][0]
+                    if asked["wait"] is not None:
+                        inside.append(self.unit)
+                        main.append((card.records[asked["wait"]], lambda: None))
+                    asked["wait"] = None
+                    held = []
+                    main.append((None, lambda: held.append(slot * source)))
+                    if asked["mark"] and not silent:
+                        asked["did"] = done = ("inside", random.random())
+                        main.append((None, lambda: card.done.add(done)))
+                    asked["mark"] = False
+
+                    def store():
+                        target.copy_(held[0] + target if add else held[0])
+
+                    main.append((None, store))
+                    return 0
+
+                return kernel
+
+        lines = [Lines(can_add=True) for _ in range(units)]
+        for k, made in enumerate(lines):
+            made.unit, made.adds.value = k, 1
+        if kernel != "python":
+            launches = [made.launch() for made in lines]
+        else:
+            launches = [None] * units
+        walk = _call.extension().Walk(
+            *(units, 1, units, False, buffers, COPIES if copies else None),
+            *(card.driver, tuple(ctypes.cast(f, P).value for f in between)),
+        )
+
+        def unit(k, x, out, add, lines=lines):
+            return lines[k].launch().run(x, out, False, add)
+
+        for turn in range(4):
+            apart[0] = 2 * (copies and kernel == "elsewhere" and turn == 1)
+            x = torch.randn(n, dtype=torch.complex64, generator=g)
+            y = walk.run(
+                *(x, None, None, None, False, (host,), places, launches, unit, 0),
+                MAIN,
+            )
+            card.until(lambda: not card.streams[MAIN])  # noqa: B023
+            want = (host * x).sum(0)
+            assert (y - want).norm() <= 1e-5 * want.norm()
+        if not copies or kernel == "python":
+            assert not inside
+        elif kernel != "elsewhere":
+            assert len(inside) > units
+        else:
+            assert lost[0] == 2
+
+
 def test_what_a_slab_says_is_what_is_raised():
-    walk = _call.extension().Walk(2, 1, 2, True, None, ())
+    walk = _call.extension().Walk(2, 1, 2, True, 1, None, (), ())
 
     def slab(*_):
         raise KeyError("here")

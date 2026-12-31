@@ -601,6 +601,9 @@ def _entries(lib):
     lib.mrlang_lines_any_images.argtypes = [*[place] * 4, count, place]
     lib.mrlang_lines_any_drop.restype = None
     lib.mrlang_lines_any_apart.argtypes = [place, place]
+    if hasattr(lib, "mrlang_lines_any_cut"):
+        lib.mrlang_lines_any_cut.argtypes = [place] * 8
+        lib.mrlang_lines_any_cut.restype = place
     return lib
 
 
@@ -795,8 +798,37 @@ class Composed(LinearOperator):
 MOVES = 6
 
 
+def _brought(op: LinearOperator, rank: int):
+    """The maps of ``op`` that lie in another order (``_linop.Scattered``), which a
+    solver brings together for every place, and what multiplies them there; False where
+    they cannot be."""
+    from ._linop import Scattered
+
+    found, by = None, None
+    for f in op._factors():
+        g = f.op if isinstance(f, _Adjoint) else f
+        if not isinstance(g, Multiply) or g._each or hasattr(g, "_inflate"):
+            continue
+        given = g._argument()
+        if not isinstance(given, Scattered):
+            continue
+        w = given.view
+        if w.dim() - bool(g.pairs) - rank != 1:  # coils, and then the places
+            return False
+        if any(n > 1 and not s for n, s in zip(w.shape, w.stride(), strict=True)):
+            return False  # brought in full, and read as what is shared
+        if found is not None and (
+            found.view.data_ptr() != w.data_ptr()
+            or not (g.pairs or found.times is g.times)
+        ):
+            return False
+        # Not into maps that are read as pairs: it would round them again.
+        found = Scattered(w, None) if g.pairs else given
+        by = None if g.pairs else g.times
+    return found, by
+
+
 def _by_places(passes: Composed):
-    from ._linop import Scattered, _Compose
     from ._native import MAX_RANK, PLACES
 
     entry = getattr(passes._lib, "mrlang_lines_any_places", None)
@@ -806,80 +838,23 @@ def _by_places(passes: Composed):
         return None
     if not 2 <= rank <= MAX_RANK:
         return None
-    one, moved, scattered = [], [], None
-    for f in op._factors():
-        g = f.op if isinstance(f, _Adjoint) else f
-        axis = len(g.oshape) - rank
-        if axis < 0 or len(g.ishape) < rank:
-            return None
-        if g.oshape[axis] != places or g.ishape[-rank] != places:
-            return None
-        few = object.__new__(type(g))  # the same for one place
-        few.__dict__ |= g.__dict__
-        few.__dict__.pop("_kept", None)
-        few.oshape = (*g.oshape[:axis], 1, *g.oshape[axis + 1 :])
-        few.ishape = (*g.ishape[:-rank], 1, *g.ishape[len(g.ishape) - rank + 1 :])
-        if type(g) is FFT:
-            if axis in g.axes or g._forward is not None:
-                return None
-        elif type(g) is Mix:
-            # Its matrix has the last axes of the image but the mixed one.
-            if not g.packed or g.places is not None or g.axis <= axis:
-                return None
-            if g.weights.dim() - 1 >= rank - 1:
-                return None
-        elif isinstance(g, Multiply) and not (
-            g._each or hasattr(g, "_inflate") or hasattr(g, "_inflated_bytes")
-        ):
-            w = g._argument()
-            apart = isinstance(w, Scattered)
-            w = w.view if apart else as_given(g)
-            at = w.dim() - bool(g.pairs) - rank
-            if at >= 0 and w.shape[at] != 1:
-                shape = (*w.shape[:at], 1, *w.shape[at + 1 :])
-                how = {"dtype": w.dtype, "device": "meta"}
-                if apart:
-                    alike = scattered is None or (
-                        scattered.view.data_ptr() == w.data_ptr()
-                        and (g.pairs or scattered.times is g.times)
-                    )
-                    if at != 1 or not alike:
-                        return None
-                    scattered, by = g._argument(), g.times
-                    few.times = None
-                    if g.pairs and by is not None:
-                        # Not into the maps as they are read: it would round them again.
-                        scattered = Scattered(w, None)
-                        few.times = torch.empty_strided(
-                            (1, *by.shape[1:]),
-                            by.stride(),
-                            dtype=by.dtype,
-                            device="meta",
-                        )
-                        moved.append((by.data_ptr(), by.stride(0) * by.element_size()))
-                    few.weights = torch.empty(shape, **how)
-                    moved.append((0, 0))
-                else:
-                    few.weights = torch.empty_strided(shape, w.stride(), **how)
-                    moved.append((w.data_ptr(), w.stride(at) * w.element_size()))
-            elif apart:
-                return None
-        else:
-            return None
-        one.append(few.H if isinstance(f, _Adjoint) else few)
-    if len(moved) > MOVES:
+    if not (brought := _brought(op, rank)):
         return None
-    single = composed(_Compose(one, simple=True), torch.device("cpu"))
-    if not isinstance(single, Composed):
+    scattered, by = brought
+    data, steps = (ctypes.c_void_p * MOVES)(), (ctypes.c_int64 * MOVES)()
+    count, found, why = ctypes.c_int64(), (ctypes.c_int64 * 5)(), ctypes.c_char_p()
+    one = passes._lib.mrlang_lines_any_cut(
+        passes._passes.at,
+        None if scattered is None else scattered.view.data_ptr(),
+        None if by is None else by.data_ptr(),
+        *(data, steps, ctypes.byref(count), found, ctypes.byref(why)),
+    )
+    if not one:
         return None
-    ends = [0] * 4
-    words = [*ends, places, passes._passes.at, single._passes.at]
+    single = _Passes(passes._lib, one)
+    words = [*[0] * 4, places, passes._passes.at, one, *(d or 0 for d in data)]
     each = 8 * math.prod(op.ishape[1:])
-    moves = [each] * 4 + [PLACES, 0, 0]
-    # They are applied from the last factor on.
-    for data, step in [*reversed(moved), *[(0, 0)] * (MOVES - len(moved))]:
-        words.append(data)
-        moves.append(step)
+    moves = [each] * 4 + [PLACES, 0, 0, *steps]
     if scattered is None:
         words, moves = [*words, 0], [*moves, 0]
     return entry, words, 2, moves, scattered, single

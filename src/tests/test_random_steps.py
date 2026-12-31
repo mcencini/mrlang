@@ -11,7 +11,7 @@ import random
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _tape, _turns, uncertainty
+from mrlang import _stream, _tape, _turns, uncertainty
 from test_blocks import Damp
 
 P = mr.priors
@@ -313,6 +313,27 @@ def test_arrays_that_share_memory_change_no_number(part, monkeypatch):
             check(seed)
         except AssertionError as e:
             raise AssertionError(f"seed {seed}: {Case(seed).block(True).ops}") from e
+
+
+@pytest.mark.parametrize("part", range(PARTS))
+def test_arrays_that_wait_in_host_memory_change_no_number(part, monkeypatch):
+    """What a linear solve does not need leaves a card for its time, where memory is
+    short.  Here it leaves a processor's memory: what the list still had the address
+    of is freed.  ``MALLOC_PERTURB_=170`` fills that with nonsense."""
+    r, waited = random.Random(part), []
+
+    def apart(like, vectors, device, parts, need=-1):
+        waited.append(r.randint(1, len(parts)))
+        return waited[-1]
+
+    monkeypatch.setattr(_stream, "apart", apart)
+    for seed in range(FIRST + part, LAST, PARTS):
+        monkeypatch.setenv("MRLANG_HALVES", str(seed // PARTS % 2))
+        try:
+            check(seed)
+        except AssertionError as e:
+            raise AssertionError(f"seed {seed}: {Case(seed).block(True).ops}") from e
+    assert len(waited) >= (LAST - FIRST) // PARTS // 2
 
 
 def inner(p, q):
