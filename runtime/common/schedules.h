@@ -267,11 +267,31 @@ struct Samples {
   int64_t count = 0;
   double tolerance = 1e-3, upsampling = 1.25;
 
+  /// FINUFFT's width of the kernel for a tolerance.
+  double width() const {
+    return std::ceil(std::log(1 / tolerance) /
+                     (3.14159265358979 * std::sqrt(1 - 1 / upsampling)));
+  }
+  /// The grid as FINUFFT and cuFINUFFT make it (`finufft::common::fine_grid_len`): at
+  /// least two kernels wide, and of the next even length that 2, 3 and 5 divide to 1.
+  /// 170 = 2 * 5 * 17 is none, and a transform of that many costs far more than of 180.
   Shape fine() const {
     Shape grid;
-    for (int64_t n : spatial)
-      grid.push_back(int64_t(std::ceil(upsampling * double(n))));
+    for (int64_t n : spatial) {
+      const double least = std::max(std::ceil(upsampling * double(n)), 2 * width());
+      grid.push_back(even235(int64_t(least)));
+    }
     return grid;
+  }
+  static int64_t even235(int64_t n) {
+    for (n += n % 2;; n += 2) {
+      int64_t left = n;
+      for (int64_t p : {2, 3, 5})
+        while (left % p == 0)
+          left /= p;
+      if (left == 1)
+        return n;
+    }
   }
   int64_t held() const { return COMPLEX * entries(fine()) + 2 * COMPLEX * count; }
   counts::Operator transform() const {
@@ -284,10 +304,7 @@ struct Samples {
   }
   /// `transform`: seconds of that one, `place`: of the unit a point is counted in.
   double seconds(double transform, double place, const Gridding &g) const {
-    // FINUFFT's width for a tolerance.
-    const double width = std::ceil(std::log(1 / tolerance) /
-                                   (3.14159265358979 * std::sqrt(1 - 1 / upsampling)));
-    const double points = double(count) * std::pow(width, double(spatial.size()));
+    const double points = double(count) * std::pow(width(), double(spatial.size()));
     return 2.0 * coils * rank * (g.around * transform + g.place * points * place);
   }
 };
