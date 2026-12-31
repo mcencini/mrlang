@@ -472,3 +472,59 @@ structural coverage did not consistently improve the chosen time.
 Keep the selection policy unchanged. Separate binary portfolios,
 startup costs, new native transformations and peak memory beyond
 the reported workspace still need independent comparisons.
+
+## Four-worker call timing
+
+The [timing probe](../../bench/schedule_cpu_call_scope.py) reuses the four
+finalists per grid and process in #915. It checks the binary fingerprints,
+FFT, Torch and wait policy from that archive. Each pair of fresh processes
+covers the same six development grids twice. The second process reverses
+the order of the four conditions. Two pairs overlapped compiler work.
+The last pair ran after those builds. Host load was observed informally,
+so differences across pairs cannot be attributed to load alone.
+
+Replay the [recorded samples](data/cpu-call-scope.jsonl) or capture a
+new pair in the same CPU environment as the coverage experiment.
+
+```sh
+python -m bench.schedule_cpu_call_scope
+export MRLANG_WISDOM=0 OMP_WAIT_POLICY=PASSIVE OMP_NUM_THREADS=4 MKL_NUM_THREADS=4
+for repeat in 0 1; do
+  python -m bench.schedule_cpu_call_scope --repeat "$repeat" || exit 1
+done > /tmp/cpu-calls.jsonl
+python -m bench.schedule_cpu_call_scope --archive /tmp/cpu-calls.jsonl
+```
+
+For each name the public operator and internal entry point use the same
+input. For composed passes the probe also checks retained handle identity.
+Before and after timing, all paths matched direct complex128 calculations
+within 2.90e−7 relative maximum error. No input changed.
+
+Choose the lowest median time per call from 25 singles or five groups
+of five calls per name. Shuffle names each turn. Evaluate on separate
+warmed public calls, 21 singles and seven groups of five. Each cell gives
+the counts within 5% of the fastest finalist on **single / grouped**
+evaluation. The last row rescores the original selections on fresh data.
+It does not rerun the production adaptive timer, which takes the best of
+up to three turns with a 5 ms timing target.
+
+| Selection | Pair 1 of 12 | Pair 2 of 12 | Pair 3 of 12 | Total of 36 |
+|---|---:|---:|---:|---:|
+| Internal, singles | 10 / 7 | 11 / 12 | 11 / 7 | 32 / 26 |
+| Internal, grouped | 7 / 10 | 10 / 12 | 10 / 8 | 27 / 30 |
+| Public, singles | 8 / 5 | 11 / 11 | 11 / 8 | 30 / 24 |
+| Public, grouped | 9 / 8 | 9 / 11 | 8 / 9 | 26 / 28 |
+| Original #915 | 7 / 5 | 8 / 11 | 9 / 9 | 24 / 25 |
+
+Changing the call path changed the selected name in 17 of 72 paired
+comparisons. Changing the grouping changed it in 20 of 72. In the last
+32 × 48 run the original passes choice took 105.3 µs against 87.5 µs for
+coils in single calls, yet won the grouped evaluation. On 24 × 24 × 32
+the original choice was within 5% in four of six single-call evaluations.
+The earlier 80% loss did not recur at that magnitude on those singles.
+
+Grouping can reverse the preferred schedule even when both evaluations
+use public calls. Moving trials to the public entry point did not improve
+the pooled counts at either grouping. Keep the planner unchanged. These
+are repeated observations on six grids in one build. The separate cost
+of the adaptive stop rule and portability across binaries remain open.
