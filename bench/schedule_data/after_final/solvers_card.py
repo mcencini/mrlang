@@ -69,6 +69,7 @@ def main():
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--rounds", type=int, default=9)
     ap.add_argument("--problems", nargs="+")
+    ap.add_argument("--budget", help='bytes, or "256MiB": mr.memory(budget=...)')
     args = ap.parse_args()
     card = args.device != "cpu"
     wait = torch.cuda.synchronize if card else lambda: None
@@ -109,10 +110,14 @@ def main():
         ways = {m: {"method": m} for m in METHODS}
         ways["auto"] = {"method": "auto", "allow_normal": True}
         for way, more in ways.items():
-            solve = lambda: mr.least_squares(A, b, **HOW, **more)
+            
+            def solve(more=more):
+                with mr.memory(budget=args.budget):
+                    return mr.least_squares(A, b, **HOW, **more)
+
             try:
                 once(solve)  # kernels and trials
-            except (ValueError, MemoryError) as error:
+            except (ValueError, MemoryError, RuntimeError) as error:
                 row[way] = {"refused": str(error)[:160]}
                 continue
             peak = None
@@ -131,7 +136,8 @@ def main():
             said["range"] = [round(min(ms), 3), round(max(ms), 3)]
             row[way] = said
         start = time.perf_counter()
-        plan = mr.tune_least_squares(A, b, allow_normal=True, **HOW)
+        with mr.memory(budget=args.budget):
+            plan = mr.tune_least_squares(A, b, allow_normal=True, **HOW)
         row["timed choice"] = {
             "method": plan.method,
             "tuning_ms": round(1e3 * (time.perf_counter() - start), 1),
@@ -150,7 +156,7 @@ def main():
         for way, said in row.items():
             print("  ", way, {k: v for k, v in said.items() if k != "trials"}, flush=True)
         with open(args.out, "w") as f:
-            json.dump({"torch": torch.__version__, "rows": rows}, f, indent=1)
+            json.dump({"budget": args.budget, "torch": torch.__version__, "rows": rows}, f, indent=1)
         del A, b, right, plan
         if card:
             torch.cuda.empty_cache()
