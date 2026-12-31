@@ -148,3 +148,8 @@ def callbacks(op) -> list[Pass]:
 def callback_volumes(op) -> int:
     """Bytes that kernel holds."""
     return counted(op).volumes()
+
+
+def host_volumes(op, coils: int) -> int:
+    """Bytes the line kernel of a processor holds, of images at their own size."""
+    return counted(op).host_volumes(coils, torch.get_num_threads())
