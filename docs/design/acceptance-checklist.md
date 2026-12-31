@@ -162,9 +162,11 @@ The remaining implementation work can proceed in parallel. The completed A40 com
 - [ ] **254.04** Expose all four precision roles, approximation sites, choice reasons and fallbacks in the compiler plan.
 - [ ] **254.05** Verify a bounded set of selected CPU and GPU AOT variants in a package that runs without the compiler.
 - [ ] **254.06** M1. Lower matching and dictionary priors through common passes. Preserve complex correlation, normalization, amplitude, phase, ties and active-set derivatives.
+  - [x] [Expose CPU refinement](dictionary-refined.md) through matching, projection, saved-label derivatives and accuracy-constrained automatic selection. General compiler lowering remains open.
 - [ ] **254.07** Compare exhaustive FP32, FP16, BF16 and scaled INT8 at fixed rank, including Tensor Core matching. Consider INT4 only with supporting evidence.
 - [ ] **254.08** Check hardware candidate selection and near-tie FP32 rescoring. Require conservative exclusion or exhaustive fallback for any exact guarantee. Measure approximate misses separately.
 - [x] **254.09** Bound dictionary search and refinement including originals, packed tables, scales, candidates, calibration, regeneration and transfers. Verify peak use without a voxel-by-atom score array.
+  - [x] [Tile reference calibration](dictionary-calibration.md) when ordinary storage cannot fit. Compare live storage, peak RSS and the uncapped control.
   - [x] [Regenerate requested rows from borrowed atoms](dictionary-memory.md#refine-from-the-callers-atoms) and release rejected public dictionaries before trying compact storage. Verify all ten digests against the first driver.
   - [x] [Count live CPU arrays](dictionary-memory.md) under wide and tight budgets, including original rows and second scans. Measure calibration separately and report the net cost of refinement.
 - [ ] **254.11** M2. Fuse decoding and scaling into consumers. Compare FP16, BF16 and scaled INT8 with FP32, including heterogeneous ranges and group or block scales.
