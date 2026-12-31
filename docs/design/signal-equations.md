@@ -314,7 +314,7 @@ The data pullback is `E(J(v))` for `H v = w`. The prior and penalty
 pullbacks are unchanged. E and its real adjoint must stay fixed and
 act on complex64 CPU arrays. The implementation applies each direction
 explicitly, so a specialized approximate normal cannot change the
-stationary equation. Trainable acquisition parameters are unsupported.
+stationary equation. For coil map changes, request the explicit products below.
 
 Spatial coupling invalidates independent voxel normalization. The
 stationarity and residual tests above therefore use global norms and
@@ -328,3 +328,50 @@ fails the test. The response solve always includes both terms.
 uses a weighted two-coil acquisition on a 3 × 3 grid. It checks both
 products against independent Newton refits with an explicit centered
 complex128 DFT and checks each pullback direction separately.
+
+### Stationary fits with trainable coil maps
+
+For Cartesian SENSE with one set of complex64 CPU maps shared by all
+contrasts, pass a map perturbation shaped `(coils, *spatial)`. Using
+the preceding fit, hold the data fixed and vary the maps along `dm`.
+
+```python
+dm = torch.randn_like(maps)
+dx = model.stationary_jvp(data, x, torch.zeros_like(data), dmaps=dm, **options)
+w = torch.ones_like(fit)
+gy, gx0, glam, gm = model.stationary_vjp(data, x, w, map_cotangent=True, **options)
+torch.testing.assert_close((dx * w).sum(), (gm.conj() * dm).real.sum(),
+                           rtol=5e-5, atol=5e-6)
+```
+
+The VJP adds a fourth result only on request. The map products read
+the current maps of `E`, which may require gradients. They return
+detached responses and leave `maps.grad` alone. After changing maps,
+refit before asking for the next local sensitivity. Use a detached
+solution, data, prior, directions and cotangent.
+
+Write `E(s) = T(maps * s)` for the spatial FFT followed by optional
+fixed real sampling. At `s = F(x)`, let `e = E(s) - y` and
+`D(s) = T(dm * s)`. Differentiating both occurrences of E in the
+stationarity equation changes the response right hand side to
+
+```text
+H dx = J.H(E.H(dy - D(s)) - D.H(e)) + λ dx0 - dλ (x - x0)
+```
+
+The adjoint contribution `D.H(e)` matters even with data held fixed.
+For the same solution `H v = w` used for the other cotangents, sum
+over contrasts only, keeping each coil separate.
+
+```text
+gm = -sum_contrasts(conj(J(v)) * T.H(e) + conj(s) * T.H(E(J(v))))
+```
+
+This path requires full-precision shared maps on a 2-D or 3-D grid.
+It excludes rounded maps, sets of maps, temporal bases and changes
+to sampling. `test_map_response` checks full sampling and weighted
+contrast-specific masks against complex128 Newton refits. It checks
+every map cotangent against a dense mixed derivative of the independently
+written objective.
+The volume test uses a quadratic signal with a scalar closed-form
+solution for each voxel's response under a unitary transform.

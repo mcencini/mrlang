@@ -209,6 +209,7 @@ class SignalModel(NonlinearOperator):
         solution: torch.Tensor,
         lam: float,
         encoding: LinearOperator | None = None,
+        dmaps: torch.Tensor | None = None,
         dx0: torch.Tensor | None = None,
         dlam: float = 0.0,
         iters: int = 50,
@@ -217,23 +218,37 @@ class SignalModel(NonlinearOperator):
 
         Supply a detached stationary point of
         ``||E F(x) - y||² + lam ||x - x0||²``, e.g. from gauss_newton.
-        Pass a fixed linear acquisition E as ``encoding`` (default identity).
-        Return its directional derivative for data, prior and penalty
-        changes ``dy, dx0, dlam``. Uses the full Hessian including residual
+        Pass a linear acquisition E as ``encoding`` (default identity).
+        Return the response to data, prior and penalty changes
+        ``dy, dx0, dlam``. For Cartesian SENSE with full complex64 maps
+        shared over contrasts, pass ``dmaps`` shaped (coils, *spatial)
+        to also vary the maps. Sampling stays fixed.
+
+        Uses the full Hessian including residual
         curvature. Checks stationarity, a conservative positive curvature
         bound and solve accuracy. With an encoding the bound uses only
         the penalty and residual curvature and both residual checks are
         global because voxels can interact.
 
         Smooth CPU signal equations with automatic derivatives only.
-        Inputs are fixed, detached float32 parameters and complex64
+        Supply detached float32 parameters and complex64
         data in acquisition space or contrast-first images. No AD through
         this explicit product.
         """
         from ._signal_sensitivity import response
 
         return response(
-            self, solution, y, x0, dy, lam, iters, encoding=encoding, dx0=dx0, dlam=dlam
+            self,
+            solution,
+            y,
+            x0,
+            dy,
+            lam,
+            iters,
+            encoding=encoding,
+            dmaps=dmaps,
+            dx0=dx0,
+            dlam=dlam,
         )
 
     @torch.no_grad()
@@ -246,14 +261,19 @@ class SignalModel(NonlinearOperator):
         solution: torch.Tensor,
         lam: float,
         encoding: LinearOperator | None = None,
+        map_cotangent: bool = False,
         iters: int = 50,
-    ) -> tuple[torch.Tensor, torch.Tensor, float]:
+    ) -> (
+        tuple[torch.Tensor, torch.Tensor, float]
+        | tuple[torch.Tensor, torch.Tensor, float, torch.Tensor]
+    ):
         """Real adjoint of stationary_jvp with the same checks and scope.
 
         Give a detached float32 cotangent shaped like the solution.
         Returns cotangents for the complex data, real prior and scalar
-        penalty, in that order. The data pairing takes the real part
-        of the conjugate inner product.
+        penalty, in that order. For Cartesian SENSE, ``map_cotangent=True``
+        appends the complex map cotangent summed over contrasts. Both
+        complex pairings take the real part of the conjugate inner product.
         """
         from ._signal_sensitivity import response
 
@@ -267,6 +287,7 @@ class SignalModel(NonlinearOperator):
             iters,
             encoding=encoding,
             adjoint=True,
+            map_cotangent=map_cotangent,
         )
 
     def _pulled(self, x: torch.Tensor, v: torch.Tensor) -> torch.Tensor | None:
