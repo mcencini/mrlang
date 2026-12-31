@@ -98,3 +98,32 @@ export MRLANG_JIT=1 MRLANG_WISDOM=0 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS
 taskset -c 4 python -m bench.echo_selection
 python -m pytest -q bench/test_echo_selection.py bench/test_echo_integration.py
 ```
+
+## Avoiding repeated precision failures
+
+The table above is the baseline before the following change. The
+single-factor check in `runtime/small.h` requires the local residual
+norm divided by the solution norm to stay below λ tol / (1 + tol).
+The input to the policy is the positive damping d, so λ = d². When
+there are at least 32 independent dense matrices and room for either
+factor precision, inspect the largest squared column norm of the
+first matrix. If that times FP32 epsilon already exceeds the target,
+start in double. This is a risk estimate. It can miss bad matrices
+and can reject a viable single path. Explicit single pins, packed
+triangles and panels where only single fits bypass this screen.
+The actual residual and numerical checks still apply.
+
+[Repeat measurements](data/echo-selection-guard.jsonl) use the same
+driver. All 56 short-train steps started in double, saving 56 rejected
+single attempts. The regular example kept all 55 single successes
+and needed one numerical retry. The largest map, penalty and mixed
+errors stayed below 1.64e−7, 9.86e−6 and 4.27e−6 respectively.
+
+| Median total ms | Manual | Custom | Direct pin | CG pin | Auto | Auto tight |
+|---|---:|---:|---:|---:|---:|---:|
+| Regular | 87.2 | 70.5 | 117.1 | 102.2 | 121.3 | 113.7 |
+| Short train | 85.4 | 76.9 | 125.5 | 118.2 | 121.8 | 122.1 |
+
+The custom route remains fastest. Host timing also changed for unchanged
+methods between runs. The count of avoided solves is a direct comparison.
+These separate measurements cannot isolate a wall-time speedup.
