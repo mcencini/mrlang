@@ -129,13 +129,24 @@ export OMP_NUM_THREADS=1
 python3 verification/diagnostics/check_solver_access.py "$work/trace"
 ```
 
+With MRLang and PyTorch importable, add `--tensor-views` to the final
+command. This separately binds the planned slots to CPU tensors using
+[`_Cells.filled`](../../src/mrlang/_tape.py). For the known fixture shapes
+it checks the actual view extents and addresses, including which pairs
+must alias, which must be disjoint, and the identity of supplied input
+storage. All 146 cell bindings agreed with the native plans. The 36
+cases in `src/tests/test_overlay_capacity.py` also passed.
+
 The independent optimized planner test covered 5,000 lists, 9,619
 same-operation handoffs and 128 overlay plans including one- and two-cell
 loans. It does not execute solver kernels. The trace diagnostic covers
 196 retirement comparisons, 24 ordinary and 22 spent-input handoffs,
-four Q overlays and 16 APART configurations. An additional diagnostic
-build with an optimized planner and `-O0` solver observed 67,348 image
-accesses. Instruction counts depend on optimization.
+four Q overlays and 16 APART configurations. With both translation
+units built at `-O3` it checked 41,292 image accesses. A comparison build
+with an optimized planner and `-O0` solver observed 67,348 image accesses.
+Both rejected all seven invalid traces. These counts depend on instruction
+selection and represent accesses reported by Lackey, including repeated
+reads of the same bytes.
 
 ### Limits
 

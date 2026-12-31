@@ -347,7 +347,49 @@ open MriVerification.OverlayCapacity
     print("Lean witnesses", counts, "with identical obligations shared")
 
 
-def replay(metadata, trace, lean=True):
+def tensor_views(cases):
+    """Check that the CPU tensor pool realizes the native physical aliases."""
+    import torch
+    from mrlang._tape import _Cells
+
+    total = 0
+    for case in cases:
+        length, *_, count, _, _, _, lives = case
+        n = length // 8
+        over = [(s, k, 1) for _, _, s, k, _ in lives.values() if s != k]
+        shapes = [(n,)] * count
+        # The only non-vector value in this fixture is the rank-changing RUN.
+        for slot, _, _ in over:
+            shapes[slot] = (1, n)
+        inputs = {
+            k: torch.ones(n, dtype=torch.complex64, device="cpu")
+            for start, _, k, _, _ in lives.values()
+            if start == -1
+        }
+        views = _Cells(shapes, torch.complex64, "cpu", over).filled(inputs)
+        owners = {s: k for _, _, s, k, _ in lives.values()}
+        check(len(owners) == len(views) == count, "missing physical cell")
+        for slot, v in enumerate(views):
+            p = v.data_ptr()
+            check(
+                tuple(v.shape) == shapes[slot]
+                and v.nbytes == length
+                and v.is_contiguous(),
+                "wrong extent",
+            )
+            if slot in inputs:
+                check(p == inputs[slot].data_ptr(), "caller ownership")
+            for other, w in enumerate(views):
+                shared = owners[slot] == owners[other]
+                distance = abs(p - w.data_ptr())
+                check(
+                    distance == 0 if shared else distance >= length, "unexpected alias"
+                )
+            total += 1
+    print(total, "CPU tensor bindings")
+
+
+def replay(metadata, trace, lean=True, views=False):
     addresses, cases = parse(metadata)
     with trace.open("rb") as stream:
         samples = list(records(stream, addresses))
@@ -362,6 +404,8 @@ def replay(metadata, trace, lean=True):
     controls(cases, samples)
     if lean:
         witness(cases, addresses)
+    if views:
+        tensor_views(cases)
     images = sum(not isinstance(e, int) for events in samples for e in events)
     print(len(samples), "traces,", images, "image accesses, 7 bad traces rejected")
 
@@ -371,6 +415,7 @@ if __name__ == "__main__":
     p.add_argument("executable", type=Path)
     p.add_argument("--valgrind", default="valgrind")
     p.add_argument("--trace-only", action="store_true")
+    p.add_argument("--tensor-views", action="store_true")
     args = p.parse_args()
     with tempfile.TemporaryDirectory() as work:
         trace = Path(work) / "access.log"
@@ -386,4 +431,4 @@ if __name__ == "__main__":
             stdout=subprocess.PIPE,
             check=True,
         )
-        replay(result.stdout, trace, lean=not args.trace_only)
+        replay(result.stdout, trace, lean=not args.trace_only, views=args.tensor_views)
