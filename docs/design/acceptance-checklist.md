@@ -83,9 +83,13 @@ only to the paths named. The open steps below can proceed on CPU.
   new synthetic shapes (#941).
 - [x] (412.04 → 412.05) [Measure worker waits and logical FFT traffic](scheduling-acceptance.md#worker-waits-and-fft-buffer-visits)
   separately on matched CPU graphs with clean controls (#944).
-- [ ] (412.04 → 412.05) Separate transform batching from worker ownership
-  and compare additional transformations under matched memory, build
-  and binary costs.
+- [x] (412.04 → 412.05) [Separate FFT batching from worker ownership](scheduling-acceptance.md#fft-batching-and-ordered-cpu-writes)
+  and compare spinning, parking and serial traversal with fixed output order.
+- [x] (412.04 → 412.05) [Recheck serial traversal in complete CG solves](scheduling-acceptance.md#retained-cg-comparison)
+  with two right-hand sides and independent iterates.
+- [ ] (412.04 → 412.05) Test serial admission on fresh CPU shapes including
+  trial costs. Compare additional transformations under matched memory,
+  build and binary costs.
 - [x] (290.06 → 259.07) [Check singular periodic systems and gradient fits](periodic-poisson.md)
   before automatic admission. Verify whole-component masks, range
   compatibility and the chosen gauge against independent SVDs (#918).
