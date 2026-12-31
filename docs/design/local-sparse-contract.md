@@ -856,5 +856,5 @@ reference, for the forward map and every transpose.
 
 **What this does not show.** No card has run these kernels yet. The
 emulation cannot find two threads that write one place at once, and it
-says nothing about time. Several steps in one launch, with halos in
-shared memory, are not generated.
+says nothing about time. Several steps can share a launch, see
+[stencil planning](stencil-planning.md#several-steps-in-one-launch-on-a-card).

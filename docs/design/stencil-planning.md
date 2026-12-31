@@ -88,7 +88,7 @@ in this development comparison. The FFT uses a size times log-size cost
 and a workspace allowance. These estimates rank candidates and do not
 predict elapsed time. The scalar CPU kernel accumulates a term at a time.
 Tiling keeps each stage in a separate call, so register lifetimes do not
-cross stages. There is no device shared memory. LLVM register allocation,
+cross stages. LLVM register allocation,
 spills and cache misses have no hardware-specific model here.
 
 `peak_bytes` models additional tensor storage. It includes output and
@@ -107,8 +107,53 @@ Arbitrary mixed operator graphs, native cross-kernel fusion,
 multidimensional partition search and distributed schedule selection
 remain outside this CPU scope.
 
-Arrays on a card are accepted. `cache_bytes` then defaults to 0: tiles are
-chosen for the memory budget only, and each step is a launch of its own.
+Arrays on a card are accepted. `cache_bytes` then defaults to 0: the parts
+of the field are chosen for the memory budget only.
+
+## Several steps in one launch on a card
+
+`representation="walk"` takes `block` steps in one launch, for grids of two
+or three axes and fixed weights. `mr.plan_stencil_stages` does the same for
+different stages, if a `tile` is given or the field lies on a card. No array
+lies between the steps, so a volume is read and written once for all of them.
+
+A block of threads owns a tile and walks through it along the first axis. At
+each plane its threads take every step once. The first reads the field, the
+others read the last few planes of the step before, which the block keeps in
+its shared memory with the halo that later steps need. A step runs one plane
+more ahead than its successor reads. All steps then share one barrier a
+plane. The compiler writes the launch from the `mri.stencil` operations of
+the form and the attribute `mri.tile` (`WalkStencils.cpp`). Without a card
+the same form is one pass over the data for each step.
+
+Steps can share a launch if
+
+* they have one grid, unit strides and no factors,
+* a halo that goes around a periodic axis is made by a step that goes around
+  that axis too, or by the first step, which reads the field,
+* a halo goes around an axis no more than once,
+* no transposed step has a repeated edge along an axis that it reads. Such a
+  chain runs forwards in one launch and back a step at a time.
+
+The planner takes the tile and the number of steps from a formula in
+`runtime/common/walks.h`, which the compiler shares for the halos. It counts
+the bytes between memory and card, what the first step reads again from the
+cache, and the products of all steps, halos and idle threads included. A
+block has at most 48 KiB of shared memory. The time is divided by the part of
+the card that is busy, which ends with the blocks there are, the shared
+memory of a processor or its registers. All ways are ranked in seconds, with
+the measured speeds of the card in use. `tile` fixes the tile, which a
+prebuilt bundle needs: another card may prefer another one.
+
+For seven taps on a periodic complex 192³ grid and the shipped speeds of an
+A40 the formula takes three steps at once in tiles of 96 × 16 × 16. It
+expects 0.31 ms a step instead of 0.57 ms, with 31 % more places worked out
+and 23 KiB of shared memory. **These are predictions. No card has run it.**
+
+Run `python -m pytest compiler/test/test_stencil_walk.py` for random chains
+of two to five steps through the passes of a card, against a list of all
+terms, and `src/tests/test_stencil_walk.py` for plans, derivatives and
+bundles.
 
 ## Development measurements
 

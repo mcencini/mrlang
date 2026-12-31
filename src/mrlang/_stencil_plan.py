@@ -8,10 +8,10 @@ from fractions import Fraction
 
 import torch
 
-from . import _runtime, _stream
+from . import _runtime, _stencil_walk, _stream
 from ._autograd import tracked
 from ._distributed import Part
-from ._stencil import _bundle, stencil
+from ._stencil import _Apply, _bundle, _Spec, stencil
 from ._stencil_steps import _description, _integer, _window
 
 
@@ -25,7 +25,39 @@ class Schedule:
     traffic_bytes: int
     tile_bytes: int
     peak_bytes: int
-    score: float
+    score: float  # seconds on a card, a count of taps on a processor
+    tile: tuple = ()  # of a block that takes several steps in one launch
+
+
+class _Seconds:
+    """What the ways take on a card, by the formula of runtime/common/walks.h."""
+
+    def __init__(self, device):
+        self.device, self.machine = device, _stencil_walk._machine(device)
+
+    def alone(self, spec, sites, launches):
+        """A step's rate for so many places, in so many launches."""
+        m = self.machine
+        whole = _stencil_walk.alone(spec, self.device) - m.launch
+        rate = whole / math.prod(spec.output_shape[-len(spec.periodic) :])
+        return rate * sites + launches * m.launch
+
+    def fft(self, points, axes, size, steps):
+        """Two transforms a step and one of the taps.  Each goes through the array once
+        an axis, there and back; between them it is multiplied once."""
+        m = self.machine
+        trips = (2 * steps + 1) * axes + steps
+        work = (2 * steps + 1) * points * math.log2(max(points, 2)) / m.library
+        return work + trips * (2 * points * size / m.memory + m.launch)
+
+
+def _card(device):
+    return _Seconds(device) if device.type == "cuda" else None
+
+
+def _groups(count, block):
+    """How many steps each launch takes."""
+    return [block] * (count // block) + [count % block] * (count % block > 0)
 
 
 def _separate(w, shifts):
@@ -141,11 +173,19 @@ class StencilPlan:
             clamp = tuple(b == "clamp" for b in self.boundary)
             if c.parts > 1:
                 return self._tiles(x, periodic, clamp)
+            if c.representation == "walk":
+                y = _walks(x, self._specs(), (w,) * self.steps, c)
+                return _energy(y) if self.reduction == "energy" else y
             y = x
             for _ in range(self.steps):
                 for taps, shifts in self._separated or ((w, self.offsets),):
                     y = stencil(y, taps, shifts, periodic, clamp=clamp)
         return _energy(y) if self.reduction == "energy" else y
+
+    def _specs(self):
+        w = self.weights
+        one = _spec(self.shape, w, self.offsets, self.boundary, self.dtype)
+        return (one,) * self.steps
 
     def _tiles(self, x, periodic, clamp):
         c, w = self.chosen, self.weights
@@ -173,6 +213,69 @@ class StencilPlan:
                     out[owner] = y
             x = out
         return x
+
+
+def _spec(shape, w, offsets, boundary, dtype):
+    return _Spec(
+        tuple(shape),
+        dtype,
+        tuple(w.shape),
+        w.dtype,
+        tuple(offsets),
+        tuple(b == "periodic" for b in boundary),
+        tuple(b == "clamp" for b in boundary),
+        tuple(shape),
+        (),
+        (),
+        (),
+        kind=w.device.type,
+    )
+
+
+def _walks(x, specs, weights, chosen):
+    """Steps a block of them at a time, each block in one launch."""
+    at = 0
+    for depth in _groups(len(specs), chosen.block):
+        steps, w = specs[at : at + depth], weights[at : at + depth]
+        at += depth
+        if depth == 1:
+            x = _Apply.apply(steps[0], x, w[0], None)
+            continue
+        found = _stencil_walk.best([(s, False) for s in steps], x.device, chosen.tile)
+        x = _stencil_walk.walked(found.walk, x, w)
+    return x
+
+
+def _walk_schedule(specs, block, tile, device, between):
+    """The schedule of ``_walks``, or why there is none.  ``between``: bytes of the
+    largest array that goes from one launch to the next."""
+    seconds = shared = evaluated = at = 0
+    groups = _groups(len(specs), block)
+    for depth in groups:
+        steps = specs[at : at + depth]
+        at += depth
+        if depth == 1:
+            seconds += _stencil_walk.alone(steps[0], device)
+            evaluated += math.prod(steps[0].output_shape[-len(steps[0].periodic) :])
+            continue
+        found = _stencil_walk.best([(s, False) for s in steps], device, tile)
+        if found is None:
+            return "no tile lets the steps share a launch"
+        tile = found.walk.tile
+        seconds, shared = seconds + found.seconds, max(shared, found.shared)
+        evaluated += found.evaluated
+    if not tile:
+        return "it needs two steps at least"
+    own = sum(
+        math.prod(s.weight_shape) * s.weight_dtype.itemsize
+        for s in specs
+        if len(s.weight_shape) > 1
+    )
+    traffic = 2 * between * len(groups) + own
+    peak = between * min(2, len(groups))
+    return Schedule(
+        "walk", 1, block, evaluated, 0, traffic, shared, peak, seconds, tuple(tile)
+    )
 
 
 def _slab(device):
@@ -228,7 +331,22 @@ def _work(n, parts, steps, block, reach, wrap):
     return total, largest, extra
 
 
-def _cost(x, w, steps, parts, block, reach, wrap, cache, ad, energy, route, factors):
+def _cost(
+    x,
+    w,
+    steps,
+    parts,
+    block,
+    reach,
+    wrap,
+    cache,
+    ad,
+    energy,
+    route,
+    factors,
+    card,
+    spec,
+):
     size = x.element_size()
     n = len(x)
     row = x.numel() // n
@@ -291,6 +409,16 @@ def _cost(x, w, steps, parts, block, reach, wrap, cache, ad, energy, route, fact
         peak += 3 * grid + 2 * w.nbytes + total * (row * (4 * size + 2 * taps) + 48)
         if route == "fft":
             peak += steps * 8 * grid
+    if card is not None:
+        copied = 2 * (total * row * (size + taps) + halo) if parts > 1 else 0
+        if route == "fft":
+            score = card.fft(x.numel(), x.ndim, 2 * x.real.element_size(), steps)
+        else:
+            dispatches = (2 if factors else 1) * steps * parts
+            score = card.alone(
+                spec, sites * (terms + passes) / (len(w) + 1), dispatches
+            )
+            score += copied / card.machine.memory
     return Schedule(route, parts, block, sites, halo, traffic, tile, peak, score)
 
 
@@ -307,6 +435,7 @@ def plan_stencil_steps(
     block=None,
     cache_bytes=None,
     reduction="none",
+    tile=None,
 ):
     """Choose a scalar stencil schedule without running or compiling it.
 
@@ -317,6 +446,9 @@ def plan_stencil_steps(
     the balanced first-axis partition and time block. The plan reports
     per-step reach, legal schedules, fallback reasons and modeled bytes
     under mr.memory and mr.reserve, including first derivatives when live.
+    representation="walk" takes block updates in one launch on a card, with
+    the halos between them in shared memory. tile fixes what a block of
+    threads owns, one extent per axis. A processor runs the same updates in turn.
     """
     info = _description(
         field,
@@ -341,7 +473,7 @@ def plan_stencil_steps(
         or reduction not in ("none", "energy")
     ):
         raise ValueError("expected positive cache_bytes and reduction none or energy")
-    if representation not in ("direct", "fft", "separable", "auto"):
+    if representation not in ("direct", "fft", "separable", "walk", "auto"):
         raise ValueError("unknown stencil representation")
     cache_bytes = _cached(cache_bytes, field.device)
     reach = tuple(
@@ -354,13 +486,21 @@ def plan_stencil_steps(
     if limit is not None and parts and (n + parts - 1) // parts > limit:
         raise ValueError("pinned parts exceeds memory slab")
     minimum = 1 if limit is None else (n + limit - 1) // limit
+    if tile is not None:
+        tile = tuple(tile)
+        if len(tile) != field.ndim or not all(_integer(t) and t > 0 for t in tile):
+            raise ValueError("tile has a positive extent for each axis")
+    spec = _spec(field.shape, weights, shifts, edges, field.dtype)
+    card = _card(field.device)
     allowed = []
     refusals = []
     factors = None
     generated = _runtime.jit_enabled() or callable(_bundle.get())
     over_budget = False
-    for route in ("direct", "separable", "fft"):
-        if representation not in (route, "auto"):
+    for route in ("direct", "separable", "fft", "walk"):
+        if representation not in (route, "auto") or (
+            route == "walk" and representation == "auto" and card is None
+        ):
             continue
         if route != "fft" and not generated:
             refusals.append(f"{route} requires a stencil bundle or JIT")
@@ -378,6 +518,27 @@ def plan_stencil_steps(
             if factors is None:
                 refusals.append("separable needs an exact fixed real 2D product")
                 continue
+        if route == "walk":
+            if _derivative(weights, weights):
+                refusals.append("walk needs fixed weights")
+                continue
+            depths = [min(block, steps)] if block else range(2, min(steps, 8) + 1)
+            for depth in depths:
+                found = _walk_schedule(
+                    (spec,) * steps,
+                    depth,
+                    tile or (),
+                    field.device,
+                    field.nbytes,
+                )
+                if isinstance(found, str):
+                    refusals.append(f"walk block={depth}: {found}")
+                elif found.peak_bytes > cap:
+                    over_budget = True
+                    refusals.append(f"walk needs {found.peak_bytes} bytes")
+                else:
+                    allowed.append(found)
+            continue
         blocks = [min(block or steps, steps)]
         if block is None and route == "direct":
             blocks = sorted({1, min(4, steps), min(steps, 8), steps})
@@ -397,6 +558,8 @@ def plan_stencil_steps(
                     reduction == "energy",
                     route,
                     factors if route == "separable" else None,
+                    card,
+                    spec,
                 )
                 if candidate.peak_bytes > cap:
                     over_budget = True

@@ -44,6 +44,8 @@ void registerTrainsPasses();
 void registerShareReadsPasses();
 /// Wavelet steps on a buffer -> loops for a processor (LowerWavelet.cpp).
 void registerWaveletPasses();
+/// Several stencils in one launch on a card (WalkStencils.cpp).
+void registerStencilPasses();
 
 /// Register the passes of this dialect with the global pass registry.
 void registerPasses();
