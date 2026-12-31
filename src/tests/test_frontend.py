@@ -5065,3 +5065,19 @@ def test_coils_of_rows_within_a_budget(way, threads, tmp_path, monkeypatch):
     finally:
         torch.set_num_threads(before)
     assert (got - want).norm() < 1e-6 * want.norm()
+
+
+def test_operators_that_a_solve_drops_leave_no_plan_behind():
+    """A solve plans the slabs of each operator once.  An operator made in it may lie
+    where one that was dropped lay before: ten images went by the plan of two, and eight
+    of them kept what the memory held."""
+    from mrlang import _apply, _stream
+
+    g = torch.Generator().manual_seed(3)
+    x = torch.randn(10, 8, 6, dtype=torch.complex64, generator=g)
+    with mr.memory(budget=1), _stream.reserve(x, 4):
+        for k in range(40):
+            some = x[: 2 if k % 2 else 10]
+            y = torch.full_like(some, torch.nan)
+            _stream.run(mr.Roll(some.shape, 3, 1), some, _apply._run, y)
+            assert torch.equal(y, some.roll(3, 1)), (k, len(some))
