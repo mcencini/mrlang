@@ -1,0 +1,22 @@
+problems: [] []
+c00-06  | 1.074 1.073 1.074 MISS, first 1.44 s | 1.045 1.047 1.046 hit , first 1.50 s 
+c00-18  | 1.052 1.053 1.052 MISS, first 1.09 s | 1.002 1.002 1.002 hit , first 1.19 s 
+c00-21  | 1.055 1.053 1.056 MISS, first 2.38 s | 1.054 1.055 1.055 MISS, first 2.51 s 
+c00-34  | 1.075 1.078 1.074 MISS, first 1.11 s | 1.000 1.000 1.000 hit , first 1.11 s 
+c01-06  | 1.152 1.149 1.150 MISS, first 1.59 s | 1.127 1.126 1.125 MISS, first 1.63 s 
+c01-18  | 1.206 1.205 1.209 MISS, first 1.16 s | 1.002 1.001 1.001 hit , first 1.29 s 
+c01-21  | 1.002 1.000 1.000 hit , first 2.68 s | 1.001 1.000 1.000 hit , first 2.68 s 
+c01-34  | 1.000 1.000 1.000 hit , first 1.23 s | 1.000 1.000 1.000 hit , first 1.26 s 
+c10-06  | 1.002 1.000 1.000 hit , first 1.57 s | 1.000 1.000 1.000 hit , first 1.58 s 
+c10-08  | 1.000 1.000 1.098 MISS, first 1.43 s | 1.000 1.000 1.096 MISS, first 1.44 s 
+c10-18  | 1.058 1.050 1.171 MISS, first 1.13 s | 1.001 1.000 1.001 hit , first 1.23 s 
+c10-21  | 1.094 1.095 1.094 MISS, first 2.78 s | 1.091 1.093 1.095 MISS, first 2.78 s 
+c10-34  | 1.000 1.000 1.000 hit , first 1.13 s | 1.000 1.000 1.000 hit , first 1.14 s 
+c10-36  | 1.063 1.004 1.002 MISS, first 1.13 s | 1.000 1.002 1.000 hit , first 1.13 s 
+c11-06  | 1.022 1.001 1.026 hit , first 1.20 s | 1.022 1.000 1.024 hit , first 1.20 s 
+c11-18  | 1.168 1.173 1.165 MISS, first 1.22 s | 1.001 1.002 1.001 hit , first 1.38 s 
+c11-21  | 1.000 1.000 1.001 hit , first 3.10 s | 1.000 1.001 1.000 hit , first 3.12 s 
+c11-32  | 0.915 0.917 0.912 MISS over the memory, first 1.14 s | 0.912 0.915 0.902 MISS over the memory, first 1.16 s 
+c11-34  | 1.000 1.000 1.001 hit , first 1.28 s | 1.000 1.000 1.000 hit , first 1.28 s 
+before first calls together 29.78 s
+after first calls together 30.6 s
