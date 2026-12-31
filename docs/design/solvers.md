@@ -553,10 +553,32 @@ derivative jumps.
 
 A series whose images have different operators is one list of steps, each of which reads
 and writes from its place on (`Step::begin`), where the parts lie one behind the other in
-memory. Left as they are, because a call costs little beside what it starts:
+memory.
+
+On the CPU the solver also binds these moves to numbered buffers once
+per program. No extra image is made for Python.
+
+- `Permute`, `Extract` and its zero-extending adjoint, and shifts with
+  periodic or zero boundaries use the existing solver copies in single
+  and double precision. Adjacent axes collapse only where their strides
+  permit the same flattening in both arrays. Up to four resulting axes
+  fit the native move.
+- `Sampled` and its adjoint use the CPU sampling module for complex64
+  data with 32-bit indices. Repeated positions add up, including with a
+  complex temporal basis. The program holds the table, weights and basis
+  while the native loop runs. An adjoint clears the reused output before
+  scattering, even on a later iteration.
+
+With the CPU modules `solvers`, `solvers64` and `sampled` built, check
+these moves against independent solutions with
+`python -m pytest -q src/tests/test_solver_copies.py src/tests/test_solver_sampled.py`.
+The tests forbid calls back into the corresponding Python products.
+
+Calls back to Python remain for
 
 - functions, networks and steps of one's own, and bounds that are tensors;
-- gridding without its Toeplitz form, samples at single positions, swapped axes;
+- gridding without its Toeplitz form, mirrored boundaries, unsupported
+  layouts, and the moves above on a card or with older modules;
 - the smooth coil maps of a joint fit: a third of a fit at 32 x 32, a tenth at 192 x 192,
   most of which is their arithmetic;
 - the outer steps of a joint fit with `mr.Voxelwise`: about a twentieth at 32 x 32.

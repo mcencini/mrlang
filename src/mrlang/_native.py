@@ -365,6 +365,67 @@ def _pieces_of(op: _Block) -> list[tuple[int, int]] | None:
     return list(zip(*ends, strict=True))
 
 
+class _Copy(ctypes.Structure):
+    """Mirrors SolverCopy in runtime/cpu/solvers.cpp."""
+
+    _fields_ = [
+        *((n, ctypes.c_int64 * 4) for n in ("shape", "source", "into", "shift")),
+        *((n, ctypes.c_int64) for n in ("read", "write", "clear", "threads")),
+    ]
+
+
+def _copy_of(op) -> _Copy | None:
+    """One strided move between distinct contiguous solver buffers."""
+    from ._shape import Extract, Permute, Roll
+
+    if type(op) not in (Permute, Extract, Roll):
+        return None
+    if min((*op.ishape, *op.oshape), default=0) <= 0:
+        return None
+    q = _Copy()
+    q.threads = torch.get_num_threads()
+    src = torch.empty(op.ishape, device="meta").stride()
+    dst = torch.empty(op.oshape, device="meta").stride()
+    shape = list(op.oshape)
+    shift = [0] * len(shape)
+    if type(op) is Permute:
+        src = tuple(src[i] for i in op.order)
+    elif type(op) is Extract:
+        if op.adjoint:
+            shape = list(op.ishape)
+            q.write = sum(i * s for i, s in zip(op.start, dst, strict=True))
+            q.clear = math.prod(op.oshape)
+        else:
+            q.read = sum(i * s for i, s in zip(op.start, src, strict=True))
+    elif op.mode == "wrap":
+        shift[op.axis] = op.shift % shape[op.axis]
+    elif op.mode == "constant" and abs(op.shift) < shape[op.axis]:
+        delta = -op.shift if op.adjoint else op.shift
+        q.read = max(-delta, 0) * src[op.axis]
+        q.write = max(delta, 0) * dst[op.axis]
+        q.clear = math.prod(shape)
+        shape[op.axis] -= abs(delta)
+    else:
+        return None
+
+    # Collapse adjacent axes only when they are contiguous in both views.
+    axes = []
+    for n, a, b, d in zip(shape, src, dst, shift, strict=True):
+        if n == 1:
+            continue
+        if axes and not d and axes[-1][1:] == (n * a, n * b, 0):
+            n *= axes.pop()[0]
+        axes.append((n, a, b, d))
+    if len(axes) > 4:
+        return None
+    # roll() copies the innermost axis in contiguous spans.
+    if any(shift) and axes[-1][1:3] != (1, 1):
+        return None
+    axes = [(1, 0, 0, 0)] * (4 - len(axes)) + axes
+    q.shape[:], q.source[:], q.into[:], q.shift[:] = zip(*axes, strict=True)
+    return q
+
+
 class Program:
     """``op``, an operator or a function of a tensor, as steps between the
     arrays of ``pool``: the solver's own, and the intermediate ones, which are
@@ -475,6 +536,25 @@ class Program:
                 tune = self._tune and ctypes.cast(self._tune, ctypes.c_void_p)
                 self.steps[-1].tune = tune
                 return
+            if (
+                self.device.type == "cpu"
+                and x != y
+                and self.pool.dtype == torch.complex64
+                and getattr(op, "_on_grid", False)
+            ):
+                from ._sampled import Sampled
+
+                if type(op) is Sampled and op._solver_step(self, x, y):
+                    return
+            if self.device.type == "cpu" and x != y and (copy := _copy_of(op)):
+                lib = library(self.pool.buffers[0], self.device)
+                fn = getattr(lib, "mrlang_cpu_solver_copy", None)
+                if fn is not None:
+                    words = [0, 0, 0, 0, ctypes.addressof(copy)]
+                    self.call(
+                        ctypes.cast(fn, ctypes.c_void_p), words, 2, x, y, keep=copy
+                    )
+                    return
             if getattr(op, "_into", False):  # writes where the loop wants it
                 self.direct.add(len(self.steps))
             alone = (x, y) == (INPUT, OUTPUT) and self.pool.dtype == torch.complex64
