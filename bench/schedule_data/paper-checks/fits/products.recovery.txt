@@ -1,0 +1,14 @@
+three kernels, J as the user gets it        0.747 ms   0.0e+00
+three kernels, J as the solver has it       0.684 ms   7.2e-04
+J alone                                     0.100 ms   
+E^H E alone                                 0.438 ms   
+J^H alone                                   0.170 ms   
+one operator                                4.441 ms   7.2e-04
+RealPart.H @ Mix.H @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Mix @ RealPart: (3, 256, 256) -> (3, 256, 256) on cuda: 1 fused kernel
+  1. RealPart.H @ Mix.H @ Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils @ Mix @ RealPart: (3, 256, 256) -> (3, 256, 256)
+  memory: runs whole (one line kernel walks the entries itself): about 40.0 MiB of working memory, budget 34.83 GiB (43.60 GiB free, a headroom of 20% is left)
+Coils.H @ FFT.H @ Sampling.H @ Sampling @ FFT @ Coils: (40, 256, 256) -> (40, 256, 256) on cuda: 1 fused kernel
+  1. Coils.H @ FFT.H @ Lines @ FFT @ Coils: (40, 256, 256) -> (40, 256, 256)
+  memory: runs whole (one line kernel walks the entries itself): about 40.0 MiB of working memory, budget 34.83 GiB (43.60 GiB free, a headroom of 20% is left)
+Mix @ RealPart: (3, 256, 256) -> (40, 256, 256) on cuda: 1 fused kernel
+  1. Mix @ RealPart: (3, 256, 256) -> (40, 256, 256)
