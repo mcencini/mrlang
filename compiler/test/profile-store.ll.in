@@ -1,0 +1,24 @@
+%1417 = shl i64 %0, $START
+%1418 = shufflevector <$LANES x float> %1413, <$LANES x float> %1416, <$WORDS x i32> <$ORDER>
+%1419 = sub i64 %1, %0
+%1420 = icmp sgt i64 %1419, $THRESHOLD
+br i1 %1420, label %1421, label %1426
+1421:
+%1422 = getelementptr float, ptr %80, i64 %81
+%1423 = mul i64 %1393, %84
+%1424 = getelementptr float, ptr %1422, i64 %1423
+%1425 = getelementptr float, ptr %1424, i64 %1417
+store <$WORDS x float> %1418, ptr %1425, align 4
+br label %1435
+1426:
+%.tr = trunc i64 %1419 to i32
+%1427 = shl i32 %.tr, $TAIL
+%1428 = insertelement <$WORDS x i32> poison, i32 %1427, i64 0
+%1429 = shufflevector <$WORDS x i32> %1428, <$WORDS x i32> poison, <$WORDS x i32> zeroinitializer
+%1430 = icmp sgt <$WORDS x i32> %1429, <$MASK>
+%1431 = getelementptr float, ptr %80, i64 %81
+%1432 = mul i64 %1393, %84
+%1433 = getelementptr float, ptr %1431, i64 %1432
+%1434 = getelementptr float, ptr %1433, i64 %1417
+call void @llvm.masked.store.v${WORDS}f32.p0(<$WORDS x float> %1418, ptr %1434, i32 4, <$WORDS x i1> %1430)
+br label %1435

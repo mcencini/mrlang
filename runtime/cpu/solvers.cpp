@@ -17,6 +17,9 @@
 #include "../smooth.h"
 #include "../varpro.h"
 #include "../wavelet.h"
+#ifdef MRLANG_SINGLE
+#include "gmres.h"
+#endif
 #include "sweep.h"
 
 #include <algorithm>
@@ -1553,6 +1556,14 @@ EXPORT void mrlang_cpu_shrink(void *z, const Layout *l, double t, int threads) {
 }
 
 #ifdef MRLANG_SINGLE
+
+EXPORT int64_t mrlang_cpu_gmres(const Program *a, int64_t n, int64_t width, int64_t limit,
+                                double tol, Complex<double> *basis, Complex<double> *h,
+                                Complex<double> *coeff, GMRESProject project,
+                                GMRESStats *stats, int threads) {
+  Cpu v{threads};
+  return v.done(gmres(v, *a, n, width, limit, tol, basis, h, coeff, project, *stats));
+}
 
 namespace {
 

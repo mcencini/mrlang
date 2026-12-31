@@ -169,6 +169,9 @@ def test_indefinite_hard_constraints():
 
 
 if __name__ == "__main__":
+    from unittest.mock import patch
+
+    from mrlang import _gmres
 
     def bench(call):
         elapsed = []
@@ -179,13 +182,19 @@ if __name__ == "__main__":
         print(round(median(elapsed[1:]), 2), "ms", end=" ")
         return result
 
+    if not hasattr(_gmres.solver_library("cpu"), "mrlang_cpu_gmres"):
+        raise RuntimeError("rebuild CPU solvers to compare native GMRES")
+
     for ridge in (0.01, 1.0):
         a, b, free, h, g = _consistency(ridge)
         ref = torch.linalg.solve(h, g)
-        for method in ("lsqr", "lsmr", "gmres"):
-            x, calls, state, ok = bench(
-                lambda method=method, a=a, b=b: _solve(a, b, method)
-            )
+        for method in ("lsqr", "lsmr", "gmres_python", "gmres"):
+            if method == "gmres_python":
+                with patch.object(_gmres, "solver_library", return_value=None):
+                    result = bench(lambda a=a, b=b: _solve(a, b, "gmres"))
+            else:
+                result = bench(lambda method=method, a=a, b=b: _solve(a, b, method))
+            x, calls, state, ok = result
             z = x[free].cdouble()
             print(
                 ridge,

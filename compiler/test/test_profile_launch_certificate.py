@@ -43,16 +43,16 @@ def field(lines, base, ordinal):
 def capture(text):
     lines = function(text, "define void @mrlang_kernel(")
     (signature,) = match(r"(.*)\) \{", lines.popleft())
-    # Both the entry and its worker must have the descriptor argument types
-    # already checked by the four-lane gather fixture.
+    # Every width must have the exact same descriptor argument types.
     types = [arg.split()[0] for arg in signature.split(", ")]
     args = [f"{kind} %{i}" for i, kind in enumerate(types)]
     worker = ["i64 %0", "i64 %1"] + [f"{kind} %{i+2}" for i, kind in enumerate(types)]
+    header = "define internal void @mrlang_kernel_voxels(" + ", ".join(worker) + ") {"
     if (
         signature != ", ".join(args)
         or len(args) != 84
-        or "define internal void @mrlang_kernel_voxels(" + ", ".join(worker) + ") {"
-        not in text
+        or header != indirect.fixture("profile.ll").splitlines()[0]
+        or header not in text
     ):
         raise ValueError("unexpected entry packet")
     expect(lines, "%structArg = alloca record, align 8")
@@ -97,6 +97,12 @@ def capture(text):
 
 def extract(text):
     indirect.extract_profile(text)
+    return route(text, 4)
+
+
+def route(text, lanes):
+    if lanes not in (4, 8, 16):
+        raise ValueError("unexpected EPG vector width")
     width, shift, slots, types = capture(text)
     lines = function(text, "define internal void @mrlang_kernel..omp_par(")
     expect(lines, "ptr noalias %tid.addr, ptr noalias %zero.addr, ptr %0) #0 {")
@@ -120,6 +126,9 @@ def extract(text):
     if len(calls) != 1 or text.count("call void @mrlang_kernel_voxels(") != 1:
         raise ValueError("unexpected worker calls")
     loop = Path(__file__).with_name("profile-launch.ll.in").read_text()
+    loop = loop.replace("$SMALL", str(lanes + 1)).replace(
+        "$SHIFT", str(lanes.bit_length() - 1)
+    )
     if list(lines) != loop.replace("$WORKER", calls[0]).splitlines():
         raise ValueError("unexpected group schedule or worker call site")
     (given,) = match(r"call void @mrlang_kernel_voxels\(i64 %70, (.*)\) #0", calls[0])

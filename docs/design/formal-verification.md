@@ -1557,7 +1557,7 @@ After the guard succeeds they compare its pulse, B1, profile and
 transmit tensors to the words received through the native argument
 packer and the Python ctypes fallback. The recording callback replaces
 the numerical kernel. These tests exercise the Python path on concrete
-inputs. The LLVM proof applies to the four-lane forward wrapper only.
+inputs. The B1 read proof applies to the four-lane forward worker.
 
 This assumes a synchronous OpenMP fork, stable stack storage, a
 nonempty signal with signed i64 dimensions, a valid active interval
@@ -1569,4 +1569,103 @@ other generated wrappers. All checks run outside production code.
 ```sh
 python -m pytest -q compiler/test/test_profile_launch_certificate.py src/tests/test_epg_profile.py
 (cd verification && lake build MriVerification.ProfileLaunchProducts)
+```
+
+### CPU EPG signal writes across vector widths
+
+The [store test](../../compiler/test/test_profile_store_certificate.py)
+lowers the unprojected forward profile form at each register width in
+[`_LANES`](../../src/mrlang/_compile.py). The 4-, 8- and 16-lane
+wrappers forward the same 84 argument words and voxel count. The static
+loop uses the corresponding group size. The extractor checks the output
+row load from sample column two and the [whole write branch](../../compiler/test/profile-store.ll.in),
+including the complex interleave, row stride, full vector store and
+masked tail. It rejects extra uses of the output pointers and branches
+that enter either store directly.
+
+[ProfileStore](../../verification/MriVerification/ProfileStore.lean)
+proves the following for the three checked layouts.
+
+* `empty` checks the unsigned wrap for the runtime's empty interval.
+  `group` bounds the starting voxel of each active iteration.
+* `maskExact` shows both branches write exactly the live real and
+  imaginary components. A short tail fits the signed i32 comparison
+  after truncation and doubling.
+* `signalByte` bounds each byte within signed addressing and backing
+  storage. `launchedByte` connects this result to the forwarded signal
+  descriptor and the current iteration of the static loop.
+  `coverage` gives a group and lane for every component.
+  `exclusive` proves that two active writes to the same byte must have
+  the same row, group, lane and byte position. Distinct groups therefore
+  cannot overwrite one another's signal values.
+
+[Twelve altered layouts](../../verification/MriVerification/ProfileStoreProducts.lean)
+fail Lean acceptance and 39 further mutations fail extraction. Clang
+executes each emitted store slice for every voxel count from one through
+twice the lane count plus one. The 59 cases visit groups in reverse
+order and check the interleaved output, row padding and neighboring rows.
+
+The bounds require valid sample indices and output rows, stable storage,
+a unit inner stride, sufficient row spacing and signed byte span. The
+concurrency conclusion assumes outputs disjoint from inputs and unique
+group assignments from the [CPU runtime](../../runtime/cpu/threads.cpp).
+The tests execute stores sequentially. Runtime assignment, arbitrary
+sample-table edits, projected signals, derivative outputs and concurrent
+external writers remain outside the proof. Only verification code runs
+these checks.
+
+```sh
+python -m pytest -q compiler/test/test_profile_launch_certificate.py compiler/test/test_profile_store_certificate.py
+(cd verification && lake build MriVerification.ProfileStoreProducts)
+```
+
+### CPU EPG group assignment and atomic tickets
+
+[ProfileShares](../../verification/MriVerification/ProfileShares.lean)
+models the two assignment paths of
+[`mrlang_kmpc_for_static_init_8u`](../../runtime/cpu/threads.cpp)
+for a zero-based group loop. The contiguous shares use the quotient
+and distribute the remainder to the first threads. Their boundaries
+meet exactly and every group has a unique owner, including when some
+shares are empty.
+
+When stealing work, a ticket is the zero-based position of a fetch-add
+in one share's atomic modification order. Its step is the share size
+divided by eight and rounded up. Successful tickets cover the share
+in disjoint half-open segments, clipping the last segment to the end.
+`signal` combines this partition with the signal write proof. Two
+different share and ticket pairs cannot write the same output byte.
+
+The proof bounds the EPG loop by 2⁶⁰ groups and assumes a fixed team
+of one to 2³¹ participants. Each share starts with a fresh zero counter.
+There are at most eight useful tickets. We assume at most one failed
+fetch per participant per share, since the persistent cursor advances
+on a miss. Under the resulting limit of team size plus eight fetches
+per share, `noWrap` and `counter` show the uint64 increment and returned
+offset are exact. This relies on atomic fetch-add semantics. It does
+not prove thread progress, visibility of other data, cursor lifetime or
+that the host actually drains every available segment.
+
+The [C++ probe](../../compiler/test/profile-shares.cpp) calls the real
+static initializer with simulated participants on one OS thread.
+It compares contiguous shares, round-robin requests and a single
+participant draining all shares for 4,128 combinations of team size
+and group count, including 2⁶⁰. The [source checks](../../compiler/test/test_profile_shares.py)
+pin zero initialization, the eight-piece step, relaxed load and atomic
+reservation.
+
+A second part calls the runtime fork through a C++ thread backend.
+It starts two, four or seven participants together and records group
+visits with atomic counters. For each of six counts, including empty
+shares and a 4,099-group loop, test both a matching team and one fewer
+thread than requested. The latter must use contiguous ownership. Check
+that every group is visited once and that the previous thread-local
+cursor is restored on return. All 36 launches passed five runs each
+with GCC and Clang at `-O3`. These checks exercise simultaneous
+reservations and real microtask dispatch. They do not prove liveness
+or verify OpenMP implementations.
+
+```sh
+python -m pytest -q compiler/test/test_profile_shares.py compiler/test/test_profile_store_certificate.py
+(cd verification && lake build MriVerification.ProfileShares)
 ```

@@ -40,6 +40,7 @@ class _Spec(NamedTuple):
     routes: tuple[tuple[int, int, int], ...]
     factor_offsets: tuple[tuple[tuple[int, ...], ...], ...]
     strides: tuple[int, ...]
+    response: str | None = None
 
 
 def _offset(d):
@@ -66,6 +67,7 @@ def stencil(
     strides: Sequence[int] | None = None,
     input_spatial: Sequence[int] | None = None,
     adjoint: bool = False,
+    response: str | None = None,
 ) -> torch.Tensor:
     """Sum weights[t,p] * field[p + offsets[t]], or apply the field adjoint.
 
@@ -84,6 +86,9 @@ def stencil(
     With positive spatial strides, sample at strides*p + offset.
     Sitewise weights use the decimated grid. The decimated adjoint
     needs the original input_spatial extents without channels.
+    response="pseudo_huber" applies sqrt(1 + abs(u)**2) - 1 to each
+    output sum u. "influence" gives its gradient in the real pairing.
+    Use automatic differentiation for the resulting nonlinear map.
     Uses a prebuilt CPU bundle or the CPU compiler with MRLANG_JIT=1.
     """
     for x in (field, weights):
@@ -96,6 +101,13 @@ def stencil(
         _REAL.get(field.dtype, field.dtype),
     ):
         raise TypeError("use real or complex f32/f64 and matching or real weights")
+    if response is not None:
+        if response not in ("pseudo_huber", "influence"):
+            raise ValueError("use pseudo_huber or influence for a stencil response")
+        if adjoint:
+            raise ValueError(
+                "a nonlinear stencil needs a linearization for its adjoint"
+            )
     shifts = tuple(tuple(_offset(d) for d in row) for row in offsets)
     spatial = tuple(field.shape)
     incoming = outgoing = ()
@@ -174,6 +186,7 @@ def stencil(
         mapping,
         tuple(blocks),
         steps if any(s != 1 for s in steps) else (),
+        response,
     )
     slots = (None, weights, field) if adjoint else (field, weights, None)
     slots = (*slots, *fields)
@@ -208,7 +221,38 @@ def _nested(spec, slots):
     return value if tangent is None else fw.make_dual(value, tangent)
 
 
+def _response_action(spec, slots, d, *, transpose):
+    # Recompute the sum inside the slope kernel to avoid saving an extra
+    # grid in the forward pass. Complex pullbacks use the real pairing.
+    if spec.response == "pseudo_huber":
+        slope = _Apply.apply(spec._replace(response="influence"), *slots)
+        if slope.is_complex() and not transpose:
+            return (slope.conj() * d).real
+        return slope * d
+    if spec.response == "influence" and spec.dtype not in _REAL:
+        return _Apply.apply(spec._replace(response="curvature"), *slots) * d
+    u = _Apply.apply(spec._replace(response=None), *slots)
+    if u.is_complex():
+        # The influence Jacobian is symmetric. Write it as h^-3 I plus
+        # an outer product along i*u to avoid radial cancellation.
+        # The arbitrary common scale cancels, including in derivatives.
+        scale = torch.maximum(u.real.abs(), u.imag.abs()).clamp_min(1).detach()
+        r, a, b = scale.reciprocal(), u.real / scale, u.imag / scale
+        root = (r.square() + a.square() + b.square()).sqrt()
+        inv = r / root
+        unit = torch.complex(a / root, b / root)
+        return inv * (inv.square() * d + 1j * unit * (unit.conj() * d).imag)
+    # Third scalar derivative of the real penalty.
+    inv = torch.hypot(u, torch.ones_like(u)).reciprocal()
+    return (-3 * (u * inv) * inv.pow(4)) * d
+
+
 def _tangent(spec, slots, tangents):
+    if spec.response is not None:
+        direction = _tangent(spec._replace(response=None), slots, tangents)
+        if direction is None:
+            return None
+        return _response_action(spec, slots, direction, transpose=False)
     result = None
     for i, d in enumerate(tangents):
         if d is not None:
@@ -221,6 +265,82 @@ def _tangent(spec, slots, tangents):
 
 def _type(shape, dtype):
     return "tensor<" + "".join(f"{n}x" for n in shape) + _ELEMENT[dtype] + ">"
+
+
+def _response_dtype(spec):
+    if spec.response == "pseudo_huber":
+        return _REAL.get(spec.dtype, spec.dtype)
+    return spec.dtype
+
+
+def _response(spec, grid, output):
+    """Emit a pointwise consumer of the completed sum for Linalg fusion."""
+    elem = _ELEMENT[_REAL.get(spec.dtype, spec.dtype)]
+    kind = _ELEMENT[spec.dtype]
+    result = _ELEMENT[_response_dtype(spec)]
+    rank = len(spec.output_shape)
+    dims = ", ".join(f"d{i}" for i in range(rank))
+    identity = f"affine_map<({dims}) -> ({dims})>"
+    loops = ", ".join(['"parallel"'] * rank)
+    # Scale the hypotenuse before squaring. Rationalize h - 1 as
+    # sum_i u_i * (u_i / (h + 1)) to preserve small differences.
+    lines = [
+        f"  %init = tensor.empty() : {output}",
+        f"  %value = linalg.generic {{indexing_maps = [{identity}, {identity}], "
+        f"iterator_types = [{loops}]}} ins(%y : {grid}) outs(%init : {output}) {{",
+        f"  ^bb0(%u: {kind}, %unused: {result}):",
+        f"    %one = arith.constant 1.0 : {elem}",
+    ]
+    parts = ("re", "im") if spec.dtype in _REAL else ("u",)
+    scale = "%one"
+    for p in parts:
+        if p != "u":
+            lines.append(f"    %{p} = complex.{p} %u : {kind}")
+        lines += [
+            f"    %abs_{p} = math.absf %{p} : {elem}",
+            f"    %large_{p} = arith.cmpf ogt, %abs_{p}, {scale} : {elem}",
+            f"    %scale_{p} = arith.select %large_{p}, %abs_{p}, {scale} : {elem}",
+        ]
+        scale = f"%scale_{p}"
+    lines += [
+        f"    %r = arith.divf %one, {scale} : {elem}",
+        f"    %rr = arith.mulf %r, %r : {elem}",
+    ]
+    total = "%rr"
+    for p in parts:
+        lines += [
+            f"    %v_{p} = arith.divf %{p}, {scale} : {elem}",
+            f"    %sq_{p} = arith.mulf %v_{p}, %v_{p} : {elem}",
+            f"    %q_{p} = arith.addf {total}, %sq_{p} : {elem}",
+        ]
+        total = f"%q_{p}"
+    lines.append(f"    %root = math.sqrt {total} : {elem}")
+    value = "%result"
+    if spec.response == "pseudo_huber":
+        lines.append(f"    %den = arith.addf %root, %r : {elem}")
+        for p in parts:
+            lines += [
+                f"    %ratio_{p} = arith.divf %v_{p}, %den : {elem}",
+                f"    %term_{p} = arith.mulf %{p}, %ratio_{p} : {elem}",
+            ]
+        if len(parts) == 1:
+            value = "%term_u"
+        else:
+            lines.append(f"    %result = arith.addf %term_re, %term_im : {elem}")
+    elif spec.response == "influence":
+        for p in parts:
+            lines.append(f"    %out_{p} = arith.divf %v_{p}, %root : {elem}")
+        if len(parts) == 1:
+            value = "%out_u"
+        else:
+            lines.append(f"    %result = complex.create %out_re, %out_im : {kind}")
+    else:
+        lines += [
+            f"    %inv = arith.divf %r, %root : {elem}",
+            f"    %square = arith.mulf %inv, %inv : {elem}",
+            f"    %result = arith.mulf %square, %inv : {elem}",
+        ]
+    return [*lines, f"    linalg.yield {value} : {result}", f"  }} -> {output}"]
 
 
 @functools.lru_cache(maxsize=256)
@@ -252,6 +372,10 @@ def _form(spec, missing):
     op = f"!mri.linop<{domain} -> {grid}>"
     before, after = (domain, grid) if missing == 2 else (grid, domain)
     tin, given, out = (t.replace("tensor", "memref") for t in (before, fixed, after))
+    output = after
+    if spec.response is not None:
+        output = _type(spec.output_shape, _response_dtype(spec))
+        out = output.replace("tensor", "memref")
     operand = factor = attr = ""
     if extra:
         memref = field.replace("tensor", "memref")
@@ -280,10 +404,16 @@ def _form(spec, missing):
     if missing != 2:
         lines.append(f"  %h = mri.adjoint %s : {op}")
         name = "%h"
+    lines.append(
+        f"  %y = mri.apply {name}, %x : !mri.linop<{before} -> {after}>, {before}"
+    )
+    result = "%y"
+    if spec.response is not None:
+        lines.extend(_response(spec, grid, output))
+        result = "%value"
     lines += [
-        f"  %y = mri.apply {name}, %x : !mri.linop<{before} -> {after}>, {before}",
-        "  bufferization.materialize_in_destination %y in restrict writable "
-        f"%out : ({after}, {out}) -> ()",
+        f"  bufferization.materialize_in_destination {result} in restrict writable "
+        f"%out : ({output}, {out}) -> ()",
         "  return",
         "}",
         "",
@@ -322,15 +452,19 @@ def build_stencils(directory):
         _bundle.reset(token)
     if not specs:
         raise ValueError("no CPU stencils observed")
-    forms = sorted(
-        {
-            (_form(spec, slot), False)
-            for spec in specs
-            for slot in range(3 + len(spec.factor_offsets))
-        }
-    )
+    forms = set()
+    for spec in specs:
+        base = spec._replace(response=None)
+        for slot in range(3 + len(spec.factor_offsets)):
+            forms.add((_form(base, slot), False))
+        if spec.response is not None:
+            responses = {spec.response, "influence"}
+            if spec.dtype not in _REAL:
+                responses.add("curvature")
+            for response in responses:
+                forms.add((_form(spec._replace(response=response), 2), False))
     path.parent.mkdir(parents=True, exist_ok=False)
-    _compile.build_library(forms, "cpu", path, levels=(_runtime.cpu_level(),))
+    _compile.build_library(sorted(forms), "cpu", path, levels=(_runtime.cpu_level(),))
 
 
 @contextlib.contextmanager
@@ -373,7 +507,7 @@ def _kernel(spec, missing):
 
 
 class _Apply(torch.autograd.Function):
-    """Fill one missing slot of the real multilinear pairing with y."""
+    """Fill a missing multilinear slot, optionally transforming the forward sum."""
 
     @staticmethod
     def forward(spec, x, w, y, *factor):
@@ -399,6 +533,8 @@ class _Apply(torch.autograd.Function):
             if w is None
             else (spec.output_shape if y is None else spec.shape, spec.dtype)
         )
+        if spec.response is not None:
+            dtype = _response_dtype(spec)
         out = torch.empty(shape, dtype=dtype, device="cpu")
         call(fn, *args, out, kind="cpu")
         return out
@@ -415,14 +551,18 @@ class _Apply(torch.autograd.Function):
     def backward(ctx, grad):
         if grad is None:
             return (None,) * len(ctx.needs_input_grad)
+        spec = ctx.spec
         slots = list(ctx.saved_tensors)
+        if spec.response is not None:
+            grad = _response_action(spec, slots, grad, transpose=True)
+            spec = spec._replace(response=None)
         slots[ctx.missing] = grad
         result = [None] * len(ctx.needs_input_grad)
         for i, needed in enumerate(ctx.needs_input_grad[1:]):
             if needed:
                 args = slots.copy()
                 args[i] = None
-                result[i + 1] = _Apply.apply(ctx.spec, *args)
+                result[i + 1] = _Apply.apply(spec, *args)
         return tuple(result)
 
     @staticmethod

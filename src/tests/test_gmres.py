@@ -85,3 +85,90 @@ def test_refusals():
         mr.gmres(mr.Diagonal(b * torch.inf), b, restart=3, iters=30)
     with pytest.raises(TypeError):
         mr.gmres(a, b, restart=3, iters=30, precond="auto")
+
+
+def _native_cpu():
+    if not hasattr(_gmres.solver_library("cpu"), "mrlang_cpu_gmres"):
+        pytest.skip("requires a CPU solver library with native GMRES")
+
+
+@pytest.mark.parametrize("restart,iters", [(3, 4), (5, 40), (128, 20)])
+def test_bound_program_and_old_library(monkeypatch, restart, iters):
+    _native_cpu()
+    a, _, b = _matrix()
+    # The operator ABI expects contiguous, physical complex64 entries.
+    b = torch.stack((b, b), dim=1)[:, 1].conj()
+    saved = b.clone()
+    opts = dict(restart=restart, iters=iters, tol=1e-6)
+    programs = []
+    program = _gmres._native.Program
+
+    def bind(op, pool):
+        programs.append(op)
+        return program(op, pool)
+
+    monkeypatch.setattr(_gmres._native, "Program", bind)
+    native = mr.gmres(a, b, **opts)
+    assert programs == [a]
+    monkeypatch.setattr(_gmres, "solver_library", lambda kind: object())
+    previous = mr.gmres(a, b, **opts)
+    assert programs == [a]
+    torch.testing.assert_close(b, saved)
+    torch.testing.assert_close(native.x, previous.x, atol=2e-6, rtol=2e-6)
+    assert native[1:7] == previous[1:7]
+    assert native.forward_calls == previous.forward_calls
+    assert native.state_bytes == previous.state_bytes
+    true = (b.cdouble() - a(native.x).cdouble()).norm()
+    assert native.residual == pytest.approx(float(true), abs=1e-10)
+    assert native.converged == (true <= opts["tol"] * b.cdouble().norm())
+
+
+def test_native_projected_failure_propagates(monkeypatch):
+    _native_cpu()
+    a, _, b = _matrix()
+
+    def failed(*args):
+        raise RuntimeError("small SVD failed")
+
+    monkeypatch.setattr(_gmres, "_project", failed)
+    with pytest.raises(RuntimeError, match="small SVD failed"):
+        mr.gmres(a, b, restart=5, iters=10)
+
+
+def test_native_rebinds_after_weight_update_and_checks_small_load(monkeypatch):
+    _native_cpu()
+    weights = torch.tensor([1.0, 2.0, 3.0, 4.0])
+    a = mr.Diagonal(weights)
+    b = torch.tensor([1j, 2, -1, 2j], dtype=torch.complex64) * 1e-30
+
+    def forbidden(*args):
+        pytest.fail("unexpected Python fallback")
+
+    monkeypatch.setattr(_gmres, "_python", forbidden)
+    for _ in range(2):
+        result = mr.gmres(a, b, restart=4, iters=20, tol=1e-6)
+        assert result.converged and result.initial_residual > 0
+        assert result.forward_calls > 0
+        torch.testing.assert_close(result.x, b / weights, rtol=1e-6, atol=0.0)
+        weights.add_(0.25)
+
+
+def test_native_invariant_space_requires_real_readback(monkeypatch):
+    _native_cpu()
+    # Simulate a bad projected solve at exact Arnoldi breakdown. A solver
+    # relying only on the last subdiagonal would report success.
+    monkeypatch.setattr(_gmres, "_project", lambda h, steps, beta: h.new_zeros(steps))
+    a = mr.Diagonal(torch.ones(2))
+    b = torch.tensor([1, 0], dtype=torch.complex64)
+    r = mr.gmres(a, b, restart=2, iters=4)
+    assert r.breakdown and not r.converged and r.status == "breakdown"
+    assert r.residual == 1 and r.forward_calls == 2
+
+
+def test_forward_derivative_refused_before_binding(monkeypatch):
+    a, _, b = _matrix()
+    monkeypatch.setattr(_gmres, "_run", lambda *args: pytest.fail("entered solver"))
+    with torch.autograd.forward_ad.dual_level():
+        active = torch.autograd.forward_ad.make_dual(b, torch.ones_like(b))
+        with pytest.raises(ValueError, match="fixed"):
+            mr.gmres(a, active, restart=4, iters=20)

@@ -61,7 +61,7 @@ trainable tensors, preconditioning, transforms or implicit gradients.
 Use the ordinary complex Euclidean pairing. The loop starts from zero
 and never forms a normal. The caller specifies a total Arnoldi step cap
 and restart interval from 1 through 128. Matrix-free products use existing
-MRLang operator plans. A Python loop builds a complex128 Arnoldi basis
+MRLang operator plans. The CPU loop builds a complex128 Arnoldi basis
 by twice-applied classical Gram-Schmidt. LAPACK via
 `torch.linalg.lstsq(driver="gelsd")` solves the small Hessenberg
 least-squares problem at each cycle end. The implementation follows
@@ -88,6 +88,32 @@ It does not measure total process memory. No automatic shortening or
 method fallback. The mixed-precision operator and basis can stagnate at
 tight tolerance. See `gmres` for an orthogonality stress, a short final
 cycle, successful and unsuccessful breakdown, direct solutions and limits.
+
+### CPU execution
+
+The solver library binds a single forward program to the fixed operator
+and a private buffer pool on each call. Every cycle uses that program
+for the Arnoldi directions and for the residual on the rounded iterate.
+Operator changes between calls are observed when binding the next solve.
+The native loop in `runtime/cpu/gmres.h` owns the restart and iteration
+counters, complex orthogonalization, updates and convergence tests.
+The caller supplies all arrays. One spare basis row doubles as the
+residual and product vector. Short projection coefficients also hold the
+solution of the small projected system.
+
+Each cycle calls back once to the same PyTorch LAPACK routine used in
+the original loop. A bound operator may itself have host steps. Neither
+a failed product nor a failed small solve silently retries in Python.
+When the CPU library lacks the GMRES entry point, the original PyTorch
+loop handles the entire solve. Both paths use the same restart cap,
+workspace model and equation test. Reduction order can differ, so a
+numerical agreement test allows rounding differences. A zero load uses
+no program or basis.
+
+The single-precision CPU `solvers` module includes the header directly.
+`tools/build_modules.py` recompiles this translation unit when building
+the module, and the wheel packages the existing module. No dedicated
+kernel or new library is needed.
 
 ## Nonsymmetric coil consistency
 
@@ -117,24 +143,33 @@ target of 1e-5. Native LSQR/LSMR check their relative **normal**
 residual at 2e-6 every step. GMRES checks its equation at 1e-5 every
 eight steps. The cap is 300. Products include readbacks and both
 directions. The independent solution error is relative to the direct
-solution. The table shows median elapsed milliseconds for five warm calls
-after one excluded call on a shared CPU, including solver setup and
-excluding common calibration, operator construction and dense references.
+solution. Each timing is the median of three process medians, in
+milliseconds. Each process took five warm calls after one excluded call,
+including solver setup and excluding common calibration, operator
+construction and dense references. The CPU solver library used GCC 14.2
+with -O3 and x86-64-v4. The Python GMRES row forces the older loop with
+the same operator libraries.
 
 | Ridge | Method | Products | Modeled state bytes | Equation residual | Solution error | ms |
 |---|---|---:|---:|---:|---:|---:|
-| 0.01 | LSQR | 573 | 24,576 | 7.01e-6 | 4.45e-5 | 22.39 |
-| 0.01 | LSMR | 565 | 28,672 | 9.67e-6 | 5.96e-5 | 40.37 |
-| 0.01 | GMRES(8) | 45 | 169,024 | 7.84e-6 | 3.86e-5 | 38.47 |
-| 1 | LSQR | 105 | 24,576 | 2.50e-6 | 3.62e-6 | 6.32 |
-| 1 | LSMR | 105 | 28,672 | 2.71e-6 | 4.40e-6 | 4.20 |
-| 1 | GMRES(8) | 18 | 169,024 | 1.24e-6 | 1.25e-6 | 11.70 |
+| 0.01 | LSQR | 573 | 24,576 | 7.01e-6 | 4.45e-5 | 15.62 |
+| 0.01 | LSMR | 565 | 28,672 | 9.67e-6 | 5.96e-5 | 16.75 |
+| 0.01 | Python GMRES(8) | 45 | 169,024 | 7.84e-6 | 3.86e-5 | 11.09 |
+| 0.01 | Native GMRES(8) | 45 | 169,024 | 7.84e-6 | 3.86e-5 | 2.57 |
+| 1 | LSQR | 105 | 24,576 | 2.50e-6 | 3.62e-6 | 3.57 |
+| 1 | LSMR | 105 | 28,672 | 2.71e-6 | 4.40e-6 | 2.57 |
+| 1 | Python GMRES(8) | 18 | 169,024 | 1.24e-6 | 1.25e-6 | 3.33 |
+| 1 | Native GMRES(8) | 18 | 169,024 | 1.24e-6 | 1.25e-6 | 1.46 |
 
-GMRES earned an explicit option for an equation requiring fewer forward
-products and no adjoint applications. Native least squares stayed faster
-at these small sizes in the best elapsed comparison and used much less
-workspace. Timings on a shared machine vary. There is no case here for
-automatic selection on latency grounds alone.
+In the [earlier comparison with the Python loop](https://github.com/mcencini/mrlang/blob/cb67d976/docs/design/square-mri-solvers.md#nonsymmetric-coil-consistency),
+least squares won the best elapsed comparison on each example.
+Native GMRES was faster on both examples in this run and used more workspace than
+LSQR or LSMR. At ridge 0.01 the native and Python GMRES process medians
+ranged from 2.19 to 3.76 ms and from 10.14 to 12.02 ms respectively.
+The host was shared. Other cgroup work averaged 0.06 to 0.67 CPUs
+per process run with 0, 4 and 2 throttled periods. One ridge 1 LSMR
+median reached 35.22 ms. These measurements do not establish a general
+speedup or justify an automatic policy change.
 
 ## Indefinite hard constraints
 
@@ -156,10 +191,10 @@ zero-start CG there and recover `p = -M F W x`. Check the full residual
 including feasibility and compare both fields to the dense solution.
 This reduction requires the given hard Fourier constraint and positive W.
 
-The projected MRLang CG solve including recovery took 3.92 ms with
+The projected MRLang CG solve including recovery took 0.79 ms with
 relative KKT residual 9.00e-8. SciPy MINRES applied to the real and
 imaginary parts of the full complex Hermitian problem took 50 products,
-57.41 ms and reached 1.08e-7. The respective internal tolerances were
+11.79 ms and reached 1.08e-7. The respective internal tolerances were
 1e-6 and 1e-8 with a 300-step cap. Both met the same 1e-5 independent
 target. Precision and implementation differ. This example supports
 retaining explicit reduction and CG. Defer a new MINRES implementation
@@ -170,8 +205,9 @@ A changing inner inverse would need a flexible method with columns
 `z_j = B_j v_j` and a correction `sum_j y_j z_j`. Applying the latest
 inverse to the basis combination can give a wrong answer even when
 each inverse is positive diagonal. Neither measured problem requires
-that extra basis. Defer FGMRES pending a measured use case. No native
-GMRES loop, device, AOT or derivative claims are made here.
+that extra basis. Defer FGMRES pending a measured use case.
+The projected solver still calls PyTorch.
+No GPU execution, standalone AOT or derivative claims are made here.
 
 ### Reproduce
 
@@ -183,5 +219,6 @@ export PYTHONPATH=$PWD:$PWD/src:$PWD/src/tests
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 export CUDA_VISIBLE_DEVICES='' MRLANG_WISDOM=0
 python -m pytest -q src/tests/test_{gmres,square_mri}.py
-python src/tests/test_square_mri.py
+# Choose an available core. The reported timings used core 4.
+for run in 1 2 3; do taskset -c 4 python src/tests/test_square_mri.py; done
 ```
