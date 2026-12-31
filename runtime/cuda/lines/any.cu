@@ -1,6 +1,7 @@
 /* Any product as passes (any.cuh): the entries, and what a processor does with a run. */
 #include "any.cuh"
 #include "pair.cuh"
+#include "called.cuh"
 #include "expand.cuh"
 #include "finished.cuh"
 #include "registers.cuh"
@@ -1673,6 +1674,9 @@ static int64_t threads_of(void) { return 1; }
 #endif
 
 #ifdef MRLANG_LINES_LIBRARY
+/* Rows of weights that are asked for before they are read. */
+#define MRLANG_ROWS_AHEAD 4
+
 /* A transform along an axis of an array that a cache holds, where the values lie: no line is
  * gathered, and all of them are one call.  `rows` times P rows. */
 template <int AX>
@@ -1681,22 +1685,17 @@ static bool where_it_lies(const AnyLine<AX>& op, const Geom& m, unsigned P, size
 	const Side &in = op.in, &out = op.out;
 	const unsigned na = (0 == AX) ? P : (unsigned)rows, nb = (0 == AX) ? (unsigned)rows : P;
 	const int64_t shape[3] = { (int64_t)na, (int64_t)nb, (int64_t)m.nx }, strides[3] = { (int64_t)((size_t)out.e1 * out.e2), (int64_t)out.e2, 1 };
-	const auto sign = [&](cplx* row, unsigned j, float by) {
-
-		by = (m.centred && (0 != (j & 1))) ? -by : by;
-
-		if (1.f != by)
-			for (size_t c = 0; c < m.nx; c++)
-				row[c] = cscale(row[c], by);
-	};
+	const auto sign = [&](unsigned a, unsigned b) { return (m.centred && (0 != (((0 == AX) ? a : b) & 1))) ? -1.f : 1.f; };
 
 	for (unsigned a = 0; a < na; a++)
 		for (unsigned b = 0; b < nb; b++) {
 
-			cplx* const row = out.p + out.at(a, b, 0);
+			/* Maps come from far behind this cache, and a processor reads no further ahead than
+			 * to the end of a page. */
+			if (const unsigned then = a * nb + b + MRLANG_ROWS_AHEAD; then < na * nb)
+				ask(in.w, 0, then / nb, then % nb, 0, m.nx);
 
-			weigh(in.w, 0, a, b, 0, in.p + in.at(a, b, 0), row, m.nx);
-			sign(row, (0 == AX) ? a : b, 1.f);
+			weigh(in.w, 0, a, b, 0, in.p + in.at(a, b, 0), out.p + out.at(a, b, 0), m.nx, sign(a, b));
 		}
 
 	mrlang_cpu_fft_strided_f32(out.p, 3, shape, strides, (0 == AX) ? 1 : 2, forward ? 1 : 0, 1., 1);
@@ -1706,8 +1705,7 @@ static bool where_it_lies(const AnyLine<AX>& op, const Geom& m, unsigned P, size
 
 			cplx* const row = out.p + out.at(a, b, 0);
 
-			weigh(out.w, 0, a, b, 0, row, m.nx);
-			sign(row, (0 == AX) ? a : b, op.scale.x);
+			weigh(out.w, 0, a, b, 0, row, row, m.nx, sign(a, b) * op.scale.x);
 		}
 
 	return true;
@@ -2325,6 +2323,73 @@ struct Any {
 		return ((op->matrices < 1) || told(given, &op->there.p)) && ((op->matrices < 2) || told(given, &op->back.p));
 	}
 
+	/* Entries that a pass of samples off the grid holds beside the arrays of the plan. */
+	int64_t called_with(void) const
+	{
+		int64_t most = 0;
+
+		for (const compose::Part& part : plan.parts)
+			for (const compose::Pass& p : part.passes)
+				most = std::max(most, (compose::Pass::CALL == p.kind) ? held_by_call(p) : 0);
+
+		return most;
+	}
+
+	/* Samples that a function reads or spreads, for one place of the axes in front of its grid
+	 * after the other. */
+	bool called(const compose::Pass& p, const compose::Part& part, const cplx* src, cplx* dst, bool adds, cplx* work) const
+	{
+		for (int d = 0; d < p.table.begin; d++)
+			if (p.in[d] > 1) {
+
+				bool ok = true;
+
+				for (int64_t k = 0; ok && (k < p.in[d]); k++) {
+
+					compose::Strip one;
+
+					one.whole = true;
+					one.of[(size_t)d] = p.in[d];
+					one.lo[(size_t)d] = k;
+					one.n[(size_t)d] = 1;
+					ok = called(compose::cut(p, one), part, src, dst, adds, work);
+				}
+
+				return ok;
+			}
+
+		Side side[2];
+#ifdef MRLANG_LINES_LIBRARY
+		std::unique_ptr<Lent> held;
+		const auto room = [&](size_t n) { return (held = std::make_unique<Lent>(n))->p; };
+#else
+		const auto room = [](size_t n) { return (cplx*)scratch(1, sizeof(cplx) * n); };
+#endif
+
+		return sides(p, part, src, dst, adds, work, {}, side) && call(p, side, [&](const Side& in, const Side& out, const compose::Triple& n, bool whole) {
+
+			compose::Pass one;
+			const Side ends[2] = { in, out };
+			Across op{};
+			const size_t places[3] = { (size_t)n[0], (size_t)n[1], (size_t)n[2] };
+
+			one.in = one.out = n;
+			one.length = n[2];
+
+			if (whole)
+				std::copy(p.scale, p.scale + 2, one.scale);
+
+			if (!across(one, ends, &op))
+				return false;
+
+			const AnyEach all{ in, out, op, Divisor((unsigned)n[1]), Divisor((unsigned)n[2]) };
+#ifdef MRLANG_LINES_LIBRARY
+			return each(all, places);
+#else
+			return each(all, all, { 1, 1 }, places);
+#endif
+		}, room);
+	}
 	/* Zeros in the images that a launch of `items` begins: that of the first unless it adds to
 	 * it, those of the others, `out.image` further each, unless they add.  A launch may end one
 	 * image and begin the next. */
@@ -2693,6 +2758,19 @@ struct Any {
 		const compose::Pass mine = strip.any() ? compose::cut(part.passes[which], strip) : compose::Pass{};
 		const compose::Pass& p = strip.any() ? mine : part.passes[which];
 		const int64_t held = strip.held(plan.work);
+		if (compose::Pass::CALL == p.kind) {
+
+			bool ok = !strip.any();
+
+			for (int64_t i = 0; ok && (i < given.items * given.times); i++) {
+
+				const compose::Part& one = plan.parts[(size_t)(given.first + i)];
+
+				ok = called(one.passes[which], one, src, dst, adds, work + i * held);
+			}
+
+			return ok;
+		}
 		const bool blended = !p.matrices.empty() && (nullptr != p.matrices[0].blend.data);
 		cudaStream_t s = stream();
 		Side side[2];
@@ -5281,6 +5359,12 @@ struct Any {
 #ifdef MRLANG_LINES_LIBRARY
 		return {};
 #else
+		/* How long samples off the grid take is not known here: it is not said to be nothing. */
+		for (const compose::Part& part : plan.parts)
+			for (const compose::Pass& p : part.passes)
+				if (compose::Pass::CALL == p.kind)
+					return {};
+
 		mrlang::score::Room room;
 		int device = 0, bytes = 0;
 
@@ -5397,6 +5481,7 @@ static compose::Limits limits_of(void)
 	compose::Limits all = { MRLANG_ANY_MOST, MRLANG_LISTED, takes_length, takes_group, cut, !MRLANG_ANY_TABLES, !MRLANG_ANY_TABLES, MRLANG_ANY_TABLES, MRLANG_ANY_TABLES, true };
 
 	all.groups = all.listed = all.halves = all.orders = MRLANG_ANY_TABLES;
+	all.calls = true;
 	all.firsts = !MRLANG_ANY_TABLES;	/* asked for at every value, they cost all kernels of a card registers */
 	return all;
 }
@@ -5405,7 +5490,7 @@ static void said(const Any& any, int64_t* found)
 {
 	found[0] = (int64_t)any.plan.parts.size();
 	found[1] = (int64_t)compose::detail::passes_of(any.plan);
-	found[2] = any.takes();
+	found[2] = any.takes() + any.called_with();
 	found[3] = 0;
 	found[4] = compose::moved(any.plan);
 

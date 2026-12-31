@@ -92,7 +92,7 @@ def test_what_the_plan_says_a_line_kernel_holds():
     # On the CPU, where its kernel is among those built, the same: a volume,
     # and the planes the threads are at.  Under a budget that this meets the
     # coils go into one call.
-    from mrlang import _runtime
+    from mrlang import _composed, _runtime
 
     if _runtime.cpu_lines() is None:
         return
@@ -100,6 +100,7 @@ def test_what_the_plan_says_a_line_kernel_holds():
     first = 8 * rank * 2 * n * n * n
     planes = 8 * rank * (2 * n) ** 2 * torch.get_num_threads()
     x = torch.randn(N.ishape, dtype=torch.complex64, generator=g)
+    _composed.force(N, cpu, _composed.PARTS)
     want, before = N(x), dict(_runtime.LINE_CALLS)
     with mr.memory(budget=first + planes):
         choice = _stream.choose(split, cpu)

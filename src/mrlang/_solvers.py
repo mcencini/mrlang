@@ -548,6 +548,30 @@ def _in_pairs(normal, b, x0, priors, balance, auto: bool, device):
     return N, pairs.join(b.real).view(N.ishape), start, image
 
 
+def _turned_real(normal, b, x0, priors, how: dict, device):
+    """``admm`` for an image that is known to be real, with the axes in the order that
+    the planes of its kernel lie in on a card, which other solves take as well; the
+    pairs are those along the last axis of that order.  None where it does not turn."""
+    if (
+        device.type not in PAIRED
+        or b.device != device
+        or _halved(normal, device) is None
+    ):
+        return None
+    given = x0[0] if isinstance(x0, list) else x0
+    with _layout.Lending(priors, [b, given], None) as lend:
+        products = how["iters"] * _inner(how["cg_iters"], None, 0.0, None)["iters"]
+        laid = _layout.plan(normal, priors, b, device, products, lend=lend)
+        if laid is None:
+            return None
+        order, moved = laid
+        start = None if given is None else order.there(given)
+        if isinstance(x0, list):  # ours to use up
+            x0.clear()
+            start = [start]
+        return order.back(admm(order.normal, order.there(b), moved, x0=start, **how))
+
+
 def _complex_of(pairs: Pairs, x: torch.Tensor, like: torch.Tensor) -> torch.Tensor:
     """The image in the pairs ``x``, complex as ``like``."""
     out = torch.zeros_like(like, memory_format=torch.contiguous_format)
@@ -1548,7 +1572,9 @@ def admm(
         how |= dict(cg_drop=cg_drop, alpha=alpha, hogwild=hogwild)
         one, count, start = _places.first(stack, b, x0)
         parts = None
-        if not precond:
+        if (
+            not precond and getattr(normal, "_around", None) is None
+        ):  # not turned for this
             times = count * iters * solve["iters"]
             at = _where(b) if device == b.device else device
             held = 4 + 2 * len(priors)
@@ -1580,6 +1606,11 @@ def admm(
             return _places.each(alone, priors, stack, start).view(b.shape)
     split = None
     if not (recording or balance.wanted or monitor or precond is not None):
+        given = how | {"rho": rhos, "precond": given_precond}
+        held = auto and _precond.held(normal, b)
+        turned = None if held else _turned_real(normal, b, x0, priors, given, device)
+        if turned is not None:
+            return turned
         real = _in_pairs(normal, b, x0, priors, balance, auto, device)
         if real is not None:
             normal, b, x0, split = real
