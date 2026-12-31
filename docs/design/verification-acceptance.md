@@ -66,7 +66,9 @@ assumptions. [Static and stolen assignments](formal-verification.md#cpu-epg-grou
 have checked ticket arithmetic and a concurrent runtime probe.
 [Projected forward profile writes](formal-verification.md#projected-cpu-epg-profile-writes)
 have checked coefficient rows, factor and scratch bounds. Empty CPU
-bases return before dispatch. Derivative outputs, alternate workers,
+bases return before dispatch. The [T1/T2 Jacobian writes](formal-verification.md#cpu-epg-jacobian-writes-for-t1-and-t2)
+use checked host descriptors and six LLVM worker certificates. Other
+derivative sets, accumulation loops, alternate workers,
 general host marshalling, runtime
 progress, untracked writes, conflicting
 accesses, upstream arithmetic and machine code remain open.
@@ -76,7 +78,7 @@ From the repository root with `build/compiler/mrlang-opt`, LLVM 18's
 toolchain and the [pinned Lean environment](formal-verification.md#reproducing-proof-checks), run
 
 ```sh
-python -m pytest -q compiler/test/test_{formal_subspace_gram,parallel_certificate,lowered_certificate,translated_certificate,optimized_certificate,vector_certificate,masked_certificate,indirect_certificate,native_profile_certificate,profile_guard_certificate,profile_flow_certificate,profile_launch_certificate,profile_store_certificate,profile_projection_certificate,profile_shares,precision_types}.py
+python -m pytest -q compiler/test/test_{formal_subspace_gram,parallel_certificate,lowered_certificate,translated_certificate,optimized_certificate,vector_certificate,masked_certificate,indirect_certificate,native_profile_certificate,profile_guard_certificate,profile_flow_certificate,profile_launch_certificate,profile_store_certificate,profile_projection_certificate,profile_derivative_certificate,profile_shares,precision_types}.py
 python -m pytest -q compiler/test/test_{solver_liveness,scratch_sizes,cpu_reduction_numerics,packed_map_numerics}.py
 (cd verification && lake build MriVerification.LoweredProducts MriVerification.TranslatedProducts MriVerification.OptimizedProducts MriVerification.VectorProducts MriVerification.MaskedProducts MriVerification.IndirectProducts MriVerification.NativeProfileProducts MriVerification.ProfileGuardProducts MriVerification.ProfileConversion MriVerification.ProfileFlowProducts MriVerification.ProfileLaunchProducts MriVerification.ProfileStoreProducts MriVerification.ProfileShares MriVerification.ProfileProjectionProducts)
 ```

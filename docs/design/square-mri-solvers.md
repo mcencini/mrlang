@@ -55,11 +55,11 @@ if not r.converged:
     raise RuntimeError((r.status, r.residual))
 ```
 
-The operator must map a space to itself and pass the fixed CPU
-`least_squares` checks. Supply complex64 data. No arbitrary callbacks,
-trainable operators, preconditioning or torch.func transforms. The default
-requires fixed data. See the [opt-in derivative contract](#converged-right-hand-side-derivatives)
-for active right-hand sides.
+Supply a square operator and complex64 CPU data. The default requires
+fixed inputs satisfying the `least_squares` checks. Opt in to derivatives
+for [right-hand sides](#converged-right-hand-side-derivatives) and
+[trainable gains and mixing](#trainable-gains-and-mixing). Arbitrary
+callbacks, preconditioning and external torch.func transforms are unsupported.
 Use the ordinary complex Euclidean pairing. The loop starts from zero
 and never forms a normal. The caller specifies a total Arnoldi step cap
 and restart interval from 1 through 128. Matrix-free products use existing
@@ -158,7 +158,7 @@ This is a numerical guard. It does not certify the conditioning of a
 long product. Zero masks, unmatched rectangular factors and unverified
 encodings are rejected, even if a particular load admits a solution.
 The masked system below therefore remains outside this derivative
-contract. Only b can be active. Ordinary PyTorch reverse mode and
+contract. Ordinary PyTorch reverse mode and
 `torch.autograd.forward_ad` are covered.
 
 For a Mix weight tensor with rank d, reserve `64 (k²+k+d)` bytes per
@@ -209,6 +209,65 @@ periods and the 32² GMRES HVP took 80.73 ms wall time. The direct
 reference used less process CPU time for every request in both runs.
 These results support retaining explicit GMRES selection on this
 separable family.
+
+### Trainable gains and mixing
+
+The same `implicit=True` contract supports simultaneous changes in b
+and full-precision float32 or complex64 CPU weights. For example, take
+data of shape `(2, n, n)`, dense receiver matrices of shape `(2, 2, n, n)`
+and nonzero gains of shape `(n, n)` shared by both channels.
+
+```python
+b, matrix, gain = [v.detach().requires_grad_() for v in (b, matrix, gain)]
+f = mr.FFT(b.shape, axes=(1, 2))
+a = f @ mr.Mix(matrix, b.shape) @ f.H @ mr.Diagonal(gain, b.shape)
+x = mr.gmres(a, b, restart=5, iters=60, tol=2e-6, implicit=True).x
+loss = torch.view_as_real(x).square().sum()
+grad = torch.autograd.grad(loss, (b, matrix, gain), create_graph=True)
+```
+
+With parameter vector w, output cotangent g and the real part of the
+complex Euclidean pairing, use
+
+```text
+A dx  = db - dA[dw] x
+A.H y = g
+grad_b = y
+Re <grad_w, dw> = -Re <y, dA[dw] x>.
+```
+
+Rebuild the numerical operator from current weight sources on each
+call. The weight partial holds x fixed while differentiating the
+residual. Keep x and y connected for subsequent derivatives, including
+the dependence of the adjoint solution on w. Repeated occurrences of a
+weight contribute to the same gradient. Ordinary backward saves the
+solution and source tensors for each solve. The per-solve state limit
+above excludes those retained outputs, operator copies, gradients and
+the PyTorch differentiation graph. A source change before backward
+invalidates that solve.
+
+Admit square FFT, Diagonal, dense Mix and fixed Sampling factors and
+their adjoints subject to the same nonsingularity checks. Use Diagonal
+for continuous gains. Trainable sampling masks, packed or rounded
+weights and rectangular intermediates are outside this contract.
+
+`test_gmres_parameters.py` compares joint derivatives on the 4 by 4
+calibration against a dense complex128 solve. Centered differences of
+the reference gradients at offsets ±2e-5 check reverse over reverse,
+forward over reverse and reverse over forward Hessian products. The
+test covers native and Python GMRES, real and complex gains, shared
+weights, rejected factors and convergence failures.
+
+Run `python src/tests/test_gmres_parameters.py` with a native CPU build
+to compare a full joint Hessian product with the direct FFT and small
+matrix solves above. Each product took four GMRES solves of 12 products
+each, excluding residual partials. Each solve reached relative residual
+below 6.57e-7. The maximum relative errors over b, matrix and gain stayed
+below 7.10e-7 at 8² and 1.38e-6 at 32². Median wall times over seven
+warm trials were 81.6 and 127.6 ms for GMRES versus 4.1 and 10.6 ms
+for the direct reference. These are development diagnostics with an
+unoptimized solver library. The process was pinned to one CPU with
+concurrent work using 3.63 other CPUs and 422 throttling periods.
 
 ## Nonsymmetric coil consistency
 

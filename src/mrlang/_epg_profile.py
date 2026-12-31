@@ -32,6 +32,53 @@ def _profile_input(t, rank, dtype, name, *, strided=False):
     return t
 
 
+def _check_derivatives(signal, jacobian, chain, amplitude, rows, columns, voxels):
+    """CPU profile derivative descriptors, before either dispatch path."""
+
+    def descriptor(t, name, shape, dtype, *, output=False):
+        if t is not None:
+            t = plain_tensor(t).detach()
+        if (
+            t is None
+            or t.device.type != "cpu"
+            or t.layout != torch.strided
+            or t.shape != shape
+            or t.dtype != dtype
+            or t.is_neg()
+            or t.is_conj()
+            or t.data_ptr() % 4
+        ):
+            raise ValueError(f"invalid EPG {name} descriptor")
+        # Inputs can broadcast. Outputs use consecutive voxel pairs and
+        # may be offset views of a common padded signal/Jacobian tensor.
+        if output:
+            span = voxels
+            if voxels > 1 and t.stride(-1) != 1:
+                raise ValueError(f"invalid EPG {name} voxel stride")
+            for stride, size in sorted(zip(t.stride()[:-1], shape[:-1], strict=True)):
+                if size > 1 and stride < span:
+                    raise ValueError(f"overlapping EPG {name} rows")
+                span += (size - 1) * stride
+        else:
+            span = 1 + sum(
+                (n - 1) * st for n, st in zip(shape, t.stride(), strict=True)
+            )
+        if (
+            span * t.element_size() > 2**63
+            or (t.storage_offset() + span) * t.element_size()
+            > t.untyped_storage().nbytes()
+        ):
+            raise ValueError(f"invalid EPG {name} storage")
+
+    descriptor(signal, "signal", (rows, voxels), torch.complex64, output=True)
+    descriptor(
+        jacobian, "Jacobian", (rows, columns, voxels), torch.complex64, output=True
+    )
+    descriptor(chain, "chain", (columns, voxels), torch.float32)
+    if amplitude is not None:
+        descriptor(amplitude, "amplitude", (voxels,), torch.complex64)
+
+
 def _profile_pulses(fixed):
     ids = _profile_input(fixed[0], 2, torch.int32, "pulse indices")
     values = _profile_input(fixed[1], 2, torch.float32, "pulse values")

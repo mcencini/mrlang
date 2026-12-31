@@ -63,7 +63,9 @@ only to the paths named. The open steps below can proceed on CPU.
   with Lean ticket bounds and a concurrent CPU runtime probe.
 - [x] (173.03 → 173.02) [Verify projected forward profile writes](formal-verification.md#projected-cpu-epg-profile-writes)
   and guard empty CPU bases before dispatch and steady-state sizing.
-- [ ] (173.03 → 173.02) Verify derivative outputs and alternate launches,
+- [x] (173.03 → 173.02) Verify [T1/T2 Jacobian writes](formal-verification.md#cpu-epg-jacobian-writes-for-t1-and-t2)
+  at three widths with and without projection. Check both host argument packers.
+- [ ] (173.03 → 173.02) Verify other derivative sets, physics and accumulation loops, reverse workers,
   general marshalling, concurrent writes and upstream arithmetic.
 - [x] (412.04 → 412.05) [Compare the full reported set, executable ways and shortlists](scheduling-acceptance.md#cpu-coverage-at-equal-trial-budgets)
   on six CPU development grids at matched trial and workspace budgets
@@ -100,8 +102,11 @@ only to the paths named. The open steps below can proceed on CPU.
 - [x] (290.09 → 259.07) [Compare converged GMRES data derivatives](square-mri-solvers.md#converged-right-hand-side-derivatives)
   with a direct inverse on fixed invertible CPU chains. The direct method
   won every request on this family. Keep GMRES explicit.
-- [ ] (290.09 → 259.07) Validate parameter-dependent and finite-step
-  derivatives. Compare further square systems before automatic entry.
+- [x] (290.09 → 259.07, 294.02) Differentiate converged CPU GMRES in
+  [trainable gains and mixing](square-mri-solvers.md#trainable-gains-and-mixing) and data. Compare joint Hessian
+  products and shared parameters with direct inverses and finite differences.
+- [ ] (290.09 → 259.07) Validate finite-step derivatives and compare
+  further square systems before automatic entry.
 - [x] (287.01 → 287.02) [Lower channel routes and shared coefficients](local-sparse-contract.md#channel-routes-and-shared-coefficients)
   and compare CPU boundaries and both adjoints independently (#919).
 - [x] (287.01 → 287.02) [Lower products of shifted fields](local-sparse-contract.md#products-of-two-local-samples)
@@ -114,8 +119,10 @@ only to the paths named. The open steps below can proceed on CPU.
   on real and complex CPU stencil sums with checked boundary rules.
 - [x] (287.01 → 287.02) [Mix polynomial degrees and route independent factor channels](local-sparse-contract.md#mixed-degrees-and-independent-factor-channels)
   through the CPU IR, generated adjoints and prebuilt bundles.
-- [ ] (287.01 → 287.02) Support general nonlinear compositions and
-  bound bundle growth for independently omitted terms.
+- [x] (287.01 → 287.02) Generate [bounded derivative bundles](local-sparse-contract.md#bounded-derivative-bundles)
+  for independently omitted terms. Measure library size and mixed derivative cost.
+- [ ] (287.01 → 287.02) Support general nonlinear compositions and check
+  their generated derivatives and deployment costs.
 
 The live observer merged in #737 after the first campaign judgment.
 Actual GPU execution, device memory peaks and asynchronous behavior need
@@ -296,6 +303,7 @@ negative results. Each item below links back by issue number to phase 1.
 - [x] (290.03, 290.11) [Compare fixed-point coil completion and hard Fourier constraints](square-mri-solvers.md) with complex128 and SciPy references. Report the LSQR time and memory win despite more products (#936).
 - [x] (290.11) [Compare native and prior GMRES, LSQR and LSMR](square-mri-solvers.md#nonsymmetric-coil-consistency) on the same two calibrated equations. Include GMRES's larger workspace.
 - [x] (294.04, 290.11) [Measure CPU GMRES primal, forward, reverse and Hessian requests](square-mri-solvers.md#converged-right-hand-side-derivatives) against a direct complex128 solve at two grid sizes.
+- [x] (294.04, 290.11) Check the joint Hessian product for [trainable gains and mixing](square-mri-solvers.md#trainable-gains-and-mixing) against complex128 on two grids, including solve counts and modeled state.
 - [ ] (259.10, 290.03, 290.11) Complete CPU solver comparisons and record which methods earned inclusion.
 - [ ] (287.08) Measure CPU halo, intermediate storage and realistic application costs.
 - [ ] (173.04–05) Check CPU numerical and uncertainty bounds against the implementation.

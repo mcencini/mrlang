@@ -1663,6 +1663,52 @@ python -m pytest -q compiler/test/test_profile_projection_certificate.py src/tes
 (cd verification && lake build MriVerification.ProfileProjectionProducts)
 ```
 
+### CPU EPG Jacobian writes for T1 and T2
+
+The [derivative test](../../compiler/test/test_profile_derivative_certificate.py)
+lowers six phased profile forms with B1, with and without projection at
+4, 8 and 16 lanes. All use [one launch packet](../../verification/MriVerification/ProfileDerivativeProducts.lean)
+with 110 host words and the derived voxel count. The additional 26 words
+describe the real and imaginary amplitude views, the chain factors and
+the Jacobian. The checker follows each clamped lane through its strided
+loads and consumes the contiguous LLVM slice from the signal write
+through both Jacobian writes and the row loop latch. It rejects extra
+references to these descriptors, pointers or internal branches. Negative
+tests alter the capture order, stride, low-level addresses, clamp, masks,
+branches, projected scratch size and slot indices.
+
+[ProfileDerivative](../../verification/MriVerification/ProfileDerivative.lean)
+bounds each input byte for the selected lane, including broadcasts and
+the clamped lanes of a partial vector. It bounds the four projected
+derivative vector reads within six slots per coefficient. With the
+forwarded pitches and extents, the launch theorem bounds Jacobian writes
+in the full and masked paths. The uniqueness theorem allows padding and
+proves that equal byte addresses require equal row, column, group, lane
+and byte in the row-major case.
+
+The [CPU guard](../../src/mrlang/_epg_profile.py) checks descriptors
+before the shortcut or generated worker runs. It reads shape, stride,
+dtype, alignment and storage metadata once per dispatch. Inputs may
+broadcast. Outputs need consecutive voxels and separated rows and
+columns, checked in increasing stride order. This sufficient condition
+can reject exotic interleaved views. The guard checks each output
+individually. Disjointness between signal, Jacobian and inputs remains
+a caller obligation. The proof assumes stable views, valid source rows
+and part and coefficient indices, sufficient private stack, and the
+group assignment conditions below. It excludes the intervening physics
+and accumulation loops, other derivative sets, reverse-mode workers
+and the native repeat implementation.
+
+[Runtime tests](../../src/tests/test_epg_profile.py) inspect the actual
+arguments from native and Python packet builders. They compare complex
+scaling and projection on padded shared output storage with a unit
+derivative reference at 1, 7, 17 and 33 voxels.
+
+```sh
+python -m pytest -q compiler/test/test_profile_derivative_certificate.py src/tests/test_epg_profile.py
+(cd verification && lake build MriVerification.ProfileDerivativeProducts)
+```
+
 ### CPU EPG group assignment and atomic tickets
 
 [ProfileShares](../../verification/MriVerification/ProfileShares.lean)
