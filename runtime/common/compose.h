@@ -472,6 +472,53 @@ inline int64_t on(const Token &t, int64_t i) {
   return i % t.after;
 }
 
+/// The two axes that end `behind` and `behind` + 1 places before the last one, as one, where
+/// `f` does not tell them apart: it does nothing along either, or to every entry of both the
+/// same.  Says whether it was.
+inline bool as_one(Factor *f, int64_t behind) {
+  const int64_t i = f->in_rank - behind - 2, o = f->out_rank - behind - 2;
+  const bool matrix = Factor::MATRIX == f->kind;
+  if (Factor::SCALE == f->kind || Factor::END == f->kind)
+    return true;
+  if (i < 0 || o < 0 || f->in[i] != f->out[o] || f->in[i + 1] != f->out[o + 1])
+    return false;
+  const auto drop = [](int64_t *v, int64_t rank, int64_t at) {
+    std::copy(v + at + 1, v + rank, v + at);
+    v[rank - 1] = 0;
+  };
+  switch (f->kind) {
+  case Factor::WEIGHTS:
+  case Factor::MATRIX: {
+    if ((f->flags & (Factor::EXPANDED | Factor::BLENDED | Factor::CHANGES | Factor::GATHERS)) ||
+        (matrix && f->axes[0]) || ((f->flags & Factor::FIRST) && o < 1) || (matrix && (i <= f->axis || i != o)))
+      return false;
+    const int64_t at = matrix ? 1 + i - f->axis : o; // the strides of a matrix: rows, columns, behind
+    const bool inner = f->out[o + 1] > 1;
+    if (inner && f->out[o] > 1 && f->strides[at] != f->strides[at + 1] * f->out[o + 1])
+      return false;
+    drop(f->strides, 10, at + !inner);
+    break;
+  }
+  case Factor::TRANSFORM:
+    if (f->axes[i] || f->axes[i + 1])
+      return false;
+    drop(f->axes, 8, i);
+    break;
+  case Factor::REAL:
+    if (i < 1)
+      return false;
+    break;
+  case Factor::RESIZE:
+    break;
+  default:
+    return false;
+  }
+  f->in[i + 1] *= f->in[i], f->out[o + 1] *= f->out[o];
+  drop(f->in, f->in_rank--, i);
+  drop(f->out, f->out_rank--, o);
+  return true;
+}
+
 /// A pass before its images are told apart: `core` between what is loaded with and what
 /// is stored with, as places in the list of tokens.  A transform may have a pick just before
 /// its core and one just behind it.
@@ -503,6 +550,7 @@ struct Maker {
   /// The factors as tokens on grids of three axes.
   bool read(const Factor *f, int64_t count) {
     int64_t least = 8;
+    const int asked = dims;
     auto up = [&](int64_t d) { dims = int(std::max<int64_t>(dims, d)); };
     for (int64_t k = 0; k < count; ++k) {
       if (f[k].kind == Factor::END)
@@ -529,8 +577,16 @@ struct Maker {
     }
     if (dims == 0)
       dims = int(std::min<int64_t>(3, least));
-    if (dims > 3)
+    if (dims > 3) { // images behind what is transformed, such as the last axes, are one axis
+      for (int64_t behind = 0; behind + 1 < dims; ++behind) {
+        std::vector<Factor> fewer(f, f + count);
+        if (std::all_of(fewer.begin(), fewer.end(), [&](Factor &one) { return as_one(&one, behind); })) {
+          dims = asked;
+          return read(fewer.data(), count);
+        }
+      }
       return no("transforms along more than three axes");
+    }
     Chain all;
     if (count < 1)
       return no("nothing to do");

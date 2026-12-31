@@ -724,7 +724,7 @@ void AcrossOf<Table>::run(const cplx* from, size_t F, cplx* room, size_t S, cplx
 
 	const unsigned many = (1 == matrices) ? rows : count;
 	cplx some[MRLANG_ANY_MOST * MRLANG_LINES_RUN];
-	std::vector<cplx> more((many > MRLANG_ANY_MOST) ? (size_t)many * MRLANG_LINES_RUN : 0);
+	Working<cplx> more((many > MRLANG_ANY_MOST) ? (size_t)many * MRLANG_LINES_RUN : 0);
 	cplx* const made = more.empty() ? some : more.data();
 	cplx s[MRLANG_LINES_RUN];
 
@@ -881,7 +881,7 @@ void AcrossOf<Blended>::run(const cplx* from, size_t F, cplx* room, size_t S, cp
 	const size_t R = MRLANG_LINES_RUN;
 	const bool pair = 2 == matrices;
 	const unsigned many = pair ? count : rows;
-	std::vector<cplx> some(pair ? rows * R : 0);
+	Working<cplx> some(pair ? rows * R : 0);
 
 	const cplx* const v = ahead_of_matrix(*this, from, F, room, &S, a, b, c, n);
 
@@ -933,7 +933,7 @@ static bool each(const AnyEachOf<M>& op, const size_t* n)
 
 		const unsigned made = (1 == op.op.matrices) ? op.op.rows : op.op.count;
 		const size_t R = MRLANG_LINES_RUN;
-		std::vector<cplx> v(R * op.op.count), w(R * made);
+		Working<cplx> v(R * op.op.count), w(R * made);
 
 		for (size_t r = begin; r < end; r++)
 			for (size_t c = 0; c < n[2]; c += R) {
@@ -1145,7 +1145,7 @@ static bool sum_of(unsigned kind, const cplx* const* x, const char* const* w, cp
 /* What a thread folds with: the samples of a place, before and after. */
 struct FoldRoom {
 
-	std::vector<cplx> in, out;
+	Working<cplx> in, out;
 	std::vector<std::array<unsigned, 3>> at;
 	std::vector<const cplx*> from;
 
@@ -2054,7 +2054,9 @@ struct Any {
 	std::vector<double> numbers;	/* of the weights that follow from their place, of the next run */
 	std::vector<const char*> given;	/* and the arrays of those that are told with it */
 	std::vector<compose::Cut::Move> moves;	/* whose places they are (`mrlang_lines_any_at`) */
-	std::vector<std::vector<char>> packs;	/* and what is packed for so many of them */
+#ifdef MRLANG_LINES_LIBRARY
+	std::vector<Working<char>> packs;	/* and what is packed for so many of them */
+#endif
 	int64_t places = 0;	/* 0: this is a product by itself */
 	bool spends = false;	/* whether that run may write over its input */
 
@@ -3289,6 +3291,15 @@ struct Any {
 		return true;
 	}
 
+	/* Whether all weights between the transforms of a plane go in one list, as `plane_of` has them.  The
+	 * three passes have a list each, so a plan may have more. */
+	bool lists_middle(void) const
+	{
+		const std::vector<compose::Pass>& p = plan.parts[0].passes;
+
+		return p[0].store.weights.size() + p[1].load.weights.size() + p[1].middle.size() + p[1].store.weights.size() + p[2].load.weights.size() <= MRLANG_LISTED;
+	}
+
 	/* The planes of an item, or as many of them as go as one (`mrlang::planes::BESIDE`). */
 	size_t slabs(const compose::Planes& planes, const compose::Pass& there) const
 	{
@@ -3302,7 +3313,7 @@ struct Any {
 	/* The planes as plane.cuh has them, with the lengths of their two axes; none: another way. */
 	mrlang::planes::Slices flat(Length* l0, Length* l1) const
 	{
-		if (planes.empty() || (!flatly() && !planes_wanted()) || !launches_together() || (0 != tune().upto))
+		if (planes.empty() || (!flatly() && !planes_wanted()) || !launches_together() || (0 != tune().upto) || !lists_middle())
 			return {};
 
 		const compose::Pass &there = plan.parts[0].passes[0], &row = plan.parts[0].passes[1], &back = plan.parts[0].passes[2];
@@ -3582,6 +3593,9 @@ struct Any {
 
 		if (planes.empty())
 			return "passes that are not three over planes";
+
+		if (!lists_middle())
+			return "more weights between the transforms than one launch over planes lists";
 
 		if ((TURNED == way) && (2 != planes[0].across(plan.parts[0].passes[0].axis)))
 			return "planes that lie together as they are";

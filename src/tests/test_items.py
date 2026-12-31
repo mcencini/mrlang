@@ -207,7 +207,7 @@ def test_a_card_takes_small_frames_together():
 
     def at_once(items, *image):
         points = math.prod(image)
-        return extension().items(items, points, True, (True, 4, 10, 4.0, 0), -1)
+        return extension().items(items, points, True, False, (True, 4, 10, 4.0, 0), -1)
 
     assert at_once(200, 192, 192) == 0  # all
     assert at_once(2000, 192, 192) == 223
@@ -385,8 +385,10 @@ def test_parts_of_a_series_keep_their_plans():
 def test_parts_of_a_series_overlap_little():
     each = 48 * 96 * 96
     items = extension().items
-    assert items(8, each, True, (False, 4, 20, 4.0, 0), -1) == 2
-    assert items(9, each, True, (False, 4, 20, 4.0, 0), -1) == 3
+    assert items(8, each, True, False, (False, 4, 20, 4.0, 0), -1) == 2
+    assert items(9, each, True, False, (False, 4, 20, 4.0, 0), -1) == 3
+    # Maps that are brought together for them stay in the caches: four places a thread.
+    assert items(128, 1 << 14, True, True, (False, 2, 20, 4.0, 0), -1) == 8
 
 
 @pytest.mark.parametrize("back", [1, 2, 3])
