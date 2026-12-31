@@ -1,5 +1,5 @@
 diff --git a/bench/schedule_v2_score.py b/bench/schedule_v2_score.py
-index 561fd0c..4700e92 100644
+index 561fd0c..37fc99f 100644
 --- a/bench/schedule_v2_score.py
 +++ b/bench/schedule_v2_score.py
 @@ -7,6 +7,9 @@ describes one id and block (1..3), with device, manifest_sha256 (file bytes),
@@ -21,7 +21,7 @@ index 561fd0c..4700e92 100644
  CONTROLS = {"C", "H", "K"}
  SCORES = ("strict", "zero_allowance", "sensitivity")
  
-@@ -104,8 +109,118 @@ def correct(error, limit=2e-6):
+@@ -104,8 +109,130 @@ def correct(error, limit=2e-6):
      require(number(error) and error < limit, "invalid or incorrect image")
  
  
@@ -72,12 +72,24 @@ index 561fd0c..4700e92 100644
 +            "digests of the hand calls",
 +        )
 +        require(number(told["s"]), "seconds of the mean")
++        require(
++            told["isolated"] is True and told["wisdom_was_empty"] is True,
++            "mean not made in a process of its own",
++        )
++        require(
++            told["hashes"] and told["hashes"] == row["hashes"], "mean of another input"
++        )
 +        each = told["each"]
 +        require(
 +            isinstance(each, list)
 +            and len(each) == HAND_CALLS
 +            and all(map(number, each)),
 +            "distances of the hand calls",
++        )
++    if any(k.endswith("_to_mean") for k in row) or row["status"] == "ok":
++        require(
++            row["mean_sha256"] == row["mean_by_hand"]["sha256"],
++            "row against another mean",
 +        )
 +    row = twin(row, "first_error", "first_error_to_mean")
 +    row = twin(row, "warm_error", "warm_error_to_mean")
@@ -141,7 +153,7 @@ index 561fd0c..4700e92 100644
          apart = row["copy_error"]
          require(number(apart) and number(2 * apart), "independent-copy distance")
          return max(2e-6, 2 * apart)
-@@ -513,9 +628,12 @@ def public_budget(row):
+@@ -513,9 +640,12 @@ def public_budget(row):
      )
  
  
@@ -155,7 +167,7 @@ index 561fd0c..4700e92 100644
      if row["status"] in ("timeout", "refused", "crashed"):
          require(isinstance(row["reason"], str) and row["reason"].strip(), "no reason")
          for key in ("first_error", "warm_error"):
-@@ -586,6 +704,8 @@ def start(row, case, *, named_diagnostic=False):
+@@ -586,6 +716,8 @@ def start(row, case, *, named_diagnostic=False):
          peak_spread=[k for k, r in routes.items() if len(set(r["peak_bytes"])) > 1],
          mad_ms={k: mad(r["ms"]) for k, r in routes.items()},
      )
@@ -164,7 +176,7 @@ index 561fd0c..4700e92 100644
      if row.get("retirement") is not None:
          try:
              # Do not relax the retirement memory limit.
-@@ -651,7 +771,9 @@ def summarize(device, rows, key):
+@@ -651,11 +783,14 @@ def summarize(device, rows, key):
      )
  
  
@@ -175,7 +187,12 @@ index 561fd0c..4700e92 100644
      blocks = manifest["devices"][device]
      expected = [(i, k) for i, block in enumerate(blocks, 1) for k in block]
      observed = []
-@@ -668,7 +790,12 @@ def device_score(manifest, sha, device, cases, records, hashes, named_diagnostic
+     starts = {}
++    means = {}
+     problems = []
+     for row in records:
+         i, k = row["block"], row["id"]
+@@ -668,7 +803,12 @@ def device_score(manifest, sha, device, cases, records, hashes, named_diagnostic
              require(1 <= i <= len(blocks) and k in blocks[i - 1], "unexpected start")
              require(row["manifest_sha256"] == sha, "wrong manifest")
              require(row["freeze_sha256"] == manifest["freeze_sha256"], "wrong freeze")
@@ -189,7 +206,17 @@ index 561fd0c..4700e92 100644
              if row["status"] == "ok":
                  rng = random.Random(manifest["order_seeds"][device][i - 1][k])
                  labels = sorted(row["routes"])
-@@ -724,13 +851,29 @@ def device_score(manifest, sha, device, cases, records, hashes, named_diagnostic
+@@ -683,6 +823,9 @@ def device_score(manifest, sha, device, cases, records, hashes, named_diagnostic
+                     )
+             if "hashes" in row:
+                 require(hashes.setdefault(k, row["hashes"]) == row["hashes"], "data")
++            if off_grid_volume(cases[k]) and "mean_by_hand" in row:
++                one = row["mean_by_hand"]
++                require(means.setdefault(k, one) == one, "another mean than before")
+             starts[i, k] = result
+         except (
+             ValueError,
+@@ -724,13 +867,29 @@ def device_score(manifest, sha, device, cases, records, hashes, named_diagnostic
          zero_allowance=summarize(device, rows, "zero_allowance"),
          sensitivity=summarize(device, rows, "sensitivity"),
          evidence_mode="named-diagnostic" if named_diagnostic else "public",
@@ -221,7 +248,7 @@ index 561fd0c..4700e92 100644
      require(digest(sha), "manifest hash")
      require(manifest["mode"] in ("development", "final"), "mode")
      require(
-@@ -744,7 +887,16 @@ def score(manifest, sha, records, devices=DEVICES, *, named_diagnostic=False):
+@@ -744,7 +903,16 @@ def score(manifest, sha, records, devices=DEVICES, *, named_diagnostic=False):
          by_device[rec["device"]].append(rec)
      hashes = {}
      return {
@@ -239,7 +266,7 @@ index 561fd0c..4700e92 100644
          for d in devices
      }
  
-@@ -769,6 +921,7 @@ if __name__ == "__main__":
+@@ -769,6 +937,7 @@ if __name__ == "__main__":
      parser.add_argument("archives", type=Path, nargs="+")
      parser.add_argument("--device", choices=DEVICES)
      parser.add_argument("--named-diagnostic", action="store_true")
@@ -247,7 +274,7 @@ index 561fd0c..4700e92 100644
      args = parser.parse_args()
      data = args.manifest.read_bytes()
      result = score(
-@@ -777,6 +930,7 @@ if __name__ == "__main__":
+@@ -777,6 +946,7 @@ if __name__ == "__main__":
          read(args.archives),
          (args.device,) if args.device else DEVICES,
          named_diagnostic=args.named_diagnostic,
@@ -256,10 +283,10 @@ index 561fd0c..4700e92 100644
      print(json.dumps(result, allow_nan=False))
      raise SystemExit(int(not all(d["passed"] for d in result.values())))
 diff --git a/bench/schedule_v2_score_contract.md b/bench/schedule_v2_score_contract.md
-index 5490fe0..af1fdd7 100644
+index 5490fe0..1992291 100644
 --- a/bench/schedule_v2_score_contract.md
 +++ b/bench/schedule_v2_score_contract.md
-@@ -142,3 +142,26 @@ named times and the original cap. It is rejected for any final manifest and
+@@ -142,3 +142,31 @@ named times and the original cap. It is rejected for any final manifest and
  cannot produce a passing certification. Public scoring is default and fails
  closed on missing evidence, including for development preflight. Existing
  practice results are historical; do not overwrite or reclassify them.
@@ -272,25 +299,30 @@ index 5490fe0..af1fdd7 100644
 +fields above keep their meaning (distance to one hand call); beside them:
 +
 +* `mean_by_hand`: {calls: 16, precision: "complex128", norm > 0, each: the 16
-+  distances, images: 16 sha256, sha256 of the mean, s}. The 16 are extra calls,
-+  none scored, none left out or repeated.
++  distances, images: 16 sha256, sha256 of the mean, s, isolated: true,
++  wisdom_was_empty: true, hashes: of the inputs, equal to the row's}. The 16 are
++  extra calls in a process of their own, made once for a case before its first
++  start; none scored, none left out or repeated. The record is the same in all
++  starts of a case.
++* `mean_sha256`, of the mean as the row's process loaded it.
 +* `errors_to_mean`, as long as `errors`, on every route of `routes`,
 +  `public.routes` and `in_place`; `first_error_to_mean`, `warm_error_to_mean`;
 +  `reference_errors_to_mean` {C, H}.
 +* `watched.error_to_mean` and `watched.mean_sha256`, equal to
-+  `mean_by_hand.sha256`: one mean for all outputs of a row.
++  `mean_by_hand.sha256`: one mean for all outputs of a case.
 +
 +These are judged in place of their counterparts. A missing, short, nonfinite or
 +malformed one leaves the start unresolved; no distance to one call stands in.
++A route passes below its limit, not at it, as before.
 +`over_with_one_call` in the output of a start lists every route whose distance
 +to one hand call reaches its limit. `--single-reference` judges all rows as
 +before this amendment, for sensitivity, and never certifies a final campaign.
 +A screen for retirement needs `errors_to_mean` and `first_error_to_mean` too.
 diff --git a/bench/test_schedule_v2_score.py b/bench/test_schedule_v2_score.py
-index eb350de..447ae4b 100644
+index eb350de..5cd5a98 100644
 --- a/bench/test_schedule_v2_score.py
 +++ b/bench/test_schedule_v2_score.py
-@@ -178,6 +178,26 @@ def publicize(r, case, seed):
+@@ -178,6 +178,30 @@ def publicize(r, case, seed):
              for n in labels
          }
      refresh_account(r)
@@ -307,7 +339,11 @@ index eb350de..447ae4b 100644
 +        sha256=SHA,
 +        s=1.0,
 +        images=[SHA] * 16,
++        isolated=True,
++        wisdom_was_empty=True,
++        hashes=deepcopy(r["hashes"]),
 +    )
++    r["mean_sha256"] = SHA
 +    r["reference_errors_to_mean"] = {"C": 1e-6, "H": 1e-6}
 +    r["first_error_to_mean"] = r["warm_error_to_mean"] = 0
 +    r["watched"].update(error_to_mean=0, mean_sha256=SHA)
@@ -317,7 +353,7 @@ index eb350de..447ae4b 100644
      return r
  
  
-@@ -390,14 +410,14 @@ class TestEvidence(unittest.TestCase):
+@@ -390,14 +414,14 @@ class TestEvidence(unittest.TestCase):
          with self.assertRaises(ValueError):
              start(r, dict(suite="core", index=50))
          case = dict(suite="core", index=53)
@@ -335,7 +371,7 @@ index eb350de..447ae4b 100644
  
      def test_memory_boundaries_and_original_sensitivities(self):
          r = ordinary()
-@@ -575,3 +595,154 @@ class TestEvidence(unittest.TestCase):
+@@ -575,3 +599,171 @@ class TestEvidence(unittest.TestCase):
          r["rules_structurally_absent"] = False
          with self.assertRaises(ValueError):
              start(r, self.case)
@@ -390,6 +426,7 @@ index eb350de..447ae4b 100644
 +        def places(r):
 +            yield from ((r, k) for k in list(r) if k.endswith("_to_mean"))
 +            yield r, "mean_by_hand"
++            yield r, "mean_sha256"
 +            yield from ((r["mean_by_hand"], k) for k in list(r["mean_by_hand"]))
 +            yield r["watched"], "error_to_mean"
 +            yield r["watched"], "mean_sha256"
@@ -417,6 +454,9 @@ index eb350de..447ae4b 100644
 +            dict(sha256="x"),
 +            dict(each=[1e-6] * 15),
 +            dict(images=[SHA] * 15),
++            dict(isolated=False),
++            dict(wisdom_was_empty=False),
++            dict(hashes={"a": "b" * 64}),
 +            dict(each=[1e-6] * 15 + [float("inf")]),
 +        ):
 +            r = self.row()
@@ -425,6 +465,19 @@ index eb350de..447ae4b 100644
 +        r = self.row()
 +        r["watched"]["mean_sha256"] = "b" * 64
 +        self.refused(r)
++        r = self.row()
++        r["mean_sha256"] = "b" * 64
++        self.refused(r)
++
++    def test_one_mean_for_the_three_starts(self):
++        m = fixture()
++        a = rows(m, "A40")
++        last = [r for r in a if m["cases"][54]["id"] == r["id"]][-1]
++        for at in (last["mean_by_hand"], last, last["watched"]):
++            at["sha256" if at is last["mean_by_hand"] else "mean_sha256"] = "b" * 64
++        out = score(m, SHA, a, ("A40",))["A40"]
++        self.assertFalse(out["passed"])
++        self.assertIn("another mean than before", str(out["problems"]))
 +
 +    def test_one_call_must_still_be_a_number(self):
 +        r = self.row()
