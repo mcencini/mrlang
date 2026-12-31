@@ -5081,3 +5081,19 @@ def test_operators_that_a_solve_drops_leave_no_plan_behind():
             y = torch.full_like(some, torch.nan)
             _stream.run(mr.Roll(some.shape, 3, 1), some, _apply._run, y)
             assert torch.equal(y, some.roll(3, 1)), (k, len(some))
+
+
+def test_a_plan_for_a_card_names_which(monkeypatch):
+    """A trial on the way starts kernels, which need the card's number."""
+    from mrlang import _apply
+
+    asked = []
+    monkeypatch.setattr(_apply, "describe", lambda op, at: asked.append(at) or "")
+    F = mr.FFT((8, 8))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
+    for device in ("cuda", "cuda:0", "cpu"):
+        F.plan(device)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    F.plan("cuda")
+    assert list(map(str, asked)) == ["cuda:1", "cuda:0", "cpu", "cuda"]
