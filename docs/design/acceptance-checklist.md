@@ -1,0 +1,198 @@
+# MRLang completion checklist
+
+[CPU results and reproduction commands](cpu-integration.md) cover the first
+integration examples. This is the work still owed for the seven parent
+issues at the review after #902. The baseline has **65 open parent
+requirements**. Each numbered item maps to one unchecked GitHub item
+in its issue, in the order those items appeared at review. For example,
+`254.10` is the tenth open item on #254. Phase 2 contains the requirements
+whose deliverable is an evaluation. The numbers stay fixed when boxes
+close. Links in the headings lead to the original scope and the evidence
+already available.
+
+Tick a numbered box only when the whole requirement has merged evidence
+or an explicitly agreed scope decision. Link the PR, reproduction command
+or decision beside it. Check partial steps under it without advancing the
+parent. For a conditional method, a documented negative result can end the
+investigation. Keep a required capability open if it still lacks evidence.
+When scope changes, record the issue link and reason and append new IDs.
+Do not reset the baseline each round or combine proof counts, experiments
+and closures into a percentage.
+
+| Parent | Phase 1 IDs | Phase 2 IDs | Open at baseline |
+|---|---|---|---:|
+| #294 Derivatives | 01–03 | 04 | 4 |
+| #254 Precision | 01–09, 11–12, 14–15, 17–19 | 10, 13, 16, 20 | 20 |
+| #259 Solver selection | 01–09 | 10 | 10 |
+| #290 Numerical methods | 01–02, 04–10 | 03, 11 | 11 |
+| #287 Stencils | 01–07 | 08 | 8 |
+| #173 Verification | 01–03 | 04–05 | 5 |
+| #412 Scheduling | 01–06 | 07 | 7 |
+| **Total** | **53** | **12** | **65** |
+
+### Next decisions
+
+Use these existing requirements to select the next changes. Keep the
+work on a requirement until there is evidence to close it or a specific
+dependency to record.
+
+1. **294.02 → 294.04.** The current stationary products give a first
+   response. Validate a mixed second response on the same fit, then
+   compare finite and converged derivatives on a composed MRI problem.
+2. **254.11 → 254.03 → 254.20.** Measure the setup and execution peaks
+   for the tiled layout, including the full temporary rounded matrix.
+   Use the measured cost to decide when recomputing coefficients pays.
+3. **173.03 → 173.02.** Check the EPG table and float-to-index premises
+   used by the gather proof. Connect verified guards to emitted code.
+4. **412.03 and 412.01.** Extend the compiler fixture comparison on CPU.
+   Keep the live observer out of the campaign until independent review.
+
+For solver work, establish the gauge and range contract in **290.06**
+before offering those problems to **259.07**. The common local IR in
+**287.01** supplies the representation for general lowering in **287.02**.
+Neither depends on the A40 campaign.
+
+## 1. Complete implementation and integration
+
+The CPU paths for solver choice, precision, differentiation, mechanics,
+parallel access checks and joint training are [working examples](cpu-integration.md#1-connect-the-existing-implementations).
+The remaining implementation work can proceed in parallel. The current
+A40 comparison constrains changes to the shared scheduler and its inputs.
+It does not block the other CPU paths.
+
+### Differentiation · [#294](https://github.com/mcencini/mrlang/issues/294) · [evidence](derivative-acceptance.md)
+
+- [ ] **294.01** M1. Compile requested nested JVPs, VJPs, Hessian products and mixed derivatives through supported compositions without default dense matrices.
+  - [ ] Reuse sparse structure, shared expressions, caches and derivative workspace in native passes with #289.
+  - [ ] Compose registered higher rules from #295 and reject missing rules with an actionable diagnostic.
+- [ ] **294.02** M2. Distinguish finite-step derivatives from sensitivities of converged solutions throughout the solver stack.
+  - [x] [Differentiate non-Cartesian weights and bases](signal-equations.md#stationary-fits-with-non-cartesian-weights-and-bases) alongside trajectories and coil maps (#905).
+  - [ ] Differentiate a second time through the stationary response and verify a mixed product with independent refits. The current explicit products are detached.
+  - [ ] Generalize higher implicit products through nonlinear, calibration, proximal and fixed-point solves with residual curvature and parameter dependence.
+  - [ ] Cover finite proximal and nonlinear iterations, checkpointing, recomputation and the declared treatment of line searches and adaptive steps on CPU and device.
+  - [ ] Exercise refusal or explicit solution selection at rank loss, poor conditioning, changing active sets, nonunique roots and nonconvergence.
+- [ ] **294.03** M3. Carry the same derivative request through uncertainty, training, dynamics, partitioning, custom extensions, preconditioners and precision. Report coverage, assumptions, tolerances and fallback. Keep discrete, continuous and event sensitivities distinct.
+
+### Precision · [#254](https://github.com/mcencini/mrlang/issues/254) · [evidence](precision-acceptance.md)
+
+- [ ] **254.01** M0. Represent logical, stored, arithmetic and accumulator types in IR with rounding, complex layout, scale granularity, range, overflow and saturation rules.
+- [ ] **254.02** Audit existing implicit conversions and enforce exact defaults, explicit approximation budgets and user pins through every rewrite. Preserve rank, regularization and solver and NUFFT tolerances.
+- [ ] **254.03** Rank general IR alternatives using measured setup, conversion, scaling, arithmetic, reuse, metadata, temporary lifetimes, memory and device capabilities.
+- [ ] **254.04** Expose all four precision roles, approximation sites, choice reasons and fallbacks in the compiler plan.
+- [ ] **254.05** Verify a bounded set of selected CPU and GPU AOT variants in a package that runs without the compiler.
+- [ ] **254.06** M1. Lower matching and dictionary priors through common passes. Preserve complex correlation, normalization, amplitude, phase, ties and active-set derivatives.
+- [ ] **254.07** Compare exhaustive FP32, FP16, BF16 and scaled INT8 at fixed rank, including Tensor Core matching. Consider INT4 only with supporting evidence.
+- [ ] **254.08** Check hardware candidate selection and near-tie FP32 rescoring. Require conservative exclusion or exhaustive fallback for any exact guarantee. Measure approximate misses separately.
+- [ ] **254.09** Bound dictionary search and refinement including originals, packed tables, scales, candidates, calibration, regeneration and transfers. Verify peak use without a voxel-by-atom score array.
+- [ ] **254.11** M2. Fuse decoding and scaling into consumers. Compare FP16, BF16 and scaled INT8 with FP32, including heterogeneous ranges and group or block scales.
+  - [x] [Reduce duplicate Jacobian storage under an explicit cap](jacobian-precision.md#regenerating-a-compact-matrix-in-tiles) and charge the live buffer (#904).
+  - [ ] Account for remaining simultaneous reference and compact copies, including setup peaks, and measure conversion cost.
+- [ ] **254.12** Check forward, adjoint, normal and derivative consistency across formats, including Toeplitz error, Hermitian and positivity guards and fallback.
+- [ ] **254.14** M3. Compare justified native low-precision arithmetic with higher-precision reductions on dictionary, subspace, calibration or dense local work. Leave sensitive operations at adequate precision.
+- [ ] **254.15** Use conditioning, residuals and cost to adapt precision in eligible ADMM, FISTA and nonlinear steps. Preserve or explicitly renegotiate numerical and derivative contracts.
+- [ ] **254.17** M4. Select storage, arithmetic and accumulation jointly with fusion, layout and scheduling under whole-program accuracy, memory and device constraints.
+- [ ] **254.18** Propagate error through supported compositions to requested outputs. Distinguish certified, empirical and unsupported estimates, including nonlinear bias and #230 sensitivities.
+- [ ] **254.19** Expose one accuracy policy and a report of legality, budget use, estimated errors, refusals and actual recovery for the complete program.
+
+### Solver selection · [#259](https://github.com/mcencini/mrlang/issues/259) · [evidence](solver-acceptance.md)
+
+- [ ] **259.01** M0. Extend the opt-in problem description to supported objectives, constraints, priors, known and fitted parameters, derivative intent and certified structure. Preserve unknown properties.
+- [ ] **259.02** Lock formulation, algorithm, preconditioner, stopping, precision, partition and replay independently. Test explicit, custom and unrolled programs and refusal of invalid pins.
+- [ ] **259.03** M1. Infer valid diagonal, block, Cartesian alias and batch separations. Compare small direct and iterative solves including preprocessing. Reject coupled splits.
+- [ ] **259.04** Check variable projection and Schur elimination against coupled references, including invertibility, constraints, recovered variables and differentiation.
+- [ ] **259.05** Lower equivalent formulations through general normal, axis and packed rules. Preserve conditioning and solution correspondence without global dense normals.
+- [ ] **259.06** M2. Select among no preconditioner, diagonal, block, circulant and justified low-rank or coarse options using setup, memory, spectral evidence and original residuals.
+- [ ] **259.07** Admit only compatible direct, iterative, proximal, projection and coarse methods in auto mode. Require explicit choices for unsupported or ambiguous nonconvex semantics.
+- [ ] **259.08** Price setup amortization, convergence uncertainty, derivative work, movement and total memory at matched accuracy. Bound and explain retries.
+- [ ] **259.09** M3. Provide a pre-execution recommendation, overrides and replay across primal and derivative plans. Report eliminations, assumptions, stopping status and fallback.
+
+### Numerical methods · [#290](https://github.com/mcencini/mrlang/issues/290) · [evidence](solver-acceptance.md)
+
+- [ ] **290.01** M0. Map remaining rectangular, deficient, indefinite, nonsymmetric and changing-preconditioner workloads to current solvers, tapes and independent references.
+- [ ] **290.02** Specify applicability, real and complex pairings, residual and constraint tests, fixed or flexible preconditioners and failure status. Require evidence for symmetry and definiteness.
+- [ ] **290.04** M1. Decide from measured workloads whether MINRES and restarted GMRES or flexible GMRES are warranted. For admitted methods bound storage, enforce metric and preconditioner rules, test orthogonalization, breakdown and true residuals.
+- [ ] **290.05** Use #258 topology and reduction profiles to decide whether pipelining is justified. If so, test stability and residual replacement as an explicit algorithm.
+- [ ] **290.06** M2. Expose null spaces, range compatibility and explicit mean-zero, minimum-norm or constrained gauges. Exercise singular and incompatible right-hand sides without silent projection.
+- [ ] **290.07** Implement bounded field-split and Schur preconditioners with checked coupling and recovery. Keep the fine objective intact.
+- [ ] **290.08** Evaluate mask- and boundary-aware transfer, smoothing and coarse correction on eligible problems. Verify convergence against the fine system.
+- [ ] **290.09** M3. Integrate native tapes, fused vectors, basis memory, precision and communication. Check converged and exposed finite-step derivatives including preconditioner dependence.
+- [ ] **290.10** Expose explicit methods and legal #259 choices, with #260 sharing where compatible. Report breakdown, restart, gauge, work, memory and refusal reasons.
+
+### Stencils and mechanics · [#287](https://github.com/mcencini/mrlang/issues/287) · [evidence](mechanics-acceptance.md)
+
+- [ ] **287.01** M0. Complete the common local IR across differences, convolution, wavelets and learned priors. Encode offsets, channels, varying coefficients, boundaries, masks, spacing, nonlinear expressions and reach.
+- [ ] **287.02** M1. Generate CPU and GPU AOT passes for general 2D and 3D stencils, arbitrary offsets, derivatives and Laplacians. Reuse compatible libraries.
+- [ ] **287.03** Generate race-free adjoints with boundary multiplicities, nonlinear and coefficient derivatives, weighted normals and linearizations without avoidable intermediates.
+- [ ] **287.04** Integrate TV, TGV and other eligible priors and solver steps. Retain independent comparisons with existing implementations.
+- [ ] **287.05** M2. Propagate reach, fuse and tile with halos. Price overlap, layout, traffic, cache, shared memory and registers. Compare direct, separable and transform routes only for equivalent operators.
+- [ ] **287.06** Validate #258 halo exchange, ownership, synchronization and time blocking without changing the update order or treating coupled tiles as independent solves.
+- [ ] **287.07** Integrate memory, solver and derivative planning with reach, legality, tiling and fallback diagnostics and explicit scheduling controls.
+
+### Compiler verification · [#173](https://github.com/mcencini/mrlang/issues/173) · [evidence](verification-acceptance.md)
+
+- [ ] **173.01** Extend exact rewrite correspondence outside the normal rules to remaining gather, scatter, basis, map, sparse and local passes with checked premises.
+- [ ] **173.02** Attach theorem identifiers and guard certificates to MLIR rewrites. Evaluate MLIR hooks, SMT for shape, alias and index checks and Alive2 for supported LLVM fragments. Document trust boundaries.
+- [ ] **173.03** Establish memory and concurrency correspondence for emitted programs and schedules.
+  - [x] [Verify EPG profile gathers and a disjoint scatter fixture](formal-verification.md#indirect-gathers-and-scatters) in LLVM 18 (#906).
+  - [ ] Verify the EPG shape, descriptor and knot prerequisites at runtime. Reject invalid indices and prove or refuse conflicting writes, including atomic updates.
+  - [ ] Connect solver last use, host-staged solves, borrowed buffers, legal reuse and aliases to complete access extraction.
+  - [ ] Check byte arithmetic, alignment, capacity, headroom and rejection paths through production optimization and machine code.
+  - [ ] Validate device lowering, concurrent ownership, barriers, atomics, stream visibility and asynchronous retirement against actual execution.
+
+### Scheduling · [#412](https://github.com/mcencini/mrlang/issues/412) · [evidence](scheduling-acceptance.md)
+
+- [ ] **412.01** S1. Reconcile plan identity, transformations, refusal evidence, costs, choices and cache provenance with execution.
+  - [ ] After campaign review, integrate the live observer and ordered finalists from draft #737 with the current production planner.
+  - [ ] Check the actual library and per-launch symbols, registers, stack and shared memory on a development device. Retain missing facts as unknown.
+- [ ] **412.02** S2. Complete CPU and CUDA target queries and cost integration. Invalidate cached evidence on changes to architecture, compiler, flags, driver, runtime, variant or calibration.
+- [ ] **412.03** S3. Connect versioned resource diagnostics to build feedback across supported toolchains.
+  - [x] [Check exact and maximum block dimensions](scheduling-acceptance.md#cuda-126-block-dimensions) with an offline CUDA 12.6 compiler fixture (#903).
+  - [ ] Compare registers, stack, spills, local and shared resources and launch cliffs across builds. Distinguish static diagnostics from measured traffic.
+- [ ] **412.04** S4. Enumerate legal fusion, ownership, reduction, tiling, storage, recomputation, specialization, vectorization and unrolling alternatives, including mixed slab execution. Deduplicate and test bounded search against exhaustive small spaces and resource cliffs.
+- [ ] **412.05** S5. Compare calibrated, diverse and pruned portfolios at equal build, binary, startup, workspace and trial budgets. Perturb calibration and preserve a legal fallback.
+- [ ] **412.06** S6. Verify CPU and CUDA lowering, packaging, runtime, calibration, numerics and performance separately. Record hardware gaps and track AMD and Metal in #590.
+
+## 2. Validate complete programs
+
+The [five CPU comparisons](cpu-integration.md#2-compare-complete-programs)
+are available as development evidence. Use the same objectives, operator
+conventions, tolerances and memory allowances across alternatives. Record
+negative results. Each item below links back by issue number to phase 1.
+
+- [ ] **294.04** M4. Verify an MRI estimation pipeline through signal, acquisition and solver with independent high-precision references, finite differences across step sizes, adjoints, mixed products and justified Hessian symmetry. Compare finite and converged solutions separately, including shared parameters, calibration, discontinuities and refusal cases. Report derivative counts, scaling, time and memory on CPU and A40.
+- [ ] **254.10** M1. Run realistic 3D MRF or subspace reconstruction with the #150 dictionary workloads under unrestricted and tight budgets, including preprocessing, final fitting and projection in the loop.
+- [ ] **254.13** M2. Check phase, quantitative outputs and model sensitivity on Cartesian, non-Cartesian, subspace and off-resonance compositions. Use known truth, multiple SNRs and raw data where available. Report bias, RMSE, complex errors, residuals and convergence.
+- [ ] **254.16** M3. Check implicit gradients and dictionary active sets. Verify deterministic recovery on divergence, cancellation, near-singularity, underflow, overflow and unsupported hardware.
+- [ ] **254.20** M4. Compare automatic precision against the best fixed alternatives at matched accuracy and measured peak memory on complete MRI programs including quantitative reconstruction. Identify whether any substantial workload improves in time or peak memory.
+- [ ] **259.10** M3. Compare manual, pinned, custom and automatic choices for regular Cartesian, realistic non-Cartesian or subspace quantitative, and eligible nonlinear joint fitting problems. Include poor conditioning and default wins. Verify solution recovery and gradients.
+- [ ] **290.03** M0. Prioritize a small set of methods from measured scientific benefit, established implementations, license compatibility and deployment cost. Record why alternatives were retained or declined.
+- [ ] **290.11** M3. Compare ill-conditioned rectangular, eligible indefinite or coupled block and masked elliptic cases against small FP64 direct or SVD references, trusted external solvers and the strongest current path. Report true residuals, application counts and ordinary CG or circulant wins.
+- [ ] **287.08** M3. Benchmark general local operators in realistic MRI applications against current primitives and optimized stencil or library paths. Vary grids, radii, coefficients, masks and compositions. Report programmability, halo and intermediate bytes, time and memory. Check manufactured solutions separately from discrete equivalence.
+- [ ] **173.04** Bound precision, reduction order, library and NUFFT error separately from exact proofs. Verify CPU and device sums, packed ranges, approximation guards and gradients at unchanged tolerances.
+- [ ] **173.05** Connect #230 estimator, tangent, adjoint, calibration and fixed-point identities to implementation, source partitioning and backend arithmetic. Check conditional assumptions and independent references.
+- [ ] **412.07** S7. Complete the independent #151 host and A40 evaluation under the agreed protocol.
+  - [ ] Report correctness, adjoints, whole solves and measured peaks. Compare a tractable exhaustive subset, top-k coverage, median and tail losses, randomized repeated timings, spread, build, size and first use.
+  - [ ] Record the independent campaign judgment when available. Preserve the existing separation of evaluation and development. Transfer to another card is untested and outside this campaign.
+
+### Shared evidence required by the parents
+
+These cross-checks apply to the relevant numbered rows above. Link one
+report to all affected requirements. They are not additional features.
+
+- [ ] Check the actual transformation guards against #173 proofs or independent certificates for derivative rules, precision error bounds, candidate exclusion, solver applicability, gauges, block recovery, stencils, boundaries and halo equivalence. Keep safety decisions outside lossy reduction without conservative guarantees.
+- [ ] Run fresh independent real and complex development regressions for supported APIs, including small or odd shapes, random compositions, layout, training, gradients, full solves, failure paths and pinned choices.
+- [ ] Report synchronized cold and warm times and measured peak host and device memory under unrestricted and tight budgets on CPU and A40. Include setup, metadata, copies, scratch, transfers, communication and iteration counts. Keep planned tensor bytes separate from measured peaks.
+- [ ] Test actual multi-device and peer or host-staged execution where available. Record unavailable targets and limitations explicitly, including optional scanner hardware.
+- [ ] Check AOT package deployment with native C++ or MLIR planning and kernels and no required end-user compiler. Record tested revision, environment, commands, thresholds and known exclusions for each parent.
+
+## 3. Review evidence and close the seven parents
+
+- [x] Inventory the existing CPU evidence and the agreed scope decisions in the [parent reviews](cpu-integration.md#remaining-requirements).
+- [x] Map all 65 open parent boxes to the fixed baseline above. Implementation has 53 and evaluation has 12. Nested steps and shared checks do not change these counts.
+- [ ] Close [#294](https://github.com/mcencini/mrlang/issues/294) after the independently validated composed pipeline supports explicit finite and converged derivative contracts.
+- [ ] Close [#254](https://github.com/mcencini/mrlang/issues/254) after composable storage and arithmetic policies have guarded accuracy and fallback plus measured benefit on substantial workloads.
+- [ ] Close [#259](https://github.com/mcencini/mrlang/issues/259) after opt-in selection shows a practical advantage and explicit choices, custom steps, locks and replay remain available.
+- [ ] Close [#290](https://github.com/mcencini/mrlang/issues/290) after validated methods broaden the supported systems and preserve user-specified mathematics and algorithms.
+- [ ] Close [#287](https://github.com/mcencini/mrlang/issues/287) after reusable local rules deliver correct derivatives, compositional fusion, memory-aware execution and measured MRI benefit.
+- [ ] Close [#173](https://github.com/mcencini/mrlang/issues/173) after the agreed proof obligations, compiler correspondence, numerical boundaries and deployment checks are documented and verified.
+- [ ] Close [#412](https://github.com/mcencini/mrlang/issues/412) after S1–S7 have linked integration and independent acceptance evidence within the agreed hardware scope.
