@@ -2,7 +2,6 @@
 
 import pytest
 import torch
-
 from mrlang._linop import Mix, Multiply, _gram
 
 
@@ -30,7 +29,7 @@ def test_packed_energy(mask_type, basis_type, varying):
     tol = 2e-12 if high else 4e-6
     m = mask.cdouble().expand(4, 7, 5)
     b = basis.cdouble().reshape(4, 3, -1).expand(4, 3, 5)
-    for once in ([False] if mask.is_complex() else [True, False]):
+    for once in [False] if mask.is_complex() else [True, False]:
         got = _gram(w, mix, once=once).weights
         assert got.is_complex() == basis.is_complex()
         assert got.real.dtype == (torch.float64 if high else torch.float32)

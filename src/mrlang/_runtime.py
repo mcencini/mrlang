@@ -472,6 +472,11 @@ def solver_library(kind: str, wide: bool = False) -> ctypes.CDLL | None:
                     i64,
                     [ptr, ptr, i64, i64, i64, i64, f64, f64, ctypes.c_int, ptr],
                 ),
+                (
+                    "least_squares_measure",
+                    i64,
+                    [ptr, ptr, i64, i64, f64, ctypes.c_int, ptr],
+                ),
                 ("least_squares_cg", i64, [ptr, i64, i64, i64, f64, f64]),
                 ("small_room", i64, [ptr, ctypes.c_int]),
                 ("small", i64, [ptr, ptr, ctypes.c_int, ptr]),
