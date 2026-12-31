@@ -1,0 +1,208 @@
+As the test stands it runs on a processor. "on_card" runs put what the test itself makes on the card (no other change): not asked for by the tests, kept to see what is refused there.
+main 7ed3aa362f362ade9a18c1e1732a21df2c2dcae6
+== epg_1: src/tests/test_epg_profile.py | exit 0, 3 s
+============================= 172 passed in 2.87s ==============================
+== epg_on_card_1: -p oncard src/tests/test_epg_profile.py | exit 1, 11 s
+tests that put something on the card: 168 of 172
+======================== 166 failed, 6 passed in 8.75s =========================
+== access_1: compiler/test/test_device_access.py | exit 0, 9 s
+============================== 6 passed in 8.20s ===============================
+== random_test_1: src/tests/test_random_on_card.py | exit 0, 20 s
+============================== 9 passed in 19.69s ==============================
+== random_on_card.py, the fixed cases, round 1
+exit 0
+3578 MiB at most
+76 cases in 4.6 minutes, 0 failed: []
+== epg_2: src/tests/test_epg_profile.py | exit 0, 4 s
+============================= 172 passed in 2.83s ==============================
+== epg_on_card_2: -p oncard src/tests/test_epg_profile.py | exit 1, 9 s
+tests that put something on the card: 168 of 172
+======================== 166 failed, 6 passed in 7.58s =========================
+== access_2: compiler/test/test_device_access.py | exit 0, 7 s
+============================== 6 passed in 6.45s ===============================
+== random_test_2: src/tests/test_random_on_card.py | exit 0, 21 s
+============================== 9 passed in 19.58s ==============================
+== random_on_card.py, the fixed cases, round 2
+exit 0
+3578 MiB at most
+76 cases in 4.0 minutes, 0 failed: []
+-- the messages of epg_on_card_1.txt of gpt10-o3, counted
+    109 RuntimeError: Expected all tensors to be on the same device, but found at least two devices, cuda:0 and cpu!
+     25 Failed: invalid inputs reached a kernel
+     12 Failed: invalid profile reached mrlang_cuda_epg_adjoint
+     12 AssertionError: assert 'func.func @m...  return\n}\n' == 'func.func @m...  return\n}\n'
+      4 AssertionError: The values for attribute 'device' do not match: cpu != cuda:0.
+      1 ValueError: invalid EPG profile descriptor
+      1 RuntimeError: setStorage: sizes [1, 10], strides [10, 1], storage offset 0, and itemsize 4 requiring a storage size of 40 are out of bounds for storage of size 4
+      1 Failed: DID NOT RAISE ValueError
+      1 Failed: DID NOT RAISE RuntimeError
+-- random_on_card.py, round 1
+0 slices 2.8 s {'encoding': 1.3, 'solve': 0.2, 'gradient': 0.4, 'long': 0.9} 0 by line kernels
+1 cine 0.4 s {'encoding': 0.2, 'solve': 0.2} 23 by line kernels
+2 volume 5.4 s {'encoding': 1.1, 'solve': 3.9} 109 by line kernels
+src/mrlang/_encodings.py:959: UserWarning: Converting a tensor with requires_grad=True to a scalar may lead to unexpected behavior.
+Consider using tensor.detach() first. (Triggered internally at /__w/pytorch/pytorch/torch/csrc/autograd/generated/python_variable_methods.cpp:820.)
+  if float((per_shot[:, 0] - whole).abs().max()) > _ON_GRID:
+3 stack 7.4 s {'encoding': 3.6, 'solve': 0.5, 'gradient': 3.3} 84 by line kernels
+4 lines 0.6 s {'encoding': 0.2, 'solve': 0.3} 0 by line kernels
+5 basis 2.8 s {'encoding': 1.2, 'solve': 1.7} 0 by line kernels
+6 cine 1.3 s {'encoding': 0.3, 'solve': 0.1, 'gradient': 0.5, 'long': 0.3} 0 by line kernels
+7 radial 12.6 s {'encoding': 10.1, 'solve': 2.5} 77 by line kernels
+8 slices 0.5 s {'encoding': 0.3, 'solve': 0.1} 0 by line kernels
+9 wave 1.3 s {'encoding': 0.3, 'solve': 0.2, 'gradient': 0.7} 0 by line kernels
+10 lines 8.1 s {'encoding': 2.5, 'solve': 5.2} 71 by line kernels
+11 coefficients 0.9 s {'encoding': 0.6, 'solve': 0.3} 0 by line kernels
+12 shots 2.2 s {'encoding': 1.4, 'solve': 0.4, 'long': 0.4} 68 by line kernels
+13 stack 4.3 s {'encoding': 2.9, 'solve': 1.3} 10 by line kernels
+14 volume 0.6 s {'encoding': 0.3, 'solve': 0.3} 0 by line kernels
+15 flat 0.6 s {'encoding': 0.4, 'solve': 0.2} 14 by line kernels
+16 slices 2.1 s {'encoding': 1.2, 'solve': 0.7} 1 by line kernels
+17 cine 0.4 s {'encoding': 0.2, 'solve': 0.1} 0 by line kernels
+18 volume 0.8 s {'encoding': 0.1, 'solve': 0.1, 'gradient': 0.3, 'long': 0.3} 0 by line kernels
+19 stack 4.6 s {'encoding': 3.2, 'solve': 1.4} 42 by line kernels
+20 lines 8.0 s {'encoding': 1.5, 'solve': 6.5} 295 by line kernels
+21 basis 0.9 s {'encoding': 0.7, 'solve': 0.2} 22 by line kernels
+22 cine 1.7 s {'encoding': 1.2, 'solve': 0.5} 30 by line kernels
+23 radial 13.7 s {'encoding': 10.2, 'solve': 3.4} 237 by line kernels
+24 slices 1.3 s {'encoding': 0.1, 'solve': 0.0, 'gradient': 0.4, 'long': 0.7} 0 by line kernels
+25 wave 0.3 s {'encoding': 0.2, 'solve': 0.1} 19 by line kernels
+26 lines 1.5 s {'encoding': 1.2, 'solve': 0.3} 0 by line kernels
+27 coefficients 0.4 s {'encoding': 0.2, 'solve': 0.2} 33 by line kernels
+28 shots 0.8 s {'encoding': 0.2, 'solve': 0.6} 0 by line kernels
+29 stack 1.7 s {'encoding': 1.2, 'solve': 0.5} 4 by line kernels
+30 volume 5.1 s {'encoding': 1.5, 'solve': 0.8, 'long': 2.5} 16 by line kernels
+31 flat 4.7 s {'encoding': 0.1, 'solve': 4.7} 99 by line kernels
+32 slices 0.5 s {'encoding': 0.2, 'solve': 0.2} 0 by line kernels
+33 cine 0.5 s {'encoding': 0.1, 'solve': 0.1, 'gradient': 0.3} 0 by line kernels
+34 volume 1.3 s {'encoding': 0.3, 'solve': 1.0} 0 by line kernels
+35 stack 0.3 s {'encoding': 0.2, 'solve': 0.1} 27 by line kernels
+36 lines 1.4 s {'encoding': 0.1, 'solve': 0.2, 'gradient': 0.5, 'long': 0.6} 0 by line kernels
+37 basis 5.2 s {'encoding': 3.4, 'solve': 1.7} 102 by line kernels
+38 cine 0.8 s {'encoding': 0.4, 'solve': 0.3} 0 by line kernels
+39 radial 20.9 s {'encoding': 4.3, 'solve': 16.6} 65 by line kernels
+40 slices 0.5 s {'encoding': 0.3, 'solve': 0.2} 0 by line kernels
+41 wave 0.3 s {'encoding': 0.1, 'solve': 0.1} 44 by line kernels
+42 lines 3.4 s {'encoding': 2.0, 'solve': 0.3, 'long': 1.0} 28 by line kernels
+43 coefficients 3.1 s {'encoding': 1.1, 'solve': 2.0} 0 by line kernels
+44 shots 1.7 s {'encoding': 1.2, 'solve': 0.5} 17 by line kernels
+45 stack 7.0 s {'encoding': 6.0, 'solve': 1.0} 112 by line kernels
+46 volume 0.2 s {'encoding': 0.1, 'solve': 0.1} 0 by line kernels
+47 flat 0.4 s {'encoding': 0.3, 'solve': 0.1} 23 by line kernels
+48 slices 5.9 s {'encoding': 0.2, 'solve': 0.1, 'gradient': 0.4, 'long': 5.2} 117 by line kernels
+49 cine 0.4 s {'encoding': 0.2, 'solve': 0.1} 0 by line kernels
+50 volume 2.9 s {'encoding': 2.0, 'solve': 0.7} 42 by line kernels
+51 stack 1.2 s {'encoding': 0.3, 'solve': 0.1, 'gradient': 0.8} 334 by line kernels
+52 lines 1.5 s {'encoding': 0.9, 'solve': 0.6} 48 by line kernels
+53 basis 7.7 s {'encoding': 6.2, 'solve': 1.5} 230 by line kernels
+54 cine 4.6 s {'encoding': 0.1, 'solve': 0.2, 'gradient': 0.3, 'long': 4.0} 0 by line kernels (243 products to the plain kernel, 0 not: lengths [82, 262])
+55 radial 11.5 s {'encoding': 8.7, 'solve': 2.9} 32 by line kernels
+56 slices 4.9 s {'encoding': 0.0, 'solve': 4.9} 230 by line kernels
+57 wave 2.3 s {'encoding': 0.9, 'solve': 1.2} 33 by line kernels
+58 lines 0.5 s {'encoding': 0.1, 'solve': 0.4} 0 by line kernels
+59 coefficients 1.1 s {'encoding': 0.8, 'solve': 0.3} 0 by line kernels
+60 shots 1.2 s {'encoding': 0.3, 'solve': 0.0, 'gradient': 0.4, 'long': 0.5} 0 by line kernels
+61 stack 3.5 s {'encoding': 2.5, 'solve': 1.0} 2 by line kernels
+62 volume 4.5 s {'encoding': 4.3, 'solve': 0.1} 236 by line kernels
+63 flat 5.2 s {'encoding': 4.5, 'solve': 0.1, 'gradient': 0.6} 218 by line kernels
+64 slices 0.4 s {'encoding': 0.2, 'solve': 0.2} 36 by line kernels
+65 cine 0.2 s {'encoding': 0.1, 'solve': 0.1} 0 by line kernels
+66 volume 1.1 s {'encoding': 0.1, 'solve': 0.4, 'long': 0.5} 0 by line kernels
+67 stack 11.1 s {'encoding': 7.7, 'solve': 3.3} 6 by line kernels (42 products to the plain kernel, 6 not: lengths [15])
+68 lines 0.4 s {'encoding': 0.1, 'solve': 0.3} 0 by line kernels
+69 basis 17.8 s {'encoding': 3.1, 'solve': 14.7} 2251 by line kernels
+70 cine 6.0 s {'encoding': 0.2, 'solve': 5.8} 50 by line kernels (13 products to the plain kernel, 50 not: lengths [74])
+71 radial 19.0 s {'encoding': 12.6, 'solve': 6.4} 15 by line kernels
+615166 volume 6.2 s {'encoding': 5.1, 'solve': 0.9} 28 by line kernels
+615164 shots 3.1 s {'encoding': 1.2, 'solve': 1.9} 172 by line kernels
+700043 coefficients 1.5 s {'encoding': 1.4, 'solve': 0.2} 0 by line kernels
+700652 with {'MRLANG_PLANES': '0'}:
+700652 shots 5.3 s {'encoding': 1.2, 'solve': 3.9} 0 by line kernels
+1034 MiB at most
+1 cases in 0.1 minutes, 0 failed: []
+3578 MiB at most
+76 cases in 4.6 minutes, 0 failed: []
+-- round 2
+0 slices 2.7 s {'encoding': 1.3, 'solve': 0.2, 'gradient': 0.3, 'long': 0.8} 0 by line kernels
+1 cine 0.3 s {'encoding': 0.2, 'solve': 0.2} 23 by line kernels
+2 volume 5.3 s {'encoding': 1.0, 'solve': 3.9} 109 by line kernels
+src/mrlang/_encodings.py:959: UserWarning: Converting a tensor with requires_grad=True to a scalar may lead to unexpected behavior.
+Consider using tensor.detach() first. (Triggered internally at /__w/pytorch/pytorch/torch/csrc/autograd/generated/python_variable_methods.cpp:820.)
+  if float((per_shot[:, 0] - whole).abs().max()) > _ON_GRID:
+3 stack 4.5 s {'encoding': 1.3, 'solve': 0.5, 'gradient': 2.6} 84 by line kernels
+4 lines 0.5 s {'encoding': 0.2, 'solve': 0.3} 0 by line kernels
+5 basis 2.6 s {'encoding': 0.9, 'solve': 1.7} 0 by line kernels
+6 cine 1.2 s {'encoding': 0.1, 'solve': 0.1, 'gradient': 0.5, 'long': 0.4} 0 by line kernels
+7 radial 10.4 s {'encoding': 7.9, 'solve': 2.5} 77 by line kernels
+8 slices 0.2 s {'encoding': 0.1, 'solve': 0.1} 0 by line kernels
+9 wave 0.9 s {'encoding': 0.1, 'solve': 0.2, 'gradient': 0.6} 0 by line kernels
+10 lines 7.4 s {'encoding': 1.9, 'solve': 5.2} 71 by line kernels
+11 coefficients 0.9 s {'encoding': 0.6, 'solve': 0.3} 0 by line kernels
+12 shots 1.6 s {'encoding': 0.7, 'solve': 0.4, 'long': 0.4} 68 by line kernels
+13 stack 4.3 s {'encoding': 2.9, 'solve': 1.3} 10 by line kernels
+14 volume 0.6 s {'encoding': 0.2, 'solve': 0.3} 0 by line kernels
+15 flat 0.6 s {'encoding': 0.4, 'solve': 0.2} 14 by line kernels
+16 slices 1.5 s {'encoding': 0.6, 'solve': 0.7} 1 by line kernels
+17 cine 0.2 s {'encoding': 0.1, 'solve': 0.1} 0 by line kernels
+18 volume 0.8 s {'encoding': 0.1, 'solve': 0.1, 'gradient': 0.3, 'long': 0.3} 0 by line kernels
+19 stack 4.6 s {'encoding': 3.2, 'solve': 1.4} 42 by line kernels
+20 lines 7.4 s {'encoding': 0.9, 'solve': 6.5} 295 by line kernels
+21 basis 0.8 s {'encoding': 0.6, 'solve': 0.2} 22 by line kernels
+22 cine 1.6 s {'encoding': 1.2, 'solve': 0.5} 30 by line kernels
+23 radial 13.6 s {'encoding': 10.2, 'solve': 3.4} 237 by line kernels
+24 slices 1.3 s {'encoding': 0.1, 'solve': 0.1, 'gradient': 0.4, 'long': 0.7} 0 by line kernels
+25 wave 0.3 s {'encoding': 0.2, 'solve': 0.1} 19 by line kernels
+26 lines 1.4 s {'encoding': 1.1, 'solve': 0.2} 0 by line kernels
+27 coefficients 0.4 s {'encoding': 0.2, 'solve': 0.2} 33 by line kernels
+28 shots 0.8 s {'encoding': 0.2, 'solve': 0.6} 0 by line kernels
+29 stack 1.6 s {'encoding': 1.1, 'solve': 0.5} 4 by line kernels
+30 volume 5.2 s {'encoding': 1.4, 'solve': 0.8, 'long': 2.6} 16 by line kernels
+31 flat 4.6 s {'encoding': 0.1, 'solve': 4.5} 99 by line kernels
+32 slices 0.5 s {'encoding': 0.2, 'solve': 0.2} 0 by line kernels
+33 cine 0.5 s {'encoding': 0.1, 'solve': 0.1, 'gradient': 0.3} 0 by line kernels
+34 volume 1.3 s {'encoding': 0.3, 'solve': 1.0} 0 by line kernels
+35 stack 0.3 s {'encoding': 0.2, 'solve': 0.1} 27 by line kernels
+36 lines 1.4 s {'encoding': 0.1, 'solve': 0.2, 'gradient': 0.5, 'long': 0.6} 0 by line kernels
+37 basis 3.5 s {'encoding': 1.8, 'solve': 1.7} 102 by line kernels
+38 cine 0.7 s {'encoding': 0.3, 'solve': 0.4} 0 by line kernels
+39 radial 18.8 s {'encoding': 2.1, 'solve': 16.7} 65 by line kernels
+40 slices 0.4 s {'encoding': 0.2, 'solve': 0.2} 0 by line kernels
+41 wave 0.2 s {'encoding': 0.1, 'solve': 0.1} 44 by line kernels
+42 lines 2.5 s {'encoding': 1.1, 'solve': 0.3, 'long': 1.1} 28 by line kernels
+43 coefficients 3.1 s {'encoding': 1.1, 'solve': 2.0} 0 by line kernels
+44 shots 1.9 s {'encoding': 1.3, 'solve': 0.5} 17 by line kernels
+45 stack 2.9 s {'encoding': 1.9, 'solve': 1.0} 112 by line kernels
+46 volume 0.2 s {'encoding': 0.1, 'solve': 0.1} 0 by line kernels
+47 flat 0.4 s {'encoding': 0.2, 'solve': 0.2} 23 by line kernels
+48 slices 6.9 s {'encoding': 0.1, 'solve': 0.1, 'gradient': 0.4, 'long': 6.3} 117 by line kernels
+49 cine 0.4 s {'encoding': 0.3, 'solve': 0.1} 0 by line kernels
+50 volume 2.2 s {'encoding': 1.3, 'solve': 0.7} 42 by line kernels
+51 stack 1.2 s {'encoding': 0.3, 'solve': 0.1, 'gradient': 0.8} 334 by line kernels
+52 lines 1.5 s {'encoding': 0.9, 'solve': 0.6} 48 by line kernels
+53 basis 7.8 s {'encoding': 6.2, 'solve': 1.5} 230 by line kernels
+54 cine 5.0 s {'encoding': 0.1, 'solve': 0.2, 'gradient': 0.3, 'long': 4.4} 0 by line kernels (243 products to the plain kernel, 0 not: lengths [82, 262])
+55 radial 7.7 s {'encoding': 4.8, 'solve': 2.9} 32 by line kernels
+56 slices 5.0 s {'encoding': 0.0, 'solve': 5.0} 230 by line kernels
+57 wave 2.3 s {'encoding': 0.9, 'solve': 1.2} 33 by line kernels
+58 lines 0.5 s {'encoding': 0.1, 'solve': 0.4} 0 by line kernels
+59 coefficients 0.9 s {'encoding': 0.6, 'solve': 0.3} 0 by line kernels
+60 shots 1.1 s {'encoding': 0.2, 'solve': 0.0, 'gradient': 0.4, 'long': 0.5} 0 by line kernels
+61 stack 3.3 s {'encoding': 2.3, 'solve': 1.0} 2 by line kernels
+62 volume 4.6 s {'encoding': 4.4, 'solve': 0.1} 236 by line kernels
+63 flat 5.2 s {'encoding': 4.5, 'solve': 0.1, 'gradient': 0.5} 218 by line kernels
+64 slices 0.4 s {'encoding': 0.2, 'solve': 0.2} 36 by line kernels
+65 cine 0.2 s {'encoding': 0.1, 'solve': 0.1} 0 by line kernels
+66 volume 1.1 s {'encoding': 0.1, 'solve': 0.4, 'long': 0.5} 0 by line kernels
+67 stack 11.0 s {'encoding': 7.7, 'solve': 3.3} 6 by line kernels (42 products to the plain kernel, 6 not: lengths [15])
+68 lines 0.5 s {'encoding': 0.1, 'solve': 0.3} 0 by line kernels
+69 basis 16.9 s {'encoding': 2.1, 'solve': 14.8} 2251 by line kernels
+70 cine 0.8 s {'encoding': 0.2, 'solve': 0.6} 50 by line kernels (13 products to the plain kernel, 50 not: lengths [74])
+71 radial 15.1 s {'encoding': 8.8, 'solve': 6.4} 15 by line kernels
+615166 volume 6.3 s {'encoding': 5.1, 'solve': 0.9} 28 by line kernels
+615164 shots 2.4 s {'encoding': 0.5, 'solve': 1.9} 172 by line kernels
+700043 coefficients 1.6 s {'encoding': 1.4, 'solve': 0.2} 0 by line kernels
+700652 with {'MRLANG_PLANES': '0'}:
+700652 shots 5.4 s {'encoding': 1.2, 'solve': 4.0} 0 by line kernels
+1034 MiB at most
+1 cases in 0.1 minutes, 0 failed: []
+3578 MiB at most
+76 cases in 4.0 minutes, 0 failed: []

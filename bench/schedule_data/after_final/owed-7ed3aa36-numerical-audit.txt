@@ -1,0 +1,61 @@
+As the test stands it runs on a processor. "on_card" runs put what the test itself makes on the card (no other change): not asked for by the tests, kept to see what is refused there.
+main 7ed3aa362f362ade9a18c1e1732a21df2c2dcae6
+== on_card: -p oncard -s src/tests/test_trainable_nufft_solve.py src/tests/test_fixed_point_reference.py src/tests/test_root_response.py src/tests/test_cpu_moment_reference.py src/tests/test_cpu_transform_envelope.py | exit 1, 9 s
+tests that put something on the card: 69 of 70
+FAILED src/tests/test_trainable_nufft_solve.py::test_joint - ValueError: need...
+FAILED src/tests/test_trainable_nufft_solve.py::test_fixed_points_learn_maps
+FAILED src/tests/test_trainable_nufft_solve.py::test_points_only - ValueError...
+FAILED src/tests/test_trainable_nufft_solve.py::test_real_weight_refresh_and_version
+FAILED src/tests/test_trainable_nufft_solve.py::test_inputs_must_match_during_backward[trajectory]
+FAILED src/tests/test_trainable_nufft_solve.py::test_inputs_must_match_during_backward[replacement]
+FAILED src/tests/test_trainable_nufft_solve.py::test_inputs_must_match_during_backward[fixed]
+FAILED src/tests/test_trainable_nufft_solve.py::test_only_direct_pairs_and_image_budget
+FAILED src/tests/test_root_response.py::test_nonlinear_state_curvature - Valu...
+FAILED src/tests/test_root_response.py::test_joint_ist[dtype0] - ValueError: ...
+FAILED src/tests/test_root_response.py::test_joint_ist[dtype1] - ValueError: ...
+FAILED src/tests/test_root_response.py::test_grappa_calibration[dtype0] - Val...
+FAILED src/tests/test_root_response.py::test_grappa_calibration[dtype1] - Val...
+FAILED src/tests/test_root_response.py::test_refusals - ValueError: need fini...
+FAILED src/tests/test_root_response.py::test_one_finite_step_vs_stationary[True]
+FAILED src/tests/test_root_response.py::test_one_finite_step_vs_stationary[False]
+FAILED src/tests/test_root_response.py::test_local_selection_among_multiple_roots[1.0]
+FAILED src/tests/test_root_response.py::test_local_selection_among_multiple_roots[-1.0]
+FAILED src/tests/test_root_response.py::test_line_search_candidate_requires_stationarity
+FAILED src/tests/test_cpu_moment_reference.py::test_coupled_response[dtype0]
+FAILED src/tests/test_cpu_moment_reference.py::test_coupled_response[dtype1]
+=================== 21 failed, 49 passed, 1 warning in 7.29s ===================
+src/tests/test_cpu_moment_reference.py::test_moments[0.0-1.0-False-False] moment False False 0.0 1.0 2.6022514787449325e-07 1.8600967366388943e-07
+src/tests/test_cpu_moment_reference.py::test_moments[0.0-1.0-False-True] moment True False 0.0 1.0 1.8625863296151124e-07 1.3135790499774203e-07
+src/tests/test_cpu_moment_reference.py::test_moments[0.0-1.0-True-False] moment False True 0.0 1.0 2.919434851644809e-07 1.8603733953348467e-07
+src/tests/test_cpu_moment_reference.py::test_moments[0.0-1.0-True-True] moment True True 0.0 1.0 2.4205903526031136e-07 1.8261259793206364e-07
+src/tests/test_cpu_moment_reference.py::test_moments[1024.0-0.25-False-False] moment False False 1024.0 0.25 3.705690483357671e-07 2.1467599942148752e-07
+src/tests/test_cpu_moment_reference.py::test_moments[1024.0-0.25-False-True] moment True False 1024.0 0.25 2.850585023583818e-07 2.0997473604289496e-07
+src/tests/test_cpu_moment_reference.py::test_moments[0.0-1099511627776.0-False-False] moment False False 0.0 1099511627776.0 2.6022514787449325e-07 1.8600967366388943e-07
+src/tests/test_cpu_moment_reference.py::test_moments[0.0-1099511627776.0-False-True] moment True False 0.0 1099511627776.0 1.8625863296151124e-07 1.3135790499774203e-07
+src/tests/test_cpu_moment_reference.py::test_moments[0.0-1099511627776.0-True-False] moment False True 0.0 1099511627776.0 2.919434851644809e-07 1.8603733953348467e-07
+src/tests/test_cpu_moment_reference.py::test_moments[0.0-1099511627776.0-True-True] moment True True 0.0 1099511627776.0 2.4205903526031136e-07 1.8261259793206364e-07
+src/tests/test_cpu_transform_envelope.py::test_transform_envelope[None-shape0-torch] torch (5, 7) None 1.397e-07 1.051e-07 7.453e-08 7.543e-08 2.921e-08 1.226e-07 1.202e-07 3.338e-06 0.0001142
+src/tests/test_cpu_transform_envelope.py::test_transform_envelope[None-shape0-built-in] built-in (5, 7) None 1.397e-07 1.051e-07 7.453e-08 7.543e-08 2.921e-08 1.226e-07 1.202e-07 3.338e-06 0.0001142
+src/tests/test_cpu_transform_envelope.py::test_transform_envelope[None-shape1-torch] torch (4, 5, 6) None 1.001e-07 9.382e-08 5.751e-08 5.662e-08 1.443e-08 1.12e-07 1.197e-07 4.111e-06 0.0004327
+src/tests/test_cpu_transform_envelope.py::test_transform_envelope[None-shape1-built-in] built-in (4, 5, 6) None 1.001e-07 9.382e-08 5.751e-08 5.662e-08 1.443e-08 1.12e-07 1.197e-07 4.111e-06 0.0004327
+src/tests/test_cpu_transform_envelope.py::test_transform_envelope[0.001-shape0-torch] torch (5, 7) 0.001 0.0005648 0.0005084 0.0004577 0.0004577 0.0001348 1.355e-07 1.707e-07 0.01497 0.534 0.0004867 0
+src/tests/test_cpu_transform_envelope.py::test_transform_envelope[0.001-shape0-built-in] built-in (5, 7) 0.001 0.0005648 0.0005084 0.0004577 0.0004577 0.0001348 1.355e-07 1.707e-07 0.01497 0.534 0.000
+src/tests/test_cpu_transform_envelope.py::test_transform_envelope[0.001-shape1-torch] torch (4, 5, 6) 0.001 0.0002609 0.0005166 0.0005115 0.0005115 6.804e-05 6.499e-08 1.467e-07 0.01189 0.9492 0.00050
+src/tests/test_cpu_transform_envelope.py::test_transform_envelope[0.001-shape1-built-in] built-in (4, 5, 6) 0.001 0.0002609 0.0005166 0.0005115 0.0005115 6.804e-05 6.499e-08 1.467e-07 0.01189 0.9492 0
+src/tests/test_cpu_transform_envelope.py::test_transform_envelope[1e-06-shape0-torch] torch (5, 7) 1e-06 7.549e-07 7.709e-07 7.761e-07 7.627e-07 3.11e-07 1.256e-07 1.177e-07 2.811e-05 0.0009028 9.559e
+src/tests/test_cpu_transform_envelope.py::test_transform_envelope[1e-06-shape0-built-in] built-in (5, 7) 1e-06 7.549e-07 7.709e-07 7.761e-07 7.627e-07 3.11e-07 1.256e-07 1.177e-07 2.811e-05 0.0009028 
+src/tests/test_cpu_transform_envelope.py::test_transform_envelope[1e-06-shape1-torch] torch (4, 5, 6) 1e-06 4.122e-07 9.603e-07 8.987e-07 8.987e-07 1.632e-07 5.572e-08 1.022e-07 2.852e-05 0.001659 8.0
+src/tests/test_cpu_transform_envelope.py::test_transform_envelope[1e-06-shape1-built-in] built-in (4, 5, 6) 1e-06 4.122e-07 9.603e-07 8.987e-07 8.987e-07 1.631e-07 5.572e-08 1.022e-07 2.852e-05 0.0016
+ridge 0.1 0.001 100 0.0015799711193740698 0.010599416746474103
+ridge 2.0 0.001 100 0.0009065215185227913 0.0014337757975137983
+src/tests/test_cpu_transform_envelope.py::test_reconstruction_residual[1e-06-2.0-0.1] ridge 0.1 1e-06 1 0.7934017810680523 5.802652605993023
+ridge 0.1 1e-06 100 4.072986509988398e-06 2.3829760618239852e-05
+src/tests/test_cpu_transform_envelope.py::test_reconstruction_residual[1e-06-2.0-2.0] ridge 2.0 1e-06 1 0.3138445932272732 0.5954469077689248
+ridge 2.0 1e-06 100 1.5786889751325706e-06 2.427133301543989e-06
+== processor_only: compiler/test/test_packed_map_numerics.py compiler/test/test_solver_half_numerics.py compiler/test/test_cpu_reduction_numerics.py compiler/test/test_source_partition.py | exit 0, 10 s
+==================== 17 passed, 54 subtests passed in 9.24s ====================
+-- the messages of on_card.txt of gpt10-o4, counted
+     13 ValueError: need finite detached CPU tensors of matching shapes and dtypes
+      5 ValueError: need finite CPU float32 trajectories and FP32 weights and basis
+      2 ValueError: need full precision CPU encoding weights
+      1 AssertionError: Regex pattern did not match.

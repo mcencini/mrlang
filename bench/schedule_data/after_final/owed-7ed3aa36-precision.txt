@@ -1,0 +1,116 @@
+As the test stands it runs on a processor. "on_card" runs put what the test itself makes on the card (no other change): not asked for by the tests, kept to see what is refused there.
+main 7ed3aa362f362ade9a18c1e1732a21df2c2dcae6
+== as_it_is: src/tests/test_card_package.py src/tests/test_precision_cancellation.py src/tests/test_precision_defaults.py src/tests/test_precision_policy.py src/tests/test_precision_program.py src/tests/test_precision_recovery.py src/tests/test_precision_solve
+======================== 121 passed, 1 warning in 5.63s ========================
+== on_card: -p oncard src/tests/test_card_package.py src/tests/test_precision_cancellation.py src/tests/test_precision_defaults.py src/tests/test_precision_policy.py src/tests/test_precision_program.py src/tests/test_precision_recovery.py src/tests/test_precis
+tests that put something on the card: 114 of 121
+=================== 95 failed, 26 passed, 1 warning in 7.12s ===================
+== with_compiler: src/tests/test_operator_precision.py | exit 0, 4 s
+============================== 51 passed in 2.78s ==============================
+-- the messages of on_card.txt of gpt10-o1, counted
+     45 ValueError: need CPU weights
+     29 ValueError: need complex64 data of the encoding output shape in memory of cpu
+      4 ValueError: need a finite contiguous complex64 CPU example of the input shape
+      4 TypeError: expected CPU float32 or complex64
+      3 ValueError: need a fixed nonempty complex64 CPU tensor of shape (4, 3, 5)
+      3 ValueError: need a fixed nonempty complex64 CPU tensor of shape (3, 3, 5)
+      3 AssertionError: Regex pattern did not match.
+      2 ValueError: need finite fixed FP32 or complex64 CPU weights
+      1 ValueError: need dense real FP32 CPU matrices at two or more sites
+      1 AttributeError: _kernels/lines_cpu_x86-64-v4.so: undefined symbol: mrlang_lines_stream. Did you mean: 'mrlang_lines_any'?
+-- which failed when put on the card
+src/tests/test_precision_cancellation.py::test_compact_correction_preserves_original_canceling_rhs[None-2.465190328815662e-32]
+src/tests/test_precision_cancellation.py::test_compact_correction_preserves_original_canceling_rhs[None-1.0]
+src/tests/test_precision_cancellation.py::test_compact_correction_preserves_original_canceling_rhs[None-4.056481920730334e+31]
+src/tests/test_precision_cancellation.py::test_compact_correction_preserves_original_canceling_rhs[jacobi-2.465190328815662e-32]
+src/tests/test_precision_cancellation.py::test_compact_correction_preserves_original_canceling_rhs[jacobi-1.0]
+src/tests/test_precision_cancellation.py::test_compact_correction_preserves_original_canceling_rhs[jacobi-4.056481920730334e+31]
+src/tests/test_precision_cancellation.py::test_implicit_response_does_not_round_away_a_data_direction
+src/tests/test_precision_policy.py::test_coil_objective_and_correlated_noise
+src/tests/test_precision_policy.py::test_fixed_jacobian[jvp-locker]
+src/tests/test_precision_policy.py::test_fixed_jacobian[jvp-echo]
+src/tests/test_precision_policy.py::test_fixed_jacobian[vjp-locker]
+src/tests/test_precision_policy.py::test_fixed_jacobian[vjp-echo]
+src/tests/test_precision_policy.py::test_fixed_jacobian[normal-locker]
+src/tests/test_precision_policy.py::test_fixed_jacobian[normal-echo]
+src/tests/test_precision_policy.py::test_tiled_int8_and_no_reference
+src/tests/test_precision_policy.py::test_nonfinite_and_limits
+src/tests/test_precision_policy.py::test_shared_target_and_loss_cancellation
+src/tests/test_precision_policy.py::test_tuned_program_recovers_full_result
+src/tests/test_precision_program.py::test_controlled_ir_and_forecast
+src/tests/test_precision_program.py::test_only_int8_fits
+src/tests/test_precision_program.py::test_pinned_and_shared
+src/tests/test_precision_recovery.py::test_repeatable_recovery[diverging]
+src/tests/test_precision_recovery.py::test_repeatable_recovery[underflow]
+src/tests/test_precision_recovery.py::test_repeatable_recovery[overflow]
+src/tests/test_precision_recovery.py::test_repeatable_recovery[unavailable]
+src/tests/test_precision_recovery.py::test_repeatable_recovery[condition]
+src/tests/test_precision_recovery.py::test_refuse_when_rescue_diverges
+src/tests/test_precision_recovery.py::test_implicit_through_active_set[980]
+src/tests/test_precision_recovery.py::test_implicit_through_active_set[981]
+src/tests/test_precision_recovery.py::test_implicit_through_active_set[982]
+src/tests/test_precision_recovery.py::test_label_transition_is_not_a_smooth_derivative
+src/tests/test_precision_solve.py::test_weighted_two_axis[single-False-phase]
+src/tests/test_precision_solve.py::test_weighted_two_axis[single-False-real]
+src/tests/test_precision_solve.py::test_weighted_two_axis[single-False-complex]
+src/tests/test_precision_solve.py::test_weighted_two_axis[single-True-phase]
+src/tests/test_precision_solve.py::test_weighted_two_axis[single-True-real]
+src/tests/test_precision_solve.py::test_weighted_two_axis[single-True-complex]
+src/tests/test_precision_solve.py::test_weighted_two_axis[double-False-phase]
+src/tests/test_precision_solve.py::test_weighted_two_axis[double-False-real]
+src/tests/test_precision_solve.py::test_weighted_two_axis[double-False-complex]
+src/tests/test_precision_solve.py::test_weighted_two_axis[double-True-phase]
+src/tests/test_precision_solve.py::test_weighted_two_axis[double-True-real]
+src/tests/test_precision_solve.py::test_weighted_two_axis[double-True-complex]
+src/tests/test_precision_solve.py::test_precision_retry_and_pins
+src/tests/test_precision_solve.py::test_local_error_rejects_small_but_amplified_residual
+src/tests/test_precision_solve.py::test_gram_and_vector_budgets
+src/tests/test_precision_solve.py::test_cg_and_input_guards
+src/tests/test_operator_precision.py::test_joint_budget_favors_larger_saving
+src/tests/test_operator_precision.py::test_normal_shares_physical_weights_and_owns_snapshot
+src/tests/test_operator_precision.py::test_pass_workspace_counts_against_budget
+src/tests/test_operator_precision.py::test_matrix_and_diagonal_against_double[False]
+src/tests/test_operator_precision.py::test_matrix_and_diagonal_against_double[True]
+src/tests/test_operator_precision.py::test_selected_form_lowers_with_original_arithmetic
+src/tests/test_operator_precision.py::test_backend_rejection_retries_full
+src/tests/test_operator_precision.py::test_format_constraints
+src/tests/test_operator_precision.py::test_export_does_not_retain_expanded_weight
+src/tests/test_operator_precision.py::test_shared_normal_bound_by_dense_singular_values
+src/tests/test_operator_precision.py::test_sample_blocks[False-False-False]
+src/tests/test_operator_precision.py::test_sample_blocks[False-False-True]
+src/tests/test_operator_precision.py::test_sample_blocks[False-True-False]
+src/tests/test_operator_precision.py::test_sample_blocks[False-True-True]
+src/tests/test_operator_precision.py::test_sample_blocks[True-False-False]
+src/tests/test_operator_precision.py::test_sample_blocks[True-False-True]
+src/tests/test_operator_precision.py::test_sample_blocks[True-True-False]
+src/tests/test_operator_precision.py::test_sample_blocks[True-True-True]
+src/tests/test_operator_precision.py::test_packed_normal_multiplicity_and_cap
+src/tests/test_operator_precision.py::test_matrix_broadcast_accounting[False]
+src/tests/test_operator_precision.py::test_matrix_broadcast_accounting[True]
+src/tests/test_operator_precision.py::test_matrix_group_distinguishes_storage_layout
+src/tests/test_operator_precision.py::test_projected_matrix[False]
+src/tests/test_operator_precision.py::test_projected_matrix[True]
+src/tests/test_operator_precision.py::test_block_mlir[dtype0-False]
+src/tests/test_operator_precision.py::test_block_mlir[dtype0-True]
+src/tests/test_operator_precision.py::test_block_mlir[dtype1-False]
+src/tests/test_operator_precision.py::test_block_mlir[dtype1-True]
+src/tests/test_operator_precision.py::test_reject_ambiguous_matrix_contracts
+src/tests/test_operator_precision.py::test_partial_projection_preserves_complex_tail
+src/tests/test_operator_precision.py::test_coil_plan_binds_measured_bf16_snapshot
+src/tests/test_operator_precision.py::test_broadcast_column_norm_uses_double_squares[1e-30]
+src/tests/test_operator_precision.py::test_broadcast_column_norm_uses_double_squares[1e+23]
+src/tests/test_operator_precision.py::test_nonfinite_component_cannot_hide_in_norm[inf]
+src/tests/test_operator_precision.py::test_nonfinite_component_cannot_hide_in_norm[nan]
+src/tests/test_operator_precision.py::test_broadcast_leading_axis_keeps_each_output
+src/tests/test_operator_precision.py::test_coil_norm_in_partial_final_tile[shape0]
+src/tests/test_operator_precision.py::test_coil_norm_in_partial_final_tile[shape1]
+src/tests/test_operator_precision.py::test_coil_norm_in_partial_final_tile[shape2]
+src/tests/test_operator_precision.py::test_coil_overflow_does_not_skip_nonfinite_later_tile
+src/tests/test_operator_precision.py::test_expected_uses_skips_unneeded_conversion
+src/tests/test_operator_precision.py::test_expected_uses_retries_after_rejection
+src/tests/test_operator_precision.py::test_expected_uses_matches_exhaustive_weighted_normal[1]
+src/tests/test_operator_precision.py::test_expected_uses_matches_exhaustive_weighted_normal[7]
+src/tests/test_operator_precision.py::test_expected_uses_matches_exhaustive_weighted_normal[24]
+src/tests/test_operator_precision.py::test_expected_uses_multiecho_matrix_against_double
+src/tests/test_operator_precision.py::test_deferred_overflow_keeps_coefficient_cap
+src/tests/test_operator_precision.py::test_rounding_majorant_recovers_after_intermediate_underflow

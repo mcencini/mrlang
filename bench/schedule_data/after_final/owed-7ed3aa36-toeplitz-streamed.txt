@@ -1,0 +1,40 @@
+main 7ed3aa362f362ade9a18c1e1732a21df2c2dcae6
+(16, 12, 16) rank none lines no plan 5.3e-07 5.3e-07 streamed 
+(16, 12, 16) rank none lines plan first 5.3e-07 5.3e-07 streamed 
+(16, 12, 16) rank none sets no plan 1.4e-07 1.5e-07 streamed 
+(16, 12, 16) rank none sets plan first 1.3e-07 1.3e-07 streamed 
+(16, 12, 16) rank 1 lines no plan 5.7e-07 5.7e-07 streamed 
+(16, 12, 16) rank 1 lines plan first 5.8e-07 5.8e-07 streamed 
+(16, 12, 16) rank 1 sets no plan 1.4e-07 1.3e-07 streamed 
+(16, 12, 16) rank 1 sets plan first 1.6e-07 1.5e-07 streamed 
+(16, 12, 16) rank 3 lines no plan 8.0e-07 8.0e-07 streamed 
+(16, 12, 16) rank 3 lines plan first 8.0e-07 8.0e-07 streamed 
+(16, 12, 16) rank 3 sets no plan 1.9e-07 1.9e-07 streamed 
+(16, 12, 16) rank 3 sets plan first 1.9e-07 1.8e-07 streamed 
+(32, 32, 32) rank none lines no plan 6.6e-07 6.6e-07 streamed 
+(32, 32, 32) rank none lines plan first 6.5e-07 6.5e-07 streamed 
+(32, 32, 32) rank none sets no plan 1.5e-07 1.5e-07 streamed 
+(32, 32, 32) rank none sets plan first 1.5e-07 1.5e-07 streamed 
+(32, 32, 32) rank 1 lines no plan 7.6e-07 7.6e-07 streamed 
+(32, 32, 32) rank 1 lines plan first 7.7e-07 7.7e-07 streamed 
+(32, 32, 32) rank 1 sets no plan 1.6e-07 1.6e-07 streamed 
+(32, 32, 32) rank 1 sets plan first 1.7e-07 1.6e-07 streamed 
+(32, 32, 32) rank 3 lines no plan 8.3e-07 8.3e-07 streamed 
+(32, 32, 32) rank 3 lines plan first 8.4e-07 8.4e-07 streamed 
+(32, 32, 32) rank 3 sets no plan 2.0e-07 2.0e-07 streamed 
+(32, 32, 32) rank 3 sets plan first 2.0e-07 2.0e-07 streamed 
+(64, 48, 56) rank none lines no plan 3.7e-06 3.7e-06 streamed 
+(64, 48, 56) rank none lines plan first 3.7e-06 3.7e-06 streamed 
+(64, 48, 56) rank none sets no plan 1.8e-07 1.7e-07 streamed 
+(64, 48, 56) rank none sets plan first 1.8e-07 1.7e-07 streamed 
+(64, 48, 56) rank 1 lines no plan 3.8e-06 3.8e-06 streamed 
+(64, 48, 56) rank 1 lines plan first 3.8e-06 3.8e-06 streamed 
+(64, 48, 56) rank 1 sets no plan 1.6e-07 1.6e-07 streamed 
+(64, 48, 56) rank 1 sets plan first 1.6e-07 1.6e-07 streamed 
+(64, 48, 56) rank 3 lines no plan 3.0e-06 3.0e-06 streamed 
+(64, 48, 56) rank 3 lines plan first 3.0e-06 3.0e-06 streamed 
+(64, 48, 56) rank 3 sets no plan 1.8e-07 1.8e-07 streamed 
+(64, 48, 56) rank 3 sets plan first 1.9e-07 1.9e-07 streamed 
+bad: 0
+== plan_first: src/tests/test_frontend.py -k a_plan_asked_for_before_the_first_unit | exit 0, 5 s
+====================== 4 passed, 898 deselected in 4.62s =======================

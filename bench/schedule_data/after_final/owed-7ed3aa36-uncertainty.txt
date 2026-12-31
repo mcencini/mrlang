@@ -1,0 +1,97 @@
+main 7ed3aa362f362ade9a18c1e1732a21df2c2dcae6
+== uncertainty: src/tests/test_uncertainty.py | exit 0, 426 s
+================= 615 passed, 5 warnings in 425.09s (0:07:05) ==================
+== bench/uncertainty.py on the card
+echoes once cuda 256^2, 8 coils, no budget: 0.03 s, 27 MiB
+echoes replicas cuda 256^2, 8 coils, no budget: 1.40 s, 61 MiB
+  median standard deviations 5.583e-03 2.646e-03
+bench/uncertainty.py:187: UserWarning: the derivative is not that of the program, however small the noise, and differs from it by this share of the noise, along one draw: (0,): 0.12. A solver that stops be
+  found = covariance(program, noise, **how)
+echoes probes cuda 256^2, 8 coils, no budget: 0.78 s, 63 MiB
+  linearity 0.12 0.01
+  median standard deviations 5.567e-03 2.657e-03
+  ratio 0.992, 5 to 95 % of voxels 0.78 to 1.26
+  ratio 1.001, 5 to 95 % of voxels 0.79 to 1.27
+echoes region cuda 256^2, 8 coils, no budget: 0.09 s, 77 MiB
+  median standard deviations 1.164e-04 7.593e-05
+joint once cuda 256^2, 8 coils, no budget: 0.49 s, 39 MiB
+joint replicas cuda 256^2, 8 coils, no budget: 24.32 s, 73 MiB
+  median standard deviations 4.323e-03 2.496e-03
+bench/uncertainty.py:187: UserWarning: the derivative is not that of the program, however small the noise, and differs from it by this share of the noise, along one draw: (0,): 0.21. A solver that stops be
+  found = covariance(program, noise, **how)
+joint probes cuda 256^2, 8 coils, no budget: 4.95 s, 75 MiB
+  linearity 0.21 0.02
+  median standard deviations 4.293e-03 2.503e-03
+  ratio 0.978, 5 to 95 % of voxels 0.76 to 1.25
+  ratio 1.001, 5 to 95 % of voxels 0.79 to 1.27
+joint region cuda 256^2, 8 coils, no budget: 0.67 s, 77 MiB
+  median standard deviations 1.138e-04 7.487e-05
+irgnm once cuda 256^2, 8 coils, no budget: 0.46 s, 36 MiB
+irgnm replicas cuda 256^2, 8 coils, no budget: 23.06 s, 70 MiB
+  median standard deviations 5.785e-03 2.707e-03
+bench/uncertainty.py:187: UserWarning: the derivative is not that of the program, however small the noise, and differs from it by this share of the noise, along one draw: (0,): 0.18. A solver that stops be
+  found = covariance(program, noise, **how)
+irgnm probes cuda 256^2, 8 coils, no budget: 4.77 s, 71 MiB
+  linearity 0.19 0.05
+  median standard deviations 5.794e-03 2.667e-03
+  ratio 0.986, 5 to 95 % of voxels 0.77 to 1.25
+  ratio 1.002, 5 to 95 % of voxels 0.78 to 1.29
+irgnm region cuda 256^2, 8 coils, no budget: 0.63 s, 79 MiB
+  median standard deviations 1.190e-04 7.801e-05
+varpro once cuda 256^2, 8 coils, no budget: 0.03 s, 10 MiB
+varpro replicas cuda 256^2, 8 coils, no budget: 1.39 s, 15 MiB
+  median standard deviations 9.464e-02
+varpro probes cuda 256^2, 8 coils, no budget: 0.35 s, 15 MiB
+  linearity 0.09
+  median standard deviations 9.445e-02
+  ratio 0.998, 5 to 95 % of voxels 0.79 to 1.27
+varpro region cuda 256^2, 8 coils, no budget: 0.09 s, 21 MiB
+  median standard deviations 2.452e-03
+fista once cuda 256^2, 8 coils, no budget: 0.01 s, 2 MiB
+fista replicas cuda 256^2, 8 coils, no budget: 0.40 s, 7 MiB
+  median standard deviations 2.674e-03
+fista probes cuda 256^2, 8 coils, no budget: 0.43 s, 8 MiB
+  linearity 0.00
+  median standard deviations 2.673e-03
+  ratio 0.999, 5 to 95 % of voxels 0.79 to 1.26
+fista region cuda 256^2, 8 coils, no budget: 0.06 s, 21 MiB
+  median standard deviations 6.236e-05
+fixed once cuda 256^2, 8 coils, no budget: 0.00 s, 2 MiB
+fixed replicas cuda 256^2, 8 coils, no budget: 0.20 s, 7 MiB
+  median standard deviations 2.672e-03
+fixed probes cuda 256^2, 8 coils, no budget: 0.69 s, 9 MiB
+  linearity 0.01
+  median standard deviations 2.673e-03
+  ratio 1.000, 5 to 95 % of voxels 0.79 to 1.27
+fixed region cuda 256^2, 8 coils, no budget: 0.06 s, 21 MiB
+  median standard deviations 6.235e-05
+admm once cuda 256^2, 8 coils, no budget: 0.03 s, 3 MiB
+admm replicas cuda 256^2, 8 coils, no budget: 1.66 s, 8 MiB
+  median standard deviations 2.218e-03
+admm probes cuda 256^2, 8 coils, no budget: 1.60 s, 10 MiB
+  linearity 0.20
+  median standard deviations 2.058e-03
+  ratio 0.929, 5 to 95 % of voxels 0.71 to 1.20
+admm region cuda 256^2, 8 coils, no budget: 0.12 s, 22 MiB
+  median standard deviations 6.151e-05
+unrolled once cuda 256^2, 8 coils, no budget: 0.01 s, 3 MiB
+unrolled replicas cuda 256^2, 8 coils, no budget: 0.65 s, 8 MiB
+  median standard deviations 2.218e-03
+unrolled probes cuda 256^2, 8 coils, no budget: 1.04 s, 15 MiB
+  linearity 0.20
+  median standard deviations 2.059e-03
+  ratio 0.929, 5 to 95 % of voxels 0.71 to 1.20
+unrolled region cuda 256^2, 8 coils, no budget: 0.09 s, 25 MiB
+  median standard deviations 6.151e-05
+pridu once cuda 256^2, 8 coils, no budget: 0.02 s, 3 MiB
+pridu replicas cuda 256^2, 8 coils, no budget: 0.91 s, 8 MiB
+  median standard deviations 2.218e-03
+pridu probes cuda 256^2, 8 coils, no budget: 7.03 s, 19 MiB
+  linearity 0.20
+  median standard deviations 2.058e-03
+  ratio 0.929, 5 to 95 % of voxels 0.71 to 1.20
+pridu region cuda 256^2, 8 coils, no budget: 0.07 s, 21 MiB
+  median standard deviations 6.151e-05
+== with a budget
+joint replicas cuda 256^2, 8 coils, 8GB budget: 24.43 s, 73 MiB
+  median standard deviations 4.323e-03 2.496e-03
