@@ -1,0 +1,52 @@
+{
+ "schemaVersion": 1,
+ "case": "variation",
+ "stage": "pytorch",
+ "revision": "e74adb02e03c74c54c3cbda0897dab5eaef5974f",
+ "scope": "development",
+ "configuration": {
+  "title": "ADMM, variation in planes",
+  "shape": [
+   192,
+   192,
+   192
+  ],
+  "coils": 8,
+  "more": [
+   1,
+   1,
+   true
+  ],
+  "iterations": 10,
+  "device": "cuda",
+  "threads": 16,
+  "torch": "2.14.1+cu130",
+  "processor": "NVIDIA A40"
+ },
+ "status": "ok",
+ "input_sha256": "efbef1e5bed3742c90842da5cd60cb869a736c981488b67a8222d462d47ee228",
+ "first_ms": 3055.9734319976997,
+ "from_truth": 0.005388516001403332,
+ "from_pytorch": 0.0,
+ "setup_peak_bytes": 3397386240,
+ "solving_bytes": 3397386240,
+ "solve_ms": [
+  [
+   2983.886514994083,
+   2984.077092987718
+  ],
+  [
+   2983.9212280057836,
+   2983.935335010756
+  ],
+  [
+   2983.579130988801,
+   2983.461707015522
+  ]
+ ],
+ "median_ms": 2983.9282815082697,
+ "range_ms": [
+  2983.5204190021614,
+  2983.9818039909005
+ ]
+}

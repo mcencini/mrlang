@@ -1,0 +1,58 @@
+{
+ "schemaVersion": 1,
+ "case": "cg",
+ "stage": "pytorch",
+ "revision": "e74adb02e03c74c54c3cbda0897dab5eaef5974f",
+ "scope": "development",
+ "configuration": {
+  "title": "CG, Cartesian 3-D",
+  "shape": [
+   192,
+   192,
+   192
+  ],
+  "coils": 8,
+  "more": [
+   1,
+   1,
+   true
+  ],
+  "iterations": 30,
+  "device": "cuda",
+  "threads": 16,
+  "torch": "2.14.1+cu130",
+  "processor": "NVIDIA A40"
+ },
+ "status": "ok",
+ "input_sha256": "efbef1e5bed3742c90842da5cd60cb869a736c981488b67a8222d462d47ee228",
+ "first_ms": 1388.7917190149892,
+ "from_truth": 0.05922246724367142,
+ "from_pytorch": 0.0,
+ "setup_peak_bytes": 2944401408,
+ "solving_bytes": 2944401408,
+ "solve_ms": [
+  [
+   1353.093388985144,
+   1352.7745119936299,
+   1352.896424010396,
+   1352.7613400074188
+  ],
+  [
+   1353.7090919853654,
+   1352.8810020070523,
+   1352.837743004784,
+   1352.7078659972176
+  ],
+  [
+   1352.9079779982567,
+   1352.833554992685,
+   1353.1057410000358,
+   1352.9956369893625
+  ]
+ ],
+ "median_ms": 1352.8593725059181,
+ "range_ms": [
+  1352.835468002013,
+  1352.9518074938096
+ ]
+}
