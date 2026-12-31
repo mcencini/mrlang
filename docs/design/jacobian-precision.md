@@ -334,6 +334,32 @@ for vectors.
 A cap below 6,960 bytes raises `MemoryError` on this fixture. The mixed
 path still spends more memory than reference execution.
 
+### Regenerating a compact matrix in tiles
+
+When keeping the full rounded matrix would exceed `max_bytes`, a
+checked solve can reuse one BF16 tile. This applies to dense spatially
+varying Jacobians with a contiguous FP32 reference matrix and a voxel
+count divisible by eight. The planner tries eight equal tiles before
+moving on to the next storage assignment. Public `plan_jacobian`
+snapshots and uncapped solves keep their usual layout.
+
+During setup, the planner compares each refill bit for bit with the
+rounded coefficients used for the error bound. If a refill differs,
+the tile kernels are unavailable or the tile still costs too much,
+the search continues. Setup still constructs the full rounded matrix.
+Only the FP32 matrix and one private BF16 tile survive into execution.
+The forward and adjoint kernels read that tile synchronously. Each
+pass refills it from the same reference for each spatial region. The
+encoding still acts on the entire signal between the two passes.
+
+`compact_bytes` includes the shared BF16 tile. If x and y are the
+parameter and signal bytes **per tile**, the forward pass reserves a
+full signal plus the larger of x + 2y with kernel scratch and 3y during
+assembly. The adjoint needs the full signal and x + 2y plus scratch.
+The returned full parameter vector is already in solver state. The
+larger workspace of the original and compact products still determines
+the charge.
+
 ## Four-coil memory check
 
 Run `PYTHONPATH=src MRLANG_WISDOM=0 python -m bench.jacobian_memory`
@@ -362,9 +388,25 @@ At 128 × 128, the combined encoding reduces workspace from 5,373,952
 bytes at c3e87ca9 to 3,145,728 bytes for both rates. The three signal
 buffers now determine the peak. With varying rates, the six-vector
 mixed solve falls from 12.875 to 10.75 MiB. The reference falls from
-11.125 to 9 MiB. The extra 1.75 MiB for compact coefficients is
-unchanged. At a 9,699,328-byte cap, only coil maps use lossy storage
-and the independent residual is 2.48e-6.
+11.125 to 9 MiB.
+
+A smaller cap can keep the same BF16 coefficients by regenerating
+matrix tiles. The steps at both varying grids were bitwise identical
+to the corresponding six-vector steps above.
+
+| Grid | Six-vector tiled bytes | Extra matrix bytes | Extra map bytes | Independent residual |
+|---|---:|---:|---:|---:|
+| 64 × 64 | 2,473,984 | 49,152 | 65,536 | 3.56e-6 |
+| 128 × 128 | 9,895,936 | 196,608 | 262,144 | 3.55e-6 |
+
+At 128 × 128, the premium above reference falls from 1.75 MiB to
+448 KiB. Reducing the cap to 9,633,792 bytes keeps the tiled matrix
+with full coil maps and gives an independent residual of 9.53e-7.
+These savings cost time. In ten alternating pairs after three warmup
+pairs on one CPU thread, median process time for the 128 × 128 varying
+solve with compact maps rose from 153 ms with the full BF16 matrix to
+226 ms with the tile. The comparison includes setup and excludes the
+independent check. Both runs used six solver vectors.
 
 At the uniform point, sharing eliminates 16,383 duplicate blocks of
 192 bytes each for the reference and 96 bytes each for the compact
