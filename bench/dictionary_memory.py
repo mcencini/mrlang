@@ -17,7 +17,7 @@ FORMATS = {"fp16": 2, "bf16": 2, "three": 3, "int8": 1, "fp32": 4}
 
 def build(folder):
     lib = compile_cpu(folder, __file__)
-    for f, ints, pointers in ((lib.calibrate, 3, 7), (lib.search, 4, 17)):
+    for f, ints, pointers in ((lib.calibrate, 3, 6), (lib.search, 4, 17)):
         f.argtypes = [ctypes.c_int] * ints + [ctypes.c_void_p] * pointers
         f.restype = ctypes.c_int
     return lib
@@ -60,7 +60,6 @@ def layout(atoms, x, fmt, tile):
         inputs=sum(inputs.values()),
         table=n * c * FORMATS[fmt],
         norms=8 * n * refine,
-        original=4 * n * c * refine,
         reciprocal=4 * n,
         limits=16,
         split=4 * c * tile,
@@ -118,7 +117,6 @@ def run(lib, atoms, x, fmt):
     common = (
         ptr["table"],
         ptr["norms"],
-        ptr["original"],
         ptr["reciprocal"],
         ptr["limits"],
     )
@@ -135,7 +133,9 @@ def run(lib, atoms, x, fmt):
             *args,
             min(tile, len(x) - i),
             x.data_ptr() + 32 * i * item,
-            *common,
+            *common[:2],
+            atoms.data_ptr(),
+            *common[2:],
             *scratch,
             ptr["ids"] + 4 * i,
             ptr["widths"] + 4 * i,
@@ -162,7 +162,11 @@ def run(lib, atoms, x, fmt):
         rescans=int(buffers["audit"][0]),
         groups=int(buffers["audit"][1]),
         transfers=0,
-        regenerated=0,
+        # Each rescored original contributes one to width. Projection
+        # reconstructs the winner once more in the same group buffer.
+        regenerated=(
+            sum(memoryview(buffers["widths"].numpy())) + len(x) if fmt != "fp32" else 0
+        ),
     )
 
 

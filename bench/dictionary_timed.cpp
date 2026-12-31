@@ -12,8 +12,9 @@ struct Candidate {
 } // namespace
 
 // Fixture inputs are finite and nonzero. A negative index requests full fallback.
+template <class Gather>
 static int adaptive_in(const void *table, const double *norm,
-                        const float *original, const float *x,
+                        Gather gather, const float *x,
                         int count, int voxels, int K, int paired, int format, int cap, int fixed, int refine,
                         double chord, double slack, int *index, int *width, int64_t *audit,
                         Candidate *top, float *signals, float *data, double *norms,
@@ -116,8 +117,7 @@ static int adaptive_in(const void *table, const double *norm,
         break;
       // Other lanes contain prior data and never enter the reduction.
       for (int k = seen; k < end; ++k)
-        for (int j = 0; j < components; ++j)
-          data[j * GROUP + k] = original[best[k].row * components + j];
+        gather(best[k].row, data + k);
       evaluate(data, signals + i * components, K, paired, out);
       for (int k = seen; k < end; ++k)
         consider(out[k], best[k].row);
@@ -156,8 +156,7 @@ static int adaptive_in(const void *table, const double *norm,
       for (int k = 0; k < GROUP; ++k)
         if ((survivors >> k) & 1) {
           ++seen;
-          for (int j = 0; j < components; ++j)
-            data[j * GROUP + k] = original[(base + k) * components + j];
+          gather(base + k, data + k);
         }
       if (audit)
         ++audit[1]; // groups with original survivors
@@ -184,7 +183,11 @@ extern "C" int adaptive(const void *table, const double *norm,
   std::vector<float> signals(voxels * components), data(components * GROUP);
   std::vector<double> norms(voxels);
   float out[GROUP];
-  return adaptive_in(table, norm, original, x, count, voxels, K, paired, format,
+  auto gather = [&](int row, float *to) {
+    for (int j = 0; j < components; ++j)
+      to[j * GROUP] = original[row * components + j];
+  };
+  return adaptive_in(table, norm, gather, x, count, voxels, K, paired, format,
                      cap, fixed, refine, chord, slack, index, width, audit,
                      top.data(), signals.data(), data.data(), norms.data(), out);
 }

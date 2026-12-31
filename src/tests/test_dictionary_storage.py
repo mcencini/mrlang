@@ -83,3 +83,56 @@ def test_unrepresentable_rows_and_failed_allocation(monkeypatch):
     first, _ = table.on(cpu, False)
     assert table.rows is rows
     assert table.on(cpu, False)[0] is first
+
+
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, torch.complex64, torch.float64, torch.complex128]
+)
+def test_private_normalization_preserves_input(dtype):
+    g = torch.Generator().manual_seed(951)
+    source = torch.randn(17, 5, dtype=dtype, generator=g)
+    for atoms in (source, source.conj(), source[:1].expand(17, 5)):
+        before = atoms.clone()
+        dictionary = mr.Dictionary(atoms)
+        wide = before.to(torch.complex128 if atoms.is_complex() else torch.float64)
+        unit = wide / torch.linalg.vector_norm(wide, dim=1, keepdim=True)
+        assert torch.equal(dictionary._unit, unit)
+        assert torch.equal(atoms, before)
+        assert dictionary._unit.data_ptr() != atoms.data_ptr()
+
+
+def test_rejected_ordinary_calibration_releases_tables_before_compact(monkeypatch):
+    import gc
+    import weakref
+
+    from mrlang import _tune_dictionary as tune
+
+    g = torch.Generator().manual_seed(951)
+    atoms = torch.randn(1024, 16, dtype=torch.complex64, generator=g)
+    x = torch.randn(16, 65, dtype=torch.complex64, generator=g)
+    original = tune._trial
+    refs = []
+
+    def probe(name, *args):
+        if name == "compact":
+            assert refs and all(ref() is None for ref in refs)
+        d, index, elapsed = original(name, *args)
+        if name == "ordinary":
+            refs.extend(weakref.ref(t) for t in (d, d._unit, d._over))
+            for table in d._matched._tables:
+                refs.append(weakref.ref(table))
+        return d, index, elapsed
+
+    monkeypatch.setattr(tune, "_trial", probe)
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        cap = atoms.nbytes // 2 + 4 * len(atoms)
+        plan = mr.tune_dictionary(
+            atoms, x, projections=1, max_label_change=0.25, budget=cap
+        )
+        assert plan.chosen.method == "compact"
+        assert plan.chosen.changed_fraction is not None
+    finally:
+        if enabled:
+            gc.enable()

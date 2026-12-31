@@ -24,6 +24,44 @@ class Match(NamedTuple):
     values: torch.Tensor | None  #: ``(n_values, *space)``, those of the atom
 
 
+class _Directions:
+    """Bind the equations to just their tensors, keeping no cycle through
+    the owning Dictionary and its prepared Along tables."""
+
+    def __init__(self, unit, over):
+        self._unit, self._over = unit, over
+
+    def _find(self, s):
+        return self._best(s)[..., None]
+
+    # --- the equations of a voxel's numbers `s`, which come last ----------------------
+
+    def _best(self, s: torch.Tensor) -> torch.Tensor:
+        return (s @ self._unit.mH.to(s.dtype)).abs().argmax(-1)
+
+    def _match(self, s: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        """Which atom, and the scale."""
+        index = self._best(s)
+        by = (self._unit[index].to(s.dtype).conj() * s).sum(-1, keepdim=True)
+        return index[..., None], by * self._over[index]
+
+    def _project(self, s: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        """The best atom times its scale, and which it is."""
+        index = self._best(s)
+        return self._times(s, index), index[..., None]
+
+    def _project_by(self, s: torch.Tensor, place=None) -> torch.Tensor:
+        """The best atom times its scale, or that of ``place``."""
+        if place is None:
+            return self._times(s, self._best(s))
+        # Nothing is added: it makes `place` a number of the voxel, like `s`.
+        return self._times(s, (place[..., 0] + 0 * s[..., 0].real).long())
+
+    def _times(self, s: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
+        atom = self._unit[index].to(s.dtype)
+        return atom * (atom.conj() * s).sum(-1, keepdim=True)
+
+
 class Dictionary:
     """Signals to match voxels with, such as those of fingerprinting for a grid of T1
     and T2.
@@ -56,49 +94,36 @@ class Dictionary:
                 )
         self.atoms, self.values = atoms.cpu(), values
         wide = torch.complex128 if atoms.is_complex() else torch.float64
-        unit = self.atoms.to(wide)
+        # Normalize this private conversion in place. A wide source may
+        # already match the target dtype and must remain caller-owned.
+        unit = self.atoms.to(wide, copy=True)
         size = torch.linalg.vector_norm(unit, dim=1, keepdim=True)
         bad = ~((size > 0) & torch.isfinite((1 / size).float() * size))
         if bad.any():
             raise ValueError(f"atom {int(bad.nonzero()[0, 0])} is zero or not finite")
-        self._unit, self._over = unit / size, 1 / size
-        self._found = _formula.Along(lambda s: self._best(s)[..., None])
-        self._matched = _formula.Along(self._match, immutable_rows=self._unit)
-        self._projected = _formula.Along(self._project, immutable_rows=self._unit)
-        self._projected_by = _formula.Along(self._project_by, immutable_rows=self._unit)
+        directions = self._directions = _Directions(unit.div_(size), 1 / size)
+        self._found = _formula.Along(directions._find)
+        self._matched = _formula.Along(directions._match, immutable_rows=unit)
+        self._projected = _formula.Along(directions._project, immutable_rows=unit)
+        self._projected_by = _formula.Along(directions._project_by, immutable_rows=unit)
+
+    @property
+    def _unit(self):
+        return self._directions._unit
+
+    @_unit.setter
+    def _unit(self, value):
+        self._directions._unit = value
+
+    @property
+    def _over(self):
+        return self._directions._over
 
     def __len__(self) -> int:
         return len(self.atoms)
 
     def __repr__(self) -> str:
         return f"Dictionary({len(self)} atoms of {self.atoms.shape[1]})"
-
-    # --- the equations of a voxel's numbers `s`, which come last ----------------------
-
-    def _best(self, s: torch.Tensor) -> torch.Tensor:
-        return (s @ self._unit.mH.to(s.dtype)).abs().argmax(-1)
-
-    def _match(self, s: torch.Tensor) -> tuple[torch.Tensor, ...]:
-        """Which atom, and the scale."""
-        index = self._best(s)
-        by = (self._unit[index].to(s.dtype).conj() * s).sum(-1, keepdim=True)
-        return index[..., None], by * self._over[index]
-
-    def _project(self, s: torch.Tensor) -> tuple[torch.Tensor, ...]:
-        """The best atom times its scale, and which it is."""
-        index = self._best(s)
-        return self._times(s, index), index[..., None]
-
-    def _project_by(self, s: torch.Tensor, place=None) -> torch.Tensor:
-        """The best atom times its scale, or that of ``place``."""
-        if place is None:
-            return self._times(s, self._best(s))
-        # Nothing is added: it makes `place` a number of the voxel, like `s`.
-        return self._times(s, (place[..., 0] + 0 * s[..., 0].real).long())
-
-    def _times(self, s: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
-        atom = self._unit[index].to(s.dtype)
-        return atom * (atom.conj() * s).sum(-1, keepdim=True)
 
     # --- on images --------------------------------------------------------------------
 
