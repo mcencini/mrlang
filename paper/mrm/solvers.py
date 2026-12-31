@@ -11,7 +11,8 @@ first acquisition.  Other data are solved then, the ways in shuffled order.
 ``curve``: a solve stopped after so many iterations, timed as a whole.  Problems are
 simulated: Cartesian SENSE with random and with regular samples, with weights, radial
 samples of one coil, and mixtures by a matrix.  A method that says no stays in the file
-with its reason.
+with its reason.  On a card ``peak_bytes`` is what one solve holds above the encoding
+and the data.
 """
 
 import argparse
@@ -28,7 +29,7 @@ SAID = {"lsqr": "LSQR", "lsmr": "LSMR", "cg": "CG", "direct": "Direct"}
 DAMP, TOL, ITERS, COILS = 0.1, 1e-4, 400, 8
 
 
-def problems(n: int):
+def problems(n: int, device: str):
     """``{name: (what it is, operator)}``."""
     from ablation import CASES, problem
 
@@ -47,6 +48,8 @@ def problems(n: int):
     weights = dense * (0.2 + near[:, None]).sqrt()
     mix = torch.randn(48, 12, dtype=torch.complex64, generator=g)
     mix *= torch.logspace(0, -2, 12)
+    given = (maps, dense, regular, traj, weights, mix)
+    maps, dense, regular, traj, weights, mix = (v.to(device) for v in given)
     E = mr.FFT((COILS, n, n), (1, 2)) @ mr.Coils(maps, (n, n))
     return {
         "random": ("SENSE, random lines", mr.Sense(maps, mask=dense)),
@@ -63,12 +66,25 @@ def residual(A, x, b) -> float:
 
 
 def timed(call, b):
+    wait = torch.cuda.synchronize if b.is_cuda else lambda: None
+    wait()
     start = time.perf_counter()
     out = call(b)
+    wait()
     return out, 1e3 * (time.perf_counter() - start)
 
 
-def measure(name, title, A, rounds, rng, g) -> dict:
+def peak(call, b) -> int | None:
+    """The bytes that one solve holds above what is there before it, on a card."""
+    if not b.is_cuda:
+        return None
+    torch.cuda.reset_peak_memory_stats()
+    before = torch.cuda.memory_allocated()
+    call(b)
+    return torch.cuda.max_memory_allocated() - before
+
+
+def measure(name, title, A, rounds, rng, g, device) -> dict:
     import mrlang as mr
 
     how = {"damp": DAMP, "tol": TOL, "iters": ITERS}
@@ -76,12 +92,12 @@ def measure(name, title, A, rounds, rng, g) -> dict:
     def by(method, **more):
         return lambda b: mr.least_squares(A, b, method=method, **(how | more))
 
-    clean = A(torch.randn(A.ishape, dtype=torch.complex64, generator=g))
+    clean = A(torch.randn(A.ishape, dtype=torch.complex64, generator=g).to(device))
     level = 0.02 * float(clean.abs().square().mean().sqrt())
 
     def data():
         noise = torch.randn(clean.shape, dtype=clean.dtype, generator=g)
-        return clean + level * noise
+        return clean + level * noise.to(device)
 
     first, row = data(), {"problem": name, "title": title, "methods": {}}
     for method in METHODS:
@@ -93,14 +109,14 @@ def measure(name, title, A, rounds, rng, g) -> dict:
             said["status"] = "ok" if found.converged else "nonconverged"
             if not found.converged:
                 said["reason"] = f"above the tolerance after {ITERS} iterations"
-        except ValueError as e:
+        except (ValueError, MemoryError) as e:
             said |= {"status": "unsupported", "reason": str(e)[:200]}
     ways = {m: by(m) for m in METHODS if row["methods"][m]["status"] == "ok"}
     ways["auto"] = by("auto", allow_normal=True)
     row["auto"] = ways["auto"](first).method
-    start = time.perf_counter()
-    plan = mr.tune_least_squares(A, first, allow_normal=True, **how)
-    row["tuning_ms"] = 1e3 * (time.perf_counter() - start)
+    plan, row["tuning_ms"] = timed(
+        lambda b: mr.tune_least_squares(A, b, allow_normal=True, **how), first
+    )
     ways["tuned"] = plan.solve
     row |= {"tuned": plan.method, "ms": {w: [] for w in ways}}
     row["trials"] = {
@@ -109,6 +125,7 @@ def measure(name, title, A, rounds, rng, g) -> dict:
         )
         for t in plan.trials
     }
+    row["peak_bytes"] = {w: peak(call, first) for w, call in ways.items()}
     worst = 0.0
     for _ in range(rounds):
         b = data()
@@ -135,13 +152,14 @@ def run(args) -> None:
     torch.set_num_threads(args.threads)
     args.dir.mkdir(parents=True, exist_ok=True)
     rng, g = random.Random(5), torch.Generator().manual_seed(5)
-    for name, (title, A) in problems(args.size).items():
+    for name, (title, A) in problems(args.size, args.device).items():
         if args.problems and name not in args.problems:
             continue
-        row = measure(name, title, A, args.rounds, rng, g)
+        row = measure(name, title, A, args.rounds, rng, g, args.device)
         row |= {"revision": args.revision, "threads": args.threads, "size": args.size}
         row |= {"damp": DAMP, "tol": TOL, "torch": torch.__version__}
-        row["processor"] = processor()
+        card = args.device != "cpu"
+        row["processor"] = torch.cuda.get_device_name() if card else processor()
         (args.dir / f"{name}.json").write_text(json.dumps(row, indent=1) + "\n")
         times = {w: round(statistics.median(v), 1) for w, v in row["ms"].items()}
         worst = row["worst_residual"]
@@ -311,6 +329,7 @@ def main() -> None:
     ap.add_argument("--size", type=int, default=256)
     ap.add_argument("--problems", nargs="+", help="some of them, by name")
     ap.add_argument("--rounds", type=int, default=15)
+    ap.add_argument("--device", default="cpu")
     ap.add_argument("--threads", type=int, default=4)
     args = ap.parse_args()
     if args.do == "run" and not args.revision:
