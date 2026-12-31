@@ -150,7 +150,7 @@ class _Solve:
     free: int  # as found when the outermost solver started
     own: int  # and what PyTorch had handed out there by then
     state: int  # bytes the solvers in progress hold or will hold there
-    choices: dict
+    choices: dict  # by the id of a split: the split, not held, and its Choice
     lent: list = dataclasses.field(default_factory=list)  # to be called at the end
 
 
@@ -954,8 +954,11 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
         solve = None
     if solve is not None:
         key = (id(split), input_device, s, lock)
-        if key in solve.choices:
-            return solve.choices[key]
+        # By the split itself: a solve makes and drops operators, and a new one may lie
+        # where another was, whose slabs are not its own.
+        of, c = solve.choices.get(key, (None, None))
+        if of is not None and of() is split:
+            return c
     lasting = solve is None or solve.state < KEPT_FROM
     if lasting:
         # Outside a solve, and in a small one (the steps of a network are solves
@@ -1057,7 +1060,7 @@ def choose(split: Split, input_device: torch.device, lock: bool = True) -> Choic
         s.headroom, why, state,
     )  # fmt: skip
     if solve is not None:
-        solve.choices[key] = c
+        solve.choices[key] = weakref.ref(split), c
     if lasting:
         split.cache[kept_key] = (now, c)
     return c
