@@ -36,6 +36,7 @@ SUITES = (
 
 
 PRECISION = (
+    "tiled_mix",
     "operator_precision",
     "jacobian_precision",
     "precision_solve",

@@ -112,6 +112,7 @@ from ._stencil import build_stencils, use_stencils
 from ._stencil_plan import plan_stencil_steps
 from ._stencil_steps import stencil_steps
 from ._stream import memory, pin, release, reserve
+from ._tiled_mix import plan_tiled_mix
 from ._torchop import TorchOp
 from ._transition import PulseShape
 from ._tune_adaptive import tune_adaptive_cg
@@ -217,6 +218,7 @@ __all__ = [
     "tune_solve",
     "tune_sense_storage",
     "plan_precision",
+    "plan_tiled_mix",
     "plan_jacobian",
     "jacobian_step",
     "load_least_squares_plan",
