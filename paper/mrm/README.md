@@ -115,8 +115,8 @@ Each writes its rows, `panels.json` and a finished figure (PDF, PNG) into its ow
 | `whole.py` | proposed for 2B, table of all cases | Whole programs from data to image or maps: CG, FISTA with wavelets in three dimensions and in planes, ADMM with total variation, low rank on radial data, and two fits of a nonlinear signal model straight from k-space (R2* with field, T1 with wavelets). Four stages: PyTorch, only the encoding compiled, every kernel compiled and called one by one, one call of the solver. Same steps, result compared with PyTorch's. Cases with little gain stay in. |
 | `card.sh moba` | proposed for 3B, 3D | Four of BART's `moba` fits by BART and by mrlang (`src/tests/bench_bart_*.py`), whole processes, twice each. |
 | `moba.py` | proposed for 3B | Reads what `card.sh moba` wrote: panel 3B and a table with repeated fits and card memory. |
-| `delics_cg.py` | proposed for 3D | One CG solve of the Deli-CS scan in MRLang, bartorch and BART: time against the card's peak, from the file of `delics_against.py`. |
-| `delics_maps.py` | 6C, S8A, S8B | Matches the published Deli-CS volumes with `mr.Dictionary` in all voxels and refuses to draw unless T1 and T2 are the published maps. `--recon` adds our own reconstruction. |
+| `delics_cg.py` | proposed for 3A, 3D | One CG solve of the Deli-CS scan in MRLang, bartorch and BART: time against the card's peak, from the file of `delics_against.py`. |
+| `delics_maps.py` | 6C, S8A, S8B | Matches the published Deli-CS volumes with `mr.Dictionary` in all voxels and refuses to draw unless T1 and T2 are the published maps. `--recon` adds our own reconstruction, `--matched` maps that it matched itself. |
 | `delics_brain.py` | 6C, S8 | The mask of the whole brain (`bart bet`): the authors' own leaves out much of the cortex. |
 | `delics_recon.py` | 6C, S8 | The raw scan: whitening, ROVir, alignment with the published volume, sensitivities, FISTA with a locally low rank prior. Its docstring lists what differs from the public pipeline. |
 | `validation.py` | S3A to S3C | The random encodings of the test suite on seeds of this figure's own; every seed stays in `rows.jsonl`. |

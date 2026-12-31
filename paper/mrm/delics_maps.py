@@ -2,11 +2,14 @@
 
     python paper/mrm/delics_maps.py CASE SHARED OUT --brain OUT/brain.npz \
         --upstream SHA --revision SHA \
-        [--recon "MRLang, 2 min=WORK/recon.npy"]
+        [--recon "MRLang, 2 min=WORK/recon.npy"] \
+        [--matched "MRLang, 2 min=WORK/recon.maps.npz=WORK/recon.json"]
 
 ``CASE`` is ``data/testing/case000`` of Zenodo 7734431, ``SHARED`` its ``data/shared``.
 Matched are the published reconstructions of 6 and of 2 minutes and those given with
 ``--recon`` (five coefficients in the first axis, on the same grid).
+``--matched`` takes maps that ``delics_recon.py`` matched itself, with the file that
+tells what the matching took.
 
 Two things are checked before anything is drawn, and written into the manifest: the maps
 of the published volumes against the T1 and T2 that the authors published beside them,
@@ -92,6 +95,7 @@ def main() -> None:
     ap.add_argument("--revision", required=True, help="commit of mrlang")
     ap.add_argument("--brain", type=pathlib.Path, required=True)
     ap.add_argument("--recon", action="append", default=[], metavar="LABEL=FILE")
+    ap.add_argument("--matched", action="append", default=[], metavar="LABEL=NPZ=JSON")
     args = ap.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     phi, table = args.shared / "phi.mat", args.shared / "dictionary.mat"
@@ -130,6 +134,15 @@ def main() -> None:
                     raise ValueError(f"{label}: {name} is not the published map")
         manifest["volumes"][label] = said
         print(label, said, flush=True)
+    for label, file, told in (m.split("=") for m in args.matched):
+        maps[label] = np.load(file)["maps"].astype(np.float32)
+        if maps[label].shape != (2, *seg.shape):
+            raise ValueError(
+                f"{file}: {maps[label].shape} is not on the published grid"
+            )
+        took = json.loads(pathlib.Path(told).read_text())["steps"]["matching"]
+        said = {"file": pathlib.Path(file).name, "sha256": sha256(file)}
+        manifest["volumes"][label] = said | {"matching": took}
 
     first = next(iter(maps))
     rows = []
@@ -182,8 +195,8 @@ def main() -> None:
     manifest["inputs"] = {p.name: sha256(p) for p in (phi, table)}
     manifest["note"] = (
         "The 6 minutes are the authors' longer scan, not a quantitative truth. "
-        "Not APULEIO data. mrlang reconstructed only the volumes given with --recon; "
-        "the others were matched by it."
+        "Not APULEIO data. mrlang reconstructed only the volumes given with "
+        "--recon or --matched; the others were matched by it."
     )
     (args.out / "manifest.json").write_text(json.dumps(manifest, indent=1) + "\n")
     figure(maps, brain, args.out / "maps")

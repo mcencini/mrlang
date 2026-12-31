@@ -46,23 +46,31 @@ def main() -> None:
     recon = json.loads((args.work / "recon.json").read_text())
     volume = json.loads((args.maps / "manifest.json").read_text())["volumes"]
     steps = dict(recon["steps"]) | {"matching": volume[args.label]["matching"]}
-    head, rows = ["step", "s", "process_peak_mib", "in_total", "note"], []
-    points, total, most = [], 0.0, 0
+    head = ["step", "s", "process_peak_mib", "in_total", "note", "card_peak_mib"]
+    rows = []
+    points, card, total, most = [], [], 0.0, 0
     for name, r in steps.items():
         counts = name not in LEFT_OUT
         note = LEFT_OUT.get(name, "")
         if name == "fista":
             note = f"{r['iterations']} iterations"
         rows.append([name, r["s"], r["process_peak_mib"], counts, note])
+        rows[-1].append(r.get("card_peak_mib", ""))
         if counts:
             total, most = total + r["s"], max(most, r["process_peak_mib"])
             point = {"x": total / 60, "y": r["process_peak_mib"] / 1024}
             points.append(point | {"status": "ok"})
-    rows.append(["total", round(total, 1), most, "", ""])
+            if "card_peak_mib" in r:
+                held = {"y": r["card_peak_mib"] / 1024}
+                card.append(points[-1] | held)
+    rows.append(["total", round(total, 1), most, "", "", ""])
     with open(args.out / "steps.csv", "w", newline="") as f:
         csv.writer(f).writerows([head, *rows])
     for r in rows:
         print(*r)
+    series = [{"label": "MRLang", "points": points}]
+    if card:
+        series = [{"label": "Host", "points": points}, {"label": "GPU", "points": card}]
     provenance = {
         "dataset": "Deli-CS case000, not APULEIO",
         "revision": args.revision,
@@ -79,13 +87,15 @@ def main() -> None:
             "xLabel": "Time since raw data (min)",
             "yLabel": "Peak of the step (GiB)",
             "connect": True,
-            "series": [{"label": "MRLang", "points": points}],
+            "series": series,
         }
     }
     said = None
     if args.against:
         said = json.loads(args.against.read_text())
-        good = {k: r for k, r in said["rows"].items() if "failed" not in r}
+        short = {k.split(", overflowing")[0]: r for k, r in said["rows"].items()}
+        said["rows"] = {k: r for k, r in short.items() if "failed" not in r}
+        good = said["rows"]
         memory = "card MiB" if "card MiB" in next(iter(good.values())) else "peak MiB"
 
         def bars(key):
@@ -93,10 +103,12 @@ def main() -> None:
             for k in list(good)[:4]:
                 family = "MRLang" if k.startswith("MRLang") else "reference"
                 row = {"label": k, "family": family, "status": "ok"}
-                out.append(row | {"value": good[k][key]})
+                less = 1024 if key.endswith("MiB") else 1
+                out.append(row | {"value": good[k][key] / less})
             return out
 
         case = said["case"]
+        holder = "Peak of the " + ("card" if "card" in memory else "process")
         how = f"{case['matrix']}^3, {case['coils']} coils, rank {case['rank']}, "
         how += f"LLR, {said['iters']} iterations; {said['machine']}"
         panels["S8C"] = {
@@ -105,7 +117,7 @@ def main() -> None:
             | {"configuration": how, "source": "delics_against.py; Zenodo 7703200"},
             "metrics": [
                 {"label": "Reconstruction", "unit": "s", "values": bars("total s")},
-                {"label": memory[:-4], "unit": "MiB", "values": bars(memory)},
+                {"label": holder, "unit": "GiB", "values": bars(memory)},
             ],
         }
     text = json.dumps({"schemaVersion": 1, "panels": panels}, indent=1, allow_nan=False)
@@ -125,6 +137,7 @@ def figure(rows, said, to) -> None:
     )
     plt.rcParams.update({"pdf.fonttype": 42})
     parts = [([NAMES[r[0]] for r in rows if r[3] is True], "Deli-CS, raw data to maps")]
+    memory = "peak MiB"
     values = [[[r[i] for r in rows if r[3] is True] for i in (1, 2)]]
     if said:
         good = {k: r for k, r in said["rows"].items() if "failed" not in r}
@@ -142,7 +155,9 @@ def figure(rows, said, to) -> None:
         squeeze=False,
     )
     for line, (names, title), columns in zip(axes, parts, values, strict=True):
-        for ax, label, v in zip(line, ("Time (s)", "Peak (GiB)"), columns, strict=True):
+        card = names[-1] != "Matching" and memory == "card MiB"
+        held = f"Peak of the {'card' if card else 'process'} (GiB)"
+        for ax, label, v in zip(line, ("Time (s)", held), columns, strict=True):
             v = [a / 1024 for a in v] if "GiB" in label else v
             color = ["#257de0"] * len(v)
             if names[-1] != "Matching":
