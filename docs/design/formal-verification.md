@@ -1305,3 +1305,49 @@ The proof relies on LLVM's masked intrinsic contract that an inactive
 lane performs no memory access. It covers these contiguous interleaved
 loads and stores. Gather/scatter operations, numerical results and
 machine code remain outside the proof.
+
+## Indirect gathers and scatters
+
+[The indirect test](../../compiler/test/test_indirect_certificate.py) follows
+two CPU paths through MLIR translation and LLVM 18
+`opt -passes=instcombine,early-cse -verify-each`. It regenerates the
+[Lean examples](../../verification/MriVerification/IndirectProducts.lean)
+from optimized IR. No kernel runs.
+
+The four-lane `mri.epg` profile worker performs 16 masked gathers per
+interpolation, all lanes enabled. The extractor follows each gather's
+pointer back through the signed extension, displacement, shift, capped
+knot and [profile descriptor](../../compiler/test/indirect-profile.ll.in).
+[IndirectAccess.profileIndex](../../verification/MriVerification/IndirectAccess.lean)
+proves that the low-bit ORs are disjoint and each field offset fits a
+nonnegative signed i32. `profileByte` bounds all four bytes within the
+selected shape and allocation, including the far slope in the last bin.
+
+This proof covers the gather address expressions. It assumes a valid
+nonnegative shape ID from the pulse table, a defined nonnegative
+`fptosi` result, and a contiguous profile of shape `[shapes, bins, 8]`
+with 2 through 2²⁸ bins and at most 2⁶³ bytes. Validating the pulse
+table, floating-point inputs, descriptor provenance and the rest of the
+EPG worker remains separate work.
+
+The [synthetic backend test](../../compiler/test/indirect-move.mlir.in)
+lowers MLIR `vector.gather` and `vector.scatter` together. The extractor
+checks its [entire translated module](../../compiler/test/indirect-move.ll.in).
+The mask compares four runtime i32 indices against eight as unsigned
+values. Only enabled lanes read an eight-float source and write to
+their own eight-float destination bands. `moveBounds` checks the index
+load and all active data bytes. `scatterExclusive` proves that different
+lanes cannot write the same byte, even with repeated source indices.
+This test assumes distinct, aligned allocations, defined index words and
+LLVM's inactive-lane contract. It exercises the CPU backend independently
+of high-level operator selection. Arbitrary overlapping scatters and atomic
+updates remain outside this result.
+
+Six mutations fail Lean acceptance, including a knot cap one bin too high,
+an overlapping destination band and an out-of-range destination band.
+Fifteen further mutations fail extraction.
+
+```sh
+python -m pytest -q compiler/test/test_indirect_certificate.py
+(cd verification && lake build MriVerification.IndirectProducts)
+```
