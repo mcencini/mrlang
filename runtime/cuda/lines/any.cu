@@ -1674,6 +1674,9 @@ static int64_t threads_of(void) { return 1; }
 #endif
 
 #ifdef MRLANG_LINES_LIBRARY
+/* Rows of weights that are asked for before they are read. */
+#define MRLANG_ROWS_AHEAD 4
+
 /* A transform along an axis of an array that a cache holds, where the values lie: no line is
  * gathered, and all of them are one call.  `rows` times P rows. */
 template <int AX>
@@ -1682,22 +1685,17 @@ static bool where_it_lies(const AnyLine<AX>& op, const Geom& m, unsigned P, size
 	const Side &in = op.in, &out = op.out;
 	const unsigned na = (0 == AX) ? P : (unsigned)rows, nb = (0 == AX) ? (unsigned)rows : P;
 	const int64_t shape[3] = { (int64_t)na, (int64_t)nb, (int64_t)m.nx }, strides[3] = { (int64_t)((size_t)out.e1 * out.e2), (int64_t)out.e2, 1 };
-	const auto sign = [&](cplx* row, unsigned j, float by) {
-
-		by = (m.centred && (0 != (j & 1))) ? -by : by;
-
-		if (1.f != by)
-			for (size_t c = 0; c < m.nx; c++)
-				row[c] = cscale(row[c], by);
-	};
+	const auto sign = [&](unsigned a, unsigned b) { return (m.centred && (0 != (((0 == AX) ? a : b) & 1))) ? -1.f : 1.f; };
 
 	for (unsigned a = 0; a < na; a++)
 		for (unsigned b = 0; b < nb; b++) {
 
-			cplx* const row = out.p + out.at(a, b, 0);
+			/* Maps come from far behind this cache, and a processor reads no further ahead than
+			 * to the end of a page. */
+			if (const unsigned then = a * nb + b + MRLANG_ROWS_AHEAD; then < na * nb)
+				ask(in.w, 0, then / nb, then % nb, 0, m.nx);
 
-			weigh(in.w, 0, a, b, 0, in.p + in.at(a, b, 0), row, m.nx);
-			sign(row, (0 == AX) ? a : b, 1.f);
+			weigh(in.w, 0, a, b, 0, in.p + in.at(a, b, 0), out.p + out.at(a, b, 0), m.nx, sign(a, b));
 		}
 
 	mrlang_cpu_fft_strided_f32(out.p, 3, shape, strides, (0 == AX) ? 1 : 2, forward ? 1 : 0, 1., 1);
@@ -1707,8 +1705,7 @@ static bool where_it_lies(const AnyLine<AX>& op, const Geom& m, unsigned P, size
 
 			cplx* const row = out.p + out.at(a, b, 0);
 
-			weigh(out.w, 0, a, b, 0, row, m.nx);
-			sign(row, (0 == AX) ? a : b, op.scale.x);
+			weigh(out.w, 0, a, b, 0, row, row, m.nx, sign(a, b) * op.scale.x);
 		}
 
 	return true;
