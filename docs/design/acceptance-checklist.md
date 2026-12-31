@@ -34,11 +34,11 @@ and closures into a percentage.
 
 For a requirement that also calls for hardware measurements, check the
 host work independently. Its numbered box still needs all evidence in
-the original scope. Keep the 65 baseline IDs fixed. **20 remain open**
-after completing 173.01–02, 254.01–04, 254.06, 254.09, 254.11–12, 254.15, 254.17–19,
+the original scope. Keep the 65 baseline IDs fixed. **19 remain open**
+after completing 173.01–02, 254.01–04, 254.06, 254.09, 254.11–12, 254.15–19,
 259.01–10, 287.01, 287.03–04, 287.06–07, 290.01–11,
 294.01, 294.03, 412.03–05.
-Of these, 11 are in phase 1 and 9 in phase 2. The [CPU delivery review](solver-delivery.md)
+Of these, 11 are in phase 1 and 8 in phase 2. The [CPU delivery review](solver-delivery.md)
 for #290 is complete. Its hardware requirements remain separate.
 
 These checks follow the original requirements. Checked examples apply
@@ -374,7 +374,8 @@ negative results. Each item below links back by issue number to phase 1.
 - [ ] **294.04** M4. Verify an MRI estimation pipeline through signal, acquisition and solver with independent high-precision references, finite differences across step sizes, adjoints, mixed products and justified Hessian symmetry. Compare finite and converged solutions separately, including shared parameters, calibration, discontinuities and refusal cases. Report derivative counts, scaling, time and memory on CPU and A40.
 - [ ] **254.10** M1. Run realistic 3D MRF or subspace reconstruction with the #150 dictionary workloads under unrestricted and tight budgets, including preprocessing, final fitting and projection in the loop.
 - [ ] **254.13** M2. Check phase, quantitative outputs and model sensitivity on Cartesian, non-Cartesian, subspace and off-resonance compositions. Use known truth, multiple SNRs and raw data where available. Report bias, RMSE, complex errors, residuals and convergence.
-- [ ] **254.16** M3. Check implicit gradients and dictionary active sets. Verify deterministic recovery on divergence, cancellation, near-singularity, underflow, overflow and unsupported hardware.
+- [x] **254.16** M3. Check implicit gradients and dictionary active sets. Verify deterministic recovery on divergence, cancellation, near-singularity, underflow, overflow and unsupported hardware.
+  - [x] [Verify CPU recovery, label transitions and implicit derivatives](precision-recovery.md), including repeated rejected updates and a failed rescue.
 - [ ] **254.20** M4. Compare automatic precision against the best fixed alternatives at matched accuracy and measured peak memory on complete MRI programs including quantitative reconstruction. Identify whether any substantial workload improves in time or peak memory.
 - [x] **259.10** M3. Compare manual, pinned, custom and automatic choices for regular Cartesian, realistic non-Cartesian or subspace quantitative, and eligible nonlinear joint fitting problems. Include poor conditioning and default wins. Verify solution recovery and gradients.
   - [x] [Compare complete MRI programs](solver-planning.md#imaging-comparisons) and [84 joint fits](echo-selection.md) against independent references, including poor conditioning and faster custom choices.
