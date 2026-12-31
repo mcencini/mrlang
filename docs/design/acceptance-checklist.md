@@ -145,6 +145,7 @@ The remaining implementation work can proceed in parallel. The completed A40 com
   - [ ] Reuse sparse structure, shared expressions, caches and derivative workspace in native passes with #289.
   - [ ] Compose registered higher rules from #295 and reject missing rules with an actionable diagnostic.
 - [ ] **294.02** M2. Distinguish finite-step derivatives from sensitivities of converged solutions throughout the solver stack.
+  - [x] [Verify CPU finite and stationary responses](solver-responses.md) for smooth contractions, group IST and relative-ridge calibration, alongside the CG and Gauss–Newton checks. Card products remain open.
   - [x] [Differentiate converged CPU GMRES in the data](square-mri-solvers.md#converged-right-hand-side-derivatives) through fixed invertible products. Check the adjoint, tangent and quadratic Hessian against explicit Fourier solutions.
   - [x] [Differentiate non-Cartesian weights and bases](signal-equations.md#stationary-fits-with-non-cartesian-weights-and-bases) alongside trajectories and coil maps (#905).
   - [x] [Differentiate a stationary fit twice](signal-equations.md#mixed-second-responses-at-a-stationary-fit) and verify the detached product against independent 2D and 3D refits (#909).

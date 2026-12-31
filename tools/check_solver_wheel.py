@@ -31,6 +31,7 @@ SUITES = (
     "solve_policy",
     "solve_plan",
     "solve_cost",
+    "root_response",
 )
 
 
