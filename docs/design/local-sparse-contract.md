@@ -354,10 +354,10 @@ an independent NumPy scatter and basis probes under AddressSanitizer.
 
 With a fixed second input `z`, the same `mri.stencil` operation can
 multiply two shifted samples per term. The optional `factor` operand
-and `factor_offsets` array must occur together. Both fields share the
-forward input shape, type, channel and boundary rules. Their offsets
-can differ. For a route `(o, i, s)` with offsets `d` and `e`, the term
-contributes
+and `factor_offsets` array must occur together. By default both fields
+share the forward input shape, type, channel and boundary rules. Their
+offsets can differ. For a route `(o, i, s)` with offsets `d` and `e`, the
+term contributes
 
 ```text
 w[s,p] * z[i, boundary(p+e)] * x[i, boundary(p+d)]
@@ -426,9 +426,10 @@ w[s,p] * x[i, boundary(a + d[t])]
        * product_j z[j][i, boundary(a + e[j,t])]
 ```
 
-All fields use the same grid, input channel, element type and boundary
-extension. An absent sample on any zero-exterior axis suppresses the
-entire term. The IR stores factor offsets in factor, term, axis order.
+By default all fields use the same grid, input channel, element type
+and boundary extension. An absent sample on any zero-exterior axis
+suppresses the entire term. The IR stores factor offsets in factor,
+term, axis order.
 The verifier checks every operand and the total displacement count.
 
 For example, the following trainable cubic starts as the cube of a
@@ -458,15 +459,65 @@ inside the gather. The frontend still copies overlapping buffers for
 restricted reads and builds an adjoint form for each distinct slot.
 The native argument limit applies to all field descriptors together.
 
-Each term in a call has the same number of samples. Mixed degrees
-require separate calls or explicit constant fields. General expression
-graphs and independent input channels per factor remain open.
-
 Run `python -m pytest -q src/tests/test_stencil_polynomials.py` for direct
 2D and 3D comparisons, four-field gradients and tangents, and JIT-off
 cubic bundle replay with first and second derivatives.
 `compiler/test/test_stencil_lowering.py` checks decimated routed cubic
 maps against independent NumPy sums, scatters and coefficient probes.
+
+## Mixed degrees and independent factor channels
+
+A CPU stencil can mix linear, quadratic and higher terms in the same
+gather. Supply `factor_channels` as one row per factor in operand order,
+starting with `factor` if present. Each entry selects the channel to
+read for one term. Use `None` to omit the factor from that term. On a
+scalar grid the only channel is zero. On a routed grid each factor
+can have its own number of channels. Spatial grid, element type and
+boundary rules still match the primary field.
+
+For example, the following filter combines one unmodified channel
+with a second channel modulated by a shifted guide. The guide has a
+third channel that the primary input lacks.
+
+```python
+import torch
+from mrlang._stencil import stencil
+
+x = torch.randn(2, 5, dtype=torch.float64, requires_grad=True)
+z = torch.randn(3, 5, dtype=torch.float64, requires_grad=True)
+w = x.new_tensor([1., -0.5], requires_grad=True)
+y = stencil(
+    x, w, [(0,), (0,)], [True], channels=(2, 1),
+    routes=[(0, 0, 0), (0, 1, 1)],
+    factor=z, factor_offsets=[(0,), (1,)],
+    factor_channels=[(None, 2)],
+)
+torch.testing.assert_close(y[0], w[0]*x[0] + w[1]*x[1]*z[2].roll(-1))
+dx, dw, dz = torch.autograd.grad(y.sum(), (x, w, z))
+```
+
+The IR stores `factor_channels` in factor, term order. The sentinel
+`-1` denotes an omitted factor. Each term still has an offset vector
+per factor, but omitted offsets cause no load or boundary check. A
+sample outside a zero-exterior axis suppresses the term only if the
+factor participates. Each surviving term always reads its primary
+field. Constants and general expression graphs remain outside this
+representation.
+
+A partial derivative in a factor retains only the terms that use it.
+The compiler uses a static `active_terms` mask so that coefficient slot
+numbers and shared uses survive this restriction. A factor transpose
+exchanges the primary and factor shapes, routes and offsets. Mixed
+partials intersect their masks, including when a later derivative
+targets a coefficient. The bundle builder precompiles distinct
+intersections for JIT-off higher derivatives. Many independent omission
+patterns can grow the number of compiled forms exponentially.
+
+Run `python -m pytest -q src/tests/test_stencil_mixed.py` for direct
+2D and 3D sums, mixed boundaries, decimation, coefficient and field
+derivatives, JVPs, pullbacks and JIT-off replay of tied channels and
+higher derivatives of a robust response. `compiler/test/test_stencil_lowering.py` checks the CPU
+kernels against independent NumPy sums, scatters and basis probes.
 
 ## Smooth robust stencil responses
 

@@ -497,3 +497,70 @@ def test_removed_profile_drops_derived_tables():
         assert not hasattr(t, name)
     t.profile = old.clone()
     assert t.profile_on(out.device, whole=True) is t.profile
+
+
+@pytest.mark.parametrize("parts", [1, 3])
+def test_empty_projection_before_dispatch(no_launch, monkeypatch, parts):
+    t, tissue, out = _repeat_case()
+    t.parts = parts
+    monkeypatch.setattr(_epg, "REPEATED", False)
+    monkeypatch.setattr(_epg, "simulated", lambda *args: pytest.fail("shortcut called"))
+    out.fill_(3 + 4j)
+    _epg.simulate(t, tissue, out[:0], basis=torch.empty(12 // parts, 0))
+    assert (out == 3 + 4j).all()
+
+
+@pytest.mark.parametrize(
+    "shape,parts,rows",
+    [((12, 0), 1, 1), ((12,), 1, 1), ((4, 3), 3, 12), ((3, 2), 3, 6), ((12, 3), 0, 0)],
+)
+def test_bad_projection_before_dispatch(no_launch, monkeypatch, shape, parts, rows):
+    t, tissue, out = _repeat_case()
+    t.parts = parts
+    monkeypatch.setattr(_epg, "REPEATED", False)
+    monkeypatch.setattr(_epg, "simulated", lambda *args: pytest.fail("shortcut called"))
+    with pytest.raises(ValueError, match="CPU EPG projection"):
+        _epg.simulate(t, tissue, out[:rows], basis=torch.empty(shape))
+
+
+@pytest.mark.parametrize("parts,cols,voxels", [(1, 1, 3), (3, 3, 17), (3, 9, 33)])
+def test_generated_projection_row_order(monkeypatch, parts, cols, voxels):
+    monkeypatch.setattr(_epg, "simulated", lambda *args: False)
+    monkeypatch.setattr(_epg, "REPEATED", False)
+    t, _, _ = _repeat_case()
+    t.parts = parts
+    t.profile = t.profile[:1]
+    b1 = torch.linspace(0.1, 1, voxels)
+    tissue = dict(T1=torch.full_like(b1, 1000), T2=torch.full_like(b1, 100), B1=b1)
+    whole = torch.empty(t.samples, voxels, dtype=torch.complex64)
+    _epg.simulate(t, tissue, whole)
+    x = torch.arange(t.samples // parts * cols).view(-1, cols).float()
+    basis = torch.complex(x.cos(), x.sin())
+    expected = torch.einsum("sc,psv->cpv", basis.conj(), whole.view(parts, -1, voxels))
+    padded = torch.full((parts * cols + 2, voxels + 3), -333 + 42j)
+    reference = padded.clone()
+    reference[1:-1, 1:-2] = expected.flatten(0, 1)
+    _epg.simulate(t, tissue, padded[1:-1, 1:-2], basis=basis)
+    torch.testing.assert_close(padded, reference)
+
+
+@pytest.mark.parametrize("repetitions", [1, "auto"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.complex64])
+def test_empty_sequence_projection(no_launch, repetitions, dtype):
+    import mrlang as mr
+
+    sequence = mr.MRF([10.0, 40.0, 60.0], 12.0, TI=20.0, repetitions=repetitions)
+    basis = torch.empty(0, sequence.tables.samples, dtype=dtype)
+    model = sequence.operator((5,), "T1", "T2", basis=basis)
+    x = model.initial(1 - 0.5j, T1=900.0, T2=80.0).requires_grad_()
+    expected = torch.empty(0, 5, dtype=torch.complex64)
+    y = model(x)
+    torch.testing.assert_close(y, expected)
+    y.real.sum().backward()
+    torch.testing.assert_close(x.grad, torch.zeros_like(x))
+    derivative = model.linearize(x)
+    torch.testing.assert_close(derivative(x.detach()), expected)
+    torch.testing.assert_close(derivative.H(expected), torch.zeros_like(x))
+    updated, again = model._approximate(x, derivative)
+    torch.testing.assert_close(updated, expected)
+    torch.testing.assert_close(again.H(expected), torch.zeros_like(x))

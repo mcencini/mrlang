@@ -1619,6 +1619,50 @@ python -m pytest -q compiler/test/test_profile_launch_certificate.py compiler/te
 (cd verification && lake build MriVerification.ProfileStoreProducts)
 ```
 
+### Projected CPU EPG profile writes
+
+The [projection test](../../compiler/test/test_profile_projection_certificate.py)
+lowers the phased forward profile form with B1 and a temporal basis at 4,
+8 and 16 lanes. It checks the same launch packet and store branches as
+the unprojected worker. The [surrounding loops](../../compiler/test/profile-projection.ll.in)
+allocate and clear scratch, divide output rows by the coefficient count,
+read pulse boundaries and accumulate complex factors. After each part,
+they write row `coefficient * parts + part` and clear scratch again.
+
+[ProfileProjection](../../verification/MriVerification/ProfileProjection.lean)
+proves that both boundary reads fit, including the unconditional load for
+part zero. It bounds factor and scratch bytes, proves the two scratch slot
+indices have the required low bit for LLVM's disjoint OR, and establishes
+a unique coefficient and part for each output row. The launch theorem
+uses the forwarded sizes and recovers the part count before applying the
+full and masked store bounds. The same group ownership result below
+applies to these stores. [Lean checks](../../verification/MriVerification/ProfileProjectionProducts.lean)
+the extracted layouts and rejects nine changes to allocation, accumulation
+or readout shifts. The extractor also rejects changes to the division,
+row ordering, factor stride, loop guards, branches and scratch references.
+
+On CPU, [simulate](../../src/mrlang/_epg.py) checks projection dimensions
+before dispatch. A basis with zero columns and a matching output needs
+no work. The public [sequence model](../../src/mrlang/_sequences.py)
+also bypasses steady-state workspace sizing in this case and supplies a
+zero Jacobian. [CPU tests](../../src/tests/test_epg_profile.py) check
+empty outputs and gradients, malformed shapes and nonempty padded
+multi-part projections against an explicit complex contraction.
+
+The proofs assume valid sample indices, correctly formed and stable
+descriptors, contiguous float pairs in the factor buffer, enough private
+stack and signed byte spans. They also assume valid pulse boundaries,
+nonaliasing outputs and the assignment conditions below. They leave the
+intervening simulation arithmetic, the source of the pulse and sample
+indices, derivative workers and alternate launch paths outside this
+certificate. The host checks inspect shapes only, with no scan of basis
+values or extra work inside generated loops.
+
+```sh
+python -m pytest -q compiler/test/test_profile_projection_certificate.py src/tests/test_epg_profile.py
+(cd verification && lake build MriVerification.ProfileProjectionProducts)
+```
+
 ### CPU EPG group assignment and atomic tickets
 
 [ProfileShares](../../verification/MriVerification/ProfileShares.lean)
