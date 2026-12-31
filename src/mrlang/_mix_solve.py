@@ -26,7 +26,7 @@ def matrix_layout(weights):
     return weights[(slice(None), slice(None), *index)], varying
 
 
-GIVEN, RHS, APPLIED = range(3)  # ``Asked`` in runtime/small.h
+GIVEN, RHS, APPLIED, ROUNDED = range(4)  # ``Asked`` in runtime/small.h
 _RANK = 8
 
 
@@ -120,7 +120,8 @@ def solve_small(
     single=False,
 ):
     """Fill ``out`` with the solutions of the small systems that runtime/small.h
-    describes, by the addresses of their entries in ``w``, ``b`` and ``out``."""
+    describes, by the addresses of their entries in ``w``, ``b`` and ``out``.  None: the
+    shift is too weak beside a matrix for a right side that is ``ROUNDED``."""
     places, shared = _merged(places)
     device = b.device
     on = [torch.tensor(at, device=device) for at in (col, in_at, out_at, copies or [0])]
@@ -166,6 +167,8 @@ def solve_small(
                 raise FloatingPointError(message)
         if not counts[_WEAK]:
             break
+        if asked == ROUNDED:
+            return None
     return out
 
 

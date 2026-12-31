@@ -29,7 +29,8 @@ using mrlang_solvers::MAX_RANK;
 enum Asked : int32_t {
   GIVEN = 0,  // t is given, x is wanted
   RHS = 1,    // b is given, t = M^H b
-  APPLIED = 2 // t is given, M x is wanted: the transposed problem
+  APPLIED = 2, // t is given, M x is wanted: the transposed problem
+  ROUNDED = 3  // t = M^H b is given in single precision, x is wanted
 };
 
 /// Mirrored by _mix_solve._Small.  Strides and offsets count entries.
@@ -269,9 +270,11 @@ MRLANG_HD bool factored(const Equation<T> &e, Complex<T> *H, cz *line, S *sums) 
   const Small &s = e.s;
   e.gram(H, line);
   const double most = e.scale(H);
+  // The solution amplifies the rounding of t by 1 / lam, that of b by 1 / sqrt(lam).
+  const double weak = s.asked == ROUNDED ? WEAK_SINGLE : WEAK_SHIFT;
   const Count bad = !finite(most)                                    ? MATRIX
                     : s.single && s.lam <= WEAK_SINGLE * most        ? UNSAFE
-                    : s.asked != GIVEN && s.lam <= WEAK_SHIFT * most ? WEAK
+                    : s.asked != GIVEN && s.lam <= weak * most       ? WEAK
                     : !e.factor(H)                                   ? CHOLESKY
                                                                      : COUNTS;
   if (bad != COUNTS)
