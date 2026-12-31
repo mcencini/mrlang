@@ -19,7 +19,16 @@ import mrlang as mr
 import numpy as np
 import pytest
 import torch
-from mrlang import _apply, _choices, _composed, _lattice, _loops, _native, _rigid
+from mrlang import (
+    _apply,
+    _choices,
+    _composed,
+    _lattice,
+    _loops,
+    _native,
+    _rigid,
+    _runtime,
+)
 from mrlang._algebra import Identity, _Block, _part, _Scale
 from mrlang._algebra import _plain as _as_plain
 from mrlang._lattice import Fold
@@ -963,6 +972,44 @@ def test_the_last_store_has_a_solvers_sums(last, coils, library, monkeypatch):
     lib.mrlang_lines_ends(ctypes.byref(ends))
     made._apply_native(p, q, add=True)
     assert ends.done == 0
+
+
+def test_a_solvers_loop_starts_the_passes_itself(library, monkeypatch):
+    """On a card: no call of Python in an iteration, with the same iterates."""
+    lib, *_ = library
+    if not lib._name.endswith("lines_on_host.so"):
+        pytest.skip("on a processor they are a line kernel")
+    if _runtime.solver_library("cpu") is None:
+        pytest.skip("the solvers are not built")
+    monkeypatch.setattr(_composed, "_library", lambda device: _composed._entries(lib))
+    monkeypatch.setattr(_runtime, "line_libraries", lambda: (lib,))
+    g = torch.Generator().manual_seed(5)
+    cplx = lambda *n: torch.randn(n, dtype=torch.complex64, generator=g)  # noqa: E731
+    grid = (6, 8, 10)
+    maps, F = mr.Coils(cplx(2, *grid), grid), FFT((2, *grid), (1, 3))
+    W = Multiply(torch.rand(grid, generator=g), (2, *grid))
+    op = _Compose([maps.H, F.H, W, F, maps], simple=True)
+    made = _composed.composed(op, torch.device("cpu"))
+    seen, ran = [], []
+
+    class Seen(_native.Program):
+        def struct(self):
+            seen.append([s.kind for s in self.steps])
+            assert self.native
+            return super().struct()
+
+    b = cplx(*grid)
+    settings = dict(lam=0.4, iters=6, tol=0.0)
+    want = mr.cg(lambda x: made._apply_native(x), b, **settings)
+    monkeypatch.setattr(_native, "Program", Seen)
+    monkeypatch.setattr(
+        _composed.Composed, "_apply_native", lambda self, *_: ran.append(self)
+    )
+    before = _runtime.LINE_CALLS["fused"]
+    got = mr.cg(made, b, **settings)
+    assert seen == [[_native.LINES]] and not ran
+    assert _runtime.LINE_CALLS["fused"] - before == 6
+    assert (got - want).norm() <= 1e-6 * want.norm()
 
 
 def test_a_last_pass_that_folds_leaves_the_sums_to_the_solver(library, monkeypatch):
