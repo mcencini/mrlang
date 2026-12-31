@@ -12,9 +12,8 @@ from pathlib import Path
 from statistics import median
 from time import perf_counter
 
-import torch
-
 import mrlang as mr
+import torch
 from mrlang._tune_dictionary import _build, retained_bytes
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src/tests"))

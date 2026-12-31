@@ -2,9 +2,8 @@
 
 import math
 
-import torch
-
 import mrlang as mr
+import torch
 
 
 def atoms_of(K, turning, step, *, stream=False, acquisition=False):

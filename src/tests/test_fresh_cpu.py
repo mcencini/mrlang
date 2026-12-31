@@ -1,9 +1,8 @@
 """Small CPU development cases with independent dense equations."""
 
+import mrlang as mr
 import pytest
 import torch
-
-import mrlang as mr
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.complex64])

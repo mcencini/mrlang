@@ -18,10 +18,9 @@ import math
 import sys
 import time
 
+import mrlang as mr
 import torch
 from mrf_dictionary import atoms_of
-
-import mrlang as mr
 from mrlang import _equation
 
 kind = sys.argv[1] if len(sys.argv) > 1 else "cpu"

@@ -146,9 +146,9 @@ def test_equal_live_dictionaries_share_decoded_rows(monkeypatch):
     gen = torch.Generator().manual_seed(151970)
     atoms = torch.randn(103, 5, generator=gen)
     values = torch.arange(len(atoms)).view(-1, 1)
-    first, second = [
+    first, second = (
         mr.CompactDictionary(atoms.clone(), values).compile() for _ in range(2)
-    ]
+    )
     x = torch.randn(5, 7, generator=gen)
     expected = first.match(x)
     got = second.match(x.cfloat())

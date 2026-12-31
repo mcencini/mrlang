@@ -5,13 +5,13 @@ import math
 from pathlib import Path
 from unittest.mock import patch
 
+import mrlang as mr
 import pytest
 import torch
+from mrlang import _runtime
 
-import mrlang as mr
 from bench.sense_precision_frontier import jobs, measure
 from bench.volume_mrf import STEPS, atoms_of, check, compare, report, sample
-from mrlang import _runtime
 
 
 def test_sampled_tissue_acquisition():
