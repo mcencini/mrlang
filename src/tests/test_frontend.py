@@ -4368,6 +4368,32 @@ def test_zero_filled_normal_a_unit_at_a_time(splits, rank):
         assert rel(N(x), want) < 1e-5
 
 
+@pytest.mark.parametrize("rank", [0, 3])
+@pytest.mark.parametrize("schedule", ["lines", "sets"])
+def test_a_plan_asked_for_before_the_first_unit_is_there(schedule, rank):
+    """What the slot holds until then says nothing of the function: memory that is
+    alike along an axis, as fresh memory is, once left a transform out for good."""
+    g = torch.Generator().manual_seed(22)
+    n = (16, 12, 16)
+    basis = torch.randn(rank, 5, generator=g) if rank else None
+    scale = torch.tensor(n[::-1], dtype=torch.float32)
+    traj = (torch.rand(*((5,) if rank else ()), 700, 3, generator=g) - 0.5) * scale
+    maps = torch.randn(2, *n, dtype=torch.complex64, generator=g)
+    x = torch.randn(*((rank,) if rank else ()), *n, dtype=torch.complex64, generator=g)
+
+    def made():
+        E = mr.Sense(maps, traj=traj, basis=basis, toeplitz=schedule)
+        nufft = next(f for f in E._factors() if isinstance(f, mr.NUFFT))
+        nufft._splits, nufft._stream_sets = 3, True
+        return E.N
+
+    N = made()
+    for slot in N._slots():
+        slot.zero_()
+    assert "host memory" in N.plan()
+    assert rel(N(x), made()(x)) < 1e-5
+
+
 @pytest.mark.parametrize("slab", [1, 2])
 @pytest.mark.parametrize("splits", [0, 2])
 def test_a_coil_slab_runs_the_whole_operators_kernel(slab, splits):
