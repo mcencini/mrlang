@@ -1,0 +1,68 @@
+define dso_local <4 x float> @gather(ptr nocapture noundef readonly %0, i64 noundef %1, ptr nocapture noundef nonnull align 16 dereferenceable(16) %2, ptr noundef %3) local_unnamed_addr #0 {
+%5 = alloca [4 x ptr], align 16
+%6 = getelementptr inbounds <4 x float>, ptr %3, i64 4
+%7 = getelementptr inbounds <4 x float>, ptr %3, i64 8
+%8 = getelementptr inbounds <4 x float>, ptr %3, i64 12
+call void @llvm.lifetime.start.p0(i64 32, ptr nonnull %5) #3
+store ptr %3, ptr %5, align 16
+%9 = getelementptr inbounds ptr, ptr %5, i64 1
+store ptr %6, ptr %9, align 8
+%10 = getelementptr inbounds ptr, ptr %5, i64 2
+store ptr %7, ptr %10, align 16
+%11 = getelementptr inbounds ptr, ptr %5, i64 3
+store ptr %8, ptr %11, align 8
+%12 = add nsw i64 %1, -1
+%13 = sitofp i64 %12 to float
+%14 = add nsw i64 %1, -$TOP
+br label %15
+15:
+%16 = phi <4 x float> [ undef, %4 ], [ %40, %38 ]
+%17 = phi i32 [ 0, %4 ], [ %41, %38 ]
+%18 = load <4 x float>, ptr %2, align 16
+%19 = extractelement <4 x float> %18, i32 %17
+%20 = fcmp ole float %19, %13
+%21 = fcmp ogt float %19, %13
+%22 = select i1 %21, float %13, float %19
+%23 = fcmp ogt float %22, 0.000000e+00
+%24 = select i1 %23, float %22, float 0.000000e+00
+%25 = fptosi float %24 to i64
+%26 = tail call i64 @llvm.smin.i64(i64 %14, i64 %25)
+%27 = sitofp i64 %26 to float
+%28 = fsub float %24, %27
+%29 = insertelement <4 x float> %18, float %28, i32 %17
+store <4 x float> %29, ptr %2, align 16
+%30 = shl nsw i64 %26, $KNOT
+%31 = getelementptr float, ptr %0, i64 %30
+br label %32
+32:
+%33 = phi i64 [ 0, %15 ], [ %44, %43 ]
+%34 = shl nuw nsw i64 %33, $PART
+%35 = getelementptr inbounds [4 x ptr], ptr %5, i64 0, i64 %33
+%36 = load ptr, ptr %35, align 8
+%37 = getelementptr float, ptr %31, i64 %34
+br label %46
+38:
+%39 = select i1 %20, float 1.000000e+00, float 0.000000e+00
+%40 = insertelement <4 x float> %16, float %39, i32 %17
+%41 = add nuw nsw i32 %17, 1
+%42 = icmp eq i32 %41, 4
+br i1 %42, label %55, label %15
+43:
+%44 = add nuw nsw i64 %33, 1
+%45 = icmp eq i64 %44, $GROUPS
+br i1 %45, label %38, label %32
+46:
+%47 = phi i64 [ 0, %32 ], [ %53, %46 ]
+%48 = getelementptr float, ptr %37, i64 %47
+%49 = load float, ptr %48, align 4
+%50 = getelementptr inbounds <4 x float>, ptr %36, i64 %47
+%51 = load <4 x float>, ptr %50, align 16
+%52 = insertelement <4 x float> %51, float %49, i32 %17
+store <4 x float> %52, ptr %50, align 16
+%53 = add nuw nsw i64 %47, 1
+%54 = icmp eq i64 %53, $WIDTH
+br i1 %54, label %43, label %46
+55:
+call void @llvm.lifetime.end.p0(i64 32, ptr nonnull %5) #3
+ret <4 x float> %40
+}

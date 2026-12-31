@@ -116,6 +116,17 @@ def test_a_budget_never_takes_a_way_both_slower_and_larger(a40, n, long, rank, s
                 assert took.seconds <= 1.02 * other.seconds, (budget, took, other)
 
 
+@pytest.mark.parametrize(
+    "n, runs", [(8, 10), (104, 144), (136, 180), (192, 240), (208, 270), (232, 300)]
+)
+def test_gridding_counts_the_grid_that_runs(a40, n, runs):
+    """FINUFFT rounds 1.25 n up to an even length of 2, 3 and 5: 170 = 2 * 5 * 17, for
+    136, never runs, and by its price gridding looked slower than it is."""
+    samples = 1000
+    way = _schedules.gridded(a40, 1, 1, (n,) * 3, samples, 1e-3, 1.25)
+    assert way.held == 8 * runs**3 + 16 * samples
+
+
 def test_a_function_on_the_host_crosses_behind_the_work(a40):
     m = dataclasses.replace(a40, crossing=1e9)
     unit = 10**8  # a tenth of a second
@@ -183,7 +194,8 @@ def test_slots_that_are_there_count_in_a_budget_set_by_hand(monkeypatch):
             assert _nufft._to_come(host, fake, state, True) == more * unit
 
 
-def test_a_large_real_function_is_kept_in_half_precision(card):
+def test_a_large_real_function_is_kept_in_half_precision(card, monkeypatch):
+    monkeypatch.setenv("MRLANG_HALVES", "1")
     n, some, many = (16, 16, 16), 32**3, 256**3
     A = card(mr.NUFFT(_samples(n), n))
     assert A._narrow(some) is None and A._narrow(many) is torch.bfloat16

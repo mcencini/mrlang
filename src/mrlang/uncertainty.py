@@ -53,6 +53,7 @@ SMALLER = 1 / 8  # than the noise: the step that tells a derivative from a bend
 #: with the smaller step from which on the derivative counts as another program's.
 NEAR, WRONG = 0.05, 0.1
 ROUNDING = 1e-5  # of an output: less is no change of one that has no derivative
+DRAWS = 1 << 44  # of a source: runtime/moments.h has 20 bits of the counter for places
 REPLICAS = 1 << 32  # added to a source's number, so that replicas are other draws
 
 
@@ -142,14 +143,21 @@ class Noisy:
             self._factor = _factor(coils, shape[axis], data)
         self._scale, self._step, self._by = None, (0, 0, 0), 1.0
         std = (
-            std.detach() if isinstance(std, torch.Tensor) else torch.tensor(float(std))
+            std.detach()
+            if isinstance(std, torch.Tensor)
+            else torch.tensor(float(std), dtype=torch.float64)
         )
         if std.is_complex() or not bool(((std >= 0) & std.isfinite()).all()):
             raise ValueError("std: real numbers, none below zero")
+        if std.dtype != torch.float32:
+            std = std.to(torch.float32)
+            if not bool(std.isfinite().all()):
+                raise ValueError("std: must be finite in float32")
         if std.numel() == 1:
             self._by = float(std)
             return
-        s = std.to(data.device, torch.float32)
+        # The native draw reads physical storage, not PyTorch's lazy sign bit.
+        s = std.to(data.device, torch.float32).resolve_neg()
         s = s.reshape((1,) * (data.dim() - s.dim()) + tuple(s.shape))
         if any(n not in (1, m) for n, m in zip(s.shape, shape, strict=True)):
             raise ValueError(f"std {tuple(std.shape)} does not broadcast to {shape}")
@@ -171,6 +179,8 @@ class Noisy:
         self, into: torch.Tensor, seed: int, source: int, number: int, back: bool, at=0
     ):
         """``into``: all, or the entries from ``at`` on of the first axis."""
+        if not 0 <= number < DRAWS:  # it would repeat the noise of another draw
+            raise ValueError(f"number: from 0 to {DRAWS - 1}")
         outer, C, inner = self._lay
         first, channels, place = 0, C, 0
         whole = into.shape == self.data.shape
@@ -281,6 +291,10 @@ class Noisy:
 
 def _factor(coils: torch.Tensor, C: int, data: torch.Tensor) -> torch.Tensor:
     """L of ``coils = L L^H`` as pairs."""
+    # The common factor reader addresses float pairs by 2*(row*C+col)
+    # in signed 32-bit arithmetic. Check before constructing the factor.
+    if C < 1 or 2 * C * C > 2**31:
+        raise ValueError("coils: factor needs from 1 to 32768 channels")
     psi = torch.as_tensor(coils).detach().to(torch.complex128)
     if tuple(psi.shape) != (C, C):
         raise ValueError(f"coils: ({C}, {C}), not {tuple(psi.shape)}")
@@ -292,7 +306,10 @@ def _factor(coils: torch.Tensor, C: int, data: torch.Tensor) -> torch.Tensor:
     L, failed = torch.linalg.cholesky_ex((psi + psi.mH) / 2)
     if int(failed):
         raise ValueError("coils: a covariance has no eigenvalue at or below zero")
-    return torch.view_as_real(L.to(torch.complex64)).contiguous().to(data.device)
+    L = L.to(torch.complex64)
+    if not bool(L.isfinite().all()):
+        raise ValueError("coils: factor must be finite in complex64")
+    return torch.view_as_real(L).contiguous().to(data.device)
 
 
 @dataclasses.dataclass
@@ -346,9 +363,11 @@ class Covariance:
         return self.variance(name).clamp(min=0).sqrt()
 
     def correlation(self, a, b) -> torch.Tensor:
-        """Zero where one of the two has no noise."""
-        size = self.std(a) * self.std(b)
-        return torch.where(size > 0, self.between(a, b) / size, 0)
+        """Zero for finite zero noise; NaN for undefined covariance or variance."""
+        va, vb, cov = self.variance(a), self.variance(b), self.between(a, b)
+        size = va.clamp(min=0).sqrt() * vb.clamp(min=0).sqrt()
+        valid = va.isfinite() & vb.isfinite() & cov.isfinite()
+        return torch.where(valid, torch.where(size > 0, cov / size, 0), torch.nan)
 
 
 class _Outputs:
@@ -402,7 +421,7 @@ class _Outputs:
         """Output i of all voxels, as real numbers."""
         k, at, part = self.places[i]
         t = made[k].reshape(-1, self.voxels)[at]
-        return torch.view_as_real(t)[:, part] if t.is_complex() else t
+        return (t.real if part == 0 else t.imag) if t.is_complex() else t
 
 
 class _Moments:
@@ -441,6 +460,10 @@ class _Moments:
         self.count += more
 
     def add(self, made: Sequence[torch.Tensor]) -> None:
+        if any(t.device != self.sum.device for t in made):
+            raise ValueError(
+                "covariance outputs must all be on the same device as the moments"
+            )
         made = [t.resolve_conj().resolve_neg().contiguous() for t in made]
         views = [self.outputs.view(made, i) for i in range(len(self.outputs.names))]
         self._run(PRODUCTS if self.mean is None else CENTRED, views, 1)
@@ -492,10 +515,19 @@ class _Sensitivity:
     once for each, from what its solution was."""
 
     def __init__(self, program: Callable, sources: Sequence[Noisy]) -> None:
-        self.at = [s.data.view_as(s.data).requires_grad_() for s in sources]
+        self.at = [s.data.detach().requires_grad_() for s in sources]
         with torch.enable_grad():
-            # The program may work in place, which a leaf does not allow.
-            self.made = _tuple(program(*(t.view_as(t) for t in self.at)))
+            try:
+                self.made = _tuple(program(*(t.view_as(t) for t in self.at)))
+            except RuntimeError as e:
+                # PyTorch stops it, and has to: these are the data that were given.
+                if "view of a leaf Variable" not in str(e):
+                    raise
+                raise RuntimeError(
+                    "the program writes into its data, which a derivative by them does "
+                    "not allow: y = y * w in place of y *= w, or y = y.clone() before. "
+                    "uncertainty.replicas gives it a copy to write into"
+                ) from e
         if not any(t.requires_grad for t in self.made):
             raise ValueError("no output of the program depends on its data")
         self._moves = [k for k, t in enumerate(self.made) if t.requires_grad]
@@ -560,6 +592,8 @@ class _Sensitivity:
 def _sources(given) -> tuple[Noisy, ...]:
     if not given or not all(isinstance(s, Noisy) for s in given):
         raise TypeError("the data of the program, each as uncertainty.Noisy")
+    if len(given) > REPLICAS:
+        raise ValueError("too many uncertainty sources for independent positions")
     return given
 
 
@@ -568,11 +602,40 @@ def _part(t: torch.Tensor, some: slice) -> torch.Tensor:
 
 
 def _total(a: torch.Tensor, b: torch.Tensor) -> float:
-    """``<a, b>`` of real numbers, added up in double precision a part at a time: the
-    products of all would take three times what one of them does."""
-    a, b = (torch.view_as_real(t) if t.is_complex() else t for t in (a, b))
+    """``<a, b>`` of real numbers in bounded double-precision chunks.
+
+    Widen before multiplying: finite float32 factors can have products that
+    underflow or overflow even when their sum is representable.
+    """
+    a, b = (
+        torch.view_as_real(t.resolve_conj()) if t.is_complex() else t for t in (a, b)
+    )
     parts = zip(a.reshape(-1).split(1 << 18), b.reshape(-1).split(1 << 18), strict=True)
-    return float(sum((x * y).sum(dtype=torch.float64) for x, y in parts))
+    return float(sum(torch.dot(x.double(), y.double()) for x, y in parts))
+
+
+def _sum_voxel_products(into, a, b) -> None:
+    """Sum local gradient products, rounding only the completed voxel covariance."""
+    rows = []
+    for x, y in zip(a, b, strict=True):
+        x, y = (
+            torch.view_as_real(t.resolve_conj()) if t.is_complex() else t[..., None]
+            for t in (x, y)
+        )
+        shape = -1, into.numel(), x.shape[-1]
+        rows.append((x.reshape(shape), y.reshape(shape)))
+    # Batch rows and reduce one real component at a time. This avoids
+    # a vecdot launch for each row and bounds all widened temporaries.
+    for start in range(0, into.numel(), 1 << 15):
+        stop = min(start + (1 << 15), into.numel())
+        total = torch.zeros(stop - start, device=into.device, dtype=torch.float64)
+        for x, y in rows:
+            for i in range(0, x.shape[0], 8):
+                for c in range(x.shape[-1]):
+                    v = x[i : i + 8, start:stop, c].double()
+                    w = y[i : i + 8, start:stop, c].double()
+                    total += (v * w).sum(0)
+        into[start:stop].copy_(total)
 
 
 def _by_gradients(
@@ -589,10 +652,10 @@ def _by_gradients(
     along = [torch.zeros(outputs.voxels, **single) for _ in range(n if test else 0)]
 
     def summed(into, a, b) -> None:
-        """Their products over what belongs to a voxel."""
+        """Diagnostic products along one source draw over what belongs to a voxel."""
         for x, y in zip(a, b, strict=True):
             x, y = (
-                torch.view_as_real(t) if t.is_complex() else t[..., None]
+                torch.view_as_real(t.resolve_conj()) if t.is_complex() else t[..., None]
                 for t in (x, y)
             )
             shape = -1, outputs.voxels, x.shape[-1]
@@ -601,32 +664,38 @@ def _by_gradients(
 
     def numbers(into, a, b) -> None:
         """The same for one voxel, from gradients that are as large as the data."""
+        total = 0.0
         for s, x, y in zip(sources, a, b, strict=True):
             for some in s._pieces():
                 p = s._back(_part(x, some), some.start)
                 q = p if x is y else s._back(_part(y, some), some.start)
-                into += _total(p, q)
+                total += _total(p, q)
                 del p, q
+        # Convert to the output precision only after all pieces and sources.
+        into += total
 
     one = outputs.voxels == 1
     last = {i: max(j for a, j in outputs.pairs if a == i) for i in range(n)}
     for j in range(n):
         g = J.back(outputs.ones(j, 1.0, device))
+        direction = 0.0
         for i, (s, v) in enumerate(zip(sources, g, strict=True)):
             if test and one:
                 drawn = s._drawn(test[0], i, test[1])
                 for some in s._pieces():
                     more = drawn.part(some.start, some.stop - some.start)
-                    along[j] += _total(_part(v, some), more)
+                    direction += _total(_part(v, some), more)
                     del more
             elif test:  # for each output: beside two gradients it would be a third
                 summed(along[j], [v], [s.draw(test[0], i, test[1])])
             del v
+        if test and one:
+            along[j] += direction
         waits[j] = g if one else [s._back(g.pop(0)) for s in sources]
         del g
         for p, (i, k) in enumerate(outputs.pairs):
             if k == j:
-                (numbers if one else summed)(out[p], waits[i], waits[j])
+                (numbers if one else _sum_voxel_products)(out[p], waits[i], waits[j])
         waits = {i: v for i, v in waits.items() if last[i] > j}
     return out.reshape(-1, *outputs.space), along
 
@@ -713,6 +782,63 @@ def _kept(made, into) -> list[torch.Tensor]:
     return [v.clone() if start(v) in held else v for v in made]
 
 
+def _diagnostic_norm(x: torch.Tensor) -> float:
+    # Preserve the fast float32 reduction in the ordinary range. In the tails
+    # its squares can overflow or underflow; use bounded double reductions
+    # there, without changing the precision of the covariance or the program.
+    found = norm(x)
+    if math.isnan(found) or 1e-18 <= found < math.inf:
+        return found
+    return math.hypot(
+        *(
+            float(torch.linalg.vector_norm(p, dtype=torch.float64))
+            for p in x.split(1 << 18)
+        )
+    )
+
+
+def _diagnostic_size(diagonal: torch.Tensor) -> float:
+    total = float(diagonal.sum())
+    if math.isinf(total):
+        total = sum(
+            float(p.sum(dtype=torch.float64))
+            for p in diagonal.reshape(-1).split(1 << 18)
+        )
+    return math.sqrt(max(total, 0))
+
+
+def _diagnostic_odd(up, down, at, step):
+    half = (up - down) / (2 * step)
+    off = _diagnostic_norm(half.sub_(at))
+    if not math.isinf(off):
+        return off
+    # Finite endpoints can overflow before division or derivative subtraction.
+    del half
+    chunks = (t.split(1 << 18) for t in (up, down, at))
+    return math.hypot(
+        *(
+            float(torch.linalg.vector_norm((a.double() - b.double()) / (2 * step) - c))
+            for a, b, c in zip(*chunks, strict=True)
+        )
+    )
+
+
+def _diagnostic_bend(up, down, nominal):
+    middle = (up + down) / 2
+    bent = _diagnostic_norm(middle.sub_(nominal))
+    if not math.isinf(bent):
+        return bent
+    # The midpoint or its subtraction can overflow even with finite outputs.
+    del middle
+    chunks = (t.split(1 << 18) for t in (up, down, nominal))
+    return math.hypot(
+        *(
+            float(torch.linalg.vector_norm((a.double() + b.double()) / 2 - c))
+            for a, b, c in zip(*chunks, strict=True)
+        )
+    )
+
+
 def _linearity(
     program, sources, outputs, draw, into, along, maps, value=None, step: float = 1.0
 ) -> list[float]:
@@ -729,16 +855,13 @@ def _linearity(
     up, down = ends
     out = []
     for i, at in enumerate(along):
-        half = (outputs.view(up, i) - outputs.view(down, i)) / (2 * step)
-        size = math.sqrt(max(float(maps[outputs.pairs.index((i, i))].sum()), 0))
-        off = norm(half - at)
-        del half
+        size = _diagnostic_size(maps[outputs.pairs.index((i, i))])
+        off = _diagnostic_odd(outputs.view(up, i), outputs.view(down, i), at, step)
         if value is not None:
             nominal = outputs.view(value, i)
-            middle = (outputs.view(up, i) + outputs.view(down, i)) / 2
-            bent = norm(middle.sub_(nominal))
+            bent = _diagnostic_bend(outputs.view(up, i), outputs.view(down, i), nominal)
             # Without any noise to compare with, rounding is none.
-            if size or bent > ROUNDING * norm(nominal):
+            if size or bent > ROUNDING * _diagnostic_norm(nominal):
                 off = math.hypot(off, bent)
         out.append(off / size if size else (math.inf if off else 0.0))
     return out
@@ -765,8 +888,10 @@ def _of_another(names, linear, small) -> None:
 def _failed(maps: torch.Tensor, what: str) -> None:
     """Says where a run failed: its voxels stay undefined, because to leave the run out
     would be an answer for the noise that did no harm."""
-    gone = int((~maps.isfinite()).reshape(len(maps), -1).any(0).sum())
+    invalid = ~maps.isfinite()
+    gone = int(invalid.reshape(len(maps), -1).any(0).sum())
     if gone:
+        maps.masked_fill_(invalid, torch.nan)
         warnings.warn(
             f"{gone} of {maps[0].numel()} voxels are not finite in at least one "
             f"{what}: their covariance is not defined, and nan here",
@@ -844,6 +969,8 @@ def covariance(
         probes = math.ceil(1 / (2 * error**2))
     if probes < 1:
         raise ValueError("probes: at least 1")
+    if (method != "gradients" or check) and probes + int(check) > DRAWS:
+        raise ValueError("probes: no room for all requested source numbers")
     J = _Sensitivity(program, sources)
     outputs = _Outputs(J.made, space, joint)
     if method != "probes" and (method == "gradients" or len(outputs.names) <= probes):
@@ -929,6 +1056,8 @@ def replicas(
     sources = _sources(data)
     if count < 2:
         raise ValueError("count: at least 2")
+    if count > DRAWS:
+        raise ValueError("count: more than the supported samples per source")
     sums = outputs = None
     into = _places(sources)
     for k in range(count):

@@ -16,7 +16,7 @@ extern "C" {
 extern int card_launches; // cuda_lines.h
 
 namespace {
-constexpr int ARRAYS = 32, LAUNCHES = 4096, PIECE = 4;
+constexpr int ARRAYS = 32, LAUNCHES = 4096, PIECE = 2; // a bfloat16
 struct Array {
   uintptr_t from, to;
 } arrays[ARRAYS];

@@ -5,7 +5,8 @@ import math
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _composed, _rigid
+from mrlang import _choices, _composed, _rigid, _stream, _wisdom
+from mrlang._coils import KernelMaps
 from mrlang._rigid import _split, _turning, shear_passes
 from test_algebra import cplx, rel
 
@@ -519,7 +520,13 @@ def test_lines_without_a_kernel_for_them(more, device, monkeypatch):
     A = mr.ShotSense(coils, voxel_size=VOXEL, **given).posed(*poses())
     x, y = (cplx(*s, seed=6).to(device) for s in (A.ishape, A.oshape))
     monkeypatch.setattr(_rigid._ShotLines, "_by_compiler", lambda *_: None)
+    chosen = A(x), A.H(y), A.N(x)
+    # A trial may have selected passes that succeed before _passed. Exercise
+    # the fallback explicitly, even when the shot remembers such a choice.
+    monkeypatch.setattr(_rigid._ShotLines, "_taken", lambda *_: None)
     by_kernels = A(x), A.H(y), A.N(x)
+    for a, b in zip(by_kernels, chosen, strict=True):
+        assert rel(a, b) < 1e-6
     monkeypatch.setattr(_rigid, "_written", lambda *_: False)
     taken, passed = [], _rigid._ShotLines._passed
     monkeypatch.setattr(
@@ -560,6 +567,7 @@ def test_shots_alike_go_one_way(more, device, monkeypatch):
         asked.append(op)
         name, way = list(_composed.ways(op._given, device, lacking=False).items())[-1]
         op._kept["choice", device] = {"selected": "given: " + name}
+        op._kept["choice", device]["most"] = 1 << 40
         return way
 
     monkeypatch.setattr(_composed, "chosen", found)
@@ -570,6 +578,166 @@ def test_shots_alike_go_one_way(more, device, monkeypatch):
     assert len(asked) == 3 * len(kinds)
     assert all(t["taken"][k] for t in shots for k in t["taken"])
     assert all(len(t["taken"]) == 3 for t in shots)
+
+
+@pytest.mark.parametrize("kernels", [False, True], ids=["maps", "kernels"])
+@pytest.mark.parametrize("more", [False, True], ids=["volume", "slab"])
+def test_a_trial_of_a_shot_has_all_it_reads_on_the_device(
+    more, kernels, device, monkeypatch
+):
+    """A shot keeps its lines on the host for its own kernel.  A trial runs that kernel
+    as any other product, whose weights have to lie where the image does."""
+    given = {"masks": masks("random")}
+    if more:
+        where = torch.tensor([[(g, s + 3 * g) for g in range(4)] for s in range(SHOTS)])
+        given = {"positions": where, "slice_phase": cplx(SHAPE[0], 4, seed=3)}
+    coils = cplx(COILS, 6, 6, 6, seed=1) if kernels else maps("cpu")
+    if kernels:
+        given.update(kernels=True, image_shape=SHAPE)
+    still = mr.ShotSense(coils, voxel_size=VOXEL, **given)._still
+    # A device without values stands in for a card.
+    maps_there = coils.to("meta")
+    still.maps = KernelMaps(maps_there, SHAPE) if kernels else maps_there
+
+    made = []
+
+    def product(C, scale, *given):
+        held = [v for v in vars(C).values() if isinstance(v, torch.Tensor)]
+        held += [*getattr(C, "by", ()), *given, scale]
+        made.append({w.device.type for w in held if w is not None})
+        return mr.FFT(SHAPE, (0, 1))
+
+    monkeypatch.setattr(_rigid, "_line_product", product)
+    monkeypatch.setattr(_rigid, "_line_passes", product)
+    for way in range(3):
+        op = still._on_trial(0, way)
+        assert op._given is not None and not op._spends  # several coils
+    assert len(made) == 6 and all(kinds == {"meta"} for kinds in made)
+    kept = still.shots[0]["uncentred"]
+    assert all(w is None or w.device.type == "cpu" for w in kept)
+
+
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)], ids=["fewer first", "more first"])
+@pytest.mark.parametrize("room", [2, 3, 1000])
+def test_a_later_shot_is_held_to_its_own_memory(order, room, device, monkeypatch):
+    """The way of the first shot is a hint: the second takes it only where a choice of
+    its own might, and is asked itself where it may not."""
+    where = torch.zeros(2, *SHAPE[:2], dtype=torch.bool)
+    for s, count in enumerate((4, 7)):  # as many up to a factor of two
+        where[s, range(count), [3 * z % 7 + 7 * s for z in range(count)]] = True
+    coils, end = maps(device), 8 * math.prod(SHAPE)
+    monkeypatch.setattr(_rigid._ShotLines, "_by_compiler", lambda *_: None)
+    monkeypatch.setattr(_stream, "available", lambda device: 1 << 40)
+    monkeypatch.setattr(_choices, "remembered", lambda *_: None)
+    monkeypatch.setattr(_choices, "tries", lambda: True)
+    monkeypatch.setattr(
+        _choices,
+        "pick",
+        lambda what, case, costs, *a, **k: next(n for n in costs if n != "kernels"),
+    )
+    asked, trial = [], _rigid._ShotLines._on_trial
+    monkeypatch.setattr(
+        _rigid._ShotLines, "_on_trial", lambda *of: asked.append(of) or trial(*of)
+    )
+    still = mr.ShotSense(coils, where, VOXEL)._still
+    first, second = order
+    assert still._taken(first, _rigid.NORMAL) is not None and len(asked) == 1
+    monkeypatch.setattr(_stream, "available", lambda device: room * end)
+    way = still._taken(second, _rigid.NORMAL)
+    if way is not None:
+        assert 8 * way.work <= room * end // 4
+    assert (way is not None) == (len(asked) == 1) == (room == 1000)
+
+
+def test_a_shot_is_timed_as_its_scan_runs_it(device, monkeypatch):
+    """From and to the arrays of the call: the lines of a shot are rows of every coil's,
+    where passes write in another way than into an array of their own.  On an A40 a
+    trial into such an array took passes 6 % slower than by hand in the whole call."""
+    monkeypatch.setattr(_rigid._ShotLines, "_by_compiler", lambda *_: None)
+    A = mr.ShotSense(maps(device), masks("random"), VOXEL).posed(*poses())
+    x = smooth().to(device)
+    want = A(x), A.H(A(x)), A.N(x)
+    monkeypatch.setattr(_choices, "remembered", lambda *_: None)
+    monkeypatch.setattr(_choices, "tries", lambda: True)
+    went, trials = [], []
+    through, others = _rigid._ShotLines._went, _choices.pick
+
+    def spy(self, A, passes, x, out):
+        went.append((passes, x.data_ptr(), out.data_ptr(), out.stride()))
+        return through(self, A, passes, x, out)
+
+    def pick(what, case, costs, runs, *rest, behind=False, **how):
+        if case[-1:] != ("as called",):  # which of a card's kernels, not a shot's way
+            return others(what, case, costs, runs, *rest, behind=behind, **how)
+        assert behind
+        went.clear()
+        for run in runs().values():
+            assert run()
+            assert run()  # over again: the call makes it anew behind the trial
+        trials.append(list(went))
+        return next(reversed(costs))
+
+    monkeypatch.setattr(_rigid._ShotLines, "_went", spy)
+    monkeypatch.setattr(_choices, "pick", pick)
+    A = mr.ShotSense(maps(device), masks("random"), VOXEL).posed(*poses())
+    y = A(x)
+    called = went[-1]
+    assert (y - want[0]).norm() < 1e-5 * want[0].norm()
+    assert trials and {of[3] for of in trials[0]} == {called[3]}  # not packed
+    assert called[3][0] > want[0].shape[-1]  # rows of all shots between two coils
+    for got, whole in ((A.H(y), want[1]), (A.N(x), want[2])):
+        assert (got - whole).norm() < 1e-5 * whole.norm()
+    assert len(trials) >= 3
+
+
+def test_a_trial_leaves_out_what_cannot_run_a_shot(device, monkeypatch, tmp_path):
+    """A card's kernel takes no odd number of lines: the first call of a scan with 21 of
+    them stopped with an error, as the trial ran the kernel all the same.  And passes
+    that would have to copy the lines do not run, so the kernel is not timed for them.
+    """
+    monkeypatch.setenv("MRLANG_WISDOM", str(tmp_path / "w.json"))
+    monkeypatch.setattr(_wisdom, "_ON", None)
+    monkeypatch.setattr(_wisdom, "_KNOWN", None)
+    monkeypatch.setattr(_rigid._ShotLines, "_by_compiler", lambda *_: None)
+    x, pick, trials = smooth().to(device), _choices.pick, []
+
+    def spy(what, case, costs, runs, *rest, **how):
+        def those():
+            if (ways := runs()) is not None and case[-1:] == ("as called",):
+                trials.append(set(ways))
+            return ways
+
+        return pick(what, case, costs, those, *rest, **how)
+
+    def images():
+        A = mr.ShotSense(maps(device), masks("random"), VOXEL).posed(*poses())
+        y = A(x)
+        return y, A.H(y), A.N(x)
+
+    monkeypatch.setattr(_choices, "pick", spy)
+    want = images()
+    assert trials
+    for ways in trials:  # on a processor passes write into one array alone
+        assert ("kernels" in ways) == (device == "cpu")
+    assert device == "cuda" or {"kernels"} in trials
+    trials.clear()
+    monkeypatch.setattr(_wisdom, "_KNOWN", None)
+    (tmp_path / "w.json").unlink()
+    monkeypatch.setattr(_rigid, "_written", lambda *_: False)
+    monkeypatch.setattr(_composed, "_own_of", lambda *_: pytest.fail("does not run"))
+    for _ in range(2):  # and by what the first remembered
+        for got, whole in zip(images(), want, strict=True):
+            assert (got - whole).norm() < 1e-5 * whole.norm()
+    assert trials and not any("kernels" in ways for ways in trials)
+
+
+def test_only_the_kernel_of_one_coil_writes_a_shot_where_it_was_read(device):
+    """With several coils the sum lies beside the image for kernels and passes alike, so
+    no way is charged for it."""
+    for coils in (1, COILS):
+        still = mr.ShotSense(maps(device)[:coils], masks("random"), VOXEL)._still
+        alone = [still._on_trial(0, way)._spends for way in range(3)]
+        assert alone == [False, False, coils == 1]
 
 
 def test_priors_go_with_poses(device):
@@ -928,3 +1096,26 @@ def test_poses_of_non_cartesian_shots(device, coil_frame):
     _, found, moves = F.split(x)
     assert (found - turns).abs().max() < 1e-2
     assert (moves - shifts).abs().max() < 5e-2
+
+
+@pytest.mark.parametrize("kind", ["rigid", "masks", "positions"])
+def test_pose_tables_ignore_default_device(device, kind):
+    shape = (4, 5, 6)
+    x = cplx(*shape, seed=5).to(device)
+    coil = maps(device, shape)
+    turns, shifts = poses()
+    where = masks(shape=shape)
+    positions = [[[s, 0], [s, 1]] for s in range(SHOTS)]
+
+    def run():
+        if kind == "rigid":
+            op = mr.RigidTransform(shape, VOXEL, turns[1], shifts[1].tolist())
+        else:
+            args = dict(masks=where) if kind == "masks" else dict(positions=positions)
+            op = mr.ShotSense(coil, voxel_size=VOXEL, **args).posed(turns, shifts)
+        return op(x), op.N(x)
+
+    expected = run()
+    with torch.device("meta"):
+        actual = run()
+    torch.testing.assert_close(actual, expected)

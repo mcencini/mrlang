@@ -97,3 +97,77 @@ def test_budget_and_unsafe_reciprocal(monkeypatch):
         made.spectrum.fill_(value)
         made.largest = value
         assert "inverse range" in plan().reason
+
+
+def cartesian(spread=20, n=64):
+    generator = torch.Generator().manual_seed(259)
+    mask = torch.rand(n, n, generator=generator) > 0.3
+    maps = smooth_maps(6, n, n) * torch.linspace(1 / spread, 1, n)
+    return (
+        mr.Sampling(mask, maps.shape)
+        @ mr.FFT(maps.shape, (1, 2))
+        @ mr.Coils(maps, (n, n))
+    )
+
+
+def test_cartesian_jacobi_plan_and_locks():
+    a = cartesian()
+    b = a.H(a(disc(64)))
+    settings = dict(lam=0.003, iters=300)
+    plan = mr.cg_plan(a, b, precond="auto", **settings)
+    assert plan.eligible and isinstance(plan.precond, mr.Diagonal)
+    assert plan.normal is a.N and "Jacobi" in plan.reason
+    assert plan.precond.weights.nbytes == b.nbytes // 2
+    x = mr.cg(plan.normal, b, precond=plan.precond, tol=3e-6, **settings)
+    residual = a.H(a(x)) + settings["lam"] * x - b
+    assert residual.norm() <= 3e-6 * b.norm()
+    assert mr.cg_plan(a, b, **settings).precond is None
+    for explicit in (None, mr.Identity(b.shape)):
+        pinned = mr.cg_plan(a, b, precond=explicit, **settings)
+        assert not pinned.eligible and pinned.precond is explicit
+
+
+@pytest.mark.parametrize("centered", [False, True])
+def test_weighted_cartesian_jacobi_diagonal(centered):
+    g = torch.Generator().manual_seed(290)
+    maps = smooth_maps(3, 64, 64) * torch.linspace(0, 1, 64)
+    w = torch.randn(maps.shape, generator=g, dtype=torch.float32)
+    fft = mr.FFT(maps.shape, (1, 2), centred=centered)
+    a = mr.Diagonal(w) @ fft @ mr.Coils(maps, (64, 64))
+    lam = 0.003
+    plan = mr.cg_plan(a, disc(64), precond="auto", lam=lam, iters=60)
+    assert plan.eligible
+    for i, j in [(0, 0), (12, 31), (63, 54)]:
+        unit = torch.zeros(a.ishape, dtype=torch.complex64)
+        unit[i, j] = 1
+        exact = 1 / (a(unit).cdouble().norm().square() + lam)
+        torch.testing.assert_close(
+            plan.precond.weights[i, j].double(), exact, atol=1e-6, rtol=2e-6
+        )
+
+
+def test_cartesian_jacobi_declines(monkeypatch):
+    a = cartesian()
+    mask, _, coils = a._factors()
+
+    def decline(op=a, rhs=None, iters=50, lam=0.003):
+        rhs = disc(64) if rhs is None else rhs
+        plan = mr.cg_plan(op, rhs, precond="auto", lam=lam, iters=iters)
+        assert not plan.eligible and plan.precond is None
+        return plan.reason
+
+    assert "spread" in decline(cartesian(1))
+    assert "spread" in decline(lam=1.0)
+    assert "short" in decline(iters=1)
+    assert "small" in decline(cartesian(n=32), disc(32))
+    assert "nonzero" in decline(rhs=disc(64) * 0)
+    assert "fixed" in decline(rhs=disc(64).requires_grad_())
+    assert "axes" in decline(mask @ mr.FFT(coils.oshape, 1) @ coils)
+    other = cartesian()
+    other._kept["N"] = a.N
+    assert "paired" in decline(other)
+    with monkeypatch.context() as patch:
+        patch.setattr(_precond._stream, "budget", lambda _: 0)
+        assert "memory" in decline()
+    coils.weights[0, 0, 0] = float("nan")
+    assert "unsafe" in decline()

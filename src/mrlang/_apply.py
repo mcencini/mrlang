@@ -13,10 +13,11 @@ import dataclasses
 import math
 import os
 import types
+import weakref
 
 import torch
 
-from . import _call, _choices, _composed, _items, _lattice, _stream
+from . import _call, _choices, _composed, _items, _lattice, _origin, _stream
 from ._autograd import apply_live, constant, live, outside_transforms, transposed
 from ._call import extension
 from ._drawn import Drawn, by_entries
@@ -48,6 +49,7 @@ class Step:
     fn: object
     weights: list
     packed: tuple | None = None
+    made: list | None = None  # the arrays whose addresses are in ``packed``
 
     @property
     def fleeting(self) -> bool:
@@ -77,7 +79,9 @@ class Step:
             if self.fleeting:
                 held += made
                 return packed
-            self.packed = packed
+            # Some of them are kept by the operator's parts, which may let go of them
+            # (``_composed._leave``): what has an address has the array too.
+            self.packed, self.made = packed, made
         return self.packed
 
 
@@ -87,6 +91,24 @@ class Plan:
     fused: bool
     note: str = ""
     launch: object = None  # its kernels, once they have run
+
+    @property
+    def made(self) -> list:
+        """The arrays that ``launch`` has the addresses of: kept wherever it is."""
+        return [step.made for step in self.steps]
+
+    @property
+    def held(self) -> list:
+        """The arrays that this keeps."""
+        return [self.made, [step.weights for step in self.steps]]
+
+
+def _onto(launch, x: torch.Tensor, sum_: torch.Tensor | None) -> None:
+    """Runs ``launch`` for a trial, and adds what it makes to ``sum_`` where one is
+    given: in its last store if it can, or behind it."""
+    y = launch.run(x, sum_, False, sum_ is not None)
+    if sum_ is not None and y is not sum_:
+        sum_.add_(y)
 
 
 def _step(op: LinearOperator, device: torch.device, dtype: torch.dtype) -> Step | None:
@@ -101,15 +123,16 @@ def _step(op: LinearOperator, device: torch.device, dtype: torch.dtype) -> Step 
 
         def runs():
             out = math.prod(op.oshape) * dtype.itemsize
-            x = _choices.example(op.ishape, dtype, device, out)
+            x = _choices.example(op.ishape, dtype, device, (1 + added) * out)
             if x is None:
                 return None
+            sum_ = torch.zeros(op.oshape, dtype=dtype, device=device) if added else None
 
             def applied(fn, op=op, weights=weights):
                 held: list = []
                 plan = Plan([Step(op, fn, weights)], True)
                 launch = _launch(plan, device, dtype, held)
-                return lambda held=held: launch.run(x, None, False, False)
+                return lambda held=held: _onto(launch, x, sum_)
 
             found = {
                 name: applied(fn, weights=others.get(name, weights))
@@ -134,8 +157,11 @@ def _step(op: LinearOperator, device: torch.device, dtype: torch.dtype) -> Step 
         # Maps still to be made (``CoilKernels``) are none for a trial.
         later = any(hasattr(w, "make") and not isinstance(w, Spread) for w in weights)
         tried = None if later else runs
-        return _choices.kernel_of(op, text, tried, device, tuple(ways))
+        return _choices.kernel_of(op, text, tried, device, tuple(ways), added)
 
+    # One coil of several, whose image is added to those before it: some kernels do so
+    # as they store it, the others need a launch more, a quarter of their own time.
+    added = device.type == "cuda" and "_added" in op.__dict__
     double = dtype == torch.complex128
     fn = kernel(
         text,
@@ -192,15 +218,12 @@ def _check_precision(op: LinearOperator, dtype: torch.dtype) -> None:
 
 
 def _model_apart(factors: list, device: torch.device) -> list | None:
-    """The parts a signal model's Jacobian, a zero-filled convolution and the
-    Jacobian's adjoint run as on a card, in order of application; None where
-    one kernel is better (``cost::model_apart``)."""
-    from ._linop import _Adjoint, _real_parts, _through
+    """The parts a signal model's Jacobian, a normal operator and the Jacobian's
+    adjoint may run as on a card, in order of application; None where the images
+    between do not fit (``cost::model_apart``)."""
+    from ._linop import _real_parts, _through
 
     if device.type != "cuda":
-        return None
-    plain = (f.op if isinstance(f, _Adjoint) else f for f in factors)
-    if not any(getattr(f, "corner", False) for f in plain):
         return None
     a = int(len(factors) > 6 and _real_parts(factors[0], factors[-1]))
     if len(factors) < 2 * a + 5 or not _through(factors[a], factors[-1 - a]):
@@ -210,6 +233,54 @@ def _model_apart(factors: list, device: torch.device) -> list | None:
         return None
     runs = factors[-1 - a :], factors[a + 1 : -1 - a], factors[: a + 1]
     return [r[0] if len(r) == 1 else _compose(r) for r in runs]
+
+
+def _by_score(op: LinearOperator, plan: Plan | None, device: torch.device) -> float:
+    """The seconds ``op`` takes on a card as passes, if it runs as that by its ``plan``,
+    or by its kernel."""
+    if plan is not None and len(plan.steps) == 1:
+        if isinstance(passes := plan.steps[0].op, _composed.Composed):
+            if (known := passes.seconds(_choices.machine(device))) is not None:
+                return known
+    return min(_choices.predicted(op, way, device) for way in ("plain", "lines"))
+
+
+def _apart_pays(
+    op: LinearOperator, whole: Step, parts: list, device: torch.device
+) -> bool:
+    """Whether the ``parts`` of ``_model_apart`` are faster than one kernel, ``whole``:
+    timed once, from what the score of kernels and passes says."""
+    from ._linop import _through, as_given
+
+    J = next(f for f in parts[0]._factors() if _through(f.H, f))
+    images, table = math.prod(J.oshape), as_given(J)
+    # Before and after the encoding the model is read, and the images between with it.
+    moved = 2 * (table.numel() * table.element_size() + 8 * images)
+    card = _choices.machine(device)
+    costs = {
+        "whole": _by_score(op, None, device),
+        "apart": _by_score(parts[1], _plan(parts[1], device), device)
+        + moved / card.memory,
+    }
+
+    def runs():
+        x = _choices.example(op.ishape, torch.complex64, device, 24 * images)
+        if x is None:
+            return None
+        held: list = []
+        launch = _launch(Plan([whole], True), device, torch.complex64, held)
+
+        def in_parts():
+            y = x
+            for part in parts:
+                y = _run(part, y)
+
+        return {"whole": lambda held=held: _onto(launch, x, None), "apart": in_parts}
+
+    case = _composed.case_of(op)
+    name = _choices.pick("signal model", case, costs, runs, device)
+    _choices._give_back(device)
+    return name == "apart"
 
 
 def _product(run: list[LinearOperator]) -> LinearOperator:
@@ -392,6 +463,8 @@ def _plan(
     if device not in cache:
         whole = _step(bare(op), device, dtype)
         parts = None if whole is None or double else _model_apart(factors, device)
+        if parts is not None and not _apart_pays(op, whole, parts, device):
+            parts = None
         what = "the signal model"
         if parts is None and whole is not None and not double:
             parts, what = _sets_apart(factors, device), "the sets of maps"
@@ -656,7 +729,7 @@ def _run(
     array of its own and ``out`` is as it was."""
     kind = x.device.type
     if (again := op._kept.get("again")) is not None:
-        y = _repeated(*again, x, out, spend, add)
+        y = _repeated(*again[:3], x, out, spend, add)
         if y is not None:
             return y
     asked, given = op, x
@@ -695,7 +768,7 @@ def _run(
         to = out if out is not None and out.dtype == dtype else None
         to = to if to is not None and to.device == x.device else None
         if (launch := passes.launch_of(x.device)) is not None:
-            asked._kept["again"] = launch, split, x.device
+            asked._kept["again"] = launch, split, x.device, passes
             return launch.run(
                 x.to(dtype).contiguous(), to, False, add and to is not None
             )
@@ -748,7 +821,7 @@ def _run(
             plan.launch = launch
     if plan.launch is not None and dtype == torch.complex64:
         split = None if op.__dict__.get("_whole") else _stream.find_split(op)
-        asked._kept["again"] = plan.launch, split, x.device
+        asked._kept["again"] = plan.launch, split, x.device, plan.made
     # Kernels run on PyTorch's own stream, on the current card.
     with torch.cuda.device(x.device) if kind == "cuda" else contextlib.nullcontext():
         return launch.run(x, out, spend, add and out is not None)
@@ -770,13 +843,10 @@ def _one_by_one(found, x: torch.Tensor, out: torch.Tensor | None, add: bool, sha
 
 
 def again(op: LinearOperator, x: torch.Tensor):
-    """``op(x)`` by the kernels that ran whole for it before, as a function of where the
-    result goes; None where it was never run so, or now goes in slabs."""
+    """The kernels that ran ``op(x)`` whole before, and what they have the addresses of;
+    None where it was never run so, or now goes in slabs."""
     kept = op._kept.get("again")
-    if kept is None or not _repeats(*kept, x):
-        return None
-    launch, _, device = kept
-    return lambda out: _launched(launch, device, x, out, False, False)
+    return None if kept is None or not _repeats(*kept[:3], x) else (kept[0], kept[-1])
 
 
 def _repeated(launch, split, device, x, out, spend, add) -> torch.Tensor | None:
@@ -806,18 +876,6 @@ def _launched(launch, device, x, out, spend, add) -> torch.Tensor:
         return launch.run(x, out, spend, add and out is not None)
     with torch.cuda.device(device):
         return launch.run(x, out, spend, add and out is not None)
-
-
-def one_kernel(op: LinearOperator, x: torch.Tensor) -> bool:
-    """Whether ``op(x)`` is a single kernel, so that what a kernel does with the
-    output it does with the answer.  In a sequence of them the same kernel
-    writes an array between two steps, which nobody has cleared."""
-    double = x.dtype in (torch.complex128, torch.float64)
-    try:
-        plan = _plan(op, x.device, torch.complex128 if double else torch.complex64)
-    except Exception:
-        return False
-    return len(plan.steps) == 1
 
 
 def _adding_plan(op: LinearOperator, x: torch.Tensor) -> Plan | None:
@@ -941,7 +999,12 @@ def _attempt(op: LinearOperator, x: torch.Tensor) -> torch.Tensor | None:
     ready = op._kept.get("ready")
     if ready is None:
         return None
-    launch, splits = ready
+    launch, splits, counts, at_once, _ = ready
+    if at_once is not None:  # all of the below in the extension
+        return at_once(x)
+    for counter, then in counts:
+        if counter._version != then:  # something was written into the weights
+            return None
     for split in splits:
         if not _stream.whole(split, x.device):
             return None
@@ -953,6 +1016,24 @@ def _split_of(part: LinearOperator, device: torch.device):
     if (passes := part._kept.get(("composed", device))) is not None:
         return _composed.allowed(part, passes, device)
     return None if part.__dict__.get("_whole") else _stream.find_split(part)
+
+
+def _asked(
+    launch, splits: tuple, op: LinearOperator, device: torch.device, made
+) -> tuple:
+    """What ``_attempt`` keeps: the kernels, what is asked before each run, the one
+    function that does it all, where there is the extension, and ``made``, which keeps
+    the arrays that the kernels have the addresses of."""
+    counts, whole = _origin.counters(op), None
+    if splits:
+        # Not held by the extension, whose objects Python's collector cannot see into.
+        held = [weakref.ref(split) for split in splits]
+
+        def whole():
+            return _stream.stands([split() for split in held], device)
+
+    given = _stream._SETTINGS, _stream._SOLVE
+    return launch, splits, counts, _call.ready(launch, counts, whole, *given), made
 
 
 def _keep_ready(op: LinearOperator, device: torch.device) -> None:
@@ -967,7 +1048,8 @@ def _keep_ready(op: LinearOperator, device: torch.device) -> None:
     if (passes := ran._kept.get(("composed", device))) is not None:
         if (launch := passes.launch_of(device)) is not None:
             split = _composed.allowed(ran, passes, device)
-            op._kept["ready"] = launch, () if split is None else (split,)
+            splits = () if split is None else (split,)
+            op._kept["ready"] = _asked(launch, splits, op, device, passes)
         return
     plan = ran._kept.get("plans", {}).get(torch.complex64, {}).get(device)
     if plan is None:
@@ -975,20 +1057,23 @@ def _keep_ready(op: LinearOperator, device: torch.device) -> None:
     # Views at the ends are shapes to the launch, not steps.
     inside = [s for s in plan.steps if not _view(s.op)]
     parts = [_lattice.stand_in(s.op, device) for s in inside if _is_part(s)]
+    made = plan.made
     if parts and len(parts) == len(inside):
         plans = [_plan(part, device) for part in parts]
         steps = [s for p in plans for s in p.steps]
         if all(_starts(s) is not None for s in steps):
             held: list = []
             shapes = ran.ishape, ran.oshape
-            launch = _launch(Plan(steps, False), device, torch.complex64, held, shapes)
+            whole = Plan(steps, False)
+            launch = _launch(whole, device, torch.complex64, held, shapes)
             plan.launch = None if held else launch  # weights for one call alone
+            made = whole.made
     if plan.launch is not None:
         found = [_split_of(part, device) for part in parts or [ran]]
         splits = tuple(split for split in found if split is not None)
-        op._kept["ready"] = plan.launch, splits
+        op._kept["ready"] = _asked(plan.launch, splits, op, device, made)
         if len(parts) == 1:  # inside solvers too
-            op._kept.setdefault("again", (plan.launch, found[0], device))
+            op._kept.setdefault("again", (plan.launch, found[0], device, made))
 
 
 def _leading(op: LinearOperator, x: torch.Tensor) -> tuple[int, ...] | None:
@@ -1039,8 +1124,14 @@ class _Each(torch.autograd.Function):
         return None if tangent is None else _Each.apply(tangent, ctx.op)
 
 
+def _record_weights():
+    # no_grad leaves forward AD enabled. A dual trajectory can contribute
+    # a tangent even when the image itself has none.
+    return torch.is_grad_enabled() or torch.autograd.forward_ad._current_level >= 0
+
+
 def _each(op: LinearOperator, x: torch.Tensor) -> torch.Tensor:
-    if live(op) and torch.is_grad_enabled():
+    if live(op) and _record_weights():
         # Weights that are being differentiated: every entry is recorded.
         lead = _leading(op, x)
         flat = x.reshape(-1, *op.ishape)
@@ -1054,13 +1145,14 @@ def apply(op: LinearOperator, x: torch.Tensor) -> torch.Tensor:
     y = None if followed else _attempt(op, x)
     if y is not None:
         return y
+    op._renew()
     if tuple(x.shape) != tuple(op.ishape):
         if _leading(op, x) is None:
             raise ValueError(f"{op!r} applied to a tensor of shape {tuple(x.shape)}")
         return _each(op, x)
     ready = "ready" in op._kept
     alive = not ready and "still" not in op._kept and live(op)
-    if alive and torch.is_grad_enabled():
+    if alive and _record_weights():
         return apply_live(op, x)
     if followed:
         return _Followed.apply(x, op)

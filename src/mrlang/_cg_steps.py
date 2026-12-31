@@ -5,6 +5,7 @@ import math
 import torch
 from torch.utils.checkpoint import checkpoint
 
+from . import _origin
 from ._apply import _leading
 from ._autograd import live
 from ._linop import LinearOperator
@@ -34,6 +35,9 @@ def cg_steps(
     ``checkpoint_every=k`` saves recurrence state at segment boundaries
     and recomputes up to k steps at a time during backward. This requires
     a deterministic operator unchanged until backward completes.
+    Keep the inputs and operators fixed throughout differentiation. A
+    write to a versioned operator source or shift after forward raises
+    on backward. Custom operator state must also be kept unchanged.
     No convergence test is made.
     A zero residual before a requested step, nonpositive curvature or
     nonfinite arithmetic raises instead of changing the step count.
@@ -48,17 +52,7 @@ def cg_steps(
             raise TypeError("precond must be a linear operator")
         if precond.ishape != normal.ishape or precond.oshape != normal.ishape:
             raise ValueError("precond must map one image to the same shape")
-    if isinstance(iters, bool) or not isinstance(iters, int) or iters < 1:
-        raise ValueError("iters must be a positive integer")
-    if checkpoint_every is not None:
-        if (
-            isinstance(checkpoint_every, bool)
-            or not isinstance(checkpoint_every, int)
-            or checkpoint_every < 1
-        ):
-            raise ValueError("checkpoint_every must be a positive integer")
-        if torch.autograd.forward_ad._current_level >= 0:
-            raise NotImplementedError("CG checkpointing supports reverse mode only")
+    _check_steps(iters, checkpoint_every)
     if (
         b.device.type != "cpu"
         or b.dtype != torch.complex64
@@ -82,6 +76,7 @@ def cg_steps(
         raise TypeError("expected a real shift")
     if not 0 <= value <= torch.finfo(torch.float32).max:
         raise ValueError("lam must be finite, nonnegative and fit in float32")
+    shift = lam
     # Two scalar tensors promote differently from an image and a scalar.
     # Keep the recurrence in image precision even for a rank-zero image.
     if isinstance(lam, torch.Tensor):
@@ -104,12 +99,77 @@ def cg_steps(
             return image.clone()
         return op(p)
 
+    # Check before a checkpoint recomputation too. A higher derivative
+    # can revisit a segment without going through the output hook.
+    check = None
+
     def apply(p):
+        if check is not None:
+            check()
         return run(normal, p) + lam * p
 
     def residual(r):
         z = r if precond is None else run(precond, r)
         return z, _dot(r, z)
+
+    solve = _cg_solver(apply, residual, iters, checkpoint_every)
+    if tuple(b.shape) == normal.ishape:
+        x = solve(b, x0)
+    else:
+        images = b.reshape(-1, *normal.ishape)
+        starts = [None] * len(images) if x0 is None else x0.reshape_as(images)
+        x = torch.stack(
+            [solve(y, s) for y, s in zip(images, starts, strict=True)]
+        ).reshape_as(b)
+    if x.requires_grad:
+        check = _replay_check(normal, precond, shift)
+        x.register_hook(lambda grad: check())
+    return x
+
+
+def _replay_check(normal, precond, lam):
+    # A fixed operator can be called back in reverse without its tensors
+    # appearing as saved PyTorch inputs. A renewed op may have *new*
+    # counters, so keep the old ones, without holding the image storage.
+    versions = []
+    for name, op in (("normal", normal), ("preconditioner", precond)):
+        origin = getattr(op, "_origin", None)
+        if origin is not None:
+            versions.extend((name, c, c._version) for c, _ in origin.counts.values())
+    if isinstance(lam, torch.Tensor) and not lam.is_inference():
+        versions.append(("shift", _origin.counter(lam), lam._version))
+
+    def check():
+        for name, counter, version in versions:
+            if counter._version != version:
+                raise RuntimeError(f"cg_steps {name} changed after forward")
+
+    return check
+
+
+def _check_steps(iters, checkpoint_every):
+    if isinstance(iters, bool) or not isinstance(iters, int) or iters < 1:
+        raise ValueError("iters must be a positive integer")
+    if checkpoint_every is not None:
+        if (
+            isinstance(checkpoint_every, bool)
+            or not isinstance(checkpoint_every, int)
+            or checkpoint_every < 1
+        ):
+            raise ValueError("checkpoint_every must be a positive integer")
+        if torch.autograd.forward_ad._current_level >= 0:
+            raise NotImplementedError("CG checkpointing supports reverse mode only")
+
+
+def _step_ratio(numerator, denominator):
+    # A finite ratio of tiny residual products can have an intermediate
+    # reciprocal square outside float32 in reverse-over-reverse AD.
+    # Widen only this scalar operation, preserving the recurrence dtype.
+    return (numerator.double() / denominator.double()).to(numerator.dtype)
+
+
+def _cg_solver(apply, residual, iters, checkpoint_every):
+    """Bind a fixed action for a single real or complex CG recurrence."""
 
     def segment(x, r, p, rr, begin, end):
         for i in range(begin, end):
@@ -121,12 +181,12 @@ def cg_steps(
             curvature = _dot(p, q)
             if not 0 < float(curvature.detach()) < math.inf:
                 raise ArithmeticError(f"invalid CG curvature at step {i + 1}")
-            alpha = rr / curvature
+            alpha = _step_ratio(rr, curvature)
             x = x + alpha * p
             if i + 1 < iters:
                 r = r - alpha * q
                 z, size = residual(r)
-                p = z + (size / rr) * p
+                p = z + _step_ratio(size, rr) * p
                 rr = size
         return x, r, p, rr
 
@@ -151,10 +211,4 @@ def cg_steps(
             raise ArithmeticError("nonfinite CG iterate")
         return x
 
-    if tuple(b.shape) == normal.ishape:
-        return solve(b, x0)
-    images = b.reshape(-1, *normal.ishape)
-    starts = [None] * len(images) if x0 is None else x0.reshape_as(images)
-    return torch.stack(
-        [solve(y, s) for y, s in zip(images, starts, strict=True)]
-    ).reshape_as(b)
+    return solve

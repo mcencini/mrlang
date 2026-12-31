@@ -228,6 +228,32 @@ def test_jit_is_an_explicit_opt_in(monkeypatch, tmp_path):
     assert len(list(tmp_path.glob("mrlang_k_*.so"))) == 1
 
 
+def test_jit_leaves_what_is_no_single_kernel_to_the_other_ways(monkeypatch, tmp_path):
+    import shutil
+
+    if not shutil.which("mlir-translate-18"):
+        pytest.skip("needs the compiler (LLVM 18), which an installation does not have")
+    monkeypatch.setenv("MRLANG_CACHE", str(tmp_path))
+    g = torch.Generator().manual_seed(13)
+    maps, x = (
+        torch.randn(s, dtype=torch.complex64, generator=g)
+        for s in ((2, 8, 8, 8), (8,) * 3)
+    )
+    masks = (torch.arange(8) % 2 == torch.arange(2)[:, None]).float()[..., None]
+    masks = masks.expand(2, 8, 8)
+    turns = torch.linalg.matrix_exp(
+        torch.tensor([[0.0, -0.08, 0.05], [0.08, 0.0, -0.1], [-0.05, 0.1, 0.0]])
+        * torch.arange(2)[:, None, None]
+    )
+    shifts = torch.tensor([[0.0, 0.0, 0.0], [0.3, -0.2, 0.1]])
+    A = mr.ShotSense(maps, masks, (1.0, 1.0, 1.0)).posed(turns, shifts)
+    monkeypatch.delenv("MRLANG_JIT", raising=False)
+    expected = A(x)
+    monkeypatch.setenv("MRLANG_JIT", "1")
+    again = mr.ShotSense(maps, masks, (1.0, 1.0, 1.0)).posed(turns, shifts)
+    assert rel(again(x), expected) < 2e-6
+
+
 def test_errors_are_raised_when_the_operator_is_written():
     maps = torch.zeros(4, 16, 16, dtype=torch.complex64)
     C = mr.Coils(maps, (16, 16))
@@ -2236,6 +2262,58 @@ def test_a_signal_model_stays_outside_the_kernel_while_its_images_fit(monkeypatc
         assert _apply._model_apart(factors, cuda) is None
 
 
+@pytest.mark.parametrize("passes", [False, True])
+def test_a_fits_product_is_tried_with_its_signal_model_outside(monkeypatch, passes):
+    """On a card, without zero-filling (A40, T1, 40 images of 256^2, 8 coils: 4.4 ms in
+    one kernel, 0.75 apart): both ways run and give the same, and the score puts the
+    parts first where the encoding alone goes through the passes."""
+    from mrlang import _apply, _choices, _composed, _stream
+
+    monkeypatch.setattr(_stream, "available", lambda device: 1 << 34)
+    a40 = _choices._reached(_choices.MACHINES["NVIDIA A40"], "cuda")
+    monkeypatch.setattr(_choices, "machine", lambda device: a40)
+    g = torch.Generator().manual_seed(5)
+    maps = torch.randn(8, 64, 48, dtype=torch.complex64, generator=g)
+    mask = (torch.rand(10, 64, 1, generator=g) < 0.5).float()
+    N = mr.Sense(maps, mask=mask, image_shape=(10, 64, 48)).N
+    M = mr.LookLocker(torch.linspace(0.05, 2, 10), (64, 48))
+    x = torch.rand(3, 64, 48, generator=g) + 0.5 + 0j
+    half = M._approximate(x, None)[1]
+    op = half.H @ N @ half
+    parts = _apply._model_apart(op._factors(), torch.device("cuda"))
+    assert parts[1].ishape == parts[1].oshape == (10, 64, 48)
+    y = x
+    for part in parts:
+        y = part(y)
+    assert (y - op(x)).norm() < 1e-5 * y.norm()
+
+    cpu, cuda = torch.device("cpu"), torch.device("cuda")
+    whole = _apply._step(op, cpu, torch.complex64)
+    fast = object.__new__(_composed.Composed)
+    fast.__dict__["seconds"] = lambda card: 1e-6
+    step = _apply.Step(fast if passes else parts[1], None, [])
+    began = {}
+
+    def pick(what, case, costs, runs, device):
+        began.update(costs)
+        monkeypatch.undo()
+        monkeypatch.setattr(_choices, "example", lambda *of: x)
+        monkeypatch.setattr(_apply, "_launch", lambda *of: launch)
+        ways = runs()
+        assert ways.keys() == costs.keys()
+        for way in ways.values():
+            way()
+        return min(costs, key=costs.get)
+
+    held: list = []
+    launch = _apply._launch(_apply.Plan([whole], True), cpu, torch.complex64, held)
+    monkeypatch.setattr(_choices, "pick", pick)
+    monkeypatch.setattr(_choices, "_give_back", lambda device: 0)
+    monkeypatch.setattr(_apply, "_plan", lambda *of: _apply.Plan([step], True))
+    assert _apply._apart_pays(op, whole, parts, cuda) or not passes
+    assert (began["apart"] < 0.5 * began["whole"]) == passes
+
+
 @pytest.mark.parametrize("shape", [(8, 10, 12), (10, 12)])
 @pytest.mark.parametrize("coils", [0, 3])
 @pytest.mark.parametrize("storage", [None, torch.bfloat16])
@@ -2999,9 +3077,11 @@ def test_segments_along_the_readout(device, spatial):
     E = mr.Sense(maps, traj=traj, weights=w, toeplitz=True)
     A = mr.Segmented(E, b, c, form="basis")
     assert A.ishape == spatial and A.oshape == (coils, shots, read)
-    # One shot has few samples for the voxels: by itself it stays the chains.
+    # One shot has few samples for the voxels: a processor grids them.  A card goes by
+    # its scores, where the convolution of so few voxels can win.
     few = mr.Sense(maps, traj=traj[:1], weights=w[:1], toeplitz=True)
-    assert "Mix" not in mr.Segmented(few, b[:, :1], c).N.plan(device)
+    few = mr.Segmented(few, b[:, :1], c)
+    assert device != "cpu" or "Mix" not in few.N.plan(device)
     assert "Mix" in A.N.plan(device) or "pair" in A.N.plan(device)
     x = torch.randn(spatial, dtype=torch.complex64, generator=g).to(device)
     want = sum(b[i] * E(c[i] * x) for i in range(count))
@@ -3013,8 +3093,9 @@ def test_segments_along_the_readout(device, spatial):
         torch.vdot(A.H(y).flatten(), x.flatten()),
     )
     assert abs(left - right) <= 1e-4 * abs(left)
-    back = A.H(got)
-    assert (A.N(x) - back).norm() <= 2e-2 * back.norm()
+    for op in (A, few):
+        back = op.H(op(x))
+        assert (op.N(x) - back).norm() <= 2e-2 * back.norm()
     # What does not fit the form stays the sum of the chains.
     C = mr.Sense(maps, mask=torch.ones(spatial, device=device))
     bc = torch.randn(count, *spatial, dtype=torch.complex64, generator=g).to(device)
@@ -4290,6 +4371,32 @@ def test_zero_filled_normal_a_unit_at_a_time(splits, rank):
         assert rel(N(x), want) < 1e-5
 
 
+@pytest.mark.parametrize("rank", [0, 3])
+@pytest.mark.parametrize("schedule", ["lines", "sets"])
+def test_a_plan_asked_for_before_the_first_unit_is_there(schedule, rank):
+    """What the slot holds until then says nothing of the function: memory that is
+    alike along an axis, as fresh memory is, once left a transform out for good."""
+    g = torch.Generator().manual_seed(22)
+    n = (16, 12, 16)
+    basis = torch.randn(rank, 5, generator=g) if rank else None
+    scale = torch.tensor(n[::-1], dtype=torch.float32)
+    traj = (torch.rand(*((5,) if rank else ()), 700, 3, generator=g) - 0.5) * scale
+    maps = torch.randn(2, *n, dtype=torch.complex64, generator=g)
+    x = torch.randn(*((rank,) if rank else ()), *n, dtype=torch.complex64, generator=g)
+
+    def made():
+        E = mr.Sense(maps, traj=traj, basis=basis, toeplitz=schedule)
+        nufft = next(f for f in E._factors() if isinstance(f, mr.NUFFT))
+        nufft._splits, nufft._stream_sets = 3, True
+        return E.N
+
+    N = made()
+    for slot in N._slots():
+        slot.zero_()
+    assert "host memory" in N.plan()
+    assert rel(N(x), made()(x)) < 1e-5
+
+
 @pytest.mark.parametrize("slab", [1, 2])
 @pytest.mark.parametrize("splits", [0, 2])
 def test_a_coil_slab_runs_the_whole_operators_kernel(slab, splits):
@@ -4574,15 +4681,10 @@ def test_coil_transform_with_a_basis_on_a_card(coils):
     assert (B.H(y.cuda()).cpu() - A.H(y)).norm() < 1e-4 * A.H(y).norm()
 
 
-@pytest.mark.parametrize("kernel", ["adds", "slabs", "another", "elsewhere"])
-def test_units_are_summed_whatever_kernel_runs(kernel, monkeypatch):
-    """Of units that added into one answer, a later one goes in slabs, or by a kernel
-    that writes over the answer, or to an array of its own (random case 724055 on a
-    card).
-    With a processor's kernels in place of a card's."""
-    import dataclasses
-
-    from mrlang import _apply, _runtime, _stream
+def test_units_that_ran_whole_run_without_python(monkeypatch):
+    """Of a function on the host: from the second product on, unless they would go in
+    slabs."""
+    from mrlang import _apply
 
     monkeypatch.setenv("MRLANG_COMPOSED", "0")  # passes go in no slabs
     g = torch.Generator().manual_seed(5)
@@ -4591,44 +4693,26 @@ def test_units_are_summed_whatever_kernel_runs(kernel, monkeypatch):
     basis = torch.randn(rank, 4, generator=g)
     x = torch.randn(rank, n, n, n, dtype=torch.complex64, generator=g)
     maps = torch.randn(3, n, n, n, dtype=torch.complex64, generator=g)
+    resident = mr.NUFFT(traj, (3, rank, n, n, n), basis=basis, toeplitz="sets")
+    C = mr.Coils(maps, (rank, n, n, n))
+    want = (resident @ C).N(x)
     A = mr.NUFFT(traj, (3, rank, n, n, n), basis=basis, toeplitz="sets")
     A._stream_sets = True
-    N = (A @ mr.Coils(maps, (rank, n, n, n))).N
+    N = (A @ C).N
     assert type(N).__name__ == "_SetWalk" and len(N.makers) == 8
-    want = N._apply_native(x)
-    N.state[N._adds] = True  # as a card found it before
-    keeps, ran = [0], []
-    launched, choose = _apply._launched, _stream.choose
-
-    def fake(launch, device, x, out, spend, add):
-        if not keeps[0]:
-            return launched(launch, device, x, out, spend, add)
-        ran.append(kernel)
-        y = launched(launch, device, x, None, False, False)
-        fused = kernel == "adds" or len(ran) < 3
-        _runtime.LINE_CALLS["fused" if fused else "plain"] += 1
-        if fused:
-            return out.add_(y)
-        return out.copy_(y) if kernel == "another" else y
-
-    monkeypatch.setattr(_apply, "_launched", fake)
-    monkeypatch.setattr(_runtime, "LINE_CALLS", {"fused": 0, "plain": 0})
-    monkeypatch.setattr(_runtime, "tune_lines", lambda keep: keeps.__setitem__(0, keep))
-    monkeypatch.setattr(_runtime, "lines_mark", lambda: None)
-    monkeypatch.setattr(_runtime, "lines_marked", lambda stream=None: True)
-    if kernel == "slabs":
-
-        def in_slabs(*args, **kwargs):
-            return dataclasses.replace(choose(*args, **kwargs), slabs=2)
-
-        monkeypatch.setattr(_stream, "choose", in_slabs)
-        monkeypatch.setattr(_stream, "run", lambda *a: None)  # its slabs: elsewhere
-    into = torch.full_like(x, 7)
-    got = N._apply_native(x, into)
+    ran, run = [], _apply._run
+    monkeypatch.setattr(
+        _apply, "_run", lambda *a, **k: (ran.append(1), run(*a, **k))[1]
+    )
+    for units in (8, 0, 0):
+        ran.clear()
+        into = torch.full_like(x, 7)
+        assert (N._apply_native(x, into) - want).norm() < 1e-6 * want.norm()
+        assert len(ran) == units
+    with mr.memory(slab=1):
+        got = N._apply_native(x)
     assert (got - want).norm() < 1e-6 * want.norm()
-    assert len(ran) == {"adds": 7, "slabs": 0}.get(kernel, 3)
-    assert N.state[N._adds] == (kernel in ("adds", "slabs"))
-    assert (N._apply_native(x) - want).norm() < 1e-6 * want.norm()
+    assert len(ran) >= 8
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs an NVIDIA card")
@@ -4655,7 +4739,7 @@ def test_units_add_into_one_answer_on_a_card(splits):
     assert _runtime.LINE_CALLS["plain"] == was["plain"]
     if splits:
         # Every coil in one call, so that a unit is one kernel and adds.
-        assert any(k.startswith("adds") and v for k, v in E.N.state.items())
+        assert all(E.N._known()[1])
 
 
 @pytest.mark.parametrize("spatial", [(12, 16), (8, 10, 12)])
@@ -4960,3 +5044,62 @@ def test_maps_in_double_and_an_image_in_single_are_told_apart(monkeypatch):
     for op in (A, A.H, A.N):
         with pytest.raises(mr.MissingKernel, match="maps.to"):
             op(torch.ones(op.ishape, dtype=torch.complex64))
+
+
+@pytest.mark.parametrize("way", ["there", "back", "normal"])
+@pytest.mark.parametrize("threads", [1, 4])
+def test_coils_of_rows_within_a_budget(way, threads, tmp_path, monkeypatch):
+    """A transform along one axis alone has passes and no kernel of its own, which
+    the trial of the ways through it has to know."""
+    from mrlang import _wisdom
+
+    monkeypatch.setenv("MRLANG_WISDOM", str(tmp_path / "w.json"))
+    monkeypatch.setattr(_wisdom, "_ON", None)
+    monkeypatch.setattr(_wisdom, "_KNOWN", None)
+    shape, g = (8, 64, 32), torch.Generator().manual_seed(8)
+    noise = lambda *s: torch.randn(s, dtype=torch.complex64, generator=g)  # noqa: E731
+    acquired = mr.Diagonal((torch.rand(32, generator=g) < 0.5).float(), shape)
+    A = acquired @ mr.FFT(shape, (2,)) @ mr.Coils(noise(*shape), shape[1:])
+    op = {"there": A, "back": A.H, "normal": A.H @ A}[way]
+    x = noise(*op.ishape)
+    before = torch.get_num_threads()
+    torch.set_num_threads(threads)
+    try:
+        want = op(x)
+        with mr.memory(budget=3 * 64 * 32 * 8):
+            got = op(x)
+    finally:
+        torch.set_num_threads(before)
+    assert (got - want).norm() < 1e-6 * want.norm()
+
+
+def test_operators_that_a_solve_drops_leave_no_plan_behind():
+    """A solve plans the slabs of each operator once.  An operator made in it may lie
+    where one that was dropped lay before: ten images went by the plan of two, and eight
+    of them kept what the memory held."""
+    from mrlang import _apply, _stream
+
+    g = torch.Generator().manual_seed(3)
+    x = torch.randn(10, 8, 6, dtype=torch.complex64, generator=g)
+    with mr.memory(budget=1), _stream.reserve(x, 4):
+        for k in range(40):
+            some = x[: 2 if k % 2 else 10]
+            y = torch.full_like(some, torch.nan)
+            _stream.run(mr.Roll(some.shape, 3, 1), some, _apply._run, y)
+            assert torch.equal(y, some.roll(3, 1)), (k, len(some))
+
+
+def test_a_plan_for_a_card_names_which(monkeypatch):
+    """A trial on the way starts kernels, which need the card's number."""
+    from mrlang import _apply
+
+    asked = []
+    monkeypatch.setattr(_apply, "describe", lambda op, at: asked.append(at) or "")
+    F = mr.FFT((8, 8), axes=(0, 1))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
+    for device in ("cuda", "cuda:0", "cpu"):
+        F.plan(device)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    F.plan("cuda")
+    assert list(map(str, asked)) == ["cuda:1", "cuda:0", "cpu", "cuda"]

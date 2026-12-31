@@ -3,6 +3,7 @@
 import mrlang as mr
 import pytest
 import torch
+from mrlang import _mix_solve
 
 
 def problem(m=9, n=4):
@@ -30,7 +31,8 @@ def test_rectangular(method, m, n, damp):
     assert out.normal_residual == pytest.approx(
         (a.mH @ r + damp**2 * out.x).norm().item(), abs=4e-6
     )
-    assert out.forward_calls == 2 * out.iterations
+    # A check costs a pair of products, once the recurrence says that it may pass.
+    assert out.iterations < out.forward_calls <= 2 * out.iterations
     assert out.adjoint_calls in (out.forward_calls, out.forward_calls + 1)
 
 
@@ -112,3 +114,19 @@ def test_rank_deficient_and_small_data(solve):
         out = solve(a, b, check=1)
         assert out.converged and out.initial_normal_residual > 0
         torch.testing.assert_close(out.x / scale, torch.full_like(b, 0.5j))
+
+
+def test_cg_in_parts_reports_steps_and_not_their_sum(monkeypatch):
+    """On a card CG may solve for a few places of a readout after others."""
+    g = torch.Generator().manual_seed(0)
+    maps = torch.randn(3, 12, 20, 16, dtype=torch.complex64, generator=g)
+    mask = (torch.rand(12, 20, 1, generator=g) < 0.5).float().expand(12, 20, 16)
+    A = mr.Sense(maps, mask=mask.clone())
+    b = A(torch.randn(A.ishape, dtype=torch.complex64, generator=g))
+    how = dict(method="cg", damp=0.5, tol=1e-4, iters=200, check=1)
+    monkeypatch.setattr(_mix_solve, "_on_card", lambda device: True)
+    monkeypatch.setenv("MRLANG_PLACES", "0")
+    whole = mr.least_squares(A, b, **how)
+    monkeypatch.setenv("MRLANG_PLACES", "4")
+    parts = mr.least_squares(A, b, **how)
+    assert parts.converged and 0 < parts.iterations <= whole.iterations + 1

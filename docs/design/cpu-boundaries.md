@@ -15,6 +15,51 @@ sharers are siblings and divides by all sharers if there are more. Test the
 budget separately from the hardware by setting `MRLANG_CORE_CACHE` in KiB
 on the same input. A 2048 KiB budget reproduces the earlier cut sizes.
 
+## Linux CPU facts for development controls
+
+Run `python -m bench.schedule_cpu_target` to see the calling thread's
+affinity, the widest common fixed-width floating-point ISA recognized in
+`/proc/cpuinfo` and the L2 sharing domains reported by sysfs. Logical CPU
+count is distinct from a container's CPU quota and from actual worker
+placement. ISA support alone cannot establish that a kernel uses that
+width. AArch64 reports fixed-width ASIMD where available, with no guess
+about a scalable vector length.
+
+`python -m bench.schedule_cpu_probe --host-l2 --rounds 2` uses the full
+reported data or unified L2 capacity per domain for the size sweep.
+This requires every CPU in the affinity mask to report a consistent
+domain and all domains to have the same size. A shared cache is counted
+once even if multiple CPUs in the mask use it. The sweep does not divide
+capacity among workers, infer residency, or change the native planner.
+On heterogeneous or incomplete hosts use the default fixed thresholds
+or pass an explicit `--cache-kib`. Each result records the sizing source,
+the value used when applicable, and the separately queried CPU facts.
+
+### Requested workers and observed CPU time
+
+The target includes `cpu_max` from the conventional Linux cgroup v2
+mount. Entries start at the calling process's group and continue to
+the visible root. A null entry means unknown. A null quota with a
+known period denotes `max` at that level. Hidden ancestors may impose
+further limits. Each traversal pair also records process CPU milliseconds
+and the number of distinct pool threads that handled tasks in local,
+sweep order. The latter does not measure simultaneous execution. Cgroup
+throttling deltas bracket the timed rounds, exclude the warmups and
+include unrelated work in each group. Missing or reset counters are
+omitted. Ancestor counters can overlap, so do not sum them.
+
+In a [shared-host control](data/cpu-worker-capacity.jsonl) with
+`--host-l2 --rounds 4`, the affinity allowed five logical CPUs while the
+visible quota was 400,000 µs per 100,000 µs period. Other CPU jobs ran
+concurrently. All 24 groups of paired traversals agreed numerically in
+warmup and all recorded some cgroup throttling. Four requested workers
+participated in all 96 calls at that setting. For eight requested workers,
+13 of 96 calls used fewer than eight threads. Across individual calls
+the median ratio of process CPU time to elapsed time was 1.70 at four
+workers and 1.92 at eight. The ratios include dispatch and waiting.
+Use these records to flag an unreliable comparison. They cannot isolate
+the cost of a schedule or establish an optimal worker count.
+
 ## Independent traversal control
 
 Run from the root using NumPy 2.3.5. The commands below use the same case

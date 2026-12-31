@@ -34,7 +34,7 @@ from collections.abc import Callable, Sequence
 import torch
 import torch.distributed as dist
 
-from . import _stream
+from . import _origin, _stream
 from ._autograd import live, recorded, remember
 from ._coils import CoilKernels
 from ._linop import LinearOperator, Multiply, _product, bare
@@ -103,6 +103,7 @@ class Part:
         self.index, self.count = index, count
         self.device = None if device is None else torch.device(device)
         self._group = group
+        self.seen: dict = {}  # the counters of the tensors it was asked for
 
     def range(self, n: int) -> slice:
         if n < self.count:
@@ -125,6 +126,8 @@ class Part:
         return t if self.device is None else t.to(self.device)
 
     def _entered(self, t: torch.Tensor) -> torch.Tensor:
+        if (origin := _origin.of(self, (t,), {}, held=False)) is not None:
+            self.seen.update(origin.counts)
         return _Enter.apply(t, self._group) if self._group and recorded(t) else t
 
     def __repr__(self) -> str:
@@ -652,8 +655,11 @@ def distribute(
         rank, size = dist.get_rank(group), dist.get_world_size(group)
     here, count = len(devices), size * len(devices)
 
-    def make(k: int) -> LinearOperator:
+    seen: dict = {}
+
+    def make(k: int, encoding) -> LinearOperator:
         part = Part(rank * here + k, count, devices[k], group)
+        part.seen = seen
         if isinstance(encoding, LinearOperator):
             return encoding if count == 1 else _cut(encoding, part)
         op = encoding(part)
@@ -663,7 +669,7 @@ def distribute(
 
     ops, error = [], None
     try:
-        ops = [make(k) for k in range(here)]
+        ops = [make(k, encoding) for k in range(here)]
     except Exception as e:
         if group is None:
             raise
@@ -717,6 +723,43 @@ def distribute(
     if group is not None:
         at, n = samples[1][rank][0][0], outputs.shape[outputs.axis]
         out._total = (at, at + n, samples[2])
+    how = {"axis": axis, "image_axis": image_axis, "low_memory": low_memory}
+    return _noticing(out, encoding, make, seen, how)
+
+
+def _noticing(out: Distributed, encoding, make, seen: dict, how: dict) -> Distributed:
+    """``out``, which notices what is written into the tensors its parts were made from
+    (``seen``: their counters): a process then makes its own parts again, without the
+    others."""
+    if _origin._off():
+        return out
+    counts, loose = dict(seen), []
+    given = _origin._noted(encoding, counts, loose)
+    for op, _ in out.parts:
+        if (origin := op.__dict__.get("_origin")) is not None:
+            counts.update(origin.counts)
+    if not counts:
+        return out
+    learned = live(out)
+    # Otherwise not kept: the whole may go once the parts are made.
+    for kept, whole in loose if learned else ():
+        kept.held = whole
+    devices, shared = [d for _, d in out.parts], out._makers is not None
+    inputs, outputs, group = out._inputs, out._outputs, out.group
+    share, total = out._share, out._total
+
+    def again(encoding) -> Distributed:
+        if group is None:
+            return distribute(encoding, devices=devices, **how)
+        if shared:  # a function that all processes made together
+            raise _origin._Lost
+        seen.clear()
+        parts = [(make(k, encoding), d) for k, d in enumerate(devices)]
+        new = Distributed(parts, inputs, outputs, group, share)
+        new._total = total
+        return _noticing(new, encoding, make, seen, how)
+
+    out._origin = _origin.Origin((again, (given,), {}), counts, learned, learned)
     return out
 
 

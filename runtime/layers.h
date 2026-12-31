@@ -164,9 +164,81 @@ inline bool summed_into(const Op &o, const Op &next, int64_t size, void **buffer
   return true;
 }
 
-/// The operation `i`, a lift, and the derivatives of shrinkages applied to it where it lies,
-/// as one pass: the last operation that this did, or `i` for none.  `held(act)` calls act
-/// with the array that the lift writes, which may be the one term beside the differences.
+/// The same where `next` is one sum of the result and an array x, and nobody else reads the
+/// result.  `beside`: an array that the pass hands on as it is, `Into::dual`.
+inline bool summed_beside(const Op &o, const Op &next, int64_t size, void **buffers,
+                          int32_t beside, Into &to) {
+  if (next.kind != SUM || next.dual >= 0 || next.size != size || next.terms != 2 || beside < 0)
+    return false;
+  const int own = next.in[0] == o.out ? 0 : 1;
+  const int32_t x = next.in[1 - own];
+  if (next.in[own] != o.out || x == o.out || !(next.last >> own & 1))
+    return false;
+  const void *const written[] = {buffers[next.out], buffers[beside]};
+  for (const void *to : written)
+    if (to == buffers[o.in[1]] || to == buffers[o.factors] || to == buffers[o.out])
+      return false;
+  if (written[0] == written[1])
+    return false;
+  to = {{static_cast<const cx *>(buffers[x]), static_cast<const cx *>(buffers[beside])},
+        {real(next.c[1 - own]), 0},
+        {0, 1},
+        real(next.c[own]),
+        0,
+        static_cast<cx *>(buffers[next.out]),
+        static_cast<cx *>(buffers[beside])};
+  return true;
+}
+
+/// The derivatives of shrinkages that are applied to what the lift `i` made, where it lies.
+struct Bends {
+  const Op *found[2] = {};
+  int64_t last; // the last operation of these, or `i` if there are others
+
+  template <class Due> Bends(const Layer &f, int64_t i, const Due &due) : last(i) {
+    const Op &o = f.ops[i];
+    const int count = o.in[1] >= 0 ? 2 : 1, rank = int(o.grid->rank);
+    int64_t at = i;
+    for (int k = 0; k < count; ++at) {
+      if (at + 1 == f.count)
+        return;
+      const Op &next = f.ops[at + 1];
+      const bool same = next.kind == SUM && next.dual < 0 && next.terms == 1 && next.c[0] == 1 &&
+                        next.in[0] == o.out && next.out == o.out;
+      if (same)
+        continue;
+      const int64_t size = o.size * (k ? rank * (rank + 1) / 2 : rank);
+      if (next.kind != TANGENT || next.out != o.out || !due(next) || next.result ||
+          next.split != k * o.size * rank || next.size != size ||
+          !Tangent<cx *>::fits(*next.layout, o.size, int(size / o.size)))
+        return;
+      found[k++] = &next;
+    }
+    if (count == 1)
+      found[1] = found[0];
+    last = at;
+  }
+  /// act(the first, the second), however their points are read
+  template <class F> void with(void *const *buffers, int64_t n, F act) const {
+    auto run = [&](auto point) {
+      using P = decltype(point(*found[0]));
+      auto one = [&](const Op &t) {
+        const Layout &l = *t.layout;
+        const bool apart = l.joint[0] * l.joint[1] == 1;
+        return Tangent<P>{point(t), l, real(t.t), real(t.lift), t.part != 0, apart, n};
+      };
+      act(one(*found[0]), one(*found[1]));
+    };
+    if (found[0]->stored)
+      run([&](const Op &t) { return Packed(buffers[t.in[0]], t.stored, t.split); });
+    else
+      run([&](const Op &t) { return static_cast<const cx *>(buffers[t.in[0]]) + t.split; });
+  }
+};
+
+/// The operation `i`, a lift, and `Bends` as one pass: the last operation that this did, or `i`
+/// for none.  `held(act)` calls act with the array that the lift writes, which may be the one
+/// term beside the differences.
 template <class V, class Due, class Held>
 int64_t derived(V &v, const Layer &f, int64_t i, void **buffers, const Due &due,
                 const Held &held) {
@@ -174,36 +246,15 @@ int64_t derived(V &v, const Layer &f, int64_t i, void **buffers, const Due &due,
   const bool field = o.in[1] >= 0;
   if (o.factors >= 0 || o.in[0] < 0 || field == bool(o.part) || o.grid->pairs || o.terms < 1)
     return i;
-  const int count = field ? 2 : 1, rank = int(o.grid->rank);
-  const Op *found[2] = {};
-  int64_t last = i;
-  for (int k = 0; k < count; ++last) {
-    if (last + 1 == f.count)
-      return i;
-    const Op &next = f.ops[last + 1];
-    const bool same = next.kind == SUM && next.dual < 0 && next.terms == 1 && next.c[0] == 1 &&
-                      next.in[0] == o.out && next.out == o.out;
-    if (same)
-      continue;
-    const int64_t size = o.size * (k ? rank * (rank + 1) / 2 : rank);
-    if (next.kind != TANGENT || next.out != o.out || !due(next) || next.result ||
-        next.split != k * o.size * rank || next.size != size ||
-        !Tangent<cx *>::fits(*next.layout, o.size, int(size / o.size)))
-      return i;
-    found[k++] = &next;
-  }
+  const Bends bends(f, i, due);
+  if (bends.last == i)
+    return i;
   auto at = [&](int k) { return o.in[k] < 0 ? nullptr : buffers[o.in[k]]; };
   void *in[] = {at(2), at(3)};
-  auto run = [&](auto point) {
-    using P = decltype(point(*found[0]));
-    auto one = [&](const Op &t) {
-      const Layout &l = *t.layout;
-      const bool apart = l.joint[0] * l.joint[1] == 1;
-      return Tangent<P>{point(t), l, real(t.t), real(t.lift), t.part != 0, apart, o.size};
-    };
+  bends.with(buffers, o.size, [&](const auto &one, const auto &two) {
     const Differences<V> of{v, *o.grid, o.size};
     auto run = [&](auto more, auto out) {
-      of.derived(at(0), at(1), o.c[0], o.c[1], more, out, one(*found[0]), one(*found[count - 1]));
+      of.derived(at(0), at(1), o.c[0], o.c[1], more, out, one, two);
     };
     held([&](auto w) {
       using W = decltype(w);
@@ -212,12 +263,217 @@ int64_t derived(V &v, const Layer &f, int64_t i, void **buffers, const Due &due,
       else
         run(Scaled<W>{w, real(o.c[2]), o.size}, w);
     });
+  });
+  return bends.last;
+}
+
+/// Factors that the last pass of a turn has made already for the next one, which begins
+/// with them: from these arrays, for this threshold.
+struct Foreseen {
+  const void *factors = nullptr, *from = nullptr;
+  double t = 0;
+};
+
+/// The operation behind `k` that runs.
+template <class Due> int64_t next_due(const Layer &f, int64_t k, const Due &due) {
+  do
+    ++k;
+  while (k < f.count && !due(f.ops[k]));
+  return k;
+}
+
+/// The passes of a primal-dual turn behind its product, from the operation `i` on, in one
+/// sweep through memory (`Swept`), with the factors that the next turn begins with.  Or those
+/// of ADMM behind its linear solve: the same, but for the image, which the solve made and
+/// the lift reads as it is; the update is that of the residual.  The last operation of
+/// these, or `i` if they are others.  `z`: how the first of them reads the duals w and their
+/// shrinkage.
+template <class V, class W, class Due>
+int64_t swept(V &v, const Layer &f, int64_t i, const Shared<W> &z, const Due &due,
+              Foreseen &foreseen) {
+  void **buffers = f.buffers;
+  const Op &down = f.ops[i];
+  const Grid &grid = *down.grid;
+  const int64_t n = down.size;
+  if (down.part || down.point || down.in[0] >= 0 || down.split || grid.pairs ||
+      f.mixing || (down.half && f.unit <= 0) || !V::sweeps(grid, n))
+    return i;
+  auto next = [&](int64_t k) { return next_due(f, k, due); };
+  auto alike = [&](const Op &o) {
+    return o.factors == down.factors && o.half == down.half && !o.split && !o.point;
   };
-  if (found[0]->stored)
-    run([&](const Op &t) { return Packed(buffers[t.in[0]], t.stored, t.split); });
-  else
-    run([&](const Op &t) { return static_cast<const cx *>(buffers[t.in[0]]) + t.split; });
-  return last;
+  const int64_t first = next(i), behind = next(first);
+  if (behind >= f.count)
+    return i;
+  const bool solved = f.ops[first].dual < 0; // the image is there already
+  auto join = [&](auto rank, auto with, auto kept) -> int64_t {
+    constexpr int D = rank;
+    constexpr bool Field = with;
+    using S = Swept<D, Shrinking<D, W>, Field, kept>;
+    S pass = {};
+    Shrinking<D, W> &end = pass.end;
+    end.w = z.w, end.c = const_cast<real *>(z.c), end.n = n, end.second = (n + 1) / 2 * 2;
+    auto weighs = [&](int which, const double *by) { // see `shared` below
+      end.both[which] = real(by[0] + by[1]), end.of_z[which] = real(by[0]);
+    };
+    weighs(S::DOWN, down.c);
+    const int32_t image = solved ? f.ops[behind].in[0] : f.ops[first].dual;
+    if (solved ? f.apart || !summed_beside(down, f.ops[first], n, buffers, image, pass.image)
+               : !summed_into(down, f.ops[first], n, buffers, pass.image))
+      return i;
+    int32_t field = -1;
+    int64_t sum = -1, k = behind;
+    if constexpr (Field) {
+      const Op &pull = f.ops[k];
+      sum = next(k);
+      if (!pull.part || !alike(pull) || pull.in[1] != down.in[1] || sum >= f.count ||
+          !summed_into(pull, f.ops[sum], n * D, buffers, pass.field))
+        return i;
+      weighs(S::PULL, pull.c);
+      field = f.ops[sum].dual;
+      k = next(sum);
+    }
+    if (k >= f.count)
+      return i;
+    const Op &lift = f.ops[k];
+    if (lift.kind != LIFT || !alike(lift) || lift.in[0] != image || lift.in[1] != field ||
+        bool(lift.part) == Field || lift.in[2] != down.in[1] || lift.out != down.in[1])
+      return i;
+    weighs(S::UP, lift.c + 2);
+    pass.a = real(lift.c[0]), pass.b = real(lift.c[1]);
+    // Nobody else may write where the factors wait for the next turn, up to the first that
+    // asks for them, or read the field's extrapolation, which is no array then.
+    const Op *factors = nullptr;
+    for (int64_t j = k + 1; !factors && j < f.count + k; ++j) {
+      const Op &o = f.ops[j % f.count];
+      if (o.kind == FACTORS && o.out == down.factors)
+        factors = &o;
+      else if (o.out == down.factors || o.dual == down.factors ||
+               (o.lies && down.factors >= o.over && down.factors < o.over + o.lies))
+        return i;
+    }
+    for (int64_t j = 0; Field && j < f.count; ++j)
+      for (int m = 0; j != k && j != sum && m < TERMS; ++m)
+        if (f.ops[j].in[m] == field)
+          return i;
+    for (int64_t j = 0; Field && j < f.moved_count; ++j)
+      if (f.moved[j].now == field || f.moved[j].before == field)
+        return i;
+    auto together = [&](const Layout *l, int count) {
+      return l && l->joint[0] * l->joint[1] == count && Tangent<cx *>::fits(*l, n, count);
+    };
+    if (!factors || factors->point || factors->part || factors->t <= 0 ||
+        factors->in[0] != down.in[1] || !together(factors->layout, D) ||
+        Field != bool(factors->second) ||
+        (Field && (factors->split != D * n || factors->ratio <= 0 ||
+                   !together(factors->second, D * (D + 1) / 2))))
+      return i;
+    end.layout[0] = *factors->layout;
+    end.t[0] = real(factors->t);
+    if (Field) {
+      end.layout[1] = *factors->second;
+      end.t[1] = real(factors->ratio * factors->t);
+    }
+    v.sweep(pass, grid, n);
+    foreseen = {end.c, buffers[lift.out], factors->t};
+    return k;
+  };
+  auto ranked = [&](auto with, auto kept) {
+    if (grid.rank == 2)
+      return join(std::integral_constant<int, 2>{}, with, kept);
+    return join(std::integral_constant<int, 3>{}, with, kept);
+  };
+  if (solved)
+    return ranked(std::false_type{}, std::false_type{});
+  if (f.ops[behind].kind == DIVERGE)
+    return ranked(std::true_type{}, std::true_type{});
+  return ranked(std::false_type{}, std::true_type{});
+}
+
+/// The same of a turn of the transpose, from the operation `i` on: G^H of w, into an image and
+/// into a field; their lift into w and the derivatives of the shrinkages applied to it.
+template <class V, class W, class Due>
+int64_t swept_back(V &v, const Layer &f, int64_t i, const W &w, const Due &due) {
+  void **buffers = f.buffers;
+  const Op &down = f.ops[i];
+  const Grid &grid = *down.grid;
+  const int64_t n = down.size;
+  if (down.part || grid.pairs || (down.half && f.unit <= 0) ||
+      !V::sweeps(grid, n))
+    return i;
+  auto next = [&](int64_t k) { return next_due(f, k, due); };
+  // What the lift reads goes to `dual`, the other sum to `out`.
+  auto turned = [](Into &to) {
+    std::swap(to.out, to.dual);
+    std::swap(to.of_c, to.of_d);
+    for (int k = 0; k < 2; ++k)
+      std::swap(to.c[k], to.d[k]);
+  };
+  int64_t k = next(i);
+  Into image = {}, field = {};
+  int32_t also = -1;
+  const bool with = k < f.count && f.ops[k].kind == DROP;
+  if (with) {
+    const Op &pull = f.ops[k];
+    k = next(k);
+    if (!pull.part || pull.in[0] != down.in[0] || pull.half != down.half || k >= f.count ||
+        !summed_into(pull, f.ops[k], grid.rank * n, buffers, field))
+      return i;
+    also = f.ops[k].out;
+    turned(field);
+    k = next(k);
+  }
+  // The image as it is, and a sum with two others or one that the lift reads
+  if (k >= f.count || f.ops[k].kind != SUM || f.ops[k].dual >= 0)
+    return i;
+  const Op &sum = f.ops[k];
+  Op two = sum;
+  two.dual = two.out, two.out = down.out;
+  std::copy(sum.c, sum.c + TERMS, two.d);
+  for (int m = 0; m < TERMS; ++m)
+    two.c[m] = m < sum.terms && sum.in[m] == down.out;
+  if (sum.out == down.out || !summed_into(down, two, n, buffers, image))
+    return i;
+  const int64_t at = next(k);
+  if (at >= f.count)
+    return i;
+  const Op &lift = f.ops[at];
+  if (lift.kind != LIFT || lift.factors >= 0 || lift.in[0] != sum.out || lift.in[1] != also ||
+      bool(lift.part) == with || lift.terms != 1 || lift.in[2] != down.in[0] ||
+      lift.out != down.in[0] || lift.half != down.half || lift.last != (with ? 3 : 1))
+    return i;
+  const Bends bends(f, at, due);
+  if (bends.last == at)
+    return i;
+  // Points in the memory of what the sweep writes would be read too late.
+  for (const Op *t : bends.found)
+    for (const void *to : {buffers[lift.out], static_cast<void *>(image.out),
+                           static_cast<void *>(image.dual), static_cast<void *>(field.out),
+                           static_cast<void *>(field.dual)})
+      if (buffers[t->in[0]] == to)
+        return i;
+  bends.with(buffers, n, [&](const auto &one, const auto &strains) {
+    using P = std::decay_t<decltype(one.point)>;
+    auto run = [&](auto rank, auto field_too) {
+      constexpr int D = rank;
+      constexpr bool Field = field_too;
+      using End = Bending<D, W, P>;
+      const End end{w, n, {1, 1, real(lift.c[2])}, one, strains};
+      v.sweep(Swept<D, End, Field, false>{end, real(lift.c[0]), real(lift.c[1]), image, field},
+              grid, n);
+    };
+    auto ranked = [&](auto field_too) {
+      if (grid.rank == 2)
+        run(std::integral_constant<int, 2>{}, field_too);
+      else
+        run(std::integral_constant<int, 3>{}, field_too);
+    };
+    if (with)
+      ranked(std::true_type{});
+    else
+      ranked(std::false_type{});
+  });
+  return bends.last;
 }
 
 /// Keeps apart what was put off and proximal steps in the same memory: a place of a
@@ -230,6 +486,7 @@ class Rooms {
   }
 
 public:
+  Foreseen foreseen;
   /// Whether what was put off has to run before `o`.
   bool meets(const Op &o, void *const *buffers) {
     const bool back = o.kind == BACK, step = o.kind == STEP || back;
@@ -565,6 +822,9 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms, bool ahead = fals
     }
     case FACTORS: {
       auto *c = static_cast<real *>(out);
+      const Foreseen made = std::exchange(rooms.foreseen, {});
+      if (made.factors == out && made.from == buffers[o.in[0]] && made.t == o.t && !o.point)
+        break;
       const int64_t each = (o.size + 1) / 2 * 2;
       const int64_t all = o.part ? o.terms * o.size : o.second ? 2 * each : o.size;
       if (o.point) {
@@ -609,6 +869,11 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms, bool ahead = fals
       shared(o, o.c, buffers[o.in[1]], [&](auto z, auto z2) {
         void *field = o.in[0] < 0 ? nullptr : buffers[o.in[0]];
         const Differences<V> of{v, *o.grid, o.size};
+        if constexpr (V::Sweeps && std::is_same_v<decltype(z), Shared<typename decltype(z)::Array>>)
+            if (const int64_t last = swept(v, f, i, z, due, rooms.foreseen); last > i) {
+              i = last;
+              return;
+            }
         into(o, i, [&](auto to) {
           if constexpr (!decltype(z)::Paired)
             if (o.part)
@@ -670,6 +935,12 @@ template <class V> int64_t layer(V &v, Layer &f, Rooms &rooms, bool ahead = fals
     case DROP:
       held_in(o, buffers[o.in[0]],
               [&](auto w) {
+                // Arrays that are worth it are in halves.
+                if constexpr (V::Sweeps && std::is_same_v<decltype(w), Halved>)
+                  if (const int64_t last = swept_back(v, f, i, w, due); last > i) {
+                    i = last;
+                    return;
+                  }
                 into(o, i, [&](auto to) {
                   Differences<V>{v, *o.grid, o.size}.drop(w, to, o.part);
                 });

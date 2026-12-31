@@ -1,5 +1,9 @@
 # Uncertainty: from mathematical contract to execution
 
+For the subsequent [CPU partition proof and numerical checks](cpu-numerical-audit.md#source-and-partition-correspondence),
+see the Phase 2 audit. The historical notes below describe their pinned revisions.
+The current `_linearity` also evaluates `_diagnostic_bend` for even changes.
+
 Source correspondence audit for #230 and #173, as requested in #151.
 Pinned main: `90e25fc2de7d86589d9bff69e1ecea5586e5694f` (29 December 2026).
 Read with [uncertainty.md](uncertainty.md) and

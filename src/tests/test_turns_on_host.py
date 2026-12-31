@@ -205,7 +205,9 @@ def test_a_pose_and_what_it_changes(what, beside, way, tmp_path, monkeypatch):
     basis = cplx(4, seed=7) if beside in ("basis", "both") else None
     phase = cplx(*grid, seed=8) if beside in ("phase", "both") else None
     lead = () if basis is None else (4,)
-    passes, by = 0.3 * torch.randn(2, 5, 3, dtype=torch.float64)
+    # Poses of its own: with those that other tests leave, 1 in 70 rounds above 1e-6.
+    g = torch.Generator().manual_seed(9)
+    passes, by = 0.3 * torch.randn(2, 5, 3, dtype=torch.float64, generator=g)
     passes[1] = 0  # at rest, but it may change
 
     def dress(x):

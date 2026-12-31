@@ -10,6 +10,7 @@
 #define MRLANG_MADE_CUH
 
 #include "fold.cuh"
+#include "registers.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -76,25 +77,6 @@ struct Matrix {
 
 	/* Every entry of a transform is as large as its first. */
 	float scale_of(void) const { return re.empty() ? 0.f : std::sqrt(re[0] * re[0] + im[0] * im[0]); }
-};
-
-/* W numbers in registers.  Sums over a run-time number of arrays: with a loop over the
- * lanes instead GCC checks at run time whether they overlap, and takes them one by
- * one, which was four times slower. */
-template <size_t W>
-struct Lanes {
-
-	typedef float all __attribute__((vector_size(4 * W)));
-
-	static all of(const float* p)
-	{
-		all v;
-
-		memcpy(&v, p, sizeof(v));
-		return v;
-	}
-
-	static void to(float* p, all v) { memcpy(p, &v, sizeof(v)); }
 };
 
 /* out (n, W) = matrix * in (m, W), W neighbours side by side, V of them in

@@ -581,6 +581,7 @@ def balanced(spatial, smooth=False):
 def test_a_volume_of_a_sequence_is_held_in_its_derivative(device, monkeypatch):
     """The images made of the derivative's last column, for the gradient with
     what bfloat16 left out."""
+    monkeypatch.setenv("MRLANG_HALVES", "1")
     from mrlang import _joint
     from mrlang._model import _Problem
     from mrlang._sequences import Halves
@@ -1107,3 +1108,42 @@ def test_a_last_step_of_fista_is_for_slices():
     assert mr.Voxelwise().ending((64, 64)) == 40
     assert mr.Voxelwise().ending((64, 64, 64)) == 0
     assert mr.Voxelwise(last=7).ending((64, 64, 64)) == 7
+
+
+@pytest.mark.parametrize("model", ["looklocker", "T1", "echoes", "field"])
+def test_the_next_derivative_goes_into_the_arrays_of_the_last(model):
+    """A solver's plans for a derivative stay good for the next one, which has the same
+    numbers as one made anew; an earlier point is not written into."""
+    shape, times = (6, 5), [0.1, 0.4, 0.9, 1.7]
+    if model == "looklocker":
+        M = mr.LookLocker(times, shape)
+    elif model == "T1":
+        M = mr.LookLockerT1(times, shape, tr=0.01, flip=0.1)
+    else:
+        M = mr.MultiEcho([1e-3, 3e-3, 5e-3], shape, field=model == "field")
+    g = torch.Generator().manual_seed(4)
+    a, b = torch.randn(2, *M.ishape, dtype=torch.complex64, generator=g).abs() + 0.5j
+    first = a.clone()
+    y, J = M._approximate(a, None)
+    program = J.H @ J
+    d = torch.randn(M.ishape, dtype=torch.complex64, generator=g)
+    before = program(d).clone()  # retain the old result, even if output is reused
+    arrays = [f.weights.data_ptr() for f in J._factors() if hasattr(f, "weights")]
+    y, again = M._approximate(b, J)
+    want, new = M._approximate(b, None)
+    assert again is J and torch.equal(a, first)
+    assert arrays == [
+        f.weights.data_ptr() for f in J._factors() if hasattr(f, "weights")
+    ]
+    assert torch.equal(y, want) and torch.equal(J(d), new(d))
+    assert torch.equal(J.H(y), new.H(y))
+    # Exercise the already planned composite, not just its individual factors.
+    # A stale output must be distinguishable from the fresh derivative.
+    expected = (new.H @ new)(d)
+    assert rel(before, expected) > 2e-6
+    assert rel(program(d), expected) < 2e-6
+    # One of another shape or kind is left alone.
+    other = mr.LookLocker(times[:2], shape)._approximate(
+        torch.ones(3, *shape) + 0j, None
+    )[1]
+    assert M._approximate(b, other)[1] is not other

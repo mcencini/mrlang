@@ -535,6 +535,10 @@ def live(op) -> bool:
     return False
 
 
+#: Of one operator alone, not of another with the same description.
+_OWN = "_pair", "_origin"
+
+
 def remember(op, kind: str, parts: list):
     """Keep with ``op`` the ``"product"`` or ``"sum"`` it was written as,
     where that has live parts.  Kernels run on what it was simplified to
@@ -544,7 +548,7 @@ def remember(op, kind: str, parts: list):
         # Simplified, it may be what one of the parts keeps (its normal operator),
         # which must not lead back to them: a description of its own.
         new = object.__new__(type(op))
-        new.__dict__.update({k: v for k, v in op.__dict__.items() if k != "_pair"})
+        new.__dict__.update({k: v for k, v in op.__dict__.items() if k not in _OWN})
         new._written = kind, parts
         return new
     return op
@@ -569,7 +573,7 @@ def _with_field(still, given: list):
     """``still``, an encoding off resonance or its adjoint, as a function of the field
     map: its kernels, with ``_ByField`` after them."""
     new = object.__new__(type(still))
-    new.__dict__.update({k: v for k, v in still.__dict__.items() if k != "_pair"})
+    new.__dict__.update({k: v for k, v in still.__dict__.items() if k not in _OWN})
     new._written = "field", [still, *given]
     return new
 
@@ -679,20 +683,15 @@ class Samples(torch.autograd.Function):
     can be differentiated again."""
 
     @staticmethod
-    def forward(ctx, x, traj, op, adjoint: bool):
-        ctx.op, ctx.adjoint = op, adjoint
-        ctx.set_materialize_grads(False)
-        out = op._plain(x, adjoint)
-        # The derivative along the trajectory needs the image, in forward
-        # mode, and the samples of the adjoint, in backward mode.
-        ctx.save_for_backward(x, traj)
-        ctx.save_for_forward(x)
-        return out
+    def forward(x, traj, op, adjoint: bool):
+        return op._plain(x, adjoint)
 
     @staticmethod
-    def _moved(op, image, d):
-        """The derivative of the samples along coordinate ``d``."""
-        return op._plain(image * op._ramp(d), False)
+    def setup_context(ctx, inputs, output):
+        x, traj, ctx.op, ctx.adjoint = inputs
+        ctx.set_materialize_grads(False)
+        ctx.save_for_backward(x, traj)
+        ctx.save_for_forward(x, traj)
 
     @staticmethod
     def backward(ctx, g):
@@ -713,16 +712,22 @@ class Samples(torch.autograd.Function):
             dk = torch.stack(parts, -1).to(op.traj.dtype)
         return dx, dk, None, None
 
-    @classmethod
-    def jvp(cls, ctx, dx, dk, *_):
-        op, x, out = ctx.op, ctx.saved_tensors[0], None
+    @staticmethod
+    def jvp(ctx, dx, dk, *_):
+        # Record the transform in the tangent too. A subsequent reverse
+        # sweep needs its dependence on the trajectory and the image.
+        x, traj = ctx.saved_tensors
+        op, out = ctx.op, None
         if dx is not None:
-            out = op._plain(dx, ctx.adjoint)
+            out = Samples.apply(dx, traj, op, ctx.adjoint)
         if dk is not None:
             for d in range(len(op.spatial)):
                 if ctx.adjoint:
-                    part = op._plain(x * dk[..., d], True) * op._ramp(d).conj()
+                    part = (
+                        Samples.apply(x * dk[..., d], traj, op, True)
+                        * op._ramp(d).conj()
+                    )
                 else:
-                    part = cls._moved(op, x, d) * dk[..., d]
+                    part = Samples.apply(x * op._ramp(d), traj, op, False) * dk[..., d]
                 out = part if out is None else out + part
         return out

@@ -54,9 +54,8 @@ class PRIDUBlock(ProximalBlock):
         duals: tuple[torch.Tensor, ...]
         transforms: tuple[LinearOperator | None, ...]
         divisor: float = 1.0
-        #: of total generalized variation, one a prior that has it, and ahead
+        #: of total generalized variation, one a prior that has it
         fields: tuple[torch.Tensor, ...] = ()
-        fields_ahead: tuple[torch.Tensor, ...] = ()
         k: int = 0
         plans: dict = _plans()
 
@@ -110,10 +109,7 @@ class PRIDUBlock(ProximalBlock):
         if divisor is None:
             divisor = self.largest(normal, b.detach())
         x = torch.zeros_like(b) if x0 is None else x0
-        fields, more = (
-            tuple(b.new_zeros((len(g.axes), *b.shape)) for g in G if _strained(g))
-            for _ in range(2)
-        )
+        fields = tuple(b.new_zeros((len(g.axes), *b.shape)) for g in G if _strained(g))
 
         def first(g):
             if x0 is None:
@@ -125,7 +121,7 @@ class PRIDUBlock(ProximalBlock):
 
         return self.State(
             *(x, b, x.clone(), torch.zeros_like(b), tuple(map(first, G)), tuple(G)),
-            *(divisor or 1.0, fields, more),
+            *(divisor or 1.0, fields),
         )
 
     _lasting = "b", "x"
@@ -180,20 +176,20 @@ class PRIDUBlock(ProximalBlock):
 
     def iterate(self, t, s: State) -> dict:
         x, data, duals, both = self._image(t, s)
-        fields, further, given = [], [], []
+        fields, given = [], []
         ahead = t.sum((2.0, x), (-1.0, s.x))
         for g, dual in zip(s.transforms, duals, strict=True):
             if _strained(g):
                 v = s.fields[len(fields)]
                 fields.append(t.sum((1.0, v), (-both, t.drop(g, t.sum(*dual), True))))
-                further.append(t.sum((2.0, fields[-1]), (-1.0, v)))
-                image = t.lift(g, ahead, further[-1])
+                further = t.sum((2.0, fields[-1]), (-1.0, v))  # only the lift has it
+                image = t.lift(g, ahead, further)
             else:
                 image = ahead if g is None else t.apply(g, ahead)
             given.append(t.sum((1.0, image), *dual))
         made = {"x": x, "ahead": ahead, "data": data, "duals": tuple(given)}
         if fields:
-            made |= {"fields": tuple(fields), "fields_ahead": tuple(further)}
+            made["fields"] = tuple(fields)
         return made
 
 

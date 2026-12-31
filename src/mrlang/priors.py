@@ -118,17 +118,42 @@ def _where(w: torch.Tensor | None) -> torch.Tensor | None:
     return w
 
 
+def _version(t: torch.Tensor | None) -> int:
+    """How often ``t`` was written into."""
+    return 0 if t is None or t.is_inference() else t._version
+
+
 class _Placed:
     """A soft threshold that may be a part of its weight, ``where``, in each place."""
 
-    where: torch.Tensor | None = None
+    #: The factors as they were given and as they are read, and how often either was
+    #: written into by then.
+    _places: tuple = (None, None, 0, 0)
+
+    @property
+    def where(self) -> torch.Tensor | None:
+        given, read, *then = self._places
+        if read is not None and [_version(given), _version(read)] != then:
+            for made in ("_written", "_there", "_average"):
+                self.__dict__.pop(made, None)
+            self._place(read if _version(read) != then[1] else given)
+        return self._places[1]
+
+    @where.setter
+    def where(self, read: torch.Tensor | None) -> None:
+        self._places = read, read, _version(read), _version(read)
+
+    def _place(self, given: torch.Tensor | None) -> None:
+        read = _where(given)
+        self._places = given, read, _version(given), _version(read)
 
     def _factors(self, shape, joint) -> torch.Tensor:
         """See ``_native.factors``; kept for the next step."""
+        where = self.where  # first: it lets go of what was written since
         made = self.__dict__.setdefault("_written", {})
         if shape not in made:
             made.clear()
-            made[shape] = _native.factors(self.where, shape, joint)
+            made[shape] = _native.factors(where, shape, joint)
         return made[shape]
 
     def _on_device(self, device: torch.device):
@@ -321,7 +346,7 @@ class L1(_Placed, Prior):
     ) -> None:
         self.weight = _weight(weight)
         self.joint_axes = _axes(joint_axes)
-        self.where = _where(where)
+        self._place(where)
 
     def moved(self, order):
         return super().moved(order) if self.where is None else None
@@ -474,7 +499,7 @@ class TotalVariation(_Placed, Prior):
         where: torch.Tensor | None = None,
     ) -> None:
         self.axes = _axes(axes)
-        self.where = _where(where)
+        self._place(where)
         self.scales = _scales(scales, self.axes)
         self.weight = _weight(weight)
         self.joint_axes = _axes(joint_axes)

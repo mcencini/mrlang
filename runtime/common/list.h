@@ -1557,12 +1557,16 @@ private:
       if (s.kind == LIFT) {
         o.terms -= bool(s.part & IMAGE) + bool(s.part & FIELD);
         o.in[0] = o.in[1] = NONE;
+        for (int k = 0; k < bool(s.part & IMAGE) + bool(s.part & FIELD); ++k)
+          o.last |= (last[s.source[k].v] == int(i)) << slot(s, k);
       }
       if (s.kind == SUM) {
         const std::vector<int> all = arrays(s.second, arrays(s.source));
         o.terms = int32_t(all.size());
-        for (std::size_t k = 0; k < all.size(); ++k)
+        for (std::size_t k = 0; k < all.size(); ++k) {
           o.in[k] = cell[all[k]];
+          o.last |= (last[all[k]] == int(i)) << k;
+        }
       }
       for (std::size_t k = 0; k < (s.kind == SUM ? 0 : s.source.size()); ++k)
         o.in[slot(s, int(k))] = cell[s.source[k].v];

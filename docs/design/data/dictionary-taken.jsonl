@@ -1,0 +1,16 @@
+{"n": 37000, "k": 5, "complex": false, "shared": false, "compact": true, "table_bytes": 5941056, "first_ms": 625.126495, "warm_ms": 1.79471, "peak_kib": 297844}
+{"n": 37000, "k": 5, "complex": false, "shared": true, "compact": true, "table_bytes": 5941056, "first_ms": 248.551653, "warm_ms": 1.458914, "peak_kib": 299320}
+{"n": 37000, "k": 5, "complex": false, "shared": true, "compact": true, "table_bytes": 5941056, "first_ms": 310.607532, "warm_ms": 1.817784, "peak_kib": 299320}
+{"n": 37000, "k": 5, "complex": false, "shared": false, "compact": true, "table_bytes": 5941056, "first_ms": 257.531418, "warm_ms": 1.097854, "peak_kib": 299320}
+{"n": 37000, "k": 5, "complex": true, "shared": false, "compact": true, "table_bytes": 13208256, "first_ms": 672.526629, "warm_ms": 2.041049, "peak_kib": 313100}
+{"n": 37000, "k": 5, "complex": true, "shared": true, "compact": true, "table_bytes": 10248256, "first_ms": 757.596647, "warm_ms": 3.087686, "peak_kib": 313100}
+{"n": 37000, "k": 5, "complex": true, "shared": true, "compact": true, "table_bytes": 10248256, "first_ms": 818.499194, "warm_ms": 1.934511, "peak_kib": 313100}
+{"n": 37000, "k": 5, "complex": true, "shared": false, "compact": true, "table_bytes": 13208256, "first_ms": 1124.12634, "warm_ms": 4.368719, "peak_kib": 313100}
+{"n": 37000, "k": 10, "complex": true, "shared": false, "compact": true, "table_bytes": 24782656, "first_ms": 1937.257468, "warm_ms": 32.268352, "peak_kib": 328400}
+{"n": 37000, "k": 10, "complex": true, "shared": true, "compact": true, "table_bytes": 18862656, "first_ms": 1570.177704, "warm_ms": 63.406278, "peak_kib": 329968}
+{"n": 37000, "k": 10, "complex": true, "shared": true, "compact": true, "table_bytes": 18862656, "first_ms": 1072.529001, "warm_ms": 16.513313, "peak_kib": 329968}
+{"n": 37000, "k": 10, "complex": true, "shared": false, "compact": true, "table_bytes": 24782656, "first_ms": 1052.574287, "warm_ms": 21.73693, "peak_kib": 335724}
+{"n": 300000, "k": 5, "complex": true, "shared": false, "compact": true, "table_bytes": 107034880, "first_ms": 15720.965096, "warm_ms": 8.133406, "peak_kib": 484364}
+{"n": 300000, "k": 5, "complex": true, "shared": true, "compact": true, "table_bytes": 83034880, "first_ms": 13061.369138, "warm_ms": 7.268112, "peak_kib": 484364}
+{"n": 300000, "k": 5, "complex": true, "shared": true, "compact": true, "table_bytes": 83034880, "first_ms": 11452.897253, "warm_ms": 19.062478, "peak_kib": 484364}
+{"n": 300000, "k": 5, "complex": true, "shared": false, "compact": true, "table_bytes": 107034880, "first_ms": 12444.698695, "warm_ms": 9.58297, "peak_kib": 489104}

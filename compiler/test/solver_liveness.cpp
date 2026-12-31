@@ -334,6 +334,95 @@ void one(std::mt19937_64 &rng, Coverage &coverage) {
     if (keeps[v])
       require(physical[plan->cell[v]] == original[v], "retained input changed");
 }
+
+// Exercise Compiled::below with a solve between opaque transforms.
+// Check simultaneous liveness directly, independently of the bit masks
+// and of first/last in the planner. The solver kernels are never run.
+void checkOverlays() {
+  int before = 0, after = 0, one = 0, two = 0, rejected = 0;
+  for (int lead : {0, 1, 2, 4})
+    for (int tail : {0, 1, 2, 4})
+      for (int width : {4, 8, 12, 16})
+        for (bool keep : {false, true}) {
+          Step step;
+          int v = step.array({8});
+          auto add = [&](int kind, int size) {
+            Node n;
+            n.kind = kind;
+            n.source = {{{}, v}};
+            n.what = int(step.whats.size());
+            n.out = step.array({size});
+            What w;
+            w.image = step.shapes[v];
+            w.result = step.shapes[n.out];
+            w.iters = 5;
+            step.whats.push_back(std::move(w));
+            step.nodes.push_back(n);
+            v = n.out;
+          };
+          for (int i = 0; i < lead; ++i)
+            add(RUN, width);
+          const int saved = v;
+          if (lead)
+            add(RUN, 8);
+          add(SOLVE, 8);
+          for (int i = 0; i < tail; ++i)
+            add(RUN, width);
+          if (tail)
+            add(RUN, 8);
+          std::vector<int> outputs{v};
+          if (keep)
+            outputs.push_back(saved);
+          step.finish(outputs, {}, NONE, true);
+          std::unique_ptr<Compiled> p(step.forward({}, {0}, Flags(outputs.size(), 1)));
+          require(p->solve != NONE, "missing solve");
+          int end = int(p->steps.size());
+          std::vector<int> lo(p->cell.size(), end + 1), hi(p->cell.size(), -2);
+          auto touch = [&](int a, int i) {
+            lo[a] = std::min(lo[a], i);
+            hi[a] = std::max(hi[a], i);
+          };
+          for (int a : p->inputs) {
+            touch(a, -1);
+            touch(a, end);
+          }
+          for (int i = 0; i < end; ++i) {
+            auto visit = [&](int a) { touch(a, i); };
+            p->steps[i].reads(visit);
+            p->steps[i].writes(visit);
+          }
+          for (int a : p->outputs)
+            touch(a, end);
+          Flags taken(p->cells.size());
+          for (auto group : p->over)
+            for (int k = 0; k < group.count; ++k) {
+              const int c = group.first + k;
+              require(!taken.at(c) && p->lent.at(c), "missing or duplicate loan");
+              taken[c] = 1;
+            }
+          bool any = false;
+          for (int a = 0; a < int(p->cell.size()); ++a) {
+            if (lo[a] > hi[a])
+              continue;
+            const auto group = p->over.at(p->cell[a]);
+            if (!group.count)
+              continue;
+            any = true;
+            one += group.count == 1;
+            two += group.count == 2;
+            before += hi[a] < p->solve;
+            after += lo[a] > p->solve;
+            require(hi[a] < p->solve || p->solve < lo[a], "borrower live during solve");
+            for (int b = 0; b < int(p->cell.size()); ++b)
+              if (group.first <= p->cell[b] && p->cell[b] < group.first + group.count)
+                require(hi[a] < lo[b] || hi[b] < lo[a], "simultaneous use of loaned storage");
+          }
+          rejected += !any;
+        }
+  std::cout << before << " before solve, " << after << " after, " << one << " single, "
+            << two << " double, " << rejected << " plans without overlays\n";
+  require(before && after && one && two && rejected, "missing overlay coverage");
+}
 } // namespace
 
 int main(int argc, char **argv) {
@@ -342,6 +431,7 @@ int main(int argc, char **argv) {
   const uint64_t seed = std::stoull(argv[1]);
   const int cases = std::stoi(argv[2]);
   std::mt19937_64 rng(seed);
+  checkOverlays();
   Coverage coverage;
   for (int i = 0; i < cases; ++i) {
     try {

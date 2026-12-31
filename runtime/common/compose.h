@@ -328,6 +328,7 @@ struct Limits {
                        ///< that is samples of the kernel in place of the length.  Not by the rules
   bool groups = false; ///< a group with its matrix there and back along an outer axis too: not by the rules
   bool listed = false; ///< whether a pick can go sample by sample (`by_samples`): not by the rules
+  bool orders = false; ///< the transforms along the two outer axes in either order: not by the rules
 };
 
 namespace detail {
@@ -477,6 +478,7 @@ struct Maker {
   bool trips = true; ///< three through a volume where they can be
   bool cancel = true; ///< a transform and its adjoint that nothing keeps apart
   bool join = true; ///< the innermost transform and its adjoint in one pass
+  bool crossed = false; ///< transforms along the two outer axes the other way round (`other_first`)
 
   explicit Maker(const Limits &l) : limits(l) {}
   bool no(const char *why) {
@@ -530,6 +532,8 @@ struct Maker {
         tokens.erase(tokens.begin() + std::ptrdiff_t(k));
         grid.erase(grid.begin() + std::ptrdiff_t(k));
       }
+    if (crossed && !other_first())
+      return no("no two transforms in a row along the outer axes");
     cancel = cancel && cancelled();
     sampled();
     if (limits.tables)
@@ -592,6 +596,25 @@ struct Maker {
         again = true;
       }
     }
+  }
+
+  /// Transforms in a row along the first and the second axis change places, all such pairs of a
+  /// product: each does the same at every place of the other's axis, so nothing changes but
+  /// which of them has the weights on the image's side in its pass.  That pass goes through
+  /// the most arrays, and along the first axis the places of a line lie a plane apart, each in
+  /// a page of the memory of its own, along the second a row.  False where there is no pair.
+  bool other_first() {
+    bool some = false;
+    for (size_t k = 0; k + 1 < tokens.size(); ++k) {
+      const Token &a = tokens[k], &b = tokens[k + 1];
+      if (a.kind != Token::LINE || b.kind != Token::LINE || a.axis + b.axis != 1 ||
+          !a.even(b.axis, b.length) || !b.even(a.axis, a.length))
+        continue;
+      std::swap(tokens[k], tokens[k + 1]);
+      some = true;
+      ++k;
+    }
+    return some;
   }
 
   /// Of transforms in a row beside a pick, one along an outer axis comes next to it: there it
@@ -2084,7 +2107,8 @@ struct Maker {
 namespace detail {
 
 /// The factors read, `axes` at least of the last axes places, the others images.
-inline bool read(Maker &m, const Factor *factors, int64_t count, int axes, bool cancel) {
+inline bool read(Maker &m, const Factor *factors, int64_t count, int axes, bool cancel, bool crossed = false) {
+  m.crossed = crossed;
   m.cancel = cancel;
   m.dims = axes;
   return m.read(factors, count) && m.windows();
@@ -2973,7 +2997,8 @@ inline bool by_samples(Plan *plan) {
 /// Every way through a product that the planner knows, each once, the one that `plan` takes
 /// first.  They differ in what `plan` settles by rules: three trips through a volume or five,
 /// transforms that cancel, passes joined, samples added up beside a transform, zeros between
-/// samples written with them (`fill`), samples read as they are listed (`by_samples`), and axes in front as places or as images.  All of them give the same image.  Those behind them, not
+/// samples written with them (`fill`), samples read as they are listed (`by_samples`), the order of transforms along the
+/// outer axes (`Limits::orders`), and axes in front as places or as images.  All of them give the same image.  Those behind them, not
 /// eligible, are as good but for one of the `limits`: they lack a kernel, and `plan.why` says
 /// which.  Where there is no way at all, one candidate with the reason.
 /// For looking at and for comparing, not for every plan that is made; `lacking` false leaves
@@ -3011,9 +3036,10 @@ inline std::vector<Candidate> plans(const Factor *factors, int64_t count, const 
   int least = 0;
   const auto ways = [&](const Limits &l, const char *lacks) {
     for (int axes = least; axes <= 3; ++axes)
-      for (const bool cancel : {true, false}) {
+      for (const int how : {0, 1, 2, 3}) {
+        const bool cancel = how % 2 == 0, crossed = how / 2 != 0;
         detail::Maker m(l);
-        if (!detail::read(m, factors, count, axes, cancel))
+        if ((crossed && (!l.orders || axes == 2)) || !detail::read(m, factors, count, axes, cancel, crossed))
           continue;
         const bool some = l.tables && l.holes && std::any_of(m.tokens.begin(), m.tokens.end(), [](const detail::Token &t) {
           return t.table.whole || std::any_of(t.terms.begin(), t.terms.end(), [](const detail::Token &u) { return u.table.whole; });

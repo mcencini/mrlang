@@ -70,10 +70,26 @@ inline int64_t waiting(double vectors, const std::vector<double> &parts, int64_t
 /// again as the sum of their gradients.
 inline int64_t kept(int64_t memory, int64_t calls, int64_t later, int64_t patches, int64_t cost,
                     int64_t inside, int64_t image, int64_t weights) {
-  const int64_t fixed = (calls + STEP) * image + weights + inside;
-  cost += cost / 64; // what the allocator adds, 1 % on the CPU
-  const int64_t most = std::max<int64_t>(memory - fixed, 0) / std::max<int64_t>(cost, 1);
-  return std::clamp<int64_t>(most - later, 0, patches);
+  if (calls < 0 || later < 0 || patches < 0 || cost < 0 || inside < 0 || image < 0 || weights < 0)
+    throw std::invalid_argument("negative count or byte size in the training budget");
+  // Subtract each fixed cost only after checking that it fits. A cost larger
+  // than the whole budget leaves no recorded patches, without forming a
+  // potentially unrepresentable intermediate byte count.
+  if (memory <= 0 || weights > memory || inside > memory - weights)
+    return 0;
+  int64_t room = memory - weights - inside;
+  if (image) {
+    const int64_t fits = room / image;
+    if (fits < STEP || calls > fits - STEP)
+      return 0;
+    room -= (calls + STEP) * image;
+  }
+  // Include allocator overhead only when the adjusted cost fits as well.
+  if (cost > room || cost / 64 > room - cost)
+    return 0;
+  cost += cost / 64;
+  const int64_t most = room / std::max<int64_t>(cost, 1);
+  return most <= later ? 0 : std::min(most - later, patches);
 }
 
 } // namespace mrlang::budget

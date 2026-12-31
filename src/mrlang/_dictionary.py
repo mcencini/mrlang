@@ -24,54 +24,15 @@ class Match(NamedTuple):
     values: torch.Tensor | None  #: ``(n_values, *space)``, those of the atom
 
 
-class Dictionary:
-    """Signals to match voxels with, such as those of fingerprinting for a grid of T1
-    and T2.
+class _Directions:
+    """Bind the equations to just their tensors, keeping no cycle through
+    the owning Dictionary and its prepared Along tables."""
 
-    Each voxel ``s`` gets the atom ``d`` with the largest ``|<d, s>| / ||d||``, whatever
-    its size and phase, and of equal ones the first.  Every atom counts: those that are
-    not looked at cannot win, by a bound.  Images in double precision are scored in it.
+    def __init__(self, unit, over):
+        self._unit, self._over = unit, over
 
-    Parameters
-    ----------
-    atoms : ``(n_atoms, K)``, real or complex
-        In the basis of the images: ``K`` coefficients, or as many echoes.  The basis is
-        the caller's.
-    values : ``(n_atoms, n_values)``, optional
-        What each atom stands for: T1, T2, ...
-    """
-
-    def __init__(self, atoms: torch.Tensor, values: torch.Tensor | None = None) -> None:
-        atoms = torch.as_tensor(atoms).detach()
-        if atoms.ndim != 2 or 0 in atoms.shape:
-            raise ValueError(f"atoms: (n_atoms, K), not {tuple(atoms.shape)}")
-        if not (atoms.is_complex() or atoms.is_floating_point()):
-            raise TypeError(f"atoms: real or complex numbers, not {atoms.dtype}")
-        if values is not None:
-            values = torch.as_tensor(values).detach()
-            if values.ndim != 2 or len(values) != len(atoms):
-                raise ValueError(
-                    f"values: a row for each of {len(atoms)} atoms, not "
-                    f"{tuple(values.shape)}"
-                )
-        self.atoms, self.values = atoms.cpu(), values
-        wide = torch.complex128 if atoms.is_complex() else torch.float64
-        unit = self.atoms.to(wide)
-        size = torch.linalg.vector_norm(unit, dim=1, keepdim=True)
-        bad = ~((size > 0) & torch.isfinite((1 / size).float() * size))
-        if bad.any():
-            raise ValueError(f"atom {int(bad.nonzero()[0, 0])} is zero or not finite")
-        self._unit, self._over = unit / size, 1 / size
-        self._found = _formula.Along(lambda s: self._best(s)[..., None])
-        self._matched = _formula.Along(self._match)
-        self._projected = _formula.Along(self._project)
-        self._projected_by = _formula.Along(self._project_by)
-
-    def __len__(self) -> int:
-        return len(self.atoms)
-
-    def __repr__(self) -> str:
-        return f"Dictionary({len(self)} atoms of {self.atoms.shape[1]})"
+    def _find(self, s):
+        return self._best(s)[..., None]
 
     # --- the equations of a voxel's numbers `s`, which come last ----------------------
 
@@ -100,6 +61,29 @@ class Dictionary:
         atom = self._unit[index].to(s.dtype)
         return atom * (atom.conj() * s).sum(-1, keepdim=True)
 
+
+class _PreparedDictionary:
+    """Formula execution on normalized rows, either ordinary or decoded."""
+
+    def _bind(self, unit, over):
+        directions = self._directions = _Directions(unit, over)
+        self._found = _formula.Along(directions._find)
+        self._matched = _formula.Along(directions._match, immutable_rows=unit)
+        self._projected = _formula.Along(directions._project, immutable_rows=unit)
+        self._projected_by = _formula.Along(directions._project_by, immutable_rows=unit)
+
+    @property
+    def _unit(self):
+        return self._directions._unit
+
+    @_unit.setter
+    def _unit(self, value):
+        self._directions._unit = value
+
+    @property
+    def _over(self):
+        return self._directions._over
+
     # --- on images --------------------------------------------------------------------
 
     def _run(self, along: _formula.Along, x: torch.Tensor, axis: int, **asked) -> None:
@@ -112,14 +96,14 @@ class Dictionary:
     def _taken(self, x: torch.Tensor, axis: int) -> tuple[torch.Tensor, int]:
         """``x`` in one piece of memory, and the axis counted from the first."""
         shape, axis = tuple(x.shape), axis % x.dim()
-        K = self.atoms.shape[1]
+        K = self._unit.shape[1]
         if x.real.dtype not in (torch.float32, torch.float64):
             raise TypeError(f"matching takes single or double precision, not {x.dtype}")
         if shape[axis] != K:
             raise ValueError(
                 f"axis {axis} of {shape} has not the {K} numbers of an atom"
             )
-        if self.atoms.is_complex() and not x.is_complex():
+        if self._unit.is_complex() and not x.is_complex():
             raise ValueError("a real image takes a dictionary of real atoms")
         return x.resolve_conj().contiguous(), axis
 
@@ -167,7 +151,7 @@ class Dictionary:
         values = self.values
         if values is not None:
             values = values.to(x.device).mT.index_select(1, index.view(-1))
-            values = values.view(-1, *place.shape)
+            values = values.view(values.shape[0], *place.shape)
         return Match(index, scale, values)
 
     def project(self, v: torch.Tensor, axis: int = 0) -> torch.Tensor:
@@ -192,6 +176,54 @@ class Dictionary:
         place = self._room(x, axis)
         self._run(self._projected, x, axis, onto=out, y=(place,))
         return place
+
+
+class Dictionary(_PreparedDictionary):
+    """Signals to match voxels with, such as those of fingerprinting for a grid of T1
+    and T2.
+
+    Each voxel ``s`` gets the atom ``d`` with the largest ``|<d, s>| / ||d||``, whatever
+    its size and phase, and of equal ones the first.  Every atom counts: those that are
+    not looked at cannot win, by a bound.  Images in double precision are scored in it.
+
+    Parameters
+    ----------
+    atoms : ``(n_atoms, K)``, real or complex
+        In the basis of the images: ``K`` coefficients, or as many echoes.  The basis is
+        the caller's.
+    values : ``(n_atoms, n_values)``, optional
+        What each atom stands for: T1, T2, ...
+    """
+
+    def __init__(self, atoms: torch.Tensor, values: torch.Tensor | None = None) -> None:
+        atoms = torch.as_tensor(atoms).detach()
+        if atoms.ndim != 2 or 0 in atoms.shape:
+            raise ValueError(f"atoms: (n_atoms, K), not {tuple(atoms.shape)}")
+        if not (atoms.is_complex() or atoms.is_floating_point()):
+            raise TypeError(f"atoms: real or complex numbers, not {atoms.dtype}")
+        if values is not None:
+            values = torch.as_tensor(values).detach()
+            if values.ndim != 2 or len(values) != len(atoms):
+                raise ValueError(
+                    f"values: a row for each of {len(atoms)} atoms, not "
+                    f"{tuple(values.shape)}"
+                )
+        self.atoms, self.values = atoms.cpu(), values
+        wide = torch.complex128 if atoms.is_complex() else torch.float64
+        # Normalize this private conversion in place. A wide source may
+        # already match the target dtype and must remain caller-owned.
+        unit = self.atoms.to(wide, copy=True)
+        size = torch.linalg.vector_norm(unit, dim=1, keepdim=True)
+        bad = ~((size > 0) & torch.isfinite((1 / size).float() * size))
+        if bad.any():
+            raise ValueError(f"atom {int(bad.nonzero()[0, 0])} is zero or not finite")
+        self._bind(unit.div_(size), 1 / size)
+
+    def __len__(self) -> int:
+        return len(self.atoms)
+
+    def __repr__(self) -> str:
+        return f"Dictionary({len(self)} atoms of {self.atoms.shape[1]})"
 
 
 def _whole(place: torch.Tensor) -> torch.Tensor:

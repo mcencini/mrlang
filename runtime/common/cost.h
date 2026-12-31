@@ -202,14 +202,16 @@ constexpr int64_t MODEST = 256 << 20;
 
 // --- one kernel or several ----------------------------------------------------------
 
-/// Whether a signal model's Jacobian and its adjoint run apart from the zero-filled
-/// convolution between them on a card, for coefficient images of so many points
-/// together: where those before and after fit an eighth of the memory there is.
+/// Whether a signal model's Jacobian and its adjoint may run apart from the encoding
+/// between them on a card, for images of so many points together: where those before and
+/// after fit an eighth of the memory there is.  A trial says whether they do.
 ///
 /// One kernel holds no images, but every coil loads them through the matrix again and
 /// adds its answer to every map.  A40, 192^3, 4 coils, 4 coefficients of 3 maps: 135 ms
 /// and 3074 MiB in one kernel; apart 113 ms and 3344 MiB with the same transform, 77 ms
-/// and 3992 MiB with cuFFTDx, which the one kernel does not have.
+/// and 3992 MiB with cuFFTDx, which the one kernel does not have.  Without zero-filling, 8
+/// coils, one kernel and apart, ms: T1, 40 images of 256^2, 4.44 and 0.75; R2* and field, 8
+/// echoes of 64 x 192^2, 44.0 and 15.4: the encoding alone goes through the passes.
 inline bool model_apart(int64_t points, int64_t budget) {
   return 2 * COMPLEX * points <= budget / 8;
 }
@@ -251,11 +253,20 @@ inline bool sets_apart(int64_t points, int64_t budget) {
 /// and 35.4; 256^2, 3 a voxel, 18.0 and 63.0; and 128^3, 4 coils, 1 a voxel, 41.5 and 201.
 /// By these one operator needs 9 samples a voxel for 4 segments in a plane, 23 in a
 /// volume.
+///
+/// That holds where a matrix of so many segments has a pass of its own.  Where a block
+/// holds a line of all of them, it goes between a transform and its adjoint, and the scores
+/// of both ways decide, `chains` and `one` in seconds (0: not known).  A40, ms, chains and
+/// one operator: 256^2, 8 coils, 6 segments 3.99 and 0.93, 2 segments with a basis of 4 2.99
+/// and 1.20; 128^3, 4 coils, 6 segments 61.3 and 27.3.  Above it, 4 segments with a basis of
+/// 4 at 256^2 16.4 and 14.2, 6 with one of 5 at 192^2 11.1 and 14.3.
 inline bool segments_stacked(int64_t segments, int64_t samples, int64_t voxels, int64_t axes,
-                             int64_t budget, bool card) {
+                             int64_t budget, bool card, double chains, double one) {
   const int64_t function = 4 * segments * segments * (voxels << axes);
   if (function > budget / 8)
     return false;
+  if (card && one > 0)
+    return one < chains;
   if (!card)
     return double(samples) >= 0.1 * segments * voxels;
   const double upsampled = std::pow(1.25, axes) * voxels, doubled = double(voxels << axes);

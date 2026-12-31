@@ -63,7 +63,13 @@ def library(name: str, out: pathlib.Path, *flags: str) -> ctypes.CDLL:
     file = RUNTIME / "cuda" / (name if "." in name else f"{name}.cu")
     text = file.read_text()
     # They launch too, or say what the threads of a block share.
-    headers = "levels.cuh", "lines/turned.cuh", "lines/spokes.cuh", "matrices.h"
+    headers = (
+        "levels.cuh",
+        "swept.cuh",
+        "lines/turned.cuh",
+        "lines/spokes.cuh",
+        "matrices.h",
+    )
     for shared in headers:
         header = (RUNTIME / "cuda" / shared).read_text()
         text = text.replace(f'#include "{shared}"', header, 1)
@@ -252,6 +258,7 @@ def for_processor(out: pathlib.Path, *names: str) -> ctypes.CDLL:
 
     lines, built = RUNTIME / "cuda" / "lines", out / "lines_cpu.so"
     how = "-O2 -std=c++17 -fPIC -w -fopenmp-simd -DMRLANG_LINES_LIBRARY".split()
+    how.append("-D_USE_MATH_DEFINES")  # M_PI, which MinGW's C++17 leaves out
     objects = []
     for name in ("support", *names):
         objects.append(out / f"{name}.o")

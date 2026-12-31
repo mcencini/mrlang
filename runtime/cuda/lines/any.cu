@@ -3,7 +3,10 @@
 #include "pair.cuh"
 #include "expand.cuh"
 #include "finished.cuh"
+#include "registers.cuh"
+#include "../../common/cut.h"
 
+#include <atomic>
 #include <map>
 #include <memory>
 #include <new>
@@ -228,8 +231,9 @@ static void put_on(const Listed& f, unsigned image, unsigned a, unsigned b, unsi
 		times<ADDS>(v, f.w + (ptrdiff_t)image * f.step + (size_t)compose::bytes_of(f.kind) * f.at(a, b, c), f.s2, f.kind, to, n, h);
 }
 
-/* The weights of a list over a run of a row, on the way from `v` to `to`, which may be `v`. */
-static void weigh(const List& l, unsigned image, unsigned a, unsigned b, unsigned c, const cplx* v, cplx* to, size_t n)
+/* The weights of a list and a number `h` over a run of a row, on the way from `v` to `to`,
+ * which may be `v`. */
+static void weigh(const List& l, unsigned image, unsigned a, unsigned b, unsigned c, const cplx* v, cplx* to, size_t n, float h = 1.f)
 {
 	const Listed* const all[] = { &l.f0, &l.f1, &l.f2, &l.f3 };
 
@@ -240,8 +244,21 @@ static void weigh(const List& l, unsigned image, unsigned a, unsigned b, unsigne
 		if (compose::AS_IT_IS == f.kind)
 			continue;
 
-		put_on<false>(f, image, a, b, c, v, to, n);
+		put_on<false>(f, image, a, b, c, v, to, n, h);
 		v = to;
+		h = 1.f;
+	}
+
+	if (1.f != h) {
+
+		const float* const from = reinterpret_cast<const float*>(v);
+		float* const y = reinterpret_cast<float*>(to);
+
+		MRLANG_LANES
+		for (size_t i = 0; i < 2 * n; i++)
+			y[i] = from[i] * h;
+
+		return;
 	}
 
 	if (v != to)
@@ -284,9 +301,9 @@ struct Kept {
 };
 
 template <int AX>
-static Kept kept(const Side& s, unsigned d1, unsigned d2, size_t g, size_t n)
+static Kept kept(const Side& s, unsigned a, unsigned b, unsigned c, size_t n)
 {
-	Kept k = { (unsigned)(g / d2 / d1), (unsigned)(g / d2 % d1), (unsigned)(g % d2), 0, n };
+	Kept k = { a, b, c, 0, n };
 
 	if (2 != AX) {
 
@@ -313,7 +330,19 @@ static void rowed_sum(const Rowed& row, const cplx* from, cplx* to, size_t n);
 template <int AX>
 void AnyLine<AX>::load_many(size_t g, size_t n, cplx* v) const
 {
-	const Kept k = kept<AX>(in, d1, d2, g, n);
+	load_at((unsigned)(g / d2 / d1), (unsigned)(g / d2 % d1), (unsigned)(g % d2), n, v, 1.f);
+}
+
+template <int AX>
+void AnyLine<AX>::store_many(size_t g, size_t n, const cplx* v) const
+{
+	store_at((unsigned)(g / d2 / d1), (unsigned)(g / d2 % d1), (unsigned)(g % d2), n, v, 1.f);
+}
+
+template <int AX>
+void AnyLine<AX>::load_at(unsigned a, unsigned b, unsigned c, size_t n, cplx* v, float h) const
+{
+	const Kept k = kept<AX>(in, a, b, c, n);
 
 	if (k.n != n)
 		memset((void*)v, 0, sizeof(cplx) * n);
@@ -329,13 +358,14 @@ void AnyLine<AX>::load_many(size_t g, size_t n, cplx* v) const
 		from = v + k.before;
 	}
 
-	weigh(in.w, 0, k.a, k.b, k.c, from, v + k.before, k.n);
+	weigh(in.w, 0, k.a, k.b, k.c, from, v + k.before, k.n, h);
 }
 
 template <int AX>
-void AnyLine<AX>::store_many(size_t g, size_t n, const cplx* v) const
+void AnyLine<AX>::store_at(unsigned a, unsigned b, unsigned c, size_t n, const cplx* v, float h) const
 {
-	const Kept k = kept<AX>(out, d1, d2, g, n);
+	const cplx scale = cscale(this->scale, h);
+	const Kept k = kept<AX>(out, a, b, c, n);
 	cplx t[MRLANG_LINES_RUN];
 
 	if (0 != out.row.many) {
@@ -534,6 +564,88 @@ static void row_times(const Table& m, unsigned i, unsigned count, size_t k, cons
 	}
 }
 
+#ifdef MRLANG_SHUFFLES
+/* C images `S` apart times the Hermitian matrices of which one triangle is kept, `row` bytes from
+ * an entry to the next: all rows in one trip.  Each image is read once and not C times, and an
+ * entry once for the two places it has.  1.5 to 2 times as fast as a row at a time for 2 to 8. */
+template <bool ADDS, size_t... C>
+static size_t square_times(const char* m, ptrdiff_t row, bool conj, const cplx* v, size_t S, cplx* to, size_t D, size_t n, std::index_sequence<C...> of)
+{
+	constexpr size_t W = Turned::W;
+	constexpr std::make_index_sequence<W> lanes{};
+	const Register::all signs = Turned::signs(lanes) * (conj ? -1.f : 1.f);
+	size_t i = 0;
+
+	for (; i + W / 2 <= n; i += W / 2) {
+
+		const Register::all x[] = { Register::of((const float*)(v + C * S + i))... };
+		const Register::all turned[] = { Turned::swap(x[C], lanes)... };
+		Register::all re[] = { (void(C), Register::all{})... }, im[] = { (void(C), Register::all{})... };
+
+		const auto entry = [&](auto lo, auto hi) __attribute__((always_inline)) {
+
+			constexpr size_t L = decltype(lo)::value, H = decltype(hi)::value;
+
+			if constexpr (L <= H) {
+
+				const Register::all e = Register::of((const float*)(m + (ptrdiff_t)(L + H * (H + 1) / 2) * row) + 2 * i);
+				const Register::all a = Turned::real(e, lanes), b = Turned::imag(e, lanes);
+
+				re[L] += a * x[H];
+				im[L] += b * turned[H];
+
+				if constexpr (L < H) {
+
+					re[H] += a * x[L];
+					im[H] -= b * turned[L];
+				}
+			}
+		};
+		const auto column = [&](auto hi) __attribute__((always_inline)) { (entry(std::integral_constant<size_t, C>{}, hi), ...); };
+		const auto store = [&](size_t c) __attribute__((always_inline)) {
+
+			float* const y = (float*)(to + c * D + i);
+			const Register::all sum = re[c] + im[c] * signs;
+
+			Register::to(y, ADDS ? Register::of(y) + sum : sum);
+		};
+
+		(column(std::integral_constant<size_t, C>{}), ...);
+		(store(C), ...);
+	}
+
+	(void)of;
+	return i;
+}
+#endif
+
+/* All rows of the matrices of a run of places times the images, `S` apart, into `to`, `D` apart.  */
+static void rows_times(const Table& m, unsigned rows, unsigned count, size_t k, const cplx* v, size_t S, cplx* to, size_t D, size_t n)
+{
+	size_t done = 0;
+
+#ifdef MRLANG_SHUFFLES
+	if ((Table::NOWHERE != k) && (0 != m.packed) && (rows == count) && (1 == m.along()) && (compose::COMPLEX == m.kind / 2 * 2)) {
+
+		const char* const from = m.p + (ptrdiff_t)k * (ptrdiff_t)compose::bytes_of(m.kind);
+		const auto all = [&](auto of) { return square_times<false>(from, m.row, 0 != m.kind % 2, v, S, to, D, n, of); };
+
+		switch (count) {
+		case 2: done = all(std::make_index_sequence<2>{}); break;
+		case 3: done = all(std::make_index_sequence<3>{}); break;
+		case 4: done = all(std::make_index_sequence<4>{}); break;
+		case 5: done = all(std::make_index_sequence<5>{}); break;
+		case 6: done = all(std::make_index_sequence<6>{}); break;
+		case 7: done = all(std::make_index_sequence<7>{}); break;
+		case 8: done = all(std::make_index_sequence<8>{}); break;
+		default: break;
+		}
+	}
+#endif
+	for (unsigned i = 0; (done < n) && (i < rows); i++)
+		row_times(m, i, count, (Table::NOWHERE == k) ? k : k + done, v + done, S, to + i * D + done, n - done);
+}
+
 /* The images of a row, that times each, as one. */
 static void rowed_sum(const Rowed& row, const cplx* from, cplx* to, size_t n)
 {
@@ -616,8 +728,7 @@ void AcrossOf<Table>::run(const cplx* from, size_t F, cplx* room, size_t S, cplx
 
 			some = together(there, k, a, b, (unsigned)(c + from), n - from);
 
-			for (unsigned i = 0; i < rows; i++)
-				row_times(there, i, count, k, v + from, S, made + i * MRLANG_LINES_RUN + from, some);
+			rows_times(there, rows, count, k, v + from, S, made + from, MRLANG_LINES_RUN, some);
 		}
 
 	} else {
@@ -1305,7 +1416,7 @@ struct Beside {
 
 	unsigned items, coils;
 	bool one = false;	/* image that all items load */
-	unsigned each = 0;	/* `Twice` */
+	unsigned sets = 1;	/* `Twice` */
 };
 
 template <class Op>
@@ -1313,7 +1424,7 @@ static Many<Op> many(const Op& a, const Op& b, Beside n)
 {
 	Many<Op> all(a, b, n.items, n.coils);
 
-	all.share = n.one ? ((0 != n.each) ? n.each : n.items) : 1;
+	all.one = n.one;
 	return all;
 }
 
@@ -1924,6 +2035,8 @@ struct Any {
 	std::vector<compose::Planes> planes;	/* for a card, which may take them a plane at a time */
 	std::vector<double> numbers;	/* of the weights that follow from their place, of the next run */
 	std::vector<const char*> given;	/* and the arrays of those that are told with it */
+	std::vector<compose::Cut::Move> moves;	/* whose places they are (`mrlang_lines_any_at`) */
+	std::vector<std::vector<char>> packs;	/* and what is packed for them */
 	bool spends = false;	/* whether that run may write over its input */
 
 	/* Where each image lies that is read, written and kept between the passes, if they do not
@@ -2191,6 +2304,20 @@ struct Any {
 		return ((op->matrices < 1) || told(given, &op->there.p)) && ((op->matrices < 2) || told(given, &op->back.p));
 	}
 
+	/* Zeros in the images that a launch of `items` begins: that of the first unless it adds to
+	 * it, those of the others, `out.image` further each, unless they add.  A launch may end one
+	 * image and begin the next. */
+	static void begun(AnyZero op, const size_t* n, bool first, bool others, size_t items)
+	{
+		const size_t more = ((0 == op.out.image) || others) ? 0 : items - 1;
+
+		if (first)
+			op.out.p += op.out.image;
+
+		if (const size_t all = more + (first ? 0 : 1))
+			zero(op, n, all);
+	}
+
 #ifndef MRLANG_LINES_LIBRARY
 	/* Zeros where the samples of a table that lie at none of its places go, before its other ones
 	 * are written; `next` of the items after the first. */
@@ -2212,8 +2339,7 @@ struct Any {
 		/* All in one launch: they are small where there are many. */
 		op.out.image = (size_t)(next.p - first.p);
 
-		if (0 == first.adds)
-			zero(op, places, ((next.p == first.p) || (0 != next.adds)) ? 1 : items);
+		begun(op, places, 0 != first.adds, 0 != next.adds, items);
 	}
 
 	/* `fills`: who stores by it writes the zeros of `unreached` too, where nothing is added. */
@@ -2312,8 +2438,7 @@ struct Any {
 				op.out.p += f.out.at((0 == t.begin) ? (unsigned)strip.lo[0] : 0, (1 == t.begin) ? (unsigned)strip.lo[1] : 0,
 						(2 == t.begin) ? (unsigned)strip.lo[2] : 0);
 
-			if (!f.summed(0))
-				zero(op, n, ((0 == f.out.image) || f.summed(1)) ? 1 : items);
+			begun(op, n, f.summed(0), f.summed(1), items);
 		}
 
 #ifdef MRLANG_LINES_LIBRARY
@@ -2608,21 +2733,23 @@ struct Any {
 		if (!sides(more.passes[which + (twice ? second : 0)], more, src, dst, adds, work + further, strip, far))
 			return false;
 
-		/* Items that load one image follow each other. */
-		if (twice && !one) {
+		/* Each writes an image of its own, or part of one (`Twice::sets`).  Those that load one image follow each other. */
+		const bool apart = twice && !one;
+
+		if (apart) {
 
 			const bool shared = !beside.one && (side[0].p == far[0].p);
-			unsigned inner = (unsigned)group.times;
+			unsigned inner = (unsigned)group.times, outer = (unsigned)group.items;
 
 			if (beside.one) {
 
 				swapped = true;
 				std::swap(other[0], far[0]);
 				std::swap(other[1], far[1]);
-				inner = (unsigned)group.items;
+				std::swap(inner, outer);
 			}
 
-			beside = { (unsigned)(group.items * group.times), 1u, beside.one || shared, inner };
+			beside = { inner, 1u, beside.one || shared, outer };
 		}
 #endif
 
@@ -2689,8 +2816,8 @@ struct Any {
 				const int64_t behind = ((group.items > 1) && !inside) ? held : 0;
 				const auto item = [&](const Side* ends) { return of(ends, next, after, behind); };
 				const auto time = [&](const Side* ends) { return of(ends, more.passes[which + (twice ? second : 0)], more, further); };
-				const Twice<Op> ops(many(of(side, p, part, 0), swapped ? time(other) : item(other), (twice && (0 == beside.each)) ? Beside{ (unsigned)group.times, (unsigned)group.items } : beside),
-					swapped ? item(far) : time(far), twice, beside.each);
+				const Twice<Op> ops(many(of(side, p, part, 0), swapped ? time(other) : item(other), (twice && !apart) ? Beside{ (unsigned)group.times, (unsigned)group.items } : beside),
+					swapped ? item(far) : time(far), twice, beside.sets);
 
 				return by_length(l, [&](auto l) { return launch_finished(m, l, ops, s, rows, p.forward, answer); });
 			};
@@ -2725,7 +2852,7 @@ struct Any {
 					line_of(then) = decltype(op){ other[0], other[1], d1, d2, scale, 0 };
 					line_of(there) = decltype(op){ far[0], far[1], d1, d2, scale, 0 };
 
-					const Twice<decltype(one)> ops(many(one, then, (twice && (0 == beside.each)) ? Beside{ (unsigned)group.times, (unsigned)group.items } : beside), there, twice, beside.each);
+					const Twice<decltype(one)> ops(many(one, then, (twice && !apart) ? Beside{ (unsigned)group.times, (unsigned)group.items } : beside), there, twice, beside.sets);
 
 					/* What the coils of a block do one after the other: all to one image, or each to its own. */
 					const bool sums = (ops.coils > 1) && (other[1].p == side[1].p) && (0 != other[1].adds) && (0 == side[1].row.many)
@@ -3592,6 +3719,12 @@ struct Any {
 				return (c.axes != axes) && (c.array == p.load.array) && (c.image == p.load.image) && (0 == p.load.row.many);
 			});
 
+			/* What one leaves between its axes is not stored: so nothing else may add to it, as
+			 * the other terms of a sum do where the first of them goes on, or write over it. */
+			for (auto c = out->begin(); out->end() != c; ++c)
+				if ((c != on) && (c->axes != axes) && holds_image(p.store, c->array, c->image))
+					return 0;
+
 			if (out->end() == on) {
 
 				/* What another one of these makes is read only once that is done. */
@@ -3957,37 +4090,64 @@ struct Any {
 		return !turns.stop;
 	}
 
-	/* All that goes along `axes` with nothing else between it, by one call of the library for
-	 * each direction: transforms there, weights or a matrix across the images beside a transform
-	 * along the last axis and its adjoint, and those back; or transforms one way only.  Over a
-	 * plane that a core's cache holds, or over a small volume; no line is gathered, and the
-	 * library takes both axes of 128^2 in the time of one (oneMKL, 92 against 40 GFlop/s of a
-	 * core) and a volume of 48 x 96 x 96 in that of its first axis (0.56 ms).  A
-	 * volume lies in what there is for the arrays between its passes.  `asked`: nothing is done, and these are the
-	 * images it would store, in that order; `turns`: others add to them too (`in_boxes`).  The
-	 * answer: how many passes that were, 0: others.  Several images that go one way only are
-	 * taken one after the other (`only`), once each of them is known to go so (`dry`). */
-	size_t at_once(int axes, size_t which, size_t to, int64_t part_of, const cplx* src, cplx* dst, bool adds, cplx* work, const compose::Strip& strip, std::vector<int64_t>* asked = nullptr, Turns* turns = nullptr, int64_t only = -1, bool dry = false) const
+	/* Which passes `at_once` takes in one call: it follows from the plan alone.  Each coil of
+	 * each place asks for it, and working it out took a tenth of the time of 24 planes of 64^2:
+	 * what was found is kept (`joined`). */
+	struct Joined {
+
+		int axes;
+		size_t which, to;
+		int64_t only;
+		bool good;
+		std::vector<Chain> there, back;
+		const compose::Pass* inner;
+		size_t end, images;
+	};
+
+	struct Known {
+
+		std::atomic<const Joined*> found{ nullptr };
+
+		~Known() { delete found.load(); }
+	};
+
+	std::vector<std::vector<Known>> known;	/* for each pass of each part, once nothing changes the plan */
+
+	/* What is kept, or `now` where it is another question than the first one asked there. */
+	const Joined* joined(int axes, size_t which, size_t to, size_t part, int64_t only, std::unique_ptr<const Joined>* now) const
 	{
-		const compose::Part& part = plan.parts[(size_t)part_of];
-		static cplx nowhere;	/* what is only asked has no arrays */
+		const size_t at = which + (size_t)std::max(only, (int64_t)0);
+		Known* const slot = ((part < known.size()) && (at < known[part].size())) ? const_cast<Known*>(&known[part][at]) : nullptr;
+		const Joined* kept = (nullptr != slot) ? slot->found.load(std::memory_order_acquire) : nullptr;
 
-		if (nullptr != asked) {
+		if ((nullptr != kept) && (axes == kept->axes) && (to == kept->to) && (only == kept->only) && (which == kept->which))
+			return kept;
 
-			src = &nowhere;
-			dst = work = &nowhere;
+		std::unique_ptr<Joined> made(new Joined{ axes, which, to, only, false, {}, {}, nullptr, 0, 1 });
+
+		made->good = join(plan.parts[part], axes, which, to, only, made.get());
+
+		if (!made->good) {	/* nobody reads them */
+
+			made->there = std::vector<Chain>();
+			made->back = std::vector<Chain>();
 		}
 
-		Expanding::mine().begin(nullptr != asked);
+		if ((nullptr != slot) && (nullptr == kept) && slot->found.compare_exchange_strong(kept, made.get(), std::memory_order_acq_rel))
+			return made.release();
 
+		*now = std::move(made);
+		return now->get();
+	}
+
+	static bool join(const compose::Part& part, int axes, size_t which, size_t to, int64_t only, Joined* made)
+	{
 		const auto is = [&](size_t k, compose::Pass::Kind kind) { return (k < to) && (kind == part.passes[k].kind); };
-		std::vector<Chain> there, back;
-		size_t end = which, C = 1;
-		const compose::Pass* inner = nullptr;
+		std::vector<Chain> &there = made->there, &back = made->back;
+		size_t &end = made->end, &C = made->images;
+		const compose::Pass*& inner = made->inner;
 
-		for (int d = 0; d < 3; d++)
-			if ((0 != (axes >> d & 1)) && strip.has(d))
-				return 0;
+		end = which;
 
 		while (is(end, compose::Pass::LINE) && part.passes[end].forward && (2 != part.passes[end].axis))
 			end++;
@@ -4000,20 +4160,20 @@ struct Any {
 			const int axis = is(end, compose::Pass::INNER) ? 2 : inner->axis;
 
 			if ((0 == (axes >> axis & 1)) || (inner->load.table.many > 0) || (inner->store.table.many > 0))
-				return 0;
+				return false;
 
 			/* A pair of images whose matrix is made on the way is a pass of its own kind. */
 			if (((compose::Pass::ROUND == inner->kind) && !inner->matrices.empty()) || (0 != inner->load.row.many) || (0 != inner->store.row.many))
-				return 0;
+				return false;
 
 			if (((1 == inner->matrices.size()) && ((size_t)inner->rows != C)) || (!inner->matrices.empty() && (nullptr != inner->matrices[0].blend.data)))
-				return 0;
+				return false;
 
 			if ((end - which != chains(part, which, end, axes & ~(1 << axis), false, &there)) || (0 == (end = chains(part, which + (end - which) + 1, std::min(to, 2 * end - which + 1), axes & ~(1 << axis), false, &back))))
-				return 0;
+				return false;
 
 			if ((there.size() != C) || (back.size() != C) || part.passes[back[0].first].forward)
-				return 0;
+				return false;
 
 			end = (size_t)(inner - part.passes.data()) + 1 + end;
 
@@ -4030,14 +4190,14 @@ struct Any {
 
 				if ((one.store.array < 0) || (one.store.array != inner->load.array) || (one.store.image != inner->load.image + j * inner->load.step) || one.store.adds || (0 != one.store.row.many)
 						|| !one.store.weights.empty() || (one.out != inner->in) || (inner->in[(size_t)axis] != inner->length))
-					return 0;
+					return false;
 
 				if ((two.load.array != inner->store.array) || (two.load.image != inner->store.image + j * inner->store.step) || inner->store.adds || (0 != two.load.row.many)
 						|| !two.load.weights.empty() || (two.in != inner->out) || (inner->in != inner->out))
-					return 0;
+					return false;
 
 				if ((inner->load.array != inner->store.array) || (inner->load.image != inner->store.image) || (inner->load.step != inner->store.step))
-					return 0;
+					return false;
 			}
 
 		} else {
@@ -4051,7 +4211,7 @@ struct Any {
 			}
 
 			if ((0 == n) || (n < 2 * there.size()))	/* the library gains with two axes and more */
-				return 0;
+				return false;
 
 			end = which + n;
 
@@ -4081,7 +4241,7 @@ struct Any {
 
 					return holds_image(at, p.load.array, image) && !at.adds;
 				}))
-					return 0;
+					return false;
 			}
 		}
 
@@ -4097,8 +4257,48 @@ struct Any {
 				const compose::Array &x = part.arrays[(size_t)from], &y = part.arrays[(size_t)onto];
 
 				if ((x.offset < y.offset + y.size()) && (y.offset < x.offset + x.size()))
-					return 0;
+					return false;
 			}
+
+		return true;
+	}
+
+	/* All that goes along `axes` with nothing else between it, by one call of the library for
+	 * each direction: transforms there, weights or a matrix across the images beside a transform
+	 * along the last axis and its adjoint, and those back; or transforms one way only.  Over a
+	 * plane that a core's cache holds, or over a small volume; no line is gathered, and the
+	 * library takes both axes of 128^2 in the time of one (oneMKL, 92 against 40 GFlop/s of a
+	 * core) and a volume of 48 x 96 x 96 in that of its first axis (0.56 ms).  A
+	 * volume lies in what there is for the arrays between its passes.  `asked`: nothing is done, and these are the
+	 * images it would store, in that order; `turns`: others add to them too (`in_boxes`).  The
+	 * answer: how many passes that were, 0: others.  Several images that go one way only are
+	 * taken one after the other (`only`), once each of them is known to go so (`dry`). */
+	size_t at_once(int axes, size_t which, size_t to, int64_t part_of, const cplx* src, cplx* dst, bool adds, cplx* work, const compose::Strip& strip, std::vector<int64_t>* asked = nullptr, Turns* turns = nullptr, int64_t only = -1, bool dry = false) const
+	{
+		const compose::Part& part = plan.parts[(size_t)part_of];
+		static cplx nowhere;	/* what is only asked has no arrays */
+
+		if (nullptr != asked) {
+
+			src = &nowhere;
+			dst = work = &nowhere;
+		}
+
+		Expanding::mine().begin(nullptr != asked);
+
+		for (int d = 0; d < 3; d++)
+			if ((0 != (axes >> d & 1)) && strip.has(d))
+				return 0;
+
+		std::unique_ptr<const Joined> now;
+		const Joined* const joined = this->joined(axes, which, to, (size_t)part_of, only, &now);
+
+		if (!joined->good)
+			return 0;
+
+		const std::vector<Chain> &there = joined->there, &back = joined->back;
+		const size_t end = joined->end, C = joined->images;
+		const compose::Pass* const inner = joined->inner;
 
 		if ((nullptr == inner) && (there.size() > 1)) {
 
@@ -4123,7 +4323,8 @@ struct Any {
 		const auto ends = [&](const Chain& chain, bool load, std::vector<End>* all) {
 
 			const compose::Pass& own = part.passes[load ? chain.first : chain.last];
-			const compose::Pass p = strip.any() ? compose::cut(own, strip) : own;
+			const compose::Pass some = strip.any() ? compose::cut(own, strip) : compose::Pass{};
+			const compose::Pass& p = strip.any() ? some : own;	/* a copy of it takes as long as a row */
 			End e = {};
 			Side side[2];
 
@@ -4170,7 +4371,8 @@ struct Any {
 			if (!ends(there[c], true, &first) || !ends(back[c], false, &last))
 				return 0;
 
-		const compose::Pass mid = (nullptr == inner) ? compose::Pass{} : strip.any() ? compose::cut(*inner, strip) : *inner;
+		const compose::Pass some = ((nullptr != inner) && strip.any()) ? compose::cut(*inner, strip) : compose::Pass{};
+		const compose::Pass& mid = ((nullptr != inner) && !strip.any()) ? *inner : some;
 		Across op{};
 		unsigned half = 0;
 
@@ -4332,10 +4534,14 @@ struct Any {
 				mrlang_cpu_fft_strided_f32(plane, 2, size, apart, 3, 0, 1., 1);
 			}
 		};
-		/* A row of the box, its signs in turn. */
-		const auto sign = [](const End& e, cplx* row, size_t a, size_t b, float scale = 1.f) {
+		const auto sign_of = [](const End& e, size_t a, size_t b) {
 
-			const float even = ((e.sign[0] && (0 != (a & 1))) != (e.sign[1] && (0 != (b & 1)))) ? -scale : scale;
+			return ((e.sign[0] && (0 != (a & 1))) != (e.sign[1] && (0 != (b & 1)))) ? -1.f : 1.f;
+		};
+		/* A row of the box, its signs in turn. */
+		const auto sign = [&](const End& e, cplx* row, size_t a, size_t b, float scale = 1.f) {
+
+			const float even = scale * sign_of(e, a, b);
 			const size_t n = (size_t)e.n[2];
 
 			if (e.sign[2]) {
@@ -4376,9 +4582,10 @@ struct Any {
 					const End& e = first[c];
 					const size_t lo = (size_t)e.at[2], n = (size_t)e.n[2];
 
-					for (size_t r = 0; r < rows; r++) {
+					/* Rows are counted, not divided: for one of 64 that took as long as its weights. */
+					for (size_t r = 0, a = 0, b = 0; r < rows; r++, b = (b + 1 == (size_t)P[1]) ? 0 : b + 1, a += (0 == b)) {
 
-						const size_t a = r / (size_t)P[1], b = r % (size_t)P[1], i = a - (size_t)e.at[0], j = b - (size_t)e.at[1];
+						const size_t i = a - (size_t)e.at[0], j = b - (size_t)e.at[1];
 						cplx* const row = turns_over ? some + (b % ROWS) * P2 : room + c * S + r * R;
 
 						if ((i >= (size_t)e.n[0]) || (j >= (size_t)e.n[1])) {
@@ -4392,8 +4599,12 @@ struct Any {
 						} else {
 
 							memset((void*)row, 0, sizeof(cplx) * lo);
-							e.line.load_many((((whole ? 0 : z) + i) * (size_t)e.n[1] + j) * n, n, row + lo);
-							sign(e, row + lo, a, b);
+							/* One sign for all of a row goes with the weights. */
+							e.line.load_at((unsigned)((whole ? 0 : z) + i), (unsigned)j, 0, n, row + lo, e.sign[2] ? 1.f : sign_of(e, a, b));
+
+							if (e.sign[2])
+								sign(e, row + lo, a, b);
+
 							memset((void*)(row + lo + n), 0, sizeof(cplx) * (P2 - lo - n));
 						}
 
@@ -4439,7 +4650,7 @@ struct Any {
 							transform(room + c * S, false);
 					}
 
-					const size_t from = whole ? 0 : z * (size_t)e.n[1], many = (size_t)(e.n[0] * e.n[1]);
+					const size_t many = (size_t)(e.n[0] * e.n[1]);
 					MyTurn turn;
 
 					if (nullptr != turns) {
@@ -4451,10 +4662,9 @@ struct Any {
 						line.out.adds = adds || (mine.rank > 0);
 					}
 
-					for (size_t r = 0; r < many; r++) {
+					for (size_t r = 0, plane = 0, of = 0; r < many; r++, of = (of + 1 == (size_t)e.n[1]) ? 0 : of + 1, plane += (0 == of)) {
 
-						const size_t a = r / (size_t)e.n[1] + (size_t)e.at[0], b = r % (size_t)e.n[1] + (size_t)e.at[1];
-						const size_t of = r % (size_t)e.n[1], in = of % ROWS;
+						const size_t a = plane + (size_t)e.at[0], b = of + (size_t)e.at[1], in = of % ROWS;
 						cplx* const row = (turns_over ? some + in * P2 : room + c * S + (a * (size_t)P[1] + b) * R) + lo;
 
 						if (turns_over && (0 == in))
@@ -4469,8 +4679,10 @@ struct Any {
 
 						} else {
 
-							sign(e, row, a, b);
-							line.store_many((from + r) * n, n, row);
+							if (e.sign[2])
+								sign(e, row, a, b);
+
+							line.store_at((unsigned)((whole ? 0 : z) + plane), (unsigned)of, 0, n, row, e.sign[2] ? 1.f : sign_of(e, a, b));
 						}
 
 						if ((nullptr != turns) && ((0 == (of + 1) % MRLANG_LINES_GROUP) || (of + 1 == (size_t)e.n[1])))
@@ -4880,9 +5092,31 @@ struct Any {
 		return ran(ok);
 	}
 
+	/* While the ways are looked for, the arrays that a run tells are somewhere: none is read then,
+	 * and a way that asks for them would be taken for one that there is not. */
+	struct Somewhere {
+
+		Any& a;
+
+		explicit Somewhere(Any& a): a(a)
+		{
+			static const char there[64] = {};
+			int64_t many = 0;
+
+			for (const compose::Factor& f : a.factors)
+				many = std::max(many, compose::told_as(f.data));
+
+			a.given.assign((size_t)many, there);
+		}
+
+		~Somewhere() { a.given.clear(); }
+	};
+
 	/* What its passes need beside them, for one way or for the rules.  Null, or why it has none. */
 	const char* settle(Way asked, int64_t count = 0)
 	{
+		const Somewhere here(*this);
+
 		way = asked;
 		sized = count;
 
@@ -4919,6 +5153,10 @@ struct Any {
 			folds_in_turn();
 
 		own = this->together();
+		known = std::vector<std::vector<Known>>(plan.parts.size());
+
+		for (size_t k = 0; k < known.size(); k++)
+			known[k] = std::vector<Known>(plan.parts[k].passes.size());
 
 		switch (way) {
 		case RULES: case PASSES: return nullptr;
@@ -5125,7 +5363,7 @@ static compose::Limits limits_of(void)
 {
 	compose::Limits all = { MRLANG_ANY_MOST, MRLANG_LISTED, takes_length, takes_group, cut, !MRLANG_ANY_TABLES, !MRLANG_ANY_TABLES, MRLANG_ANY_TABLES, MRLANG_ANY_TABLES, true };
 
-	all.groups = all.listed = all.halves = MRLANG_ANY_TABLES;
+	all.groups = all.listed = all.halves = all.orders = MRLANG_ANY_TABLES;
 	return all;
 }
 
@@ -5367,6 +5605,31 @@ extern "C" int mrlang_lines_any_call(const void* src, const void*, int64_t any, 
 
 #define MRLANG_ANY_MOVES 6
 
+/* The passes of one of the places along the first axis of the image, for `mrlang_lines_any_places`
+ * (runtime/common/cut.h), or null: `why` there are none.  `data`: the arrays of the first place that
+ * are told with the run, null for the one that is gathered, `steps`: bytes to those of the next,
+ * `count` of them. */
+extern "C" void* mrlang_lines_any_cut(const void* any, const char* gathered, const char* dropped,
+		const char** data, int64_t* steps, int64_t* count, int64_t* found, const char** why)
+{
+	const compose::Cut c = compose::cut(static_cast<const Any*>(any)->factors, 0, 1, gathered, dropped);
+
+	*why = c.why ? c.why : c.moves.size() > MRLANG_ANY_MOVES ? "too many arrays" : nullptr;
+
+	if (*why)
+		return nullptr;
+
+	*count = (int64_t)c.moves.size();
+
+	for (size_t k = 0; k < c.moves.size(); k++) {
+
+		data[k] = c.moves[k].data;
+		steps[k] = c.moves[k].step;
+	}
+
+	return mrlang_lines_any(c.factors.data(), (int64_t)c.factors.size(), found, why);
+}
+
 /* The same for a product in which every place along the first axis of the image is a problem of its
  * own: the passes of all `places`, and those of one, whose arrays `w` are told with the run.  One
  * that is null was gathered for this place: `gathered`, which begins like a memref. */
@@ -5391,6 +5654,13 @@ extern "C" int mrlang_lines_any_places(const void* src, const void*, void* dst, 
 
 	return bad;
 }
+#else
+/* The same on a card, where the loop of a solver starts it as it starts a line kernel (`LINES`,
+ * runtime/solvers.h), with what it asks of the last store (`Ends`). */
+extern "C" int mrlang_lines_any_step(const void* src, const void*, int64_t any, void* dst, void*)
+{
+	return queried() ? ABLE : mrlang_lines_any_run((const void*)any, src, dst, 0);
+}
 #endif
 
 /* For the runs from now on: the numbers of `Factor::RAMP`, three a row, the arrays that were
@@ -5402,6 +5672,61 @@ extern "C" void mrlang_lines_any_given(void* any, const double* numbers, int64_t
 	a.numbers.assign(numbers, numbers + 3 * rows);
 	a.given.assign((const char* const*)arrays, (const char* const*)arrays + count);
 	a.spends = 0 != spends;
+}
+
+/* From now on the passes of `mrlang_lines_any_few` are those of the places from `first` on. */
+extern "C" int mrlang_lines_any_at(void* any, int64_t first)
+{
+	Any& a = *static_cast<Any*>(any);
+
+	a.given.resize(a.moves.size());
+	a.packs.resize(a.moves.size());
+
+	for (size_t k = 0; k < a.moves.size(); k++) {
+
+		const compose::Cut::Move& m = a.moves[k];
+
+		a.given[k] = m.data + first * m.step;
+#ifdef MRLANG_LINES_LIBRARY
+		if (0 == m.entry)
+			continue;
+
+		a.packs[k].resize((size_t)m.bytes());
+		a.given[k] = a.packs[k].data();
+
+		over_threads((size_t)m.rows(), [&](size_t begin, size_t end) {
+
+			m.pack(first, a.packs[k].data(), (int64_t)begin, (int64_t)end);
+		});
+#endif
+	}
+
+	return 0;
+}
+
+/* The passes of `size` neighbours along `axis` of the image, where no factor looks from one place
+ * to another (runtime/common/cut.h), or null: `why` there are none.  They are the first ones until
+ * `mrlang_lines_any_at` says which: their weights are read where they lie. */
+extern "C" void* mrlang_lines_any_few(const void* any, int64_t axis, int64_t size, int64_t* found, const char** why)
+{
+#ifdef MRLANG_LINES_LIBRARY
+	const bool packed = true;	/* a line of the cache has several places, and memory is far */
+#else
+	const bool packed = false;
+#endif
+	const compose::Cut c = compose::cut(static_cast<const Any*>(any)->factors, axis, size, nullptr, nullptr, packed);
+
+	*why = c.why;
+
+	void* const few = c.why ? nullptr : mrlang_lines_any(c.factors.data(), (int64_t)c.factors.size(), found, why);
+
+	if (few) {
+
+		static_cast<Any*>(few)->moves = c.moves;
+		mrlang_lines_any_at(few, 0);
+	}
+
+	return few;
 }
 
 /* How many images `any` reads and writes, and whether each may lie at an address of its own

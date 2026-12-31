@@ -257,3 +257,9 @@ def test_nested_jacobian_and_depth_limit(compiler):
     grad = torch.func.grad(lambda a: apply(a, w).sin().sum())
     with pytest.raises(NotImplementedError, match="combined"):
         directional(directional(grad))(x)
+
+    def curvature(a):
+        return directional(directional(lambda z: apply(z, w).sin().sum()))(a)
+
+    with pytest.raises(NotImplementedError, match="one reverse"):
+        torch.func.grad(lambda a: torch.func.grad(curvature)(a).sum())(x)

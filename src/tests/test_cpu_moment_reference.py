@@ -1,0 +1,235 @@
+"""Finite moment, partition and solver witnesses. No stochastic sampling.  The moments
+are checked on a card too, where there is one, under the same bounds."""
+
+import math
+
+import mrlang as mr
+import pytest
+import torch
+from mrlang import uncertainty as u
+
+
+@pytest.mark.parametrize("device", ["cpu"] + ["cuda"] * torch.cuda.is_available())
+@pytest.mark.parametrize("joint", [False, True])
+@pytest.mark.parametrize("centred", [False, True])
+@pytest.mark.parametrize("offset,scale", [(0.0, 1.0), (1024.0, 0.25), (0.0, 2.0**40)])
+def test_moments(joint, centred, offset, scale, device):
+    # A partial block after 1024 voxels. Real and imaginary parts are separate
+    # channels. Splitting a second group at 32 applies to diagonal mode only.
+    g = torch.Generator().manual_seed(173051)
+    count, n, channels = 17, 1031, 3 if joint else 17
+    values = torch.randn(count, n, channels, dtype=torch.complex64, generator=g)
+    values = values * scale + complex(offset, -offset)
+    given = values.to(device)
+    outputs = u._Outputs([given[0].T], 1, joint)
+
+    def part(a, b):
+        s = u._Moments(outputs, given.device, centred)
+        for t in given[a:b]:
+            s.add([t.T])
+        return s
+
+    # Form an independent scalar reference over the exact stored inputs.
+    raw = torch.view_as_real(values).double().flatten(2).transpose(1, 2)
+    if centred:
+        raw = raw - raw.mean(0)
+    pairs = (
+        torch.triu_indices(2 * channels, 2 * channels)
+        if joint
+        else torch.arange(2 * channels).repeat(2, 1)
+    )
+    products = raw[:, pairs[0]] * raw[:, pairs[1]]
+    exact = products.sum(0) / (count - int(centred))
+    together = part(0, count)
+    groups = part(0, 0)
+    for a, b in [(0, 3), (3, 3), (3, 10), (10, count)]:
+        groups.merge(part(a, b))
+    errors = []
+    for sums in (together, groups):
+        assert sums.count == count
+        discrepancy = (sums.maps().cpu().double() - exact).abs()
+        if not centred:
+            # One product, at most count additions including merges, division.
+            # Two more units account for the double reference comparison.
+            ku = (count + 4) * 2.0**-24
+            assert torch.all(discrepancy <= ku / (1 - ku) * products.abs().mean(0))
+        denominator = scale**2 if centred else max(scale, offset) ** 2
+        err = float(discrepancy.max() / denominator)
+        assert err < (0.003 if offset and centred else 3e-6), err
+        errors.append(err)
+    print(device, "moment", joint, centred, offset, scale, *errors)
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), 2.0**80])
+def test_failure_visible(bad):
+    healthy = torch.ones(1031)
+    badrow = healthy.clone()
+    badrow[-1] = bad
+    outputs = u._Outputs([healthy], 1, True)
+    sums = u._Moments(outputs, healthy.device, True)
+    for t in (healthy, badrow, healthy):
+        sums.add([t])
+    maps = sums.maps()
+    assert torch.equal(maps[0, :-1], torch.zeros(1030))
+    assert not maps[0, -1].isfinite()
+    with pytest.warns(Warning):
+        u._failed(maps, "run")
+
+
+def triangular(n, dtype):
+    t = torch.eye(n, dtype=dtype)
+    t[1, 0] = 0.3 + 0.1j if t.is_complex() else 0.3
+    t[-1, 0] = -0.2
+    return t
+
+
+@pytest.mark.parametrize("axis", [None, 0, 1, 2, 3])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.complex64])
+def test_absolute_places(axis, dtype):
+    shape = (4, 3, 5, 2)
+    data = torch.arange(math.prod(shape), dtype=torch.float32).reshape(shape) / 53
+    data = data.to(dtype)
+    if data.is_complex():
+        data = data + 1j * data.flip(2)
+    factor = triangular(shape[axis], dtype) if axis is not None else None
+    for dims in [(), (4, 1, 1, 1), (3, 1, 1), (4, 1, 5, 2), shape]:
+        scale = torch.linspace(0.01, 0.07, math.prod(dims)).reshape(dims)
+        if factor is None:
+            source = u.Noisy(data, scale)
+            ref = data.double() if not data.is_complex() else data.cdouble()
+            ref = ref * scale
+        else:
+            source = u.Noisy(data, scale, coils=factor @ factor.mH, axis=axis)
+            adj = factor.to(torch.complex128 if data.is_complex() else torch.float64).mH
+            ref = (data.to(adj.dtype) * scale).movedim(axis, -1) @ adj.T
+            ref = ref.movedim(-1, axis)
+        whole = source._back(data)
+        torch.testing.assert_close(whole.to(ref.dtype), ref, rtol=1e-6, atol=2e-8)
+        if axis == 0:
+            assert source._pieces() == [slice(0, 4)]
+        else:
+            parts = [source._back(data[a:b], a) for a, b in [(0, 1), (1, 3), (3, 4)]]
+            torch.testing.assert_close(torch.cat(parts), whole, rtol=0, atol=0)
+
+
+def real_rows(z):
+    return torch.view_as_real(z.resolve_conj()).flatten()
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_same_data_calibration(shared):
+    # The same complex measurements can both calibrate a gain and supply
+    # its input. Separate positional sources with identical data stay distinct.
+    g = torch.Generator().manual_seed(173052)
+    shape = (3, 2, 5)
+    y = torch.randn(shape, dtype=torch.complex64, generator=g)
+    std = torch.linspace(0.02, 0.2, 15).view(3, 1, 5)
+    L = triangular(2, y.dtype)
+    noisy = u.Noisy(y, std, coils=L @ L.mH, axis=1)
+    noisy._pieces = lambda: [slice(0, 1), slice(1, 3)]
+
+    def task(data, scan=None):
+        scan = data if scan is None else scan
+        h = scan[:, 0].flatten()
+        gain = torch.vdot(h, scan[:, 1].flatten()) / (torch.vdot(h, h).real + 0.25)
+        return (data[:, 0] + gain * data[:, 1]).mean()
+
+    sources = [noisy] if shared else [noisy, noisy]
+    found = u.covariance(
+        task, *sources, method="gradients", space=0, joint=True, check=False
+    )
+    assert found.draws == 0
+    Y = y.cdouble()
+    a, b = Y.unbind(1)
+    den = a.abs().square().sum() + 0.25
+    gain = (a.conj() * b).sum() / den
+    columns = []
+    for source in range(len(sources)):
+        for unit in torch.eye(2 * y.numel(), dtype=torch.float64):
+            z = torch.view_as_complex(unit.view(*shape, 2))
+            d = torch.einsum("ab,ibj->iaj", L.cdouble(), z) * std
+            da, db = d.unbind(1)
+            dg = (
+                (da.conj() * b + a.conj() * db).sum()
+                - gain * 2 * (a.conj() * da).real.sum()
+            ) / den
+            tangent = (da + gain * db).mean() if source == 0 else 0
+            if shared or source == 1:
+                tangent = tangent + dg * b.mean()
+            columns.append(real_rows(tangent))
+    matrix = torch.stack(columns, 1)
+    cov = matrix @ matrix.T
+    torch.testing.assert_close(
+        found.maps.double(),
+        cov[torch.triu_indices(2, 2).unbind()],
+        rtol=2e-6,
+        atol=2e-9,
+    )
+    print("shared" if shared else "independent", cov.tolist())
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_coupled_response(dtype):
+    # T(x,p)=tanh(Ax+p). ||A||2 < .42 gives a global contraction.
+    g = torch.Generator().manual_seed(173053)
+    a = torch.randn(9, 9, generator=g, dtype=dtype)
+    a = a * (0.39 / torch.linalg.matrix_norm(a, ord=2))
+    p, v, w = torch.randn(3, 9, generator=g, dtype=dtype)
+    A = a.double()
+    assert torch.linalg.matrix_norm(A, ord=2) < 0.42
+    x = torch.zeros_like(p, dtype=torch.float64)
+    for _ in range(60):
+        x = torch.tanh(A @ x + p.double())
+    d = torch.diag(1 - x**2)
+    jac = torch.linalg.solve(torch.eye(9) - d @ A, d)
+    jv = jac @ v.double()
+    jw = jac @ w.double()
+    mixed = jac @ (-2 * x * (A @ jv + v.double()) * (A @ jw + w.double()))
+
+    def response(**options):
+        return mr.fixed_point_response(
+            lambda z, b: (a @ z + b).tanh(),
+            x.to(dtype),
+            (p,),
+            contraction=0.42,
+            radius=1,
+            tol=1e-5 if dtype == torch.float32 else 1e-12,
+            **options,
+        )
+
+    tangent = response(tangent=(v,))
+    (pull,) = response(cotangent=w)
+    second = response(mixed=((v,), (w,)))
+    tol = 3e-5 if dtype == torch.float32 else 3e-12
+    errors = []
+    for got, exact in [(tangent, jv), (pull, jac.T @ w.double()), (second, mixed)]:
+        errors.append(float((got.double() - exact).norm() / exact.norm()))
+        assert errors[-1] < tol, errors
+    with pytest.raises(RuntimeError, match="candidate failed fixed-point residual"):
+        mr.fixed_point_response(
+            lambda z, b: (a @ z + b).tanh(),
+            x.to(dtype) + 0.2,
+            (p,),
+            contraction=0.42,
+            radius=1,
+            tangent=(v,),
+        )
+    print(dtype, errors)
+
+
+def test_descriptor_limits(monkeypatch):
+    x = torch.zeros(1)
+    source = u.Noisy(x)
+
+    def unreachable(*args):
+        pytest.fail("the source range must be checked before execution")
+
+    with pytest.raises(ValueError, match="channels"):
+        u.Noisy(torch.zeros(32769), coils=x)
+    with pytest.raises(ValueError, match="count"):
+        u.replicas(unreachable, source, count=u.DRAWS + 1)
+    with pytest.raises(ValueError, match="probes"):
+        u.covariance(unreachable, source, method="probes", probes=u.DRAWS, check=True)
+    monkeypatch.setattr(u, "REPLICAS", 1)
+    with pytest.raises(ValueError, match="sources"):
+        u.covariance(unreachable, source, source)

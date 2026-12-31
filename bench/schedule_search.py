@@ -15,6 +15,7 @@ NATIVE_STATES = (
     "illegal",
     "not_representable",
     "not_compiled",
+    "refused",  # planner budget or shortlist filter, reason recorded in told
     "over_budget",
 )
 

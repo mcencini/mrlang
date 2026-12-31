@@ -145,6 +145,7 @@ struct Op {
   int32_t when;         // see `When`
   // STEP and BACK: `dual` lies over the memory of so many places from `over` on.
   int32_t over, lies;
+  int32_t last; // LIFT and SUM: bit k says that nobody reads in[k] after it
 };
 
 /// An array that begins as zero.

@@ -155,6 +155,16 @@ def test_draws_are_normal(device, request):
         assert abs(float((u.double() * v.double()).mean())) < 5 / math.sqrt(n)
 
 
+def test_draws_never_repeat_silently():
+    """The counter keeps 44 bits of a draw's number: 2^44 was draw 0 again."""
+    noisy = Noisy(torch.zeros(8), std=1.0)
+    first, last = noisy.draw(1, 0, 0), noisy.draw(1, 0, (1 << 44) - 1)
+    assert not torch.equal(first, last)
+    for number in (-1, 1 << 44, (1 << 64) + 1):
+        with pytest.raises(ValueError, match="number: from 0"):
+            noisy.draw(1, 0, number)
+
+
 def test_a_draw_depends_on_nothing_else(device):
     noise = Noisy(
         torch.zeros(5, 3, 7, dtype=torch.complex64, device=device), 1, positive(3), 1
@@ -1280,12 +1290,50 @@ def test_one_coupling_among_voxels_is_seen(device, n):
         covariance(program, y, method="gradients")
 
 
+@pytest.mark.parametrize("names", [[(0,), (1,)], [(0, "re"), (0, "im")]])
+def test_correlation_keeps_undefined_voxels(names):
+    finite = [
+        (1.0, 4.0, 2.0),
+        (1.0, 4.0, -2.0),
+        (1.0, 4.0, 0.0),
+        (1.0, 4.0, 1.0),
+        (0.0, 4.0, 0.0),
+        (1.0, 0.0, 0.0),
+        (0.0, 0.0, 0.0),
+    ]
+    nonfinite = [math.nan, math.inf, -math.inf]
+    invalid = [
+        (va, vb, c)
+        for va in [0.0, 1.0, *nonfinite]
+        for vb in [0.0, 4.0, *nonfinite]
+        for c in [0.0, 1.0, *nonfinite]
+        if not all(map(math.isfinite, (va, vb, c)))
+    ]
+    va, vb, cross = torch.tensor(finite + invalid, dtype=torch.float32).T
+    found = uncertainty.Covariance(
+        (),
+        names,
+        [(0, 0), (0, 1), (1, 1)],
+        torch.stack((va, cross, vb)),
+        "replicas",
+        20,
+        0.1,
+    )
+    expected = torch.tensor(
+        [1.0, -1.0, 0.0, 0.5, 0.0, 0.0, 0.0] + [math.nan] * len(invalid),
+        dtype=torch.float32,
+    )
+    for a, b in [names, names[::-1]]:
+        torch.testing.assert_close(found.correlation(a, b), expected, equal_nan=True)
+
+
 def test_a_run_that_fails_is_said(device):
     """In its voxels alone, and none is left out."""
     y = Noisy(torch.tensor([[1.0, 0.0], [1.0, 1.0]]), 0.1)
     with pytest.warns(UserWarning, match="1 of 4 voxels"):
         found = replicas(lambda a: a.sqrt(), y, count=20)
     assert found.std(0).isfinite().tolist() == [[True, False], [True, True]]
+    assert found.correlation(0, 0).isfinite().tolist() == [[True, False], [True, True]]
     with pytest.warns(UserWarning, match="1 of 4 voxels"):
         covariance(lambda a: a.sqrt(), y, check=False)
 
@@ -1536,3 +1584,334 @@ def test_going_over_a_budget_is_said():
     torch.cuda.reset_peak_memory_stats()
     with mr.memory(budget="64MB"), pytest.warns(UserWarning, match="over the"):
         covariance(program, Noisy(data + 1), probes=2, method="probes")
+
+
+@pytest.mark.parametrize("way", ["gradients", "probes"])
+@pytest.mark.parametrize("space", [0, 2])
+def test_covariance_of_lazy_conjugate_outputs(device, way, space):
+    # Returning a lazy conjugate is mathematically identical to materializing it.
+    # The diagnostic and exact gradient paths must read logical components too.
+    data = torch.arange(6, device=device, dtype=torch.float32).reshape(2, 3)
+    data = torch.complex(data, data + 1) / 10
+    noise = Noisy(data, 0.1)
+
+    def program(y):
+        return (2 * y).conj()
+
+    how = dict(method=way, probes=4, space=space, seed=7, check=True)
+    got = covariance(program, noise, **how)
+    want = covariance(lambda y: program(y).resolve_conj(), noise, **how)
+    torch.testing.assert_close(got.maps, want.maps)
+    torch.testing.assert_close(got.value[0], want.value[0])
+    torch.testing.assert_close(
+        torch.tensor(got.linearity), torch.tensor(want.linearity)
+    )
+    if way == "gradients":
+        torch.testing.assert_close(got.maps, torch.full_like(got.maps, 0.04))
+
+
+@pytest.mark.parametrize("kind", [torch.float32, torch.complex64])
+@pytest.mark.parametrize("axis", [0, 1, 2])
+def test_noise_native_range(device, kind, axis):
+    data = torch.zeros(2, 2, 2, dtype=kind, device=device)
+    for value in (1e40, 1e100):
+        for std in (
+            torch.tensor(value, dtype=torch.float64, device=device),
+            torch.full((2, 1, 2), value, dtype=torch.float64, device=device),
+        ):
+            with pytest.raises(ValueError, match="finite in float32"):
+                Noisy(data, std, axis=axis)
+    for value in (1e80, 1e100):
+        psi = torch.eye(2, dtype=torch.float64) * value
+        with pytest.raises(ValueError, match="factor must be finite"):
+            Noisy(data, coils=psi, axis=axis)
+    for value in (0.0, 0.125, 1e5):
+        std = torch.full((2, 1, 2), value, dtype=torch.float64, device=device)
+        psi = torch.eye(2, dtype=torch.float64) * 2
+        got = Noisy(data, std, psi, axis).draw(1, 2, 3)
+        want = Noisy(data, std.float(), psi.float(), axis).draw(1, 2, 3)
+        assert torch.equal(got, want)
+
+
+@pytest.mark.parametrize("default", [torch.float16, torch.float32, torch.float64])
+def test_python_noise_scale_uses_native_precision(default):
+    before = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(default)
+        data = torch.zeros(3, dtype=torch.float32)
+        assert Noisy(data, 1e5)._by == 1e5
+        with pytest.raises(ValueError, match="finite in float32"):
+            Noisy(data, 1e100)
+    finally:
+        torch.set_default_dtype(before)
+
+
+@pytest.mark.parametrize("kind", [torch.float32, torch.complex64])
+@pytest.mark.parametrize("axis", [0, 1, 2])
+@pytest.mark.parametrize("mixed", [False, True])
+def test_noise_logical_scale(device, kind, axis, mixed):
+    shape = (2, 3, 4)
+    data = torch.zeros(shape, dtype=kind, device=device)
+    coils = torch.eye(shape[axis], device=device) if mixed else None
+    for sizes in (shape, (1, 3, 4), (2, 1, 1), (1, 1, 4), (3, 4), ()):
+        std = torch.arange(
+            1, math.prod(sizes) + 1, dtype=torch.float32, device=device
+        ).reshape(sizes)
+        lazy = torch._neg_view(-std)
+        assert lazy.is_neg()
+        got = Noisy(data, lazy, coils, axis).draw(1, 2, 3)
+        want = Noisy(data, std, coils, axis).draw(1, 2, 3)
+        assert torch.equal(got, want)
+
+
+def test_failed_maps_normalize_nonfinite_entries(device):
+    maps = torch.tensor(
+        [[1.0, torch.inf, 2.0], [0.2, -torch.inf, torch.nan], [4.0, 9.0, 16.0]],
+        device=device,
+    )
+    expected = torch.tensor(
+        [[1.0, torch.nan, 2.0], [0.2, torch.nan, torch.nan], [4.0, 9.0, 16.0]],
+        device=device,
+    )
+    with pytest.warns(UserWarning, match="2 of 3 voxels"):
+        uncertainty._failed(maps, "run")
+    torch.testing.assert_close(maps, expected, equal_nan=True)
+
+
+def test_overflowed_gradient_variance_is_undefined(device):
+    y = Noisy(torch.zeros(2, dtype=torch.float32, device=device))
+    with pytest.warns(UserWarning, match="1 of 1 voxels"):
+        found = covariance(
+            lambda a: (a[0], a[1] * 1e20),
+            y,
+            space=0,
+            method="gradients",
+            check=False,
+        )
+    torch.testing.assert_close(found.variance(0), y.data.new_tensor(1.0))
+    assert torch.isnan(found.variance(1))
+    assert torch.isnan(found.std(1))
+
+
+@pytest.mark.parametrize("centred", [False, True])
+@pytest.mark.parametrize("which", [0, 1])
+@pytest.mark.parametrize("kind", [torch.float32, torch.complex64])
+def test_moments_reject_mixed_output_devices(device, monkeypatch, centred, which, kind):
+    made = [torch.ones(2, 3, device=device, dtype=kind) for _ in range(2)]
+    outputs = uncertainty._Outputs(made, 2, False)
+    sums = uncertainty._Moments(outputs, made[0].device, centred)
+
+    # Never enter a native dispatch with pointers belonging to different devices.
+    def forbidden(*args, **kwargs):
+        pytest.fail("native moments dispatch with mixed-device outputs")
+
+    monkeypatch.setattr(sums, "_run", forbidden)
+    other = "cpu" if made[0].is_cuda else "meta"
+    made[which] = torch.ones(2, 3, dtype=kind, device=other)
+    with pytest.raises(ValueError, match="same device as the moments"):
+        sums.add(outputs.alike(made))
+    assert sums.count == 0
+    assert torch.count_nonzero(sums.sum) == 0
+    if centred:
+        assert torch.count_nonzero(sums.mean) == 0
+
+
+@pytest.mark.parametrize(
+    "scale, ratio", [(1e19, 0.25), (1e19, 2.0), (1e-19, 1e-5), (1.0, 0.25)]
+)
+@pytest.mark.parametrize("mode", ["odd", "even", "both"])
+@pytest.mark.parametrize("step", [1.0, 0.125])
+def test_linearity_scalar_range(device, monkeypatch, scale, ratio, mode, step):
+    nominal = torch.zeros(8, device=device)
+    discrepancy = torch.full_like(nominal, scale * ratio)
+    maps = torch.full_like(nominal, scale**2)[None]
+    outputs = uncertainty._Outputs((nominal,), 1, False)
+
+    def program(by):
+        return discrepancy * (
+            (by if mode != "even" else 0.0) + (by**2 if mode != "odd" else 0.0)
+        )
+
+    def again(_program, _sources, _into, _draw, by):
+        return (program(by),)
+
+    monkeypatch.setattr(uncertainty, "_again", again)
+    up, down = program(step).cpu().double(), program(-step).cpu().double()
+    odd, even = (up - down) / (2 * step), (up + down) / 2
+    expected = math.hypot(
+        float(torch.linalg.vector_norm(odd)), float(torch.linalg.vector_norm(even))
+    ) / math.sqrt(float(maps.cpu().double().sum()))
+    found = uncertainty._linearity(
+        program, (), outputs, (), (), [nominal], maps, (nominal,), step
+    )
+    assert found[0] == pytest.approx(expected, rel=3e-5, abs=1e-12)
+
+
+@pytest.mark.parametrize("scale", [1.0, 2e38, -2e38])
+@pytest.mark.parametrize("way", ["gradients", "probes"])
+def test_a_large_constant_output_has_no_noise(device, scale, way):
+    y = Noisy(torch.zeros(8, device=device), 0.1)
+    found = covariance(
+        lambda a: (a, torch.full_like(a, scale)), y, method=way, probes=4
+    )
+    assert found.linearity[1] == 0
+    assert torch.count_nonzero(found.variance(1)) == 0
+
+
+def test_a_large_bend_is_not_discarded(device):
+    nominal = torch.full((8,), 3e38, device=device)
+    expected = float(torch.linalg.vector_norm(2 * nominal.cpu().double()))
+    found = uncertainty._diagnostic_bend(-nominal, -nominal, nominal)
+    assert found == pytest.approx(expected, rel=1e-12)
+
+
+@pytest.mark.parametrize("scale", [1.0, 2e38, -2e38, 3e38, -3e38])
+@pytest.mark.parametrize("step", [1.0, 0.125])
+@pytest.mark.parametrize("mode", ["cancel", "different", "subtract"])
+def test_linearity_odd_range(device, scale, step, mode):
+    up = torch.full((8,), scale, device=device)
+    down = torch.zeros_like(up) if mode == "subtract" else -up
+    at = up if mode == "cancel" else -up if mode == "subtract" else torch.zeros_like(up)
+    expected = float(
+        torch.linalg.vector_norm(
+            (up.cpu().double() - down.cpu().double()) / (2 * step) - at.cpu().double()
+        )
+    )
+    found = uncertainty._diagnostic_odd(up, down, at, step)
+    assert found == pytest.approx(expected, rel=3e-6, abs=1e-12)
+
+
+def test_scalar_gradient_variance_small_products(device):
+    y = Noisy(torch.zeros(1024, dtype=torch.float32, device=device))
+    weight = y.data.new_tensor(1e-23)
+    found = covariance(
+        lambda a: (a * weight).sum(), y, space=0, method="gradients", check=False
+    )
+    expected = (1024 * weight.double().square()).float()
+    assert expected > 0
+    torch.testing.assert_close(found.variance(0), expected, atol=0, rtol=0)
+
+
+def test_scalar_gradient_variance_rounds_after_all_sources(device):
+    a = Noisy(torch.zeros(1, dtype=torch.float32, device=device))
+    b = Noisy(torch.zeros_like(a.data))
+    weight = a.data.new_tensor(2e-23)
+    found = covariance(
+        lambda x, y: ((x + y) * weight).sum(),
+        a,
+        b,
+        space=0,
+        method="gradients",
+        check=False,
+    )
+    expected = (2 * weight.double().square()).float()
+    assert weight.square() == 0
+    assert expected > 0
+    torch.testing.assert_close(found.variance(0), expected, atol=0, rtol=0)
+
+
+def test_scalar_products_cancel_before_rounding(device):
+    a = torch.tensor([2e20, 2e20], dtype=torch.float32, device=device)
+    b = torch.tensor([2e20, -2e20], dtype=torch.float32, device=device)
+    assert uncertainty._total(a, b) == 0.0
+
+
+def test_voxel_gradient_variance_small_products(device):
+    y = Noisy(torch.zeros(1024, 2, dtype=torch.float32, device=device))
+    weight = y.data.new_tensor(1e-23)
+    found = covariance(
+        lambda a: (a * weight).sum(dim=0),
+        y,
+        space=1,
+        method="gradients",
+        check=False,
+    )
+    expected = (1024 * weight.double().square()).float().expand(2)
+    assert bool((expected > 0).all())
+    torch.testing.assert_close(found.variance(0), expected, atol=0, rtol=0)
+
+
+def test_voxel_gradient_variance_rounds_after_all_sources(device):
+    a = Noisy(torch.zeros(2, dtype=torch.float32, device=device))
+    b = Noisy(torch.zeros_like(a.data))
+    weight = a.data.new_tensor(2e-23)
+    found = covariance(
+        lambda x, y: (x + y) * weight,
+        a,
+        b,
+        space=1,
+        method="gradients",
+        check=False,
+    )
+    expected = (2 * weight.double().square()).float().expand(2)
+    assert bool((expected > 0).all())
+    torch.testing.assert_close(found.variance(0), expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("kind", [torch.float32, torch.complex64])
+def test_voxel_products_cancel_before_rounding(device, kind):
+    a = torch.full((2, 5), 2e20, dtype=kind, device=device)
+    b = a.clone()
+    b[1].neg_()
+    out = torch.zeros(5, device=device)
+    uncertainty._sum_voxel_products(out, [a], [b])
+    assert torch.count_nonzero(out) == 0
+
+
+@pytest.mark.parametrize("kind", [torch.float32, torch.complex64])
+def test_voxel_products_row_and_voxel_tile_edges(device, kind):
+    a = torch.full((17, (1 << 15) + 1), 1e-23, dtype=kind, device=device)
+    out = torch.zeros(a.shape[1], device=device)
+    uncertainty._sum_voxel_products(out, [a], [a])
+    expected = (17 * a[0, 0].real.double().square()).float().expand_as(out)
+    assert bool((expected > 0).all())
+    torch.testing.assert_close(out, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("units", [(1e-9, 1e3), (1e12, 1e-15), (1e-18, 1e15), (1, 1)])
+def test_the_units_of_data_and_outputs_do_not_matter(device, units):
+    """Probes against sums in double precision of the same draws, and numbers against
+    the covariance itself."""
+    data, made = units
+    g = torch.Generator().manual_seed(3)
+    psi = positive(4) * data**2
+    w = torch.randn(2, 4, dtype=torch.complex128, generator=g) * (made / data)
+    y = torch.randn(4, 30, dtype=torch.complex128, generator=g) * (10 * data)
+    y = Noisy(y.to(torch.complex64).to(device), coils=psi)
+    by = w.to(torch.complex64).to(device)
+
+    def program(y):
+        return torch.tensordot(by, y, 1)
+
+    found = covariance(program, y, space=1, joint=True, method="probes", probes=20)
+    e = torch.stack([y.draw(0, 0, k) for k in range(20)]).cpu().to(w.dtype)
+    e = torch.view_as_real(torch.einsum("ab,kbn->kan", w, e))
+    e = e.movedim(-1, 2).flatten(1, 2)
+    expect = torch.einsum("kin,kjn->ijn", e, e) / 20
+    size = expect.diagonal().mean()
+    for (i, j), m in zip(found.pairs, found.maps.cpu().double(), strict=True):
+        assert float((m - expect[i, j]).abs().max()) < 1e-5 * size
+    assert max(found.linearity) < 1e-5
+
+    one = covariance(lambda y: program(y)[:, 0], y, space=0)
+    expect = (w @ psi @ w.mH).diagonal().real
+    for k in range(2):
+        for part in ("re", "im"):
+            assert float(one.variance((0, k, part))) == pytest.approx(
+                float(expect[k]), rel=1e-5
+            )
+
+
+@pytest.mark.parametrize("recorded", [True, False])
+def test_a_program_that_writes_into_its_data(recorded):
+    def program(y):
+        y *= 2.0
+        return y
+
+    data = torch.ones(3, 5, dtype=torch.complex64)
+    with torch.set_grad_enabled(recorded):
+        with pytest.raises(RuntimeError, match="writes into its data"):
+            covariance(program, Noisy(data, 0.1))
+        found = replicas(program, Noisy(data, 0.1), count=400)
+    assert bool((data == 1).all())
+    assert found.maps.mean() == pytest.approx(0.04, rel=0.1)

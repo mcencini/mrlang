@@ -1,0 +1,122 @@
+diff --git a/runtime/cuda/lines/any.cu b/runtime/cuda/lines/any.cu
+index 7c6f5afd..20a5b58b 100644
+--- a/runtime/cuda/lines/any.cu
++++ b/runtime/cuda/lines/any.cu
+@@ -12,0 +13,4 @@
++#ifdef MRLANG_LINES_LIBRARY
++#include <condition_variable>
++#include <mutex>
++#endif
+@@ -2024 +2028,5 @@ struct Any {
+-	enum Way { RULES, STRIPS, THIN, COILS, SLABS, FOLDS, PARTS, PASSES, PLANES, LAUNCHES, IMAGES, TURNED, WAYS };
++	enum Way { RULES, STRIPS, THIN, COILS, SLABS, FOLDS, PARTS, PASSES,
++#ifdef MRLANG_LINES_LIBRARY
++		SERIAL, PARKED, AXISWISE,
++#endif
++		PLANES, LAUNCHES, IMAGES, TURNED, WAYS };
+@@ -3752,0 +3761,55 @@ struct Any {
++	/* Keep the same producer order per row group. Sleeping workers share
++	 * one gate per run. A completion or cancellation must wake all groups. */
++	struct CoilTurns : Turns {
++		struct Gate {
++			std::mutex lock;
++			std::condition_variable changed;
++		};
++		std::optional<Gate> gate;
++
++		CoilTurns(size_t groups, bool park) : Turns(groups)
++		{
++			if (park)
++				gate.emplace();
++		}
++
++		bool wait(const MyTurn& turn)
++		{
++			if (!gate)
++				return turn.wait();
++
++			const auto ready = [&] { return passed[turn.group].load(std::memory_order_acquire) == turn.coil; };
++
++			if (ready())
++				return true;
++
++			std::unique_lock<std::mutex> hold(gate->lock);
++			gate->changed.wait(hold, [&] { return stop.load() || ready(); });
++			return !stop.load();
++		}
++
++		void done(MyTurn& turn)
++		{
++			if (!gate)
++				return turn.done();
++
++			{
++				std::lock_guard<std::mutex> hold(gate->lock);
++				turn.done();
++			}
++			gate->changed.notify_all();
++		}
++
++		void cancel()
++		{
++			if (gate) {
++				{
++					std::lock_guard<std::mutex> hold(gate->lock);
++					stop = true;
++				}
++				gate->changed.notify_all();
++			} else
++				stop = true;
++		}
++	};
++
+@@ -4261 +4324 @@ struct Any {
+-	size_t at_once(int axes, size_t which, size_t to, int64_t part_of, const cplx* src, cplx* dst, bool adds, cplx* work, const compose::Strip& strip, std::vector<int64_t>* asked = nullptr, Turns* turns = nullptr, int64_t only = -1, bool dry = false) const
++	size_t at_once(int axes, size_t which, size_t to, int64_t part_of, const cplx* src, cplx* dst, bool adds, cplx* work, const compose::Strip& strip, std::vector<int64_t>* asked = nullptr, CoilTurns* turns = nullptr, int64_t only = -1, bool dry = false) const
+@@ -4499,0 +4563,11 @@ struct Any {
++			/* Same worker, box and ordered store. Split only the FFT call. */
++			if (AXISWISE == way) {
++
++				const int skip = whole ? 0 : 1;
++
++				for (int d = 2; d >= skip; d--)
++					if (axes & (1 << d))
++						mrlang_cpu_fft_strided_f32(box, 3 - skip, shape + skip, strides + skip, 1 << (d - skip), forward ? 1 : 0, 1., 1);
++				return;
++			}
++
+@@ -4658 +4732 @@ struct Any {
+-						if ((nullptr != turns) && (0 == of % MRLANG_LINES_GROUP) && !turn.wait())
++						if ((nullptr != turns) && (0 == of % MRLANG_LINES_GROUP) && !turns->wait(turn))
+@@ -4674 +4748 @@ struct Any {
+-							turn.done();
++							turns->done(turn);
+@@ -4966 +5040 @@ struct Any {
+-		if (!apart && !in_turn.empty() && ((COILS == way) || side_by_side(parts, before_turns(), 1, true))) {
++		if (!apart && !in_turn.empty() && ((COILS == way) || (SERIAL == way) || (PARKED == way) || (AXISWISE == way) || side_by_side(parts, before_turns(), 1, true))) {
+@@ -4968 +5042 @@ struct Any {
+-			Turns turns((size_t)plan.outputs * rows_apart());
++			CoilTurns turns((size_t)plan.outputs * rows_apart(), PARKED == way);
+@@ -4975 +5049 @@ struct Any {
+-			over_threads(std::min(parts, (size_t)threads_of()), [&](size_t, size_t) {
++			over_threads((SERIAL == way) ? 1 : std::min(parts, (size_t)threads_of()), [&](size_t, size_t) {
+@@ -4985 +5059 @@ struct Any {
+-						turns.stop = true;
++						turns.cancel();
+@@ -5109 +5183 @@ struct Any {
+-		if (may(COILS))
++		if (may(COILS) || (SERIAL == way) || (PARKED == way) || (AXISWISE == way))
+@@ -5126,0 +5201,3 @@ struct Any {
++		case SERIAL: case PARKED: case AXISWISE:
++			return ((0 == sized) && (plan.parts.size() > 1) && !in_turn.empty() && (0 == before_turns()))
++				? nullptr : "need multiple whole transform parts without a size";
+@@ -5246 +5323 @@ struct Any {
+-		case COILS: case FOLDS: return held() * threads;
++		case COILS: case PARKED: case AXISWISE: case FOLDS: return held() * threads;
+@@ -5258 +5335,5 @@ struct Any {
+-static const char* const way_names[Any::WAYS] = { "", "strips", "thin strips", "coils", "slabs", "folds", "parts", "passes", "planes", "launches", "images", "turned" };
++static const char* const way_names[Any::WAYS] = { "", "strips", "thin strips", "coils", "slabs", "folds", "parts", "passes",
++#ifdef MRLANG_LINES_LIBRARY
++	"serial", "parked", "axiswise",
++#endif
++	"planes", "launches", "images", "turned" };

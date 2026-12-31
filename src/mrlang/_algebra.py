@@ -29,6 +29,7 @@ import torch
 from ._autograd import remember, remember_adjoint
 from ._call import extension
 from ._linop import LinearOperator, RealPart, _Adjoint, _Compose, _product
+from ._origin import noted
 
 
 def _plain(value) -> float | complex:
@@ -134,6 +135,7 @@ def _unscaled(op: LinearOperator) -> tuple[float | complex, LinearOperator]:
     return 1.0, op
 
 
+@noted
 def scaled(value, op: LinearOperator) -> LinearOperator:
     """``value * op``, with the number merged into what ``op`` already has."""
     return remember(_total([(value, op)]), "sum", [(value, op)])
@@ -582,6 +584,7 @@ def _owns_result(op: LinearOperator) -> bool:
     return not isinstance(op._factors()[0], TorchOp)
 
 
+@noted
 def total(terms: list[tuple[float | complex, LinearOperator]]) -> LinearOperator:
     """The sum of ``a_i A_i``, with nested sums opened, equal terms gathered
     and zeros dropped: OpenSums and GatherTerms in NormalRules.cpp."""
@@ -641,6 +644,7 @@ def _agree(shapes, axis: int | None, what: str) -> None:
         raise ValueError(f"{what} must agree{where}, not {', '.join(map(str, shapes))}")
 
 
+@noted
 def concatenate(ops: Sequence[LinearOperator], axis: int = 0) -> LinearOperator:
     """Every operator on the same input, outputs concatenated along ``axis``.
 
@@ -656,6 +660,7 @@ def concatenate(ops: Sequence[LinearOperator], axis: int = 0) -> LinearOperator:
     return _Block([_unscaled(op) for op in ops], None, axis)
 
 
+@noted
 def stack(ops: Sequence[LinearOperator], axis: int = 0) -> LinearOperator:
     """Every operator on the same input, outputs stacked on a new ``axis``."""
     ops = _operators(ops, "stack")
@@ -665,6 +670,7 @@ def stack(ops: Sequence[LinearOperator], axis: int = 0) -> LinearOperator:
     return _Block([_unscaled(op) for op in ops], None, axis, onew=True)
 
 
+@noted
 def hstack(ops: Sequence[LinearOperator], axis: int = 0) -> LinearOperator:
     """The input split between the operators along ``axis``, outputs added:
     ``[A B] [x; y] = A x + B y``."""
@@ -677,6 +683,7 @@ def hstack(ops: Sequence[LinearOperator], axis: int = 0) -> LinearOperator:
     return _Block([_unscaled(op) for op in ops], axis, None)
 
 
+@noted
 def block_diag(
     ops: Sequence[LinearOperator], axis: int = 0, domain_axis: int | None = None
 ) -> LinearOperator:
@@ -693,6 +700,7 @@ def block_diag(
     return _Block([_unscaled(op) for op in ops], domain_axis, axis)
 
 
+@noted
 def block(rows: Sequence[Sequence[LinearOperator]], axis: int = 0) -> LinearOperator:
     """A matrix of operators: each row an ``hstack``, the rows concatenated.
     Use ``Zero`` for empty places."""

@@ -90,8 +90,10 @@ class _Solve(torch.autograd.Function):
 
         iters, tol, check, precond = settings
         # A mapped scalar has no single value until vmap has selected a lane.
-        value = float(shift)
-        if not 0 < value < math.inf:
+        # Only private, independently anchored systems omit the shift.
+        # Public transformed CG always supplies a tensor, including for 0.
+        value = 0.0 if shift is None else float(shift)
+        if shift is not None and not 0 < value < math.inf:
             raise NotImplementedError("torch.func CG requires a positive shift")
         with outside_transforms():
             x = cg(
@@ -143,7 +145,7 @@ class _Solve(torch.autograd.Function):
             partials = pull(-w)
         return (
             w.real if ctx.real_rhs else w,
-            -(w.conj() * x).real.sum().to(shift),
+            None if shift is None else -(w.conj() * x).real.sum().to(shift),
             None,
             None,
             None,
@@ -153,10 +155,15 @@ class _Solve(torch.autograd.Function):
     @staticmethod
     def jvp(ctx, db, ds, _normal, _evaluate, _settings, *dw):
         x, shift, *weights = ctx.saved_tensors
-        rhs = db - ds * x
+        rhs = db if shift is None else db - ds * x
         if weights:
             _, change = torch.func.jvp(
                 lambda *v: ctx.evaluate(x, v), tuple(weights), dw
             )
             rhs = rhs - change
+        # A scalar complex loss can promote the tangent of an adjoint
+        # right hand side to complex128. Its implicit solve uses the
+        # same complex64 operator and spacing as the primal.
+        if x.dtype == torch.complex64 and rhs.dtype == torch.complex128:
+            rhs = rhs.to(x.dtype)
         return _Solve.sensitivity(ctx, rhs, shift, weights)

@@ -8,7 +8,7 @@ import mrlang as mr
 import numpy as np
 import pytest
 import torch
-from mrlang import _infimal, _native, _tape
+from mrlang import _infimal, _mix_solve, _native, _tape
 from mrlang._runtime import solver_library
 from test_algebra import cplx, rel
 from test_infimal import pairs
@@ -45,15 +45,21 @@ def card(library, monkeypatch):
 
     there = types.SimpleNamespace(**vars(solver_library("cpu")))
     there.mrlang_cpu_layer = on_card("layer")
+    there.mrlang_cpu_each = on_card("each")
+    there.mrlang_cpu_least_squares = on_card("least_squares")
+    there.mrlang_cpu_least_squares_cg = on_card("least_squares_cg")
+    there.mrlang_cpu_small = on_card("small")
+    there.mrlang_cpu_small_room = on_card("small_room")
     there.mrlang_cpu_lanczos = solver_library("cpu").mrlang_cpu_lanczos
 
-    def run(solve):
+    def run(solve, needed=True):
         with monkeypatch.context() as patch, torch.no_grad():
             patch.setattr(_native, "solver_library", lambda kind, wide=False: there)
             out = solve()
-        assert calls
+        assert calls or not needed
         return out
 
+    run.there = there
     return run
 
 
@@ -122,6 +128,91 @@ def test_sums_with_a_second_result(card, monkeypatch, prior):
     want = solve()
     monkeypatch.setattr(_tape, "_on_card", lambda device: True)
     assert rel(card(solve), want) < 2e-6 and rel(want, b) > 0.1
+
+
+@pytest.mark.parametrize("prior", ["TotalVariation", "TotalGeneralizedVariation"])
+@pytest.mark.parametrize("held", ["whole", "in halves"])
+@pytest.mark.parametrize(
+    "size", [(35, 17, 70), (2, 33, 9, 64), (3, 1, 5), (3, 70, 130)]
+)
+def test_a_turn_in_one_sweep(card, library, monkeypatch, size, held, prior):
+    """Blocks whose neighbours are other blocks, along every axis and around the end."""
+    b, start = cplx(*size, seed=4), cplx(*size, seed=6)
+    weights = cplx(*size, seed=5).real.abs() + 0.5
+    axes = (-2, -1) if size[-1] == 130 else (-3, -2, -1)  # of slices
+    how = {}
+    if prior == "TotalVariation" and len(size) == 3:
+        how["where"] = torch.rand(size, generator=torch.Generator().manual_seed(4))
+
+    def solve():  # with a plan of its own
+        near = getattr(P, prior)(axes, 0.05, **how)
+        return mr.pridu(mr.Diagonal(weights), b, near, step=0.5, iters=5, x0=start)
+
+    monkeypatch.setattr(_tape, "_HALVED", 0 if held == "in halves" else 1 << 40)
+    monkeypatch.setenv("MRLANG_HOST_PROCESSORS", "0")  # which any size fills
+    want = solve()
+    monkeypatch.setattr(_tape, "_on_card", lambda device: True)
+    widest = card_on_host.ctypes.c_int.in_dll(library, "card_widest")
+    widest.value = 0
+    assert rel(card(solve), want) < 2e-6 and rel(want, b) > 0.05
+    if len(axes) == 3:
+        assert widest.value == 512  # threads of a block, which other passes do not have
+        monkeypatch.setenv("MRLANG_HOST_PROCESSORS", "84")
+        widest.value = 0
+        assert (
+            rel(card(solve), want) < 2e-6 and widest.value == 256
+        )  # too few for a card
+
+
+@pytest.mark.parametrize("started", [False, True])
+@pytest.mark.parametrize("size", [(35, 17, 70), (3, 40, 130)])
+def test_admm_between_its_solves_in_one_sweep(
+    card, library, monkeypatch, size, started
+):
+    b = cplx(*size, seed=4)
+    weights = cplx(*size, seed=5).real.abs() + 0.5
+    axes = (-2, -1) if size[-1] == 130 else (-3, -2, -1)
+    how = {"x0": cplx(*size, seed=6)} if started else {}
+
+    def solve():
+        near = P.TotalVariation(axes, 0.05)
+        N = mr.Diagonal(weights)
+        return mr.admm(N, b, near, rho=0.3, iters=5, cg_iters=2, **how)
+
+    monkeypatch.setenv("MRLANG_HALVES", "0")  # whose rounding would hide the rest
+    monkeypatch.setenv("MRLANG_HOST_PROCESSORS", "0")
+    want = solve()
+    monkeypatch.setattr(_tape, "_on_card", lambda device: True)
+    widest = card_on_host.ctypes.c_int.in_dll(library, "card_widest")
+    widest.value = 0
+    assert rel(card(solve), want) < 2e-6 and rel(want, b) > 0.05
+    if len(axes) == 3:
+        assert widest.value == 512
+
+
+@pytest.mark.parametrize("prior", ["TotalVariation", "TotalGeneralizedVariation"])
+def test_a_gradients_turn_in_one_sweep(card, library, monkeypatch, prior):
+    size, turns = (35, 17, 70), []
+    b, y = cplx(*size, seed=4), cplx(*size, seed=6)
+    weights = cplx(*size, seed=5).real.abs() + 0.5
+    widest = card_on_host.ctypes.c_int.in_dll(library, "card_widest")
+
+    def solve():
+        near = getattr(P, prior)((-3, -2, -1), 0.05)
+        given = b.clone().requires_grad_()
+        with torch.enable_grad():
+            x = mr.pridu(mr.Diagonal(weights), given, near, step=0.5, iters=5)
+            widest.value = 0
+            (x.conj() * y).real.sum().backward()
+        turns.append(widest.value)
+        return given.grad
+
+    monkeypatch.setattr(_tape, "_HALVED", 0)
+    monkeypatch.setenv("MRLANG_HOST_PROCESSORS", "0")
+    want = solve()
+    monkeypatch.setattr(_tape, "_on_card", lambda device: True)
+    assert rel(card(solve), want) < 1e-4 and rel(want, y) > 0.05
+    assert turns == [0, 512]
 
 
 def smooth(prior, size):
@@ -303,3 +394,150 @@ def test_a_wavelet_slope_keeps_its_point(
     assert calls
     assert torch.equal(point, kept), (rel(point, kept), rel(got, want))
     assert rel(got, want) < 2e-6
+
+
+@pytest.fixture
+def least(library, card, monkeypatch):
+    """``card`` for ``mr.least_squares``, with a card's way through Python."""
+    steps = library.mrlang_cuda_solves
+
+    def run(solve, needed=True):
+        with monkeypatch.context() as patch:
+            patch.setattr(_mix_solve, "_on_card", lambda device: True)
+            patch.setattr(card.there, "mrlang_cpu_solves", steps, raising=False)
+            return card(solve, needed)
+
+    return run
+
+
+@pytest.mark.parametrize("method", ["lsqr", "lsmr"])
+@pytest.mark.parametrize("damp", [0.0, 0.35])
+@pytest.mark.parametrize("size", [(9, 4), (4, 9), (3, 40)])
+def test_bidiagonalization(least, method, damp, size):
+    """Fewer samples than unknowns, or more: sums of different numbers of parts."""
+    (m, n), many = size, 170 if size[0] == 3 else 1
+    a = cplx(m, n, many, seed=1)
+    A, b = mr.Mix(a, (n, many)), cplx(m, many, seed=2)
+
+    def solve(**how):
+        how = {"iters": 60, "check": 1, "damp": damp, "tol": 1e-5} | how
+        return mr.least_squares(A, b, method=method, **how)
+
+    got, want = least(solve), solve()
+    assert got.converged and want.converged
+    assert abs(got.iterations - want.iterations) <= 1
+    assert got.normal_residual <= 1e-5 * got.initial_normal_residual
+    each = a.movedim(-1, 0).cdouble()
+    more = torch.cat([each, damp * torch.eye(n).expand(many, n, n)], 1)
+    right = torch.cat([b.mT.cdouble(), torch.zeros(many, n)], 1)[..., None]
+    ref = torch.linalg.pinv(more, rtol=1e-10) @ right
+    assert rel(got.x, ref[..., 0].mT) < 1e-4
+    few = least(lambda: solve(iters=3)), solve(iters=3)
+    assert rel(few[0].x, few[1].x) < 2e-6 and few[0].iterations == 3
+
+
+def test_a_card_waits_only_to_look(least, library):
+    """The rotations stay on the card."""
+    A, b = mr.Mix(cplx(9, 6, seed=1), (6,)), cplx(9, seed=2)
+    reads = library.mrlang_cuda_solver_reads
+    reads.restype = card_on_host.ctypes.c_int64
+
+    def waits(iters):
+        before = reads()
+        how = {"iters": iters, "check": 100, "tol": 1e-7}
+        least(lambda: mr.lsmr(A, b, **how))
+        return reads() - before
+
+    assert waits(2) == waits(5)
+
+
+@pytest.mark.parametrize("solve", [mr.lsqr, mr.lsmr])
+@pytest.mark.parametrize("scale", [1.0, 1e-25, 1e12])
+def test_bidiagonalization_ends(least, solve, scale):
+    """Data of any size, a system that one step solves, and data that give nothing."""
+    A, b = mr.Diagonal(torch.tensor([0.0, 2.0])), scale * torch.tensor([0, 1j])
+    out = least(lambda: solve(A, b))
+    assert out.converged and rel(out.x / scale, torch.tensor([0, 0.5j])) < 1e-6
+    out = least(lambda: solve(A, b.flip(0)))
+    assert out.converged and out.iterations == 0 and not out.x.any()
+
+
+@pytest.mark.parametrize("method", ["auto", "direct", "cg", "lsqr", "lsmr"])
+def test_undersampled_sense(least, method):
+    """The solvers of one problem, the direct one in batches."""
+    grid = 24, 20
+    maps = cplx(6, *grid, seed=1) + 1
+    mask = torch.zeros(grid)
+    mask[1::3] = 1
+    A = mr.Sense(maps, mask=mask)
+    b = A(cplx(*grid, seed=2)) + 0.05 * A(cplx(*grid, seed=3))
+
+    def solve():
+        how = {"damp": 0.4, "tol": 1e-5, "iters": 200, "allow_normal": method == "auto"}
+        return mr.least_squares(A, b, method=method, **how)
+
+    got = least(solve)
+    want = mr.cg(A.N, A.H(b), lam=0.16, iters=400, tol=1e-7)
+    assert got.converged and rel(got.x, want) < 2e-4
+    assert got.method == ("direct" if method == "auto" else method)
+    assert (got.iterations > 0) == (got.method != "direct")
+
+
+@pytest.mark.parametrize("single", [False, True])
+@pytest.mark.parametrize(
+    "rows, cols, places, shared",
+    [(5, 2, 7, 3), (9, 6, 30, 1), (12, 9, 6, 1), (12, 10, 2, 40), (4, 1, 600, 1)],
+)
+def test_small_systems(least, single, rows, cols, places, shared):
+    """Unknowns that a thread keeps or that need room, and matrices of many vectors."""
+    w = cplx(rows, cols, 1, places, seed=1).expand(rows, cols, shared, places)
+    A, b = mr.Mix(w, (cols, shared, places)), cplx(rows, shared, places, seed=2)
+
+    def solve(**how):
+        how = {"lam": 0.7, "tol": 1e-5, "project": "rhs", "single": single} | how
+        return _mix_solve.shifted(A, b, **how)
+
+    want = solve()
+    for tile in (None, 1, 4, 1000):
+        assert rel(least(lambda t=tile: solve(tile=t)), want) < 1e-6
+
+
+@pytest.mark.parametrize("cols", [3, 10])
+@pytest.mark.parametrize("project", ["rhs", "solution"])
+def test_small_systems_with_a_weak_shift(least, cols, project):
+    """Two equal columns at half of the places."""
+    w = cplx(12, cols, 9, seed=1)
+    w[:, 1, ::2] = w[:, 0, ::2]
+    A = mr.Mix(w, (cols, 9))
+    b = cplx(*(A.oshape if project == "rhs" else A.ishape), seed=2)
+    m = w.movedim(-1, 0).cdouble()
+    inverse = torch.linalg.pinv(m, rtol=1e-12)
+    ref = (inverse if project == "rhs" else inverse.mH) @ b.mT[..., None].cdouble()
+    for tile in (None, 2):
+        got = least(
+            lambda t=tile: _mix_solve.shifted(A, b, lam=1e-9, project=project, tile=t)
+        )
+        assert rel(got, ref[..., 0].mT) < 1e-5
+
+
+def test_small_systems_refuse(least):
+    """What is wrong is counted on the card and said here."""
+    A, b = mr.Mix(cplx(5, 2, 300, seed=1), (2, 300)), cplx(2, 300, seed=2)
+    for change, said in ((float("nan"), "right side"), (1.0, "residual")):
+        bad = b.clone()
+        bad[1, 270] *= change
+        with pytest.raises(FloatingPointError, match=said):
+            least(lambda b=bad: _mix_solve.shifted(A, b, lam=0.5, tol=1e-12))
+
+
+def test_the_timed_choice(least):
+    """Every method converges there, and the choice is among them."""
+    maps = cplx(4, 16, 12, seed=1) + 1
+    mask = (cplx(16, 12, seed=2).real > -0.3).float()
+    A = mr.Sense(maps, mask=mask)
+    b = A(cplx(16, 12, seed=3))
+    plan = least(
+        lambda: mr.tune_least_squares(A, b, damp=0.5, allow_normal=True, rounds=3)
+    )
+    timed = {t.method for t in plan.trials if t.rejection is None}
+    assert timed == {"cg", "lsqr", "lsmr"} and plan.method in timed

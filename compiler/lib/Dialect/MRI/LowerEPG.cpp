@@ -53,6 +53,7 @@
 #include "mlir/Pass/PassRegistry.h"
 
 #include "Arithmetic.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallSet.h"
@@ -655,7 +656,9 @@ private:
   Value absorb;     // cells: what the semisolid pool keeps, by B1, by B0; with
                     // dipolar order each the entries 00, 01 and 11 of a matrix
   // On the way back.
-  DenseMap<std::pair<Value, int64_t>, Value> written; // cells, while on the tape
+  // Cells, while on the tape, in the order they were written: `either` goes through
+  // them, and two builds of one form must give the same code.
+  llvm::MapVector<std::pair<Value, int64_t>, Value> written;
   DenseMap<int64_t, Value> columns;                   // of the row on the tape
   struct Read {
     Value v, map;
@@ -1028,7 +1031,11 @@ void Emitter::readShape(Value i, Value flags) {
       // Past the grid the table is held, and has no slope.
       Value outside = below(last, at);
       at = m.select(outside, last, at);
-      at = m.select(below(at, m.cst(0.0)), m.cst(0.0), at);
+      // In the capacity-zero CPU worker, send unordered places to zero
+      // before fptosi, so NaN cannot produce a poison gather address.
+      auto low = op.getCapacity() == 0 ? arith::CmpFPredicate::ULT
+                                       : arith::CmpFPredicate::OLT;
+      at = m.select(ordered(low, at, m.cst(0.0)), m.cst(0.0), at);
       Value knot = b.create<arith::FPToSIOp>(loc, m.integer(), at);
       Value top = b.create<arith::IndexCastOp>(loc, b.getI32Type(), m.isub(bins, m.index(2)));
       if (m.lanes > 1)

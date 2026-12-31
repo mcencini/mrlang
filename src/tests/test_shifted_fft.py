@@ -261,3 +261,18 @@ def test_complex_power_across_chunks():
     assert _shifted._equal_power(z, ref)
     z[-1, -1] = 2**-40 - 5j
     assert not _shifted._equal_power(z, ref)
+
+
+def test_recheck_fourier_cancellation_after_source_changes():
+    coils = mr.Coils(torch.tensor([[1.0, 2.0, 3.0, 4.0], [1.0, 1.0, 1.0, 1.0]]), (4,))
+    f = mr.FFT(coils.oshape, axes=-1, centred=False)
+    source = torch.ones(4, 2).T
+    a = mr.Diagonal(source) @ f @ coils
+    b = torch.ones(4, dtype=torch.complex64)
+    initial = _shifted.solve(a, b, method="auto", lam=0.5)
+    source[0, 1] = 2
+    with pytest.raises(ValueError, match="varying magnitude"):
+        _shifted.solve(a, b, method="auto", lam=0.5)
+    source[0, 1] = 1
+    restored = _shifted.solve(a, b, method="auto", lam=0.5)
+    torch.testing.assert_close(restored.x, initial.x)

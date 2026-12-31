@@ -86,6 +86,7 @@ struct Whole {
   cx *p;
   MRLANG_HD cx operator[](int64_t i) const { return p[i]; }
   MRLANG_HD Held held(cx a) const { return a; }
+  MRLANG_HD cx read(Held a) const { return a; }
   MRLANG_HD void keep(int64_t i, Held a) const { p[i] = a; }
   MRLANG_HD void put(int64_t i, cx a) const { p[i] = a; }
   MRLANG_HD Whole operator+(int64_t n) const { return {p + n}; }
@@ -96,7 +97,9 @@ struct Halved {
   Half *p;
   float unit, per; // per = 1 / unit
   MRLANG_HD cx operator[](int64_t i) const {
-    const Half h = fetched(p + i);
+    return read(fetched(p + i));
+  }
+  MRLANG_HD cx read(Held h) const {
     return {real(unit * widen(h.x)), real(unit * widen(h.y))};
   }
   MRLANG_HD Held held(cx a) const { return {narrow(per * float(a.x)), narrow(per * float(a.y))}; }

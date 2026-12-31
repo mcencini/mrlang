@@ -77,6 +77,95 @@ def _read(model, x: torch.Tensor) -> Formula:
     return made
 
 
+def _smooth(formula: Formula) -> None:
+    # Require explicit coverage when new scalar opcodes are added.
+    smooth = set(
+        "const load add sub mul div atan2 pow exp log sqrt sin cos tanh erf".split()
+    )
+    ops = formula.table.view(torch.int32)[:, 0].unique().tolist()
+    for op in ops:
+        name = _equation.OPERATIONS[op]
+        if name not in smooth:
+            raise NotImplementedError(f"second-order signal equation excludes {name}")
+
+
+def _trace_jvp(model, x, direction, *fixed):
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    def tangent(p, d, *args):
+        # A first derivative can be constant. Keep the bound directions
+        # as explicit graph inputs when differentiating it a second time.
+        return torch.func.jvp(lambda z: model(z, *args), (p,), (d,), strict=not args)[1]
+
+    # Differentiate fake arrays before naming the voxel operations.
+    # Remove dead primal outputs and forward-AD layout queries.
+    graph = make_fx(tangent, tracing_mode="fake", _allow_non_fake_inputs=True)(
+        x, direction, *fixed
+    )
+    for node in graph.graph.nodes:
+        if node.op != "call_function":
+            continue
+        if node.target == torch.ops.aten.detach.default or (
+            torch.Tag.nondeterministic_seeded in getattr(node.target, "tags", ())
+        ):
+            raise NotImplementedError(f"cannot lower {node.target} in a signal JVP")
+    graph.graph.eliminate_dead_code()
+    graph.recompile()
+    return graph
+
+
+def directional(model, x, direction, jvp) -> tuple[Formula, Formula]:
+    """Lower F(p) and F'(p)d with d bound as a voxel map. The ordinary formula
+    writer then differentiates only p, in either direction of application."""
+    try:
+        primal = _read(model, x)
+        _smooth(primal)
+        rule = _trace_jvp(model, x, direction) if jvp is None else jvp
+
+        def tangent(p):
+            d = p.like(p.nodes.known(direction, p.voxels), None, p.shape, p.voxels)
+            return rule(p, d)
+
+        result = _read(tangent, x)
+        _smooth(result)
+    except (NotImplementedError, MemoryError, torch.OutOfMemoryError):
+        raise
+    except Exception as error:
+        raise NotImplementedError(
+            f"cannot lower second-order signal equation: {error}"
+        ) from error
+    if result.contrasts != primal.contrasts:
+        raise ValueError("JVP and signal must have the same number of contrasts")
+    return primal, result
+
+
+def mixed_directional(model, x, u, v):
+    """Compile F''(p)[u,v]. The adjoint includes the third derivative."""
+    try:
+        first = _trace_jvp(model, x, u)
+        # The JVP of an affine signal does not read the point. Both
+        # higher products vanish and need no constant image program.
+        if not next(iter(first.graph.nodes)).users:
+            return None
+        rule = _trace_jvp(first, x, v, u)
+
+        def tangent(p):
+            def bind(d):
+                return p.like(p.nodes.known(d, p.voxels), None, p.shape, p.voxels)
+
+            return rule(p, bind(v), bind(u))
+
+        result = _read(tangent, x)
+        _smooth(result)
+        return result
+    except (NotImplementedError, MemoryError, torch.OutOfMemoryError):
+        raise
+    except Exception as error:
+        raise NotImplementedError(
+            f"cannot lower third-order signal equation: {error}"
+        ) from error
+
+
 #: Programs by the equation's nodes: a fit reads its function again at every step.
 _PROGRAMS: dict = {}
 
@@ -260,15 +349,18 @@ class Along:
     last, as a function of images: ``equation(s)``, or ``equation(s, known)`` with
     ``known`` of the same voxels.  It is read once for every kind of image."""
 
-    def __init__(self, equation) -> None:
+    def __init__(self, equation, *, immutable_rows=None) -> None:
         self.equation, self._read, self._tables = equation, {}, []
+        self._immutable_rows = immutable_rows
 
     def _formula(self, x: torch.Tensor, known: torch.Tensor | None) -> Formula:
         key = x.shape, x.dtype, x.device
         if known is None and key in self._read:
             return self._read[key]
         more = () if known is None else (known,)
-        nodes, outputs = _equation.read(lambda s: self.equation(s, *more), x)
+        nodes, outputs = _equation.read(
+            lambda s: self.equation(s, *more), x, immutable_rows=self._immutable_rows
+        )
         made = Formula(nodes, outputs, x.shape[-1], 1 + x.is_complex())
         if nodes.double and not _only_near(made):
             raise NotImplementedError(

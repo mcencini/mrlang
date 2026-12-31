@@ -23,9 +23,10 @@ import card_on_host
 import mrlang as mr
 import pytest
 import torch
-from mrlang import _composed
+from mrlang import _composed, _native, _runtime
 from mrlang._lattice import Fold
 from mrlang._linop import FFT, Multiply, _Compose
+from mrlang._sampled import Sampled
 from test_composed import (
     REFUSED,
     _alike_along,
@@ -130,6 +131,26 @@ def bases(d: Draw) -> list:
     return A if r.random() < 0.3 else [f.H for f in reversed(A)]
 
 
+def padded(d: Draw) -> list:
+    """Samples of a few coefficients each, some of them padding, of several coils: a
+    launch may end the samples of one coil and begin those of the next."""
+    r = d.r
+    grid, few = d.some((4, 6, 8), (6, 8, 12)), r.choice([2, 3, 3, 5])
+    coils, frames, shots = (
+        r.choice([2, 3, 4, 6]),
+        r.choice([2, 5, 16]),
+        r.choice([3, 24]),
+    )
+    at = [torch.randint(n, (frames, shots), generator=d.g) for n in grid]
+    at = torch.stack(at, -1)
+    at[torch.rand(frames, shots, generator=d.g) < 0.3] = -1
+    weights = d.cplx(frames, shots) if r.random() < 0.5 else None
+    S = Sampled(at, (coils, few, *grid), 2, weights, d.cplx(few, frames))
+    F = d.transform(S.ishape, (2, 3), False) if r.random() < 0.3 else []
+    A = [*F, S]
+    return A if r.random() < 0.7 else [f.H for f in reversed(A)]
+
+
 FAMILIES = {
     "small": lambda d: drawn(d.r.randrange(1 << 40), 24, odd=d.r.random() < 0.3),
     "folds": lambda d: _coils_that_fold(d.r.randrange(1 << 40), 24),
@@ -142,6 +163,7 @@ FAMILIES = {
     "lattice": lattice,
     "uneven": uneven,
     "bases": bases,
+    "padded": padded,
     **KINDS,
     "kernels": kernels,
     "expanded": expanded,
@@ -245,3 +267,51 @@ def test_every_way_gives_the_image(kind, library, monkeypatch):
         good += refused is None
     if kind != "kernels" or ran.keys() & PROCESSOR:
         assert good >= tried // 3, (good, tried)
+
+
+@pytest.mark.parametrize("kind", ASKED or list(FAMILIES))
+def test_a_solvers_loop_runs_every_way(kind, library, monkeypatch):
+    """``A.H @ A`` in the loop of CG in C++, which starts it itself and takes sums from
+    its last store, against CG in double precision.  Few iterations: later ones have
+    the rounding of the first many times over, however the product is done."""
+    if _runtime.solver_library("cpu") is None:
+        pytest.skip("the solvers are not built")
+    lib, _, _ = library
+    monkeypatch.setattr(_composed, "_library", lambda device: _composed._entries(lib))
+    monkeypatch.setattr(_runtime, "line_libraries", lambda: (lib,))
+    # What asks a processor's kernels has to ask this library, not the shipped one.
+    monkeypatch.setattr(_native, "host_settings", lambda: lib.mrlang_lines_tune)
+    monkeypatch.setattr(_composed, "WHOLE_MAPS", 0)
+    host = torch.device("cpu")
+    for seed in range(FIRST, LAST, 5):
+        r, factors = random.Random(seed), FAMILIES[kind](Draw(seed))
+        if not factors or max(math.prod(f.oshape) for f in factors) > 60_000:
+            continue
+        there = _Compose(list(reversed(factors)), simple=True)._factors()
+        N = _Compose([f.H for f in reversed(there)] + there, simple=True)
+        ways = list(_composed.ways(N, host, lacking=False))
+        g = torch.Generator().manual_seed(seed)
+        b = torch.randn(N.ishape, dtype=torch.complex64, generator=g)
+        kept, p = b.clone(), b.to(torch.complex128)
+
+        def exact(v, N=N):
+            for f in reversed(N._factors()):
+                v = applied(f, v)
+            return v
+
+        for _ in range(8):
+            p = exact(p / p.norm().clamp(min=1e-30))
+        lam = 0.1 * float(p.norm()) or 1.0
+        want = torch.zeros_like(p)
+        left = p = b.to(torch.complex128)
+        for _ in range(iters := r.randint(1, 4)):
+            q, size = exact(p) + lam * p, left.norm() ** 2
+            step = size / torch.vdot(p.flatten(), q.flatten()).real
+            want, left = want + step * p, left - step * q
+            p = left + left.norm() ** 2 / size * p
+        for name in r.sample(ways, min(3, len(ways))):
+            made = _composed.composed(N, host, name)
+            got = mr.cg(made, b, lam=lam, iters=iters, tol=0.0)
+            off = float((got - want).norm() / want.norm())
+            assert off < 1e-4, (seed, name, iters, off, N)
+            assert torch.equal(b, kept)

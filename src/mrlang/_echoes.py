@@ -11,7 +11,7 @@ import torch
 from ._autograd import tracked
 from ._joint import SmoothUnknown
 from ._linop import Diagonal, LinearOperator, Mix, RealPart
-from ._nlop import NonlinearOperator, narrowed
+from ._nlop import NonlinearOperator, narrowed, refreshed, written_over
 from ._samples import Factors
 
 #: The proton gyromagnetic ratio over 2 pi, in Hz/T.
@@ -67,6 +67,13 @@ def fat_signal(
 
 def _numbers(v: torch.Tensor):
     """The entries as numbers, or as tensors where one of them is learned."""
+    # Tensor-to-list conversion loses forward tangents under no_grad,
+    # and transformed tensors need not have accessible storage.
+    if v.device.type == "cpu" and (
+        torch.autograd.forward_ad._current_level >= 0
+        or torch._C._are_functorch_transforms_active()
+    ):
+        return v
     return v if torch.is_grad_enabled() and tracked(v) else v.tolist()
 
 
@@ -92,6 +99,10 @@ class MultiEcho(NonlinearOperator):
 
     ``basis`` ``(K, times)`` projects the echoes: another problem, and yours to
     choose.
+
+    On CPU with smooth=None, calling the model on differentiable maps
+    records the signal expression for higher derivatives, including at
+    fixed echo times. Use linearize(x) for a reusable first derivative.
     """
 
     def __init__(
@@ -225,16 +236,41 @@ class MultiEcho(NonlinearOperator):
                 add(w[:, r + 1], scale[r + 1] * other, t)
         return y, p
 
+    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+        # Keep the signal expression live for input curvature even when
+        # the acquisition is fixed. Forward AD also tracks model parameters
+        # under no_grad, where the generic path only sees input tangents.
+        if (
+            x.device.type == "cpu"
+            and self._smooth is None
+            and (
+                (torch.is_grad_enabled() and x.requires_grad)
+                or torch.autograd.forward_ad._current_level >= 0
+                or torch._C._are_functorch_transforms_active()
+            )
+        ):
+            self._check(x)
+            return self._recorded(x)
+        return super().__call__(x)
+
     def _evaluate(self, x: torch.Tensor) -> torch.Tensor:
         return self._run(x, None, False)[0]
 
-    def _derivative(self, x: torch.Tensor, real: bool):
+    def _derivative(self, x: torch.Tensor, real: bool, J=None):
         x = x.detach()
         shape = (self.oshape[0], *self.ishape)
         dtype = torch.bfloat16 if real else torch.complex64
-        w = torch.zeros(shape, dtype=dtype, device=x.device)
+        w = written_over(J, shape, dtype)
+        if w is None:
+            w, J = torch.zeros(shape, dtype=dtype, device=x.device), None
+        else:
+            w.zero_()
         y, p = self._run(x, w, real)
-        R = RealPart(self.ishape, self.reals, p[self.reals] if real else None)
+        scale = p[self.reals] if real else None
+        if J is not None:
+            return y, refreshed(J, scale)
+        # A copy: the next derivative is written over this one, and ``x`` is not ours.
+        R = RealPart(self.ishape, self.reals, scale.clone() if real else None)
         J = Mix(w, self.ishape) @ R
         return y, J if self._smooth is None else J @ self._smooth
 
@@ -245,7 +281,7 @@ class MultiEcho(NonlinearOperator):
         # Real but for one amplitude, and in half precision, as LookLocker's.
         real = self._field is None and self.fat is None and self.reals == 1
         real = real and (self.basis is None or not self.basis.is_complex())
-        return self._derivative(x, real and 1 <= len(self.ishape) - 1 <= 3)
+        return self._derivative(x, real and 1 <= len(self.ishape) - 1 <= 3, J)
 
     def linearize(self, x: torch.Tensor) -> LinearOperator:
         return self._evaluate_and_linearize(x)[1]
@@ -338,7 +374,7 @@ class InversionMultiEcho(MultiEcho):
         return y, p
 
     def _approximate(self, x: torch.Tensor, J: LinearOperator | None):
-        return self._derivative(x, False)
+        return self._derivative(x, False, J)
 
     def _made_of(self, x: torch.Tensor) -> tuple[Factors, LinearOperator]:
         """The signal and its derivative without an array over all images, and

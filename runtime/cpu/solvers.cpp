@@ -12,11 +12,15 @@
 #include "../adam.h"
 #include "../common/symbol.h"
 #include "../layers.h"
-#include "../least_squares.h"
 #include "../lbfgs.h"
+#include "../least_squares.h"
+#include "../small.h"
 #include "../smooth.h"
 #include "../varpro.h"
 #include "../wavelet.h"
+#ifdef MRLANG_SINGLE
+#include "gmres.h"
+#endif
 #include "sweep.h"
 
 #include <algorithm>
@@ -25,6 +29,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <omp.h>
 #include <type_traits>
 #include <vector>
 
@@ -181,12 +186,12 @@ struct Cpu : Passes<Cpu> {
   template <class P>
   void run(P pass, int64_t n, std::array<int, P::In> in, std::array<int, P::Out> out, bool add) {
     if (collecting) {
-      if constexpr (P::In == 0)
+      if constexpr (P::In == 0 && !TakesWhole<P>::value)
         return later(pass, n, out, add);
       flush(); // the scalars it reads are sums of those before it
     }
-    if constexpr (P::In > 0) {
-      double values[P::In];
+    if constexpr (P::In > 0 || TakesWhole<P>::value) {
+      double values[P::In + 1];
       for (int k = 0; k < P::In; ++k)
         values[k] = slots[in[k]];
       pass.prepare(values);
@@ -207,6 +212,20 @@ struct Cpu : Passes<Cpu> {
     }
     for (int o = 0; o < P::Out; ++o)
       slots[out[o]] = total[o] + (add ? slots[out[o]] : 0.0);
+  }
+
+  /// What the loop holds beside its sums: set by the host, looked at by it, and
+  /// changed by f(the sums in the slots `in`, the numbers).
+  double numbers_held[NUMBERS] = {};
+  const double *held() const { return numbers_held; }
+  void hold(const double *from, int count) { std::copy_n(from, count, numbers_held); }
+  void look(double *to, int count) const { std::copy_n(numbers_held, count, to); }
+  template <class F> void scalar(F f, std::array<int, F::In> in) {
+    flush();
+    double values[F::In];
+    for (int k = 0; k < F::In; ++k)
+      values[k] = slots[in[k]];
+    f.on(values, numbers_held);
   }
 
   bool failed = false; // a kernel that was put off
@@ -1554,6 +1573,14 @@ EXPORT void mrlang_cpu_shrink(void *z, const Layout *l, double t, int threads) {
 
 #ifdef MRLANG_SINGLE
 
+EXPORT int64_t mrlang_cpu_gmres(const Program *a, int64_t n, int64_t width, int64_t limit,
+                                double tol, Complex<double> *basis, Complex<double> *h,
+                                Complex<double> *coeff, GMRESProject project,
+                                GMRESStats *stats, int threads) {
+  Cpu v{threads};
+  return v.done(gmres(v, *a, n, width, limit, tol, basis, h, coeff, project, *stats));
+}
+
 namespace {
 
 /// LANES voxels from i on, or `count` if there are no more.
@@ -1616,6 +1643,41 @@ EXPORT int64_t mrlang_cpu_varpro_along(mrlang_varpro::Implicit *f, int back, int
 
 #endif
 
+#ifdef MRLANG_SINGLE
+
+namespace {
+
+struct Places {
+  int threads;
+  double sums[mrlang_small::COUNTS] = {};
+
+  int workers() const { return threads; }
+  template <class P> void places(const P &pass, int64_t from, int64_t to) {
+#pragma omp parallel for num_threads(threads) schedule(static)                                     \
+    reduction(+ : sums) if (to - from > 64)
+    for (int64_t i = from; i < to; ++i)
+      pass(i, omp_get_thread_num(), sums);
+  }
+  void counted(int count, double *to) const { std::copy_n(sums, count, to); }
+};
+
+} // namespace
+
+/// See small.h.
+EXPORT int64_t mrlang_cpu_small_room(const mrlang_small::Small *s, int weak, int threads) {
+  Places v{threads};
+  return mrlang_small::room(v, *s, weak);
+}
+
+EXPORT int64_t mrlang_cpu_small(const mrlang_small::Small *s, void *room, int weak, double *counts,
+                                int threads) {
+  Places v{threads};
+  mrlang_small::solve(v, *s, static_cast<mrlang_small::cz *>(room), weak, counts);
+  return 0;
+}
+
+#endif
+
 /// See `mix`.  1: they moved by less than `tol`.
 EXPORT int64_t mrlang_cpu_mix(Mixing *m, void **now, void **before, double tol, int threads) {
   Cpu v{threads};
@@ -1657,4 +1719,23 @@ EXPORT int64_t mrlang_cpu_least_squares(const Program *a, const Program *ah, int
                                          int mr, double *stats, int threads) {
   Cpu v{threads};
   return v.done(least_squares(v, *a, *ah, n, m, limit, check, damp, tol, mr, stats));
+}
+
+/// Around a solve by CG or a direct one, see `measure`.
+EXPORT int64_t mrlang_cpu_least_squares_measure(const Program *a, const Program *ah, int64_t n,
+                                                int64_t m, double damp, int end, double *stats,
+                                                int threads) {
+  Cpu v{threads};
+  return v.done(measure(v, *a, *ah, n, m, damp, end != 0, stats));
+}
+
+/// Zero-start CG on a bound adjoint pair. Return this solve's iteration
+/// count directly, without consuming the process-wide solver counters.
+EXPORT int64_t mrlang_cpu_least_squares_cg(const Program *normal, int64_t n, int64_t limit,
+                                            int64_t check, double lam, double tol, int threads) {
+  Cpu v{threads};
+  System system{};
+  system.normal = normal;
+  system.lam = lam;
+  return v.done(cg(v, system, n, 0, tol, limit, check));
 }

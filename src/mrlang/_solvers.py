@@ -33,6 +33,7 @@ from . import (
     _layout,
     _loops,
     _native,
+    _origin,
     _places,
     _precond,
     _stream,
@@ -271,6 +272,8 @@ def square(normal) -> None:
             f"solvers take the normal operator, A.N with A.H(y): this one makes "
             f"{tuple(normal.oshape)} from {tuple(normal.ishape)}"
         )
+    if isinstance(normal, LinearOperator):
+        _origin.renew(normal)
 
 
 def _fitted(normal, b: torch.Tensor):
@@ -578,12 +581,27 @@ def _to(x: torch.Tensor | None, device) -> torch.Tensor | None:
 
 
 def _cg_in_python(
-    normal, b, lam, x0, iters, tol, check, precond=None, drop=0.0, noise=0.0
+    normal,
+    b,
+    lam,
+    x0,
+    iters,
+    tol,
+    check,
+    precond=None,
+    drop=0.0,
+    noise=0.0,
+    *,
+    consume=False,
 ):
     """The same loop in PyTorch: for devices without the native module."""
+    if consume:
+        _loops._check_donation(b, x0, precond, b.device, 0)
     if x0 is None:
         x = torch.zeros_like(b)
-        r = b.clone()
+        # A private correction can donate b. The stopping threshold
+        # below reads its original norm before the first update.
+        r = b if consume else b.clone()
     else:
         x = x0.clone()
         r = b - normal(x)
@@ -756,14 +774,31 @@ def soft_threshold(
     operator of ``t * ||x||_1``.  Entries along ``joint_axes`` share one
     magnitude, their 2-norm, and are shrunk together.  ``where``: factors from 0 to 1
     that broadcast with ``x``, for a threshold that differs from place to place.
-    Works in place, unless it is recorded for a gradient."""
+    Works in place unless recording a gradient or propagating a tangent.
+    At a positive threshold, zero groups have zero first and second
+    derivatives. The threshold boundary itself is nonsmooth."""
     if t <= 0:
         return x
-    if recorded(x, t):
+    # no_grad leaves forward AD enabled. The native in-place kernel
+    # updates only the primal and would leave the input tangent unchanged.
+    fw = torch.autograd.forward_ad
+    dual = fw._current_level >= 0 and any(
+        fw.unpack_dual(v).tangent is not None
+        for v in (x, t, where)
+        if isinstance(v, torch.Tensor)
+    )
+    if recorded(x, t, where) or dual:
         t = torch.as_tensor(t, dtype=x.real.dtype, device=x.device)
-        size = x.abs()
         if joint_axes:
-            size = torch.linalg.vector_norm(x, dim=joint_axes, keepdim=True)
+            # At zero the norm has singular curvature, but shrinkage
+            # with a positive threshold is locally constant. Keep the
+            # zero group out of the norm's backward graph entirely.
+            zero = (x == 0).all(dim=joint_axes, keepdim=True)
+            size = torch.linalg.vector_norm(
+                x.masked_fill(zero, 1), dim=joint_axes, keepdim=True
+            ).masked_fill(zero, 0)
+        else:
+            size = x.abs()
         if where is not None:
             t = t * where.to(x.device, x.real.dtype)
         least = torch.finfo(size.dtype).tiny

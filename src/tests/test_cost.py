@@ -1,6 +1,7 @@
 """What a schedule holds, and which lengths and layouts pay (mrlang._cost)."""
 
 import math
+import types
 
 import mrlang as mr
 import pytest
@@ -184,6 +185,40 @@ def test_a_line_kernel_of_slices_gets_all_coils_in_one_call(monkeypatch):
     assert not _stream._walks(split, card, [], False)
 
 
+@pytest.mark.parametrize(
+    "n, coils, rank, segments, per, one",
+    [
+        ((256, 256), 8, 1, 6, 3, True),  # A40: chains 3.99 ms, one operator 0.93
+        ((256, 256), 8, 4, 2, 1, True),  # 2.99, 1.20
+        ((128, 128, 128), 4, 1, 6, 1, True),  # 61.3, 27.3
+        ((192, 192), 8, 5, 6, 4, False),  # 11.1, 14.3: 30 images, too many for a block
+    ],
+)
+def test_segments_go_together_where_a_block_holds_them(
+    monkeypatch, n, coils, rank, segments, per, one
+):
+    from mrlang import _choices, _encodings, _nufft, _runtime
+    from mrlang._call import extension
+
+    a40 = _choices._reached(_choices.MACHINES["NVIDIA A40"], "cuda")
+    monkeypatch.setattr(_choices, "machine", lambda device: a40)
+    monkeypatch.setattr(
+        _nufft, "_line_lengths", lambda n, device: tuple(2 * k for k in n)
+    )
+    monkeypatch.setattr(_runtime, "lines", lambda: True)
+    monkeypatch.setattr(_runtime, "series_fits", lambda length, images: images <= 8)
+    samples = per * math.prod(n)
+    F = types.SimpleNamespace(
+        traj=torch.zeros(0),
+        spatial=n,
+        _asked=lambda: ((coils, 1, n), (samples, 1e-3, 1.25)),
+    )
+    images = rank * segments
+    both = _encodings._segments_by_score(F, images)
+    given = images, samples, math.prod(n), len(n), 38 << 30, True
+    assert extension().segments_stacked(*given, *both) == one
+
+
 def test_segments_in_one_operator_or_chains_as_an_a40_timed_them():
     """Points off the grid by chains, and what lies on it in one operator."""
     from mrlang._call import extension
@@ -196,9 +231,11 @@ def test_segments_in_one_operator_or_chains_as_an_a40_timed_them():
         (6, 128**3, (128, 128, 128)),
     ):
         given = images, samples, math.prod(spatial), len(spatial), room
-        assert not stacked(*given, True)
-    assert stacked(4, 20 * 192**2, 192**2, 2, room, True)  # many samples, few segments
-    assert stacked(4, int(1.33 * 192**2), 192**2, 2, room, False)  # four cores
+        assert not stacked(*given, True, 0.0, 0.0)
+    many = 20 * 192**2
+    assert stacked(4, many, 192**2, 2, room, True, 0.0, 0.0)  # and few segments
+    few = int(1.33 * 192**2)
+    assert stacked(4, few, 192**2, 2, room, False, 0.0, 0.0)  # four cores
     for coils, segments, n in ((8, 6, 192), (8, 2, 192), (4, 4, 256)):
         assert beside(segments, coils * n**3, room, True)
         assert not beside(segments, coils * n**3, room, False)

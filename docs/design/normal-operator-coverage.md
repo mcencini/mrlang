@@ -102,3 +102,29 @@ frequency sets were: 4 coils 96^3, 4 threads, 70 ms against 117 to 132.
 coordinates along an axis and wherever that library is not built, the
 sets remain. Source of the schedule and all timings:
 `compiler-roadmap.md`, "The CPU schedule".
+
+## Reusing an operator after editing its weights
+
+Keep mutable weights in ordinary PyTorch tensors. It is fine to evaluate
+a retained operator under `torch.inference_mode()` when the maps were
+created outside that mode and carry version counters. Use `torch.no_grad()`
+outside inference mode to create mutable maps without recording a reverse
+graph. For a source already producing inference tensors, follow the
+[versioned copy example](../../src/README.md#updating-maps-between-reconstructions).
+The retained normal tests exercise separate map and mask updates through
+this copy, including writes inside inference mode.
+
+Tensors **created inside** inference mode have no version counter. A write
+can change what a forward operation reads without invalidating the
+operator's derived weights. After editing such maps, reconstruct the
+operator and its normal from the current maps. Simply asking the original
+operator for `.N` again can still return the old weights.
+
+Run `python -m bench.check_inference_normal` on CPU to check this boundary.
+It varies creation of the maps, construction of the operator and evaluation
+independently. The three unit maps give a normal of 3I. Doubling one map
+must change this to 6I. On c8ea5cee the ordinary maps pass all four
+combinations. With inference tensors the retained `A.N`, retained
+`A.H @ A` and reacquired `A.N` all still give 3I. Rebuilding from the
+current maps gives 6I. Rows with `supports_in_place_updates=false` probe an unsupported edit.
+The diagnostic exits nonzero for any stale result, including those rows.

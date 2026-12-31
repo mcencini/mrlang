@@ -225,11 +225,19 @@ The solvers (`runtime/solvers.h`, see [solvers.md](solvers.md)), compared with B
   4 cores 64 slabs of one 64 x 64 coil take 2.1 ms for 3.3; on an A40 2.55 for 9.1, and 32 slabs of
   256 x 256 2.2 for 6.5, with the same memory. `src/tests/test_walk.py` gives it a driver
   that puts off all work and does it in random order within what the events allow.
+  A Toeplitz function on the host goes through the same loop, a frequency set at a time, and there a line
+  kernel waits for its set and lets go of it between two of its passes (`Walk::within`).
+- The smaller, unsliced weights moved to a different device for the slabs
+  obey the same mutation contract. After a PyTorch write their copies, every
+  slab operator on that device, and its saved native launches are rebound;
+  the staging buffers for sliced weights remain. Without a version counter
+  (inference tensors), the moved copy is rebound at each application.
 - Bounce buffers for pageable host memory and prefaulting of host results
   (both in bartorch, see the table above).
 - A staged slab of weights is reused only while PyTorch's version counter
-  of the host array is unchanged; after a write PyTorch cannot see (through
-  NumPy), call `mr.release(op)`.
+  of the host array is unchanged. An inference tensor has no such counter,
+  so its slabs cross again at every application. After a write PyTorch
+  cannot see (through NumPy), call `mr.release(op)`.
 - Several splittable axes (frames and coils), and choosing between them.
 - A second device stream for arithmetic, and more than one card.
 
@@ -314,3 +322,16 @@ coils as kernels of 24, 34 steps), on the A40:
 
 The images of the first and the third differ by 1.2e-4. Of the preparation's
 memory the gridding takes 482 MiB; the adjoint is the highest step.
+
+### Lifetime of whole weights in a streamed product (#257)
+
+A split may reuse an unsliced cross-device copy while its source version
+is unchanged. An inference tensor has no version, so each application
+stages it again. A change discards the device's dependent slab products,
+their recorded launch addresses and the arrays that own those addresses.
+A solve also drops its choice and the host tensors in that choice when the
+split dies. Mutate inputs only between completed applications.
+
+Run `python -m pytest -q src/tests/test_moved_weights.py` on CUDA to
+check the actual copy and refresh against an orthonormal PyTorch FFT.
+The CPU tests exercise cache invalidation and object lifetimes only.

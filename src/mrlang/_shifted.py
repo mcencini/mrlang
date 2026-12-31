@@ -14,6 +14,7 @@ from ._linop import (
     FFT,
     Coils,
     Diagonal,
+    LinearOperator,
     Mix,
     Multiply,
     Sampling,
@@ -35,6 +36,9 @@ class Result(NamedTuple):
 
 _LOCAL = (Diagonal, Sampling, Multiply, Coils, Mix)
 
+#: Where the weights of an encoding may lie for ``mr.least_squares``.
+KINDS = ("cpu", "cuda")
+
 
 def _unitary_fft(transform):
     forward = transform.op if type(transform) is _Adjoint else transform
@@ -53,13 +57,15 @@ def _power(z):
 
 
 def _equal_power(x, y):
-    """Compare complex weights against a broadcast slice with bounded scratch."""
-    if x.numel() > 65536:
+    """Compare magnitudes against a broadcast slice with bounded scratch."""
+    if x.numel() > (65536 if x.device.type == "cpu" else 1 << 24):
         dim = max(range(x.ndim), key=x.size)
         return all(
             _equal_power(a, b)
             for a, b in zip(x.chunk(2, dim), y.chunk(2, dim), strict=True)
         )
+    if not x.is_complex():
+        return torch.equal(x.abs(), y.abs())
     a, ea = _power(x)
     b, eb = _power(y)
     return torch.equal(a, b) and torch.equal(ea, eb)
@@ -136,9 +142,8 @@ def _structure(a):
         factors = a._factors()
         if (
             tuple(map(type, factors)) not in ((NUFFT,), (NUFFT, Coils))
-            or factors[0].traj.device.type != "cpu"
             or factors[0].toeplitz
-            or not _precond._direct_encoding(a, a.N)
+            or not _precond._direct_encoding(a, a.N, kinds=KINDS)
         ):
             raise ValueError("need a direct NUFFT with a verified paired adjoint")
         return "nufft"
@@ -151,14 +156,26 @@ def _structure(a):
         raise ValueError("need full-precision diagonal or coil maps")
     w = as_given(a)
     if (
-        w.device.type != "cpu"
+        w.device.type not in KINDS
         or w.dtype not in (torch.float32, torch.complex64)
         or not w.numel()
         or tracked(w)
         or getattr(a, "_rewritten", False)
     ):
-        raise ValueError("need fixed single-precision CPU weights")
+        raise ValueError("need fixed single-precision weights")
     return "mix" if kind is Mix else "diagonal"
+
+
+def devices(a):
+    """Where the weights and points of an encoding lie."""
+    found = set()
+    for factor in a._factors():
+        op = factor.op if type(factor) is _Adjoint else factor
+        if type(op) is NUFFT:
+            found.add(op.traj.device)
+        elif type(op) is not FFT:
+            found.add(as_given(op).device)
+    return found
 
 
 def _image(x, shape):
@@ -216,7 +233,8 @@ def solve(
 
     Request direct, cg or auto. A supplied CG setting or concrete
     preconditioner requires CG. Only precond="auto" delegates its choice.
-    The original equation must meet tol, even if CG itself stopped earlier.
+    The original equation must meet tol, to the rounding of FP32, even if CG itself
+    stopped earlier.
     """
     if method not in ("auto", "direct", "cg"):
         raise ValueError("method must be auto, direct or cg")
@@ -229,7 +247,13 @@ def solve(
     settings = pinned or any(t is not None for t in (iters, check, x0))
     if method == "direct" and settings:
         raise ValueError("explicit CG settings conflict with a direct solve")
+    # Comparing Fourier gains and cancelling axes must see the same
+    # source revision as the original-equation check at the end.
+    if isinstance(encoding, LinearOperator):
+        encoding._renew()
     local, transform, gain = _coordinates(encoding)
+    if any(d.type != "cpu" for d in devices(encoding)):
+        raise ValueError("need an encoding in host memory")
     kind = _structure(local)
     if live(encoding):
         raise ValueError("need a fixed encoding")
@@ -276,28 +300,36 @@ def solve(
             precond=plan.precond,
         )
     else:
-        # A = B F. In coordinates y = F x, solve (B* B + lam I) y = F b.
-        rhs = b if transform is None else transform(b)
-        if kind == "mix":
-            chosen, reason = "mix", "independent dense Mix blocks"
-            x = _mix_solve.shifted(local, rhs, lam=lam, tol=tol)
-        else:
-            chosen, reason = "diagonal", "pointwise normal"
-            x = _diagonal.shifted(local, rhs, lam=lam, gain=gain)
-        if transform is not None:
-            chosen, reason = "fft_" + chosen, reason + " in Fourier coordinates"
-            if gain is not None:
-                reason += " with constant coil maps on retained FFT axes"
-            x = transform.H(x)
-        elif gain is not None:
-            reason += " with constant-magnitude weights along FFT axes"
-        elif local is not encoding:
-            reason += " after cancelling unitary output FFT"
+        x, chosen, reason = _direct(encoding, b, lam, tol, local, transform, gain, kind)
 
     r = encoding.H(encoding(x)) + lam * x - b
     error = float(torch.linalg.vector_norm(r, dtype=torch.complex128)) / norm
-    if not math.isfinite(error) or error > tol:
+    # Neither this residual nor the one that CG updates is known better than FP32
+    # rounds: where CG ended just below ``tol``, it was chance on which side this fell.
+    if not math.isfinite(error) or error > tol + torch.finfo(torch.float32).eps:
         raise FloatingPointError(
             f"{chosen} ({reason}) missed original residual {error} > {tol}"
         )
     return Result(x, chosen, label, reason, error)
+
+
+def _direct(encoding, b, lam, tol, local, transform, gain, kind):
+    """Apply a verified local reduction before the caller checks its residual."""
+    # A = B F. In coordinates y = F x, solve (B* B + lam I) y = F b.
+    rhs = b if transform is None else transform(b)
+    if kind == "mix":
+        chosen, reason = "mix", "independent dense Mix blocks"
+        x = _mix_solve.shifted(local, rhs, lam=lam, tol=tol)
+    else:
+        chosen, reason = "diagonal", "pointwise normal"
+        x = _diagonal.shifted(local, rhs, lam=lam, gain=gain)
+    if transform is not None:
+        chosen, reason = "fft_" + chosen, reason + " in Fourier coordinates"
+        if gain is not None:
+            reason += " with constant coil maps on retained FFT axes"
+        x = transform.H(x)
+    elif gain is not None:
+        reason += " with constant-magnitude weights along FFT axes"
+    elif local is not encoding:
+        reason += " after cancelling unitary output FFT"
+    return x, chosen, reason

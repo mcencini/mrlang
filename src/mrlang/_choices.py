@@ -34,6 +34,7 @@ import functools
 import math
 import os
 import time
+import uuid
 from dataclasses import asdict, dataclass, fields, replace
 
 import torch
@@ -45,6 +46,9 @@ from ._call import extension
 TRIALS = 5
 #: How many ways are timed so well; of more the first look tells which.
 MANY = 4
+#: Milliseconds of a call below which its first look is the least of a few: read once, a
+#: plane of 0.15 ms was 0.45 in one start of two on an A40.
+BRIEF = 2.0
 #: Seconds after which a trial ends with the ways timed so far, two at least: the
 #: formula that lets them in (``machines::PATIENCE``) may be wrong about the time.
 PATIENCE = 2.0
@@ -146,24 +150,57 @@ def name(device: torch.device) -> str:
         index = torch.cuda.current_device() if device.index is None else device.index
     called = _name(device.type, index)
     if device.type == "cpu":
-        return f"{called}|{torch.get_num_threads()} threads"
+        from ._cpu_target import signature
+
+        return f"{called}|{signature()}|{torch.get_num_threads()} threads"
     return called
 
 
-def _best(run, device: torch.device, least: float = 2e-3, times: int = 3) -> float:
-    """Seconds of ``run``, the least of a few (FFTW: ``measure_execution_time``)."""
+def _best(
+    run,
+    device: torch.device,
+    least: float = 2e-3,
+    times: int = 3,
+    alone: bool = False,
+    behind: bool = False,
+) -> float:
+    """Seconds of ``run``, the least of a few (FFTW: ``measure_execution_time``).
+    ``alone``: the mean of calls in a queue, as in a solver, and of calls that are each
+    waited for.  On a card the first hide what the host does before a launch, up to a
+    quarter of a call of 0.2 ms, and a product is used both ways.  ``behind``: on a
+    card, its own time for calls that wait behind one more of their kind."""
+    card = device.type == "cuda"
 
-    def once(count: int) -> float:
+    def once(count: int, each: bool = False) -> float:
         t0 = time.perf_counter()
+        for i in range(count):
+            run()
+            if card and (each or i == count - 1):
+                torch.cuda.synchronize(device)
+        return time.perf_counter() - t0
+
+    def queued(count: int) -> float:
+        # On an empty card the clock would also see what the host does before the first
+        # launch: 0.3 ms for the kernels of a motion shot at 192^3 on an A40, over the
+        # three calls or so that are timed in a row.
+        stream = torch.cuda.current_stream(device)
+        t0, t1 = (torch.cuda.Event(enable_timing=True) for _ in range(2))
+        run()
+        t0.record(stream)
         for _ in range(count):
             run()
-        if device.type == "cuda":
-            torch.cuda.synchronize(device)
-        return time.perf_counter() - t0
+        t1.record(stream)
+        t1.synchronize()
+        return 1e-3 * t0.elapsed_time(t1)
 
     once(1)
     count = max(1, min(1000, int(least / max(once(1), 1e-7)) + 1))
-    return min(once(count) for _ in range(times)) / count
+    if behind and card:
+        return min(queued(count) for _ in range(times)) / count
+    best = min(once(count) for _ in range(times))
+    if alone and card and count > 1:
+        best = (best + min(once(count, each=True) for _ in range(times))) / 2
+    return best / count
 
 
 def _probe_operator(n: int, device: torch.device):
@@ -325,23 +362,36 @@ def plan_of(name: str) -> str:
     return name.rpartition(" / ")[0].split(": ", 1)[-1]
 
 
-def leading(costs: dict) -> list:
+def leading(costs: dict, held: dict | None = None) -> list:
     """What a card times of ``costs``: the first of them, the way by the rules, the
     fastest by the formula, and the fastest that goes through the volume in another
     manner (planes, launches, images), where the formula is off by other things.  Where
     two of the three are one way, the next by the formula is timed too.  And the fastest
-    with passes that none of these has: the formula orders ways through one plan well,
-    and different plans less so.  On an A40 these hold one within a twentieth of the
-    best in 223 of 225 products (issue 412, replayed from recorded times).  Where there
-    is one plan and all agree there is nothing to time."""
+    of each of two more plans, whose passes none of these has: the formula orders ways
+    through one plan well, and different plans less so.  With one more a slab of motion
+    shots never tried the plan that was fastest, the third by the formula.  On an A40
+    these hold one within a twentieth of the best in 314 of 315 products (issue 412,
+    replayed from recorded times).  Where there is one plan and all agree there is
+    nothing to time.
+
+    And of the plan that is fastest by the formula the way that works in the least of
+    ``held``, bytes: how many images go through a pass at a time says less than the
+    formula has it, and one at a time was the fastest of three (a shot of 3 coils,
+    152^3: 1.26 ms, two at a time 1.36)."""
     order = sorted(costs, key=costs.get)
     manner = {n: n.rpartition(" / ")[2].split()[0] for n in order}
     other = [n for n in order if manner[n] != manner[order[0]]]
     lead = {next(iter(costs)), order[0], *other[:1]}
     if len(lead) == 2:
         lead.update([n for n in order if n not in lead][:1])
-    plans = {plan_of(n) for n in lead}
-    lead.update([n for n in order if plan_of(n) not in plans][:1])
+    plans, more = {plan_of(n) for n in lead}, {}
+    for n in order:
+        if plan_of(n) not in plans:
+            more.setdefault(plan_of(n), n)
+    lead.update(list(more.values())[:2])
+    if held is not None:
+        same = [n for n in order if plan_of(n) == plan_of(order[0])]
+        lead.add(min(same, key=held.get))
     return [n for n in costs if n in lead]
 
 
@@ -407,14 +457,36 @@ def _case(what: str, case: tuple, among, device: torch.device) -> tuple[str, str
     """The machine, and the name that the choice ``what`` in ``case`` has there."""
     machine_name = name(device)
     version = _runtime.identity(torch.device(device).type)
+    if device.type == "cpu" and _wisdom.on():
+        # A new calibration of the same host changes the fitted costs.
+        # Avoid starting a measurement solely to look up an old choice.
+        from . import _cpu_target
+
+        key = f"{machine_name}|{_cpu_target.fft()}"
+        known = _wisdom.get("machines", key)
+        version = version, _cpu_target.calibration(known)
     return machine_name, _wisdom.key(machine_name, version, what, case, among)
 
 
-def remembered(what: str, case: tuple, among, device: torch.device) -> str | None:
+def _origin(key: str, entry: dict) -> dict:
+    """The case identifies a cache slot. A new measurement replaces its trial."""
+    return {
+        "wisdom_key": key,
+        "trial_id": entry.get("trial_id"),
+        "libraries": entry.get("libraries"),
+    }
+
+
+def remembered(
+    what: str, case: tuple, among, device: torch.device
+) -> tuple[str, dict] | None:
     """What ``pick`` found before, for ways that ``case`` alone tells: ``among`` stands
     for their names, which take time to list."""
-    known = _wisdom.get("winners", _case(what, (*case, "lean"), among, device)[1])
-    return None if known is None else known.get("pick")
+    key = _case(what, (*case, "lean"), among, device)[1]
+    known = _wisdom.get("winners", key)
+    if known is None or known.get("pick") is None:
+        return None
+    return known["pick"], _origin(key, known)
 
 
 #: The seconds that the trials within a trial have taken so far.
@@ -423,23 +495,38 @@ _INNER: contextvars.ContextVar[list | None] = contextvars.ContextVar(
 )
 
 
-def _in_turns(ways: dict, close: list, device: torch.device, spent) -> tuple:
+def _in_turns(
+    ways: dict,
+    close: list,
+    device: torch.device,
+    spent,
+    behind: bool = False,
+    preliminary: dict | None = None,
+) -> tuple:
     """Milliseconds of each way in ``close`` that ran, and those that ran in turns, for
-    as long as ``spent()`` leaves patience."""
+    as long as ``spent()`` leaves patience.  ``behind``: as for ``_best``."""
+    queue = {"behind": True} if behind else {}
     took = {}
     if len(close) > MANY:  # one short look at each, and only those near the best again
         for n in close:
-            took[n] = 1e3 * _best(ways[n], device, least=0.0, times=1)
+            took[n] = 1e3 * _best(ways[n], device, least=0.0, times=1, **queue)
+            if took[n] < BRIEF:  # or one late call loses the fastest for good
+                again = 1e3 * _best(ways[n], device, least=0.0, **queue)
+                took[n] = min(took[n], again)
             _give_back(device)
             if len(took) > 1 and spent() > PATIENCE / 2:
                 break
+        # Preserve the screen before the timed turns overwrite its values.
+        if preliminary is not None:
+            preliminary.update(took)
         close = near({n: 1e-3 * took[n] for n in sorted(took, key=took.get)[:MANY]})
     # In turns, so that a machine that is busy for a while is so for all of them; what
     # takes less than a millisecond several times a turn, or its noise decides.
     timed: list = []
     for turn in range(3 if len(close) > 1 else 1):
         for n in close[: len(timed)] if turn else close:
-            again = 1e3 * _best(ways[n], device, least=5e-3, times=1)
+            how = queue or {"alone": True}
+            again = 1e3 * _best(ways[n], device, least=5e-3, times=1, **how)
             took[n] = min(again, took[n]) if turn else again
             _give_back(device)
             if not turn:
@@ -462,15 +549,19 @@ def pick(
     held: dict | None = None,
     among=None,
     told: dict | None = None,
+    behind: bool = False,
 ) -> str:
     """One of the names in ``costs`` (predicted seconds).
 
     ``case``: everything else the choice depends on.  ``runs()`` gives, for each
-    name, a function that applies the operator that way; it is only called
-    where the times are close.  ``stay``: the one predicted fastest is kept
-    unless another takes less than its time by this part.  ``held``: the bytes
-    each works in, where a leaner one is worth some time (``machines::taken``).
-    ``among``: as for ``remembered``.  ``told`` gets what decided, and the times."""
+    name, a function that applies the operator that way, and leaves out what
+    cannot run after all; it is only called where the times are close.
+    ``stay``: the one predicted fastest is kept unless another takes less than
+    its time by this part.  ``held``: the bytes each works in, where a leaner one
+    is worth some time (``machines::taken``).
+    ``among``: as for ``remembered``.  ``told`` gets what decided, and the times.
+    ``behind``: it always runs behind other work on a card, whose queue hides what the
+    host does before a launch."""
     told = {} if told is None else told
 
     def fastest(times: dict) -> str:
@@ -482,6 +573,11 @@ def pick(
     first = fastest(costs)
     if held is not None:
         case = *case, "lean"
+    told.pop("origin", None)
+    told.pop("trial_ms", None)
+    told.pop("shortlist", None)
+    told.pop("preliminary_ms", None)
+    told.pop("finalists", None)
     told["decision"] = "only" if len(costs) == 1 else "formula"
     if len(costs) == 1:
         return first
@@ -490,7 +586,7 @@ def pick(
     )
     known = _wisdom.get("winners", key)
     if known is not None and known.get("pick") in costs:
-        told["decision"] = "wisdom"
+        told.update(decision="wisdom", origin=_origin(key, known))
         return known["pick"]
     close = near(costs)
     if len(close) == 1 or not tries() or runs is None:
@@ -498,19 +594,22 @@ def pick(
     ways = runs()
     if ways is None:
         return first
+    close = [n for n in close if n in ways]
+    close = close or near({n: costs[n] for n in ways})
+    preliminary = {} if what == "passes" and held is not None else None
     before, begun = _INNER.set(inner := [0.0]), time.perf_counter()
 
     def spent() -> float:  # what a way tries for itself, once, is not its own time
         return time.perf_counter() - begun - inner[0]
 
     try:
-        took, timed = _in_turns(ways, close, device, spent)
+        took, timed = _in_turns(ways, close, device, spent, behind, preliminary)
     finally:
         _INNER.reset(before)
         if (outer := _INNER.get()) is not None:
             outer[0] += time.perf_counter() - begun
     best = fastest({n: took[n] for n in timed})
-    told.update(decision="trial", trial_ms=took)
+    told.update(decision="trial", trial_ms=took, shortlist=close)
     if held is not None and best != min(timed, key=took.get):
         told["decision"] = "memory"
     if held is not None:
@@ -519,14 +618,24 @@ def pick(
         first = best
     entry = {
         "what": what,
+        "trial_id": uuid.uuid4().hex,
+        "libraries": _runtime.identity(torch.device(device).type),
         "machine": machine_name,
         "pick": first,
         "ms": {n: round(v, 4) for n, v in took.items()},
         "predicted_ms": {n: round(1e3 * v, 4) for n, v in costs.items()},
     }
+    if preliminary is not None:
+        told.update(preliminary_ms=preliminary, finalists=timed)
+        entry.update(
+            shortlist=list(close),
+            preliminary_ms={n: round(v, 4) for n, v in preliminary.items()},
+            finalists=list(timed),
+        )
     if device.type == "cuda":
         free, total = torch.cuda.mem_get_info(device)
         entry["card_MiB"] = round((total - free) / 2**20)
+    told["origin"] = _origin(key, entry)
     _wisdom.put("winners", key, entry)
     return first
 
@@ -675,9 +784,12 @@ def taken(op) -> bool:
     return all(n == 1 or transforms(n) for n in long)
 
 
-def kernel_of(op, text: str, runs, device: torch.device, ways=("plain", "lines")):
+def kernel_of(
+    op, text: str, runs, device: torch.device, ways=("plain", "lines"), added=False
+):
     """Which of an operator's kernels runs: ``"plain"``, ``"lines"``, or
-    ``"callbacks"``, the library's transform with the rest inside it."""
+    ``"callbacks"``, the library's transform with the rest inside it.  ``added``:
+    ``runs`` adds what it makes to an array, a choice of its own."""
     from ._compile import symbol
 
     parts, lean = [(1, op)], None
@@ -719,6 +831,8 @@ def kernel_of(op, text: str, runs, device: torch.device, ways=("plain", "lines")
     if "plain" in ways:
         costs["plain"] = sum(n * predicted(part, "plain", device) for n, part in parts)
     case = symbol(text, True), tuple((f.ishape, f.oshape) for f in op._factors())
+    if added:
+        case = *case, "added"
     if lean is not None:
         lean = {way: lean[way] for way in costs}
     return pick(repr(op), case, costs, runs, device, held=lean)

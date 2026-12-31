@@ -148,30 +148,37 @@ MRLANG_WISDOM=0 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 taskset -c 3 python src/test
 python -m pytest -q src/tests/test_auto_cg_probe.py
 ```
 
-## A guarded internal plan for one direct encoding
+## Planning a single CPU CG solve
 
-[`_precond.cg_plan`](../../src/mrlang/_precond.py) separates a request
+[`mr.cg_plan`](../../src/mrlang/_precond.py) separates a request
 to choose a preconditioner from the public solver. Supply an encoding
 A, the fixed right side b and the exact settings of the upcoming call.
-Here `top` is a Python number already available for this same A.N.
+For a direct NUFFT, also pass `top`, a Python estimate of the largest
+eigenvalue already available for this same A.N. Cartesian planning
+needs no scale estimate.
 Keep the encoding and its tensors fixed between planning and solving.
 
 ```python
-from mrlang import _precond
+import mrlang as mr
 
 settings = dict(lam=lam, iters=iters)
-plan = _precond.cg_plan(A, b, precond="auto", top=top, **settings)
+plan = mr.cg_plan(A, b, precond="auto", **settings)
 print(plan.eligible, plan.reason)
 x = mr.cg(plan.normal, b, precond=plan.precond, tol=tol, **settings)
+residual = A.H(A(x)) + lam * x - b
+if not residual.norm() <= tol * b.norm():
+    raise RuntimeError("missed original equation tolerance")
 ```
 
-Only the internal helper accepts this request. A default, explicit
+Only the planner accepts this request. A default, explicit
 `None` or supplied operator passes through unchanged. A spelling error
 raises. `eligible` records successful automatic setup. Declining an
 automatic request returns the same A.N and no preconditioner. The
 automatic circulant spends its spectrum on the inverse during binding,
 so this plan is for **one solve**. It delegates no choice of solver,
 shift, tolerance, initial state or iteration cap.
+
+### Direct NUFFT circulant
 
 The [normal facts](weighted-normal-facts.md) used here are narrow.
 Accept a direct forward NUFFT (`toeplitz=False`), optionally after
@@ -197,3 +204,51 @@ FP32 range. It never silently lifts a shift or calculates a new scale.
 using A.H(A(x)) on direct radial and six-coil radial data. The earlier
 timing tables used default normals. They do not measure performance
 of this restricted plan, which also scans inputs for finiteness.
+
+### Cartesian SENSE Jacobi
+
+For A = D F C with coil expansion C, a unitary FFT F on every spatial
+axis and sample weights D, every entry in each coil's Fourier matrix
+has squared magnitude 1/n. Thus the diagonal of AᴴA + λI is
+
+    h[j] = λ + Σ_c |C[c,j]|² mean_k |D[c,k]|².
+
+A positive shift makes 1/h a positive definite diagonal preconditioner.
+The plan checks that A.N still contains the original forward factors and
+their adjoint partners. A rewritten normal such as one with complex
+weights already combined into a single power diagonal can be refused.
+The calculation uses fixed single-precision CPU factors and accumulates
+one coil at a time in double precision. It checks the shifted range
+before rounding the inverse to one real FP32 image.
+
+The planner requires at least 4,096 image elements, ten requested
+iterations, spare storage for four complex images and a budget of at
+least sixteen. These are setup guards, with no bound on total process
+memory. The ratio max(h)/min(h) is a lower bound on the spectral
+condition number by the coordinate Rayleigh quotients. The planner
+declines ratios below ten. This threshold is a heuristic. Large
+diagonal variation alone does not guarantee faster convergence or
+a reduction in total cost.
+
+Run `PYTHONPATH=src taskset -c 2 python src/tests/bench_cg_jacobi.py`
+for six smooth normalized coil maps under an irregular 70% Bernoulli
+mask. The gain ramp multiplies all maps from 0.05 to 1 across the
+image, moving the shifted diagonal ratio from 1 to about 148.
+The shift was 0.003 with tolerance 3e-6 and 300 steps allowed.
+Eight paired rounds after warmup alternated order on one pinned
+Xeon Platinum 8573C thread with a focused CPU build, JIT enabled
+and PyTorch 2.16.0+cpu. Times are medians in ms on a shared host.
+Both totals include planning. Caps give the first multiple of the
+five-step check interval reproducing the returned image bit for bit
+on a separate replay, an indirect measure of iteration count.
+
+| Grid | Maps | Automatic choice | Auto setup | Plain total | Auto total | Plain / auto caps |
+|---|---|---|---:|---:|---:|---:|
+| 64² | Normalized | None | 1.51 | 6.73 | 7.00 | 30 / 30 |
+| 64² | Ramp | Jacobi | 1.46 | 12.52 | 7.07 | 65 / 25 |
+| 128² | Normalized | None | 2.13 | 24.08 | 23.11 | 35 / 35 |
+| 128² | Ramp | Jacobi | 3.03 | 45.87 | 25.66 | 70 / 30 |
+
+All independently recomputed relative residuals were below 2.81e-6.
+The normalized cases paid setup time and ran identical CG algorithms.
+Their timing differences illustrate host variation.

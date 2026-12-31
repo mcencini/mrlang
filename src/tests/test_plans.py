@@ -2,6 +2,7 @@
 reasons, and one of them taken by its name."""
 
 import ctypes
+import re
 import subprocess
 import types
 
@@ -26,7 +27,7 @@ void of(int which) {
   if (which == 0) limits = {64, 4, short_ones, few, nullptr, true, true};
   if (which == 0) limits.made = true;
   if (which == 1) limits = {64, 4, short_ones, few, any_cut, false, false, true};
-  if (which == 1) limits.made = limits.halves = limits.groups = true;
+  if (which == 1) limits.made = limits.halves = limits.groups = limits.orders = true;
   if (which == 2) limits = {4, 1, short_ones, nullptr, nullptr};
 }
 void *mrlang_lines_any(const Factor *f, int64_t count, int64_t *, const char **why) {
@@ -92,6 +93,7 @@ def planner(tmp_path_factory):
     out = tmp_path_factory.mktemp("plans")
     (out / "plans.cpp").write_text(UNIT)
     how = ["-O1", "-std=c++17", "-fPIC", "-shared", f"-I{card_on_host.RUNTIME}"]
+    how += card_on_host.LOADABLE
     built = out / "plans.so"
     subprocess.run(
         [card_on_host.COMPILER, *how, out / "plans.cpp", "-o", built], check=True
@@ -197,6 +199,32 @@ def test_ways_through_a_volume_of_coils(planner, monkeypatch):
     assert (lacks.state, lacks.why) == (NOT_COMPILED, "three trips through a volume")
     assert planner.asked(three.name.encode()) == b"three trips through a volume"
     assert planner.asked(five.name.encode()) == b""
+
+
+def test_the_transforms_along_the_outer_axes_go_in_either_order(planner, monkeypatch):
+    """So that the pass with the maps can go along rows, not planes, of a volume: one
+    way with either order beside each other, with as many bytes, and only on a card."""
+    n, whole = (8, 12, 10), (2, 8, 12, 10)
+    C = mr.Coils(torch.randn(whole, dtype=torch.complex64), n)
+    outer = FFT(whole, (1, 2))
+    w = Multiply(torch.rand(*n).to(torch.complex64), whole)
+    line = r"line([01])\(1\|0\) line([01])\(0\|1\)"
+    for which, orders in (0, [("0", "1")]), (1, [("0", "1"), ("1", "0")]):
+        found = _plans(planner, monkeypatch, which, [C, outer, w])
+        run = [c for c in found if c.state == ELIGIBLE and c.name.startswith("3d")]
+        got = {m.groups(): c for c in run if (m := re.search(line, c.name))}
+        assert sorted(got) == orders and got["0", "1"].chosen
+        assert len({c.bytes for c in got.values()}) == 1
+    # There and back, both ways round alike: they still meet in one pass.
+    found = _plans(planner, monkeypatch, 1, [C, outer, w, outer.H, C.H])
+    names = [c.name for c in found if c.state == ELIGIBLE]
+    for a, b in ((0, 1), (1, 0)):
+        assert any(f"line{a}(1|0) round{b} line{a}(0|1)" in name for name in names)
+    # A weight between the two keeps them where they are.
+    v = Multiply(torch.rand(*n).to(torch.complex64), whole)
+    apart = [C, FFT(whole, (1,)), v, FFT(whole, (2,))]
+    names = [c.name for c in _plans(planner, monkeypatch, 1, apart)]
+    assert names and not any(re.search("line1.*line0", name) for name in names)
 
 
 def test_no_plan_has_a_part_for_every_row(planner, monkeypatch):

@@ -13,18 +13,21 @@ FRAMES = 8
 SIZE = N * N * RANK
 
 
-def pack(weights, width):
+def pack(weights, width, *, dtype=torch.int8):
     """One FP32 scale per contiguous spatial block within a triangular entry."""
     if weights.dtype != torch.float32 or not torch.isfinite(weights).all():
         raise ValueError("need finite real FP32 coefficients")
     if width <= 0 or weights[0].numel() % width:
         raise ValueError("block must divide the spatial grid")
+    if dtype not in (torch.int8, torch.int16):
+        raise ValueError("need signed 8- or 16-bit codes")
+    limit = torch.iinfo(dtype).max
     blocks = weights.reshape(len(weights), -1, width)
     peak = blocks.abs().amax(dim=-1, keepdim=True)
-    scale = torch.where(peak == 0, 1.0, peak / 127)
+    scale = torch.where(peak == 0, 1.0, peak / limit)
     if not (scale > 0).all():
         raise ValueError("scale underflow")
-    code = (blocks / scale).round().clamp(-127, 127).to(torch.int8)
+    code = (blocks / scale).round().clamp(-limit, limit).to(dtype)
     return code, scale
 
 

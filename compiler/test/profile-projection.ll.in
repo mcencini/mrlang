@@ -1,0 +1,124 @@
+%244 = shl i64 %34, $ALLOC
+%245 = alloca <$LANES x float>, i64 %244, align $ALIGN
+br label %246
+246:
+%247 = phi i64 [ %251, %249 ], [ 0, %231 ]
+%248 = icmp slt i64 %247, %244
+br i1 %248, label %249, label %252
+249:
+%250 = getelementptr <$LANES x float>, ptr %245, i64 %247
+store <$LANES x float> zeroinitializer, ptr %250, align $ALIGN
+%251 = add i64 %247, 1
+br label %246
+252:
+%253 = udiv i64 %82, %34
+br label %254
+254:
+%255 = phi i64 [ %1502, %1501 ], [ 0, %252 ]
+%256 = icmp slt i64 %255, %253
+br i1 %256, label %257, label %1503
+257:
+%258 = icmp sgt i64 %255, 0
+%259 = call i64 @llvm.umax.i64(i64 %255, i64 1)
+%260 = add i64 %259, -1
+%261 = mul i64 %260, %21
+%262 = getelementptr i32, ptr %17, i64 %261
+%263 = getelementptr i32, ptr %262, i64 2
+%264 = load i32, ptr %263, align 4
+%265 = sext i32 %264 to i64
+%266 = select i1 %258, i64 %265, i64 0
+%267 = mul i64 %255, %21
+%268 = getelementptr i32, ptr %17, i64 %267
+%269 = getelementptr i32, ptr %268, i64 2
+%270 = load i32, ptr %269, align 4
+%271 = sext i32 %270 to i64
+br label %272
+272:
+%273 = phi i64 [ %1460, %1459 ], [ %266, %257 ]
+%274 = icmp slt i64 %273, %271
+br i1 %274, label %275, label %1461
+$SIMULATION
+br label %1419
+1419:
+%1420 = phi i64 [ %1456, %1422 ], [ 0, %1399 ]
+%1421 = icmp slt i64 %1420, %34
+br i1 %1421, label %1422, label %1457
+1422:
+%1423 = mul i64 %1266, %36
+%1424 = mul i64 %1420, %37
+%1425 = getelementptr float, ptr %31, i64 %1423
+%1426 = getelementptr float, ptr %1425, i64 %1424
+%1427 = load float, ptr %1426, align 4
+%1428 = insertelement <$LANES x float> poison, float %1427, i64 0
+%1429 = shufflevector <$LANES x float> %1428, <$LANES x float> poison, <$LANES x i32> zeroinitializer
+%1430 = getelementptr float, ptr %1426, i64 1
+%1431 = load float, ptr %1430, align 4
+%1432 = insertelement <$LANES x float> poison, float %1431, i64 0
+%1433 = shufflevector <$LANES x float> %1432, <$LANES x float> poison, <$LANES x i32> zeroinitializer
+%1434 = load <$LANES x float>, ptr %199, align $ALIGN
+%1435 = load <$LANES x float>, ptr %201, align $ALIGN
+%1436 = fmul contract <$LANES x float> %1429, %1434
+%1437 = fmul contract <$LANES x float> %1433, %1435
+%1438 = fsub contract <$LANES x float> %1436, %1437
+%1439 = fmul contract <$LANES x float> %1433, %1434
+%1440 = fmul contract <$LANES x float> %1429, %1435
+%1441 = fadd contract <$LANES x float> %1440, %1439
+%1442 = fmul contract <$LANES x float> %1438, %1418
+%1443 = fmul contract <$LANES x float> %1441, %1417
+%1444 = fsub contract <$LANES x float> %1442, %1443
+%1445 = fmul contract <$LANES x float> %1441, %1418
+%1446 = fmul contract <$LANES x float> %1438, %1417
+%1447 = fadd contract <$LANES x float> %1446, %1445
+%1448 = shl i64 %1420, $ACC
+%1449 = getelementptr <$LANES x float>, ptr %245, i64 %1448
+%1450 = load <$LANES x float>, ptr %1449, align $ALIGN
+%1451 = fadd contract <$LANES x float> %1450, %1444
+store <$LANES x float> %1451, ptr %1449, align $ALIGN
+%1452 = or disjoint i64 %1448, 1
+%1453 = getelementptr <$LANES x float>, ptr %245, i64 %1452
+%1454 = load <$LANES x float>, ptr %1453, align $ALIGN
+%1455 = fadd contract <$LANES x float> %1454, %1447
+store <$LANES x float> %1455, ptr %1453, align $ALIGN
+%1456 = add i64 %1420, 1
+br label %1419
+1457:
+%1458 = add i64 %1266, 1
+br label %1265
+1459:
+%1460 = add i64 %273, 1
+br label %272
+1461:
+br label %1462
+1462:
+%1463 = phi i64 [ %1493, %1492 ], [ 0, %1461 ]
+%1464 = icmp slt i64 %1463, %34
+br i1 %1464, label %1465, label %1494
+1465:
+%1466 = mul i64 %1463, %253
+%1467 = add i64 %1466, %255
+%1468 = shl i64 %1463, $READ
+%1469 = getelementptr <$LANES x float>, ptr %245, i64 %1468
+%1470 = load <$LANES x float>, ptr %1469, align $ALIGN
+%1471 = or disjoint i64 %1468, 1
+%1472 = getelementptr <$LANES x float>, ptr %245, i64 %1471
+%1473 = load <$LANES x float>, ptr %1472, align $ALIGN
+$OUTPUT
+1492:
+%1493 = add i64 %1463, 1
+br label %1462
+1494:
+br label %1495
+1495:
+%1496 = phi i64 [ %1500, %1498 ], [ 0, %1494 ]
+%1497 = icmp slt i64 %1496, %244
+br i1 %1497, label %1498, label %1501
+1498:
+%1499 = getelementptr <$LANES x float>, ptr %245, i64 %1496
+store <$LANES x float> zeroinitializer, ptr %1499, align $ALIGN
+%1500 = add i64 %1496, 1
+br label %1495
+1501:
+%1502 = add i64 %255, 1
+br label %254
+1503:
+ret void

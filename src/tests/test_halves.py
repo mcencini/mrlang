@@ -26,6 +26,12 @@ def rel(a, b):
     return float((a - b).norm() / b.norm())
 
 
+@pytest.fixture(autouse=True)
+def enable_half_storage(monkeypatch):
+    """These controls compare the opt-in codec against full precision."""
+    monkeypatch.setenv("MRLANG_HALVES", "1")
+
+
 @pytest.fixture
 def solve(monkeypatch):
     """The image, and how many images the loop holds."""

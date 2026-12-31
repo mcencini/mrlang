@@ -1,0 +1,179 @@
+"""Dense real-parameter references for finite and stationary echo pipelines."""
+
+import pytest
+import torch
+from mrlang import _runtime
+
+from bench.phase_response import KINDS, SHIFT, Scan, rel, validate
+
+
+def matrix(scan, compact):
+    n = scan.n
+    a = torch.arange(n) - n // 2
+    grid = torch.cartesian_prod(a, a).flip(-1).double() / n
+    f = scan.k.flatten(1, 2).double() @ grid.T
+    f = torch.exp(-2j * torch.pi * f) / n
+    w = scan.maps
+    if compact:
+        w = torch.view_as_complex(torch.view_as_real(w).bfloat16().float())
+    phase = (
+        torch.ones_like(scan.water).expand(3, n, n)
+        if scan.phase is None
+        else scan.phase
+    )
+    return (
+        torch.einsum(
+            "ft,jf,cv,ftv,jv->cftjv",
+            scan.weights.flatten(1).cdouble(),
+            scan.basis.cdouble(),
+            w.flatten(1).cdouble(),
+            f,
+            phase.flatten(1).cdouble(),
+        )
+        .flatten(0, 2)
+        .flatten(1)
+    )
+
+
+def reference(scan, compact, finite):
+    a = matrix(scan, False)
+    b = matrix(scan, compact)
+    q = b.H @ b + SHIFT * torch.eye(b.shape[1], dtype=b.dtype)
+    t = scan.times.double()
+    design = torch.stack((torch.ones_like(t), -t), dim=1)
+    fit = torch.linalg.pinv(design)
+
+    def forward(z):
+        rate = scan.rate.double() + 4 * z[0]
+        field = scan.field.double() + z[1]
+        images = scan.water.cdouble() * torch.exp(
+            t[:, None, None] * (2j * torch.pi * field - rate)
+        )
+        rhs = b.H @ (a @ images.flatten() + scan.noise.cdouble().flatten())
+        if finite:
+            krylov = torch.stack((rhs, q @ rhs), dim=1)
+            x = krylov @ torch.linalg.solve(krylov.H @ q @ krylov, krylov.H @ rhs)
+        else:
+            x = torch.linalg.solve(q, rhs)
+        x = x.view(3, -1)
+        rate = (fit @ x.abs().log())[1]
+        field = (x[-1] / x[0]).angle() / (2 * torch.pi * (t[-1] - t[0]))
+        return x, ((rate / 25) ** 2 + (field / 8) ** 2).mean()
+
+    return forward
+
+
+def check_reference(scan, compact, acquire, op, mode):
+    forward = reference(scan, compact, mode == 2)
+    point = torch.zeros(2, dtype=torch.double)
+    expected, _ = forward(point)
+    grad = torch.autograd.functional.jacobian(lambda z: forward(z)[1], point)
+    H = torch.autograd.functional.hessian(lambda z: forward(z)[1], point)
+    result = scan.products(acquire, op, mode)
+    assert rel(result[0].flatten().cdouble(), expected.flatten()) < 2e-5
+    assert rel(result[-2].double(), grad) < 2e-4
+    assert rel(result[-1].double(), H) < 3e-4
+    assert rel(result[-1], result[-1].T) < 3e-5
+    # Central differences of both independent gradient components.
+    direction = torch.tensor([1.0, -0.7], dtype=point.dtype)
+
+    def g(h):
+        return torch.autograd.functional.jacobian(
+            lambda z: forward(z)[1], point + h * direction
+        )
+
+    errors = [
+        rel((g(h) - g(-h)) / (2 * h), H @ direction) for h in (0.2, 0.1, 0.05, 0.025)
+    ]
+    assert all(b < 0.31 * a for a, b in zip(errors, errors[1:], strict=False))
+    assert errors[-1] < 2e-5
+    return result
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("compact", [False, True])
+def test_phase_response(kind, compact):
+    if _runtime.cpu_lines() is None or _runtime.solver_library("cpu") is None:
+        pytest.skip("needs CPU lines and solver libraries")
+    scan = Scan(5, kind, 30, seed=173294)
+    acquire, op = scan.op(False), scan.op(compact)
+    scan.calibrate(acquire)
+    a = matrix(scan, compact)
+    # An independent random complex cotangent probes the actual adjoint.
+    rng = torch.Generator().manual_seed(173295)
+    x = torch.randn(op.ishape, dtype=torch.complex64, generator=rng)
+    y = torch.randn(op.oshape, dtype=torch.complex64, generator=rng)
+    assert rel(op(x).flatten().cdouble(), a @ x.flatten().cdouble()) < 6e-6
+    assert rel(op.H(y).flatten().cdouble(), a.H @ y.flatten().cdouble()) < 6e-6
+    check_reference(scan, compact, acquire, op, 2)
+    result = check_reference(scan, compact, acquire, op, "implicit")
+    certify_solution(scan, acquire, op, a, result[0], x)
+    finite = scan.products(acquire, op, 14)
+    assert validate(finite, result)["hessian_rel"] < 1e-4
+    assert rel(result[1], op.N(result[0]) + SHIFT * result[0]) < 2e-6
+
+
+def test_refuse_branch_and_magnitude():
+    scan = Scan(5, "cartesian", 30)
+    for value in (0, -1, float("nan")):
+        echo = torch.ones(3, 5, 5, dtype=torch.complex64)
+        echo[-1, 0, 0] = value
+        with pytest.raises(ValueError, match="phase domain"):
+            scan.outputs(echo)
+
+
+def certify_solution(scan, acquire, op, B, x, probe):
+    """Check the real-pairing solve identities in Sensitivities.lean."""
+    A = matrix(scan, False)
+    K = B.H @ B + SHIFT * torch.eye(B.shape[1], dtype=B.dtype)
+    t = scan.times.double()[:, None, None]
+    s = scan.water.cdouble() * torch.exp(
+        t * (2j * torch.pi * scan.field.double() - scan.rate.double())
+    )
+    rhs = B.H @ (A @ s.flatten() + scan.noise.cdouble().flatten())
+    d = torch.stack((-4 * t * s, 2j * torch.pi * t * s)).flatten(1).T
+    drhs = B.H @ (A @ d)
+    # Positive shift bounds the inverse norm. Check the actual reference
+    # matrix and evaluate the residual on CPU output in that same matrix.
+    assert torch.linalg.eigvalsh(K).min() > SHIFT
+    delta = torch.linalg.solve(K, rhs) - x.flatten().cdouble()
+    residual = rhs - K @ x.flatten().cdouble()
+    assert SHIFT * delta.norm() <= residual.norm()
+    assert residual.norm() <= 2e-5 * rhs.norm()
+    v = probe.flatten().cdouble()
+    direct = (torch.linalg.solve(K, drhs).H @ v).real
+    pullback = (drhs.H @ torch.linalg.solve(K.H, v)).real
+    torch.testing.assert_close(direct, pullback, atol=1e-12, rtol=1e-12)
+    z = torch.zeros(2, requires_grad=True)
+    predicted = scan.solve(z, acquire, op, "implicit")[0]
+    (actual,) = torch.autograd.grad(predicted, z, probe)
+    torch.testing.assert_close(actual.double(), pullback, atol=6e-6, rtol=1e-4)
+
+
+def test_sweep_evidence():
+    import json
+    from pathlib import Path
+    from statistics import median
+
+    from bench.phase_response import LIMITS
+    from bench.phase_sweep import cases
+
+    path = Path(__file__).resolve().parents[1] / "docs/design/data/phase-response.jsonl"
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    assert len(rows) == len(cases())
+    seen = set()
+    for r in rows:
+        assert r["storage"] in ("bf16", "fp32")
+        seen.add((r["size"], r["kind"], r["snr"], r["storage"] == "bf16", r["budget"]))
+        assert r["jit"] == 0
+        assert r["pre_kib"] <= r["peak_kib"]
+        assert r["median_ms"] == median(r["warm_ms"]) > 0
+        assert len(r["warm_ms"]) == 5
+        assert len(r["steps"]) == 6 and 0 < min(r["steps"]) <= max(r["steps"]) <= 80
+        assert 0 <= r["residual"] < 3e-6
+        if r["storage"] == "fp32":
+            assert 0 <= r["original_residual"] < 3e-6
+        for key, limit in LIMITS.items():
+            assert 0 <= r["drift"][key] <= limit
+            assert 0 <= r["late"][key] <= limit
+    assert seen == set(cases())

@@ -544,6 +544,9 @@ struct AnyLine {
 #ifdef MRLANG_LINES_LIBRARY
 	void load_many(size_t g, size_t n, cplx* v) const;
 	void store_many(size_t g, size_t n, const cplx* v) const;
+	/* From a place on, times a number `h` on the way. */
+	void load_at(unsigned a, unsigned b, unsigned c, size_t n, cplx* v, float h) const;
+	void store_at(unsigned a, unsigned b, unsigned c, size_t n, const cplx* v, float h) const;
 #endif
 };
 
@@ -1897,7 +1900,7 @@ struct Many {
 
 	Op a, b;	/* the first two */
 	unsigned items, coils;	/* `coils` write to one image, one after the other in a block */
-	unsigned share = 1;	/* items one after the other that load one image */
+	bool one = false;	/* whether all items load one image */
 
 	Many(Op first, Op second, unsigned items, unsigned coils) : a(first), b(second), items(items), coils(coils) { a.beside(b); }
 
@@ -1912,15 +1915,17 @@ struct Many {
 
 /* `Many` of which each may be the first of `coils` that write to an image of its own, `far` the
  * first of the second one's (compose::beside).  From one to the next of each the steps are equal.
- * Or, with `each`, items of so many of these, and then of the next of the others, one a block. */
+ * Or, with `sets` of them, each block does one: `items` of these lie side by side along the x of
+ * a launch, and the next of the others along its z.  So no block divides for it, and launches
+ * without sets run what they would run if there were none. */
 template <class Op>
 struct Twice : Many<Op> {
 
 	Op far;
 	bool twice;
-	unsigned each;
+	unsigned sets;
 
-	Twice(const Many<Op>& ops, const Op& far, bool twice, unsigned each) : Many<Op>(ops), far(far), twice(twice), each(each) {}
+	Twice(const Many<Op>& ops, const Op& far, bool twice, unsigned sets) : Many<Op>(ops), far(far), twice(twice), sets(sets) {}
 
 	MRLANG_DEVICE Op item(unsigned i, unsigned coil) const
 	{
@@ -1929,28 +1934,23 @@ struct Twice : Many<Op> {
 
 		Op op = this->a;
 
-		op.move(far, (0 != each) ? i % each : i);
-		op.go(this->b, (0 != each) ? i / each : coil);
+		op.move(far, i);
+		op.go(this->b, coil);
 		return op;
 	}
 };
 
-/* Which part of which item a block does.  Where items one after the other load one image, blocks
- * with the same places of these follow each other in a launch, so that they run at the same time:
- * the image comes from the card's memory for the first and from its cache for the others.  Else an
- * item follows the other: arrays of their own side by side cost 3 to 5 % (A40, 256^3). */
+/* Which part of which item a block does.  Where all items load one image, blocks with the same
+ * places of all follow each other in a launch, so that they run at the same time: the image
+ * comes from the card's memory for the first and from its cache for the others.  Else an item
+ * follows the other: arrays of their own side by side cost 3 to 5 % (A40, 256^3). */
 struct Together {
 
 	unsigned item, x;	/* the block's item, and which one of its item's blocks along x it is */
 
 	template <class Op>
 	MRLANG_DEVICE Together(unsigned block, unsigned blocks, const Many<Op>& ops)
-	{
-		const unsigned across = blocks / ops.items, at = block / ops.share;
-
-		item = at / across * ops.share + block % ops.share;
-		x = at % across;
-	}
+		: item(ops.one ? block % ops.items : block / (blocks / ops.items)), x(ops.one ? block / ops.items : block % (blocks / ops.items)) {}
 };
 
 /* What a kernel does with the values that its last coil makes whole: nothing, or a solver's sums.
@@ -2068,7 +2068,7 @@ __global__ MRLANG_ANY_REGISTERS(Op, L) void any_strided_kernel(Geom m, L l, cons
 		if (c > 0)
 			__syncthreads();
 
-		const Op op = ops.item(mine.item, c);
+		const Op op = ops.item(mine.item, blockIdx.z + c);
 
 		strided_block(m, l, table, ended(op, end, c, ops.coils, smem, threadIdx.x, blockDim.x), 0 != fwd, T, reinterpret_cast<cplx*>(smem),
 				mine.x, blockIdx.y, threadIdx.x, blockDim.x);
@@ -2818,7 +2818,7 @@ bool launch_any_strided(const Geom& m, L l, const Twice<Op>& ops, cudaStream_t s
 		using End = decltype(end);
 		constexpr bool KEEPS = std::is_same<End, Keeping>::value;
 		static const Room room = room_of(any_strided_kernel<Op, L, End>);
-		const size_t many = rows * ops.items;
+		const size_t many = rows * ops.items * ops.sets;
 		const Launch b(MRLANG_WHO, { l.P, m.nx, many, m.S_in, m.n_in, m.n_out, fwd, ops.coils, KEEPS ? 2 : answers<Op>::value && std::is_same<End, Answer>::value }, PASS_STRIDED, l.P, 1, m.nx * many, room, stream);
 		unsigned T = b.lines;
 		size_t shared = shared_of(l.P, T, b.threads);
@@ -2845,7 +2845,7 @@ bool launch_any_strided(const Geom& m, L l, const Twice<Op>& ops, cudaStream_t s
 				return false;
 		}
 
-		const dim3 grid((unsigned)((m.nx + T - 1) / T) * ops.items, (unsigned)rows);
+		const dim3 grid((unsigned)((m.nx + T - 1) / T) * ops.items, (unsigned)rows, ops.sets);
 		any_strided_kernel<Op, L, End><<<grid, b.threads, shared, stream>>>(m, l, table, ops, fwd ? 1 : 0, T, end);
 		return true;
 	};

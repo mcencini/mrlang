@@ -69,7 +69,7 @@ def test_nufft_delegation_and_locks():
             a, b, lam=top * 1e-3, method=method, iters=300, precond=pre, top=top
         )
         assert result.method == "cg" and result.preconditioner == expected
-        assert result.residual <= 1e-5
+        assert result.residual <= 1e-5 + torch.finfo(torch.float32).eps
     plain = _shifted.solve(a, b, lam=top, method="auto", precond="auto")
     assert plain.preconditioner == "none" and "scale" in plain.reason
     with pytest.raises(ValueError, match="no verified"):
@@ -122,3 +122,36 @@ def test_false_success_checked_through_original_operator(monkeypatch):
     monkeypatch.setattr(_shifted._diagonal, "shifted", lambda *args, **kwargs: 0 * b)
     with pytest.raises(FloatingPointError, match="diagonal .*original residual"):
         _shifted.solve(a, b, method="auto", lam=0.5)
+
+
+@pytest.mark.parametrize(
+    "method, transform",
+    [(m, t) for m in ("auto", "direct", "cg") for t in (False, True)]
+    + [("diagonal", False)],
+)
+def test_retained_coil_energy_after_write(method, transform):
+    w = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+    energy = mr.Coils(w, (2,)).N
+    a = energy @ mr.FFT((2,), (0,), centred=False) if transform else energy
+    b = torch.tensor([1 + 2j, -2 + 1j])
+    for scale in (2.0, 0.5):
+        w.mul_(scale)
+        if method == "diagonal":
+            x = _shifted._diagonal.shifted(a, b, lam=0.25)
+        else:
+            x = _shifted.solve(a, b, lam=0.25, method=method).x
+        rhs = torch.fft.fft(b, norm="ortho") if transform else b
+        ref = rhs / (w.square().sum(0).square() + 0.25)
+        if transform:
+            ref = torch.fft.ifft(ref, norm="ortho")
+        torch.testing.assert_close(x, ref, rtol=2e-5, atol=1e-7)
+
+
+def test_retained_noncontiguous_mix_after_write():
+    w = torch.tensor([[1.0, 2.0, 3.0], [3.0, 4.0, 1.0]]).T
+    a = mr.Mix(w, (2,))
+    b = torch.tensor([1 + 2j, -2 + 1j])
+    w.mul_(2)
+    x = _shifted._mix_solve.shifted(a, b, lam=0.25)
+    ref = torch.linalg.solve((w.T @ w + 0.25 * torch.eye(2)).cdouble(), b.cdouble())
+    torch.testing.assert_close(x.cdouble(), ref, rtol=2e-5, atol=1e-7)

@@ -69,7 +69,8 @@ def test_no_more_values_than_the_optimizer_of_pytorch(memory, device):
             return value
 
         optimizer.step(closure)
-        assert float(rosenbrock(got)) < 1e-10
+        # The gradient ends at 1e-9 of up to 2.6e4, and the least curvature is 0.5.
+        assert float(rosenbrock(got)) < 7e-10
         all_ours, all_theirs = all_ours + ours.count, all_theirs + theirs.count
     assert all_ours < 1.3 * all_theirs
 

@@ -261,6 +261,8 @@ class CoilKernels(Coils):
         self._bank = self._new_bank()
         self._scratch: dict = {}
 
+    _learns = "kernels", "scale"
+
     def _new_bank(self) -> _Bank:
         return _Bank(
             self.kernels, self.spatial, self._tail, self.oversampling, self.scale
@@ -299,6 +301,7 @@ class CoilKernels(Coils):
     @weights.setter
     def weights(self, value: torch.Tensor) -> None:
         self._bank.made = value
+        self.__dict__.pop("_origin", None)  # made of these from now on
 
     def _live_weights(self) -> torch.Tensor:
         kernels, scale = self._live

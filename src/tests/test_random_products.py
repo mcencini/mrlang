@@ -526,3 +526,14 @@ def test_large_random_products(kind, library, monkeypatch):
         assert refused is None or refused in REFUSED, (seed, refused)
         ran += refused is None
     assert ran > 0.5 * (LAST - FIRST), ran
+
+
+@pytest.mark.parametrize("seed", [65602676, 65603929])
+def test_sums_of_transforms_that_go_on(seed, library, monkeypatch):
+    """On one thread the first term went on without the others."""
+    before = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        assert _checked(seed, library, monkeypatch, factors=around(Draw(seed))) is None
+    finally:
+        torch.set_num_threads(before)
