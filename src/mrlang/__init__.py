@@ -83,6 +83,7 @@ from ._operator_precision import plan_precision
 from ._partial_fourier import RealImage
 from ._pocs import POCSBlock, pocs
 from ._poisson import PeriodicPoisson
+from ._precision_program import tune_precision
 from ._precision_solve import LeastSquares, solve
 from ._precond import Circulant, Voxelwise, cg_plan
 from ._pridu import PRIDUBlock, pridu
@@ -223,6 +224,7 @@ __all__ = [
     "tune_solve",
     "tune_sense_storage",
     "plan_precision",
+    "tune_precision",
     "plan_tiled_mix",
     "plan_jacobian",
     "jacobian_step",
