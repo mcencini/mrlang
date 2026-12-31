@@ -37,20 +37,25 @@ host work independently. Its numbered box still needs all evidence in
 the original scope. Keep the 65 baseline IDs fixed. **64 remain open**
 after completing 412.03, with 52 in phase 1 and 12 in phase 2.
 
-These are the next CPU checks under the numbered requirements below.
-Each can proceed without GPU access.
+These checks follow the original requirements. Checked examples apply
+only to the paths named. The two outstanding solver and stencil items
+can proceed in parallel with the remaining checks below.
 
-- [ ] (294.02 → 294.04) Compare the new stationary mixed product with
-  a finite nonlinear iteration on the same trainable non-Cartesian
-  problem. Vary step size and retain the independent Fourier refit.
-- [ ] (254.11 → 254.03) Account for the setup peak when encoding costs
-  trigger tiling late. Compare recomputation and retained storage at the
-  same accuracy and reuse count before changing the cost model.
-- [ ] (173.03 → 173.02) Verify the remaining EPG access paths and
-  connect the runtime checks to the generated guard certificates.
-- [ ] (412.04 → 412.05) Compare the legal CPU set with the shipped and
-  shortlisted sets on tractable development problems at matched budgets.
-  Separate omitted schedules from ranking and timing errors.
+- [x] (294.02 → 294.04) [Compare finite and stationary mixed products](gauss-newton-steps.md#cpu-comparison-on-a-common-objective)
+  on the same trainable non-Cartesian fit with four step sizes, independent
+  direct Fourier refits and checkpoint replay (#914).
+- [x] (254.11 → 254.03) [Account for the encoding before allocating BF16](jacobian-precision.md#encoding-costs-and-matrix-reuse)
+  and compare setup peaks and reuse at matched accuracy (#913).
+- [x] (173.03 → 173.02) [Check CPU repeat and sequence adjoint profiles](formal-verification.md#handwritten-cpu-profile-gathers)
+  and verify their shared C++ gather against Clang 18 and Lean (#916).
+- [ ] (173.03 → 173.02) Verify the host guards and other EPG accesses.
+  Check cached rotation freshness separately from address validity.
+- [x] (412.04 → 412.05) [Compare the full reported set, executable ways and shortlists](scheduling-acceptance.md#cpu-coverage-at-equal-trial-budgets)
+  on six CPU development grids at matched trial and workspace budgets
+  (#915). Unavailable schedules have no assigned timing.
+- [ ] (412.04 → 412.05) Compare additional native transformations and
+  distinct builds. Isolate the observed four-worker gap between the
+  final trial and warmed public calls before changing selection.
 - [ ] (290.06 → 259.07) Check null spaces, range compatibility and the
   chosen gauge before allowing these systems in automatic selection.
 - [ ] (287.01 → 287.02) Carry the common local rules through CPU
@@ -76,6 +81,7 @@ It does not block the other CPU paths.
 - [ ] **294.02** M2. Distinguish finite-step derivatives from sensitivities of converged solutions throughout the solver stack.
   - [x] [Differentiate non-Cartesian weights and bases](signal-equations.md#stationary-fits-with-non-cartesian-weights-and-bases) alongside trajectories and coil maps (#905).
   - [x] [Differentiate a stationary fit twice](signal-equations.md#mixed-second-responses-at-a-stationary-fit) and verify the detached product against independent 2D and 3D refits (#909).
+  - [x] [Differentiate finite CPU SignalModel steps](gauss-newton-steps.md#finite-and-stationary-responses-with-non-cartesian-sense) in reverse mode through a trainable non-Cartesian acquisition (#914).
   - [ ] Generalize higher implicit products through nonlinear, calibration, proximal and fixed-point solves with residual curvature and parameter dependence.
   - [ ] Cover finite proximal and nonlinear iterations, checkpointing, recomputation and the declared treatment of line searches and adaptive steps on CPU and device.
   - [ ] Exercise refusal or explicit solution selection at rank loss, poor conditioning, changing active sets, nonunique roots and nonconvergence.
@@ -95,7 +101,8 @@ It does not block the other CPU paths.
 - [ ] **254.11** M2. Fuse decoding and scaling into consumers. Compare FP16, BF16 and scaled INT8 with FP32, including heterogeneous ranges and group or block scales.
   - [x] [Reduce duplicate Jacobian storage under an explicit cap](jacobian-precision.md#regenerating-a-compact-matrix-in-tiles) and charge the live buffer (#904).
   - [x] [Stream tight-cap setup and measure conversion and peak tensor allocations](jacobian-precision.md#setup-and-execution-peaks) separately for setup and execution (#910).
-  - [ ] Bound the remaining simultaneous copies when the encoding forces tiling late or a rounded reference is exact. Include allocations outside PyTorch when reporting process peaks.
+  - [x] [Bound simultaneous copies for late tiling and exact BF16 references](jacobian-precision.md#encoding-costs-and-matrix-reuse) on eligible grids. Include Linux process high-water marks alongside tensor peaks (#913).
+  - [ ] Cover uneven tile sizes and incorporate setup, workspace and reuse into general cost ranking.
 - [ ] **254.12** Check forward, adjoint, normal and derivative consistency across formats, including Toeplitz error, Hermitian and positivity guards and fallback.
 - [ ] **254.14** M3. Compare justified native low-precision arithmetic with higher-precision reductions on dictionary, subspace, calibration or dense local work. Leave sensitive operations at adequate precision.
 - [ ] **254.15** Use conditioning, residuals and cost to adapt precision in eligible ADMM, FISTA and nonlinear steps. Preserve or explicitly renegotiate numerical and derivative contracts.
@@ -144,6 +151,7 @@ It does not block the other CPU paths.
 - [ ] **173.03** Establish memory and concurrency correspondence for emitted programs and schedules.
   - [x] [Verify EPG profile gathers and a disjoint scatter fixture](formal-verification.md#indirect-gathers-and-scatters) in LLVM 18 (#906).
   - [x] [Check the EPG profile shape, descriptors and knot inputs](formal-verification.md#indirect-gathers-and-scatters) before generated CPU forward and reverse launches (#911).
+  - [x] [Validate native CPU profile loads](formal-verification.md#handwritten-cpu-profile-gathers) in repeats and sequence adjoints. Prove the shared gather bound under the stated input premises (#916).
   - [ ] Cover other access paths and concurrent mutation. Reject invalid indices and prove or refuse conflicting writes, including atomic updates.
   - [ ] Connect solver last use, host-staged solves, borrowed buffers, legal reuse and aliases to complete access extraction.
   - [ ] Check byte arithmetic, alignment, capacity, headroom and rejection paths through production optimization and machine code.
@@ -160,7 +168,9 @@ It does not block the other CPU paths.
   - [x] [Check exact and maximum block dimensions](scheduling-acceptance.md#cuda-126-block-dimensions) with an offline CUDA 12.6 compiler fixture (#903).
   - [x] [Compare CPU stack and offline CUDA resource cliffs](scheduling-acceptance.md#compile-only-build-feedback) with GCC 14.2, Clang 18.1 and CUDA 12.6 for sm_80 and sm_86 (#908). Keep static counters separate from measured traffic.
 - [ ] **412.04** S4. Enumerate legal fusion, ownership, reduction, tiling, storage, recomputation, specialization, vectorization and unrolling alternatives, including mixed slab execution. Deduplicate and test bounded search against exhaustive small spaces and resource cliffs.
+  - [x] [Force and validate all 156 runnable choices](scheduling-acceptance.md#cpu-coverage-at-equal-trial-budgets) in 24 synthetic runs and distinguish screening from final choice loss (#915).
 - [ ] **412.05** S5. Compare calibrated, diverse and pruned portfolios at equal build, binary, startup, workspace and trial budgets. Perturb calibration and preserve a legal fallback.
+  - [x] [Compare cost ranking and greedy and exhaustive feature coverage](scheduling-acceptance.md#three-name-comparison) over 408 fallback-preserving subsets in one CPU build (#915).
 - [ ] **412.06** S6. Verify CPU and CUDA lowering, packaging, runtime, calibration, numerics and performance separately. Record hardware gaps and track AMD and Metal in #590.
 
 ## 2. Validate complete programs
@@ -189,6 +199,8 @@ negative results. Each item below links back by issue number to phase 1.
 
 - [x] (294.04) [Separate finite and stationary responses](derivative-acceptance.md#comparing-the-requested-derivative-targets) for the Cartesian echo example and check the new [non-Cartesian stationary product](signal-equations.md#mixed-second-responses-at-a-stationary-fit) against independent refits.
 - [x] (254.20) [Reproduce the two four-coil development grids](jacobian-precision.md#setup-and-execution-peaks) and check the residual under the same execution cap.
+- [x] (294.04) [Compare two and six finite updates with a stationary solution](gauss-newton-steps.md#cpu-comparison-on-a-common-objective) on one common noisy non-Cartesian problem (#914).
+- [x] (254.20) [Compare one and eight uses](jacobian-precision.md#encoding-costs-and-matrix-reuse) with identical normal products and independent step residuals (#913).
 - [ ] (294.04, 254.20) Extend those comparisons to the whole CPU pipelines, including derivative costs, synchronized timings and process peaks at matched accuracy.
 - [ ] (259.10, 290.03, 290.11) Complete CPU solver comparisons and record which methods earned inclusion.
 - [ ] (287.08) Measure CPU halo, intermediate storage and realistic application costs.

@@ -49,7 +49,9 @@ verifies enabled lanes and byte bounds on six LLVM 18 workers with
 33–35 columns. It assumes the LLVM contract for inactive lanes. The [indirect check](formal-verification.md#indirect-gathers-and-scatters)
 covers EPG profile gathers and a synthetic gather and disjoint scatter
 pair. Generated CPU forward and reverse launches validate the EPG
-profile tables and knot inputs. Other access paths, a proof of the host
+profile tables and knot inputs. [Native repeats and sequence adjoints](formal-verification.md#handwritten-cpu-profile-gathers)
+also check the inputs and share a gather with a Clang 18 and Lean
+address witness. Other access paths, a proof of the host
 guards, conflicting writes, the full production pipeline and machine
 code remain open.
 
