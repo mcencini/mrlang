@@ -169,3 +169,20 @@ def test_interleaved_sharing_keeps_distinct_matrices(tile, monkeypatch):
         m.mH @ m + 2 * torch.eye(3), b.movedim(1, -1).cdouble().unsqueeze(-1)
     )
     torch.testing.assert_close(x, expected.squeeze(-1).movedim(-1, 1).cfloat())
+
+
+@pytest.mark.parametrize("cols", [3, 8, 9, 13, 16, 17])
+@pytest.mark.parametrize("rows", [5, 21])
+@pytest.mark.parametrize("project", [None, "rhs", "solution"])
+def test_a_shared_matrix_of_any_size(cols, rows, project):
+    """The answers are checked by the matrix of the equation, which is kept beside its
+    factor; up to 16 unknowns lie with the thread."""
+    g = torch.Generator().manual_seed(cols + 100 * rows)
+    w = torch.randn(rows, cols, dtype=torch.complex64, generator=g)
+    b = torch.randn(rows if project == "rhs" else cols, 37, dtype=w.dtype, generator=g)
+    got = _mix_solve.shifted(mr.Mix(w, (cols, 37)), b, lam=0.3, project=project)
+    M, t = w.cdouble(), b.cdouble()
+    t = M.mH @ t if project == "rhs" else t
+    want = torch.linalg.solve(M.mH @ M + 0.3 * torch.eye(cols), t)
+    want = M @ want if project == "solution" else want
+    assert (got - want).norm() < 1e-6 * want.norm()

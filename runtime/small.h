@@ -192,8 +192,10 @@ template <class T> struct Equation {
 
   /// Writes x, whose entries `x(k)` are, and says whether it solves the
   /// equation once rounded, |K x - t| <= tol |t|: COUNTS, or what is wrong.
-  /// `sum`, `line`: room for n.
-  template <class X> MRLANG_HD Count written(const X &x, const cz *t, cz *sum, cz *line) const {
+  /// `sum`, `line`: room for n.  `K`: null, or the lower triangle of the Gram matrix, for
+  /// n^2 products in the place of 2 n for each row of M.
+  template <class X>
+  MRLANG_HD Count written(const X &x, const cz *t, cz *sum, cz *line, const cz *K = nullptr) const {
     double off = 0, size = 0;
     for (int64_t c = 0; c < n; ++c)
       sum[c] = {0, 0};
@@ -207,7 +209,18 @@ template <class T> struct Equation {
         const cz a = wide(s.out[p.out + s.out_at[c]]);
         return s.turn ? times(s.turn[c], a) : a;
       };
-      for (int64_t r = 0; r < s.rows; ++r) {
+      if (K) {
+        for (int64_t c = 0; c < n; ++c)
+          line[c] = made(c);
+        for (int64_t i = 0; i < n; ++i)
+          for (int64_t j = 0; j <= i; ++j) {
+            const cz k = K[packed(i, j)];
+            sum[i] = sum[i] + times(k, line[j]);
+            if (j < i)
+              sum[j] = sum[j] + inner(k, line[i]);
+          }
+      }
+      for (int64_t r = 0; r < (K ? 0 : s.rows); ++r) {
         cz y = {0, 0};
         take(r, line);
         for (int64_t c = 0; c < n; ++c)
@@ -262,13 +275,17 @@ template <class T> struct Equation {
 
 constexpr double WEAK_SHIFT = 1.4901161193847656e-08;  // sqrt(2^-52)
 constexpr double WEAK_SINGLE = 3.4526698300124393e-04; // sqrt(2^-23)
-constexpr int FEW = 8;                                 // unknowns kept with the thread
+// Unknowns kept with the thread, and those that take no more there beside a shared factor.
+constexpr int FEW = 8, MORE = 16;
 
-/// The matrix of place p, factored into H.  False, and counted: it cannot be.
+/// The matrix of place p, factored into H, and in `K`, where there is one, as it was.
+/// False, and counted: it cannot be.
 template <class T, class S>
-MRLANG_HD bool factored(const Equation<T> &e, Complex<T> *H, cz *line, S *sums) {
+MRLANG_HD bool factored(const Equation<T> &e, Complex<T> *H, cz *line, S *sums, cz *K = nullptr) {
   const Small &s = e.s;
   e.gram(H, line);
+  for (int64_t k = 0; K && k < packed(e.n, 0); ++k)
+    K[k] = {H[k].x, H[k].y};
   const double most = e.scale(H);
   // The solution amplifies the rounding of t by 1 / lam, that of b by 1 / sqrt(lam).
   const double weak = s.asked == ROUNDED ? WEAK_SINGLE : WEAK_SHIFT;
@@ -282,19 +299,21 @@ MRLANG_HD bool factored(const Equation<T> &e, Complex<T> *H, cz *line, S *sums) 
   return bad == COUNTS;
 }
 
-/// The factor of each matrix that several vectors share, `each` numbers and a
-/// row's room after the other.  A place is a matrix here.
+/// The factor of each matrix that several vectors share, that matrix where it is `kept`
+/// to check their answers, and a row's room: `step` numbers.  A place is a matrix here.
 template <class T> struct Factor {
   static constexpr int Out = COUNTS;
   Small s;
   cz *room;
-  int64_t each, first;
+  int64_t step, first;
+  bool kept;
   template <class S> MRLANG_HD void operator()(int64_t i, int64_t, S *sums) const {
     const Place p(s, i);
-    cz *const at = room + (i - first) * (each + s.cols);
+    cz *const at = room + (i - first) * step, *const line = at + step - s.cols;
     Complex<T> *const H = reinterpret_cast<Complex<T> *>(at);
     // A diagonal that is not above zero marks what `Solve` leaves.
-    if (!factored(Equation<T>{s, p, s.cols}, H, at + each, sums))
+    if (!factored(Equation<T>{s, p, s.cols}, H, line, sums,
+                  kept ? at + packed(s.cols, 0) : nullptr))
       H[0].x = -1;
   }
 };
@@ -307,27 +326,32 @@ template <class T, int N, bool Exactly> struct Solve {
   static constexpr int Out = COUNTS;
   Small s;
   const cz *shared;
-  int64_t each;                   // numbers of a shared factor
+  int64_t step;                   // from one shared factor to the next
+  bool kept;                      // with the matrix behind it
   int64_t matrices, first, count; // in all; those that are factored now
   cz *room;
   int64_t beside;
   template <class S> MRLANG_HD void operator()(int64_t i, int64_t mine, S *sums) const {
     constexpr int M = N ? N : 1;
-    cz own[M * (M + 1) / 2 + 4 * M];
+    // More than FEW: only beside a shared factor.
+    cz own[(M > FEW ? 0 : M * (M + 1) / 2) + 4 * M];
     cz *const at = N ? own : room + mine * beside;
     const int64_t n = Exactly ? N : s.cols;
     const int64_t matrix = first + i % count;
     const Place p(s, i / count * matrices + matrix);
     const Equation<T> e{s, p, n};
-    cz *const t = at + packed(n, 0), *const sum = t + 2 * n, *const line = sum + n;
+    cz *const t = at + (N > FEW ? 0 : packed(n, 0)), *const sum = t + 2 * n, *const line = sum + n;
     Complex<T> *const H = reinterpret_cast<Complex<T> *>(at);
     Complex<T> *const x = reinterpret_cast<Complex<T> *>(t + n);
     const Complex<T> *L = H;
+    const cz *K = nullptr;
     if (shared) {
-      L = reinterpret_cast<const Complex<T> *>(shared + i % count * (each + n));
+      const cz *const its = shared + i % count * step;
+      L = reinterpret_cast<const Complex<T> *>(its);
+      K = kept ? its + packed(n, 0) : nullptr;
       if (!(L[0].x > 0))
         return;
-    } else if (!factored(e, H, line, sums)) {
+    } else if (N > FEW || !factored(e, H, line, sums)) {
       return;
     }
     if (!e.right(t)) {
@@ -345,7 +369,7 @@ template <class T, int N, bool Exactly> struct Solve {
         y = y + times(e.map(k, c), cz{x[c].x, x[c].y});
       return y;
     };
-    if (const Count bad = e.written(got, t, sum, line); bad != COUNTS)
+    if (const Count bad = e.written(got, t, sum, line, K); bad != COUNTS)
       sums[bad] += 1;
   }
 };
@@ -459,7 +483,7 @@ struct Weak {
 };
 
 /// f(N, Exactly) of `Solve`, both constants to the compiler.
-template <class F> void with_few(int64_t n, F f) {
+template <class F> void with_few(int64_t n, bool shared, F f) {
   switch (n) {
   case 1:
     return f(std::integral_constant<int, 1>{}, std::true_type{});
@@ -472,18 +496,23 @@ template <class F> void with_few(int64_t n, F f) {
   default:
     if (n <= FEW)
       return f(std::integral_constant<int, FEW>{}, std::false_type{});
+    if (shared && n <= MORE)
+      return f(std::integral_constant<int, MORE>{}, std::false_type{});
     return f(std::integral_constant<int, 0>{}, std::false_type{});
   }
 }
 
 /// How the places share matrices, and what room that takes, in numbers.
 struct Plan {
-  int64_t vectors = 1, matrices = 1, each, factor, beside;
-  Plan(const Small &s, bool weak) : each(packed(s.cols, 0)) {
+  int64_t vectors = 1, matrices = 1, factor, beside;
+  bool kept; // a matrix of `double`, whose rounding is nothing beside that of an answer
+  Plan(const Small &s, bool weak) : kept(!s.single && s.asked != APPLIED) {
+    const int64_t each = packed(s.cols, 0);
     for (int64_t k = 0; k < s.rank; ++k)
       (k < s.shared ? vectors : matrices) *= s.shape[k];
-    factor = vectors > 1 ? each + s.cols : 0;
-    beside = weak ? Weak::numbers(s) : s.cols > FEW ? each + 4 * s.cols : 0;
+    factor = vectors > 1 ? (kept ? 2 : 1) * each + s.cols : 0;
+    const bool stack = s.cols <= (factor ? MORE : FEW);
+    beside = weak ? Weak::numbers(s) : stack ? 0 : each + 4 * s.cols;
   }
   /// `workers`: places at work at once on a processor, 0 on a card.
   int64_t room(const Small &s, int64_t workers) const {
@@ -518,11 +547,12 @@ template <class V> void solve(V &v, const Small &s, cz *room, bool weak, double 
     for (int64_t first = 0; first < plan.matrices; first += some) {
       const int64_t count = std::min(some, plan.matrices - first);
       if (plan.factor)
-        v.places(Factor<T>{s, room, plan.each, first}, first, first + count);
-      with_few(s.cols, [&](auto n, auto exactly) {
+        v.places(Factor<T>{s, room, plan.factor, first, plan.kept}, first, first + count);
+      with_few(s.cols, plan.factor > 0, [&](auto n, auto exactly) {
         walk(Solve<T, decltype(n)::value, decltype(exactly)::value>{s, plan.factor ? room : nullptr,
-                                                                    plan.each, plan.matrices, first,
-                                                                    count, beside, plan.beside},
+                                                                    plan.factor, plan.kept,
+                                                                    plan.matrices, first, count,
+                                                                    beside, plan.beside},
              plan.vectors * count);
       });
     }
